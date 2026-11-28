@@ -191,12 +191,12 @@ add_executable(room_aoi_relay_test room_aoi_relay_test.cpp)
 add_executable(physics_codec_test physics_codec_test.cpp)
 add_executable(physics_field_test physics_field_test.cpp)
 # The wake goldens (PhysicsFieldWake and PhysicsFieldWakeShore's CrossPlatformGoldenHash) take
-# inputs computed here, such as the coast's distance 7 - x - 0.2 |y|, and this file calls
-# cvc/physics/types.h's inline dot(). Under clang's default contraction on aarch64 (the macOS arm64
-# lanes) that distance fuses into an FMA and the golden moves. In a Debug build nothing is inlined,
-# and the executable's own copy of an inline function is the one a shared libcvc calls (dyld keeps
-# the first weak definition it loads), so a contracted dot() here moves the field step's bits too.
-# Build it without contraction, as the physics sources are.
+# inputs computed here, such as the coast's distance 7 - x - 0.2 |y|. Under clang's default
+# contraction on aarch64 (the macOS arm64 lanes) that distance fuses into an FMA and the golden
+# moves. Build it without contraction, as the physics sources are. (In a Debug build the
+# executable's own copy of an inline function is the one a shared libcvc calls: dyld keeps the
+# first weak definition it loads. cvc/physics/types.h's dot(), which this file calls, rounds its
+# products itself, so its copy here gives the field step's bits under any flags.)
 if(NOT MSVC)
   set_source_files_properties(physics_field_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 else()
@@ -270,9 +270,10 @@ add_executable(physics_dyn_boat_plant_test physics_dyn_boat_plant_test.cpp)
 # StepsAsTheDynamicPlantDoes (and the four-wheel StepsAsTheFourWheelPlantDoes) hold the plant
 # (built with -ffp-contract=off) to its model called inline here, bit for bit: build them the same
 # way, or clang contracts this copy into FMAs on aarch64 (the macOS arm64 lanes) and the last bits
-# differ. The boat test calls cvc/physics/types.h's inline dot(), and in a Debug build its copy is
-# the one the shared libcvc's field step calls (see physics_field_test above): contracted, it moved
-# DynBoatPlant.CrossPlatformGoldenHash on the macOS Debug lane.
+# differ. The boat test is here because its contracted copy of cvc/physics/types.h's dot(), the one
+# a Debug build's shared libcvc calls (see physics_field_test above), moved
+# DynBoatPlant.CrossPlatformGoldenHash on the macOS Debug lane; dot() now rounds its products
+# itself, whatever this file's flags.
 if(NOT MSVC)
   set_source_files_properties(physics_dyn_bike_plant_test.cpp physics_dyn_4w_plant_test.cpp
                               physics_dyn_boat_plant_test.cpp
