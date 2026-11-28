@@ -31,10 +31,10 @@ bool real_bound(double v) { return std::isfinite(v) && std::fabs(v) < kStandIn; 
 // A bound the table writes as a "min" / "max" property that is a stand-in, not a range.
 bool stand_in(double v) { return std::isfinite(v) && std::fabs(v) >= kStandIn; }
 
-// A number as text, the same on every platform, so a panel generated anywhere matches the checked-in
-// file: an integer as an integer, anything else the shortest of %.15g, %.16g and %.17g that reads
-// back as the same double (%g choosing fixed or exponent form). Not format_double, which is the
-// shortest form where floating to_chars exists ("1e+05") and %g's where it does not ("100000").
+// A number as text, the same on every platform, so a panel generated anywhere matches the
+// checked-in file: an integer as an integer, anything else the shortest of %.15g, %.16g and %.17g
+// that reads back as the same double (%g choosing fixed or exponent form). Not format_double,
+// which writes 100000 as "1e+05" where floating to_chars exists and "100000" where it does not.
 std::string num(double v) {
   if (!std::isfinite(v))
     return param_detail::format_double(v);
