@@ -198,8 +198,9 @@ shell.apps.<as>.budget.*     its budget, when the user changed the default (4.11
   already open on that URI; the verbs read the slot's key when called (it is set with the tree,
   so a resident started before the first frame finds it). The shell (`components/shell.ari`)
   takes `--open` besides `--catalog`, to open entries at start; its Apps menu lists the catalog
-  by title through a `menu_item:` label that is an expression. `view`, `background`, `grants`
-  and `argv` are not read yet (SH3, SH6, SH7).
+  by title through a `menu_item:` label that is an expression. `background` is read since SH3
+  (4.4); `view` is not read yet (SH6); `grants` and `argv` are SH7's (4.5, 4.6, *As built in
+  SH7*).
 
 ### 4.3 Scenes of mounted documents
 
@@ -218,6 +219,30 @@ the §11 caveat.
   is that renderer drawing into the window's texture, and the main view, when the application is
   in front, is that renderer drawing into the window's frame (4.4). A `viewport` widget with
   `scene: { mount: <as> }` is a further view of it.
+- **As built in SH3** (ARIADNE.md §5.18, §6.3, §6.8). `parse_scene_blocks` (loader.cpp) parses a
+  document's and a fragment's scene blocks alike; `expand_load` keeps the fragment's on the mount
+  as `Widget::mount_scene` (`MountScene`, mount_scene.h: its `scene`, `scenes`, `data`, the
+  load:'s `view` and `in_background`; its `keys:` are its grants', `MountGrants::keys`, SH7), and
+  adds its scene window to the fragment's tree: a
+  window `ariadne_scene` titled by its name, with one `viewport` (`scene_window: true`,
+  `fill: true`), shown while `<sub>.ariadne.scene` is `1`. The Runtime binds the mount's
+  datasets at its sub-prefix before its `init:` (a `load:` as it is first drawn, a `mounts:`
+  entry as it opens) and lists the mounts with a scene or datasets
+  (`Runtime::scene_mounts`: every `load:` not under `repeat:` and every open entry, less the
+  quit applications, each with its `hold`). `AppRuntime` realizes each one's scene from that
+  list once a frame (`SceneAdapter::realize_mount(id, scene, scenes, sub_prefix)`, the id its
+  sub-prefix), takes it down when it leaves the list or is parsed again (`clear_mount`), and
+  tells the adapter which worlds hold (`hold_mount`). cvcGL's adapter gives each a SceneGraph at
+  the sub-prefix on a viewport of its own, `mount:<sub>`, whose camera is
+  `<sub>.viewers.main.camera` (`ViewportManager::addSceneViewport`'s new `viewer`), framed on the
+  scene as the main view is; its `scenes:` get theirs (`mount:<sub>|scene.<id>`, state at
+  `<sub>.scenes.<id>`). `SceneViews` resolves a viewport's scene by the scope it is drawn in: a
+  mounted document's viewports find their mount's scene, `scene: { mount: <as> }` the scene at
+  `includes.<as>`, and the scene window's view is the scene's own viewport drawn into the
+  window's texture (no mirror). Not built: a mounted scene's `world:` block (vehicles), its keys
+  (SH7), the main view (SH6), a repeated `load:`'s scene, and a world for a mounted scene on a
+  host without a scene adapter (`ari`: a `mounts:` entry with a scene is refused there, naming
+  `gl.scene`, and a `load:`'s is warned about).
 
 ### 4.4 Where an application's scene is drawn: its window or the main view
 
@@ -290,6 +315,22 @@ nothing else: the SceneGraph, its world and its bodies stay as they are.
   just that one (`shell.apps.<as>.background: hold`). A held world stops stepping while its scene
   is drawn nowhere (not in the main view, and its window closed or collapsed) and goes on when it
   is drawn again. Its `on_tick:` and actions keep running; Quit is what stops them.
+- **As built in SH3.** The world clocks are the app's, by state prefix
+  (`cvc/core/scene_clocks.h`: `add_scene_clock`, `remove_scene_clock`, and
+  `scene_clock(app, prefix)`, the clock of the scene at a prefix or the nearest one above it,
+  else `app.world_clock()`). A mounted scene's clock is made before its world, with its
+  `clock: hz` quantum or the quantum of the clock above it, and its scene drives it each frame
+  (`RealizedScene::scene_world_clock`, a `SceneClockDriver` and `SceneWorld::build` given that
+  clock), so its physics, animations and `<sub>.sim.*` keys are its own; its `scenes:` read it and
+  do not drive it. Node types look the clock up by their bind prefix (cvcGL's water, weather,
+  L-system, world, swarm and vehicle nodes do); a `nav_swarm` node's navigator
+  (`scene_swarm.cpp`) still reads `app.world_clock()`. The shell's setting is the slot's
+  `in_background:` (`shell.ari` binds it to `shell.settings.hold_background`, with no page for it
+  until SH14); an entry's `background` wins over it, and a `load:` takes `in_background:` (its
+  `background:` is the backdrop every widget takes). Drawn nowhere means no view of the scene was
+  drawn in the last frame's walk (`SceneViews::scene_drawn`): its window closed, collapsed or
+  hidden, and no further view drawn. A held world's clock runs no time (`SceneClockDriver::hold`),
+  so its bodies and animations stand still.
 
 **Views drawn into textures (SH2).** Today a view (§5.18) is drawn into the window's frame under
 all of the UI, and its window gets a hole cut in its background so the view shows through
@@ -462,6 +503,79 @@ root:
   under the sub-prefix before its `init:` runs. With no `argv`, its defaults are published. A
   parse error, or a missing `required:` argument, refuses the mount and posts the usage to the
   feed, where a top-level document would print it and exit 2.
+
+**As built in SH7** (4.5 and 4.6; ARIADNE.md §5.6, §5.7, §6.3, §6.8, §13).
+
+- **Tokens.** [`grants.h`](../../inc/cvc/ariadne/grants.h) holds the table (each with a meaning
+  for authors and words for the sheet SH14 shows) and the arithmetic, as pure functions: a
+  `grants:` list is read into a `GrantSet` (`GrantBuilder`: a token, or `{delegate.signals: [...]}`
+  and `{net.origin: [...]}`), bounded by what the granter holds (`bound_grants`), and what a
+  document holds is what it asked for and was granted (`hold_grants`: the `MountGrants` a mount
+  carries, `Widget::grants`). `requires:` entries take `origins:` for `net.origin`. The loader
+  works out a `load:`'s grants as it opens the fragment (before its own `load:`s, which grant out
+  of it), the Runtime a `mounts:` entry's (`MountRequest::grants` and `held_by`, its slot's
+  `grants:` picked by the entry's own `grants`). `check_host_requirements` and the mount's check
+  answer the tokens from those grants: a required token not granted fails a `load:` (the
+  document's load) or refuses a `mounts:` entry, named ("it requires what it is not granted:
+  delegate.keys"). The entry gets `holds` and `net_origins` back.
+- **`(has? NAME)`** answers a token per mount: a program's context takes what its mount holds on
+  the host thread when it is made (its spawned children keep it), the mount's `init:` likewise,
+  and the read lane answers for the scope it reads, once a frame per scope. The document's own
+  scope answers as it would alone.
+- **Differences from the design above.** An optional token not granted does not warn: the
+  document copes by design, `(has? ...)` tells it, and a warning in the shell's feed for every
+  optional ask would be noise (it would also fail `ari test --mounted` where `ari test` passes).
+  The defaults (`extend.tray`, `extend.settings`) hold without being asked for: every loaded
+  application has had its tray icons, and asking would break every document that loads one. Of
+  the extend tokens only `extend.tray` is enforced (a loaded application's tray icons join the
+  tray only while it holds it); `extend.menubar`, `extend.context_menu`, `extend.settings`,
+  `access.*` and `request.*` are answered by `(has? ...)` and checked at mount, and do nothing
+  more until SH9, SH6 and SH14. `grants: { ask: [...] }` warns and grants the defaults (SH9).
+  `Ctrl+Tab` is not bound: a `keys:` binding has no modifiers yet, so the shell cannot bind it;
+  `(app-focus AS)` moves the focus, and the document reads it at `ariadne.focus`.
+- **Input.** `post_input` queues what a mount may take (only while a known mount holds
+  `delegate.keys` or `delegate.pointer`), and the drain routes it after the document's bindings
+  (`route_mount_input`), each as an action in the mount's scope with `event` bound: a key to the
+  focused application (its `on_key:`, its `keys:` bindings at `<sub>.keys.<id>`, seeded as it
+  opens), its release where its press went; none while a text field outside it holds the keyboard
+  or the Keys window waits. The backend says where the keyboard and the pointer are
+  (`Backend::window_focused`, `window_hovered`, `item_has_keyboard`, `reports_focus`), and ImGui
+  and the terminal backends answer them alike: on FTXUI the focus is in the window holding the
+  focused widget, else the one last clicked or raised, the pointer over the window at its cell; on
+  tvision the desktop's current window and the frontmost under the pointer
+  (`FtxuiBackend::set_window_focus`). `InputEvent::ui` marks what the host's UI took: arigl posts
+  what ImGui wants, and `ari` what FTXUI or tvision used (`FtxuiBackend::post_taken`), marked, in
+  place of dropping it, so a focused application's window gets its keys while the document's own
+  handlers still never see them. The pointer over the main view waits for SH6's front
+  application.
+- **Signals.** Without an `on_signal:` of the shell's own, `post_signal` passes an interrupt
+  (SIGINT, SIGQUIT) to the focused application, which takes it over (it returns true, so the host
+  does not end), and a request to end to every application holding `delegate.signals` for it,
+  queued for the next drain, which the hosts run before they end (it returns false). A shell with
+  one passes signals on itself with `(app-signal AS NAME)`. `(app-focus)` and `(app-signal)` are
+  the document's own (a mount's programs get a `PermissionError`) and are taken by the next drain.
+- **Argv.** The loader parses a fragment's `args:` against the argv passed (`MountCommandLine`,
+  `Widget::command_line`) before anything of it is built; the Runtime publishes it at the
+  sub-prefix before the `init:` runs (a static `load:` as the walk first meets it). A `mounts:`
+  entry's refusal carries the usage; a `load:`'s is a load warning, and the load is left out. A
+  module with a command line of its own gets no `args` or `argv` hole.
+- **`net.origin`.** An origin is read as the network policy reads one
+  (`cvc::net::parse_origin_spec`, which SH11's net host reads `net_origins` with), and kept in its
+  form (`Origin::str()`): one it would refuse (a path after it, not http(s)) is refused at grant
+  time, with its reason, since the net host would otherwise fail every request of the mount
+  without a word. The origins a mount holds are on its slot (`MountState::net_origins`, the
+  entry's `net_origins`), worked out with its principal before any of its programs is built, a
+  `remote:` principal's own origin left out (it reaches that anyway). `open_mount` records them
+  with its principal (`ScopePrincipal::net_origins`, SH11's), where the net host reads them; a
+  hot reload that changes them records the new list, for the programs built from then on.
+- **Tests.** `ariadne_grants_test` (the arithmetic, the loader, the Runtime: a refused mount, keys
+  to the focused application only and none while the shell's field has the keyboard, a parent's
+  binding keeping its key, the focus following the focused window, SIGTERM to every granted
+  application and SIGINT to the focused one, a signal list, `app-signal`, argv and a bad one's
+  usage in the feed, `has?` per mount, origins, a static `load:` taking keys, the tray gate, one
+  document's tests alone and mounted, and two apps side by side). `ari test --mounted` runs a
+  document as a shell's application; `ari_grants_alone` and `ari_grants_mounted` run
+  `src/ari/tests/grants_component.ari` both ways.
 
 ### 4.7 Adding to the shell: menus, right-click menus, Settings
 
@@ -751,7 +865,7 @@ shell hosts nicotina beside any other application, remote or not.
   as the program is built, to its principal's network (`net_host_access(app, scope)`, from
   `intrinsics_context::root_path`). `local` gets the launcher's, as before. `remote:<origin>` gets
   its origin and `ScopePrincipal::net_origins`; `file:<dir>` only `net_origins`. That list is
-  the input from SH7's `net.origin` grants; nothing writes it yet.
+  the input from SH7's `net.origin` grants, which `open_mount` records with the principal.
 - **Credentials** ([`credentials.h`](../../inc/cvc/net/credentials.h)): one store, one file, one
   lock, seen through one view per principal (`CredentialStore::for_principal`). Each view has its
   own entries, bindings (the launcher's policy binds only `local`'s names) and renewers. The file's

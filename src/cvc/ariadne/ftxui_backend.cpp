@@ -211,6 +211,33 @@ public:
 
 fx::Element isolated(fx::Element e) { return std::make_shared<Isolated>(std::move(e)); }
 
+// Records the box its child is laid out in. Inside a frame that scrolls, a window's body is laid
+// out past the frame's edges and moved by the frame's scroll, so this box's top-left against the
+// frame's is where the body shows from. (fx::reflect can't tell: it keeps only what shows.)
+class LayoutBox : public fx::Node {
+public:
+  LayoutBox(fx::Element child, fx::Box &box)
+      : fx::Node(fx::Elements{std::move(child)}), layout_(box) {}
+
+  void ComputeRequirement() override {
+    children_[0]->ComputeRequirement();
+    requirement_ = children_[0]->requirement();
+  }
+
+  void SetBox(fx::Box box) override {
+    layout_ = box;
+    fx::Node::SetBox(box);
+    children_[0]->SetBox(box);
+  }
+
+private:
+  fx::Box &layout_;
+};
+
+fx::Decorator layout_box(fx::Box &box) {
+  return [&box](fx::Element e) { return std::make_shared<LayoutBox>(std::move(e), box); };
+}
+
 // §5.20 where a rich text's links are on the screen, as of the frame last drawn: each piece of a
 // link (one a line, for a link that wraps) and its cells. The hit-test reads it (Impl::link_at).
 struct RichHits {
@@ -985,6 +1012,10 @@ struct FtxuiBackend::Impl {
     // and view_h its height and the rows that show, as of the last layout.
     int scroll_top = -1;
     int content_h = 0, view_h = 0;
+    // Hosted (render_window), sideways as well: a host's scroll bar sets scroll_left (-1: it
+    // follows the focus), content_w / view_w the body's width and the columns that show.
+    int scroll_left = -1;
+    int content_w = 0, view_w = 0;
   };
   struct Edit {
     std::string text;
@@ -1160,6 +1191,10 @@ struct FtxuiBackend::Impl {
   std::map<std::string, fx::Elements> win_popups; // hosted: popups by owning window, this walk
   std::map<std::string, int> body_h;              // hosted: each body's last rendered height
   std::string host_window;                        // hosted: the window the current input is for
+  // ARIADNE_SHELL.md 4.6 the window the keyboard focus is in ("" the body outside every window):
+  // the focused widget's, else the one last clicked or raised; hosted, the host's, as is the
+  // window under the pointer (standalone that is the window at ptr_x, ptr_y).
+  std::string focus_win, host_hover;
   long walks = 0;               // walks finished (hosted menus join from the second)
   std::string background;       // the published image drawn behind everything ("" = none)
   cvc::image background_scaled; // that image resampled to the screen's cells
@@ -1626,8 +1661,11 @@ struct FtxuiBackend::Impl {
     if (!focused.empty() && edits.count(focused))
       blur_commit.insert(focused); // the field it leaves commits on the next walk
     focused = id;
-    if (const Item *it = find_item(last, id))
+    if (const Item *it = find_item(last, id)) {
       raise(it->win);
+      if (!opt.hosted)
+        focus_win = it->win;
+    }
   }
 
   void focus_step(int dir) {
@@ -1646,7 +1684,7 @@ struct FtxuiBackend::Impl {
     set_focus(order[static_cast<std::size_t>(i)]);
     // Moved by the keys: its window follows the focus again, however the wheel left it.
     if (const Item *it = find_item(last, focused); it && windows.count(it->win))
-      windows[it->win].scroll_top = -1;
+      windows[it->win].scroll_top = windows[it->win].scroll_left = -1;
   }
 
   // Scroll window `win`'s body `dir` notches (3 rows each, up < 0), from where it shows now.
@@ -2356,6 +2394,8 @@ struct FtxuiBackend::Impl {
         return;
       }
     const std::string win = opt.hosted ? host_window : window_at(x, y);
+    if (!opt.hosted)
+      focus_win = win; // a click puts the focus in its window, or outside every one (4.6)
     if (!win.empty() && !opt.hosted) { // a hosted window's chrome is the host's
       raise(win);
       if (shown.closable.count(win) && on_title("winx|" + win)) {
@@ -3143,8 +3183,10 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
   // Raised (focus_next_window): to the top of the stack, or, hosted, the host is told to.
   const bool raise = m.raise_next;
   m.raise_next = false;
-  if (raise && !m.opt.hosted)
+  if (raise && !m.opt.hosted) {
     m.raise(wid);
+    m.focus_win = wid;
+  }
   // Keep it on screen where it is DRAWN, never by moving where it is placed: a frame drawn on a
   // momentarily tiny screen (a terminal or browser page before its first resize) must not pile
   // every window into the corner for good.
@@ -3209,6 +3251,24 @@ WindowGeom FtxuiBackend::window_geometry() const {
   return g;
 }
 
+bool FtxuiBackend::reports_focus() const { return true; }
+
+bool FtxuiBackend::window_focused() const {
+  const Impl &m = *m_;
+  return !m.last_window.empty() && m.last_window == m.focus_win;
+}
+
+bool FtxuiBackend::window_hovered() const {
+  const Impl &m = *m_;
+  return !m.last_window.empty() &&
+         m.last_window == (m.opt.hosted ? m.host_hover : m.window_at(m.ptr_x, m.ptr_y));
+}
+
+bool FtxuiBackend::item_has_keyboard() const {
+  const Impl &m = *m_;
+  return !m.last_item.empty() && m.has_focus(m.last_item);
+}
+
 void FtxuiBackend::end_window() {
   Impl &m = *m_;
   Impl::Frame f = m.pop();
@@ -3265,7 +3325,7 @@ void FtxuiBackend::end_window() {
   Impl::Win &wm = m.windows[f.id];
   wm.content_h = content_h;
   wm.view_h = scroll_y ? win_h - 2 - (scroll_x ? 1 : 0) : 0;
-  body = body | fx::reflect(m.boxes["wbody|" + f.id]);
+  body = body | layout_box(m.boxes["wbody|" + f.id]);
   if (scroll_y && wm.scroll_top >= 0) {
     wm.scroll_top = std::min(wm.scroll_top, std::max(0, content_h - wm.view_h));
     body = Impl::scrolled(body, wm.scroll_top, wm.view_h);
@@ -3980,6 +4040,17 @@ void FtxuiBackend::separator() {
 }
 
 bool FtxuiBackend::button(const char *label) { return button_with(label, ButtonLook{}); }
+
+bool FtxuiBackend::table_header(const std::string &label, int dir, bool sortable) {
+  Impl &m = *m_;
+  const std::string id = m.uid("th|" + label);
+  const bool hit = sortable && m.activated(id);
+  fx::Element el = text_block(table_header_text(label, dir, unicode_glyphs())) | fx::bold;
+  if (sortable && m.has_focus(id))
+    el = el | fx::inverted;
+  m.leaf(id, sortable, el);
+  return hit;
+}
 
 // §5.27 a chosen button is [>label<] in bold, as wide as [ label ], so choosing one moves nothing.
 // A picture (look.icon) isn't drawn: a button is its label in a terminal.
@@ -5096,19 +5167,36 @@ TermRows FtxuiBackend::render_window(const std::string &id, int width, int heigh
   if (b == m.last.bodies.end() || width <= 0 || height <= 0)
     return rows;
   m.body_h[id] = height;
-  // The wheel's scroll, as in a window of our own (end_window): the host's rows are the view.
+  // The wheel's scroll, as in a window of our own (end_window): the host's cells are the view.
+  // A body wider than them scrolls sideways too, under the host's scroll bar (scroll_window_to).
   fx::Element body = b->second.body;
   if (body) {
     body->ComputeRequirement();
     Impl::Win &w = m.windows[id];
+    w.content_w = body->requirement().min_x;
     w.content_h = body->requirement().min_y;
+    w.view_w = width;
     w.view_h = height;
-    body = body | fx::reflect(m.boxes["wbody|" + id]);
-    if (w.scroll_top >= 0 && w.content_h > height) {
-      w.scroll_top = std::min(w.scroll_top, w.content_h - height);
-      body = Impl::scrolled(body, w.scroll_top, height);
+    const bool tall = w.content_h > height, wide = w.content_w > width;
+    if (!tall)
+      w.scroll_top = -1;
+    if (!wide)
+      w.scroll_left = -1;
+    if (w.scroll_top >= 0 || w.scroll_left >= 0) {
+      // Moved on one axis: the other stays where it shows now (it no longer follows the focus,
+      // which would pull the moved one back).
+      const HostedScroll now = window_scroll(id);
+      if (tall)
+        w.scroll_top = std::min(w.scroll_top >= 0 ? w.scroll_top : now.top, w.content_h - height);
+      if (wide)
+        w.scroll_left =
+            std::min(w.scroll_left >= 0 ? w.scroll_left : now.left, w.content_w - width);
     }
-    body = body | fx::yframe | fx::reflect(m.boxes["wview|" + id]);
+    body = body | layout_box(m.boxes["wbody|" + id]);
+    if (w.scroll_top >= 0 || w.scroll_left >= 0) // a frame centres the focus: half a view on
+      body = body | fx::focusPosition(std::max(0, w.scroll_left) + (width - 1) / 2,
+                                      std::max(0, w.scroll_top) + (height - 1) / 2);
+    body = body | (wide ? fx::frame : fx::yframe) | fx::reflect(m.boxes["wview|" + id]);
   }
   fx::Elements stack{body ? body : fx::emptyElement()};
   for (const fx::Element &p : b->second.popups)
@@ -5137,9 +5225,40 @@ TermRows FtxuiBackend::render_window(const std::string &id, int width, int heigh
   return rows;
 }
 
+FtxuiBackend::HostedScroll FtxuiBackend::window_scroll(const std::string &id) const {
+  const Impl &m = *m_;
+  HostedScroll s;
+  const auto w = m.windows.find(id);
+  if (w == m.windows.end())
+    return s;
+  s.content_w = w->second.content_w;
+  s.content_h = w->second.content_h;
+  s.view_w = w->second.view_w;
+  s.view_h = w->second.view_h;
+  // The body's box is its whole layout, moved by the frame's scroll (layout_box); the view's is
+  // what shows.
+  const auto body = m.boxes.find("wbody|" + id), view = m.boxes.find("wview|" + id);
+  if (body != m.boxes.end() && view != m.boxes.end()) {
+    s.left = std::max(0, view->second.x_min - body->second.x_min);
+    s.top = std::max(0, view->second.y_min - body->second.y_min);
+  }
+  return s;
+}
+
+void FtxuiBackend::scroll_window_to(const std::string &id, int left, int top) {
+  Impl::Win &w = m_->windows[id];
+  w.scroll_left = std::max(0, left);
+  w.scroll_top = std::max(0, top);
+}
+
 bool FtxuiBackend::feed_window(Runtime &rt, const std::string &id, const TermEvent &ev) {
   m_->host_window = id;
   return feed(rt, ev);
+}
+
+void FtxuiBackend::set_window_focus(const std::string &focused, const std::string &hovered) {
+  m_->focus_win = focused;
+  m_->host_hover = hovered;
 }
 
 void FtxuiBackend::activate_menu_item(Runtime &rt, const std::string &item_id) {
@@ -5475,35 +5594,65 @@ FtxuiBackend::RunExit FtxuiBackend::run(Runtime &rt, const RunOptions &opts) {
 
 FtxuiBackend::RunExit FtxuiBackend::run(AppRuntime &app) { return run(app, RunOptions{}); }
 
-void FtxuiBackend::forward_to_document(AppRuntime &app, const TermEvent &e) const {
-  const int cw = m_->opt.cell_px_w, ch = m_->opt.cell_px_h;
-  // Keys carry SDL's modifier bits (shift 0x1, ctrl 0x40, alt 0x100) and go as a press + release
-  // pair (a terminal reports no key-up).
+namespace {
+
+// A terminal event as the Runtime's input: keys with SDL's modifier bits (shift 0x1, ctrl 0x40,
+// alt 0x100) as a press + release pair (a terminal reports no key-up), pointer events at the
+// cell's centre in px.
+std::vector<InputEvent> input_events(const TermEvent &e, int cw, int ch, bool ui) {
+  std::vector<InputEvent> out;
   if (e.kind != TermEvent::Kind::Mouse) {
     if (e.key.empty())
-      return;
-    const int mods = (e.shift ? 0x1 : 0) | (e.ctrl ? 0x40 : 0) | (e.alt ? 0x100 : 0);
-    app.post_key(true, e.key, mods);
-    app.post_key(false, e.key, mods);
-    return;
+      return out;
+    InputEvent k;
+    k.kind = InputEvent::Kind::KeyDown;
+    k.key = e.key;
+    k.mods = (e.shift ? 0x1u : 0u) | (e.ctrl ? 0x40u : 0u) | (e.alt ? 0x100u : 0u);
+    k.ui = ui;
+    out.push_back(k);
+    k.kind = InputEvent::Kind::KeyUp;
+    out.push_back(k);
+    return out;
   }
-  const double x = e.x * cw + cw / 2.0, y = e.y * ch + ch / 2.0;
+  InputEvent p;
+  p.x = static_cast<float>(e.x * cw + cw / 2.0);
+  p.y = static_cast<float>(e.y * ch + ch / 2.0);
+  p.ui = ui;
   switch (e.mouse) {
   case TermEvent::Mouse::Press:
-    app.post_pointer(static_cast<int>(InputEvent::Kind::MouseButtonDown), x, y, 0, 0, e.button, 1);
+    p.kind = InputEvent::Kind::MouseButtonDown;
+    p.button = e.button;
+    p.clicks = 1;
     break;
   case TermEvent::Mouse::Release:
-    app.post_pointer(static_cast<int>(InputEvent::Kind::MouseButtonUp), x, y, 0, 0, e.button, 1);
+    p.kind = InputEvent::Kind::MouseButtonUp;
+    p.button = e.button;
+    p.clicks = 1;
     break;
   case TermEvent::Mouse::Move:
-    app.post_pointer(static_cast<int>(InputEvent::Kind::MouseMove), x, y, 0, 0, e.button, 0);
+    p.kind = InputEvent::Kind::MouseMove;
+    p.button = e.button;
     break;
   case TermEvent::Mouse::WheelUp:
   case TermEvent::Mouse::WheelDown:
-    app.post_pointer(static_cast<int>(InputEvent::Kind::MouseWheel), x, y, 0,
-                     e.mouse == TermEvent::Mouse::WheelUp ? 1.0 : -1.0, 0, 0);
+    p.kind = InputEvent::Kind::MouseWheel;
+    p.dy = e.mouse == TermEvent::Mouse::WheelUp ? 1.0f : -1.0f;
     break;
   }
+  out.push_back(p);
+  return out;
+}
+
+} // namespace
+
+void FtxuiBackend::forward_to_document(AppRuntime &app, const TermEvent &e) const {
+  for (const InputEvent &ev : input_events(e, m_->opt.cell_px_w, m_->opt.cell_px_h, false))
+    app.runtime().post_input(ev);
+}
+
+void FtxuiBackend::post_taken(Runtime &rt, const TermEvent &e) const {
+  for (const InputEvent &ev : input_events(e, m_->opt.cell_px_w, m_->opt.cell_px_h, true))
+    rt.post_input(ev);
 }
 
 FtxuiBackend::RunExit FtxuiBackend::run(AppRuntime &app, const RunOptions &opts) {
@@ -5566,6 +5715,7 @@ void FtxuiBackend::text_value_colored(const char *, const std::string &, const f
 void FtxuiBackend::begin_text_color(const float[3]) {}
 void FtxuiBackend::end_text_color() {}
 HeatmapEvent FtxuiBackend::heatmap(const char *, const HeatmapSpec &) { return {}; }
+bool FtxuiBackend::table_header(const std::string &, int, bool) { return false; }
 RichTextEvent FtxuiBackend::rich_text(const std::vector<TextRun> &, const RichTextOptions &) {
   return {};
 }
@@ -5659,6 +5809,8 @@ std::vector<FtxuiBackend::HostedTrayIcon> FtxuiBackend::hosted_tray() const { re
 bool FtxuiBackend::hosted_root() const { return false; }
 std::string FtxuiBackend::tooltip() const { return {}; }
 TermRows FtxuiBackend::render_window(const std::string &, int, int) { return {}; }
+FtxuiBackend::HostedScroll FtxuiBackend::window_scroll(const std::string &) const { return {}; }
+void FtxuiBackend::scroll_window_to(const std::string &, int, int) {}
 bool FtxuiBackend::feed_window(Runtime &, const std::string &, const TermEvent &) { return false; }
 void FtxuiBackend::activate_menu_item(Runtime &, const std::string &) {}
 FtxuiBackend::HostedContextMenu FtxuiBackend::hosted_context_menu() const { return {}; }
@@ -5677,6 +5829,12 @@ FtxuiBackend::RunExit FtxuiBackend::run(Runtime &, const RunOptions &) { return 
 FtxuiBackend::RunExit FtxuiBackend::run(AppRuntime &) { return {}; }
 FtxuiBackend::RunExit FtxuiBackend::run(AppRuntime &, const RunOptions &) { return {}; }
 void FtxuiBackend::forward_to_document(AppRuntime &, const TermEvent &) const {}
+void FtxuiBackend::post_taken(Runtime &, const TermEvent &) const {}
+void FtxuiBackend::set_window_focus(const std::string &, const std::string &) {}
+bool FtxuiBackend::reports_focus() const { return false; }
+bool FtxuiBackend::window_focused() const { return false; }
+bool FtxuiBackend::window_hovered() const { return false; }
+bool FtxuiBackend::item_has_keyboard() const { return false; }
 bool FtxuiBackend::available() { return false; }
 
 #endif
@@ -5688,7 +5846,9 @@ void FtxuiBackend::route(Runtime &rt, const TermEvent &ev,
     unhandled(ev);
     return;
   }
-  if (!feed(rt, ev) && !(background && background(ev)) && unhandled)
+  if (feed(rt, ev))
+    post_taken(rt, ev); // never the document's; a mounted application's, if it holds it (4.6)
+  else if (!(background && background(ev)) && unhandled)
     unhandled(ev);
 }
 

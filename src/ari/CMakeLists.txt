@@ -76,9 +76,9 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
       target_link_libraries(arix PRIVATE cvc)
     endif()
     cvc_ariadne_python_host(arix)
-    # ... with WebAssembly guests where wasmtime's C API is found (src/ariadne_wasm); with
-    # -DARI_WITH_WASM=ON a missing one is a configure error.
-    option(ARI_WITH_WASM "arix requires WebAssembly guests (wasmtime's C API)" OFF)
+    # ... with WebAssembly guests where a runtime is found (src/ariadne_wasm: wasmtime's C API, or
+    # WAMR's where there is no wasmtime); with -DARI_WITH_WASM=ON a missing one is a configure error.
+    option(ARI_WITH_WASM "arix requires WebAssembly guests (wasmtime's or WAMR's C API)" OFF)
     include("${CMAKE_CURRENT_LIST_DIR}/../ariadne_wasm/ariadne_wasm.cmake")
     cvc_find_ariadne_wasm(ARI_WITH_WASM)
     if(CVC_ARIADNE_WASM_FOUND)
@@ -272,8 +272,17 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
            COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/processes_component.ari"
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  # Asks and grants, input and argv (docs/roadmap/ARIADNE_SHELL.md 4.5, 4.6): one document's tests
+  # pass on its own and mounted as a shell's application (ari test --mounted), which grants it what
+  # it would hold alone (tests/grants_component.ari).
+  add_test(NAME ari_grants_alone
+           COMMAND ari test "${CMAKE_CURRENT_SOURCE_DIR}/tests/grants_component.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  add_test(NAME ari_grants_mounted
+           COMMAND ari test --mounted "${CMAKE_CURRENT_SOURCE_DIR}/tests/grants_component.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(ari_docset ari_url_document ari_chat_component ari_processes_component
-                       ari_rich_text PROPERTIES
+                       ari_rich_text ari_grants_alone ari_grants_mounted PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 endif()
 
@@ -387,6 +396,13 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/reopen_refit_test.sh" $<TARGET_FILE:ari>
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/reopen_refit.ari" ${_backend})
       set_tests_properties(ari_run_reopen_refit_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # The mouse wheel over a window whose content is taller than it (tests/wheel_scroll.ari),
+      # beside the window in front: it scrolls the window under the pointer, and on tvision that
+      # window has a scroll bar on its frame.
+      add_test(NAME ari_run_wheel_scroll_${_backend}
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/wheel_scroll_test.sh" $<TARGET_FILE:ari>
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/wheel_scroll.ari" ${_backend})
+      set_tests_properties(ari_run_wheel_scroll_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
       # A right-click menu (§5.30, tests/context_menu.ari) opened by the key a terminal sends for
       # Shift+F10, worked with Down, Enter and Esc; an item runs with the menu's event.
       add_test(NAME ari_run_context_menu_${_backend}

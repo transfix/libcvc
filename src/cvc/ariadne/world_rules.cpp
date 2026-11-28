@@ -382,6 +382,22 @@ std::string parse_vehicle_starts(const Value &v, std::vector<vehicle_start> &out
       } else if (k == "collide") {
         if (!boolean(x, at + " collide:", s.collide, why))
           return why;
+      } else if (k == "righting") {
+        // A word, true (after 2 s) or false, or seconds (on after that long; 0 off): 1 is a
+        // second, not true.
+        constexpr std::string_view words[] = {"true", "yes", "on", "false", "no", "off"};
+        if (x.is_scalar() &&
+            std::find(std::begin(words), std::end(words), x.scalar) != std::end(words)) {
+          if (!boolean(x, at + " righting:", s.righting, why))
+            return why;
+        } else {
+          double after = 0.0;
+          if (!number(x, at + " righting:", after, why) || !(after >= 0.0) || !std::isfinite(after))
+            return at + " righting: expects true, false or seconds (0 or more)";
+          s.righting = after > 0.0;
+          if (s.righting)
+            s.righting_after = after;
+        }
       } else if (k == "count" || k == "team" || k == "seed") {
         double n = 0.0;
         if (!number(x, at + " " + k + ":", n, why))
@@ -440,7 +456,7 @@ std::string parse_vehicle_starts(const Value &v, std::vector<vehicle_start> &out
                std::to_string(kMaxVehicleStartCount) + " (name a fleet: for more)";
       for (const auto &[k, x] : item.entries)
         if (k == "spawn" || k == "seed" || k == "rally" || k == "colors" || k == "keys" ||
-            k == "sense" || k == "belief" || k == "metric" || k == "collide" ||
+            k == "sense" || k == "belief" || k == "metric" || k == "collide" || k == "righting" ||
             (k == "policy" && x.is_map()))
           warn(warnings, at + " " + k + ": is a fleet's (fleet: names one), ignored");
         else if (k == "plant" && (x.is_seq() || x.is_map()))
@@ -459,6 +475,8 @@ std::string parse_vehicle_starts(const Value &v, std::vector<vehicle_start> &out
       s.keys = plain.keys;
       s.sense = plain.sense;
       s.belief = plain.belief;
+      s.righting = plain.righting;
+      s.righting_after = plain.righting_after;
       if (!s.policy_path.empty() || !s.policy_sha256.empty() || !s.policy_data.empty()) {
         s.policy = plain.policy;
         s.policy_path = plain.policy_path;
@@ -1099,8 +1117,12 @@ std::string check_world_rules(const world_rules &r) {
   for (const spawn_point &sp : r.spawns.points) {
     if (!std::isfinite(sp.x) || !std::isfinite(sp.y) || !std::isfinite(sp.heading))
       return "spawns: a point's at: and heading: must be finite";
-    if (!sp.archetype.empty() && !vehicles.count(sp.archetype))
-      return "spawns: a point names vehicle '" + sp.archetype + "', which vehicles: does not offer";
+    bool avatar = sp.archetype == "avatar";
+    for (const avatar_archetype &a : r.archetypes)
+      avatar = avatar || sp.archetype == a.id;
+    if (!sp.archetype.empty() && !avatar && !vehicles.count(sp.archetype))
+      return "spawns: a point names '" + sp.archetype +
+             "', which is neither a vehicle vehicles: offers nor avatar or an avatar archetype";
   }
 
   const avatar_policy &p = r.policy;
