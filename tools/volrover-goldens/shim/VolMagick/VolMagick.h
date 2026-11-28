@@ -8,6 +8,9 @@
 #ifndef VOLROVER_GOLDENS_SHIM_VOLMAGICK_H
 #define VOLROVER_GOLDENS_SHIM_VOLMAGICK_H
 
+// <cmath> as the real VolMagick's headers include it: legacy TightCocone's header uses M_PI and
+// includes nothing else that defines it (MSVC's build defines _USE_MATH_DEFINES; GCC needs <cmath>).
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
