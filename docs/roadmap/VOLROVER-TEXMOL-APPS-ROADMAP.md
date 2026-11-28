@@ -339,8 +339,8 @@ continues from that plan's P11.
     download it directly from cvcpkg so it doesn't need to be packaged with the demo". Asked whether
     to add them to V11a and the roadmap: "Yes, do both".
     - **One noarch data package per patient:** `cvc/fumpe-pat001`, `-pat002`, `-pat005`, `-pat021`
-      and `-pat024`. A `data:` block downloads a whole archive before `path:` filters it, so per-case
-      packages keep a demo to one download (31–47 MB as figshare serves the cases).
+      and `-pat024`. A `data:` block downloads a whole archive before `path:` filters it, so
+      per-case packages keep a demo to one download (31–47 MB as figshare serves the cases).
     - **Each holds three things:**
       - the CT, as a volume libcvc's `volume` decoder reads;
       - that patient's clot mask, on the same grid;
@@ -362,8 +362,8 @@ continues from that plan's P11.
       masks to view, filter (V0) and segment.
     - **Order and publishing:**
       - the go/stop report doesn't wait for the packages, and the recipes can be a PR of their own;
-      - publishing them to cvcpkg.org's public `cvc` org needs Joe's OK at that step, after a dry-run
-        pack reports each package's size and contents.
+      - publishing them to cvcpkg.org's public `cvc` org needs Joe's OK at that step, after a
+        dry-run pack reports each package's size and contents.
   - **V11b–V11d, if it goes:**
     - V11b: the EM material classification as a `cvc::volume` job, useful beyond CT, with each
       cluster's role found from the data rather than by a fixed index;
