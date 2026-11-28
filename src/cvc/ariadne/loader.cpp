@@ -1581,8 +1581,8 @@ CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ct
 // docs/roadmap/ARIADNE_SHELL.md 4.14 `contributes:` (a document's or a fragment's): its `settings:`
 // pages, each `{ page, section, children }` (widgets of its own) or `{ page, section, root, ... }`
 // (a settings: widget over subtrees of its own; filter:, groups:, search: as that widget takes
-// them). `menus:` and `context_menus:` are SH9's, not built: they warn. Null when it adds no page.
-CVC_ARI_NOINLINE std::shared_ptr<const SettingsPages>
+// them). `menus:` and `context_menus:` are SH9's, not built: they warn. Null when it adds nothing.
+CVC_ARI_NOINLINE std::shared_ptr<const Contributions>
 parse_contributes(Ctx &ctx, const YAML::Node &n, const std::string &where) {
   if (!n || n.IsNull())
     return nullptr;
@@ -1590,7 +1590,7 @@ parse_contributes(Ctx &ctx, const YAML::Node &n, const std::string &where) {
     ctx.warn("ari: " + where + "contributes: must be a map (settings:) — ignored");
     return nullptr;
   }
-  auto out = std::make_shared<SettingsPages>();
+  auto out = std::make_shared<Contributions>();
   for (const auto &kv : n) {
     const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
     if (key == "menus" || key == "context_menus") {
@@ -1638,7 +1638,7 @@ parse_contributes(Ctx &ctx, const YAML::Node &n, const std::string &where) {
       out->pages.push_back(std::move(page));
     }
   }
-  if (out->pages.empty())
+  if (out->pages.empty() && out->menus.empty() && out->context_menus.empty())
     return nullptr;
   return out;
 }
@@ -3353,7 +3353,7 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
                ": is ignored — the main window is the outermost document's");
   if (frag.IsMap() && frag["contributes"]) {
     const std::size_t seen = sub.warnings.size();
-    w.settings_pages = parse_contributes(sub, frag["contributes"], "load '" + uri + "': ");
+    w.contributes = parse_contributes(sub, frag["contributes"], "load '" + uri + "': ");
     for (std::size_t i = seen; i < sub.warnings.size(); ++i)
       ctx.warn(sub.warnings[i]);
   }
@@ -5805,7 +5805,7 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
         r.root.front.clear();
       }
     }
-    r.root.settings_pages = parse_contributes(ctx, doc["contributes"], "");
+    r.root.contributes = parse_contributes(ctx, doc["contributes"], "");
   }
   // §6.7 a document nested deeper than the loader goes fails: its parse stopped at the first
   // widget past the limit.

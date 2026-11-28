@@ -268,7 +268,7 @@ struct TextRunSpec {
 
 struct MountsSpec;     // Kind::Mounts's slot, below
 struct MainWindowSpec; // a document's main_window: block (main_window.h)
-struct SettingsPages;  // the pages a document's contributes: settings: adds, below
+struct Contributions;  // what a document's contributes: adds, below
 
 // §5.3 a `state:` block's seeds, in document order: each a path (relative to the prefix it is
 // written under, or app-root-absolute with a leading '/') and the text written there.
@@ -651,9 +651,10 @@ struct WidgetNode {
   // without one) and its `front:` key, which names the application in the main view.
   std::shared_ptr<const MainWindowSpec> main_window;
   std::string front;
-  // ... on the document's root and on a mount wrapper: the settings pages its `contributes:
-  // settings:` adds, which an `app_settings:` widget shows while it runs. Null when it adds none.
-  std::shared_ptr<const SettingsPages> settings_pages;
+  // ... on the document's root and on a mount wrapper: what its `contributes:` adds (its settings
+  // pages, which an `app_settings:` widget shows while it runs; SH9's menus and right-click menus).
+  // Null when it adds nothing.
+  std::shared_ptr<const Contributions> contributes;
 
   // §6.6 functions: set on the document's root and on every mount wrapper, null elsewhere. The
   // programs started inside this subtree (on: actions, the mount's init:) run with these
@@ -779,8 +780,17 @@ struct SettingsPage {
   std::string section = "applications";
   Widget body; // a group: the page's own widgets, or one settings: widget over its roots
 };
-struct SettingsPages {
+// ARIADNE_SHELL.md 4.7 items a document's `contributes:` adds to a menu of the document that loads
+// it (`menus:`, by the menu's title) or to a right-click menu (`context_menus:`, by its id). SH9's.
+struct ContributedMenu {
+  std::string name;
+  std::vector<Widget> items;
+};
+// Everything a document's `contributes:` adds (4.7, 4.14).
+struct Contributions {
   std::vector<SettingsPage> pages;
+  std::vector<ContributedMenu> menus;
+  std::vector<ContributedMenu> context_menus;
 };
 
 // §5.30 `w` with a right-click menu of `items` (named `id`, "" for none).

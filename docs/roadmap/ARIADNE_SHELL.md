@@ -1144,12 +1144,16 @@ contributes:
 - **The gate.** `(app-request-view)` and `(app-view)` are bound with the mounts verbs. The gate's
   state (`MainViewGate`: the block and `front:` as resolved, which application a request put in
   front, each application's ask) is shared with the verbs, which run on the programs' threads, and
-  refreshed each frame. The *Allow* notice's click is an application event (`mainview:<scope>`).
+  refreshed each frame. One function writes `front:`, `set_front(gate, app, id, by_request)`
+  (`give_back_front` takes an application out), so SH6's menu items and Escape count as the user's
+  choice through it. The *Allow* notice's click is an application event (`mainview:<scope>`).
   `quit_app` (so Close and Restart too) empties `front:` when it names the application. The mirror
   has `ariadne.apps.<id>.front` and `.main_view`.
-- **Pages.** The loader keeps `contributes: settings:` as `Widget::settings_pages` (each page's
-  body a group of its widgets, or one `settings:` widget over its `root:`), on the root and on a
-  mount wrapper; `plan_windows_menu` lists the mounts that have pages, and `app_settings:`
+- **Pages.** The loader keeps `contributes:` as `Widget::contributes` (`Contributions`: its
+  `settings:` pages, each page's body a group of its widgets or one `settings:` widget over its
+  `root:`, and the `menus:` and `context_menus:` SH9 fills), on the root and on a mount wrapper;
+  `plan_windows_menu` lists the mounts that contribute (`contributors`, each with the prefix of the
+  document that loads it), and `app_settings:`
   (`Kind::AppSettings`) draws them under `Backend::begin_section` (ImGui's collapsing header), each
   in its application's scope (`push_scope`), the `mounts:` entries in the order they opened
   (`MountSlot::opened`).

@@ -467,15 +467,27 @@ TEST(MainWindowRuntime, EachKindIsHandedToTheBackend) {
   EXPECT_EQ(be.drawn[0].image, "");
   // With a player: its newest frame, as a published picture, from a silent looping player.
   media::PlayerSource made;
-  media::register_player_factory(app, [&made](const media::PlayerSource &src) {
+  OneFramePlayer *live = nullptr;
+  media::register_player_factory(app, [&made, &live](const media::PlayerSource &src) {
     made = src;
-    return std::make_unique<OneFramePlayer>();
+    auto p = std::make_unique<OneFramePlayer>();
+    live = p.get();
+    return p;
   });
   put(app, "ui.desk.desk.mw.video.src", "file:///nowhere/sea2.webm");
   ASSERT_TRUE(pump_until(rt, [&] { return !be.drawn.empty() && !be.drawn[0].image.empty(); }))
       << "no frame";
   EXPECT_TRUE(made.loop && made.muted && !made.audio) << "silent and looping by default";
   EXPECT_EQ(made.uri, "file:///nowhere/sea2.webm");
+  // It plays only while it is shown: another kind pauses it, and it plays again when it is back.
+  ASSERT_NE(live, nullptr);
+  EXPECT_EQ(live->state(), media::PlayerState::Playing);
+  put(app, "ui.desk.desk.mw.show", "color");
+  rt.render();
+  EXPECT_EQ(live->state(), media::PlayerState::Paused) << "not shown, so paused";
+  put(app, "ui.desk.desk.mw.show", "video");
+  EXPECT_TRUE(pump_until(rt, [&] { return live->state() == media::PlayerState::Playing; }))
+      << "shown again, so it plays";
   media::register_player_factory(app, nullptr);
 
   // scene: the host's main view; this Runtime has no scene adapter, so the colour stands in.

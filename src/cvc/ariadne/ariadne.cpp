@@ -1665,6 +1665,24 @@ std::string outer_app_scope(const std::string &doc, const std::string &scope) {
 std::string app_id_of(const std::string &app_scope) {
   return app_scope.substr(app_scope.rfind(cvc::state::SEPARATOR[0]) + 1);
 }
+// 4.14 the one writer of the document's front: key (call with g.m held): application `id` in front,
+// "" for none. `by_request` says an application's request put it there, so an override set to
+// never sends it back; otherwise it is the user's choice, which nothing sends back. Does nothing
+// without a front: key.
+void set_front(MainViewGate &g, cvc::app &app, const std::string &id, bool by_request) {
+  if (g.front_key.empty())
+    return;
+  write<std::string>(app, g.front_key, id);
+  g.by_request = by_request ? id : std::string();
+}
+// Application `id` out of the main view if it is there, and no longer there by request (call with
+// g.m held).
+void give_back_front(MainViewGate &g, cvc::app &app, const std::string &id) {
+  if (!g.front_key.empty() && read_string(app, g.front_key) == id)
+    set_front(g, app, std::string(), false);
+  else if (g.by_request == id)
+    g.by_request.clear();
+}
 // 4.14 an application's request to take over the main window: `holds` says it holds
 // request.main_view; the document's override answers. Returns granted, asked or refused.
 std::string request_main_view(cvc::app &app, MainViewGate &g, const std::string &doc_prefix,
@@ -1683,8 +1701,7 @@ std::string request_main_view(cvc::app &app, MainViewGate &g, const std::string 
   MainViewGate::Ask &ask = g.asks[app_scope];
   const std::string id = app_id_of(app_scope);
   if (ov == MainWindowOverride::Always || ask.allowed) {
-    write<std::string>(app, g.front_key, id);
-    g.by_request = id;
+    set_front(g, app, id, true);
     return "granted";
   }
   // Ask the user, once while the question stands: a dismissed notice may be asked again.
@@ -2722,13 +2739,15 @@ struct Runtime::Impl {
       std::string name_bind;
     };
     std::vector<App> apps;
-    // ARIADNE_SHELL.md 4.14 the mounts that add settings pages, in tree order (a mounts: entry's
-    // after its slot), each with its composed prefix, for app_settings: to draw.
-    struct PageApp {
+    // ARIADNE_SHELL.md 4.7, 4.14 the mounts whose contributes: adds something, in tree order (a
+    // mounts: entry's after its slot), each with its composed prefix and the prefix of the document
+    // that loads it: app_settings: draws their pages, SH9 their menus and right-click menus.
+    struct Contributor {
       const Widget *mount = nullptr;
       std::string scope;
+      std::string parent_scope;
     };
-    std::vector<PageApp> pages;
+    std::vector<Contributor> contributors;
   };
   WindowsMenuPlan windows_menu;
   int menubar_depth = 0;           // > 0 while a menubar's items are being drawn
@@ -5925,8 +5944,8 @@ void Runtime::Impl::plan_windows_menu() {
         v.mount = &w;
         v.mount_scope = inner;
         v.mount_parent = scope;
-        if (w.settings_pages) // ARIADNE_SHELL.md 4.14 its pages, for app_settings:
-          p.pages.push_back({&w, inner});
+        if (w.contributes) // ARIADNE_SHELL.md 4.7, 4.14 what it adds
+          p.contributors.push_back({&w, inner, scope});
       }
       const Widget *const mount = v.mount;
       const std::string &mount_scope = v.mount_scope;
@@ -7158,9 +7177,15 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
     ps.muted = as_video ? mw.video_muted : true;
     ps.audio = !ps.muted;
     PlayerSlot &p = player_slot("main_window#" + ref, ps);
-    if (p.player && !p.autoplay_done && p.state == media::PlayerState::Ready) {
-      p.autoplay_done = true;
-      p.player->play();
+    // It has no controls, so it plays whenever it is shown: once its player is ready, and again
+    // when it is back (players_end_walk paused it while it was not drawn, as while another kind
+    // was chosen or an application had the main window).
+    if (p.player) {
+      const media::PlayerState st = p.player->state();
+      if (st == media::PlayerState::Ready || st == media::PlayerState::Paused) {
+        p.autoplay_done = true;
+        p.player->play();
+      }
     }
     if (player_frame(p, 1920, 0, ImageFit::Contain, ImageShape::Rect, steady_seconds()))
       return p.frame_name;
@@ -7196,10 +7221,9 @@ void Runtime::Impl::emit_main_window() {
     g.look_key = spec && !spec->bind.empty() ? resolve_bind(prefix, spec->bind) : std::string();
     g.front_key = front_key;
     // Set to never: an application a request put in front goes back; one the user put there stays.
-    if (look.override == MainWindowOverride::Never && !g.by_request.empty() && !front_key.empty()) {
-      if (read_string(app, front_key) == g.by_request)
-        write<std::string>(app, front_key, std::string());
-      g.by_request.clear();
+    if (look.override == MainWindowOverride::Never && !g.by_request.empty()) {
+      const std::string sent_back = g.by_request; // a copy: giving it back clears by_request
+      give_back_front(g, app, sent_back);
     }
   }
   // What this host draws of it, mirrored for a Settings page to say when it is not what was asked.
@@ -7237,11 +7261,7 @@ void Runtime::Impl::emit_main_window() {
 void Runtime::Impl::release_front(const std::string &sub) {
   std::lock_guard<std::mutex> lock(view_gate_->m);
   ViewGate &g = *view_gate_;
-  const std::string id = app_id_of(sub);
-  if (!g.front_key.empty() && read_string(app, g.front_key) == id)
-    write<std::string>(app, g.front_key, std::string());
-  if (g.by_request == id)
-    g.by_request.clear();
+  give_back_front(g, app, app_id_of(sub));
   if (const auto it = g.asks.find(sub); it != g.asks.end()) {
     if (it->second.notice != 0)
       cvc::notify_clear(app, it->second.notice);
@@ -7265,7 +7285,7 @@ void Runtime::Impl::emit_app_settings(const Widget &w) {
   };
   std::vector<Item> items;
   const auto add = [&](const Widget &m, const std::string &scope, std::uint64_t order) {
-    if (!m.settings_pages)
+    if (!m.contributes || m.contributes->pages.empty())
       return;
     const bool own = scope == prefix;
     if (!own && (!app_running(scope) || !holds_token(scope, "extend.settings")))
@@ -7279,14 +7299,14 @@ void Runtime::Impl::emit_app_settings(const Widget &w) {
                  ? it->second
                  : (!m.app_name.empty() ? m.app_name : app_id_of(scope));
     }
-    for (const SettingsPage &pg : m.settings_pages->pages)
+    for (const SettingsPage &pg : m.contributes->pages)
       if (pg.section == section)
         items.push_back({scope, name, &pg, m.functions.get(), order});
   };
   add(root, prefix, 0);
-  for (const WindowsMenuPlan::PageApp &pa : windows_menu.pages) {
-    const auto slot = mount_slots_.find(pa.scope);
-    add(*pa.mount, pa.scope, slot != mount_slots_.end() ? slot->second.opened : 0);
+  for (const WindowsMenuPlan::Contributor &c : windows_menu.contributors) {
+    const auto slot = mount_slots_.find(c.scope);
+    add(*c.mount, c.scope, slot != mount_slots_.end() ? slot->second.opened : 0);
   }
   std::stable_sort(items.begin(), items.end(),
                    [](const Item &a, const Item &b) { return a.order < b.order; });
@@ -7441,11 +7461,7 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
             return se::value_t(std::string("granted")); // the document's own main window
           if (to == "window") {
             std::lock_guard<std::mutex> lock(gate->m);
-            const std::string id = app_id_of(app_scope);
-            if (!gate->front_key.empty() && read_string(*on_app, gate->front_key) == id)
-              write<std::string>(*on_app, gate->front_key, std::string());
-            if (gate->by_request == id)
-              gate->by_request.clear();
+            give_back_front(*gate, *on_app, app_id_of(app_scope));
             return se::value_t(std::string("granted"));
           }
           return se::value_t(
@@ -7469,9 +7485,9 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
           if (gate->front_key.empty())
             throw se::dsl_error("RuntimeError", "app-view: this document has no front: key");
           if (to == "main")
-            write<std::string>(*on_app, gate->front_key, *as);
-          else if (read_string(*on_app, gate->front_key) == *as)
-            write<std::string>(*on_app, gate->front_key, std::string());
+            set_front(*gate, *on_app, *as, false);
+          else
+            give_back_front(*gate, *on_app, *as);
           gate->by_request.clear(); // the user's choice, which never is sent back
           return se::value_t(true);
         });
@@ -7627,8 +7643,7 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
         if (it->second.notice != 0)
           cvc::notify_clear(app, it->second.notice);
         it->second.notice = 0;
-        write<std::string>(app, g.front_key, app_id_of(scope));
-        g.by_request = app_id_of(scope);
+        set_front(g, app, app_id_of(scope), true);
       }
       return true;
     }
