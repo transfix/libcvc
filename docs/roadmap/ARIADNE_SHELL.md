@@ -1119,6 +1119,45 @@ contributes:
 - **The rest of `contributes:`** (menus and right-click menus) stays SH9's; SH18 builds only its
   `settings:` part.
 
+**As built in SH18** (ARIADNE.md §5.31).
+
+- **The description.** [`main_window.h`](../../inc/cvc/ariadne/main_window.h): `MainWindow`, its
+  leaves (`main_window_leaves`, `main_window_from_leaves`, `read_main_window`, `write_main_window`)
+  and its geometry, pure: CSS's stop placement (`gradient_stops`), the gradient line
+  (`gradient_param`), the bands as convex polygons with a colour at each vertex
+  (`gradient_polygons`), and a picture's quads for each fit (`image_quads`). The loader keeps the
+  block as `MainWindowSpec` (its `bind` and the literal fields as leaves) on the root
+  (`Widget::main_window`), and `front:` as `Widget::front`.
+- **Drawing.** `Runtime::Impl::emit_main_window`, once a frame before the menu bar, reads the
+  description and hands `Backend::draw_main_window` the look and its picture, resolved through the
+  picture cache or a player slot of its own as a `background:`'s is. ImGui draws it on the
+  background draw list: the colour, then the picture's quads (tile one per tile; the picture's
+  texture made smooth when scaled), or the bands as fans of shaded triangles. `AppRuntime` asks
+  `Runtime::main_window_shows_scene()` at each drain, before the frame draws, and tells the adapter
+  (`SceneAdapter::show_main_view`); cvcGL's turns the main renderer's drawing off
+  (`vtkRenderer::SetDraw`) and the camera's pointer (`CameraController::setPointerEnabled`, new;
+  keys still reach it).
+- **The gate.** `(app-request-view)` and `(app-view)` are bound with the mounts verbs. The gate's
+  state (`MainViewGate`: the block and `front:` as resolved, which application a request put in
+  front, each application's ask) is shared with the verbs, which run on the programs' threads, and
+  refreshed each frame. The *Allow* notice's click is an application event (`mainview:<scope>`).
+  `quit_app` (so Close and Restart too) empties `front:` when it names the application. The mirror
+  has `ariadne.apps.<id>.front` and `.main_view`.
+- **Pages.** The loader keeps `contributes: settings:` as `Widget::settings_pages` (each page's
+  body a group of its widgets, or one `settings:` widget over its `root:`), on the root and on a
+  mount wrapper; `plan_windows_menu` lists the mounts that have pages, and `app_settings:`
+  (`Kind::AppSettings`) draws them under `Backend::begin_section` (ImGui's collapsing header), each
+  in its application's scope (`push_scope`), the `mounts:` entries in the order they opened
+  (`MountSlot::opened`).
+- **Differences from the design above.** `shell.ari`'s 3D scene is the host's own stage (arigl's
+  grid and axes, kept by a document with a `main_window:` and no `scene:`), not a scene of its own:
+  a `scene:` in `shell.ari` makes `ari` warn that it is ignored. The terminal backends do not draw
+  the main window yet (`Backend::draw_main_window`'s default draws nothing). `shares:` is not built,
+  so nothing yet refuses sharing `override` (SH9). *Remember* and the sheet are SH14 and SH16's.
+- **Tests.** `ariadne_main_window_test` (the leaves and their round trip through the state tree and
+  to another app, the geometry, each kind handed to the backend, the gate, the mirror, the pages),
+  `cvcgl_ariadne_main_window` (each kind in ImGui's pixels, the main view off under them).
+
 ## 5. Phases
 
 Each phase is one PR with tests. SH0, SH2, SH4 and SH8 do not depend on the others and can go

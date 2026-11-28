@@ -68,6 +68,8 @@ enum class Kind {
                   // an optional text, corner mark and tooltip; hover and click report the cell
   Mounts,         // on-demand mounts (docs/roadmap/ARIADNE_SHELL.md 4.2): one isolated mount per
                   // child of the state key at `bind`, loaded when it appears, freed when it goes
+  AppSettings,    // the settings pages the running applications add (ARIADNE_SHELL.md 4.14), of
+                  // the section in `bind` (applications | main_window), each in its own scope
 };
 
 // How a Kind::Image fills its box (`fit:`) and the box's shape (`shape:`); media.h fits a picture
@@ -264,7 +266,9 @@ struct TextRunSpec {
   bool operator==(const TextRunSpec &) const = default;
 };
 
-struct MountsSpec; // Kind::Mounts's slot, below
+struct MountsSpec;     // Kind::Mounts's slot, below
+struct MainWindowSpec; // a document's main_window: block (main_window.h)
+struct SettingsPages;  // the pages a document's contributes: settings: adds, below
 
 // §5.3 a `state:` block's seeds, in document order: each a path (relative to the prefix it is
 // written under, or app-root-absolute with a leading '/') and the text written there.
@@ -643,6 +647,14 @@ struct WidgetNode {
   // below). Out of line, so every other widget stays the size it was. Null for every other kind.
   std::shared_ptr<const MountsSpec> mounts;
 
+  // docs/roadmap/ARIADNE_SHELL.md 4.14, on the document's root only: its `main_window:` block (null
+  // without one) and its `front:` key, which names the application in the main view.
+  std::shared_ptr<const MainWindowSpec> main_window;
+  std::string front;
+  // ... on the document's root and on a mount wrapper: the settings pages its `contributes:
+  // settings:` adds, which an `app_settings:` widget shows while it runs. Null when it adds none.
+  std::shared_ptr<const SettingsPages> settings_pages;
+
   // §6.6 functions: set on the document's root and on every mount wrapper, null elsewhere. The
   // programs started inside this subtree (on: actions, the mount's init:) run with these
   // functions defined, and no others: a mount gets an empty scope unless it grants some.
@@ -755,6 +767,20 @@ struct MountsSpec {
   std::vector<std::string> catalog;
   std::string catalog_bind;
   std::string base;
+};
+
+// docs/roadmap/ARIADNE_SHELL.md 4.14 one page a document's `contributes: settings:` adds to the
+// Settings window of the document that loads it: its title ("" takes the application's name), its
+// section (applications, or main_window: shown only while it is in the main view), and its body:
+// its own widgets (`children:`), or a settings: widget over subtrees of its own state (`root:`).
+// Bound, and run, in the contributing document's scope.
+struct SettingsPage {
+  std::string title;
+  std::string section = "applications";
+  Widget body; // a group: the page's own widgets, or one settings: widget over its roots
+};
+struct SettingsPages {
+  std::vector<SettingsPage> pages;
 };
 
 // §5.30 `w` with a right-click menu of `items` (named `id`, "" for none).

@@ -422,6 +422,11 @@ public:
   // Whether a scene adapter realizes this document's scene: (the gl.scene capability). AppRuntime
   // sets it from its SceneAdapter.
   void set_scene_capable(bool on);
+  // docs/roadmap/ARIADNE_SHELL.md 4.14: whether the main window shows the host's main view (the
+  // document's scene) now: true without a main_window: block, or while it says `show: scene`. Read
+  // from the state tree when called, so a host asks before it draws the frame (AppRuntime tells its
+  // SceneAdapter, which stops drawing a main view nothing would see).
+  bool main_window_shows_scene();
   // Whether that adapter's renderer runs the GLSL a document gives its scene (the gl.scene.shaders
   // capability; SceneAdapter::runs_shaders). AppRuntime sets it with set_scene_capable().
   void set_scene_shaders(bool on);

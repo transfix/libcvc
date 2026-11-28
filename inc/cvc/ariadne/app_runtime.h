@@ -350,6 +350,8 @@ private:
   std::unique_ptr<SceneWorld> world_;
   std::unique_ptr<SceneClockDriver> worldClock_;
   bool worldExternal_ = false; // set_world_external
+  // ARIADNE_SHELL.md 4.14 whether the scene adapter was last told to draw the main view.
+  bool mainViewShown_ = true;
   // The scene clock's step key and the restart counter beside it (step_world, restart_world);
   // empty for a document with no scene.
   std::string stepKey_, restartsKey_, pausedKey_;

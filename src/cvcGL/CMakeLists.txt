@@ -1340,6 +1340,16 @@ if(NOT EMSCRIPTEN)
   target_link_libraries(cvcgl_ari_frame_bench PRIVATE cvcGL)
 endif()
 
+# The main window behind every window (docs/roadmap/ARIADNE_SHELL.md 4.14): a colour, a gradient at
+# three angles, a picture in each fit and a video's frame in the window's pixels, the main view not
+# drawn under them and drawn again for the scene. Offscreen; skips where nothing rasterises unless
+# CVC_REQUIRE_RENDER=1.
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_ariadne_main_window test/cvcgl_ariadne_main_window.cpp)
+  target_link_libraries(cvcgl_ariadne_main_window PRIVATE cvcGL)
+  add_test(NAME cvcgl_ariadne_main_window COMMAND cvcgl_ariadne_main_window)
+endif()
+
 # Computed colours (docs/ARIADNE.md §5.26) in ImGui's pixels: grid cells filled from a palette in
 # state, a text red past a threshold, a coloured button and radio. Offscreen; skips where nothing
 # rasterises unless CVC_REQUIRE_RENDER=1.
@@ -1903,7 +1913,7 @@ endif()
 # (CMake/CvcHostStack.cmake). Names not built here are skipped.
 include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden cvcgl_ariadne_views
-                        cvcgl_ariadne_view_stacking cvcgl_ari_frame_bench
+                        cvcgl_ariadne_view_stacking cvcgl_ari_frame_bench cvcgl_ariadne_main_window
                         cvcgl_ariadne_scenes cvcgl_ariadne_repeat cvcgl_ariadne_animation
                         cvcgl_ariadne_clip
                         cvcgl_ariadne_prototypes cvcgl_ari_record
