@@ -3502,7 +3502,8 @@ scene:
   alternate locations, and none to metal ions.
 - **The spheres** are impostors (VTK's sphere mapper: one point an atom, its fragments shaded and
   depth-written as the sphere's surface). `spheres: mesh` draws them tessellated instead, and
-  `auto` (the default) does so by itself where the impostors' shader can't be built; `info.spheres`
+  `auto` (the default) does so by itself where the impostors' shader can't be built (and on the
+  web from the start: WebGL 2 has no geometry shaders, which the sphere mapper needs); `info.spheres`
   says which draws. Both depth-test as spheres (`cvcgl_molecule`).
 - **Its keys:** `source.molecule` (the key it follows), `source.status`, the view's parameters
   (`style`, `color_by`, `atoms` (all, polymer or hetero), `hydrogens`, `water`, `atom_scale`,

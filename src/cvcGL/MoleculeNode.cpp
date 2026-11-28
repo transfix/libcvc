@@ -120,7 +120,16 @@ MoleculeNode::~MoleculeNode() = default;
 vtkProp *MoleculeNode::getProp() { return m_imp->actor; }
 vtkActor *MoleculeNode::impostorActor() const { return m_imp->actor; }
 std::size_t MoleculeNode::impostorCount() const { return m_imp->count; }
-bool MoleculeNode::impostorsFailed() const { return m_imp->mapper->Failed; }
+bool MoleculeNode::impostorsSupported() {
+#ifdef __EMSCRIPTEN__
+  return false;
+#else
+  return true;
+#endif
+}
+bool MoleculeNode::impostorsFailed() const {
+  return !impostorsSupported() || m_imp->mapper->Failed;
+}
 
 void MoleculeNode::applyTransformToVTK() { applyWorldTransformToProps({m_imp->actor}); }
 
@@ -238,7 +247,8 @@ void MoleculeNode::setSpherePath(SpherePath path) {
 
 void MoleculeNode::showParts() {
   const bool spheres = m_view && !m_view->radii.empty();
-  m_imp->actor->SetVisibility(spheres && m_path == SpherePath::Impostor ? 1 : 0);
+  m_imp->actor->SetVisibility(
+      spheres && m_path == SpherePath::Impostor && impostorsSupported() ? 1 : 0);
   if (m_spheresMesh)
     m_spheresMesh->setVisible(spheres && m_path == SpherePath::Mesh && m_view &&
                               !m_view->spheres.points().empty());
