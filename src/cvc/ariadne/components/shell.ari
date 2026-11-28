@@ -250,6 +250,12 @@ windows:
         options: [A 3D scene, A picture, A video, A colour, A gradient]
         values: [scene, image, video, color, gradient]
         def: scene
+      # What this host draws of it (ariadne.main_window.shows): a terminal draws no 3D scene and no
+      # video, and shows the colour for them.
+      - text: "This host cannot show that here: it shows the colour instead."
+        visible_when: '(and (= (state-get "ariadne.main_window.shows") "color") (not (= (state-get "shell.settings.main_window.show") "color")))'
+      - text: "This host draws no colour behind its windows."
+        visible_when: '(= (state-get "ariadne.main_window.shows") "none")'
       - type: group
         visible_when: '(= (state-get "shell.settings.main_window.show") "image")'
         children:

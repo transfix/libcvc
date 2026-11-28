@@ -1129,8 +1129,12 @@ contributes:
   block as `MainWindowSpec` (its `bind` and the literal fields as leaves) on the root
   (`Widget::main_window`), and `front:` as `Widget::front`.
 - **Drawing.** `Runtime::Impl::emit_main_window`, once a frame before the menu bar, reads the
-  description and hands `Backend::draw_main_window` the look and its picture, resolved through the
-  picture cache or a player slot of its own as a `background:`'s is. ImGui draws it on the
+  description, falls back to the colour for what the backend's capabilities cannot draw (mirrored to
+  `ariadne.main_window.shows`), and hands `Backend::draw_main_window` the look and its picture,
+  resolved through the picture cache or a player slot of its own as a `background:`'s is. FTXUI
+  composes it for the screen's raster (`compose_main_window`, in ftxui_backend.cpp) and draws it as
+  its backdrop in place of `set_background`'s picture, half-blocks or pixels; tvision inherits it as
+  its desktop. ImGui draws it on the
   background draw list: the colour, then the picture's quads (tile one per tile; the picture's
   texture made smooth when scaled), or the bands as fans of shaded triangles. `AppRuntime` asks
   `Runtime::main_window_shows_scene()` at each drain, before the frame draws, and tells the adapter
@@ -1151,11 +1155,13 @@ contributes:
   (`MountSlot::opened`).
 - **Differences from the design above.** `shell.ari`'s 3D scene is the host's own stage (arigl's
   grid and axes, kept by a document with a `main_window:` and no `scene:`), not a scene of its own:
-  a `scene:` in `shell.ari` makes `ari` warn that it is ignored. The terminal backends do not draw
-  the main window yet (`Backend::draw_main_window`'s default draws nothing). `shares:` is not built,
-  so nothing yet refuses sharing `override` (SH9). *Remember* and the sheet are SH14 and SH16's.
+  a `scene:` in `shell.ari` makes `ari` warn that it is ignored. `shares:` is not built, so nothing
+  yet refuses sharing `override` (SH9). *Remember* and the sheet are SH14 and SH16's. The Settings
+  page notes when the host shows the colour in place of what was chosen.
 - **Tests.** `ariadne_main_window_test` (the leaves and their round trip through the state tree and
-  to another app, the geometry, each kind handed to the backend, the gate, the mirror, the pages),
+  to another app, the geometry, each kind handed to the backend, the gate, the mirror, the pages and
+  their order; without GL: each kind's fallback, FTXUI's cells, tvision's desktop, the real
+  `shell.ari` in FTXUI with its Settings window and an application's page),
   `cvcgl_ariadne_main_window` (each kind in ImGui's pixels, the main view off under them).
 
 ## 5. Phases

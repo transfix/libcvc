@@ -6270,7 +6270,14 @@ main_window:
 
 - **`scene`** leaves the main view to show, as a document without the block has it. A document with
   a `main_window:` and no `scene:` of its own keeps the host's own stage (arigl's grid and axes) as
-  its scene. A host without a scene (`ari`) shows the colour instead.
+  its scene.
+- **Every host draws what it can, and the colour stands in for the rest**, so a document never
+  fails over it. The runtime asks the backend's capabilities before it draws: `scene` needs
+  `gl.scene`, `video` a window that is not a terminal (`term`), `image` real pixels
+  (`raster.bitmap`) or a colour terminal's half-blocks (`ui.color`), and `gradient` `ui.color`. A
+  host without `ui.color` draws none of it. What is drawn is mirrored to `ariadne.main_window.shows`
+  (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block), so a settings
+  page can say when the host shows the colour in place of what was chosen.
 - **Every other kind covers the main view.** The host stops drawing it, and its camera stops taking
   the pointer (`SceneAdapter::show_main_view`); the scene stays realized, its world runs on, and the
   other views of it still draw. The colour fills the window first, so it shows around a `contain`ed
@@ -6287,7 +6294,13 @@ main_window:
 - **ImGui** draws it on the background draw list, under every window, ahead of the menu bar. The
   backend hook is `Backend::draw_main_window(MainWindowDraw)`, the description in
   [`main_window.h`](../inc/cvc/ariadne/main_window.h) (with the gradient's bands and a picture's
-  quads for each fit, so a backend only draws them). The terminal backends do not draw it yet.
+  quads for each fit, so a backend only draws them).
+- **FTXUI** draws it behind everything, in place of the host's background picture
+  (`FtxuiBackend::set_background`): composed for the screen, each half-block cell the colour, its
+  place's blend, or the picture placed for its fit (a picture pixel per terminal pixel for `tile`
+  and `center`, by the cell size), in real pixels on a kitty, Sixel or iTerm terminal. It is
+  composed again only when what it shows, its picture or the screen's size changes. **tvision**, an
+  FTXUI backend in hosted mode, draws it as its desktop (the background body, window `""`).
 - **Only the outermost document's** block is read. A mounted document's `main_window:` and `front:`
   are ignored with a warning: it changes what the main window shows only by taking it over.
 
@@ -6345,7 +6358,10 @@ contributes:
   `app_settings:`.
 - `contributes:`'s `menus:` and `context_menus:` are not built yet: they warn and are ignored.
 
-`ariadne_main_window_test` checks the description's leaves (written, read back, and copied leaf by
+`ariadne_main_window_test` checks each kind's fallback on a terminal and on one without colour,
+FTXUI's cells for a colour, a gradient and a picture, tvision's desktop, and the real `shell.ari`
+in FTXUI (its Settings window, an application's page, the note that the colour stands in); and it
+checks the description's leaves (written, read back, and copied leaf by
 leaf to another app), the literal defaults under a bound subtree, a bad leaf's warning, the
 gradient's stops, line and bands and a picture's quads for each fit, each kind handed to the
 backend (a published picture, a picture by URI once loaded, a video's frame from a registered

@@ -7,9 +7,11 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h>
 #include <cvc/ariadne/media_player.h>
+#include <cvc/ariadne/tvision_backend.h>
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
@@ -35,12 +37,17 @@ struct RecordingBackend : Backend {
   std::vector<MainWindowDraw> drawn; // this frame's draw_main_window calls
   std::vector<std::string> sections, windows, checkboxes, texts;
   std::string click;
-  bool scene_view = true; // Capabilities: no matter here
+  // What it says it draws: a GL window by default (colour, real pixels); `terminal` a colour
+  // terminal without pixels (half-blocks); `mono` a terminal without colour.
+  bool terminal = false, mono = false;
 
   Capabilities capabilities() const override {
     Capabilities c;
     c.windows = true;
     c.menubar = true;
+    c.color = !mono;
+    c.bitmap = !terminal && !mono;
+    c.terminal = terminal || mono;
     return c;
   }
   void begin_frame() override {
@@ -719,6 +726,27 @@ TEST(MainWindowPages, AnApplicationsPagesShowWhileItRunsAndGoWhenItCloses) {
       << "reopened with its value; " << s.be.dump();
 }
 
+// The applications' pages come in the order they opened, not by their ids.
+TEST(MainWindowPages, PagesComeInTheOrderTheApplicationsOpened) {
+  Shell s("ariadne_main_window_page_order");
+  const std::string boat =
+      write_doc(s.dir, "boat.ari",
+                "meta: { name: Boat, min_libcvc: \"0.0.0\" }\ncontributes:\n  settings:\n"
+                "    - page: Sails\n      children:\n        - checkbox: Reef\n"
+                "          bind: settings.reef\nroot:\n  - text: sailing\n")
+          .generic_string();
+  ASSERT_TRUE(s.open("zz_racer"));
+  put(s.app, "ui.shell.shell.apps.aa_boat.uri", boat);
+  ASSERT_TRUE(pump_until(
+      s.rt(), [&] { return peek(s.app, "ui.shell.shell.apps.aa_boat.status") == "open"; }));
+  s.rt().render();
+  const auto at = [&](const std::string &title) {
+    return std::find(s.be.sections.begin(), s.be.sections.end(), title) - s.be.sections.begin();
+  };
+  ASSERT_TRUE(s.be.has(s.be.sections, "Boat — Sails")) << s.be.dump();
+  EXPECT_LT(at("Racer — Display"), at("Boat — Sails")) << s.be.dump();
+}
+
 // A document alone lists its own pages where it places app_settings:, its main_window pages while
 // no application is in front.
 TEST(MainWindowPages, ADocumentAloneListsItsOwnPages) {
@@ -737,5 +765,198 @@ TEST(MainWindowPages, ADocumentAloneListsItsOwnPages) {
   art.runtime().render();
   EXPECT_TRUE(be.has(be.sections, "Racer — Display")) << be.dump();
   EXPECT_TRUE(be.has(be.sections, "Racer — Driving")) << be.dump();
+  fs::remove_all(dir);
+}
+
+// ---- hosts without GL: `ari`'s terminals (ARIADNE_SHELL.md 1, 4.14)
+// ------------------------------
+
+// A terminal draws what it can and the colour stands in for the rest, so nothing fails: no scene
+// (no scene adapter), no video; a picture in half-blocks; a gradient. Without colour it draws none.
+// What it draws is mirrored to ariadne.main_window.shows.
+TEST(MainWindowTerminal, ATerminalDrawsWhatItCanAndTheColourStandsInForTheRest) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_main_window_terminal";
+  fs::remove_all(dir);
+  const fs::path doc = write_doc(dir, "desk.ari", kMainDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  RecordingBackend be;
+  be.terminal = true;
+  art.set_backend(be);
+  art.load(doc.string());
+  Runtime &rt = art.runtime();
+  const auto shows = [&](const std::string &show) {
+    put(app, "ui.desk.desk.mw.show", show);
+    rt.render();
+    return be.drawn.empty() ? std::string("nothing")
+                            : std::string(main_window_show_name(be.drawn[0].look.show));
+  };
+  put(app, "ui.desk.desk.mw.image.src", "wallpaper");
+  put(app, "ui.desk.desk.mw.video.src", "file:///nowhere/sea.webm");
+  EXPECT_EQ(shows("scene"), "color");
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.shows"), "color");
+  EXPECT_EQ(shows("video"), "color");
+  EXPECT_EQ(shows("image"), "image") << "half-blocks";
+  EXPECT_EQ(shows("gradient"), "gradient");
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.shows"), "gradient");
+  EXPECT_EQ(shows("color"), "color");
+  be.mono = true;
+  EXPECT_EQ(shows("gradient"), "nothing") << "no colour: none of it";
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.shows"), "none");
+  fs::remove_all(dir);
+}
+
+namespace {
+
+// Render `rt` on `be` (a terminal `w` x `h`) and run the queued actions, until `pred`.
+template <class Pred>
+bool term_until(FtxuiBackend &be, Runtime &rt, int w, int h, Pred pred, int budget_ms = 10000) {
+  using namespace std::chrono;
+  const auto deadline = steady_clock::now() + milliseconds(budget_ms);
+  while (steady_clock::now() < deadline) {
+    be.render_to_string(rt, w, h);
+    rt.drain();
+    if (pred())
+      return true;
+    std::this_thread::sleep_for(milliseconds(2));
+  }
+  return false;
+}
+
+} // namespace
+
+// FTXUI draws the main window behind everything: the colour in every cell's background, a
+// gradient from one side to the other, a picture placed for its fit (half-blocks).
+TEST(MainWindowTerminal, FtxuiDrawsTheMainWindowBehindEverything) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const fs::path dir = fs::temp_directory_path() / "ariadne_main_window_ftxui";
+  fs::remove_all(dir);
+  const fs::path doc = write_doc(dir, "desk.ari",
+                                 "meta: { name: Desk, min_libcvc: \"0.0.0\" }\nmain_window:\n"
+                                 "  bind: desk.mw\n  show: color\n  color: \"0.2,0.6,0.3\"\n"
+                                 "root:\n  - text: hello\n");
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend::Options o;
+  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  FtxuiBackend be(o);
+  art.set_backend(be);
+  EXPECT_TRUE(art.load(doc.string()).empty());
+  Runtime &rt = art.runtime();
+  be.render_to_string(rt, 40, 10);
+  std::string ansi = be.render_to_string(rt, 40, 10, /*ansi=*/true);
+  EXPECT_NE(ansi.find("48;2;51;153;77"), std::string::npos) << "the colour behind the cells";
+
+  // A gradient from red (left) to blue (right): both ends' colours are in the cells.
+  put(app, "ui.desk.desk.mw.show", "gradient");
+  put(app, "ui.desk.desk.mw.gradient.colors.0", "#ff0000");
+  put(app, "ui.desk.desk.mw.gradient.colors.1", "#0000ff");
+  put(app, "ui.desk.desk.mw.gradient.angle", "90");
+  be.render_to_string(rt, 40, 10);
+  ansi = be.render_to_string(rt, 40, 10, /*ansi=*/true);
+  EXPECT_NE(ansi.find(";2;252;0;3"), std::string::npos) << "red at the left (its first cell)";
+  EXPECT_NE(ansi.find(";2;3;0;252"), std::string::npos) << "blue at the right (its last cell)";
+  EXPECT_EQ(ansi.find("48;2;51;153;77"), std::string::npos) << "no longer the colour";
+
+  // A picture: its left half red, its right half green, stretched over the screen.
+  cvc::image img(4, 2, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+  for (int y = 0; y < 2; ++y)
+    for (int x = 0; x < 4; ++x) {
+      unsigned char *px = img.data() + 4 * (y * 4 + x);
+      px[0] = x < 2 ? 240 : 10;
+      px[1] = x < 2 ? 10 : 240;
+      px[2] = 10;
+      px[3] = 255;
+    }
+  be.set_image("wall", img);
+  put(app, "ui.desk.desk.mw.show", "image");
+  put(app, "ui.desk.desk.mw.image.src", "wall");
+  put(app, "ui.desk.desk.mw.image.fit", "fill");
+  be.render_to_string(rt, 40, 10);
+  ansi = be.render_to_string(rt, 40, 10, /*ansi=*/true);
+  EXPECT_NE(ansi.find(";2;240;10;10"), std::string::npos) << "its red half";
+  EXPECT_NE(ansi.find(";2;10;240;10"), std::string::npos) << "its green half";
+
+  // The scene is the host's: a terminal shows the colour for it.
+  put(app, "ui.desk.desk.mw.show", "scene");
+  be.render_to_string(rt, 40, 10);
+  ansi = be.render_to_string(rt, 40, 10, /*ansi=*/true);
+  EXPECT_NE(ansi.find("48;2;51;153;77"), std::string::npos) << "the colour for the scene";
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.shows"), "color");
+  fs::remove_all(dir);
+}
+
+// tvision draws it as its desktop: the background body (window "") the hosted FTXUI backend lays
+// out behind the windows.
+TEST(MainWindowTerminal, TvisionDrawsTheMainWindowAsItsDesktop) {
+  if (!TvisionBackend::available())
+    GTEST_SKIP() << "libcvc built without tvision";
+  const fs::path dir = fs::temp_directory_path() / "ariadne_main_window_tvision";
+  fs::remove_all(dir);
+  const fs::path doc = write_doc(dir, "desk.ari",
+                                 "meta: { name: Desk, min_libcvc: \"0.0.0\" }\nmain_window:\n"
+                                 "  show: color\n  color: \"0.2,0.6,0.3\"\n"
+                                 "windows:\n  - window: Win\n    children:\n      - text: hi\n");
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend::Options o;
+  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  TvisionBackend tv(o);
+  art.set_backend(tv);
+  EXPECT_TRUE(art.load(doc.string()).empty());
+  tv.render_to_string(art.runtime(), 40, 10); // the walk that collects the bodies
+  const TermRows rows = tv.render_window("", 40, 10);
+  int coloured = 0;
+  for (const auto &row : rows)
+    for (const TermCell &c : row)
+      coloured += c.bg.find("48;2;51;153;77") != std::string::npos ? 1 : 0;
+  EXPECT_GT(coloured, 100) << "the colour behind the windows, in the desktop's cells";
+  fs::remove_all(dir);
+}
+
+// The real shell.ari in a terminal (ari on FTXUI): it loads without a warning, its Settings window
+// shows the Main window page and the override, an open application's own page is in it, in its
+// scope, and the page says when the host shows the colour in place of what was chosen.
+TEST(MainWindowTerminal, TheShellsSettingsAndAnApplicationsPageWorkInATerminal) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  if (!fs::exists(shell))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  const fs::path dir = fs::temp_directory_path() / "ariadne_main_window_shell_term";
+  fs::remove_all(dir);
+  write_doc(dir, "racer.ari", kRacerDoc);
+  const fs::path catalog = write_doc(
+      dir, "apps.json",
+      R"({"demos": [{"slug": "racer", "title": "Racer", "desc": "drives", "doc": "racer.ari"}]})");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  FtxuiBackend::Options o;
+  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  FtxuiBackend be(o);
+  art.set_backend(be);
+  art.set_document_args({"--catalog", catalog.string(), "--open", "racer"}, "ari run shell.ari",
+                        true);
+  for (const std::string &w : art.load(shell.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  ASSERT_TRUE(term_until(be, rt, 120, 90, [&] {
+    return peek(app, "ui.shell.shell.apps.racer.status") == "open";
+  })) << peek(app, "ui.shell.shell.apps.racer.error");
+  put(app, "ui.shell.includes.racer.settings.hud", "1");
+  put(app, "ui.shell.tree.settings.open", "1");
+  put(app, "ui.shell.tree.settings.raise", "1");
+  be.render_to_string(rt, 120, 90);
+  const std::string screen = be.render_to_string(rt, 120, 90);
+  for (const char *want :
+       {"Main window", "A 3D scene", "May take over the main window", "Ask me",
+        "Racer \xE2\x80\x94 Display", "Show the HUD", "This host cannot show that here"})
+    EXPECT_NE(screen.find(want), std::string::npos) << "missing '" << want << "'\n" << screen;
+  EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.shows"), "color")
+      << "ari draws no scene: the colour";
+  EXPECT_EQ(screen.find("Racer \xE2\x80\x94 Driving"), std::string::npos) << "not in front";
   fs::remove_all(dir);
 }

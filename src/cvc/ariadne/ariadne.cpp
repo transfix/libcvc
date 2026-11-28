@@ -2854,6 +2854,7 @@ struct Runtime::Impl {
   using ViewGate = MainViewGate;
   std::shared_ptr<ViewGate> view_gate_ = std::make_shared<ViewGate>();
   std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
+  std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
   std::shared_ptr<cvc::state_exec::frame_account> account_for(const std::string &scope) const;
   void bind_mount_verbs(const cvc::state_exec::environment_ptr &env,
                         const std::string &scope) const;
@@ -6775,6 +6776,8 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   if (!slot.wrapper->app_name.empty())
     slot.name = slot.wrapper->app_name;
   slot.refused.clear();
+  if (slot.opened == 0) // ARIADNE_SHELL.md 4.14 its place in the order (kept when parsed again)
+    slot.opened = ++mounts_opened_;
   slot.account = std::make_shared<cvc::state_exec::frame_account>();
   apply_mount_budget(slot);
   publish_mount_status(slot);
@@ -7199,14 +7202,34 @@ void Runtime::Impl::emit_main_window() {
       g.by_request.clear();
     }
   }
+  // What this host draws of it, mirrored for a Settings page to say when it is not what was asked.
+  const auto shown = [this](const std::string &what) {
+    if (what != main_shown_written) {
+      main_shown_written = what;
+      write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.shows"), what);
+    }
+  };
   if (!spec)
-    return;
+    return shown(std::string());
   MainWindowDraw d;
   d.look = look;
-  // A host that draws no scene shows the colour where the document would show its scene.
-  if (d.look.show == MainWindowShow::Scene && !scene_capable)
-    d.look.show = MainWindowShow::Color;
-  if (d.look.show == MainWindowShow::Image || d.look.show == MainWindowShow::Video)
+  // Every host draws what it can (ARIADNE_SHELL.md 4.14), and the colour stands in for the rest,
+  // so a document never fails over it: the scene needs gl.scene, a video a window that is not a
+  // terminal, a picture real pixels (raster.bitmap) or a colour terminal's half-blocks, a gradient
+  // colour; a host without colour draws none of it.
+  const Capabilities caps = backend->capabilities();
+  MainWindowShow &s = d.look.show;
+  if (s == MainWindowShow::Scene && !scene_capable)
+    s = MainWindowShow::Color;
+  if (s == MainWindowShow::Video && caps.terminal)
+    s = MainWindowShow::Color;
+  if ((s == MainWindowShow::Image && !caps.bitmap && !caps.color) ||
+      (s == MainWindowShow::Gradient && !caps.color))
+    s = MainWindowShow::Color;
+  if (s == MainWindowShow::Color && !caps.color)
+    return shown("none");
+  shown(main_window_show_name(s));
+  if (s == MainWindowShow::Image || s == MainWindowShow::Video)
     d.image = main_window_picture(d.look);
   backend->draw_main_window(d);
 }
