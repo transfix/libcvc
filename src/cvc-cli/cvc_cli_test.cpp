@@ -44,6 +44,9 @@
 #include <cvc/state/state.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
+// The DICOM and MAT-file writers volume_dicom_mat_test uses, for the import tests.
+#include "../cvc/tests/dicom_mat_writers.h"
+
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -1708,6 +1711,60 @@ TEST_F(CvcCliTest, Img2VolImportsSlices) {
   EXPECT_NE(std::string::npos, r.output.find("Imported 2 images"));
 }
 
+// import: a DICOM series, and a MATLAB mask put on its grid (cvc/volume/dicom.h, mat_file.h).
+TEST_F(CvcCliTest, ImportDicomSeriesAndAMatMaskOnItsGrid) {
+  using namespace cvc_test;
+  const fs::path dir = path("series");
+  fs::create_directories(dir);
+  // By position, z = 0, 2.5, 5 are instances 3, 2, 1.
+  write_file(dir / "a.dcm", part10(kExplicit, slice_dataset({3, 0.0, 3, 4, false, 0}, true)));
+  write_file(dir / "b.dcm", part10(kExplicit, slice_dataset({2, 2.5, 3, 4, false, 100}, true)));
+  write_file(dir / "c.dcm", part10(kExplicit, slice_dataset({1, 5.0, 3, 4, false, 200}, true)));
+  const std::string ct = path("ct.rawiv");
+  auto r = cvc("import " + sq(dir.string()) + " -o " + sq(ct) + " --voxels stored");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("3 slices")) << r.output;
+  cvc::app ctx;
+  const cvc::volume v(ctx, ct);
+  EXPECT_EQ(v.voxelType(), cvc::UShort);
+  EXPECT_EQ(v.XDim(), 4u);
+  EXPECT_EQ(v.YDim(), 3u);
+  EXPECT_EQ(v.ZDim(), 3u);
+  EXPECT_DOUBLE_EQ(v(1, 2, 2), 221.0); // base 200 + 10 r + c
+
+  // A 3 x 4 x 3 uint8 mask with its slices in InstanceNumber order: array slice s holds s + 1.
+  std::string data;
+  for (int s = 0; s < 3; ++s)
+    for (int c = 0; c < 4; ++c)
+      for (int row = 0; row < 3; ++row)
+        data += static_cast<char>(s + 1);
+  const mat_writer w;
+  const std::string mat = path("mask.mat");
+  write_file(mat, w.header() + w.matrix("Mask", 9 /* mxUINT8 */, false, {3, 4, 3}, 2, data));
+  const std::string mask = path("mask.rawiv");
+  r = cvc("import " + sq(mat) + " --like " + sq(dir.string()) + " -o " + sq(mask));
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  const cvc::volume m(ctx, mask);
+  EXPECT_EQ(m.voxelType(), cvc::UChar);
+  EXPECT_DOUBLE_EQ(m(0, 0, 0), 3.0); // grid slice 0 is instance 3: the array's third slice
+  EXPECT_DOUBLE_EQ(m(3, 2, 2), 1.0);
+  EXPECT_DOUBLE_EQ(m.ZMin(), v.ZMin());
+  EXPECT_DOUBLE_EQ(m.ZMax(), v.ZMax());
+  EXPECT_DOUBLE_EQ(m.XMax(), v.XMax());
+
+  r = cvc("import " + sq(mat) + " --like " + sq(dir.string()) + " --slice-order grid -o " +
+          sq(mask));
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_DOUBLE_EQ(cvc::volume(ctx, mask)(0, 0, 0), 1.0);
+
+  r = cvc("import " + sq(mat) + " --like " + sq(dir.string()) + " --slice-order sideways -o " +
+          sq(mask));
+  EXPECT_NE(0, r.exit_code);
+  r = cvc("import " + sq(mat) + " --variable Nope -o " + sq(mask));
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("Mask")) << r.output; // the names it has
+}
+
 TEST_F(CvcCliTest, RgbaMergeVolumes) {
   std::string out = path("rgba_out.rawiv");
   auto r = cvc("rgba-merge -i " + test_vol + " " + test_vol + " " + test_vol + " " + test_vol +
@@ -2437,6 +2494,39 @@ TEST_F(CvcCliTest, PhTrainDguFitsAndWritesALaw) {
   EXPECT_NE(0, bad.exit_code);
 }
 
+TEST_F(CvcCliTest, PhArmFitsTheCouplingAndTransfersIt) {
+  const std::string arm = path("arm.json");
+  auto r = cvc("ph arm \"" + arm +
+               "\" --train-n 3 --test-n 2,3,4 --arm-train 8 --arm-test 3 --arm-steps 60");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("coupling fitted at N = 3")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("no coupling")) << r.output;
+  ASSERT_TRUE(fs::exists(arm));
+  const cvc::ph::composite s = cvc::ph::load_system(arm);
+  EXPECT_EQ(s.blocks(), 3);
+  EXPECT_EQ(s.input_dim(), 3);
+  auto sim = cvc("ph simulate \"" + arm +
+                 "\" --coupling cayley --order inputs_outside --substeps 1 --dt 0.02 --steps 20"
+                 " --x0 0.2,0,0.1,0,-0.1,0 --u 0.5,0,-0.5");
+  EXPECT_EQ(0, sim.exit_code) << sim.output;
+  EXPECT_NE(0, cvc("ph arm \"" + arm + "\" --observer nonsense").exit_code);
+}
+
+TEST_F(CvcCliTest, PhLegLandsOnCompliantGround) {
+  const std::string leg = path("leg.json");
+  auto r = cvc("ph leg \"" + leg + "\" --leg RR --steps 2000");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("the ground carries")) << r.output;
+  ASSERT_TRUE(fs::exists(leg));
+  const cvc::ph::composite s = cvc::ph::load_system(leg);
+  EXPECT_EQ(s.blocks(), 2);
+  EXPECT_EQ(s.law(1).kind(), "contact");
+  EXPECT_EQ(s.dampers().size(), 1u);
+  auto check = cvc("ph check \"" + leg + "\"");
+  EXPECT_EQ(0, check.exit_code) << check.output;
+  EXPECT_NE(0, cvc("ph leg \"" + leg + "\" --leg XX").exit_code);
+}
+
 // ===========================================================================
 // ph-train: the learned port-Hamiltonian vehicle (cvc::ph) from plant logs
 // ===========================================================================
@@ -2884,6 +2974,61 @@ TEST_F(CvcCliTest, MolBlurWritesADensity) {
   auto bad = cvc("mol-blur \"" + in + "\" \"" + out + "\" --blobbiness 1");
   EXPECT_NE(0, bad.exit_code);
   EXPECT_NE(std::string::npos, bad.output.find("blobbiness")) << bad.output;
+}
+
+// ===========================================================================
+// cvc cocone (the VolumeRover TightCocone port, V1; ports plan T12)
+// ===========================================================================
+
+TEST_F(CvcCliTest, CoconeHelp) {
+  auto r = cvc("cocone --help");
+  EXPECT_EQ(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("--robust"));
+  EXPECT_NE(std::string::npos, r.output.find("--cocone-phi"));
+  EXPECT_NE(std::string::npos, r.output.find("-bbr"));
+}
+
+TEST_F(CvcCliTest, CoconeOfACapsule) {
+  const std::string in = path("capsule.off"), out = path("surface.off");
+  write_capsule_off(in);
+  auto r = cvc("cocone \"" + in + "\" -o \"" + out + "\"");
+  SKIP_WITHOUT_SKELETON(r);
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("Wrote ")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find(" triangles over ")) << r.output;
+  // The surface reads back: a closed genus-0 surface has 2V - 4 triangles.
+  cvc::app app;
+  cvc::geometry g(app, out);
+  EXPECT_GT(g.num_points(), 100u);
+  EXPECT_EQ(g.num_tris(), 2 * g.num_points() - 4);
+}
+
+TEST_F(CvcCliTest, CoconeTakesTheLegacyFlags) {
+  const std::string in = path("capsule.off");
+  write_capsule_off(in);
+  auto r = cvc("cocone \"" + in + "\" -o \"" + path("s.off") +
+               "\" -r -bbr 0.25 -thif 5 -thff 10 -medr 8 -medth 22.5");
+  SKIP_WITHOUT_SKELETON(r);
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("-medr is accepted and ignored")) << r.output;
+  EXPECT_TRUE(fs::exists(path("s.off")));
+}
+
+TEST_F(CvcCliTest, CoconeOfAPlaneFails) {
+  const std::string in = path("plane.off");
+  {
+    std::ofstream f(in);
+    f << "OFF\n30 0 0\n";
+    for (int i = 0; i < 30; ++i)
+      f << (i % 6) << " " << (i / 6) << " 1\n";
+  }
+  auto r = cvc("cocone \"" + in + "\" -o \"" + path("p.off") + "\"");
+  SKIP_WITHOUT_SKELETON(r);
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("one plane")) << r.output;
+  auto bad = cvc("cocone \"" + in + "\" -o \"" + path("p.off") + "\" --cocone-phi 5");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("cocone_phi")) << bad.output;
 }
 
 // ===========================================================================

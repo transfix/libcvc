@@ -55,6 +55,12 @@ public:
   void seed_window_geometry(const cvc::ariadne::WindowGeom &g) override; // §11.4 (pre begin_window)
   cvc::ariadne::WindowGeom window_geometry() const override; // §11.4 (post begin_window)
   void focus_next_window() override;                         // raise edge (pre begin_window)
+  // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are: the window just begun (post
+  // begin_window) and the text field just drawn (post input_text / message_input).
+  bool reports_focus() const override { return true; }
+  bool window_focused() const override { return m_windowFocused; }
+  bool window_hovered() const override { return m_windowHovered; }
+  bool item_has_keyboard() const override { return m_fieldKeyboard; }
   bool next_window_maximize(bool *maximized) override;       // §5.9 a title-bar square button
   void next_window_resizable(bool resizable) override;       // §5.9 `resizable: false`: NoResize
   void reset_layout() override; // a new document: each window is laid out afresh when next drawn
@@ -96,6 +102,9 @@ public:
   // hovered cell outlined, and the legend, on the draw list over one item (the tooltip's).
   cvc::ariadne::HeatmapEvent heatmap(const char *label,
                                      const cvc::ariadne::HeatmapSpec &spec) override;
+  // Kind::Table: ImGui's own header cell (TableHeader: its background, lit under the pointer) in
+  // the table's header row (begin_grid's Layout::header_row); the text, a click on it.
+  bool table_header(const std::string &label, int dir, bool sortable) override;
   // Kind::Settings (settings_imgui.cpp): a collapsing header for each branch under the root and a
   // tree node for each deeper one, a reset on a header whose keys can be reset; each key a row of
   // its name, its editor (a checkbox, a slider by ratio over a wide range, a field, a combo, or a
@@ -250,6 +259,12 @@ public:
   // the picture, which is drawn once the content's area is known (a window's inner area).
   void begin_backdrop(const cvc::ariadne::Backdrop &bd) override;
   void end_backdrop() override;
+  // §5.31 the main window, on the background draw list under every window (ARIADNE_SHELL.md 4.14):
+  // its colour over the whole display, then its picture's quads, or the gradient's bands.
+  void draw_main_window(const cvc::ariadne::MainWindowDraw &mw) override;
+  // ARIADNE_SHELL.md 4.14 an application's settings page: a collapsing header, open at first.
+  bool begin_section(const char *title, const char *id) override;
+  void end_section() override {}
   bool draw_image_fit(const char *name, float box_w, float box_h) override;
 
   // Convenience: install `rt`'s per-frame walk as `overlay`'s draw callback, so
@@ -306,6 +321,7 @@ private:
     bool split = false;     // split-pane mode vs table mode
     bool flow = false;      // a horizontal row with no col_widths: cells side by side
     bool resizable = false; // table mode: draggable columns, whose widths persist (§11.4)
+    bool header = false;    // table mode: its first row is a header row (Layout::header_row)
     int cols = 1;
     int cell = 0;              // cells emitted so far
     std::vector<float> row_px; // resolved row heights (px; 0 = auto/fit)
@@ -340,6 +356,9 @@ private:
   // window_geometry() / grid_tracks() return. No ImGui types (backend-header-clean).
   cvc::ariadne::WindowGeom m_pendingSeed;
   bool m_haveSeed = false;
+  // ARIADNE_SHELL.md 4.6 the last window begun had the focus / the pointer; the last text field
+  // drawn was being typed into.
+  bool m_windowFocused = false, m_windowHovered = false, m_fieldKeyboard = false;
   // The menubar's tray this frame: where its next icon goes (screen x), and whether it is drawn at
   // all (not when even the overflow icon has no room beside the menus).
   float m_trayX = 0.0f, m_trayY = 0.0f;

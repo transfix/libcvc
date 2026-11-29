@@ -1094,6 +1094,30 @@ TEST(AriadneFtxui, TheWheelScrollsAWindowThatOverflows) {
       << "a window that fits has nothing to scroll: the wheel is the host's";
 }
 
+// §5.8 the wheel scrolls from where the window shows: after the body followed the focus to its
+// end, a notch up shows the 3 rows above, not the top. (The body's place in its frame is read from
+// its layout, which the frame moves; FTXUI's reflect keeps only the part that shows.)
+TEST(AriadneFtxui, TheWheelGoesOnFromWhereTheFocusLeftTheWindow) {
+  REQUIRE_FTXUI();
+  std::vector<Widget> rows;
+  for (int i = 0; i < 20; ++i)
+    rows.push_back(text(std::string("r") + (i < 10 ? "0" : "") + std::to_string(i)));
+  rows.push_back(checkbox("Last", "last"));
+  Widget feed = window("Feed", rows);
+  feed.size.w = Extent{Unit::Px, 160}; // 20 columns
+  feed.size.h = Extent{Unit::Px, 128}; // 8 rows: 6 of content
+  Term t(group({feed}));
+  t.key("Tab"); // the focus on Last: the body shows its end
+  t.draw();
+  ASSERT_TRUE(t.shows("r19") && t.shows("[ ] Last") && !t.shows("r14")) << t.screen;
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "r17", x, y));
+  EXPECT_TRUE(t.mouse(TermEvent::Mouse::WheelUp, x, y));
+  t.draw();
+  EXPECT_TRUE(t.shows("r12") && t.shows("r17")) << "3 rows up from the end\n" << t.screen;
+  EXPECT_FALSE(t.shows("r11") || t.shows("r18")) << t.screen;
+}
+
 TEST(AriadneFtxui, CloseButtonClosesTheWindow) {
   REQUIRE_FTXUI();
   Widget w = window("Win", {text("body")});
@@ -1719,6 +1743,99 @@ TEST(AriadneFtxui, DraggedTableColumnsPersistAndSeedTheNextLoad) {
   EXPECT_EQ(val(app, "tree.tbl.columns"), "112,48,0") << "and reports them back unchanged";
 }
 
+namespace {
+// type: table "t": two 80 px (10-cell) sortable columns over two rows, inner borders.
+Widget sort_table() {
+  Widget t = table("t",
+                   {TableColumn{"name", Track{Unit::Px, 80.0f}, "name"},
+                    TableColumn{"size", Track{Unit::Px, 80.0f}, "size"}},
+                   "2", {text("n{i}"), text("s{i}")});
+  t.layout.borders = BorderShow::Inner;
+  return t;
+}
+} // namespace
+
+// The header shows the sort: the sorted column's label with ▲ (ascending) or ▼ (descending).
+TEST(AriadneFtxui, ATableHeaderShowsTheSort) {
+  REQUIRE_FTXUI();
+  Term t(group({sort_table()}));
+  EXPECT_TRUE(t.shows("name")) << t.screen;
+  EXPECT_FALSE(t.shows("\xE2\x96\xB2")) << "no sort yet\n" << t.screen;
+  cvc::state::instance(t.app)("tree.t.sort").value(std::string("name"));
+  t.draw();
+  EXPECT_TRUE(t.shows("name \xE2\x96\xB2")) << t.screen;
+  cvc::state::instance(t.app)("tree.t.sort").value(std::string("-name"));
+  t.draw();
+  EXPECT_TRUE(t.shows("name \xE2\x96\xBC")) << t.screen;
+  EXPECT_FALSE(t.shows("size \xE2\x96")) << t.screen;
+  // Every row is a row of the one grid: the cells are under their headers.
+  int hx = 0, hy = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  ASSERT_TRUE(find_cell(t.screen, "size", hx, hy)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "s0", x0, y0)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "s1", x1, y1)) << t.screen;
+  EXPECT_EQ(x0, hx) << t.screen;
+  EXPECT_EQ(x1, hx) << t.screen;
+  EXPECT_EQ(y0, hy + 2) << "under the header, past the rule\n" << t.screen;
+  EXPECT_EQ(y1, y0 + 2) << t.screen;
+}
+
+// A click on a header sorts by it, and toggles the way; so does Enter on a header with focus.
+TEST(AriadneFtxui, AClickOnATableHeaderTogglesTheSort) {
+  REQUIRE_FTXUI();
+  Term t(group({sort_table()}));
+  // The keyboard: the headers are stops in Tab order, and Enter sorts by the one with focus.
+  t.key("Tab");
+  t.draw();
+  t.key("Return");
+  t.draw();
+  EXPECT_EQ(val(t.app, "tree.t.sort"), "name") << "Enter on the first header\n" << t.screen;
+  ASSERT_TRUE(t.click("name")) << t.screen;
+  EXPECT_EQ(val(t.app, "tree.t.sort"), "-name");
+  EXPECT_TRUE(t.shows("name \xE2\x96\xBC")) << t.screen;
+  ASSERT_TRUE(t.click("name"));
+  EXPECT_EQ(val(t.app, "tree.t.sort"), "name");
+  ASSERT_TRUE(t.click("size"));
+  EXPECT_EQ(val(t.app, "tree.t.sort"), "size") << "another column: it, ascending";
+  t.key("Return"); // the click left the focus on it
+  t.draw();
+  EXPECT_EQ(val(t.app, "tree.t.sort"), "-size") << t.screen;
+}
+
+// A seam drag on a body row moves that column in every row, the header's too, and the widths
+// persist to tree.<id>.columns and seed the next load.
+TEST(AriadneFtxui, ATableColumnDraggedOnAnyRowMovesInEveryRowAndPersists) {
+  REQUIRE_FTXUI();
+  Term t(group({sort_table()}));
+  EXPECT_EQ(val(t.app, "tree.t.columns"), "80,80") << "authored px as written";
+  int ax = 0, ay = 0, bx = 0, by = 0;
+  ASSERT_TRUE(find_cell(t.screen, "n1", ax, ay)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "s1", bx, by)) << t.screen;
+  ASSERT_EQ(bx, ax + 11) << t.screen;
+  t.mouse(TermEvent::Mouse::Press, bx - 1, by); // the seam on the last row
+  t.mouse(TermEvent::Mouse::Move, bx + 3, by);
+  t.mouse(TermEvent::Mouse::Release, bx + 3, by);
+  t.draw();
+  for (const char *cell : {"size", "s0", "s1"}) {
+    int x = 0, y = 0;
+    ASSERT_TRUE(find_cell(t.screen, cell, x, y)) << cell << "\n" << t.screen;
+    EXPECT_EQ(x, bx + 4) << cell << "\n" << t.screen;
+  }
+  EXPECT_EQ(val(t.app, "tree.t.columns"), "112,48") << "14 and 6 cells, in px";
+
+  cvc::app app;
+  FtxuiBackend be;
+  Runtime rt(app, "");
+  rt.set_backend(&be);
+  cvc::state::instance(app)("tree.t.columns").value("112,48");
+  rt.set_root(group({sort_table()}));
+  const std::string s = be.render_to_string(rt, 80, 12);
+  int nx = 0, ny = 0, sx = 0, sy = 0;
+  ASSERT_TRUE(find_cell(s, "name", nx, ny)) << s;
+  ASSERT_TRUE(find_cell(s, "size", sx, sy)) << s;
+  EXPECT_EQ(sx, nx + 15) << "seeded: 14 cells and the seam\n" << s;
+  EXPECT_EQ(val(app, "tree.t.columns"), "112,48");
+}
+
 TEST(AriadneFtxui, ResizableTableWithoutBordersStillHasAGrabbableSeam) {
   REQUIRE_FTXUI();
   Widget g = group({text("a1"), text("b1")});
@@ -1926,6 +2043,64 @@ TEST(AriadneFtxuiHosted, TheWheelScrollsAWindowBody) {
   t.be.feed_window(t.rt, "Feed", TermEvent::mouse_event(TermEvent::Mouse::WheelDown, 1, 1, 0));
   t.draw();
   EXPECT_EQ(first_row().substr(0, 3), "r08") << "stopped with the last row at the bottom";
+}
+
+// A host's scroll bars (tvision's, on the window frame) read the body's scroll from the last
+// layout and move it, on both axes; Tab puts the body back to following the focus.
+TEST(AriadneFtxuiHosted, AHostScrollBarReadsAndMovesTheBody) {
+  REQUIRE_FTXUI();
+  std::vector<Widget> rows;
+  for (int i = 0; i < 12; ++i)
+    rows.push_back(text(std::string("r") + (i < 10 ? "0" : "") + std::to_string(i) + "-abcdefgh"));
+  rows.push_back(checkbox("Last", "last"));
+  Term t(group({window("Feed", rows)}), hosted_opts());
+  const auto row = [&](int y) {
+    const TermRows r = t.be.render_window("Feed", 8, 4);
+    std::string s;
+    for (const TermCell &c : r.at(static_cast<std::size_t>(y)))
+      s += c.ch;
+    return s;
+  };
+  ASSERT_EQ(row(0), "r00-abcd");
+  FtxuiBackend::HostedScroll s = t.be.window_scroll("Feed");
+  EXPECT_EQ(s.content_h, 13);
+  EXPECT_EQ(s.view_h, 4);
+  EXPECT_EQ(s.content_w, 12) << "r00-abcdefgh";
+  EXPECT_EQ(s.view_w, 8);
+  EXPECT_EQ(s.top, 0);
+  EXPECT_EQ(s.left, 0);
+
+  t.be.scroll_window_to("Feed", 0, 5); // the vertical bar dragged
+  EXPECT_EQ(row(0), "r05-abcd");
+  EXPECT_EQ(t.be.window_scroll("Feed").top, 5);
+  t.be.scroll_window_to("Feed", 4, 5); // and the horizontal one
+  EXPECT_EQ(row(0), "abcdefgh");
+  s = t.be.window_scroll("Feed");
+  EXPECT_EQ(s.left, 4);
+  EXPECT_EQ(s.top, 5);
+  t.be.scroll_window_to("Feed", 99, 99); // past the end: held at the last row and column
+  EXPECT_EQ(row(3).substr(0, 4), "Last");
+  s = t.be.window_scroll("Feed");
+  EXPECT_EQ(s.top, 13 - 4);
+  EXPECT_EQ(s.left, 12 - 8);
+
+  // The wheel after a bar moved goes on from there; the sideways place stays.
+  t.be.scroll_window_to("Feed", 4, 0);
+  row(0);
+  t.be.feed_window(t.rt, "Feed", TermEvent::mouse_event(TermEvent::Mouse::WheelDown, 1, 1, 0));
+  t.draw();
+  EXPECT_EQ(row(0), "abcdefgh");
+  s = t.be.window_scroll("Feed");
+  EXPECT_EQ(s.top, 3);
+  EXPECT_EQ(s.left, 4);
+
+  // Tab focuses Last, the last row: the body follows the focus again, from the left edge.
+  t.be.feed_window(t.rt, "Feed", TermEvent::key_event("Tab"));
+  t.draw();
+  EXPECT_EQ(row(3).substr(0, 8), "[ ] Last");
+  s = t.be.window_scroll("Feed");
+  EXPECT_EQ(s.top, 13 - 4);
+  EXPECT_EQ(s.left, 0);
 }
 
 TEST(AriadneFtxuiHosted, MenuItemsActivateThroughTheModel) {
@@ -2881,6 +3056,52 @@ TEST(AriadneFtxuiGraphics, ItermIsSentAfterEveryDrawScaledToTheUncoveredCells) {
   EXPECT_EQ(count(g, kRestoreCursor), 2);
   t.draw();
   EXPECT_EQ(t.be.take_graphics(), g) << "a repaint covers the image, so it is sent again";
+}
+
+// A picture's box keeps the picture's shape on the terminal's own cell, which a browser page
+// measures and passes as --cell-size: a square 48 px wide (6 columns) on a 7 x 17 cell. Six
+// columns would want 2.47 rows; 2 or 3 is a fifth off. Five columns want 2.06, so the box is 5 x 2
+// (35 x 34 px). Without a cell size it stays 6 x 3 on the nominal 8 x 16 cell.
+TEST(AriadneFtxuiGraphics, APictureKeepsItsShapeOnTheTerminalsCell) {
+  REQUIRE_FTXUI();
+  TermGraphics cell = iterm_term();
+  cell.cell_w = 7;
+  cell.cell_h = 17;
+  FtxuiBackend::Options o;
+  o.image_color = ImageColor::Iterm;
+  {
+    Term t(group({image_widget("pic", "square", 48.0)}), o);
+    t.be.set_terminal_graphics(cell);
+    t.be.set_image("square", solid(4, 4, 255, 0, 0));
+    t.width = 40;
+    t.height = 12;
+    t.draw();
+    const std::string g = t.be.take_graphics();
+    EXPECT_NE(g.find(";width=5;height=2;"), std::string::npos) << g.substr(0, 160);
+  }
+  {
+    Term t(group({image_widget("pic", "square", 48.0)}), o);
+    t.be.set_terminal_graphics(iterm_term()); // no cell size: 8 x 16
+    t.be.set_image("square", solid(4, 4, 255, 0, 0));
+    t.width = 40;
+    t.height = 12;
+    t.draw();
+    const std::string g = t.be.take_graphics();
+    EXPECT_NE(g.find(";width=6;height=3;"), std::string::npos) << g.substr(0, 160);
+  }
+  // Half-blocks follow the same cell: 5 x 2 cells of upper halves.
+  FtxuiBackend::Options blocks;
+  blocks.image_color = ImageColor::Color;
+  TermGraphics size_only;
+  size_only.cell_w = 7;
+  size_only.cell_h = 17;
+  Term t(group({image_widget("pic", "square", 48.0)}), blocks);
+  t.be.set_terminal_graphics(size_only);
+  t.be.set_image("square", solid(4, 4, 255, 0, 0));
+  t.width = 40;
+  t.height = 12;
+  t.draw();
+  EXPECT_EQ(count(t.screen, "\xe2\x96\x80"), 5 * 2) << t.screen;
 }
 
 // The same picture over the same cells, laid over a terminal of another size, is another share
@@ -3961,4 +4182,200 @@ TEST(AriadneFtxuiHosted, AHostedContextMenuIsAModelForTheHost) {
   for (int i = 0; i < 20; ++i)
     t.rt.drain();
   EXPECT_EQ(val(t.app, "c"), "");
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.6 on the terminal as in ImGui: the backend reports which window
+// has the focus and which the pointer is over, so a mounted application holding delegate.keys takes
+// the keys while its window has the focus (the window clicked, or holding the focused widget), a
+// key its own field takes reaches it too (marked ui: never the shell's), and none reaches it while
+// the shell's own window, with its field, has the focus. A click goes to the application whose
+// window it lands on. Hosted (tvision), the host says which window has the focus and the pointer.
+namespace {
+// An application that asks for keys and the pointer, keeping what reaches it at typed and clicks;
+// NAME and POS are its own.
+const char *const kTypist = R"(meta: { name: NAME, min_libcvc: "0.0.0" }
+requires: [delegate.keys, delegate.pointer]
+on_key: |
+  (if (= (get-attr event "kind") "key_down")
+      (state-set "typed" (str-concat (if (is-null (state-get "typed")) "" (state-get "typed"))
+                                    (get-attr event "key")))
+      #f)
+on_pointer: |
+  (if (= (get-attr event "kind") "mouse_button_down")
+      (state-set "clicks" (str-concat (if (is-null (state-get "clicks")) "" (state-get "clicks"))
+                                     "c"))
+      #f)
+windows:
+  - window: NAME
+    pos: POS
+    children:
+      - input_text: NAME note
+        bind: note
+)";
+
+std::string typist_doc(const std::string &name, const std::string &pos) {
+  std::string doc = kTypist;
+  for (const auto &[from, to] : {std::pair<std::string, std::string>{"NAME", name}, {"POS", pos}})
+    for (std::size_t at = doc.find(from); at != std::string::npos;
+         at = doc.find(from, at + to.size()))
+      doc.replace(at, from.size(), to);
+  return doc;
+}
+
+const char *const kTypistShell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+windows:
+  - window: Shell
+    id: shellwin
+    pos: [16, 320]
+    children:
+      - input_text: Search
+        bind: search
+root:
+  - mounts: apps
+    grants: [delegate.keys, delegate.pointer]
+)";
+
+struct TypistShell {
+  std::filesystem::path dir;
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art{app, "ui.shell"};
+  std::string screen;
+  TypistShell(const std::string &name, FtxuiBackend::Options opts) : be(opts) {
+    dir = std::filesystem::temp_directory_path() / name;
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto write = [&](const char *file, const std::string &text) {
+      std::ofstream(dir / file, std::ios::binary) << text;
+      return (dir / file).generic_string();
+    };
+    const std::string shell = write("shell.ari", kTypistShell);
+    const std::string alpha = write("alpha.ari", typist_doc("Alpha", "[16, 64]"));
+    const std::string beta = write("beta.ari", typist_doc("Beta", "[400, 64]"));
+    art.set_backend(be);
+    art.load(shell);
+    auto &st = cvc::state::instance(app);
+    st("ui.shell.apps.a.uri").value(alpha);
+    st("ui.shell.apps.b.uri").value(beta);
+  }
+  ~TypistShell() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+  std::string get(const std::string &path) { return val(app, "ui.shell." + path); }
+  void frame() {
+    art.drain();
+    screen = be.render_to_string(art.runtime(), 100, 40);
+  }
+  bool until(const std::function<bool()> &done) {
+    for (int i = 0; i < 400; ++i) {
+      frame();
+      if (done())
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+  }
+  // What ari's loop does with an event: the UI first, what it leaves to the document.
+  void route(const TermEvent &e) {
+    be.route(art.runtime(), e, {}, [&](const TermEvent &d) {
+      if (d.kind != TermEvent::Kind::Mouse && !d.key.empty()) {
+        art.post_key(true, d.key);
+        art.post_key(false, d.key);
+      }
+    });
+  }
+  // Left-click the first cell of `needle` under the menu bar (where each application's menu has
+  // its name), then redraw.
+  bool click(const std::string &needle) {
+    int x = 0, y = 0;
+    const std::size_t bar = screen.find('\n');
+    if (bar == std::string::npos || !find_cell(screen.substr(bar + 1), needle, x, y))
+      return false;
+    ++y;
+    route(TermEvent::mouse_event(TermEvent::Mouse::Press, x, y));
+    route(TermEvent::mouse_event(TermEvent::Mouse::Release, x, y));
+    frame();
+    return true;
+  }
+};
+} // namespace
+
+TEST(AriadneFtxuiShell, KeysAndClicksGoToTheApplicationWhoseWindowHasThem) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_typists", FtxuiBackend::Options{});
+  ASSERT_TRUE(s.until([&] {
+    return s.get("apps.a.status") == "open" && s.get("apps.b.status") == "open" &&
+           s.screen.find("Beta note") != std::string::npos;
+  })) << s.get("apps.a.error")
+      << s.screen;
+  EXPECT_EQ(s.get("ariadne.focus"), "") << "no window has been clicked";
+
+  // A click on Alpha's window: its focus, and the click is Alpha's.
+  ASSERT_TRUE(s.click("Alpha")) << s.screen;
+  EXPECT_EQ(s.get("ariadne.focus"), "includes.a") << s.screen;
+  s.route(TermEvent::text_event("k"));
+  ASSERT_TRUE(s.until([&] { return s.get("includes.a.typed") == "K"; }))
+      << s.get("includes.a.typed");
+  EXPECT_EQ(s.get("includes.a.clicks"), "c");
+  EXPECT_EQ(s.get("includes.b.typed") + s.get("includes.b.clicks"), "");
+
+  // Beta's: the next key is Beta's alone.
+  ASSERT_TRUE(s.click("Beta")) << s.screen;
+  EXPECT_EQ(s.get("ariadne.focus"), "includes.b");
+  s.route(TermEvent::text_event("j"));
+  ASSERT_TRUE(s.until([&] { return s.get("includes.b.typed") == "J"; }));
+  EXPECT_EQ(s.get("includes.a.typed"), "K");
+
+  // Its own field takes the keys typed into it; Beta has them too, as the UI's.
+  ASSERT_TRUE(s.click("Beta note")) << s.screen;
+  s.route(TermEvent::text_event("x"));
+  ASSERT_TRUE(s.until([&] { return s.get("includes.b.typed") == "JX"; }))
+      << s.get("includes.b.typed");
+
+  // The shell's window, with its field: no key reaches an application, and no click.
+  ASSERT_TRUE(s.click("Search")) << s.screen;
+  EXPECT_EQ(s.get("ariadne.focus"), "");
+  s.route(TermEvent::text_event("y"));
+  for (int i = 0; i < 10; ++i)
+    s.frame();
+  EXPECT_EQ(s.get("includes.b.typed"), "JX");
+  EXPECT_EQ(s.get("includes.a.typed"), "K");
+  EXPECT_EQ(s.get("includes.a.clicks") + s.get("includes.b.clicks"), "ccc")
+      << "Alpha's title, Beta's title and its field; none on the shell's";
+}
+
+TEST(AriadneFtxuiShell, HostedTheHostSaysWhichWindowHasTheFocusAndThePointer) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_hosted_typists", hosted_opts());
+  std::string alpha, beta;
+  ASSERT_TRUE(s.until([&] {
+    for (const FtxuiBackend::HostedWindow &w : s.be.hosted_windows()) {
+      if (w.title == "Alpha")
+        alpha = w.id;
+      if (w.title == "Beta")
+        beta = w.id;
+    }
+    return !alpha.empty() && !beta.empty();
+  })) << s.get("apps.a.error");
+
+  s.be.set_window_focus(beta, alpha);
+  s.frame();
+  EXPECT_EQ(s.get("ariadne.focus"), "includes.b");
+  s.art.post_key(true, "K");
+  s.art.post_key(false, "K");
+  ASSERT_TRUE(s.until([&] { return s.get("includes.b.typed") == "K"; }));
+  s.art.post_pointer(static_cast<int>(InputEvent::Kind::MouseButtonDown), 8, 8, 0, 0, 1, 1);
+  s.art.post_pointer(static_cast<int>(InputEvent::Kind::MouseButtonUp), 8, 8, 0, 0, 1, 1);
+  ASSERT_TRUE(s.until([&] { return s.get("includes.a.clicks") == "c"; }))
+      << "the pointer is over Alpha's window";
+  EXPECT_EQ(s.get("includes.a.typed") + s.get("includes.b.clicks"), "");
+
+  s.be.set_window_focus("", "");
+  s.frame();
+  EXPECT_EQ(s.get("ariadne.focus"), "") << "the desktop has the focus";
 }

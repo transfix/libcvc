@@ -173,6 +173,38 @@ else()
                  "view's props with its own lights")
 endif()
 
+# A GPU volume mapper keeps one record per input, made for the vtkVolume it drew last: another
+# vtkVolume makes it upload the volume again and rebuild its transfer-function tables (and keep a
+# shader that may not fit). cvcpkg's VTK (vtk 9.5.0+cvc.8, written for upstream) adds an opt-in
+# vtkGPUVolumeRayCastMapper::TransferFunctionsPerProperty (and vtkSmartVolumeMapper's): the volume
+# uploaded once and each property's tables kept, so a view that restyles a `type: volume` node draws
+# it over the node's own mapper (scene_views). Without it a restyled view gets a mapper of its own,
+# a second copy of the volume. Compile-only and run at every configure, as the checks above.
+unset(CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY CACHE)
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_LIBRARIES VTK::RenderingVolumeOpenGL2)
+set(CMAKE_REQUIRED_QUIET ON)
+set(_cvc_try_compile_target_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+check_cxx_source_compiles("
+#include <vtkNew.h>
+#include <vtkSmartVolumeMapper.h>
+int main() {
+  vtkNew<vtkSmartVolumeMapper> m;
+  m->TransferFunctionsPerPropertyOn();
+  return m->GetTransferFunctionsPerProperty() ? 0 : 1;
+}" CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_cvc_try_compile_target_type}")
+unset(_cvc_try_compile_target_type)
+cmake_pop_check_state()
+if(CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY)
+  target_compile_definitions(cvcGL PRIVATE CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY=1)
+  message(STATUS "cvcGL: VTK has TransferFunctionsPerProperty; a restyled volume shares its mapper")
+else()
+  message(STATUS "cvcGL: VTK has no TransferFunctionsPerProperty; a restyled volume in a view gets "
+                 "a mapper of its own")
+endif()
+
 # libjpeg-turbo: conference video compression (jpeg_codec.cpp / jpeg_encode_source.cpp / the mjpeg
 # stream_view decode path). Optional at build time — where the prefix has no turbojpeg the codec
 # compiles to a no-op (the "mjpeg" path then yields no video); native builds that need it ship it.
@@ -694,6 +726,12 @@ if(CVC_VTK_HAS_FINISH_EVERY_RENDER)
 endif()
 add_test(NAME cvcgl_volume_finish COMMAND cvcgl_volume_finish)
 
+# VolumeLook: a view's look on a volume's tables (its transfer function, one colour, an opacity
+# scale, in that order), on flat tables and coupled points. No GL.
+add_executable(cvcgl_volume_look test/cvcgl_volume_look.cpp)
+target_link_libraries(cvcgl_volume_look PRIVATE cvcGL)
+add_test(NAME cvcgl_volume_look COMMAND cvcgl_volume_look)
+
 # The explicit traversal: state stack, ORDER-DEPENDENT property semantics,
 # per-view divergence and teardown. Runs with a null renderer, so it exercises
 # the whole walk without a GL context.
@@ -1143,6 +1181,11 @@ add_test(NAME cvcgl_imgui_windows_menu COMMAND cvcgl_imgui_windows_menu)
 add_executable(cvcgl_imgui_tabs_list test/cvcgl_imgui_tabs_list.cpp)
 target_link_libraries(cvcgl_imgui_tabs_list PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_tabs_list COMMAND cvcgl_imgui_tabs_list)
+# ImGuiBackend's table (Kind::Table): its header row of TableHeaders, a click on one sorting (and
+# toggling), every row in the one table, through ImGui's own mouse input on a bare context (no GL).
+add_executable(cvcgl_imgui_table test/cvcgl_imgui_table.cpp)
+target_link_libraries(cvcgl_imgui_table PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_table COMMAND cvcgl_imgui_table)
 add_executable(cvcgl_imgui_radio test/cvcgl_imgui_radio.cpp)
 target_link_libraries(cvcgl_imgui_radio PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_radio COMMAND cvcgl_imgui_radio)
@@ -1335,7 +1378,26 @@ endif()
 if(NOT EMSCRIPTEN)
   add_executable(cvcgl_ariadne_views test/cvcgl_ariadne_views.cpp)
   target_link_libraries(cvcgl_ariadne_views PRIVATE cvcGL)
+  if(CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY)
+    target_compile_definitions(cvcgl_ariadne_views PRIVATE
+                                                   CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY=1)
+  endif()
   add_test(NAME cvcgl_ariadne_views COMMAND cvcgl_ariadne_views)
+endif()
+
+# Restyling volumes in views (ARIADNE_SHELL.md SH5): a viewport override's transfer_function, color
+# and opacity on `type: volume`, volslice and volren nodes, the main view unchanged, one upload of a
+# restyled `type: volume` node (with cvcpkg's VTK 9.5.0+cvc.8), a bound transfer function, and a
+# volslice sample shader lit by a view's own camera. Offscreen; skips where nothing rasterises unless
+# CVC_REQUIRE_RENDER=1.
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_ariadne_volume_restyle test/cvcgl_ariadne_volume_restyle.cpp)
+  target_link_libraries(cvcgl_ariadne_volume_restyle PRIVATE cvcGL)
+  if(CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY)
+    target_compile_definitions(cvcgl_ariadne_volume_restyle PRIVATE
+                               CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY=1)
+  endif()
+  add_test(NAME cvcgl_ariadne_volume_restyle COMMAND cvcgl_ariadne_volume_restyle)
 endif()
 
 # A `viewport` widget's view drawn into a texture and shown as an image in its window (§5.18): a
@@ -1350,10 +1412,26 @@ if(NOT EMSCRIPTEN)
                                PRIVATE CVC_VTK_HAS_LIGHTING_UNIFORMS_EVERY_RENDER=1)
   endif()
   add_test(NAME cvcgl_ariadne_view_stacking COMMAND cvcgl_ariadne_view_stacking)
+  # Scenes of mounted documents (docs/roadmap/ARIADNE_SHELL.md 4.3, 4.4): each mount's scene apart
+  # at its sub-prefix, its binds there, its scene window and a further view of it, its world on a
+  # clock of its own (its rate or the shell's), held in the background while its window is closed.
+  add_executable(cvcgl_ariadne_mount_scenes test/cvcgl_ariadne_mount_scenes.cpp)
+  target_link_libraries(cvcgl_ariadne_mount_scenes PRIVATE cvcGL)
+  add_test(NAME cvcgl_ariadne_mount_scenes COMMAND cvcgl_ariadne_mount_scenes)
   # Not a test: what a frame of a document costs offscreen, CPU and GPU, run by hand
   # (cvcgl_ari_frame_bench doc.ari ...).
   add_executable(cvcgl_ari_frame_bench test/cvcgl_ari_frame_bench.cpp)
   target_link_libraries(cvcgl_ari_frame_bench PRIVATE cvcGL)
+endif()
+
+# The main window behind every window (docs/roadmap/ARIADNE_SHELL.md 4.14): a colour, a gradient at
+# three angles, a picture in each fit and a video's frame in the window's pixels, the main view not
+# drawn under them and drawn again for the scene. Offscreen; skips where nothing rasterises unless
+# CVC_REQUIRE_RENDER=1.
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_ariadne_main_window test/cvcgl_ariadne_main_window.cpp)
+  target_link_libraries(cvcgl_ariadne_main_window PRIVATE cvcGL)
+  add_test(NAME cvcgl_ariadne_main_window COMMAND cvcgl_ariadne_main_window)
 endif()
 
 # Computed colours (docs/ARIADNE.md §5.26) in ImGui's pixels: grid cells filled from a palette in
@@ -1919,7 +1997,9 @@ endif()
 # (CMake/CvcHostStack.cmake). Names not built here are skipped.
 include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden cvcgl_ariadne_views
-                        cvcgl_ariadne_view_stacking cvcgl_ari_frame_bench
+                        cvcgl_ariadne_volume_restyle
+                        cvcgl_ariadne_view_stacking cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench
+                        cvcgl_ariadne_main_window
                         cvcgl_ariadne_scenes cvcgl_ariadne_repeat cvcgl_ariadne_animation
                         cvcgl_ariadne_clip
                         cvcgl_ariadne_prototypes cvcgl_ari_record

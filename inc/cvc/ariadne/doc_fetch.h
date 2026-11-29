@@ -76,7 +76,8 @@ struct DocFetchResponse {
   bool ok = false;
   long status = 0;
   std::string body;
-  std::string error; // why there was no reply
+  std::string error;        // why there was no reply
+  std::string content_type; // the reply's Content-Type, "" when it sent none (doc_link.h)
 };
 using DocFetcher = std::function<DocFetchResponse(const std::string &url)>;
 

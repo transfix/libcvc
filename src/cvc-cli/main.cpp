@@ -31,6 +31,7 @@
 #include <boost/format.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/program_options.hpp>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -47,6 +48,8 @@
 #include <cvc/geometry/geometry_file_io.h>
 #include <cvc/geometry/skeleton.h>
 #include <cvc/geometry/skeleton_params.h>
+#include <cvc/geometry/tight_cocone.h>
+#include <cvc/geometry/tight_cocone_params.h>
 #include <cvc/geometry/tiler.h>
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/mol/blur.h>
@@ -60,6 +63,7 @@
 #include <cvc/nav/run_log.h>
 #include <cvc/nav/sim_world_trace.h>
 #include <cvc/ph/compose.h>
+#include <cvc/ph/mechanical.h>
 #include <cvc/ph/microgrid.h>
 #include <cvc/ph/se2_train.h>
 #include <cvc/ph/train.h>
@@ -74,6 +78,8 @@
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/utility/algorithm.h>
 #include <cvc/utility/utility.h>
+#include <cvc/volume/dicom.h>
+#include <cvc/volume/mat_file.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/seed_generators.h>
 #include <cvc/volume/seed_generators_params.h>
@@ -83,6 +89,7 @@
 #include <cvc/volume/volume_file_info.h>
 #include <cvc/volume/volume_file_io.h>
 #include <cvc/volume/volume_ops.h>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -817,6 +824,105 @@ static int cmd_layer_mesh(cvc::app &app, int argc, char **argv) {
   return 0;
 }
 #endif // CVC_ENABLE_MESHER
+
+// ---------------------------------------------------------------------------
+// cvc cocone: cvc::tight_cocone (cvc/geometry/tight_cocone.h), the VolumeRover TightCocone port
+// ---------------------------------------------------------------------------
+
+// The legacy TightCocone tool's flags (its main.cpp), rewritten to this command's: -r (--robust),
+// -bbr r (--big-ball-ratio r^2), -thif / -thff degrees (--theta-if / --theta-ff in radians). -medr
+// and -medth set the legacy tool's medial axis, which the surface does not use; they are accepted
+// and ignored.
+static std::vector<std::string> cocone_legacy_flags(int argc, char **argv,
+                                                    std::vector<std::string> &notes) {
+  std::vector<std::string> out;
+  const double deg = 3.14159265358979323846 / 180.0;
+  auto value = [&](int &i, const std::string &flag) -> std::string {
+    if (i + 1 >= argc)
+      throw std::runtime_error("cvc cocone: " + flag + " needs a value");
+    return argv[++i];
+  };
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "-r") {
+      out.push_back("--robust");
+    } else if (a == "-bbr") {
+      const double r = std::stod(value(i, a));
+      out.push_back("--big-ball-ratio=" + boost::lexical_cast<std::string>(r * r));
+    } else if (a == "-thif" || a == "-thff") {
+      const double d = std::stod(value(i, a));
+      out.push_back(std::string(a == "-thif" ? "--theta-if=" : "--theta-ff=") +
+                    boost::lexical_cast<std::string>(d * deg));
+    } else if (a == "-medr" || a == "-medth") {
+      value(i, a);
+      notes.push_back(a + " is accepted and ignored: the surface has no medial axis");
+    } else {
+      out.push_back(a);
+    }
+  }
+  return out;
+}
+
+static int cmd_cocone(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc cocone - a watertight surface through a point cloud or a mesh's vertices (Tight "
+      "Cocone; the VolumeRover TightCocone port)\n\n"
+      "Writes the surface's triangles, facing out, over the input points they use. --robust "
+      "first leaves out the points off a smooth surface (Robust Cocone), for a noisy sample. The "
+      "legacy flags -r -bbr -thif -thff (and the ignored -medr -medth) are accepted.\n\n"
+      "Example:\n"
+      "  cvc cocone scan.off -o surface.off --robust\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input geometry (only its points are read)")(
+      "output,o", po::value<std::string>()->required(),
+      "output geometry for the surface")("seconds", po::value<double>()->default_value(0.0),
+                                         "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::tight_cocone_params>(desc);
+
+  std::vector<std::string> notes;
+  const std::vector<std::string> args = cocone_legacy_flags(argc, argv, notes);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(args).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  for (const std::string &n : notes)
+    std::cerr << "cvc cocone: " << n << "\n";
+  const cvc::param_result<cvc::tight_cocone_params> pr =
+      cvc::params_from_options<cvc::tight_cocone_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc cocone: " + pr.message());
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  cvc::geometry in(app, input);
+  if (in.num_points() == 0)
+    throw std::runtime_error("cvc cocone: " + input + " has no points");
+
+  // The stepper, so a long run can report its progress.
+  cvc::tight_cocone_stepper stepper(in, pr.value);
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper.step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc cocone: " << stepper.status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  const cvc::tight_cocone_result r = stepper.take();
+  cvc::write_geometry(app, r.surface, output);
+  for (const std::string &w : r.warnings)
+    std::cerr << "cvc cocone: warning: " << w << "\n";
+  std::cout << "Wrote " << r.surface.num_tris() << " triangles over " << r.surface.num_points()
+            << " of " << r.points << " points to " << output << " (" << r.inside_cells << " of "
+            << r.cells << " Delaunay cells inside)\n";
+  return 0;
+}
 
 // ---------------------------------------------------------------------------
 // cvc tile: cvc::tile_contours (cvc/geometry/tiler.h), the VolumeRover ContourTiler port
@@ -1676,6 +1782,112 @@ static int cmd_img2vol(cvc::app &app, int argc, char **argv) {
   result.write(vm["output"].as<std::string>());
   std::cout << "Imported " << inputs.size() << " images -> " << vm["output"].as<std::string>()
             << "\n";
+  return 0;
+}
+
+// A DICOM series (a folder, or one file) or a MATLAB .mat array as a volume (cvc/volume/dicom.h,
+// cvc/volume/mat_file.h). With --like, a .mat array goes onto a DICOM series' grid: its spacing,
+// origin and slice order, the array's slices taken in the series' InstanceNumber order (as FUMPE's
+// masks are stored) or already in the grid's.
+static int cmd_import(cvc::app &app, int argc, char **argv) {
+  po::options_description desc("cvc import - a DICOM series or a MATLAB .mat array as a volume");
+  desc.add_options()("help,h", "show help")(
+      "input,i", po::value<std::string>()->required(),
+      "a folder holding one DICOM series, a DICOM file, or a .mat file")(
+      "output,o", po::value<std::string>()->required(), "output volume file (.rawiv, .mrc, ...)")(
+      "voxels", po::value<std::string>()->default_value("rescaled"),
+      "DICOM: rescaled (Float, stored x slope + intercept: CT in HU) or stored (the stored "
+      "values, UChar or UShort)")("variable", po::value<std::string>(),
+                                  ".mat: the array to import (default: the only one)")(
+      "like", po::value<std::string>(), ".mat: a DICOM series folder whose grid the array goes on")(
+      "slice-order", po::value<std::string>()->default_value("instance"),
+      ".mat with --like: instance (the array's slices follow the series' InstanceNumber order) "
+      "or grid (they follow the grid already)");
+  po::positional_options_description pos;
+  pos.add("input", 1);
+
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  namespace fs = std::filesystem;
+  std::string ext = fs::path(input).extension().string();
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+  cvc::volume out(app);
+  if (ext == ".mat") {
+    const cvc::mat_file f = cvc::read_mat_file(input);
+    const cvc::mat_array *a = nullptr;
+    if (vm.count("variable")) {
+      a = &f.array(vm["variable"].as<std::string>());
+    } else if (f.arrays.size() == 1) {
+      a = &f.arrays.front();
+    } else {
+      std::string names;
+      for (const auto &x : f.arrays)
+        names += (names.empty() ? "" : ", ") + x.name;
+      throw std::runtime_error(input + " holds " + std::to_string(f.arrays.size()) +
+                               " numeric arrays (" + names + "): name one with --variable");
+    }
+    if (!vm.count("like")) {
+      out = cvc::mat_volume(app, *a);
+    } else {
+      const cvc::dicom_series s = cvc::read_dicom_series(vm["like"].as<std::string>());
+      const cvc::dicom_slice &first = s.slices.front();
+      const auto dim = [&](std::size_t i) -> std::uint64_t {
+        return i < a->dims.size() ? a->dims[i] : 1;
+      };
+      if (dim(0) != first.rows || dim(1) != first.columns || dim(2) != s.slices.size())
+        throw std::runtime_error(
+            a->name + " is " + std::to_string(dim(0)) + " x " + std::to_string(dim(1)) + " x " +
+            std::to_string(dim(2)) + " (rows x columns x slices), the series " +
+            std::to_string(first.rows) + " x " + std::to_string(first.columns) + " x " +
+            std::to_string(s.slices.size()));
+      const std::string order = vm["slice-order"].as<std::string>();
+      if (order != "instance" && order != "grid")
+        throw std::runtime_error("--slice-order is instance or grid, not " + order);
+      const cvc::volume v = cvc::mat_volume(app, *a, cvc::dicom_box(s));
+      if (order == "grid") {
+        out = v;
+      } else {
+        // Grid slice k is the array's slice instance_rank()[k].
+        const std::vector<std::size_t> rank = s.instance_rank();
+        out = cvc::volume(app, cvc::dimension(v.XDim(), v.YDim(), v.ZDim()), v.voxelType(),
+                          v.boundingBox());
+        const std::size_t plane = std::size_t(v.XDim()) * v.YDim() * v.voxelSize();
+        const unsigned char *src = *v;
+        unsigned char *dst = *out;
+        for (std::size_t k = 0; k < rank.size(); ++k)
+          std::memcpy(dst + k * plane, src + rank[k] * plane, plane);
+        out.desc(v.desc() + ", slices reordered from InstanceNumber order");
+        out.unsetMinMax();
+      }
+    }
+  } else {
+    const std::string voxels = vm["voxels"].as<std::string>();
+    if (voxels != "rescaled" && voxels != "stored")
+      throw std::runtime_error("--voxels is rescaled or stored, not " + voxels);
+    const cvc::dicom_series s = fs::is_directory(input)
+                                    ? cvc::read_dicom_series(input)
+                                    : cvc::read_dicom_series(std::vector<std::string>{input});
+    out = cvc::dicom_volume(
+        app, s, voxels == "stored" ? cvc::dicom_voxels::stored : cvc::dicom_voxels::rescaled);
+    std::cout << s.slices.size() << " slices, " << s.slices.front().transfer_syntax
+              << ", slice spacing " << s.slice_spacing << " mm (largest deviation "
+              << s.max_spacing_error << " mm)" << (cvc::dicom_is_axial(s) ? "" : ", not axial")
+              << "\n";
+  }
+  out.write(output);
+  std::cout << "Imported " << input << " -> " << output << ": " << out.XDim() << " x " << out.YDim()
+            << " x " << out.ZDim() << " " << out.voxelTypeStr() << ", values " << out.min()
+            << " .. " << out.max() << " (" << out.desc() << ")\n";
   return 0;
 }
 
@@ -2846,12 +3058,19 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
       "                      system file\n"
       "  train-dgu <out>     fit a DGU law to trajectories of the reference nonlinear DGU (the\n"
       "                      C-PHAST electrical calibration), score it on held-out rollouts\n"
-      "                      against the fitted-linear control, and write it as cvc-ph-law/1\n\n"
+      "                      against the fitted-linear control, and write it as cvc-ph-law/1\n"
+      "  arm <out>           the planar arm's count transfer (C-PHAST Table 10, known joint\n"
+      "                      laws): fit the skew coupling at --train-n joints, score takeover\n"
+      "                      from joint positions at every --test-n, write the fitted arm\n"
+      "  leg <out>           a Go2 leg on a test rig dropped onto compliant ground under a foot\n"
+      "                      load: the contact force and the books; writes the system\n\n"
       "  cvc ph microgrid grid.json --dgus 4 --edges 0-1,1-2,2-3 --line-r 0.3,0.4,0.5\n"
       "  cvc ph simulate grid.json --physical 1,0,1.1,0,0.9,0,1,0,0,0,0 --u "
       "-0.1,1,-0.1,1,-0.1,1,-0.1,1\n");
   std::string op, file, x0s, physical, us, csv, coupling, scheme, edges, line_r, line_l, dgu_kind;
-  std::string v_hidden, m_hidden, d_hidden;
+  std::string v_hidden, m_hidden, d_hidden, order, test_n, observer, leg_name;
+  int train_n = 4, arm_train = 200, arm_test = 20, arm_steps = 200, context = 5, horizon = 50;
+  double load = 20.0, stiffness = 2.0e4, contact_damping = 2.0e5, clearance = 0.02;
   int steps = 100, substeps = 2, local = 1, samples = 100, max_iter = 10, dgus = 4;
   int updates = 2000, constraint_first = 0, batch = 128, threads = 1, train_runs = 32,
       test_runs = 16;
@@ -2863,7 +3082,7 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
   // clang-format off
   desc.add_options()
     ("help,h", "show help")
-    ("op", po::value<std::string>(&op)->required(), "info, simulate, check or microgrid")
+    ("op", po::value<std::string>(&op)->required(), "info, simulate, check, microgrid, train-dgu, arm or leg")
     ("file", po::value<std::string>(&file)->required(), "the system file (microgrid: the one to write)")
     ("x0", po::value<std::string>(&x0s), "simulate: the start state, comma separated (default zeros)")
     ("physical", po::value<std::string>(&physical), "simulate: the start as every block's efforts instead (a DGU's v and i, a line's i), mapped to its state")
@@ -2871,7 +3090,8 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     ("steps", po::value<int>(&steps)->default_value(100), "simulate: steps")
     ("dt", po::value<double>(&dt)->default_value(0.01), "simulate: step (s)")
     ("scheme", po::value<std::string>(&scheme)->default_value("split"), "simulate: split, rk4 or implicit_midpoint")
-    ("coupling", po::value<std::string>(&coupling)->default_value("midpoint"), "simulate: the split step's coupling, euler or midpoint")
+    ("coupling", po::value<std::string>(&coupling)->default_value("midpoint"), "simulate: the split step's coupling, euler, midpoint or cayley")
+    ("order", po::value<std::string>(&order)->default_value("coupling_outside"), "simulate: where the inputs sit, coupling_outside, inputs_outside (Algorithm 2) or inputs_with_coupling")
     ("substeps", po::value<int>(&substeps)->default_value(2), "simulate: the split step's substeps")
     ("local-substeps", po::value<int>(&local)->default_value(1), "simulate: each block's own substeps")
     ("max-iter", po::value<int>(&max_iter)->default_value(10), "simulate: Picard iterations at most")
@@ -2902,7 +3122,20 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     ("dgu", po::value<std::string>(&dgu_kind)->default_value("reference"), "microgrid: reference (q = 2.2 (v + v^3/3), 1.8 H, 1.2 ohm) or linear")
     ("dgu-c", po::value<double>(&dgu_c)->default_value(2.2), "microgrid: a linear DGU's capacitance (F)")
     ("dgu-l", po::value<double>(&dgu_l)->default_value(1.8), "microgrid: a linear DGU's inductance (H)")
-    ("dgu-r", po::value<double>(&dgu_r)->default_value(1.2), "microgrid: a linear DGU's resistance (ohm)");
+    ("dgu-r", po::value<double>(&dgu_r)->default_value(1.2), "microgrid: a linear DGU's resistance (ohm)")
+    ("train-n", po::value<int>(&train_n)->default_value(4), "arm: the joints the coupling is fitted at")
+    ("test-n", po::value<std::string>(&test_n)->default_value("2,3,4,5,6,8"), "arm: the joint counts it is scored at")
+    ("arm-train", po::value<int>(&arm_train)->default_value(200), "arm: training trajectories")
+    ("arm-test", po::value<int>(&arm_test)->default_value(20), "arm: test trajectories per count")
+    ("arm-steps", po::value<int>(&arm_steps)->default_value(200), "arm: steps per trajectory (0.02 s each)")
+    ("context", po::value<int>(&context)->default_value(5), "arm: observed position frames per window")
+    ("horizon", po::value<int>(&horizon)->default_value(50), "arm: predicted steps per window")
+    ("observer", po::value<std::string>(&observer)->default_value("fit"), "arm: the state from positions, fit (the window through the model) or fd (finite differences)")
+    ("leg", po::value<std::string>(&leg_name)->default_value("FL"), "leg: FL, FR, RL or RR")
+    ("load", po::value<double>(&load)->default_value(20.0), "leg: the foot's load (N, down)")
+    ("stiffness", po::value<double>(&stiffness)->default_value(2.0e4), "leg: the ground's stiffness (N/m)")
+    ("contact-damping", po::value<double>(&contact_damping)->default_value(2.0e5), "leg: its Hunt-Crossley damping (N s/m per m of compression)")
+    ("clearance", po::value<double>(&clearance)->default_value(0.02), "leg: the foot's height above the ground at the start (m)");
   // clang-format on
   po::positional_options_description pos;
   pos.add("op", 1).add("file", 1);
@@ -3013,6 +3246,81 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     std::cout << cvc::ph::describe(g.system) << "  wrote " << file << "\n";
     return 0;
   }
+  if (op == "arm") {
+    const cvc::ph::arm_params p;
+    const cvc::ph::law_ptr joint = cvc::ph::arm_joint(p);
+    const cvc::ph::transition_opts o = cvc::ph::arm_transition(p);
+    std::vector<int> counts;
+    for (double v : ph_numbers(test_n, "test-n"))
+      counts.push_back(static_cast<int>(v));
+    cvc::ph::coupling_fit_options f;
+    f.takeover.context = context;
+    f.takeover.horizon = horizon;
+    if (observer == "fd")
+      f.takeover.observer.kind = cvc::ph::observer_kind::finite_difference;
+    else if (observer != "fit")
+      throw std::invalid_argument("--observer: '" + observer + "' (use fit or fd)");
+    f.smax = train_n;
+    for (int n : counts)
+      f.smax = std::max(f.smax, n);
+    const auto t0 = std::chrono::steady_clock::now();
+    const cvc::ph::coupling_fit_result fit = cvc::ph::fit_arm_coupling(
+        joint, train_n, cvc::ph::arm_dataset(train_n, arm_train, arm_steps, data_seed, p), o, f);
+    const double secs =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << std::setprecision(4) << "arm: coupling fitted at N = " << train_n << " on "
+              << arm_train << " trajectories in " << secs << " s; takeover MSE " << fit.mse_start
+              << " -> " << fit.mse << "\n  N    no coupling   fitted\n";
+    for (int n : counts) {
+      const std::vector<cvc::ph::arm_trajectory> test =
+          cvc::ph::arm_dataset(n, arm_test, arm_steps, data_seed + 100 + n, p);
+      const double a = cvc::ph::takeover_mse(cvc::ph::arm_system(joint, n), o, test, f.takeover);
+      const double b = cvc::ph::takeover_mse(
+          cvc::ph::arm_system(joint, n, cvc::ph::count_coupling(fit.U, fit.smax, n)), o, test,
+          f.takeover);
+      std::cout << "  " << n << "    " << a << "     " << b << "\n";
+    }
+    std::ofstream out(file);
+    if (!out)
+      throw std::runtime_error("cannot write " + file);
+    out << cvc::ph::system_json(cvc::ph::arm_system(
+               joint, train_n, cvc::ph::count_coupling(fit.U, fit.smax, train_n)))
+        << "\n";
+    std::cout << "  wrote " << file << " (simulate it with --coupling cayley --order "
+              << "inputs_outside --substeps 1 --dt " << p.dt << ")\n";
+    return 0;
+  }
+  if (op == "leg") {
+    const cvc::ph::go2_leg which = cvc::ph::go2_leg_of(leg_name);
+    cvc::ph::composite s;
+    const int leg = s.add_block(cvc::ph::go2_leg_law(which), leg_name);
+    const int ground = cvc::ph::attach_contact(s, leg, 2, stiffness, contact_damping, "ground");
+    std::vector<double> x(s.state_dim(), 0.0), u(s.input_dim(), 0.0);
+    const std::vector<double> q0 = {0.0, 0.9, -1.8};
+    for (int j = 0; j < 3; ++j)
+      x[s.state_offset(leg) + j] = q0[j];
+    x[s.state_offset(ground)] = -clearance;
+    u[s.input_offset(leg) + 5] = -load;
+    cvc::ph::transition_opts o;
+    o.dt = vm["dt"].defaulted() ? 5e-4 : dt;
+    o.substeps = 1;
+    o.coupling = cvc::ph::coupling_scheme::cayley;
+    o.order = vm["order"].defaulted() ? cvc::ph::split_order::inputs_with_coupling
+                                      : cvc::ph::split_order_of(order);
+    const int n = vm["steps"].defaulted() ? static_cast<int>(std::lround(4.0 / o.dt)) : steps;
+    const cvc::ph::rollout_result r = cvc::ph::rollout(s, o, x, u, n);
+    std::vector<double> e(s.state_dim());
+    s.effort(r.x.back().data(), e.data());
+    std::cout << cvc::ph::describe(s, o, r) << std::setprecision(6) << "  the ground carries "
+              << e[s.state_offset(ground)] << " N of the " << load << " N load ("
+              << cvc::ph::to_string(o.order) << ")\n";
+    std::ofstream out(file);
+    if (!out)
+      throw std::runtime_error("cannot write " + file);
+    out << cvc::ph::system_json(s) << "\n";
+    std::cout << "  wrote " << file << "\n";
+    return 0;
+  }
   const cvc::ph::composite s = cvc::ph::load_system(file);
   if (op == "info") {
     std::cout << cvc::ph::describe(s);
@@ -3031,13 +3339,14 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
   }
   if (op != "simulate")
     throw std::runtime_error("Unknown ph operation: " + op +
-                             " (use info, simulate, check or microgrid)");
+                             " (use info, simulate, check, microgrid, train-dgu, arm or leg)");
   cvc::ph::transition_opts o;
   o.dt = dt;
   o.substeps = substeps;
   o.local_substeps = local;
   o.coupling = cvc::ph::coupling_scheme_of(coupling);
   o.scheme = cvc::ph::step_scheme_of(scheme);
+  o.order = cvc::ph::split_order_of(order);
   o.solve.max_iter = max_iter;
   o.solve.tol = tol;
   std::vector<double> x0 = ph_numbers(x0s, "x0"), u = ph_numbers(us, "u");
@@ -3759,6 +4068,7 @@ static const command_entry commands[] = {
   {"layer-mesh",     "Geometry",        "mesh layer between two isosurfaces",             cmd_layer_mesh},
 #endif
   {"tile",           "Geometry",        "surfaces between a contour stack's slices",      cmd_tile},
+  {"cocone",         "Geometry",        "watertight surface through a point cloud",       cmd_cocone},
 
   // ── Molecules ──
   {"mol-info",       "Molecules",       "what a molecule file holds (tree, torsions)",    cmd_mol_info},
@@ -3803,6 +4113,7 @@ static const command_entry commands[] = {
   // ── Image I/O ──
   {"vol2img",        "Image I/O",       "export volume slices as images",                cmd_vol2img},
   {"img2vol",        "Image I/O",       "import image stack as volume",                  cmd_img2vol},
+  {"import",         "Image I/O",       "a DICOM series or a MATLAB .mat array as a volume", cmd_import},
   {"rgba-merge",     "Image I/O",       "merge 4 volumes into RGBA",                     cmd_rgba_merge},
 
   // ── Test data ──

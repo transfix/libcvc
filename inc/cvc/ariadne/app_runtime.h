@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cvc/ariadne/ariadne.h>       // cvc::ariadne::Runtime, Widget, run_init, ...
 #include <cvc/ariadne/data.h>          // DataStore
+#include <cvc/ariadne/doc_link.h>      // DocCache, PublisherKeys (documents from links)
 #include <cvc/ariadne/net_host.h>      // NetHostConfig
 #include <cvc/ariadne/scene_adapter.h> // cvc::ariadne::SceneAdapter (optional)
 #include <cvc/ariadne/scene_world.h>   // SceneWorld: a scene's world with no adapter
@@ -205,6 +206,19 @@ public:
   // nothing is turned on. Off unless called; this AppRuntime turns it off again when it dies.
   std::string enable_net(const NetHostConfig &config);
 
+  // docs/roadmap/ARIADNE_SHELL.md 4.12 (SH13): a mounts: entry whose document is a link
+  // (https://, or http:// to localhost) is fetched into a cache per principal and content hash
+  // (doc_link.h) on a thread of its own, the entry shown as fetching meanwhile, and run from
+  // there. Needs the network on (enable_net); only the link's own origin is fetched, whatever the
+  // launcher's allowlist says. The cache: `dir` "" for DocCache::default_root(), capped at
+  // `max_bytes`; call before the first such mount, or the default is made then.
+  void set_doc_cache(const std::string &dir, std::uint64_t max_bytes = 1024ull * 1024 * 1024);
+  std::shared_ptr<DocCache> doc_cache();
+  // How a signed .aria's publisher's signing keys are looked up (their account lists them). It is
+  // called on the fetch's own thread. None set: a valid signature is reported `unbound`, its
+  // publisher not verified.
+  void set_publisher_keys(PublisherKeys keys);
+
   // The app's data store (data.h), which load() binds the document's data: block in (each entry a
   // link at <prefix>.data.<name>) and the (data-*) verbs reach. A host reads the same datasets
   // through it: wait("<prefix>.data.city"), then the objects on the nodes.
@@ -350,6 +364,8 @@ private:
   std::unique_ptr<SceneWorld> world_;
   std::unique_ptr<SceneClockDriver> worldClock_;
   bool worldExternal_ = false; // set_world_external
+  // ARIADNE_SHELL.md 4.14 whether the scene adapter was last told to draw the main view.
+  bool mainViewShown_ = true;
   // The scene clock's step key and the restart counter beside it (step_world, restart_world);
   // empty for a document with no scene.
   std::string stepKey_, restartsKey_, pausedKey_;
@@ -366,6 +382,25 @@ private:
   // docs/roadmap/ARIADNE_SHELL.md 4.2: the Runtime's mount loader (set_mount_loader): load_mount,
   // with this runtime's component paths, its document's requires: checked against this host.
   MountResult load_mount_checked(const MountRequest &rq);
+  // 4.12 (SH13) an entry whose document is a link: fetched into the cache on a thread (pending
+  // until it lands), then loaded from the cache as load_mount would load a file.
+  MountResult load_link_mount(const MountRequest &rq);
+  struct LinkFetch; // one link being fetched, by its URI
+  std::map<std::string, std::shared_ptr<LinkFetch>> linkFetches_;
+  std::shared_ptr<DocCache> docCache_;
+  PublisherKeys publisherKeys_;
+  // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): the mounts' scenes the adapter has realized, by
+  // sub-prefix, each with the MountScene it was realized from and whether its world holds in the
+  // background. sync_mount_scenes, each drain, realizes the ones Runtime::scene_mounts lists anew
+  // and takes down the ones it no longer lists (or lists from another parse).
+  struct RealizedMount {
+    std::shared_ptr<const MountScene> scene;
+    bool hold = false;
+    bool drawn = false; // the adapter realized it (else no adapter draws it)
+  };
+  std::map<std::string, RealizedMount> mountScenes_;
+  void sync_mount_scenes();
+  void forget_mount_scenes(); // every one's <sub>.ariadne.scene back to 0 (a new document)
   std::vector<std::string> componentPaths_;
   std::vector<std::string> sources_;
   std::map<std::string, std::int64_t> stamps_;
