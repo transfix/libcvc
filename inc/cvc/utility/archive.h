@@ -70,6 +70,11 @@ std::vector<file> unpack(std::string_view bytes, const limits &lim = {},
 // past `max_bytes` or on corrupt data.
 std::string decompress(std::string_view bytes, std::uint64_t max_bytes = limits{}.max_bytes);
 
+// One raw deflate stream (RFC 1951, as a zip entry holds it) inflated to exactly `size` bytes: a
+// strict reader's, which knows the size before it inflates. Throws std::runtime_error when the
+// stream is corrupt, ends short of `size`, or would make more; nothing past `size` is produced.
+std::string inflate(std::string_view raw, std::uint64_t size);
+
 // A member path made relative and canonical: separators to '/', "." and empty components
 // dropped. "" when it is unsafe: absolute, with a drive letter, or with a ".." component.
 std::string safe_path(std::string_view path);

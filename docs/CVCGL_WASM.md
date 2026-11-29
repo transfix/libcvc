@@ -757,7 +757,9 @@ cells exactly; `iterm` is the one to use in a page. With pixels on, `ari`
 sends each frame as a synchronized update (`CSI ? 2026 h` … `l`) and the pictures after the
 repaint. xterm.js 5.5 has no synchronized updates, so the page writes each update to the terminal
 in one piece; split at the repaint's NUL, the next frame's repaint covered the pictures before
-the terminal showed them.
+the terminal showed them. It also writes the next update only once xterm.js has drawn the last.
+xterm.js parses nothing more of a write while the image addon decodes an iTerm2 picture, and a
+render already due then drew the repaint, which had dropped the old picture, without the new one.
 
 **The tvision page.** `ari_tvision.html` is the same page on the tvision desktop. It needs
 cvcpkg's tvision with its browser console (`tvision` cvc.4, wasm column, on the catalog since

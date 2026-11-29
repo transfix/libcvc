@@ -375,6 +375,16 @@ public:
   const std::string &status() const { return _status; }
   // The world it built (null when not ready).
   const SceneWorld *world() const { return _world.get(); }
+  // A count that moves each time it builds a document's world (a new source); 0 before the first.
+  std::uint64_t world_revision() const { return _world_rev; }
+  // The relay's document's nodes a client draws its world with (ARIADNE_WORLDS.md section 18.10,
+  // OW9e: room_view): its generated_world and water nodes as the document has them, at any depth,
+  // in its order, their children left out. Empty before it builds a world.
+  const std::vector<SceneNode> &drawn_nodes() const { return _drawn; }
+  // Where generated_world node NODE's world is on the state tree (publish_generated_world: its
+  // dataset's link, <prefix>.data.<name>, an absolute path), which a renderer's `source: { data }`
+  // node draws: the world its physics has, one copy. Empty for any other node.
+  std::string dataset_path(const std::string &node) const;
   // The ground the relay's vehicles drive on, as this world has it (OW5g: SceneWorld::
   // vehicle_ground, read by vehicle_ground_height), and its revision, a new one each time its
   // grid or terrain changes (a switch, a Regenerate, another document); 0 and empty before it has
@@ -408,6 +418,8 @@ private:
   std::uint64_t _ground_rev = 0;
   std::unique_ptr<SceneWorld> _world;
   std::vector<std::string> _nodes; // the document's node ids (a node's colliders by id)
+  std::vector<SceneNode> _drawn;   // drawn_nodes()
+  std::uint64_t _world_rev = 0;    // world_revision()
   bool _ready = false;
   std::map<std::string, std::uint64_t> _taken; // node -> the colliders' revision taken
   std::vector<avatar_static> _statics;
