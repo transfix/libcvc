@@ -470,14 +470,24 @@ else
 const NO_JSPI = 'delete WebAssembly.Suspending;';
 // ari.html's pictures in pixels: every 50 ms, whether xterm.js's image layer has the picture. Once
 // it first has, a sample without it is a draw the picture was missing from.
-const PIXELS = 'window.__pixels = {shown: 0, missing: 0, px: 0}; setInterval(() => {' +
+// It also keeps the picture's bounds (w x h, the opaque pixels' box).
+const PIXELS = 'window.__pixels = {shown: 0, missing: 0, px: 0, w: 0, h: 0}; setInterval(() => {' +
   ' const c = document.querySelector(".xterm-image-layer"); if (!c || !c.width) return;' +
   ' const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data; let n = 0;' +
-  ' for (let i = 3; i < d.length; i += 4) if (d[i]) ++n;' +
-  ' const p = window.__pixels; if (n) { ++p.shown; p.px = n; } else if (p.shown) ++p.missing;' +
+  ' let x0 = c.width, y0 = c.height, x1 = -1, y1 = -1;' +
+  ' for (let i = 3, k = 0; i < d.length; i += 4, ++k) if (d[i]) {' +
+  '   ++n; const x = k % c.width, y = (k - x) / c.width;' +
+  '   if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }' +
+  ' const p = window.__pixels;' +
+  ' if (n) { ++p.shown; p.px = n; p.w = x1 - x0 + 1; p.h = y1 - y0 + 1; }' +
+  ' else if (p.shown) ++p.missing;' +
   '}, 50);';
 // Two seconds of the picture with no sample missing it.
 const steady = p => !!p && p.shown >= 40 && p.missing === 0;
+// checker.png is square, and so is its picture, to within whole cells: its rows follow the cell
+// the page measures (--cell-size). Without it ari took 8 x 16, and on a 7 x 17 cell a picture was a
+// fifth too tall.
+const square = p => !!p && p.h > 0 && Math.abs(p.w / p.h - 1) < 0.08;
 const asAgent = (ua, touch) =>
   `Object.defineProperty(Navigator.prototype, 'userAgent', {get: () => ${JSON.stringify(ua)}});` +
   `Object.defineProperty(Navigator.prototype, 'maxTouchPoints', {get: () => ${touch}});`;
@@ -680,17 +690,19 @@ if (fs.existsSync(path.join(WEB, 'ari.html'))) {
     // the next frame's repaint (pixels.ari ticks, so every frame repaints) covered the pictures
     // before xterm.js drew them: the picture was missing from most draws, or all of them.
     {
-      name: 'ari: a config asking for iTerm2 pictures gets them in pixels, every draw',
+      name: 'ari: a config asking for iTerm2 pictures gets them in pixels, every draw, in shape',
       url: `${ORIGIN}/apps/pix/ari.html`,
       inject: PIXELS,
-      check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels),
+      check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels) &&
+                  square(v.pixels),
       report: v => [`image layer: ${JSON.stringify(v.pixels)}`],
     },
     {
       name: 'ari: a config asking for Sixel pictures gets them, cut to the measured cell size',
       url: `${ORIGIN}/apps/pixsixel/ari.html`,
       inject: PIXELS,
-      check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels),
+      check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels) &&
+                  square(v.pixels),
       report: v => [`image layer: ${JSON.stringify(v.pixels)}`],
     });
 }

@@ -76,6 +76,7 @@
     scrollback: 0,
     macOptionIsMeta: true,
     theme: { background: '#0f1115' },
+    allowProposedApi: true, // term.unicode (character widths, below)
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
@@ -89,6 +90,18 @@
     term.loadAddon(webgl);
   } catch (e) {
     console.warn(LABEL + ': WebGL renderer unavailable, using the DOM renderer:', e);
+  }
+  // Character widths as ari counts them. xterm.js's own table is Unicode 6's, where an emoji (👥, 📬,
+  // 🔔) takes one column; ari's backends give it two, as Unicode 9 and later do. A line with one then
+  // ended a column short, and the window border after it with it. The Unicode 11 addon's table gives
+  // it two.
+  if (typeof Unicode11Addon !== 'undefined') {
+    try {
+      term.loadAddon(new Unicode11Addon.Unicode11Addon());
+      term.unicode.activeVersion = '11';
+    } catch (e) {
+      console.warn(LABEL + ': Unicode 11 widths unavailable, an emoji may shift its line:', e);
+    }
   }
   const termEl = document.getElementById('term');
   term.open(termEl);
@@ -111,6 +124,34 @@
   // Chrome asks the user once for the permission, Firefox and Safari show their own Paste button.
   // The answer goes to the program as the terminal's would (the same escape, the text in base64);
   // a refused read sends nothing, and the program says to paste with Ctrl+V.
+  //
+  // A refused write copies again with the older copy command, from a hidden text box, still within
+  // the click. The Clipboard API needs a permission that some hosts of a page never grant (the
+  // Claude desktop app's browser pane refuses it, as an app's webview may), and those still let the
+  // command copy; without it, a link the program said it copied never reached the clipboard.
+  const copyByCommand = (text) => {
+    const box = document.createElement('textarea');
+    box.value = text;
+    box.setAttribute('readonly', '');
+    box.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0';
+    document.body.append(box);
+    box.select();
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch (e) {
+      copied = false;
+    }
+    box.remove();
+    term.focus(); // the text box took it
+    if (!copied) console.warn(LABEL + ': the browser refused to copy to the clipboard');
+  };
+  const copyText = (text) => {
+    if (navigator.clipboard && navigator.clipboard.writeText)
+      navigator.clipboard.writeText(text).catch(() => copyByCommand(text));
+    else
+      copyByCommand(text);
+  };
   term.parser.registerOscHandler(52, (data) => {
     const b64 = data.slice(data.indexOf(';') + 1);
     if (b64 === '?') {
@@ -122,11 +163,9 @@
         }, () => {});
       return true;
     }
-    if (!navigator.clipboard || !navigator.clipboard.writeText)
-      return true;
     try {
       const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-      navigator.clipboard.writeText(new TextDecoder().decode(bytes)).catch(() => {});
+      copyText(new TextDecoder().decode(bytes));
     } catch (e) {
       console.warn(LABEL + ': a clipboard escape that is not base64:', e);
     }
@@ -299,16 +338,21 @@
     // --instance {origin}). Not in the URL's ?arg=: those are taken as given.
     const here = (s) => s.split('{origin}').join(location.origin);
     const flags = list(config.flags, 'flags').map(here);
-    // Sixel pictures go pixel for pixel, cut to the terminal's cell size, which only this page
-    // knows: --graphics sixel without --cell-size gets this terminal's, in CSS pixels, measured
-    // once the terminal has its size. (ari keeps cutting at this size: after a zoom the pictures
-    // keep their pixels and no longer fill their cells exactly. iterm has no such limit.)
+    // The terminal's cell size, which only this page knows (ari asks the terminal nothing in a
+    // browser): --cell-size, measured once the terminal has its size, unless the config gives one.
+    // A picture's rows follow the cell's shape, so it keeps its own: without it ari takes 8 x 16,
+    // and on a 7 x 17 cell every picture was a fifth too tall. Sixel pictures go pixel for pixel,
+    // cut to the cell, so they get it in CSS pixels (ari keeps cutting at this size: after a zoom
+    // the pictures keep their pixels and no longer fill their cells exactly). Otherwise it is in
+    // device pixels, as xterm.js draws a cell: whole numbers, so the shape is exact, and an iTerm2
+    // picture is sent at the screen's resolution, which the terminal scales to its cells.
     const g = flags.indexOf('--graphics');
-    if (g >= 0 && flags[g + 1] === 'sixel' && !flags.includes('--cell-size')) {
+    if (!flags.includes('--cell-size')) {
+      const k = g >= 0 && flags[g + 1] === 'sixel' ? 1 : window.devicePixelRatio || 1;
       const screen = termEl.querySelector('.xterm-screen');
       const box = screen && screen.getBoundingClientRect();
-      const w = box ? Math.round(box.width / term.cols) : 0;
-      const h = box ? Math.round(box.height / term.rows) : 0;
+      const w = box && term.cols ? Math.round(box.width * k / term.cols) : 0;
+      const h = box && term.rows ? Math.round(box.height * k / term.rows) : 0;
       if (w > 0 && h > 0) flags.push('--cell-size', w + 'x' + h);
     }
     Module.arguments = ['run'].concat(flags, [url.href], list(config.args, 'args').map(here),
