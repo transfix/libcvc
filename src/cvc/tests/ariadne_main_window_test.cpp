@@ -577,7 +577,11 @@ windows:
 root:
   - mounts: shell.apps
 )";
+// What the shell's slot grants its applications, as shell.ari's does: the two defaults and
+// request.main_view (ARIADNE_SHELL.md 4.5).
+const char *const kGrantingSlot = "    grants: [extend.tray, extend.settings, request.main_view]\n";
 
+const char *const kRacerAsks = "requires:\n  - {name: request.main_view, optional: true}\n";
 const char *const kRacerDoc = R"(meta: { name: Racer, min_libcvc: "0.0.0" }
 requires:
   - {name: request.main_view, optional: true}
@@ -601,10 +605,11 @@ struct Shell {
   cvc::app app;
   AppRuntime art{app, "ui.shell"};
   RecordingBackend be;
-  explicit Shell(const std::string &name, const std::string &racer = kRacerDoc)
+  explicit Shell(const std::string &name, const std::string &racer = kRacerDoc,
+                 const std::string &slot = kGrantingSlot)
       : dir(fs::temp_directory_path() / name) {
     fs::remove_all(dir);
-    const fs::path shell = write_doc(dir, "shell.ari", kShellDoc);
+    const fs::path shell = write_doc(dir, "shell.ari", std::string(kShellDoc) + slot);
     racer_uri = write_doc(dir, "racer.ari", racer).generic_string();
     art.set_backend(be);
     art.load(shell.string());
@@ -694,6 +699,36 @@ TEST(MainWindowGate, TheOverrideSettingAnswersAnApplicationsRequest) {
   ASSERT_TRUE(pump_until(s.rt(), [&] { return s.front().empty(); }));
 }
 
+// The grant says who may ask (ARIADNE_SHELL.md 4.5, 4.14): an application that does not hold
+// request.main_view is refused whatever the override says, and the user is never asked. It holds
+// it only when it asked for it and its slot grants it.
+TEST(MainWindowGate, AnApplicationWithoutRequestMainViewIsRefused) {
+  {
+    // It asks for it, and the slot grants only the defaults.
+    Shell s("ariadne_main_window_ungranted", kRacerDoc, "");
+    ASSERT_TRUE(s.open("racer"));
+    put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+    EXPECT_EQ(s.ask("racer"), "refused");
+    put(s.app, "ui.shell.shell.settings.main_window.override", "ask");
+    EXPECT_EQ(s.ask("racer"), "refused");
+    EXPECT_EQ(s.asking(), 0) << "the user is not asked";
+    EXPECT_EQ(s.front(), "");
+    EXPECT_EQ(s.ask("racer", "window"), "granted") << "giving it back needs no token";
+  }
+  {
+    // The slot grants it, and the application did not ask for it.
+    std::string unasked = kRacerDoc;
+    const std::size_t at = unasked.find(kRacerAsks);
+    ASSERT_NE(at, std::string::npos);
+    unasked.erase(at, std::string(kRacerAsks).size());
+    Shell s("ariadne_main_window_unasked", unasked);
+    ASSERT_TRUE(s.open("racer"));
+    put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+    EXPECT_EQ(s.ask("racer"), "refused") << "a token it did not ask for is never given";
+    EXPECT_EQ(s.front(), "");
+  }
+}
+
 TEST(MainWindowGate, OnlyTheDocumentMovesApplicationsAndClosingGivesTheMainWindowBack) {
   Shell s("ariadne_main_window_close");
   ASSERT_TRUE(s.open("racer"));
@@ -736,6 +771,24 @@ TEST(MainWindowPages, AnApplicationsPagesShowWhileItRunsAndGoWhenItCloses) {
   s.rt().render();
   EXPECT_TRUE(s.be.has(s.be.checkboxes, "Show the HUD=1"))
       << "reopened with its value; " << s.be.dump();
+}
+
+// extend.settings says whether an application's pages join the Settings window: granted by
+// default, and deny: takes it away (ARIADNE_SHELL.md 4.5, 4.14).
+TEST(MainWindowPages, DenyingExtendSettingsHidesAnApplicationsPages) {
+  Shell s("ariadne_main_window_denied_pages", kRacerDoc, "    deny: [extend.settings]\n");
+  ASSERT_TRUE(s.open("racer"));
+  s.rt().render();
+  EXPECT_FALSE(s.be.has(s.be.sections, "Racer — Display")) << s.be.dump();
+  put(s.app, "ui.shell.shell.front", "racer");
+  s.rt().render();
+  EXPECT_FALSE(s.be.has(s.be.sections, "Racer — Driving"))
+      << "nor its main_window page in front; " << s.be.dump();
+  // Granted (the slot's grants without deny:), the same application's pages are there.
+  Shell g("ariadne_main_window_granted_pages");
+  ASSERT_TRUE(g.open("racer"));
+  g.rt().render();
+  EXPECT_TRUE(g.be.has(g.be.sections, "Racer — Display")) << g.be.dump();
 }
 
 // The applications' pages come in the order they opened, not by their ids.

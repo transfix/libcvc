@@ -313,6 +313,10 @@ windows:
         options: [Never, Ask me, Always]
         values: [never, ask, always]
         def: ask
+      # ARIADNE_SHELL.md 4.4 the mounts: slot's in_background: below reads it.
+      - checkbox: Pause applications whose scene is not shown
+        bind: shell.settings.hold_background
+        tooltip: "An application's world stops while its scene is drawn nowhere, unless it asks to keep running"
       - separator
       # Each running application's own pages.
       - app_settings: applications
@@ -323,5 +327,12 @@ root:
   # shell-open writes carries the catalog flag, and catalog: lists the catalog's URIs for an entry
   # written any other way.
   - mounts: shell.apps
+    # What its applications may hold (ARIADNE_SHELL.md 4.5): the two every mount has had, and
+    # request.main_view, so one that asks for it may ask to take over the main window; the
+    # Settings window's "May take over the main window" answers each request (4.14).
+    grants: [extend.tray, extend.settings, request.main_view]
     allow: { bind: shell.allow }
     catalog: { bind: shell.catalog_uris }
+    # Hold background applications' worlds (ARIADNE_SHELL.md 4.4): 1 holds every application's
+    # world while its scene is drawn nowhere, unless its entry's background says run.
+    in_background: { bind: shell.settings.hold_background }

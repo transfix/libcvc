@@ -1552,7 +1552,11 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   // seed). A build without ImGui reports nothing (has_pos/has_size stay false). In logical px
   // (ui_px), as the seed is.
   m_lastWindowGeom = ariadne::WindowGeom{};
+  m_windowFocused = m_windowHovered = false;
 #ifdef CVC_ENABLE_IMGUI
+  // ARIADNE_SHELL.md 4.6 whether it has the keyboard focus, and the pointer, a child of it too.
+  m_windowFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+  m_windowHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
   const float unit = ui_px(1.0f);
   const ImVec2 wp = ImGui::GetWindowPos();
   m_lastWindowGeom.has_pos = true;
@@ -1703,6 +1707,7 @@ bool ImGuiBackend::begin_grid(const ariadne::Layout &layout, const char *id) {
   const bool open = ImGui::BeginTable(tid.c_str(), gs.cols, flags);
   if (open) {
     gs.resizable = layout.resizable;
+    gs.header = layout.header_row;
     for (int i = 0; i < gs.cols; ++i) {
       ImGuiTableColumnFlags cf = ImGuiTableColumnFlags_WidthStretch;
       float w = 1.0f;
@@ -1813,7 +1818,8 @@ void ImGuiBackend::grid_next_cell() {
   const int row = g.cell / g.cols;
   if (col == 0) {
     const float h = (row < static_cast<int>(g.row_px.size())) ? g.row_px[row] : 0.0f;
-    ImGui::TableNextRow(ImGuiTableRowFlags_None, h);
+    ImGui::TableNextRow(row == 0 && g.header ? ImGuiTableRowFlags_Headers : ImGuiTableRowFlags_None,
+                        h);
   }
   ImGui::TableSetColumnIndex(col);
   ++g.cell;
@@ -2305,6 +2311,23 @@ void ImGuiBackend::spinner(const char *label, double seconds, bool ascii) {
 #endif
 }
 bool ImGuiBackend::button(const char *label) { return ui::Button(label); }
+
+// A header cell as ImGui's TableHeadersRow draws one: under the column's own id, so two columns
+// with the same label (or none) are two items.
+bool ImGuiBackend::table_header(const std::string &label, int dir, bool sortable) {
+#ifdef CVC_ENABLE_IMGUI
+  if (!ImGui::GetCurrentTable())
+    return Backend::table_header(label, dir, sortable);
+  const std::string text = cvc::ariadne::table_header_text(label, dir, unicode_glyphs());
+  ImGui::PushID(ImGui::TableGetColumnIndex());
+  ImGui::TableHeader(text.c_str());
+  const bool clicked = sortable && ImGui::IsItemClicked();
+  ImGui::PopID();
+  return clicked;
+#else
+  return Backend::table_header(label, dir, sortable);
+#endif
+}
 
 bool ImGuiBackend::view_is_phone() const {
 #ifdef CVC_ENABLE_IMGUI
@@ -2847,6 +2870,7 @@ ariadne::StringEdit ImGuiBackend::input_text(const char *label, const char *key,
                            (masked ? ImGuiInputTextFlags_Password : 0) |
                            (act ? ImGuiInputTextFlags_CallbackAlways : 0),
                        input_text_resize, &ud);
+  m_fieldKeyboard = ImGui::IsItemActive(); // being typed into (ARIADNE_SHELL.md 4.6)
   cm.field_menu(id, buf, masked);
   const bool committed = entered || ImGui::IsItemDeactivatedAfterEdit();
   return {buf != current, committed, buf};
@@ -2935,6 +2959,7 @@ ariadne::MessageEdit ImGuiBackend::message_input(const char *label, const char *
   cm.field_menu(id, f.text, false);
   const bool active = ImGui::IsItemActive();
   const bool left = ImGui::IsItemDeactivatedAfterEdit();
+  m_fieldKeyboard = active; // being typed into (ARIADNE_SHELL.md 4.6)
   if (f.text.empty() && !active && !o.hint.empty())
     ImGui::GetWindowDrawList()->AddText(ImVec2(ImGui::GetItemRectMin().x + st.FramePadding.x,
                                                ImGui::GetItemRectMin().y + st.FramePadding.y),

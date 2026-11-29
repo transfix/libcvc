@@ -29,6 +29,8 @@ add_executable(ariadne_server_document_test ariadne_server_document_test.cpp)
 add_executable(ariadne_bind_test ariadne_bind_test.cpp)
 add_executable(ariadne_ftxui_test ariadne_ftxui_test.cpp)
 add_executable(ariadne_deep_nesting_test ariadne_deep_nesting_test.cpp)
+# Asks and grants, input, signals and argv of mounted documents (ARIADNE_SHELL.md 4.5, 4.6).
+add_executable(ariadne_grants_test ariadne_grants_test.cpp)
 add_executable(ariadne_chart_test ariadne_chart_test.cpp)
 add_executable(ariadne_heatmap_test ariadne_heatmap_test.cpp)
 add_executable(ariadne_settings_test ariadne_settings_test.cpp)
@@ -192,6 +194,18 @@ add_executable(room_aoi_test room_aoi_test.cpp)
 add_executable(room_aoi_relay_test room_aoi_relay_test.cpp)
 add_executable(physics_codec_test physics_codec_test.cpp)
 add_executable(physics_field_test physics_field_test.cpp)
+# The wake goldens (PhysicsFieldWake and PhysicsFieldWakeShore's CrossPlatformGoldenHash) take
+# inputs computed here, such as the coast's distance 7 - x - 0.2 |y|, and this file calls
+# cvc/physics/types.h's inline dot(). Under clang's default contraction on aarch64 (the macOS arm64
+# lanes) that distance fuses into an FMA and the golden moves. In a Debug build nothing is inlined,
+# and the executable's own copy of an inline function is the one a shared libcvc calls (dyld keeps
+# the first weak definition it loads), so a contracted dot() here moves the field step's bits too.
+# Build it without contraction, as the physics sources are.
+if(NOT MSVC)
+  set_source_files_properties(physics_field_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+else()
+  set_source_files_properties(physics_field_test.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+endif()
 add_executable(physics_hull_test physics_hull_test.cpp)
 add_executable(physics_immersion_test physics_immersion_test.cpp)
 # ImmersionDigest pins the columns of bodies whose poses are computed here: build without FMA
@@ -227,6 +241,16 @@ add_executable(ph_compose_parity_test ph_compose_parity_test.cpp)
 add_executable(ph_microgrid_test ph_microgrid_test.cpp)
 add_executable(ph_query_test ph_query_test.cpp)
 add_executable(ph_train_test ph_train_test.cpp)
+# TheTapesDerivativesMatchFiniteDifferences holds the tape's value, rounded once per operation, to
+# the same expression over double here (EXPECT_DOUBLE_EQ, 4 ulps). Under clang's default contraction
+# on aarch64, x * y + 2 x and 1.5 + x * x fuse into FMAs on the double side only, and it lands 5 to
+# 8 ulps away. Build it without contraction, so both sides do the same operations.
+if(NOT MSVC)
+  set_source_files_properties(ph_train_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+else()
+  set_source_files_properties(ph_train_test.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+endif()
+add_executable(ph_mech_test ph_mech_test.cpp)
 add_executable(ph_convoy_test ph_convoy_test.cpp)
 add_executable(ph_se2_test ph_se2_test.cpp)
 add_executable(ph_se2_train_test ph_se2_train_test.cpp)
@@ -250,12 +274,16 @@ add_executable(physics_dyn_boat_plant_test physics_dyn_boat_plant_test.cpp)
 # StepsAsTheDynamicPlantDoes (and the four-wheel StepsAsTheFourWheelPlantDoes) hold the plant
 # (built with -ffp-contract=off) to its model called inline here, bit for bit: build them the same
 # way, or clang contracts this copy into FMAs on aarch64 (the macOS arm64 lanes) and the last bits
-# differ.
+# differ. The boat test calls cvc/physics/types.h's inline dot(), and in a Debug build its copy is
+# the one the shared libcvc's field step calls (see physics_field_test above): contracted, it moved
+# DynBoatPlant.CrossPlatformGoldenHash on the macOS Debug lane.
 if(NOT MSVC)
   set_source_files_properties(physics_dyn_bike_plant_test.cpp physics_dyn_4w_plant_test.cpp
+                              physics_dyn_boat_plant_test.cpp
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 else()
   set_source_files_properties(physics_dyn_bike_plant_test.cpp physics_dyn_4w_plant_test.cpp
+                              physics_dyn_boat_plant_test.cpp
                               PROPERTIES COMPILE_OPTIONS "/fp:precise")
 endif()
 # cvc::physics::mujoco_robot on the Menagerie's Go2. Built in every lane: without CVC_WITH_MUJOCO it
@@ -274,6 +302,8 @@ if(CVC_WITH_MUJOCO)
 endif()
 target_compile_definitions(physics_mujoco_robot_test
   PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# ph_mech_test checks the Go2 legs' chains against MuJoCo's Go2 when it has it (skipped without).
+target_compile_definitions(ph_mech_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 add_executable(geometry_height_field_test geometry_height_field_test.cpp)
 add_executable(world_geometry_test world_geometry_test.cpp)
 add_executable(nav_world_planes_test nav_world_planes_test.cpp)
@@ -451,6 +481,7 @@ set(TEST_TARGETS
   ariadne_bind_test
   ariadne_ftxui_test
   ariadne_deep_nesting_test
+  ariadne_grants_test
   ariadne_chart_test
   ariadne_heatmap_test
   ariadne_settings_test
@@ -564,6 +595,7 @@ set(TEST_TARGETS
   ph_microgrid_test
   ph_query_test
   ph_train_test
+  ph_mech_test
   ph_convoy_test
   ph_se2_test
   ph_se2_train_test
@@ -954,6 +986,15 @@ target_link_libraries(ariadne_deep_nesting_test
 )
 target_compile_features(ariadne_deep_nesting_test PRIVATE cxx_std_20)
 
+# Asks and grants: the loader, the Runtime's mounts, their input, signals and command lines.
+target_link_libraries(ariadne_grants_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_grants_test PRIVATE cxx_std_20)
+
 target_link_libraries(ariadne_chart_test
   PRIVATE
     cvc
@@ -1047,14 +1088,17 @@ target_link_libraries(ariadne_script_engine_test
     GTest::gtest_main
 )
 
-# The wasm engine (src/ariadne_wasm; docs/roadmap/ARIADNE_SCRIPTING_HOSTS.md §8, phase G1), where
-# wasmtime's C API is found (the cvcpkg `wasmtime` package on CMAKE_PREFIX_PATH): WebAssembly
-# guests in documents, from WAT text the test writes.
+# The wasm engine (src/ariadne_wasm; docs/roadmap/ARIADNE_SCRIPTING_HOSTS.md §8, phases G1-G3),
+# where a native runtime is found (cvc_find_ariadne_wasm: the cvcpkg `wasmtime` package, or `wamr`
+# where there is none or with -DCVC_ARIADNE_WASM_RUNTIME=wamr): WebAssembly guests in documents,
+# from WAT text the test writes.
 include("${PROJECT_SOURCE_DIR}/src/ariadne_wasm/ariadne_wasm.cmake")
 cvc_find_ariadne_wasm(OFF)
 # Native only: under Emscripten the macro finds the browser backend, which compiles no .wat (these
-# guests' format), and the browser's suite is ../CMakeLists.txt's CVC_BUILD_WASM_GUEST_TESTS.
-if(CVC_ARIADNE_WASM_FOUND AND NOT EMSCRIPTEN)
+# guests' format), and the browser's suite is ../CMakeLists.txt's CVC_BUILD_WASM_GUEST_TESTS. On
+# WAMR the guests' text and their transform need binaryen (the cvcpkg `binaryen` package).
+if(CVC_ARIADNE_WASM_FOUND AND NOT EMSCRIPTEN AND
+   (NOT CVC_ARIADNE_WASM_BACKEND STREQUAL "wamr" OR TARGET binaryen::binaryen))
   add_executable(ariadne_wasm_test ariadne_wasm_test.cpp)
   cvc_ariadne_wasm_host(ariadne_wasm_test)
   target_link_libraries(ariadne_wasm_test
@@ -1064,10 +1108,12 @@ if(CVC_ARIADNE_WASM_FOUND AND NOT EMSCRIPTEN)
       GTest::gtest_main
   )
   list(APPEND TEST_TARGETS ariadne_wasm_test)
-  # The guests transformed for the browser (G2), here on wasmtime: the file the browser backend's
-  # ariadne_wasm_browser_test is under Emscripten (../CMakeLists.txt, CVC_BUILD_WASM_GUEST_TESTS).
-  # The guests are transformed where wasm-opt is found (CVC_WASM_OPT); the memory cap's cases run
-  # either way.
+endif()
+if(CVC_ARIADNE_WASM_FOUND AND NOT EMSCRIPTEN)
+  # The guests transformed for the browser (G2), here on wasmtime or WAMR: the file the browser
+  # backend's ariadne_wasm_browser_test is under Emscripten (../CMakeLists.txt,
+  # CVC_BUILD_WASM_GUEST_TESTS). The guests are transformed where wasm-opt is found (CVC_WASM_OPT);
+  # the memory cap's cases run either way.
   add_executable(ariadne_wasm_transform_test ariadne_wasm_browser_test.cpp)
   cvc_ariadne_wasm_host(ariadne_wasm_transform_test)
   cvc_ariadne_wasm_test_guests(ariadne_wasm_transform_test)
@@ -2689,6 +2735,12 @@ target_link_libraries(ph_train_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(ph_mech_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(ph_se2_test
   PRIVATE
@@ -3187,6 +3239,7 @@ target_compile_features(ph_compose_parity_test PRIVATE cxx_std_17)
 target_compile_features(ph_microgrid_test PRIVATE cxx_std_17)
 target_compile_features(ph_query_test PRIVATE cxx_std_17)
 target_compile_features(ph_train_test PRIVATE cxx_std_17)
+target_compile_features(ph_mech_test PRIVATE cxx_std_17)
 target_compile_features(ph_convoy_test PRIVATE cxx_std_17)
 target_compile_features(ph_se2_test PRIVATE cxx_std_17)
 target_compile_features(ph_se2_train_test PRIVATE cxx_std_17)
@@ -3371,6 +3424,7 @@ cvc_discover_tests(ariadne_scene_swarm_test)
 cvc_discover_tests(ariadne_server_document_test)
 cvc_discover_tests(ariadne_ftxui_test)
 cvc_discover_tests(ariadne_deep_nesting_test)
+cvc_discover_tests(ariadne_grants_test)
 cvc_discover_tests(ariadne_chart_test)
 cvc_discover_tests(ariadne_heatmap_test)
 cvc_discover_tests(ariadne_settings_test)
@@ -3840,6 +3894,7 @@ cvc_discover_tests(ph_microgrid_test)
 cvc_discover_tests(ph_query_test PROPERTIES TIMEOUT 1200)
 # A short training run through the tape (a few seconds in Release).
 cvc_discover_tests(ph_train_test PROPERTIES TIMEOUT 1200)
+cvc_discover_tests(ph_mech_test PROPERTIES TIMEOUT 1200)
 # The convoy's two full runs (the composite against the formation; the follow laws on a step and
 # a stop) take ~95 s each in a Debug build, and a PR's Debug ctest gives a test without a TIMEOUT
 # of its own 300 s (ci.yml), which a busy runner misses: both timed out on #1288's run on

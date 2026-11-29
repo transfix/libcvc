@@ -8,7 +8,9 @@
 #include <cvc/ariadne/backend.h>  // cvc::ariadne::Backend (set_backend)
 #include <cvc/ariadne/bind.h>     // resolve_bind / read_or_seed / write
 #include <cvc/ariadne/doc_args.h> // the document's command line
+#include <cvc/ariadne/grants.h>   // ARIADNE_SHELL.md 4.5 grant tokens in requires:
 #include <cvc/ariadne/loader.h>   // load_file / LoadResult / ChannelDecl / sources_changed
+#include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene, realized here
 #include <cvc/ariadne/oidc_host.h>
 #include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
@@ -988,21 +990,62 @@ struct ScannedProgram {
   const std::set<std::string> *declared = nullptr;
 };
 
+// ARIADNE_SHELL.md 4.5 what of a grant token a requires: entry asks for is not granted: to the
+// module `mount` (its grants, or the defaults on a wrapper built without them), or with no mount
+// to the outermost document, which alone holds every delegate.* and extend.* token and
+// net.origin. "" when all of it is; else the token, and for net.origin the origins not granted.
+std::string grant_missing(const HostRequirement &req, const Widget *mount) {
+  if (!mount)
+    return held_alone(req.name) ? std::string() : req.name;
+  const MountGrants g =
+      mount->grants ? *mount->grants : hold_grants(default_grant_set(), mount->requirements);
+  if (req.name == "net.origin") {
+    if (req.origins.empty())
+      return g.granted.has("net.origin") ? std::string() : req.name;
+    std::string missing;
+    for (const std::string &o : req.origins) {
+      std::string bad;
+      const std::string p = policy_origin(o, &bad);
+      if (p.empty()) // the net host could not read it: every request would fail, silently
+        missing += " " + o + " (" + bad + ")";
+      else if (std::find(g.net_origins.begin(), g.net_origins.end(), p) == g.net_origins.end())
+        missing += " " + p;
+    }
+    return missing.empty() ? std::string() : req.name + missing;
+  }
+  const bool given = g.granted.has(req.name) ||
+                     (req.name == "access.settings.read" && g.granted.has("access.settings"));
+  return given ? std::string() : req.name;
+}
+
 // The requires: of the document and its modules, as the free-head scan walks them.
 struct RequirementScan {
   const Runtime &rt;
   std::vector<std::string> missing;         // required and not on this host: the load fails
-  std::vector<std::string> warnings;        // optional and not on this host
+  std::vector<std::string> ungranted;       // required grant tokens not granted: ... fails too
+  std::vector<std::string> warnings;        // optional and not on this host, or not granted
   std::deque<std::set<std::string>> scopes; // each scope's declared names (stable addresses)
 
-  // Check `reqs` (the document's, or the module mounted at `scope`) against the host, and return
-  // the names its programs may call: these and the enclosing scope's.
+  // Check `reqs` (the document's, or the module mounted at `scope`, `mount`) against the host, and
+  // its grant tokens against what it was granted, and return the names its programs may call:
+  // these and the enclosing scope's.
   const std::set<std::string> *add(const std::vector<HostRequirement> &reqs,
-                                   const std::set<std::string> *outer, const std::string &scope) {
+                                   const std::set<std::string> *outer, const std::string &scope,
+                                   const Widget *mount = nullptr) {
     const std::string of = scope.empty() ? std::string() : " (module '" + scope + "')";
     std::set<std::string> names = outer ? *outer : std::set<std::string>();
     for (const HostRequirement &req : reqs) {
       names.insert(req.name);
+      if (is_grant_token(req.name)) {
+        // Asked of the document that loads it, not of the host. An optional token it was not
+        // granted is not worth a warning: the document copes by design, (has? ...) tells it, and
+        // a mounts: entry's `holds` lists what it holds.
+        if (req.optional)
+          continue;
+        if (const std::string missing = grant_missing(req, mount); !missing.empty())
+          ungranted.push_back(missing + of);
+        continue;
+      }
       if (rt.has(req.name))
         continue;
       if (req.optional)
@@ -1023,7 +1066,7 @@ void collect_programs(const Widget &w, const FunctionScope *functions,
                       const std::set<std::string> *declared, RequirementScan &reqs,
                       std::vector<ScannedProgram> &out) {
   if (!w.requirements.empty())
-    declared = reqs.add(w.requirements, declared, w.scope);
+    declared = reqs.add(w.requirements, declared, w.scope, &w);
   if (w.functions) {
     functions = w.functions.get();
     if (!functions->prelude.empty())
@@ -1084,8 +1127,8 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
   collect_programs(lr.root, nullptr, declared, reqs, programs); // and checks the modules' requires:
   for (std::string &w : reqs.warnings)
     lr.warnings.push_back(std::move(w));
-  if (!reqs.missing.empty()) {
-    std::string list, hints;
+  if (!reqs.missing.empty() || !reqs.ungranted.empty()) {
+    std::string list, hints, ungranted;
     for (const std::string &m : reqs.missing) {
       list += (list.empty() ? "" : ", ") + m;
       const std::string hint =
@@ -1093,8 +1136,19 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
       if (!hint.empty() && hints.find(hint) == std::string::npos)
         hints += (hints.empty() ? "" : "; ") + hint;
     }
-    throw std::runtime_error("this host does not provide what the document requires: " + list +
-                             (hints.empty() ? "" : "; " + hints));
+    for (const std::string &u : reqs.ungranted)
+      ungranted += (ungranted.empty() ? "" : ", ") + u;
+    // ARIADNE_SHELL.md 4.5 a required grant token not granted fails the load as a missing entry
+    // does, named apart: it is the loading document's to give, not the host's.
+    std::string what;
+    if (!list.empty())
+      what = "this host does not provide what the document requires: " + list +
+             (hints.empty() ? "" : "; " + hints);
+    if (!ungranted.empty())
+      what += (what.empty() ? std::string() : "; and ") +
+              "it requires what it is not granted: " + ungranted +
+              " (grant it where it is loaded: grants: [...])";
+    throw std::runtime_error(what);
   }
 
   // Without a scene adapter the whole scene is ignored, and load says so; only a scene that does
@@ -1164,6 +1218,15 @@ std::string mount_needs(const Runtime &rt, const Widget &wrapper,
   std::string out;
   for (const std::string &m : missing)
     out += (out.empty() ? "" : ", ") + m;
+  if (!out.empty())
+    out = "this host does not provide what it requires: " + out;
+  // ARIADNE_SHELL.md 4.5 a required grant token not granted refuses it, named.
+  std::string ungranted;
+  for (const std::string &u : reqs.ungranted)
+    ungranted += (ungranted.empty() ? "" : ", ") + u;
+  if (!ungranted.empty())
+    out += (out.empty() ? std::string() : "; and ") +
+           "it requires what it is not granted: " + ungranted;
   return out;
 }
 
@@ -1175,16 +1238,17 @@ MountResult AppRuntime::load_mount_checked(const MountRequest &rq) {
   if (!r.ok)
     return r;
   std::string needs = mount_needs(rt_, r.wrapper, r.warnings);
-  // Its scene (SH3 mounts it): a host that draws no scene refuses a document with one, naming
-  // gl.scene, as a static load of it would warn that the scene is ignored.
-  if (r.has_scene && !rt_.has("gl.scene"))
-    needs = "gl.scene (its scene:)" + (needs.empty() ? std::string() : ", " + needs);
-  else if (r.has_scene)
-    r.warnings.push_back("ari: load '" + rq.uri +
-                         "': its scene: is not drawn in a mount yet (ARIADNE_SHELL.md SH3)");
+  // Its scene (ARIADNE_SHELL.md 4.3): a host that draws no scene refuses a document with one,
+  // naming gl.scene, as a static load of it would warn that the scene is ignored.
+  if (r.has_scene && !rt_.has("gl.scene")) {
+    const std::string prefix = "this host does not provide what it requires: ";
+    needs = needs.rfind(prefix, 0) == 0
+                ? prefix + "gl.scene (its scene:), " + needs.substr(prefix.size())
+                : prefix + "gl.scene (its scene:)" + (needs.empty() ? "" : "; and " + needs);
+  }
   if (!needs.empty()) {
     r.ok = false;
-    r.error = "this host does not provide what it requires: " + needs;
+    r.error = needs;
     r.wrapper = Widget{};
   }
   return r;
@@ -1311,7 +1375,8 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
   // An empty stage for this document: the last one's scene goes, whether this is a hot reload of
   // the same file or a host switching documents, and even when this one declares no scene.
   if (scene_)
-    scene_->clear();
+    scene_->clear(); // the mounts' scenes too
+  forget_mount_scenes();
   worldClock_.reset();
   world_.reset();
   stepKey_.clear();
@@ -1444,6 +1509,7 @@ void AppRuntime::drain_begin() { rt_.drain_begin(); }
 
 void AppRuntime::drain_end() {
   rt_.drain_end(); // pump a slice (unless app.exec_pump_frame() did) and sweep
+  sync_mount_scenes(); // ARIADNE_SHELL.md 4.3 the mounts' scenes opened or closed since
   if (scene_) {
     // ARIADNE_SHELL.md 4.14 a main window that covers the main view: the adapter stops drawing it,
     // before this frame draws (the Runtime's own drawing of the main window comes in its render).
@@ -1482,6 +1548,62 @@ void AppRuntime::drain_end() {
     const std::function<void()> hook = frameHooks_[i]; // a copy: a hook may add another
     hook();
   }
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.3: realize the scenes of the mounts that opened since the last
+// frame and take down the ones that closed (or were parsed again: their MountScene is another),
+// then tell the adapter which worlds hold in the background. A realized one's
+// <sub>.ariadne.scene is 1, which shows its scene window.
+void AppRuntime::sync_mount_scenes() {
+  std::vector<Runtime::SceneMount> now;
+  if (!rt_.scene_mounts(now))
+    return; // a new tree waits for the next frame
+  for (auto it = mountScenes_.begin(); it != mountScenes_.end();) {
+    const auto x = std::find_if(now.begin(), now.end(),
+                                [&](const Runtime::SceneMount &m) { return m.scope == it->first; });
+    if (x != now.end() && x->scene == it->second.scene) {
+      ++it;
+      continue;
+    }
+    if (scene_ && it->second.drawn)
+      scene_->clear_mount(it->first);
+    write<std::string>(app_, resolve_bind(it->first, "ariadne.scene"), "0");
+    it = mountScenes_.erase(it);
+  }
+  for (const Runtime::SceneMount &m : now) {
+    if (!m.scene || !m.scene->has_scene())
+      continue; // datasets alone
+    auto it = mountScenes_.find(m.scope);
+    if (it == mountScenes_.end()) {
+      RealizedMount rm;
+      rm.scene = m.scene;
+      std::vector<std::string> warns;
+      if (scene_)
+        rm.drawn = scene_->realize_mount(m.scope, m.scene->scene, m.scene->scenes, m.scope, &warns);
+      else
+        warns.push_back("ari: this host draws no scene: the scene of " + m.name + " (mounted at '" +
+                        m.scope + "') is ignored");
+      rm.hold = !m.hold; // so the adapter hears the first answer below
+      it = mountScenes_.emplace(m.scope, std::move(rm)).first;
+      write<std::string>(app_, resolve_bind(m.scope, "ariadne.scene"),
+                         it->second.drawn ? "1" : "0");
+      for (std::string &w : warns) {
+        post_warning(w);
+        pendingWarnings_.push_back(std::move(w));
+      }
+    }
+    if (it->second.hold != m.hold) {
+      it->second.hold = m.hold;
+      if (scene_ && it->second.drawn)
+        scene_->hold_mount(m.scope, m.hold);
+    }
+  }
+}
+
+void AppRuntime::forget_mount_scenes() {
+  for (const auto &[sub, rm] : mountScenes_)
+    write<std::string>(app_, resolve_bind(sub, "ariadne.scene"), "0");
+  mountScenes_.clear();
 }
 
 // The Runtime reads the declarations when it decides where the document runs, at load (S1-Q6).

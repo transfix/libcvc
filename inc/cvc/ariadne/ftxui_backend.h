@@ -162,6 +162,15 @@ public:
   void reset_layout() override; // a new document: windows placed afresh, as when first drawn
   WindowGeom window_geometry() const override;
   void focus_next_window() override; // the next window to the top (hosted: HostedWindow::raise)
+  // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are, for a mounted application holding
+  // delegate.keys or delegate.pointer, as ImGui reports them: the window the focus is in (the one
+  // holding the focused widget, else the one last clicked or raised), the window under the
+  // pointer (hosted, both as the host says: set_window_focus), and whether the text field just
+  // drawn has the focus, so typed keys go into it.
+  bool reports_focus() const override;
+  bool window_focused() const override;
+  bool window_hovered() const override;
+  bool item_has_keyboard() const override;
   void next_window_resizable(bool resizable) override; // hosted: the host's frame resizes it
   void push_id(const char *id) override;
   void pop_id() override;
@@ -196,6 +205,9 @@ public:
   // with a pick or an on_click it takes focus, the arrows move a cursor cell and Enter or Space
   // clicks it.
   HeatmapEvent heatmap(const char *label, const HeatmapSpec &spec) override;
+  // Kind::Table: a header in bold. A sortable one is a stop in Tab order: a click, or Enter or
+  // Space while it has focus (it is inverted then), sorts by it.
+  bool table_header(const std::string &label, int dir, bool sortable) override;
   // §5.20 a paragraph laid out at its box's width; each link a stop in Tab order (Enter / Space or
   // a click activates it), underlined, inverted while it has focus.
   RichTextEvent rich_text(const std::vector<TextRun> &runs, const RichTextOptions &opts) override;
@@ -345,9 +357,14 @@ public:
   // then `unhandled` (the document's on_key / on_pointer). While the Keys window waits for a key
   // (Runtime::key_capture_pending) every key goes straight to `unhandled`: Tab, the arrows and
   // Return would otherwise move the UI's focus or press a button.
+  // An event the UI used goes to the Runtime marked `ui` (post_taken): never the document's, but a
+  // mounted application whose window has the focus or the pointer may take it (4.6).
   void route(Runtime &rt, const TermEvent &ev,
              const std::function<bool(const TermEvent &)> &background,
              const std::function<void(const TermEvent &)> &unhandled);
+  // Post an event the UI used to the Runtime marked `ui` (InputEvent::ui), as the GL host does
+  // what ImGui takes: keys as a press + release pair, pointer events at the cell's centre in px.
+  void post_taken(Runtime &rt, const TermEvent &e) const;
 
   // ---- hosted chrome ----
   // With Options::hosted this backend draws no window frames and no menu bar. It keeps each
@@ -416,8 +433,22 @@ public:
   void pick_context_entry(Runtime &rt, const std::string &id);
 
   // Lay out window `id`'s body (from the last walk) into width x height cells. Mouse events fed
-  // for that window hit-test against this layout.
+  // for that window hit-test against this layout. A body larger than that scrolls on each axis
+  // where it is: it keeps the focused widget in view until the wheel (feed_window) or the host's
+  // scroll bar (scroll_window_to) moves it.
   TermRows render_window(const std::string &id, int width, int height);
+  // Window `id`'s scroll as render_window last laid it out: the body's natural size, the view's,
+  // and the body's cell at the view's top-left. A host draws its scroll bars from it: the body
+  // scrolls on an axis where content_* > view_*.
+  struct HostedScroll {
+    int content_w = 0, content_h = 0;
+    int view_w = 0, view_h = 0;
+    int left = 0, top = 0;
+  };
+  HostedScroll window_scroll(const std::string &id) const;
+  // The host's scroll bar moved: from the next render_window, window `id`'s body shows from cell
+  // (left, top), as after a turn of the wheel, until Tab or an arrow key moves the focus.
+  void scroll_window_to(const std::string &id, int left, int top);
   // feed() for one window: mouse coordinates are local to that window's body, and Tab / arrow
   // focus moves stay inside it.
   bool feed_window(Runtime &rt, const std::string &id, const TermEvent &ev);
@@ -431,6 +462,9 @@ public:
   // when the window opens again. Otherwise w x h is the size the host gave it, which the next
   // walk recomputes from the document and the content.
   void set_window_geometry(const std::string &id, int x, int y, int w, int h, bool user_sized);
+  // The window the host's keyboard focus is in and the one under its pointer ("" its desktop,
+  // outside every window), for window_focused and window_hovered (4.6).
+  void set_window_focus(const std::string &focused, const std::string &hovered);
   // The host's screen size in cells, which percent sizes resolve against.
   void set_screen_size(int width, int height);
 

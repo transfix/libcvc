@@ -78,6 +78,13 @@ quat unit(quat q) {
 // The walker's jump speed (m/s) under R: its controller's jump_speed, 4 m/s (about 0.8 m) when it
 // names none.
 double jump_speed_of(const world_rules &r) { return r.controller().param("jump_speed", 4.0); }
+
+// The swimming R's controller does (OW9c): walker@2's knobs, off for anything else.
+avatar_swim swim_of(const world_rules &r) {
+  const avatar_controller &c = r.controller();
+  return c.kernel == "walker" && c.version == 2 ? avatar_swim_of(c.params) : avatar_swim{};
+}
+bool swims_under(const world_rules &r) { return swim_of(r).on; }
 } // namespace
 
 holon_config holon_config_at(holon_config cfg, double hz) {
@@ -115,6 +122,7 @@ holon::holon(holon_role role, holon_config cfg)
                                               _cfg.rules.policy.energy);
       _world->set_gravity(_cfg.rules.physics.gravity);
       _world->set_jump_speed(jump_speed_of(_cfg.rules));
+      _world->set_swim(swim_of(_cfg.rules));
       const world_physics &wp = _cfg.rules.physics; // the room's wind (O14)
       _world->set_wind(
           {wp.wind_speed, wp.wind_dir * 3.14159265358979323846 / 180.0, wp.wind_gustiness},
@@ -153,6 +161,147 @@ void holon::add_participant(const std::string &pid, bool local,
     _world->add_avatar(pid, start, dynamic);
   else
     _world->remove_avatar(pid); // re-registered pose-less: no body left at its old pose
+}
+
+void holon::set_avatar_spawns(const spawn_rules &spawns) { _avatar_spawns = spawns; }
+
+bool holon::ground_at(double x, double y, double z_from, double &z) const {
+  if (!_world)
+    return false;
+  const cvc::physics::world &w = _world->world();
+  constexpr double kBottom = -1.0e5;
+  double top = z_from;
+  // Past whatever moves (an avatar, a vehicle, a boat), to the first static surface: no mass (a
+  // static or kinematic body) and not moving (a static body is never active; a kinematic one
+  // standing still is taken for ground too).
+  for (int i = 0; i < 64 && top > kBottom; ++i) {
+    const std::optional<cvc::physics::ray_hit> hit = w.raycast({x, y, top}, {x, y, kBottom});
+    if (!hit)
+      return false;
+    if (w.get_body(hit->body).mass == 0.0 && !w.state(hit->body).active) {
+      z = hit->point.z;
+      return true;
+    }
+    top = std::min(top, hit->point.z) - 0.05;
+  }
+  return false;
+}
+
+std::vector<const spawn_point *> holon::avatar_points() const {
+  // The points that serve avatars, in the world on.
+  const world_rules &r = rules();
+  const std::string on = _scene ? _scene->world_on() : std::string();
+  std::vector<const spawn_point *> pts;
+  for (const spawn_point &sp : _avatar_spawns.points) {
+    bool avatar = sp.archetype.empty() || sp.archetype == "avatar";
+    for (const avatar_archetype &a : r.archetypes)
+      avatar = avatar || sp.archetype == a.id;
+    if (avatar && (sp.world.empty() || sp.world == on))
+      pts.push_back(&sp);
+  }
+  return pts;
+}
+
+cvc::physics::body_state holon::grounded(cvc::physics::body_state s) const {
+  double ground = 0.0;
+  if (ground_at(s.position.x, s.position.y, 1.0e4, ground))
+    s.position.z = ground + 0.05;
+  s.linear_velocity = s.angular_velocity = cvc::physics::vec3{0.0, 0.0, 0.0};
+  return s;
+}
+
+cvc::physics::body_state holon::spawn_for(const std::string &pid) {
+  const std::vector<const spawn_point *> pts = avatar_points();
+  const auto draw = [this](std::size_t n) {
+    _spawn_draw = _spawn_draw * 6364136223846793005ull + 1442695040888963407ull;
+    return static_cast<std::size_t>((_spawn_draw >> 33) % n);
+  };
+  double x = 0.0, y = 0.0, heading = 0.0;
+  if (!pts.empty()) {
+    const std::string &policy = _avatar_spawns.policy;
+    std::size_t k = 0;
+    if (policy == "fixed") {
+      k = 0;
+    } else if (policy == "round_robin") {
+      k = _spawn_cursor++ % pts.size();
+    } else if (policy == "nearest_free") {
+      k = pts.size();
+      for (std::size_t i = 0; i < pts.size() && k == pts.size(); ++i) {
+        bool free = true;
+        for (const auto &kv : _participants) {
+          if (kv.first == pid || !_world || !_world->has_avatar(kv.first))
+            continue;
+          const cvc::physics::vec3 at = _world->state(kv.first).position;
+          if (std::hypot(at.x - pts[i]->x, at.y - pts[i]->y) < 1.5)
+            free = false;
+        }
+        if (free)
+          k = i;
+      }
+      if (k == pts.size())
+        k = draw(pts.size());
+    } else {
+      k = draw(pts.size());
+    }
+    x = pts[k]->x;
+    y = pts[k]->y;
+    heading = pts[k]->heading;
+  } else {
+    // The ring: each joiner at the next golden-angle step, so they never stack.
+    constexpr double kSpawnRadius = 4.0;
+    constexpr double kGoldenAngle = 2.39996322972865332; // radians
+    const double a = kGoldenAngle * static_cast<double>(_spawned++);
+    x = kSpawnRadius * std::cos(a);
+    y = kSpawnRadius * std::sin(a);
+  }
+  cvc::physics::body_state s;
+  s.position = {x, y, 0.0};
+  const double half = 0.5 * heading * 3.14159265358979323846 / 180.0; // about +z
+  s.rotation = {std::cos(half), 0.0, 0.0, std::sin(half)};
+  return grounded(s);
+}
+
+void holon::respawn_if_lost(const std::string &pid, participant &p) {
+  const cvc::physics::body_state now = _world->state(pid);
+  double ground = 0.0;
+  if (ground_at(now.position.x, now.position.y, now.position.z + 0.5, ground)) {
+    if (now.position.z - ground < 2.0) { // standing, or near enough
+      p.last_ground_z = ground;
+      p.stood = true;
+    }
+    return;
+  }
+  // No ground beneath: back once below respawn_below_z, or respawn_depth under where it stood.
+  const double floor = p.stood
+                           ? std::max(p.last_ground_z - _cfg.respawn_depth, _cfg.respawn_below_z)
+                           : _cfg.respawn_below_z;
+  if (now.position.z < floor) {
+    // A spawn point when the world has avatar spawns, else where it joined; on the ground there.
+    const cvc::physics::body_state back =
+        avatar_points().empty() ? grounded(p.spawn) : spawn_for(pid);
+    _world->place(pid, back);
+    p.last_ground_z = back.position.z;
+    p.stood = false;
+  }
+}
+
+void holon::respawn_all_on_new_ground() {
+  const std::uint64_t now = _scene->ground_rev();
+  if (now == _scene_ground)
+    return;
+  _scene_ground = now;
+  for (auto &kv : _participants) {
+    participant &p = kv.second;
+    if (p.drives != 0 && p.drives != p.body)
+      get_out(kv.first, p); // drives end; the vehicle is placed again by the world's vehicles
+    if (!_world->has_avatar(kv.first))
+      continue; // in its own body (a vehicle archetype), which the world's vehicles place
+    const cvc::physics::body_state back = spawn_for(kv.first);
+    _world->place(kv.first, back);
+    p.last_feet = back;
+    p.last_ground_z = back.position.z;
+    p.stood = false;
+  }
 }
 
 void holon::remove_participant(const std::string &pid) {
@@ -661,11 +810,13 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
     next = std::make_unique<avatar_world>(world->world(), _applied.avatar().body,
                                           _applied.policy.energy);
     next->set_jump_speed(jump_speed_of(_applied));
+    next->set_swim(swim_of(_applied));
   } else {
     next = std::make_unique<avatar_world>(_clock.fixed_dt(), _applied.avatar().body,
                                           _applied.policy.energy);
     next->set_gravity(_applied.physics.gravity);
     next->set_jump_speed(jump_speed_of(_applied));
+    next->set_swim(swim_of(_applied));
     const world_physics &wp = _applied.physics; // the room's wind (O14)
     next->set_wind({wp.wind_speed, wp.wind_dir * 3.14159265358979323846 / 180.0, wp.wind_gustiness},
                    wp.wind_base);
@@ -687,6 +838,7 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
   _world = std::move(next);
   _scene = world;
   _scene_world = world ? static_cast<const void *>(&world->world()) : nullptr;
+  _scene_ground = world ? world->ground_rev() : 0; // the ground they were placed on
   _avatar_water_gen =
       ~std::uint64_t{0}; // a world of its own again takes the water at its next step
   return true;
@@ -765,15 +917,15 @@ void holon::scene_step() {
             p.queued.pop_front();
           }
           if (_world->has_avatar(kv.first))
-            _world->drive(kv.first, veto(p.intent, _applied.policy));
+            _world->drive(kv.first, veto(p.intent, _applied.policy, swims_under(_applied)));
         }
       },
       [this, &drive](std::uint64_t) {
+        respawn_all_on_new_ground(); // a switch or a Regenerate: everyone on the new ground
         for (auto &kv : _participants) {
           if (!_world->has_avatar(kv.first))
             continue;
-          if (_world->state(kv.first).position.z < _cfg.respawn_below_z)
-            _world->place(kv.first, kv.second.spawn); // fell off the world
+          respawn_if_lost(kv.first, kv.second);
           kv.second.last_feet = _world->state(kv.first);
         }
         if (WorldVehicles *v = _scene->vehicles())
@@ -859,10 +1011,10 @@ avatar_intent holon::blown(const avatar_intent &in, const cvc::physics::vec3 &fe
   return out;
 }
 
-avatar_intent holon::veto(const avatar_intent &in, const avatar_policy &p) {
+avatar_intent holon::veto(const avatar_intent &in, const avatar_policy &p, bool dives) {
   avatar_intent out = in;
   if (!p.allow_vertical)
-    out.move.z = 0.0;
+    out.move.z = dives ? std::clamp(out.move.z, -1.0, 1.0) : 0.0;
   const double h2 = out.move.x * out.move.x + out.move.y * out.move.y;
   if (h2 > p.max_speed * p.max_speed) {
     const double k = p.max_speed / std::sqrt(h2);
@@ -873,7 +1025,7 @@ avatar_intent holon::veto(const avatar_intent &in, const avatar_policy &p) {
 }
 
 avatar_intent holon::sanitize_intent(const avatar_intent &in) const {
-  return veto(finite_intent(in), rules().policy);
+  return veto(finite_intent(in), rules().policy, _world && swims_under(rules()));
 }
 
 namespace {
@@ -1017,6 +1169,7 @@ void holon::apply_world_rules(const world_rules &r) {
   if (r.policy.energy != _applied.policy.energy)
     _world->set_energy_policy(r.policy.energy);
   _world->set_jump_speed(jump_speed_of(r));
+  _world->set_swim(swim_of(r));
   _applied = r;
 }
 
@@ -1033,6 +1186,21 @@ bool holon::energy(const std::string &pid, avatar_energy &out) const {
   if (!_world || !_world->has_avatar(pid))
     return false;
   out = _world->energy(pid);
+  return true;
+}
+
+bool holon::intent(const std::string &pid, avatar_intent &out) const {
+  const auto it = _participants.find(pid);
+  if (it == _participants.end())
+    return false;
+  out = it->second.intent;
+  return true;
+}
+
+bool holon::motion(const std::string &pid, avatar_motion &out) const {
+  if (!_world || !_world->has_avatar(pid))
+    return false;
+  out = _world->motion(pid);
   return true;
 }
 
@@ -1099,7 +1267,7 @@ void holon::queue_intent(const std::string &pid, const avatar_intent &in, std::u
   if (!p.queued.empty() && at < p.queued.back().first)
     at = p.queued.back().first;
   const avatar_intent ok = finite_intent(in);
-  if (!same_intent(in, veto(ok, rules_at(at).policy)))
+  if (!same_intent(in, veto(ok, rules_at(at).policy, _world && swims_under(rules_at(at)))))
     ++_vetoes;
   p.queued.emplace_back(at, ok); // the policy's part applies at its step
 }
@@ -1380,7 +1548,7 @@ void holon::world_step_client(const std::string &self, const avatar_intent &in,
         kv.first, e.half_extents,
         cvc::physics::pose{e.at.position + e.at.linear_velocity * t, e.at.rotation});
   }
-  _world->drive(self, veto(in, _applied.policy));
+  _world->drive(self, veto(in, _applied.policy, swims_under(_applied)));
   _world->set_time(double(tick) * _clock.fixed_dt()); // the wind's gusts at the tick's time
   avatar_water_for(tick); // the water this step ends in, as the relay's (OW9a)
   _world->step();
@@ -1467,14 +1635,14 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
             p.intent = p.queued.front().second;
             p.queued.pop_front();
           }
-          _world->drive(kv.first, veto(p.intent, _applied.policy));
+          _world->drive(kv.first, veto(p.intent, _applied.policy, swims_under(_applied)));
         }
         _world->set_time(double(tick) * dt); // the wind's gusts at the tick's time, as the clients
         avatar_water_for(tick);              // and the water, as theirs (OW9a)
         _world->step();
         for (auto &kv : _participants)
-          if (_world->state(kv.first).position.z < _cfg.respawn_below_z)
-            _world->place(kv.first, kv.second.spawn); // fell off the world
+          if (_world->has_avatar(kv.first))
+            respawn_if_lost(kv.first, kv.second);
       } else {
         const auto self = std::find_if(_participants.begin(), _participants.end(),
                                        [](const auto &kv) { return kv.second.local; });
