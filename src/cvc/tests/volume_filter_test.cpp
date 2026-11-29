@@ -555,7 +555,8 @@ TEST(VolumeFilterKinds, TheParametersRoundTripThroughTheStateTree) {
   EXPECT_EQ(fresh("anisotropic")("iterations").value(), "20");
   EXPECT_EQ(fresh("contrast")("resistor").value(), "0.95");
   EXPECT_EQ(fresh("gdtv")("exponent").value(), "1");
-  EXPECT_EQ(fresh("gdtv")("lambda").value(), "1e-04"); // the shortest round-trip form
+  // 1e-04 where format_double has floating std::to_chars, 0.0001 where it has not (wasm).
+  EXPECT_EQ(std::stod(fresh("gdtv")("lambda").value()), 1e-4);
   EXPECT_EQ(fresh("gdtv")("iterations").value(), "1");
   EXPECT_EQ(fresh("gdtv")("neighbours").value(), "six");
   EXPECT_EQ(fresh("radiometric_sigma").value(), "200");
