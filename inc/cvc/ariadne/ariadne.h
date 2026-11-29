@@ -538,6 +538,7 @@ public:
   struct MountState {
     std::string as, scope, uri, canonical, principal, refused;
     bool mounted = false;
+    bool fetching = false; // ARIADNE_SHELL.md 4.12 (SH13) a link's document is on its way
     MountBudget budget;
     std::uint64_t steps = 0;
     double time = 0.0;

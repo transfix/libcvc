@@ -72,6 +72,16 @@ private:
   std::vector<entry> _entries;
 };
 
+// The index's checker, which an .aria archive's manifest shares (aria.h: its file lines are index
+// lines). Parses one line, `<sha256> <size> <path>`, into E: false, with WHY, for a malformed
+// SHA-256 or size, or a path that leaves the pack (absolute, through .., an empty part, a '\' or
+// a ':'). A blank or '#' line is the caller's to skip.
+bool parse_world_pack_line(const std::string &line, world_pack::entry &e,
+                           std::string *why = nullptr);
+// Whether BYTES are E's file: its size, then its SHA-256. WHY: which is not.
+bool world_pack_entry_matches(const world_pack::entry &e, const std::string &bytes,
+                              std::string *why = nullptr);
+
 // Writes DIR's index: every regular file under it but the index, its SHA-256, size and path,
 // sorted by path. Returns how many it listed. Throws std::runtime_error when DIR is not a
 // directory or a file can't be read.
