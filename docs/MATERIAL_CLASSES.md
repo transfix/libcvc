@@ -58,7 +58,10 @@ palette: lungs blue, fat yellow, soft tissue pink, contrast-filled vessels red, 
 mask is drawn over both in green. `--package` takes a local copy of the package instead.
 
 Its golden (`src/cvcGL/test/golden/material_classes.ari`) is the same document on a synthetic
-chest phantom (`data/chest_phantom.py`), so no patient image is committed.
+chest phantom (`data/chest_phantom.py`), so no patient image is committed. The wasm gallery's card
+(`material_classes_ari` in `examples/web/demos.json`) shows that phantom too, rendered by
+`arigl snapshot --width 1024 --height 576` on the golden document; the demo behind it loads the
+patient scan.
 
 ## Roles
 

@@ -14,6 +14,7 @@
     "volume_grid_ari",
     "volume_grid_segment_ari",
     "volume_grid_contours_ari",
+    "material_classes_ari",
     "skeleton_lab_ari",
     "contour_tiler_ari",
     "fem_gallery_ari",
@@ -247,6 +248,15 @@
       "blurb":
           "The volume_grid component's Contours tab over the bunny's signed distance field: the document traces the field's zero level on every third plane into the object bunny and the contour tiler tiles those curves into a surface in the 3D view, a slice at a time while the views stay live. Pick the object drawn and click in the slice view to draw its curve on any plane, click the first point to close it, Shift+click to start another, drag a point to move it; each object draws linear or as a spline. Tile tiles every object's closed curves; Save writes them as .cvcc, .contour or .pcd.",
       "thumb": "img/volume_grid_contours_ari.jpg"
+    },
+    "material_classes_ari": {
+      "app": "arigl",
+      "doc": "material_classes",
+      "title": "material classes",
+      "desc": "tissue classes of a chest CT by EM: lungs, fat, soft tissue, vessels, bone, and a clot",
+      "blurb":
+          "V11b's tissue classifier on a CT pulmonary angiogram from the FUMPE dataset (Masoudi and Saadatmand-Tarzjan 2018, CC BY 4.0), fetched as the cvcpkg data package cvc/fumpe-pat001; nothing is bundled. Once the CT is in, an EM mixture started from its histogram's peaks finds the materials as a job beside the frame, names each by its mean in HU and draws them over the slice in one fixed palette: lungs blue, fat yellow, soft tissue pink, contrast-filled vessels red, bone white, with the expert's clot mask in green. The panel lists each role's range; Again classifies again, Save roles writes each voxel's role as a volume, and the slider moves through the scan. The card's picture is the synthetic chest phantom the demo's golden test classifies, not the patient scan. Research use only, not for clinical use.",
+      "thumb": "img/material_classes_ari.jpg"
     },
     "skeleton_lab_ari": {
       "app": "arigl",
