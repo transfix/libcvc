@@ -23,6 +23,7 @@
 #include <cvc/ariadne/media.h>    // §5.11 image: fit / shape / URI src
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
 #include <cvc/ariadne/requires.h> // free_heads: a granted function brings the ones it calls
+#include <cvc/ariadne/sandbox.h>  // ARIADNE_SHELL.md 4.12 what a sandboxed mount may read (SH12)
 #include <cvc/ariadne/uri.h>      // §12/§13 import: resolve library URIs (file/state/http)
 #include <cvc/core/app.h>         // app.slot: the app's block parsers
 #include <cvc/core/config.h>      // CVC_VERSION_STRING (generated from project(VERSION))
@@ -348,6 +349,11 @@ struct Ctx {
   // grants:/deny: and argv: keys. Read for the top site alone; a sub-Ctx never has them.
   const GrantSet *site_grants = nullptr;
   const std::vector<std::string> *site_argv = nullptr;
+  // ARIADNE_SHELL.md 4.12 (SH12) who a mounts: entry's document runs as, when that is sandboxed:
+  // every document, import and colour table it reads must be one sandbox_uri_refusal allows, and
+  // a python: block in any of its fragments refuses it. Null: trusted, as before. A sub-Ctx keeps
+  // it: what a sandboxed document loads runs as it does.
+  std::shared_ptr<const ScopePrincipal> sandbox;
 
   // §14 the .ari schema: the file being parsed (SchemaIssue::source; "" for a string), and the
   // issues found across the whole import/mount graph — shared, like `sources`, so a sub-Ctx adds
@@ -369,6 +375,19 @@ void note_source(Ctx &ctx, const std::string &canonical) {
     if (ctx.source_stamps) // stamp its mtime at read time for the hot-reload baseline
       (*ctx.source_stamps)[canonical] = file_mtime(canonical);
   }
+}
+
+// The resolver, as the document being parsed may use it: a sandboxed mount's (Ctx::sandbox) URI is
+// refused, naming why, before a byte of it is read when the sandbox does not let it read it
+// (ARIADNE_SHELL.md 4.12, SH12).
+UriResult resolve_for(const Ctx &ctx, const std::string &uri, const std::string &base) {
+  if (ctx.sandbox)
+    if (std::string why = sandbox_uri_refusal(*ctx.sandbox, uri, base); !why.empty()) {
+      UriResult r;
+      r.error = std::move(why);
+      return r;
+    }
+  return resolve(*ctx.app, uri, base);
 }
 
 // Where the value `tokens` names is in `root` (with `key`, where its last token's key is): null
@@ -3072,7 +3091,7 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
                " libraries) — remaining imports skipped");
       break;
     }
-    const UriResult res = resolve(*ctx.app, uri, base_dir);
+    const UriResult res = resolve_for(ctx, uri, base_dir);
     if (!res.ok) {
       if (!optional)
         ctx.warn("ari: import '" + uri + "' could not be resolved: " + res.error);
@@ -3361,7 +3380,7 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
   uri = str(n, "load");
   if (uri.empty())
     return fail("ari: load: entry has no URI");
-  const UriResult res = resolve(*ctx.app, uri, ctx.base_dir);
+  const UriResult res = resolve_for(ctx, uri, ctx.base_dir);
   if (!res.ok)
     return fail("ari: load '" + uri + "' could not be resolved: " + res.error);
   if (outcome)
@@ -3394,6 +3413,11 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
   if (!m.min_libcvc.empty() && !version_at_least(libcvc_version(), m.min_libcvc))
     return fail("ari: load '" + uri + "' requires libcvc >= " + m.min_libcvc +
                 " but this build is " + libcvc_version());
+  // ARIADNE_SHELL.md 4.12 (SH12) a python: block runs CPython in a scripting host: a sandboxed
+  // document's refuses the mount, on every host, before anything of it is read further.
+  if (ctx.sandbox && frag.IsMap() && frag["python"])
+    return fail("ari: load '" + uri + "': its python: block runs native code, which a sandboxed " +
+                "document (" + ctx.sandbox->principal + ") may not (ARIADNE_SHELL.md 4.12)");
   warn_more_documents(ctx, more, res.canonical);
   drop_repeated_keys(ctx, frag, res.canonical);
   if (outcome && frag.IsMap() && (frag["scene"] || frag["scenes"]))
@@ -3533,6 +3557,7 @@ CVC_ARI_NOINLINE void open_mount(Ctx &ctx, const YAML::Node &n, const std::strin
   sub.source_stamps = ctx.source_stamps;
   sub.source = canonical; // §14 its include:s' issues name it, and add to the one list
   sub.schema_issues = ctx.schema_issues;
+  sub.sandbox = ctx.sandbox; // ARIADNE_SHELL.md 4.12 what it loads runs as it does
   // ARIADNE_SHELL.md 4.5 what it holds, before its own load:s are parsed (they grant out of it):
   // what the site grants (a mounts: entry's, or its own grants: and deny:), bounded by what this
   // document holds, of what its requires: asks for.
@@ -4365,7 +4390,7 @@ SceneTransferFunction parse_scene_tf(Ctx &ctx, const YAML::Node &t, const std::s
   }
   if (const YAML::Node v = t["vinay"]) {
     const std::string uri = v.IsScalar() ? v.Scalar() : std::string();
-    const UriResult res = uri.empty() ? UriResult{} : resolve(*ctx.app, uri, ctx.base_dir);
+    const UriResult res = uri.empty() ? UriResult{} : resolve_for(ctx, uri, ctx.base_dir);
     if (uri.empty()) {
       ctx.warn(pfx + "vinay: must be a URI");
     } else if (!res.ok) {
@@ -6482,6 +6507,13 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     ctx.held = req.held_by;
     ctx.site_grants = req.grants.get(); // null: the site has no grants:, so the defaults
     ctx.site_argv = req.has_argv ? &req.argv : nullptr;
+    // ARIADNE_SHELL.md 4.12 who it runs as: a sandboxed one reads only what the sandbox lets it.
+    if (!req.principal.empty() && sandboxed_principal(req.principal)) {
+      auto who = std::make_shared<ScopePrincipal>();
+      who->principal = req.principal;
+      who->files_root = req.files_root;
+      ctx.sandbox = std::move(who);
+    }
     YAML::Node site(YAML::NodeType::Map);
     site["load"] = req.uri;
     site["as"] = req.as;

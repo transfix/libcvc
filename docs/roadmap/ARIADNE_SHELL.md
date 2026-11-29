@@ -812,7 +812,8 @@ runaway mount takes at most a quarter of the pump's 200000 steps and 0.1 s. The 
 after 3 seconds held; its click opens a Budgets window (Allow more, which doubles the entry's
 `budget.*`, Quit, Restart), since a feed entry has one action. The mirror carries
 `ariadne.apps.<id>.budget.*` and `principal`, and `processes.ari` lists each application's
-share. A static `load:` still shares its document's budget.
+share. A static `load:` still shares its document's budget. SH12 counts a sandboxed mount's state
+against its memory cap too (4.12, *As built in SH12*).
 
 ### 4.12 Documents from the network: the nicotina golden
 
@@ -923,6 +924,66 @@ shell hosts nicotina beside any other application, remote or not.
   store (with SH12/SH13's fetching). Keeping a sandboxed program off the other global `#` channels
   is SH12's.
 
+*As built in SH12* ([`sandbox.h`](../../inc/cvc/ariadne/sandbox.h), ARIADNE.md §10.3 "The
+sandbox"). What is enforced, for a mount whose principal is `file:` or `remote:` (and what it
+mounts or loads in turn):
+
+- **Host verbs, default deny.** Each program's environment is closed as it is built
+  (`Runtime::Impl::sandbox_env`, from `finish_context`, the init lane and a spawned child's): the
+  intrinsics are bound again over any provider's, and every host verb or function not on
+  `sandbox_safe_verbs()` and not granted is bound to one that raises a `PermissionError` naming it
+  and the principal. The safe list: `has?`, `notify`, `notify-clear-all`, `raster-*`, the mount
+  verbs (which refuse for a mounted document), and the network verbs SH11 binds to its principal
+  (`http-get`, `http-request`, `fetch`, `ws-*`, `net-allowed?`, `net-auth-*`). `(has? NAME)` is
+  false for a denied one. **The list per principal** is `ScopePrincipal::host_verbs`, from the
+  entry's `shell.apps.<as>.verbs`, which only the shell's document writes; a required `requires:`
+  entry naming a denied verb refuses the mount, an optional one does not. A mount inside a
+  sandboxed document gets no verb that document lacks (it writes its own `mounts:` entries). A
+  call the static scan sees to a denied verb is not refused at mount: it raises when it runs.
+- **Processes.** `(ps)` and `(inspect)` are confined to the processes under its scope (every mount
+  shares the Runtime's owner, so the owner rule alone did not); `(kill)`, `(pause)` and `(resume)`
+  of another's raise; at most `kSandboxMaxProcesses` (64) live at once.
+- **The global `#` channels** (SH11's open item): `channel_policy::sandbox` in state_exec refuses a
+  `/`-global and every `#` channel but its own tick and its own async replies, from `msg-send`,
+  `msg-recv`, `msg-pending`, `(await)` and `(await-all)`, a forged channel future included; and a
+  channel future must name a key under its own root. An async call's reply channel now ends in a
+  random part (async_host.cpp), so a program that sees its own reply channels cannot name the next
+  one, a local program's included.
+- **Files.** The principal is worked out before the loader reads a byte (`MountRequest::principal`,
+  `files_root`), and the loader resolves every document, `load:`, `import:` and colour table
+  through `sandbox_uri_refusal`: a `file:` document's own directory and below, a `remote:` one's
+  origin and fetched set (`files_root`, SH13's), `cvc://` and `cvcpkg://`; `file://`, `state://`,
+  another origin and a path outside are refused. A nested mount's URI must pass its sandboxed
+  parent's check first. A refused `load:` is an empty group with the reason in its warnings; a
+  refused `import:` is skipped with a warning.
+- **Formats.** `sandbox_formats()` is the list above, by extension and the data decoders that may
+  read each. Before a sandboxed mount runs anything, its `data:` entries and its scene's files
+  (`source: { file }`, an SDF's mesh, a material's texture, an asset's source), its own and its
+  `load:`s', are checked for place and format; one off the list, or a dataset made by a generator,
+  refuses the mount, named. A mesh source that is the built-in Stanford bunny (`stanford.bunny`,
+  any `.bunny` path with no scheme: `sandbox_builtin_mesh`) is not a file and is not checked; the
+  shipped bunny documents and the scene_windows golden's volume window use it. A picture or a
+  video is checked as it is fetched (`media.cpp`: the image cache and `fetch_bytes`, so the FFmpeg
+  player too): its URI and extension, then its bytes' signature (PNG, JPEG, MP4) before a decoder
+  sees them; a refusal fails the widget and is posted once.
+- **`python:`** in any fragment of a sandboxed mount refuses it (the loader), on every host.
+- **Budgets.** SH1's defaults already were tighter for `file:` and `remote:` (20000 steps,
+  0.005 s, 64 MB a frame, against 100000, 0.025 s, 256 MB). SH12 makes the memory cap hold a
+  sandboxed mount's state too: its subtree is weighed once a second (`sandbox_state_bytes`: names,
+  values and 256 bytes a node, links not followed, past 20000 nodes over any cap) and added to its
+  processes' heap.
+
+Not enforced yet:
+
+- `data:` https entries still go through the launcher's allowlist into the one shared store, and a
+  `remote:` document has no local files until SH13's fetcher sets `files_root` (SH13).
+- The read lane's functions (a widget's reactive expressions) are not filtered: they are the pure
+  `kReadLaneBuiltins`, which reach only the state its widgets may already bind.
+- A static `load:` refused by the sandbox leaves an empty group rather than refusing the mount.
+- A sandboxed mount's datasets are not counted against its memory (they live in the shared store),
+  and a process parked over its cap keeps what it holds until the user quits it.
+- Everything runs in the shell's process: a reader's memory bug is still the shell's (SH17).
+
 **Untrusted bytes in native readers.** A sandboxed document's datasets, scene sources, pictures
 and videos are a stranger's bytes handed to native readers: VTK's, the mesh and image decoders,
 the media player. Those are not memory-safe. So a sandboxed document may load only the formats
@@ -941,6 +1002,20 @@ These readers are fuzzed in the order of their exposure: the media player (FFmpe
 the image decoders, the glTF and mesh readers, the volume readers, the YAML parser and the zip
 reader. Running each sandboxed principal out of the process is the strong answer (SH17). The
 browser host, arigl-web, has the browser's sandbox around all of it already.
+
+*As built in SH12*, the fuzzing started: `src/cvc/tests/fuzz/` holds one libFuzzer harness per
+reader, in that order: `fuzz_media_ffmpeg` (FFmpeg from memory as the player opens it, its seed a
+fragmented MP4 its own encoder makes), `fuzz_image_decode` (`decode_image` and
+`decode_image_animation`), `fuzz_data_model` (the data store's mesh decoder: `.glb` through the
+in-memory model reader, `.off` through libcvc's), `fuzz_data_volume` (RawIV and MRC through the
+volume decoder), `fuzz_ari_yaml` (yaml-cpp and the loader, `load_string`) and `fuzz_archive`
+(`cvc::archive::unpack`, which SH13's strict `.aria` reader builds on). Each makes its own seeds
+in code. Built with `CVC_FUZZ_LIBFUZZER=ON` (clang) each is a libFuzzer target with
+AddressSanitizer; otherwise each links a small deterministic mutator, and ctest runs a smoke pass
+of 200 mutations (`fuzz_<name>_smoke`, label `fuzz`) on every platform. The FFmpeg harness is
+behind `CVC_FUZZ_FFMPEG=ON` until a build with FFmpeg's headers has compiled it. What has run: the
+five others' smoke passes on Windows (MSVC Release, 300 mutations each, no crash). Not yet: a
+long libFuzzer campaign with sanitizers, a CI job that runs one, and the FFmpeg harness compiled.
 
 **Links and fetching (SH13).**
 

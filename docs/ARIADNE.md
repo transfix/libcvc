@@ -7217,6 +7217,9 @@ shell.apps.<id>.argv              its command line (§5.6)
 shell.apps.<id>.net_policy        a local application's own network (§10.3 "Per principal"):
 shell.apps.<id>.credential_store    a --net-policy file, a --credential-store and an
 shell.apps.<id>.e2ee_store          --e2ee-store SPEC, read as it opens
+shell.apps.<id>.verbs             the host verbs a sandboxed one may call beyond the safe ones,
+                                    by name (a list, or one string joined by commas; §10.3
+                                    "The sandbox")
 ```
 
 and the Runtime writes back `status` (`open`, `refused`, `closed`, or `fetching` while a link's
@@ -7348,7 +7351,10 @@ killed for it. The others run on. The scheduler does it (`frame_account`,
 [`process.h`](../inc/cvc/state/state_exec/process.h): `execute_options::account`, a spawned or
 forked child keeping its parent's). A mount's memory is its processes' heap shares, which the
 scheduler measures for a process under an account with a memory cap (`(inspect)`'s
-`heap_memory`), summed by the Runtime four times a second. A mount held every frame for 3
+`heap_memory`), summed by the Runtime four times a second. A sandboxed mount's state on the tree
+counts too: each node's name and value and 256 bytes for the node, weighed once a second, links
+not followed (a granted hole is its parent's, a dataset the store's), and more than 20000 nodes
+weighs more than any cap (`sandbox_state_bytes`). A mount held every frame for 3
 seconds posts a notice: *Counter is using all the time it is allowed. Click for Allow more,
 Quit or Restart.* Its click opens the Budgets window, whose Allow more doubles the mount's
 budget in its entry. The mirror carries each mount's share,
@@ -9403,6 +9409,45 @@ with `shell.apps.<as>.net_policy`, `.credential_store` and `.e2ee_store`, as `bi
 `--net-policy fleet.policy --credential-store ...` today; a policy file that does not load refuses
 the mount. A sandboxed principal may name none of them. `data:` entries are not split yet: they
 read over the launcher's allowlist, into one store the documents share.
+
+**The sandbox** ([`sandbox.h`](../inc/cvc/ariadne/sandbox.h); docs/roadmap/ARIADNE_SHELL.md 4.12,
+SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it asks for:
+
+- **Host verbs and functions.** It keeps the DSL's own builtins and intrinsics and a short list of
+  host verbs that reach nothing beyond it (`sandbox_safe_verbs()`: `has?`, `notify` and
+  `notify-clear-all`, the `raster-*` verbs, the mount verbs, which refuse for a mounted document
+  anyway, and the network verbs above, bound to its own origin). Every other host verb or
+  function raises a `PermissionError` naming it and the principal: `quit`, the `data-*` verbs,
+  `file-pick`, `clipboard-set`, `open-url`, `http-upload`, `save-url`, the `oidc-*` and `e2ee-*`
+  verbs, the feed's other verbs, anything a host or extension registered. `(has? NAME)` is false
+  for them, and a required one in its `requires:` refuses the mount, named; an optional one does
+  not. The shell grants one by name in the entry's `verbs`; a mount inside a sandboxed document
+  gets no verb that document lacks.
+- **Processes.** `(ps)` and `(inspect)` show only the processes under its own scope; `(kill)`,
+  `(pause)` and `(resume)` of another's raise. At most 64 of its processes may be live at once
+  (`(spawn)` and `(fork)` past it raise).
+- **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
+  only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
+  key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`
+  and `(await-all)` alike, and so does a channel future that names another scope's key. An async
+  call's reply channel carries a random part of its own, so a program that sees its own reply
+  channels cannot name the next one.
+- **Files.** A `file:` document reads its own directory and below; a `remote:` one its origin and
+  its fetched set; both read `cvc://` components and `cvcpkg://` packages. `file://`, `state://`,
+  another origin and a path outside are refused before a byte is read: the document itself, its
+  `load:`s and `import:`s, a colour table, a nested mount's document, its `data:` entries, its
+  scene's files and its pictures and videos.
+- **Formats.** It loads only what the shipped documents load: `.ari` and `.aria` documents, PNG
+  and JPEG pictures, `.glb` and `.off` models, RawIV and MRC volumes, `.contour`, `.ser` and
+  `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
+  which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
+  source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
+  A dataset made by a generator is refused (native code over its parameters). A picture's or a
+  video's fetched bytes must be PNG, JPEG or MP4 by their signature. A dataset or a scene file off
+  the list refuses the mount, named; a picture or a video fails in its widget, and the refusal is
+  posted to the feed once.
+- **`python:`** refuses the mount, on every host. A `wasm:` block is allowed.
+- **Its state** counts against its memory cap, with its processes' heap (below).
 
 A policy file holds one directive a line, `#` starting a comment:
 

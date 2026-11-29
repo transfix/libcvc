@@ -1356,6 +1356,7 @@ MountResult AppRuntime::load_link_mount(const MountRequest &rq) {
   MountRequest local = rq;
   local.uri = d.entry;
   local.base_dir.clear();
+  local.files_root = d.root; // SH12: the loader's sandbox reads the fetched set, and nothing else
   MountResult m = load_mount(app_, local);
   m.source = r.source;
   m.files_root = d.root;
