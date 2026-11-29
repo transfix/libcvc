@@ -44,6 +44,9 @@
 #include <cvc/state/state.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
+// The DICOM and MAT-file writers volume_dicom_mat_test uses, for the import tests.
+#include "../cvc/tests/dicom_mat_writers.h"
+
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -1706,6 +1709,60 @@ TEST_F(CvcCliTest, Img2VolImportsSlices) {
   EXPECT_EQ(0, r.exit_code) << r.output;
   EXPECT_TRUE(fs::exists(out));
   EXPECT_NE(std::string::npos, r.output.find("Imported 2 images"));
+}
+
+// import: a DICOM series, and a MATLAB mask put on its grid (cvc/volume/dicom.h, mat_file.h).
+TEST_F(CvcCliTest, ImportDicomSeriesAndAMatMaskOnItsGrid) {
+  using namespace cvc_test;
+  const fs::path dir = path("series");
+  fs::create_directories(dir);
+  // By position, z = 0, 2.5, 5 are instances 3, 2, 1.
+  write_file(dir / "a.dcm", part10(kExplicit, slice_dataset({3, 0.0, 3, 4, false, 0}, true)));
+  write_file(dir / "b.dcm", part10(kExplicit, slice_dataset({2, 2.5, 3, 4, false, 100}, true)));
+  write_file(dir / "c.dcm", part10(kExplicit, slice_dataset({1, 5.0, 3, 4, false, 200}, true)));
+  const std::string ct = path("ct.rawiv");
+  auto r = cvc("import " + sq(dir.string()) + " -o " + sq(ct) + " --voxels stored");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("3 slices")) << r.output;
+  cvc::app ctx;
+  const cvc::volume v(ctx, ct);
+  EXPECT_EQ(v.voxelType(), cvc::UShort);
+  EXPECT_EQ(v.XDim(), 4u);
+  EXPECT_EQ(v.YDim(), 3u);
+  EXPECT_EQ(v.ZDim(), 3u);
+  EXPECT_DOUBLE_EQ(v(1, 2, 2), 221.0); // base 200 + 10 r + c
+
+  // A 3 x 4 x 3 uint8 mask with its slices in InstanceNumber order: array slice s holds s + 1.
+  std::string data;
+  for (int s = 0; s < 3; ++s)
+    for (int c = 0; c < 4; ++c)
+      for (int row = 0; row < 3; ++row)
+        data += static_cast<char>(s + 1);
+  const mat_writer w;
+  const std::string mat = path("mask.mat");
+  write_file(mat, w.header() + w.matrix("Mask", 9 /* mxUINT8 */, false, {3, 4, 3}, 2, data));
+  const std::string mask = path("mask.rawiv");
+  r = cvc("import " + sq(mat) + " --like " + sq(dir.string()) + " -o " + sq(mask));
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  const cvc::volume m(ctx, mask);
+  EXPECT_EQ(m.voxelType(), cvc::UChar);
+  EXPECT_DOUBLE_EQ(m(0, 0, 0), 3.0); // grid slice 0 is instance 3: the array's third slice
+  EXPECT_DOUBLE_EQ(m(3, 2, 2), 1.0);
+  EXPECT_DOUBLE_EQ(m.ZMin(), v.ZMin());
+  EXPECT_DOUBLE_EQ(m.ZMax(), v.ZMax());
+  EXPECT_DOUBLE_EQ(m.XMax(), v.XMax());
+
+  r = cvc("import " + sq(mat) + " --like " + sq(dir.string()) + " --slice-order grid -o " +
+          sq(mask));
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_DOUBLE_EQ(cvc::volume(ctx, mask)(0, 0, 0), 1.0);
+
+  r = cvc("import " + sq(mat) + " --like " + sq(dir.string()) + " --slice-order sideways -o " +
+          sq(mask));
+  EXPECT_NE(0, r.exit_code);
+  r = cvc("import " + sq(mat) + " --variable Nope -o " + sq(mask));
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("Mask")) << r.output; // the names it has
 }
 
 TEST_F(CvcCliTest, RgbaMergeVolumes) {
