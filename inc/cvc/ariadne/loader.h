@@ -255,6 +255,18 @@ struct MountRequest {
   // gives a remote: one none. SH13's fetcher sets it to a remote document's fetched set.
   std::string files_root;
 };
+// ARIADNE_SHELL.md 4.12 (SH13): where a mount's document came from when a link named it, for the
+// shell's badge: <entry>.source.* as the Runtime publishes it.
+struct MountSource {
+  std::string kind;      // "ari" or "aria"; "" for a document that did not come from a link
+  std::string url;       // the link, without its pin
+  bool pinned = false;   // the link carried #sha256=, and the bytes matched it
+  std::string sha256;    // the .ari's SHA-256, or the .aria manifest's: what the cache keeps it by
+  std::string signature; // aria_signed_name: unsigned, verified, retired, unbound... ("" no link)
+  std::string signer;    // the signing key, hex ("" unsigned)
+  std::string publisher; // the manifest's publisher ("" none)
+  bool from_cache = false; // a pinned link found in the cache: nothing was fetched
+};
 struct MountResult {
   bool ok = false;
   std::string error; // why not mounted (unresolved, a parse error, a guard, min_libcvc, too deep)
@@ -270,9 +282,13 @@ struct MountResult {
   std::map<std::string, std::int64_t> source_stamps;
   // Its `tests:` block, as LoadResult::tests: `ari test --mounted` runs them in its scope.
   std::vector<std::pair<std::string, std::string>> tests;
+  // ARIADNE_SHELL.md 4.12 (SH13) a document a link names. `pending`: it is being fetched (not ok,
+  // no error): the Runtime shows the entry as fetching and asks again at the next frame.
+  bool pending = false;
   // 4.12 where a host's loader put a remote document's fetched set (SH13), which the Runtime
   // records as its principal's files (ScopePrincipal::files_root); "" keeps the request's.
   std::string files_root;
+  MountSource source;
 };
 // Resolve and parse a mounts: entry's document, against `app`'s registries and resolver, through
 // the path a static load: takes (the URI resolver, the cycle, depth and total guards, the

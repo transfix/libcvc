@@ -1026,6 +1026,48 @@ long libFuzzer campaign with sanitizers, a CI job that runs one, and the FFmpeg 
 - **The cache** is content-addressed, so a pack posted twice is fetched once. It has a size cap,
   and the Launcher lists what it holds.
 
+*As built in SH13* (ARIADNE.md §9.4 "Packed" and "From a link"):
+
+- **Recognising** ([`doc_link.h`](../../inc/cvc/ariadne/doc_link.h), `link_kind`): the two media
+  types above decide first; `application/octet-stream`, `binary/octet-stream`, `text/plain` or no
+  type leave it to the extension, as does a YAML type for an `.ari` and a zip type for an `.aria`
+  (servers that map the extensions to those). Anything else is `other`, and nothing is opened.
+- **Fetching** natively: a `mounts:` entry whose `uri` is `https://...` (or `http://` to
+  localhost) goes to `AppRuntime::load_link_mount`, which fetches it on a thread of its own and
+  returns `pending` until it lands; the Runtime shows the entry as `fetching` and asks again each
+  frame, so the shell's frame never waits on the network. It needs the host's network on (`--net`)
+  and reaches the link's own origin only (`http_doc_fetcher`: a policy of that one origin,
+  redirects included), whatever the launcher's allowlist says: the shell's `allow:` and settings
+  (SH14) are what narrow which links open. The entry keeps its `https://` URI, so the Runtime's
+  principal for it stays `remote:<origin>`; the files load from the cache, recorded as
+  `ScopePrincipal::files_root` for SH12's sandbox. A pinned link already in the cache opens at
+  once, its pin checked again (an `.ari`'s bytes; an `.aria`'s manifest, its signature and each
+  file's size), with nothing fetched. `<entry>.source.*` carries the kind, URL, pin, SHA-256,
+  signature, signer, publisher and whether it came from the cache, for SH14's badge.
+- **The cache** (`DocCache`): `<root>/<principal>/<sha256>/`, the SHA-256 of the `.ari` or of the
+  `.aria` manifest. A set is written into a fresh directory and renamed into place, so another
+  process never reads half of one. An unpinned `.ari` whose imports changed under the same main
+  document replaces its set. 1 GiB by default, the sets used longest ago going first;
+  `DocCache::list` is what a Launcher lists (the Launcher's page itself is SH14's).
+- **`.aria`** ([`aria.h`](../../inc/cvc/ariadne/aria.h)): `aria.manifest` is text, `aria 1`, then
+  `entry`, `name`, `version`, `description`, `publisher` and `icon <size> <path>` items, then one
+  world-pack index line per file (`parse_world_pack_line`, `world_pack_entry_matches`, shared with
+  `world_pack.h`). The reader's rules are the four above, made exact: no directory, special file,
+  name a Windows disk cannot hold, two names told apart only by case, encryption, data
+  descriptor, zip64 or archive comment, and every local header must agree with its directory
+  entry. `ari pack DIR [--sign KEYFILE] [--publisher NAME]`, `ari pack --new-key KEYFILE`, `ari
+  pack --check FILE.aria [--pin SHA256]`.
+- **Signatures**: `aria.sig` holds `key <hex>` (the signing key's Ed25519 public key, which is its
+  id) and `signature <hex>` over `cvc-aria-manifest/v1`, a zero byte and the manifest's bytes. The
+  publisher is the manifest's `publisher` line, so the pin and the signature cover it too. The
+  outcome is `unsigned`, `verified` (a key the publisher's account lists), `retired` (one it lists
+  as rotated out), `unbound` (a valid signature no account lists, or no publisher named), `wrong`
+  (refused) or `unchecked` (a build without OpenSSL's Ed25519). The accounts' lists come through
+  `AppRuntime::set_publisher_keys`; fetching them from TX.WTF is the attachment's server change
+  (section 6, item 3).
+- **Not yet:** the browser's mounts of a link (arigl-web still fetches only its page's document,
+  §9.4); `cvcpkg://` and a relay's world pack through the same fetcher.
+
 **Opening, and the sheet (SH14).** By default the shell opens a document from a file or the
 network as a browser opens a page: at once, sandboxed as above, with its badge, without asking.
 It shows a sheet first, before the document runs any program, its `init:` included, only:
@@ -1429,9 +1471,16 @@ The closed `.ari` schema (transfix/libcvc#1464, open) learns the new keys (`moun
 **Still open:**
 
 1. Key rotation: what a rotation means for packs already signed and posted, how a publisher
-   retires a key, and what *signed with a retired key* lets the user do.
+   retires a key, and what *signed with a retired key* lets the user do. *SH13's working choice,
+   for Joe to confirm:* a retired key still verifies and is reported `retired` (opens with the
+   label); nothing in a pack dates its signature, so one signed after the key was retired looks
+   the same as one signed before; a key the account no longer lists at all is `unbound` (signed,
+   publisher not verified), which is how a compromised key is withdrawn. How a publisher retires
+   a key is the account's API (TX.WTF), and what the label lets the user do is SH14's sheet.
 2. The media types' names (`application/vnd.cvc.ari+yaml`, `application/vnd.cvc.aria+zip`), and
-   whether to register them.
+   whether to register them. *SH13 uses these names* (`kAriMediaType`, `kAriaMediaType`) and
+   registers nothing; a server that sends a YAML or zip type, or a generic one, still works by
+   the extension.
 3. The shape of TX.WTF's application attachment, and where its server change is made.
 4. ~~The default budget numbers per principal~~: settled in SH1 (4.11, *As built in SH1*).
 5. In the browser, IndexedDB or `localStorage` for the saved settings (4.13).

@@ -2797,6 +2797,10 @@ struct Runtime::Impl {
     std::vector<std::string> net_origins;
     std::vector<std::pair<std::string, std::string>> tests; // its tests: (ari test --mounted)
     std::vector<std::string> warnings;                      // what its last parse warned
+    // 4.12 (SH13) a link its document is fetched from: still on its way (asked for again each
+    // reconcile), and where it came from (<entry>.source.*).
+    bool pending = false;
+    MountSource source;
   };
   std::map<std::string, MountSlot> mount_slots_;
   // ARIADNE_SHELL.md 4.3 (SH3): the mounts that carry a scene or datasets, as
@@ -6954,7 +6958,19 @@ Runtime::Impl::account_for(const std::string &scope) const {
 void Runtime::Impl::publish_mount_status(const MountSlot &slot) {
   const std::string at = slot.slot_key + cvc::state::SEPARATOR + slot.as + cvc::state::SEPARATOR;
   try {
-    write<std::string>(app, at + "status", slot.wrapper ? "open" : "refused");
+    write<std::string>(app, at + "status",
+                       slot.wrapper ? "open" : (slot.pending ? "fetching" : "refused"));
+    // 4.12 (SH13) where a link's document came from, for the shell's badge: source.kind is ""
+    // for a document no link named.
+    const std::string src = at + "source" + cvc::state::SEPARATOR;
+    write<std::string>(app, src + "kind", slot.source.kind);
+    write<std::string>(app, src + "url", slot.source.url);
+    write<long long>(app, src + "pinned", slot.source.pinned ? 1 : 0);
+    write<std::string>(app, src + "sha256", slot.source.sha256);
+    write<std::string>(app, src + "signature", slot.source.signature);
+    write<std::string>(app, src + "signer", slot.source.signer);
+    write<std::string>(app, src + "publisher", slot.source.publisher);
+    write<long long>(app, src + "from_cache", slot.source.from_cache ? 1 : 0);
     write<std::string>(app, at + "error", slot.refused);
     write<std::string>(app, at + "principal", slot.principal);
     write<std::string>(app, at + "name", slot.name);
@@ -7070,6 +7086,17 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     r.ok = false;
     r.error = e.what();
   }
+  if (r.pending) { // 4.12 (SH13) a link still being fetched: shown as fetching, asked again
+    if (!slot.pending) {
+      slot.pending = true;
+      slot.refused.clear();
+      slot.source = r.source;
+      publish_mount_status(slot);
+    }
+    return;
+  }
+  slot.pending = false;
+  slot.source = r.source;
   const std::string sub = resolve_bind(slot.parent_scope, "includes." + slot.as);
   for (const std::string &warning : r.warnings) { // its own parse's, named as the mount's
     cvc::notification n;
@@ -7329,6 +7356,11 @@ bool Runtime::Impl::reconcile_mounts_once() {
       continue;
     }
     MountSlot &s = it->second;
+    if (s.pending && !s.wrapper) { // 4.12 (SH13) a link being fetched: has it landed?
+      open_mount(s, *x.w);
+      changed = changed || !s.pending;
+      continue;
+    }
     if (s.stale && s.wrapper) {
       // 4.2 Caching: parsed again only now that a file changed. Its nested slots close first
       // (they live in the old tree) and reopen from the new one.
@@ -10977,6 +11009,7 @@ std::vector<Runtime::MountState> Runtime::mounts() const {
     m.principal = slot.principal;
     m.refused = slot.refused;
     m.mounted = slot.wrapper != nullptr;
+    m.fetching = slot.pending && !slot.wrapper;
     m.budget = slot.budget;
     if (slot.wrapper) {
       const MountGrants &g =

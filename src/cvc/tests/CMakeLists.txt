@@ -56,6 +56,9 @@ add_executable(ariadne_e2ee_test ariadne_e2ee_test.cpp)
 add_executable(net_oidc_test net_oidc_test.cpp)
 # The network, credentials, end-to-end keys and sign-ins per principal (ARIADNE_SHELL.md 4.12).
 add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
+# Documents from links into the shell: .aria archives, pins, signatures, the cache (4.12, SH13).
+add_executable(ariadne_aria_test ariadne_aria_test.cpp)
+add_executable(ariadne_doc_link_test ariadne_doc_link_test.cpp)
 # docs/roadmap/ARIADNE_SHELL.md SH12: the sandbox around a document from a file or the network.
 add_executable(ariadne_sandbox_test ariadne_sandbox_test.cpp)
 # The connection engine (cvc/net/net_engine.h): it listens, so native only.
@@ -504,6 +507,8 @@ set(TEST_TARGETS
   ariadne_e2ee_test
   net_oidc_test
   ariadne_net_principal_test
+  ariadne_aria_test
+  ariadne_doc_link_test
   ariadne_sandbox_test
   uri_http_cache_test
   state_test
@@ -1213,6 +1218,22 @@ target_link_libraries(ariadne_net_principal_test
     GTest::gtest
     GTest::gtest_main
 )
+
+target_link_libraries(ariadne_aria_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_aria_test PRIVATE cxx_std_20)
+
+target_link_libraries(ariadne_doc_link_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_doc_link_test PRIVATE cxx_std_20)
 
 target_link_libraries(ariadne_sandbox_test
   PRIVATE
@@ -3452,6 +3473,8 @@ cvc_discover_tests(e2ee_test)
 cvc_discover_tests(ariadne_e2ee_test)
 cvc_discover_tests(net_oidc_test)
 cvc_discover_tests(ariadne_net_principal_test)
+cvc_discover_tests(ariadne_aria_test)
+cvc_discover_tests(ariadne_doc_link_test)
 cvc_discover_tests(ariadne_sandbox_test)
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the
