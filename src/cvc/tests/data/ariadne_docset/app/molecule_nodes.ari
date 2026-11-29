@@ -1,0 +1,78 @@
+# The browser smoke test's molecule nodes (src/arigl/web/test/arigl_web_smoke.mjs): the `molecule`
+# node type on PDB entry 1GRL (examples/data/molecules, loaded as app data: the page follows the
+# data: entry, and the page config at /apps/mol/ preloads the same file) as a cartoon and as
+# ball-and-stick, each built as a sliced job on the page's scheduler, the ball-and-stick set up in
+# the molecule_view component's window (components/mol, embedded in the page). The page has no
+# impostor spheres (WebGL 2 has no geometry shaders), so ball-and-stick's spheres are tessellated
+# from the first build. A document of its own, apart from molecule.ari's skeleton, so a failing
+# case says which of the two stopped. Once both are drawn it prints one line the test waits for.
+# Every 300 ticks until then it prints each node's status and phase, which a failing case's report
+# shows.
+meta: {min_libcvc: 4.0.0}
+customs:
+  - node: molecule
+    required: true
+import:
+  - cvc://components/mol/molecule_view.ari
+data:
+  grl: ../data/molecules/1grl.pdb
+init: (state-set "mol.ticks" 0)
+on_tick: |
+  (if (!= (state-get "mol.viewed") "1")
+      (begin
+        (state-set "mol.ticks" (+ 1 (int (state-get "mol.ticks"))))
+        (if (= (% (int (state-get "mol.ticks")) 300) 0)
+            (print (str-concat "molecule status: cartoon "
+                               (state-get "graphics.root.children.cartoon.status") " ["
+                               (state-get "graphics.root.children.cartoon.phase") "]; atoms "
+                               (state-get "graphics.root.children.atoms.status") " ["
+                               (state-get "graphics.root.children.atoms.phase") "]")))
+        ;; A build has finished once its keys say not busy at 100% (idle keys say 0%; the info
+        ;; keys are written before). Not the info keys alone: a key not written yet reads nil,
+        ;; which is not "" either. A failed build prints its error in the line's status.
+        (if (and (= (state-get "graphics.root.children.atoms.busy") "0")
+                 (= (state-get "graphics.root.children.atoms.progress") "100")
+                 (= (state-get "graphics.root.children.cartoon.busy") "0")
+                 (= (state-get "graphics.root.children.cartoon.progress") "100"))
+            (begin
+              (print (str-concat "molecule view: "
+                                 (state-get "graphics.root.children.atoms.info.drawn") " atoms, "
+                                 (state-get "graphics.root.children.atoms.info.bonds") " bonds, "
+                                 (state-get "graphics.root.children.cartoon.info.residues")
+                                 " residues (" (state-get "graphics.root.children.atoms.info.spheres")
+                                 " spheres; " (state-get "graphics.root.children.atoms.status") ")"))
+              (state-set "mol.viewed" "1")))))
+windows:
+  - window: Molecule
+    id: molecule
+    pos: [16, 16]
+    size: [340, 300]
+    children:
+      - progress: progress
+        bind: graphics.root.children.atoms.progress
+        hi: 100
+        overlay: graphics.root.children.atoms.phase
+      - type: viewport
+        view: atoms
+        show: [atoms]
+        chrome: false
+        width: 320
+        height: 240
+  - include: molecule_view
+    args: { node: atoms, title: Atoms, id: atoms_view }
+scene:
+  chrome: false
+  main_view: { hide: [atoms] }
+  nodes:
+    - node: cartoon
+      type: molecule
+      source: { data: grl }
+      style: cartoon
+      color_by: structure
+      tags: [cartoon]
+    - node: atoms
+      type: molecule
+      source: { data: grl }
+      style: ball_and_stick
+      color_by: chain
+      tags: [atoms]

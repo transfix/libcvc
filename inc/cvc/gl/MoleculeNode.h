@@ -18,8 +18,9 @@
 //   - the view's spheres as IMPOSTORS: each a screen-facing quad whose fragments are shaded and
 //     depth-written as the sphere's surface (VTK's vtkOpenGLSphereMapper), so a protein's
 //     thousands of atoms cost one point each. This is the node's own actor;
-//   - or, where impostors can't run (their shader would not build in this GL context, or the
-//     document asks for it), the same spheres TESSELLATED (the view's `spheres` mesh), in a child;
+//   - or, where impostors can't run (on the web, whose WebGL 2 has no geometry shaders; or their
+//     shader would not build in this GL context; or the document asks for it), the same spheres
+//     TESSELLATED (the view's `spheres` mesh), in a child;
 //   - the bonds' cylinders (`sticks`) and the cartoon's tube (`cartoon`), each in a child
 //     GeometryNode with per-vertex colours.
 //
@@ -68,8 +69,13 @@ public:
   // Which way the spheres are drawn.
   void setSpherePath(SpherePath path);
   SpherePath spherePath() const { return m_path; }
-  // Whether a draw found that impostors can't run here: their shader program failed to build.
-  // The node then draws nothing for them until it is set to the Mesh path.
+  // Whether impostors can run in this build at all: not on the web (emscripten), whose WebGL 2
+  // has no geometry shaders, which VTK's sphere mapper needs. Where they can't, the node never
+  // draws its impostor actor, so no shader is tried.
+  static bool impostorsSupported();
+  // Whether impostors can't run here: not in this build (impostorsSupported), or a draw found
+  // their shader program failed to build. The node then draws nothing for them until it is set to
+  // the Mesh path.
   bool impostorsFailed() const;
 
   // Material: ambient, diffuse and specular for every part.
