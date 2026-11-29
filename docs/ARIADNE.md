@@ -1327,12 +1327,24 @@ row, and a drag resizes one of them.
                                    (if desc (string.substring s 1) s) desc))))
     columns: [{ label: version, sort: version }, { label: built, sort: built }]
     cells:
-      - { text: "", bind: pkg.view.{i}.version }
-      - { text: "", bind: pkg.view.{i}.built }
+      - text: ""
+        bind: pkg.view.{i}.version
+      - text: ""
+        bind: pkg.view.{i}.built
   ```
 
   With no sort (`""`) the key names no field, every key is missing, and the rows keep their
-  order.
+  order. A cell's `{i}` can't go in a YAML flow map (`{ text: "", bind: pkg.view.{i}.version }`
+  is a parse error): write the cells as block maps.
+- **Paged, cached, with a pager.** The shipped `paged_table` component (§6.5,
+  `cvc://components/paged_table.ari`) does the rest for any document. Its functions sort rows
+  the document holds by the table's sort and page them into `T.rows.<i>` (`table-set-rows`,
+  `table-show`; `table-resort` is a header's `on:`), and keep a server's pages in an LRU page
+  cache with a time to live (`table-cache-get`, `table-cache-put`, `table-cache-drop`). Its
+  `paged_table` unit is
+  the document's own `type: table` (its `table` slot) over a Prev / Next pager. A header click or
+  a page turn of 10 rows costs about 400 to 600 steps of an `on:` action's 5000, whatever the
+  total: the sort, the JSON and the state writes are native, and each row shown adds about 10.
 - **Its id.** A table's widths persist as a resizable grid's do (*Grid sizes* in §7.1), under
   its id: its `id:`, else its label (`table: Results`), else one made from where it sits in the
   document, which moves when the document above it changes. Give a table an `id:`.
@@ -6780,6 +6792,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `contour_tiler` (`mesh/`) | a `contour_lab` node (§5.4; args `node`, default `contours`, `title`, `id` and `slices`, the slice range's slider end): the component picker, the slice range, the tiler's parameters, Tile, Stop and Load, and a progress bar naming the slice pair |
 | `scene_view` | a window holding a view of the scene (the `viewport` widget, §5.18), from a camera of its own or a named one (args `view`, `scene`, `show`, `hide`, `mode`, `camera`, `chrome`, `shadows`, `caption`, `width`, `height`, `title`, `id`) |
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
+| `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
 | `transfer_function`, `transfer_function_editor` (`volume/`) | any node's `transfer_function` model (args `node`, `id`): the ColorTable2 editor with histogram / contour spectrum / contour tree layers — see [`TRANSFER_FUNCTIONS.md`](TRANSFER_FUNCTIONS.md) |
 | `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) (`volume/`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) (`volume/`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |

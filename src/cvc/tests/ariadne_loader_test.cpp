@@ -5553,9 +5553,10 @@ TEST(AriadneComponents, ShippedComponentsLoadClean) {
     LoadResult r = load_string(app, "meta: { min_libcvc: \"0.0.0\" }\nimport: cvc://components/" +
                                         rel + "\nwindows:\n  - include: " + unit + "\n");
     ASSERT_TRUE(r.ok) << r.error;
-    // A window, or a widget to embed in a document's own window (card.ari's card, whose entry
-    // says it is not a window).
-    const bool embeddable = entry->str("note").find("not a window") != std::string::npos;
+    // A window, or a widget to embed in a document's own window (card.ari's card, paged_table.ari's
+    // paged_table): its own INDEX.ari entry's note says "not a window: include it".
+    const bool embeddable =
+        entry->str("note").find("not a window: include it") != std::string::npos;
     EXPECT_TRUE(
         find(r.root, Kind::Window) != nullptr ||
         (embeddable && !r.root.children.empty() && r.root.children.front().kind == Kind::Group))
