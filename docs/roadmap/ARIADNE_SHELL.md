@@ -705,6 +705,46 @@ meta:
   draws no pictures (`button.icon` false: the terminals without kitty or Sixel) shows the name
   alone.
 
+**As built in SH10** (ARIADNE.md §6.8 *Icons*, §9 *The shell, in place of the gallery*).
+
+- `arigl --shell [catalog]` (`stage_shell` in arigl's main.cpp) runs `components/shell.ari`,
+  found through the component search list, on the catalog named, else `CVC_ARIGL_GALLERY`'s, else
+  `<prefix>/share/libcvc-examples/gallery.json`; what follows the catalog is the shell's. Natively,
+  `CVC_ARIGL_GALLERY` turns `run` and `snapshot` of a document into the shell on that catalog with
+  `--open <the document's slug>` (`gallery::slug_of`), or its absolute path when the catalog does not
+  list it. The Demos menu is gone natively; the browser keeps it (below).
+- `meta.icons` is `Meta::icons`. `read_app_info` (loader.h) parses a document's `meta:` and
+  nothing else, its icons made URIs against its directory, and the document's own `(app-info
+  URI)` returns it as a dict (a mounted document's programs get a `PermissionError`; a URL gets
+  `{ok: #f}` until SH13 fetches documents).
+- A menu item's `icon:` is a picture (`Widget::button_icon`, as a button's) or an icon set
+  (`Widget::menu_icons`: a list, or `{ bind: KEY }` read from `KEY.<n>.{src, size}`).
+  `choose_icon` (app_icons.h) picks the size for `Backend::menu_icon_px` (ImGui: the font size
+  times the framebuffer scale), the image cache scales it, and `Backend::menu_item_with` draws it
+  with a `MenuItemLook` (icon, or the letter of `icon_letter`). The capability is its own,
+  `menu.icon` (ImGui only), rather than `button.icon`: a backend may draw a picture on a button and
+  none in a menu. ImGui draws it in `MenuItemEx`'s icon column, held open by spaces a line wide,
+  and a letter on a tile coloured by the letter.
+- The shell writes each catalog entry's set at `shell.catalog.<i>.icons` from `(app-info)` as it
+  reads the catalog (an entry with no title takes the document's `meta.name`), and lists the open
+  applications that are not the catalog's at `shell.others.<k>.{id, uri, title, icons}`, refreshed
+  twice a second, under a separator shown only while there are any. `--open` takes a document's
+  absolute path or a URI beside slugs. Picking an open entry calls `(app-focus AS)`, which now
+  also raises that application's open windows.
+- Not built: the Launcher window's icons (its rows are text); `(app-info)` for a document from
+  the network (SH13); catalog entries that are programs (the old Demos menu started them natively;
+  the shell lists documents only).
+- **The browser gallery** still runs the Demos menu (arigl-web, `CVC_ARIGL_GALLERY=/gallery.json`
+  and `?doc=<name>`). Moving it to the shell takes: `components/shell.ari` embedded in arigl-web's
+  component directory (it is a `cvc://` component already, so `CVC_ARIGL_COMPONENT_DIR` holds it
+  once the web build copies `components/` there); `stage_shell` enabled under `__EMSCRIPTEN__`
+  with `?doc=` mapped to `--open <slug>`; the catalog's documents and their icons fetched into
+  MEMFS before the shell indexes them (each a URL the page's document set already stages, or a
+  `doc_fetch` per entry when it is picked, since `(app-info)` reads only local files); the
+  `show_in_url` update moved to the shell's front application; and the gallery page's demo picker
+  pointed at the shell's Apps menu. Each mounted scene draws in a scene window (SH3), so a page
+  that opens one document should give it the main view (SH6).
+
 ### 4.10 The Processes view
 
 - **Rows say whose process it is.** `(ps)` and `(inspect)` rows get `scope`: the process's chroot

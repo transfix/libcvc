@@ -119,6 +119,10 @@ public:
   // and the others raised beside it.
   bool button_with(const char *label, const cvc::ariadne::ButtonLook &look) override;
   bool menu_item_action(const char *label) override;
+  // ARIADNE_SHELL.md 4.9 an action item with its icon (a published image) or its letter tile, a
+  // line tall, in the menu's icon column before the label; menu_icon_px is that line in device px.
+  bool menu_item_with(const char *label, const cvc::ariadne::MenuItemLook &look) override;
+  int menu_icon_px() const override;
   bool item_clicked() override; // §4.6 widget on_click: ImGui::IsItemClicked() on the last item
   bool item_hovered() override; // §4.6 widget on_hover: ImGui::IsItemHovered() on the last item
   bool item_visible() override; // §5.13 autoplay: ImGui::IsItemVisible() on the last item
@@ -272,6 +276,12 @@ public:
   // own current context, so without this the backend sees none and crashes. With ImGuiOverlay, or
   // a shared imgui, it is not needed and harmless. Pass nullptr before destroying `ctx`.
   static void setImGuiContext(ImGuiContext *ctx);
+
+  // After each menu title (begin_menu) and action item of a menu bar's menus: its label and screen
+  // rect (x0, y0, x1, y1), for a test or a tool driving the menus of a backend it does not own (an
+  // AriRuntime's). Empty: none.
+  using MenuItemProbe = std::function<void(const std::string &label, const float rect[4])>;
+  void set_menu_item_probe(MenuItemProbe probe) { m_menuItemProbe = std::move(probe); }
 
 protected:
   // settings() calls this after each key's row, with the screen rects (x0, y0, x1, y1) of its
@@ -464,6 +474,8 @@ private:
   std::vector<bool> m_contextAreas;
   float m_contextRect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   std::function<bool(bool)> m_setFullscreen; // set_fullscreen_handler
+  MenuItemProbe m_menuItemProbe;             // set_menu_item_probe
+  void probe_menu_item(const char *label);   // the last item, to m_menuItemProbe
   std::function<bool()> m_isFullscreen;
   bool m_inFullscreenView = false; // between begin_ and end_fullscreen_view: an ImGui window open
 

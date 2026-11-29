@@ -3,8 +3,8 @@
 // the deferred action drain, cvc::state read/seed/commit, bind-path resolution, and
 // the §3.0.3b grid dispatch.
 
-#include "local_http_server.h" // localhost origins for the net host tests
-#include "local_ws_server.h"   // a localhost WebSocket server for the ws-* verb tests
+#include "local_http_server.h"  // localhost origins for the net host tests
+#include "local_ws_server.h"    // a localhost WebSocket server for the ws-* verb tests
 #include "stub_oidc_provider.h" // a stub OpenID Provider for the sign-in tests
 
 #include <algorithm>
@@ -32,16 +32,18 @@
 #include <cvc/ariadne/uri_http_cache.h>    // the app's HTTP cache: the http_cache window's Clear
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
-#include <cvc/core/async_task.h>   // launch_pool_task generalization test
-#include <cvc/core/exec_pool.h>    // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
-#include <cvc/core/notify.h>       // §5.24 the notification feed and the tray's bell
-#include <cvc/core/server_clock.h> // §5.22 the relay's time in the clock's tooltip
-#include <cvc/core/thread_pool.h> // item 2: full type for app.computePool().parallel_for
-#include <cvc/net/browser.h>      // OIDC: a fake browser, a browser page
-#include <cvc/net/credentials.h>  // the ws-send test's CredentialStore
-#include <cvc/net/http_client.h>  // §13.8: swap the transport for a fake in the http-get test
-#include <cvc/net/net_policy.h>   // the ws-* verb tests' policy
-#include <cvc/net/ws_client.h>    // have_ws_backend()
+#include <cvc/core/async_task.h>    // launch_pool_task generalization test
+#include <cvc/core/exec_pool.h>     // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
+#include <cvc/core/notify.h>        // §5.24 the notification feed and the tray's bell
+#include <cvc/core/server_clock.h>  // §5.22 the relay's time in the clock's tooltip
+#include <cvc/core/thread_pool.h>   // item 2: full type for app.computePool().parallel_for
+#include <cvc/image/image.h>        // SH10: the icons a menu item draws
+#include <cvc/image/image_encode.h> // ... written as PNG files
+#include <cvc/net/browser.h>        // OIDC: a fake browser, a browser page
+#include <cvc/net/credentials.h>    // the ws-send test's CredentialStore
+#include <cvc/net/http_client.h>    // §13.8: swap the transport for a fake in the http-get test
+#include <cvc/net/net_policy.h>     // the ws-* verb tests' policy
+#include <cvc/net/ws_client.h>      // have_ws_backend()
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>      // register_async_fn on app.exec_async_host()
 #include <cvc/state/state_exec/async_scheduler.h> // exec_scheduler().post_message end-to-end test
@@ -15206,6 +15208,263 @@ TEST(AriadneComponents, ShellOpensItsCatalogOnDemand) {
   ASSERT_TRUE(
       pump_until(rt, [&] { return peek(app, "ui.shell.shell.apps.counter.status") == "open"; }));
   EXPECT_EQ(sval(app, "ui.shell.includes.counter.count"), "1") << "resumed with its state";
+}
+
+// ---- docs/roadmap/ARIADNE_SHELL.md 4.9 (SH10): menu items' icons and the shell's Apps menu ------
+
+namespace {
+
+// The tray mock as a backend that draws icons in its menus (menu.icon), each a line `px` tall:
+// every menu_item_with is logged "menu_icon:<label>|<icon>|<letter>", and each published picture
+// is kept by its name.
+struct IconBackend : TrayBackend {
+  bool icons = true;
+  int px = 20;
+  std::map<std::string, cvc::image> images;
+  Capabilities capabilities() const override {
+    Capabilities c = TrayBackend::capabilities();
+    c.menu_icon = icons;
+    return c;
+  }
+  int menu_icon_px() const override { return icons ? px : 0; }
+  bool menu_item_with(const char *label, const MenuItemLook &look) override {
+    rec(std::string("menu_icon:") + label + "|" + look.icon + "|" + look.letter);
+    return !pick.empty() && std::string(label).rfind(pick, 0) == 0;
+  }
+  void set_image(const std::string &name, const cvc::image &img) override {
+    TrayBackend::set_image(name, img);
+    images[name] = img;
+  }
+  // "<icon>|<letter>" as `label` was last drawn with one ("" when it never was).
+  std::string look_of(const std::string &label) const {
+    const std::string p = "menu_icon:" + label + "|";
+    for (auto it = log.rbegin(); it != log.rend(); ++it)
+      if (it->rfind(p, 0) == 0)
+        return it->substr(p.size());
+    return std::string();
+  }
+  // The colour at the middle of the picture `label` was last drawn with: "r,g,b", or "".
+  std::string colour_of(const std::string &label) const {
+    const std::string look = look_of(label);
+    const auto it = images.find(look.substr(0, look.find('|')));
+    if (it == images.end() || it->second.empty() || it->second.channels() < 3)
+      return std::string();
+    const cvc::image &img = it->second;
+    const unsigned char *p = img.data() + (static_cast<std::size_t>(img.height() / 2) *
+                                               static_cast<std::size_t>(img.width()) +
+                                           static_cast<std::size_t>(img.width() / 2)) *
+                                              static_cast<std::size_t>(img.channels());
+    return std::to_string(p[0]) + "," + std::to_string(p[1]) + "," + std::to_string(p[2]);
+  }
+};
+
+// A square PNG of one colour, `px` wide, at `path`.
+void write_square_png(const fs::path &path, int px, unsigned char r, unsigned char g,
+                      unsigned char b) {
+  cvc::image img(px, px, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+  unsigned char *p = img.data();
+  for (int i = 0; i < px * px; ++i) {
+    p[4 * i] = r;
+    p[4 * i + 1] = g;
+    p[4 * i + 2] = b;
+    p[4 * i + 3] = 255;
+  }
+  fs::create_directories(path.parent_path());
+  std::ofstream(path, std::ios::binary) << cvc::encode_png(img);
+}
+
+std::string file_uri(const fs::path &p) {
+  return "file://" + p.lexically_normal().generic_string();
+}
+
+} // namespace
+
+// A menu item's icon on a backend that draws them: of a set, the smallest at least the menu's
+// line, else the largest; a set with none (written empty, or a key nothing wrote yet) its label's
+// first letter; a published picture by its name. A set written by a program at the bound key is
+// drawn once it is there. Without menu.icon, every item is its label alone.
+TEST(AriadneMenuIcons, TheIconThatFitsTheLineIsDrawnElseTheLetter) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_menu_icons";
+  fs::remove_all(dir);
+  write_square_png(dir / "icons" / "small-16.png", 16, 0, 200, 0);  // green
+  write_square_png(dir / "icons" / "medium-32.png", 32, 0, 0, 200); // blue
+  write_square_png(dir / "icons" / "large-64.png", 64, 200, 0, 0);  // red
+  const fs::path doc = write_doc(dir, "menu.ari", R"(meta: { name: Menu, min_libcvc: "0.0.0" }
+menubar:
+  - menu: Apps
+    items:
+      - menu_item: Counter
+        icon:
+          - { src: icons/small-16.png, size: 16 }
+          - { src: icons/medium-32.png, size: 32 }
+          - { src: icons/large-64.png, size: 64 }
+        on: (state-set "picked" "counter")
+      - menu_item: tray demo
+        icon: []
+        on: (state-set "picked" "tray")
+      - menu_item: Bound
+        icon:
+          bind: apps.bound.icons
+        on: (state-set "picked" "bound")
+      - menu_item: Published
+        icon: pub_pic
+        on: (state-set "picked" "pub")
+      - menu_item: Plain
+        on: (state-set "picked" "plain")
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.icons");
+  IconBackend be;
+  art.set_backend(be);
+  for (const std::string &w : art.load(doc.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  ASSERT_TRUE(pump_until(rt, [&] { return !be.colour_of("Counter").empty(); }))
+      << be.look_of("Counter") << "\n"
+      << be.dump();
+  EXPECT_EQ(be.colour_of("Counter"), "0,0,200") << "a 20 px line: the 32 px icon, scaled down";
+  EXPECT_EQ(be.look_of("tray demo"), "|T") << "no icon: its first letter";
+  EXPECT_EQ(be.look_of("Bound"), "|B") << "nothing at its key yet: its letter";
+  EXPECT_EQ(be.look_of("Published"), "pub_pic|") << "a published picture, by its name";
+  EXPECT_TRUE(be.saw("menu_action:Plain")) << "an item without icon: is drawn as it always was";
+  EXPECT_EQ(be.look_of("Plain"), "");
+
+  // A program writes the bound set (as the shell does from (app-info URI)): one 16 px icon, which
+  // is the largest there is, scaled up to the line.
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.icons.apps.bound.icons.0.src").value(file_uri(dir / "icons" / "small-16.png"));
+  tree("ui.icons.apps.bound.icons.0.size").value("16");
+  EXPECT_TRUE(pump_until(rt, [&] { return be.colour_of("Bound") == "0,200,0"; }))
+      << be.look_of("Bound");
+
+  // A display at a larger scale: a 64 px line takes the 64 px icon.
+  be.px = 64;
+  EXPECT_TRUE(pump_until(rt, [&] { return be.colour_of("Counter") == "200,0,0"; }))
+      << be.look_of("Counter");
+
+  // A backend that draws no pictures in a menu (a terminal): the names alone.
+  be.icons = false;
+  be.log.clear();
+  rt.render();
+  EXPECT_TRUE(be.saw("menu_action:Counter")) << be.dump();
+  EXPECT_TRUE(be.saw("menu_action:tray demo"));
+  EXPECT_FALSE(be.saw_prefix("menu_icon:"));
+
+  // An item with an icon runs as any other.
+  be.icons = true;
+  be.pick = "Counter";
+  rt.render();
+  rt.drain();
+  be.pick.clear();
+  EXPECT_TRUE(pump_until(rt, [&] { return sval(app, "ui.icons.picked") == "counter"; }));
+  fs::remove_all(dir);
+}
+
+// The shell's Apps menu (components/shell.ari, SH10): each catalog entry with its document's icon,
+// read from its meta: without running it ((app-info URI)), and a tile with its first letter for one
+// with none; an application opened from elsewhere (--open naming a document, not a slug) listed
+// under a separator while it runs and gone when it closes; and picking an open one brings it to the
+// front, its windows raised.
+TEST(AriadneComponents, TheShellsAppsMenuShowsIconsAndAppsFromElsewhere) {
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  const fs::path catalog = root / "examples" / "ariadne" / "documents" / "shell_apps.json";
+  if (!fs::exists(shell) || !fs::exists(catalog))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  const fs::path dir = fs::temp_directory_path() / "ariadne_shell_elsewhere";
+  fs::remove_all(dir);
+  const fs::path notes = write_doc(dir, "notes.ari",
+                                   "meta: { name: Notes, min_libcvc: \"0.0.0\" }\n"
+                                   "windows:\n  - window: Notes\n    id: notes\n    children:\n"
+                                   "      - text: a note\n");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  IconBackend be;
+  art.set_backend(be);
+  art.set_document_args({"--catalog", catalog.string(), "--open",
+                         "counter," + notes.lexically_normal().generic_string()},
+                        "ari run shell.ari", true);
+  for (const std::string &w : art.load(shell.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  ASSERT_TRUE(pump_until(rt,
+                         [&] {
+                           return peek(app, "ui.shell.shell.apps.counter.status") == "open" &&
+                                  peek(app, "ui.shell.shell.others") == "1";
+                         }))
+      << "counter " << peek(app, "ui.shell.shell.apps.counter.status") << ", others "
+      << peek(app, "ui.shell.shell.others") << "; " << [&] {
+           std::string all;
+           for (const std::string &w : rt.take_reactive_warnings())
+             all += w + "; ";
+           for (const cvc::notification_entry &e : cvc::notifications(app))
+             all += e.text + "; ";
+           return all;
+         }();
+  // The catalog's icons, from each document's meta: (Counter has three, the tray demo none).
+  const std::string counter_icon = peek(app, "ui.shell.shell.catalog.2.icons.0.src");
+  EXPECT_EQ(counter_icon.rfind("file://", 0), 0u) << counter_icon;
+  EXPECT_NE(counter_icon.find("/icons/counter-16.png"), std::string::npos) << counter_icon;
+  EXPECT_EQ(peek(app, "ui.shell.shell.catalog.2.icons.0.size"), "16");
+  EXPECT_EQ(peek(app, "ui.shell.shell.catalog.2.icons.2.size"), "64");
+  EXPECT_EQ(peek(app, "ui.shell.shell.catalog.2.icons.3.src"), "") << "the set ends there";
+  EXPECT_EQ(peek(app, "ui.shell.shell.catalog.0.icons.0.src"), "") << "the tray demo has none";
+  // The one from elsewhere, by its meta: name.
+  const std::string other = peek(app, "ui.shell.shell.others.0.id");
+  EXPECT_FALSE(other.empty());
+  EXPECT_EQ(peek(app, "ui.shell.shell.others.0.title"), "Notes");
+  EXPECT_EQ(peek(app, "ui.shell.shell.apps." + other + ".status"), "open");
+  EXPECT_NE(peek(app, "ui.shell.shell.apps." + other + ".principal"), "local")
+      << "not the catalog's: a file: principal";
+
+  // The menu: Counter's icon (the 32 px one fits a 20 px line), the tray demo's letter, then the
+  // separator and Notes, with its letter.
+  ASSERT_TRUE(pump_until(rt, [&] {
+    const std::string look = be.look_of("Counter");
+    return !look.empty() && look[0] != '|';
+  })) << be.look_of("Counter");
+  EXPECT_EQ(be.look_of("Tray demo"), "|T");
+  EXPECT_TRUE(pump_until(rt, [&] { return be.look_of("JSON feed").rfind("media:", 0) == 0; }))
+      << "JSON feed's icon: " << be.look_of("JSON feed");
+  be.log.clear();
+  rt.render();
+  const auto at = [&](const std::string &prefix) {
+    for (std::size_t i = 0; i < be.log.size(); ++i)
+      if (be.log[i].rfind(prefix, 0) == 0)
+        return static_cast<long>(i);
+    return -1L;
+  };
+  const long counter_at = at("menu_icon:Counter|"), notes_at = at("menu_icon:Notes|");
+  ASSERT_GE(counter_at, 0) << be.dump();
+  ASSERT_GT(notes_at, counter_at) << "listed after the catalog\n" << be.dump();
+  EXPECT_EQ(be.look_of("Notes"), "|N");
+  bool rule = false;
+  for (long i = counter_at; i < notes_at; ++i)
+    rule = rule || be.log[static_cast<std::size_t>(i)] == "separator";
+  EXPECT_TRUE(rule) << "under a separator\n" << be.dump();
+
+  // Picking Counter while it runs brings it to the front: its window is raised.
+  cvc::state::instance(app)("ui.shell.includes.counter.tree.count.raise").value("0");
+  be.pick = "Counter";
+  rt.render();
+  rt.drain();
+  be.pick.clear();
+  EXPECT_TRUE(pump_until(
+      rt, [&] { return peek(app, "ui.shell.includes.counter.tree.count.raise") == "1"; }))
+      << "raise " << peek(app, "ui.shell.includes.counter.tree.count.raise");
+  EXPECT_EQ(peek(app, "ui.shell.shell.apps.counter.status"), "open") << "still the one";
+
+  // Closing the one from elsewhere takes it off the menu; the catalog's entries stay.
+  std::string how = "running";
+  art.run_program("(app-close \"" + other + "\")", [&](const std::string &h) { how = h; });
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.shell.shell.others") == "0"; })) << how;
+  be.log.clear();
+  rt.render();
+  EXPECT_FALSE(be.saw_prefix("menu_icon:Notes")) << be.dump();
+  EXPECT_TRUE(be.saw_prefix("menu_icon:Counter|"));
+  EXPECT_TRUE(be.saw_prefix("menu_icon:Tray demo|"));
+  fs::remove_all(dir);
 }
 
 // ---- docs/roadmap/ARIADNE_SHELL.md SH11: a mount reaches the network as its principal

@@ -3,15 +3,25 @@
 #
 #   ari run cvc://components/shell.ari --catalog <prefix>/share/libcvc-examples/ariadne/documents/shell_apps.json
 #   ari run src/cvc/ariadne/components/shell.ari --catalog examples/ariadne/documents/shell_apps.json
-#   ... --open counter,json_feed     # and open these at start (catalog slugs)
+#   ... --open counter,json_feed     # and open these at start: catalog slugs, or documents
+#   arigl --shell [catalog]           # arigl runs it on the examples' catalog (ARIADNE.md §9)
 #
 # --catalog is a catalog in the format arigl's gallery reads ({"demos": [{slug, title, desc, doc}]},
 # each doc relative to the catalog; an entry with no doc, a program, is left out). Nothing in it
-# is loaded until it is picked: the Apps menu lists every entry by its title, and the Launcher
-# window lists them with Open and Close. Opening one writes shell.apps.<id> (app-open); the
-# mounts: slot below mounts it at includes.<id>, as its own application: its menu bar becomes one
-# menu of this one (with Restart, Quit and Close), its tray icons join this tray, and what it posts
-# goes to this bell. Close frees it; its state stays, so opening it again resumes it.
+# is loaded until it is picked: the Apps menu lists every entry by its icon and its title, and the
+# Launcher window lists them with Open and Close. Opening one writes shell.apps.<id> (app-open);
+# the mounts: slot below mounts it at includes.<id>, as its own application: its menu bar becomes
+# one menu of this one (with Restart, Quit and Close), its tray icons join this tray, and what it
+# posts goes to this bell. Close frees it; its state stays, so opening it again resumes it. Picking
+# one that is open brings it to the front: the keys go to it and its windows are raised.
+#
+# Applications opened from elsewhere (an --open that names a document, not a slug; later a link
+# or another application's request) are listed in the Apps menu under a separator while they run,
+# and closing one takes it off (ARIADNE_SHELL.md 4.9).
+#
+# Each entry's icon is its document's meta.icons, read without running any of it ((app-info URI)):
+# the menu draws the size that fits its line, a tile with the name's first letter for a document
+# with none, and on a backend that draws no pictures in a menu (the terminals) the name alone.
 #
 # Every application has a budget of steps, time and memory a frame (ARIADNE.md §6.8): the
 # catalog's run as the `local` principal, any other document as `file:` or `remote:`, with a
@@ -86,9 +96,12 @@ functions: |
             (begin
               (set row (str-concat "shell.catalog." (str k) "."))
               (set title (state-get (str-concat at "title")))
+              ; its icons, and its name for an entry with no title, from its meta: (4.9)
+              (set info (shell-icons row (shell-uri dir doc)))
+              (set name (if (get-attr info "ok") (shell-text (get-attr info "name")) ""))
               (state-set (str-concat row "slug") (shell-text (state-get (str-concat at "slug"))))
               (state-set (str-concat row "title")
-                         (if (or (is-null title) (= title "")) doc title))
+                         (if (or (is-null title) (= title "")) (if (= name "") doc name) title))
               (state-set (str-concat row "desc") (shell-text (state-get (str-concat at "desc"))))
               (state-set (str-concat row "uri") (shell-uri dir doc))
               (state-set (str-concat row "state") "")
@@ -104,18 +117,35 @@ functions: |
         (state-set "shell.catalog" (str k))
         (shell-open-args)
         #t)))
-  ; --open SLUG,SLUG: the catalog entries to open at start, once, when the catalog is in.
+  ; The icons of the document at URI, read from its meta: without running any of it (app-info), at
+  ; ROW.icons.<k>.{src size}, the set a menu item's icon: { bind } draws, ended by an empty src.
+  ; Returns what app-info gave.
+  (defun shell-icons (row uri)
+    (set info (app-info uri))
+    (set icons (if (get-attr info "ok") (get-attr info "icons") (list)))
+    (set n (length icons))
+    (for k (range 0 n)
+      (set at (str-concat row "icons." (str k) "."))
+      (state-set (str-concat at "src") (shell-text (get-attr (nth icons k) "src")))
+      (state-set (str-concat at "size") (shell-text (get-attr (nth icons k) "size"))))
+    (state-set (str-concat row "icons." (str n) ".src") "")
+    info)
+  ; --open SLUG,SLUG: what to open at start, once, when the catalog is in: a catalog entry by its
+  ; slug, and anything else as a document from elsewhere (a file or a link).
   (defun shell-open-args ()
     (set want (state-get "args.open"))
     (if (or (is-null want) (= want "") (= (shell-text (state-get "shell.opened_args")) "1"))
       #f
       (begin
         (state-set "shell.opened_args" "1")
-        (for slug (string.split want ",")
+        (for item (string.split want ",")
+          (set slug (string.trim item))
+          (set found #f)
           (for i (range 0 (int (shell-num "shell.catalog" 0)))
-            (if (= (state-get (str-concat "shell.catalog." (str i) ".slug")) (string.trim slug))
-              (shell-open i)
-              #f))))))
+            (if (= (state-get (str-concat "shell.catalog." (str i) ".slug")) slug)
+              (begin (shell-open i) (set found #t))
+              #f))
+          (if (or found (= slug "")) #f (app-open slug))))))
   ; The id of the open application whose uri is URI, or "".
   ; state-children names every node under shell.apps by its full path: made relative to this
   ; document's root, shell.apps.<id>.uri is an entry's.
@@ -138,6 +168,8 @@ functions: |
   (defun shell-open (i)
     (set row (str-concat "shell.catalog." (str i) "."))
     (set uri (state-get (str-concat row "uri")))
+    (set running (shell-find uri))
+    (if (= running "") #f (shell-front running))
     (set policy (shell-text (state-get (str-concat row "net_policy"))))
     (set store (shell-text (state-get (str-concat row "credential_store"))))
     (set keys (shell-text (state-get (str-concat row "e2ee_store"))))
@@ -156,6 +188,49 @@ functions: |
   (defun shell-close (i)
     (set id (shell-find (state-get (str-concat "shell.catalog." (str i) ".uri"))))
     (if (= id "") #f (app-close id)))
+  ; Bring the open application ID to the front (4.9): the keys go to it, and its open windows are
+  ; raised (app-focus).
+  (defun shell-front (id)
+    (app-focus id)
+    id)
+  ; Whether URI is one of the catalog's documents.
+  (defun shell-in-catalog (uri)
+    (set found #f)
+    (for i (range 0 (int (shell-num "shell.catalog" 0)))
+      (if (= (state-get (str-concat "shell.catalog." (str i) ".uri")) uri) (set found #t) #f))
+    found)
+  ; The open applications that are not the catalog's (opened from elsewhere), in shell.others.<k>
+  ; .{id uri title icons}, shell.others their count: the Apps menu lists them under a separator
+  ; while they run. Each one's meta: is read once, when it first appears in a row.
+  (defun shell-others ()
+    (set root (state-root-path))
+    (set skip (if (= root "") 0 (+ (string.length root) 1)))
+    (set k 0)
+    (for c (state-children "shell.apps")
+      (if (string.ends-with c ".uri")
+        (begin
+          (set rel (string.substring c skip (- (string.length c) skip)))
+          (set parts (string.split rel "."))
+          (set uri (shell-text (state-get rel)))
+          (if (and (= (length parts) 4) (not (= uri ""))
+                   (not (= (shell-text (state-get (str-concat "shell.apps." (nth parts 2) ".catalog"))) "1"))
+                   (not (shell-in-catalog uri)))
+            (begin
+              (shell-other (str-concat "shell.others." (str k) ".") (nth parts 2) uri)
+              (set k (+ k 1)))
+            #f))
+        #f))
+    (state-set "shell.others" (str k)))
+  (defun shell-other (row id uri)
+    (if (and (= (shell-text (state-get (str-concat row "id"))) id)
+             (= (shell-text (state-get (str-concat row "uri"))) uri))
+      #f
+      (begin
+        (state-set (str-concat row "id") id)
+        (state-set (str-concat row "uri") uri)
+        (set info (shell-icons row uri))
+        (set name (if (get-attr info "ok") (shell-text (get-attr info "name")) ""))
+        (state-set (str-concat row "title") (if (= name "") id name)))))
   ; Each catalog entry's state, twice a second: open, refused (and why), or "".
   (defun shell-status ()
     (if (< (- (time-now) (shell-num "shell.status_at" 0)) 0.5)
@@ -169,6 +244,7 @@ functions: |
                      (if (= st "refused")
                        (str-concat "refused: " (shell-text (state-get (str-concat "shell.apps." id ".error"))))
                        (if (= st "closed") "" st))))
+        (shell-others)
         #t)))
 
 init: |
@@ -187,10 +263,21 @@ menubar:
       - menu_item: Processes...
         on: (begin (state-set "tree.processes.open" 1) (state-set "tree.processes.raise" "1"))
       - separator
-      # One item per catalog entry, by its title: picking it opens it (or finds it running).
+      # One item per catalog entry, by its icon and its title: picking it opens it (or brings it to
+      # the front when it is open). A backend that draws no pictures in a menu shows the title.
       - menu_item: '(state-get "shell.catalog.{i}.title")'
+        icon:
+          bind: shell.catalog.{i}.icons
         repeat: (if (is-null (state-get "shell.catalog")) 0 (int (state-get "shell.catalog")))
         on: (shell-open {i})
+      # The applications opened from elsewhere, while they run (ARIADNE_SHELL.md 4.9).
+      - separator: ""
+        visible_when: (> (if (is-null (state-get "shell.others")) 0 (int (state-get "shell.others"))) 0)
+      - menu_item: '(state-get "shell.others.{i}.title")'
+        icon:
+          bind: shell.others.{i}.icons
+        repeat: (if (is-null (state-get "shell.others")) 0 (int (state-get "shell.others")))
+        on: (shell-front (state-get "shell.others.{i}.id"))
 
 windows:
   - window: Launcher

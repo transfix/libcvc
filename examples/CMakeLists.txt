@@ -332,7 +332,7 @@ install(TARGETS ${_cvcgl_example_bins}
 install(DIRECTORY ariadne/documents ariadne/terminal
         DESTINATION share/libcvc-examples/ariadne COMPONENT libcvc-examples)
 # The documents' data (the FEM gallery's head and CT), beside them as in the sources, and arigl's
-# catalog of the demos: CVC_ARIGL_GALLERY=<prefix>/share/libcvc-examples/gallery.json arigl run ...
+# catalog of the demos, which `arigl --shell` opens by default (the Ariadne shell's Apps menu)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data")
   install(DIRECTORY data DESTINATION share/libcvc-examples COMPONENT libcvc-examples)
 endif()

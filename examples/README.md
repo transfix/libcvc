@@ -16,13 +16,17 @@ Every demo opens every other from its **Demos** menu, first in its menu bar
 ([`common/demos_menu.h`](common/demos_menu.h)), over the gallery's list in
 [`web/demos.json`](web/demos.json). The `.ari` demos are documents that `arigl` runs: in the
 browser, `arigl` is the gallery's one Ariadne app (`arigl/?doc=<name>`), and its Demos menu
-switches documents in place (ARIADNE.md §9). Natively, run one with its catalog so it has the
-menu too:
+switches documents in place (ARIADNE.md §9). Natively, `arigl` runs them in the Ariadne shell,
+whose Apps menu opens each one from the catalog, several at once (ARIADNE.md §9):
 
 ```sh
+arigl --shell                          # installed: the examples' catalog beside arigl
+arigl --component-path src/cvc/ariadne --shell build/src/cvcGL/examples/gallery.json
 CVC_ARIGL_GALLERY=build/src/cvcGL/examples/gallery.json \
   arigl run --component-path src/cvc/ariadne examples/ariadne/documents/fem_gallery.ari
 ```
+
+The last opens the shell on that catalog with `fem_gallery` already open.
 
 | directory | what is in it |
 |---|---|

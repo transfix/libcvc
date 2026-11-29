@@ -1345,6 +1345,12 @@ if(NOT EMSCRIPTEN)
   add_executable(cvcgl_ariadne_mount_scenes test/cvcgl_ariadne_mount_scenes.cpp)
   target_link_libraries(cvcgl_ariadne_mount_scenes PRIVATE cvcGL)
   add_test(NAME cvcgl_ariadne_mount_scenes COMMAND cvcgl_ariadne_mount_scenes)
+  # The shell in place of arigl's gallery (docs/roadmap/ARIADNE_SHELL.md SH10): components/shell.ari
+  # on three example documents, each opened from the Apps menu through ImGui's input, one closed
+  # from its own menu and opened again.
+  add_executable(cvcgl_ariadne_shell_apps test/cvcgl_ariadne_shell_apps.cpp)
+  target_link_libraries(cvcgl_ariadne_shell_apps PRIVATE cvcGL)
+  add_test(NAME cvcgl_ariadne_shell_apps COMMAND cvcgl_ariadne_shell_apps)
   # Not a test: what a frame of a document costs offscreen, CPU and GPU, run by hand
   # (cvcgl_ari_frame_bench doc.ari ...).
   add_executable(cvcgl_ari_frame_bench test/cvcgl_ari_frame_bench.cpp)
@@ -1915,6 +1921,7 @@ endif()
 include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden cvcgl_ariadne_views
                         cvcgl_ariadne_view_stacking cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench
+                        cvcgl_ariadne_shell_apps
                         cvcgl_ariadne_scenes cvcgl_ariadne_repeat cvcgl_ariadne_animation
                         cvcgl_ariadne_clip
                         cvcgl_ariadne_prototypes cvcgl_ari_record

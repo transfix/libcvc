@@ -10,6 +10,7 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/ftxui_backend.h>
+#include <cvc/ariadne/loader.h>        // ARIADNE_SHELL.md 4.9 a menu with icons, loaded
 #include <cvc/ariadne/term_graphics.h> // §5.28 osc52_copy, the context menu's Copy
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/core/app.h>
@@ -772,6 +773,44 @@ TEST(AriadneFtxui, MenuByMouse) {
   t.rt.drain();
   EXPECT_EQ(quit, 1);
   EXPECT_FALSE(t.shows("Quit")) << t.screen;
+}
+
+// ARIADNE_SHELL.md 4.9 a terminal draws no pictures in a menu: a menu of applications with their
+// icons (a set, a picture, none at all: a letter on a backend that draws them) shows each name
+// alone, cell for cell what the same menu with no icon: shows, and an item still runs.
+TEST(AriadneFtxui, AMenusIconsAreLeftOutAndItsNamesShowAlone) {
+  REQUIRE_FTXUI();
+  const auto doc = [](bool icons) {
+    const std::string set = icons ? "        icon: [{ src: icons/c-16.png, size: 16 }, { src: "
+                                    "icons/c-32.png, size: 32 }]\n"
+                                  : "";
+    const std::string none = icons ? "        icon: []\n" : "";
+    const std::string bound = icons ? "        icon:\n          bind: apps.notes.icons\n" : "";
+    const std::string pic = icons ? "        icon: https://example.invalid/feed.png\n" : "";
+    return "meta: { name: Apps, min_libcvc: \"0.0.0\" }\nmenubar:\n  - menu: Apps\n    items:\n"
+           "      - menu_item: Counter\n" +
+           set + "        on: (state-set \"picked\" \"counter\")\n      - menu_item: Tray demo\n" +
+           none + "        on: (state-set \"picked\" \"tray\")\n      - menu_item: Notes\n" +
+           bound + "        on: (state-set \"picked\" \"notes\")\n      - menu_item: JSON feed\n" +
+           pic + "        on: (state-set \"picked\" \"feed\")\n";
+  };
+  cvc::app loader_app;
+  const LoadResult with = load_string(loader_app, doc(true));
+  const LoadResult without = load_string(loader_app, doc(false));
+  ASSERT_TRUE(with.ok) << with.error;
+  ASSERT_TRUE(without.ok) << without.error;
+  Term t(with.root);
+  Term plain(without.root);
+  EXPECT_FALSE(t.be.capabilities().menu_icon) << "FTXUI draws no pictures in a menu";
+  ASSERT_TRUE(t.click("Apps"));
+  ASSERT_TRUE(plain.click("Apps"));
+  for (const char *name : {"Counter", "Tray demo", "Notes", "JSON feed"})
+    EXPECT_TRUE(t.shows(name)) << name << "\n" << t.screen;
+  EXPECT_FALSE(t.shows("T Tray demo")) << "no letter tile\n" << t.screen;
+  EXPECT_EQ(t.screen, plain.screen) << "the names alone, where they would be with no icon:";
+  ASSERT_TRUE(t.click("Notes"));
+  t.rt.drain();
+  EXPECT_EQ(val(t.app, "picked"), "notes");
 }
 
 // §5.22 the tray sits at the bar's right end: its last icon ends in the last column.

@@ -205,10 +205,33 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   add_test(NAME arigl_url_document COMMAND arigl check https://example.invalid/app/main.ari)
   set_tests_properties(arigl_url_document PROPERTIES
                        PASS_REGULAR_EXPRESSION "arigl runs a document from a path")
+  # The Ariadne shell in place of the gallery (docs/roadmap/ARIADNE_SHELL.md SH10): --shell runs
+  # components/shell.ari on a catalog, the arguments after it the shell's own; CVC_ARIGL_GALLERY
+  # opens the shell on its catalog with the document as one of its applications; --shell with no
+  # catalog, and none installed beside arigl, says so. (cvcgl_ariadne_shell_apps drives the Apps
+  # menu in a window.)
+  set(_arigl_shell_catalog "${_arigl_examples}/shell_apps.json")
+  set(_arigl_components "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
+  add_test(NAME arigl_shell
+           COMMAND arigl snapshot --terminal --width 120 --height 12 --frames 600
+                   --component-path "${_arigl_components}" --shell "${_arigl_shell_catalog}"
+                   --open counter,json_feed)
+  set_tests_properties(arigl_shell PROPERTIES PASS_REGULAR_EXPRESSION "Apps.*Counter.*JSON feed")
+  add_test(NAME arigl_gallery_opens_the_shell
+           COMMAND arigl snapshot --terminal --width 120 --height 12 --frames 600
+                   --component-path "${_arigl_components}" "${_arigl_examples}/apps/counter.ari")
+  set_tests_properties(arigl_gallery_opens_the_shell PROPERTIES
+                       ENVIRONMENT "CVC_ARIGL_GALLERY=${_arigl_shell_catalog}"
+                       PASS_REGULAR_EXPRESSION "Apps.*Counter")
+  add_test(NAME arigl_shell_needs_a_catalog
+           COMMAND arigl snapshot --terminal --component-path "${_arigl_components}" --shell)
+  set_tests_properties(arigl_shell_needs_a_catalog PROPERTIES ENVIRONMENT "CVC_ARIGL_GALLERY="
+                       PASS_REGULAR_EXPRESSION "--shell: no catalog given")
   set_tests_properties(
     arigl_terminal_snapshot arigl_document_args arigl_rejects_bad_document_args
     arigl_terminal_stream_view arigl_window_snapshot arigl_check arigl_docset arigl_url_document
-    arigl_record_needs_seconds arigl_record_not_in_terminal
+    arigl_record_needs_seconds arigl_record_not_in_terminal arigl_shell
+    arigl_gallery_opens_the_shell arigl_shell_needs_a_catalog
     PROPERTIES RESOURCE_LOCK cvcgl_gl_context
                SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 

@@ -21,6 +21,21 @@
             "author": {"$ref": "#/$defs/scalar"},
             "description": {"$ref": "#/$defs/scalar"},
             "version": {"$ref": "#/$defs/scalar"},
+            "icons": {
+              "type": "array",
+              "description": "Its icon at several sizes, as a web page names its favicons (ARIADNE_SHELL.md 4.9): src relative to the document, size in px.",
+              "items": {
+                "anyOf": [
+                  {"type": "string"},
+                  {
+                    "type": "object",
+                    "properties": {"src": {"type": "string"}, "size": {"type": "number", "minimum": 0}},
+                    "required": ["src"],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
             "min_libcvc": {
               "type": ["string", "number"],
               "pattern": "^\\s*[vV]?[0-9]+(\\.[0-9]+){0,2}([-+].*)?$",
@@ -658,6 +673,33 @@
       "properties": {
         "menu_item": {"$ref": "#/$defs/label", "description": "The widget's label."},
         "bind": {"$ref": "#/$defs/string", "description": "A toggle item: the boolean key it flips."},
+        "icon": {
+          "description": "An action item's icon (ARIADNE_SHELL.md 4.9): a picture (a URI, a published image, or an expression), a list of {src, size} as meta.icons writes them, or { bind: KEY }, a set on the state tree.",
+          "anyOf": [
+            {"$ref": "#/$defs/string"},
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {"type": "string"},
+                  {
+                    "type": "object",
+                    "properties": {"src": {"type": "string"}, "size": {"type": "number", "minimum": 0}},
+                    "required": ["src"],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            {
+              "type": "object",
+              "properties": {"bind": {"$ref": "#/$defs/string"}},
+              "required": ["bind"],
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
         "def": {"$ref": "#/$defs/flag"},
         "on": {
           "$ref": "#/$defs/program",

@@ -451,6 +451,7 @@ struct Capabilities {
   bool button_icon = false;     // button_with draws ButtonLook::icon on the button: button.icon
   bool button_selected = false; // button_with draws a chosen button pressed in: button.selected
   bool context_menu = false;    // begin_context_menu opens right-click menus: ui.context_menu
+  bool menu_icon = false;       // menu_item_with draws MenuItemLook's icon or letter: menu.icon
 };
 
 // §5.30 what a right-click menu (`context_menu:`) is over: an item (a group, a viewport), a
@@ -475,6 +476,15 @@ struct ButtonLook {
   std::string icon;
   float icon_h = 0.0f;
   bool selected = false;
+};
+
+// ARIADNE_SHELL.md 4.9 how menu_item_with draws an action item: `icon`, a published image's name
+// (set_image) drawn before the label, a line of text tall, in the menu's icon column; else
+// `letter` (an application with no icon: its name's first letter, one UTF-8 character) on a tile
+// of the same size; neither: the item as menu_item_action draws it.
+struct MenuItemLook {
+  std::string icon;
+  std::string letter;
 };
 
 // The fullscreen view's area (Backend::begin_fullscreen_view): `shown` false where the backend has
@@ -849,6 +859,15 @@ public:
     return button(label);
   }
   virtual bool menu_item_action(const char *label) = 0; // returns clicked
+  // ARIADNE_SHELL.md 4.9 an action item with an icon (MenuItemLook); returns clicked. Default: the
+  // label alone, for a backend that draws no pictures in a menu (Capabilities::menu_icon false).
+  virtual bool menu_item_with(const char *label, const MenuItemLook &look) {
+    (void)look;
+    return menu_item_action(label);
+  }
+  // How tall, in device pixels, menu_item_with draws an icon: a menu line at the display's scale,
+  // the size the runtime picks an application's icon for (choose_icon). 0: it draws none.
+  virtual int menu_icon_px() const { return 0; }
 
   // §4.6 widget-level on_click: did the LAST item drawn get clicked this frame? The walk queries
   // this after emitting any widget carrying an on_click (Runtime::emit_node), the same way it uses

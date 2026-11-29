@@ -14,6 +14,7 @@
 // Widget tree from a .ari document; the state-tree layout, expressions, and the
 // full widget vocabulary follow the roadmap (docs/roadmap/CVCGL-UI-DSL-ROADMAP.md).
 
+#include <cvc/ariadne/app_icons.h>   // MenuIcons: a menu item's icon set (ARIADNE_SHELL.md 4.9)
 #include <cvc/ariadne/color_value.h> // ItemColor: a widget's colour (§5.26)
 #include <cvc/ariadne/value.h>       // Widget::props for a Kind::Custom widget
 #include <memory>
@@ -688,6 +689,11 @@ struct WidgetNode {
   // Kind::Table: its columns and its row count (TableSpec, above), out of line as `mounts` is. Null
   // for every other kind.
   std::shared_ptr<const TableSpec> table;
+
+  // ARIADNE_SHELL.md 4.9 Kind::MenuItemAction's `icon:` as an icon set (MenuIcons, above), out of
+  // line as `mounts` is. A picture `icon:` (a URI, a published name, an expression) is in
+  // button_icon, as a button's. Null for every other widget.
+  std::shared_ptr<const MenuIcons> menu_icons;
 
   // §6.6 functions: set on the document's root and on every mount wrapper, null elsewhere. The
   // programs started inside this subtree (on: actions, the mount's init:) run with these

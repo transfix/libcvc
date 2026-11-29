@@ -1302,6 +1302,33 @@ CVC_ARI_NOINLINE void parse_menu_item(Ctx &ctx, const YAML::Node &n, const std::
   if (on.empty())
     ctx.warn("ari: menu_item '" + label + "' has neither bind: nor on: — it does nothing");
   w = menu_action(label, on);
+  // ARIADNE_SHELL.md 4.9 its icon: a picture as a button's (a URI, a published name, an
+  // expression), a list of {src, size} as meta.icons writes them, or { bind: KEY }, a set a
+  // program wrote on the state tree. The backend draws the size that fits its line, or, where it
+  // draws no pictures, the label alone.
+  if (const YAML::Node icon = n["icon"]; icon) {
+    if (icon.IsScalar()) {
+      w.button_icon = icon.Scalar();
+    } else if (icon.IsSequence() || (icon.IsMap() && icon["bind"])) {
+      auto set = std::make_shared<MenuIcons>();
+      if (icon.IsMap()) {
+        set->bind = str(icon, "bind");
+      } else {
+        for (const YAML::Node &i : icon) {
+          AppIcon a;
+          a.src = i.IsScalar() ? i.Scalar() : i.IsMap() ? str(i, "src") : std::string();
+          a.size = i.IsMap() ? static_cast<int>(num(i, "size", 0.0)) : 0;
+          a.src = icon_uri(a.src, ctx.base_dir);
+          if (!a.src.empty())
+            set->list.push_back(std::move(a));
+        }
+      }
+      w.menu_icons = std::move(set);
+    } else {
+      ctx.warn("ari: menu_item '" + label +
+               "': icon: is a picture, a list of {src, size}, or { bind: KEY }");
+    }
+  }
 }
 
 // A text: a caption, a bound value, or rich text (runs:).
@@ -5366,6 +5393,19 @@ Meta parse_meta(const YAML::Node &m) {
   meta.description = str(m, "description");
   meta.version = str(m, "version");
   meta.min_libcvc = str(m, "min_libcvc");
+  // ARIADNE_SHELL.md 4.9 its icons, at several sizes: {src, size} each (a bare string: a src).
+  if (const YAML::Node icons = m["icons"]; icons && icons.IsSequence())
+    for (const YAML::Node &i : icons) {
+      AppIcon icon;
+      if (i.IsScalar()) {
+        icon.src = i.Scalar();
+      } else if (i.IsMap()) {
+        icon.src = str(i, "src");
+        icon.size = static_cast<int>(num(i, "size", 0.0));
+      }
+      if (!icon.src.empty())
+        meta.icons.push_back(std::move(icon));
+    }
   return meta;
 }
 
@@ -6301,6 +6341,40 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
   return r;
 }
 
+AppInfo read_app_info(cvc::app &app, const std::string &uri, const std::string &base) {
+  AppInfo info;
+  const UriResult res = resolve(app, uri, base);
+  if (!res.ok) {
+    info.error = "ari: app-info '" + uri + "': " + res.error;
+    return info;
+  }
+  info.canonical = res.canonical;
+  try {
+    bool more = false;
+    const YAML::Node doc = first_document([&] { return YAML::LoadAll(res.content); },
+                                          [&] { return YAML::Load(res.content); }, more);
+    info.meta = doc.IsMap() ? parse_meta(doc["meta"]) : Meta{};
+  } catch (const std::exception &e) {
+    info.error = "ari: app-info '" + uri + "' parse error: " + e.what();
+    return info;
+  }
+  // Its icons' files are the document's: relative to its own directory (a URL's is the URL's).
+  std::string dir;
+  const Uri u = parse_uri(res.canonical);
+  if (u.scheme == "file")
+    dir = std::filesystem::path(u.path).parent_path().string();
+  for (AppIcon &i : info.meta.icons) {
+    if (u.scheme == "file" || i.src.find("://") != std::string::npos) {
+      i.src = icon_uri(i.src, dir);
+    } else { // a document from another scheme: its icon beside it, the same way
+      const std::size_t slash = res.canonical.rfind('/');
+      i.src = slash == std::string::npos ? i.src : res.canonical.substr(0, slash + 1) + i.src;
+    }
+  }
+  info.ok = true;
+  return info;
+}
+
 LoadResult load_file(cvc::app &app, const std::string &path) {
   try {
     // §12: a relative `import:` in this file resolves against the file's directory, and the
@@ -6426,6 +6500,11 @@ LoadResult unavailable() {
 
 LoadResult load_string(cvc::app &, const std::string &) { return unavailable(); }
 LoadResult load_file(cvc::app &, const std::string &) { return unavailable(); }
+AppInfo read_app_info(cvc::app &, const std::string &, const std::string &) {
+  AppInfo info;
+  info.error = unavailable().error;
+  return info;
+}
 MountResult load_mount(cvc::app &, const MountRequest &) {
   MountResult r;
   r.error = unavailable().error;
