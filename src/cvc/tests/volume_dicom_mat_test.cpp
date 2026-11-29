@@ -47,7 +47,7 @@ TEST(ArchiveZlib, RoundTripsAndChecksItsAdler32) {
   for (int i = 3; i >= 0; --i)
     z += static_cast<char>((a >> (8 * i)) & 0xFF);
   EXPECT_EQ(cvc::archive::zlib_decompress(z), data);
-  EXPECT_EQ(cvc::archive::inflate(z.substr(2)), data);
+  EXPECT_EQ(cvc::archive::inflate(z.substr(2), data.size()), data); // Adler-32 ignored
 
   std::string bad = z;
   bad.back() = static_cast<char>(bad.back() ^ 1);

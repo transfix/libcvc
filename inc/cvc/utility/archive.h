@@ -70,9 +70,10 @@ std::vector<file> unpack(std::string_view bytes, const limits &lim = {},
 // past `max_bytes` or on corrupt data.
 std::string decompress(std::string_view bytes, std::uint64_t max_bytes = limits{}.max_bytes);
 
-// One raw deflate stream (RFC 1951, as a zip entry holds it) decompressed; bytes after its final
-// block are ignored. Throws std::runtime_error past `max_bytes` or on corrupt data.
-std::string inflate(std::string_view bytes, std::uint64_t max_bytes = limits{}.max_bytes);
+// One raw deflate stream (RFC 1951, as a zip entry holds it) inflated to exactly `size` bytes: a
+// strict reader's, which knows the size before it inflates. Throws std::runtime_error when the
+// stream is corrupt, ends short of `size`, or would make more; nothing past `size` is produced.
+std::string inflate(std::string_view raw, std::uint64_t size);
 
 // One zlib stream (RFC 1950: a two-byte header, raw deflate, then the Adler-32 of the data, as a
 // MATLAB MAT-file's compressed elements hold it) decompressed. `bytes` is exactly the stream: the

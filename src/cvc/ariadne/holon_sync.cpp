@@ -23,16 +23,18 @@
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path, room_roster
 #include <cvc/ariadne/conference/room_rules.h>      // the world rules sections
 #include <cvc/ariadne/conference/room_scene.h>      // read_scene_objects, scene_stamp
+#include <cvc/ariadne/data.h>                       // kDataRoot: a generated world's dataset
 #include <cvc/ariadne/holon.h>                      // cvc::ariadne::holon (server_pump)
 #include <cvc/ariadne/holon_sync.h>
-#include <cvc/ariadne/loader.h>         // load_file: the world document
-#include <cvc/ariadne/scene_water.h>    // the relay's seas (OW5q)
-#include <cvc/ariadne/scene_weather.h>  // the relay's storms (OW5q)
-#include <cvc/ariadne/scene_world.h>    // world_replica's world
-#include <cvc/ariadne/shown_clock.h>    // the relay's time, shown (OW5q)
-#include <cvc/ariadne/uri.h>            // resolve
-#include <cvc/ariadne/world_pack.h>     // world_replica's packs
-#include <cvc/ariadne/world_vehicles.h> // vehicle_ground_height
+#include <cvc/ariadne/loader.h>                // load_file: the world document
+#include <cvc/ariadne/scene_generated_world.h> // generated_world_data_name
+#include <cvc/ariadne/scene_water.h>           // the relay's seas (OW5q)
+#include <cvc/ariadne/scene_weather.h>         // the relay's storms (OW5q)
+#include <cvc/ariadne/scene_world.h>           // world_replica's world
+#include <cvc/ariadne/shown_clock.h>           // the relay's time, shown (OW5q)
+#include <cvc/ariadne/uri.h>                   // resolve
+#include <cvc/ariadne/world_pack.h>            // world_replica's packs
+#include <cvc/ariadne/world_vehicles.h>        // vehicle_ground_height
 #include <cvc/core/app.h>
 #include <cvc/core/sim_tick.h> // the room's rate (on_room_clock)
 #include <cvc/physics/types.h> // vec3, quat
@@ -49,6 +51,10 @@ namespace cvc {
 namespace ariadne {
 
 namespace {
+
+// The bind prefix a world_replica builds its world under: its keys (the world switch, a dataset's)
+// apart from the client's document.
+constexpr const char *kReplicaPrefix = "world_replica";
 
 // Round-trip-safe double text (17 significant digits exactly recovers a binary64),
 // portable across every CI toolchain (no std::to_chars floating-point dependency).
@@ -938,6 +944,7 @@ void world_replica::pump(cvc::app &app, const std::string &room, const cvc::worl
       ++_ground_rev; // none now
     _world.reset();
     _nodes.clear();
+    _drawn.clear();
     _taken.clear();
     _statics.clear();
     _water.clear();
@@ -976,7 +983,8 @@ void world_replica::pump(cvc::app &app, const std::string &room, const cvc::worl
           std::vector<std::string> warnings;
           // Its keys (the world switch, a dataset's) under a prefix of its own, apart from the
           // client's document.
-          _world = SceneWorld::from_scene(app, r.scene, "world_replica", "", &warnings);
+          _world = SceneWorld::from_scene(app, r.scene, kReplicaPrefix, "", &warnings);
+          ++_world_rev;
           // Its water and weather nodes' keys, for a document of the same nodes (OW5q).
           _water_keys.clear();
           _weather_keys.clear();
@@ -998,6 +1006,11 @@ void world_replica::pump(cvc::app &app, const std::string &room, const cvc::worl
                 for (const SceneNode &n : nodes) {
                   if (!n.id.empty())
                     _nodes.push_back(n.id);
+                  if (!n.id.empty() && (n.type == "generated_world" || n.type == "water")) {
+                    SceneNode d = n; // what a client draws its world with (room_view, OW9e)
+                    d.children.clear();
+                    _drawn.push_back(std::move(d));
+                  }
                   ids(n.children);
                 }
               };
@@ -1061,6 +1074,15 @@ void world_replica::refresh_ground() {
   _ground_grid = std::move(g);
   _ground_terrain = std::move(t);
   ++_ground_rev;
+}
+
+std::string world_replica::dataset_path(const std::string &node) const {
+  // Where its world's GeneratedWorldRuntime publishes it (SceneWorld::from_scene's data path).
+  for (const SceneNode &n : _drawn)
+    if (n.id == node && n.type == "generated_world")
+      return resolve_bind(kReplicaPrefix,
+                          std::string(kDataRoot) + "." + generated_world_data_name(n));
+  return {};
 }
 
 std::function<double(double, double)> world_replica::ground() const {

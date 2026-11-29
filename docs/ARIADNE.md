@@ -1327,12 +1327,24 @@ row, and a drag resizes one of them.
                                    (if desc (string.substring s 1) s) desc))))
     columns: [{ label: version, sort: version }, { label: built, sort: built }]
     cells:
-      - { text: "", bind: pkg.view.{i}.version }
-      - { text: "", bind: pkg.view.{i}.built }
+      - text: ""
+        bind: pkg.view.{i}.version
+      - text: ""
+        bind: pkg.view.{i}.built
   ```
 
   With no sort (`""`) the key names no field, every key is missing, and the rows keep their
-  order.
+  order. A cell's `{i}` can't go in a YAML flow map (`{ text: "", bind: pkg.view.{i}.version }`
+  is a parse error): write the cells as block maps.
+- **Paged, cached, with a pager.** The shipped `paged_table` component (§6.5,
+  `cvc://components/paged_table.ari`) does the rest for any document. Its functions sort rows
+  the document holds by the table's sort and page them into `T.rows.<i>` (`table-set-rows`,
+  `table-show`; `table-resort` is a header's `on:`), and keep a server's pages in an LRU page
+  cache with a time to live (`table-cache-get`, `table-cache-put`, `table-cache-drop`). Its
+  `paged_table` unit is
+  the document's own `type: table` (its `table` slot) over a Prev / Next pager. A header click or
+  a page turn of 10 rows costs about 400 to 600 steps of an `on:` action's 5000, whatever the
+  total: the sort, the JSON and the state writes are native, and each row shown adds about 10.
 - **Its id.** A table's widths persist as a resizable grid's do (*Grid sizes* in §7.1), under
   its id: its `id:`, else its label (`table: Results`), else one made from where it sits in the
   document, which moves when the document above it changes. Give a table an `id:`.
@@ -6740,6 +6752,7 @@ copy (a libcvc checkout's `src/cvc/ariadne`). Each binds state keys a C++ object
 | `contour_tiler` | a `contour_lab` node (§5.4; args `node`, default `contours`, `title`, `id` and `slices`, the slice range's slider end): the component picker, the slice range, the tiler's parameters, Tile, Stop and Load, and a progress bar naming the slice pair |
 | `scene_view` | a window holding a view of the scene (the `viewport` widget, §5.18), from a camera of its own or a named one (args `view`, `scene`, `show`, `hide`, `mode`, `camera`, `chrome`, `shadows`, `caption`, `width`, `height`, `title`, `id`) |
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
+| `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
 | `transfer_function`, `transfer_function_editor` | any node's `transfer_function` model (args `node`, `id`): the ColorTable2 editor with histogram / contour spectrum / contour tree layers — see [`TRANSFER_FUNCTIONS.md`](TRANSFER_FUNCTIONS.md) |
 | `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
@@ -6982,9 +6995,10 @@ shell.apps.<id>.credential_store    a --net-policy file, a --credential-store an
 shell.apps.<id>.e2ee_store          --e2ee-store SPEC, read as it opens
 ```
 
-and the Runtime writes back `status` (`open`, `refused`, `closed`), `error` (why it was
-refused), `principal`, `name`, `holds` (the grant tokens it holds) and `net_origins` (the
-origins it reaches beyond its principal's), the last two comma-separated. `<id>` is a state key
+and the Runtime writes back `status` (`open`, `refused`, `closed`, or `fetching` while a link's
+document is on its way, §9.4), `error` (why it was refused), `principal`, `name`, `holds` (the
+grant tokens it holds) and `net_origins` (the origins it reaches beyond its principal's), the
+last two comma-separated, and `source.*`: where a link's document came from (§9.4). `<id>` is a state key
 segment (`[A-Za-z0-9_]`, not starting with a digit). `background` is the slot's `in_background:`
 when the entry says neither run nor hold (that a value, or a key holding `hold` or a true value;
 else run). `view` is SH6's. `grants` and `argv` are each a value split at spaces (and, for
@@ -7941,6 +7955,51 @@ iPad's Mac user agent by its touch screen), and the browser's own user agent.
 `window.ariadneWeb.state` is then `unsupported` and `ariadneWeb.needs` holds the text.
 `arigl_web_smoke.mjs` checks the gate in headless Chrome with `WebAssembly.Suspending` deleted
 before the page's script runs, as Chrome, on an iPhone and on an iPad.
+
+**Packed** (`.aria`, docs/roadmap/ARIADNE_SHELL.md 4.12): `ari pack DIR` writes `DIR.aria`, a zip of
+every file under the directory (names starting with `.` and links left out) and `aria.manifest`:
+the entry document (`main.ari`, or the directory's one `.ari` at its top, or `--entry`), its
+`meta` (name, version, description, `icons`), and each file's SHA-256, size and path, written as
+world-pack index lines (OW5k, `world_pack.h`), so one checker serves both. It prints the
+manifest's SHA-256: a link pins the archive with `#sha256=<it>`. `--sign KEYFILE` adds
+`aria.sig`, an Ed25519 signature over the manifest by a signing key of the publisher's own
+(`ari pack --new-key KEYFILE` makes one and prints its public key, for the account that lists
+it; never the end-to-end identity key), and `--publisher` names that account in the manifest.
+The pin and the signature cover the manifest and the manifest covers every file, so packing the
+same files again with another compressor changes neither. `ari pack --check FILE.aria [--pin
+SHA256]` reads an archive as the shell does. The reader is strict ([`aria.h`](../inc/cvc/ariadne/aria.h)):
+the archive holds exactly the manifest's files, the manifest and the signature; no absolute
+path, `..`, link, directory, duplicate name (also told apart only by case), name a Windows disk
+cannot hold, byte outside what the central directory lists, encryption, data descriptor, zip64
+or comment; each file's size is checked before it is inflated and its SHA-256 after; the total
+size (512 MiB) and the file count (4096) are capped before anything is inflated; and the
+manifest is checked against the pin before it is parsed.
+
+**From a link** (a shell's `mounts:` entry, natively; ARIADNE_SHELL.md 4.12, SH13): an entry
+whose `uri` is `https://...` (or `http://` to localhost, for tests) is fetched on a thread of its
+own, its `status` `fetching` meanwhile, and opened from a cache per principal and content hash
+([`doc_link.h`](../inc/cvc/ariadne/doc_link.h)). The reply's media type decides what it is
+(`application/vnd.cvc.ari+yaml`, `application/vnd.cvc.aria+zip`); a generic one
+(`application/octet-stream`, `text/plain`, none; a YAML type for an `.ari`, a zip type for an
+`.aria`) leaves it to the path's extension; anything else is not a document and is refused. An
+`.ari` is fetched with the files it names relative to itself, from its own origin only, as the
+browser fetches a served set; an `.aria` is read strictly as above. A fragment
+`#sha256=<hex>` pins the `.ari`'s bytes or the `.aria`'s manifest, and bytes that do not match
+are refused; a pinned link already in the cache opens from there at once, its pin checked again,
+with nothing fetched; an unpinned one is fetched every time it is opened. The cache is
+`CVC_ARIADNE_DOC_CACHE`, else `%LOCALAPPDATA%\cvc\cache\ariadne-docs` or
+`$XDG_CACHE_HOME/cvc/ariadne-docs` (`~/.cache/...`), one directory per principal and one per set
+in it, capped at 1 GiB (the sets used longest ago go first); a host sets another with
+`AppRuntime::set_doc_cache`. Fetching needs the host's network on (`--net`), and reaches the
+link's own origin whatever the launcher's allowlist says. The document runs as
+`remote:<origin>` (§6.8), its fetched set recorded as its principal's files
+(`ScopePrincipal::files_root`). The entry's `source.kind` (`ari`, `aria`), `source.url`,
+`source.pinned`, `source.sha256`, `source.signature` (`unsigned`, `verified`, `retired`,
+`unbound`, `unchecked`; a `wrong` one refuses the archive), `source.signer`, `source.publisher`
+and `source.from_cache` are what the shell's badge shows (SH14). A signature is `verified` when
+the manifest's publisher lists the key (`AppRuntime::set_publisher_keys`, the account's list),
+`retired` when they list it as rotated out, and `unbound` when it is valid but no account lists
+it.
 
 A path the document hands a scene source or a data reader (`source: { file: ... }`) is
 relative to the working directory, not to the document. The browser shell runs in the

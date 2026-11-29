@@ -3,7 +3,10 @@
 // scene, if any, is delegated to a SceneAdapter, so this file pulls in no renderer.
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/backend.h>  // cvc::ariadne::Backend (set_backend)
 #include <cvc/ariadne/bind.h>     // resolve_bind / read_or_seed / write
@@ -21,6 +24,7 @@
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>              // §5.24 its own warnings to the app's feed
 #include <cvc/core/world_clock_binding.h> // world_clock_keys (the scene clock's step key)
+#include <cvc/net/http_client.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>      // register_async_fn
 #include <cvc/state/state_exec/async_scheduler.h> // exec_scheduler().post_message
@@ -48,6 +52,15 @@
 
 namespace cvc {
 namespace ariadne {
+
+// ARIADNE_SHELL.md 4.12 (SH13) a link being fetched on a thread of its own, and what came back.
+struct AppRuntime::LinkFetch {
+  std::atomic<bool> cancelled{false};
+  std::atomic<bool> done{false};
+  std::chrono::steady_clock::time_point done_at; // written before `done`
+  FetchedDoc result;                             // ... and so is this
+  std::thread thread;
+};
 
 AppRuntime::AppRuntime(cvc::app &app, std::string prefix, SceneAdapter *scene)
     : app_(app), prefix_(std::move(prefix)), scene_(scene), rt_(app, prefix_),
@@ -125,6 +138,11 @@ AppRuntime::~AppRuntime() {
   }
   if (netEnabled_)
     disable_net(app_); // its provider holds app_ by reference
+  for (auto &[uri, job] : linkFetches_) // 4.12 a link still being fetched: ended, then waited for
+    job->cancelled.store(true);
+  for (auto &[uri, job] : linkFetches_)
+    if (job->thread.joinable())
+      job->thread.join();
 }
 
 bool AppRuntime::idle() const {
@@ -139,6 +157,11 @@ bool AppRuntime::idle() const {
       return false;
   if (rt_.retired_calls_in_flight() != 0)
     return false;
+  // ARIADNE_SHELL.md 4.12 (SH13) a mounts: entry whose link is being fetched: it opens at a frame
+  // to come.
+  for (const Runtime::MountState &m : rt_.mounts())
+    if (m.fetching)
+      return false;
   return app_.exec_async_host().in_flight() == 0 &&
          app_.exec_scheduler().async_calls_in_flight() == 0 &&
          !app_.exec_scheduler().has_runnable() && !rt_.media_busy() && !oidc_busy(app_);
@@ -1232,9 +1255,117 @@ std::string mount_needs(const Runtime &rt, const Widget &wrapper,
 
 } // namespace
 
+void AppRuntime::set_doc_cache(const std::string &dir, std::uint64_t max_bytes) {
+  docCache_ = std::make_shared<DocCache>(dir, max_bytes);
+}
+
+std::shared_ptr<DocCache> AppRuntime::doc_cache() {
+  if (!docCache_)
+    docCache_ = std::make_shared<DocCache>();
+  return docCache_;
+}
+
+void AppRuntime::set_publisher_keys(PublisherKeys keys) { publisherKeys_ = std::move(keys); }
+
+namespace {
+bool is_link_uri(const std::string &uri) {
+  const auto starts = [&](const char *scheme) {
+    const std::size_t n = std::strlen(scheme);
+    if (uri.size() < n)
+      return false;
+    for (std::size_t i = 0; i < n; ++i)
+      if (std::tolower(static_cast<unsigned char>(uri[i])) != scheme[i])
+        return false;
+    return true;
+  };
+  return starts("https://") || starts("http://");
+}
+} // namespace
+
+MountResult AppRuntime::load_link_mount(const MountRequest &rq) {
+  MountResult r;
+  DocLink link;
+  if (!parse_doc_link(rq.uri, link, &r.error))
+    return r;
+  r.source.url = link.url;
+  if (!netEnabled_) {
+    r.error = "this host's network is off, so it opens no document from a link (--net turns it "
+              "on)";
+    return r;
+  }
+  const std::shared_ptr<cvc::net::HttpClient> client = cvc::net::http_client(app_);
+  if (!client || !client->is_real()) {
+    r.error = "this host has no HTTP client to fetch documents with";
+    return r;
+  }
+  const std::shared_ptr<DocCache> cache = doc_cache();
+  DocLinkOptions options;
+  options.publisher_keys = publisherKeys_;
+  FetchedDoc d;
+  bool have = false;
+  // A fetch that landed is taken; one long done (an entry closed while it was fetched) is stale,
+  // so an unpinned link is fetched again when it is opened again.
+  if (const auto it = linkFetches_.find(rq.uri); it != linkFetches_.end()) {
+    if (!it->second->done.load()) {
+      r.pending = true;
+      return r;
+    }
+    it->second->thread.join();
+    const bool fresh =
+        std::chrono::steady_clock::now() - it->second->done_at < std::chrono::seconds(30);
+    if (fresh) {
+      d = std::move(it->second->result);
+      have = true;
+    }
+    linkFetches_.erase(it);
+  }
+  // A pinned link in the cache is opened at once, nothing fetched.
+  if (!have && !link.pin.empty() && cache->has(link.principal, link.pin)) {
+    d = fetch_doc_link(rq.uri, DocFetcher{}, *cache, options);
+    have = d.from_cache;
+  }
+  if (!have) {
+    auto job = std::make_shared<LinkFetch>();
+    const std::string origin = link.parsed.origin();
+    const std::string uri = rq.uri;
+    const std::size_t max = static_cast<std::size_t>(options.limits.max_archive);
+    job->thread = std::thread([job, cache, client, origin, uri, options, max] {
+      LinkFetch &j = *job;
+      FetchedDoc out = fetch_doc_link(
+          uri, http_doc_fetcher(client, origin, max, [&j] { return j.cancelled.load(); }), *cache,
+          options);
+      j.result = std::move(out);
+      j.done_at = std::chrono::steady_clock::now();
+      j.done.store(true);
+    });
+    linkFetches_[rq.uri] = std::move(job);
+    r.pending = true;
+    return r;
+  }
+  r.source.kind = d.kind == LinkKind::other ? std::string() : link_kind_name(d.kind);
+  r.source.pinned = d.pinned && d.ok;
+  r.source.sha256 = d.sha256;
+  r.source.signature = aria_signed_name(d.signature.status);
+  r.source.signer = d.signature.key;
+  r.source.publisher = d.publisher;
+  r.source.from_cache = d.from_cache;
+  if (!d.ok) {
+    r.error = d.error;
+    return r;
+  }
+  MountRequest local = rq;
+  local.uri = d.entry;
+  local.base_dir.clear();
+  MountResult m = load_mount(app_, local);
+  m.source = r.source;
+  m.files_root = d.root;
+  m.warnings.insert(m.warnings.begin(), d.warnings.begin(), d.warnings.end());
+  return m;
+}
+
 MountResult AppRuntime::load_mount_checked(const MountRequest &rq) {
   register_cvc_uri_handler(app_, componentPaths_); // cvc:// documents and their imports
-  MountResult r = load_mount(app_, rq);
+  MountResult r = is_link_uri(rq.uri) ? load_link_mount(rq) : load_mount(app_, rq);
   if (!r.ok)
     return r;
   std::string needs = mount_needs(rt_, r.wrapper, r.warnings);

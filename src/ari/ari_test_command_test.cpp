@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iostream>
 #include <iterator>
 #include <string>
 
@@ -338,3 +339,56 @@ TEST(AriRun, WarningsWhileTheDocumentRuns) {
   EXPECT_NE(screen.find(line), std::string::npos); // the notice line
 }
 #endif
+
+// ari pack (docs/roadmap/ARIADNE_SHELL.md 4.12): a directory into an .aria archive that its own
+// --check reads back as the shell does, pinned by the manifest's SHA-256 it prints and signed by a
+// key of its own; a wrong pin is refused, a key is never replaced, a bad command line exits 2.
+// Needs no terminal backend.
+TEST(AriPack, PacksPinsSignsAndChecks) {
+  TempDir dir;
+  fs::create_directories(dir.path / "orrery" / "lib");
+  dir.write("orrery/main.ari", "meta: { name: Orrery, version: 1.0.0 }\nimport: lib/planets.ari\n"
+                               "root:\n  - include: planets\n");
+  dir.write("orrery/lib/planets.ari", "units:\n  planets: { text: Mercury }\n");
+  const fs::path out = dir.path / "orrery.aria";
+  AriRun r = ari("pack " + quoted(dir.path / "orrery") + " -o " + quoted(out));
+  ASSERT_EQ(r.status, 0) << r.output;
+  EXPECT_TRUE(has(r, "2 files")) << r.output;
+  const std::size_t at = r.output.find("sha256 ");
+  ASSERT_NE(at, std::string::npos) << r.output;
+  const std::string pin = r.output.substr(at + 7, 64);
+  r = ari("pack --check " + quoted(out) + " --pin " + pin);
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_TRUE(has(r, "entry main.ari")) << r.output;
+  EXPECT_TRUE(has(r, "name Orrery")) << r.output;
+  EXPECT_TRUE(has(r, "signed unsigned")) << r.output;
+  r = ari("pack --check " + quoted(out) + " --pin " + std::string(64, '0'));
+  EXPECT_EQ(r.status, 1) << r.output;
+  EXPECT_TRUE(has(r, "refused") && has(r, "pin")) << r.output;
+
+  const fs::path key = dir.path / "signing.key";
+  r = ari("pack --new-key " + quoted(key));
+  if (r.status == 1 && has(r, "no Ed25519")) {
+    std::cout << "[ SKIPPED ] signing: this build has no Ed25519\n";
+  } else {
+    ASSERT_EQ(r.status, 0) << r.output;
+    const std::size_t pub_at = r.output.find("public key ");
+    ASSERT_NE(pub_at, std::string::npos) << r.output;
+    const std::string pub = r.output.substr(pub_at + 11, 64);
+    const fs::path signed_out = dir.path / "signed.aria";
+    r = ari("pack " + quoted(dir.path / "orrery") + " --sign " + quoted(key) +
+            " --publisher alice@tx.wtf -o " + quoted(signed_out));
+    ASSERT_EQ(r.status, 0) << r.output;
+    EXPECT_TRUE(has(r, "signed")) << r.output;
+    r = ari("pack --check " + quoted(signed_out));
+    EXPECT_EQ(r.status, 0) << r.output;
+    EXPECT_TRUE(has(r, "signed unbound by key " + pub)) << "no account to ask here\n" << r.output;
+    r = ari("pack --new-key " + quoted(key));
+    EXPECT_EQ(r.status, 1);
+    EXPECT_TRUE(has(r, "never replaced")) << r.output;
+  }
+  EXPECT_EQ(ari("pack").status, 2);
+  EXPECT_EQ(ari("pack a b").status, 2);
+  EXPECT_EQ(ari("pack --bogus x").status, 2);
+  EXPECT_EQ(ari("pack " + quoted(dir.path / "missing")).status, 1);
+}

@@ -47,6 +47,9 @@ struct ScopePrincipal {
   std::string net_policy;
   std::string credential_store;
   std::string e2ee_store;
+  // A remote document's fetched set (SH13, doc_link.h): the cache directory it runs from, which
+  // holds its files and nothing else. Its relative paths resolve there; "" for any other mount.
+  std::string files_root;
 
   bool local() const { return principal == "local"; }
   bool operator==(const ScopePrincipal &) const = default;

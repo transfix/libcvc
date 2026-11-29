@@ -877,12 +877,16 @@ std::string decompress(std::string_view bytes, std::uint64_t max_bytes) {
   return out;
 }
 
-std::string inflate(std::string_view bytes, std::uint64_t max_bytes) {
-  inflate_source s(bytes, false, max_bytes);
-  std::string out;
-  char chunk[65536];
-  for (std::size_t k; (k = s.read(chunk, sizeof chunk)) != 0;)
-    out.append(chunk, k);
+std::string inflate(std::string_view raw, std::uint64_t size) {
+  if (size > (std::uint64_t(1) << 31))
+    fail("an inflated size past 2 GiB");
+  inflate_source s(raw, false, size); // the cap fails a block that would make more than `size`
+  std::string out(static_cast<std::size_t>(size), '\0');
+  if (read_full(s, out.data(), out.size()) != out.size())
+    fail("deflate data shorter than its size (" + std::to_string(size) + " bytes)");
+  char more = 0;
+  if (s.read(&more, 1) != 0) // the stream must end here (a longer one fails the cap first)
+    fail("deflate data longer than its size (" + std::to_string(size) + " bytes)");
   return out;
 }
 
@@ -905,6 +909,20 @@ std::uint32_t adler32(std::string_view bytes, std::uint32_t adler) {
   return b << 16 | a;
 }
 
+namespace {
+// One raw deflate stream inflated up to `max_bytes`, for a stream whose size is not known
+// beforehand (a MAT-file's compressed element gives none); bytes after its final block are
+// ignored.
+std::string inflate_capped(std::string_view bytes, std::uint64_t max_bytes) {
+  inflate_source s(bytes, false, max_bytes);
+  std::string out;
+  char chunk[65536];
+  for (std::size_t k; (k = s.read(chunk, sizeof chunk)) != 0;)
+    out.append(chunk, k);
+  return out;
+}
+} // namespace
+
 std::string zlib_decompress(std::string_view bytes, std::uint64_t max_bytes) {
   if (bytes.size() < 6)
     fail("truncated zlib data");
@@ -914,7 +932,7 @@ std::string zlib_decompress(std::string_view bytes, std::uint64_t max_bytes) {
     fail("not zlib data");
   if (flg & 0x20)
     fail("zlib data with a preset dictionary");
-  std::string out = inflate(bytes.substr(2), max_bytes);
+  std::string out = inflate_capped(bytes.substr(2), max_bytes);
   const auto *t = reinterpret_cast<const unsigned char *>(bytes.data()) + bytes.size() - 4;
   const std::uint32_t want =
       std::uint32_t(t[0]) << 24 | std::uint32_t(t[1]) << 16 | std::uint32_t(t[2]) << 8 | t[3];
