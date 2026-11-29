@@ -1197,7 +1197,8 @@ the main view*. It works inside the grants model, without widening it:
   and the token gives nothing while `override` is `never`.
 - **Asking.** `(app-request-view "main")` from the application's programs returns `granted`,
   `asked` or `refused`. `(app-request-view "window")` gives the main window back, and is always
-  granted.
+  granted. The grant is read when the request is made: one withdrawn while the application runs
+  refuses its next request, and an application a request put in front goes back.
   - Without the token: `refused`.
   - `never`: `refused`, with nothing posted.
   - `always`: `granted`. The application becomes the front application (the document's `front:`
@@ -1322,7 +1323,11 @@ contributes:
   defaults, so its applications that ask for it may ask, and the override setting answers. For
   that, the outermost document now passes on every token it grants (`bound_grants` with no
   parent): as SH7 built it, it passed on only what it held alone, so no document could ever hold a
-  `request.*` or `access.*` token. The
+  `request.*` or `access.*` token. The verbs run on the programs' threads, which cannot walk the
+  mounts, so each frame `refresh_view_grants` puts whether each application holds
+  `request.main_view` in the gate (`MainViewGate::holds`), after the mounts are reconciled (SH9's
+  withdrawals with them); a request reads it then. The cost is a lookup per open application a
+  frame, and the map is written only when an answer changes. The
   Settings page also carries SH3's `shell.settings.hold_background` (*Pause applications whose
   scene is not shown*).
 - **Tests.** `ariadne_main_window_test` (the leaves and their round trip through the state tree and
