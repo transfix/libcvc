@@ -53,9 +53,10 @@ scheduler in slices with progress for the UI, interactive on one thread (§1 ite
   12.5 Å, not a Coulomb potential), an explicit box, and colour (each grid point the colour of
   the atom giving it the most). `mol.colored-blur`, `cvc mol-blur --function --color-by` and
   pycvc's `blur_with_colors`. Its A/B: every case bit for bit against TexMol's GOABlur, on 1GRL
-  and on a PQR file (chain N of 1PNX, PDB2PQR's charges). Still to come in T1 part 2: the scalar
-  isosurface and volume for the web, the solvent-excluded surface (SkinRegion2), the skin
-  distance field and skin atoms, F2D generation. Left out: TexMol's MultilevelBlur and
+  and on a PQR file (chain N of 1PNX, PDB2PQR's charges). Still to come in T1 part 2: the molecular
+  surface as a job (the blur's isosurface through mesher_stepper, which arigl-web builds too) and
+  the volume it encloses, the solvent-excluded surface (SkinRegion2), the skin distance field and
+  skin atoms, F2D generation. Left out: TexMol's MultilevelBlur and
   RadiusOptimizer, broken there (an uninitialised radius array, a loop over the wrong atom, a
   `memset` with '0'), so nothing to compare against.
 **Asked for (Joe, 2026-11-09):** port TexMol's legacy libraries; port the F2Dock server to arisrv
