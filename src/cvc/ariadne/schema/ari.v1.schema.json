@@ -1953,11 +1953,11 @@
           "if": {"properties": {"type": {"const": "heatmap"}}},
           "then": {"$ref": "#/$defs/w_heatmap"}
         },
+        {"if": {"properties": {"type": {"const": "table"}}}, "then": {"$ref": "#/$defs/w_table"}},
         {
           "if": {"properties": {"type": {"const": "app_settings"}}},
           "then": {"$ref": "#/$defs/w_app_settings"}
         },
-        {"if": {"properties": {"type": {"const": "table"}}}, "then": {"$ref": "#/$defs/w_table"}},
         {"if": {"properties": {"type": {"const": "color"}}}, "then": {"$ref": "#/$defs/w_color"}}
       ]
     },
@@ -1996,8 +1996,8 @@
       "if": {"required": ["tabs"]}, "then": {"$ref": "#/$defs/w_tabs"}, "else": {
       "if": {"required": ["list"]}, "then": {"$ref": "#/$defs/w_list"}, "else": {
       "if": {"required": ["heatmap"]}, "then": {"$ref": "#/$defs/w_heatmap"}, "else": {
-      "if": {"required": ["app_settings"]}, "then": {"$ref": "#/$defs/w_app_settings"}, "else": {
       "if": {"required": ["table"]}, "then": {"$ref": "#/$defs/w_table"}, "else": {
+      "if": {"required": ["app_settings"]}, "then": {"$ref": "#/$defs/w_app_settings"}, "else": {
       "if": {"required": ["color"]}, "then": {"$ref": "#/$defs/w_color"}, "else": {
       "if": {"required": ["type"]}, "then": {"$ref": "#/$defs/w_custom"}, "else": {"$ref": "#/$defs/w_group"}
     }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
@@ -2050,8 +2050,8 @@
                   "tabs",
                   "list",
                   "heatmap",
-                  "app_settings",
                   "table",
+                  "app_settings",
                   "color"
                 ]
               }
