@@ -1671,6 +1671,11 @@ struct MainViewGate {
     std::uint64_t notice = 0; // the notification asking the user, 0 when none is up
   };
   std::map<std::string, Ask> asks; // by the application's prefix
+  // Whether each application holds request.main_view, by its prefix, as this frame found it
+  // (refresh_view_grants). A request reads it when it is made, so a grant withdrawn while the
+  // application runs refuses its next one; an application no frame has seen yet answers from its
+  // program's start.
+  std::map<std::string, bool> holds;
   // ARIADNE_SHELL.md 4.4 (SH6) what the main view can show, refreshed each frame: the open
   // applications whose scene this host draws (id -> sub-prefix), and why each other one it knows
   // of cannot be shown there (id -> why). Without gl.scene, none can (`scene_capable`).
@@ -1725,14 +1730,16 @@ void give_back_front(MainViewGate &g, cvc::app &app, const std::string &id) {
   else if (g.by_request == id)
     g.by_request.clear();
 }
-// 4.14 an application's request to take over the main window: `holds` says it holds
-// request.main_view; the document's override answers. Returns granted, asked or refused.
+// 4.14 an application's request to take over the main window. It must hold request.main_view
+// now (MainViewGate::holds; `held_at_start`, what its program found when it started, until a
+// frame has seen it); the document's override answers. Returns granted, asked or refused.
 std::string request_main_view(cvc::app &app, MainViewGate &g, const std::string &doc_prefix,
-                              const std::string &app_scope, const std::string &name, bool holds,
-                              const std::string &allow_event) {
-  if (!holds)
-    return "refused";
+                              const std::string &app_scope, const std::string &name,
+                              bool held_at_start, const std::string &allow_event) {
   std::lock_guard<std::mutex> lock(g.m);
+  const auto held = g.holds.find(app_scope);
+  if (!(held != g.holds.end() ? held->second : held_at_start))
+    return "refused";
   if (g.front_key.empty())
     return "refused"; // the document names no front: key, so nothing takes its main window
   const MainWindowOverride ov = g.spec
@@ -2963,6 +2970,8 @@ struct Runtime::Impl {
   std::string front_path() const; // the document's front: key, resolved ("" without one)
   // An application that quits or closes leaves the main window: the default comes back.
   void release_front(const std::string &sub);
+  // Each frame, whether each application holds request.main_view, for its requests to read.
+  void refresh_view_grants();
   // The pages the running applications add (app_settings:), each drawn in its own scope.
   void emit_app_settings(const Widget &w);
   // The override gate's state (MainViewGate), shared, so a program that outlives the Runtime
@@ -6118,6 +6127,7 @@ void Runtime::Impl::render() {
   plan_frame_apps();  // §5.25 the repeated applications' instances this frame
   measure_mounts();   // 4.11 their memory, their time at the limit, the notice
   mirror_apps();
+  refresh_view_grants(); // 4.14 who may ask for the main window, as their grants now stand
   backend->begin_frame();
   clicks_fired = 0;
   instance_path.clear();
@@ -8065,6 +8075,68 @@ void Runtime::Impl::release_front(const std::string &sub) {
       cvc::notify_clear(app, it->second.notice);
     g.asks.erase(it);
   }
+  g.holds.erase(sub); // opened again, it answers from its new programs until the next frame
+}
+
+// 4.14 whether each application (the document's mounts, outermost) holds request.main_view, read
+// here on the host thread, where the mounts are, for its requests to read on its programs'
+// threads. Each frame after the mounts are reconciled, so a grant withdrawn while it runs
+// (Permissions...) refuses its next request. The cost is a lookup per open application, and the
+// map is written only when an answer changes. An application that loses the grant goes back from
+// the main view if a request put it there, as a never override sends it back, and the notice
+// asking for it goes: given back, it asks again. Nothing to do for a document without front:.
+void Runtime::Impl::refresh_view_grants() {
+  if (root.front.empty() && view_gate_->holds.empty())
+    return;
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string lead =
+      prefix.empty() ? std::string("includes") + sep : prefix + sep + "includes" + sep;
+  const auto outermost = [&](const std::string &sub) {
+    return sub.size() > lead.size() && sub.compare(0, lead.size(), lead) == 0 &&
+           sub.find(sep, lead.size()) == std::string::npos;
+  };
+  const auto holds = [&](const std::string &sub) {
+    const MountGrants *g = grants_of(sub);
+    return g && g->holds("request.main_view");
+  };
+  std::lock_guard<std::mutex> lock(view_gate_->m);
+  ViewGate &g = *view_gate_;
+  std::size_t seen = 0;
+  bool same = true;
+  const auto check = [&](const std::string &sub) {
+    if (!outermost(sub))
+      return;
+    ++seen;
+    const auto it = g.holds.find(sub);
+    same = same && it != g.holds.end() && it->second == holds(sub);
+  };
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper)
+      check(sub);
+  for (const auto &[sub, grants] : load_grants_)
+    check(sub);
+  if (same && seen == g.holds.size())
+    return;
+  std::map<std::string, bool> now;
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper && outermost(sub))
+      now[sub] = holds(sub);
+  for (const auto &[sub, grants] : load_grants_)
+    if (outermost(sub))
+      now[sub] = holds(sub);
+  for (const auto &[sub, held] : now) {
+    const auto was = g.holds.find(sub);
+    if (held || was == g.holds.end() || !was->second)
+      continue; // it holds it, or it did not before: nothing to take back
+    if (const std::string id = app_id_of(sub); g.by_request == id)
+      give_back_front(g, app, id);
+    if (const auto it = g.asks.find(sub); it != g.asks.end()) {
+      if (it->second.notice != 0)
+        cvc::notify_clear(app, it->second.notice);
+      g.asks.erase(it);
+    }
+  }
+  g.holds = std::move(now);
 }
 
 // ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ------
@@ -8375,6 +8447,8 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
   //                                       takes it back, whatever the override says (the user's)
   {
     const std::string app_scope = outer_app_scope(prefix, scope);
+    // Whether it holds request.main_view as this program starts; a request reads the gate's
+    // answer, which the frames keep as its grants stand, once a frame has seen it.
     const bool may_ask = !app_scope.empty() && grant_holds(app_scope, "request.main_view");
     std::string name = app_scope.empty() ? std::string() : app_id_of(app_scope);
     if (const auto it = mount_names.find(app_scope); it != mount_names.end() && !it->second.empty())
@@ -8626,7 +8700,9 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
       std::lock_guard<std::mutex> lock(view_gate_->m);
       ViewGate &g = *view_gate_;
       const auto it = g.asks.find(scope);
-      if (it != g.asks.end() && app_running(scope) && !g.front_key.empty()) {
+      // ... while it runs and still holds request.main_view (a grant withdrawn since it asked).
+      if (it != g.asks.end() && app_running(scope) && !g.front_key.empty() &&
+          grant_holds(scope, "request.main_view")) {
         it->second.allowed = true;
         if (it->second.notice != 0)
           cvc::notify_clear(app, it->second.notice);

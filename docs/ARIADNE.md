@@ -6612,6 +6612,9 @@ next frame, with the reason posted, and the verbs below refuse it by name.
 - Set to `never`, `override` sends an application a request put in front back at the next frame,
   and leaves one the document put there. Quitting or closing the application in front empties
   `front:`, so the default comes back.
+- `request.main_view` is read when the request is made, not when the program started: once a
+  grant is withdrawn (SH9's *Permissions...*), the application's next request is refused, a notice
+  still asking for it goes, and if a request put it in front it goes back, as `never` sends it.
 
 **Applications' settings pages.** A document adds pages of its own to the Settings window of the
 document that loads it with `contributes: settings:`, read with it when it loads:

@@ -751,6 +751,36 @@ TEST(MainWindowGate, AnApplicationWithoutRequestMainViewIsRefused) {
   }
 }
 
+// The grant is read when the request is made, not when the program started (ARIADNE_SHELL.md
+// 4.14), so a grant withdrawn while an application runs (SH9's Permissions...) refuses its next
+// request. Here it goes the other way: a program waiting in racer's scope before racer opens starts
+// without request.main_view, and asks once racer has opened holding it.
+TEST(MainWindowGate, TheGrantIsReadWhenTheRequestIsMade) {
+  Shell s("ariadne_main_window_live_grant");
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  bool ended = false;
+  std::string how = "unset";
+  LaneProcess p;
+  p.program = "(begin (while (not (state-exists \"go\")) (sleep 0.01))"
+              " (state-set \"answer\" (app-request-view \"main\")))";
+  p.name = "sh18-waits";
+  p.scope = "ui.shell.includes.racer";
+  p.done = [&](const std::string &h) {
+    ended = true;
+    how = h;
+  };
+  s.rt().start_process(std::move(p));
+  s.rt().render();
+  ASSERT_FALSE(ended) << how;
+  ASSERT_TRUE(s.open("racer"));
+  ASSERT_FALSE(ended) << "opening racer left the waiting program running; " << how;
+  put(s.app, "ui.shell.includes.racer.go", "1");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return ended; }));
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.racer.answer"), "granted");
+  EXPECT_EQ(s.front(), "racer");
+}
+
 TEST(MainWindowGate, OnlyTheDocumentMovesApplicationsAndClosingGivesTheMainWindowBack) {
   Shell s("ariadne_main_window_close");
   ASSERT_TRUE(s.open("racer"));
