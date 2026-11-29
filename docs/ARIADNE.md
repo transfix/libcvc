@@ -869,7 +869,8 @@ Three backends ship:
   once), a text field commits on Enter or when focus leaves it. Authored px convert to cells by a nominal cell
   size (`Options::cell_px_w/h`, 8 × 16), and reported geometry converts back, so a layout
   persisted under one backend holds under the other. Grid seams drag: a row split's
-  panes and a `resizable` table's columns resize with the mouse; a row split persists
+  panes and a `resizable` table's columns resize with the mouse (a `type: table`'s too,
+  whose sortable headers are Tab stops: Enter or Space sorts); a row split persists
   its pane sizes to `tree.<id>.tracks` and a resizable table its column widths to
   `tree.<id>.columns` (§11.4; *Grid sizes* in §7.1). What a terminal cannot do it
   degrades: no GLSL, no `view_embed`, no scene (`AppRuntime` drops a `scene:` with a
@@ -1018,9 +1019,9 @@ and the relay read (`python:`, `wasm:`, `server:`, `relay:`, `world:`) are in th
 than `min_libcvc`, the load **fails with no tree** (major.minor.patch compare, ignoring
 `-pre` / `+build` suffixes; `version_at_least`,
 [`loader.cpp`](../src/cvc/ariadne/loader.cpp)). A missing `min_libcvc` only warns. A
-document opened in a `mounts:` slot (§6.8) carries its own `meta` and is gated independently
-when it opens. A static `load:` fragment is meant to be gated the same way, but libcvc does
-not gate it yet ([`ARIADNE_SPEC.md`](ARIADNE_SPEC.md) §3, §9).
+fragment pulled in by `load:` carries its own `meta` and is gated independently
+(`read_fragment`), as a document opened in a `mounts:` slot (§6.8) is: a `load:` fragment too
+new for this build warns and is an empty group, and a `mounts:` entry is refused when it opens.
 
 ```yaml
 meta:
@@ -1258,6 +1259,106 @@ after an edit, `rows:` (6) is how many rows show at once.
 A backend with no tab bar draws `tabs:` as a row of radio buttons, and one with no list draws a
 `list:` as stacked radio buttons with the two buttons under them, so a terminal host shows both.
 (`tabs_list_test`, `cvcgl_imgui_tabs_list`.)
+
+**Tables.** A `type: table` is one grid: a header row of `columns:` over `rows:` rows of `cells:`.
+A click on a column's header sorts by that column, and the columns' seams drag. Every row is a
+row of the same grid (one ImGui table, one FTXUI gridbox), so a column dragged on any row moves
+in every row, the header's too, where a header grid over a `repeat:` of grid rows is a grid a
+row, and a drag resizes one of them.
+
+```yaml
+      - type: table
+        id: results                       # the table's id: its widths persist in tree.results.columns
+        bind: search.sort                 # where the sort is kept; default tree.<id>.sort
+        on: (state-set "req.search" "1")  # runs after the user changes the sort (not on load)
+        rows: (state-get "search.count")  # how many rows: a count, as repeat: takes one
+        resizable: true                   # the default: the columns' seams drag
+        borders: { show: inner }          # optional, as a grid layout's borders:
+        columns:                          # one entry per column
+          - { label: "", width: 64 }                # no sort: key: its header does not sort
+          - { label: name, width: 232, sort: name }
+          - { label: version, width: 144, sort: version }
+          - { label: size, width: 80, sort: size }
+        cells:                            # the row template: one widget per column, {i} the row
+          - type: button
+            label: Open
+            on: (state-set "nav.open" (state-get "search.res.packages.{i}.name"))
+          - text: ""
+            bind: search.res.packages.{i}.name
+          - text: ""
+            bind: search.res.packages.{i}.version
+          - text: ""
+            bind: search.res.packages.{i}.size_text
+```
+
+- **Columns.** `label:` is the header's text. `width:` takes what a `col_widths` entry takes:
+  px, `"N%"` (a share of the spare width), or nothing for the width of the content. `sort:` is
+  the key a click on the header sorts by; a column without one does not sort, and a click on its
+  header does nothing. A column may be its label alone (`columns: [name, size]`).
+- **Cells.** `cells:` has one widget per column, the template of every row: `{i}` in it is the
+  row, from 0, as in a `repeat:`'s copies, and each row is drawn under its own id. A cell whose
+  `visible_when:` is false is drawn empty and keeps its place, so the cells after it stay under
+  their headers (a grid's hidden child takes no cell, and the cells after it move up one). With
+  fewer cells than columns, the rest of each row is empty; extra cells are dropped. Both are a
+  load warning. A cell has no `repeat:` of its own: `rows:` repeats them. A table's own
+  `on_click:`, `on_hover:` and `tooltip:` do nothing: put them on its cells.
+- **The sort** is a string at `bind:` (else at `tree.<id>.sort`, as tabs keep `tree.<id>.tab`):
+  `""` for none, `"name"` for ascending by `name`, `"-name"` for descending. A click on a
+  sortable header makes it that column ascending, or descending when it was already that column
+  ascending. The click writes the key and then runs `on:`, so `on:` sees the new sort; a write
+  from anywhere else changes what the header shows, and runs no `on:`. The sorted column's
+  header shows ` ▲` (ascending) or ` ▼` (descending) after its label (` ^` / ` v` on a terminal
+  with no such glyphs).
+- **Where it sorts.** The format is the one cvcpkg's `/v1/search` takes as `sort=`, so a table
+  over paged results passes the key straight through: `on:` asks for the first page again, and
+  the request sends `sort=` + `(state-get "search.sort")`. A table over rows a document holds
+  whole sorts them itself, with `collections.sort-by` (docs/STATE_EXEC_DEVELOPER_GUIDE.md, the
+  stdlib), in `on:` and wherever the rows arrive:
+
+  ```yaml
+  - type: table
+    id: builds
+    bind: pkg.builds_sort
+    rows: (state-get "pkg.view")          # the sorted rows' count
+    on: (let ((s (state-get "pkg.builds_sort")))
+          (let ((desc (string.starts-with s "-")))
+            (state-set-tree "pkg.view"
+              (collections.sort-by (json-parse (state-get "pkg.builds_json"))
+                                   (if desc (string.substring s 1) s) desc))))
+    columns: [{ label: version, sort: version }, { label: built, sort: built }]
+    cells:
+      - text: ""
+        bind: pkg.view.{i}.version
+      - text: ""
+        bind: pkg.view.{i}.built
+  ```
+
+  With no sort (`""`) the key names no field, every key is missing, and the rows keep their
+  order. A cell's `{i}` can't go in a YAML flow map (`{ text: "", bind: pkg.view.{i}.version }`
+  is a parse error): write the cells as block maps.
+- **Paged, cached, with a pager.** The shipped `paged_table` component (§6.5,
+  `cvc://components/paged_table.ari`) does the rest for any document. Its functions sort rows
+  the document holds by the table's sort and page them into `T.rows.<i>` (`table-set-rows`,
+  `table-show`; `table-resort` is a header's `on:`), and keep a server's pages in an LRU page
+  cache with a time to live (`table-cache-get`, `table-cache-put`, `table-cache-drop`). Its
+  `paged_table` unit is
+  the document's own `type: table` (its `table` slot) over a Prev / Next pager. A header click or
+  a page turn of 10 rows costs about 400 to 600 steps of an `on:` action's 5000, whatever the
+  total: the sort, the JSON and the state writes are native, and each row shown adds about 10.
+- **Its id.** A table's widths persist as a resizable grid's do (*Grid sizes* in §7.1), under
+  its id: its `id:`, else its label (`table: Results`), else one made from where it sits in the
+  document, which moves when the document above it changes. Give a table an `id:`.
+- **Inside a `repeat:`**, the outer index reaches the table's own keys (`id:`, `bind:`, `rows:`,
+  its headers), not its cells: their `{i}` is the row.
+- **Rows don't resize.** Only the columns have seams. ImGui's tables size a row to its tallest
+  cell and have no drag for a row's height, and a terminal's rows are lines of text, one cell
+  high, so a row's height is what its cells need on every backend. (A row split,
+  `layout: { row_heights, resizable }`, is a stack of panes, not a table's rows.)
+- **Backends.** The ImGui backend draws the header as ImGui's own header row (`TableHeader`:
+  lit under the pointer). The FTXUI and tvision backends draw a header in bold; a sortable one
+  is a stop in Tab order, and a click on it, or Enter or Space while it has focus, sorts by it.
+  Any other backend draws each header as a line of text (`Backend::table_header`'s default).
+  (`ariadne_runtime_test` `AriadneTable.*`, `ariadne_ftxui_test` `*Table*`.)
 
 ### 5.4 `scene:` sources and custom node types
 
@@ -2081,24 +2182,40 @@ scene:
 - **The city.** `city:` names a `data:` entry; once its dataset is ready its world is rasterized onto
   `grid` x `grid` cells (96) over the terrain's extent, at the trained metric (0.05 navigator units a
   metre), and walled at its edge. With no `city:`, or a dataset that fails to load (no network),
-  the swarm crosses the synthetic city the trainer learns on, which the `city` layer draws.
+  the swarm crosses the synthetic city the trainer learns on, which the `city` layer draws, or the
+  node's `arena:`: an open field in metres that the document draws up (`size: 200`, or
+  `size: [w, h]` about the origin, or `bounds: [x0, y0, x1, y1]`), on square cells (`grid` along its
+  longer side), with `walls:` and `phantoms:` as lists of `[x0, y0, x1, y1]` boxes and a
+  `wall_height` (6). A phantom is a wall of a stale map: it is in the map the vehicles set out with
+  and not in the field, so it stands in their belief until their sensors' rays clear it. The
+  `city` layer draws an arena's walls, and its vehicles are a Humvee long.
 - **The swarm.** Its props: `agents`, `belief` (planes: shared one, grouped one a group of 64 and at
   least 2, private one each), `fog` (sensing; off, every plane is the known map), `seed`, `spawn`
   (`opposed`: one edge to the other; `scattered`), `targets` (1 to 64), `reach`, `separate`,
   `sep_radius` and `sep_gain` (in vehicle radii), `plant`, `policy` (a `.cvcnav`; empty: the published
   trained weights, else the built-in net; `default`: the built-in net), `grid`, `sense_every`, and
   `noun` / `groups` for its status line. Each agent is sent to the target of its goal's latitude
-  band and wears its colour. It steps on the app's world clock, one navigator step every 0.06 s of
+  band and wears its colour. Or `vehicles:` lists them, each `{start: [x, y], goal: [x, y], color,
+  name}` in world units, in place of the scatter and the targets: each is its own target, in its
+  own colour (unset: the targets' hsv colours), and `agents` is how many of the list (all of it
+  by default). `route: belief` drives each on an 8-connected A* route over its own belief plane,
+  its walls grown by the vehicle's radius: its waypoints are its goals in turn, and it is planned
+  again from where the vehicle is whenever a belief flip changes some plane's map, so a believed
+  wall bends it until sensing clears the wall (GRL-SNAM's belief route). `range` is the sensor's,
+  in world units (60), and `sense_ticks` the navigator steps between senses (4). It steps on the app's world clock, one navigator step every 0.06 s of
   world time, on a worker thread (a browser without threads steps it on the frame's thread).
-- **Its keys,** under `keys:` (`swarm`), seeded from the props: `agents`, `belief`, `fog`, `plant`
-  and `seed` are what the next build makes (`request: restart`, or `reseed` for one more seed; and
-  every `sim.restart`); `separate`, `sep_gain` and `follow` (the agent the `path` and `follow` layers
+- **Its keys,** under `keys:` (`swarm`), seeded from the props: `agents`, `belief`, `fog`, `plant`,
+  `seed`, `range` and `phantoms` (1: the vehicles set out with the arena's stale map, 0: with the
+  field as it is) are what the next build makes (`request: restart`, or `reseed` for one more seed;
+  and every `sim.restart`); `separate`, `sep_gain` and `follow` (the agent the `path` and `follow` layers
   follow, -1 none) are live; `follow_at: "x,y"` follows the agent nearest a point;
   `targets.<t>.x`/`.y` move a rally point, and its agents drive to it; `lockstep` 1 makes each frame
   wait for the steps due (a capture). It publishes `stats.*` (`agents`, `planes`, `arrived`, `tick`,
   `fps`, `driving`, `policy`, `city`, `ready`, `status` (a line saying all of it), `vehicle_length`,
-  `span`, `wall_height`, `bounds` as a camera `frame` request, `center.*`), `targets.count` and each
-  target's `color`, and `follow_pose.*`. `bench` 1 prints the frame rate on stderr every 120 frames.
+  `span`, `wall_height`, `bounds` as a camera `frame` request, `center.*`, `time` (world seconds
+  since the build), `range`, `ghosts` (the cells some plane's map blocks that the field does not)
+  and `ghosts0` (as built), `replans`), `targets.count` and each target's `color`, and
+  `follow_pose.*`. `bench` 1 prints the frame rate on stderr every 120 frames.
 - **The layers** (`layer:`): `agents` (a vehicle model, `look: humvee`, a model's name or a mesh
   file, else arrows: the look a world vehicle would have, `vehicle_look_named` and
   `vehicle_look_mesh_of`, so `humvee` is the Humvee in parts, its wheels at rest in a tyre's dark,
@@ -2106,12 +2223,25 @@ scene:
   it, each colour role decimated on its own, picked per vehicle by its size on screen: a rung
   takes vehicles at least `lod_px: [24, 8, 3]` pixels in radius, the finest at most `near_cap` (10),
   and off-screen vehicles are culled), `flags`, `goals` (a beacon over each goal, sunk once it is
-  reached), `trails` (`segments`, `every` frames, `width`), `path` (the followed vehicle's trail),
-  `belief` (the walls the fleet has sensed, in the colours of the belief planes that saw them),
-  `dots` and `targets` (markers over everything, for a map view), `city` (the synthetic city), and
-  `follow` (an empty node at the followed vehicle, heading its way, which a track camera names).
+  reached), `trails` (`segments`, `every` navigator frames, `width`), `path` (the followed
+  vehicle's trail; `segments` up to 1024, its whole track; `every` too), `belief` (the walls the fleet has sensed, in the colours
+  of the belief planes that saw them), `dots` and `targets` (markers over everything, for a map
+  view), `city` (the synthetic city or the arena; with `belief: true` its ground also shows the
+  fleet's map, a light per cell it blocks, red where the field has a wall and amber where it has
+  none), `ghosts` (those amber cells standing as a see-through wall, worn away as they are sensed
+  clear), `plan` (each vehicle to its carrot, what the drive steers at, and on to its route's
+  waypoint or its goal), `route` (each route ahead), `sensor` (a ring of the sensor's range round
+  each vehicle; `plan`, `route` and `sensor` take `width`, `color` and `tubes`), and `follow` (an
+  empty node at the followed vehicle, heading its way, which a track camera names).
 - **The panels.** `swarm_controls.ari` and `swarm_minimap.ari` (§6.5) drive the keys; a document's
   `on_tick` points the main camera at the followed vehicle (`viewers.main.camera.track.*`).
+- **The ghost story.** `examples/ariadne/documents/nav_fog_ghost.ari` is the fog-of-war ghost
+  (libcvc's C++ `nav_fog_ghost`) as a document, on a 2-D map: a 200 m `arena:` whose stale map
+  has a phantom wall across the middle, one listed vehicle on `route: belief` with a 35 m sensor,
+  and the `city` (`belief: true`), `ghosts`, `plan`, `route`, `path` and `sensor` layers. Its
+  route bends round the wall's end until the sensor clears it, then goes straight through; the
+  four-beat caption is its `on_tick` reading `stats.time` and `stats.ghosts`. Its other scenario,
+  `dynamic`, turns `phantoms` off and lists a second vehicle crossing the first one's path.
 
 **Generated terrain.** `source: { terrain: { generator, size, resolution, seed, amp, file,
 preset } }` draws a `cvc::world` terrain generator's ground as such a heightfield: `fbm` (the
@@ -2421,7 +2551,7 @@ scene:
 
     | `plant:` | The vehicle | Its body in the world |
     |---|---|---|
-    | `jolt` (the default) | a Jolt vehicle: wheels, suspension, engine and gearbox | the vehicle's chassis |
+    | `jolt` (the default) | a Jolt vehicle: wheels, suspension, engine and gearbox | the vehicle's chassis: its body box, and a Humvee's cabin up to its roof (1.88 m), so it rests on its roof or side at its outline |
     | `dynamic` (`dynamic:<preset>`) | the dynamic single-track model: tires, load transfer, actuator lag, with its energy books | its chassis box, which the world's contacts push back into the model |
     | `dynamic4w` (`dynamic4w:<preset>`) | the four-wheel model with suspension: each wheel on the ground under it | as `dynamic`'s |
     | `kinematic` | nav's bicycle | a kinematic box: it pushes what it meets, and nothing stops it (the navigator keeps it off the buildings) |
@@ -2702,7 +2832,12 @@ scene:
     - `collide: true` keeps its vehicles from passing through each other on nav's own plant
       (kinematic): after each navigator step, any two closer than nine tenths of the vehicle's
       length are pushed apart (never into what blocks the grid). A Jolt plant's vehicles collide as
-      bodies anyway. `vehicles.fleets.<fleet>.collide` (`1` or `0`) switches it live.
+      bodies anyway. `vehicles.fleets.<fleet>.collide` (`1` or `0`) switches it live. Collide or
+      not, a vehicle on a plant brakes for another of its navigator's in its lane ahead, as for a
+      wall, and backing up for one behind it; one held at rest by another at rest for a second
+      backs off with its wheels the other way and passes it (two meeting head on both on their
+      right). One that meets another at rest on its goal waits: a crowd at a rally point does not
+      circle it.
     - Its navigator is its own (one per plant, `<plant>/<fleet>` to `WorldVehicles::belief`).
       `sense:` `known` or `fog` is what it knows (the world's `vehicles.sense` by default).
       `belief:` is how its vehicles share what they sense: `shared` (the default, one map),
@@ -2723,8 +2858,10 @@ scene:
       the weights are on their way, or `builtin: no trained weights (<why>)`. Without the
       weights it drives on the built-in net, and the host's log says why once.
     - `metric:` is what it plans with. `trained` is the trainer's vehicle (a 3 m disc and 18 m/s,
-      the bicycle the weights learned on; its plants plan with it too). `vehicle` is each plant's
-      own size and limits. `policy` (the default) follows the policy: `trained` while weights
+      the bicycle the weights learned on; its kinematic and dynamic plants plan with it too, but a
+      Jolt vehicle plans with its own size and limits on either metric: the trainer's accelerates
+      at 30 m/s^2, corners at 2 g and misses a Humvee's nose). `vehicle` is each plant's own size
+      and limits. `policy` (the default) follows the policy: `trained` while weights
       drive it or are on their way, `vehicle` on the built-in net, its own or a fallback's.
       `vehicles.fleets.<fleet>.metric` switches it, and `.plans` says which it plans with now.
       A change makes its navigators again, its vehicles at rest where they are.
@@ -2735,6 +2872,14 @@ scene:
       `0: jolt, 2: jolt` or `kinematic, 0: jolt` (team 0 on Jolt, the rest kinematic): the
       vehicles start at rest where they are on the new plants. A plant or team that is not one is
       said in `vehicles.status` and changes nothing.
+    - `righting:` sets one of its Jolt vehicles that has lain on its side or roof, slow, back on
+      its wheels where it lies: its heading kept, upright on the ground and at rest
+      (`nav_plant_options::right_after`). It is off by default: a vehicle that rolls stays down
+      until the fleet is laid out again (its `.restart.request`, `.reseed.request` or another
+      world), which puts every vehicle back on its wheels at its start. `righting: true` rights it
+      after 2 s there, `righting: <seconds>` after that long (`0` is off).
+      `vehicles.fleets.<fleet>.righting` (`1` or `0`, as a checkbox writes it) switches it live,
+      and `.righting_after` (seconds) sets how long. A Jolt vehicle in no fleet is never righted.
     - A view draws a fleet from `WorldVehicles::poses(fleet)`, not from state: a snapshot of its
       placed vehicles as the last step left them (ids, chassis centres, headings, speeds, teams,
       the box they lie in and the tick), made each step and read from any thread without a lock.
@@ -2869,7 +3014,9 @@ scene:
     moves), so a joiner on a generated world or a city stands on it. One with no ground beneath
     it comes back once `respawn_depth` (10 m) below where it last stood, or below
     `respawn_below_z` (-10 m): at a spawn point, or where it joined when the world has none. One
-    over ground never respawns, however low the ground.
+    over ground never respawns, however low the ground. When the ground of the world on changes
+    (a switch, a Regenerate, a dataset loaded: `SceneWorld::ground_rev`), everyone respawns at the
+    next step: drives end, and each avatar goes to a spawn point by the policy, on the new ground.
   - **Suggestions.** `spawns.suggest.request` samples points along the world's roads (a generated
     world's road mesh; a terrain or a flat ground has none): one per `suggest.spacing` metres
     square, at most `suggest.count`, free in the grid and out of water deeper than a ford, each
@@ -3739,13 +3886,23 @@ too, since nobody could pass arguments to it. Without an `args:` block nothing i
 `--help` included: the document gets `argv` and makes of it what it wants. `ari check`
 validates the block but not the arguments, and declared arguments take their defaults.
 
-**Who can see them.** Only the outermost document takes arguments. A `load:`-mounted
-module's own `args:` is ignored with a warning. Programs are chrooted to their own
-subtree (§7), so a module sees neither `argv` nor `args` unless its parent grants a
-read-only hole (§7.4). A hole grants a node and everything under it:
+**Who can see them.** The command line is the outermost document's. Programs are chrooted to
+their own subtree (§7), so a mounted module sees neither the document's `argv` nor its `args`
+unless its parent grants a read-only hole (§7.4). A hole grants a node and everything under it:
 - `link: {args: {to: args, mode: ro}}` hands the module the dict,
   `(get-attr (state-data-get "args") "room")`;
 - `link: {room: {to: args.room, mode: ro}}` hands it one argument, `(state-get "room")`.
+
+**A mounted document's own command line.** A module that declares an `args:` block of its own
+gets a command line of its own, which the document that loads it passes: a `load:`'s
+`argv: [...]` (§6.3), a `mounts:` entry's `argv` (§6.8). Its `args:` is parsed against it as a
+top-level document's is, and `argv`, `args.<name>` and `args` are published under the mount's
+sub-prefix before its `init:` runs. With no `argv` passed, its arguments take their defaults. A
+parse error, a missing `required:` argument or `--help` refuses the mount, with its usage: a
+`mounts:` entry's refusal and usage go to the feed, a `load:`'s to the load's warnings (it is left
+out of the document). A module with a command line of its own gets no `link:` hole named `args`
+or `argv`, where its own are published. The design is ARIADNE_SHELL.md 4.6. The command line needs
+no grant: the parent chooses what to pass.
 
 ---
 
@@ -3804,7 +3961,29 @@ entry warns. An entry is one of:
 - a **function** a program can call: a builtin, a stdlib function, a state intrinsic or a
   host verb (`Runtime::has_function`);
 - a **widget type**, built in (`slider_int`, `button`, …) or registered
-  (`register_widget_type`, a backend-native widget such as `stream_view`).
+  (`register_widget_type`, a backend-native widget such as `stream_view`);
+- a **grant token**, what a mounted document asks of the document that loads it rather than of
+  the host ([`grants.h`](../inc/cvc/ariadne/grants.h); the design is ARIADNE_SHELL.md 4.5):
+
+  | token | granted, the mounted document |
+  |---|---|
+  | `delegate.keys` | has its `on_key:` and `keys:` run for the keys it has the focus for (§6.8) |
+  | `delegate.pointer` | has its `on_pointer:` run for the pointer over its own windows |
+  | `delegate.signals` | has its `on_signal:` run for the signals passed on to it: an interrupt while it has the focus, a request to end always; `{delegate.signals: [SIGTERM]}` in `grants:` limits which |
+  | `extend.menubar`, `extend.context_menu`, `extend.settings` | may add to the parent's menus, right-click menus and Settings window (ARIADNE_SHELL.md SH9) |
+  | `extend.tray` | has its tray icons join the parent's tray |
+  | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent shares (SH9) |
+  | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
+  | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
+
+  A token holds when the document asked for it and the loading document granted it (`grants:`
+  on its `load:` or `mounts:` slot, §6.3, §6.8); `(has? NAME)` answers per mount, in programs, in
+  `init:` and in reactive expressions. A required token not granted fails the load, or refuses a
+  `mounts:` entry, naming it ("it requires what it is not granted: delegate.keys"); an optional
+  one leaves `(has? ...)` false, without a warning. A token the document did not ask for is not
+  given, except the two every mount has had, `extend.tray` and `extend.settings`, granted by
+  default. Alone, the outermost document holds every `delegate.*` and `extend.*` token and
+  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token.
 
 Whether or not `requires:` is there, the load also reads every program (`init:`, the
 `on_*:` handlers and each widget's `on:` / `on_click:` / … programs). Any function a
@@ -3935,8 +4114,16 @@ How each backend does it:
   window stays where the wheel left it: a click there focuses a widget without jumping to it.
   Tab and the arrows move the focus and the window follows it again. The wheel over a window
   that fits, or over the background, is left to the host and the document (`on_pointer:`), as
-  before. On the tvision desktop the wheel over a window's body scrolls it the same way.
-  `ariadne_ftxui_test`'s `TheWheelScrolls*` tests turn it.
+  before. On the tvision desktop the wheel over a window scrolls it the same way, whether or
+  not it is the window in front (libcvc 4.0.11; before it, the window in front took the wheel
+  wherever the pointer was). There the scroll bars are tvision's own, on the window's frame: a
+  vertical one in its right edge when the body is taller than the window, a horizontal one in
+  its bottom edge when it is wider, each with its arrows, its track and a thumb to drag. A
+  window narrower than its body scrolls sideways under that bar instead of cutting the body off,
+  and a sideways turn of the wheel moves it. After a bar or the wheel moves the body it stays
+  there until Tab or an arrow key moves the focus.
+  `ariadne_ftxui_test`'s `TheWheelScrolls*` and `AHostScrollBar*` tests turn it, and
+  `ari_run_wheel_scroll_*` on a real terminal.
   On the tvision desktop, tvision's frame holds the window, and the host sizes that frame on every
   walk, in each axis: the document's size where it gave one, else the content's. That stops when
   the user resizes the window (the frame's corner, Ctrl-F5 then Shift and the arrows, or the zoom
@@ -5321,6 +5508,27 @@ stale maps. A document may have only `scenes:`, and then the main view is empty.
 `examples/ariadne/documents/viewer_scenes.ari` has three scenes (day, night, a studio) built from
 the same assets.
 
+**Scenes of mounted documents.** A document mounted with `load:` (§6.3) or in a `mounts:` slot
+(§6.8) keeps its scene ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.3). The host realizes it as
+a SceneGraph of its own at the mount's sub-prefix: its nodes at
+`<sub>.graphics.root.children.<node>`, its physics at `<sub>.physics`, its `scenes:` at
+`<sub>.scenes.<id>`, its camera at `<sub>.viewers.main.camera`, every bind in it resolved under the
+sub-prefix, as when it runs alone. Its own viewports (in its own windows) show its scene and its
+`scenes:`, as alone. Its scene window shows it: a window in the mount's tree, titled by its name,
+in which the scene's own renderer (its lights, its background, its shadows, its `volren` nodes)
+draws into the window's texture. A viewport anywhere else shows it with
+`scene: { mount: <as> }`, the document mounted as `<as>` in the viewport's scope: a further view,
+which mirrors the scene's own viewport, its camera `<sub>.viewers.<view>.camera`. Views of a
+mounted scene are named after the mount, so two documents' views of one name never meet.
+`fill: true` makes a viewport as wide and as tall as the rest of its window (the scene window's
+does).
+
+Only cvcGL's windowed host draws a mounted document's scene. `ari` on FTXUI or tvision has no scene
+adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene, and a `load:` runs
+without its scene, with a warning. arigl's terminal scene (TerminalScene) draws only the document's
+own scene, and ignores a mounted one with a warning. Either way the mount's scene window stays
+hidden (`<sub>.ariadne.scene` stays 0), and the Windows menu does not list it.
+
 **Groups in one scene.** Where the "scenes" should share the lights and the shadows, make them
 tagged groups of one scene. `main_view: { show: [...], hide: [...] }` in `scene:` picks the groups
 the main view draws, as a viewport's `show:` / `hide:` do, and the main camera is framed on them.
@@ -6484,16 +6692,61 @@ captures `init:` and `on_tick:` onto the mount wrapper (`Widget::init_script`,
 `Widget::state_seeds`, is written at the sub-prefix just before its `init:`. So a module can own a
 loop, a request poller say, and be tested on its own with `ari test` (§13).
 
-`on_key:`, `on_pointer:` and `on_signal:` stay the outermost document's. A fragment that declares
-one loads with a warning, and the handler is ignored. Raw input and signals belong to the
-document, not to whatever it mounts: a module that saw every key could read what is typed into
-the parent's fields, and two modules could not both decide what Ctrl-C does. A module reacts to its
-own widgets. When it needs more, the parent handles the event and passes on what the module needs
-through a `link:` hole, which the module's `on_tick:` can read.
+`on_key:`, `on_pointer:` and `on_signal:` are the outermost document's unless a module asks for
+them and its parent grants them. Raw input and signals belong to the document, not to whatever
+it mounts: a module that saw every key could read what is typed into the parent's fields, and two
+modules could not both decide what Ctrl-C does. A module reacts to its own widgets. When it needs
+more, it asks in its `requires:` for a grant token (§5.7), and the `load:` grants it:
+
+```yaml
+root:
+  - load: fe_lab.ari
+    grants: [delegate.keys, {delegate.signals: [SIGTERM, SIGHUP]}]   # what it may take
+    deny: [extend.tray]                                              # ... or not (a default)
+    argv: [--preset, bone]                                           # its command line (§5.6)
+```
+
+- `grants:` lists tokens, or `{delegate.signals: [...]}` and `{net.origin: [...]}` to grant only
+  those signals or origins. With none, the module is granted `extend.tray` and `extend.settings`,
+  as every loaded application has had; `grants: []` gives nothing; `deny:` takes tokens away.
+  A module grants its own loads only what it holds, so a grant never widens down the tree. An
+  unknown token warns.
+- A module that holds `delegate.keys` has its `on_key:` and its `keys:` bindings (at its own
+  `keys.<id>`) run for the keys it has the focus for, `delegate.pointer` its `on_pointer:` for the
+  pointer over its own windows, `delegate.signals` its `on_signal:` for the signals passed on to
+  it (§6.8 says which, and when). Without the token each is ignored with a warning, as before.
+- `argv:` is the module's command line, parsed by its own `args:` block (§5.6).
+
+The parent's input still comes first: its `on_key:` sees every key, and a key one of its `keys:`
+bindings has never reaches a module. The parent can also pass on what the module needs through a
+`link:` hole, which the module's `on_tick:` can read.
 
 A module with a `menubar:` of its own is an application: its bar becomes one menu of the outer
 bar, with Restart and Quit, and its tray icons join the outer tray (§5.25). The loader names it
 by the fragment's `meta.name` (`Widget::app_name`), else by the mount id.
+
+A module keeps its scene ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.3, 4.4). The loader
+carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mount_scene`,
+[`mount_scene.h`](../inc/cvc/ariadne/mount_scene.h)); its `keys:` are its grants' (above):
+
+- **Its datasets** are bound at its sub-prefix (`<sub>.data.<name>`, relative to its own
+  directory) as it is first drawn, just before its `state:` and `init:`, so `init:` reads their
+  status as a document's does. A dataset whose URI is an argument is not loaded: only the
+  outermost document takes arguments.
+- **Its scene** is realized at its sub-prefix by a host with a scene (§5.18, *Scenes of mounted
+  documents*) and shown in its scene window, a window the loader adds to the module's tree
+  (`tree.ariadne_scene`, titled by its name), shown once the scene is realized
+  (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so; the main view is SH6's. A
+  host with no scene warns that it ignores it. A repeated `load:`'s scene is not drawn (each
+  instance would need a scene of its own), with a warning.
+- **Its world** steps on a world clock of its own, at its `clock: hz`, else at the rate of the
+  clock above it (the document's). The clock is the app's, kept by the sub-prefix
+  ([`scene_clocks.h`](../inc/cvc/core/scene_clocks.h): `cvc::scene_clock(app, prefix)` is the
+  clock of the scene at a prefix or the nearest one above it), so its physics, animations and
+  `sim.*` keys (at `<sub>.sim.*`) are its own. It keeps stepping while its scene is drawn nowhere,
+  unless `in_background: hold`: then it stops while its scene window is closed or collapsed and no
+  other view of it is drawn, and goes on when one is. Its `on_tick:` and actions run either way.
+- **Its keys** are carried for when it is granted the keyboard (SH7); they are not bound yet.
 
 To mount documents while the document runs, picked by the user or a program, use a `mounts:`
 slot (§6.8).
@@ -6552,6 +6805,7 @@ copy (a libcvc checkout's `src/cvc/ariadne`). Each binds state keys a C++ object
 | `contour_tiler` | a `contour_lab` node (§5.4; args `node`, default `contours`, `title`, `id` and `slices`, the slice range's slider end): the component picker, the slice range, the tiler's parameters, Tile, Stop and Load, and a progress bar naming the slice pair |
 | `scene_view` | a window holding a view of the scene (the `viewport` widget, §5.18), from a camera of its own or a named one (args `view`, `scene`, `show`, `hide`, `mode`, `camera`, `chrome`, `shadows`, `caption`, `width`, `height`, `title`, `id`) |
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
+| `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
 | `transfer_function`, `transfer_function_editor` | any node's `transfer_function` model (args `node`, `id`): the ColorTable2 editor with histogram / contour spectrum / contour tree layers — see [`TRANSFER_FUNCTIONS.md`](TRANSFER_FUNCTIONS.md) |
 | `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
@@ -6774,6 +7028,7 @@ root:
   - mounts: shell.apps                 # one mount per child of shell.apps
     allow: { bind: shell.allow }       # the URI prefixes that may be mounted; empty: any
     catalog: { bind: shell.catalog_uris }   # the documents that run as the local principal
+    in_background: { bind: shell.settings.hold_background }   # run, hold, or a key holding one
 ```
 
 Each child of the key is an entry:
@@ -6785,14 +7040,21 @@ shell.apps.<id>.catalog           1: one of the document's catalog, run as `loca
 shell.apps.<id>.budget.steps      its budget, when not its principal's default (below)
 shell.apps.<id>.budget.time
 shell.apps.<id>.budget.memory
+shell.apps.<id>.background        run or hold: its world while its scene is drawn nowhere
+shell.apps.<id>.grants            the grant tokens it gets, picked from the slot's (below)
+shell.apps.<id>.argv              its command line (§5.6)
 shell.apps.<id>.net_policy        a local application's own network (§10.3 "Per principal"):
 shell.apps.<id>.credential_store    a --net-policy file, a --credential-store and an
 shell.apps.<id>.e2ee_store          --e2ee-store SPEC, read as it opens
 ```
 
 and the Runtime writes back `status` (`open`, `refused`, `closed`), `error` (why it was
-refused), `principal` and `name`. `<id>` is a state key segment (`[A-Za-z0-9_]`, not starting
-with a digit). `view`, `background`, `grants` and `argv` are SH3, SH6 and SH7's.
+refused), `principal`, `name`, `holds` (the grant tokens it holds) and `net_origins` (the
+origins it reaches beyond its principal's), the last two comma-separated. `<id>` is a state key
+segment (`[A-Za-z0-9_]`, not starting with a digit). `background` is the slot's `in_background:`
+when the entry says neither run nor hold (that a value, or a key holding `hold` or a true value;
+else run). `view` is SH6's. `grants` and `argv` are each a value split at spaces (and, for
+`grants`, commas) or a child per item (`argv.0`, `argv.1`, ...).
 
 - **Mounting.** When an entry with a `uri` appears, the Runtime asks its host's loader for the
   document. The loader resolves and parses it as `load: <uri>` with `as: <id>` and its `args:`
@@ -6828,8 +7090,44 @@ with a digit). `view`, `background`, `grants` and `argv` are SH3, SH6 and SH7's.
   naming what is missing: a `requires:` entry this host lacks, a function a program calls that it
   does not provide, or `gl.scene` for a document with a `scene:` on a host that draws none. An
   optional entry this host lacks is not refused: the document said it copes. A mount's scene is
-  not drawn yet (SH3).
+  drawn as a `load:` module's is (§6.3): realized as it opens, taken down as it closes.
 - **Limits.** At most 256 open mounts and 32 levels of them, as a document's `load:`s.
+- **Grants** (§5.7, ARIADNE_SHELL.md 4.5). The slot's `grants:` (and `deny:`), written as a
+  `load:`'s are (§6.3), is the most any of its applications may get; without one, `extend.tray`
+  and `extend.settings`. An entry's own `grants` picks from it: a token the slot does not grant
+  is left out. What the slot's document does not hold itself is not passed on. A document that
+  requires a token it is not granted is refused, naming it; its entry's `holds` lists what it
+  holds. An entry whose `grants` change is closed and opened again with them, resumed (its
+  `init:` not run again).
+- **Argv** (§5.6, ARIADNE_SHELL.md 4.6). An entry's `argv` is parsed by the document's `args:`;
+  `argv` and `args.*` are published under its sub-prefix before its `init:` runs. A bad one
+  refuses it, with its usage in `error` and in the feed. An entry whose `argv` changes is closed
+  and opened again as a new run, its `state:` written and its `init:` run.
+- **Input and signals** (ARIADNE_SHELL.md 4.6). The document's own come first: its `on_key:` sees
+  every key, a key one of its `keys:` bindings has never reaches an application, and its
+  `on_signal:`, when it has one, takes a signal over. Then:
+  - a key goes to at most one application, the one with the focus, when it holds
+    `delegate.keys` (its `on_key:`, and its `keys:` bindings at its own `keys.<id>`; the release
+    goes where the press went). None goes to an application while a text field outside it has the
+    keyboard (`Backend::item_has_keyboard`), nor while the Keys window waits for a key;
+  - the focus is the application whose window has it (`Backend::window_focused`: in ImGui the
+    focused window; in FTXUI the window holding the focused widget, else the one last clicked or
+    raised; in tvision the desktop's current window): it moves off every application when the
+    focus goes to the document's own window or to none. A program of the document's sets it with `(app-focus AS)`, until the focused window
+    changes. The document reads it at `ariadne.focus` (`includes.<id>`, "" for none);
+  - the pointer over an application's window (`Backend::window_hovered`) goes to its
+    `on_pointer:` when it holds `delegate.pointer`; a button's moves and release go where it went
+    down. Over the main view it goes to the front application's (SH6);
+  - without an `on_signal:` of the document's own, an interrupt (SIGINT, SIGQUIT) goes to the
+    focused application, which takes it over (the host does not end), and a request to end
+    (SIGTERM, SIGHUP, ...) to every application holding `delegate.signals` for it: their handlers
+    run in the next drain, and the host's default still ends the shell. With one, it passes a
+    signal on itself with `(app-signal AS NAME)`.
+
+  A host whose UI takes an event (arigl, where ImGui wants it; `ari`, where FTXUI or tvision
+  used it) posts it with `InputEvent::ui`: never the document's own, it can still reach the
+  application that has the focus or the window.
+  A static `load:` granted the tokens takes input the same way, focused by `(app-focus <its as>)`.
 
 **The verbs.** A document's own programs open and close entries in its first `mounts:` slot:
 
@@ -6839,6 +7137,10 @@ with a digit). `view`, `background`, `grants` and `argv` are SH3, SH6 and SH7's.
                             apps/counter.ari, numbered when taken), and an entry already open on
                             the same URI is returned as it is
 (app-close AS)              remove the entry: the mount closes at the next frame. #t when there was one
+(app-focus AS)              give the keyboard focus to application AS (an entry of the slot, else
+                            the document's load: of that id); "" takes it off every one
+(app-signal AS NAME)        pass signal NAME ("SIGTERM") on to AS's on_signal:, when it holds
+                            delegate.signals for it
 ```
 
 A mounted document's programs get a `PermissionError`: opening others needs a grant
@@ -6925,7 +7227,8 @@ Widgets and scene binds use the same rule, which is why a widget `bind:` and a s
 
 **Grid sizes (§11.4).** A grid the user can resize keeps its sizes under its id, the way a
 window keeps `tree.<id>.geometry`: a row split's pane heights in `tree.<id>.tracks`, a
-resizable table's column widths in `tree.<id>.columns`. A grid's id is its `id:`, else its
+resizable table's column widths in `tree.<id>.columns`. A `type: table` (*Tables* in §5.3) is
+such a grid: its columns' widths persist the same way, under the table's id. A grid's id is its `id:`, else its
 `label:`, else one the walk makes from where the grid sits in the document (`~0_2_1`, the child
 index at each level), so two unnamed grids in one window never share a backend table or a key.
 That id moves when the document's structure above the grid changes, so give a grid whose sizes
@@ -9552,10 +9855,14 @@ below (G17–G21 in the internal gap report) are tracked for reconciliation.
   scene needs a cvcGL build and a GL that works offscreen (X, EGL or OSMesa). On a Kitty terminal a
   scene that keeps moving sends a frame per change (up to `max_image_pixels`), and on a Sixel one
   every frame, so a remote session is better off with half-blocks (`--graphics color`).
-- **`load:` `prefix:` / `reload:` and §12.2 sub-scene mounting are not yet parsed** at the
-  loader; only sub-UI `load:` is landed ([`loader.cpp`](../src/cvc/ariadne/loader.cpp)). A
-  loaded document's `scene:`, `scenes:`, `data:`, `assets:` and `keys:` are dropped. The shell
-  design ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md)) proposes keeping them.
+- **`load:` `prefix:` / `reload:` are not yet parsed** at the loader
+  ([`loader.cpp`](../src/cvc/ariadne/loader.cpp)). A loaded document keeps its scene, datasets and
+  keys (§6.3), but its `keys:` are not bound (SH7), its `world:` block (vehicles) is not read,
+  and its scene is drawn only by a host with a scene adapter (arigl and the other cvcGL hosts); a
+  host without one runs no world for it. A node type that reads `app.world_clock()` itself rather
+  than `cvc::scene_clock(app, its prefix)` times a mounted scene by the document's clock: cvcGL's
+  water, weather, L-system, world, swarm and vehicle nodes look theirs up, while a `nav_swarm`
+  node's own navigator (`scene_swarm.cpp`) still steps on the app's clock.
 - **No DSL-visible future from the pycvc async layer.** Both `register_async_fn` and
   `register_async_coro` self-park; there is no gather/join to launch *N* Python async
   calls concurrently from one process (the net verbs' `-async` futures do offer this).
@@ -9640,8 +9947,10 @@ Measured in CI (2026-10-20):
   their edges differently, and the volume grids' texel edges land a pixel apart. On
   volume_grid_quad the Probe tab's Min/Max text differs too: the bunny SDF's range is one float32
   ulp apart on the arm64 runner (`-26.27533721923828` against llvmpipe's `-26.275339126586914`).
-- So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking` and those eight have
-  `<name>.macos.png` goldens, and macOS compares them against its own renderer.
+- scene_windows (2026-11-27) had 759 pixels beyond 40, at the edges of the shapes and of the
+  volren in its two windows.
+- So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight and `scene_windows`
+  have `<name>.macos.png` goldens, and macOS compares them against its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.
@@ -9787,6 +10096,12 @@ time fails it too.
 `--prefix`, `--component-path` and `--image` work as for `snapshot`. A document has no command
 line of its own under `ari test`: an `args:` block's arguments take their defaults. Flags go
 before the first document.
+
+`--mounted` runs each document as an application instead: the one entry of a shell document made
+for the run, whose `mounts:` slot grants it what it would hold alone (every `delegate.*` and
+`extend.*` token and `net.origin`, §5.7). Its tests run in its scope, once it has opened; a
+refusal, or a warning its load posts, fails it. A document that passes both ways runs the same in
+a shell as on its own (ARIADNE_SHELL.md 4.5, `src/ari/tests/grants_component.ari`).
 
 The output is one line per document, then what failed, one line each, and a summary:
 

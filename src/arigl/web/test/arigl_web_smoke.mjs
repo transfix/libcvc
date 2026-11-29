@@ -479,6 +479,12 @@ const PIXELS = 'window.__pixels = {shown: 0, missing: 0, px: 0}; setInterval(() 
   '}, 50);';
 // Two seconds of the picture with no sample missing it.
 const steady = p => !!p && p.shown >= 40 && p.missing === 0;
+// xterm.js's image addon decodes an iTerm2 picture with createImageBitmap, and xterm.js parses
+// nothing more of that write until it resolves. SLOW_DECODE makes each decode take 150 ms, longer
+// than a frame, so a render due in the meantime would always land in that wait.
+const SLOW_DECODE = 'const decode = window.createImageBitmap.bind(window);' +
+  ' window.createImageBitmap = (...a) =>' +
+  ' new Promise(r => setTimeout(r, 150)).then(() => decode(...a));';
 const asAgent = (ua, touch) =>
   `Object.defineProperty(Navigator.prototype, 'userAgent', {get: () => ${JSON.stringify(ua)}});` +
   `Object.defineProperty(Navigator.prototype, 'maxTouchPoints', {get: () => ${touch}});`;
@@ -705,6 +711,18 @@ if (fs.existsSync(path.join(WEB, 'ari.html'))) {
       name: 'ari: a config asking for iTerm2 pictures gets them in pixels, every draw',
       url: `${ORIGIN}/apps/pix/ari.html`,
       inject: PIXELS,
+      check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels),
+      report: v => [`image layer: ${JSON.stringify(v.pixels)}`],
+    },
+    // While xterm.js waits for a picture's decode, a render that was already due (the last
+    // write's) draws the repaint, which dropped the old picture's cells, without the new picture.
+    // That happened now and then on a CI runner (2 of 304 samples). The page writes the next frame
+    // only once xterm.js has drawn the last, so nothing is due during the wait, however long the
+    // decode takes.
+    {
+      name: 'ari: iTerm2 pictures show every draw when each takes longer than a frame to decode',
+      url: `${ORIGIN}/apps/pix/ari.html`,
+      inject: PIXELS + SLOW_DECODE,
       check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels),
       report: v => [`image layer: ${JSON.stringify(v.pixels)}`],
     },
