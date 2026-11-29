@@ -1096,11 +1096,73 @@ SceneViews::hit_fields(const PickHit &hit, const std::string &scene) const {
           {"k", ijk(2)},
           {"value", hit.voxel ? num(hit.value) : ""},
           {"axis", hit.plane && hit.axis >= 0 && hit.axis < 3 ? axes[hit.axis] : ""},
-          {"tags", tags}};
+          {"tags", tags},
+          {"app", app_of(scene)}};
+}
+
+std::string SceneViews::app_of(const std::string &scene) const {
+  if (scene.rfind("mount:", 0) != 0)
+    return std::string(); // the document's own scene, or one of its scenes:
+  const std::string sub = scene.substr(
+      6, scene.find('/') == std::string::npos ? std::string::npos : scene.find('/') - 6);
+  const std::string &doc = view_->scene().getStatePrefix();
+  const std::string sep = cvc::state::SEPARATOR;
+  if (doc.empty())
+    return sub;
+  if (sub.size() > doc.size() + sep.size() && sub.compare(0, doc.size(), doc) == 0 &&
+      sub.compare(doc.size(), sep.size(), sep) == 0)
+    return sub.substr(doc.size() + sep.size());
+  return sub;
+}
+
+void SceneViews::set_front(const std::string &scene) { front_ = scene; }
+
+std::string SceneViews::own_viewport(const std::string &scene) const {
+  for (const auto &kv : views_)
+    if (kv.second->own_viewport && kv.second->scene == scene)
+      return kv.second->vp->name();
+  return std::string();
+}
+
+void SceneViews::place_front() {
+  if (front_.empty() || view_->isClosed())
+    return;
+  View *v = view_for("main", front_, true);
+  if (!v)
+    return; // its scene is not realized (yet, or any more)
+  Viewport &vp = *v->vp;
+  if (vp.textured())
+    vp.setTextureSize(0, 0); // into the window's frame, under every window
+  static const double whole[4] = {0.0, 0.0, 1.0, 1.0};
+  bool moved = false;
+  for (int i = 0; i < 4; ++i)
+    moved = moved || std::fabs(whole[i] - v->region[i]) > 1e-9;
+  if (moved) { // setRegion writes the layout to state, so only when it moves
+    vp.setRegion(whole[0], whole[1], whole[2], whole[3]);
+    std::copy(whole, whole + 4, v->region);
+  }
+  if (!vp.visible())
+    vp.setVisible(true);
+  v->fresh = false;
+  v->drawn = true;
 }
 
 std::vector<std::pair<std::string, std::string>> SceneViews::main_pick_fields() const {
 #ifdef CVC_ENABLE_IMGUI
+  // An application in front (ARIADNE_SHELL.md 4.4): the main view shows its scene, from its own
+  // viewport, so the pick is in that scene, as its scene window's would be.
+  if (!front_.empty())
+    for (const auto &kv : views_)
+      if (kv.second->own_viewport && kv.second->scene == front_) {
+        const ImGuiIO &io = ImGui::GetIO();
+        PickHit hit;
+        pick_at(*kv.second, io.MousePos.x * io.DisplayFramebufferScale.x,
+                (io.DisplaySize.y - io.MousePos.y) * io.DisplayFramebufferScale.y, hit);
+        std::vector<std::pair<std::string, std::string>> f = hit_fields(hit, front_);
+        f.emplace_back("view", "main");
+        f.emplace_back("mods", pointer_mods());
+        return f;
+      }
   vtkRenderer *ren = view_->renderer();
   SceneSlot slot;
   if (!ren || !scenes_ || !scenes_("", slot))
@@ -1268,6 +1330,7 @@ SceneViews::View *SceneViews::view_for(const std::string &name, const std::strin
 
 void SceneViews::end_walk() {
   walked_ = true;
+  place_front(); // the application in front: its own viewport, the whole frame (4.4)
   // The scenes a view drew (a mount's world that holds in the background follows it), and the
   // scenes' own viewports a scene window drew, at the window's size.
   drawn_scenes_.clear();
@@ -1391,6 +1454,15 @@ void SceneViews::update(double dt) {
     if (!walked && v.vp->visible())
       v.vp->setVisible(false);
     prepare(v, dt);
+  }
+  // The application in front is drawn with or without a walk: it is the main view (4.4).
+  if (!walked && !front_.empty()) {
+    place_front();
+    for (auto &kv : views_)
+      if (kv.second->own_viewport && kv.second->scene == front_) {
+        drawn_scenes_.insert(front_); // its world runs while it is the main view
+        kv.second->drawn = false;     // as end_walk leaves every view
+      }
   }
 
   // The named cameras: each framed on its whole scene the first time a view shows it, then moved
@@ -1609,6 +1681,12 @@ void SceneViews::register_widget() {
         std::string named = scene; // as the document names it, for the message below
         if (own) {
           scene = "mount:" + scope;
+          // In the main view (4.4): its own viewport draws the whole frame, not this window's
+          // texture. Its window is hidden then; this keeps one that a document shows anyway empty.
+          if (scene == front_) {
+            ImGui::TextDisabled("[in the main view]");
+            return {};
+          }
         } else if (const ari::Value *sv = w.props.find("scene"); sv && sv->is_map()) {
           const std::string as = sv->str("mount");
           named = "mount: " + as;
