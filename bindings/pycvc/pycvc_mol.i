@@ -11,6 +11,7 @@
 //   d = pycvc.blur(app, m, resolution=2.0, blobbiness=-0.5) # a volume
 //   q = pycvc.blur(app, m, function="charge")               # or the hydrophobicities; box=[...]
 //   d, r, g, b = pycvc.blur_with_colors(app, m, color_by="chain")  # or colors=[(r, g, b), ...]
+//   f = pycvc.ses(app, m, probe_radius=1.4, dims=[96, 96, 96])     # the SES at f = probe_radius
 //
 // An enum keyword takes its name as text (style="cartoon", color_by="chain", radii=
 // "solvent_enlarged"), or the constant (pycvc.view_style_cartoon). The long ones (read and write,
@@ -22,6 +23,7 @@
 #include <cvc/mol/blur.h>
 #include <cvc/mol/groups.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/mol/ses.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 
@@ -78,6 +80,11 @@ namespace std {
 %ignore cvc::mol::blur_weight;
 %ignore cvc::mol::blur_with_colors;
 %ignore cvc::mol::blur_with_colors_job;
+%ignore cvc::mol::ses_stepper;
+%ignore cvc::mol::ses;
+%ignore cvc::mol::ses_job;
+%ignore cvc::mol::sphere_patch_distance;
+%ignore cvc::mol::ses_region;
 %ignore cvc::mol::blur_colors;
 %ignore cvc::mol::colored_density::density;
 %ignore cvc::mol::colored_density::colors;
@@ -125,6 +132,8 @@ namespace std {
 %naturalvar cvc::mol::group_tree::groups;
 %naturalvar cvc::mol::blur_params::dims;
 %naturalvar cvc::mol::blur_params::box;
+%naturalvar cvc::mol::ses_params::dims;
+%naturalvar cvc::mol::ses_params::box;
 %naturalvar cvc::mol::view_params::b_range;
 
 // pycvc.view_params is cvc::lod's.
@@ -133,10 +142,12 @@ namespace std {
 %include "cvc/mol/molecule.h"
 %include "cvc/mol/blur.h"
 %include "cvc/mol/view.h"
+%include "cvc/mol/ses.h"
 %include "cvc/mol/groups.h"
 %include "cvc/mol/torsions.h"
 PYCVC_PARAM_TABLE(molecule_read_params, cvc::mol::molecule_read_params)
 PYCVC_PARAM_TABLE(blur_params, cvc::mol::blur_params)
+PYCVC_PARAM_TABLE(ses_params, cvc::mol::ses_params)
 PYCVC_PARAM_TABLE(molecule_view_params, cvc::mol::view_params)
 
 %extend cvc::mol::molecule {
@@ -265,6 +276,7 @@ PYCVC_MOL_FILE(write_molecule)
 PYCVC_MOL_LONG(_build_view)
 PYCVC_MOL_LONG(_blur)
 PYCVC_MOL_LONG(_blur_with_colors)
+PYCVC_MOL_LONG(_ses)
 PYCVC_MOL_LONG(pycvc_blur_weight)
 PYCVC_MOL_LONG(cvc::mol::torsions)
 PYCVC_MOL_LONG(cvc::mol::build_group_tree)
@@ -311,6 +323,12 @@ cvc::mol::colored_density _blur_with_colors(std::shared_ptr<cvc::app> app,
     throw std::invalid_argument("blur_with_colors: app is None");
   return cvc::mol::blur_with_colors(*app, m, p, pycvc::rgb8s(colors));
 }
+cvc::volume _ses(std::shared_ptr<cvc::app> app, const cvc::mol::molecule &m,
+                 const cvc::mol::ses_params &p) {
+  if (!app)
+    throw std::invalid_argument("ses: app is None");
+  return cvc::mol::ses(*app, m, p);
+}
 // pycvc.blur_weight(atom, "charge"): the weight the atom's blob carries under that function.
 double pycvc_blur_weight(const cvc::mol::atom &a, const std::string &function) {
   cvc::mol::blur_function f{};
@@ -354,6 +372,13 @@ def blur(app, molecule, params=None, **keywords):
     """A molecule's density as a volume (cvc::mol::blur, TexMol's GOABlur): blur(app, m,
     resolution=2.0, blobbiness=-0.5) or with a blur_params."""
     return _blur(app, molecule, _params_from(blur_params, params, keywords, "blur"))
+
+
+def ses(app, molecule, params=None, **keywords):
+    """A molecule's solvent-excluded surface as a distance field (cvc::mol::ses, TexMol's
+    SkinRegion2): its isosurface at probe_radius is the SES. ses(app, m, probe_radius=1.4,
+    dims=[96, 96, 96]) or with a ses_params."""
+    return _ses(app, molecule, _params_from(ses_params, params, keywords, "ses"))
 
 
 def _flat_colors(colors):

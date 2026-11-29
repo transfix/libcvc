@@ -237,6 +237,17 @@ def test_the_blur_functions_box_and_colours():
     assert g2.max_value() == 0 and b2.max_value() == 0
 
 
+def test_the_ses():
+    f = pycvc.ses(app, grl, dims=[24, 24, 24])
+    assert (f.XDim(), f.YDim(), f.ZDim()) == (24, 24, 24)
+    assert abs(f.min_value() - (-1.4)) < 1e-6 and f.max_value() > 1.4  # outside; inside the SES
+    raises(ValueError, pycvc.ses, app, grl, probe_radius=-1.0)
+    raises(ValueError, pycvc.ses, app, grl, dims=[1, 2])
+    job = pycvc.ses_job(app, grl, dims=[24, 24, 24])
+    g = job.run(budget=4096)
+    assert g.XDim() == 24
+
+
 def test_the_gil_is_released():
     ticks = [0]
     stop = threading.Event()

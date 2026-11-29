@@ -2886,6 +2886,18 @@ TEST_F(CvcCliTest, MolBlurWritesADensity) {
   EXPECT_NE(std::string::npos, bad.output.find("blobbiness")) << bad.output;
 }
 
+// T1 part 2: the SES field.
+TEST_F(CvcCliTest, MolSesWritesAField) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  auto r = cvc("mol-ses \"" + in + "\" \"" + path("s.rawiv") + "\" --dims 20,20,20");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("SES field of 12 atoms")) << r.output;
+  auto bad = cvc("mol-ses \"" + in + "\" \"" + path("b.rawiv") + "\" --probe-radius=-1");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("probe")) << bad.output;
+}
+
 // T1 part 2: what the blobs carry, and a coloured map's four variables.
 TEST_F(CvcCliTest, MolBlurFunctionsAndColour) {
   const std::string in = path("pep.pdb");

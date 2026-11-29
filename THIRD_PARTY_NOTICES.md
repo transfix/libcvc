@@ -1345,6 +1345,8 @@ https://creativecommons.org/publicdomain/zero/1.0/. The repository asks that the
 - `src/cvc/tests/data/texmol-goldens/blur/1grl*` -- TexMol's blur maps of it (the electron
   density, the hydrophobicities, the table's charges, an explicit box) and the atoms TexMol's
   parser read from it (`tools/texmol-goldens`), for the blur's parity test.
+- `src/cvc/tests/data/texmol-goldens/ses/1grl*` -- TexMol's solvent-excluded surface field of it
+  (SkinRegion2), for `cvc::mol::ses`'s parity test.
 - `tools/volrover-goldens/inputs/secondary/1grl.pts` -- the isosurface of its blur map, and
   `src/cvc/tests/data/volrover-goldens/secondary/1grl.*`, what the legacy SecondaryStructures
   found on it, for the port's parity test.

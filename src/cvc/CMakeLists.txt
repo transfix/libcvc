@@ -369,6 +369,7 @@ set(SOURCE_FILES
   mol/groups.cpp
   mol/molecule.cpp
   mol/molecule_intrinsics.cpp
+  mol/ses.cpp
   mol/torsions.cpp
   mol/view.cpp
   volume/point_classes.cpp
@@ -701,7 +702,8 @@ endif()
 # moves densities by up to 5e-5 relative (on MSVC, /fp:contract /arch:AVX2 gives the same misses),
 # so it is built without contraction. MSVC's /fp:strict, libcvc's default there, never contracts.
 if(NOT MSVC)
-  set_source_files_properties(mol/blur.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  set_source_files_properties(mol/blur.cpp mol/ses.cpp PROPERTIES COMPILE_OPTIONS
+                              "-ffp-contract=off")
 endif()
 
 # Architectural rule (roadmap §14.4): the cvc::world generator library is a FILE

@@ -75,3 +75,28 @@ if(MSVC)
 else()
   target_compile_options(parser_legacy PRIVATE -w -ffp-contract=off)
 endif()
+
+# ses_legacy: SkinRegion2 and SphericalPatch, the solvent-excluded surface's field (cvc::mol::ses's
+# A/B). GOABlur.cpp is there for getTime, which SkinRegion2 calls.
+add_executable(ses_legacy ses_driver.cpp
+  ${_pdbparser}
+  ${_usefulmath}
+  ${TEXMOL_DIR}/src/Utility/utility.cpp
+  ${TEXMOL_DIR}/src/ByteOrder/ByteSwapping.cpp
+  ${TEXMOL_DIR}/src/ColorManager/Color.cpp
+  ${TEXMOL_DIR}/src/ColorManager/ColorGenerator.cpp
+  ${TEXMOL_DIR}/src/ColorManager/PastelColorGenerator.cpp
+  ${TEXMOL_DIR}/src/SimpleVolumeData/SimpleVolumeData.cpp
+  ${TEXMOL_DIR}/src/Blurmaps/GOABlur.cpp
+  ${TEXMOL_DIR}/src/Blurmaps/SkinRegion2.cpp
+  ${TEXMOL_DIR}/src/SphericalPatchIntersections/SphericalPatch.cpp
+  ${CMAKE_CURRENT_BINARY_DIR}/get_bounding_box.cpp)
+target_include_directories(ses_legacy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shim ${TEXMOL_DIR}/inc)
+if(WIN32)
+  target_compile_definitions(ses_legacy PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+endif()
+if(MSVC)
+  target_compile_options(ses_legacy PRIVATE /w /fp:precise)
+else()
+  target_compile_options(ses_legacy PRIVATE -w -ffp-contract=off)
+endif()

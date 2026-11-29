@@ -20,6 +20,7 @@
 #include <cvc/mol/blur.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/molecule_intrinsics.h>
+#include <cvc/mol/ses.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 #include <cvc/state/state.h>
@@ -124,6 +125,7 @@ protected:
     cvc::register_job_op(env, ictx, app, cvc::molecule_torsions_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_blur_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_colored_blur_op(GetParam()));
+    cvc::register_job_op(env, ictx, app, cvc::molecule_ses_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_view_op(GetParam()));
     const std::string f = kRepo + "/examples/data/molecules/1grl.pdb";
     std::ifstream in(f, std::ios::binary);
@@ -284,6 +286,24 @@ TEST_P(MoleculeIntrinsics, ColoredBlurIsTheBlurWithColours) {
   const int bad = run("(mol.colored-blur \"doc.mol\" (dict \"resolution\" 3.0))");
   ASSERT_TRUE(pump_until([&] { return finished(bad); }));
   EXPECT_NE(exit_error(bad).find("color"), std::string::npos) << exit_error(bad);
+}
+
+// T1 part 2: mol.ses is ses().
+TEST_P(MoleculeIntrinsics, SesIsTheSes) {
+  mol::ses_params p;
+  p.dims = {20, 20, 20};
+  const cvc::volume want = mol::ses(app, *m, p);
+  const int pid =
+      run("(state-data-set \"r.ses\" (mol.ses \"doc.mol\" (dict \"dims\" (list 20 20 20))))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  EXPECT_EQ(exit_error(pid), "");
+  const auto v = data<cvc::volume>("r.ses");
+  ASSERT_TRUE(v);
+  EXPECT_EQ(v->XDim(), 20u);
+  EXPECT_EQ((*v)(9, 10, 11), want(9, 10, 11));
+  const int bad = run("(mol.ses \"doc.mol\" (dict \"probe_radius\" -1.0))");
+  ASSERT_TRUE(pump_until([&] { return finished(bad); }));
+  EXPECT_NE(exit_error(bad).find("probe_radius"), std::string::npos) << exit_error(bad);
 }
 
 TEST_P(MoleculeIntrinsics, ViewAsyncGivesTheMeshes) {

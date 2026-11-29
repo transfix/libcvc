@@ -21,6 +21,8 @@ The goldens:
   <case>.rgb            with colour, the grid's colours (red, green, blue a byte each, x fastest)
   <case>.grid.txt       the grid's dims, then its box's min and max (%.9g)
   <case>.json           the case, the TexMol sha, the platform and the files' SHA-256
+  ses/<case>.f32        SkinRegion2's solvent-excluded surface field (ses_driver.cpp), with its
+                        .grid.txt and .json
   parser/1grl.tree.txt  the parser's group tree, a line a group, each residue with its phi and psi
                         (parser_driver.cpp), and 1grl.tree.json beside it
 
@@ -51,7 +53,8 @@ TEXMOL_URL = "https://github.com/transfix/TexMol.git"
 SPARSE = ["inc/PDBParser", "src/PDBParser", "inc/Blurmaps", "src/Blurmaps", "inc/Utility",
           "src/Utility", "inc/UsefulMath", "src/UsefulMath", "inc/SimpleVolumeData",
           "src/SimpleVolumeData", "inc/DPG", "inc/ByteOrder", "src/ByteOrder", "inc/ColorManager",
-          "src/ColorManager", "inc/TexMol"]
+          "src/ColorManager", "inc/TexMol", "inc/SphericalPatchIntersections",
+          "src/SphericalPatchIntersections"]
 MOLECULES = os.path.join(REPO, "examples", "data", "molecules")
 PDB = os.path.join(MOLECULES, "1grl.pdb")
 # name: (input, resolution in Å, blobbiness, blur_legacy's further arguments)
@@ -65,6 +68,10 @@ CASES = {
     "1grl_box": ("1grl.pdb", 2.0, -2.3442, ["--box", "-20", "-20", "-60", "30", "30", "0"]),
     "1pnx_n_charge": ("1pnx_n.pqr", 1.5, -2.3442, ["charge"]),
     "1pnx_n_colors": ("1pnx_n.pqr", 1.5, -2.3442, ["--colors"]),
+}
+# The SES field (ses_legacy): name: (grid points a side, probe radius in Å, depth)
+SES_CASES = {
+    "1grl_ses48": (48, 1.4, 3),  # TexMol's probe and depth
 }
 FUNCTIONS = {"atom_hydro": "per-atom hydrophobicity", "residue_hydro": "per-residue hydrophobicity",
              "charge": "charge (ELECTROSTATIC_POTENTIAL)"}
@@ -210,6 +217,8 @@ def main():
                                                    "texmol-goldens", "blur"))
     ap.add_argument("--parser-out", default=os.path.join(REPO, "src", "cvc", "tests", "data",
                                                           "texmol-goldens", "parser"))
+    ap.add_argument("--ses-out", default=os.path.join(REPO, "src", "cvc", "tests", "data",
+                                                       "texmol-goldens", "ses"))
     ap.add_argument("--check", action="store_true",
                     help="make the goldens in a scratch directory and compare them with --out")
     args = ap.parse_args()
@@ -220,10 +229,12 @@ def main():
     texmol = os.path.abspath(args.texmol) if args.texmol else fetch(sha, work)
     exe = build(texmol, work)
     parser_exe = build(texmol, work, "parser_legacy")
+    ses_exe = build(texmol, work, "ses_legacy")
 
     out = os.path.join(work, "check") if args.check else args.out
     parser_out = os.path.join(work, "check-parser") if args.check else args.parser_out
-    for d in (out, parser_out):
+    ses_out = os.path.join(work, "check-ses") if args.check else args.ses_out
+    for d in (out, parser_out, ses_out):
         if args.check and os.path.exists(d):
             shutil.rmtree(d)
         os.makedirs(d, exist_ok=True)
@@ -285,8 +296,29 @@ def main():
             json.dump(golden, f, indent=2)
             f.write("\n")
 
+    for case, (dim, probe, depth) in sorted(SES_CASES.items()):
+        prefix = os.path.join(ses_out, case)
+        run([ses_exe, PDB, str(dim), repr(probe), str(depth), prefix])
+        with open(prefix + ".json", "w", newline="\n") as f:
+            json.dump({
+                "library": "TexMol PDBParser + Blurmaps SkinRegion2 + SphericalPatch (the SES "
+                           "field, van der Waals radii)",
+                "texmol": sha,
+                "case": case,
+                "input": "examples/data/molecules/1grl.pdb",
+                "input_sha256": sha256(PDB, text=True),
+                "dims": [dim, dim, dim],
+                "probe_radius": probe,
+                "depth": depth,
+                "field_sha256": sha256(prefix + ".f32"),
+                "grid_sha256": sha256(prefix + ".grid.txt", text=True),
+                "made_by": "tools/texmol-goldens/make_goldens.py",
+                "platform": describe_platform(),
+            }, f, indent=2)
+            f.write("\n")
+
     if not args.check:
-        print("wrote the goldens to " + out + " and " + parser_out)
+        print("wrote the goldens to " + out + ", " + parser_out + " and " + ses_out)
         return
     problems = []
     why = trees_differ(tree, os.path.join(args.parser_out, "1grl.tree.txt"))
@@ -307,6 +339,14 @@ def main():
                                 os.path.join(args.out, case + ".rgb"))
             if why:
                 problems.append(case + ".rgb: " + why)
+    for case in sorted(SES_CASES):
+        made, kept = os.path.join(ses_out, case), os.path.join(args.ses_out, case)
+        with open(made + ".grid.txt", "rb") as f, open(kept + ".grid.txt", "rb") as g:
+            if f.read().replace(b"\r\n", b"\n") != g.read().replace(b"\r\n", b"\n"):
+                problems.append("ses/" + case + ".grid.txt differs")
+        why = densities_differ(made + ".f32", kept + ".f32")
+        if why:
+            problems.append("ses/" + case + ".f32: " + why)
     if problems:
         raise SystemExit("the goldens changed (the new ones are in %s):\n  %s" %
                          (out, "\n  ".join(problems)))

@@ -84,6 +84,24 @@ change. When the check fails, it uploads the goldens it made.
     carries none; a charge's blob reaches 1 / (80 cutoff) Å whatever the atom.
   - A grid point's colour is the atom's giving it the most there.
 
+## The solvent-excluded surface's field (T1 part 2)
+
+- **What is built:** `ses_legacy` (`ses_driver.cpp`), TexMol's PDBParser with Blurmaps'
+  `SkinRegion2.cpp` and SphericalPatchIntersections' `SphericalPatch.cpp` (GOABlur.cpp for the
+  `getTime` SkinRegion2 calls), as at the pinned sha. It runs `SkinRegion2::getSkinRegion` on 1GRL
+  with van der Waals radii and no colour: the field TexMol's "adaptive grid" molecular surface
+  isocontours at the probe radius.
+- **Case:** `1grl_ses48`, a 48^3 grid, probe 1.4 Å, depth 3 (TexMol's defaults).
+- **Goldens:** `src/cvc/tests/data/texmol-goldens/ses/1grl_ses48.f32` (the field, float32
+  little-endian, x fastest), `.grid.txt` and `.json`. `--check` compares the grid exactly and the
+  field to 1e-5 relative.
+- **What `ses_test` checks:**
+  - With `texmol_quirks` and the atoms in TexMol's order, the field is TexMol's bit for bit
+    (all 110,592 points, MSVC).
+  - Without the quirks (SphericalPatch's z faces tested, an edge's second crossing kept, the
+    centre test on all three axes, no division by zero over a face circle's centre), 151 points
+    come out nearer the SAS and none further.
+
 ## The parser's group tree and torsions
 
 - **What is built:** `parser_legacy` (`parser_driver.cpp`), TexMol's PDBParser alone with the same

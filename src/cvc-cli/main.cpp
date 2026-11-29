@@ -52,6 +52,7 @@
 #include <cvc/mol/blur.h>
 #include <cvc/mol/groups.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/mol/ses.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 #include <cvc/nav/coef_mlp.h>
@@ -1148,6 +1149,52 @@ static int cmd_mol_blur(cvc::app &app, int argc, char **argv) {
   v.write(out);
   std::cout << "Wrote a " << v.XDim() << "x" << v.YDim() << "x" << v.ZDim() << " density of "
             << m.atoms.size() << " atoms to " << out << "\n";
+  return 0;
+}
+
+static int cmd_mol_ses(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-ses - a molecule's solvent-excluded surface as a distance field (cvc::mol::ses, "
+      "TexMol's SkinRegion2)\n\n"
+      "Each grid point holds -probe outside the solvent-accessible surface, 10 probe radii "
+      "inside an atom, and between, its distance to that surface: the isosurface at "
+      "--probe-radius is the SES. --color-by writes four variables, red, green, blue and the "
+      "field.\n\n"
+      "Examples:\n"
+      "  cvc mol-ses 1grl.pdb 1grl_ses.rawiv --dims 96,96,96\n"
+      "  cvc mol-ses 1grl.pdb 1grl_ses.rawv --color-by chain\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")(
+      "output,o", po::value<std::string>()->required(), "output volume");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::ses_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::ses_params> ps =
+      cvc::params_from_options<cvc::mol::ses_params>(vm);
+  if (!ps.ok())
+    throw std::runtime_error("cvc mol-ses: " + ps.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-ses");
+  const std::string out = vm["output"].as<std::string>();
+  cvc::mol::ses_stepper s(app, m, ps.value);
+  s.step(0);
+  cvc::volume field = s.take();
+  if (!ps.value.color_by.empty()) {
+    cvc::mol::blur_colors c = s.take_colors();
+    cvc::writeVolumeFile(app, {c.red, c.green, c.blue, field}, out);
+  } else {
+    field.write(out);
+  }
+  std::cout << "Wrote a " << field.XDim() << "x" << field.YDim() << "x" << field.ZDim()
+            << " SES field of " << m.atoms.size() << " atoms (probe " << ps.value.probe_radius
+            << " A) to " << out << "\n";
   return 0;
 }
 
@@ -3777,6 +3824,7 @@ static const command_entry commands[] = {
   {"mol-convert",    "Molecules",       "write a molecule as PDB, PQR, XYZR or PTS",      cmd_mol_convert},
   {"mol-view",       "Molecules",       "a molecule as a mesh: spheres, sticks, cartoon", cmd_mol_view},
   {"mol-blur",       "Molecules",       "a molecule's density as a volume",                cmd_mol_blur},
+  {"mol-ses",        "Molecules",       "a molecule's solvent-excluded surface field",     cmd_mol_ses},
 
   // ── Volume arithmetic ──
   {"add",            "Vol Arithmetic",  "add two volumes element-wise",                   cmd_add},
