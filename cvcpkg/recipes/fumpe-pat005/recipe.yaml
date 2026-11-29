@@ -1,0 +1,46 @@
+schema_version: 1
+
+recipe:
+  name: fumpe-pat005
+  # FUMPE's figshare collection, version 1 (2018).
+  upstream_version: "2018.1"
+  # BUMP cvc_revision on ANY change to the staged bytes (the conversion, ct.json, PROVENANCE.md).
+  cvc_revision: 1
+  kind: data
+  maintainer: "cvcpkg group"
+  maintainer_email: "info@cvcpkg.org"
+  maintainer_url: "https://cvcpkg.org"
+  homepage: https://doi.org/10.6084/m9.figshare.c.4107803.v1
+  license: CC-BY-4.0
+  tags: [data, ct, angiography, pulmonary-embolism, fumpe, research]
+  description: >-
+    FUMPE patient 005 (Masoudi et al., Sci Data 5:180180, 2018; CC BY 4.0): a CT pulmonary
+    angiogram, 217 slices of 512 x 512 (extensive central and peripheral PE), with its expert
+    pulmonary-embolism mask on the same grid, as libcvc volumes (ct.rawiv, mask.rawiv) under
+    share/fumpe-pat005/, with ct.json and PROVENANCE.md. An Ariadne document loads it by
+    cvcpkg://cvc/fumpe-pat005. Research use only, not for clinical use.
+
+source:
+  # Fetched by the build script (fumpe-package.sh), pinned by sha256: figshare serves RAR archives,
+  # which the tarball source type does not open.
+  type: none
+
+depends:
+  build:
+    # The first release with `cvc import` (transfix/libcvc#1639).
+    - name: cvc-cli
+      version: ">=4.0.12"
+  host_tools:
+    - cvc-cli
+
+build:
+  matrix:
+    - platform: any
+      script: build.sh
+
+package:
+  files:
+    - share/fumpe-pat005/ct.rawiv
+    - share/fumpe-pat005/mask.rawiv
+    - share/fumpe-pat005/ct.json
+    - share/fumpe-pat005/PROVENANCE.md
