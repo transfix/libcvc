@@ -5325,7 +5325,14 @@ TermRows FtxuiBackend::render_window(const std::string &id, int width, int heigh
     stack.push_back(p);
   fx::Element el = fx::dbox(std::move(stack));
   fx::Screen screen(width, height);
-  fx::Render(screen, el);
+  {
+    // In the palette the bodies were laid out in (tvision's: full colour, §5.26), as a frame's
+    // walk is: a picture's half-blocks and the main window (§5.31) make their colours as they
+    // render, and FTXUI gives a colour the terminal's nearest when it is made. Without it a
+    // terminal FTXUI takes for 16 colours (TERM, no COLORTERM) would get the nearest of those.
+    const PaletteScope palette(false, m.opt.palette);
+    fx::Render(screen, el);
+  }
   m.shown = m.last; // this window's boxes now hold its layout, in its own cells
   rows.resize(static_cast<std::size_t>(height));
   for (int y = 0; y < height; ++y) {
