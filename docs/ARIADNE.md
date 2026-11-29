@@ -3522,8 +3522,11 @@ scene:
   `atoms`, `models`, `chains`, `residues`, `helices`, `sheets`, `turns`, `hetero`, `bounds`);
   `(mol.torsions m)` a dict a residue (`chain`, `seq`, `insertion`, `residue`, `kind`, and its
   angles in radians, nil where undefined); `(mol.blur m [params])` its density, a volume to
-  `data-put`; `(mol.view m [params])` the view's meshes (`spheres`, `sticks`, `cartoon`) and its
-  counts. The last three are jobs with the `-async` and `-start` forms. `m` is a data object or the
+  `data-put` (`function`: `electron_density`, `atom_hydrophobicity`, `residue_hydrophobicity` or
+  `charge`; `box`); `(mol.colored-blur m params)` the density with `red`, `green` and `blue`
+  volumes, each point the colour of the atom giving it the most (`color_by`: a colour scheme);
+  `(mol.view m [params])` the view's meshes (`spheres`, `sticks`, `cartoon`) and its counts. The
+  last four are jobs with the `-async` and `-start` forms. `m` is a data object or the
   state path of one: `data.grl.molecule`, or a molecule node's `molecule`.
 
 The `molecule` golden draws 1GRL's cartoon in the main view and its ball-and-stick in a viewport,

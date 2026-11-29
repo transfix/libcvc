@@ -46,6 +46,18 @@ scheduler in slices with progress for the UI, interactive on one thread (§1 ite
   pycvc's molecules and their jobs. The A/B against TexMol's own PDBParser on 1GRL
   (`tools/texmol-goldens`, `parser_legacy`): the tree line for line, the walk's atom order, and
   phi and psi to 2e-5 wherever TexMol's neighbour was the real one (874 angles).
+- **T1 part 2, the densities** (2026-11-28, in review, stacked on #1626; phase T1b of
+  VOLROVER-TEXMOL-APPS-ROADMAP.md): `cvc::mol::blur` carries what TexMol's other blur maps did
+  (`function`: the per-atom and per-residue hydrophobicities from the residue-atom table, and the
+  atoms' charges, which TexMol called its electrostatic potential: a charge-weighted blob reaching
+  12.5 Å, not a Coulomb potential), an explicit box, and colour (each grid point the colour of
+  the atom giving it the most). `mol.colored-blur`, `cvc mol-blur --function --color-by` and
+  pycvc's `blur_with_colors`. Its A/B: every case bit for bit against TexMol's GOABlur, on 1GRL
+  and on a PQR file (chain N of 1PNX, PDB2PQR's charges). Still to come in T1 part 2: the scalar
+  isosurface and volume for the web, the solvent-excluded surface (SkinRegion2), the skin
+  distance field and skin atoms, F2D generation. Left out: TexMol's MultilevelBlur and
+  RadiusOptimizer, broken there (an uninitialised radius array, a loop over the wrong atom, a
+  `memset` with '0'), so nothing to compare against.
 **Asked for (Joe, 2026-11-09):** port TexMol's legacy libraries; port the F2Dock server to arisrv
 and Ariadne documents, with TexMol talking to it; consider conference mode for this; make arisrv
 general for TexMol and VolumeRover compute tasks; and load scientific visualizations and digital

@@ -123,6 +123,7 @@ protected:
     // The ops at this test's threading, over the defaults register_molecule_intrinsics gave.
     cvc::register_job_op(env, ictx, app, cvc::molecule_torsions_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_blur_op(GetParam()));
+    cvc::register_job_op(env, ictx, app, cvc::molecule_colored_blur_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_view_op(GetParam()));
     const std::string f = kRepo + "/examples/data/molecules/1grl.pdb";
     std::ifstream in(f, std::ios::binary);
@@ -250,6 +251,39 @@ TEST_P(MoleculeIntrinsics, BlurIsTheBlur) {
       run("(state-set \"r.b\" (get-attr (params.defaults \"mol.blur\") \"blobbiness\"))");
   ASSERT_TRUE(pump_until([&] { return finished(defs); }));
   EXPECT_NEAR(std::stod(key("r.b")), -2.3442, 1e-12);
+}
+
+// T1 part 2: a function and a box through mol.blur, and mol.colored-blur's four volumes.
+TEST_P(MoleculeIntrinsics, ColoredBlurIsTheBlurWithColours) {
+  mol::blur_params p;
+  p.resolution = 3.0;
+  p.function = mol::blur_function::charge;
+  p.color_by = "chain";
+  const mol::colored_density want = mol::blur_with_colors(app, *m, p);
+  const int pid = run("(let ((d (mol.colored-blur \"doc.mol\" (dict \"resolution\" 3.0 "
+                      "\"function\" \"charge\" \"color_by\" \"chain\"))))"
+                      "  (state-data-set \"r.density\" (get-attr d \"density\"))"
+                      "  (state-data-set \"r.green\" (get-attr d \"green\")))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  EXPECT_EQ(exit_error(pid), "");
+  const auto d = data<cvc::volume>("r.density");
+  const auto g = data<cvc::volume>("r.green");
+  ASSERT_TRUE(d && g);
+  EXPECT_EQ(d->XDim(), want.density.XDim());
+  EXPECT_EQ((*d)(4, 5, 6), want.density(4, 5, 6));
+  EXPECT_EQ((*g)(4, 5, 6), want.colors.green(4, 5, 6));
+  // A box through mol.blur.
+  const int boxed = run("(state-data-set \"r.boxed\" (mol.blur \"doc.mol\" "
+                        "(dict \"resolution\" 2.0 \"box\" (list -10 -10 -10 10 10 10))))");
+  ASSERT_TRUE(pump_until([&] { return finished(boxed); }));
+  EXPECT_EQ(exit_error(boxed), "");
+  const auto b = data<cvc::volume>("r.boxed");
+  ASSERT_TRUE(b);
+  EXPECT_EQ(b->XDim(), 13u); // 20 / 2 + 3
+  // mol.colored-blur without color_by raises at the call.
+  const int bad = run("(mol.colored-blur \"doc.mol\" (dict \"resolution\" 3.0))");
+  ASSERT_TRUE(pump_until([&] { return finished(bad); }));
+  EXPECT_NE(exit_error(bad).find("color"), std::string::npos) << exit_error(bad);
 }
 
 TEST_P(MoleculeIntrinsics, ViewAsyncGivesTheMeshes) {

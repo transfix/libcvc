@@ -15,13 +15,19 @@
 //                                    (radians; nil where undefined): an amino acid's phi, psi and
 //                                    omega, a nucleotide's alpha .. zeta, nu (a list of five),
 //                                    chi, eta and theta (cvc/mol/torsions.h)
-//   (mol.blur m [params])            its electron density, a cvc::volume (cvc/mol/blur.h); params
-//                                    blur_params' fields
+//   (mol.blur m [params])            its density, a cvc::volume (cvc/mol/blur.h); params
+//                                    blur_params' fields (function: electron_density,
+//                                    atom_hydrophobicity, residue_hydrophobicity or charge; box)
+//   (mol.colored-blur m params)      a dict: density, and red, green and blue (UChar volumes on its
+//                                    grid), the colour of the atom giving each point the most;
+//                                    params as mol.blur's, with color_by (element, chain,
+//                                    residue, b_factor or structure)
 //   (mol.view m [params])            a dict: spheres, sticks and cartoon (cvc::geometry, the meshes
 //                                    cvc/mol/view.h builds; spheres only with sphere_mesh), atoms,
 //                                    bonds and residues; params view_params' fields
 //
-// mol.torsions, mol.blur and mol.view are jobs, each in cvc/core/job_intrinsics.h's three forms:
+// mol.torsions, mol.blur, mol.colored-blur and mol.view are jobs, each in
+// cvc/core/job_intrinsics.h's three forms:
 // `(op ...)` waits, `(op-async ...)` gives a future, `(op-start ... target)` the task's pid at
 // once, the task publishing its keys under `target` and its result at `target.result` (the form for
 // an Ariadne action). `m` is a molecule: a data object holding one, or a state path naming the node
@@ -47,6 +53,7 @@ struct intrinsics_context;
 // The ops, for a host that registers ops itself.
 job_op molecule_torsions_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_blur_op(sliced_threading threading = sliced_threading::automatic);
+job_op molecule_colored_blur_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_view_op(sliced_threading threading = sliced_threading::automatic);
 // mol.info, the three ops' forms, and job.cancel and params.*, in `env`.
 void register_molecule_intrinsics(state_exec::environment_ptr env,

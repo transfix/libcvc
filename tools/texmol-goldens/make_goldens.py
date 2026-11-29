@@ -8,23 +8,25 @@ TexMol original. This script:
      need), or uses --texmol DIR;
   2. builds blur_legacy and parser_legacy with this directory's CMakeLists.txt (never part of
      libcvc's build);
-  3. runs blur_legacy on each case below, and parser_legacy once, on
-     examples/data/molecules/1grl.pdb;
+  3. runs blur_legacy on each case below (PDB 1GRL, and for charges from a PQR file, chain N of
+     the ribosome 1PNX), and parser_legacy once, on examples/data/molecules/1grl.pdb;
   4. writes the goldens to src/cvc/tests/data/texmol-goldens/blur/ (or --out) and .../parser/ (or
      --parser-out), or, with --check, makes them in a scratch directory and compares them with
      what is committed.
 
 The goldens:
   1grl.atoms.txt        the atoms TexMol's parser read, in its order (x y z radius, %.9g); the same
-                        for every case, so written once
+                        for every 1GRL case, so written once (1pnx_n.atoms.txt for the PQR's)
   <case>.f32            the density (float32 little-endian, x fastest)
+  <case>.rgb            with colour, the grid's colours (red, green, blue a byte each, x fastest)
   <case>.grid.txt       the grid's dims, then its box's min and max (%.9g)
   <case>.json           the case, the TexMol sha, the platform and the files' SHA-256
   parser/1grl.tree.txt  the parser's group tree, a line a group, each residue with its phi and psi
                         (parser_driver.cpp), and 1grl.tree.json beside it
 
---check compares the atoms, grids and tree exactly, each density to within 1e-5 relative and each
-torsion to within 1e-6, since a compiler may round a float sum or an acos differently.
+--check compares the atoms, grids and tree exactly, each density to within 1e-5 relative, each
+torsion to within 1e-6 and the colours at all but 0.1% of the points, since a compiler may round a
+float sum, an exp or an acos differently.
 
     python3 tools/texmol-goldens/make_goldens.py            # write the goldens
     python3 tools/texmol-goldens/make_goldens.py --check    # they must not change
@@ -50,13 +52,24 @@ SPARSE = ["inc/PDBParser", "src/PDBParser", "inc/Blurmaps", "src/Blurmaps", "inc
           "src/Utility", "inc/UsefulMath", "src/UsefulMath", "inc/SimpleVolumeData",
           "src/SimpleVolumeData", "inc/DPG", "inc/ByteOrder", "src/ByteOrder", "inc/ColorManager",
           "src/ColorManager", "inc/TexMol"]
-PDB = os.path.join(REPO, "examples", "data", "molecules", "1grl.pdb")
-# name: (resolution in Å, blobbiness)
+MOLECULES = os.path.join(REPO, "examples", "data", "molecules")
+PDB = os.path.join(MOLECULES, "1grl.pdb")
+# name: (input, resolution in Å, blobbiness, blur_legacy's further arguments)
 CASES = {
-    "1grl_r1.5": (1.5, -2.3442),  # TexMol's default blobbiness
-    "1grl_coarse": (2.0, -0.5),   # a low-resolution map, the skeleton demo's kind
+    "1grl_r1.5": ("1grl.pdb", 1.5, -2.3442, []),  # TexMol's default blobbiness
+    "1grl_coarse": ("1grl.pdb", 2.0, -0.5, []),   # a low-resolution map, the skeleton demo's kind
+    # T1 part 2: the other densities, an explicit box, and charges and colours from a PQR file.
+    "1grl_atom_hydro": ("1grl.pdb", 2.0, -2.3442, ["atom_hydro"]),
+    "1grl_residue_hydro": ("1grl.pdb", 2.0, -2.3442, ["residue_hydro"]),
+    "1grl_charge": ("1grl.pdb", 2.0, -2.3442, ["charge"]),
+    "1grl_box": ("1grl.pdb", 2.0, -2.3442, ["--box", "-20", "-20", "-60", "30", "30", "0"]),
+    "1pnx_n_charge": ("1pnx_n.pqr", 1.5, -2.3442, ["charge"]),
+    "1pnx_n_colors": ("1pnx_n.pqr", 1.5, -2.3442, ["--colors"]),
 }
+FUNCTIONS = {"atom_hydro": "per-atom hydrophobicity", "residue_hydro": "per-residue hydrophobicity",
+             "charge": "charge (ELECTROSTATIC_POTENTIAL)"}
 TOLERANCE = 1e-5
+COLOR_TOLERANCE = 1e-3  # the fraction of grid points whose colour may differ (a near tie)
 TORSION_TOLERANCE = 1e-6  # radians
 
 
@@ -176,6 +189,18 @@ def densities_differ(made, kept):
     return None if worst <= TOLERANCE else "a voxel %.3g off (relative)" % worst
 
 
+def colors_differ(made, kept):
+    """Why two colour grids (.rgb) differ at more than COLOR_TOLERANCE of their points, or None:
+    another compiler's exp() may tip two atoms' nearly equal blobs the other way."""
+    with open(made, "rb") as f, open(kept, "rb") as g:
+        a, b = f.read(), g.read()
+    if len(a) != len(b):
+        return "%d bytes, not %d" % (len(a), len(b))
+    points = len(a) // 3
+    off = sum(1 for i in range(points) if a[3 * i:3 * i + 3] != b[3 * i:3 * i + 3])
+    return None if off <= COLOR_TOLERANCE * points else "%d of %d points" % (off, points)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--work", default=os.path.join(tempfile.gettempdir(), "texmol-goldens"),
@@ -217,33 +242,45 @@ def main():
             "platform": describe_platform(),
         }, f, indent=2)
         f.write("\n")
-    atoms = None
-    for case, (resolution, blobbiness) in sorted(CASES.items()):
+    atoms = {}  # input: the atoms the first of its cases read
+    for case, (source, resolution, blobbiness, extra) in sorted(CASES.items()):
         prefix = os.path.join(out, case)
-        run([exe, PDB, repr(resolution), repr(blobbiness), prefix])
+        path = os.path.join(MOLECULES, source)
+        run([exe, path, repr(resolution), repr(blobbiness), prefix] + extra)
         with open(prefix + ".atoms.txt", "rb") as f:
             these = f.read()
         os.remove(prefix + ".atoms.txt")
-        if atoms is None:
-            atoms = these
-            with open(os.path.join(out, "1grl.atoms.txt"), "wb") as f:
-                f.write(atoms)
-        elif these != atoms:
+        stem = os.path.splitext(source)[0]
+        atoms_file = os.path.join(out, stem + ".atoms.txt")
+        if stem not in atoms:
+            atoms[stem] = these
+            with open(atoms_file, "wb") as f:
+                f.write(these)
+        elif these != atoms[stem]:
             raise SystemExit(case + ": the parser read other atoms than the first case")
+        what = [FUNCTIONS[a] for a in extra if a in FUNCTIONS] or ["electron density"]
+        if "--box" in extra:
+            what.append("an explicit box")
+        if "--colors" in extra:
+            what.append("with colour")
         golden = {
-            "library": "TexMol PDBParser + Blurmaps GOABlur (electron density, van der Waals radii)",
+            "library": "TexMol PDBParser + Blurmaps GOABlur (%s, van der Waals radii)" %
+                       ", ".join(what),
             "texmol": sha,
             "case": case,
-            "input": "examples/data/molecules/1grl.pdb",
-            "input_sha256": sha256(PDB, text=True),
+            "input": "examples/data/molecules/" + source,
+            "input_sha256": sha256(path, text=True),
             "resolution": resolution,
             "blobbiness": blobbiness,
+            "arguments": extra,
             "density_sha256": sha256(prefix + ".f32"),
             "grid_sha256": sha256(prefix + ".grid.txt", text=True),
-            "atoms_sha256": sha256(os.path.join(out, "1grl.atoms.txt"), text=True),
+            "atoms_sha256": sha256(atoms_file, text=True),
             "made_by": "tools/texmol-goldens/make_goldens.py",
             "platform": describe_platform(),
         }
+        if "--colors" in extra:
+            golden["colors_sha256"] = sha256(prefix + ".rgb")
         with open(prefix + ".json", "w", newline="\n") as f:
             json.dump(golden, f, indent=2)
             f.write("\n")
@@ -255,7 +292,9 @@ def main():
     why = trees_differ(tree, os.path.join(args.parser_out, "1grl.tree.txt"))
     if why:
         problems.append("1grl.tree.txt: " + why)
-    for name in ["1grl.atoms.txt"] + [c + ".grid.txt" for c in sorted(CASES)]:
+    names = sorted(set(os.path.splitext(c[0])[0] + ".atoms.txt" for c in CASES.values()))
+    names += [c + ".grid.txt" for c in sorted(CASES)]
+    for name in names:
         with open(os.path.join(out, name), "rb") as f, open(os.path.join(args.out, name), "rb") as g:
             if f.read().replace(b"\r\n", b"\n") != g.read().replace(b"\r\n", b"\n"):
                 problems.append(name + " differs")
@@ -263,6 +302,11 @@ def main():
         why = densities_differ(os.path.join(out, case + ".f32"), os.path.join(args.out, case + ".f32"))
         if why:
             problems.append(case + ".f32: " + why)
+        if "--colors" in CASES[case][3]:
+            why = colors_differ(os.path.join(out, case + ".rgb"),
+                                os.path.join(args.out, case + ".rgb"))
+            if why:
+                problems.append(case + ".rgb: " + why)
     if problems:
         raise SystemExit("the goldens changed (the new ones are in %s):\n  %s" %
                          (out, "\n  ".join(problems)))

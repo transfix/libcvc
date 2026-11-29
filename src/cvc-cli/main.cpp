@@ -1106,12 +1106,16 @@ static int cmd_mol_view(cvc::app &app, int argc, char **argv) {
 
 static int cmd_mol_blur(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
-      "cvc mol-blur - a molecule's electron density as a volume (cvc::mol::blur, TexMol's "
-      "GOABlur)\n\n"
-      "Each atom adds exp(B (r^2/R^2 - 1)); --blobbiness is B (negative; nearer 0 blurs more), "
-      "--resolution the grid's spacing in Å.\n\n"
-      "Example:\n"
-      "  cvc mol-blur 1grl.pdb 1grl.rawiv --resolution 2 --blobbiness -0.5\n");
+      "cvc mol-blur - a molecule's density as a volume (cvc::mol::blur, TexMol's GOABlur)\n\n"
+      "Each atom adds w exp(B (r^2/R^2 - 1)); --blobbiness is B (negative; nearer 0 blurs more), "
+      "--resolution the grid's spacing in Å, and --function what w is: 1 (electron_density), "
+      "the residue-atom table's atom_hydrophobicity or residue_hydrophobicity, or the atom's "
+      "charge. --color-by colours the grid by the atom giving each point the most and writes "
+      "four variables, red, green, blue and the density (a .rawv, as TexMol's coloured maps).\n\n"
+      "Examples:\n"
+      "  cvc mol-blur 1grl.pdb 1grl.rawiv --resolution 2 --blobbiness -0.5\n"
+      "  cvc mol-blur 1abc.pqr charge.rawiv --function charge\n"
+      "  cvc mol-blur 1grl.pdb 1grl.rawv --color-by chain\n");
   desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
                                             "input molecule")(
       "output,o", po::value<std::string>()->required(), "output volume");
@@ -1131,8 +1135,16 @@ static int cmd_mol_blur(cvc::app &app, int argc, char **argv) {
   if (!pb.ok())
     throw std::runtime_error("cvc mol-blur: " + pb.message());
   const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-blur");
-  cvc::volume v = cvc::mol::blur(app, m, pb.value);
   const std::string out = vm["output"].as<std::string>();
+  if (!pb.value.color_by.empty()) {
+    cvc::mol::colored_density d = cvc::mol::blur_with_colors(app, m, pb.value);
+    cvc::writeVolumeFile(app, {d.colors.red, d.colors.green, d.colors.blue, d.density}, out);
+    std::cout << "Wrote a " << d.density.XDim() << "x" << d.density.YDim() << "x"
+              << d.density.ZDim() << " density of " << m.atoms.size() << " atoms, coloured by "
+              << pb.value.color_by << ", to " << out << "\n";
+    return 0;
+  }
+  cvc::volume v = cvc::mol::blur(app, m, pb.value);
   v.write(out);
   std::cout << "Wrote a " << v.XDim() << "x" << v.YDim() << "x" << v.ZDim() << " density of "
             << m.atoms.size() << " atoms to " << out << "\n";
@@ -3764,7 +3776,7 @@ static const command_entry commands[] = {
   {"mol-info",       "Molecules",       "what a molecule file holds (tree, torsions)",    cmd_mol_info},
   {"mol-convert",    "Molecules",       "write a molecule as PDB, PQR, XYZR or PTS",      cmd_mol_convert},
   {"mol-view",       "Molecules",       "a molecule as a mesh: spheres, sticks, cartoon", cmd_mol_view},
-  {"mol-blur",       "Molecules",       "a molecule's electron density as a volume",       cmd_mol_blur},
+  {"mol-blur",       "Molecules",       "a molecule's density as a volume",                cmd_mol_blur},
 
   // ── Volume arithmetic ──
   {"add",            "Vol Arithmetic",  "add two volumes element-wise",                   cmd_add},

@@ -150,6 +150,27 @@ job_op molecule_blur_op(sliced_threading threading) {
   return op;
 }
 
+job_op molecule_colored_blur_op(sliced_threading threading) {
+  const auto vol = [](volume &&v) {
+    return object(std::shared_ptr<const volume>(std::make_shared<volume>(std::move(v))),
+                  "cvc::volume");
+  };
+  job_op op = make_job_op<mol::blur_params, mol::colored_density>(
+      "mol.colored-blur", 1,
+      [](const job_call &c, const mol::blur_params &p) {
+        return mol::blur_with_colors_job(c.app(), *c.input_as<mol::molecule>(0), p);
+      },
+      [vol](mol::colored_density &&d) {
+        return se::make_dict({{"density", vol(std::move(d.density))},
+                              {"red", vol(std::move(d.colors.red))},
+                              {"green", vol(std::move(d.colors.green))},
+                              {"blue", vol(std::move(d.colors.blue))}});
+      },
+      [](const job_call &c, const mol::blur_params &) { return subject_of(c, "a molecule"); });
+  op.threading = threading;
+  return op;
+}
+
 job_op molecule_view_op(sliced_threading threading) {
   job_op op = make_job_op<mol::view_params, mol::molecule_view>(
       "mol.view", 1,
@@ -173,6 +194,7 @@ void register_molecule_intrinsics(se::environment_ptr env, se::intrinsics_contex
                                   cvc::app &app) {
   register_job_op(env, ictx, app, molecule_torsions_op());
   register_job_op(env, ictx, app, molecule_blur_op());
+  register_job_op(env, ictx, app, molecule_colored_blur_op());
   register_job_op(env, ictx, app, molecule_view_op());
   register_job_intrinsics(env, app);
   cvc::app *const a = &app;

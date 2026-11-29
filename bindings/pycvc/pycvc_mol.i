@@ -9,6 +9,8 @@
 //   t = pycvc.torsions(m)                                   # radians, NaN where undefined
 //   g = pycvc.build_group_tree(m); pycvc.flatten_atoms(g)   # TexMol's PDBParser tree and walk
 //   d = pycvc.blur(app, m, resolution=2.0, blobbiness=-0.5) # a volume
+//   q = pycvc.blur(app, m, function="charge")               # or the hydrophobicities; box=[...]
+//   d, r, g, b = pycvc.blur_with_colors(app, m, color_by="chain")  # or colors=[(r, g, b), ...]
 //
 // An enum keyword takes its name as text (style="cartoon", color_by="chain", radii=
 // "solvent_enlarged"), or the constant (pycvc.view_style_cartoon). The long ones (read and write,
@@ -22,6 +24,22 @@
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
+
+namespace pycvc {
+// (r, g, b) triples, flattened, as cvc::mol::rgb8s; ValueError unless whole and in 0..255.
+inline std::vector<cvc::mol::rgb8> rgb8s(const std::vector<int> &flat) {
+  if (flat.size() % 3 != 0)
+    throw std::invalid_argument("colors: (r, g, b) triples, not " + std::to_string(flat.size()) +
+                                " values");
+  std::vector<cvc::mol::rgb8> out(flat.size() / 3);
+  for (std::size_t i = 0; i < flat.size(); ++i) {
+    if (flat[i] < 0 || flat[i] > 255)
+      throw std::invalid_argument("colors: " + std::to_string(flat[i]) + " is not in 0..255");
+    out[i / 3][i % 3] = static_cast<std::uint8_t>(flat[i]);
+  }
+  return out;
+}
+} // namespace pycvc
 %}
 
 namespace std {
@@ -57,6 +75,15 @@ namespace std {
 %ignore cvc::mol::blur_stepper;
 %ignore cvc::mol::blur;
 %ignore cvc::mol::blur_job;
+%ignore cvc::mol::blur_weight;
+%ignore cvc::mol::blur_with_colors;
+%ignore cvc::mol::blur_with_colors_job;
+%ignore cvc::mol::blur_colors;
+%ignore cvc::mol::colored_density::density;
+%ignore cvc::mol::colored_density::colors;
+%nodefaultctor cvc::mol::colored_density;
+// It has no default constructor (a volume needs its app): SWIG holds results in a wrapper.
+%feature("valuewrapper") cvc::mol::colored_density;
 %ignore cvc::mol::build_view_stepper;
 %ignore cvc::mol::build_view;
 %ignore cvc::mol::build_view_job;
@@ -75,7 +102,8 @@ namespace std {
 %ignore cvc::mol::pick_sphere;
 %ignore cvc::mol::nearest_drawn_atom;
 %ignore cvc::mol::flatten_atoms;
-%rename(flatten_atoms) pycvc_flatten_atoms; // a global flatten_atoms would meet cvc::mol's by ADL
+%rename(flatten_atoms) pycvc_flatten_atoms;
+%rename(blur_weight) pycvc_blur_weight; // a global flatten_atoms would meet cvc::mol's by ADL
 %ignore cvc::mol::molecule::bounds;
 %ignore cvc::mol::group::children;
 %ignore cvc::mol::group::atoms;
@@ -96,6 +124,7 @@ namespace std {
 %naturalvar cvc::mol::molecule_view::cartoon_atoms;
 %naturalvar cvc::mol::group_tree::groups;
 %naturalvar cvc::mol::blur_params::dims;
+%naturalvar cvc::mol::blur_params::box;
 %naturalvar cvc::mol::view_params::b_range;
 
 // pycvc.view_params is cvc::lod's.
@@ -146,6 +175,21 @@ PYCVC_PARAM_TABLE(molecule_view_params, cvc::mol::view_params)
   }
   %pythoncode %{
     nu = property(nu_list, doc="A nucleotide's sugar ring torsions nu0 .. nu4 (radians).")
+  %}
+}
+
+// A coloured density's volumes are copies Python owns (a reference into the result would dangle
+// once the result goes).
+%extend cvc::mol::colored_density {
+  cvc::volume density_copy() const { return $self->density; }
+  cvc::volume red_copy() const { return $self->colors.red; }
+  cvc::volume green_copy() const { return $self->colors.green; }
+  cvc::volume blue_copy() const { return $self->colors.blue; }
+  %pythoncode %{
+    density = property(density_copy, doc="The density (float).")
+    red = property(red_copy, doc="Each point's red, 0-255 (UChar), of the atom giving it most.")
+    green = property(green_copy, doc="Each point's green, 0-255 (UChar).")
+    blue = property(blue_copy, doc="Each point's blue, 0-255 (UChar).")
   %}
 }
 
@@ -220,6 +264,8 @@ PYCVC_MOL_FILE(write_molecule)
 %enddef
 PYCVC_MOL_LONG(_build_view)
 PYCVC_MOL_LONG(_blur)
+PYCVC_MOL_LONG(_blur_with_colors)
+PYCVC_MOL_LONG(pycvc_blur_weight)
 PYCVC_MOL_LONG(cvc::mol::torsions)
 PYCVC_MOL_LONG(cvc::mol::build_group_tree)
 PYCVC_MOL_LONG(cvc::mol::find_bonds)
@@ -257,6 +303,23 @@ cvc::volume _blur(std::shared_ptr<cvc::app> app, const cvc::mol::molecule &m,
     throw std::invalid_argument("blur: app is None");
   return cvc::mol::blur(*app, m, p);
 }
+cvc::mol::colored_density _blur_with_colors(std::shared_ptr<cvc::app> app,
+                                            const cvc::mol::molecule &m,
+                                            const cvc::mol::blur_params &p,
+                                            const std::vector<int> &colors) {
+  if (!app)
+    throw std::invalid_argument("blur_with_colors: app is None");
+  return cvc::mol::blur_with_colors(*app, m, p, pycvc::rgb8s(colors));
+}
+// pycvc.blur_weight(atom, "charge"): the weight the atom's blob carries under that function.
+double pycvc_blur_weight(const cvc::mol::atom &a, const std::string &function) {
+  cvc::mol::blur_function f{};
+  if (!cvc::param_detail::enum_from_name(std::string_view(function), f))
+    throw std::invalid_argument("blur_weight: '" + function +
+                                "' is not electron_density, atom_hydrophobicity, "
+                                "residue_hydrophobicity or charge");
+  return cvc::mol::blur_weight(a, f);
+}
 // pycvc.flatten_atoms(tree): the atoms in TexMol's walk order (indices into the molecule's).
 std::vector<int> pycvc_flatten_atoms(const cvc::mol::group_tree &t) {
   const std::vector<std::size_t> order = cvc::mol::flatten_atoms(t);
@@ -291,4 +354,18 @@ def blur(app, molecule, params=None, **keywords):
     """A molecule's density as a volume (cvc::mol::blur, TexMol's GOABlur): blur(app, m,
     resolution=2.0, blobbiness=-0.5) or with a blur_params."""
     return _blur(app, molecule, _params_from(blur_params, params, keywords, "blur"))
+
+
+def _flat_colors(colors):
+    return [int(c) for rgb in (colors or []) for c in rgb]
+
+
+def blur_with_colors(app, molecule, params=None, colors=None, **keywords):
+    """The density and its colours: (density, red, green, blue), each point the colour of the atom
+    giving it the most. blur_with_colors(app, m, color_by="chain"), or colors=[(r, g, b), ...] one
+    per atom; the rest as blur's."""
+    d = _blur_with_colors(app, molecule,
+                          _params_from(blur_params, params, keywords, "blur_with_colors"),
+                          _flat_colors(colors))
+    return d.density, d.red, d.green, d.blue
 %}

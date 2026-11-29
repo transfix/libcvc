@@ -59,6 +59,31 @@ change. When the check fails, it uploads the goldens it made.
     sums taken in TexMol's order. `--check` uses the same tolerance, so another compiler's rounding
     passes.
 
+## The other densities, a box, and a PQR's charges and colours (T1 part 2)
+
+- **What is run:** `blur_legacy` with a function (`atom_hydro`, `residue_hydro`, `charge`: GOABlur's
+  PER_ATOM_HYDROPHOBICITY, PER_RESIDUE_HYDROPHOBICITY, ELECTROSTATIC_POTENTIAL), with `--box`
+  (`generateBlurmap`'s overload with bbmin and bbmax), or on a PQR file. A PQR is read by the
+  driver itself, each atom made with the file's radius and charge as GOAFileTypes' reader would
+  (`GroupOfAtoms::addAtom` for an atom off the table), and blurred by `generateBlurmap2`, which
+  takes the atoms in file order. `--colors` colours atom i (67 i + 13, 131 i + 7, 29 i + 101) mod
+  256 with alpha 255 and blurs with colour.
+- **Cases:** `1grl_atom_hydro`, `1grl_residue_hydro`, `1grl_charge` (the table's charges) and
+  `1grl_box` (the box -20 -20 -60 to 30 30 0, which cuts the molecule), all at 2 Å; `1pnx_n_charge`
+  and `1pnx_n_colors` at 1.5 Å on `examples/data/molecules/1pnx_n.pqr`, chain N of the ribosome
+  1PNX as PDB2PQR wrote it.
+- **Goldens:** as above, with `1pnx_n.atoms.txt` for the PQR's atoms and `1pnx_n_colors.rgb`, the
+  colours (red, green, blue a byte each per grid point, x fastest).
+- **What `blur_test` checks:**
+  - Each matches bit for bit with MSVC, which made the goldens: the 1GRL cases blur the atoms in
+    TexMol's order (the group tree walked by `cvc::mol::flatten_atoms`), so the sums are TexMol's,
+    and the PQR is in file order on both sides. Elsewhere it allows another libm's exp(): every
+    voxel within 1e-5 of the largest magnitude, nine in ten bit for bit, and the colours at all
+    but 0.1% of the points (`--check` too).
+  - A hydrophobicity comes from the residue-atom table, so an atom off it (a PQR's, or a ligand's)
+    carries none; a charge's blob reaches 1 / (80 cutoff) Å whatever the atom.
+  - A grid point's colour is the atom's giving it the most there.
+
 ## The parser's group tree and torsions
 
 - **What is built:** `parser_legacy` (`parser_driver.cpp`), TexMol's PDBParser alone with the same

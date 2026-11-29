@@ -2886,6 +2886,22 @@ TEST_F(CvcCliTest, MolBlurWritesADensity) {
   EXPECT_NE(std::string::npos, bad.output.find("blobbiness")) << bad.output;
 }
 
+// T1 part 2: what the blobs carry, and a coloured map's four variables.
+TEST_F(CvcCliTest, MolBlurFunctionsAndColour) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  auto q = cvc("mol-blur \"" + in + "\" \"" + path("q.rawiv") + "\" --function charge");
+  ASSERT_EQ(0, q.exit_code) << q.output;
+  auto c = cvc("mol-blur \"" + in + "\" \"" + path("c.rawv") + "\" --color-by element");
+  ASSERT_EQ(0, c.exit_code) << c.output;
+  EXPECT_NE(std::string::npos, c.output.find("coloured by element")) << c.output;
+  auto info = cvc("info \"" + path("c.rawv") + "\"");
+  EXPECT_EQ(0, info.exit_code) << info.output;
+  auto bad = cvc("mol-blur \"" + in + "\" \"" + path("b.rawiv") + "\" --function vibes");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("function")) << bad.output;
+}
+
 // ===========================================================================
 // cvc tile (the VolumeRover ContourTiler port; ports plan T12)
 // ===========================================================================
