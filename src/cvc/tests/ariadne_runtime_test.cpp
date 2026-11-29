@@ -3,8 +3,8 @@
 // the deferred action drain, cvc::state read/seed/commit, bind-path resolution, and
 // the §3.0.3b grid dispatch.
 
-#include "local_http_server.h"  // localhost origins for the net host tests
-#include "local_ws_server.h"    // a localhost WebSocket server for the ws-* verb tests
+#include "local_http_server.h" // localhost origins for the net host tests
+#include "local_ws_server.h"   // a localhost WebSocket server for the ws-* verb tests
 #include "stub_oidc_provider.h" // a stub OpenID Provider for the sign-in tests
 
 #include <algorithm>
