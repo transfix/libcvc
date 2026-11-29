@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>               // snprintf (plot_lines' text sparkline)
 #include <cvc/ariadne/files.h>  // pick_files: FilePickRequest / FilePickDone (§10.8)
+#include <cvc/ariadne/main_window.h> // draw_main_window (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media_save.h>
 #include <cvc/ariadne/widget.h> // Size / Layout / Extent (§3.0.3b) passed to the backend
 #include <cvc/tf/editor.h>      // tf_editor: the model + view the backend edits
@@ -351,6 +352,15 @@ struct WindowGeom {
   bool authored = false;
 };
 
+// The main window behind every window (§5.31, docs/roadmap/ARIADNE_SHELL.md 4.14), handed to
+// draw_main_window: what the document's main_window: shows this frame, and its picture as a
+// published image (the picture, or the video's newest frame), "" while it loads, when it failed,
+// and for the kinds without one.
+struct MainWindowDraw {
+  MainWindow look;
+  std::string image;
+};
+
 // A container's background (§5.12), handed to begin_backdrop: the published image to draw behind
 // the container's content and how. `image` is empty while the picture loads or when it failed: the
 // backend then draws nothing behind the content (but still brackets it).
@@ -516,6 +526,23 @@ public:
   // host already brackets the frame); a framework-owned backend uses them.
   virtual void begin_frame() {}
   virtual void end_frame() {}
+
+  // §5.31 the main window, once a frame after begin_frame and before any window, when the document
+  // has a main_window: block. `scene` leaves the host's main view to show; every other kind covers
+  // the whole window under every window (its colour first, so a picture's margins and a picture not
+  // yet loaded show it). Default: nothing, so the main view shows.
+  virtual void draw_main_window(const MainWindowDraw &mw) { (void)mw; }
+
+  // ARIADNE_SHELL.md 4.14 a titled section of a settings window (an application's page): true when
+  // its content is to be drawn now, closed with end_section(). The default draws a rule and the
+  // title and is always open; ImGui draws a collapsing header, open at first.
+  virtual bool begin_section(const char *title, const char *id) {
+    (void)id;
+    separator();
+    text_line(title);
+    return true;
+  }
+  virtual void end_section() {}
 
   // ---- structure ----------------------------------------------------------
   virtual bool begin_main_menu_bar() = 0;

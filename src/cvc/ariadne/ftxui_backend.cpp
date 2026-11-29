@@ -411,6 +411,74 @@ private:
 // An RGB image drawn as half-block cells: each cell is two vertically stacked pixels, the upper
 // one the glyph's foreground and the lower one its background ('▀'). On a terminal with no colour
 // it falls back to a luminance ramp, one glyph per cell. `pixels` is cols x (2 * rows) RGB8.
+// ARIADNE_SHELL.md 4.14, §5.31 the main window composed for the screen's raster (w x h RGB8): its
+// colour, each pixel's blend for a gradient, or the picture (`rgb`, its `alpha` or none) placed for
+// its fit over the colour, `ppw` x `pph` being the picture's own size in raster pixels (tile and
+// center draw it at that size).
+cvc::image compose_main_window(const cvc::ariadne::MainWindow &look, const cvc::image &rgb,
+                               const cvc::image &alpha, float ppw, float pph, int w, int h) {
+  namespace ari = cvc::ariadne;
+  cvc::image out(w, h, cvc::image::pixel_format::RGB, cvc::image::data_type::u8);
+  unsigned char *d = out.data();
+  const auto byte = [](float v) {
+    return static_cast<unsigned char>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+  };
+  for (int i = 0; i < w * h; ++i)
+    for (int k = 0; k < 3; ++k)
+      d[3 * i + k] = byte(look.color[k]);
+  if (look.show == ari::MainWindowShow::Gradient) {
+    const ari::GradientStops stops = ari::gradient_stops(look);
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        const std::array<float, 3> c = ari::gradient_color(
+            stops, ari::gradient_param(look.gradient_angle, static_cast<float>(w),
+                                       static_cast<float>(h), x + 0.5f, y + 0.5f));
+        for (int k = 0; k < 3; ++k)
+          d[3 * (y * w + x) + k] = byte(c[k]);
+      }
+    return out;
+  }
+  if (rgb.empty() ||
+      (look.show != ari::MainWindowShow::Image && look.show != ari::MainWindowShow::Video))
+    return out;
+  const ari::MainWindowFit fit =
+      look.show == ari::MainWindowShow::Video ? look.video_fit : look.image_fit;
+  // Each quad shows part of the whole picture at one scale: the picture is resampled once to the
+  // size it has at that scale, and the part copied over.
+  cvc::image scaled, scaled_alpha;
+  for (const ari::ImageQuad &q :
+       ari::image_quads(fit, static_cast<float>(w), static_cast<float>(h), ppw, pph)) {
+    const int fw = std::max(1, static_cast<int>(std::lround((q.x1 - q.x0) / (q.u1 - q.u0))));
+    const int fh = std::max(1, static_cast<int>(std::lround((q.y1 - q.y0) / (q.v1 - q.v0))));
+    if (scaled.width() != fw || scaled.height() != fh) {
+      scaled = rgb.resized(fw, fh, cvc::image::resize_filter::box);
+      scaled_alpha =
+          alpha.empty() ? cvc::image() : alpha.resized(fw, fh, cvc::image::resize_filter::box);
+    }
+    const int x0 = static_cast<int>(std::lround(q.x0)), x1 = static_cast<int>(std::lround(q.x1));
+    const int y0 = static_cast<int>(std::lround(q.y0)), y1 = static_cast<int>(std::lround(q.y1));
+    const int sx0 = static_cast<int>(std::lround(q.u0 * fw));
+    const int sy0 = static_cast<int>(std::lround(q.v0 * fh));
+    const unsigned char *s = scaled.data();
+    const unsigned char *a = scaled_alpha.empty() ? nullptr : scaled_alpha.data();
+    for (int y = std::max(0, y0); y < std::min(h, y1); ++y)
+      for (int x = std::max(0, x0); x < std::min(w, x1); ++x) {
+        const int sx = std::clamp(sx0 + (x - x0), 0, fw - 1);
+        const int sy = std::clamp(sy0 + (y - y0), 0, fh - 1);
+        const std::size_t si = static_cast<std::size_t>(sy) * fw + sx;
+        const float k = a ? a[si] / 255.0f : 1.0f;
+        unsigned char *p = d + 3 * (static_cast<std::size_t>(y) * w + x);
+        for (int c = 0; c < 3; ++c)
+          p[c] = static_cast<unsigned char>(k * s[3 * si + c] + (1.0f - k) * p[c] + 0.5f);
+      }
+  }
+  return out;
+}
+
+// The published name the composed main window goes by: not a name a document can publish.
+constexpr const char *kMainWindowImage = "\x1F"
+                                         "main_window";
+
 class HalfBlockImage : public fx::Node {
 public:
   // `alpha` (GRAY u8, the size of `pixels`, or empty: all opaque): a pixel under half opacity is
@@ -1198,6 +1266,10 @@ struct FtxuiBackend::Impl {
   long walks = 0;               // walks finished (hosted menus join from the second)
   std::string background;       // the published image drawn behind everything ("" = none)
   cvc::image background_scaled; // that image resampled to the screen's cells
+  // §5.31 the main window this frame (draw_main_window): the composed picture's name, or "" when
+  // the document draws none (the host's background shows), and what it was composed from.
+  std::string main_bg, main_key;
+  PixCache main_px; // its pixel modes' resampling
   long z_top = 0;
   std::unordered_map<std::string, fx::Box> boxes; // node-based: reflect() keeps references
   std::map<std::string, Picture> images;
@@ -2553,8 +2625,23 @@ struct FtxuiBackend::Impl {
 
   // ---- composing the frame ---------------------------------------------------------------------
 
-  // The backdrop (set_background) as a screen-filling half-block image, or nullptr.
+  // The backdrop as a screen-filling image, or nullptr: the document's main window (§5.31),
+  // composed for this screen, else the host's (set_background).
   fx::Element backdrop() {
+    if (!main_bg.empty()) {
+      const auto mw = images.find(main_bg);
+      if (mw != images.end() && !mw->second.rgb.empty()) {
+        const int cols = std::max(1, term_w), rows = std::max(1, term_h);
+        if (pixels())
+          return std::make_shared<PixelImage>(
+              pixel_image("mw|", mw->second, main_px, cols, rows, mode()));
+        return std::make_shared<HalfBlockImage>(
+            mw->second.rgb.width() == cols && mw->second.rgb.height() == 2 * rows
+                ? mw->second.rgb
+                : mw->second.rgb.resized(cols, 2 * rows, cvc::image::resize_filter::box),
+            cols, rows, opt.image_color);
+      }
+    }
     const auto it = images.find(background);
     if (background.empty() || it == images.end() || it->second.rgb.empty())
       return nullptr;
@@ -2657,6 +2744,7 @@ Capabilities FtxuiBackend::capabilities() const {
 
 void FtxuiBackend::begin_frame() {
   Impl &m = *m_;
+  m.main_bg.clear(); // §5.31 drawn again this frame, or not at all
   m.stack.clear();
   m.stack.emplace_back(); // the root list
   m.ids.clear();
@@ -4918,6 +5006,40 @@ void FtxuiBackend::set_image(const std::string &name, const cvc::image &img) {
 
 void FtxuiBackend::clear_image(const std::string &name) { m_->images.erase(name); }
 
+void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
+  Impl &s = *m_;
+  s.main_bg.clear();
+  const ImageMode md = s.mode();
+  // The scene is the host's (a terminal draws none; arigl --terminal sets its own background), and
+  // a terminal without colour draws no picture behind the windows (§5.12).
+  if (mw.look.show == MainWindowShow::Scene || md == ImageMode::Mono)
+    return;
+  const int cols = std::max(1, s.term_w), rows = std::max(1, s.term_h);
+  int w = 0, h = 0;
+  s.raster_size(cols, rows, md, w, h);
+  const Impl::Picture *pic = nullptr;
+  if ((mw.look.show == MainWindowShow::Image || mw.look.show == MainWindowShow::Video) &&
+      !mw.image.empty())
+    if (const auto it = s.images.find(mw.image); it != s.images.end() && !it->second.rgb.empty())
+      pic = &it->second;
+  // Composed again only when what it shows, the picture or the raster changed.
+  std::string key = std::to_string(w) + "x" + std::to_string(h) + "|" + mw.image + "#" +
+                    std::to_string(pic ? pic->gen : 0);
+  for (const auto &[leaf, text] : main_window_leaves(mw.look))
+    key += "|" + text;
+  if (key != s.main_key) {
+    s.main_key = key;
+    // A picture pixel per terminal pixel: the raster's pixels are cells' worth of them scaled.
+    const float sx = static_cast<float>(w) / static_cast<float>(cols * std::max(1, s.cell_w()));
+    const float sy = static_cast<float>(h) / static_cast<float>(rows * std::max(1, s.cell_h()));
+    const cvc::image composed = compose_main_window(
+        mw.look, pic ? pic->rgb : cvc::image(), pic ? pic->alpha : cvc::image(),
+        pic ? pic->rgb.width() * sx : 0.0f, pic ? pic->rgb.height() * sy : 0.0f, w, h);
+    set_image(kMainWindowImage, composed);
+  }
+  s.main_bg = kMainWindowImage;
+}
+
 void FtxuiBackend::set_background(const std::string &image_name) {
   m_->background = image_name;
   m_->background_scaled = cvc::image();
@@ -5203,7 +5325,14 @@ TermRows FtxuiBackend::render_window(const std::string &id, int width, int heigh
     stack.push_back(p);
   fx::Element el = fx::dbox(std::move(stack));
   fx::Screen screen(width, height);
-  fx::Render(screen, el);
+  {
+    // In the palette the bodies were laid out in (tvision's: full colour, §5.26), as a frame's
+    // walk is: a picture's half-blocks and the main window (§5.31) make their colours as they
+    // render, and FTXUI gives a colour the terminal's nearest when it is made. Without it a
+    // terminal FTXUI takes for 16 colours (TERM, no COLORTERM) would get the nearest of those.
+    const PaletteScope palette(false, m.opt.palette);
+    fx::Render(screen, el);
+  }
   m.shown = m.last; // this window's boxes now hold its layout, in its own cells
   rows.resize(static_cast<std::size_t>(height));
   for (int y = 0; y < height; ++y) {
@@ -5783,6 +5912,7 @@ bool FtxuiBackend::draw_image_fit(const char *, float, float) { return false; }
 ColorEdit FtxuiBackend::color(const char *, const float[3]) { return {}; }
 void FtxuiBackend::set_image(const std::string &, const cvc::image &) {}
 void FtxuiBackend::clear_image(const std::string &) {}
+void FtxuiBackend::draw_main_window(const MainWindowDraw &) {}
 void FtxuiBackend::set_background(const std::string &) {}
 int FtxuiBackend::screen_width() const { return 0; }
 int FtxuiBackend::screen_height() const { return 0; }

@@ -993,7 +993,7 @@ The built-in top-level keys (`is_builtin_block`,
 meta  menubar  windows  overlays  root (alias: children)  scene  customs  requires
 state  init  on_tick  on_key  on_pointer  on_signal  keys  units  import  channels  lint
 args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  menu_collapse
-notifications  context_menu
+notifications  context_menu  main_window  front  contributes
 ```
 
 `state:` is the document's starting values, written just before `init:` runs (§5.3).
@@ -1001,7 +1001,9 @@ notifications  context_menu
 `menu_collapse:` says when the menu bar's menus fold into one (§5.23). `notifications:` shows
 the tray's bell or not (§5.24). `assets:` and
 `scenes:` are §5.18's shared meshes and scenes of their own. `context_menu:` adds the document's
-own items to the context menu over the main view (§5.30).
+own items to the context menu over the main view (§5.30). `main_window:` says what the window
+shows behind every window, `front:` names the application in the main view, and `contributes:`
+adds a document's settings pages to the document that loads it (§5.31).
 
 Any **other** top-level key is dispatched to a parser registered via
 `register_ari_block`, or, if none is registered, ignored: a document authored for a newer build
@@ -3934,7 +3936,9 @@ entry warns. An entry is one of:
   one leaves `(has? ...)` false, without a warning. A token the document did not ask for is not
   given, except the two every mount has had, `extend.tray` and `extend.settings`, granted by
   default. Alone, the outermost document holds every `delegate.*` and `extend.*` token and
-  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token.
+  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token. It
+  still grants those to its own mounts: it is the document that answers them (its main view, what
+  it opens, the settings it shares). Below it, a mount grants only what it holds.
 
 Whether or not `requires:` is there, the load also reads every program (`init:`, the
 `on_*:` handlers and each widget's `on:` / `on_click:` / … programs). Any function a
@@ -6523,6 +6527,152 @@ and a text in a card, through its own input; `cvcgl_ariadne_pick` a right-click 
 viewport (the node and its tags in `event`) and on the main view; the `context_menu` golden
 (§12) an open menu; and `ari_run_context_menu_ftxui` / `_tvision` Shift+F10, Down, Enter and Esc
 in a tmux pane (`src/ari/tests/context_menu_test.sh`, Linux CI).
+
+### 5.31 The main window: `main_window:`, `front:` and applications' settings pages
+
+*The main window* is the whole window behind every window: the main view, which draws the
+document's `scene:`, unless the document says to show something else there. An outermost
+document says what in a top-level `main_window:` block, and the shell lets the user choose it in
+its Settings window (docs/roadmap/ARIADNE_SHELL.md 4.14).
+
+```yaml
+main_window:
+  bind: shell.settings.main_window   # read from this subtree each frame
+  show: scene                        # the defaults, for leaves the subtree does not hold
+  override: ask
+front: shell.front                   # the application in the main view
+```
+
+The block's literal fields are the defaults for the leaves of the `bind:` subtree, which the
+runtime reads each frame from the state tree, so a change shows at the next frame. A leaf that is
+empty or unset takes the default. A document without settings writes the fields in the block and
+leaves out `bind:`:
+
+```yaml
+main_window:
+  show: gradient
+  gradient: { angle: 135, colors: ["#2b3a55", {color: "#0b0f18", at: 0.8}] }
+```
+
+| Leaf | Values | Default |
+|---|---|---|
+| `show` | `scene`, `image`, `video`, `color`, `gradient` | `scene` |
+| `image.src` (`image:` alone in the block) | a URI (§5.11) or a published image's name | none |
+| `image.fit` | `cover` (the window filled, cropped), `contain` (all of it, the colour around it), `fill` or `stretch`, `tile` (its own size, repeated from the top left), `center` | `cover` |
+| `video.src` (`video:` alone), `video.fit` | a video URI (§5.13); `fit` as `image.fit` | none, `cover` |
+| `video.loop`, `video.muted` | `1` / `0` | `1`, `1` |
+| `color` | a colour as §5.26 writes one (`r,g,b`, `#rrggbb`) | `0.09,0.10,0.12` |
+| `gradient.colors.<i>` | colour `i`, from 0, as many as are set in a row | `#2b3a55`, `#0b0f18` |
+| `gradient.at.<i>` | where colour `i` sits, 0..1 | spread evenly |
+| `gradient.angle` | degrees, as CSS's `linear-gradient`: 0 runs from bottom to top, 90 from left to right | 180 |
+| `override` | `never`, `ask`, `always`: whether an application may take the main window over | `ask` |
+
+- **`scene`** leaves the main view to show, as a document without the block has it. A document with
+  a `main_window:` and no `scene:` of its own keeps the host's own stage (arigl's grid and axes) as
+  its scene.
+- **Every host draws what it can, and the colour stands in for the rest**, so a document never
+  fails over it. The runtime asks the backend's capabilities before it draws: `scene` needs
+  `gl.scene`, `video` a window that is not a terminal (`term`), `image` real pixels
+  (`raster.bitmap`) or a colour terminal's half-blocks (`ui.color`), and `gradient` `ui.color`. A
+  host without `ui.color` draws none of it. What is drawn is mirrored to `ariadne.main_window.shows`
+  (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block), so a settings
+  page can say when the host shows the colour in place of what was chosen.
+- **Every other kind covers the main view.** The host stops drawing it, and its camera stops taking
+  the pointer (`SceneAdapter::show_main_view`); the scene stays realized, its world runs on, and the
+  other views of it still draw. The colour fills the window first, so it shows around a `contain`ed
+  or `center`ed picture, through a picture's transparent pixels, while a picture loads, when it
+  failed, and where a host plays no video.
+- **A gradient** is CSS's linear gradient: a line through the middle at `angle`, as long as the
+  window's corners need, so the first colour reaches one corner and the last the opposite one. It
+  blends in sRGB. Places out of order are moved up to the place before them, as CSS does.
+- **A picture** loads through the picture cache as a `background:`'s does (§5.12), fetched as the
+  document's principal. `tile` and `center` draw it at one picture pixel per display pixel; a
+  picture tiny enough to need more than 16384 tiles is tiled at a multiple of its size.
+- **A video** plays on a player of its own, silent and looping unless the leaves say otherwise, its
+  newest frame drawn as a picture with `video.fit`. It plays only while it is shown.
+- **ImGui** draws it on the background draw list, under every window, ahead of the menu bar. The
+  backend hook is `Backend::draw_main_window(MainWindowDraw)`, the description in
+  [`main_window.h`](../inc/cvc/ariadne/main_window.h) (with the gradient's bands and a picture's
+  quads for each fit, so a backend only draws them).
+- **FTXUI** draws it behind everything, in place of the host's background picture
+  (`FtxuiBackend::set_background`): composed for the screen, each half-block cell the colour, its
+  place's blend, or the picture placed for its fit (a picture pixel per terminal pixel for `tile`
+  and `center`, by the cell size), in real pixels on a kitty, Sixel or iTerm terminal. It is
+  composed again only when what it shows, its picture or the screen's size changes. **tvision**, an
+  FTXUI backend in hosted mode, draws it as its desktop (the background body, window `""`).
+- **Only the outermost document's** block is read. A mounted document's `main_window:` and `front:`
+  are ignored with a warning: it changes what the main window shows only by taking it over.
+
+**Taking the main window over.** `front: <key>` names the key that holds the application in the
+main view, by its id (a `mounts:` entry's `as`, a `load:`'s mount id). Writing it is how an
+application takes the main window over; drawing that application's scene there is the shell's
+next phase (SH6), and until then the main window keeps showing the default.
+
+- **`(app-request-view "main")`**, from an application's own programs, asks for it, and returns
+  `granted`, `asked` or `refused`. It asks only if it holds `request.main_view` (its `requires:`
+  asks, the loading document grants, §5.7); `override` gives the answer: `never` refuses, `always`
+  grants, and `ask` posts *<name> asks to take over the main window. Click to allow it.*, whose
+  click grants it and holds for the run. A second request while that notice stands posts nothing
+  more; a dismissed notice may be asked again. `(app-request-view "window")` gives the main window
+  back. From the document's own programs it answers `granted` and changes nothing.
+- **`(app-view AS "main"|"window")`** is the document's own (a mounted document's programs get a
+  `PermissionError`): it puts application `AS` in front, or takes it back, whatever `override`
+  says, since that is the user's choice (a menu's *Show in the main view*).
+- Set to `never`, `override` sends an application a request put in front back at the next frame,
+  and leaves one the document put there. Quitting or closing the application in front empties
+  `front:`, so the default comes back.
+- `request.main_view` is read when the request is made, not when the program started: once a
+  grant is withdrawn (SH9's *Permissions...*), the application's next request is refused, a notice
+  still asking for it goes, and if a request put it in front it goes back, as `never` sends it.
+
+**Applications' settings pages.** A document adds pages of its own to the Settings window of the
+document that loads it with `contributes: settings:`, read with it when it loads:
+
+```yaml
+contributes:
+  settings:
+    - page: Display                    # the page's title, after the application's name
+      children:                        # widgets of its own, bound and run in its scope
+        - checkbox: Show the HUD
+          bind: settings.hud
+    - page: Driving
+      section: main_window             # shown only while it is in the main view
+      children:
+        - combo: Camera
+          bind: settings.camera
+          options: [chase, cockpit]
+    - page: Tuning
+      root: settings.tuning            # or a settings: editor over a subtree of its own (§4)
+```
+
+- A page is `children:` (any widgets) or `root:` with what a `settings:` widget takes (`filter:`,
+  `groups:`, `search:`, ...). It is bound, and its handlers run, in the contributing document's
+  scope with its functions, so it reaches only its own keys.
+- **`app_settings: applications`** (or `main_window`; `type: app_settings` with `section:`) is where
+  the loading document shows them: each running application's pages of that section, the
+  document's own first, then the applications in the order they opened, each under its own section
+  titled *<application> — <page>* (a collapsing header in ImGui, a rule and the title elsewhere,
+  `Backend::begin_section`). `main_window` pages show only for the application in front, and the
+  document's own while no application is.
+- A page shows while its application runs, and goes at the next frame after it is quit or closed;
+  its values stay in its state, which a closed application keeps for the run (§6.8), so it shows
+  them again when it reopens. A document alone shows its own pages where it places
+  `app_settings:`.
+- `contributes:`'s `menus:` and `context_menus:` are not built yet: they warn and are ignored.
+
+`ariadne_main_window_test` checks each kind's fallback on a terminal and on one without colour,
+FTXUI's cells for a colour, a gradient and a picture, tvision's desktop, and the real `shell.ari`
+in FTXUI (its Settings window, an application's page, the note that the colour stands in); and it
+checks the description's leaves (written, read back, and copied leaf by
+leaf to another app), the literal defaults under a bound subtree, a bad leaf's warning, the
+gradient's stops, line and bands and a picture's quads for each fit, each kind handed to the
+backend (a published picture, a picture by URI once loaded, a video's frame from a registered
+player), a mounted document's block ignored, the override gate (`never`, `always`, `ask` and its
+notice clicked in the bell's menu, `never` sending a requested application back and leaving the
+document's choice), `app-view` refused to a mount, closing giving the main window back, and an
+application's pages while it runs, in front and after it closes and reopens. `cvcgl_ariadne_main_window`
+checks each kind in ImGui's pixels: a colour, a gradient at 90, 0 and 135 degrees, a picture in
+each fit, a video's frame, the main view not drawn under them, and drawn again for `scene`.
 
 ## 6. Composition: include / import / load
 

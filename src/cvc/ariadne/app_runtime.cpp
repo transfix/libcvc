@@ -1579,7 +1579,10 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
                               "' declares a scene but no SceneAdapter is set; scene ignored");
     }
   } else if (scene_) {
-    scene_->no_scene();
+    // A document with a main_window: and no scene of its own (the shell) keeps the host's own
+    // stage as its 3D scene (ARIADNE_SHELL.md 4.14): `show: scene` shows it, so it is not hidden.
+    if (!lr.root.main_window)
+      scene_->no_scene();
     if (!lr.scenes.empty()) { // scenes: alone, each drawn in the viewports that name it
       std::vector<std::string> warns;
       if (scene_->verify(lr, &warns))
@@ -1639,6 +1642,13 @@ void AppRuntime::drain_end() {
   rt_.drain_end(); // pump a slice (unless app.exec_pump_frame() did) and sweep
   sync_mount_scenes(); // ARIADNE_SHELL.md 4.3 the mounts' scenes opened or closed since
   if (scene_) {
+    // ARIADNE_SHELL.md 4.14 a main window that covers the main view: the adapter stops drawing it,
+    // before this frame draws (the Runtime's own drawing of the main window comes in its render).
+    const bool shown = rt_.main_window_shows_scene();
+    if (shown != mainViewShown_) {
+      mainViewShown_ = shown;
+      scene_->show_main_view(shown);
+    }
     scene_->sync_visibility(app_); // bound visible: -> node .visible
     scene_->tick();                // volren/volslice per-frame service
   }
