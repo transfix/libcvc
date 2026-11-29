@@ -8,6 +8,11 @@ gives sensible results, before anything is ported. This is V11a's answer. The to
 **Research code; not for clinical use.** Neither the legacy code nor anything here was validated
 for diagnosis. The numbers below come from five scans and say nothing about clinical performance.
 
+**Status: decided.** Joe, 2026-11-28, asked "Stop PEDetection at V11a, as the report recommends?",
+answered "Stop, but do V11b". V11c and V11d are stopped. V11b, the data-driven EM material
+classifier, goes ahead. If PE detection is wanted later, it starts from a current method with a
+public benchmark, not from this code.
+
 ## Summary
 
 - **It builds and runs.** The 20 compiled files build with MSVC 2022, unchanged except for a header
