@@ -462,8 +462,10 @@ On all three robust cases the two runs give the same surface and the same box. T
   99% of 1GRL's, and 95% or more of the two noisy spheres' (Robust Cocone keeps the same number
   of points on both sides).
 
-**Platforms:** the goldens were made on Windows with MSVC 2022 and CGAL 6.0.1. There the legacy's
-robust cases change from run to run: its heap orders the cells differently each time, and five runs
-on `noisy_sphere` gave two surfaces 162 triangles apart (the port is within 8 triangles of one of
-them). The non-robust cases came out the same every run. CI's check on ubuntu-24.04 decides which
-goldens are committed, as for the other CGAL libraries.
+**Platforms:** the committed goldens are CI's, made on ubuntu-24.04 with GCC and CGAL 6.0.1, as for
+the other CGAL libraries; two CI runs made identical files. They were first made on Windows with
+MSVC 2022, where every case but `noisy_sphere` came out as the same triangles (in another order).
+There the legacy's robust cases change from run to run: its heap orders the cells differently each
+time, and five runs on `noisy_sphere` gave two surfaces 162 triangles apart. Linux's `noisy_sphere`
+is 162 triangles from the first Windows golden, which the port was within 8 triangles of; it shares
+3,321 of Linux's 3,486 (95%). The non-robust cases came out the same every run on both.

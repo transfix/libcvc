@@ -341,6 +341,7 @@ TEST_F(TightCocone, MatchesTheLegacyLibrary) {
   // their triangles.
   // The robust cases also differ from one legacy run to the next on Windows, whose heap orders the
   // cells differently each run (five runs on noisy_sphere gave two surfaces 162 triangles apart).
+  // The goldens are CI's Linux ones, which repeat.
   // `share` is the least fraction of the legacy triangles the port must have (1: all of them).
   const struct {
     const char *name;

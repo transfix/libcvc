@@ -14,5 +14,5 @@
   },
   "tc_sha256": "6ac618beedfc3a948b9579c529b0e2fe0a4492150d1aa5c3c33b2b532e64c23c",
   "made_by": "tools/volrover-goldens/make_goldens.py",
-  "platform": "Windows AMD64, Windows-11, Python 3.13.3"
+  "platform": "Linux x86_64, Linux-7.0.0-1018-aws-x86_64-with-glibc2.39, Python 3.12.3"
 }
