@@ -68,6 +68,8 @@ enum class Kind {
                   // an optional text, corner mark and tooltip; hover and click report the cell
   Mounts,         // on-demand mounts (docs/roadmap/ARIADNE_SHELL.md 4.2): one isolated mount per
                   // child of the state key at `bind`, loaded when it appears, freed when it goes
+  AppSettings,    // the settings pages the running applications add (ARIADNE_SHELL.md 4.14), of
+                  // the section in `bind` (applications | main_window), each in its own scope
   Table,          // a header row of columns (a click on a sortable one sorts by it) over rows of
                   // cells, one per column from its `children` with {i} the row, all in one grid
 };
@@ -275,10 +277,11 @@ struct TextRunSpec {
   bool operator==(const TextRunSpec &) const = default;
 };
 
-struct MountsSpec;    // Kind::Mounts's slot, below
-struct Contributions; // what a document's contributes: adds, below
-struct Shares;        // what a document's shares: names, below
-struct MountScene; // a mount's scene and datasets (mount_scene.h)
+struct MountsSpec;     // Kind::Mounts's slot, below
+struct MountScene;     // a mount's scene and datasets (mount_scene.h)
+struct MainWindowSpec; // a document's main_window: block (main_window.h)
+struct Contributions;  // what a document's contributes: adds, below
+struct Shares;         // what a document's shares: names, below
 
 // Kind::Table: one of its `columns:`: the header's text, the column's track (`width:`, as a
 // col_widths entry takes it) and the key a click on the header sorts by (`sort:`; "": the column
@@ -687,16 +690,19 @@ struct WidgetNode {
   // below). Out of line, so every other widget stays the size it was. Null for every other kind.
   std::shared_ptr<const MountsSpec> mounts;
 
+  // docs/roadmap/ARIADNE_SHELL.md 4.14, on the document's root only: its `main_window:` block (null
+  // without one) and its `front:` key, which names the application in the main view.
+  std::shared_ptr<const MainWindowSpec> main_window;
+  std::string front;
+  // ... on the document's root and on a mount wrapper: what its `contributes:` adds (its settings
+  // pages, which an `app_settings:` widget shows while it runs; items for the menus and right-click
+  // menus of the document that loads it, 4.7), and the settings its `shares:` names for the
+  // documents it loads (4.8). Null when it adds or shares nothing.
+  std::shared_ptr<const Contributions> contributes;
+  std::shared_ptr<const Shares> shares;
   // Kind::Table: its columns and its row count (TableSpec, above), out of line as `mounts` is. Null
   // for every other kind.
   std::shared_ptr<const TableSpec> table;
-
-  // docs/roadmap/ARIADNE_SHELL.md 4.7, 4.8 on the document's root and on a mount wrapper: what its
-  // `contributes:` adds to the document that loads it (SH9's menus and right-click menus; SH18's
-  // settings pages), and the settings its `shares:` names for the documents it loads. Null when it
-  // adds or shares nothing.
-  std::shared_ptr<const Contributions> contributes;
-  std::shared_ptr<const Shares> shares;
 
   // §6.6 functions: set on the document's root and on every mount wrapper, null elsewhere. The
   // programs started inside this subtree (on: actions, the mount's init:) run with these
@@ -820,6 +826,16 @@ struct MountsSpec {
   std::shared_ptr<const GrantSet> grants;
 };
 
+// docs/roadmap/ARIADNE_SHELL.md 4.14 one page a document's `contributes: settings:` adds to the
+// Settings window of the document that loads it: its title ("" takes the application's name), its
+// section (applications, or main_window: shown only while it is in the main view), and its body:
+// its own widgets (`children:`), or a settings: widget over subtrees of its own state (`root:`).
+// Bound, and run, in the contributing document's scope.
+struct SettingsPage {
+  std::string title;
+  std::string section = "applications";
+  Widget body; // a group: the page's own widgets, or one settings: widget over its roots
+};
 // ARIADNE_SHELL.md 4.7 items a document's `contributes:` adds to a menu of the document that loads
 // it (`menus:`, by the menu's title) or to a right-click menu (`context_menus:`, by its id). SH9's.
 struct ContributedMenu {
@@ -828,6 +844,7 @@ struct ContributedMenu {
 };
 // Everything a document's `contributes:` adds (4.7, 4.14).
 struct Contributions {
+  std::vector<SettingsPage> pages;
   std::vector<ContributedMenu> menus;
   std::vector<ContributedMenu> context_menus;
 };

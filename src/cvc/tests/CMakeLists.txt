@@ -58,6 +58,8 @@ add_executable(ariadne_e2ee_test ariadne_e2ee_test.cpp)
 add_executable(net_oidc_test net_oidc_test.cpp)
 # The network, credentials, end-to-end keys and sign-ins per principal (ARIADNE_SHELL.md 4.12).
 add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
+# Application settings: the main window, taking it over, applications' pages (ARIADNE_SHELL.md 4.14).
+add_executable(ariadne_main_window_test ariadne_main_window_test.cpp)
 # Documents from links into the shell: .aria archives, pins, signatures, the cache (4.12, SH13).
 add_executable(ariadne_aria_test ariadne_aria_test.cpp)
 add_executable(ariadne_doc_link_test ariadne_doc_link_test.cpp)
@@ -508,6 +510,7 @@ set(TEST_TARGETS
   ariadne_e2ee_test
   net_oidc_test
   ariadne_net_principal_test
+  ariadne_main_window_test
   ariadne_aria_test
   ariadne_doc_link_test
   uri_http_cache_test
@@ -1222,6 +1225,13 @@ target_link_libraries(ariadne_e2ee_test
 )
 
 target_link_libraries(ariadne_net_principal_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_main_window_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3476,6 +3486,7 @@ cvc_discover_tests(e2ee_test)
 cvc_discover_tests(ariadne_e2ee_test)
 cvc_discover_tests(net_oidc_test)
 cvc_discover_tests(ariadne_net_principal_test)
+cvc_discover_tests(ariadne_main_window_test)
 cvc_discover_tests(ariadne_aria_test)
 cvc_discover_tests(ariadne_doc_link_test)
 if(TARGET net_engine_test)

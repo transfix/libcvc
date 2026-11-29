@@ -38,6 +38,11 @@
         "root": {"$ref": "#/$defs/widget_list", "description": "Top-level widgets (alias: children)."},
         "children": {"$ref": "#/$defs/widget_list"},
         "context_menu": {"$ref": "#/$defs/context_menu"},
+        "main_window": {"$ref": "#/$defs/main_window"},
+        "front": {
+          "$ref": "#/$defs/string",
+          "description": "The state key that names the application in the main view (docs/roadmap/ARIADNE_SHELL.md 4.4, 4.14)."
+        },
         "contributes": {"$ref": "#/$defs/contributes"},
         "shares": {"$ref": "#/$defs/shares"},
         "windows_menu": {
@@ -927,6 +932,116 @@
           "$ref": "#/$defs/program",
           "description": "A state_exec program run when the widget commits (the action lane), or a bare name the host handles."
         }
+      },
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "main_window_fit": {
+      "enum": ["cover", "contain", "fill", "stretch", "tile", "center", "centre"],
+      "description": "cover fills the area (cropped), contain shows all of it, fill (stretch) stretches it, tile repeats it at its own size, center centres it at its own size."
+    },
+    "main_window": {
+      "type": "object",
+      "description": "What the main window shows behind every window (docs/roadmap/ARIADNE_SHELL.md 4.14, docs/ARIADNE.md §5.31): the literal fields are the defaults for the leaves of the bind: subtree, which is read each frame.",
+      "properties": {
+        "bind": {"$ref": "#/$defs/string", "description": "The state subtree its leaves are read from."},
+        "show": {"enum": ["scene", "image", "video", "color", "colour", "gradient"]},
+        "image": {
+          "anyOf": [
+            {"$ref": "#/$defs/string"},
+            {
+              "type": "object",
+              "properties": {"src": {"$ref": "#/$defs/string"}, "fit": {"$ref": "#/$defs/main_window_fit"}},
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
+        "video": {
+          "anyOf": [
+            {"$ref": "#/$defs/string"},
+            {
+              "type": "object",
+              "properties": {
+                "src": {"$ref": "#/$defs/string"},
+                "fit": {"$ref": "#/$defs/main_window_fit"},
+                "loop": {"$ref": "#/$defs/flag"},
+                "muted": {"$ref": "#/$defs/flag"}
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
+        "color": {"$ref": "#/$defs/color"},
+        "gradient": {
+          "type": "object",
+          "properties": {
+            "angle": {"type": "number", "description": "Degrees, as CSS's linear-gradient: 0 runs from the bottom up, 90 from left to right."},
+            "colors": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {"$ref": "#/$defs/color"},
+                  {
+                    "type": "object",
+                    "properties": {"color": {"$ref": "#/$defs/color"}, "at": {"type": "number", "minimum": 0, "maximum": 1}},
+                    "required": ["color"],
+                    "patternProperties": {"^x-": true},
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "override": {"enum": ["never", "ask", "always"], "description": "Whether an application may take over the main window when it asks."}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "contributes": {
+      "type": "object",
+      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7, 4.14): its settings pages. menus: and context_menus: are not built yet (SH9).",
+      "properties": {
+        "settings": {"type": "array", "items": {"$ref": "#/$defs/settings_page"}},
+        "menus": {},
+        "context_menus": {}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "settings_page": {
+      "type": "object",
+      "description": "A settings page: widgets of the document's own (children:), or a settings: editor over subtrees of its own (root:, with that widget's keys).",
+      "properties": {
+        "page": {"$ref": "#/$defs/label"},
+        "section": {"enum": ["applications", "main_window"]},
+        "children": {"$ref": "#/$defs/widget_list"},
+        "root": {"$ref": "#/$defs/strings"},
+        "filter": {"$ref": "#/$defs/strings"},
+        "groups": {"type": "array"},
+        "search": {"$ref": "#/$defs/flag"},
+        "readouts": {"$ref": "#/$defs/flag"},
+        "open": {"$ref": "#/$defs/flag"},
+        "commit": {"enum": ["live", "release"]},
+        "on": {"$ref": "#/$defs/program"}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "w_app_settings": {
+      "type": "object",
+      "description": "The settings pages the running applications add, of one section (docs/roadmap/ARIADNE_SHELL.md 4.14).",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {
+        "app_settings": {"anyOf": [{"enum": ["applications", "main_window"]}, {"type": "null"}]},
+        "section": {"enum": ["applications", "main_window"]}
       },
       "patternProperties": {
         "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
@@ -1882,6 +1997,10 @@
           "then": {"$ref": "#/$defs/w_heatmap"}
         },
         {"if": {"properties": {"type": {"const": "table"}}}, "then": {"$ref": "#/$defs/w_table"}},
+        {
+          "if": {"properties": {"type": {"const": "app_settings"}}},
+          "then": {"$ref": "#/$defs/w_app_settings"}
+        },
         {"if": {"properties": {"type": {"const": "color"}}}, "then": {"$ref": "#/$defs/w_color"}}
       ]
     },
@@ -1921,9 +2040,10 @@
       "if": {"required": ["list"]}, "then": {"$ref": "#/$defs/w_list"}, "else": {
       "if": {"required": ["heatmap"]}, "then": {"$ref": "#/$defs/w_heatmap"}, "else": {
       "if": {"required": ["table"]}, "then": {"$ref": "#/$defs/w_table"}, "else": {
+      "if": {"required": ["app_settings"]}, "then": {"$ref": "#/$defs/w_app_settings"}, "else": {
       "if": {"required": ["color"]}, "then": {"$ref": "#/$defs/w_color"}, "else": {
       "if": {"required": ["type"]}, "then": {"$ref": "#/$defs/w_custom"}, "else": {"$ref": "#/$defs/w_group"}
-    }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
+    }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
     "widget_map": {
       "if": {"required": ["include"]},
       "then": {"$ref": "#/$defs/include_site"},
@@ -1974,6 +2094,7 @@
                   "list",
                   "heatmap",
                   "table",
+                  "app_settings",
                   "color"
                 ]
               }

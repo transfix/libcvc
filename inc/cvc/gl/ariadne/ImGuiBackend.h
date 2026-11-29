@@ -259,6 +259,12 @@ public:
   // the picture, which is drawn once the content's area is known (a window's inner area).
   void begin_backdrop(const cvc::ariadne::Backdrop &bd) override;
   void end_backdrop() override;
+  // §5.31 the main window, on the background draw list under every window (ARIADNE_SHELL.md 4.14):
+  // its colour over the whole display, then its picture's quads, or the gradient's bands.
+  void draw_main_window(const cvc::ariadne::MainWindowDraw &mw) override;
+  // ARIADNE_SHELL.md 4.14 an application's settings page: a collapsing header, open at first.
+  bool begin_section(const char *title, const char *id) override;
+  void end_section() override {}
   bool draw_image_fit(const char *name, float box_w, float box_h) override;
 
   // Convenience: install `rt`'s per-frame walk as `overlay`'s draw callback, so

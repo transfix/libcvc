@@ -457,7 +457,8 @@ root:
 - **Granting.** `grants:` goes on a `load:` (a list of tokens) and on a `mounts:` slot, where it
   is the most any of the slot's applications may get. An entry's own `shell.apps.<as>.grants`
   picks from that. A mount grants its own mounts only tokens it holds itself, so a grant never
-  widens down the tree.
+  widens down the tree. The outermost document grants any token, `request.*` and `access.*`
+  included, though it holds none of those itself: it is the one that answers them.
 - **The defaults.** With no `grants:`, a mount gets `[extend.tray, extend.settings]`: its tray
   icons, as §5.25 gives a loaded application today, and its own page in the Settings window,
   which edits only its own keys. Its own application menu and its notifications need no token:
@@ -1313,7 +1314,8 @@ the main view*. It works inside the grants model, without widening it:
   and the token gives nothing while `override` is `never`.
 - **Asking.** `(app-request-view "main")` from the application's programs returns `granted`,
   `asked` or `refused`. `(app-request-view "window")` gives the main window back, and is always
-  granted.
+  granted. The grant is read when the request is made: one withdrawn while the application runs
+  refuses its next request, and an application a request put in front goes back.
   - Without the token: `refused`.
   - `never`: `refused`, with nothing posted.
   - `always`: `granted`. The application becomes the front application (the document's `front:`
@@ -1383,12 +1385,72 @@ contributes:
   when it next opens.
 - **Alone.** A document running on its own may place `app_settings:` in its own windows, where it
   lists its own pages, so the same page serves both ways (as 4.7's *Alone*).
-- **How the work splits with SH9.** SH9 (4.7, 4.8) is built (*As built in SH9*). SH18 builds `contributes:`'s
-  `settings:` part, `app_settings:` and `extend.settings`'s effect; SH9 keeps `contributes:`'s
-  `menus:` and `context_menus:` (SH18's loader warns that they are not built yet), `shares:`,
-  `access.settings`, `grants: { ask }` and *Permissions...*, and the rule that `shares:` refuses the
-  key `override` is read from. 4.13's settings, and SH16's saving of them, are unchanged:
+- **How the work split with SH9.** SH18 built `contributes:`'s `settings:` part, `app_settings:`
+  and `extend.settings`'s effect; SH9 (4.7, 4.8, *As built in SH9*) built `contributes:`'s `menus:`
+  and `context_menus:`, `shares:`, `access.settings`, `grants: { ask }` and *Permissions...*, and
+  the rule that `shares:` refuses the key `override` is read from. 4.13's settings, and SH16's saving of them, are unchanged:
   *Main window* and *Applications may take over the main window* are two rows of that page.
+
+**As built in SH18** (ARIADNE.md §5.31).
+
+- **The description.** [`main_window.h`](../../inc/cvc/ariadne/main_window.h): `MainWindow`, its
+  leaves (`main_window_leaves`, `main_window_from_leaves`, `read_main_window`, `write_main_window`)
+  and its geometry, pure: CSS's stop placement (`gradient_stops`), the gradient line
+  (`gradient_param`), the bands as convex polygons with a colour at each vertex
+  (`gradient_polygons`), and a picture's quads for each fit (`image_quads`). The loader keeps the
+  block as `MainWindowSpec` (its `bind` and the literal fields as leaves) on the root
+  (`Widget::main_window`), and `front:` as `Widget::front`.
+- **Drawing.** `Runtime::Impl::emit_main_window`, once a frame before the menu bar, reads the
+  description, falls back to the colour for what the backend's capabilities cannot draw (mirrored to
+  `ariadne.main_window.shows`), and hands `Backend::draw_main_window` the look and its picture,
+  resolved through the picture cache or a player slot of its own as a `background:`'s is. FTXUI
+  composes it for the screen's raster (`compose_main_window`, in ftxui_backend.cpp) and draws it as
+  its backdrop in place of `set_background`'s picture, half-blocks or pixels; tvision inherits it as
+  its desktop. ImGui draws it on the
+  background draw list: the colour, then the picture's quads (tile one per tile; the picture's
+  texture made smooth when scaled), or the bands as fans of shaded triangles. `AppRuntime` asks
+  `Runtime::main_window_shows_scene()` at each drain, before the frame draws, and tells the adapter
+  (`SceneAdapter::show_main_view`); cvcGL's turns the main renderer's drawing off
+  (`vtkRenderer::SetDraw`) and the camera's pointer (`CameraController::setPointerEnabled`, new;
+  keys still reach it).
+- **The gate.** `(app-request-view)` and `(app-view)` are bound with the mounts verbs. The gate's
+  state (`MainViewGate`: the block and `front:` as resolved, which application a request put in
+  front, each application's ask) is shared with the verbs, which run on the programs' threads, and
+  refreshed each frame. One function writes `front:`, `set_front(gate, app, id, by_request)`
+  (`give_back_front` takes an application out), so SH6's menu items and Escape count as the user's
+  choice through it. The *Allow* notice's click is an application event (`mainview:<scope>`).
+  `quit_app` (so Close and Restart too) empties `front:` when it names the application. The mirror
+  has `ariadne.apps.<id>.front` and `.main_view`.
+- **Pages.** The loader keeps `contributes:` as `Widget::contributes` (`Contributions`: its
+  `settings:` pages, each page's body a group of its widgets or one `settings:` widget over its
+  `root:`, and the `menus:` and `context_menus:` SH9 fills), on the root and on a mount wrapper;
+  `plan_windows_menu` lists the mounts that contribute (`contributors`, each with the prefix of the
+  document that loads it), and `app_settings:`
+  (`Kind::AppSettings`) draws them under `Backend::begin_section` (ImGui's collapsing header), each
+  in its application's scope (`push_scope`), the `mounts:` entries in the order they opened
+  (`MountSlot::opened`).
+- **Differences from the design above.** `shell.ari`'s 3D scene is the host's own stage (arigl's
+  grid and axes, kept by a document with a `main_window:` and no `scene:`), not a scene of its own:
+  a `scene:` in `shell.ari` makes `ari` warn that it is ignored. `shares:` is not built, so nothing
+  yet refuses sharing `override` (SH9). *Remember* and the sheet are SH14 and SH16's. The Settings
+  page notes when the host shows the colour in place of what was chosen.
+- **Grants.** The gate and the pages ask SH7's `grant_holds` for `request.main_view` and
+  `extend.settings`. `shell.ari`'s `mounts:` slot grants `request.main_view` beside the two
+  defaults, so its applications that ask for it may ask, and the override setting answers. For
+  that, the outermost document now passes on every token it grants (`bound_grants` with no
+  parent): as SH7 built it, it passed on only what it held alone, so no document could ever hold a
+  `request.*` or `access.*` token. The verbs run on the programs' threads, which cannot walk the
+  mounts, so each frame `refresh_view_grants` puts whether each application holds
+  `request.main_view` in the gate (`MainViewGate::holds`), after the mounts are reconciled (SH9's
+  withdrawals with them); a request reads it then. The cost is a lookup per open application a
+  frame, and the map is written only when an answer changes. The
+  Settings page also carries SH3's `shell.settings.hold_background` (*Pause applications whose
+  scene is not shown*).
+- **Tests.** `ariadne_main_window_test` (the leaves and their round trip through the state tree and
+  to another app, the geometry, each kind handed to the backend, the gate, the mirror, the pages and
+  their order; without GL: each kind's fallback, FTXUI's cells, tvision's desktop, the real
+  `shell.ari` in FTXUI with its Settings window and an application's page),
+  `cvcgl_ariadne_main_window` (each kind in ImGui's pixels, the main view off under them).
 
 ## 5. Phases
 

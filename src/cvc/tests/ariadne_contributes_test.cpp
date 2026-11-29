@@ -352,7 +352,8 @@ root:
   ASSERT_EQ(c.context_menus.size(), 1u);
   EXPECT_EQ(c.context_menus[0].name, "scene");
   EXPECT_EQ(c.context_menus[0].items[0].label, "Smooth this mesh");
-  EXPECT_TRUE(warned(r.warnings, "contributes: settings:")) << "SH18's, not built here";
+  ASSERT_EQ(c.pages.size(), 1u) << "SH18's settings: beside them";
+  EXPECT_EQ(c.pages[0].title, "Lab");
   EXPECT_TRUE(warned(r.warnings, "contributes: has no key 'colors'"));
 }
 

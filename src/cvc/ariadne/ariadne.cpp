@@ -1656,6 +1656,105 @@ std::uint64_t next_runtime_owner_id(cvc::app &app) {
 }
 } // namespace
 
+namespace {
+// ARIADNE_SHELL.md 4.14 the override gate's state, which the verbs read and write on any thread (a
+// program's) and the frame refreshes: the document's main_window: and front: as resolved, which
+// application a request put in front, and each application's ask.
+struct MainViewGate {
+  std::mutex m;
+  std::shared_ptr<const MainWindowSpec> spec; // null: the document has no main_window:
+  std::string look_key;                       // its bind:, resolved ("" for none)
+  std::string front_key;                      // the document's front:, resolved ("" for none)
+  std::string by_request;                     // the application id a request put in front
+  struct Ask {
+    bool allowed = false;     // the user allowed it, for the run
+    std::uint64_t notice = 0; // the notification asking the user, 0 when none is up
+  };
+  std::map<std::string, Ask> asks; // by the application's prefix
+  // Whether each application holds request.main_view, by its prefix, as this frame found it
+  // (refresh_view_grants). A request reads it when it is made, so a grant withdrawn while the
+  // application runs refuses its next one; an application no frame has seen yet answers from its
+  // program's start.
+  std::map<std::string, bool> holds;
+};
+} // namespace
+
+namespace {
+// ARIADNE_SHELL.md 4.14 the application a program at `scope` belongs to: the document's mount it is
+// in, outermost (a nested one's is its outer application's), as its prefix; "" for the document's
+// own programs.
+std::string outer_app_scope(const std::string &doc, const std::string &scope) {
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string lead =
+      doc.empty() ? std::string("includes") + sep : doc + sep + "includes" + sep;
+  if (scope.compare(0, lead.size(), lead) != 0)
+    return std::string();
+  const std::size_t end = scope.find(sep, lead.size());
+  return end == std::string::npos ? scope : scope.substr(0, end);
+}
+// The application id an application's prefix gives: the entry's (or the load:'s) mount id.
+std::string app_id_of(const std::string &app_scope) {
+  return app_scope.substr(app_scope.rfind(cvc::state::SEPARATOR[0]) + 1);
+}
+// 4.14 the one writer of the document's front: key (call with g.m held): application `id` in front,
+// "" for none. `by_request` says an application's request put it there, so an override set to
+// never sends it back; otherwise it is the user's choice, which nothing sends back. Does nothing
+// without a front: key.
+void set_front(MainViewGate &g, cvc::app &app, const std::string &id, bool by_request) {
+  if (g.front_key.empty())
+    return;
+  write<std::string>(app, g.front_key, id);
+  g.by_request = by_request ? id : std::string();
+}
+// Application `id` out of the main view if it is there, and no longer there by request (call with
+// g.m held).
+void give_back_front(MainViewGate &g, cvc::app &app, const std::string &id) {
+  if (!g.front_key.empty() && read_string(app, g.front_key) == id)
+    set_front(g, app, std::string(), false);
+  else if (g.by_request == id)
+    g.by_request.clear();
+}
+// 4.14 an application's request to take over the main window. It must hold request.main_view
+// now (MainViewGate::holds; `held_at_start`, what its program found when it started, until a
+// frame has seen it); the document's override answers. Returns granted, asked or refused.
+std::string request_main_view(cvc::app &app, MainViewGate &g, const std::string &doc_prefix,
+                              const std::string &app_scope, const std::string &name,
+                              bool held_at_start, const std::string &allow_event) {
+  std::lock_guard<std::mutex> lock(g.m);
+  const auto held = g.holds.find(app_scope);
+  if (!(held != g.holds.end() ? held->second : held_at_start))
+    return "refused";
+  if (g.front_key.empty())
+    return "refused"; // the document names no front: key, so nothing takes its main window
+  const MainWindowOverride ov = g.spec
+                                    ? read_main_window(app, g.look_key, g.spec->defaults).override
+                                    : MainWindowOverride::Ask;
+  if (ov == MainWindowOverride::Never)
+    return "refused";
+  MainViewGate::Ask &ask = g.asks[app_scope];
+  const std::string id = app_id_of(app_scope);
+  if (ov == MainWindowOverride::Always || ask.allowed) {
+    set_front(g, app, id, true);
+    return "granted";
+  }
+  // Ask the user, once while the question stands: a dismissed notice may be asked again.
+  if (ask.notice != 0) {
+    for (const cvc::notification_entry &e : cvc::notifications(app))
+      if (e.id == ask.notice)
+        return "asked";
+  }
+  cvc::notification n;
+  n.text = name + " asks to take over the main window. Click to allow it.";
+  n.level = 0;
+  n.source = name;
+  n.path = app_scope;
+  n.on = allow_event;
+  n.scope = doc_prefix;
+  ask.notice = cvc::notify(app, std::move(n));
+  return "asked";
+}
+} // namespace
+
 struct Runtime::Impl {
   cvc::app &app;
   Backend *backend = nullptr;
@@ -2776,6 +2875,10 @@ struct Runtime::Impl {
     std::string name, scope, principal;
     bool running = true;
     std::string asked, grants; // ARIADNE_SHELL.md 4.9 comma-separated grant tokens
+    // ARIADNE_SHELL.md 4.14 whether it holds the main window, and its request's state there:
+    // asked, allowed, or "".
+    bool front = false;
+    std::string main_view;
   };
   std::map<std::string, MirroredApp> mirrored_apps;
   std::string mirrored_name;
@@ -2806,6 +2909,7 @@ struct Runtime::Impl {
     double held_since = -1.0; // the frame clock since which it has been held every frame; -1 not
     bool noticed = false;     // the notice for this stretch at its limit was posted
     bool by_memory = false;   // its memory, not its time, is what holds it
+    std::uint64_t opened = 0; // ARIADNE_SHELL.md 4.14 its place in the order the entries opened
     // ARIADNE_SHELL.md 4.5, 4.6 the entry's own grants (picked from the slot's; has_grants: it
     // names any) and argv (has_argv: it has one), as the entry gave them when it opened.
     bool has_grants = false;
@@ -2882,6 +2986,26 @@ struct Runtime::Impl {
   void apply_mount_budget(MountSlot &slot);
   void measure_mounts(); // their memory, their time held at the limit, the notice, the mirror
   void emit_budget_window();
+  // ---- application settings (docs/roadmap/ARIADNE_SHELL.md 4.14; docs/ARIADNE.md §5.31) ----
+  // The main window behind every window: the document's main_window: read once a frame and handed
+  // to the backend (emit_main_window), its picture resolved through the cache and the players as
+  // a background:'s is.
+  void emit_main_window();
+  std::string main_window_picture(const MainWindow &mw);
+  MainWindow main_look(std::vector<std::string> *warns);
+  std::string front_path() const; // the document's front: key, resolved ("" without one)
+  // An application that quits or closes leaves the main window: the default comes back.
+  void release_front(const std::string &sub);
+  // Each frame, whether each application holds request.main_view, for its requests to read.
+  void refresh_view_grants();
+  // The pages the running applications add (app_settings:), each drawn in its own scope.
+  void emit_app_settings(const Widget &w);
+  // The override gate's state (MainViewGate), shared, so a program that outlives the Runtime
+  // still reads valid memory.
+  using ViewGate = MainViewGate;
+  std::shared_ptr<ViewGate> view_gate_ = std::make_shared<ViewGate>();
+  std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
+  std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
   std::shared_ptr<cvc::state_exec::frame_account> account_for(const std::string &scope) const;
   void bind_mount_verbs(const cvc::state_exec::environment_ptr &env,
                         const std::string &scope) const;
@@ -3336,7 +3460,9 @@ namespace {
 // unnamed ids).
 constexpr std::size_t kItemsPath = std::size_t(1) << 30;
 // ARIADNE_SHELL.md 4.7 what a contributes: adds to a menu, apart from the menu's own items.
-constexpr std::size_t kContribPath = std::size_t(1) << 29;
+constexpr std::size_t kContribPath = std::size_t(1) << 28;
+// ARIADNE_SHELL.md 4.14 an application's settings page in emit_path: apart from the tree's own.
+constexpr std::size_t kSettingsPagePath = std::size_t(1) << 29;
 // §3 the repeat instances one frame draws, across all its repeats: each repeat is capped on its
 // own (kMaxRepeat), but many could still compound into an unbounded walk (an instance's deep copy
 // and its emit), which the eval-time budget doesn't see.
@@ -3999,6 +4125,9 @@ void Runtime::Impl::emit_node(const Widget &w) {
   switch (w.kind) {
   case Kind::Mounts: // ARIADNE_SHELL.md 4.2: each mount open in this slot, in its own scope
     emit_mounts(w);
+    break;
+  case Kind::AppSettings: // ARIADNE_SHELL.md 4.14: the applications' pages, each in its scope
+    emit_app_settings(w);
     break;
   case Kind::Menubar:
     // §5.25 a loaded document's (a repeated one's instance too): one menu of the outer bar
@@ -6065,11 +6194,13 @@ void Runtime::Impl::render() {
   plan_frame_apps();     // §5.25 the repeated applications' instances this frame
   measure_mounts();      // 4.11 their memory, their time at the limit, the notice
   mirror_apps();
+  refresh_view_grants(); // 4.14 who may ask for the main window, as their grants now stand
   backend->begin_frame();
   clicks_fired = 0;
   instance_path.clear();
   // §5.13 the fullscreen view, when one is open, in place of the whole tree.
   if (!fullscreen.active || !emit_fullscreen()) {
+    emit_main_window(); // ARIADNE_SHELL.md 4.14 behind every window, before the menu bar
     // §5.9: a document with no menubar but a closable window gets a menubar holding just the
     // Windows menu, so a window closed with its X can be opened again.
     // §5.25 and one whose loaded documents have menubars gets one holding theirs.
@@ -6667,6 +6798,16 @@ void Runtime::Impl::mirror_apps() {
     return;
   const std::string base = resolve_bind(prefix, "ariadne.apps");
   std::map<std::string, MirroredApp> now;
+  // 4.14 the application in front, and the requests the gate holds (each frame: both change by
+  // the verbs, on the programs' threads).
+  const std::string fk = front_path();
+  const std::string front = fk.empty() ? std::string() : read_string(app, fk);
+  std::map<std::string, std::string> asked;
+  {
+    std::lock_guard<std::mutex> lock(view_gate_->m);
+    for (const auto &[scope, ask] : view_gate_->asks)
+      asked[scope] = ask.allowed ? "allowed" : (ask.notice != 0 ? "asked" : "");
+  }
   // ARIADNE_SHELL.md 4.11 a mounts: application's budget and its share of it, for the Processes
   // view: its last frame's steps and seconds, its memory, each limit, and whether it was held; at
   // most twice a second, as the view polls.
@@ -6679,6 +6820,9 @@ void Runtime::Impl::mirror_apps() {
     m.name = a.name;
     m.scope = cvc::state_exec::process_scope(a.scope, prefix);
     m.running = app_running(a.scope);
+    m.front = !front.empty() && app_id_of(a.scope) == front;
+    if (const auto it = asked.find(a.scope); it != asked.end())
+      m.main_view = it->second;
     const auto slot = mount_slots_.find(a.scope);
     if (slot != mount_slots_.end())
       m.principal = slot->second.principal;
@@ -6710,6 +6854,10 @@ void Runtime::Impl::mirror_apps() {
       write<std::string>(app, at + "asked", m.asked);
     if (was == mirrored_apps.end() || was->second.grants != m.grants)
       write<std::string>(app, at + "grants", m.grants);
+    if (was == mirrored_apps.end() || was->second.front != m.front)
+      write<int>(app, at + "front", m.front ? 1 : 0);
+    if (was == mirrored_apps.end() || was->second.main_view != m.main_view)
+      write<std::string>(app, at + "main_view", m.main_view);
     if (slot != mount_slots_.end() && slot->second.account &&
         (budgets || was == mirrored_apps.end())) {
       const cvc::state_exec::frame_account &acc = *slot->second.account;
@@ -6800,6 +6948,7 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
 // §5.25 Quit: the application's windows, menus and tray icons go, its on_tick: and the programs it
 // started stop. Its state stays, so opening it again (Windows > Applications) resumes it.
 void Runtime::Impl::quit_app(const std::string &scope) {
+  release_front(scope); // ARIADNE_SHELL.md 4.14 the default main window comes back
   for (auto it = mount_ticks_.begin(); it != mount_ticks_.end();) {
     if (path_under(it->first, scope)) {
       stop_resident(it->second.resident);
@@ -7281,6 +7430,8 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   if (!slot.wrapper->app_name.empty())
     slot.name = slot.wrapper->app_name;
   slot.refused.clear();
+  if (slot.opened == 0) // ARIADNE_SHELL.md 4.14 its place in the order (kept when parsed again)
+    slot.opened = ++mounts_opened_;
   slot.tests = std::move(r.tests);
   slot.account = std::make_shared<cvc::state_exec::frame_account>();
   apply_mount_budget(slot);
@@ -8381,6 +8532,257 @@ void Runtime::Impl::emit_budget_window() {
   emit(budget_window);
 }
 
+// ---- application settings (docs/roadmap/ARIADNE_SHELL.md 4.14; docs/ARIADNE.md §5.31) ----------
+
+MainWindow Runtime::Impl::main_look(std::vector<std::string> *warns) {
+  const MainWindowSpec *spec = root.main_window.get();
+  if (!spec)
+    return MainWindow{};
+  return read_main_window(app,
+                          spec->bind.empty() ? std::string() : resolve_bind(prefix, spec->bind),
+                          spec->defaults, warns);
+}
+
+std::string Runtime::Impl::front_path() const {
+  return root.front.empty() ? std::string() : resolve_bind(prefix, root.front);
+}
+
+std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
+  const bool as_video = mw.show == MainWindowShow::Video;
+  const std::string &ref = as_video ? mw.video_src : mw.image_src;
+  if (ref.empty())
+    return std::string();
+  if (as_video || media::is_video_uri(ref)) {
+    // A player of its own, as a video background:'s (§5.13): silent and looping unless the leaves
+    // say otherwise, its frames at their own shape (the backend fits them), as wide as a display.
+    media::PlayerSource ps;
+    ps.uri = ref;
+    ps.scope = prefix; // fetched as the document's principal (ARIADNE_SHELL.md 4.12)
+    ps.video = true;
+    ps.frame_w = 1920;
+    ps.frame_h = 1080;
+    ps.loop = as_video ? mw.video_loop : true;
+    ps.muted = as_video ? mw.video_muted : true;
+    ps.audio = !ps.muted;
+    PlayerSlot &p = player_slot("main_window#" + ref, ps);
+    // It has no controls, so it plays whenever it is shown: once its player is ready, and again
+    // when it is back (players_end_walk paused it while it was not drawn, as while another kind
+    // was chosen or an application had the main window).
+    if (p.player) {
+      const media::PlayerState st = p.player->state();
+      if (st == media::PlayerState::Ready || st == media::PlayerState::Paused) {
+        p.autoplay_done = true;
+        p.player->play();
+      }
+    }
+    if (player_frame(p, 1920, 0, ImageFit::Contain, ImageShape::Rect, steady_seconds()))
+      return p.frame_name;
+    return std::string();
+  }
+  if (media::is_uri(ref)) { // the picture at its own size, up to the cache's cap
+    media::ImageRequest rq;
+    rq.uri = ref;
+    rq.scope = prefix;
+    rq.w = std::max(1, image_cache().limits().max_image_px);
+    rq.h = 0;
+    const media::ImageView v = image_cache().image(rq);
+    drew_loading = drew_loading || v.status == media::Status::Loading;
+    if (v.status != media::Status::Ready)
+      return std::string();
+    publish_media(v);
+    return v.name;
+  }
+  return ref; // a host-published image, by name
+}
+
+void Runtime::Impl::emit_main_window() {
+  const MainWindowSpec *spec = root.main_window.get();
+  const std::string front_key = front_path();
+  std::vector<std::string> warns;
+  const MainWindow look = main_look(&warns);
+  for (const std::string &w : warns)
+    warn_once(w);
+  {
+    std::lock_guard<std::mutex> lock(view_gate_->m);
+    ViewGate &g = *view_gate_;
+    g.spec = root.main_window;
+    g.look_key = spec && !spec->bind.empty() ? resolve_bind(prefix, spec->bind) : std::string();
+    g.front_key = front_key;
+    // Set to never: an application a request put in front goes back; one the user put there stays.
+    if (look.override == MainWindowOverride::Never && !g.by_request.empty()) {
+      const std::string sent_back = g.by_request; // a copy: giving it back clears by_request
+      give_back_front(g, app, sent_back);
+    }
+  }
+  // What this host draws of it, mirrored for a Settings page to say when it is not what was asked.
+  const auto shown = [this](const std::string &what) {
+    if (what != main_shown_written) {
+      main_shown_written = what;
+      write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.shows"), what);
+    }
+  };
+  if (!spec)
+    return shown(std::string());
+  MainWindowDraw d;
+  d.look = look;
+  // Every host draws what it can (ARIADNE_SHELL.md 4.14), and the colour stands in for the rest,
+  // so a document never fails over it: the scene needs gl.scene, a video a window that is not a
+  // terminal, a picture real pixels (raster.bitmap) or a colour terminal's half-blocks, a gradient
+  // colour; a host without colour draws none of it.
+  const Capabilities caps = backend->capabilities();
+  MainWindowShow &s = d.look.show;
+  if (s == MainWindowShow::Scene && !scene_capable)
+    s = MainWindowShow::Color;
+  if (s == MainWindowShow::Video && caps.terminal)
+    s = MainWindowShow::Color;
+  if ((s == MainWindowShow::Image && !caps.bitmap && !caps.color) ||
+      (s == MainWindowShow::Gradient && !caps.color))
+    s = MainWindowShow::Color;
+  if (s == MainWindowShow::Color && !caps.color)
+    return shown("none");
+  shown(main_window_show_name(s));
+  if (s == MainWindowShow::Image || s == MainWindowShow::Video)
+    d.image = main_window_picture(d.look);
+  backend->draw_main_window(d);
+}
+
+void Runtime::Impl::release_front(const std::string &sub) {
+  std::lock_guard<std::mutex> lock(view_gate_->m);
+  ViewGate &g = *view_gate_;
+  give_back_front(g, app, app_id_of(sub));
+  if (const auto it = g.asks.find(sub); it != g.asks.end()) {
+    if (it->second.notice != 0)
+      cvc::notify_clear(app, it->second.notice);
+    g.asks.erase(it);
+  }
+  g.holds.erase(sub); // opened again, it answers from its new programs until the next frame
+}
+
+// 4.14 whether each application (the document's mounts, outermost) holds request.main_view, read
+// here on the host thread, where the mounts are, for its requests to read on its programs'
+// threads. Each frame after the mounts are reconciled, so a grant withdrawn while it runs
+// (Permissions...) refuses its next request. The cost is a lookup per open application, and the
+// map is written only when an answer changes. An application that loses the grant goes back from
+// the main view if a request put it there, as a never override sends it back, and the notice
+// asking for it goes: given back, it asks again. Nothing to do for a document without front:.
+void Runtime::Impl::refresh_view_grants() {
+  if (root.front.empty() && view_gate_->holds.empty())
+    return;
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string lead =
+      prefix.empty() ? std::string("includes") + sep : prefix + sep + "includes" + sep;
+  const auto outermost = [&](const std::string &sub) {
+    return sub.size() > lead.size() && sub.compare(0, lead.size(), lead) == 0 &&
+           sub.find(sep, lead.size()) == std::string::npos;
+  };
+  const auto holds = [&](const std::string &sub) {
+    const MountGrants *g = grants_of(sub);
+    return g && g->holds("request.main_view");
+  };
+  std::lock_guard<std::mutex> lock(view_gate_->m);
+  ViewGate &g = *view_gate_;
+  std::size_t seen = 0;
+  bool same = true;
+  const auto check = [&](const std::string &sub) {
+    if (!outermost(sub))
+      return;
+    ++seen;
+    const auto it = g.holds.find(sub);
+    same = same && it != g.holds.end() && it->second == holds(sub);
+  };
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper)
+      check(sub);
+  for (const auto &[sub, grants] : load_grants_)
+    check(sub);
+  if (same && seen == g.holds.size())
+    return;
+  std::map<std::string, bool> now;
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper && outermost(sub))
+      now[sub] = holds(sub);
+  for (const auto &[sub, grants] : load_grants_)
+    if (outermost(sub))
+      now[sub] = holds(sub);
+  for (const auto &[sub, held] : now) {
+    const auto was = g.holds.find(sub);
+    if (held || was == g.holds.end() || !was->second)
+      continue; // it holds it, or it did not before: nothing to take back
+    if (const std::string id = app_id_of(sub); g.by_request == id)
+      give_back_front(g, app, id);
+    if (const auto it = g.asks.find(sub); it != g.asks.end()) {
+      if (it->second.notice != 0)
+        cvc::notify_clear(app, it->second.notice);
+      g.asks.erase(it);
+    }
+  }
+  g.holds = std::move(now);
+}
+
+// 4.14 app_settings: the pages of its section the running applications add, the document's own
+// first (it runs alone, or its own pages sit beside the applications'), then each application's in
+// the order it opened (a static load: first, in tree order). A main_window page shows only while
+// its application is in front: the document's while no application is.
+void Runtime::Impl::emit_app_settings(const Widget &w) {
+  const std::string &section = w.bind;
+  const std::string fk = front_path();
+  const std::string front = fk.empty() ? std::string() : read_string(app, fk);
+  struct Item {
+    std::string scope, name;
+    const SettingsPage *page = nullptr;
+    const FunctionScope *functions = nullptr;
+    std::uint64_t order = 0;
+  };
+  std::vector<Item> items;
+  const auto add = [&](const Widget &m, const std::string &scope, std::uint64_t order) {
+    if (!m.contributes || m.contributes->pages.empty())
+      return;
+    const bool own = scope == prefix;
+    if (!own && (!app_running(scope) || !grant_holds(scope, "extend.settings")))
+      return;
+    if (section == "main_window" && (own ? !front.empty() : app_id_of(scope) != front))
+      return;
+    std::string name = own ? root.app_name : std::string();
+    if (!own) {
+      const auto it = mount_names.find(scope);
+      name = it != mount_names.end() && !it->second.empty()
+                 ? it->second
+                 : (!m.app_name.empty() ? m.app_name : app_id_of(scope));
+    }
+    for (const SettingsPage &pg : m.contributes->pages)
+      if (pg.section == section)
+        items.push_back({scope, name, &pg, m.functions.get(), order});
+  };
+  add(root, prefix, 0);
+  for (const WindowsMenuPlan::Contributor &c : windows_menu.contributors) {
+    const auto slot = mount_slots_.find(c.scope);
+    add(*c.mount, c.scope, slot != mount_slots_.end() ? slot->second.opened : 0);
+  }
+  std::stable_sort(items.begin(), items.end(),
+                   [](const Item &a, const Item &b) { return a.order < b.order; });
+  for (std::size_t k = items.size(); k-- > 0;) // the last first: the first is drawn first
+    push_then([this, k, it = items[k]] {
+      std::string title = it.name;
+      if (!it.page->title.empty())
+        title += title.empty() ? it.page->title : " — " + it.page->title;
+      const std::string id = "app_settings|" + it.scope + "|" + it.page->title;
+      if (!backend->begin_section(title.c_str(), id.c_str()))
+        return;
+      emit_path.push_back(kSettingsPagePath + k);
+      backend->push_id(id.c_str());
+      // The application's scope and functions (the document's own page needs neither pushed).
+      const PushedScope in =
+          it.scope != prefix ? push_scope(it.scope, it.functions) : PushedScope{};
+      push_then([this, in] { // after the page
+        pop_scope(in);
+        backend->pop_id();
+        emit_path.pop_back();
+        backend->end_section();
+      });
+      begin_emit(it.page->body);
+    });
+}
+
 // ARIADNE_SHELL.md 4.2 the verbs, on the document that calls them (`scope` its programs' prefix):
 //   (app-open URI [AS [ARGS]])  write the entry <slot>.<AS> (uri, and args.<name> from the ARGS
 //                               dict) in the document's own first mounts: slot, and return AS;
@@ -8476,6 +8878,72 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
         }
         return se::value_t(false);
       });
+  // ARIADNE_SHELL.md 4.14 the main window:
+  //   (app-request-view "main"|"window")  an application asks to take over the main window
+  //                                       (granted, asked or refused, as the document's override
+  //                                       and its request.main_view say), or gives it back
+  //   (app-view AS "main"|"window")       the document's own: puts application AS in front, or
+  //                                       takes it back, whatever the override says (the user's)
+  {
+    const std::string app_scope = outer_app_scope(prefix, scope);
+    // Whether it holds request.main_view as this program starts; a request reads the gate's
+    // answer, which the frames keep as its grants stand, once a frame has seen it.
+    const bool may_ask = !app_scope.empty() && grant_holds(app_scope, "request.main_view");
+    std::string name = app_scope.empty() ? std::string() : app_id_of(app_scope);
+    if (const auto it = mount_names.find(app_scope); it != mount_names.end() && !it->second.empty())
+      name = it->second;
+    std::shared_ptr<ViewGate> gate = view_gate_;
+    const std::string doc = prefix;
+    const std::string allow_event = std::string(kAppEvent) + "mainview:" + app_scope;
+    const auto where = [](std::span<const se::value_t> args, const char *verb, std::size_t at) {
+      const auto *s = args.size() > at ? std::get_if<std::string>(&args[at].v) : nullptr;
+      if (!s || (*s != "main" && *s != "window"))
+        throw se::dsl_error("TypeError", std::string(verb) + ": expected \"main\" or \"window\"");
+      return *s;
+    };
+    se::builtins::register_fn(
+        env, "app-request-view",
+        [on_app, gate, doc, app_scope, may_ask, name, allow_event,
+         where](std::span<const se::value_t> args) -> se::value_t {
+          if (args.size() != 1)
+            throw se::dsl_error(
+                "TypeError", "app-request-view: expected (app-request-view \"main\"|\"window\")");
+          const std::string to = where(args, "app-request-view", 0);
+          if (app_scope.empty())
+            return se::value_t(std::string("granted")); // the document's own main window
+          if (to == "window") {
+            std::lock_guard<std::mutex> lock(gate->m);
+            give_back_front(*gate, *on_app, app_id_of(app_scope));
+            return se::value_t(std::string("granted"));
+          }
+          return se::value_t(
+              request_main_view(*on_app, *gate, doc, app_scope, name, may_ask, allow_event));
+        });
+    se::builtins::register_fn(
+        env, "app-view",
+        [on_app, gate, own, where](std::span<const se::value_t> args) -> se::value_t {
+          if (!own)
+            throw se::dsl_error("PermissionError",
+                                "app-view: a mounted document moves no application; it asks with "
+                                "(app-request-view) (docs/roadmap/ARIADNE_SHELL.md 4.14)");
+          if (args.size() != 2)
+            throw se::dsl_error("TypeError",
+                                "app-view: expected (app-view AS \"main\"|\"window\")");
+          const auto *as = std::get_if<std::string>(&args[0].v);
+          if (!as || as->empty())
+            throw se::dsl_error("TypeError", "app-view: AS is a string");
+          const std::string to = where(args, "app-view", 1);
+          std::lock_guard<std::mutex> lock(gate->m);
+          if (gate->front_key.empty())
+            throw se::dsl_error("RuntimeError", "app-view: this document has no front: key");
+          if (to == "main")
+            set_front(*gate, *on_app, *as, false);
+          else
+            give_back_front(*gate, *on_app, *as);
+          gate->by_request.clear(); // the user's choice, which never is sent back
+          return se::value_t(true);
+        });
+  }
   // ARIADNE_SHELL.md 4.6 the document's own applications (its first mounts: slot's entries, else
   // its load:s by id): which one the keys go to, and a signal passed on, both taken by the next
   // drain. A mounted document's programs may do neither: the focus and the signals are its
@@ -8695,6 +9163,21 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
         answer(sub, {tokens[i].name}, allow);
         refresh_withdrawals();
         mirror_apps();
+      }
+      return true;
+    }
+    if (verb == "mainview") { // ARIADNE_SHELL.md 4.14 Allow, on the notice that asked
+      std::lock_guard<std::mutex> lock(view_gate_->m);
+      ViewGate &g = *view_gate_;
+      const auto it = g.asks.find(scope);
+      // ... while it runs and still holds request.main_view (a grant withdrawn since it asked).
+      if (it != g.asks.end() && app_running(scope) && !g.front_key.empty() &&
+          grant_holds(scope, "request.main_view")) {
+        it->second.allowed = true;
+        if (it->second.notice != 0)
+          cvc::notify_clear(app, it->second.notice);
+        it->second.notice = 0;
+        set_front(g, app, app_id_of(scope), true);
       }
       return true;
     }
@@ -10832,6 +11315,9 @@ std::vector<std::string> Runtime::program_names() const {
 }
 
 void Runtime::set_scene_capable(bool on) { m_->scene_capable = on; }
+bool Runtime::main_window_shows_scene() {
+  return !m_->root.main_window || m_->main_look(nullptr).show == MainWindowShow::Scene;
+}
 void Runtime::set_scene_shaders(bool on) { m_->scene_shaders = on; }
 void Runtime::set_relay_document(bool on) { m_->relay_document = on; }
 
