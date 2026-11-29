@@ -32,6 +32,13 @@ def test_ct_roles_and_the_labels():
     # numpy's order is z, y, x: each slab's voxels have its role
     roles = [c["role"] for c in m.classes]
     assert roles[labels[6, 6, 6]] == "air" and roles[labels[6, 6, 42]] == "contrast"
+    # role indices are fixed (0 air .. 6 bone), so one palette colours any scan
+    role_labels = m.role_labels_array()
+    assert role_labels.shape == (12, 12, 48) and role_labels.dtype.name == "uint8"
+    assert pycvc.material_role_name(int(role_labels[6, 6, 6])) == "air"
+    assert pycvc.material_role_name(int(role_labels[6, 6, 42])) == "contrast"
+    assert pycvc.material_role_index("bone") == 6 and pycvc.material_role_count == 7
+    assert m.role_labels.xdim() == 48
     assert sum(c["voxels"] for c in m.classes) == 12 * 12 * 48
     assert m.labels.xdim() == 48
     assert len(m.histogram) == 256 and m.iterations >= 1
@@ -40,7 +47,7 @@ def test_ct_roles_and_the_labels():
 def test_keywords_params_and_forced_classes():
     vol = slabs([100.0, 400.0, 700.0])
     m = pycvc.classify_materials(vol, classes=3, roles="none", mixing="global")
-    assert len(m.classes) == 3 and m.roles == ""
+    assert len(m.classes) == 3 and m.roles == "" and m.role_labels is None
     means = [c["mean"] for c in m.classes]
     assert abs(means[1] - 400.0) < 15.0
     p = pycvc.material_params(classes=3)

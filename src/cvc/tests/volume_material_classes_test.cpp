@@ -110,6 +110,20 @@ TEST(MaterialClasses, FindsCtMaterialsWithRoles) {
   for (std::size_t i = 0; i < truth.size(); ++i)
     same += m.classes[l[i]].role == roles[truth[i]];
   EXPECT_GT(double(same) / double(truth.size()), 0.99) << describe(m);
+  // The role labels: each voxel's role index, the same in any scan, so one palette colours any.
+  ASSERT_TRUE(m.role_labels);
+  EXPECT_EQ(m.role_labels->voxelType(), cvc::UChar);
+  EXPECT_EQ(m.role_labels->XDim(), v.XDim());
+  const unsigned char *rl = **m.role_labels;
+  std::size_t consistent = 0;
+  for (std::size_t i = 0; i < truth.size(); ++i)
+    consistent += rl[i] == cvc::material_role_index(m.classes[l[i]].role);
+  EXPECT_EQ(consistent, truth.size());
+  EXPECT_STREQ(cvc::material_role_name(rl[0]), roles[truth[0]]);
+  EXPECT_EQ(cvc::material_role_index("air"), 0);
+  EXPECT_EQ(cvc::material_role_index("bone"), cvc::material_role_count - 1);
+  EXPECT_EQ(cvc::material_role_index("unobtainium"), -1);
+  EXPECT_STREQ(cvc::material_role_name(cvc::material_role_count), "");
   std::uint64_t total = 0;
   for (const auto &c : m.classes)
     total += c.voxels;
@@ -149,6 +163,7 @@ TEST(MaterialClasses, IntegerVolumesGetOneBinPerValueAndBothInitsAgree) {
     EXPECT_DOUBLE_EQ(m.bin_width(), 1.0); // one bin per value
     EXPECT_EQ(m.roles, "");
     EXPECT_TRUE(m.classes[0].role.empty());
+    EXPECT_FALSE(m.role_labels); // no roles, no role labels
     EXPECT_GT(agreement(*m.labels, truth), 0.99);
   }
 }
@@ -311,7 +326,8 @@ TEST_P(MaterialIntrinsics, TheWaitingFormReturnsClassesAndLabels) {
                       "  (state-set \"r.n\" (length (get-attr r \"classes\")))"
                       "  (state-set \"r.roles\" (get-attr r \"roles\"))"
                       "  (state-set \"r.top\" (get-attr (nth (get-attr r \"classes\") 3) \"role\"))"
-                      "  (state-data-set \"r.labels\" (get-attr r \"labels\")))");
+                      "  (state-data-set \"r.labels\" (get-attr r \"labels\"))"
+                      "  (state-data-set \"r.role_labels\" (get-attr r \"role_labels\")))");
   ASSERT_TRUE(pump_until([&] { return finished(pid); })) << "the waiting call never resumed";
   EXPECT_EQ(exit_error(pid), "");
   EXPECT_EQ(key("r.n"), "4");
@@ -321,6 +337,9 @@ TEST_P(MaterialIntrinsics, TheWaitingFormReturnsClassesAndLabels) {
   ASSERT_TRUE(labels);
   EXPECT_EQ(labels->voxelType(), cvc::UChar);
   EXPECT_EQ(labels->XDim(), vol->XDim());
+  const auto role_labels = volume_at("r.role_labels");
+  ASSERT_TRUE(role_labels);
+  EXPECT_EQ(role_labels->voxelType(), cvc::UChar);
 }
 
 TEST_P(MaterialIntrinsics, TheAsyncAndStartFormsAndABadParameter) {

@@ -24,6 +24,8 @@
 // (params.defaults "volume.materials") lists them. The result is a dict:
 //
 //   "labels"        a data object holding a new UChar cvc::volume: each voxel's class
+//   "role_labels"   with CT roles, the same holding each voxel's role index (0 air, 1 lung,
+//                   2 partial_volume, 3 fat, 4 soft_tissue, 5 contrast, 6 bone); nil without
 //   "classes"       a list of dicts, darkest first: "mean", "sigma", "weight", "lo", "hi",
 //                   "member_lo", "member_hi", "voxels", "role"
 //   "role_ranges"   a list of dicts "role", "lo", "hi" (with CT roles)

@@ -29,6 +29,13 @@ se::value_t material_classes_value(material_classes &&r) {
   auto labels = std::make_shared<se::data_object>();
   labels->payload = std::move(r.labels);
   labels->type_name = "cvc::volume";
+  se::value_t roles_value; // nil without CT roles
+  if (r.role_labels) {
+    auto rl = std::make_shared<se::data_object>();
+    rl->payload = std::move(r.role_labels);
+    rl->type_name = "cvc::volume";
+    roles_value = se::value_t(std::move(rl));
+  }
   std::vector<se::value_t> classes, ranges, initial;
   for (material_class &c : r.classes)
     classes.push_back(se::make_dict({
@@ -50,6 +57,7 @@ se::value_t material_classes_value(material_classes &&r) {
     initial.push_back(se::value_t(m));
   return se::make_dict({
       {"labels", se::value_t(std::move(labels))},
+      {"role_labels", std::move(roles_value)},
       {"classes", se::make_list(std::move(classes))},
       {"role_ranges", se::make_list(std::move(ranges))},
       {"roles", se::value_t(std::move(r.roles))},

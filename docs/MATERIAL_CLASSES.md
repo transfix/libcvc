@@ -21,22 +21,24 @@ cvc::material_classes m = cvc::classify_materials(ct);        // or material_job
 m.classes[k].mean, .sigma, .weight, .lo, .hi, .role           // darkest first
 m.role_ranges                                                  // {role, lo, hi}, with CT roles
 *m.labels                                                      // UChar: each voxel's class
+*m.role_labels                       // with CT roles, UChar: each voxel's role index (null without)
 ```
 
 ```bash
-cvc materials ct.rawiv labels.rawiv --json materials.json
+cvc materials ct.rawiv labels.rawiv --json materials.json --role-labels roles.rawiv
 cvc materials ct_bytes.rawiv --hu-slope 16 --hu-intercept -1016   # values that are not HU
 cvc materials mr.rawiv labels.rawiv --classes 4 --roles none
 ```
 
 ```lisp
-(volume.materials "data.ct.volume")               ; the waiting form: a dict of labels and classes
+(volume.materials "data.ct.volume")               ; the waiting form: a dict of labels, role_labels
+                                                  ; (nil without CT roles) and classes
 (volume.materials-start "data.ct.volume" nil "materials")   ; for an action: the job's keys
 ```
 
 ```python
 m = pycvc.classify_materials(ct)                  # or material_job(ct, classes=4, ...)
-m.classes, m.role_ranges, m.labels_array()
+m.classes, m.role_ranges, m.labels_array(), m.role_labels_array()
 ```
 
 The job runs a slice at a time, through these phases: range, histogram, seeds, initialise, em,
@@ -58,6 +60,11 @@ and `hu_intercept`.
 | soft_tissue | −20 to 100 (muscle, organs, unenhanced blood, clot) |
 | contrast | 100 to 450 (enhanced vessels) |
 | bone | 450 and up |
+
+A class's index depends on the scan: one CT may have two lung classes and another one. The role
+labels give each voxel its role's index instead, the same in every scan, so one transfer function
+colours any of them: 0 air, 1 lung, 2 partial_volume, 3 fat, 4 soft_tissue, 5 contrast, 6 bone
+(`material_role_name(i)`, `material_role_index(name)`).
 
 A material may get more than one class. A role's range is the union of its classes', so the
 grouping is done by the roles rather than by merging classes. With CT roles, only near-duplicate

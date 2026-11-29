@@ -7,6 +7,8 @@
 //                                 #   "member_hi", "voxels", "role"}, ...], darkest first
 //   m.role_ranges                 # [{"role": "lung", "lo": ..., "hi": ...}, ...] with CT roles
 //   m.labels_array()              # each voxel's class, a zero-copy uint8 numpy view (z, y, x)
+//   m.role_labels_array()         # with CT roles, each voxel's role index, the same in any scan
+//                                 # (pycvc.material_role_name(i): 0 air, 1 lung, ... 6 bone)
 //   m.labels, m.roles, m.init, m.iterations, m.converged, m.histogram, m.class_at(value)
 //   pycvc.classify_materials(ct, classes=4, mixing="global", roles="none")
 //
@@ -22,6 +24,7 @@
 %ignore cvc::material_job; // pycvc_jobs.i wraps it
 %ignore cvc::material_classes::classes;
 %ignore cvc::material_classes::labels;
+%ignore cvc::material_classes::role_labels;
 %ignore cvc::material_classes::role_ranges;
 %ignore cvc::material_classes::initial_means;
 %ignore cvc::material_classes::histogram;
@@ -52,6 +55,27 @@ PYCVC_PARAM_TABLE(material_params, cvc::material_params)
   pycvc::ArrayView labels_array() {
     pycvc::ArrayView v;
     const cvc::volume &l = *$self->labels;
+    v.dtype = pycvc::DType::UInt8;
+    v.writable = false;
+    v.shape = {static_cast<long>(l.ZDim()), static_cast<long>(l.YDim()),
+               static_cast<long>(l.XDim())};
+    v.data = l.data_ptr();
+    v.owner = l.active_storage();
+    return v;
+  }
+  bool has_role_labels() const { return bool($self->role_labels); }
+  // With CT roles, each voxel's role index (0 air .. 6 bone; material_role_name(i) names it).
+  // Without CT roles these raise RuntimeError; the role_labels property is None instead.
+  cvc::volume role_labels_copy() const {
+    if (!$self->role_labels)
+      throw std::invalid_argument("material_classes: no role labels without CT roles");
+    return *$self->role_labels;
+  }
+  pycvc::ArrayView role_labels_array() {
+    if (!$self->role_labels)
+      throw std::invalid_argument("material_classes: no role labels without CT roles");
+    pycvc::ArrayView v;
+    const cvc::volume &l = *$self->role_labels;
     v.dtype = pycvc::DType::UInt8;
     v.writable = false;
     v.shape = {static_cast<long>(l.ZDim()), static_cast<long>(l.YDim()),
@@ -91,6 +115,8 @@ PYCVC_PARAM_TABLE(material_params, cvc::material_params)
   }
   %pythoncode %{
     labels = property(labels_copy, doc="The labels: a UChar volume, each voxel's class.")
+    role_labels = property(lambda self: self.role_labels_copy() if self.has_role_labels()
+                           else None, doc="With CT roles, each voxel's role index; else None.")
     classes = property(classes_list, doc="Per class (darkest first), its Gaussian, ranges, voxels "
                                          "and role, as dicts.")
     role_ranges = property(role_ranges_list, doc="Per role, the values its classes cover.")

@@ -193,8 +193,9 @@ cvc ssim -i original.rawiv -j reconstructed.rawiv -o ssim_map.rawiv
 
 ```bash
 # A CT in HU: its materials by EM, each named by its mean (air, lung, fat, soft_tissue, contrast,
-# bone), the labels volume, and everything as JSON (classes, role ranges, histogram)
-cvc materials ct.rawiv labels.rawiv --json materials.json
+# bone), the labels volume, and everything as JSON (classes, role ranges, histogram); the role
+# labels hold each voxel's role index (0 air .. 6 bone), the same in any scan
+cvc materials ct.rawiv labels.rawiv --json materials.json --role-labels roles.rawiv
 
 # Values on another scale: say how to get HU, for the roles ((HU + 1024) / 16 bytes here)
 cvc materials ct_bytes.rawiv --hu-slope 16 --hu-intercept -1016

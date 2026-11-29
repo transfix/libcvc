@@ -167,6 +167,9 @@ struct material_role_range {
 struct material_classes {
   std::vector<material_class> classes;          // darkest first; label k is classes[k]
   std::shared_ptr<const volume> labels;         // UChar, each voxel's class
+  // With CT roles, UChar: each voxel's role index (material_role_name), the same in every scan, so
+  // one transfer function colours any; null without roles.
+  std::shared_ptr<const volume> role_labels;
   std::vector<material_role_range> role_ranges; // in order of their lowest value
   std::string roles;                            // "ct", or "" when none were given
   std::vector<double> initial_means;            // where the EM started
@@ -182,6 +185,13 @@ struct material_classes {
   // The class most likely at `value` (the nearest bin's), or -1 outside the range.
   int class_at(double value) const;
 };
+
+// The CT roles in order (role_labels' values): air 0, lung 1, partial_volume 2, fat 3,
+// soft_tissue 4, contrast 5, bone 6. material_role_name gives "" past them; material_role_index
+// gives -1 for a name that is not a role.
+constexpr int material_role_count = 7;
+const char *material_role_name(int index);
+int material_role_index(const std::string &role);
 
 // The classification, a slice at a time: step(budget) does about `budget` voxels' work (budget 0
 // runs to the end). Throws std::invalid_argument for a null or empty input or parameters out of

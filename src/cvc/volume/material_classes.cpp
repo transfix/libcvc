@@ -94,6 +94,34 @@ struct seed {
 
 } // namespace
 
+const char *material_role_name(int index) {
+  switch (index) {
+  case 0:
+    return "air";
+  case 1:
+    return "lung";
+  case 2:
+    return "partial_volume";
+  case 3:
+    return "fat";
+  case 4:
+    return "soft_tissue";
+  case 5:
+    return "contrast";
+  case 6:
+    return "bone";
+  default:
+    return "";
+  }
+}
+
+int material_role_index(const std::string &role) {
+  for (int i = 0; i < material_role_count; ++i)
+    if (role == material_role_name(i))
+      return i;
+  return -1;
+}
+
 double material_classes::bin_width() const {
   return histogram.empty() ? 0.0 : (max - min) / double(histogram.size());
 }
@@ -149,7 +177,8 @@ struct material_stepper::impl {
 
   // Labels.
   std::vector<std::uint8_t> bin_label;
-  std::shared_ptr<volume> labels;
+  std::shared_ptr<volume> labels, role_labels; // role_labels: with CT roles only
+  std::vector<std::uint8_t> class_role;        // each class's role index
   std::vector<std::uint64_t> counts;
 
   material_classes result;
@@ -747,16 +776,27 @@ void material_stepper::impl::finish_mixture() {
     bin_label[b] = static_cast<std::uint8_t>(best);
   }
   labels = std::make_shared<volume>(in->ctx(), dimension(nx, ny, nz), UChar, in->boundingBox());
+  if (ct_roles()) {
+    class_role.assign(k, 0);
+    for (std::size_t j = 0; j < k; ++j)
+      class_role[j] = static_cast<std::uint8_t>(
+          material_role_index(ct_role(mu[j] * p.hu_slope + p.hu_intercept)));
+    role_labels =
+        std::make_shared<volume>(in->ctx(), dimension(nx, ny, nz), UChar, in->boundingBox());
+  }
   counts.assign(k, 0);
   cursor = 0;
 }
 
 bool material_stepper::impl::step_labels(std::size_t budget) {
   unsigned char *out = **labels;
+  unsigned char *roles_out = role_labels ? **role_labels : nullptr;
   const std::uint64_t end = budget ? std::min(n, cursor + budget) : n;
   for (; cursor < end; ++cursor) {
     const std::uint8_t c = bin_label[bin_of(value_of(raw, cursor))];
     out[cursor] = c;
+    if (roles_out)
+      roles_out[cursor] = class_role[c];
     ++counts[c];
   }
   if (cursor < n)
@@ -850,6 +890,12 @@ void material_stepper::impl::finish() {
   labels->unsetMinMax();
   labels->desc("material classes (" + std::to_string(k) + ")");
   r.labels = std::move(labels);
+  if (role_labels) {
+    role_labels->unsetMinMax();
+    role_labels->desc("material roles: 0 air, 1 lung, 2 partial_volume, 3 fat, 4 soft_tissue, "
+                      "5 contrast, 6 bone");
+    r.role_labels = std::move(role_labels);
+  }
 }
 
 bool material_stepper::step(std::size_t budget) {

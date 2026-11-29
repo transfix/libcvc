@@ -1482,7 +1482,9 @@ static int cmd_materials(cvc::app &app, int argc, char **argv) {
                                             "input volume")(
       "output,o", po::value<std::string>(),
       "output volume for the labels (UChar: each voxel's class)")(
-      "json", po::value<std::string>(), "write the classes, roles and histogram to this JSON file");
+      "json", po::value<std::string>(), "write the classes, roles and histogram to this JSON file")(
+      "role-labels", po::value<std::string>(),
+      "with CT roles: write each voxel's role index (0 air .. 6 bone) to this volume");
   cvc::add_param_options<cvc::material_params>(desc);
   po::positional_options_description pos;
   pos.add("input", 1).add("output", 1);
@@ -1519,6 +1521,12 @@ static int cmd_materials(cvc::app &app, int argc, char **argv) {
   if (vm.count("output")) {
     cvc::volume(*m.labels).write(vm["output"].as<std::string>());
     std::cout << "labels -> " << vm["output"].as<std::string>() << "\n";
+  }
+  if (vm.count("role-labels")) {
+    if (!m.role_labels)
+      throw std::runtime_error("cvc materials: --role-labels needs CT roles (--roles ct, or HU)");
+    cvc::volume(*m.role_labels).write(vm["role-labels"].as<std::string>());
+    std::cout << "role labels -> " << vm["role-labels"].as<std::string>() << "\n";
   }
   if (vm.count("json")) {
     std::ofstream out(vm["json"].as<std::string>());
