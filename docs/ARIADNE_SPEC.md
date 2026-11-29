@@ -697,6 +697,25 @@ The main view's own context menu: the menu a right-click on the document's backg
 fragment's top-level one warns and is ignored; a window or group within it may have its own.
 **Guide:** §5.30, §5.28.
 
+#### `contributes:`
+
+**Schema:** `$defs/contributes`. **When:** load step 7; drawn with the menus it joins.
+
+What the document adds to the document that loads it: `menus:`, items by the title of the menu
+they join, with `extend.menubar`, and `context_menus:`, items by the id of the right-click menu
+they join, with `extend.context_menu`. Each item runs in the contributing document's scope. Alone,
+a document adds them to its own menus. `settings:` is reserved (a reader warns). **Guide:** §6.3,
+§5.30.
+
+#### `shares:`
+
+**Schema:** `$defs/shares`. **When:** load step 7; its holes planted as each mount is drawn.
+
+The settings the documents it loads may reach, `settings: { name: key }`: a mount holding
+`access.settings` finds each at `host.settings.<name>`, read-only with `access.settings.read`. A
+reader MUST refuse a key that is empty, app-root-absolute or an expression, and one at or above
+the key `main_window:` reads `override` from. **Guide:** §6.3.
+
 #### `windows_menu:`
 
 **Schema:** `$defs/document/properties/windows_menu`. **When:** load step 7; planned again at

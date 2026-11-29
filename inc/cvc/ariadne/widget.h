@@ -275,7 +275,9 @@ struct TextRunSpec {
   bool operator==(const TextRunSpec &) const = default;
 };
 
-struct MountsSpec; // Kind::Mounts's slot, below
+struct MountsSpec;    // Kind::Mounts's slot, below
+struct Contributions; // what a document's contributes: adds, below
+struct Shares;        // what a document's shares: names, below
 struct MountScene; // a mount's scene and datasets (mount_scene.h)
 
 // Kind::Table: one of its `columns:`: the header's text, the column's track (`width:`, as a
@@ -689,6 +691,13 @@ struct WidgetNode {
   // for every other kind.
   std::shared_ptr<const TableSpec> table;
 
+  // docs/roadmap/ARIADNE_SHELL.md 4.7, 4.8 on the document's root and on a mount wrapper: what its
+  // `contributes:` adds to the document that loads it (SH9's menus and right-click menus; SH18's
+  // settings pages), and the settings its `shares:` names for the documents it loads. Null when it
+  // adds or shares nothing.
+  std::shared_ptr<const Contributions> contributes;
+  std::shared_ptr<const Shares> shares;
+
   // §6.6 functions: set on the document's root and on every mount wrapper, null elsewhere. The
   // programs started inside this subtree (on: actions, the mount's init:) run with these
   // functions defined, and no others: a mount gets an empty scope unless it grants some.
@@ -809,6 +818,23 @@ struct MountsSpec {
   // ARIADNE_SHELL.md 4.5 its `grants:` with its `deny:` applied: the most any of its applications
   // may get, an entry's own `grants` picking from it. Null: the defaults.
   std::shared_ptr<const GrantSet> grants;
+};
+
+// ARIADNE_SHELL.md 4.7 items a document's `contributes:` adds to a menu of the document that loads
+// it (`menus:`, by the menu's title) or to a right-click menu (`context_menus:`, by its id). SH9's.
+struct ContributedMenu {
+  std::string name;
+  std::vector<Widget> items;
+};
+// Everything a document's `contributes:` adds (4.7, 4.14).
+struct Contributions {
+  std::vector<ContributedMenu> menus;
+  std::vector<ContributedMenu> context_menus;
+};
+// ARIADNE_SHELL.md 4.8 a document's `shares: settings:`: each a name and the key, in the
+// document's own scope, that a mount holding access.settings finds at host.settings.<name>.
+struct Shares {
+  std::vector<std::pair<std::string, std::string>> settings;
 };
 
 // §5.30 `w` with a right-click menu of `items` (named `id`, "" for none).

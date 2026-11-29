@@ -303,13 +303,17 @@ TEST(AriadneGrants, AGrantNeverWidensDownTheTree) {
   EXPECT_EQ(inner.net_origins, (std::vector<std::string>{"https://api.example.org"}));
   EXPECT_EQ(inner.refused, (std::vector<std::string>{"net.origin https://evil.example"}));
 
-  // Alone, the outermost document passes on what it holds alone, and nothing of access.*.
+  // Alone, the outermost document passes on what it holds alone, and access.*, which reaches its
+  // own shares: (ARIADNE_SHELL.md 4.8): it holds no access.* token itself, yet shares its settings.
+  // request.* it neither holds nor owns.
   GrantBuilder top;
   top.add("delegate.keys");
   top.add("access.settings");
+  top.add("request.open");
   const GrantSet from_top = bound_grants(top.take(), nullptr);
   EXPECT_TRUE(from_top.has("delegate.keys"));
-  EXPECT_FALSE(from_top.has("access.settings"));
+  EXPECT_TRUE(from_top.has("access.settings"));
+  EXPECT_FALSE(from_top.has("request.open"));
 }
 
 TEST(AriadneGrants, PolicyOriginsAndSignalNames) {

@@ -3909,9 +3909,10 @@ entry warns. An entry is one of:
   | `delegate.keys` | has its `on_key:` and `keys:` run for the keys it has the focus for (§6.8) |
   | `delegate.pointer` | has its `on_pointer:` run for the pointer over its own windows |
   | `delegate.signals` | has its `on_signal:` run for the signals passed on to it: an interrupt while it has the focus, a request to end always; `{delegate.signals: [SIGTERM]}` in `grants:` limits which |
-  | `extend.menubar`, `extend.context_menu`, `extend.settings` | may add to the parent's menus, right-click menus and Settings window (ARIADNE_SHELL.md SH9) |
+  | `extend.menubar`, `extend.context_menu` | adds its `contributes:` items to the parent's menus and right-click menus (§6.3) |
+  | `extend.settings` | adds its Settings page to the parent's Settings window (ARIADNE_SHELL.md SH18) |
   | `extend.tray` | has its tray icons join the parent's tray |
-  | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent shares (SH9) |
+  | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent's `shares:` names, at `host.settings.<name>` (§6.3); `{access.settings: [theme]}` in `grants:` limits which |
   | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
   | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
 
@@ -3922,7 +3923,8 @@ entry warns. An entry is one of:
   one leaves `(has? ...)` false, without a warning. A token the document did not ask for is not
   given, except the two every mount has had, `extend.tray` and `extend.settings`, granted by
   default. Alone, the outermost document holds every `delegate.*` and `extend.*` token and
-  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token.
+  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token; it may
+  still grant `access.*`, which reaches its own `shares:`.
 
 Whether or not `requires:` is there, the load also reads every program (`init:`, the
 `on_*:` handlers and each widget's `on:` / `on_click:` / … programs). Any function a
@@ -6477,9 +6479,13 @@ windows:
   worked out anew for each menu, never reused from the last one. Outside a menu's items `event` is
   `nil`.
 - **`id:`** names the menu (`context_menu: { id: <name>, items: [...] }`) so that a document it
-  loads can add to it with `contributes: context_menus: <name>` (the shell's phase SH9,
-  [roadmap/ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) §4.7). A menu without one takes items from
-  no one. Until SH9 the id is read and kept, and nothing adds to any menu.
+  loads can add to it with `contributes: context_menus: <name>` (§6.3,
+  [roadmap/ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) §4.7): the items of each one that holds
+  `extend.context_menu` follow the menu's own, under a rule and its name, and run in its scope
+  with this menu's `event`. A menu without an id takes items from no one. `scene` is the shell's:
+  the view in a mounted document's scene window opens it with what that document adds, and the
+  main view's menu takes what the document itself adds to `scene`, opening with those alone. A
+  menu opens only when it has items, its own or added.
 - In a `repeat:`, `{i}` reaches its items: each row's menu acts on its row.
 - `(has? "ui.context_menu")` says whether the backend opens them (§5.7): ImGui, FTXUI and
   tvision. Elsewhere a document with them still loads; no menu opens.
@@ -6659,6 +6665,48 @@ bindings has never reaches a module. The parent can also pass on what the module
 A module with a `menubar:` of its own is an application: its bar becomes one menu of the outer
 bar, with Restart and Quit, and its tray icons join the outer tray (§5.25). The loader names it
 by the fragment's `meta.name` (`Widget::app_name`), else by the mount id.
+
+A module adds to the document that loads it in a top-level `contributes:` block
+([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.7):
+
+```yaml
+contributes:
+  menus:                     # extend.menubar
+    File:
+      - { menu_item: Export STL..., on: (export-stl) }
+  context_menus:             # extend.context_menu
+    scene:
+      - { menu_item: Smooth this mesh, on: (smooth-mesh (get-attr event "node")) }
+```
+
+- **Menus** are matched by title: the items join the parent's menu of that title (one straight in
+  its bar), after its own, under a rule and the module's name, which is drawn dimmed and never
+  runs, so a module cannot pass an item off as the parent's. An item runs in the module's scope
+  with its functions, never in the parent's. A title the parent has not got, and every title
+  without `extend.menubar`, goes in the module's own application menu.
+- **Right-click menus** are matched by id (`context_menu: { id: ... }`, §5.30), with
+  `extend.context_menu`, the same way; their items get the menu's `event`.
+- **Alone**, a document adds the same items to its own menus (with no name: they are its own),
+  and a menu title its bars have not got becomes a menu of its first bar.
+- `settings:` (a page of the parent's Settings window) is ARIADNE_SHELL.md SH18's; it warns.
+
+A document names the settings the modules it loads may change in a top-level `shares:` block
+(ARIADNE_SHELL.md 4.8):
+
+```yaml
+shares:
+  settings:
+    theme: shell.settings.theme      # a module with access.settings finds it at host.settings.theme
+```
+
+- A module holding `access.settings` for a name finds it at `host.settings.<name>` in its own
+  scope, a read-write `link:` hole the runtime plants (§7.4); with `access.settings.read` it is
+  read-only. `grants: [{access.settings: [theme]}]` limits the names. The document's other keys
+  stay out of reach.
+- A name is `[A-Za-z0-9_-]`; a key is the document's own (not empty, not app-root-absolute, not
+  an expression). An entry at or above the key `main_window:` reads `override` from is refused:
+  whether applications may take over the main window is the user's answer.
+- A withdrawn token (§6.8, *Permissions...*) takes its holes away at the next frame.
 
 A module keeps its scene ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.3, 4.4). The loader
 carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mount_scene`,
@@ -7033,6 +7081,18 @@ else run). `view` is SH6's. `grants` and `argv` are each a value split at spaces
   requires a token it is not granted is refused, naming it; its entry's `holds` lists what it
   holds. An entry whose `grants` change is closed and opened again with them, resumed (its
   `init:` not run again).
+- **Asking the user** (ARIADNE_SHELL.md 4.5). `grants: { grant: [...], ask: [...] }` also names
+  tokens the slot puts to the user when an application asks for them (`grant:` absent: the
+  defaults). A dialog names the application and each token in words, with *Allow*, *Deny* and
+  *Remember*. A required asked token holds the entry at status `asking` (its entry's `asking`
+  lists what it waits for) until the user answers: allowed, it opens with it; denied, it is
+  refused, naming it. An optional one lets it open without, and allowed later opens it again
+  with it, resumed. The answers are kept for the run under `ariadne.grants.<key>` (`allowed`,
+  `denied`, `remember`), per application.
+- **Permissions...** in each application's menu lists what it asked for and what it holds, each a
+  checkbox. Unticked, a token comes off at the next frame: `(has? ...)` answers without it, its
+  input and signals stop, its contributed items leave the parent's menus and its settings holes
+  are cut. `ariadne.apps.<key>.asked` and `.grants` mirror both lists.
 - **Argv** (§5.6, ARIADNE_SHELL.md 4.6). An entry's `argv` is parsed by the document's `args:`;
   `argv` and `args.*` are published under its sub-prefix before its `init:` runs. A bad one
   refuses it, with its usage in `error` and in the feed. An entry whose `argv` changes is closed

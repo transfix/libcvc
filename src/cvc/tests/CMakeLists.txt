@@ -31,6 +31,8 @@ add_executable(ariadne_ftxui_test ariadne_ftxui_test.cpp)
 add_executable(ariadne_deep_nesting_test ariadne_deep_nesting_test.cpp)
 # Asks and grants, input, signals and argv of mounted documents (ARIADNE_SHELL.md 4.5, 4.6).
 add_executable(ariadne_grants_test ariadne_grants_test.cpp)
+# What a mount adds to the menus that load it, shared settings, asking and withdrawing (4.5, 4.7, 4.8).
+add_executable(ariadne_contributes_test ariadne_contributes_test.cpp)
 add_executable(ariadne_chart_test ariadne_chart_test.cpp)
 add_executable(ariadne_heatmap_test ariadne_heatmap_test.cpp)
 add_executable(ariadne_settings_test ariadne_settings_test.cpp)
@@ -480,6 +482,7 @@ set(TEST_TARGETS
   ariadne_ftxui_test
   ariadne_deep_nesting_test
   ariadne_grants_test
+  ariadne_contributes_test
   ariadne_chart_test
   ariadne_heatmap_test
   ariadne_settings_test
@@ -991,6 +994,15 @@ target_link_libraries(ariadne_grants_test
     GTest::gtest_main
 )
 target_compile_features(ariadne_grants_test PRIVATE cxx_std_20)
+
+# contributes:, shares:, grants: { ask } and Permissions...: the loader and the Runtime.
+target_link_libraries(ariadne_contributes_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_contributes_test PRIVATE cxx_std_20)
 
 target_link_libraries(ariadne_chart_test
   PRIVATE
@@ -3415,6 +3427,7 @@ cvc_discover_tests(ariadne_server_document_test)
 cvc_discover_tests(ariadne_ftxui_test)
 cvc_discover_tests(ariadne_deep_nesting_test)
 cvc_discover_tests(ariadne_grants_test)
+cvc_discover_tests(ariadne_contributes_test)
 cvc_discover_tests(ariadne_chart_test)
 cvc_discover_tests(ariadne_heatmap_test)
 cvc_discover_tests(ariadne_settings_test)

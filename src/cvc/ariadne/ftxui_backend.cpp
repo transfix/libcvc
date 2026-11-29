@@ -1784,7 +1784,8 @@ struct FtxuiBackend::Impl {
     r.separator = sep;
     r.submenu = submenu;
     r.depth = ctx_depth;
-    const bool hit = !sep && !submenu && !ctx.pick.empty() && ctx.pick == r.id;
+    r.disabled = is_disabled(); // shown, never run (a contributed part's name, ARIADNE_SHELL 4.7)
+    const bool hit = !sep && !submenu && !r.disabled && !ctx.pick.empty() && ctx.pick == r.id;
     if (hit) {
       ctx.pick.clear();
       ctx_ran = true; // the walk's end closes the menu
@@ -1801,7 +1802,7 @@ struct FtxuiBackend::Impl {
     if (i < e)
       return ctx.enabled[static_cast<std::size_t>(i)];
     const FtxuiBackend::HostedMenuItem &r = ctx.rows[static_cast<std::size_t>(i - e)];
-    return !r.separator && !r.submenu;
+    return !r.separator && !r.submenu && !r.disabled;
   }
 
   std::string window_at(int x, int y) const {
@@ -2129,7 +2130,7 @@ struct FtxuiBackend::Impl {
         continue;
       }
       add(e + static_cast<int>(j),
-          indent + (r.toggle ? (r.checked ? "[x] " : "[ ] ") : "") + r.label, true);
+          indent + (r.toggle ? (r.checked ? "[x] " : "[ ] ") : "") + r.label, !r.disabled);
     }
     if (rows.empty())
       rows.push_back(fx::text(" (empty) ") | fx::dim);
@@ -3003,8 +3004,11 @@ bool FtxuiBackend::menu_item_action(const char *label) {
   m.leaf_menu(Impl::Menu::Text, label, /*menu_item=*/true); // §5.28 a notification's entry
   if (hit && !m.cur_menu.empty())
     m.menu_close_req = true;
-  if (m.opt.hosted && !m.cur_menu.empty())
-    m.hosted_add(HostedMenuItem{id, label, false, false, false});
+  if (m.opt.hosted && !m.cur_menu.empty()) {
+    HostedMenuItem item{id, label, false, false, false};
+    item.disabled = m.is_disabled(); // the host shows it dimmed, and it never runs
+    m.hosted_add(std::move(item));
+  }
   return hit;
 }
 
