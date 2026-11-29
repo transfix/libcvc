@@ -1053,9 +1053,10 @@ mounts or loads in turn):
   intrinsics are bound again over any provider's, and every host verb or function not on
   `sandbox_safe_verbs()` and not granted is bound to one that raises a `PermissionError` naming it
   and the principal. The safe list: `has?`, `notify`, `notify-clear-all`, `raster-*`, the mount
-  verbs (which refuse for a mounted document), and the network verbs SH11 binds to its principal
-  (`http-get`, `http-request`, `fetch`, `ws-*`, `net-allowed?`, `net-auth-*`). `(has? NAME)` is
-  false for a denied one. **The list per principal** is `ScopePrincipal::host_verbs`, from the
+  verbs (which refuse for a mounted document; `app-request-view` is answered by its
+  `request.main_view` token and the override, 4.14), and the network verbs SH11 binds to its
+  principal (`http-get`, `http-request`, `fetch`, `ws-*`, `net-allowed?`, `net-auth-*`).
+  `(has? NAME)` is false for a denied one. **The list per principal** is `ScopePrincipal::host_verbs`, from the
   entry's `shell.apps.<as>.verbs`, which only the shell's document writes; a required `requires:`
   entry naming a denied verb refuses the mount, an optional one does not. A mount inside a
   sandboxed document gets no verb that document lacks (it writes its own `mounts:` entries). A

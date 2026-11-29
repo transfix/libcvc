@@ -9513,7 +9513,8 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
 - **Host verbs and functions.** It keeps the DSL's own builtins and intrinsics and a short list of
   host verbs that reach nothing beyond it (`sandbox_safe_verbs()`: `has?`, `notify` and
   `notify-clear-all`, the `raster-*` verbs, the mount verbs, which refuse for a mounted document
-  anyway, and the network verbs above, bound to its own origin). Every other host verb or
+  anyway, `app-request-view`, which its `request.main_view` token and the document's override
+  answer (§5.31), and the network verbs above, bound to its own origin). Every other host verb or
   function raises a `PermissionError` naming it and the principal: `quit`, the `data-*` verbs,
   `file-pick`, `clipboard-set`, `open-url`, `http-upload`, `save-url`, the `oidc-*` and `e2ee-*`
   verbs, the feed's other verbs, anything a host or extension registered. `(has? NAME)` is false
