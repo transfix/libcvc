@@ -1049,7 +1049,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: texmol-goldens
-          path: ${{ runner.temp }}/texmol-goldens/check
+          path: |
+            ${{ runner.temp }}/texmol-goldens/check
+            ${{ runner.temp }}/texmol-goldens/check-parser
+            ${{ runner.temp }}/texmol-goldens/check-ses
+            ${{ runner.temp }}/texmol-goldens/check-f2d
           if-no-files-found: ignore
 
   # ari in the browser (roadmap §16.4): the FTXUI terminal backend built for single-threaded wasm,

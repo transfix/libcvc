@@ -24,8 +24,9 @@ You need git, cmake, a C++ compiler and Python 3.8 or later. Ninja is used when 
 `--work DIR` says where the checkout and the build go (default: the system temp directory).
 `--texmol DIR` uses an existing checkout instead of fetching one.
 
-CI's `texmol goldens` job runs `--check` on Linux whenever this directory, the goldens or 1GRL
-change. When the check fails, it uploads the goldens it made.
+CI's `texmol goldens` job runs `--check` on Linux whenever this directory, the goldens or the
+molecules (`examples/data/molecules`) change. When the check fails, it uploads the goldens it made
+(blur, parser, ses and f2d).
 
 ## The parser and GOABlur
 
