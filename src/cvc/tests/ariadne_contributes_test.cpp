@@ -228,6 +228,23 @@ void pump(Runtime &rt, int frames = 3) {
   }
 }
 
+// Run `program` as a program of the mount at `scope`, pumping frames until it ends: "", or why it
+// failed or did not end.
+std::string run_in(Runtime &rt, const std::string &scope, const std::string &program) {
+  bool ended = false;
+  std::string how = "unset";
+  LaneProcess p;
+  p.program = program;
+  p.name = "sh9";
+  p.scope = scope;
+  p.done = [&](const std::string &h) {
+    ended = true;
+    how = h;
+  };
+  rt.start_process(std::move(p));
+  return pump_until(rt, [&] { return ended; }) ? how : "timed out";
+}
+
 bool has(const std::vector<std::string> &v, const std::string &x) {
   return std::find(v.begin(), v.end(), x) != v.end();
 }
@@ -949,4 +966,75 @@ TEST(AriadneContributesRuntime, ASceneWindowTakesItsApplicationsSceneItems) {
   for (const std::string &e : be.log)
     menus += e.rfind("ctx:", 0) == 0 ? 1 : 0;
   EXPECT_LE(menus, 1) << "the bare view opens none\n" << joined(be.log);
+}
+
+// SH18 reads request.main_view when a request is made (ARIADNE_SHELL.md 4.14), so withdrawing it in
+// Permissions... reaches a program that was already running: its next request is refused. An
+// application a request put in front goes back from the main view at the next frame.
+TEST(AriadneContributesRuntime, WithdrawingRequestMainViewRefusesARunningProgramAndSendsItBack) {
+  const char *const shell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+front: shell.front
+main_window:
+  bind: shell.settings.main_window
+  show: color
+menubar:
+  - menu: File
+    items:
+      - { menu_item: Open, on: (state-set "opened" "yes") }
+root:
+  - mounts: apps
+    grants: [extend.tray, request.main_view]
+)";
+  Shell s("main_view", shell);
+  write_doc(s.dir, "racer.ari", R"(meta: { name: Racer, min_libcvc: "0.0.0" }
+requires:
+  - {name: request.main_view, optional: true}
+root:
+  - text: racing
+)");
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  s.open("racer", "racer.ari");
+  ASSERT_EQ(peek(s.app, "ui.shell.apps.racer.status"), "open");
+  const std::string racer = "ui.shell.includes.racer";
+
+  // In front by a request it was granted.
+  ASSERT_EQ(run_in(s.rt(), racer, "(state-set \"first\" (app-request-view \"main\"))"), "");
+  EXPECT_EQ(peek(s.app, racer + ".first"), "granted");
+  EXPECT_EQ(peek(s.app, "ui.shell.shell.front"), "racer");
+
+  // A program started while it holds the grant, which asks again later.
+  bool ended = false;
+  std::string how = "unset";
+  LaneProcess p;
+  p.program = "(begin (while (not (state-exists \"go\")) (sleep 0.01))"
+              " (state-set \"answer\" (app-request-view \"main\")))";
+  p.name = "sh9-waits";
+  p.scope = racer;
+  p.done = [&](const std::string &h) {
+    ended = true;
+    how = h;
+  };
+  s.rt().start_process(std::move(p));
+  s.rt().render();
+  ASSERT_FALSE(ended) << how;
+
+  s.click("Permissions...", "Racer");
+  s.rt().render();
+  ASSERT_TRUE(s.be.saw("window:Racer: Permissions")) << joined(s.be.log);
+  const std::string view = "ask to fill the main view (request.main_view)";
+  ASSERT_TRUE(s.be.saw("check:" + view + "=1")) << joined(s.be.log);
+  s.click(view);
+  s.rt().render();
+  EXPECT_TRUE(s.be.saw("check:" + view + "=0")) << joined(s.be.log);
+  EXPECT_EQ(peek(s.app, "ui.shell.shell.front"), "") << "a request put it in front: it goes back";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.apps.racer.grants").find("request.main_view"),
+            std::string::npos);
+  ASSERT_FALSE(ended) << "the withdrawal left the running program running; " << how;
+
+  put(s.app, racer + ".go", "1");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return ended; }));
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(peek(s.app, racer + ".answer"), "refused");
+  EXPECT_EQ(peek(s.app, "ui.shell.shell.front"), "");
+  EXPECT_EQ(peek(s.app, "ui.shell.apps.racer.status"), "open") << "withdrawn, not reopened";
 }
