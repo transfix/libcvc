@@ -11,6 +11,7 @@
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h>
 #include <cvc/ariadne/media_player.h>
+#include <cvc/ariadne/scene_adapter.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
@@ -600,17 +601,38 @@ root:
   - text: racing
 )";
 
+// A host with gl.scene: only an application with a scene this host draws can be in front
+// (ARIADNE_SHELL.md 4.4, SH6), so the gate's racer has a scene and the shell a scene adapter that
+// realizes it (it draws nothing).
+struct DrawsScenes : SceneAdapter {
+  void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
+  bool realize_mount(const std::string &, const Scene &, const std::vector<Scene> &,
+                     const std::string &, std::vector<std::string> *) override {
+    return true;
+  }
+  bool show_front(const std::string &) override { return true; }
+  void sync_visibility(cvc::app &) override {}
+  void tick() override {}
+};
+std::string with_scene(std::string doc) {
+  const std::size_t at = doc.find("root:");
+  if (at != std::string::npos)
+    doc.insert(at, "scene:\n  nodes:\n    - { node: car, source: { primitive: cube } }\n");
+  return doc;
+}
+
 struct Shell {
   fs::path dir;
   cvc::app app;
-  AppRuntime art{app, "ui.shell"};
+  DrawsScenes scene;
+  AppRuntime art{app, "ui.shell", &scene};
   RecordingBackend be;
   explicit Shell(const std::string &name, const std::string &racer = kRacerDoc,
                  const std::string &slot = kGrantingSlot)
       : dir(fs::temp_directory_path() / name) {
     fs::remove_all(dir);
     const fs::path shell = write_doc(dir, "shell.ari", std::string(kShellDoc) + slot);
-    racer_uri = write_doc(dir, "racer.ari", racer).generic_string();
+    racer_uri = write_doc(dir, "racer.ari", with_scene(racer)).generic_string();
     art.set_backend(be);
     art.load(shell.string());
   }

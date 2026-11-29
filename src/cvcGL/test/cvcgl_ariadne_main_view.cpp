@@ -1,0 +1,310 @@
+// cvcgl_ariadne_main_view — an application's scene in the main view (docs/roadmap/ARIADNE_SHELL.md
+// 4.4, SH6), run as a host runs a document: AriRuntime + ImGuiBackend over an offscreen
+// SceneRenderer. A shell document with a front: key opens two applications with scenes in a
+// `mounts:` slot. Checked:
+//   - (app-view AS "main") draws that application's scene in the main view: its own viewport
+//     (the one its scene window draws into a texture) into the window's frame, the whole window;
+//     its scene window is hidden, the document's own main view stops drawing, and the main view's
+//     pointer reaches its camera (<sub>.viewers.main.camera);
+//   - back in its window, the camera is where the main view left it and the world went on: the
+//     same graph, the same clock, never realized again;
+//   - putting the other application in the main view sends the first back to its window;
+//   - giving the main view back draws the document's own main view again;
+//   - closing the application in front lets the main view go.
+// Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
+#include "streaming_test_util.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cvc/core/app.h>
+#include <cvc/core/scene_clocks.h>
+#include <cvc/core/world_clock.h>
+#include <cvc/gl/CameraController.h>
+#include <cvc/gl/ImGuiOverlay.h>
+#include <cvc/gl/SceneGraph.h>
+#include <cvc/gl/SceneRenderer.h>
+#include <cvc/gl/Viewport.h>
+#include <cvc/gl/ViewportManager.h>
+#include <cvc/gl/ariadne/AriRuntime.h>
+#include <cvc/gl/ariadne/scene_views.h>
+#include <cvc/state/state.h>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+#include <vtkCamera.h>
+#include <vtkCommand.h>
+#include <vtkGenericRenderWindowInteractor.h>
+#include <vtkNew.h>
+#include <vtkRenderWindow.h>
+#include <vtkRenderWindowInteractor.h>
+#include <vtkRenderer.h>
+
+namespace fs = std::filesystem;
+using cvcgl_test::check;
+
+namespace {
+
+constexpr int kWidth = 960, kHeight = 720;
+constexpr double kDt = 1.0 / 30.0;
+
+// The shell: no scene of its own (the host's black background is its main view), a front: key,
+// and the slot. b's scene window is seeded out of the way of the probe point.
+const char *kShellDoc = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+front: front
+state:
+  includes:
+    a: { tree: { ariadne_scene: { geometry: "20,40,300,220" } } }
+    b: { tree: { ariadne_scene: { geometry: "640,460,300,220" } } }
+root:
+  - mounts: apps
+)";
+
+// An application: a box of its own colour, which its camera frames at the centre, on a dark
+// background, and a world clock at 30 Hz with a world (an empty physics one), so its clock ticks.
+std::string app_doc(const std::string &name, const char *rgb) {
+  return "meta: { name: " + name + ", min_libcvc: \"0.0.0\" }\nscene:\n  chrome: false\n" +
+         "  clock: { hz: 30 }\n  physics: { backend: \"null\" }\n" +
+         "  background: { top: [0.15, 0.15, 0.15], bottom: [0.15, 0.15, 0.15] }\n" +
+         "  nodes:\n    - { node: box, source: { box: { size: [1, 1, 1] } }, material: { color: [" +
+         rgb + "] } }\n";
+}
+
+struct Host {
+  cvc::app app;
+  std::unique_ptr<cvc::gl::SceneGraph> sg;
+  std::unique_ptr<cvc::gl::SceneRenderer> view;
+  std::unique_ptr<cvc::gl::CameraController> cam;
+  std::unique_ptr<cvc::gl::ImGuiOverlay> ui;
+  explicit Host(const char *prefix) {
+    app.properties("system.log_verbosity", "0");
+    sg = std::make_unique<cvc::gl::SceneGraph>(app, prefix);
+    sg->setDiagnosticChromeVisible(false);
+    view = std::make_unique<cvc::gl::SceneRenderer>(*sg, kWidth, kHeight, true, "main");
+    view->setBackground(0.0, 0.0, 0.0);
+    cam = std::make_unique<cvc::gl::CameraController>(*view);
+    ui = std::make_unique<cvc::gl::ImGuiOverlay>(*view);
+    if (!ui->enabled())
+      return;
+    ui->attachCamera(*cam);
+    ui->setVisible(true);
+    ui->setTouchMode(false);
+    ui->setUiScale(1.0f);
+    ui->setToggleButtonEnabled(false);
+    ui->setPanelsOpen(true);
+    ui->setFixedDeltaTime(static_cast<float>(kDt));
+  }
+};
+
+// The colour at (x, y) from the top left of the window, 0..255 a channel.
+struct Rgb {
+  int r = 0, g = 0, b = 0;
+};
+Rgb pixel(cvc::gl::ViewportManager &vm, int x, int y) {
+  const std::vector<unsigned char> rgb = vm.frameRGB(); // rows bottom-up
+  const int w = vm.frameWidth(), h = vm.frameHeight();
+  Rgb p;
+  if (rgb.size() < static_cast<std::size_t>(w) * h * 3 || x < 0 || y < 0 || x >= w || y >= h)
+    return p;
+  const std::size_t at = (static_cast<std::size_t>(h - 1 - y) * w + x) * 3;
+  p.r = rgb[at];
+  p.g = rgb[at + 1];
+  p.b = rgb[at + 2];
+  return p;
+}
+bool near(const Rgb &p, int r, int g, int b, int tol = 12) {
+  return std::abs(p.r - r) <= tol && std::abs(p.g - g) <= tol && std::abs(p.b - b) <= tol;
+}
+bool reddish(const Rgb &p) { return p.r > p.g + 40 && p.r > p.b + 40; }
+bool bluish(const Rgb &p) { return p.b > p.r + 40 && p.b > p.g + 40; }
+std::string str(const Rgb &p) {
+  return std::to_string(p.r) + "," + std::to_string(p.g) + "," + std::to_string(p.b);
+}
+
+bool whole(cvc::gl::Viewport &vp) {
+  double r[4];
+  vp.region(r);
+  return std::fabs(r[0]) < 1e-9 && std::fabs(r[1]) < 1e-9 && std::fabs(r[2] - 1.0) < 1e-9 &&
+         std::fabs(r[3] - 1.0) < 1e-9;
+}
+
+struct Pose {
+  double pos[3] = {0, 0, 0}, focal[3] = {0, 0, 0};
+};
+Pose pose(cvc::gl::Viewport &vp) {
+  Pose p;
+  if (vtkCamera *c = vp.renderer()->GetActiveCamera()) {
+    c->GetPosition(p.pos);
+    c->GetFocalPoint(p.focal);
+  }
+  return p;
+}
+bool same(const Pose &a, const Pose &b) {
+  for (int i = 0; i < 3; ++i)
+    if (std::fabs(a.pos[i] - b.pos[i]) > 1e-6 || std::fabs(a.focal[i] - b.focal[i]) > 1e-6)
+      return false;
+  return true;
+}
+
+} // namespace
+
+int main() {
+  const bool require = std::getenv("CVC_REQUIRE_RENDER") != nullptr;
+#ifndef CVC_ENABLE_IMGUI
+  std::printf("SKIP: no ImGui\n");
+  return require ? 1 : 0;
+#else
+  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_main_view";
+  fs::create_directories(dir);
+  std::ofstream(dir / "shell.ari") << kShellDoc;
+  std::ofstream(dir / "a.ari") << app_doc("Red", "0.8, 0.1, 0.1");
+  std::ofstream(dir / "b.ari") << app_doc("Blue", "0.1, 0.1, 0.8");
+
+  Host h("shell");
+  if (!h.ui->enabled()) {
+    std::printf("SKIP: no ImGui overlay\n");
+    return require ? 1 : 0;
+  }
+  cvc::gl::ariadne::AriRuntime rt(*h.view, *h.cam, *h.ui);
+  for (const std::string &w : rt.load((dir / "shell.ari").string()))
+    check(false, "the shell loads without warnings", w);
+  cvc::state &tree = cvc::state::instance(h.app);
+  for (const char *as : {"a", "b"})
+    tree(std::string("shell.apps.") + as + ".uri")
+        .value((dir / (std::string(as) + ".ari")).generic_string());
+
+  cvc::gl::ViewportManager &vm = h.view->viewportManager();
+  const std::string sa = "shell.includes.a", sb = "shell.includes.b";
+  bool both = false;
+  for (int frame = 0; frame < 20 && !both; ++frame) {
+    rt.step(kDt);
+    both = vm.hasViewport("mount:" + sa) && vm.hasViewport("mount:" + sb);
+  }
+  check(both, "both applications' scenes are realized");
+  if (!both)
+    return cvcgl_test::finish("cvcgl_ariadne_main_view");
+  for (int frame = 0; frame < 4; ++frame)
+    rt.step(kDt);
+  for (const std::string &w : rt.take_warnings())
+    check(false, "no warnings while they open", w);
+  cvc::gl::ariadne::SceneViews &views = rt.views();
+  cvc::gl::Viewport &va = vm.viewport("mount:" + sa);
+  cvc::gl::Viewport &vb = vm.viewport("mount:" + sb);
+  vtkRenderer *main = h.view->renderer();
+  // The centre of the main view, where each scene's camera frames its box, and no window is.
+  constexpr int kProbeX = kWidth / 2, kProbeY = kHeight / 2;
+
+  // ── both in their windows ───────────────────────────────────────────────────────────────────
+  check(tree(sa + ".ariadne.scene").value() == "1" && tree(sb + ".ariadne.scene").value() == "1",
+        "both start in their windows");
+  check(va.textured() && vb.textured(), "each drawn into its window's texture");
+  check(views.front().empty() && h.cam->inputTarget() == nullptr, "nothing is in front");
+  check(near(pixel(vm, kProbeX, kProbeY), 0, 0, 0), "the main view shows the shell's own",
+        str(pixel(vm, kProbeX, kProbeY)));
+
+  // a's camera turned in its window, and its world's clock and graph, before the switch.
+  va.camera().beginDrag(); // a drag in its window turns it
+  va.camera().mouseLook(60, 20);
+  va.camera().endDrag();
+  rt.step(kDt);
+  const Pose before = pose(va);
+  cvc::gl::ariadne::SceneSlot slot;
+  views.scene("mount:" + sa, slot);
+  const cvc::gl::SceneGraph *graph = slot.sg;
+  const std::vector<const cvc::gl::ariadne::RealizedScene *> realized = rt.mounted_scenes();
+  rt.set_fixed_clock(true);
+  const std::uint64_t t0 = cvc::scene_clock(h.app, sa).tick();
+
+  // ── a in the main view ──────────────────────────────────────────────────────────────────────
+  rt.run_program("(app-view \"a\" \"main\")");
+  for (int i = 0; i < 4; ++i)
+    rt.step(kDt);
+  check(tree("shell.front").value() == "a", "front: names a", tree("shell.front").value());
+  check(tree(sa + ".ariadne.scene").value() == "main", "a's scene is in the main view",
+        tree(sa + ".ariadne.scene").value());
+  check(views.front() == "mount:" + sa, "the views draw a's scene in the main view", views.front());
+  check(va.visible() && !va.textured() && whole(va),
+        "its own viewport draws into the window's frame, the whole window");
+  check(main && main->GetDraw() == 0, "the shell's own main view is not drawn under it");
+  check(h.cam->inputTarget() == &va.camera(), "the main view's pointer reaches a's camera");
+  check(same(before, pose(va)), "its camera is where its window left it");
+  check(reddish(pixel(vm, kProbeX, kProbeY)), "the main view shows a's scene (its red box)",
+        str(pixel(vm, kProbeX, kProbeY)));
+  check(vb.textured() && tree(sb + ".ariadne.scene").value() == "1", "b stays in its window");
+  // The main view's interactor turns a's camera, not the host's. Offscreen there is none: the host
+  // camera is attached to one that runs no loop, as a window's would be.
+  vtkNew<vtkGenericRenderWindowInteractor> iren;
+  iren->SetRenderWindow(h.view->renderWindow());
+  h.cam->attach(iren);
+  check(h.cam->inputTarget() == &va.camera(), "attached, it still hands its input to a's camera");
+  {
+    const double d0 = va.camera().orbitDistance(), host0 = h.cam->orbitDistance();
+    iren->SetEventPosition(kProbeX, kHeight - 1 - kProbeY);
+    iren->InvokeEvent(vtkCommand::MouseWheelForwardEvent);
+    for (int i = 0; i < 10; ++i)
+      rt.step(kDt);
+    check(va.camera().orbitDistance() < d0, "a wheel over the main view zooms a's camera",
+          std::to_string(d0) + " -> " + std::to_string(va.camera().orbitDistance()));
+    check(std::fabs(h.cam->orbitDistance() - host0) < 1e-9, "and not the host's");
+  }
+  // Where the zoom's glide comes to rest.
+  Pose moved = pose(va);
+  for (int i = 0; i < 120; ++i) {
+    rt.step(kDt);
+    const Pose now = pose(va);
+    if (same(now, moved))
+      break;
+    moved = now;
+  }
+
+  // ── b takes the main view: a goes back to its window ────────────────────────────────────────
+  rt.run_program("(app-view \"b\" \"main\")");
+  for (int i = 0; i < 4; ++i)
+    rt.step(kDt);
+  check(tree("shell.front").value() == "b", "front: names b");
+  check(tree(sa + ".ariadne.scene").value() == "1" && tree(sb + ".ariadne.scene").value() == "main",
+        "a is back in its window, b in the main view");
+  check(va.visible() && va.textured(), "a's window draws its scene into its texture again");
+  check(!vb.textured() && whole(vb), "b's own viewport draws the whole frame");
+  check(h.cam->inputTarget() == &vb.camera(), "the main view steers b's camera now");
+  check(same(moved, pose(va)), "a's camera kept what the main view did to it");
+  check(bluish(pixel(vm, kProbeX, kProbeY)), "the main view shows b's scene (its blue box)",
+        str(pixel(vm, kProbeX, kProbeY)));
+
+  // ── the world went on, the same one ─────────────────────────────────────────────────────────
+  views.scene("mount:" + sa, slot);
+  check(slot.sg == graph, "a's graph is the one it had");
+  check(rt.mounted_scenes() == realized, "neither scene was realized again");
+  check(cvc::scene_clock(h.app, sa).tick() > t0 + 6, "a's world stepped through the switches",
+        std::to_string(cvc::scene_clock(h.app, sa).tick() - t0));
+  rt.set_fixed_clock(false);
+
+  // ── given back: the shell's own main view ───────────────────────────────────────────────────
+  rt.run_program("(app-view \"b\" \"window\")");
+  for (int i = 0; i < 4; ++i)
+    rt.step(kDt);
+  check(tree("shell.front").value().empty(), "front: is empty");
+  check(views.front().empty() && h.cam->inputTarget() == nullptr, "nothing is in front");
+  check(tree(sb + ".ariadne.scene").value() == "1" && vb.textured(), "b is back in its window");
+  check(main && main->GetDraw() == 1, "the shell's own main view draws again");
+  check(near(pixel(vm, kProbeX, kProbeY), 0, 0, 0), "the main view shows the shell's own again",
+        str(pixel(vm, kProbeX, kProbeY)));
+
+  // ── closing the application in front lets the main view go ──────────────────────────────────
+  rt.run_program("(app-view \"a\" \"main\")");
+  for (int i = 0; i < 4; ++i)
+    rt.step(kDt);
+  check(h.cam->inputTarget() == &va.camera(), "a in front again");
+  tree("shell.apps").removeChild("a");
+  for (int i = 0; i < 6; ++i)
+    rt.step(kDt);
+  check(!vm.hasViewport("mount:" + sa), "closed: its viewport is gone");
+  check(tree("shell.front").value().empty(), "front: is empty");
+  check(views.front().empty() && h.cam->inputTarget() == nullptr,
+        "the main view's pointer is the host camera's again");
+  check(main && main->GetDraw() == 1, "the shell's own main view draws again");
+  return cvcgl_test::finish("cvcgl_ariadne_main_view");
+#endif
+}

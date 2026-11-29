@@ -1032,6 +1032,17 @@ std::vector<const RealizedScene *> AriRuntime::mounted_scenes() const {
   return static_cast<const GlSceneAdapter *>(scene_.get())->mounted_scenes();
 }
 
+cvc::gl::SceneGraph *AriRuntime::focused_scene() {
+  const std::string p = prefix();
+  const std::string rel =
+      ari::read_or<std::string>(app_, ari::resolve_bind(p, "ariadne.scene_focus"), std::string());
+  if (!rel.empty())
+    if (const GlSceneAdapter::MountedScene *m =
+            static_cast<const GlSceneAdapter *>(scene_.get())->mounted(ari::resolve_bind(p, rel)))
+      return m->sg.get();
+  return &view_->scene();
+}
+
 std::vector<std::string> AriRuntime::take_warnings() { return app_rt_.take_warnings(); }
 bool AriRuntime::reload_if_changed() { return app_rt_.reload_if_changed(); }
 bool AriRuntime::have_yaml() { return ari::AppRuntime::have_yaml(); }

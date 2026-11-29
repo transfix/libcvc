@@ -380,6 +380,11 @@ private:
   std::map<std::string, RealizedMount> mountScenes_;
   void sync_mount_scenes();
   void forget_mount_scenes(); // every one's <sub>.ariadne.scene back to 0 (a new document)
+  // docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): the front application (Runtime::front_scope) whose
+  // scene the adapter draws in the main view (SceneAdapter::show_front), "" none. Its
+  // <sub>.ariadne.scene is "main" while it is there, which hides its scene window.
+  std::string frontShown_;
+  void sync_front();
   std::vector<std::string> componentPaths_;
   std::vector<std::string> sources_;
   std::map<std::string, std::int64_t> stamps_;
