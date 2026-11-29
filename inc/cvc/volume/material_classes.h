@@ -87,13 +87,19 @@ namespace cvc {
 class volume;
 
 enum class material_init { seeds, peaks };
+#ifndef SWIG
 BOOST_DESCRIBE_ENUM(material_init, seeds, peaks)
+#endif
 
 enum class material_mixing { per_value, global };
+#ifndef SWIG
 BOOST_DESCRIBE_ENUM(material_mixing, per_value, global)
+#endif
 
 enum class material_roles { automatic, ct, none };
+#ifndef SWIG
 BOOST_DESCRIBE_ENUM(material_roles, automatic, ct, none)
+#endif
 
 struct material_params {
   std::int64_t classes = 0;      // 0: as many as the initialisation finds, at most max_classes
