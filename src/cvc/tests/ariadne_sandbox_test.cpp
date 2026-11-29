@@ -344,7 +344,10 @@ TEST(AriadneSandbox, ItSeesAndStopsOnlyItsOwnProcesses) {
         << how;
   }
   EXPECT_EQ(run_in(art, box, "(kill " + mine + ")"), "") << "its own it may";
-  // At most kSandboxMaxProcesses at once.
+  // At most kSandboxMaxProcesses at once. Each spawn builds the child's sandboxed environment, and
+  // a Debug build's 64 of them run past the action lane's 0.1 s (ariadne.limits.action_max_time)
+  // before the cap: the loop is given time enough to reach it, so what it checks is the cap.
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(30.0);
   const std::string many =
       run_in(art, box,
              "(begin (set i 0) (while (< i 100) (spawn \"(while t (await #f))\")"
