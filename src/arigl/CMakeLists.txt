@@ -213,12 +213,12 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   set(_arigl_shell_catalog "${_arigl_examples}/shell_apps.json")
   set(_arigl_components "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
   add_test(NAME arigl_shell
-           COMMAND arigl snapshot --terminal --width 120 --height 12 --frames 600
+           COMMAND arigl snapshot --terminal --width 120 --height 12 --frames 120 --fps 60
                    --component-path "${_arigl_components}" --shell "${_arigl_shell_catalog}"
                    --open counter,json_feed)
   set_tests_properties(arigl_shell PROPERTIES PASS_REGULAR_EXPRESSION "Apps.*Counter.*JSON feed")
   add_test(NAME arigl_gallery_opens_the_shell
-           COMMAND arigl snapshot --terminal --width 120 --height 12 --frames 600
+           COMMAND arigl snapshot --terminal --width 120 --height 12 --frames 120 --fps 60
                    --component-path "${_arigl_components}" "${_arigl_examples}/apps/counter.ari")
   set_tests_properties(arigl_gallery_opens_the_shell PROPERTIES
                        ENVIRONMENT "CVC_ARIGL_GALLERY=${_arigl_shell_catalog}"
