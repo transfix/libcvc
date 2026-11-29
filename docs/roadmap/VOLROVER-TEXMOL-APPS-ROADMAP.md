@@ -364,14 +364,40 @@ continues from that plan's P11.
       - the go/stop report doesn't wait for the packages, and the recipes can be a PR of their own;
       - publishing them to cvcpkg.org's public `cvc` org needs Joe's OK at that step, after a
         dry-run pack reports each package's size and contents.
-  - **V11b–V11d, if it goes:**
-    - V11b: the EM material classification as a `cvc::volume` job, useful beyond CT, with each
-      cluster's role found from the data rather than by a fixed index;
-    - V11c: the lung, heart and artery segmentation and the detection, as resumable steppers whose
-      results are label volumes and a candidate list on the state tree, with an A/B against V11a's
-      outputs;
-    - V11d: `volume/pe_detection.ari` with a demo that loads a FUMPE package by `cvcpkg://`, and
-      arirov's window for it. That window is new function, since VolumeRover2 never had one.
+  - **V11a result (2026-11-28):** [PEDETECTION-FEASIBILITY.md](PEDETECTION-FEASIBILITY.md).
+    - It builds with MSVC and runs in 4–6 minutes per scan.
+    - As written, it fails on five FUMPE scans. The EM step finds 11–12 clusters, the fixed
+      indices then pick soft tissue as "vessels", and three runs crash on legacy bugs.
+    - With the ranges set by hand, as the 2006 runs did, every run finishes. The lungs are good,
+      the artery tree mostly fails, and detection hits 1 of 8 clot regions with 12 false
+      positives.
+    - The report recommends stopping V11c–V11d as a port, and doing V11b only on its own merits.
+    - **Joe's answer, 2026-11-28** (asked "Stop PEDetection at V11a, as the report recommends?"):
+      "Stop, but do V11b". V11c and V11d are stopped. If PE detection is wanted later, it starts
+      from a current method with a public benchmark (FUMPE, CAD-PE), not from this code.
+    - For the data packages:
+      - the case archives open with libarchive (Windows' bsdtar);
+      - the scans are uncompressed DICOM (512×512, 1–1.5 mm slices), stored feet first in
+        InstanceNumber order;
+      - each mask is a MATLAB v5 `Mask` array (uint8, rows × columns × slices), in the same order;
+      - `tools/pedetection-goldens/run_pedetection.py prepare` reads both, with pydicom and scipy
+        from cvcpkg.
+  - **V11b (goes, Joe 2026-11-28):** the EM material classification as a `cvc::volume` job, useful
+    beyond CT, with each cluster's role found from the data rather than by a fixed index:
+    - the EM and its initialisation ported (about 2k lines), not the indices;
+    - a resumable job, a `cvc` CLI command, a DSL intrinsic and a pycvc binding, on wasm too;
+    - a `volume/` component once CC1 merges, or a panel from PP1's parameter table;
+    - an A/B against the legacy EM (`tools/pedetection-goldens`) on the five FUMPE cases, saying
+      where the data-driven roles differ from the hand-set ranges;
+    - a demo (Joe 2026-11-28: "the tissue classifier is still useful, we can make a demo with
+      that"). Its `data:` block loads a FUMPE case by `cvcpkg://cvc/fumpe-pat001` (or the case that
+      shows best) and runs the classifier. It shows the material labels over the CT (lungs, soft
+      tissue, contrast-filled vessels, bone), with the expert clot mask as an optional overlay. It
+      works in the wasm app with no data bundled, and its golden image is not a patient scan
+      without Joe's OK.
+  - **V11c and V11d: stopped** (Joe 2026-11-28). They were the lung, heart and artery
+    segmentation and the detection as resumable steppers, and `volume/pe_detection.ari` with
+    arirov's window. V11b's demo takes the place of V11d's PE demo.
   - It is research code. Its component and docs say it is not for clinical use.
 
 ---
@@ -673,8 +699,9 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | V8 SecStruct | M | §2.4 | T5's component, §9 item 3 |
 | V9 Hex meshes | S–M | §2.4 | §9 item 3 |
 | V10 SDF2D | S | §2.4, when wanted | — |
-| V11a PEDetection feasibility | M | §2.4: the legacy build, runs on five FUMPE cases, a report; the DICOM and `.mat` readers and the per-case FUMPE data packages | — |
-| V11b–V11d PEDetection | L | §2.4 | V11a and Joe's go |
+| V11a PEDetection feasibility | M | §2.4: the legacy build, runs on five FUMPE cases, a report (done: [PEDETECTION-FEASIBILITY.md](PEDETECTION-FEASIBILITY.md)); the DICOM and `.mat` readers and the per-case FUMPE data packages | — |
+| V11b EM material classification | M | §2.4: a data-driven EM classifier job (Joe 2026-11-28: "Stop, but do V11b") | V11a |
+| V11c–V11d PEDetection | — | stopped (Joe 2026-11-28) | — |
 | T5b | S | T5's CLI, pycvc, intrinsics, `mesh_lab` request and components | CC1 |
 | M0b | L | M0 part 2 with the molecular scene nodes | — |
 | T1b | M–L | T1 part 2 | — |
