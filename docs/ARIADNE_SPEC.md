@@ -746,13 +746,24 @@ document's counts. **Guide:** §5.31, §6.8.
 #### `contributes:`
 
 **Schema:** `$defs/contributes`. **When:** load step 7 (a fragment's when it is mounted); its pages
-are drawn each frame while it runs.
+are drawn each frame while it runs, its items with the menus they join.
 
 What a document adds to the document that loads it. `settings:` lists pages (`page:`, `section:`,
 and `children:` or a `root:` for a settings editor), drawn where that document places an
 `app_settings:` widget while this one runs and holds `extend.settings`, bound in its own scope.
-`menus:` and `context_menus:` are reserved and warn. A document running alone lists its own pages
-in its own `app_settings:`. **Guide:** §5.31.
+`menus:` lists items by the title of the menu they join, with `extend.menubar`, and
+`context_menus:` items by the id of the right-click menu they join, with `extend.context_menu`;
+each runs in the contributing document's scope. A document running alone lists its own pages in
+its own `app_settings:` and adds its items to its own menus. **Guide:** §5.31, §6.3, §5.30.
+
+#### `shares:`
+
+**Schema:** `$defs/shares`. **When:** load step 7; its holes planted as each mount is drawn.
+
+The settings the documents it loads may reach, `settings: { name: key }`: a mount holding
+`access.settings` finds each at `host.settings.<name>`, read-only with `access.settings.read`. A
+reader MUST refuse a key that is empty, app-root-absolute or an expression, and one at or above
+the key `main_window:` reads `override` from. **Guide:** §6.3.
 
 ### 8.5 The scene
 

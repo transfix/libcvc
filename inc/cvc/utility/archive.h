@@ -75,6 +75,12 @@ std::string decompress(std::string_view bytes, std::uint64_t max_bytes = limits{
 // stream is corrupt, ends short of `size`, or would make more; nothing past `size` is produced.
 std::string inflate(std::string_view raw, std::uint64_t size);
 
+// One zlib stream (RFC 1950: a two-byte header, raw deflate, then the Adler-32 of the data, as a
+// MATLAB MAT-file's compressed elements hold it) decompressed. `bytes` is exactly the stream: the
+// Adler-32 is read from its last four bytes. Throws std::runtime_error on a bad header, a preset
+// dictionary, corrupt data, a failed Adler-32 check, or past `max_bytes`.
+std::string zlib_decompress(std::string_view bytes, std::uint64_t max_bytes = limits{}.max_bytes);
+
 // A member path made relative and canonical: separators to '/', "." and empty components
 // dropped. "" when it is unsafe: absolute, with a drive letter, or with a ".." component.
 std::string safe_path(std::string_view path);
@@ -99,6 +105,9 @@ std::string deflate(std::string_view bytes);
 
 // The CRC-32 (ISO-HDLC, as gzip and zip use) of `bytes`, continuing from `crc`.
 std::uint32_t crc32(std::string_view bytes, std::uint32_t crc = 0);
+
+// The Adler-32 (as zlib streams end with) of `bytes`, continuing from `adler`.
+std::uint32_t adler32(std::string_view bytes, std::uint32_t adler = 1);
 
 } // namespace archive
 } // namespace cvc

@@ -408,6 +408,32 @@ private:
   RichLayout layout_;
 };
 
+// `src` cut to a box `box_w` x `box_h` wide (any unit: only the shape counts), about its centre.
+// A picture's box is whole cells (draw_image's picture_cells), which can't always hold its shape: a
+// square four columns wide on a 7 x 17 cell is 28 x 34 px. So it loses a sliver off two sides
+// instead of being stretched. `src` itself when it already has the box's shape.
+cvc::image cut_to_shape(const cvc::image &src, double box_w, double box_h) {
+  const int sw = src.width(), sh = src.height();
+  if (src.empty() || !(box_w > 0.0) || !(box_h > 0.0))
+    return src;
+  int cw = sw, ch = sh;
+  if (sw * box_h > sh * box_w) // wider than the box: its sides go
+    cw = std::clamp(static_cast<int>(std::lround(sh * box_w / box_h)), 1, sw);
+  else // taller: its top and bottom go
+    ch = std::clamp(static_cast<int>(std::lround(sw * box_h / box_w)), 1, sh);
+  if (cw == sw && ch == sh)
+    return src;
+  const std::size_t bpp = src.bytes_per_pixel(), row = static_cast<std::size_t>(cw) * bpp;
+  const std::size_t stride = src.row_stride_bytes();
+  const unsigned char *at = src.data() + static_cast<std::size_t>((sh - ch) / 2) * stride +
+                            static_cast<std::size_t>((sw - cw) / 2) * bpp;
+  std::vector<unsigned char> out(row * static_cast<std::size_t>(ch));
+  for (int y = 0; y < ch; ++y)
+    std::copy_n(at + static_cast<std::size_t>(y) * stride, row,
+                out.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(y) * row));
+  return cvc::image(cw, ch, src.format(), src.type(), out.data());
+}
+
 // An RGB image drawn as half-block cells: each cell is two vertically stacked pixels, the upper
 // one the glyph's foreground and the lower one its background ('▀'). On a terminal with no colour
 // it falls back to a luminance ramp, one glyph per cell. `pixels` is cols x (2 * rows) RGB8.
@@ -1527,14 +1553,18 @@ struct FtxuiBackend::Impl {
   }
 
   // Lay picture `p` out as a pixel-mode image of cols x rows cells, recorded for this walk.
+  // `keep_shape`: a picture (draw_image) is cut to the box's shape rather than stretched to it; the
+  // backdrop is stretched over the screen.
   std::shared_ptr<PixelGfx> pixel_image(const std::string &key, const Picture &p, PixCache &pc,
-                                        int cols, int rows, ImageMode md) {
+                                        int cols, int rows, ImageMode md, bool keep_shape = false) {
     int w = 0, h = 0;
     raster_size(cols, rows, md, w, h);
     if (pc.gen != p.gen || pc.raster.width() != w || pc.raster.height() != h) {
-      pc.raster = p.rgb.width() == w && p.rgb.height() == h
-                      ? p.rgb
-                      : p.rgb.resized(w, h, cvc::image::resize_filter::box);
+      // w x h has the box's shape
+      const cvc::image shaped = keep_shape ? cut_to_shape(p.rgb, w, h) : p.rgb;
+      pc.raster = shaped.width() == w && shaped.height() == h
+                      ? shaped
+                      : shaped.resized(w, h, cvc::image::resize_filter::box);
       pc.gen = p.gen;
       pc.cells = cvc::image();
     }
@@ -1856,7 +1886,8 @@ struct FtxuiBackend::Impl {
     r.separator = sep;
     r.submenu = submenu;
     r.depth = ctx_depth;
-    const bool hit = !sep && !submenu && !ctx.pick.empty() && ctx.pick == r.id;
+    r.disabled = is_disabled(); // shown, never run (a contributed part's name, ARIADNE_SHELL 4.7)
+    const bool hit = !sep && !submenu && !r.disabled && !ctx.pick.empty() && ctx.pick == r.id;
     if (hit) {
       ctx.pick.clear();
       ctx_ran = true; // the walk's end closes the menu
@@ -1873,7 +1904,7 @@ struct FtxuiBackend::Impl {
     if (i < e)
       return ctx.enabled[static_cast<std::size_t>(i)];
     const FtxuiBackend::HostedMenuItem &r = ctx.rows[static_cast<std::size_t>(i - e)];
-    return !r.separator && !r.submenu;
+    return !r.separator && !r.submenu && !r.disabled;
   }
 
   std::string window_at(int x, int y) const {
@@ -2201,7 +2232,7 @@ struct FtxuiBackend::Impl {
         continue;
       }
       add(e + static_cast<int>(j),
-          indent + (r.toggle ? (r.checked ? "[x] " : "[ ] ") : "") + r.label, true);
+          indent + (r.toggle ? (r.checked ? "[x] " : "[ ] ") : "") + r.label, !r.disabled);
     }
     if (rows.empty())
       rows.push_back(fx::text(" (empty) ") | fx::dim);
@@ -3091,8 +3122,11 @@ bool FtxuiBackend::menu_item_action(const char *label) {
   m.leaf_menu(Impl::Menu::Text, label, /*menu_item=*/true); // §5.28 a notification's entry
   if (hit && !m.cur_menu.empty())
     m.menu_close_req = true;
-  if (m.opt.hosted && !m.cur_menu.empty())
-    m.hosted_add(HostedMenuItem{id, label, false, false, false});
+  if (m.opt.hosted && !m.cur_menu.empty()) {
+    HostedMenuItem item{id, label, false, false, false};
+    item.disabled = m.is_disabled(); // the host shows it dimmed, and it never runs
+    m.hosted_add(std::move(item));
+  }
   return hit;
 }
 
@@ -5074,32 +5108,65 @@ void FtxuiBackend::image_raster(int cols, int rows, int &w, int &h) const {
 std::string FtxuiBackend::take_graphics() { return m_->emit_graphics(); }
 std::string FtxuiBackend::release_graphics() { return m_->release_graphics(); }
 
+namespace {
+
+// The box of whole cells a picture is drawn in, at most `cols` wide: `aspect` is the picture's
+// height over its width, `cell` a cell's width over its height. Rows round to whole cells, up to
+// half a row off, which is a fifth of the height of a picture three rows tall (an avatar). So of
+// the boxes from `cols` down to three quarters of it, the widest whose shape is within 2% of the
+// picture's, else the nearest.
+void picture_cells(double aspect, double cell, int cols, int &c, int &r) {
+  const auto rows_at = [&](int n) {
+    return std::max(1, static_cast<int>(std::lround(n * aspect * cell)));
+  };
+  const auto off = [&](int n, int m) { return std::abs(std::log(m / (n * aspect * cell))); };
+  c = std::max(1, cols);
+  r = rows_at(c);
+  double best = off(c, r);
+  const int narrowest = std::max(1, c - c / 4);
+  for (int n = c - 1; n >= narrowest && best > 0.02; --n) {
+    const int m = rows_at(n);
+    const double e = off(n, m);
+    if (e < best) {
+      best = e;
+      c = n;
+      r = m;
+    }
+  }
+}
+
+} // namespace
+
 bool FtxuiBackend::draw_image(const char *name, float width) {
   Impl &m = *m_;
   const auto it = m.images.find(name ? name : "");
   if (it == m.images.end() || it->second.rgb.empty())
     return false;
   Impl::Picture &p = it->second;
-  // `width` px -> columns; rows keep the image's aspect given the cell's (each cell is two pixels
-  // tall, so a cell_px_w x cell_px_h cell shows a 1 x 2 block of square pixels at the right scale).
-  const int cols = std::clamp(m.px_to_cols(width), 1, std::max(1, m.term_w - 2));
+  // `width` px -> at most that many columns, and rows that keep the picture's shape on the
+  // terminal's cell: its real size where the terminal or --cell-size gave one (a browser page
+  // measures it), else cell_px_w x cell_px_h. A half-block cell shows a 1 x 2 block of the
+  // picture's pixels, a pixel-mode cell its share of them; either way the box has the picture's
+  // shape, to within whole cells, and the picture is cut to the box (cut_to_shape: a sliver off two
+  // sides), never stretched. (On a 7 x 17 cell, 8 x 16 made every picture a fifth too tall.)
+  const int most = std::clamp(m.px_to_cols(width), 1, std::max(1, m.term_w - 2));
   const double aspect = double(p.rgb.height()) / double(p.rgb.width());
-  if (m.pixels()) { // real pixels: the rows follow the terminal's real cell shape
-    const int rows =
-        std::max(1, static_cast<int>(std::lround(cols * aspect * m.cell_w() / double(m.cell_h()))));
+  int cols = most, rows = 1;
+  picture_cells(aspect, m.cell_w() / double(m.cell_h()), most, cols, rows);
+  if (m.pixels()) {
     const std::string id = m.uid("img|");
     m.leaf(id, false,
-           std::make_shared<PixelImage>(m.pixel_image(id, p, p.px, cols, rows, m.mode())));
+           std::make_shared<PixelImage>(m.pixel_image(id, p, p.px, cols, rows, m.mode(), true)));
     m.last_picture_cols = cols;
     return true;
   }
-  const int rows =
-      std::max(1, static_cast<int>(std::lround(cols * aspect * m.opt.cell_px_w / m.opt.cell_px_h)));
   if (p.scaled.width() != cols || p.scaled.height() != 2 * rows) {
-    p.scaled = p.rgb.resized(cols, 2 * rows, cvc::image::resize_filter::box);
-    p.scaled_alpha = p.alpha.empty()
-                         ? cvc::image()
-                         : p.alpha.resized(cols, 2 * rows, cvc::image::resize_filter::box);
+    const double box_w = double(cols) * m.cell_w(), box_h = double(rows) * m.cell_h();
+    p.scaled =
+        cut_to_shape(p.rgb, box_w, box_h).resized(cols, 2 * rows, cvc::image::resize_filter::box);
+    p.scaled_alpha = p.alpha.empty() ? cvc::image()
+                                     : cut_to_shape(p.alpha, box_w, box_h)
+                                           .resized(cols, 2 * rows, cvc::image::resize_filter::box);
   }
   m.leaf(m.uid("img|"), false,
          std::make_shared<HalfBlockImage>(p.scaled, cols, rows, m.opt.image_color, p.scaled_alpha));

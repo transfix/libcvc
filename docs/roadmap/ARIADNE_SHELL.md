@@ -458,6 +458,43 @@ node's own look. How each kind does it:
   draws every view's property. `color` and `transfer_function` then come with no more cost than
   `opacity`.
 
+**As built in SH5** (ARIADNE.md §5.18, *Volumes in views*). Measured first, on VTK 9.5.0 with
+cvcpkg's patches through cvc.7: keeping the tables per property is not enough by itself. The GPU
+raycast mapper keeps one record per input (`vtkVolumeInputHelper`: the 3D texture, the tables and
+the `vtkVolume` it was made for) and makes a new one whenever another `vtkVolume` draws it, so one
+mapper drawn by two volumes uploads the volume at every draw: two renderers of one window, a 256^3
+volume, 24 uploads in 12 frames and 25.5 ms a frame, against 3.7 ms for two mappers (Intel Arc,
+Windows). It also keeps the shader program built for the first volume when the second needs other
+code (shading, a gradient opacity), and draws that one wrong. `vtkVolume::SetProperty` stamps the
+property modified, so swapping properties on one volume rebuilds tables and shader at every swap
+(no upload). libcvc's moved, unrestyled stand-in, a second `vtkVolume` over the node's mapper, was
+the upload-every-draw case.
+
+- **The VTK patch** (cvcpkg `vtk-gpu-volume-transfer-functions-per-property.patch`, vtk
+  9.5.0+cvc.8 and the vtk-python recipes; opt-in, written for upstream with its own VTK test):
+  `vtkGPUVolumeRayCastMapper::TransferFunctionsPerProperty`, forwarded by `vtkSmartVolumeMapper`.
+  On, the record stays whatever volume draws it (one upload), keeps each property's tables, uniform
+  names and build time and swaps them in (`vtkVolumeInputHelper::SelectTransferFunctions`), and a
+  volume other than the shader's rebuilds the shader source (the window's cache returns the
+  compiled program). The same scene: 1 upload, 4.0 ms a frame, each renderer's pixels identical to
+  its volume drawn by a mapper of its own.
+- **libcvc.** `VolumeLook` (cvcGL) is a view's look on a volume: its transfer function (a
+  `cvc::tf::model`), one colour and an opacity scale, applied in that order to a node's tables.
+  `scene_views` parses an entry's `transfer_function` (in place, or `{ bind: <key> }` read every
+  frame) and hands each kind its look: `VolRenNode::viewProp(view, look)` (the look joins what
+  decides whether the view raycasts again), `VolSliceNode::viewProp(view, look)` (a view actor of
+  its own with its own `volsliceEye`, `volsliceView`, `volsliceGrowth` and `volsliceAlphaExp` on
+  every draw, and a transfer-function texture of its own while restyled; the node now computes the
+  eye and view direction for the even sweep too), and the `type: volume` stand-in (a property of
+  its own over the node's mapper, with `TransferFunctionsPerProperty` on where the VTK has it,
+  CMake `CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY`; a mapper of its own otherwise).
+- **Tests.** `cvcgl_ariadne_volume_restyle` (each kind in each restyled view against a plain view,
+  third by third; the main view's pixels equal to the same document's without overrides; one
+  upload for three restyled views where the VTK has the patch; a bound transfer function followed;
+  a volslice sample shader lit by a view's own eye, drawing what the main view draws from that
+  camera) and the `volume_restyle` golden (each kind in the main view and in three views: hot, one
+  colour, half the opacity).
+
 ### 4.5 Asks and grants
 
 A mounted document asks for what lies beyond its scope in its `requires:` (§5.7), with the tokens
@@ -576,6 +613,8 @@ root:
   tray only while it holds it); `extend.menubar`, `extend.context_menu`, `extend.settings`,
   `access.*` and `request.*` are answered by `(has? ...)` and checked at mount, and do nothing
   more until SH9, SH6 and SH14. `grants: { ask: [...] }` warns and grants the defaults (SH9).
+  (SH9 has since built `extend.menubar`, `extend.context_menu`, `access.*` and the ask: *As built
+  in SH9*, after 4.8.)
   `Ctrl+Tab` is not bound: a `keys:` binding has no modifiers yet, so the shell cannot bind it;
   `(app-focus AS)` moves the focus, and the document reads it at `ariadne.focus`.
 - **Input.** `post_input` queues what a mount may take (only while a known mount holds
@@ -681,7 +720,7 @@ their own:
   the innermost `context_menu:` around it, whose items alone are the menu over anything without
   entries of its own. In ImGui a right-drag over such a thing (a pan in a view, the main view's
   camera) opens nothing; tvision shows the menu as a popup of its own, so a short window does not
-  cut it off. `contributes:` (SH9) is not built: the `id` is kept.
+  cut it off. `contributes:` came with SH9 (*As built in SH9*, after 4.8).
 
 ### 4.8 Changing the shell's settings: `shares:` and `access.settings`
 
@@ -703,6 +742,79 @@ shares:
   shell shares leaves or small subtrees, never its whole state.
 - The shell's Settings window edits the same keys, so a change an application makes shows there
   at once, and the user can put it back.
+
+**As built in SH9** (4.5's asking and withdrawing, 4.7's menus and right-click menus, 4.8;
+ARIADNE.md §5.7, §5.30, §6.3, §6.8).
+
+- **`contributes:`** is parsed on a document and on a fragment (`parse_contributes`, loader.cpp)
+  into `Widget::contributes`, a `Contributions` of `menus` and `context_menus` (each a
+  `ContributedMenu`: a title or id, and its items, parsed as a menu's `items:`), on the root and
+  on each mount wrapper. Its `settings:` warns until SH18 adds its pages there. The Runtime lists
+  every mount that contributes, in tree order (`WindowsMenuPlan::contributors`, each with its
+  scope and the scope of the document that loads it).
+- **Menus.** A menu straight in a bar, the document's own or an application's own bar drawn in its
+  application menu, takes after its own items each contributor's items for its title: the mounts
+  loaded in the scope it is drawn in that run and hold `extend.menubar`, each under a separator
+  and its name (a menu item drawn disabled, so it never runs), drawn in its own scope with its own
+  functions, so an item runs there and never in the parent's. Alone, the document's own items
+  join its own menus, with no name; a title its bars have not got becomes a menu of its first bar,
+  after its own. A title the parent has not got, and every title without `extend.menubar`, is a
+  submenu of the application's own menu, after its bar's entries.
+- **Right-click menus.** A menu with an id takes what the documents loaded in its scope add
+  under that id, holding `extend.context_menu`, after its own items, under a separator and the
+  name, with `event` bound as for its own. `scene` is the shell's: the scene window SH3's loader
+  builds for a mount now has `context_menu: { id: scene }` on its view, which takes what that
+  application adds to `scene`; the main view's menu takes what the document itself adds to
+  `scene` (the front application's is SH6's) and opens on those alone. A menu now opens only when
+  it has items, its own or added, so a `context_menu:` with none opens nothing.
+- **`shares:`** (`parse_shares`) on a document or a fragment is `Widget::shares`. A mount holding
+  `access.settings` for a name gets `host.settings.<name>` planted as a writable transparent link
+  to the key, resolved in the scope of the document that loads it; `access.settings.read` plants
+  it read-only (a write lands on the mount's own node). The holes are worked out each frame as the
+  walk meets the mount, and before a `mounts:` entry's `init:`: when what it holds or what is
+  shared changes, the old ones are cut and the new ones planted, so a withdrawn token takes them at
+  the next frame. Refused, with a warning: a name that is not `[A-Za-z0-9_-]`, a key that is empty,
+  app-root-absolute or an expression, a name given twice, and an entry at or above the key the
+  document's `main_window:` reads `override` from (its `bind:` and `.override`, 4.14; no `bind:`,
+  nothing to guard).
+- **`grants:`** take `{access.settings: [theme]}` and `{access.settings.read: [...]}`, each its own
+  list of names. The outermost document passes on every token it grants, `access.*` and
+  `request.*` included, since it is the one that answers them (SH7 passed on only what it held
+  alone, so no document could hold `access.settings`; SH18 makes the same change); a mount passes
+  on only what it holds, and a document alone still holds no `access.*` token.
+- **Asking.** On a `mounts:` slot, `grants: { grant: [...], ask: [...] }` (`grant:` absent: the
+  defaults) adds `GrantSet::ask`. An asked token the document asks for is `asking`
+  (`MountGrants::asking`) until the user answers, and a required one is `waiting`: the entry is
+  held back, not refused, at status `asking`, with what it waits for in its entry's `asking`. The
+  dialog (a window the Runtime draws, so every backend has it) puts one application at a time to
+  the user: its name, each token in its words (`GrantToken::words`), *Remember*, *Allow* and
+  *Deny*. Answers are kept for the run under `<prefix>.ariadne.grants.<key>`, `allowed` and
+  `denied` (comma-separated tokens) and `remember`, the key as `ariadne.apps` names the
+  application. An allowed token opens the entry again with it, resumed (its `init:` not run
+  again); a denied required one refuses it, naming the token; a denied optional one leaves it as it
+  is.
+- **Withdrawing.** *Permissions...* is in each application's own menu, before Restart, Quit and
+  Close. Its window lists, in the table's order, each token the application asked for and each it
+  holds, as checkboxes; one it asked for that its slot neither grants nor asks the user for is
+  shown, not offered. Unticking writes the token to `denied`, and at the next frame
+  (`refresh_withdrawals`) `grants_of` answers with it taken off (`withdraw_tokens`): `(has? ...)`
+  in reactive expressions and in programs started from then on, its input and signals (`on_key:`,
+  `keys:`, `on_pointer:` and `on_signal:` go with their tokens), its contributed items, its
+  settings holes, its tray icons, and its `net.origin` origins as its principal records them. Its
+  `on_tick:` starts again, so its `(has? ...)` reads the new grants. Ticked again, a withdrawn
+  token comes back at the next frame; an asked token it does not hold is allowed, and the entry
+  opens again with it.
+- **The mirror** `ariadne.apps.<key>` has `asked` (the grant tokens of its `requires:`) and
+  `grants` (what it holds now), comma-separated.
+- **Differences from the design above.** Answers are kept per application, by its key, not
+  under `shell.grants.<principal>`: every catalog document runs as the `local` principal, so an
+  answer per principal would give one application's ask to all of them (Joe, 2026-11-28).
+  *Permissions...* is in the application's own menu (4.9), not a submenu of Windows >
+  Applications (4.5), whose rows stay toggles. *Remember* is kept with the answers; SH16 saves
+  them. A program already running keeps the grants it started with (its `on_tick:` is restarted).
+  An asked item is a bare token (no list), and a `load:` asks no one (it warns). FTXUI now draws a
+  menu item inside `begin_disabled` dimmed, never focused or run, and its hosted menu and
+  right-click models mark it `disabled` for tvision.
 
 ### 4.9 The application list
 
@@ -771,7 +883,7 @@ meta:
   root; `process_scope` writes `scope` from it and the chroot, which the Runtime now records in
   `process::root_path` for every process it starts. Spawned and forked children keep both, the
   cluster's process rows carry `scope`, and `state_value_codec` carries the owner root. The mirror
-  has `name`, `scope` and `running` (`front`, `asked` and `grants` come with SH6 and SH7); its key
+  has `name`, `scope` and `running` (`front` comes with SH6, `asked` and `grants` came with SH9); its key
   is the scope without its `includes` segments, joined by `_` (`fe`, a repeated mount's `cam_0`),
   and the document's own name is mirrored to `ariadne.name`, from the root widget's `app_name`,
   which the loader sets to `meta.name`. `processes.ari` is a component like the others in
@@ -820,7 +932,8 @@ runaway mount takes at most a quarter of the pump's 200000 steps and 0.1 s. The 
 after 3 seconds held; its click opens a Budgets window (Allow more, which doubles the entry's
 `budget.*`, Quit, Restart), since a feed entry has one action. The mirror carries
 `ariadne.apps.<id>.budget.*` and `principal`, and `processes.ari` lists each application's
-share. A static `load:` still shares its document's budget.
+share. A static `load:` still shares its document's budget. SH12 counts a sandboxed mount's state
+against its memory cap too (4.12, *As built in SH12*).
 
 ### 4.12 Documents from the network: the nicotina golden
 
@@ -931,6 +1044,66 @@ shell hosts nicotina beside any other application, remote or not.
   store (with SH12/SH13's fetching). Keeping a sandboxed program off the other global `#` channels
   is SH12's.
 
+*As built in SH12* ([`sandbox.h`](../../inc/cvc/ariadne/sandbox.h), ARIADNE.md §10.3 "The
+sandbox"). What is enforced, for a mount whose principal is `file:` or `remote:` (and what it
+mounts or loads in turn):
+
+- **Host verbs, default deny.** Each program's environment is closed as it is built
+  (`Runtime::Impl::sandbox_env`, from `finish_context`, the init lane and a spawned child's): the
+  intrinsics are bound again over any provider's, and every host verb or function not on
+  `sandbox_safe_verbs()` and not granted is bound to one that raises a `PermissionError` naming it
+  and the principal. The safe list: `has?`, `notify`, `notify-clear-all`, `raster-*`, the mount
+  verbs (which refuse for a mounted document), and the network verbs SH11 binds to its principal
+  (`http-get`, `http-request`, `fetch`, `ws-*`, `net-allowed?`, `net-auth-*`). `(has? NAME)` is
+  false for a denied one. **The list per principal** is `ScopePrincipal::host_verbs`, from the
+  entry's `shell.apps.<as>.verbs`, which only the shell's document writes; a required `requires:`
+  entry naming a denied verb refuses the mount, an optional one does not. A mount inside a
+  sandboxed document gets no verb that document lacks (it writes its own `mounts:` entries). A
+  call the static scan sees to a denied verb is not refused at mount: it raises when it runs.
+- **Processes.** `(ps)` and `(inspect)` are confined to the processes under its scope (every mount
+  shares the Runtime's owner, so the owner rule alone did not); `(kill)`, `(pause)` and `(resume)`
+  of another's raise; at most `kSandboxMaxProcesses` (64) live at once.
+- **The global `#` channels** (SH11's open item): `channel_policy::sandbox` in state_exec refuses a
+  `/`-global and every `#` channel but its own tick and its own async replies, from `msg-send`,
+  `msg-recv`, `msg-pending`, `(await)` and `(await-all)`, a forged channel future included; and a
+  channel future must name a key under its own root. An async call's reply channel now ends in a
+  random part (async_host.cpp), so a program that sees its own reply channels cannot name the next
+  one, a local program's included.
+- **Files.** The principal is worked out before the loader reads a byte (`MountRequest::principal`,
+  `files_root`), and the loader resolves every document, `load:`, `import:` and colour table
+  through `sandbox_uri_refusal`: a `file:` document's own directory and below, a `remote:` one's
+  origin and fetched set (`files_root`, SH13's), `cvc://` and `cvcpkg://`; `file://`, `state://`,
+  another origin and a path outside are refused. A nested mount's URI must pass its sandboxed
+  parent's check first. A refused `load:` is an empty group with the reason in its warnings; a
+  refused `import:` is skipped with a warning.
+- **Formats.** `sandbox_formats()` is the list above, by extension and the data decoders that may
+  read each. Before a sandboxed mount runs anything, its `data:` entries and its scene's files
+  (`source: { file }`, an SDF's mesh, a material's texture, an asset's source), its own and its
+  `load:`s', are checked for place and format; one off the list, or a dataset made by a generator,
+  refuses the mount, named. A mesh source that is the built-in Stanford bunny (`stanford.bunny`,
+  any `.bunny` path with no scheme: `sandbox_builtin_mesh`) is not a file and is not checked; the
+  shipped bunny documents and the scene_windows golden's volume window use it. A picture or a
+  video is checked as it is fetched (`media.cpp`: the image cache and `fetch_bytes`, so the FFmpeg
+  player too): its URI and extension, then its bytes' signature (PNG, JPEG, MP4) before a decoder
+  sees them; a refusal fails the widget and is posted once.
+- **`python:`** in any fragment of a sandboxed mount refuses it (the loader), on every host.
+- **Budgets.** SH1's defaults already were tighter for `file:` and `remote:` (20000 steps,
+  0.005 s, 64 MB a frame, against 100000, 0.025 s, 256 MB). SH12 makes the memory cap hold a
+  sandboxed mount's state too: its subtree is weighed once a second (`sandbox_state_bytes`: names,
+  values and 256 bytes a node, links not followed, past 20000 nodes over any cap) and added to its
+  processes' heap.
+
+Not enforced yet:
+
+- `data:` https entries still go through the launcher's allowlist into the one shared store, and a
+  `remote:` document has no local files until SH13's fetcher sets `files_root` (SH13).
+- The read lane's functions (a widget's reactive expressions) are not filtered: they are the pure
+  `kReadLaneBuiltins`, which reach only the state its widgets may already bind.
+- A static `load:` refused by the sandbox leaves an empty group rather than refusing the mount.
+- A sandboxed mount's datasets are not counted against its memory (they live in the shared store),
+  and a process parked over its cap keeps what it holds until the user quits it.
+- Everything runs in the shell's process: a reader's memory bug is still the shell's (SH17).
+
 **Untrusted bytes in native readers.** A sandboxed document's datasets, scene sources, pictures
 and videos are a stranger's bytes handed to native readers: VTK's, the mesh and image decoders,
 the media player. Those are not memory-safe. So a sandboxed document may load only the formats
@@ -949,6 +1122,20 @@ These readers are fuzzed in the order of their exposure: the media player (FFmpe
 the image decoders, the glTF and mesh readers, the volume readers, the YAML parser and the zip
 reader. Running each sandboxed principal out of the process is the strong answer (SH17). The
 browser host, arigl-web, has the browser's sandbox around all of it already.
+
+*As built in SH12*, the fuzzing started: `src/cvc/tests/fuzz/` holds one libFuzzer harness per
+reader, in that order: `fuzz_media_ffmpeg` (FFmpeg from memory as the player opens it, its seed a
+fragmented MP4 its own encoder makes), `fuzz_image_decode` (`decode_image` and
+`decode_image_animation`), `fuzz_data_model` (the data store's mesh decoder: `.glb` through the
+in-memory model reader, `.off` through libcvc's), `fuzz_data_volume` (RawIV and MRC through the
+volume decoder), `fuzz_ari_yaml` (yaml-cpp and the loader, `load_string`) and `fuzz_archive`
+(`cvc::archive::unpack`, which SH13's strict `.aria` reader builds on). Each makes its own seeds
+in code. Built with `CVC_FUZZ_LIBFUZZER=ON` (clang) each is a libFuzzer target with
+AddressSanitizer; otherwise each links a small deterministic mutator, and ctest runs a smoke pass
+of 200 mutations (`fuzz_<name>_smoke`, label `fuzz`) on every platform. The FFmpeg harness is
+behind `CVC_FUZZ_FFMPEG=ON` until a build with FFmpeg's headers has compiled it. What has run: the
+five others' smoke passes on Windows (MSVC Release, 300 mutations each, no crash). Not yet: a
+long libFuzzer campaign with sanitizers, a CI job that runs one, and the FFmpeg harness compiled.
 
 **Links and fetching (SH13).**
 
@@ -1353,11 +1540,10 @@ contributes:
   when it next opens.
 - **Alone.** A document running on its own may place `app_settings:` in its own windows, where it
   lists its own pages, so the same page serves both ways (as 4.7's *Alone*).
-- **How the work splits with SH9.** SH9 (4.7, 4.8) is not started. SH18 builds `contributes:`'s
-  `settings:` part, `app_settings:` and `extend.settings`'s effect; SH9 keeps `contributes:`'s
-  `menus:` and `context_menus:` (SH18's loader warns that they are not built yet), `shares:`,
-  `access.settings`, `grants: { ask }` and *Permissions...*, and the rule that `shares:` refuses the
-  key `override` is read from. 4.13's settings, and SH16's saving of them, are unchanged:
+- **How the work split with SH9.** SH18 built `contributes:`'s `settings:` part, `app_settings:`
+  and `extend.settings`'s effect; SH9 (4.7, 4.8, *As built in SH9*) built `contributes:`'s `menus:`
+  and `context_menus:`, `shares:`, `access.settings`, `grants: { ask }` and *Permissions...*, and
+  the rule that `shares:` refuses the key `override` is read from. 4.13's settings, and SH16's saving of them, are unchanged:
   *Main window* and *Applications may take over the main window* are two rows of that page.
 
 **As built in SH18** (ARIADNE.md §5.31).

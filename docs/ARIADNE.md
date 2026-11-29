@@ -3923,9 +3923,10 @@ entry warns. An entry is one of:
   | `delegate.keys` | has its `on_key:` and `keys:` run for the keys it has the focus for (§6.8) |
   | `delegate.pointer` | has its `on_pointer:` run for the pointer over its own windows |
   | `delegate.signals` | has its `on_signal:` run for the signals passed on to it: an interrupt while it has the focus, a request to end always; `{delegate.signals: [SIGTERM]}` in `grants:` limits which |
-  | `extend.menubar`, `extend.context_menu`, `extend.settings` | may add to the parent's menus, right-click menus and Settings window (ARIADNE_SHELL.md SH9) |
+  | `extend.menubar`, `extend.context_menu` | adds its `contributes:` items to the parent's menus and right-click menus (§6.3) |
+  | `extend.settings` | adds its Settings page to the parent's Settings window (ARIADNE_SHELL.md SH18) |
   | `extend.tray` | has its tray icons join the parent's tray |
-  | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent shares (SH9) |
+  | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent's `shares:` names, at `host.settings.<name>` (§6.3); `{access.settings: [theme]}` in `grants:` limits which |
   | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
   | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
 
@@ -4961,8 +4962,11 @@ A host adds its own with `register_data_decoder`.
 **Generators.** `generate: NAME` with `params:` makes a dataset instead of fetching it:
 `generated_world` (core: a world, as a version 2 city bundle) and, in cvcGL hosts, `sdf` (a mesh's
 signed distance field, as `volume`: `params: { mesh: stanford.bunny, dim: 64, algorithm: v2,
-fit: { height: 100, up: y } }`, `mesh` a mesh URI or a file beside the document). A generator that
-writes its outputs itself and makes no files runs no decoder. A host adds its own with
+fit: { height: 100, up: y } }`, `mesh` a mesh URI or a file beside the document) and `mesh` (a mesh
+as `geometry`: `params: { mesh: stanford.bunny, triangles: 4000, fit: { height: 100, up: y } }`,
+`triangles` decimating it with `cvc::simplify`, so a document has a mesh, or a point set, on the
+state tree without a file of its own). A generator that writes its outputs itself and makes no files
+runs no decoder. A host adds its own with
 `register_data_generator`.
 
 **Saving.** The app saves data as it loads them: `(data-save PATH FILE [AS])` (below), or a host's
@@ -4993,7 +4997,9 @@ a `volume_grid` shows the volume the app loaded, and the app saves the points th
 
 **Scene nodes.** A `source: { data: NAME }` node is an empty group at load. Once its dataset is
 ready, the scene draws into it the first of the dataset's `world`, `geometry`, `terrain` or
-`volume` that it has (`item:` picks one). It draws again whenever the dataset's `rev` changes, or
+`volume` that it has (`item:` picks one). An `item:` the dataset does not hold yet draws nothing, and
+says nothing, until a program puts it there (`data-put`: a component's result, such as
+`tight_cocone`'s `surface`, §6.5). It draws again whenever the dataset's `rev` changes, or
 the document's link points at another dataset. What it drew before goes, and so do its bodies:
 - a world's items become the node's children, its terrain becomes the node's height field (for
   `ground:`) and wears the dataset's `satellite` image (north at the image's top), and with
@@ -5240,7 +5246,8 @@ the run has made one, not on what else the view held before.
 
 **Overrides.** `override:` restyles nodes in one view only. Each entry names a node id, a tag, or
 `"*"` (everything), and sets any of `drawstyle` (`surface`, `wireframe`, `points`), `opacity`,
-`color`, `line_width` and `point_size` (`material: { color, opacity }` spells the same fields).
+`color`, `line_width` and `point_size` (`material: { color, opacity }` spells the same fields), and
+on a volume `transfer_function` (*Volumes in views*, below).
 What an entry does not set stays as the node has it, its own `material: { opacity }` included
 (§5.4), so a node see-through in the main view is see-through in every view unless an entry sets
 its `opacity`. An entry covers the named node's subtree, and the entries apply in order, each adding
@@ -5281,13 +5288,54 @@ over the node's own mapper. The geometry, the shader replacements and the textur
 copied. The twin follows the node's transform, visibility and material every frame, so a node that
 moves, changes colour or swaps LOD rung keeps its override.
 
-**Volumes in views.** A `type: volume` node (VTK's GPU raycaster) draws in every view as it is, and
-takes `opacity` (every point of its opacity function scaled) and `transform`. A restyled one is a
-second `vtkVolume` with its own property and its own mapper, which uploads the volume a second
-time: a GPU volume mapper keeps one set of transfer-function tables, for the property it last drew.
-A `volslice` node's slices face the camera they were swept for. A view from a camera of its own
-draws slices of its own, swept for its camera, over the node's shaders, textures and transfer
-function (`VolSliceNode::viewProp`); a `camera: main` view draws the node's own.
+**Volumes in views.** An override entry that covers a volume node, of any of the three kinds,
+restyles it in that view only:
+
+| Field | On a volume |
+|---|---|
+| `transfer_function` | the view's own transfer function: `preset:` and the `cvc::tf::model` keys, as a volume node's `transfer_function:` takes them (§5.4), its `auto` domain over the node's data range; or `{ bind: <key> }`, the model string at that state key (resolved as the view's other binds are), read every frame, so a `tf_editor` bound to the key drives one view's look. Nothing at the key, or a malformed model: the node's own |
+| `color` | every colour point replaced by this colour, the opacity kept: the volume in one hue |
+| `opacity` | every opacity point scaled |
+| `transform` | moves a `type: volume` or `volslice` node, as it moves a mesh; a `volren` node stays where it is |
+
+They apply in that order: the view's transfer function (the node's own when the entries set none),
+then `color`, then `opacity`. `drawstyle`, `line_width` and `point_size` mean nothing to a volume:
+the view logs one warning per entry that sets one over a volume, and ignores it. The main view and
+every other view keep the node's own look, and the node's transfer function is never touched.
+
+```yaml
+- type: viewport
+  view: hot
+  camera: main
+  override:
+    "*": { transfer_function: { preset: hot } }      # every volume through the hot preset
+- type: viewport
+  view: edited
+  override:
+    ct: { transfer_function: { bind: views.ct_tf } } # a tf_editor bound to views.ct_tf drives it
+    bones: { color: [1.0, 0.9, 0.6], opacity: 0.5 }  # one hue, half as dense
+```
+
+How each kind does it:
+
+- A `type: volume` node (VTK's GPU raycaster) is drawn in a restyled or moved view by a stand-in, a
+  `vtkVolume` with its own property (the node's, restyled) and the node's shader. With cvcpkg's VTK
+  9.5.0+cvc.8 or later (`vtkGPUVolumeRayCastMapper::TransferFunctionsPerProperty`, which cvcGL turns
+  on for a node's mapper once a view draws a stand-in of it) the node's own mapper draws every
+  stand-in: it uploads the volume once and keeps each property's transfer-function tables. With an
+  older VTK a GPU volume mapper keeps one record, for the volume it drew last, and uploads its
+  volume again whenever another `vtkVolume` draws it, so a restyled stand-in has a mapper of its
+  own, which holds a second copy of the volume on the GPU (and a moved, unrestyled stand-in over the
+  node's mapper uploads the volume at every draw).
+- A `volslice` node's slices face the camera they were swept for. A view from a camera of its own
+  draws slices of its own, swept for its camera, over the node's shaders and volume texture
+  (`VolSliceNode::viewProp`), with uniforms of its own: the eye and view direction a sample shader
+  reads (`volsliceEye`, `volsliceView`), the slab growth and the opacity correction's exponent, so a
+  sample shader lit by the eye is lit right in every view. A restyled view, `camera: main` too,
+  draws slices of its own with a 256-entry transfer-function texture of its own, built from the
+  node's transfer function with the view's look applied and rebuilt when either changes; the volume
+  texture, the large one, stays the node's. A `camera: main` view that restyles nothing draws the
+  node's own slices.
 A `volren` node draws in every view, `camera: main` ones too. Its picture is raycast for one camera
 at one size, so each view raycasts the volume for its own camera at its own size times
 `volren.resolution_scale` (`VolRenNode::viewProp`), and draws it on a quad of its own, depth-tested
@@ -5299,8 +5347,13 @@ costs a raycast of its own at its raster: a 360 x 270 view at the default scale 
 180 x 135 rays each time, beside the main view's. The jobs share the node's raycaster and take turns
 on its worker thread, so views add latency rather than threads; on CUDA they share the device and
 the volume uploaded to it once, and a volume's shadow maps are built once for all of them. A view
-draws the scene without the volume until its first raycast lands. A `volren` node takes no
-`override:` yet.
+draws the scene without the volume until its first raycast lands. A restyled view's raycast takes
+the node's settings with its look applied to each volume's transfer function (the view's own
+transfer function lowered over that volume's range, its isocontours becoming the volume's
+isosurfaces as the node's `tf_binding` lowers them; then the colour, the isosurfaces' too; then the
+opacity, the isosurfaces' too), and raycasts again when the look changes. The volume is the node's;
+nothing is copied. Shadow maps depend on the opacity, so a node with shadows rebuilds them for each
+look it raycasts with.
 `examples/ariadne/documents/viewer_looks.ari` draws one scene four ways: wireframe, X-ray, a plan of
 one layer, and a clay model. `viewer_grid.ari` is four independent cameras on one scene.
 
@@ -5522,8 +5575,10 @@ placeholder. A new document removes the last one's views. (`cvcgl_ariadne_view_s
 `cvcgl_ariadne_views`.)
 
 Limits:
-- A `volren` node takes no restyling: no `override:` entry applies to it. A `volslice` node takes
-  `transform` but no restyling; a `type: volume` node takes `opacity` and `transform`.
+- A volume takes `transfer_function`, `color`, `opacity` and (but for `volren`) `transform`, and
+  no `drawstyle`, `line_width` or `point_size`. A `volren` node does not move in a view. A restyled
+  `type: volume` node costs a second copy of its volume on the GPU with a VTK older than cvcpkg's
+  9.5.0+cvc.8 (*Volumes in views*).
 - A view's shadows come from the main view's maps, unless it bakes its own. A node a view leaves
   out still casts its shadow there, and with `shadows: { focus: camera }` the maps follow the main
   camera, not the view's.
@@ -6493,9 +6548,13 @@ windows:
   worked out anew for each menu, never reused from the last one. Outside a menu's items `event` is
   `nil`.
 - **`id:`** names the menu (`context_menu: { id: <name>, items: [...] }`) so that a document it
-  loads can add to it with `contributes: context_menus: <name>` (the shell's phase SH9,
-  [roadmap/ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) §4.7). A menu without one takes items from
-  no one. Until SH9 the id is read and kept, and nothing adds to any menu.
+  loads can add to it with `contributes: context_menus: <name>` (§6.3,
+  [roadmap/ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) §4.7): the items of each one that holds
+  `extend.context_menu` follow the menu's own, under a rule and its name, and run in its scope
+  with this menu's `event`. A menu without an id takes items from no one. `scene` is the shell's:
+  the view in a mounted document's scene window opens it with what that document adds, and the
+  main view's menu takes what the document itself adds to `scene`, opening with those alone. A
+  menu opens only when it has items, its own or added.
 - In a `repeat:`, `{i}` reaches its items: each row's menu acts on its row.
 - `(has? "ui.context_menu")` says whether the backend opens them (§5.7): ImGui, FTXUI and
   tvision. Elsewhere a document with them still loads; no menu opens.
@@ -6661,7 +6720,8 @@ contributes:
   its values stay in its state, which a closed application keeps for the run (§6.8), so it shows
   them again when it reopens. A document alone shows its own pages where it places
   `app_settings:`.
-- `contributes:`'s `menus:` and `context_menus:` are not built yet: they warn and are ignored.
+- `contributes:` also takes `menus:` and `context_menus:`: items for the loading document's menus
+  and right-click menus (§6.3).
 
 `ariadne_main_window_test` checks each kind's fallback on a terminal and on one without colour,
 FTXUI's cells for a colour, a gradient and a picture, tvision's desktop, and the real `shell.ari`
@@ -6825,6 +6885,48 @@ A module with a `menubar:` of its own is an application: its bar becomes one men
 bar, with Restart and Quit, and its tray icons join the outer tray (§5.25). The loader names it
 by the fragment's `meta.name` (`Widget::app_name`), else by the mount id.
 
+A module adds to the document that loads it in a top-level `contributes:` block
+([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.7):
+
+```yaml
+contributes:
+  menus:                     # extend.menubar
+    File:
+      - { menu_item: Export STL..., on: (export-stl) }
+  context_menus:             # extend.context_menu
+    scene:
+      - { menu_item: Smooth this mesh, on: (smooth-mesh (get-attr event "node")) }
+```
+
+- **Menus** are matched by title: the items join the parent's menu of that title (one straight in
+  its bar), after its own, under a rule and the module's name, which is drawn dimmed and never
+  runs, so a module cannot pass an item off as the parent's. An item runs in the module's scope
+  with its functions, never in the parent's. A title the parent has not got, and every title
+  without `extend.menubar`, goes in the module's own application menu.
+- **Right-click menus** are matched by id (`context_menu: { id: ... }`, §5.30), with
+  `extend.context_menu`, the same way; their items get the menu's `event`.
+- **Alone**, a document adds the same items to its own menus (with no name: they are its own),
+  and a menu title its bars have not got becomes a menu of its first bar.
+- `settings:` adds pages to the parent's Settings window (§5.31).
+
+A document names the settings the modules it loads may change in a top-level `shares:` block
+(ARIADNE_SHELL.md 4.8):
+
+```yaml
+shares:
+  settings:
+    theme: shell.settings.theme      # a module with access.settings finds it at host.settings.theme
+```
+
+- A module holding `access.settings` for a name finds it at `host.settings.<name>` in its own
+  scope, a read-write `link:` hole the runtime plants (§7.4); with `access.settings.read` it is
+  read-only. `grants: [{access.settings: [theme]}]` limits the names. The document's other keys
+  stay out of reach.
+- A name is `[A-Za-z0-9_-]`; a key is the document's own (not empty, not app-root-absolute, not
+  an expression). An entry at or above the key `main_window:` reads `override` from is refused:
+  whether applications may take over the main window is the user's answer.
+- A withdrawn token (§6.8, *Permissions...*) takes its holes away at the next frame.
+
 A module keeps its scene ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.3, 4.4). The loader
 carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mount_scene`,
 [`mount_scene.h`](../inc/cvc/ariadne/mount_scene.h)); its `keys:` are its grants' (above):
@@ -6904,6 +7006,7 @@ copy (a libcvc checkout's `src/cvc/ariadne`). Each binds state keys a C++ object
 | `mesh_tools` | a `mesh_lab` node (§5.4; arg `node`, default `mesh`) |
 | `fe_controls` | an `fe_lab` node (§5.4; arg `node`, default `domain`) |
 | `contour_tiler` | a `contour_lab` node (§5.4; args `node`, default `contours`, `title`, `id` and `slices`, the slice range's slider end): the component picker, the slice range, the tiler's parameters, Tile, Stop and Load, and a progress bar naming the slice pair |
+| `tight_cocone` (`cvc://components/mesh/tight_cocone.ari`) | no node: a point set the app holds, a dataset's geometry (args `source`, default `points`, and `item`, default `geometry`), and Tight Cocone's surface through it ([`tight_cocone.h`](../inc/cvc/geometry/tight_cocone.h), VolumeRover's TightCocone). Run starts `cocone.tight-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `tight_cocone`; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(tight-cocone-step JOB RESULT)` from `on_tick`: it seeds the parameters, and once a run is done puts its surface in the dataset RESULT (arg `result`, default the source) as the output `surface` (`data-put`, §5.17), its counts under `<job>.info.*`; a node with `source: { data: <result>, item: surface }` draws it. `examples/ariadne/documents/tight_cocone_lab.ari` is the demo |
 | `scene_view` | a window holding a view of the scene (the `viewport` widget, §5.18), from a camera of its own or a named one (args `view`, `scene`, `show`, `hide`, `mode`, `camera`, `chrome`, `shadows`, `caption`, `width`, `height`, `title`, `id`) |
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
 | `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
@@ -6938,6 +7041,25 @@ scene:
 
 `camera_controls` and `scene_controls` also ship their widgets without the window
 (`camera_settings`, `shadow_settings`); `viewer_settings` is built from them.
+
+**Parameter panels.** `components/params/` holds a panel for each `cvc::param_table`, generated
+from the table (`cvc::param_panel_ari`, [PORT_SHARED_PIECES.md](PORT_SHARED_PIECES.md)):
+`params/<stem>_panel.ari` has a `<stem>_panel` window and a `<stem>_params` group of the same
+widgets, both taking `keys`, the key root the table's fields sit under. A port's window starts from
+one and puts its own buttons in the `before` and `after` slots:
+
+```yaml
+import: cvc://components/params/seeded_segmentation_panel.ari
+windows:
+  - include: seeded_segmentation_panel
+    args: { keys: graphics.root.children.grid.grid.segment, title: Segment }
+    slots:
+      after:
+        - { button: Segment, on: (state-set "graphics.root.children.grid.grid.request" "segment") }
+```
+
+[`params/INDEX.ari`](../src/cvc/ariadne/components/params/INDEX.ari) lists them with their default
+`keys`. They are checked in, and `param_panel_test` fails when one is not what the generator writes.
 
 The `card` is a generic social or inbox card (§5.11 pictures, slots in §6.1):
 
@@ -7147,6 +7269,9 @@ shell.apps.<id>.argv              its command line (§5.6)
 shell.apps.<id>.net_policy        a local application's own network (§10.3 "Per principal"):
 shell.apps.<id>.credential_store    a --net-policy file, a --credential-store and an
 shell.apps.<id>.e2ee_store          --e2ee-store SPEC, read as it opens
+shell.apps.<id>.verbs             the host verbs a sandboxed one may call beyond the safe ones,
+                                    by name (a list, or one string joined by commas; §10.3
+                                    "The sandbox")
 ```
 
 and the Runtime writes back `status` (`open`, `refused`, `closed`, or `fetching` while a link's
@@ -7203,6 +7328,18 @@ value split at spaces (and, for
   requires a token it is not granted is refused, naming it; its entry's `holds` lists what it
   holds. An entry whose `grants` change is closed and opened again with them, resumed (its
   `init:` not run again).
+- **Asking the user** (ARIADNE_SHELL.md 4.5). `grants: { grant: [...], ask: [...] }` also names
+  tokens the slot puts to the user when an application asks for them (`grant:` absent: the
+  defaults). A dialog names the application and each token in words, with *Allow*, *Deny* and
+  *Remember*. A required asked token holds the entry at status `asking` (its entry's `asking`
+  lists what it waits for) until the user answers: allowed, it opens with it; denied, it is
+  refused, naming it. An optional one lets it open without, and allowed later opens it again
+  with it, resumed. The answers are kept for the run under `ariadne.grants.<key>` (`allowed`,
+  `denied`, `remember`), per application.
+- **Permissions...** in each application's menu lists what it asked for and what it holds, each a
+  checkbox. Unticked, a token comes off at the next frame: `(has? ...)` answers without it, its
+  input and signals stop, its contributed items leave the parent's menus and its settings holes
+  are cut. `ariadne.apps.<key>.asked` and `.grants` mirror both lists.
 - **Argv** (§5.6, ARIADNE_SHELL.md 4.6). An entry's `argv` is parsed by the document's `args:`;
   `argv` and `args.*` are published under its sub-prefix before its `init:` runs. A bad one
   refuses it, with its usage in `error` and in the feed. An entry whose `argv` changes is closed
@@ -7311,7 +7448,10 @@ killed for it. The others run on. The scheduler does it (`frame_account`,
 [`process.h`](../inc/cvc/state/state_exec/process.h): `execute_options::account`, a spawned or
 forked child keeping its parent's). A mount's memory is its processes' heap shares, which the
 scheduler measures for a process under an account with a memory cap (`(inspect)`'s
-`heap_memory`), summed by the Runtime four times a second. A mount held every frame for 3
+`heap_memory`), summed by the Runtime four times a second. A sandboxed mount's state on the tree
+counts too: each node's name and value and 256 bytes for the node, weighed once a second, links
+not followed (a granted hole is its parent's, a dataset the store's), and more than 20000 nodes
+weighs more than any cap (`sandbox_state_bytes`). A mount held every frame for 3
 seconds posts a notice: *Counter is using all the time it is allowed. Click for Allow more,
 Quit or Restart.* Its click opens the Budgets window, whose Allow more doubles the mount's
 budget in its entry. The mirror carries each mount's share,
@@ -9366,6 +9506,45 @@ with `shell.apps.<as>.net_policy`, `.credential_store` and `.e2ee_store`, as `bi
 `--net-policy fleet.policy --credential-store ...` today; a policy file that does not load refuses
 the mount. A sandboxed principal may name none of them. `data:` entries are not split yet: they
 read over the launcher's allowlist, into one store the documents share.
+
+**The sandbox** ([`sandbox.h`](../inc/cvc/ariadne/sandbox.h); docs/roadmap/ARIADNE_SHELL.md 4.12,
+SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it asks for:
+
+- **Host verbs and functions.** It keeps the DSL's own builtins and intrinsics and a short list of
+  host verbs that reach nothing beyond it (`sandbox_safe_verbs()`: `has?`, `notify` and
+  `notify-clear-all`, the `raster-*` verbs, the mount verbs, which refuse for a mounted document
+  anyway, and the network verbs above, bound to its own origin). Every other host verb or
+  function raises a `PermissionError` naming it and the principal: `quit`, the `data-*` verbs,
+  `file-pick`, `clipboard-set`, `open-url`, `http-upload`, `save-url`, the `oidc-*` and `e2ee-*`
+  verbs, the feed's other verbs, anything a host or extension registered. `(has? NAME)` is false
+  for them, and a required one in its `requires:` refuses the mount, named; an optional one does
+  not. The shell grants one by name in the entry's `verbs`; a mount inside a sandboxed document
+  gets no verb that document lacks.
+- **Processes.** `(ps)` and `(inspect)` show only the processes under its own scope; `(kill)`,
+  `(pause)` and `(resume)` of another's raise. At most 64 of its processes may be live at once
+  (`(spawn)` and `(fork)` past it raise).
+- **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
+  only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
+  key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`
+  and `(await-all)` alike, and so does a channel future that names another scope's key. An async
+  call's reply channel carries a random part of its own, so a program that sees its own reply
+  channels cannot name the next one.
+- **Files.** A `file:` document reads its own directory and below; a `remote:` one its origin and
+  its fetched set; both read `cvc://` components and `cvcpkg://` packages. `file://`, `state://`,
+  another origin and a path outside are refused before a byte is read: the document itself, its
+  `load:`s and `import:`s, a colour table, a nested mount's document, its `data:` entries, its
+  scene's files and its pictures and videos.
+- **Formats.** It loads only what the shipped documents load: `.ari` and `.aria` documents, PNG
+  and JPEG pictures, `.glb` and `.off` models, RawIV and MRC volumes, `.contour`, `.ser` and
+  `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
+  which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
+  source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
+  A dataset made by a generator is refused (native code over its parameters). A picture's or a
+  video's fetched bytes must be PNG, JPEG or MP4 by their signature. A dataset or a scene file off
+  the list refuses the mount, named; a picture or a video fails in its widget, and the refusal is
+  posted to the feed once.
+- **`python:`** refuses the mount, on every host. A `wasm:` block is allowed.
+- **Its state** counts against its memory cap, with its processes' heap (below).
 
 A policy file holds one directive a line, `#` starting a comment:
 
