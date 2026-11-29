@@ -45,6 +45,21 @@ The job runs a slice at a time, through these phases: range, histogram, seeds, i
 labels. It keeps no state outside itself, and it runs on wasm (the ports lane runs its test under
 node).
 
+## The demo
+
+[`material_classes.ari`](../examples/ariadne/documents/material_classes.ari) runs it on a chest CT:
+the FUMPE case PAT001, a CT pulmonary angiogram with an expert's clot mask, from the cvcpkg data
+package `cvc/fumpe-pat001` (CC BY 4.0; research use, not for clinical use). The document's `data:`
+block loads the package's CT and mask, so the wasm app fetches them the same way and nothing is
+bundled. Once the CT is in, the classifier runs as a job (`volume.materials-start`, with
+`hu_intercept -1024` since the package keeps DICOM stored values). Its role labels go back into
+the CT's dataset (`data-put "ct" "roles"`), and an overlay plane draws them through one fixed
+palette: lungs blue, fat yellow, soft tissue pink, contrast-filled vessels red, bone white. The
+mask is drawn over both in green. `--package` takes a local copy of the package instead.
+
+Its golden (`src/cvcGL/test/golden/material_classes.ari`) is the same document on a synthetic
+chest phantom (`data/chest_phantom.py`), so no patient image is committed.
+
 ## Roles
 
 With CT roles, each class is named by its mean in HU. Roles are applied when asked for (`roles ct`),

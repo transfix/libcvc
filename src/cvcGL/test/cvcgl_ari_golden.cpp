@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cvc/core/app.h>
+#include <cvc/core/sliced_task.h>
 #include <cvc/gl/CameraController.h>
 #include <cvc/gl/ImGuiOverlay.h>
 #include <cvc/gl/SceneGraph.h>
@@ -322,7 +323,9 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
   // the one it went idle on, so the windows show the keys it published; a probe busy again (a
   // request a finished job left) starts the count over. A slow machine only takes more frames
   // here; a document whose nodes register no probe takes none. The ceiling is a hang guard.
-  // The document's scene, and its mounted documents' (ARIADNE_SHELL.md 4.3), alike.
+  // The document's scene, and its mounted documents' (ARIADNE_SHELL.md 4.3), alike. A job the
+  // document's own program started ((<op>-start ...): a sliced task on the app's scheduler, with
+  // no node to probe) counts as work in flight too, until it ends (cvc::sliced_jobs_running).
   int workFrames = 0;
   std::vector<const cvc::gl::ariadne::RealizedScene *> scenes = rt.mounted_scenes();
   if (const cvc::gl::ariadne::RealizedScene *own = rt.realized())
@@ -330,8 +333,11 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
   const auto any_scene = [&scenes](auto has) {
     return std::any_of(scenes.begin(), scenes.end(), has);
   };
-  if (any_scene([](const auto *s) { return !s->pending_work.empty(); })) {
+  if (any_scene([](const auto *s) { return !s->pending_work.empty(); }) ||
+      cvc::sliced_jobs_running(app) > 0) {
     const auto busy = [&] {
+      if (cvc::sliced_jobs_running(app) > 0)
+        return true;
       for (const auto *s : scenes)
         for (const auto &probe : s->pending_work)
           if (probe && probe())
