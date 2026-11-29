@@ -27,9 +27,9 @@ source:
 
 depends:
   build:
-    # The first release with `cvc import` (transfix/libcvc#1639).
+    # The first release with `cvc import` (transfix/libcvc#1639); 4.0.12 shipped without it.
     - name: cvc-cli
-      version: ">=4.0.12"
+      version: ">=4.0.13"
   host_tools:
     - cvc-cli
 
