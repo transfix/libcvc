@@ -165,8 +165,8 @@ struct material_role_range {
 };
 
 struct material_classes {
-  std::vector<material_class> classes;          // darkest first; label k is classes[k]
-  std::shared_ptr<const volume> labels;         // UChar, each voxel's class
+  std::vector<material_class> classes;  // darkest first; label k is classes[k]
+  std::shared_ptr<const volume> labels; // UChar, each voxel's class
   // With CT roles, UChar: each voxel's role index (material_role_name), the same in every scan, so
   // one transfer function colours any; null without roles.
   std::shared_ptr<const volume> role_labels;
