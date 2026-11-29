@@ -388,10 +388,16 @@ continues from that plan's P11.
     - a resumable job, a `cvc` CLI command, a DSL intrinsic and a pycvc binding, on wasm too;
     - a `volume/` component once CC1 merges, or a panel from PP1's parameter table;
     - an A/B against the legacy EM (`tools/pedetection-goldens`) on the five FUMPE cases, saying
-      where the data-driven roles differ from the hand-set ranges.
+      where the data-driven roles differ from the hand-set ranges;
+    - a demo (Joe 2026-11-28: "the tissue classifier is still useful, we can make a demo with
+      that"). Its `data:` block loads a FUMPE case by `cvcpkg://cvc/fumpe-pat001` (or the case that
+      shows best) and runs the classifier. It shows the material labels over the CT (lungs, soft
+      tissue, contrast-filled vessels, bone), with the expert clot mask as an optional overlay. It
+      works in the wasm app with no data bundled, and its golden image is not a patient scan
+      without Joe's OK.
   - **V11c and V11d: stopped** (Joe 2026-11-28). They were the lung, heart and artery
     segmentation and the detection as resumable steppers, and `volume/pe_detection.ari` with
-    arirov's window.
+    arirov's window. V11b's demo takes the place of V11d's PE demo.
   - It is research code. Its component and docs say it is not for clinical use.
 
 ---
