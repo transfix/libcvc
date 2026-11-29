@@ -7,7 +7,7 @@
 //             them on
 //   stdout -> xterm.js. Both backends end each frame with a NUL (Emscripten has no flush hook), so
 //             bytes are buffered and written to the terminal per frame, or at the next animation
-//             frame.
+//             frame, one write at a time: the next once xterm.js has drawn the last.
 //   resize -> _ftxui_on_resize(cols, rows), FTXUI's hook for the terminal size, and
 //             _tvision_set_screen_size(cols, rows), tvision's, whichever the module exports.
 //
@@ -198,11 +198,58 @@
       if (f[j] !== seq[i]) return false;
     return true;
   };
+  // One write at a time: the next goes to the terminal once xterm.js has parsed the last and drawn
+  // it (term.write's callback, then an animation frame, which comes after the render that write
+  // asked for); what comes meanwhile goes out as one write. xterm.js parses a write in a later task
+  // and stops there until an async handler resolves: the image addon's iTerm2 handler waits for
+  // createImageBitmap. A render already due then (the last write's) drew the new repaint, which had
+  // dropped the old picture's cells, before the new picture was placed: a draw with no picture.
+  // Sixel decodes at once, so only iTerm2 pictures went missing. A hidden page draws nothing, so
+  // its writes go straight out.
+  let writing = false;
+  const queued = []; // byte arrays waiting for the last write to be drawn
+  const joined = (parts) => {
+    let n = 0;
+    for (const p of parts) n += p.length;
+    const all = new Uint8Array(n);
+    n = 0;
+    for (const p of parts) {
+      all.set(p, n);
+      n += p.length;
+    }
+    return all;
+  };
+  const write = (data) => {
+    if (typeof data === 'string') data = utf8.encode(data);
+    if (document.hidden) {
+      if (queued.length) term.write(joined(queued.splice(0)));
+      term.write(data);
+      return;
+    }
+    if (writing) {
+      queued.push(data);
+      return;
+    }
+    writing = true;
+    term.write(data, () => {
+      let done = false;
+      const next = () => {
+        if (done) return;
+        done = true;
+        writing = false;
+        if (queued.length) write(joined(queued.splice(0)));
+      };
+      requestAnimationFrame(next);
+      // A page can get no animation frames while it counts as visible (an iframe out of view);
+      // it draws nothing then either, and its writes still go out four times a second.
+      setTimeout(next, 250);
+    });
+  };
   let inSync = false;
   let frame = [];
   const flush = () => {
     if (frame.length) {
-      term.write(new Uint8Array(frame));
+      write(new Uint8Array(frame));
       frame = [];
     }
   };
@@ -226,8 +273,8 @@
   };
   const showErrors = (headline) => {
     flush();
-    term.write('\r\n\x1b[31m' + headline + '\x1b[0m\r\n');
-    for (const l of errLog) term.write('\x1b[2m' + l.replace(/\n/g, '\r\n') + '\x1b[0m\r\n');
+    write('\r\n\x1b[31m' + headline + '\x1b[0m\r\n');
+    for (const l of errLog) write('\x1b[2m' + l.replace(/\n/g, '\r\n') + '\x1b[0m\r\n');
   };
 
   let started = false;
@@ -290,7 +337,7 @@
       if (code !== 0 && errLog.length)
         showErrors(LABEL + ' could not run ' + (state.src || 'its document') + ':');
       flush();
-      term.write('\r\n\x1b[2m[' + LABEL + ' exited with status ' + code + ']\x1b[0m\r\n');
+      write('\r\n\x1b[2m[' + LABEL + ' exited with status ' + code + ']\x1b[0m\r\n');
       statusEl.textContent = '';
       statusEl.classList.remove('warning');
       const again = document.createElement('button');
@@ -388,7 +435,7 @@
     } catch (e) {
       state.state = 'failed';
       setStatus('load failed: ' + ((e && e.message) || e));
-      term.write('\x1b[31m' + ((e && e.message) || e) + '\x1b[0m\r\n');
+      write('\x1b[31m' + ((e && e.message) || e) + '\x1b[0m\r\n');
     }
   };
   window.addEventListener('load', () => document.fonts.ready.then(start));
