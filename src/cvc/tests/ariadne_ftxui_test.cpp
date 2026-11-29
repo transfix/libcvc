@@ -3097,6 +3097,52 @@ TEST(AriadneFtxuiGraphics, ItermIsSentAfterEveryDrawScaledToTheUncoveredCells) {
   EXPECT_EQ(t.be.take_graphics(), g) << "a repaint covers the image, so it is sent again";
 }
 
+// A picture's box keeps the picture's shape on the terminal's own cell, which a browser page
+// measures and passes as --cell-size: a square 48 px wide (6 columns) on a 7 x 17 cell. Six
+// columns would want 2.47 rows; 2 or 3 is a fifth off. Five columns want 2.06, so the box is 5 x 2
+// (35 x 34 px). Without a cell size it stays 6 x 3 on the nominal 8 x 16 cell.
+TEST(AriadneFtxuiGraphics, APictureKeepsItsShapeOnTheTerminalsCell) {
+  REQUIRE_FTXUI();
+  TermGraphics cell = iterm_term();
+  cell.cell_w = 7;
+  cell.cell_h = 17;
+  FtxuiBackend::Options o;
+  o.image_color = ImageColor::Iterm;
+  {
+    Term t(group({image_widget("pic", "square", 48.0)}), o);
+    t.be.set_terminal_graphics(cell);
+    t.be.set_image("square", solid(4, 4, 255, 0, 0));
+    t.width = 40;
+    t.height = 12;
+    t.draw();
+    const std::string g = t.be.take_graphics();
+    EXPECT_NE(g.find(";width=5;height=2;"), std::string::npos) << g.substr(0, 160);
+  }
+  {
+    Term t(group({image_widget("pic", "square", 48.0)}), o);
+    t.be.set_terminal_graphics(iterm_term()); // no cell size: 8 x 16
+    t.be.set_image("square", solid(4, 4, 255, 0, 0));
+    t.width = 40;
+    t.height = 12;
+    t.draw();
+    const std::string g = t.be.take_graphics();
+    EXPECT_NE(g.find(";width=6;height=3;"), std::string::npos) << g.substr(0, 160);
+  }
+  // Half-blocks follow the same cell: 5 x 2 cells of upper halves.
+  FtxuiBackend::Options blocks;
+  blocks.image_color = ImageColor::Color;
+  TermGraphics size_only;
+  size_only.cell_w = 7;
+  size_only.cell_h = 17;
+  Term t(group({image_widget("pic", "square", 48.0)}), blocks);
+  t.be.set_terminal_graphics(size_only);
+  t.be.set_image("square", solid(4, 4, 255, 0, 0));
+  t.width = 40;
+  t.height = 12;
+  t.draw();
+  EXPECT_EQ(count(t.screen, "\xe2\x96\x80"), 5 * 2) << t.screen;
+}
+
 // The same picture over the same cells, laid over a terminal of another size, is another share
 // of it: the cached bytes for that rectangle are not reused.
 TEST(AriadneFtxuiGraphics, ItermImageIsRemadeWhenTheTerminalResizes) {

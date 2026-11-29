@@ -77,6 +77,46 @@ bool inside(const std::string &path) {
 
 } // namespace
 
+bool parse_world_pack_line(const std::string &line, world_pack::entry &e, std::string *why) {
+  const auto bad = [&](const std::string &what) {
+    if (why)
+      *why = what;
+    return false;
+  };
+  const std::size_t a = line.find(' ');
+  const std::size_t b = a == std::string::npos ? a : line.find(' ', a + 1);
+  if (b == std::string::npos)
+    return bad("not <sha256> <size> <path>");
+  world_pack::entry out;
+  out.sha256 = lower(line.substr(0, a));
+  const std::string size = line.substr(a + 1, b - a - 1);
+  out.path = line.substr(b + 1);
+  if (!is_hex64(out.sha256))
+    return bad("not a SHA-256");
+  if (size.empty() || size.size() > 19 || size.find_first_not_of("0123456789") != std::string::npos)
+    return bad("not a size");
+  out.size = std::stoull(size);
+  if (!inside(out.path))
+    return bad("the path " + out.path + " leaves the pack");
+  e = std::move(out);
+  return true;
+}
+
+bool world_pack_entry_matches(const world_pack::entry &e, const std::string &bytes,
+                              std::string *why) {
+  const auto fail = [&](const std::string &what) {
+    if (why)
+      *why = e.path + ": " + what;
+    return false;
+  };
+  if (bytes.size() != e.size)
+    return fail("its size is not the index's");
+  if (cvc::sha256_hex(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size()) !=
+      e.sha256)
+    return fail("its SHA-256 is not the index's");
+  return true;
+}
+
 world_pack::world_pack(const std::string &dir) {
   std::error_code ec;
   const fs::path root = fs::absolute(fs::path(dir), ec);
@@ -99,21 +139,10 @@ world_pack::world_pack(const std::string &dir) {
       return std::runtime_error("world pack " + dir + ": " + kIndex + " line " + std::to_string(n) +
                                 ": " + what);
     };
-    const std::size_t a = line.find(' ');
-    const std::size_t b = a == std::string::npos ? a : line.find(' ', a + 1);
-    if (b == std::string::npos)
-      throw bad("not <sha256> <size> <path>");
     entry e;
-    e.sha256 = lower(line.substr(0, a));
-    const std::string size = line.substr(a + 1, b - a - 1);
-    e.path = line.substr(b + 1);
-    if (!is_hex64(e.sha256))
-      throw bad("not a SHA-256");
-    if (size.empty() || size.find_first_not_of("0123456789") != std::string::npos)
-      throw bad("not a size");
-    e.size = std::stoull(size);
-    if (!inside(e.path))
-      throw bad("the path " + e.path + " leaves the pack");
+    std::string why;
+    if (!parse_world_pack_line(line, e, &why))
+      throw bad(why);
     if (!seen.insert(e.path).second)
       throw bad(e.path + " listed twice");
     _entries.push_back(std::move(e));
@@ -130,19 +159,15 @@ std::string world_pack::find(const std::string &sha256) const {
 
 bool world_pack::verify(std::string *why) const {
   for (const entry &e : _entries) {
-    std::string sha;
-    std::uint64_t size = 0;
-    const auto fail = [&](const std::string &what) {
+    std::ifstream in(fs::path(_root) / fs::path(e.path), std::ios::binary);
+    if (!in) {
       if (why)
-        *why = e.path + ": " + what;
+        *why = e.path + ": missing";
       return false;
-    };
-    if (!hash_file(fs::path(_root) / fs::path(e.path), sha, size))
-      return fail("missing");
-    if (size != e.size)
-      return fail("its size is not the index's");
-    if (sha != e.sha256)
-      return fail("its SHA-256 is not the index's");
+    }
+    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (!world_pack_entry_matches(e, bytes, why))
+      return false;
   }
   return true;
 }

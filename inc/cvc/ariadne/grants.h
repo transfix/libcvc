@@ -139,9 +139,10 @@ struct MountGrants {
   bool takes_signal(const std::string &signal) const;
 };
 
-// `granted` bounded by `parent`, what the loading document holds (null: it is the outermost
-// document, running alone): a token it does not hold is not passed on, delegate.signals covers no
-// signal it does not take, and net.origin no origin it does not reach.
+// `granted` bounded by `parent`, what the loading document holds: a token it does not hold is not
+// passed on, delegate.signals covers no signal it does not take, and net.origin no origin it does
+// not reach. Null `parent` (the outermost document, running alone) passes on all of `granted`,
+// request.* and access.* included: it is the document that answers them.
 GrantSet bound_grants(GrantSet granted, const MountGrants *parent);
 
 // A mount's grants from what it is granted (already bounded) and what it asks for (its

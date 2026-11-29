@@ -1663,7 +1663,7 @@ struct ConferenceSession {
       std::fprintf(stderr, "arigl: room: clock re-aligned to the relay (%llu)\n",
                    static_cast<unsigned long long>(logged_realigns_));
     }
-    room_view_->update(*holon_, f.wall_dt);
+    room_view_->update(*holon_, f.wall_dt, &world_replica_); // and the relay's world (OW9e)
     if (entities_)
       room_view_->update_entities(*entities_);
     log_lod();
@@ -1847,6 +1847,13 @@ struct ConferenceSession {
   // media stamp, frame().t) and fires the conference's per-frame steps as the ordered observers
   // install_observers() registered. Called from the input pump (run mode) and directly per frame
   // (snapshot mode); a plain local document has no driver and no-ops.
+  // A snapshot's last frame: the relay's world the room view draws (OW9e) all in, its dataset's
+  // job and install run to their end, rather than the pieces that went in during its frames.
+  void finish_view() {
+    if (room_view_)
+      room_view_->finish_world();
+  }
+
   void pump() {
     if (!tp_ || !driver_)
       return;
@@ -2581,6 +2588,7 @@ struct ConferenceSession {
   }
   void gamepad(cvc::gl::SdlGamepad *) {}
   void pump() {}
+  void finish_view() {}
   void stop() {}
 #endif
 };
@@ -2873,6 +2881,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         if (last)
           settle = !rt.app_runtime().should_close() &&
                    (o.net.enabled || rt.app_runtime().runtime().media_stale());
+        if (last)
+          conf.finish_view(); // the relay's world drawn all in (OW9e)
         if (last && !settle)
           view.writePNG(o.png.c_str()); // renders and writes the last frame
         else

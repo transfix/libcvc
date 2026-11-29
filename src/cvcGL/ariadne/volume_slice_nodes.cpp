@@ -307,11 +307,17 @@ std::shared_ptr<GraphicsNode> realize_volume_slice(SceneGraph &sg, const ari::Sc
 
 cvc::tf::model transfer_function_prop(const ari::SceneNode &n, std::vector<std::string> *warnings) {
   const ari::Value *t = n.props.find("transfer_function");
-  cvc::tf::model m = cvc::tf::model::preset("grayscale");
   if (!t)
-    return m;
+    return cvc::tf::model::preset("grayscale");
+  return transfer_function_value(*t, "scene node '" + n.id + "'", warnings);
+}
+
+cvc::tf::model transfer_function_value(const ari::Value &tv, const std::string &where,
+                                       std::vector<std::string> *warnings) {
+  const ari::Value *t = &tv;
+  cvc::tf::model m = cvc::tf::model::preset("grayscale");
   if (!t->is_map()) {
-    warn(warnings, "ari: scene node '" + n.id + "': transfer_function: must be a map -- ignored");
+    warn(warnings, "ari: " + where + ": transfer_function: must be a map -- ignored");
     return m;
   }
   if (t->has("preset"))
@@ -328,7 +334,7 @@ cvc::tf::model transfer_function_prop(const ari::SceneNode &n, std::vector<std::
   cvc::tf::model given;
   std::string err;
   if (!cvc::tf::from_string(json, given, &err)) {
-    warn(warnings, "ari: scene node '" + n.id + "': transfer_function: " + err);
+    warn(warnings, "ari: " + where + ": transfer_function: " + err);
     return m;
   }
   if (rest.has("color"))
