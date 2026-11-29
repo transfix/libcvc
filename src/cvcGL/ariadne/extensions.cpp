@@ -35,6 +35,7 @@
 #include <cvc/gl/ariadne/volume_render_nodes.h>
 #include <cvc/gl/ariadne/volume_slice_nodes.h>
 #include <cvc/gl/ariadne/world_nodes.h>
+#include <cvc/volume/material_classes_intrinsics.h> // install_material_classes_intrinsics
 #include <cvc/volume/segmentation_intrinsics.h> // install_segmentation_intrinsics
 #include <cvc/volume/volume_filter_intrinsics.h> // install_volume_filter_intrinsics
 #include <cvc/volume/volume_grid_contour_intrinsics.h>
@@ -60,6 +61,7 @@ void register_cvcgl_extensions(cvc::app &app) {
   register_volume_render_node_type(app); // "volume_render" (vtk / volren / volslice, switchable)
   register_sdf_data_generator(app);     // data: { generate: sdf } (a volume the app holds)
   cvc::install_volume_filter_intrinsics(app); // (volume.filter vol) in its documents' programs
+  cvc::install_material_classes_intrinsics(app); // (volume.materials vol): EM material classes
   register_contour_lab_node_type(app);  // "contour_lab"
   register_swarm_node_types(app);       // "nav_swarm", "swarm_layer"
   register_entity_node_types(app);      // "entity_layer"

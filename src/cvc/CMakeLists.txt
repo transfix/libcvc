@@ -192,6 +192,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/volume/segmentation_intrinsics.h
   ../../inc/cvc/volume/volume_filter.h
   ../../inc/cvc/volume/volume_filter_intrinsics.h
+  ../../inc/cvc/volume/material_classes.h
+  ../../inc/cvc/volume/material_classes_intrinsics.h
   ../../inc/cvc/model/model.h
   ../../inc/cvc/model/model_file_io.h
   ../../inc/cvc/volume/volume_ops.h
@@ -375,6 +377,8 @@ set(SOURCE_FILES
   volume/segmentation/segmentation_intrinsics.cpp
   volume/volume_filter.cpp
   volume/volume_filter_intrinsics.cpp
+  volume/material_classes.cpp
+  volume/material_classes_intrinsics.cpp
   image/image.cpp
   image/image_decode.cpp
   image/magick_io.cpp

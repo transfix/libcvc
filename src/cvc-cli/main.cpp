@@ -69,6 +69,7 @@
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/utility/algorithm.h>
 #include <cvc/utility/utility.h>
+#include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/seed_generators.h>
 #include <cvc/volume/seed_generators_params.h>
@@ -1469,6 +1470,83 @@ static int cmd_img2vol(cvc::app &app, int argc, char **argv) {
   result.write(vm["output"].as<std::string>());
   std::cout << "Imported " << inputs.size() << " images -> " << vm["output"].as<std::string>()
             << "\n";
+  return 0;
+}
+
+// EM material classification (cvc/volume/material_classes.h): a labels volume, the classes'
+// Gaussians and roles printed as a table, and with --json all of it as one JSON object.
+static int cmd_materials(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc materials - classify a volume's materials by EM, each with a role from its values");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input volume")(
+      "output,o", po::value<std::string>(),
+      "output volume for the labels (UChar: each voxel's class)")(
+      "json", po::value<std::string>(), "write the classes, roles and histogram to this JSON file");
+  cvc::add_param_options<cvc::material_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::material_params> pr =
+      cvc::params_from_options<cvc::material_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc materials: " + pr.message());
+
+  auto vol = std::make_shared<cvc::volume>(app);
+  vol->read(vm["input"].as<std::string>());
+  const cvc::material_classes m = cvc::classify_materials(*vol, pr.value);
+  std::cout << m.classes.size() << " materials (init " << m.init << ", " << m.iterations
+            << " EM steps" << (m.converged ? "" : ", not converged") << ")"
+            << (m.roles.empty() ? "" : ", roles " + m.roles) << "\n";
+  std::cout << std::setw(6) << "class" << std::setw(12) << "mean" << std::setw(10) << "sigma"
+            << std::setw(9) << "weight" << std::setw(24) << "likeliest" << std::setw(12) << "voxels"
+            << "  role\n";
+  for (std::size_t k = 0; k < m.classes.size(); ++k) {
+    const cvc::material_class &c = m.classes[k];
+    std::ostringstream range;
+    range << c.lo << " .. " << c.hi;
+    std::cout << std::setw(6) << k << std::setw(12) << c.mean << std::setw(10) << c.sigma
+              << std::setw(9) << std::setprecision(3) << c.weight << std::setprecision(6)
+              << std::setw(24) << range.str() << std::setw(12) << c.voxels << "  " << c.role
+              << "\n";
+  }
+  if (vm.count("output")) {
+    cvc::volume(*m.labels).write(vm["output"].as<std::string>());
+    std::cout << "labels -> " << vm["output"].as<std::string>() << "\n";
+  }
+  if (vm.count("json")) {
+    std::ofstream out(vm["json"].as<std::string>());
+    if (!out)
+      throw std::runtime_error("cvc materials: cannot write " + vm["json"].as<std::string>());
+    out << std::setprecision(17) << "{\"roles\": \"" << m.roles << "\", \"init\": \"" << m.init
+        << "\", \"iterations\": " << m.iterations
+        << ", \"converged\": " << (m.converged ? "true" : "false") << ", \"seeds\": " << m.seeds
+        << ", \"min\": " << m.min << ", \"max\": " << m.max << ",\n \"classes\": [";
+    for (std::size_t k = 0; k < m.classes.size(); ++k) {
+      const cvc::material_class &c = m.classes[k];
+      out << (k ? ",\n  " : "\n  ") << "{\"mean\": " << c.mean << ", \"sigma\": " << c.sigma
+          << ", \"weight\": " << c.weight << ", \"lo\": " << c.lo << ", \"hi\": " << c.hi
+          << ", \"member_lo\": " << c.member_lo << ", \"member_hi\": " << c.member_hi
+          << ", \"voxels\": " << c.voxels << ", \"role\": \"" << c.role << "\"}";
+    }
+    out << "],\n \"role_ranges\": [";
+    for (std::size_t k = 0; k < m.role_ranges.size(); ++k)
+      out << (k ? ", " : "") << "{\"role\": \"" << m.role_ranges[k].role
+          << "\", \"lo\": " << m.role_ranges[k].lo << ", \"hi\": " << m.role_ranges[k].hi << "}";
+    out << "],\n \"initial_means\": [";
+    for (std::size_t k = 0; k < m.initial_means.size(); ++k)
+      out << (k ? ", " : "") << m.initial_means[k];
+    out << "],\n \"histogram\": [";
+    for (std::size_t b = 0; b < m.histogram.size(); ++b)
+      out << (b ? ", " : "") << m.histogram[b];
+    out << "]}\n";
+  }
   return 0;
 }
 
@@ -3677,6 +3755,7 @@ static const command_entry commands[] = {
   {"ssim",           "Analysis",        "compute SSIM between two volumes",              cmd_ssim},
   {"compare",        "Analysis",        "exact voxel comparison (nonzero exit on mismatch)", cmd_compare},
   {"segment",        "Analysis",        "seeded segmentation (GenSeg): labels and class volumes", cmd_segment},
+  {"materials",      "Analysis",        "EM material classification: labels, Gaussians and roles", cmd_materials},
   {"capsid-seeds",   "Analysis",        "seeds for a virus map: maxima kept for its T-number (VolUtils)", cmd_capsid_seeds},
   {"rotate-seeds",   "Analysis",        "N-fold rotational copies of seeds about an axis (VolUtils)", cmd_rotate_seeds},
 

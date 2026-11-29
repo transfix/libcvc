@@ -15,6 +15,7 @@ and script execution into a single tool with subcommands.
   - [Volume Arithmetic](#volume-arithmetic)
   - [Volume Transforms](#volume-transforms)
   - [Comparing Volumes (SSIM)](#comparing-volumes-ssim)
+  - [Material Classes (EM)](#material-classes-em)
   - [Image I/O](#image-io)
 - [Working with Geometry](#working-with-geometry)
   - [Signed Distance Fields (SDF)](#signed-distance-fields-sdf)
@@ -98,6 +99,7 @@ details on any command.
 | | `downsample` | Reduce volume resolution |
 | **Vol Transform** | `rotate` | Rotate volume around Z-axis |
 | **Analysis** | `ssim` | Compute SSIM between two volumes |
+| | `materials` | EM material classification: labels, Gaussians and roles |
 | **Projection** | `project` | Forward ray projection |
 | | `backproject` | Filtered back-projection (FBP) |
 | **Image I/O** | `vol2img` | Export volume slices as images |
@@ -185,6 +187,20 @@ cvc ssim -i original.rawiv -j reconstructed.rawiv
 
 # Save the SSIM error map
 cvc ssim -i original.rawiv -j reconstructed.rawiv -o ssim_map.rawiv
+```
+
+### Material Classes (EM)
+
+```bash
+# A CT in HU: its materials by EM, each named by its mean (air, lung, fat, soft_tissue, contrast,
+# bone), the labels volume, and everything as JSON (classes, role ranges, histogram)
+cvc materials ct.rawiv labels.rawiv --json materials.json
+
+# Values on another scale: say how to get HU, for the roles ((HU + 1024) / 16 bytes here)
+cvc materials ct_bytes.rawiv --hu-slope 16 --hu-intercept -1016
+
+# MR or any other volume: a fixed number of classes, no roles
+cvc materials mr.rawiv labels.rawiv --classes 4 --roles none
 ```
 
 ### Image I/O

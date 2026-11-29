@@ -338,6 +338,7 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_contours:test_pycvc_contours.py
              pycvc_point_classes:test_pycvc_point_classes.py
              pycvc_segmentation:test_pycvc_segmentation.py
+             pycvc_material_classes:test_pycvc_material_classes.py
              pycvc_tiler:test_pycvc_tiler.py
              pycvc_volume_slice:test_pycvc_volume_slice.py
              pycvc_volume_grid:test_pycvc_volume_grid.py

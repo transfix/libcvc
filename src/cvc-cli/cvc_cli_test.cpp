@@ -1708,6 +1708,42 @@ TEST_F(CvcCliTest, Img2VolImportsSlices) {
   EXPECT_NE(std::string::npos, r.output.find("Imported 2 images"));
 }
 
+// materials: EM material classes of a volume, CT roles from its HU values (material_classes.h).
+TEST_F(CvcCliTest, MaterialsClassifiesACtVolumeWithRoles) {
+  cvc::app ctx;
+  const unsigned n = 10;
+  const double means[] = {-1000.0, -800.0, 40.0, 300.0};
+  cvc::volume v(ctx, cvc::dimension(4 * n, n, n), cvc::Float,
+                cvc::bounding_box(0, 0, 0, 4 * n - 1, n - 1, n - 1));
+  unsigned seed = 1;
+  for (unsigned z = 0; z < n; ++z)
+    for (unsigned y = 0; y < n; ++y)
+      for (unsigned x = 0; x < 4 * n; ++x) {
+        seed = seed * 1103515245u + 12345u; // a little noise, the same on every platform
+        v(x, y, z, means[x / n] + double(int(seed >> 16) % 41 - 20));
+      }
+  const std::string in = path("ct.rawiv"), labels = path("labels.rawiv"), json = path("m.json");
+  v.write(in);
+  auto r = cvc("materials " + sq(in) + " " + sq(labels) + " --json " + sq(json));
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("roles ct")) << r.output;
+  for (const char *role : {"air", "lung", "soft_tissue", "contrast"})
+    EXPECT_NE(std::string::npos, r.output.find(role)) << role << "\n" << r.output;
+  const cvc::volume l(ctx, labels);
+  EXPECT_EQ(l.voxelType(), cvc::UChar);
+  EXPECT_EQ(l.XDim(), 4u * n);
+  const std::string js = slurp(json);
+  EXPECT_NE(std::string::npos, js.find("\"role_ranges\"")) << js;
+  EXPECT_NE(std::string::npos, js.find("\"contrast\"")) << js;
+
+  r = cvc("materials " + sq(in) + " --classes 2 --roles none");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("2 materials")) << r.output;
+  r = cvc("materials " + sq(in) + " --bins 4");
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("bins")) << r.output;
+}
+
 TEST_F(CvcCliTest, RgbaMergeVolumes) {
   std::string out = path("rgba_out.rawiv");
   auto r = cvc("rgba-merge -i " + test_vol + " " + test_vol + " " + test_vol + " " + test_vol +
