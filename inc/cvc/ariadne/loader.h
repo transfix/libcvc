@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <cvc/ariadne/data.h> // DataSpec
 #include <cvc/ariadne/doc_args.h>
+#include <cvc/ariadne/grants.h>
 #include <cvc/ariadne/keys.h>
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/value.h>
@@ -237,6 +238,26 @@ struct MountRequest {
   std::string as;
   std::vector<std::pair<std::string, std::string>> args;
   std::string base_dir;
+  // ARIADNE_SHELL.md 4.5: what the entry is granted (its slot's grants:, picked by the entry's own
+  // grants, its deny: applied; null: the defaults), which the loader bounds by `held_by`, what the
+  // document that holds the slot holds (null: it is the outermost document, alone).
+  std::shared_ptr<const GrantSet> grants;
+  std::shared_ptr<const MountGrants> held_by;
+  // 4.6 the entry's argv, when it has one (has_argv), parsed by the document's args: block.
+  bool has_argv = false;
+  std::vector<std::string> argv;
+};
+// ARIADNE_SHELL.md 4.12 (SH13): where a mount's document came from when a link named it, for the
+// shell's badge: <entry>.source.* as the Runtime publishes it.
+struct MountSource {
+  std::string kind;      // "ari" or "aria"; "" for a document that did not come from a link
+  std::string url;       // the link, without its pin
+  bool pinned = false;   // the link carried #sha256=, and the bytes matched it
+  std::string sha256;    // the .ari's SHA-256, or the .aria manifest's: what the cache keeps it by
+  std::string signature; // aria_signed_name: unsigned, verified, retired, unbound... ("" no link)
+  std::string signer;    // the signing key, hex ("" unsigned)
+  std::string publisher; // the manifest's publisher ("" none)
+  bool from_cache = false; // a pinned link found in the cache: nothing was fetched
 };
 struct MountResult {
   bool ok = false;
@@ -251,6 +272,14 @@ struct MountResult {
   // The local files read, its own first, and each one's mtime when it was read (hot reload).
   std::vector<std::string> sources;
   std::map<std::string, std::int64_t> source_stamps;
+  // Its `tests:` block, as LoadResult::tests: `ari test --mounted` runs them in its scope.
+  std::vector<std::pair<std::string, std::string>> tests;
+  // ARIADNE_SHELL.md 4.12 (SH13) a document a link names. `pending`: it is being fetched (not ok,
+  // no error): the Runtime shows the entry as fetching and asks again at the next frame.
+  // `files_root`: the cache directory its fetched set runs from (its files, nothing outside).
+  bool pending = false;
+  std::string files_root;
+  MountSource source;
 };
 // Resolve and parse a mounts: entry's document, against `app`'s registries and resolver, through
 // the path a static load: takes (the URI resolver, the cycle, depth and total guards, the

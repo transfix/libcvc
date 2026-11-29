@@ -57,6 +57,7 @@
 #include <array>
 #include <cstdint>
 #include <cvc/gl/GeometryNode.h>
+#include <cvc/gl/VolumeLook.h>
 #include <cvc/volslice/settings.h>
 #include <cvc/volslice/slicer.h>
 #include <cvc/volslice/state_settings.h>
@@ -132,8 +133,9 @@ public:
   // and volsliceGrowth (sliceGrowth(): 0 for the even sweep). For a
   // volume whose look is more than a colour per density: lighting, cut-outs,
   // a march across each slab. Empty strings restore the default. A view
-  // prop (viewProp) shares the node's uniforms: its eye and view direction
-  // are the node's own renderer's.
+  // prop (viewProp) has its own volsliceEye, volsliceView, volsliceGrowth and
+  // volsliceAlphaExp, its camera's and its slices', so a shader lit by the eye
+  // is lit right in every view.
   void setSampleShader(const std::string &declarations, const std::string &body);
 
   // The volume texture's wrap on each axis: clamp (the default) or repeat,
@@ -161,12 +163,22 @@ public:
 
   // This node as a renderer with a camera of its own draws it (a view of the scene: Ariadne's
   // `viewport` widget): an actor of its own holding slices swept for `view`'s active camera, over
-  // this node's shaders, textures, uniforms and property. tick() uploads the textures it samples,
-  // so call tick() first each frame. The slices are swept again when that camera, the node's place,
-  // its settings or its volume change. It turns `view`'s order-independent translucency off, as
+  // this node's shaders, textures and property. tick() uploads the textures it samples, so call
+  // tick() first each frame. The slices are swept again when that camera, the node's place, its
+  // settings or its volume change. It turns `view`'s order-independent translucency off, as
   // addToRenderer does for the node's own renderer. The actor lives as long as this node, or until
   // releaseViewProp. Null before the node has a volume. Owner thread.
-  vtkActor *viewProp(vtkRenderer *view);
+  //
+  // The actor's uniforms that depend on the camera or on its slices are its
+  // own (volsliceEye, volsliceView, volsliceGrowth, volsliceAlphaExp), set on
+  // each of its draws. `look` restyles the volume in that view only
+  // (VolumeLook.h): the actor samples a transfer-function texture of its own,
+  // built from the node's transfer function with the look applied (the view's
+  // own transfer function over the volume's range, then one colour, then the
+  // opacity scaled) over the node's window, and rebuilt when the look, the
+  // settings or the volume change. It shares the volume texture, the large
+  // one. Null or empty: the node's own transfer function.
+  vtkActor *viewProp(vtkRenderer *view, const VolumeLook *look = nullptr);
   void releaseViewProp(vtkRenderer *view);
 
 private:
@@ -201,25 +213,34 @@ private:
   double m_sliceGrowth = 0.0;
   bool m_wrap[3] = {false, false, false};
   std::uint64_t m_wrapVersion = 0, m_uploadedWrap = std::uint64_t(-1);
-  // The slices for `localToClip` (and, distance slicing, the camera's eye and
-  // view direction in local space), with the growth they used.
+  // The slices for `localToClip`, with the camera's eye and view direction in local space and the
+  // growth they used.
   cvc::volslice::slice_geometry sliceFor(vtkRenderer *renderer,
                                          const cvc::volslice::mat4 &localToClip,
                                          const cvc::volslice::render_settings &s,
                                          const cvc::volslice::box3d &box, double eye[3],
                                          double view[3], double &growth) const;
 
-  // viewProp: one actor per view, with the slices last swept for it.
-  struct ViewSlices {
-    vtkWeakPointer<vtkRenderer> view;
-    vtkSmartPointer<vtkActor> actor;
-    vtkSmartPointer<vtkPolyData> poly;
-    vtkSmartPointer<vtkPolyDataMapper> mapper;
-    std::array<double, 16> applied{};
-    std::uint64_t settings = std::uint64_t(-1), volume = std::uint64_t(-1);
-  };
-  std::vector<ViewSlices> m_views;
+  // `renderer`'s camera eye and unit view direction in this node's local space; false (both left
+  // as they are) without a camera or with its eye on its focal point.
+  bool localEyeAndView(vtkRenderer *renderer, double eye[3], double view[3]) const;
+  // The opacity correction's exponent for slices `geo` of `box` (see volslice/types.h): 1 unless
+  // s.opacity_correction.
+  static float alphaExponent(const cvc::volslice::render_settings &s,
+                             const cvc::volslice::slice_geometry &geo,
+                             const cvc::volslice::box3d &box);
+  // 256 RGBA8 entries of `tf` over [lo, hi]: entry i <-> density byte i (the legacy coldentbl).
+  static std::array<unsigned char, 256 * 4> bakeLut(const cvc::volren::transfer_function &tf,
+                                                    double lo, double hi);
+
+  // viewProp: one actor per view, with the slices last swept for it, its own uniforms and, when
+  // restyled, its own transfer-function texture. Held by pointer: the actor's shader callback
+  // keeps its address.
+  struct ViewSlices;
+  std::vector<std::unique_ptr<ViewSlices>> m_views;
   cvc::volslice::mat4 localToClip(vtkRenderer *renderer) const;
+  static void onViewShader(vtkObject *caller, unsigned long event, void *clientData,
+                           void *callData);
 };
 
 } // namespace gl

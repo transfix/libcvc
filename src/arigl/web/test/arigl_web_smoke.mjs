@@ -471,14 +471,30 @@ else
 const NO_JSPI = 'delete WebAssembly.Suspending;';
 // ari.html's pictures in pixels: every 50 ms, whether xterm.js's image layer has the picture. Once
 // it first has, a sample without it is a draw the picture was missing from.
-const PIXELS = 'window.__pixels = {shown: 0, missing: 0, px: 0}; setInterval(() => {' +
+// It also keeps the picture's bounds (w x h, the opaque pixels' box).
+const PIXELS = 'window.__pixels = {shown: 0, missing: 0, px: 0, w: 0, h: 0}; setInterval(() => {' +
   ' const c = document.querySelector(".xterm-image-layer"); if (!c || !c.width) return;' +
   ' const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data; let n = 0;' +
-  ' for (let i = 3; i < d.length; i += 4) if (d[i]) ++n;' +
-  ' const p = window.__pixels; if (n) { ++p.shown; p.px = n; } else if (p.shown) ++p.missing;' +
+  ' let x0 = c.width, y0 = c.height, x1 = -1, y1 = -1;' +
+  ' for (let i = 3, k = 0; i < d.length; i += 4, ++k) if (d[i]) {' +
+  '   ++n; const x = k % c.width, y = (k - x) / c.width;' +
+  '   if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }' +
+  ' const p = window.__pixels;' +
+  ' if (n) { ++p.shown; p.px = n; p.w = x1 - x0 + 1; p.h = y1 - y0 + 1; }' +
+  ' else if (p.shown) ++p.missing;' +
   '}, 50);';
 // Two seconds of the picture with no sample missing it.
 const steady = p => !!p && p.shown >= 40 && p.missing === 0;
+// checker.png is square, and so is its picture, to within whole cells: its rows follow the cell
+// the page measures (--cell-size). Without it ari took 8 x 16, and on a 7 x 17 cell a picture was a
+// fifth too tall.
+const square = p => !!p && p.h > 0 && Math.abs(p.w / p.h - 1) < 0.08;
+// xterm.js's image addon decodes an iTerm2 picture with createImageBitmap, and xterm.js parses
+// nothing more of that write until it resolves. SLOW_DECODE makes each decode take 150 ms, longer
+// than a frame, so a render due in the meantime would always land in that wait.
+const SLOW_DECODE = 'const decode = window.createImageBitmap.bind(window);' +
+  ' window.createImageBitmap = (...a) =>' +
+  ' new Promise(r => setTimeout(r, 150)).then(() => decode(...a));';
 const asAgent = (ua, touch) =>
   `Object.defineProperty(Navigator.prototype, 'userAgent', {get: () => ${JSON.stringify(ua)}});` +
   `Object.defineProperty(Navigator.prototype, 'maxTouchPoints', {get: () => ${touch}});`;
@@ -629,6 +645,17 @@ console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(
       ...v.out.slice(-12).map(l => 'out: ' + l),
     ],
   });
+  // The tight_cocone component (V1): the app makes a dataset of the embedded bunny, decimated; the
+  // component runs cocone.tight on its points a slice at a time on the single-threaded page and
+  // puts the surface back in the dataset, where the scene draws it; the document prints one line
+  // once it is in (or the error, which fails the case).
+  cases.push({
+    name: 'the tight_cocone component makes a surface through a point set the app holds (Tight Cocone)',
+    url: `${ORIGIN}/apps/app/?src=tight_cocone.ari`,
+    inject: LOGGED,
+    check: v => v.state === 'running' && v.warnings.length === 0 &&
+                v.out.some(l => /tight_cocone: [1-9]\d* triangles over [1-9]\d* points \(done: /.test(l)),
+  });
   // The contour tiler (arigl only, as the orthoslicer): a contour_lab node reads a Reconstruct
   // series the page config preloads and tiles it as a sliced task on the page's scheduler; the
   // document prints one line once its three surfaces are up.
@@ -702,9 +729,22 @@ if (fs.existsSync(path.join(WEB, 'ari.html'))) {
     // the next frame's repaint (pixels.ari ticks, so every frame repaints) covered the pictures
     // before xterm.js drew them: the picture was missing from most draws, or all of them.
     {
-      name: 'ari: a config asking for iTerm2 pictures gets them in pixels, every draw',
+      name: 'ari: a config asking for iTerm2 pictures gets them in pixels, every draw, in shape',
       url: `${ORIGIN}/apps/pix/ari.html`,
       inject: PIXELS,
+      check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels) &&
+                  square(v.pixels),
+      report: v => [`image layer: ${JSON.stringify(v.pixels)}`],
+    },
+    // While xterm.js waits for a picture's decode, a render that was already due (the last
+    // write's) draws the repaint, which dropped the old picture's cells, without the new picture.
+    // That happened now and then on a CI runner (2 of 304 samples). The page writes the next frame
+    // only once xterm.js has drawn the last, so nothing is due during the wait, however long the
+    // decode takes.
+    {
+      name: 'ari: iTerm2 pictures show every draw when each takes longer than a frame to decode',
+      url: `${ORIGIN}/apps/pix/ari.html`,
+      inject: PIXELS + SLOW_DECODE,
       check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels),
       report: v => [`image layer: ${JSON.stringify(v.pixels)}`],
     },
@@ -712,7 +752,8 @@ if (fs.existsSync(path.join(WEB, 'ari.html'))) {
       name: 'ari: a config asking for Sixel pictures gets them, cut to the measured cell size',
       url: `${ORIGIN}/apps/pixsixel/ari.html`,
       inject: PIXELS,
-      check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels),
+      check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels) &&
+                  square(v.pixels),
       report: v => [`image layer: ${JSON.stringify(v.pixels)}`],
     });
 }

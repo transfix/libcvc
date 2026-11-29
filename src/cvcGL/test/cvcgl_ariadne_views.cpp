@@ -676,10 +676,19 @@ int main() {
             if (v != volOrig)
               volTwin = v;
       }
+#ifdef CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY
+      // cvcpkg's VTK keeps a mapper's transfer-function tables per property: one mapper, one
+      // upload of the volume, draws the node and its stand-ins.
+      check(volOrig && volTwin && !has_prop(moved, volOrig) &&
+                volTwin->GetMapper() == volOrig->GetMapper() &&
+                volTwin->GetProperty() != volOrig->GetProperty(),
+            "volume opacity: a stand-in over the node's own mapper, with a property of its own");
+#else
       check(volOrig && volTwin && !has_prop(moved, volOrig) &&
                 volTwin->GetMapper() != volOrig->GetMapper() &&
                 volTwin->GetProperty() != volOrig->GetProperty(),
             "volume opacity: a stand-in with a mapper and property of its own");
+#endif
       if (volOrig && volTwin) {
         vtkPiecewiseFunction *f = volOrig->GetProperty()->GetScalarOpacity();
         vtkPiecewiseFunction *g = volTwin->GetProperty()->GetScalarOpacity();

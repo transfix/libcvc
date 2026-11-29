@@ -29,6 +29,15 @@
 # "credential_store" and "e2ee_store" (a name in the user's config directory, or a path, relative
 # to the catalog). Such an entry opens under its slug (an id: [A-Za-z0-9_], not starting with a
 # digit), with shell.apps.<slug>.{net_policy, credential_store, e2ee_store} written first.
+#
+# Apps > Settings... sets options for the whole shell (ARIADNE_SHELL.md 4.14). The main window,
+# behind every window, shows the 3D scene by default (the host's own stage: arigl's grid and axes),
+# or a picture, a video, a colour, or a gradient at an angle, from shell.settings.main_window.
+# Whether an application may take the main window over is the user's answer there too (override:
+# never, ask, always): an application asks with (app-request-view "main") when it holds
+# request.main_view, and the one in front is shell.front. Each running application adds its own
+# pages (its contributes: settings:), the one in front its main-window pages beside the main
+# window's.
 
 meta:
   name: Shell
@@ -43,6 +52,14 @@ data:
   catalog: { uri: { arg: catalog }, as: json }
 
 import: cvc://components/processes.ari
+
+# What the main window shows while no application has taken it over, read each frame from
+# shell.settings.main_window (these are its defaults), and which application has (front:).
+main_window:
+  bind: shell.settings.main_window
+  show: scene
+  override: ask
+front: shell.front
 
 functions: |
   ; V as text: "" for nothing, a string as it is, anything else printed ((str) quotes a string).
@@ -186,6 +203,8 @@ menubar:
         on: (begin (state-set "tree.launcher.open" 1) (state-set "tree.launcher.raise" "1"))
       - menu_item: Processes...
         on: (begin (state-set "tree.processes.open" 1) (state-set "tree.processes.raise" "1"))
+      - menu_item: Settings...
+        on: (begin (state-set "tree.settings.open" 1) (state-set "tree.settings.raise" "1"))
       - separator
       # One item per catalog entry, by its title: picking it opens it (or finds it running).
       - menu_item: '(state-get "shell.catalog.{i}.title")'
@@ -218,6 +237,89 @@ windows:
           - text: ""
             bind: shell.catalog.{i}.state
   - include: processes
+  # The shell's settings (ARIADNE_SHELL.md 4.14): the main window, whether applications may take
+  # it over, and the pages the running applications add.
+  - window: Settings
+    id: settings
+    closable: true
+    size: [480, 560]
+    children:
+      - text: Main window
+      - radio: Shows
+        bind: shell.settings.main_window.show
+        options: [A 3D scene, A picture, A video, A colour, A gradient]
+        values: [scene, image, video, color, gradient]
+        def: scene
+      # What this host draws of it (ariadne.main_window.shows): a terminal draws no 3D scene and no
+      # video, and shows the colour for them.
+      - text: "This host cannot show that here: it shows the colour instead."
+        visible_when: '(and (= (state-get "ariadne.main_window.shows") "color") (not (= (state-get "shell.settings.main_window.show") "color")))'
+      - text: "This host draws no colour behind its windows."
+        visible_when: '(= (state-get "ariadne.main_window.shows") "none")'
+      - type: group
+        visible_when: '(= (state-get "shell.settings.main_window.show") "image")'
+        children:
+          - input_text: Picture (a file or a link)
+            bind: shell.settings.main_window.image.src
+          - combo: Fit
+            bind: shell.settings.main_window.image.fit
+            options: [Fill, Fit, Stretch, Tile, Centre]
+            values: [cover, contain, fill, tile, center]
+            def: cover
+      - type: group
+        visible_when: '(= (state-get "shell.settings.main_window.show") "video")'
+        children:
+          - input_text: Video (a file or a link)
+            bind: shell.settings.main_window.video.src
+          - combo: Fit
+            bind: shell.settings.main_window.video.fit
+            options: [Fill, Fit, Stretch, Tile, Centre]
+            values: [cover, contain, fill, tile, center]
+            def: cover
+          - checkbox: Loop
+            bind: shell.settings.main_window.video.loop
+            def: true
+          - checkbox: Muted
+            bind: shell.settings.main_window.video.muted
+            def: true
+      - type: group
+        visible_when: '(not (= (state-get "shell.settings.main_window.show") "scene"))'
+        children:
+          - color: Colour
+            bind: shell.settings.main_window.color
+            def: "0.09,0.1,0.12"
+            tooltip: "The colour itself, or what shows around and behind a picture or a video"
+      - type: group
+        visible_when: '(= (state-get "shell.settings.main_window.show") "gradient")'
+        children:
+          - color: From
+            bind: shell.settings.main_window.gradient.colors.0
+            def: "0.169,0.227,0.333"
+          - color: To
+            bind: shell.settings.main_window.gradient.colors.1
+            def: "0.043,0.059,0.094"
+          - slider_float: Angle
+            bind: shell.settings.main_window.gradient.angle
+            lo: 0
+            hi: 360
+            def: 180
+            tooltip: "Degrees: 0 runs from the bottom up, 90 from left to right, 180 from the top down"
+      # The front application's own main-window options, while it holds the main window.
+      - app_settings: main_window
+      - separator
+      - text: Applications
+      - radio: May take over the main window
+        bind: shell.settings.main_window.override
+        options: [Never, Ask me, Always]
+        values: [never, ask, always]
+        def: ask
+      # ARIADNE_SHELL.md 4.4 the mounts: slot's in_background: below reads it.
+      - checkbox: Pause applications whose scene is not shown
+        bind: shell.settings.hold_background
+        tooltip: "An application's world stops while its scene is drawn nowhere, unless it asks to keep running"
+      - separator
+      # Each running application's own pages.
+      - app_settings: applications
 
 root:
   # One isolated mount per child of shell.apps (ARIADNE_SHELL.md 4.2): any file or link may be
@@ -225,5 +327,12 @@ root:
   # shell-open writes carries the catalog flag, and catalog: lists the catalog's URIs for an entry
   # written any other way.
   - mounts: shell.apps
+    # What its applications may hold (ARIADNE_SHELL.md 4.5): the two every mount has had, and
+    # request.main_view, so one that asks for it may ask to take over the main window; the
+    # Settings window's "May take over the main window" answers each request (4.14).
+    grants: [extend.tray, extend.settings, request.main_view]
     allow: { bind: shell.allow }
     catalog: { bind: shell.catalog_uris }
+    # Hold background applications' worlds (ARIADNE_SHELL.md 4.4): 1 holds every application's
+    # world while its scene is drawn nowhere, unless its entry's background says run.
+    in_background: { bind: shell.settings.hold_background }

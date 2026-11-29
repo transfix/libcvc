@@ -1558,6 +1558,7 @@ struct ConferenceSession {
       in = gla::intent_from_axes(walk_f, walk_r, facing_yaw_,
                                  holon_->controller().param("walk_speed", kWalkSpeed));
       in.jump = controls_.held("jump");
+      in.move.z = controls_.held("dive") ? -1.0 : 0.0; // a swimmer's dive (walker@2)
     } else if (driving != 0) {
       controls_.drive_axes(in); // the vehicle's: steer, throttle, brake
     }
@@ -1650,7 +1651,7 @@ struct ConferenceSession {
       std::fprintf(stderr, "arigl: room: clock re-aligned to the relay (%llu)\n",
                    static_cast<unsigned long long>(logged_realigns_));
     }
-    room_view_->update(*holon_, f.wall_dt);
+    room_view_->update(*holon_, f.wall_dt, &world_replica_); // and the relay's world (OW9e)
     if (entities_)
       room_view_->update_entities(*entities_);
     log_lod();
@@ -1834,6 +1835,13 @@ struct ConferenceSession {
   // media stamp, frame().t) and fires the conference's per-frame steps as the ordered observers
   // install_observers() registered. Called from the input pump (run mode) and directly per frame
   // (snapshot mode); a plain local document has no driver and no-ops.
+  // A snapshot's last frame: the relay's world the room view draws (OW9e) all in, its dataset's
+  // job and install run to their end, rather than the pieces that went in during its frames.
+  void finish_view() {
+    if (room_view_)
+      room_view_->finish_world();
+  }
+
   void pump() {
     if (!tp_ || !driver_)
       return;
@@ -2568,6 +2576,7 @@ struct ConferenceSession {
   }
   void gamepad(cvc::gl::SdlGamepad *) {}
   void pump() {}
+  void finish_view() {}
   void stop() {}
 #endif
 };
@@ -2855,6 +2864,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         if (last)
           settle = !rt.app_runtime().should_close() &&
                    (o.net.enabled || rt.app_runtime().runtime().media_stale());
+        if (last)
+          conf.finish_view(); // the relay's world drawn all in (OW9e)
         if (last && !settle)
           view.writePNG(o.png.c_str()); // renders and writes the last frame
         else
@@ -2908,14 +2919,17 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       if (!sdl.attached())
         sdl.attach(view.renderWindow()); // once VTK has made its window
       // What ImGui takes -- the keys typed into a field, a click on a window -- is not the
-      // document's. A release always is, so nothing the document saw go down stays held.
+      // document's: it goes marked `ui`, for a mounted application whose window has the focus or
+      // the pointer, if it holds delegate.keys or delegate.pointer (ARIADNE_SHELL.md 4.6). A
+      // release always is the document's, so nothing the document saw go down stays held.
       for (const cvc::gl::InputEvent &e : sdl.poll()) {
         using K = cvc::gl::InputEvent::Kind;
-        if ((e.kind == K::KeyDown && ui.wantsKeyboard()) ||
+        ari::InputEvent ev = to_ari(e);
+        ev.ui =
+            (e.kind == K::KeyDown && ui.wantsKeyboard()) ||
             ((e.kind == K::MouseMove || e.kind == K::MouseButtonDown || e.kind == K::MouseWheel) &&
-             ui.wantsMouse()))
-          continue;
-        rt.post_input(to_ari(e));
+             ui.wantsMouse());
+        rt.post_input(ev);
       }
       // The gamepad: its new presses for the Controls window's gamepad Change, and itself for the
       // room's controls, unless that Change is waiting for one.
