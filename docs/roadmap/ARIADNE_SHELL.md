@@ -413,6 +413,43 @@ node's own look. How each kind does it:
   draws every view's property. `color` and `transfer_function` then come with no more cost than
   `opacity`.
 
+**As built in SH5** (ARIADNE.md §5.18, *Volumes in views*). Measured first, on VTK 9.5.0 with
+cvcpkg's patches through cvc.7: keeping the tables per property is not enough by itself. The GPU
+raycast mapper keeps one record per input (`vtkVolumeInputHelper`: the 3D texture, the tables and
+the `vtkVolume` it was made for) and makes a new one whenever another `vtkVolume` draws it, so one
+mapper drawn by two volumes uploads the volume at every draw: two renderers of one window, a 256^3
+volume, 24 uploads in 12 frames and 25.5 ms a frame, against 3.7 ms for two mappers (Intel Arc,
+Windows). It also keeps the shader program built for the first volume when the second needs other
+code (shading, a gradient opacity), and draws that one wrong. `vtkVolume::SetProperty` stamps the
+property modified, so swapping properties on one volume rebuilds tables and shader at every swap
+(no upload). libcvc's moved, unrestyled stand-in, a second `vtkVolume` over the node's mapper, was
+the upload-every-draw case.
+
+- **The VTK patch** (cvcpkg `vtk-gpu-volume-transfer-functions-per-property.patch`, vtk
+  9.5.0+cvc.8 and the vtk-python recipes; opt-in, written for upstream with its own VTK test):
+  `vtkGPUVolumeRayCastMapper::TransferFunctionsPerProperty`, forwarded by `vtkSmartVolumeMapper`.
+  On, the record stays whatever volume draws it (one upload), keeps each property's tables, uniform
+  names and build time and swaps them in (`vtkVolumeInputHelper::SelectTransferFunctions`), and a
+  volume other than the shader's rebuilds the shader source (the window's cache returns the
+  compiled program). The same scene: 1 upload, 4.0 ms a frame, each renderer's pixels identical to
+  its volume drawn by a mapper of its own.
+- **libcvc.** `VolumeLook` (cvcGL) is a view's look on a volume: its transfer function (a
+  `cvc::tf::model`), one colour and an opacity scale, applied in that order to a node's tables.
+  `scene_views` parses an entry's `transfer_function` (in place, or `{ bind: <key> }` read every
+  frame) and hands each kind its look: `VolRenNode::viewProp(view, look)` (the look joins what
+  decides whether the view raycasts again), `VolSliceNode::viewProp(view, look)` (a view actor of
+  its own with its own `volsliceEye`, `volsliceView`, `volsliceGrowth` and `volsliceAlphaExp` on
+  every draw, and a transfer-function texture of its own while restyled; the node now computes the
+  eye and view direction for the even sweep too), and the `type: volume` stand-in (a property of
+  its own over the node's mapper, with `TransferFunctionsPerProperty` on where the VTK has it,
+  CMake `CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY`; a mapper of its own otherwise).
+- **Tests.** `cvcgl_ariadne_volume_restyle` (each kind in each restyled view against a plain view,
+  third by third; the main view's pixels equal to the same document's without overrides; one
+  upload for three restyled views where the VTK has the patch; a bound transfer function followed;
+  a volslice sample shader lit by a view's own eye, drawing what the main view draws from that
+  camera) and the `volume_restyle` golden (each kind in the main view and in three views: hot, one
+  colour, half the opacity).
+
 ### 4.5 Asks and grants
 
 A mounted document asks for what lies beyond its scope in its `requires:` (§5.7), with the tokens

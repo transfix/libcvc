@@ -5240,7 +5240,8 @@ the run has made one, not on what else the view held before.
 
 **Overrides.** `override:` restyles nodes in one view only. Each entry names a node id, a tag, or
 `"*"` (everything), and sets any of `drawstyle` (`surface`, `wireframe`, `points`), `opacity`,
-`color`, `line_width` and `point_size` (`material: { color, opacity }` spells the same fields).
+`color`, `line_width` and `point_size` (`material: { color, opacity }` spells the same fields), and
+on a volume `transfer_function` (*Volumes in views*, below).
 What an entry does not set stays as the node has it, its own `material: { opacity }` included
 (§5.4), so a node see-through in the main view is see-through in every view unless an entry sets
 its `opacity`. An entry covers the named node's subtree, and the entries apply in order, each adding
@@ -5281,13 +5282,54 @@ over the node's own mapper. The geometry, the shader replacements and the textur
 copied. The twin follows the node's transform, visibility and material every frame, so a node that
 moves, changes colour or swaps LOD rung keeps its override.
 
-**Volumes in views.** A `type: volume` node (VTK's GPU raycaster) draws in every view as it is, and
-takes `opacity` (every point of its opacity function scaled) and `transform`. A restyled one is a
-second `vtkVolume` with its own property and its own mapper, which uploads the volume a second
-time: a GPU volume mapper keeps one set of transfer-function tables, for the property it last drew.
-A `volslice` node's slices face the camera they were swept for. A view from a camera of its own
-draws slices of its own, swept for its camera, over the node's shaders, textures and transfer
-function (`VolSliceNode::viewProp`); a `camera: main` view draws the node's own.
+**Volumes in views.** An override entry that covers a volume node, of any of the three kinds,
+restyles it in that view only:
+
+| Field | On a volume |
+|---|---|
+| `transfer_function` | the view's own transfer function: `preset:` and the `cvc::tf::model` keys, as a volume node's `transfer_function:` takes them (§5.4), its `auto` domain over the node's data range; or `{ bind: <key> }`, the model string at that state key (resolved as the view's other binds are), read every frame, so a `tf_editor` bound to the key drives one view's look. Nothing at the key, or a malformed model: the node's own |
+| `color` | every colour point replaced by this colour, the opacity kept: the volume in one hue |
+| `opacity` | every opacity point scaled |
+| `transform` | moves a `type: volume` or `volslice` node, as it moves a mesh; a `volren` node stays where it is |
+
+They apply in that order: the view's transfer function (the node's own when the entries set none),
+then `color`, then `opacity`. `drawstyle`, `line_width` and `point_size` mean nothing to a volume:
+the view logs one warning per entry that sets one over a volume, and ignores it. The main view and
+every other view keep the node's own look, and the node's transfer function is never touched.
+
+```yaml
+- type: viewport
+  view: hot
+  camera: main
+  override:
+    "*": { transfer_function: { preset: hot } }      # every volume through the hot preset
+- type: viewport
+  view: edited
+  override:
+    ct: { transfer_function: { bind: views.ct_tf } } # a tf_editor bound to views.ct_tf drives it
+    bones: { color: [1.0, 0.9, 0.6], opacity: 0.5 }  # one hue, half as dense
+```
+
+How each kind does it:
+
+- A `type: volume` node (VTK's GPU raycaster) is drawn in a restyled or moved view by a stand-in, a
+  `vtkVolume` with its own property (the node's, restyled) and the node's shader. With cvcpkg's VTK
+  9.5.0+cvc.8 or later (`vtkGPUVolumeRayCastMapper::TransferFunctionsPerProperty`, which cvcGL turns
+  on for a node's mapper once a view draws a stand-in of it) the node's own mapper draws every
+  stand-in: it uploads the volume once and keeps each property's transfer-function tables. With an
+  older VTK a GPU volume mapper keeps one record, for the volume it drew last, and uploads its
+  volume again whenever another `vtkVolume` draws it, so a restyled stand-in has a mapper of its
+  own, which holds a second copy of the volume on the GPU (and a moved, unrestyled stand-in over the
+  node's mapper uploads the volume at every draw).
+- A `volslice` node's slices face the camera they were swept for. A view from a camera of its own
+  draws slices of its own, swept for its camera, over the node's shaders and volume texture
+  (`VolSliceNode::viewProp`), with uniforms of its own: the eye and view direction a sample shader
+  reads (`volsliceEye`, `volsliceView`), the slab growth and the opacity correction's exponent, so a
+  sample shader lit by the eye is lit right in every view. A restyled view, `camera: main` too,
+  draws slices of its own with a 256-entry transfer-function texture of its own, built from the
+  node's transfer function with the view's look applied and rebuilt when either changes; the volume
+  texture, the large one, stays the node's. A `camera: main` view that restyles nothing draws the
+  node's own slices.
 A `volren` node draws in every view, `camera: main` ones too. Its picture is raycast for one camera
 at one size, so each view raycasts the volume for its own camera at its own size times
 `volren.resolution_scale` (`VolRenNode::viewProp`), and draws it on a quad of its own, depth-tested
@@ -5299,8 +5341,13 @@ costs a raycast of its own at its raster: a 360 x 270 view at the default scale 
 180 x 135 rays each time, beside the main view's. The jobs share the node's raycaster and take turns
 on its worker thread, so views add latency rather than threads; on CUDA they share the device and
 the volume uploaded to it once, and a volume's shadow maps are built once for all of them. A view
-draws the scene without the volume until its first raycast lands. A `volren` node takes no
-`override:` yet.
+draws the scene without the volume until its first raycast lands. A restyled view's raycast takes
+the node's settings with its look applied to each volume's transfer function (the view's own
+transfer function lowered over that volume's range, its isocontours becoming the volume's
+isosurfaces as the node's `tf_binding` lowers them; then the colour, the isosurfaces' too; then the
+opacity, the isosurfaces' too), and raycasts again when the look changes. The volume is the node's;
+nothing is copied. Shadow maps depend on the opacity, so a node with shadows rebuilds them for each
+look it raycasts with.
 `examples/ariadne/documents/viewer_looks.ari` draws one scene four ways: wireframe, X-ray, a plan of
 one layer, and a clay model. `viewer_grid.ari` is four independent cameras on one scene.
 
@@ -5522,8 +5569,10 @@ placeholder. A new document removes the last one's views. (`cvcgl_ariadne_view_s
 `cvcgl_ariadne_views`.)
 
 Limits:
-- A `volren` node takes no restyling: no `override:` entry applies to it. A `volslice` node takes
-  `transform` but no restyling; a `type: volume` node takes `opacity` and `transform`.
+- A volume takes `transfer_function`, `color`, `opacity` and (but for `volren`) `transform`, and
+  no `drawstyle`, `line_width` or `point_size`. A `volren` node does not move in a view. A restyled
+  `type: volume` node costs a second copy of its volume on the GPU with a VTK older than cvcpkg's
+  9.5.0+cvc.8 (*Volumes in views*).
 - A view's shadows come from the main view's maps, unless it bakes its own. A node a view leaves
   out still casts its shadow there, and with `shadows: { focus: camera }` the maps follow the main
   camera, not the view's.

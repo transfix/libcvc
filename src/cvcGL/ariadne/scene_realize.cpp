@@ -143,10 +143,20 @@ void warn(std::vector<std::string> *w, const std::string &m) {
 // §13.4: resolve a node's source: URI to a local path a reader (read_geometry / cvc::volume) can
 // open — file:// in place, any other scheme spilled to an owned temp file. On failure, warn with
 // the node id and return an unset ResolvedFile (ok=false); the caller returns early. The returned
-// object must stay alive for the whole read (it owns any temp file).
+// object must stay alive for the whole read (it owns any temp file). A relative path is the
+// declaring document's (n.base_dir), as a custom node type resolves its own, or else the working
+// directory's.
 cvc::ariadne::ResolvedFile resolve_source(cvc::app &app, const cvc::ariadne::SceneNode &n,
                                           std::vector<std::string> *warnings) {
-  cvc::ariadne::ResolvedFile rf = cvc::ariadne::resolve_to_file(app, n.source_file);
+  cvc::ariadne::ResolvedFile rf = cvc::ariadne::resolve_to_file(app, n.source_file, n.base_dir);
+  if (rf.ok && !n.base_dir.empty()) {
+    std::error_code ec;
+    if (!std::filesystem::exists(rf.path, ec)) {
+      cvc::ariadne::ResolvedFile cwd = cvc::ariadne::resolve_to_file(app, n.source_file);
+      if (cwd.ok && std::filesystem::exists(cwd.path, ec))
+        rf = std::move(cwd);
+    }
+  }
   if (!rf.ok)
     warn(warnings, "ari: scene node '" + n.id + "': " + rf.error);
   return rf;

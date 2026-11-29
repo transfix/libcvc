@@ -52,7 +52,8 @@ namespace cvc {
 class app;
 namespace ariadne {
 struct SceneNode;
-}
+struct Value;
+} // namespace ariadne
 namespace gl {
 namespace ariadne {
 
@@ -66,6 +67,11 @@ void register_volume_slice_node_type(cvc::app &app);
 // volume_grid's.)
 cvc::tf::model transfer_function_prop(const cvc::ariadne::SceneNode &n,
                                       std::vector<std::string> *warnings);
+
+// The same from a `transfer_function:` value given anywhere (a viewport `override:` entry's, say):
+// `where` names it in the warnings.
+cvc::tf::model transfer_function_value(const cvc::ariadne::Value &t, const std::string &where,
+                                       std::vector<std::string> *warnings);
 
 } // namespace ariadne
 } // namespace gl
