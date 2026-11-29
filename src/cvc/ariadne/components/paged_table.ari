@@ -83,11 +83,14 @@
 #   (table-cache-has C K)     whether page K is held, and fresh
 #   (table-cache-get C K)     page K's value, or nil when it isn't held or is older than TTL. It
 #                             counts as shown.
-#   (table-cache-put C K VALUE)  hold VALUE as page K: in K's own slot, else an empty or expired
-#                             one, else the one shown longest ago. VALUE goes through json-encode,
-#                             so #f comes back nil.
-#   (table-cache-clear C)     drop every page
-# A cache's keys: C.size, C.ttl, C.use (a count that only grows), C.<n>.{key, value, at, use}.
+#   (table-cache-put C K VALUE)  hold VALUE as page K: in K's own slot, else the one fetched longest
+#                             ago when it is empty or expired, else the one shown longest ago. VALUE
+#                             goes through json-encode, so #f comes back nil.
+#   (table-cache-drop C K)    forget page K (a write made it stale)
+#   (table-cache-clear C)     forget every page
+# A cache's keys: C.size, C.ttl, C.use (a count that only grows), C.meta (its bookkeeping, one
+# JSON value: "slots", each slot's (dict "n" "key" "at" "use") by its number, and "where", each
+# page's slot by its key) and C.pages.<n> (each page's JSON). (table-cache-slots C) lists the slots.
 
 functions: |
   ;; ── State ──
@@ -189,22 +192,43 @@ functions: |
     off)
 
   ;; ── The page cache ──
+  ;;
+  ;; Its bookkeeping is C.meta, one JSON value read and written whole: "slots", a dict from each
+  ;; slot's number to (dict "n" N "key" K "at" SECS "use" U), and "where", a dict from each page
+  ;; held to its slot. A get is a lookup in "where"; a put chooses a slot with two native sorts and
+  ;; rebuilds "where", about 25 steps a slot. On 16 slots a get costs about 350 steps and a put
+  ;; about 650, of an on: action's 5000 (an on_tick has no cap). A slot's page is C.pages.<n>, as
+  ;; JSON text.
 
-  ;; Slot N's field F: "search.cache.3.key".
-  (defun table-cache-at (cache n f) (str-concat cache "." (str n) "." f))
+  (defun table-cache-meta (cache)
+    (set j (state-get (str-concat cache ".meta")))
+    (if (is-null j) (dict "slots" (dict) "where" (dict))
+        (if (= j "") (dict "slots" (dict) "where" (dict)) (json-parse j))))
+
+  ;; Write META back as it is.
+  (defun table-cache-store (cache meta)
+    (state-set (str-concat cache ".meta") (json-encode meta)))
+
+  ;; Write META back, its "where" rebuilt from its slots.
+  (defun table-cache-save (cache meta)
+    (set where (dict))
+    (for s (collections.dict-values (get-attr meta "slots"))
+      (if (!= (get-attr s "key") "") (set-attr where (get-attr s "key") (get-attr s "n"))))
+    (set-attr meta "where" where)
+    (table-cache-store cache meta))
 
   (defun table-cache-init (cache size ttl)
     (state-set (str-concat cache ".size") size)
     (state-set (str-concat cache ".ttl") ttl)
-    (state-set (str-concat cache ".use") 0)
     (table-cache-clear cache))
 
   (defun table-cache-clear (cache)
+    (set slots (dict))
     (for n (collections.range 0 (table-int (str-concat cache ".size") 0))
-      (state-set (table-cache-at cache n "key") "")
-      (state-set (table-cache-at cache n "value") "")
-      (state-set (table-cache-at cache n "at") 0)
-      (state-set (table-cache-at cache n "use") 0)))
+      (set-attr slots (str n) (dict "n" n "key" "" "at" 0 "use" 0)))
+    (state-set (str-concat cache ".use") 0)
+    (table-cache-store cache (dict "slots" slots "where" (dict)))
+    (state-delete (str-concat cache ".pages")))
 
   (defun table-cache-key (parts)
     (set out "")
@@ -215,63 +239,73 @@ functions: |
       (set lead #f))
     out)
 
-  ;; Whether slot N holds a page fetched less than C.ttl seconds before NOW.
-  (defun table-cache-live (cache n now)
-    (set k (state-get (table-cache-at cache n "key")))
-    (if (is-null k) #f
-        (if (= k "") #f
-            (< (- now (table-num (table-cache-at cache n "at") 0))
-               (table-num (str-concat cache ".ttl") 0)))))
+  ;; Whether slot S holds a page fetched less than C.ttl seconds ago.
+  (defun table-cache-fresh (cache s)
+    (if (= (get-attr s "key") "") #f
+        (< (- (time-now) (get-attr s "at")) (table-num (str-concat cache ".ttl") 0))))
 
-  ;; The slot holding fresh page K, or -1.
-  (defun table-cache-find (cache k)
-    (set now (time-now))
-    (set found -1)
-    (for n (collections.range 0 (table-int (str-concat cache ".size") 0))
-      (if (= found -1)
-          (if (= (state-get (table-cache-at cache n "key")) k)
-              (if (table-cache-live cache n now) (set found n)))))
-    found)
+  ;; The slot of META holding page K, fresh or not, or -1.
+  (defun table-cache-holder (meta k)
+    (try (get-attr (get-attr meta "where") k) (catch (KeyError e) -1)))
 
-  ;; The slot page K goes in: the one holding K already, else the first empty or expired one,
-  ;; else the one shown longest ago. -1 for a cache of no slots.
-  (defun table-cache-pick (cache k)
-    (set now (time-now))
-    (set held -1)
-    (set free -1)
-    (set lru -1)
-    (set least 0)
-    (for n (collections.range 0 (table-int (str-concat cache ".size") 0))
-      (if (= held -1) (if (= (state-get (table-cache-at cache n "key")) k) (set held n)))
-      (if (= free -1) (if (not (table-cache-live cache n now)) (set free n)))
-      (set use (table-num (table-cache-at cache n "use") 0))
-      (if (if (= lru -1) #t (< use least))
-          (begin (set lru n) (set least use))))
-    (if (!= held -1) held (if (!= free -1) free lru)))
+  ;; The slot of META holding fresh page K, or -1.
+  (defun table-cache-find (cache meta k)
+    (set n (table-cache-holder meta k))
+    (if (= n -1) -1
+        (if (table-cache-fresh cache (get-attr (get-attr meta "slots") (str n))) n -1)))
 
-  (defun table-cache-touch (cache n)
+  ;; The slot of META page K goes in: the one holding K already, else the one fetched longest ago
+  ;; when it is empty or expired, else the one shown longest ago. -1 for a cache of no slots.
+  (defun table-cache-pick (cache meta k)
+    (set held (table-cache-holder meta k))
+    (set slots (collections.dict-values (get-attr meta "slots")))
+    (if (!= held -1) held
+        (if (= (length slots) 0) -1
+            (begin
+              (set oldest (nth (collections.sort-by slots "at") 0))
+              (if (table-cache-fresh cache oldest)
+                  (get-attr (nth (collections.sort-by slots "use") 0) "n")
+                  (get-attr oldest "n"))))))
+
+  ;; The next count of the shown pages.
+  (defun table-cache-tick (cache)
     (set u (+ (table-int (str-concat cache ".use") 0) 1))
     (state-set (str-concat cache ".use") u)
-    (state-set (table-cache-at cache n "use") u))
+    u)
 
-  (defun table-cache-has (cache k) (!= (table-cache-find cache k) -1))
+  ;; The slots, a list of (dict "n" "key" "at" "use"), in no order.
+  (defun table-cache-slots (cache) (collections.dict-values (get-attr (table-cache-meta cache) "slots")))
+
+  (defun table-cache-has (cache k)
+    (!= (table-cache-find cache (table-cache-meta cache) k) -1))
 
   (defun table-cache-get (cache k)
-    (set n (table-cache-find cache k))
+    (set meta (table-cache-meta cache))
+    (set n (table-cache-find cache meta k))
     (if (= n -1) nil
         (begin
-          (table-cache-touch cache n)
-          (json-parse (state-get (table-cache-at cache n "value"))))))
+          (set-attr (get-attr (get-attr meta "slots") (str n)) "use" (table-cache-tick cache))
+          (table-cache-store cache meta)
+          (json-parse (state-get (str-concat cache ".pages." (str n)))))))
 
   (defun table-cache-put (cache k value)
-    (set n (table-cache-pick cache k))
+    (set meta (table-cache-meta cache))
+    (set n (table-cache-pick cache meta k))
     (if (!= n -1)
         (begin
-          (state-set (table-cache-at cache n "key") k)
-          (state-set (table-cache-at cache n "value") (json-encode value))
-          (state-set (table-cache-at cache n "at") (time-now))
-          (table-cache-touch cache n)))
+          (state-set (str-concat cache ".pages." (str n)) (json-encode value))
+          (set-attr (get-attr meta "slots") (str n)
+                    (dict "n" n "key" k "at" (time-now) "use" (table-cache-tick cache)))
+          (table-cache-save cache meta)))
     value)
+
+  (defun table-cache-drop (cache k)
+    (set meta (table-cache-meta cache))
+    (set n (table-cache-holder meta k))
+    (if (!= n -1)
+        (begin
+          (set-attr (get-attr (get-attr meta "slots") (str n)) "key" "")
+          (table-cache-save cache meta))))
 
 units:
   paged_table:

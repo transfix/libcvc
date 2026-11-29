@@ -1340,7 +1340,8 @@ row, and a drag resizes one of them.
   `cvc://components/paged_table.ari`) does the rest for any document. Its functions sort rows
   the document holds by the table's sort and page them into `T.rows.<i>` (`table-set-rows`,
   `table-show`; `table-resort` is a header's `on:`), and keep a server's pages in an LRU page
-  cache with a time to live (`table-cache-get`, `table-cache-put`). Its `paged_table` unit is
+  cache with a time to live (`table-cache-get`, `table-cache-put`, `table-cache-drop`). Its
+  `paged_table` unit is
   the document's own `type: table` (its `table` slot) over a Prev / Next pager. A header click or
   a page turn of 10 rows costs about 400 to 600 steps of an `on:` action's 5000, whatever the
   total: the sort, the JSON and the state writes are native, and each row shown adds about 10.
