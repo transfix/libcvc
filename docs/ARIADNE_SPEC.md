@@ -773,6 +773,20 @@ it has no effect. **Guide:** §7.4.
 Tooling data, such as the component library's index (`INDEX.ari`). It is not a widget tree, and
 a reader ignores it. **Guide:** §6.5.
 
+#### `collections:`
+
+**Schema:** `$defs/document/properties/collections`. **When:** never, by the loader.
+
+Tooling data in the component library's top index: a list of maps, one per collection (a
+subdirectory with an `INDEX.ari` of its own). A reader ignores it. **Guide:** §6.5.
+
+#### `moved:`
+
+**Schema:** `$defs/document/properties/moved`. **When:** never, by the loader.
+
+Tooling data in the component library's top index: a list of maps, one per forwarder left at the
+old path of a component that moved into a collection. A reader ignores it. **Guide:** §6.5.
+
 #### `python:`
 
 **Schema:** `$defs/document/properties/python`. **When:** load step 12, by a scripting host.
