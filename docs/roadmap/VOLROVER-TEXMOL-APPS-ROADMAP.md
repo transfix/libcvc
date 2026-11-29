@@ -366,8 +366,8 @@ continues from that plan's P11.
         dry-run pack reports each package's size and contents.
   - **V11a result (2026-11-28):** [PEDETECTION-FEASIBILITY.md](PEDETECTION-FEASIBILITY.md).
     - It builds with MSVC and runs in 4–6 minutes per scan.
-    - As written, it fails on five FUMPE scans. The EM step finds 11–12 clusters, the fixed indices
-      then pick soft tissue as "vessels", and three runs crash on legacy bugs.
+    - As written, it fails on five FUMPE scans. The EM step finds 11–12 clusters, the fixed
+      indices then pick soft tissue as "vessels", and three runs crash on legacy bugs.
     - With the ranges set by hand, as the 2006 runs did, every run finishes. The lungs are good,
       the artery tree mostly fails, and detection hits 1 of 8 clot regions with 12 false
       positives.

@@ -33,9 +33,10 @@ for diagnosis. The numbers below come from five scans and say nothing about clin
 ## What ran
 
 - **Code:** transfix/volrover at 9c9ddec, `src/PEDetection` and `inc/PEDetection`: the 20 files its
-  CMakeLists.txt compiles, with `CompileOptions.h` as it is (VESSELSEG and PE_DETECTION on). Every
-  change is listed in the tool's [README](../../tools/pedetection-goldens/README.md#every-change-to-the-legacy-code):
-  pre-standard header shims, a VolMagick header shim, Windows `unistd.h`, two patches for GNU
+  CMakeLists.txt compiles, with `CompileOptions.h` as it is (VESSELSEG and PE_DETECTION on). The
+  tool's
+  [README](../../tools/pedetection-goldens/README.md#every-change-to-the-legacy-code)
+  lists every change: pre-standard header shims, a VolMagick header shim, Windows `unistd.h`, two patches for GNU
   extensions MSVC rejects (zero-length arrays, a variable-length array), `/wd4716` for two uncalled
   stubs, and one opt-in hook. None of them changes what the code computes unless the hook is used.
 - **Build:** Windows 11, MSVC 19.44, RelWithDebInfo, C++14, `/fp:precise`, a 256 MB stack.
@@ -137,9 +138,9 @@ smoke test as it stands.
    scan's frame and `StuffedLungs` is mirrored.
 8. **Implicit orientation.** It assumes the head is at z = 0 and anterior is at y = 0
    (preprocessing, above), and the lung seed search assumes the lungs fill z = D/4..D/2.
-9. **Global state and side effects:** 207 `exit()` calls in the compiled files; parameters in globals;
-   stages picked by `#define`; intermediate files written beside the input and reused on the next
-   run, even when the input or the ranges changed.
+9. **Global state and side effects:** 207 `exit()` calls in the compiled files; parameters in
+   globals; stages picked by `#define`; intermediate files written beside the input and reused on
+   the next run, even when the input or the ranges changed.
 10. **2006 evaluation built into detection.** `PE_Detection` reads a patient number from the
     file name to look up the 2006 radiologist spheres, and prints `Sensitivity = nan` for any other
     scan.
