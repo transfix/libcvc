@@ -3923,8 +3923,8 @@ entry warns. An entry is one of:
   one leaves `(has? ...)` false, without a warning. A token the document did not ask for is not
   given, except the two every mount has had, `extend.tray` and `extend.settings`, granted by
   default. Alone, the outermost document holds every `delegate.*` and `extend.*` token and
-  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token; it may
-  still grant `access.*`, which reaches its own `shares:`.
+  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token; it
+  passes on every token it grants, those included, since it is the one that answers them.
 
 Whether or not `requires:` is there, the load also reads every program (`init:`, the
 `on_*:` handlers and each widget's `on:` / `on_click:` / … programs). Any function a

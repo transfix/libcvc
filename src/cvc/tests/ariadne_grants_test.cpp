@@ -303,17 +303,25 @@ TEST(AriadneGrants, AGrantNeverWidensDownTheTree) {
   EXPECT_EQ(inner.net_origins, (std::vector<std::string>{"https://api.example.org"}));
   EXPECT_EQ(inner.refused, (std::vector<std::string>{"net.origin https://evil.example"}));
 
-  // Alone, the outermost document passes on what it holds alone, and access.*, which reaches its
-  // own shares: (ARIADNE_SHELL.md 4.8): it holds no access.* token itself, yet shares its settings.
-  // request.* it neither holds nor owns.
+  // Alone, the outermost document passes on every token it grants, the request.* and access.*
+  // ones it does not hold itself included: it is the one that answers them (ARIADNE_SHELL.md 4.14).
   GrantBuilder top;
   top.add("delegate.keys");
   top.add("access.settings");
-  top.add("request.open");
+  top.add("request.main_view");
   const GrantSet from_top = bound_grants(top.take(), nullptr);
   EXPECT_TRUE(from_top.has("delegate.keys"));
   EXPECT_TRUE(from_top.has("access.settings"));
-  EXPECT_FALSE(from_top.has("request.open"));
+  EXPECT_TRUE(from_top.has("request.main_view"));
+  // ... and a mount it gives request.main_view passes it on, one it does not give does not.
+  const MountGrants holder = hold_grants(from_top, asks({{"request.main_view"}}));
+  ASSERT_TRUE(holder.holds("request.main_view"));
+  GrantBuilder down;
+  down.add("request.main_view");
+  down.add("access.settings");
+  const GrantSet passed = bound_grants(down.take(), &holder);
+  EXPECT_TRUE(passed.has("request.main_view"));
+  EXPECT_FALSE(passed.has("access.settings")) << "it did not ask for it, so it does not hold it";
 }
 
 TEST(AriadneGrants, PolicyOriginsAndSignalNames) {

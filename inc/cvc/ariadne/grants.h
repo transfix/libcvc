@@ -34,9 +34,9 @@
 // - With no grants:, a mount is granted the defaults, [extend.tray, extend.settings]; `deny:`
 //   takes tokens away, and `grants: []` gives nothing. A mounts: slot's grants: is the most any
 //   of its applications may get, and an entry's own `grants` picks from it. A mount grants its own
-//   mounts only what it holds itself, so a grant never widens down the tree. access.* is the one
-//   exception: what it reaches is the granting document's own shares:, so any document may grant
-//   it, the outermost one too.
+//   mounts only what it holds itself, so a grant never widens down the tree. The outermost
+//   document passes on every token it grants, request.* and access.* included: it is the one that
+//   answers them.
 // - A mounts: slot may put tokens to the user instead: `grants: { grant: [...], ask: [...] }`.
 //   An asked token the document asks for is held once the user allows it (the Runtime adds it to
 //   what it grants); until then it is `asking`, and a required one holds the application back
@@ -185,10 +185,11 @@ struct MountGrants {
   bool reaches_setting(const std::string &name) const;
 };
 
-// `granted` bounded by `parent`, what the loading document holds (null: it is the outermost
-// document, running alone): a token it does not hold is not passed on (asked or granted),
-// delegate.signals covers no signal it does not take, and net.origin no origin it does not reach.
-// access.* passes whatever the parent holds: it reaches the granting document's own shares:.
+// `granted` bounded by `parent`, what the loading document holds: a token it does not hold is not
+// passed on, delegate.signals covers no signal it does not take, and net.origin no origin it does
+// not reach. Null `parent` (the outermost document, running alone) passes on all of `granted`,
+// request.* and access.* included: it is the document that answers them. What it asks the user
+// for (GrantSet::ask) is bounded the same way.
 GrantSet bound_grants(GrantSet granted, const MountGrants *parent);
 
 // A mount's grants from what it is granted (already bounded) and what it asks for (its

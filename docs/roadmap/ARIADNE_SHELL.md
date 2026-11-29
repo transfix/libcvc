@@ -695,9 +695,10 @@ ARIADNE.md §5.7, §5.30, §6.3, §6.8).
   document's `main_window:` reads `override` from (its `bind:` and `.override`, 4.14; no `bind:`,
   nothing to guard).
 - **`grants:`** take `{access.settings: [theme]}` and `{access.settings.read: [...]}`, each its own
-  list of names. `access.*` passes on whoever grants it, the outermost document too, since it
-  reaches the granting document's own `shares:` (SH7 passed on only what the granter held, so
-  the outermost document granted no `access.*` token); a document alone still holds none.
+  list of names. The outermost document passes on every token it grants, `access.*` and
+  `request.*` included, since it is the one that answers them (SH7 passed on only what it held
+  alone, so no document could hold `access.settings`; SH18 makes the same change); a mount passes
+  on only what it holds, and a document alone still holds no `access.*` token.
 - **Asking.** On a `mounts:` slot, `grants: { grant: [...], ask: [...] }` (`grant:` absent: the
   defaults) adds `GrantSet::ask`. An asked token the document asks for is `asking`
   (`MountGrants::asking`) until the user answers, and a required one is `waiting`: the entry is

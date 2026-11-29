@@ -228,27 +228,21 @@ bool MountGrants::reaches_setting(const std::string &name) const {
          (holds("access.settings.read") && (every_read_setting || contains(read_settings, name)));
 }
 
-namespace {
-// A token a document may grant whatever it holds itself: access.* reaches the granting document's
-// own shares: (ARIADNE_SHELL.md 4.8), which no grant above it could widen.
-bool granter_owns(const std::string &token) { return starts_with(token, "access."); }
-} // namespace
-
 GrantSet bound_grants(GrantSet granted, const MountGrants *parent) {
-  const auto passes = [parent](const std::string &t) {
-    return granter_owns(t) || (parent ? parent->holds(t) : held_alone(t));
-  };
+  // The outermost document passes on every token it grants: it holds no request.* or access.*
+  // token itself, yet it is the one that answers them (its main view, what it opens, the settings
+  // it shares), so its applications get them only from it (ARIADNE_SHELL.md 4.5, 4.14).
+  if (!parent)
+    return granted; // alone, it takes every signal and reaches every origin the launcher allows
   std::set<std::string> kept, asked;
   for (const std::string &t : granted.tokens)
-    if (passes(t))
+    if (parent->holds(t))
       kept.insert(t);
-  for (const std::string &t : granted.ask)
-    if (passes(t))
+  for (const std::string &t : granted.ask) // what it asks the user for, likewise
+    if (parent->holds(t))
       asked.insert(t);
   granted.tokens = std::move(kept);
   granted.ask = std::move(asked);
-  if (!parent)
-    return granted; // alone, it takes every signal and reaches every origin the launcher allows
   if (!parent->every_signal) {
     granted.signals =
         granted.every_signal ? parent->signals : intersect(granted.signals, parent->signals);

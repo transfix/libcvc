@@ -568,7 +568,7 @@ TEST(AriadneContributesGrants, AskedTokensWaitForTheUser) {
   EXPECT_FALSE(deny_tokens(slot, {"delegate.keys"}).asks("delegate.keys"));
 }
 
-TEST(AriadneContributesGrants, AccessSettingsCoversNamesAndAnyDocumentGrantsIt) {
+TEST(AriadneContributesGrants, AccessSettingsCoversNamesTheOutermostDocumentGrants) {
   GrantBuilder b;
   EXPECT_EQ(b.add("access.settings", nullptr), "");
   const std::vector<std::string> names{"theme"};
@@ -583,15 +583,19 @@ TEST(AriadneContributesGrants, AccessSettingsCoversNamesAndAnyDocumentGrantsIt) 
   const GrantSet n = narrow.take();
   EXPECT_TRUE(n.covers_setting("theme"));
   EXPECT_FALSE(n.covers_setting("bell"));
-  // Granted by a document that holds no access.* token itself: what it reaches is that document's
-  // own shares:.
-  MountGrants parent;
-  parent.held = {"extend.tray"};
-  const GrantSet down = bound_grants(n, &parent);
-  EXPECT_TRUE(down.has("access.settings"));
-  const MountGrants held = hold_grants(down, {{"access.settings", true, {}}});
-  EXPECT_TRUE(held.reaches_setting("theme"));
+  // The outermost document holds no access.* token, yet grants it: it shares the settings. A mount
+  // grants it on only when it holds it, and the read list is the write list when it reads through
+  // access.settings.
+  const GrantSet top = bound_grants(n, nullptr);
+  EXPECT_TRUE(top.has("access.settings"));
+  const MountGrants held =
+      hold_grants(top, {{"access.settings", true, {}}, {"access.settings.read", true, {}}});
+  EXPECT_TRUE(held.writes_setting("theme"));
   EXPECT_FALSE(held.reaches_setting("bell"));
+  MountGrants plain;
+  plain.held = {"extend.tray"};
+  EXPECT_FALSE(bound_grants(n, &plain).has("access.settings")) << "a grant never widens down";
+  EXPECT_TRUE(bound_grants(n, &held).has("access.settings"));
 }
 
 TEST(AriadneContributesGrants, AWithdrawnTokenTakesWhatItRanForWithIt) {
