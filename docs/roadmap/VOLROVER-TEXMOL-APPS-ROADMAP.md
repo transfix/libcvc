@@ -1,8 +1,9 @@
 # VolumeRover and TexMol as Ariadne Applications — Roadmap (sketch)
 
 **Status:** 2026-11-28. Joe accepted every §9 recommendation, then moved PEDetection from "left
-behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b have started, in parallel sessions. V0 is
-built (§2.4).
+behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b have PRs open, from parallel sessions; none
+has merged yet. V0 is built (§2.4). V11a has started, and Joe added per-case FUMPE data packages to
+it (§2.4).
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -60,7 +61,8 @@ as ariadne applications and component collections".
   segmentations, SecStruct's density-based secondary structure, and SweetMesh's hex meshes. SDF2D
   (V10) waits until someone wants it.
 - Sangmin Park's pulmonary-embolism detection (PEDetection) is V11. It starts with a feasibility
-  step, because it has never run in volrover's build.
+  step, because it has never run in volrover's build. Its test data, five FUMPE CT angiograms with
+  expert clot masks, become cvcpkg data packages that a document fetches by `cvcpkg://`.
 - ET Reconstruction is reserved by its authors ("All right are reserved") and links GPL FFTW, so it
   stays behind unless they relicense it.
 - Left behind: ContourFilter, SweetLBIE, the multi-tile server, the ray tracer and SegServ (§2.3).
@@ -344,20 +346,51 @@ continues from that plan's P11.
   - **V11a, the feasibility step (S–M):**
     - build the legacy library and a driver in a goldens tool, as `tools/texmol-goldens` and the
       volrover goldens do, with only the fixes it needs to compile;
-    - run it on public CT pulmonary angiograms that have expert PE masks (FUMPE or CAD-PE; check
-      their licences before any is committed or fetched by CI);
+    - run it on public CT pulmonary angiograms that have expert PE masks: five FUMPE cases (PAT001,
+      PAT002, PAT005, PAT021 and PAT024). Joe approved the download on 2026-11-28 ("Yes,
+      download"). FUMPE's figshare articles are CC BY 4.0 and state no other restriction;
     - report whether its classification, lungs, artery tree and detections are sensible, and how its
       detections compare with the masks.
 
     It ends in a report and Joe's go or stop. Nothing is ported before then.
+  - **The FUMPE data packages (in V11a's scope).** Joe, 2026-11-28: "maybe we should make those
+    scans an asset package? then we can make a PEDetection demo using that data, the wasm app can
+    download it directly from cvcpkg so it doesn't need to be packaged with the demo". Asked whether
+    to add them to V11a and the roadmap: "Yes, do both".
+    - **One noarch data package per patient:** `cvc/fumpe-pat001`, `-pat002`, `-pat005`, `-pat021`
+      and `-pat024`. A `data:` block downloads a whole archive before `path:` filters it, so
+      per-case packages keep a demo to one download (31–47 MB as figshare serves the cases).
+    - **Each holds three things:**
+      - the CT, as a volume libcvc's `volume` decoder reads;
+      - that patient's clot mask, on the same grid;
+      - a PROVENANCE.md with the citation, the DOIs, CC BY 4.0, what was changed, and "research use,
+        not for clinical use".
+    - **The recipes go in libcvc's `cvcpkg/recipes/`,** beside `ari` and `arigl-web`, shaped like
+      GRL-SNAM's `grl-snam-weights` (`kind: data`, `platform: any`). Unlike that recipe, each
+      fetches its case from figshare's stable file URL, pinned by sha256; figshare publishes MD5s.
+    - **Converting at pack time:**
+      - each case is a RAR archive, opened with libarchive (BSD), not unrar;
+      - the masks are MATLAB `.mat` files, and the scans are expected to be DICOM (no archive has
+        been opened yet);
+      - libcvc reads neither format today, so both readers become a `cvc` CLI import step that the
+        recipe runs; V11a's goldens tool needs the same readers.
+    - **How a document uses one:** it names `cvcpkg://cvc/fumpe-pat001` in its `data:` block, and
+      the app, the wasm one included, fetches it from the registry (`inc/cvc/ariadne/data.h`). No
+      demo bundles the data. A browser doesn't cache the download.
+    - **They are useful on a stop too.** arirov gets a real CT angiogram with radiologists' clot
+      masks to view, filter (V0) and segment.
+    - **Order and publishing:**
+      - the go/stop report doesn't wait for the packages, and the recipes can be a PR of their own;
+      - publishing them to cvcpkg.org's public `cvc` org needs Joe's OK at that step, after a
+        dry-run pack reports each package's size and contents.
   - **V11b–V11d, if it goes:**
     - V11b: the EM material classification as a `cvc::volume` job, useful beyond CT, with each
       cluster's role found from the data rather than by a fixed index;
     - V11c: the lung, heart and artery segmentation and the detection, as resumable steppers whose
       results are label volumes and a candidate list on the state tree, with an A/B against V11a's
       outputs;
-    - V11d: `volume/pe_detection.ari` with a demo, and arirov's window for it. That window is new
-      function, since VolumeRover2 never had one.
+    - V11d: `volume/pe_detection.ari` with a demo that loads a FUMPE package by `cvcpkg://`, and
+      arirov's window for it. That window is new function, since VolumeRover2 never had one.
   - It is research code. Its component and docs say it is not for clinical use.
 
 ---
@@ -659,7 +692,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | V8 SecStruct | M | §2.4 | T5's component, §9 item 3 |
 | V9 Hex meshes | S–M | §2.4 | §9 item 3 |
 | V10 SDF2D | S | §2.4, when wanted | — |
-| V11a PEDetection feasibility | S–M | §2.4: the legacy build, runs on public CT angiograms, a report | — |
+| V11a PEDetection feasibility | M | §2.4: the legacy build, runs on five FUMPE cases, a report; the DICOM and `.mat` readers and the per-case FUMPE data packages | — |
 | V11b–V11d PEDetection | L | §2.4 | V11a and Joe's go |
 | T5b | S | T5's CLI, pycvc, intrinsics, `mesh_lab` request and components | CC1 |
 | M0b | L | M0 part 2 with the molecular scene nodes | — |
