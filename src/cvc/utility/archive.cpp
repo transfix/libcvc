@@ -877,6 +877,19 @@ std::string decompress(std::string_view bytes, std::uint64_t max_bytes) {
   return out;
 }
 
+std::string inflate(std::string_view raw, std::uint64_t size) {
+  if (size > (std::uint64_t(1) << 31))
+    fail("an inflated size past 2 GiB");
+  inflate_source s(raw, false, size); // the cap fails a block that would make more than `size`
+  std::string out(static_cast<std::size_t>(size), '\0');
+  if (read_full(s, out.data(), out.size()) != out.size())
+    fail("deflate data shorter than its size (" + std::to_string(size) + " bytes)");
+  char more = 0;
+  if (s.read(&more, 1) != 0) // the stream must end here (a longer one fails the cap first)
+    fail("deflate data longer than its size (" + std::to_string(size) + " bytes)");
+  return out;
+}
+
 std::string safe_path(std::string_view path) {
   std::string s(path);
   std::replace(s.begin(), s.end(), '\\', '/');

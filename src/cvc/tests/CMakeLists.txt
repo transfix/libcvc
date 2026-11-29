@@ -58,6 +58,9 @@ add_executable(net_oidc_test net_oidc_test.cpp)
 add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
 # Application settings: the main window, taking it over, applications' pages (ARIADNE_SHELL.md 4.14).
 add_executable(ariadne_main_window_test ariadne_main_window_test.cpp)
+# Documents from links into the shell: .aria archives, pins, signatures, the cache (4.12, SH13).
+add_executable(ariadne_aria_test ariadne_aria_test.cpp)
+add_executable(ariadne_doc_link_test ariadne_doc_link_test.cpp)
 # The connection engine (cvc/net/net_engine.h): it listens, so native only.
 if(NOT EMSCRIPTEN)
   add_executable(net_engine_test net_engine_test.cpp)
@@ -505,6 +508,8 @@ set(TEST_TARGETS
   net_oidc_test
   ariadne_net_principal_test
   ariadne_main_window_test
+  ariadne_aria_test
+  ariadne_doc_link_test
   uri_http_cache_test
   state_test
   state_lifetime_stress_test
@@ -1220,6 +1225,22 @@ target_link_libraries(ariadne_main_window_test
     GTest::gtest
     GTest::gtest_main
 )
+
+target_link_libraries(ariadne_aria_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_aria_test PRIVATE cxx_std_20)
+
+target_link_libraries(ariadne_doc_link_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_doc_link_test PRIVATE cxx_std_20)
 
 target_link_libraries(uri_http_cache_test
   PRIVATE
@@ -3453,6 +3474,8 @@ cvc_discover_tests(ariadne_e2ee_test)
 cvc_discover_tests(net_oidc_test)
 cvc_discover_tests(ariadne_net_principal_test)
 cvc_discover_tests(ariadne_main_window_test)
+cvc_discover_tests(ariadne_aria_test)
+cvc_discover_tests(ariadne_doc_link_test)
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the
   # limit): seconds in a Release build, longer in Debug or under a sanitizer.
