@@ -1,0 +1,293 @@
+# paged_table.ari — a REUSABLE Ariadne component: a `type: table`'s rows sorted, paged and
+# cached, and a pager under the table (docs/ARIADNE.md, Tables in §5.3, and §6.5). Generic: it
+# names no app. A type: table keeps its sort in its bind: ("" none, "name" ascending by name,
+# "-name" descending; a header click writes it). These functions turn that sort into rows, either
+# rows the document holds (sorted and paged here) or rows a server sorts and pages (whose pages
+# are cached here).
+#
+# One unit, `paged_table`, and the functions it calls. They come with the import, so a document
+# may use them without the unit (docs/ARIADNE.md §6.6).
+#   paged_table   a group: the document's own type: table (slot `table`), then "< Prev" and
+#                 "Next >" while the rows run past a page
+#     args: table  the state prefix the table's keys live under (table)
+#           on     an expression run after Prev or Next moves the page (nil): a server table's
+#                  request. A table of rows the document holds shows the new page by itself.
+#           prev, next  the buttons' labels (< Prev, Next >)
+#     slots: table  the type: table, and anything to show with it (a status line)
+#
+# A table's keys, under its prefix T. (table-init T PAGE) seeds them:
+#   T.sort        the sort. Bind the type: table to it (bind: T.sort).
+#   T.offset      the first row of the page shown, T.page_size rows a page
+#   T.count       the rows on the page (the type: table's rows:); T.total, all of them
+#   T.rows.<i>    the page's rows, for the cells (bind: T.rows.{i}.name), when the document gives
+#                 its rows to the table (table-set-rows). T.all holds them all (JSON).
+#
+# Rows the document holds, such as a package's builds fetched at once:
+#     import: cvc://components/paged_table.ari
+#     init: (table-init "builds" 10)
+#     ...when they arrive: (table-set-rows "builds" rows)        ; a list of dicts
+#     windows:
+#       - window: Builds
+#         children:
+#           - include: paged_table
+#             args: { table: builds }
+#             slots:
+#               table:
+#                 type: table
+#                 id: builds_table
+#                 bind: builds.sort
+#                 on: (table-resort "builds")      # after a header click: the first page, resorted
+#                 rows: (state-get "builds.count")
+#                 columns:
+#                   - { label: version, width: 144, sort: version }
+#                   - { label: size, width: 96, sort: size }
+#                 cells:
+#                   - text: ""
+#                     bind: builds.rows.{i}.version
+#                   - text: ""
+#                     bind: builds.rows.{i}.size_text
+# A column sorts by its sort: key in each row's dict, so a row may carry a field to sort by beside
+# the text it shows (size: the bytes, size_text: "4 KB").
+#
+# Rows a server sorts and pages, such as a search: the document asks for the page at T.offset
+# sorted by T.sort, writes T.count and T.total from the reply, and keeps the pages it fetched in a
+# page cache, so paging back, or a sort seen before, needs no request:
+#     init: (begin (table-init "search" 20) (table-cache-init "search.cache" 16 300))
+#     ...the table:  on: (begin (table-resort "search") (state-set "req.search" "1"))
+#     ...the pager:  - include: paged_table
+#                      args: { table: search, on: '(state-set "req.search" "1")' }
+#     ...where it asks:
+#       (set k (table-cache-key (list query (state-get "search.sort") (state-get "search.offset"))))
+#       (set page (table-cache-get "search.cache" k))     ; nil: ask the server, and then
+#       (table-cache-put "search.cache" k page)           ; any value json-encode takes
+#
+# The functions:
+#   (table-init T PAGE)       seed T's keys: no sort (unless T.sort is set), the first page, PAGE
+#                             rows a page, no rows
+#   (table-set-rows T ROWS)   give T the rows ROWS (a list of dicts), and show the page it is on
+#   (table-show T)            show the page at T.offset of T's rows, sorted by T.sort; an offset
+#                             past the end shows the first page. It returns the page's rows.
+#   (table-resort T)          the first page, shown if T has its rows: a header's on:
+#   (table-turn T DIR)        a page back (DIR -1) or on (1), within the rows, shown if T has its
+#                             rows: the pager's buttons
+#   (table-sort-key S), (table-sort-desc S)   "size" and #t for "-size"; "" and #f for ""
+#   (table-sort-rows ROWS S)  ROWS in S's order: collections.sort-by's, stable and natural (numbers
+#                             by value, "1.9" before "1.10", nil first ascending and last
+#                             descending). "" keeps their order.
+#   (table-page-bounds OFF PAGE TOTAL)   (list start end), the page at OFF of TOTAL rows; an
+#                             offset past the end is the first page's
+#   (table-slice XS START END)  XS's elements START to END-1, as a new list
+#   (table-cache-init C SIZE TTL)  a cache of SIZE pages under C, each good for TTL seconds
+#   (table-cache-key PARTS)   a page's key, from a list of what names it (the query, the sort, the
+#                             offset); a "#" inside a part can't run into the next part
+#   (table-cache-has C K)     whether page K is held, and fresh
+#   (table-cache-get C K)     page K's value, or nil when it isn't held or is older than TTL. It
+#                             counts as shown.
+#   (table-cache-put C K VALUE)  hold VALUE as page K: in K's own slot, else an empty or expired
+#                             one, else the one shown longest ago. VALUE goes through json-encode,
+#                             so #f comes back nil.
+#   (table-cache-clear C)     drop every page
+# A cache's keys: C.size, C.ttl, C.use (a count that only grows), C.<n>.{key, value, at, use}.
+
+functions: |
+  ;; ── State ──
+
+  ;; The number at KEY as an int, or DEFAULT when it is unset or empty.
+  (defun table-int (key default)
+    (set v (state-get key))
+    (if (is-null v) default (if (= v "") default (int v))))
+
+  ;; The number at KEY, or DEFAULT when it is unset or empty.
+  (defun table-num (key default)
+    (set v (state-get key))
+    (if (is-null v) default (if (= v "") default (float v))))
+
+  ;; V as text: a string as it is (str would quote it), nil as "", anything else through str.
+  (defun table-text (v) (if (is-null v) "" (if (is-string v) v (str v))))
+
+  ;; T's key NAME: "builds.offset".
+  (defun table-at (table name) (str-concat table "." name))
+
+  ;; ── The sort: "" none, "key" ascending, "-key" descending ──
+
+  (defun table-sort-desc (s)
+    (string.starts-with (table-text s) "-"))
+
+  (defun table-sort-key (s)
+    (if (table-sort-desc s) (string.substring (table-text s) 1) (table-text s)))
+
+  (defun table-sort-rows (rows s)
+    (set key (table-sort-key s))
+    (if (= key "") rows (collections.sort-by rows key (table-sort-desc s))))
+
+  ;; ── Paging ──
+
+  (defun table-page-bounds (off page total)
+    (set start (if (< off 0) 0 (if (>= off total) 0 off)))
+    (list start (if (> (+ start page) total) total (+ start page))))
+
+  ;; A map over the indices: about a quarter of the steps a while loop takes, and an on: action has
+  ;; 5000 (ariadne.limits.action_max_steps). The sort, JSON and state calls cost about the same at
+  ;; 1000 rows as at 5, so a page costs about 10 steps a row, whatever the total.
+  (defun table-slice (xs start end)
+    (if (>= start end) (list) (collections.map (collections.range start end) (lambda (i) (nth xs i)))))
+
+  ;; ── A table's rows ──
+
+  (defun table-init (table page)
+    (if (is-null (state-get (table-at table "sort"))) (state-set (table-at table "sort") ""))
+    (state-set (table-at table "offset") 0)
+    (state-set (table-at table "page_size") page)
+    (state-set (table-at table "count") 0)
+    (state-set (table-at table "total") 0))
+
+  ;; Whether the document gave T its rows (table-set-rows), so T sorts and pages them itself.
+  (defun table-holds (table) (= (state-get (table-at table "held")) "1"))
+
+  (defun table-set-rows (table rows)
+    (state-set (table-at table "all") (json-encode rows))
+    (state-set (table-at table "held") "1")
+    (table-show table))
+
+  ;; The work is inline: each call of a defun costs steps, and a header's on: has 5000.
+  (defun table-show (table)
+    (set j (state-get (str-concat table ".all")))
+    (set rows (if (is-null j) (list) (json-parse j)))
+    (set total (length rows))
+    (set page (table-int (str-concat table ".page_size") 0))
+    (if (< page 1) (set page total))
+    (set start (table-int (str-concat table ".offset") 0))
+    (if (if (< start 0) #t (>= start total)) (set start 0))
+    (set end (if (> (+ start page) total) total (+ start page)))
+    (set s (state-get (str-concat table ".sort")))
+    (if (is-string s)
+        (if (!= s "")
+            (set rows (if (string.starts-with s "-")
+                          (collections.sort-by rows (string.substring s 1) #t)
+                          (collections.sort-by rows s)))))
+    (set shown (if (>= start end) (list)
+                   (collections.map (collections.range start end) (lambda (i) (nth rows i)))))
+    (state-set-tree (str-concat table ".rows") shown)
+    (state-set (str-concat table ".offset") start)
+    (state-set (str-concat table ".total") total)
+    (state-set (str-concat table ".count") (length shown))
+    shown)
+
+  (defun table-resort (table)
+    (state-set (str-concat table ".offset") 0)
+    (if (= (state-get (str-concat table ".held")) "1") (table-show table)))
+
+  (defun table-turn (table dir)
+    (set page (table-int (str-concat table ".page_size") 0))
+    (set total (table-int (str-concat table ".total") 0))
+    (set now (table-int (str-concat table ".offset") 0))
+    (set off (+ now (* dir page)))
+    (if (< off 0) (set off 0))
+    (if (>= off total) (set off now))
+    (state-set (str-concat table ".offset") off)
+    (if (= (state-get (str-concat table ".held")) "1") (table-show table))
+    off)
+
+  ;; ── The page cache ──
+
+  ;; Slot N's field F: "search.cache.3.key".
+  (defun table-cache-at (cache n f) (str-concat cache "." (str n) "." f))
+
+  (defun table-cache-init (cache size ttl)
+    (state-set (str-concat cache ".size") size)
+    (state-set (str-concat cache ".ttl") ttl)
+    (state-set (str-concat cache ".use") 0)
+    (table-cache-clear cache))
+
+  (defun table-cache-clear (cache)
+    (for n (collections.range 0 (table-int (str-concat cache ".size") 0))
+      (state-set (table-cache-at cache n "key") "")
+      (state-set (table-cache-at cache n "value") "")
+      (state-set (table-cache-at cache n "at") 0)
+      (state-set (table-cache-at cache n "use") 0)))
+
+  (defun table-cache-key (parts)
+    (set out "")
+    (set lead #t)
+    (for p parts
+      (set s (string.replace (string.replace (table-text p) "%" "%25") "#" "%23"))
+      (set out (if lead s (str-concat out "#" s)))
+      (set lead #f))
+    out)
+
+  ;; Whether slot N holds a page fetched less than C.ttl seconds before NOW.
+  (defun table-cache-live (cache n now)
+    (set k (state-get (table-cache-at cache n "key")))
+    (if (is-null k) #f
+        (if (= k "") #f
+            (< (- now (table-num (table-cache-at cache n "at") 0))
+               (table-num (str-concat cache ".ttl") 0)))))
+
+  ;; The slot holding fresh page K, or -1.
+  (defun table-cache-find (cache k)
+    (set now (time-now))
+    (set found -1)
+    (for n (collections.range 0 (table-int (str-concat cache ".size") 0))
+      (if (= found -1)
+          (if (= (state-get (table-cache-at cache n "key")) k)
+              (if (table-cache-live cache n now) (set found n)))))
+    found)
+
+  ;; The slot page K goes in: the one holding K already, else the first empty or expired one,
+  ;; else the one shown longest ago. -1 for a cache of no slots.
+  (defun table-cache-pick (cache k)
+    (set now (time-now))
+    (set held -1)
+    (set free -1)
+    (set lru -1)
+    (set least 0)
+    (for n (collections.range 0 (table-int (str-concat cache ".size") 0))
+      (if (= held -1) (if (= (state-get (table-cache-at cache n "key")) k) (set held n)))
+      (if (= free -1) (if (not (table-cache-live cache n now)) (set free n)))
+      (set use (table-num (table-cache-at cache n "use") 0))
+      (if (if (= lru -1) #t (< use least))
+          (begin (set lru n) (set least use))))
+    (if (!= held -1) held (if (!= free -1) free lru)))
+
+  (defun table-cache-touch (cache n)
+    (set u (+ (table-int (str-concat cache ".use") 0) 1))
+    (state-set (str-concat cache ".use") u)
+    (state-set (table-cache-at cache n "use") u))
+
+  (defun table-cache-has (cache k) (!= (table-cache-find cache k) -1))
+
+  (defun table-cache-get (cache k)
+    (set n (table-cache-find cache k))
+    (if (= n -1) nil
+        (begin
+          (table-cache-touch cache n)
+          (json-parse (state-get (table-cache-at cache n "value"))))))
+
+  (defun table-cache-put (cache k value)
+    (set n (table-cache-pick cache k))
+    (if (!= n -1)
+        (begin
+          (state-set (table-cache-at cache n "key") k)
+          (state-set (table-cache-at cache n "value") (json-encode value))
+          (state-set (table-cache-at cache n "at") (time-now))
+          (table-cache-touch cache n)))
+    value)
+
+units:
+  paged_table:
+    args: { table: table, on: "nil", prev: "< Prev", next: "Next >" }
+    type: group
+    children:
+      - slot: table
+      - type: group
+        layout: { kind: horizontal }
+        visible_when: (> (int (state-get "{table}.total")) (int (state-get "{table}.page_size")))
+        children:
+          - type: button
+            label: "{prev}"
+            enabled_when: (> (int (state-get "{table}.offset")) 0)
+            on: (begin (table-turn "{table}" -1) {on})
+          - type: button
+            label: "{next}"
+            enabled_when: (< (+ (int (state-get "{table}.offset")) (int (state-get "{table}.count"))) (int (state-get "{table}.total")))
+            on: (begin (table-turn "{table}" 1) {on})

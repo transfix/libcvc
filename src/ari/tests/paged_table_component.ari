@@ -1,0 +1,162 @@
+# paged_table_component.ari — `ari test` for components/paged_table.ari: a table's sort string,
+# rows the document holds (sorted, paged, turned), and the page cache (keys, LRU, expiry).
+# ctest: ari_paged_table_component.
+#
+#   ari test --component-path src/cvc/ariadne src/ari/tests/paged_table_component.ari
+
+meta: { name: Paged table test, min_libcvc: 4.0.11 }
+
+import: cvc://components/paged_table.ari
+
+init: (begin (table-init "builds" 2) (reset-builds))
+
+functions: |
+  ; Five builds, given to the builds table.
+  (defun reset-builds ()
+    (table-set-rows "builds"
+      (list (dict "version" "1.10.0" "size" 300 "name" "c")
+            (dict "version" "1.9.2" "size" 40 "name" "a")
+            (dict "version" "1.9.10" "size" nil "name" "b")
+            (dict "version" "2.0.0" "size" 300 "name" "d")
+            (dict "version" "1.2.0" "size" 7 "name" "e"))))
+  ; A (start end) pair as text: "0,2".
+  (defun pair (l) (str-concat (str (nth l 0)) "," (str (nth l 1))))
+  ; The names of the page builds shows, in order: "c a".
+  (defun shown ()
+    (set out (list))
+    (for i (collections.range 0 (int (state-get "builds.count")))
+      (set out (append out (state-get (str-concat "builds.rows." (str i) ".name")))))
+    (string.join out " "))
+
+windows:
+  - window: Builds
+    id: builds_window
+    children:
+      - include: paged_table
+        args: { table: builds }
+        slots:
+          table:
+            type: table
+            id: builds_table
+            bind: builds.sort
+            on: (table-resort "builds")
+            rows: (state-get "builds.count")
+            columns:
+              - { label: name, width: 96, sort: name }
+              - { label: version, width: 96, sort: version }
+              - { label: size, width: 64, sort: size }
+            cells:
+              - text: ""
+                bind: builds.rows.{i}.name
+              - text: ""
+                bind: builds.rows.{i}.version
+              - text: ""
+                bind: builds.rows.{i}.size
+
+tests:
+  sort_strings: |
+    (assert (= (table-sort-key "-size") "size"))
+    (assert (table-sort-desc "-size"))
+    (assert (= (table-sort-key "name") "name"))
+    (assert (not (table-sort-desc "name")))
+    (assert (= (table-sort-key "") ""))
+    (assert (not (table-sort-desc nil)) "an unset sort is no sort")
+    (assert (= (table-sort-key nil) ""))
+  sort_rows: |
+    (set rows (list (dict "v" "1.10") (dict "v" "1.9") (dict "v" "1.9") (dict "v" nil)))
+    (assert (= (get-attr (nth (table-sort-rows rows "v") 0) "v") nil) "nil first ascending")
+    (assert (= (get-attr (nth (table-sort-rows rows "v") 1) "v") "1.9") "1.9 before 1.10")
+    (assert (= (get-attr (nth (table-sort-rows rows "-v") 0) "v") "1.10"))
+    (assert (= (get-attr (nth (table-sort-rows rows "") 0) "v") "1.10") "no sort keeps the order")
+  paging: |
+    (assert (= (pair (table-page-bounds 0 2 5)) "0,2"))
+    (assert (= (pair (table-page-bounds 4 2 5)) "4,5") "the last page is short")
+    (assert (= (pair (table-page-bounds 6 2 5)) "0,2") "past the end is the first page")
+    (assert (= (pair (table-page-bounds -2 2 5)) "0,2"))
+    (assert (= (pair (table-page-bounds 0 2 0)) "0,0"))
+    (assert (= (pair (table-slice (list 1 2 3 4) 1 3)) "2,3"))
+  held_rows_unsorted: |
+    (reset-builds)
+    (state-set "builds.sort" "")
+    (table-resort "builds")
+    (assert (= (shown) "c a") (shown))
+    (assert (= (int (state-get "builds.total")) 5))
+    (assert (= (int (state-get "builds.count")) 2))
+  held_rows_sort_and_turn: |
+    (reset-builds)
+    (state-set "builds.sort" "version")
+    (table-resort "builds")
+    (assert (= (shown) "e a") (str-concat "1.2.0, 1.9.2 first: " (shown)))
+    (table-turn "builds" 1)
+    (assert (= (int (state-get "builds.offset")) 2))
+    (assert (= (shown) "b c") (str-concat "then 1.9.10, 1.10.0: " (shown)))
+    (table-turn "builds" 1)
+    (assert (= (shown) "d") "the last page")
+    (table-turn "builds" 1)
+    (assert (= (int (state-get "builds.offset")) 4) "Next on the last page stays")
+    (table-turn "builds" -1)
+    (table-turn "builds" -1)
+    (table-turn "builds" -1)
+    (assert (= (int (state-get "builds.offset")) 0) "Prev stops at the first page")
+  held_rows_desc_numbers: |
+    (reset-builds)
+    (state-set "builds.sort" "-size")
+    (table-resort "builds")
+    (assert (= (shown) "c d") (str-concat "300 and 300, in their order: " (shown)))
+    (table-turn "builds" 1)
+    (table-turn "builds" 1)
+    (assert (= (shown) "b") "a nil size last, descending")
+  new_rows_keep_the_page: |
+    (state-set "builds.sort" "name")
+    (table-resort "builds")
+    (table-turn "builds" 1)
+    (table-set-rows "builds" (list (dict "name" "z") (dict "name" "y") (dict "name" "x")))
+    (assert (= (int (state-get "builds.offset")) 2))
+    (assert (= (shown) "z") (shown))
+    (table-set-rows "builds" (list (dict "name" "q")))
+    (assert (= (int (state-get "builds.offset")) 0) "an offset past fewer rows goes to the first page")
+    (assert (= (shown) "q"))
+  cache_keys: |
+    (assert (= (table-cache-key (list "zlib" "-size" 20)) "zlib#-size#20"))
+    (assert (!= (table-cache-key (list "a#b" "c")) (table-cache-key (list "a" "b#c")))
+            "a part's # can't run into the next part")
+    (assert (= (table-cache-key (list "a%23" "b")) "a%2523#b"))
+    (assert (= (table-cache-key (list)) ""))
+  cache_get_put: |
+    (table-cache-init "c1" 2 300)
+    (assert (not (table-cache-has "c1" "p0")))
+    (assert (= (table-cache-get "c1" "p0") nil))
+    (table-cache-put "c1" "p0" (dict "body" "[1,2]" "pc" 7))
+    (assert (table-cache-has "c1" "p0"))
+    (assert (= (get-attr (table-cache-get "c1" "p0") "pc") 7))
+    (assert (= (get-attr (table-cache-get "c1" "p0") "body") "[1,2]"))
+    (table-cache-put "c1" "p0" "again")
+    (assert (= (table-cache-get "c1" "p0") "again") "a page put twice keeps its slot")
+    (assert (= (state-get "c1.1.key") "") "the other slot is still empty")
+  cache_evicts_the_least_recently_shown: |
+    (table-cache-init "c2" 2 300)
+    (table-cache-put "c2" "a" 1)
+    (table-cache-put "c2" "b" 2)
+    (table-cache-get "c2" "a")
+    (table-cache-put "c2" "c" 3)
+    (assert (table-cache-has "c2" "a") "a was shown last")
+    (assert (not (table-cache-has "c2" "b")) "b was shown longest ago")
+    (assert (= (table-cache-get "c2" "c") 3))
+  cache_expires: |
+    (table-cache-init "c3" 2 0)
+    (table-cache-put "c3" "a" 1)
+    (assert (not (table-cache-has "c3" "a")) "a ttl of 0 keeps nothing")
+    (table-cache-init "c4" 1 300)
+    (table-cache-put "c4" "a" 1)
+    (state-set "c4.0.at" (- (time-now) 301))
+    (assert (= (table-cache-get "c4" "a") nil) "older than the ttl")
+    (table-cache-put "c4" "b" 2)
+    (assert (= (table-cache-get "c4" "b") 2) "an expired slot is free")
+  cache_clear: |
+    (table-cache-init "c5" 2 300)
+    (table-cache-put "c5" "a" 1)
+    (table-cache-clear "c5")
+    (assert (not (table-cache-has "c5" "a")))
+    (table-cache-init "c6" 0 300)
+    (assert (= (table-cache-put "c6" "a" 1) 1) "a cache of no slots holds nothing")
+    (assert (not (table-cache-has "c6" "a")))

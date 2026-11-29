@@ -239,6 +239,14 @@ catalog:
     args: { id: card, avatar: "", avatar_auth: "", avatar_size: 40, title: "", subtitle: "", time: "", body: "" }
     slots: [media, actions]                # widget lists the include site supplies (§6.1)
     note: "not a window: include it in a document's own window, once per item of a repeat: (id: post_{i})"
+  - component: paged_table
+    file: paged_table.ari
+    unit: paged_table
+    binds: "<prefix>.{table}.* (sort, offset, page_size, count, total, rows.<i>, all, held) and a page cache's <prefix>.<cache>.* (size, ttl, use, <n>.{key,value,at,use})"
+    for: "a type: table's rows sorted, paged and cached, and its pager: rows the document holds sorted by the table's sort and paged into {table}.rows (table-set-rows, table-show, table-resort, table-turn), or a server's pages kept in an LRU page cache with a time to live (table-cache-init, -key, -get, -put, -has, -clear)"
+    args: { table: table, on: "nil", prev: "< Prev", next: "Next >" }   # defaults
+    slots: [table]                         # the document's own type: table (§6.1)
+    note: "not a window: include it in a document's own window, the type: table in its table slot. The functions come with the import, so a document may use them without the unit"
   - component: chat
     file: chat.ari
     unit: chat
