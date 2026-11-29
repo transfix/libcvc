@@ -568,6 +568,8 @@ root:
   tray only while it holds it); `extend.menubar`, `extend.context_menu`, `extend.settings`,
   `access.*` and `request.*` are answered by `(has? ...)` and checked at mount, and do nothing
   more until SH9, SH6 and SH14. `grants: { ask: [...] }` warns and grants the defaults (SH9).
+  (SH9 has since built `extend.menubar`, `extend.context_menu`, `access.*` and the ask: *As built
+  in SH9*, after 4.8.)
   `Ctrl+Tab` is not bound: a `keys:` binding has no modifiers yet, so the shell cannot bind it;
   `(app-focus AS)` moves the focus, and the document reads it at `ariadne.focus`.
 - **Input.** `post_input` queues what a mount may take (only while a known mount holds
@@ -673,7 +675,7 @@ their own:
   the innermost `context_menu:` around it, whose items alone are the menu over anything without
   entries of its own. In ImGui a right-drag over such a thing (a pan in a view, the main view's
   camera) opens nothing; tvision shows the menu as a popup of its own, so a short window does not
-  cut it off. `contributes:` (SH9) is not built: the `id` is kept.
+  cut it off. `contributes:` came with SH9 (*As built in SH9*, after 4.8).
 
 ### 4.8 Changing the shell's settings: `shares:` and `access.settings`
 
@@ -695,6 +697,79 @@ shares:
   shell shares leaves or small subtrees, never its whole state.
 - The shell's Settings window edits the same keys, so a change an application makes shows there
   at once, and the user can put it back.
+
+**As built in SH9** (4.5's asking and withdrawing, 4.7's menus and right-click menus, 4.8;
+ARIADNE.md §5.7, §5.30, §6.3, §6.8).
+
+- **`contributes:`** is parsed on a document and on a fragment (`parse_contributes`, loader.cpp)
+  into `Widget::contributes`, a `Contributions` of `menus` and `context_menus` (each a
+  `ContributedMenu`: a title or id, and its items, parsed as a menu's `items:`), on the root and
+  on each mount wrapper. Its `settings:` warns until SH18 adds its pages there. The Runtime lists
+  every mount that contributes, in tree order (`WindowsMenuPlan::contributors`, each with its
+  scope and the scope of the document that loads it).
+- **Menus.** A menu straight in a bar, the document's own or an application's own bar drawn in its
+  application menu, takes after its own items each contributor's items for its title: the mounts
+  loaded in the scope it is drawn in that run and hold `extend.menubar`, each under a separator
+  and its name (a menu item drawn disabled, so it never runs), drawn in its own scope with its own
+  functions, so an item runs there and never in the parent's. Alone, the document's own items
+  join its own menus, with no name; a title its bars have not got becomes a menu of its first bar,
+  after its own. A title the parent has not got, and every title without `extend.menubar`, is a
+  submenu of the application's own menu, after its bar's entries.
+- **Right-click menus.** A menu with an id takes what the documents loaded in its scope add
+  under that id, holding `extend.context_menu`, after its own items, under a separator and the
+  name, with `event` bound as for its own. `scene` is the shell's: the scene window SH3's loader
+  builds for a mount now has `context_menu: { id: scene }` on its view, which takes what that
+  application adds to `scene`; the main view's menu takes what the document itself adds to
+  `scene` (the front application's is SH6's) and opens on those alone. A menu now opens only when
+  it has items, its own or added, so a `context_menu:` with none opens nothing.
+- **`shares:`** (`parse_shares`) on a document or a fragment is `Widget::shares`. A mount holding
+  `access.settings` for a name gets `host.settings.<name>` planted as a writable transparent link
+  to the key, resolved in the scope of the document that loads it; `access.settings.read` plants
+  it read-only (a write lands on the mount's own node). The holes are worked out each frame as the
+  walk meets the mount, and before a `mounts:` entry's `init:`: when what it holds or what is
+  shared changes, the old ones are cut and the new ones planted, so a withdrawn token takes them at
+  the next frame. Refused, with a warning: a name that is not `[A-Za-z0-9_-]`, a key that is empty,
+  app-root-absolute or an expression, a name given twice, and an entry at or above the key the
+  document's `main_window:` reads `override` from (its `bind:` and `.override`, 4.14; no `bind:`,
+  nothing to guard).
+- **`grants:`** take `{access.settings: [theme]}` and `{access.settings.read: [...]}`, each its own
+  list of names. The outermost document passes on every token it grants, `access.*` and
+  `request.*` included, since it is the one that answers them (SH7 passed on only what it held
+  alone, so no document could hold `access.settings`; SH18 makes the same change); a mount passes
+  on only what it holds, and a document alone still holds no `access.*` token.
+- **Asking.** On a `mounts:` slot, `grants: { grant: [...], ask: [...] }` (`grant:` absent: the
+  defaults) adds `GrantSet::ask`. An asked token the document asks for is `asking`
+  (`MountGrants::asking`) until the user answers, and a required one is `waiting`: the entry is
+  held back, not refused, at status `asking`, with what it waits for in its entry's `asking`. The
+  dialog (a window the Runtime draws, so every backend has it) puts one application at a time to
+  the user: its name, each token in its words (`GrantToken::words`), *Remember*, *Allow* and
+  *Deny*. Answers are kept for the run under `<prefix>.ariadne.grants.<key>`, `allowed` and
+  `denied` (comma-separated tokens) and `remember`, the key as `ariadne.apps` names the
+  application. An allowed token opens the entry again with it, resumed (its `init:` not run
+  again); a denied required one refuses it, naming the token; a denied optional one leaves it as it
+  is.
+- **Withdrawing.** *Permissions...* is in each application's own menu, before Restart, Quit and
+  Close. Its window lists, in the table's order, each token the application asked for and each it
+  holds, as checkboxes; one it asked for that its slot neither grants nor asks the user for is
+  shown, not offered. Unticking writes the token to `denied`, and at the next frame
+  (`refresh_withdrawals`) `grants_of` answers with it taken off (`withdraw_tokens`): `(has? ...)`
+  in reactive expressions and in programs started from then on, its input and signals (`on_key:`,
+  `keys:`, `on_pointer:` and `on_signal:` go with their tokens), its contributed items, its
+  settings holes, its tray icons, and its `net.origin` origins as its principal records them. Its
+  `on_tick:` starts again, so its `(has? ...)` reads the new grants. Ticked again, a withdrawn
+  token comes back at the next frame; an asked token it does not hold is allowed, and the entry
+  opens again with it.
+- **The mirror** `ariadne.apps.<key>` has `asked` (the grant tokens of its `requires:`) and
+  `grants` (what it holds now), comma-separated.
+- **Differences from the design above.** Answers are kept per application, by its key, not
+  under `shell.grants.<principal>`: every catalog document runs as the `local` principal, so an
+  answer per principal would give one application's ask to all of them (Joe, 2026-11-28).
+  *Permissions...* is in the application's own menu (4.9), not a submenu of Windows >
+  Applications (4.5), whose rows stay toggles. *Remember* is kept with the answers; SH16 saves
+  them. A program already running keeps the grants it started with (its `on_tick:` is restarted).
+  An asked item is a bare token (no list), and a `load:` asks no one (it warns). FTXUI now draws a
+  menu item inside `begin_disabled` dimmed, never focused or run, and its hosted menu and
+  right-click models mark it `disabled` for tvision.
 
 ### 4.9 The application list
 
@@ -763,7 +838,7 @@ meta:
   root; `process_scope` writes `scope` from it and the chroot, which the Runtime now records in
   `process::root_path` for every process it starts. Spawned and forked children keep both, the
   cluster's process rows carry `scope`, and `state_value_codec` carries the owner root. The mirror
-  has `name`, `scope` and `running` (`front`, `asked` and `grants` come with SH6 and SH7); its key
+  has `name`, `scope` and `running` (`front` comes with SH6, `asked` and `grants` came with SH9); its key
   is the scope without its `includes` segments, joined by `_` (`fe`, a repeated mount's `cam_0`),
   and the document's own name is mirrored to `ariadne.name`, from the root widget's `app_name`,
   which the loader sets to `meta.name`. `processes.ari` is a component like the others in
@@ -1422,11 +1497,10 @@ contributes:
   when it next opens.
 - **Alone.** A document running on its own may place `app_settings:` in its own windows, where it
   lists its own pages, so the same page serves both ways (as 4.7's *Alone*).
-- **How the work splits with SH9.** SH9 (4.7, 4.8) is not started. SH18 builds `contributes:`'s
-  `settings:` part, `app_settings:` and `extend.settings`'s effect; SH9 keeps `contributes:`'s
-  `menus:` and `context_menus:` (SH18's loader warns that they are not built yet), `shares:`,
-  `access.settings`, `grants: { ask }` and *Permissions...*, and the rule that `shares:` refuses the
-  key `override` is read from. 4.13's settings, and SH16's saving of them, are unchanged:
+- **How the work split with SH9.** SH18 built `contributes:`'s `settings:` part, `app_settings:`
+  and `extend.settings`'s effect; SH9 (4.7, 4.8, *As built in SH9*) built `contributes:`'s `menus:`
+  and `context_menus:`, `shares:`, `access.settings`, `grants: { ask }` and *Permissions...*, and
+  the rule that `shares:` refuses the key `override` is read from. 4.13's settings, and SH16's saving of them, are unchanged:
   *Main window* and *Applications may take over the main window* are two rows of that page.
 
 **As built in SH18** (ARIADNE.md §5.31).

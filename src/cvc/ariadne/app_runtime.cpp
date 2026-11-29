@@ -1022,6 +1022,9 @@ std::string grant_missing(const HostRequirement &req, const Widget *mount) {
     return held_alone(req.name) ? std::string() : req.name;
   const MountGrants g =
       mount->grants ? *mount->grants : hold_grants(default_grant_set(), mount->requirements);
+  // Put to the user (a mounts: slot's grants: { ask }): it waits for the answer, not refused.
+  if (std::find(g.waiting.begin(), g.waiting.end(), req.name) != g.waiting.end())
+    return {};
   if (req.name == "net.origin") {
     if (req.origins.empty())
       return g.granted.has("net.origin") ? std::string() : req.name;
