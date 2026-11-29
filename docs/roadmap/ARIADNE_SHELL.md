@@ -922,10 +922,12 @@ mounts or loads in turn):
   read each. Before a sandboxed mount runs anything, its `data:` entries and its scene's files
   (`source: { file }`, an SDF's mesh, a material's texture, an asset's source), its own and its
   `load:`s', are checked for place and format; one off the list, or a dataset made by a generator,
-  refuses the mount, named. A picture or a video is checked as it is fetched (`media.cpp`: the
-  image cache and `fetch_bytes`, so the FFmpeg player too): its URI and extension, then its bytes'
-  signature (PNG, JPEG, MP4) before a decoder sees them; a refusal fails the widget and is posted
-  once.
+  refuses the mount, named. A mesh source that is the built-in Stanford bunny (`stanford.bunny`,
+  any `.bunny` path with no scheme: `sandbox_builtin_mesh`) is not a file and is not checked; the
+  shipped bunny documents and the scene_windows golden's volume window use it. A picture or a
+  video is checked as it is fetched (`media.cpp`: the image cache and `fetch_bytes`, so the FFmpeg
+  player too): its URI and extension, then its bytes' signature (PNG, JPEG, MP4) before a decoder
+  sees them; a refusal fails the widget and is posted once.
 - **`python:`** in any fragment of a sandboxed mount refuses it (the loader), on every host.
 - **Budgets.** SH1's defaults already were tighter for `file:` and `remote:` (20000 steps,
   0.005 s, 64 MB a frame, against 100000, 0.025 s, 256 MB). SH12 makes the memory cap hold a

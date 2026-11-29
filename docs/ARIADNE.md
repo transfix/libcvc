@@ -9157,10 +9157,12 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
 - **Formats.** It loads only what the shipped documents load: `.ari` and `.aria` documents, PNG
   and JPEG pictures, `.glb` and `.off` models, RawIV and MRC volumes, `.contour`, `.ser` and
   `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
-  which the registry's SHA-256 checks. A dataset made by a generator is refused (native code over
-  its parameters). A picture's or a video's fetched bytes must be PNG, JPEG or MP4 by their
-  signature. A dataset or a scene file off the list refuses the mount, named; a picture or a video
-  fails in its widget, and the refusal is posted to the feed once.
+  which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
+  source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
+  A dataset made by a generator is refused (native code over its parameters). A picture's or a
+  video's fetched bytes must be PNG, JPEG or MP4 by their signature. A dataset or a scene file off
+  the list refuses the mount, named; a picture or a video fails in its widget, and the refusal is
+  posted to the feed once.
 - **`python:`** refuses the mount, on every host. A `wasm:` block is allowed.
 - **Its state** counts against its memory cap, with its processes' heap (below).
 

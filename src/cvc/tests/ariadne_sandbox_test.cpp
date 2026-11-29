@@ -191,6 +191,11 @@ TEST(AriadneSandbox, TheFormatListIsThePlansAndNoOther) {
   EXPECT_EQ(sandbox_format_refusal("cvcpkg://cvc/phantom@1", "volume"), "") << "the registry's";
   EXPECT_NE(sandbox_format_refusal("https://x.org/avatar"), "") << "no format named";
   EXPECT_EQ(sandbox_format_refusal("https://x.org/avatar", "", true), "") << "a picture's: bytes";
+  // The built-in bunny is a bare .bunny name; a URI that names one is not it.
+  for (const char *b : {"stanford.bunny", "x.BUNNY", "meshes/x.bunny"})
+    EXPECT_TRUE(sandbox_builtin_mesh(b)) << b;
+  for (const char *b : {"https://x.org/stanford.bunny", "file:///tmp/x.bunny", "m.obj", "bunny"})
+    EXPECT_FALSE(sandbox_builtin_mesh(b)) << b;
   // A picture or a video by its signature.
   EXPECT_EQ(sandbox_media_bytes_refusal(std::string("\x89PNG\r\n\x1a\nxxxx", 12)), "");
   EXPECT_EQ(sandbox_media_bytes_refusal(std::string("\xFF\xD8\xFF\xE0xxxx", 8)), "");
@@ -557,6 +562,47 @@ root:
   EXPECT_EQ(status, "refused");
   EXPECT_TRUE(contains(error("obj"), "its scene's 'model': 'm.obj' is a .obj file"))
       << error("obj");
+}
+
+// The built-in Stanford bunny (`<any name>.bunny`) is a mesh compiled into libcvc: its reader opens
+// no file and reads no bytes, so a sandboxed scene may build on it (the shipped bunny documents and
+// the scene_windows golden's volume window do). A URI that names one is still a URI.
+TEST_F(MountFixture, TheBuiltInBunnyIsNoFile) {
+  rt().set_scene_capable(true);
+  const fs::path vol = write_file(dir, "apps/vol.ari", R"(meta: { name: Vol, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - node: bunny
+      type: volren
+      source: { sdf: { mesh: stanford.bunny, dim: 32 } }
+    - node: mesh
+      type: geometry
+      source: { file: x.BUNNY }
+root:
+  - text: hi
+)");
+  const std::string status = open("vol", vol);
+  if (contains(error("vol"), "gl.scene"))
+    GTEST_SKIP() << "this host build refuses a scene before the sandbox looks: " << error("vol");
+  EXPECT_EQ(status, "open") << error("vol");
+  const fs::path web = write_file(dir, "apps/web.ari", R"(meta: { name: Web, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - node: bunny
+      type: volren
+      source: { sdf: { mesh: "https://x.org/stanford.bunny", dim: 32 } }
+root:
+  - text: hi
+)");
+  EXPECT_EQ(open("web", web), "refused");
+  EXPECT_TRUE(contains(error("web"), "its scene's 'bunny': ")) << error("web");
+  // The scene_windows golden (cvcgl_ari_golden) opens these two from its own directory, which makes
+  // them file: documents; both open.
+  const fs::path golden =
+      fs::path(__FILE__).parent_path().parent_path().parent_path() / "cvcGL/test/golden/data";
+  EXPECT_EQ(open("shapes", golden / "scene_windows_shapes.ari"), "open") << error("shapes");
+  EXPECT_EQ(open("volume", golden / "scene_windows_volume.ari"), "open") << error("volume");
+  EXPECT_FALSE(posted(app, "scene_windows")) << "no refusal is posted";
 }
 
 TEST_F(MountFixture, ARequiredHostVerbNeedsAGrant) {

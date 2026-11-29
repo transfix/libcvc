@@ -26,7 +26,8 @@
 //     readers are not memory-safe: documents (.ari, .aria), pictures (PNG, JPEG), models (.glb,
 //     .off), volumes (RawIV, MRC), contours (.contour, .ser, .cvcc), VolumeGridRover point classes
 //     (.vgr), JSON, PDB molecules, video (MP4), and cvcpkg data packages (the registry's SHA-256
-//     checks them). A picture's or a video's bytes are checked by their signature too.
+//     checks them). A picture's or a video's bytes are checked by their signature too. A scene's
+//     built-in Stanford bunny (a .bunny name) reads no file, so it is not checked as one.
 //   - python: blocks and other native extensions refuse the mount (the loader). wasm: is allowed.
 //
 // A refusal is named: its text says what was refused and why, and the readers post it to the
@@ -96,6 +97,12 @@ std::span<const SandboxFormat> sandbox_formats();
 // `allow_no_ext` (a picture or a video, whose bytes are checked by their signature instead).
 std::string sandbox_format_refusal(const std::string &uri, const std::string &decoder = {},
                                    bool allow_no_ext = false);
+
+// Whether a scene node's mesh source `uri` is the built-in Stanford bunny: a bare path (no scheme
+// written) with the .bunny extension, whatever its name (stanford.bunny, x.bunny). Its reader
+// returns the mesh compiled into libcvc and opens no file, so a sandboxed scene may use it
+// wherever its directory is (sandbox_scene_refusal skips it).
+bool sandbox_builtin_mesh(const std::string &uri);
 
 // Why fetched `bytes` are not a picture or a video a sandboxed document may show: "" for PNG,
 // JPEG or MP4 by their signature.

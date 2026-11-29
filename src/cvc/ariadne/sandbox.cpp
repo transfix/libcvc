@@ -208,6 +208,13 @@ std::string sandbox_uri_refusal(const ScopePrincipal &who, const std::string &ur
 
 std::span<const SandboxFormat> sandbox_formats() { return kFormats; }
 
+bool sandbox_builtin_mesh(const std::string &uri) {
+  // volume/bunny_io.cpp returns BUNNY_VERTS whatever the name. A bare path (parse_uri's "file"
+  // scheme, with no "file:" written) is read by no handler that fetches; a URI is checked as one.
+  return parse_uri(uri).scheme == "file" && !starts_with(lower(uri), "file:") &&
+         extension_of(uri) == ".bunny";
+}
+
 std::string sandbox_format_refusal(const std::string &uri, const std::string &decoder,
                                    bool allow_no_ext) {
   if (parse_uri(uri).scheme == "cvcpkg")
@@ -273,9 +280,11 @@ std::string sandbox_scene_refusal(const MountScene &ms, const ScopePrincipal &wh
   while (!todo.empty()) {
     const SceneNode *n = todo.back();
     todo.pop_back();
-    for (const std::string *f : {&n->source_file, &n->source_sdf_mesh, &n->material_texture})
-      if (!f->empty())
+    for (const std::string *f : {&n->source_file, &n->source_sdf_mesh})
+      if (!f->empty() && !sandbox_builtin_mesh(*f))
         files.emplace_back(*f, n);
+    if (!n->material_texture.empty())
+      files.emplace_back(n->material_texture, n);
     for (const SceneNode &c : n->children)
       todo.push_back(&c);
   }
