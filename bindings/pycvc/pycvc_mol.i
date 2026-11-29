@@ -12,6 +12,7 @@
 //   q = pycvc.blur(app, m, function="charge")               # or the hydrophobicities; box=[...]
 //   d, r, g, b = pycvc.blur_with_colors(app, m, color_by="chain")  # or colors=[(r, g, b), ...]
 //   f = pycvc.ses(app, m, probe_radius=1.4, dims=[96, 96, 96])     # the SES at f = probe_radius
+//   f2d, pqr = pycvc.make_f2d(m, points_text, role="ligand")       # F2Dock's input, as text
 //
 // An enum keyword takes its name as text (style="cartoon", color_by="chain", radii=
 // "solvent_enlarged"), or the constant (pycvc.view_style_cartoon). The long ones (read and write,
@@ -21,7 +22,9 @@
 // built in Python, is how Python passes one.
 %{
 #include <cvc/mol/blur.h>
+#include <cvc/mol/f2d.h>
 #include <cvc/mol/groups.h>
+#include <sstream>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/ses.h>
 #include <cvc/mol/torsions.h>
@@ -80,6 +83,11 @@ namespace std {
 %ignore cvc::mol::blur_weight;
 %ignore cvc::mol::blur_with_colors;
 %ignore cvc::mol::blur_with_colors_job;
+%ignore cvc::mol::read_f2d_points;
+%ignore cvc::mol::write_f2d_points;
+%ignore cvc::mol::make_f2d;
+%ignore cvc::mol::f2d_point;
+%ignore cvc::mol::f2d_files;
 %ignore cvc::mol::ses_stepper;
 %ignore cvc::mol::ses;
 %ignore cvc::mol::ses_job;
@@ -143,11 +151,13 @@ namespace std {
 %include "cvc/mol/blur.h"
 %include "cvc/mol/view.h"
 %include "cvc/mol/ses.h"
+%include "cvc/mol/f2d.h"
 %include "cvc/mol/groups.h"
 %include "cvc/mol/torsions.h"
 PYCVC_PARAM_TABLE(molecule_read_params, cvc::mol::molecule_read_params)
 PYCVC_PARAM_TABLE(blur_params, cvc::mol::blur_params)
 PYCVC_PARAM_TABLE(ses_params, cvc::mol::ses_params)
+PYCVC_PARAM_TABLE(f2d_params, cvc::mol::f2d_params)
 PYCVC_PARAM_TABLE(molecule_view_params, cvc::mol::view_params)
 
 %extend cvc::mol::molecule {
@@ -277,6 +287,7 @@ PYCVC_MOL_LONG(_build_view)
 PYCVC_MOL_LONG(_blur)
 PYCVC_MOL_LONG(_blur_with_colors)
 PYCVC_MOL_LONG(_ses)
+PYCVC_MOL_FILE(_make_f2d)
 PYCVC_MOL_LONG(pycvc_blur_weight)
 PYCVC_MOL_LONG(cvc::mol::torsions)
 PYCVC_MOL_LONG(cvc::mol::build_group_tree)
@@ -329,6 +340,13 @@ cvc::volume _ses(std::shared_ptr<cvc::app> app, const cvc::mol::molecule &m,
     throw std::invalid_argument("ses: app is None");
   return cvc::mol::ses(*app, m, p);
 }
+// The F2D and its PQR for points given as TexMol's points file's text.
+std::vector<std::string> _make_f2d(const cvc::mol::molecule &m, const std::string &points,
+                                   const cvc::mol::f2d_params &p) {
+  std::istringstream in(points);
+  const cvc::mol::f2d_files f = cvc::mol::make_f2d(m, cvc::mol::read_f2d_points(in), p);
+  return {f.f2d, f.pqr};
+}
 // pycvc.blur_weight(atom, "charge"): the weight the atom's blob carries under that function.
 double pycvc_blur_weight(const cvc::mol::atom &a, const std::string &function) {
   cvc::mol::blur_function f{};
@@ -379,6 +397,18 @@ def ses(app, molecule, params=None, **keywords):
     SkinRegion2): its isosurface at probe_radius is the SES. ses(app, m, probe_radius=1.4,
     dims=[96, 96, 96]) or with a ses_params."""
     return _ses(app, molecule, _params_from(ses_params, params, keywords, "ses"))
+
+
+def make_f2d(molecule, points, params=None, **keywords):
+    """F2Dock's input for a molecule and its points (cvc::mol::make_f2d, TexMol's
+    F2DGenerator): (f2d, pqr), their text. points is TexMol's points file's text, or a list of
+    ("I" or "E", x, y, z); role="receptor" or "ligand", skin_radius=1.1."""
+    if not isinstance(points, str):
+        rows = list(points)
+        points = "%d\n" % len(rows) + "".join(
+            "%s %r %r %r 0.0\n" % (k, float(x), float(y), float(z)) for k, x, y, z in rows)
+    f2d, pqr = _make_f2d(molecule, points, _params_from(f2d_params, params, keywords, "make_f2d"))
+    return f2d, pqr
 
 
 def _flat_colors(colors):

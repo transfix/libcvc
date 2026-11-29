@@ -102,6 +102,25 @@ change. When the check fails, it uploads the goldens it made.
     centre test on all three axes, no division by zero over a face circle's centre), 151 points
     come out nearer the SAS and none further.
 
+## F2Dock's input file (T1 part 2)
+
+- **What is built:** `f2d_legacy` (`f2d_driver.cpp`), TexMol's PQR reader (GOAFileTypes'
+  `GOALoader`) and Blurmaps' `F2dGenerator.cpp` with DPG's point grid, as at the pinned sha. DPG's
+  cuckoo hashing draws its multipliers from `rand()`, which gives 15 bits with MSVC and 31 with
+  glibc. With 15 the rehashing recurses until the stack overflows, so on MSVC `msvc_rand31.h` is
+  forced into `cuckoo.cc` to give 31 bits. Which multipliers are drawn doesn't change what the
+  generator writes.
+- **Case:** chain N of 1PNX (`examples/data/molecules/1pnx_n.pqr`) with points made from it by a
+  fixed rule (`points_for_f2d`: every atom but each third is an interior point at its centre; each
+  tenth atom also gives a skin point 2.5 Å along x), for the receptor and the ligand, skin atoms of
+  radius 1.1 Å.
+- **Goldens:** `src/cvc/tests/data/texmol-goldens/f2d/`: `1pnx_n.xyz` (the points),
+  `1pnx_n_receptor.f2d` and `1pnx_n_ligand.f2d`, the `_f2d.pqr` F2DGenerator wrote beside each,
+  and `1pnx_n.json`. `--check` compares them byte for byte (line endings aside: TexMol opened them
+  in text mode).
+- **What `f2d_test` checks:** `cvc::mol::make_f2d` writes both files byte for byte as TexMol did,
+  for both roles.
+
 ## The parser's group tree and torsions
 
 - **What is built:** `parser_legacy` (`parser_driver.cpp`), TexMol's PDBParser alone with the same

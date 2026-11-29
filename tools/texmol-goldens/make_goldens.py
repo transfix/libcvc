@@ -23,6 +23,10 @@ The goldens:
   <case>.json           the case, the TexMol sha, the platform and the files' SHA-256
   ses/<case>.f32        SkinRegion2's solvent-excluded surface field (ses_driver.cpp), with its
                         .grid.txt and .json
+  f2d/1pnx_n.xyz        the points F2DGenerator reads (an interior or exterior point a line),
+                        made from 1pnx_n.pqr by points_for_f2d() below
+  f2d/1pnx_n_<role>.f2d F2DGenerator's F2Dock input for the receptor and the ligand
+                        (f2d_driver.cpp), with the _f2d.pqr it writes beside it and a .json
   parser/1grl.tree.txt  the parser's group tree, a line a group, each residue with its phi and psi
                         (parser_driver.cpp), and 1grl.tree.json beside it
 
@@ -51,6 +55,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 TEXMOL_URL = "https://github.com/transfix/TexMol.git"
 SPARSE = ["inc/PDBParser", "src/PDBParser", "inc/Blurmaps", "src/Blurmaps", "inc/Utility",
+          "inc/GOAFileTypes", "src/GOAFileTypes", "src/DPG",
           "src/Utility", "inc/UsefulMath", "src/UsefulMath", "inc/SimpleVolumeData",
           "src/SimpleVolumeData", "inc/DPG", "inc/ByteOrder", "src/ByteOrder", "inc/ColorManager",
           "src/ColorManager", "inc/TexMol", "inc/SphericalPatchIntersections",
@@ -73,6 +78,9 @@ CASES = {
 SES_CASES = {
     "1grl_ses48": (48, 1.4, 3),  # TexMol's probe and depth
 }
+# F2D generation (f2d_legacy): the roles, a skin atom radius of 1.1 Å (molsurf's default).
+F2D_ROLES = ("receptor", "ligand")
+F2D_SKIN_RADIUS = 1.1
 FUNCTIONS = {"atom_hydro": "per-atom hydrophobicity", "residue_hydro": "per-residue hydrophobicity",
              "charge": "charge (ELECTROSTATIC_POTENTIAL)"}
 TOLERANCE = 1e-5
@@ -196,6 +204,28 @@ def densities_differ(made, kept):
     return None if worst <= TOLERANCE else "a voxel %.3g off (relative)" % worst
 
 
+def points_for_f2d(pqr, out):
+    """F2DGenerator's points from a PQR file, by a fixed rule: every atom but each third is an
+    interior point (I) at its centre as the file writes it; each tenth atom also gives an exterior
+    point (E) 2.5 Å along x from its centre. TexMol made these with SkinGenerator or molsurf's
+    -surfaceAtoms; any points serve to compare the generators."""
+    atoms = []
+    with open(pqr) as f:
+        for line in f:
+            if line.startswith(("ATOM", "HETATM")):
+                t = line.split()
+                atoms.append((t[-5], t[-4], t[-3]))
+    lines = []
+    for i, (x, y, z) in enumerate(atoms):
+        if i % 3 != 2:
+            lines.append("I %s %s %s 0.0" % (x, y, z))
+        if i % 10 == 0:
+            lines.append("E %.3f %s %s 0.0" % (float(x) + 2.5, y, z))
+    with open(out, "w", newline="\n") as f:
+        f.write("%d\n" % len(lines))
+        f.write("\n".join(lines) + "\n")
+
+
 def colors_differ(made, kept):
     """Why two colour grids (.rgb) differ at more than COLOR_TOLERANCE of their points, or None:
     another compiler's exp() may tip two atoms' nearly equal blobs the other way."""
@@ -219,6 +249,8 @@ def main():
                                                           "texmol-goldens", "parser"))
     ap.add_argument("--ses-out", default=os.path.join(REPO, "src", "cvc", "tests", "data",
                                                        "texmol-goldens", "ses"))
+    ap.add_argument("--f2d-out", default=os.path.join(REPO, "src", "cvc", "tests", "data",
+                                                       "texmol-goldens", "f2d"))
     ap.add_argument("--check", action="store_true",
                     help="make the goldens in a scratch directory and compare them with --out")
     args = ap.parse_args()
@@ -230,11 +262,13 @@ def main():
     exe = build(texmol, work)
     parser_exe = build(texmol, work, "parser_legacy")
     ses_exe = build(texmol, work, "ses_legacy")
+    f2d_exe = build(texmol, work, "f2d_legacy")
 
     out = os.path.join(work, "check") if args.check else args.out
     parser_out = os.path.join(work, "check-parser") if args.check else args.parser_out
     ses_out = os.path.join(work, "check-ses") if args.check else args.ses_out
-    for d in (out, parser_out, ses_out):
+    f2d_out = os.path.join(work, "check-f2d") if args.check else args.f2d_out
+    for d in (out, parser_out, ses_out, f2d_out):
         if args.check and os.path.exists(d):
             shutil.rmtree(d)
         os.makedirs(d, exist_ok=True)
@@ -317,8 +351,32 @@ def main():
             }, f, indent=2)
             f.write("\n")
 
+    pqr = os.path.join(MOLECULES, "1pnx_n.pqr")
+    xyz = os.path.join(f2d_out, "1pnx_n.xyz")
+    points_for_f2d(pqr, xyz)
+    side = xyz[:-4] + "_f2d.pqr"  # F2DGenerator's own name for it
+    for role in F2D_ROLES:
+        f2d = os.path.join(f2d_out, "1pnx_n_%s.f2d" % role)
+        run([f2d_exe, pqr, xyz, role, repr(F2D_SKIN_RADIUS), f2d])
+        os.replace(side, os.path.join(f2d_out, "1pnx_n_%s_f2d.pqr" % role))
+    with open(os.path.join(f2d_out, "1pnx_n.json"), "w", newline="\n") as f:
+        json.dump({
+            "library": "TexMol GOAFileTypes (PQR) + Blurmaps F2DGenerator + DPG",
+            "texmol": sha,
+            "input": "examples/data/molecules/1pnx_n.pqr",
+            "input_sha256": sha256(pqr, text=True),
+            "points_sha256": sha256(xyz, text=True),
+            "skin_atom_radius": F2D_SKIN_RADIUS,
+            "f2d_sha256": {r: sha256(os.path.join(f2d_out, "1pnx_n_%s.f2d" % r), text=True)
+                           for r in F2D_ROLES},
+            "made_by": "tools/texmol-goldens/make_goldens.py",
+            "platform": describe_platform(),
+        }, f, indent=2)
+        f.write("\n")
+
     if not args.check:
-        print("wrote the goldens to " + out + ", " + parser_out + " and " + ses_out)
+        print("wrote the goldens to " + out + ", " + parser_out + ", " + ses_out + " and " +
+              f2d_out)
         return
     problems = []
     why = trees_differ(tree, os.path.join(args.parser_out, "1grl.tree.txt"))
@@ -347,6 +405,12 @@ def main():
         why = densities_differ(made + ".f32", kept + ".f32")
         if why:
             problems.append("ses/" + case + ".f32: " + why)
+    for name in ["1pnx_n.xyz"] + ["1pnx_n_%s%s" % (r, e) for r in F2D_ROLES
+                                  for e in (".f2d", "_f2d.pqr")]:
+        with open(os.path.join(f2d_out, name), "rb") as f, \
+                open(os.path.join(args.f2d_out, name), "rb") as g:
+            if f.read().replace(b"\r\n", b"\n") != g.read().replace(b"\r\n", b"\n"):
+                problems.append("f2d/" + name + " differs")
     if problems:
         raise SystemExit("the goldens changed (the new ones are in %s):\n  %s" %
                          (out, "\n  ".join(problems)))

@@ -3526,7 +3526,9 @@ scene:
   `charge`; `box`); `(mol.colored-blur m params)` the density with `red`, `green` and `blue`
   volumes, each point the colour of the atom giving it the most (`color_by`: a colour scheme);
   `(mol.ses m [params])` the solvent-excluded surface's distance field, a volume whose isosurface
-  at `probe_radius` is the SES (TexMol's SkinRegion2); `(mol.view m [params])` the view's meshes
+  at `probe_radius` is the SES (TexMol's SkinRegion2); `(mol.f2d m points [params])` F2Dock's
+  input for the molecule and its points (TexMol's points file's text), a dict of the `f2d` and
+  `pqr` text (`role`: `receptor` or `ligand`; `skin_radius`); `(mol.view m [params])` the view's meshes
   (`spheres`, `sticks`, `cartoon`) and its counts. The last five are jobs with the `-async` and
   `-start` forms. `m` is a data object or the
   state path of one: `data.grl.molecule`, or a molecule node's `molecule`.

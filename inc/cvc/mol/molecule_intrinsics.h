@@ -22,6 +22,9 @@
 //                                    grid), the colour of the atom giving each point the most;
 //                                    params as mol.blur's, with color_by (element, chain,
 //                                    residue, b_factor or structure)
+//   (mol.f2d m points [params])      F2Dock's input (cvc/mol/f2d.h, TexMol's F2DGenerator): a dict,
+//                                    f2d and pqr, their text; points as TexMol's points file's
+//                                    text; params f2d_params' fields (role, skin_radius); at once
 //   (mol.ses m [params])             its solvent-excluded surface's distance field, a cvc::volume
 //                                    (cvc/mol/ses.h; its isosurface at probe_radius is the SES);
 //                                    params ses_params' fields

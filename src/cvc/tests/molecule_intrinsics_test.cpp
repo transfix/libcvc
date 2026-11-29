@@ -18,6 +18,7 @@
 #include <cvc/core/app.h>
 #include <cvc/core/job_intrinsics.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/molecule_intrinsics.h>
 #include <cvc/mol/ses.h>
@@ -304,6 +305,20 @@ TEST_P(MoleculeIntrinsics, SesIsTheSes) {
   const int bad = run("(mol.ses \"doc.mol\" (dict \"probe_radius\" -1.0))");
   ASSERT_TRUE(pump_until([&] { return finished(bad); }));
   EXPECT_NE(exit_error(bad).find("probe_radius"), std::string::npos) << exit_error(bad);
+}
+
+// T1 part 2: mol.f2d is make_f2d.
+TEST_P(MoleculeIntrinsics, F2dIsMakeF2d) {
+  const int pid = run("(state-set \"r.f2d\" (get-attr (mol.f2d \"doc.mol\" "
+                      "\"2 I 0 0 0 0.0 E 1 2 3 0.0\" (dict \"role\" \"receptor\")) \"f2d\"))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  EXPECT_EQ(exit_error(pid), "");
+  std::istringstream in("2 I 0 0 0 0.0 E 1 2 3 0.0");
+  const std::string want = mol::make_f2d(*m, mol::read_f2d_points(in), {}).f2d;
+  EXPECT_EQ(key("r.f2d"), want);
+  const int bad = run("(mol.f2d \"doc.mol\" \"3 I 0 0\")");
+  ASSERT_TRUE(pump_until([&] { return finished(bad); }));
+  EXPECT_NE(exit_error(bad).find("points"), std::string::npos) << exit_error(bad);
 }
 
 TEST_P(MoleculeIntrinsics, ViewAsyncGivesTheMeshes) {

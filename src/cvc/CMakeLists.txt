@@ -366,6 +366,7 @@ set(SOURCE_FILES
   geometry/contour_intrinsics.cpp
   utility/xml_lite.cpp
   mol/blur.cpp
+  mol/f2d.cpp
   mol/groups.cpp
   mol/molecule.cpp
   mol/molecule_intrinsics.cpp

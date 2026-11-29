@@ -63,9 +63,17 @@ scheduler in slices with progress for the UI, interactive on one thread (§1 ite
   division by zero over a face circle's centre); by default all four are fixed. Area and
   enclosed volume need no port: `compute_contour_spectrum` gives both on any grid, wasm
   included (TexMol's AreaVolume also swapped two of its six tetrahedra's values and returned 0
-  for the area). Still to come in T1 part 2: the molecular surface as a job (the field's or the
-  blur's isosurface through mesher_stepper, which arigl-web builds too), the skin distance field
-  and skin atoms, F2D generation. Left out: TexMol's MultilevelBlur and
+  for the area).
+- **T1 part 2, F2D generation** (2026-11-29, in review, stacked on the SES): `cvc::mol::make_f2d`
+  (`inc/cvc/mol/f2d.h`), F2DGenerator: F2Dock's input file and the PQR beside it, from a molecule
+  and its interior and skin points, for a receptor or a ligand; TexMol's points file read and
+  written. `mol.f2d`, `cvc mol-f2d` and pycvc's `make_f2d`. Its A/B (`f2d_legacy`, with TexMol's
+  own PQR reader): both files byte for byte, for both roles, on 1PNX's chain N. Still to come in
+  T1 part 2: the skin points themselves (SkinGenerator from a surface mesh, AtomPopulator), the
+  molecular surface as a job (the field's or the blur's isosurface through mesher_stepper, which
+  arigl-web builds too). SignDistanceMolSurface (the "skin region" field) stays behind for now: it
+  indexes its grid as i dim0^2 + j dim1 + k (right for cubic grids only) and its interior test
+  skips the first slabs of y and z. Left out: TexMol's MultilevelBlur and
   RadiusOptimizer, broken there (an uninitialised radius array, a loop over the wrong atom, a
   `memset` with '0'), so nothing to compare against.
 **Asked for (Joe, 2026-11-09):** port TexMol's legacy libraries; port the F2Dock server to arisrv

@@ -8,8 +8,10 @@
 // cvc::mol in the DSL. See inc/cvc/mol/molecule_intrinsics.h.
 #include <cmath>
 #include <cvc/ariadne/ariadne.h>
+#include <cvc/core/param_dsl.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/molecule_intrinsics.h>
 #include <cvc/mol/ses.h>
@@ -23,6 +25,7 @@
 #include <memory>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -222,6 +225,30 @@ void register_molecule_intrinsics(se::environment_ptr env, se::intrinsics_contex
     const job_call call(*a, *c, "mol.info", std::vector<se::value_t>(args.begin(), args.end()),
                         se::value_t());
     return info(*call.input_as<mol::molecule>(0));
+  });
+  se::builtins::register_fn(env, "mol.f2d", [a, c](std::span<const se::value_t> args) {
+    if (args.size() != 2 && args.size() != 3)
+      throw se::dsl_error("TypeError", "mol.f2d: takes a molecule, its points' text and params",
+                          "native");
+    const std::string *text = std::get_if<std::string>(&args[1].v);
+    if (!text)
+      throw se::dsl_error("TypeError", "mol.f2d: the points are TexMol's points file's text",
+                          "native");
+    const param_result<mol::f2d_params> pr =
+        params_from_value<mol::f2d_params>(args.size() == 3 ? args[2] : se::value_t());
+    if (!pr.ok())
+      throw se::dsl_error("ValueError", "mol.f2d: " + pr.message(), "native");
+    const job_call call(*a, *c, "mol.f2d", std::vector<se::value_t>(args.begin(), args.begin() + 1),
+                        se::value_t());
+    std::istringstream in(*text);
+    std::vector<mol::f2d_point> points;
+    try {
+      points = mol::read_f2d_points(in, "mol.f2d's points");
+    } catch (const std::exception &e) {
+      throw se::dsl_error("ValueError", std::string("mol.f2d: ") + e.what(), "native");
+    }
+    const mol::f2d_files f = mol::make_f2d(*call.input_as<mol::molecule>(0), points, pr.value);
+    return se::make_dict({{"f2d", se::value_t(f.f2d)}, {"pqr", se::value_t(f.pqr)}});
   });
 }
 

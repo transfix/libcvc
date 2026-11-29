@@ -248,6 +248,22 @@ def test_the_ses():
     assert g.XDim() == 24
 
 
+def test_make_f2d():
+    # The goldens' points and TexMol's own files (tools/texmol-goldens).
+    pqr = pycvc.read_molecule(app, os.path.join(REPO, "examples", "data", "molecules",
+                                                "1pnx_n.pqr"))
+    with open(os.path.join(GOLDENS, "f2d", "1pnx_n.xyz")) as f:
+        points = f.read()
+    for role in ("receptor", "ligand"):
+        f2d, side = pycvc.make_f2d(pqr, points, role=role)
+        with open(os.path.join(GOLDENS, "f2d", "1pnx_n_%s.f2d" % role)) as f:
+            assert f2d == f.read(), role
+    f2d, _ = pycvc.make_f2d(pqr, [("E", 1.0, 2.0, 3.0)])
+    assert f2d.startswith("HETATM") and f2d.count("\n") == 1
+    raises(ValueError, pycvc.make_f2d, pqr, points, role="bystander")
+    raises(IOError, pycvc.make_f2d, pqr, "3\nI 0 0")
+
+
 def test_the_gil_is_released():
     ticks = [0]
     stop = threading.Event()
