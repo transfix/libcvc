@@ -30,6 +30,7 @@
 #include <boost/format.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/program_options.hpp>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -69,6 +70,8 @@
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/utility/algorithm.h>
 #include <cvc/utility/utility.h>
+#include <cvc/volume/dicom.h>
+#include <cvc/volume/mat_file.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/seed_generators.h>
 #include <cvc/volume/seed_generators_params.h>
@@ -78,6 +81,7 @@
 #include <cvc/volume/volume_file_info.h>
 #include <cvc/volume/volume_file_io.h>
 #include <cvc/volume/volume_ops.h>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -1469,6 +1473,112 @@ static int cmd_img2vol(cvc::app &app, int argc, char **argv) {
   result.write(vm["output"].as<std::string>());
   std::cout << "Imported " << inputs.size() << " images -> " << vm["output"].as<std::string>()
             << "\n";
+  return 0;
+}
+
+// A DICOM series (a folder, or one file) or a MATLAB .mat array as a volume (cvc/volume/dicom.h,
+// cvc/volume/mat_file.h). With --like, a .mat array goes onto a DICOM series' grid: its spacing,
+// origin and slice order, the array's slices taken in the series' InstanceNumber order (as FUMPE's
+// masks are stored) or already in the grid's.
+static int cmd_import(cvc::app &app, int argc, char **argv) {
+  po::options_description desc("cvc import - a DICOM series or a MATLAB .mat array as a volume");
+  desc.add_options()("help,h", "show help")(
+      "input,i", po::value<std::string>()->required(),
+      "a folder holding one DICOM series, a DICOM file, or a .mat file")(
+      "output,o", po::value<std::string>()->required(), "output volume file (.rawiv, .mrc, ...)")(
+      "voxels", po::value<std::string>()->default_value("rescaled"),
+      "DICOM: rescaled (Float, stored x slope + intercept: CT in HU) or stored (the stored "
+      "values, UChar or UShort)")("variable", po::value<std::string>(),
+                                  ".mat: the array to import (default: the only one)")(
+      "like", po::value<std::string>(), ".mat: a DICOM series folder whose grid the array goes on")(
+      "slice-order", po::value<std::string>()->default_value("instance"),
+      ".mat with --like: instance (the array's slices follow the series' InstanceNumber order) "
+      "or grid (they follow the grid already)");
+  po::positional_options_description pos;
+  pos.add("input", 1);
+
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  namespace fs = std::filesystem;
+  std::string ext = fs::path(input).extension().string();
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+  cvc::volume out(app);
+  if (ext == ".mat") {
+    const cvc::mat_file f = cvc::read_mat_file(input);
+    const cvc::mat_array *a = nullptr;
+    if (vm.count("variable")) {
+      a = &f.array(vm["variable"].as<std::string>());
+    } else if (f.arrays.size() == 1) {
+      a = &f.arrays.front();
+    } else {
+      std::string names;
+      for (const auto &x : f.arrays)
+        names += (names.empty() ? "" : ", ") + x.name;
+      throw std::runtime_error(input + " holds " + std::to_string(f.arrays.size()) +
+                               " numeric arrays (" + names + "): name one with --variable");
+    }
+    if (!vm.count("like")) {
+      out = cvc::mat_volume(app, *a);
+    } else {
+      const cvc::dicom_series s = cvc::read_dicom_series(vm["like"].as<std::string>());
+      const cvc::dicom_slice &first = s.slices.front();
+      const auto dim = [&](std::size_t i) -> std::uint64_t {
+        return i < a->dims.size() ? a->dims[i] : 1;
+      };
+      if (dim(0) != first.rows || dim(1) != first.columns || dim(2) != s.slices.size())
+        throw std::runtime_error(
+            a->name + " is " + std::to_string(dim(0)) + " x " + std::to_string(dim(1)) + " x " +
+            std::to_string(dim(2)) + " (rows x columns x slices), the series " +
+            std::to_string(first.rows) + " x " + std::to_string(first.columns) + " x " +
+            std::to_string(s.slices.size()));
+      const std::string order = vm["slice-order"].as<std::string>();
+      if (order != "instance" && order != "grid")
+        throw std::runtime_error("--slice-order is instance or grid, not " + order);
+      const cvc::volume v = cvc::mat_volume(app, *a, cvc::dicom_box(s));
+      if (order == "grid") {
+        out = v;
+      } else {
+        // Grid slice k is the array's slice instance_rank()[k].
+        const std::vector<std::size_t> rank = s.instance_rank();
+        out = cvc::volume(app, cvc::dimension(v.XDim(), v.YDim(), v.ZDim()), v.voxelType(),
+                          v.boundingBox());
+        const std::size_t plane = std::size_t(v.XDim()) * v.YDim() * v.voxelSize();
+        const unsigned char *src = *v;
+        unsigned char *dst = *out;
+        for (std::size_t k = 0; k < rank.size(); ++k)
+          std::memcpy(dst + k * plane, src + rank[k] * plane, plane);
+        out.desc(v.desc() + ", slices reordered from InstanceNumber order");
+        out.unsetMinMax();
+      }
+    }
+  } else {
+    const std::string voxels = vm["voxels"].as<std::string>();
+    if (voxels != "rescaled" && voxels != "stored")
+      throw std::runtime_error("--voxels is rescaled or stored, not " + voxels);
+    const cvc::dicom_series s = fs::is_directory(input)
+                                    ? cvc::read_dicom_series(input)
+                                    : cvc::read_dicom_series(std::vector<std::string>{input});
+    out = cvc::dicom_volume(
+        app, s, voxels == "stored" ? cvc::dicom_voxels::stored : cvc::dicom_voxels::rescaled);
+    std::cout << s.slices.size() << " slices, " << s.slices.front().transfer_syntax
+              << ", slice spacing " << s.slice_spacing << " mm (largest deviation "
+              << s.max_spacing_error << " mm)" << (cvc::dicom_is_axial(s) ? "" : ", not axial")
+              << "\n";
+  }
+  out.write(output);
+  std::cout << "Imported " << input << " -> " << output << ": " << out.XDim() << " x " << out.YDim()
+            << " x " << out.ZDim() << " " << out.voxelTypeStr() << ", values " << out.min()
+            << " .. " << out.max() << " (" << out.desc() << ")\n";
   return 0;
 }
 
@@ -3687,6 +3797,7 @@ static const command_entry commands[] = {
   // ── Image I/O ──
   {"vol2img",        "Image I/O",       "export volume slices as images",                cmd_vol2img},
   {"img2vol",        "Image I/O",       "import image stack as volume",                  cmd_img2vol},
+  {"import",         "Image I/O",       "a DICOM series or a MATLAB .mat array as a volume", cmd_import},
   {"rgba-merge",     "Image I/O",       "merge 4 volumes into RGBA",                     cmd_rgba_merge},
 
   // ── Test data ──

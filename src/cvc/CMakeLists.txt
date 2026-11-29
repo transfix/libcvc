@@ -202,6 +202,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/volume/contour_spectrum.h
   ../../inc/cvc/volume/resize_stepper.h
   ../../inc/cvc/volume/volume_slice.h
+  ../../inc/cvc/volume/dicom.h
+  ../../inc/cvc/volume/mat_file.h
   ../../inc/cvc/volume/volume_grid.h
   ../../inc/cvc/volume/volume_grid_segment.h
   ../../inc/cvc/volume/class_surfaces.h
@@ -516,6 +518,8 @@ set(SOURCE_FILES
   volume/contour_spectrum.cpp
   volume/resize_stepper.cpp
   volume/volume_slice.cpp
+  volume/dicom.cpp
+  volume/mat_file.cpp
   volume/volume_grid.cpp
   volume/volume_grid_segment.cpp
   volume/class_surfaces.cpp

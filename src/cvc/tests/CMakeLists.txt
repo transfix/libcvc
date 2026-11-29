@@ -359,6 +359,8 @@ add_executable(tf_editor_test tf_editor_test.cpp)
 add_executable(tf_overlays_test tf_overlays_test.cpp)
 add_executable(tf_overlay_tasks_test tf_overlay_tasks_test.cpp)
 add_executable(volume_io_test volume_io_test.cpp)
+# DICOM series and MATLAB MAT-files as volumes (cvc/volume/dicom.h, mat_file.h), and zlib streams.
+add_executable(volume_dicom_mat_test volume_dicom_mat_test.cpp)
 add_executable(volume_io_extra_test volume_io_extra_test.cpp)
 add_executable(image_test image_test.cpp)
 add_executable(magick_bootstrap_test magick_bootstrap_test.cpp)
@@ -652,6 +654,7 @@ set(TEST_TARGETS
   tf_overlays_test
   tf_overlay_tasks_test
   volume_io_test
+  volume_dicom_mat_test
   volume_io_extra_test
   image_test
   magick_bootstrap_test
@@ -1521,6 +1524,13 @@ target_link_libraries(tf_overlay_tasks_test
 )
 
 target_link_libraries(volume_io_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(volume_dicom_mat_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3075,6 +3085,7 @@ endif()
 target_compile_features(procedural_geometry_test PRIVATE cxx_std_14)
 target_compile_features(volume_ops_test PRIVATE cxx_std_14)
 target_compile_features(volume_io_test PRIVATE cxx_std_17)
+target_compile_features(volume_dicom_mat_test PRIVATE cxx_std_17)
 target_compile_features(image_test PRIVATE cxx_std_17)
 target_compile_features(magick_bootstrap_test PRIVATE cxx_std_17)
 target_compile_features(model_test PRIVATE cxx_std_17)
@@ -3519,6 +3530,7 @@ cvc_discover_tests(tf_overlays_test)
 # slice), and parallel ctest jobs preempting the thread would stretch a pump past the bound.
 cvc_discover_tests(tf_overlay_tasks_test PROPERTIES RUN_SERIAL TRUE)
 cvc_discover_tests(volume_io_test)
+cvc_discover_tests(volume_dicom_mat_test)
 cvc_discover_tests(image_test)
 cvc_discover_tests(magick_bootstrap_test)
 cvc_discover_tests(model_test)
