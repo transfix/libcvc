@@ -10,6 +10,7 @@
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/holon_sync.h> // entity_playout
 #include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_world.h>    // the replica's world: its world on, its grounds
 #include <cvc/ariadne/world_rules.h>    // vehicle_plant_floats
 #include <cvc/ariadne/world_vehicles.h> // find_vehicle_model: a model look, found here
 #include <cvc/gl/GraphicsNode.h>
@@ -22,6 +23,8 @@
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/gl/ariadne/vehicle_view.h> // vehicle_scene_node
 #include <cvc/physics/pose_tracker.h>    // pose_matrix
+#include <cvc/world/world_geometry.h>    // a ground's terrain
+#include <initializer_list>
 #include <set>
 #include <utility>
 #include <vtkRenderer.h>
@@ -149,6 +152,7 @@ room_view::room_view(SceneRenderer &view, cvc::app &app, std::string room, std::
       _lod_stats(std::make_unique<cvc::gl::lod_stats>()), _lod_preset(kDefaultLodPreset) {}
 
 room_view::~room_view() {
+  clear_world();
   clear_scene();
   while (!_avatars.empty())
     remove_marker(_avatars.begin()->first);
@@ -174,8 +178,10 @@ const cvc::gl::lod_stats &room_view::lod_stats() const { return *_lod_stats; }
 
 std::size_t room_view::lod_builds() const { return _lod_cache->builds(); }
 
-void room_view::update(cvc::ariadne::holon &h, double wall_dt) {
+void room_view::update(cvc::ariadne::holon &h, double wall_dt,
+                       const cvc::ariadne::world_replica *world) {
   sync_scene();
+  sync_world(world, wall_dt);
   // Builds that landed since the last frame reach their objects before this frame's selection.
   // Where builds have no thread this also runs one queued build, here, on the render thread.
   _lod_cache->poll();
@@ -259,6 +265,129 @@ void room_view::sync_scene() {
   }
   _realized_stamp = stamp;
 }
+
+void room_view::clear_world() {
+  SceneGraph &sg = _view.scene();
+  for (const std::string &id : _world_ids)
+    sg.removeGraphics(id);
+  _world_ids.clear();
+  _world_realized.reset();
+  _world_key.clear();
+}
+
+void room_view::sync_world(const cvc::ariadne::world_replica *world, double wall_dt) {
+  namespace ari = cvc::ariadne;
+  const ari::SceneWorld *sw = world && world->ready() ? world->world() : nullptr;
+  if (!sw) {
+    if (_world_realized)
+      clear_world();
+    return;
+  }
+  SceneGraph &sg = _view.scene();
+  // What is in the world on: a node of no world, or of that one (a water node's `world:`, its
+  // ground, also makes it one of that world's nodes). Each generated world it runs is drawn from
+  // the replica's dataset of it; a node the hosting document draws itself is left to it.
+  const std::string &on = sw->world_on();
+  const auto in_world = [&](const ari::SceneNode &n) { return n.world.empty() || n.world == on; };
+  std::set<std::string> drawn_worlds;
+  for (const ari::SceneNode &n : world->drawn_nodes())
+    if (n.type == "generated_world" && in_world(n) && sw->generated_world(n.id))
+      drawn_worlds.insert(n.id);
+  const auto own = [&](const std::string &id) { return sg.getGraphics(id) != nullptr; };
+  const auto copy_props = [](const ari::Value &from, ari::Value &to,
+                             std::initializer_list<const char *> keys) {
+    to.kind = ari::Value::Kind::Map;
+    for (const char *k : keys)
+      if (const ari::Value *v = from.find(k))
+        to.entries.emplace_back(k, *v);
+  };
+  // What to draw, as a key (each frame) and, when the key moves, as the scene to realize.
+  ari::Scene scene;
+  RealizeOptions options;
+  std::string key;
+  const auto walk = [&](bool build) {
+    key = std::to_string(world->world_revision()) + "|" + on;
+    for (const ari::SceneNode &n : world->drawn_nodes()) {
+      if (n.type == "generated_world") {
+        if (!drawn_worlds.count(n.id))
+          continue;
+        if (own(n.id)) {
+          key += "|own:" + n.id;
+          continue;
+        }
+        const std::string path = "/" + world->dataset_path(n.id); // absolute: the replica's
+        key += "|" + n.id + "=" + path;
+        if (!build)
+          continue;
+        ari::SceneNode d;
+        d.id = world_node_id(n.id);
+        d.type = "geometry";
+        d.source_data = path;
+        copy_props(n.props, d.props, {"look", "water", "underside", "sway", "texture", "tint"});
+        scene.nodes.push_back(std::move(d));
+      } else if (n.type == "water") {
+        // Over a generated world drawn here, on the terrain the replica's physics has.
+        const std::string ground =
+            n.props.str("ground").empty() ? n.props.str("world") : n.props.str("ground");
+        if (!in_world(n) || !drawn_worlds.count(ground) || own(ground) || own(n.id)) {
+          key += "|not:" + n.id;
+          continue;
+        }
+        std::uint64_t rev = 0;
+        const std::shared_ptr<const cvc::world::world_geometry> g =
+            sw->world_geometry(ground, &rev);
+        std::shared_ptr<const cvc::height_field> terrain = g ? g->terrain() : nullptr;
+        if (!terrain) {
+          key += "|wait:" + n.id; // drawn once its ground has a terrain
+          continue;
+        }
+        key += "|" + n.id + "@" + std::to_string(rev);
+        if (!build)
+          continue;
+        ari::SceneNode d = n;
+        d.id = world_node_id(n.id);
+        d.body = ari::SceneBody{}; // the replica's physics has the sea; this one only draws it
+        ari::Value props;
+        props.kind = ari::Value::Kind::Map;
+        for (const ari::Value::Entry &e : n.props.entries)
+          if (e.first != "world" && e.first != "ground")
+            props.entries.push_back(e);
+        ari::Value w;
+        w.scalar = world_node_id(ground);
+        props.entries.emplace_back("world", std::move(w));
+        d.props = std::move(props);
+        options.height_fields[world_node_id(ground)] = std::move(terrain);
+        scene.nodes.push_back(std::move(d));
+      }
+    }
+  };
+  walk(false);
+  if (key != _world_key) {
+    walk(true);
+    clear_world();
+    _world_key = key;
+    if (!scene.nodes.empty()) {
+      _world_realized =
+          std::make_unique<RealizedScene>(realize_scene(sg, scene, _prefix, &_warnings, options));
+      _world_ids = _world_realized->created;
+    }
+  }
+  // Its frame: a dataset that (re)loaded drawn, the world going in a piece at a time with its LOD
+  // for this camera, the water's waves at the shown time.
+  if (_world_realized)
+    tick_scene(*_world_realized, _view.renderer(), wall_dt);
+}
+
+bool room_view::world_busy() const {
+  if (!_world_realized)
+    return false;
+  for (const auto &busy : _world_realized->pending_work)
+    if (busy && busy())
+      return true;
+  return false;
+}
+
+int room_view::finish_world() { return _world_realized ? finish_scene_data(*_world_realized) : 0; }
 
 void room_view::sync_avatars(cvc::ariadne::holon &h, double wall_dt) {
   SceneGraph &sg = _view.scene();

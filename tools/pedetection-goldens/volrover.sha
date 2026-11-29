@@ -1,0 +1,4 @@
+# The transfix/volrover commit legacy PEDetection is built from (master, 2026-11-20: "CI: Windows
+# deps via cvcpkg 2.5.15 from cy-pca/cvcpkg, not the archived libcvc-deps"). PEDetection last
+# changed at 4ba93cbb (2026-04-17, when the CI was added).
+9c9ddec75a9930ffbf7855f9b448426787723d11

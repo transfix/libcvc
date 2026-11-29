@@ -993,7 +993,7 @@ The built-in top-level keys (`is_builtin_block`,
 meta  menubar  windows  overlays  root (alias: children)  scene  customs  requires
 state  init  on_tick  on_key  on_pointer  on_signal  keys  units  import  channels  lint
 args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  menu_collapse
-notifications  context_menu
+notifications  context_menu  main_window  front  contributes
 ```
 
 `state:` is the document's starting values, written just before `init:` runs (§5.3).
@@ -1001,7 +1001,9 @@ notifications  context_menu
 `menu_collapse:` says when the menu bar's menus fold into one (§5.23). `notifications:` shows
 the tray's bell or not (§5.24). `assets:` and
 `scenes:` are §5.18's shared meshes and scenes of their own. `context_menu:` adds the document's
-own items to the context menu over the main view (§5.30).
+own items to the context menu over the main view (§5.30). `main_window:` says what the window
+shows behind every window, `front:` names the application in the main view, and `contributes:`
+adds a document's settings pages to the document that loads it (§5.31).
 
 Any **other** top-level key is dispatched to a parser registered via
 `register_ari_block`, or, if none is registered, ignored: a document authored for a newer build
@@ -3983,7 +3985,9 @@ entry warns. An entry is one of:
   one leaves `(has? ...)` false, without a warning. A token the document did not ask for is not
   given, except the two every mount has had, `extend.tray` and `extend.settings`, granted by
   default. Alone, the outermost document holds every `delegate.*` and `extend.*` token and
-  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token.
+  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token. It
+  still grants those to its own mounts: it is the document that answers them (its main view, what
+  it opens, the settings it shares). Below it, a mount grants only what it holds.
 
 Whether or not `requires:` is there, the load also reads every program (`init:`, the
 `on_*:` handlers and each widget's `on:` / `on_click:` / … programs). Any function a
@@ -5007,8 +5011,11 @@ A host adds its own with `register_data_decoder`.
 **Generators.** `generate: NAME` with `params:` makes a dataset instead of fetching it:
 `generated_world` (core: a world, as a version 2 city bundle) and, in cvcGL hosts, `sdf` (a mesh's
 signed distance field, as `volume`: `params: { mesh: stanford.bunny, dim: 64, algorithm: v2,
-fit: { height: 100, up: y } }`, `mesh` a mesh URI or a file beside the document). A generator that
-writes its outputs itself and makes no files runs no decoder. A host adds its own with
+fit: { height: 100, up: y } }`, `mesh` a mesh URI or a file beside the document) and `mesh` (a mesh
+as `geometry`: `params: { mesh: stanford.bunny, triangles: 4000, fit: { height: 100, up: y } }`,
+`triangles` decimating it with `cvc::simplify`, so a document has a mesh, or a point set, on the
+state tree without a file of its own). A generator that writes its outputs itself and makes no files
+runs no decoder. A host adds its own with
 `register_data_generator`.
 
 **Saving.** The app saves data as it loads them: `(data-save PATH FILE [AS])` (below), or a host's
@@ -5039,7 +5046,9 @@ a `volume_grid` shows the volume the app loaded, and the app saves the points th
 
 **Scene nodes.** A `source: { data: NAME }` node is an empty group at load. Once its dataset is
 ready, the scene draws into it the first of the dataset's `world`, `geometry`, `terrain` or
-`volume` that it has (`item:` picks one). It draws again whenever the dataset's `rev` changes, or
+`volume` that it has (`item:` picks one). An `item:` the dataset does not hold yet draws nothing, and
+says nothing, until a program puts it there (`data-put`: a component's result, such as
+`tight_cocone`'s `surface`, §6.5). It draws again whenever the dataset's `rev` changes, or
 the document's link points at another dataset. What it drew before goes, and so do its bodies:
 - a world's items become the node's children, its terrain becomes the node's height field (for
   `ground:`) and wears the dataset's `satellite` image (north at the image's top), and with
@@ -5289,7 +5298,8 @@ the run has made one, not on what else the view held before.
 
 **Overrides.** `override:` restyles nodes in one view only. Each entry names a node id, a tag, or
 `"*"` (everything), and sets any of `drawstyle` (`surface`, `wireframe`, `points`), `opacity`,
-`color`, `line_width` and `point_size` (`material: { color, opacity }` spells the same fields).
+`color`, `line_width` and `point_size` (`material: { color, opacity }` spells the same fields), and
+on a volume `transfer_function` (*Volumes in views*, below).
 What an entry does not set stays as the node has it, its own `material: { opacity }` included
 (§5.4), so a node see-through in the main view is see-through in every view unless an entry sets
 its `opacity`. An entry covers the named node's subtree, and the entries apply in order, each adding
@@ -5330,13 +5340,54 @@ over the node's own mapper. The geometry, the shader replacements and the textur
 copied. The twin follows the node's transform, visibility and material every frame, so a node that
 moves, changes colour or swaps LOD rung keeps its override.
 
-**Volumes in views.** A `type: volume` node (VTK's GPU raycaster) draws in every view as it is, and
-takes `opacity` (every point of its opacity function scaled) and `transform`. A restyled one is a
-second `vtkVolume` with its own property and its own mapper, which uploads the volume a second
-time: a GPU volume mapper keeps one set of transfer-function tables, for the property it last drew.
-A `volslice` node's slices face the camera they were swept for. A view from a camera of its own
-draws slices of its own, swept for its camera, over the node's shaders, textures and transfer
-function (`VolSliceNode::viewProp`); a `camera: main` view draws the node's own.
+**Volumes in views.** An override entry that covers a volume node, of any of the three kinds,
+restyles it in that view only:
+
+| Field | On a volume |
+|---|---|
+| `transfer_function` | the view's own transfer function: `preset:` and the `cvc::tf::model` keys, as a volume node's `transfer_function:` takes them (§5.4), its `auto` domain over the node's data range; or `{ bind: <key> }`, the model string at that state key (resolved as the view's other binds are), read every frame, so a `tf_editor` bound to the key drives one view's look. Nothing at the key, or a malformed model: the node's own |
+| `color` | every colour point replaced by this colour, the opacity kept: the volume in one hue |
+| `opacity` | every opacity point scaled |
+| `transform` | moves a `type: volume` or `volslice` node, as it moves a mesh; a `volren` node stays where it is |
+
+They apply in that order: the view's transfer function (the node's own when the entries set none),
+then `color`, then `opacity`. `drawstyle`, `line_width` and `point_size` mean nothing to a volume:
+the view logs one warning per entry that sets one over a volume, and ignores it. The main view and
+every other view keep the node's own look, and the node's transfer function is never touched.
+
+```yaml
+- type: viewport
+  view: hot
+  camera: main
+  override:
+    "*": { transfer_function: { preset: hot } }      # every volume through the hot preset
+- type: viewport
+  view: edited
+  override:
+    ct: { transfer_function: { bind: views.ct_tf } } # a tf_editor bound to views.ct_tf drives it
+    bones: { color: [1.0, 0.9, 0.6], opacity: 0.5 }  # one hue, half as dense
+```
+
+How each kind does it:
+
+- A `type: volume` node (VTK's GPU raycaster) is drawn in a restyled or moved view by a stand-in, a
+  `vtkVolume` with its own property (the node's, restyled) and the node's shader. With cvcpkg's VTK
+  9.5.0+cvc.8 or later (`vtkGPUVolumeRayCastMapper::TransferFunctionsPerProperty`, which cvcGL turns
+  on for a node's mapper once a view draws a stand-in of it) the node's own mapper draws every
+  stand-in: it uploads the volume once and keeps each property's transfer-function tables. With an
+  older VTK a GPU volume mapper keeps one record, for the volume it drew last, and uploads its
+  volume again whenever another `vtkVolume` draws it, so a restyled stand-in has a mapper of its
+  own, which holds a second copy of the volume on the GPU (and a moved, unrestyled stand-in over the
+  node's mapper uploads the volume at every draw).
+- A `volslice` node's slices face the camera they were swept for. A view from a camera of its own
+  draws slices of its own, swept for its camera, over the node's shaders and volume texture
+  (`VolSliceNode::viewProp`), with uniforms of its own: the eye and view direction a sample shader
+  reads (`volsliceEye`, `volsliceView`), the slab growth and the opacity correction's exponent, so a
+  sample shader lit by the eye is lit right in every view. A restyled view, `camera: main` too,
+  draws slices of its own with a 256-entry transfer-function texture of its own, built from the
+  node's transfer function with the view's look applied and rebuilt when either changes; the volume
+  texture, the large one, stays the node's. A `camera: main` view that restyles nothing draws the
+  node's own slices.
 A `volren` node draws in every view, `camera: main` ones too. Its picture is raycast for one camera
 at one size, so each view raycasts the volume for its own camera at its own size times
 `volren.resolution_scale` (`VolRenNode::viewProp`), and draws it on a quad of its own, depth-tested
@@ -5348,8 +5399,13 @@ costs a raycast of its own at its raster: a 360 x 270 view at the default scale 
 180 x 135 rays each time, beside the main view's. The jobs share the node's raycaster and take turns
 on its worker thread, so views add latency rather than threads; on CUDA they share the device and
 the volume uploaded to it once, and a volume's shadow maps are built once for all of them. A view
-draws the scene without the volume until its first raycast lands. A `volren` node takes no
-`override:` yet.
+draws the scene without the volume until its first raycast lands. A restyled view's raycast takes
+the node's settings with its look applied to each volume's transfer function (the view's own
+transfer function lowered over that volume's range, its isocontours becoming the volume's
+isosurfaces as the node's `tf_binding` lowers them; then the colour, the isosurfaces' too; then the
+opacity, the isosurfaces' too), and raycasts again when the look changes. The volume is the node's;
+nothing is copied. Shadow maps depend on the opacity, so a node with shadows rebuilds them for each
+look it raycasts with.
 `examples/ariadne/documents/viewer_looks.ari` draws one scene four ways: wireframe, X-ray, a plan of
 one layer, and a clay model. `viewer_grid.ari` is four independent cameras on one scene.
 
@@ -5571,8 +5627,10 @@ placeholder. A new document removes the last one's views. (`cvcgl_ariadne_view_s
 `cvcgl_ariadne_views`.)
 
 Limits:
-- A `volren` node takes no restyling: no `override:` entry applies to it. A `volslice` node takes
-  `transform` but no restyling; a `type: volume` node takes `opacity` and `transform`.
+- A volume takes `transfer_function`, `color`, `opacity` and (but for `volren`) `transform`, and
+  no `drawstyle`, `line_width` or `point_size`. A `volren` node does not move in a view. A restyled
+  `type: volume` node costs a second copy of its volume on the GPU with a VTK older than cvcpkg's
+  9.5.0+cvc.8 (*Volumes in views*).
 - A view's shadows come from the main view's maps, unless it bakes its own. A node a view leaves
   out still casts its shadow there, and with `shadows: { focus: camera }` the maps follow the main
   camera, not the view's.
@@ -6577,6 +6635,152 @@ viewport (the node and its tags in `event`) and on the main view; the `context_m
 (§12) an open menu; and `ari_run_context_menu_ftxui` / `_tvision` Shift+F10, Down, Enter and Esc
 in a tmux pane (`src/ari/tests/context_menu_test.sh`, Linux CI).
 
+### 5.31 The main window: `main_window:`, `front:` and applications' settings pages
+
+*The main window* is the whole window behind every window: the main view, which draws the
+document's `scene:`, unless the document says to show something else there. An outermost
+document says what in a top-level `main_window:` block, and the shell lets the user choose it in
+its Settings window (docs/roadmap/ARIADNE_SHELL.md 4.14).
+
+```yaml
+main_window:
+  bind: shell.settings.main_window   # read from this subtree each frame
+  show: scene                        # the defaults, for leaves the subtree does not hold
+  override: ask
+front: shell.front                   # the application in the main view
+```
+
+The block's literal fields are the defaults for the leaves of the `bind:` subtree, which the
+runtime reads each frame from the state tree, so a change shows at the next frame. A leaf that is
+empty or unset takes the default. A document without settings writes the fields in the block and
+leaves out `bind:`:
+
+```yaml
+main_window:
+  show: gradient
+  gradient: { angle: 135, colors: ["#2b3a55", {color: "#0b0f18", at: 0.8}] }
+```
+
+| Leaf | Values | Default |
+|---|---|---|
+| `show` | `scene`, `image`, `video`, `color`, `gradient` | `scene` |
+| `image.src` (`image:` alone in the block) | a URI (§5.11) or a published image's name | none |
+| `image.fit` | `cover` (the window filled, cropped), `contain` (all of it, the colour around it), `fill` or `stretch`, `tile` (its own size, repeated from the top left), `center` | `cover` |
+| `video.src` (`video:` alone), `video.fit` | a video URI (§5.13); `fit` as `image.fit` | none, `cover` |
+| `video.loop`, `video.muted` | `1` / `0` | `1`, `1` |
+| `color` | a colour as §5.26 writes one (`r,g,b`, `#rrggbb`) | `0.09,0.10,0.12` |
+| `gradient.colors.<i>` | colour `i`, from 0, as many as are set in a row | `#2b3a55`, `#0b0f18` |
+| `gradient.at.<i>` | where colour `i` sits, 0..1 | spread evenly |
+| `gradient.angle` | degrees, as CSS's `linear-gradient`: 0 runs from bottom to top, 90 from left to right | 180 |
+| `override` | `never`, `ask`, `always`: whether an application may take the main window over | `ask` |
+
+- **`scene`** leaves the main view to show, as a document without the block has it. A document with
+  a `main_window:` and no `scene:` of its own keeps the host's own stage (arigl's grid and axes) as
+  its scene.
+- **Every host draws what it can, and the colour stands in for the rest**, so a document never
+  fails over it. The runtime asks the backend's capabilities before it draws: `scene` needs
+  `gl.scene`, `video` a window that is not a terminal (`term`), `image` real pixels
+  (`raster.bitmap`) or a colour terminal's half-blocks (`ui.color`), and `gradient` `ui.color`. A
+  host without `ui.color` draws none of it. What is drawn is mirrored to `ariadne.main_window.shows`
+  (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block), so a settings
+  page can say when the host shows the colour in place of what was chosen.
+- **Every other kind covers the main view.** The host stops drawing it, and its camera stops taking
+  the pointer (`SceneAdapter::show_main_view`); the scene stays realized, its world runs on, and the
+  other views of it still draw. The colour fills the window first, so it shows around a `contain`ed
+  or `center`ed picture, through a picture's transparent pixels, while a picture loads, when it
+  failed, and where a host plays no video.
+- **A gradient** is CSS's linear gradient: a line through the middle at `angle`, as long as the
+  window's corners need, so the first colour reaches one corner and the last the opposite one. It
+  blends in sRGB. Places out of order are moved up to the place before them, as CSS does.
+- **A picture** loads through the picture cache as a `background:`'s does (§5.12), fetched as the
+  document's principal. `tile` and `center` draw it at one picture pixel per display pixel; a
+  picture tiny enough to need more than 16384 tiles is tiled at a multiple of its size.
+- **A video** plays on a player of its own, silent and looping unless the leaves say otherwise, its
+  newest frame drawn as a picture with `video.fit`. It plays only while it is shown.
+- **ImGui** draws it on the background draw list, under every window, ahead of the menu bar. The
+  backend hook is `Backend::draw_main_window(MainWindowDraw)`, the description in
+  [`main_window.h`](../inc/cvc/ariadne/main_window.h) (with the gradient's bands and a picture's
+  quads for each fit, so a backend only draws them).
+- **FTXUI** draws it behind everything, in place of the host's background picture
+  (`FtxuiBackend::set_background`): composed for the screen, each half-block cell the colour, its
+  place's blend, or the picture placed for its fit (a picture pixel per terminal pixel for `tile`
+  and `center`, by the cell size), in real pixels on a kitty, Sixel or iTerm terminal. It is
+  composed again only when what it shows, its picture or the screen's size changes. **tvision**, an
+  FTXUI backend in hosted mode, draws it as its desktop (the background body, window `""`).
+- **Only the outermost document's** block is read. A mounted document's `main_window:` and `front:`
+  are ignored with a warning: it changes what the main window shows only by taking it over.
+
+**Taking the main window over.** `front: <key>` names the key that holds the application in the
+main view, by its id (a `mounts:` entry's `as`, a `load:`'s mount id). Writing it is how an
+application takes the main window over; drawing that application's scene there is the shell's
+next phase (SH6), and until then the main window keeps showing the default.
+
+- **`(app-request-view "main")`**, from an application's own programs, asks for it, and returns
+  `granted`, `asked` or `refused`. It asks only if it holds `request.main_view` (its `requires:`
+  asks, the loading document grants, §5.7); `override` gives the answer: `never` refuses, `always`
+  grants, and `ask` posts *<name> asks to take over the main window. Click to allow it.*, whose
+  click grants it and holds for the run. A second request while that notice stands posts nothing
+  more; a dismissed notice may be asked again. `(app-request-view "window")` gives the main window
+  back. From the document's own programs it answers `granted` and changes nothing.
+- **`(app-view AS "main"|"window")`** is the document's own (a mounted document's programs get a
+  `PermissionError`): it puts application `AS` in front, or takes it back, whatever `override`
+  says, since that is the user's choice (a menu's *Show in the main view*).
+- Set to `never`, `override` sends an application a request put in front back at the next frame,
+  and leaves one the document put there. Quitting or closing the application in front empties
+  `front:`, so the default comes back.
+- `request.main_view` is read when the request is made, not when the program started: once a
+  grant is withdrawn (SH9's *Permissions...*), the application's next request is refused, a notice
+  still asking for it goes, and if a request put it in front it goes back, as `never` sends it.
+
+**Applications' settings pages.** A document adds pages of its own to the Settings window of the
+document that loads it with `contributes: settings:`, read with it when it loads:
+
+```yaml
+contributes:
+  settings:
+    - page: Display                    # the page's title, after the application's name
+      children:                        # widgets of its own, bound and run in its scope
+        - checkbox: Show the HUD
+          bind: settings.hud
+    - page: Driving
+      section: main_window             # shown only while it is in the main view
+      children:
+        - combo: Camera
+          bind: settings.camera
+          options: [chase, cockpit]
+    - page: Tuning
+      root: settings.tuning            # or a settings: editor over a subtree of its own (§4)
+```
+
+- A page is `children:` (any widgets) or `root:` with what a `settings:` widget takes (`filter:`,
+  `groups:`, `search:`, ...). It is bound, and its handlers run, in the contributing document's
+  scope with its functions, so it reaches only its own keys.
+- **`app_settings: applications`** (or `main_window`; `type: app_settings` with `section:`) is where
+  the loading document shows them: each running application's pages of that section, the
+  document's own first, then the applications in the order they opened, each under its own section
+  titled *<application> — <page>* (a collapsing header in ImGui, a rule and the title elsewhere,
+  `Backend::begin_section`). `main_window` pages show only for the application in front, and the
+  document's own while no application is.
+- A page shows while its application runs, and goes at the next frame after it is quit or closed;
+  its values stay in its state, which a closed application keeps for the run (§6.8), so it shows
+  them again when it reopens. A document alone shows its own pages where it places
+  `app_settings:`.
+- `contributes:`'s `menus:` and `context_menus:` are not built yet: they warn and are ignored.
+
+`ariadne_main_window_test` checks each kind's fallback on a terminal and on one without colour,
+FTXUI's cells for a colour, a gradient and a picture, tvision's desktop, and the real `shell.ari`
+in FTXUI (its Settings window, an application's page, the note that the colour stands in); and it
+checks the description's leaves (written, read back, and copied leaf by
+leaf to another app), the literal defaults under a bound subtree, a bad leaf's warning, the
+gradient's stops, line and bands and a picture's quads for each fit, each kind handed to the
+backend (a published picture, a picture by URI once loaded, a video's frame from a registered
+player), a mounted document's block ignored, the override gate (`never`, `always`, `ask` and its
+notice clicked in the bell's menu, `never` sending a requested application back and leaving the
+document's choice), `app-view` refused to a mount, closing giving the main window back, and an
+application's pages while it runs, in front and after it closes and reopens. `cvcgl_ariadne_main_window`
+checks each kind in ImGui's pixels: a colour, a gradient at 90, 0 and 135 degrees, a picture in
+each fit, a video's frame, the main view not drawn under them, and drawn again for `scene`.
+
 ## 6. Composition: include / import / load
 
 Three mechanisms compose documents. They differ in **isolation**, not in how they
@@ -6803,6 +7007,7 @@ copy (a libcvc checkout's `src/cvc/ariadne`). Each binds state keys a C++ object
 | `mesh_tools` | a `mesh_lab` node (§5.4; arg `node`, default `mesh`) |
 | `fe_controls` | an `fe_lab` node (§5.4; arg `node`, default `domain`) |
 | `contour_tiler` | a `contour_lab` node (§5.4; args `node`, default `contours`, `title`, `id` and `slices`, the slice range's slider end): the component picker, the slice range, the tiler's parameters, Tile, Stop and Load, and a progress bar naming the slice pair |
+| `tight_cocone` (`cvc://components/mesh/tight_cocone.ari`) | no node: a point set the app holds, a dataset's geometry (args `source`, default `points`, and `item`, default `geometry`), and Tight Cocone's surface through it ([`tight_cocone.h`](../inc/cvc/geometry/tight_cocone.h), VolumeRover's TightCocone). Run starts `cocone.tight-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `tight_cocone`; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(tight-cocone-step JOB RESULT)` from `on_tick`: it seeds the parameters, and once a run is done puts its surface in the dataset RESULT (arg `result`, default the source) as the output `surface` (`data-put`, §5.17), its counts under `<job>.info.*`; a node with `source: { data: <result>, item: surface }` draws it. `examples/ariadne/documents/tight_cocone_lab.ari` is the demo |
 | `scene_view` | a window holding a view of the scene (the `viewport` widget, §5.18), from a camera of its own or a named one (args `view`, `scene`, `show`, `hide`, `mode`, `camera`, `chrome`, `shadows`, `caption`, `width`, `height`, `title`, `id`) |
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
 | `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
@@ -6837,6 +7042,25 @@ scene:
 
 `camera_controls` and `scene_controls` also ship their widgets without the window
 (`camera_settings`, `shadow_settings`); `viewer_settings` is built from them.
+
+**Parameter panels.** `components/params/` holds a panel for each `cvc::param_table`, generated
+from the table (`cvc::param_panel_ari`, [PORT_SHARED_PIECES.md](PORT_SHARED_PIECES.md)):
+`params/<stem>_panel.ari` has a `<stem>_panel` window and a `<stem>_params` group of the same
+widgets, both taking `keys`, the key root the table's fields sit under. A port's window starts from
+one and puts its own buttons in the `before` and `after` slots:
+
+```yaml
+import: cvc://components/params/seeded_segmentation_panel.ari
+windows:
+  - include: seeded_segmentation_panel
+    args: { keys: graphics.root.children.grid.grid.segment, title: Segment }
+    slots:
+      after:
+        - { button: Segment, on: (state-set "graphics.root.children.grid.grid.request" "segment") }
+```
+
+[`params/INDEX.ari`](../src/cvc/ariadne/components/params/INDEX.ari) lists them with their default
+`keys`. They are checked in, and `param_panel_test` fails when one is not what the generator writes.
 
 The `card` is a generic social or inbox card (§5.11 pictures, slots in §6.1):
 
@@ -7048,9 +7272,10 @@ shell.apps.<id>.credential_store    a --net-policy file, a --credential-store an
 shell.apps.<id>.e2ee_store          --e2ee-store SPEC, read as it opens
 ```
 
-and the Runtime writes back `status` (`open`, `refused`, `closed`), `error` (why it was
-refused), `principal`, `name`, `holds` (the grant tokens it holds) and `net_origins` (the
-origins it reaches beyond its principal's), the last two comma-separated. `<id>` is a state key
+and the Runtime writes back `status` (`open`, `refused`, `closed`, or `fetching` while a link's
+document is on its way, §9.4), `error` (why it was refused), `principal`, `name`, `holds` (the
+grant tokens it holds) and `net_origins` (the origins it reaches beyond its principal's), the
+last two comma-separated, and `source.*`: where a link's document came from (§9.4). `<id>` is a state key
 segment (`[A-Za-z0-9_]`, not starting with a digit). `background` is the slot's `in_background:`
 when the entry says neither run nor hold (that a value, or a key holding `hold` or a true value;
 else run). `view` is SH6's. `grants` and `argv` are each a value split at spaces (and, for
@@ -8007,6 +8232,51 @@ iPad's Mac user agent by its touch screen), and the browser's own user agent.
 `window.ariadneWeb.state` is then `unsupported` and `ariadneWeb.needs` holds the text.
 `arigl_web_smoke.mjs` checks the gate in headless Chrome with `WebAssembly.Suspending` deleted
 before the page's script runs, as Chrome, on an iPhone and on an iPad.
+
+**Packed** (`.aria`, docs/roadmap/ARIADNE_SHELL.md 4.12): `ari pack DIR` writes `DIR.aria`, a zip of
+every file under the directory (names starting with `.` and links left out) and `aria.manifest`:
+the entry document (`main.ari`, or the directory's one `.ari` at its top, or `--entry`), its
+`meta` (name, version, description, `icons`), and each file's SHA-256, size and path, written as
+world-pack index lines (OW5k, `world_pack.h`), so one checker serves both. It prints the
+manifest's SHA-256: a link pins the archive with `#sha256=<it>`. `--sign KEYFILE` adds
+`aria.sig`, an Ed25519 signature over the manifest by a signing key of the publisher's own
+(`ari pack --new-key KEYFILE` makes one and prints its public key, for the account that lists
+it; never the end-to-end identity key), and `--publisher` names that account in the manifest.
+The pin and the signature cover the manifest and the manifest covers every file, so packing the
+same files again with another compressor changes neither. `ari pack --check FILE.aria [--pin
+SHA256]` reads an archive as the shell does. The reader is strict ([`aria.h`](../inc/cvc/ariadne/aria.h)):
+the archive holds exactly the manifest's files, the manifest and the signature; no absolute
+path, `..`, link, directory, duplicate name (also told apart only by case), name a Windows disk
+cannot hold, byte outside what the central directory lists, encryption, data descriptor, zip64
+or comment; each file's size is checked before it is inflated and its SHA-256 after; the total
+size (512 MiB) and the file count (4096) are capped before anything is inflated; and the
+manifest is checked against the pin before it is parsed.
+
+**From a link** (a shell's `mounts:` entry, natively; ARIADNE_SHELL.md 4.12, SH13): an entry
+whose `uri` is `https://...` (or `http://` to localhost, for tests) is fetched on a thread of its
+own, its `status` `fetching` meanwhile, and opened from a cache per principal and content hash
+([`doc_link.h`](../inc/cvc/ariadne/doc_link.h)). The reply's media type decides what it is
+(`application/vnd.cvc.ari+yaml`, `application/vnd.cvc.aria+zip`); a generic one
+(`application/octet-stream`, `text/plain`, none; a YAML type for an `.ari`, a zip type for an
+`.aria`) leaves it to the path's extension; anything else is not a document and is refused. An
+`.ari` is fetched with the files it names relative to itself, from its own origin only, as the
+browser fetches a served set; an `.aria` is read strictly as above. A fragment
+`#sha256=<hex>` pins the `.ari`'s bytes or the `.aria`'s manifest, and bytes that do not match
+are refused; a pinned link already in the cache opens from there at once, its pin checked again,
+with nothing fetched; an unpinned one is fetched every time it is opened. The cache is
+`CVC_ARIADNE_DOC_CACHE`, else `%LOCALAPPDATA%\cvc\cache\ariadne-docs` or
+`$XDG_CACHE_HOME/cvc/ariadne-docs` (`~/.cache/...`), one directory per principal and one per set
+in it, capped at 1 GiB (the sets used longest ago go first); a host sets another with
+`AppRuntime::set_doc_cache`. Fetching needs the host's network on (`--net`), and reaches the
+link's own origin whatever the launcher's allowlist says. The document runs as
+`remote:<origin>` (§6.8), its fetched set recorded as its principal's files
+(`ScopePrincipal::files_root`). The entry's `source.kind` (`ari`, `aria`), `source.url`,
+`source.pinned`, `source.sha256`, `source.signature` (`unsigned`, `verified`, `retired`,
+`unbound`, `unchecked`; a `wrong` one refuses the archive), `source.signer`, `source.publisher`
+and `source.from_cache` are what the shell's badge shows (SH14). A signature is `verified` when
+the manifest's publisher lists the key (`AppRuntime::set_publisher_keys`, the account's list),
+`retired` when they list it as rotated out, and `unbound` when it is valid but no account lists
+it.
 
 A path the document hands a scene source or a data reader (`source: { file: ... }`) is
 relative to the working directory, not to the document. The browser shell runs in the

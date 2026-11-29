@@ -26,6 +26,7 @@
 #include <cvc/geometry/pocket_tunnel_params.h>
 #include <cvc/geometry/secondary_structures_params.h>
 #include <cvc/geometry/skeleton_params.h>
+#include <cvc/geometry/tight_cocone_params.h>
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/volume/class_surfaces.h>
 #include <cvc/volume/gradient_vector_diffusion_params.h>
@@ -81,6 +82,7 @@ std::vector<generated_table> generated() {
       table<cvc::grid_contour_object>("grid_contour_object"),
       table<cvc::pocket_tunnel_params>("pocket_tunnel_params"),
       table<cvc::secondary_params>("secondary_params"),
+      table<cvc::tight_cocone_params>("tight_cocone_params"),
   };
 }
 

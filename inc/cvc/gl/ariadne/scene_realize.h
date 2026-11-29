@@ -142,6 +142,11 @@ struct RealizeOptions {
   // Where the scene's physics world publishes its telemetry (`<key>.stats.*`, resolved against the
   // bind prefix like a widget bind). Empty: it publishes none (a document's other scenes).
   std::string physics_key = "physics";
+  // Grounds the host already has, by node id, as a heightfield node's own (RealizedScene::
+  // height_fields): what a node of the scene names in `world:` or `ground:` (a water node's) when
+  // the ground is drawn by another node or another scene (room_view: a relay's world, drawn from
+  // its dataset, and its sea over the terrain the client's physics has).
+  std::map<std::string, std::shared_ptr<const cvc::height_field>> height_fields;
   // How a node's `repeat: (expr)` is counted, each frame: the document's read lane
   // (SceneAdapter::CountFn, Runtime::eval_count). Empty: such a node warns and draws no copies; a
   // count that is a number or a state key needs none.
@@ -505,6 +510,18 @@ cvc::volume sdf_volume_of_mesh(cvc::app &app, const cvc::geometry &mesh, int dim
 // a node's source: { sdf } and fit: take them. The volume is the dataset's `volume`. Needs a
 // CVC_ENABLE_SDF build (the load fails saying so without one). register_cvcgl_extensions calls it.
 void register_sdf_data_generator(cvc::app &app);
+
+// The data generator `mesh` on `app`: a mesh made as a dataset, so a document has a mesh (or its
+// points) on the state tree without a file of its own, for the components that view one
+// (cvc://components/mesh/tight_cocone.ari):
+//   data:
+//     bunny:
+//       generate: mesh
+//       params: { mesh: stanford.bunny, triangles: 4000, fit: { height: 100, up: y } }
+// mesh (a mesh URI such as the embedded stanford.bunny, or a file relative to the document),
+// triangles (decimated to about this many with cvc::simplify; 0 or absent: as read) and fit (as
+// sdf's). The mesh is the dataset's `geometry`. register_cvcgl_extensions calls it.
+void register_mesh_data_generator(cvc::app &app);
 
 // The volume a node's `source:` declares: `{ file }`, or `{ sdf: { mesh, dim, algorithm } }`
 // (algorithm v1 | v2 | igl; igl falls back to v2 with a warning when cvc::mesh_ops_available() is
