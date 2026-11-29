@@ -408,9 +408,103 @@ private:
   RichLayout layout_;
 };
 
+// `src` cut to a box `box_w` x `box_h` wide (any unit: only the shape counts), about its centre.
+// A picture's box is whole cells (draw_image's picture_cells), which can't always hold its shape: a
+// square four columns wide on a 7 x 17 cell is 28 x 34 px. So it loses a sliver off two sides
+// instead of being stretched. `src` itself when it already has the box's shape.
+cvc::image cut_to_shape(const cvc::image &src, double box_w, double box_h) {
+  const int sw = src.width(), sh = src.height();
+  if (src.empty() || !(box_w > 0.0) || !(box_h > 0.0))
+    return src;
+  int cw = sw, ch = sh;
+  if (sw * box_h > sh * box_w) // wider than the box: its sides go
+    cw = std::clamp(static_cast<int>(std::lround(sh * box_w / box_h)), 1, sw);
+  else // taller: its top and bottom go
+    ch = std::clamp(static_cast<int>(std::lround(sw * box_h / box_w)), 1, sh);
+  if (cw == sw && ch == sh)
+    return src;
+  const std::size_t bpp = src.bytes_per_pixel(), row = static_cast<std::size_t>(cw) * bpp;
+  const std::size_t stride = src.row_stride_bytes();
+  const unsigned char *at = src.data() + static_cast<std::size_t>((sh - ch) / 2) * stride +
+                            static_cast<std::size_t>((sw - cw) / 2) * bpp;
+  std::vector<unsigned char> out(row * static_cast<std::size_t>(ch));
+  for (int y = 0; y < ch; ++y)
+    std::copy_n(at + static_cast<std::size_t>(y) * stride, row,
+                out.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(y) * row));
+  return cvc::image(cw, ch, src.format(), src.type(), out.data());
+}
+
 // An RGB image drawn as half-block cells: each cell is two vertically stacked pixels, the upper
 // one the glyph's foreground and the lower one its background ('▀'). On a terminal with no colour
 // it falls back to a luminance ramp, one glyph per cell. `pixels` is cols x (2 * rows) RGB8.
+// ARIADNE_SHELL.md 4.14, §5.31 the main window composed for the screen's raster (w x h RGB8): its
+// colour, each pixel's blend for a gradient, or the picture (`rgb`, its `alpha` or none) placed for
+// its fit over the colour, `ppw` x `pph` being the picture's own size in raster pixels (tile and
+// center draw it at that size).
+cvc::image compose_main_window(const cvc::ariadne::MainWindow &look, const cvc::image &rgb,
+                               const cvc::image &alpha, float ppw, float pph, int w, int h) {
+  namespace ari = cvc::ariadne;
+  cvc::image out(w, h, cvc::image::pixel_format::RGB, cvc::image::data_type::u8);
+  unsigned char *d = out.data();
+  const auto byte = [](float v) {
+    return static_cast<unsigned char>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+  };
+  for (int i = 0; i < w * h; ++i)
+    for (int k = 0; k < 3; ++k)
+      d[3 * i + k] = byte(look.color[k]);
+  if (look.show == ari::MainWindowShow::Gradient) {
+    const ari::GradientStops stops = ari::gradient_stops(look);
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        const std::array<float, 3> c = ari::gradient_color(
+            stops, ari::gradient_param(look.gradient_angle, static_cast<float>(w),
+                                       static_cast<float>(h), x + 0.5f, y + 0.5f));
+        for (int k = 0; k < 3; ++k)
+          d[3 * (y * w + x) + k] = byte(c[k]);
+      }
+    return out;
+  }
+  if (rgb.empty() ||
+      (look.show != ari::MainWindowShow::Image && look.show != ari::MainWindowShow::Video))
+    return out;
+  const ari::MainWindowFit fit =
+      look.show == ari::MainWindowShow::Video ? look.video_fit : look.image_fit;
+  // Each quad shows part of the whole picture at one scale: the picture is resampled once to the
+  // size it has at that scale, and the part copied over.
+  cvc::image scaled, scaled_alpha;
+  for (const ari::ImageQuad &q :
+       ari::image_quads(fit, static_cast<float>(w), static_cast<float>(h), ppw, pph)) {
+    const int fw = std::max(1, static_cast<int>(std::lround((q.x1 - q.x0) / (q.u1 - q.u0))));
+    const int fh = std::max(1, static_cast<int>(std::lround((q.y1 - q.y0) / (q.v1 - q.v0))));
+    if (scaled.width() != fw || scaled.height() != fh) {
+      scaled = rgb.resized(fw, fh, cvc::image::resize_filter::box);
+      scaled_alpha =
+          alpha.empty() ? cvc::image() : alpha.resized(fw, fh, cvc::image::resize_filter::box);
+    }
+    const int x0 = static_cast<int>(std::lround(q.x0)), x1 = static_cast<int>(std::lround(q.x1));
+    const int y0 = static_cast<int>(std::lround(q.y0)), y1 = static_cast<int>(std::lround(q.y1));
+    const int sx0 = static_cast<int>(std::lround(q.u0 * fw));
+    const int sy0 = static_cast<int>(std::lround(q.v0 * fh));
+    const unsigned char *s = scaled.data();
+    const unsigned char *a = scaled_alpha.empty() ? nullptr : scaled_alpha.data();
+    for (int y = std::max(0, y0); y < std::min(h, y1); ++y)
+      for (int x = std::max(0, x0); x < std::min(w, x1); ++x) {
+        const int sx = std::clamp(sx0 + (x - x0), 0, fw - 1);
+        const int sy = std::clamp(sy0 + (y - y0), 0, fh - 1);
+        const std::size_t si = static_cast<std::size_t>(sy) * fw + sx;
+        const float k = a ? a[si] / 255.0f : 1.0f;
+        unsigned char *p = d + 3 * (static_cast<std::size_t>(y) * w + x);
+        for (int c = 0; c < 3; ++c)
+          p[c] = static_cast<unsigned char>(k * s[3 * si + c] + (1.0f - k) * p[c] + 0.5f);
+      }
+  }
+  return out;
+}
+
+// The published name the composed main window goes by: not a name a document can publish.
+constexpr const char *kMainWindowImage = "\x1F"
+                                         "main_window";
+
 class HalfBlockImage : public fx::Node {
 public:
   // `alpha` (GRAY u8, the size of `pixels`, or empty: all opaque): a pixel under half opacity is
@@ -1198,6 +1292,10 @@ struct FtxuiBackend::Impl {
   long walks = 0;               // walks finished (hosted menus join from the second)
   std::string background;       // the published image drawn behind everything ("" = none)
   cvc::image background_scaled; // that image resampled to the screen's cells
+  // §5.31 the main window this frame (draw_main_window): the composed picture's name, or "" when
+  // the document draws none (the host's background shows), and what it was composed from.
+  std::string main_bg, main_key;
+  PixCache main_px; // its pixel modes' resampling
   long z_top = 0;
   std::unordered_map<std::string, fx::Box> boxes; // node-based: reflect() keeps references
   std::map<std::string, Picture> images;
@@ -1455,14 +1553,18 @@ struct FtxuiBackend::Impl {
   }
 
   // Lay picture `p` out as a pixel-mode image of cols x rows cells, recorded for this walk.
+  // `keep_shape`: a picture (draw_image) is cut to the box's shape rather than stretched to it; the
+  // backdrop is stretched over the screen.
   std::shared_ptr<PixelGfx> pixel_image(const std::string &key, const Picture &p, PixCache &pc,
-                                        int cols, int rows, ImageMode md) {
+                                        int cols, int rows, ImageMode md, bool keep_shape = false) {
     int w = 0, h = 0;
     raster_size(cols, rows, md, w, h);
     if (pc.gen != p.gen || pc.raster.width() != w || pc.raster.height() != h) {
-      pc.raster = p.rgb.width() == w && p.rgb.height() == h
-                      ? p.rgb
-                      : p.rgb.resized(w, h, cvc::image::resize_filter::box);
+      // w x h has the box's shape
+      const cvc::image shaped = keep_shape ? cut_to_shape(p.rgb, w, h) : p.rgb;
+      pc.raster = shaped.width() == w && shaped.height() == h
+                      ? shaped
+                      : shaped.resized(w, h, cvc::image::resize_filter::box);
       pc.gen = p.gen;
       pc.cells = cvc::image();
     }
@@ -2553,8 +2655,23 @@ struct FtxuiBackend::Impl {
 
   // ---- composing the frame ---------------------------------------------------------------------
 
-  // The backdrop (set_background) as a screen-filling half-block image, or nullptr.
+  // The backdrop as a screen-filling image, or nullptr: the document's main window (§5.31),
+  // composed for this screen, else the host's (set_background).
   fx::Element backdrop() {
+    if (!main_bg.empty()) {
+      const auto mw = images.find(main_bg);
+      if (mw != images.end() && !mw->second.rgb.empty()) {
+        const int cols = std::max(1, term_w), rows = std::max(1, term_h);
+        if (pixels())
+          return std::make_shared<PixelImage>(
+              pixel_image("mw|", mw->second, main_px, cols, rows, mode()));
+        return std::make_shared<HalfBlockImage>(
+            mw->second.rgb.width() == cols && mw->second.rgb.height() == 2 * rows
+                ? mw->second.rgb
+                : mw->second.rgb.resized(cols, 2 * rows, cvc::image::resize_filter::box),
+            cols, rows, opt.image_color);
+      }
+    }
     const auto it = images.find(background);
     if (background.empty() || it == images.end() || it->second.rgb.empty())
       return nullptr;
@@ -2657,6 +2774,7 @@ Capabilities FtxuiBackend::capabilities() const {
 
 void FtxuiBackend::begin_frame() {
   Impl &m = *m_;
+  m.main_bg.clear(); // §5.31 drawn again this frame, or not at all
   m.stack.clear();
   m.stack.emplace_back(); // the root list
   m.ids.clear();
@@ -4918,6 +5036,40 @@ void FtxuiBackend::set_image(const std::string &name, const cvc::image &img) {
 
 void FtxuiBackend::clear_image(const std::string &name) { m_->images.erase(name); }
 
+void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
+  Impl &s = *m_;
+  s.main_bg.clear();
+  const ImageMode md = s.mode();
+  // The scene is the host's (a terminal draws none; arigl --terminal sets its own background), and
+  // a terminal without colour draws no picture behind the windows (§5.12).
+  if (mw.look.show == MainWindowShow::Scene || md == ImageMode::Mono)
+    return;
+  const int cols = std::max(1, s.term_w), rows = std::max(1, s.term_h);
+  int w = 0, h = 0;
+  s.raster_size(cols, rows, md, w, h);
+  const Impl::Picture *pic = nullptr;
+  if ((mw.look.show == MainWindowShow::Image || mw.look.show == MainWindowShow::Video) &&
+      !mw.image.empty())
+    if (const auto it = s.images.find(mw.image); it != s.images.end() && !it->second.rgb.empty())
+      pic = &it->second;
+  // Composed again only when what it shows, the picture or the raster changed.
+  std::string key = std::to_string(w) + "x" + std::to_string(h) + "|" + mw.image + "#" +
+                    std::to_string(pic ? pic->gen : 0);
+  for (const auto &[leaf, text] : main_window_leaves(mw.look))
+    key += "|" + text;
+  if (key != s.main_key) {
+    s.main_key = key;
+    // A picture pixel per terminal pixel: the raster's pixels are cells' worth of them scaled.
+    const float sx = static_cast<float>(w) / static_cast<float>(cols * std::max(1, s.cell_w()));
+    const float sy = static_cast<float>(h) / static_cast<float>(rows * std::max(1, s.cell_h()));
+    const cvc::image composed = compose_main_window(
+        mw.look, pic ? pic->rgb : cvc::image(), pic ? pic->alpha : cvc::image(),
+        pic ? pic->rgb.width() * sx : 0.0f, pic ? pic->rgb.height() * sy : 0.0f, w, h);
+    set_image(kMainWindowImage, composed);
+  }
+  s.main_bg = kMainWindowImage;
+}
+
 void FtxuiBackend::set_background(const std::string &image_name) {
   m_->background = image_name;
   m_->background_scaled = cvc::image();
@@ -4952,32 +5104,65 @@ void FtxuiBackend::image_raster(int cols, int rows, int &w, int &h) const {
 std::string FtxuiBackend::take_graphics() { return m_->emit_graphics(); }
 std::string FtxuiBackend::release_graphics() { return m_->release_graphics(); }
 
+namespace {
+
+// The box of whole cells a picture is drawn in, at most `cols` wide: `aspect` is the picture's
+// height over its width, `cell` a cell's width over its height. Rows round to whole cells, up to
+// half a row off, which is a fifth of the height of a picture three rows tall (an avatar). So of
+// the boxes from `cols` down to three quarters of it, the widest whose shape is within 2% of the
+// picture's, else the nearest.
+void picture_cells(double aspect, double cell, int cols, int &c, int &r) {
+  const auto rows_at = [&](int n) {
+    return std::max(1, static_cast<int>(std::lround(n * aspect * cell)));
+  };
+  const auto off = [&](int n, int m) { return std::abs(std::log(m / (n * aspect * cell))); };
+  c = std::max(1, cols);
+  r = rows_at(c);
+  double best = off(c, r);
+  const int narrowest = std::max(1, c - c / 4);
+  for (int n = c - 1; n >= narrowest && best > 0.02; --n) {
+    const int m = rows_at(n);
+    const double e = off(n, m);
+    if (e < best) {
+      best = e;
+      c = n;
+      r = m;
+    }
+  }
+}
+
+} // namespace
+
 bool FtxuiBackend::draw_image(const char *name, float width) {
   Impl &m = *m_;
   const auto it = m.images.find(name ? name : "");
   if (it == m.images.end() || it->second.rgb.empty())
     return false;
   Impl::Picture &p = it->second;
-  // `width` px -> columns; rows keep the image's aspect given the cell's (each cell is two pixels
-  // tall, so a cell_px_w x cell_px_h cell shows a 1 x 2 block of square pixels at the right scale).
-  const int cols = std::clamp(m.px_to_cols(width), 1, std::max(1, m.term_w - 2));
+  // `width` px -> at most that many columns, and rows that keep the picture's shape on the
+  // terminal's cell: its real size where the terminal or --cell-size gave one (a browser page
+  // measures it), else cell_px_w x cell_px_h. A half-block cell shows a 1 x 2 block of the
+  // picture's pixels, a pixel-mode cell its share of them; either way the box has the picture's
+  // shape, to within whole cells, and the picture is cut to the box (cut_to_shape: a sliver off two
+  // sides), never stretched. (On a 7 x 17 cell, 8 x 16 made every picture a fifth too tall.)
+  const int most = std::clamp(m.px_to_cols(width), 1, std::max(1, m.term_w - 2));
   const double aspect = double(p.rgb.height()) / double(p.rgb.width());
-  if (m.pixels()) { // real pixels: the rows follow the terminal's real cell shape
-    const int rows =
-        std::max(1, static_cast<int>(std::lround(cols * aspect * m.cell_w() / double(m.cell_h()))));
+  int cols = most, rows = 1;
+  picture_cells(aspect, m.cell_w() / double(m.cell_h()), most, cols, rows);
+  if (m.pixels()) {
     const std::string id = m.uid("img|");
     m.leaf(id, false,
-           std::make_shared<PixelImage>(m.pixel_image(id, p, p.px, cols, rows, m.mode())));
+           std::make_shared<PixelImage>(m.pixel_image(id, p, p.px, cols, rows, m.mode(), true)));
     m.last_picture_cols = cols;
     return true;
   }
-  const int rows =
-      std::max(1, static_cast<int>(std::lround(cols * aspect * m.opt.cell_px_w / m.opt.cell_px_h)));
   if (p.scaled.width() != cols || p.scaled.height() != 2 * rows) {
-    p.scaled = p.rgb.resized(cols, 2 * rows, cvc::image::resize_filter::box);
-    p.scaled_alpha = p.alpha.empty()
-                         ? cvc::image()
-                         : p.alpha.resized(cols, 2 * rows, cvc::image::resize_filter::box);
+    const double box_w = double(cols) * m.cell_w(), box_h = double(rows) * m.cell_h();
+    p.scaled =
+        cut_to_shape(p.rgb, box_w, box_h).resized(cols, 2 * rows, cvc::image::resize_filter::box);
+    p.scaled_alpha = p.alpha.empty() ? cvc::image()
+                                     : cut_to_shape(p.alpha, box_w, box_h)
+                                           .resized(cols, 2 * rows, cvc::image::resize_filter::box);
   }
   m.leaf(m.uid("img|"), false,
          std::make_shared<HalfBlockImage>(p.scaled, cols, rows, m.opt.image_color, p.scaled_alpha));
@@ -5203,7 +5388,14 @@ TermRows FtxuiBackend::render_window(const std::string &id, int width, int heigh
     stack.push_back(p);
   fx::Element el = fx::dbox(std::move(stack));
   fx::Screen screen(width, height);
-  fx::Render(screen, el);
+  {
+    // In the palette the bodies were laid out in (tvision's: full colour, §5.26), as a frame's
+    // walk is: a picture's half-blocks and the main window (§5.31) make their colours as they
+    // render, and FTXUI gives a colour the terminal's nearest when it is made. Without it a
+    // terminal FTXUI takes for 16 colours (TERM, no COLORTERM) would get the nearest of those.
+    const PaletteScope palette(false, m.opt.palette);
+    fx::Render(screen, el);
+  }
   m.shown = m.last; // this window's boxes now hold its layout, in its own cells
   rows.resize(static_cast<std::size_t>(height));
   for (int y = 0; y < height; ++y) {
@@ -5783,6 +5975,7 @@ bool FtxuiBackend::draw_image_fit(const char *, float, float) { return false; }
 ColorEdit FtxuiBackend::color(const char *, const float[3]) { return {}; }
 void FtxuiBackend::set_image(const std::string &, const cvc::image &) {}
 void FtxuiBackend::clear_image(const std::string &) {}
+void FtxuiBackend::draw_main_window(const MainWindowDraw &) {}
 void FtxuiBackend::set_background(const std::string &) {}
 int FtxuiBackend::screen_width() const { return 0; }
 int FtxuiBackend::screen_height() const { return 0; }

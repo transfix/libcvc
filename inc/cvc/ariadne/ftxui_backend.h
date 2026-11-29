@@ -306,6 +306,11 @@ public:
   // draw on top of it. "" (the default) draws none. In hosted mode it is the background body
   // (window id ""). cvcGL's TerminalScene shows a 3D scene rendered offscreen this way.
   void set_background(const std::string &image_name);
+  // §5.31 the document's main window (ARIADNE_SHELL.md 4.14), drawn behind everything in place of
+  // set_background's picture: a colour, a gradient (each half-block cell its place's blend) or a
+  // picture placed for its fit, in half-blocks, or in real pixels on a kitty, Sixel or iTerm
+  // terminal. A scene, or a terminal without colour, draws none (the host's background shows).
+  void draw_main_window(const MainWindowDraw &mw) override;
   // The screen size in cells, as of the last frame drawn (or set_screen_size).
   int screen_width() const;
   int screen_height() const;

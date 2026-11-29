@@ -555,35 +555,48 @@ if(EMSCRIPTEN)
     endforeach()
     message(STATUS "ari: xterm.js for the browser page downloaded from registry.npmjs.org")
   endif()
-  # xterm.js's image addon 0.8.0 (the release for xterm.js 5.5): Sixel and iTerm2 inline images,
-  # which ari draws a document's pictures with when the page config asks (--graphics sixel; see
-  # web/ari-web.js). From CVC_XTERM_DIR or a prefix's share/xterm.js (cvcpkg's
-  # xterm-js-addon-image) when it is there, else the pinned npm package.
-  set(_ari_image_from "")
-  set(_ari_image_dirs "${CVC_XTERM_DIR}")
+  # The xterm.js addons that came after those three, each the release for xterm.js 5.5:
+  #   image 0.8.0       Sixel and iTerm2 inline images, which ari draws a document's pictures with
+  #                     when the page config asks (--graphics iterm or sixel; see web/ari-web.js);
+  #   unicode11 0.8.0   Unicode 11's character widths, which are ari's: an emoji takes two columns
+  #                     (xterm.js's own table gives it one, and a line with one ended a column short).
+  # Each from CVC_XTERM_DIR or a prefix's share/xterm.js (cvcpkg's xterm-js-addon-<name>) when it is
+  # there, else its pinned npm package (the spec _ari_xterm_npm takes).
+  set(_ari_addon_dirs "${CVC_XTERM_DIR}")
   foreach(_p IN LISTS CMAKE_PREFIX_PATH CMAKE_FIND_ROOT_PATH)
-    list(APPEND _ari_image_dirs "${_p}/share/xterm.js")
+    list(APPEND _ari_addon_dirs "${_p}/share/xterm.js")
   endforeach()
-  foreach(_d IN LISTS _ari_image_dirs)
-    if(_d AND EXISTS "${_d}/addon-image.js")
-      set(_ari_image_from "${_d}")
-      break()
+  foreach(_spec IN ITEMS
+      "addon-image|0.8.0|002f7492884300c0ed691bbe7381263d066b6b074d531b131466d8c774565fc0|lib/addon-image.js>addon-image.js,LICENSE>LICENSE.addon-image"
+      "addon-unicode11|0.8.0|0202c50aaa686eceb13301875788f6465d35bd0d3304bf26a913a0278e434d0f|lib/addon-unicode11.js>addon-unicode11.js,LICENSE>LICENSE.addon-unicode11")
+    string(REGEX REPLACE "\\|.*" "" _name "${_spec}")
+    if(_name STREQUAL "addon-unicode11")
+      set(_what "Unicode 11 addon")
+    else()
+      string(REGEX REPLACE "^addon-(.*)" "\\1 addon" _what "${_name}")
+    endif()
+    set(_from "")
+    foreach(_d IN LISTS _ari_addon_dirs)
+      if(_d AND EXISTS "${_d}/${_name}.js")
+        set(_from "${_d}")
+        break()
+      endif()
+    endforeach()
+    if(_from)
+      configure_file("${_from}/${_name}.js" "${_ari_xterm}/${_name}.js" COPYONLY)
+      # A prefix keeps its licence in share/doc/xterm-js-<name>/; CVC_XTERM_DIR's LICENSE* files
+      # were copied above.
+      get_filename_component(_root "${_from}/../.." ABSOLUTE)
+      if(EXISTS "${_root}/share/doc/xterm-js-${_name}/LICENSE")
+        configure_file("${_root}/share/doc/xterm-js-${_name}/LICENSE"
+                       "${_ari_xterm}/LICENSE.${_name}" COPYONLY)
+      endif()
+      message(STATUS "ari: xterm.js's ${_what} for the browser page from ${_from}")
+    else()
+      _ari_xterm_npm("${_spec}")
+      message(STATUS "ari: xterm.js's ${_what} for the browser page downloaded from registry.npmjs.org")
     endif()
   endforeach()
-  if(_ari_image_from)
-    configure_file("${_ari_image_from}/addon-image.js" "${_ari_xterm}/addon-image.js" COPYONLY)
-    # A prefix keeps its licence in share/doc/xterm-js-addon-image/; CVC_XTERM_DIR's LICENSE*
-    # files were copied above.
-    get_filename_component(_root "${_ari_image_from}/../.." ABSOLUTE)
-    if(EXISTS "${_root}/share/doc/xterm-js-addon-image/LICENSE")
-      configure_file("${_root}/share/doc/xterm-js-addon-image/LICENSE"
-                     "${_ari_xterm}/LICENSE.addon-image" COPYONLY)
-    endif()
-    message(STATUS "ari: xterm.js's image addon for the browser page from ${_ari_image_from}")
-  else()
-    _ari_xterm_npm("addon-image|0.8.0|002f7492884300c0ed691bbe7381263d066b6b074d531b131466d8c774565fc0|lib/addon-image.js>addon-image.js,LICENSE>LICENSE.addon-image")
-    message(STATUS "ari: xterm.js's image addon for the browser page downloaded from registry.npmjs.org")
-  endif()
   # The page goes next to <target>.js, with its names filled in by a plain replace (it has no
   # configure_file-style variables). Its loader and style sheet, and xterm/, go beside it; the
   # gallery's build-pages.py copies what <target>.page-files lists along with the page.

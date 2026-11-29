@@ -291,6 +291,11 @@ public:
   // A gesture took over the press (a second finger landed, TouchGestures): it is no click when it
   // comes up, and its drag, turning or steering, ends here.
   void cancelPointer();
+  // Whether the pointer moves the camera (the interactor's mouse, wheel and touch events reach it;
+  // keys always do). Off, a drag under way ends and its style passes the pointer by: the main view
+  // is covered by the document's main window (docs/roadmap/ARIADNE_SHELL.md 4.14). On by default.
+  void setPointerEnabled(bool on);
+  bool pointerEnabled() const;
 
   // The app context this controller was built with. Together with the inherited
   // stateName() it lets a UI bind widgets to "settings.*" without the caller

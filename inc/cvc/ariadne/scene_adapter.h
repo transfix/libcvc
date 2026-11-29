@@ -110,6 +110,12 @@ public:
   // rather than show it behind them. The default does nothing.
   virtual void no_scene() {}
 
+  // docs/roadmap/ARIADNE_SHELL.md 4.14: the document's main window covers the main view (a picture,
+  // a video, a colour or a gradient) or shows it again. A host that draws the main view may stop
+  // drawing it, and stop taking the pointer for its camera, while nothing would see it; the scene
+  // stays realized and its world runs on. The default does nothing.
+  virtual void show_main_view(bool on) { (void)on; }
+
   // Mirror bound `visible:` state onto the realized scene's nodes. Called once per
   // AppRuntime::drain(). A no-op until something has been realized.
   virtual void sync_visibility(cvc::app &app) = 0;

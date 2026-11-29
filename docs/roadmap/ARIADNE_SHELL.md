@@ -414,6 +414,43 @@ node's own look. How each kind does it:
   draws every view's property. `color` and `transfer_function` then come with no more cost than
   `opacity`.
 
+**As built in SH5** (ARIADNE.md §5.18, *Volumes in views*). Measured first, on VTK 9.5.0 with
+cvcpkg's patches through cvc.7: keeping the tables per property is not enough by itself. The GPU
+raycast mapper keeps one record per input (`vtkVolumeInputHelper`: the 3D texture, the tables and
+the `vtkVolume` it was made for) and makes a new one whenever another `vtkVolume` draws it, so one
+mapper drawn by two volumes uploads the volume at every draw: two renderers of one window, a 256^3
+volume, 24 uploads in 12 frames and 25.5 ms a frame, against 3.7 ms for two mappers (Intel Arc,
+Windows). It also keeps the shader program built for the first volume when the second needs other
+code (shading, a gradient opacity), and draws that one wrong. `vtkVolume::SetProperty` stamps the
+property modified, so swapping properties on one volume rebuilds tables and shader at every swap
+(no upload). libcvc's moved, unrestyled stand-in, a second `vtkVolume` over the node's mapper, was
+the upload-every-draw case.
+
+- **The VTK patch** (cvcpkg `vtk-gpu-volume-transfer-functions-per-property.patch`, vtk
+  9.5.0+cvc.8 and the vtk-python recipes; opt-in, written for upstream with its own VTK test):
+  `vtkGPUVolumeRayCastMapper::TransferFunctionsPerProperty`, forwarded by `vtkSmartVolumeMapper`.
+  On, the record stays whatever volume draws it (one upload), keeps each property's tables, uniform
+  names and build time and swaps them in (`vtkVolumeInputHelper::SelectTransferFunctions`), and a
+  volume other than the shader's rebuilds the shader source (the window's cache returns the
+  compiled program). The same scene: 1 upload, 4.0 ms a frame, each renderer's pixels identical to
+  its volume drawn by a mapper of its own.
+- **libcvc.** `VolumeLook` (cvcGL) is a view's look on a volume: its transfer function (a
+  `cvc::tf::model`), one colour and an opacity scale, applied in that order to a node's tables.
+  `scene_views` parses an entry's `transfer_function` (in place, or `{ bind: <key> }` read every
+  frame) and hands each kind its look: `VolRenNode::viewProp(view, look)` (the look joins what
+  decides whether the view raycasts again), `VolSliceNode::viewProp(view, look)` (a view actor of
+  its own with its own `volsliceEye`, `volsliceView`, `volsliceGrowth` and `volsliceAlphaExp` on
+  every draw, and a transfer-function texture of its own while restyled; the node now computes the
+  eye and view direction for the even sweep too), and the `type: volume` stand-in (a property of
+  its own over the node's mapper, with `TransferFunctionsPerProperty` on where the VTK has it,
+  CMake `CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY`; a mapper of its own otherwise).
+- **Tests.** `cvcgl_ariadne_volume_restyle` (each kind in each restyled view against a plain view,
+  third by third; the main view's pixels equal to the same document's without overrides; one
+  upload for three restyled views where the VTK has the patch; a bound transfer function followed;
+  a volslice sample shader lit by a view's own eye, drawing what the main view draws from that
+  camera) and the `volume_restyle` golden (each kind in the main view and in three views: hot, one
+  colour, half the opacity).
+
 ### 4.5 Asks and grants
 
 A mounted document asks for what lies beyond its scope in its `requires:` (§5.7), with the tokens
@@ -458,7 +495,8 @@ root:
 - **Granting.** `grants:` goes on a `load:` (a list of tokens) and on a `mounts:` slot, where it
   is the most any of the slot's applications may get. An entry's own `shell.apps.<as>.grants`
   picks from that. A mount grants its own mounts only tokens it holds itself, so a grant never
-  widens down the tree.
+  widens down the tree. The outermost document grants any token, `request.*` and `access.*`
+  included, though it holds none of those itself: it is the one that answers them.
 - **The defaults.** With no `grants:`, a mount gets `[extend.tray, extend.settings]`: its tray
   icons, as §5.25 gives a loaded application today, and its own page in the Settings window,
   which edits only its own keys. Its own application menu and its notifications need no token:
@@ -952,6 +990,48 @@ browser host, arigl-web, has the browser's sandbox around all of it already.
 - **The cache** is content-addressed, so a pack posted twice is fetched once. It has a size cap,
   and the Launcher lists what it holds.
 
+*As built in SH13* (ARIADNE.md §9.4 "Packed" and "From a link"):
+
+- **Recognising** ([`doc_link.h`](../../inc/cvc/ariadne/doc_link.h), `link_kind`): the two media
+  types above decide first; `application/octet-stream`, `binary/octet-stream`, `text/plain` or no
+  type leave it to the extension, as does a YAML type for an `.ari` and a zip type for an `.aria`
+  (servers that map the extensions to those). Anything else is `other`, and nothing is opened.
+- **Fetching** natively: a `mounts:` entry whose `uri` is `https://...` (or `http://` to
+  localhost) goes to `AppRuntime::load_link_mount`, which fetches it on a thread of its own and
+  returns `pending` until it lands; the Runtime shows the entry as `fetching` and asks again each
+  frame, so the shell's frame never waits on the network. It needs the host's network on (`--net`)
+  and reaches the link's own origin only (`http_doc_fetcher`: a policy of that one origin,
+  redirects included), whatever the launcher's allowlist says: the shell's `allow:` and settings
+  (SH14) are what narrow which links open. The entry keeps its `https://` URI, so the Runtime's
+  principal for it stays `remote:<origin>`; the files load from the cache, recorded as
+  `ScopePrincipal::files_root` for SH12's sandbox. A pinned link already in the cache opens at
+  once, its pin checked again (an `.ari`'s bytes; an `.aria`'s manifest, its signature and each
+  file's size), with nothing fetched. `<entry>.source.*` carries the kind, URL, pin, SHA-256,
+  signature, signer, publisher and whether it came from the cache, for SH14's badge.
+- **The cache** (`DocCache`): `<root>/<principal>/<sha256>/`, the SHA-256 of the `.ari` or of the
+  `.aria` manifest. A set is written into a fresh directory and renamed into place, so another
+  process never reads half of one. An unpinned `.ari` whose imports changed under the same main
+  document replaces its set. 1 GiB by default, the sets used longest ago going first;
+  `DocCache::list` is what a Launcher lists (the Launcher's page itself is SH14's).
+- **`.aria`** ([`aria.h`](../../inc/cvc/ariadne/aria.h)): `aria.manifest` is text, `aria 1`, then
+  `entry`, `name`, `version`, `description`, `publisher` and `icon <size> <path>` items, then one
+  world-pack index line per file (`parse_world_pack_line`, `world_pack_entry_matches`, shared with
+  `world_pack.h`). The reader's rules are the four above, made exact: no directory, special file,
+  name a Windows disk cannot hold, two names told apart only by case, encryption, data
+  descriptor, zip64 or archive comment, and every local header must agree with its directory
+  entry. `ari pack DIR [--sign KEYFILE] [--publisher NAME]`, `ari pack --new-key KEYFILE`, `ari
+  pack --check FILE.aria [--pin SHA256]`.
+- **Signatures**: `aria.sig` holds `key <hex>` (the signing key's Ed25519 public key, which is its
+  id) and `signature <hex>` over `cvc-aria-manifest/v1`, a zero byte and the manifest's bytes. The
+  publisher is the manifest's `publisher` line, so the pin and the signature cover it too. The
+  outcome is `unsigned`, `verified` (a key the publisher's account lists), `retired` (one it lists
+  as rotated out), `unbound` (a valid signature no account lists, or no publisher named), `wrong`
+  (refused) or `unchecked` (a build without OpenSSL's Ed25519). The accounts' lists come through
+  `AppRuntime::set_publisher_keys`; fetching them from TX.WTF is the attachment's server change
+  (section 6, item 3).
+- **Not yet:** the browser's mounts of a link (arigl-web still fetches only its page's document,
+  §9.4); `cvcpkg://` and a relay's world pack through the same fetcher.
+
 **Opening, and the sheet (SH14).** By default the shell opens a document from a file or the
 network as a browser opens a page: at once, sandboxed as above, with its badge, without asking.
 It shows a sheet first, before the document runs any program, its `init:` included, only:
@@ -1197,7 +1277,8 @@ the main view*. It works inside the grants model, without widening it:
   and the token gives nothing while `override` is `never`.
 - **Asking.** `(app-request-view "main")` from the application's programs returns `granted`,
   `asked` or `refused`. `(app-request-view "window")` gives the main window back, and is always
-  granted.
+  granted. The grant is read when the request is made: one withdrawn while the application runs
+  refuses its next request, and an application a request put in front goes back.
   - Without the token: `refused`.
   - `never`: `refused`, with nothing posted.
   - `always`: `granted`. The application becomes the front application (the document's `front:`
@@ -1273,6 +1354,67 @@ contributes:
   `access.settings`, `grants: { ask }` and *Permissions...*, and the rule that `shares:` refuses the
   key `override` is read from. 4.13's settings, and SH16's saving of them, are unchanged:
   *Main window* and *Applications may take over the main window* are two rows of that page.
+
+**As built in SH18** (ARIADNE.md §5.31).
+
+- **The description.** [`main_window.h`](../../inc/cvc/ariadne/main_window.h): `MainWindow`, its
+  leaves (`main_window_leaves`, `main_window_from_leaves`, `read_main_window`, `write_main_window`)
+  and its geometry, pure: CSS's stop placement (`gradient_stops`), the gradient line
+  (`gradient_param`), the bands as convex polygons with a colour at each vertex
+  (`gradient_polygons`), and a picture's quads for each fit (`image_quads`). The loader keeps the
+  block as `MainWindowSpec` (its `bind` and the literal fields as leaves) on the root
+  (`Widget::main_window`), and `front:` as `Widget::front`.
+- **Drawing.** `Runtime::Impl::emit_main_window`, once a frame before the menu bar, reads the
+  description, falls back to the colour for what the backend's capabilities cannot draw (mirrored to
+  `ariadne.main_window.shows`), and hands `Backend::draw_main_window` the look and its picture,
+  resolved through the picture cache or a player slot of its own as a `background:`'s is. FTXUI
+  composes it for the screen's raster (`compose_main_window`, in ftxui_backend.cpp) and draws it as
+  its backdrop in place of `set_background`'s picture, half-blocks or pixels; tvision inherits it as
+  its desktop. ImGui draws it on the
+  background draw list: the colour, then the picture's quads (tile one per tile; the picture's
+  texture made smooth when scaled), or the bands as fans of shaded triangles. `AppRuntime` asks
+  `Runtime::main_window_shows_scene()` at each drain, before the frame draws, and tells the adapter
+  (`SceneAdapter::show_main_view`); cvcGL's turns the main renderer's drawing off
+  (`vtkRenderer::SetDraw`) and the camera's pointer (`CameraController::setPointerEnabled`, new;
+  keys still reach it).
+- **The gate.** `(app-request-view)` and `(app-view)` are bound with the mounts verbs. The gate's
+  state (`MainViewGate`: the block and `front:` as resolved, which application a request put in
+  front, each application's ask) is shared with the verbs, which run on the programs' threads, and
+  refreshed each frame. One function writes `front:`, `set_front(gate, app, id, by_request)`
+  (`give_back_front` takes an application out), so SH6's menu items and Escape count as the user's
+  choice through it. The *Allow* notice's click is an application event (`mainview:<scope>`).
+  `quit_app` (so Close and Restart too) empties `front:` when it names the application. The mirror
+  has `ariadne.apps.<id>.front` and `.main_view`.
+- **Pages.** The loader keeps `contributes:` as `Widget::contributes` (`Contributions`: its
+  `settings:` pages, each page's body a group of its widgets or one `settings:` widget over its
+  `root:`, and the `menus:` and `context_menus:` SH9 fills), on the root and on a mount wrapper;
+  `plan_windows_menu` lists the mounts that contribute (`contributors`, each with the prefix of the
+  document that loads it), and `app_settings:`
+  (`Kind::AppSettings`) draws them under `Backend::begin_section` (ImGui's collapsing header), each
+  in its application's scope (`push_scope`), the `mounts:` entries in the order they opened
+  (`MountSlot::opened`).
+- **Differences from the design above.** `shell.ari`'s 3D scene is the host's own stage (arigl's
+  grid and axes, kept by a document with a `main_window:` and no `scene:`), not a scene of its own:
+  a `scene:` in `shell.ari` makes `ari` warn that it is ignored. `shares:` is not built, so nothing
+  yet refuses sharing `override` (SH9). *Remember* and the sheet are SH14 and SH16's. The Settings
+  page notes when the host shows the colour in place of what was chosen.
+- **Grants.** The gate and the pages ask SH7's `grant_holds` for `request.main_view` and
+  `extend.settings`. `shell.ari`'s `mounts:` slot grants `request.main_view` beside the two
+  defaults, so its applications that ask for it may ask, and the override setting answers. For
+  that, the outermost document now passes on every token it grants (`bound_grants` with no
+  parent): as SH7 built it, it passed on only what it held alone, so no document could ever hold a
+  `request.*` or `access.*` token. The verbs run on the programs' threads, which cannot walk the
+  mounts, so each frame `refresh_view_grants` puts whether each application holds
+  `request.main_view` in the gate (`MainViewGate::holds`), after the mounts are reconciled (SH9's
+  withdrawals with them); a request reads it then. The cost is a lookup per open application a
+  frame, and the map is written only when an answer changes. The
+  Settings page also carries SH3's `shell.settings.hold_background` (*Pause applications whose
+  scene is not shown*).
+- **Tests.** `ariadne_main_window_test` (the leaves and their round trip through the state tree and
+  to another app, the geometry, each kind handed to the backend, the gate, the mirror, the pages and
+  their order; without GL: each kind's fallback, FTXUI's cells, tvision's desktop, the real
+  `shell.ari` in FTXUI with its Settings window and an application's page),
+  `cvcgl_ariadne_main_window` (each kind in ImGui's pixels, the main view off under them).
 
 ## 5. Phases
 
@@ -1355,9 +1497,16 @@ The closed `.ari` schema (transfix/libcvc#1464, open) learns the new keys (`moun
 **Still open:**
 
 1. Key rotation: what a rotation means for packs already signed and posted, how a publisher
-   retires a key, and what *signed with a retired key* lets the user do.
+   retires a key, and what *signed with a retired key* lets the user do. *SH13's working choice,
+   for Joe to confirm:* a retired key still verifies and is reported `retired` (opens with the
+   label); nothing in a pack dates its signature, so one signed after the key was retired looks
+   the same as one signed before; a key the account no longer lists at all is `unbound` (signed,
+   publisher not verified), which is how a compromised key is withdrawn. How a publisher retires
+   a key is the account's API (TX.WTF), and what the label lets the user do is SH14's sheet.
 2. The media types' names (`application/vnd.cvc.ari+yaml`, `application/vnd.cvc.aria+zip`), and
-   whether to register them.
+   whether to register them. *SH13 uses these names* (`kAriMediaType`, `kAriaMediaType`) and
+   registers nothing; a server that sends a YAML or zip type, or a generic one, still works by
+   the extension.
 3. The shape of TX.WTF's application attachment, and where its server change is made.
 4. ~~The default budget numbers per principal~~: settled in SH1 (4.11, *As built in SH1*).
 5. In the browser, IndexedDB or `localStorage` for the saved settings (4.13).

@@ -38,6 +38,18 @@
 //     re-realize on a revision change attaches them again without rebuilding, and one asset shown
 //     by many objects is built once. The default room's plane and box are a handful of triangles:
 //     there, LOD does nothing.
+//   * The relay's world (ARIADNE_WORLDS.md section 18.10, OW9e): given the client's world_replica
+//     (holon_sync.h), the generated worlds and the sea the relay's document runs are drawn too, not
+//     only simulated. A generated_world node of the world on is a `source: { data }` node on the
+//     replica's own dataset of it (world_replica::dataset_path: the world its physics stands on,
+//     drawn with the generated world's renderer, world_nodes.h, with no second copy) carrying the
+//     node's look, water and underside; a water node is the document's, without its body (the
+//     replica's physics has the sea), over the terrain the replica's physics has. Their ids are
+//     prefixed "room_world_". The water keeps the relay's sea and time once the host shows them
+//     (show_relay_seas, under the same bind prefix), so the waves drawn are the waves the holon
+//     floats on. A node the hosting document draws itself (its own node of the same id: a client
+//     of terrain_lab running terrain_lab) is left to it. Drawn again when the replica builds
+//     another document, switches world, or its ground changes (a Regenerate).
 //
 // Owner/render thread, like the SceneGraph it draws into.
 
@@ -61,6 +73,7 @@ class app;
 namespace ariadne {
 class entity_playout;
 class holon;
+class world_replica;
 } // namespace ariadne
 namespace gl {
 class SceneRenderer;
@@ -114,8 +127,19 @@ public:
   // revision changed, hand finished LOD builds to the objects waiting for them, add/remove avatar
   // markers to match the holon's participants and pose them, then choose each LOD object's rung
   // from the camera as it stands now (so call it before rendering the frame). wall_dt (seconds)
-  // paces the correction easing.
-  void update(cvc::ariadne::holon &h, double wall_dt);
+  // paces the correction easing. With WORLD (the replica client_pump pumped this frame), the
+  // relay's generated worlds and sea are drawn as well, and ticked (see the header); without it,
+  // or until it is ready, none are.
+  void update(cvc::ariadne::holon &h, double wall_dt,
+              const cvc::ariadne::world_replica *world = nullptr);
+  // The relay's world as drawn: the "room_world_" node ids it realized (none without a ready
+  // replica), and whether its generated worlds are still going in (their dataset's job, a piece at
+  // a time).
+  const std::vector<std::string> &world_ids() const { return _world_ids; }
+  bool world_busy() const;
+  // Run its generated worlds' drawing to its end now (tests, a snapshot that waits for a settled
+  // frame). Returns how many show a world.
+  int finish_world();
 
   // Per-frame LOD for the room's mesh objects. ENABLED is the view SceneGraph's own switch
   // (SceneGraph::setLODEnabled), so it covers every LOD node of that scene: off pins each one to
@@ -198,6 +222,7 @@ public:
 
   // The SceneGraph node ids room_view uses, for hosts and tests.
   static std::string object_node_id(const std::string &id) { return "room_" + id; }
+  static std::string world_node_id(const std::string &id) { return "room_world_" + id; }
   static std::string avatar_node_id(const std::string &pid) { return "avatar_" + pid; }
 
   // Seconds over which a local reconcile correction is eased out (1/e).
@@ -206,6 +231,8 @@ public:
 private:
   void sync_scene();
   void clear_scene();
+  void sync_world(const cvc::ariadne::world_replica *world, double wall_dt);
+  void clear_world();
   void sync_avatars(cvc::ariadne::holon &h, double wall_dt);
   void sync_looks(const std::vector<std::string> &pids);
   void build_marker(const std::string &pid, const cvc::ariadne::conference::avatar_look &look);
@@ -219,6 +246,11 @@ private:
   cvc::ariadne::section_stamp _realized_stamp;
   std::unique_ptr<RealizedScene> _realized; // owns the scene's light rigs while shown
   std::vector<std::string> _scene_ids;      // the realized room nodes + lights, to remove
+  // The relay's world as drawn (sync_world): its realized nodes, their ids and what they were
+  // realized from (the replica's document, world on, nodes and grounds' revisions).
+  std::unique_ptr<RealizedScene> _world_realized;
+  std::vector<std::string> _world_ids;
+  std::string _world_key;
   // The mesh objects' pyramids, across re-realizes. It holds the nodes weakly and starts its build
   // thread only when the first mesh needs a build.
   std::unique_ptr<LodPyramidCache> _lod_cache;

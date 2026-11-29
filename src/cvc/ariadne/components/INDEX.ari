@@ -37,10 +37,13 @@ collections:
     for: "volumes: VolumeGridRover (volume_grid and its segmentation), the raycaster's and the slicer's settings, and the transfer function"
   - collection: mesh
     index: mesh/INDEX.ari
-    for: "meshes: mesh_lab's tools and the skeleton, LBIE finite elements, and the contour tiler"
+    for: "meshes: mesh_lab's tools and the skeleton, LBIE finite elements, the contour tiler, and Tight Cocone's surface through a point set"
   - collection: dev
     index: dev/INDEX.ari
     for: "tools for working on a document: the running programs and a Python console"
+  - collection: params
+    index: params/INDEX.ari
+    for: "a panel for each cvc::param_table, generated from the table: a port's window starts from one (its INDEX.ari is generated too)"
 
 # moved: one entry per forwarder — the old file, a document that imports `to:` (relative to this
 # directory) and nothing else.

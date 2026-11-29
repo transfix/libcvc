@@ -718,6 +718,38 @@ thing: the scene's time.) **Guide:** §5.22.
 Whether the tray shows the bell for the host's notification feed: `true`, `false`, or `always`
 (shown even when the feed is empty). **Guide:** §5.24.
 
+#### `main_window:`
+
+**Schema:** `$defs/main_window`. **When:** load step 7; read and drawn each frame, before the menu
+bar.
+
+What the main window shows behind every window: `show:` is `scene` (the default), `image`, `video`,
+`color` or `gradient`. Images and videos take a `fit:` (`cover`, `contain`, `fill`, `tile`,
+`center`); a gradient takes `colors:` and an `angle:`. With `bind:`, each field is a leaf of that
+state subtree and the literal fields are its defaults; `override:` (`never`, `ask`, `always`)
+answers an application's request to take the main window over. A host draws what its capabilities
+allow and shows the colour in place of the rest. Only the outermost document's counts: a
+fragment's warns and is ignored. **Guide:** §5.31.
+
+#### `front:`
+
+**Schema:** `$defs/document/properties/front`. **When:** load step 7; read each frame.
+
+The state key that names the application in the main view (its mount id), empty for none. It is
+written by a granted `(app-request-view "main")` and by `(app-view ...)`. Only the outermost
+document's counts. **Guide:** §5.31.
+
+#### `contributes:`
+
+**Schema:** `$defs/contributes`. **When:** load step 7 (a fragment's when it is mounted); its pages
+are drawn each frame while it runs.
+
+What a document adds to the document that loads it. `settings:` lists pages (`page:`, `section:`,
+and `children:` or a `root:` for a settings editor), drawn where that document places an
+`app_settings:` widget while this one runs and holds `extend.settings`, bound in its own scope.
+`menus:` and `context_menus:` are reserved and warn. A document running alone lists its own pages
+in its own `app_settings:`. **Guide:** §5.31.
+
 ### 8.5 The scene
 
 These blocks are read in load step 9 and realized in start step 8, by a host that draws scenes.

@@ -1,5 +1,5 @@
 # mesh/INDEX.ari — the mesh collection of the Ariadne component library (docs/ARIADNE.md §6.5):
-# mesh_lab's tools and the skeleton, LBIE finite elements (fe_lab), and the contour tiler (contour_lab).
+# mesh_lab's tools and the skeleton, LBIE finite elements (fe_lab), the contour tiler (contour_lab), and Tight Cocone.
 #
 # Import a component by its path in the collection and include its unit:
 #
@@ -43,3 +43,12 @@ catalog:
     args: { node: contours, title: Contour tiler, id: contour_tiler, slices: 200 }   # defaults
     note: "the tile runs as a sliced task (tiler.request); a libcvc built without cvc::planar has no tiler, and its status says so"
     demos: [contour_tiler.ari]   # the Kuwajima 2019 Reconstruct series (examples/data/contours/kuwajima2019)
+  - component: tight_cocone
+    file: tight_cocone.ari
+    unit: tight_cocone
+    nodes: []
+    binds: "<prefix>.{job}.* (busy, status, progress, phase, pid, result, params.*, info.*) and the dataset data.{result}'s output surface"
+    for: "Tight Cocone (VolumeRover's TightCocone): a watertight surface through a point set the app holds (data.{source}.{item}, a point cloud or a mesh's vertices), run as cocone.tight-start beside the frame, with its parameters, Run, Stop, Defaults and the result's counts"
+    args: { source: points, item: geometry, result: points, job: tight_cocone, title: Tight Cocone, id: tight_cocone }   # defaults
+    note: "no node: call (tight-cocone-step JOB RESULT) from on_tick, which puts each run's surface in the dataset RESULT as its output `surface` (data-put), where a scene node draws it (source: { data: points, item: surface })"
+    demos: [tight_cocone_lab.ari]

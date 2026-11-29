@@ -139,6 +139,49 @@ cvc::volren::mat4 to_mat4(vtkMatrix4x4 *m) {
   return out;
 }
 
+// A view's look (VolumeLook) on one volume's settings, `vol` its voxels (whose range an `auto`
+// domain spans): the transfer function restyled, and with a transfer function of the view's own
+// the isosurfaces its isocontours lower to (tf_binding's volren lowering: colour the override or
+// the ramp, opacity the override or 1, the node's shininess for the isosurface at that index);
+// then the colour and opacity steps on every isosurface too.
+void apply_look(const VolumeLook &look, const cvc::volume &vol, cvc::volren::volume_settings &vs) {
+  if (look.empty())
+    return;
+  const double lo = vol.min(), hi = vol.max();
+  std::vector<double> coupled;
+  for (const cvc::volren::transfer_point &p : vs.tf.points())
+    coupled.insert(coupled.end(), {p.value, double(p.r), double(p.g), double(p.b), double(p.a)});
+  look.apply_coupled(coupled, lo, hi);
+  vs.tf.clear();
+  for (std::size_t i = 0; i + 4 < coupled.size(); i += 5)
+    vs.tf.add({coupled[i], float(coupled[i + 1]), float(coupled[i + 2]), float(coupled[i + 3]),
+               float(coupled[i + 4])});
+  if (look.has_tf) {
+    double a = 0.0, b = 1.0;
+    cvc::tf::effective_domain(look.tf, true, lo, hi, a, b);
+    vs.tf_auto_domain = look.tf.domain.automatic;
+    std::vector<cvc::volren::isosurface> iso;
+    for (std::size_t i = 0; i < look.tf.isocontours.size(); ++i) {
+      const cvc::tf::isocontour &ic = look.tf.isocontours[i];
+      cvc::volren::isosurface s;
+      s.value = cvc::tf::to_data(ic.at, a, b);
+      s.opacity = look.tf.isocontour_opacity(ic);
+      float rgb[3];
+      look.tf.isocontour_rgb(ic, rgb);
+      s.color = {rgb[0], rgb[1], rgb[2]};
+      if (i < vs.isosurfaces.size())
+        s.shininess = vs.isosurfaces[i].shininess;
+      iso.push_back(s);
+    }
+    vs.isosurfaces = std::move(iso);
+  }
+  for (cvc::volren::isosurface &s : vs.isosurfaces) {
+    float a = s.opacity;
+    look.restyle(s.color[0], s.color[1], s.color[2], a);
+    s.opacity = a;
+  }
+}
+
 } // namespace
 
 // A view's quad (VolRenNode::viewProp). Two things set it apart from a plain vtkActor:
@@ -194,6 +237,7 @@ struct VolRenNode::view_quad {
   std::array<double, 11> applied_camera{};
   int applied_w = 0, applied_h = 0;
   std::vector<double> applied_clip;
+  VolumeLook applied_look; // the look the picture was raycast with
 
   std::uint64_t launched = 0, applied = 0;
   bool has_frame = false; // a picture has landed: the quad has something to show
@@ -222,6 +266,7 @@ struct VolRenNode::snapshot {
   double near_z = 0.1, far_z = 1000.0;
   std::vector<double> clip_key; // the scene clip planes appended to the cut planes, flat
   std::uint64_t view = 0;       // whose raycast: 0 the node's own renderer, else a view's id
+  VolumeLook look;              // a view's restyling, already applied to `settings`
 };
 
 // The raycast worker: owns the raycaster (and thus its private thread pool)
@@ -841,7 +886,8 @@ void VolRenNode::handleStateChanged(const std::string &childState) {
   GeometryNode::handleStateChanged(childState);
 }
 
-bool VolRenNode::buildSnapshot(snapshot &out, vtkRenderer *ren, std::uint64_t view) {
+bool VolRenNode::buildSnapshot(snapshot &out, vtkRenderer *ren, std::uint64_t view,
+                               const VolumeLook *look) {
   if (!ren)
     return false;
   vtkCamera *cam = ren->GetActiveCamera();
@@ -880,6 +926,12 @@ bool VolRenNode::buildSnapshot(snapshot &out, vtkRenderer *ren, std::uint64_t vi
     out.settings = m_snapshotSettings;
     out.volumes = m_volumes;
     out.version = m_settingsVersion;
+  }
+  // A view's look restyles its copy of the settings, volume by volume.
+  if (look && !look->empty()) {
+    out.look = *look;
+    for (std::size_t i = 0; i < out.settings.volumes.size() && i < out.volumes.size(); ++i)
+      apply_look(*look, out.volumes[i], out.settings.volumes[i]);
   }
 
   // Scene clip planes (this node's and its ancestors') join the cut planes. Both
@@ -1115,6 +1167,7 @@ void VolRenNode::applyViewFrame(const cvc::volren::frame &f, const snapshot &sna
   v->applied_matrix = snap.node_world.m;
   v->applied_clip = snap.clip_key;
   v->applied_camera = snap.camera_key;
+  v->applied_look = snap.look;
   v->applied_w = w;
   v->applied_h = h;
   ++v->applied;
@@ -1195,7 +1248,7 @@ bool VolRenNode::tick() {
 
 // ---- views -------------------------------------------------------------------------------------
 
-vtkActor *VolRenNode::viewProp(vtkRenderer *view) {
+vtkActor *VolRenNode::viewProp(vtkRenderer *view, const VolumeLook *look) {
   if (!view || !view->GetActiveCamera())
     return nullptr;
   if (view == m_renderer)
@@ -1255,7 +1308,7 @@ vtkActor *VolRenNode::viewProp(vtkRenderer *view) {
   const bool shown = own->GetVisibility() && view->GetDraw();
 
   snapshot snap;
-  if (!buildSnapshot(snap, view, v->id)) {
+  if (!buildSnapshot(snap, view, v->id, look)) {
     // Nothing to raycast (no volume, a view too small to draw): nothing to wait for either.
     v->converged = !m_worker->busy(v->id);
     updateViewsConverged();
@@ -1281,11 +1334,12 @@ vtkActor *VolRenNode::viewProp(vtkRenderer *view) {
   }
 
   // What it shows is what this snapshot would raycast: the same camera and raster, transform,
-  // clip planes and settings.
+  // clip planes, settings and look.
   const auto on_screen = [&] {
     return v->has_frame && snap.camera_key == v->applied_camera && snap.cam.width == v->applied_w &&
            snap.cam.height == v->applied_h && snap.node_world.m == v->applied_matrix &&
-           snap.version == v->applied_version && snap.clip_key == v->applied_clip;
+           snap.version == v->applied_version && snap.clip_key == v->applied_clip &&
+           snap.look == v->applied_look;
   };
   bool busy = m_worker->busy(v->id);
   if (shown && (m_continuous || !on_screen()) && !busy) {
