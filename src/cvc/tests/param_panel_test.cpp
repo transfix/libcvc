@@ -47,6 +47,7 @@
 #include <cvc/volume/class_surfaces.h>
 #include <cvc/volume/contour_tree_params.h>
 #include <cvc/volume/gradient_vector_diffusion_params.h>
+#include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/seed_generators_params.h>
 #include <cvc/volume/segmentation_params.h>
@@ -188,6 +189,8 @@ std::vector<table_panel> shipped_panels() {
             "inc/cvc/geometry/pocket_tunnel_params.h", ""),
       PANEL(cvc::secondary_params, "secondary_structures", "secondary_structures",
             "Secondary structures", "inc/cvc/geometry/secondary_structures_params.h", ""),
+      PANEL(cvc::material_params, "material_classes", "materials", "Material classes",
+            "inc/cvc/volume/material_classes.h", ""),
       PANEL(cvc::volume_filter_params, "volume_filter", "volume_filter", "Volume filter",
             "inc/cvc/volume/volume_filter.h", ""),
       PANEL(cvc::contour_tree_options, "contour_tree", "contour_tree", "Contour tree",

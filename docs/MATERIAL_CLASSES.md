@@ -41,6 +41,11 @@ m = pycvc.classify_materials(ct)                  # or material_job(ct, classes=
 m.classes, m.role_ranges, m.labels_array(), m.role_labels_array()
 ```
 
+In Ariadne, `cvc://components/params/material_classes_panel.ari` is the parameters' panel,
+generated from the table (PP1, `cvc::param_panel_ari`). Its `material_classes_panel` window, or
+its `material_classes_params` widgets in a window of one's own, binds each field to
+`<keys>.<field>`, `materials.<field>` by default. Those are the keys `cvc::params_from_state` reads.
+
 The job runs a slice at a time, through these phases: range, histogram, seeds, initialise, em,
 labels. It keeps no state outside itself, and it runs on wasm (the ports lane runs its test under
 node).

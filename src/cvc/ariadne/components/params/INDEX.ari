@@ -245,6 +245,20 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::secondary_params's widgets with no window: include it in a window"
     args: { keys: "secondary_structures" }
+  - component: material_classes_panel
+    file: material_classes_panel.ari
+    unit: material_classes_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::material_params as a window"
+    args: { keys: "materials", title: "Material classes", id: material_classes_panel }
+  - component: material_classes_params
+    file: material_classes_panel.ari
+    unit: material_classes_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::material_params's widgets with no window: include it in a window"
+    args: { keys: "materials" }
   - component: volume_filter_panel
     file: volume_filter_panel.ari
     unit: volume_filter_panel
