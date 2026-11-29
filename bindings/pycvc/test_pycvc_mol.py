@@ -249,19 +249,35 @@ def test_the_ses():
 
 
 def test_make_f2d():
-    # The goldens' points and TexMol's own files (tools/texmol-goldens).
+    # The goldens' points and TexMol's own files (tools/texmol-goldens), through the app's handlers.
     pqr = pycvc.read_molecule(app, os.path.join(REPO, "examples", "data", "molecules",
                                                 "1pnx_n.pqr"))
-    with open(os.path.join(GOLDENS, "f2d", "1pnx_n.xyz")) as f:
-        points = f.read()
-    for role in ("receptor", "ligand"):
-        f2d, side = pycvc.make_f2d(pqr, points, role=role)
-        with open(os.path.join(GOLDENS, "f2d", "1pnx_n_%s.f2d" % role)) as f:
-            assert f2d == f.read(), role
-    f2d, _ = pycvc.make_f2d(pqr, [("E", 1.0, 2.0, 3.0)])
-    assert f2d.startswith("HETATM") and f2d.count("\n") == 1
+    points = pycvc.read_f2d_points(app, os.path.join(GOLDENS, "f2d", "1pnx_n.xyz"))
+    assert len(points) == len(points.points) > 0
+    with tempfile.TemporaryDirectory() as d:
+        for role in ("receptor", "ligand"):
+            f = pycvc.make_f2d(pqr, points, role=role)
+            assert len(f) == len(f.kinds) == len(f.atoms.atoms), role
+            assert f.count("interior") == sum(1 for k in f.kinds if k == "interior"), role
+            out = os.path.join(d, role + ".f2d")
+            pycvc.write_f2d(app, f, out)
+            golden = os.path.join(GOLDENS, "f2d", "1pnx_n_%s.f2d" % role)
+            with open(out) as got, open(golden) as want:
+                assert got.read() == want.read(), role
+            back = pycvc.read_f2d(app, out)
+            assert back.kinds == f.kinds, role
+            pycvc.write_molecule(app, f.atoms, os.path.join(d, role + "_f2d.pqr"))
+            side = pycvc.read_molecule(app, os.path.join(d, role + "_f2d.pqr"))
+            assert len(side.atoms) == len(f), role
+        pycvc.write_f2d_points(app, points, os.path.join(d, "p.xyz"))
+        assert len(pycvc.read_f2d_points(app, os.path.join(d, "p.xyz"))) == len(points)
+        raises(IOError, pycvc.read_f2d, app, os.path.join(d, "missing.f2d"))
+        raises(IOError, pycvc.write_f2d, app, f, os.path.join(d, "r.pdb"))
+    f = pycvc.make_f2d(pqr, [("E", 1.0, 2.0, 3.0)])
+    assert f.kinds == ("skin",) and f.atoms.atoms[0].residue == "HOH"
     raises(ValueError, pycvc.make_f2d, pqr, points, role="bystander")
-    raises(IOError, pycvc.make_f2d, pqr, "3\nI 0 0")
+    raises(ValueError, pycvc.make_f2d, pqr, [("X", 0, 0, 0)])
+    raises(ValueError, pycvc.make_f2d, pqr, [("I", 0, 0)])
 
 
 def test_the_gil_is_released():

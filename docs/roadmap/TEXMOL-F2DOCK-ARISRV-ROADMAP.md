@@ -65,11 +65,15 @@ scheduler in slices with progress for the UI, interactive on one thread (§1 ite
   included (TexMol's AreaVolume also swapped two of its six tetrahedra's values and returned 0
   for the area).
 - **T1 part 2, F2D generation** (2026-11-29, in review, stacked on the SES): `cvc::mol::make_f2d`
-  (`inc/cvc/mol/f2d.h`), F2DGenerator: F2Dock's input file and the PQR beside it, from a molecule
-  and its interior and skin points, for a receptor or a ligand; TexMol's points file read and
-  written. `mol.f2d`, `cvc mol-f2d` and pycvc's `make_f2d`. Its A/B (`f2d_legacy`, with TexMol's
-  own PQR reader): both files byte for byte, for both roles, on 1PNX's chain N. Still to come in
-  T1 part 2: the skin points themselves (SkinGenerator from a surface mesh, AtomPopulator), the
+  (`inc/cvc/mol/f2d.h`), F2DGenerator in memory: F2Dock's input records (a molecule and each
+  record's kind) from a molecule and its interior and skin points, for a receptor or a ligand.
+  Files are libcvc's (`inc/cvc/mol/f2d_io.h`): F2Dock's `.f2d` and TexMol's points (`.xyz`) as each
+  app's handlers and as the data system's `f2d` and `f2d_points` codecs; the records as a PQR are
+  a molecule's. `mol.f2d`, `cvc mol-f2d` and pycvc's `make_f2d`. Its A/B (`f2d_legacy`, with
+  TexMol's own PQR reader): the `.f2d` byte for byte and the side PQR's chains, for both roles, on
+  1PNX's chain N. F2Dock's own port (§3, F1 onward) builds on the same: in-memory records, files
+  through libcvc's handlers. Still to come in T1 part 2: the skin points themselves
+  (SkinGenerator from a surface mesh, AtomPopulator), the
   molecular surface as a job (the field's or the blur's isosurface through mesher_stepper, which
   arigl-web builds too). SignDistanceMolSurface (the "skin region" field) stays behind for now: it
   indexes its grid as i dim0^2 + j dim1 + k (right for cubic grids only) and its interior test

@@ -367,6 +367,7 @@ set(SOURCE_FILES
   utility/xml_lite.cpp
   mol/blur.cpp
   mol/f2d.cpp
+  mol/f2d_io.cpp
   mol/groups.cpp
   mol/molecule.cpp
   mol/molecule_intrinsics.cpp

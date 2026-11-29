@@ -120,6 +120,32 @@ se::value_t object(boost::any payload, const char *type) {
   return se::value_t(std::move(obj));
 }
 
+// mol.f2d's points given as a list: ("I" x y z) or ("E" x y z) each.
+mol::f2d_points points_from_list(const std::vector<se::value_t> &rows) {
+  mol::f2d_points out;
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const std::string where = "mol.f2d: point " + std::to_string(i + 1);
+    const se::list_ptr *row = std::get_if<se::list_ptr>(&rows[i].v);
+    if (!row || !*row || (*row)->size() != 4)
+      throw se::dsl_error("TypeError", where + " is not (\"I\" or \"E\" x y z)", "native");
+    const std::string *kind = std::get_if<std::string>(&(**row)[0].v);
+    if (!kind || (*kind != "I" && *kind != "E"))
+      throw se::dsl_error("ValueError", where + ": its kind is \"I\" or \"E\"", "native");
+    double xyz[3];
+    for (int k = 0; k < 3; ++k) {
+      const se::value_t &v = (**row)[k + 1];
+      if (const double *d = std::get_if<double>(&v.v))
+        xyz[k] = *d;
+      else if (const std::int64_t *n = std::get_if<std::int64_t>(&v.v))
+        xyz[k] = static_cast<double>(*n);
+      else
+        throw se::dsl_error("TypeError", where + ": x, y and z are numbers", "native");
+    }
+    out.points.push_back({*kind == "I", xyz[0], xyz[1], xyz[2]});
+  }
+  return out;
+}
+
 std::string subject_of(const job_call &c, const char *what) {
   const std::string *path = std::get_if<std::string>(&c.input(0).v);
   return path ? *path : std::string(what);
@@ -228,27 +254,34 @@ void register_molecule_intrinsics(se::environment_ptr env, se::intrinsics_contex
   });
   se::builtins::register_fn(env, "mol.f2d", [a, c](std::span<const se::value_t> args) {
     if (args.size() != 2 && args.size() != 3)
-      throw se::dsl_error("TypeError", "mol.f2d: takes a molecule, its points' text and params",
-                          "native");
-    const std::string *text = std::get_if<std::string>(&args[1].v);
-    if (!text)
-      throw se::dsl_error("TypeError", "mol.f2d: the points are TexMol's points file's text",
+      throw se::dsl_error("TypeError", "mol.f2d: takes a molecule, its points and params",
                           "native");
     const param_result<mol::f2d_params> pr =
         params_from_value<mol::f2d_params>(args.size() == 3 ? args[2] : se::value_t());
     if (!pr.ok())
       throw se::dsl_error("ValueError", "mol.f2d: " + pr.message(), "native");
-    const job_call call(*a, *c, "mol.f2d", std::vector<se::value_t>(args.begin(), args.begin() + 1),
+    const job_call call(*a, *c, "mol.f2d", std::vector<se::value_t>(args.begin(), args.begin() + 2),
                         se::value_t());
-    std::istringstream in(*text);
-    std::vector<mol::f2d_point> points;
-    try {
-      points = mol::read_f2d_points(in, "mol.f2d's points");
-    } catch (const std::exception &e) {
-      throw se::dsl_error("ValueError", std::string("mol.f2d: ") + e.what(), "native");
-    }
-    const mol::f2d_files f = mol::make_f2d(*call.input_as<mol::molecule>(0), points, pr.value);
-    return se::make_dict({{"f2d", se::value_t(f.f2d)}, {"pqr", se::value_t(f.pqr)}});
+    const se::list_ptr *rows = std::get_if<se::list_ptr>(&args[1].v);
+    const std::shared_ptr<const mol::f2d_points> points =
+        rows && *rows ? std::make_shared<const mol::f2d_points>(points_from_list(**rows))
+                      : call.input_as<mol::f2d_points>(1);
+    mol::f2d_molecule f = mol::make_f2d(*call.input_as<mol::molecule>(0), *points, pr.value);
+    const auto count = [&](mol::f2d_kind k) {
+      return se::value_t(static_cast<std::int64_t>(f.count(k)));
+    };
+    se::value_t records(static_cast<std::int64_t>(f.size())),
+        interior = count(mol::f2d_kind::interior), exterior = count(mol::f2d_kind::exterior),
+        skin = count(mol::f2d_kind::skin);
+    se::value_t atoms =
+        object(std::make_shared<const mol::molecule>(f.atoms), "cvc::mol::molecule");
+    return se::make_dict({{"f2d", object(std::make_shared<const mol::f2d_molecule>(std::move(f)),
+                                         "cvc::mol::f2d_molecule")},
+                          {"molecule", std::move(atoms)},
+                          {"records", std::move(records)},
+                          {"interior", std::move(interior)},
+                          {"exterior", std::move(exterior)},
+                          {"skin", std::move(skin)}});
   });
 }
 

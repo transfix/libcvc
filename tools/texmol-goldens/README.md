@@ -119,8 +119,10 @@ molecules (`examples/data/molecules`) change. When the check fails, it uploads t
   `1pnx_n_receptor.f2d` and `1pnx_n_ligand.f2d`, the `_f2d.pqr` F2DGenerator wrote beside each,
   and `1pnx_n.json`. `--check` compares them byte for byte (line endings aside: TexMol opened them
   in text mode).
-- **What `f2d_test` checks:** `cvc::mol::make_f2d` writes both files byte for byte as TexMol did,
-  for both roles.
+- **What `f2d_test` checks:** for both roles, `cvc::mol::make_f2d`'s records, written by libcvc's
+  `.f2d` writer (`cvc/mol/f2d_io.h`), are TexMol's file byte for byte, and each record's chain is
+  the one in the PQR TexMol wrote beside it. libcvc writes that PQR with its own molecule writer
+  (`write_molecule`), so its layout is PDB2PQR's, not TexMol's.
 
 ## The parser's group tree and torsions
 

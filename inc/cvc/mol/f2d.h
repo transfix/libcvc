@@ -8,37 +8,35 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
-// cvc::mol F2D: F2Dock's input file from a molecule and a set of points, TexMol's F2DGenerator
+// cvc::mol F2D: F2Dock's input from a molecule and a set of points, TexMol's F2DGenerator
 // (Blurmaps; docs/roadmap/TEXMOL-F2DOCK-ARISRV-ROADMAP.md §2.2 and §3.2, T1 part 2).
 //
-//   cvc::mol::molecule m = cvc::mol::read_molecule(app, "receptor.pqr");  // charges and radii
-//   std::vector<cvc::mol::f2d_point> pts = cvc::mol::read_f2d_points(in);  // TexMol's .xyz
-//   cvc::mol::f2d_files out = cvc::mol::make_f2d(m, pts, {});             // the receptor's
-//   // out.f2d is F2Dock's input; out.pqr the PQR F2DGenerator wrote beside it
+//   cvc::mol::molecule m = ...;      // charges and radii: a PQR's, a data: entry's
+//   cvc::mol::f2d_points pts = ...;  // interior atoms' centres and skin points
+//   cvc::mol::f2d_molecule f = cvc::mol::make_f2d(m, pts, {});  // the receptor's
+//   // f.atoms: the records, a molecule; f.kinds: each one interior, exterior or skin
 //
 // The points say which atoms are interior (I: an atom's centre) and where the skin lies (E: a point
-// off the surface). An atom is interior when an I point lies within 0.001 Å of it along each axis;
-// it is written once for each such point, flagged I. Then, for a receptor, each E point is written
-// as a skin atom (HETATM, oxygen of water, residue one past the last atom's, radius skin_radius,
-// charge 0) and the atoms no I point marked are left out; for a ligand the E points are ignored and
-// the unmarked atoms follow, flagged E.
+// off the surface). An atom is interior when an I point lies within 0.001 Å of it along each axis
+// (its coordinates as TexMol held them, in floats); it is a record once for each such point. Then,
+// for a receptor, each E point is a skin atom (a water's oxygen, HETATM, in chain 9, residue one
+// past the last atom's, radius skin_radius, charge 0) and the atoms no I point marked are left
+// out; for a ligand the E points are ignored and the unmarked atoms follow, exterior.
 //
-// The lines are TexMol's: PDB-like, but the record name takes seven columns, so each field sits a
-// column right of PDB's; serial numbers count the atoms from 1 (mod 100000); the chain column is
-// blank; then x, y, z (%8.3f), the charge (% 6.4f), the radius (%7.4f) and the flag. Names are
-// written PDB style (" CA ", "HH22"); a residue name TexMol's residue table lacks is written XXX,
-// as TexMol did. The PQR beside it has the chains, as TexMol's PQR reader numbered them (A, then
-// the next letter each time the residue numbers fall, when the file had none), and skin atoms in
-// chain 9 with the seven-column record, as TexMol wrote them.
+// A record is the atom it came from, but for its serial and chain. Its serial is its atom's number
+// counting from 1 (the same for each of an atom's records; a skin atom's follows the last atom's),
+// and a chain the molecule left blank is TexMol's: A, then the next letter each time the residue
+// numbers fall, as TexMol's PQR reader numbered them.
 //
-// Nothing here reads or writes a file: read_f2d_points takes a stream, make_f2d returns the text.
+// Everything here is in memory. Files are libcvc's (cvc/mol/f2d_io.h): F2Dock's .f2d, TexMol's
+// points file (.xyz), through each app's handlers and the data system's codecs; the records as a
+// PQR or PDB are a molecule's (write_molecule).
 
 #ifndef CVC_MOL_F2D_H
 #define CVC_MOL_F2D_H
 
 #include <cvc/core/param_table.h>
 #include <cvc/mol/molecule.h>
-#include <iosfwd>
 #include <limits>
 #include <string>
 #include <tuple>
@@ -47,10 +45,15 @@
 namespace cvc {
 namespace mol {
 
-// A point of TexMol's F2D points file: an interior atom's centre (I) or a skin point (E).
+// A point F2DGenerator reads: an interior atom's centre (I) or a skin point (E).
 struct f2d_point {
   bool interior = true;
   double x = 0.0, y = 0.0, z = 0.0;
+};
+
+// The points, in order (TexMol's SkinGenerator made them, and wrote them as its .xyz).
+struct f2d_points {
+  std::vector<f2d_point> points;
 };
 
 enum class f2d_role { receptor, ligand };
@@ -61,6 +64,19 @@ BOOST_DESCRIBE_ENUM(f2d_role, receptor, ligand)
 struct f2d_params {
   f2d_role role = f2d_role::receptor;
   double skin_radius = 1.1; // Å, a skin atom's radius (molsurf's default)
+};
+
+// A record's kind: F2Dock's flag (I or E), and whether the record is a receptor's skin atom.
+enum class f2d_kind { interior, exterior, skin };
+
+// F2Dock's input: the records, as a molecule, and each one's kind (atoms.atoms.size() of them).
+struct f2d_molecule {
+  molecule atoms;
+  std::vector<f2d_kind> kinds;
+
+  std::size_t size() const { return atoms.atoms.size(); }
+  // How many records are of kind `k`.
+  std::size_t count(f2d_kind k) const;
 };
 
 } // namespace mol
@@ -85,23 +101,9 @@ template <> struct param_table<mol::f2d_params> : param_fields<mol::f2d_params> 
 
 namespace mol {
 
-// TexMol's points file: a count, then a point a line: I or E, x, y and z, and a charge, which is
-// not read. A token other than I or E is skipped, as F2DGenerator skipped it. Throws
-// molecule_file_error (naming `name`) when the count or a point can't be read.
-std::vector<f2d_point> read_f2d_points(std::istream &in, const std::string &name = "points");
-
-// The same format: the count, then "I x y z 0.0" or "E x y z 0.0" a line (%.3f).
-void write_f2d_points(std::ostream &out, const std::vector<f2d_point> &points);
-
-struct f2d_files {
-  std::string f2d; // F2Dock's input
-  std::string pqr; // the PQR F2DGenerator wrote beside it (<points file>_f2d.pqr)
-};
-
-// The F2D (and its PQR) for `m` with `points`. Throws std::invalid_argument for parameters that
-// aren't valid or a molecule with no atoms.
-f2d_files make_f2d(const molecule &m, const std::vector<f2d_point> &points,
-                   const f2d_params &params = {});
+// The F2D records for `m` with `points`. Throws std::invalid_argument for parameters that aren't
+// valid or a molecule with no atoms.
+f2d_molecule make_f2d(const molecule &m, const f2d_points &points, const f2d_params &params = {});
 
 } // namespace mol
 } // namespace cvc

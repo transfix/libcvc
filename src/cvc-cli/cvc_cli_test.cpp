@@ -2901,6 +2901,8 @@ TEST_F(CvcCliTest, MolF2dWritesTheF2dAndItsPqr) {
   std::string line;
   std::getline(f2d, line);
   EXPECT_EQ(line.rfind("HETATM", 0), 0u) << line; // no atom marked: the skin atom alone
+  std::getline(pqr, line); // the records as a molecule, libcvc's PQR: the skin atom, chain 9
+  EXPECT_NE(line.find("HOH 9"), std::string::npos) << line;
   auto bad =
       cvc("mol-f2d \"" + in + "\" \"" + pts + "\" \"" + path("b.f2d") + "\" --role bystander");
   EXPECT_NE(0, bad.exit_code);

@@ -51,6 +51,7 @@
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/mol/blur.h>
 #include <cvc/mol/f2d.h>
+#include <cvc/mol/f2d_io.h>
 #include <cvc/mol/groups.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/ses.h>
@@ -1203,16 +1204,17 @@ static int cmd_mol_f2d(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
       "cvc mol-f2d - F2Dock's input file from a molecule and its points (cvc::mol::make_f2d, "
       "TexMol's F2DGenerator)\n\n"
-      "The points file is TexMol's: a count, then I (an interior atom's centre) or E (a skin "
-      "point), x, y, z and a charge a line. Writes the .f2d and, as TexMol did, a PQR beside it "
-      "(--pqr, else <points minus its extension>_f2d.pqr).\n\n"
+      "The points file is TexMol's .xyz: a count, then I (an interior atom's centre) or E (a "
+      "skin point), x, y, z and a charge a line. Writes the .f2d and, as TexMol did, the records "
+      "as a PQR beside it (--pqr, else <points minus its extension>_f2d.pqr; any molecule format "
+      "by its extension).\n\n"
       "Example:\n"
       "  cvc mol-f2d receptor.pqr receptor.xyz receptor.f2d --role receptor --skin-radius 1.1\n");
   desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
                                             "input molecule (a PQR file has the charges)")(
-      "points,p", po::value<std::string>()->required(),
-      "TexMol's points file")("output,o", po::value<std::string>()->required(), "output .f2d")(
-      "pqr", po::value<std::string>(), "the PQR written beside it");
+      "points,p", po::value<std::string>()->required(), "TexMol's points file (.xyz)")(
+      "output,o", po::value<std::string>()->required(),
+      "output .f2d")("pqr", po::value<std::string>(), "the records' molecule file beside it");
   cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
   cvc::add_param_options<cvc::mol::f2d_params>(desc);
   po::positional_options_description pos;
@@ -1230,24 +1232,17 @@ static int cmd_mol_f2d(cvc::app &app, int argc, char **argv) {
     throw std::runtime_error("cvc mol-f2d: " + pf.message());
   const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-f2d");
   const std::string points_path = vm["points"].as<std::string>();
-  std::ifstream pin(points_path);
-  if (!pin)
-    throw std::runtime_error("cvc mol-f2d: can't open " + points_path);
-  const std::vector<cvc::mol::f2d_point> points = cvc::mol::read_f2d_points(pin, points_path);
-  const cvc::mol::f2d_files f = cvc::mol::make_f2d(m, points, pf.value);
+  const cvc::mol::f2d_points points = cvc::mol::read_f2d_points(app, points_path);
+  const cvc::mol::f2d_molecule f = cvc::mol::make_f2d(m, points, pf.value);
   const std::string out = vm["output"].as<std::string>();
   const std::string pqr = vm.count("pqr") ? vm["pqr"].as<std::string>()
                           : points_path.size() > 4
                               ? points_path.substr(0, points_path.size() - 4) + "_f2d.pqr"
                               : points_path + "_f2d.pqr";
-  for (const auto &[path, text] : {std::pair<std::string, const std::string &>(out, f.f2d),
-                                   std::pair<std::string, const std::string &>(pqr, f.pqr)}) {
-    std::ofstream o(path, std::ios::binary);
-    if (!(o << text))
-      throw std::runtime_error("cvc mol-f2d: can't write " + path);
-  }
-  std::cout << "Wrote " << out << " and " << pqr << " (" << m.atoms.size() << " atoms, "
-            << points.size() << " points)\n";
+  cvc::mol::write_f2d(app, f, out);
+  cvc::mol::write_molecule(app, f.atoms, pqr);
+  std::cout << "Wrote " << out << " and " << pqr << " (" << f.size() << " records from "
+            << m.atoms.size() << " atoms and " << points.points.size() << " points)\n";
   return 0;
 }
 
