@@ -364,6 +364,21 @@ continues from that plan's P11.
       - the go/stop report doesn't wait for the packages, and the recipes can be a PR of their own;
       - publishing them to cvcpkg.org's public `cvc` org needs Joe's OK at that step, after a
         dry-run pack reports each package's size and contents.
+  - **V11a result (2026-11-28):** [PEDETECTION-FEASIBILITY.md](PEDETECTION-FEASIBILITY.md).
+    - It builds with MSVC and runs in 4–6 minutes per scan.
+    - As written, it fails on five FUMPE scans. The EM step finds 11–12 clusters, the fixed indices
+      then pick soft tissue as "vessels", and three runs crash on legacy bugs.
+    - With the ranges set by hand, as the 2006 runs did, every run finishes. The lungs are good,
+      the artery tree mostly fails, and detection hits 1 of 8 clot regions with 12 false
+      positives.
+    - The report recommends stopping V11c–V11d as a port, and doing V11b only on its own merits.
+    - For the data packages:
+      - the case archives open with libarchive (Windows' bsdtar);
+      - the scans are uncompressed DICOM (512×512, 1–1.5 mm slices), stored feet first in
+        InstanceNumber order;
+      - each mask is a MATLAB v5 `Mask` array (uint8, rows × columns × slices), in the same order;
+      - `tools/pedetection-goldens/run_pedetection.py prepare` reads both, with pydicom and scipy
+        from cvcpkg.
   - **V11b–V11d, if it goes:**
     - V11b: the EM material classification as a `cvc::volume` job, useful beyond CT, with each
       cluster's role found from the data rather than by a fixed index;
@@ -673,7 +688,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | V8 SecStruct | M | §2.4 | T5's component, §9 item 3 |
 | V9 Hex meshes | S–M | §2.4 | §9 item 3 |
 | V10 SDF2D | S | §2.4, when wanted | — |
-| V11a PEDetection feasibility | M | §2.4: the legacy build, runs on five FUMPE cases, a report; the DICOM and `.mat` readers and the per-case FUMPE data packages | — |
+| V11a PEDetection feasibility | M | §2.4: the legacy build, runs on five FUMPE cases, a report (done: [PEDETECTION-FEASIBILITY.md](PEDETECTION-FEASIBILITY.md)); the DICOM and `.mat` readers and the per-case FUMPE data packages | — |
 | V11b–V11d PEDetection | L | §2.4 | V11a and Joe's go |
 | T5b | S | T5's CLI, pycvc, intrinsics, `mesh_lab` request and components | CC1 |
 | M0b | L | M0 part 2 with the molecular scene nodes | — |
