@@ -3924,9 +3924,10 @@ entry warns. An entry is one of:
   | `delegate.keys` | has its `on_key:` and `keys:` run for the keys it has the focus for (§6.8) |
   | `delegate.pointer` | has its `on_pointer:` run for the pointer over its own windows |
   | `delegate.signals` | has its `on_signal:` run for the signals passed on to it: an interrupt while it has the focus, a request to end always; `{delegate.signals: [SIGTERM]}` in `grants:` limits which |
-  | `extend.menubar`, `extend.context_menu`, `extend.settings` | may add to the parent's menus, right-click menus and Settings window (ARIADNE_SHELL.md SH9) |
+  | `extend.menubar`, `extend.context_menu` | adds its `contributes:` items to the parent's menus and right-click menus (§6.3) |
+  | `extend.settings` | adds its Settings page to the parent's Settings window (ARIADNE_SHELL.md SH18) |
   | `extend.tray` | has its tray icons join the parent's tray |
-  | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent shares (SH9) |
+  | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent's `shares:` names, at `host.settings.<name>` (§6.3); `{access.settings: [theme]}` in `grants:` limits which |
   | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
   | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
 
@@ -6548,9 +6549,13 @@ windows:
   worked out anew for each menu, never reused from the last one. Outside a menu's items `event` is
   `nil`.
 - **`id:`** names the menu (`context_menu: { id: <name>, items: [...] }`) so that a document it
-  loads can add to it with `contributes: context_menus: <name>` (the shell's phase SH9,
-  [roadmap/ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) §4.7). A menu without one takes items from
-  no one. Until SH9 the id is read and kept, and nothing adds to any menu.
+  loads can add to it with `contributes: context_menus: <name>` (§6.3,
+  [roadmap/ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) §4.7): the items of each one that holds
+  `extend.context_menu` follow the menu's own, under a rule and its name, and run in its scope
+  with this menu's `event`. A menu without an id takes items from no one. `scene` is the shell's:
+  the view in a mounted document's scene window opens it with what that document adds, and the
+  main view's menu takes what the document itself adds to `scene`, opening with those alone. A
+  menu opens only when it has items, its own or added.
 - In a `repeat:`, `{i}` reaches its items: each row's menu acts on its row.
 - `(has? "ui.context_menu")` says whether the backend opens them (§5.7): ImGui, FTXUI and
   tvision. Elsewhere a document with them still loads; no menu opens.
@@ -6713,7 +6718,8 @@ contributes:
   its values stay in its state, which a closed application keeps for the run (§6.8), so it shows
   them again when it reopens. A document alone shows its own pages where it places
   `app_settings:`.
-- `contributes:`'s `menus:` and `context_menus:` are not built yet: they warn and are ignored.
+- `contributes:` also takes `menus:` and `context_menus:`: items for the loading document's menus
+  and right-click menus (§6.3).
 
 `ariadne_main_window_test` checks each kind's fallback on a terminal and on one without colour,
 FTXUI's cells for a colour, a gradient and a picture, tvision's desktop, and the real `shell.ari`
@@ -6876,6 +6882,48 @@ bindings has never reaches a module. The parent can also pass on what the module
 A module with a `menubar:` of its own is an application: its bar becomes one menu of the outer
 bar, with Restart and Quit, and its tray icons join the outer tray (§5.25). The loader names it
 by the fragment's `meta.name` (`Widget::app_name`), else by the mount id.
+
+A module adds to the document that loads it in a top-level `contributes:` block
+([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.7):
+
+```yaml
+contributes:
+  menus:                     # extend.menubar
+    File:
+      - { menu_item: Export STL..., on: (export-stl) }
+  context_menus:             # extend.context_menu
+    scene:
+      - { menu_item: Smooth this mesh, on: (smooth-mesh (get-attr event "node")) }
+```
+
+- **Menus** are matched by title: the items join the parent's menu of that title (one straight in
+  its bar), after its own, under a rule and the module's name, which is drawn dimmed and never
+  runs, so a module cannot pass an item off as the parent's. An item runs in the module's scope
+  with its functions, never in the parent's. A title the parent has not got, and every title
+  without `extend.menubar`, goes in the module's own application menu.
+- **Right-click menus** are matched by id (`context_menu: { id: ... }`, §5.30), with
+  `extend.context_menu`, the same way; their items get the menu's `event`.
+- **Alone**, a document adds the same items to its own menus (with no name: they are its own),
+  and a menu title its bars have not got becomes a menu of its first bar.
+- `settings:` adds pages to the parent's Settings window (§5.31).
+
+A document names the settings the modules it loads may change in a top-level `shares:` block
+(ARIADNE_SHELL.md 4.8):
+
+```yaml
+shares:
+  settings:
+    theme: shell.settings.theme      # a module with access.settings finds it at host.settings.theme
+```
+
+- A module holding `access.settings` for a name finds it at `host.settings.<name>` in its own
+  scope, a read-write `link:` hole the runtime plants (§7.4); with `access.settings.read` it is
+  read-only. `grants: [{access.settings: [theme]}]` limits the names. The document's other keys
+  stay out of reach.
+- A name is `[A-Za-z0-9_-]`; a key is the document's own (not empty, not app-root-absolute, not
+  an expression). An entry at or above the key `main_window:` reads `override` from is refused:
+  whether applications may take over the main window is the user's answer.
+- A withdrawn token (§6.8, *Permissions...*) takes its holes away at the next frame.
 
 A module keeps its scene ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.3, 4.4). The loader
 carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mount_scene`,
@@ -7218,6 +7266,9 @@ shell.apps.<id>.argv              its command line (§5.6)
 shell.apps.<id>.net_policy        a local application's own network (§10.3 "Per principal"):
 shell.apps.<id>.credential_store    a --net-policy file, a --credential-store and an
 shell.apps.<id>.e2ee_store          --e2ee-store SPEC, read as it opens
+shell.apps.<id>.verbs             the host verbs a sandboxed one may call beyond the safe ones,
+                                    by name (a list, or one string joined by commas; §10.3
+                                    "The sandbox")
 ```
 
 and the Runtime writes back `status` (`open`, `refused`, `closed`, or `fetching` while a link's
@@ -7272,6 +7323,18 @@ else run). `view` is SH6's. `grants` and `argv` are each a value split at spaces
   requires a token it is not granted is refused, naming it; its entry's `holds` lists what it
   holds. An entry whose `grants` change is closed and opened again with them, resumed (its
   `init:` not run again).
+- **Asking the user** (ARIADNE_SHELL.md 4.5). `grants: { grant: [...], ask: [...] }` also names
+  tokens the slot puts to the user when an application asks for them (`grant:` absent: the
+  defaults). A dialog names the application and each token in words, with *Allow*, *Deny* and
+  *Remember*. A required asked token holds the entry at status `asking` (its entry's `asking`
+  lists what it waits for) until the user answers: allowed, it opens with it; denied, it is
+  refused, naming it. An optional one lets it open without, and allowed later opens it again
+  with it, resumed. The answers are kept for the run under `ariadne.grants.<key>` (`allowed`,
+  `denied`, `remember`), per application.
+- **Permissions...** in each application's menu lists what it asked for and what it holds, each a
+  checkbox. Unticked, a token comes off at the next frame: `(has? ...)` answers without it, its
+  input and signals stop, its contributed items leave the parent's menus and its settings holes
+  are cut. `ariadne.apps.<key>.asked` and `.grants` mirror both lists.
 - **Argv** (§5.6, ARIADNE_SHELL.md 4.6). An entry's `argv` is parsed by the document's `args:`;
   `argv` and `args.*` are published under its sub-prefix before its `init:` runs. A bad one
   refuses it, with its usage in `error` and in the feed. An entry whose `argv` changes is closed
@@ -7355,7 +7418,10 @@ killed for it. The others run on. The scheduler does it (`frame_account`,
 [`process.h`](../inc/cvc/state/state_exec/process.h): `execute_options::account`, a spawned or
 forked child keeping its parent's). A mount's memory is its processes' heap shares, which the
 scheduler measures for a process under an account with a memory cap (`(inspect)`'s
-`heap_memory`), summed by the Runtime four times a second. A mount held every frame for 3
+`heap_memory`), summed by the Runtime four times a second. A sandboxed mount's state on the tree
+counts too: each node's name and value and 256 bytes for the node, weighed once a second, links
+not followed (a granted hole is its parent's, a dataset the store's), and more than 20000 nodes
+weighs more than any cap (`sandbox_state_bytes`). A mount held every frame for 3
 seconds posts a notice: *Counter is using all the time it is allowed. Click for Allow more,
 Quit or Restart.* Its click opens the Budgets window, whose Allow more doubles the mount's
 budget in its entry. The mirror carries each mount's share,
@@ -9463,6 +9529,45 @@ with `shell.apps.<as>.net_policy`, `.credential_store` and `.e2ee_store`, as `bi
 `--net-policy fleet.policy --credential-store ...` today; a policy file that does not load refuses
 the mount. A sandboxed principal may name none of them. `data:` entries are not split yet: they
 read over the launcher's allowlist, into one store the documents share.
+
+**The sandbox** ([`sandbox.h`](../inc/cvc/ariadne/sandbox.h); docs/roadmap/ARIADNE_SHELL.md 4.12,
+SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it asks for:
+
+- **Host verbs and functions.** It keeps the DSL's own builtins and intrinsics and a short list of
+  host verbs that reach nothing beyond it (`sandbox_safe_verbs()`: `has?`, `notify` and
+  `notify-clear-all`, the `raster-*` verbs, the mount verbs, which refuse for a mounted document
+  anyway, and the network verbs above, bound to its own origin). Every other host verb or
+  function raises a `PermissionError` naming it and the principal: `quit`, the `data-*` verbs,
+  `file-pick`, `clipboard-set`, `open-url`, `http-upload`, `save-url`, the `oidc-*` and `e2ee-*`
+  verbs, the feed's other verbs, anything a host or extension registered. `(has? NAME)` is false
+  for them, and a required one in its `requires:` refuses the mount, named; an optional one does
+  not. The shell grants one by name in the entry's `verbs`; a mount inside a sandboxed document
+  gets no verb that document lacks.
+- **Processes.** `(ps)` and `(inspect)` show only the processes under its own scope; `(kill)`,
+  `(pause)` and `(resume)` of another's raise. At most 64 of its processes may be live at once
+  (`(spawn)` and `(fork)` past it raise).
+- **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
+  only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
+  key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`
+  and `(await-all)` alike, and so does a channel future that names another scope's key. An async
+  call's reply channel carries a random part of its own, so a program that sees its own reply
+  channels cannot name the next one.
+- **Files.** A `file:` document reads its own directory and below; a `remote:` one its origin and
+  its fetched set; both read `cvc://` components and `cvcpkg://` packages. `file://`, `state://`,
+  another origin and a path outside are refused before a byte is read: the document itself, its
+  `load:`s and `import:`s, a colour table, a nested mount's document, its `data:` entries, its
+  scene's files and its pictures and videos.
+- **Formats.** It loads only what the shipped documents load: `.ari` and `.aria` documents, PNG
+  and JPEG pictures, `.glb` and `.off` models, RawIV and MRC volumes, `.contour`, `.ser` and
+  `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
+  which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
+  source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
+  A dataset made by a generator is refused (native code over its parameters). A picture's or a
+  video's fetched bytes must be PNG, JPEG or MP4 by their signature. A dataset or a scene file off
+  the list refuses the mount, named; a picture or a video fails in its widget, and the refusal is
+  posted to the feed once.
+- **`python:`** refuses the mount, on every host. A `wasm:` block is allowed.
+- **Its state** counts against its memory cap, with its processes' heap (below).
 
 A policy file holds one directive a line, `#` starting a comment:
 
