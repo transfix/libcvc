@@ -142,6 +142,11 @@ struct RealizeOptions {
   // Where the scene's physics world publishes its telemetry (`<key>.stats.*`, resolved against the
   // bind prefix like a widget bind). Empty: it publishes none (a document's other scenes).
   std::string physics_key = "physics";
+  // Grounds the host already has, by node id, as a heightfield node's own (RealizedScene::
+  // height_fields): what a node of the scene names in `world:` or `ground:` (a water node's) when
+  // the ground is drawn by another node or another scene (room_view: a relay's world, drawn from
+  // its dataset, and its sea over the terrain the client's physics has).
+  std::map<std::string, std::shared_ptr<const cvc::height_field>> height_fields;
   // How a node's `repeat: (expr)` is counted, each frame: the document's read lane
   // (SceneAdapter::CountFn, Runtime::eval_count). Empty: such a node warns and draws no copies; a
   // count that is a number or a state key needs none.
