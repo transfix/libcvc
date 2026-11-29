@@ -19,6 +19,7 @@
 #include <cvc/ariadne/ariadne.h> // has_widget_type (custom-widget load-time check)
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/main_window.h> // main_window: (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media.h>    // §5.11 image: fit / shape / URI src
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
 #include <cvc/ariadne/requires.h> // free_heads: a granted function brings the ones it calls
@@ -109,7 +110,7 @@ constexpr const char *kBuiltinBlocks[] = {
     "on_signal",    "units",   "import",       "channels",      "lint",          "args",
     "requires",     "keys",    "windows_menu", "tests",         "functions",     "data",
     "assets",       "scenes",  "clock",        "menu_collapse", "notifications", "prototypes",
-    "context_menu", "state"};
+    "context_menu", "state",   "main_window",  "front",         "contributes"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -229,7 +230,8 @@ constexpr const char *kBuiltinWidgetTypes[] = {
     "checkbox",     "slider_int", "slider_float", "combo",     "radio",     "radio_row",
     "input_text",   "input_int",  "tf_editor",    "image",     "button",    "separator",
     "windows_menu", "spinner",    "video",        "audio",     "text_view", "message_input",
-    "tray_icon",    "tabs",       "list",         "heatmap",   "table",     "color"};
+    "tray_icon",    "tabs",       "list",         "heatmap",   "table",     "app_settings",
+    "color"};
 } // namespace
 
 bool is_builtin_widget_type(const std::string &type) {
@@ -1495,6 +1497,195 @@ CVC_ARI_NOINLINE void parse_settings(Ctx &ctx, const YAML::Node &n, const std::s
   w.on = action(n); // optional: after each committed write or reset
 }
 
+// docs/roadmap/ARIADNE_SHELL.md 4.14 `main_window:` on the outermost document: `bind:`, the state
+// subtree read each frame, and the literal fields, as leaves (main_window.h), the defaults for
+// leaves the subtree does not hold. `image:` and `video:` may be a URI alone; a colour may be
+// written as text or [r, g, b]; a gradient's colours as a list, each a colour or {color, at}.
+CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ctx,
+                                                                         const YAML::Node &n) {
+  auto spec = std::make_shared<MainWindowSpec>();
+  if (!n.IsMap()) {
+    ctx.warn("ari: main_window: must be a map (show:, image:, video:, color:, gradient:, "
+             "override:, bind:) — ignored");
+    return spec;
+  }
+  const auto scalar_text = [](const YAML::Node &v) -> std::string {
+    if (v.IsScalar())
+      return v.Scalar();
+    if (v.IsSequence() && v.size() == 3) { // [r, g, b]
+      std::string t;
+      for (const YAML::Node &c : v)
+        t += (t.empty() ? "" : ",") + (c.IsScalar() ? c.Scalar() : std::string());
+      return t;
+    }
+    return std::string();
+  };
+  const auto put = [&](const std::string &leaf, const YAML::Node &v) {
+    const std::string t = scalar_text(v);
+    if (t.empty())
+      ctx.warn("ari: main_window: " + leaf + " must be a value — ignored");
+    else
+      spec->defaults.emplace_back(leaf, t);
+  };
+  const auto ext = [](const std::string &k) { return k.rfind("x-", 0) == 0; }; // ignored
+  for (const auto &kv : n) {
+    const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    const YAML::Node v = kv.second;
+    if (ext(key))
+      continue;
+    if (key == "bind") {
+      spec->bind = v.IsScalar() ? v.Scalar() : std::string();
+      if (spec->bind.empty() || spec->bind.front() == '(') {
+        ctx.warn("ari: main_window: bind: needs a state key (bind: shell.settings.main_window)");
+        spec->bind.clear();
+      }
+    } else if (key == "show" || key == "color" || key == "override") {
+      put(key, v);
+    } else if (key == "image" || key == "video") {
+      if (v.IsScalar()) {
+        put(key + ".src", v);
+        continue;
+      }
+      if (!v.IsMap()) {
+        ctx.warn("ari: main_window: " + key + ": is a URI or { src, fit" +
+                 (key == "video" ? ", loop, muted" : "") + " } — ignored");
+        continue;
+      }
+      for (const auto &f : v) {
+        const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
+        if (fk == "src" || fk == "fit" || (key == "video" && (fk == "loop" || fk == "muted")))
+          put(key + "." + fk, f.second);
+        else if (!ext(fk))
+          ctx.warn("ari: main_window: " + key + ": has no key '" + fk + "' — ignored");
+      }
+    } else if (key == "gradient") {
+      if (!v.IsMap()) {
+        ctx.warn("ari: main_window: gradient: is { angle, colors } — ignored");
+        continue;
+      }
+      if (v["angle"])
+        put("gradient.angle", v["angle"]);
+      if (const YAML::Node cs = v["colors"]; cs && !cs.IsSequence()) {
+        ctx.warn("ari: main_window: gradient: colors: must be a list — ignored");
+      } else if (cs) {
+        int i = 0;
+        for (const YAML::Node &c : cs) {
+          const std::string at = std::to_string(i);
+          if (c.IsMap()) {
+            put("gradient.colors." + at, c["color"]);
+            if (c["at"])
+              put("gradient.at." + at, c["at"]);
+          } else {
+            put("gradient.colors." + at, c);
+          }
+          ++i;
+        }
+      }
+      for (const auto &f : v) {
+        const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
+        if (fk != "angle" && fk != "colors" && !ext(fk))
+          ctx.warn("ari: main_window: gradient: has no key '" + fk + "' — ignored");
+      }
+    } else {
+      ctx.warn("ari: main_window: has no key '" + key + "' — ignored");
+    }
+  }
+  // The literal fields must make sense on their own: a bad one warns once, here.
+  std::vector<std::string> warns;
+  (void)main_window_from_leaves(
+      [&](std::string_view leaf) {
+        for (const auto &[k, t] : spec->defaults)
+          if (k == leaf)
+            return t;
+        return std::string();
+      },
+      &warns);
+  for (std::string &w : warns)
+    ctx.warn(w);
+  return spec;
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.14 `contributes:` (a document's or a fragment's): its `settings:`
+// pages, each `{ page, section, children }` (widgets of its own) or `{ page, section, root, ... }`
+// (a settings: widget over subtrees of its own; filter:, groups:, search: as that widget takes
+// them). `menus:` and `context_menus:` are SH9's, not built: they warn. Null when it adds nothing.
+CVC_ARI_NOINLINE std::shared_ptr<const Contributions>
+parse_contributes(Ctx &ctx, const YAML::Node &n, const std::string &where) {
+  if (!n || n.IsNull())
+    return nullptr;
+  if (!n.IsMap()) {
+    ctx.warn("ari: " + where + "contributes: must be a map (settings:) — ignored");
+    return nullptr;
+  }
+  auto out = std::make_shared<Contributions>();
+  for (const auto &kv : n) {
+    const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    if (key == "menus" || key == "context_menus") {
+      ctx.warn("ari: " + where + "contributes: " + key +
+               ": is not built yet (ARIADNE_SHELL.md SH9) — ignored");
+      continue;
+    }
+    if (key.rfind("x-", 0) == 0)
+      continue;
+    if (key != "settings") {
+      ctx.warn("ari: " + where + "contributes: has no key '" + key + "' — ignored");
+      continue;
+    }
+    if (!kv.second.IsSequence()) {
+      ctx.warn("ari: " + where + "contributes: settings: must be a list of pages — ignored");
+      continue;
+    }
+    for (const YAML::Node &e : kv.second) {
+      if (!e.IsMap()) {
+        ctx.warn("ari: " + where +
+                 "contributes: settings: a page is a map (page:, children: or root:) — skipped");
+        continue;
+      }
+      SettingsPage page;
+      page.title = str(e, "page");
+      page.section = str(e, "section", "applications");
+      if (page.section != "applications" && page.section != "main_window") {
+        ctx.warn("ari: " + where + "contributes: settings: page '" + page.title + "' section '" +
+                 page.section + "' is not applications or main_window — applications is used");
+        page.section = "applications";
+      }
+      const bool kids = e["children"].IsDefined(), root = e["root"].IsDefined();
+      if (kids == root) {
+        ctx.warn("ari: " + where + "contributes: settings: page '" + page.title +
+                 "' needs children: or root:, not both — skipped");
+        continue;
+      }
+      page.body.kind = Kind::Group;
+      if (kids) {
+        parse_seq(ctx, e["children"], page.body.children);
+      } else {
+        page.body.children.emplace_back();
+        parse_settings(ctx, e, "", page.body.children.back());
+      }
+      out->pages.push_back(std::move(page));
+    }
+  }
+  if (out->pages.empty() && out->menus.empty() && out->context_menus.empty())
+    return nullptr;
+  return out;
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.14 `app_settings: <section>` (or `type: app_settings` with
+// `section:`): where the running applications' pages of that section are drawn.
+CVC_ARI_NOINLINE void parse_app_settings(Ctx &ctx, const YAML::Node &n, const std::string &label,
+                                         Widget &w) {
+  w = Widget{};
+  w.kind = Kind::AppSettings;
+  std::string section = str(n, "section", label.empty() ? std::string("applications") : label);
+  if (section != "applications" && section != "main_window") {
+    ctx.warn("ari: app_settings: section '" + section +
+             "' is not applications or main_window — applications is used");
+    section = "applications";
+  }
+  w.bind = section;
+  w.label = section;
+}
+
 // A checkbox bound to a key.
 CVC_ARI_NOINLINE void parse_checkbox(Ctx &ctx, const YAML::Node &n, const std::string &label,
                                      Widget &w) {
@@ -1842,6 +2033,8 @@ CVC_ARI_NOINLINE bool parse_leaf(Ctx &ctx, const YAML::Node &n, const std::strin
     parse_heatmap(ctx, n, label, w);
   else if (type == "settings")
     parse_settings(ctx, n, label, w);
+  else if (type == "app_settings") // ARIADNE_SHELL.md 4.14 the applications' settings pages
+    parse_app_settings(ctx, n, label, w);
   else if (type == "checkbox")
     parse_checkbox(ctx, n, label, w);
   else if (type == "slider_int")
@@ -3446,6 +3639,19 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
       ctx.warn(not_held(uri, "keys:", "delegate.keys"));
   }
   w.grants = std::move(grants);
+  // ARIADNE_SHELL.md 4.14 the main window is the outermost document's too: a module changes what
+  // it shows only by taking it over (app-request-view). Its settings pages are its own, shown in
+  // the Settings window of the document that loads it while it runs.
+  for (const char *k : {"main_window", "front"})
+    if (frag.IsMap() && frag[k])
+      ctx.warn("ari: load '" + uri + "': the fragment's " + k +
+               ": is ignored — the main window is the outermost document's");
+  if (frag.IsMap() && frag["contributes"]) {
+    const std::size_t seen = sub.warnings.size();
+    w.contributes = parse_contributes(sub, frag["contributes"], "load '" + uri + "': ");
+    for (std::size_t i = seen; i < sub.warnings.size(); ++i)
+      ctx.warn(sub.warnings[i]);
+  }
   // §5.30 the main view is the outermost document's: a module's top-level context_menu: has
   // nothing to open over (its windows, groups and viewports keep theirs).
   if (frag.IsMap() && frag["context_menu"])
@@ -6117,6 +6323,18 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   parse_document(ctx, doc, r.root);
   if (doc.IsMap() && doc["context_menu"]) // §5.30 over the main view: the document root's
     parse_context_menu(ctx, doc["context_menu"], r.root, "the document's ");
+  if (doc.IsMap()) { // ARIADNE_SHELL.md 4.14 its main window, its front key, its own pages
+    if (doc["main_window"])
+      r.root.main_window = parse_main_window(ctx, doc["main_window"]);
+    if (const YAML::Node fr = doc["front"]) {
+      r.root.front = fr.IsScalar() ? fr.Scalar() : std::string();
+      if (r.root.front.empty() || r.root.front.front() == '(') {
+        ctx.warn("ari: front: needs a state key (front: shell.front) — ignored");
+        r.root.front.clear();
+      }
+    }
+    r.root.contributes = parse_contributes(ctx, doc["contributes"], "");
+  }
   // §6.7 a document nested deeper than the loader goes fails: its parse stopped at the first
   // widget past the limit.
   if (ctx.nesting->refused) {

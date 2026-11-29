@@ -19,7 +19,7 @@
 // and when they all exist at once and run in reverse order; the transcripts of different apps must
 // differ. Then a later app, made after the others are gone, starts clean.
 
-#include <barrier>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cvc/ariadne/loader.h>
@@ -37,6 +37,7 @@
 #include <cvc/state/state.h>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -79,9 +80,31 @@ std::vector<std::string> run_alone(const workload &w) {
   return out;
 }
 
+// Every thread waits here until all have arrived, once. Not std::barrier: <barrier> is C++20
+// library, which NetBSD's base libstdc++ (GCC 10) doesn't have, and cvcGL's package builds this
+// test there.
+class start_gate {
+public:
+  explicit start_gate(int count) : left_(count) {}
+
+  void arrive_and_wait() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (--left_ == 0) {
+      all_here_.notify_all();
+      return;
+    }
+    all_here_.wait(lock, [this] { return left_ == 0; });
+  }
+
+private:
+  std::mutex mutex_;
+  std::condition_variable all_here_;
+  int left_;
+};
+
 std::vector<std::string> run_together(const workload &w) {
   std::vector<std::string> out(kApps);
-  std::barrier start(kApps);
+  start_gate start(kApps);
   std::vector<std::thread> threads;
   for (int i = 0; i < kApps; ++i)
     threads.emplace_back([&, i] {

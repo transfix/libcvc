@@ -3691,6 +3691,73 @@ void ImGuiBackend::end_context_menu() {
 #endif
 }
 
+void ImGuiBackend::draw_main_window(const cvc::ariadne::MainWindowDraw &mw) {
+#ifdef CVC_ENABLE_IMGUI
+  namespace ari = cvc::ariadne;
+  const ari::MainWindow &look = mw.look;
+  if (look.show == ari::MainWindowShow::Scene)
+    return; // the main view shows
+  const ImGuiIO &io = ImGui::GetIO();
+  const float w = io.DisplaySize.x, h = io.DisplaySize.y;
+  if (w <= 0.0f || h <= 0.0f)
+    return;
+  ImDrawList *dl = ImGui::GetBackgroundDrawList();
+  const auto rgb = [](const std::array<float, 3> &c) {
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(c[0], c[1], c[2], 1.0f));
+  };
+  if (look.show == ari::MainWindowShow::Gradient) {
+    // Each band a convex polygon, a colour at each vertex: a fan of triangles that ImGui shades
+    // across, which is the linear blend exactly.
+    const ImVec2 white = dl->_Data->TexUvWhitePixel;
+    for (const ari::GradientPolygon &g :
+         ari::gradient_polygons(ari::gradient_stops(look), look.gradient_angle, w, h)) {
+      const int n = static_cast<int>(g.size());
+      dl->PrimReserve((n - 2) * 3, n);
+      const ImDrawIdx base = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+      for (int i = 1; i + 1 < n; ++i) {
+        dl->PrimWriteIdx(base);
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + i));
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + i + 1));
+      }
+      for (const ari::GradientVertex &v : g)
+        dl->PrimWriteVtx(ImVec2(v.x, v.y), white, rgb(v.rgb));
+    }
+    return;
+  }
+  // The colour, under a picture's margins and its transparent pixels, and alone until it loads.
+  dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(w, h), rgb(look.color));
+  if (look.show == ari::MainWindowShow::Color || mw.image.empty())
+    return;
+  int W = 0, H = 0;
+  const unsigned int tex = image_texture(mw.image.c_str(), W, H);
+  if (tex == 0)
+    return;
+  // Scaled to the display, so smoothed both ways (a published picture is nearest when enlarged).
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  // tile and center are at one picture pixel per display pixel: the display's own scale.
+  const float sx = io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
+  const float sy = io.DisplayFramebufferScale.y > 0.0f ? io.DisplayFramebufferScale.y : 1.0f;
+  const ari::MainWindowFit fit =
+      look.show == ari::MainWindowShow::Video ? look.video_fit : look.image_fit;
+  const ImTextureID id = static_cast<ImTextureID>(static_cast<std::intptr_t>(tex));
+  for (const ari::ImageQuad &q : ari::image_quads(fit, w, h, W / sx, H / sy))
+    dl->AddImage(id, ImVec2(q.x0, q.y0), ImVec2(q.x1, q.y1), ImVec2(q.u0, q.v0),
+                 ImVec2(q.u1, q.v1));
+#else
+  (void)mw;
+#endif
+}
+
+bool ImGuiBackend::begin_section(const char *title, const char *id) {
+#ifdef CVC_ENABLE_IMGUI
+  const std::string label = std::string(title ? title : "") + "##" + (id ? id : "");
+  return ImGui::CollapsingHeader(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen);
+#else
+  return Backend::begin_section(title, id);
+#endif
+}
+
 void ImGuiBackend::begin_backdrop(const cvc::ariadne::Backdrop &bd) {
 #ifdef CVC_ENABLE_IMGUI
   auto f = std::make_shared<BackdropFrame>();

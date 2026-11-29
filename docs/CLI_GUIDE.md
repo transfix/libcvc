@@ -104,6 +104,7 @@ details on any command.
 | | `backproject` | Filtered back-projection (FBP) |
 | **Image I/O** | `vol2img` | Export volume slices as images |
 | | `img2vol` | Import image stack as volume |
+| | `import` | A DICOM series or a MATLAB .mat array as a volume |
 | | `rgba-merge` | Merge 4 volumes into RGBA |
 | **Test Data** | `bunny` | Output Stanford bunny geometry or SDF |
 | **State Server** | `serve` | Run headless CVC state server |
@@ -212,6 +213,16 @@ cvc vol2img -i data.rawiv -o slices/ --dir z
 
 # Import image stack as a volume
 cvc img2vol -i slices/ -o volume.rawiv
+
+# A DICOM series (a folder of uncompressed little-endian slices): Float rescaled values (CT: HU),
+# or the stored values (UChar or UShort) with --voxels stored. The grid is in millimetres from the
+# first slice's position for an axial series, slices sorted along the normal (feet first).
+cvc import PAT001/ -o ct.rawiv
+cvc import PAT001/ -o ct_stored.rawiv --voxels stored
+
+# A MATLAB .mat array (Level 5, compressed or not; not v7.3), onto a DICOM series' grid. Its slices
+# are taken in the series' InstanceNumber order (--slice-order grid when they follow the grid).
+cvc import masks/PAT001.mat --variable Mask --like PAT001/ -o mask.rawiv
 
 # Merge 4 single-channel volumes into RGBA
 cvc rgba-merge -r red.rawiv -g green.rawiv -b blue.rawiv -a alpha.rawiv -o rgba.rawiv

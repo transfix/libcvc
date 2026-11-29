@@ -400,6 +400,15 @@ public:
     chromeHidden_ = true;
   }
 
+  // ARIADNE_SHELL.md 4.14 the document's main window covers the main view, or shows it again: its
+  // renderer stops drawing and the camera stops taking the pointer, while the scene stays realized
+  // and its world runs on (the other views of it still draw, from renderers of their own).
+  void show_main_view(bool on) override {
+    if (vtkRenderer *r = view_->renderer())
+      r->SetDraw(on ? 1 : 0);
+    cam_->setPointerEnabled(on);
+  }
+
   const RealizedScene *realized() const { return haveScene_ ? &realized_ : nullptr; }
   void set_tick_dt(double dt) { tick_dt_ = dt; } // < 0: the scene clock measures wall time
 

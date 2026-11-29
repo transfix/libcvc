@@ -208,7 +208,10 @@ The physics headers stay standard-library only by forward-declaring the two type
     `cvc/algo/det_math.h` (shared with `cvc::ocean`, whose sea physics will read). It computes
     exp, expm1, log, pow, sin, cos, tan, atan, atan2, asin, acos, sinh, cosh, tanh, hypot and cbrt
     from correctly rounded operations, to within a few ULP; `algo_det_math_test` pins their bits.
-  - No FMA contraction in those sources (`-ffp-contract=off`, `/fp:precise`).
+  - No FMA contraction in those sources (`-ffp-contract=off`, `/fp:precise`). The inline vec3
+    arithmetic in `types.h` (`dot()`, `v * s`) rounds each product itself, so it gives the same
+    bits in a caller built with contraction. That matters because in a shared Debug build on macOS,
+    libcvc's calls to an inline function go to the test executable's copy.
   - Wheels whose contact fields start defined. Jolt leaves them uninitialized until a wheel first
     lands, but saves them every step, so before this every vehicle hashed garbage for its first
     steps, and two identical runs disagreed.

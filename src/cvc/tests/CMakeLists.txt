@@ -56,6 +56,11 @@ add_executable(ariadne_e2ee_test ariadne_e2ee_test.cpp)
 add_executable(net_oidc_test net_oidc_test.cpp)
 # The network, credentials, end-to-end keys and sign-ins per principal (ARIADNE_SHELL.md 4.12).
 add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
+# Application settings: the main window, taking it over, applications' pages (ARIADNE_SHELL.md 4.14).
+add_executable(ariadne_main_window_test ariadne_main_window_test.cpp)
+# Documents from links into the shell: .aria archives, pins, signatures, the cache (4.12, SH13).
+add_executable(ariadne_aria_test ariadne_aria_test.cpp)
+add_executable(ariadne_doc_link_test ariadne_doc_link_test.cpp)
 # The connection engine (cvc/net/net_engine.h): it listens, so native only.
 if(NOT EMSCRIPTEN)
   add_executable(net_engine_test net_engine_test.cpp)
@@ -193,12 +198,12 @@ add_executable(room_aoi_relay_test room_aoi_relay_test.cpp)
 add_executable(physics_codec_test physics_codec_test.cpp)
 add_executable(physics_field_test physics_field_test.cpp)
 # The wake goldens (PhysicsFieldWake and PhysicsFieldWakeShore's CrossPlatformGoldenHash) take
-# inputs computed here, such as the coast's distance 7 - x - 0.2 |y|, and this file calls
-# cvc/physics/types.h's inline dot(). Under clang's default contraction on aarch64 (the macOS arm64
-# lanes) that distance fuses into an FMA and the golden moves. In a Debug build nothing is inlined,
-# and the executable's own copy of an inline function is the one a shared libcvc calls (dyld keeps
-# the first weak definition it loads), so a contracted dot() here moves the field step's bits too.
-# Build it without contraction, as the physics sources are.
+# inputs computed here, such as the coast's distance 7 - x - 0.2 |y|. Under clang's default
+# contraction on aarch64 (the macOS arm64 lanes) that distance fuses into an FMA and the golden
+# moves. Build it without contraction, as the physics sources are. (In a Debug build the
+# executable's own copy of an inline function is the one a shared libcvc calls: dyld keeps the
+# first weak definition it loads. cvc/physics/types.h's dot(), which this file calls, rounds its
+# products itself, so its copy here gives the field step's bits under any flags.)
 if(NOT MSVC)
   set_source_files_properties(physics_field_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 else()
@@ -272,9 +277,10 @@ add_executable(physics_dyn_boat_plant_test physics_dyn_boat_plant_test.cpp)
 # StepsAsTheDynamicPlantDoes (and the four-wheel StepsAsTheFourWheelPlantDoes) hold the plant
 # (built with -ffp-contract=off) to its model called inline here, bit for bit: build them the same
 # way, or clang contracts this copy into FMAs on aarch64 (the macOS arm64 lanes) and the last bits
-# differ. The boat test calls cvc/physics/types.h's inline dot(), and in a Debug build its copy is
-# the one the shared libcvc's field step calls (see physics_field_test above): contracted, it moved
-# DynBoatPlant.CrossPlatformGoldenHash on the macOS Debug lane.
+# differ. The boat test is here because its contracted copy of cvc/physics/types.h's dot(), the one
+# a Debug build's shared libcvc calls (see physics_field_test above), moved
+# DynBoatPlant.CrossPlatformGoldenHash on the macOS Debug lane; dot() now rounds its products
+# itself, whatever this file's flags.
 if(NOT MSVC)
   set_source_files_properties(physics_dyn_bike_plant_test.cpp physics_dyn_4w_plant_test.cpp
                               physics_dyn_boat_plant_test.cpp
@@ -353,6 +359,8 @@ add_executable(tf_editor_test tf_editor_test.cpp)
 add_executable(tf_overlays_test tf_overlays_test.cpp)
 add_executable(tf_overlay_tasks_test tf_overlay_tasks_test.cpp)
 add_executable(volume_io_test volume_io_test.cpp)
+# DICOM series and MATLAB MAT-files as volumes (cvc/volume/dicom.h, mat_file.h), and zlib streams.
+add_executable(volume_dicom_mat_test volume_dicom_mat_test.cpp)
 add_executable(volume_io_extra_test volume_io_extra_test.cpp)
 add_executable(image_test image_test.cpp)
 add_executable(magick_bootstrap_test magick_bootstrap_test.cpp)
@@ -502,6 +510,9 @@ set(TEST_TARGETS
   ariadne_e2ee_test
   net_oidc_test
   ariadne_net_principal_test
+  ariadne_main_window_test
+  ariadne_aria_test
+  ariadne_doc_link_test
   uri_http_cache_test
   state_test
   state_lifetime_stress_test
@@ -643,6 +654,7 @@ set(TEST_TARGETS
   tf_overlays_test
   tf_overlay_tasks_test
   volume_io_test
+  volume_dicom_mat_test
   volume_io_extra_test
   image_test
   magick_bootstrap_test
@@ -1211,6 +1223,29 @@ target_link_libraries(ariadne_net_principal_test
     GTest::gtest_main
 )
 
+target_link_libraries(ariadne_main_window_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_aria_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_aria_test PRIVATE cxx_std_20)
+
+target_link_libraries(ariadne_doc_link_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_doc_link_test PRIVATE cxx_std_20)
+
 target_link_libraries(uri_http_cache_test
   PRIVATE
     cvc
@@ -1489,6 +1524,13 @@ target_link_libraries(tf_overlay_tasks_test
 )
 
 target_link_libraries(volume_io_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(volume_dicom_mat_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3043,6 +3085,7 @@ endif()
 target_compile_features(procedural_geometry_test PRIVATE cxx_std_14)
 target_compile_features(volume_ops_test PRIVATE cxx_std_14)
 target_compile_features(volume_io_test PRIVATE cxx_std_17)
+target_compile_features(volume_dicom_mat_test PRIVATE cxx_std_17)
 target_compile_features(image_test PRIVATE cxx_std_17)
 target_compile_features(magick_bootstrap_test PRIVATE cxx_std_17)
 target_compile_features(model_test PRIVATE cxx_std_17)
@@ -3442,6 +3485,9 @@ cvc_discover_tests(e2ee_test)
 cvc_discover_tests(ariadne_e2ee_test)
 cvc_discover_tests(net_oidc_test)
 cvc_discover_tests(ariadne_net_principal_test)
+cvc_discover_tests(ariadne_main_window_test)
+cvc_discover_tests(ariadne_aria_test)
+cvc_discover_tests(ariadne_doc_link_test)
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the
   # limit): seconds in a Release build, longer in Debug or under a sanitizer.
@@ -3484,6 +3530,7 @@ cvc_discover_tests(tf_overlays_test)
 # slice), and parallel ctest jobs preempting the thread would stretch a pump past the bound.
 cvc_discover_tests(tf_overlay_tasks_test PROPERTIES RUN_SERIAL TRUE)
 cvc_discover_tests(volume_io_test)
+cvc_discover_tests(volume_dicom_mat_test)
 cvc_discover_tests(image_test)
 cvc_discover_tests(magick_bootstrap_test)
 cvc_discover_tests(model_test)

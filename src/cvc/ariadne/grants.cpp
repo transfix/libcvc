@@ -165,13 +165,16 @@ bool MountGrants::takes_signal(const std::string &signal) const {
 }
 
 GrantSet bound_grants(GrantSet granted, const MountGrants *parent) {
-  std::set<std::string> kept;
-  for (const std::string &t : granted.tokens)
-    if (parent ? parent->holds(t) : held_alone(t))
-      kept.insert(t);
-  granted.tokens = std::move(kept);
+  // The outermost document passes on every token it grants: it holds no request.* or access.*
+  // token itself, yet it is the one that answers them (its main view, what it opens, the settings
+  // it shares), so its applications get them only from it (ARIADNE_SHELL.md 4.5, 4.14).
   if (!parent)
     return granted; // alone, it takes every signal and reaches every origin the launcher allows
+  std::set<std::string> kept;
+  for (const std::string &t : granted.tokens)
+    if (parent->holds(t))
+      kept.insert(t);
+  granted.tokens = std::move(kept);
   if (!parent->every_signal) {
     granted.signals =
         granted.every_signal ? parent->signals : intersect(granted.signals, parent->signals);
