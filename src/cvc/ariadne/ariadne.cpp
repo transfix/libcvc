@@ -30,9 +30,9 @@
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/data.h>     // ARIADNE_SHELL.md 4.3 a mount's datasets, bound as it opens
 #include <cvc/ariadne/doc_args.h> // ARIADNE_SHELL.md 4.6 a mount's command line
-#include <cvc/ariadne/files.h> // §10.8 (file-pick): the files the app's programs hold
-#include <cvc/ariadne/grants.h> // ARIADNE_SHELL.md 4.5 what a mount asks for and holds
-#include <cvc/ariadne/icons.h> // §5.22 a tray icon's named glyphs
+#include <cvc/ariadne/files.h>    // §10.8 (file-pick): the files the app's programs hold
+#include <cvc/ariadne/grants.h>   // ARIADNE_SHELL.md 4.5 what a mount asks for and holds
+#include <cvc/ariadne/icons.h>    // §5.22 a tray icon's named glyphs
 #include <cvc/ariadne/input.h>  // §4.6 InputEvent — Runtime::post_input feeds on_key/on_pointer
 #include <cvc/ariadne/loader.h> // is_builtin_widget_type (has?)
 #include <cvc/ariadne/media.h>  // §5.11 pictures by URI
@@ -44,6 +44,7 @@
 #include <cvc/ariadne/principal.h>    // set_scope_principal: what a mount runs as (SH11)
 #include <cvc/ariadne/requires.h>     // free_heads: the isolation rules' oidc check
 #include <cvc/ariadne/rich_text.h>    // §5.20 parse_text_style
+#include <cvc/ariadne/sandbox.h>      // SH12: a document from a file or the network, default deny
 #include <cvc/ariadne/stream_intrinsics.h> // retarget_document_streams: a move takes its streams
 #include <cvc/ariadne/uri.h>               // parse_uri: a mount's principal (ARIADNE_SHELL.md 4.12)
 #include <cvc/core/app.h>
@@ -2131,6 +2132,9 @@ struct Runtime::Impl {
     // The grant tokens the mount its scope is under holds (ARIADNE_SHELL.md 4.5), which its has?
     // answers from, taken on the host thread; null: the document's own scope. Its children's too.
     std::shared_ptr<const std::set<std::string>> held;
+    // ARIADNE_SHELL.md 4.12 a sandboxed program's channel policy (ictx.channels points at it), kept
+    // as long as the context; null for a local one, which uses the document's.
+    std::shared_ptr<const cvc::state_exec::channel_policy> sandbox_channels;
   };
   std::unordered_map<int, std::shared_ptr<ActionContext>> live_actions_;
   // A program's process carries its context's chroot, as a spawned child's does, and this
@@ -2248,6 +2252,27 @@ struct Runtime::Impl {
                                                      std::optional<double> lock_default_timeout);
   // A context's env: the intrinsics, the providers by kind for `group` (null: group 0) and has?.
   void finish_context(ActionContext &ac, cvc::state_exec::exec_group *group);
+  // ARIADNE_SHELL.md 4.12 (SH12, sandbox.h): when `scope` runs as a sandboxed principal, close
+  // `env`, which the host's providers have filled, around it: the intrinsics bound again over any
+  // provider's, every host verb it may not call bound to one that raises naming it, the process
+  // intrinsics confined to its own processes, and `ictx` given the sandbox's channel policy,
+  // which `keep` holds. Returns the verbs it may not call (has? is false for them); nothing for a
+  // local scope, whose env is left as it is.
+  std::set<std::string> sandbox_env(const cvc::state_exec::environment_ptr &env,
+                                    cvc::state_exec::intrinsics_context &ictx,
+                                    const std::string &scope,
+                                    std::shared_ptr<const cvc::state_exec::channel_policy> &keep);
+  // The names the intrinsics bind (make_default_environment's own scope and register_intrinsics),
+  // which sandbox_env leaves to the DSL: worked out once.
+  const std::set<std::string> &core_names();
+  std::once_flag core_names_once_;
+  std::set<std::string> core_names_;
+  // Why a mount whose document is `wrapper`, about to run as `who` (or, for a local `who`, as the
+  // sandboxed document holding its slot at `parent_scope`), is refused before anything of it runs:
+  // a host verb it may not call that its requires: says it needs, a data: entry or a scene file
+  // the sandbox does not let it read. "" when it is not.
+  std::string sandbox_mount_refusal(const Widget &wrapper, const ScopePrincipal &who,
+                                    const std::string &parent_scope);
   // The spawn_context of an action's or a resident's context (docs/STATE_EXEC_THREADED.md 4.15): a
   // child runs in a context of its own, made from its parent's: its scheduler and host, its
   // chroot as the parent holds it (a child of a deleted chroot writes the parent's detached node),
@@ -2808,6 +2833,9 @@ struct Runtime::Impl {
   };
   std::shared_ptr<SlotKey> doc_slot_ = std::make_shared<SlotKey>();
   double mounts_measured_at_ = -1.0; // the frame clock their memory and holds were last read at
+  // 4.11/4.12 (SH12) the frame clock a sandboxed mount's state was last weighed at, once a second.
+  double mount_state_weighed_at_ = -1.0;
+  std::map<std::string, std::uint64_t> mount_state_bytes_; // by sub-prefix
   double mounts_mirrored_at_ = -1.0; // ... and their budgets mirrored at
   static constexpr double kMountHeldNotice = 3.0; // seconds held at the limit before the notice
   static constexpr int kMaxOpenMounts = 256;      // as a document's load: total (kMaxMounts)
@@ -3534,16 +3562,29 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
   // (has? ...) and the document's own intrinsics as in its own init: and every action: a module's
   // host is the same host. A grant token answers from what the mount holds (ARIADNE_SHELL.md 4.5).
   const std::shared_ptr<const std::set<std::string>> held = held_at(sub_prefix);
+  // ARIADNE_SHELL.md 4.12 a sandboxed mount's init: runs in its sandbox too (SH12). Each context's
+  // channel policy is kept as long as the callback, which its children's spawn contexts copy; the
+  // init lane runs them all on this thread.
+  const ScopePrincipal who = scope_principal(app, sub_prefix);
+  auto keep =
+      std::make_shared<std::vector<std::shared_ptr<const cvc::state_exec::channel_policy>>>();
   run_init(
       app, sub_prefix, script, &errs,
-      [this, held](const std::string &n) {
+      [this, held, who](const std::string &n) {
         if (is_grant_token(n))
           return held ? held->count(n) != 0 : held_alone(n);
+        if (!who.local() && !core_names().count(n) && !sandbox_verb_allowed(who, n) &&
+            has_function(n))
+          return false;
         return has(n);
       },
-      [this](const std::shared_ptr<cvc::state_exec::environment> &env,
-             cvc::state_exec::intrinsics_context &ictx) {
+      [this, sub_prefix, keep](const std::shared_ptr<cvc::state_exec::environment> &env,
+                               cvc::state_exec::intrinsics_context &ictx) {
         bind_own_intrinsics(env, ictx, nullptr);
+        std::shared_ptr<const cvc::state_exec::channel_policy> policy;
+        sandbox_env(env, ictx, sub_prefix, policy);
+        if (policy)
+          keep->push_back(std::move(policy));
       });
   for (const std::string &e : errs)
     warn_once("ari: mount init at '" + sub_prefix + "': " + e);
@@ -7007,7 +7048,21 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     return refuse_mount(slot, "it is mounted too deep (" + std::to_string(kMaxMountDepth) + ")");
   if (!mount_loader_)
     return refuse_mount(slot, "this host does not mount documents (it has no loader)");
-  const MountRequest rq = mount_request(slot, spec);
+  MountRequest rq = mount_request(slot, spec);
+  // 4.12 (SH12) who it will run as, before the loader reads a byte of it. A mount inside a
+  // sandboxed document may open only what that document may read, and runs as its own principal,
+  // or as that document's when its own is local: what a document loads cannot raise it.
+  {
+    const ScopePrincipal up = scope_principal(app, slot.parent_scope);
+    if (const std::string why = sandbox_uri_refusal(up, slot.uri, spec.base); !why.empty())
+      return refuse_mount(slot, why);
+    ScopePrincipal pre;
+    pre.principal = mount_principal(w, slot.parent_scope, slot.uri, std::string(), slot.catalog);
+    if (pre.local())
+      pre = up;
+    rq.principal = pre.principal;
+    rq.files_root = pre.files_root;
+  }
   MountResult r;
   try {
     r = mount_loader_(rq);
@@ -7048,6 +7103,26 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     who.net_policy = read_string(app, entry + "net_policy");
     who.credential_store = read_string(app, entry + "credential_store");
     who.e2ee_store = read_string(app, entry + "e2ee_store");
+    // SH12: the host verbs the shell grants it by name (the entry's verbs:, a list, or one string
+    // of names joined by commas), and where its local files are (SH13's fetched set).
+    for (const std::string &v : mount_list({}, entry + "verbs", std::string())) {
+      std::istringstream names(v);
+      for (std::string name; std::getline(names, name, ',');) {
+        name.erase(0, name.find_first_not_of(" \t"));
+        name.erase(name.find_last_not_of(" \t") + 1);
+        if (!name.empty())
+          who.host_verbs.push_back(name);
+      }
+    }
+    // A mount inside a sandboxed document gets no verb that document does not hold: the entry is
+    // that document's to write.
+    if (const ScopePrincipal up = scope_principal(app, slot.parent_scope); !up.local())
+      std::erase_if(who.host_verbs,
+                    [&up](const std::string &v) { return !sandbox_verb_allowed(up, v); });
+    who.files_root = r.files_root.empty() ? rq.files_root : r.files_root;
+    if (const std::string why = sandbox_mount_refusal(r.wrapper, who, slot.parent_scope);
+        !why.empty())
+      return refuse_mount(slot, why);
     if (const std::string why = set_scope_principal(app, sub, who); !why.empty())
       return refuse_mount(slot, why);
     slot.principal = scope_principal(app, sub).principal; // as the store keys it
@@ -7628,9 +7703,24 @@ void Runtime::Impl::measure_mounts() {
       } catch (const std::exception &) {
       }
     }
+    // 4.12 (SH12) a sandboxed mount's state counts too: what its programs keep on the tree is
+    // memory they hold as much as their heap is. Weighed once a second, and at most
+    // kSandboxStateNodes nodes of it: past that it is over any cap (sandbox.h).
+    if (mount_state_weighed_at_ < 0.0 || frame_t - mount_state_weighed_at_ >= 1.0 ||
+        frame_t < mount_state_weighed_at_) {
+      mount_state_weighed_at_ = frame_t;
+      mount_state_bytes_.clear();
+      for (const auto &[sub, slot] : mount_slots_)
+        if (slot.account && sandboxed_principal(slot.principal))
+          mount_state_bytes_[sub] = sandbox_state_bytes(app, sub, slot.budget.memory);
+    }
     for (auto &[sub, slot] : mount_slots_)
-      if (slot.account)
-        slot.account->memory.store(bytes[sub], std::memory_order_relaxed);
+      if (slot.account) {
+        const auto weighed = mount_state_bytes_.find(sub);
+        slot.account->memory.store(bytes[sub] +
+                                       (weighed == mount_state_bytes_.end() ? 0 : weighed->second),
+                                   std::memory_order_relaxed);
+      }
   }
   for (auto &[sub, slot] : mount_slots_) {
     if (!slot.account)
@@ -8956,7 +9046,180 @@ void Runtime::Impl::finish_context(ActionContext &ac, cvc::state_exec::exec_grou
   install_providers(app, ac.env, ac.ictx, group);
   bind_own_intrinsics(ac.env, ac.ictx, group);
   install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
-  bind_has(ac.env, program_has(group, ac.held));
+  // ARIADNE_SHELL.md 4.12 a document from a file or the network: default deny (SH12).
+  std::function<bool(const std::string &)> has = program_has(group, ac.held);
+  if (std::set<std::string> denied = sandbox_env(ac.env, ac.ictx, ac.scope, ac.sandbox_channels);
+      !denied.empty())
+    has = [has, denied = std::move(denied)](const std::string &n) {
+      return !denied.count(n) && has(n);
+    };
+  bind_has(ac.env, std::move(has));
+}
+
+std::string Runtime::Impl::sandbox_mount_refusal(const Widget &wrapper, const ScopePrincipal &own,
+                                                 const std::string &parent_scope) {
+  ScopePrincipal who = own;
+  if (who.local())
+    if (const ScopePrincipal up = scope_principal(app, parent_scope); !up.local())
+      who = up;
+  if (who.local())
+    return std::string();
+  std::string denied;
+  for (const HostRequirement &q : wrapper.requirements)
+    if (!q.optional && !is_capability_token(q.name) && !is_grant_token(q.name) &&
+        !core_names().count(q.name) && !sandbox_verb_allowed(who, q.name) && has_function(q.name))
+      denied += (denied.empty() ? "" : ", ") + q.name;
+  if (!denied.empty())
+    return "it requires what a sandboxed document (" + who.principal +
+           ") may not call without a grant: " + denied +
+           " (ARIADNE_SHELL.md 4.12; the shell entry's verbs: grants one by name)";
+  // Its datasets and scene, and those of every document it load:s.
+  std::vector<const Widget *> todo{&wrapper};
+  while (!todo.empty()) {
+    const Widget *x = todo.back();
+    todo.pop_back();
+    if (x->mount_scene)
+      if (std::string why = sandbox_scene_refusal(*x->mount_scene, who); !why.empty())
+        return why;
+    for (const Widget &c : x->children)
+      todo.push_back(&c);
+  }
+  return std::string();
+}
+
+const std::set<std::string> &Runtime::Impl::core_names() {
+  std::call_once(core_names_once_, [this] {
+    namespace se = cvc::state_exec;
+    se::intrinsics_context probe;
+    const se::environment_ptr env = se::builtins::make_default_environment();
+    se::register_intrinsics(env, &probe);
+    for (const auto &kv : env->bindings)
+      core_names_.insert(kv.first);
+  });
+  return core_names_;
+}
+
+std::set<std::string>
+Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
+                           cvc::state_exec::intrinsics_context &ictx, const std::string &scope,
+                           std::shared_ptr<const cvc::state_exec::channel_policy> &keep) {
+  namespace se = cvc::state_exec;
+  std::set<std::string> denied;
+  const ScopePrincipal who = scope_principal(app, scope);
+  if (who.local())
+    return denied;
+  // The intrinsics again, over any provider that bound one of their names: what a sandboxed
+  // program keeps of the host is decided by name below, never by a provider's override.
+  se::register_intrinsics(env, &ictx);
+  const std::set<std::string> &core = core_names();
+  for (auto &[name, value] : env->bindings) {
+    if (core.count(name) || !std::holds_alternative<se::native_fn>(value.v) ||
+        sandbox_verb_allowed(who, name))
+      continue;
+    denied.insert(name);
+  }
+  for (const std::string &name : denied)
+    se::builtins::register_fn(
+        env, name, [why = sandbox_verb_refusal(who.principal, name)](se::call_args) -> se::value_t {
+          throw se::dsl_error("PermissionError", why);
+        });
+  // Its processes: the ones under its scope, the Runtime's owner's (every mount's programs share
+  // the owner, so the owner rule alone would let one see and stop another's).
+  const std::string owner = owner_, root = prefix;
+  const auto mine = [owner, root, scope](const se::process_info &p) {
+    if (p.owner != owner)
+      return false;
+    const std::string at = p.scope.empty()          ? root
+                           : p.scope.front() == '/' ? p.scope.substr(1)
+                                                    : root + cvc::state::SEPARATOR + p.scope;
+    return path_under(at, scope);
+  };
+  const auto core_fn = [&env](const char *name) {
+    const se::value_t *v = env->lookup(name);
+    return v && std::holds_alternative<se::native_fn>(v->v) ? std::get<se::native_fn>(v->v)
+                                                            : se::native_fn();
+  };
+  const std::string principal = who.principal;
+  const auto not_mine = [principal](const char *verb, std::int64_t pid) {
+    return se::dsl_error("PermissionError", std::string(verb) + ": process " + std::to_string(pid) +
+                                                " is not this sandboxed document's (" + principal +
+                                                "; ARIADNE_SHELL.md 4.12)");
+  };
+  se::intrinsics_context *const c = &ictx;
+  if (se::native_fn ps = core_fn("ps"))
+    se::builtins::register_fn(env, "ps", [ps, c, mine](se::call_args args) {
+      const se::value_t all = ps(args);
+      const se::list_ptr *rows = std::get_if<se::list_ptr>(&all.v);
+      if (!rows || !*rows || !c->sched)
+        return all;
+      std::vector<se::value_t> out;
+      for (const se::value_t &row : **rows) {
+        const se::dict_ptr *d = std::get_if<se::dict_ptr>(&row.v);
+        if (!d || !*d)
+          continue;
+        for (const auto &[key, v] : **d) {
+          const std::int64_t *n = key == "pid" ? std::get_if<std::int64_t>(&v.v) : nullptr;
+          if (!n)
+            continue;
+          if (const std::optional<se::process_info> p =
+                  c->sched->get_process_info(static_cast<int>(*n));
+              p && mine(*p))
+            out.push_back(row);
+          break;
+        }
+      }
+      return se::make_list(std::move(out));
+    });
+  if (se::native_fn inspect = core_fn("inspect"))
+    se::builtins::register_fn(env, "inspect", [inspect, c, mine](se::call_args args) {
+      const std::int64_t *n = args.size() == 1 ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
+      if (n && c->sched) {
+        const std::optional<se::process_info> p = c->sched->get_process_info(static_cast<int>(*n));
+        if (!p || !mine(*p))
+          return se::value_t(); // unknown to it, as another owner's is
+      }
+      return inspect(args);
+    });
+  for (const char *verb : {"kill", "pause", "resume"})
+    if (se::native_fn fn = core_fn(verb))
+      se::builtins::register_fn(env, verb, [fn, c, mine, not_mine, verb](se::call_args args) {
+        const std::int64_t *n = args.size() == 1 ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
+        if (n && c->sched) {
+          const std::optional<se::process_info> p =
+              c->sched->get_process_info(static_cast<int>(*n));
+          if (p && !mine(*p))
+            throw not_mine(verb, *n);
+        }
+        return fn(args);
+      });
+  // ... and at most kSandboxMaxProcesses of them live at once.
+  for (const char *verb : {"spawn", "fork"})
+    if (se::native_fn fn = core_fn(verb))
+      se::builtins::register_fn(env, verb, [fn, c, mine, principal, verb](se::call_args args) {
+        if (c->sched) {
+          std::size_t live = 0;
+          for (const se::process_info &p : c->sched->list_processes())
+            live += mine(p) && !se::is_finished(p.status) ? 1 : 0;
+          if (live >= kSandboxMaxProcesses)
+            throw se::dsl_error("PermissionError",
+                                std::string(verb) + ": a sandboxed document (" + principal +
+                                    ") may run at most " + std::to_string(kSandboxMaxProcesses) +
+                                    " processes at once (ARIADNE_SHELL.md 4.12)");
+        }
+        return fn(args);
+      });
+  // Its channels: its own tick and its own calls' replies of the runtime's '#' ones, and no
+  // '/'-global (state_exec channel_policy::sandbox).
+  auto policy = std::make_shared<se::channel_policy>(channel_policy_);
+  policy->sandbox = principal;
+  policy->own_hash = [tick = owner_ + "#tick@", scope](const std::string &ch) {
+    if (ch.find(".async#") != std::string::npos || ch.find(".external#") != std::string::npos)
+      return true; // an async call's reply, which only the call's future names (async_host.cpp)
+    return ch.compare(0, tick.size(), tick) == 0 && path_under(ch.substr(tick.size()), scope);
+  };
+  ictx.channels = policy.get();
+  keep = std::move(policy);
+  return denied;
 }
 
 void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &env,

@@ -56,6 +56,8 @@ add_executable(ariadne_e2ee_test ariadne_e2ee_test.cpp)
 add_executable(net_oidc_test net_oidc_test.cpp)
 # The network, credentials, end-to-end keys and sign-ins per principal (ARIADNE_SHELL.md 4.12).
 add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
+# docs/roadmap/ARIADNE_SHELL.md SH12: the sandbox around a document from a file or the network.
+add_executable(ariadne_sandbox_test ariadne_sandbox_test.cpp)
 # The connection engine (cvc/net/net_engine.h): it listens, so native only.
 if(NOT EMSCRIPTEN)
   add_executable(net_engine_test net_engine_test.cpp)
@@ -502,6 +504,7 @@ set(TEST_TARGETS
   ariadne_e2ee_test
   net_oidc_test
   ariadne_net_principal_test
+  ariadne_sandbox_test
   uri_http_cache_test
   state_test
   state_lifetime_stress_test
@@ -1205,6 +1208,13 @@ target_link_libraries(ariadne_e2ee_test
 )
 
 target_link_libraries(ariadne_net_principal_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_sandbox_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3442,6 +3452,7 @@ cvc_discover_tests(e2ee_test)
 cvc_discover_tests(ariadne_e2ee_test)
 cvc_discover_tests(net_oidc_test)
 cvc_discover_tests(ariadne_net_principal_test)
+cvc_discover_tests(ariadne_sandbox_test)
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the
   # limit): seconds in a Release build, longer in Debug or under a sanitizer.
@@ -4092,6 +4103,12 @@ endforeach()
 # (CMake/CvcHostStack.cmake); ariadne_loader_test loads one nested 40 levels deep.
 include("${CMAKE_CURRENT_LIST_DIR}/../../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(${TEST_TARGETS})
+
+# docs/roadmap/ARIADNE_SHELL.md SH12: fuzz harnesses for the readers a sandboxed document's bytes
+# reach, each with a ctest smoke pass (fuzz/CMakeLists.txt).
+if(NOT EMSCRIPTEN)
+  add_subdirectory(fuzz)
+endif()
 
 # Optional: Add a custom target to run all tests
 add_custom_target(check

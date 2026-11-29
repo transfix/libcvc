@@ -246,6 +246,14 @@ struct MountRequest {
   // 4.6 the entry's argv, when it has one (has_argv), parsed by the document's args: block.
   bool has_argv = false;
   std::vector<std::string> argv;
+  // 4.12 (SH12, sandbox.h) who the document will run as, worked out before a byte of it is read:
+  // "" or "local" trusts it as before. A file:<dir> or remote:<origin> one is sandboxed: every
+  // document, import and colour table it reads must be one sandbox_uri_refusal allows, and a
+  // python: block refuses it.
+  std::string principal;
+  // Where a sandboxed document's local files are: "" takes a file:<dir> principal's directory and
+  // gives a remote: one none. SH13's fetcher sets it to a remote document's fetched set.
+  std::string files_root;
 };
 struct MountResult {
   bool ok = false;
@@ -262,6 +270,9 @@ struct MountResult {
   std::map<std::string, std::int64_t> source_stamps;
   // Its `tests:` block, as LoadResult::tests: `ari test --mounted` runs them in its scope.
   std::vector<std::pair<std::string, std::string>> tests;
+  // 4.12 where a host's loader put a remote document's fetched set (SH13), which the Runtime
+  // records as its principal's files (ScopePrincipal::files_root); "" keeps the request's.
+  std::string files_root;
 };
 // Resolve and parse a mounts: entry's document, against `app`'s registries and resolver, through
 // the path a static load: takes (the URI resolver, the cycle, depth and total guards, the
