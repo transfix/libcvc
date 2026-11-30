@@ -736,8 +736,12 @@ fragment's warns and is ignored. **Guide:** §5.31.
 **Schema:** `$defs/document/properties/front`. **When:** load step 7; read each frame.
 
 The state key that names the application in the main view (its mount id), empty for none. It is
-written by a granted `(app-request-view "main")` and by `(app-view ...)`. Only the outermost
-document's counts. **Guide:** §5.31.
+written by a granted `(app-request-view "main")`, by `(app-view ...)`, by the application menu's
+*Show in the main view* and *Show in a window*, by a `load:`'s `view: main` and a `mounts:` entry's
+`view`, and emptied by Escape held for a second. It names only an open application whose scene the
+host draws: any other is emptied at the next frame, the reason posted. That application's scene
+is drawn in the main view, in place of the document's and of the main window. Only the outermost
+document's counts. **Guide:** §5.31, §6.8.
 
 #### `contributes:`
 

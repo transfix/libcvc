@@ -4021,10 +4021,13 @@ CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const Y
     d = ms->data.erase(d);
   }
   if (const YAML::Node v = n["view"]) {
+    // ARIADNE_SHELL.md 4.4: its window, or the main view, which the Runtime gives it once, as the
+    // document's front: application (SH6).
     const std::string view = v.IsScalar() ? v.Scalar() : std::string();
-    if (view != "window")
-      ctx.warn("ari: load '" + uri + "': view: '" + view +
-               "' — only window is built (the main view is ARIADNE_SHELL.md SH6); in a window");
+    if (view == "window" || view == "main")
+      ms->view = view;
+    else
+      ctx.warn("ari: load '" + uri + "': view: '" + view + "' is window or main — in a window");
   }
   if (const YAML::Node bg = n["in_background"]) {
     const std::string b = bg.IsScalar() ? bg.Scalar() : std::string();

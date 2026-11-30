@@ -1408,6 +1408,12 @@ if(NOT EMSCRIPTEN)
   add_executable(cvcgl_ariadne_shell_apps test/cvcgl_ariadne_shell_apps.cpp)
   target_link_libraries(cvcgl_ariadne_shell_apps PRIVATE cvcGL)
   add_test(NAME cvcgl_ariadne_shell_apps COMMAND cvcgl_ariadne_shell_apps)
+  # An application's scene in the main view (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6): its own
+  # viewport into the window's frame, its camera kept and steered by the main view, its world kept;
+  # promotion sends the other back to its window; given back, the document's main view returns.
+  add_executable(cvcgl_ariadne_main_view test/cvcgl_ariadne_main_view.cpp)
+  target_link_libraries(cvcgl_ariadne_main_view PRIVATE cvcGL)
+  add_test(NAME cvcgl_ariadne_main_view COMMAND cvcgl_ariadne_main_view)
   # Not a test: what a frame of a document costs offscreen, CPU and GPU, run by hand
   # (cvcgl_ari_frame_bench doc.ari ...).
   add_executable(cvcgl_ari_frame_bench test/cvcgl_ari_frame_bench.cpp)
@@ -1990,7 +1996,7 @@ cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden 
                         cvcgl_ariadne_volume_restyle
                         cvcgl_ariadne_view_stacking cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench
                         cvcgl_ariadne_shell_apps
-                        cvcgl_ariadne_main_window
+                        cvcgl_ariadne_main_window cvcgl_ariadne_main_view
                         cvcgl_ariadne_scenes cvcgl_ariadne_repeat cvcgl_ariadne_animation
                         cvcgl_ariadne_clip
                         cvcgl_ariadne_prototypes cvcgl_ari_record

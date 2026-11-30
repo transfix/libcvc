@@ -1691,7 +1691,23 @@ struct MainViewGate {
   // application runs refuses its next one; an application no frame has seen yet answers from its
   // program's start.
   std::map<std::string, bool> holds;
+  // ARIADNE_SHELL.md 4.4 (SH6) what the main view can show, refreshed each frame: the open
+  // applications whose scene this host draws (id -> sub-prefix), and why each other one it knows
+  // of cannot be shown there (id -> why). Without gl.scene, none can (`scene_capable`).
+  bool scene_capable = true;
+  std::map<std::string, std::string> showable;
+  std::map<std::string, std::string> unshowable;
 };
+// SH6 why application `id` cannot be shown in the main view (call with g.m held): "" when it can,
+// or when the frame does not know it yet (an entry opened this frame), which the frame settles.
+std::string why_not_shown(const MainViewGate &g, const std::string &id) {
+  if (!g.scene_capable)
+    return "the main view needs gl.scene, which this host does not provide";
+  if (g.showable.count(id))
+    return std::string();
+  const auto it = g.unshowable.find(id);
+  return it == g.unshowable.end() ? std::string() : it->second;
+}
 } // namespace
 
 namespace {
@@ -1746,8 +1762,10 @@ std::string request_main_view(cvc::app &app, MainViewGate &g, const std::string 
                                     : MainWindowOverride::Ask;
   if (ov == MainWindowOverride::Never)
     return "refused";
-  MainViewGate::Ask &ask = g.asks[app_scope];
   const std::string id = app_id_of(app_scope);
+  if (!why_not_shown(g, id).empty())
+    return "refused"; // SH6: no scene of its own to show, or no gl.scene on this host
+  MainViewGate::Ask &ask = g.asks[app_scope];
   if (ov == MainWindowOverride::Always || ask.allowed) {
     set_front(g, app, id, true);
     return "granted";
@@ -3051,6 +3069,38 @@ struct Runtime::Impl {
   std::shared_ptr<ViewGate> view_gate_ = std::make_shared<ViewGate>();
   std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
   std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
+
+  // ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ----
+  // The front application's sub-prefix while it can be shown (Runtime::front_scope), and while the
+  // host draws it there (front_scene: its <sub>.ariadne.scene is "main").
+  std::string front_scope() const;
+  std::string front_scene() const;
+  // Each frame, with the gate's mutex held: which applications the main view can show (the
+  // gate's showable and unshowable), a front: that names one it cannot sent back, said why, and
+  // the view: main of what opened since put in front.
+  void settle_front(ViewGate &g);
+  // A load:'s view: main and a mounts: entry's `view`, already applied: a load:'s once (by its
+  // sub-prefix, so a hot reload leaves it where the user put it), an entry's by the value its key
+  // held last (a change is a request; the Runtime writes the key back as the application moves).
+  std::set<std::string> load_views_applied_;
+  std::map<std::string, std::string> entry_views_;
+  // Escape held for a second sends the application in front back to its window, whatever anything
+  // binds (post_input): whether it is down, since when (the frame clock; -1 until the next render
+  // reads it), and whether this hold has sent one back.
+  bool escape_down_ = false;
+  double escape_since_ = -1.0;
+  bool escape_fired_ = false;
+  static constexpr double kEscapeHold = 1.0;
+  void escape_hold(); // render: a hold long enough sends the front application back
+  // A press on the main view (not one the host's UI took) since the last frame: the focus, the
+  // pointer and the Settings' scene go to the front application (or the document's).
+  bool main_click_ = false;
+  void note_main_view_input(const InputEvent &ev);
+  // The scene arigl's Settings act on (ariadne.scene_focus): the application whose window last
+  // took the focus, when its scene is drawn, or the main view's (the front application's, ""
+  // the document's) when the main view was last clicked. Opening a menu moves neither.
+  std::string scene_focus_;
+  bool mount_scene_drawn(const std::string &sub) const; // its <sub>.ariadne.scene is 1 or main
   std::shared_ptr<cvc::state_exec::frame_account> account_for(const std::string &scope) const;
   void bind_mount_verbs(const cvc::state_exec::environment_ptr &env,
                         const std::string &scope) const;
@@ -6288,6 +6338,7 @@ void Runtime::Impl::render() {
       pinned_clock
           ? *pinned_clock
           : std::chrono::duration<double>(std::chrono::steady_clock::now() - clock_epoch).count();
+  escape_hold(); // ARIADNE_SHELL.md 4.4 (SH6) Escape held a second: the front application back
   if (forget_layout_pending) { // a new document: its windows are laid out afresh
     forget_layout_pending = false;
     laid_out.clear();
@@ -7043,10 +7094,19 @@ void Runtime::Impl::app_menu(std::size_t k) {
     emit_children(*a.bar);
 }
 
-// The end of an application's menu: Permissions..., Restart and Quit, and Close for a mounts:
-// entry's.
+// The end of an application's menu: where its scene is drawn (ARIADNE_SHELL.md 4.4),
+// Permissions..., Restart and Quit, and Close for a mounts: entry's.
 void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
   Backend &b = *backend;
+  // SH6 the main view or its window, the user's choice (whatever the document's override says):
+  // offered while the document has a front: key and the application's scene is drawn here.
+  if (!front_path().empty() && outer_app_scope(prefix, a.scope) == a.scope &&
+      mount_scene_drawn(a.scope)) {
+    const bool in_front = front_scene() == a.scope;
+    if (b.menu_item_action(in_front ? "Show in a window" : "Show in the main view"))
+      queued_events.push_back(
+          {kAppEvent + std::string(in_front ? "view-window:" : "view-main:") + a.scope, prefix});
+  }
   // ARIADNE_SHELL.md 4.5, 4.9 what it asked for and holds, each token one the user can withdraw
   if (b.menu_item_action("Permissions..."))
     queued_events.push_back({kAppEvent + std::string("permissions:") + a.scope, prefix});
@@ -8380,10 +8440,37 @@ void Runtime::Impl::end_frame_focus() {
   // The focus follows the window that has it, when the backend says which: to its application,
   // or off every application when it went to the document's own window or to none. Between moves
   // it stays where (app-focus) put it.
+  const bool focus_moved = frame_focus_ != last_focus_window_;
   if (backend && backend->reports_focus()) {
-    if (frame_focus_ != last_focus_window_)
+    if (focus_moved)
       focused_app_ = frame_focus_ ? app_of(*frame_focus_) : std::string();
     last_focus_window_ = frame_focus_;
+  }
+  // ARIADNE_SHELL.md 4.4 (SH6) a press on the main view, which no window has the focus over, gives
+  // the focus to the application in front (none: the document keeps it). The Settings' scene
+  // follows the main view's then, and a window of an application with a scene drawn when it takes
+  // the focus; opening a menu moves neither.
+  const std::string front = front_scene();
+  if (main_click_ && !frame_focus_) {
+    focused_app_ = front;
+    scene_focus_ = front;
+  } else if (frame_focus_ && focus_moved) {
+    const std::string a = app_of(*frame_focus_);
+    if (!a.empty() && mount_scene_drawn(a))
+      scene_focus_ = a;
+  }
+  main_click_ = false;
+  if (!scene_focus_.empty() && !mount_scene_drawn(scene_focus_))
+    scene_focus_.clear(); // its scene went (closed, quit, its window's mount parsed again)
+  {
+    const std::string rel = scene_focus_.empty() ? std::string()
+                            : prefix.empty()     ? scene_focus_
+                            : path_under(scene_focus_, prefix) && scene_focus_ != prefix
+                                ? scene_focus_.substr(prefix.size() + 1)
+                                : scene_focus_;
+    const std::string at = resolve_bind(prefix, "ariadne.scene_focus");
+    if (read_or<std::string>(app, at, std::string(1, '\x01')) != rel)
+      write<std::string>(app, at, rel);
   }
   frame_focus_.reset();
   frame_hover_.reset();
@@ -8511,9 +8598,10 @@ void Runtime::Impl::route_mount_input() {
           run_in_mount(target, b.on, {});
       continue;
     }
-    // The pointer: to the application whose window it is over, when it holds delegate.pointer; a
-    // button's moves and its release to the one it went down over.
-    std::string target = hover_scope_ ? app_of(*hover_scope_) : std::string();
+    // The pointer: to the application whose window it is over, when it holds delegate.pointer, and
+    // over the main view (no window) to the application in front (SH6); a button's moves and its
+    // release to the one it went down over.
+    std::string target = hover_scope_ ? app_of(*hover_scope_) : front_scene();
     if (ev.kind == InputEvent::Kind::MouseButtonDown)
       pointer_app_ = target;
     else if (!pointer_app_.empty() &&
@@ -8783,6 +8871,7 @@ void Runtime::Impl::emit_main_window() {
       const std::string sent_back = g.by_request; // a copy: giving it back clears by_request
       give_back_front(g, app, sent_back);
     }
+    settle_front(g); // ARIADNE_SHELL.md 4.4 (SH6) what the main view can show, view: main
   }
   // What this host draws of it, mirrored for a Settings page to say when it is not what was asked.
   const auto shown = [this](const std::string &what) {
@@ -8791,6 +8880,10 @@ void Runtime::Impl::emit_main_window() {
       write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.shows"), what);
     }
   };
+  // ARIADNE_SHELL.md 4.4 (SH6) an application in front: the main view draws its scene, so the main
+  // window draws nothing (and its video pauses: players_end_walk).
+  if (!front_scene().empty())
+    return shown("front");
   if (!spec)
     return shown(std::string());
   MainWindowDraw d;
@@ -8887,6 +8980,147 @@ void Runtime::Impl::refresh_view_grants() {
     }
   }
   g.holds = std::move(now);
+}
+
+// ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ------
+
+std::string Runtime::Impl::front_scope() const {
+  const std::string fk = front_path();
+  if (fk.empty())
+    return std::string();
+  const std::string id = read_string(app, fk);
+  if (id.empty())
+    return std::string();
+  std::lock_guard<std::mutex> lock(view_gate_->m);
+  const auto it = view_gate_->showable.find(id);
+  return it == view_gate_->showable.end() ? std::string() : it->second;
+}
+
+std::string Runtime::Impl::front_scene() const {
+  const std::string sub = front_scope();
+  return !sub.empty() && read_string(app, resolve_bind(sub, "ariadne.scene")) == "main"
+             ? sub
+             : std::string();
+}
+
+bool Runtime::Impl::mount_scene_drawn(const std::string &sub) const {
+  const std::string v = read_string(app, resolve_bind(sub, "ariadne.scene"));
+  return v == "1" || v == "main";
+}
+
+void Runtime::Impl::settle_front(ViewGate &g) {
+  const std::string sep = cvc::state::SEPARATOR;
+  const char *const no_gl = "the main view needs gl.scene, which this host does not provide";
+  // Which applications it can show: each open one whose scene this host draws (an application is
+  // the document's outermost mount; a nested one's scene is its own application's business).
+  g.scene_capable = scene_capable;
+  g.showable.clear();
+  g.unshowable.clear();
+  const auto top = [this](const std::string &scope) {
+    return outer_app_scope(prefix, scope) == scope;
+  };
+  for (const ScenePlan &p : scene_plan_) {
+    if (!p.scene || !p.scene->has_scene() || !top(p.scope) || !app_running(p.scope))
+      continue;
+    if (scene_capable)
+      g.showable[app_id_of(p.scope)] = p.scope;
+    else
+      g.unshowable[app_id_of(p.scope)] = no_gl;
+  }
+  for (const WindowsMenuPlan::App &a : windows_menu.apps)
+    if (top(a.scope))
+      g.unshowable.emplace(app_id_of(a.scope), "it has no scene to show in the main view");
+  for (const auto &[sub, slot] : mount_slots_)
+    if (top(sub))
+      g.unshowable.emplace(app_id_of(sub), slot.wrapper ? "it has no scene to show in the main view"
+                                                        : "it is not open");
+  for (const auto &[id, scope] : g.showable)
+    g.unshowable.erase(id);
+  // A load:'s view: main, once as it is first planned, and a mounts: entry's `view` when
+  // its key changes: the document's choice, as (app-view) is.
+  const auto view_named = [&](const std::string &id, const std::string &want) {
+    if (want == "window") {
+      give_back_front(g, app, id);
+    } else if (g.front_key.empty()) {
+      warn_once("ari: '" + id + "': view: main needs the document's front: key — in its window");
+    } else if (const std::string why = why_not_shown(g, id); !why.empty()) {
+      warn_once("ari: '" + id + "' cannot be in the main view: " + why);
+    } else {
+      set_front(g, app, id, false);
+    }
+  };
+  std::set<std::string> planned;
+  for (const ScenePlan &p : scene_plan_) {
+    if (!top(p.scope) || !app_running(p.scope))
+      continue;
+    planned.insert(p.scope);
+    if (p.entry.empty()) {
+      if (p.scene && p.scene->view == "main" && load_views_applied_.insert(p.scope).second)
+        view_named(app_id_of(p.scope), "main");
+      continue;
+    }
+    const std::string v = read_string(app, p.entry + sep + "view");
+    std::string &seen = entry_views_[p.scope];
+    if (v != seen) {
+      seen = v;
+      if (v == "main" || v == "window")
+        view_named(app_id_of(p.scope), v);
+    }
+  }
+  for (auto it = entry_views_.begin(); it != entry_views_.end();) // closed or quit: forgotten,
+    it = planned.count(it->first) ? std::next(it) : entry_views_.erase(it); // so reopened, it asks
+  // A front: that names what it cannot show goes back to empty, said why (a program wrote it, or
+  // its application lost its scene or closed).
+  std::string front = g.front_key.empty() ? std::string() : read_string(app, g.front_key);
+  if (!front.empty() && !g.showable.count(front)) {
+    std::string why = why_not_shown(g, front);
+    if (why.empty())
+      why = "no application of that id is open";
+    warn_once("ari: '" + front + "' cannot be in the main view: " + why);
+    set_front(g, app, std::string(), false);
+    front.clear();
+  }
+  // Each entry's `view` says where it is now.
+  for (const ScenePlan &p : scene_plan_) {
+    if (p.entry.empty() || !planned.count(p.scope))
+      continue;
+    const std::string key = p.entry + sep + "view";
+    const std::string now = app_id_of(p.scope) == front ? "main" : "window";
+    const std::string v = read_string(app, key);
+    if (v != now && (now == "main" || !v.empty())) {
+      write<std::string>(app, key, now);
+      entry_views_[p.scope] = now;
+    }
+  }
+}
+
+void Runtime::Impl::escape_hold() {
+  if (!escape_down_)
+    return;
+  if (escape_since_ < 0.0)
+    escape_since_ = frame_t;
+  if (escape_fired_ || frame_t - escape_since_ < kEscapeHold)
+    return;
+  escape_fired_ = true; // one a hold
+  const std::string sub = front_scene();
+  if (sub.empty())
+    return;
+  std::lock_guard<std::mutex> lock(view_gate_->m);
+  give_back_front(*view_gate_, app, app_id_of(sub)); // the user's: nothing sends it back
+}
+
+void Runtime::Impl::note_main_view_input(const InputEvent &ev) {
+  if (ev.is_keyboard() && canonical_key(ev.key) == canonical_key("Escape")) {
+    if (ev.kind != InputEvent::Kind::KeyDown) {
+      escape_down_ = false;
+    } else if (!escape_down_) { // its auto-repeat keeps the hold it started
+      escape_down_ = true;
+      escape_since_ = -1.0;
+      escape_fired_ = false;
+    }
+  }
+  if (ev.kind == InputEvent::Kind::MouseButtonDown && !ev.ui)
+    main_click_ = true;
 }
 
 // 4.14 app_settings: the pages of its section the running applications add, the document's own
@@ -9143,9 +9377,13 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
           std::lock_guard<std::mutex> lock(gate->m);
           if (gate->front_key.empty())
             throw se::dsl_error("RuntimeError", "app-view: this document has no front: key");
-          if (to == "main")
+          if (to == "main") {
+            // SH6 (4.4): only an application with a scene this host draws, named when it is not.
+            const std::string why = why_not_shown(*gate, *as);
+            if (!why.empty())
+              throw se::dsl_error("RuntimeError", "app-view: '" + *as + "': " + why);
             set_front(*gate, *on_app, *as, false);
-          else
+          } else
             give_back_front(*gate, *on_app, *as);
           gate->by_request.clear(); // the user's choice, which never is sent back
           return se::value_t(true);
@@ -9386,6 +9624,17 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
         it->second.notice = 0;
         set_front(g, app, app_id_of(scope), true);
       }
+      return true;
+    }
+    // ARIADNE_SHELL.md 4.4 (SH6) its menu's Show in the main view / Show in a window: the user's.
+    if (verb == "view-main" || verb == "view-window") {
+      std::lock_guard<std::mutex> lock(view_gate_->m);
+      ViewGate &g = *view_gate_;
+      const std::string id = app_id_of(scope);
+      if (verb == "view-window")
+        give_back_front(g, app, id);
+      else if (app_running(scope) && why_not_shown(g, id).empty())
+        set_front(g, app, id, false);
       return true;
     }
     bool known = false;
@@ -11696,8 +11945,12 @@ std::vector<std::string> Runtime::program_names() const {
 
 void Runtime::set_scene_capable(bool on) { m_->scene_capable = on; }
 bool Runtime::main_window_shows_scene() {
+  if (!m_->front_scene().empty())
+    return false; // ARIADNE_SHELL.md 4.4 an application's scene is in front: one scene, never two
   return !m_->root.main_window || m_->main_look(nullptr).show == MainWindowShow::Scene;
 }
+std::string Runtime::front_scope() const { return m_->front_scope(); }
+std::string Runtime::front_scene() const { return m_->front_scene(); }
 void Runtime::set_scene_shaders(bool on) { m_->scene_shaders = on; }
 void Runtime::set_relay_document(bool on) { m_->relay_document = on; }
 
@@ -11899,6 +12152,8 @@ void Runtime::post_input(const InputEvent &ev) {
   // deliver it. The pump in drain() steps the resident; feed input BEFORE drain() for same-frame
   // delivery (see the header contract). Host thread, outside a pump (S1.10).
   assert_outside_pump(m_->app, m_->group_.get());
+  // ARIADNE_SHELL.md 4.4 (SH6) Escape held, and a press on the main view, whoever takes them.
+  m_->note_main_view_input(ev);
   // ARIADNE_SHELL.md 4.6 a mounted application that holds delegate.keys or delegate.pointer may
   // take it: the next drain routes it (route_mount_input), after the document's bindings.
   if (m_->mount_input_wanted_.load()) {

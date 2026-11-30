@@ -645,6 +645,7 @@ struct CameraController::Impl {
   vtkRenderWindowInteractor *interactor = nullptr;
   SceneGraph *scene = nullptr;
   vtkSmartPointer<CvcCameraInteractorStyle> style;
+  CameraController *inputTarget = nullptr; // setInputTarget: the style feeds it instead
 
   // What applyToCamera() last put on the camera, and everything its clipping
   // range was derived from. update() re-applies only when one of them moved; see
@@ -779,7 +780,7 @@ void CameraController::attach(vtkRenderWindowInteractor *interactor) {
   if (!m_impl->camera && m_impl->renderer)
     m_impl->camera = m_impl->renderer->GetActiveCamera();
   m_impl->style = vtkSmartPointer<CvcCameraInteractorStyle>::New();
-  m_impl->style->setController(this);
+  m_impl->style->setController(m_impl->inputTarget ? m_impl->inputTarget : this);
   if (m_impl->renderer)
     m_impl->style->SetDefaultRenderer(m_impl->renderer);
   interactor->SetInteractorStyle(m_impl->style);
@@ -792,6 +793,24 @@ void CameraController::detach() {
   m_impl->style = nullptr;
   m_impl->interactor = nullptr;
 }
+
+void CameraController::setInputTarget(CameraController *target) {
+  if (target == this)
+    target = nullptr;
+  if (target == m_impl->inputTarget)
+    return;
+  // What the one handing over was doing ends with it: a drag, a turn, a pan, a held key.
+  CameraController &from = m_impl->inputTarget ? *m_impl->inputTarget : *this;
+  from.cancelPointer();
+  from.endSecondaryDrag();
+  from.endPan();
+  from.releaseHeldKeys();
+  m_impl->inputTarget = target;
+  if (m_impl->style)
+    m_impl->style->setController(target ? target : this);
+}
+
+CameraController *CameraController::inputTarget() const { return m_impl->inputTarget; }
 
 // ---- state seeding / sync ----
 void CameraController::seedState() {

@@ -8665,15 +8665,29 @@ root:
   EXPECT_EQ(m.wrapper.mount_scene->background, "") << "an entry's background is its state key's";
   EXPECT_NE(find(m.wrapper, Kind::Window, "Spinner"), nullptr);
 
-  // view: other than window warns (the main view is SH6's) and it shows in a window.
+  // view: main is kept for the Runtime, which puts the mount in the main view (ARIADNE_SHELL.md
+  // 4.4, SH6); any view but window and main warns, and it shows in a window.
   LoadResult v =
       fresh_load_file(write_temp_ari("sh3_view_main.ari", R"(meta: { min_libcvc: "0.0.0" }
 root:
   - load: sh3_scene_frag.ari
+    as: front
     view: main
+  - load: sh3_scene_frag.ari
+    as: side
+    view: sideways
 )"));
   ASSERT_TRUE(v.ok) << v.error;
-  EXPECT_TRUE(has_warning(v, "view: 'main'"));
+  EXPECT_FALSE(has_warning(v, "view: 'main'"));
+  EXPECT_TRUE(has_warning(v, "view: 'sideways' is window or main"));
+  const Widget *front = find_scope(v.root, "includes.front");
+  ASSERT_NE(front, nullptr);
+  ASSERT_NE(front->mount_scene, nullptr);
+  EXPECT_EQ(front->mount_scene->view, "main");
+  const Widget *side = find_scope(v.root, "includes.side");
+  ASSERT_NE(side, nullptr);
+  ASSERT_NE(side->mount_scene, nullptr);
+  EXPECT_EQ(side->mount_scene->view, "window");
 }
 
 // A mounts: entry's document nests at most kMaxNesting levels, counted as a document of its own's

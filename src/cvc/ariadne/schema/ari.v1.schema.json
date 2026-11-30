@@ -1804,8 +1804,8 @@
         },
         "background": {"$ref": "#/$defs/background"},
         "view": {
-          "enum": ["window"],
-          "description": "Where the module's scene is drawn: window, its scene window (docs/roadmap/ARIADNE_SHELL.md 4.4)."
+          "enum": ["window", "main"],
+          "description": "Where the module's scene is drawn: window, its scene window (the default), or main, the main view, as the document's front: application (docs/roadmap/ARIADNE_SHELL.md 4.4)."
         },
         "in_background": {
           "enum": ["run", "hold"],
