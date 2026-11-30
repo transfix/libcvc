@@ -1076,6 +1076,7 @@ value_t intrinsic_await(intrinsics_context *ctx, call_args args) {
   // suspend until the producer delivers, then resume with the resolved value threaded into the
   // enclosing expression.
   if (const std::optional<std::string> fchan = future_channel_of(args[0])) {
+    enforce_sandbox_channel(ctx, *fchan, /*resolved=*/true, "await");
     if (stepping && can_await(args.context())) {
       if (proc && !proc->inbox.empty()) {
         value_t msg = std::move(proc->inbox.front());
@@ -1126,6 +1127,7 @@ value_t intrinsic_await_all(intrinsics_context *ctx, call_args args) {
       const std::optional<std::string> chan = future_channel_of(f);
       if (!chan)
         continue;
+      enforce_sandbox_channel(ctx, *chan, /*resolved=*/true, "await-all");
       if (!parkable)
         throw dsl_error("RuntimeError", "await-all: can't wait for a channel future here");
       detail::await_request r{*chan, "await-all", nil_value(), /*retry=*/true, i};
@@ -1510,7 +1512,8 @@ std::string resolve_channel(intrinsics_context *ctx, const std::string &channel)
 // declared app-root-global (for a '/'-ref); or a channel granted via a planted transparent-link
 // (a §12 mount grant). Otherwise throw (the action lane catches it fail-safe and warns once). A
 // no-op unless enforce is set (warn/off leave it false — the load lint handled those at load).
-void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel) {
+void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel, const char *verb) {
+  enforce_sandbox_channel(ctx, channel, /*resolved=*/false, verb);
   if (!ctx || !ctx->channels || !ctx->channels->enforce)
     return;
   if (channel.find('#') != std::string::npos)
@@ -1540,8 +1543,8 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> arg
   expect_min(args, 2, "msg-send");
   require_root(ctx, "msg-send");
   auto &path = as_string(args[0], "msg-send");
-  enforce_channel_policy(ctx,
-                         path); // §12 runtime enforcement (strict policy → throw if undeclared)
+  // §12 runtime enforcement (strict policy → throw if undeclared)
+  enforce_channel_policy(ctx, path, "msg-send");
   auto &payload = as_string_or_bytes(args[1], "msg-send"); // text OR binary
   const bool binary = is_bytes_value(args[1]);
   std::string content_type = binary ? "application/octet-stream" : "text/plain";
@@ -1607,10 +1610,11 @@ value_t intrinsic_msg_recv(intrinsics_context *ctx, call_args args) {
   // raw string goes through §12 policy + chroot-scoping as before.
   std::string ch;
   if (const std::optional<std::string> fchan = future_channel_of(args[0])) {
+    enforce_sandbox_channel(ctx, *fchan, /*resolved=*/true, "msg-recv");
     ch = *fchan;
   } else {
     const std::string &raw = as_string(args[0], "msg-recv");
-    enforce_channel_policy(ctx, raw);
+    enforce_channel_policy(ctx, raw, "msg-recv");
     ch = resolve_channel(ctx, raw);
   }
 
@@ -1630,7 +1634,7 @@ value_t intrinsic_msg_pending(intrinsics_context *ctx, std::span<const value_t> 
   expect_exact(args, 1, "msg-pending");
   require_sched(ctx, "msg-pending");
   const std::string &raw = as_string(args[0], "msg-pending");
-  enforce_channel_policy(ctx, raw);                 // §12 runtime enforcement (strict → throw)
+  enforce_channel_policy(ctx, raw, "msg-pending");  // §12 runtime enforcement (strict → throw)
   const std::string ch = resolve_channel(ctx, raw); // §12 chroot-scoped scheduler key
   return value_t(static_cast<int64_t>(ctx->sched->pending_message_count(ch)));
 }
@@ -1875,6 +1879,33 @@ std::string resolve_channel_key(const std::string &root_path, const std::string 
   if (root_path.empty())
     return channel; // root scope: identity — backward-compatible with every raw-key msg-* caller
   return root_path + cvc::state::SEPARATOR + "channels" + cvc::state::SEPARATOR + channel;
+}
+
+void enforce_sandbox_channel(const intrinsics_context *ctx, const std::string &channel,
+                             bool resolved, const char *verb) {
+  if (!ctx || !ctx->channels || ctx->channels->sandbox.empty())
+    return;
+  const channel_policy &p = *ctx->channels;
+  const auto refuse = [&](const std::string &why) {
+    throw dsl_error("PermissionError", std::string(verb) + ": the channel '" + channel + "' " +
+                                           why + ", and a sandboxed document (" + p.sandbox +
+                                           ") reaches only its own (ARIADNE_SHELL.md 4.12)");
+  };
+  if (channel.find('#') != std::string::npos) {
+    if (!p.own_hash || !p.own_hash(channel))
+      refuse("is the runtime's or another program's");
+    return;
+  }
+  if (!resolved) {
+    if (!channel.empty() && channel.front() == '/')
+      refuse("is global to the app");
+    return; // private to its root (resolve_channel), or a link its document was granted
+  }
+  // A channel future's key, resolved already: under its own root.
+  const std::string &root = ctx->root_path;
+  if (root.empty() || channel.size() <= root.size() || channel.compare(0, root.size(), root) != 0 ||
+      channel[root.size()] != cvc::state::SEPARATOR[0])
+    refuse("is outside its scope");
 }
 
 value_t make_future(const std::string &channel) {

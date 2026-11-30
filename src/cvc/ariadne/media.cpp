@@ -11,6 +11,7 @@
 #include <cvc/ariadne/media.h>
 #include <cvc/ariadne/net_host.h>
 #include <cvc/ariadne/net_intrinsics.h>
+#include <cvc/ariadne/sandbox.h> // ARIADNE_SHELL.md 4.12 a sandboxed widget's pictures and video
 #include <cvc/ariadne/uri.h>
 #include <cvc/ariadne/uri_http_cache.h>
 #include <cvc/core/app.h>
@@ -290,8 +291,9 @@ static bool own_policy_allows(cvc::app &app, const NetAccess &access, const std:
   return access.policy->allows_url(uri, &why);
 }
 
-FetchResult fetch_bytes(cvc::app &app, const std::string &uri, const std::string &auth,
-                        const std::string &base, const std::string &scope) {
+namespace {
+FetchResult fetch_unchecked(cvc::app &app, const std::string &uri, const std::string &auth,
+                            const std::string &base, const std::string &scope) {
   FetchResult r;
   const std::string scheme = scheme_of(uri);
   try {
@@ -338,6 +340,53 @@ FetchResult fetch_bytes(cvc::app &app, const std::string &uri, const std::string
     r.error = "fetch failed";
   }
   return r;
+}
+
+// ARIADNE_SHELL.md 4.12 (SH12): a sandboxed widget's fetched bytes are a picture or a video the
+// sandbox shows (PNG, JPEG, MP4 by their signature), or nothing, before a decoder sees them.
+FetchResult checked_bytes(FetchResult r, const std::string &uri) {
+  if (r.ok)
+    if (std::string why = sandbox_media_bytes_refusal(r.bytes); !why.empty()) {
+      r.ok = false;
+      r.bytes.clear();
+      r.error = "'" + uri + "': " + why;
+    }
+  return r;
+}
+
+bool sandboxed_scope(cvc::app &app, const std::string &scope) {
+  return !scope.empty() && sandboxed_principal(scope_principal(app, scope).principal);
+}
+
+// The checks a sandboxed widget's fetch goes through (fetch_bytes, the cache's own fetches): false
+// when `scope` may fetch `uri`, `done` then wrapped to check the bytes; true when it may not,
+// `done` told why, which `notify` also posts to the feed (on the frame thread only).
+bool sandbox_refuses(cvc::app &app, const std::string &scope, const std::string &uri,
+                     const std::string &base, FetchDone &done, bool notify) {
+  if (!sandboxed_scope(app, scope))
+    return false;
+  if (std::string why = sandbox_media_refusal(app, scope, uri, base, notify); !why.empty()) {
+    FetchResult r;
+    r.error = std::move(why);
+    done(std::move(r));
+    return true;
+  }
+  done = [uri, inner = std::move(done)](FetchResult r) { inner(checked_bytes(std::move(r), uri)); };
+  return false;
+}
+} // namespace
+
+FetchResult fetch_bytes(cvc::app &app, const std::string &uri, const std::string &auth,
+                        const std::string &base, const std::string &scope) {
+  if (!sandboxed_scope(app, scope))
+    return fetch_unchecked(app, uri, auth, base, scope);
+  if (std::string why = sandbox_media_refusal(app, scope, uri, base, /*notify=*/false);
+      !why.empty()) {
+    FetchResult r;
+    r.error = std::move(why);
+    return r;
+  }
+  return checked_bytes(fetch_unchecked(app, uri, auth, base, scope), uri);
 }
 
 namespace {
@@ -570,6 +619,8 @@ struct ImageCache::Impl {
     std::shared_ptr<Shared> s = sh;
     const Limits lim = limits;
     FetchDone done = [s, b, v, lim](FetchResult fr) { decode_into(s, b, v, std::move(fr), lim); };
+    if (sandbox_refuses(app, v->req.scope, v->req.uri, base_dir, done, /*notify=*/true))
+      return;
     if (fetcher) {
       fetcher(v->req.uri, v->req.auth, std::move(done));
       return;
@@ -640,6 +691,8 @@ void ImageCache::set_fetcher(Fetcher f) { m_->fetcher = std::move(f); }
 
 void ImageCache::fetch(const std::string &uri, const std::string &auth, const std::string &scope,
                        FetchDone done) {
+  if (sandbox_refuses(m_->app, scope, uri, m_->base_dir, done, /*notify=*/true))
+    return;
   if (m_->fetcher) {
     m_->fetcher(uri, auth, std::move(done));
     return;
