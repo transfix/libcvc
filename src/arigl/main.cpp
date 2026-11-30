@@ -2753,9 +2753,13 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     // Controls... (the camera's keys and mouse) and the scene's display settings mean nothing to a
     // document with no scene (a feed, a form): they show only while the loaded one has a scene
     // (AriRuntime::load writes ariadne.scene), so they come and go with a gallery's documents.
-    // The cache is the app's, so its item is in every document's.
+    // In the Ariadne shell they also show while an application's scene has the focus, and act on
+    // it (ariadne.scene_focus, ARIADNE_SHELL.md 4.4). The cache is the app's, so its item is in
+    // every document's.
     const auto scene_only = [](ari::Widget w) {
-      w.visible_when = "(= (state-get \"ariadne.scene\") \"1\")";
+      w.visible_when = "(or (= (state-get \"ariadne.scene\") \"1\")"
+                       " (not (or (is-null (state-get \"ariadne.scene_focus\"))"
+                       " (= (state-get \"ariadne.scene_focus\") \"\"))))";
       return w;
     };
     std::vector<ari::Widget> settings = {scene_only(keys_menu_item()), clock_menu_item(),
@@ -2809,7 +2813,9 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       const gla::RealizedScene *realized = rt.realized();
       cvc::gl::StageLighting *rig =
           realized && !realized->rigs.empty() ? realized->rigs.front().get() : nullptr;
-      gla::register_scene_panels(rt.backend(), sg, rig);
+      // Settings' scene items act on the scene that has the focus: an Ariadne shell application's
+      // in the main view or in its scene window, else the document's (ARIADNE_SHELL.md 4.4).
+      gla::register_scene_panels(rt.backend(), sg, rig, [&rt] { return rt.focused_scene(); });
     };
     register_panels();
     // Between frames: load the document the Demos menu picked, in place of this one. A document

@@ -26,6 +26,10 @@ constexpr std::string_view kSafeVerbs[] = {
     // Its own applications (ARIADNE_SHELL.md 4.2): a mounted document's calls raise anyway.
     "app-close",
     "app-open",
+    // The main window (4.14): an application's request is answered by its request.main_view
+    // token and the document's override; app-view is the document's own and raises for a mount.
+    "app-request-view",
+    "app-view",
     // The network, which SH11 binds to the principal's own origin and the origins it was granted,
     // with its own credentials (net_host.h).
     "fetch",

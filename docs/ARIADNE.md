@@ -6634,8 +6634,9 @@ main_window:
   `gl.scene`, `video` a window that is not a terminal (`term`), `image` real pixels
   (`raster.bitmap`) or a colour terminal's half-blocks (`ui.color`), and `gradient` `ui.color`. A
   host without `ui.color` draws none of it. What is drawn is mirrored to `ariadne.main_window.shows`
-  (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block), so a settings
-  page can say when the host shows the colour in place of what was chosen.
+  (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block, and `front`
+  while an application's scene is in the main view, below), so a settings page can say when the
+  host shows the colour in place of what was chosen.
 - **Every other kind covers the main view.** The host stops drawing it, and its camera stops taking
   the pointer (`SceneAdapter::show_main_view`); the scene stays realized, its world runs on, and the
   other views of it still draw. The colour fills the window first, so it shows around a `contain`ed
@@ -6664,8 +6665,10 @@ main_window:
 
 **Taking the main window over.** `front: <key>` names the key that holds the application in the
 main view, by its id (a `mounts:` entry's `as`, a `load:`'s mount id). Writing it is how an
-application takes the main window over; drawing that application's scene there is the shell's
-next phase (SH6), and until then the main window keeps showing the default.
+application takes the main window over: the main view then draws that application's scene, in
+place of the document's and of the default main window (§6.8, *The main view*). Only an open
+application whose scene this host draws can be named: any other `front:` names is emptied at the
+next frame, with the reason posted, and the verbs below refuse it by name.
 
 - **`(app-request-view "main")`**, from an application's own programs, asks for it, and returns
   `granted`, `asked` or `refused`. It asks only if it holds `request.main_view` (its `requires:`
@@ -6935,8 +6938,9 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
 - **Its scene** is realized at its sub-prefix by a host with a scene (§5.18, *Scenes of mounted
   documents*) and shown in its scene window, a window the loader adds to the module's tree
   (`tree.ariadne_scene`, titled by its name), shown once the scene is realized
-  (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so; the main view is SH6's. A
-  host with no scene warns that it ignores it. A repeated `load:`'s scene is not drawn (each
+  (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so, the default; `view: main`
+  puts it in the document's main view once, as its front application (§6.8, *The main view*), and
+  then `<sub>.ariadne.scene` is `main`. A host with no scene warns that it ignores it. A repeated `load:`'s scene is not drawn (each
   instance would need a scene of its own), with a warning.
 - **Its world** steps on a world clock of its own, at its `clock: hz`, else at the rate of the
   clock above it (the document's). The clock is the app's, kept by the sub-prefix
@@ -7276,7 +7280,9 @@ grant tokens it holds) and `net_origins` (the origins it reaches beyond its prin
 last two comma-separated, and `source.*`: where a link's document came from (§9.4). `<id>` is a state key
 segment (`[A-Za-z0-9_]`, not starting with a digit). `background` is the slot's `in_background:`
 when the entry says neither run nor hold (that a value, or a key holding `hold` or a true value;
-else run). `view` is SH6's. `grants` and `argv` are each a value split at spaces (and, for
+else run). `view` (`window` or `main`) is where its scene is drawn: written, it moves it (*The
+main view*, below), and the Runtime writes it back as it moves. `grants` and `argv` are each a
+value split at spaces (and, for
 `grants`, commas) or a child per item (`argv.0`, `argv.1`, ...).
 
 - **Mounting.** When an entry with a `uri` appears, the Runtime asks its host's loader for the
@@ -7352,7 +7358,8 @@ else run). `view` is SH6's. `grants` and `argv` are each a value split at spaces
     changes. The document reads it at `ariadne.focus` (`includes.<id>`, "" for none);
   - the pointer over an application's window (`Backend::window_hovered`) goes to its
     `on_pointer:` when it holds `delegate.pointer`; a button's moves and release go where it went
-    down. Over the main view it goes to the front application's (SH6);
+    down. Over the main view it goes to the front application's (*The main view*, below), and a
+    press there that no window takes gives that application the focus;
   - without an `on_signal:` of the document's own, an interrupt (SIGINT, SIGQUIT) goes to the
     focused application, which takes it over (the host does not end), and a request to end
     (SIGTERM, SIGHUP, ...) to every application holding `delegate.signals` for it: their handlers
@@ -7380,6 +7387,36 @@ else run). `view` is SH6's. `grants` and `argv` are each a value split at spaces
 
 A mounted document's programs get a `PermissionError`: opening others needs a grant
 (`request.open`, SH14). A document with no slot gets a `RuntimeError`.
+
+**The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
+is drawn in its scene window, or in the main view as the document's front application: the one
+its top-level `front:` key names (§5.31, *Taking the main window over*). One application at a
+time; another put there sends the one before back to its window.
+
+- **What is drawn.** The scene's own renderer, the one its scene window draws into a texture,
+  draws into the window's frame instead, the whole window under every window, from the camera
+  its window showed (`<sub>.viewers.main.camera`), which the main view's pointer, wheel and keys
+  then steer. The document's own main view is not drawn under it (one scene, never two), the
+  default main window draws nothing (`ariadne.main_window.shows` is `front`), and its scene
+  window is hidden: its `<sub>.ariadne.scene` is `main` while it is in front, `1` in its window.
+  Moving it moves nothing else: its graph, world, clock and camera are the ones it had, and a
+  world held in the background runs while it is in front.
+- **Who moves it.** `(app-view AS "main"|"window")` (§5.31), the application's menu (*Show in the
+  main view*, *Show in a window*, offered while the document has a `front:` key and the
+  application's scene is drawn), a `load:`'s `view: main` (once, as it is first drawn) and an
+  entry's `view` (when written): the user's choices, which the `override` setting never sends
+  back. An application asks with `(app-request-view "main")` (§5.31). Escape held for a second
+  sends the front application back to its window, whatever anything binds.
+- **What can be in front.** Only an open application whose scene this host draws: on a host
+  without `gl.scene` (`ari` on FTXUI or tvision) none, so `app-view` throws naming `gl.scene`, a
+  request is refused, a `load:`'s `view: main` is warned about, and the main window keeps its
+  colour; an application without a scene is refused the same way, naming why. A `front:` written
+  to any other is emptied at the next frame, the reason posted.
+- **Focus.** A press on the main view that no window takes gives the keyboard focus to the front
+  application; `ariadne.scene_focus` names the scene a host's scene settings act on (arigl's
+  Settings: shadows, grid, axes, box): after a press on the main view the front application's
+  (`includes.<id>`; "" the document's own), and an application's whose window takes the focus
+  while its scene is drawn. Opening a menu moves neither.
 
 **Principals and budgets.** Every mount runs as a principal, from where its bytes came: `local`
 for a `cvc://` or `state://` document and for a local file that is the document's catalog's,
@@ -9476,7 +9513,8 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
 - **Host verbs and functions.** It keeps the DSL's own builtins and intrinsics and a short list of
   host verbs that reach nothing beyond it (`sandbox_safe_verbs()`: `has?`, `notify` and
   `notify-clear-all`, the `raster-*` verbs, the mount verbs, which refuse for a mounted document
-  anyway, and the network verbs above, bound to its own origin). Every other host verb or
+  anyway, `app-request-view`, which its `request.main_view` token and the document's override
+  answer (§5.31), and the network verbs above, bound to its own origin). Every other host verb or
   function raises a `PermissionError` naming it and the principal: `quit`, the `data-*` verbs,
   `file-pick`, `clipboard-set`, `open-url`, `http-upload`, `save-url`, the `oidc-*` and `e2ee-*`
   verbs, the feed's other verbs, anything a host or extension registered. `(has? NAME)` is false

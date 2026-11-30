@@ -17,6 +17,7 @@
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/grants.h>
 #include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/scene_adapter.h>
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
@@ -299,12 +300,26 @@ root:
     grants: [extend.tray, extend.menubar, extend.context_menu]
 )";
 
+// A host with gl.scene that realizes an application's scene and draws nothing: only an application
+// with a scene this host draws can be in front (ARIADNE_SHELL.md 4.4, SH6).
+struct DrawsScenes : SceneAdapter {
+  void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
+  bool realize_mount(const std::string &, const Scene &, const std::vector<Scene> &,
+                     const std::string &, std::vector<std::string> *) override {
+    return true;
+  }
+  bool show_front(const std::string &) override { return true; }
+  void sync_visibility(cvc::app &) override {}
+  void tick() override {}
+};
+
 struct Shell {
   fs::path dir;
   cvc::app app;
-  AppRuntime art{app, "ui.shell"};
+  AppRuntime art;
   ShellBackend be;
-  explicit Shell(const std::string &name, const char *shell = kShell) {
+  explicit Shell(const std::string &name, const char *shell = kShell, SceneAdapter *scene = nullptr)
+      : art(app, "ui.shell", scene) {
     dir = fs::temp_directory_path() / ("ariadne_contributes_" + name);
     fs::remove_all(dir);
     write_doc(dir, "lab.ari", kLab);
@@ -985,10 +1000,14 @@ root:
   - mounts: apps
     grants: [extend.tray, request.main_view]
 )";
-  Shell s("main_view", shell);
+  DrawsScenes scene; // SH6: only an application with a scene this host draws can be in front
+  Shell s("main_view", shell, &scene);
   write_doc(s.dir, "racer.ari", R"(meta: { name: Racer, min_libcvc: "0.0.0" }
 requires:
   - {name: request.main_view, optional: true}
+scene:
+  nodes:
+    - { node: car, source: { primitive: cube } }
 root:
   - text: racing
 )");

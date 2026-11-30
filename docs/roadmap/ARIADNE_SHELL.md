@@ -198,8 +198,8 @@ shell.apps.<as>.budget.*     its budget, when the user changed the default (4.11
   so a resident started before the first frame finds it). The shell (`components/shell.ari`)
   takes `--open` besides `--catalog`, to open entries at start; its Apps menu lists the catalog
   by title through a `menu_item:` label that is an expression. `background` is read since SH3
-  (4.4); `view` is not read yet (SH6); `grants` and `argv` are SH7's (4.5, 4.6, *As built in
-  SH7*).
+  (4.4), `view` since SH6 (4.4, *As built in SH6*); `grants` and `argv` are SH7's (4.5, 4.6,
+  *As built in SH7*).
 
 ### 4.3 Scenes of mounted documents
 
@@ -239,7 +239,7 @@ the §11 caveat.
   mounted document's viewports find their mount's scene, `scene: { mount: <as> }` the scene at
   `includes.<as>`, and the scene window's view is the scene's own viewport drawn into the
   window's texture (no mirror). Not built: a mounted scene's `world:` block (vehicles), its keys
-  (SH7), the main view (SH6), a repeated `load:`'s scene, and a world for a mounted scene on a
+  (SH7), the main view (SH6, 4.4), a repeated `load:`'s scene, and a world for a mounted scene on a
   host without a scene adapter (`ari`: a `mounts:` entry with a scene is refused there, naming
   `gl.scene`, and a `load:`'s is warned about).
 
@@ -298,6 +298,51 @@ nothing else: the SceneGraph, its world and its bodies stay as they are.
   at the front scene's camera keys. The other way is for the main viewport to mirror the front
   scene's anchor viewport (`ViewportManager::addMirrorViewport`), which would bring back the
   mirror limits below.
+- **As built in SH6** (ARIADNE.md §5.18, §6.8). The first way. The scene's own viewport
+  (`mount:<sub>`, which its scene window draws into a texture) draws into the window's frame
+  instead, the whole window, under every window (`SceneAdapter::show_front(id)`;
+  `SceneViews::set_front` places it each frame, with or without a widget walk, and counts its
+  scene as drawn, so a world held in the background runs while it is in front). The main view's
+  interactor hands its pointer, wheel and keys to that viewport's camera
+  (`CameraController::setInputTarget`), so the camera the main view steers is
+  `<sub>.viewers.main.camera`, the one its window shows, and a switch moves nothing else: the
+  same renderer, graph, world, clock and camera, never realized again. The document's own main
+  view stops drawing (4.14's `show_main_view(false)`: `main_window_shows_scene()` is false while
+  an application is in front), and the default main window draws nothing
+  (`ariadne.main_window.shows` is `front`). Picks over the main view (§5.30's right-click menu)
+  pick in the front scene, and every pick carries `app`, the application whose scene it is.
+  - **Where `front:` is settled.** Each frame, with the gate's refresh (4.14), the Runtime lists
+    what the main view can show: the open applications (the document's outermost mounts) whose
+    scene this host draws (`gl.scene`). `(app-view AS "main")` on any other throws, naming why
+    (it has no scene; the main view needs `gl.scene`); `(app-request-view "main")` is refused;
+    a `front:` a program writes anyway is emptied at the next frame and the reason posted.
+    `Runtime::front_scope()` is the front application's sub-prefix while it can be shown;
+    `AppRuntime` has the adapter draw it once realized and writes its `<sub>.ariadne.scene` as
+    `main` (`Runtime::front_scene()`), which hides its scene window and its Windows-menu item
+    (both test for `1`); the one there before goes back to `1`.
+  - **`view: main`.** On a `load:`, the Runtime puts it in front once, as it is first planned (a
+    hot reload leaves it where the user put it). A `mounts:` entry's `view` puts it there when the
+    key changes (as it opens, too), and the Runtime writes the key back as the application moves
+    (`main` while it is in front, `window` once it was), so a closed one reopened where it was
+    goes back there.
+  - **The user's choice.** The application menu offers *Show in the main view* or *Show in a
+    window* while the document has a `front:` key and the application's scene is drawn (before
+    *Permissions...* and Restart); Escape held for a second (`Runtime::post_input`, whoever takes
+    the key, the auto-repeat keeping one hold) sends the front application back. Both go through
+    the gate's `set_front` as the user's, which no `override` sends back.
+  - **Input and Settings.** A press on the main view that no window takes gives the keyboard
+    focus to the front application (`ariadne.focus`, 4.6), and the pointer over the main view
+    goes to its `on_pointer:` when it holds `delegate.pointer`. `ariadne.scene_focus` names the
+    scene arigl's Settings act on: the front application's (or the document's, none in front)
+    after a press on the main view, and an application's whose window takes the focus while its
+    scene is drawn; opening a menu moves neither. arigl's `scene_settings` (shadows, grid, axes,
+    box) draws for that scene (`AriRuntime::focused_scene`), and its Settings items show while
+    one has the focus.
+  - **Without GL.** On `ari` (FTXUI, tvision) nothing can be in front: an application with a
+    scene is refused at mount (4.2), `app-view` and a request name `gl.scene`, a `load:`'s
+    `view: main` is warned about, the menu offers no item, and the main window keeps its colour.
+  - Not built: the Controls window's camera section still edits the document's camera, not the
+    focused scene's; Fly's pointer capture (mouse look) on the front application's camera.
 
 **Either way:**
 
@@ -585,8 +630,8 @@ root:
   (`FtxuiBackend::set_window_focus`). `InputEvent::ui` marks what the host's UI took: arigl posts
   what ImGui wants, and `ari` what FTXUI or tvision used (`FtxuiBackend::post_taken`), marked, in
   place of dropping it, so a focused application's window gets its keys while the document's own
-  handlers still never see them. The pointer over the main view waits for SH6's front
-  application.
+  handlers still never see them. Over the main view, since SH6, the pointer goes to the front
+  application, and a press there gives it the focus (4.4, *As built in SH6*).
 - **Signals.** Without an `on_signal:` of the shell's own, `post_signal` passes an interrupt
   (SIGINT, SIGQUIT) to the focused application, which takes it over (it returns true, so the host
   does not end), and a request to end to every application holding `delegate.signals` for it,
@@ -1008,9 +1053,10 @@ mounts or loads in turn):
   intrinsics are bound again over any provider's, and every host verb or function not on
   `sandbox_safe_verbs()` and not granted is bound to one that raises a `PermissionError` naming it
   and the principal. The safe list: `has?`, `notify`, `notify-clear-all`, `raster-*`, the mount
-  verbs (which refuse for a mounted document), and the network verbs SH11 binds to its principal
-  (`http-get`, `http-request`, `fetch`, `ws-*`, `net-allowed?`, `net-auth-*`). `(has? NAME)` is
-  false for a denied one. **The list per principal** is `ScopePrincipal::host_verbs`, from the
+  verbs (which refuse for a mounted document; `app-request-view` is answered by its
+  `request.main_view` token and the override, 4.14), and the network verbs SH11 binds to its
+  principal (`http-get`, `http-request`, `fetch`, `ws-*`, `net-allowed?`, `net-auth-*`).
+  `(has? NAME)` is false for a denied one. **The list per principal** is `ScopePrincipal::host_verbs`, from the
   entry's `shell.apps.<as>.verbs`, which only the shell's document writes; a required `requires:`
   entry naming a denied verb refuses the mount, an optional one does not. A mount inside a
   sandboxed document gets no verb that document lacks (it writes its own `mounts:` entries). A
@@ -1445,17 +1491,15 @@ the main view*. It works inside the grants model, without widening it:
   change nothing until the next request.
 - **The mirror.** `ariadne.apps.<id>.front` and `ariadne.apps.<id>.main_view` (`asked`, `allowed`,
   `refused` or empty) let the Launcher and the Permissions window show it.
-- **How the work splits with SH6.** SH6 (4.4) is not started. SH18 builds the gate: `front:`,
-  `(app-request-view)`, `(app-view)`, the answer to each request and the mirror, which 4.4
-  designed and SH6 listed. SH6 keeps drawing the front application's scene in the main view, its
-  menu's *Show in the main view* and *Show in a window*, the scene window hidden while it is in
-  front, and Escape held. Whichever lands second wires the other's half: SH6 reads `front:` as
-  SH18 writes it.
+- **How the work splits with SH6.** SH18 builds the gate: `front:`, `(app-request-view)`,
+  `(app-view)`, the answer to each request and the mirror, which 4.4 designed and SH6 listed.
+  SH6 draws the front application's scene in the main view, its menu's *Show in the main view*
+  and *Show in a window*, the scene window hidden while it is in front, and Escape held, and
+  reads `front:` as SH18 writes it, adding to the gate what can be shown (4.4, *As built in
+  SH6*): only an application whose scene this host draws can be in front.
 - **What it overrides.** While an application is in front, the default main window is not drawn:
-  the main view draws the front application's scene (4.4, SH6). When `front:` is empty again, the
-  default comes back. SH18 builds the gate and `front:`; SH6 draws the front scene, with the
-  promotion, the demotion and Escape held. Until SH6 lands, a front application is recorded and
-  its main-window page shows (below), and the default main window stays drawn.
+  the main view draws the front application's scene (4.4, SH6), and `ariadne.main_window.shows`
+  is `front`. When `front:` is empty again, the default comes back.
 
 **Applications' own settings.** The entry point is 4.7's `contributes: settings:`, read with the
 document when it loads, under the token `extend.settings`, which every mount holds by default
