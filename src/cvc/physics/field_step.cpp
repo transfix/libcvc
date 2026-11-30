@@ -164,16 +164,22 @@ compiled_field compile(const field &f, const compiled_field *old = nullptr) {
 struct wake_view {
   const fluid_wake *wake = nullptr;
   int own = -1;
-  void sample(double x, double y, wake_sample &out) const { wake->sample(own, x, y, out); }
+  // Their height at (x, y), and their motion `depth` metres below the top there.
+  double height(double x, double y) const { return wake->height(own, x, y); }
+  void motion(double x, double y, double depth, wake_sample &out) const {
+    wake->motion(own, x, y, depth, out);
+  }
 };
 
 // What one cell reads of a field: whether any of it is in the stuff (immersed, the stuff's value
-// there > 0), and then the immersed part's centre, its share of the cell, the value and the
-// stuff's velocity there. A pure function of its arguments (a surface's reads are, and its memo
-// is the cell's own), so cells can be read in any order and on any thread.
+// there > 0), and then the immersed part's centre, its depth below the stuff's top, its share of
+// the cell, the value and the stuff's velocity there. A pure function of its arguments (a
+// surface's reads are, and its memo is the cell's own), so cells can be read in any order and on
+// any thread.
 struct cell_read {
   bool in = false;
   double p[3] = {0.0, 0.0, 0.0};
+  double depth = 0.0;
   double f = 0.0;
   double value = 0.0;
   vec3 w;
@@ -206,19 +212,18 @@ cell_read read_cell(const vec3 &local, const body_state &s, const mat3 &r, const
   // surface's height over the clipped centre (x and y come first), the others' waves on it with a
   // wake. The velocity below is read at that centre too, so the two reads share the cell's memo.
   surface_memo memo;
-  wake_sample ws;
-  double p[3], f = 1.0;
+  double p[3], f = 1.0, ztop = 0.0;
   bool in = true;
   for (int k = 0; k < 3 && in; ++k) {
     double top = cf.scalar.hi[k];
     if (k == 2 && surface) {
       double sh = surface->height_with(p[0], p[1], t, memo);
-      if (wake) {
-        wake->sample(p[0], p[1], ws);
-        sh += ws.h;
-      }
+      if (wake)
+        sh += wake->height(p[0], p[1]);
       top = std::min(top, sh);
     }
+    if (k == 2)
+      ztop = top;
     double bottom = cf.scalar.lo[k];
     if (k == 2 && wind) // the air starts at the wind's base
       bottom = std::max(bottom, wind->floor);
@@ -237,13 +242,17 @@ cell_read read_cell(const vec3 &local, const body_state &s, const mat3 &r, const
   out.p[0] = p[0];
   out.p[1] = p[1];
   out.p[2] = p[2];
+  out.depth = ztop - p[2];
   out.f = f;
   out.value = value;
   const vec3 at{p[0], p[1], p[2]};
   if (surface) {
     out.w = surface->velocity_with(at, t, memo);
-    if (wake) // the others' waves' surface velocity, at every depth (what it pushes floats)
+    if (wake) { // the others' waves' motion at the immersed part's depth below the top
+      wake_sample ws;
+      wake->motion(p[0], p[1], out.depth, ws);
       out.w = out.w + vec3{ws.u, ws.v, ws.w};
+    }
   } else if (wind) // the body's wind, times its profile at the cell's height
     out.w = wind->at(p[2]);
   else if (cf.moving)
@@ -356,6 +365,8 @@ void compile_hull(const hull_mesh &given, field_hull &out) {
   if (!std::isfinite(h.suction_coefficient) || !(h.suction_coefficient >= 0.0) ||
       !std::isfinite(h.slam_coefficient) || !(h.slam_coefficient >= 0.0))
     bad("suction_coefficient and slam_coefficient must be finite and >= 0");
+  if (!std::isfinite(h.lift_coefficient) || !(h.lift_coefficient >= 0.0))
+    bad("lift_coefficient must be finite and >= 0");
   double volume = 0.0;
   out.normal.clear();
   out.normal.reserve(h.triangles.size());
@@ -389,6 +400,10 @@ void compile_hull(const hull_mesh &given, field_hull &out) {
   const double knobs[4] = {h.length, h.kinematic_viscosity, h.suction_coefficient,
                            h.slam_coefficient};
   out.digest = fnv1a(knobs, sizeof(knobs), d);
+  // The lift only when it is on, so a hull without it keeps the digest (and a world the state
+  // hash) it had before the term.
+  if (h.lift_coefficient > 0.0)
+    out.digest = fnv1a(&h.lift_coefficient, sizeof(h.lift_coefficient), out.digest);
   out.wetted.assign(h.triangles.size(), 0.0);
   out.desc = std::move(desc);
 }
@@ -404,15 +419,16 @@ struct push_sums {
 };
 
 // A hull's push from one fluid field (hull.h): each triangle split at the waterline, its
-// submerged part's pressure at its centre of pressure, and its velocity terms. `world_v` and
-// `depth` are scratch, one per vertex; `wet` collects each triangle's submerged area.
+// submerged part's pressure at its centre of pressure, and its velocity terms. `surface` is the
+// field's surface as the step reads it (held at t, fluid_surface::at; null: the box's flat top).
+// `world_v` and `depth` are scratch, one per vertex; `wet` collects each triangle's submerged
+// area. It reads and writes nothing else, so the hulls' pushes run on the field workers.
 void push_hull(const field_body &fb, const body_state &s, const mat3 &r, const vec3 &com,
-               const compiled_field &cf, double gn, double dt, double t, std::vector<vec3> &world_v,
-               std::vector<double> &depth, std::vector<double> &wet, push_sums &sum,
-               const wake_view *wake) {
+               const compiled_field &cf, const fluid_surface *surface, double gn, double dt,
+               double t, std::vector<vec3> &world_v, std::vector<double> &depth,
+               std::vector<double> &wet, push_sums &sum, const wake_view *wake) {
   const hull_mesh &h = *fb.hull.desc;
   const field_grid &box = cf.scalar;
-  const fluid_surface *surface = cf.desc.surface.get();
   const std::size_t nv = h.vertices.size();
   world_v.resize(nv);
   depth.resize(nv);
@@ -425,11 +441,10 @@ void push_hull(const field_body &fb, const body_state &s, const mat3 &r, const v
     if (p.x >= box.lo[0] && p.x <= box.hi[0] && p.y >= box.lo[1] && p.y <= box.hi[1]) {
       double top = box.hi[2];
       if (surface) {
-        double sh = surface->height(p.x, p.y, t);
-        if (wake) {
-          wake->sample(p.x, p.y, ws);
-          sh += ws.h;
-        }
+        surface_memo memo;
+        double sh = surface->height_with(p.x, p.y, t, memo);
+        if (wake)
+          sh += wake->height(p.x, p.y);
         top = std::min(top, sh);
       }
       depth[i] = top - p.z;
@@ -508,12 +523,14 @@ void push_hull(const field_body &fb, const body_state &s, const mat3 &r, const v
     sum.push_t = sum.push_t + cross(moment, n) * (-pg);
     volume -= press * n.z; // the divergence theorem: V = -int depth n_z dA
 
-    // The velocity terms, against the water's velocity at the submerged part's centroid.
+    // The velocity terms, against the water's velocity at the submerged part's centroid (the
+    // others' waves' at its depth, the mean of the depths over the part: press / area).
     vec3 w;
     if (surface) {
-      w = surface->velocity(at, t);
+      surface_memo memo;
+      w = surface->velocity_with(at, t, memo);
       if (wake) {
-        wake->sample(at.x, at.y, ws);
+        wake->motion(at.x, at.y, press / area, ws);
         w = w + vec3{ws.u, ws.v, ws.w};
       }
     } else if (cf.moving)
@@ -538,6 +555,13 @@ void push_hull(const field_body &fb, const body_state &s, const mat3 &r, const v
     const double cp = un < 0.0 ? cf.desc.drag_coefficient : h.suction_coefficient;
     if (cp > 0.0 && un != 0.0) {
       const double c = 0.5 * rho * cp * area * std::fabs(un);
+      f = f + n * (un * c);
+      c_sum += c;
+    }
+    // Lift on a face the water meets: a lifting plate's potential normal force, 1/2 rho K |u|^2
+    // sin a cos a, as Polhamus's suction analogy gives it (hull.h).
+    if (h.lift_coefficient > 0.0 && un < 0.0) {
+      const double c = 0.5 * rho * h.lift_coefficient * area * norm(ut);
       f = f + n * (un * c);
       c_sum += c;
     }
@@ -639,6 +663,7 @@ void field_set::set(world_backend &be, field_id id, const field &f) {
   wake_in(be, it->second.scalar);
   wake_in(be, c.scalar);
   it->second = std::move(c);
+  _held.clear(); // what it held may be the old surface's (held_at)
 }
 
 field field_set::get(field_id id) const {
@@ -664,6 +689,7 @@ void field_set::snapshot(std::vector<field_snapshot> &out) const {
 
 void field_set::remove(field_id id) {
   need(_fields.erase(id.value) == 1, "unknown or removed field id " + std::to_string(id.value));
+  _held.clear(); // held_at keys on the field's address, which a later add may reuse
 }
 
 void field_set::body_added(const world_backend &be, body_id id, const body_desc &d) {
@@ -711,6 +737,7 @@ void field_set::body_added(const world_backend &be, body_id id, const body_desc 
     fb.cut_shape = std::make_shared<const physics::shape>(d.shape);
   fb.cell_volume = fb.volume / static_cast<double>(fb.cells.size());
   fb.mass = d.mass > 0.0 ? d.mass : d.density * fb.volume;
+  fb.buoyancy = fb.water_share = d.displacement;
   bounds_of(fb);
   if (d.hull) {
     compile_hull(*d.hull, fb.hull);
@@ -789,7 +816,31 @@ bool field_set::air_at(const vec3 &p, double t, double &rho, vec3 &wind) const {
   return false;
 }
 
-bool field_set::water_at(const vec3 &p, double t, water_sample &out) const {
+const fluid_surface *field_set::held_at(const compiled_field &cf, double t) const {
+  const fluid_surface *own = cf.desc.surface.get();
+  held_surface *slot = nullptr;
+  for (held_surface &h : _held)
+    if (h.field == &cf) {
+      // The time to the bit, as the sea's cache keys it, and the surface it was held from.
+      if (h.own == own && std::memcmp(&h.t, &t, sizeof t) == 0)
+        return h.at ? h.at.get() : own;
+      slot = &h;
+      break;
+    }
+  fluid_surface::parallel_run par; // the workers, once apply has made them; else this thread
+  if (field_workers *fw = _workers.get())
+    par = [fw](std::size_t n, const std::function<void(std::size_t)> &fn) { fw->run(n, fn); };
+  held_surface h{&cf, own, t, own->at(t, par)};
+  if (slot)
+    *slot = std::move(h); // the old time's let go
+  else {
+    _held.push_back(std::move(h));
+    slot = &_held.back();
+  }
+  return slot->at ? slot->at.get() : own;
+}
+
+bool field_set::water_at(const vec3 &p, double t, water_sample &out, const wake_read &wake) const {
   out = water_sample{};
   for (const auto &fe : _fields) {
     const compiled_field &cf = fe.second;
@@ -797,17 +848,34 @@ bool field_set::water_at(const vec3 &p, double t, water_sample &out) const {
     if (cf.desc.kind != field_kind::fluid || !(p.x >= g.lo[0] && p.x <= g.hi[0]) ||
         !(p.y >= g.lo[1] && p.y <= g.hi[1]) || !(p.z >= g.lo[2]))
       continue;
-    const fluid_surface *surface = cf.desc.surface.get();
+    // The surface held at t, as the step reads it: the first read at a new time (often a boat
+    // plant's, before the step) holds it, its per-time work on the field workers.
+    const fluid_surface *surface = cf.desc.surface ? held_at(cf, t) : nullptr;
+    // With a wake, as a body reads it in the step: the others' waves on the surface (all of them
+    // for no body), their motion at the point's depth below that.
+    const fluid_wake *fw = wake.on && surface ? cf.wake.get() : nullptr;
+    const int own = fw && wake.body.valid() ? fw->own(wake.body.value) : -1;
     double top = g.hi[2];
-    if (surface)
-      top = std::min(top, surface->height(p.x, p.y, t));
+    surface_memo memo; // the height and the velocity at p share the surface's work (its source)
+    if (surface) {
+      double sh = surface->height_with(p.x, p.y, t, memo);
+      if (fw)
+        sh += fw->height(own, p.x, p.y);
+      top = std::min(top, sh);
+    }
     out.depth = top - p.z;
     const double q[3] = {p.x, p.y, std::min(p.z, g.hi[2])};
     out.density = g.at(q);
     out.wet = out.depth > 0.0 && out.density > 0.0;
-    if (surface)
-      out.velocity = surface->velocity(p, t);
-    else if (cf.moving)
+    if (surface) {
+      out.velocity = surface->velocity_with(p, t, memo);
+      if (fw) {
+        wake_sample ws;
+        fw->ready_depths(); // its callers read one at a time (a boat's pre-step, the world's lock)
+        fw->motion(own, p.x, p.y, out.depth, ws);
+        out.velocity = out.velocity + vec3{ws.u, ws.v, ws.w};
+      }
+    } else if (cf.moving)
       out.velocity = {cf.velocity[0].contains(q) ? cf.velocity[0].at(q) : 0.0,
                       cf.velocity[1].contains(q) ? cf.velocity[1].at(q) : 0.0,
                       cf.velocity[2].contains(q) ? cf.velocity[2].at(q) : 0.0};
@@ -1012,11 +1080,16 @@ void field_set::save_wakes(std::string &out) const {
     const std::uint32_t id = fe.first;
     out.append(reinterpret_cast<const char *>(&id), sizeof(id));
     put_wake_params(out, fe.second.desc.wake);
+    // Version 2: its shore, flagged and named by its digest.
+    const std::uint8_t shore = fe.second.desc.wake.shore ? 1 : 0;
+    const std::uint64_t digest = fe.second.desc.wake.shore_digest();
+    out.append(reinterpret_cast<const char *>(&shore), sizeof(shore));
+    out.append(reinterpret_cast<const char *>(&digest), sizeof(digest));
     fe.second.wake->save(out);
   }
 }
 
-void field_set::restore_wakes(const std::string &in, std::size_t &pos) {
+void field_set::restore_wakes(const std::string &in, std::size_t &pos, int version) {
   // Every wake read whole first, then all taken: a state that fails part-way changes no wake.
   std::vector<std::pair<fluid_wake *, std::shared_ptr<fluid_wake::saved>>> read;
   for (const auto &fe : _fields) {
@@ -1030,9 +1103,22 @@ void field_set::restore_wakes(const std::string &in, std::size_t &pos) {
     pos += sizeof(id);
     if (!get_wake_params(in, pos, p))
       throw cvc::physics_error("restore: the wakes' state is truncated");
-    if (id != fe.first || p != fe.second.desc.wake)
+    // A version 1 state is from before shores: a wake without one.
+    std::uint8_t shore = 0;
+    std::uint64_t digest = 0;
+    if (version >= 2) {
+      if (pos > in.size() || sizeof(shore) + sizeof(digest) > in.size() - pos)
+        throw cvc::physics_error("restore: the wakes' state is truncated");
+      std::memcpy(&shore, in.data() + pos, sizeof(shore));
+      std::memcpy(&digest, in.data() + pos + sizeof(shore), sizeof(digest));
+      pos += sizeof(shore) + sizeof(digest);
+    }
+    const field_wake &mine = fe.second.desc.wake;
+    p.shore = mine.shore; // compared by its flag and digest below
+    if (id != fe.first || p != mine || shore != (mine.shore ? 1 : 0) ||
+        digest != mine.shore_digest())
       throw cvc::physics_error("restore: this world's wakes differ from the state's");
-    read.emplace_back(fe.second.wake.get(), fe.second.wake->parse(in, pos));
+    read.emplace_back(fe.second.wake.get(), fe.second.wake->parse(in, pos, version));
   }
   for (auto &r : read)
     r.first->commit(*r.second);
@@ -1312,9 +1398,6 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
   const vec3 g = cfg.gravity;
   const double gn = norm(g);
   const vec3 up = gn > 0.0 ? g * (-1.0 / gn) : vec3{0.0, 0.0, 1.0};
-  std::vector<vec3> world_v; // a hull's scratch: its vertices in the world, their depths, and
-  std::vector<double> depth; // its triangles' submerged areas this step
-  std::vector<double> wet;
 
   // The awake bodies and where they are now, read once, in id order.
   struct placed {
@@ -1343,24 +1426,22 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
     awake.push_back(pb);
   }
 
-  // Each field's surface held at t (fluid_surface::at: its per-time work done as tasks of the field
-  // workers), made once a step as first needed, by a wake or by the cells' reads below.
-  std::vector<std::pair<const compiled_field *, std::shared_ptr<const fluid_surface>>> held;
-  fluid_surface::parallel_run par; // the workers, once some read needs a surface
+  // Each field's surface held at t (held_at: fluid_surface::at, its per-time work done as tasks of
+  // the field workers), as first needed by a wake or by the reads below; made by this step's first
+  // read at t, or by a read before the step at the same time (water_at: a boat plant's).
+  std::vector<std::pair<const compiled_field *, const fluid_surface *>> held;
+  const auto workers = [&]() -> field_workers & {
+    if (!_workers || _workers->threads() != cfg.field_threads)
+      _workers = std::make_unique<field_workers>(cfg.field_threads);
+    return *_workers;
+  };
   const auto held_of = [&](const compiled_field &cf) -> const fluid_surface * {
-    const fluid_surface *own = cf.desc.surface.get();
     for (const auto &h : held)
       if (h.first == &cf)
-        return h.second ? h.second.get() : own;
-    if (!par) {
-      if (!_workers || _workers->threads() != cfg.field_threads)
-        _workers = std::make_unique<field_workers>(cfg.field_threads);
-      par = [this](std::size_t n, const std::function<void(std::size_t)> &fn) {
-        _workers->run(n, fn);
-      };
-    }
-    held.emplace_back(&cf, own->at(t, par)); // its per-time work, as tasks for the workers
-    return held.back().second ? held.back().second.get() : own;
+        return h.second;
+    workers(); // made, so a surface not yet held at t does its per-time work on them
+    held.emplace_back(&cf, held_at(cf, t));
+    return held.back().second;
   };
 
   // The wakes (field::wake): their waves move on and the bodies' sources go in, before the reads.
@@ -1369,6 +1450,16 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
       advance_wakes(be, cfg, t, gn, held_of);
       break;
     }
+  // And their motion below the top, for the reads below (made here, before the field workers
+  // read it): only for a wake an awake body is in, so the waves' steps while every body sleeps
+  // make none.
+  for (const auto &fe : _fields)
+    if (fe.second.wake)
+      for (const placed &pb : awake)
+        if (overlaps(pb.blo, pb.bhi, fe.second.scalar)) {
+          fe.second.wake->ready_depths();
+          break;
+        }
   // What body `id` reads of field `cf`'s wake: the others' waves (none without a wake).
   const auto view_of = [](const compiled_field &cf, body_id id) {
     wake_view v;
@@ -1424,7 +1515,60 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
     });
   }
 
-  std::size_t run_at = 0;
+  // The hulls' pushes (push_hull), next: each hull body's from the fluids that reach it, in id
+  // order, into a slot of its own, a body a task of the field workers. A body's sums add up in the
+  // order they always did, whichever thread runs it, so the step is the same with or without
+  // workers; the sums below take the slots in the bodies' order.
+  struct hull_push {
+    std::size_t body; // in awake
+    std::vector<vec3> world_v;
+    std::vector<double> depth, wet; // its vertices' depths; its triangles' submerged areas
+    push_sums sums;
+  };
+  std::vector<hull_push> hulls;
+  for (std::size_t bi = 0; bi < awake.size(); ++bi) {
+    const placed &pb = awake[bi];
+    if (pb.fb->hull.desc == nullptr)
+      continue;
+    bool reached = false;
+    for (const auto &fe : _fields) {
+      const compiled_field &cf = fe.second;
+      if (cf.desc.kind != field_kind::fluid || !overlaps(pb.blo, pb.bhi, cf.scalar))
+        continue;
+      reached = true;
+      if (cf.desc.surface)
+        held_of(cf); // held here, before the workers read it
+    }
+    if (reached)
+      hulls.push_back({bi, {}, {}, {}, {}});
+  }
+  if (!hulls.empty()) {
+    const auto surface_of = [&](const compiled_field &cf) -> const fluid_surface * {
+      if (!cf.desc.surface)
+        return nullptr;
+      for (const auto &h : held) // read only: every one was held above
+        if (h.first == &cf)
+          return h.second;
+      return cf.desc.surface.get();
+    };
+    workers().run(hulls.size(), [&](std::size_t k) {
+      hull_push &hp = hulls[k];
+      const placed &pb = awake[hp.body];
+      const field_body &fb = *pb.fb;
+      const vec3 com = pb.s.position + pb.r * fb.center_of_mass;
+      hp.wet.assign(fb.hull.wetted.size(), 0.0);
+      for (const auto &fe : _fields) {
+        const compiled_field &cf = fe.second;
+        if (cf.desc.kind != field_kind::fluid || !overlaps(pb.blo, pb.bhi, cf.scalar))
+          continue;
+        const wake_view view = view_of(cf, pb.id);
+        push_hull(fb, pb.s, pb.r, com, cf, surface_of(cf), gn, cfg.fixed_dt, t, hp.world_v,
+                  hp.depth, hp.wet, hp.sums, view.wake ? &view : nullptr);
+      }
+    });
+  }
+
+  std::size_t run_at = 0, hull_at = 0;
   for (std::size_t bi = 0; bi < awake.size(); ++bi) {
     const placed &pb = awake[bi];
     const body_id id = pb.id;
@@ -1440,23 +1584,24 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
     double rate = 0.0, immersed = 0.0;
     double rate_heave = 0.0; // the part of rate an inertial fluid's damping gives the vertical
     bool felt = false;       // a field pushed on one of its cells
-    // A hull's triangles take the fluids' push in place of the cells (hull.h).
+    // A hull's triangles take the fluids' push in place of the cells (hull.h): its slot's, above.
     const bool hull = fb.hull.desc != nullptr;
+    hull_push *hp = nullptr;
+    if (hull && hull_at < hulls.size() && hulls[hull_at].body == bi)
+      hp = &hulls[hull_at++];
     push_sums hs;
-    if (hull)
-      wet.assign(fb.hull.wetted.size(), 0.0);
+    if (hp)
+      hs = hp->sums;
     for (const auto &fe : _fields) {
       const compiled_field &cf = fe.second;
       if (fb.vehicle && cf.desc.kind == field_kind::flow)
         continue; // a vehicle's aero is its drag (vehicle.h)
       if (!overlaps(pb.blo, pb.bhi, cf.scalar))
         continue;
+      if (hull && cf.desc.kind == field_kind::fluid)
+        continue; // pushed on its triangles (its slot's sums)
       const wake_view view = view_of(cf, id);
       const wake_view *wv = view.wake ? &view : nullptr;
-      if (hull && cf.desc.kind == field_kind::fluid) {
-        push_hull(fb, s, r, com, cf, gn, cfg.fixed_dt, t, world_v, depth, wet, hs, wv);
-        continue;
-      }
       // A flow's wind, once per body (body_wind, flow_velocity.h).
       const flow_velocity *wind = cf.desc.wind.get();
       body_wind bw;
@@ -1478,8 +1623,9 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
       // An inertial fluid (field.h): its damping on the vertical only, and the water's
       // acceleration over the immersed part, from its displaced mass and centroid.
       const bool inertial = cf.desc.inertial && cf.desc.kind == field_kind::fluid;
-      double displaced = 0.0; // kg of water the body displaces in this field
-      vec3 displaced_at;      // their moment, kg m
+      double displaced = 0.0;       // kg of water the body displaces in this field
+      vec3 displaced_at;            // their moment, kg m
+      double displaced_depth = 0.0; // and of their depths below the top, kg m
       // The cells' reads: done above for a free surface (a fluid's, never a wind's), else here.
       const cell_read *pre = nullptr;
       if (run_at < runs.size() && runs[run_at].body == bi && runs[run_at].cf == &cf)
@@ -1498,13 +1644,15 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
           immersed += fv;
 
         if (cf.desc.kind == field_kind::fluid) {
-          // A flooded chassis displaces only its share (vehicle.h's wading; 1 otherwise).
+          // A body displaces only its share (body_desc::displacement; a flooded chassis,
+          // vehicle.h's wading).
           const vec3 b = g * (-cr.value * fv * fb.buoyancy);
           push_f = push_f + b;
           push_t = push_t + cross(arm, b);
           if (inertial) {
             displaced += cr.value * fv * fb.buoyancy;
             displaced_at = displaced_at + at * (cr.value * fv * fb.buoyancy);
+            displaced_depth += cr.depth * (cr.value * fv * fb.buoyancy);
           }
         } else if (cf.desc.kind == field_kind::medium) {
           const vec3 b = up * (cr.value * fv);
@@ -1513,7 +1661,7 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
         }
 
         const vec3 u = cr.w - (s.linear_velocity + cross(s.angular_velocity, arm));
-        double c_i = cf.desc.damping * fv; // kg/s: the force is c_i u
+        double c_i = cf.desc.damping * fv * fb.water_share; // kg/s: the force is c_i u
         if (inertial) {                    // the damping on the vertical only
           if (c_i > 0.0) {
             const vec3 d{0.0, 0.0, u.z * c_i};
@@ -1526,9 +1674,11 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
         }
         if (cf.desc.kind != field_kind::medium) {
           const double speed = norm(u);
+          // A fluid's drag on the body's share of its cells (field_body::water_share).
+          const double share = cf.desc.kind == field_kind::fluid ? fb.water_share : 1.0;
           if (speed > 0.0)
             c_i += 0.5 * cr.value * cf.desc.drag_coefficient *
-                   area_across(fb, r.inverse(u * (1.0 / speed))) * (fv / fb.volume) * speed;
+                   area_across(fb, r.inverse(u * (1.0 / speed))) * (fv / fb.volume) * speed * share;
         }
         if (c_i > 0.0) {
           const vec3 d = u * c_i;
@@ -1545,9 +1695,10 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
         const vec3 dudt =
             (surface->velocity(at, t + h) - surface->velocity(at, t - h)) * (1.0 / (2.0 * h));
         vec3 fk{displaced * dudt.x, displaced * dudt.y, 0.0};
-        if (wv) { // and the others' waves': du/dt = grad(dphi/dt) = -g grad h at the surface
+        if (wv) { // and the others' waves': du/dt = grad(dphi/dt) = -g grad h, at the displaced
+                  // water's centroid and mean depth (as the surface's is read at its centroid)
           wake_sample ws;
-          wv->sample(at.x, at.y, ws);
+          wv->motion(at.x, at.y, displaced_depth / displaced, ws);
           fk.x += displaced * (-gn * ws.gx);
           fk.y += displaced * (-gn * ws.gy);
         }
@@ -1556,7 +1707,10 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
       }
     }
     if (hull) {
-      fb.hull.wetted.swap(wet);
+      if (hp)
+        fb.hull.wetted.swap(hp->wet);
+      else // no fluid reaches it: nothing is wet
+        std::fill(fb.hull.wetted.begin(), fb.hull.wetted.end(), 0.0);
       if (!hs.wet && !felt)
         continue;
       push_f = push_f + hs.push_f;

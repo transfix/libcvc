@@ -23,6 +23,11 @@
 //     accessory from the relay's catalog, resolved the same way on every client), the local
 //     avatar included: you see yourself as everyone else sees you. A changed choice or catalog
 //     rebuilds the marker.
+//   * A swimmer (walker@2, ARIADNE_WORLDS.md section 18.10.3, OW9d) is drawn lying forward along
+//     its facing while it swims across, upright while it wades or treads water: swim_pitch eases
+//     the marker between the two, and avatar_marker_matrix lays it with its top where the floating
+//     box's top is, a head just out. The local avatar's motion is its prediction's
+//     (holon::motion), a peer's what the relay publishes (room_avatar.h: read_avatar_motion).
 //   * Third-person controls: intent_from_keys turns held WASD / arrow keys into forward / back /
 //     strafe relative to the avatar's FACING; the host turns the avatar by a click on the scene
 //     (pick_ground -> face that point). self_position is where the host keeps the orbit centre.
@@ -33,6 +38,18 @@
 //     re-realize on a revision change attaches them again without rebuilding, and one asset shown
 //     by many objects is built once. The default room's plane and box are a handful of triangles:
 //     there, LOD does nothing.
+//   * The relay's world (ARIADNE_WORLDS.md section 18.10, OW9e): given the client's world_replica
+//     (holon_sync.h), the generated worlds and the sea the relay's document runs are drawn too, not
+//     only simulated. A generated_world node of the world on is a `source: { data }` node on the
+//     replica's own dataset of it (world_replica::dataset_path: the world its physics stands on,
+//     drawn with the generated world's renderer, world_nodes.h, with no second copy) carrying the
+//     node's look, water and underside; a water node is the document's, without its body (the
+//     replica's physics has the sea), over the terrain the replica's physics has. Their ids are
+//     prefixed "room_world_". The water keeps the relay's sea and time once the host shows them
+//     (show_relay_seas, under the same bind prefix), so the waves drawn are the waves the holon
+//     floats on. A node the hosting document draws itself (its own node of the same id: a client
+//     of terrain_lab running terrain_lab) is left to it. Drawn again when the replica builds
+//     another document, switches world, or its ground changes (a Regenerate).
 //
 // Owner/render thread, like the SceneGraph it draws into.
 
@@ -42,6 +59,7 @@
 #include <cvc/ariadne/avatar_sim.h>             // avatar_intent
 #include <cvc/ariadne/conference/room_avatar.h> // avatar_catalog, avatar_look
 #include <cvc/ariadne/section.h>                // section_stamp
+#include <cvc/gl/ariadne/entity_view.h>         // the entities at scale
 #include <cvc/lod/select.h>                     // quality_preset
 #include <cvc/physics/types.h>      // vec3
 #include <map>
@@ -55,6 +73,7 @@ class app;
 namespace ariadne {
 class entity_playout;
 class holon;
+class world_replica;
 } // namespace ariadne
 namespace gl {
 class SceneRenderer;
@@ -74,6 +93,17 @@ cvc::ariadne::avatar_intent intent_from_keys(bool forward, bool back, bool left,
 // walk as fast as the stick is pushed (a full push, or a key, at `speed`; never faster).
 cvc::ariadne::avatar_intent intent_from_axes(double forward, double right, double yaw,
                                              double speed);
+
+// A swimmer's pitch (radians: 0 upright, pi/2 lying forward), eased toward lying while MOTION is
+// swimming at SPEED over 0.4 m/s across, toward upright otherwise, by 1 - e^(-DT/0.25 s) of the way
+// each call. SPEED is what it asks for (our own avatar's intent) or, for a peer, how fast its shown
+// pose moves: over what a floating body drifts with the waves, well under a swimmer's 1 m/s.
+double swim_pitch(double pitch, cvc::ariadne::avatar_motion motion, double speed, double dt);
+// The row-major pose matrix of an avatar's marker (the box, centred on its origin) whose feet are
+// at FEET, of BODY, pitched forward about its right by PITCH: upright, its centre half its height
+// up; lying, its top where an upright floating box's top is (its centre half its width under it).
+void avatar_marker_matrix(const cvc::physics::pose &feet, const cvc::ariadne::avatar_body &body,
+                          double pitch, double m[16]);
 
 // The camera's heading on a Z-up ground as a yaw (radians about +Z from +X): the view direction
 // (eye -> focal) flattened onto the ground. A camera looking straight down has none: +Y (pi/2).
@@ -97,8 +127,19 @@ public:
   // revision changed, hand finished LOD builds to the objects waiting for them, add/remove avatar
   // markers to match the holon's participants and pose them, then choose each LOD object's rung
   // from the camera as it stands now (so call it before rendering the frame). wall_dt (seconds)
-  // paces the correction easing.
-  void update(cvc::ariadne::holon &h, double wall_dt);
+  // paces the correction easing. With WORLD (the replica client_pump pumped this frame), the
+  // relay's generated worlds and sea are drawn as well, and ticked (see the header); without it,
+  // or until it is ready, none are.
+  void update(cvc::ariadne::holon &h, double wall_dt,
+              const cvc::ariadne::world_replica *world = nullptr);
+  // The relay's world as drawn: the "room_world_" node ids it realized (none without a ready
+  // replica), and whether its generated worlds are still going in (their dataset's job, a piece at
+  // a time).
+  const std::vector<std::string> &world_ids() const { return _world_ids; }
+  bool world_busy() const;
+  // Run its generated worlds' drawing to its end now (tests, a snapshot that waits for a settled
+  // frame). Returns how many show a world.
+  int finish_world();
 
   // Per-frame LOD for the room's mesh objects. ENABLED is the view SceneGraph's own switch
   // (SceneGraph::setLODEnabled), so it covers every LOD node of that scene: off pins each one to
@@ -164,10 +205,15 @@ public:
   // look of vehicle_view: chassis, cabin and four wheels, sized from its identity, in its two
   // colours), built again when its identity changes, posed where the playout shows it (the
   // chassis's centre, its heading), with its name among draw_labels'. An entity with no identity
-  // yet is drawn with the defaults until its identity replicates.
+  // yet is drawn with the defaults until its identity replicates. Past 32 of them they are drawn
+  // at scale, as a scene draws its own world's (entity_view.h, the implicit layer under
+  // `room_entities`): one mesh per archetype, the nearest 8 and the one this client drives (or a
+  // camera follows) promoted to nodes of their own.
   void update_entities(const cvc::ariadne::entity_playout &entities);
-  // The entities drawn right now, by id.
+  // The entities drawn as nodes of their own right now, by id.
   std::vector<std::uint64_t> entity_ids() const;
+  // What the entity view drew in the last update_entities.
+  entity_view_stats entity_stats() const;
   static std::string entity_node_id(std::uint64_t id) { return "entity_" + std::to_string(id); }
 
   // The look PID's marker was last built with (its body colour, its accessory's parts); false if
@@ -176,6 +222,7 @@ public:
 
   // The SceneGraph node ids room_view uses, for hosts and tests.
   static std::string object_node_id(const std::string &id) { return "room_" + id; }
+  static std::string world_node_id(const std::string &id) { return "room_world_" + id; }
   static std::string avatar_node_id(const std::string &pid) { return "avatar_" + pid; }
 
   // Seconds over which a local reconcile correction is eased out (1/e).
@@ -184,6 +231,8 @@ public:
 private:
   void sync_scene();
   void clear_scene();
+  void sync_world(const cvc::ariadne::world_replica *world, double wall_dt);
+  void clear_world();
   void sync_avatars(cvc::ariadne::holon &h, double wall_dt);
   void sync_looks(const std::vector<std::string> &pids);
   void build_marker(const std::string &pid, const cvc::ariadne::conference::avatar_look &look);
@@ -197,6 +246,11 @@ private:
   cvc::ariadne::section_stamp _realized_stamp;
   std::unique_ptr<RealizedScene> _realized; // owns the scene's light rigs while shown
   std::vector<std::string> _scene_ids;      // the realized room nodes + lights, to remove
+  // The relay's world as drawn (sync_world): its realized nodes, their ids and what they were
+  // realized from (the replica's document, world on, nodes and grounds' revisions).
+  std::unique_ptr<RealizedScene> _world_realized;
+  std::vector<std::string> _world_ids;
+  std::string _world_key;
   // The mesh objects' pyramids, across re-realizes. It holds the nodes weakly and starts its build
   // thread only when the first mesh needs a build.
   std::unique_ptr<LodPyramidCache> _lod_cache;
@@ -217,6 +271,16 @@ private:
   std::map<std::string, cvc::physics::vec3> _heads; // pid -> where its label goes (world)
   int _names_age = 0;                               // frames until _names is re-read
   cvc::physics::vec3 _self_offset{0.0, 0.0, 0.0};   // easing offset on the local avatar
+  // How each avatar is drawn in the water (swim_pitch): its motion (a peer's re-read with the
+  // looks), its pitch, and its speed across from the shown pose's frame-to-frame move.
+  struct swim_shown {
+    cvc::ariadne::avatar_motion motion = cvc::ariadne::avatar_motion::walking;
+    double pitch = 0.0, speed = 0.0;
+    cvc::physics::vec3 last{0.0, 0.0, 0.0};
+    bool have = false;
+  };
+  std::map<std::string, swim_shown> _swim;
+  int _motions_age = 0; // frames until the peers' motions are re-read
   bool _have_self = false;
   bool _self_visible = true; // set_self_visible
   std::set<std::string> _riders; // set_riders
@@ -232,6 +296,9 @@ private:
   std::map<std::string, std::string> _entity_names;
   // The vehicle models fitted for the entities (made with the first one that has a model look).
   std::shared_ptr<vehicle_model_cache> _models;
+  // The entities at scale (entity_view.h), made again when the playout's revision moves.
+  std::unique_ptr<entity_view> _entity_view;
+  std::uint64_t _entity_view_rev = ~std::uint64_t(0);
 };
 
 } // namespace ariadne

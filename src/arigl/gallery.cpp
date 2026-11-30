@@ -68,6 +68,14 @@ gallery gallery::load(const std::string &path, std::string *error) {
   return g;
 }
 
+std::string gallery::slug_of(const std::string &doc) const {
+  std::error_code ec;
+  for (const entry &e : entries_)
+    if (!e.doc.empty() && fs::equivalent(e.doc, doc, ec))
+      return e.slug;
+  return std::string();
+}
+
 ari::Widget gallery::menu(const std::string &current) const {
   std::vector<ari::Widget> items;
   const fs::path now = current.empty() ? fs::path() : fs::path(current).lexically_normal();

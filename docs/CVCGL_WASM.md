@@ -192,6 +192,20 @@ key names, as on the desktop.
 - **Keys.** SDL listens for the keys typed into the canvas only, so the canvas needs
   `tabindex` and the focus (the stock pages focus it on a click). The page's own fields and
   ImGuiOverlay's system-keyboard field keep their keys.
+- **Cmd on a Mac.** A wasm build has no `__APPLE__`, so ImGuiOverlay asks the page: on a Mac,
+  iPhone or iPad (`navigator.userAgentData.platform`, else `navigator.platform`) it turns on
+  ImGui's Mac behaviours (`io.ConfigMacOSXBehaviors`), as a native Apple build has them.
+  - Cmd is then the shortcut key: Cmd+Z, C, V, X and A in a field, and "Cmd+" in the menus.
+    Ctrl+click is a right click.
+  - `?mackeys=1` or `?mackeys=0` on the page's URL overrules the platform, and a host can set
+    the flag itself once the overlay is made. The console says which key it chose.
+  - SDL hands the browser's Meta key to ImGui as Super, which ImGui turns into its shortcut key.
+    SDL also leaves Cmd+V's keydown to the browser, so the paste event the clipboard reads
+    still comes.
+  - A Mac's Chrome and Safari send no key-up for a key let go while Cmd is down. When Cmd goes
+    up, the overlay lets go of every key, so Cmd+Z's Z does not stay down and undo again.
+  - VTK's canvas window (the fallback below) reads only `ctrlKey`, so there Ctrl is the shortcut
+    key on a Mac. `arigl_web_mac_keys.mjs` checks all of this in Chrome told it runs on a Mac.
 - **Pointer and touch.** SDL reads the canvas's pointer events and makes the first finger the
   mouse. The canvas cancels its touch events, as VTK's canvas window did, so a touch makes no
   mouse events or click of its own: the browser's mousedown would focus the canvas and take the
@@ -271,7 +285,7 @@ bool frameYieldLocked() const;
 
 **The contract.** In `App` mode the loop calls `emscripten_sleep(0)` on **every** path
 that renders a frame. A `continue` that skips the frame-end yield breaks it. That is
-the bug `nav_fog_ghost`'s paused path had. Without the in-render yield it would never
+the bug the paused path of `nav_fog_ghost` (a C++ nav demo, since retired) had. Without the in-render yield it would never
 let the browser paint again.
 
 - **Where App does nothing.** It is a no-op natively, and in a wasm build without
@@ -335,8 +349,7 @@ Any other app must not lock: that turns off the watchdog's rescue and the `?fram
 |---|---|---|
 | lsystem_forest, lsystem_coast, terrain_lab, bunny_shadow | at the loop end | yes |
 | volren_bunny, volslice_bunny | at the loop end (the `break`s are native capture) | yes |
-| nav_city_swarm, nav_city_drive | at the loop end (the `continue`s are inside the trail lambda's `for`) | yes |
-| nav_fog_ghost | at the loop end, and on the paused path (fixed: it used to `continue` past the only yield) | yes |
+| nav_scrub | at the loop end | yes |
 | ariadne_hello | at the loop end on Emscripten (`sleep_for` natively); its `--png` / `--offscreen` capture loop renders back to back, so it keeps `Vtk` | yes, interactive loop only |
 | nav_convoy, nav_compute | `std::this_thread::sleep_for` only: native-only, not wasm apps | n/a |
 | pycvc_gl wasm host | Python-driven, no `-sASYNCIFY` | n/a (VTK's sleep never runs) |
@@ -379,8 +392,8 @@ refuses to combine mimalloc with ASan. An explicit `MIMALLOC ON` under ASan gets
 warning instead.
 
 Because mimalloc uses more memory, check a memory-heavy app at its `MAXIMUM_MEMORY`
-cap for growth failures or OOM. The gallery's Austin nav demos (`nav_city_swarm`,
-`nav_city_drive`) run at 4 GB.
+cap for growth failures or OOM. The gallery's demos link at 4 GB, which the Austin city's
+buildings mesh needs (`nav_scrub` on its bundle).
 
 ## -sASYNCIFY_IGNORE_INDIRECT: a checklist, never a default
 
@@ -425,8 +438,8 @@ read it. Serve a built gallery with it injected:
 
 ```
 python3 src/cvcGL/wasm/devtools/serve.py -d build-wasm-mt/gallery --glsync 8822
-# then  http://localhost:8822/nav_city_drive/?glsync          (shim on)
-#       http://localhost:8822/nav_city_drive/?glsync&glshim=0 (shim off: the A/B)
+# then  http://localhost:8822/nav_scrub/?glsync          (shim on)
+#       http://localhost:8822/nav_scrub/?glsync&glshim=0 (shim off: the A/B)
 ```
 
 `serve.py` takes three flags, all off by default (`libcvc-examples-web` passes none):
@@ -505,6 +518,15 @@ and open `/apps/nicotina/` (the default document is `main.ari`) or
 `/apps/nicotina/?src=main.ari`, and for the terminal client `/apps/nicotina/ari.html`. Any static server works for the single-threaded build,
 `python3 -m http.server` included.
 
+**Which browsers.** The module is built with wasm exceptions and JSPI (JavaScript Promise
+Integration), with no Asyncify fallback ([WASM_JSPI_EXCEPTIONS.md](roadmap/WASM_JSPI_EXCEPTIONS.md)).
+That takes Chrome 137, Firefox 153 or Safari 27, or later. Every browser on an iPhone or iPad
+is WebKit, so there it takes iOS 27 (iPadOS 27), whichever browser it is. Before it fetches
+anything of the module, the page checks for `WebAssembly.Suspending` and
+`WebAssembly.promising`. A browser without them gets a page that names those versions (iOS 27
+on an iPhone or an iPad, by its user agent and touch screen) and its own user agent, in place
+of a load that would fail part way. `ari.html` does the same in place of its terminal.
+
 **How a document loads.** The page resolves `src` against its own URL and runs
 `arigl run <flags> <absolute src URL> <document args>`. Before the load, arigl
 ([`web_document.h`](../inc/cvc/ariadne/web_document.h), over [`doc_fetch.h`](../inc/cvc/ariadne/doc_fetch.h)) does
@@ -527,6 +549,19 @@ network policy the host flags set. A missing import is a warning, as it is nativ
 missing document is an error. A name built from a unit's arguments (`load: "{panel}.ari"`)
 cannot be known ahead, so it is a warning: list such files, and data files a scene reads,
 in the config's `preload`.
+
+**A download that breaks off.** Each fetch, the page's own (the module's `.wasm`, ariglx-web's
+`python312.zip`) and arigl's (the document, the files it names, the `preload`), asks with
+`cache: 'no-cache'`, so a cached copy is only revalidated. A fetch that fails or whose body
+breaks off is asked twice more, half a second and a second later, with `cache: 'reload'`: past
+the browser's cache, and replacing what is there. That covers a dropped connection, and a
+partial copy Firefox keeps after a cut-off load: it resumes the copy with a range request, and
+on GitHub Pages that body can break on every load after ("Error in input stream") until the
+copy is gone. A server's refusal (a 404) is not asked
+again. The page's error then names the file and how much of it arrived:
+`Could not start: downloading ariglx.wasm broke off after 23.6 MB, 3 tries (Error in input
+stream)`. [`arigl_web_download.mjs`](../src/arigl/web/test/arigl_web_download.mjs) checks the
+page's side with a stand-in module; the smoke test's `/apps/flaky/` checks arigl's.
 
 **The config** is `ariadne.config.json` beside the page (a 404 means the defaults), or
 `window.ARIADNE_CONFIG` set by a script ahead of `arigl-web.js`. `ari.html` reads the same file:
@@ -585,7 +620,8 @@ shows that it has ended. A warning while the document runs (a program that faile
 `on_tick:` that stopped) shows in the canvas's corner for 8 s (ARIADNE.md §2.4). The page reads
 `Module.ariadneRunning()`, `Module.ariadneWarning(text)` and `Module.ariadneExit(status)`, which
 arigl calls, and keeps its state in `window.ariadneWeb` (`state` is `loading`, `running`, `ended`
-or `failed`, `log` holds arigl's output, and `warnings` the warnings) for tests and the console.
+or `failed`, or `unsupported` from the browser gate, with its text in `needs`; `log` holds arigl's
+output, and `warnings` the warnings) for tests and the console.
 
 **Content-Security-Policy.** Nothing in the page is inline, and nothing in the module
 evals: cvcGL's touch probe used `emscripten_run_script_int` and is now an `EM_JS`. The
@@ -693,13 +729,52 @@ the first of these places:
 2. the deps prefix: cvcpkg's `xterm-js`, `xterm-js-addon-fit` and `xterm-js-addon-webgl`
    packages install them in `share/xterm.js/`. They are noarch, so they are installed beside a
    wasm prefix's deps rather than listed in its recipes (a wasm resolve is static, and no static
-   request matches a noarch bundle yet):
-   `cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl --platform any --prefix <deps>`;
+   request matches a noarch bundle yet), with the image addon's package (below):
+   `cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl xterm-js-addon-image --platform any --prefix <deps>`;
 3. a download of the same npm packages from registry.npmjs.org, pinned by SHA-256, once per
    build tree.
 
 All three give the files the page used to pin by SRI hash on jsDelivr. The gallery copies them
-with the page: `build-pages.py` copies what `<page>.page-files` lists.
+with the page: `build-pages.py` copies what `<page>.page-files` lists. The image addon
+(`addon-image.js` 0.8.0) and the Unicode 11 addon (`addon-unicode11.js` 0.8.0), the releases for
+xterm.js 5.5, are each looked for on their own, the same three ways: in `CVC_XTERM_DIR`, in a
+prefix's `share/xterm.js/` (cvcpkg's `xterm-js-addon-image` and `xterm-js-addon-unicode11`), or
+downloaded, so a prefix with only the other three packages still gives them.
+
+**Character widths.** xterm.js's own width table is Unicode 6's, where most emoji take one column.
+`ari`'s backends give them two, as Unicode 9 and later do, so a line with one ended a column short
+of its window's border. The page loads the Unicode 11 addon and makes its table the terminal's
+(`term.unicode.activeVersion = '11'`).
+
+**Copying.** A document's `(clipboard-set TEXT)` reaches the page as OSC 52, and the page writes it
+with the Clipboard API. Where the browser refuses that write (it needs a permission that some
+embedding hosts never grant, as the Claude desktop app's browser pane does), the page copies again
+with `document.execCommand('copy')` from a hidden text box, within the same click.
+
+**Pictures in pixels.** The page loads xterm.js's image addon, which draws Sixel and iTerm2
+inline images. `ari` can't ask a page what it draws, so it sends a document's pictures as
+half-blocks unless the page config's flags ask for pixels (ARIADNE.md §4, the FTXUI backend's
+image modes):
+
+```json
+{"flags": ["--graphics", "iterm"]}
+```
+
+`iterm` sends each picture as a JPEG that the terminal scales to its cells, so a zoom keeps it
+in place. `sixel` sends exact pixels cut to the cell size. Either way the page measures the cell
+once the terminal has its size and passes it as `--cell-size` (unless the flags give one): a
+picture's rows follow the cell's shape, so without it (`ari` takes 8 × 16) a picture on a 7 × 17
+cell came out a fifth too tall, half-blocks too. `sixel` gets it in CSS pixels, and `ari` keeps
+cutting at that size, so after a zoom the pictures keep their pixels and no longer fill their
+cells exactly; the others get it in device pixels, the whole numbers xterm.js draws a cell at, so
+the shape is exact and an `iterm` picture goes at the screen's resolution. `iterm` is the one to
+use in a page. With pixels on, `ari`
+sends each frame as a synchronized update (`CSI ? 2026 h` … `l`) and the pictures after the
+repaint. xterm.js 5.5 has no synchronized updates, so the page writes each update to the terminal
+in one piece; split at the repaint's NUL, the next frame's repaint covered the pictures before
+the terminal showed them. It also writes the next update only once xterm.js has drawn the last.
+xterm.js parses nothing more of a write while the image addon decodes an iTerm2 picture, and a
+render already due then drew the repaint, which had dropped the old picture, without the new one.
 
 **The tvision page.** `ari_tvision.html` is the same page on the tvision desktop. It needs
 cvcpkg's tvision with its browser console (`tvision` cvc.4, wasm column, on the catalog since
@@ -770,6 +845,9 @@ src/cvc/tests/data/ariadne_docset --pydocs src/arigl/web/test/python` runs arigl
 the page, then the Python ones:
 - `numpy.ari`, a `python:` block with numpy and pycvc_gl, which reports the imports' time and
   the loop's;
+- `coph.ari`, CoPH's crossing on pycvc's `NavCophFleet` (libcvc's C++ CoPH, no torch), run 40
+  ticks at a time as a page runs it, which reports its packets and each agent's version and
+  energy residual;
 - `program.py`, a program in place of the document;
 - `python_error.ari`, a block that raises;
 - `vtk.ari`, a VTK pipeline through vtkmodules, when the zip has them;

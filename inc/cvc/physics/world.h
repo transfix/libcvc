@@ -101,9 +101,10 @@ struct world_config {
   double penetration_slop = 0.002;  // metres two bodies may overlap before the solver pushes them
                                     // apart (Jolt's own default, 0.02, is sized for game props)
   int threads = 0; // worker threads inside step(): 0 = none (single-threaded job system)
-  // Worker threads for the fields' free-surface reads (each cell a body has in a fluid with a
-  // surface reads its height and velocity there, the field step's main cost): 0 = none, the
-  // calling thread reads them all. The same values in the same order either way, so a run's
+  // Worker threads for the fields' free-surface reads, the field step's main cost: each cell a
+  // body has in a fluid with a surface reads its height and velocity there, and each hull
+  // (hull.h) its vertices' heights and its wetted triangles' velocities, a hull a task. 0 = none,
+  // the calling thread reads them all. The same values in the same order either way, so a run's
   // state_hash does not depend on it. A build without threads (single-threaded WebAssembly)
   // ignores it. Free to change by reconfigure().
   int field_threads = 0;
@@ -306,12 +307,23 @@ public:
   // What the fields did to `id` in the last step: zero for a body no field
   // touched, and for a static, kinematic or sleeping body.
   field_load field_load_on(body_id id) const;
+  // A new share of a dynamic body's volume that displaces a fluid (body_desc::displacement),
+  // from the next step on, waking it; nothing for a body the fields do not push (static,
+  // kinematic, a mesh).
+  // Not part of save(), as the body settings are not. Throws cvc::physics_error for an unknown
+  // body, a vehicle's chassis (its wading sets its own), or a share not finite and >= 0.
+  void set_displacement(body_id id, double share);
   // The water at a world point at the field time (field_time()): the first fluid field, in
   // id order, whose box holds the point in x and y and reaches below it, as a boat's
   // propeller and rudder read it. Dry and still (wet false, density 0) where none does;
   // above the water's top it is dry with a negative depth. Its surface's height, density
-  // and velocity, or its box's top and velocity volumes without a surface.
+  // and velocity, or its box's top and velocity volumes without a surface. With a wake
+  // (field::wake) every body's waves are in it: their height in the top, their motion at
+  // p's depth below it in the velocity.
   water_sample water_at(const vec3 &p) const;
+  // The water at p as body `self` feels it: a wake's waves less its own (as a boat's propeller
+  // and rudder read it). Without a wake, or for a body with no waves in it, water_at(p).
+  water_sample water_at(const vec3 &p, body_id self) const;
   // The ruts a medium with field::ruts keeps; empty for one without.
   rut_map field_ruts(field_id id) const;
   // A fluid's wake (field::wake): where its window is and which bodies make waves in it, and the
@@ -334,6 +346,11 @@ public:
   void drive(vehicle_id id, const drive_command &c);
   // ... or pedals of your own, past it. The steering goes through the actuator either way.
   void set_controls(vehicle_id id, const vehicle_controls &c);
+  // Put the steering actuator at bicycle angle STEER (rad, + left; clamped to max_steer), as if it
+  // had slewed there: its wheels take it at the next step, and it slews on toward the command from
+  // there. For a client's model of a vehicle the relay steers, placed from a sample that carries
+  // the relay's angle (ARIADNE_WORLDS.md OW5r). Throws cvc::physics_error for a non-finite angle.
+  void set_vehicle_steer(vehicle_id id, double steer);
   // The chassis, the actuator, the pedals the last step applied, the powertrain and every
   // wheel, from the last step.
   physics::vehicle_state vehicle_state(vehicle_id id) const;

@@ -312,6 +312,256 @@ def test_po01_raw_call_while_another_thread_pumps():
     assert spins > 100, spins
 
 
+# ── run_all's batch wait (S2-Q6) ───────────────────────────────────────
+
+
+def test_bw01_a_post_is_consumed_before_a_sleeper_wakes():
+    # S2a.8 (S2-Q6): between rounds run_all waits once for the whole batch, until the earliest of
+    # its groups' deadlines or a post to any of them. Pooled Exec 0's program is the sleeper: a
+    # timed wait (await g 20) on a Python async function's future, whose kernel finishes only once
+    # the test has seen "posted". Pooled Exec 1's starts a Python async function whose kernel waits
+    # for a Python thread, and awaits it. Once the batch is waiting (stats()'s batch_waits), the
+    # thread lets that kernel finish: its completion, a post to group 1, ends the batch wait, and
+    # program 1 resumes and notes "posted" while the sleeper still sleeps, which then wakes and
+    # notes "sleeper" (an order, which no load can change). No wait timed out with the post
+    # pending (batch_wait_timeouts 0): a wait that missed it would run out at its deadline with
+    # the post queued, and be counted. Nothing here races the clock; 20 s only bounds a hang.
+    app = pycvc.make_app()
+    pool = pycvc.ExecPool(app, threads=2, size=2, prefix="bw01pool")
+    gate = threading.Event()
+    woken = threading.Event()
+    started = threading.Event()
+    seen = []
+
+    def note(x):
+        seen.append(x)
+        if x == "posted":
+            woken.set()  # the sleeper's kernel may finish now
+        return x
+
+    def opener():
+        assert started.wait(WAIT), "program 1 never started its call"
+        end = time.monotonic() + WAIT
+        while pool.stats()["batch_waits"] < 1:
+            assert time.monotonic() < end, "the batch never waited"
+            time.sleep(0.001)
+        gate.set()
+
+    try:
+        pool.register_async_fn("bw01gate", lambda: gate.wait(6 * WAIT) and 7)
+        pool.register_async_fn("bw01wake", lambda: woken.wait(6 * WAIT) and 8)
+        pool.register_fn("bw01started", lambda: started.set() or True)
+        pool.register_fn("bw01note", note)
+        t, out = _in_thread("bw01-open", opener)
+        try:
+            t0 = time.monotonic()
+            res = pool.run_all([
+                f'(begin (set g (bw01wake-async)) (set w (await g {2 * WAIT})) (bw01note "sleeper") '
+                "w)",
+                '(begin (set f (bw01gate-async)) (bw01started) (set v (await f)) (bw01note "posted") '
+                "v)",
+            ])
+            took = time.monotonic() - t0
+        finally:
+            gate.set()
+            woken.set()
+            _join(t)
+        assert "error" not in out, out
+        stats = pool.stats()
+        print(f"  run_all took {took:.4f} s; notes {seen}; {stats}")
+        assert res == ["8", "7"], res
+        assert seen == ["posted", "sleeper"], seen
+        assert stats["batch_waits"] >= 1, stats
+        assert stats["batch_wait_timeouts"] == 0, stats
+    finally:
+        gate.set()
+        woken.set()
+        pool.close()
+
+
+# --- Stage 2a continuous pool (td 8.3, 8.11) ---
+
+
+def _stat(stats, name):
+    """A counter of ExecPool.stats(): a dict's entry, or an attribute."""
+    return stats[name] if isinstance(stats, dict) else getattr(stats, name)
+
+
+def test_ra01_a_post_ends_the_batch_wait():
+    # RA-1 (S2.md section 4; S2-Q6): run_all with every pooled group parked on msg-recv, each
+    # pooled Exec's program receiving a Python async function's future, whose kernel waits for an
+    # event. Once both programs have parked and the batch has waited a while, a Python thread sets
+    # the event: the kernels' completions are posts to the pooled groups, which end the batch wait
+    # at once (its notifier, not a timeout). ExecPool.stats()'s batch_wait_timeouts (batch waits
+    # that timed out with work posted meanwhile) stays 0, and the batch did wait (batch_waits).
+    # The time from the post to run_all's return is printed.
+    app = pycvc.make_app()
+    pool = pycvc.ExecPool(app, threads=2, size=2, prefix="ra01pool", idle_timeout=60.0)
+    gate = threading.Event()
+    parked = threading.Semaphore(0)
+    box = {}
+
+    def opener():
+        for _ in range(2):
+            assert parked.acquire(timeout=WAIT), "a program never reached its msg-recv"
+        time.sleep(0.05)  # the batch waits meanwhile
+        box["t"] = time.monotonic()
+        gate.set()
+
+    try:
+        pool.register_async_fn("ra01gate", lambda: gate.wait(6 * WAIT) and 7)
+        pool.register_fn("ra01parked", lambda: parked.release() or True)
+        t, out = _in_thread("ra01-open", opener)
+        try:
+            res = pool.run_all(["(begin (ra01parked) (msg-recv (ra01gate-async)))"] * 2)
+            ended = time.monotonic()
+        finally:
+            gate.set()
+            _join(t)
+        assert "error" not in out, out
+        print(f"  run_all returned {ended - box['t']:.4f} s after the post")
+        assert res == ["7", "7"], res
+        stats = pool.stats()
+        print(f"  ExecPool.stats(): {stats}")
+        assert _stat(stats, "batch_waits") >= 1, stats
+        assert _stat(stats, "batch_wait_timeouts") == 0, stats
+    finally:
+        gate.set()
+        pool.close()
+
+
+# --- Stage 2b (S2b.7) ---
+
+# The pool's workers for this block's cases (the first ExecPool of each case's app sets them): run
+# them at 1 and 2 too, as the S2b rules ask of a concurrent case.
+S2B_THREADS = int(os.environ.get("CVC_PYCVC_S2B_THREADS", "2"))
+
+
+def test_ow01_pooled_execs_have_owners():
+    # OW-1 (S2.md section 4; S2-Q7): a plain Exec's programs have owner "" (process_info.owner);
+    # each pooled Exec's run with its tag, "pycvc:<prefix>.<i>", read from the rows its group
+    # publishes (ExecPool.info). Pooled Exec 1's program notes its pid and parks on a Python async
+    # function gated by an event. Pooled Exec 0's program gets that pid: (kill pid) gives #f (one
+    # pooled Exec cannot kill another's process) and (inspect pid) nil; inside a with-lock its
+    # (lock-query) lists its own hold with its pid. Then both programs' rows are read (program 1's
+    # once its group has published it: a status awaited, not a time), and the gate opens: program
+    # 1 runs on to its result. The rows need the directory and the publication (S2b.2, S2b.3).
+    app = pycvc.make_app()
+    ex = pycvc.Exec(app)
+    ex.register_fn(
+        "ow01owner", lambda: ex.scheduler().get_process_info(ex.scheduler().current_pid()).owner
+    )
+    assert ex.run("(ow01owner)") == ""
+
+    pool = pycvc.ExecPool(app, threads=S2B_THREADS, size=2, prefix="ow01pool")
+    gate = threading.Event()
+    noted = threading.Event()
+    box = {}
+
+    def note(i, pid):
+        box[i] = pid
+        if i == 1:
+            noted.set()
+        return pid
+
+    def check(pid, killed, inspected, held):
+        try:
+            box.update(killed=killed, inspected=inspected, held=held)
+            end = time.monotonic() + WAIT
+            while pool.info(pid) is None and time.monotonic() < end:
+                time.sleep(0.001)
+            box["rows"] = [pool.info(box[i]) for i in (0, 1)]
+        finally:
+            gate.set()
+        return True
+
+    try:
+        pool.register_fn("ow01note", note)
+        pool.register_fn("ow01check", check)
+        pool.register_async_fn("ow01target", lambda: noted.wait(6 * WAIT) and box[1])
+        pool.register_async_fn("ow01gate", lambda: gate.wait(6 * WAIT) and 7)
+        res = pool.run_all([
+            '(begin (ow01note 0 (self-pid)) (set p (ow01target)) '
+            '(with-lock "k" (ow01check p (kill p) (inspect p) (lock-query "k"))) "done")',
+            '(begin (ow01note 1 (self-pid)) (ow01gate) "alive")',
+        ])
+    finally:
+        gate.set()
+        noted.set()
+        pool.close()
+    print(f"  pids {box.get(0)}, {box.get(1)}; rows {box.get('rows')}")
+    assert res == ["done", "alive"], res
+    assert box["killed"] is False, box
+    assert box["inspected"] is None, box
+    held = box["held"]["held"]
+    assert len(held) == 1 and held[0]["key"] == "k" and held[0]["pids"] == [box[0]], held
+    for i, row in enumerate(box["rows"]):
+        assert row is not None, f"program {i} (pid {box[i]}): no published row (ExecPool.info)"
+        assert row["pid"] == box[i], row
+        assert row["owner"] == f"pycvc:ow01pool.{i}", row
+
+
+def test_s2b7_post_message_returns_bool():
+    # S2b.7 (S2-Q10): async_scheduler.post_message returns whether the scheduler queued the post
+    # (False at its ingress cap), and a queued post is delivered as before.
+    ex = pycvc.Exec(pycvc.make_app())
+    assert ex.scheduler().post_message("s2b7.x", 1) is True
+    assert ex.run('(msg-recv "s2b7.x")') == "1"
+
+
+def test_s2b7_a_global_key_meets_across_pooled_execs():
+    # S2b.7 (exec_router.h's homes): pooled programs meet on an app-global key. "/s2b7.jobs" is
+    # homed at group 0, the app's exec scheduler, which run_all drains between rounds: pooled Exec
+    # 0's program receives what pooled Exec 1's sends there (msg-recv gives the envelope; its
+    # "payload" is the string sent). Its reply goes to the key Exec 1's (msg-recv "reply") waits on,
+    # "/s2b7pool.1.channels.reply" (a relative channel resolves under its chroot's "channels"),
+    # homed at Exec 1's group. Needs the router (S2b.4); without it each key stays in its sender's
+    # group and the receiver is killed at its idle limit.
+    app = pycvc.make_app()
+    pool = pycvc.ExecPool(app, threads=S2B_THREADS, size=2, prefix="s2b7pool",
+                          idle_timeout=3 * WAIT)
+    try:
+        res = pool.run_all([
+            '(begin (set m (get-attr (msg-recv "/s2b7.jobs") "payload")) '
+            '(msg-send "/s2b7pool.1.channels.reply" (str-concat m "+1")) m)',
+            '(begin (msg-send "/s2b7.jobs" "41") (get-attr (msg-recv "reply") "payload"))',
+        ])
+    finally:
+        pool.close()
+    assert res == ["41", "41+1"], res
+
+
+def test_s2b7_one_prefix_per_pool():
+    # R2b's S-M2: two pools of one app with one prefix would register one channel prefix, homed at
+    # the first pool's groups, which only the first pool's run_all pumps, so the second pool's own
+    # channels would hang. Two default pools take exec_pool and exec_pool_2 (ExecPool.prefix), and
+    # the second's program messages itself on its own channel. An explicit prefix a live pool uses
+    # raises ValueError; once that pool is closed, the prefix is free again.
+    app = pycvc.make_app()
+    first = pycvc.ExecPool(app, threads=S2B_THREADS, size=1, idle_timeout=WAIT)
+    second = pycvc.ExecPool(app, threads=S2B_THREADS, size=1, idle_timeout=WAIT)
+    try:
+        assert (first.prefix, second.prefix) == ("exec_pool", "exec_pool_2")
+        res = second.run_all(['(begin (msg-send "k" "self") (get-attr (msg-recv "k") "payload"))'])
+        assert res == ["self"], res
+        try:
+            pycvc.ExecPool(app, size=1, prefix="exec_pool_2")
+        except ValueError as e:
+            assert "in use" in str(e), e
+        else:
+            raise AssertionError("a pool took a prefix another live pool uses")
+    finally:
+        second.close()
+        first.close()
+    again = pycvc.ExecPool(app, size=1, prefix="exec_pool_2")
+    try:
+        assert again.prefix == "exec_pool_2"
+        res = again.run_all(['(begin (msg-send "k" "again") (get-attr (msg-recv "k") "payload"))'])
+        assert res == ["again"], res
+    finally:
+        again.close()
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

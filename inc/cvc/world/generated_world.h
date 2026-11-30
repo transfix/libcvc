@@ -29,6 +29,7 @@
 //   w.props / w.foliage / w.needles / w.buildings / w.roads   // merged meshes, one per look
 //   w.prop_cells, w.props_r1, w.props_r2                      // the props' render LOD, by cell
 //   w.terrain_chunks                                          // the ground's render LOD, by chunk
+//   w.models, w.model_assets   // a theme's textured model buildings and trees, placed copies
 //   w.water          // the sea, lakes and ponds, and the shore grid (cvc/world/water_bodies.h)
 //   water_field(w, t, ...)                                    // the water, as a volume of depth
 //   w.geometry()     // the world as cvc::world::world_geometry, for physics and nav
@@ -51,6 +52,11 @@
 //     load_building_library), or without one procedural massing whose heights rise with urbanity
 //     (houses with gable roofs outside the cores, a rare tower in them).
 //
+// With a theme (generated_world_params::theme, cvc/world/world_theme.h), a share of the lots take
+// a textured model building that fits them instead of the massing, and a share of the trees become
+// model trees (palms on the coast, oaks inland, as the theme's biome rules say), from the model
+// assets the app's catalog has (cvc/world/model_assets.h); each placed copy is a model_instance.
+//
 // The roads are extruded into a surface and burned into the raster as asphalt, the buildings as
 // occupied concrete wall, and trees and rocks keep off the roads and buildings. Water is everything
 // below water_level_m, and water_field fills it with a gently travelling wave.
@@ -69,12 +75,14 @@
 #include <cvc/world/building_archetypes.h>
 #include <cvc/world/city_bundle.h>
 #include <cvc/world/grid.h>
+#include <cvc/world/model_assets.h>
 #include <cvc/world/raster.h>
 #include <cvc/world/roads.h>
 #include <cvc/world/terrain_lod.h>
 #include <cvc/world/terrain_source.h>
 #include <cvc/world/water_bodies.h>
 #include <cvc/world/world_geometry.h>
+#include <cvc/world/world_theme.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -136,6 +144,11 @@ struct generated_world_params {
   std::string city = "districts";
   std::string terrain_file;
   int edge = 0; // world_edge: walls, a shore and the sea, or nothing at the world's edge
+  // The world theme (cvc/world/world_theme.h; find_world_theme, the app's): which model assets the
+  // city builds on its lots and which trees it plants where. Empty: none, the procedural massing
+  // (or the building library) and the L-system trees alone, as before themes. A theme whose
+  // assets are not installed (model_catalog_of) builds and plants as if it named none of them.
+  std::string theme;
 };
 
 // The shore edge's band: how far in from the world's edge the coast starts (metres, 20 % of the
@@ -216,6 +229,9 @@ std::vector<std::string> city_generator_names(cvc::app &app);
 struct generated_world {
   generated_world_params params;
   std::shared_ptr<const world_model> model;
+  // The surface table when there is no model (a world read from a bundle, world_from_bundle):
+  // geometry()'s, so its items name the same surfaces. Null: the model's, else the built-in one.
+  const surface_registry *surfaces = nullptr;
   grid_spec grid;
   raster_out raster; // the material / risk / occupancy / height raster, asphalt included
 
@@ -260,6 +276,21 @@ struct generated_world {
   road_network streets;
   std::size_t building_count = 0;
   bool archetypes = false;   // the buildings came from a building library
+
+  // The theme's models (generated_world_params::theme): the assets they draw, and each placed
+  // copy. Not merged into any mesh above: a renderer draws each instance from its asset's own LOD
+  // ladder (model_asset::lods), textured. The buildings among them collide (geometry() adds a box
+  // per building, role_collide); the trees are drawn only, like the props. The city's
+  // building_count counts the model buildings too.
+  struct model_instance {
+    int asset = -1;             // index into model_assets
+    double x = 0, y = 0, z = 0; // where the model's origin (its bottom centre) stands
+    double yaw = 0.0;           // radians about +Z; 0 = the model's front along +Y
+    double scale = 1.0;
+  };
+  std::vector<model_asset> model_assets;
+  std::vector<model_instance> models;
+  std::size_t model_buildings = 0, model_trees = 0;
   double road_length = 0.0;  // the street network's total length (metres)
   std::size_t districts = 0; // how many district cores the city grew from
 
@@ -302,11 +333,65 @@ generated_world_params generated_world_params_from_json(const std::string &text)
 generated_world_params generated_world_params_from_json(const std::string &text,
                                                         const generated_world_params &base);
 
-// The world as bundle files (city_bundle_bytes): geometry()'s items and the needles (render
-// only), the water level, and the generator ("generated_world", `generator_version`, the seed and
-// params). Throws as city_bundle_bytes does.
+// A world's painted ground: RGB texels, rows south first (paint_surface's), width x height.
+struct world_ground {
+  int width = 0, height = 0;
+  std::vector<unsigned char> rgb;
+  bool empty() const { return rgb.empty(); }
+};
+// The size of the ground a bundle holds (ground.png), paint_surface in the material colours: the
+// fewest texels a side, a power of two from 256 up to world_ground_size, that are at most
+// world_ground_texel_m apart over the world's extent (w.grid). So every world 256 m across or more
+// takes world_ground_size (0.59 m a texel on the default 1.2 km world), and a smaller one fewer:
+// 1024 on a 200 m world, where 2048 was 10 cm a texel and took four times the painting and the PNG.
+constexpr int world_ground_size = 2048;
+constexpr double world_ground_texel_m = 0.25;
+int world_ground_size_for(const generated_world &w);
+
+// The world as bundle files (city_bundle_bytes), everything the renderer draws:
+//   - geometry()'s items, the needles, and the props' coarser rungs (props_r1, props_r2), the last
+//     three render only;
+//   - props.json, the props' cells (prop_cells): the cell size and, per cell, its bounds and its
+//     run of triangles (lines, for the needles) in each prop mesh;
+//   - streets.json, the street network the roads were extruded from (nodes, segments, widths and
+//     classes) and the city's counts;
+//   - models.json, when the world has a theme's models: their assets (as sidecars, found again by
+//     name) and each placed copy;
+//   - ground.png, the painted ground, north at the top: `ground` when given, else paint_surface
+//     in the material colours at world_ground_size_for(w);
+//   - the water level, and the generator ("generated_world", `generator_version`, the seed and
+//     params).
+// Throws as city_bundle_bytes does.
 city_bundle_files generated_world_bundle(cvc::app &ctx, const generated_world &w,
-                                         const std::string &generator_version);
+                                         const std::string &generator_version,
+                                         const world_ground *ground = nullptr);
+
+// A world as the renderer draws it, from a bundle of any version (ARIADNE_WORLDS section 18.8,
+// "one renderer"): the world, and its ground.
+struct bundle_world {
+  std::shared_ptr<generated_world> world;
+  world_ground ground; // ground.png, else satellite.png; empty when it has neither
+};
+// The world in a loaded bundle `b` (load_city_bundle), its other files read through `read`:
+//   - the terrain and every mesh item that is drawn (role_render): buildings, roads, props,
+//     foliage, needles, props_r1 and props_r2 by name; any other is drawn with the buildings, its
+//     placement applied;
+//   - the props' cells (props.json; their runs of points are the ones their faces use), the
+//     streets and the city's counts (streets.json);
+//   - the params: the generator's for a generated world, else a world over the terrain's extent
+//     with walls where the bundle has edge_walls; the water level is the manifest's, and a world
+//     with none has no water;
+//   - rebuilt from the stored terrain, not stored: the bodies of water and the shore grid, the
+//     ground under the water's columns, and the terrain's render LOD chunks and their water.
+// No model and no raster: the ground is the stored one, not repainted. Written again with
+// generated_world_bundle and its ground, a generated world's bundle gives the same bytes and hash.
+// Throws std::runtime_error for a bundle with no terrain, or a props.json, streets.json or
+// ground.png that is malformed or does not fit the meshes.
+bundle_world world_from_bundle(cvc::app &ctx, const city_bundle &b, const city_bundle_reader &read);
+
+// The bodies of water at `level` over terrain t's samples, every water_bodies_stride()-th one a
+// side (generated_world::water, which the builder makes this way).
+water_bodies terrain_water_bodies(const cvc::height_field &t, double level);
 
 // One cell's run of a prop mesh (generated_world::prop_cell) as a mesh of its own: its points,
 // colours and triangles or lines, the indices rebased.

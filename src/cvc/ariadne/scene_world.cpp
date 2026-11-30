@@ -292,22 +292,24 @@ cvc::world_clock_keys scene_clock_keys(const SceneClock &clock) {
 // ── SceneClockDriver ─────────────────────────────────────────────────────────────────────────────
 
 struct SceneClockDriver::impl {
-  impl(cvc::app &a, const SceneClock &c) : app(a), clock(c) {}
+  impl(cvc::app &a, const SceneClock &c, cvc::world_clock *w) : app(a), clock(c), own(w) {}
   cvc::app &app;
   SceneClock clock;
+  cvc::world_clock *own;                             // the clock it drives; null: app.world_clock()
   std::unique_ptr<cvc::world_clock_binding> binding; // made by the first drive()
   std::chrono::steady_clock::time_point last{};
   bool primed = false;
 };
 
-SceneClockDriver::SceneClockDriver(cvc::app &app, const SceneClock &resolved)
-    : _impl(std::make_unique<impl>(app, resolved)) {}
+SceneClockDriver::SceneClockDriver(cvc::app &app, const SceneClock &resolved,
+                                   cvc::world_clock *clock)
+    : _impl(std::make_unique<impl>(app, resolved, clock)) {}
 SceneClockDriver::~SceneClockDriver() = default;
 
 cvc::world_clock::step_result SceneClockDriver::drive(double wall_dt) {
   impl &d = *_impl;
   if (!d.binding) {
-    cvc::world_clock &wc = d.app.world_clock();
+    cvc::world_clock &wc = d.own ? *d.own : d.app.world_clock();
     // The declared initial rate and pause go on the clock before the binding exists: the binding
     // seeds every still-unset key from the clock, so a sim_transport widget shows them on frame 0,
     // and they stand for good on a lane the scene left unbound (an empty key).
@@ -316,6 +318,12 @@ cvc::world_clock::step_result SceneClockDriver::drive(double wall_dt) {
       wc.set_mode(cvc::world_clock::mode::paused);
     else if (wc.current_mode() == cvc::world_clock::mode::paused)
       wc.set_mode(cvc::world_clock::mode::live);
+    // The scene's max_lag is the catch-up one frame may run, at 1x and growing with the speed; a
+    // world on a worker trails the clock by as much at most (world_worker::options::max_lag).
+    if (d.clock.max_lag > 0.0) {
+      wc.set_max_steps_per_advance(cvc::sim_catchup_quanta(d.clock.max_lag, wc.fixed_dt()));
+      wc.set_cap_scales_with_rate(true);
+    }
     d.binding = std::make_unique<cvc::world_clock_binding>(d.app, wc, scene_clock_keys(d.clock));
   }
   // Wall delta: a caller's fixed dt (deterministic capture, a test) when non-negative, else the
@@ -331,10 +339,18 @@ cvc::world_clock::step_result SceneClockDriver::drive(double wall_dt) {
   return d.binding->drive(dt);
 }
 
+cvc::world_clock::step_result SceneClockDriver::hold() {
+  impl &d = *_impl;
+  d.last = std::chrono::steady_clock::now(); // what passed until now is not booked
+  d.primed = true;
+  return drive(0.0);
+}
+
 // ── SceneWorld ───────────────────────────────────────────────────────────────────────────────────
 
 struct SceneWorld::impl {
   cvc::app *app = nullptr;
+  cvc::world_clock *clock = nullptr; // the clock it steps on (build); null: app->world_clock()
   std::unique_ptr<ph::world> world;
   std::vector<SceneWorldBody> bodies;
   // A tracked node's fields (its colliders' volumes: a water node's water), swapped with its
@@ -347,6 +363,11 @@ struct SceneWorld::impl {
   std::string stats; // "<stats_key>.stats", or empty
   std::optional<cvc::clock_follower> follower;
   ph::step_report last;
+  // set_deferred: follow() steps, publish_due() syncs and publishes on the host's thread.
+  bool deferred = false;
+  std::function<void()> capture;   // after each step while deferred (a view's pose_tracker)
+  std::function<void()> restarted; // at the end of a restart() while deferred
+  std::uint64_t unpublished = 0;   // steps run while deferred since the last publish_due()
 
   // A node whose colliders come at run time: a generated world's, or a dataset's.
   struct tracked {
@@ -382,6 +403,7 @@ struct SceneWorld::impl {
   std::set<std::string> off;
   double grid_cell = 0.0, grid_half = 0.0;
   std::uint64_t world_rev = 0;
+  std::uint64_t ground_rev = 0; // ground_rev(): a switch, or a ground node's new bodies
   std::string on_sig;      // what the world on was made from at the last rev
   std::string refused;     // a source key's value that names no world, warned about once
   std::string enabled_key; // <stats_key>.enabled, or ""
@@ -509,6 +531,15 @@ struct SceneWorld::impl {
   // min_y, max_x, max_y): what grid() makes a terrain's or a flat ground's grid from.
   std::map<std::string, std::shared_ptr<const cvc::height_field>> fields;
   std::map<std::string, std::array<double, 4>> footprints;
+  // A static node's height range (min_z, max_z), beside its footprint: what stands on a flat
+  // ground (grid_of_world_on).
+  std::map<std::string, std::array<double, 2>> heights;
+  // A world's grid with what stands on its flat ground blocked, by world, while its ground's grid
+  // (`base`) is the one it was made from.
+  struct world_grid_cache {
+    std::shared_ptr<const cvc::nav::world_grid> base, grid;
+  };
+  std::map<std::string, world_grid_cache> world_grids;
 
   const world_def *find_world(const std::string &name) const {
     for (const world_def &w : worlds)
@@ -722,6 +753,8 @@ struct SceneWorld::impl {
   void apply(tracked &t, std::vector<std::string> *w) {
     if (t.colliders->geometry && set_in_place(t, w))
       return;
+    if (!t.data_path.empty()) // a generated world's or a dataset's: the ground (a water has none)
+      ++ground_rev;
     for (auto it = bodies.begin(); it != bodies.end();) {
       if (it->node == t.node) {
         world->remove_body(it->id);
@@ -783,6 +816,8 @@ ph::world &SceneWorld::world() { return *_impl->world; }
 const ph::world &SceneWorld::world() const { return *_impl->world; }
 const std::vector<SceneWorldBody> &SceneWorld::bodies() const { return _impl->bodies; }
 
+std::vector<ph::body_id> SceneWorld::ground_bodies() const { return _impl->ground_bodies(); }
+
 ph::body_id SceneWorld::body(const std::string &id) const {
   for (const SceneWorldBody &b : _impl->bodies)
     if (b.node == id)
@@ -790,11 +825,10 @@ ph::body_id SceneWorld::body(const std::string &id) const {
   return ph::body_id{};
 }
 
-std::unique_ptr<SceneWorld>
-SceneWorld::build(cvc::app &app, const ScenePhysics &spec,
-                  const std::vector<SceneBodyInput> &bodies,
-                  const std::map<std::string, std::shared_ptr<const cvc::height_field>> &fields,
-                  const std::string &stats_key, std::vector<std::string> *warnings) {
+std::unique_ptr<SceneWorld> SceneWorld::build(
+    cvc::app &app, const ScenePhysics &spec, const std::vector<SceneBodyInput> &bodies,
+    const std::map<std::string, std::shared_ptr<const cvc::height_field>> &fields,
+    const std::string &stats_key, std::vector<std::string> *warnings, cvc::world_clock *clock) {
   ph::world_config cfg;
   cfg.gravity = {spec.gravity[0], spec.gravity[1], spec.gravity[2]};
   const bool have_jolt = ph::backend_available(ph::backend::jolt);
@@ -811,7 +845,7 @@ SceneWorld::build(cvc::app &app, const ScenePhysics &spec,
                        "' is not auto, jolt or null; using " + ph::backend_name(cfg.backend));
   }
   // One physics step is a whole number of the clock's quanta (a clock follower needs that).
-  const double quantum = app.world_clock().fixed_dt();
+  const double quantum = (clock ? *clock : app.world_clock()).fixed_dt();
   double steps = 1.0;
   if (spec.fixed_dt > 0.0) {
     steps = std::max(1.0, std::round(spec.fixed_dt / quantum));
@@ -825,9 +859,23 @@ SceneWorld::build(cvc::app &app, const ScenePhysics &spec,
   // beside the stepping thread: the same values in the same order, so a run is the same.
   const unsigned hw = std::thread::hardware_concurrency();
   cfg.field_threads = hw > 1 ? static_cast<int>(std::min(3u, hw - 1)) : 0;
+  // Jolt's own workers inside each step, wherever there are threads (as the swarm's plant host
+  // has them): its vehicles' wheels and suspensions (step listeners, eight to a job), its
+  // collisions and its islands run on them beside the stepping thread. A run is the same on any
+  // number (Jolt is deterministic across them). Up to three natively; in a browser built with
+  // threads, up to two, which its pre-spawned pthread pool has room for. A Jolt world only: the
+  // null backend has no workers to give, and refuses a world that asks for them.
+  if (cfg.backend == ph::backend::jolt) {
+#if !defined(__EMSCRIPTEN__)
+    cfg.threads = hw > 2 ? static_cast<int>(std::min(3u, hw - 2)) : 0;
+#elif defined(__EMSCRIPTEN_PTHREADS__)
+    cfg.threads = hw > 2 ? static_cast<int>(std::min(2u, hw - 2)) : 0;
+#endif
+  }
 
   std::unique_ptr<SceneWorld> out(new SceneWorld());
   out->_impl->app = &app;
+  out->_impl->clock = clock;
   if (!stats_key.empty()) {
     out->_impl->stats = stats_key + ".stats";
     out->_impl->enabled_key = stats_key + ".enabled";
@@ -1052,17 +1100,26 @@ SceneWorld::build(cvc::app &app, const ScenePhysics &spec,
     ent.desc = d;
     ent.body = made;
     out->_impl->entries.push_back(std::move(ent));
-    // The node's footprint: its mesh's box, placed (a flat ground's grid covers it).
+    // The node's footprint: its mesh's box, placed (a flat ground's grid covers it); and a static
+    // one's height range (what stands on a flat ground blocks its grid).
     std::array<double, 4> &fp =
         out->_impl->footprints.emplace(n.id, std::array<double, 4>{1e300, 1e300, -1e300, -1e300})
             .first->second;
+    std::array<double, 2> zr{1e300, -1e300};
     for (int k = 0; k < 8; ++k) {
       const double x = (k & 1) ? e.maxx : e.minx, y = (k & 2) ? e.maxy : e.miny,
                    z = (k & 4) ? e.maxz : e.minz;
       const double *m = p.world.data();
       const double wx = m[0] * x + m[1] * y + m[2] * z + m[3];
       const double wy = m[4] * x + m[5] * y + m[6] * z + m[7];
+      const double wz = m[8] * x + m[9] * y + m[10] * z + m[11];
       fp = {std::min(fp[0], wx), std::min(fp[1], wy), std::max(fp[2], wx), std::max(fp[3], wy)};
+      zr = {std::min(zr[0], wz), std::max(zr[1], wz)};
+    }
+    if (!made.moves) {
+      std::array<double, 2> &h =
+          out->_impl->heights.emplace(n.id, std::array<double, 2>{1e300, -1e300}).first->second;
+      h = {std::min(h[0], zr[0]), std::max(h[1], zr[1])};
     }
   }
   return out;
@@ -1113,9 +1170,16 @@ void SceneWorld::restart(std::vector<std::string> *warnings) {
   for (const auto &wf : d.weathers) // and its materials, dry: the friction again at the next step
     wf->world_gone();
   publish_stats();
+  if (d.deferred && d.restarted)
+    d.restarted(); // its stepper anchors it again (set_deferred)
 }
 
 void SceneWorld::use_vehicle_clock(cvc::app &app, const Scene &scene,
+                                   std::vector<std::string> *warnings) {
+  use_vehicle_clock(app.world_clock(), scene, warnings);
+}
+
+void SceneWorld::use_vehicle_clock(cvc::world_clock &clock, const Scene &scene,
                                    std::vector<std::string> *warnings) {
   // The simulation clock (the scene's rate, clock: { hz }, else cvc::kSimQuantum, the scenes' own
   // 1/120 s; with a real-time catch-up of cvc::kSimCatchup), of which the vehicles' tick
@@ -1125,10 +1189,9 @@ void SceneWorld::use_vehicle_clock(cvc::app &app, const Scene &scene,
   if (!rated && scene.vehicles.empty())
     return;
   const double quantum = rated ? cvc::sim_quantum(scene.clock.hz) : cvc::kSimQuantum;
-  if (!cvc::adopt_sim_clock(app.world_clock(), quantum))
+  if (!cvc::adopt_sim_clock(clock, quantum))
     warn(warnings, std::string(rated ? "ari: scene: clock: hz" : "ari: world: vehicles") +
-                       ": the clock has already run at " +
-                       std::to_string(app.world_clock().fixed_dt()) +
+                       ": the clock has already run at " + std::to_string(clock.fixed_dt()) +
                        " s quanta; the world keeps them, and the vehicles' tick is held to whole "
                        "physics steps of it");
 }
@@ -1379,6 +1442,17 @@ std::shared_ptr<const cvc::nav::world_grid> SceneWorld::grid(const std::string &
 }
 
 void SceneWorld::sync(std::vector<std::string> *warnings) {
+  if (_impl->clock) {
+    sync(*_impl->clock, warnings);
+  } else if (_impl->app) {
+    sync(_impl->app->world_clock(), warnings);
+  } else {
+    const cvc::world_clock none;
+    sync(none, warnings);
+  }
+}
+
+void SceneWorld::sync(const cvc::world_clock &clock, std::vector<std::string> *warnings) {
   impl &d = *_impl;
   // The weather nodes: each its ground's height field once there is one (the storms' area), then
   // its keys. The friction itself is set in follow(), inside the physics step. First, so the wind
@@ -1394,10 +1468,10 @@ void SceneWorld::sync(std::vector<std::string> *warnings) {
       if (field)
         wf->set_ground(std::move(field));
     }
-    wf->read_keys();
+    wf->read_keys(&clock);
   }
-  sync_wind();     // the scene wind's field, before anything steps in it
-  publish_front(); // and the storms' gust front, before the water reads its wind
+  sync_wind();          // the scene wind's field, before anything steps in it
+  publish_front(clock); // and the storms' gust front, before the water reads its wind
   // With storms, the runtimes whose changes follow the clock (the water's sea) make them on its
   // periods, and the world puts them in on the clock (SceneColliders::clock_period, from_tick).
   {
@@ -1426,8 +1500,12 @@ void SceneWorld::sync(std::vector<std::string> *warnings) {
   for (const auto &g : d.generated)
     g->tick(warnings);
   for (const auto &w : d.waters) // after the worlds: a regenerated ground is their ground
-    w->tick();
+    w->tick(&clock);
   for (impl::tracked &t : d.tracked_nodes) {
+    // A revision built off the frame (a water's sea keyframe) that goes in by the clock's tick now:
+    // made now, so the step it is due at has it, however the frames fall (F4).
+    if (t.colliders->settle)
+      t.colliders->settle(clock.tick());
     d.take_dataset(t, warnings); // a dataset that is ready and new: its colliders
     // A change timed on the clock goes in at its step (follow), unless that step has gone by.
     const std::uint64_t at = t.colliders->from_tick;
@@ -1596,6 +1674,30 @@ const WaterRuntime *SceneWorld::water(const std::string &node) const {
   return nullptr;
 }
 
+std::vector<std::string> SceneWorld::water_nodes() const {
+  std::vector<std::string> out;
+  for (const auto &w : _impl->waters)
+    out.push_back(w->node());
+  return out;
+}
+
+bool SceneWorld::follow_weather(const std::string &node, const std::string &events, double gust,
+                                std::uint64_t gust_from) {
+  for (const auto &wf : _impl->weathers)
+    if (wf->node() == node)
+      return wf->follow(events, gust, gust_from);
+  return false;
+}
+
+bool SceneWorld::follow_sea(const std::string &node, const SceneWaterKeyframe &k) {
+  for (const auto &w : _impl->waters)
+    if (w->node() == node) {
+      w->follow_sea(k);
+      return true;
+    }
+  return false;
+}
+
 WorldVehicles *SceneWorld::vehicles() { return _impl->vehicles.get(); }
 const WorldVehicles *SceneWorld::vehicles() const { return _impl->vehicles.get(); }
 
@@ -1681,9 +1783,14 @@ void SceneWorld::sync_wind() {
   }
   if (d.vehicles) // the plants that do not feel the field (WorldVehicles::set_wind)
     d.vehicles->set_wind(d.wind_flow);
+  // The air into each runtime's slot (SceneColliders::air), here at a sync and within the steps
+  // alike: the water's ripples read the storms' fronts from it at each step (F4).
+  for (impl::tracked &t : d.tracked_nodes)
+    if (t.colliders->air && *t.colliders->air != d.wind_flow)
+      *t.colliders->air = d.wind_flow;
 }
 
-void SceneWorld::publish_front() {
+void SceneWorld::publish_front(const cvc::world_clock &clock) {
   impl &d = *_impl;
   if (!d.wind_bound || !d.app || d.weathers.empty())
     return; // a scene without a weather node never writes wind.front
@@ -1694,7 +1801,6 @@ void SceneWorld::publish_front() {
   double fx = 0.0, fy = 0.0;
   if (const auto *storm = dynamic_cast<const StormWindFlow *>(d.wind_flow.get())) {
     const cvc::world::weather_params &p = d.weathers.front()->model().params();
-    const cvc::world_clock &clock = d.app->world_clock();
     const std::uint64_t ticks = scene_clock_period_ticks(kSceneWindFrontPeriod, clock.fixed_dt());
     const double t = static_cast<double>(clock.tick() / ticks * ticks) * clock.fixed_dt();
     for (const cvc::world::weather &m : storm->weathers()) {
@@ -1737,14 +1843,66 @@ void SceneWorld::ground_of_world_on(std::shared_ptr<const cvc::nav::world_grid> 
   g.reset();
   made.reset();
   if (const impl::world_def *w = d.find_world(d.on)) {
-    const double cell = d.grid_cell > 0.0 ? d.grid_cell : 2.0;
-    for (const std::string &node : w->nodes) {
-      if (!g)
-        g = grid(node, cell, d.grid_half, nullptr);
+    g = grid_of_world_on(d.grid_cell > 0.0 ? d.grid_cell : 2.0, nullptr);
+    for (const std::string &node : w->nodes)
       if (!made)
         made = world_geometry(node);
-    }
   }
+}
+
+std::shared_ptr<const cvc::nav::world_grid>
+SceneWorld::grid_of_world_on(double cell, std::vector<std::string> *warnings) {
+  impl &d = *_impl;
+  const impl::world_def *w = d.find_world(d.on);
+  if (!w)
+    return nullptr;
+  std::shared_ptr<const cvc::nav::world_grid> g;
+  std::string ground;
+  for (const std::string &node : w->nodes)
+    if ((g = grid(node, cell, d.grid_half, warnings))) {
+      ground = node;
+      break;
+    }
+  // A generated world's grid, a dataset's or a terrain's has what stands on it already.
+  if (!g || world_geometry(ground) || d.fields.count(ground))
+    return g;
+  // A flat ground's: the world's other static nodes stand on it.
+  constexpr double kStands = 0.5; // over the ground (m): lower, a vehicle drives over it
+  std::vector<std::string> standing;
+  for (const std::string &node : w->nodes)
+    if (node != ground && d.footprints.count(node) && d.heights.count(node))
+      standing.push_back(node);
+  if (standing.empty())
+    return g;
+  impl::world_grid_cache &c = d.world_grids[w->name];
+  if (c.base == g && c.grid)
+    return c.grid;
+  auto out = std::make_shared<cvc::nav::world_grid>(*g);
+  const double h = out->cell();
+  if (h > 0.0)
+    for (const std::string &node : standing) {
+      const std::array<double, 4> &f = d.footprints.at(node);
+      const double top = d.heights.at(node)[1];
+      // The samples whose points lie under its footprint.
+      const int c0 = std::max(0, static_cast<int>(std::ceil((f[0] - out->min_x) / h - 1e-9)));
+      const int c1 =
+          std::min(out->cols - 1, static_cast<int>(std::floor((f[2] - out->min_x) / h + 1e-9)));
+      const int r0 = std::max(0, static_cast<int>(std::ceil((f[1] - out->min_y) / h - 1e-9)));
+      const int r1 =
+          std::min(out->rows - 1, static_cast<int>(std::floor((f[3] - out->min_y) / h + 1e-9)));
+      for (int r = r0; r <= r1; ++r)
+        for (int k = c0; k <= c1; ++k) {
+          const std::size_t i = static_cast<std::size_t>(r) * out->cols + k;
+          if (top - out->height[i] < kStands)
+            continue;
+          out->occupancy[i] = 1;
+          if (!out->solid.empty())
+            out->solid[i] = 1;
+        }
+    }
+  c.base = g;
+  c.grid = out;
+  return out;
 }
 
 void SceneWorld::vehicle_ground(std::shared_ptr<const cvc::nav::world_grid> &grid,
@@ -1800,20 +1958,9 @@ bool SceneWorld::follow_generated(const std::string &node,
       write<double>(app, k.preset, double(params.preset));
       g->tick(warnings);
     }
-    write<double>(app, k.seed, double(params.seed));
-    write<double>(app, k.half, params.half_m);
-    write<double>(app, k.trees, double(params.trees));
-    write<double>(app, k.rocks, double(params.rocks));
-    write<double>(app, k.buildings, double(params.buildings));
-    write<double>(app, k.tree_gen, double(params.tree_gen));
-    write<double>(app, k.amp, params.amp_m);
-    write<double>(app, k.water_level, params.water_level_m);
-    write<double>(app, k.ontology, double(params.ontology));
-    write<double>(app, k.edge, double(params.edge));
-    write<std::string>(app, k.terrain_gen, params.terrain);
-    write<std::string>(app, k.city, params.city);
-    write<std::string>(app, k.terrain_file, params.terrain_file);
-    write<std::string>(app, k.request, "regenerate");
+    write_generated_world_keys(app, k, params);
+    // A follow, not the panel's Regenerate: never sent on to a relay (GeneratedWorldRelay).
+    write<std::string>(app, k.request, "follow");
     return true;
   }
   return false;
@@ -1837,9 +1984,12 @@ bool SceneWorld::set_world(const std::string &name, std::vector<std::string> *wa
       d.add_bodies_of(node, warnings);
   d.on = name;
   d.refused.clear();
+  ++d.ground_rev;
   publish_worlds(true);
   return true;
 }
+
+std::uint64_t SceneWorld::ground_rev() const noexcept { return _impl->ground_rev; }
 
 void SceneWorld::publish_worlds(bool force) {
   impl &d = *_impl;
@@ -1885,11 +2035,8 @@ void SceneWorld::publish_worlds(bool force) {
           std::find(w->nodes.begin(), w->nodes.end(), node) != w->nodes.end() ? "1" : "0");
   std::string summary;
   if (ready && d.grid_cell > 0.0) {
-    for (const std::string &node : w->nodes) {
-      std::shared_ptr<const cvc::nav::world_grid> g =
-          grid(node, d.grid_cell, d.grid_half, &d.warnings);
-      if (!g)
-        continue;
+    if (std::shared_ptr<const cvc::nav::world_grid> g =
+            grid_of_world_on(d.grid_cell, &d.warnings)) {
       put("grid.rows", std::to_string(g->rows));
       put("grid.cols", std::to_string(g->cols));
       put("grid.cell", num(g->cell()));
@@ -1900,7 +2047,6 @@ void SceneWorld::publish_worlds(bool force) {
          << (100 * occupied / std::max<std::size_t>(1, std::size_t(g->rows) * g->cols))
          << "% blocked";
       summary = os.str();
-      break;
     }
   }
   put("grid.summary", summary);
@@ -1927,25 +2073,36 @@ std::uint64_t SceneWorld::follow(const cvc::world_clock &clock,
                                  const std::function<void()> &after_step,
                                  const step_hook &before_each, const step_hook &after_each) {
   impl &d = *_impl;
-  sync(&d.warnings);
+  // What the clock times, on the clock this world steps on (OW5q). Deferred, publish_due() syncs
+  // on the host's thread instead, on the host's clock, which a world_worker's holon follows tick
+  // for tick.
+  if (!d.deferred)
+    sync(clock, &d.warnings);
+  // Deferred, the world's own capture follows each step a holon runs (it gives no after_step).
+  const std::function<void()> &capture = after_step || !d.deferred ? after_step : d.capture;
   if (!d.follower) {
     d.follower = cvc::clock_follower::for_step(clock, d.world->config().fixed_dt);
-    // The world's steps follow the clock from here: the storms in its air are read at the clock's
-    // time, as the drawn ones are (StormWindFlow's offset), however late it anchored.
+    // The world's steps follow the clock from here, and so does its field time, as world::follow
+    // anchors it: its water's waves are read at the clock's time (the step ending on tick T at
+    // T x fixed_dt), as the drawn sea is, however late it anchored. So a holon's client reads the
+    // relay's waves at a tick from the tick alone (OW5l). The storms in its air are read at the
+    // clock's time too (StormWindFlow's offset, now 0 from here).
+    d.world->set_field_time(clock.t());
     d.clock_offset = clock.t() - d.world->field_time();
     sync_wind();
-    if (after_step)
-      after_step();
+    if (capture)
+      capture();
     return 0;
   }
   const std::uint64_t last_tick = d.follower->last_tick();
   const std::uint64_t n = d.follower->take(clock);
   // A world that stops (physics off, or the clock held where it was) shows the telemetry of where
-  // it stopped: what the rate left unwritten since, written once.
+  // it stopped: what the rate left unwritten since, written once. Not deferred: then the steps run
+  // on a world_worker's thread and only publish_due() writes, on the host's.
   const bool held = clock.t() == d.followed_at;
   d.followed_at = clock.t();
   const bool off = n > 0 && !d.stepping();
-  if ((off || (n == 0 && held)) && d.telemetry_tick != d.world->tick()) {
+  if (!d.deferred && (off || (n == 0 && held)) && d.telemetry_tick != d.world->tick()) {
     if (d.vehicles)
       d.vehicles->publish(true);
     d.publish_stats(true);
@@ -1986,6 +2143,8 @@ std::uint64_t SceneWorld::follow(const cvc::world_clock &clock,
     bool gust = false;
     for (const auto &wf : d.weathers)
       gust = wf->switch_gust(tick) || gust;
+    for (const auto &wf : d.weathers) // a steering wind or time scale changed live (F4)
+      gust = wf->switch_steering(tick) || gust;
     if (gust)
       sync_wind();
     d.wake_in_fronts(tick, clock.fixed_dt());
@@ -2012,23 +2171,53 @@ std::uint64_t SceneWorld::follow(const cvc::world_clock &clock,
       d.step_history_text.erase(0, comma == std::string::npos ? comma : comma + 1);
     }
     // A view draws between the last two ticks, not the first and the last of a batch.
-    if (after_step && i + 1 >= n)
-      after_step();
+    if (capture && i + 1 >= n)
+      capture();
   }
-  if (n > 0) {
-    // What changes every step at the telemetry rate (telemetry_due), the rest each frame; the
-    // vehicles first, so a watcher of the stats sees them written, and their list (a spawn, a
-    // removal) at once, with the lines that list them.
-    const bool due = d.telemetry_due();
-    const bool listed = d.vehicles && d.vehicles->publish(due);
-    d.publish_stats(due || listed);
-    if (due)
-      d.telemetry_tick = d.world->tick();
-    for (const auto &b : d.boats)
-      b->publish();
-    for (const auto &wf : d.weathers)
-      wf->publish();
+  if (n > 0 && d.deferred)
+    d.unpublished += n; // publish_due() writes them, on the host's thread
+  else if (n > 0)
+    publish_steps();
+  return n;
+}
+
+void SceneWorld::publish_steps() {
+  impl &d = *_impl;
+  // What changes every step at the telemetry rate (telemetry_due), the rest each frame; the
+  // vehicles first, so a watcher of the stats sees them written, and their list (a spawn, a
+  // removal) at once, with the lines that list them.
+  const bool due = d.telemetry_due();
+  const bool listed = d.vehicles && d.vehicles->publish(due);
+  d.publish_stats(due || listed);
+  if (due)
+    d.telemetry_tick = d.world->tick();
+  for (const auto &b : d.boats)
+    b->publish();
+  for (const auto &wf : d.weathers)
+    wf->publish();
+}
+
+void SceneWorld::set_deferred(bool on, std::function<void()> capture,
+                              std::function<void()> restarted) {
+  impl &d = *_impl;
+  d.deferred = on;
+  d.capture = on ? std::move(capture) : nullptr;
+  d.restarted = on ? std::move(restarted) : nullptr;
+  if (!on && d.unpublished > 0) { // what ran deferred is published now
+    d.unpublished = 0;
+    publish_steps();
   }
+}
+
+bool SceneWorld::deferred() const { return _impl->deferred; }
+
+std::uint64_t SceneWorld::publish_due(std::vector<std::string> *warnings) {
+  impl &d = *_impl;
+  sync(warnings ? warnings : &d.warnings);
+  const std::uint64_t n = d.unpublished;
+  d.unpublished = 0;
+  if (n > 0)
+    publish_steps();
   return n;
 }
 

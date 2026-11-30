@@ -71,7 +71,7 @@ Checked against master 797ba4d9; the lab's rows, from "Vehicles and their naviga
 | Part | Today | Where |
 |---|---|---|
 | World geometry | A world document (WD1). `arisrv` runs `cvc://worlds/default.ari` (a 20 m ground plane and a 1 m reference box), `--scene large` runs `cvc://worlds/large.ari` (a 100 m plane and 24 meshes, the built-in bunny), and a `--doc` whose document has a `scene:` is the world instead. The relay publishes it in one revision at start-up. The C++ twins `default_world()` / `large_world()` are the fallback when the file can't be found; a test pins each equal to its document. | `src/cvc/ariadne/worlds/`; `room_world_from_scene`, `write_room_world` in `src/cvc/ariadne/conference/room_scene.cpp`; `src/arisrv/main.cpp` |
-| Wire format | Scalar leaves under `conf.rooms.<room>.scene.{epoch, at, rev, env.*, objects.<id>.*}`: a subset of the document's `Scene` / `SceneNode` / `SceneLight`. Meshes go by `source.uri`. Removal is soft (`present = 0`). The scene is a revisioned section (§3): `rev` is written last, beside its writer's `epoch`, and `at` is 0 (it applies on arrival). Each light, object and fit carries the epoch it was written in, so a reader skips what an earlier relay left behind. | `inc/cvc/ariadne/conference/room_scene.h` |
+| Wire format | Scalar leaves under `conf.rooms.<room>.scene.{epoch, at, rev, env.*, objects.<id>.*}`: a subset of the document's `Scene` / `SceneNode` / `SceneLight`. Meshes go by `source.uri`. A removed entry is deleted from the tree (deletes replicate since transfix/libcvc#1473); a reader takes only entries with `present = 1`, which a write sets last. The scene is a revisioned section (§3): `rev` is written last, beside its writer's `epoch`, and `at` is 0 (it applies on arrival). Each light, object and fit carries the epoch it was written in, so a reader skips what an earlier relay left behind. | `inc/cvc/ariadne/conference/room_scene.h` |
 | Look | The world's (Q1, WD1). The world document declares the light rig and the shadows, and the relay publishes them through `scene.env.lights.*` and `scene.env.shadows.*`, which now carry a rig's tuning knobs (stage, key, fill, back, warmth, environment, ambient, wash, sun) and the shadows' re-bake interval. The conference document has no `scene:` block. | `default_room_rig`, `write_scene_env` in `room_scene.cpp`; `src/cvc/ariadne/worlds/default.ari` |
 | Who writes the scene | Only the relay. A client may write only its own participant subtree (bound writes, default on). | `room_write_gate.h` |
 | Client realization | `room_view` rebuilds the scene from the tree whenever the scene's stamp moves (a new `rev`, or a restarted relay's under a new `epoch`), with the same realizer a document's `scene:` uses. The holon's physics statics follow the same stamp. | `src/cvcGL/ariadne/room_view.cpp` (`sync_scene`) |
@@ -227,7 +227,7 @@ revision, written last, exactly as `avatars.policy` does today.
   the epoch tells them apart, and a new one replaces the old run's schedule. The room scene is
   stamped the same way, so such a client rebuilds its drawn room and its physics statics.
 - **A client keeps what an old relay wrote.** A snapshot deletes nothing, and the new relay never
-  soft-removes an id it never knew, so a client that outlived a relay still holds that relay's
+  removes an id it never knew, so a client that outlived a relay still holds that relay's
   objects and lights. Lists that a reader takes `count` entries of (the rules' sections) are
   immune. Entries keyed by id are not: the scene stamps each light, object and fit with the epoch
   it was written in, and a reader takes only the entries of the scene's own epoch (unstamped ones
@@ -446,6 +446,18 @@ already holds the world should download nothing.
   loaded a world once doesn't fetch it again.
 - **Live edits list changed hashes** in the section revision that carries them, so a client fetches
   only what changed.
+- **As built (OW5k, a pack as a directory):** `cvc::ariadne::world_pack` (world_pack.h) is a
+  directory with an index, `world-pack.index` at its root: one line per file,
+  `<sha256> <size> <path>`, the path relative to the root. `write_world_pack_index` writes one for
+  every file under a directory. A client is pointed at packs by `CVC_WORLD_PACKS` (directories,
+  separated as PATH's are) or `world_replica::add_pack`. When the room's document URI does not
+  give the relay's bytes here, the replica finds the document by the SHA-256 the room names
+  (`room_world_source`), in the first pack that lists it and whose files all match its index
+  (`world_pack::verify`: each file's size and SHA-256). It builds the world from there, and the
+  document's assets resolve inside the pack. A pack with a file that differs from its index is
+  refused, and the replica's status says which file (`AriadneOneWorld`). Still to come: packs from
+  a cvcpkg package or an archive at a URL, a viewer document's and a command-line flag's packs,
+  the relay deployed with a pack, the manifest's priorities, and fetching from the relay.
 
 ## 13. Private rooms: end-to-end encrypted, the relay only forwards
 
@@ -592,10 +604,11 @@ its own world document.
     navigator of their own on the grid; `physics.stats.vehicles` names each one's plant; cvcGL
     poses a box look's wheels where its plant has them. A spawn may name a plant of its own
     (`entity_spec::plant`), as a gym's agents do (L4).
-  - Looks: a humvee is the vehicle-humvee package's `Humvee.glb` when it is installed (found under
-    the cvcpkg prefixes, oriented and scaled to the chassis as the nav demos do it), else its
-    chassis box in the entity's colours with a cabin and wheels; `look: { model: | file: |
-    asset: }` names another mesh.
+  - Looks: a humvee is the vehicle-humvee package's Humvee when it is installed (found under the
+    cvcpkg prefixes): in parts, its wheels turning, where the package has its `humvee/` parts
+    (1.0.0+cvc.5 on; ARIADNE.md, "A model in parts"), else the one-piece `Humvee.glb`, oriented
+    and scaled to the chassis as the nav demos do it; else its chassis box in the entity's colours
+    with a cabin and wheels. `look: { model: | file: | asset: }` names another mesh.
   - Controllers: `nav@1` (with a policy per entity, by `policy_library`), `none`, or `external`.
   - Intents (L2a, built 2026-11-14): any entity takes a wanted steer and acceleration that
     replaces or blends with its controller's command (`sim_world::override_command`, which takes
@@ -798,7 +811,7 @@ asset delivery, **E** = end-to-end encryption.
 | RM2 | **Rooms made at run time,** by server programs and by participants where the rules allow. | RM1, S0 | S |
 | CF1 | **The features sections** and server tokens in `requires:`. | RM1 | S |
 | CF2 | **The stock conference components** under `cvc://conference/`; the example documents become layouts over them. | CF1 | M |
-| AD1 | **Assets by hash** in the manifest, with size and priority; the lookup order (bundle, cache, pack, relay); world packs from a cvcpkg package, an archive at a URL or a directory, each read through its index. | WD1 | M |
+| AD1 | **Started** (2026-11-23, OW5k: a pack as a directory with its index; a client finds the relay's document in one by its hash). **Assets by hash** in the manifest, with size and priority; the lookup order (bundle, cache, pack, relay); world packs from a cvcpkg package, an archive at a URL or a directory, each read through its index. | WD1 | M |
 | AD2 | **Fetch by need:** colliders first, cells near the client, coarse before fine; stand-ins; the browser's content cache. | AD1, WD9 for cells | M |
 | E0 | **Keys:** X25519 identity and prekeys signed by the device key, the key directory on the relay, safety numbers, the libsodium recipe. | — | M |
 | E1 | **Encrypted direct messages:** X3DH and the Double Ratchet; `chat.ari` gets txwtf's lock. | E0 | M |
@@ -821,7 +834,7 @@ each builds what a WD phase needs.
 | L3b | **Built** (2026-11-16). **Boats as world vehicles, and spawns by medium.** `plant: dynamicboat` (launch, jonboat) on the world's water (a water node's field, else a still one at the water's level), its navigator on the inverse grid; the grid's water layer (`nav::world_grid::water_depth`, `nav::medium_grid`); each archetype's medium from its plant, and `world: spawns:`' `ford_depth`, `keel_clearance` and `shore_clearance`, so cars never start in a lake and boats only in water deep and open enough (§14, "Boats and spawns by medium"). | WD3 | M |
 | L4 | **Built** (2026-11-12). **The gym:** reset, step, observe, reward, episode logs, headless; `pycvc_gl.cars` moves onto it. As built: `WorldGym` (C++, and `pycvc.WorldGym`), one app per gym, the clock paused so only `step()` steps it; `reset(seed)` rebuilds the world and spawns the agents with every draw seeded; `step(steer, accel)` is a navigator tick (NaN: nav@1 drives); the observation as flat arrays (pose, goal, contacts per physics step, out of the world, ray ranges, envelope); a reward of the user's; a log per agent per step (CSV, numpy); `GymCars` and `--gym` put `pycvc_gl.cars`' controllers on it; `world_gym.ari` and `world_gym.py` are the example. | — | M |
 
-The one-world phases, **OW0** to **OW7**, are in §18.
+The one-world phases, **OW0** to **OW9**, are in §18.
 
 **The first cut is WD0 + WD1** for the relay, and **L0** for the lab, which can run beside it. E0
 and E1 need neither and can start any time. WD1 needs S0, which transfix/libcvc#1046 builds with
@@ -980,6 +993,102 @@ stream (WD3), and nothing collides them. Q9's proposal (`WorldVehicles` as the e
 - **Local is the same.** A lab, a gym or a demo with no relay runs a server-role holon in its own
   process: the same world, the same entities, the same code path as the relay. `WorldGym`,
   `HostCars` and the GRL-SNAM hosts move onto it.
+- **As built (OW7, first part: a drawn host's world on a worker; the fleets roadmap's D3).**
+  `cvc::ariadne::world_worker` attaches a scene's `SceneWorld` to a server-role holon of its own
+  (physics on, at the world's rate, `holon_config_at`) and steps it on a thread: the holon's clock
+  is lockstep, and the thread runs it one quantum at a time behind the host's clock, tick for
+  tick, so the world takes the steps the host's own `follow()` would. The world is deferred
+  (`SceneWorld::set_deferred`): a step writes no key, since a state subscriber runs on the thread
+  that writes, and the host calls `publish_due()` (its syncs and telemetry) under the lock the
+  steps take. The host holds that lock for its frame, and the worker yields to a waiting host
+  between steps. A restart (the clock back to tick 0) anchors the world on the holon's clock again
+  at once. A world behind its clock by the scene's `clock: { max_lag }` (0.25 s by default, at 1x
+  and growing with the speed) holds the host's clock (`SceneClockDriver::hold`). On the frame's
+  thread, as every single-threaded host (native or browser) steps it, the same setting is the
+  catch-up one frame may run, so a document bounds its world's lag the same way on every host. arigl runs it with `--world-thread` (`AriRuntime::set_world_thread`);
+  the frame publishes and draws from the poses the worker captured. Tests:
+  `AriadneWorldWorker.StepsTheWorldAsTheHostsFollowWould` (24 kinematic and 4 Jolt vehicles,
+  through a restart, the same poses bit for bit as the host's own follow, the per-entity keys
+  written on the host's thread) and cvcGL's `test_world_worker_drawn` (bodies and their drawn
+  poses as the frame's own follow leaves them). Measured on arigl with 200 kinematic vehicles at
+  3.6x, alternating runs: 58.3 ms a frame against 66.4 on the frame's thread, the world at 3.6x
+  both ways; the rest of the frame is drawing 200 vehicles (the fleets roadmap's FL2). Not yet:
+  avatars and participants in that holon (relay-less arigl has none), the `scenes:` entries'
+  worlds (they step on the frame's thread), the gym and the GRL-SNAM hosts on it, and the drawn
+  host as the holon's client (OW5's entity playout). The fleets roadmap's entity view (FL2,
+  `entity_view.h`) draws a world's vehicles at scale in both holons: a scene's own world, posed
+  by the physics binding whether the frame or this worker steps it, and a relay's entities on a
+  client, posed where its `entity_playout` shows them (`room_view`).
+- **As built (OW7a, the gym in a local server-role holon).** `WorldGym` runs its world in a
+  server-role holon of its own (`WorldGym::local_holon`), as a relay runs its world: physics on, at
+  the world's rate (`holon_config_at`), its clock lockstep, so each step advances it one physics
+  step at a time and the world takes the steps the gym's own clock gave it. The runtime steps it no
+  more (`set_world_external`). A reset lets the holon go while the restart replaces the physics
+  world, then attaches it again at tick 0. Run in the holon or on the gym's own clock
+  (`gym_options::holon` off), every body's state is the same at the end of two episodes, to the
+  bit, and the same on every run (`AriadneWorldGym`). `GymCars` (pycvc_gl.cars), and the GRL-SNAM
+  hosts on it, run on the holon through it.
+  - **People.** `gym_options::people` puts avatars in the world at each reset (`gym_person`:
+    standing, or walking at a pace along a heading), bodies beside the cars as on a relay: the
+    holon drives them and hands them to the navigators to steer around (OW4). The observation has
+    their feet and velocity (`gym_observation::person_*`). A car commanded straight at a person
+    standing 15 m ahead touches them and carries them off (35 m in 7 s); a car on nav@1 to a goal
+    past a person keeps at least 2.9 m from them (centre to feet), touches no one and gets to its
+    goal; a walker at 1.2 m/s covers 8.3 m in 7 s.
+  - **A person hit is a person's.** The holon tells the vehicles which bodies are its avatars
+    (`WorldVehicles::set_people`, with the movers), so a chassis's contact with one is a
+    person's (`entity_info::person_contact`), not an obstacle's, on a relay as in the gym: the
+    gym's `hit_person`, a collision for its reward.
+  - **From Python.** `pycvc.WorldGym(..., people=[{x, y, yaw, walk}], holon=True)`, and
+    `GymCars(..., people=...)` through it; the observation dict has `people`, `person_*` and
+    `hit_person` (`test_pycvc_gym.py`: the car hits the person, not an obstacle, and shoves them).
+- **As built (OW7b, the relay hosting the traffic world with people among its cars).** Composed
+  as arisrv's main composes it (the server document `traffic.ari` at the room's 120 Hz, the server
+  holon running its world, the runtime stepping it no more), without the transport: six people
+  walk the streets at 1.4 m/s for a minute, crossing intersections, among its 18 cars on nav@1.
+  All 18 drive (`ServerDocumentTest`). It found that a navigator only steered around a person
+  (its separation, a nudge of its carrot) and never braked for one in its lane: a truck at its
+  9 m/s ran into a person crossing ahead and carried them off at its speed (25 tick-frames of
+  car-person contact a minute, all at speed; the closest a car came, 0.5 m centre to feet). Not
+  run live: arisrv needs gRPC, which the Windows workstation's build lacks, so the live check
+  (arisrv with `cvc://worlds/traffic.ari` and arigl clients walking) waits for a host with it.
+- **As built (OW7c, cars brake for people).** The navigator brakes for a person in its lane
+  (`cvc::nav::sim_world::set_people`, `people_brake`), after the drive, keeping the drive's
+  steering: its lane is its half-width (its footprint's rr) and the person's radius, widened by
+  how far a person walking at up to 1.5 m/s gets while it stops (a 0.3 s reaction and its
+  braking); its front a wheelbase and its half-width ahead of its rear axle. It brakes as hard as
+  stopping 1 m short needs, up to its braking (a plant's, or the kinematic arm's a_max, the tick
+  run again from its start at the drive's turn), and holds a stop while the person is there. A
+  vehicle a participant or a gym commands is its commander's to brake (an override_command), as
+  is a parked one. `WorldVehicles` hands each fleet the holon's avatars as people with the movers
+  (`set_brake_for_people`, on by default). Off, or with no people, the navigator is byte-unchanged.
+  In the traffic world with six people for a minute: no car touches a person while moving (0
+  touches over 1 m/s; the fastest car at a touch 0.12 m/s, the closest 1.44 m centre to feet),
+  where steering alone ran into one at 9 m/s; all 18 cars still drive (`ServerDocumentTest`). The
+  touches left are people walking into a car stopped for them: the test's people walk straight on
+  whatever is in the way, and one stood against a stopped car most of the minute (15.8 m walked;
+  the median 63 m). In the gym a car on nav@1 still keeps 3.1 m from a person and reaches its goal,
+  and a car the gym commands still hits one.
+- **As built (OW7d, scripted people step around cars; the live check).** A scripted person walks
+  round a car in their way (`cvc/ariadne/people_walk.h`, `walker_velocity`): against each car's
+  footprint grown by their radius and a margin, in the car's frame and by their motion relative to
+  it, a moving car in their path over the next 2 s is waited for, or stepped out of the lane of
+  when standing would be reached; a stopped car across their way is walked round its nearer end,
+  one along their way passed on its nearer side. `WorldVehicles::footprints()` gives the cars as a
+  walker sees them; the gym's walking people take their way from it before each step. In the
+  traffic world for a minute with the cars braking: car-person touches go from 79 to 0, none while
+  a car moved, the closest 1.12 m centre to feet, and the person who walked least walked 53.9 m
+  (15.8 m walking straight on); all 18 cars drive (`ServerDocumentTest`, three runs: both, braking
+  alone, steering alone). In the gym a person walking at a car parked across their way passes it
+  1.96 m off their line, untouched (`AriadneWorldGym.PeopleAreInTheGymsWorld`).
+  **Live:** the Windows workstation builds `arisrv` with gRPC now, from cvcpkg's grpc 1.68.2 and
+  protobuf 28.3 (`cvcpkg install grpc protobuf --link shared`, `CVC_ENABLE_GRPC=ON`). `arisrv
+  --doc cvc://worlds/traffic.ari` runs the world at 120 Hz with its 18 vehicles as the room's
+  entities; one arigl client over gRPC walks its avatar back and forth, another over WebSocket
+  stands and joins twice: both build the world document, see each other, and between the second
+  client's two snapshots the cars have driven on (one truck gone, three rovers arrived) and the
+  walker has walked into its view. Arigl's snapshot is checked by eye; the relay's poses are not
+  read by the test document (its state is under its own prefix).
 
 ### 18.3 Contact
 
@@ -1106,10 +1215,11 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   0.007 mm and 0.025 mrad of the relay's Humvee on dynamic4w over the same 9 s, its box within
   0.5 mm of the relay's height and 0.7 mrad of its chassis's attitude (`AriadneOneWorld`); the
   holon predicts it with nothing to correct, and corrects a 1.5 m push exactly (`HolonVehicleTest`).
-- **Still to come:** a boat predicted (it needs the water), played out until then. A wall or
-  another vehicle is the relay's correction (a client's dynamic model touches nothing; a jolt
-  model touches only the statics). For the statics: a document the client does not ship with fetched as a world pack
-  (section 12).
+- **Still to come:** for the statics: a document the
+  client does not ship with, from a pack it was pointed at (OW5k: a directory), or fetched from
+  the relay (section 12). A day-night cycle, set on the world clock or against the system clock,
+  is FLEETS_AND_NIGHT_ROADMAP.md's NL5; a connected client takes the server's time of day, which
+  OW5q's `shown_clock` already carries to what it draws (Joe, 2026-11-24).
 - **As built (OW5f, the relay's world followed):** the relay publishes what its document has on
   (`room_world_on`: `conf.rooms.<room>.world_on`, `publish_world_on`, written when it changes):
   the scene's world that is on, and the params each generated_world node of it (of the scene,
@@ -1169,6 +1279,229 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   its ride height is within 3-5 mm, and its pitch and roll within 0.02 rad (a sample does not
   carry them; `AriadneOneWorld`). Two models on the same statics agree exactly, and a 1.5 m push
   is corrected at the next sample (`HolonVehicleTest`).
+- **As built (OW5j, boats):** the boat a participant drives (`dynamicboat`) is predicted too. The
+  relay runs it on `dyn_boat_plant`: its hull a body in the world that the water's field floats and
+  drags, its driver turning the navigator's command into a throttle and a rudder every world step.
+  The room's entities carry it as they carry the other plants (`WorldVehicles::dynamics`; the boat
+  is its preset with its mass and top speed, `boat_desc_of`). A client's `dynamic_vehicle_model`
+  runs the same plant in a Jolt world of its own made as for a jolt vehicle, with the holon's
+  statics and their water. The water comes with the statics (`world_replica::water`,
+  `holon::set_statics`): the replica's world's fluid fields (a water node's), else the still water
+  the relay adds for its boats over the grid's lake (`boat_still_water`, which `WorldVehicles`
+  now calls too). The boat's state is that world, saved each step, and the driver's memory, which
+  the save does not hold (its speed and rudder trims, the acceleration it last measured, the
+  command it holds: `dyn_boat_plant::remember` and `resume`). A boat goes on the water at its
+  first sample over water deep enough for it (`dyn_boat_plant::attach`); until then, and without
+  water, it is played out. With the relay's sample every 4 ticks, each finds the model within
+  0.8 mm and 0.08 mrad of the relay's launch on a still lake, afloat within 0.03 mm of its height
+  and 5 mrad of its pitch and roll (`AriadneOneWorld`). Two models on the same water agree
+  exactly, and a 1.5 m push is corrected at the next sample (`HolonVehicleTest`). A sea's waves
+  came with OW5l.
+- **As built (OW5l, a sea's waves):** the relay's world reads its water's waves at the clock's
+  time: `SceneWorld::follow` sets the world's field time to the clock's at its first call, as
+  `world::follow` does, so the step ending on tick T reads the sea at T x fixed_dt however long the
+  holon ran before the world was attached. (Before, the field time counted from the world's own
+  first step, so a world attached late floated its bodies on other waves than the drawn sea, which
+  is drawn at the clock's time.) A client's boat model sets its world's field time to the sample's
+  tick x fixed_dt (`dynamic_vehicle_model::at`; the holon passes the server's tick), and each step
+  adds fixed_dt, so it reads the same waves at the same tick. On a lake with a 14 m/s wind sea
+  that heaves the relay's launch 0.71 m, each sample finds the model within 2.2 mm of it and
+  6.4 mm of its height; a model reading the waves half a second off is 171 mm off its height
+  (`AriadneOneWorld`). A model starts at rest, level, where the relay's hull may already be
+  pitching on a wave (the driver's pose carries its heading alone), so its attitude is up to
+  145 mrad off in the first second; the same waves bring it within 23 mrad of the hull's pitch and
+  roll, and 1.4 mrad of its heading, from then on. The replica's water is its document's: a sea
+  the relay's storms change on the clock's periods (a weather node) came with OW5q.
+- **As built (OW5m, a vehicle's attitude in its pose):** the pose stream carries an entity's
+  chassis's attitude and vertical speed when its chassis is a body in the relay's world (a jolt
+  vehicle's, a boat's hull, a dynamic plant's box), for the room's entities the relay streams
+  (`conference::entity_pose_subjects`, which every client draws them by) and for a driver's pose
+  alike (`entity_ride`); before, a turn about z alone. So a client draws
+  the room's vehicles pitched and rolled as they are, and a jolt or boat model takes its chassis's
+  pitch, roll and vertical speed from each sample (`dynamic_vehicle_model::at`), its spin still the
+  predicted one (the stream does not carry it). A sample with a heading alone, an older relay's,
+  keeps the predicted pitch and roll (`HolonVehicleTest`). The driver's pose is within 4e-8 rad of
+  the hull's attitude. On the waves of OW5l the model is within 7.9 mrad of the hull's pitch and
+  roll from its first sample (145 mrad before) and 2.6 mrad from the second second, and within
+  4.7 mm of its height; the jolt Humvee within 3.7 mrad (17.5 before) and 0.4 mm of its height
+  (`AriadneOneWorld`). A model reading the waves half a second off now drifts only 18 mm from the
+  hull's height between samples, since each puts it back. The driver's drive axes read the
+  pose's heading whatever its tilt (holon's `heading_of`).
+- **As built (OW5n, a vehicle's spin and steering in its pose):** the pose stream carries each
+  entry's angular velocity (mrad/s) and a vehicle's steering angle (microradians), as differences
+  like the rest (`PoseEntry.wx, wy, wz, steer`; `PoseSnapshot.carries`, whose kCarriesMotion bit a
+  relay before OW5n leaves 0, so its zeros read as not known rather than not turning). The relay
+  fills them from the chassis body (`entity_ride`) and the plant's steering (`entity_info::steer`,
+  `holon::steer` for a driver), and a client's sample carries them (`pose_sample::steer`) through
+  `holon::apply_authoritative` to `dynamic_vehicle_model::at`: the dynamic plants take the
+  steering angle and the yaw rate, dynamic4w the roll and pitch rates too, a jolt or boat model
+  its chassis's spin. A dynamic4w model also takes its suspension's pitch, roll and heave from the
+  sample (the relay's box's attitude, OW5m; the heave from the box's height, `dyn_4w_plant::
+  box_pose` inverted); its heave rate stays the predicted one, since the pose's vertical speed is
+  the box's after the relay's step under gravity. A client that starts predicting a vehicle the
+  relay is already driving starts it as the relay has it, not level, still and with its wheels
+  straight: joining a four-wheel Humvee mid-turn through the pose stream, its model is within
+  0.7 mrad of the chassis's pitch and roll and 0.3 mrad of its heading (94 to 98 and 10.5 before;
+  24 to 25 and 10.4 with the attitude alone), and within 2 mm of its height in the stream's
+  millimetres (`AriadneOneWorld`); a sample places the holon's model with the relay's steering and
+  yaw rate (`HolonVehicleTest`). The jolt Humvee is now within 1.1 mrad of its chassis's attitude
+  (3.7 before) and the boat on OW5l's waves within 3.6 mm of the hull's height (4.7 before); a
+  boat model reading the waves half a second off drifts 8 mm between samples, a second off 15 mm.
+- **As built (OW5o, the room's vehicles in the car a client drives):** a jolt or boat model's
+  world holds a box for each of the room's vehicles the client shows (`dynamic_vehicle_model::
+  hold_obstacles`, from the holon's held entities: `holon::held_obstacles`), so the car the client
+  predicts meets them as the relay's meets those vehicles, instead of driving into them between
+  samples. Before each step each box is put where its vehicle is to be at the step's end, on from
+  where it was shown along its velocity, as the walker's world holds them. A vehicle the relay
+  moves as it will (the kinematic plant's box) is a kinematic box; one the relay's world can push
+  (a jolt vehicle, a dynamic plant's box) a body of its mass (`room_entity::dynamics`, passed to
+  `holon::hold_entity`), put where it is shown before each step, so the car shoves it as the
+  relay's does. The boxes are made with the model's world (`jolt_vehicle_world::obstacle_room`:
+  one for each vehicle held and two more of each size and mass), since its saved states must keep
+  the same bodies; a box no vehicle holds waits out of the way. When more come into view than it
+  has room for, the holon makes the model again with room, the vehicle where it is, as a change of
+  statics does (`holon::vehicle_rebuilds`). The relay's car at full throttle into a parked
+  vehicle: the client's model, sampled every 4 ticks through the pose stream, is within 3.9 mm of
+  it at each sample holding the parked vehicle's box, 50 mm without (a kinematic-plant vehicle);
+  4 mm and 21 mm for a parked jolt Humvee the car shoves 4 m (`AriadneOneWorld`). The car a holon
+  predicts stops at a held vehicle and drives through one it does not hold (`HolonVehicleTest`).
+  A vehicle is held where it is shown, its playout's delay behind the relay; a parked one is
+  where it is. Avatars are not held yet: they could be bodies of their 70 kg as the relay's are,
+  less the walker that pulls one back toward its intent. The dynamic plants' models still meet
+  nothing, though the relay's boxes for them are bodies whose collisions go back into their
+  plants.
+- **As built (OW5p, the room's avatars in the car a client drives):** a jolt or boat model's
+  world holds each peer on foot too (`holon::held_obstacles`): a box of the avatar body's size and
+  mass (0.5 x 0.5 x 1.7 m, 70 kg) upright over its feet where the client shows it, frictionless as
+  the relay's avatar is, so the car the client predicts knocks it aside and is slowed by it as the
+  relay's is. A peer aboard a vehicle the room shows (its driver, or the vehicle that is its body)
+  is not held, its pose being the vehicle's (`holon::set_aboard`, from `client_pump`). Every box
+  with a mass is frictionless now: a vehicle shoved along rolls on its wheels. A box with a mass
+  the step knocked off where it is shown (more than 0.1 m or 0.5 m/s) is left to the model's world
+  until where it is shown catches up with it: shown a playout's delay behind the relay, it would
+  otherwise be put back where it stood before the knock and knocked again every step. Within reach
+  of the chassis it stays so; clear of it, it is put back after a second whatever. The relay's car
+  at full throttle into a standing avatar: the client's model, sampled every 4 ticks, is within
+  3.9 mm of it at each sample holding the avatar's box, shown where the relay has it or 12 ticks
+  behind, and 4.9 mm without (`AriadneOneWorld`); the 70 kg barely slows a 2.7 t Humvee, so the
+  box matters most to what the car does to the avatar. The parked jolt Humvee OW5o's car shoves,
+  shown 12 ticks behind: 9.0 mm holding its box, 21 mm without (before this, holding it was worse
+  than not: put back each step where it stood, it was hit again and again). A knocked avatar's
+  box has its walker (`vehicle_obstacle::walk_force`, the policy's force_max): pushed back toward
+  the velocity it is shown at with up to that force each step, upright, as the relay's walker
+  pushes the avatar toward its intent; knocked ahead by a car that then brakes, it is at worst
+  0.50 m from the relay's avatar (most of it the playout's delay), 2.17 m without. The car a holon
+  predicts ends 0.17 m short of where it gets with no one there, and exactly there with the peer
+  aboard (`HolonVehicleTest`). The avatar's mass is the rules' avatar body's, as every avatar's
+  is on the relay (`holon::set_mass` is not used by a host).
+  A dynamic or dynamic4w model meets the room too. Given the statics or room for the room's
+  boxes, its plant's chassis box is in a world of its own with them (`dynamic_vehicle_model::
+  meets_world`; dyn_bike_plant's and dyn_4w_plant's `options.physics`), and what it hits goes
+  back into the model as on the relay; the world is saved with the model's state
+  (`dynamic_vehicle::world`) for the holon's replay. Touching the ground is not a hit:
+  `avatar_static::ground` marks it as the relay's world does (`SceneWorld::ground_bodies`: the
+  world on's ground bodies, a generated world's terrain; the room scene's plane), and
+  `avatar_world::ground_bodies` hands it to the plant. A model made without a world has no room,
+  so the first vehicle or avatar held makes it again with one. The relay's dynamic or dynamic4w
+  car at full throttle into a parked kinematic-plant vehicle: within 0.6-0.7 mm of it at each
+  sample holding the parked vehicle's box, 375 mm without; into a standing avatar, 0.6-0.7 mm and
+  5.4 mm (`AriadneOneWorld`). The car a holon predicts on either plant stops at a held vehicle
+  and drives through one it does not hold (`HolonVehicleTest`).
+- **As built (OW5q, a sea the relay's storms grow):** with a scene wind and a weather node, a
+  storm's gust front moves the wind on the clock, and a water node's sea, which lags its wind,
+  takes a keyframe at most once a crossfade, its field going in after a clock tick it names
+  (`SceneColliders::from_tick`). Three parts:
+  - **On the relay's clock.** The sea's keyframes, the front in `wind.front` and a new storm-wind
+    peak were timed on the app's world clock, which nothing drives once a holon runs the document's
+    world on its own clock (`holon::attach_world`, arisrv's `set_world_external`): on the relay the
+    front never grew the sea. `SceneWorld::sync(clock)` now times them on the clock the world steps
+    on (`follow` passes its own; `WaterRuntime::tick`, `WeatherFriction::read_keys` take it). On a
+    holon's clock the storm lake's sea takes the same 3 keyframes as on the app's, and the crate
+    floats alike to the bit in all 1080 frames (1 keyframe and 600 frames apart before;
+    `AriadneSceneWeather`).
+  - **Published.** A sea lags its wind, and the front moved the wind before a client came, so a
+    client cannot grow the relay's sea from the document. The relay publishes each water node's
+    last keyframe with what it has on (`room_world_on`'s `seas`: the old and new keyframes' winds,
+    the crossfade, the count and the tick its field went in after; `SceneWaterKeyframe`,
+    `world_on_of`), to 17 digits so they come back to the bit.
+  - **Followed.** A client's replica makes the same sea from it (`WaterRuntime::follow_sea`,
+    `SceneWaterSeaClock::follow`: the keyframes' h0 and fetch maps from their winds, the old one's
+    after the first), in place of its own lag, and hands the holon the new water with that tick
+    (`world_replica::water_revision`, `water_from_tick`; `holon::set_water`). A boat's model keeps
+    the water by tick (`dynamic_vehicle_model::set_water`, the last 8) and floats each step on the
+    water of the tick it ends on (the world's field time tells the tick), so a replay from before
+    the tick floats on the water before it; a saved state carries the water it was saved on
+    (`jolt_vehicle_saved::water`), since a world restores only onto that sea. A water node's new
+    field no longer rebuilds the replica's statics: before, a document with a water node built them
+    again every frame, its field never counted as taken.
+  The relay's launch crossing a lake as a storm's front grows its sea (3 keyframes in 9 s): the
+  client's model, sampled every 4 ticks, is within 0.5 mm of its height, 0.1 mrad of its attitude
+  and 0.8 mm of its place following the relay's sea, and 2.5 mm, 0.4 mrad and 1.0 mm on its
+  document's; the client's sea is the relay's keyframe for keyframe (`AriadneOneWorld`). A model
+  given a 14 m/s keyframe from tick 130 floats as one without it to the bit up to there, 0.19 m
+  apart by tick 200, and replayed from tick 100 floats on the calm water again.
+  - **The air on the hull.** The replica's air (the scene's wind with the storms' fronts, a flow
+    field) goes to the boat's model with the water (`world_replica::water`, after the water), so
+    the storm wind blows on its hull as on the relay's; it is the relay's air to the bit at every
+    point and time checked, a front of over 8 m/s in it. On that lake, 0.7 mm off the launch's
+    place with it, 0.8 mm without (the launch, sampled every 4 ticks, feels little of it
+    between samples).
+  - **The relay's storms.** Its weather nodes' events (a live `weather.events`) and storm-wind
+    peak with the tick it went in after go in `room_world_on`'s `weathers`; the replica's weather
+    takes them at once (`WeatherFriction::follow`, `SceneWorld::follow_weather`: nothing steps
+    the replica's world to switch a peak in) and makes its air again, which the holon takes as
+    new water after that tick.
+  - **What the client draws, at the relay's time.** One key under the scene's state prefix,
+    `shown_clock` (`shown_clock.h`), is the time the scene is drawn at: every drawn node whose look
+    moves with time reads it in place of the app's world clock (the water's waves, the weather
+    node's storms, rain and lightning, the cloud sky's drift and morph, the forest's and a
+    generated world's foliage's sway, a wave_sea), and seeds it empty. A water node also shows
+    another host's sea through its `water.sea` key (a keyframe, `format_sea_keyframe`) in place
+    of its own lag (`scene_water_followed`); the drawn node, with a body or without, and
+    `WaterRuntime` both read it. arigl writes them each frame after `client_pump`
+    (`show_relay_seas`): `shown_clock` the relay's time as the holon counts it; each water node
+    of the relay's document its document has, the relay's keyframe; each weather node, the relay's
+    events and peak; and the sun, `lighting.key_azimuth` and `lighting.key_elevation` (the rig's,
+    which the clouds and the stage lighting are lit from), the relay's key light from the room's
+    scene env. No sun moves with time (there is no day cycle), so the relay's sun is the one its
+    document lights the room with, followed when it changes. The drawn water's field follows
+    `water.sea` at the next frame, and a storm alive at a shown time of 0 is gone 600 s on, 0 again
+    what the app's clock gave (`cvcgl_ariadne_physics`). Checked by hand with `arigl snapshot`: on
+    a lake, the same shown time draws the same image twice, another time other waves, and a
+    25 m/s `water.sea` a rougher, foamier sea; `lsystem_forest.ari` (forest, wave_sea, cloud sky)
+    draws the same image twice at one shown time and another at another. A generated world's
+    foliage was not rendered; the swarm's pulse and the vehicle studio's turntable keep the app's
+    clock (they are not the world's look).
+  - **The fetch map is the last keyframe's.** The relay's sea kept its fetch map when the open
+    fetch alone changed, where a client following the keyframe made the new one; it now makes it
+    again when the fetch moves too (`SceneWaterSeaClock::advance`). A sea followed from each of
+    its keyframes, through a stronger wind, a turn and a shorter fetch, is the grown sea's at every
+    one: the same h0, full fetches and fetch maps (33 keyframes; the last differed before).
+
+- **As built (OW5r, a sample corrects all of a vehicle's motion):** three gaps OW5n left.
+  - **A kinematic vehicle turns through its tick.** The relay's kinematic box goes on a line from
+    the bicycle's box at a navigator tick's start to its box at the end, its yaw too
+    (`move_kinematic`), so its velocity and yaw rate are the same all through the tick and the
+    pose's angular velocity is that rate. `kinematic_vehicle_at` now takes it: the box turns at
+    the sample's yaw rate through the rest of the tick, and the bicycle starts the next tick at the
+    heading the relay's has there. Before, the box went straight and the next tick started at the
+    heading the sample had, short of the rest of the tick's turn. A kinematic Humvee placed from
+    the relay's samples every 4 ticks (154 of 180 part-way through a 12-step tick), turning at up
+    to 1.47 rad/s: 2.3 mm off at a sample, 4.4 mm without the yaw rate (`AriadneOneWorld`); the
+    rest is the bicycle's speed at the tick's end, which one sample does not give.
+  - **A jolt vehicle's wheels at the relay's steering.** `world::set_vehicle_steer` puts a
+    vehicle's steering actuator at an angle (clamped to its lock), as if it had slewed there, and
+    a jolt model placed from a sample that carries the relay's steering puts its actuator there
+    (`dynamic_vehicle_model::at`). Joining the relay's jolt Humvee mid-turn: 0.31 mrad of heading
+    and 1.26 of attitude off at worst, 2.75 and 4.7 with its wheels straight.
+  - **A vehicle turned or sped up in place is placed again.** The holon placed a predicted vehicle
+    again only when the sample's place was more than `reconcile_tol` off; a heading a little off
+    with its place still close went on uncorrected, off the relay's line, until its place was
+    off. Now it is placed again also when its heading or velocity is off by more than
+    `holon_config::reconcile_yaw_tol` (0.01 rad) or `reconcile_speed_tol` (0.05 m/s)
+    (`holon::moves_as_predicted`). A sample at the predicted place turned 0.05 rad places it
+    again at the sample's heading; 0.005 rad leaves it; so does 0.5 m/s faster against 0.02
+    (`HolonVehicleTest`). The predictions that already agreed still have nothing to correct.
 
 ### 18.6 Driving a vehicle, and being one
 
@@ -1251,10 +1584,11 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 | OW2 | **Built** (2026-11-19, server side). **The holon runs the document's world.** `SceneWorld` on the holon's clock; avatars as bodies in it; `room_statics` replaced by the scene's bodies; vehicles beside the avatars, colliding. A test: a car shoves an avatar, an avatar stops a car. | L |
 | OW3 | **Started** (2026-11-19: the table and drivers, server side). **Generic entities.** One table; controller, driver and owner per entity; controller-shaped intents; participants own entities; one pose stream. | L |
 | OW4 | **Built** (2026-11-19). **Navigators avoid avatars.** Every entity a navigator doesn't drive is a foreign agent to it. | S |
-| OW5 | **Started** (2026-11-21, OW5a: the room's vehicles as kinematic boxes in the client's world; OW5b: the vehicle it drives predicted, on the kinematic plant; OW5c: the statics from the world document; OW5d: the dynamic plant predicted; OW5e: the dynamic4w plant predicted; OW5f: the relay's world switch and generated worlds followed; OW5g: the prediction on the world's ground; OW5h: the relay's surfaces; OW5i: the jolt plant predicted). **Clients build the same world,** others kinematic at their playout, their own entity predicted by its controller. | L |
+| OW5 | **Started** (2026-11-21, OW5a: the room's vehicles as kinematic boxes in the client's world; OW5b: the vehicle it drives predicted, on the kinematic plant; OW5c: the statics from the world document; OW5d: the dynamic plant predicted; OW5e: the dynamic4w plant predicted; OW5f: the relay's world switch and generated worlds followed; OW5g: the prediction on the world's ground; OW5h: the relay's surfaces; OW5i: the jolt plant predicted; OW5j: boats predicted; OW5k: the relay's document from a world pack; OW5l: a sea's waves under a predicted boat; OW5m: a vehicle's attitude in its pose; OW5n: a vehicle's spin and steering in its pose; OW5o: the room's vehicles in the car a client drives; OW5p: the room's avatars in it, and the room in a dynamic plant's car; OW5q: a sea the relay's storms grow; OW5r: a sample corrects all of a vehicle's motion). **Clients build the same world,** others kinematic at their playout, their own entity predicted by its controller. | L |
 | OW6 | **Started** (2026-11-20, OW6a: keyboard and mouse; OW6b: gamepads; OW6c: avatars that are vehicles). **Getting in and out of vehicles,** and avatars that are vehicles. OW6a: control schemes per kind (walk, car, boat), the drive axes as shares, brake and reverse apart, the jump, the ask and the rule, the client's prompt and chase camera. OW6b: gamepads (sticks, triggers, buttons per scheme), and their bindings in the Controls window. OW6c: an avatar archetype may be a vehicle, picked beside the look; a first-person walk under mouse look. | M |
-| OW7 | **The demos in the holon:** grl-snam and grl-snam-dbg on a local server-role holon, then `arisrv` hosting the traffic world with clients walking among the cars. | M |
+| OW7 | **Started** (2026-11-22, first part: a drawn host's world in a local server-role holon on a thread of its own, `world_worker`, arigl `--world-thread`; OW7a: the gym in a local server-role holon, with people, from Python too, a person hit a person's; OW7b: the traffic world hosting people among its cars, measured; OW7c: cars brake for people; OW7d: scripted people step around cars, and the live check, arisrv hosting traffic.ari with arigl clients over gRPC and WebSocket; §18.2). **The demos in the holon:** grl-snam and grl-snam-dbg on a local server-role holon, then `arisrv` hosting the traffic world with clients walking among the cars. | M |
 | OW8 | **Built** (2026-11-21, first part). **A world's rate:** the relay chooses it (a scene's `clock: hz`, `arisrv --sim-hz`) and publishes it, and the clients build their holons at it (§18.9). The policies hold at 60 Hz's 4/60 s tick. Not yet: a change while the relay runs. | S |
+| OW9 | **Built** (2026-11-26 to 28, §18.10; OW9a: the room's water in the client's avatar world, replayed by tick; OW9b: a person's density, floating head-out; OW9c: walker@2, wading, swimming, diving, getting out; OW9d: drawn lying forward, the dive key, a live check; OW9e: a client draws the relay's generated world and its sea, on the relay's keyframe and clock). **Water: wading and swimming.** Today an avatar floats like a cork on the relay and walks on the bed in a client's prediction. OW9a: the same water in the client's avatar world; OW9b: a person's density, floating head-out; OW9c: walker@2, wading slower by depth, swimming at a swimmer's pace and cost, diving, climbing out; OW9d: the swimmer drawn, its controls, the live check. | M |
 
 **Open:**
 
@@ -1299,9 +1633,10 @@ files beside them:
 | `terrain.json` | As version 1. A large world's grid may be `grid_file: terrain.f32` instead of `grid` (little-endian float32, rows x cols, north first, as `grid`). |
 | `terrain_surfaces.u16` | One surface per terrain cell (little-endian uint16, north first): the nav and contact materials. |
 | `buildings.glb` | As version 1: world metres, z up, at terrain height. |
-| `<item>.glb` | Every other mesh item (roads, props, foliage, needles, the props' coarser rungs), one primitive per surface, the material named by the surface, per-vertex colour where the item has it. |
-| `streets.json` | The street centrelines and widths the roads were extruded from. |
-| `ground.png` | The painted ground texture, where a city has `satellite.png`. |
+| `<item>.glb` | Every other mesh item (roads, props, foliage, needles, the props' coarser rungs `props_r1` and `props_r2`), one primitive per surface, the material named by the surface, per-vertex colour where the item has it. |
+| `props.json` | The props' render cells: the cell size and, per cell, its bounds and its run of triangles (lines, for the needles) in each prop mesh, so a renderer draws a cell as a ladder of rungs. A cell's points are the ones its faces use. |
+| `streets.json` | The street network the roads were extruded from (nodes, and segments with their widths and classes), and the city's counts (buildings, districts, road length). |
+| `ground.png` | The painted ground texture (the material colours, north at the top), where a city has `satellite.png`. It is 2048 a side on a world 256 m across or more, and fewer on a smaller one: the fewest, a power of two, at most 0.25 m a texel (`world_ground_size_for`; 1024 on a 200 m world). |
 
 - **Nav materials** are the terrain's cell surfaces and each item's face surfaces, read through
   the one surface table, so the renderer, the physics and the navigator read the same materials
@@ -1335,8 +1670,13 @@ becomes shorthand for a `data-generate` and its data node, so documents that use
 `vehicles`) does not change; `generated_world(id)` reads the dataset.
 
 **One renderer.** cvcGL's generated-world renderer (terrain LOD, the props' cells and rungs, roads,
-the painted ground, cloud shade) draws any world dataset, a city's included, and the data node's
-simpler world draw goes.
+the painted ground, cloud shade) draws any world dataset, a city's included. A `source: { data }`
+node whose dataset is a world makes the drawn world from it with `world_from_bundle` off the frame
+thread and puts it in a piece at a time, under the node (world_nodes.h's DataWorldView); a reload
+replaces the shown world once the new one is in. The ground is the bundle's `ground.png`, else a
+city's `satellite.png` at its own width and height. The data node's plain draw (each item a mesh,
+the aerial image draped) is left for a terrain that takes a live texture
+(`material: { texture: { stream } }`) and for datasets that are not worlds.
 
 **Getting it to a client.** The server sends the bundle's bytes, content-addressed and cached
 (§12, AD1), and a client builds the same world from them, with no generator determinism to pin
@@ -1348,13 +1688,39 @@ server's; on a mismatch it takes the bytes.
 browser a zip handed to the browser as a download. A save for other software adds the terrain as
 a mesh (`terrain.glb`) and a 16-bit height map PNG.
 
+Done (GB4): `world_controls`' Save sends `world.request: save`, and the node (cvcGL's and the
+headless one alike, `save_generated_world`) saves the world shown, its dataset, with
+`data_save_files` (`(data-save-files NAME TARGET [EXPORTS])` in a program): each of the dataset's
+files at its path, as a directory, or a zip (`archive::pack_zip`, deflated by stb_image_write's
+compressor) when the name ends in `.zip` and always in a browser. "With terrain mesh and height
+map" adds `export/` (`world::city_bundle_exports`): `terrain.glb` (a mesh per surface, resampled to
+at most 1025 samples a side), `heightmap.png` (16-bit grey, full size, north at the top: `encode_png`
+now writes grey u16 at 16 bits) and `heightmap.json` (size, bounds, spacing, height range, water
+level). The content hash leaves `export/` out, so a saved world, with or without its exports,
+loads back (`uri:` it, `as: city_bundle`) with the hash it was saved with. The save runs on the
+frame thread, at once.
+
+Done (GB5, part 1: the lab in One World): a lab joined to a relay whose document runs the same
+generated_world node edits the relay's world, which is the room's. The owner, 2026-11-24: "the
+client elevates to admin permissions if they have the rcon password, so they can edit the server
+world". `GeneratedWorldRelay` (both hosts,
+cvcGL's node and the headless one) makes the world the relay's `world_on` names (a "follow" request,
+never sent back), and sends the panel's Regenerate, Randomize and `world.auto` edits to the relay
+as `server.regenerate` instead of making them. arisrv answers it only for a connection `server.rcon`
+made an admin (ARISRV_IDENTITY 2.5); the world is made at the relay's next sync, and
+`publish_world_on` takes its params to every client, whose labs and replicas then make it.
+`world_controls` has an admin password field, "Log in as admin" (`world.request: rcon`) and the
+server status. Still open in GB5: the dataset's hash and revision in `world_on`, so a client
+checks the world it made against the relay's, and fetches the bytes by content address when they
+differ or it has no generator; a regenerated world going in at a tick (`SceneColliders.from_tick`).
+
 | Phase | What | Size |
 |---|---|---|
 | GB1 | **The bundle, version 2:** the manifest, glb export through assimp, `write_city_bundle` from a `world_geometry` and a generated world's extras, `load_city_bundle` reading version 2 (items, cell surfaces, water level, region, edge walls, hash). Tests: a world written and read back has the same terrain, cell surfaces, items and face surfaces, and writes the same bytes again; two loads simulate to the same state hash. | M |
 | GB2 | **One path in:** `data-generate`; a generated world as a dataset; `SceneWorld` reads only data nodes; `generated_world` as shorthand; the region and the water level on the data node. | L |
-| GB3 | **One renderer** for any world dataset. | L |
-| GB4 | **Save in the terrain lab:** a directory or zip natively, a zip download in the browser, the terrain mesh and height map for other software. | M |
-| GB5 | **Clients:** a world's bytes by content address, cached; a seed and a hash compare as the shortcut. After OW2 and with WD5, AD1. | M |
+| GB3 | **One renderer** for any world dataset. Part 1: everything the renderer draws is in the bundle (the props' rungs and cells, `streets.json`, `ground.png`), and `world_from_bundle` makes the drawn world from any bundle, version 1 included, rebuilding the terrain chunks and the water. Part 2: a data node whose dataset is a world (Austin, a saved or made world) draws with the generated-world renderer: the terrain's LOD chunks on the bundle's ground (a non-square aerial image included), the props' cells, the buildings, roads and water, made in a sliced job and put in a piece at a time. | L |
+| GB4 | **Save in the terrain lab:** a directory or zip natively, a zip download in the browser, the terrain mesh and height map for other software. Done: `world.request: save`, `data_save_files`, `archive::pack_zip`, `city_bundle_exports` (`export/`, outside the hash), 16-bit grey `encode_png`. | M |
+| GB5 | **Clients:** a world's bytes by content address, cached; a seed and a hash compare as the shortcut. After OW2 and with WD5, AD1. Part 1 done: a joined lab follows the relay's world, and an rcon admin's Regenerate makes it (`server.regenerate`, `GeneratedWorldRelay`). | M |
 
 ### 18.9 A world's rate: the server chooses, the clients follow
 
@@ -1406,3 +1772,315 @@ compute are an issue." So a world's rate is a knob: the relay picks it, and its 
     on.
   - The scene swarm (`scene_swarm`) runs its own plant host and tick at 1/120 s and needs the
     120 Hz clock: a scene with a swarm and a rate of its own is not supported yet.
+
+### 18.10 Water: wading and swimming (OW9, designed 2026-11-26)
+
+Joe asked what happens when a user moves their avatar into a body of water: do they swim, or just
+sink? Today they do neither. On the relay the avatar floats upright like a cork and keeps walking
+across the water at its walk pace. On the player's own screen it is predicted to walk along the
+bottom.
+
+**Measured (2026-11-26).** A throwaway probe in `holon_test` walked an avatar at 1.4 m/s from dry
+ground into a pool 3 m deep. The water was made as `scene_world` makes a sea: 1000 kg/m^3, C_d 1,
+damping 1e4, inertial.
+
+| | feet in the pool | pace | energy |
+|---|---|---|---|
+| with the water field (the relay's world) | -0.28 m, steady (surface 0, bed -3) | 1.38 m/s | a little more spent (the drag) |
+| without water (a client's prediction) | -3.00 m: it walks on the bed | 1.40 m/s | unchanged |
+
+**Why.**
+
+- **The body floats too high.** An avatar is a dynamic 70 kg box, 0.5 x 0.5 x 1.7 m: 0.425 m^3,
+  so about 165 kg/m^3. A person is about 985 kg/m^3. The fields push every dynamic body they
+  reach (`field_set::body_added`), so the box floats with 0.28 m of it under water, its volume's
+  worth of water weighing what it does.
+- **The walk never notices the water.** `avatar_world::drive_walker` sets the horizontal velocity
+  only, toward the intent, with up to `force_max` (840 N) a step. That overpowers the water's drag,
+  and the body is turned back upright every step. There is no swimming, no slower pace in water,
+  and no cost beyond the drag.
+- **The client and the relay disagree.** Under One World (§18.2) the avatars are in the server
+  document's physics world, and its sea is a fluid field there. A client's holon gets the room's
+  water (`holon::set_statics`, `holon::set_water`), but only its vehicle models use it (OW5j,
+  OW5q). Its avatar world has no fluid field, so the player's own avatar is predicted on the bed
+  and reconciled toward the relay's floating pose, a snap of up to the water's depth. Others see
+  the relay's pose. This is read from the code, not seen live.
+
+#### 18.10.1 Goals
+
+- **The same water everywhere.** A client predicts its avatar in the same water the relay runs:
+  the same fields, the same free surface, on the relay's clock (OW5q). No snap at the shore.
+- **People float like people.** Head just out of the water, still, at rest.
+- **Wading, then swimming.** In shallow water a person wades, slower the deeper it gets. Out of
+  their depth they swim at a swimmer's pace (about 1 m/s, a sprint near 2), can dive and come up,
+  and pay a swimmer's energy.
+- **The water acts on swimmers as on anything else.** Currents and waves carry them, a boat's
+  wake rocks them, a boat can hit them. This needs nothing new once they are in the field.
+- **Nobody drowns.** An exhausted swimmer slows to what resting power sustains, as an exhausted
+  walker does (`when_empty: rest`). It stays at the surface. Breath and drowning are a later
+  rule, off by default, if ever.
+- **Rules, not code, set the numbers.** A world's `world:` block names the body's density and the
+  swimming controller's knobs. A world without water is byte-unchanged.
+
+#### 18.10.2 Design
+
+**The body: its own density.** An archetype's `avatar_body` gains `density` (kg/m^3, default 985).
+The avatar stays a box for contact and prediction. It displaces `mass / density` of water, not the
+box's volume. `field_set` already keeps a per-body displacement share for a wading vehicle's
+chassis (`field_body::buoyancy`, `mark_vehicle`). An avatar gets the same:
+`mark_avatar(id, share)` with `share = (mass / density) / box volume`, 0.167 for the default
+person. The default person then floats with 98.5% of the box under water: its top 2.5 cm above
+the surface, a head just out. The cells stay spread through the box, so a floating box still
+rights itself; the walker holds it upright anyway.
+
+**The controller: walker@2.** Controllers are kernels by name and version (`walker@1`), and a
+client predicts with the kernel the relay names, so the water goes in a new version. `walker@1`
+stays as it is: an old world, or a client built before walker@2, runs it unchanged. walker@2 is
+walker@1 on land. Each step it reads the water at the body (`world::water_at`, at its feet and at
+its chest) and is in one of three states:
+
+| state | when | what it does |
+|---|---|---|
+| walking | dry, or the water below `wade_depth` (default 0.3 m) | walker@1 |
+| wading | feet on the bed, the water from `wade_depth` up to `swim_depth` (default 1.2 m, chest-high) | walker@1, the pace cut by the depth: `walk_speed x (1 - wade_slow x (depth - wade_depth) / (swim_depth - wade_depth))`, `wade_slow` 0.6. No jumping above `swim_depth / 2` |
+| swimming | the water over `swim_depth`, or the feet off the bed with the chest wet | below |
+
+While swimming:
+
+- **Horizontal:** toward the intent's move, capped at `swim_speed` (default 1.0 m/s; the run modifier up to `swim_sprint`, 1.8), with at most `swim_force` (default 300 N). The water's drag acts too, so a swimmer coasts to a stop.
+- **Vertical:** buoyancy holds a still swimmer with its head out. The intent's `move.z` (never used by a walker) dives below 0 and comes up above 0, at up to `dive_speed` (default 0.8 m/s), with `swim_force`. `jump` is a stroke up: it surfaces, and at a bank or a boat's side it climbs out (below).
+- **Upright and facing:** as walker@1, the body upright and turned to the intent's yaw. The drawn swimmer lies forward (18.10.3). The body does not, so the box's contact and prediction stay simple.
+- **Getting out:** where the bed rises the swimmer finds its feet and wades out. At a steep edge (a quay, a pool's wall, a boat's side) within `climb_height` (default 0.6 m) of the surface, a stroke up toward it lifts the body onto it, as the jump lifts a walker. Higher edges need a ladder or a ramp in the world.
+
+**Energy.** Carrying the body costs `swim_cost x m g |v|` while swimming, `swim_cost` default 0.8:
+four times walking's 0.2, about a human swimmer's cost of transport. Wading costs walking's, plus
+the extra force the drag takes, which the controller already pays for. Floating still is free.
+The ledger books swimming apart (`avatar_ledger::swam`, metres and joules) so the Avatar window
+can show it.
+
+**Rules.** In a world's `world:` block, as the other knobs (WD2):
+
+```yaml
+world:
+  avatars:
+    archetypes:
+      - id: person
+        body: { mass: 70, width: 0.5, height: 1.7, density: 985 }
+        controllers: [walker@2]
+    controllers:
+      - id: walker@2
+        params: { walk_speed: 2.0, wade_depth: 0.3, swim_depth: 1.2, wade_slow: 0.6,
+                  swim_speed: 1.0, swim_sprint: 1.8, swim_force: 300, dive_speed: 0.8,
+                  climb_height: 0.6, swim_cost: 0.8 }
+```
+
+The stock worlds (`cvc://worlds/default.ari`, `large.ari`, `traffic.ari`) have no water; they
+move to walker@2 anyway, which changes nothing for them. terrain_lab's sea (#1482) is the
+first world with water to swim in.
+
+**The same water on the client.** The client's avatar world gets the room's water as fields, not
+statics: the fluid fields its vehicle models already get (`holon::_water`, `_water_after` by
+tick), added to the avatar world with their free surfaces on the relay's clock (`shown_clock`,
+OW5q). A sea that follows a storm (`WaterRuntime::follow_sea`) changes the avatar world's water at
+the same tick as the relay's. A replay after a correction runs in the water as it was at each
+tick, as the boat model's does. The fields' pushes are libcvc's own C++ (`field_step`), not Jolt,
+so their cross-platform determinism is not pinned. This is the same caveat as the dynamic plants
+(§18.7, Open). A gate measures the drift: a client swimming for a minute beside the relay.
+
+**Others' avatars.** A client shows other swimmers where the relay's samples put them, as it shows
+walkers. Their bodies are kinematic in its world (OW5a) and do not need the water.
+
+**Navigators and people.** A swimmer is a person to the navigators (OW4, OW7c): a boat on nav
+brakes for one in its lane. The scripted walkers (`people_walk.h`) do not route round water;
+scripted people stay on land unless a script sends them in.
+
+#### 18.10.3 Drawing (arigl)
+
+- **The body where the relay puts it:** mostly under the surface, head out. The water's own
+  surface hides what is under it. Nothing new is needed for a first cut.
+- **A swimmer's pose:** the look (`room_view`, the avatar's colour and accessory) drawn lying
+  forward along its facing while swimming, upright while wading or treading water. The relay
+  publishes the controller state (walking, wading, swimming) beside the pose, one small enum.
+- **Later:** a stroke animation, a splash going in, a swimmer's wake on the field wake (C6,
+  #1532).
+
+**Controls.** The walk keys and stick swim. Space is a stroke up (surfacing, climbing out). A dive
+key (C or Ctrl; the left stick pressed on a gamepad) sets `move.z` down while held. A swim scheme
+beside walk, car and boat (OW6a); its hints are in the Controls window.
+
+#### 18.10.4 Phases
+
+| Sub-phase | What | Size |
+|---|---|---|
+| OW9a | **Built** (2026-11-26). **The same water on the client.** The room's water as fields in the client's avatar world, on the relay's clock, replayed by tick. Before any new behaviour: the snap at the shore goes, and the avatar floats in prediction as on the relay. A holon_sync test walks a client into a lake: predicted against the relay's poses, corrections counted. | M |
+| OW9b | **Built** (2026-11-26). **People float like people.** `avatar_body::density`, `field_set::mark_avatar`, the rules key. The default person floats head-out (its top 2.5 cm above a still surface, the probe's -0.28 m becomes about -1.68 m). | S |
+| OW9c | **Built** (2026-11-27). **walker@2: wading and swimming.** The three states, the knobs, `move.z` diving and surfacing, the stroke up and climbing out, swimming's energy and ledger line, the controller state published. The stock worlds move to walker@2. Tests: the pace by depth, a swimmer's pace and cost, diving and surfacing, a current carrying a swimmer, getting out at a beach and at a quay, a client predicting it. | M |
+| OW9d | **Built** (2026-11-27). **Drawn and driven.** The swimmer's pose in arigl, the swim control scheme and its hints, the live check: arisrv hosting a world with terrain_lab's sea and clients swimming over gRPC and WebSocket. | S |
+| OW9e | **Built** (2026-11-28). **The world and the sea drawn.** A client draws the relay's generated world and its sea, not only simulates them: `room_view` draws them from the client's world replica, the island from the replica's own dataset of it and the sea over the terrain its physics has, on the relay's keyframe and clock. | S |
+
+- **As built (OW9a, the same water on the client; 2026-11-26).** `avatar_world::set_water` puts
+  fluid fields in a world of its own (a shared world's water is its owner's). A holon with a world
+  of its own puts the room's water there before each step (`avatar_water_for`), as a boat's model
+  takes it: the newest water in by the step ending on the tick, `set_statics`' water from the
+  start and `set_water`'s from the step ending past its tick, so a replay from before a change runs
+  in the water before it. The client's and the server's own worlds both take it (a relay's One
+  World avatars are in its scene's world, whose water is its own). In `holon_test`
+  (`AClientPredictsItsAvatarInTheRoomsWater`), a client walks into a lake 3 m deep beside the
+  server, a link's 6 frames each way:
+  - **The water in both:** the client floats where the server does (0.28 m under, the box's
+    draft), with no correction in 15 s.
+  - **The water in the server's only (before OW9a):** the client sinks toward the bed between
+    corrections, 20 m of corrections in the run, never where the server is.
+  - **The water rising half a metre, the client hearing it late:** one correction of 0.075 m (the
+    steps it predicted in the old water), then the client floats where the server does, 0.5 m
+    higher.
+
+  Not yet: the relay's wake (C6) is in its world's water and not the client's copy, so a boat's
+  wake rocks a swimmer on the relay alone; a sea's waves are read at the same tick on both but
+  their drift across platforms is not measured; not run live.
+- **As built (OW9b, people float like people; 2026-11-26).** `avatar_body::density` (985 kg/m^3,
+  the rules' `body: { density: }`, published with the archetypes) sets the share of an avatar's box
+  that displaces water: `avatar_displacement`, mass over density over the box's volume, 0.167 for
+  the default person, kept when `set_mass` changes the mass. The share went in as a body's own
+  setting rather than a `mark_avatar`: `physics::body_desc::displacement` and
+  `world::set_displacement`, for any dynamic body without a hull (a vehicle's chassis keeps its
+  wading's). It scales the cells' buoyancy and the water's damping on them, since the water a body
+  moves aside is what damps it; with the whole box's damping a person took over 10 s to settle and
+  a body heavier than water sank at 1.5 cm/s. A flooded chassis keeps the whole damping, so no
+  vehicle changes. In `holon_test` (`APersonFloatsHeadOut`), in a still lake for 30 s:
+  - **A person (985 kg/m^3):** its top 0.026 m above the surface, 98.5% under.
+  - **At 140 kg:** the same, 0.026 m: the depth is the density's.
+  - **At 1100 kg/m^3:** on the bed, 3 m down.
+  - **At the box's own density (165 kg/m^3, before OW9b):** a cork, 0.28 m in.
+
+  OW9a's lake test now floats both sides at -1.67 m, still with no correction. When the water
+  rises half a metre over a floating person, only 1.5% of its weight is left to lift it, so it
+  comes back up in about 35 s. That is OW9c's to answer with a stroke up. A relay from before OW9b
+  publishes no density, so a client from after it predicts a person where that relay floats a cork.
+- **As built (OW9c, walker@2; 2026-11-27).** `avatar_world::set_swim` (`avatar_swim`, the knobs
+  above, from walker@2's params) turns it on; a holon does so when the avatar's controller is
+  walker@2, and the default person and the stock worlds now name walker@2 with every knob stated.
+  walker@1 stays defined in the default rules, first as it was, so a document whose archetype names
+  it still runs (arisrv's own `world_rules.ari` does).
+  Each drive reads the water at the feet (`world::water_at`, less its own wake) and whether they
+  stand on something, and picks the motion from that state alone, with no memory of the last, so a
+  replay picks the same: swimming over `swim_depth`, or with the feet off the bed in water over
+  half of it; wading on the bed from `wade_depth`; walking below. Against the design:
+  - **Wading** cuts the intent's move by the depth's factor rather than capping at `walk_speed`
+    times it, so a run wades slower too.
+  - **Swimming's pace** is the intent's share of `walk_speed` times `swim_speed`, at most
+    `swim_sprint`, through the water: the water's velocity is the frame, so a current carries a
+    swimmer and one swimming against it makes its pace less the current. With no move there is no
+    push and no cost: the drag brings it to the water's speed.
+  - **`move.z`** is a share (-1 to 1) of `dive_speed`, and the veto keeps it, clamped, for a
+    walker@2 avatar with physics even without `allow_vertical` (a walker ignores it on land; an
+    avatar without physics never moves vertically).
+  - **Climbing out** places the body on the edge in one step (half a body past the edge when the top
+    goes on), paying m g for the height. Drawing it as a climb is OW9d's.
+  - **The water's drag on a body's cells is cut by its displacement share too** (OW9b cut the
+    buoyancy and damping), as the body is that share of its box. Without it a swimmer's upright box
+    took 420 N of drag at 1 m/s, past `swim_force`; with it, about 70 N, a swimmer's. A wind's drag
+    is never cut, and a vehicle's chassis keeps its whole drag.
+  - **The ledger** books swimming in `avatar_ledger::swam` (J) and `swam_distance` (m), shares of
+    `work`, `carried` and `distance` rather than lines of their own.
+  - **The motion** is published at `conf.rooms.<room>.participants.<pid>.motion` when it changes,
+    and never for an avatar that has only walked, so a dry room's tree is as it was.
+
+  In `holon_test`, a pool of still water 1000 kg/m^3 under walker@2's defaults:
+  - **Wading** (`AWaderIsSlowerTheDeeperTheWater`): 2.00 m/s in 0.2 m of water (walking), 1.39 m/s
+    in 0.75 m, 0.93 m/s in 1.1 m; a jump in the shallows, none chest-deep.
+  - **Swimming** (`ASwimmerSwimsAtASwimmersPaceAndCost`): 0.99 m/s for a walk; 1.61 m/s for a run,
+    held under `swim_sprint` by `power_max` (carrying it costs 990 W at 1.8 m/s); coasting to
+    0.09 m/s in 10 s; 9.9 m swum for 6144 J, of which carrying it was 5427 J; floating still free;
+    the books balance; head-out throughout.
+  - **Diving** (`ASwimmerDivesAndComesUp`): 5 s of `move.z` -1 takes the top 1.86 m under (the
+    water's damping holds the dive to about half `dive_speed`); a stroke up surfaces in 4.7 s for
+    585 J; let go, the top 0.026 m out.
+  - **A 0.5 m/s current** (`ACurrentCarriesASwimmer`): floating, carried at 0.47 m/s after 30 s;
+    swimming against it, 0.49 m/s over the bed.
+  - **Getting out** (`ASwimmerGetsOutAtABeachAndAQuay`): up a 1 in 10 beach it swims, wades from
+    x 17.7 (1.2 m of water) and walks from x 26.7, and walks out; at a quay 0.4 m up a stroke up
+    toward it puts it on top for 1391 J; a quay 1 m up it cannot climb.
+  - **The client predicts it** (`AClientPredictsItsAvatarInTheRoomsWater`): swimming, a dive and a
+    stroke up, a link's 6 frames each way, with no correction.
+  - **walker@1 ignores the water** (`Walker1IgnoresTheWater`): 2 m/s through 1 m of it, walking.
+
+  Not yet: drawing the swimmer and its controls (OW9d); a swimmer's own wake; not run live.
+- **As built (OW9d, drawn and driven; 2026-11-27).**
+  - **Drawn** (`room_view`): a swimmer that swims across lies forward along its facing; one
+    wading, walking or treading water stands. `swim_pitch` eases between the two over a quarter
+    second, and `avatar_marker_matrix` lays the box with its top where the floating box's top is
+    (its centre half its width under it), so the head stays just out. Our own avatar lies while
+    its intent asks to move (`holon::intent`), from its prediction's motion (`holon::motion`); a
+    peer lies while the relay publishes it swimming and its shown pose moves over 0.4 m/s. A
+    floating body drifts with the waves at a few tenths of a metre a second, so a speed alone
+    would lay down one treading water (seen live; the first cut's 0.15 m/s did).
+  - **Driven**: no scheme of its own. The walk scheme carries swimming, since swimming is the
+    walker's motion and a switch at the shore would let go of every held key: its keys swim, Jump
+    is a stroke up, and a new action, dive (C or Left Ctrl; the left stick pressed), sends
+    `move.z` -1 while held. `(room-set-intent HANDLE X Y Z [YAW [JUMP]])` takes a JUMP, so a
+    script can stroke up.
+  - **The Avatar window** shows the motion ("in the water"), the body's density and the ledger's
+    `swam` line, with the swimming keys in its tooltip.
+  - **Live**: arisrv hosted a small island of terrain_lab's world and sea (a `generated_world`
+    and a `water` node with bodies, the sea 3 m over the origin where avatars join), with Ann on
+    gRPC and Bob on WebSocket (arigl snapshots, the relay's own document printing the room). Ann
+    swam at about 1 m/s (published `swimming`), dove from z 1.06 to the seabed at 0.43 and held
+    there, stroked up at 0.4 to 0.5 m/s with her head out, and floated at z 1.33 (head-out at the
+    3 m sea) swimming on; Bob trod water. Both joined on the seabed under 3 m of water and took
+    about 30 s to come up on 1.5% of their weight.
+
+  Not yet (at OW9d): the clients drew the avatars but not the island or its sea, since the room
+  did not carry a generated world or water to a client's view, only to its physics (a world
+  replica built statics and water, not their meshes). OW9e draws them.
+
+- **As built (OW9e, the world and the sea drawn; 2026-11-28).**
+  - **Drawn from the replica** (`room_view::update(h, dt, &world_replica)`): the relay's
+    document's generated_world and water nodes (`world_replica::drawn_nodes`) in the world on (a
+    node of no world, or of that one) are realized under `room_world_<id>`. A generated world is
+    a `source: { data }` node on the replica's own dataset of it (`world_replica::dataset_path`,
+    `world_replica.data.<name>`), drawn by the generated world's renderer (DataWorldView) with
+    the node's look, water and underside: the world the client's physics stands on, one copy,
+    no second generation. A water node is the document's without its body (the replica's physics
+    has the sea), over the terrain that physics has (`RealizeOptions::height_fields`, a ground
+    the host hands the scene), with the swash on the drawn island's meshes.
+  - **In step:** the drawn sea's `water.sea` and the scene's `shown_clock` are under the view's
+    bind prefix, where `show_relay_seas` writes the relay's keyframe and time each frame, so the
+    waves drawn are the relay's keyframe at the relay's time as the holon counts it: the same
+    sea the replica's physics floats the avatars on.
+  - **Left to the document:** a node the hosting document draws itself (its own node of the same
+    id, as a client running terrain_lab in a terrain_lab room does) is not drawn again.
+  - **Drawn again** when the replica builds another document, the world switches, or the
+    ground's revision moves (a Regenerate); the island follows its dataset on its own.
+  - **arigl** passes its replica; a snapshot's last frame runs the island's drawing to its end
+    (`room_view::finish_world`).
+  - **Test** (`cvcgl_room_view`): a room on a generated island with a sea: nothing drawn without
+    the replica; with it, the island (its terrain and parts from the dataset) and the sea's near
+    and far grids; the drawn sea on the relay's keyframe, the one the replica's physics follows,
+    at the holon's time; a hosting document's own island left to it; teardown removes them.
+  - **Live**: OW9d's check rerun (its relay document, a low island whose 3 m sea covers the
+    origin; Ann on gRPC for 2400 frames, Bob on WebSocket for 600 and 1200; arigl snapshots).
+    Each client built the relay's document and drew its sea, the FFT waves round the avatars:
+    Ann lying forward as she swam, Bob seeing a head just out. A taller wooded island (amp 40,
+    half 200) with Cat on gRPC and Dan on WebSocket drew the island's terrain in the sea from
+    both. Not looked into yet: the island on a coarse terrain rung in those snapshots, and pale
+    rectangular patches in the shallows. Clock re-aligns (a stall over 0.5 s) ran 2 to 15 per
+    900 frames for one client on a loaded box, and OW9d's own build, which draws no world,
+    gave 5 and 7 there, so the drawing's frame cost is not yet measured apart from the load.
+
+  Not yet: a stroke animation and a splash; a swimmer's own wake; the relay's wake (C6) in the
+  drawn sea.
+
+**Open:**
+
+- **A client that does not know walker@2.** Settled by OW9c: no client checks the kernel version
+  it is sent, and an older build's avatar world always ran the walker, so it predicts walker@2 as
+  walker@1: the same on land, corrected in water.
+- **Breath, drowning and depth.** Out of scope. A swimmer can dive to the bed and stay there. A
+  `breath` budget beside energy is the natural shape if a world wants one.
+- **Water other than a sea.** Rivers, lakes and pools are fluid fields too and work the same,
+  as long as a generated world or a document gives them one. A pool made of a box with no field is
+  dry.
+- **The avatar stays upright in physics.** A swimmer's box is upright, so it is taller in the
+  water than a lying swimmer. A swimmer passing under a low dock hits it. A lying box while
+  swimming would fix that, at the cost of a shape change mid-run.

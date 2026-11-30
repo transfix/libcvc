@@ -111,10 +111,10 @@ struct dyn_boat_desc {
   //   tactical the vehicle-tactical-boat package's patrol boat: its own V hull, baked from the
   //            model into 16 stations (loft_hull; tools/boat_hulls/bake_loft.py), 6.85 m long
   //            and 2.33 m in beam, 7.8 m overall with its outboards; 2800 kg, floating 0.49 m
-  //            over its keel; its two outboards one thrust (8 kN ahead, 3.5 kN astern, none past
-  //            18 m/s) that swings 0.5 rad to steer, and its keel, chines and strakes one fixed
-  //            0.4 m^2 foil (the rudder, max_angle 0) for the grip sideways its triangles do not
-  //            give a V. 10.5 m/s, 32.5 m.
+  //            over its keel; the hull's own lift (hull_mesh::lift_coefficient 0.56) for its
+  //            grip sideways and its planing; its two outboards one thrust (8 kN ahead, 3.5 kN
+  //            astern, none past 18 m/s) that swings 0.3 rad to steer, and their legs one
+  //            0.2 m^2 rudder at the propellers that swings with them. 10.2 m/s, 32.3 m.
   static dyn_boat_desc launch();
   static dyn_boat_desc jonboat();
   static dyn_boat_desc tactical();
@@ -232,6 +232,21 @@ public:
   }
   // The kinetic energy at attach() (J), the books' start: 0, at rest.
   double kinetic_at_attach(int i) const { return _agents.at(static_cast<std::size_t>(i)).kinetic0; }
+
+  // ── a run continued ──
+  // What agent i's next steps depend on that the world's save() does not hold: its driver's
+  // memory (the speed loop's integral trim and the acceleration it last measured, the rudder's
+  // integral trim) and nav's command it holds (rad, m/s^2).
+  struct memory {
+    double trim = 0.0, got = 0.0, yaw_trim = 0.0;
+    double steer = 0.0, accel = 0.0;
+  };
+  memory remember(int i) const;
+  // After the world was restored (world::restore) to a state saved with this plant's boats in it:
+  // agent i's memory as remember() gave it then, and its boat as the world has it now, so the
+  // steps from there are the ones the plant took from that state. A held helm (hold_controls)
+  // stays as it is.
+  void resume(int i, const memory &m);
 
   // ── the world ──
   world *physics() const { return _o.physics; }

@@ -20,9 +20,11 @@
 #include <cvc/ariadne/app_runtime.h> // AppRuntime: host menus, the scene between documents
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/data.h>              // data_status: the shell's catalog
 #include <cvc/ariadne/loader.h>            // §12 end-to-end load: mount through the real Runtime
 #include <cvc/ariadne/net_host.h>          // enable_net: the host's allowlist and credentials
 #include <cvc/ariadne/net_intrinsics.h>    // §13.8 async (http-get-async) intrinsic test
+#include <cvc/ariadne/principal.h>         // ARIADNE_SHELL.md SH11: what a mount runs as
 #include <cvc/ariadne/rich_text.h>         // §5.20 layout_rich_text
 #include <cvc/ariadne/stream/stream.h>     // AR-3b: a producer thread's post on a document's stream
 #include <cvc/ariadne/stream_intrinsics.h> // Phase-2 PR6 (stream-open/stream-info/stream-close)
@@ -30,16 +32,18 @@
 #include <cvc/ariadne/uri_http_cache.h>    // the app's HTTP cache: the http_cache window's Clear
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
-#include <cvc/core/async_task.h>   // launch_pool_task generalization test
-#include <cvc/core/exec_pool.h>    // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
-#include <cvc/core/notify.h>       // §5.24 the notification feed and the tray's bell
-#include <cvc/core/server_clock.h> // §5.22 the relay's time in the clock's tooltip
-#include <cvc/core/thread_pool.h> // item 2: full type for app.computePool().parallel_for
-#include <cvc/net/browser.h>      // OIDC: a fake browser, a browser page
-#include <cvc/net/credentials.h>  // the ws-send test's CredentialStore
-#include <cvc/net/http_client.h>  // §13.8: swap the transport for a fake in the http-get test
-#include <cvc/net/net_policy.h>   // the ws-* verb tests' policy
-#include <cvc/net/ws_client.h>    // have_ws_backend()
+#include <cvc/core/async_task.h>    // launch_pool_task generalization test
+#include <cvc/core/exec_pool.h>     // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
+#include <cvc/core/notify.h>        // §5.24 the notification feed and the tray's bell
+#include <cvc/core/server_clock.h>  // §5.22 the relay's time in the clock's tooltip
+#include <cvc/core/thread_pool.h>   // item 2: full type for app.computePool().parallel_for
+#include <cvc/image/image.h>        // SH10: the icons a menu item draws
+#include <cvc/image/image_encode.h> // ... written as PNG files
+#include <cvc/net/browser.h>        // OIDC: a fake browser, a browser page
+#include <cvc/net/credentials.h>    // the ws-send test's CredentialStore
+#include <cvc/net/http_client.h>    // §13.8: swap the transport for a fake in the http-get test
+#include <cvc/net/net_policy.h>     // the ws-* verb tests' policy
+#include <cvc/net/ws_client.h>      // have_ws_backend()
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>      // register_async_fn on app.exec_async_host()
 #include <cvc/state/state_exec/async_scheduler.h> // exec_scheduler().post_message end-to-end test
@@ -56,12 +60,14 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iostream> // the shipped examples budget test prints its table
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -166,6 +172,13 @@ struct MockBackend : Backend {
   }
   bool item_clicked_flag = false; // §4.6: report the last item as clicked (widget on_click test)
   bool item_clicked() override { return item_clicked_flag; }
+  // Kind::Table: each header as "table_header:<label>:<dir>[:s]" (s: it sorts), and a click on the
+  // one labelled `click_header`.
+  std::string click_header;
+  bool table_header(const std::string &l, int dir, bool sortable) override {
+    rec("table_header:" + l + ":" + std::to_string(dir) + (sortable ? ":s" : ""));
+    return !click_header.empty() && l == click_header;
+  }
   bool item_hovered_flag = false; // §4.6: report the last item as hovered (widget on_hover test)
   bool item_hovered() override { return item_hovered_flag; }
   bool item_dragged_flag = false; // §4.6: report the last item as dragged (widget on_drag test)
@@ -293,6 +306,13 @@ struct MockBackend : Backend {
     last_color[1] = rgb[1];
     last_color[2] = rgb[2];
     rec(std::string("color:") + l);
+    return color_ret;
+  }
+  ColorEdit color_hex(const char *l, const float rgb[3]) override {
+    last_color[0] = rgb[0];
+    last_color[1] = rgb[1];
+    last_color[2] = rgb[2];
+    rec(std::string("color_hex:") + l);
     return color_ret;
   }
   bool draw_image_ret =
@@ -1610,6 +1630,67 @@ TEST(AriadneIsolatedDocs, FilePickOpensItsPickerOnTheFramesThread) {
                             [&](std::thread::id t) { return t != frame_thread; }));
 }
 
+// §5.29 (save-url) binds as it is in an `any` group too: its program hands the save to the
+// Runtime from whichever thread pumps it, and the drain starts it on the frame's thread, where the
+// host's Save dialog is asked. The file is written where the dialog says, and the program learns
+// the name and size, never the path.
+TEST(AriadneIsolatedDocs, SaveUrlAsksForAPathOnTheFramesThread) {
+  namespace fs = std::filesystem;
+  isolated_env_var force("CVC_EXEC_FORCE_MOVE", "1"); // the group alternates between threads
+  cvc::app app;
+  isolate_documents(app, 2);
+  const fs::path dir =
+      fs::temp_directory_path() /
+      ("cvc_runtime_save_" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::create_directories(dir);
+  std::ofstream(dir / "photo", std::ios::binary) << std::string("GIF89a and the rest", 19);
+  const std::thread::id frame_thread = std::this_thread::get_id();
+  struct SaverBackend : MockBackend {
+    std::set<std::thread::id> threads;
+    std::vector<std::string> names;
+    fs::path to;
+    bool ask_save_path(const SavePathRequest &req, SavePathDone done) override {
+      threads.insert(std::this_thread::get_id());
+      names.push_back(req.name);
+      done((to / ("saved-" + std::to_string(names.size()) + ".gif")).string(), std::string());
+      return true;
+    }
+  } sb;
+  sb.to = dir;
+  Runtime rt(app, "docs.saver");
+  rt.set_backend(&sb);
+  rt.set_media_base(dir.string());
+  rt.set_channel_policy({}, {}, /*strict=*/true, /*quiet=*/true);
+  rt.set_root(group({text("saver")}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  EXPECT_EQ(rt.isolated_group()->opts().affinity, cvc::state_exec::group_affinity::any);
+  for (int run = 0; run < 3; ++run) {
+    std::string how = "running";
+    rt.run_program("(begin (state-set \"has\" (if (has? \"save-url\") \"yes\" \"no\"))"
+                   "  (set r (save-url \"file://photo\"))"
+                   "  (state-set \"ok\" (if (get-attr r \"ok\") \"yes\" \"no\"))"
+                   "  (state-set \"name\" (get-attr r \"name\"))"
+                   "  (state-set \"size\" (get-attr r \"size\")))",
+                   [&](const std::string &h) { how = h; });
+    for (int frame = 0; frame < 2000 && how == "running"; ++frame) {
+      isolated_frame(app, rt);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(how, "") << "run " << run;
+    EXPECT_EQ(isolated_value(app, "docs.saver.has"), "yes");
+    EXPECT_EQ(isolated_value(app, "docs.saver.ok"), "yes");
+    EXPECT_EQ(isolated_value(app, "docs.saver.name"), "saved-" + std::to_string(run + 1) + ".gif");
+    EXPECT_EQ(isolated_value(app, "docs.saver.size"), "19");
+    EXPECT_TRUE(fs::exists(dir / ("saved-" + std::to_string(run + 1) + ".gif")));
+  }
+  EXPECT_EQ(sb.names, (std::vector<std::string>{"photo.gif", "photo.gif", "photo.gif"}));
+  EXPECT_EQ(sb.threads, std::set<std::thread::id>{frame_thread})
+      << "a Save dialog asked off the frame's thread";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 // A group a move retired still counts for AppRuntime::idle() and wait_idle() while its kernel
 // runs: a host waiting before it lets go of what an async function uses waits for that kernel
 // too. The move here is a thread-affine declaration over the running document (any to host).
@@ -1967,9 +2048,10 @@ TEST(AriadneIsolatedDocs, IdleAndWaitIdleDecideNothing) {
 }
 
 // R1b skeptic M1: a move re-points the streams the document owns, and only those. A group-0
-// document nested under a moving document's prefix keeps its stream on group 0, its producer's
-// posts never land in the mover's group, and after the mover's teardown the stream still names
-// group 0, not a destroyed group.
+// document nested under a moving document's prefix (kept there by a writable hole: its channels no
+// longer would, S2-Q16) keeps its stream on group 0, its producer's posts still go to group 0 and
+// reach its resident, and after the mover's teardown the stream still names group 0, not a
+// destroyed group.
 TEST(AriadneIsolatedDocs, AMoveLeavesANestedDocumentsStreamAlone) {
   namespace se = cvc::state_exec;
   namespace sx = cvc::ariadne::stream;
@@ -1986,9 +2068,9 @@ TEST(AriadneIsolatedDocs, AMoveLeavesANestedDocumentsStreamAlone) {
   outer->set_channel_policy({}, {}, true, true);
   outer->set_root(group({holed})); // a writable hole out of its prefix: group 0 first
   outer->set_tick_program("(state-set \"ticked\" \"1\")");
-  Runtime inner(app, "docs.outer.inner"); // no strict channels: group 0, always
+  Runtime inner(app, "docs.outer.inner"); // a writable hole out of its prefix: group 0, always
   inner.set_backend(&mb);
-  inner.set_root(group({text("inner")}));
+  inner.set_root(group({text("inner"), holed}));
   std::string how = "running";
   inner.run_program(
       "(state-set \"tok\" (get-attr (stream-open (dict \"id\" \"cam\" \"w\" 4 \"h\" 2 "
@@ -2013,12 +2095,19 @@ TEST(AriadneIsolatedDocs, AMoveLeavesANestedDocumentsStreamAlone) {
   outer->render();
   se::exec_group *g = outer->isolated_group();
   ASSERT_NE(g, nullptr) << outer->isolation_reason();
-  se::async_scheduler *const gs = &g->sched();
   EXPECT_EQ(s->scheduler_for_test(), g0) << "the mover took a nested document's stream";
-  const std::uint64_t posts0 = gs->ingress_posts_for_test();
-  std::thread producer([s] { s->post_seq(7); }); // inner's producer posts a seq
+  // Inner's producer posts a seq, to group 0 still, and inner's resident, started after the move,
+  // takes it. (With the router the key's home is the mover's group, whose prefix covers inner's:
+  // group 0 passes the post on to it, and it delivers it back to the resident in group 0, S2b.)
+  inner.set_tick_program("(state-set \"seq\" (msg-recv \"streams.cam.seq\"))");
+  std::thread producer([s] { s->post_seq(7); });
   producer.join();
-  EXPECT_EQ(gs->ingress_posts_for_test() - posts0, 0u) << "inner's seq landed in the mover's group";
+  for (int f = 0; f < 2000 && isolated_value(app, "docs.outer.inner.seq") != "7"; ++f) {
+    outer->drain();
+    inner.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(isolated_value(app, "docs.outer.inner.seq"), "7") << "inner's resident missed its seq";
   outer.reset();
   EXPECT_EQ(s->scheduler_for_test(), g0);
 }
@@ -2178,6 +2267,27 @@ TEST(AriadneIsolatedDocs, AHostVerbRegisteredWhileItRunsBindsAtTheNextLoad) {
   drain_until(bound);
   EXPECT_EQ(bound, "");
   EXPECT_EQ(calls, 1);
+}
+
+// S2a.5 (S2-Q4): the teardown of a document whose group is attached (Ariadne never attaches one,
+// S2-Q6, but a host may) is not refused as a held group's: it waits for a worker's pump instead
+// (detach_begin), and the group leaves the pool.
+TEST(AriadneIsolatedDocs, AnAttachedGroupsTeardownIsNotRefused) {
+  cvc::app app;
+  isolate_documents(app, 0);
+  MockBackend mb;
+  auto doc = std::make_unique<Runtime>(app, "docs.attached");
+  doc->set_backend(&mb);
+  doc->set_channel_policy({}, {}, true, true);
+  doc->set_root(group({text("attached")}));
+  cvc::state_exec::exec_group *const g = doc->isolated_group();
+  if (!g)
+    GTEST_SKIP() << "not isolated: " << doc->isolation_reason();
+  cvc::exec_pool &pool = app.exec_pool();
+  pool.attach(*g);
+  ASSERT_TRUE(pool.attached(*g));
+  doc.reset();
+  EXPECT_EQ(pool.stats().attached, 0u);
 }
 
 // R1b-mid c-m4, R1b skeptic m2: tearing down a document whose group a pump_all holds is refused in
@@ -2872,6 +2982,209 @@ TEST(AriadneRuntime, GridDispatchesBeginGridAndCells) {
   EXPECT_TRUE(mb.saw("text_line:b"));
 }
 
+// --- Kind::Table --------------------------------------------------------------------------------
+
+namespace {
+// A three-column table "t": name and size sort, the first column does not; two rows of cells.
+Widget sample_table(std::string rows = "2", std::string bind = std::string(),
+                    std::string on = std::string()) {
+  return table("t",
+               {TableColumn{"", Track{Unit::Px, 64.0f}, ""},
+                TableColumn{"name", Track{Unit::Px, 200.0f}, "name"},
+                TableColumn{"size", Track{}, "size"}},
+               std::move(rows), {text("open{i}"), text("name{i}"), text("size{i}")},
+               std::move(bind), std::move(on));
+}
+std::string state_value(cvc::app &app, const std::string &path) {
+  return cvc::state::instance(app)(path).value();
+}
+std::ptrdiff_t log_at(const MockBackend &mb, const std::string &s) {
+  const auto it = std::find(mb.log.begin(), mb.log.end(), s);
+  return it == mb.log.end() ? -1 : it - mb.log.begin();
+}
+} // namespace
+
+// One grid for the whole table: the header's cells, then rows x columns cells, each row under its
+// own id with {i} the row.
+TEST(AriadneTable, OneGridHoldsTheHeaderAndEveryRow) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_root(group({sample_table()}));
+  rt.render();
+  EXPECT_EQ(mb.times("begin_grid:cols=3"), 1) << ::testing::PrintToString(mb.log);
+  EXPECT_EQ(mb.times("end_grid"), 1);
+  EXPECT_EQ(mb.times("next_cell"), 3 + 2 * 3) << "the header, then two rows of three";
+  ASSERT_EQ(mb.grid_ids.size(), 1u);
+  EXPECT_EQ(mb.grid_ids[0], "t");
+  EXPECT_TRUE(mb.saw("table_header::0"));
+  EXPECT_TRUE(mb.saw("table_header:name:0:s"));
+  EXPECT_TRUE(mb.saw("table_header:size:0:s"));
+  for (const char *cell : {"open0", "name0", "size0", "open1", "name1", "size1"})
+    EXPECT_TRUE(mb.saw(std::string("text_line:") + cell)) << cell;
+  // In order: the header, row 0 under its id, row 1 under its id.
+  const std::ptrdiff_t header = log_at(mb, "table_header:size:0:s"), row0 = log_at(mb, "push_id:0"),
+                       first = log_at(mb, "text_line:open0"), row1 = log_at(mb, "push_id:1"),
+                       last = log_at(mb, "text_line:size1");
+  EXPECT_LT(header, row0);
+  EXPECT_LT(row0, first);
+  EXPECT_LT(first, row1);
+  EXPECT_LT(row1, last);
+  EXPECT_LT(last, log_at(mb, "end_grid"));
+}
+
+// A hidden cell keeps its cell (drawn empty), so the cells after it stay in their columns; a
+// table with fewer cells than columns leaves the rest empty.
+TEST(AriadneTable, AHiddenCellKeepsItsSlot) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  Widget t = sample_table();
+  t.children[1].visible_when = "(= {i} 1)"; // the name only on row 1
+  t.children.pop_back();                    // and no cell for the size column
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_EQ(mb.times("next_cell"), 3 + 2 * 3) << "every row still has three cells";
+  EXPECT_FALSE(mb.saw("text_line:name0"));
+  EXPECT_TRUE(mb.saw("text_line:name1"));
+  EXPECT_TRUE(mb.saw("text_line:open0"));
+  EXPECT_TRUE(mb.saw("text_line:open1"));
+}
+
+// A click on a sortable header: that column ascending, then descending, then ascending again; a
+// click on another column sorts by it, ascending. The header after shows the arrow's way.
+TEST(AriadneTable, HeaderClicksToggleTheSort) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_root(group({sample_table()}));
+  const auto click = [&](const std::string &label) {
+    mb.click_header = label;
+    rt.render();
+    mb.click_header.clear();
+  };
+  click("name");
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "name") << "no bind: tree.<id>.sort";
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("table_header:name:1:s")) << ::testing::PrintToString(mb.log);
+  EXPECT_TRUE(mb.saw("table_header:size:0:s"));
+  click("name");
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "-name");
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("table_header:name:-1:s"));
+  click("name");
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "name");
+  click("size");
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "size");
+  click("name");
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "name") << "another column: it, ascending";
+  // A write from anywhere is the sort the header shows.
+  cvc::state::instance(app)("tree.t.sort").value(std::string("-size"));
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("table_header:size:-1:s"));
+  EXPECT_TRUE(mb.saw("table_header:name:0:s"));
+}
+
+// on: runs after the user changes the sort, seeing the new value; never on load. A header that
+// does not sort ignores a click.
+TEST(AriadneTable, OnRunsAfterTheWriteAndNotOnLoad) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_root(group(
+      {sample_table("2", "search.sort", "(state-set \"seen\" (state-get \"search.sort\"))")}));
+  rt.render();
+  rt.drain();
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "seen"), "") << "not on load";
+  mb.click_header = "size";
+  rt.render();
+  mb.click_header.clear();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "search.sort"), "size") << "the bind holds the sort";
+  EXPECT_EQ(state_value(app, "seen"), "size") << "on: ran after the write";
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "") << "a bind: replaces tree.<id>.sort";
+}
+
+TEST(AriadneTable, AHeaderWithoutASortKeyDoesNothing) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  Widget t = sample_table("1", "", "(state-set \"seen\" \"1\")");
+  auto spec = std::make_shared<TableSpec>(*t.table);
+  spec->columns[0].label = "open"; // a label to click, still no sort: key
+  t.table = spec;
+  rt.set_root(group({t}));
+  mb.click_header = "open";
+  rt.render();
+  rt.drain();
+  EXPECT_TRUE(mb.saw("table_header:open:0"));
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "");
+  EXPECT_EQ(state_value(app, "seen"), "") << "no on: either";
+}
+
+// The columns' widths persist as a resizable grid's do: seeded from tree.<id>.columns before the
+// grid opens, written back from what the backend reports after it closes.
+TEST(AriadneTable, ColumnWidthsPersistUnderItsId) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("tree.t.columns").value(std::string("90,100,0"));
+  mb.grid_columns_ret = {64.0f, 230.0f, 0.0f};
+  rt.set_root(group({sample_table()}));
+  rt.render();
+  ASSERT_TRUE(mb.seeded_columns_called);
+  EXPECT_EQ(mb.seeded_columns, (std::vector<float>{90.0f, 100.0f, 0.0f}));
+  EXPECT_EQ(state_value(app, "tree.t.columns"), "64,230,0");
+}
+
+// rows: is a count as repeat: takes it (here an expression), and a table that is itself repeated
+// keeps its cells' {i} for its rows: the outer index reaches its own keys (id:, rows:), not them.
+TEST(AriadneTable, RowsCountAndARepeatedTable) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("n0").value(std::string("1"));
+  cvc::state::instance(app)("n1").value(std::string("2"));
+  Widget t = sample_table("(state-get \"n{i}\")");
+  t.id = "t{i}";
+  t.repeat = "2";
+  rt.set_root(group({t}));
+  rt.render();
+  ASSERT_EQ(mb.grid_ids.size(), 2u);
+  EXPECT_EQ(mb.grid_ids[0], "t0");
+  EXPECT_EQ(mb.grid_ids[1], "t1");
+  EXPECT_EQ(mb.times("next_cell"), (3 + 1 * 3) + (3 + 2 * 3));
+  EXPECT_EQ(mb.times("text_line:name0"), 2) << "row 0 of each table";
+  EXPECT_EQ(mb.times("text_line:name1"), 1) << "row 1 of the second";
+}
+
+// The default header (FTXUI, tvision, any backend without one): the label and the arrow as a line
+// of text, a click on it the backend's item_clicked.
+TEST(AriadneTable, TheDefaultHeaderIsATextLine) {
+  MockBackend mb;
+  mb.item_clicked_flag = true;
+  EXPECT_TRUE(mb.Backend::table_header("name", 1, true));
+  EXPECT_FALSE(mb.Backend::table_header("open", 0, false)) << "a click on it does not sort";
+  EXPECT_TRUE(mb.saw("text_line:name \xE2\x96\xB2"));
+  EXPECT_TRUE(mb.saw("text_line:open"));
+  mb.Backend::table_header("name", -1, true);
+  EXPECT_TRUE(mb.saw("text_line:name \xE2\x96\xBC"));
+  EXPECT_EQ(table_header_text("name", 1, false), "name ^");
+  EXPECT_EQ(table_header_text("name", -1, false), "name v");
+}
+
 TEST(AriadneRuntime, VerticalGroupDoesNotOpenAGrid) {
   cvc::app app;
   Runtime rt(app, "");
@@ -3035,6 +3348,35 @@ TEST(AriadneRuntime, CustomWidgetUncommittedEscapeDoesNotWrite) {
   rt.set_root(group({c}));
   rt.render();
   EXPECT_EQ(cvc::state::instance(app)("c2").value(), "keep"); // uncommitted -> no write
+}
+
+// A custom widget's further events all run, each with its fields; one marked `document` runs at
+// the document's prefix wherever the widget sits (a viewport in a load:ed module raising a scene
+// node's on_pick:), the rest at the widget's own.
+TEST(AriadneRuntime, CustomWidgetEventsRunEachInItsScope) {
+  cvc::app app;
+  Runtime rt(app, "doc");
+  MockBackend mock;
+  rt.set_backend(&mock);
+  mock.custom_ret = CustomEdit{true, false, false, ""};
+  mock.custom_ret.events.push_back(
+      {"(state-set \"who\" (get-attr event \"node\"))", {{"node", "crate"}}, true});
+  mock.custom_ret.events.push_back(
+      {"(state-set \"who\" (get-attr event \"node\"))", {{"node", "lid"}}, false});
+  Widget c;
+  c.kind = Kind::Custom;
+  c.custom_type = "picker";
+  Widget mount;
+  mount.kind = Kind::Group;
+  mount.scope = "mod";
+  mount.children = {c};
+  rt.set_root(group({mount}));
+  rt.render();
+  mock.custom_ret = CustomEdit{}; // raised once
+  rt.drain();
+  cvc::state &tree = cvc::state::instance(app);
+  EXPECT_EQ(tree("doc.who").value(), "crate");   // the document's scope
+  EXPECT_EQ(tree("doc.mod.who").value(), "lid"); // the widget's
 }
 
 TEST(AriadneInit, RunawayScriptIsBoundedNotHang) {
@@ -3821,6 +4163,8 @@ TEST(AriadneStdlib, PredicateRunsTheMaterializersButNotRandom) {
       {"reduce", "(= (collections.reduce (collections.range 5) (lambda (a x) (+ a x)) 0) 10)"},
       {"unique", "(= (collections.unique (string.split (state-get \"csv\") \",\")) "
                  "(list \"b\" \"a\" \"c\"))"},
+      {"sort-by", "(= (collections.sort-by (list (list \"v10\") (list \"v9\")) 0) "
+                  "(list (list \"v9\") (list \"v10\")))"},
       {"dicts", "(= (collections.dict-keys (collections.dict-merge (dict \"a\" 1) (dict \"b\" 2))) "
                 "(list \"a\" \"b\"))"},
       {"shape", "(= (collections.flatten (collections.zip (list 1 2) (collections.reverse (list 3 "
@@ -4359,6 +4703,46 @@ TEST(AriadneRuntime, ColorWidgetReadsAndWritesCsv) {
   mb.color_ret = ColorEdit{true, true, true, {0.1f, 0.5f, 0.9f}};
   rt.render();
   EXPECT_EQ(cvc::state::instance(app)("tint").value(), "0.1,0.5,0.9");
+}
+
+// fmt: hex draws the picker as one "#rrggbb" field (Backend::color_hex), reading and writing the
+// same "r,g,b" key; fmt: rgb (the default) the per-channel picker; another fmt warns.
+TEST(AriadneRuntime, ColorWidgetFmtHexDrawsTheHexPicker) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("tint").value(std::string("0.2,0.4,0.6"));
+  const LoadResult r =
+      load_string(app, "meta: { min_libcvc: \"0.0.0\" }\nwindows:\n  - window: W\n    children:\n"
+                       "      - color: Hex\n        bind: tint\n        fmt: hex\n"
+                       "      - color: Rgb\n        bind: tint\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.warnings.empty());
+  mb.color_ret = ColorEdit{true, true, true, {0.1f, 0.5f, 0.9f}};
+  rt.set_root(r.root);
+  rt.render();
+  EXPECT_TRUE(mb.saw("color_hex:Hex"));
+  EXPECT_FALSE(mb.saw("color:Hex"));
+  EXPECT_TRUE(mb.saw("color:Rgb"));
+  EXPECT_EQ(cvc::state::instance(app)("tint").value(), "0.1,0.5,0.9");
+  const LoadResult bad =
+      load_string(app, "meta: { min_libcvc: \"0.0.0\" }\nwindows:\n  - window: W\n    children:\n"
+                       "      - color: Odd\n        bind: tint\n        fmt: hsv\n");
+  ASSERT_TRUE(bad.ok) << bad.error;
+  // The loader's own warning; a build with the schema validator flags the same fmt as well.
+  std::vector<std::string> loader_warnings;
+  for (const std::string &w : bad.warnings)
+    if (w.rfind("ari: schema: ", 0) != 0)
+      loader_warnings.push_back(w);
+  ASSERT_EQ(loader_warnings.size(), 1u);
+  EXPECT_NE(loader_warnings[0].find("not rgb or hex"), std::string::npos) << loader_warnings[0];
+  if (cvc::ariadne::have_jsonschema()) {
+    bool flagged = false;
+    for (const cvc::ariadne::SchemaIssue &i : bad.schema_issues)
+      flagged = flagged || i.pointer == "/windows/0/children/0/fmt";
+    EXPECT_TRUE(flagged);
+  }
 }
 
 TEST(AriadneRuntime, ColorWidgetFallsBackToTextWhenBackendCantDraw) {
@@ -7905,6 +8289,43 @@ TEST(AriadneRuntime, ProgramsAndWarningsPostToTheFeedFromTheirDocument) {
 
 // §5.24 `notifications: false` keeps the bell out of the tray whatever the feed holds; `- bell`
 // places it among the tray's icons.
+// §5.28 a notification's context menu copies its whole message: the core hands the backend the
+// entry's text (next_item_copy) before the bell's one-line entry and the Notifications window's.
+TEST(AriadneRuntime, ANotificationsEntryCopiesItsWholeMessage) {
+  struct CopyBackend : TrayBackend {
+    void next_item_copy(const std::string &t) override { rec("copy:" + t); }
+  };
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  CopyBackend mb;
+  rt.set_backend(&mb);
+  rt.set_root(group({menubar({menu("File", {})})}));
+  cvc::notification n;
+  n.text = "build failed\nstep 3: link error";
+  cvc::notify(app, n);
+  mb.open = "\xF0\x9F\x94\x94";
+  rt.render();
+  const auto at = [&](const std::string &prefix) {
+    for (std::size_t i = 0; i < mb.log.size(); ++i)
+      if (mb.log[i].rfind(prefix, 0) == 0)
+        return static_cast<int>(i);
+    return -1;
+  };
+  const int copy = at("copy:" + n.text), entry = at("menu_action:\xE2\x80\xA2 build failed  ");
+  ASSERT_GE(copy, 0) << mb.dump();
+  EXPECT_EQ(copy + 1, entry) << "just before the entry\n" << mb.dump();
+  EXPECT_LT(at("copy:"), at("menu_action:Mark all read")) << "the bell's own items copy nothing";
+  EXPECT_EQ(at("copy:"), copy) << "one entry, one copy";
+  // The Notifications window: the same, before the entry's line.
+  mb.open.clear();
+  cvc::state::instance(app)("ui.demo.tree._notifications.open").value("1");
+  mb.log.clear();
+  rt.render();
+  const int wcopy = at("copy:" + n.text), line = at("text_line:\xE2\x80\xA2 build failed  ");
+  ASSERT_GE(wcopy, 0) << mb.dump();
+  EXPECT_EQ(wcopy + 1, line) << mb.dump();
+}
+
 TEST(AriadneRuntime, ADocumentPlacesOrTurnsOffTheBell) {
   {
     cvc::app app;
@@ -8215,6 +8636,131 @@ TEST(AriadneRuntime, AMountsNameNamesEachInstancesApplication) {
   rt2.set_root(group({menubar({menu("File", {})}), one}));
   rt2.render();
   EXPECT_TRUE(mb2.saw("begin_menu:Lab 7")) << mb2.dump();
+}
+
+// The shell's Processes view (docs/roadmap/ARIADNE_SHELL.md 4.10): every process the Runtime starts
+// says whose it is. (ps)'s and (inspect)'s `scope` is its chroot from the document's prefix: "" for
+// the document's own on_tick: and actions, "includes.fe_lab" for a loaded document's on_tick:, its
+// actions and the children they spawn.
+TEST(AriadneRuntime, ProcessRowsSayWhoseTheyAre) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  // A resident writes its own (ps) row's scope, bracketed so that "" shows.
+  const std::string own_row = "(for p (ps) (if (= (get-attr p \"pid\") (self-pid)) (state-set "
+                              "\"seen\" (str-concat \"[\" (get-attr p \"scope\") \"]\")) #f))";
+  // Its Remesh: an action that sleeps, after spawning a child that says it ran and sleeps too.
+  Widget frag = group({menubar({menu("Mesh", {menu_action("Remesh", R"S((begin
+               (spawn "(begin (state-set \"child\" \"ran\") (sleep 600) (state-set \"child\" \"woke\"))"
+                      "child")
+               (state-set "remeshed" "started") (sleep 600) (state-set "remeshed" "woke")))S")})}),
+                       window_with_id("FE", "fe", true)});
+  Widget m = group({frag});
+  m.scope = "includes.fe_lab";
+  m.app_name = "FE Lab";
+  m.tick_script = own_row;
+  rt.set_tick_program(own_row);
+  rt.set_root(group({menubar({menu("File", {})}), m,
+                     window("W", {button("Probe", "(state-set \"probe\" (str-concat \"[\" "
+                                                  "(get-attr (inspect (self-pid)) \"scope\") "
+                                                  "\"]\"))")})}));
+  mb.pick = "Remesh";
+  mb.click_button = "Probe";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  mb.click_button.clear();
+  const auto all_ran = [&] {
+    return sval(app, "ui.demo.seen") == "[]" && sval(app, "ui.demo.probe") == "[]" &&
+           sval(app, "ui.demo.includes.fe_lab.seen") == "[includes.fe_lab]" &&
+           sval(app, "ui.demo.includes.fe_lab.remeshed") == "started" &&
+           sval(app, "ui.demo.includes.fe_lab.child") == "ran";
+  };
+  ASSERT_TRUE(pump_until(rt, all_ran))
+      << sval(app, "ui.demo.seen") << " " << sval(app, "ui.demo.probe") << " "
+      << sval(app, "ui.demo.includes.fe_lab.seen");
+  int own = 0, mounted = 0, children = 0;
+  for (const se::process_info &p : app.exec_scheduler().list_processes()) {
+    if (se::is_finished(p.status))
+      continue;
+    if (p.scope.empty())
+      ++own;
+    else if (p.scope == "includes.fe_lab")
+      ++mounted;
+    else
+      ADD_FAILURE() << "pid " << p.pid << " " << p.name << ": scope '" << p.scope << "'";
+    if (p.name == "child") {
+      EXPECT_EQ(p.scope, "includes.fe_lab") << "a spawned child is its parent's";
+      ++children;
+    }
+  }
+  EXPECT_EQ(own, 1) << "the document's on_tick";
+  EXPECT_EQ(mounted, 3) << "the loaded document's on_tick, its Remesh and the child it spawned";
+  EXPECT_EQ(children, 1);
+}
+
+// The shell's application list (docs/roadmap/ARIADNE_SHELL.md 4.9): the Runtime mirrors each §5.25
+// application under the document's prefix, ariadne.apps.<key>.{name, scope, running}, and the
+// document's own name at ariadne.name. running follows Quit, reopening and Restart; a repeated
+// application has an entry per instance, and one gone from the tree is taken out.
+TEST(AriadneRuntime, TheApplicationsAreMirroredUnderTheDocumentsPrefix) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  Widget root = group({menubar({menu("File", {})}), fe_lab_mount()});
+  root.app_name = "Shell"; // the loader's: the document's meta.name
+  rt.set_root(root);
+  rt.render();
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.name"), "Shell");
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.fe_lab.name"), "FE Lab");
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.fe_lab.scope"), "includes.fe_lab");
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.fe_lab.running"), "1");
+  const auto pick = [&](const char *label) {
+    mb.pick = label;
+    rt.render();
+    rt.drain();
+    mb.pick.clear();
+  };
+  pick("Quit FE Lab");
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.fe_lab.running"), "0") << "Quit";
+  mb.click_toggle = "FE Lab"; // Windows > Applications > FE Lab
+  rt.render();
+  rt.drain();
+  mb.click_toggle.clear();
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.fe_lab.running"), "1") << "opened again";
+  pick("Restart FE Lab");
+  rt.render();
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.fe_lab.running"), "1") << "Restart starts it again";
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.fe_lab.name"), "FE Lab")
+      << "Restart drops the application's state, not its entry";
+
+  Widget cam = fe_lab_mount();
+  cam.repeat = "(int 2)";
+  cam.scope = "includes.cam";
+  cam.app_name = "Camera";
+  rt.set_root(group({menubar({menu("File", {})}), cam}));
+  rt.render();
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.cam_0.name"), "Camera 1");
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.cam_1.name"), "Camera 2");
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.cam_1.scope"), "includes.cam.1");
+  const std::vector<std::string> keys =
+      cvc::state::instance(app)("ui.demo.ariadne.apps").childNames();
+  EXPECT_EQ(keys, (std::vector<std::string>{"cam_0", "cam_1"})) << "fe_lab is gone from the tree";
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.name"), "") << "the new root has no name";
+
+  // A loader's name: (§5.25) names an entry as it names the menu, worked out each frame.
+  cam.app_name_bind = "slots.{i}.name";
+  cvc::state::instance(app)("ui.demo.slots.0.name").value(std::string("tx.wtf"));
+  rt.set_root(group({menubar({menu("File", {})}), cam}));
+  rt.render();
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.cam_0.name"), "tx.wtf");
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.cam_1.name"), "Camera 2") << "no name: its number";
+  cvc::state::instance(app)("ui.demo.slots.0.name").value(std::string("ncviz.com"));
+  rt.render();
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.cam_0.name"), "ncviz.com") << "the next frame's name";
 }
 
 // A document with two bars of its own: one clock and one bell, in the first; the loaded documents'
@@ -12377,9 +12923,11 @@ TEST(SpawnContext, SP01_AChildOfADeletedChrootWritesTheDetachedNode) {
   EXPECT_TRUE(rt.take_reactive_warnings().empty());
 }
 
-// EL-1 (S1-Q6): with ariadne.exec.isolate_documents on, a document gets a group of its own only
-// when it has a prefix, a channels: block enforced strictly, no global channel, no static `/`
-// reference, no oidc use and no writable link: hole whose target leaves its prefix. An ineligible
+// EL-1 (S1-Q6, S2-Q16): with ariadne.exec.isolate_documents on, a document gets a group of its own
+// only when it has a prefix, no oidc use and no writable link: hole whose target leaves its prefix.
+// Its channels no longer matter (S2-Q16 lifted S1-Q6's channel rules: a `/` channel is homed at
+// group 0 and routed): one with no channels: block, a block in warn mode, a global: true channel or
+// a static `/` reference is eligible. An ineligible
 // document stays in group 0 and gives a reason (its wording is not pinned), which the app's log
 // shows once, however many frames it then runs (read through system.log_output; not checked in a
 // log4cplus build). An eligible one's group is affinity::host when its host declared a
@@ -12471,6 +13019,21 @@ TEST(AriadneFrames, EL01_IneligibleDocumentsStayInGroupZero) {
   expect_isolated(load("docs.el.stage.doc", strict + text,
                        [](AppRuntime &a) { a.declare_thread_affine_prefix("docs.el.stage"); }),
                   "host", "a thread-affine prefix declared above it");
+  // S1-Q6's channel rules, lifted by S2-Q16.
+  expect_isolated(load("docs.el.nochannels", std::string(kS1bMeta) + text), "any",
+                  "no channels: block");
+  expect_isolated(load("docs.el.warn", std::string(kS1bMeta) +
+                                           "lint:\n  channels: warn\nchannels:\n  - box\n" + text),
+                  "any", "a channels: block in warn mode");
+  expect_isolated(load("docs.el.global", std::string(kS1bMeta) +
+                                             "channels:\n  - channel: app.quit\n"
+                                             "    global: true\n" +
+                                             text),
+                  "any", "a global: true channel");
+  // The load's channel lint does not read a widget's on_click; S1-Q6's rules did.
+  expect_isolated(load("docs.el.slash", strict + "root:\n  - text: Clickable\n"
+                                                 "    on_click: '(msg-send \"/x\" \"y\")'\n"),
+                  "any", "a static / reference");
   register_action_intrinsics(
       app,
       [](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
@@ -12484,24 +13047,8 @@ TEST(AriadneFrames, EL01_IneligibleDocumentsStayInGroupZero) {
   expect_isolated(native, "host", "a host_only native in its env");
 
   // Ineligible: each stays in group 0.
-  expect_group_zero(load("docs.el.nochannels", std::string(kS1bMeta) + text), "a channels: block");
-  expect_group_zero(
-      load("docs.el.warn",
-           std::string(kS1bMeta) + "lint:\n  channels: warn\nchannels:\n  - box\n" + text),
-      "a channels: block enforced in strict mode");
-  expect_group_zero(load("docs.el.global", std::string(kS1bMeta) +
-                                               "channels:\n  - channel: app.quit\n"
-                                               "    global: true\n" +
-                                               text),
-                    "no global: true channel");
   expect_group_zero(load("docs.el.hole", hole("/shared.level")),
                     "no writable link: hole leaving its prefix");
-  // The load's channel lint does not read a widget's on_click; the placement rules do.
-  AppRuntime &slash = load("docs.el.slash", strict + "root:\n  - text: Clickable\n"
-                                                     "    on_click: '(msg-send \"/x\" \"y\")'\n");
-  expect_group_zero(slash, "no static / reference");
-  EXPECT_NE(slash.runtime().isolation_reason().find("/x"), std::string::npos)
-      << "the reason does not name the static / reference: " << slash.runtime().isolation_reason();
   expect_group_zero(load("", strict + text), "a non-empty prefix");
   if (cvc::net::have_http_backend()) {
     op.emplace();
@@ -12943,6 +13490,90 @@ TEST(AriadneRichText, AnEmptyListInStateIsNoRuns) {
   EXPECT_TRUE(mb.runs[0].empty()) << "not a run of text \"0\"";
 }
 
+// The Processes window (components/processes.ari, docs/roadmap/ARIADNE_SHELL.md 4.10): its step,
+// called from on_tick:, lists the document's processes by application (the document's own by its
+// meta.name, a loaded document's by its name in ariadne.apps), and a row's Kill kills that row's
+// process, here the loaded document's sleeping action, and leaves the rest running.
+TEST(AriadneComponents, ProcessesListsByApplicationAndKillsARow) {
+  namespace se = cvc::state_exec;
+  struct KillBackend : TrayBackend {
+    int kill_row = -1; // the row whose Kill reports a click, counted in the frame's Kill buttons
+    int kills = 0;
+    void begin_frame() override {
+      TrayBackend::begin_frame();
+      kills = 0;
+    }
+    bool button(const char *l) override {
+      MockBackend::button(l);
+      return std::string(l) == "Kill" && kills++ == kill_row;
+    }
+  };
+  namespace fs = std::filesystem;
+  const fs::path file =
+      fs::path(__FILE__).parent_path().parent_path() / "ariadne" / "components" / "processes.ari";
+  if (!fs::exists(file))
+    GTEST_SKIP() << "component sources not found at " << file.string();
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  KillBackend be;
+  rt.set_backend(&be);
+  LoadResult r =
+      load_string(app, "meta: { name: Shell, min_libcvc: \"0.0.0\" }\nimport: " + file.string() +
+                           "\nwindows:\n  - include: processes\n    args: { rows: procs }\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.root.app_name, "Shell") << "the loader names the root by its meta.name";
+  // A loaded document beside it, whose Remesh sleeps.
+  Widget frag = group({menubar({menu("Mesh", {menu_action("Remesh", R"S((begin
+                                    (state-set "remeshed" "started") (sleep 600)
+                                    (state-set "remeshed" "done")))S")})}),
+                       window_with_id("FE", "fe", true)});
+  Widget m = group({frag});
+  m.scope = "includes.fe_lab";
+  m.app_name = "FE Lab";
+  r.root.children.push_back(std::move(m));
+  cvc::state::instance(app)("ui.demo.procs.every").value("0"); // a poll every tick
+  rt.set_tick_program("(processes-step \"procs\")");
+  rt.set_root(std::move(r.root));
+  be.pick = "Remesh";
+  rt.render();
+  rt.drain();
+  be.pick.clear();
+  const auto field = [&](int row, const char *name) {
+    return sval(app, ("ui.demo.procs." + std::to_string(row) + "." + name).c_str());
+  };
+  // The first row of application `name` that waits on `waits` ("" for any), or -1.
+  const auto row_of = [&](const std::string &name, const char *waits) {
+    const std::string n = sval(app, "ui.demo.procs.count");
+    for (int i = 0; i < (n.empty() ? 0 : std::stoi(n)); ++i)
+      if (field(i, "app") == name && (!*waits || field(i, "waits") == waits))
+        return i;
+    return -1;
+  };
+  ASSERT_TRUE(pump_until(rt, [&] { return row_of("FE Lab", "sleep") >= 0; }))
+      << "count " << sval(app, "ui.demo.procs.count") << ", row 0: " << field(0, "app");
+  EXPECT_TRUE(rt.take_reactive_warnings().empty()) << "no rows yet is no warning";
+  ASSERT_GE(row_of("Shell", ""), 0) << "the document's own on_tick, by its meta.name";
+  const int row = row_of("FE Lab", "sleep");
+  EXPECT_EQ(field(row, "scope"), "includes.fe_lab");
+  EXPECT_EQ(field(row, "status"), "waiting");
+  const int pid = std::stoi(field(row, "pid"));
+  const int ticker = std::stoi(field(row_of("Shell", ""), "pid"));
+  be.kill_row = row; // its Kill
+  rt.render();
+  rt.drain();
+  be.kill_row = -1;
+  se::async_scheduler &sched = app.exec_scheduler();
+  ASSERT_TRUE(pump_until(rt, [&] {
+    const std::optional<se::process_info> info = sched.get_process_info(pid);
+    return !info || info->status == se::process_status::killed;
+  }));
+  EXPECT_EQ(sval(app, "ui.demo.includes.fe_lab.remeshed"), "started") << "killed in its sleep";
+  EXPECT_TRUE(pump_until(rt, [&] { return row_of("FE Lab", "") < 0; })) << "its row went";
+  const std::optional<se::process_info> still = sched.get_process_info(ticker);
+  ASSERT_TRUE(still.has_value());
+  EXPECT_FALSE(se::is_finished(still->status)) << "the document's on_tick still runs";
+}
+
 // The conference's Audio window (components/audio_buffers.ari): a name, a graph and a line per
 // person in room_users' rows, each reading that person's own media.<pid>.jb.* keys (the host's
 // voice_monitor). The graphs are repeated charts, so their series take the row's index.
@@ -12997,4 +13628,2049 @@ TEST(AriadneComponents, AudioBuffersDrawsARowPerPerson) {
   ASSERT_EQ(be.charts[1].series.size(), 2u);
   EXPECT_EQ(be.charts[1].series[0].y, (std::vector<double>{100, 0, 40}));
   EXPECT_EQ(be.charts[1].series[1].line, ChartLine::Dashed);
+}
+
+// --- Stage 2b router (S2b.6) ---
+//
+// Threaded S2b.6 (S2.md section 0 rows 21-23, S2-Q16): an isolated document's group is the home of
+// the channels under its prefix, and a `/` channel is homed at group 0 and routed, so its channels
+// no longer keep a document out of a group of its own; group 0 is pumped for what is posted to it
+// even with no live process there. Each case runs at threads 0, 1 and 2 (fork-join: a worker may
+// pump the document's group inside the frame's pump_all), its frames bounded by a 30 s hang guard,
+// never timed.
+
+// S2-Q16, row 23: a document with global channels and a static `/` reference, which S1-Q6 kept in
+// group 0, is isolated now. A group-0 program's send on a global channel reaches the document's
+// action waiting on it (the channel is homed at group 0, the action waits in the document's group),
+// and the document's send on another reaches a group-0 action. Needs the router's routing (S2b.4):
+// on S2b.0's stubs neither message crosses.
+TEST(AriadneRouter, S2b6_AGlobalChannelCrossesBetweenGroupZeroAndADocumentsGroup) {
+  namespace se = cvc::state_exec;
+  for (const unsigned threads : {0u, 1u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    cvc::app app;
+    isolate_documents(app, threads);
+    MockBackend doc_be, host_be;
+    Runtime doc(app, "docs.glob");
+    doc.set_backend(&doc_be);
+    doc.set_channel_policy({}, {"bus", "back"}, /*strict=*/true, /*quiet=*/true);
+    doc.set_root(group({text("glob")}));
+    se::exec_group *const g = doc.isolated_group();
+    ASSERT_NE(g, nullptr) << "a document with global channels stayed in group 0: "
+                          << doc.isolation_reason();
+    EXPECT_EQ(doc.isolation_reason(), "");
+    Runtime host(app, ""); // no prefix: group 0, where a channel is its raw key
+    host.set_backend(&host_be);
+    host.set_root(group({text("host")}));
+    const auto frame = [&] {
+      doc.drain();
+      host.drain();
+    };
+    std::string recv_how = "running", send_how = "running";
+    // A msg-send's message is its envelope; its payload is what was sent.
+    doc.run_program("(state-set \"got\" (get-attr (msg-recv \"/bus\") \"payload\"))",
+                    [&](const std::string &h) { recv_how = h; });
+    host.run_program("(msg-send \"bus\" \"hello\")", [&](const std::string &h) { send_how = h; });
+    EXPECT_TRUE(frames_until(
+        frame, [&] { return recv_how != "running" && send_how != "running"; }, 30.0))
+        << "group 0's send never reached the document's group";
+    EXPECT_EQ(send_how, "");
+    EXPECT_EQ(recv_how, "");
+    EXPECT_EQ(found_value(app, "docs.glob.got"), "hello");
+    // The reverse: the document sends, a group-0 program receives.
+    recv_how = send_how = "running";
+    host.run_program("(state-set \"back\" (get-attr (msg-recv \"back\") \"payload\"))",
+                     [&](const std::string &h) { recv_how = h; });
+    doc.run_program("(msg-send \"/back\" \"pong\")", [&](const std::string &h) { send_how = h; });
+    EXPECT_TRUE(frames_until(
+        frame, [&] { return recv_how != "running" && send_how != "running"; }, 30.0))
+        << "the document's send never reached group 0";
+    EXPECT_EQ(send_how, "");
+    EXPECT_EQ(recv_how, "");
+    EXPECT_EQ(found_value(app, "back"), "pong");
+    EXPECT_EQ(doc.isolated_group(), g) << "the document moved";
+  }
+}
+
+// Row 22: group 0 with no live process is pumped by a document's drain while anything posted waits
+// there. First a host's post to group 0: the next drain applies it there (it joins group 0's
+// pending messages), which it did not while no process lived there. Then a document with no
+// channels: block (eligible since S2-Q16) sends on a `/` channel, homed at group 0, and waits on
+// it: the send and the wait's subscription wait in group 0's ingress, and the document's action
+// gets its message back. Nothing runs on group 0. The first half fails without the fix on S2b.0
+// too; the second needs the router's routing (S2b.4), and on S2b.0's stubs passes without it (the
+// send and the wait meet in the document's group).
+TEST(AriadneRouter, S2b6_GroupZeroWithNoLiveProcessStillDeliversARoutedMessage) {
+  namespace se = cvc::state_exec;
+  for (const unsigned threads : {0u, 1u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    GroupZeroProbeApp app;
+    isolate_documents(app, threads);
+    MockBackend mb;
+    Runtime doc(app, "docs.r22");
+    doc.set_backend(&mb);
+    doc.set_root(group({text("r22")}));
+    ASSERT_NE(doc.isolated_group(), nullptr)
+        << "a document with no channels: block stayed in group 0: " << doc.isolation_reason();
+    se::async_scheduler &g0 = app.exec_scheduler();
+    EXPECT_TRUE(g0.post_message("s2b6.host", se::value_t(std::string("posted"))));
+    ASSERT_TRUE(g0.has_pending_ingress());
+    doc.drain();
+    EXPECT_FALSE(g0.has_pending_ingress()) << "the document's drain did not pump group 0";
+    EXPECT_EQ(g0.pending_message_count("s2b6.host"), 1u);
+    std::string how = "running";
+    doc.run_program("(begin (msg-send \"/r22\" \"ping\")"
+                    " (state-set \"got\" (get-attr (msg-recv \"/r22\") \"payload\")))",
+                    [&](const std::string &h) { how = h; });
+    EXPECT_TRUE(frames_until([&] { doc.drain(); }, [&] { return how != "running"; }, 30.0))
+        << "the routed message never came back: group 0 was not pumped";
+    EXPECT_EQ(how, "");
+    EXPECT_EQ(found_value(app, "docs.r22.got"), "ping");
+    EXPECT_EQ(g0.process_count(), 0) << "a process ran in group 0";
+  }
+}
+
+// Row 23 across a move: a document moved to a new group (a host verb registered while it runs,
+// bound at its next load, as in AHostVerbRegisteredWhileItRunsBindsAtTheNextLoad) keeps receiving
+// on its channels. Its old group is retired while a call of it still runs (a kernel held at a
+// gate), so it is neither pumped nor destroyed; it leaves the router at the move all the same: a
+// message it held for the document (posted before the move, never received) reaches the
+// document's action in the new group, the home of its prefix now, and so does a host's post to
+// group 0 after the move, both before the old group goes. Needs the router's routing and rehoming
+// (S2b.4): on S2b.0's stubs neither arrives.
+TEST(AriadneRouter, S2b6_AMovedDocumentKeepsReceivingOnItsChannels) {
+  namespace se = cvc::state_exec;
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  for (const unsigned threads : {0u, 1u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    cvc::app app;
+    isolate_documents(app, threads);
+    const auto gate = std::make_shared<Gate>();
+    register_action_intrinsics(
+        app,
+        [gate](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
+          se::register_async_fn(env, *ictx.host, "s2b6-hold",
+                                [gate](std::span<const se::value_t>) -> se::async_kernel {
+                                  return [gate](se::async_call &) -> se::value_t {
+                                    gate->pass(120.0); // past the case's own waits
+                                    return se::value_t(std::string("held"));
+                                  };
+                                });
+        },
+        se::provider_affinity::any);
+    TempDocs paths;
+    const std::string doc =
+        paths.write("s2b6_move", std::string(kS1bMeta) + "root:\n  - text: mv\n");
+    MockBackend mb;
+    AppRuntime art(app, "docs.mv");
+    art.set_backend(mb);
+    GateOpener opener{{gate}}; // after the document: the kernel is let go before it goes
+    art.load(doc);
+    se::exec_group *const first = art.runtime().isolated_group();
+    ASSERT_NE(first, nullptr) << art.runtime().isolation_reason();
+    ASSERT_EQ(first->opts().affinity, se::group_affinity::any);
+    const auto frame = [&] { art.drain(); };
+    std::string held = "running";
+    art.run_program("(s2b6-hold)", [&](const std::string &h) { held = h; });
+    ASSERT_TRUE(frames_until(
+        frame, [&] { return gate->arrivals() > 0; }, 30.0))
+        << "the held call never started";
+    // A message on the document's channel, with nobody waiting, joins the pending messages of its
+    // home, the document's group.
+    const std::string key = se::resolve_channel_key("docs.mv", "wake");
+    ASSERT_TRUE(first->sched().post_message(key, se::value_t(std::string("before"))));
+    frame();
+    // The move: a late host verb, bound at the next load, in a host group.
+    art.register_verb("s2b6-verb", [] {});
+    art.load(doc);
+    se::exec_group *const second = art.runtime().isolated_group();
+    ASSERT_NE(second, nullptr) << art.runtime().isolation_reason();
+    ASSERT_NE(second, first) << "the document did not move";
+    EXPECT_EQ(second->opts().affinity, se::group_affinity::host);
+    EXPECT_EQ(held, "did not complete: the document moved to another group");
+    ASSERT_EQ(se::detail::live_groups(app), 2u) << "the old group is not retired";
+    std::string how = "running";
+    art.run_program("(state-set \"before\" (msg-recv \"wake\"))",
+                    [&](const std::string &h) { how = h; });
+    EXPECT_TRUE(frames_until(
+        frame, [&] { return how != "running"; }, 30.0))
+        << "the message the old group held never reached the new group";
+    EXPECT_EQ(how, "");
+    EXPECT_EQ(found_value(app, "docs.mv.before"), "before");
+    how = "running";
+    art.run_program("(state-set \"after\" (msg-recv \"wake\"))",
+                    [&](const std::string &h) { how = h; });
+    EXPECT_TRUE(app.exec_scheduler().post_message(key, se::value_t(std::string("after"))));
+    EXPECT_TRUE(frames_until(
+        frame, [&] { return how != "running"; }, 30.0))
+        << "a host's post to group 0 after the move never reached the new group";
+    EXPECT_EQ(how, "");
+    EXPECT_EQ(found_value(app, "docs.mv.after"), "after");
+    EXPECT_EQ(se::detail::live_groups(app), 2u) << "the old group went before its call ended";
+    gate->release();
+    EXPECT_TRUE(frames_until(
+        frame, [&] { return se::detail::live_groups(app) == 1u; }, 30.0))
+        << "the retired group never went";
+    EXPECT_FALSE(gate->opened_by_itself()) << "the held call waited out its gate";
+  }
+}
+
+// Group 0's token (pycvc's ExecPool.run_all drains group 0's posts under it, on its own thread,
+// S2b.7): while another thread holds it, a Runtime's drain skips group 0, without throwing,
+// and a message posted there waits; once that thread lets go, the next drain delivers it. The
+// document is in group 0 (isolation off), so its drain pumps group 0 every frame. Without the
+// token the drain pumped group 0 under the other thread.
+TEST(AriadneRouter, S2b6_ADrainSkipsAGroupZeroAnotherThreadHolds) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  MockBackend mb;
+  Runtime rt(app, "docs.held0");
+  rt.set_backend(&mb);
+  rt.set_root(group({text("held0")}));
+  std::string how = "running";
+  rt.run_program("(state-set \"got\" (msg-recv \"go\"))", [&](const std::string &h) { how = h; });
+  rt.drain(); // the action starts in group 0 and waits
+  se::async_scheduler &g0 = app.exec_scheduler();
+  std::mutex mu;
+  std::condition_variable cv;
+  bool held = false, let_go = false;
+  std::thread holder([&] {
+    se::async_scheduler::pump_owner_scope token(g0);
+    std::unique_lock<std::mutex> lock(mu);
+    held = true;
+    cv.notify_all();
+    cv.wait(lock, [&] { return let_go; });
+  });
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    cv.wait(lock, [&] { return held; });
+  }
+  EXPECT_TRUE(
+      g0.post_message(se::resolve_channel_key("docs.held0", "go"), se::value_t(std::string("go"))));
+  EXPECT_NO_THROW(rt.drain());
+  EXPECT_TRUE(g0.has_pending_ingress()) << "the drain pumped group 0 while another thread held it";
+  EXPECT_EQ(how, "running");
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    let_go = true;
+  }
+  cv.notify_all();
+  holder.join();
+  EXPECT_TRUE(frames_until([&] { rt.drain(); }, [&] { return how != "running"; }, 30.0))
+      << "the message never came once group 0 was let go";
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(found_value(app, "docs.held0.got"), "go");
+}
+
+// ---- §5.30 right-click menus (context_menu:) -------------------------------------------------
+
+namespace {
+// A backend whose right-click menus open when a test asks: `open_over` opens the `open_nth`
+// (0-based) menu of that kind ("item", "window" or "main") asked on the next walk, reporting `via`
+// and (x, y) as the place it was opened; it stays open until an item runs. `click` is an item
+// label that reports a click while a menu is open.
+struct MenuBackend : MockBackend {
+  bool caps_menu = true;
+  Capabilities capabilities() const override {
+    Capabilities c = MockBackend::capabilities();
+    c.context_menu = caps_menu;
+    return c;
+  }
+  std::string open_over;
+  int open_nth = 0;
+  std::string via = "pointer";
+  float x = 0.0f, y = 0.0f;
+  std::string click;
+  std::string shown;            // the open menu's id
+  int shown_n = -1;             // ... and which of the menus asked in a walk it is
+  std::vector<std::string> ids; // the menus asked this walk, in walk order
+  std::vector<int> kind_of;     // each one's ContextMenuOver, parallel to ids
+  int areas = 0;                // context areas open (balanced)
+  bool in_menu = false;
+  void begin_frame() override {
+    MockBackend::begin_frame();
+    ids.clear();
+    kind_of.clear();
+  }
+  void begin_context_area(const char *id, ContextMenuOver over) override {
+    ++areas;
+    rec(std::string("ctx_area:") + id + (over == ContextMenuOver::Window ? ":window" : ":item"));
+  }
+  void end_context_area() override {
+    --areas;
+    rec("ctx_area_end");
+  }
+  bool begin_context_menu(const char *id, ContextMenuOver over, ContextMenuOpen &o) override {
+    static const char *const kinds[] = {"item", "window", "main"};
+    const int n = static_cast<int>(ids.size());
+    int nth_of_kind = 0;
+    for (int k : kind_of)
+      nth_of_kind += k == static_cast<int>(over) ? 1 : 0;
+    ids.push_back(id);
+    kind_of.push_back(static_cast<int>(over));
+    if (!open_over.empty() && open_over == kinds[static_cast<int>(over)] &&
+        nth_of_kind == open_nth) {
+      open_over.clear();
+      shown = id;
+      shown_n = n;
+      o.now = true;
+      o.via = via;
+      o.x = x;
+      o.y = y;
+    }
+    if (shown != id || shown_n != n)
+      return false;
+    in_menu = true;
+    rec(std::string("ctx_menu:") + id);
+    return true;
+  }
+  void end_context_menu() override {
+    in_menu = false;
+    rec("ctx_menu_end");
+  }
+  bool menu_item_action(const char *l) override {
+    MockBackend::menu_item_action(l);
+    if (!in_menu || click != l)
+      return false;
+    click.clear();
+    shown.clear(); // an item that runs closes its menu
+    shown_n = -1;
+    return true;
+  }
+};
+
+std::string ctx_val(cvc::app &app, const std::string &key) {
+  return cvc::state::instance(app)(key).value();
+}
+} // namespace
+
+// An item of a group's right-click menu runs with the menu's `event`: what it was opened over and
+// that widget's id, the menu's id, how and where, taken when it opened and kept while it stays
+// open. Over a widget that is no scene view the pick's fields are there, empty.
+TEST(AriadneRuntime, ARightClickMenusItemRunsWithItsEvent) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MenuBackend be;
+  rt.set_backend(&be);
+  Widget card = group({text("a card")});
+  card.id = "card";
+  card = with_context_menu(
+      card,
+      {menu_action("Open", "(begin (state-set \"on\" (get-attr event \"on\"))"
+                           " (state-set \"id\" (get-attr event \"id\"))"
+                           " (state-set \"menu\" (get-attr event \"menu\"))"
+                           " (state-set \"via\" (get-attr event \"via\"))"
+                           " (state-set \"at\" (if (and (= (get-attr event \"px\") 12.0)"
+                           " (= (get-attr event \"py\") 5.0)) \"12,5\" \"elsewhere\"))"
+                           " (state-set \"hit\" (get-attr event \"hit\"))"
+                           " (state-set \"node\" (get-attr event \"node\"))"
+                           " (state-set \"ntags\" (length (get-attr event \"tags\"))))"),
+       separator(), menu_action("Close", "(state-set \"closed\" \"1\")")},
+      "card_menu");
+  rt.set_root(group({window("W", {card, button("Go", "go")})}));
+  rt.render();
+  ASSERT_EQ(be.ids.size(), 1u) << "the group's menu is asked, once";
+  EXPECT_EQ(be.areas, 0) << "its area is balanced";
+  EXPECT_TRUE(be.saw("ctx_area:ctx:card:item"));
+  EXPECT_FALSE(be.saw("menu_action:Open")) << "a menu that is not open draws no items";
+  // Its area brackets the group: the card's text is drawn inside it, the button after it.
+  const auto at = [&](const std::string &s) {
+    return std::find(be.log.begin(), be.log.end(), s) - be.log.begin();
+  };
+  EXPECT_LT(at("ctx_area:ctx:card:item"), at("text_line:a card"));
+  EXPECT_LT(at("text_line:a card"), at("ctx_area_end"));
+  EXPECT_LT(at("ctx_area_end"), at("button:Go"));
+
+  be.open_over = "item";
+  be.x = 12.0f;
+  be.y = 5.0f;
+  be.log.clear();
+  rt.render(); // it opens: the core takes its event now
+  EXPECT_TRUE(be.saw("menu_action:Open"));
+  EXPECT_TRUE(be.saw("separator"));
+  EXPECT_TRUE(be.saw("menu_action:Close"));
+  be.via = "key"; // a later walk's report does not change the event taken when it opened
+  be.x = be.y = 0.0f;
+  be.click = "Open";
+  rt.render();
+  ASSERT_TRUE(pump_until(rt, [&] { return ctx_val(app, "ui.on") == "group"; }));
+  EXPECT_EQ(ctx_val(app, "ui.id"), "card");
+  EXPECT_EQ(ctx_val(app, "ui.menu"), "card_menu");
+  EXPECT_EQ(ctx_val(app, "ui.via"), "pointer");
+  EXPECT_EQ(ctx_val(app, "ui.at"), "12,5");
+  EXPECT_EQ(ctx_val(app, "ui.hit"), "0") << "no scene view under it: no hit";
+  EXPECT_EQ(ctx_val(app, "ui.node"), "");
+  EXPECT_EQ(ctx_val(app, "ui.ntags"), "0");
+  be.log.clear();
+  rt.render();
+  EXPECT_FALSE(be.saw("menu_action:Open")) << "the item that ran closed it";
+}
+
+// Over a scene view (a viewport), the menu's event carries the pick at the place it opened,
+// taken once, and the node's tags. An item's visible_when: reads it, so each item shows only over
+// the nodes it acts on, and a menu opened over another node shows other items.
+TEST(AriadneRuntime, ARightClickMenuOverAViewportGetsThePickAndItsVisibleWhenReadsIt) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MenuBackend be;
+  rt.set_backend(&be);
+  Widget flatten = menu_action("Flatten", "(begin (state-set \"node\" (get-attr event \"node\"))"
+                                          " (state-set \"tag\" (nth (get-attr event \"tags\") 1))"
+                                          " (state-set \"x\" (get-attr event \"x\"))"
+                                          " (state-set \"on\" (get-attr event \"on\"))"
+                                          " (state-set \"view\" (get-attr event \"view\")))");
+  flatten.visible_when = "(= (get-attr event \"node\") \"terrain\")";
+  Widget sink = menu_action("Sink", "(state-set \"sunk\" (get-attr event \"node\"))");
+  sink.visible_when = "(= (get-attr event \"node\") \"boat\")";
+  Widget center = menu_action("Center here", "(state-set \"centered\" \"1\")");
+  center.visible_when = "(= (get-attr event \"hit\") \"1\")";
+  Widget view;
+  view.kind = Kind::Custom;
+  view.custom_type = "viewport";
+  view.id = "map";
+  view = with_context_menu(view, {flatten, sink, center});
+  int picks = 0;
+  std::string node = "terrain";
+  be.custom_ret.handled = true;
+  be.custom_ret.context_pick = [&] {
+    ++picks;
+    return std::vector<std::pair<std::string, std::string>>{
+        {"x", "1.5"},           {"y", "2"},      {"z", "0"},  {"hit", "1"}, {"node", node},
+        {"tags", "ground sim"}, {"view", "map"}, {"mods", ""}};
+  };
+  rt.set_root(group({window("Map", {view})}));
+  rt.render();
+  EXPECT_TRUE(be.saw("custom_widget:viewport="));
+  EXPECT_EQ(picks, 0) << "no pick until a menu opens";
+
+  be.open_over = "item";
+  be.log.clear();
+  rt.render();
+  EXPECT_EQ(picks, 1) << "the pick is taken as it opens";
+  EXPECT_TRUE(be.saw("menu_action:Flatten"));
+  EXPECT_TRUE(be.saw("menu_action:Center here"));
+  EXPECT_FALSE(be.saw("menu_action:Sink")) << "Sink is for boats";
+  EXPECT_TRUE(rt.take_reactive_warnings().empty());
+  be.log.clear();
+  rt.render(); // still open: the same event, no second pick
+  EXPECT_EQ(picks, 1);
+  EXPECT_TRUE(be.saw("menu_action:Flatten"));
+  be.click = "Flatten";
+  rt.render();
+  ASSERT_TRUE(pump_until(rt, [&] { return ctx_val(app, "ui.node") == "terrain"; }));
+  EXPECT_EQ(ctx_val(app, "ui.tag"), "sim") << "tags is a list of the node's tags";
+  EXPECT_EQ(ctx_val(app, "ui.x"), "1.5");
+  EXPECT_EQ(ctx_val(app, "ui.on"), "viewport");
+  EXPECT_EQ(ctx_val(app, "ui.view"), "map");
+
+  // Opened again over a boat: its visible_when: is worked out against this menu's event, not the
+  // last one's.
+  node = "boat";
+  be.open_over = "item";
+  be.log.clear();
+  rt.render();
+  EXPECT_EQ(picks, 2);
+  EXPECT_TRUE(be.saw("menu_action:Sink"));
+  EXPECT_FALSE(be.saw("menu_action:Flatten"));
+  be.click = "Sink";
+  rt.render();
+  ASSERT_TRUE(pump_until(rt, [&] { return ctx_val(app, "ui.sunk") == "boat"; }));
+  EXPECT_TRUE(rt.take_reactive_warnings().empty());
+}
+
+// The document's own menu opens over the main view, after the walk, with the host's pick of the
+// main scene. A repeated group's menus are one per instance, each item acting on its row.
+TEST(AriadneRuntime, TheDocumentsMenuIsTheMainViewsAndARepeatedGroupsMenuActsOnItsRow) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MenuBackend be;
+  rt.set_backend(&be);
+  cvc::state::instance(app)("ui.rows").value("3");
+  Widget row = group({text("a row")});
+  row.repeat = "(int (state-get \"rows\"))";
+  row = with_context_menu(row, {menu_action("Pick", "(state-set \"picked\" \"{i}\")")});
+  Widget root = group({window("W", {row})});
+  root = with_context_menu(
+      root,
+      {menu_action("Spawn here", "(begin (state-set \"on\" (get-attr event \"on\"))"
+                                 " (state-set \"view\" (get-attr event \"view\"))"
+                                 " (state-set \"node\" (get-attr event \"node\"))"
+                                 " (state-set \"menu\" (get-attr event \"menu\")))")},
+      "scene");
+  int picks = 0;
+  rt.set_main_view_pick([&] {
+    ++picks;
+    return std::vector<std::pair<std::string, std::string>>{
+        {"node", "ground"}, {"hit", "1"}, {"view", "main"}};
+  });
+  rt.set_root(std::move(root));
+  rt.render();
+  ASSERT_EQ(be.ids.size(), 4u) << "three rows' menus and the main view's";
+  EXPECT_EQ(be.ids.back(), "ctx:main") << "the main view's is asked after every window";
+  EXPECT_EQ(be.kind_of.back(), static_cast<int>(ContextMenuOver::Main));
+  EXPECT_EQ(picks, 0);
+
+  be.open_over = "main";
+  rt.render();
+  EXPECT_EQ(picks, 1);
+  be.click = "Spawn here";
+  rt.render();
+  ASSERT_TRUE(pump_until(rt, [&] { return ctx_val(app, "ui.on") == "main"; }));
+  EXPECT_EQ(ctx_val(app, "ui.view"), "main");
+  EXPECT_EQ(ctx_val(app, "ui.node"), "ground");
+  EXPECT_EQ(ctx_val(app, "ui.menu"), "scene");
+
+  be.open_over = "item";
+  be.open_nth = 2; // the third row's
+  rt.render();
+  be.click = "Pick";
+  rt.render();
+  ASSERT_TRUE(pump_until(rt, [&] { return ctx_val(app, "ui.picked") == "2"; }));
+}
+
+// ui.context_menu: whether the backend opens right-click menus.
+TEST(AriadneRuntime, UiContextMenuSaysWhetherTheBackendOpensRightClickMenus) {
+  cvc::app app;
+  {
+    Runtime rt(app, "");
+    MenuBackend be;
+    rt.set_backend(&be);
+    EXPECT_TRUE(rt.has("ui.context_menu"));
+    EXPECT_TRUE(rt.host_facts().caps.context_menu);
+  }
+  {
+    Runtime rt(app, "");
+    MockBackend be; // the Backend default: no right-click menus
+    rt.set_backend(&be);
+    EXPECT_FALSE(rt.has("ui.context_menu"));
+  }
+}
+
+// ---- docs/roadmap/ARIADNE_SHELL.md SH1: on-demand mounts (mounts:), their verbs and budgets
+// ------
+
+namespace {
+namespace fs = std::filesystem;
+
+// A document on disk for the mounts: tests, in `dir` (made): its path.
+fs::path write_doc(const fs::path &dir, const std::string &name, const std::string &text) {
+  fs::create_directories((dir / name).parent_path());
+  const fs::path p = dir / name;
+  std::ofstream(p, std::ios::binary) << text;
+  return p;
+}
+
+// The value at `path`, or "" when there is none: unlike sval, it makes no node.
+std::string peek(cvc::app &app, const std::string &path) {
+  const cvc::state *n = cvc::state::instance(app).findDescendant(path);
+  return n ? const_cast<cvc::state *>(n)->value() : std::string();
+}
+
+int ival(cvc::app &app, const std::string &path) {
+  const std::string v = cvc::state::instance(app)(path).value();
+  try {
+    return v.empty() ? 0 : static_cast<int>(std::stod(v));
+  } catch (const std::exception &) {
+    return 0;
+  }
+}
+
+// Every live process whose scope is `scope` or under it.
+std::vector<cvc::state_exec::process_info> live_under(cvc::app &app, const std::string &scope) {
+  std::vector<cvc::state_exec::process_info> out;
+  for (const auto &p : app.exec_scheduler().list_processes())
+    if (!cvc::state_exec::is_finished(p.status) &&
+        (p.scope == scope || p.scope.rfind(scope + ".", 0) == 0))
+      out.push_back(p);
+  return out;
+}
+
+const Runtime::MountState *mount_named(const std::vector<Runtime::MountState> &all,
+                                       const std::string &as) {
+  for (const Runtime::MountState &m : all)
+    if (m.as == as)
+      return &m;
+  return nullptr;
+}
+
+// A worker: init: counts its runs, on_tick: its ticks, a window, and its args' {who}.
+const char *const kWorkerDoc = R"(meta: { name: Worker, min_libcvc: "0.0.0" }
+init: (state-set "inits" (str (+ 1 (int (if (is-null (state-get "inits")) 0 (state-get "inits"))))))
+on_tick: (state-set "ticks" (str (+ 1 (int (if (is-null (state-get "ticks")) 0 (state-get "ticks"))))))
+windows:
+  - window: Worker
+    id: worker
+    children:
+      - text: "for {who}"
+      - text: ticks
+        bind: ticks
+)";
+
+const char *const kShellDoc = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+)";
+} // namespace
+
+// Open, close (its programs stopped, its widgets, budget and slot freed), and open again: it
+// resumes with its state, its init: not run again.
+TEST(AriadneMounts, OpenCloseAndReopenKeepItsState) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_open";
+  fs::remove_all(dir);
+  const fs::path worker = write_doc(dir, "worker.ari", kWorkerDoc);
+  const fs::path shell = write_doc(dir, "shell.ari", kShellDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.w.uri").value(worker.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return ival(app, "ui.shell.includes.w.ticks") >= 3; }))
+      << "status " << sval(app, "ui.shell.apps.w.status") << ": "
+      << sval(app, "ui.shell.apps.w.error");
+  const std::vector<Runtime::MountState> open = rt.mounts();
+  ASSERT_EQ(open.size(), 1u);
+  EXPECT_TRUE(open[0].mounted);
+  EXPECT_EQ(open[0].scope, "ui.shell.includes.w");
+  EXPECT_EQ(open[0].principal.rfind("file:", 0), 0u) << open[0].principal;
+  EXPECT_NE(open[0].principal.find("ariadne_mounts_open"), std::string::npos) << open[0].principal;
+  EXPECT_EQ(open[0].budget.steps, Runtime::default_mount_budget("file:x").steps);
+  EXPECT_EQ(sval(app, "ui.shell.apps.w.status"), "open");
+  EXPECT_EQ(sval(app, "ui.shell.ariadne.apps.w.name"), "Worker") << "an application";
+  EXPECT_EQ(sval(app, "ui.shell.ariadne.apps.w.scope"), "includes.w");
+  EXPECT_EQ(ival(app, "ui.shell.includes.w.inits"), 1);
+  EXPECT_TRUE(be.saw_prefix("begin_window:Worker")) << be.dump();
+  EXPECT_FALSE(live_under(app, "includes.w").empty()) << "its on_tick: resident";
+  EXPECT_FALSE(rt.mount_sources().empty());
+
+  // Close: its entry goes.
+  tree("ui.shell.apps").removeChild("w");
+  ASSERT_TRUE(
+      pump_until(rt, [&] { return rt.mounts().empty() && live_under(app, "includes.w").empty(); }));
+  const int at_close = ival(app, "ui.shell.includes.w.ticks");
+  for (int i = 0; i < 5; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(ival(app, "ui.shell.includes.w.ticks"), at_close) << "its programs stopped";
+  EXPECT_GE(at_close, 3) << "its state stays";
+  EXPECT_TRUE(rt.mount_sources().empty());
+  EXPECT_EQ(app.exec_scheduler().accounts_seen(), 0u) << "its budget went with its processes";
+  be.log.clear();
+  rt.render();
+  EXPECT_FALSE(be.saw_prefix("begin_window:Worker")) << "its widgets went";
+  EXPECT_EQ(tree.findDescendant("ui.shell.ariadne.apps.w"), nullptr) << "not an application now";
+
+  // Open again: it resumes.
+  tree("ui.shell.apps.w.uri").value(worker.generic_string());
+  ASSERT_TRUE(
+      pump_until(rt, [&] { return ival(app, "ui.shell.includes.w.ticks") >= at_close + 3; }));
+  EXPECT_EQ(ival(app, "ui.shell.includes.w.inits"), 1) << "resumed: its init: did not run again";
+  fs::remove_all(dir);
+}
+
+// docs/ARIADNE.md §6.8, ARIADNE_SHELL.md 4.12: a local file runs as `local` when the slot's
+// catalog: lists it or its entry's catalog flag is set, and as `file:<its directory>` otherwise.
+// The flag set or cleared on an open entry opens it again as its new principal, its state kept and
+// its init: not run again; when catalog: lists it as well, its principal is the same, and it runs
+// on untouched.
+TEST(AriadneMounts, TheCatalogFlagOrCatalogMakesALocalFileLocal) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_catalog";
+  fs::remove_all(dir);
+  const fs::path worker = write_doc(dir, "worker.ari", kWorkerDoc);
+  const fs::path listed = write_doc(dir, "listed/worker.ari", kWorkerDoc);
+  const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    catalog: [listed/]
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  const auto principal = [&](const std::string &as) {
+    const std::vector<Runtime::MountState> all = rt.mounts();
+    const Runtime::MountState *m = mount_named(all, as);
+    return m && m->mounted ? m->principal : std::string();
+  };
+  const auto steps = [&](const std::string &as) {
+    const std::vector<Runtime::MountState> all = rt.mounts();
+    const Runtime::MountState *m = mount_named(all, as);
+    return m ? m->budget.steps : 0;
+  };
+  const auto pids = [&](const std::string &as) {
+    std::set<int> out;
+    for (const auto &p : live_under(app, "includes." + as))
+      out.insert(p.pid);
+    return out;
+  };
+  // a: neither; b: its flag; c: under catalog:'s prefix.
+  tree("ui.shell.apps.a.uri").value(worker.generic_string());
+  tree("ui.shell.apps.b.uri").value(worker.generic_string());
+  tree("ui.shell.apps.b.catalog").value(std::string("1"));
+  tree("ui.shell.apps.c.uri").value(listed.generic_string());
+  ASSERT_TRUE(pump_until(rt,
+                         [&] {
+                           return ival(app, "ui.shell.includes.a.ticks") >= 2 &&
+                                  ival(app, "ui.shell.includes.b.ticks") >= 2 &&
+                                  ival(app, "ui.shell.includes.c.ticks") >= 2;
+                         }))
+      << "a " << sval(app, "ui.shell.apps.a.error") << "; b " << sval(app, "ui.shell.apps.b.error")
+      << "; c " << sval(app, "ui.shell.apps.c.error");
+  EXPECT_EQ(principal("a").rfind("file:", 0), 0u) << principal("a");
+  EXPECT_EQ(principal("b"), "local");
+  EXPECT_EQ(principal("c"), "local");
+  EXPECT_EQ(sval(app, "ui.shell.apps.b.principal"), "local");
+  EXPECT_EQ(steps("a"), Runtime::default_mount_budget("file:x").steps);
+  EXPECT_EQ(steps("b"), Runtime::default_mount_budget("local").steps);
+
+  // The flag set on a: it opens again as local, resumed.
+  tree("ui.shell.apps.a.catalog").value(std::string("true"));
+  ASSERT_TRUE(pump_until(rt, [&] {
+    return principal("a") == "local" && ival(app, "ui.shell.includes.a.ticks") >= 4;
+  })) << principal("a");
+  EXPECT_EQ(sval(app, "ui.shell.apps.a.principal"), "local");
+  EXPECT_EQ(steps("a"), Runtime::default_mount_budget("local").steps);
+  EXPECT_EQ(ival(app, "ui.shell.includes.a.inits"), 1) << "resumed: its init: did not run again";
+
+  // Cleared on b: it opens again as file:.
+  tree("ui.shell.apps.b.catalog").value(std::string("0"));
+  ASSERT_TRUE(pump_until(rt, [&] { return principal("b").rfind("file:", 0) == 0; }))
+      << principal("b");
+  EXPECT_EQ(steps("b"), Runtime::default_mount_budget("file:x").steps);
+  EXPECT_EQ(ival(app, "ui.shell.includes.b.inits"), 1);
+
+  // Set on c, which catalog: lists: still local, and its programs run on (the same processes).
+  const std::set<int> before = pids("c");
+  ASSERT_FALSE(before.empty());
+  tree("ui.shell.apps.c.catalog").value(std::string("1"));
+  const int ticks = ival(app, "ui.shell.includes.c.ticks");
+  ASSERT_TRUE(pump_until(rt, [&] { return ival(app, "ui.shell.includes.c.ticks") >= ticks + 3; }));
+  EXPECT_EQ(principal("c"), "local");
+  EXPECT_EQ(pids("c"), before) << "not opened again";
+  fs::remove_all(dir);
+}
+
+// A document from the network runs as `remote:<origin>` whatever the slot says of it: its entry's
+// catalog flag makes only a local file `local`.
+TEST(AriadneMounts, TheCatalogFlagLeavesARemoteDocumentRemote) {
+  cvc::app app;
+  Runtime rt(app);
+  TrayBackend be;
+  rt.set_backend(&be);
+  rt.set_mount_loader([](const MountRequest &rq) { // as a fetched document would load
+    MountResult r;
+    r.ok = true;
+    r.canonical = rq.uri;
+    r.wrapper.scope = "includes." + rq.as;
+    r.wrapper.app_name = "Remote";
+    r.wrapper.children.push_back(text("from the network"));
+    return r;
+  });
+  Widget slot;
+  slot.kind = Kind::Mounts;
+  slot.bind = "apps";
+  std::vector<Widget> root;
+  root.push_back(std::move(slot));
+  rt.set_root(group(std::move(root)));
+  cvc::state &tree = cvc::state::instance(app);
+  tree("apps.r.uri").value(std::string("https://apps.example.org/r.ari"));
+  tree("apps.r.catalog").value(std::string("1"));
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "apps.r.status") == "open"; }))
+      << peek(app, "apps.r.error");
+  const std::vector<Runtime::MountState> all = rt.mounts();
+  const Runtime::MountState *m = mount_named(all, "r");
+  ASSERT_NE(m, nullptr);
+  EXPECT_EQ(m->principal, "remote:https://apps.example.org");
+  EXPECT_EQ(m->budget.steps, Runtime::default_mount_budget("remote:x").steps);
+}
+
+// docs/ARIADNE.md §5.3: a mounts: entry's state: is written at its sub-prefix as it opens, just
+// before its init: (which reads it), as a load: module's is. Reopened, it resumes with its state as
+// it was; Restart drops that state and writes the seeds again.
+TEST(AriadneMounts, AMountsStateBlockIsWrittenAsItOpens) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_state";
+  fs::remove_all(dir);
+  const fs::path seeded =
+      write_doc(dir, "seeded.ari", R"(meta: { name: Seeded, min_libcvc: "0.0.0" }
+state:
+  count: 5
+  pos: [1, 2]
+  view: { zoom: 2 }
+init: (state-set "seen" (state-get "count"))
+)");
+  const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+menubar:
+  - menu: File
+    children:
+      - menu_item: New
+root:
+  - mounts: apps
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.s.uri").value(seeded.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.shell.includes.s.seen") == "5"; }))
+      << "status " << sval(app, "ui.shell.apps.s.status") << ": "
+      << sval(app, "ui.shell.apps.s.error") << "; count '" << peek(app, "ui.shell.includes.s.count")
+      << "'";
+  EXPECT_EQ(peek(app, "ui.shell.includes.s.count"), "5");
+  EXPECT_EQ(peek(app, "ui.shell.includes.s.pos"), "1,2");
+  EXPECT_EQ(peek(app, "ui.shell.includes.s.view.zoom"), "2");
+
+  // Closed and opened again: it resumes, its state: not written again.
+  tree("ui.shell.includes.s.count").value("9");
+  tree("ui.shell.apps").removeChild("s");
+  ASSERT_TRUE(pump_until(rt, [&] { return rt.mounts().empty(); }));
+  tree("ui.shell.apps.s.uri").value(seeded.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "ui.shell.apps.s.status") == "open"; }));
+  for (int i = 0; i < 3; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(peek(app, "ui.shell.includes.s.count"), "9");
+
+  // Restart: its state is dropped, and its state: written again before its init: runs.
+  be.pick = "Restart Seeded";
+  rt.render();
+  rt.drain();
+  be.pick.clear();
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.shell.includes.s.count") == "5"; }))
+      << be.dump();
+  EXPECT_EQ(peek(app, "ui.shell.includes.s.seen"), "5");
+  fs::remove_all(dir);
+}
+
+// (app-open URI [AS [ARGS]]) writes the calling document's entry and returns its id; picking one
+// already open returns it; (app-close AS) removes it. A mounted document's programs may not.
+TEST(AriadneMounts, AppOpenAndAppCloseActOnTheCallingDocument) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_verbs";
+  fs::remove_all(dir);
+  const fs::path worker = write_doc(dir, "worker.ari", kWorkerDoc);
+  const fs::path meddler =
+      write_doc(dir, "meddler.ari", R"(meta: { name: Meddler, min_libcvc: "0.0.0" }
+on_tick: (state-set "tried" (try (begin (app-open "x.ari") "opened") (catch (PermissionError e) "refused")))
+)");
+  const std::string w = worker.generic_string(), m = meddler.generic_string();
+  const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+windows:
+  - window: Verbs
+    children:
+      - button: Open
+        on: (state-set "id" (app-open ")" + w + R"("))
+      - button: Open as
+        on: (state-set "id2" (app-open ")" + w + R"(" "ada" (dict "who" "ada")))
+      - button: Meddler
+        on: (app-open ")" + m + R"(" "m")
+      - button: Close
+        on: (state-set "closed" (str (app-close "worker")))
+root:
+  - mounts: apps
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  const auto click = [&](const char *label) {
+    be.click_button = label;
+    rt.render();
+    rt.drain();
+    be.click_button.clear();
+  };
+  click("Open");
+  ASSERT_TRUE(pump_until(rt, [&] { return ival(app, "ui.shell.includes.worker.ticks") >= 1; }))
+      << sval(app, "ui.shell.id");
+  EXPECT_EQ(sval(app, "ui.shell.id"), "worker") << "its id from the file's name";
+  EXPECT_EQ(sval(app, "ui.shell.apps.worker.uri"), w);
+  click("Open");
+  rt.render();
+  EXPECT_EQ(rt.mounts().size(), 1u) << "picking it again finds it open";
+  click("Open as");
+  ASSERT_TRUE(pump_until(rt, [&] { return be.saw("text_line:for ada"); })) << be.dump();
+  EXPECT_EQ(sval(app, "ui.shell.id2"), "ada");
+  EXPECT_EQ(sval(app, "ui.shell.apps.ada.args.who"), "ada") << "its args: substituted";
+  click("Meddler");
+  ASSERT_TRUE(pump_until(rt, [&] { return !sval(app, "ui.shell.includes.m.tried").empty(); }));
+  EXPECT_EQ(sval(app, "ui.shell.includes.m.tried"), "refused")
+      << "a mounted document opens nothing without a grant";
+  EXPECT_EQ(cvc::state::instance(app).findDescendant("ui.shell.apps.x"), nullptr);
+  click("Close");
+  ASSERT_TRUE(pump_until(rt, [&] { return mount_named(rt.mounts(), "worker") == nullptr; }));
+  EXPECT_EQ(sval(app, "ui.shell.closed"), "#t");
+  EXPECT_EQ(rt.mounts().size(), 2u) << "ada and m stay open";
+  fs::remove_all(dir);
+}
+
+// allow: narrows what may be mounted; a refused URI is posted to the feed and its entry says why.
+TEST(AriadneMounts, ARefusedUriIsPostedToTheFeed) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_allow";
+  fs::remove_all(dir);
+  const fs::path ok = write_doc(dir, "allowed/worker.ari", kWorkerDoc);
+  const fs::path no = write_doc(dir, "other/worker.ari", kWorkerDoc);
+  const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    allow: [allowed/]
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.a.uri").value(ok.generic_string());
+  tree("ui.shell.apps.b.uri").value(no.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return rt.mounts().size() == 2; }));
+  const std::vector<Runtime::MountState> both = rt.mounts();
+  const Runtime::MountState *a = mount_named(both, "a");
+  const Runtime::MountState *b = mount_named(both, "b");
+  ASSERT_TRUE(a && b);
+  EXPECT_TRUE(a->mounted) << a->refused;
+  EXPECT_FALSE(b->mounted);
+  EXPECT_NE(b->refused.find("allow:"), std::string::npos) << b->refused;
+  EXPECT_EQ(sval(app, "ui.shell.apps.b.status"), "refused");
+  EXPECT_NE(sval(app, "ui.shell.apps.b.error").find("allow:"), std::string::npos);
+  bool posted = false;
+  for (const cvc::notification_entry &e : cvc::notifications(app))
+    posted = posted || (e.text.find("Not opened") != std::string::npos &&
+                        e.text.find("other") != std::string::npos);
+  EXPECT_TRUE(posted) << "the refusal is in the feed";
+  EXPECT_TRUE(live_under(app, "includes.b").empty()) << "nothing of it runs";
+  // allow: from a key: a list of prefixes.
+  tree("ui.shell.apps").removeChild("b");
+  rt.render();
+  fs::remove_all(dir);
+}
+
+// The requires: check at mount time: what a static load would fail or warn on refuses the mount,
+// named; an optional entry the host lacks does not.
+TEST(AriadneMounts, AnUnmetRequiresRefusesTheMount) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_requires";
+  fs::remove_all(dir);
+  write_doc(dir, "needs_scene.ari",
+            "meta: { name: S, min_libcvc: \"0.0.0\" }\nrequires: [gl.scene]\n");
+  write_doc(dir, "calls.ari",
+            "meta: { name: C, min_libcvc: \"0.0.0\" }\non_tick: (no-such-verb-xyz 1)\n");
+  write_doc(dir, "optional.ari",
+            "meta: { name: O, min_libcvc: \"0.0.0\" }\n"
+            "requires: [{name: gl.scene, optional: true}]\n");
+  write_doc(dir, "scene.ari",
+            "meta: { name: Sc, min_libcvc: \"0.0.0\" }\n"
+            "scene:\n  nodes:\n    - { id: box, type: box }\n");
+  const fs::path shell = write_doc(dir, "shell.ari", kShellDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.shell"); // no scene adapter: no gl.scene
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  for (const char *n : {"needs_scene", "calls", "optional", "scene"})
+    tree(std::string("ui.shell.apps.") + n + ".uri")
+        .value((dir / (std::string(n) + ".ari")).generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return rt.mounts().size() == 4; }));
+  const std::vector<Runtime::MountState> all = rt.mounts();
+  const Runtime::MountState *s = mount_named(all, "needs_scene");
+  const Runtime::MountState *c = mount_named(all, "calls");
+  const Runtime::MountState *o = mount_named(all, "optional");
+  const Runtime::MountState *sc = mount_named(all, "scene");
+  ASSERT_TRUE(s && c && o && sc);
+  EXPECT_FALSE(s->mounted);
+  EXPECT_NE(s->refused.find("gl.scene"), std::string::npos) << s->refused;
+  EXPECT_FALSE(c->mounted);
+  EXPECT_NE(c->refused.find("no-such-verb-xyz"), std::string::npos) << c->refused;
+  EXPECT_TRUE(o->mounted) << o->refused;
+  EXPECT_FALSE(sc->mounted);
+  EXPECT_NE(sc->refused.find("gl.scene"), std::string::npos) << sc->refused;
+  fs::remove_all(dir);
+}
+
+// Hot reload: a mount's file that changed is parsed again; its on_tick: resident stays when its
+// program did not change, and starts again when it did.
+TEST(AriadneMounts, HotReloadKeepsTheResidentWhenItsProgramIsTheSame) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_reload";
+  fs::remove_all(dir);
+  const fs::path worker = write_doc(dir, "worker.ari", kWorkerDoc);
+  const fs::path shell = write_doc(dir, "shell.ari", kShellDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state::instance(app)("ui.shell.apps.w.uri").value(worker.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return ival(app, "ui.shell.includes.w.ticks") >= 2; }));
+  std::vector<cvc::state_exec::process_info> before = live_under(app, "includes.w");
+  ASSERT_EQ(before.size(), 1u);
+  const int resident = before[0].pid;
+  const auto touch = [&](const std::string &text, int seconds) {
+    std::ofstream(worker, std::ios::binary | std::ios::trunc) << text;
+    fs::last_write_time(worker, fs::last_write_time(worker) + std::chrono::seconds(seconds));
+  };
+  std::string renamed = kWorkerDoc;
+  renamed.replace(renamed.find("window: Worker"), 14, "window: Renamed");
+  touch(renamed, 5);
+  EXPECT_TRUE(art.reload_if_changed());
+  ASSERT_TRUE(pump_until(rt, [&] { return be.saw_prefix("begin_window:Renamed"); })) << be.dump();
+  const std::optional<cvc::state_exec::process_info> same =
+      app.exec_scheduler().get_process_info(resident);
+  ASSERT_TRUE(same.has_value());
+  EXPECT_FALSE(cvc::state_exec::is_finished(same->status)) << "the same program: the same resident";
+  EXPECT_EQ(ival(app, "ui.shell.includes.w.inits"), 1) << "a reload is no reopen";
+
+  std::string retick = renamed;
+  retick.replace(retick.find("\"ticks\" (str"), 7, "\"tocks\"");
+  retick.replace(retick.find("(state-get \"ticks\")) 0 (state-get \"ticks\")"), 41,
+                 "(state-get \"tocks\")) 0 (state-get \"tocks\")");
+  touch(retick, 10);
+  EXPECT_TRUE(art.reload_if_changed());
+  ASSERT_TRUE(pump_until(rt, [&] { return ival(app, "ui.shell.includes.w.tocks") >= 2; }));
+  const std::optional<cvc::state_exec::process_info> old =
+      app.exec_scheduler().get_process_info(resident);
+  EXPECT_TRUE(!old || cvc::state_exec::is_finished(old->status)) << "a new program: a new resident";
+  EXPECT_EQ(live_under(app, "includes.w").size(), 1u);
+  fs::remove_all(dir);
+}
+
+// A busy mount is held to its budget while the others run: its processes wait for the next frame
+// once its steps are spent (never killed), the other's on_tick: runs every frame, and after a few
+// seconds at its limit the shell's notice is posted, whose Allow more doubles its budget.
+//
+// Its steps alone hold it (no time limit), and few of them: each frame's pump stops at its own
+// backstop (kPumpMaxSeconds, 0.1 s, half of it the thread's CPU time) whatever the mounts' budgets,
+// and a mount the backstop cut short has not spent its budget, so it is not held that frame. A
+// loaded Debug coverage runner fit 4000 to 5000 of the busy loop's steps in a pump, so a budget of
+// 5000 was held some frames and not others there. 250, and the 500 Allow more makes it, fit
+// several times over.
+TEST(AriadneMounts, ABusyMountIsHeldToItsBudgetWhileTheOthersRun) {
+  constexpr std::uint64_t kSteps = 250;
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_budget";
+  fs::remove_all(dir);
+  const fs::path worker = write_doc(dir, "worker.ari", kWorkerDoc);
+  const fs::path busy = write_doc(dir, "busy.ari", R"(meta: { name: Busy, min_libcvc: "0.0.0" }
+on_tick: |
+  (state-set "spins" (str (+ 1 (int (if (is-null (state-get "spins")) 0 (state-get "spins"))))))
+  (set n 0)
+  (while t (set n (+ n 1)))
+)");
+  const fs::path shell = write_doc(dir, "shell.ari", kShellDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  struct BudgetBackend : TrayBackend {
+    std::string press; // a button whose label starts with it is clicked
+    bool button(const char *l) override {
+      MockBackend::button(l);
+      return !press.empty() && std::string(l).rfind(press, 0) == 0;
+    }
+  } be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  double clock = 100.0; // a frame clock of the test's: a tenth of a second a frame
+  rt.set_frame_clock(clock);
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.busy.budget.steps").value(std::to_string(kSteps));
+  tree("ui.shell.apps.busy.budget.time").value("0"); // steps alone: no wall clock decides it
+  tree("ui.shell.apps.busy.uri").value(busy.generic_string());
+  tree("ui.shell.apps.w.uri").value(worker.generic_string());
+  const auto frame = [&] {
+    clock += 0.1;
+    rt.set_frame_clock(clock);
+    rt.render();
+    rt.drain();
+  };
+  ASSERT_TRUE(pump_until(rt, [&] {
+    return ival(app, "ui.shell.includes.w.ticks") >= 1 &&
+           ival(app, "ui.shell.includes.busy.spins") >= 1;
+  }));
+  const std::vector<cvc::state_exec::process_info> spinning = live_under(app, "includes.busy");
+  ASSERT_EQ(spinning.size(), 1u);
+  const int spinner = spinning[0].pid;
+  const int ticks0 = ival(app, "ui.shell.includes.w.ticks");
+  std::uint64_t most = 0;
+  for (int i = 0; i < 20; ++i) {
+    frame();
+    const std::vector<Runtime::MountState> now = rt.mounts();
+    const Runtime::MountState *b = mount_named(now, "busy");
+    ASSERT_TRUE(b);
+    most = std::max(most, b->steps);
+  }
+  EXPECT_GE(ival(app, "ui.shell.includes.w.ticks"), ticks0 + 15) << "the other runs every frame";
+  const std::vector<Runtime::MountState> after = rt.mounts();
+  const Runtime::MountState *b = mount_named(after, "busy");
+  ASSERT_TRUE(b);
+  EXPECT_TRUE(b->held);
+  EXPECT_GE(b->holds, 10u) << "held every frame";
+  EXPECT_LE(most, kSteps + 64u) << "a frame's steps are its budget's";
+  EXPECT_GE(most, kSteps * 4 / 5) << "and it uses them";
+  const std::optional<cvc::state_exec::process_info> still =
+      app.exec_scheduler().get_process_info(spinner);
+  ASSERT_TRUE(still.has_value());
+  EXPECT_FALSE(cvc::state_exec::is_finished(still->status)) << "held, not killed";
+  EXPECT_EQ(ival(app, "ui.shell.includes.busy.spins"), 1) << "still in its first tick's loop";
+  EXPECT_EQ(sval(app, "ui.shell.ariadne.apps.busy.budget.held"), "1") << "the Processes view's";
+  EXPECT_EQ(sval(app, "ui.shell.ariadne.apps.busy.budget.max_steps"), std::to_string(kSteps));
+
+  // Over 3 seconds at its limit: the notice, once.
+  for (int i = 0; i < 20; ++i)
+    frame();
+  int notices = 0;
+  std::string on;
+  for (const cvc::notification_entry &e : cvc::notifications(app))
+    if (e.text.find("Busy is using all the time it is allowed") != std::string::npos) {
+      ++notices;
+      on = e.on;
+    }
+  EXPECT_EQ(notices, 1);
+  EXPECT_FALSE(on.empty()) << "its click opens the choices";
+  for (const cvc::notification_entry &e : cvc::notifications(app))
+    EXPECT_EQ(e.text.find("Worker is using"), std::string::npos) << "the other is not at its limit";
+  // The notice's choices: Allow more doubles its budget, kept in its entry.
+  tree("ui.shell.tree._budgets.open").value("1");
+  be.press = "Allow more";
+  frame();
+  be.press.clear();
+  frame();
+  EXPECT_EQ(ival(app, "ui.shell.apps.busy.budget.steps"), static_cast<int>(2 * kSteps));
+  const std::vector<Runtime::MountState> doubled = rt.mounts();
+  const Runtime::MountState *more = mount_named(doubled, "busy");
+  ASSERT_TRUE(more);
+  EXPECT_EQ(more->budget.steps, 2 * kSteps);
+  // Quit stops it.
+  be.press = "Quit";
+  frame();
+  be.press.clear();
+  ASSERT_TRUE(pump_until(rt, [&] { return live_under(app, "includes.busy").empty(); }));
+  EXPECT_GE(ival(app, "ui.shell.includes.w.ticks"), ticks0 + 30) << "the other still runs";
+  fs::remove_all(dir);
+}
+
+// A mount's memory: its processes' heap shares, measured as they run and summed by the Runtime,
+// past its budget.memory holds it (it is not killed), and the notice names its memory.
+TEST(AriadneMounts, AMountPastItsMemoryIsHeld) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_memory";
+  fs::remove_all(dir);
+  const fs::path hoard = write_doc(dir, "hoard.ari", R"(meta: { name: Hoard, min_libcvc: "0.0.0" }
+on_tick: |
+  (set big (collections.range 0 20000))
+  (state-set "built" (str (length big)))
+  (set n 0)
+  (while #t (set n (+ n 1)))
+)");
+  const fs::path shell = write_doc(dir, "shell.ari", kShellDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  double clock = 100.0;
+  rt.set_frame_clock(clock);
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.h.budget.memory").value("100000");
+  tree("ui.shell.apps.h.budget.steps").value("0"); // no limit on steps: its memory holds it
+  tree("ui.shell.apps.h.budget.time").value("0");
+  tree("ui.shell.apps.h.uri").value(hoard.generic_string());
+  bool held = false;
+  std::uint64_t memory = 0;
+  for (int i = 0; i < 80 && !held; ++i) {
+    clock += 0.1;
+    rt.set_frame_clock(clock);
+    rt.render();
+    rt.drain();
+    const std::vector<Runtime::MountState> now = rt.mounts();
+    if (const Runtime::MountState *h = mount_named(now, "h")) {
+      memory = h->memory;
+      held = h->held && h->memory > 100000;
+    }
+  }
+  EXPECT_TRUE(held) << "memory " << memory << [&] {
+    std::string all;
+    for (const std::string &w : rt.take_reactive_warnings())
+      all += "; " + w;
+    return all;
+  }();
+  EXPECT_EQ(sval(app, "ui.shell.includes.h.built"), "20000");
+  const std::vector<cvc::state_exec::process_info> live = live_under(app, "includes.h");
+  ASSERT_EQ(live.size(), 1u) << "held, not killed";
+  EXPECT_GT(live[0].heap_memory, 100000u) << "its heap share, measured without a limit of its own";
+  for (int i = 0; i < 40; ++i) {
+    clock += 0.1;
+    rt.set_frame_clock(clock);
+    rt.render();
+    rt.drain();
+  }
+  bool noticed = false;
+  for (const cvc::notification_entry &e : cvc::notifications(app))
+    noticed =
+        noticed || e.text.find("Hoard is using all the memory it is allowed") != std::string::npos;
+  EXPECT_TRUE(noticed);
+  fs::remove_all(dir);
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): every mount with a scene, a mounts: entry as it opens
+// and a load: as the document runs, is realized at its own sub-prefix through the host's adapter,
+// and taken down as it closes; its data: is bound at its sub-prefix before its init: reads it; its
+// world holds in the background as its entry, its slot or its load: says.
+TEST(AriadneMounts, AMountsSceneIsRealizedAtItsSubPrefix) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_scenes";
+  fs::remove_all(dir);
+  write_doc(dir, "table.json", "{\"rows\": 3}");
+  const char *const scene_doc = R"(meta: { name: "{who}", min_libcvc: "0.0.0" }
+data:
+  table: { uri: table.json, as: json }
+init: (state-set "seen" (if (is-null (state-get "data.table.status")) "no" "yes"))
+scene:
+  nodes:
+    - { node: "box_{who}", source: { primitive: cube }, visible: show }
+scenes:
+  - scene: side
+    nodes:
+      - { node: ball, source: { primitive: sphere } }
+)";
+  const fs::path spin = write_doc(dir, "spin.ari", scene_doc);
+  write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - load: spin.ari
+    as: st
+    args: { who: st }
+    in_background: hold
+  - mounts: apps
+    in_background: { bind: hold_all }
+)");
+  struct Realized {
+    std::string id, sub, node;
+    std::size_t scenes = 0;
+  };
+  struct RecordingScene : SceneAdapter {
+    std::vector<Realized> realized;
+    std::vector<std::string> cleared;
+    std::map<std::string, bool> holds;
+    void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
+    bool realize_mount(const std::string &id, const Scene &scene, const std::vector<Scene> &scenes,
+                       const std::string &sub, std::vector<std::string> *) override {
+      realized.push_back(
+          {id, sub, scene.nodes.empty() ? std::string() : scene.nodes[0].id, scenes.size()});
+      return true;
+    }
+    void clear_mount(const std::string &id) override { cleared.push_back(id); }
+    void hold_mount(const std::string &id, bool hold) override { holds[id] = hold; }
+    void sync_visibility(cvc::app &) override {}
+    void tick() override {}
+    bool has(const std::string &id) const {
+      return std::any_of(realized.begin(), realized.end(),
+                         [&](const Realized &r) { return r.id == id; });
+    }
+  } scene;
+  cvc::app app;
+  AppRuntime art(app, "ui.shell", &scene);
+  TrayBackend be;
+  art.set_backend(be);
+  art.load((dir / "shell.ari").string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  const auto frame = [&] {
+    rt.render();
+    art.drain();
+  };
+  tree("ui.shell.apps.a.uri").value(spin.generic_string());
+  tree("ui.shell.apps.a.args.who").value("a");
+  tree("ui.shell.apps.b.uri").value(spin.generic_string());
+  tree("ui.shell.apps.b.args.who").value("b");
+  for (int i = 0;
+       i < 40 && !(scene.has("ui.shell.includes.a") && scene.has("ui.shell.includes.b") &&
+                   scene.has("ui.shell.includes.st"));
+       ++i)
+    frame();
+  ASSERT_TRUE(scene.has("ui.shell.includes.a"));
+  ASSERT_TRUE(scene.has("ui.shell.includes.b"));
+  ASSERT_TRUE(scene.has("ui.shell.includes.st")) << "a load:'s scene too";
+  for (const Realized &r : scene.realized) {
+    EXPECT_EQ(r.sub, r.id) << "realized at its own sub-prefix";
+    EXPECT_EQ(r.scenes, 1u) << "with its scenes:";
+    EXPECT_EQ(r.node, "box_" + r.id.substr(r.id.rfind('.') + 1)) << "its own scene";
+  }
+  for (const char *who : {"a", "b", "st"}) {
+    const std::string sub = std::string("ui.shell.includes.") + who;
+    EXPECT_EQ(sval(app, (sub + ".ariadne.scene").c_str()), "1") << sub;
+    EXPECT_EQ(sval(app, (sub + ".seen").c_str()), "yes") << sub << ": its data: before its init:";
+    EXPECT_NE(tree.findDescendant(sub + ".data.table"), nullptr) << sub;
+  }
+  // In the background: the load: holds; the entries run until the slot's key says hold, and an
+  // entry's own background wins over the slot's.
+  EXPECT_TRUE(scene.holds["ui.shell.includes.st"]);
+  EXPECT_FALSE(scene.holds["ui.shell.includes.a"]);
+  tree("ui.shell.hold_all").value("1");
+  tree("ui.shell.apps.b.background").value("run");
+  frame();
+  frame();
+  EXPECT_TRUE(scene.holds["ui.shell.includes.a"]);
+  EXPECT_FALSE(scene.holds["ui.shell.includes.b"]);
+  // Closing one takes its scene down; the others stay.
+  tree("ui.shell.apps").removeChild("a");
+  for (int i = 0; i < 10 && scene.cleared.empty(); ++i)
+    frame();
+  ASSERT_EQ(scene.cleared.size(), 1u);
+  EXPECT_EQ(scene.cleared[0], "ui.shell.includes.a");
+  EXPECT_EQ(sval(app, "ui.shell.includes.a.ariadne.scene"), "0");
+  frame();
+  EXPECT_EQ(scene.cleared.size(), 1u) << "b and st stay";
+  fs::remove_all(dir);
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3) on a host that draws no mounted scene (ari's terminals,
+// with no scene adapter; an adapter whose realize_mount says no): a load:'s scene is ignored with
+// a warning, its scene window stays hidden, and the Windows menu does not offer it. Where the
+// scene is drawn, the menu lists it under the application's name.
+TEST(AriadneMounts, AHostThatDrawsNoSceneListsNoSceneWindow) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_no_scene";
+  fs::remove_all(dir);
+  write_doc(dir, "spin.ari", R"(meta: { name: Spinner, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - { node: box, source: { primitive: cube } }
+)");
+  const fs::path host = write_doc(dir, "host.ari", R"(meta: { name: Host, min_libcvc: "0.0.0" }
+root:
+  - window: Main
+  - load: spin.ari
+    as: sp
+)");
+  struct Drawn : SceneAdapter {
+    bool draws = false;
+    void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
+    bool realize_mount(const std::string &, const Scene &, const std::vector<Scene> &,
+                       const std::string &, std::vector<std::string> *) override {
+      return draws;
+    }
+    void sync_visibility(cvc::app &) override {}
+    void tick() override {}
+  };
+  struct Case {
+    const char *what;
+    bool adapter, draws;
+  };
+  for (const Case c : {Case{"no scene adapter (ari)", false, false},
+                       Case{"an adapter that draws no mounted scene", true, false},
+                       Case{"an adapter that draws it", true, true}}) {
+    SCOPED_TRACE(c.what);
+    Drawn scene;
+    scene.draws = c.draws;
+    cvc::app app;
+    AppRuntime art(app, "ui", c.adapter ? &scene : nullptr);
+    TrayBackend be;
+    art.set_backend(be);
+    art.load((dir / "host.ari").string());
+    for (int i = 0; i < 4; ++i) {
+      be.log.clear();
+      art.runtime().render();
+      art.drain();
+    }
+    be.log.clear();
+    art.runtime().render(); // a frame after the mount's scene was settled
+    EXPECT_EQ(sval(app, "ui.includes.sp.ariadne.scene"), c.draws ? "1" : "0");
+    EXPECT_TRUE(be.saw("toggle:Main")) << be.dump();
+    EXPECT_EQ(be.saw("toggle:Spinner"), c.draws) << be.dump();
+    if (!c.adapter) {
+      bool warned = false;
+      for (const std::string &w : art.runtime().take_reactive_warnings())
+        warned = warned || w.find("this host draws no scene") != std::string::npos;
+      for (const cvc::notification_entry &e : cvc::notifications(app))
+        warned = warned || e.text.find("this host draws no scene") != std::string::npos;
+      EXPECT_TRUE(warned) << "the scene is ignored aloud";
+    }
+  }
+  fs::remove_all(dir);
+}
+
+// The budget defaults (Runtime::default_mount_budget) settled against the shipped examples
+// (docs/roadmap/ARIADNE_SHELL.md 4.11): every example document, mounted in a shell as a catalog
+// application (the local principal), runs 60 frames, and none is held to its budget. Its busiest
+// frame's steps and seconds are printed: the numbers ARIADNE.md §6.8 cites. A stub scene adapter
+// lets the documents with a scene mount (it draws no mounted scene, so theirs is not drawn; their
+// programs run). A document this host refuses (it needs the network, a player, a relay) is listed,
+// and counts as not held.
+//
+// Each entry's budget.time is 0, so a hold is its steps' or its memory's, both held to the
+// defaults in every build. Its seconds are wall-clock time, which a loaded machine stretches
+// without bound while it runs something else: at twice as many busy threads as cores, an optimized
+// build's frames of under a millisecond took up to 184 ms now and then. So they are judged apart,
+// in an optimized build (the one the default is settled for): every frame but its kSpikes busiest
+// within the default. A Debug coverage build's are printed, not checked: a loaded runner spent 9.5
+// to 28.6 ms in nav_fleet_swarm's busiest frame there, around the 25 ms default.
+TEST(AriadneMounts, TheShippedExamplesKeepWithinTheLocalBudget) {
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define CVC_MOUNTS_TEST_SANITIZED 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define CVC_MOUNTS_TEST_SANITIZED 1
+#endif
+  // By the optimizer, not NDEBUG, which a Debug build can define; a sanitizer's steps cost more.
+#if (defined(__OPTIMIZE__) || (defined(_MSC_VER) && !defined(_DEBUG))) &&                          \
+    !defined(CVC_MOUNTS_TEST_SANITIZED)
+  constexpr bool kTimed = true;
+#else
+  constexpr bool kTimed = false;
+#endif
+  constexpr std::size_t kSpikes = 5; // frames of 60 a loaded machine may stretch (2 seen)
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path docs = root / "examples" / "ariadne" / "documents";
+  if (!fs::exists(docs))
+    GTEST_SKIP() << "examples not found at " << docs.string();
+  struct StubScene : SceneAdapter {
+    void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
+    void sync_visibility(cvc::app &) override {}
+    void tick() override {}
+  } scene;
+  std::vector<fs::path> examples;
+  for (const fs::path &dir : {docs, docs / "apps", root / "examples" / "ariadne" / "terminal"})
+    for (const auto &e : fs::directory_iterator(dir))
+      if (e.path().extension() == ".ari")
+        examples.push_back(e.path());
+  std::sort(examples.begin(), examples.end());
+  ASSERT_GE(examples.size(), 20u);
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_examples";
+  fs::remove_all(dir);
+  std::string catalog;
+  for (const fs::path &p : examples)
+    catalog += "      - \"" + p.generic_string() + "\"\n";
+  const fs::path shell = write_doc(dir, "shell.ari",
+                                   "meta: { name: Shell, min_libcvc: \"0.0.0\" }\n"
+                                   "root:\n  - mounts: apps\n    catalog:\n" +
+                                       catalog);
+  cvc::app app;
+  AppRuntime art(app, "ui.shell", &scene);
+  art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  std::map<std::string, std::string> names; // id -> file
+  for (const fs::path &p : examples) {
+    std::string id;
+    for (const char c : p.stem().string())
+      id.push_back(std::isalnum(static_cast<unsigned char>(c)) ? c : '_');
+    if (names.count(id))
+      id += "_2";
+    names[id] = p.filename().string();
+    tree("ui.shell.apps." + id + ".budget.time").value("0"); // its seconds are judged below
+    tree("ui.shell.apps." + id + ".uri").value(p.generic_string());
+  }
+  struct Most {
+    std::uint64_t steps = 0;
+    double time = 0.0;
+    std::uint64_t memory = 0;
+    bool held = false;
+    std::vector<double> times; // each frame's seconds
+  };
+  std::map<std::string, Most> most;
+  for (int frame = 0; frame < 60; ++frame) {
+    rt.render();
+    rt.drain();
+    for (const Runtime::MountState &m : rt.mounts()) {
+      Most &x = most[m.as];
+      x.steps = std::max(x.steps, m.steps);
+      x.time = std::max(x.time, m.time);
+      x.times.push_back(m.time);
+      x.memory = std::max(x.memory, m.memory);
+      x.held = x.held || m.held || m.holds > 0;
+    }
+  }
+  const Runtime::MountBudget local = Runtime::default_mount_budget("local");
+  std::uint64_t top_steps = 0;
+  double top_time = 0.0;
+  double top_usual = 0.0;
+  std::cout
+      << "example                          principal  steps/frame  ms/frame  ms/usual  memory\n";
+  for (const Runtime::MountState &m : rt.mounts()) {
+    const Most &x = most[m.as];
+    if (!m.mounted) {
+      std::cout << "  " << names[m.as] << ": refused here (" << m.refused.substr(0, 90) << ")\n";
+      continue;
+    }
+    EXPECT_EQ(m.principal, "local") << names[m.as] << " is in the catalog";
+    EXPECT_FALSE(x.held) << names[m.as] << " was held to its budget: " << x.steps << " steps, "
+                         << x.memory << " bytes at most";
+    EXPECT_LT(x.steps, local.steps / 4) << names[m.as] << ": a quarter of the default at most";
+    std::vector<double> times = x.times; // the busiest first
+    std::sort(times.rbegin(), times.rend());
+    const double usual = times.size() > kSpikes ? times[kSpikes] : 0.0;
+    if (kTimed)
+      EXPECT_LT(usual, local.time) << names[m.as] << ": every frame but its " << kSpikes
+                                   << " busiest within the default (busiest " << x.time << " s)";
+    top_steps = std::max(top_steps, x.steps);
+    top_time = std::max(top_time, x.time);
+    top_usual = std::max(top_usual, usual);
+    char line[256];
+    std::snprintf(line, sizeof line, "  %-30s %-9s %10llu  %8.3f  %8.3f  %llu\n",
+                  names[m.as].c_str(), m.principal.c_str(),
+                  static_cast<unsigned long long>(x.steps), x.time * 1e3, usual * 1e3,
+                  static_cast<unsigned long long>(x.memory));
+    std::cout << line;
+  }
+  std::cout << "busiest: " << top_steps << " steps, " << top_time * 1e3 << " ms in a frame, "
+            << top_usual * 1e3 << " ms in all but " << kSpikes << " (local: " << local.steps
+            << " steps, " << local.time * 1e3
+            << (kTimed ? " ms)\n" : " ms; seconds not checked in this build)\n");
+  fs::remove_all(dir);
+}
+
+// The shell component (components/shell.ari) on the SH1 catalog, as the tmux run drives it on a
+// terminal (src/ari/tests/shell_tmux_test.sh), with a mock backend in place of FTXUI: --open
+// opens two catalog entries at start, the Counter's menu joins the bar and its window shows, the
+// Launcher lists the three, Close frees one, and Open brings it back as it was.
+TEST(AriadneComponents, ShellOpensItsCatalogOnDemand) {
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  const fs::path catalog = root / "examples" / "ariadne" / "documents" / "shell_apps.json";
+  if (!fs::exists(shell) || !fs::exists(catalog))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  TrayBackend be;
+  art.set_backend(be);
+  art.set_document_args({"--catalog", catalog.string(), "--open", "counter,json_feed"},
+                        "ari run shell.ari", true);
+  const std::vector<std::string> warnings = art.load(shell.string());
+  for (const std::string &w : warnings)
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  ASSERT_TRUE(pump_until(rt,
+                         [&] {
+                           return peek(app, "ui.shell.shell.apps.counter.status") == "open" &&
+                                  peek(app, "ui.shell.shell.apps.json_feed.status") == "open";
+                         }))
+      << "catalog " << data_status(app, "ui.shell.data.catalog") << ", indexed "
+      << sval(app, "ui.shell.shell.indexed") << ", entries " << sval(app, "ui.shell.shell.catalog")
+      << ", open " << sval(app, "ui.shell.args.open") << "; counter "
+      << peek(app, "ui.shell.shell.apps.counter.error") << "; warnings: " << [&] {
+           std::string all;
+           for (const std::string &w : rt.take_reactive_warnings())
+             all += w + "; ";
+           for (const cvc::notification_entry &e : cvc::notifications(app))
+             all += e.text + "; ";
+           if (cvc::state *apps = cvc::state::instance(app).findDescendant("ui.shell.shell.apps"))
+             for (const std::string &c : apps->childNames())
+               all += c + "(" + peek(app, "ui.shell.shell.apps." + c + ".status") + ") ";
+           return all;
+         }();
+  EXPECT_EQ(sval(app, "ui.shell.shell.catalog"), "3");
+  EXPECT_EQ(sval(app, "ui.shell.shell.catalog.2.title"), "Counter");
+  EXPECT_EQ(peek(app, "ui.shell.shell.apps.counter.principal"), "local") << "the catalog's";
+  EXPECT_EQ(peek(app, "ui.shell.shell.apps.counter.catalog"), "1") << "shell-open flags it";
+  be.log.clear();
+  rt.render();
+  EXPECT_TRUE(be.saw("begin_menu:Counter")) << "its menu joins the bar\n" << be.dump();
+  EXPECT_TRUE(be.saw("begin_menu:JSON feed")) << "an application without a bar has a menu too";
+  EXPECT_TRUE(be.saw_prefix("begin_window:Count")) << be.dump();
+  EXPECT_TRUE(be.saw_prefix("begin_window:Feed"));
+  EXPECT_TRUE(be.saw_prefix("begin_window:Launcher"));
+  EXPECT_TRUE(be.saw("menu_action:Tray demo")) << "the Apps menu lists the catalog by title\n"
+                                               << be.dump();
+  EXPECT_EQ(sval(app, "ui.shell.includes.counter.count"), "0") << "its init: ran";
+  // Its menu's Add one, run in its scope.
+  be.pick = "Add one";
+  rt.render();
+  rt.drain();
+  be.pick.clear();
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "ui.shell.includes.counter.count") == "1"; }));
+  // The Launcher's Close on the Counter's row (shell-close 2): freed, its state kept.
+  std::string how = "running";
+  art.run_program("(shell-close 2)", [&](const std::string &h) { how = h; });
+  ASSERT_TRUE(pump_until(rt, [&] { return mount_named(rt.mounts(), "counter") == nullptr; }))
+      << how;
+  be.log.clear();
+  rt.render();
+  EXPECT_FALSE(be.saw("begin_menu:Counter")) << "closed: its menu went";
+  // The Apps menu's Counter opens it again, as it was.
+  be.pick = "Counter";
+  rt.render();
+  rt.drain();
+  be.pick.clear();
+  ASSERT_TRUE(
+      pump_until(rt, [&] { return peek(app, "ui.shell.shell.apps.counter.status") == "open"; }));
+  EXPECT_EQ(sval(app, "ui.shell.includes.counter.count"), "1") << "resumed with its state";
+}
+
+// ---- docs/roadmap/ARIADNE_SHELL.md 4.9 (SH10): menu items' icons and the shell's Apps menu ------
+
+namespace {
+
+// The tray mock as a backend that draws icons in its menus (menu.icon), each a line `px` tall:
+// every menu_item_with is logged "menu_icon:<label>|<icon>|<letter>", and each published picture
+// is kept by its name.
+struct IconBackend : TrayBackend {
+  bool icons = true;
+  int px = 20;
+  std::map<std::string, cvc::image> images;
+  Capabilities capabilities() const override {
+    Capabilities c = TrayBackend::capabilities();
+    c.menu_icon = icons;
+    return c;
+  }
+  int menu_icon_px() const override { return icons ? px : 0; }
+  bool menu_item_with(const char *label, const MenuItemLook &look) override {
+    rec(std::string("menu_icon:") + label + "|" + look.icon + "|" + look.letter);
+    return !pick.empty() && std::string(label).rfind(pick, 0) == 0;
+  }
+  void set_image(const std::string &name, const cvc::image &img) override {
+    TrayBackend::set_image(name, img);
+    images[name] = img;
+  }
+  // "<icon>|<letter>" as `label` was last drawn with one ("" when it never was).
+  std::string look_of(const std::string &label) const {
+    const std::string p = "menu_icon:" + label + "|";
+    for (auto it = log.rbegin(); it != log.rend(); ++it)
+      if (it->rfind(p, 0) == 0)
+        return it->substr(p.size());
+    return std::string();
+  }
+  // The colour at the middle of the picture `label` was last drawn with: "r,g,b", or "".
+  std::string colour_of(const std::string &label) const {
+    const std::string look = look_of(label);
+    const auto it = images.find(look.substr(0, look.find('|')));
+    if (it == images.end() || it->second.empty() || it->second.channels() < 3)
+      return std::string();
+    const cvc::image &img = it->second;
+    const unsigned char *p = img.data() + (static_cast<std::size_t>(img.height() / 2) *
+                                               static_cast<std::size_t>(img.width()) +
+                                           static_cast<std::size_t>(img.width() / 2)) *
+                                              static_cast<std::size_t>(img.channels());
+    return std::to_string(p[0]) + "," + std::to_string(p[1]) + "," + std::to_string(p[2]);
+  }
+};
+
+// A square PNG of one colour, `px` wide, at `path`.
+void write_square_png(const fs::path &path, int px, unsigned char r, unsigned char g,
+                      unsigned char b) {
+  cvc::image img(px, px, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+  unsigned char *p = img.data();
+  for (int i = 0; i < px * px; ++i) {
+    p[4 * i] = r;
+    p[4 * i + 1] = g;
+    p[4 * i + 2] = b;
+    p[4 * i + 3] = 255;
+  }
+  fs::create_directories(path.parent_path());
+  std::ofstream(path, std::ios::binary) << cvc::encode_png(img);
+}
+
+std::string file_uri(const fs::path &p) {
+  return "file://" + p.lexically_normal().generic_string();
+}
+
+} // namespace
+
+// A menu item's icon on a backend that draws them: of a set, the smallest at least the menu's
+// line, else the largest; a set with none (written empty, or a key nothing wrote yet) its label's
+// first letter; a published picture by its name. A set written by a program at the bound key is
+// drawn once it is there. Without menu.icon, every item is its label alone.
+TEST(AriadneMenuIcons, TheIconThatFitsTheLineIsDrawnElseTheLetter) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_menu_icons";
+  fs::remove_all(dir);
+  write_square_png(dir / "icons" / "small-16.png", 16, 0, 200, 0);  // green
+  write_square_png(dir / "icons" / "medium-32.png", 32, 0, 0, 200); // blue
+  write_square_png(dir / "icons" / "large-64.png", 64, 200, 0, 0);  // red
+  const fs::path doc = write_doc(dir, "menu.ari", R"(meta: { name: Menu, min_libcvc: "0.0.0" }
+menubar:
+  - menu: Apps
+    items:
+      - menu_item: Counter
+        icon:
+          - { src: icons/small-16.png, size: 16 }
+          - { src: icons/medium-32.png, size: 32 }
+          - { src: icons/large-64.png, size: 64 }
+        on: (state-set "picked" "counter")
+      - menu_item: tray demo
+        icon: []
+        on: (state-set "picked" "tray")
+      - menu_item: Bound
+        icon:
+          bind: apps.bound.icons
+        on: (state-set "picked" "bound")
+      - menu_item: Published
+        icon: pub_pic
+        on: (state-set "picked" "pub")
+      - menu_item: Plain
+        on: (state-set "picked" "plain")
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.icons");
+  IconBackend be;
+  art.set_backend(be);
+  for (const std::string &w : art.load(doc.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  ASSERT_TRUE(pump_until(rt, [&] { return !be.colour_of("Counter").empty(); }))
+      << be.look_of("Counter") << "\n"
+      << be.dump();
+  EXPECT_EQ(be.colour_of("Counter"), "0,0,200") << "a 20 px line: the 32 px icon, scaled down";
+  EXPECT_EQ(be.look_of("tray demo"), "|T") << "no icon: its first letter";
+  EXPECT_EQ(be.look_of("Bound"), "|B") << "nothing at its key yet: its letter";
+  EXPECT_EQ(be.look_of("Published"), "pub_pic|") << "a published picture, by its name";
+  EXPECT_TRUE(be.saw("menu_action:Plain")) << "an item without icon: is drawn as it always was";
+  EXPECT_EQ(be.look_of("Plain"), "");
+
+  // A program writes the bound set (as the shell does from (app-info URI)): one 16 px icon, which
+  // is the largest there is, scaled up to the line.
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.icons.apps.bound.icons.0.src").value(file_uri(dir / "icons" / "small-16.png"));
+  tree("ui.icons.apps.bound.icons.0.size").value("16");
+  EXPECT_TRUE(pump_until(rt, [&] { return be.colour_of("Bound") == "0,200,0"; }))
+      << be.look_of("Bound");
+
+  // A display at a larger scale: a 64 px line takes the 64 px icon.
+  be.px = 64;
+  EXPECT_TRUE(pump_until(rt, [&] { return be.colour_of("Counter") == "200,0,0"; }))
+      << be.look_of("Counter");
+
+  // A backend that draws no pictures in a menu (a terminal): the names alone.
+  be.icons = false;
+  be.log.clear();
+  rt.render();
+  EXPECT_TRUE(be.saw("menu_action:Counter")) << be.dump();
+  EXPECT_TRUE(be.saw("menu_action:tray demo"));
+  EXPECT_FALSE(be.saw_prefix("menu_icon:"));
+
+  // An item with an icon runs as any other.
+  be.icons = true;
+  be.pick = "Counter";
+  rt.render();
+  rt.drain();
+  be.pick.clear();
+  EXPECT_TRUE(pump_until(rt, [&] { return sval(app, "ui.icons.picked") == "counter"; }));
+  fs::remove_all(dir);
+}
+
+// The shell's Apps menu (components/shell.ari, SH10): each catalog entry with its document's icon,
+// read from its meta: without running it ((app-info URI)), and a tile with its first letter for one
+// with none; an application opened from elsewhere (--open naming a document, not a slug) listed
+// under a separator while it runs and gone when it closes; and picking an open one brings it to the
+// front, its windows raised.
+TEST(AriadneComponents, TheShellsAppsMenuShowsIconsAndAppsFromElsewhere) {
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  const fs::path catalog = root / "examples" / "ariadne" / "documents" / "shell_apps.json";
+  if (!fs::exists(shell) || !fs::exists(catalog))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  const fs::path dir = fs::temp_directory_path() / "ariadne_shell_elsewhere";
+  fs::remove_all(dir);
+  const fs::path notes = write_doc(dir, "notes.ari",
+                                   "meta: { name: Notes, min_libcvc: \"0.0.0\" }\n"
+                                   "windows:\n  - window: Notes\n    id: notes\n    children:\n"
+                                   "      - text: a note\n");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  IconBackend be;
+  art.set_backend(be);
+  art.set_document_args({"--catalog", catalog.string(), "--open",
+                         "counter," + notes.lexically_normal().generic_string()},
+                        "ari run shell.ari", true);
+  for (const std::string &w : art.load(shell.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  // The one from elsewhere is counted in shell.others once its entry's uri is written ((app-open)
+  // in a drain); its mount opens, and its status is written, at a later frame's render. So wait for
+  // its own status too, not only the count (under CVC_EXEC_THREADS=auto the count can come first).
+  const auto other_status = [&] {
+    const std::string id = peek(app, "ui.shell.shell.others.0.id");
+    return id.empty() ? std::string() : peek(app, "ui.shell.shell.apps." + id + ".status");
+  };
+  ASSERT_TRUE(pump_until(rt,
+                         [&] {
+                           return peek(app, "ui.shell.shell.apps.counter.status") == "open" &&
+                                  peek(app, "ui.shell.shell.others") == "1" &&
+                                  other_status() == "open";
+                         }))
+      << "counter " << peek(app, "ui.shell.shell.apps.counter.status") << ", others "
+      << peek(app, "ui.shell.shell.others") << ", the other " << other_status() << "; " << [&] {
+           std::string all;
+           for (const std::string &w : rt.take_reactive_warnings())
+             all += w + "; ";
+           for (const cvc::notification_entry &e : cvc::notifications(app))
+             all += e.text + "; ";
+           return all;
+         }();
+  // The catalog's icons, from each document's meta: (Counter has three, the tray demo none).
+  const std::string counter_icon = peek(app, "ui.shell.shell.catalog.2.icons.0.src");
+  EXPECT_EQ(counter_icon.rfind("file://", 0), 0u) << counter_icon;
+  EXPECT_NE(counter_icon.find("/icons/counter-16.png"), std::string::npos) << counter_icon;
+  EXPECT_EQ(peek(app, "ui.shell.shell.catalog.2.icons.0.size"), "16");
+  EXPECT_EQ(peek(app, "ui.shell.shell.catalog.2.icons.2.size"), "64");
+  EXPECT_EQ(peek(app, "ui.shell.shell.catalog.2.icons.3.src"), "") << "the set ends there";
+  EXPECT_EQ(peek(app, "ui.shell.shell.catalog.0.icons.0.src"), "") << "the tray demo has none";
+  // The one from elsewhere, by its meta: name.
+  const std::string other = peek(app, "ui.shell.shell.others.0.id");
+  EXPECT_FALSE(other.empty());
+  EXPECT_EQ(peek(app, "ui.shell.shell.others.0.title"), "Notes");
+  EXPECT_EQ(peek(app, "ui.shell.shell.apps." + other + ".status"), "open");
+  EXPECT_NE(peek(app, "ui.shell.shell.apps." + other + ".principal"), "local")
+      << "not the catalog's: a file: principal";
+
+  // The menu: Counter's icon (the 32 px one fits a 20 px line), the tray demo's letter, then the
+  // separator and Notes, with its letter.
+  ASSERT_TRUE(pump_until(rt, [&] {
+    const std::string look = be.look_of("Counter");
+    return !look.empty() && look[0] != '|';
+  })) << be.look_of("Counter");
+  EXPECT_EQ(be.look_of("Tray demo"), "|T");
+  EXPECT_TRUE(pump_until(rt, [&] { return be.look_of("JSON feed").rfind("media:", 0) == 0; }))
+      << "JSON feed's icon: " << be.look_of("JSON feed");
+  be.log.clear();
+  rt.render();
+  const auto at = [&](const std::string &prefix) {
+    for (std::size_t i = 0; i < be.log.size(); ++i)
+      if (be.log[i].rfind(prefix, 0) == 0)
+        return static_cast<long>(i);
+    return -1L;
+  };
+  const long counter_at = at("menu_icon:Counter|"), notes_at = at("menu_icon:Notes|");
+  ASSERT_GE(counter_at, 0) << be.dump();
+  ASSERT_GT(notes_at, counter_at) << "listed after the catalog\n" << be.dump();
+  EXPECT_EQ(be.look_of("Notes"), "|N");
+  bool rule = false;
+  for (long i = counter_at; i < notes_at; ++i)
+    rule = rule || be.log[static_cast<std::size_t>(i)] == "separator";
+  EXPECT_TRUE(rule) << "under a separator\n" << be.dump();
+
+  // Picking Counter while it runs brings it to the front: its window is raised.
+  cvc::state::instance(app)("ui.shell.includes.counter.tree.count.raise").value("0");
+  be.pick = "Counter";
+  rt.render();
+  rt.drain();
+  be.pick.clear();
+  EXPECT_TRUE(pump_until(
+      rt, [&] { return peek(app, "ui.shell.includes.counter.tree.count.raise") == "1"; }))
+      << "raise " << peek(app, "ui.shell.includes.counter.tree.count.raise");
+  EXPECT_EQ(peek(app, "ui.shell.shell.apps.counter.status"), "open") << "still the one";
+
+  // Closing the one from elsewhere takes it off the menu; the catalog's entries stay.
+  std::string how = "running";
+  art.run_program("(app-close \"" + other + "\")", [&](const std::string &h) { how = h; });
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.shell.shell.others") == "0"; })) << how;
+  be.log.clear();
+  rt.render();
+  EXPECT_FALSE(be.saw_prefix("menu_icon:Notes")) << be.dump();
+  EXPECT_TRUE(be.saw_prefix("menu_icon:Counter|"));
+  EXPECT_TRUE(be.saw_prefix("menu_icon:Tray demo|"));
+  fs::remove_all(dir);
+}
+
+// ---- docs/roadmap/ARIADNE_SHELL.md SH11: a mount reaches the network as its principal
+// ------
+
+namespace {
+
+const char *const kPlainDoc = R"(meta: { name: Plain, min_libcvc: "0.0.0" }
+root:
+  - text: plain
+)";
+
+// Run `program` as a program of the mount at `scope` (start_process with its chroot) and pump
+// frames until it ends: "" or why not.
+std::string run_in_mount(Runtime &rt, const std::string &scope, const std::string &program) {
+  bool ended = false;
+  std::string how = "unset";
+  LaneProcess p;
+  p.program = program;
+  p.name = "sh11";
+  p.scope = scope;
+  p.done = [&](const std::string &h) {
+    ended = true;
+    how = h;
+  };
+  rt.start_process(std::move(p));
+  return pump_until(rt, [&] { return ended; }, 20000) ? how : "timed out";
+}
+
+} // namespace
+
+// Each mounts: entry runs as the principal SH1 fixed for it: the catalog's document as `local`,
+// with the launcher's allowlist and credentials; another file as `file:<its directory>`, which
+// finds none of them and reaches nothing it was not granted. Closing it drops its principal.
+TEST(AriadneMountsNet, AMountReachesTheNetworkAsItsPrincipal) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "libcvc built without an HTTP backend";
+  LocalHttpServer api(txwtf);
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_net";
+  fs::remove_all(dir);
+  const fs::path feed = write_doc(dir / "catalog", "feed.ari", kPlainDoc);
+  const fs::path stranger = write_doc(dir / "downloads", "stranger.ari", kPlainDoc);
+  const fs::path shell = write_doc(
+      dir, "shell.ari",
+      std::string("meta: { name: Shell, min_libcvc: \"0.0.0\" }\nroot:\n  - mounts: apps\n"
+                  "    catalog:\n      - \"") +
+          feed.generic_string() + "\"\n");
+  cvc::app app;
+  ASSERT_EQ(enable_net(app, allow({api.origin()})), "");
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.feed.uri").value(feed.generic_string());
+  tree("ui.shell.apps.stranger.uri").value(stranger.generic_string());
+  ASSERT_TRUE(pump_until(rt,
+                         [&] {
+                           return peek(app, "ui.shell.apps.feed.status") == "open" &&
+                                  peek(app, "ui.shell.apps.stranger.status") == "open";
+                         }))
+      << peek(app, "ui.shell.apps.feed.error") << "; " << peek(app, "ui.shell.apps.stranger.error");
+  const std::string feed_scope = "ui.shell.includes.feed",
+                    stranger_scope = "ui.shell.includes.stranger";
+  EXPECT_EQ(cvc::ariadne::scope_principal(app, feed_scope).principal, "local");
+  const std::string theirs = cvc::ariadne::scope_principal(app, stranger_scope).principal;
+  EXPECT_EQ(theirs.rfind("file:", 0), 0u) << theirs;
+  EXPECT_NE(theirs.find("downloads"), std::string::npos) << theirs;
+  EXPECT_EQ(mount_named(rt.mounts(), "stranger")->principal, theirs) << "one spelling";
+
+  ASSERT_EQ(run_in_mount(rt, feed_scope, login_program(api)), "");
+  EXPECT_EQ(sval(app, "ui.shell.includes.feed.login.captured"), "true");
+  ASSERT_EQ(run_in_mount(rt, stranger_scope,
+                         "(begin (state-set \"has\" (net-auth-has? \"txwtf\"))"
+                         " (state-set \"allowed\" (net-allowed? \"" +
+                             api.url("/user/me") +
+                             "\"))"
+                             " (set r (try (http-get \"" +
+                             api.url("/user/me") +
+                             "\" (dict \"auth\" \"txwtf\")) (catch (e) (dict \"status\" -1))))"
+                             " (state-set \"status\" (get-attr r \"status\")))"),
+            "");
+  EXPECT_EQ(sval(app, "ui.shell.includes.stranger.has"), "false");
+  EXPECT_EQ(sval(app, "ui.shell.includes.stranger.allowed"), "false");
+  EXPECT_NE(sval(app, "ui.shell.includes.stranger.status"), "200");
+  EXPECT_EQ(api.requests().size(), 1u) << "only the feed's sign-in reached the site";
+
+  // Closed: its principal goes with it.
+  tree("ui.shell.apps").removeChild("stranger");
+  ASSERT_TRUE(pump_until(rt, [&] { return mount_named(rt.mounts(), "stranger") == nullptr; }));
+  for (const auto &[scope, p] : cvc::ariadne::scope_principals(app))
+    EXPECT_NE(scope, stranger_scope);
+  fs::remove_all(dir);
+}
+
+// A local application's entry may give it a network of its own (shell.apps.<as>.net_policy and
+// .credential_store, as bin/nicotina's flags): it signs in into its own file. One whose policy
+// does not load is refused, and so is a sandboxed one that names a store.
+TEST(AriadneMountsNet, AnEntryGivesALocalApplicationItsOwnNetwork) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "libcvc built without an HTTP backend";
+  LocalHttpServer api(txwtf);
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_own_net";
+  fs::remove_all(dir);
+  const fs::path feed = write_doc(dir / "catalog", "nicotina.ari", kPlainDoc);
+  const fs::path stranger = write_doc(dir / "downloads", "stranger.ari", kPlainDoc);
+  const fs::path policy = write_doc(
+      dir, "fleet.policy", "allow " + api.origin() + "\ncredential txwtf " + api.origin() + "\n");
+  const fs::path store = dir / "nicotina" / "credentials";
+  const fs::path shell = write_doc(
+      dir, "shell.ari",
+      std::string("meta: { name: Shell, min_libcvc: \"0.0.0\" }\nroot:\n  - mounts: apps\n"
+                  "    catalog:\n      - \"") +
+          feed.generic_string() + "\"\n");
+  cvc::app app;
+  ASSERT_EQ(enable_net(app, allow({"https://tx.wtf"})), ""); // the shell's own: not nicotina's site
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.nicotina.net_policy").value(policy.string());
+  tree("ui.shell.apps.nicotina.credential_store").value(store.string());
+  tree("ui.shell.apps.nicotina.uri").value(feed.generic_string());
+  tree("ui.shell.apps.bad.net_policy").value((dir / "missing.policy").string());
+  tree("ui.shell.apps.bad.uri").value(feed.generic_string());
+  tree("ui.shell.apps.sneaky.credential_store").value(store.string());
+  tree("ui.shell.apps.sneaky.uri").value(stranger.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] {
+    return peek(app, "ui.shell.apps.nicotina.status") == "open" &&
+           peek(app, "ui.shell.apps.bad.status") == "refused" &&
+           peek(app, "ui.shell.apps.sneaky.status") == "refused";
+  })) << peek(app, "ui.shell.apps.nicotina.error");
+  EXPECT_NE(peek(app, "ui.shell.apps.bad.error").find("net_policy"), std::string::npos)
+      << peek(app, "ui.shell.apps.bad.error");
+  EXPECT_NE(peek(app, "ui.shell.apps.sneaky.error").find("sandboxed"), std::string::npos)
+      << peek(app, "ui.shell.apps.sneaky.error");
+
+  const std::string scope = "ui.shell.includes.nicotina";
+  const std::optional<NetAccess> own = cvc::ariadne::net_host_access(app, scope);
+  ASSERT_TRUE(own && own->credentials);
+  EXPECT_EQ(fs::path(own->credentials->path()), store);
+  ASSERT_EQ(run_in_mount(rt, scope, login_program(api)), "");
+  EXPECT_EQ(sval(app, "ui.shell.includes.nicotina.login.captured"), "true");
+  std::ostringstream text;
+  {
+    std::ifstream in(store, std::ios::binary); // closed before the directory is removed
+    text << in.rdbuf();
+  }
+  EXPECT_NE(text.str().find("local txwtf " + api.origin() + " "), std::string::npos)
+      << "kept in its own file";
+  EXPECT_FALSE(cvc::ariadne::net_host_access(app)->credentials->has("txwtf"))
+      << "not in the shell's store";
+  fs::remove_all(dir);
+}
+
+// shell.ari: a catalog entry's net_policy and credential_store (relative to the catalog) open it
+// under its slug with that network.
+TEST(AriadneComponents, ShellGivesACatalogEntryItsOwnNetwork) {
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  if (!fs::exists(shell))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  const fs::path dir = fs::temp_directory_path() / "ariadne_shell_own_net";
+  fs::remove_all(dir);
+  write_doc(dir, "nicotina.ari", kPlainDoc);
+  write_doc(dir, "fleet.policy", "allow https://tx.wtf\ncredential txwtf https://tx.wtf\n");
+  const fs::path catalog =
+      write_doc(dir, "apps.json",
+                R"({"demos": [{"slug": "nicotina", "title": "nicotina", "desc": "TX.WTF",
+  "doc": "nicotina.ari", "net_policy": "fleet.policy", "credential_store": "nicotina/credentials"}]})");
+  cvc::app app;
+  ASSERT_EQ(enable_net(app, allow({"https://example.test"})), "");
+  AppRuntime art(app, "ui.shell");
+  art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  TrayBackend be;
+  art.set_backend(be);
+  art.set_document_args({"--catalog", catalog.string(), "--open", "nicotina"}, "ari run shell.ari",
+                        true);
+  for (const std::string &w : art.load(shell.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  ASSERT_TRUE(
+      pump_until(rt, [&] { return peek(app, "ui.shell.shell.apps.nicotina.status") == "open"; }))
+      << "catalog " << data_status(app, "ui.shell.data.catalog") << "; "
+      << peek(app, "ui.shell.shell.apps.nicotina.error");
+  const std::string scope = "ui.shell.includes.nicotina";
+  EXPECT_EQ(cvc::ariadne::scope_principal(app, scope).principal, "local");
+  const std::optional<NetAccess> own = cvc::ariadne::net_host_access(app, scope);
+  ASSERT_TRUE(own && own->credentials && own->policy);
+  // weakly_canonical both: the store's path comes back resolved (long names), and the temp
+  // directory may be in its short (8.3) spelling on Windows (RUNNER~1).
+  EXPECT_EQ(fs::weakly_canonical(own->credentials->path()),
+            fs::weakly_canonical(dir / "nicotina" / "credentials"));
+  EXPECT_TRUE(own->policy->allows(*cvc::net::parse_origin("https://tx.wtf")));
+  EXPECT_FALSE(own->policy->allows(*cvc::net::parse_origin("https://example.test")))
+      << "its own policy, not the shell's";
+  fs::remove_all(dir);
 }

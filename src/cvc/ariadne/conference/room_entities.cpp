@@ -171,8 +171,8 @@ section_stamp write_room_entities(cvc::app &app, const std::string &room,
   }
   const section_reader r(app, base);
   for (std::uint64_t id : section_ids(app, base))
-    if (!written.count(id) && r.flag({entity_key(id), "present"}, false))
-      w.set_flag({entity_key(id), "present"}, false);
+    if (!written.count(id))
+      w.remove({entity_key(id)}); // a delete, before the revision that covers it
   return w.commit(0, epoch);
 }
 
@@ -279,10 +279,19 @@ std::vector<room_entity> room_entities_of(const WorldVehicles &vehicles) {
         e.wheels = {d.wheelbase(), d.track(), d.axles.empty() ? 0.0 : d.axles.front().wheel_radius};
         if (info.posed) // placed by an outside simulation: its model hangs its stand height below
           e.base_z = -stand_height(d);
-        if (vehicle_plant_floats(info.plant)) { // a boat's model spans its overall length
+        if (vehicle_plant_floats(info.plant)) {
+          // A boat's model spans its overall length, its keel on its hull's bottom (hull-body z),
+          // as the boat node and a scene's own entity view fit it: not the ground (the bed) under
+          // its water.
           const physics::dyn_boat_desc b = boat_desc_of(a, info.spec.mass, info.spec.max_speed);
           if (b.length_overall > 0.0)
             e.fit_length = b.length_overall;
+          if (b.boat.hull.hull && !b.boat.hull.hull->vertices.empty()) {
+            double keel = b.boat.hull.hull->vertices.front().z;
+            for (const physics::vec3 &p : b.boat.hull.hull->vertices)
+              keel = std::min(keel, p.z);
+            e.base_z = keel;
+          }
         }
       } catch (const std::exception &) {
       }
@@ -304,9 +313,8 @@ std::vector<pose_subject> entity_pose_subjects(const WorldVehicles &vehicles) {
       continue;
     pose_subject s;
     s.pid = entity_pid(info.id);
-    s.state.position = {info.x, info.y, info.z};
-    s.state.rotation = {std::cos(0.5 * info.yaw), 0.0, 0.0, std::sin(0.5 * info.yaw)};
-    s.state.linear_velocity = {info.vx, info.vy, 0.0};
+    s.state = entity_ride(info, &vehicles.world()); // its chassis's attitude too (OW5m)
+    s.steer = info.steer;                           // and its steering (OW5n)
     s.state.active = true;
     out.push_back(std::move(s));
   }

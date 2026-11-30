@@ -83,9 +83,15 @@ struct field_body {
   double radius = 0.0;  // sphere
   vec3 half;            // box
   bool vehicle = false; // a vehicle's chassis: no flow drag (vehicle.h's aero is its drag)
-  // The share of its cells' volume that displaces a fluid: 1, but a wading vehicle's chassis
-  // (vehicle.h) floods and keeps only wading_desc::displacement.
+  // The share of its cells' volume that displaces a fluid: body_desc::displacement (1 for a
+  // solid body, an avatar's mass over its density), and a wading vehicle's chassis (vehicle.h)
+  // floods and keeps only wading_desc::displacement.
   double buoyancy = 1.0;
+  // The share of a fluid's damping and drag its cells feel: body_desc::displacement, the body
+  // being that share of its cells (the water it moves aside damps it, and its smaller frontal area
+  // takes the drag). A flooded chassis keeps the whole (the water inside moves with it), so
+  // mark_vehicle leaves this alone. A wind's drag is never cut.
+  double water_share = 1.0;
   field_hull hull;      // a fluid pushes on its triangles in place of the cells
   field_load load;      // the last step's
   // Its outline as a wake cuts it (immersion.h): its hull, else its shape, made when a wake first
@@ -97,11 +103,11 @@ struct field_body {
   bool cut_tried = false;
 };
 
-// Worker threads for the fields' free-surface reads (world_config::field_threads). run(n, fn)
-// hands the indices 0 .. n - 1 out to the workers and the calling thread from a shared counter
-// and returns once every one has run; fn must not depend on which thread runs an index. Without
-// workers (or in a build without threads) it runs them in turn on the calling thread. The first
-// exception an index throws is rethrown from run().
+// Worker threads for the fields' free-surface reads, the cells' and the hulls' pushes
+// (world_config::field_threads). run(n, fn) hands the indices 0 .. n - 1 out to the workers and
+// the calling thread from a shared counter and returns once every one has run; fn must not depend
+// on which thread runs an index. Without workers (or in a build without threads) it runs them in
+// turn on the calling thread. The first exception an index throws is rethrown from run().
 class field_workers {
 public:
   explicit field_workers(int threads);
@@ -128,6 +134,15 @@ private:
   std::exception_ptr _error;
 };
 
+// Which of a fluid's wake's waves field_set::water_at adds (field::wake): none, or every body's
+// (`body` invalid), or the others' as `body` feels them, never its own. Outside field_set, so
+// water_at can default it: a nested class's member initializers are not usable in a default
+// argument inside the enclosing class (GCC and Clang refuse it; MSVC takes it).
+struct water_wake_read {
+  bool on = false;
+  body_id body;
+};
+
 class field_set {
 public:
   // Throw cvc::physics_error for a field world::add_field refuses.
@@ -149,6 +164,13 @@ public:
       it->second.mass = mass;
   }
 
+  // The share of a body's cells' volume that displaces a fluid (body_desc::displacement).
+  void set_displacement(body_id id, double share) {
+    const auto it = _bodies.find(id.value);
+    if (it != _bodies.end())
+      it->second.buoyancy = it->second.water_share = share;
+  }
+
   // A vehicle's chassis (body_added first): its centre of mass, no flow drag, and the share of
   // its box that displaces a fluid (1 sealed; vehicle.h's wading).
   void mark_vehicle(body_id id, const vec3 &center_of_mass, double buoyancy = 1.0);
@@ -163,9 +185,15 @@ public:
     const auto it = _bodies.find(id.value);
     return it == _bodies.end() ? vec3{} : it->second.center_of_mass;
   }
+  using wake_read = water_wake_read;
   // The water at `p` at field time `t`: the first fluid field, in id order, whose box holds `p`
-  // in x and y and reaches below it. False if none does; `out` is then dry and still.
-  bool water_at(const vec3 &p, double t, physics::water_sample &out) const;
+  // in x and y and reaches below it. False if none does; `out` is then dry and still. With
+  // `wake.on` its wake's waves too: their height in the top, their motion at p's depth below it
+  // in the velocity. It reads the surface held at t (held_at), as the step does. One caller at a
+  // time (world calls are, under the world's lock): it may hold the surface at a new time, and
+  // with a wake it makes the wake's depths when they are due.
+  bool water_at(const vec3 &p, double t, physics::water_sample &out,
+                const wake_read &wake = {}) const;
 
   // The air at `p` at field time `t` for a vehicle's aero: a flow field's density and wind (its
   // flow_velocity's, or its velocity volumes') where one covers `p` (the first, in id order),
@@ -210,7 +238,8 @@ public:
   // wakes differ from the state's). A wake's window and the height of all its waves at (x, y).
   bool has_wakes() const;
   void save_wakes(std::string &out) const;
-  void restore_wakes(const std::string &in, std::size_t &pos);
+  // `version`: the section's (CVCWAKE1 or CVCWAKE2; save_wakes writes 2).
+  void restore_wakes(const std::string &in, std::size_t &pos, int version);
   wake_info wake(field_id id) const;
   double wake_height(field_id id, double x, double y) const;
 
@@ -222,11 +251,27 @@ private:
   void advance_wakes(world_backend &be, const world_config &cfg, double t, double gravity,
                      const std::function<const fluid_surface *(const compiled_field &)> &held);
   const immersion_body *outline_of(field_body &fb);
+  // Field `cf`'s surface (which it must have) held at field time t: fluid_surface::at's, its
+  // per-time work (the sea's frame) done as tasks of the field workers once apply has made them,
+  // or the field's own surface for one with no per-time work. Made by the first read at t, which
+  // is often not the step's (a boat plant reads the water before it), and kept for the reads after
+  // it until one at another time or the field changes. Not for several threads at once.
+  const fluid_surface *held_at(const compiled_field &cf, double t) const;
 
   std::map<std::uint32_t, compiled_field> _fields;
   std::map<std::uint32_t, field_body> _bodies;
   std::uint32_t _next = 0;
   std::unique_ptr<field_workers> _workers; // world_config::field_threads, made on first use
+  // Each surface field's surface held at one field time (held_at), in the order first held. The
+  // const reads fill it (water_at): world calls come one at a time, under the world's lock. set
+  // and remove empty it.
+  struct held_surface {
+    const compiled_field *field = nullptr;
+    const fluid_surface *own = nullptr; // the field's surface it was held from
+    double t = 0.0;
+    std::shared_ptr<const fluid_surface> at; // null: the surface has no per-time work
+  };
+  mutable std::vector<held_surface> _held;
 };
 
 } // namespace detail

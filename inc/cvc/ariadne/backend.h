@@ -26,9 +26,12 @@
 #include <cstdint>
 #include <cstdio>               // snprintf (plot_lines' text sparkline)
 #include <cvc/ariadne/files.h>  // pick_files: FilePickRequest / FilePickDone (§10.8)
+#include <cvc/ariadne/main_window.h> // draw_main_window (ARIADNE_SHELL.md 4.14)
+#include <cvc/ariadne/media_save.h>
 #include <cvc/ariadne/widget.h> // Size / Layout / Extent (§3.0.3b) passed to the backend
 #include <cvc/tf/editor.h>      // tf_editor: the model + view the backend edits
 #include <cvc/tf/overlays.h>    // tf_editor: the histogram / contour spectrum / tree layers
+#include <functional>           // CustomEdit::context_pick (§5.30)
 #include <string>
 #include <utility> // move (set_custom_scope)
 #include <vector>
@@ -125,9 +128,25 @@ struct CustomEdit {
   bool committed = false;
   std::string value;
   // An event the widget raises this frame (a program, or a bare name for a host handler), and the
-  // fields a program reads from its `event` dict (a viewport's on_pick:). Empty: none.
+  // fields a program reads from its `event` dict. Empty: none.
   std::string fire;
   std::vector<std::pair<std::string, std::string>> fields;
+  // More events this frame, queued after `fire` in this order, each with fields of its own (each
+  // program runs as a process of its own, so not necessarily in this order). One with `document`
+  // runs in the document's own scope (its prefix and functions), as on_key: does, wherever the
+  // widget sits: a viewport raises a scene node's on_pick:, which is the scene's, that way, and
+  // its own on_pick: as a plain one.
+  struct Event {
+    std::string fire;
+    std::vector<std::pair<std::string, std::string>> fields;
+    bool document = false;
+  };
+  std::vector<Event> events;
+  // §5.30 a scene view's pick at the pointer, for a right-click menu over it: the fields an
+  // `input: pick` view writes (x, y, z, hit, node, i, j, k, value, axis, view, mods) and the node's
+  // tags (space-separated). The core calls it in the same frame, only when the menu opens. Empty:
+  // the widget is not a scene view.
+  std::function<std::vector<std::pair<std::string, std::string>>()> context_pick;
 };
 // An RGB colour edit (§ G7). `drawn` is the backend's signal that it actually rendered a colour
 // widget (false on a backend that has none — the core then shows the value as text). `rgb` is the
@@ -259,6 +278,10 @@ struct HeatmapEvent {
 // The ramp's colour at `v`: mixed between the two stops about it, the end stop's beyond them (a
 // mid grey with no stops). False (and `rgb` untouched) when `v` is not finite.
 bool heatmap_color(const std::vector<HeatmapStop> &ramp, double v, float rgb[3]);
+
+// A table's header text (Backend::table_header): `label`, and for the column the table is sorted
+// by (`dir` 1 ascending, -1 descending; 0 none) " ▲" or " ▼", or " ^" / " v" without `unicode`.
+std::string table_header_text(const std::string &label, int dir, bool unicode = true);
 // What the core hands a backend to draw a settings editor (Kind::Settings): the keys under its
 // root and the branches that hold them, in the order drawn, each key's editor chosen from its
 // metadata (settings_kind). A node's children follow it, one `depth` deeper.
@@ -327,6 +350,15 @@ struct WindowGeom {
   // x,y are the document's own `pos:`, not a position the backend reported: relative to the
   // backend's work area (below a main menu bar), where a persisted one is the backend's own.
   bool authored = false;
+};
+
+// The main window behind every window (§5.31, docs/roadmap/ARIADNE_SHELL.md 4.14), handed to
+// draw_main_window: what the document's main_window: shows this frame, and its picture as a
+// published image (the picture, or the video's newest frame), "" while it loads, when it failed,
+// and for the kinds without one.
+struct MainWindowDraw {
+  MainWindow look;
+  std::string image;
 };
 
 // A container's background (§5.12), handed to begin_backdrop: the published image to draw behind
@@ -428,6 +460,23 @@ struct Capabilities {
   bool rich_text = false;       // rich_text draws styles and links that can be activated: text.runs
   bool button_icon = false;     // button_with draws ButtonLook::icon on the button: button.icon
   bool button_selected = false; // button_with draws a chosen button pressed in: button.selected
+  bool context_menu = false;    // begin_context_menu opens right-click menus: ui.context_menu
+  bool menu_icon = false;       // menu_item_with draws MenuItemLook's icon or letter: menu.icon
+};
+
+// §5.30 what a right-click menu (`context_menu:`) is over: an item (a group, a viewport), a
+// window, or the main view (the document's top level: wherever no window is).
+enum class ContextMenuOver { Item, Window, Main };
+
+// What the backend says about a right-click menu it has open (Backend::begin_context_menu).
+// `now`: it opened this frame, so the core takes the menu's `event` now and keeps it while the menu
+// stays open. `x`, `y`: where it was opened, in px from the top left of the item (of the window's
+// content, of the screen for the main view); 0 when it was opened by a key. `via`: how,
+// "pointer" (a right-click), "touch" (a long press) or "key" (the Menu key, Shift+F10).
+struct ContextMenuOpen {
+  bool now = false;
+  float x = 0.0f, y = 0.0f;
+  std::string via;
 };
 
 // §5.27 how button_with draws a button: `icon`, a published image's name (set_image; empty for
@@ -437,6 +486,15 @@ struct ButtonLook {
   std::string icon;
   float icon_h = 0.0f;
   bool selected = false;
+};
+
+// ARIADNE_SHELL.md 4.9 how menu_item_with draws an action item: `icon`, a published image's name
+// (set_image) drawn before the label, a line of text tall, in the menu's icon column; else
+// `letter` (an application with no icon: its name's first letter, one UTF-8 character) on a tile
+// of the same size; neither: the item as menu_item_action draws it.
+struct MenuItemLook {
+  std::string icon;
+  std::string letter;
 };
 
 // The fullscreen view's area (Backend::begin_fullscreen_view): `shown` false where the backend has
@@ -478,6 +536,23 @@ public:
   // host already brackets the frame); a framework-owned backend uses them.
   virtual void begin_frame() {}
   virtual void end_frame() {}
+
+  // §5.31 the main window, once a frame after begin_frame and before any window, when the document
+  // has a main_window: block. `scene` leaves the host's main view to show; every other kind covers
+  // the whole window under every window (its colour first, so a picture's margins and a picture not
+  // yet loaded show it). Default: nothing, so the main view shows.
+  virtual void draw_main_window(const MainWindowDraw &mw) { (void)mw; }
+
+  // ARIADNE_SHELL.md 4.14 a titled section of a settings window (an application's page): true when
+  // its content is to be drawn now, closed with end_section(). The default draws a rule and the
+  // title and is always open; ImGui draws a collapsing header, open at first.
+  virtual bool begin_section(const char *title, const char *id) {
+    (void)id;
+    separator();
+    text_line(title);
+    return true;
+  }
+  virtual void end_section() {}
 
   // ---- structure ----------------------------------------------------------
   virtual bool begin_main_menu_bar() = 0;
@@ -574,6 +649,18 @@ public:
   virtual void reset_layout() {}
   virtual WindowGeom window_geometry() const { return {}; }
 
+  // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are, for the input a mounted document
+  // holds delegate.keys or delegate.pointer for. window_focused and window_hovered are asked right
+  // after begin_window: whether the window just begun has the keyboard focus, and whether the
+  // pointer is over it. item_has_keyboard is asked right after a text field (input_text,
+  // message_input): whether it holds the keyboard now, being typed into. reports_focus: the backend
+  // answers window_focused, so a frame in which the focus leaves every window takes it off every
+  // application; a backend that does not (the default) leaves the focus where (app-focus) put it.
+  virtual bool reports_focus() const { return false; }
+  virtual bool window_focused() const { return false; }
+  virtual bool window_hovered() const { return false; }
+  virtual bool item_has_keyboard() const { return false; }
+
   // Raise/focus the NEXT window to the front. Called right before begin_window when the core sees a
   // one-shot raise request at tree.<id>.raise (e.g. "click a user -> bring their camera window
   // forward"). Default no-op — a backend with no window z-order ignores it.
@@ -634,6 +721,38 @@ public:
   // `autofocus:`: the next widget drawn takes keyboard focus (if it cannot, the next one that can).
   // The core calls it once when such a widget appears. Default: no keyboard focus to move.
   virtual void focus_next_widget() {}
+  // §5.28 what Copy in the context menu of the next text or menu item puts on the clipboard, when
+  // it is not the text the item shows: a notification's whole message under its one-line entry in
+  // the bell's menu or the Notifications window. A menu item has a context menu only when it is
+  // given one. Called just before the item; the item after it copies what it shows again.
+  // Default: no context menus.
+  virtual void next_item_copy(const std::string &text) { (void)text; }
+  // §5.29 the item just drawn (an image:'s picture by URL or file, a video:'s picture) offers
+  // "Save image..." (or, `m.video`, "Save video...") in its context menu. The core calls it right
+  // after the picture, as it calls set_tooltip. When the user picks it, the backend hands `m` back
+  // with media_save_chosen, and the core saves it. Default: no such menu.
+  virtual void item_save(const MediaSave &m) { (void)m; }
+  // §5.29 the host's own Save dialog, for a save the user asked for (the menu's, or (save-url)):
+  // true when it asked the user, and then `done` is called once, on the thread that draws, in a
+  // later frame (from begin_frame, say), with the path chosen, "" when the user cancelled. The core
+  // writes the file there. False when it has none: the core then has a browser page download it,
+  // or else puts it in the user's Downloads folder. Default: none.
+  virtual bool ask_save_path(const SavePathRequest &req, SavePathDone done) {
+    (void)req;
+    (void)done;
+    return false;
+  }
+  // §5.29 what the user asked of item_save's menus since the core last took them (each drain): a
+  // Save picked, or (`prepare`) a menu offering one just opened, so a browser page fetches the
+  // bytes while the pointer goes to the item and can download them inside the click (Safari counts
+  // only that as the user's). A backend calls these on the thread that draws.
+  struct MediaSaveAsk {
+    MediaSave save;
+    bool prepare = false;
+  };
+  void media_save_chosen(const MediaSave &m) { media_saves_.push_back({m, false}); }
+  void media_save_prepare(const MediaSave &m) { media_saves_.push_back({m, true}); }
+  std::vector<MediaSaveAsk> take_media_saves() { return std::exchange(media_saves_, {}); }
 
   // ---- leaves -------------------------------------------------------------
   virtual void text_line(const char *text) = 0;                             // literal caption
@@ -722,6 +841,14 @@ public:
   // each cell's text (else its value) with `*` after a marked one, `.` for a cell with no value,
   // then the legend's stops, so every backend has one. Defined in heatmap_emit.cpp.
   virtual HeatmapEvent heatmap(const char *label, const HeatmapSpec &spec);
+  // A table's header cell (Kind::Table), in the cell grid_next_cell just opened: its column's
+  // `label`, with the sort's arrow on the column the table is sorted by (`dir` 1 ascending, -1
+  // descending, 0 not this column; table_header_text), and whether a click on it sorts
+  // (`sortable`). Returns whether it was clicked this frame; the core then changes the sort, and
+  // ignores a click on a column that does not sort. By default a text leaf of table_header_text
+  // (its arrow ASCII where unicode_glyphs() is false) and item_clicked(), so every backend has one.
+  // Defined in table_emit.cpp.
+  virtual bool table_header(const std::string &label, int dir, bool sortable);
   // A settings editor (Kind::Settings) titled `label` ("" none), `id` its identity; see
   // SettingsSpec. By default a flat list from this backend's own widgets, so every backend has
   // one: the search box, then each group as a "[title]" line (and a reset when it has keys to
@@ -759,6 +886,15 @@ public:
     return button(label);
   }
   virtual bool menu_item_action(const char *label) = 0; // returns clicked
+  // ARIADNE_SHELL.md 4.9 an action item with an icon (MenuItemLook); returns clicked. Default: the
+  // label alone, for a backend that draws no pictures in a menu (Capabilities::menu_icon false).
+  virtual bool menu_item_with(const char *label, const MenuItemLook &look) {
+    (void)look;
+    return menu_item_action(label);
+  }
+  // How tall, in device pixels, menu_item_with draws an icon: a menu line at the display's scale,
+  // the size the runtime picks an application's icon for (choose_icon). 0: it draws none.
+  virtual int menu_icon_px() const { return 0; }
 
   // §4.6 widget-level on_click: did the LAST item drawn get clicked this frame? The walk queries
   // this after emitting any widget carrying an on_click (Runtime::emit_node), the same way it uses
@@ -791,6 +927,33 @@ public:
   // Whether the LAST item drawn shows in its window, not scrolled out of view or clipped away. An
   // autoplaying video plays while it does (§5.13). Default true: a backend that draws everything.
   virtual bool item_visible() { return true; }
+
+  // §5.30 right-click menus (`context_menu:`). For a group or a viewport (`over` Item), the core
+  // brackets what the menu is over with begin_context_area / end_context_area and then asks
+  // begin_context_menu; for a window (Window), the same around its body, inside begin_window. For
+  // the main view (Main) it asks begin_context_menu alone, after the whole walk. `id` is stable per
+  // menu instance (under the push_id path). The area lets a backend that opens menus on an item
+  // make the area one item (ImGui), and one that opens them by key tell which menu holds the focus
+  // (the terminals). Areas nest, innermost last; the innermost menu under the pointer or around the
+  // focus is the one that opens. Balanced, like begin_item_group.
+  virtual void begin_context_area(const char *id, ContextMenuOver over) {
+    (void)id;
+    (void)over;
+  }
+  virtual void end_context_area() {}
+  // Whether menu `id` is open this frame: opening it when the user asks for it here (a right-click
+  // on its area, a long press, the Menu key or Shift+F10 with the focus in it), as a popup or a
+  // list where it was asked for. While it is open the core emits its items (menu_item_action,
+  // menu_item_toggle, begin_menu for a submenu, separator) and then calls end_context_menu; an
+  // item that runs closes it. `opened` says whether it opened this frame, where and how.
+  // Default: it never opens (Capabilities::context_menu false).
+  virtual bool begin_context_menu(const char *id, ContextMenuOver over, ContextMenuOpen &opened) {
+    (void)id;
+    (void)over;
+    (void)opened;
+    return false;
+  }
+  virtual void end_context_menu() {}
 
   // §5.11 a picture or a player that fills the width (`size: "N%"`): the width, in the document's
   // px, the next widget has on its line. In a window that sizes itself to its content, where the
@@ -974,6 +1137,10 @@ public:
     (void)rgb;
     return {};
   }
+  // The same picker showing the colour as "#rrggbb" beside its swatch rather than one field per
+  // channel (the widget's `fmt: hex`). The default is color(): a backend that draws a colour one
+  // way need not implement it.
+  virtual ColorEdit color_hex(const char *label, const float rgb[3]) { return color(label, rgb); }
 
   // ---- host services: the verbs the core binds from them (§10.7) ----------
   // Put `text` on the system clipboard, for (clipboard-set TEXT) run by a document on `app`: true
@@ -1037,6 +1204,7 @@ public:
 
 private:
   std::string custom_scope_;
+  std::vector<MediaSaveAsk> media_saves_; // §5.29 take_media_saves
 };
 
 } // namespace ariadne

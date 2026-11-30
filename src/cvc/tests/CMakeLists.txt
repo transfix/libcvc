@@ -9,6 +9,7 @@ add_executable(thread_pool_test thread_pool_test.cpp)
 add_executable(thread_class_test thread_class_test.cpp)
 add_executable(text_test text_test.cpp)
 add_executable(ariadne_loader_test ariadne_loader_test.cpp)
+add_executable(ariadne_schema_test ariadne_schema_test.cpp)
 add_executable(ariadne_doc_fetch_test ariadne_doc_fetch_test.cpp)
 add_executable(ariadne_scene_tf_test ariadne_scene_tf_test.cpp)
 add_executable(ariadne_runtime_test ariadne_runtime_test.cpp)
@@ -27,6 +28,11 @@ add_executable(ariadne_scene_swarm_test ariadne_scene_swarm_test.cpp)
 add_executable(ariadne_server_document_test ariadne_server_document_test.cpp)
 add_executable(ariadne_bind_test ariadne_bind_test.cpp)
 add_executable(ariadne_ftxui_test ariadne_ftxui_test.cpp)
+add_executable(ariadne_deep_nesting_test ariadne_deep_nesting_test.cpp)
+# Asks and grants, input, signals and argv of mounted documents (ARIADNE_SHELL.md 4.5, 4.6).
+add_executable(ariadne_grants_test ariadne_grants_test.cpp)
+# What a mount adds to the menus that load it, shared settings, asking and withdrawing (4.5, 4.7, 4.8).
+add_executable(ariadne_contributes_test ariadne_contributes_test.cpp)
 add_executable(ariadne_chart_test ariadne_chart_test.cpp)
 add_executable(ariadne_heatmap_test ariadne_heatmap_test.cpp)
 add_executable(ariadne_settings_test ariadne_settings_test.cpp)
@@ -50,6 +56,18 @@ add_executable(net_policy_test net_policy_test.cpp)
 add_executable(e2ee_test e2ee_test.cpp)
 add_executable(ariadne_e2ee_test ariadne_e2ee_test.cpp)
 add_executable(net_oidc_test net_oidc_test.cpp)
+# The network, credentials, end-to-end keys and sign-ins per principal (ARIADNE_SHELL.md 4.12).
+add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
+# Application settings: the main window, taking it over, applications' pages (ARIADNE_SHELL.md 4.14).
+add_executable(ariadne_main_window_test ariadne_main_window_test.cpp)
+# An application's scene in the main view, without GL: front:, its menu, Escape held (ARIADNE_SHELL.md
+# 4.4, SH6). cvcGL's side is cvcgl_ariadne_main_view.
+add_executable(ariadne_main_view_test ariadne_main_view_test.cpp)
+# Documents from links into the shell: .aria archives, pins, signatures, the cache (4.12, SH13).
+add_executable(ariadne_aria_test ariadne_aria_test.cpp)
+add_executable(ariadne_doc_link_test ariadne_doc_link_test.cpp)
+# docs/roadmap/ARIADNE_SHELL.md SH12: the sandbox around a document from a file or the network.
+add_executable(ariadne_sandbox_test ariadne_sandbox_test.cpp)
 # The connection engine (cvc/net/net_engine.h): it listens, so native only.
 if(NOT EMSCRIPTEN)
   add_executable(net_engine_test net_engine_test.cpp)
@@ -146,6 +164,8 @@ add_executable(state_exec_hazards_test state_exec_hazards_test.cpp)
 # Threaded execution, Stage 1 (docs/STATE_EXEC_THREADED.md 8.2): execution groups and the pool.
 add_executable(state_exec_groups_test state_exec_groups_test.cpp)
 add_executable(exec_pool_test exec_pool_test.cpp)
+add_executable(state_exec_router_test state_exec_router_test.cpp)
+add_executable(state_exec_stress_test state_exec_stress_test.cpp)
 if(NOT WIN32)
   add_executable(state_exec_multiprocess_test state_exec_multiprocess_test.cpp)
 endif()
@@ -184,6 +204,18 @@ add_executable(room_aoi_test room_aoi_test.cpp)
 add_executable(room_aoi_relay_test room_aoi_relay_test.cpp)
 add_executable(physics_codec_test physics_codec_test.cpp)
 add_executable(physics_field_test physics_field_test.cpp)
+# The wake goldens (PhysicsFieldWake and PhysicsFieldWakeShore's CrossPlatformGoldenHash) take
+# inputs computed here, such as the coast's distance 7 - x - 0.2 |y|. Under clang's default
+# contraction on aarch64 (the macOS arm64 lanes) that distance fuses into an FMA and the golden
+# moves. Build it without contraction, as the physics sources are. (In a Debug build the
+# executable's own copy of an inline function is the one a shared libcvc calls: dyld keeps the
+# first weak definition it loads. cvc/physics/types.h's dot(), which this file calls, rounds its
+# products itself, so its copy here gives the field step's bits under any flags.)
+if(NOT MSVC)
+  set_source_files_properties(physics_field_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+else()
+  set_source_files_properties(physics_field_test.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+endif()
 add_executable(physics_hull_test physics_hull_test.cpp)
 add_executable(physics_immersion_test physics_immersion_test.cpp)
 # ImmersionDigest pins the columns of bodies whose poses are computed here: build without FMA
@@ -218,6 +250,17 @@ add_executable(ph_compose_test ph_compose_test.cpp)
 add_executable(ph_compose_parity_test ph_compose_parity_test.cpp)
 add_executable(ph_microgrid_test ph_microgrid_test.cpp)
 add_executable(ph_query_test ph_query_test.cpp)
+add_executable(ph_train_test ph_train_test.cpp)
+# TheTapesDerivativesMatchFiniteDifferences holds the tape's value, rounded once per operation, to
+# the same expression over double here (EXPECT_DOUBLE_EQ, 4 ulps). Under clang's default contraction
+# on aarch64, x * y + 2 x and 1.5 + x * x fuse into FMAs on the double side only, and it lands 5 to
+# 8 ulps away. Build it without contraction, so both sides do the same operations.
+if(NOT MSVC)
+  set_source_files_properties(ph_train_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+else()
+  set_source_files_properties(ph_train_test.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+endif()
+add_executable(ph_mech_test ph_mech_test.cpp)
 add_executable(ph_convoy_test ph_convoy_test.cpp)
 add_executable(ph_se2_test ph_se2_test.cpp)
 add_executable(ph_se2_train_test ph_se2_train_test.cpp)
@@ -241,12 +284,17 @@ add_executable(physics_dyn_boat_plant_test physics_dyn_boat_plant_test.cpp)
 # StepsAsTheDynamicPlantDoes (and the four-wheel StepsAsTheFourWheelPlantDoes) hold the plant
 # (built with -ffp-contract=off) to its model called inline here, bit for bit: build them the same
 # way, or clang contracts this copy into FMAs on aarch64 (the macOS arm64 lanes) and the last bits
-# differ.
+# differ. The boat test is here because its contracted copy of cvc/physics/types.h's dot(), the one
+# a Debug build's shared libcvc calls (see physics_field_test above), moved
+# DynBoatPlant.CrossPlatformGoldenHash on the macOS Debug lane; dot() now rounds its products
+# itself, whatever this file's flags.
 if(NOT MSVC)
   set_source_files_properties(physics_dyn_bike_plant_test.cpp physics_dyn_4w_plant_test.cpp
+                              physics_dyn_boat_plant_test.cpp
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 else()
   set_source_files_properties(physics_dyn_bike_plant_test.cpp physics_dyn_4w_plant_test.cpp
+                              physics_dyn_boat_plant_test.cpp
                               PROPERTIES COMPILE_OPTIONS "/fp:precise")
 endif()
 # cvc::physics::mujoco_robot on the Menagerie's Go2. Built in every lane: without CVC_WITH_MUJOCO it
@@ -265,6 +313,8 @@ if(CVC_WITH_MUJOCO)
 endif()
 target_compile_definitions(physics_mujoco_robot_test
   PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# ph_mech_test checks the Go2 legs' chains against MuJoCo's Go2 when it has it (skipped without).
+target_compile_definitions(ph_mech_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 add_executable(geometry_height_field_test geometry_height_field_test.cpp)
 add_executable(world_geometry_test world_geometry_test.cpp)
 add_executable(nav_world_planes_test nav_world_planes_test.cpp)
@@ -316,6 +366,8 @@ add_executable(tf_editor_test tf_editor_test.cpp)
 add_executable(tf_overlays_test tf_overlays_test.cpp)
 add_executable(tf_overlay_tasks_test tf_overlay_tasks_test.cpp)
 add_executable(volume_io_test volume_io_test.cpp)
+# DICOM series and MATLAB MAT-files as volumes (cvc/volume/dicom.h, mat_file.h), and zlib streams.
+add_executable(volume_dicom_mat_test volume_dicom_mat_test.cpp)
 add_executable(volume_io_extra_test volume_io_extra_test.cpp)
 add_executable(image_test image_test.cpp)
 add_executable(magick_bootstrap_test magick_bootstrap_test.cpp)
@@ -380,6 +432,7 @@ add_executable(world_terrain_test world_terrain_test.cpp)
 add_executable(world_scatter_test world_scatter_test.cpp)
 add_executable(world_roads_test world_roads_test.cpp)
 add_executable(world_buildings_test world_buildings_test.cpp)
+add_executable(world_theme_test world_theme_test.cpp)
 add_executable(world_sites_test world_sites_test.cpp)
 add_executable(world_road_mesh_test world_road_mesh_test.cpp)
 add_executable(world_road_raster_test world_road_raster_test.cpp)
@@ -430,6 +483,7 @@ set(TEST_TARGETS
   thread_class_test
   text_test
   ariadne_loader_test
+  ariadne_schema_test
   ariadne_doc_fetch_test
   ariadne_scene_tf_test
   ariadne_runtime_test
@@ -439,6 +493,9 @@ set(TEST_TARGETS
   ariadne_server_document_test
   ariadne_bind_test
   ariadne_ftxui_test
+  ariadne_deep_nesting_test
+  ariadne_grants_test
+  ariadne_contributes_test
   ariadne_chart_test
   ariadne_heatmap_test
   ariadne_settings_test
@@ -460,6 +517,12 @@ set(TEST_TARGETS
   e2ee_test
   ariadne_e2ee_test
   net_oidc_test
+  ariadne_net_principal_test
+  ariadne_main_window_test
+  ariadne_main_view_test
+  ariadne_aria_test
+  ariadne_doc_link_test
+  ariadne_sandbox_test
   uri_http_cache_test
   state_test
   state_lifetime_stress_test
@@ -549,6 +612,8 @@ set(TEST_TARGETS
   ph_compose_parity_test
   ph_microgrid_test
   ph_query_test
+  ph_train_test
+  ph_mech_test
   ph_convoy_test
   ph_se2_test
   ph_se2_train_test
@@ -599,6 +664,7 @@ set(TEST_TARGETS
   tf_overlays_test
   tf_overlay_tasks_test
   volume_io_test
+  volume_dicom_mat_test
   volume_io_extra_test
   image_test
   magick_bootstrap_test
@@ -663,6 +729,7 @@ set(TEST_TARGETS
   world_scatter_test
   world_roads_test
   world_buildings_test
+  world_theme_test
   world_sites_test
   world_road_mesh_test
   world_road_raster_test
@@ -737,6 +804,8 @@ list(APPEND TEST_TARGETS
   state_exec_hazards_test
   state_exec_groups_test
   exec_pool_test
+  state_exec_router_test
+  state_exec_stress_test
 )
 if(NOT WIN32)
   list(APPEND TEST_TARGETS state_exec_multiprocess_test)
@@ -854,6 +923,23 @@ target_link_libraries(ariadne_loader_test
     GTest::gtest_main
 )
 
+# The .ari schema's tests (docs/ARIADNE.md §14) read the source tree's documents and schema file.
+# Those that look inside the schema itself need a JSON parser: nlohmann_json, which a build with
+# the validator has (its config finds it).
+target_link_libraries(ariadne_schema_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_definitions(ariadne_schema_test
+  PRIVATE CVC_SCHEMA_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+find_package(nlohmann_json CONFIG QUIET)
+if(TARGET nlohmann_json::nlohmann_json)
+  target_link_libraries(ariadne_schema_test PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_definitions(ariadne_schema_test PRIVATE CVC_SCHEMA_TEST_HAVE_JSON)
+endif()
+
 target_link_libraries(ariadne_doc_fetch_test
   PRIVATE
     cvc
@@ -909,6 +995,33 @@ target_link_libraries(ariadne_ftxui_test
     GTest::gtest
     GTest::gtest_main
 )
+
+# Deep documents drawn on a 256 KiB stack: the walk keeps its place on the heap.
+target_link_libraries(ariadne_deep_nesting_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_deep_nesting_test PRIVATE cxx_std_20)
+
+# Asks and grants: the loader, the Runtime's mounts, their input, signals and command lines.
+target_link_libraries(ariadne_grants_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_grants_test PRIVATE cxx_std_20)
+
+# contributes:, shares:, grants: { ask } and Permissions...: the loader and the Runtime.
+target_link_libraries(ariadne_contributes_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_contributes_test PRIVATE cxx_std_20)
 
 target_link_libraries(ariadne_chart_test
   PRIVATE
@@ -1003,14 +1116,17 @@ target_link_libraries(ariadne_script_engine_test
     GTest::gtest_main
 )
 
-# The wasm engine (src/ariadne_wasm; docs/roadmap/ARIADNE_SCRIPTING_HOSTS.md §8, phase G1), where
-# wasmtime's C API is found (the cvcpkg `wasmtime` package on CMAKE_PREFIX_PATH): WebAssembly
-# guests in documents, from WAT text the test writes.
+# The wasm engine (src/ariadne_wasm; docs/roadmap/ARIADNE_SCRIPTING_HOSTS.md §8, phases G1-G3),
+# where a native runtime is found (cvc_find_ariadne_wasm: the cvcpkg `wasmtime` package, or `wamr`
+# where there is none or with -DCVC_ARIADNE_WASM_RUNTIME=wamr): WebAssembly guests in documents,
+# from WAT text the test writes.
 include("${PROJECT_SOURCE_DIR}/src/ariadne_wasm/ariadne_wasm.cmake")
 cvc_find_ariadne_wasm(OFF)
 # Native only: under Emscripten the macro finds the browser backend, which compiles no .wat (these
-# guests' format), and the browser's suite is ../CMakeLists.txt's CVC_BUILD_WASM_GUEST_TESTS.
-if(CVC_ARIADNE_WASM_FOUND AND NOT EMSCRIPTEN)
+# guests' format), and the browser's suite is ../CMakeLists.txt's CVC_BUILD_WASM_GUEST_TESTS. On
+# WAMR the guests' text and their transform need binaryen (the cvcpkg `binaryen` package).
+if(CVC_ARIADNE_WASM_FOUND AND NOT EMSCRIPTEN AND
+   (NOT CVC_ARIADNE_WASM_BACKEND STREQUAL "wamr" OR TARGET binaryen::binaryen))
   add_executable(ariadne_wasm_test ariadne_wasm_test.cpp)
   cvc_ariadne_wasm_host(ariadne_wasm_test)
   target_link_libraries(ariadne_wasm_test
@@ -1020,10 +1136,12 @@ if(CVC_ARIADNE_WASM_FOUND AND NOT EMSCRIPTEN)
       GTest::gtest_main
   )
   list(APPEND TEST_TARGETS ariadne_wasm_test)
-  # The guests transformed for the browser (G2), here on wasmtime: the file the browser backend's
-  # ariadne_wasm_browser_test is under Emscripten (../CMakeLists.txt, CVC_BUILD_WASM_GUEST_TESTS).
-  # The guests are transformed where wasm-opt is found (CVC_WASM_OPT); the memory cap's cases run
-  # either way.
+endif()
+if(CVC_ARIADNE_WASM_FOUND AND NOT EMSCRIPTEN)
+  # The guests transformed for the browser (G2), here on wasmtime or WAMR: the file the browser
+  # backend's ariadne_wasm_browser_test is under Emscripten (../CMakeLists.txt,
+  # CVC_BUILD_WASM_GUEST_TESTS). The guests are transformed where wasm-opt is found (CVC_WASM_OPT);
+  # the memory cap's cases run either way.
   add_executable(ariadne_wasm_transform_test ariadne_wasm_browser_test.cpp)
   cvc_ariadne_wasm_host(ariadne_wasm_transform_test)
   cvc_ariadne_wasm_test_guests(ariadne_wasm_transform_test)
@@ -1092,6 +1210,15 @@ if(TARGET net_engine_test)
       GTest::gtest
       GTest::gtest_main
   )
+  # TLS (N3): the test's clients and certificates are OpenSSL's, as the engine's TLS is; the
+  # certificates beside arisrv's tests (src/arisrv/tests/tls) are its fixed ones.
+  get_property(_net_tls GLOBAL PROPERTY CVC_NET_HAVE_TLS)
+  find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+  if(_net_tls AND TARGET OpenSSL::SSL)
+    target_link_libraries(net_engine_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(net_engine_test PRIVATE CVC_NET_TEST_TLS=1
+      "CVC_NET_TEST_TLS_DIR=\"${CMAKE_SOURCE_DIR}/src/arisrv/tests/tls\"")
+  endif()
 endif()
 
 target_link_libraries(e2ee_test
@@ -1102,6 +1229,50 @@ target_link_libraries(e2ee_test
 )
 
 target_link_libraries(ariadne_e2ee_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_net_principal_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_main_window_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_main_view_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_aria_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_aria_test PRIVATE cxx_std_20)
+
+target_link_libraries(ariadne_doc_link_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(ariadne_doc_link_test PRIVATE cxx_std_20)
+
+target_link_libraries(ariadne_sandbox_test
   PRIVATE
     cvc
     GTest::gtest
@@ -1386,6 +1557,13 @@ target_link_libraries(tf_overlay_tasks_test
 )
 
 target_link_libraries(volume_io_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(volume_dicom_mat_test
   PRIVATE
     cvc
     GTest::gtest
@@ -1740,7 +1918,7 @@ target_link_libraries(vis_tiler_test
 
 foreach(_lsys_test lsys_rng_test lsys_expr_test lsys_parse_test lsys_derive_test
                    lsys_interp_test lsys_recipes_test lsys_svg_test lsys_forest_test
-                   lsys_fields_test world_surface_test world_heightfield_test world_terrain_test world_scatter_test world_roads_test world_buildings_test world_sites_test world_road_mesh_test world_road_raster_test
+                   lsys_fields_test world_surface_test world_heightfield_test world_terrain_test world_scatter_test world_roads_test world_buildings_test world_theme_test world_sites_test world_road_mesh_test world_road_raster_test
                    world_raster_test world_bundle_test world_bundle_v2_test world_generated_test world_cloud_test world_weather_test world_water_bodies_test algo_distance_transform_test algo_det_math_test ocean_spectrum_test ocean_shore_test ocean_sea_test ocean_ewave_test ocean_wind_test)
   target_link_libraries(${_lsys_test} PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(${_lsys_test} PRIVATE cxx_std_17)
@@ -2141,6 +2319,20 @@ target_link_libraries(state_exec_groups_test
 )
 
 target_link_libraries(exec_pool_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(state_exec_router_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(state_exec_stress_test
   PRIVATE
     cvc
     GTest::gtest
@@ -2602,6 +2794,19 @@ target_link_libraries(ph_query_test
     GTest::gtest_main
 )
 
+target_link_libraries(ph_train_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(ph_mech_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
 target_link_libraries(ph_se2_test
   PRIVATE
     cvc
@@ -2913,6 +3118,7 @@ endif()
 target_compile_features(procedural_geometry_test PRIVATE cxx_std_14)
 target_compile_features(volume_ops_test PRIVATE cxx_std_14)
 target_compile_features(volume_io_test PRIVATE cxx_std_17)
+target_compile_features(volume_dicom_mat_test PRIVATE cxx_std_17)
 target_compile_features(image_test PRIVATE cxx_std_17)
 target_compile_features(magick_bootstrap_test PRIVATE cxx_std_17)
 target_compile_features(model_test PRIVATE cxx_std_17)
@@ -3015,6 +3221,8 @@ target_compile_features(state_exec_data_steps_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_hazards_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_groups_test PRIVATE cxx_std_20)
 target_compile_features(exec_pool_test PRIVATE cxx_std_20)
+target_compile_features(state_exec_router_test PRIVATE cxx_std_20)
+target_compile_features(state_exec_stress_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_builtins_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_evaluator_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_stackless_evaluator_test PRIVATE cxx_std_20)
@@ -3096,6 +3304,8 @@ target_compile_features(ph_compose_test PRIVATE cxx_std_17)
 target_compile_features(ph_compose_parity_test PRIVATE cxx_std_17)
 target_compile_features(ph_microgrid_test PRIVATE cxx_std_17)
 target_compile_features(ph_query_test PRIVATE cxx_std_17)
+target_compile_features(ph_train_test PRIVATE cxx_std_17)
+target_compile_features(ph_mech_test PRIVATE cxx_std_17)
 target_compile_features(ph_convoy_test PRIVATE cxx_std_17)
 target_compile_features(ph_se2_test PRIVATE cxx_std_17)
 target_compile_features(ph_se2_train_test PRIVATE cxx_std_17)
@@ -3267,6 +3477,7 @@ cvc_discover_tests(thread_pool_test)
 cvc_discover_tests(thread_class_test)
 cvc_discover_tests(text_test)
 cvc_discover_tests(ariadne_loader_test)
+cvc_discover_tests(ariadne_schema_test)
 cvc_discover_tests(ariadne_doc_fetch_test)
 cvc_discover_tests(ariadne_scene_tf_test)
 cvc_discover_tests(ariadne_runtime_test)
@@ -3278,6 +3489,9 @@ cvc_discover_tests(ariadne_scene_quality_test)
 cvc_discover_tests(ariadne_scene_swarm_test)
 cvc_discover_tests(ariadne_server_document_test)
 cvc_discover_tests(ariadne_ftxui_test)
+cvc_discover_tests(ariadne_deep_nesting_test)
+cvc_discover_tests(ariadne_grants_test)
+cvc_discover_tests(ariadne_contributes_test)
 cvc_discover_tests(ariadne_chart_test)
 cvc_discover_tests(ariadne_heatmap_test)
 cvc_discover_tests(ariadne_settings_test)
@@ -3304,6 +3518,12 @@ cvc_discover_tests(net_policy_test)
 cvc_discover_tests(e2ee_test)
 cvc_discover_tests(ariadne_e2ee_test)
 cvc_discover_tests(net_oidc_test)
+cvc_discover_tests(ariadne_net_principal_test)
+cvc_discover_tests(ariadne_main_window_test)
+cvc_discover_tests(ariadne_main_view_test)
+cvc_discover_tests(ariadne_aria_test)
+cvc_discover_tests(ariadne_doc_link_test)
+cvc_discover_tests(ariadne_sandbox_test)
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the
   # limit): seconds in a Release build, longer in Debug or under a sanitizer.
@@ -3346,6 +3566,7 @@ cvc_discover_tests(tf_overlays_test)
 # slice), and parallel ctest jobs preempting the thread would stretch a pump past the bound.
 cvc_discover_tests(tf_overlay_tasks_test PROPERTIES RUN_SERIAL TRUE)
 cvc_discover_tests(volume_io_test)
+cvc_discover_tests(volume_dicom_mat_test)
 cvc_discover_tests(image_test)
 cvc_discover_tests(magick_bootstrap_test)
 cvc_discover_tests(model_test)
@@ -3410,7 +3631,7 @@ cvc_discover_tests(vis_grid_test)
 cvc_discover_tests(vis_tiler_test)
 foreach(_lsys_test lsys_rng_test lsys_expr_test lsys_parse_test lsys_derive_test
                    lsys_interp_test lsys_recipes_test lsys_svg_test lsys_forest_test
-                   lsys_fields_test world_surface_test world_heightfield_test world_terrain_test world_scatter_test world_roads_test world_buildings_test world_sites_test world_road_mesh_test world_road_raster_test
+                   lsys_fields_test world_surface_test world_heightfield_test world_terrain_test world_scatter_test world_roads_test world_buildings_test world_theme_test world_sites_test world_road_mesh_test world_road_raster_test
                    world_raster_test world_bundle_test world_bundle_v2_test world_generated_test world_cloud_test world_weather_test world_water_bodies_test algo_distance_transform_test algo_det_math_test ocean_spectrum_test ocean_shore_test ocean_sea_test ocean_wind_test)
   cvc_discover_tests(${_lsys_test})
 endforeach()
@@ -3627,6 +3848,10 @@ cvc_discover_tests(state_exec_data_steps_test)
 cvc_discover_tests(state_exec_hazards_test)
 cvc_discover_tests(state_exec_groups_test)
 cvc_discover_tests(exec_pool_test)
+cvc_discover_tests(state_exec_router_test)
+# ST-1 and ST-2 (S2.md 4): the short form; the nightly lane sets CVC_EXEC_STRESS_MINUTES and
+# CVC_EXEC_STRESS_SEEDS for the long ones.
+cvc_discover_tests(state_exec_stress_test PROPERTIES TIMEOUT 900)
 cvc_discover_tests(state_exec_builtins_test)
 cvc_discover_tests(state_exec_evaluator_test)
 cvc_discover_tests(state_exec_stackless_evaluator_test)
@@ -3708,6 +3933,16 @@ cvc_discover_tests(physics_codec_test)
 # here), which may pass the 300 s a test without a TIMEOUT of its own gets there (ci.yml): their
 # own budget, as the water's.
 cvc_discover_tests(physics_field_test PROPERTIES TIMEOUT 1200)
+# One of them needs more: PhysicsFieldWake.PackedBodiesStayBoundedAndSleep took 747 s of its 1200
+# on a Debug coverage runner (#1548's package-linux libcvc-debug) and timed out on a runner about
+# 2.9x slower (#1551's first run of the same lane, where its sibling took 784 s against 271). The
+# discovered tests' own file sets the 1200 above; this file, included after it, gives that one
+# test 3600, the cap ci.yml gives the heavy Debug lanes. ctest ignores the line if the test is
+# not there.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/physics_field_test_timeouts.cmake"
+  "set_tests_properties(PhysicsFieldWake.PackedBodiesStayBoundedAndSleep PROPERTIES TIMEOUT 3600)\n")
+set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
+  "${CMAKE_CURRENT_BINARY_DIR}/physics_field_test_timeouts.cmake")
 cvc_discover_tests(physics_hull_test)
 cvc_discover_tests(physics_immersion_test)
 cvc_discover_tests(physics_boat_test)
@@ -3729,6 +3964,9 @@ cvc_discover_tests(ph_microgrid_test)
 # The candidate query and the history fit roll out RK4 references (about 4.5 s and 3 s in Release):
 # the same budget as the convoy's, below, so a slow Debug runner fails on a real hang only.
 cvc_discover_tests(ph_query_test PROPERTIES TIMEOUT 1200)
+# A short training run through the tape (a few seconds in Release).
+cvc_discover_tests(ph_train_test PROPERTIES TIMEOUT 1200)
+cvc_discover_tests(ph_mech_test PROPERTIES TIMEOUT 1200)
 # The convoy's two full runs (the composite against the formation; the follow laws on a step and
 # a stop) take ~95 s each in a Debug build, and a PR's Debug ctest gives a test without a TIMEOUT
 # of its own 300 s (ci.yml), which a busy runner misses: both timed out on #1288's run on
@@ -3836,6 +4074,16 @@ if(_cvc_bench_python)
     add_test(NAME state_exec_bench_tool_test
              COMMAND "${_cvc_bench_python}" -I
                      "${PROJECT_SOURCE_DIR}/tools/bench/test_state_exec_bench.py")
+    # The continuous pool's state-word model (tools/locks_model/test_state_word.py; S2a PL-1):
+    # its quick suite and checks of its explorer, about 30 s, standard library only.
+    add_test(NAME state_exec_state_word_model_test
+             COMMAND "${_cvc_bench_python}" -I
+                     "${PROJECT_SOURCE_DIR}/tools/locks_model/test_state_word.py")
+    # The router protocol's model (tools/locks_model/test_router.py; S2b, S2-Q15): its quick
+    # suite and checks of its explorer, about 30 s, standard library only.
+    add_test(NAME state_exec_router_model_test
+             COMMAND "${_cvc_bench_python}" -I
+                     "${PROJECT_SOURCE_DIR}/tools/locks_model/test_router.py")
   endif()
 endif()
 # The deterministic bench gates (state_exec_bench_gates.cmake): 0 steps and 0 allocations per
@@ -3927,6 +4175,12 @@ endforeach()
 # (CMake/CvcHostStack.cmake); ariadne_loader_test loads one nested 40 levels deep.
 include("${CMAKE_CURRENT_LIST_DIR}/../../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(${TEST_TARGETS})
+
+# docs/roadmap/ARIADNE_SHELL.md SH12: fuzz harnesses for the readers a sandboxed document's bytes
+# reach, each with a ctest smoke pass (fuzz/CMakeLists.txt).
+if(NOT EMSCRIPTEN)
+  add_subdirectory(fuzz)
+endif()
 
 # Optional: Add a custom target to run all tests
 add_custom_target(check

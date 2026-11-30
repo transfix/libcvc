@@ -14,6 +14,7 @@
 // Widget tree from a .ari document; the state-tree layout, expressions, and the
 // full widget vocabulary follow the roadmap (docs/roadmap/CVCGL-UI-DSL-ROADMAP.md).
 
+#include <cvc/ariadne/app_icons.h>   // MenuIcons: a menu item's icon set (ARIADNE_SHELL.md 4.9)
 #include <cvc/ariadne/color_value.h> // ItemColor: a widget's colour (§5.26)
 #include <cvc/ariadne/value.h>       // Widget::props for a Kind::Custom widget
 #include <memory>
@@ -66,6 +67,12 @@ enum class Kind {
                   // Add / Remove buttons that edit the array
   Heatmap,        // a rows x cols grid of cells, each filled from a colour ramp by its value, with
                   // an optional text, corner mark and tooltip; hover and click report the cell
+  Mounts,         // on-demand mounts (docs/roadmap/ARIADNE_SHELL.md 4.2): one isolated mount per
+                  // child of the state key at `bind`, loaded when it appears, freed when it goes
+  AppSettings,    // the settings pages the running applications add (ARIADNE_SHELL.md 4.14), of
+                  // the section in `bind` (applications | main_window), each in its own scope
+  Table,          // a header row of columns (a click on a sortable one sorts by it) over rows of
+                  // cells, one per column from its `children` with {i} the row, all in one grid
 };
 
 // How a Kind::Image fills its box (`fit:`) and the box's shape (`shape:`); media.h fits a picture
@@ -193,6 +200,9 @@ struct Layout {
   BorderShow borders = BorderShow::Off;
   bool has_border_color = false;
   float border_color[4] = {0.3f, 0.3f, 0.35f, 1.0f};
+  // The first row of cells is a header (a Kind::Table's column headers): a backend that has a
+  // header row draws it as one (ImGui's), the others as any row.
+  bool header_row = false;
   bool is_set() const {
     return kind != LayoutKind::Vertical || !col_widths.empty() || !row_heights.empty() ||
            resizable || borders != BorderShow::Off;
@@ -210,12 +220,18 @@ struct Layout {
 // see the target; a write stays on the hole's own local value, never scribbling the target).
 // One entry of a `requires:` list (roadmap §7.6): something a document or a module needs from the
 // host — a capability token, a function its programs call, or a widget type
-// (cvc/ariadne/requires.h). AppRuntime::load checks them: a missing entry fails the load, an
-// `optional: true` one warns.
+// (cvc/ariadne/requires.h) — or from the document that loads it, a grant token (grants.h).
+// AppRuntime::load checks them: a missing entry fails the load, an `optional: true` one warns.
+// `origins` is net.origin's ({name: net.origin, origins: [...]}): the network origins it asks to
+// reach.
 struct HostRequirement {
   std::string name;
   bool optional = false;
+  std::vector<std::string> origins;
 };
+
+struct MountGrants;      // grants.h: a mount's asks and grants, and the input it holds for them
+struct MountCommandLine; // doc_args.h: a mount's args: block and the argv it was given
 
 struct LinkHole {
   std::string name; // segment the module sees inside its chroot
@@ -262,11 +278,43 @@ struct TextRunSpec {
   bool operator==(const TextRunSpec &) const = default;
 };
 
+struct MountsSpec;     // Kind::Mounts's slot, below
+struct MountScene;     // a mount's scene and datasets (mount_scene.h)
+struct MainWindowSpec; // a document's main_window: block (main_window.h)
+struct Contributions;  // what a document's contributes: adds, below
+struct Shares;         // what a document's shares: names, below
+
+// Kind::Table: one of its `columns:`: the header's text, the column's track (`width:`, as a
+// col_widths entry takes it) and the key a click on the header sorts by (`sort:`; "": the column
+// does not sort).
+struct TableColumn {
+  std::string label;
+  Track width;
+  std::string sort;
+};
+// Kind::Table's slot (Widget::table): its columns, and `rows`, how many rows of cells it has (a
+// count in repeat:'s grammar, worked out each frame). The cells are the widget's children, one per
+// column, `{i}` the row; `bind` holds the sort ("name", "-name" descending, "" none; default
+// tree.<id>.sort) and `on` runs after the user changes it; `layout` is the grid its columns make.
+struct TableSpec {
+  std::vector<TableColumn> columns;
+  std::string rows;
+};
+
+// §5.3 a `state:` block's seeds, in document order: each a path (relative to the prefix it is
+// written under, or app-root-absolute with a leading '/') and the text written there.
+using StateSeeds = std::vector<std::pair<std::string, std::string>>;
+
 // One node of the retained tree. `bind` is a cvc::state path (relative to the
 // Runtime's prefix, or absolute with a leading '/'); `on` is an event name a
 // host handler is registered for (Runtime::on). Empty fields are simply unused
 // by the kinds that don't read them.
-struct Widget {
+//
+// WidgetNode is every field but the node's two subtrees (Widget::children and
+// Widget::context_items), so a Widget copies and frees its tree node by node,
+// never recursing once per level (a document nested thousands deep is copied by
+// a repeat: each frame, and freed, on a small stack).
+struct WidgetNode {
   Kind kind = Kind::Group;
 
   std::string id;    // stable widget id suffix; defaults to `label`
@@ -428,6 +476,9 @@ struct Widget {
   bool resizable = true;
 
   bool literal_text = false; // Text: `label` is a literal caption, not a path
+  // Text: what Copy in its context menu puts on the clipboard (§5.28), when not what it shows. The
+  // core sets it on the lines it builds itself (the Notifications window: each entry's message).
+  std::string copy;
 
   // §G? Text COLOUR (severity styling). A Kind::Text (literal OR bound) may carry a fixed RGB
   // tint; the walker then emits the *_colored backend leaf instead of the plain one. Backends
@@ -513,6 +564,9 @@ struct Widget {
   // `badge:` on an image: or a video: (§5.11): a text (or an expression giving one) drawn over the
   // picture, dimmed under it: a media grid's "+3" on its last tile.
   std::string badge;
+  // §5.29 an image: by URL or file, or a video:, offers Save image... / Save video... in its
+  // context menu; `save: false` leaves it out.
+  bool save_menu = true;
 
   // Kind::Progress: the bar is the number at `bind` placed in [lo, hi] (clamped); `overlay` is a
   // state path (or a computed expression) whose text is drawn over the bar, else the percent.
@@ -577,7 +631,8 @@ struct Widget {
   std::string on_change;
 
   // §5.25 a mount's application name: the loaded document's meta.name ("" leaves it to the mount
-  // id). Its menubar becomes one menu of the outer bar under this name.
+  // id). Its menubar becomes one menu of the outer bar under this name. On a document's root, the
+  // document's own meta.name, which the Runtime mirrors to ariadne.name.
   std::string app_name;
   // ... and the load: node's own `name:`, which the loader's scope works out each frame: a state
   // key, or an expression on the read lane, with `{i}` the instance under `repeat:`. Its value,
@@ -602,17 +657,58 @@ struct Widget {
   // cover them too. Only on a mount wrapper.
   std::vector<HostRequirement> requirements;
 
+  // ARIADNE_SHELL.md 4.5 and 4.6, only on a mount wrapper (null elsewhere, and on a wrapper built
+  // by hand, which then has the default grants): what the loading document grants it and it holds,
+  // with the input and signal programs it holds the tokens for (grants.h), and its command line,
+  // its args: block and argv (doc_args.h). Out of line, so every other widget stays its size.
+  std::shared_ptr<const MountGrants> grants;
+  std::shared_ptr<const MountCommandLine> command_line;
+
   // §12 load: the mounted fragment's own init: script (a state_exec program), run ONCE at the
   // mount's sub-prefix when it first appears — after its holes are wired, so init may seed through
   // them. A seed, not a per-frame action: it does not re-run on a reconcile. Only on a mount
   // wrapper; empty otherwise.
   std::string init_script;
 
+  // §12 load: the mounted fragment's own `state:` seeds (§5.3), written at the mount's sub-prefix
+  // just before its init: runs, and like it once. Only on a mount wrapper; empty otherwise.
+  StateSeeds state_seeds;
+
   // §12 load: the mounted fragment's own on_tick: body. The Runtime runs it as one resident per
   // mount, chrooted to the sub-prefix with the mount's functions, woken once per drain like the
   // document's: from the mount's first frame (after its init:) until a reconcile drops it. Only on
   // a mount wrapper; empty otherwise.
   std::string tick_script;
+
+  // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): the mounted fragment's scene:, scenes:, data:,
+  // assets: and keys:, and the load:'s view: and background: (mount_scene.h). The Runtime binds its
+  // datasets at the sub-prefix as it opens, and a host with a scene realizes its scene there. Only
+  // on a mount wrapper whose fragment has any of them; null otherwise.
+  std::shared_ptr<const MountScene> mount_scene;
+
+  // Kind::Mounts (docs/roadmap/ARIADNE_SHELL.md 4.2): `bind` is the state key whose children are
+  // the mounts (<bind>.<as>.uri, .args.<name>, ...), and this the rest of the slot (MountsSpec,
+  // below). Out of line, so every other widget stays the size it was. Null for every other kind.
+  std::shared_ptr<const MountsSpec> mounts;
+
+  // docs/roadmap/ARIADNE_SHELL.md 4.14, on the document's root only: its `main_window:` block (null
+  // without one) and its `front:` key, which names the application in the main view.
+  std::shared_ptr<const MainWindowSpec> main_window;
+  std::string front;
+  // ... on the document's root and on a mount wrapper: what its `contributes:` adds (its settings
+  // pages, which an `app_settings:` widget shows while it runs; items for the menus and right-click
+  // menus of the document that loads it, 4.7), and the settings its `shares:` names for the
+  // documents it loads (4.8). Null when it adds or shares nothing.
+  std::shared_ptr<const Contributions> contributes;
+  std::shared_ptr<const Shares> shares;
+  // Kind::Table: its columns and its row count (TableSpec, above), out of line as `mounts` is. Null
+  // for every other kind.
+  std::shared_ptr<const TableSpec> table;
+
+  // ARIADNE_SHELL.md 4.9 Kind::MenuItemAction's `icon:` as an icon set (MenuIcons, above), out of
+  // line as `mounts` is. A picture `icon:` (a URI, a published name, an expression) is in
+  // button_icon, as a button's. Null for every other widget.
+  std::shared_ptr<const MenuIcons> menu_icons;
 
   // §6.6 functions: set on the document's root and on every mount wrapper, null elsewhere. The
   // programs started inside this subtree (on: actions, the mount's init:) run with these
@@ -625,8 +721,152 @@ struct Widget {
   std::string custom_type;
   Value props;
 
-  std::vector<Widget> children;
+  // §5.30 `context_menu:` the menu a right-click, a long press or the Menu key opens over this
+  // window, group or viewport (on the document's root: over the main view). Its items are
+  // Widget::context_items, as a menu's `items:` are; `context_menu_id` its `id:`, the name
+  // `contributes: context_menus:` adds to (a menu without one takes items from no one).
+  // `context_menu` says it has one, so an id with no items of its own yet still counts.
+  bool context_menu = false;
+  std::string context_menu_id;
 };
+
+struct Widget : WidgetNode {
+  std::vector<Widget> children;
+  std::vector<Widget> context_items; // §5.30 its context menu's items (WidgetNode::context_menu)
+
+  Widget() = default;
+  Widget(const Widget &other);
+  Widget(Widget &&) noexcept = default;
+  Widget &operator=(const Widget &other);
+  Widget &operator=(Widget &&) noexcept = default;
+  ~Widget();
+
+private:
+  struct node_only {};
+
+public:
+  // `other` without its subtrees: the copy constructor's step (node_only is its own).
+  Widget(node_only, const Widget &other) : WidgetNode(other) {}
+};
+
+// A copy of `other`'s tree, a node at a time: each node's subtrees are copied
+// from a list of the nodes still to do, not by a call per level. (Only a node
+// whose children have subtrees of their own waits in that list.)
+inline Widget::Widget(const Widget &other) : WidgetNode(other) {
+  if (other.children.empty() && other.context_items.empty())
+    return;
+  std::vector<std::pair<Widget *, const Widget *>> todo;
+  const auto lists_of = [&todo](Widget &to, const Widget &from) {
+    for (auto lists : {std::pair{&to.children, &from.children},
+                       std::pair{&to.context_items, &from.context_items}}) {
+      lists.first->reserve(lists.second->size());
+      for (const Widget &c : *lists.second)
+        lists.first->emplace_back(node_only{}, c);
+      // Taken once the list is whole: it is not grown again, so the pointers stay good.
+      for (std::size_t i = 0; i < lists.second->size(); ++i)
+        if (!(*lists.second)[i].children.empty() || !(*lists.second)[i].context_items.empty())
+          todo.emplace_back(&(*lists.first)[i], &(*lists.second)[i]);
+    }
+  };
+  lists_of(*this, other);
+  while (!todo.empty()) {
+    const auto [to, from] = todo.back();
+    todo.pop_back();
+    lists_of(*to, *from);
+  }
+}
+
+inline Widget &Widget::operator=(const Widget &other) {
+  if (this != &other) {
+    Widget copy(other); // first: `other` may be in this tree
+    *this = std::move(copy);
+  }
+  return *this;
+}
+
+// The tree's nodes moved out into a list and freed one at a time, each with its
+// subtrees already empty, so no destructor call nests in another.
+inline Widget::~Widget() {
+  const auto leaves = [](const std::vector<Widget> &list) {
+    for (const Widget &c : list)
+      if (!c.children.empty() || !c.context_items.empty())
+        return false;
+    return true;
+  };
+  if (leaves(children) && leaves(context_items))
+    return; // the lists free their nodes, each with nothing under it
+  std::vector<Widget> todo;
+  const auto take = [&todo](std::vector<Widget> &list) {
+    for (Widget &c : list)
+      todo.push_back(std::move(c));
+    list.clear();
+  };
+  take(children);
+  take(context_items);
+  while (!todo.empty()) {
+    Widget node = std::move(todo.back());
+    todo.pop_back();
+    take(node.children);
+    take(node.context_items);
+  }
+}
+
+// Kind::Mounts's slot (Widget::mounts). `allow` lists the URI prefixes that may be mounted, or
+// `allow_bind` names a state key holding them (a list, or one per child); both empty: any.
+// `catalog` / `catalog_bind` likewise list the catalog's documents, which run as the `local`
+// principal. `base` is the directory of the document that holds the slot: its entries' relative
+// URIs resolve against it. `background` (run | hold) or `background_bind` (a state key holding one)
+// is whether its applications' worlds keep stepping while their scenes are drawn nowhere, where an
+// entry's own `background` says nothing (ARIADNE_SHELL.md 4.4); both empty: run.
+struct GrantSet; // grants.h
+struct MountsSpec {
+  std::vector<std::string> allow;
+  std::string allow_bind;
+  std::vector<std::string> catalog;
+  std::string catalog_bind;
+  std::string base;
+  std::string background;
+  std::string background_bind;
+  // ARIADNE_SHELL.md 4.5 its `grants:` with its `deny:` applied: the most any of its applications
+  // may get, an entry's own `grants` picking from it. Null: the defaults.
+  std::shared_ptr<const GrantSet> grants;
+};
+
+// docs/roadmap/ARIADNE_SHELL.md 4.14 one page a document's `contributes: settings:` adds to the
+// Settings window of the document that loads it: its title ("" takes the application's name), its
+// section (applications, or main_window: shown only while it is in the main view), and its body:
+// its own widgets (`children:`), or a settings: widget over subtrees of its own state (`root:`).
+// Bound, and run, in the contributing document's scope.
+struct SettingsPage {
+  std::string title;
+  std::string section = "applications";
+  Widget body; // a group: the page's own widgets, or one settings: widget over its roots
+};
+// ARIADNE_SHELL.md 4.7 items a document's `contributes:` adds to a menu of the document that loads
+// it (`menus:`, by the menu's title) or to a right-click menu (`context_menus:`, by its id). SH9's.
+struct ContributedMenu {
+  std::string name;
+  std::vector<Widget> items;
+};
+// Everything a document's `contributes:` adds (4.7, 4.14).
+struct Contributions {
+  std::vector<SettingsPage> pages;
+  std::vector<ContributedMenu> menus;
+  std::vector<ContributedMenu> context_menus;
+};
+// ARIADNE_SHELL.md 4.8 a document's `shares: settings:`: each a name and the key, in the
+// document's own scope, that a mount holding access.settings finds at host.settings.<name>.
+struct Shares {
+  std::vector<std::pair<std::string, std::string>> settings;
+};
+
+// §5.30 `w` with a right-click menu of `items` (named `id`, "" for none).
+inline Widget with_context_menu(Widget w, std::vector<Widget> items, std::string id = {}) {
+  w.context_menu = true;
+  w.context_menu_id = std::move(id);
+  w.context_items = std::move(items);
+  return w;
+}
 
 // ---------------------------------------------------------------------------
 // Builder helpers — ergonomic programmatic tree construction for the P0 slice
@@ -795,6 +1035,31 @@ inline Widget heatmap(std::string label, std::string bind, std::vector<HeatmapSt
   w.label = std::move(label);
   w.bind = std::move(bind);
   w.heatmap.ramp = std::move(ramp);
+  return w;
+}
+
+// A table (Kind::Table) named `id`: a header row of `columns` over `rows` rows (a count, a state
+// key or an expression) of `cells`, one per column, `{i}` in them the row. Its sort is at `bind`
+// ("" : tree.<id>.sort), `on` runs after the user changes it, and the columns' seams drag unless
+// `resizable` is false. Set the layout's borders on the result.
+inline Widget table(std::string id, std::vector<TableColumn> columns, std::string rows,
+                    std::vector<Widget> cells, std::string bind = std::string(),
+                    std::string on = std::string(), bool resizable = true) {
+  Widget w;
+  w.kind = Kind::Table;
+  w.id = std::move(id);
+  w.bind = std::move(bind);
+  w.on = std::move(on);
+  w.layout.kind = LayoutKind::Grid;
+  for (const TableColumn &c : columns)
+    w.layout.col_widths.push_back(c.width);
+  w.layout.resizable = resizable;
+  w.layout.header_row = true;
+  auto spec = std::make_shared<TableSpec>();
+  spec->columns = std::move(columns);
+  spec->rows = std::move(rows);
+  w.table = std::move(spec);
+  w.children = std::move(cells);
   return w;
 }
 

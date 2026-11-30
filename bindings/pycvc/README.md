@@ -152,9 +152,25 @@ Fields come from `add_field`: water, snow or wind over a `pycvc.volume`. A fluid
 a `still_surface` or `wave_train_surface` (linear Airy trains), read at the world's
 `field_time()`, which follows a `pycvc.world_clock` through `follow(clock)`.
 
-Python reads the same values as C++: `test_pycvc_physics.py` rebuilds the cross-platform golden
+The water physics:
+- **The wake.** A fluid's `wake` (a `field_wake`, with a `shore_grid_mask` for a coast) makes the
+  floating bodies' waves push each other. `field_wake_info`, `field_wake_height` and `water_at`
+  read it.
+- **Wading.** A vehicle's `wading` (a `wading_desc`) floods its body, drags its wheels and floods
+  its engine past `fording_depth`. The binding's `tuning.wading.*` knobs tune it from the state
+  tree.
+- **The wind.** `set_wind(speed, dir, gustiness)` gives the world the air that Ariadne's scene wind
+  keys give a scene. `wind_flow` and `scene_wind_flow` make one by hand, and
+  `mujoco_robot.set_wind` blows it on a robot.
+- **Boats.** `hull_mesh`, `loft_hull`, `boat_desc` and `dyn_boat_desc` (the launch, jonboat and
+  tactical presets) describe a boat. `add_boat`, `set_boat_controls` and `boat_state` float and
+  drive one. `dyn_boat_plant` is a sim_world's plant of boats.
+
+Python reads the same values as C++. `test_pycvc_physics.py` rebuilds the cross-platform golden
 scene, the swell scene and `physics_parity_test`'s scenarios through pycvc, and requires C++'s
-state hashes and values bit for bit. See `docs/PHYSICS_API.md`, "Python: pycvc".
+state hashes and values bit for bit. `test_pycvc_physics_water.py` does the same for the wake's
+golden scene and the wind's samples, and runs the C++ tests' wading, wind and boat scenarios. See
+`docs/PHYSICS_API.md`, "Python: pycvc".
 
 ### Vehicle routes on a plant
 
@@ -431,7 +447,16 @@ same way. The exceptions:
   or `sync_run()` at its next step boundary, and an idle sync `run()` at once; under `Exec.run()`
   it ends only the slice that is running, and `run()` goes on. A `stop()` made while no run is
   active is discarded by the next run.
-- `async_scheduler.post_message()` may come from any thread.
+- `async_scheduler.post_message()` may come from any thread. It returns `True` once the message is
+  queued, and `False`, queueing nothing, when the scheduler refused it: its ingress already holds
+  `state_exec.groups.ingress_cap` messages not yet drained (host posts and other groups' sends;
+  65536 by default, 0 for no cap), or the scheduler is being destroyed. On a scheduler in an app's
+  routing (the app's exec scheduler, once a group such as a pooled `Exec`'s has a prefix) a key
+  another group is the home of is passed on to that group, whose cap applies; a plain `Exec`'s
+  scheduler routes nothing. A
+  program's `msg-send` its channel's home refuses so gives `{"status": "error", "path": ...,
+  "reason": "ingress full"}`, the only result with a `reason` (`status` alone is the state tree's
+  side, `"error"` whenever no cluster shard is attached).
 - `Exec.set_priority`, `Exec.get_priority` and `Exec.lock_query`, above.
 
 The tree helpers (`pycvc.state_get`, `state_has`, `state_set`, `state_children`,
@@ -531,7 +556,11 @@ later different request keeps the built size and logs a warning, and `pool.threa
 count. The pool holds `size` pooled `Exec`s (the real `pool.threads` by default, at least 1),
 each its own group: its own scheduler, async host, cycle registry and `math.random` stream, its
 natives over the one frozen builtins scope, and its context chrooted at `"<prefix>.<i>"`, so its
-programs' state keys, channels and lock keys resolve under it. The pooled `Exec`s are not exposed.
+programs' state keys, channels and lock keys resolve under it. Each live pool of an app has a prefix
+of its own: the default, `"exec_pool"`, takes the first free of `exec_pool`, `exec_pool_2`,
+`exec_pool_3`, ..., and `pool.prefix` says which; any other prefix a live pool of the app already
+uses raises `ValueError` (a closed pool's prefix is free again). The pooled `Exec`s are not
+exposed; `info(pid)` reads what their groups publish.
 
 ```python
 pool = pycvc.ExecPool(app, threads=8)
@@ -550,6 +579,13 @@ pool.close()
 - Top-level definitions persist per pooled `Exec` from one program to the next; with
   `fresh_env=True` each program gets a fresh scope over the natives instead.
 - `register_fn` and `register_async_fn` register on every pooled `Exec`, as `Exec`'s do.
+- Between rounds, a batch with nothing to pump waits once for all its pooled `Exec`s: a post to
+  any of them (a kernel's result, a message, a lock grant) or `close()` ends the wait at once;
+  otherwise it lasts until the earliest timer, call timeout or charge, frame (1 ms for a program
+  awaiting the next frame) or idle limit among them, at most 50 ms. `stats()` returns the pool's
+  counters since it was made, as a dict: `batch_waits`, the batch waits, and
+  `batch_wait_timeouts`, those that ran out with work posted meanwhile (0 unless a post's wake was
+  lost).
 - `run_all` releases the GIL for the whole batch: pure-DSL programs run in parallel, and a
   registered Python function takes the GIL for its call, so such calls serialize on it.
 - One call at a time: `run_all`, `register_fn` or `register_async_fn` while another is in progress
@@ -560,6 +596,32 @@ pool.close()
   calls it raises instead.
 - Without threads (the Emscripten pycvc), or at `threads=0`, every group is pumped on the calling
   thread, in creation order.
+- **Owners.** Pooled `Exec` `i`'s programs run with the owner tag `"pycvc:<prefix>.<i>"`, which
+  their spawned and forked children keep (a plain `Exec`'s programs have owner `""`;
+  `process_info.owner` shows it). A program controls only its own owner's processes across groups:
+  a `(kill pid)`, `(pause pid)` or `(resume pid)` of another pooled `Exec`'s process gives `#f` and
+  leaves it running, as an unknown pid does (`docs/STATE_EXEC_THREADED.md` 4.5, the owner rule).
+  `(lock-query)` in a pooled program shows the pids of its own `Exec`'s holds.
+- **Channels.** Each pooled `Exec`'s group is the home of the channels under its chroot, so a
+  program's own channels stay in its group. A key outside it (`"/jobs"`) is app-global: its home is
+  the app's exec scheduler (group 0, built by the first such key), which `run_all` drains before
+  each round while it has posts (a round where another thread, an Ariadne frame say, is pumping it
+  leaves the drain to that thread), so programs of different pooled `Exec`s meet there. A key
+  under another pooled `Exec`'s chroot goes straight to that `Exec`'s group: what its
+  `(msg-recv "inbox")` waits on is `"/<prefix>.1.channels.inbox"` (a relative channel resolves under
+  the chroot's `channels`). A post to group 0 from outside the
+  batch is found at the batch wait's end (at most 50 ms). `msg-pending` on a key another group is
+  the home of gives 0 (the queue is at the home).
+- **One thread for `run_all` and an `AriApp` on one app.** Both drive the app's exec scheduler
+  (group 0): an Ariadne frame pumps it, and its runtime submits programs to it and kills them
+  between frames without taking its pump owner, while `run_all` drains it before each round. On
+  two threads those race (one thread drives a scheduler at a time; nothing checks it), so a
+  program that uses both on one app calls them from one thread (`docs/ARIADNE.md` 2.5).
+- `info(pid)` returns a process's row as its group last published it (each pump ends with a
+  publish), any thread, as a dict: `pid`, `name`, `owner`, `uid`, `scope`, `parent_pid`, `status`
+  (a `pycvc.process_status`), `base_priority`, `effective_priority`, `floor`, `locks_held` (the
+  absolute keys), `waits_on`, `steps`, `run_seconds` and `memory` (the last three may lag up to
+  100 ms). `None` for a pid in no group of the app, or one not published since it was made.
 
 **The GIL and `state_observer`.** A `pycvc.state_observer`'s slot takes the GIL on the thread that
 writes, which can be a pool worker. `run_all` and `AriApp.frame` release the GIL while workers
@@ -621,9 +683,9 @@ costs a post and a wake, so keep a hot key's sections in one `Exec`.
 in the `Exec`'s programs: `{"held": [{"key", "mode", "pids", "count", "generation",
 "abandoned"}], "waiting": [{"key", "mode", "pid"}]}`. `""` is every key; otherwise `prefix` is a
 key as a program writes it. Counts include every `Exec`'s holds and waiters; pids show only for
-this `Exec`'s processes (another's are left out of `pids`, and are `None` in `waiting`). Any thread
-may call it, with or without a `run()` active: it reads the manager under the manager's mutex,
-with the GIL released, and never waits for `run()`.
+this `Exec`'s processes, those of the owner its programs run as (another's are left out of `pids`,
+and are `None` in `waiting`). Any thread may call it, with or without a `run()` active: it reads
+the manager under the manager's mutex, with the GIL released, and never waits for `run()`.
 
 **`idle_timeout` and lock waits.** `run()` kills a program left parked with nothing pending for
 `idle_timeout` seconds. A lock wait, the program's own or a spawned process's, counts as pending

@@ -159,7 +159,10 @@ constexpr char kRutMagic[8] = {'C', 'V', 'C', 'R', 'U', 'T', 'S', '1'};
 constexpr char kSurfaceMagic[8] = {'C', 'V', 'C', 'S', 'U', 'R', 'F', '1'};
 constexpr char kHullMagic[8] = {'C', 'V', 'C', 'H', 'U', 'L', 'L', '1'};
 constexpr char kBoatMagic[8] = {'C', 'V', 'C', 'B', 'O', 'A', 'T', '1'};
-constexpr char kWakeMagic[8] = {'C', 'V', 'C', 'W', 'A', 'K', 'E', '1'};
+constexpr char kWakeMagic[8] = {'C', 'V', 'C', 'W', 'A', 'K', 'E', '2'};
+// The wakes' section from before shores and depths (each wake's shore and the depths kept): its
+// states restore as wakes without shores.
+constexpr char kWakeMagic1[8] = {'C', 'V', 'C', 'W', 'A', 'K', 'E', '1'};
 
 struct state_header {
   char magic[8];
@@ -634,6 +637,8 @@ body_id world::impl::add_body(const body_desc &d) {
     throw cvc::physics_error("add_body: mass must be >= 0 and density > 0");
   if (!(d.linear_damping >= 0.0) || !(d.angular_damping >= 0.0))
     throw cvc::physics_error("add_body: damping must be >= 0");
+  if (!(d.displacement >= 0.0) || !std::isfinite(d.displacement))
+    throw cvc::physics_error("add_body: displacement must be finite and >= 0");
   if (d.hull && d.motion != motion_type::dynamic)
     throw cvc::physics_error("add_body: only a dynamic body has a hull");
   if (d.material >= materials.size())
@@ -758,6 +763,25 @@ void world::set_body(body_id id, const body_settings &s) {
   b.settings = s;
 }
 
+void world::set_displacement(body_id id, double share) {
+  if (!(share >= 0.0) || !std::isfinite(share))
+    throw cvc::physics_error("set_displacement: the share must be finite and >= 0");
+  std::lock_guard<std::mutex> lock(_impl->mutex);
+  const auto it = _impl->bodies.find(id.value);
+  if (it == _impl->bodies.end())
+    throw cvc::physics_error("set_displacement: unknown or removed body id " +
+                             std::to_string(id.value));
+  if (_impl->vehicles.is_chassis(id))
+    throw cvc::physics_error("set_displacement: body " + std::to_string(id.value) +
+                             " is a vehicle's chassis; its wading sets its displacement");
+  if (it->second.motion != motion_type::dynamic)
+    return;
+  guarded([&] {
+    _impl->fields.set_displacement(id, share);
+    _impl->be->wake(id); // it may be asleep, floating where its old share held it
+  });
+}
+
 void world::add_force(body_id id, const vec3 &f) {
   if (!finite(f))
     throw cvc::physics_error("add_force: the force must be finite");
@@ -874,6 +898,11 @@ void world::set_controls(vehicle_id id, const vehicle_controls &c) {
   _impl->vehicles.set_controls(id, c);
 }
 
+void world::set_vehicle_steer(vehicle_id id, double steer) {
+  std::lock_guard<std::mutex> lock(_impl->mutex);
+  _impl->vehicles.set_steer(id, steer);
+}
+
 physics::vehicle_state world::vehicle_state(vehicle_id id) const {
   std::lock_guard<std::mutex> lock(_impl->mutex);
   return guarded([&] { return _impl->vehicles.state(*_impl->be, id); });
@@ -945,7 +974,19 @@ field_load world::field_load_on(body_id id) const {
 water_sample world::water_at(const vec3 &p) const {
   std::lock_guard<std::mutex> lock(_impl->mutex);
   water_sample out;
-  _impl->fields.water_at(p, _impl->field_time(), out);
+  detail::field_set::wake_read wake;
+  wake.on = true; // every body's waves
+  _impl->fields.water_at(p, _impl->field_time(), out, wake);
+  return out;
+}
+
+water_sample world::water_at(const vec3 &p, body_id self) const {
+  std::lock_guard<std::mutex> lock(_impl->mutex);
+  water_sample out;
+  detail::field_set::wake_read wake;
+  wake.on = true;
+  wake.body = self; // the others' waves, as self feels them
+  _impl->fields.water_at(p, _impl->field_time(), out, wake);
   return out;
 }
 
@@ -1095,10 +1136,11 @@ void world::restore(const std::vector<std::uint8_t> &state) {
     _impl->boats.restore(rest, pos);
   }
   if (want_wakes) {
-    if (!section(pos, kWakeMagic))
+    const int version = section(pos, kWakeMagic) ? 2 : section(pos, kWakeMagic1) ? 1 : 0;
+    if (version == 0)
       throw cvc::physics_error("restore: this world's wakes differ from the state's");
     pos += sizeof(kWakeMagic);
-    _impl->fields.restore_wakes(rest, pos);
+    _impl->fields.restore_wakes(rest, pos, version);
   }
   if (pos != rest.size())
     throw cvc::physics_error("restore: the state's length does not match its sections");

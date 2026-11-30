@@ -327,6 +327,16 @@ const veh_params &sim_world::drive_vehicle(veh_params &vplant, plant_drive &pdri
     pdrive.steer_cmd = pl_steer_cmd_.data();
     pdrive.accel_cmd = pl_accel_cmd_.data();
     pdrive.v_stop = pl_v_stop_.data();
+    if (cfg_.plant_turns && pl_backing_.size() == static_cast<std::size_t>(n_))
+      pdrive.backing = pl_backing_.data();
+    if (cfg_.plant_give_way && pl_peer_.size() == static_cast<std::size_t>(4) * n_ &&
+        pl_outline_.size() == static_cast<std::size_t>(3) * n_ &&
+        pl_give_way_.size() == static_cast<std::size_t>(n_)) {
+      pdrive.peers = pl_peer_.data();
+      pdrive.outline = pl_outline_.data();
+      pdrive.n_peers = n_;
+      pdrive.give_way = pl_give_way_.data();
+    }
     if (pl_mod_.tire_gain > 0.0f || pl_mod_.tip_gain > 0.0f)
       pdrive.gamma_scale = pl_gamma_scale_.data();
     if (pl_mod_.tip_gain > 0.0f)
@@ -384,8 +394,18 @@ void sim_world::step(int num_threads) {
   };
 
   // ── THE PLANT (P4): each agent where the plant has it at the tick's start ──
-  if (plant_)
+  if (plant_) {
     plant_read();
+    // The drive's view of the others (config::plant_give_way): a copy, as the drive writes o_.
+    if (cfg_.plant_give_way && pl_peer_.size() == static_cast<std::size_t>(4) * n_)
+      for (int i = 0; i < n_; ++i) {
+        const plant_state &s = pl_start_[i];
+        pl_peer_[4 * i] = s.x;
+        pl_peer_[4 * i + 1] = s.y;
+        pl_peer_[4 * i + 2] = s.heading;
+        pl_peer_[4 * i + 3] = s.speed;
+      }
+  }
 
   // ── The telemetry's context work: U at each agent's pose with last tick's context (tel_'s
   // coefficients, its carrot, and the field and material planes before this tick's sense
@@ -621,8 +641,8 @@ void sim_world::step(int num_threads) {
   // steers AROUND itself instead of driving through. Reactive and per-agent, so
   // it works in every belief mode (the shared-plane scale path can't stamp peers
   // per agent). Off unless the host opts in (sep_gain > 0); the neighbour query
-  // is the same CGAL kd-tree the squad uses (grid_nav.h neighbors_within_radius). The foreign
-  // agents (set_foreign_agents) are peers here too, after the world's own in the tree.
+  // is the one the squad uses (grid_nav.h neighbors_within_radius, a nanoflann k-d tree). The
+  // foreign agents (set_foreign_agents) are peers here too, after the world's own in the tree.
   const int nf = static_cast<int>(foreign_.size() / 2);
   if (cfg_.sep_gain > 0.0f && cfg_.sep_radius > 0.0f && n_ > 0 && n_ + nf > 1) {
     // The pass-on-the-right look-ahead reaches further than the push (sep_side_radius).
@@ -638,6 +658,10 @@ void sim_world::step(int num_threads) {
     for (int i = 0; i < n_; ++i) {
       float sx = 0.0f, sy = 0.0f;
       float side = 0.0f; // the strongest pass-on-the-right weight a peer ahead asks for
+      // Its heading's cosine and sine, once: each peer's pass-on-the-right test reads them (a
+      // crowd at a rally point has dozens of peers each).
+      const float ch = Rs > 0.0f ? std::cos(th_[i]) : 0.0f;
+      const float sh = Rs > 0.0f ? std::sin(th_[i]) : 0.0f;
       for (int k = csr.offsets[i]; k < csr.offsets[i + 1]; ++k) {
         const int j = csr.indices[k];
         const float jx = static_cast<float>(pw[2 * j]), jy = static_cast<float>(pw[2 * j + 1]);
@@ -658,7 +682,6 @@ void sim_world::step(int num_threads) {
         // Passing on the right (sep_side): a peer ahead, within Rs and no further than R off this
         // agent's line, asks it to turn right. (dx, dy) point from the peer to this agent.
         if (Rs > 0.0f) {
-          const float ch = std::cos(th_[i]), sh = std::sin(th_[i]);
           const float ahead = -(dx * ch + dy * sh), across = std::fabs(dx * sh - dy * ch);
           if (ahead > 0.0f && across < R && d < Rs)
             side = std::max(side, (Rs - d) / Rs);
@@ -677,11 +700,13 @@ void sim_world::step(int num_threads) {
     }
   }
 
+  lap(prof_.sep);
+
   // ── YIELDING (optional): out of each other's way, from the intents each heard ──
   if (yield_cfg_.on() && n_ > 1)
     yield_tick(fs, num_threads);
 
-  lap(prof_.sep);
+  lap(prof_.yield);
 
   // ── MATERIAL GATE (optional): frame-wise witness per agent vs its own goal ──
   // The gate multiplies lam_soft ONLY; lam_hard is always on. Evaluated in
@@ -734,6 +759,16 @@ void sim_world::step(int num_threads) {
   }
 
   lap(prof_.gate);
+
+  // Braking for people on the kinematic arm (people_brake): the agents' start of tick, to brake
+  // from after the drive has moved them its own way.
+  const bool people_on = people_cfg_.on && people_.size() >= 2 && n_ > 0;
+  std::vector<plant_state> people_start;
+  if (people_on && !plant_) {
+    people_start.resize(static_cast<std::size_t>(n_));
+    for (int i = 0; i < n_; ++i)
+      people_start[i] = {o_[2 * i], o_[2 * i + 1], th_[i], sp_[i]};
+  }
 
   // override_command on the kinematic arm: the agents' start of tick, to integrate from after
   // the drive has moved them its own way.
@@ -932,6 +967,73 @@ void sim_world::step(int num_threads) {
     }
   }
 
+  // ── PEOPLE IN THE WAY (people_brake): an agent the drive drives brakes for a person in its
+  // lane ahead within its stopping distance, keeping the drive's steering ──
+  if (people_on) {
+    people_braked_.assign(static_cast<std::size_t>(n_), 0);
+    const float dt = cfg_.veh.dt;
+    const int np = static_cast<int>(people_.size() / 2);
+    for (int i = 0; i < n_; ++i) {
+      if ((ov_any_ && ov_on_[i]) || parked_[i])
+        continue;
+      const plant_state s0 = plant_ ? pl_start_[i] : people_start[i];
+      const float v = s0.speed;
+      if (v < 0.0f)
+        continue; // backing up: not toward what is ahead
+      const float L = cfg_.veh.L_col ? cfg_.veh.L_col[i] : cfg_.veh.L;
+      const float rr = cfg_.veh.rr_col ? cfg_.veh.rr_col[i] : cfg_.veh.rr;
+      const float a_max_i = cfg_.veh.a_max_col ? cfg_.veh.a_max_col[i] : cfg_.veh.a_max;
+      const float a_b = plant_ ? (pl_a_brake_[i] > 0.0f ? pl_a_brake_[i] : pl_a_max_[i]) : a_max_i;
+      if (!(a_b > 0.0f))
+        continue;
+      const float t_stop = people_cfg_.reaction_s + v / a_b;
+      const float reach = v * people_cfg_.reaction_s + v * v / (2.0f * a_b) + people_cfg_.gap;
+      const float lane = rr + people_cfg_.person_r + people_cfg_.person_speed * t_stop;
+      const float front = L + rr;
+      const float ch = std::cos(s0.heading), sh = std::sin(s0.heading);
+      float nearest = -1.0f; // the gap to the nearest person in the lane within reach
+      for (int j = 0; j < np; ++j) {
+        const float dx = people_[2 * j] - s0.x, dy = people_[2 * j + 1] - s0.y;
+        const float ahead = dx * ch + dy * sh, across = std::fabs(dy * ch - dx * sh);
+        if (ahead <= 0.0f || across >= lane)
+          continue;
+        const float gap = std::max(0.0f, ahead - front - people_cfg_.person_r);
+        if (gap < reach && (nearest < 0.0f || gap < nearest))
+          nearest = gap;
+      }
+      if (nearest < 0.0f)
+        continue;
+      // As hard as stopping `gap` short of the person needs, up to its braking; a stop held.
+      const float room = nearest - people_cfg_.gap;
+      const float need = room > 1e-4f ? v * v / (2.0f * room) : a_b;
+      const float brake = -std::min(std::min(need, a_b), v / dt);
+      people_braked_[i] = 1;
+      if (plant_) {
+        pl_accel_cmd_[i] = std::min(pl_accel_cmd_[i], brake);
+        continue;
+      }
+      // The kinematic arm: the tick again from its start, at the drive's turn (the steer its
+      // heading change took at its mean speed) and the brake in place of its acceleration.
+      const float vmax_i = cfg_.veh.vmax_col ? cfg_.veh.vmax_col[i] : cfg_.veh.vmax;
+      const float sp_min = cfg_.veh.allow_reverse ? -0.25f * vmax_i : 0.0f;
+      const float turned = std::remainder(th_[i] - s0.heading, 6.283185307179586f);
+      const float mean_v = 0.5f * (v + sp_[i]);
+      float steer = 0.0f;
+      if (std::fabs(mean_v) > 1e-5f && L > 0.0f)
+        steer = std::atan(L * turned / (mean_v * dt));
+      steer = std::min(std::max(steer, -cfg_.veh.delta_max), cfg_.veh.delta_max);
+      const float acc = std::min(brake, (sp_[i] - v) / dt);
+      const plant_state s1 =
+          kinematic_step(s0, steer, acc, L, dt, std::max(1, cfg_.veh.nsub), sp_min, vmax_i);
+      o_[2 * i] = s1.x;
+      o_[2 * i + 1] = s1.y;
+      th_[i] = s1.heading;
+      sp_[i] = s1.speed;
+    }
+  } else if (!people_braked_.empty()) {
+    people_braked_.clear();
+  }
+
   // ── park_hold (kinematic arm): a parked agent brakes to a stop at a_max and holds, straight
   // ahead, in place of the drive's move (an override's command still takes its tick) ──
   if (!hold_start.empty()) {
@@ -958,6 +1060,10 @@ void sim_world::step(int num_threads) {
   if (plant_) {
     const float dt = cfg_.veh.dt;
     for (int i = 0; i < n_; ++i) {
+      if (parked_[i] && !pl_backing_.empty())
+        pl_backing_[i] = 0; // a parked one's tight turn is over
+      if (parked_[i] && !pl_give_way_.empty())
+        pl_give_way_[i] = give_way_state{}; // and its giving way
       if (parked_[i] && !(ov_any_ && ov_on_[i])) {
         // Parked: brake to a stop within the tick, at most at what the vehicle's brakes achieve
         // (plant_limits::a_brake; a_max without one), then hold. At a_max (2 m/s^2 on the
@@ -994,6 +1100,15 @@ void sim_world::step(int num_threads) {
       sp_[i] = s1.speed;
       pl_steer_now_[i] = s1.steer;
     }
+    // One held at rest by another vehicle, or giving way to it, is not stalled at a wall: the
+    // carrot FSM's stall count holds and its best distance is where it is, so it does not set off
+    // along a wall once it has waited (or backed off) for 70 ticks.
+    if (cfg_.plant_give_way && pl_give_way_.size() == static_cast<std::size_t>(n_))
+      for (int i = 0; i < n_; ++i)
+        if (pl_give_way_[i].held) {
+          stall_[i] = 0;
+          best_[i] = std::hypot(goal_[2 * i] - o_[2 * i], goal_[2 * i + 1] - o_[2 * i + 1]);
+        }
     // What the plant measured of each vehicle over the tick, for the plant ledger.
     if (plant_->tracks_samples()) {
       pl_sample_.resize(static_cast<std::size_t>(n_));
@@ -1027,15 +1142,33 @@ void sim_world::step(int num_threads) {
         return true; // off-grid: treat as blocked so we never push agents out of the world
       return truth_[r * cols_ + c] != 0;
     };
+    const bool all = cfg_.min_gap_parked; // the agents at rest too
+    // The point each agent's gap is measured from: min_gap_ahead along its heading (a vehicle's
+    // middle, ahead of the rear axle its position is), 0: its position. The headings do not
+    // change here, so each agent's offset is taken once: the pairs below would otherwise take a
+    // cosine and a sine for each of their two agents, n^2 / 2 pairs a sweep (at 240 agents most
+    // of the tick, and the most of a frame in a browser).
+    const double ahead = cfg_.min_gap_ahead;
+    std::vector<double> off;
+    if (ahead != 0.0) {
+      off.resize(static_cast<std::size_t>(2) * n_);
+      for (int k = 0; k < n_; ++k) {
+        off[2 * k] = ahead * std::cos(th_[k]);
+        off[2 * k + 1] = ahead * std::sin(th_[k]);
+      }
+    }
+    auto ax = [&](int k) { return ahead != 0.0 ? off[2 * k] : 0.0; };
+    auto ay = [&](int k) { return ahead != 0.0 ? off[2 * k + 1] : 0.0; };
     for (int it = 0; it < cfg_.min_gap_iters; ++it) {
       bool moved = false;
       for (int i = 0; i < n_; ++i) {
-        if (!active_[i])
+        if (!all && !active_[i])
           continue;
         for (int j = i + 1; j < n_; ++j) {
-          if (!active_[j])
+          if (!all && !active_[j])
             continue;
-          double dx = o_[2 * j] - o_[2 * i], dy = o_[2 * j + 1] - o_[2 * i + 1];
+          double dx = (o_[2 * j] + ax(j)) - (o_[2 * i] + ax(i)),
+                 dy = (o_[2 * j + 1] + ay(j)) - (o_[2 * i + 1] + ay(i));
           double d2 = dx * dx + dy * dy;
           if (d2 >= mind2)
             continue;
@@ -1059,14 +1192,16 @@ void sim_world::step(int num_threads) {
             o_[2 * j + 1] = hjy;
             moved = true;
           } else if (jOk) { // i is wall-pinned -> move j the full gap
-            const double njx = o_[2 * i] + ux * mind, njy = o_[2 * i + 1] + uy * mind;
+            const double njx = o_[2 * i] + ax(i) + ux * mind - ax(j),
+                         njy = o_[2 * i + 1] + ay(i) + uy * mind - ay(j);
             if (!blocked(njx, njy)) {
               o_[2 * j] = njx;
               o_[2 * j + 1] = njy;
               moved = true;
             }
           } else if (iOk) { // j is wall-pinned -> move i the full gap
-            const double nix = o_[2 * j] - ux * mind, niy = o_[2 * j + 1] - uy * mind;
+            const double nix = o_[2 * j] + ax(j) - ux * mind - ax(i),
+                         niy = o_[2 * j + 1] + ay(j) - uy * mind - ay(i);
             if (!blocked(nix, niy)) {
               o_[2 * i] = nix;
               o_[2 * i + 1] = niy;
@@ -1079,6 +1214,7 @@ void sim_world::step(int num_threads) {
         break;
     }
   }
+  lap(prof_.overlap);
 
   // ── The telemetry's books against U (drive_telemetry): where the tick ends, what moved the
   // agents after the drive, and the context's change since last tick ──
@@ -1167,11 +1303,17 @@ void sim_world::step(int num_threads) {
     }
     // A plant that measures its vehicles feeds the plant ledger.
     st_smp_.plant = plant_samples();
+    // A coph_driver feeds the CoPH ledger (feed_coph), for this step only.
+    if (st_coph_fed_)
+      st_coph_.resize(n_);
+    st_smp_.coph = st_coph_fed_ ? st_coph_.data() : nullptr;
+    st_coph_fed_ = false;
     stats_->step(st_pos_.data(), st_head_.data(), st_spd_.data(), st_mode_.data(),
                  st_reached_.data(), st_smp_);
   }
 
   if (prof_.on) {
+    lap(prof_.rest); // the telemetry's books, the terrain, the arrivals and the plant
     step_profile &p = prof_;
     p.total += std::chrono::duration<double, std::milli>(clk::now() - tstart).count();
     if (++p.ticks >= 120) {
@@ -1180,10 +1322,10 @@ void sim_world::step(int num_threads) {
       std::fprintf(stderr,
                    "CVC_NAV_PROFILE n=%d M=%d grid=%dx%d | per-tick ms avg over %ld ticks "
                    "(%ld sensed): total=%.3f | sense=%.3f rebuild=%.3f(%.3f/sense) sdf=%.3f "
-                   "carrot=%.3f sep=%.3f gate=%.3f drive=%.3f\n",
+                   "carrot=%.3f sep=%.3f yield=%.3f gate=%.3f drive=%.3f overlap=%.3f rest=%.3f\n",
                    n_, M_, rows_, cols_, p.ticks, p.sense_ticks, p.total / n, p.sense / n,
-                   p.rebuild / n, p.rebuild / sn, p.sdf / n, p.carrot / n, p.sep / n, p.gate / n,
-                   p.drive / n);
+                   p.rebuild / n, p.rebuild / sn, p.sdf / n, p.carrot / n, p.sep / n, p.yield / n,
+                   p.gate / n, p.drive / n, p.overlap / n, p.rest / n);
       std::fflush(stderr);
       p = step_profile{true};
     }
@@ -1839,6 +1981,10 @@ void sim_world::set_plant(vehicle_plant *p) {
     pl_start_.clear();
     pl_drift_.clear();
     pl_sample_.clear();
+    pl_backing_.clear();
+    pl_peer_.clear();
+    pl_outline_.clear();
+    pl_give_way_.clear();
     pl_max_steer_ = 0.0f;
     pl_has_a_max_ = pl_has_vmax_ = pl_has_a_lat_ = pl_fp_ = false;
     return;
@@ -1853,6 +1999,10 @@ void sim_world::set_plant(vehicle_plant *p) {
   pl_hard_scale_.assign(n, 1.0f);
   pl_start_.assign(n, plant_state{});
   pl_drift_.assign(n, drift_sample{});
+  pl_backing_.assign(n, 0);
+  pl_peer_.assign(4 * n, 0.0f);
+  pl_outline_.assign(3 * n, 0.0f);
+  pl_give_way_.assign(n, give_way_state{});
   pl_sample_.clear(); // filled each tick when the plant measures its vehicles
   // The plant takes the agents where they are, at rest.
   std::vector<plant_state> start(n);
@@ -1912,6 +2062,13 @@ void sim_world::plant_read() {
       for (int b = 0; b < kPlantDiscs; ++b)
         off[b] = 0.0f;
     }
+    // Its outline for the others' lanes (config::plant_give_way); without one, its disc's square.
+    if (pl_outline_.size() == static_cast<std::size_t>(3) * n_) {
+      const bool has = l.half_width > 0.0f && l.front + l.rear > 0.0f;
+      pl_outline_[3 * i] = has ? l.front : pl_body_rr_[i];
+      pl_outline_[3 * i + 1] = has ? l.rear : pl_body_rr_[i];
+      pl_outline_[3 * i + 2] = has ? l.half_width : pl_body_rr_[i];
+    }
     pl_gamma_scale_[i] = 1.0f +
                          pl_mod_.tire_gain * std::max(0.0f, s.tire_use - pl_mod_.tire_onset) +
                          pl_mod_.tip_gain * std::max(0.0f, s.load_transfer - pl_mod_.tip_onset);
@@ -1968,6 +2125,13 @@ episode_nav_stats sim_world::nav_stats() const {
     throw std::runtime_error(
         "cvc::nav::sim_world::nav_stats: not armed (call begin_nav_stats first)");
   return stats_->finish();
+}
+
+void sim_world::feed_coph(std::span<const coph_sample> samples) {
+  if (!stats_)
+    return; // nav_stats is not armed: the run is untouched
+  st_coph_.assign(samples.begin(), samples.end());
+  st_coph_fed_ = true;
 }
 
 void sim_world::set_vehicle_radii(const float *rr, const float *body_rr, int n) {
@@ -2207,6 +2371,10 @@ template <class F> void sim_world::each_agent_column(F &&f) {
   f(pl_hard_scale_, 1, 1.0f, false, plant);
   f(pl_start_, 1, plant_state{}, false, plant);
   f(pl_drift_, 1, drift_sample{}, false, plant);
+  f(pl_backing_, 1, std::uint8_t{0}, false, plant);
+  f(pl_peer_, 4, 0.0f, false, plant);
+  f(pl_outline_, 3, 0.0f, false, plant);
+  f(pl_give_way_, 1, give_way_state{}, false, plant); // remove_agent renumbers `other`
   f(pl_sample_, 1, plant_sample{}, false, false); // filled each tick when the plant measures
 }
 
@@ -2323,6 +2491,11 @@ bool sim_world::remove_agent(std::uint64_t id) {
   refresh_columns();
   for (int &j : yield_pass_j_) // the one each agent passes, by index
     j = j == i ? -1 : (j > i ? j - 1 : j);
+  for (give_way_state &g : pl_give_way_) // the one each gives way to, by index
+    if (g.other == i)
+      g = give_way_state{};
+    else if (g.other > i)
+      --g.other;
   // The last tick's intents name agents by index: gone until the next step.
   yield_intents_.clear();
   yield_shift_.clear();

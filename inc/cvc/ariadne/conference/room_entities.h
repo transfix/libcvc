@@ -22,7 +22,8 @@
 //     conf.rooms.<room>.entities.{ epoch, at, rev }
 //
 //   written when they change: a spawn, a removal, a new world (WorldVehicles::revision). An entity
-//   that went stays with present 0, as the room's objects do.
+//   that went is removed from the tree (a delete), as the room's objects are; a reader takes only
+//   the entities with present 1, which a write sets last.
 // - Where they are: the pose stream (pose_stream.h), beside the participants, under entity_pid(id)
 //   ("~e<id>": no participant's pid, a state name, starts with '~'). A client plays them out with a
 //   holon of their own (holon_sync's entity_pump), the participants' playout without bodies.
@@ -60,7 +61,8 @@ struct room_entity {
   std::array<double, 3> wheels{3.3, 1.82, 0.45};
   // The ground (or the water) under its chassis's centre, relative to that centre (m, negative):
   // where a fitted model's base goes. A `pose` entity's is its stand height below it
-  // (stand_height), wherever its poses put it.
+  // (stand_height), wherever its poses put it. A boat's (a floating plant's) is its keel: its
+  // hull's bottom in its hull body's frame, whatever depth of water it is on.
   double base_z = -1.0;
   // The length a model look is fitted to (m): a boat's overall length (dyn_boat_desc::
   // length_overall), longer than its hull's box; 0 for the chassis's, size[0].
@@ -96,9 +98,9 @@ bool is_entity_pid(const std::string &pid);
 // conf.rooms.<room>.entities.
 std::string room_entities_path(const std::string &room);
 
-// Write `entities` as the room's entities section: each one's fields, present 0 for every entity
-// the section has that `entities` does not, then the revision (section_writer::commit, `epoch` as
-// it takes it). Returns the stamp.
+// Write `entities` as the room's entities section: each one's fields, a removal (section_writer::
+// remove) for every entity the section has that `entities` does not, then the revision
+// (section_writer::commit, `epoch` as it takes it). Returns the stamp.
 section_stamp write_room_entities(cvc::app &app, const std::string &room,
                                   const std::vector<room_entity> &entities,
                                   std::uint64_t epoch = 0);

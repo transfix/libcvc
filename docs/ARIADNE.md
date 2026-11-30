@@ -4,10 +4,12 @@
 Runtime, its two evaluation lanes, the per-frame contract, document structure,
 `include`/`import`/`load` composition, and state + channel scoping.*
 
-This is the authoring and architecture guide. The normative spec is
-[`docs/roadmap/CVCGL-UI-DSL-ROADMAP.md`](roadmap/CVCGL-UI-DSL-ROADMAP.md); where a
-number here differs from the roadmap, **the code is authoritative** and this guide
-cites `file:line` so you can confirm it. Ariadne builds on `cvc::state` and the
+This is the authoring and architecture guide. The normative specification is
+[`ARIADNE_SPEC.md`](ARIADNE_SPEC.md), with the `.ari` schema (§14) as its structural half;
+where this guide and the spec differ, the spec is right, and where libcvc does not yet do
+what the spec says, the spec's §9 lists it. This guide cites `file:line` so you can confirm
+what it says in the code. [`roadmap/CVCGL-UI-DSL-ROADMAP.md`](roadmap/CVCGL-UI-DSL-ROADMAP.md)
+is the design history. Ariadne builds on `cvc::state` and the
 `state_exec` DSL — read [`STATE_API.md`](STATE_API.md) and
 [`STATE_EXEC_DEVELOPER_GUIDE.md`](STATE_EXEC_DEVELOPER_GUIDE.md) first if those are
 unfamiliar; every binding, computed field, and handler in an `.ari` document is a
@@ -20,7 +22,7 @@ unfamiliar; every binding, computed field, and handler in an `.ari` document is 
 3. [The per-frame (deferred-intent) contract](#3-the-per-frame-deferred-intent-contract)
 4. [Backends](#4-backends)
 5. [Documents and the `.ari` schema](#5-documents-and-the-ari-schema)
-6. [Composition: include / import / load](#6-composition-include--import--load)
+6. [Composition: include / import / load](#6-composition-include--import--load) (§6.8 `mounts:`)
 7. [State prefix and mount scoping](#7-state-prefix-and-mount-scoping)
 8. [Channel scoping](#8-channel-scoping)
 9. [Running a document](#9-running-a-document)
@@ -28,6 +30,7 @@ unfamiliar; every binding, computed field, and handler in an `.ari` document is 
 11. [Caveats — what is not yet wired](#11-caveats--what-is-not-yet-wired)
 12. [Golden-image tests](#12-golden-image-tests)
 13. [Testing a document: `quit`, `assert` and `ari test`](#13-testing-a-document-quit-assert-and-ari-test)
+14. [Validating a document: the `.ari` schema and `ari validate`](#14-validating-a-document-the-ari-schema-and-ari-validate)
 
 ---
 
@@ -391,19 +394,32 @@ reads it from `Runtime::isolation_reason()`, and the app's log shows it once
 (`ari: the document at '<prefix>' runs in group 0: <reason>`).
 
 1. Its prefix is not empty (it does not run at the app root).
-2. It has a `channels:` block, enforced in strict lint mode, which is the default once the block is
-   there (`lint: channels: warn` or `off` keeps the document in group 0): only that proves it uses
-   no app-global channel (§8).
-3. No channel in it is `global: true`.
-4. None of its programs names a `/` channel in a literal: `(msg-send "/x" ...)`, `(msg-recv
-   "/x")` or `(msg-pending "/x")`. Every program counts: the lanes, the key bindings, `functions:`,
-   every widget's `on:`, `on_click`, `on_hover`, `on_drag*` and `on_top`, each module's `init:`,
-   `on_tick:` and functions, and the document's own `init:` and `tests:`. That is more than the
-   load's channel lint reads, which skips the widgets' event handlers.
-5. It uses no oidc: no `oidc-*` call and no `"oidc#..."` channel, since a sign-in's end is posted
-   where the app's other programs run.
-6. No writable `link:` hole of a module points outside the document's prefix (a read-only one, or
+2. It uses no oidc: no `oidc-*` call and no `"oidc#..."` channel, in any of its programs: the
+   lanes, the key bindings, `functions:`, every widget's `on:`, `on_click`, `on_hover`, `on_drag*`
+   and `on_top`, each module's `init:`, `on_tick:` and functions, and the document's own `init:`
+   and `tests:`. A sign-in's end is posted on a `#` channel where the app's other programs run, and
+   a `#` channel never leaves the group it is used in.
+3. No writable `link:` hole of a module points outside the document's prefix (a read-only one, or
    one inside, is fine).
+
+Its channels do not keep it there. A channel under its prefix, its own, lives in its group; any
+other, an app-global `/` channel (`global: true`) among them, lives in group 0 or in the group of
+the document whose prefix covers it, and a message sent on it from another group is passed there
+([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.6). So a document needs no `channels:` block to
+get a group, and one with `global: true` channels or `/` references gets one too. Such a message
+is passed on at the next pump of each group it goes through, so it may take a frame or two where
+one inside a group arrives at once.
+
+The host's posts follow the same homes. A post to `app.exec_scheduler()` on one of an isolated
+document's channels (a done channel under its prefix, say) is passed on to the document's group by
+the app's router, one hop more than a post to the group itself (`ictx.host->parking_scheduler()`,
+which a provider uses: §9.1); a `#` channel is never passed on, so a post on one stays in the
+scheduler it was posted to. Group 0 is pumped for what is posted to it as well as for its live
+processes: the Runtime's drain and `app.exec_pump_frame()` pump it while anything posted waits
+there (a message an isolated document sent on a `/` channel, a wait it subscribed there), so such
+a message is delivered even when no program lives in group 0. Each takes group 0's token, and
+while another thread holds it (pycvc's `ExecPool.run_all` drains group 0 on its own thread) it
+leaves group 0 for that frame and pumps it at the next.
 
 A document that passes runs in its group. Its group is pumped on the frame's thread all the same
 when its host declared a thread-affine subscriber at, above or under its prefix (`arigl` declares
@@ -417,14 +433,20 @@ functions; §9.1). Otherwise the pool's workers may pump it.
   runtime posts it (ticks, keys, pointer events, signals) goes there. Its streams post their events
   there, and its async calls complete there.
 - It gets its own budget per frame (200000 steps and 0.1 s), not a share of the app's.
-- `ps`, `inspect` and `kill` see only its own processes; pids stay unique across the app.
+- `ps`, `inspect` and `kill` see only its own processes; pids stay unique across the app. A
+  document in group 0 sees only its own too: every process a Runtime starts carries its owner tag,
+  the documents it loads included, and a program with an owner lists, inspects, kills, pauses and
+  resumes only its owner's processes ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.5). A
+  `kill`, `pause` or `resume` of one of its own processes in another group (a sliced task in group
+  0, for an isolated document) is passed there and returns `#t` for "requested"; another
+  document's pid gives `#f`, as an unknown one does.
 - When a worker pumps it, an action that calls a verb the host must run itself (`quit`, the
   `data-*` verbs, `open-url`, the room and chat verbs) parks at the call and resumes at the next
   frame, so it completes a frame later. `(has? ...)` there answers from what the frame's start saw.
 
 **When it moves.** Where a document runs is decided when it loads, and again after anything that
-rule reads changes: a reload or a new tree, a lane's program, the channel policy, the key bindings,
-or a host's declaration. If the answer changes, the document moves: its actions and the children
+rule reads changes: a reload or a new tree, a lane's program, the key bindings, or a host's
+declaration. If the answer changes, the document moves: its actions and the children
 they spawned, and its residents, are killed where they ran (a host's `run_program` caller is told
 "did not complete: the document moved to another group"), its residents start again in the new
 place at the next frame, and the streams it opened follow it. The move does not wait for the old
@@ -438,6 +460,14 @@ something of it runs, the document stays where it is, at the latest until its ne
 the pool's workers may pump, a host verb that must run on the host thread is unknown to its
 programs (a `NameError`) meanwhile, and the app's log says so once. A host registers before
 `load()`, or before the first frame, to avoid that.
+
+**Limits.** An `AriApp` (or any Ariadne host) and a pycvc `ExecPool.run_all` on one app run on one
+thread: both drive group 0, and the Runtime submits programs to group 0 and kills them there
+between its pumps without taking its token, which a `run_all` on another thread would race (one
+thread drives a scheduler at a time; nothing checks it). And a document that moves from group 0
+into a group of its own leaves behind, in group 0, what was parked there for its channels: a
+message another group sent on one of them that no program had received, and another group's
+program waiting on one of them. Its own programs restart in its group and receive from then on.
 
 ---
 
@@ -839,7 +869,8 @@ Three backends ship:
   once), a text field commits on Enter or when focus leaves it. Authored px convert to cells by a nominal cell
   size (`Options::cell_px_w/h`, 8 × 16), and reported geometry converts back, so a layout
   persisted under one backend holds under the other. Grid seams drag: a row split's
-  panes and a `resizable` table's columns resize with the mouse; a row split persists
+  panes and a `resizable` table's columns resize with the mouse (a `type: table`'s too,
+  whose sortable headers are Tab stops: Enter or Space sorts); a row split persists
   its pane sizes to `tree.<id>.tracks` and a resizable table its column widths to
   `tree.<id>.columns` (§11.4; *Grid sizes* in §7.1). What a terminal cannot do it
   degrades: no GLSL, no `view_embed`, no scene (`AppRuntime` drops a `scene:` with a
@@ -874,7 +905,9 @@ Three backends ship:
     cell size need not be known. `Auto` picks it, after Kitty and Sixel, when
     `$TERM_PROGRAM` names such a terminal (`gfx::iterm_terminal`: WezTerm, iTerm2, mintty)
     and stdout is a tty, off Windows. A page with xterm.js's image addon asks for it
-    (`--graphics iterm`), as arigl_term's does.
+    (`--graphics iterm`), as arigl_term's does; `ari.html` has the addon, and its page config's
+    flags ask (docs/CVCGL_WASM.md, "Pictures in pixels"). There `--graphics sixel` works too:
+    the page measures the cell size and passes `--cell-size`.
   - **Detection.** `run()` asks the terminal before FTXUI takes it over, because FTXUI's
     input parser has no APC case and a late kitty reply would arrive as typed text: on
     `/dev/tty` in raw mode it sends a kitty query, `CSI 16 t` (the cell size in pixels)
@@ -945,6 +978,12 @@ An `.ari` file is a YAML document. `load_file` / `load_string` parse it via `loa
 `cvc::state` and never runs the DSL. The host runs the scripts (§9). This separation is
 why the same `LoadResult` can be driven by different hosts.
 
+The structure a document may have, every key and the values it takes, is the `.ari` schema
+([`src/cvc/ariadne/schema/ari.v1.schema.json`](../src/cvc/ariadne/schema/ari.v1.schema.json)).
+The loader stays lenient, loading what it understands, but a build with the validator checks
+every document against the schema as it loads and warns about each place that breaks it (§14).
+What each block means, and when it acts, is [`ARIADNE_SPEC.md`](ARIADNE_SPEC.md) §8.
+
 ### 5.1 Top-level keys
 
 The built-in top-level keys (`is_builtin_block`,
@@ -952,19 +991,26 @@ The built-in top-level keys (`is_builtin_block`,
 
 ```
 meta  menubar  windows  overlays  root (alias: children)  scene  customs  requires
-init  on_tick  on_key  on_pointer  on_signal  keys  units  import  channels  lint  args
-windows_menu  tests  functions  data  assets  scenes  clock  menu_collapse  notifications
+state  init  on_tick  on_key  on_pointer  on_signal  keys  units  import  channels  lint
+args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  menu_collapse
+notifications  context_menu  main_window  front  contributes
 ```
 
+`state:` is the document's starting values, written just before `init:` runs (§5.3).
 `tests:` is read only by `ari test` (§13). `clock:` is the tray's clock (§5.22).
 `menu_collapse:` says when the menu bar's menus fold into one (§5.23). `notifications:` shows
 the tray's bell or not (§5.24). `assets:` and
-`scenes:` are §5.18's shared meshes and scenes of their own.
+`scenes:` are §5.18's shared meshes and scenes of their own. `context_menu:` adds the document's
+own items to the context menu over the main view (§5.30). `main_window:` says what the window
+shows behind every window, `front:` names the application in the main view, and `contributes:`
+adds a document's settings pages to the document that loads it (§5.31).
 
 Any **other** top-level key is dispatched to a parser registered via
-`register_ari_block`, or — if none is registered — **silently ignored**. This is
-deliberate forward-compatibility: a document authored for a newer build still loads the
-parts an older build understands.
+`register_ari_block`, or, if none is registered, ignored: a document authored for a newer build
+still loads the parts an older build understands. It is not silent, though: the schema check
+(§14) warns about a key that is neither the schema's nor a registered block, unless the
+document declares the block in `customs:` (`- block: <name>`). The blocks the scripting hosts
+and the relay read (`python:`, `wasm:`, `server:`, `relay:`, `world:`) are in the schema.
 
 ### 5.2 `meta:` and the `min_libcvc` gate
 
@@ -975,7 +1021,9 @@ parts an older build understands.
 than `min_libcvc`, the load **fails with no tree** (major.minor.patch compare, ignoring
 `-pre` / `+build` suffixes; `version_at_least`,
 [`loader.cpp`](../src/cvc/ariadne/loader.cpp)). A missing `min_libcvc` only warns. A
-fragment pulled in by `load:` carries its own `meta` and is gated independently.
+fragment pulled in by `load:` carries its own `meta` and is gated independently
+(`read_fragment`), as a document opened in a `mounts:` slot (§6.8) is: a `load:` fragment too
+new for this build warns and is an empty group, and a `mounts:` entry is refused when it opens.
 
 ```yaml
 meta:
@@ -984,7 +1032,36 @@ meta:
   min_libcvc: 0.42.0      # refuse to load on an older runtime
 ```
 
-### 5.3 `init:` and the resident handlers
+### 5.3 `init:`, `state:` and the resident handlers
+
+**`state:`** gives keys their starting values without a program. It is a map of state paths to
+literal values, which the host writes under the document's prefix (`seed_state`) just before
+`init:` runs. So `init:` reads them and may override them, and, like an `init:` seed, they win
+over a widget's `def:`.
+
+```yaml
+state:
+  run:
+    world: data
+    crop: 600
+    paused: 0
+  view.camera: follow        # a key may hold dots
+  /app.theme: dark           # a leading / is the app root (§7.1)
+```
+
+writes what `init: (begin (state-set "run.world" "data") (state-set "run.crop" "600") ...)`
+wrote, without the program:
+
+- **Keys.** A map's keys are path segments, joined by dots, and a key may hold dots itself. Only a
+  top-level key may start with `/`.
+- **Values.** A value is written as it is spelled: `paused: 0` writes `0`, and `ready: true` writes
+  `true`. A list of scalars is joined by commas (`[1, 2, 3]` writes `1,2,3`, as a position key
+  holds it), and a key with nothing after it writes the empty string. Anything else, and a key
+  that is not a path (`a..b`), is left out with a warning; a key given twice warns, and the later
+  value is used.
+- **When.** Like `init:`, it is written on every load and reload. A `load:`ed module's `state:` is
+  written at its mount's sub-prefix just before the module's `init:` (§12), and again when the
+  module is restarted (§5.25). A `mounts:` entry's is written the same way, as it opens (§6.8).
 
 `init`, `on_tick`, `on_key`, `on_pointer`, and `on_signal` are scalar `state_exec` strings
 the loader only *captures*. The host wires them:
@@ -1106,7 +1183,7 @@ widget's fields as sibling keys; copy the shipped components (§6.5) for the exa
 each type takes:
 
 ```yaml
-meta: { name: hello, version: 0.1.0, min_libcvc: 3.4.0 }
+meta: { name: hello, version: 0.1.0, min_libcvc: 4.0.9 }
 menubar:
   - menu: File
     items:
@@ -1124,7 +1201,7 @@ windows:
         bind: (* 2 (int (state-get "demo.n")))   # a computed bind, read lane
       - button: Bump
         on: (state-set "demo.n" (+ (int (state-get "demo.n")) 1))   # a program, action lane
-init: (begin (state-set "demo.n" 10) (state-set "demo.frames" 0))
+state: { demo: { n: 10, frames: 0 } }   # starting values (§5.3)
 on_tick: (state-set "demo.frames" (+ (int (state-get "demo.frames")) 1))
 ```
 
@@ -1185,6 +1262,106 @@ A backend with no tab bar draws `tabs:` as a row of radio buttons, and one with 
 `list:` as stacked radio buttons with the two buttons under them, so a terminal host shows both.
 (`tabs_list_test`, `cvcgl_imgui_tabs_list`.)
 
+**Tables.** A `type: table` is one grid: a header row of `columns:` over `rows:` rows of `cells:`.
+A click on a column's header sorts by that column, and the columns' seams drag. Every row is a
+row of the same grid (one ImGui table, one FTXUI gridbox), so a column dragged on any row moves
+in every row, the header's too, where a header grid over a `repeat:` of grid rows is a grid a
+row, and a drag resizes one of them.
+
+```yaml
+      - type: table
+        id: results                       # the table's id: its widths persist in tree.results.columns
+        bind: search.sort                 # where the sort is kept; default tree.<id>.sort
+        on: (state-set "req.search" "1")  # runs after the user changes the sort (not on load)
+        rows: (state-get "search.count")  # how many rows: a count, as repeat: takes one
+        resizable: true                   # the default: the columns' seams drag
+        borders: { show: inner }          # optional, as a grid layout's borders:
+        columns:                          # one entry per column
+          - { label: "", width: 64 }                # no sort: key: its header does not sort
+          - { label: name, width: 232, sort: name }
+          - { label: version, width: 144, sort: version }
+          - { label: size, width: 80, sort: size }
+        cells:                            # the row template: one widget per column, {i} the row
+          - type: button
+            label: Open
+            on: (state-set "nav.open" (state-get "search.res.packages.{i}.name"))
+          - text: ""
+            bind: search.res.packages.{i}.name
+          - text: ""
+            bind: search.res.packages.{i}.version
+          - text: ""
+            bind: search.res.packages.{i}.size_text
+```
+
+- **Columns.** `label:` is the header's text. `width:` takes what a `col_widths` entry takes:
+  px, `"N%"` (a share of the spare width), or nothing for the width of the content. `sort:` is
+  the key a click on the header sorts by; a column without one does not sort, and a click on its
+  header does nothing. A column may be its label alone (`columns: [name, size]`).
+- **Cells.** `cells:` has one widget per column, the template of every row: `{i}` in it is the
+  row, from 0, as in a `repeat:`'s copies, and each row is drawn under its own id. A cell whose
+  `visible_when:` is false is drawn empty and keeps its place, so the cells after it stay under
+  their headers (a grid's hidden child takes no cell, and the cells after it move up one). With
+  fewer cells than columns, the rest of each row is empty; extra cells are dropped. Both are a
+  load warning. A cell has no `repeat:` of its own: `rows:` repeats them. A table's own
+  `on_click:`, `on_hover:` and `tooltip:` do nothing: put them on its cells.
+- **The sort** is a string at `bind:` (else at `tree.<id>.sort`, as tabs keep `tree.<id>.tab`):
+  `""` for none, `"name"` for ascending by `name`, `"-name"` for descending. A click on a
+  sortable header makes it that column ascending, or descending when it was already that column
+  ascending. The click writes the key and then runs `on:`, so `on:` sees the new sort; a write
+  from anywhere else changes what the header shows, and runs no `on:`. The sorted column's
+  header shows ` ▲` (ascending) or ` ▼` (descending) after its label (` ^` / ` v` on a terminal
+  with no such glyphs).
+- **Where it sorts.** The format is the one cvcpkg's `/v1/search` takes as `sort=`, so a table
+  over paged results passes the key straight through: `on:` asks for the first page again, and
+  the request sends `sort=` + `(state-get "search.sort")`. A table over rows a document holds
+  whole sorts them itself, with `collections.sort-by` (docs/STATE_EXEC_DEVELOPER_GUIDE.md, the
+  stdlib), in `on:` and wherever the rows arrive:
+
+  ```yaml
+  - type: table
+    id: builds
+    bind: pkg.builds_sort
+    rows: (state-get "pkg.view")          # the sorted rows' count
+    on: (let ((s (state-get "pkg.builds_sort")))
+          (let ((desc (string.starts-with s "-")))
+            (state-set-tree "pkg.view"
+              (collections.sort-by (json-parse (state-get "pkg.builds_json"))
+                                   (if desc (string.substring s 1) s) desc))))
+    columns: [{ label: version, sort: version }, { label: built, sort: built }]
+    cells:
+      - text: ""
+        bind: pkg.view.{i}.version
+      - text: ""
+        bind: pkg.view.{i}.built
+  ```
+
+  With no sort (`""`) the key names no field, every key is missing, and the rows keep their
+  order. A cell's `{i}` can't go in a YAML flow map (`{ text: "", bind: pkg.view.{i}.version }`
+  is a parse error): write the cells as block maps.
+- **Paged, cached, with a pager.** The shipped `paged_table` component (§6.5,
+  `cvc://components/paged_table.ari`) does the rest for any document. Its functions sort rows
+  the document holds by the table's sort and page them into `T.rows.<i>` (`table-set-rows`,
+  `table-show`; `table-resort` is a header's `on:`), and keep a server's pages in an LRU page
+  cache with a time to live (`table-cache-get`, `table-cache-put`, `table-cache-drop`). Its
+  `paged_table` unit is
+  the document's own `type: table` (its `table` slot) over a Prev / Next pager. A header click or
+  a page turn of 10 rows costs about 400 to 600 steps of an `on:` action's 5000, whatever the
+  total: the sort, the JSON and the state writes are native, and each row shown adds about 10.
+- **Its id.** A table's widths persist as a resizable grid's do (*Grid sizes* in §7.1), under
+  its id: its `id:`, else its label (`table: Results`), else one made from where it sits in the
+  document, which moves when the document above it changes. Give a table an `id:`.
+- **Inside a `repeat:`**, the outer index reaches the table's own keys (`id:`, `bind:`, `rows:`,
+  its headers), not its cells: their `{i}` is the row.
+- **Rows don't resize.** Only the columns have seams. ImGui's tables size a row to its tallest
+  cell and have no drag for a row's height, and a terminal's rows are lines of text, one cell
+  high, so a row's height is what its cells need on every backend. (A row split,
+  `layout: { row_heights, resizable }`, is a stack of panes, not a table's rows.)
+- **Backends.** The ImGui backend draws the header as ImGui's own header row (`TableHeader`:
+  lit under the pointer). The FTXUI and tvision backends draw a header in bold; a sortable one
+  is a stop in Tab order, and a click on it, or Enter or Space while it has focus, sorts by it.
+  Any other backend draws each header as a line of text (`Backend::table_header`'s default).
+  (`ariadne_runtime_test` `AriadneTable.*`, `ariadne_ftxui_test` `*Table*`.)
+
 ### 5.4 `scene:` sources and custom node types
 
 A `scene:` node's `type:` is a built-in (`geometry`, `volume`, `volren`, `volslice`,
@@ -1195,7 +1372,8 @@ types behind one call, `register_cvcgl_extensions`
 `AriRuntime` (so pycvc hosts) make: `forest_trees`, `wave_sea`, `cloud_sky`,
 `generated_world` (terrain_lab's world, [`world_nodes.h`](../inc/cvc/gl/ariadne/world_nodes.h)),
 `volume_slice` (one axis-aligned plane of a volume, below), `volume_grid` (VolumeGridRover: three
-such planes with point classes, below), `water` (its sea, lakes and ponds as the
+such planes with point classes, below), `contour_lab` (planar contours and the surfaces the contour
+tiler builds through them, below), `water` (its sea, lakes and ponds as the
 GPU FFT ocean, below), `weather` (the scene's storms, below), `ribbon` and `draped_link` (lines
 drawn from data, below), `nav_swarm` and `swarm_layer` (a swarm of navigating vehicles and
 what of it is drawn, below), and — on a libcvc built with `CVC_ENABLE_LIBIGL` — `mesh_lab` and
@@ -1275,7 +1453,7 @@ scene:
 - **Each copy** is the template with `{i}`, its 0-based index, filled in: in its id (`marker_0`,
   `marker_1`, ...), its `visible:` bind, its tags, its `source:` (a file, an asset, a dataset and
   its item), its `material: { texture }` (an image, or a live texture's `stream:`), its clips'
-  bound offsets, every string in its props (a custom type's keys), and its children's. An id without `{i}` gets `_{i}`. A copy keeps the
+  bound offsets, its `on_pick:`, every string in its props (a custom type's keys), and its children's. An id without `{i}` gets `_{i}`. A copy keeps the
   template's `transform:`, `tags:`, `visible:`, material, `shader:` and children.
 - **The count is live.** At each frame `tick_scene` counts every repeated node again and adds or
   removes copies to match, the last copies going first, without a reload. A copy that goes takes
@@ -1298,6 +1476,87 @@ and `TerminalScene`) counts an expression on the document's read lane
 (`SceneAdapter::set_count_fn`, `Runtime::eval_count`). A host calling `realize_scene` itself passes
 `RealizeOptions::count`. Without one a number or a key still counts, and an expression draws no
 copies and warns.
+
+**Animations.** `animations:` in a scene moves its nodes, or writes state keys, along keyframes over
+the scene clock:
+
+```yaml
+scene:
+  animations:
+    - animation: door_open        # its keys: animations.door_open.time / .playing / .speed
+      tracks:
+        - node: door
+          key: rotation
+          interpolation: smooth
+          keys: [[0, [0, 0, 0]], [1.5, [0, 0, 95]], [2, [0, 0, 90]]]
+    - animation: beacon
+      loop: true                  # false (the default) | true | pingpong
+      tracks:
+        - { node: beacon, key: color, keys: [[0, [1, 0.2, 0]], [0.5, [1, 0.8, 0]], [1, [1, 0.2, 0]]] }
+        - { state: beacon.level, keys: [[0, 0], [0.5, 1], [1, 0]] }
+    - animation: wave
+      loop: pingpong
+      autoplay: false             # waits for animations.wave.playing
+      speed: 0.5
+      tracks:
+        - { node: flag, key: position, keys: [[0, [0, 0, 0]], [1, [0, 0, 0.4]]] }
+        - { node: post_3/flag, key: scale, keys: [[0, [1, 1, 1]], [1, [1.5, 1.5, 1.5]]] }
+```
+
+- **A track** moves one thing along its `keys:`, a list of `[seconds, value]`:
+  - `node: <id>` with `key: position`, `rotation` (degrees about x, then y, then z), `scale` or
+    `color` (each three numbers), `opacity` (0..1) or `visible` (shown above 0.5). The id names
+    every node with it, so `flag` moves each `repeat:` copy's flag and each prototype instance's;
+    a path, `post_3/flag`, names the flag under `post_3` alone.
+  - `state: <path>`, resolved as a bind is: the value written there, a number or numbers joined by
+    commas, for a widget, a program or a node's `visible:` to read.
+  - `interpolation:` `linear` (the default), `step` (each key's value until the next) or `smooth`
+    (a curve through every key, easing in and out at the first and last). Rotation interpolates
+    each angle on its own, so `[0, 0, 0]` to `[0, 0, 360]` is a whole turn.
+  - Before its first key a track holds the first value, after its last the last.
+- **A model's own clip.** `{ node: robot, clip: walk }` plays a clip of the model the node
+  draws, the glTF, FBX or Collada file its `source:` names: at the animation's time `t` the node
+  draws the model posed `t` seconds into the clip. That is the file's own animation: its nodes'
+  translation, rotation and scale keys, its skins (each vertex following its bones) and its morph
+  targets' weights.
+  - `clip:` is the clip's name, or its number (`"0"` the first).
+  - An animation with no `duration:` lasts as long as its longest clip. `loop:`, `speed:`, the
+    keys and a script's seek and pause work as for any track.
+  - The model is posed on the CPU each frame and its points are written into the node's mesh in
+    place, the node's `fit:` kept. Normals follow, from the file's own.
+  - A clip the model does not have, or a node with no model file, warns at realize, naming the
+    clips the model has.
+  - The node's mesh must be its file's: a node drawn as an LOD ladder, or with a `model:` in place
+    of its own geometry, is left as it is, with a note in the log.
+- **An animation** runs as long as its latest key (`duration:` sets it longer), then stops
+  (`loop: false`), starts over (`true`) or turns back (`pingpong`). `speed:` is seconds of
+  animation a second of the clock; below 0 it plays backwards. `autoplay: false` waits.
+- **Its keys** under the scene's prefix: `animations.<id>.time` (seconds into it), `.playing`
+  (`1` or `0`) and `.speed`. The animation writes them as it plays and reads them every frame, so a
+  program seeks with `(state-set "animations.door_open.time" "0")`, plays and pauses with
+  `.playing`, and changes `.speed`. An animation that stopped at its end and is played again starts
+  over.
+- **The clock.** A scene with an animation runs on the scene clock, as `clock: {}` would make it,
+  so `sim_transport.ari`'s Paused and Speed pause and slow its animations with everything else. At
+  realize every animation sets what it moves to where it starts, playing or not.
+- **One writer a key.** Physics poses a body's node every step and a `visible:` bind writes its
+  node's visibility every frame, so an animation of either is overwritten: animate a node without
+  a body, and the visibility of one without a `visible:`.
+
+**Picking a node.** `on_pick:` on a node is an action, a program or a bare name for a host
+handler, that runs when a press in an `input: pick` viewport lands on the node, or on a
+descendant without an `on_pick:` of its own. It gets the pick's fields in `event`, as the
+viewport's `on_pick:` does, and runs in the document's scope. The press's drags and release run
+it too, wherever they land (§5.18, Picking):
+
+```yaml
+scene:
+  nodes:
+    - node: crate_{i}
+      repeat: 4
+      source: { box: 1 }
+      on_pick: (if (= (get-attr event "phase") "down") (state-set "selected" "crate_{i}"))
+```
 
 **Textures.** `material: { texture: <uri> }` drapes an image over a geometry node through its
 mesh's UVs. UV (0, 0) is the image's bottom-left corner. A `source: { data }` city's terrain wears
@@ -1419,6 +1678,56 @@ scene:
       source: { box: { size: [50, 30, 10] } }
       material: { color: [0.2, 0.8, 0.3], opacity: { bind: zone.alpha, default: 0.4 } }
 ```
+
+**Physically based materials.** `material: { pbr: ... }` shades a geometry node physically, with
+VTK's PBR, in place of the Phong keys. The scene's `environment:` is the light that reaches it
+from all round:
+
+```yaml
+scene:
+  environment:                    # optional: the light from all round
+    sky: [0.55, 0.62, 0.75]       # straight up
+    horizon: [0.45, 0.45, 0.45]
+    ground: [0.18, 0.16, 0.14]    # straight down
+  nodes:
+    - node: body
+      source: { file: car.glb }
+      material:
+        color: [0.75, 0.05, 0.05] # the base colour
+        pbr: { metallic: 0.6, roughness: 0.35, coat: { strength: 1, roughness: 0.05 } }
+    - node: lamp
+      source: { sphere: 0.2 }
+      material: { color: [0, 0, 0], pbr: { emissive: [1.0, 0.85, 0.5] } }
+    - node: rail
+      source: { box: 1 }
+      material: { pbr: { metallic: 1, roughness: 0.1 } }
+```
+
+- **The keys.** `pbr: true` takes the defaults. Each value is 0..1, clamped with a warning.
+  - `metallic`: 0 (the default) a dielectric, such as paint, plastic or stone; 1 a metal.
+  - `roughness`: 0 a mirror, 1 matte; 0.5 by default.
+  - `emissive: [r, g, b]`: the colour the node glows with, lit or not. None by default.
+  - `coat`: a clear coat over the surface, such as car paint's or varnish. Either its strength,
+    or `{ strength, roughness }` (strength 1 and roughness 0 when left out).
+- **The base colour** is what the node shows when Phong-shaded: its `color`, its `texture` or its
+  mesh's own colours, read as sRGB.
+- **The lights** light it face on as brightly as a Phong surface with `diffuse: 1`. VTK's BRDF
+  divides a light by π; libcvc multiplies it back, as three.js's legacy light units did.
+- **The Phong keys** (`ambient`, `diffuse`, `specular`, `specular_power`) do not apply, and warn
+  beside `pbr:`.
+- **The environment** is image-based lighting from a gradient: `sky` straight up, through
+  `horizon`, to `ground` straight down, about +z. It lights every side of a `pbr:` node and is
+  what a metal reflects. Phong nodes ignore it.
+  - A scene with a `pbr:` node and no `environment:` gets the default: sky
+    `[0.50, 0.53, 0.60]`, horizon `[0.42, 0.42, 0.42]`, ground `[0.20, 0.19, 0.18]`, about as
+    bright as Phong's `ambient: 0.2`.
+  - `environment: false` (or `none`) leaves the lights alone, and a side they miss is black.
+  - The first frame after it is set filters it on the GPU, once per view.
+- **Where it applies.** The main view and every `viewport` widget are lit by the environment.
+  The material reaches whatever the node draws: its mesh, its `model:`, every rung of an LOD
+  ladder, and a dataset's meshes.
+- **Not yet:** metallic, roughness, normal and emissive textures; an image as the environment;
+  the materials a glTF model carries.
 
 **Volumes and shadows.** A volume node (`volume`, `volren`, `volslice`) casts nothing into the
 scene's shadow maps (`shadows:`): its picture is no surface the maps can hold. A `volren` node's
@@ -1710,10 +2019,13 @@ is pushed by the others' waves (their height under its cells and hull, their orb
 their acceleration), never its own, so the launches rock in each other's wakes and a crate's
 splash rocks the boat beside it while a body alone floats exactly as it did. It is physics: the
 same on every host and at every frame rate, saved and restored with the world and in its state
-hash; with it off the world is bit for bit as before. It has no shores (a wake runs on over land,
-where nothing floats, and does not reflect), and a boat's propeller and rudder read the water
-without it. Bodies outside its window (a group farther away than the window is wide) make and
-feel none. With a
+hash; with it off the world is bit for bit as before. It is masked from the node's coast as the
+drawn window is (C6; `cvc::physics::shore_grid_mask`): its waves reflect off steep shores, soak
+into beaches and never run over land, and a lake or pond reflects them off all its banks. Their
+motion decays with depth, so a body deep down feels less of them than one afloat, and a boat's
+propeller and rudder read the others' waves in the water they turn in, never the boat's own.
+Bodies outside its window (a group farther away than the window is wide) make and feel none.
+With a
 swell, the swash runs up the beach on the ground itself. The node adds it to the fragment shader
 of every mesh under its ground node (the `world:` / `ground:` node, found by id at the top of the
 scene, its LOD rungs and regenerated chunks included), as the cloud deck adds its shade to its
@@ -1832,15 +2144,16 @@ overrides): tier 1 draws the full shading and the persistent foam to half their 
 wake's window at half its reach (64 m), and half the spray to half its reach; 2 also the shading to
 a quarter, the short cascade and the far grid's waves to half, and no persistent foam (the
 whitecaps alone take Monahan's share) and no spray; 3 the
-plain Fresnel sea, no wake, and two cascades; 4 the far grid's waves to a quarter.
+plain Fresnel sea and two cascades; 4 the far grid's waves to a quarter. The wake is drawn at every
+tier, on the 64 m window below tier 0, in 1/30 s substeps at 3 and 4 (half the passes).
 
 **Swarms.** A `nav_swarm` node is a swarm of navigating vehicles: libcvc's navigator
 (`cvc::nav::sim_world`) driving hundreds of them across a city toward colour-coded rally points with no
 global plan, the published trained CoefMLP steering each one. Each part of it that is drawn is a
 `swarm_layer` node under it, a node like any other, with its own `visible:`, `tags:` and
 `material: { opacity }`. `examples/ariadne/documents/nav_city_swarm.ari` (800 vehicles, 16 targets) and
-`nav_city_drive.ari` (60 Humvees on Jolt, 6 convoys) are the nav demos `nav_city_swarm` and
-`nav_city_drive` as documents. The simulation is core libcvc
+`nav_city_drive.ari` (60 Humvees on Jolt, 6 convoys) are the retired C++ nav demos `nav_city_swarm`
+and `nav_city_drive` as documents. The simulation is core libcvc
 ([`scene_swarm.h`](../inc/cvc/ariadne/scene_swarm.h)), the drawing cvcGL's
 ([`swarm_nodes.h`](../inc/cvc/gl/ariadne/swarm_nodes.h)).
 
@@ -1870,34 +2183,66 @@ scene:
 - **The city.** `city:` names a `data:` entry; once its dataset is ready its world is rasterized onto
   `grid` x `grid` cells (96) over the terrain's extent, at the trained metric (0.05 navigator units a
   metre), and walled at its edge. With no `city:`, or a dataset that fails to load (no network),
-  the swarm crosses the synthetic city the trainer learns on, which the `city` layer draws.
+  the swarm crosses the synthetic city the trainer learns on, which the `city` layer draws, or the
+  node's `arena:`: an open field in metres that the document draws up (`size: 200`, or
+  `size: [w, h]` about the origin, or `bounds: [x0, y0, x1, y1]`), on square cells (`grid` along its
+  longer side), with `walls:` and `phantoms:` as lists of `[x0, y0, x1, y1]` boxes and a
+  `wall_height` (6). A phantom is a wall of a stale map: it is in the map the vehicles set out with
+  and not in the field, so it stands in their belief until their sensors' rays clear it. The
+  `city` layer draws an arena's walls, and its vehicles are a Humvee long.
 - **The swarm.** Its props: `agents`, `belief` (planes: shared one, grouped one a group of 64 and at
   least 2, private one each), `fog` (sensing; off, every plane is the known map), `seed`, `spawn`
   (`opposed`: one edge to the other; `scattered`), `targets` (1 to 64), `reach`, `separate`,
   `sep_radius` and `sep_gain` (in vehicle radii), `plant`, `policy` (a `.cvcnav`; empty: the published
   trained weights, else the built-in net; `default`: the built-in net), `grid`, `sense_every`, and
   `noun` / `groups` for its status line. Each agent is sent to the target of its goal's latitude
-  band and wears its colour. It steps on the app's world clock, one navigator step every 0.06 s of
+  band and wears its colour. Or `vehicles:` lists them, each `{start: [x, y], goal: [x, y], color,
+  name}` in world units, in place of the scatter and the targets: each is its own target, in its
+  own colour (unset: the targets' hsv colours), and `agents` is how many of the list (all of it
+  by default). `route: belief` drives each on an 8-connected A* route over its own belief plane,
+  its walls grown by the vehicle's radius: its waypoints are its goals in turn, and it is planned
+  again from where the vehicle is whenever a belief flip changes some plane's map, so a believed
+  wall bends it until sensing clears the wall (GRL-SNAM's belief route). `range` is the sensor's,
+  in world units (60), and `sense_ticks` the navigator steps between senses (4). It steps on the app's world clock, one navigator step every 0.06 s of
   world time, on a worker thread (a browser without threads steps it on the frame's thread).
-- **Its keys,** under `keys:` (`swarm`), seeded from the props: `agents`, `belief`, `fog`, `plant`
-  and `seed` are what the next build makes (`request: restart`, or `reseed` for one more seed; and
-  every `sim.restart`); `separate`, `sep_gain` and `follow` (the agent the `path` and `follow` layers
+- **Its keys,** under `keys:` (`swarm`), seeded from the props: `agents`, `belief`, `fog`, `plant`,
+  `seed`, `range` and `phantoms` (1: the vehicles set out with the arena's stale map, 0: with the
+  field as it is) are what the next build makes (`request: restart`, or `reseed` for one more seed;
+  and every `sim.restart`); `separate`, `sep_gain` and `follow` (the agent the `path` and `follow` layers
   follow, -1 none) are live; `follow_at: "x,y"` follows the agent nearest a point;
   `targets.<t>.x`/`.y` move a rally point, and its agents drive to it; `lockstep` 1 makes each frame
   wait for the steps due (a capture). It publishes `stats.*` (`agents`, `planes`, `arrived`, `tick`,
   `fps`, `driving`, `policy`, `city`, `ready`, `status` (a line saying all of it), `vehicle_length`,
-  `span`, `wall_height`, `bounds` as a camera `frame` request, `center.*`), `targets.count` and each
-  target's `color`, and `follow_pose.*`. `bench` 1 prints the frame rate on stderr every 120 frames.
-- **The layers** (`layer:`): `agents` (a vehicle model, `look: humvee` or a mesh file, else arrows;
-  with `lod:` on, four quadric-decimated rungs of it picked per vehicle by its size on screen: a rung
+  `span`, `wall_height`, `bounds` as a camera `frame` request, `center.*`, `time` (world seconds
+  since the build), `range`, `ghosts` (the cells some plane's map blocks that the field does not)
+  and `ghosts0` (as built), `replans`), `targets.count` and each target's `color`, and
+  `follow_pose.*`. `bench` 1 prints the frame rate on stderr every 120 frames.
+- **The layers** (`layer:`): `agents` (a vehicle model, `look: humvee`, a model's name or a mesh
+  file, else arrows: the look a world vehicle would have, `vehicle_look_named` and
+  `vehicle_look_mesh_of`, so `humvee` is the Humvee in parts, its wheels at rest in a tyre's dark,
+  where vehicle-humvee has them, else `Humvee.glb`; with `lod:` on, four quadric-decimated rungs of
+  it, each colour role decimated on its own, picked per vehicle by its size on screen: a rung
   takes vehicles at least `lod_px: [24, 8, 3]` pixels in radius, the finest at most `near_cap` (10),
   and off-screen vehicles are culled), `flags`, `goals` (a beacon over each goal, sunk once it is
-  reached), `trails` (`segments`, `every` frames, `width`), `path` (the followed vehicle's trail),
-  `belief` (the walls the fleet has sensed, in the colours of the belief planes that saw them),
-  `dots` and `targets` (markers over everything, for a map view), `city` (the synthetic city), and
-  `follow` (an empty node at the followed vehicle, heading its way, which a track camera names).
+  reached), `trails` (`segments`, `every` navigator frames, `width`), `path` (the followed
+  vehicle's trail; `segments` up to 1024, its whole track; `every` too), `belief` (the walls the fleet has sensed, in the colours
+  of the belief planes that saw them), `dots` and `targets` (markers over everything, for a map
+  view), `city` (the synthetic city or the arena; with `belief: true` its ground also shows the
+  fleet's map, a light per cell it blocks, red where the field has a wall and amber where it has
+  none), `ghosts` (those amber cells standing as a see-through wall, worn away as they are sensed
+  clear), `plan` (each vehicle to its carrot, what the drive steers at, and on to its route's
+  waypoint or its goal), `route` (each route ahead), `sensor` (a ring of the sensor's range round
+  each vehicle; `plan`, `route` and `sensor` take `width`, `color` and `tubes`), and `follow` (an
+  empty node at the followed vehicle, heading its way, which a track camera names).
 - **The panels.** `swarm_controls.ari` and `swarm_minimap.ari` (§6.5) drive the keys; a document's
   `on_tick` points the main camera at the followed vehicle (`viewers.main.camera.track.*`).
+- **The ghost story.** `examples/ariadne/documents/nav_fog_ghost.ari` is the fog-of-war ghost
+  (libcvc's C++ `nav_fog_ghost`) as a document, on a 2-D map: a 200 m `arena:` whose stale map
+  has a phantom wall across the middle, one listed vehicle on `route: belief` with a 35 m sensor,
+  and the `city` (`belief: true`), `ghosts`, `plan`, `route`, `path` and `sensor` layers. Its
+  route bends round the wall's end until the sensor clears it, then goes straight through; the
+  four-beat caption is its `on_tick` reading `stats.time` and `stats.ghosts`. Its other scenario,
+  `dynamic`, turns `phantoms` off and lists a second vehicle crossing the first one's path.
 
 **Generated terrain.** `source: { terrain: { generator, size, resolution, seed, amp, file,
 preset } }` draws a `cvc::world` terrain generator's ground as such a heightfield: `fbm` (the
@@ -1910,7 +2255,33 @@ higher relief never floods or drains the world. The size defaults to 1200 and th
 vertex per 5 m (at most 2049). A `heightfield:` source takes the same `generator:` keys, its
 layers adding on top. The `generated_world` node type uses the same generators (its `terrain:`,
 `city:` and `terrain_file:` props; `world_controls.ari` switches them live). Its first world is
-made while the document loads. An edit to a `world.*` key then waits (`world.pending` is 1) until
+made while the document loads.
+
+**Themes and model assets.** The node's `theme:` (`world.theme` live; `generated_world_params::theme`)
+names a world theme ([`world_theme.h`](../inc/cvc/world/world_theme.h)): data that says which
+textured model assets the city builds and which trees it plants where. A theme lists building
+archetypes (an asset, a weight, the urbanity band it suits, a scale range, and how many street lots
+it may span) and tree archetypes (an asset, a weight, a scale range and a biome rule: the ground's
+height over the water, its slope, the distance to the nearest water). The city tries a building
+archetype on a share of its lots, the one that fits the lot (or the lot and its neighbour) at its
+real size, its front on the setback line, and builds the procedural massing elsewhere; the scatter's
+trees become tree archetypes where their biome holds, and stay L-system trees elsewhere. The
+built-ins are `temperate_town` (brick shops, brownstones and offices; oaks inland), `coastal_town`
+(the same streets; palms along the coast, oaks inland) and `tropical` (palms everywhere but steep
+ground); a host adds its own with `register_world_theme`, or reads one from JSON
+(`world_theme_from_json`). Every draw is keyed on its spot, so the same params, theme and installed
+assets make the same world.
+
+An asset is a glb and its coarser LODs beside it, described by `<name>.asset.json` (schema
+`cvc-model-asset/1`, [`model_assets.h`](../inc/cvc/world/model_assets.h)), as the cy-pca
+`building-*`, `tree-*` and `prop-*` cvcpkg packages install them to `share/cvc-scenes/shared/`. The
+app's catalog (`model_catalog_of`) finds them there under the cvcpkg prefix (`CVCPKG_PREFIX`,
+`CVC_PREFIX`), the nav bundle's `shared/`, and `CVC_MODEL_PATH`; a theme whose assets are not
+installed builds as if it named none of them. The renderer draws each placed copy as a LOD ladder
+of the asset's rungs (their switch distances from each rung's `world_error_m`), all copies sharing
+one set of buffers and textures, so only the copies near the camera draw at full resolution. The
+model buildings collide as boxes; the trees are drawn only. A world's bundle carries its models in
+`models.json`. An edit to a `world.*` key then waits (`world.pending` is 1) until
 Regenerate (`world.request: regenerate`) or Randomize, so several settings change in one rebuild;
 `world.auto` (the node's `auto_regenerate`) rebuilds after every edit instead. Every rebuild and
 every repaint (`world.color`, at once) is a sliced task on the app's scheduler
@@ -1918,7 +2289,19 @@ every repaint (`world.color`, at once) is a sliced task on the app's scheduler
 and `surface_painter` step it a few rows at a time, on the background pool natively and a few
 milliseconds a frame on single-threaded wasm, so the old world stays on screen until the new one is
 swapped in. `world.busy`, `world.progress` (0–100) and `world.phase` (the stage and its percent)
-follow it, and `world.request: stop` ends it, keeping the world shown. Its trees and rocks draw
+follow it, and `world.request: stop` ends it, keeping the world shown. `world.request: save` (the
+panel's Save) writes the world shown as a bundle to `world.save.file` (the node's `save_as`, else
+its dataset's name): a directory beside the document, or a zip when it ends in `.zip`, in a browser
+a zip download; `world.save.exports` adds `export/` for other software (the terrain as
+`terrain.glb`, a 16-bit `heightmap.png` and `heightmap.json`), and `world.save.status` says where it
+went or why not. The saved world loads again as a `data:` entry (`uri:` it, `as: city_bundle`), the
+same world: the same hash. Joined to a relay whose document runs the same node (its
+`conf.rooms.<room>.world_on` lists it; `GeneratedWorldRelay`), the node makes the world the relay
+has, and its Regenerate, Randomize and `world.auto` edits go to the relay as
+`(room-call "server.regenerate" NODE PARAMS)` instead of being made here: the relay makes them for
+a connection `server.rcon` made an admin and refuses anyone else, and the world it makes comes back
+to every client through `world_on`. `world.request: rcon` sends `world.server.password` as
+`server.rcon` (and clears it), and `world.server.status` says what the relay did. Its trees and rocks draw
 with level of detail: a `LodGraphicsNode` ladder per 128 m ground cell (under `<id>_props`,
 `<id>_foliage` and `<id>_needles`), chosen each frame by screen error. Every rung is the same
 full-maturity tree, coarser further off: rung 1 from 260 m (three-sided tubes, none under 5 cm, the
@@ -2035,6 +2418,10 @@ scene:
 - **Stepping.** The world runs on `app.world_clock()`, driven as `clock: {}` would drive it, and
   steps by the quanta due. With a renderer, `tick_scene` does that and draws each moving body's
   node at the body's pose, between the last two steps, wherever the node sits in the hierarchy.
+  Each step runs on Jolt's own workers beside the stepping thread wherever there are threads: up
+  to three natively, two in a browser built with threads, none without. Its vehicles' wheels,
+  its collisions and its islands are shared among them, and a run is the same on any number. 40
+  Jolt vehicles step in about 1.8 ms on three workers against 3 ms on none, 120 in 5 against 12.
 - **Headless.** The world is core libcvc's (`cvc::ariadne::SceneWorld`,
   [`scene_world.h`](../inc/cvc/ariadne/scene_world.h)), so it runs with no renderer too. An
   `AppRuntime` with no `SceneAdapter` (`ari`, `ari test`, pycvc's headless `AriApp`, `arix`)
@@ -2137,7 +2524,8 @@ scene:
     (`scene.world.grid.{rows, cols, cell, occupied, summary}`, `SceneWorld::grid`):
     - a generated or data world's grid comes from its world;
     - a terrain's from its height field;
-    - a flat ground's is an open walled grid over its footprint.
+    - a flat ground's is an open walled grid over its footprint, with the world's other static
+      nodes that stand 0.5 m or more over it blocked under their footprints (a city of boxes).
   - **The panel.** `world_source.ari` picks the world, and shows its settings and readiness:
     - for a generated world, `world_controls`' widgets;
     - for a data world, its loading progress, plus loading another bundle into the same dataset.
@@ -2176,7 +2564,7 @@ scene:
 
     | `plant:` | The vehicle | Its body in the world |
     |---|---|---|
-    | `jolt` (the default) | a Jolt vehicle: wheels, suspension, engine and gearbox | the vehicle's chassis |
+    | `jolt` (the default) | a Jolt vehicle: wheels, suspension, engine and gearbox | the vehicle's chassis: its body box, and a Humvee's cabin up to its roof (1.88 m), so it rests on its roof or side at its outline |
     | `dynamic` (`dynamic:<preset>`) | the dynamic single-track model: tires, load transfer, actuator lag, with its energy books | its chassis box, which the world's contacts push back into the model |
     | `dynamic4w` (`dynamic4w:<preset>`) | the four-wheel model with suspension: each wheel on the ground under it | as `dynamic`'s |
     | `kinematic` | nav's bicycle | a kinematic box: it pushes what it meets, and nothing stops it (the navigator keeps it off the buildings) |
@@ -2191,24 +2579,33 @@ scene:
     `entity_spec::plant`), as a gym's agents do. A kinematic box meets no building in the
     physics world, so its obstacle contacts are its footprint on the grid's blocked cells, and
     two kinematic boxes touch when they overlap.
-  - **Looks.** With no `look:`, a humvee is the real Humvee, the vehicle-humvee package's
-    `Humvee.glb`, when it is installed (`find_vehicle_model`: beside `$CVC_NAV_BUNDLE`, else in
+  - **Looks.** With no `look:`, a humvee is the real Humvee from the vehicle-humvee package, with
+    its texture, when it is installed (`find_vehicle_model`: beside `$CVC_NAV_BUNDLE`, else in
     `share/cvc-scenes/shared` or `share/cvc-scenes/*/` under `$CVC_PREFIX`, `$CVCPKG_PREFIX`,
-    `$CONDA_PREFIX` or the program's prefix), with its texture. It is oriented and scaled to the
-    chassis as the nav demos do it, and stands on the ground under it. Anything else, or a humvee
-    without the package, is its chassis box in the entity's two colours, with a cabin and wheels.
-    `look: { model: humvee }` names a model, `file:` a mesh beside the document and `asset:` a
-    document asset; `fit: true` orients and scales a file as a model is; `scale:`, `yaw:` and
-    `z:` place it. `look: { data: NAME, file: FILE }` takes FILE out of the package of the
+    `$CONDA_PREFIX` or the program's prefix). It is the Humvee in parts, its wheels rolling and
+    its front pair steering (a parted look, below: the package's `humvee/chassis.glb`,
+    `humvee/wheel.glb` and `humvee/rig.json`, from 1.0.0+cvc.5), when the three are installed
+    together; else the one-piece `Humvee.glb`, oriented and scaled to the chassis as the nav demos
+    do it, its wheels still. Either stands on the ground under the chassis. Anything else, or a
+    humvee without the package, is its chassis box in the entity's two colours, with a cabin and
+    wheels. `look: { model: humvee }` names a model, `file:` a mesh beside the document and
+    `asset:` a document asset; `fit: true` orients and scales a file as a model is; `scale:`,
+    `yaw:` and `z:` place it. `model: humvee` is the Humvee in parts too, unless it has `scale:`,
+    `yaw:` or `z:`, which only the one-piece model takes; `file: Humvee.glb` is the
+    one piece always. `look: { data: NAME, file: FILE }` takes FILE out of the package of the
     document's `data:` entry NAME (§5.17), so a model comes from cvcpkg rather than with the
     document, e.g. `data: { humvee: { uri: cvcpkg://cy-pca/vehicle-humvee, path:
-    share/cvc-scenes/shared, load: lazy } }` with `look: { data: humvee, file: Humvee.glb }`. It is
-    fitted unless `fit: false`. The resolved look carries the entry's source and path (`uri`,
+    share/cvc-scenes/shared, load: lazy } }` with `look: { data: humvee, file: Humvee.glb }` (the
+    one piece) or `look: { data: humvee, chassis: humvee/chassis.glb, wheel: humvee/wheel.glb,
+    rig: humvee/rig.json }` (in parts, as `world_lab.ari` draws it). It is fitted unless
+    `fit: false`. The resolved look carries the entry's source and path (`uri`,
     `subpath`), so it is whole without the document: a client fetches the same package. The view
     asks the app's data store for the package (`vehicle_model_state`, `vehicle_view.h`) and draws
     the box while it loads, then the model. When the package cannot load (the host's network is
     off: `--net-allow https://cvcpkg.org`; no such package), a local install of the file by its
-    name is used (`find_vehicle_model`), else the box.
+    name is used (`find_vehicle_model`), else the box. `texture: false` draws a model (one-piece or
+    parted) in the entity's colours instead of its texture, so a fleet's teams read at any
+    distance (an entity layer's coarse rungs are in them already).
   - **A model in parts.** A one-piece model is one mesh: its wheels are in it and cannot turn. A
     parted look is the chassis without its wheels, one wheel, and a rig that says where the
     wheels go, so each wheel is drawn on its own and rolls and steers as the vehicle drives:
@@ -2238,9 +2635,18 @@ scene:
       for glTF's own: +y up, +z forward, +x left). The wheel mesh is the left wheel, its axle along
       y and its outside toward +y; it is taken about its middle (its bounds' centre), wherever its
       file has it. Files sit beside the document, else where the vehicle models are installed
-      (`find_vehicle_model`: `rover/chassis.glb` under `share/cvc-scenes/*/`), so a package such as
-      vehicle-humvee can ship them; with `data:`, they are files in that entry's package, loaded as
-      a one-piece data look is (the box until it loads).
+      (`find_vehicle_model`: `rover/chassis.glb` under `share/cvc-scenes/*/`), so a package can
+      ship them; with `data:`, they are files in that entry's package, loaded as a one-piece data
+      look is (the box until it loads).
+    - **The Humvee in parts.** vehicle-humvee (1.0.0+cvc.5 on) ships its Humvee so beside
+      `Humvee.glb`: `share/cvc-scenes/shared/humvee/chassis.glb` (the chassis without its wheels),
+      `humvee/wheel.glb` (the front left wheel about its hub) and `humvee/rig.json` (its four hubs
+      and radius; it steers the front pair, `mirror: turn`), all in the rig's frame, z up, made by
+      graphics-assets' `tools/split_wheels.py`. A humvee with no `look:`, or `look: { model:
+      humvee }`, is drawn so when the three are installed in one directory (`resolve_vehicle_looks`;
+      an older package has no `humvee/`, so it is the one piece). Its resolved look keeps the
+      one-piece model's file as well (`vehicle_look::path`): a relay passes an entity's look on as
+      its kind and file alone (`room_entities.h`), so a room's clients draw the one piece.
     - **The rig** (`cvc::ariadne::vehicle_rig`), inline or a file of a map, YAML or JSON:
       `radius:` (or `wheel: { radius: }`), `hubs:` (a list of `[x, y, z]`, or a map whose `xyz:`
       lists them and whose `order:` names them, so `steer:` may name them), `steer:` (by index or
@@ -2267,7 +2673,9 @@ scene:
       passes both with each pose (`entity_pose`, the pose keys or the packed poses).
     - **Nodes.** The entity's group `vehicle_<id>` holds `vehicle_<id>_chassis` and
       `vehicle_<id>_wheel<k>` (a group posed each frame, its mesh `vehicle_<id>_wheel<k>_mesh`
-      under it), the wheels in the rig's order. The catalog publishes the parts too:
+      under it), the wheels in the rig's order. The wheels cast no shadow: the chassis's is the
+      vehicle's, and each turning wheel would be a moving caster the shadow cache redraws on its
+      own. The catalog publishes the parts too:
       `<vehicles>.archetypes.<id>.look.chassis`, `.look.wheel` and `.look.rig` (the rig's file, or
       an inline rig's text, `vehicle_rig_text`), so a `vehicle_preview` draws them, at rest.
     - **Later.** Each wheel's own suspension travel for a `pose` entity: today its wheels stand on
@@ -2406,7 +2814,10 @@ scene:
     document included, populates its world. A gym's reset clears them and spawns its own agents.
   - **Fleets.** A `start:` entry with `fleet:` (a state name) is a fleet: up to 4096 vehicles,
     named `<fleet> 1`, `<fleet> 2`, ... (or after `name:`), laid out together once the world's
-    grid exists, the way libcvc's nav swarms are:
+    grid exists, the way libcvc's nav swarms are
+    ([`nav_fleet_swarm.ari`](../examples/ariadne/documents/nav_fleet_swarm.ari): 240 Humvees in six
+    teams over a small terrain lab world or a city of blocks, their rally points moved by the
+    document):
 
     ```yaml
     start:
@@ -2427,12 +2838,23 @@ scene:
       `status`, and `rally.count` with `rally.<t>.x`, `.y` and `.color`. Writing a rally point's
       `x` and `y` moves its team (held to the grid). A change of `restart.request` lays the fleet
       out again from its seed, every vehicle back at its start; `reseed.request` from the next
-      seed. `vehicles.fleets.names` lists the fleets.
+      seed. `size` (the entry's `count:` to start) is how many it has: writing it adds vehicles
+      or takes its last ones off (1 to 256), and the fleet is laid out again from its seed.
+      `vehicles.fleets.names` lists the fleets.
     - `keys: summary` (a fleet's default) writes no per-entity keys for its vehicles but for those
       `vehicles.watch` names (entity ids joined by `,`: the one a camera follows, the one a panel
       shows) and those with an intent; `entities.ids` lists the entities with keys, and
       `entities.count` counts them all. The others share a line in `entities.summary` and in
       `physics.stats.vehicles`. `keys: all` writes every vehicle's.
+    - `collide: true` keeps its vehicles from passing through each other on nav's own plant
+      (kinematic): after each navigator step, any two closer than nine tenths of the vehicle's
+      length are pushed apart (never into what blocks the grid). A Jolt plant's vehicles collide as
+      bodies anyway. `vehicles.fleets.<fleet>.collide` (`1` or `0`) switches it live. Collide or
+      not, a vehicle on a plant brakes for another of its navigator's in its lane ahead, as for a
+      wall, and backing up for one behind it; one held at rest by another at rest for a second
+      backs off with its wheels the other way and passes it (two meeting head on both on their
+      right). One that meets another at rest on its goal waits: a crowd at a rally point does not
+      circle it.
     - Its navigator is its own (one per plant, `<plant>/<fleet>` to `WorldVehicles::belief`).
       `sense:` `known` or `fog` is what it knows (the world's `vehicles.sense` by default).
       `belief:` is how its vehicles share what they sense: `shared` (the default, one map),
@@ -2453,8 +2875,10 @@ scene:
       the weights are on their way, or `builtin: no trained weights (<why>)`. Without the
       weights it drives on the built-in net, and the host's log says why once.
     - `metric:` is what it plans with. `trained` is the trainer's vehicle (a 3 m disc and 18 m/s,
-      the bicycle the weights learned on; its plants plan with it too). `vehicle` is each plant's
-      own size and limits. `policy` (the default) follows the policy: `trained` while weights
+      the bicycle the weights learned on; its kinematic and dynamic plants plan with it too, but a
+      Jolt vehicle plans with its own size and limits on either metric: the trainer's accelerates
+      at 30 m/s^2, corners at 2 g and misses a Humvee's nose). `vehicle` is each plant's own size
+      and limits. `policy` (the default) follows the policy: `trained` while weights
       drive it or are on their way, `vehicle` on the built-in net, its own or a fallback's.
       `vehicles.fleets.<fleet>.metric` switches it, and `.plans` says which it plans with now.
       A change makes its navigators again, its vehicles at rest where they are.
@@ -2465,6 +2889,14 @@ scene:
       `0: jolt, 2: jolt` or `kinematic, 0: jolt` (team 0 on Jolt, the rest kinematic): the
       vehicles start at rest where they are on the new plants. A plant or team that is not one is
       said in `vehicles.status` and changes nothing.
+    - `righting:` sets one of its Jolt vehicles that has lain on its side or roof, slow, back on
+      its wheels where it lies: its heading kept, upright on the ground and at rest
+      (`nav_plant_options::right_after`). It is off by default: a vehicle that rolls stays down
+      until the fleet is laid out again (its `.restart.request`, `.reseed.request` or another
+      world), which puts every vehicle back on its wheels at its start. `righting: true` rights it
+      after 2 s there, `righting: <seconds>` after that long (`0` is off).
+      `vehicles.fleets.<fleet>.righting` (`1` or `0`, as a checkbox writes it) switches it live,
+      and `.righting_after` (seconds) sets how long. A Jolt vehicle in no fleet is never righted.
     - A view draws a fleet from `WorldVehicles::poses(fleet)`, not from state: a snapshot of its
       placed vehicles as the last step left them (ids, chassis centres, headings, speeds, teams,
       the box they lie in and the tick), made each step and read from any thread without a lock.
@@ -2490,6 +2922,48 @@ scene:
     rotation). A parted look's wheels move the same way (above); a one-piece model's wheels are
     the mesh's and do not move. A `type: vehicle_preview` node (props `vehicles:`, the catalog's root, and
     `spin:` in degrees a second) draws the selected archetype in the spawn's colours.
+  - **At scale: entity layers.** Past 32 entities the world's vehicles are drawn as one mesh per
+    archetype and level of detail, and only the nearest 8 to the camera (and the one it follows)
+    as their own nodes, with their wheels and labels as above (the others' wheels stand still: a
+    parted look's in a tyre's dark)
+    ([`entity_view.h`](../inc/cvc/gl/ariadne/entity_view.h); the fleets roadmap's FL2). A
+    `type: entity_layer` node says how:
+
+    ```yaml
+    - node: city_bodies
+      type: entity_layer
+      of: { fleet: city }                     # or { archetype: humvee } | { team: 3 } | all
+      layer: bodies                           # the bodies (flags, goals, trails, ... are to come)
+      lod: { near_cap: 10, px: [24, 8, 3] }   # or lod: false
+      promote: 8                              # their own nodes: the followed, then the nearest
+      threshold: 32                           # a layer of at most this many: each its own node
+    ```
+
+    - A fitted model look (a file with `fit`, a data look) has four rungs: the model, textured,
+      and three quadric-decimated copies in each entity's colour. An entity on screen takes the
+      finest rung its size there allows (a radius of at least `px` pixels; at most `near_cap` on
+      the finest, 28 and 72 on the next two), and one off screen is drawn by none. A box look is
+      one mesh.
+    - The promoted are the vehicles a camera follows (`viewers.main.camera.track.target` naming
+      `vehicle_<id>`), those `vehicles.watch` names, then the nearest. One keeps its node until
+      another is a fifth nearer, so a moving camera does not swap them frame by frame.
+    - An entity goes to the first layer whose `of:` takes it, a boat as a car does. One no layer
+      takes, or a mesh file look without `fit`, has its own node. With no `entity_layer` the scene
+      has one over all of them (node `entities`, the defaults above), so a world of up to 32 is
+      drawn as before.
+    - A boat (a `dynamicboat` vehicle) is drawn as the `boat` node draws one, about its hull
+      body: its model fitted to its length overall with its keel on its hull's bottom, and a box
+      look's mesh its hull, flat-shaded, topsides and stripe in its colours and the wet bottom dark
+      red (a box hull open, with its teak sole), on a model's four rungs. The water keeps out of
+      the nearest boats' hulls however they are drawn. A relay's client has no hull to draw, so a
+      box-look boat is its box there.
+    - The meshes are posed from the physics binding's poses, between steps, whether the frame
+      steps the world or `--world-thread`'s local holon does. A rung whose entities have not moved
+      (a parked fleet, a paused world) is not sent again. A client of a relay draws the room's
+      entities the same way (`room_view`, from its entity playout, under node `room_entities`),
+      the vehicle it drives among the promoted.
+    - On arigl, 200 kinematic vehicles at 3.6x take 8 ms a frame against 61 with each its own
+      node, and 800 take 8 ms of drawing, where they took seconds.
   - **The panel.** `vehicle_selector.ari`: the vehicle, its stats, a preview viewport onto a
     `scenes:` entry holding a `vehicle_preview` node (its header shows one), the settings, the
     controller and policy, the identity, Spawn, and the spawned vehicles with Remove and Clear.
@@ -2547,6 +3021,19 @@ scene:
     `nearest_free` the first no vehicle is near. A point a vehicle sits on moves the new vehicle
     aside along the point's normal. With no point to take, a vehicle starts at a free point of
     the grid, on its medium.
+  - **Avatars** (ARISRV_SCENES SC1). `archetype: avatar`, or an avatar archetype's id, makes a
+    point an avatar's only, and an untagged point serves avatars too; a point tagged with a
+    vehicle is never an avatar's. The relay's holon (`holon::set_avatar_spawns`, which arisrv
+    calls with the document's spawns: the room itself carries none) starts each joiner at one by
+    the same policies (`nearest_free`: no other avatar within 1.5 m), facing its heading; with
+    none, on the 4 m ring round the origin. Either way its feet go on the first static surface
+    straight down (`holon::ground_at`: a terrain, a building, a floor, never something that
+    moves), so a joiner on a generated world or a city stands on it. One with no ground beneath
+    it comes back once `respawn_depth` (10 m) below where it last stood, or below
+    `respawn_below_z` (-10 m): at a spawn point, or where it joined when the world has none. One
+    over ground never respawns, however low the ground. When the ground of the world on changes
+    (a switch, a Regenerate, a dataset loaded: `SceneWorld::ground_rev`), everyone respawns at the
+    next step: drives end, and each avatar goes to a spawn point by the policy, on the new ground.
   - **Suggestions.** `spawns.suggest.request` samples points along the world's roads (a generated
     world's road mesh; a terrain or a flat ground has none): one per `suggest.spacing` metres
     square, at most `suggest.count`, free in the grid and out of water deeper than a ford, each
@@ -2712,9 +3199,9 @@ down), centres it in x and y, sits it on z = 0 and scales its largest extent to 
 | `geodesic.source` | source vertex for `geodesic` (clamped to #V-1; -1 is the highest vertex) | `geodesic_source` |
 | `modes.index` | the Laplace–Beltrami eigenfunction `modes` shows (`fem::laplacian_eigenmodes` on the surface; 1 is the first non-constant, up to 50) | `mode` |
 | `color.min`, `color.max` | the colour range used: the field colours' explicit domain, else the values' (2-98% percentiles for curvature) | — |
-| `skeleton.<field>` | `cvc::skeleton_params`' table ([`skeleton_params.h`](../inc/cvc/geometry/skeleton_params.h)): `robust`, `big_ball_ratio`, `theta_if`, `theta_ff`, `cocone_phi`, `sharp_phi`, `flat_phi`, `flatness_ratio`, `medial_theta`, `medial_ratio`, `discard_small`, `threshold`, `sheet_count`, `helix_window`; each key carries its `doc`, `unit`, `min`, `max` and `default` properties. Read when a `skeleton` run starts | `skeleton: { <field>: <value>, ... }` (else the defaults) |
+| `skeleton.<field>` | `cvc::skeleton_params`' table ([`skeleton_params.h`](../inc/cvc/geometry/skeleton_params.h)): `robust`, `big_ball_ratio`, `theta_if`, `theta_ff`, `cocone_phi`, `sharp_phi`, `flat_phi`, `flatness_ratio`, `medial_theta`, `medial_ratio`, `discard_small`, `threshold`, `sheet_count`, `helix_window` ([PORT_PARAMETERS.md](PORT_PARAMETERS.md)); each key carries its `doc`, `unit`, `min`, `max` and `default` properties. Read when a `skeleton` run starts | `skeleton: { <field>: <value>, ... }` (else the defaults) |
 | `skeleton.busy`, `.stoppable`, `.status`, `.progress`, `.phase`, `.stats.work_ms`, `.pid` | published by the run, as fe_lab's job keys | — |
-| `skeleton.info.points`, `.info.strands`, `.info.sheets`, `.info.clusters`, `.info.lines`, `.info.triangles`, `skeleton.warnings` | published: the input's vertices; the strands (polylines), the sheets, the planar clusters found, the strands' segments and the sheets' triangles; the warnings, one per line. `-` before a skeleton | — |
+| `skeleton.info.points`, `.info.strands`, `.info.sheets`, `.info.clusters`, `.info.lines`, `.info.triangles`, `skeleton.warnings` | published: the input's vertices; the strands (polylines), the sheets, the planar clusters found, the strands' segments and the sheets' triangles; the warnings, one per line. The `info.*` keys are `-` before a skeleton, and `warnings` is empty | — |
 | `skeleton.view.strands`, `skeleton.view.sheets` | 1 shows that part of the skeleton — followed live | — |
 
 **Field colours (both node types).** The values a node shows are coloured through a transfer
@@ -2878,9 +3365,10 @@ running tet-mesh or Poisson solve to finish.
 textured quad coloured through the node's transfer function, as VolumeGridRover's slice views and
 the classic three-plane orthoslicer show a volume. It cuts the volume the app holds
 (`source: { data: NAME }`, `{ state: KEY }` or `{ node: ID }`), its voxels shared, and follows it,
-as a `volren` does (§5.17, Scene nodes); it publishes it as `<node>.volume`. It still reads
-`source: { file }` or `{ sdf }` (with `fit:`) itself, until those become `data:` entries
-(docs/roadmap/DATA_FROM_STATE_TREE.md, D6).
+as a `volren` does (§5.17, Scene nodes); it publishes that volume as `<node>.volume` (empty while
+the volume is read plane by plane). It still reads `source: { file }` or `{ sdf }` (with `fit:`)
+itself, until those become `data:` entries (docs/roadmap/DATA_FROM_STATE_TREE.md, D6); a node that
+reads its own volume, and a `volume_of:` plane (below), publish no `<node>.volume`.
 
 ```yaml
 - node: ct_z
@@ -2906,19 +3394,22 @@ colour. Its keys live under the node's own state:
 | `slice.opaque` | `1` (the default): every voxel in its colour at full opacity; `0`: the transfer function's opacity, so the plane blends | `opaque` |
 | `slice.overlay_offset` | how far back in depth the plane draws (polygon-offset units, 2 by default), so the overlays in its plane stay on top | `overlay_offset` |
 | `slice.count`, `slice.position` | published: how many planes the axis has, and where this one lies along it | — |
-| `slice.status` | published: `""`, or what is wrong (a key that does not parse, a failed read) | — |
+| `slice.status` | published: `""`, or what is wrong (a key that does not parse, a transfer function that does not parse, a failed read) | — |
+| `source.volume`, `source.status` | with a `data:`, `state:` or `node:` source: the key the node follows (editing it follows the new key) and what it waits for (§5.17) | `source:` |
 | `info.dims`, `info.min`, `info.max`, `info.span`, `info.box`, `info.file` | published: the volume's dimensions, data range, voxel spacing, bounding box and file | — |
 | `transfer_function` | the `cvc::tf::model` the voxels are coloured through, over the volume's data range unless its domain is explicit; a `tf_editor` edits it and shows the volume's histogram | `transfer_function:` — `preset:` (grayscale by default) and the model's own keys (`color`, `alpha`, `isocontours`, `domain`, `opacity_cubed`, `resolution`), each replacing the preset's |
 
 The keys carry `cvc::volume_slice_params`' parameter table
-([`volume_slice.h`](../inc/cvc/volume/volume_slice.h)): `doc`, `unit`, `min`, `max` and `choices`
+([`volume_slice.h`](../inc/cvc/volume/volume_slice.h), [PORT_PARAMETERS.md](PORT_PARAMETERS.md)): `doc`, `unit`, `min`, `max` and `choices`
 as properties. Each change of plane, axis or transfer function colours the plane on the CPU and
 uploads one 2D texture; a new plane the same size as the last is written into the same texture.
-So stepping through a large volume never puts the volume on the GPU. `region_reads: auto` (the
-default) reads a file of more than 64 Mi voxels one plane at a time (`cvc::slice_source`, the
-last eight planes kept), so a volume larger than memory can be scrubbed; `true` always reads that
-way, `false` never. Read plane by plane, the editor's histogram is the first plane's, over the
-file's range. **Overlays** are the node's children: point glyphs, polylines, crosshairs. The plane
+So stepping through a large volume never puts the volume on the GPU. With `source: { file }`,
+`region_reads: auto` (the default) reads a file of more than 64 Mi voxels one plane at a time
+(`cvc::slice_source`, the last eight planes kept), so a volume larger than memory can be scrubbed;
+`true` always reads that way, `false` never. Other sources ignore `region_reads:` (a `data:`,
+`state:` or `node:` source warns): a host gives a large volume read plane by plane as a
+`slice_source` on the volume's key instead. Read plane by plane, the editor's histogram is one
+plane's (the starting index's, or the middle one), over the file's range. **Overlays** are the node's children: point glyphs, polylines, crosshairs. The plane
 is pushed back by `slice.overlay_offset`, so anything drawn in its plane shows on top of it in
 every view. `VolumeSliceNode::pickRay` meets a world ray with the plane exactly and names the
 voxel and its value (`cvcgl_volume_slice`, and `volume_slice_test` for the slicing itself).
@@ -2964,6 +3455,12 @@ data:                                    # the app loads the data
     - { name: membrane, color: [1, 0.2, 0.2], radius: 2 }
   points: { data: seeds }                # point classes (item: classes), or { state: <key> }
   session: { data: last }                # a session to apply (item: session), or { state: <key> }
+  segment:                               # the Segmentation tab's keys (grid.segment.*)
+    t_low: 72                            # cvc::seeded_segmentation_params' fields
+    automatic: none
+    opacity: 0.6                         # cvc::volume_grid_segment_view_params' fields
+    mesh: { smoothing: 8 }               # cvc::class_surface_params' fields
+  request: segment                       # one request, run once the volume is there
   objects:                               # the contour objects it starts with
     - { name: axon, color: [0.2, 0.8, 0.3], interpolation: spline, samples: 5 }
   contours: { data: traced }             # contours the app holds (item: contours), or { state }
@@ -2980,17 +3477,20 @@ seeds its key only while the key is empty:
 
 | key | meaning |
 |---|---|
-| `view`, `tool`, `slice.{x,y,z}` | `cvc::volume_grid_params`: the switch's view, what a click in a slice view does, the planes. A slice key's `min` and `max` properties are 0 and its last plane, so a slider with `range: key` (§5.3) spans the volume |
+| `view`, `tool`, `slice.{x,y,z}` | `cvc::volume_grid_params`: the switch's view, what a click in a slice view does, the planes. A slice key's `min` and `max` properties are 0 and its last plane, so a slider with `range: key` (§4) spans the volume |
 | `display.*`, `source.*` | `cvc::volume_grid_display_params` (`point_scale`, `show_points`, `crosshairs`, `grey`, and `render`: what draws the volume in the 3D view) and `cvc::volume_grid_source_params`: `volume`, `points` and `session`, the state keys the node follows (relative to the document; seeded from `source:`, `points:` and `session:`, and editing one follows the new key), and `var` and `time` |
 | `volumes` | published: the volumes `source.volume` may name, one per line, as it names them: each output of the document's `data:` entries that holds a volume (`data.<name>.<output>`), then the key `source.volume` names when it is not one of them; empty while it names none (a host that calls `setSource`). The component's Source combo picks from it, writing `source.volume` |
 | `classes`, `classes.<i>.{name,color,radius,variable,timestep,points}`, `classes.current` | the point classes as rows a `list:` binds (`color` is `r,g,b`; `points` is written). Editing, adding or removing a row edits the classes; `current` is the class a click marks |
 | `pick.*`, `pointer.*` | written by slice views (a viewport's `pick:` and `pointer:`, §5.18): each new pick is a step of a gesture under `tool`, the pointer fills the probe |
 | `cursor.{i,j,k,x,y,z,value,inside}`, `selection.count`, `status`, `info.*` | published: the probe, the selection's size, what the last request or gesture did (or that it waits for a volume), the volume's dims, range, spacing and `source` (the key it is at) |
-| `request` | one command, consumed: `delete_selected`, `select_all`, `select_none`, `undo`, `step <n>` (the shown view's plane); the contours': `tile`, `stop_tile` (and `stop` while a tile runs), `close_curve`, `new_curve`, `delete_curve`, `clear_object`, `trace <iso> [first last [step]]`. With the `contours` tool the first four act on the contours |
+| `request` | one command, consumed: `delete_selected`, `select_all`, `select_none`, `undo`, `step <n>` (the shown view's plane), `segment` (the Segmentation tab's run, below), `stop` (ends what runs: a segmentation, keeping the last result, and a tile); the contours': `tile`, `stop_tile`, `close_curve`, `new_curve`, `delete_curve`, `clear_object`, `trace <iso> [first last [step]]`. With the `contours` tool the first four act on the contours |
+| `busy`, `stoppable`, `progress`, `phase`, `status`, `stats.work_ms`, `pid` | the job keys ([`job_keys.h`](../inc/cvc/core/job_keys.h); [VOLROVER-LIBRARY-PORTS-ROADMAP.md](roadmap/VOLROVER-LIBRARY-PORTS-ROADMAP.md) §1.9), while a `segment` runs (a tile's are under `tile.*`) |
+| `segment.*`, `segment.mesh.*` | the Segmentation tab's parameters: `cvc::seeded_segmentation_params` (`t_low`, `t_high`, `gamma`, `automatic`, ...; `variable` and `timestep` written as `source.var` and `time` when a run starts), `cvc::volume_grid_segment_view_params` (`show`, `opacity`, `show_surfaces`, `surface_opacity`, `make_surfaces`, `live`) and `cvc::class_surface_params` under `mesh` (`smoothing`, `close`, ...); every field in [PORT_PARAMETERS.md](PORT_PARAMETERS.md). `t_low`'s and `t_high`'s `min` and `max` properties are the volume's range, or 0 and 255 with `normalized_thresholds` |
+| `segment.rows`, `segment.rows.<i>.{name,color,visible,voxels,triangles}`, `segment.info.*`, `segment.warnings` | the last result's classes as rows (editing `color` or `visible` recolours or hides that class's labels and surface), and what it labelled |
+| `files.segments` | seeded `segments.rawv`: the file the Segmentation tab's Save classes writes (the component keeps its other file names, `files.classes`, `files.session` and `files.contours`, beside it) |
 | `objects`, `objects.<i>.{name,color,interpolation,samples,visible,curves,points,triangles}`, `objects.current` | the contour objects as rows a `list:` binds (`interpolation` is `linear` or `spline`, `samples` a spline's points per span; `curves`, `points` and `triangles` are written); `current` is the object a click draws |
 | `contour.*`, `contour.{selected,info,active}` | `cvc::volume_grid_contour_params`: `show`, `control_points`, `point_size` (voxels), `line_width`, `snap`, `show_3d`, `show_surfaces`, `surface_opacity`, `auto_tile` and `source` (a key whose data channel holds a `contour_stack` or a `grid_contours`, followed); published: how many control points are selected, a summary, the curve being drawn |
 | `tile.*` | `cvc::tile_params` (lengths in object units) and the tile job's keys (`busy`, `stoppable`, `status`, `progress`, `phase`, `stats.work_ms`, `pid`, `label`, `warnings`): under `tile`, so a tile runs beside the segmentation's job |
-| `busy`, `stoppable`, `progress`, `phase`, `stats.work_ms` | §1.9's job keys ([`job_keys.h`](../inc/cvc/core/job_keys.h)), for the jobs later phases add |
 
 The point classes, the selection, the session and the volume are on the data channel at
 `grid.points`, `grid.selection` (`std::shared_ptr<const cvc::point_classes>`), `grid.session`
@@ -3001,11 +3501,13 @@ replaces the classes. The app saves them: `(data-save "graphics.root.children.gr
 "seeds.vgr")`, and `grid.session` the same way. The component's Save and Load buttons do this, and
 load with `(data-load ...)`, pointing `source.points` or `source.session` at what they loaded.
 `<node>.transfer_function` colours all three planes, with the volume's histogram; `display.grey`
-draws them in grey instead.
+draws them through `<node>.grey_transfer_function` (a grayscale model the node seeds) instead. A
+`region_reads:` prop is ignored with a warning: the node reads no file.
 
 In a slice view with the `points` tool, a click marks a point of the current class (or unmarks the
-one under the pointer), a drag selects with a rubber band (Shift adds, Ctrl or Alt takes away),
-and Shift+Ctrl drags the selection; with `navigate`, a click moves the other two planes to the
+one under the pointer), a click with Shift, Ctrl or Alt selects or deselects the point under the
+pointer, a drag selects with a rubber band (Shift adds, Ctrl or Alt takes away), and Shift+Ctrl or
+Shift+Alt drags the selection; with `navigate`, a click or a drag moves the other two planes to the
 voxel. Every edit is one undo step. The planes are the node's children `slice_xy`, `slice_xz` and
 `slice_zy`, realized as `<id>_slice_xy` ... and tagged with the node's id and their names, so a
 view with `show: [<id>]` shows this grid alone and a slice view its own plane; each plane's
@@ -3016,8 +3518,8 @@ beyond the planes, which the slice views hide: the volume itself, drawn by the r
 `display.render` picks (`none` by default; `vtk`, `volren` or `volslice`, a
 [`VolumeRenderNode`](../inc/cvc/gl/VolumeRenderNode.h) as `volume_render` below has, through the
 grid's transfer function, so one `tf_editor` colours the planes and the volume; the component's
-Transfer function tab picks it), the contours' curves and tiled surfaces, and later phases'.
-Until the first volume arrives the planes and that group are hidden,
+Transfer function tab picks it), the contours' curves and tiled surfaces, and the segmented
+classes. Until the first volume arrives the planes and that group are hidden,
 so a view frames once there is something to show, and the scene has work pending while a dataset
 the node follows is loading. The editing itself is core libcvc
 ([`volume_grid.h`](../inc/cvc/volume/volume_grid.h): `cvc::point_class_editor`,
@@ -3025,12 +3527,37 @@ the node follows is loading. The editing itself is core libcvc
 pycvc (`volume_grid_test`, `cvcgl_volume_grid`, `cvcgl_ariadne_volume_grid`,
 `test_pycvc_volume_grid.py`). `examples/ariadne/documents/volume_grid.ari` is the demo.
 
+**Segmentation** ([`VolumeGridSegmentation.h`](../inc/cvc/gl/VolumeGridSegmentation.h), the
+component's Segmentation tab, roadmap §5). `request: segment` segments the grid's volume, seeded by
+its point classes of the shown variable and timestep (`cvc::segment_seeded`, GenSeg's fast
+marching), then (with `segment.make_surfaces`) makes each class's surface (`cvc::class_surfaces`), as one sliced task on the app's
+scheduler: the views stay live, the job keys show its progress, and `stop` ends it keeping the last
+result. The labels draw on each plane as a see-through `labels` layer in the classes' colours (the
+point classes' at the run), while the fronts advance (`segment.live`) and then for good; each
+class's surface draws in a `segments` group under `<id>_surfaces`, so a view with
+`show: [surfaces]` shows the classes, beside whatever else that group holds (the volume's renderer,
+the contours' curves and surfaces); `segments` has no tag of its own. The result is on the data
+channel: `grid.segment.labels` (a `std::shared_ptr<const cvc::volume>`, UChar, 255 none),
+`grid.segment.classes` (a `std::shared_ptr<const std::vector<cvc::volume>>`, each class's voxels
+named after it), `grid.segment.border` (a `std::shared_ptr<const cvc::point_classes>` with one
+class, `border`) and `grid.segment.surfaces.<n>` (class n's `cvc::geometry`). The app saves them: `(data-save "graphics.root.children.grid.grid.segment.classes"
+"segments.rawv" "volume")` writes the classes as one file's variables (VolumeGridRover's
+`SegTmp.rawv`), as the tab's Save classes does. A new volume clears the result. The data side is
+core libcvc ([`volume_grid_segment.h`](../inc/cvc/volume/volume_grid_segment.h),
+[`class_surfaces.h`](../inc/cvc/volume/class_surfaces.h)) with pycvc and `segment.surfaces` in the
+DSL (`volume_grid_segment_test`, `class_surfaces_test`, `cvcgl_volume_grid_segment`,
+`test_pycvc_volume_grid_segment.py`). `examples/ariadne/documents/volume_grid_segment.ari` segments
+the bones of VolRover's Visible Human CT.
+
 **Contours** ([`VolumeGridContours.h`](../inc/cvc/gl/VolumeGridContours.h), P10). With the
 `contours` tool a click adds a point to the current object's curve on that plane: at the end being
-drawn, else at the nearer end of its open curve there, else as a new curve (Shift+click always
-starts one). A click on the first point of the curve being drawn closes it; a drag from a control
+drawn, else at the nearer end of its open curve there, else as a new curve (Shift+click away from a
+control point always starts one); a click past the volume's edge adds nothing. A click on the other
+end of the curve being drawn closes it (at three points or more). A click on any other control
+point selects it and makes its object current, and at an open curve's end makes that the end being
+drawn; with Shift, Ctrl or Alt it selects or deselects the point instead. A drag from a control
 point moves it (the selection, when the point is in it); a drag elsewhere selects control points
-with a rubber band. Every edit is one undo step. Each object draws its curves straight or as a
+with a rubber band (Shift adds, Ctrl or Alt takes away). Every edit is one undo step. Each object draws its curves straight or as a
 spline through the points (a centripetal Catmull-Rom, `samples` points per span). The curves are
 on the data channel at `grid.curves` (`std::shared_ptr<const cvc::grid_contours>`, every curve as
 drawn; a write from outside replaces them), and the closed ones as contour stacks at
@@ -3038,11 +3565,13 @@ drawn; a write from outside replaces them), and the closed ones as contour stack
 `tiler.tile` and the contour formats take), `grid.contours.xz` and `grid.contours.zy`. `trace`
 adds the curves where the shown view's planes cross an isovalue (VolumeGridRover's isocontouring:
 marching squares, simplified to half a voxel). `tile` runs the contour tiler on every object's
-closed curves as a sliced task (each plane orientation a stack, in voxel units so its tolerances
-hold for any volume) and puts a surface per object in the 3D view in the object's colour, at
-`grid.surfaces.<object>` on the data channel; `contour.auto_tile` tiles whenever the contours are
-replaced or traced. Each plane's overlays draw its curves (`contours`) and their control points
-(`contour_points`, the selection's rings, the drawn end's amber ring); the `surfaces` group holds
+closed curves as a sliced task (each plane orientation a stack, in units of the volume's smallest
+voxel spacing so its tolerances hold for any volume) and puts a surface per object in the 3D view
+in the object's colour (or `tile.color`, one colour for all), at `grid.surfaces.<object>` on the
+data channel (a `.` or white space in the name is `_` in the key); `contour.auto_tile` tiles
+whenever the contours are replaced or traced. Each plane's overlays draw its curves, the
+selection's rings, the drawn end's amber ring and a rubber band being dragged (`contours`), and the
+control points as disks (`contour_points`); the `surfaces` group holds
 every plane's curves (`contours`) and the surfaces (`tiles`). The session keeps the contours. The
 editing is core libcvc ([`volume_grid_contours.h`](../inc/cvc/volume/volume_grid_contours.h):
 `cvc::grid_contour_editor`, `cvc::grid_contour_gestures`, `cvc::trace_slice`,
@@ -3051,6 +3580,63 @@ editing is core libcvc ([`volume_grid_contours.h`](../inc/cvc/volume/volume_grid
 pycvc (`volume_grid_contours_test`, `volume_grid_contour_intrinsics_test`,
 `cvcgl_volume_grid_contours`, `test_pycvc_volume_grid_contours.py`).
 `examples/ariadne/documents/volume_grid_contours.ari` is the demo.
+
+**`type: contour_lab`** ([`contour_lab_nodes.h`](../inc/cvc/gl/ariadne/contour_lab_nodes.h),
+roadmap P4) is a stack of planar contours on parallel slices, drawn as polylines, and the surfaces
+the contour tiler (`cvc::tile_contours`, [`tiler.h`](../inc/cvc/geometry/tiler.h), VolumeRover's
+ContourTiler) builds through them, one per component:
+
+```yaml
+- node: axons
+  type: contour_lab
+  source: { file: series.ser }       # any contour format the app reads (.ser, .config, .contour, .cvcc)
+  # source: { node: grid }           # or another node's contour_stack: a volume_grid's grid.contours,
+  #                                  #   another contour_lab's tiler.contours (key: names another)
+  # source: { state: demo.stack }    # or the contour_stack on a state key's data channel
+  read: { first: 1, last: 40 }       # how a file is read (cvc::contour_read_params' fields)
+  tiler: { curation_delta: 0.005 }   # the tiler's parameters (cvc::tile_params' fields)
+  auto_tile: true                    # tile once the contours load, and after every load
+  components:                        # per component: its colour, shown, tiled
+    ax010: { color: [0.4, 0.6, 1.0], visible: true, tile: true }
+  line_width: 1                      # the contours' polylines (show_contours: false hides them)
+  opacity: 0.55                      # the surfaces' (show_tiles: false hides them)
+```
+
+The node reads a file itself, whole, when the scene is realized and at each `load`; a relative path
+resolves against the document's directory, else the working directory. A node source names a
+top-level scene node realized before this one (or a state path, with a `.`) and takes its
+`grid.contours` or else its `tiler.contours`, unless `key:` names another; node and state sources
+are followed, so new contours there load again (and tile, with `auto_tile`). Its keys live under
+`<node>.tiler`:
+
+| key | meaning | seeded from prop |
+|---|---|---|
+| `request` | `load`, `tile` or `stop` (§5.5); several separated by spaces run in turn. `load` reads the `source.*` keys again; `tile` starts the tiler as a sliced task on the app's scheduler; `stop` ends it at its next step and keeps the surfaces the node had | — |
+| `auto` | 1: tile after every load | `auto_tile` |
+| `source.file`, `source.node`, `source.key`, `source.state` | the source; a change applies at the next `load` | `source:` |
+| `read.*` | `cvc::contour_read_params` (`first`, `last`, `include`, `exclude`, `min_points`, `z_spacing`, `apply_transforms`, `keep_open`; [PORT_SHARED_TYPES.md](PORT_SHARED_TYPES.md)), for a file | `read:` |
+| `<field>` of `cvc::tile_params` | `collinear_epsilon`, `curation_delta`, `remove_intersections`, `correspondence_overlap`, `include`, `exclude`, `z_first`, `z_last`, `cap_ends`, `color` ([PORT_PARAMETERS.md](PORT_PARAMETERS.md)); read when a tile starts. A `color` of three values draws every surface in it | `tiler:` |
+| `components`, `components.<i>.{name,color,visible,tile,triangles}` | the stack's components as rows a `list:` binds (`color` is `r,g,b` in [0, 1]; `triangles` is written, `-` before a tile). Unticking `tile` leaves the component out of the next tile. A name already listed keeps its row across a load; a new one takes its `components:` entry, else the stack's colour | `components:` |
+| `view.contours`, `view.tiles`, `view.opacity`, `view.line_width` | the polylines and the surfaces shown, the surfaces' opacity, the polylines' width (0.5 to 20) — followed live | `show_contours`, `show_tiles`, `opacity`, `line_width` |
+| `info.slices`, `.first`, `.last`, `.contours`, `.vertices`, `.components`, `.z_spacing`, `.surfaces`, `.triangles` | published: the stack's slices, its first and last slice index, its polygons, vertices and components, the slice spacing; the last tile's surfaces and triangles | — |
+| `warnings`, `warnings.<i>` | published: how many warnings the last tile gave, and each one | — |
+| `label` | published: the slice pair being tiled (`slices 3 - 4`), `""` otherwise | — |
+| `busy`, `stoppable`, `status`, `progress`, `phase`, `stats.work_ms`, `pid` | the job keys ([`job_keys.h`](../inc/cvc/core/job_keys.h)); `phase` names the slice pair while it tiles (`tiling slices 3 - 4 42%`), and `status` says what a load read or why it failed | — |
+
+Every parameter key carries its table's `doc`, `unit`, `min`, `max` and `default` properties. A
+parameter that does not parse is reported in `status` and the tile does not start; a failed load
+says why and keeps what the node had, and so does a failed or stopped tile. The stack is on the
+data channel at `<node>.tiler.contours` (a `std::shared_ptr<const cvc::contour_stack>`, which
+another `contour_lab`, `tiler.tile` or a program reads) and each surface at
+`<node>.tiler.surfaces.<component>` (a `cvc::geometry`; a `.` or white space in the name is `_` in
+the key). The node's children are `<id>_contours` (tag `contours`, a polyline node per component)
+and `<id>_tiles` (tag `tiles`, a surface per component tiled), so a viewport's `show:` or `hide:`
+picks either. Without `cvc::planar` (`CVC_WITH_PLANAR`) the tiler throws and `status` reports it.
+The `contour_tiler` component (§6.5) is its panel; the scene has work pending while a tile runs or
+a request waits. `examples/ariadne/documents/contour_tiler.ari` is the demo: two axons, a branching
+third and two mitochondria traced through 72 sections of a Reconstruct series of mouse hippocampus
+(`examples/data/contours/kuwajima2019`, CC0), tiled into see-through surfaces (`cvcgl_contour_lab`,
+and the `contour_tiler` golden).
 
 **`type: volume_render`** ([`volume_render_nodes.h`](../inc/cvc/gl/ariadne/volume_render_nodes.h),
 [`VolumeRenderNode.h`](../inc/cvc/gl/VolumeRenderNode.h)) is one volume the app holds, drawn by the
@@ -3269,13 +3855,23 @@ too, since nobody could pass arguments to it. Without an `args:` block nothing i
 `--help` included: the document gets `argv` and makes of it what it wants. `ari check`
 validates the block but not the arguments, and declared arguments take their defaults.
 
-**Who can see them.** Only the outermost document takes arguments. A `load:`-mounted
-module's own `args:` is ignored with a warning. Programs are chrooted to their own
-subtree (§7), so a module sees neither `argv` nor `args` unless its parent grants a
-read-only hole (§7.4). A hole grants a node and everything under it:
+**Who can see them.** The command line is the outermost document's. Programs are chrooted to
+their own subtree (§7), so a mounted module sees neither the document's `argv` nor its `args`
+unless its parent grants a read-only hole (§7.4). A hole grants a node and everything under it:
 - `link: {args: {to: args, mode: ro}}` hands the module the dict,
   `(get-attr (state-data-get "args") "room")`;
 - `link: {room: {to: args.room, mode: ro}}` hands it one argument, `(state-get "room")`.
+
+**A mounted document's own command line.** A module that declares an `args:` block of its own
+gets a command line of its own, which the document that loads it passes: a `load:`'s
+`argv: [...]` (§6.3), a `mounts:` entry's `argv` (§6.8). Its `args:` is parsed against it as a
+top-level document's is, and `argv`, `args.<name>` and `args` are published under the mount's
+sub-prefix before its `init:` runs. With no `argv` passed, its arguments take their defaults. A
+parse error, a missing `required:` argument or `--help` refuses the mount, with its usage: a
+`mounts:` entry's refusal and usage go to the feed, a `load:`'s to the load's warnings (it is left
+out of the document). A module with a command line of its own gets no `link:` hole named `args`
+or `argv`, where its own are published. The design is ARIADNE_SHELL.md 4.6. The command line needs
+no grant: the parent chooses what to pass.
 
 ---
 
@@ -3312,9 +3908,11 @@ entry warns. An entry is one of:
   | `ui.fullscreen` | `(fullscreen ON)` makes the window cover the screen: a GL window, or the canvas in a browser; never a terminal (§10.7) |
   | `ui.maximize` | a window's title bar has a maximize button that fills it to the screen under the menu bar, and back (`tree.<id>.maximized`, §5.9); ImGui and FTXUI |
   | `button.icon` | `button:` takes `icon:`, a picture drawn in place of its label (§5.27); ImGui |
+  | `menu.icon` | a `menu_item:` takes `icon:`, a picture or an application's icon at several sizes, drawn before its label at the size that fits the line (§6.8, *Icons*); ImGui. Elsewhere the label alone |
   | `button.selected` | `button:` takes `selected:`, the chosen button of a row drawn pressed in (§5.27); ImGui, FTXUI and tvision |
   | `input.mouse`, `input.keyboard` | pointer input; key and text input |
   | `ui.group_click` | a group with `on_click:` is one item over its whole area, and `hover: highlight` lights it (§5.19); ImGui, FTXUI and tvision |
+  | `ui.context_menu` | `context_menu:` on a window, a group, a viewport or the document opens a menu: a right-click or a long press in a window, the Menu key or Shift+F10 in a terminal (§5.30); ImGui, FTXUI and tvision |
   | `raster.bitmap` | images show in real pixels (a GL window, or a kitty or Sixel terminal) |
   | `input.on_change` | `message_input:` takes `live: true` and `on_change:` (the draft as it is typed), and a draft the document writes while it is edited (§5.15) |
   | `term`, `term.kitty`, `term.sixel` | a text terminal; one that speaks kitty graphics; one that draws Sixel |
@@ -3333,7 +3931,32 @@ entry warns. An entry is one of:
 - a **function** a program can call: a builtin, a stdlib function, a state intrinsic or a
   host verb (`Runtime::has_function`);
 - a **widget type**, built in (`slider_int`, `button`, …) or registered
-  (`register_widget_type`, a backend-native widget such as `stream_view`).
+  (`register_widget_type`, a backend-native widget such as `stream_view`);
+- a **grant token**, what a mounted document asks of the document that loads it rather than of
+  the host ([`grants.h`](../inc/cvc/ariadne/grants.h); the design is ARIADNE_SHELL.md 4.5):
+
+  | token | granted, the mounted document |
+  |---|---|
+  | `delegate.keys` | has its `on_key:` and `keys:` run for the keys it has the focus for (§6.8) |
+  | `delegate.pointer` | has its `on_pointer:` run for the pointer over its own windows |
+  | `delegate.signals` | has its `on_signal:` run for the signals passed on to it: an interrupt while it has the focus, a request to end always; `{delegate.signals: [SIGTERM]}` in `grants:` limits which |
+  | `extend.menubar`, `extend.context_menu` | adds its `contributes:` items to the parent's menus and right-click menus (§6.3) |
+  | `extend.settings` | adds its Settings page to the parent's Settings window (ARIADNE_SHELL.md SH18) |
+  | `extend.tray` | has its tray icons join the parent's tray |
+  | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent's `shares:` names, at `host.settings.<name>` (§6.3); `{access.settings: [theme]}` in `grants:` limits which |
+  | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
+  | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
+
+  A token holds when the document asked for it and the loading document granted it (`grants:`
+  on its `load:` or `mounts:` slot, §6.3, §6.8); `(has? NAME)` answers per mount, in programs, in
+  `init:` and in reactive expressions. A required token not granted fails the load, or refuses a
+  `mounts:` entry, naming it ("it requires what it is not granted: delegate.keys"); an optional
+  one leaves `(has? ...)` false, without a warning. A token the document did not ask for is not
+  given, except the two every mount has had, `extend.tray` and `extend.settings`, granted by
+  default. Alone, the outermost document holds every `delegate.*` and `extend.*` token and
+  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token. It
+  still grants those to its own mounts: it is the document that answers them (its main view, what
+  it opens, the settings it shares). Below it, a mount grants only what it holds.
 
 Whether or not `requires:` is there, the load also reads every program (`init:`, the
 `on_*:` handlers and each widget's `on:` / `on_click:` / … programs). Any function a
@@ -3448,10 +4071,15 @@ How each backend does it:
   wherever it opened (one opened near the right edge is moved in, not wrapped there). A plain
   `text:` of several words wider than it wraps at a word there; one that fits, or a single word,
   draws as always. A picture with a fixed `size:` (an `image:`, a video's box) wider than it is drawn
-  smaller, its shape kept. So a phone's window, a little over 400 px wide, has no horizontal scroll
-  bar for a document laid out for 600.
+  smaller, its shape kept. A `tabs` bar fits the line's room, left of a vertical scroll bar: tabs
+  that cannot shrink into it scroll there behind arrows, and the ones scrolled out are not the
+  line's width, so a side panel with many tabs stays beside its views. So a phone's window, a
+  little over 400 px wide, has no horizontal scroll bar for a document laid out for 600.
 - **The terminal backends** lay a window with no size out at its content's size every frame,
-  and cascade new windows instead of flowing them. A window that would run off the screen stops at
+  and cascade new windows instead of flowing them. That size is the content's natural one: content
+  that stretches to the line's end (a clickable group's card, a message field) takes the window's
+  width but doesn't widen it to the screen's edge, as under ImGui (FTXUI: libcvc 4.0.10; before
+  it, such content widened the window to the edge). A window that would run off the screen stops at
   the screen's edge, and a window whose content is larger than it is (or than its `size:`) gets a
   scroll bar. Its body scrolls to keep the focused widget in view. The mouse wheel over it scrolls
   it too, 3 rows a notch, from where it shows, and stops with its last row at the bottom (a feed in
@@ -3459,8 +4087,16 @@ How each backend does it:
   window stays where the wheel left it: a click there focuses a widget without jumping to it.
   Tab and the arrows move the focus and the window follows it again. The wheel over a window
   that fits, or over the background, is left to the host and the document (`on_pointer:`), as
-  before. On the tvision desktop the wheel over a window's body scrolls it the same way.
-  `ariadne_ftxui_test`'s `TheWheelScrolls*` tests turn it.
+  before. On the tvision desktop the wheel over a window scrolls it the same way, whether or
+  not it is the window in front (libcvc 4.0.11; before it, the window in front took the wheel
+  wherever the pointer was). There the scroll bars are tvision's own, on the window's frame: a
+  vertical one in its right edge when the body is taller than the window, a horizontal one in
+  its bottom edge when it is wider, each with its arrows, its track and a thumb to drag. A
+  window narrower than its body scrolls sideways under that bar instead of cutting the body off,
+  and a sideways turn of the wheel moves it. After a bar or the wheel moves the body it stays
+  there until Tab or an arrow key moves the focus.
+  `ariadne_ftxui_test`'s `TheWheelScrolls*` and `AHostScrollBar*` tests turn it, and
+  `ari_run_wheel_scroll_*` on a real terminal.
   On the tvision desktop, tvision's frame holds the window, and the host sizes that frame on every
   walk, in each axis: the document's size where it gave one, else the content's. That stops when
   the user resizes the window (the frame's corner, Ctrl-F5 then Shift and the arrows, or the zoom
@@ -3503,10 +4139,14 @@ that use of the unit.
   the one persisted (§11.4). `resizable: false` keeps it at its `size:` (or a persisted size):
   - ImGui: no edge or corner drags it; a drag there moves the window, as a drag in its body does.
   - tvision: its frame has no resize corner, and Ctrl-F5 only moves it.
-  - FTXUI draws no resize handle on any window, so the key changes nothing there.
+  - FTXUI (libcvc 4.0.10): a press on a window's left, right or bottom edge, or a bottom corner,
+    and a drag resize it; the title bar moves it. The other edges stay put, and the window keeps
+    to its `min:` and `max:` and to the screen. A press there without a drag changes nothing.
+    `resizable: false`: a drag on its edge does nothing. FTXUI draws no handle: the frame is it.
+    `ariadne_ftxui_test`'s `AWindowResizesByAnEdgeOrACorner` drags each.
 - A window with no `size:` fits its content (§5.8). Under ImGui that is every frame, so the user
-  can't resize it either way. On the tvision desktop the user may resize one, and from then on it
-  keeps that size; `resizable: false` stops that as well.
+  can't resize it either way. On the tvision desktop and under FTXUI the user may resize one, and
+  from then on it keeps that size; `resizable: false` stops that as well.
 - A maximize still fills a window that isn't resizable, and a restore puts it back at its size.
 
 **Maximizing.**
@@ -3519,8 +4159,8 @@ that use of the unit.
   again:
   - Dragged by its title bar, the window comes back to the size it had, under the pointer, held
     where along the title bar it was grabbed.
-  - Resized by an edge or a corner (ImGui), it keeps the size it was given. That size is now the
-    window's own, so a later maximize goes back to it.
+  - Resized by an edge or a corner (ImGui, FTXUI), it keeps the size it was given, where it was
+    drawn. That size is now the window's own, so a later maximize goes back to it.
 - **The state** is `tree.<id>.maximized`, `1` or `0`. A document may write it to maximize a window
   or put it back.
 - **How it starts:** a window's `maximized:` is the maximize it has while that key holds nothing:
@@ -3711,6 +4351,8 @@ windows:
   and `status:` says `unsupported` (or `remote`, `failed`) where a picture would say `ready`.
 - **`fullscreen: true`**: a click on the picture shows it alone, filling the window (or the
   terminal), until Esc (§5.13).
+- **Save image...** is in its context menu: the user saves the picture to a file (§5.29).
+  `save: false` leaves it out.
 - **`badge:`** is a label shown over the picture, with the picture dimmed under it. A media
   grid shows "+3" this way on its last tile, for the pictures it leaves out:
 
@@ -3853,6 +4495,7 @@ has loaded, or when it failed, nothing is drawn behind the content.
 - **The controls** are drawn with the widgets every backend has: Play / Pause, a seek slider
   with `m:ss / m:ss` as its value, Mute and Loop. "Open" is added where the media can't play here.
   They look and work the same in ImGui, FTXUI and tvision.
+- **Save video...** is in the picture's context menu, with controls (§5.29).
 - **Loop** starts checked when `loop: true`. Unchecking it lets the player stop at the end from
   then on, and checking it makes it start again there. A new `src:` for the same widget (a
   repeat's row showing another post) starts as the box is. With `controls: false` there is no box,
@@ -4000,12 +4643,13 @@ this for every one.
   Controls window offers it as **UI size** (75% to 200%), under *Display* above the keys, for any
   host that calls `AppRuntime::set_host_ui_size`. A new size takes effect at the next frame, and
   the open windows grow or shrink with it. It holds for the run.
-- **Hiding windows.** On a view whose short side is under 500 logical pixels the panels of a
-  document with a `scene:` start hidden, and a round button in the bottom-right corner shows and
-  hides them all (the menu bar too), so the scene is never buried. A document with no scene (a
-  feed, a form) is all panels, so they start shown (`ImGuiOverlay::setPhoneHidesPanels`, which
-  arigl's `AriRuntime::load` sets). The button stays above every window, even one dragged over
-  its corner. A window collapses to its title bar with the arrow at the title's left (or a double
+- **Hiding windows.** A document's panels start shown on a phone as anywhere else, and a round
+  button in the bottom-right corner hides and shows them all (the menu bar too), so the scene can
+  be had whole. A host may start them hidden on a view whose short side is under 500 logical
+  pixels (`ImGuiOverlay::setPhoneHidesPanels(true)`); arigl's `AriRuntime::load` does not. The
+  button stays above every window, even one dragged over its corner. A page's Fullscreen button
+  (arigl-web's `fullscreen_button`) sits above it: cvcGL tells the page how far up the button
+  reaches (the CSS variable `--cvcgl-toggle-clear`). A window collapses to its title bar with the arrow at the title's left (or a double
   tap on the title, which on a phone collapses rather than maximizes), closes with its X unless
   it is `closable: false`, and comes back from the View or
   Windows menu (§5.9). On a touch screen a window moves by its title bar only, so a finger that
@@ -4154,6 +4798,9 @@ back (a window reopened) keeps its place.
   holds where libcvc has this. `ariadne_ftxui_test`'s `MessageFieldLiveDraftAndACompletion` and
   `cvcgl_imgui_chat_widgets` type into one.
 
+Both have the context menu of §5.28. On a `text_view:` it is Copy line (the message under the
+pointer), Copy all and Select text...; on a `message_input:`, Cut, Copy, Paste and Select all.
+
 ### 5.16 Conference chat: the chat verbs and the chat component
 
 In a conference, the relay (arisrv) keeps the chat. Each client is pushed what it may read:
@@ -4242,6 +4889,11 @@ scene:
 - `state://PATH?data`, where the host registered the `state` scheme (`register_state_uri_handler`);
 - any scheme a host registered (§6.4).
 
+The uri may come from the command line: `uri: { arg: <name> }` takes the document's argument
+`<name>` (§5.6) once it is parsed, a relative path relative to the working directory. Not given
+and with no default, the dataset is not loaded, with a warning. The shell's catalog is one
+(`data: { catalog: { uri: { arg: catalog }, as: json } }`, §6.8).
+
 `https` and `cvcpkg` need the host's network: `--net-allow https://cvcpkg.org` (or
 `AriRuntime.enable_net_allow([...])` in Python). A document that loads from the network lists
 `net` in `requires:`.
@@ -4275,7 +4927,8 @@ scene:
 The built-in `generated_world` makes the world and writes it as a version 2 city bundle
 (ARIADNE_WORLDS §18.8): `world.json`, the terrain's heights and cell surfaces, and a glb per
 mesh. It takes `generated_world_params`' fields by name (`seed`, `half_m`, `trees`, `rocks`,
-`buildings`, `amp_m`, `water_level_m`, `preset`, `terrain`, `city`, `terrain_file`, `edge`, ...)
+`buildings`, `amp_m`, `water_level_m`, `preset`, `terrain`, `city`, `terrain_file`, `edge`,
+`theme`, ...)
 and `building_library`. A generated world is then the same kind of dataset as a loaded city, and
 its `world` is the bundle read back, so the physics is the same on every host that decodes it.
 Beside the decoder's outputs, `generated` holds the world as made (its raster, roads and props).
@@ -4326,8 +4979,11 @@ A host adds its own with `register_data_decoder`.
 **Generators.** `generate: NAME` with `params:` makes a dataset instead of fetching it:
 `generated_world` (core: a world, as a version 2 city bundle) and, in cvcGL hosts, `sdf` (a mesh's
 signed distance field, as `volume`: `params: { mesh: stanford.bunny, dim: 64, algorithm: v2,
-fit: { height: 100, up: y } }`, `mesh` a mesh URI or a file beside the document). A generator that
-writes its outputs itself and makes no files runs no decoder. A host adds its own with
+fit: { height: 100, up: y } }`, `mesh` a mesh URI or a file beside the document) and `mesh` (a mesh
+as `geometry`: `params: { mesh: stanford.bunny, triangles: 4000, fit: { height: 100, up: y } }`,
+`triangles` decimating it with `cvc::simplify`, so a document has a mesh, or a point set, on the
+state tree without a file of its own). A generator that writes its outputs itself and makes no files
+runs no decoder. A host adds its own with
 `register_data_generator`.
 
 **Saving.** The app saves data as it loads them: `(data-save PATH FILE [AS])` (below), or a host's
@@ -4337,19 +4993,30 @@ writes its outputs itself and makes no files runs no decoder. A host adds its ow
 | encoder | Writes |
 |---|---|
 | `bytes` | the bytes (a `DataBytes` or a string) as they are |
-| `volume` | a `cvc::volume`, in the format FILE's extension names (`.rawiv`, `.mrc`, ...) |
+| `volume` | a `cvc::volume`, in the format FILE's extension names (`.rawiv`, `.mrc`, ...); or a `std::vector<cvc::volume>` as one file's variables, in a format that holds several (`.rawv`) |
 | `point_classes` | `cvc::point_classes` as a `.vgr` |
 | `volume_grid_session` | a `cvc::volume_grid_session` as its JSON |
 | `contours` | a `cvc::contour_stack` in a one-file format, by FILE's extension: `.cvcc`, `.contour` or `.pcd` (a `.ser` or `.config` writes files beside it, and is refused) |
 
 A relative FILE is the document's directory's. A document whose directory is a URL (an `https://`
 one) writes no file. In a browser the file downloads under its name instead. A host adds encoders
-with `register_data_encoder`. So a node that edits data in memory reads and writes no file itself:
+with `register_data_encoder`.
+
+A whole dataset saves as its files: `(data-save-files NAME TARGET [EXPORTS])`, or a host's
+`data_save_files`, writes every file the store holds for it at its path, as a directory TARGET, or
+one zip when TARGET ends in `.zip` (always a zip download in a browser). A world's bundle saved so
+loads again as the same world. EXPORTS adds a world's files for other software under `export/`
+(`world::city_bundle_exports`): the terrain as `terrain.glb` (a mesh per surface, at most 1025
+samples a side), its heights as a 16-bit grey `heightmap.png` at full size, the north row at the
+top, and `heightmap.json` (the size, bounds, spacing, height range and water level). The bundle's
+hash leaves `export/` out. So a node that edits data in memory reads and writes no file itself:
 a `volume_grid` shows the volume the app loaded, and the app saves the points the grid publishes.
 
 **Scene nodes.** A `source: { data: NAME }` node is an empty group at load. Once its dataset is
 ready, the scene draws into it the first of the dataset's `world`, `geometry`, `terrain` or
-`volume` that it has (`item:` picks one). It draws again whenever the dataset's `rev` changes, or
+`volume` that it has (`item:` picks one). An `item:` the dataset does not hold yet draws nothing, and
+says nothing, until a program puts it there (`data-put`: a component's result, such as
+`tight_cocone`'s `surface`, §6.5). It draws again whenever the dataset's `rev` changes, or
 the document's link points at another dataset. What it drew before goes, and so do its bodies:
 - a world's items become the node's children, its terrain becomes the node's height field (for
   `ground:`) and wears the dataset's `satellite` image (north at the image's top), and with
@@ -4412,6 +5079,9 @@ or host can write as well.
   `/` the root's) holds on its data channel as FILE, through the encoder AS (else the payload's
   type picks one), and returns `#t`; it raises, saying why, when PATH holds nothing, no encoder
   takes it, or the file can't be written.
+- `(data-save-files NAME TARGET [EXPORTS])` saves the dataset's files as a directory TARGET, or a
+  zip for `TARGET.zip` (in a browser, a zip download), with a world's `export/` files when EXPORTS
+  is true, and returns where it wrote; it raises, saying why, when the dataset has no files yet.
 
 **Hosts.** In C++, use `AppRuntime::data_store()`. In Python:
 - `pycvc.data_load` and `data_wait` start and wait for a load;
@@ -4481,7 +5151,7 @@ windows:
 | `caption` | A label in the view's top-left corner. |
 | `input` | `false` makes the view ignore the mouse. Otherwise a drag orbits its camera (the middle or right button pans), the wheel zooms, and a double-click puts the camera back where it started. `pick` makes the left button pick instead of orbiting (below); the middle and right buttons still pan, and the wheel still zooms. The view is outlined while the pointer is over it. |
 | `pick` | With `input: pick`, the state key a pick writes under (bound like `bind:`). Defaults to `viewers.<view>.pick`. |
-| `on_pick` | With `input: pick`, an action run on each pick (a program, or a bare name for a host handler), with an `event` dict of the same fields. |
+| `on_pick` | With `input: pick`, an action run on each pick (a program, or a bare name for a host handler), with an `event` dict of the same fields. The picked node's own `on_pick:` (below) runs as well. |
 | `pointer` | A state key (bound like `bind:`) the view writes a pick's fields under, with `phase` `hover` and `button` 0, whenever the pointer moves over it with no button down: a probe that follows the pointer. In an orbit view each move costs a cell pick. |
 | `refresh_hz` | Draw the scene at most this many times a second, and show the last picture in between (below). `0` or unset: every frame. |
 
@@ -4504,14 +5174,36 @@ under the `pick:` key:
 - `node`: the id of the node it hit;
 - `i`, `j`, `k` and `value`: on a `volume_slice` node, the voxel the point lies in and its value
   (empty elsewhere), and `axis` (`x`, `y` or `z`), the axis that slice looks down;
+- `tags`: the node's own `tags:`, space-separated (in a context menu's `event`, a list,
+  §5.30);
 - `button` (`1`), `mods` (`shift`, `ctrl`, `alt`, `super`, comma-separated), `phase` (`down`,
-  `drag` or `up`) and `view`;
+  `drag` or `up`) and `view`. The mods are ImGui's, so on a Mac `ctrl` is Cmd, the shortcut key,
+  and `super` is Control. VTK's own window reports both keys as one flag, which is `ctrl`;
 - `seq` last: one more on each pick, so a watcher sees two identical clicks.
 
 `on_pick:` then runs with those fields in `event`. `(get-attr event "node")` is the node, for
 example, so a tool such as a spawn-point editor is a program. A host can ask for the same hit test
 at any point with `SceneViews::pick(view, x, y, hit)`. A terrain, a generated world and a body are
 nodes like any other, so a click on the ground gives a point on it. (`cvcgl_ariadne_pick`.)
+
+**A node's own `on_pick:`.** A node can carry an `on_pick:` (§5.4), so the scene says what a
+click on each thing does and the view need not sort picks by node:
+
+- **Which node's.** A press runs the `on_pick:` of the node it hits or, when that node has none,
+  of its nearest ancestor that has one: a group's handler covers its children, and a child's own
+  replaces it. A press that hits no such node runs none. In a slice view a press past the
+  volume's edge lands on the plane, not on the node.
+- **The press is the node's.** The node a press lands on keeps it: its `on_pick:` runs again on
+  each `drag` and on the `up`, wherever they land, with the same fields. `node` and `hit` say what
+  is under the pointer then, and `x`, `y` and `z` where, so a program can drag what it picked.
+- **Scope.** It runs in the document's scope, as `on_key:` does (§6.3): its keys resolve against
+  the document's prefix and it calls the document's functions, wherever the viewport sits, a
+  `load:`ed module's included.
+- **With the view's.** The view's own `on_pick:` runs too, in the view's scope. The two are
+  separate programs, so neither waits for the other: do not count on which runs first.
+  `SceneViews::pick` reports the node's in `PickHit::on_pick`.
+
+(`cvcgl_ariadne_node_pick`.)
 
 **Slice views.** `mode: slice` is a parallel view straight down one axis with no rotation
 (`CameraController::Mode::Slice`): the plane a `volume_slice` node (§5.4) lies in, with the
@@ -4541,16 +5233,16 @@ other view a pick that lands on a `volume_slice` node writes its voxel too. (`cv
 **Refresh rate.** A view draws the scene a second time, every frame: a mirror of the main view
 draws every node again, with its own camera, so a map beside a busy scene can cost as much as the
 scene. `refresh_hz: 5` draws it at most five times a second; the frames in between show its last
-picture, kept in a texture the size of the window (`Viewport::setRefreshHz`). It draws at once,
-whatever the rate:
+picture, which stays in the view's texture (*How it draws*, below; `Viewport::setRefreshHz`).
+Moving or scrolling the view shows the same picture elsewhere and does not draw it. It draws at
+once, whatever the rate:
 
-- when it moves or changes size, or is shown again;
+- when it changes size, or is shown again;
 - when its `show`, `hide`, `chrome`, `camera`, `shadows`, `override` or starting camera change;
 - while the pointer drags, wheels or picks in it, and for three frames after, so what a pick
   changed shows without waiting.
 
-Picks test the scene as it is, not the last picture. A view that does not clear its rect (one that
-draws over what is under it) draws every frame whatever the rate. (`cvcgl_viewport_refresh`,
+Picks test the scene as it is, not the last picture. (`cvcgl_viewport_refresh`,
 `cvcgl_ariadne_pick`.)
 
 **Tags.** A node's `tags:` hold for its whole subtree, so a tagged child under a tagged parent is
@@ -4571,7 +5263,8 @@ the run has made one, not on what else the view held before.
 
 **Overrides.** `override:` restyles nodes in one view only. Each entry names a node id, a tag, or
 `"*"` (everything), and sets any of `drawstyle` (`surface`, `wireframe`, `points`), `opacity`,
-`color`, `line_width` and `point_size` (`material: { color, opacity }` spells the same fields).
+`color`, `line_width` and `point_size` (`material: { color, opacity }` spells the same fields), and
+on a volume `transfer_function` (*Volumes in views*, below).
 What an entry does not set stays as the node has it, its own `material: { opacity }` included
 (§5.4), so a node see-through in the main view is see-through in every view unless an entry sets
 its `opacity`. An entry covers the named node's subtree, and the entries apply in order, each adding
@@ -4612,14 +5305,72 @@ over the node's own mapper. The geometry, the shader replacements and the textur
 copied. The twin follows the node's transform, visibility and material every frame, so a node that
 moves, changes colour or swaps LOD rung keeps its override.
 
-**Volumes in views.** A `type: volume` node (VTK's GPU raycaster) draws in every view as it is, and
-takes `opacity` (every point of its opacity function scaled) and `transform`. A restyled one is a
-second `vtkVolume` with its own property and its own mapper, which uploads the volume a second
-time: a GPU volume mapper keeps one set of transfer-function tables, for the property it last drew.
-A `volslice` node's slices face the camera they were swept for. A view from a camera of its own
-draws slices of its own, swept for its camera, over the node's shaders, textures and transfer
-function (`VolSliceNode::viewProp`); a `camera: main` view draws the node's own. A `volren` node's
-picture is raycast for the main view and composited into its pixels, so it is in the main view only.
+**Volumes in views.** An override entry that covers a volume node, of any of the three kinds,
+restyles it in that view only:
+
+| Field | On a volume |
+|---|---|
+| `transfer_function` | the view's own transfer function: `preset:` and the `cvc::tf::model` keys, as a volume node's `transfer_function:` takes them (§5.4), its `auto` domain over the node's data range; or `{ bind: <key> }`, the model string at that state key (resolved as the view's other binds are), read every frame, so a `tf_editor` bound to the key drives one view's look. Nothing at the key, or a malformed model: the node's own |
+| `color` | every colour point replaced by this colour, the opacity kept: the volume in one hue |
+| `opacity` | every opacity point scaled |
+| `transform` | moves a `type: volume` or `volslice` node, as it moves a mesh; a `volren` node stays where it is |
+
+They apply in that order: the view's transfer function (the node's own when the entries set none),
+then `color`, then `opacity`. `drawstyle`, `line_width` and `point_size` mean nothing to a volume:
+the view logs one warning per entry that sets one over a volume, and ignores it. The main view and
+every other view keep the node's own look, and the node's transfer function is never touched.
+
+```yaml
+- type: viewport
+  view: hot
+  camera: main
+  override:
+    "*": { transfer_function: { preset: hot } }      # every volume through the hot preset
+- type: viewport
+  view: edited
+  override:
+    ct: { transfer_function: { bind: views.ct_tf } } # a tf_editor bound to views.ct_tf drives it
+    bones: { color: [1.0, 0.9, 0.6], opacity: 0.5 }  # one hue, half as dense
+```
+
+How each kind does it:
+
+- A `type: volume` node (VTK's GPU raycaster) is drawn in a restyled or moved view by a stand-in, a
+  `vtkVolume` with its own property (the node's, restyled) and the node's shader. With cvcpkg's VTK
+  9.5.0+cvc.8 or later (`vtkGPUVolumeRayCastMapper::TransferFunctionsPerProperty`, which cvcGL turns
+  on for a node's mapper once a view draws a stand-in of it) the node's own mapper draws every
+  stand-in: it uploads the volume once and keeps each property's transfer-function tables. With an
+  older VTK a GPU volume mapper keeps one record, for the volume it drew last, and uploads its
+  volume again whenever another `vtkVolume` draws it, so a restyled stand-in has a mapper of its
+  own, which holds a second copy of the volume on the GPU (and a moved, unrestyled stand-in over the
+  node's mapper uploads the volume at every draw).
+- A `volslice` node's slices face the camera they were swept for. A view from a camera of its own
+  draws slices of its own, swept for its camera, over the node's shaders and volume texture
+  (`VolSliceNode::viewProp`), with uniforms of its own: the eye and view direction a sample shader
+  reads (`volsliceEye`, `volsliceView`), the slab growth and the opacity correction's exponent, so a
+  sample shader lit by the eye is lit right in every view. A restyled view, `camera: main` too,
+  draws slices of its own with a 256-entry transfer-function texture of its own, built from the
+  node's transfer function with the view's look applied and rebuilt when either changes; the volume
+  texture, the large one, stays the node's. A `camera: main` view that restyles nothing draws the
+  node's own slices.
+A `volren` node draws in every view, `camera: main` ones too. Its picture is raycast for one camera
+at one size, so each view raycasts the volume for its own camera at its own size times
+`volren.resolution_scale` (`VolRenNode::viewProp`), and draws it on a quad of its own, depth-tested
+against what the view draws with that camera's near and far. A view raycasts again only when its
+camera or size, the node's transform or clip planes, or the node's settings change (every frame it
+draws, with `volren.continuous`), never while it is hidden, and no more often than it draws, so a
+view with `refresh_hz` raycasts at most that many times a second. Each view that shows the node
+costs a raycast of its own at its raster: a 360 x 270 view at the default scale of 0.5 casts
+180 x 135 rays each time, beside the main view's. The jobs share the node's raycaster and take turns
+on its worker thread, so views add latency rather than threads; on CUDA they share the device and
+the volume uploaded to it once, and a volume's shadow maps are built once for all of them. A view
+draws the scene without the volume until its first raycast lands. A restyled view's raycast takes
+the node's settings with its look applied to each volume's transfer function (the view's own
+transfer function lowered over that volume's range, its isocontours becoming the volume's
+isosurfaces as the node's `tf_binding` lowers them; then the colour, the isosurfaces' too; then the
+opacity, the isosurfaces' too), and raycasts again when the look changes. The volume is the node's;
+nothing is copied. Shadow maps depend on the opacity, so a node with shadows rebuilds them for each
+look it raycasts with.
 `examples/ariadne/documents/viewer_looks.ari` draws one scene four ways: wireframe, X-ray, a plan of
 one layer, and a clay model. `viewer_grid.ari` is four independent cameras on one scene.
 
@@ -4714,6 +5465,56 @@ scene:
     - { node: post, type: geometry, source: { asset: pillar }, transform: { position: [7, 7, 3] } }
 ```
 
+**Prototypes.** `prototypes:` names whole nodes, their children, materials and the rest, that a node
+in any of the document's scenes stands in for with `use: <name>`, as VRML/X3D's DEF/USE and USD's
+prototypes do. Assets share a mesh; a prototype shares a node tree.
+
+```yaml
+prototypes:
+  streetlamp:
+    type: group
+    args: { switch: lamps.on }            # defaults for the {name} tokens below
+    children:
+      - node: pole
+        source: { box: { size: [0.2, 0.2, 5] } }
+        transform: { position: [0, 0, 2.5] }
+        material: { color: [0.25, 0.25, 0.27] }
+      - node: lamp
+        source: { sphere: 0.4 }
+        transform: { position: [0, 0, 5.2] }
+        material: { color: [1.0, 0.9, 0.6] }
+        visible: "{switch}"               # quoted: an unquoted {switch} is a YAML map
+scene:
+  nodes:
+    - { node: lamp_a, use: streetlamp, transform: { position: [0, 0, 0] } }
+    - node: lamp_b
+      use: streetlamp
+      args: { switch: lamps.north }       # its own switch
+      transform: { position: [12, 0, 0], rotation: [0, 0, 90] }
+      tags: [north]
+```
+
+- **The instance** is the prototype's node with the using node's keys over it. Each key the
+  using node gives replaces the prototype's: its id, `transform:`, `tags:`, `visible:`, `repeat:`,
+  a `source:` of its own. `material:` is the exception, merged key by key, so `material: { color }`
+  recolours an instance and keeps the rest; and `children:` it gives come after the prototype's.
+- **Args.** `{name}` tokens in the prototype's values are filled in from its own `args:` (the
+  defaults), then the using node's `args:`, as a unit's are (§6.1). An arg is a string, so it
+  fills in a value, not a list or a map. A token neither gives stays as written, so a `{i}`
+  reaches `repeat:`: `use:` on a `repeat:` node makes a copy of the instance per index.
+- **Shared meshes.** Each part of a prototype that draws a file, a URI or a primitive is read and
+  fitted once for all its instances, and drawn from one set of GPU buffers, as an asset's nodes
+  are. Not shared: a part whose source or fit has a `{name}` token (each instance may differ), and
+  a part with a `body:` or a `world:` (physics takes a primitive's shape from its source).
+- **Each instance is its own node**, with its own state under its id (`graphics.root.children.lamp_a`,
+  and its parts under it), its own transform, material and tags, so a script moves or recolours
+  one instance and not the others.
+- **Nesting.** A prototype's nodes may `use:` other prototypes. A prototype within itself, at any
+  depth, is not expanded, with a warning, and so is a name no prototype has. Each `use:` is a
+  level of the document's nesting, and so is each node (§6.7): a scene nests at most 256 levels.
+- **The schema** (§14) checks a using node as it is written, its `use:` and `args:` with its other
+  keys, and a prototype only for its `args:`: its values may hold tokens its instances fill in.
+
 **Scenes.** `scenes:` declares scenes of their own beside the document's `scene:`. Each entry takes
 the keys `scene:` does: nodes, lights, shadows, background, chrome, cameras. A viewport shows one
 with `scene: <id>`, from its own camera or a named camera that scene declares. Each scene is a
@@ -4721,12 +5522,33 @@ SceneGraph of its own, under state `<prefix>.scenes.<id>`, so its nodes are at
 `scenes.<id>.graphics.root.children.<node>`. Its nodes' `visible:` binds and the widgets share the
 document's prefix. It gets a viewport of its own (`scene.<id>`), never shown, which holds its
 lights, background and shadow chain; the views of it mirror that viewport. While its shadows are on
-and one of its views shows, that viewport draws one pixel in a corner of the view, under it, so its
-maps are baked. While none shows, nothing bakes them. On the first frame one shows again, they are
+and one of its views shows, that viewport draws one pixel, into a texture of its own that nothing
+shows, so its maps are baked. While none shows, nothing bakes them. On the first frame one shows again, they are
 baked for whatever moved meanwhile, whatever the scene's `update_interval`, so a view never draws
 stale maps. A document may have only `scenes:`, and then the main view is empty.
 `examples/ariadne/documents/viewer_scenes.ari` has three scenes (day, night, a studio) built from
 the same assets.
+
+**Scenes of mounted documents.** A document mounted with `load:` (§6.3) or in a `mounts:` slot
+(§6.8) keeps its scene ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.3). The host realizes it as
+a SceneGraph of its own at the mount's sub-prefix: its nodes at
+`<sub>.graphics.root.children.<node>`, its physics at `<sub>.physics`, its `scenes:` at
+`<sub>.scenes.<id>`, its camera at `<sub>.viewers.main.camera`, every bind in it resolved under the
+sub-prefix, as when it runs alone. Its own viewports (in its own windows) show its scene and its
+`scenes:`, as alone. Its scene window shows it: a window in the mount's tree, titled by its name,
+in which the scene's own renderer (its lights, its background, its shadows, its `volren` nodes)
+draws into the window's texture. A viewport anywhere else shows it with
+`scene: { mount: <as> }`, the document mounted as `<as>` in the viewport's scope: a further view,
+which mirrors the scene's own viewport, its camera `<sub>.viewers.<view>.camera`. Views of a
+mounted scene are named after the mount, so two documents' views of one name never meet.
+`fill: true` makes a viewport as wide and as tall as the rest of its window (the scene window's
+does).
+
+Only cvcGL's windowed host draws a mounted document's scene. `ari` on FTXUI or tvision has no scene
+adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene, and a `load:` runs
+without its scene, with a warning. arigl's terminal scene (TerminalScene) draws only the document's
+own scene, and ignores a mounted one with a warning. Either way the mount's scene window stays
+hidden (`<sub>.ariadne.scene` stays 0), and the Windows menu does not list it.
 
 **Groups in one scene.** Where the "scenes" should share the lights and the shadows, make them
 tagged groups of one scene. `main_view: { show: [...], hide: [...] }` in `scene:` picks the groups
@@ -4740,23 +5562,51 @@ a viewport.
 **How it draws.** Each view is a mirror viewport of the main one
 (`ViewportManager::addMirrorViewport`). It draws the same props, the same geometry, from its own
 camera, less the props of the nodes it leaves out and with its twins in place of the props it restyles
-(`Viewport::setMirrorFilter`). The widget
-reserves its rect in the window and cuts that rect out of the window's background
-(`ImGuiBackend::cut_window_background`); the view is drawn there. So the view moves and scrolls with
-its window, is clipped where the window clips it, and is hidden on any frame its widget is not
-drawn: a closed or collapsed window, another tab. Every AriRuntime host (arigl, pycvc_gl) has the
-widget. A terminal backend shows its placeholder. A new document removes the last one's views.
+(`Viewport::setMirrorFilter`).
+
+It draws into a texture of its own, the size of the widget in framebuffer pixels
+(`Viewport::setTextureSize`), and the widget draws that texture as an image in its window. So the
+window stacks, clips and scrolls the view as it does any of its content:
+
+- a window in front of the view's window covers the view, and the view covers a window behind its
+  own;
+- a window too small for the view cuts it off, and scrolling moves it; the picture keeps its size
+  and its camera's aspect either way;
+- later content in the same window draws over it, as over any image (a long `caption:` of one view
+  is covered by the view beside it).
+
+The view is drawn in the window's render, after the widget has placed it, at the window's
+multisampling, and resolved as the window's own pixels are. It shows in the same frame as its
+widget, the first frame included, and it is hidden on any frame its widget is not drawn: a closed
+or collapsed window, another tab, scrolled out of sight. A pick, a pointer probe or a wheel at a
+point on screen lands in the view's texture (`Viewport::windowToRenderer`). The main view is still
+drawn into the window's own frame, under all of the UI.
+
+What it costs: drawing the scene again, as before, and one resolve of the view's pixels each time
+it draws. A mirror's props are re-synced from its source only when what it draws changes
+(`syncMirrorProps`), which leaves the view examples cheaper per frame than when the views drew into
+the window. `cvcgl_ari_frame_bench doc.ari` measures what a document's frame costs offscreen.
+
+Every AriRuntime host (arigl, arigl-web, pycvc_gl) has the widget. A terminal backend shows its
+placeholder. A new document removes the last one's views. (`cvcgl_ariadne_view_stacking`,
+`cvcgl_ariadne_views`.)
 
 Limits:
-- A `volren` node is in the main view only. A `volslice` node takes `transform` but no restyling;
-  a `type: volume` node takes `opacity` and `transform`.
-- The view lies under the whole UI. Another window behind the viewport's window still draws over
-  the view.
+- A volume takes `transfer_function`, `color`, `opacity` and (but for `volren`) `transform`, and
+  no `drawstyle`, `line_width` or `point_size`. A `volren` node does not move in a view. A restyled
+  `type: volume` node costs a second copy of its volume on the GPU with a VTK older than cvcpkg's
+  9.5.0+cvc.8 (*Volumes in views*).
 - A view's shadows come from the main view's maps, unless it bakes its own. A node a view leaves
   out still casts its shadow there, and with `shadows: { focus: camera }` the maps follow the main
   camera, not the view's.
-- A view's first frame is opaque: the window's background is cut from the frame after the widget
-  first draws.
+- A view's texture is no larger than the window: a widget larger than the window draws at the
+  window's size and is stretched.
+- Each view, and the main view, draws with its own lights only with cvcpkg's VTK 9.5.0+cvc.7 or
+  later (`vtkOpenGLRenderer::UpdateLightingUniformsEveryRender`, which cvcGL turns on for every
+  renderer of a window that has a view).
+  VTK keeps the light uniforms on the shader program, which the window's renderers share, with
+  only the time they were set. So with an older VTK, a prop the main view and a view both draw
+  can be lit, in one of them, with the other's lights.
 
 ### 5.19 Clickable groups: `on_click:` on a group, `hover: highlight`
 
@@ -5148,7 +5998,8 @@ menubar:
   its tone is the worst unread level. Its menu lists the newest 8 entries: an unread mark, the level's icon,
   the source, the text's first line and the time. A click on an entry marks it read and runs its
   ON. Then come *Mark all read*, *Clear all*, and *Show all...*, which opens the Notifications
-  window with every entry (`tree._notifications.open`; its X closes it).
+  window with every entry (`tree._notifications.open`; its X closes it). A right-click on an entry,
+  in the menu or the window, offers Copy, which copies its whole message (§5.28).
   - The host decides whether it shows by default (`Runtime::set_notifications`, on unless a host
     turns it off).
   - A document's top-level `notifications: true|false` overrides the host; `always` is true, the
@@ -5195,7 +6046,8 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
 - **Quit** takes the application away: its windows, its menu and its tray icons go, and its
   `on_tick:` and the programs it started stop. Its state stays.
 - **Restart** quits it, drops its state subtree and its notifications, and starts it again as when
-  it was first loaded: its `link:` holes are planted, its `init:` runs, and its `on_tick:` starts.
+  it was first loaded: its `link:` holes are planted, its `state:` is written, its `init:` runs,
+  and its `on_tick:` starts.
 - **Windows > Applications** lists every application, ticked while it runs. Untick one to quit it;
   tick a quit one to open it again as it was. A quit application's windows are not listed until it
   comes back. A quit stays for the run; nothing persists it.
@@ -5233,10 +6085,27 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   repeated mount's from its template. Each frame `plan_frame_apps` expands the repeated ones into
   their instances, each with a per-instance copy of its bar. The walk skips a menubar in place when
   it is drawn in an application's scope.
+- **Mirrored in the state tree:** the Runtime writes the list under the document's prefix, as the
+  feed mirrors itself to `notify.*` (§5.24), for a Processes window or a launcher to read:
+  `ariadne.apps.<key>.name` (as the menu names it, a loader's `name:` included), `.scope` (its
+  prefix from the document's: `includes.fe_lab`) and `.running` (1, or 0 while it is quit), and
+  `ariadne.name`, the document's own `meta.name`.
+  `<key>` is the scope without its `includes` segments, joined by `_`: `fe_lab`, a repeated
+  mount's `cam_0`, a nested mount's `outer_inner`. It is written as the list changes, Quit and
+  reopening included; an application gone from the tree is taken out (`mirror_apps`).
+- **Whose a process is:** every process the Runtime starts records its context's chroot and the
+  document's prefix, so `(ps)` and `(inspect)` give it a `scope` from the document's prefix: `""`
+  for the document's own `on_tick:`, actions and tests, `includes.fe_lab` for the application's,
+  the children they spawn included (STATE_EXEC_DEVELOPER_GUIDE.md, "Whose a process is").
+  `components/processes.ari` lists them by application (§6.5). With its chroot recorded, an
+  action's async calls post their progress under its chroot, as
+  [STATE_EXEC_EXCEPTIONS.md](STATE_EXEC_EXCEPTIONS.md) 3.10 says they do.
 - `ariadne_runtime_test`'s `ALoadedDocumentsMenubarIsOneMenuOfTheOuterBar`,
-  `QuitKeepsALoadedDocumentsStateAndRestartResetsIt`, `TwoMountsOfOneDocumentAreToldApart` and
-  `ADocumentWithoutAMenubarShowsItsLoadedDocumentsMenus`, and the loader's
-  `ALoadedDocumentIsNamedByItsMeta`, check it. `examples/ariadne/documents/apps_demo.ari` loads
+  `QuitKeepsALoadedDocumentsStateAndRestartResetsIt`, `TwoMountsOfOneDocumentAreToldApart`,
+  `ADocumentWithoutAMenubarShowsItsLoadedDocumentsMenus`,
+  `TheApplicationsAreMirroredUnderTheDocumentsPrefix`, `ProcessRowsSayWhoseTheyAre` and
+  `ProcessesListsByApplicationAndKillsARow`, the loader's `ALoadedDocumentIsNamedByItsMeta`, and
+  `ari test src/ari/tests/processes_component.ari` (ctest `ari_processes_component`) check it. `examples/ariadne/documents/apps_demo.ari` loads
   `tray_demo.ari` and `apps/counter.ari` twice.
 
 ### 5.26 Colours from state: `color:` and `background: { color: }`
@@ -5321,7 +6190,9 @@ colour off. A `color` picker's key (`"r,g,b"`) can colour another widget directl
   group, a window or an overlay. A `combo` doesn't take one. The colour picker (`color: Tint`),
   a `tf_editor`'s `color:` and a custom type's `color:` are their own keys, as before. Since
   `color` is the last widget type the loader looks for, `color:` beside `button:` is that button's
-  colour.
+  colour. The picker shows a field per channel; with `fmt: hex` it shows one `#rrggbb` field beside
+  its swatch instead (`Backend::color_hex`; a backend without one draws the default picker), as the
+  `volume_grid` component's class tables do. Its key holds `r,g,b` either way.
 
 **Backends.**
 
@@ -5387,6 +6258,502 @@ current one to look pressed:
 `SelectedButtonIsMarked` the terminal's look; `cvcgl_imgui_group_click` taps a selected
 button with a picture through ImGui's own input.
 
+### 5.28 Copy, cut and paste: the context menu
+
+Text in every host has a context menu, with nothing in the document asking for it. A right-click
+opens it. So does a long press on a touch screen (half a second, the finger still), and Shift+F10
+or the Menu key on the focused widget in a terminal. What it offers depends on what is under the
+pointer:
+
+| Under the pointer | The menu |
+|---|---|
+| A field: `input_text:`, `message_input:` | Cut, Copy, Paste, Select all |
+| A text: `text:`, a bound value, a rich text (§5.20) | Copy, Select text... |
+| A `text_view:` (a chat log, a console) | Copy line, Copy all, Select text... |
+| A notification: the bell's entry, a Notifications window line (§5.24) | Copy |
+| A picture by URL or file (`image:`), a `video:` | Save image..., Save video... (§5.29) |
+
+A document adds items of its own over a window, a group, a viewport or the main view with
+`context_menu:` (§5.30): they follow these entries in the same menu, under a rule, and over
+anything without entries of its own they are the menu.
+
+- **Cut and Copy** take the selection, or the whole text when nothing is selected. A `password:`
+  field has neither.
+- **Paste** puts the clipboard's text at the cursor, over the selection. A one-line field drops
+  the text's line breaks. A multi-line `message_input:` keeps them, as LF.
+- **Copy on a value** (a bound `text:` with a label) copies the value, not "label: value".
+- **Copy line** copies the line under the pointer: in a chat log, the message it is on.
+- **Copy on a notification** copies the whole message, every line of it, not the one line its
+  entry shows.
+- **Select text...** shows the text in a read-only field in a window of its own. Select a part
+  of it there (drag, Shift with the arrows, Ctrl+A or its Select all), then copy it with its
+  Copy, its context menu or Ctrl+C. This is how to copy part of a long message.
+
+On a touch screen the menu opens under the finger. It takes no tap until the finger has lifted,
+so the lift that ends the long press picks nothing.
+
+How each host does it:
+
+- **ImGui, natively** (`arigl`, cvcGL apps): the system clipboard. That is SDL's under cvcGL's
+  window, Wayland included. Under VTK's own window it is the platform's: Win32 through ImGui,
+  NSPasteboard, or an X11 selection. Ctrl+X, Ctrl+C, Ctrl+V and Ctrl+A work in a field as they
+  always did (Cmd on a Mac). The menu edits through the field's own callback, so ImGui's undo
+  (Ctrl+Z) takes back a Cut or a Paste.
+- **The arigl-web page**: the browser's own menu stays off the canvas.
+  - Copy is `navigator.clipboard.writeText`.
+  - Ctrl+V is the browser's own paste: its `paste` event carries the text, which the field takes.
+    SDL cancels the keydown of every Ctrl chord, and a cancelled Ctrl+V pastes nothing, so the
+    page keeps SDL from cancelling Ctrl+V's (`src/cvcGL/Clipboard.cpp`).
+  - Paste is `navigator.clipboard.readText()`, which answers later; the text goes into the field
+    when it does. Chrome asks the user once for the permission. Firefox and Safari show their own
+    Paste button by the pointer each time, which the user clicks.
+  - Safari allows these calls only inside the click itself, and ImGui sees a click a frame after
+    the browser does. So the page makes the call in the pointer release over the menu item
+    (`cvc::gl::clipboard::arm`).
+  - When the browser refuses (the permission denied, its prompt dismissed, an `http://` page),
+    the field takes the focus and a note under it says to press Ctrl+V. Ctrl+V works as it always
+    did, through the page's `paste` event.
+  - On a Mac the page uses Cmd, as a native app does: Cmd+X, C, V, A and Z, with "Cmd+" in the
+    menus. The page's platform decides, and `?mackeys=0` or `?mackeys=1` overrules it
+    (docs/CVCGL_WASM.md, "The window: SDL's canvas").
+- **FTXUI** (`ari`):
+  - Copy is an OSC 52 escape, as `(clipboard-set)`'s is (§10.7).
+  - Paste asks the terminal for the clipboard with an OSC 52 read
+    (`ESC ] 52 ; c ; ? ESC \`), and the answer is typed into the field. xterm with
+    `allowWindowOps` answers, and foot, kitty and iTerm2 do once the user allows it. Most
+    terminals stay silent, so after 3 seconds the tooltip line says to use the terminal's own
+    paste (Ctrl+Shift+V, Shift+Insert or its menu). That paste types into the focused field as
+    it always did.
+  - A field selects with Shift and the arrows, Home and End. Typing replaces the selection.
+  - For part of a text, use the terminal's own selection. The program has the mouse, so that is
+    Shift+drag in most terminals.
+- **The ari.html page** (xterm.js): it answers the OSC 52 read with
+  `navigator.clipboard.readText()`, as above. While the program has the mouse, a right-click is
+  the program's, not the browser's menu.
+- **tvision** (`ari run --backend tvision`): Copy and Paste use tvision's `TClipboard`. That is
+  the system clipboard on Windows. On Unix it is `wl-copy`, `xsel` or `xclip` when there is a
+  display, else OSC 52. A Paste arrives as a paste of keys into the focused field. The bell's
+  menu is tvision's own menu, which has no context menu, so copy a notification from the
+  Notifications window (Show all...).
+
+For a backend: the core calls `Backend::next_item_copy(TEXT)` just before an item whose Copy is
+not the text it shows (a notification's entry), and the item after it copies what it shows again.
+Each backend draws its own menus. `ImGuiBackend::context_item_drawn` reports each item's rect, for
+a test.
+
+The tests:
+
+- `cvcgl_imgui_context_menu`: ImGui on a bare context, driven by the mouse and the keys.
+- `ariadne_ftxui_test`'s `ARightClickOnATextOffersCopy`, `AFieldsMenuCutsCopiesAndPastes`,
+  `ATextViewsMenuCopiesALineOrAll`, `ANotificationsEntryCopiesItsWholeMessage` and
+  `APasteWithNoTerminalToAskSaysHowToPaste`.
+- `ariadne_term_graphics_test`'s `Osc52ReadsAndItsAnswer`.
+- `ariadne_runtime_test`'s `ANotificationsEntryCopiesItsWholeMessage`.
+- In a browser: `src/arigl/web/test/arigl_web_clipboard.mjs` runs arigl-web in headless Chrome,
+  grants it the clipboard, and right-clicks through the page's own input. It covers Copy, Paste,
+  Cut, and a refused read followed by Ctrl+V. On ari.html it uses Shift+F10 and Paste through the
+  OSC 52 read. `arigl_web_mac_keys.mjs` tells Chrome it runs on a Mac and checks Cmd+Z and Cmd+V
+  there, and Ctrl again under `?mackeys=0`.
+- `cvcgl_imgui_overlay_keys`: ImGuiOverlay's keys from VTK's window with ImGui's Mac behaviours
+  on and off, a Mac's missing key-up under Cmd included.
+
+### 5.29 Saving a picture or a video: Save image..., Save video... and `save-url`
+
+An `image:` whose picture comes from a URL or a file (§5.11) has **Save image...** in its context
+menu (§5.28), and a `video:` has **Save video...**. As with Copy, the document asks for nothing.
+A right-click opens the menu, or a long press on a touch screen. In a terminal, Shift+F10 or the
+Menu key opens it on a picture that takes the focus (`fullscreen: true`, or a clickable group
+around it).
+
+These have no Save: a picture the host published by name, a decorative video (`controls: false`,
+or a video URL in an `image:`), an `audio:`, a `background:`, and a button's or a tray icon's
+picture. `save: false` on an `image:` or a `video:` leaves Save out of its menu:
+
+```yaml
+- image: ""
+  bind: post.media.0.url
+  save: false        # no Save image... in its context menu
+```
+
+**The bytes** are fetched as the widget's own fetch got them. They go through the host's network
+and its allowlist (§10.3), with the widget's `auth:` credential. Without `auth:` they come through
+the app's HTTP cache, as the picture's did, so a picture just drawn is not downloaded again while
+it is fresh.
+
+**The name** is the last part of the URL's path, percent-decoded and without its query. Its
+extension is what the bytes are: a PNG, JPEG, GIF, WebP, AVIF, HEIC, TIFF, BMP or SVG picture, an
+MP4, MOV, WebM, Matroska or Ogg video, or an MP3, FLAC, WAV or Ogg sound.
+
+- txwtf's `/uploads/3f9a` holding a PNG is saved as `3f9a.png`.
+- `photo.jpg` holding a PNG is `photo.png`. An extension of no known type is kept, and the type's
+  is added: `view.php` holding a PNG is `view.php.png`.
+- Characters a file name can't hold become `_`, and so does a dot at the start. A name Windows
+  reserves (`CON`, `NUL`, `COM1`...) gets a `_` in front.
+- A URL with no path part is `image` or `video`. A name is at most 200 bytes, its extension kept.
+
+**Where it goes** depends on the host:
+
+| Host | The save |
+|---|---|
+| ImGui, natively (`arigl`, cvcGL apps) | The system's Save dialog (SDL3's, like `file-pick`'s Open, §10.8). It opens in the Downloads folder, with the name filled in and a filter for its type. The host writes the file where the user chose, off the frame, and a notification says `Saved NAME to PATH`. |
+| The arigl-web page | A browser download: a Blob of the bytes, and a click on an `<a download>` for it. The browser's own downloads list shows it. |
+| The ari.html page | The same download. |
+| FTXUI and tvision (`ari`) | A new file in the user's Downloads folder, never over a file already there (`photo (1).png`), and a notification naming its whole path (§5.24). |
+| A GL window without SDL | As a terminal does. |
+
+- **The Downloads folder.** On Windows it is the Downloads known folder. Elsewhere it is
+  `$XDG_DOWNLOAD_DIR`, else `XDG_DOWNLOAD_DIR` in `user-dirs.dirs` (in `$XDG_CONFIG_HOME`, or
+  `~/.config`), else `~/Downloads`. It is made when it isn't there. Over SSH it is the remote
+  machine's. A host can name another folder (`Runtime::set_save_dir`).
+- **In a browser,** the page fetches the bytes as it fetches the picture, so a picture from
+  another origin needs that origin's CORS, and a Content-Security-Policy needs it in
+  `connect-src`.
+- **Safari's click rule.** A browser counts a download as the user's inside a click. Safari counts
+  only the click itself, and ImGui sees a click a frame after the browser does. So arigl-web fetches
+  the bytes when the menu opens, and the page's own pointer release over Save image... starts the
+  download, as §5.28's clipboard calls are made (`cvc::gl::clipboard::arm`). A download whose
+  bytes come after the release (a long video still loading, a `save-url` from a program, ari.html's
+  menu) starts when they come. Chrome and Firefox allow that. Safari may ask whether to allow
+  downloads from the site.
+- **One Save dialog at a time.** Another save while one is open is refused (`a Save dialog is open
+  already`).
+- **A failure** posts an error notification, `Could not save NAME: WHY`: a 404, an origin the host
+  doesn't allow, the network off, a full disk. A cancelled dialog does nothing.
+
+**`(save-url URL [OPTS])`**, and `save-url-async`, give a document its own Save button. It does
+what the menu's Save does, for any http(s), `file://`, `cvc://` or `state://` URL:
+
+```yaml
+- button: Save
+  visible_when: (has? "save-url")
+  on: (save-url (state-get "view.media.url") (dict "auth" "txwtf"))
+```
+
+| option | what |
+|---|---|
+| `name` | the file's name; its folders are dropped, and the type's extension is added or put in place of another type's. Default: from the URL |
+| `mime` | its MIME type. Default: what the bytes are, else what the name's extension says |
+| `auth` | the credential the URL is fetched with, as `image:`'s `auth:` (§5.11) |
+
+An unknown option, a value that isn't a string, or a URL that isn't one of those is an error at
+the call.
+
+Call it from an action (a button's `on:`), as `file-pick` is called (§10.8): a browser counts a
+download as the user's only after a click or a key. The program waits (parks) until the file is
+saved, the user cancelled, or the save failed. The wait is an I/O call: it costs one step, however
+long the user takes. It returns
+`{ok cancelled name size error}`:
+
+- `name` is the file's name as saved: `photo (1).png` when `photo.png` was taken, or the name the
+  user typed in the dialog.
+- The reply never holds the path, as `file-pick`'s gives no path (§10.8). The notification
+  tells the user where it went.
+- In a browser, `ok` means the download was handed to the browser.
+- A failure is a reply (`ok` `#f`, with `error`), as with the http verbs. It is the program's to
+  show: no notification is posted for it.
+
+`(has? "save-url")` is true wherever the document has a backend, and so somewhere to save. A host
+that has the verb has the menu's Save too. The verb is bound as it is in every group, so it works
+from an isolated document's programs (docs/STATE_EXEC_THREADED.md).
+
+For a backend:
+
+- The core calls `Backend::item_save(MediaSave)` right after a picture that has Save.
+- When the user picks Save, the backend hands the `MediaSave` back with `media_save_chosen`. In a
+  browser, arigl-web also calls `media_save_prepare` when the menu opens. The core takes both each
+  drain (`take_media_saves`).
+- `Backend::ask_save_path(SavePathRequest, SavePathDone)` is the host's own Save dialog: ImGui's is
+  SDL3's. Without one, the core has a browser page download the file
+  (`browser_save_stage`/`browser_save_commit`, [`media_save.h`](../inc/cvc/ariadne/media_save.h)),
+  or else writes a new file in the Downloads folder.
+
+The tests:
+
+- `ariadne_ftxui_test`'s `APicturesMenuSavesItIntoTheDownloadsFolder`: Save image... and Save
+  video..., a new file beside one already there, the notification, `save: false`, a decorative
+  video, and Shift+F10.
+- `ariadne_files_test`'s `AriadneMediaSave.*`: the type, the name, a new file, and the Downloads
+  folder, `user-dirs.dirs` and `$XDG_DOWNLOAD_DIR` included.
+- `ariadne_files_test`'s `AriadneSaveUrl.*`: the verb with a host's dialog (a second dialog
+  refused, a cancel), without one, a failure, misuse, and a credential under the host's policy.
+- `ariadne_runtime_test`'s `AriadneIsolatedDocs.SaveUrlAsksForAPathOnTheFramesThread`.
+- `cvcgl_imgui_context_menu`: Save image... in ImGui, then the dialog, and the file it writes.
+
+### 5.30 A document's own context menu: `context_menu:`
+
+A window, a group, a `viewport` and the document itself can each add items of their own to the
+context menu (§5.28). Its items are a menu's `items:` (`menu_item`, `menu` for a submenu,
+`separator`), and they know where the menu was opened: what it is over, and over a scene, which
+node.
+
+```yaml
+# spawn-at, flatten, remove-node, open-card and move-card: the document's functions: (§6.6)
+context_menu:                     # the document's own: over the main view, where no window is
+  id: scene
+  items:
+    - { menu_item: Spawn here, on: (spawn-at (get-attr event "x") (get-attr event "z")) }
+windows:
+  - window: Map
+    id: map
+    context_menu:                 # over the window, where nothing inside it has a menu
+      - { menu_item: Hide the map, on: (state-set "tree.map.open" "0") }
+    children:
+      - type: viewport
+        view: overview
+        context_menu:             # over the view: its items get the pick under the pointer
+          - menu_item: Flatten here
+            visible_when: (= (get-attr event "node") "terrain")
+            on: (flatten (get-attr event "x") (get-attr event "z"))
+          - menu_item: Remove this crate
+            visible_when: (> (length (collections.filter (lambda (t) (= t "cargo")) (get-attr event "tags"))) 0)
+            on: (remove-node (get-attr event "node"))
+      - group:
+        id: card
+        context_menu:             # over the card, its text and anything in it
+          id: card
+          items:
+            - { menu_item: Open, on: (open-card) }
+            - { menu_item: Pinned, bind: card.pinned }
+            - separator
+            - menu: Move to
+              items: [{ menu_item: Top, on: (move-card "top") }]
+        children: [ ... ]
+```
+
+- **Where it goes:** on a `window:` (and an `overlay:`), a `group:` (and a `panel:`), a
+  `viewport` (any custom widget is one item; a viewport adds its pick), or the document's top
+  level, where it is the main view's. Elsewhere the loader warns and ignores it. A loaded
+  document's top-level one is ignored with a warning (the main view is the outermost
+  document's); its windows and groups keep theirs.
+- **One menu.** A request to open a context menu (a right-click, a long press, the Menu key or
+  Shift+F10) opens one menu. Over a widget that has entries of its own (a field's Cut, Copy,
+  Paste and Select all, a text's Copy, a picture's Save image..., §5.28 and §5.29) those come
+  first, and then, under a rule, the items of the innermost `context_menu:` around it. Over
+  anything else inside one (a viewport, a checkbox, a group's empty space) the menu is that
+  `context_menu:`'s items alone. With no `context_menu:` around it, the menu is §5.28's, as it
+  always was. So a field in a card shows Cut, Copy, Paste and Select all, then the card's items.
+- **Which `context_menu:`:** the innermost around the widget. Over a group in a window, the
+  group's; elsewhere in the window, the window's; over no window, the document's. A window
+  without one adds nothing over its widgets, not the document's.
+- **How it opens:** as §5.28's does, in every host. ImGui: a right-click (one released after a
+  drag opens nothing over a widget without entries of its own, since a right-drag pans a view or
+  turns the main view's camera), a long press on a touch screen (the menu takes no tap until the
+  finger lifts), and the Menu key or Shift+F10 on the focused field, else at the pointer. FTXUI:
+  the Menu key or Shift+F10 on the focused widget (with nothing focused, the document's), the menu
+  hanging under it, and a right-click under the pointer; Up, Down, Enter and Esc work it. tvision:
+  the same keys and clicks, the menu a popup of tvision's own at that place, so a short window
+  does not cut it off; opened by a key, its first entry is lit, so Enter picks it (tvision's own
+  popups light nothing until an arrow key). An item that runs closes the menu.
+- **`event`:** its items' programs (`on:`, and the `on:` of a bound item) and their
+  `visible_when:`, `enabled_when:` and `disabled_when:` see an `event` dict, taken when the menu
+  opened and kept while it stays open:
+
+  | Field | Value |
+  |---|---|
+  | `on` | what the `context_menu:` is on: `group`, `window`, `main`, or a custom widget's type (`viewport`) |
+  | `id` | that widget's `id:` (a window without one: its title; `""` over the main view) |
+  | `menu` | the menu's `id:` (`""` without one) |
+  | `via` | `pointer` (a right-click), `touch` (a long press) or `key` |
+  | `px`, `py` | where it was opened, in px from the top left of the widget (of the window's content, of the screen for the main view); a terminal counts cells times the cell's px from its window's top left; `0` when a key opened it |
+  | `node`, `hit`, `x`, `y`, `z`, `i`, `j`, `k`, `value`, `axis`, `view`, `mods` | over a scene view, the pick at that point, as an `input: pick` viewport writes it (§5.18), strings; over a widget that is no scene view `hit` is `"0"` and the rest `""` |
+  | `tags` | the picked node's own `tags:`, a list (empty when none) |
+
+  The main view's pick comes from the host (`Runtime::set_main_view_pick`; the cvcGL host picks
+  its scene as the main view draws it, `main_view:` taken out), a viewport's from its widget
+  (`CustomEdit::context_pick`). A terminal has no scene view, so there they are empty. Every field
+  is always there, so `(get-attr event "node")` never fails. `visible_when:` reading `event` is
+  worked out anew for each menu, never reused from the last one. Outside a menu's items `event` is
+  `nil`.
+- **`id:`** names the menu (`context_menu: { id: <name>, items: [...] }`) so that a document it
+  loads can add to it with `contributes: context_menus: <name>` (§6.3,
+  [roadmap/ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) §4.7): the items of each one that holds
+  `extend.context_menu` follow the menu's own, under a rule and its name, and run in its scope
+  with this menu's `event`. A menu without an id takes items from no one. `scene` is the shell's:
+  the view in a mounted document's scene window opens it with what that document adds, and the
+  main view's menu takes what the document itself adds to `scene`, opening with those alone. A
+  menu opens only when it has items, its own or added.
+- In a `repeat:`, `{i}` reaches its items: each row's menu acts on its row.
+- `(has? "ui.context_menu")` says whether the backend opens them (§5.7): ImGui, FTXUI and
+  tvision. Elsewhere a document with them still loads; no menu opens.
+- **Mechanism:** the core brackets what a `context_menu:` is over with
+  `Backend::begin_context_area` / `end_context_area` (inside `begin_window` for a window's body)
+  and asks `begin_context_menu` after it, the main view's after the whole walk. While the backend
+  says the open menu holds that area's items, the core emits them (`menu_item_action` and the
+  rest). In ImGui the area is one group (the item drawn last inside it stays the last item, so
+  `on_click:` and tooltips are unchanged); a menu §5.28's entries opened on a widget inside it
+  remembers the innermost area, which appends its items to the same popup, and over the area
+  elsewhere the area opens a popup of its own. In FTXUI each widget records its innermost area,
+  and the one context menu holds the widget's entries and keeps the area's items as rows after
+  them. Hosted on tvision (`Options::host_draws_context_menu`), `hosted_context_menu()` hands the
+  menu to the host, which shows it with `popupMenu` and returns the choice through
+  `pick_context_entry`. A viewport's pick key and its `on_pick:` event gained `tags`
+  (space-separated there).
+
+`ariadne_runtime_test`'s `ARightClickMenusItemRunsWithItsEvent`,
+`ARightClickMenuOverAViewportGetsThePickAndItsVisibleWhenReadsIt`,
+`TheDocumentsMenuIsTheMainViewsAndARepeatedGroupsMenuActsOnItsRow` and
+`UiContextMenuSaysWhetherTheBackendOpensRightClickMenus` check the core; `ariadne_loader_test`'s
+`ContextMenusParseOnWindowsGroupsViewportsAndTheDocument` and
+`AContextMenuInTheWrongPlaceOrShapeWarns` the loader; `ariadne_ftxui_test`'s
+`ShiftF10OpensTheMenuAroundTheFocus`, `TheMenuKeyOpensTheWindowsMenu`,
+`ARightClickOpensTheMenuUnderThePointer`, `ShiftF10WithNothingFocusedOpensTheDocumentsMenu`,
+`AFieldInACardOffersItsOwnEntriesThenTheCards` and `AHostedContextMenuIsAModelForTheHost` the
+terminal; `cvcgl_imgui_document_menu` ImGui's right-click, right-drag, long press and Menu key,
+and a text in a card, through its own input; `cvcgl_ariadne_pick` a right-click on a real
+viewport (the node and its tags in `event`) and on the main view; the `context_menu` golden
+(§12) an open menu; and `ari_run_context_menu_ftxui` / `_tvision` Shift+F10, Down, Enter and Esc
+in a tmux pane (`src/ari/tests/context_menu_test.sh`, Linux CI).
+
+### 5.31 The main window: `main_window:`, `front:` and applications' settings pages
+
+*The main window* is the whole window behind every window: the main view, which draws the
+document's `scene:`, unless the document says to show something else there. An outermost
+document says what in a top-level `main_window:` block, and the shell lets the user choose it in
+its Settings window (docs/roadmap/ARIADNE_SHELL.md 4.14).
+
+```yaml
+main_window:
+  bind: shell.settings.main_window   # read from this subtree each frame
+  show: scene                        # the defaults, for leaves the subtree does not hold
+  override: ask
+front: shell.front                   # the application in the main view
+```
+
+The block's literal fields are the defaults for the leaves of the `bind:` subtree, which the
+runtime reads each frame from the state tree, so a change shows at the next frame. A leaf that is
+empty or unset takes the default. A document without settings writes the fields in the block and
+leaves out `bind:`:
+
+```yaml
+main_window:
+  show: gradient
+  gradient: { angle: 135, colors: ["#2b3a55", {color: "#0b0f18", at: 0.8}] }
+```
+
+| Leaf | Values | Default |
+|---|---|---|
+| `show` | `scene`, `image`, `video`, `color`, `gradient` | `scene` |
+| `image.src` (`image:` alone in the block) | a URI (§5.11) or a published image's name | none |
+| `image.fit` | `cover` (the window filled, cropped), `contain` (all of it, the colour around it), `fill` or `stretch`, `tile` (its own size, repeated from the top left), `center` | `cover` |
+| `video.src` (`video:` alone), `video.fit` | a video URI (§5.13); `fit` as `image.fit` | none, `cover` |
+| `video.loop`, `video.muted` | `1` / `0` | `1`, `1` |
+| `color` | a colour as §5.26 writes one (`r,g,b`, `#rrggbb`) | `0.09,0.10,0.12` |
+| `gradient.colors.<i>` | colour `i`, from 0, as many as are set in a row | `#2b3a55`, `#0b0f18` |
+| `gradient.at.<i>` | where colour `i` sits, 0..1 | spread evenly |
+| `gradient.angle` | degrees, as CSS's `linear-gradient`: 0 runs from bottom to top, 90 from left to right | 180 |
+| `override` | `never`, `ask`, `always`: whether an application may take the main window over | `ask` |
+
+- **`scene`** leaves the main view to show, as a document without the block has it. A document with
+  a `main_window:` and no `scene:` of its own keeps the host's own stage (arigl's grid and axes) as
+  its scene.
+- **Every host draws what it can, and the colour stands in for the rest**, so a document never
+  fails over it. The runtime asks the backend's capabilities before it draws: `scene` needs
+  `gl.scene`, `video` a window that is not a terminal (`term`), `image` real pixels
+  (`raster.bitmap`) or a colour terminal's half-blocks (`ui.color`), and `gradient` `ui.color`. A
+  host without `ui.color` draws none of it. What is drawn is mirrored to `ariadne.main_window.shows`
+  (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block, and `front`
+  while an application's scene is in the main view, below), so a settings page can say when the
+  host shows the colour in place of what was chosen.
+- **Every other kind covers the main view.** The host stops drawing it, and its camera stops taking
+  the pointer (`SceneAdapter::show_main_view`); the scene stays realized, its world runs on, and the
+  other views of it still draw. The colour fills the window first, so it shows around a `contain`ed
+  or `center`ed picture, through a picture's transparent pixels, while a picture loads, when it
+  failed, and where a host plays no video.
+- **A gradient** is CSS's linear gradient: a line through the middle at `angle`, as long as the
+  window's corners need, so the first colour reaches one corner and the last the opposite one. It
+  blends in sRGB. Places out of order are moved up to the place before them, as CSS does.
+- **A picture** loads through the picture cache as a `background:`'s does (§5.12), fetched as the
+  document's principal. `tile` and `center` draw it at one picture pixel per display pixel; a
+  picture tiny enough to need more than 16384 tiles is tiled at a multiple of its size.
+- **A video** plays on a player of its own, silent and looping unless the leaves say otherwise, its
+  newest frame drawn as a picture with `video.fit`. It plays only while it is shown.
+- **ImGui** draws it on the background draw list, under every window, ahead of the menu bar. The
+  backend hook is `Backend::draw_main_window(MainWindowDraw)`, the description in
+  [`main_window.h`](../inc/cvc/ariadne/main_window.h) (with the gradient's bands and a picture's
+  quads for each fit, so a backend only draws them).
+- **FTXUI** draws it behind everything, in place of the host's background picture
+  (`FtxuiBackend::set_background`): composed for the screen, each half-block cell the colour, its
+  place's blend, or the picture placed for its fit (a picture pixel per terminal pixel for `tile`
+  and `center`, by the cell size), in real pixels on a kitty, Sixel or iTerm terminal. It is
+  composed again only when what it shows, its picture or the screen's size changes. **tvision**, an
+  FTXUI backend in hosted mode, draws it as its desktop (the background body, window `""`).
+- **Only the outermost document's** block is read. A mounted document's `main_window:` and `front:`
+  are ignored with a warning: it changes what the main window shows only by taking it over.
+
+**Taking the main window over.** `front: <key>` names the key that holds the application in the
+main view, by its id (a `mounts:` entry's `as`, a `load:`'s mount id). Writing it is how an
+application takes the main window over: the main view then draws that application's scene, in
+place of the document's and of the default main window (§6.8, *The main view*). Only an open
+application whose scene this host draws can be named: any other `front:` names is emptied at the
+next frame, with the reason posted, and the verbs below refuse it by name.
+
+- **`(app-request-view "main")`**, from an application's own programs, asks for it, and returns
+  `granted`, `asked` or `refused`. It asks only if it holds `request.main_view` (its `requires:`
+  asks, the loading document grants, §5.7); `override` gives the answer: `never` refuses, `always`
+  grants, and `ask` posts *<name> asks to take over the main window. Click to allow it.*, whose
+  click grants it and holds for the run. A second request while that notice stands posts nothing
+  more; a dismissed notice may be asked again. `(app-request-view "window")` gives the main window
+  back. From the document's own programs it answers `granted` and changes nothing.
+- **`(app-view AS "main"|"window")`** is the document's own (a mounted document's programs get a
+  `PermissionError`): it puts application `AS` in front, or takes it back, whatever `override`
+  says, since that is the user's choice (a menu's *Show in the main view*).
+- Set to `never`, `override` sends an application a request put in front back at the next frame,
+  and leaves one the document put there. Quitting or closing the application in front empties
+  `front:`, so the default comes back.
+- `request.main_view` is read when the request is made, not when the program started: once a
+  grant is withdrawn (SH9's *Permissions...*), the application's next request is refused, a notice
+  still asking for it goes, and if a request put it in front it goes back, as `never` sends it.
+
+**Applications' settings pages.** A document adds pages of its own to the Settings window of the
+document that loads it with `contributes: settings:`, read with it when it loads:
+
+```yaml
+contributes:
+  settings:
+    - page: Display                    # the page's title, after the application's name
+      children:                        # widgets of its own, bound and run in its scope
+        - checkbox: Show the HUD
+          bind: settings.hud
+    - page: Driving
+      section: main_window             # shown only while it is in the main view
+      children:
+        - combo: Camera
+          bind: settings.camera
+          options: [chase, cockpit]
+    - page: Tuning
+      root: settings.tuning            # or a settings: editor over a subtree of its own (§4)
+```
+
+- A page is `children:` (any widgets) or `root:` with what a `settings:` widget takes (`filter:`,
+  `groups:`, `search:`, ...). It is bound, and its handlers run, in the contributing document's
+  scope with its functions, so it reaches only its own keys.
+- **`app_settings: applications`** (or `main_window`; `type: app_settings` with `section:`) is where
+  the loading document shows them: each running application's pages of that section, the
+  document's own first, then the applications in the order they opened, each under its own section
+  titled *<application> — <page>* (a collapsing header in ImGui, a rule and the title elsewhere,
+  `Backend::begin_section`). `main_window` pages show only for the application in front, and the
+  document's own while no application is.
+- A page shows while its application runs, and goes at the next frame after it is quit or closed;
+  its values stay in its state, which a closed application keeps for the run (§6.8), so it shows
+  them again when it reopens. A document alone shows its own pages where it places
+  `app_settings:`.
+- `contributes:` also takes `menus:` and `context_menus:`: items for the loading document's menus
+  and right-click menus (§6.3).
+
+`ariadne_main_window_test` checks each kind's fallback on a terminal and on one without colour,
+FTXUI's cells for a colour, a gradient and a picture, tvision's desktop, and the real `shell.ari`
+in FTXUI (its Settings window, an application's page, the note that the colour stands in); and it
+checks the description's leaves (written, read back, and copied leaf by
+leaf to another app), the literal defaults under a bound subtree, a bad leaf's warning, the
+gradient's stops, line and bands and a picture's quads for each fit, each kind handed to the
+backend (a published picture, a picture by URI once loaded, a video's frame from a registered
+player), a mounted document's block ignored, the override gate (`never`, `always`, `ask` and its
+notice clicked in the bell's menu, `never` sending a requested application back and leaving the
+document's choice), `app-view` refused to a mount, closing giving the main window back, and an
+application's pages while it runs, in front and after it closes and reopens. `cvcgl_ariadne_main_window`
+checks each kind in ImGui's pixels: a colour, a gradient at 90, 0 and 135 degrees, a picture in
+each fit, a video's frame, the main view not drawn under them, and drawn again for `scene`.
+
 ## 6. Composition: include / import / load
 
 Three mechanisms compose documents. They differ in **isolation**, not in how they
@@ -5405,7 +6772,9 @@ fetch:
 token substitution from the `include:`'s `args:`. Units are collected before the body,
 so instantiation is order-free. A name-keyed expansion-stack guard (in `expand_include`,
 [`loader.cpp`](../src/cvc/ariadne/loader.cpp)) refuses recursion and fan-out; an
-unknown unit warns and renders empty. `include:` is the static counterpart of `repeat:`.
+unknown unit warns and renders empty. The `include:` entry is a level of the document's nesting,
+and the unit's widget goes on a level below it (§6.7). `include:` is the static counterpart of
+`repeat:`.
 
 A unit may declare its parameters with defaults in an `args:` map beside its widget keys; the
 include site's `args:` override them, and a `{token}` with neither stays literal. That is how a
@@ -5485,7 +6854,8 @@ fragment as an **isolated module** in a fresh sub-context (its `units:` are its 
 based at its own directory. Guards: a resolved-URI cycle set, a per-chain depth cap
 `kMaxMountDepth = 32`, and a document-wide aggregate cap `kMaxMounts = 256` (checked in
 `expand_load`, [`loader.cpp`](../src/cvc/ariadne/loader.cpp)) that catches the `K^depth` fan-out
-a depth cap alone would miss. The mount id is the explicit `as:`, else it is derived from
+a depth cap alone would miss. The `load:` entry is a level of the document's nesting, and the
+fragment's widgets go on below it (§6.7). The mount id is the explicit `as:`, else it is derived from
 the URI basename, sanitized to a single state segment, with sibling duplicates
 disambiguated `_2` / `_3`. A mounted module is sandboxed to its own state sub-prefix
 (§7) and reaches the parent only through explicitly granted `link:` holes, and calls only the
@@ -5495,19 +6865,111 @@ A module's own programs are its `init:`, its `on_tick:` and its widgets' actions
 from the host goes in the module's own `requires:` (§5.7). The loader
 captures `init:` and `on_tick:` onto the mount wrapper (`Widget::init_script`,
 `Widget::tick_script`), and the runtime runs both at the sub-prefix with the mount's functions:
-`init:` once, `on_tick:` as the mount's own tick resident (§2.3). So a module can own a loop, a
-request poller say, and be tested on its own with `ari test` (§13).
+`init:` once, `on_tick:` as the mount's own tick resident (§2.3). Its `state:` (§5.3), captured as
+`Widget::state_seeds`, is written at the sub-prefix just before its `init:`. So a module can own a
+loop, a request poller say, and be tested on its own with `ari test` (§13).
 
-`on_key:`, `on_pointer:` and `on_signal:` stay the outermost document's. A fragment that declares
-one loads with a warning, and the handler is ignored. Raw input and signals belong to the
-document, not to whatever it mounts: a module that saw every key could read what is typed into
-the parent's fields, and two modules could not both decide what Ctrl-C does. A module reacts to its
-own widgets. When it needs more, the parent handles the event and passes on what the module needs
-through a `link:` hole, which the module's `on_tick:` can read.
+`on_key:`, `on_pointer:` and `on_signal:` are the outermost document's unless a module asks for
+them and its parent grants them. Raw input and signals belong to the document, not to whatever
+it mounts: a module that saw every key could read what is typed into the parent's fields, and two
+modules could not both decide what Ctrl-C does. A module reacts to its own widgets. When it needs
+more, it asks in its `requires:` for a grant token (§5.7), and the `load:` grants it:
+
+```yaml
+root:
+  - load: fe_lab.ari
+    grants: [delegate.keys, {delegate.signals: [SIGTERM, SIGHUP]}]   # what it may take
+    deny: [extend.tray]                                              # ... or not (a default)
+    argv: [--preset, bone]                                           # its command line (§5.6)
+```
+
+- `grants:` lists tokens, or `{delegate.signals: [...]}` and `{net.origin: [...]}` to grant only
+  those signals or origins. With none, the module is granted `extend.tray` and `extend.settings`,
+  as every loaded application has had; `grants: []` gives nothing; `deny:` takes tokens away.
+  A module grants its own loads only what it holds, so a grant never widens down the tree. An
+  unknown token warns.
+- A module that holds `delegate.keys` has its `on_key:` and its `keys:` bindings (at its own
+  `keys.<id>`) run for the keys it has the focus for, `delegate.pointer` its `on_pointer:` for the
+  pointer over its own windows, `delegate.signals` its `on_signal:` for the signals passed on to
+  it (§6.8 says which, and when). Without the token each is ignored with a warning, as before.
+- `argv:` is the module's command line, parsed by its own `args:` block (§5.6).
+
+The parent's input still comes first: its `on_key:` sees every key, and a key one of its `keys:`
+bindings has never reaches a module. The parent can also pass on what the module needs through a
+`link:` hole, which the module's `on_tick:` can read.
 
 A module with a `menubar:` of its own is an application: its bar becomes one menu of the outer
 bar, with Restart and Quit, and its tray icons join the outer tray (§5.25). The loader names it
 by the fragment's `meta.name` (`Widget::app_name`), else by the mount id.
+
+A module adds to the document that loads it in a top-level `contributes:` block
+([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.7):
+
+```yaml
+contributes:
+  menus:                     # extend.menubar
+    File:
+      - { menu_item: Export STL..., on: (export-stl) }
+  context_menus:             # extend.context_menu
+    scene:
+      - { menu_item: Smooth this mesh, on: (smooth-mesh (get-attr event "node")) }
+```
+
+- **Menus** are matched by title: the items join the parent's menu of that title (one straight in
+  its bar), after its own, under a rule and the module's name, which is drawn dimmed and never
+  runs, so a module cannot pass an item off as the parent's. An item runs in the module's scope
+  with its functions, never in the parent's. A title the parent has not got, and every title
+  without `extend.menubar`, goes in the module's own application menu.
+- **Right-click menus** are matched by id (`context_menu: { id: ... }`, §5.30), with
+  `extend.context_menu`, the same way; their items get the menu's `event`.
+- **Alone**, a document adds the same items to its own menus (with no name: they are its own),
+  and a menu title its bars have not got becomes a menu of its first bar.
+- `settings:` adds pages to the parent's Settings window (§5.31).
+
+A document names the settings the modules it loads may change in a top-level `shares:` block
+(ARIADNE_SHELL.md 4.8):
+
+```yaml
+shares:
+  settings:
+    theme: shell.settings.theme      # a module with access.settings finds it at host.settings.theme
+```
+
+- A module holding `access.settings` for a name finds it at `host.settings.<name>` in its own
+  scope, a read-write `link:` hole the runtime plants (§7.4); with `access.settings.read` it is
+  read-only. `grants: [{access.settings: [theme]}]` limits the names. The document's other keys
+  stay out of reach.
+- A name is `[A-Za-z0-9_-]`; a key is the document's own (not empty, not app-root-absolute, not
+  an expression). An entry at or above the key `main_window:` reads `override` from is refused:
+  whether applications may take over the main window is the user's answer.
+- A withdrawn token (§6.8, *Permissions...*) takes its holes away at the next frame.
+
+A module keeps its scene ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.3, 4.4). The loader
+carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mount_scene`,
+[`mount_scene.h`](../inc/cvc/ariadne/mount_scene.h)); its `keys:` are its grants' (above):
+
+- **Its datasets** are bound at its sub-prefix (`<sub>.data.<name>`, relative to its own
+  directory) as it is first drawn, just before its `state:` and `init:`, so `init:` reads their
+  status as a document's does. A dataset whose URI is an argument is not loaded: only the
+  outermost document takes arguments.
+- **Its scene** is realized at its sub-prefix by a host with a scene (§5.18, *Scenes of mounted
+  documents*) and shown in its scene window, a window the loader adds to the module's tree
+  (`tree.ariadne_scene`, titled by its name), shown once the scene is realized
+  (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so, the default; `view: main`
+  puts it in the document's main view once, as its front application (§6.8, *The main view*), and
+  then `<sub>.ariadne.scene` is `main`. A host with no scene warns that it ignores it. A repeated `load:`'s scene is not drawn (each
+  instance would need a scene of its own), with a warning.
+- **Its world** steps on a world clock of its own, at its `clock: hz`, else at the rate of the
+  clock above it (the document's). The clock is the app's, kept by the sub-prefix
+  ([`scene_clocks.h`](../inc/cvc/core/scene_clocks.h): `cvc::scene_clock(app, prefix)` is the
+  clock of the scene at a prefix or the nearest one above it), so its physics, animations and
+  `sim.*` keys (at `<sub>.sim.*`) are its own. It keeps stepping while its scene is drawn nowhere,
+  unless `in_background: hold`: then it stops while its scene window is closed or collapsed and no
+  other view of it is drawn, and goes on when one is. Its `on_tick:` and actions run either way.
+- **Its keys** are carried for when it is granted the keyboard (SH7); they are not bound yet.
+
+To mount documents while the document runs, picked by the user or a program, use a `mounts:`
+slot (§6.8).
 
 ### 6.4 The URI resolver
 
@@ -5560,11 +7022,17 @@ copy (a libcvc checkout's `src/cvc/ariadne`). Each binds state keys a C++ object
 | `wind_controls` | the scene's one wind (`wind.speed`, `wind.dir`, `wind.gustiness`; §5.4 "Wind") |
 | `mesh_tools` | a `mesh_lab` node (§5.4; arg `node`, default `mesh`) |
 | `fe_controls` | an `fe_lab` node (§5.4; arg `node`, default `domain`) |
+| `contour_tiler` | a `contour_lab` node (§5.4; args `node`, default `contours`, `title`, `id` and `slices`, the slice range's slider end): the component picker, the slice range, the tiler's parameters, Tile, Stop and Load, and a progress bar naming the slice pair |
+| `tight_cocone` (`cvc://components/mesh/tight_cocone.ari`) | no node: a point set the app holds, a dataset's geometry (args `source`, default `points`, and `item`, default `geometry`), and Tight Cocone's surface through it ([`tight_cocone.h`](../inc/cvc/geometry/tight_cocone.h), VolumeRover's TightCocone). Run starts `cocone.tight-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `tight_cocone`; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(tight-cocone-step JOB RESULT)` from `on_tick`: it seeds the parameters, and once a run is done puts its surface in the dataset RESULT (arg `result`, default the source) as the output `surface` (`data-put`, §5.17), its counts under `<job>.info.*`; a node with `source: { data: <result>, item: surface }` draws it. `examples/ariadne/documents/tight_cocone_lab.ari` is the demo |
 | `scene_view` | a window holding a view of the scene (the `viewport` widget, §5.18), from a camera of its own or a named one (args `view`, `scene`, `show`, `hide`, `mode`, `camera`, `chrome`, `shadows`, `caption`, `width`, `height`, `title`, `id`) |
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
+| `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
 | `transfer_function`, `transfer_function_editor` | any node's `transfer_function` model (args `node`, `id`): the ColorTable2 editor with histogram / contour spectrum / contour tree layers — see [`TRANSFER_FUNCTIONS.md`](TRANSFER_FUNCTIONS.md) |
-| `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours and Transfer function tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
+| `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
+| `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
 | `chat`, `chat_panel` | a room's chat and direct messages through the chat verbs (args `id`, `title`, `room`); its functions come with the import: call `(chat-ui-step ID ROOM)` from `on_tick` (§5.16) |
+| `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
+| `processes` | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10): the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, steps, what it waits on, memory, and a Kill button (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5) |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
 | `http_cache` | the app's HTTP cache (§10.3): what it holds of its budget, its hits, misses, revalidations and evictions, the budget and the largest entry in MiB, how long a reply that says nothing stays fresh, on / off, and Clear (the bare action `http_cache.clear`). It binds app-root keys (`/sys.net.http_cache.*`), so it shows the same cache in any document; arigl puts it in every one (*Settings > Network cache...*) |
@@ -5590,6 +7058,25 @@ scene:
 
 `camera_controls` and `scene_controls` also ship their widgets without the window
 (`camera_settings`, `shadow_settings`); `viewer_settings` is built from them.
+
+**Parameter panels.** `components/params/` holds a panel for each `cvc::param_table`, generated
+from the table (`cvc::param_panel_ari`, [PORT_SHARED_PIECES.md](PORT_SHARED_PIECES.md)):
+`params/<stem>_panel.ari` has a `<stem>_panel` window and a `<stem>_params` group of the same
+widgets, both taking `keys`, the key root the table's fields sit under. A port's window starts from
+one and puts its own buttons in the `before` and `after` slots:
+
+```yaml
+import: cvc://components/params/seeded_segmentation_panel.ari
+windows:
+  - include: seeded_segmentation_panel
+    args: { keys: graphics.root.children.grid.grid.segment, title: Segment }
+    slots:
+      after:
+        - { button: Segment, on: (state-set "graphics.root.children.grid.grid.request" "segment") }
+```
+
+[`params/INDEX.ari`](../src/cvc/ariadne/components/params/INDEX.ari) lists them with their default
+`keys`. They are checked in, and `param_panel_test` fails when one is not what the generator writes.
 
 The `card` is a generic social or inbox card (§5.11 pictures, slots in §6.1):
 
@@ -5704,6 +7191,360 @@ root:
 `LoadResult::functions` lists the document's functions, and `LoadResult::root.functions` holds the
 same as a `FunctionScope`. A mount's are on its wrapper widget.
 
+### 6.7 How deep a document nests
+
+A document's widgets nest at most `kMaxNesting` levels deep, 256
+([`loader.h`](../inc/cvc/ariadne/loader.h)). Each widget is a level, and so is each `include:`
+and `load:` entry: the unit's widget, or the fragment's widgets, go on a level below the entry.
+A context menu's items and a tab bar's tabs are a level below their widget, as children are. The
+count runs through the whole document, across every unit and every mounted fragment.
+
+A scene counts the same way: each scene node is a level, and so is each `use:` of a prototype
+(§5.18), whose node goes on a level below it. Scenes are parsed after the widgets, so a scene has
+all 256 levels to itself. Written out, a scene's YAML stops it at about 247 nodes (see below);
+through `use:`s of prototypes that `use:` others, the limit is all that stops it.
+
+A load that would go deeper fails (`LoadResult::ok` is false) and builds no tree and no scenes.
+The error is at the first widget past the limit, where it is written: for a widget in an
+`include:` expansion, the same place in the unit, in the unit's own file. It counts the
+`include:` and `load:` entries on the way down, and names each one that goes into another file:
+
+```
+ari: lib.ari:510:9: a widget nested deeper than 256 levels, the most a document may (each widget,
+include: and load: a level; docs/ARIADNE.md §6.7), with 127 include: and 1 load: on the way, by
+way of main.ari:5:9 load: frag.ari, frag.ari:4:5 include: level0 (in lib.ari)
+```
+
+A scene that goes deeper fails the same way, at its first node past the limit; for a node in a
+prototype's instance, that is where the node is written in the prototype:
+
+```
+ari: scene.ari:102:1310: a scene node nested deeper than 256 levels, the most a document may (each
+scene node and use: a level; docs/ARIADNE.md §6.7), with 100 use: on the way
+```
+
+`LoadResult::error_source`, `error_line` and `error_column` hold that place, and `ari validate`
+reports the error there (§14.3). A JSON schema cannot count across files, so the loader does it.
+
+The loader parses a document a level at a time on the native stack, and the limit keeps a load
+inside the smallest stack a host loads on: wasm's 2 MiB (`-sSTACK_SIZE` for ari's browser build,
+arigl web, arigl-web, cyprty and the examples). In MSVC Release the parse takes about 0.9 KB of
+stack a level through `include:`s, 1.1 KB a level written inline and about 2 KB for each `load:`,
+so a document at the limit loads, and draws, on 2 MiB (`ariadne_deep_nesting_test` checks that),
+where the parse alone would go about 2,300 levels deep. A scene level takes about 0.6 KB (0.2 KB
+in wasm), so a scene at the limit loads on less than 192 KiB. The shipped documents nest at most
+11 levels, and their scenes 2. Drawing has no limit of its own: the per-frame walk keeps its place
+on the heap.
+
+Two parts of a load go down a level of YAML at a time rather than a widget or a scene node:
+
+- **yaml-cpp's own parse**, about 0.9 KB a level. It stops at about 500 levels of YAML, which is
+  about 246 widgets written inline (two levels of YAML each): reading a document that deep takes
+  384 to 448 KiB in MSVC Release.
+- **The schema check** (§14.2), about 2.8 KB a level, inside json-schema-validator. It goes at
+  most `kMaxSchemaDepth` levels of YAML deep, 128 (the document, or the `include:` expansion,
+  is level 1). That is ten times the deepest shipped document's 13. A document, library, fragment
+  or `include:` expansion whose YAML goes deeper is not checked. Instead it gets one schema
+  issue, at its first value past the limit: `nested more than 128 levels of YAML deep, the most
+  the schema check goes (docs/ARIADNE.md §6.7): this document is not checked` (for an `include:`
+  expansion, `this widget is not checked`). The load goes on,
+  as it does for any schema issue, and `ari validate` fails the document. The deepest check that
+  runs takes 320 to 384 KiB.
+
+So the most stack a load takes is for a fragment as deep as yaml-cpp reads, `load:`ed at the
+bottom of a 254-level chain: 640 to 704 KiB in MSVC Release, about a third of 2 MiB. Checking
+every level of it took 1.5 to 1.6 MiB. `ariadne_deep_nesting_test` loads each worst case on
+1 MiB: that fragment, a document and a scene as deep as yaml-cpp reads, and a scene at the limit.
+
+### 6.8 `mounts:` — documents mounted on demand
+
+A `load:` is fixed when its document is parsed: its fragment loads at start and stays. A `mounts:`
+slot mounts documents while the document runs, one per child of a state key, loaded when the child
+appears and freed when it goes. The Ariadne shell (`cvc://components/shell.ari`, below) is built on
+it. The design is [ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.2 and 4.11.
+
+```yaml
+root:
+  - mounts: shell.apps                 # one mount per child of shell.apps
+    allow: { bind: shell.allow }       # the URI prefixes that may be mounted; empty: any
+    catalog: { bind: shell.catalog_uris }   # the documents that run as the local principal
+    in_background: { bind: shell.settings.hold_background }   # run, hold, or a key holding one
+```
+
+Each child of the key is an entry:
+
+```
+shell.apps.<id>.uri               the document to mount (relative to the slot's document)
+shell.apps.<id>.args.<name>       its args: substitutions, as a load:'s args: are
+shell.apps.<id>.catalog           1: one of the document's catalog, run as `local` (below)
+shell.apps.<id>.budget.steps      its budget, when not its principal's default (below)
+shell.apps.<id>.budget.time
+shell.apps.<id>.budget.memory
+shell.apps.<id>.background        run or hold: its world while its scene is drawn nowhere
+shell.apps.<id>.grants            the grant tokens it gets, picked from the slot's (below)
+shell.apps.<id>.argv              its command line (§5.6)
+shell.apps.<id>.net_policy        a local application's own network (§10.3 "Per principal"):
+shell.apps.<id>.credential_store    a --net-policy file, a --credential-store and an
+shell.apps.<id>.e2ee_store          --e2ee-store SPEC, read as it opens
+shell.apps.<id>.verbs             the host verbs a sandboxed one may call beyond the safe ones,
+                                    by name (a list, or one string joined by commas; §10.3
+                                    "The sandbox")
+```
+
+and the Runtime writes back `status` (`open`, `refused`, `closed`, or `fetching` while a link's
+document is on its way, §9.4), `error` (why it was refused), `principal`, `name`, `holds` (the
+grant tokens it holds) and `net_origins` (the origins it reaches beyond its principal's), the
+last two comma-separated, and `source.*`: where a link's document came from (§9.4). `<id>` is a state key
+segment (`[A-Za-z0-9_]`, not starting with a digit). `background` is the slot's `in_background:`
+when the entry says neither run nor hold (that a value, or a key holding `hold` or a true value;
+else run). `view` (`window` or `main`) is where its scene is drawn: written, it moves it (*The
+main view*, below), and the Runtime writes it back as it moves. `grants` and `argv` are each a
+value split at spaces (and, for
+`grants`, commas) or a child per item (`argv.0`, `argv.1`, ...).
+
+- **Mounting.** When an entry with a `uri` appears, the Runtime asks its host's loader for the
+  document. The loader resolves and parses it as `load: <uri>` with `as: <id>` and its `args:`
+  would be (`load_mount`, [`loader.h`](../inc/cvc/ariadne/loader.h): the same resolver,
+  component paths and guards, and the `min_libcvc` gate), and keeps nothing: the Runtime keeps
+  what it mounts. Its widgets nest at most 256 levels, counted from its own top as a document's
+  are (§6.7); one that nests deeper is refused with that error. `AppRuntime` gives its Runtime
+  that loader (`Runtime::set_mount_loader`). The
+  mount is at `includes.<id>` under the slot's scope, exactly as a static `load:` would be: its
+  `state:` is written (§5.3) and its `init:` runs as it opens, its `on_tick:` starts, whether or
+  not its windows show. Each mount is
+  an application (§5.25): its menu bar becomes one menu of the outer bar, and one without a bar
+  gets a menu with its commands alone. Both end in Restart, Quit and Close. It is mirrored in
+  `ariadne.apps.<id>` with its `principal`.
+- **Closing.** When the entry goes (or Close in its menu removes it), the mount is quit: its
+  `on_tick:`, its actions and every process under its scope are stopped, its widgets and its
+  budget are freed, and it is no longer an application. Its state stays under `includes.<id>`, so
+  the same entry opened again resumes it, its `state:` not written and its `init:` not run again.
+  An entry whose `uri` or `args` change is closed and the new document opened, its `state:`
+  written and its `init:` run.
+- **Caching and hot reload.** A mount is parsed when it opens and again only when its `uri`, its
+  `args` or one of its files changes: `AppRuntime::reload_if_changed` watches the mounts' files
+  (`Runtime::mount_sources`) beside the document's. A mount parsed again keeps its `on_tick:`
+  resident when the program is the same, as a static `load:` does on a reload.
+- **What may be mounted.** Any local file or URL, unless `allow:` lists URI prefixes (literally,
+  or `{ bind: <key> }`: the key's children's values, or its own). A local prefix is relative to
+  the slot's document. Local paths are compared in canonical form, the form the document's own
+  path has: links followed, and Windows short names such as `RUNNER~1` spelled out. A prefix that
+  ends in `/` matches only under that directory. A refused entry is posted to the feed (§5.24),
+  its `status` `refused` and its `error` saying why.
+- **`requires:` at mount time.** The document goes through the scan a static load's modules go
+  through (§5.7), and where that scan would fail the load or warn, the mount is refused instead,
+  naming what is missing: a `requires:` entry this host lacks, a function a program calls that it
+  does not provide, or `gl.scene` for a document with a `scene:` on a host that draws none. An
+  optional entry this host lacks is not refused: the document said it copes. A mount's scene is
+  drawn as a `load:` module's is (§6.3): realized as it opens, taken down as it closes.
+- **Limits.** At most 256 open mounts and 32 levels of them, as a document's `load:`s.
+- **Grants** (§5.7, ARIADNE_SHELL.md 4.5). The slot's `grants:` (and `deny:`), written as a
+  `load:`'s are (§6.3), is the most any of its applications may get; without one, `extend.tray`
+  and `extend.settings`. An entry's own `grants` picks from it: a token the slot does not grant
+  is left out. What the slot's document does not hold itself is not passed on. A document that
+  requires a token it is not granted is refused, naming it; its entry's `holds` lists what it
+  holds. An entry whose `grants` change is closed and opened again with them, resumed (its
+  `init:` not run again).
+- **Asking the user** (ARIADNE_SHELL.md 4.5). `grants: { grant: [...], ask: [...] }` also names
+  tokens the slot puts to the user when an application asks for them (`grant:` absent: the
+  defaults). A dialog names the application and each token in words, with *Allow*, *Deny* and
+  *Remember*. A required asked token holds the entry at status `asking` (its entry's `asking`
+  lists what it waits for) until the user answers: allowed, it opens with it; denied, it is
+  refused, naming it. An optional one lets it open without, and allowed later opens it again
+  with it, resumed. The answers are kept for the run under `ariadne.grants.<key>` (`allowed`,
+  `denied`, `remember`), per application.
+- **Permissions...** in each application's menu lists what it asked for and what it holds, each a
+  checkbox. Unticked, a token comes off at the next frame: `(has? ...)` answers without it, its
+  input and signals stop, its contributed items leave the parent's menus and its settings holes
+  are cut. `ariadne.apps.<key>.asked` and `.grants` mirror both lists.
+- **Argv** (§5.6, ARIADNE_SHELL.md 4.6). An entry's `argv` is parsed by the document's `args:`;
+  `argv` and `args.*` are published under its sub-prefix before its `init:` runs. A bad one
+  refuses it, with its usage in `error` and in the feed. An entry whose `argv` changes is closed
+  and opened again as a new run, its `state:` written and its `init:` run.
+- **Input and signals** (ARIADNE_SHELL.md 4.6). The document's own come first: its `on_key:` sees
+  every key, a key one of its `keys:` bindings has never reaches an application, and its
+  `on_signal:`, when it has one, takes a signal over. Then:
+  - a key goes to at most one application, the one with the focus, when it holds
+    `delegate.keys` (its `on_key:`, and its `keys:` bindings at its own `keys.<id>`; the release
+    goes where the press went). None goes to an application while a text field outside it has the
+    keyboard (`Backend::item_has_keyboard`), nor while the Keys window waits for a key;
+  - the focus is the application whose window has it (`Backend::window_focused`: in ImGui the
+    focused window; in FTXUI the window holding the focused widget, else the one last clicked or
+    raised; in tvision the desktop's current window): it moves off every application when the
+    focus goes to the document's own window or to none. A program of the document's sets it with `(app-focus AS)`, until the focused window
+    changes. The document reads it at `ariadne.focus` (`includes.<id>`, "" for none);
+  - the pointer over an application's window (`Backend::window_hovered`) goes to its
+    `on_pointer:` when it holds `delegate.pointer`; a button's moves and release go where it went
+    down. Over the main view it goes to the front application's (*The main view*, below), and a
+    press there that no window takes gives that application the focus;
+  - without an `on_signal:` of the document's own, an interrupt (SIGINT, SIGQUIT) goes to the
+    focused application, which takes it over (the host does not end), and a request to end
+    (SIGTERM, SIGHUP, ...) to every application holding `delegate.signals` for it: their handlers
+    run in the next drain, and the host's default still ends the shell. With one, it passes a
+    signal on itself with `(app-signal AS NAME)`.
+
+  A host whose UI takes an event (arigl, where ImGui wants it; `ari`, where FTXUI or tvision
+  used it) posts it with `InputEvent::ui`: never the document's own, it can still reach the
+  application that has the focus or the window.
+  A static `load:` granted the tokens takes input the same way, focused by `(app-focus <its as>)`.
+
+**The verbs.** A document's own programs open and close entries in its first `mounts:` slot:
+
+```
+(app-open URI [AS [ARGS]])  write <slot>.<AS>.uri, and args.<name> from the ARGS dict; return AS.
+                            Without AS an id is made from the URI's name ("counter" for
+                            apps/counter.ari, numbered when taken), and an entry already open on
+                            the same URI is returned as it is
+(app-close AS)              remove the entry: the mount closes at the next frame. #t when there was one
+(app-focus AS)              give the keyboard focus to application AS (an entry of the slot, else
+                            the document's load: of that id), and raise its open windows (SH10);
+                            "" takes it off every one
+(app-signal AS NAME)        pass signal NAME ("SIGTERM") on to AS's on_signal:, when it holds
+                            delegate.signals for it
+(app-info URI)              what a document shows of itself, read without running any of it:
+                            {ok, uri, name, description, icons}, each of its meta.icons as
+                            {src, size}, src a URI against the document's directory; {ok: #f,
+                            error} when it cannot be read. A local document (a file, cvc://,
+                            state://): one from the network gets {ok: #f} until SH13 fetches it
+```
+
+A mounted document's programs get a `PermissionError`: opening others needs a grant
+(`request.open`, SH14). A document with no slot gets a `RuntimeError` (`app-info` needs none).
+
+**The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
+is drawn in its scene window, or in the main view as the document's front application: the one
+its top-level `front:` key names (§5.31, *Taking the main window over*). One application at a
+time; another put there sends the one before back to its window.
+
+- **What is drawn.** The scene's own renderer, the one its scene window draws into a texture,
+  draws into the window's frame instead, the whole window under every window, from the camera
+  its window showed (`<sub>.viewers.main.camera`), which the main view's pointer, wheel and keys
+  then steer. The document's own main view is not drawn under it (one scene, never two), the
+  default main window draws nothing (`ariadne.main_window.shows` is `front`), and its scene
+  window is hidden: its `<sub>.ariadne.scene` is `main` while it is in front, `1` in its window.
+  Moving it moves nothing else: its graph, world, clock and camera are the ones it had, and a
+  world held in the background runs while it is in front.
+- **Who moves it.** `(app-view AS "main"|"window")` (§5.31), the application's menu (*Show in the
+  main view*, *Show in a window*, offered while the document has a `front:` key and the
+  application's scene is drawn), a `load:`'s `view: main` (once, as it is first drawn) and an
+  entry's `view` (when written): the user's choices, which the `override` setting never sends
+  back. An application asks with `(app-request-view "main")` (§5.31). Escape held for a second
+  sends the front application back to its window, whatever anything binds.
+- **What can be in front.** Only an open application whose scene this host draws: on a host
+  without `gl.scene` (`ari` on FTXUI or tvision) none, so `app-view` throws naming `gl.scene`, a
+  request is refused, a `load:`'s `view: main` is warned about, and the main window keeps its
+  colour; an application without a scene is refused the same way, naming why. A `front:` written
+  to any other is emptied at the next frame, the reason posted.
+- **Focus.** A press on the main view that no window takes gives the keyboard focus to the front
+  application; `ariadne.scene_focus` names the scene a host's scene settings act on (arigl's
+  Settings: shadows, grid, axes, box): after a press on the main view the front application's
+  (`includes.<id>`; "" the document's own), and an application's whose window takes the focus
+  while its scene is drawn. Opening a menu moves neither.
+
+**Principals and budgets.** Every mount runs as a principal, from where its bytes came: `local`
+for a `cvc://` or `state://` document and for a local file that is the document's catalog's,
+`remote:<scheme>://<host>` for one from the network, and `file:<its directory>` for any other
+local file. A local file is the catalog's when the slot's `catalog:` lists it (a URI, or a prefix
+ending in `/`) or its entry's `catalog` flag is true; the shell sets the flag on what it opens from
+its catalog, and `catalog:` covers the catalog's documents opened any other way. Neither makes a
+document from the network `local`. The slot's document writes both, and a mounted document cannot
+write outside its own scope (§7.4), so it cannot make itself `local`. The principal is decided as
+the entry opens. An entry whose flag changes while it is open is opened again as its new
+principal, its state kept and its `init:` not run again; one that `catalog:` lists as well keeps
+its principal and runs on. Its programs and widgets reach the network, its credentials, the
+end-to-end keys and sign-ins as that principal (§10.3 "Per principal"). Each mount has a budget
+for its programs, counted over every process
+whose scope is under it (the mount's actions, its `on_tick:` resident, what they spawn and fork):
+
+| | `local` | `file:`, `remote:` |
+|---|---|---|
+| steps a frame | 100000 | 20000 |
+| seconds of evaluation a frame | 0.025 | 0.005 |
+| memory held | 256 MB | 64 MB |
+
+(`Runtime::default_mount_budget`). The defaults were settled against the shipped examples: the
+example documents' programs, run mounted, use at most a few hundred steps and well under a
+millisecond a frame. An entry's `budget.steps`, `budget.time` and `budget.memory` replace them (0:
+no limit). A frame that spends a mount's steps or seconds, or a mount holding more memory than its
+cap, holds its processes: each waits for the next frame, as `(await)` parks it, and none is
+killed for it. The others run on. The scheduler does it (`frame_account`,
+[`process.h`](../inc/cvc/state/state_exec/process.h): `execute_options::account`, a spawned or
+forked child keeping its parent's). A mount's memory is its processes' heap shares, which the
+scheduler measures for a process under an account with a memory cap (`(inspect)`'s
+`heap_memory`), summed by the Runtime four times a second. A sandboxed mount's state on the tree
+counts too: each node's name and value and 256 bytes for the node, weighed once a second, links
+not followed (a granted hole is its parent's, a dataset the store's), and more than 20000 nodes
+weighs more than any cap (`sandbox_state_bytes`). A mount held every frame for 3
+seconds posts a notice: *Counter is using all the time it is allowed. Click for Allow more,
+Quit or Restart.* Its click opens the Budgets window, whose Allow more doubles the mount's
+budget in its entry. The mirror carries each mount's share,
+`ariadne.apps.<id>.budget.{steps, max_steps, time, max_time, memory, max_memory, held}` (its last
+frame's), which the Processes window (§6.5) shows. A static `load:` keeps sharing its document's
+budget.
+
+`Runtime::mounts()` lists the mounts as they stand, for a host or a test.
+
+**The shell.** `cvc://components/shell.ari` runs a catalog of documents as applications:
+
+```
+ari run cvc://components/shell.ari --catalog <prefix>/share/libcvc-examples/ariadne/documents/shell_apps.json
+ari run cvc://components/shell.ari --catalog shell_apps.json --open counter,json_feed
+arigl --shell                         # on the examples' catalog, in arigl's window (§9)
+```
+
+`--catalog` is in the format arigl's gallery reads (`{"demos": [{slug, title, desc, doc}]}`,
+each `doc` relative to the catalog; an entry without one is left out). It is a `data:` entry
+whose uri is the argument (§5.17). Nothing in it loads until it is picked: the Apps menu lists
+the entries by icon and title, and the Launcher window lists them with Open and Close and each
+one's state. Picking an entry that is open brings it to the front (`(app-focus)`: the keys go to
+it and its windows are raised). `--open` opens entries at start: a slug opens that catalog
+entry, anything else (a document's absolute path or a URI) a document from elsewhere. The
+catalog's documents run as `local`; any other document opened by `(app-open)` runs as `file:` or
+`remote:`. The applications opened from elsewhere are listed in the Apps menu too, under a
+separator, while they run (`shell.others.<k>.{id, uri, title}`, `shell.others` their count), and
+closing one takes it off. It includes the Processes window
+(§6.5). `examples/ariadne/documents/shell_apps.json` lists the example documents without scenes
+(`tray_demo`, `json_feed`, `apps/counter`). For the Apps menu, a `menu_item:` whose label is an
+expression is worked out each frame on the read lane, as a text's bind is:
+
+```yaml
+- menu_item: '(state-get "shell.catalog.{i}.title")'
+  icon:
+    bind: shell.catalog.{i}.icons
+  repeat: (int (state-get "shell.catalog"))
+  on: (shell-open {i})
+```
+
+**Icons** (ARIADNE_SHELL.md 4.9, SH10). A document names its icon at several sizes, as a web page
+names its favicons, each `src` relative to the document:
+
+```yaml
+meta:
+  name: Counter
+  icons:
+    - { src: ../icons/counter-16.png, size: 16 }
+    - { src: ../icons/counter-32.png, size: 32 }
+    - { src: ../icons/counter-64.png, size: 64 }
+```
+
+A host reads them without running any of the document: `(app-info URI)`, or `read_app_info` in
+C++ ([`loader.h`](../inc/cvc/ariadne/loader.h)). An action `menu_item:` takes `icon:`:
+
+- a picture, as a button's (§5.27): a URI, a published image's name, or an expression;
+- an icon set, as a list of `{src, size}` written as `meta.icons` writes them (each `src` against
+  the document's directory), or `{ bind: KEY }`, a set a program wrote at `KEY.0`, `KEY.1`, ...,
+  each with `src` and `size`, ended by an empty `src`. The shell writes each catalog entry's at
+  `shell.catalog.<i>.icons` from `(app-info)`.
+
+The backend draws it before the label, a line tall (`Backend::menu_item_with`, a `MenuItemLook`).
+Of a set it draws the smallest icon at least as large as the line (its height times the display's
+scale, `Backend::menu_icon_px`), scaled down, or the largest, scaled up, when none is that large
+(`choose_icon`, [`app_icons.h`](../inc/cvc/ariadne/app_icons.h)). A set with no icon (an empty
+list, a key nothing wrote) draws a tile with the label's first letter, as does one whose picture
+is still loading or failed. ImGui draws them (`menu.icon`, §5.7). A backend that draws no
+pictures in a menu, the terminals among them, shows the label alone, where it would be with no
+`icon:`.
+
 ## 7. State prefix and mount scoping
 
 ### 7.1 The one bind rule
@@ -5722,7 +7563,8 @@ Widgets and scene binds use the same rule, which is why a widget `bind:` and a s
 
 **Grid sizes (§11.4).** A grid the user can resize keeps its sizes under its id, the way a
 window keeps `tree.<id>.geometry`: a row split's pane heights in `tree.<id>.tracks`, a
-resizable table's column widths in `tree.<id>.columns`. A grid's id is its `id:`, else its
+resizable table's column widths in `tree.<id>.columns`. A `type: table` (*Tables* in §5.3) is
+such a grid: its columns' widths persist the same way, under the table's id. A grid's id is its `id:`, else its
 `label:`, else one the walk makes from where the grid sits in the document (`~0_2_1`, the child
 index at each level), so two unnamed grids in one window never share a backend table or a key.
 That id moves when the document's structure above the grid changes, so give a grid whose sizes
@@ -5766,7 +7608,7 @@ A mounted module is sandboxed to its sub-prefix. Access to the parent's state is
 - scalar `name: target` grants read-write;
 - map `name: {to:, mode: ro|rw}` **fails closed** — only an exact `"rw"` mode is
   writable (`expand_load`, [`loader.cpp`](../src/cvc/ariadne/loader.cpp)); anything else is
-  read-only. A hole whose name starts with `/` is rejected.
+  read-only, a missing mode too. A hole whose name starts with `/` is rejected.
 
 At reconcile, `wire_holes` ([`ariadne.cpp`](../src/cvc/ariadne/ariadne.cpp)) plants a
 transparent link at `resolve_bind(sub_prefix, name)` pointing to
@@ -5886,7 +7728,7 @@ standalone configure refuses an SDK without gRPC. For a build of your own, gRPC 
 `cvcpkg install grpc protobuf --prefix <p>`, with `<p>` on `CMAKE_PREFIX_PATH`.
 
 ```
-arigl run      [--terminal] [flags] doc.ari [document args...]
+arigl run      [--terminal] [--world-thread] [flags] doc.ari [document args...]
 arigl snapshot --png out.png [flags] doc.ari [document args...]       # offscreen window frame
 arigl snapshot --mp4 out.mp4 --seconds S [flags] doc.ari [...]        # the scene running, recorded
 arigl snapshot --terminal [--ansi] [--png scene.png] doc.ari [...]    # a terminal frame as text
@@ -5900,6 +7742,29 @@ with `--terminal`). In both modes it routes OS signals to `on_signal:` and exits
 for one the document does not handle. A snapshot's frames run at `--fps` (20 by default),
 so a live stream delivers into them; in a window the scene clock steps a fixed 1/30 s a
 frame rather than the wall time, so its frames are reproducible.
+
+**`--world-thread`** (`arigl run` in a window, native builds): the scene's world (its physics and
+its vehicles' navigators) steps on a thread of its own, in a local server-role holon
+(`cvc::ariadne::world_worker`), rather than on the frame's. The holon's clock follows the scene's
+tick for tick, one quantum at a time, so the world takes the same steps in the same order. The
+frame holds the world's lock from its start to its end: it pumps the document, publishes what
+the worker ran (the `physics.stats` and vehicle keys are written on the frame's thread, as
+always), and draws the bodies from the poses the worker captured; the worker steps while the
+frame renders and waits. A world further behind its clock than the scene allows holds the clock,
+so it runs slower than its speed rather than further behind, as it would on the frame's thread.
+How far is a setting, `scene: clock: { max_lag: <s> }`: seconds of world time at 1x, growing with
+the speed as the clock's catch-up does (by ceil(speed) past 1x), more than 0 and at most 10;
+0.25 s (`cvc::kSimCatchup`) by default. A world the holon can't take (no Jolt, a build without
+threads) stays on the frame's thread, and arigl says so once. Snapshots, `--terminal`, the
+browser (single-threaded or not: its main thread must not wait on a worker's step, so arigl says
+so and ignores the flag), the headless hosts, the gym and arisrv step on their own thread as
+before, bit for bit. On the frame's thread (arigl without the flag, snapshots, `--terminal`, the
+browser, the headless `AppRuntime`) `max_lag` is the catch-up one frame may run (the clock's stall
+guard: a stall's time past it is dropped and counted in `sim.dropped`), so the same document
+bounds its world's lag the same way on each of them. The gym runs the steps it is asked for, and
+the relay keeps its holon's own catch-up. It is the fleets roadmap's D3
+([FLEETS_AND_NIGHT_ROADMAP.md](roadmap/FLEETS_AND_NIGHT_ROADMAP.md)), and OW7's first part
+([ARIADNE_WORLDS.md](roadmap/ARIADNE_WORLDS.md) §18.2).
 
 **The camera from the command line.** The main view's camera is state under
 `viewers.main.camera` (`CameraController.h`): `mode` (0 orbit, 1 fly, 2 track, 3 map), the orbit
@@ -5961,8 +7826,23 @@ The cvcGL examples
 (`ariadne_hello`, `ariadne_stream`, `ariadne_conference`, `ariadne_terminal`) still build;
 `arigl` is meant to replace them once it does everything they do.
 
-**A gallery of documents.** With `CVC_ARIGL_GALLERY` naming a catalog of demos (JSON,
-[`src/arigl/gallery.h`](../src/arigl/gallery.h)), `arigl run`'s menu bar is its own and the same
+**The shell, in place of the gallery** (ARIADNE_SHELL.md SH10). `arigl --shell [catalog]
+[shell args...]` (or `arigl run|snapshot|check [flags] --shell ...`) runs the Ariadne shell,
+`cvc://components/shell.ari` (§6.8), on a catalog of documents in the gallery's format: the
+catalog named, else `CVC_ARIGL_GALLERY`'s, else the examples' installed one
+(`<prefix>/share/libcvc-examples/gallery.json`). Its Apps menu lists the documents with their icons
+and loads one only when it is picked; several run at once, each in its scene window, and Close
+frees one until it is picked again. What follows the catalog is the shell's own (`--open
+SLUG,...`). Natively, `CVC_ARIGL_GALLERY` naming a catalog makes `arigl run` and `snapshot` of a
+document open the shell on that catalog, with the document opened as one of its applications: its
+catalog entry when the catalog lists it, else as a document from elsewhere. A document given
+arguments of its own, or a component library without the shell, runs on its own as before, with a
+note. The catalog's entries that are programs (`program:`), not documents, are not in the shell's
+menu.
+
+**A gallery of documents, in the browser.** The browser gallery still runs the gallery mode, until
+it moves to the shell too. With `CVC_ARIGL_GALLERY` naming a catalog of demos (JSON,
+[`src/arigl/gallery.h`](../src/arigl/gallery.h)), arigl-web's menu bar is its own and the same
 for every document: **Demos**, **Document** (the document's own menus, as submenus) and
 **Settings** (the scene's shadows, grid, origin axis, bounding boxes and extent labels, which
 `arigl` without a gallery adds after the document's menus). Settings' *Controls...* and the
@@ -5972,8 +7852,8 @@ writes `ariadne.scene` (`1` or `0`) under the document's prefix, and the items'
 notifications* alone, and *Network cache...* while the network is on: it opens the `http_cache`
 component (§6.5), the settings window of the app's HTTP cache (§10.3), which arigl puts in every
 document, closed, in a window and in `--terminal` alike. A demo picked from Demos that is a
-`.ari` document loads in place of the running one, in the same window; any other demo opens on
-its own (its page in the browser, its program natively). That is how the examples' browser gallery runs every `.ari` demo in one app
+`.ari` document loads in place of the running one, in the same window; any other demo opens its
+page. That is how the examples' browser gallery runs every `.ari` demo in one app
 (`<gallery>/arigl/?doc=<name>`). The catalogs come from `examples/web/demos.json`: the build tree
 and the `libcvc-examples` install get one (`share/libcvc-examples/gallery.json`), and the browser
 gallery writes one for what it deployed.
@@ -6216,8 +8096,9 @@ event wait that yields with `emscripten_sleep`. Both pages are in the gallery.
 
 What differs from a real terminal:
 
-- The loop yields with `emscripten_sleep`, so the build links `-sASYNCIFY`. A hidden
-  tab throttles timers, which slows redraws and `on_tick`.
+- The loop yields with `emscripten_sleep`, which suspends `main` under JSPI (`-sJSPI`, so the
+  page needs a browser with it: §9.4). A hidden tab throttles timers, which slows redraws and
+  `on_tick`.
 - Ctrl-C reaches the document's `on_signal:` as SIGINT, as in a terminal. Only keys
   the browser lets a page see get through: Ctrl-W / Ctrl-T / Ctrl-N belong to the
   browser. Ctrl-Z is ignored, because a page has no job control.
@@ -6268,7 +8149,8 @@ through; `pycvc_gl.ariadne`, its first name, is the same module. The programs in
 | [`hello.py`](../examples/ariadne/python/hello.py) | `ariadne_hello` | a button calls a Python function, another raises an event Python handles; Python writes the document every frame |
 | [`data_feed.py`](../examples/ariadne/python/data_feed.py) | `ariadne_stream` | Python pushes two plotted series, a table, a numpy picture, a live video stream and a learning run on a log-y `chart:` (three series, a band, a gap, markers, a play-head), and reads the document's controls |
 | [`form.py`](../examples/ariadne/python/form.py) | `nav_compute` | a two-way form: a function returns a dict the document writes with `state-set-tree`, an async function runs a Monte Carlo while the UI keeps drawing, a watch recomputes a preview |
-| [`nav.py`](../examples/ariadne/python/nav.py) | `nav_convoy`, `nav_city_drive` | a Python loop drives Humvees on a `cvc::nav` sim_world (pycvc) through Austin, or a block city when its bundle is not installed: true-scale models, routes planned for their turning radius, Jolt physics or nav's kinematic bicycle (the Plant combo), a chase or overview camera, readouts and a map picture |
+| [`nav.py`](../examples/ariadne/python/nav.py) | `nav_convoy`, `nav_city_drive.ari` | a Python loop drives Humvees on a `cvc::nav` sim_world (pycvc) through Austin, or a block city when its bundle is not installed: true-scale models, routes planned for their turning radius, Jolt physics or nav's kinematic bicycle (the Plant combo), a chase or overview camera, readouts and a map picture |
+| [`coph.py`](../examples/ariadne/python/coph.py) | (none) | CoPH's crossing demo on pycvc's `NavCophFleet`, libcvc's C++ CoPH with no torch: two learners cross a maze with doors, a few CoPH ticks a frame, sharing packets or not (the Packets checkbox); a top-down picture, each agent's version, policy and energy account, and its distance to goal. No `scene:`, so it runs headless, and in a browser on ariglx-web (`?src=coph.py`) |
 
 Each takes `--offscreen` (GL with no window), `--headless` (no GL), `--frames N` and
 `--png PATH`; off a window it presses its own buttons and prints what the document shows.
@@ -6282,8 +8164,9 @@ and runs headless too. [CARS.md](CARS.md) describes it.
 `nav.py` finds Austin with `pycvc_gl.scenes.find_scene()` (`$CVC_NAV_BUNDLE`, else
 `<prefix>/share/cvc-scenes/austin_south`: `cvcpkg install scene-austin-south-small
 vehicle-humvee`) and the Humvee with `find_vehicle_model()`. `pycvc_gl.vehicle.VehicleModel`
-makes a glTF vehicle +X forward, +Z up and true to scale (as the C++ demos'
-`load_vehicle_template` does), and `seat_transform` / `body_transform` place it from a heading or
+makes a glTF vehicle +X forward, +Z up and true to scale with cvcGL's own fit
+(`pycvc_gl.fit_vehicle_geometry`, as a world vehicle's model look is fitted), and
+`seat_transform` / `body_transform` place it from a heading or
 a physics body's pose. Its planning grid is `pycvc.nav_world_rasterize(city.world(), rows, cols,
 ...)`, cvc::nav's rasterizer (no VTK), which also gives the terrain's height at each sample
 (`pycvc.nav_world_grid(world, cell)` is the same grid walled at its edge, with its signed distance
@@ -6374,8 +8257,8 @@ it (meshes, markers, paths, fields), and `host.frame_bounds(lo, hi)` aims the ca
 **Modes.** `"window"` needs a display. `"offscreen"` renders into an offscreen window: a capture,
 or CI on a software GL (VTK picks GLX, EGL or OSMesa at run time; the ImGui overlay needs GLX, so
 CI runs it under Xvfb, see `pycvc-linux` in ci.yml). Its scene and UI clocks step by each frame's
-`dt`, so its frames are reproducible. A view whose shorter side is under 700 logical pixels
-starts with the windows hidden, as on a phone (§5.14), so captures use 1024 x 768 or more. `"headless"` has no GL at all: a `pycvc.AriApp`, an
+`dt`, so its frames are reproducible. A small view lays its windows out as on a phone (§5.14),
+so captures use 1024 x 768 or more. `"headless"` has no GL at all: a `pycvc.AriApp`, an
 `AppRuntime` with no backend and no scene. The document's `init:`, residents, actions, host calls
 and state all run, but nothing is drawn, so a computed `bind:` is never evaluated, a `scene:` is
 dropped with a warning, and a document that `requires: gl.scene` does not load. Tests and CI use
@@ -6457,9 +8340,69 @@ they do on disk ([`web_document.h`](../inc/cvc/ariadne/web_document.h),
 document must be on the page's own origin. The page's `ariadne.config.json` names the
 document, any other origins it may come from, the host flags (the network flags `--net` and `--net-allow`, ...), and
 the extra data files to fetch; both pages read the same file. The URL can only add document
-arguments. A failed load shows what the runtime printed: an error page in arigl-web, the
-terminal itself in `ari.html`. [CVCGL_WASM.md](CVCGL_WASM.md#arigl-web-the-stock-browser-host)
+arguments. A download that breaks off (the module, its Python zip, the document or a file it
+names) is fetched twice more past the browser's cache (`cache: 'reload'`); one that still breaks
+fails the load with its name and how much of it arrived. A failed load shows what the runtime
+printed: an error page in arigl-web, the terminal itself in `ari.html`. [CVCGL_WASM.md](CVCGL_WASM.md#arigl-web-the-stock-browser-host)
 has the details, the sizes, and what wasm-mt needs.
+
+**Which browsers.** Every browser build (arigl-web, `ari.html`, ariglx-web, and the gallery's
+demos and `arigl_term`) is built with wasm exceptions and JSPI (JavaScript Promise Integration),
+with no Asyncify fallback ([WASM_JSPI_EXCEPTIONS.md](roadmap/WASM_JSPI_EXCEPTIONS.md)). They
+run in Chrome 137, Firefox 153 or Safari 27, or later. On an iPhone or iPad every browser,
+Chrome and Firefox included, is WebKit, so there they need iOS 27 (iPadOS 27). Each page checks
+for JSPI (`WebAssembly.Suspending` and `WebAssembly.promising`) before it fetches anything of
+the module. Without it, the page says what the browser needs, in place of a load that would
+fail part way: those versions, or iOS 27 on an iPhone or iPad (told by the user agent, and an
+iPad's Mac user agent by its touch screen), and the browser's own user agent.
+`window.ariadneWeb.state` is then `unsupported` and `ariadneWeb.needs` holds the text.
+`arigl_web_smoke.mjs` checks the gate in headless Chrome with `WebAssembly.Suspending` deleted
+before the page's script runs, as Chrome, on an iPhone and on an iPad.
+
+**Packed** (`.aria`, docs/roadmap/ARIADNE_SHELL.md 4.12): `ari pack DIR` writes `DIR.aria`, a zip of
+every file under the directory (names starting with `.` and links left out) and `aria.manifest`:
+the entry document (`main.ari`, or the directory's one `.ari` at its top, or `--entry`), its
+`meta` (name, version, description, `icons`), and each file's SHA-256, size and path, written as
+world-pack index lines (OW5k, `world_pack.h`), so one checker serves both. It prints the
+manifest's SHA-256: a link pins the archive with `#sha256=<it>`. `--sign KEYFILE` adds
+`aria.sig`, an Ed25519 signature over the manifest by a signing key of the publisher's own
+(`ari pack --new-key KEYFILE` makes one and prints its public key, for the account that lists
+it; never the end-to-end identity key), and `--publisher` names that account in the manifest.
+The pin and the signature cover the manifest and the manifest covers every file, so packing the
+same files again with another compressor changes neither. `ari pack --check FILE.aria [--pin
+SHA256]` reads an archive as the shell does. The reader is strict ([`aria.h`](../inc/cvc/ariadne/aria.h)):
+the archive holds exactly the manifest's files, the manifest and the signature; no absolute
+path, `..`, link, directory, duplicate name (also told apart only by case), name a Windows disk
+cannot hold, byte outside what the central directory lists, encryption, data descriptor, zip64
+or comment; each file's size is checked before it is inflated and its SHA-256 after; the total
+size (512 MiB) and the file count (4096) are capped before anything is inflated; and the
+manifest is checked against the pin before it is parsed.
+
+**From a link** (a shell's `mounts:` entry, natively; ARIADNE_SHELL.md 4.12, SH13): an entry
+whose `uri` is `https://...` (or `http://` to localhost, for tests) is fetched on a thread of its
+own, its `status` `fetching` meanwhile, and opened from a cache per principal and content hash
+([`doc_link.h`](../inc/cvc/ariadne/doc_link.h)). The reply's media type decides what it is
+(`application/vnd.cvc.ari+yaml`, `application/vnd.cvc.aria+zip`); a generic one
+(`application/octet-stream`, `text/plain`, none; a YAML type for an `.ari`, a zip type for an
+`.aria`) leaves it to the path's extension; anything else is not a document and is refused. An
+`.ari` is fetched with the files it names relative to itself, from its own origin only, as the
+browser fetches a served set; an `.aria` is read strictly as above. A fragment
+`#sha256=<hex>` pins the `.ari`'s bytes or the `.aria`'s manifest, and bytes that do not match
+are refused; a pinned link already in the cache opens from there at once, its pin checked again,
+with nothing fetched; an unpinned one is fetched every time it is opened. The cache is
+`CVC_ARIADNE_DOC_CACHE`, else `%LOCALAPPDATA%\cvc\cache\ariadne-docs` or
+`$XDG_CACHE_HOME/cvc/ariadne-docs` (`~/.cache/...`), one directory per principal and one per set
+in it, capped at 1 GiB (the sets used longest ago go first); a host sets another with
+`AppRuntime::set_doc_cache`. Fetching needs the host's network on (`--net`), and reaches the
+link's own origin whatever the launcher's allowlist says. The document runs as
+`remote:<origin>` (§6.8), its fetched set recorded as its principal's files
+(`ScopePrincipal::files_root`). The entry's `source.kind` (`ari`, `aria`), `source.url`,
+`source.pinned`, `source.sha256`, `source.signature` (`unsigned`, `verified`, `retired`,
+`unbound`, `unchecked`; a `wrong` one refuses the archive), `source.signer`, `source.publisher`
+and `source.from_cache` are what the shell's badge shows (SH14). A signature is `verified` when
+the manifest's publisher lists the key (`AppRuntime::set_publisher_keys`, the account's list),
+`retired` when they list it as rotated out, and `unbound` when it is valid but no account lists
+it.
 
 A path the document hands a scene source or a data reader (`source: { file: ... }`) is
 relative to the working directory, not to the document. The browser shell runs in the
@@ -6837,6 +8780,9 @@ on_tick: |
   - Writes reach clients in the order a program makes them. So a live view can watch one key:
     write a section's fields, then its `rev`, and a client holds those fields by the time it
     sees `rev` move.
+- **`server: leave_grace_s:`** is how long the relay keeps a departed participant's subtree in the
+  room tree, in whole seconds (default 300; 0 removes it as its connection ends). One that joins
+  again in time finds what it published still there. `arisrv --leave-grace-s` overrides it.
 - **Rasters.** `(raster-open (dict ... "mirror" "fog.tint"))` with `fog` published keeps its frames
   where every client is sent them; a subscribing client's node wears it with
   `material: { texture: { stream: fog.tint } }` (§5.4, "Live textures").
@@ -6880,14 +8826,16 @@ on_tick: |
   world:
     avatars:
       archetypes:                  # every avatar has the first, for now
-        person: { body: { mass: 70, width: 0.5, height: 1.7 }, controllers: [walker@1] }
+        person: { body: { mass: 70, width: 0.5, height: 1.7, density: 985 }, controllers: [walker@2] }
       policy:
         max_speed: 4.0             # the veto: the fastest an intent may ask for (m/s)
         allow_vertical: false
         energy: { enabled: true, force_max: 840, power_max: 1200, power_rest: 300,
                   reserve_max: 30000, transport_cost: 0.2, empty: rest, recover_fraction: 0.25 }
-    controllers:                   # walker@1 is the one kernel this build runs
-      walker@1: { kernel: walker, version: 1, params: { walk_speed: 2.0 } }
+    controllers:                   # walker@2: walker@1 on land, wading and swimming in water
+      walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, wade_depth: 0.3,
+                  swim_depth: 1.2, wade_slow: 0.6, swim_speed: 1.0, swim_sprint: 1.8,
+                  swim_force: 300, dive_speed: 0.8, climb_height: 0.6, swim_cost: 0.8 } }
   ```
 
   - **Each key left out keeps the default**, which is the block above. Archetypes, when given,
@@ -7599,9 +9547,81 @@ resolve. With them the host ([`net_host.h`](../inc/cvc/ariadne/net_host.h), `ena
 - **keeps credentials across runs with `--credential-store`.** A plain name (`nicotina`) is a
   file of that name in the user's config directory: `$XDG_CONFIG_HOME/cvc/credentials` or
   `~/.config/cvc/credentials`, `%LOCALAPPDATA%\cvc\credentials` on Windows. Anything else
-  is a path. The file holds one `<name> <origin> <token>` line each, written owner-only (0600
-  in a 0700 directory) and replaced whole on each change; the host refuses to read one that
-  another user owns or that others can read. In a browser credentials live in memory only.
+  is a path. The file holds one `<principal> <name> <origin> <token>` line each (below; the
+  principal percent-encoded, so a directory with a space in it stays one word), written
+  owner-only (0600 in a 0700 directory) and replaced whole on each change; the host refuses to
+  read one that another user owns or that others can read. A line of three words, as a file
+  written before principals were kept holds, is the `local` principal's, and the next change
+  writes it in the new form. In a browser credentials live in memory only.
+
+**Per principal** ([`principal.h`](../inc/cvc/ariadne/principal.h); the shell, docs/roadmap/
+ARIADNE_SHELL.md 4.12). Everything above is the launcher's, and belongs to the `local` principal:
+the outermost document and what it loads. A document mounted in the shell runs as a principal
+fixed when it is mounted, from where its bytes came: `local` for one the launcher or the catalog
+named, `file:<its directory>` for another local file, `remote:<its origin>` for one fetched over
+the network. The host checks each request against the principal of the program that makes it,
+which the scope it runs in names, and binds its verbs to that principal's network:
+
+| | allowlist | credentials | end-to-end keys | sign-ins |
+|---|---|---|---|---|
+| `local` | the launcher's | the launcher's store | the launcher's `--e2ee-store` | its own |
+| a local application with a network of its own | its `net_policy` (else the launcher's) | its `credential_store` (in memory when it names only a policy) | its `e2ee_store` (else the launcher's) | its own |
+| `remote:<origin>` | its origin, and the origins it was granted | its own, in the launcher's file under its principal | its own, in memory | its own |
+| `file:<dir>` | only the origins it was granted | as `remote:` | as `remote:` | its own |
+
+So a credential is kept as (principal, name, origin, token), and a request naming `txwtf` finds
+only its own principal's: a document fetched from a post and mounted beside nicotina cannot post as
+the reader by naming nicotina's credential, nor reach an origin nicotina may. `(net-auth-clear)`
+clears its own principal's, `(net-allowed? URL)` answers for it, a WebSocket handle is its
+opener's alone, and `(fetch URL)` of an http(s) URL is held to its own allowlist before the
+launcher's. A picture, a video or a Save that a mounted document's widget names with `auth:` is
+fetched with that document's principal's credential, on its allowlist. A sign-in kept under
+another principal is not posted to `oidc#NAME`, which any program can read: it reports at its
+status path and through `(oidc-status NAME)`. The shell gives a local application its own network
+with `shell.apps.<as>.net_policy`, `.credential_store` and `.e2ee_store`, as `bin/nicotina` passes
+`--net-policy fleet.policy --credential-store ...` today; a policy file that does not load refuses
+the mount. A sandboxed principal may name none of them. `data:` entries are not split yet: they
+read over the launcher's allowlist, into one store the documents share.
+
+**The sandbox** ([`sandbox.h`](../inc/cvc/ariadne/sandbox.h); docs/roadmap/ARIADNE_SHELL.md 4.12,
+SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it asks for:
+
+- **Host verbs and functions.** It keeps the DSL's own builtins and intrinsics and a short list of
+  host verbs that reach nothing beyond it (`sandbox_safe_verbs()`: `has?`, `notify` and
+  `notify-clear-all`, the `raster-*` verbs, the mount verbs, which refuse for a mounted document
+  anyway, `app-request-view`, which its `request.main_view` token and the document's override
+  answer (§5.31), and the network verbs above, bound to its own origin). Every other host verb or
+  function raises a `PermissionError` naming it and the principal: `quit`, the `data-*` verbs,
+  `file-pick`, `clipboard-set`, `open-url`, `http-upload`, `save-url`, the `oidc-*` and `e2ee-*`
+  verbs, the feed's other verbs, anything a host or extension registered. `(has? NAME)` is false
+  for them, and a required one in its `requires:` refuses the mount, named; an optional one does
+  not. The shell grants one by name in the entry's `verbs`; a mount inside a sandboxed document
+  gets no verb that document lacks.
+- **Processes.** `(ps)` and `(inspect)` show only the processes under its own scope; `(kill)`,
+  `(pause)` and `(resume)` of another's raise. At most 64 of its processes may be live at once
+  (`(spawn)` and `(fork)` past it raise).
+- **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
+  only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
+  key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`
+  and `(await-all)` alike, and so does a channel future that names another scope's key. An async
+  call's reply channel carries a random part of its own, so a program that sees its own reply
+  channels cannot name the next one.
+- **Files.** A `file:` document reads its own directory and below; a `remote:` one its origin and
+  its fetched set; both read `cvc://` components and `cvcpkg://` packages. `file://`, `state://`,
+  another origin and a path outside are refused before a byte is read: the document itself, its
+  `load:`s and `import:`s, a colour table, a nested mount's document, its `data:` entries, its
+  scene's files and its pictures and videos.
+- **Formats.** It loads only what the shipped documents load: `.ari` and `.aria` documents, PNG
+  and JPEG pictures, `.glb` and `.off` models, RawIV and MRC volumes, `.contour`, `.ser` and
+  `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
+  which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
+  source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
+  A dataset made by a generator is refused (native code over its parameters). A picture's or a
+  video's fetched bytes must be PNG, JPEG or MP4 by their signature. A dataset or a scene file off
+  the list refuses the mount, named; a picture or a video fails in its widget, and the refusal is
+  posted to the feed once.
+- **`python:`** refuses the mount, on every host. A `wasm:` block is allowed.
+- **Its state** counts against its memory cap, with its processes' heap (below).
 
 A policy file holds one directive a line, `#` starting a comment:
 
@@ -7937,6 +9957,8 @@ screen view. The backend answers them, so they work the same in every host built
   only larger. For one picture or video shown alone, use `fullscreen: true` on it (§5.13).
 - `ariadne_ftxui_test`'s `ClipboardSetIsAnOsc52Escape`, `cvcgl_imgui_fullscreen` and
   `MediaPlayer.AFullscreenVideoIsShownAloneAndComesBack` check them.
+- The user copies and pastes with the context menu every host has on text (§5.28), with nothing
+  in the document. Its Paste reads the clipboard; a document's programs cannot.
 
 ### 10.8 Picking and sending files: `file-pick` and `http-upload`
 
@@ -8067,6 +10089,9 @@ chunks at the URL its `/social/files/resumable` call returns:
 the picker over a mock, a real FTXUI terminal and tvision's hosted layout, and the uploads blocking
 and started, with a 409, a 503 and a lost reply. `ari_run_file_pick_upload_{ftxui,tvision}`
 pick and send a file in tmux.
+
+The other way, `(save-url URL)` saves what a URL names to a file the user keeps, as a picture's
+context menu does (§5.29).
 
 ---
 
@@ -8266,10 +10291,14 @@ below (G17–G21 in the internal gap report) are tracked for reconciliation.
   scene needs a cvcGL build and a GL that works offscreen (X, EGL or OSMesa). On a Kitty terminal a
   scene that keeps moving sends a frame per change (up to `max_image_pixels`), and on a Sixel one
   every frame, so a remote session is better off with half-blocks (`--graphics color`).
-- **`load:` `prefix:` / `reload:` and §12.2 sub-scene mounting are not yet parsed** at the
-  loader; only sub-UI `load:` is landed ([`loader.cpp`](../src/cvc/ariadne/loader.cpp)). A
-  loaded document's `scene:`, `scenes:`, `data:`, `assets:` and `keys:` are dropped. The shell
-  design ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md)) proposes keeping them.
+- **`load:` `prefix:` / `reload:` are not yet parsed** at the loader
+  ([`loader.cpp`](../src/cvc/ariadne/loader.cpp)). A loaded document keeps its scene, datasets and
+  keys (§6.3), but its `keys:` are not bound (SH7), its `world:` block (vehicles) is not read,
+  and its scene is drawn only by a host with a scene adapter (arigl and the other cvcGL hosts); a
+  host without one runs no world for it. A node type that reads `app.world_clock()` itself rather
+  than `cvc::scene_clock(app, its prefix)` times a mounted scene by the document's clock: cvcGL's
+  water, weather, L-system, world, swarm and vehicle nodes look theirs up, while a `nav_swarm`
+  node's own navigator (`scene_swarm.cpp`) still steps on the app's clock.
 - **No DSL-visible future from the pycvc async layer.** Both `register_async_fn` and
   `register_async_coro` self-park; there is no gather/join to launch *N* Python async
   calls concurrently from one process (the net verbs' `-async` futures do offer this).
@@ -8347,8 +10376,17 @@ Measured in CI (2026-10-20):
 - The orthoslicer (2026-11-17) had 1,149 pixels beyond 40, all four macOS jobs the same to the
   byte (it fails). Its nearest-sampled slices' texel edges and the volren's edges land a pixel
   apart.
-- So `widgets.macos.png`, `scene.macos.png`, `grid.macos.png` and `orthoslicer.macos.png` are
-  macOS goldens, and macOS compares those four against its own renderer.
+- The mesh and volume documents added from 2026-11-20 to 11-24 had 366 to 4,889 pixels beyond
+  40, all four macOS jobs the same to the byte (they fail). They are contour_tiler, skeleton,
+  molecule_skeleton, volren_views, volume_grid, volume_grid_quad, volume_grid_contours and
+  volume_grid_segment. The skeleton strands, tiled contours, translucent surfaces and boxes draw
+  their edges differently, and the volume grids' texel edges land a pixel apart. On
+  volume_grid_quad the Probe tab's Min/Max text differs too: the bunny SDF's range is one float32
+  ulp apart on the arm64 runner (`-26.27533721923828` against llvmpipe's `-26.275339126586914`).
+- scene_windows (2026-11-27) had 759 pixels beyond 40, at the edges of the shapes and of the
+  volren in its two windows.
+- So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight and `scene_windows`
+  have `<name>.macos.png` goldens, and macOS compares them against its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.
@@ -8383,6 +10421,13 @@ that directory as the `ari-golden-<OS>-<lane>` artifact.
 4. Commit the `.ari` and the `.png` together. After a deliberate rendering change, regenerate
    the affected goldens the same way, and review the new pictures in the PR. A document with a
    `<name>.macos.png` needs that one refreshed too, from the macOS CI artifact (above).
+5. Run it on macOS before it merges. Pull requests skip the macOS package lanes, the only CI
+   jobs that run this test on macOS, so a new document's first macOS comparison would otherwise
+   be master's run. Push the branch to `ci/full/<name>`. If its macOS jobs fail on the new
+   document, commit the `<name>.macos.png` they upload. Every document with a 3D view (a mesh,
+   lines, a volume) checked so far has needed one. The eight documents added from 2026-11-20 to
+   11-24 merged without one, so master's macOS package lanes, and those of the v4.0.3 to v4.0.8
+   tags, failed on them.
 
 The test skips in a build without ImGui (`CVC_ENABLE_IMGUI`) or the YAML loader, without a GL
 that rasterises, or where ImGui's GL backend cannot start on VTK's context (VTK's EGL fallback
@@ -8488,6 +10533,12 @@ time fails it too.
 line of its own under `ari test`: an `args:` block's arguments take their defaults. Flags go
 before the first document.
 
+`--mounted` runs each document as an application instead: the one entry of a shell document made
+for the run, whose `mounts:` slot grants it what it would hold alone (every `delegate.*` and
+`extend.*` token and `net.origin`, §5.7). Its tests run in its scope, once it has opened; a
+refusal, or a warning its load posts, fails it. A document that passes both ways runs the same in
+a shell as on its own (ARIADNE_SHELL.md 4.5, `src/ari/tests/grants_component.ari`).
+
 The output is one line per document, then what failed, one line each, and a summary:
 
 ```
@@ -8511,3 +10562,134 @@ Interactive behaviour, keys and both terminal backends are tested by driving `ar
 as `src/ari/tests/run_in_tmux_test.sh` (transfix/libcvc#883) does. Scripted input for `snapshot` and `test`, and file
 descriptors as state channels, are on the agenda (transfix/libcvc#894).
 
+---
+
+## 14. Validating a document: the `.ari` schema and `ari validate`
+
+### 14.1 The schema
+
+The `.ari` schema is a JSON Schema
+([`src/cvc/ariadne/schema/ari.v1.schema.json`](../src/cvc/ariadne/schema/ari.v1.schema.json)):
+every top-level block, every built-in widget type and scene node, and the keys and values each
+takes, each described. It is the definition of a document's structure; where this guide and the
+schema disagree, the schema (with the loader beside it) is right. Its other half, what each block
+means and when it acts, is [`ARIADNE_SPEC.md`](ARIADNE_SPEC.md). The library carries it
+compiled in (`cvc::ariadne::ari_schema_json()`; `ari schema` prints it), and an install puts it
+at `share/libcvc/ariadne/schema/ari.v1.schema.json`, so an editor can check a document as it is
+written. With the YAML language server (VS Code's YAML extension), a modeline does it:
+
+```yaml
+# yaml-language-server: $schema=../../src/cvc/ariadne/schema/ari.v1.schema.json
+```
+
+What the schema holds a document to:
+
+- **Every map is closed.** A key it does not list is an error: a misspelt key (`bnd:`), a
+  misspelt widget type (`slider_itn:`), a key on the wrong widget (a `commit:` on a button), a
+  misspelt block (`widnows:`). Three things stay open: a key that starts with `x-`, anywhere,
+  which is the author's or a tool's own; a custom widget's keys (`type: gauge`) and a custom
+  scene node's (`type: forest_trees`), which are their handler's; and a top-level block an app
+  registered (`register_ari_block`) or the document declares in `customs:`.
+- **Every value has its type**: a number where the loader reads one, one of the values an enum
+  key takes (`commit: live | release`), a colour in one of the forms §5.26 lists, `[x, y, z]`
+  for a position.
+- **A widget's type is its first type key**, in the loader's order
+  (`builtin_widget_types()`): a `progress:` with an `overlay:` caption is a progress. Two type
+  keys that are not such a pair are an error: in `{button: Go, text: x}` the text wins, and the
+  `button:` is an unknown key.
+- **What it cannot see**: inside a program (`on:`, `init:`, `visible_when:`, ...) it checks
+  only that it is text, and a `bind:` the same; a custom type's own keys not at all. The loader
+  and the runtime check the rest (a program that does not parse, a state key no one writes).
+
+Flags take every spelling the loader reads (`true`/`false`, `yes`/`no`, `on`/`off`, `1`/`0`).
+A value written in YAML as `1.5` is a number, and `"1.5"` too: the schema types scalars as the
+loader reads them, not by their quotes.
+
+### 14.2 When a document is checked
+
+A build with the validator (json-schema-validator over nlohmann-json; `have_jsonschema()`,
+`ari info`'s *json_schema*) checks every document it loads:
+
+- the document itself, right after the `min_libcvc` gate (§5.2) and before anything else reads
+  it. A document too new for this build is refused unchecked, since it may use keys this
+  build's schema does not know;
+- each library it `import:`s, and each fragment it `load:`s (after the mount's `args:`);
+- each `include:` expansion, as a widget, after its args are substituted and its slots filled.
+  A problem there is reported in the unit's own file and line, with the context
+  `include <unit>`.
+
+Each of these is checked down to `kMaxSchemaDepth` levels of YAML, 128 (§6.7). One that goes
+deeper is not checked, and its one issue, at its first value past that depth, says so.
+
+Each problem is a warning, `ari: schema: <file>:<line>:<column>: <context>: <pointer>:
+<message>`, and a `SchemaIssue` in `LoadResult::schema_issues`. The load goes on: the loader is
+lenient, and a host decides how strict to be. `ari test` fails a document that warns, so a
+tested document is a valid one.
+
+`validate_string(app, yaml)` and `validate_file(app, path)` check a document without loading
+it: its structure, and each of its own `units:` instantiated with the args it declares (a
+`{name}` token only an include site fills is not checked). They resolve nothing.
+
+A build without the validator checks nothing: `validate_*` say so (`checked` is false) and
+loads report no schema issues. CI's libcvc lanes fail when their configure did not find it.
+
+### 14.3 `ari validate`
+
+```
+ari validate [--structural-only] [--strict] [--json] doc.ari...
+ari validate -              # a document on stdin
+ari schema                  # print the schema
+```
+
+`ari validate` checks each document: its structure and units (`validate_file`), then a load
+without running anything (no `init:`, no frame, no network), which checks what the load reaches
+and lists the loader's own warnings. Each problem is a line of its own, file first, as a
+compiler writes them:
+
+```
+doc.ari:11:5: /windows/0: unknown key 'closeable'
+doc.ari:14:9: /windows/0/children/0: unknown key 'bnd'
+doc.ari:16:13: /windows/0/children/0/hi: 'fast' is the wrong type here
+doc.ari: warning: ari: slider_int 'Speed' has no bind: — it will not read or write state
+```
+
+- `--structural-only`: the document and its units alone, nothing resolved (no imports, no
+  fragments): what an editor or a pre-commit hook wants.
+- `--strict`: a loader warning fails the document too.
+- `--json`: the findings as JSON, an entry a document with its schema issues (source, line,
+  column, context, pointer, message), its load error and its warnings.
+
+A load error the loader can place is reported there, as the schema's are. A document nested
+deeper than the loader goes (§6.7) is one, at its first widget past the limit, which may be in a
+library or a fragment:
+
+```
+deep.ari:514:9: error: a widget nested deeper than 256 levels, the most a document may (each
+widget, include: and load: a level; docs/ARIADNE.md §6.7), with 128 include: and 0 load: on the way
+```
+
+In `--json` its place is `load_error_source`, `load_error_line` and `load_error_column`.
+
+The load is the host's: `ari validate` checks against `ari`'s own registrations (its blocks,
+the `cvc://` component library, `--component-path`). A document for arigl may name widget types
+`ari` does not have (`viewport`); the load warns about them, and the document is still valid.
+The exit code is 0 when every document is valid, 1 for a schema problem, 2 when a load fails
+(or warns, with `--strict`) or on a usage error, 3 when the YAML does not parse, and 4 when this
+`ari` was built without the validator.
+
+### 14.4 Changing the schema
+
+A key the loader reads goes in the schema in the same change: the test that every shipped
+document is valid (`ariadne_schema_test`'s `EveryShippedDocumentIsValid`) fails until it does.
+The schema keeps to what json-schema-validator implements (draft 7's keywords: no
+`unevaluatedProperties`, no `prefixItems`, no assertion beside a `$ref`), which
+`KeepsToWhatTheValidatorImplements` checks. A map whose every value has a schema (`keys:`,
+`data:`, ...) says so with `patternProperties: {"^.*$": ...}`, never a schema-valued
+`additionalProperties`: the validator reports an error in such a value as one message at the
+map, with no pointer into the value. `additionalProperties` is only ever `false`, closing a map.
+A widget type's schema, `w_<type>`, lists its own
+keys and takes the shared ones by the one pattern every type carries
+(`EveryWidgetTakesTheSharedKeys`); a new widget type also needs its link in `short_widget`, in
+the loader's order, and its entry in `typed_widget` (`EveryBuiltinWidgetTypeHasItsSchema`).
+A new top-level block also needs its entry in [`ARIADNE_SPEC.md`](ARIADNE_SPEC.md) §8, saying
+what it means and when it acts (`AriSpec.EveryTopLevelBlockHasItsEntry`).

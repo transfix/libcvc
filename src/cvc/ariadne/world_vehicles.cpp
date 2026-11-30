@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -29,7 +30,7 @@
 #include <cvc/geometry/height_field.h>
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/coef_train.h> // training_scene: the trainer's vehicle (a fleet's metric)
-#include <cvc/nav/dyn_4w.h> // dyn4_params_of
+#include <cvc/nav/dyn_4w.h>     // dyn4_params_of
 #include <cvc/nav/policy_library.h>
 #include <cvc/nav/sim_world.h>
 #include <cvc/nav/world_grid.h>
@@ -68,6 +69,9 @@ constexpr int kMaxSpawnCount = 256; // vehicles.spawn.count's most at one reques
 // How vehicles steer around each other (set_avoid): the separation's radius and strength in units
 // of the largest vehicle's radius (cfg.veh.rr), and its pass-on-the-right share.
 constexpr float kAvoidRadius = 5.0f;
+// How close a colliding fleet's vehicles may come (collide: nav's min_gap), in the vehicle's
+// radius: about nine tenths of its length apart, so two side by side or nose to tail barely meet.
+constexpr float kCollideGap = 3.6f;
 constexpr float kAvoidGain = 1.5f;
 constexpr float kAvoidSide = 0.6f;
 constexpr float kAvoidSideRadius = 20.0f; // the turn's look-ahead, in vehicle radii
@@ -686,12 +690,36 @@ void resolve_vehicle_looks(std::vector<vehicle_archetype> &archetypes, const std
   const auto relative = [](const std::string &p) {
     return fs::path(p).is_relative() && p.find("://") == std::string::npos;
   };
+  // The Humvee in parts, its wheels turning: the vehicle-humvee package's humvee/chassis.glb,
+  // humvee/wheel.glb and humvee/rig.json, all three in one directory where the vehicle models are
+  // installed. False, `look` as it was, when they are not all there. The one-piece model stays in
+  // `path` (when it is installed) for a reader that draws only that: a relay passes a look's kind
+  // and file on, not its parts (room_entities.h), so its clients draw the one piece.
+  const auto humvee_parts = [](vehicle_look &look, const std::string &one_piece) {
+    const std::string chassis = find_vehicle_model("humvee/chassis.glb");
+    if (chassis.empty())
+      return false;
+    std::error_code ec;
+    const fs::path dir = fs::path(chassis).parent_path();
+    const fs::path wheel = dir / "wheel.glb", rig = dir / "rig.json";
+    if (!fs::is_regular_file(wheel, ec) || !fs::is_regular_file(rig, ec))
+      return false;
+    look.kind = "file";
+    look.path = one_piece;
+    look.fit = true;
+    look.chassis = chassis;
+    look.wheel = wheel.string();
+    look.rig_file = rig.string();
+    return true;
+  };
   for (vehicle_archetype &v : archetypes) {
     vehicle_look &look = v.look;
     if (look.kind.empty()) { // the default: a preset's model, when it is installed
       const std::string model = v.preset == "humvee"     ? find_vehicle_model("humvee")
                                 : v.preset == "tactical" ? find_vehicle_model("TacticalBoat")
                                                          : std::string();
+      if (v.preset == "humvee" && humvee_parts(look, model))
+        continue;
       if (!model.empty()) {
         look.kind = "file";
         look.path = model;
@@ -703,6 +731,11 @@ void resolve_vehicle_looks(std::vector<vehicle_archetype> &archetypes, const std
     }
     if (look.kind == "model") {
       const std::string model = find_vehicle_model(look.path);
+      // `model: humvee` is the Humvee in parts too, unless it is placed (scale:, yaw:, z:): a
+      // parted look is fitted to its vehicle by its rig, so only the one piece takes those.
+      if (look.path == "humvee" && look.scale == 1.0 && look.yaw == 0.0 && look.z == 0.0 &&
+          humvee_parts(look, model))
+        continue;
       if (model.empty()) {
         warn("world: vehicles: " + v.id + ": look: model '" + look.path +
              "' is not installed (cvcpkg install vehicle-" + look.path +
@@ -778,6 +811,20 @@ void resolve_vehicle_looks(std::vector<vehicle_archetype> &archetypes, const std
   resolve_vehicle_looks(archetypes, doc_dir, assets, warnings, std::vector<SceneData>{});
 }
 
+vehicle_look vehicle_look_named(const std::string &name, std::vector<std::string> *warnings) {
+  std::vector<vehicle_archetype> one(1); // a humvee preset with no look: the default
+  one[0].id = name;
+  vehicle_look &look = one[0].look;
+  std::error_code ec;
+  if (name != "humvee") {
+    look.kind = std::filesystem::is_regular_file(name, ec) ? "file" : "model";
+    look.path = name;
+    look.fit = true;
+  }
+  resolve_vehicle_looks(one, "", {}, warnings);
+  return one[0].look;
+}
+
 vehicle_stats vehicle_stats_of(const ph::vehicle_desc &d) {
   vehicle_stats s;
   s.length = 2.0 * d.half_extents.x;
@@ -836,6 +883,8 @@ struct WorldVehicles::impl {
   bool wander = true;      // nav@1 draws another goal at each one it reaches
   bool avoid = true;       // vehicles steer around each other (set_avoid)
   std::vector<std::array<double, 2>> movers; // what else they steer around (set_movers), m
+  std::vector<ph::body_id> people;           // the bodies that are people (set_people)
+  bool brake_people = true;                  // the navigators brake for the movers (OW7c)
   std::string sense = "known"; // what the navigators know: known or fog (set_sense)
   bool drive_tel = false;  // the navigators capture their drive (set_drive_telemetry)
 
@@ -869,6 +918,9 @@ struct WorldVehicles::impl {
     // kinematic: vehicles came or went since kinematics() last ran. It runs once, before the
     // navigator next steps (only its step reads them), not at each: placing n is then linear.
     bool kin_stale = false;
+    // Bumped when an agent comes or goes: an index past a removed one drops by one
+    // (sim_world::remove_agent), so a vehicle's kept index (entity::slot) is good while it holds.
+    std::uint64_t agents_rev = 0;
   };
   // A navigator's key, "<plant>" or a named fleet's "<plant>/<fleet>" (fleet_group::key), as its
   // parts: fleets is searched by it without building the string. fleet_of() runs for each vehicle
@@ -907,6 +959,12 @@ struct WorldVehicles::impl {
     ph::vehicle_desc desc;
     std::string plant;                     // its spec's, else its archetype's
     std::uint64_t agent = 0;               // its fleet navigator's id (0: not placed)
+    // The fleet that navigator is, while it is placed (agent set): fleet_of() reads it there and
+    // searches `fleets` only for an entity not placed. Set and cleared with `agent`.
+    fleet *nav = nullptr;
+    // Its index in that navigator as of the fleet's agents_rev `slot_rev` (index() keeps it).
+    mutable int slot = -1;
+    mutable std::uint64_t slot_rev = ~std::uint64_t{0};
     double sx = 0.0, sy = 0.0, syaw = 0.0; // where it starts (resolved at its first placing)
     bool started = false;
     double gx = 0.0, gy = 0.0; // its goal
@@ -920,6 +978,7 @@ struct WorldVehicles::impl {
     double cmd_accel = std::numeric_limits<double>::quiet_NaN();
     int hits = 0; // contacts with the world's bodies since the navigator's last tick
     bool hit_vehicle = false;
+    bool hit_person = false; // with a person's body (set_people)
     // The dynamic and kinematic plants' odometer (m), from its position at each navigator tick.
     double distance = 0.0, ox = 0.0, oy = 0.0;
     bool odometer = false;
@@ -966,9 +1025,18 @@ struct WorldVehicles::impl {
     std::vector<std::array<float, 3>> colors; // each team's colour
     std::vector<std::string> seen_rally;      // each team's "x|y" as last written or read
     std::string seen_restart, seen_reseed;
+    std::string seen_size; // its size key as last read (vehicles.fleets.<f>.size; poll)
     std::string status;
     // Its navigator (FL1b): what it knows and how its vehicles share it (the keys switch them).
     std::string sense, belief, seen_sense, seen_belief;
+    bool collide = false; // its vehicles kept apart (collide:; the key switches it)
+    std::string seen_collide;
+    // Whether its Jolt vehicles that lie on a side or the roof are set back on their wheels, and
+    // after how long (s) there (righting:; its keys switch them). Off: they stay down.
+    bool righting = false;
+    double righting_after = vehicle_start::kRighting;
+    std::string seen_righting, seen_righting_after;
+    double right_after() const { return righting ? righting_after : 0.0; }
     // Its policy: what is asked (trained, builtin, data:<entry> or a uri; the key switches it),
     // what drives (`model`, null: the built-in net) and that, said (`drives`). `loading` is the
     // data store's node of weights still on their way, `file` the .cvcnav in it.
@@ -1117,12 +1185,27 @@ struct WorldVehicles::impl {
   fleet *fleet_of(const entity &e) const {
     if (e.posed) // a `pose` entity is no plant's
       return nullptr;
-    const auto it = fleets.find(nav_key(e));
-    return it == fleets.end() ? nullptr : it->second.get();
+    // A placed entity's is the one it was placed in: a fleet outlives its vehicles in it (they
+    // are taken out before `fleets` drops it) and an entity's key doesn't change while placed.
+    const auto find = [&]() -> fleet * {
+      const auto it = fleets.find(nav_key(e));
+      return it == fleets.end() ? nullptr : it->second.get();
+    };
+    assert(!e.nav || e.nav == find());
+    return e.nav ? e.nav : find();
   }
   int index(const entity &e) const {
     const fleet *f = fleet_of(e);
-    return f && f->sim && e.agent ? f->sim->index_of(e.agent) : -1;
+    if (!f || !f->sim || !e.agent)
+      return -1;
+    // Kept from the last call while no agent came or went (a search of the navigator's ids
+    // otherwise, for each vehicle many times a tick).
+    if (e.nav != f || e.slot_rev != f->agents_rev) {
+      e.slot = f->sim->index_of(e.agent);
+      e.slot_rev = e.nav == f ? f->agents_rev : ~std::uint64_t{0};
+    }
+    assert(e.slot == f->sim->index_of(e.agent));
+    return e.slot;
   }
   double ground_height(double x, double y) const {
     return ground_at(grid.get(), terrain.get(), x, y);
@@ -1319,6 +1402,12 @@ struct WorldVehicles::impl {
     const std::vector<std::uint8_t> unknown(fog ? plan->occupancy.size() : 0, 0);
     cvc::nav::sim_world::config c = cfg;
     c.freeze_sense = !fog; // known: the world's grid; fog: sensed
+    // Its vehicles kept apart (collide:), at the vehicles' own size whatever metric they plan with.
+    if (group >= 0 && groups[static_cast<std::size_t>(group)].collide) {
+      c.min_gap = kCollideGap * cfg.veh.rr;
+      c.min_gap_parked = true;            // a team at its rally point spreads out
+      c.min_gap_ahead = 0.5f * cfg.veh.L; // between the vehicles' middles, not their rear axles
+    }
     // Its metric (D9): the trainer's vehicle, at the metric its weights learned in, as the demos
     // plan (SceneSwarm), and its plants plan with it too; else each plant's own size and limits.
     f->trained = trained_metric(group);
@@ -1349,13 +1438,20 @@ struct WorldVehicles::impl {
       f->sim->set_thread_pool(&app->computePool());
     ph::nav_plant_options o;
     o.step_world = false; // the world steps on the clock; the plant commands and reads
-    o.plan_with_vehicle = !f->trained;
+    // A Jolt vehicle plans with its own envelope and size on either metric (the policy's
+    // coefficients are the trained net's all the same): the trainer's vehicle accelerates at
+    // 30 m/s^2, corners at 2 g and is a disc at the rear axle that misses a Humvee's nose, so on
+    // it a Jolt fleet ran its noses into the blocks and rolled over on the terrain's hills.
+    o.plan_with_vehicle = !f->trained || plant == "jolt";
     o.ground_bodies = ground;
     std::shared_ptr<const cvc::nav::world_grid> g = grid;
     std::shared_ptr<const cvc::height_field> t = terrain;
     o.ground_height = [g, t](double x, double y) { return ground_at(g.get(), t.get(), x, y); };
     const std::vector<ph::vehicle_desc> first{ph::vehicle_desc::humvee()};
     if (plant == "jolt") {
+      // A vehicle that rolled onto its side or roof is set back on its wheels when its fleet's
+      // righting: is on; otherwise, and in no fleet, it stays down.
+      o.right_after = group >= 0 ? groups[static_cast<std::size_t>(group)].right_after() : 0.0;
       f->jolt = std::make_unique<ph::nav_plant>(*world, first, std::move(o));
       f->sim->set_plant(f->jolt.get());
     } else if (plant == "dynamic") {
@@ -1416,31 +1512,10 @@ struct WorldVehicles::impl {
   // ground, added once per grid and world (it needs the app for its volume; without one the boats
   // find no water and are refused).
   void ensure_water() {
-    if (still_water.valid() || !grid || !grid->has_water() || !app)
+    if (still_water.valid() || !grid || !app)
       return;
-    const double h = grid->cell();
-    for (std::size_t i = 0; i < grid->water_depth.size(); ++i)
-      if (grid->water_depth[i] > 0.5) {
-        const double x = grid->min_x + static_cast<double>(i % grid->cols) * h,
-                     y = grid->min_y + static_cast<double>(i / grid->cols) * h;
-        if (world->water_at({x, y, grid->water_level - 0.25}).density > 0.0)
-          return; // the world has water there
-        break;
-      }
-    double lowest = grid->water_level;
-    for (const float z : grid->height)
-      lowest = std::min(lowest, static_cast<double>(z));
-    auto box = std::make_shared<cvc::volume>(*app, cvc::dimension(2, 2, 2), cvc::Float,
-                                             cvc::bounding_box(grid->min_x, grid->min_y,
-                                                               lowest - 1.0, grid->max_x,
-                                                               grid->max_y, grid->water_level));
-    box->fill(1000.0); // kg/m^3
-    ph::field f;
-    f.kind = ph::field_kind::fluid;
-    f.volume = box;
-    f.drag_coefficient = 1.0;
-    f.damping = 1.0e4;
-    still_water = world->add_field(f);
+    if (const std::optional<ph::field> f = boat_still_water(*app, *grid, *world))
+      still_water = world->add_field(*f);
   }
   void drop_still_water() {
     if (still_water.valid())
@@ -1503,7 +1578,9 @@ struct WorldVehicles::impl {
       f->to.erase(f->to.begin() + i);
     }
     f->sim->remove_agent(e.agent);
+    ++f->agents_rev;
     e.agent = 0;
+    e.nav = nullptr;
     if (f->plant == "kinematic")
       f->kin_stale = true;
   }
@@ -1703,6 +1780,13 @@ struct WorldVehicles::impl {
     // never were all at their goals at once.
     cfg.stop_at_goal = true;
     cfg.park_hold = true;
+    // A vehicle on a plant turns in a tight spot as a real one does, backing up with its wheels
+    // the other way: a Humvee on Jolt that met a block it had to turn along stood at it.
+    cfg.plant_turns = true;
+    // And it keeps from pushing into its fleet's other vehicles: it brakes for one in its lane, and
+    // backs off and passes one it is stuck at. A body cannot be moved as nav's de-overlap moves a
+    // kinematic box, so a Jolt fleet's Humvees stood nose to nose at full throttle.
+    cfg.plant_give_way = true;
     // Vehicles steer around each other: the nav demos' separation for the largest vehicle (the
     // other plants' vehicles join in as foreign agents at each tick, navigator_tick).
     if (avoid) {
@@ -1823,6 +1907,8 @@ struct WorldVehicles::impl {
           a.plane = (e.rally >= 0 ? e.rally : std::max(0, e.member)) % n;
       }
       e.agent = f.sim->add_agent(a);
+      ++f.agents_rev;
+      e.nav = &f;
       const int i = f.sim->index_of(e.agent);
       for (const auto &[k, v] : e.spec.metadata)
         f.sim->set_metadata(i, k, v);
@@ -1841,9 +1927,12 @@ struct WorldVehicles::impl {
         f.kin_stale = true;
       }
     } catch (const std::exception &ex) {
-      if (made && e.agent)
+      if (made && e.agent) {
         made->sim->remove_agent(e.agent);
+        ++made->agents_rev;
+      }
       e.agent = 0;
+      e.nav = nullptr;
       return ex.what();
     }
     e.odometer = false;
@@ -2101,6 +2190,7 @@ struct WorldVehicles::impl {
       if (!ready) { // no navigator tick counts the contacts afresh: each step does
         e.hits = 0;
         e.hit_vehicle = false;
+        e.hit_person = false;
       }
       const entity_pose p = target_at(e, end);
       try {
@@ -2221,6 +2311,7 @@ struct WorldVehicles::impl {
       }
       for (entity &e : ents) {
         e.agent = 0;
+        e.nav = nullptr;
         e.box = ph::body_id{};
         e.from = e.to; // a `pose` entity goes back in at its last pose, at once
         e.span = 0.0;
@@ -2472,6 +2563,25 @@ struct WorldVehicles::impl {
             status = "entity " + std::to_string(e.id) + ": " + why;
     ++rev;
   }
+  // Fleet `gi`'s Jolt vehicles righted, or left down, as its righting says now, its navigators
+  // kept.
+  void apply_righting(std::size_t gi) {
+    for (const auto &[k, nav] : fleets)
+      if (nav && nav->group == static_cast<int>(gi) && nav->jolt)
+        nav->jolt->set_right_after(groups[gi].right_after());
+  }
+  // Fleet `gi`'s vehicles kept apart, or not, now (collide), its navigators kept.
+  void apply_collide(std::size_t gi) {
+    const float gap = groups[gi].collide ? kCollideGap * cfg.veh.rr : 0.0f;
+    for (const auto &[k, nav] : fleets)
+      if (nav && nav->group == static_cast<int>(gi) && nav->sim) {
+        cvc::nav::sim_world::config c = nav->sim->current_config();
+        c.min_gap = gap;
+        c.min_gap_parked = gap > 0.0f;
+        c.min_gap_ahead = gap > 0.0f ? 0.5f * cfg.veh.L : 0.0f;
+        nav->sim->set_live_knobs(c);
+      }
+  }
   // Fleet `gi`'s navigators made again when the metric they plan with is no longer its own (its
   // metric: or policy changed, or the weights fell back), its vehicles at rest where they are.
   void sync_metric(std::size_t gi) {
@@ -2655,6 +2765,38 @@ struct WorldVehicles::impl {
         }
       }
       poll_policy(gi);
+      if (const std::string c = get(at + "collide"); c != g.seen_collide) {
+        g.seen_collide = c;
+        const bool want = c == "1" || c == "true";
+        if ((c == "1" || c == "0" || c == "true" || c == "false") && want != g.collide) {
+          g.collide = want;
+          apply_collide(gi);
+        }
+      }
+      // Righting on or off (1 or 0, as a checkbox writes; true or false), and after how long.
+      if (const std::string c = get(at + "righting"); c != g.seen_righting) {
+        g.seen_righting = c;
+        const bool on = c == "1" || c == "true" || c == "on";
+        if ((on || c == "0" || c == "false" || c == "off") && on != g.righting) {
+          g.righting = on;
+          apply_righting(gi);
+        }
+      }
+      if (const std::string c = get(at + "righting_after"); c != g.seen_righting_after) {
+        g.seen_righting_after = c; // seconds, > 0
+        double after = 0.0;
+        try {
+          std::size_t used = 0;
+          after = std::stod(c, &used);
+          if (used != c.size())
+            after = 0.0;
+        } catch (const std::exception &) {
+        }
+        if (after > 0.0 && std::isfinite(after) && after != g.righting_after) {
+          g.righting_after = after;
+          apply_righting(gi);
+        }
+      }
       const std::string s = get(at + "sense"), b = get(at + "belief");
       if (s != g.seen_sense || b != g.seen_belief) {
         g.seen_sense = s;
@@ -2861,7 +3003,9 @@ struct WorldVehicles::impl {
       if (!e)
         continue;
       const ph::body_id other = a ? ev.body_b : ev.body_a;
-      if (std::find(ground.begin(), ground.end(), other) == ground.end())
+      if (std::find(people.begin(), people.end(), other) != people.end())
+        e->hit_person = true; // a person, not an obstacle
+      else if (std::find(ground.begin(), ground.end(), other) == ground.end())
         ++e->hits;
     }
   }
@@ -2920,6 +3064,25 @@ struct WorldVehicles::impl {
           if (fleet_of(e) == f.get())
             if (const int i = index(e); i >= 0)
               f->from[static_cast<std::size_t>(i)] = bicycle_box(*f, i, e.desc);
+      // The movers are people (a holon's avatars), whom the navigators brake for in their lanes
+      // (OW7c) as well as steering round.
+      if (brake_people && !movers.empty()) {
+        std::vector<float> xy;
+        for (const std::array<double, 2> &m : movers) {
+          xy.push_back(nx(m[0]));
+          xy.push_back(ny(m[1]));
+        }
+        f->sim->set_people(std::move(xy));
+        cvc::nav::sim_world::people_brake pb;
+        pb.on = true;
+        pb.person_r = static_cast<float>(0.4 * kScale);
+        pb.person_speed = static_cast<float>(1.5 * kScale);
+        pb.reaction_s = 0.3f;
+        pb.gap = static_cast<float>(1.0 * kScale);
+        f->sim->set_people_brake(pb);
+      } else if (!f->sim->people().empty()) {
+        f->sim->set_people({});
+      }
       // The other plants' vehicles, the `pose` entities and the world's other movers (a
       // holon's avatars), for this fleet's separation to steer around.
       if (avoid && (fleets.size() > 1 || posed_placed() || !movers.empty())) {
@@ -2954,6 +3117,7 @@ struct WorldVehicles::impl {
       e.cmd_steer = e.cmd_accel = std::numeric_limits<double>::quiet_NaN();
       e.hits = 0;
       e.hit_vehicle = false;
+      e.hit_person = false;
       fleet *f = fleet_of(e);
       const int i = index(e);
       if (!f || i < 0)
@@ -3014,6 +3178,7 @@ struct WorldVehicles::impl {
     out.ground_z = ground_height(out.x, out.y);
     out.obstacle_contacts = e.hits;
     out.vehicle_contact = e.hit_vehicle;
+    out.person_contact = e.hit_person;
     if (f->plant == "kinematic" && footprint_blocked(out.x, out.y, out.yaw, e.desc))
       out.obstacle_contacts = std::max(out.obstacle_contacts, 1);
     if (const float *s = f->sim->plant_steer_command())
@@ -3100,6 +3265,7 @@ struct WorldVehicles::impl {
     out.ground_z = ground_height(out.x, out.y);
     out.obstacle_contacts = e.hits;
     out.vehicle_contact = e.hit_vehicle;
+    out.person_contact = e.hit_person;
     if (footprint_blocked(out.x, out.y, out.yaw, e.desc)) // a kinematic box meets no building
       out.obstacle_contacts = std::max(out.obstacle_contacts, 1);
     out.wheel_load = e.desc.mass * 9.80665;
@@ -3318,6 +3484,7 @@ struct WorldVehicles::impl {
       put(at + "look.yaw", num(a.look.yaw));
       put(at + "look.z", num(a.look.z));
       put(at + "look.fit", a.look.fit ? "1" : "0");
+      put(at + "look.texture", a.look.texture ? "1" : "0");
       put(at + "look.chassis", a.look.chassis);
       put(at + "look.wheel", a.look.wheel);
       put(at + "look.rig", a.look.rig_file.empty() && !a.look.rig.hubs.empty()
@@ -3755,6 +3922,9 @@ std::size_t WorldVehicles::spawn_starts(const std::vector<vehicle_start> &starts
       impl::fleet_group &g = d.groups[gi];
       g.sense = st.sense;
       g.belief = st.belief.empty() ? "shared" : st.belief;
+      g.collide = st.collide;
+      g.righting = st.righting;
+      g.righting_after = st.righting_after;
       g.policy = !st.policy_data.empty() ? "data:" + st.policy_data
                  : st.policy.empty()     ? "trained"
                                          : st.policy;
@@ -3770,12 +3940,20 @@ std::size_t WorldVehicles::spawn_starts(const std::vector<vehicle_start> &starts
         d.put(at + "policy", g.policy);
         d.put(at + "metric", g.metric);
         d.put(at + "plant", g.plants.empty() ? g.base_plant : g.plants.text());
+        d.put(at + "collide", g.collide ? "1" : "0");
+        d.put(at + "righting", g.righting ? "1" : "0");
+        d.put(at + "righting_after", num(g.righting_after));
+        d.put(at + "size", std::to_string(st.count));
       }
       g.seen_sense = d.get("fleets." + st.fleet + ".sense");
       g.seen_belief = d.get("fleets." + st.fleet + ".belief");
       g.seen_policy = d.get("fleets." + st.fleet + ".policy");
       g.seen_metric = d.get("fleets." + st.fleet + ".metric");
       g.seen_plant = d.get("fleets." + st.fleet + ".plant");
+      g.seen_collide = d.get("fleets." + st.fleet + ".collide");
+      g.seen_righting = d.get("fleets." + st.fleet + ".righting");
+      g.seen_righting_after = d.get("fleets." + st.fleet + ".righting_after");
+      g.seen_size = d.get("fleets." + st.fleet + ".size");
       d.hold_placing = true;
       int got = 0;
       std::string why;
@@ -3962,6 +4140,60 @@ void WorldVehicles::poll() {
   if (const std::string m = d.get("sense"); (m == "known" || m == "fog") && m != d.sense)
     set_sense(m);
   d.poll_groups();
+  // A fleet's size (vehicles.fleets.<f>.size): vehicles added after its last or its last ones
+  // taken off, to match, and the whole fleet laid out again from its seed.
+  for (std::size_t gi = 0; gi < d.groups.size(); ++gi) {
+    impl::fleet_group &g = d.groups[gi];
+    const std::string at = "fleets." + g.start.fleet + ".";
+    const std::string v = d.get(at + "size");
+    if (v == g.seen_size)
+      continue;
+    g.seen_size = v;
+    char *end = nullptr;
+    const long n = std::strtol(v.c_str(), &end, 10);
+    if (end == v.c_str())
+      continue;
+    const int want = static_cast<int>(std::clamp<long>(n, 1, kMaxVehicleStartCount));
+    std::vector<std::pair<int, std::uint64_t>> members; // (member, id)
+    for (const impl::entity &e : d.ents)
+      if (e.group == static_cast<int>(gi))
+        members.emplace_back(e.member, e.id);
+    std::sort(members.begin(), members.end());
+    const int have = static_cast<int>(members.size());
+    if (want < have) {
+      for (int k = want; k < have; ++k)
+        despawn(members[static_cast<std::size_t>(k)].second);
+    } else if (want > have) {
+      const vehicle_start &st = g.start;
+      d.hold_placing = true;
+      std::string why;
+      for (int k = members.empty() ? 0 : members.back().first + 1, i = have; i < want; ++k, ++i) {
+        entity_spec s;
+        s.archetype = st.archetype;
+        s.name = (st.name.empty() ? st.fleet : st.name) + " " + std::to_string(k + 1);
+        s.team = st.team;
+        s.controller = st.controller;
+        s.plant = g.plants.of(k, -1);
+        if (st.has_heading)
+          s.yaw = st.heading * kPi / 180.0;
+        if (!spawn(s, &why)) {
+          d.status = "fleet '" + st.fleet + "': " + why;
+          break;
+        }
+        d.ents.back().group = static_cast<int>(gi);
+        d.ents.back().member = k;
+      }
+      d.hold_placing = false;
+    }
+    if (want != have) {
+      g.start.count = d.members(static_cast<int>(gi));
+      d.restart_group(gi, false);
+    }
+    if (const std::string said = std::to_string(g.start.count); said != v) {
+      d.put(d.vkey + "." + at + "size", said); // what it holds: in range, or as many as it got
+      g.seen_size = said;
+    }
+  }
   if (const std::string a = d.get("avoid"); a == "0" || a == "1")
     if ((a == "1") != d.avoid)
       set_avoid(a == "1");
@@ -4034,6 +4266,14 @@ void WorldVehicles::set_avoid(bool avoid) {
 }
 
 bool WorldVehicles::avoid() const { return _impl->avoid; }
+
+void WorldVehicles::set_brake_for_people(bool on) { _impl->brake_people = on; }
+bool WorldVehicles::brakes_for_people() const { return _impl->brake_people; }
+
+void WorldVehicles::set_people(std::vector<ph::body_id> bodies) {
+  _impl->people = std::move(bodies);
+}
+const std::vector<ph::body_id> &WorldVehicles::people() const { return _impl->people; }
 
 void WorldVehicles::set_movers(std::vector<std::array<double, 2>> xy) {
   _impl->movers = std::move(xy);
@@ -4299,7 +4539,7 @@ bool WorldVehicles::dynamics(std::uint64_t id, dynamic_drive &out) const {
     cvc::nav::sim_world::plant_plan plan;
     if (!f || i < 0 ||
         !((f->plant == "dynamic" && f->bike) || (f->plant == "dynamic4w" && f->four) ||
-          (f->plant == "jolt" && f->jolt)))
+          (f->plant == "jolt" && f->jolt) || (f->plant == "dynamicboat" && f->boat)))
       return false;
     if (!f->sim->plant_plan_of(i, plan))
       return false;
@@ -4335,6 +4575,35 @@ double WorldVehicles::ground_height(double x, double y) const { return _impl->gr
 double vehicle_ground_height(const nav::world_grid *grid, const cvc::height_field *terrain,
                              double x, double y) {
   return ground_at(grid, terrain, x, y);
+}
+
+std::optional<ph::field> boat_still_water(cvc::app &app, const nav::world_grid &grid,
+                                          const ph::world &world) {
+  if (!grid.has_water())
+    return std::nullopt;
+  const double h = grid.cell();
+  for (std::size_t i = 0; i < grid.water_depth.size(); ++i)
+    if (grid.water_depth[i] > 0.5) {
+      const double x = grid.min_x + static_cast<double>(i % grid.cols) * h,
+                   y = grid.min_y + static_cast<double>(i / grid.cols) * h;
+      if (world.water_at({x, y, grid.water_level - 0.25}).density > 0.0)
+        return std::nullopt; // the world has water there
+      break;
+    }
+  double lowest = grid.water_level;
+  for (const float z : grid.height)
+    lowest = std::min(lowest, static_cast<double>(z));
+  auto box =
+      std::make_shared<cvc::volume>(app, cvc::dimension(2, 2, 2), cvc::Float,
+                                    cvc::bounding_box(grid.min_x, grid.min_y, lowest - 1.0,
+                                                      grid.max_x, grid.max_y, grid.water_level));
+  box->fill(1000.0); // kg/m^3
+  ph::field f;
+  f.kind = ph::field_kind::fluid;
+  f.volume = box;
+  f.drag_coefficient = 1.0;
+  f.damping = 1.0e4;
+  return f;
 }
 
 void WorldVehicles::set_tick(double seconds) {
@@ -4385,7 +4654,7 @@ std::vector<entity_plant> WorldVehicles::plants() const {
     if (g->four) {
       const ph::dyn_4w_plant &pl = *g->four;
       p.model = "dyn4";
-      p.exact = true;
+      p.exact = !pl.waded(i); // in water its drag and grip changed each substep (dyn_wading.h)
       p.dyn4 = pl.params(i);
       p.dyn4_state = pl.body(i);
       p.limits = pl.step_limits(i);
@@ -4399,7 +4668,7 @@ std::vector<entity_plant> WorldVehicles::plants() const {
     } else if (g->bike) {
       const ph::dyn_bike_plant &pl = *g->bike;
       p.model = "dyn_bike";
-      p.exact = true;
+      p.exact = !pl.waded(i);
       p.bike = pl.params(i);
       p.bike_state = pl.body(i);
       p.limits = pl.step_limits(i);
@@ -4539,6 +4808,42 @@ navigator_params WorldVehicles::navigator() const {
 }
 
 const std::vector<float> &WorldVehicles::sdf() const { return _impl->sdf; }
+
+const ph::world &WorldVehicles::world() const { return *_impl->world; }
+
+ph::body_state entity_ride(const entity_info &e, const ph::world *world) {
+  ph::body_state s;
+  s.position = {e.x, e.y, e.z};
+  s.rotation = {std::cos(0.5 * e.yaw), 0.0, 0.0, std::sin(0.5 * e.yaw)};
+  s.linear_velocity = {e.vx, e.vy, 0.0};
+  if (world && e.chassis.valid() && world->contains(e.chassis)) {
+    const ph::body_state b = world->state(e.chassis);
+    s.rotation = b.rotation;
+    s.linear_velocity.z = b.linear_velocity.z;
+    s.angular_velocity = b.angular_velocity;
+  }
+  return s;
+}
+
+std::vector<walker_car> WorldVehicles::footprints() const {
+  const impl &d = *_impl;
+  std::vector<walker_car> out;
+  for (const impl::entity &e : d.ents) {
+    const entity_info i = d.info(e);
+    if (!i.placed)
+      continue;
+    walker_car c;
+    c.x = i.x;
+    c.y = i.y;
+    c.yaw = i.yaw;
+    c.half_length = e.desc.half_extents.x;
+    c.half_width = e.desc.half_extents.y;
+    c.vx = i.vx;
+    c.vy = i.vy;
+    out.push_back(c);
+  }
+  return out;
+}
 
 std::vector<entity_info> WorldVehicles::entities() const {
   const impl &d = *_impl;

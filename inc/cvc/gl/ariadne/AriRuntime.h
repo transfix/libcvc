@@ -132,12 +132,26 @@ public:
   // not by frame()'s dt: a host steps at a nominal rate (arigl's 1 / 120 s) that a heavy scene, or
   // a browser at 15 fps, does not keep, and the camera's speeds are per second.
   void set_fixed_clock(bool fixed);
+  // D3 (FLEETS_AND_NIGHT_ROADMAP.md): step the scene's world off the frame's thread, in a local
+  // server-role holon (cvc::ariadne::world_worker), from the next frame. frame() holds the world's
+  // lock from its start to its end, so the worker steps while the frame renders and waits. Off by
+  // default, and with the fixed clock (a capture's frames stay synchronous). A world the holon
+  // can't take (no Jolt, no threads) stays on the frame's thread, saying why once.
+  void set_world_thread(bool on);
 
   // --- the parts a host composes with ---
   cvc::ariadne::AppRuntime &app_runtime(); // e.g. set_document_args before load()
   cvc::gl::ImGuiBackend &backend();        // e.g. register_widget for a custom ImGui widget
   // The last load()'s realized scene (its lighting rigs, ...), or null when it had none.
   const RealizedScene *realized() const;
+  // The mounted documents' realized scenes (docs/roadmap/ARIADNE_SHELL.md 4.3): each mount's and
+  // each of its scenes:, for a host or a test that waits on their work as on realized()'s.
+  std::vector<const RealizedScene *> mounted_scenes() const;
+  // The scene that has the focus (docs/roadmap/ARIADNE_SHELL.md 4.4): the mounted application's the
+  // Runtime names at <prefix>.ariadne.scene_focus (the one in the main view, or the one whose scene
+  // window took the focus), else the document's own. What a host's scene settings act on
+  // (register_scene_panels' `focused`).
+  cvc::gl::SceneGraph *focused_scene();
   // The document's `viewport` widgets' views of the scene (scene_views.h).
   SceneViews &views();
 

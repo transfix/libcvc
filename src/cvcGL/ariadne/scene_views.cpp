@@ -25,11 +25,14 @@
 #include <cvc/gl/ViewportManager.h>
 #include <cvc/gl/VolRenNode.h>
 #include <cvc/gl/VolSliceNode.h>
+#include <cvc/gl/VolumeLook.h>
 #include <cvc/gl/VolumeNode.h>
 #include <cvc/gl/VolumeSliceNode.h>
 #include <cvc/gl/ariadne/ImGuiBackend.h>
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/gl/ariadne/scene_views.h>
+#include <cvc/gl/ariadne/volume_slice_nodes.h> // transfer_function_value: an override's model
+#include <cvc/tf/model.h>
 #include <cvc/volume/volume_slice.h> // parse_slice_axis: a slice view's axis
 #include <string>
 #include <unordered_map>
@@ -39,6 +42,7 @@
 #include <vtkActor.h>
 #include <vtkCamera.h>
 #include <vtkCellPicker.h>
+#include <vtkColorTransferFunction.h>
 #include <vtkCommand.h>
 #include <vtkMapper.h>
 #include <vtkMatrix4x4.h>
@@ -81,10 +85,22 @@ struct Look {
   bool replace = false;   // mode: replace: start over from the node's own look
   bool has_xform = false; // transform: { position, rotation, scale }
   double xform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  // A volume's own transfer function (VolumeLook): a model given in place, or the model string at
+  // a state key (`transfer_function: { bind: <key> }`, tf_key; read every frame by the widget).
+  bool has_tf = false;
+  cvc::tf::model tf;
+  std::string tf_key;
+  // Nothing for a mesh's actors (a transfer function is a volume's only).
   bool empty() const {
     return rep < 0 && opacity < 0.0 && line_width < 0.0 && point_size < 0.0 && !has_color;
   }
+  bool mesh_only() const { return rep >= 0 || line_width >= 0.0 || point_size >= 0.0; }
   void merge(const Look &o) {
+    if (o.has_tf || !o.tf_key.empty()) {
+      has_tf = o.has_tf;
+      tf = o.tf;
+      tf_key = o.tf_key;
+    }
     if (o.rep >= 0)
       rep = o.rep;
     if (o.opacity >= 0.0)
@@ -101,9 +117,72 @@ struct Look {
   bool operator==(const Look &o) const {
     return rep == o.rep && opacity == o.opacity && line_width == o.line_width &&
            point_size == o.point_size && has_color == o.has_color &&
-           (!has_color || std::equal(color, color + 3, o.color));
+           (!has_color || std::equal(color, color + 3, o.color)) && has_tf == o.has_tf &&
+           (!has_tf || tf == o.tf) && tf_key == o.tf_key;
   }
 };
+
+// What a look does to a volume: its transfer function, colour and opacity, in that order.
+VolumeLook volume_look(const Look &l) {
+  VolumeLook v;
+  v.has_tf = l.has_tf;
+  if (l.has_tf)
+    v.tf = l.tf;
+  v.has_color = l.has_color;
+  std::copy(l.color, l.color + 3, v.color.begin());
+  v.opacity = l.opacity;
+  return v;
+}
+
+// A `type: volume` node's property restyled for a view: the view's transfer function (lowered over
+// the node's data range [lo, hi]) or a copy of the node's own functions, then every colour point
+// in one colour, then every opacity point scaled. New functions: the node's are never touched.
+void restyle_volume_property(vtkVolumeProperty *q, vtkVolumeProperty *ap, const VolumeLook &look,
+                             double lo, double hi) {
+  vtkSmartPointer<vtkColorTransferFunction> c = vtkSmartPointer<vtkColorTransferFunction>::New();
+  vtkSmartPointer<vtkPiecewiseFunction> o = vtkSmartPointer<vtkPiecewiseFunction>::New();
+  if (look.has_tf) {
+    double a = 0.0, b = 1.0;
+    cvc::tf::effective_domain(look.tf, true, lo, hi, a, b);
+    const std::vector<double> ct = cvc::tf::color_table(look.tf, a, b);
+    const std::vector<double> ot = cvc::tf::opacity_table(look.tf, a, b);
+    for (std::size_t i = 0; i + 3 < ct.size(); i += 4)
+      c->AddRGBPoint(ct[i], ct[i + 1], ct[i + 2], ct[i + 3]);
+    for (std::size_t i = 0; i + 1 < ot.size(); i += 2)
+      o->AddPoint(ot[i], ot[i + 1]);
+    // A transparent model lowers to no points; the mapper would draw a ramp of its own for an empty
+    // function, so it gets explicit transparent black instead.
+    if (c->GetSize() == 0) {
+      c->AddRGBPoint(a, 0.0, 0.0, 0.0);
+      c->AddRGBPoint(b, 0.0, 0.0, 0.0);
+    }
+    if (o->GetSize() == 0) {
+      o->AddPoint(a, 0.0);
+      o->AddPoint(b, 0.0);
+    }
+  } else {
+    if (vtkColorTransferFunction *f = ap->GetRGBTransferFunction())
+      c->DeepCopy(f);
+    if (vtkPiecewiseFunction *f = ap->GetScalarOpacity())
+      o->DeepCopy(f);
+  }
+  if (look.has_color)
+    for (int i = 0; i < c->GetSize(); ++i) {
+      double node[6];
+      c->GetNodeValue(i, node);
+      std::copy(look.color.begin(), look.color.end(), node + 1);
+      c->SetNodeValue(i, node);
+    }
+  if (look.opacity >= 0.0)
+    for (int i = 0; i < o->GetSize(); ++i) {
+      double node[4];
+      o->GetNodeValue(i, node);
+      node[1] = std::clamp(node[1] * look.opacity, 0.0, 1.0);
+      o->SetNodeValue(i, node);
+    }
+  q->SetColor(c);
+  q->SetScalarOpacity(o);
+}
 
 // A restyled stand-in for one of the main view's actors: its own vtkActor and vtkProperty over the
 // SAME mapper (the geometry is not copied), kept in step with the original each frame.
@@ -114,6 +193,7 @@ struct Twin {
   vtkSmartPointer<vtkMatrix4x4> placed;       // where a transform: override puts it
   vtkMTimeType copied = 0; // the original's property MTime when it was last copied
   Look look;               // the look last applied
+  VolumeLook vlook;        // ... to a volume
   bool seen = false;       // drawn this frame
 };
 
@@ -166,8 +246,11 @@ void place(vtkProp3D *b, vtkProp3D *a, const double *X, vtkSmartPointer<vtkMatri
 
 struct SceneViews::View {
   std::string name;  // the viewport's, and its camera's viewer: <prefix>.viewers.<name>.camera
-  std::string scene; // the scene it shows: "" the main one, or a scenes: entry
+  std::string scene; // the scene it shows: "" the main one, a scenes: entry, or a mount's
   Viewport *vp = nullptr;
+  // The scene's own viewport (a mount's scene window, ARIADNE_SHELL.md 4.4), drawn as it is: no
+  // mirror filter, no shadow pass of its own, and the scene's, not this view's, to remove.
+  bool own_viewport = false;
   std::vector<std::string> show, hide; // tags; show empty = every tag
   bool chrome = true;                  // the scene's grid, axes and bounding box
   ari::SceneCamera start;              // its own camera: mode, track, where its orbit starts
@@ -190,11 +273,15 @@ struct SceneViews::View {
   std::string pick_key, on_pick;
   bool picking = false; // a left press that picks is down
   long pick_seq = 0;
+  std::string held_on_pick; // the node on_pick: the press that is down landed on: its drags' and
+                            // release's too, wherever they land
+
   // pointer: where the pointer is, written under pointer_key (absolute) as it moves with no
   // button down (phase "hover").
   std::string pointer_key;
   long pointer_seq = 0;
   bool drawn = false;  // a widget drew it this frame
+  bool fresh = true;   // made this frame: the widget readies it before its first draw
   bool framed = false; // its camera has been framed on what it shows
   double region[4] = {-1.0, -1.0, -1.0, -1.0};
   std::unordered_set<vtkProp *> hidden; // the main view's props this one leaves out
@@ -203,6 +290,9 @@ struct SceneViews::View {
   std::vector<Entry> entries; // ... resolved to props, this frame
   std::unordered_map<vtkProp *, VolumeProp> volumes;
   bool own_eye = true; // its camera is not the main view's
+  std::unordered_set<std::string> warned; // override: entries already warned about
+  // transfer_function: { bind } models, by key: the string last read there and the model it is.
+  std::unordered_map<std::string, std::pair<std::string, cvc::tf::model>> bound_tf;
   std::unordered_map<vtkProp *, Twin> twins;
   bool dragging = false, panning = false;
   int settle = 0; // frames a throttled view (refresh_hz) still draws after input on it
@@ -211,19 +301,6 @@ struct SceneViews::View {
   vtkProp *draw(vtkProp *p) {
     if (hidden.count(p))
       return nullptr;
-    // The volumes drawn for the main view: a volslice node's slices face its camera, so a view from
-    // another camera draws slices of its own; a volren node's picture is raycast for the main view
-    // and composited into its pixels, so no view draws it.
-    vtkProp *src = p;
-    auto vi = volumes.find(p);
-    if (vi != volumes.end()) {
-      if (vi->second.kind == VolumeKind::raycast)
-        return nullptr;
-      if (own_eye && vi->second.kind == VolumeKind::slices)
-        src = static_cast<VolSliceNode *>(vi->second.node)->viewProp(vp->renderer());
-      if (!src)
-        return nullptr;
-    }
     // Its look: the entries that cover it, in order; their transforms compose, each in the frame of
     // the node it names.
     Look look;
@@ -258,13 +335,53 @@ struct SceneViews::View {
         moved = true;
       }
     }
+    // The volumes take their own restyling (VolumeLook: transfer function, colour, opacity); a
+    // drawstyle, line_width or point_size means nothing to them (prepare warns once).
+    const VolumeLook vlook = volume_look(look);
+    const VolumeLook *styled = vlook.empty() ? nullptr : &vlook;
+    auto vi = volumes.find(p);
+    if (vi != volumes.end()) {
+      switch (vi->second.kind) {
+      case VolumeKind::raycast:
+        // A volren node's picture is raycast for one camera and one size, so every view draws a
+        // raycast of its own (camera: main too, at its own size), with the view's look. A
+        // transform: does not move it.
+        return static_cast<VolRenNode *>(vi->second.node)->viewProp(vp->renderer(), styled);
+      case VolumeKind::slices: {
+        // A volslice node's slices face the camera they were swept for: a view from another camera,
+        // or a restyled one, draws slices of its own, with uniforms of its own and its look's
+        // transfer-function texture. A transform: moves them.
+        vtkProp *src = p;
+        if (own_eye || styled)
+          src = static_cast<VolSliceNode *>(vi->second.node)->viewProp(vp->renderer(), styled);
+        if (!src || !moved)
+          return src;
+        if (vtkActor *a = vtkActor::SafeDownCast(src))
+          return actor_twin(p, a, Look{}, X);
+        return src;
+      }
+      case VolumeKind::gpu:
+        if (!styled && !moved)
+          return p;
+        if (vtkVolume *vol = vtkVolume::SafeDownCast(p))
+          return volume_twin(p, vol, vlook, moved ? X : nullptr,
+                             static_cast<VolumeNode *>(vi->second.node));
+        return p;
+      }
+    }
+    if (vtkVolume *vol = vtkVolume::SafeDownCast(p)) // another node's volume
+      return styled || moved ? volume_twin(p, vol, vlook, moved ? X : nullptr, nullptr) : p;
     if (look.empty() && !moved)
-      return src;
-    if (vtkVolume *vol = vtkVolume::SafeDownCast(src))
-      return volume_twin(p, vol, look, moved ? X : nullptr);
-    vtkActor *a = vtkActor::SafeDownCast(src);
+      return p;
+    vtkActor *a = vtkActor::SafeDownCast(p);
     if (!a || !a->GetMapper())
-      return src;
+      return p;
+    return actor_twin(p, a, look, moved ? X : nullptr);
+  }
+
+  // A restyled or moved stand-in for actor a (the main view's prop p, or a volslice view's slices):
+  // an actor of its own over a's mapper, with a's property and `look`, at a's place or X times it.
+  vtkProp *actor_twin(vtkProp *p, vtkActor *a, const Look &look, const double *X) {
     Twin &t = twins[p];
     if (!t.actor)
       t.actor = vtkSmartPointer<vtkActor>::New();
@@ -273,7 +390,7 @@ struct SceneViews::View {
       b->SetMapper(a->GetMapper());
     b->SetShaderProperty(a->GetShaderProperty()); // the node's shader: replacements, shared
     b->SetTexture(a->GetTexture());
-    place(b, a, moved ? X : nullptr, t.placed);
+    place(b, a, X, t.placed);
     b->SetVisibility(a->GetVisibility()); // an LOD ladder shows one rung
     b->SetPickable(false);
     const vtkMTimeType m = a->GetProperty()->GetMTime();
@@ -301,11 +418,15 @@ struct SceneViews::View {
     return b;
   }
 
-  // A `type: volume` node's stand-in: moved by a transform: override over the node's own mapper,
-  // or, with an opacity, a property and mapper of its own (a GPU volume mapper keeps one set of
-  // transfer-function tables, for the property it last drew, so a second property needs a second
-  // mapper, which uploads the volume again).
-  vtkProp *volume_twin(vtkProp *p, vtkVolume *a, const Look &look, const double *X) {
+  // A `type: volume` node's stand-in (or another node's volume, `node` null): a vtkVolume of its
+  // own, moved by a transform: override, over the node's own mapper; restyled, with a property of
+  // its own (restyle_volume_property, over the node's data range). With cvcpkg's VTK (9.5.0+cvc.8,
+  // vtkGPUVolumeRayCastMapper::TransferFunctionsPerProperty) the node's mapper draws them all: it
+  // uploads the volume once and keeps each property's transfer-function tables. With an older VTK
+  // a GPU volume mapper uploads its volume again whenever another vtkVolume draws it, so a restyled
+  // stand-in gets a mapper of its own, which holds a second copy of the volume.
+  vtkProp *volume_twin(vtkProp *p, vtkVolume *a, const VolumeLook &look, const double *X,
+                       VolumeNode *node) {
     vtkVolumeProperty *ap = a->GetProperty();
     if (!a->GetMapper() || !ap)
       return a;
@@ -316,8 +437,14 @@ struct SceneViews::View {
     place(b, a, X, t.placed);
     b->SetVisibility(a->GetVisibility());
     b->SetPickable(false);
+    b->SetShaderProperty(a->GetShaderProperty()); // the node's shader replacements, shared
     t.seen = true;
-    if (look.opacity < 0.0) {
+    auto *am = vtkSmartVolumeMapper::SafeDownCast(a->GetMapper());
+#ifdef CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY
+    if (am)
+      am->TransferFunctionsPerPropertyOn(); // stays on: the node and every stand-in share it
+#endif
+    if (look.empty()) {
       t.vmap = nullptr;
       if (b->GetMapper() != a->GetMapper())
         b->SetMapper(a->GetMapper());
@@ -325,9 +452,13 @@ struct SceneViews::View {
         b->SetProperty(ap);
       return b;
     }
-    auto *am = vtkSmartVolumeMapper::SafeDownCast(a->GetMapper());
     if (!am)
       return a; // only VolumeNode's mapper is restyled
+#ifdef CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY
+    t.vmap = nullptr;
+    if (b->GetMapper() != am)
+      b->SetMapper(am);
+#else
     if (!t.vmap)
       t.vmap = vtkSmartPointer<vtkSmartVolumeMapper>::New();
     vtkSmartVolumeMapper *bm = t.vmap;
@@ -344,28 +475,26 @@ struct SceneViews::View {
     bm->SetClippingPlanes(am->GetClippingPlanes());
     if (b->GetMapper() != bm)
       b->SetMapper(bm);
-    // Its property: the node's, with every opacity point scaled, copied again when the node's
-    // property or the look changes.
+#endif
+    // Its property: the node's, restyled, made again when the node's property (or one of its
+    // functions) or the look changes.
     vtkMTimeType m = ap->GetMTime();
     if (vtkPiecewiseFunction *f = ap->GetScalarOpacity())
       m = std::max(m, f->GetMTime());
-    if (b->GetProperty() == ap || m != t.copied || !(look == t.look)) {
+    if (vtkColorTransferFunction *f = ap->GetRGBTransferFunction())
+      m = std::max(m, f->GetMTime());
+    if (b->GetProperty() == ap || m != t.copied || look != t.vlook) {
+      double lo = 0.0, hi = 1.0;
+      if (node)
+        node->dataRange(lo, hi);
+      else if (vtkColorTransferFunction *f = ap->GetRGBTransferFunction())
+        f->GetRange(lo, hi);
       vtkSmartPointer<vtkVolumeProperty> q = vtkSmartPointer<vtkVolumeProperty>::New();
       q->DeepCopy(ap);
-      if (vtkPiecewiseFunction *f = ap->GetScalarOpacity()) {
-        vtkSmartPointer<vtkPiecewiseFunction> g = vtkSmartPointer<vtkPiecewiseFunction>::New();
-        g->DeepCopy(f);
-        for (int i = 0; i < g->GetSize(); ++i) {
-          double node[4];
-          g->GetNodeValue(i, node);
-          node[1] = std::clamp(node[1] * look.opacity, 0.0, 1.0);
-          g->SetNodeValue(i, node);
-        }
-        q->SetScalarOpacity(g);
-      }
+      restyle_volume_property(q, ap, look, lo, hi);
       b->SetProperty(q);
       t.copied = m;
-      t.look = look;
+      t.vlook = look;
     }
     return b;
   }
@@ -473,6 +602,16 @@ Look look_of(const ari::Value &v) {
   l.opacity = v.num("opacity", -1.0);
   l.line_width = v.num("line_width", -1.0);
   l.point_size = v.num("point_size", -1.0);
+  // transfer_function: a volume's own (VolumeLook): `preset:` and the cvc::tf::model keys, as a
+  // volume node's transfer_function: takes them, or { bind: <key> } (resolved by the widget).
+  if (const ari::Value *tf = v.find("transfer_function")) {
+    if (tf->is_map() && tf->has("bind")) {
+      l.tf_key = tf->str("bind");
+    } else {
+      l.tf = transfer_function_value(*tf, "viewport override", nullptr);
+      l.has_tf = true;
+    }
+  }
   if (const ari::Value *c = v.find("color"))
     if (c->is_seq() && c->items.size() >= 3) {
       l.has_color = true;
@@ -588,6 +727,37 @@ slices_on(const RealizedScene &rs, int axis) {
   }
   return out;
 }
+
+// The on_pick: a pick on `node` runs: its own, else that of its nearest ancestor that has one.
+std::string on_pick_of(const RealizedScene &rs, const GraphicsNode *node) {
+  std::unordered_map<const GraphicsNode *, const std::string *> handler;
+  for (const RealizedScene::TaggedNode &t : rs.nodes)
+    if (!t.on_pick.empty())
+      if (const std::shared_ptr<GraphicsNode> g = t.node.lock())
+        handler.emplace(g.get(), &t.on_pick);
+  if (handler.empty())
+    return {};
+  for (const GraphicsNode *p = node; p; p = p->getParentNode()) {
+    const auto it = handler.find(p);
+    if (it != handler.end())
+      return *it->second;
+  }
+  return {};
+}
+#ifdef CVC_ENABLE_IMGUI
+// The modifier keys held, as a pick's `mods` field: shift, ctrl, alt, super, comma-separated.
+std::string pointer_mods() {
+  const ImGuiIO &io = ImGui::GetIO();
+  std::string mods;
+  for (const auto &[on, name] : {std::pair<bool, const char *>{io.KeyShift, "shift"},
+                                 {io.KeyCtrl, "ctrl"},
+                                 {io.KeyAlt, "alt"},
+                                 {io.KeySuper, "super"}})
+    if (on)
+      mods += (mods.empty() ? "" : ",") + std::string(name);
+  return mods;
+}
+#endif
 
 // The world ray through display point (x, y) of `ren`: the near plane's point and the direction to
 // the far plane's.
@@ -791,17 +961,49 @@ void SceneViews::clear() {
     if (vm.hasViewport(a))
       vm.viewport(a).setVisible(false);
   anchors_on_.clear();
-  for (auto &kv : views_) {
-    View &v = *kv.second;
-    if (v.shadow_pass) { // its shadow pass's GL objects, while the window is still there
-      v.shadow_pass->ReleaseGraphicsResources(vm.renderWindow());
-      v.vp->renderer()->SetPass(nullptr);
-    }
-    if (vm.hasViewport(kv.first))
-      vm.removeViewport(kv.first);
-  }
+  for (auto &kv : views_)
+    release(*kv.second);
   views_.clear();
   cameras_.clear();
+}
+
+void SceneViews::release(View &v) {
+  if (view_->isClosed())
+    return;
+  ViewportManager &vm = view_->viewportManager();
+  if (v.own_viewport) { // the scene's own viewport: hidden, and left to its scene
+    if (vm.hasViewport(v.vp->name()))
+      v.vp->setVisible(false);
+    return;
+  }
+  if (v.shadow_pass) { // its shadow pass's GL objects, while the window is still there
+    v.shadow_pass->ReleaseGraphicsResources(vm.renderWindow());
+    v.vp->renderer()->SetPass(nullptr);
+  }
+  if (vm.hasViewport(v.vp->name()))
+    vm.removeViewport(v.vp->name());
+}
+
+void SceneViews::set_mount_lookup(std::function<std::string(const std::string &)> mount_at) {
+  mount_at_ = std::move(mount_at);
+}
+
+void SceneViews::drop_scene(const std::string &scene) {
+  const auto of = [&scene](const std::string &s) {
+    return s == scene || (s.size() > scene.size() && s.compare(0, scene.size(), scene) == 0 &&
+                          s[scene.size()] == '/');
+  };
+  for (auto it = views_.begin(); it != views_.end();) {
+    if (!of(it->second->scene)) {
+      ++it;
+      continue;
+    }
+    release(*it->second);
+    it = views_.erase(it);
+  }
+  for (auto it = cameras_.begin(); it != cameras_.end();)
+    it = of(it->second->scene) ? cameras_.erase(it) : std::next(it);
+  drawn_scenes_.erase(scene);
 }
 
 SceneViews::Camera *SceneViews::named_camera(const std::string &scene, const std::string &name) {
@@ -861,11 +1063,16 @@ void SceneViews::bind_camera(View &v, const std::string &name) {
   v.camera = bound;
 }
 
-bool SceneViews::pick_at(View &v, double x, double y, PickHit &hit) const {
+bool SceneViews::pick_at(View &v, double wx, double wy, PickHit &hit) const {
   hit = PickHit{};
   vtkRenderer *ren = v.vp ? v.vp->renderer() : nullptr;
   if (!ren)
     return false;
+  // The point in its renderer's display coordinates: the view draws into a texture, whose pixels
+  // those are (Viewport::windowToRenderer).
+  double at[2];
+  v.vp->windowToRenderer(wx, wy, at);
+  const double x = at[0], y = at[1];
   double origin[3], dir[3];
   const bool ray = display_ray(ren, x, y, origin, dir);
   // A slice view: the plane of the nearest volume_slice node on its axis that it draws, met
@@ -888,21 +1095,24 @@ bool SceneViews::pick_at(View &v, double x, double y, PickHit &hit) const {
         hit = h;
         hit.node = s.first;
         hit.hit = h.voxel;
+        // Past the volume's edge the point is on the plane, not on the node.
+        hit.on_pick = hit.hit ? on_pick_of(*slot.realized, s.second.get()) : std::string();
       }
       if (hit.plane)
         return hit.hit;
     }
   }
-  // What the scene's nodes draw, each node's own props by prop, and an override's stand-in by its
-  // original's: the pick sees only these, never the chrome (grid, axes, bounds).
-  std::unordered_map<vtkProp *, std::string> node_of;
+  // What the scene's nodes draw, each node's own props by prop (with the node), and an override's
+  // stand-in by its original's: the pick sees only these, never the chrome (grid, axes, bounds).
+  std::unordered_map<vtkProp *, std::pair<std::string, const GraphicsNode *>> node_of;
   SceneSlot slot;
   if (scenes_ && scenes_(v.scene, slot) && slot.realized)
     for (const RealizedScene::TaggedNode &t : slot.realized->nodes) {
+      const std::shared_ptr<GraphicsNode> g = t.node.lock();
       std::unordered_set<vtkProp *> own;
-      collect(t.node.lock(), own, false);
+      collect(g, own, false);
       for (vtkProp *p : own)
-        node_of.emplace(p, t.id);
+        node_of.emplace(p, std::make_pair(t.id, g.get()));
     }
   for (const auto &t : v.twins) {
     const auto it = node_of.find(t.first);
@@ -913,6 +1123,15 @@ bool SceneViews::pick_at(View &v, double x, double y, PickHit &hit) const {
     if (t.second.volume)
       node_of.emplace(t.second.volume.GetPointer(), it->second);
   }
+  return pick_props(ren, x, y, node_of, slot.realized, hit);
+}
+
+bool SceneViews::pick_props(
+    vtkRenderer *ren, double x, double y,
+    const std::unordered_map<vtkProp *, std::pair<std::string, const GraphicsNode *>> &node_of,
+    const RealizedScene *realized, PickHit &hit) const {
+  double origin[3], dir[3];
+  const bool ray = display_ray(ren, x, y, origin, dir);
   // A real geometry hit test, as SceneRenderer::pickWorld: a miss over empty space is a miss.
   vtkNew<vtkCellPicker> picker;
   picker->SetTolerance(0.0005);
@@ -932,12 +1151,15 @@ bool SceneViews::pick_at(View &v, double x, double y, PickHit &hit) const {
   hit.hit = true;
   if (vtkProp *prop = picker->GetViewProp()) {
     const auto n = node_of.find(prop);
-    if (n != node_of.end())
-      hit.node = n->second;
+    if (n != node_of.end()) {
+      hit.node = n->second.first;
+      if (realized)
+        hit.on_pick = on_pick_of(*realized, n->second.second);
+    }
   }
   // On a volume_slice node: the point on its plane exactly, and the voxel there.
-  if (ray && !hit.node.empty() && slot.realized)
-    for (const RealizedScene::TaggedNode &t : slot.realized->nodes)
+  if (ray && !hit.node.empty() && realized)
+    for (const RealizedScene::TaggedNode &t : realized->nodes)
       if (t.id == hit.node)
         if (auto s = std::dynamic_pointer_cast<VolumeSliceNode>(t.node.lock())) {
           PickHit h;
@@ -953,22 +1175,30 @@ bool SceneViews::pick_at(View &v, double x, double y, PickHit &hit) const {
   return true;
 }
 
-std::vector<std::pair<std::string, std::string>> SceneViews::pick_fields(View &v, const char *phase,
-                                                                         long &seq) const {
+std::vector<std::pair<std::string, std::string>>
+SceneViews::pick_fields(View &v, const char *phase, long &seq, PickHit &hit) const {
+  hit = PickHit{};
 #ifdef CVC_ENABLE_IMGUI
   const ImGuiIO &io = ImGui::GetIO();
   // The pointer in VTK display coordinates: framebuffer pixels from the lower left.
   const double x = io.MousePos.x * io.DisplayFramebufferScale.x;
   const double y = (io.DisplaySize.y - io.MousePos.y) * io.DisplayFramebufferScale.y;
-  PickHit hit;
   pick_at(v, x, y, hit);
-  std::string mods;
-  for (const auto &[on, name] : {std::pair<bool, const char *>{io.KeyShift, "shift"},
-                                 {io.KeyCtrl, "ctrl"},
-                                 {io.KeyAlt, "alt"},
-                                 {io.KeySuper, "super"}})
-    if (on)
-      mods += (mods.empty() ? "" : ",") + std::string(name);
+  std::vector<std::pair<std::string, std::string>> f = hit_fields(hit, v.scene);
+  f.emplace_back("button", std::string(phase) == "hover" ? "0" : "1");
+  f.emplace_back("mods", pointer_mods());
+  f.emplace_back("phase", phase);
+  f.emplace_back("view", v.name);
+  f.emplace_back("seq", std::to_string(++seq));
+  return f;
+#else
+  (void)v, (void)phase, (void)seq;
+  return {};
+#endif
+}
+
+std::vector<std::pair<std::string, std::string>>
+SceneViews::hit_fields(const PickHit &hit, const std::string &scene) const {
   const auto num = [](double d) {
     char b[64];
     std::snprintf(b, sizeof b, "%.9g", d);
@@ -977,6 +1207,16 @@ std::vector<std::pair<std::string, std::string>> SceneViews::pick_fields(View &v
   const bool at = hit.hit || hit.plane; // a slice view reports the plane's point past its edge
   const auto ijk = [&hit](int c) { return hit.voxel ? std::to_string(hit.ijk[c]) : std::string(); };
   const char *axes[] = {"x", "y", "z"};
+  // §5.30 the node's own tags:, so a right-click menu's items can show over the nodes they act on.
+  std::string tags;
+  SceneSlot slot;
+  if (!hit.node.empty() && scenes_ && scenes_(scene, slot) && slot.realized)
+    for (const RealizedScene::TaggedNode &t : slot.realized->nodes)
+      if (t.id == hit.node) {
+        for (const std::string &tag : t.tags)
+          tags += (tags.empty() ? "" : " ") + tag;
+        break;
+      }
   return {{"x", at ? num(hit.world[0]) : ""},
           {"y", at ? num(hit.world[1]) : ""},
           {"z", at ? num(hit.world[2]) : ""},
@@ -987,19 +1227,106 @@ std::vector<std::pair<std::string, std::string>> SceneViews::pick_fields(View &v
           {"k", ijk(2)},
           {"value", hit.voxel ? num(hit.value) : ""},
           {"axis", hit.plane && hit.axis >= 0 && hit.axis < 3 ? axes[hit.axis] : ""},
-          {"button", std::string(phase) == "hover" ? "0" : "1"},
-          {"mods", mods},
-          {"phase", phase},
-          {"view", v.name},
-          {"seq", std::to_string(++seq)}};
+          {"tags", tags},
+          {"app", app_of(scene)}};
+}
+
+std::string SceneViews::app_of(const std::string &scene) const {
+  if (scene.rfind("mount:", 0) != 0)
+    return std::string(); // the document's own scene, or one of its scenes:
+  const std::string sub = scene.substr(
+      6, scene.find('/') == std::string::npos ? std::string::npos : scene.find('/') - 6);
+  const std::string &doc = view_->scene().getStatePrefix();
+  const std::string sep = cvc::state::SEPARATOR;
+  if (doc.empty())
+    return sub;
+  if (sub.size() > doc.size() + sep.size() && sub.compare(0, doc.size(), doc) == 0 &&
+      sub.compare(doc.size(), sep.size(), sep) == 0)
+    return sub.substr(doc.size() + sep.size());
+  return sub;
+}
+
+void SceneViews::set_front(const std::string &scene) { front_ = scene; }
+
+std::string SceneViews::own_viewport(const std::string &scene) const {
+  for (const auto &kv : views_)
+    if (kv.second->own_viewport && kv.second->scene == scene)
+      return kv.second->vp->name();
+  return std::string();
+}
+
+void SceneViews::place_front() {
+  if (front_.empty() || view_->isClosed())
+    return;
+  View *v = view_for("main", front_, true);
+  if (!v)
+    return; // its scene is not realized (yet, or any more)
+  Viewport &vp = *v->vp;
+  if (vp.textured())
+    vp.setTextureSize(0, 0); // into the window's frame, under every window
+  static const double whole[4] = {0.0, 0.0, 1.0, 1.0};
+  bool moved = false;
+  for (int i = 0; i < 4; ++i)
+    moved = moved || std::fabs(whole[i] - v->region[i]) > 1e-9;
+  if (moved) { // setRegion writes the layout to state, so only when it moves
+    vp.setRegion(whole[0], whole[1], whole[2], whole[3]);
+    std::copy(whole, whole + 4, v->region);
+  }
+  if (!vp.visible())
+    vp.setVisible(true);
+  v->fresh = false;
+  v->drawn = true;
+}
+
+std::vector<std::pair<std::string, std::string>> SceneViews::main_pick_fields() const {
+#ifdef CVC_ENABLE_IMGUI
+  // An application in front (ARIADNE_SHELL.md 4.4): the main view shows its scene, from its own
+  // viewport, so the pick is in that scene, as its scene window's would be.
+  if (!front_.empty())
+    for (const auto &kv : views_)
+      if (kv.second->own_viewport && kv.second->scene == front_) {
+        const ImGuiIO &io = ImGui::GetIO();
+        PickHit hit;
+        pick_at(*kv.second, io.MousePos.x * io.DisplayFramebufferScale.x,
+                (io.DisplaySize.y - io.MousePos.y) * io.DisplayFramebufferScale.y, hit);
+        std::vector<std::pair<std::string, std::string>> f = hit_fields(hit, front_);
+        f.emplace_back("view", "main");
+        f.emplace_back("mods", pointer_mods());
+        return f;
+      }
+  vtkRenderer *ren = view_->renderer();
+  SceneSlot slot;
+  if (!ren || !scenes_ || !scenes_("", slot))
+    return {};
+  // The main scene's nodes, less what main_view: leaves out of the main view.
+  std::unordered_map<vtkProp *, std::pair<std::string, const GraphicsNode *>> node_of;
+  if (slot.realized)
+    for (const RealizedScene::TaggedNode &t : slot.realized->nodes) {
+      const std::shared_ptr<GraphicsNode> g = t.node.lock();
+      std::unordered_set<vtkProp *> own;
+      collect(g, own, false);
+      for (vtkProp *p : own)
+        if (std::find(main_hidden_.begin(), main_hidden_.end(), static_cast<void *>(p)) ==
+            main_hidden_.end())
+          node_of.emplace(p, std::make_pair(t.id, g.get()));
+    }
+  const ImGuiIO &io = ImGui::GetIO();
+  PickHit hit;
+  pick_props(ren, io.MousePos.x * io.DisplayFramebufferScale.x,
+             (io.DisplaySize.y - io.MousePos.y) * io.DisplayFramebufferScale.y, node_of,
+             slot.realized, hit);
+  std::vector<std::pair<std::string, std::string>> f = hit_fields(hit, "");
+  f.emplace_back("view", "main");
+  f.emplace_back("mods", pointer_mods());
+  return f;
 #else
-  (void)v, (void)phase, (void)seq;
   return {};
 #endif
 }
 
 void SceneViews::pick(View &v, const char *phase, ari::CustomEdit &edit) {
-  std::vector<std::pair<std::string, std::string>> f = pick_fields(v, phase, v.pick_seq);
+  PickHit hit;
+  std::vector<std::pair<std::string, std::string>> f = pick_fields(v, phase, v.pick_seq, hit);
   if (f.empty())
     return;
   SceneSlot slot;
@@ -1008,10 +1335,17 @@ void SceneViews::pick(View &v, const char *phase, ari::CustomEdit &edit) {
     for (const auto &kv : f) // seq last: a watcher on it sees the rest written
       ari::write<std::string>(app, v.pick_key + "." + kv.first, kv.second);
   }
-  if (!v.on_pick.empty()) {
-    edit.fire = v.on_pick;
-    edit.fields = std::move(f);
-  }
+  // The node the press landed on keeps the press: its on_pick: runs on the press's drags and its
+  // release too, wherever they land, in the document's scope (the scene's, not this widget's).
+  const std::string ph = phase;
+  if (ph == "down")
+    v.held_on_pick = hit.on_pick;
+  if (!v.held_on_pick.empty())
+    edit.events.push_back({v.held_on_pick, f, /*document=*/true});
+  if (ph == "up")
+    v.held_on_pick.clear();
+  if (!v.on_pick.empty())
+    edit.events.push_back({v.on_pick, std::move(f), /*document=*/false});
 }
 
 void SceneViews::pointer(View &v) {
@@ -1019,7 +1353,8 @@ void SceneViews::pointer(View &v) {
   if (v.pointer_key.empty() || !scenes_ || !scenes_(v.scene, slot) || !slot.sg)
     return;
   cvc::app &app = slot.sg->appContext();
-  for (const auto &kv : pick_fields(v, "hover", v.pointer_seq)) // seq last, as a pick's
+  PickHit hit;
+  for (const auto &kv : pick_fields(v, "hover", v.pointer_seq, hit)) // seq last, as a pick's
     ari::write<std::string>(app, v.pointer_key + "." + kv.first, kv.second);
 }
 
@@ -1057,33 +1392,52 @@ std::string SceneViews::key_scope(const SceneGraph &sg) const {
   return scope;
 }
 
-SceneViews::View *SceneViews::view_for(const std::string &name, const std::string &scene) {
+SceneViews::View *SceneViews::view_for(const std::string &name, const std::string &scene,
+                                       bool own) {
   ViewportManager &vm = view_->viewportManager();
-  auto it = views_.find(name);
+  // A view of a mounted document's scene is named after the mount, so two documents' views of one
+  // name never meet; its camera keeps the name (<sub>.viewers.<name>.camera), as alone. A scene
+  // window's view is the scene's own viewport, by its own name.
+  const bool mounted = scene.rfind("mount:", 0) == 0;
+  SceneSlot slot;
+  const bool found =
+      scenes_ && scenes_(scene, slot) && !slot.source.empty() && vm.hasViewport(slot.source);
+  if (own && !found)
+    return nullptr;
+  const std::string key = own ? slot.source : mounted ? scene + "|" + name : name;
+  auto it = views_.find(key);
   if (it != views_.end()) {
-    if (it->second->scene == scene)
+    if (it->second->scene == scene && it->second->own_viewport == own)
       return it->second.get();
-    // It shows another scene now: a new mirror of that one.
-    View &old = *it->second;
-    if (old.shadow_pass)
-      old.shadow_pass->ReleaseGraphicsResources(vm.renderWindow());
-    if (vm.hasViewport(name))
-      vm.removeViewport(name);
+    // It shows another scene now: a new view of that one.
+    release(*it->second);
     views_.erase(it);
   }
-  if (vm.hasViewport(name)) // the host's own viewport of that name: not the widget's to drive
+  if (!own && vm.hasViewport(key)) // the host's own viewport of that name: not the widget's
     return nullptr;
-  SceneSlot slot;
-  if (!scenes_ || !scenes_(scene, slot) || slot.source.empty() || !vm.hasViewport(slot.source))
+  if (!found)
     return nullptr;
   auto v = std::make_unique<View>();
   v->name = name;
   v->scene = scene;
+  if (own) {
+    v->own_viewport = true;
+    v->framed = true; // its scene framed its camera as it realized it
+    v->vp = &vm.viewport(slot.source);
+    // Where a double-click puts its camera back: where the scene starts it, its cameras: main.
+    if (slot.realized)
+      for (const ari::SceneCamera &c : slot.realized->cameras)
+        if (c.id == "main")
+          v->start = c;
+    View *raw = v.get();
+    views_[key] = std::move(v);
+    return raw;
+  }
   const double hidden_region[4] = {0.0, 0.0, 0.0, 0.0};
   // Over the main view (layer 1), and over a scene's own viewport (layer 1, a pixel of it drawn
   // under one of its views): layer 2.
-  Viewport &vp =
-      vm.addMirrorViewport(name, slot.source, hidden_region, scene.empty() ? 1 : 2, true);
+  Viewport &vp = vm.addMirrorViewport(key, slot.source, hidden_region, scene.empty() ? 1 : 2, true,
+                                      mounted ? name : std::string());
   vp.setVisible(false);
   vp.setInputEnabled(false); // the widget feeds its camera; the manager's router never does
   // Its scene's background, until the widget says otherwise.
@@ -1101,34 +1455,41 @@ SceneViews::View *SceneViews::view_for(const std::string &name, const std::strin
   View *raw = v.get();
   vp.setMirrorFilter([raw](vtkProp *p) { return raw->draw(p); });
   v->vp = &vp;
-  views_[name] = std::move(v);
+  views_[key] = std::move(v);
   return raw;
 }
 
 void SceneViews::end_walk() {
   walked_ = true;
+  place_front(); // the application in front: its own viewport, the whole frame (4.4)
+  // The scenes a view drew (a mount's world that holds in the background follows it), and the
+  // scenes' own viewports a scene window drew, at the window's size.
+  drawn_scenes_.clear();
+  std::set<std::string> owned;
+  for (auto &kv : views_)
+    if (kv.second->drawn) {
+      drawn_scenes_.insert(kv.second->scene);
+      if (kv.second->own_viewport)
+        owned.insert(kv.second->vp->name());
+    }
   // A scenes: entry's own viewport bakes its shadow maps when it draws, so while one of its views
-  // shows and it casts shadows, draw one pixel of it in a corner of that view, which draws over it.
+  // shows and it casts shadows, it draws one pixel, into a texture of its own that nothing shows
+  // (unless its scene window draws it whole this frame).
   std::vector<std::string> anchors;
   ViewportManager &vm = view_->viewportManager();
-  int W = 0, H = 0;
-  if (vtkRenderWindow *win = vm.renderWindow()) {
-    const int *sz = win->GetSize();
-    W = sz[0];
-    H = sz[1];
-  }
   for (auto &kv : views_) {
     View &v = *kv.second;
-    if (!v.drawn || v.scene.empty() || W <= 0 || H <= 0)
+    if (!v.drawn || v.scene.empty() || v.own_viewport)
       continue;
     SceneSlot slot;
     if (!scenes_ || !scenes_(v.scene, slot) || !slot.anchor || !slot.sg ||
         !slot.sg->shadowsEnabled() || !vm.hasViewport(slot.source))
       continue;
-    if (std::find(anchors.begin(), anchors.end(), slot.source) != anchors.end())
+    if (std::find(anchors.begin(), anchors.end(), slot.source) != anchors.end() ||
+        owned.count(slot.source))
       continue;
     Viewport &a = vm.viewport(slot.source);
-    a.setRegion(v.region[0], v.region[1], v.region[0] + 1.0 / W, v.region[1] + 1.0 / H);
+    a.setTextureSize(1, 1);
     if (!a.visible()) {
       // Shown again after frames unseen: bake its maps on this frame, whatever its stride, so the
       // views never draw maps from before (the anchor draws first, a layer under them).
@@ -1138,12 +1499,16 @@ void SceneViews::end_walk() {
     anchors.push_back(slot.source);
   }
   for (const std::string &old : anchors_on_)
-    if (std::find(anchors.begin(), anchors.end(), old) == anchors.end() && vm.hasViewport(old))
+    if (std::find(anchors.begin(), anchors.end(), old) == anchors.end() && !owned.count(old) &&
+        vm.hasViewport(old))
       vm.viewport(old).setVisible(false);
   anchors_on_ = std::move(anchors);
   for (auto &kv : views_) {
     View &v = *kv.second;
-    if (!v.drawn && v.vp->visible())
+    // An own viewport a view of its scene still needs (its shadows) stays, at one pixel.
+    if (!v.drawn && v.vp->visible() &&
+        !(v.own_viewport &&
+          std::find(anchors_on_.begin(), anchors_on_.end(), v.vp->name()) != anchors_on_.end()))
       v.vp->setVisible(false);
     if (!v.drawn && (v.dragging || v.panning)) { // its window went away mid-drag
       if (v.panning)
@@ -1168,6 +1533,7 @@ void SceneViews::update(double dt) {
   const bool walked = walked_;
   walked_ = false;
   if (!walked) {
+    drawn_scenes_.clear();
     ViewportManager &vm = view_->viewportManager();
     for (const std::string &a : anchors_on_)
       if (vm.hasViewport(a))
@@ -1218,173 +1584,229 @@ void SceneViews::update(double dt) {
     View &v = *kv.second;
     if (!walked && v.vp->visible())
       v.vp->setVisible(false);
-    SceneSlot slot;
-    if (!scenes_ || !scenes_(v.scene, slot) || !slot.sg)
-      continue;
-    SceneGraph &sg = *slot.sg;
-    const RealizedScene *rs = slot.realized;
-    // What it leaves out: the tagged nodes its show: / hide: rule out, and the chrome.
-    v.hidden.clear();
-    if (rs && (!v.show.empty() || !v.hide.empty()))
-      for (const RealizedScene::TaggedNode &t : rs->nodes)
-        if (!in_view(t.tags, v.show, v.hide))
-          collect(t.node.lock(), v.hidden, t.subtree);
-    // A slice view leaves out the volume_slice nodes on the other two axes, with their overlays:
-    // seen edge-on, each would only draw a line across its own.
-    const bool slice_view = v.start.mode == "slice" && v.camera.empty();
-    if (rs && slice_view)
-      for (const RealizedScene::TaggedNode &t : rs->nodes)
-        if (auto s = std::dynamic_pointer_cast<VolumeSliceNode>(t.node.lock()))
-          if (static_cast<int>(s->params().axis) != v.slice_axis)
-            collect(s, v.hidden);
-    // How it restyles the rest: each override: entry's look on the props of the nodes it names (by
-    // id or tag, with their subtrees), in order; a transform applies in the named node's frame.
-    v.entries.clear();
-    for (const auto &o : v.overrides) {
-      Entry e;
-      e.look = o.second;
-      e.all = o.first == "*";
-      if (!e.all && rs)
-        for (const RealizedScene::TaggedNode &t : rs->nodes) {
-          if (t.id != o.first && std::find(t.tags.begin(), t.tags.end(), o.first) == t.tags.end())
-            continue;
-          std::shared_ptr<GraphicsNode> n = t.node.lock();
-          if (!n)
-            continue;
-          std::array<double, 16> frame;
-          identity(frame.data());
-          if (o.second.has_xform)
-            if (vtkSmartPointer<vtkMatrix4x4> w = n->getWorldTransform())
-              std::copy(w->GetData(), w->GetData() + 16, frame.begin());
-          std::unordered_set<vtkProp *> props;
-          collect(n, props, t.subtree);
-          for (vtkProp *p : props)
-            e.props.emplace(p, frame); // an outer named node's frame wins over one inside it
-        }
-      v.entries.push_back(std::move(e));
-    }
-    // Its volumes, which a view from a camera of its own draws as its own eye needs.
-    v.own_eye = v.camera != "main";
-    v.volumes.clear();
-    if (rs)
-      for (const RealizedScene::TaggedNode &t : rs->nodes) {
-        std::shared_ptr<GraphicsNode> n = t.node.lock();
-        VolumeProp vol;
-        if (auto *sl = dynamic_cast<VolSliceNode *>(n.get()))
-          vol = {VolumeKind::slices, sl};
-        else if (auto *rc = dynamic_cast<VolRenNode *>(n.get()))
-          vol = {VolumeKind::raycast, rc};
-        else if (dynamic_cast<VolumeNode *>(n.get()))
-          vol = {VolumeKind::gpu, n.get()};
-        else
-          continue;
-        if (vtkProp *own = n->prop())
-          v.volumes[own] = vol;
+    prepare(v, dt);
+  }
+  // The application in front is drawn with or without a walk: it is the main view (4.4).
+  if (!walked && !front_.empty()) {
+    place_front();
+    for (auto &kv : views_)
+      if (kv.second->own_viewport && kv.second->scene == front_) {
+        drawn_scenes_.insert(front_); // its world runs while it is the main view
+        kv.second->drawn = false;     // as end_walk leaves every view
       }
-    // The twins of props no longer drawn (a node removed, an override dropped) go.
-    for (auto it = v.twins.begin(); it != v.twins.end();) {
-      if (!it->second.seen)
-        it = v.twins.erase(it);
-      else
-        (it++)->second.seen = false;
-    }
-    // The scene's shadows: a pass reading the maps its scene's renderer bakes, or a chain of its
-    // own that bakes what this view draws, remade when the scene's shadows change.
-    const std::pair<const void *, double> key = v.shadow_mode != "off"
-                                                    ? sg.shadowReceiverKey()
-                                                    : std::pair<const void *, double>(nullptr, 0.0);
-    if (key != v.shadow_key || v.shadow_mode != v.shadow_built) {
-      vtkRenderer *r = v.vp->renderer();
-      if (v.shadow_pass)
-        v.shadow_pass->ReleaseGraphicsResources(view_->viewportManager().renderWindow());
-      v.shadow_pass = !key.first               ? nullptr
-                      : v.shadow_mode == "own" ? sg.makeShadowPasses()
-                                               : sg.makeShadowReceiverPass();
-      r->SetPass(v.shadow_pass);
-      v.shadow_key = key;
-      v.shadow_built = v.shadow_mode;
-    }
-    if (!v.chrome) {
-      if (std::shared_ptr<GraphicsNode> root = sg.getGraphicsRoot()) {
-        collect(root->findChildByName("grid"), v.hidden);
-        collect(root->findChildByName("axis"), v.hidden);
-        collect(root, v.hidden, false); // the root's own bounding box, not the scene under it
-      }
-    }
-    if (!v.camera.empty()) { // a named camera, moved below (or the main one, by its host)
-      auto it = cameras_.find(v.scene + "|" + v.camera);
-      if (it != cameras_.end() && v.vp->visible())
-        it->second->used = true;
-      continue;
-    }
-    CameraController &cam = v.vp->camera();
-    // Framed once it has drawn something: the bounds of what this view shows (the tagged nodes it
-    // names, when it names some to show).
-    if (!v.framed && v.vp->visible()) {
-      double b[6];
-      vtkRenderer *r = v.vp->renderer();
-      if (r && r->GetViewProps()->GetNumberOfItems() > 0) {
-        // A slice view frames on the slices on its axis that it draws, when there are any.
-        bool own = false;
-        if (slice_view && rs)
-          for (const auto &s : slices_on(*rs, v.slice_axis)) {
-            if (v.hidden.count(s.second->prop()))
-              continue;
-            // A slice is flat (no volume, which bounding_box::isNull calls null): only an
-            // inverted or empty box is skipped.
-            const cvc::bounding_box bb = s.second->getWorldBoundingBox();
-            if (bb.minx > bb.maxx || bb.miny > bb.maxy || bb.minz > bb.maxz ||
-                !(bb.maxx - bb.minx + bb.maxy - bb.miny + bb.maxz - bb.minz > 0.0))
-              continue;
-            const double sb[6] = {bb.minx, bb.maxx, bb.miny, bb.maxy, bb.minz, bb.maxz};
-            for (int i = 0; i < 3; ++i) {
-              b[2 * i] = own ? std::min(b[2 * i], sb[2 * i]) : sb[2 * i];
-              b[2 * i + 1] = own ? std::max(b[2 * i + 1], sb[2 * i + 1]) : sb[2 * i + 1];
-            }
-            own = true;
-          }
-        // A view naming tags to show waits while the nodes it lets in have no bounds yet (a
-        // mesh_lab's skeleton before its run ends), rather than framing on what else it holds.
-        bool wait = false;
-        if (!own) {
-          int matched = 0;
-          if (v.show.empty() || !rs || !shown_bounds(*rs, v.show, v.hide, b, &matched)) {
-            wait = matched > 0;
-            if (!wait)
-              r->ComputeVisiblePropBounds(b);
-          }
-        }
-        if (!wait && valid_bounds(b)) {
-          frame_camera(cam, b, v.start, sg, v.slice_axis);
-          v.framed = true;
-        }
-      }
-    }
-    cam.update(dt);
   }
 
   // The named cameras: each framed on its whole scene the first time a view shows it, then moved
   // once a frame however many views draw from it. Its near / far planes span the whole scene, so
   // no view that draws from it clips what it shows.
-  ViewportManager &vm = view_->viewportManager();
   for (auto &kv : cameras_) {
     Camera &c = *kv.second;
-    double whole[6] = {1.0, -1.0, 1.0, -1.0, 1.0, -1.0};
-    SceneSlot slot;
-    if (scenes_ && scenes_(c.scene, slot) && vm.hasViewport(slot.source))
-      if (vtkRenderer *src = vm.viewport(slot.source).renderer())
-        src->ComputeVisiblePropBounds(whole);
-    if (!c.framed && c.used && c.driver && valid_bounds(whole) && slot.sg) {
-      frame_camera(*c.ctl, whole, c.spec, *slot.sg);
-      c.framed = true;
-    }
+    double whole[6];
+    const bool bounded = frame_named(c, whole);
     c.ctl->update(dt);
     double clip_near = 0.0, clip_far = 0.0; // near: and far: fix them instead
-    if (c.driver && c.driver->GetActiveCamera() == c.cam && valid_bounds(whole) &&
+    if (c.driver && c.driver->GetActiveCamera() == c.cam && bounded &&
         !c.ctl->clipRange(clip_near, clip_far))
       c.driver->ResetCameraClippingRange(whole);
     c.used = false;
   }
+}
+
+bool SceneViews::frame_named(Camera &c, double whole[6]) {
+  for (int i = 0; i < 6; ++i)
+    whole[i] = i % 2 ? -1.0 : 1.0;
+  ViewportManager &vm = view_->viewportManager();
+  SceneSlot slot;
+  if (scenes_ && scenes_(c.scene, slot) && vm.hasViewport(slot.source))
+    if (vtkRenderer *src = vm.viewport(slot.source).renderer())
+      src->ComputeVisiblePropBounds(whole);
+  if (!c.framed && c.used && c.driver && valid_bounds(whole) && slot.sg) {
+    frame_camera(*c.ctl, whole, c.spec, *slot.sg);
+    c.framed = true;
+  }
+  return valid_bounds(whole);
+}
+
+void SceneViews::prepare(View &v, double dt) {
+  SceneSlot slot;
+  if (!scenes_ || !scenes_(v.scene, slot) || !slot.sg)
+    return;
+  SceneGraph &sg = *slot.sg;
+  const RealizedScene *rs = slot.realized;
+  // What it leaves out: the tagged nodes its show: / hide: rule out, and the chrome.
+  v.hidden.clear();
+  if (rs && (!v.show.empty() || !v.hide.empty()))
+    for (const RealizedScene::TaggedNode &t : rs->nodes)
+      if (!in_view(t.tags, v.show, v.hide))
+        collect(t.node.lock(), v.hidden, t.subtree);
+  // A slice view leaves out the volume_slice nodes on the other two axes, with their overlays:
+  // seen edge-on, each would only draw a line across its own.
+  const bool slice_view = v.start.mode == "slice" && v.camera.empty();
+  if (rs && slice_view)
+    for (const RealizedScene::TaggedNode &t : rs->nodes)
+      if (auto s = std::dynamic_pointer_cast<VolumeSliceNode>(t.node.lock()))
+        if (static_cast<int>(s->params().axis) != v.slice_axis)
+          collect(s, v.hidden);
+  // How it restyles the rest: each override: entry's look on the props of the nodes it names (by
+  // id or tag, with their subtrees), in order; a transform applies in the named node's frame.
+  v.entries.clear();
+  for (const auto &o : v.overrides) {
+    Entry e;
+    e.look = o.second;
+    e.all = o.first == "*";
+    if (!e.all && rs)
+      for (const RealizedScene::TaggedNode &t : rs->nodes) {
+        if (t.id != o.first && std::find(t.tags.begin(), t.tags.end(), o.first) == t.tags.end())
+          continue;
+        std::shared_ptr<GraphicsNode> n = t.node.lock();
+        if (!n)
+          continue;
+        std::array<double, 16> frame;
+        identity(frame.data());
+        if (o.second.has_xform)
+          if (vtkSmartPointer<vtkMatrix4x4> w = n->getWorldTransform())
+            std::copy(w->GetData(), w->GetData() + 16, frame.begin());
+        std::unordered_set<vtkProp *> props;
+        collect(n, props, t.subtree);
+        for (vtkProp *p : props)
+          e.props.emplace(p, frame); // an outer named node's frame wins over one inside it
+      }
+    v.entries.push_back(std::move(e));
+  }
+  // Its volumes, which a view from a camera of its own draws as its own eye needs.
+  v.own_eye = v.camera != "main";
+  v.volumes.clear();
+  if (rs)
+    for (const RealizedScene::TaggedNode &t : rs->nodes) {
+      std::shared_ptr<GraphicsNode> n = t.node.lock();
+      VolumeProp vol;
+      if (auto *sl = dynamic_cast<VolSliceNode *>(n.get()))
+        vol = {VolumeKind::slices, sl};
+      else if (auto *rc = dynamic_cast<VolRenNode *>(n.get()))
+        vol = {VolumeKind::raycast, rc};
+      else if (dynamic_cast<VolumeNode *>(n.get()))
+        vol = {VolumeKind::gpu, n.get()};
+      else
+        continue;
+      if (vtkProp *own = n->prop())
+        v.volumes[own] = vol;
+    }
+  // drawstyle, line_width and point_size mean nothing to a volume: an entry that sets one over a
+  // volume node is warned about once a view, and the volume draws without them.
+  for (std::size_t i = 0; i < v.overrides.size() && i < v.entries.size(); ++i) {
+    if (!v.overrides[i].second.mesh_only() || v.warned.count(v.overrides[i].first))
+      continue;
+    const Entry &e = v.entries[i];
+    for (const auto &vol : v.volumes)
+      if (e.all || e.props.count(vol.first)) {
+        v.warned.insert(v.overrides[i].first);
+        sg.appContext().log(1, "ari: viewport '" + v.name + "': override '" + v.overrides[i].first +
+                                   "' sets drawstyle, line_width or point_size on a volume, which "
+                                   "ignores them");
+        break;
+      }
+  }
+  // The twins of props no longer drawn (a node removed, an override dropped) go.
+  for (auto it = v.twins.begin(); it != v.twins.end();) {
+    if (!it->second.seen)
+      it = v.twins.erase(it);
+    else
+      (it++)->second.seen = false;
+  }
+  // The scene's shadows: a pass reading the maps its scene's renderer bakes, or a chain of its
+  // own that bakes what this view draws, remade when the scene's shadows change.
+  const std::pair<const void *, double> key = v.shadow_mode != "off"
+                                                  ? sg.shadowReceiverKey()
+                                                  : std::pair<const void *, double>(nullptr, 0.0);
+  // The scene's own viewport bakes and reads its maps itself (its graph's passes).
+  if (!v.own_viewport && (key != v.shadow_key || v.shadow_mode != v.shadow_built)) {
+    vtkRenderer *r = v.vp->renderer();
+    if (v.shadow_pass)
+      v.shadow_pass->ReleaseGraphicsResources(view_->viewportManager().renderWindow());
+    v.shadow_pass = !key.first               ? nullptr
+                    : v.shadow_mode == "own" ? sg.makeShadowPasses()
+                                             : sg.makeShadowReceiverPass();
+    r->SetPass(v.shadow_pass);
+    v.shadow_key = key;
+    v.shadow_built = v.shadow_mode;
+  }
+  if (!v.chrome) {
+    if (std::shared_ptr<GraphicsNode> root = sg.getGraphicsRoot()) {
+      collect(root->findChildByName("grid"), v.hidden);
+      collect(root->findChildByName("axis"), v.hidden);
+      collect(root, v.hidden, false); // the root's own bounding box, not the scene under it
+    }
+  }
+  if (!v.camera.empty()) { // a named camera, moved by update() (or the main one, by its host)
+    auto it = cameras_.find(v.scene + "|" + v.camera);
+    if (it != cameras_.end() && v.vp->visible())
+      it->second->used = true;
+    return;
+  }
+  CameraController &cam = v.vp->camera();
+  // Framed once it has drawn something: the bounds of what this view shows (the tagged nodes it
+  // names, when it names some to show).
+  if (!v.framed && v.vp->visible()) {
+    // Its renderer re-syncs as the render reaches it, so a view made in this frame's walk still
+    // holds the main view's props as they were primed: what it leaves out, and a volren's picture
+    // for the main camera instead of its own. Re-synced now, it holds what it will draw.
+    view_->viewportManager().syncMirror(v.vp->name());
+    double b[6];
+    vtkRenderer *r = v.vp->renderer();
+    if (r && r->GetViewProps()->GetNumberOfItems() > 0) {
+      // A slice view frames on the slices on its axis that it draws, when there are any.
+      bool own = false;
+      if (slice_view && rs)
+        for (const auto &s : slices_on(*rs, v.slice_axis)) {
+          if (v.hidden.count(s.second->prop()))
+            continue;
+          // A slice is flat (no volume, which bounding_box::isNull calls null): only an
+          // inverted or empty box is skipped.
+          const cvc::bounding_box bb = s.second->getWorldBoundingBox();
+          if (bb.minx > bb.maxx || bb.miny > bb.maxy || bb.minz > bb.maxz ||
+              !(bb.maxx - bb.minx + bb.maxy - bb.miny + bb.maxz - bb.minz > 0.0))
+            continue;
+          const double sb[6] = {bb.minx, bb.maxx, bb.miny, bb.maxy, bb.minz, bb.maxz};
+          for (int i = 0; i < 3; ++i) {
+            b[2 * i] = own ? std::min(b[2 * i], sb[2 * i]) : sb[2 * i];
+            b[2 * i + 1] = own ? std::max(b[2 * i + 1], sb[2 * i + 1]) : sb[2 * i + 1];
+          }
+          own = true;
+        }
+      // A view naming tags to show waits while the nodes it lets in have no bounds yet (a
+      // mesh_lab's skeleton before its run ends), rather than framing on what else it holds.
+      bool wait = false;
+      if (!own) {
+        int matched = 0;
+        if (v.show.empty() || !rs || !shown_bounds(*rs, v.show, v.hide, b, &matched)) {
+          wait = matched > 0;
+          if (!wait) {
+            r->ComputeVisiblePropBounds(b);
+            // A volren node it draws, by its volumes' box (as VolRenNode's view picture gives its
+            // bounds): that picture joins the renderer only once its first raycast lands, after
+            // the view is framed.
+            for (const auto &[prop, vol] : v.volumes) {
+              if (vol.kind != VolumeKind::raycast || v.hidden.count(prop) || !prop->GetVisibility())
+                continue;
+              const cvc::bounding_box bb = vol.node->getWorldBoundingBox();
+              if (bb.minx > bb.maxx || bb.miny > bb.maxy || bb.minz > bb.maxz)
+                continue;
+              const double vb[6] = {bb.minx, bb.maxx, bb.miny, bb.maxy, bb.minz, bb.maxz};
+              for (int i = 0; i < 3; ++i) {
+                b[2 * i] = std::min(b[2 * i], vb[2 * i]);
+                b[2 * i + 1] = std::max(b[2 * i + 1], vb[2 * i + 1]);
+              }
+            }
+          }
+        }
+      }
+      if (!wait && valid_bounds(b)) {
+        frame_camera(cam, b, v.start, sg, v.slice_axis);
+        v.framed = true;
+      }
+    }
+  }
+  cam.update(dt);
 }
 
 void SceneViews::register_widget() {
@@ -1395,11 +1817,38 @@ void SceneViews::register_widget() {
         std::string name = w.props.str("view");
         if (name.empty())
           name = w.id.empty() ? std::string("view") : w.id;
-        const std::string scene = w.props.str("scene"); // "" the document's scene: block
-        View *v = view_for(name, scene);
+        // Its scene: the document's scene: ("") or one of its scenes: (an id). Inside a mount with
+        // a scene (ARIADNE_SHELL.md 4.3) those are the mount's, as when it runs alone;
+        // `scene: { mount: <as> }` is the scene of the document mounted as <as> beside it; and a
+        // mount's scene window (scene_window, which the loader gives it) is its scene's own view.
+        const bool own = w.props.flag("scene_window", false);
+        const std::string &scope = backend_->custom_scope();
+        std::string scene = w.props.str("scene");
+        std::string named = scene; // as the document names it, for the message below
+        if (own) {
+          scene = "mount:" + scope;
+          // In the main view (4.4): its own viewport draws the whole frame, not this window's
+          // texture. Its window is hidden then; this keeps one that a document shows anyway empty.
+          if (scene == front_) {
+            ImGui::TextDisabled("[in the main view]");
+            return {};
+          }
+        } else if (const ari::Value *sv = w.props.find("scene"); sv && sv->is_map()) {
+          const std::string as = sv->str("mount");
+          named = "mount: " + as;
+          scene =
+              "mount:" + (as.empty() ? std::string() : ari::resolve_bind(scope, "includes." + as));
+        } else if (mount_at_) {
+          const std::string m = mount_at_(scope);
+          if (!m.empty())
+            scene = "mount:" + m + (scene.empty() ? std::string() : "/" + scene);
+        }
+        View *v = view_for(name, scene, own);
         if (!v) {
-          if (!scene.empty())
-            ImGui::TextDisabled("[viewport %s: no scene '%s']", name.c_str(), scene.c_str());
+          if (own)
+            return {}; // its scene is not realized (yet, or any more)
+          if (!named.empty())
+            ImGui::TextDisabled("[viewport %s: no scene '%s']", name.c_str(), named.c_str());
           else
             ImGui::TextDisabled("[viewport %s: the host has a viewport of that name]",
                                 name.c_str());
@@ -1455,7 +1904,7 @@ void SceneViews::register_widget() {
         start.elevation = w.props.num("elevation", 0.0);
         start.zoom = w.props.num("zoom", 1.0);
         ari::read_scene_camera_viewpoint(w.props, start); // position, target, up, fov, ...
-        if (!same_start(start, v->start)) {
+        if (!own && !same_start(start, v->start)) {       // a scene window starts as its scene says
           v->start = start;
           v->framed = false;
         }
@@ -1491,12 +1940,35 @@ void SceneViews::register_widget() {
                 ? "off"
                 : "shared";
         // override: { <node id | tag | "*">: { drawstyle, opacity, color, line_width,
-        // point_size }, ... }, in order.
+        // point_size, transfer_function, transform }, ... }, in order.
         v->overrides.clear();
         if (const ari::Value *ov = w.props.find("override"))
-          if (ov->is_map())
-            for (const auto &e : ov->entries)
-              v->overrides.emplace_back(e.first, look_of(e.second));
+          if (ov->is_map()) {
+            SceneSlot slot;
+            const bool scoped = scenes_ && scenes_(v->scene, slot) && slot.sg;
+            for (const auto &e : ov->entries) {
+              Look l = look_of(e.second);
+              // transfer_function: { bind: <key> }: the model string at that key (a tf_editor's),
+              // read every frame. Unset or malformed: the node's own transfer function.
+              if (!l.tf_key.empty()) {
+                l.has_tf = false;
+                if (scoped) {
+                  l.tf_key = ari::resolve_bind(key_scope(*slot.sg), l.tf_key);
+                  const std::string s =
+                      ari::read_or<std::string>(slot.sg->appContext(), l.tf_key, "");
+                  auto &cached = v->bound_tf[l.tf_key];
+                  cvc::tf::model m;
+                  if (!s.empty() && (s == cached.first || cvc::tf::from_string(s, m))) {
+                    if (s != cached.first)
+                      cached = {s, std::move(m)};
+                    l.has_tf = true;
+                    l.tf = cached.second;
+                  }
+                }
+              }
+              v->overrides.emplace_back(e.first, std::move(l));
+            }
+          }
         if (const ari::Value *bg = w.props.find("clear_color"))
           if (bg->is_seq() && bg->items.size() >= 3) {
             v->vp->setBackground(bg->items[0].as_double(), bg->items[1].as_double(),
@@ -1526,20 +1998,34 @@ void SceneViews::register_widget() {
         float hpx = static_cast<float>(w.props.num("height", 0.0)) * unit;
         if (!(hpx > 0.0f))
           hpx = wpx * 0.75f;
+        if (w.props.flag("fill", false)) { // the rest of its window (a mount's scene window)
+          wpx = std::max(avail.x, 32.0f);
+          hpx = std::max(avail.y, 32.0f);
+        }
         const std::string id = "##viewport." + name;
         ImGui::InvisibleButton(id.c_str(), ImVec2(wpx, hpx),
                                ImGuiButtonFlags_MouseButtonLeft |
                                    ImGuiButtonFlags_MouseButtonRight |
                                    ImGuiButtonFlags_MouseButtonMiddle);
-        ImRect r(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-        r.ClipWithFull(ImGui::GetCurrentWindow()->ClipRect); // the part that shows
-        const ImVec2 disp = ImGui::GetIO().DisplaySize;
+        // The whole widget, and the part of it the window shows (it clips and scrolls it).
+        const ImRect whole(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        ImRect r = whole;
+        r.ClipWithFull(ImGui::GetCurrentWindow()->ClipRect);
+        const ImGuiIO &gio = ImGui::GetIO();
+        const ImVec2 disp = gio.DisplaySize;
         if (r.GetWidth() < 1.0f || r.GetHeight() < 1.0f || disp.x <= 0.0f || disp.y <= 0.0f)
           return {}; // scrolled out of sight: not drawn this frame
-        backend_->cut_window_background(r.Min.x, r.Min.y, r.Max.x, r.Max.y);
-        // Normalized, in VTK's y-up window space.
-        const double reg[4] = {r.Min.x / disp.x, 1.0 - r.Max.y / disp.y, r.Max.x / disp.x,
-                               1.0 - r.Min.y / disp.y};
+        // It draws into a texture of its own, the widget's size in framebuffer pixels, which the
+        // window shows as an image (below), so the window stacks, clips and scrolls the view as it
+        // does any of its content (Viewport::setTextureSize).
+        const ImVec2 fbs = gio.DisplayFramebufferScale;
+        v->vp->setTextureSize(
+            std::max(1, static_cast<int>(std::lround(whole.GetWidth() * fbs.x))),
+            std::max(1, static_cast<int>(std::lround(whole.GetHeight() * fbs.y))));
+        // Where it shows: the whole widget, normalized in VTK's y-up window space (past the
+        // window's edges when it is partly out of sight). A pick there lands in its texture.
+        const double reg[4] = {whole.Min.x / disp.x, 1.0 - whole.Max.y / disp.y,
+                               whole.Max.x / disp.x, 1.0 - whole.Min.y / disp.y};
         bool moved = false;
         for (int i = 0; i < 4; ++i)
           moved = moved || std::fabs(reg[i] - v->region[i]) > 1e-6;
@@ -1550,9 +2036,29 @@ void SceneViews::register_widget() {
         if (!v->vp->visible())
           v->vp->setVisible(true);
         v->drawn = true;
+        // Made this frame: what it leaves out, its shadows and its camera's framing now, as the
+        // next update() would, so its first frame already shows the view.
+        if (v->fresh) {
+          v->fresh = false;
+          prepare(*v, 0.0);
+          auto it = cameras_.find(v->scene + "|" + v->camera);
+          if (it != cameras_.end() && !it->second->framed) {
+            double bounds[6], clip_near = 0.0, clip_far = 0.0; // near: and far: fix them
+            if (frame_named(*it->second, bounds) && it->second->driver &&
+                it->second->driver->GetActiveCamera() == it->second->cam) {
+              it->second->ctl->update(0.0);
+              if (!it->second->ctl->clipRange(clip_near, clip_far))
+                it->second->driver->ResetCameraClippingRange(bounds);
+            }
+          }
+        }
 
-        // Its caption in the corner, and an outline while the pointer is over it or drags it.
+        // The view, as an image of its texture (GL's rows run bottom-up), then its caption in the
+        // corner, and an outline while the pointer is over it or drags it.
         ImDrawList *dl = ImGui::GetWindowDrawList();
+        if (const unsigned int tex = v->vp->texture())
+          dl->AddImage(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)), whole.Min,
+                       whole.Max, ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f));
         const std::string caption = w.props.str("caption");
         if (!caption.empty()) {
           const ImVec2 pad(4.0f * unit, 2.0f * unit);
@@ -1575,12 +2081,14 @@ void SceneViews::register_widget() {
           CameraController &cam = controller(*v);
           const ImGuiIO &io = ImGui::GetIO();
           if (ImGui::IsItemHovered() && io.MouseWheel != 0.0f) {
-            // At the pointer, in VTK display coordinates: a slice view zooms about it.
-            const int px =
-                static_cast<int>(std::lround(io.MousePos.x * io.DisplayFramebufferScale.x));
-            const int py = static_cast<int>(
-                std::lround((io.DisplaySize.y - io.MousePos.y) * io.DisplayFramebufferScale.y));
-            cam.mouseWheelAt(io.MouseWheel, px, py);
+            // At the pointer, in its renderer's display coordinates (its texture's pixels): a slice
+            // view zooms about it.
+            double at[2];
+            v->vp->windowToRenderer(
+                io.MousePos.x * io.DisplayFramebufferScale.x,
+                (io.DisplaySize.y - io.MousePos.y) * io.DisplayFramebufferScale.y, at);
+            cam.mouseWheelAt(io.MouseWheel, static_cast<int>(std::lround(at[0])),
+                             static_cast<int>(std::lround(at[1])));
           }
           if (!v->pick && ImGui::IsItemHovered() &&
               ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
@@ -1634,6 +2142,18 @@ void SceneViews::register_widget() {
           --v->settle;
           v->vp->invalidate();
         }
+        // §5.30 a right-click menu over it gets the pick at the pointer, taken as it opens.
+        if (w.context_menu)
+          edit.context_pick = [this, v] {
+            const ImGuiIO &io = ImGui::GetIO();
+            PickHit hit;
+            pick_at(*v, io.MousePos.x * io.DisplayFramebufferScale.x,
+                    (io.DisplaySize.y - io.MousePos.y) * io.DisplayFramebufferScale.y, hit);
+            std::vector<std::pair<std::string, std::string>> f = hit_fields(hit, v->scene);
+            f.emplace_back("view", v->name);
+            f.emplace_back("mods", pointer_mods());
+            return f;
+          };
         return edit;
       });
 #endif

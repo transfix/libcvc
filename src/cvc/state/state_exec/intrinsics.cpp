@@ -879,10 +879,15 @@ value_t intrinsic_spawn(intrinsics_context *ctx, std::span<const value_t> args) 
   opts.uid = ctx->uid;
   // A child keeps its parent's owner (design 7.2; td 5 item 6), so a host's kill_owner reaps it.
   const process_ptr &running = ctx->sched->current_process();
-  if (running)
+  if (running) {
     opts.owner = running->owner;
-  else if (ctx->proc)
+    opts.owner_root = running->owner_root;
+    opts.account = running->account; // and its frame budget (an Ariadne mount's)
+  } else if (ctx->proc) {
     opts.owner = ctx->proc->owner;
+    opts.owner_root = ctx->proc->owner_root;
+    opts.account = ctx->proc->account;
+  }
   // Its parent, and its priority and floor (design 7.2). A host's spawn, with no process
   // stepping, is unchecked, as a host's calls are.
   opts.parent_pid = ctx->sched->current_pid();
@@ -950,25 +955,37 @@ value_t intrinsic_self_uid(intrinsics_context *ctx, std::span<const value_t> arg
   return value_t(ctx->uid);
 }
 
+namespace {
+// Whose a control intrinsic's call is (S2-Q8, exec_router.h's owner rule): the stepping process's
+// owner, else the context's own process's, else "" (a host's context): "" sees and controls every
+// process of its scheduler, as before, and nothing in another group.
+std::string acting_owner(const intrinsics_context *ctx) {
+  const process *p = running_process(ctx);
+  return p ? p->owner : std::string();
+}
+} // namespace
+
+// kill, pause and resume under the owner rule (scheduler_base::control_as): another owner's pid is
+// unknown; a pid in another group of the caller's owner is posted there, #t for "requested".
 value_t intrinsic_kill(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 1, "kill");
   require_sched(ctx, "kill");
   int pid = static_cast<int>(as_int(args[0], "kill"));
-  return value_t(ctx->sched->kill(pid));
+  return value_t(ctx->sched->control_as(acting_owner(ctx), pid, control_cmd::kind::kill));
 }
 
 value_t intrinsic_pause(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 1, "pause");
   require_sched(ctx, "pause");
   int pid = static_cast<int>(as_int(args[0], "pause"));
-  return value_t(ctx->sched->pause(pid));
+  return value_t(ctx->sched->control_as(acting_owner(ctx), pid, control_cmd::kind::pause));
 }
 
 value_t intrinsic_resume(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 1, "resume");
   require_sched(ctx, "resume");
   int pid = static_cast<int>(as_int(args[0], "resume"));
-  return value_t(ctx->sched->resume(pid));
+  return value_t(ctx->sched->control_as(acting_owner(ctx), pid, control_cmd::kind::resume));
 }
 
 value_t intrinsic_sleep(intrinsics_context *ctx, std::span<const value_t> args) {
@@ -1059,6 +1076,7 @@ value_t intrinsic_await(intrinsics_context *ctx, call_args args) {
   // suspend until the producer delivers, then resume with the resolved value threaded into the
   // enclosing expression.
   if (const std::optional<std::string> fchan = future_channel_of(args[0])) {
+    enforce_sandbox_channel(ctx, *fchan, /*resolved=*/true, "await");
     if (stepping && can_await(args.context())) {
       if (proc && !proc->inbox.empty()) {
         value_t msg = std::move(proc->inbox.front());
@@ -1109,6 +1127,7 @@ value_t intrinsic_await_all(intrinsics_context *ctx, call_args args) {
       const std::optional<std::string> chan = future_channel_of(f);
       if (!chan)
         continue;
+      enforce_sandbox_channel(ctx, *chan, /*resolved=*/true, "await-all");
       if (!parkable)
         throw dsl_error("RuntimeError", "await-all: can't wait for a channel future here");
       detail::await_request r{*chan, "await-all", nil_value(), /*retry=*/true, i};
@@ -1151,9 +1170,13 @@ value_t intrinsic_ps(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 0, "ps");
   require_sched(ctx, "ps");
   auto procs = ctx->sched->list_processes();
+  // The owner rule (S2-Q8): an owned caller lists only its owner's processes.
+  const std::string owner = acting_owner(ctx);
   std::vector<value_t> result;
   result.reserve(procs.size());
   for (auto &pi : procs) {
+    if (!owner.empty() && pi.owner != owner)
+      continue;
     // Each process → dict with key fields
     std::vector<std::pair<std::string, value_t>> entries;
     entries.emplace_back("pid", value_t(static_cast<int64_t>(pi.pid)));
@@ -1162,6 +1185,8 @@ value_t intrinsic_ps(intrinsics_context *ctx, std::span<const value_t> args) {
     entries.emplace_back("priority", value_t(static_cast<int64_t>(pi.priority)));
     entries.emplace_back("uid", value_t(pi.uid));
     entries.emplace_back("steps", value_t(static_cast<int64_t>(pi.step_count)));
+    // Whose it is: its chroot relative to its owner's root (docs/roadmap/ARIADNE_SHELL.md 4.10).
+    entries.emplace_back("scope", value_t(pi.scope));
     result.push_back(make_dict(std::move(entries)));
   }
   return make_list(std::move(result));
@@ -1191,6 +1216,9 @@ value_t intrinsic_inspect(intrinsics_context *ctx, std::span<const value_t> args
   auto info = ctx->sched->get_process_info(pid);
   if (!info)
     return nil_value();
+  // The owner rule (S2-Q8): another owner's process is unknown to an owned caller.
+  if (const std::string owner = acting_owner(ctx); !owner.empty() && info->owner != owner)
+    return nil_value();
   std::vector<std::pair<std::string, value_t>> entries;
   entries.emplace_back("pid", value_t(static_cast<int64_t>(info->pid)));
   entries.emplace_back("name", value_t(info->name));
@@ -1198,6 +1226,7 @@ value_t intrinsic_inspect(intrinsics_context *ctx, std::span<const value_t> args
   entries.emplace_back("priority", value_t(static_cast<int64_t>(info->priority)));
   entries.emplace_back("uid", value_t(info->uid));
   entries.emplace_back("gid", value_t(info->gid));
+  entries.emplace_back("scope", value_t(info->scope));
   entries.emplace_back("steps", value_t(static_cast<int64_t>(info->step_count)));
   append_budget_usage(entries, *info);
   entries.emplace_back("elapsed_time", value_t(info->elapsed_time));
@@ -1483,7 +1512,8 @@ std::string resolve_channel(intrinsics_context *ctx, const std::string &channel)
 // declared app-root-global (for a '/'-ref); or a channel granted via a planted transparent-link
 // (a §12 mount grant). Otherwise throw (the action lane catches it fail-safe and warns once). A
 // no-op unless enforce is set (warn/off leave it false — the load lint handled those at load).
-void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel) {
+void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel, const char *verb) {
+  enforce_sandbox_channel(ctx, channel, /*resolved=*/false, verb);
   if (!ctx || !ctx->channels || !ctx->channels->enforce)
     return;
   if (channel.find('#') != std::string::npos)
@@ -1513,8 +1543,8 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> arg
   expect_min(args, 2, "msg-send");
   require_root(ctx, "msg-send");
   auto &path = as_string(args[0], "msg-send");
-  enforce_channel_policy(ctx,
-                         path); // §12 runtime enforcement (strict policy → throw if undeclared)
+  // §12 runtime enforcement (strict policy → throw if undeclared)
+  enforce_channel_policy(ctx, path, "msg-send");
   auto &payload = as_string_or_bytes(args[1], "msg-send"); // text OR binary
   const bool binary = is_bytes_value(args[1]);
   std::string content_type = binary ? "application/octet-stream" : "text/plain";
@@ -1542,27 +1572,31 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> arg
       result.status == cvc::state::send_message_result::status_kind::delivered ? "delivered"
                                                                                : "error";
 
-  // Return value to the SENDER: {status, path} — unchanged contract (callers/tests rely on this).
-  std::vector<std::pair<std::string, value_t>> ret_entries;
-  ret_entries.emplace_back("status", value_t(status_str));
-  ret_entries.emplace_back("path", value_t(result.resolved_path));
-  auto ret = make_dict(std::move(ret_entries));
-
   // Deliver an ENVELOPE to receivers on this channel: {status, path, content_type, payload}. The
   // payload keeps the ORIGINAL value type — a string stays a string, bytes stay bytes — so a
   // (msg-recv) on this channel gets the actual binary/text data (not just the {status,path} ack it
   // used to get). The SCHEDULER key is chroot-scoped (resolve_channel); the state-side sendMessage
   // above stays on the raw path — the two buses are independent, as before.
+  bool refused = false;
   if (ctx->sched) {
     std::vector<std::pair<std::string, value_t>> env_entries;
     env_entries.emplace_back("status", value_t(status_str));
     env_entries.emplace_back("path", value_t(result.resolved_path));
     env_entries.emplace_back("content_type", value_t(content_type));
     env_entries.emplace_back("payload", args[1]); // original value_t — binary preserved
-    ctx->sched->deliver_to_receivers(resolve_channel(ctx, path), make_dict(std::move(env_entries)));
+    // -1: the key's home, in another group, refused it at its ingress cap (S2-Q10).
+    refused = ctx->sched->deliver_to_receivers(resolve_channel(ctx, path),
+                                               make_dict(std::move(env_entries))) == -1;
   }
 
-  return ret;
+  // Return value to the SENDER: {status, path} — unchanged contract (callers/tests rely on this),
+  // and {status "error", path, reason "ingress full"} when the home refused it (S2-Q10, MS-10).
+  std::vector<std::pair<std::string, value_t>> ret_entries;
+  ret_entries.emplace_back("status", value_t(refused ? std::string("error") : status_str));
+  ret_entries.emplace_back("path", value_t(result.resolved_path));
+  if (refused)
+    ret_entries.emplace_back("reason", value_t(std::string("ingress full")));
+  return make_dict(std::move(ret_entries));
 }
 
 value_t intrinsic_msg_recv(intrinsics_context *ctx, call_args args) {
@@ -1576,10 +1610,11 @@ value_t intrinsic_msg_recv(intrinsics_context *ctx, call_args args) {
   // raw string goes through §12 policy + chroot-scoping as before.
   std::string ch;
   if (const std::optional<std::string> fchan = future_channel_of(args[0])) {
+    enforce_sandbox_channel(ctx, *fchan, /*resolved=*/true, "msg-recv");
     ch = *fchan;
   } else {
     const std::string &raw = as_string(args[0], "msg-recv");
-    enforce_channel_policy(ctx, raw);
+    enforce_channel_policy(ctx, raw, "msg-recv");
     ch = resolve_channel(ctx, raw);
   }
 
@@ -1599,7 +1634,7 @@ value_t intrinsic_msg_pending(intrinsics_context *ctx, std::span<const value_t> 
   expect_exact(args, 1, "msg-pending");
   require_sched(ctx, "msg-pending");
   const std::string &raw = as_string(args[0], "msg-pending");
-  enforce_channel_policy(ctx, raw);                 // §12 runtime enforcement (strict → throw)
+  enforce_channel_policy(ctx, raw, "msg-pending");  // §12 runtime enforcement (strict → throw)
   const std::string ch = resolve_channel(ctx, raw); // §12 chroot-scoped scheduler key
   return value_t(static_cast<int64_t>(ctx->sched->pending_message_count(ch)));
 }
@@ -1844,6 +1879,33 @@ std::string resolve_channel_key(const std::string &root_path, const std::string 
   if (root_path.empty())
     return channel; // root scope: identity — backward-compatible with every raw-key msg-* caller
   return root_path + cvc::state::SEPARATOR + "channels" + cvc::state::SEPARATOR + channel;
+}
+
+void enforce_sandbox_channel(const intrinsics_context *ctx, const std::string &channel,
+                             bool resolved, const char *verb) {
+  if (!ctx || !ctx->channels || ctx->channels->sandbox.empty())
+    return;
+  const channel_policy &p = *ctx->channels;
+  const auto refuse = [&](const std::string &why) {
+    throw dsl_error("PermissionError", std::string(verb) + ": the channel '" + channel + "' " +
+                                           why + ", and a sandboxed document (" + p.sandbox +
+                                           ") reaches only its own (ARIADNE_SHELL.md 4.12)");
+  };
+  if (channel.find('#') != std::string::npos) {
+    if (!p.own_hash || !p.own_hash(channel))
+      refuse("is the runtime's or another program's");
+    return;
+  }
+  if (!resolved) {
+    if (!channel.empty() && channel.front() == '/')
+      refuse("is global to the app");
+    return; // private to its root (resolve_channel), or a link its document was granted
+  }
+  // A channel future's key, resolved already: under its own root.
+  const std::string &root = ctx->root_path;
+  if (root.empty() || channel.size() <= root.size() || channel.compare(0, root.size(), root) != 0 ||
+      channel[root.size()] != cvc::state::SEPARATOR[0])
+    refuse("is outside its scope");
 }
 
 value_t make_future(const std::string &channel) {

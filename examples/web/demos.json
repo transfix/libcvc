@@ -12,8 +12,10 @@
     "volslice_bunny_ari",
     "orthoslicer_ari",
     "volume_grid_ari",
+    "volume_grid_segment_ari",
     "volume_grid_contours_ari",
     "skeleton_lab_ari",
+    "tight_cocone_lab_ari",
     "contour_tiler_ari",
     "fem_gallery_ari",
     "viewer_grid_ari",
@@ -25,12 +27,14 @@
     "ari_tvision",
     "terminal_scene_term",
     "terminal_tour_term",
+    "nav_fleet_swarm_ari",
+    "nav_scrub",
+    "nav_fog_ghost_ari",
+    "bunny_shadow",
+    "terrain_lab",
     "nav_city_swarm",
     "nav_city_drive",
-    "nav_fog_ghost",
-    "nav_scrub",
-    "bunny_shadow",
-    "terrain_lab"
+    "nav_fog_ghost"
   ],
   "demos": {
     "arigl": {
@@ -121,6 +125,15 @@
       "card": false,
       "desc": "the old terrain lab address: opens the Ariadne terrain lab (terrain_lab_ari)"
     },
+    "nav_fog_ghost_ari": {
+      "app": "arigl",
+      "doc": "nav_fog_ghost",
+      "title": "fog ghost",
+      "desc": "a vehicle detours a wall its stale map shows, then senses it was never there",
+      "blurb":
+          "The fog-of-war ghost story from GRL-SNAM on a 2-D map: one vehicle crosses an open field with a stale map that shows a wall across its path, a wall the field does not have. Belief is all it has, so its A* route over that belief bends round the wall's end; as it drives, its sensor's rays clear the phantom cell by cell (an amber wall wearing away, amber lights going out on the ground), the route is planned again, and it drives straight through where the wall stood. The ground shows what it knows (never seen, remembered, in view), the blue plan runs to its carrot against the yellow track it has driven, and a caption tells the story at half real time. Switch to the dynamic scenario, an honest map and a second vehicle crossing the path, or to a 3-D view. cvc::nav's reactive drive in an Ariadne document: no Python, no libtorch.",
+      "thumb": "img/nav_fog_ghost_ari.jpg"
+    },
     "lsystem_forest": {
       "desc": "a procedural L-system island with wind, sea and ray-cast cloud volumes",
       "blurb":
@@ -133,17 +146,26 @@
           "Sail a procedural coastline where a GPU FFT ocean rolls in: an FFT-synthesised wave spectrum evolved live on the GPU, an L-system shore, sky and sun, with a free orbit/fly camera. 100% procedural — nothing is downloaded.",
       "thumb": "img/lsystem_coast.jpg"
     },
-    "nav_city_swarm": {
-      "desc": "the GRL-SNAM reactive swarm on a procedural city",
+    "nav_fleet_swarm_ari": {
+      "app": "arigl",
+      "doc": "nav_fleet_swarm",
+      "title": "fleet swarm",
+      "desc": "240 Humvees swarm a small world, seen from above",
       "blurb":
-          "800 vehicles cross a foggy city with no global plan — the GRL-SNAM reactive swarm on the cvc::nav runtime (no Python, no libtorch). Tune agents, fog and belief live, then Apply / Restart to watch shared belief beat private belief on the same city.",
-      "thumb": "img/nav_city_swarm.jpg"
+          "One fleet of the world's vehicles, 240 Humvees in six teams, each in its team's colour, crosses a small terrain lab world (relief, trees, rocks and a roads-first city, generated in the page) with no global plan: each vehicle reacts locally on the cvc::nav runtime, driven by the published trained CoefMLP (the built-in net until it arrives). Every 15 seconds of world time each team's rally point swaps across the world, so the six teams cross its middle through each other and back, a beacon on each. The vehicles keep from driving through each other (where teams cross they queue), the fleet is drawn at scale, one mesh for all of it and the nearest few vehicles their own nodes, and the sun casts shadows. Set how many vehicles there are, generate a new terrain or switch to a city of blocks, put the fleet (or one team) on Jolt's physics, chase a vehicle, change the world's speed, the policy and what the fleet senses; the panel shows the frame rate.",
+      "thumb": "img/nav_fleet_swarm_ari.jpg"
+    },
+    "nav_city_swarm": {
+      "app": "arigl",
+      "doc": "nav_fleet_swarm",
+      "card": false,
+      "desc": "the old swarm demo's address (a retired C++ demo): opens the fleet swarm (nav_fleet_swarm_ari)"
     },
     "nav_city_drive": {
-      "desc": "colour-coded convoys thread real downtown Austin to six rally points",
-      "blurb":
-          "The legible cousin of the swarm: a few dozen vehicles in colour-coded convoys thread real downtown Austin to six rally points with no global plan — pure local reaction on the cvc::nav runtime (no Python, no libtorch), driven by the published trained CoefMLP. Chase-cam onto a lead vehicle, drag a rally point to re-route a whole convoy live, and under fog watch each convoy's sensed corridor light up in its own colour. Switch belief between shared, grouped and private.",
-      "thumb": "img/nav_city_drive.jpg"
+      "app": "arigl",
+      "doc": "nav_fleet_swarm",
+      "card": false,
+      "desc": "the old convoy demo's address (a retired C++ demo): opens the fleet swarm (nav_fleet_swarm_ari)"
     },
     "nav_scrub": {
       "desc": "watch a navigation policy learn, checkpoint by checkpoint",
@@ -152,10 +174,10 @@
       "thumb": "img/nav_scrub.jpg"
     },
     "nav_fog_ghost": {
-      "desc": "one agent detours a phantom wall, then senses it clear",
-      "blurb":
-          "Fog of war: a vehicle detours a phantom wall its stale map shows but reality lacks, then erases it cell by cell as its sensor clears the ground. Switch between two limited-belief scenarios — ghost (a phantom wall) and dynamic (a vehicle crossing its path).",
-      "thumb": "img/nav_fog_ghost.jpg"
+      "app": "arigl",
+      "doc": "nav_fog_ghost",
+      "card": false,
+      "desc": "the old fog-ghost address (a retired C++ demo): opens the Ariadne fog ghost (nav_fog_ghost_ari)"
     },
     "volren_bunny": {
       "desc": "the Stanford bunny as a signed-distance volume, CPU-raycast live",
@@ -209,6 +231,15 @@
           "VolumeGridRover rebuilt as an Ariadne component over a volume_grid node: the signed distance field of the embedded Stanford bunny in three slice planes, a slice view under the XY / XZ / ZY switch beside a 3D view of the planes, and a panel with the probe, the point classes and the transfer function. Click in the slice view to mark a point of the current class (or unmark one), drag to select points in a rubber band, Shift+Ctrl drag to move them; Navigate moves the other planes to the voxel clicked, and the probe follows the pointer.",
       "thumb": "img/volume_grid_ari.jpg"
     },
+    "volume_grid_segment_ari": {
+      "app": "arigl",
+      "doc": "volume_grid_segment",
+      "title": "volume grid segmentation",
+      "desc": "VolumeGridRover's Segmentation tab: the bones of a CT segmented from three seeds",
+      "blurb":
+          "VolumeGridRover's Segmentation tab in Ariadne, on VolRover's own Visible Human CT of a torso: a seed on the spine and one in each arm seed GenSeg's fast marching (Bajaj, Yu and Auer 2003, ported to libcvc), which fills each bone above the threshold as a sliced task on the page's scheduler, the labels drawing on the slices as the fronts advance; then each class's surface is made, and the Bones view shows them alone. Move the thresholds or gamma and press Segment again, or mark more seeds with the Points tool; each class's colour and Show recolour or hide its labels and surface.",
+      "thumb": "img/volume_grid_segment_ari.jpg"
+    },
     "volume_grid_contours_ari": {
       "app": "arigl",
       "doc": "volume_grid_contours",
@@ -226,6 +257,15 @@
       "blurb":
           "The VolumeRover skeletonization, ported to libcvc, on a mesh_lab node and a real protein: PDB entry 1GRL, a subunit of the chaperonin GroEL. Its heavy atoms are blurred into a density (TexMol's blur maps, ported too) like a low-resolution map, where a helix reads as a rod, and the density's isosurface is decimated to 4,000 triangles and skeletonized a slice at a time on the page's scheduler, so the page keeps drawing while it runs. The strands (green, with blue stars) run along the helices, and the sheets are drawn inside the see-through surface; a second view shows the skeleton alone. The Molecule window changes the blur and makes the surface again; the Mesh tools panel's Skeleton section sets the parameters, runs it again with a progress bar and a Stop button, and shows or hides each part.",
       "thumb": "img/skeleton_lab_ari.jpg"
+    },
+    "tight_cocone_lab_ari": {
+      "app": "arigl",
+      "doc": "tight_cocone_lab",
+      "title": "tight cocone lab",
+      "desc": "a watertight surface through a point cloud: the Stanford bunny's points, joined up again",
+      "blurb":
+          "VolumeRover's Tight Cocone, ported to libcvc, as a component over data the app holds: the app makes a point set (the embedded Stanford bunny's 8,000 vertices), and the tight_cocone window runs Dey and Goswami's Tight Cocone on it a slice at a time on the page's scheduler, so the page keeps drawing while it works. The exact Delaunay triangulation of the points is peeled from outside in, and the facets between the inside and the outside become a closed surface, which goes back into the dataset beside the points and is drawn. Change the cocone and flatness angles and run it again; Robust Cocone first leaves out the points off a smooth surface, for a noisy scan. View > Input shows the mesh the points came from.",
+      "thumb": "img/tight_cocone_lab_ari.jpg"
     },
     "contour_tiler_ari": {
       "app": "arigl",

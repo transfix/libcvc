@@ -71,22 +71,27 @@
 // The steering wind the cells ride is the scene's one wind (R5), read through steeringWind(): with
 // a scene wind (O14's wind.speed / wind.dir) its heading at its speed at the deck's base, else the
 // cloud deck's own, sky.wind_az at the deck's drift speed, so the storms move with the clouds
-// drawn. A change in it is logged as a
-// steer event at the time it settles (it has held for HOLD_FRAMES frames), so the cells' tracks
-// stay a function of the events; so is a change of weather.time_scale (a rate event: weather
-// seconds per world second). weather.request starts a storm ("upwind": born upwind, timed to
-// cross the ground in its prime; "overhead": in its prime over the ground's centre now) or clears
-// the sky ("calm"), each an event at the time asked, and is emptied once read.
+// drawn. A change in it is logged as a steer event, so the cells' tracks stay a function of the
+// events; so is a change of weather.time_scale (a rate event: weather seconds per world second).
+// The scene's world logs both when it runs this weather (cvc::ariadne::WeatherFriction, F4: on the
+// clock, drawn or headless alike), and this node reads them from weather.events; in a scene with no
+// physics world it logs them itself, at the time a change settles (held for HOLD_FRAMES frames).
+// weather.request starts a storm ("upwind": born upwind, timed to cross the ground in its prime;
+// "overhead": in its prime over the ground's centre now) or clears the sky ("calm"), each an event
+// at the time asked, and is emptied once read.
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_weather.h> // scene_weather_params: the storms' props, as the world reads them
 #include <cvc/ariadne/scene_wind.h>    // the scene's wind: the steering, and the rain's slant
+#include <cvc/ariadne/shown_clock.h>   // the time the scene is drawn at (OW5q)
 #include <cvc/ariadne/value.h>
 #include <cvc/core/app.h>
+#include <cvc/core/scene_clocks.h> // a mounted scene's own clock (ARIADNE_SHELL.md 4.4)
 #include <cvc/core/world_clock.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/gl/GeometryNode.h>
@@ -405,6 +410,7 @@ struct WeatherRT {
   std::string prefix; // the scene's state prefix (its wind's keys)
   cvc::world::weather model;
   std::string gustKey; // weather.gust_front: the storm wind's peak (the rain's slant here)
+
   // Its keys (weather.* or the node's keys: root).
   std::string eventsKey, scaleKey, requestKey;
   std::string stateKey, storminessKey, cellsKey, stormsKey, rainKey, deckKey;
@@ -428,6 +434,10 @@ struct WeatherRT {
   double pendSpeed = 0.0, pendAz = 0.0, pendScale = 1.0;
   int steerHeld = 0, scaleHeld = 0;
   bool first = true;
+  // The scene's world runs this weather (its WeatherFriction), and so logs the steering and the
+  // time scale (scene_weather.h): this node only reads them. Set by its scene tick.
+  std::string id;
+  bool worldSteers = false;
   // O19, the rain: its keys (how strong the streaks, rings, fog and wet ground are; the streaks'
   // share of their most; the rain at the camera, published), the sky's (its tracks and constants),
   // the ground under the camera, and the streaks.
@@ -512,9 +522,15 @@ std::string discs(const cvc::world::weather_now &w) {
 void rain(WeatherRT &r, const cvc::world::weather_now &w, vtkRenderer *ren);
 void lightning(WeatherRT &r, vtkRenderer *ren);
 
+// The time the storms are drawn at: the scene's shown time (OW5q: a client of a relay draws the
+// relay's storms at the relay's time, shown_clock.h), else the app's world clock's.
+double weather_time(const WeatherRT &r) {
+  return ari::shown_time(*r.app, r.prefix, cvc::scene_clock(*r.app, r.prefix).t());
+}
+
 void tick(WeatherRT &r, vtkRenderer *ren) {
   cvc::app &app = *r.app;
-  const double t = app.world_clock().t();
+  const double t = weather_time(r);
   // The events, when someone else wrote them (a server, a script).
   {
     const std::string text = ari::read_or<std::string>(app, r.eventsKey, std::string());
@@ -570,7 +586,13 @@ void tick(WeatherRT &r, vtkRenderer *ren) {
     r.scaleHeld = 0;
   }
   const bool windHeld = ++r.steerHeld >= HOLD_FRAMES, scaleHeld = ++r.scaleHeld >= HOLD_FRAMES;
-  if (windHeld && (std::fabs(speed - r.steerSpeed) > 1e-6 || std::fabs(az - r.steerAz) > 1e-6)) {
+  if (r.worldSteers) {
+    // The scene's world logs them (on the clock): what is in effect is what it logged.
+    r.steerSpeed = speed;
+    r.steerAz = az;
+    r.scale = scale;
+  } else if (windHeld &&
+             (std::fabs(speed - r.steerSpeed) > 1e-6 || std::fabs(az - r.steerAz) > 1e-6)) {
     cvc::world::weather_event e;
     e.type = cvc::world::weather_event::kind::steer;
     e.t = t;
@@ -580,7 +602,7 @@ void tick(WeatherRT &r, vtkRenderer *ren) {
     r.steerSpeed = speed;
     r.steerAz = az;
   }
-  if (scaleHeld && std::fabs(scale - r.scale) > 1e-9) {
+  if (!r.worldSteers && scaleHeld && std::fabs(scale - r.scale) > 1e-9) {
     cvc::world::weather_event e;
     e.type = cvc::world::weather_event::kind::rate;
     e.t = t;
@@ -683,7 +705,7 @@ void tick(WeatherRT &r, vtkRenderer *ren) {
 // rings, shafts and fog), and the streaks near the camera.
 void rain(WeatherRT &r, const cvc::world::weather_now &w, vtkRenderer *ren) {
   cvc::app &app = *r.app;
-  const double t = app.world_clock().t();
+  const double t = weather_time(r);
   const double strength[4] = {std::max(0.0, ari::read_or<double>(app, r.streaksKey, 1.0)),
                               std::max(0.0, ari::read_or<double>(app, r.ringsKey, 1.0)),
                               std::max(0.0, ari::read_or<double>(app, r.fogKey, 1.0)),
@@ -786,7 +808,7 @@ void rain(WeatherRT &r, const cvc::world::weather_now &w, vtkRenderer *ren) {
 constexpr double FLASH_LOOK = 0.8; // world seconds back the strikes are looked for
 void lightning(WeatherRT &r, vtkRenderer *ren) {
   cvc::app &app = *r.app;
-  const double t = app.world_clock().t();
+  const double t = weather_time(r);
   const double ahead = r.flashT >= 0.0 ? std::clamp(t - r.flashT, 0.0, 0.1) : 0.0;
   r.flashT = t;
   const double strength = std::max(0.0, ari::read_or<double>(app, r.lightningKey, 1.0));
@@ -896,6 +918,7 @@ std::shared_ptr<GraphicsNode> realize_weather(SceneGraph &sg, const ari::SceneNo
   rt->rainKey = key(pref, n, "weather.rain");
   rt->deckKey = key(pref, n, "weather.deck");
   rt->gustKey = key(pref, n, "weather.gust_front");
+  ari::seed_shown_clock(app, pref); // its storms at the scene's shown time (OW5q)
   ari::read_or_seed<double>(app, rt->gustKey, p.front_speed);
   ari::read_or_seed<std::string>(app, rt->eventsKey, n.props.str("events"));
   ari::read_or_seed<double>(app, rt->scaleKey, p.rate);
@@ -993,6 +1016,16 @@ std::shared_ptr<GraphicsNode> realize_weather(SceneGraph &sg, const ari::SceneNo
   }
 
   out.custom_ticks.push_back([rt](vtkRenderer *ren) { tick(*rt, ren); });
+  // Whether the scene's world runs this weather, and so logs its steering and time scale (F4).
+  rt->id = n.id;
+  out.scene_ticks.push_back(
+      [rt](vtkRenderer *, RealizedScene &scene, const cvc::world_clock::step_result &) {
+        bool runs = false;
+        if (scene.world)
+          for (const auto &wf : scene.world->weathers())
+            runs = runs || wf->node() == rt->id;
+        rt->worldSteers = runs;
+      });
   // A node of its own (the rain's mesh under it), so the scene lists it and a host can find it.
   return node;
 }

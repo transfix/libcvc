@@ -15,6 +15,8 @@
 #include <string>
 #ifndef SWIG
 #include <atomic>
+#include <cstdint>
+#include <cvc/state/state_exec/process_table.h> // detail::wakeup (run_all's batch wait)
 #include <exception>
 #include <span>
 #include <vector>
@@ -37,6 +39,20 @@ typedef _object PyObject;
 namespace pycvc {
 
 class ExecPool;
+
+#ifndef SWIG
+// What an ExecPool shares with its run_all batches, one at a time (S2a.8, S2-Q6): close()'s
+// request; the batch wait, a flag the batch's notifier sets on each post to a pooled group and
+// the wakeup it (and close()) notifies; and ExecPool.stats()'s counters. The pool owns it, so
+// close() reaches a batch in progress.
+struct batch_control {
+  std::atomic<bool> closing{false};
+  std::atomic<bool> posted{false};
+  cvc::state_exec::detail::wakeup wake;
+  std::atomic<std::uint64_t> waits{0};         // batch waits
+  std::atomic<std::uint64_t> wait_timeouts{0}; // ... that ran out with work posted meanwhile
+};
+#endif
 
 class Exec {
 public:
@@ -164,8 +180,8 @@ public:
   // The app's locks under `prefix`, as (lock-query prefix) in this Exec's programs returns them
   // (docs/STATE_EXEC_LOCKS.md 4.1, 7.4): {"held": [{"key", "mode", "pids", "count", "generation",
   // "abandoned"}], "waiting": [{"key", "mode", "pid"}]}. "" is every key. Counts include every
-  // Exec's holds; pids are shown only for this Exec's processes (its owner "" ones), since pids
-  // repeat across Execs.
+  // Exec's holds; pids are shown only for this Exec's processes (those of the owner its programs
+  // run as: "" for an Exec, its tag for a pooled one), since pids repeat across Execs.
   //
   // THREADS: any thread may call it, and it never waits for run(): it reads the app's lock
   // manager directly, under the manager's own mutex, with the GIL released.
@@ -210,7 +226,9 @@ private:
   struct pooled_tag {};
   // Pooled Exec `name`, an Exec in group mode: its scheduler, async host, cycle registry and
   // random stream are an exec_group's (the app pool's pid source, the app's lock manager), its
-  // natives extend the frozen builtins (td 4.2), and its context is chrooted at `name`.
+  // natives extend the frozen builtins (td 4.2), and its context is chrooted at `name`. Its
+  // programs run with owner "pycvc:<name>" (S2-Q7), and its group is the home of the channels
+  // under `name` (its channel_prefixes, S2b).
   Exec(pooled_tag, const std::shared_ptr<cvc::app> &app, const std::string &name,
        double idle_timeout);
   // A pooled Exec's group.
@@ -224,10 +242,14 @@ private:
   // execs[i % execs.size()], each pooled Exec's programs one at a time and in order, in its env
   // (a fresh extend of its natives with `fresh_env`). It pumps their groups on `pool` in fork-join
   // rounds until every program has ended or passed its idle limit, then waits for their kernels.
-  // Once `closing` is set, what runs is killed and what has not started is not started.
+  // With nothing to pump between rounds it waits once for the batch, on `control`'s wakeup, which
+  // its groups' posts notify for the batch (S2-Q6). Once `control.closing` is set, what runs is
+  // killed and what has not started is not started. `app`'s group 0 (its exec scheduler), the home
+  // of the programs' keys outside their chroots, is drained before each round, once it is built,
+  // while it has posts and no other thread holds its pump owner (S2b, exec_router.h's homes).
   static std::vector<batch_outcome> run_batch(cvc::exec_pool &pool, std::span<Exec *const> execs,
                                               std::span<const std::string> programs, bool fresh_env,
-                                              const std::atomic<bool> &closing);
+                                              batch_control &control, cvc::app &app);
 #endif
 };
 

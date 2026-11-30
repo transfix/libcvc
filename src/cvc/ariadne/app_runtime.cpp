@@ -3,12 +3,17 @@
 // scene, if any, is delegated to a SceneAdapter, so this file pulls in no renderer.
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/backend.h>  // cvc::ariadne::Backend (set_backend)
 #include <cvc/ariadne/bind.h>     // resolve_bind / read_or_seed / write
 #include <cvc/ariadne/doc_args.h> // the document's command line
+#include <cvc/ariadne/grants.h>   // ARIADNE_SHELL.md 4.5 grant tokens in requires:
 #include <cvc/ariadne/loader.h>   // load_file / LoadResult / ChannelDecl / sources_changed
+#include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene, realized here
 #include <cvc/ariadne/oidc_host.h>
 #include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
@@ -19,6 +24,7 @@
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>              // §5.24 its own warnings to the app's feed
 #include <cvc/core/world_clock_binding.h> // world_clock_keys (the scene clock's step key)
+#include <cvc/net/http_client.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>      // register_async_fn
 #include <cvc/state/state_exec/async_scheduler.h> // exec_scheduler().post_message
@@ -47,6 +53,15 @@
 namespace cvc {
 namespace ariadne {
 
+// ARIADNE_SHELL.md 4.12 (SH13) a link being fetched on a thread of its own, and what came back.
+struct AppRuntime::LinkFetch {
+  std::atomic<bool> cancelled{false};
+  std::atomic<bool> done{false};
+  std::chrono::steady_clock::time_point done_at; // written before `done`
+  FetchedDoc result;                             // ... and so is this
+  std::thread thread;
+};
+
 AppRuntime::AppRuntime(cvc::app &app, std::string prefix, SceneAdapter *scene)
     : app_(app), prefix_(std::move(prefix)), scene_(scene), rt_(app, prefix_),
       verbs_(std::make_shared<Verbs>()), data_(DataStore::of(app)) {
@@ -63,6 +78,10 @@ AppRuntime::AppRuntime(cvc::app &app, std::string prefix, SceneAdapter *scene)
   rt_.on("sim.restart", [this] { restart_world(); });
   // http_cache.ari's Clear: a document's programs cannot write the app-root clear key.
   rt_.on("http_cache.clear", [this] { clear_http_cache(app_); });
+  // docs/roadmap/ARIADNE_SHELL.md 4.2: the loader a mounts: slot asks for its entries' documents.
+  // The loader itself keeps no state; this runtime adds its component paths and the requires:
+  // check against its host.
+  rt_.set_mount_loader([this](const MountRequest &rq) { return load_mount_checked(rq); });
 }
 
 void AppRuntime::step_world(std::uint64_t n) {
@@ -119,6 +138,11 @@ AppRuntime::~AppRuntime() {
   }
   if (netEnabled_)
     disable_net(app_); // its provider holds app_ by reference
+  for (auto &[uri, job] : linkFetches_) // 4.12 a link still being fetched: ended, then waited for
+    job->cancelled.store(true);
+  for (auto &[uri, job] : linkFetches_)
+    if (job->thread.joinable())
+      job->thread.join();
 }
 
 bool AppRuntime::idle() const {
@@ -133,6 +157,11 @@ bool AppRuntime::idle() const {
       return false;
   if (rt_.retired_calls_in_flight() != 0)
     return false;
+  // ARIADNE_SHELL.md 4.12 (SH13) a mounts: entry whose link is being fetched: it opens at a frame
+  // to come.
+  for (const Runtime::MountState &m : rt_.mounts())
+    if (m.fetching)
+      return false;
   return app_.exec_async_host().in_flight() == 0 &&
          app_.exec_scheduler().async_calls_in_flight() == 0 &&
          !app_.exec_scheduler().has_runnable() && !rt_.media_busy() && !oidc_busy(app_);
@@ -723,10 +752,12 @@ void AppRuntime::ensure_intrinsics() {
         // bound to NAME follow when it is ready), (data-generate NAME GENERATOR [PARAMS]) points
         // it at a made dataset (PARAMS a JSON object; data.h), (data-reload NAME), (data-put NAME
         // ITEM VALUE) (a data object as the dataset's output ITEM, its rev up), (data-status NAME),
-        // (data-files NAME), (data-file NAME PATH) (its bytes, or nil) and (data-save PATH FILE
+        // (data-files NAME), (data-file NAME PATH) (its bytes, or nil), (data-save PATH FILE
         // [AS]) (what a state key's data channel holds, written beside the document or, in a
-        // browser, downloaded: data_save). The store first: it is reset when this runtime dies,
-        // and only then is `app` still ours.
+        // browser, downloaded: data_save) and (data-save-files NAME TARGET [EXPORTS]) (the whole
+        // dataset as its files: a directory, or a zip for TARGET.zip and in a browser; EXPORTS
+        // adds a world's files for other software; returns where: data_save_files). The store
+        // first: it is reset when this runtime dies, and only then is `app` still ours.
         std::shared_ptr<DataStore> store;
         std::string prefix, doc_dir;
         {
@@ -846,6 +877,25 @@ void AppRuntime::ensure_intrinsics() {
               return se::value_t(true);
             });
         se::builtins::register_fn(
+            env, "data-save-files",
+            [app, text, name, entry, doc_dir](std::span<const se::value_t> a) -> se::value_t {
+              if (a.size() < 2 || a.size() > 3)
+                throw se::dsl_error("TypeError",
+                                    "data-save-files: expected NAME TARGET [EXPORTS], got " +
+                                        std::to_string(a.size()) + " args");
+              DataSaveOptions o;
+              o.exports = a.size() > 2 && a[2].is_truthy();
+              try {
+                return se::value_t(data_save_files(*app, entry(name(a, "data-save-files")),
+                                                   text(a, 1, "data-save-files"), doc_dir, o)
+                                       .where);
+              } catch (const se::dsl_error &) {
+                throw;
+              } catch (const std::exception &e) {
+                throw se::dsl_error("RuntimeError", std::string("data-save-files: ") + e.what());
+              }
+            });
+        se::builtins::register_fn(
             env, "data-status", [app, name, entry](std::span<const se::value_t> a) -> se::value_t {
               return se::value_t(data_status(*app, entry(name(a, "data-status"))));
             });
@@ -963,21 +1013,65 @@ struct ScannedProgram {
   const std::set<std::string> *declared = nullptr;
 };
 
+// ARIADNE_SHELL.md 4.5 what of a grant token a requires: entry asks for is not granted: to the
+// module `mount` (its grants, or the defaults on a wrapper built without them), or with no mount
+// to the outermost document, which alone holds every delegate.* and extend.* token and
+// net.origin. "" when all of it is; else the token, and for net.origin the origins not granted.
+std::string grant_missing(const HostRequirement &req, const Widget *mount) {
+  if (!mount)
+    return held_alone(req.name) ? std::string() : req.name;
+  const MountGrants g =
+      mount->grants ? *mount->grants : hold_grants(default_grant_set(), mount->requirements);
+  // Put to the user (a mounts: slot's grants: { ask }): it waits for the answer, not refused.
+  if (std::find(g.waiting.begin(), g.waiting.end(), req.name) != g.waiting.end())
+    return {};
+  if (req.name == "net.origin") {
+    if (req.origins.empty())
+      return g.granted.has("net.origin") ? std::string() : req.name;
+    std::string missing;
+    for (const std::string &o : req.origins) {
+      std::string bad;
+      const std::string p = policy_origin(o, &bad);
+      if (p.empty()) // the net host could not read it: every request would fail, silently
+        missing += " " + o + " (" + bad + ")";
+      else if (std::find(g.net_origins.begin(), g.net_origins.end(), p) == g.net_origins.end())
+        missing += " " + p;
+    }
+    return missing.empty() ? std::string() : req.name + missing;
+  }
+  const bool given = g.granted.has(req.name) ||
+                     (req.name == "access.settings.read" && g.granted.has("access.settings"));
+  return given ? std::string() : req.name;
+}
+
 // The requires: of the document and its modules, as the free-head scan walks them.
 struct RequirementScan {
   const Runtime &rt;
   std::vector<std::string> missing;         // required and not on this host: the load fails
-  std::vector<std::string> warnings;        // optional and not on this host
+  std::vector<std::string> ungranted;       // required grant tokens not granted: ... fails too
+  std::vector<std::string> warnings;        // optional and not on this host, or not granted
   std::deque<std::set<std::string>> scopes; // each scope's declared names (stable addresses)
 
-  // Check `reqs` (the document's, or the module mounted at `scope`) against the host, and return
-  // the names its programs may call: these and the enclosing scope's.
+  // Check `reqs` (the document's, or the module mounted at `scope`, `mount`) against the host, and
+  // its grant tokens against what it was granted, and return the names its programs may call:
+  // these and the enclosing scope's.
   const std::set<std::string> *add(const std::vector<HostRequirement> &reqs,
-                                   const std::set<std::string> *outer, const std::string &scope) {
+                                   const std::set<std::string> *outer, const std::string &scope,
+                                   const Widget *mount = nullptr) {
     const std::string of = scope.empty() ? std::string() : " (module '" + scope + "')";
     std::set<std::string> names = outer ? *outer : std::set<std::string>();
     for (const HostRequirement &req : reqs) {
       names.insert(req.name);
+      if (is_grant_token(req.name)) {
+        // Asked of the document that loads it, not of the host. An optional token it was not
+        // granted is not worth a warning: the document copes by design, (has? ...) tells it, and
+        // a mounts: entry's `holds` lists what it holds.
+        if (req.optional)
+          continue;
+        if (const std::string missing = grant_missing(req, mount); !missing.empty())
+          ungranted.push_back(missing + of);
+        continue;
+      }
       if (rt.has(req.name))
         continue;
       if (req.optional)
@@ -998,7 +1092,7 @@ void collect_programs(const Widget &w, const FunctionScope *functions,
                       const std::set<std::string> *declared, RequirementScan &reqs,
                       std::vector<ScannedProgram> &out) {
   if (!w.requirements.empty())
-    declared = reqs.add(w.requirements, declared, w.scope);
+    declared = reqs.add(w.requirements, declared, w.scope, &w);
   if (w.functions) {
     functions = w.functions.get();
     if (!functions->prelude.empty())
@@ -1059,8 +1153,8 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
   collect_programs(lr.root, nullptr, declared, reqs, programs); // and checks the modules' requires:
   for (std::string &w : reqs.warnings)
     lr.warnings.push_back(std::move(w));
-  if (!reqs.missing.empty()) {
-    std::string list, hints;
+  if (!reqs.missing.empty() || !reqs.ungranted.empty()) {
+    std::string list, hints, ungranted;
     for (const std::string &m : reqs.missing) {
       list += (list.empty() ? "" : ", ") + m;
       const std::string hint =
@@ -1068,8 +1162,19 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
       if (!hint.empty() && hints.find(hint) == std::string::npos)
         hints += (hints.empty() ? "" : "; ") + hint;
     }
-    throw std::runtime_error("this host does not provide what the document requires: " + list +
-                             (hints.empty() ? "" : "; " + hints));
+    for (const std::string &u : reqs.ungranted)
+      ungranted += (ungranted.empty() ? "" : ", ") + u;
+    // ARIADNE_SHELL.md 4.5 a required grant token not granted fails the load as a missing entry
+    // does, named apart: it is the loading document's to give, not the host's.
+    std::string what;
+    if (!list.empty())
+      what = "this host does not provide what the document requires: " + list +
+             (hints.empty() ? "" : "; " + hints);
+    if (!ungranted.empty())
+      what += (what.empty() ? std::string() : "; and ") +
+              "it requires what it is not granted: " + ungranted +
+              " (grant it where it is loaded: grants: [...])";
+    throw std::runtime_error(what);
   }
 
   // Without a scene adapter the whole scene is ignored, and load says so; only a scene that does
@@ -1115,7 +1220,174 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
   }
 }
 
+// docs/roadmap/ARIADNE_SHELL.md 4.2 the requires: check at mount time. A mounts: entry's document
+// goes through the scan check_host_requirements runs over a static load's modules, and where that
+// scan would fail the load or warn, the mount is refused instead, naming what is missing: a
+// required requires: entry this host lacks, and a function a program calls that it does not
+// provide. An optional entry it lacks stays a warning: the document said it copes. "" when
+// nothing is missing.
+std::string mount_needs(const Runtime &rt, const Widget &wrapper,
+                        std::vector<std::string> &warnings) {
+  RequirementScan reqs{rt};
+  const std::set<std::string> *declared = reqs.add({}, nullptr, "");
+  std::vector<ScannedProgram> programs;
+  collect_programs(wrapper, nullptr, declared, reqs, programs);
+  for (std::string &w : reqs.warnings)
+    warnings.push_back(std::move(w));
+  std::vector<std::string> missing = reqs.missing;
+  std::set<std::string> calls;
+  for (const auto &[where, script, functions, names] : programs)
+    for (const std::string &name : free_heads(script))
+      if (!names->count(name) && !defines(functions, name) && !rt.has_function(name) &&
+          calls.insert(name).second)
+        missing.push_back("(" + name + " ...), which " + where + " calls");
+  std::string out;
+  for (const std::string &m : missing)
+    out += (out.empty() ? "" : ", ") + m;
+  if (!out.empty())
+    out = "this host does not provide what it requires: " + out;
+  // ARIADNE_SHELL.md 4.5 a required grant token not granted refuses it, named.
+  std::string ungranted;
+  for (const std::string &u : reqs.ungranted)
+    ungranted += (ungranted.empty() ? "" : ", ") + u;
+  if (!ungranted.empty())
+    out += (out.empty() ? std::string() : "; and ") +
+           "it requires what it is not granted: " + ungranted;
+  return out;
+}
+
 } // namespace
+
+void AppRuntime::set_doc_cache(const std::string &dir, std::uint64_t max_bytes) {
+  docCache_ = std::make_shared<DocCache>(dir, max_bytes);
+}
+
+std::shared_ptr<DocCache> AppRuntime::doc_cache() {
+  if (!docCache_)
+    docCache_ = std::make_shared<DocCache>();
+  return docCache_;
+}
+
+void AppRuntime::set_publisher_keys(PublisherKeys keys) { publisherKeys_ = std::move(keys); }
+
+namespace {
+bool is_link_uri(const std::string &uri) {
+  const auto starts = [&](const char *scheme) {
+    const std::size_t n = std::strlen(scheme);
+    if (uri.size() < n)
+      return false;
+    for (std::size_t i = 0; i < n; ++i)
+      if (std::tolower(static_cast<unsigned char>(uri[i])) != scheme[i])
+        return false;
+    return true;
+  };
+  return starts("https://") || starts("http://");
+}
+} // namespace
+
+MountResult AppRuntime::load_link_mount(const MountRequest &rq) {
+  MountResult r;
+  DocLink link;
+  if (!parse_doc_link(rq.uri, link, &r.error))
+    return r;
+  r.source.url = link.url;
+  if (!netEnabled_) {
+    r.error = "this host's network is off, so it opens no document from a link (--net turns it "
+              "on)";
+    return r;
+  }
+  const std::shared_ptr<cvc::net::HttpClient> client = cvc::net::http_client(app_);
+  if (!client || !client->is_real()) {
+    r.error = "this host has no HTTP client to fetch documents with";
+    return r;
+  }
+  const std::shared_ptr<DocCache> cache = doc_cache();
+  DocLinkOptions options;
+  options.publisher_keys = publisherKeys_;
+  FetchedDoc d;
+  bool have = false;
+  // A fetch that landed is taken; one long done (an entry closed while it was fetched) is stale,
+  // so an unpinned link is fetched again when it is opened again.
+  if (const auto it = linkFetches_.find(rq.uri); it != linkFetches_.end()) {
+    if (!it->second->done.load()) {
+      r.pending = true;
+      return r;
+    }
+    it->second->thread.join();
+    const bool fresh =
+        std::chrono::steady_clock::now() - it->second->done_at < std::chrono::seconds(30);
+    if (fresh) {
+      d = std::move(it->second->result);
+      have = true;
+    }
+    linkFetches_.erase(it);
+  }
+  // A pinned link in the cache is opened at once, nothing fetched.
+  if (!have && !link.pin.empty() && cache->has(link.principal, link.pin)) {
+    d = fetch_doc_link(rq.uri, DocFetcher{}, *cache, options);
+    have = d.from_cache;
+  }
+  if (!have) {
+    auto job = std::make_shared<LinkFetch>();
+    const std::string origin = link.parsed.origin();
+    const std::string uri = rq.uri;
+    const std::size_t max = static_cast<std::size_t>(options.limits.max_archive);
+    job->thread = std::thread([job, cache, client, origin, uri, options, max] {
+      LinkFetch &j = *job;
+      FetchedDoc out = fetch_doc_link(
+          uri, http_doc_fetcher(client, origin, max, [&j] { return j.cancelled.load(); }), *cache,
+          options);
+      j.result = std::move(out);
+      j.done_at = std::chrono::steady_clock::now();
+      j.done.store(true);
+    });
+    linkFetches_[rq.uri] = std::move(job);
+    r.pending = true;
+    return r;
+  }
+  r.source.kind = d.kind == LinkKind::other ? std::string() : link_kind_name(d.kind);
+  r.source.pinned = d.pinned && d.ok;
+  r.source.sha256 = d.sha256;
+  r.source.signature = aria_signed_name(d.signature.status);
+  r.source.signer = d.signature.key;
+  r.source.publisher = d.publisher;
+  r.source.from_cache = d.from_cache;
+  if (!d.ok) {
+    r.error = d.error;
+    return r;
+  }
+  MountRequest local = rq;
+  local.uri = d.entry;
+  local.base_dir.clear();
+  local.files_root = d.root; // SH12: the loader's sandbox reads the fetched set, and nothing else
+  MountResult m = load_mount(app_, local);
+  m.source = r.source;
+  m.files_root = d.root;
+  m.warnings.insert(m.warnings.begin(), d.warnings.begin(), d.warnings.end());
+  return m;
+}
+
+MountResult AppRuntime::load_mount_checked(const MountRequest &rq) {
+  register_cvc_uri_handler(app_, componentPaths_); // cvc:// documents and their imports
+  MountResult r = is_link_uri(rq.uri) ? load_link_mount(rq) : load_mount(app_, rq);
+  if (!r.ok)
+    return r;
+  std::string needs = mount_needs(rt_, r.wrapper, r.warnings);
+  // Its scene (ARIADNE_SHELL.md 4.3): a host that draws no scene refuses a document with one,
+  // naming gl.scene, as a static load of it would warn that the scene is ignored.
+  if (r.has_scene && !rt_.has("gl.scene")) {
+    const std::string prefix = "this host does not provide what it requires: ";
+    needs = needs.rfind(prefix, 0) == 0
+                ? prefix + "gl.scene (its scene:), " + needs.substr(prefix.size())
+                : prefix + "gl.scene (its scene:)" + (needs.empty() ? "" : "; and " + needs);
+  }
+  if (!needs.empty()) {
+    r.ok = false;
+    r.error = needs;
+    r.wrapper = Widget{};
+  }
+  return r;
+}
 
 // ── document ────────────────────────────────────────────────────────────────────────────────────
 
@@ -1172,8 +1444,30 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
     std::lock_guard<std::mutex> lock(verbs_->mutex);
     verbs_->doc_dir = ec ? std::string() : abs.parent_path().string();
   }
-  for (const DataSpec &d : lr.data)
+  for (DataSpec &d : lr.data) {
+    // `uri: { arg: <name> }`: the document's argument, as parsed above; relative to the working
+    // directory, where the command line was typed. Not given and no default: nothing to load.
+    if (!d.uri_arg.empty()) {
+      std::string value;
+      for (const auto &[name, v] : parsed.values)
+        if (name == d.uri_arg)
+          value = v;
+      if (!lr.has_args_block || value.empty()) {
+        lr.warnings.push_back(
+            "ari: data." + d.name + ": its uri is the argument '" + d.uri_arg + "', which " +
+            (lr.has_args_block ? "was not given" : "no args: block declares") + " — not loaded");
+        continue;
+      }
+      if (value.find("://") == std::string::npos) {
+        std::error_code ec;
+        const std::filesystem::path abs = std::filesystem::absolute(value, ec);
+        if (!ec)
+          value = abs.lexically_normal().generic_string();
+      }
+      d.uri = std::move(value);
+    }
     data_->bind(prefix_, d);
+  }
 
   // A different document from the last one (a reload is the same file under any spelling): its
   // windows and key defaults start afresh. The defaults go in before init:, which may set its own.
@@ -1181,6 +1475,9 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
   const bool new_document =
       docPath_.empty() || !std::filesystem::equivalent(docPath_, path, same_ec);
   seed_keys(lr.keys, new_document);
+
+  // §5.3 state: the document's literal seeds, just before init:, which reads and may override them.
+  seed_state(app_, prefix_, lr.state_seeds);
 
   std::vector<std::string> initErrors;
   // §init: seeds win over widget defaults. It runs with the document's functions (§6.6), and with
@@ -1213,7 +1510,8 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
   // An empty stage for this document: the last one's scene goes, whether this is a hot reload of
   // the same file or a host switching documents, and even when this one declares no scene.
   if (scene_)
-    scene_->clear();
+    scene_->clear(); // the mounts' scenes too
+  forget_mount_scenes();
   worldClock_.reset();
   world_.reset();
   stepKey_.clear();
@@ -1285,7 +1583,10 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
                               "' declares a scene but no SceneAdapter is set; scene ignored");
     }
   } else if (scene_) {
-    scene_->no_scene();
+    // A document with a main_window: and no scene of its own (the shell) keeps the host's own
+    // stage as its 3D scene (ARIADNE_SHELL.md 4.14): `show: scene` shows it, so it is not hidden.
+    if (!lr.root.main_window)
+      scene_->no_scene();
     if (!lr.scenes.empty()) { // scenes: alone, each drawn in the viewports that name it
       std::vector<std::string> warns;
       if (scene_->verify(lr, &warns))
@@ -1343,7 +1644,16 @@ void AppRuntime::drain_begin() { rt_.drain_begin(); }
 
 void AppRuntime::drain_end() {
   rt_.drain_end(); // pump a slice (unless app.exec_pump_frame() did) and sweep
+  sync_mount_scenes(); // ARIADNE_SHELL.md 4.3 the mounts' scenes opened or closed since
+  sync_front();        // ARIADNE_SHELL.md 4.4 (SH6) the front application's in the main view
   if (scene_) {
+    // ARIADNE_SHELL.md 4.14 a main window that covers the main view: the adapter stops drawing it,
+    // before this frame draws (the Runtime's own drawing of the main window comes in its render).
+    const bool shown = rt_.main_window_shows_scene();
+    if (shown != mainViewShown_) {
+      mainViewShown_ = shown;
+      scene_->show_main_view(shown);
+    }
     scene_->sync_visibility(app_); // bound visible: -> node .visible
     scene_->tick();                // volren/volslice per-frame service
   }
@@ -1374,6 +1684,91 @@ void AppRuntime::drain_end() {
     const std::function<void()> hook = frameHooks_[i]; // a copy: a hook may add another
     hook();
   }
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.3: realize the scenes of the mounts that opened since the last
+// frame and take down the ones that closed (or were parsed again: their MountScene is another),
+// then tell the adapter which worlds hold in the background. A realized one's
+// <sub>.ariadne.scene is 1, which shows its scene window.
+void AppRuntime::sync_mount_scenes() {
+  std::vector<Runtime::SceneMount> now;
+  if (!rt_.scene_mounts(now))
+    return; // a new tree waits for the next frame
+  for (auto it = mountScenes_.begin(); it != mountScenes_.end();) {
+    const auto x = std::find_if(now.begin(), now.end(),
+                                [&](const Runtime::SceneMount &m) { return m.scope == it->first; });
+    if (x != now.end() && x->scene == it->second.scene) {
+      ++it;
+      continue;
+    }
+    if (scene_ && it->second.drawn)
+      scene_->clear_mount(it->first); // the main view lets go of it too, when it is in front
+    if (it->first == frontShown_)
+      frontShown_.clear(); // sync_front shows it again once it is realized again
+    write<std::string>(app_, resolve_bind(it->first, "ariadne.scene"), "0");
+    it = mountScenes_.erase(it);
+  }
+  for (const Runtime::SceneMount &m : now) {
+    if (!m.scene || !m.scene->has_scene())
+      continue; // datasets alone
+    auto it = mountScenes_.find(m.scope);
+    if (it == mountScenes_.end()) {
+      RealizedMount rm;
+      rm.scene = m.scene;
+      std::vector<std::string> warns;
+      if (scene_)
+        rm.drawn = scene_->realize_mount(m.scope, m.scene->scene, m.scene->scenes, m.scope, &warns);
+      else
+        warns.push_back("ari: this host draws no scene: the scene of " + m.name + " (mounted at '" +
+                        m.scope + "') is ignored");
+      rm.hold = !m.hold; // so the adapter hears the first answer below
+      it = mountScenes_.emplace(m.scope, std::move(rm)).first;
+      write<std::string>(app_, resolve_bind(m.scope, "ariadne.scene"),
+                         it->second.drawn ? "1" : "0");
+      for (std::string &w : warns) {
+        post_warning(w);
+        pendingWarnings_.push_back(std::move(w));
+      }
+    }
+    if (it->second.hold != m.hold) {
+      it->second.hold = m.hold;
+      if (scene_ && it->second.drawn)
+        scene_->hold_mount(m.scope, m.hold);
+    }
+  }
+}
+
+void AppRuntime::forget_mount_scenes() {
+  for (const auto &[sub, rm] : mountScenes_)
+    write<std::string>(app_, resolve_bind(sub, "ariadne.scene"), "0");
+  mountScenes_.clear();
+  frontShown_.clear(); // the adapter's clear() let it go
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): the front application's scene in the main view, once the
+// adapter has realized it. The one there before goes back to its window (its <sub>.ariadne.scene
+// back to 1, which shows its scene window again); the new one's is "main", which hides its window
+// and tells the Runtime the main view shows it.
+void AppRuntime::sync_front() {
+  std::string want = rt_.front_scope();
+  if (!want.empty()) {
+    const auto it = mountScenes_.find(want);
+    if (it == mountScenes_.end() || !it->second.drawn)
+      want.clear(); // not realized here (yet): the main view keeps the document's own
+  }
+  if (want == frontShown_)
+    return;
+  if (!frontShown_.empty() && mountScenes_.count(frontShown_))
+    write<std::string>(app_, resolve_bind(frontShown_, "ariadne.scene"), "1");
+  frontShown_.clear();
+  if (!scene_)
+    return;
+  if (want.empty() || !scene_->show_front(want)) {
+    scene_->show_front(std::string());
+    return;
+  }
+  frontShown_ = want;
+  write<std::string>(app_, resolve_bind(want, "ariadne.scene"), "main");
 }
 
 // The Runtime reads the declarations when it decides where the document runs, at load (S1-Q6).
@@ -1466,8 +1861,11 @@ void AppRuntime::add_warning(std::string warning) {
 }
 
 bool AppRuntime::reload_if_changed() {
+  // ARIADNE_SHELL.md 4.2 a mounts: entry's document is parsed again by itself, at the next frame;
+  // the document's own change reloads it whole, its mounts kept.
+  const bool mounts = rt_.reload_mounts_if_changed();
   if (sources_.empty() || !sources_changed(sources_, stamps_))
-    return false;
+    return mounts;
   // Re-load from the first source (the document root); tolerate a transient failure.
   try {
     load(sources_.front());

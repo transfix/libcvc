@@ -78,6 +78,13 @@ quat unit(quat q) {
 // The walker's jump speed (m/s) under R: its controller's jump_speed, 4 m/s (about 0.8 m) when it
 // names none.
 double jump_speed_of(const world_rules &r) { return r.controller().param("jump_speed", 4.0); }
+
+// The swimming R's controller does (OW9c): walker@2's knobs, off for anything else.
+avatar_swim swim_of(const world_rules &r) {
+  const avatar_controller &c = r.controller();
+  return c.kernel == "walker" && c.version == 2 ? avatar_swim_of(c.params) : avatar_swim{};
+}
+bool swims_under(const world_rules &r) { return swim_of(r).on; }
 } // namespace
 
 holon_config holon_config_at(holon_config cfg, double hz) {
@@ -115,6 +122,7 @@ holon::holon(holon_role role, holon_config cfg)
                                               _cfg.rules.policy.energy);
       _world->set_gravity(_cfg.rules.physics.gravity);
       _world->set_jump_speed(jump_speed_of(_cfg.rules));
+      _world->set_swim(swim_of(_cfg.rules));
       const world_physics &wp = _cfg.rules.physics; // the room's wind (O14)
       _world->set_wind(
           {wp.wind_speed, wp.wind_dir * 3.14159265358979323846 / 180.0, wp.wind_gustiness},
@@ -141,6 +149,7 @@ void holon::add_participant(const std::string &pid, bool local,
   p.predicted = predicted_avatar(start);
   p.newest = start;
   p.spawn = start;
+  p.obstacle_key = _next_obstacle_key++;
   _participants[pid] = p;
   // In the world: the server simulates everyone, a client its own avatar; a client's peers are
   // kinematic, held where they are shown -- once there is somewhere to show them (a peer whose
@@ -152,6 +161,147 @@ void holon::add_participant(const std::string &pid, bool local,
     _world->add_avatar(pid, start, dynamic);
   else
     _world->remove_avatar(pid); // re-registered pose-less: no body left at its old pose
+}
+
+void holon::set_avatar_spawns(const spawn_rules &spawns) { _avatar_spawns = spawns; }
+
+bool holon::ground_at(double x, double y, double z_from, double &z) const {
+  if (!_world)
+    return false;
+  const cvc::physics::world &w = _world->world();
+  constexpr double kBottom = -1.0e5;
+  double top = z_from;
+  // Past whatever moves (an avatar, a vehicle, a boat), to the first static surface: no mass (a
+  // static or kinematic body) and not moving (a static body is never active; a kinematic one
+  // standing still is taken for ground too).
+  for (int i = 0; i < 64 && top > kBottom; ++i) {
+    const std::optional<cvc::physics::ray_hit> hit = w.raycast({x, y, top}, {x, y, kBottom});
+    if (!hit)
+      return false;
+    if (w.get_body(hit->body).mass == 0.0 && !w.state(hit->body).active) {
+      z = hit->point.z;
+      return true;
+    }
+    top = std::min(top, hit->point.z) - 0.05;
+  }
+  return false;
+}
+
+std::vector<const spawn_point *> holon::avatar_points() const {
+  // The points that serve avatars, in the world on.
+  const world_rules &r = rules();
+  const std::string on = _scene ? _scene->world_on() : std::string();
+  std::vector<const spawn_point *> pts;
+  for (const spawn_point &sp : _avatar_spawns.points) {
+    bool avatar = sp.archetype.empty() || sp.archetype == "avatar";
+    for (const avatar_archetype &a : r.archetypes)
+      avatar = avatar || sp.archetype == a.id;
+    if (avatar && (sp.world.empty() || sp.world == on))
+      pts.push_back(&sp);
+  }
+  return pts;
+}
+
+cvc::physics::body_state holon::grounded(cvc::physics::body_state s) const {
+  double ground = 0.0;
+  if (ground_at(s.position.x, s.position.y, 1.0e4, ground))
+    s.position.z = ground + 0.05;
+  s.linear_velocity = s.angular_velocity = cvc::physics::vec3{0.0, 0.0, 0.0};
+  return s;
+}
+
+cvc::physics::body_state holon::spawn_for(const std::string &pid) {
+  const std::vector<const spawn_point *> pts = avatar_points();
+  const auto draw = [this](std::size_t n) {
+    _spawn_draw = _spawn_draw * 6364136223846793005ull + 1442695040888963407ull;
+    return static_cast<std::size_t>((_spawn_draw >> 33) % n);
+  };
+  double x = 0.0, y = 0.0, heading = 0.0;
+  if (!pts.empty()) {
+    const std::string &policy = _avatar_spawns.policy;
+    std::size_t k = 0;
+    if (policy == "fixed") {
+      k = 0;
+    } else if (policy == "round_robin") {
+      k = _spawn_cursor++ % pts.size();
+    } else if (policy == "nearest_free") {
+      k = pts.size();
+      for (std::size_t i = 0; i < pts.size() && k == pts.size(); ++i) {
+        bool free = true;
+        for (const auto &kv : _participants) {
+          if (kv.first == pid || !_world || !_world->has_avatar(kv.first))
+            continue;
+          const cvc::physics::vec3 at = _world->state(kv.first).position;
+          if (std::hypot(at.x - pts[i]->x, at.y - pts[i]->y) < 1.5)
+            free = false;
+        }
+        if (free)
+          k = i;
+      }
+      if (k == pts.size())
+        k = draw(pts.size());
+    } else {
+      k = draw(pts.size());
+    }
+    x = pts[k]->x;
+    y = pts[k]->y;
+    heading = pts[k]->heading;
+  } else {
+    // The ring: each joiner at the next golden-angle step, so they never stack.
+    constexpr double kSpawnRadius = 4.0;
+    constexpr double kGoldenAngle = 2.39996322972865332; // radians
+    const double a = kGoldenAngle * static_cast<double>(_spawned++);
+    x = kSpawnRadius * std::cos(a);
+    y = kSpawnRadius * std::sin(a);
+  }
+  cvc::physics::body_state s;
+  s.position = {x, y, 0.0};
+  const double half = 0.5 * heading * 3.14159265358979323846 / 180.0; // about +z
+  s.rotation = {std::cos(half), 0.0, 0.0, std::sin(half)};
+  return grounded(s);
+}
+
+void holon::respawn_if_lost(const std::string &pid, participant &p) {
+  const cvc::physics::body_state now = _world->state(pid);
+  double ground = 0.0;
+  if (ground_at(now.position.x, now.position.y, now.position.z + 0.5, ground)) {
+    if (now.position.z - ground < 2.0) { // standing, or near enough
+      p.last_ground_z = ground;
+      p.stood = true;
+    }
+    return;
+  }
+  // No ground beneath: back once below respawn_below_z, or respawn_depth under where it stood.
+  const double floor = p.stood
+                           ? std::max(p.last_ground_z - _cfg.respawn_depth, _cfg.respawn_below_z)
+                           : _cfg.respawn_below_z;
+  if (now.position.z < floor) {
+    // A spawn point when the world has avatar spawns, else where it joined; on the ground there.
+    const cvc::physics::body_state back =
+        avatar_points().empty() ? grounded(p.spawn) : spawn_for(pid);
+    _world->place(pid, back);
+    p.last_ground_z = back.position.z;
+    p.stood = false;
+  }
+}
+
+void holon::respawn_all_on_new_ground() {
+  const std::uint64_t now = _scene->ground_rev();
+  if (now == _scene_ground)
+    return;
+  _scene_ground = now;
+  for (auto &kv : _participants) {
+    participant &p = kv.second;
+    if (p.drives != 0 && p.drives != p.body)
+      get_out(kv.first, p); // drives end; the vehicle is placed again by the world's vehicles
+    if (!_world->has_avatar(kv.first))
+      continue; // in its own body (a vehicle archetype), which the world's vehicles place
+    const cvc::physics::body_state back = spawn_for(kv.first);
+    _world->place(kv.first, back);
+    p.last_feet = back;
+    p.last_ground_z = back.position.z;
+    p.stood = false;
+  }
 }
 
 void holon::remove_participant(const std::string &pid) {
@@ -172,12 +322,14 @@ void holon::remove_participant(const std::string &pid) {
 }
 
 namespace {
-cvc::physics::body_state ride_of(const entity_info &e) {
-  cvc::physics::body_state s;
-  s.position = {e.x, e.y, e.z};
-  s.rotation = {std::cos(0.5 * e.yaw), 0.0, 0.0, std::sin(0.5 * e.yaw)};
-  s.linear_velocity = {e.vx, e.vy, 0.0};
-  return s;
+// A driver's pose and the entities' (entity_ride), in SCENE's world when there is one.
+cvc::physics::body_state ride_of(const entity_info &e, const SceneWorld *scene) {
+  return entity_ride(e, scene ? &scene->world() : nullptr);
+}
+
+// The heading of a rotation (about z, from x), whatever its pitch and roll.
+double heading_of(const cvc::physics::quat &q) {
+  return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
 }
 bool find_entity(const WorldVehicles &v, std::uint64_t id, entity_info &out) {
   for (const entity_info &e : v.entities())
@@ -226,7 +378,8 @@ bool holon::set_driver(const std::string &pid, std::uint64_t id, std::string *wh
   }
   v->set_driver(id, pid);
   p.drives = id;
-  p.ride = ride_of(e);
+  p.ride = ride_of(e, _scene);
+  p.ride_steer = e.steer;
   // The envelope its drive axes are shares of (avatar_intent).
   p.envelope = drive_envelope{};
   for (const vehicle_archetype &a : v->archetypes())
@@ -454,7 +607,8 @@ void holon::update_rides() {
       continue;
     for (const entity_info &e : all)
       if (e.id == p.drives) {
-        p.ride = ride_of(e);
+        p.ride = ride_of(e, _scene);
+        p.ride_steer = e.steer;
         break;
       }
   }
@@ -484,26 +638,34 @@ std::vector<holon::entity> holon::entities() const {
       e.owner = info.spec.driver.empty() ? "server" : info.spec.driver;
       e.policy = info.spec.policy;
       e.in_world = info.placed;
-      e.state = ride_of(info);
+      e.state = ride_of(info, _scene);
       out.push_back(std::move(e));
     }
   return out;
 }
 
-void holon::set_statics(const std::vector<avatar_static> &statics, const section_stamp &stamp) {
+void holon::set_statics(const std::vector<avatar_static> &statics, const section_stamp &stamp,
+                        const std::vector<cvc::physics::field> &water) {
   _statics = stamp;
   _statics_list = statics;
+  _water = water;
+  _water_after.clear();  // the water as it is now, from the start
+  _water_trimmed = false;
+  ++_water_gen;          // the avatars' water again at their next step (avatar_water_for)
   if (_world && !_scene) // with a world attached, its bodies are the statics
     _world->set_statics(statics);
-  // A jolt vehicle's model runs on the statics (OW5i): its world again, the vehicle where it is.
+  // A jolt vehicle's or a boat's model runs on the statics (OW5i, OW5j), and a dynamic plant's
+  // meets them (OW5p): its world again, the vehicle where it is (a dynamic plant's with its drive
+  // as it was).
   for (auto &[pid, p] : _participants) {
-    if (!p.vdyn || !p.vdyn->jolt())
+    if (!p.vdyn)
       continue;
     try {
       const jolt_vehicle_world jw = jolt_world();
       auto model = std::make_shared<dynamic_vehicle_model>(p.vdyn->drive(), _clock.fixed_dt(),
                                                            _vground, &jw);
-      p.dnow = model->at(dynamic_vehicle_state(p.dnow), _clock.tick());
+      p.dnow = model->at(dynamic_vehicle_state(p.dnow), _clock.tick(),
+                         p.vdyn->jolt() ? nullptr : &p.dnow);
       p.dprev = p.dnow;
       p.vlog.clear();
       p.vdyn = std::move(model);
@@ -512,11 +674,107 @@ void holon::set_statics(const std::vector<avatar_static> &statics, const section
   }
 }
 
+void holon::set_water(const std::vector<cvc::physics::field> &water, std::uint64_t from_tick,
+                      std::uint64_t revision) {
+  _water_rev = revision;
+  while (!_water_after.empty() && _water_after.back().from_tick >= from_tick)
+    _water_after.pop_back();
+  _water_after.push_back({from_tick, water});
+  if (_water_after.size() > dynamic_vehicle_model::kWaterKept) {
+    _water_after.erase(_water_after.begin());
+    _water_trimmed = true;
+  }
+  ++_water_gen;
+  for (auto &[pid, p] : _participants)
+    if (p.vdyn && p.vdyn->is_boat())
+      p.vdyn->set_water(water, from_tick);
+}
+
+void holon::avatar_water_for(std::uint64_t tick) {
+  // As a boat's model takes it (dynamic_vehicle_model::water_for): the newest water in by the step
+  // ending on TICK, its from_tick behind it (the relay's world puts a keyframe's field in at the
+  // first step that ends past it); before them all, the oldest kept.
+  if (!_world || _scene)
+    return;
+  std::size_t i = _water_trimmed && !_water_after.empty() ? 1 : 0;
+  for (std::size_t j = 0; j < _water_after.size(); ++j)
+    if (_water_after[j].from_tick == 0 || tick > _water_after[j].from_tick)
+      i = j + 1;
+  if (_avatar_water_gen == _water_gen && _avatar_water_index == i)
+    return;
+  _world->set_water(i == 0 ? _water : _water_after[i - 1].water);
+  _avatar_water_gen = _water_gen;
+  _avatar_water_index = i;
+}
+
 jolt_vehicle_world holon::jolt_world() const {
   jolt_vehicle_world jw;
   jw.statics = _statics_list;
+  jw.water = _water;
+  jw.water_after = _water_after;
   jw.gravity = _applied.physics.gravity;
+  // Room for the entities held (OW5o): a box for each, and two more of each size and mass, so one
+  // coming into view seldom needs the model made again.
+  std::vector<std::pair<vehicle_obstacle, int>> sizes;
+  for (const vehicle_obstacle &o : held_obstacles()) {
+    auto it = std::find_if(sizes.begin(), sizes.end(), [&](const auto &s) {
+      const cvc::physics::vec3 &a = s.first.half_extents, &b = o.half_extents;
+      return std::fabs(a.x - b.x) < 1e-6 && std::fabs(a.y - b.y) < 1e-6 &&
+             std::fabs(a.z - b.z) < 1e-6 && std::fabs(s.first.mass - o.mass) < 1e-6;
+    });
+    if (it == sizes.end())
+      sizes.emplace_back(o, 1);
+    else
+      ++it->second;
+  }
+  for (const auto &[o, n] : sizes)
+    for (int i = 0; i < n + 2; ++i)
+      jw.obstacle_room.push_back(o);
   return jw;
+}
+
+std::vector<vehicle_obstacle> holon::held_obstacles() const {
+  std::vector<vehicle_obstacle> out;
+  for (const auto &kv : _held) {
+    const held &e = kv.second;
+    vehicle_obstacle o;
+    o.key = kv.first;
+    o.half_extents = e.half_extents;
+    o.mass = e.mass;
+    o.at = e.at;
+    // On from where it was shown, along its velocity, as the walker's world holds it.
+    o.at.position =
+        e.at.position + e.at.linear_velocity * (static_cast<double>(e.steps) * _clock.fixed_dt());
+    out.push_back(o);
+  }
+  // The peers' avatars (OW5p), as the walker's world holds them (world_step_client): where each is
+  // shown, its box upright over its feet, moving at its newest sample's velocity. On the relay an
+  // avatar is a frictionless box of the avatar body's mass that a car shoves; so is this one.
+  if (_role != holon_role::client || !_world)
+    return out;
+  const avatar_body &body = _applied.avatar().body;
+  for (const auto &[pid, p] : _participants) {
+    if (p.local || p.aboard || !_world->has_avatar(pid))
+      continue;
+    const cvc::physics::pose feet = display_pose(pid);
+    vehicle_obstacle o;
+    o.key = p.obstacle_key;
+    o.half_extents = cvc::physics::vec3{0.5 * body.width, 0.5 * body.width, 0.5 * body.height};
+    o.mass = body.mass;
+    o.walk_force = _applied.policy.energy.force_max;
+    o.at.position = feet.position + cvc::physics::vec3{0.0, 0.0, 0.5 * body.height};
+    o.at.rotation = feet.rotation;
+    if (all_finite(p.newest.linear_velocity))
+      o.at.linear_velocity = p.newest.linear_velocity;
+    out.push_back(o);
+  }
+  return out;
+}
+
+void holon::set_aboard(const std::string &pid, bool aboard) {
+  auto it = _participants.find(pid);
+  if (it != _participants.end())
+    it->second.aboard = aboard;
 }
 
 bool holon::attach_world(SceneWorld *world, std::string *why) {
@@ -552,11 +810,13 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
     next = std::make_unique<avatar_world>(world->world(), _applied.avatar().body,
                                           _applied.policy.energy);
     next->set_jump_speed(jump_speed_of(_applied));
+    next->set_swim(swim_of(_applied));
   } else {
     next = std::make_unique<avatar_world>(_clock.fixed_dt(), _applied.avatar().body,
                                           _applied.policy.energy);
     next->set_gravity(_applied.physics.gravity);
     next->set_jump_speed(jump_speed_of(_applied));
+    next->set_swim(swim_of(_applied));
     const world_physics &wp = _applied.physics; // the room's wind (O14)
     next->set_wind({wp.wind_speed, wp.wind_dir * 3.14159265358979323846 / 180.0, wp.wind_gustiness},
                    wp.wind_base);
@@ -571,11 +831,16 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
     kv.second.last_feet = it->second;
   }
   if (_scene && _scene != world)
-    if (WorldVehicles *v = _scene->vehicles())
+    if (WorldVehicles *v = _scene->vehicles()) {
       v->set_movers({}); // the avatars have left that world
+      v->set_people({});
+    }
   _world = std::move(next);
   _scene = world;
   _scene_world = world ? static_cast<const void *>(&world->world()) : nullptr;
+  _scene_ground = world ? world->ground_rev() : 0; // the ground they were placed on
+  _avatar_water_gen =
+      ~std::uint64_t{0}; // a world of its own again takes the water at its next step
   return true;
 }
 
@@ -594,14 +859,19 @@ void holon::scene_step() {
       set_driver(kv.first, kv.second.body);
   // The world's navigators steer around the avatars (section 18.4), where they stood after the
   // last step.
+  // And their bodies are people's: a car's touch on one is a person's, not an obstacle's.
   if (WorldVehicles *v = _scene->vehicles()) {
     std::vector<std::array<double, 2>> movers;
+    std::vector<cvc::physics::body_id> people;
     for (auto &kv : _participants) {
       participant &p = kv.second;
-      if (_world->has_avatar(kv.first))
+      if (_world->has_avatar(kv.first)) {
         movers.push_back({p.last_feet.position.x, p.last_feet.position.y});
+        people.push_back(_world->body_of(kv.first));
+      }
     }
     v->set_movers(std::move(movers));
+    v->set_people(std::move(people));
   }
   // A driver's drive axes in place of its vehicle's controller (section 18.4), after each step:
   // the intent in force at that step's tick and the vehicle as the step left it, for the
@@ -620,10 +890,11 @@ void holon::scene_step() {
         continue;
       for (const entity_info &e : all)
         if (e.id == p.drives) {
-          p.ride = ride_of(e);
+          p.ride = ride_of(e, _scene);
+          p.ride_steer = e.steer;
           break;
         }
-      const double yaw = 2.0 * std::atan2(p.ride.rotation.z, p.ride.rotation.w);
+      const double yaw = heading_of(p.ride.rotation);
       const double speed =
           p.ride.linear_velocity.x * std::cos(yaw) + p.ride.linear_velocity.y * std::sin(yaw);
       const drive_cmd c = drive_command(p.intent, p.envelope, speed, v.tick_seconds());
@@ -646,15 +917,15 @@ void holon::scene_step() {
             p.queued.pop_front();
           }
           if (_world->has_avatar(kv.first))
-            _world->drive(kv.first, veto(p.intent, _applied.policy));
+            _world->drive(kv.first, veto(p.intent, _applied.policy, swims_under(_applied)));
         }
       },
       [this, &drive](std::uint64_t) {
+        respawn_all_on_new_ground(); // a switch or a Regenerate: everyone on the new ground
         for (auto &kv : _participants) {
           if (!_world->has_avatar(kv.first))
             continue;
-          if (_world->state(kv.first).position.z < _cfg.respawn_below_z)
-            _world->place(kv.first, kv.second.spawn); // fell off the world
+          respawn_if_lost(kv.first, kv.second);
           kv.second.last_feet = _world->state(kv.first);
         }
         if (WorldVehicles *v = _scene->vehicles())
@@ -663,10 +934,11 @@ void holon::scene_step() {
   update_rides();
 }
 
-void holon::set_statics(const std::vector<avatar_static> &statics, std::uint64_t revision) {
+void holon::set_statics(const std::vector<avatar_static> &statics, std::uint64_t revision,
+                        const std::vector<cvc::physics::field> &water) {
   section_stamp s;
   s.rev = revision;
-  set_statics(statics, s);
+  set_statics(statics, s, water);
 }
 
 std::uint64_t holon::left_tick(const std::string &pid) const {
@@ -739,10 +1011,10 @@ avatar_intent holon::blown(const avatar_intent &in, const cvc::physics::vec3 &fe
   return out;
 }
 
-avatar_intent holon::veto(const avatar_intent &in, const avatar_policy &p) {
+avatar_intent holon::veto(const avatar_intent &in, const avatar_policy &p, bool dives) {
   avatar_intent out = in;
   if (!p.allow_vertical)
-    out.move.z = 0.0;
+    out.move.z = dives ? std::clamp(out.move.z, -1.0, 1.0) : 0.0;
   const double h2 = out.move.x * out.move.x + out.move.y * out.move.y;
   if (h2 > p.max_speed * p.max_speed) {
     const double k = p.max_speed / std::sqrt(h2);
@@ -753,7 +1025,7 @@ avatar_intent holon::veto(const avatar_intent &in, const avatar_policy &p) {
 }
 
 avatar_intent holon::sanitize_intent(const avatar_intent &in) const {
-  return veto(finite_intent(in), rules().policy);
+  return veto(finite_intent(in), rules().policy, _world && swims_under(rules()));
 }
 
 namespace {
@@ -897,6 +1169,7 @@ void holon::apply_world_rules(const world_rules &r) {
   if (r.policy.energy != _applied.policy.energy)
     _world->set_energy_policy(r.policy.energy);
   _world->set_jump_speed(jump_speed_of(r));
+  _world->set_swim(swim_of(r));
   _applied = r;
 }
 
@@ -913,6 +1186,21 @@ bool holon::energy(const std::string &pid, avatar_energy &out) const {
   if (!_world || !_world->has_avatar(pid))
     return false;
   out = _world->energy(pid);
+  return true;
+}
+
+bool holon::intent(const std::string &pid, avatar_intent &out) const {
+  const auto it = _participants.find(pid);
+  if (it == _participants.end())
+    return false;
+  out = it->second.intent;
+  return true;
+}
+
+bool holon::motion(const std::string &pid, avatar_motion &out) const {
+  if (!_world || !_world->has_avatar(pid))
+    return false;
+  out = _world->motion(pid);
   return true;
 }
 
@@ -979,7 +1267,7 @@ void holon::queue_intent(const std::string &pid, const avatar_intent &in, std::u
   if (!p.queued.empty() && at < p.queued.back().first)
     at = p.queued.back().first;
   const avatar_intent ok = finite_intent(in);
-  if (!same_intent(in, veto(ok, rules_at(at).policy)))
+  if (!same_intent(in, veto(ok, rules_at(at).policy, _world && swims_under(rules_at(at)))))
     ++_vetoes;
   p.queued.emplace_back(at, ok); // the policy's part applies at its step
 }
@@ -1029,7 +1317,7 @@ void holon::read_clock(std::uint64_t server_tick) {
 }
 
 void holon::apply_authoritative(const std::string &pid, const cvc::physics::body_state &auth,
-                                std::uint64_t server_tick) {
+                                std::uint64_t server_tick, std::optional<double> steer) {
   if (_role != holon_role::client)
     return; // the server IS the authority; nothing to apply
   auto it = _participants.find(pid);
@@ -1052,7 +1340,7 @@ void holon::apply_authoritative(const std::string &pid, const cvc::physics::body
 
   participant &p = it->second;
   if (p.local && p.vehicle) {
-    vehicle_reconcile(p, auth, server_tick);
+    vehicle_reconcile(p, auth, server_tick, steer);
   } else if (p.local && _world) {
     world_reconcile(pid, p, auth, server_tick);
   } else if (p.local) {
@@ -1260,8 +1548,9 @@ void holon::world_step_client(const std::string &self, const avatar_intent &in,
         kv.first, e.half_extents,
         cvc::physics::pose{e.at.position + e.at.linear_velocity * t, e.at.rotation});
   }
-  _world->drive(self, veto(in, _applied.policy));
+  _world->drive(self, veto(in, _applied.policy, swims_under(_applied)));
   _world->set_time(double(tick) * _clock.fixed_dt()); // the wind's gusts at the tick's time
+  avatar_water_for(tick); // the water this step ends in, as the relay's (OW9a)
   _world->step();
 }
 
@@ -1346,26 +1635,27 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
             p.intent = p.queued.front().second;
             p.queued.pop_front();
           }
-          _world->drive(kv.first, veto(p.intent, _applied.policy));
+          _world->drive(kv.first, veto(p.intent, _applied.policy, swims_under(_applied)));
         }
         _world->set_time(double(tick) * dt); // the wind's gusts at the tick's time, as the clients
+        avatar_water_for(tick);              // and the water, as theirs (OW9a)
         _world->step();
         for (auto &kv : _participants)
-          if (_world->state(kv.first).position.z < _cfg.respawn_below_z)
-            _world->place(kv.first, kv.second.spawn); // fell off the world
+          if (_world->has_avatar(kv.first))
+            respawn_if_lost(kv.first, kv.second);
       } else {
         const auto self = std::find_if(_participants.begin(), _participants.end(),
                                        [](const auto &kv) { return kv.second.local; });
         if (self == _participants.end())
           continue;
+        for (auto &kv : _held) // each held entity a step on along its velocity
+          ++kv.second.steps;
         if (self->second.vehicle) { // driving: the vehicle's step, not the walker's
           vehicle_step(self->second, self->second.intent, tick);
           continue;
         }
         self->second.render_prev = _world->state(self->first);
         self->second.have_render_prev = true;
-        for (auto &kv : _held)
-          ++kv.second.steps;
         participant::logged e;
         e.reserve_before = _world->energy(self->first).reserve;
         world_step_client(self->first, self->second.intent, tick);
@@ -1415,7 +1705,7 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
 }
 
 bool holon::hold_entity(std::uint64_t id, const std::array<double, 3> &size,
-                        const cvc::physics::body_state &at) {
+                        const cvc::physics::body_state &at, double mass) {
   if (_role != holon_role::client || !_world)
     return false;
   for (double d : size)
@@ -1425,6 +1715,7 @@ bool holon::hold_entity(std::uint64_t id, const std::array<double, 3> &size,
   e.half_extents = cvc::physics::vec3{0.5 * size[0], 0.5 * size[1], 0.5 * size[2]};
   e.at = at;
   e.steps = 0;
+  e.mass = std::isfinite(mass) && mass > 0.0 ? mass : 0.0;
   _world->hold_obstacle(id, e.half_extents, cvc::physics::pose{at.position, at.rotation});
   return true;
 }
@@ -1481,10 +1772,11 @@ bool holon::predict_vehicle(const std::string &pid, const dynamic_drive &drive) 
     return true;
   std::shared_ptr<dynamic_vehicle_model> model;
   try {
-    const jolt_vehicle_world jw = jolt_world(); // a jolt vehicle's statics and gravity (OW5i)
+    // A jolt vehicle's or a boat's statics, water and gravity (OW5i, OW5j).
+    const jolt_vehicle_world jw = jolt_world();
     model = std::make_shared<dynamic_vehicle_model>(drive, _clock.fixed_dt(), _vground, &jw);
   } catch (const std::exception &) {
-    return false; // a preset this build does not know, or a jolt vehicle without Jolt
+    return false; // a preset this build does not know, Jolt not in it, a boat without water
   }
   // As the kinematic plant's: on from where it is, or where it stands until a sample places it.
   const cvc::physics::body_state now = state(pid);
@@ -1508,11 +1800,19 @@ void holon::set_vehicle_ground(std::function<double(double, double)> ground,
   // Each model on the new ground, its vehicle's state kept (a dynamic4w model's heights are from
   // the relay's datum on any ground).
   for (auto &[pid, p] : _participants) {
-    if (!p.vdyn || p.vdyn->jolt()) // a jolt vehicle drives on the statics
+    if (!p.vdyn || p.vdyn->jolt()) // a jolt vehicle or a boat goes on the statics
       continue;
     try {
-      p.vdyn =
-          std::make_shared<dynamic_vehicle_model>(p.vdyn->drive(), _clock.fixed_dt(), _vground);
+      // With the statics and the room it meets (OW5p), its world placed where it is.
+      const jolt_vehicle_world jw = jolt_world();
+      auto model = std::make_shared<dynamic_vehicle_model>(p.vdyn->drive(), _clock.fixed_dt(),
+                                                           _vground, &jw);
+      if (model->meets_world()) {
+        p.dnow = model->at(dynamic_vehicle_state(p.dnow), _clock.tick(), &p.dnow);
+        p.dprev = p.dnow;
+        p.vlog.clear();
+      }
+      p.vdyn = std::move(model);
     } catch (const std::exception &) {
     }
   }
@@ -1592,6 +1892,28 @@ void holon::vehicle_step(participant &p, const avatar_intent &in, std::uint64_t 
   participant::vlogged e;
   if (p.vdyn) {
     p.dprev = p.dnow;
+    // A jolt vehicle or a boat meets the room's vehicles as the client shows them (OW5o), and so
+    // does a dynamic plant's (OW5p): their boxes in its model's world. Without room for them (a
+    // dynamic plant's model made without a world has none), the model again with room, the
+    // vehicle where it is (as a change of statics does).
+    {
+      const std::vector<vehicle_obstacle> obstacles = held_obstacles();
+      if (!p.vdyn->hold_obstacles(p.dnow, obstacles)) {
+        try {
+          const jolt_vehicle_world jw = jolt_world();
+          auto model = std::make_shared<dynamic_vehicle_model>(p.vdyn->drive(), _clock.fixed_dt(),
+                                                               _vground, &jw);
+          p.dnow = model->at(dynamic_vehicle_state(p.dnow), tick - 1,
+                             p.vdyn->jolt() ? nullptr : &p.dnow);
+          p.dprev = p.dnow;
+          p.vlog.clear();
+          p.vdyn = std::move(model);
+          ++_vehicle_rebuilds;
+          p.vdyn->hold_obstacles(p.dnow, obstacles);
+        } catch (const std::exception &) {
+        }
+      }
+    }
     step_vehicle(p.dnow, *p.vdyn, in, tick);
     e.dafter = p.dnow;
   } else {
@@ -1606,14 +1928,26 @@ void holon::vehicle_step(participant &p, const avatar_intent &in, std::uint64_t 
     p.vlog.pop_front();
 }
 
+bool holon::moves_as_predicted(double yaw, double vx, double vy,
+                               const cvc::physics::body_state &auth) const {
+  const cvc::physics::quat &q = auth.rotation;
+  const double auth_yaw =
+      std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  if (std::fabs(std::remainder(yaw - auth_yaw, 2.0 * 3.14159265358979323846)) >
+      _cfg.reconcile_yaw_tol)
+    return false;
+  const double dvx = vx - auth.linear_velocity.x, dvy = vy - auth.linear_velocity.y;
+  return dvx * dvx + dvy * dvy <= _cfg.reconcile_speed_tol * _cfg.reconcile_speed_tol;
+}
+
 void holon::vehicle_reconcile(participant &p, const cvc::physics::body_state &auth,
-                              std::uint64_t server_tick) {
+                              std::uint64_t server_tick, std::optional<double> steer) {
   if (p.acked && server_tick <= p.last_acked)
     return;
   p.acked = true;
   p.last_acked = server_tick;
   if (p.vdyn) {
-    dynamic_reconcile(p, auth, server_tick);
+    dynamic_reconcile(p, auth, server_tick, steer);
     return;
   }
   const double dt = _clock.fixed_dt();
@@ -1623,7 +1957,8 @@ void holon::vehicle_reconcile(participant &p, const cvc::physics::body_state &au
   for (const participant::vlogged &e : p.vlog)
     if (e.tick == server_tick) {
       const double dx = e.after.box[0] - auth.position.x, dy = e.after.box[1] - auth.position.y;
-      if (dx * dx + dy * dy <= tol2) {
+      if (dx * dx + dy * dy <= tol2 &&
+          moves_as_predicted(e.after.box[3], e.after.vx, e.after.vy, auth)) {
         while (!p.vlog.empty() && p.vlog.front().tick <= server_tick)
           p.vlog.pop_front();
         return;
@@ -1670,17 +2005,19 @@ void holon::vehicle_reconcile(participant &p, const cvc::physics::body_state &au
 }
 
 void holon::dynamic_reconcile(participant &p, const cvc::physics::body_state &auth,
-                              std::uint64_t server_tick) {
+                              std::uint64_t server_tick, std::optional<double> steer) {
   const double tol2 = _cfg.reconcile_tol * _cfg.reconcile_tol;
   dynamic_vehicle_model &m = *p.vdyn;
   // The input in force at the sample's tick, and the model as predicted for it: what the pose
-  // stream does not carry (the yaw rate, the steering, the driver) comes from there.
+  // stream does not carry (the driver; the spin and the steering from a relay before OW5n) comes
+  // from there.
   avatar_intent at = p.intent;
   const dynamic_vehicle *like = p.vehicle_placed ? &p.dnow : nullptr;
   for (const participant::vlogged &e : p.vlog)
     if (e.tick == server_tick) {
       const double dx = e.dafter.box[0] - auth.position.x, dy = e.dafter.box[1] - auth.position.y;
-      if (dx * dx + dy * dy <= tol2) {
+      if (dx * dx + dy * dy <= tol2 &&
+          moves_as_predicted(e.dafter.box[3], e.dafter.vx, e.dafter.vy, auth)) {
         while (!p.vlog.empty() && p.vlog.front().tick <= server_tick)
           p.vlog.pop_front();
         return;
@@ -1691,7 +2028,7 @@ void holon::dynamic_reconcile(participant &p, const cvc::physics::body_state &au
     }
   const cvc::physics::vec3 before = dynamic_vehicle_state(p.dnow).position;
   // From the sample, with the command it left for the next tick...
-  dynamic_vehicle v = m.at(auth, server_tick, like);
+  dynamic_vehicle v = m.at(auth, server_tick, like, steer);
   command_vehicle(v, m.drive(), at, m.fixed_dt());
   while (!p.vlog.empty() && p.vlog.front().tick <= server_tick)
     p.vlog.pop_front();
@@ -1746,6 +2083,11 @@ cvc::physics::body_state holon::state(const std::string &pid) const {
   if (p.local)
     return p.predicted.state();
   return p.newest;
+}
+
+double holon::steer(const std::string &pid) const {
+  const participant &p = _participants.at(pid);
+  return p.drives != 0 ? p.ride_steer : 0.0;
 }
 
 cvc::physics::pose holon::display_pose(const std::string &pid) const {

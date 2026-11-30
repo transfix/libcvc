@@ -14,6 +14,7 @@
 //     close box -> close_window. Destroying a window waits for the next sync, which runs only
 //     after the event that asked for it has finished, so no view is deleted under its own feet.
 
+#include <algorithm> // min: a context popup kept on the desktop
 #include <chrono>
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
@@ -36,10 +37,13 @@
 #define Uses_TKeys
 #define Uses_TMenu
 #define Uses_TMenuBar
+#define Uses_TMenuBox
 #define Uses_TMenuItem
+#define Uses_TMenuPopup
 #define Uses_TPalette
 #define Uses_TProgram
 #define Uses_TRect
+#define Uses_TScrollBar
 #define Uses_TStatusDef
 #define Uses_TStatusItem
 #define Uses_TStatusLine
@@ -62,6 +66,7 @@ TvisionBackend::TvisionBackend() : TvisionBackend(Options{}) {}
 TvisionBackend::TvisionBackend(Options opts)
     : FtxuiBackend([&] {
         opts.hosted = true;
+        opts.host_draws_context_menu = true; // a popup of tvision's own (Host::show_context)
         // Bodies at full colour: tvision draws each as the nearest the terminal has (§5.26).
         if (opts.palette == Options::Palette::Auto)
           opts.palette = Options::Palette::TrueColor;
@@ -179,7 +184,7 @@ bool key_event(const KeyDownEvent &k, TermEvent &out) {
       {kbF4, "F4", false, false},          {kbF5, "F5", false, false},
       {kbF7, "F7", false, false},          {kbF8, "F8", false, false},
       {kbF9, "F9", false, false},          {kbF11, "F11", false, false},
-      {kbF12, "F12", false, false},
+      {kbF12, "F12", false, false},        {kbShiftF10, "F10", true, false}, // §5.28 a menu
   };
   for (const Named &n : kNamed)
     if (k.keyCode == n.code) {
@@ -208,6 +213,10 @@ public:
   void draw() override;
   void handleEvent(TEvent &ev) override;
   TPalette &getPalette() const override;
+  // A turn of the wheel over this body (or its window's frame): up and down go to the backend,
+  // which scrolls a text_view under the pointer or else the window; sideways moves the window's
+  // horizontal scroll bar.
+  void wheel(const TEvent &ev);
   // getPalette()'s answers (TVision hands out a mutable reference).
   mutable TPalette window_text_{"\x06\x07", 2};
   mutable TPalette desktop_text_{"\x01\x01", 2};
@@ -215,7 +224,26 @@ public:
 
 private:
   Host &host_;
+  bool drawing_ = false; // in draw(): a scroll bar shown or hidden from there redraws under it
   bool feed_mouse(TermEvent::Mouse kind, TPoint where, int button);
+};
+
+class ContentWindow;
+
+// One of a window's scroll bars, on its frame where tvision's standardScrollBar puts them: set from
+// the body's layout after each draw (FtxuiBackend::window_scroll), shown only while the body is
+// larger than the window on its axis. Moved by the user (its arrows, a click in its track, a drag
+// of its thumb), it scrolls the body (FtxuiBackend::scroll_window_to).
+class HostScrollBar : public TScrollBar {
+public:
+  HostScrollBar(const TRect &r, ContentWindow &win) : TScrollBar(r), win_(win) {}
+  void scrollDraw() override; // the value changed
+  // Set from the layout: on, at `value` of 0 .. `max`, a page being `page` cells; or hidden.
+  void set(bool on, int value, int max, int page);
+
+private:
+  ContentWindow &win_;
+  bool quiet_ = false; // in set(): the layout moved it, not the user
 };
 
 class ContentWindow : public TWindow {
@@ -232,8 +260,34 @@ public:
     content = new ContentView(inner, host, id);
     content->growMode = gfGrowHiX | gfGrowHiY;
     insert(content);
+    // In front of the content, over the frame's right column and bottom row (standardScrollBar's
+    // places), hidden until the body is larger than the window.
+    const TRect e = getExtent();
+    vbar = new HostScrollBar(TRect(e.b.x - 1, e.a.y + 1, e.b.x, e.b.y - 1), *this);
+    hbar = new HostScrollBar(TRect(e.a.x + 2, e.b.y - 1, e.b.x - 2, e.b.y), *this);
+    for (HostScrollBar *b : {vbar, hbar}) {
+      b->hide();
+      insert(b);
+    }
   }
   void close() override; // the close box: the document decides (tree.<id>.open)
+  // tvision hands a turn of the wheel to every window, front to back, wherever the pointer is
+  // (evMouseWheel is neither positional nor focused), and a scroll bar takes it from anywhere. So
+  // the first window under the pointer takes it here, for its body, and no other window sees it.
+  void handleEvent(TEvent &ev) override {
+    if (ev.what == evMouseWheel) {
+      if (mouseInView(ev.mouse.where)) {
+        content->wheel(ev);
+        clearEvent(ev);
+      }
+      return;
+    }
+    TWindow::handleEvent(ev);
+  }
+  // The scroll bars, from the body's layout render_window just made.
+  void update_bars();
+  // A scroll bar moved: the body shows from where the two bars say.
+  void bars_moved();
   // How the user moves and resizes a window: a drag of its frame (the corner resizes), the
   // keyboard's Ctrl-F5, the zoom box. A size they leave it at is theirs.
   void dragView(TEvent &ev, uchar mode, TRect &limits, TPoint minSize, TPoint maxSize) override {
@@ -251,6 +305,7 @@ public:
     min = kMinWindow;
   }
   ContentView *content = nullptr;
+  HostScrollBar *vbar = nullptr, *hbar = nullptr;
   std::string id;
   std::string shown_title;
   // Until the user resizes it, the host sizes the window on every walk, as the FTXUI loop does
@@ -313,6 +368,48 @@ private:
 };
 constexpr const char *kTrayMore = "##tray.more"; // the overflow icon's id
 constexpr ushort cmAriTrayBase = 30000;          // tray popup item k: cmAriTrayBase + k
+constexpr ushort cmAriContextBase = 40000;       // context menu item k: cmAriContextBase + k
+
+// §5.28 / §5.30 a context menu's popup: tvision's TMenuPopup, except that one a key opened has its
+// first entry lit, as the terminal backend's list has, so Enter picks it at once (tvision's own
+// popups light nothing until an arrow key).
+class ContextPopup : public TMenuPopup {
+public:
+  ContextPopup(const TRect &r, TMenu *m, bool lit) : TMenuPopup(r, m), lit_(lit) {}
+  ushort execute() override {
+    menu->deflt = nullptr;
+    if (lit_)
+      for (TMenuItem *i = menu->items; i; i = i->next)
+        if (i->name && !i->disabled) {
+          menu->deflt = i;
+          break;
+        }
+    return TMenuBox::execute(); // TMenuView's loop, past TMenuPopup's unlit start
+  }
+
+private:
+  bool lit_;
+};
+
+// popupMenu with a ContextPopup: placed as tvision places its popups (below `where`, absolute, kept
+// inside the desktop's bottom right), run, disposed. Owns `items`. Returns the command chosen, 0
+// for none.
+ushort context_popup(TPoint where, TMenuItem &items, bool lit) {
+  TGroup *app = TProgram::application;
+  if (!app)
+    return 0;
+  const TPoint p = app->makeLocal(where);
+  auto *popup = new ContextPopup(TRect(p, p), new TMenu(items), lit);
+  TRect r = popup->getBounds();
+  const TPoint d = app->size - p;
+  r.move(std::min(popup->size.x, d.x), std::min(popup->size.y + 1, d.y));
+  if (r.contains(p) && r.b.y - r.a.y < p.y)
+    r.move(0, -(r.b.y - p.y));
+  popup->setBounds(r);
+  const ushort res = app->execView(popup);
+  TObject::destroy(popup); // and its menu, the items with it
+  return res;
+}
 
 class App : public TApplication {
 public:
@@ -357,6 +454,10 @@ struct Host {
   TrayView *tray = nullptr; // §5.22, made at the first sync with a tray
   TPoint mouse{-1, -1};     // where the pointer last was (screen), for the tray's tooltip
   bool dirty = true; // a sync is due (after input, or the redraw tick)
+  // §5.28 / §5.30 the context menu last shown (FtxuiBackend::HostedContextMenu::serial), whether
+  // its popup is up now (its own event loop runs then; the redraw tick still syncs).
+  long context_shown = 0;
+  bool in_context = false;
   std::chrono::steady_clock::time_point last_sync{};
   std::chrono::steady_clock::time_point burst_start{};
   int burst = 0;
@@ -387,13 +488,31 @@ struct Host {
       dirty = true;
       return true;
     }
+    tell_focus();
     bool used = be.feed_window(rt, id, e);
+    if (used)
+      be.post_taken(rt, e); // never the document's; a mounted application's, if it holds it
     if (!used && id.empty() && opts.background_input && opts.background_input(e))
       used = true; // e.g. cvcGL's TerminalScene steering its camera from the desktop
     if (!used && unhandled)
       unhandled(e);
     dirty = true;
     return used;
+  }
+
+  // ARIADNE_SHELL.md 4.6 the window the keyboard focus is in (the desktop's current one) and the
+  // one under the pointer (the frontmost holding it), for the backend to report as ImGui does.
+  void tell_focus() {
+    TDeskTop *desk = TProgram::deskTop;
+    std::string focused, hovered;
+    if (auto *w = dynamic_cast<ContentWindow *>(desk->current))
+      focused = w->id;
+    const TPoint at = desk->makeLocal(mouse);
+    for (TView *v = desk->first(); v && hovered.empty(); v = v->nextView())
+      if (auto *w = dynamic_cast<ContentWindow *>(v);
+          w && (v->state & sfVisible) && v->getBounds().contains(at))
+        hovered = w->id;
+    be.set_window_focus(focused, hovered);
   }
 
   void activate(ushort command) {
@@ -408,14 +527,16 @@ struct Host {
     dirty = true;
   }
 
-  // One walk, then make the desktop match it.
-  void sync() {
+  // One walk, then make the desktop match it. `may_popup`: after an event, where a context menu
+  // the event opened is shown (show_context); not from the idle tick.
+  void sync(bool may_popup = false) {
     TDeskTop *desk = TProgram::deskTop;
     // Report the windows' current bounds first, so a move / resize persists in this walk. Only
     // the user's size is the window's own (FtxuiBackend::set_window_geometry).
     for (auto &[id, w] : windows)
       be.set_window_geometry(id, w->origin.x, w->origin.y, w->size.x, w->size.y, w->user_sized);
     be.set_screen_size(desk->size.x, desk->size.y);
+    tell_focus();
     rt.render();
     dirty = false;
     last_sync = std::chrono::steady_clock::now();
@@ -495,6 +616,40 @@ struct Host {
       w->content->drawView();
     if (background)
       background->drawView();
+    if (may_popup && !in_context)
+      show_context();
+  }
+
+  // §5.28 / §5.30 a context menu the last walk opened, as a popup of tvision's own at the cell it
+  // hangs from in its window (not inside the window's body, which a short window would cut off):
+  // its entries, the leaf's own and the document's items, worked by tvision (the arrows, Enter,
+  // Esc, the mouse). The entry chosen, or none, goes back to the backend.
+  void show_context() {
+    const FtxuiBackend::HostedContextMenu cm = be.hosted_context_menu();
+    if (!cm.open || cm.serial == context_shown)
+      return;
+    context_shown = cm.serial;
+    std::vector<std::string> ids;
+    TMenuItem *first = nullptr, **next = &first;
+    std::size_t k = 0;
+    menu_items_of(cm.items, k, 0, cmAriContextBase, ids, next);
+    if (!first) {
+      be.pick_context_entry(rt, "");
+      return;
+    }
+    TView *body = background;
+    if (!cm.win.empty()) {
+      const auto w = windows.find(cm.win);
+      body = w != windows.end() ? w->second->content : nullptr;
+    }
+    const TPoint where = body ? body->makeGlobal(TPoint{cm.x, cm.y}) : TPoint{cm.x, cm.y};
+    in_context = true;
+    const ushort c = context_popup(where, *first, cm.by_key);
+    in_context = false;
+    const bool picked =
+        c >= cmAriContextBase && static_cast<std::size_t>(c - cmAriContextBase) < ids.size();
+    be.pick_context_entry(rt, picked ? ids[c - cmAriContextBase] : std::string());
+    dirty = true;
   }
 
   void sync_menus() {
@@ -614,6 +769,7 @@ struct Host {
       } else {
         const std::string label = (i.toggle ? (i.checked ? "[x] " : "[ ] ") : "") + i.label;
         *next = new TMenuItem(label, static_cast<ushort>(base + ids.size()), kbNoKey);
+        (*next)->disabled = i.disabled;
         ids.push_back(i.id);
       }
       next = &(*next)->next;
@@ -734,6 +890,8 @@ TPalette &ContentView::getPalette() const {
 void ContentView::draw() {
   const TColorAttr normal = getColor(1);
   const TermRows rows = host_.be.render_window(id, size.x, size.y);
+  const bool outer = !drawing_;
+  drawing_ = true;
   for (int y = 0; y < size.y; ++y) {
     TDrawBuffer b;
     b.moveChar(0, ' ', normal, size.x);
@@ -754,6 +912,53 @@ void ContentView::draw() {
     }
     writeLine(0, static_cast<short>(y), static_cast<short>(size.x), 1, b);
   }
+  // The window's scroll bars follow the layout just drawn. Not from a draw that showing or hiding
+  // one of them caused (it redraws what is under it, this view included).
+  if (outer) {
+    if (auto *win = dynamic_cast<ContentWindow *>(owner))
+      win->update_bars();
+    drawing_ = false;
+  }
+}
+
+void ContentView::wheel(const TEvent &ev) {
+  const ushort turn = ev.mouse.wheel;
+  if (turn == mwUp || turn == mwDown) {
+    feed_mouse(turn == mwUp ? TermEvent::Mouse::WheelUp : TermEvent::Mouse::WheelDown,
+               ev.mouse.where, 0);
+  } else if (auto *win = dynamic_cast<ContentWindow *>(owner);
+             win && (win->hbar->state & sfVisible)) {
+    win->hbar->setValue(win->hbar->value + (turn == mwLeft ? -3 : 3)); // scrolls (scrollDraw)
+  }
+  drawView();
+}
+
+void HostScrollBar::scrollDraw() {
+  if (!quiet_)
+    win_.bars_moved();
+}
+
+void HostScrollBar::set(bool on, int value, int max, int page) {
+  quiet_ = true;
+  if (on) {
+    setParams(value, 0, max, std::max(1, page - 1), 1);
+    if (!(state & sfVisible))
+      show();
+  } else if (state & sfVisible) {
+    hide();
+  }
+  quiet_ = false;
+}
+
+void ContentWindow::update_bars() {
+  const FtxuiBackend::HostedScroll s = host_.be.window_scroll(id);
+  vbar->set(s.view_h > 0 && s.content_h > s.view_h, s.top, s.content_h - s.view_h, s.view_h);
+  hbar->set(s.view_w > 0 && s.content_w > s.view_w, s.left, s.content_w - s.view_w, s.view_w);
+}
+
+void ContentWindow::bars_moved() {
+  host_.be.scroll_window_to(id, hbar->value, vbar->value);
+  content->drawView();
 }
 
 bool ContentView::feed_mouse(TermEvent::Mouse kind, TPoint where, int button) {
@@ -782,10 +987,12 @@ void ContentView::handleEvent(TEvent &ev) {
   } else if (ev.what == evMouseMove) {
     feed_mouse(TermEvent::Mouse::Move, ev.mouse.where, 0);
   } else if (ev.what == evMouseWheel) {
-    feed_mouse(ev.mouse.wheel == mwUp ? TermEvent::Mouse::WheelUp : TermEvent::Mouse::WheelDown,
-               ev.mouse.where, 0);
-    drawView();
-    clearEvent(ev);
+    // A window's body gets the wheel from its window (ContentWindow::handleEvent); this is the
+    // background's, which tvision hands every turn to: only one over it, past every window.
+    if (mouseInView(ev.mouse.where)) {
+      wheel(ev);
+      clearEvent(ev);
+    }
   } else if (ev.what == evKeyDown) {
     TermEvent te;
     if (key_event(ev.keyDown, te) && host_.feed(id, te)) {
@@ -818,7 +1025,7 @@ void App::handleEvent(TEvent &ev) {
   }
   TApplication::handleEvent(ev);
   if (host_.dirty) // after the event has finished with every view, so a dropped window can go
-    host_.sync();
+    host_.sync(/*may_popup=*/true);
 }
 
 void App::idle() {
@@ -869,7 +1076,16 @@ TvisionBackend::run_desktop(Runtime &rt, const RunOptions &opts, const std::func
 bool TvisionBackend::available() { return true; }
 
 bool TvisionBackend::set_clipboard(cvc::app &, const std::string &text) {
+  return clipboard_copy(text);
+}
+
+bool TvisionBackend::clipboard_copy(const std::string &text) {
   TClipboard::setText(TStringView(text.data(), text.size())); // it reports nothing back
+  return true;
+}
+
+bool TvisionBackend::clipboard_request() {
+  TClipboard::requestText(); // the text comes as a paste of keys to the focused view
   return true;
 }
 
@@ -885,6 +1101,8 @@ FtxuiBackend::RunExit TvisionBackend::run_desktop(Runtime &, const RunOptions &,
 bool TvisionBackend::available() { return false; }
 
 bool TvisionBackend::set_clipboard(cvc::app &, const std::string &) { return false; }
+bool TvisionBackend::clipboard_copy(const std::string &) { return false; }
+bool TvisionBackend::clipboard_request() { return false; }
 
 #endif
 

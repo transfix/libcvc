@@ -10,15 +10,21 @@
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/holon_sync.h> // entity_playout
 #include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_world.h>    // the replica's world: its world on, its grounds
+#include <cvc/ariadne/world_rules.h>    // vehicle_plant_floats
 #include <cvc/ariadne/world_vehicles.h> // find_vehicle_model: a model look, found here
 #include <cvc/gl/GraphicsNode.h>
 #include <cvc/gl/LodGraphicsNode.h> // lod_stats, make_view_params
 #include <cvc/gl/LodPyramidCache.h>
 #include <cvc/gl/SceneGraph.h>
 #include <cvc/gl/SceneRenderer.h>
+#include <cvc/gl/ariadne/entity_view.h> // the entities at scale
 #include <cvc/gl/ariadne/room_view.h>
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/gl/ariadne/vehicle_view.h> // vehicle_scene_node
+#include <cvc/physics/pose_tracker.h>    // pose_matrix
+#include <cvc/world/world_geometry.h>    // a ground's terrain
+#include <initializer_list>
 #include <set>
 #include <utility>
 #include <vtkRenderer.h>
@@ -84,6 +90,29 @@ void pose_matrix(const cvc::physics::quat &q, double tx, double ty, double tz, d
 
 } // namespace
 
+double swim_pitch(double pitch, cvc::ariadne::avatar_motion motion, double speed, double dt) {
+  constexpr double kLying = 1.57079632679489661923, kTau = 0.25, kMoving = 0.4;
+  const double target =
+      motion == cvc::ariadne::avatar_motion::swimming && speed > kMoving ? kLying : 0.0;
+  if (!(dt > 0.0) || !std::isfinite(pitch))
+    return std::isfinite(pitch) ? pitch : target;
+  return target + (pitch - target) * std::exp(-dt / kTau);
+}
+
+void avatar_marker_matrix(const cvc::physics::pose &feet, const cvc::ariadne::avatar_body &body,
+                          double pitch, double m[16]) {
+  // The facing (about +Z) and then the pitch about the body's own right-hand axis, +Y: its top
+  // (+Z) turns toward its front (+X).
+  const cvc::physics::quat &q = feet.rotation;
+  const double c = std::cos(0.5 * pitch), s = std::sin(0.5 * pitch);
+  const cvc::physics::quat r{q.w * c - q.y * s, q.x * c - q.z * s, q.y * c + q.w * s,
+                             q.z * c + q.x * s};
+  // Its centre: half its height up when upright; lying, half its width under the floating top.
+  const double lying = std::sin(std::clamp(pitch, 0.0, 1.57079632679489661923));
+  const double up = 0.5 * body.height + lying * (0.5 * body.height - 0.5 * body.width);
+  pose_matrix(r, feet.position.x, feet.position.y, feet.position.z + up, m);
+}
+
 cvc::ariadne::avatar_intent intent_from_keys(bool forward, bool back, bool left, bool right,
                                              double yaw, double speed) {
   return intent_from_axes((forward ? 1.0 : 0.0) - (back ? 1.0 : 0.0),
@@ -123,11 +152,14 @@ room_view::room_view(SceneRenderer &view, cvc::app &app, std::string room, std::
       _lod_stats(std::make_unique<cvc::gl::lod_stats>()), _lod_preset(kDefaultLodPreset) {}
 
 room_view::~room_view() {
+  clear_world();
   clear_scene();
   while (!_avatars.empty())
     remove_marker(_avatars.begin()->first);
   for (const auto &kv : _entity_built)
     _view.scene().removeGraphics(entity_node_id(kv.first));
+  if (_entity_view && _view.scene().getGraphics(_entity_view->implicit_id()))
+    _view.scene().removeGraphics(_entity_view->implicit_id()); // the entities at scale
   // _lod_cache goes with the members: it cancels its queued builds and waits for a running one.
 }
 
@@ -146,8 +178,10 @@ const cvc::gl::lod_stats &room_view::lod_stats() const { return *_lod_stats; }
 
 std::size_t room_view::lod_builds() const { return _lod_cache->builds(); }
 
-void room_view::update(cvc::ariadne::holon &h, double wall_dt) {
+void room_view::update(cvc::ariadne::holon &h, double wall_dt,
+                       const cvc::ariadne::world_replica *world) {
   sync_scene();
+  sync_world(world, wall_dt);
   // Builds that landed since the last frame reach their objects before this frame's selection.
   // Where builds have no thread this also runs one queued build, here, on the render thread.
   _lod_cache->poll();
@@ -232,6 +266,129 @@ void room_view::sync_scene() {
   _realized_stamp = stamp;
 }
 
+void room_view::clear_world() {
+  SceneGraph &sg = _view.scene();
+  for (const std::string &id : _world_ids)
+    sg.removeGraphics(id);
+  _world_ids.clear();
+  _world_realized.reset();
+  _world_key.clear();
+}
+
+void room_view::sync_world(const cvc::ariadne::world_replica *world, double wall_dt) {
+  namespace ari = cvc::ariadne;
+  const ari::SceneWorld *sw = world && world->ready() ? world->world() : nullptr;
+  if (!sw) {
+    if (_world_realized)
+      clear_world();
+    return;
+  }
+  SceneGraph &sg = _view.scene();
+  // What is in the world on: a node of no world, or of that one (a water node's `world:`, its
+  // ground, also makes it one of that world's nodes). Each generated world it runs is drawn from
+  // the replica's dataset of it; a node the hosting document draws itself is left to it.
+  const std::string &on = sw->world_on();
+  const auto in_world = [&](const ari::SceneNode &n) { return n.world.empty() || n.world == on; };
+  std::set<std::string> drawn_worlds;
+  for (const ari::SceneNode &n : world->drawn_nodes())
+    if (n.type == "generated_world" && in_world(n) && sw->generated_world(n.id))
+      drawn_worlds.insert(n.id);
+  const auto own = [&](const std::string &id) { return sg.getGraphics(id) != nullptr; };
+  const auto copy_props = [](const ari::Value &from, ari::Value &to,
+                             std::initializer_list<const char *> keys) {
+    to.kind = ari::Value::Kind::Map;
+    for (const char *k : keys)
+      if (const ari::Value *v = from.find(k))
+        to.entries.emplace_back(k, *v);
+  };
+  // What to draw, as a key (each frame) and, when the key moves, as the scene to realize.
+  ari::Scene scene;
+  RealizeOptions options;
+  std::string key;
+  const auto walk = [&](bool build) {
+    key = std::to_string(world->world_revision()) + "|" + on;
+    for (const ari::SceneNode &n : world->drawn_nodes()) {
+      if (n.type == "generated_world") {
+        if (!drawn_worlds.count(n.id))
+          continue;
+        if (own(n.id)) {
+          key += "|own:" + n.id;
+          continue;
+        }
+        const std::string path = "/" + world->dataset_path(n.id); // absolute: the replica's
+        key += "|" + n.id + "=" + path;
+        if (!build)
+          continue;
+        ari::SceneNode d;
+        d.id = world_node_id(n.id);
+        d.type = "geometry";
+        d.source_data = path;
+        copy_props(n.props, d.props, {"look", "water", "underside", "sway", "texture", "tint"});
+        scene.nodes.push_back(std::move(d));
+      } else if (n.type == "water") {
+        // Over a generated world drawn here, on the terrain the replica's physics has.
+        const std::string ground =
+            n.props.str("ground").empty() ? n.props.str("world") : n.props.str("ground");
+        if (!in_world(n) || !drawn_worlds.count(ground) || own(ground) || own(n.id)) {
+          key += "|not:" + n.id;
+          continue;
+        }
+        std::uint64_t rev = 0;
+        const std::shared_ptr<const cvc::world::world_geometry> g =
+            sw->world_geometry(ground, &rev);
+        std::shared_ptr<const cvc::height_field> terrain = g ? g->terrain() : nullptr;
+        if (!terrain) {
+          key += "|wait:" + n.id; // drawn once its ground has a terrain
+          continue;
+        }
+        key += "|" + n.id + "@" + std::to_string(rev);
+        if (!build)
+          continue;
+        ari::SceneNode d = n;
+        d.id = world_node_id(n.id);
+        d.body = ari::SceneBody{}; // the replica's physics has the sea; this one only draws it
+        ari::Value props;
+        props.kind = ari::Value::Kind::Map;
+        for (const ari::Value::Entry &e : n.props.entries)
+          if (e.first != "world" && e.first != "ground")
+            props.entries.push_back(e);
+        ari::Value w;
+        w.scalar = world_node_id(ground);
+        props.entries.emplace_back("world", std::move(w));
+        d.props = std::move(props);
+        options.height_fields[world_node_id(ground)] = std::move(terrain);
+        scene.nodes.push_back(std::move(d));
+      }
+    }
+  };
+  walk(false);
+  if (key != _world_key) {
+    walk(true);
+    clear_world();
+    _world_key = key;
+    if (!scene.nodes.empty()) {
+      _world_realized =
+          std::make_unique<RealizedScene>(realize_scene(sg, scene, _prefix, &_warnings, options));
+      _world_ids = _world_realized->created;
+    }
+  }
+  // Its frame: a dataset that (re)loaded drawn, the world going in a piece at a time with its LOD
+  // for this camera, the water's waves at the shown time.
+  if (_world_realized)
+    tick_scene(*_world_realized, _view.renderer(), wall_dt);
+}
+
+bool room_view::world_busy() const {
+  if (!_world_realized)
+    return false;
+  for (const auto &busy : _world_realized->pending_work)
+    if (busy && busy())
+      return true;
+  return false;
+}
+
+int room_view::finish_world() { return _world_realized ? finish_scene_data(*_world_realized) : 0; }
+
 void room_view::sync_avatars(cvc::ariadne::holon &h, double wall_dt) {
   SceneGraph &sg = _view.scene();
   // The participants to draw: one whose pose is not known yet (registered from the roster before
@@ -250,7 +407,11 @@ void room_view::sync_avatars(cvc::ariadne::holon &h, double wall_dt) {
   for (const std::string &pid : gone) {
     remove_marker(pid);
     _heads.erase(pid);
+    _swim.erase(pid);
   }
+  const bool refresh_motions = _motions_age-- <= 0;
+  if (refresh_motions)
+    _motions_age = kLooksEvery;
   if (!present.count(_self))
     _have_self = false;
 
@@ -293,9 +454,36 @@ void room_view::sync_avatars(cvc::ariadne::holon &h, double wall_dt) {
       _self_pos[0] = p.position.x, _self_pos[1] = p.position.y, _self_pos[2] = p.position.z;
       _have_self = true;
     }
+    // In the water (OW9d): its motion, its speed across from the shown pose's move, and the pitch
+    // they ease it to.
+    swim_shown &sw = _swim[pid];
+    if (self) {
+      cvc::ariadne::avatar_motion mo;
+      if (h.motion(pid, mo))
+        sw.motion = mo;
+    } else if (refresh_motions) {
+      cvc::ariadne::avatar_motion mo = cvc::ariadne::avatar_motion::walking;
+      rs::read_avatar_motion(_app, _room, pid, mo);
+      sw.motion = mo;
+    }
+    if (sw.have && wall_dt > 0.0) {
+      const double dx = p.position.x - sw.last.x, dy = p.position.y - sw.last.y;
+      const double now = std::sqrt(dx * dx + dy * dy) / wall_dt;
+      sw.speed += (now - sw.speed) * std::min(1.0, wall_dt / 0.2);
+    }
+    sw.last = p.position;
+    sw.have = true;
+    // Our own: whether we ask to swim across (the waves carry a body treading water too).
+    double across = sw.speed;
+    if (self) {
+      cvc::ariadne::avatar_intent in;
+      across = h.intent(pid, in) ? std::sqrt(in.move.x * in.move.x + in.move.y * in.move.y) : 0.0;
+    }
+    sw.pitch = swim_pitch(sw.pitch, sw.motion, across, wall_dt);
     double m[16];
-    // The box is centred on its origin: lift it by half its height to stand on the pose.
-    pose_matrix(p.rotation, p.position.x, p.position.y, p.position.z + 0.5 * _body.height, m);
+    // The box is centred on its origin: lifted by half its height to stand on the pose, or laid
+    // forward at the surface while it swims.
+    avatar_marker_matrix(p, _body, sw.pitch, m);
     // The marker, visor and parts move together, or (within kPoseEpsilon of the pose they show)
     // not at all.
     const auto shown = _posed.find(pid);
@@ -425,6 +613,33 @@ bool room_view::avatar_look(const std::string &pid, rs::avatar_look &out) const 
   return true;
 }
 
+namespace {
+
+// An entity's size as its identity has it (its chassis box and wheels).
+vehicle_shape entity_shape(const cvc::ariadne::conference::room_entity &e) {
+  vehicle_shape shape;
+  shape.length = e.size[0], shape.width = e.size[1], shape.height = e.size[2];
+  shape.wheelbase = e.wheels[0] > 0.0 ? e.wheels[0] : 0.68 * e.size[0];
+  shape.track = e.wheels[1] > 0.0 ? e.wheels[1] : 0.84 * e.size[1];
+  shape.wheel_radius = e.wheels[2] > 0.0 ? e.wheels[2] : 0.0;
+  return shape;
+}
+
+// A file look is the relay's model by its file's name: drawn from this host's own copy
+// (find_vehicle_model: the cvcpkg packages it has), else as its box.
+cvc::ariadne::vehicle_look entity_look(const cvc::ariadne::conference::room_entity &e) {
+  cvc::ariadne::vehicle_look look;
+  look.kind = "box";
+  if (e.look.kind == "file" && !e.look.path.empty())
+    if (const std::string local = cvc::ariadne::find_vehicle_model(e.look.path); !local.empty()) {
+      look = e.look;
+      look.path = local;
+    }
+  return look;
+}
+
+} // namespace
+
 void room_view::update_entities(const cvc::ariadne::entity_playout &entities) {
   namespace rc = cvc::ariadne::conference;
   SceneGraph &sg = _view.scene();
@@ -441,12 +656,59 @@ void room_view::update_entities(const cvc::ariadne::entity_playout &entities) {
     _entity_names.erase(rc::entity_pid(it->first));
     it = _entity_built.erase(it);
   }
+  // The entity view: the room's entities at scale, as a scene draws its own world's.
+  if (!_models)
+    _models = make_vehicle_model_cache();
+  if (!_entity_view)
+    _entity_view = std::make_unique<entity_view>("room_entities");
+  if (entities.revision() != _entity_view_rev || _entity_view->pending_settled(_app, *_models)) {
+    _entity_view_rev = entities.revision();
+    std::vector<entity_draw_info> infos;
+    for (const std::uint64_t id : shown) {
+      const rc::room_entity *e = entities.find(id);
+      if (!e)
+        continue; // no identity yet: a node of its own
+      // A boat as a car: its model fitted to its length overall, its keel on its hull's bottom (the
+      // identity's fit_length and base_z); its box look the box, as its own node draws it here
+      // (the relay sends no hull).
+      entity_draw_info d;
+      d.id = id;
+      d.archetype = e->archetype;
+      d.team = e->team;
+      d.color = e->color;
+      d.color2 = e->color2;
+      d.look = entity_look(*e);
+      d.shape = entity_shape(*e);
+      d.base_z = e->base_z;
+      d.fit_length = e->fit_length;
+      cvc::physics::pose p;
+      if (entities.pose(id, p)) {
+        d.position = {p.position.x, p.position.y, p.position.z};
+        d.has_position = true;
+      }
+      infos.push_back(std::move(d));
+    }
+    _entity_view->set_entities(sg, *_models, infos);
+  }
+  std::set<std::uint64_t> followed = followed_entity_ids(_app, _prefix);
+  for (const rc::room_entity &e : entities.entities())
+    if (!_self.empty() && e.driver == _self)
+      followed.insert(e.id); // the vehicle this client drives
+  _entity_view->promote(_view.renderer(), followed);
   for (const std::uint64_t id : shown) {
     rc::room_entity fallback;
     fallback.id = id;
     const rc::room_entity *found = entities.find(id);
     const rc::room_entity &e = found ? *found : fallback;
     const std::string node = entity_node_id(id);
+    if (!_entity_view->drawn_as_node(id)) { // drawn by the entity view's meshes
+      if (_entity_built.erase(id))
+        sg.removeGraphics(node);
+      _entity_posed.erase(id);
+      _heads.erase(rc::entity_pid(id));
+      _entity_names.erase(rc::entity_pid(id));
+      continue;
+    }
     // What its node is built from: a change (its identity replicating, another archetype)
     // rebuilds it.
     char key[512];
@@ -459,21 +721,8 @@ void room_view::update_entities(const cvc::ariadne::entity_playout &entities) {
     if (built == _entity_built.end() || built->second != key) {
       if (built != _entity_built.end())
         sg.removeGraphics(node);
-      vehicle_shape shape;
-      shape.length = e.size[0], shape.width = e.size[1], shape.height = e.size[2];
-      shape.wheelbase = e.wheels[0] > 0.0 ? e.wheels[0] : 0.68 * e.size[0];
-      shape.track = e.wheels[1] > 0.0 ? e.wheels[1] : 0.84 * e.size[1];
-      shape.wheel_radius = e.wheels[2] > 0.0 ? e.wheels[2] : 0.0;
-      // A file look is the relay's model by its file's name: drawn from this host's own copy
-      // (find_vehicle_model: the cvcpkg packages it has), else as its box.
-      cvc::ariadne::vehicle_look look;
-      look.kind = "box";
-      if (e.look.kind == "file" && !e.look.path.empty())
-        if (const std::string local = cvc::ariadne::find_vehicle_model(e.look.path);
-            !local.empty()) {
-          look = e.look;
-          look.path = local;
-        }
+      const vehicle_shape shape = entity_shape(e);
+      const cvc::ariadne::vehicle_look look = entity_look(e);
       cvc::ariadne::Scene one;
       one.nodes.push_back(vehicle_scene_node(node, look, shape, e.color.data(), e.color2.data()));
       realize_scene(sg, one, _prefix, &_warnings);
@@ -517,6 +766,20 @@ void room_view::update_entities(const cvc::ariadne::entity_playout &entities) {
                                      p.position.z + 0.5 * e.size[2] + kLabelAboveTop};
     _entity_names[pid] = e.name;
   }
+  const std::vector<std::uint64_t> &posed = _entity_view->posed_ids();
+  double m[16];
+  for (std::size_t k = 0; k < posed.size(); ++k) {
+    cvc::physics::pose p;
+    if (!entities.pose(posed[k], p))
+      continue;
+    cvc::physics::pose_matrix(p, m);
+    _entity_view->pose(k, m);
+  }
+  _entity_view->draw();
+}
+
+entity_view_stats room_view::entity_stats() const {
+  return _entity_view ? _entity_view->stats() : entity_view_stats{};
 }
 
 std::vector<std::uint64_t> room_view::entity_ids() const {

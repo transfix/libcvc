@@ -41,9 +41,12 @@
 #include <cstdint>
 #include <cvc/ariadne/bind.h> // live node params: read_or_seed / read_or / resolve_bind
 #include <cvc/ariadne/scene.h>
-#include <cvc/ariadne/scene_wind.h> // the scene's one wind (O14)
+#include <cvc/ariadne/scene_weather.h> // scene_fronts: the storms' fronts where each pine is (F4)
+#include <cvc/ariadne/scene_wind.h>    // the scene's one wind (O14)
+#include <cvc/ariadne/shown_clock.h> // the time the scene is drawn at (OW5q)
 #include <cvc/ariadne/value.h>
 #include <cvc/core/app.h>
+#include <cvc/core/scene_clocks.h> // a mounted scene's own clock (ARIADNE_SHELL.md 4.4)
 #include <cvc/core/sliced_task.h> // a storm deck's build: on the pool, or sliced between frames
 #include <cvc/core/world_clock.h>
 #include <cvc/geometry/geometry.h>
@@ -56,6 +59,7 @@
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/lsys/forest.h>
 #include <cvc/lsys/water.h>
+#include <cvc/ocean/sea_surface.h> // sea_fronts: the fronts as scene_fronts hands them
 #include <cvc/volslice/slicer.h>
 #include <cvc/volume/bounding_box.h>
 #include <cvc/volume/volume.h>
@@ -193,6 +197,9 @@ struct ForestRT {
   // The scene's wind (scene_wind.h, O14): its keys' root, and where the way the trees lean now is
   // published (forest.lean_dir, degrees; empty without a scene wind).
   std::string prefix, leanKey, leanNow;
+  // The scene's world's air (a scene tick): with storms each pine leans in the wind where it
+  // stands, the storms' gust fronts in it (F4).
+  std::shared_ptr<const cvc::physics::flow_velocity> air;
 };
 // Read the live forest params from the bound keys (falling back to the authored defaults).
 cvc::lsys::forest_params read_live_fp(ForestRT &rt) {
@@ -277,6 +284,7 @@ std::shared_ptr<GraphicsNode> realize_forest_trees(SceneGraph &sg, const ari::Sc
   rt->k.pine_scale = seed_key(app, pref, n, "forest.pine_scale", rt->base.pine_scale);
   rt->k.wind = seed_key(app, pref, n, "forest.wind", windDef);
   rt->prefix = pref;
+  ari::seed_shown_clock(app, pref); // its sway at the scene's shown time (OW5q)
   rt->leanKey = ari::resolve_bind(pref, ari::node_key(n, "forest.lean_dir"));
 
   // Grow the initial forest — ALWAYS with wind records, so enabling wind live later works.
@@ -310,6 +318,10 @@ std::shared_ptr<GraphicsNode> realize_forest_trees(SceneGraph &sg, const ari::Sc
   rt->workW = rt->woodBind;
   rt->workN = rt->needleBind;
 
+  out.scene_ticks.push_back(
+      [rt](vtkRenderer *, RealizedScene &scene, const cvc::world_clock::step_result &) {
+        rt->air = scene.world ? scene.world->wind() : nullptr; // the storms' fronts (F4)
+      });
   out.custom_ticks.push_back([rt](vtkRenderer *) {
     auto w = rt->wood.lock();
     if (!w)
@@ -352,17 +364,35 @@ std::shared_ptr<GraphicsNode> realize_forest_trees(SceneGraph &sg, const ari::Sc
       cvc::state::instance(app)(rt->leanKey).value(lean);
     }
     if (windLive != 0.0 && !rt->wind.trees.empty()) {
-      const double t = rt->app->world_clock().t();
+      // At the time the scene is drawn at (a relay's, when a client shows one: shown_clock.h).
+      const double t =
+          ari::shown_time(*rt->app, rt->prefix, cvc::scene_clock(*rt->app, rt->prefix).t());
       rt->workW = rt->woodBind;
       rt->workN = rt->needleBind;
       if (sw) {
         constexpr double kRefWind = 9.0; // m/s: the authored sway's wind
         const double rad = sw->mean_dir() * 3.14159265358979323846 / 180.0;
         const cvc::algo::gust_frame gf = cvc::algo::gust_frame_at(sw->state(), t);
+        // With storms, each pine in the wind where it stands, the gust fronts in it (F4).
+        cvc::ocean::sea_fronts fronts;
+        ari::scene_fronts(rt->air.get(), t, fronts);
+        cvc::lsys::tree_wind_fn local;
+        if (!fronts.cells.empty())
+          local = [&fronts, windLive](double x, double y, double &s, double &dx, double &dy) {
+            double vx = fronts.ux, vy = fronts.uy;
+            for (const cvc::algo::front_cell &c : fronts.cells)
+              cvc::algo::add_gust_front(c, x, y, vx, vy);
+            const double v = std::sqrt(vx * vx + vy * vy);
+            s = windLive * v / kRefWind;
+            if (v > 1e-9) {
+              dx = vx / v;
+              dy = vy / v;
+            }
+          };
         cvc::lsys::repose_forest_in_wind(
             rt->wind, t, windLive * sw->mean_speed() / kRefWind, std::cos(rad), std::sin(rad),
             [&gf](double x, double y) { return cvc::algo::wind_gust(gf, x, y); }, rt->workW,
-            rt->workN);
+            rt->workN, local);
       } else {
         cvc::lsys::repose_forest(rt->wind, t, windLive, rt->workW, rt->workN);
       }
@@ -461,13 +491,16 @@ std::shared_ptr<GraphicsNode> realize_wave_sea(SceneGraph &sg, const ari::SceneN
   auto frame = std::make_shared<long>(0);
   cvc::app *app = &sg.appContext();
   std::weak_ptr<VolumeNode> wn = vnode;
+  const std::string shownPrefix = sg.getStatePrefix();
+  ari::seed_shown_clock(*app, shownPrefix); // its waves at the scene's shown time (OW5q)
   out.custom_ticks.push_back(
-      [wn, field, bytes, terr, sp, seaTF, frame, app, ampKey, lvlKey](vtkRenderer *) {
+      [wn, field, bytes, terr, sp, seaTF, frame, app, ampKey, lvlKey, shownPrefix](vtkRenderer *) {
         auto v = wn.lock();
         if (!v)
           return;
         const long f = (*frame)++;
-        const double t = app->world_clock().t();
+        const double t =
+            ari::shown_time(*app, shownPrefix, cvc::scene_clock(*app, shownPrefix).t());
         if (f % 2 == 0) {
           sp->wave_amp = read_key(*app, ampKey, sp->wave_amp); // live from sea_controls
           sp->sea_level = read_key(*app, lvlKey, sp->sea_level);
@@ -1653,6 +1686,7 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
   rt->flashKey = ari::resolve_bind(pref, ari::node_key(n, "sky.flash"));
   ari::read_or_seed<std::string>(app0, rt->flashKey, std::string());
   ari::read_or_seed<std::string>(app0, rt->stormsKey, std::string());
+  ari::seed_shown_clock(app0, pref); // its clouds at the scene's shown time (OW5q)
   rt->sunAzKey = ari::resolve_bind(pref, "lighting.key_azimuth"); // the rig's: not seeded here
   rt->sunElKey = ari::resolve_bind(pref, "lighting.key_elevation");
   rt->receivers.push_back(ground);
@@ -1668,8 +1702,9 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
     cvc::app &app = *r.app;
     const long f = r.frame++;
 
-    // The wind and the morph run on the world clock (Paused freezes them), at the live rates.
-    const double t = app.world_clock().t();
+    // The wind and the morph run on the world clock (Paused freezes them), at the live rates; at
+    // the time the scene is drawn at (a relay's, when a client shows one: shown_clock.h).
+    const double t = ari::shown_time(app, r.prefix, cvc::scene_clock(app, r.prefix).t());
     const double dt = r.lastT < 0.0 ? 0.0 : std::max(0.0, t - r.lastT);
     r.lastT = t;
     // The live sky (F1): the coverage (the cells' targets ranked again; the clouds fade over fade

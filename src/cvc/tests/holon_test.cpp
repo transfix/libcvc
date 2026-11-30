@@ -23,15 +23,19 @@
 #include <cstring>
 #include <cvc/ariadne/avatar_sim.h>
 #include <cvc/ariadne/holon.h>
-#include <cvc/ariadne/section.h>     // section_stamp: the rules tests
+#include <cvc/ariadne/section.h> // section_stamp: the rules tests
 #include <cvc/ariadne/vehicle_dynamics.h>
 #include <cvc/ariadne/vehicle_kinematics.h>
-#include <cvc/ariadne/world_rules.h> // world_rules: the rules tests
+#include <cvc/ariadne/world_rules.h>    // world_rules: the rules tests
+#include <cvc/ariadne/world_vehicles.h> // vehicle_desc_of: a boat's numbers
+#include <cvc/core/app.h>
 #include <cvc/physics/backend.h>
 #include <cvc/physics/body.h>
 #include <cvc/physics/types.h>
+#include <cvc/volume/volume.h> // a lake for the boat
 #include <gtest/gtest.h>
 #include <limits>
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -882,6 +886,79 @@ TEST(HolonPhysicsTest, AnAvatarThatFallsOffTheWorldRespawns) {
   EXPECT_GT(p.z, -0.05);
 }
 
+// Avatar spawns (ARISRV_SCENES SC1): a point tagged for avatars (or untagged) is where a joiner
+// starts, by the policy, with its feet on the ground there -- here on top of a 5 m block -- and a
+// point tagged with a vehicle is not an avatar's. With no points, the ring round the origin, on
+// the floor.
+TEST(HolonPhysicsTest, AnAvatarStartsAtASpawnPointOnTheGround) {
+  holon server(holon_role::server, physics_config());
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  std::vector<cvc::ariadne::avatar_static> statics = room_statics();
+  cvc::ariadne::avatar_static block; // its top at z = 5
+  block.center = vec3{6.0, 6.0, 2.5};
+  block.half_extents = vec3{2.0, 2.0, 2.5};
+  statics.push_back(block);
+  server.set_statics(statics, 1);
+
+  const body_state ring = server.spawn_for("B");
+  EXPECT_NEAR(std::hypot(ring.position.x, ring.position.y), 4.0, 1e-9) << "no points: the ring";
+  EXPECT_NEAR(ring.position.z, 0.05, 1e-3) << "on the floor";
+
+  cvc::ariadne::spawn_rules spawns;
+  spawns.policy = "round_robin";
+  spawns.points.push_back({6.0, 6.0, 90.0, -1, "avatar", ""});
+  spawns.points.push_back({-6.0, -6.0, 0.0, -1, "humvee", ""}); // a vehicle's: never an avatar's
+  server.set_avatar_spawns(spawns);
+  for (int i = 0; i < 3; ++i) {
+    const body_state s = server.spawn_for("A");
+    EXPECT_NEAR(s.position.x, 6.0, 1e-9);
+    EXPECT_NEAR(s.position.y, 6.0, 1e-9);
+    EXPECT_NEAR(s.position.z, 5.05, 1e-3) << "on top of the block";
+    EXPECT_NEAR(s.rotation.z, std::sin(0.25 * 3.14159265358979323846), 1e-9) << "facing +y";
+  }
+  server.add_participant("A", false, server.spawn_for("A"));
+  run(server, 240); // 2 s
+  EXPECT_NEAR(server.state("A").position.z, 5.0, 0.03) << "standing on the block, not inside it";
+}
+
+// Respawn is relative to the ground (SC1): an avatar standing in a valley far below z = -10 stays
+// there (the old rule took it away at -10), and one that walks off a slab 50 m up comes back
+// after falling respawn_depth (10 m), not after falling all the way to -10.
+TEST(HolonPhysicsTest, RespawnIsRelativeToTheGround) {
+  {
+    holon server(holon_role::server, physics_config());
+    if (!server.physics())
+      GTEST_SKIP() << "no Jolt backend in this build";
+    cvc::ariadne::avatar_static valley; // its top at z = -30
+    valley.center = vec3{0.0, 0.0, -30.5};
+    valley.half_extents = vec3{20.0, 20.0, 0.5};
+    server.set_statics({valley}, 1);
+    server.add_participant("A", false, at(2.0, 0.0, -30.0));
+    run(server, 240);
+    EXPECT_NEAR(server.state("A").position.z, -30.0, 0.03) << "it stays in the valley";
+    EXPECT_NEAR(server.state("A").position.x, 2.0, 0.03);
+  }
+  holon server(holon_role::server, physics_config());
+  cvc::ariadne::avatar_static slab; // its top at z = 50, x in [-5, 5]; nothing under it
+  slab.center = vec3{0.0, 0.0, 49.5};
+  slab.half_extents = vec3{5.0, 5.0, 0.5};
+  server.set_statics({slab}, 1);
+  server.add_participant("A", false, at(4.0, 0.0, 50.0));
+  server.set_intent("A", avatar_intent{vec3{3.0, 0.0, 0.0}});
+  run(server, 120); // walks off the edge at x = 5
+  server.set_intent("A", avatar_intent{});
+  double lowest = 1e9;
+  for (int i = 0; i < 480; ++i) {
+    run(server, 1);
+    lowest = std::min(lowest, server.state("A").position.z);
+  }
+  const vec3 p = server.state("A").position;
+  EXPECT_NEAR(p.x, 4.0, 0.1) << "back where it joined (the world has no avatar spawns)";
+  EXPECT_NEAR(p.z, 50.0, 0.05) << "on the slab";
+  EXPECT_GT(lowest, 50.0 - 12.0) << "after a short fall, not all the way down to z = -10";
+}
+
 // The leading client again, now with Jolt on both sides and the cube in the walk: the client's
 // world predicts the stop at the cube exactly as the server simulates it, so reconcile has nothing
 // to correct.
@@ -943,6 +1020,459 @@ TEST(HolonPhysicsTest, ClientPredictionMatchesTheServersPhysics) {
   EXPECT_LT(server.state("A").position.x, -0.5) << "the server stopped it at the cube";
   EXPECT_LT(corrected, 1e-3) << "and the client predicted the same";
   EXPECT_NEAR(client.state("A").position.x, server.state("A").position.x, 0.05);
+}
+
+// The room's water in the client's avatar world (OW9a, ARIADNE_WORLDS.md section 18.10): a
+// client walks its avatar from a dry floor into a lake 3 m deep beside the server, as the relay's
+// world has it (1000 kg/m^3, C_d 1, damping 1e4, inertial: a sea's numbers). With the water in
+// both, the client floats where the server does and is never corrected. Without it in the client
+// (as before OW9a) the client sinks toward the lake's bed and is corrected up to the server's
+// floating avatar again and again (20 m of corrections in the run). The water rising half a metre,
+// which the client hears a link's delay late, costs at most a small correction (the steps it
+// predicted in the old water), then the client floats where the server does again. The avatar
+// floats head-out (OW9b), so the risen water covers it and only 1.5% of its weight is left to lift
+// it: that run is 60 s, long enough for it to come back up.
+namespace {
+struct lake_run {
+  double corrected = 0.0; // m, summed over the run
+  double client_z = 0.0, server_z = 0.0, client_x = 0.0, server_x = 0.0;
+};
+cvc::physics::field lake_water(cvc::app &app, double level) {
+  auto v = std::make_shared<cvc::volume>(app, cvc::dimension(2, 2, 2), cvc::Float,
+                                         cvc::bounding_box(5.0, -50.0, -4.0, 105.0, 50.0, level));
+  v->fill(1000.0);
+  cvc::physics::field f;
+  f.kind = cvc::physics::field_kind::fluid;
+  f.volume = v;
+  f.drag_coefficient = 1.0;
+  f.damping = 1.0e4;
+  f.inertial = true;
+  return f;
+}
+lake_run walk_into_the_lake(bool client_water, bool rise, bool dive = false) {
+  cvc::app app;
+  // A dry floor to x = 5 (its top z = 0), then the lake's bed 3 m down.
+  std::vector<cvc::ariadne::avatar_static> st(2);
+  st[0].center = vec3{-45.0, 0.0, -0.5};
+  st[0].half_extents = vec3{50.0, 50.0, 0.5};
+  st[1].center = vec3{55.0, 0.0, -3.5};
+  st[1].half_extents = vec3{50.0, 50.0, 0.5};
+  const std::vector<cvc::physics::field> water{lake_water(app, 0.0)};
+  const std::vector<cvc::physics::field> risen{lake_water(app, 0.5)};
+  holon server(holon_role::server, physics_config());
+  holon client(holon_role::client, physics_config());
+  lake_run r;
+  if (!server.physics() || !client.physics())
+    return r;
+  server.set_statics(st, 1, water);
+  client.set_statics(st, 1, client_water ? water : std::vector<cvc::physics::field>{});
+  server.add_participant("A", false, at(0.0, 0.0));
+  client.add_participant("A", true, at(0.0, 0.0));
+  constexpr int kDelay = 6;
+  client.set_lead_ticks(2 * kDelay + 2);
+  const double dt = server.clock().fixed_dt();
+  struct msg {
+    int at;
+    avatar_intent in;
+    std::uint64_t tick;
+    body_state s;
+  };
+  std::vector<msg> up, down;
+  std::uint64_t rose = 0; // the server tick the water rose at
+  const int frames = rise ? 7200 : 1800;
+  for (int f = 0; f < frames; ++f) {
+    if (f == 30) {
+      avatar_intent in;
+      in.move = vec3{2.0, 0.0, 0.0}; // into the lake, 9 m in when it stops
+      client.set_intent("A", in);
+      up.push_back({f + kDelay, in, client.tick() + 1, {}});
+    }
+    if (f == 30 + 840) { // 7 s on
+      avatar_intent in;  // stop, floating
+      client.set_intent("A", in);
+      up.push_back({f + kDelay, in, client.tick() + 1, {}});
+    }
+    if (dive && (f == 900 || f == 1100 || f == 1400)) { // dive, a stroke up, let go (walker@2)
+      avatar_intent in;
+      in.move.z = f == 900 ? -1.0 : 0.0;
+      in.jump = f == 1100;
+      client.set_intent("A", in);
+      up.push_back({f + kDelay, in, client.tick() + 1, {}});
+    }
+    if (rise && f == 1200) {
+      rose = server.tick();
+      server.set_water(risen, rose, 2);
+    }
+    if (rise && client_water && f == 1200 + kDelay) // heard a link's delay late
+      client.set_water(risen, rose, 2);
+    client.advance(dt);
+    for (auto it = up.begin(); it != up.end();)
+      if (it->at <= f) {
+        server.queue_intent("A", it->in, it->tick);
+        it = up.erase(it);
+      } else {
+        ++it;
+      }
+    server.advance(dt);
+    down.push_back({f + kDelay, {}, server.tick(), server.state("A")});
+    for (auto it = down.begin(); it != down.end();)
+      if (it->at <= f) {
+        client.apply_authoritative("A", it->s, it->tick);
+        it = down.erase(it);
+      } else {
+        ++it;
+      }
+    const vec3 c = client.take_correction("A");
+    r.corrected += std::fabs(c.x) + std::fabs(c.y) + std::fabs(c.z);
+  }
+  r.client_z = client.state("A").position.z;
+  r.server_z = server.state("A").position.z;
+  r.client_x = client.state("A").position.x;
+  r.server_x = server.state("A").position.x;
+  return r;
+}
+} // namespace
+
+TEST(HolonPhysicsTest, AClientPredictsItsAvatarInTheRoomsWater) {
+  {
+    holon probe(holon_role::client, physics_config());
+    if (!probe.physics())
+      GTEST_SKIP() << "no Jolt backend in this build";
+  }
+  const lake_run both = walk_into_the_lake(true, false);
+  const lake_run server_only = walk_into_the_lake(false, false);
+  const lake_run rising = walk_into_the_lake(true, true);
+  const lake_run diving = walk_into_the_lake(true, false, true);
+  for (const auto &[name, r] : {std::pair<const char *, const lake_run &>{"water in both", both},
+                                {"water in the server's only", server_only},
+                                {"the water rising, heard late", rising},
+                                {"swimming, diving and surfacing (walker@2)", diving}})
+    std::printf("  OW9A %s: corrected %.3f m in all; the client at x %.2f z %.3f, the server at "
+                "x %.2f z %.3f\n",
+                name, r.corrected, r.client_x, r.client_z, r.server_x, r.server_z);
+  EXPECT_GT(both.server_x, 8.0) << "it walked into the lake (and swam on at 1 m/s, OW9c)";
+  EXPECT_NEAR(both.server_z, -1.675, 0.05) << "and floats there, head-out (OW9b's 985 kg/m^3)";
+  EXPECT_LT(both.corrected, 1e-3) << "the client predicted it in the same water";
+  EXPECT_NEAR(both.client_z, both.server_z, 1e-3);
+  EXPECT_GT(server_only.corrected, 5.0) << "without the water the client sinks and is corrected";
+  EXPECT_GT(std::fabs(server_only.client_z - server_only.server_z), 0.05) << "never where it is";
+  EXPECT_NEAR(rising.server_z, both.server_z + 0.5, 0.05) << "the server's avatar rose with it";
+  EXPECT_LT(rising.corrected, 0.5) << "at most a small correction when the client heard";
+  EXPECT_NEAR(rising.client_z, rising.server_z, 1e-3) << "and the client's, replayed from the rise";
+  EXPECT_LT(diving.corrected, 1e-3) << "a client predicts its swimmer's dive and stroke up";
+  EXPECT_NEAR(diving.client_z, diving.server_z, 5e-3) << "the client a lead ahead, still rising";
+  EXPECT_NEAR(diving.server_z, both.server_z, 0.05) << "floating head-out again after";
+}
+
+// A person floats head-out (OW9b, ARIADNE_WORLDS.md section 18.10): the box displaces its mass
+// over avatar_body::density (985 kg/m^3), not its own volume, so 98.5% of it is under a still
+// surface and its top 2.5 cm out. The depth is the density's, whatever the mass: a 140 kg avatar
+// (set_mass) floats as deep. A body denser than water (1100 kg/m^3) sinks to the bed, and one
+// given the box's own density (70 kg in 0.425 m^3, 165 kg/m^3: how it was before) floats like a
+// cork, 0.28 m in.
+namespace {
+double floating_top(double density, double mass) {
+  cvc::app app;
+  cvc::ariadne::avatar_body body;
+  body.density = density;
+  cvc::ariadne::avatar_world w(1.0 / 120.0, body);
+  std::vector<cvc::ariadne::avatar_static> bed(1);
+  bed[0].center = vec3{55.0, 0.0, -3.5};
+  bed[0].half_extents = vec3{50.0, 50.0, 0.5};
+  w.set_statics(bed);
+  w.set_water({lake_water(app, 0.0)});
+  body_state feet;
+  feet.position = vec3{20.0, 0.0, -1.0};
+  w.add_avatar("A", feet, true);
+  if (mass != body.mass)
+    w.set_mass("A", mass);
+  for (int i = 0; i < 3600; ++i) { // 30 s: the dense body sinks at 0.1 m/s
+    w.drive("A", avatar_intent{});
+    w.step();
+  }
+  return w.state("A").position.z + body.height;
+}
+} // namespace
+
+TEST(HolonPhysicsTest, APersonFloatsHeadOut) {
+  {
+    holon probe(holon_role::client, physics_config());
+    if (!probe.physics())
+      GTEST_SKIP() << "no Jolt backend in this build";
+  }
+  const cvc::ariadne::avatar_body person;
+  EXPECT_DOUBLE_EQ(person.density, 985.0);
+  EXPECT_NEAR(cvc::ariadne::avatar_displacement(person, person.mass), 0.167, 0.001);
+  const double head = floating_top(985.0, 70.0);
+  const double heavy = floating_top(985.0, 140.0);
+  const double dense = floating_top(1100.0, 70.0);
+  const double cork = floating_top(70.0 / 0.425, 70.0);
+  std::printf("  OW9B the top above the surface: a person %.3f m, at 140 kg %.3f m, at 1100 "
+              "kg/m^3 %.3f m, at the box's own density %.3f m\n",
+              head, heavy, dense, cork);
+  EXPECT_NEAR(head, 0.0255, 0.01) << "head-out: 1.5% of 1.7 m above the surface";
+  EXPECT_NEAR(heavy, head, 0.01) << "a heavier person floats as deep";
+  EXPECT_NEAR(dense, -3.0 + 1.7, 0.02) << "a denser body sinks to the bed";
+  EXPECT_NEAR(cork, 1.7 - 0.28, 0.03) << "the box's own density floats like a cork";
+}
+
+// walker@2 (OW9c, ARIADNE_WORLDS.md section 18.10.2) in an avatar world of its own: a pool of
+// still water (1000 kg/m^3, C_d 1, damping 1e4, inertial: the lake's numbers), its surface at
+// z = 0, over statics the tests lay, and walker@2's default knobs.
+namespace {
+cvc::physics::field pool_water(cvc::app &app, double current = 0.0) {
+  const cvc::bounding_box box(-60.0, -50.0, -10.0, 160.0, 50.0, 0.0);
+  const auto filled = [&](double v) {
+    auto vol = std::make_shared<cvc::volume>(app, cvc::dimension(2, 2, 2), cvc::Float, box);
+    vol->fill(v);
+    return vol;
+  };
+  cvc::physics::field f;
+  f.kind = cvc::physics::field_kind::fluid;
+  f.volume = filled(1000.0);
+  if (current != 0.0)
+    f.velocity = {filled(current), filled(0.0), filled(0.0)};
+  f.drag_coefficient = 1.0;
+  f.damping = 1.0e4;
+  f.inertial = true;
+  return f;
+}
+cvc::ariadne::avatar_static box_static(vec3 center, vec3 half,
+                                       cvc::physics::quat rotation = cvc::physics::quat{}) {
+  cvc::ariadne::avatar_static s;
+  s.center = center;
+  s.half_extents = half;
+  s.rotation = rotation;
+  return s;
+}
+// A flat bed whose top is at TOP.
+cvc::ariadne::avatar_static flat_bed(double top) {
+  return box_static(vec3{50.0, 0.0, top - 0.5}, vec3{110.0, 50.0, 0.5});
+}
+struct pool {
+  cvc::app app;
+  cvc::ariadne::avatar_world w;
+  explicit pool(const std::vector<cvc::ariadne::avatar_static> &statics, double current = 0.0)
+      : w(1.0 / 120.0, cvc::ariadne::avatar_body{}) {
+    w.set_swim(cvc::ariadne::avatar_swim_of({}));
+    w.set_statics(statics);
+    w.set_water({pool_water(app, current)});
+  }
+  void add(double x, double feet_z) {
+    body_state feet;
+    feet.position = vec3{x, 0.0, feet_z};
+    w.add_avatar("A", feet, true);
+  }
+  void run(const avatar_intent &in, int steps) {
+    for (int i = 0; i < steps; ++i) {
+      w.drive("A", in);
+      w.step();
+    }
+  }
+  body_state at() const { return w.state("A"); }
+  cvc::ariadne::avatar_motion motion() const { return w.motion("A"); }
+  double top() const { return at().position.z + w.body().height; }
+};
+avatar_intent moving(double x, double z = 0.0, bool jump = false) {
+  avatar_intent in;
+  in.move = vec3{x, 0.0, z};
+  in.jump = jump;
+  return in;
+}
+bool have_jolt() {
+  holon probe(holon_role::client, physics_config());
+  return probe.physics();
+}
+} // namespace
+
+// Wading: on the bed, the walk's pace cut by the depth, to 1 - wade_slow (0.4) at swim_depth;
+// walking below wade_depth; no jump above half swim_depth.
+TEST(HolonPhysicsTest, AWaderIsSlowerTheDeeperTheWater) {
+  if (!have_jolt())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  using cvc::ariadne::avatar_motion;
+  const struct {
+    double depth, share;
+    avatar_motion motion;
+  } cases[] = {{0.2, 1.0, avatar_motion::walking},
+               {0.75, 1.0 - 0.6 * (0.45 / 0.9), avatar_motion::wading},
+               {1.1, 1.0 - 0.6 * (0.8 / 0.9), avatar_motion::wading}};
+  for (const auto &c : cases) {
+    pool p({flat_bed(-c.depth)});
+    p.add(0.0, -c.depth);
+    p.run(moving(2.0), 720);
+    std::printf("  OW9C wading in %.2f m: %s at %.3f m/s (the walk's %.3f)\n", c.depth,
+                cvc::ariadne::avatar_motion_name(p.motion()), p.at().linear_velocity.x,
+                2.0 * c.share);
+    EXPECT_EQ(p.motion(), c.motion) << c.depth;
+    EXPECT_NEAR(p.at().linear_velocity.x, 2.0 * c.share, 0.05) << c.depth;
+    // A jump: in the shallows it leaves the bed; chest-deep it does not.
+    double highest = -100.0;
+    for (int i = 0; i < 60; ++i) {
+      p.run(moving(0.0, 0.0, true), 1);
+      highest = std::max(highest, p.at().position.z);
+    }
+    if (c.depth <= 0.6)
+      EXPECT_GT(highest, -c.depth + 0.1) << "a jump in " << c.depth << " m";
+    else
+      EXPECT_LT(highest, -c.depth + 0.05) << "no jump in " << c.depth << " m";
+  }
+}
+
+// Swimming: out of its depth a person swims at swim_speed (1 m/s) for a walk's intent and up to
+// swim_sprint for a run, paying swim_cost m g |v| for carrying itself through the water and the
+// work against the water's drag; the ledger books it as swimming. With no move it coasts to rest
+// and pays nothing.
+TEST(HolonPhysicsTest, ASwimmerSwimsAtASwimmersPaceAndCost) {
+  if (!have_jolt())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  pool p({flat_bed(-6.0)});
+  p.add(0.0, -1.675);
+  p.run(moving(2.0), 1200);
+  const double pace = p.at().linear_velocity.x;
+  const cvc::ariadne::avatar_ledger swum = p.w.energy("A").ledger;
+  EXPECT_EQ(p.motion(), cvc::ariadne::avatar_motion::swimming);
+  p.run(moving(0.0), 1200);
+  const double coasting = p.at().linear_velocity.x;
+  const cvc::ariadne::avatar_ledger rested = p.w.energy("A").ledger;
+  p.run(moving(4.0), 360);
+  const double sprint = p.at().linear_velocity.x;
+  const cvc::ariadne::avatar_energy e = p.w.energy("A");
+  const double carry = 0.8 * 70.0 * 9.80665 * swum.swam_distance;
+  std::printf("  OW9C swimming: %.3f m/s for a walk, %.3f m/s for a run, %.3f m/s coasting; "
+              "%.1f m swum for %.0f J (carrying %.0f J)\n",
+              pace, sprint, coasting, swum.swam_distance, swum.swam, carry);
+  EXPECT_NEAR(pace, 1.0, 0.03) << "a swimmer's pace";
+  EXPECT_GT(sprint, 1.4) << "a run swims faster";
+  EXPECT_LE(sprint, 1.8 + 1e-6) << "never past swim_sprint";
+  EXPECT_LT(std::fabs(coasting), 0.2) << "the water's drag stops it";
+  EXPECT_NEAR(swum.swam_distance, swum.distance, 1e-9) << "every metre of it swum";
+  EXPECT_GT(swum.swam, carry) << "carrying it, and the work against the drag";
+  EXPECT_LT(swum.swam, 1.5 * carry);
+  EXPECT_NEAR(rested.swam, swum.swam, 1.0) << "floating still is free";
+  EXPECT_NEAR(e.ledger.residual(e.reserve), 0.0, 1e-6) << "the books balance";
+  EXPECT_NEAR(p.top(), 0.026, 0.05) << "head-out all the while";
+}
+
+// Up and down: move.z below 0 dives at up to dive_speed with swim_force (the water's damping holds
+// it to about half that); a stroke up (jump) surfaces, and once let go it floats head-out again.
+TEST(HolonPhysicsTest, ASwimmerDivesAndComesUp) {
+  if (!have_jolt())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  pool p({flat_bed(-8.0)});
+  p.add(0.0, -1.675);
+  p.run(moving(0.0, -1.0), 600);
+  const double dived = p.top();
+  const cvc::ariadne::avatar_ledger before = p.w.energy("A").ledger;
+  int steps = 0;
+  while (p.top() < 0.0 && steps < 2400) {
+    p.run(moving(0.0, 0.0, true), 1);
+    ++steps;
+  }
+  const cvc::ariadne::avatar_ledger up = p.w.energy("A").ledger;
+  p.run(moving(0.0), 600);
+  std::printf("  OW9C diving 5 s: the top %.2f m under; a stroke up surfaces in %.1f s for %.0f J; "
+              "let go, the top at %.3f m\n",
+              -dived, steps / 120.0, up.work - before.work, p.top());
+  EXPECT_LT(dived, -1.5) << "it dove";
+  EXPECT_LT(steps, 2400) << "and came up";
+  EXPECT_GT(up.work, before.work) << "paying for the stroke";
+  EXPECT_NEAR(p.top(), 0.026, 0.03) << "then floats head-out";
+  EXPECT_EQ(p.motion(), cvc::ariadne::avatar_motion::swimming);
+}
+
+// The water carries a swimmer: one floating still in a 0.5 m/s current drifts with it, and one
+// swimming against it at its pace makes 0.5 m/s over the bed.
+TEST(HolonPhysicsTest, ACurrentCarriesASwimmer) {
+  if (!have_jolt())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  pool p({flat_bed(-6.0)}, 0.5);
+  p.add(0.0, -1.675);
+  p.run(moving(0.0), 3600);
+  const double drift = p.at().linear_velocity.x, carried = p.at().position.x;
+  p.run(moving(-2.0), 1800);
+  const double upstream = p.at().linear_velocity.x;
+  std::printf("  OW9C a 0.5 m/s current: floating, %.3f m/s (%.1f m in 30 s); swimming against "
+              "it, %.3f m/s\n",
+              drift, carried, upstream);
+  EXPECT_GT(drift, 0.4) << "carried at nearly the current's speed";
+  EXPECT_GT(carried, 9.0);
+  EXPECT_NEAR(upstream, -0.5, 0.05) << "its pace through the water, less the current";
+}
+
+// Getting out. Where the bed rises a swimmer finds its feet, wades, and walks out up a beach; at
+// a quay 0.4 m above the water a stroke up toward it lifts it on (paying m g for the height),
+// while a quay 1 m up, over climb_height, needs a ladder.
+TEST(HolonPhysicsTest, ASwimmerGetsOutAtABeachAndAQuay) {
+  if (!have_jolt())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  using cvc::ariadne::avatar_motion;
+  {
+    // A beach: the bed 3 m down to x = 0, then rising 1 in 10 to 1 m up at x = 40.
+    const double theta = std::atan(0.1), hz = 0.5;
+    const cvc::physics::quat tilt{std::cos(-0.5 * theta), 0.0, std::sin(-0.5 * theta), 0.0};
+    const vec3 n{std::sin(theta), 0.0, std::cos(theta)};
+    pool p({box_static(vec3{-50.0, 0.0, -3.5}, vec3{50.0, 50.0, 0.5}),
+            box_static(vec3{20.0 - n.x * hz, 0.0, -1.0 - n.z * hz},
+                       vec3{20.0 / std::cos(theta) + 0.2, 50.0, hz}, tilt),
+            box_static(vec3{90.0, 0.0, 0.5}, vec3{50.0, 50.0, 0.5})});
+    p.add(-5.0, -1.675);
+    std::vector<std::pair<avatar_motion, double>> seen; // each motion and where it began
+    for (int i = 0; i < 7200 && p.at().position.x < 34.0; ++i) {
+      p.run(moving(2.0), 1);
+      if (seen.empty() || seen.back().first != p.motion())
+        seen.emplace_back(p.motion(), p.at().position.x);
+    }
+    std::printf("  OW9C up a beach:");
+    for (const auto &[m, x] : seen)
+      std::printf(" %s from x %.1f;", cvc::ariadne::avatar_motion_name(m), x);
+    std::printf(" out at x %.1f z %.2f\n", p.at().position.x, p.at().position.z);
+    ASSERT_EQ(seen.size(), 3u) << "swimming, wading, walking";
+    EXPECT_EQ(seen[0].first, avatar_motion::swimming);
+    EXPECT_EQ(seen[1].first, avatar_motion::wading);
+    EXPECT_EQ(seen[2].first, avatar_motion::walking);
+    EXPECT_GE(p.at().position.x, 34.0) << "it walked out";
+    EXPECT_GT(p.at().position.z, 0.3) << "above the water";
+  }
+  for (const double quay : {0.4, 1.0}) {
+    // A quay wall at x = 2, its top QUAY above the water, the bed 3 m down.
+    pool p({flat_bed(-3.0),
+            box_static(vec3{26.0, 0.0, 0.5 * (quay - 3.0)}, vec3{24.0, 50.0, 0.5 * (quay + 3.0)})});
+    p.add(0.0, -1.675);
+    const double work = p.w.energy("A").ledger.work;
+    for (int i = 0; i < 600; ++i) { // toward the quay, stroking up, until it is out
+      p.run(moving(2.0, 0.0, true), 1);
+      if (p.motion() == avatar_motion::walking)
+        break;
+    }
+    p.run(moving(0.0), 120);
+    const double paid = p.w.energy("A").ledger.work - work;
+    std::printf("  OW9C a quay %.1f m up: %s at x %.2f, feet at z %.2f, %.0f J of work\n", quay,
+                cvc::ariadne::avatar_motion_name(p.motion()), p.at().position.x, p.at().position.z,
+                paid);
+    if (quay < 0.6) {
+      EXPECT_EQ(p.motion(), avatar_motion::walking) << "it climbed out";
+      EXPECT_NEAR(p.at().position.z, quay, 0.02) << "onto the quay";
+      EXPECT_GE(p.at().position.x, 2.0 + 0.25) << "wholly on it";
+      EXPECT_GT(paid, 70.0 * 9.80665 * quay) << "paying for the height";
+    } else {
+      EXPECT_EQ(p.motion(), avatar_motion::swimming) << "too high to climb";
+      EXPECT_LT(p.at().position.x, 2.0);
+    }
+  }
+}
+
+// walker@1 ignores the water: a walker@1 avatar in the pool walks at the walk's pace, its motion
+// always walking, as before OW9c.
+TEST(HolonPhysicsTest, Walker1IgnoresTheWater) {
+  if (!have_jolt())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  pool p({flat_bed(-1.0)});
+  p.w.set_swim(cvc::ariadne::avatar_swim{});
+  p.add(0.0, -1.0);
+  p.run(moving(2.0), 720);
+  EXPECT_EQ(p.motion(), cvc::ariadne::avatar_motion::walking);
+  EXPECT_NEAR(p.at().linear_velocity.x, 2.0, 0.05) << "no wading";
 }
 
 // A peer the host registered before its pose arrived (client_pump does, from the roster) is a
@@ -1776,12 +2306,18 @@ void relay_step(cvc::ariadne::dynamic_vehicle &v, cvc::ariadne::dynamic_vehicle_
 // with it and nothing is corrected, the yaw rate and steering the samples do not carry included.
 // A push it cannot know is corrected at the next sample, and it agrees again from there.
 namespace {
-void predicted_and_reconciled(const cvc::ariadne::dynamic_drive &k) {
+// WORLD: the statics and water the client's holon has, and the relay's model runs on (a boat's);
+// START_Z: the vehicle's height where it starts; DROVE: how far it goes at least (m).
+void predicted_and_reconciled(const cvc::ariadne::dynamic_drive &k,
+                              const cvc::ariadne::jolt_vehicle_world *world = nullptr,
+                              double start_z = 1.2, double drove = 20.0) {
   holon server(holon_role::server);
   server.add_participant("A");
   EXPECT_FALSE(server.predict_vehicle("A", k)) << "the server runs the world's vehicle";
   holon client(holon_role::client);
   client.add_participant("A", true);
+  if (world)
+    client.set_statics(world->statics, 1, world->water);
   EXPECT_FALSE(client.predict_vehicle("A", cvc::ariadne::dynamic_drive{})) << "no numbers";
   cvc::ariadne::dynamic_drive unknown = k;
   unknown.preset = "zeppelin";
@@ -1793,9 +2329,9 @@ void predicted_and_reconciled(const cvc::ariadne::dynamic_drive &k) {
   EXPECT_FALSE(client.predicted_vehicle("A", not_kinematic));
 
   const double dt = client.clock().fixed_dt();
-  cvc::ariadne::dynamic_vehicle_model truth(k, dt);
+  cvc::ariadne::dynamic_vehicle_model truth(k, dt, {}, world);
   body_state start;
-  start.position = vec3{-40.0, 0.0, 1.2};
+  start.position = vec3{-40.0, 0.0, start_z};
   cvc::ariadne::dynamic_vehicle relay = truth.at(start, 1000);
   client.apply_authoritative("A", cvc::ariadne::dynamic_vehicle_state(relay), 1000);
   ASSERT_EQ(client.tick(), 1000u) << "the first sample sets the clock";
@@ -1832,7 +2368,7 @@ void predicted_and_reconciled(const cvc::ariadne::dynamic_drive &k) {
   EXPECT_LT(worst, 1e-9) << "the same steps";
   EXPECT_EQ(corrected, 0.0) << "nothing to correct";
   EXPECT_GT(spin, 0.1) << "it turned";
-  EXPECT_GT(std::hypot(relay.box[0] + 40.0, relay.box[1]), 20.0) << "it drove";
+  EXPECT_GT(std::hypot(relay.box[0] + 40.0, relay.box[1]), drove) << "it drove";
 
   // A push the client cannot know: the relay's vehicle 1.5 m to its left.
   if (std::holds_alternative<cvc::ariadne::jolt_vehicle_saved>(relay.model)) {
@@ -1898,14 +2434,248 @@ TEST(HolonVehicleTest, TheFourWheelVehicleWeDriveIsPredictedAndReconciled) {
     EXPECT_THROW(bike.step(v, 1), std::invalid_argument) << "a vehicle of the other plant";
   }
   cvc::ariadne::dynamic_drive other = k;
-  other.plant = "dynamicboat";
+  other.plant = "dynamicraft";
   EXPECT_FALSE(other.valid()) << "not a plant a client runs";
   predicted_and_reconciled(k);
+}
+
+// A sample that carries its vehicle's angular velocity and steering angle (pose_sample::steer,
+// OW5n) places the model with them: a client that gets into a vehicle already turning starts with
+// its front wheels and yaw rate, not straight and still. One from a relay before it (no steering)
+// places it straight.
+TEST(HolonVehicleTest, ASampleCarriesTheSteeringToTheModel) {
+  for (const char *plant : {"dynamic", "dynamic4w"}) {
+    SCOPED_TRACE(plant);
+    cvc::ariadne::dynamic_drive k = humvee_dynamics();
+    k.plant = plant;
+    k.ground = 0.0;
+    body_state s;
+    s.position = vec3{-40.0, 0.0, 1.2};
+    s.linear_velocity = vec3{6.0, 0.0, 0.0};
+    s.angular_velocity = vec3{0.0, 0.0, 0.3};
+    const auto placed = [&](std::optional<double> steer, double &delta, double &r) {
+      holon client(holon_role::client);
+      client.add_participant("A", true);
+      ASSERT_TRUE(client.predict_vehicle("A", k));
+      client.apply_authoritative("A", s, 1000, steer);
+      ASSERT_EQ(client.tick(), 1000u) << "placed at the sample's tick, no steps since";
+      cvc::ariadne::dynamic_vehicle now;
+      ASSERT_TRUE(client.predicted_vehicle("A", now));
+      std::visit(
+          [&](const auto &m) {
+            if constexpr (!std::is_same_v<std::decay_t<decltype(m)>,
+                                          cvc::ariadne::jolt_vehicle_saved>) {
+              delta = m.body.delta;
+              r = m.body.r;
+            }
+          },
+          now.model);
+    };
+    double delta = -1.0, r = -1.0;
+    placed(0.15, delta, r);
+    EXPECT_NEAR(delta, 0.15, 1e-12) << "the relay's steering";
+    EXPECT_NEAR(r, 0.3, 1e-12) << "and yaw rate";
+    placed(std::nullopt, delta, r);
+    EXPECT_EQ(delta, 0.0) << "an older relay's: straight";
+    EXPECT_EQ(r, 0.0);
+  }
+}
+
+// A sample that puts the vehicle where it was predicted but turned (OW5r): its place is within
+// reconcile_tol, its heading off by more than reconcile_yaw_tol, so the holon places it again
+// from the sample, heading and all; before, it kept its own heading, and the vehicle drove off the
+// relay's line until its place was off by reconcile_tol. A heading within the tolerance, or a
+// tolerance set wide, leaves it as predicted. The same for the speed.
+TEST(HolonVehicleTest, AVehicleTurnedOrSpedUpInPlaceIsPlacedAgain) {
+  const cvc::ariadne::kinematic_drive k = humvee_drive();
+  const double dt = 1.0 / 120.0;
+  struct run {
+    double yaw_off, speed_off, yaw_tol, speed_tol;
+    double heading_after, speed_after; // the predicted vehicle's, right after the sample
+  };
+  const auto sampled = [&](run &r) {
+    cvc::ariadne::holon_config cfg;
+    cfg.reconcile_yaw_tol = r.yaw_tol;
+    cfg.reconcile_speed_tol = r.speed_tol;
+    holon client(holon_role::client, cfg);
+    client.add_participant("A", true);
+    ASSERT_TRUE(client.predict_vehicle("A", k));
+    body_state start;
+    start.position = vec3{-40.0, 0.0, 1.2};
+    start.linear_velocity = vec3{8.0, 0.0, 0.0};
+    cvc::ariadne::kinematic_vehicle relay = cvc::ariadne::kinematic_vehicle_at(k, start, 1000, dt);
+    client.apply_authoritative("A", cvc::ariadne::kinematic_vehicle_state(relay), 1000);
+    avatar_intent in;
+    in.steer = 0.0;
+    in.throttle = 0.0;
+    in.brake = 0.0;
+    client.set_intent("A", in);
+    for (int i = 0; i < 8; ++i) {
+      const std::uint64_t before = client.tick();
+      client.advance(dt);
+      for (std::uint64_t t = before + 1; t <= client.tick(); ++t)
+        relay_step(relay, k, in, t, dt);
+    }
+    // The relay's vehicle where the client has it, turned by YAW_OFF and faster by SPEED_OFF.
+    body_state s = cvc::ariadne::kinematic_vehicle_state(relay);
+    const double yaw = relay.box[3] + r.yaw_off;
+    s.rotation = {std::cos(0.5 * yaw), 0.0, 0.0, std::sin(0.5 * yaw)};
+    const double v = std::hypot(s.linear_velocity.x, s.linear_velocity.y) + r.speed_off;
+    s.linear_velocity = vec3{v * std::cos(yaw), v * std::sin(yaw), 0.0};
+    client.apply_authoritative("A", s, client.tick());
+    cvc::ariadne::kinematic_vehicle now;
+    ASSERT_TRUE(client.predicted_vehicle("A", now));
+    r.heading_after = now.box[3];
+    r.speed_after = std::hypot(now.vx, now.vy);
+  };
+  // A turned sample's velocity is turned too (0.4 m/s off at 8 m/s), so the wide run widens both.
+  run turned{0.05, 0.0, 0.01, 0.05}, slight{0.005, 0.0, 0.01, 0.05}, wide{0.05, 0.0, 1.0, 10.0};
+  run faster{0.0, 0.5, 0.01, 0.05}, barely{0.0, 0.02, 0.01, 0.05};
+  for (run *r : {&turned, &slight, &wide, &faster, &barely})
+    sampled(*r);
+  std::printf("  turned 0.05 rad in place: heading after %.4f (placed again); 0.005: %.4f; with a "
+              "1 rad and 10 m/s tolerance: %.4f; 0.5 m/s faster: %.3f m/s\n",
+              turned.heading_after, slight.heading_after, wide.heading_after, faster.speed_after);
+  EXPECT_NEAR(turned.heading_after, 0.05, 0.002) << "placed again, at the sample's heading";
+  EXPECT_NEAR(slight.heading_after, 0.0, 1e-9) << "within the tolerance: as predicted";
+  EXPECT_NEAR(wide.heading_after, 0.0, 1e-9) << "a wide tolerance: as before OW5r";
+  EXPECT_GT(faster.speed_after, 8.3) << "placed again at the sample's speed";
+  EXPECT_LT(barely.speed_after, 8.01) << "within the tolerance: as predicted";
 }
 
 // The same on the jolt plant (OW5i): its model is a Jolt vehicle in a world of the client's own
 // (here flat ground, as the holon has no statics), and the whole of that world is what a sample
 // takes from the prediction for its tick: the wheels, the powertrain, the driver.
+// The room's vehicles in the jolt car we drive (OW5o): the client holds one parked 15 m ahead
+// (hold_entity), and the car it predicts at full throttle stops at it, as the relay's would; a
+// client that does not hold it drives through. The model had no room for a box when it was made
+// (nothing was held), so it is made again once, with room; then it keeps the box.
+TEST(HolonVehicleTest, TheJoltCarWeDriveMeetsTheRoomsVehicles) {
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  // A dynamic plant's car too (OW5p): its model meets the held vehicle in a world of its own.
+  for (const char *plant : {"jolt", "dynamic", "dynamic4w"}) {
+    SCOPED_TRACE(plant);
+    cvc::ariadne::dynamic_drive k = humvee_dynamics();
+    k.plant = plant;
+    k.ground = 0.0;
+    const std::array<double, 3> humvee{4.5, 2.0, 1.5};
+    body_state parked;
+    parked.position = vec3{-25.0, 0.0, 0.75};
+    double reached[2] = {0.0, 0.0};
+    std::uint64_t rebuilds[2] = {0, 0};
+    for (int hold = 0; hold < 2; ++hold) {
+      holon client(holon_role::client, physics_config());
+      if (!client.physics())
+        GTEST_SKIP() << "no Jolt backend in this build";
+      cvc::ariadne::avatar_static floor; // a 200 m floor, its top at z = 0
+      floor.center = vec3{0.0, 0.0, -0.1};
+      floor.half_extents = vec3{100.0, 100.0, 0.1};
+      floor.ground = true; // a dynamic plant's chassis on it has not hit anything (OW5p)
+      client.set_statics({floor}, 1);
+      client.add_participant("A", true, at(-40.0, 3.0));
+      ASSERT_TRUE(client.predict_vehicle("A", k));
+      const double dt = client.clock().fixed_dt();
+      cvc::ariadne::dynamic_vehicle_model truth(k, dt);
+      body_state start;
+      start.position = vec3{-40.0, 0.0, 1.2};
+      client.apply_authoritative("A", cvc::ariadne::dynamic_vehicle_state(truth.at(start, 1000)),
+                                 1000);
+      avatar_intent in;
+      in.throttle = 1.0;
+      in.steer = 0.0;
+      in.brake = 0.0;
+      double x = -1e9;
+      for (int step = 0; step < 480; ++step) {
+        if (hold)
+          ASSERT_TRUE(client.hold_entity(9, humvee, parked)); // the host holds it every frame
+        client.set_intent("A", in);
+        client.advance(dt);
+        x = std::max(x, client.state("A").position.x);
+      }
+      if (hold) {
+        const std::vector<cvc::ariadne::vehicle_obstacle> held = client.held_obstacles();
+        ASSERT_EQ(held.size(), 1u);
+        EXPECT_EQ(held[0].key, 9u);
+        EXPECT_NEAR(held[0].half_extents.x, 2.25, 1e-12);
+      }
+      reached[hold] = x;
+      rebuilds[hold] = client.vehicle_rebuilds();
+    }
+    std::printf("  the %s car we drive got to x %.2f holding the parked one at -25, %.2f without\n",
+                plant, reached[1], reached[0]);
+    EXPECT_LT(reached[1], -25.0 - 2.25) << "stopped at the parked vehicle's box";
+    EXPECT_GT(reached[0], -25.0 + 2.25) << "without it, on through where it stands";
+    EXPECT_EQ(rebuilds[1], 1u) << "made again once, with room for it";
+    EXPECT_EQ(rebuilds[0], 0u);
+  }
+}
+
+// The room's avatars in the jolt car we drive (OW5p): a peer stands 15 m ahead, and the car the
+// client predicts at full throttle knocks it aside, slowed a little by its 70 kg, as the relay's
+// car would be. Aboard a vehicle (set_aboard) its pose is the vehicle's, so the car does not meet
+// it; nor does it with no peer there. The peer was there when the model was made, so it has room.
+TEST(HolonVehicleTest, TheJoltCarWeDriveMeetsTheRoomsAvatars) {
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  cvc::ariadne::dynamic_drive k = humvee_dynamics();
+  k.plant = "jolt";
+  k.ground = 0.0;
+  body_state stands;
+  stands.position = vec3{-25.0, 0.0, 0.0};
+  enum { none, peer, aboard };
+  double reached[3] = {0.0, 0.0, 0.0};
+  std::uint64_t rebuilds[3] = {0, 0, 0};
+  for (int run : {none, peer, aboard}) {
+    holon client(holon_role::client, physics_config());
+    if (!client.physics())
+      GTEST_SKIP() << "no Jolt backend in this build";
+    cvc::ariadne::avatar_static floor; // a 200 m floor, its top at z = 0
+    floor.center = vec3{0.0, 0.0, -0.1};
+    floor.half_extents = vec3{100.0, 100.0, 0.1};
+    client.set_statics({floor}, 1);
+    client.add_participant("A", true);
+    if (run != none)
+      client.add_participant("B", false, stands);
+    if (run == aboard)
+      client.set_aboard("B", true);
+    ASSERT_TRUE(client.predict_vehicle("A", k));
+    const double dt = client.clock().fixed_dt();
+    cvc::ariadne::dynamic_vehicle_model truth(k, dt);
+    body_state start;
+    start.position = vec3{-40.0, 0.0, 1.2};
+    client.apply_authoritative("A", cvc::ariadne::dynamic_vehicle_state(truth.at(start, 1000)),
+                               1000);
+    const std::vector<cvc::ariadne::vehicle_obstacle> held = client.held_obstacles();
+    if (run == peer) {
+      ASSERT_EQ(held.size(), 1u);
+      EXPECT_NEAR(held[0].mass, 70.0, 1e-9);
+      EXPECT_NEAR(held[0].half_extents.x, 0.25, 1e-9);
+      EXPECT_NEAR(held[0].half_extents.z, 0.85, 1e-9);
+      EXPECT_NEAR(held[0].at.position.z, 0.85, 1e-9) << "its box over its feet";
+    } else {
+      EXPECT_TRUE(held.empty());
+    }
+    avatar_intent in;
+    in.throttle = 1.0;
+    in.steer = 0.0;
+    in.brake = 0.0;
+    for (int step = 0; step < 480; ++step) {
+      client.set_intent("A", in);
+      client.advance(dt);
+    }
+    reached[run] = client.state("A").position.x;
+    rebuilds[run] = client.vehicle_rebuilds();
+  }
+  std::printf("  the jolt car we drive got to x %.3f past a peer at -25, %.3f with none, %.3f with "
+              "it aboard\n",
+              reached[peer], reached[none], reached[aboard]);
+  EXPECT_GT(reached[peer], -25.0 + 2.0) << "on past it: 70 kg does not stop a Humvee";
+  EXPECT_LT(reached[peer], reached[none] - 0.01) << "but slowed by it";
+  EXPECT_EQ(reached[aboard], reached[none]) << "aboard, the car meets the vehicle, not it";
+  EXPECT_EQ(rebuilds[peer], 0u) << "it had room";
+}
+
 TEST(HolonVehicleTest, TheJoltVehicleWeDriveIsPredictedAndReconciled) {
   cvc::ariadne::dynamic_drive k = humvee_dynamics();
   k.plant = "jolt";
@@ -1928,4 +2698,86 @@ TEST(HolonVehicleTest, TheJoltVehicleWeDriveIsPredictedAndReconciled) {
     EXPECT_THROW(m.step(other, 1), std::invalid_argument) << "and the other way";
   }
   predicted_and_reconciled(k);
+}
+
+// The same on the dynamicboat plant (OW5j): its model is the relay's boat plant in a world of the
+// client's own with the water (here a still lake 20 m deep over everything), and a sample takes
+// the whole of that world as predicted for its tick, the driver's memory with it. Without water
+// it is not predicted.
+TEST(HolonVehicleTest, TheBoatWeDriveIsPredictedAndReconciled) {
+  cvc::ariadne::vehicle_archetype a;
+  a.id = "launch";
+  a.plant = "dynamicboat";
+  a.preset = "launch";
+  const cvc::physics::vehicle_desc d = cvc::ariadne::vehicle_desc_of(a);
+  cvc::ariadne::dynamic_drive k;
+  k.plant = "dynamicboat";
+  k.preset = "launch";
+  k.mass = d.mass;
+  k.max_speed = d.max_speed;
+  k.max_accel = d.max_accel;
+  k.max_decel = d.max_decel;
+  k.max_steer = d.max_steer;
+  k.lock = d.max_steer;
+  k.vmax = d.max_speed;
+  k.a_hold = d.max_decel;
+  k.tick_steps = 12;
+  k.phase = 3;
+  ASSERT_TRUE(k.valid());
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  EXPECT_THROW(cvc::ariadne::dynamic_vehicle_model(k, 1.0 / 120.0), std::invalid_argument)
+      << "a boat needs water";
+  {
+    holon client(holon_role::client);
+    client.add_participant("A", true);
+    EXPECT_FALSE(client.predict_vehicle("A", k)) << "no water yet";
+  }
+  cvc::app app;
+  auto lake =
+      std::make_shared<cvc::volume>(app, cvc::dimension(2, 2, 2), cvc::Float,
+                                    cvc::bounding_box(-500.0, -500.0, -20.0, 500.0, 500.0, 0.0));
+  lake->fill(1000.0);
+  cvc::physics::field water;
+  water.kind = cvc::physics::field_kind::fluid;
+  water.volume = lake;
+  water.drag_coefficient = 1.0;
+  water.damping = 1.0e4;
+  cvc::ariadne::jolt_vehicle_world world;
+  world.water.push_back(water);
+  {
+    cvc::ariadne::dynamic_vehicle_model m(k, 1.0 / 120.0, {}, &world);
+    EXPECT_TRUE(m.is_boat());
+    EXPECT_EQ(m.boat(), nullptr) << "on the water at its first sample";
+    body_state dry;
+    dry.position = vec3{900.0, 0.0, 0.0}; // past the lake
+    const cvc::ariadne::dynamic_vehicle off = m.at(dry, 0);
+    EXPECT_EQ(m.boat(), nullptr) << "no water there";
+    cvc::ariadne::dynamic_vehicle still = off;
+    m.step(still, 1);
+    EXPECT_EQ(still.box, off.box) << "it waits for a sample on the water";
+    body_state afloat;
+    cvc::ariadne::dynamic_vehicle v = m.at(afloat, 0);
+    ASSERT_NE(m.boat(), nullptr);
+    const auto *saved = std::get_if<cvc::ariadne::jolt_vehicle_saved>(&v.model);
+    ASSERT_NE(saved, nullptr);
+    EXPECT_NE(saved->world, nullptr);
+    // A sample's attitude (OW5m: the relay's hull's) puts the hull at it; a sample with a heading
+    // alone (a turn about z, an older relay's) keeps the predicted pitch and roll.
+    body_state rolled = afloat;
+    rolled.rotation = {std::cos(0.05), std::sin(0.05), 0.0, 0.0}; // 0.1 rad about x
+    const cvc::ariadne::dynamic_vehicle r = m.at(rolled, 0, &v);
+    EXPECT_NEAR(r.roll, 0.1, 1e-6) << "the sample's roll";
+    EXPECT_NEAR(r.pitch, 0.0, 1e-6);
+    body_state turned = afloat;
+    turned.rotation = {std::cos(0.2), 0.0, 0.0, std::sin(0.2)}; // a heading of 0.4 rad alone
+    const cvc::ariadne::dynamic_vehicle h = m.at(turned, 0, &r);
+    EXPECT_NEAR(h.box[3], 0.4, 1e-6) << "the sample's heading";
+    EXPECT_NEAR(h.roll, 0.1, 1e-5) << "the predicted roll";
+    cvc::ariadne::dynamic_vehicle_model bike(humvee_dynamics(), 1.0 / 120.0);
+    EXPECT_THROW(bike.step(v, 1), std::invalid_argument) << "a vehicle of the other plant";
+    cvc::ariadne::dynamic_vehicle wheeled = bike.at(afloat, 0);
+    EXPECT_THROW(m.step(wheeled, 1), std::invalid_argument) << "and the other way";
+  }
+  predicted_and_reconciled(k, &world, 0.0, 8.0); // a launch: 10 m in the 5 s
 }

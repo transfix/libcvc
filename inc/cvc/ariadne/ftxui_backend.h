@@ -117,6 +117,10 @@ public:
     // Hosted chrome: draw no window frames and no menu bar, for a host that supplies its own (see
     // "hosted chrome" below).
     bool hosted = false;
+    // Hosted: the host shows the context menu (§5.28, §5.30) as a popup of its own, from
+    // hosted_context_menu(), rather than in the window's body, where a short window cuts it off.
+    // TvisionBackend does.
+    bool host_draws_context_menu = false;
     // The colours the terminal shows. An RGB colour (a widget's `color:`, a group's fill, §5.26; a
     // border's) is drawn as the nearest of them. Auto asks the terminal (FTXUI reads COLORTERM and
     // TERM); the others say, for a host that knows better and for a test. TvisionBackend lays out
@@ -158,6 +162,15 @@ public:
   void reset_layout() override; // a new document: windows placed afresh, as when first drawn
   WindowGeom window_geometry() const override;
   void focus_next_window() override; // the next window to the top (hosted: HostedWindow::raise)
+  // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are, for a mounted application holding
+  // delegate.keys or delegate.pointer, as ImGui reports them: the window the focus is in (the one
+  // holding the focused widget, else the one last clicked or raised), the window under the
+  // pointer (hosted, both as the host says: set_window_focus), and whether the text field just
+  // drawn has the focus, so typed keys go into it.
+  bool reports_focus() const override;
+  bool window_focused() const override;
+  bool window_hovered() const override;
+  bool item_has_keyboard() const override;
   void next_window_resizable(bool resizable) override; // hosted: the host's frame resizes it
   void push_id(const char *id) override;
   void pop_id() override;
@@ -192,6 +205,9 @@ public:
   // with a pick or an on_click it takes focus, the arrows move a cursor cell and Enter or Space
   // clicks it.
   HeatmapEvent heatmap(const char *label, const HeatmapSpec &spec) override;
+  // Kind::Table: a header in bold. A sortable one is a stop in Tab order: a click, or Enter or
+  // Space while it has focus (it is inverted then), sorts by it.
+  bool table_header(const std::string &label, int dir, bool sortable) override;
   // §5.20 a paragraph laid out at its box's width; each link a stop in Tab order (Enter / Space or
   // a click activates it), underlined, inverted while it has focus.
   RichTextEvent rich_text(const std::vector<TextRun> &runs, const RichTextOptions &opts) override;
@@ -211,8 +227,18 @@ public:
   // on_click takes focus (Tab, a click), Enter or Space firing it; a gutter column marks it lit.
   void begin_item_group(const char *id, const ItemGroupOptions &opts) override;
   void end_item_group() override;
+  // §5.30 a document's context_menu: joins the context menu (§5.28): the Menu key or Shift+F10
+  // opens the menu of the focused widget and the area around it (with nothing focused, the
+  // document's), a right-click the one under the pointer. The area's items follow the widget's own
+  // entries, under a rule; over a widget with none they are the menu.
+  void begin_context_area(const char *id, ContextMenuOver over) override;
+  void end_context_area() override;
+  bool begin_context_menu(const char *id, ContextMenuOver over, ContextMenuOpen &opened) override;
+  void end_context_menu() override;
   // (clipboard-set TEXT): an OSC 52 escape, which run() writes after the drain that ran it (the
   // terminal decides; take_clipboard() is it, headless). Hosted: none (TvisionBackend has its own).
+  // A context menu's Paste queues its OSC 52 read (osc52_query) there too; run() hands the
+  // terminal's answer to the focused field as typed text (a TermEvent::text_event of all of it).
   bool set_clipboard(cvc::app &app, const std::string &text) override;
   std::string take_clipboard();
   // §5.13 the fullscreen view: a layer over the whole screen (Esc leaves). Not hosted: tvision's
@@ -244,6 +270,10 @@ public:
   TextViewEvent text_view(const char *label, const char *key, const std::string &text,
                           const TextViewOptions &opts) override;
   void focus_next_widget() override;
+  // §5.28 the next text or menu item copies `text` from its context menu.
+  void next_item_copy(const std::string &text) override;
+  // §5.29 the picture just drawn offers Save image... / Save video... in its context menu.
+  void item_save(const MediaSave &m) override;
   bool draw_image(const char *name, float width) override;
   // §5.12 a container's background: half-blocks behind the content (dimmed, text kept readable),
   // or the picture as a banner row above it (pixels where the terminal has them).
@@ -276,6 +306,11 @@ public:
   // draw on top of it. "" (the default) draws none. In hosted mode it is the background body
   // (window id ""). cvcGL's TerminalScene shows a 3D scene rendered offscreen this way.
   void set_background(const std::string &image_name);
+  // §5.31 the document's main window (ARIADNE_SHELL.md 4.14), drawn behind everything in place of
+  // set_background's picture: a colour, a gradient (each half-block cell its place's blend) or a
+  // picture placed for its fit, in half-blocks, or in real pixels on a kitty, Sixel or iTerm
+  // terminal. A scene, or a terminal without colour, draws none (the host's background shows).
+  void draw_main_window(const MainWindowDraw &mw) override;
   // The screen size in cells, as of the last frame drawn (or set_screen_size).
   int screen_width() const;
   int screen_height() const;
@@ -322,9 +357,14 @@ public:
   // then `unhandled` (the document's on_key / on_pointer). While the Keys window waits for a key
   // (Runtime::key_capture_pending) every key goes straight to `unhandled`: Tab, the arrows and
   // Return would otherwise move the UI's focus or press a button.
+  // An event the UI used goes to the Runtime marked `ui` (post_taken): never the document's, but a
+  // mounted application whose window has the focus or the pointer may take it (4.6).
   void route(Runtime &rt, const TermEvent &ev,
              const std::function<bool(const TermEvent &)> &background,
              const std::function<void(const TermEvent &)> &unhandled);
+  // Post an event the UI used to the Runtime marked `ui` (InputEvent::ui), as the GL host does
+  // what ImGui takes: keys as a press + release pair, pointer events at the cell's centre in px.
+  void post_taken(Runtime &rt, const TermEvent &e) const;
 
   // ---- hosted chrome ----
   // With Options::hosted this backend draws no window frames and no menu bar. It keeps each
@@ -354,6 +394,7 @@ public:
     // this way.
     bool submenu = false;
     int depth = 0;
+    bool disabled = false; // shown, but it cannot be chosen (a context menu's Cut with no text)
   };
   struct HostedMenu {
     std::string label;
@@ -373,10 +414,41 @@ public:
   std::vector<HostedTrayIcon> hosted_tray() const;  // its tray, left to right (§5.22)
   bool hosted_root() const;                         // whether body "" has any widgets
   std::string tooltip() const;                      // the focused / hovered widget's tooltip
+  // §5.28 / §5.30 the context menu open, for a host that shows it itself
+  // (Options::host_draws_context_menu): `win`, its window ("" the body outside every window), the
+  // cell it hangs from in that body, and its entries: the leaf's own (ids "ctx#<i>"), then the
+  // document's context_menu: items. `serial` is one more for each menu opened, so the host shows
+  // each once; `by_key`: a key opened it (the Menu key, Shift+F10), so its first entry starts lit.
+  // Not open: `open` false.
+  struct HostedContextMenu {
+    bool open = false;
+    long serial = 0;
+    bool by_key = false;
+    std::string win;
+    int x = 0, y = 0;
+    std::vector<HostedMenuItem> items;
+  };
+  HostedContextMenu hosted_context_menu() const;
+  // The host's context menu closed: entry `id` chosen ("" none, and the menu closes). Runs a walk.
+  void pick_context_entry(Runtime &rt, const std::string &id);
 
   // Lay out window `id`'s body (from the last walk) into width x height cells. Mouse events fed
-  // for that window hit-test against this layout.
+  // for that window hit-test against this layout. A body larger than that scrolls on each axis
+  // where it is: it keeps the focused widget in view until the wheel (feed_window) or the host's
+  // scroll bar (scroll_window_to) moves it.
   TermRows render_window(const std::string &id, int width, int height);
+  // Window `id`'s scroll as render_window last laid it out: the body's natural size, the view's,
+  // and the body's cell at the view's top-left. A host draws its scroll bars from it: the body
+  // scrolls on an axis where content_* > view_*.
+  struct HostedScroll {
+    int content_w = 0, content_h = 0;
+    int view_w = 0, view_h = 0;
+    int left = 0, top = 0;
+  };
+  HostedScroll window_scroll(const std::string &id) const;
+  // The host's scroll bar moved: from the next render_window, window `id`'s body shows from cell
+  // (left, top), as after a turn of the wheel, until Tab or an arrow key moves the focus.
+  void scroll_window_to(const std::string &id, int left, int top);
   // feed() for one window: mouse coordinates are local to that window's body, and Tab / arrow
   // focus moves stay inside it.
   bool feed_window(Runtime &rt, const std::string &id, const TermEvent &ev);
@@ -390,6 +462,9 @@ public:
   // when the window opens again. Otherwise w x h is the size the host gave it, which the next
   // walk recomputes from the document and the content.
   void set_window_geometry(const std::string &id, int x, int y, int w, int h, bool user_sized);
+  // The window the host's keyboard focus is in and the one under its pointer ("" its desktop,
+  // outside every window), for window_focused and window_hovered (4.6).
+  void set_window_focus(const std::string &focused, const std::string &hovered);
   // The host's screen size in cells, which percent sizes resolve against.
   void set_screen_size(int width, int height);
 
@@ -454,6 +529,14 @@ protected:
   // run(AppRuntime&) does: keys as a press + release pair with SDL's modifier bits, pointer events
   // at the cell's centre in px.
   void forward_to_document(AppRuntime &app, const TermEvent &e) const;
+  // §5.28 the clipboard of the context menus (a right-click, Shift+F10 or the Menu key: Cut, Copy,
+  // Paste and Select all in a field, Copy on a text or a notification, Copy line and Copy all in a
+  // text view). clipboard_copy puts `text` on it: here an OSC 52 escape, as set_clipboard sends
+  // (none hosted). clipboard_request asks for its text, which comes back as typed text to the
+  // focused field: here an OSC 52 read, answered by a terminal that allows it (false hosted, where
+  // there is no terminal to ask). TvisionBackend uses tvision's clipboard for both.
+  virtual bool clipboard_copy(const std::string &text);
+  virtual bool clipboard_request();
 
 private:
   struct Impl;

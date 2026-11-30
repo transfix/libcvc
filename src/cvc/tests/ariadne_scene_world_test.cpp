@@ -8,12 +8,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/bind.h>
+#include <cvc/ariadne/conference/room_calls.h> // GB5: a joined lab's room_call_client
 #include <cvc/ariadne/conference/room_entities.h>
 #include <cvc/ariadne/conference/room_intrinsics.h>
 #include <cvc/ariadne/conference/room_scene.h> // room_world_source
@@ -30,13 +32,18 @@
 #include <cvc/ariadne/scene_wind.h>
 #include <cvc/ariadne/scene_world.h>
 #include <cvc/ariadne/server_document.h>
+#include <cvc/ariadne/shown_clock.h>
 #include <cvc/ariadne/vehicle_dynamics.h>
 #include <cvc/ariadne/world_gym.h>
+#include <cvc/ariadne/world_pack.h>
 #include <cvc/ariadne/world_rules.h>
 #include <cvc/ariadne/world_spawns.h>
 #include <cvc/ariadne/world_vehicles.h>
+#include <cvc/ariadne/world_worker.h>
 #include <cvc/core/app.h>
+#include <cvc/core/async_lane.h> // pump_exec_frame: a live host's scheduler, a frame at a time
 #include <cvc/core/sim_tick.h>
+#include <cvc/core/sliced_task.h>
 #include <cvc/core/world_clock.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/nav/coef_mlp.h>
@@ -46,13 +53,17 @@
 #include <cvc/ocean/sea_surface.h>
 #include <cvc/ocean/shore.h>
 #include <cvc/physics/backend.h>
-#include <cvc/physics/nav_plant.h> // nav_plant_options
+#include <cvc/physics/dyn_boat_plant.h> // StepBench: the tactical hull
+#include <cvc/physics/nav_plant.h>      // nav_plant_options
+#include <cvc/physics/ocean_surface.h>  // StepBench: the water node's sea
 #include <cvc/physics/world.h>
 #include <cvc/physics/world_geometry.h> // wet_friction
 #include <cvc/state/state.h>
+#include <cvc/state/state_cluster_shard.h> // GB5: a joined lab's room_call_client
 #include <cvc/world/surface.h>
 #include <cvc/world/weather.h>
 #include <cvc/world/world_geometry.h>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -542,6 +553,78 @@ scene:
 // The physics sea is the drawn one at the coast too (scene_water.h): over a beach the wind sea's
 // cascades fade out as the water shoals, and a swell (swell_height) is in it, smaller where it
 // breaks in the shallows. No renderer, no physics backend: the runtime's sea read directly.
+// Another host makes the same sea from a keyframe (OW5q: SceneWaterSeaClock::follow): a sea grown
+// along its lagged wind over a beach, through a stronger wind, a turn and a shorter open fetch, and
+// one that follows each of its keyframes, have the same keyframes' h0, full fetches and fetch maps
+// at every one. Before, a shorter fetch alone kept the grown sea's map, where the follower made a
+// new one.
+TEST(AriadneSceneWorld, ASeaFollowedFromItsKeyframesIsTheSeaGrown) {
+  const int N = 201;
+  std::vector<float> h(std::size_t(N) * N);
+  for (int r0 = 0; r0 < N; ++r0)
+    for (int c = 0; c < N; ++c)
+      h[std::size_t(r0) * N + c] = float(0.1 * (c - 100)); // a beach rising along +x
+  const cvc::height_field beach(N, N, -200.0, -200.0, 2.0, 2.0, h);
+  SceneWaterSpec s;
+  s.wind_speed = 6.0;
+  s.wind_dir = 0.0;
+  s.fetch = 120000.0;
+  s.sea_lag = 5.0;
+  s.sea_fade = 2.0;
+  const std::shared_ptr<const SceneWaterShore> shore = scene_water_shore(beach, s);
+  ASSERT_NE(shore, nullptr);
+  SceneWaterSeaClock grown, followed;
+  const auto digest = [](const std::shared_ptr<const cvc::ocean::fetch_field> &f) {
+    return f ? f->digest() : std::uint64_t(0);
+  };
+  const auto same_h0 = [](const std::vector<cvc::ocean::h0_field> &a,
+                          const std::vector<cvc::ocean::h0_field> &b) {
+    if (a.size() != b.size())
+      return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+      if (a[i].n != b[i].n || a[i].tile_m != b[i].tile_m || a[i].texels != b[i].texels)
+        return false;
+    return true;
+  };
+  std::uint64_t compared = 0, last = 0;
+  double open_at_end = 0.0;
+  for (int i = 0; i <= 400; ++i) {
+    const double t = 0.5 * i;
+    s.wind_speed = t < 60.0 ? 6.0 + 8.0 * t / 60.0 : 14.0;                    // stronger
+    s.wind_dir = t < 60.0 ? 0.0 : t < 90.0 ? 40.0 * (t - 60.0) / 30.0 : 40.0; // a turn
+    s.fetch = t < 120.0 ? 120000.0 : 20000.0;                                 // shorter
+    grown.advance(t, s, shore);
+    const std::shared_ptr<const SceneWaterSea> g = grown.sea();
+    ASSERT_NE(g, nullptr);
+    if (g->keyframe == last)
+      continue;
+    last = g->keyframe;
+    SceneWaterKeyframe k;
+    k.from = g->from;
+    k.to = g->to;
+    k.t0 = g->t0;
+    k.t1 = g->t1;
+    k.keyframe = g->keyframe;
+    EXPECT_TRUE(followed.follow(k, s, shore));
+    const std::shared_ptr<const SceneWaterSea> f = followed.sea();
+    ASSERT_NE(f, nullptr);
+    SCOPED_TRACE("keyframe " + std::to_string(k.keyframe));
+    EXPECT_TRUE(same_h0(f->h0, g->h0));
+    EXPECT_TRUE(same_h0(f->h0_from, g->h0_from));
+    EXPECT_EQ(f->full, g->full);
+    EXPECT_EQ(f->full_from, g->full_from);
+    EXPECT_EQ(digest(f->fetch), digest(g->fetch));
+    EXPECT_EQ(digest(f->fetch_from), digest(g->fetch_from));
+    if (g->fetch)
+      open_at_end = g->fetch->open_m;
+    ++compared;
+  }
+  std::printf("  OW5Q %llu keyframes followed, each the grown sea's\n",
+              static_cast<unsigned long long>(compared));
+  EXPECT_GE(compared, 5u);
+  EXPECT_EQ(open_at_end, 20000.0) << "the grown sea's map is for its last open fetch";
+}
+
 TEST(AriadneSceneWorld, AWaterNodesSeaFadesAtTheShoreAndCarriesTheSwell) {
   REQUIRE_YAML();
   LoadResult r = fresh_load(R"(
@@ -995,6 +1078,65 @@ TEST(AriadneSceneWorld, AWorldNodesVisibilityFollowsItsWorld) {
   EXPECT_TRUE(scene_has_world(r.scene));
 }
 
+// A flat world's grid has what stands on its ground blocked: its other static nodes, under their
+// footprints, where they rise 0.5 m or more over it. A kerb lower than that and a body that moves
+// block nothing, and the grid is the same one from call to call (a new one lays a fleet out again).
+TEST(AriadneSceneWorld, WhatStandsOnAFlatGroundBlocksItsGrid) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(R"(
+scene:
+  physics: {}
+  world: { source: city, cell: 2 }
+  nodes:
+    - node: ground
+      world: city
+      source: { box: { size: [60, 60, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+    - node: block
+      world: city
+      source: { box: { size: [10, 10, 8] } }
+      transform: { position: [12, 12, 4] }
+      body: static
+    - node: kerb
+      world: city
+      source: { box: { size: [10, 2, 0.2] } }
+      transform: { position: [-12, -12, 0.1] }
+      body: static
+    - node: crate
+      world: city
+      source: { box: { size: [4, 4, 4] } }
+      transform: { position: [-12, 12, 2] }
+      body: { mass: 100 }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+  ASSERT_NE(w, nullptr);
+  EXPECT_EQ(val(app, "scene.world.kind"), "flat");
+  std::shared_ptr<const cvc::nav::world_grid> g;
+  std::shared_ptr<const cvc::height_field> terrain;
+  w->vehicle_ground(g, terrain);
+  ASSERT_NE(g, nullptr);
+  EXPECT_TRUE(g->occupied(12.0, 12.0)) << "the block's middle";
+  EXPECT_TRUE(g->occupied(16.0, 8.0)) << "inside its edge";
+  EXPECT_FALSE(g->occupied(20.0, 12.0)) << "past it";
+  EXPECT_FALSE(g->occupied(0.0, 0.0));
+  EXPECT_FALSE(g->occupied(-12.0, -12.0)) << "the kerb is 0.2 m: driven over";
+  EXPECT_FALSE(g->occupied(-12.0, 12.0)) << "the crate moves";
+  // The ground's own grid is the open walled square; the world's has the block's 5 x 5 samples
+  // (8 to 16 m each way at 2 m) more, and scene.world.grid says so.
+  const std::shared_ptr<const cvc::nav::world_grid> ground = w->grid("ground", 2.0);
+  ASSERT_NE(ground, nullptr);
+  EXPECT_FALSE(ground->occupied(12.0, 12.0));
+  EXPECT_EQ(g->occupied_count(), ground->occupied_count() + 25);
+  EXPECT_EQ(val(app, "scene.world.grid.occupied"), std::to_string(g->occupied_count()));
+  std::shared_ptr<const cvc::nav::world_grid> again;
+  w->vehicle_ground(again, terrain);
+  EXPECT_EQ(again, g) << "the same grid while the world is";
+}
+
 TEST(AriadneSceneWorld, TheScenesWorldsAreOnOneAtATime) {
   REQUIRE_YAML();
   LoadResult r = fresh_load(kWorlds);
@@ -1316,6 +1458,115 @@ TEST(AriadneWorldVehicles, LooksAreFoundWhereTheyAre) {
   EXPECT_EQ(rules.vehicles[0].look.yaw, 180.0);
 }
 
+// The Humvee in parts (vehicle-humvee 1.0.0+cvc.5's humvee/chassis.glb, humvee/wheel.glb and
+// humvee/rig.json beside Humvee.glb): a humvee with no look:, or `model: humvee` unplaced, resolves
+// to a parted file look of the three, keeping the one-piece model's file; a placed model, a file
+// named, and an install without all three keep the one piece.
+TEST(AriadneWorldVehicles, TheHumveeIsInPartsWhereTheyAreInstalled) {
+  const fs::path prefix = fs::temp_directory_path() / "ariadne_world_vehicles_humvee_parts";
+  const fs::path shared = prefix / "share" / "cvc-scenes" / "shared";
+  std::error_code ec;
+  fs::remove_all(prefix, ec);
+  fs::create_directories(shared / "humvee");
+  for (const char *f : {"Humvee.glb", "humvee/chassis.glb", "humvee/wheel.glb", "humvee/rig.json"})
+    std::ofstream(shared / f) << "x";
+  EnvFor bundle("CVC_NAV_BUNDLE", "");
+  EnvFor env("CVC_PREFIX", prefix.string());
+  EnvFor cvcpkg("CVCPKG_PREFIX", "");
+  EnvFor conda("CONDA_PREFIX", "");
+  const std::string one_piece = find_vehicle_model("humvee");
+  ASSERT_NE(one_piece.find("Humvee.glb"), std::string::npos) << one_piece;
+
+  const auto archetypes = [] {
+    std::vector<vehicle_archetype> v(6);
+    v[0].id = "default"; // no look: the parts
+    v[1].id = "model";   // model: humvee, unplaced: the parts
+    v[1].look.kind = "model";
+    v[1].look.path = "humvee";
+    v[1].look.fit = true;
+    v[2].id = "turned"; // model: humvee, yaw: 180: the one piece (a parted look takes no yaw)
+    v[2].look = v[1].look;
+    v[2].look.yaw = 180.0;
+    v[3].id = "lifted"; // model: humvee, z: 0.2: the one piece
+    v[3].look = v[1].look;
+    v[3].look.z = 0.2;
+    v[4].id = "file"; // file: Humvee.glb: that file
+    v[4].look.kind = "file";
+    v[4].look.path = "Humvee.glb";
+    v[5].id = "racer"; // another preset: its box
+    v[5].preset = "roboracer";
+    return v;
+  };
+  std::vector<vehicle_archetype> v = archetypes();
+  std::vector<std::string> warnings;
+  resolve_vehicle_looks(v, (prefix / "doc").string(), {}, &warnings);
+  EXPECT_TRUE(warnings.empty());
+  for (int k : {0, 1}) {
+    const vehicle_look &look = v[k].look;
+    SCOPED_TRACE(v[k].id);
+    EXPECT_EQ(look.kind, "file");
+    EXPECT_TRUE(look.parted());
+    EXPECT_TRUE(look.fit);
+    EXPECT_EQ(fs::path(look.chassis), shared / "humvee" / "chassis.glb");
+    EXPECT_EQ(fs::path(look.wheel), shared / "humvee" / "wheel.glb");
+    EXPECT_EQ(fs::path(look.rig_file), shared / "humvee" / "rig.json");
+    EXPECT_TRUE(look.rig.hubs.empty()) << "the rig is its file's, read when it is drawn";
+    EXPECT_EQ(look.path, one_piece) << "the one piece kept, for a relay's clients";
+  }
+  for (int k : {2, 3}) {
+    SCOPED_TRACE(v[k].id);
+    EXPECT_FALSE(v[k].look.parted());
+    EXPECT_EQ(v[k].look.kind, "file");
+    EXPECT_EQ(v[k].look.path, one_piece);
+  }
+  EXPECT_EQ(v[2].look.yaw, 180.0);
+  EXPECT_EQ(v[3].look.z, 0.2);
+  EXPECT_FALSE(v[4].look.parted());
+  EXPECT_EQ(fs::path(v[4].look.path), prefix / "doc" / "Humvee.glb");
+  EXPECT_EQ(v[5].look.kind, "box");
+
+  // Resolved again (WorldVehicles resolves what a host passes it): the same.
+  std::vector<vehicle_archetype> again = {v[0]};
+  resolve_vehicle_looks(again, "", {});
+  EXPECT_EQ(again[0].look, v[0].look);
+
+  // A relay passes the look on as its kind and file: the one piece, by its file's name.
+  EXPECT_EQ(fs::path(v[0].look.path).filename().string(), "Humvee.glb");
+
+  // A host's own vehicles (a nav_swarm's agents, nav_scrub's runs) take the same look by name.
+  EXPECT_EQ(vehicle_look_named("humvee"), v[0].look);
+  const vehicle_look by_file = vehicle_look_named((shared / "Humvee.glb").string());
+  EXPECT_EQ(by_file.kind, "file");
+  EXPECT_FALSE(by_file.parted()) << "a file named is that file";
+  EXPECT_TRUE(by_file.fit);
+  std::vector<std::string> named_warnings;
+  EXPECT_EQ(vehicle_look_named("no_such_vehicle", &named_warnings).kind, "box");
+  EXPECT_TRUE(any_contains(named_warnings, "model 'no_such_vehicle' is not installed"));
+
+  // An install without all three (no rig): the one piece.
+  fs::remove(shared / "humvee" / "rig.json", ec);
+  v = archetypes();
+  resolve_vehicle_looks(v, "", {});
+  for (int k : {0, 1}) {
+    SCOPED_TRACE(v[k].id);
+    EXPECT_FALSE(v[k].look.parted());
+    EXPECT_EQ(v[k].look.kind, "file");
+    EXPECT_EQ(v[k].look.path, one_piece);
+    EXPECT_TRUE(v[k].look.fit);
+  }
+  // Neither: the box (and `model: humvee`'s warning), unless this program's own prefix has one.
+  fs::remove_all(shared, ec);
+  if (find_vehicle_model("humvee").empty()) {
+    v = archetypes();
+    warnings.clear();
+    resolve_vehicle_looks(v, "", {}, &warnings);
+    EXPECT_EQ(v[0].look.kind, "box");
+    EXPECT_EQ(v[1].look.kind, "box");
+    EXPECT_TRUE(any_contains(warnings, "model 'humvee' is not installed"));
+  }
+  fs::remove_all(prefix, ec);
+}
+
 // A look from a document's data: entry: `look: { data: NAME, file: FILE }` parses to a data look,
 // fitted unless fit: false, and resolve_vehicle_looks copies the entry's source and path: into it,
 // so the look is whole without the document (a client draws it from the same package); the loader
@@ -1332,7 +1583,7 @@ world:
   vehicles:
     archetypes:
       h: { vehicle: humvee, look: { data: humvee, file: Humvee.glb } }
-      flat: { look: { file: car.glb, data: local, fit: false } }
+      flat: { look: { file: car.glb, data: local, fit: false, texture: false } }
       lost: { look: { data: no_such_entry, file: x.glb } }
 scene:
   nodes: []
@@ -1352,6 +1603,8 @@ scene:
   EXPECT_TRUE(rules.vehicles[0].look.fit);
   EXPECT_EQ(rules.vehicles[1].look.kind, "data") << "data: and file: in either order";
   EXPECT_FALSE(rules.vehicles[1].look.fit);
+  EXPECT_TRUE(rules.vehicles[0].look.texture) << "a model wears its texture by default";
+  EXPECT_FALSE(rules.vehicles[1].look.texture) << "texture: false: in its entity's colours";
   std::vector<std::string> warnings;
   resolve_vehicle_looks(rules.vehicles, "", r.scene.assets, &warnings, r.scene.data);
   EXPECT_EQ(rules.vehicles[0].look.uri, "cvcpkg://cy-pca/vehicle-humvee");
@@ -2208,6 +2461,30 @@ TEST(AriadneWorldVehicles, AFleetIsANamedStartEntry) {
   error("[{fleet: c, archetype: v, colors: rainbow}]", "colors: 'rainbow' is not one");
   error("[{fleet: c, archetype: v, keys: some}]", "keys: 'some' is not one");
   error("[{fleet: c, archetype: v, seed: -1}]", "seed: expects a whole number");
+  // righting: off by default; true (after 2 s), false, or seconds (on after that long; 0 off): 1
+  // is a second, not true.
+  {
+    world_rules y;
+    ASSERT_EQ(parse("[{fleet: a, archetype: v}, {fleet: b, archetype: v, righting: false}, "
+                    "{fleet: c, archetype: v, righting: 1}, {fleet: d, archetype: v, righting: "
+                    "true}, {fleet: e, archetype: v, righting: 0.5}, {fleet: f, archetype: v, "
+                    "righting: 0}]",
+                    y),
+              "");
+    ASSERT_EQ(y.vehicle_starts.size(), 6u);
+    const auto on_after = [&](std::size_t k) {
+      const vehicle_start &st = y.vehicle_starts[k];
+      return st.righting ? st.righting_after : 0.0;
+    };
+    EXPECT_FALSE(y.vehicle_starts[0].righting) << "off by default";
+    EXPECT_EQ(on_after(1), 0.0);
+    EXPECT_EQ(on_after(2), 1.0);
+    EXPECT_EQ(on_after(3), 2.0);
+    EXPECT_EQ(on_after(4), 0.5);
+    EXPECT_EQ(on_after(5), 0.0);
+  }
+  error("[{fleet: c, archetype: v, righting: -1}]", "righting: expects true, false or seconds");
+  error("[{fleet: c, archetype: v, righting: soon}]", "righting:");
   // Its plants (FL1c): a list its vehicles cycle over, or each team's; and its metric.
   {
     world_rules y;
@@ -2730,6 +3007,507 @@ TEST(AriadneWorldVehicles, AFleetHasPlantsAndAMetric) {
   art.drain();
   EXPECT_EQ(key_of("teams", "plans"), "vehicle");
   EXPECT_NEAR(kinematic_limits("teams").rr, own, 1e-6);
+}
+
+// A colliding fleet (collide:) keeps its vehicles apart: 24 kinematic Humvees driven to one rally
+// point pile into each other without it, and with it (the key switches it live) no two centres
+// come closer than nav's gap, nine tenths of a Humvee's length.
+TEST(AriadneWorldVehicles, ACollidingFleetsVehiclesStayApart) {
+  REQUIRE_YAML();
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("fleet_collide", R"(requires: [scene.physics]
+world:
+  vehicles:
+    archetypes:
+      v: { plant: kinematic, vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { fleet: pack, archetype: v, count: 24, spawn: scattered, seed: 3, rally: { count: 1 },
+          policy: builtin }
+scene:
+  clock: { paused: true }
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [120, 120, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)")
+               .string());
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  art.drain();
+  const auto closest = [&] {
+    art.step_world(1);
+    art.drain();
+    const std::shared_ptr<const fleet_poses> p = v->poses("pack");
+    double best = 1e30;
+    for (std::size_t i = 0; p && i < p->size(); ++i)
+      for (std::size_t j = i + 1; j < p->size(); ++j)
+        best = std::min(best, std::hypot(double(p->x[i] - p->x[j]), double(p->y[i] - p->y[j])));
+    return best;
+  };
+  EXPECT_EQ(val(app, "vehicles.fleets.pack.collide"), "0");
+  // To the rally point: 20 s of world time.
+  art.step_world(2400);
+  const double piled = closest();
+  const double gap = 0.9 * 4.84 * 0.99; // nine tenths of its length (kCollideGap x its radius)
+  EXPECT_LT(piled, gap) << "without collide: they pile into each other";
+  cvc::state::instance(app)("vehicles.fleets.pack.collide").value(std::string("1"));
+  art.step_world(240);
+  const double apart = closest();
+  EXPECT_GE(apart, gap) << "with collide: kept apart";
+  EXPECT_GT(apart, piled);
+}
+
+// A fleet of Humvees on Jolt drives through a city of blocks: nearly all of them get going and
+// some arrive. Two things stopped them where they met a block. The plant turned nav's stop at a
+// few cm/s into a change of gear, ahead or astern by the sign of the springs' jitter, and an
+// automatic gearbox's shift leaves the clutch out for most of a second, so they sat idling, the
+// gear flipping dozens of times. And nav's plant arm could not turn where it had no room to creep
+// round, as a vehicle with a turning circle cannot: now it backs up with its wheels the other way
+// (sim_world::config::plant_turns). Without the fixes 6 to 7 of these 12 moved, the gear of one
+// flipping 16 to 35 times in 25 s.
+TEST(AriadneWorldVehicles, AJoltFleetDrivesThroughABlockCity) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string blocks;
+  for (const int x : {-38, 0, 38})
+    for (const int y : {-38, 0, 38})
+      if (x != 0 || y != 0) // a plaza in the middle
+        blocks += "    - { node: block_" + std::to_string(x + 38) + "_" + std::to_string(y + 38) +
+                  ", world: blocks, body: static, source: { box: { size: [26, 26, 12] } }, "
+                  "transform: { position: [" +
+                  std::to_string(x) + ", " + std::to_string(y) + ", 6] } }\n";
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("fleet_jolt_blocks", R"(requires: [scene.physics]
+world:
+  vehicles:
+    archetypes:
+      v: { plant: jolt, vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { fleet: pack, archetype: v, count: 12, spawn: scattered, seed: 7, rally: { count: 2 },
+          policy: builtin, collide: true }
+scene:
+  clock: { paused: true }
+  physics: {}
+  world: { source: blocks, cell: 2 }
+  nodes:
+    - node: ground
+      world: blocks
+      source: { box: { size: [140, 140, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)" + blocks)
+               .string());
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  art.drain();
+  const std::vector<entity_info> e0 = v->entities();
+  ASSERT_EQ(e0.size(), 12u);
+  std::vector<double> gone(e0.size(), 0.0);
+  std::vector<int> flips(e0.size(), 0), gear(e0.size(), 0);
+  std::vector<bool> arrived(e0.size(), false);
+  const int per_s = static_cast<int>(std::lround(1.0 / cvc::kSimQuantum));
+  for (int q = 0; q < 25 * per_s; ++q) {
+    art.step_world(1);
+    if (q % 6 != 5) // 20 looks a second
+      continue;
+    art.drain();
+    const std::vector<entity_info> es = v->entities();
+    ASSERT_EQ(es.size(), e0.size());
+    for (std::size_t k = 0; k < es.size(); ++k) {
+      gone[k] = std::max(gone[k], std::hypot(es[k].x - e0[k].x, es[k].y - e0[k].y));
+      arrived[k] =
+          arrived[k] || std::hypot(es[k].goal_x - es[k].x, es[k].goal_y - es[k].y) < es[k].reach;
+      const int g = es[k].gear > 0 ? 1 : (es[k].gear < 0 ? -1 : 0); // ahead, astern, neutral
+      if (g != 0 && gear[k] != 0 && g != gear[k])
+        ++flips[k];
+      if (g != 0)
+        gear[k] = g;
+    }
+  }
+  int moved = 0, there = 0, most_flips = 0;
+  for (std::size_t k = 0; k < e0.size(); ++k) {
+    moved += gone[k] > 10.0 ? 1 : 0;
+    there += arrived[k] ? 1 : 0;
+    most_flips = std::max(most_flips, flips[k]);
+  }
+  std::printf("[jolt fleet] in 25 s %d of 12 moved more than 10 m, %d arrived; the most changes "
+              "between ahead and astern %d\n",
+              moved, there, most_flips);
+  EXPECT_GE(moved, 11) << "nearly all get going";
+  EXPECT_GE(there, 2) << "and some arrive";
+  EXPECT_LE(most_flips, 12) << "a gear flipping back and forth is a vehicle stuck at a block";
+}
+
+// With righting: true, a fleet's Jolt vehicle that has lain on its roof or its side for 2 s is set
+// back on its wheels where it lay (nav_plant_options::right_after): its heading kept, upright on
+// the ground and at rest. One on its wheels is left alone, and one on its roof is not righted
+// before its 2 s.
+TEST(AriadneWorldVehicles, AJoltFleetsVehicleOnItsRoofIsSetBackOnItsWheels) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("fleet_righting", R"(requires: [scene.physics]
+world:
+  vehicles:
+    archetypes:
+      v: { plant: jolt, vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { fleet: pack, archetype: v, count: 3, spawn: scattered, seed: 5, controller: none,
+          policy: builtin, keys: all, righting: true }
+scene:
+  clock: { paused: true }
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [120, 120, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)")
+               .string());
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  art.drain();
+  const int per_s = static_cast<int>(std::lround(1.0 / cvc::kSimQuantum));
+  art.step_world(per_s); // settled on their wheels
+  art.drain();
+  std::vector<entity_info> es = v->entities();
+  ASSERT_EQ(es.size(), 3u);
+  cvc::physics::world &w = art.scene_world()->world();
+  const auto up_z = [&](const entity_info &e) {
+    const cvc::physics::quat q = w.state(e.chassis).rotation;
+    return 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
+  };
+  const auto yaw_of = [&](const entity_info &e) {
+    const cvc::physics::quat q = w.state(e.chassis).rotation;
+    return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  };
+  // The first onto its roof, the second onto its right side, each 1.5 m up where it stood.
+  const double z_ride = w.state(es[2].chassis).position.z;
+  std::array<double, 3> yaw{}, x{}, y{};
+  for (int k = 0; k < 3; ++k) {
+    EXPECT_GT(up_z(es[k]), 0.98) << k;
+    yaw[k] = yaw_of(es[k]);
+    const cvc::physics::body_state s = w.state(es[k].chassis);
+    x[k] = s.position.x;
+    y[k] = s.position.y;
+    if (k == 2)
+      continue;
+    const double roll = k == 0 ? 3.14159265358979323846 : 0.5 * 3.14159265358979323846;
+    const cvc::physics::quat qy{std::cos(0.5 * yaw[k]), 0.0, 0.0, std::sin(0.5 * yaw[k])};
+    const double c = std::cos(0.5 * roll), sr = std::sin(0.5 * roll); // about its own length
+    cvc::physics::body_state f = s;
+    f.rotation = {qy.w * c, qy.w * sr, qy.z * sr, qy.z * c};
+    f.position.z = s.position.z + 1.5;
+    f.linear_velocity = f.angular_velocity = {};
+    w.set_state(es[k].chassis, f);
+  }
+  art.step_world(per_s + per_s / 2); // down, but not yet for 2 s
+  art.drain();
+  es = v->entities();
+  ASSERT_EQ(es.size(), 3u);
+  EXPECT_LT(up_z(es[0]), -0.9) << "on its roof";
+  EXPECT_LT(std::fabs(up_z(es[1])), 0.2) << "on its side";
+  art.step_world(2 * per_s);
+  art.drain();
+  es = v->entities();
+  for (int k = 0; k < 3; ++k) {
+    const cvc::physics::body_state s = w.state(es[k].chassis);
+    EXPECT_GT(up_z(es[k]), 0.98) << k << ": on its wheels";
+    EXPECT_NEAR(std::remainder(yaw_of(es[k]) - yaw[k], 2.0 * 3.14159265358979323846), 0.0, 0.05)
+        << k;
+    EXPECT_LT(std::hypot(s.position.x - x[k], s.position.y - y[k]), 1.5) << k << ": where it lay";
+    EXPECT_NEAR(s.position.z, z_ride, 0.1) << k << ": on the ground";
+    EXPECT_LT(std::fabs(es[k].speed), 0.2) << k;
+  }
+  EXPECT_LT(std::hypot(w.state(es[2].chassis).position.x - x[2],
+                       w.state(es[2].chassis).position.y - y[2]),
+            0.05)
+      << "the one on its wheels was left alone";
+}
+
+// Righting is off by default: a fleet's rolled vehicle stays where it lies until the fleet is laid
+// out again, which puts it back on its wheels at its start. Its key (1 or 0, as the swarm demo's
+// checkbox writes it) switches righting on live, and the one lying down is righted from then on,
+// after .righting_after seconds.
+TEST(AriadneWorldVehicles, AJoltFleetWithoutRightingLeavesItsVehicleDown) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("fleet_no_righting", R"(requires: [scene.physics]
+world:
+  vehicles:
+    archetypes:
+      v: { plant: jolt, vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { fleet: pack, archetype: v, count: 2, spawn: scattered, seed: 5, controller: none,
+          policy: builtin }
+scene:
+  clock: { paused: true }
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [120, 120, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)")
+               .string());
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  art.drain();
+  EXPECT_EQ(val(app, "vehicles.fleets.pack.righting"), "0");
+  EXPECT_EQ(val(app, "vehicles.fleets.pack.righting_after"), "2");
+  const int per_s = static_cast<int>(std::lround(1.0 / cvc::kSimQuantum));
+  art.step_world(per_s);
+  art.drain();
+  cvc::physics::world &w = art.scene_world()->world();
+  const auto up_z = [&](const entity_info &e) {
+    const cvc::physics::quat q = w.state(e.chassis).rotation;
+    return 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
+  };
+  // Each onto its roof, 1.5 m up where it stood.
+  const auto roll_over = [&](const entity_info &e) {
+    cvc::physics::body_state f = w.state(e.chassis);
+    const double yaw =
+        std::atan2(2.0 * (f.rotation.w * f.rotation.z), 1.0 - 2.0 * f.rotation.z * f.rotation.z);
+    f.rotation = {0.0, std::cos(0.5 * yaw), std::sin(0.5 * yaw), 0.0}; // yaw, then half a roll
+    f.position.z += 1.5;
+    f.linear_velocity = f.angular_velocity = {};
+    w.set_state(e.chassis, f);
+  };
+  std::vector<entity_info> es = v->entities();
+  ASSERT_EQ(es.size(), 2u);
+  const std::array<double, 2> start_x{es[0].x, es[1].x}, start_y{es[0].y, es[1].y};
+  roll_over(es[0]);
+  roll_over(es[1]);
+  art.step_world(5 * per_s);
+  art.drain();
+  es = v->entities();
+  EXPECT_LT(up_z(es[0]), -0.9) << "still on its roof after 5 s";
+  EXPECT_LT(up_z(es[1]), -0.9);
+
+  // Righting on, live, after 1 s: they are set back on their wheels 1 s on.
+  cvc::state::instance(app)("vehicles.fleets.pack.righting_after").value(std::string("1"));
+  cvc::state::instance(app)("vehicles.fleets.pack.righting").value(std::string("1"));
+  art.step_world(per_s / 2);
+  art.drain();
+  EXPECT_LT(up_z(es[0]), -0.9) << "not before its 1 s";
+  art.step_world(2 * per_s);
+  art.drain();
+  es = v->entities();
+  EXPECT_GT(up_z(es[0]), 0.98) << "righted";
+  EXPECT_GT(up_z(es[1]), 0.98);
+
+  // Off again, rolled again; a restart lays the fleet out again, on its wheels where it started.
+  cvc::state::instance(app)("vehicles.fleets.pack.righting").value(std::string("0"));
+  art.step_world(1);
+  roll_over(es[0]);
+  art.step_world(4 * per_s);
+  art.drain();
+  es = v->entities();
+  EXPECT_LT(up_z(es[0]), -0.9) << "down again, and left there";
+  ASSERT_TRUE(v->restart_fleet("pack", false));
+  art.step_world(per_s);
+  art.drain();
+  es = v->entities();
+  ASSERT_EQ(es.size(), 2u);
+  for (int k = 0; k < 2; ++k) {
+    EXPECT_GT(up_z(es[k]), 0.98) << k << ": on its wheels after the restart";
+    EXPECT_NEAR(es[k].x, start_x[k], 1.0) << k << ": at its start";
+    EXPECT_NEAR(es[k].y, start_y[k], 1.0) << k;
+  }
+}
+
+namespace {
+// A street 12 m wide between two blocks 120 m long.
+const char *kStreet = R"(
+world:
+  vehicles:
+    archetypes:
+      car: { plant: jolt, vehicle: humvee, controllers: [nav@1] }
+scene:
+  physics: {}
+  world: { source: street, cell: 1 }
+  nodes:
+    - node: ground
+      world: street
+      source: { box: { size: [140, 60, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+    - node: north
+      world: street
+      source: { box: { size: [120, 20, 8] } }
+      transform: { position: [0, 16, 4] }
+      body: static
+    - node: south
+      world: street
+      source: { box: { size: [120, 20, 8] } }
+      transform: { position: [0, -16, 4] }
+      body: static
+)";
+} // namespace
+
+// Two Humvees on Jolt meet head on in a 12 m street, on one line, and both get past. nav's plant
+// arm braked for walls and people but not for the other vehicles, and a Jolt body cannot be moved
+// as nav's de-overlap moves a kinematic box: the two met nose to nose and pushed at full throttle,
+// the engines at the torque converter's stall speed, going nowhere (sim_world::config::
+// plant_give_way). Now each brakes short of the other, backs off with its wheels the other way and
+// passes on its right.
+TEST(AriadneWorldVehicles, TwoJoltHumveesMeetingHeadOnInAStreetBothGetPast) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  LoadResult r = load_vehicles(kStreet);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+  ASSERT_NE(w, nullptr);
+  WorldVehicles *v = w->vehicles();
+  ASSERT_NE(v, nullptr);
+  v->set_wander(false);
+  w->sync(&warnings);
+  entity_spec a;
+  a.archetype = "car";
+  a.placed = true;
+  a.x = -25.0;
+  a.y = 0.0;
+  a.yaw = 0.0;
+  entity_spec b = a;
+  b.x = 25.0;
+  b.yaw = 3.14159265358979323846;
+  const std::uint64_t ia = v->spawn(a), ib = v->spawn(b);
+  ASSERT_NE(ia, 0u);
+  ASSERT_NE(ib, 0u);
+  v->set_goal(ia, 40.0, 0.0);
+  v->set_goal(ib, -40.0, 0.0);
+  SceneClockDriver clock(app, resolved_clock(r.scene));
+  double closest = 1e9, pushing_s = 0.0, touching_s = 0.0, past_s[2] = {-1.0, -1.0};
+  int flips[2] = {0, 0}, gear[2] = {0, 0};
+  entity_info e[2];
+  const int frames = 45 * 60;
+  for (int f = 0; f < frames; ++f) {
+    clock.drive(1.0 / 60.0);
+    w->follow(app.world_clock());
+    for (const entity_info &x : v->entities())
+      e[x.id == ia ? 0 : 1] = x;
+    closest = std::min(closest, std::hypot(e[0].x - e[1].x, e[0].y - e[1].y));
+    for (int k = 0; k < 2; ++k) {
+      // Pushing: full throttle, at rest, the other close in front (behind, in reverse).
+      const entity_info &me = e[k], &it = e[1 - k];
+      const double dir = me.gear < 0 ? -1.0 : 1.0;
+      const double dx = it.x - me.x, dy = it.y - me.y, dd = std::hypot(dx, dy);
+      if (me.throttle > 0.8 && std::fabs(me.speed) < 0.3 && dd < 6.5 &&
+          dir * (dx * std::cos(me.yaw) + dy * std::sin(me.yaw)) > 0.8 * dd)
+        pushing_s += 1.0 / 60.0;
+      if (me.vehicle_contact)
+        touching_s += 1.0 / 60.0;
+      if (past_s[k] < 0.0 && (k == 0 ? me.x > 25.0 : me.x < -25.0)) // past the other's start
+        past_s[k] = f / 60.0;
+      const int g = me.gear > 0 ? 1 : (me.gear < 0 ? -1 : 0);
+      if (g != 0 && gear[k] != 0 && g != gear[k])
+        ++flips[k];
+      if (g != 0)
+        gear[k] = g;
+    }
+  }
+  std::printf("[head on] past the other's start at %.1f s and %.1f s; ends at x %.1f and %.1f; "
+              "closest %.2f m; pushing %.1f s, touching %.1f s; gear flips %d and %d\n",
+              past_s[0], past_s[1], e[0].x, e[1].x, closest, pushing_s, touching_s, flips[0],
+              flips[1]);
+  EXPECT_GT(e[0].x, 25.0) << "the one from the west got past";
+  EXPECT_LT(e[1].x, -25.0) << "the one from the east got past";
+  EXPECT_LT(pushing_s, 1.0) << "neither pushes into the other";
+  EXPECT_LE(std::max(flips[0], flips[1]), 6) << "a gear flipping back and forth is a vehicle stuck";
+  for (int k = 0; k < 2; ++k)
+    EXPECT_LT(std::fabs(e[k].y), 6.0) << k << ": in the street";
+}
+
+// A fleet's size key (vehicles.fleets.<f>.size) starts at its count: writing it adds vehicles
+// after its last or takes its last ones off, and the fleet is laid out again from its seed. A
+// size out of range is held to 1..256, and the key says what the fleet holds.
+TEST(AriadneWorldVehicles, AFleetsSizeKeyAddsAndTakesOffVehicles) {
+  REQUIRE_YAML();
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("fleet_size", R"(requires: [scene.physics]
+world:
+  vehicles:
+    archetypes:
+      v: { plant: kinematic, vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { fleet: pack, archetype: v, count: 12, spawn: scattered, seed: 3, rally: { count: 3 },
+          policy: builtin }
+scene:
+  clock: { paused: true }
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [160, 160, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)")
+               .string());
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  const auto settle = [&] {
+    art.drain();
+    art.step_world(1);
+    art.drain();
+  };
+  const auto placed = [&] {
+    const std::shared_ptr<const fleet_poses> p = v->poses("pack");
+    return p ? p->size() : std::size_t{0};
+  };
+  const auto members = [&] {
+    std::size_t n = 0;
+    for (const entity_info &e : v->entities())
+      n += e.fleet == "pack" ? 1 : 0;
+    return n;
+  };
+  settle();
+  EXPECT_EQ(val(app, "vehicles.fleets.pack.size"), "12");
+  EXPECT_EQ(placed(), 12u);
+  cvc::state &size = cvc::state::instance(app)("vehicles.fleets.pack.size");
+  size.value(std::string("30"));
+  settle();
+  EXPECT_EQ(members(), 30u);
+  EXPECT_EQ(placed(), 30u);
+  EXPECT_EQ(val(app, "vehicles.fleets.pack.count"), "30");
+  size.value(std::string("5"));
+  settle();
+  EXPECT_EQ(members(), 5u);
+  EXPECT_EQ(placed(), 5u);
+  size.value(std::string("100000"));
+  settle();
+  EXPECT_EQ(members(), 256u);
+  EXPECT_EQ(val(app, "vehicles.fleets.pack.size"), "256");
+  size.value(std::string("0"));
+  settle();
+  EXPECT_EQ(members(), 1u);
+  EXPECT_EQ(val(app, "vehicles.fleets.pack.size"), "1");
+  size.value(std::string("lots")); // not a number: nothing changes
+  settle();
+  EXPECT_EQ(members(), 1u);
 }
 
 // A fleet's poses are a snapshot (FL1d): poses(fleet) gives its placed vehicles as the last
@@ -4325,7 +5103,8 @@ TEST(AriadneWorldSpawns, TheWorldBlockDeclaresSpawnPoints) {
   EXPECT_NE(error("{ policy: closest }").find("policy 'closest'"), std::string::npos);
   EXPECT_NE(error("{ scope: colour }").find("scope 'colour'"), std::string::npos);
   EXPECT_NE(error("{ points: [ { heading: 3 } ] }").find("has no at:"), std::string::npos);
-  EXPECT_NE(error("{ points: [ { at: [1, 2], archetype: tank } ] }").find("vehicle 'tank'"),
+  EXPECT_NE(error("{ points: [ { at: [1, 2], archetype: tank } ] }")
+                .find("'tank', which is neither a vehicle"),
             std::string::npos);
   EXPECT_EQ(error("{ policy: nearest_free, scope: all, points: [ { at: [1, 2] } ] }"), "");
 }
@@ -4840,6 +5619,192 @@ TEST(AriadneWorldBoats, NavDrivesABoatAcrossTheLake) {
   EXPECT_GT(travelled, 40.0);
 }
 
+// What a boat fleet's physics step costs: N tactical boats (dynamicboat:tactical, nav@1) scattered
+// on a lake under the water node's sea, as the boat-fleet bench (boat_fleet_bench.ari) floats them,
+// headless. Prints the median of 120 steps' step_ms, its fields' and engine's shares, per boat;
+// then what one boat's hull reads of the sea cost, piece by piece. A benchmark, not a check: it
+// runs only with CVC_BOAT_BENCH=1 (CVC_BOAT_BENCH_SIZES: the fleet sizes, by default 1 60 240).
+namespace {
+
+std::string boat_bench_doc(int n) {
+  return "requires: [scene.physics]\n"
+         "world:\n"
+         "  vehicles:\n"
+         "    archetypes:\n"
+         "      boat: { plant: \"dynamicboat:tactical\", controllers: [nav@1, none] }\n"
+         "    start:\n"
+         "      - { fleet: harbour, archetype: boat, count: " +
+         std::to_string(n) +
+         ", spawn: scattered, seed: 7, policy: builtin, rally: { count: 6 } }\n" + R"(
+scene:
+  clock: { paused: true }
+  physics: {}
+  world: { source: lake, cell: 4 }
+  nodes:
+    - node: terrain
+      world: lake
+      source:
+        heightfield:
+          size: 640
+          resolution: 161
+          layers:
+            - { kind: dome, amplitude: -10, radius: 230 }
+      body: static
+    - node: water
+      type: water
+      ground: terrain
+      level: -1
+      wind_speed: 3
+      wave_amp: 0.25
+      body: {}
+)";
+}
+
+double median_of(std::vector<double> v) {
+  if (v.empty())
+    return 0.0;
+  std::sort(v.begin(), v.end());
+  const std::size_t m = v.size() / 2;
+  return v.size() % 2 ? v[m] : 0.5 * (v[m - 1] + v[m]);
+}
+
+void boat_step_bench(int n, int steps) {
+  const fs::path path = write_doc("boat_step_bench", boat_bench_doc(n));
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(path.string());
+  art.drain();
+  SceneWorld *w = art.scene_world();
+  if (!w || !w->vehicles()) {
+    std::printf("[boat bench] no world\n");
+    return;
+  }
+  for (int i = 0; i < 30; ++i) {
+    art.step_world(1);
+    art.drain();
+  }
+  using clk = std::chrono::steady_clock;
+  std::vector<double> step, fields, engine, wall;
+  for (int i = 0; i < steps; ++i) {
+    const auto a = clk::now();
+    art.step_world(1);
+    art.drain();
+    wall.push_back(std::chrono::duration<double, std::milli>(clk::now() - a).count());
+    const cvc::physics::step_report r = w->world().last_report();
+    step.push_back(r.step_ms);
+    fields.push_back(r.fields_ms);
+    engine.push_back(r.engine_ms);
+  }
+  const std::size_t boats = w->vehicles()->size();
+  const double s = median_of(step), f = median_of(fields), e = median_of(engine);
+  std::printf("[boat bench] n=%3zu step %8.3f ms (%.3f a boat): fields %8.3f, engine %8.3f, "
+              "boats' pre-step and the rest %8.3f; with the plants and nav %8.3f\n",
+              boats, s, boats ? s / boats : 0.0, f, e, s - f - e, median_of(wall));
+
+  // One boat's sea reads, piece by piece, at the hull's vertices where it floats now: the sea's
+  // fields for a new time; each vertex's height at that time with its lattice corners not yet
+  // found (as each step's first reads are) and found; the source and one move alone; the velocity;
+  // and the same through the step's held surface.
+  const cvc::physics::world_snapshot snap = w->world().snapshot();
+  std::shared_ptr<const cvc::physics::fluid_surface> surface;
+  for (const cvc::physics::field_snapshot &fs : snap.fields)
+    if (fs.desc.kind == cvc::physics::field_kind::fluid && fs.desc.surface)
+      surface = fs.desc.surface;
+  const auto *ocean = dynamic_cast<const cvc::physics::ocean_surface *>(surface.get());
+  const cvc::physics::body_snapshot *hull = nullptr;
+  for (const cvc::physics::body_snapshot &b : snap.bodies)
+    if (b.motion == cvc::physics::motion_type::dynamic && b.settings.mass > 1000.0) {
+      hull = &b;
+      break;
+    }
+  if (!ocean || !hull)
+    return;
+  const cvc::ocean::sea_surface &sea = ocean->sea();
+  const cvc::physics::dyn_boat_desc tactical = cvc::physics::dyn_boat_desc::tactical();
+  const std::vector<cvc::physics::vec3> &local = tactical.boat.hull.hull->vertices;
+  const cvc::physics::quat q = hull->state.rotation;
+  std::vector<cvc::physics::vec3> pts;
+  for (const cvc::physics::vec3 &v : local) {
+    const cvc::physics::vec3 u{q.x, q.y, q.z};
+    const auto cr = [](const cvc::physics::vec3 &a, const cvc::physics::vec3 &b) {
+      return cvc::physics::vec3{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z,
+                                a.x * b.y - a.y * b.x};
+    };
+    const cvc::physics::vec3 t = cr(u, v) * 2.0;
+    pts.push_back(hull->state.position + v + t * q.w + cr(u, t));
+  }
+  const auto us = [](clk::time_point a, clk::time_point b) {
+    return std::chrono::duration<double, std::micro>(b - a).count();
+  };
+  const double t0 = w->world().field_time();
+  const int reps = 40;
+  double frame = 0.0, cold = 0.0, warm = 0.0, src = 0.0, mv = 0.0, vel = 0.0, held = 0.0,
+         heldv = 0.0, sink = 0.0;
+  for (int k = 1; k <= reps; ++k) {
+    const double t = t0 + 1000.0 + k / 120.0; // a time no step has read
+    auto a = clk::now();
+    (void)sea.at(t);
+    auto b = clk::now();
+    frame += us(a, b);
+    for (const auto &p : pts)
+      sink += surface->height(p.x, p.y, t);
+    a = clk::now();
+    cold += us(b, a);
+    for (const auto &p : pts)
+      sink += surface->height(p.x, p.y, t);
+    b = clk::now();
+    warm += us(a, b);
+    for (const auto &p : pts)
+      sink += sea.source(p.x, p.y, t)[0];
+    a = clk::now();
+    src += us(b, a);
+    for (const auto &p : pts)
+      sink += sea.displacement(p.x, p.y, t)[0];
+    b = clk::now();
+    mv += us(a, b);
+    for (const auto &p : pts)
+      sink += surface->velocity(p, t).x;
+    a = clk::now();
+    vel += us(b, a);
+    const std::shared_ptr<const cvc::physics::fluid_surface> h = surface->at(t, nullptr);
+    const cvc::physics::fluid_surface &hs = h ? *h : *surface;
+    b = clk::now();
+    for (const auto &p : pts) {
+      cvc::physics::surface_memo memo;
+      sink += hs.height_with(p.x, p.y, t, memo);
+    }
+    a = clk::now();
+    held += us(b, a);
+    for (const auto &p : pts) {
+      cvc::physics::surface_memo memo;
+      sink += hs.velocity_with(p, t, memo).x;
+    }
+    b = clk::now();
+    heldv += us(a, b);
+  }
+  const double nv = static_cast<double>(pts.size()) * reps;
+  std::printf("[boat bench]   one hull's %zu vertices (us a read): the sea's frame %.0f us; "
+              "height %.2f cold, %.2f warm, held %.2f; source %.2f, a move %.2f; velocity %.2f, "
+              "held %.2f (%g)\n",
+              pts.size(), frame / reps, cold / nv, warm / nv, held / nv, src / nv, mv / nv,
+              vel / nv, heldv / nv, sink > 0.0 ? 0.0 : 1.0);
+}
+
+} // namespace
+
+TEST(AriadneWorldBoats, StepBench) {
+  REQUIRE_YAML();
+  if (!std::getenv("CVC_BOAT_BENCH"))
+    GTEST_SKIP() << "a benchmark: set CVC_BOAT_BENCH=1";
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const char *sizes = std::getenv("CVC_BOAT_BENCH_SIZES");
+  std::stringstream in(sizes ? sizes : "1 60 240");
+  for (int n = 0; in >> n;)
+    if (n > 0)
+      boat_step_bench(n, 120);
+}
+
 // A world with water and no water node (a generated world flooded to 200 m): the runtime adds
 // still water at the world's level for its boats once it has the grid, and a jonboat floats on it.
 TEST(AriadneWorldBoats, WithoutAWaterNodeTheBoatsGetStillWater) {
@@ -5275,6 +6240,9 @@ TEST(AriadneBoatNode, TheWakesPushIsTheSameAtAnyFramePacing) {
     cvc::state::instance(app)("runner.throttle").value(1.0);
     cvc::state::instance(app)("runner.rudder").value(0.3);
     SceneClockDriver clock(app, resolved_clock(r.scene));
+    // Anchored at t = 0, as a drawn scene's first frame (its clock driven 0 s): the world's field
+    // time, which the wake's waves are read at and its state hash holds, is the clock's from there.
+    w->follow(app.world_clock());
     int frame = 0;
     while (app.world_clock().t() < seconds) {
       clock.drive(frame_dt);
@@ -5710,6 +6678,201 @@ TEST(AriadneWorldGym, ResetStepAndObserve) {
   const std::uint64_t held = gym.world().world().tick();
   gym.runtime().drain();
   EXPECT_EQ(gym.world().world().tick(), held);
+}
+
+// Local is the same (OW7a): the gym runs its world in a server-role holon of its own, as a relay
+// runs its world, and the world takes the steps it took on the gym's own clock, to the bit: two
+// agents, one steered and one on nav@1, toward the wall, for two episodes (the reset in between
+// takes the holon's clock back to tick 0). Every body's state is the same at the end of each
+// episode, run in the holon or not, and on a second run in the holon. (The holon adds the
+// avatars' material to the world, which its saved state counts; the bodies are what moved.)
+namespace {
+struct gym_run_result {
+  std::vector<cvc::physics::body_state> end1, end2;
+  std::uint64_t tick = 0;
+  bool in_holon = false;
+};
+std::vector<cvc::physics::body_state> bodies_of(const cvc::physics::world &w) {
+  std::vector<cvc::physics::body_state> out;
+  for (const cvc::physics::body_snapshot &b : w.snapshot().bodies)
+    out.push_back(b.state);
+  return out;
+}
+bool same_bodies(const std::vector<cvc::physics::body_state> &a,
+                 const std::vector<cvc::physics::body_state> &b) {
+  if (a.size() != b.size())
+    return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const cvc::physics::body_state &p = a[i], &q = b[i];
+    if (p.position.x != q.position.x || p.position.y != q.position.y ||
+        p.position.z != q.position.z || p.rotation.w != q.rotation.w ||
+        p.rotation.x != q.rotation.x || p.rotation.y != q.rotation.y ||
+        p.rotation.z != q.rotation.z || p.linear_velocity.x != q.linear_velocity.x ||
+        p.linear_velocity.y != q.linear_velocity.y || p.linear_velocity.z != q.linear_velocity.z ||
+        p.angular_velocity.x != q.angular_velocity.x ||
+        p.angular_velocity.y != q.angular_velocity.y ||
+        p.angular_velocity.z != q.angular_velocity.z)
+      return false;
+  }
+  return true;
+}
+gym_run_result run_the_gym(bool in_holon) {
+  gym_run_result r;
+  gym_options o = agents(2);
+  o.holon = in_holon;
+  WorldGym gym(write_doc("gym_run", gym_doc(true, true)).string(), o);
+  r.in_holon = gym.local_holon() != nullptr;
+  gym.reset(3);
+  for (int i = 0; i < 120; ++i)
+    gym.step({0.15, kNaN}, {2.0, kNaN});
+  r.end1 = bodies_of(gym.world().world());
+  gym.reset(5);
+  for (int i = 0; i < 90; ++i)
+    gym.step({-0.1, kNaN}, {1.5, kNaN});
+  r.end2 = bodies_of(gym.world().world());
+  r.tick = gym.world().world().tick();
+  return r;
+}
+} // namespace
+
+TEST(AriadneWorldGym, TheGymsWorldRunsInALocalServerHolonAsOnItsOwnClock) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const gym_run_result held = run_the_gym(true), again = run_the_gym(true),
+                       own = run_the_gym(false);
+  std::printf("  OW7A the gym's world in its holon: %zu bodies, tick %llu; the same as on its own "
+              "clock: %s, %s\n",
+              held.end2.size(), static_cast<unsigned long long>(held.tick),
+              same_bodies(held.end1, own.end1) ? "yes" : "no",
+              same_bodies(held.end2, own.end2) ? "yes" : "no");
+  EXPECT_TRUE(held.in_holon) << "the world in the gym's holon";
+  EXPECT_FALSE(own.in_holon) << "gym_options::holon off";
+  EXPECT_EQ(held.tick, own.tick);
+  EXPECT_TRUE(same_bodies(held.end1, own.end1)) << "the first episode, to the bit";
+  EXPECT_TRUE(same_bodies(held.end2, own.end2)) << "after the reset, to the bit";
+  EXPECT_TRUE(same_bodies(held.end2, again.end2)) << "and every run";
+}
+
+// People in the gym (OW7a): avatars in its holon's world beside the cars, as on a relay. A car
+// commanded straight at a person standing 15 m ahead shoves them aside and has hit a person
+// (hit_person, a collision; no obstacle: the holon tells the vehicles which bodies are people); a
+// car on nav@1 driving to a goal past a person steers around them (the holon hands its avatars to
+// the navigators, OW4) and touches no one. A walking person walks. Without the holon there are no
+// people.
+TEST(AriadneWorldGym, PeopleAreInTheGymsWorld) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const std::string doc = write_doc("gym_people", gym_doc(true, false)).string();
+  // Commanded straight at a person standing in its way.
+  {
+    gym_options o = agents(1);
+    gym_person p;
+    p.x = 15.0;
+    p.y = 0.0;
+    o.people.push_back(p);
+    gym_person walker;
+    walker.x = -20.0;
+    walker.y = 40.0;
+    walker.walk = 1.2;
+    o.people.push_back(walker);
+    WorldGym gym(doc, o);
+    ASSERT_NE(gym.local_holon(), nullptr);
+    gym_observation obs = gym.reset(1);
+    ASSERT_EQ(obs.people, 2u);
+    EXPECT_NEAR(obs.person_x[0], 15.0, 1e-9);
+    bool touched = false, obstacle = false, collided = false;
+    for (int i = 0; i < 120; ++i) {
+      const gym_step s = gym.step({0.0}, {2.0});
+      touched = touched || s.observation.hit_person[0] != 0;
+      obstacle = obstacle || s.observation.hit_obstacle[0] != 0;
+      collided = collided || s.observation.collided[0] != 0;
+      obs = s.observation;
+    }
+    const double pushed = std::hypot(obs.person_x[0] - 15.0, obs.person_y[0]);
+    std::printf("  OW7A a car commanded at a standing person: it touched them %s; they were "
+                "shoved %.2f m; the walker went %.2f m\n",
+                touched ? "yes" : "no", pushed, obs.person_x[1] + 20.0);
+    EXPECT_TRUE(touched) << "the car hit the person";
+    EXPECT_FALSE(obstacle) << "a person, not an obstacle";
+    EXPECT_TRUE(collided) << "a collision all the same";
+    EXPECT_GT(pushed, 1.0) << "and shoved them";
+    EXPECT_NEAR(obs.person_x[1] + 20.0, 1.2 * gym.dt() * 120, 1.0) << "the walker walks";
+  }
+  // On nav@1 to a goal past a person: around them.
+  {
+    gym_options o = agents(1);
+    gym_person p;
+    p.x = 20.0;
+    p.y = 0.0;
+    o.people.push_back(p);
+    WorldGym gym(doc, o);
+    gym_observation obs = gym.reset(1);
+    ASSERT_TRUE(gym.set_goal(obs.id[0], 45.0, 0.0));
+    bool touched = false;
+    double closest = 1e9;
+    for (int i = 0; i < 400; ++i) {
+      const gym_step s = gym.step({kNaN}, {kNaN});
+      touched = touched || s.observation.hit_person[0] != 0 || s.observation.hit_obstacle[0] != 0;
+      obs = s.observation;
+      closest =
+          std::min(closest, std::hypot(obs.x[0] - obs.person_x[0], obs.y[0] - obs.person_y[0]));
+      if (s.terminated)
+        break;
+    }
+    const double pushed = std::hypot(obs.person_x[0] - 20.0, obs.person_y[0]);
+    std::printf("  OW7A nav@1 past a person: closest %.2f m (centre to feet), touched %s, at its "
+                "goal %s, the person moved %.3f m\n",
+                closest, touched ? "yes" : "no", obs.reached[0] ? "yes" : "no", pushed);
+    EXPECT_FALSE(touched) << "steered around them";
+    EXPECT_LT(pushed, 0.05);
+    EXPECT_TRUE(obs.reached[0]) << "and got to its goal";
+  }
+  // A car parked across a walking person's way (OW7d): they walk round its end and on, touching
+  // it never (people_walk.h); one who walked straight on would push into it and stop there.
+  {
+    gym_options o;
+    entity_spec parked;
+    parked.controller = "none";
+    parked.placed = true;
+    parked.x = 0.0;
+    parked.y = 0.0;
+    parked.yaw = 0.5 * 3.14159265358979323846; // across the way, along y
+    o.agents.push_back(parked);
+    gym_person p;
+    p.x = -15.0;
+    p.y = 0.3;
+    p.walk = 1.2;
+    o.people.push_back(p);
+    WorldGym gym(doc, o);
+    gym_observation obs = gym.reset(1);
+    bool touched = false;
+    double off = 0.0;
+    for (int i = 0; i < 400; ++i) {
+      const gym_step s = gym.step({kNaN}, {kNaN});
+      touched = touched || s.observation.hit_person[0] != 0;
+      obs = s.observation;
+      off = std::max(off, std::fabs(obs.person_y[0] - 0.3));
+    }
+    std::printf("  OW7D a person walking at a parked car across their way: past it to x %.1f, "
+                "%.2f m off their line at most, touched it %s\n",
+                obs.person_x[0], off, touched ? "yes" : "no");
+    EXPECT_GT(obs.person_x[0], 10.0) << "round it and on";
+    EXPECT_FALSE(touched) << "never touching it";
+    EXPECT_LT(off, 6.0) << "round its end, not far off their way";
+  }
+  // Without the holon: no people.
+  {
+    gym_options o = agents(1);
+    o.holon = false;
+    gym_person p;
+    p.x = 15.0;
+    o.people.push_back(p);
+    WorldGym gym(doc, o);
+    EXPECT_EQ(gym.local_holon(), nullptr);
+    EXPECT_EQ(gym.reset(1).people, 0u);
+  }
 }
 
 TEST(AriadneWorldGym, OneSeedAndOneListOfCommandsGiveOneWorld) {
@@ -6814,10 +7977,8 @@ scene:
       body: { mass: 1 }
 )";
 
-LoadResult storm_scene(double cx, double cy, double rate, bool storm = true,
-                       const char *doc = kStormAir) {
-  LoadResult r = fresh_load(doc);
-  EXPECT_TRUE(r.ok) << r.error;
+// The weather node with that storm (or none), added to R's scene.
+void add_storm(LoadResult &r, double cx, double cy, double rate, bool storm = true) {
   std::string events;
   if (storm) {
     // Born 1500 weather seconds before t = 0 (mature then), where the steering has carried it to
@@ -6848,6 +8009,13 @@ LoadResult storm_scene(double cx, double cy, double rate, bool storm = true,
     wn.props.entries.emplace_back(k, sv);
   }
   r.scene.nodes.push_back(wn);
+}
+
+LoadResult storm_scene(double cx, double cy, double rate, bool storm = true,
+                       const char *doc = kStormAir) {
+  LoadResult r = fresh_load(doc);
+  EXPECT_TRUE(r.ok) << r.error;
+  add_storm(r, cx, cy, rate, storm);
   return r;
 }
 
@@ -6862,13 +8030,16 @@ struct storm_run {
   // outside the world passes, mujoco_robot::set_wind), the weathers at the clock's time (the storms
   // drawn), and the air read at the clock's time (the doubled offset a caller must not pass).
   double front_field = 0.0, front_clock = 0.0, front_doubled = 0.0;
+  double field_gap = 0.0;      // the world's field time less the clock's time, at the end
   std::uint64_t keyframes = 0; // the water's sea keyframes, when the scene has a water node
 };
 
 // Each frame drives the clock, then the world follows it. The world anchors on the clock at its
 // first follow: at t = 0, as a drawn scene's first frame (its clock driven 0 s), unless `late`.
+// With `own_clock` the world follows a clock of its own, as a holon runs it (holon::attach_world,
+// arisrv): the app's clock is never driven.
 storm_run run_storm(const LoadResult &r, double frame_dt, double seconds, bool late = false,
-                    const char *body = "ball") {
+                    const char *body = "ball", bool own_clock = false) {
   storm_run out;
   cvc::app app;
   std::vector<std::string> warnings;
@@ -6878,15 +8049,24 @@ storm_run run_storm(const LoadResult &r, double frame_dt, double seconds, bool l
     return out;
   }
   SceneClockDriver clock(app, resolved_clock(r.scene));
+  cvc::world_clock::config hc;
+  hc.fixed_dt = app.world_clock().fixed_dt();
+  hc.max_steps_per_advance = 60;
+  cvc::world_clock holon_clock(hc);
+  const cvc::world_clock &followed = own_clock ? holon_clock : app.world_clock();
   if (!late)
-    w->follow(app.world_clock());
-  while (app.world_clock().t() < seconds) {
-    clock.drive(frame_dt);
-    w->follow(app.world_clock());
-    out.frames.emplace_back(app.world_clock().tick(), w->world().state(w->body(body)));
+    w->follow(followed);
+  while (followed.t() < seconds) {
+    if (own_clock)
+      holon_clock.advance(frame_dt);
+    else
+      clock.drive(frame_dt);
+    w->follow(followed);
+    out.frames.emplace_back(followed.tick(), w->world().state(w->body(body)));
     out.hashes.push_back(w->world().state_hash());
   }
   out.end = w->world().state(w->body(body));
+  out.field_gap = w->world().field_time() - app.world_clock().t();
   if (w->wind_field().valid())
     if (const auto *storm =
             dynamic_cast<const StormWindFlow *>(w->world().get_field(w->wind_field()).wind.get())) {
@@ -6996,19 +8176,22 @@ TEST(AriadneSceneWeather, TheGustFrontIsInTheStepOnTheClocksTime) {
   }
   EXPECT_GT(compared, 10);
   // A world that anchored on the clock late (its first follow after a 0.137 s frame) reads the
-  // storms at the clock's time all the same: its air's offset is the clock's time there.
+  // storms at the clock's time all the same: its field time is the clock's from its first follow
+  // (SceneWorld::follow, as world::follow; OW5l), so its air needs no offset.
   const storm_run late = run_storm(r, 0.137, 0.5, true);
+  EXPECT_GT(late.frames.front().first, 0u) << "it anchored late";
   EXPECT_EQ(fine.offset, 0.0);
-  EXPECT_NEAR(late.offset, late.frames.front().first * probe.world_clock().fixed_dt(), 1e-12);
-  EXPECT_GT(late.offset, 0.05);
+  EXPECT_EQ(late.offset, 0.0);
+  EXPECT_NEAR(fine.field_gap, 0.0, 1e-9);
+  EXPECT_NEAR(late.field_gap, 0.0, 1e-9) << "its field time is the clock's";
   // What a body outside the world reads (a MuJoCo robot: the air at the world's field time) is the
-  // storms at the clock's time; the air read at the clock's time would add the offset twice.
+  // storms at the clock's time, and so is the air read at the clock's time.
   std::printf("[storm] a late world's front at (-300, 0): %.6f m/s read at its field time, %.6f at "
-              "the clock's (the storms drawn), %.6f with the offset twice\n",
+              "the clock's (the storms drawn), %.6f its air read at the clock's time\n",
               late.front_field, late.front_clock, late.front_doubled);
   EXPECT_GT(late.front_clock, 1.0);
   EXPECT_NEAR(late.front_field, late.front_clock, 1e-9 * std::fabs(late.front_clock));
-  EXPECT_GT(std::fabs(late.front_doubled - late.front_clock), 1e-4);
+  EXPECT_NEAR(late.front_doubled, late.front_clock, 1e-9 * std::fabs(late.front_clock));
 }
 
 // The water reads the storm's front through its sea's lag (E4, F4): its spec's wind is the scene's
@@ -7238,6 +8421,34 @@ TEST(AriadneSceneWeather, TheFrontsSeaFloatsBodiesAlikeAtEveryFrameRate) {
   EXPECT_EQ(differ, 0) << "of " << compared << " ticks both looked at";
 }
 
+// The same on the clock a holon runs the world on (OW5q): the relay's holon steps its document's
+// world on its own clock (holon::attach_world), and the app's clock is not driven. The sea's
+// keyframes, the storms' front and the gust are timed on the clock the world follows, so the
+// front grows the relay's sea as it grows a drawn scene's, and the crate floats alike to the bit.
+TEST(AriadneSceneWeather, TheFrontsSeaGrowsOnTheClockAHolonRunsTheWorldOn) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const LoadResult r = storm_scene(-1200.0, 0.0, 15.0, true, kStormLake);
+  cvc::app probe;
+  const double dt = probe.world_clock().fixed_dt();
+  const storm_run app_clock = run_storm(r, dt, 9.0);
+  const storm_run holons = run_storm(r, dt, 9.0, false, "ball", true);
+  std::printf("[storm] the lake on the holon's clock: %zu sea keyframes (%zu on the app's); the "
+              "front %s (%s)\n",
+              holons.keyframes, app_clock.keyframes, holons.front.c_str(), app_clock.front.c_str());
+  EXPECT_GE(holons.keyframes, 2u) << "the front grew the sea";
+  EXPECT_EQ(holons.keyframes, app_clock.keyframes);
+  EXPECT_EQ(holons.front, app_clock.front) << "wind.front, timed on the world's clock";
+  ASSERT_EQ(holons.frames.size(), app_clock.frames.size());
+  int differ = 0;
+  for (std::size_t k = 0; k < holons.frames.size(); ++k)
+    if (holons.frames[k].first != app_clock.frames[k].first ||
+        holons.hashes[k] != app_clock.hashes[k])
+      ++differ;
+  EXPECT_EQ(differ, 0) << "of " << holons.frames.size() << " frames";
+}
+
 // A body asleep where a front arrives is woken, so the front pushes it (F6): the crate rests and
 // sleeps in the 6 m/s wind, then the storm's front (time-lapsed by 15) reaches it.
 TEST(AriadneSceneWeather, AFrontWakesASleepingBody) {
@@ -7405,6 +8616,215 @@ TEST(AriadneSceneWeather, ARendersSeaAndAHeadlessOneFloatAlikeWithAShortCrossfad
   EXPECT_GT(compared, 100);
   EXPECT_EQ(differ, 0);
   EXPECT_EQ(hashes_differ, 0);
+}
+
+// F4: a front passing over the lake keyframes its sea, and each keyframe's h0 and fetch maps (100
+// to 250 ms of work) are built off the frame: a sliced job on the app's scheduler, run here on its
+// background pool while the frames go on at 60 a second (each frame's wall time padded to 1/60 s,
+// the scheduler pumped once a frame, as a live host does). The keyframe goes in at the tick it
+// went in at when it was built in the frame (`sea_threading: frame`), so the two runs float the
+// crate alike and agree on the world's state hash at every frame; and the time the frame's thread
+// spent building keyframes is gone. The frames' wall times are printed (the measurement; this
+// machine is shared, so they are not asserted on).
+TEST(AriadneSceneWeather, TheSeasKeyframesAreBuiltOffTheFrameAndGoInAtTheSameTick) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string inFrame = kStormLake;
+  const std::string at = "      wave_amp: 0.3\n";
+  ASSERT_NE(inFrame.find(at), std::string::npos);
+  inFrame.insert(inFrame.find(at) + at.size(), "      sea_threading: frame\n");
+  struct paced {
+    std::vector<std::uint64_t> ticks, hashes;
+    std::vector<double> ms;         // each frame's follow(), wall time
+    int built_off = 0, settled = 0; // keyframes adopted done before their tick; made at it
+    // The keyframes' build, and its part on the frame's thread.
+    double build_ms = 0.0, frame_ms = 0.0;
+    std::uint64_t keyframes = 0;
+    cvc::physics::body_state end;
+  };
+  const auto run = [](const LoadResult &r) {
+    paced out;
+    cvc::app app;
+    std::vector<std::string> warnings;
+    std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+    if (!w || !w->water("water")) {
+      ADD_FAILURE() << "no world or no water";
+      return out;
+    }
+    const WaterRuntime &water = *w->water("water");
+    SceneClockDriver clock(app, resolved_clock(r.scene));
+    w->follow(app.world_clock());
+    std::shared_ptr<const SceneWaterSea> sea = water.keyframes(); // the first, built at once
+    const double frame = 1.0 / 60.0;
+    auto next = std::chrono::steady_clock::now();
+    while (app.world_clock().t() < 9.0) {
+      next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(frame));
+      std::this_thread::sleep_until(next);
+      cvc::pump_exec_frame(app.exec_scheduler());
+      const std::shared_ptr<cvc::sliced_job> job = water.sea_job();
+      const std::uint64_t due = water.sea_job_tick();
+      clock.drive(frame);
+      const auto t0 = std::chrono::steady_clock::now();
+      w->follow(app.world_clock());
+      out.ms.push_back(
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+      if (job && water.sea_job() != job) // it went in at this sync: done already, or made now
+        ++(app.world_clock().tick() < due ? out.built_off : out.settled);
+      if (water.keyframes() != sea) {
+        sea = water.keyframes();
+        out.build_ms += sea->build_ms;
+        out.frame_ms += sea->frame_ms;
+      }
+      out.ticks.push_back(app.world_clock().tick());
+      out.hashes.push_back(w->world().state_hash());
+    }
+    out.end = w->world().state(w->body("ball"));
+    if (water.keyframes())
+      out.keyframes = water.keyframes()->keyframe;
+    return out;
+  };
+  const paced off = run(storm_scene(-1200.0, 0.0, 15.0, true, kStormLake));
+  const paced in = run(storm_scene(-1200.0, 0.0, 15.0, true, inFrame.c_str()));
+  ASSERT_EQ(off.ticks, in.ticks);
+  int differ = 0;
+  for (std::size_t k = 0; k < off.hashes.size(); ++k)
+    differ += off.hashes[k] != in.hashes[k];
+  const auto frames = [](const paced &p, int *over, double *median) {
+    std::vector<double> v(p.ms.begin() + (p.ms.empty() ? 0 : 1), p.ms.end());
+    *over = 0;
+    for (double m : v)
+      *over += m > 50.0;
+    std::sort(v.begin(), v.end());
+    *median = v.empty() ? 0.0 : v[v.size() / 2];
+    return v.empty() ? 0.0 : v.back();
+  };
+  int overOff = 0, overIn = 0;
+  double medOff = 0.0, medIn = 0.0;
+  const double mostOff = frames(off, &overOff, &medOff), mostIn = frames(in, &overIn, &medIn);
+  if (std::getenv("CVC_STORM_FRAMES"))
+    for (std::size_t k = 0; k < off.ms.size(); ++k)
+      if (off.ms[k] > 20.0 || in.ms[k] > 20.0)
+        std::printf("  tick %llu: off %.1f ms, in %.1f ms\n",
+                    static_cast<unsigned long long>(off.ticks[k]), off.ms[k], in.ms[k]);
+  std::printf("[storm] the lake's sea at 60 frames a second, %llu keyframes after the first: built "
+              "off the frame, %.0f ms of building, %.1f ms of it on the frame's thread (%d done "
+              "before their tick, %d made at it), the frames' median %.1f ms and slowest %.1f ms "
+              "(%d over 50 ms); built in the frame, %.0f ms, %.1f ms on the frame's thread, the "
+              "frames' median %.1f ms and slowest %.1f ms (%d over 50 ms); the crate at (%.3f, "
+              "%.3f, %.3f), %d of %zu frames' state hashes differ\n",
+              static_cast<unsigned long long>(off.keyframes - 1), off.build_ms, off.frame_ms,
+              off.built_off, off.settled, medOff, mostOff, overOff, in.build_ms, in.frame_ms, medIn,
+              mostIn, overIn, off.end.position.x, off.end.position.y, off.end.position.z, differ,
+              off.hashes.size());
+  EXPECT_GE(in.keyframes, 2u) << "the front grew the sea";
+  EXPECT_EQ(off.keyframes, in.keyframes);
+  EXPECT_EQ(differ, 0);
+  EXPECT_EQ(off.end.position.x, in.end.position.x);
+  EXPECT_EQ(off.end.position.z, in.end.position.z);
+  EXPECT_EQ(off.built_off + off.settled, static_cast<int>(off.keyframes) - 1)
+      << "every keyframe after the first was built off the frame";
+  EXPECT_GE(off.built_off, 1) << "the pool built one before its tick came";
+  EXPECT_GT(in.frame_ms, 0.0);
+  EXPECT_DOUBLE_EQ(in.frame_ms, in.build_ms) << "in the frame: all on the frame's thread";
+  // Off the frame: only what a keyframe made at its tick finished there (none built before it).
+  if (off.settled == 0)
+    EXPECT_EQ(off.frame_ms, 0.0);
+  EXPECT_LT(off.frame_ms, 0.5 * in.frame_ms);
+}
+
+// F4: the fronts where each thing is. A storm walks in from the west, time-lapsed by 15, over a
+// 2 km world with a lake: its gust front reaches the world's west end first, there raising the
+// waves the bodies float on (the physics sea's ripples, through the fronts the water reads) and
+// pushing a light body (the air, read at each body), and the east end some 12 s later, as the
+// storm walks the 1800 m between them. Before, the water read the front at the weather's centre
+// only, so both ends' waves rose together.
+const char *kStormWideLake = R"(
+scene:
+  physics: { gravity: [0, 0, 0] }
+  wind: { speed: 6, dir: 0, gustiness: 0 }
+  nodes:
+    - node: terrain
+      source:
+        heightfield:
+          size: 2000
+          resolution: 101
+          layers:
+            - { kind: dome, amplitude: -30, radius: 1100 }
+      body: static
+    - node: water
+      type: water
+      ground: terrain
+      level: 0
+      wave_amp: 0.3
+      body: {}
+    - node: west
+      source: { sphere: { radius: 0.5 } }
+      transform: { position: [-900, 0, 40] }
+      body: { mass: 1 }
+    - node: east
+      source: { sphere: { radius: 0.5 } }
+      transform: { position: [900, 0, 40] }
+      body: { mass: 1 }
+)";
+
+TEST(AriadneSceneWeather, AFrontAtOneEndOfTheWorldReachesTheWavesAndBodiesThereFirst) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const LoadResult r = storm_scene(-2400.0, 0.0, 15.0, true, kStormWideLake);
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+  ASSERT_TRUE(w && w->water("water"));
+  const WaterRuntime &water = *w->water("water");
+  SceneClockDriver clock(app, resolved_clock(r.scene));
+  w->follow(app.world_clock());
+  // When each end's waves first rise a fifth over the wind the sea grows toward (the ripples'
+  // ratio), and when each end's ball first goes faster than 9 m/s (the plain wind carries it at
+  // up to 6).
+  double waves[2] = {-1.0, -1.0}, bodies[2] = {-1.0, -1.0};
+  double ratioAtFirst[2] = {0.0, 0.0}; // both ends' ratios when the west's waves first rose
+  const double xs[2] = {-900.0, 900.0};
+  const char *names[2] = {"west", "east"};
+  while (app.world_clock().t() < 24.0) {
+    clock.drive(0.137);
+    w->follow(app.world_clock());
+    const double t = app.world_clock().t();
+    const std::shared_ptr<const cvc::ocean::sea_surface> sea = water.sea();
+    ASSERT_TRUE(sea && sea->forcing() && sea->forcing()->fronts) << "the sea reads the fronts";
+    const std::shared_ptr<const cvc::ocean::sea_fronts> fr =
+        sea->forcing()->fronts->at(w->world().field_time());
+    for (int e = 0; e < 2; ++e) {
+      const double ratio =
+          fr ? cvc::algo::front_wind_ratio(fr->cells, fr->ux, fr->uy, fr->ref, xs[e], 0.0) : 1.0;
+      if (waves[e] < 0.0 && ratio > 1.2) {
+        waves[e] = t;
+        if (e == 0)
+          for (int k = 0; k < 2; ++k)
+            ratioAtFirst[k] =
+                fr ? cvc::algo::front_wind_ratio(fr->cells, fr->ux, fr->uy, fr->ref, xs[k], 0.0)
+                   : 1.0;
+      }
+      const cvc::physics::body_state b = w->world().state(w->body(names[e]));
+      if (bodies[e] < 0.0 && b.linear_velocity.x > 9.0)
+        bodies[e] = t;
+    }
+  }
+  std::printf("[storm] a front walking east over a 2 km world: the waves rise at the west end at "
+              "%.2f s (ratio %.2f there, %.2f at the east end), at the east end at %.2f s; a light "
+              "body passes 9 m/s at the west end at %.2f s, at the east end at %.2f s\n",
+              waves[0], ratioAtFirst[0], ratioAtFirst[1], waves[1], bodies[0], bodies[1]);
+  ASSERT_GT(waves[0], 0.0) << "the front reached the west end's waves";
+  ASSERT_GT(waves[1], 0.0) << "and then the east end's";
+  EXPECT_GT(waves[1] - waves[0], 8.0) << "1800 m at the storm's 146 m/s";
+  EXPECT_EQ(ratioAtFirst[1], 1.0) << "the east end's waves untouched while the west's rose";
+  ASSERT_GT(bodies[0], 0.0);
+  ASSERT_GT(bodies[1], 0.0);
+  EXPECT_GT(bodies[1] - bodies[0], 8.0);
+  // The waves and the bodies feel the same front: they rise within a few seconds of each other.
+  EXPECT_LT(std::fabs(bodies[0] - waves[0]), 4.0);
 }
 
 // The storm wind's peak is a live key, weather.gust_front (the Weather panel's Storm wind). A
@@ -7872,7 +9292,7 @@ namespace {
 struct mover_pass {
   double closest = 1e9, car_x = 0.0, avatar_moved = 0.0;
 };
-mover_pass pass_avatar(bool avoid) {
+mover_pass pass_avatar(bool avoid, bool brake = true) {
   LoadResult r = load_vehicles(kAvoid);
   EXPECT_TRUE(r.ok) << r.error;
   cvc::app app;
@@ -7883,6 +9303,7 @@ mover_pass pass_avatar(bool avoid) {
     return out;
   WorldVehicles *v = w->vehicles();
   v->set_avoid(avoid);
+  v->set_brake_for_people(brake);
   v->set_wander(false);
   w->sync(&warnings);
   entity_spec a;
@@ -7916,19 +9337,25 @@ mover_pass pass_avatar(bool avoid) {
 } // namespace
 
 // The navigators steer around the avatars (section 18.4): a car on nav@1 swings past a person
-// standing in its lane and drives on to its goal, where without avoiding it drives into them.
+// standing in its lane and drives on to its goal. Not steering around them, it brakes for them
+// (OW7c) and stops short; doing neither, it drives into them.
 TEST(AriadneOneWorld, ANavigatedCarSteersAroundAnAvatar) {
   REQUIRE_YAML();
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
-  const mover_pass on = pass_avatar(true), off = pass_avatar(false);
+  const mover_pass on = pass_avatar(true), braking = pass_avatar(false),
+                   off = pass_avatar(false, false);
   std::printf("  past an avatar: avoiding, closest %.2f m, the car ends at x %.1f, the avatar "
-              "moved %.2f m; not avoiding, %.2f m, x %.1f, moved %.2f m\n",
-              on.closest, on.car_x, on.avatar_moved, off.closest, off.car_x, off.avatar_moved);
+              "moved %.2f m; braking alone, %.2f m, x %.1f, moved %.2f m; neither, %.2f m, x "
+              "%.1f, moved %.2f m\n",
+              on.closest, on.car_x, on.avatar_moved, braking.closest, braking.car_x,
+              braking.avatar_moved, off.closest, off.car_x, off.avatar_moved);
   EXPECT_LT(on.car_x, -20.0) << "the car got past";
   EXPECT_GT(on.closest, 2.0) << "with room to spare";
   EXPECT_LT(on.avatar_moved, 0.1) << "and never touched the avatar";
-  EXPECT_GT(off.avatar_moved, on.avatar_moved + 0.5) << "without avoiding, it drove into them";
+  EXPECT_GT(braking.car_x, 0.0) << "braking alone, it stopped short of them";
+  EXPECT_LT(braking.avatar_moved, 0.1) << "and never touched them";
+  EXPECT_GT(off.avatar_moved, on.avatar_moved + 0.5) << "doing neither, it drove into them";
 }
 
 // Generic entities (section 18.4): a participant gets into a vehicle and drives it with its
@@ -8095,10 +9522,10 @@ scene:
       body: static
 )";
 
-LoadResult load_drivable() {
+LoadResult load_drivable(const std::string &text = kDrivable) {
   cvc::app app;
   register_world_block(app);
-  LoadResult r = load_string(app, kDrivable);
+  LoadResult r = load_string(app, text);
   if (r.ok)
     if (const Value *world = find_world_block(r)) {
       world_rules rules = default_world_rules();
@@ -8383,6 +9810,178 @@ TEST(AriadneWorldGym, FleetBench) {
       fleet_doc_bench(bundle ? bundle : "", n, keys, 50);
 }
 
+// D3 (FLEETS_AND_NIGHT_ROADMAP.md) as OW7's first part: a world_worker steps the scene's world in a
+// local server-role holon on a thread of its own, its clock tick for tick behind the host's. It
+// runs the steps the host's own follow() would: the same vehicles at the same poses, bit for bit,
+// through a restart (the clock back to tick 0); what they publish, the host's thread writes.
+TEST(AriadneWorldWorker, StepsTheWorldAsTheHostsFollowWould) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "a holon's world needs Jolt";
+  if (!world_worker::available())
+    GTEST_SKIP() << "no threads: the world steps on its host's frame";
+  std::string doc = fleet_bench_doc("");
+  const std::string arch = "      humvee: { vehicle: humvee, controllers: [nav@1, none] }\n";
+  doc.insert(
+      doc.find(arch) + arch.size(),
+      "    start:\n"
+      "      - { fleet: kin, archetype: humvee, plant: kinematic, count: 24, spawn: opposed, "
+      "seed: 3, rally: { count: 4 }, policy: builtin, keys: all }\n"
+      "      - { fleet: rig, archetype: humvee, plant: jolt, count: 4, seed: 5, "
+      "policy: builtin, keys: summary }\n");
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  const fs::path path = write_doc("world_worker", doc);
+  struct result {
+    std::vector<entity_info> ents;
+    std::string stats, x0;
+    std::uint64_t steps = 0;
+    int captures = 0;
+  };
+  const auto go = [&](bool threaded) {
+    result r;
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    art.drain(); // anchors the world on the clock
+    SceneWorld *w = art.scene_world();
+    if (!w || !w->vehicles()) {
+      ADD_FAILURE() << "no world";
+      return r;
+    }
+    art.set_world_external(true); // this test steps it: here, or on the worker
+    cvc::world_clock &wc = app.world_clock();
+    std::atomic<int> captures{0};
+    std::unique_ptr<world_worker> ww;
+    if (threaded) {
+      world_worker::options o;
+      o.capture = [&captures] { ++captures; };
+      ww = std::make_unique<world_worker>(*w, wc, o);
+      EXPECT_TRUE(w->deferred());
+      EXPECT_EQ(ww->local_holon().tick(), wc.tick());
+    }
+    const auto tick = [&] {
+      wc.advance_ticks(cvc::kSimTickQuanta);
+      if (ww) {
+        EXPECT_TRUE(ww->wait_caught_up(60.0)) << ww->error();
+        world_worker::frame_lock held = ww->lock();
+        w->publish_due();
+        art.drain();
+      } else {
+        w->follow(wc);
+        art.drain();
+      }
+    };
+    for (int i = 0; i < 20; ++i)
+      tick();
+    const std::string key = "entities." + std::to_string(w->vehicles()->entities().at(0).id);
+    r.x0 = read_or<std::string>(app, key + ".x", "");
+    if (ww) { // the restart, as sim.restart makes it: the clock back to 0, the world rebuilt and
+      world_worker::frame_lock held = ww->lock(); // anchored at once on the holon's clock
+      art.restart_world();
+    } else {
+      art.restart_world();
+      w->follow(wc); // anchored at once, as the worker anchors it
+    }
+    for (int i = 0; i < 20; ++i)
+      tick();
+    r.ents = w->vehicles()->entities();
+    r.stats = read_or<std::string>(app, "physics.stats.vehicles", "");
+    if (ww) {
+      EXPECT_EQ(ww->error(), "");
+      r.steps = ww->steps();
+      r.captures = captures.load();
+      ww.reset();
+      EXPECT_FALSE(w->deferred()); // handed back synchronous
+    }
+    return r;
+  };
+  const result plain = go(false), threaded = go(true);
+  ASSERT_EQ(plain.ents.size(), 28u);
+  ASSERT_EQ(threaded.ents.size(), plain.ents.size());
+  for (std::size_t i = 0; i < plain.ents.size(); ++i) {
+    const entity_info &a = plain.ents[i], &b = threaded.ents[i];
+    EXPECT_EQ(a.id, b.id);
+    EXPECT_TRUE(a.placed && b.placed) << a.id;
+    EXPECT_EQ(a.x, b.x) << a.id; // bit for bit
+    EXPECT_EQ(a.y, b.y) << a.id;
+    EXPECT_EQ(a.yaw, b.yaw) << a.id;
+    EXPECT_EQ(a.speed, b.speed) << a.id;
+  }
+  EXPECT_NE(plain.x0, "");
+  EXPECT_EQ(threaded.x0, plain.x0); // keys: all, written on this thread by publish_due
+  EXPECT_EQ(threaded.stats, plain.stats);
+  EXPECT_EQ(threaded.steps, 40u * cvc::kSimTickQuanta);
+  EXPECT_GE(threaded.captures, static_cast<int>(threaded.steps));
+}
+
+// A scene's clock: { max_lag } on the frame's thread (every single-threaded host, native or
+// browser): the catch-up one frame may run, at 1x and growing with the speed, the rest of a
+// stall dropped and said. Unset, the clock keeps the catch-up its host gave it.
+TEST(AriadneSceneWorld, TheScenesMaxLagIsTheCatchUpAFrameMayRun) {
+  const auto stall = [](double max_lag, double scale) {
+    cvc::app app;
+    SceneClock c;
+    c.present = true;
+    c.scale = scale;
+    c.max_lag = max_lag;
+    SceneClockDriver clock(app, c);
+    clock.drive(0.0);        // binds the clock
+    return clock.drive(1.0); // a frame a second late
+  };
+  const cvc::world_clock::step_result at1 = stall(0.1, 1.0);
+  EXPECT_EQ(at1.steps, 12) << "0.1 s at 120 Hz";
+  EXPECT_EQ(at1.steps + at1.dropped_steps, 120u);
+  const cvc::world_clock::step_result fast = stall(0.1, 3.6);
+  EXPECT_EQ(fast.steps, 48) << "four times as many at 3.6x";
+  EXPECT_GT(fast.dropped_steps, 0u);
+  EXPECT_EQ(stall(0.0, 1.0).steps, cvc::world_clock::config{}.max_steps_per_advance)
+      << "unset: the clock's own";
+}
+
+// The same max_lag on a worker: how far the world may trail its clock before behind() tells the
+// host to hold its clock, growing with the speed. A lag that is no catch-up is refused, and the
+// world stays on its host's thread; so does every world in a build without threads.
+TEST(AriadneWorldWorker, TheWorldMayTrailItsClockByMaxLag) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "a holon's world needs Jolt";
+  LoadResult r = fresh_load(kScene);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", nullptr);
+  ASSERT_NE(w, nullptr);
+  cvc::world_clock &wc = app.world_clock();
+  if (!world_worker::available()) {
+    EXPECT_THROW({ world_worker none(*w, wc); }, std::runtime_error);
+    EXPECT_FALSE(w->deferred());
+    GTEST_SKIP() << "no threads: the world steps on its host's frame";
+  }
+  for (const double bad : {0.0, -1.0, cvc::kSimCatchupMax + 1.0, std::nan("")}) {
+    world_worker::options o;
+    o.max_lag = bad;
+    EXPECT_THROW({ world_worker refused(*w, wc, o); }, std::runtime_error) << bad;
+    EXPECT_FALSE(w->deferred()) << "a refused worker leaves the world on its host";
+  }
+  world_worker::options o;
+  o.max_lag = 0.05;
+  world_worker ww(*w, wc, o);
+  EXPECT_EQ(ww.max_lag_quanta(), 6u) << "0.05 s at 120 Hz";
+  {
+    const world_worker::frame_lock held = ww.lock(); // the worker steps nothing while it is held
+    wc.advance_ticks(5);
+    EXPECT_EQ(ww.lag(), 5u);
+    EXPECT_FALSE(ww.behind());
+    wc.advance_ticks(1);
+    EXPECT_TRUE(ww.behind()) << "6 quanta behind: the host holds its clock";
+    wc.set_scale(3.6);
+    EXPECT_EQ(ww.max_lag_quanta(), 24u) << "four times as many at 3.6x";
+    EXPECT_FALSE(ww.behind());
+  }
+  EXPECT_TRUE(ww.wait_caught_up(60.0)) << ww.error();
+  EXPECT_EQ(ww.lag(), 0u);
+  EXPECT_EQ(ww.steps(), 6u);
+}
+
 TEST(AriadneWorldGym, KinematicBoxesTouchWhenTheyOverlap) {
   REQUIRE_YAML();
   // Two kinematic boxes make no contact in the physics world: entities() finds their overlaps
@@ -8548,6 +10147,112 @@ TEST(AriadneOneWorld, AClientRunsTheVehicleItDrivesAsTheWorldDoes) {
   EXPECT_LT(worst, 0.01) << "step for step";
 }
 
+// A kinematic vehicle placed from the relay's samples mid-turn (OW5r): every 4 ticks, as the holon
+// places it, mostly part-way through a navigator tick (12 steps). The relay's box goes on a line
+// between the bicycle's boxes at the tick's ends, its yaw too, so the sample's yaw rate gives the
+// whole tick; a model placed from it turns through the rest of the tick, and its bicycle starts
+// the next tick at the relay's heading. Placed without it (a relay before OW5n), its box goes
+// straight to the tick's end and its next tick starts at the heading the sample had, off by the
+// rest of the tick's turn. The gap a sample finds is measured, through the turns.
+TEST(AriadneOneWorld, AClientPlacesAKinematicVehicleFromSamplesMidTurn) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  cvc::app app;
+  register_world_block(app);
+  LoadResult r = load_string(app, kKinematicDrivable);
+  ASSERT_TRUE(r.ok) << r.error;
+  {
+    const Value *world = find_world_block(r);
+    ASSERT_NE(world, nullptr);
+    world_rules rules = default_world_rules();
+    ASSERT_EQ(parse_world_block(*world, rules), "");
+    r.scene.vehicles = rules.vehicles;
+  }
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+  ASSERT_NE(w, nullptr);
+  WorldVehicles &v = *w->vehicles();
+  w->sync(&warnings);
+  const std::uint64_t id = spawn_kind(v, "humvee", -40.0, 0.0);
+  holon h(holon_role::server, one_world_holon());
+  std::string why;
+  ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
+  cvc::physics::body_state feet;
+  feet.position = {-40.0, 3.0, 0.0};
+  h.add_participant("ann", false, feet);
+  for (int i = 0; i < 30; ++i)
+    h.advance(1.0 / 60.0);
+  ASSERT_TRUE(h.get_in("ann", id, &why)) << why;
+  const double dt = h.clock().fixed_dt();
+  for (int i = 0; i < 20; ++i)
+    h.advance(dt);
+  cvc::ariadne::kinematic_drive k;
+  ASSERT_TRUE(v.kinematics(id, k));
+  // Through the pose stream, as a client gets it (its angular velocity since OW5n).
+  pose_stream_encoder enc;
+  pose_stream_decoder dec;
+  const auto sample = [&]() {
+    pose_subject s;
+    s.pid = "ann";
+    s.state = h.state("ann");
+    const cvc::pose_snapshot snap = enc.encode(h.tick(), {s}, 0);
+    enc.commit();
+    std::vector<pose_sample> got;
+    EXPECT_TRUE(dec.decode(snap, got));
+    return got.empty() ? cvc::physics::body_state{} : got.front().state;
+  };
+  const auto spinless = [](cvc::physics::body_state s) {
+    s.angular_velocity = {};
+    return s;
+  };
+  cvc::physics::body_state now = sample();
+  cvc::ariadne::kinematic_vehicle spun = cvc::ariadne::kinematic_vehicle_at(k, now, h.tick(), dt);
+  cvc::ariadne::kinematic_vehicle straight =
+      cvc::ariadne::kinematic_vehicle_at(k, spinless(now), h.tick(), dt);
+  double worst_spun = 0.0, worst_straight = 0.0, fastest_turn = 0.0;
+  int mid_tick = 0, samples = 0;
+  for (int step = 0; step < 720; ++step) {
+    avatar_intent in;
+    in.steer = step < 120 ? 0.0 : step < 360 ? 0.6 : step < 480 ? -1.0 : 0.3;
+    in.throttle = 1.0;
+    in.brake = 0.0;
+    h.set_intent("ann", in);
+    const std::uint64_t before = h.tick();
+    h.advance(dt);
+    for (std::uint64_t t = before + 1; t <= h.tick(); ++t) {
+      cvc::ariadne::kinematic_vehicle_step(spun, k, t, dt);
+      command_after(spun, k, in, dt);
+      cvc::ariadne::kinematic_vehicle_step(straight, k, t, dt);
+      command_after(straight, k, in, dt);
+    }
+    if (h.tick() % 4 != 0)
+      continue;
+    // The gap the sample finds, then the model placed from it with the command for the next tick.
+    const cvc::physics::body_state relay = h.state("ann");
+    fastest_turn = std::max(fastest_turn, std::fabs(relay.angular_velocity.z));
+    worst_spun = std::max(
+        worst_spun, std::hypot(spun.box[0] - relay.position.x, spun.box[1] - relay.position.y));
+    worst_straight = std::max(worst_straight, std::hypot(straight.box[0] - relay.position.x,
+                                                         straight.box[1] - relay.position.y));
+    ++samples;
+    now = sample();
+    spun = cvc::ariadne::kinematic_vehicle_at(k, now, h.tick(), dt);
+    straight = cvc::ariadne::kinematic_vehicle_at(k, spinless(now), h.tick(), dt);
+    if (spun.sub != k.tick_steps)
+      ++mid_tick;
+    command_after(spun, k, in, dt);
+    command_after(straight, k, in, dt);
+  }
+  std::printf("  OW5R a kinematic Humvee placed from %d samples (%d mid-tick), turning at up to "
+              "%.2f rad/s: %.4f m off at a sample with the sample's yaw rate, %.4f m without\n",
+              samples, mid_tick, fastest_turn, worst_spun, worst_straight);
+  EXPECT_GT(fastest_turn, 0.3) << "it turned";
+  EXPECT_GT(mid_tick, samples / 2) << "most samples fall part-way through a tick";
+  EXPECT_LT(worst_spun, 0.6 * worst_straight) << "the rest of the tick's turn";
+  EXPECT_LT(worst_spun, 0.01);
+}
+
 namespace {
 // A world whose ground the room scene cannot carry: a 1 m dome of terrain (a heightfield) over a
 // flat slab, which it can.
@@ -8642,6 +10347,126 @@ TEST(AriadneOneWorld, AClientBuildsTheWorldFromTheRelaysDocument) {
   EXPECT_NE(differs.status.find("SHA-256"), std::string::npos) << differs.status;
   EXPECT_NEAR(differs.z, 0.0, 0.1) << "not the relay's document: the room scene's statics";
   std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// A world pack (OW5k, section 12): a directory with an index of its files' SHA-256 and sizes. A
+// client that does not ship the relay's document finds it there by the hash the room names, and
+// builds the same world from it. A pack whose files do not match its index is refused, whatever
+// it holds.
+TEST(AriadneOneWorld, AClientFindsTheRelaysDocumentInAWorldPack) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "cvc_ow5k_world_pack";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  const fs::path pack = dir / "pack";
+  fs::create_directories(pack / "worlds");
+  {
+    std::ofstream out(pack / "worlds" / "dome.ari", std::ios::binary);
+    out << kDomeWorld;
+  }
+  {
+    std::ofstream out(pack / "README.txt", std::ios::binary);
+    out << "the dome, as the relay runs it\n";
+  }
+  const std::string sha = conference::file_sha256((pack / "worlds" / "dome.ari").string());
+  ASSERT_EQ(write_world_pack_index(pack.string()), 2u);
+  {
+    const world_pack p(pack.string());
+    ASSERT_EQ(p.entries().size(), 2u);
+    EXPECT_EQ(p.entries()[0].path, "README.txt") << "sorted by path";
+    EXPECT_EQ(p.entries()[1].path, "worlds/dome.ari");
+    EXPECT_EQ(p.entries()[1].sha256, sha);
+    EXPECT_EQ(p.entries()[1].size, std::string(kDomeWorld).size());
+    const std::string found = p.find(sha);
+    EXPECT_TRUE(fs::equivalent(found, pack / "worlds" / "dome.ari"));
+    std::string upper = sha;
+    for (char &c : upper)
+      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    EXPECT_EQ(p.find(upper), found) << "either case";
+    EXPECT_EQ(p.find(std::string(64, '0')), "");
+    std::string why;
+    EXPECT_TRUE(p.verify(&why)) << why;
+  }
+
+  // The room names a document this client does not ship (no such stock world here).
+  cvc::app app;
+  register_world_block(app);
+  const std::string room = "dome";
+  conference::write_room_world_source(app, room, {"cvc://worlds/ow5k-unshipped-dome.ari", sha});
+  const auto pump = [&](world_replica &w) {
+    for (int i = 0; i < 5 && !w.ready(); ++i)
+      w.pump(app, room);
+  };
+  {
+    world_replica none;
+    pump(none);
+    EXPECT_FALSE(none.ready()) << none.status();
+    EXPECT_NE(none.status().find("not here"), std::string::npos) << none.status();
+  }
+  world_replica packed;
+  packed.add_pack((dir / "elsewhere").string()); // not a pack: passed over
+  packed.add_pack(pack.string());
+  pump(packed);
+  std::printf("  from a world pack: %s (%zu statics)\n", packed.status().c_str(),
+              packed.statics().size());
+  ASSERT_TRUE(packed.ready()) << packed.status();
+  EXPECT_NE(packed.status().find("from a world pack"), std::string::npos) << packed.status();
+  EXPECT_FALSE(packed.statics().empty()) << "the dome's terrain";
+
+  // A file that is not what the index says: the pack is refused, and the replica says why.
+  {
+    std::ofstream out(pack / "README.txt", std::ios::binary | std::ios::app);
+    out << "edited\n";
+  }
+  {
+    std::string why;
+    EXPECT_FALSE(world_pack(pack.string()).verify(&why));
+    EXPECT_NE(why.find("README.txt"), std::string::npos) << why;
+  }
+  world_replica tampered;
+  tampered.add_pack(pack.string());
+  pump(tampered);
+  EXPECT_FALSE(tampered.ready());
+  EXPECT_NE(tampered.status().find("README.txt"), std::string::npos) << tampered.status();
+
+  // Indexes it refuses: a path out of the pack, a bad hash, no index at all.
+  const fs::path bad = dir / "bad";
+  fs::create_directories(bad);
+  const auto index = [&](const std::string &text) {
+    std::ofstream out(bad / world_pack::kIndex, std::ios::binary | std::ios::trunc);
+    out << text;
+  };
+  index(sha + " 10 ../outside.ari\n");
+  EXPECT_THROW(world_pack(bad.string()), std::runtime_error) << "a path out of the pack";
+  index("abc 10 a.ari\n");
+  EXPECT_THROW(world_pack(bad.string()), std::runtime_error) << "not a SHA-256";
+  index("# only a comment\n\n");
+  EXPECT_TRUE(world_pack(bad.string()).entries().empty());
+  EXPECT_THROW(world_pack((dir / "elsewhere").string()), std::runtime_error) << "no pack there";
+
+  // CVC_WORLD_PACKS names packs as PATH names directories.
+#ifdef _WIN32
+  _putenv_s("CVC_WORLD_PACKS", "C:/packs/a;;C:/packs/b");
+  const std::vector<std::string> want{"C:/packs/a", "C:/packs/b"};
+#else
+  setenv("CVC_WORLD_PACKS", "/packs/a::/packs/b", 1);
+  const std::vector<std::string> want{"/packs/a", "/packs/b"};
+#endif
+  EXPECT_EQ(world_pack_dirs_from_env(), want);
+  {
+    world_replica from_env;
+    EXPECT_EQ(from_env.packs(), want);
+  }
+#ifdef _WIN32
+  _putenv_s("CVC_WORLD_PACKS", "");
+#else
+  unsetenv("CVC_WORLD_PACKS");
+#endif
+  EXPECT_TRUE(world_pack_dirs_from_env().empty());
   fs::remove_all(dir, ec);
 }
 
@@ -8882,6 +10707,323 @@ TEST(AriadneOneWorld, AClientFollowsTheRelaysWorldSwitch) {
   fs::remove_all(dir, ec);
 }
 
+// A joiner on a generated world (ARISRV_SCENES SC1): the server holon runs the document's world
+// (attach_world), and an avatar spawn point puts the joiner's feet on the terrain there, where the
+// old ring put every joiner at z = 0 whatever the ground's height. Two seconds later it still
+// stands there: not fallen through, not stuck inside.
+TEST(AriadneOneWorld, AJoinerStandsOnAGeneratedWorldsGround) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  w->sync(&warnings);
+  // A place whose ground is well away from z = 0 (and from the ball at (3, -4)).
+  const auto first_static = [&](double x, double y) {
+    const std::optional<cvc::physics::ray_hit> h =
+        w->world().raycast({x, y, 400.0}, {x, y, -400.0});
+    return h ? h->point.z : std::nan("");
+  };
+  double px = 0.0, py = 0.0, ground = 0.0;
+  for (int k = 0; k < 81 && std::fabs(ground) < 1.0; ++k) {
+    px = -80.0 + 20.0 * (k % 9);
+    py = -80.0 + 20.0 * (k / 9);
+    ground = first_static(px, py);
+    if (!std::isfinite(ground))
+      ground = 0.0;
+  }
+  ASSERT_GT(std::fabs(ground), 1.0) << "a world whose ground is not all at z = 0";
+
+  holon h(holon_role::server, one_world_holon());
+  std::string why;
+  ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
+  spawn_rules spawns;
+  spawns.points.push_back({px, py, 0.0, -1, "avatar", ""});
+  h.set_avatar_spawns(spawns);
+  const cvc::physics::body_state s = h.spawn_for("walker");
+  EXPECT_NEAR(s.position.z, ground + 0.05, 1e-3) << "its feet on the ground";
+  h.add_participant("walker", false, s);
+  for (int i = 0; i < 120; ++i)
+    h.advance(1.0 / 60.0);
+  const cvc::physics::vec3 at = h.state("walker").position;
+  std::printf("  spawned at (%.0f, %.0f): the ground is at z %.2f, and the walker stands at z %.2f "
+              "after 2 s (the old ring put every joiner at z 0)\n",
+              px, py, ground, at.z);
+  EXPECT_NEAR(at.z, ground, 0.3) << "standing on it";
+  EXPECT_NEAR(at.x, px, 0.5);
+  EXPECT_NEAR(at.y, py, 0.5);
+}
+
+// Everyone respawns on a world change (ARISRV_SCENES SC1): a Regenerate under a walker who has
+// walked away from the spawn point puts it back there, on the new world's ground, at the next
+// step. Without it the walker would stay where it was (or fall onto the new ground there).
+TEST(AriadneOneWorld, ARegenerateRespawnsEveryoneOnTheNewGround) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  w->sync(&warnings);
+  const auto first_static = [&](double x, double y) {
+    const std::optional<cvc::physics::ray_hit> h =
+        w->world().raycast({x, y, 400.0}, {x, y, -400.0});
+    return h ? h->point.z : std::nan("");
+  };
+  const double px = 40.0, py = -40.0; // the spawn point
+  const double qx = -40.0, qy = 40.0; // where the walker is when the world changes
+  const double ground_q = first_static(qx, qy);
+  ASSERT_TRUE(std::isfinite(ground_q));
+
+  holon h(holon_role::server, one_world_holon());
+  std::string why;
+  ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
+  spawn_rules spawns;
+  spawns.points.push_back({px, py, 0.0, -1, "avatar", ""});
+  h.set_avatar_spawns(spawns);
+  cvc::physics::body_state there;
+  there.position = {qx, qy, ground_q + 0.05};
+  h.add_participant("walker", false, there);
+  for (int i = 0; i < 30; ++i)
+    h.advance(1.0 / 60.0);
+  const cvc::physics::vec3 before = h.state("walker").position;
+  ASSERT_NEAR(before.x, qx, 0.5) << "it stays where it was put while the world doesn't change";
+  ASSERT_NEAR(before.y, qy, 0.5);
+
+  const double ground_old = first_static(px, py); // nobody stands there yet
+  ASSERT_TRUE(std::isfinite(ground_old));
+  const std::uint64_t ground_was = w->ground_rev();
+  cvc::world::generated_world_params p;
+  ASSERT_TRUE(w->generated_params("world", p));
+  p.seed = 9;
+  ASSERT_TRUE(w->follow_generated("world", p, &warnings)) << "a new world from seed 9";
+  for (int i = 0; i < 6; ++i)
+    h.advance(1.0 / 60.0);
+  EXPECT_GT(w->ground_rev(), ground_was) << "the new world's ground went in";
+  // The ground under the spawn point now, past the walker standing on it (a ray from above hits
+  // its head first).
+  double ground_p = 0.0;
+  ASSERT_TRUE(h.ground_at(px, py, 400.0, ground_p));
+  EXPECT_GT(std::fabs(ground_p - ground_old), 0.5) << "seed 9's ground differs there";
+  const cvc::physics::vec3 at = h.state("walker").position;
+  std::printf("  the walker was at (%.0f, %.0f, %.2f); after the Regenerate it is at "
+              "(%.1f, %.1f, %.2f), the spawn point, whose ground went from z %.2f to %.2f\n",
+              before.x, before.y, before.z, at.x, at.y, at.z, ground_old, ground_p);
+  EXPECT_NEAR(at.x, px, 0.5) << "back at the spawn point";
+  EXPECT_NEAR(at.y, py, 0.5);
+  EXPECT_NEAR(at.z, ground_p, 0.3) << "on the new ground there";
+}
+
+// ... and a switch to another of the scene's worlds: the walker on the slab respawns at the spawn
+// point on the dome's top, where the slab's ground has gone from the world.
+TEST(AriadneOneWorld, AWorldSwitchRespawnsEveryoneOnItsGround) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "cvc_sc1_switch_respawn";
+  fs::create_directories(dir);
+  const fs::path doc = dir / "two.ari";
+  {
+    std::ofstream out(doc, std::ios::binary);
+    out << kTwoWorlds;
+  }
+  cvc::app app;
+  register_world_block(app);
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "relay", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  ASSERT_EQ(w->world_on(), "flat");
+  w->sync(&warnings);
+
+  holon h(holon_role::server, one_world_holon());
+  std::string why;
+  ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
+  spawn_rules spawns;
+  spawns.points.push_back({0.0, 0.0, 0.0, -1, "avatar", ""});
+  h.set_avatar_spawns(spawns);
+  cvc::physics::body_state there;
+  there.position = {12.0, 12.0, 0.05}; // on the slab, off the dome's 20 m square
+  h.add_participant("walker", false, there);
+  for (int i = 0; i < 30; ++i)
+    h.advance(1.0 / 60.0);
+  const cvc::physics::vec3 before = h.state("walker").position;
+  ASSERT_NEAR(before.z, 0.0, 0.1) << "standing on the slab";
+  ASSERT_NEAR(before.x, 12.0, 0.5);
+
+  ASSERT_TRUE(w->set_world("dome", &warnings));
+  for (int i = 0; i < 3; ++i)
+    h.advance(1.0 / 60.0);
+  const cvc::physics::vec3 at = h.state("walker").position;
+  std::printf("  on the slab at (%.1f, %.1f, %.2f); switched to the dome: (%.1f, %.1f, %.2f)\n",
+              before.x, before.y, before.z, at.x, at.y, at.z);
+  EXPECT_NEAR(at.x, 0.0, 0.5) << "at the spawn point";
+  EXPECT_NEAR(at.y, 0.0, 0.5);
+  EXPECT_NEAR(at.z, 1.0, 0.15) << "on the dome's top, not falling from where the slab was";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// ... and a driver's drive ends with the world: out of the humvee, it respawns at the spawn point
+// on the new world's deck like everyone else (ARISRV_SCENES 3.1: "seats and drives end").
+TEST(AriadneOneWorld, AWorldSwitchEndsADriveAndRespawnsTheDriver) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  // The square, and a second world: a deck 2 m up.
+  LoadResult r = load_drivable(std::string(kDrivable) + R"(    - node: deck
+      world: deck
+      source: { box: { size: [160, 160, 1] } }
+      transform: { position: [0, 0, 1.5] }
+      body: static
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+  ASSERT_NE(w, nullptr);
+  ASSERT_EQ(w->world_on(), "square");
+  WorldVehicles &v = *w->vehicles();
+  w->sync(&warnings);
+  const std::uint64_t id = spawn_kind(v, "humvee", -40.0, 0.0);
+  holon h(holon_role::server, one_world_holon());
+  std::string why;
+  ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
+  spawn_rules spawns;
+  spawns.points.push_back({10.0, 20.0, 0.0, -1, "avatar", ""});
+  h.set_avatar_spawns(spawns);
+  cvc::physics::body_state feet;
+  feet.position = {-40.0, 3.0, 0.0};
+  h.add_participant("ann", false, feet);
+  for (int i = 0; i < 30; ++i)
+    h.advance(1.0 / 60.0);
+  ASSERT_TRUE(h.get_in("ann", id, &why)) << why;
+  for (int i = 0; i < 10; ++i)
+    h.advance(1.0 / 60.0);
+  ASSERT_EQ(h.drives("ann"), id);
+
+  ASSERT_TRUE(w->set_world("deck", &warnings));
+  for (int i = 0; i < 3; ++i)
+    h.advance(1.0 / 60.0);
+  const cvc::physics::vec3 at = h.state("ann").position;
+  std::printf("  driving the humvee at (-40, 0) on the square; switched to the deck: drives %llu, "
+              "at (%.1f, %.1f, %.2f)\n",
+              static_cast<unsigned long long>(h.drives("ann")), at.x, at.y, at.z);
+  EXPECT_EQ(h.drives("ann"), 0u) << "the drive ended";
+  EXPECT_NEAR(at.x, 10.0, 0.5) << "at the spawn point";
+  EXPECT_NEAR(at.y, 20.0, 0.5);
+  EXPECT_NEAR(at.z, 2.0, 0.2) << "on the deck";
+}
+
+// A lab joined to a relay that runs the same generated_world node (ARIADNE_WORLDS section 18.8,
+// GB5): it makes the world the relay's world_on names, its Regenerate goes to the relay (here none
+// answers: the call ends unavailable when the client fails its calls, and the panel says so) and
+// makes nothing itself, and the
+// world the relay then makes comes back through world_on. A follow is never sent on. Joined to no
+// relay, or to one that runs no such node, the lab makes its worlds itself.
+TEST(AriadneOneWorld, AJoinedLabShowsTheRelaysWorldAndSendsItsRegenerate) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> lab = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(lab, nullptr);
+  ASSERT_NE(lab->generated_world("world"), nullptr);
+  ASSERT_EQ(lab->generated_world("world")->params.seed, 5u);
+  const auto seed_shown = [&] { return lab->generated_world("world")->params.seed; };
+
+  // The relay's world_on: the same node, from seed 9. Not joined yet, so the lab ignores it.
+  const std::string room = "lab";
+  cvc::world::generated_world_params relay_params;
+  ASSERT_TRUE(lab->generated_params("world", relay_params));
+  relay_params.seed = 9;
+  conference::room_world_on on;
+  on.generated.push_back({"world", relay_params});
+  conference::write_room_world_on(app, room, on);
+  lab->sync(&warnings);
+  EXPECT_EQ(seed_shown(), 5u) << "not joined: its own world";
+
+  // Joined (a room_call_client with no transport: its calls wait until fail_all ends them, as a
+  // lost relay does).
+  cvc::app host;
+  cvc::state_cluster_shard shard(host, "conf", "node");
+  const auto calls = std::make_shared<conference::room_call_client>(shard, room, "ann");
+  conference::room_call_client::install(app, calls);
+  lab->sync(&warnings);
+  EXPECT_EQ(seed_shown(), 9u) << "the relay's world";
+  EXPECT_EQ(val(app, "world.seed"), "9") << "the panel shows it";
+  EXPECT_EQ(val(app, "world.server.status"), "the server's world (seed 9)");
+  EXPECT_EQ(val(app, "world.pending"), "0");
+
+  // Regenerate from seed 11: sent to the relay, not made here.
+  cvc::state::instance(app)("world.seed").value("11");
+  cvc::state::instance(app)("world.request").value("regenerate");
+  lab->sync(&warnings);
+  EXPECT_EQ(seed_shown(), 9u) << "the relay makes it, not the lab";
+  EXPECT_EQ(val(app, "world.server.status"), "asking the server for a new world");
+  calls->fail_all("no relay here");
+  lab->sync(&warnings); // the reply lands
+  EXPECT_EQ(val(app, "world.server.status"), "error: unavailable: no relay here")
+      << val(app, "world.server.status");
+  EXPECT_EQ(val(app, "world.pending"), "1") << "the settings are not the world shown";
+  EXPECT_EQ(seed_shown(), 9u);
+
+  // The relay made it: world_on brings it, and the lab shows it.
+  relay_params.seed = 11;
+  on.generated[0].params = relay_params;
+  conference::write_room_world_on(app, room, on);
+  lab->sync(&warnings);
+  EXPECT_EQ(seed_shown(), 11u);
+  EXPECT_EQ(val(app, "world.pending"), "0");
+  EXPECT_EQ(val(app, "world.server.status"), "the server's world (seed 11)");
+
+  // A follow (SceneWorld::follow_generated, as a client's replica follows) is made here, never
+  // sent on.
+  cvc::world::generated_world_params mine = relay_params;
+  mine.seed = 12;
+  ASSERT_TRUE(lab->follow_generated("world", mine, &warnings));
+  lab->sync(&warnings);
+  EXPECT_EQ(seed_shown(), 12u);
+
+  // Log in as an admin: the password goes and its key is cleared; here the call ends unavailable.
+  cvc::state::instance(app)("world.server.password").value("secret");
+  cvc::state::instance(app)("world.request").value("rcon");
+  lab->sync(&warnings);
+  EXPECT_EQ(val(app, "world.server.password"), "");
+  EXPECT_EQ(val(app, "world.server.status"), "logging in");
+  calls->fail_all("no relay here");
+  lab->sync(&warnings);
+  EXPECT_EQ(val(app, "world.server.status"), "refused: no relay here");
+
+  // A relay that runs no such node: the lab makes its own.
+  on.generated[0].node = "elsewhere";
+  conference::write_room_world_on(app, room, on);
+  cvc::state::instance(app)("world.seed").value("13");
+  cvc::state::instance(app)("world.request").value("regenerate");
+  lab->sync(&warnings);
+  EXPECT_EQ(seed_shown(), 13u);
+
+  // Joined to none: the same.
+  conference::room_call_client::install(app, nullptr);
+  cvc::state::instance(app)("world.request").value("rcon");
+  lab->sync(&warnings);
+  EXPECT_EQ(val(app, "world.server.status"), "not joined to a server");
+  cvc::state::instance(app)("world.seed").value("14");
+  cvc::state::instance(app)("world.request").value("regenerate");
+  lab->sync(&warnings);
+  EXPECT_EQ(seed_shown(), 14u);
+}
+
 // A Regenerate on the relay (OW5f): the params each generated world of the world on was made from
 // go with what it has on, and the client's replica makes the same world from them, a new preset
 // included, so its ground is the relay's new ground to the millimetre where the old one was not.
@@ -9083,6 +11225,39 @@ scene:
       body: static
 )";
 
+// A launch on the dynamicboat plant (OW5j), drivable, on a calm lake: the terrain's 6 m bowl and
+// the water node's water at -1 m over it (about 107 m across, 5 m deep in the middle), no wind and
+// no waves, so the water is still.
+const char *kBoatDrivable = R"(
+world:
+  vehicles:
+    archetypes:
+      launch:
+        plant: dynamicboat:launch
+        controllers: [nav@1, none, external]
+        drivable: true
+scene:
+  physics: {}
+  world: { source: lakeside, cell: 2 }
+  nodes:
+    - node: terrain
+      world: lakeside
+      source:
+        heightfield:
+          size: 300
+          resolution: 151
+          layers:
+            - { kind: dome, amplitude: -6, radius: 40 }
+      body: static
+    - node: water
+      type: water
+      ground: terrain
+      level: -1
+      wind_speed: 0
+      wave_amp: 0
+      body: {}
+)";
+
 // The command the relay sets after a step for a driver's next navigator tick (holon's drive).
 void command_after(cvc::ariadne::dynamic_vehicle &m, const cvc::ariadne::dynamic_drive &k,
                    const avatar_intent &in, double dt) {
@@ -9106,15 +11281,36 @@ void command_after(cvc::ariadne::dynamic_vehicle &m, const cvc::ariadne::dynamic
 struct client_run {
   double worst = 0.0, worst_yaw = 0.0, worst_z = 0.0, worst_tilt = 0.0, climb = 0.0;
   double end_speed = 0.0; // the model's, at the end
+  double heave = 0.0;     // the relay's vehicle's highest less its lowest over the run (m)
+  double phase_z = 0.0;   // the worst height gap of a model given samples SKEW ticks off (m)
+  // worst_yaw and worst_tilt from the second second on: once a model that started at rest (level,
+  // where the relay's hull may be riding a wave) has settled on the vehicle's attitude.
+  double settled_yaw = 0.0, settled_tilt = 0.0;
+  // The worst angle between the driver's pose (the relay's ride) and its vehicle's chassis body:
+  // the pose carries the chassis's attitude (OW5m).
+  double ride_gap = 0.0;
+  // The same for the vehicle's own entry in the relay's stream of the room's entities
+  // (conference::entity_pose_subjects), which every client draws it by.
+  double entity_gap = 0.0;
   cvc::ariadne::dynamic_drive drive;
 };
 
 // A drivable Humvee on PLANT in DOC's world, driven through throttle, a turn, the brake and
 // reverse, against the client's model of it on the same drive axes. ON_GROUND: the model drives on
 // the world's ground as a client building the same document has it (SceneWorld::vehicle_ground),
-// else flat; CHECK: the model must keep to the relay's vehicle.
+// else flat; CHECK: the model must keep to the relay's vehicle. ARCHETYPE: the vehicle (its preset
+// the same name), spawned at (X, 0) heading +x; TOP: the speed it reaches at least (m/s).
+// RELAY_RAN: the seconds the relay's holon ran before its world was attached (its clock that far
+// on, the world's own field time not). SKEW: also run a second model whose samples name a tick
+// SKEW ticks later (its water read that far off), for client_run::phase_z. SAMPLED: correct the
+// model by the relay's samples every 4 ticks on any plant (a jolt or boat model always is). JOIN:
+// the step at which the client starts its model, from the relay's vehicle as it is then (the
+// relay driving it alone before); the gaps are measured from there, the settled ones a second on.
 void drive_as_the_world_does(const char *doc, const std::string &plant, client_run &result,
-                             bool on_ground = false, bool check = true) {
+                             bool on_ground = false, bool check = true,
+                             const std::string &archetype = "humvee", double x = -40.0,
+                             double top_at_least = 5.0, double relay_ran = 0.0, int skew = 0,
+                             bool sampled_too = false, int join = 0) {
   cvc::app app;
   register_world_block(app);
   LoadResult r = load_string(app, doc);
@@ -9131,12 +11327,14 @@ void drive_as_the_world_does(const char *doc, const std::string &plant, client_r
   ASSERT_NE(w, nullptr);
   WorldVehicles &v = *w->vehicles();
   w->sync(&warnings);
-  const std::uint64_t id = spawn_kind(v, "humvee", -40.0, 0.0);
+  const std::uint64_t id = spawn_kind(v, archetype, x, 0.0);
   holon h(holon_role::server, one_world_holon());
+  for (int i = 0; i < static_cast<int>(std::lround(relay_ran * 60.0)); ++i)
+    h.advance(1.0 / 60.0);
   std::string why;
   ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
   cvc::physics::body_state feet;
-  feet.position = {-40.0, 3.0, 0.0};
+  feet.position = {x, 3.0, 0.0};
   h.add_participant("ann", false, feet);
   for (int i = 0; i < 30; ++i)
     h.advance(1.0 / 60.0);
@@ -9144,13 +11342,16 @@ void drive_as_the_world_does(const char *doc, const std::string &plant, client_r
   const double dt = h.clock().fixed_dt();
   for (int i = 0; i < 20; ++i) // the driver's command set, the navigator ticked on a clock tick
     h.advance(dt);
+  // The world's field time follows the holon's clock from the first step (SceneWorld::follow), so
+  // its water is read at the tick's time however long the holon ran before (OW5l).
+  EXPECT_NEAR(w->world().field_time(), static_cast<double>(h.tick()) * dt, 1e-9);
 
   cvc::ariadne::kinematic_drive not_kinematic;
   EXPECT_FALSE(v.kinematics(id, not_kinematic)) << "not the kinematic plant";
   cvc::ariadne::dynamic_drive k;
   ASSERT_TRUE(v.dynamics(id, k));
   EXPECT_TRUE(k.valid());
-  EXPECT_EQ(k.preset, "humvee");
+  EXPECT_EQ(k.preset, archetype);
   EXPECT_EQ(k.plant, plant);
   EXPECT_EQ(k.tick_steps, v.steps_per_tick());
   bool carried = false;
@@ -9183,9 +11384,12 @@ void drive_as_the_world_does(const char *doc, const std::string &plant, client_r
     }
   }
   // A jolt vehicle's model runs in a world of the client's own with the client's statics: each
-  // static body of the same document's world, on its surface (world_replica's statics).
+  // static body of the same document's world, on its surface (world_replica's statics); a boat's
+  // with its water too (world_replica's water: the world's fluid fields, else the still water the
+  // relay adds for its boats).
   cvc::ariadne::jolt_vehicle_world jw;
-  if (plant == "jolt") {
+  const bool own_world = plant == "jolt" || plant == "dynamicboat";
+  if (own_world) {
     Scene copy = r.scene;
     copy.vehicles.clear();
     mine = SceneWorld::from_scene(app, copy, "client", "", &warnings);
@@ -9202,10 +11406,48 @@ void drive_as_the_world_does(const char *doc, const std::string &plant, client_r
       }
     jw.gravity = mine->world().config().gravity;
     EXPECT_FALSE(jw.statics.empty()) << "the document's ground";
+    if (plant == "dynamicboat") {
+      for (const cvc::physics::field_snapshot &f : mine->world().snapshot().fields)
+        if (f.desc.kind == cvc::physics::field_kind::fluid)
+          jw.water.push_back(f.desc);
+      std::shared_ptr<const cvc::nav::world_grid> g;
+      std::shared_ptr<const cvc::height_field> t;
+      mine->vehicle_ground(g, t);
+      if (g)
+        if (const auto still = cvc::ariadne::boat_still_water(app, *g, mine->world()))
+          jw.water.push_back(*still);
+      EXPECT_FALSE(jw.water.empty()) << "the document's water";
+    }
   }
-  cvc::ariadne::dynamic_vehicle_model model(k, dt, ground, plant == "jolt" ? &jw : nullptr);
-  EXPECT_EQ(model.on_ground(), on_ground || plant == "jolt");
-  cvc::ariadne::dynamic_vehicle m = model.at(h.state("ann"), h.tick());
+  cvc::ariadne::dynamic_vehicle_model model(k, dt, ground, own_world ? &jw : nullptr);
+  EXPECT_EQ(model.on_ground(), on_ground || own_world);
+  // The relay's sample of its driver as the client gets it: through the pose stream (quantized),
+  // with its vehicle's angular velocity and steering angle (OW5n).
+  pose_stream_encoder enc;
+  pose_stream_decoder dec;
+  const auto sample = [&]() {
+    pose_subject s;
+    s.pid = "ann";
+    s.state = h.state("ann");
+    s.steer = h.steer("ann");
+    const cvc::pose_snapshot snap = enc.encode(h.tick(), {s}, 0); // an entry even when still
+    enc.commit();
+    std::vector<pose_sample> got;
+    EXPECT_TRUE(dec.decode(snap, got));
+    EXPECT_EQ(got.size(), 1u);
+    return got.empty() ? pose_sample{} : got.front();
+  };
+  pose_sample now = sample();
+  EXPECT_TRUE(now.steer.has_value()) << "the stream carries the steering";
+  cvc::ariadne::dynamic_vehicle m = model.at(now.state, h.tick(), nullptr, now.steer);
+  std::unique_ptr<cvc::ariadne::dynamic_vehicle_model> off;
+  cvc::ariadne::dynamic_vehicle mo;
+  if (skew != 0) {
+    off = std::make_unique<cvc::ariadne::dynamic_vehicle_model>(k, dt, ground,
+                                                                own_world ? &jw : nullptr);
+    mo = off->at(now.state, h.tick() + skew, nullptr, now.steer);
+  }
+  double phase_z = 0.0;
   const auto axes = [](int step) {
     avatar_intent in;
     in.steer = 0.0;
@@ -9227,21 +11469,37 @@ void drive_as_the_world_does(const char *doc, const std::string &plant, client_r
     return in;
   };
   double worst = 0.0, top = 0.0, worst_yaw = 0.0, worst_z = 0.0, worst_tilt = 0.0;
+  double settled_yaw = 0.0, settled_tilt = 0.0, ride_gap = 0.0, entity_gap = 0.0;
   const cvc::physics::vec3 start = h.state("ann").position;
-  const bool sampled = plant == "jolt";
-  double climb = 0.0;
+  const bool sampled = own_world || sampled_too;
+  double climb = 0.0, lowest = start.z, highest = start.z;
   for (int step = 0; step < 1080; ++step) {
     const avatar_intent in = axes(step);
     h.set_intent("ann", in);
     const std::uint64_t before = h.tick();
     h.advance(dt);
+    if (step < join)
+      continue;
+    if (step == join && join > 0) { // the client starts here, from the vehicle as the relay has it
+      now = sample();
+      m = model.at(now.state, h.tick(), nullptr, now.steer);
+      if (off)
+        mo = off->at(now.state, h.tick() + skew, nullptr, now.steer);
+      continue;
+    }
     for (std::uint64_t t = before + 1; t <= h.tick(); ++t) {
       model.step(m, t);
       command_after(m, k, in, dt);
+      if (off) {
+        off->step(mo, t);
+        command_after(mo, k, in, dt);
+      }
     }
     const cvc::physics::body_state relay = h.state("ann");
     worst = std::max(worst, std::hypot(m.box[0] - relay.position.x, m.box[1] - relay.position.y));
-    const double yaw = 2.0 * std::atan2(relay.rotation.z, relay.rotation.w);
+    const cvc::physics::quat &rq = relay.rotation;
+    const double yaw =
+        std::atan2(2.0 * (rq.w * rq.z + rq.x * rq.y), 1.0 - 2.0 * (rq.y * rq.y + rq.z * rq.z));
     worst_yaw = std::max(worst_yaw, std::fabs(std::remainder(m.box[3] - yaw, 6.283185307179586)));
     top = std::max(top, std::hypot(relay.linear_velocity.x, relay.linear_velocity.y));
     // The box's height and attitude, which on dynamic4w are the suspension's. The driver's pose
@@ -9252,15 +11510,49 @@ void drive_as_the_world_does(const char *doc, const std::string &plant, client_r
     for (const entity_info &e : v.entities())
       if (e.id == id && e.chassis.valid())
         body = w->world().state(e.chassis).rotation;
+    // An angle from the chassis's, the dot product over both norms (a float quaternion's norm is 1
+    // only to 1e-7, which acos would read as 1 mrad).
+    const auto from_body = [&body](const cvc::physics::quat &a) {
+      const double na = std::sqrt(a.w * a.w + a.x * a.x + a.y * a.y + a.z * a.z);
+      const double nb =
+          std::sqrt(body.w * body.w + body.x * body.x + body.y * body.y + body.z * body.z);
+      const double d =
+          std::fabs(a.w * body.w + a.x * body.x + a.y * body.y + a.z * body.z) / (na * nb);
+      return 2.0 * std::acos(std::min(1.0, d));
+    };
+    ride_gap = std::max(ride_gap, from_body(rq));
+    bool listed = false;
+    for (const pose_subject &e : conference::entity_pose_subjects(v))
+      if (e.pid == conference::entity_pid(id)) {
+        listed = true;
+        entity_gap = std::max(entity_gap, from_body(e.state.rotation));
+      }
+    if (!listed)
+      entity_gap = 10.0; // not in the stream at all
     const double q = std::fabs(mine.rotation.w * body.w + mine.rotation.x * body.x +
                                mine.rotation.y * body.y + mine.rotation.z * body.z);
     worst_tilt = std::max(worst_tilt, 2.0 * std::acos(std::min(1.0, q)));
+    if (step >= join + 120) {
+      settled_yaw =
+          std::max(settled_yaw, std::fabs(std::remainder(m.box[3] - yaw, 6.283185307179586)));
+      settled_tilt = std::max(settled_tilt, 2.0 * std::acos(std::min(1.0, q)));
+    }
     climb = std::max(climb, relay.position.z - start.z);
-    // A jolt vehicle's gear, clutch and engine are not in the pose stream, so its model is
-    // corrected by the relay's samples as the holon corrects it: every 4 ticks the sample, the rest
-    // of its world as predicted for that tick. What is measured is the gap a sample finds.
-    if (sampled && h.tick() % 4 == 0)
-      m = model.at(relay, h.tick(), &m);
+    lowest = std::min(lowest, relay.position.z);
+    highest = std::max(highest, relay.position.z);
+    // A jolt vehicle's gear, clutch and engine are not in the pose stream, nor a boat's driver, so
+    // its model is corrected by the relay's samples as the holon corrects it: every 4 ticks the
+    // sample, the rest of its world as predicted for that tick. What is measured is the gap a
+    // sample finds.
+    if (off)
+      phase_z = std::max(phase_z, std::fabs(cvc::ariadne::dynamic_vehicle_state(mo).position.z -
+                                            relay.position.z));
+    if (sampled && h.tick() % 4 == 0) {
+      now = sample();
+      m = model.at(now.state, h.tick(), &m, now.steer);
+      if (off)
+        mo = off->at(now.state, h.tick() + skew, &mo, now.steer);
+    }
   }
   const cvc::physics::body_state end = h.state("ann");
   std::printf("  the %s model on the relay's vehicle: %.6f m and %.6f rad at worst over 9 s; "
@@ -9277,9 +11569,15 @@ void drive_as_the_world_does(const char *doc, const std::string &plant, client_r
   result.worst_z = worst_z;
   result.worst_tilt = worst_tilt;
   result.climb = climb;
+  result.heave = highest - lowest;
+  result.phase_z = phase_z;
+  result.settled_yaw = settled_yaw;
+  result.settled_tilt = settled_tilt;
+  result.ride_gap = ride_gap;
+  result.entity_gap = entity_gap;
   result.end_speed = cvc::ariadne::dynamic_vehicle_model::speed(m);
   result.drive = k;
-  EXPECT_GT(top, 5.0) << "it drove";
+  EXPECT_GT(top, top_at_least) << "it drove";
   if (!check)
     return;
   EXPECT_LT(cvc::ariadne::dynamic_vehicle_model::speed(m), -0.5) << "and backed up at the end";
@@ -9289,6 +11587,334 @@ void drive_as_the_world_does(const char *doc, const std::string &plant, client_r
   result.worst_tilt = worst_tilt;
 }
 } // namespace
+
+namespace {
+// A drivable Humvee on DRIVES (jolt, or a dynamic plant: OW5p) and a parked vehicle of PLANT in
+// its way (OW5o), on the square.
+std::string ram_drivable(const std::string &plant, const std::string &drives = "jolt") {
+  return std::string(R"(
+world:
+  vehicles:
+    archetypes:
+      humvee:
+        vehicle: humvee
+        plant: )") +
+         drives + R"(
+        controllers: [nav@1, none, external]
+        drivable: true
+      parked:
+        vehicle: humvee
+        plant: )" +
+         plant + R"(
+        controllers: [external]
+scene:
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [160, 160, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)";
+}
+
+// What ram_parked found.
+struct ram_run {
+  double worst = 0.0;        // the model's worst gap from the relay's vehicle at a sample (m)
+  double stopped_at = -1e9;  // the furthest the relay's vehicle got along x (m)
+  double parked_moved = 0.0; // how far the relay pushed the parked vehicle (m)
+  std::size_t held = 0;      // the boxes the model held at the end
+  double mass = 0.0;         // the parked vehicle's, as the room carries it (0: kinematic)
+  double box_off = 0.0;      // the worst the model's box got from the relay's body (m, in plan)
+};
+
+// The relay's driver at full throttle straight at a parked vehicle of PLANT 30 m ahead, and the
+// client's jolt model of the car, corrected by the relay's samples every 4 ticks through the pose
+// stream. HOLD: the model holds the parked vehicle's box where the relay has it (OW5o); else it
+// meets only the statics. PLANT "avatar": in its place a participant standing there, held as
+// holon::held_obstacles holds a peer (OW5p). DELAY: the box is where the relay had it that many
+// ticks before (a playout's delay; 0, where it is).
+// WALK: an avatar's box gets its walker when knocked loose (vehicle_obstacle::walk_force).
+// BRAKE: the driver brakes once its car is 3 m short of where the parked one stood, so what it hit
+// flies on alone. DRIVES: the driven car's plant (OW5p: a dynamic plant's model meets the room in
+// a world of its own).
+void ram_parked(const std::string &plant, bool hold, ram_run &out, int delay = 0, bool walk = true,
+                bool brake = false, const std::string &drives = "jolt") {
+  const bool avatar = plant == "avatar";
+  cvc::app app;
+  register_world_block(app);
+  const std::string doc = ram_drivable(avatar ? "kinematic" : plant, drives);
+  LoadResult r = load_string(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  {
+    const Value *world = find_world_block(r);
+    ASSERT_NE(world, nullptr);
+    world_rules rules = default_world_rules();
+    ASSERT_EQ(parse_world_block(*world, rules), "");
+    r.scene.vehicles = rules.vehicles;
+  }
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+  ASSERT_NE(w, nullptr);
+  WorldVehicles &v = *w->vehicles();
+  w->sync(&warnings);
+  const std::uint64_t id = spawn_kind(v, "humvee", -40.0, 0.0);
+  const std::uint64_t parked = avatar ? 0 : spawn_kind(v, "parked", -10.0, 0.0);
+  holon h(holon_role::server, one_world_holon());
+  std::string why;
+  ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
+  cvc::physics::body_state feet;
+  feet.position = {-40.0, 3.0, 0.0};
+  h.add_participant("ann", false, feet);
+  if (avatar) {
+    cvc::physics::body_state stands;
+    stands.position = {-10.0, 0.0, 0.0};
+    h.add_participant("bob", false, stands);
+  }
+  for (int i = 0; i < 30; ++i)
+    h.advance(1.0 / 60.0);
+  ASSERT_TRUE(h.get_in("ann", id, &why)) << why;
+  const double dt = h.clock().fixed_dt();
+  for (int i = 0; i < 20; ++i)
+    h.advance(dt);
+  cvc::ariadne::dynamic_drive k;
+  ASSERT_TRUE(v.dynamics(id, k));
+
+  // The parked vehicle as the room carries it: its box's size, and its pose in the relay's stream.
+  std::array<double, 3> size{};
+  double mass = 0.0; // as holon_sync holds it: its model's mass when the relay can push it
+  for (const conference::room_entity &e : conference::room_entities_of(v))
+    if (e.id == parked) {
+      size = e.size;
+      mass = e.dynamics.valid() ? e.dynamics.mass : 0.0;
+    }
+  const cvc::ariadne::avatar_body body = h.rules().avatar().body;
+  if (avatar) { // as holon::held_obstacles holds a peer
+    size = {body.width, body.width, body.height};
+    mass = body.mass;
+  }
+  ASSERT_GT(size[0], 0.0);
+  const cvc::physics::vec3 half{0.5 * size[0], 0.5 * size[1], 0.5 * size[2]};
+  const auto parked_now = [&]() {
+    if (avatar) { // its box's centre, over its feet
+      cvc::physics::body_state s = h.state("bob");
+      s.position.z += 0.5 * body.height;
+      return s;
+    }
+    for (const pose_subject &e : conference::entity_pose_subjects(v))
+      if (e.pid == conference::entity_pid(parked))
+        return e.state;
+    ADD_FAILURE() << "the parked vehicle is in the stream";
+    return cvc::physics::body_state{};
+  };
+  std::deque<cvc::physics::body_state> seen; // the relay's, the newest last
+  const auto shown_now = [&]() {
+    seen.push_back(parked_now());
+    while (seen.size() > static_cast<std::size_t>(delay) + 1)
+      seen.pop_front();
+    return seen.front();
+  };
+  const cvc::physics::vec3 parked_start = parked_now().position;
+
+  // The client's model on the client's statics, with room for the parked vehicle's box.
+  Scene copy = r.scene;
+  copy.vehicles.clear();
+  std::unique_ptr<SceneWorld> mine = SceneWorld::from_scene(app, copy, "client", "", &warnings);
+  ASSERT_NE(mine, nullptr);
+  mine->sync(&warnings);
+  cvc::ariadne::jolt_vehicle_world jw;
+  const std::vector<cvc::physics::body_id> ground = mine->ground_bodies();
+  for (const SceneWorldBody &b : mine->bodies())
+    if (!b.moves && b.desc) {
+      cvc::ariadne::avatar_static s;
+      s.type = cvc::ariadne::avatar_static::kind::body;
+      s.body = b.desc;
+      s.material = std::make_shared<const cvc::physics::material>(
+          mine->world().get_material(b.desc->material));
+      for (const cvc::physics::body_id g : ground) // as world_replica marks it (OW5p)
+        s.ground = s.ground || g.value == b.id.value;
+      jw.statics.push_back(std::move(s));
+    }
+  jw.gravity = mine->world().config().gravity;
+  cvc::ariadne::vehicle_obstacle room;
+  room.half_extents = half;
+  room.mass = mass;
+  jw.obstacle_room = {room, room};
+  cvc::ariadne::dynamic_vehicle_model model(k, dt, {}, &jw);
+  EXPECT_EQ(model.obstacle_room(), 2u);
+  pose_stream_encoder enc;
+  pose_stream_decoder dec;
+  const auto sample = [&]() {
+    pose_subject s;
+    s.pid = "ann";
+    s.state = h.state("ann");
+    s.steer = h.steer("ann");
+    const cvc::pose_snapshot snap = enc.encode(h.tick(), {s}, 0);
+    enc.commit();
+    std::vector<pose_sample> got;
+    EXPECT_TRUE(dec.decode(snap, got));
+    return got.empty() ? pose_sample{} : got.front();
+  };
+  pose_sample now = sample();
+  cvc::ariadne::dynamic_vehicle m = model.at(now.state, h.tick(), nullptr, now.steer);
+  avatar_intent in;
+  in.throttle = 1.0;
+  in.steer = 0.0;
+  in.brake = 0.0;
+  for (int step = 0; step < 720; ++step) {
+    if (brake && h.state("ann").position.x > -10.0 - 3.0 - 2.25) {
+      in.throttle = 0.0;
+      in.brake = 1.0;
+    }
+    h.set_intent("ann", in);
+    const std::uint64_t before = h.tick();
+    // Where the client shows the parked vehicle: where the relay has it now (or DELAY ticks
+    // before), at its velocity.
+    const cvc::physics::body_state shown = shown_now();
+    h.advance(dt);
+    for (std::uint64_t t = before + 1; t <= h.tick(); ++t) {
+      if (hold) {
+        cvc::ariadne::vehicle_obstacle o;
+        o.key = avatar ? 1 : parked;
+        o.half_extents = half;
+        o.mass = mass;
+        o.walk_force = avatar && walk ? h.rules().policy.energy.force_max : 0.0;
+        o.at = shown;
+        o.at.position =
+            shown.position + shown.linear_velocity * (static_cast<double>(t - before) * dt);
+        EXPECT_TRUE(model.hold_obstacles(m, {o}));
+      }
+      model.step(m, t);
+      command_after(m, k, in, dt);
+    }
+    const cvc::physics::body_state relay = h.state("ann");
+    out.stopped_at = std::max(out.stopped_at, relay.position.x);
+    cvc::physics::body_state box;
+    if (hold && model.obstacle_state(avatar ? 1 : parked, box)) {
+      const cvc::physics::vec3 there = parked_now().position;
+      out.box_off =
+          std::max(out.box_off, std::hypot(box.position.x - there.x, box.position.y - there.y));
+    }
+    if (h.tick() % 4 == 0) {
+      out.worst =
+          std::max(out.worst, std::hypot(m.box[0] - relay.position.x, m.box[1] - relay.position.y));
+      now = sample();
+      m = model.at(now.state, h.tick(), &m, now.steer);
+    }
+  }
+  const cvc::physics::vec3 d = parked_now().position - parked_start;
+  out.parked_moved = std::sqrt(cvc::physics::dot(d, d));
+  out.held = model.obstacles_held();
+  out.mass = mass;
+}
+} // namespace
+
+// The room's vehicles in a client's jolt model (OW5o): the relay's driver rams a parked vehicle.
+// The client shows it, and its model holds its box where it is shown, so the client's car meets it
+// as the relay's does; without the box it drives on into it between samples, each sample pulling
+// it back. A kinematic-plant vehicle is a kinematic box on the relay too, so the client's box is
+// what the relay's car meets. A parked jolt vehicle is a body of its own mass there, shoved by the
+// car; the client's box does not move but as the samples of its pose move it.
+TEST(AriadneOneWorld, AClientsCarMeetsTheRoomsVehicles) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  for (const char *plant : {"kinematic", "jolt"}) {
+    SCOPED_TRACE(plant);
+    ram_run held, through;
+    ram_parked(plant, true, held);
+    ram_parked(plant, false, through);
+    std::printf("  OW5O %s: relay's car got to x %.2f, pushed the parked one %.3f m; the model "
+                "%.4f m off at a sample holding its box (mass %.0f kg), %.4f m without\n",
+                plant, held.stopped_at, held.parked_moved, held.worst, held.mass, through.worst);
+    EXPECT_EQ(held.held, 1u);
+    EXPECT_EQ(through.held, 0u);
+    // A parked jolt Humvee is shoved about 6 m: the car launches at full throttle from its first
+    // tick, and the parked one holds on its brakes (it once launched a gearbox's shift late, from
+    // reverse, which its park brake's stops at rest had left it in, and met the car in it).
+    EXPECT_LT(held.stopped_at, -10.0 + 4.0) << "the relay's car met the parked vehicle";
+    EXPECT_LT(held.worst, 0.01) << "holding its box, the model meets it as the relay's car does";
+    EXPECT_GT(through.worst, 3.0 * held.worst) << "without, it drives into it between samples";
+  }
+}
+
+// The room's avatars in a client's jolt model (OW5p): the relay's driver runs down a participant
+// standing in its way. The model holds the avatar as holon::held_obstacles holds a peer, a
+// frictionless box of the avatar body's mass where it is shown, so the client's car is slowed by
+// it as the relay's is; without it, the car drives through the avatar between samples. Shown a
+// playout's delay (12 ticks) behind the relay, the avatar it knocks is left where the knock sent
+// it rather than put back where it stood; so is the parked jolt Humvee OW5o's test shoves.
+TEST(AriadneOneWorld, AClientsCarMeetsTheRoomsAvatars) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  struct ram_case {
+    const char *what;
+    int delay;
+    double within; // m: the most the model may be off at a sample, holding it
+    bool pays;     // holding it keeps the model closer than not holding it
+  };
+  // The jolt Humvee, shoved about 6 m and shown 12 ticks late: its held box stands where it was
+  // 0.1 s before, up to 0.6 m behind the relay's, so the model's car meets it late and is off by
+  // up to about 0.16 m at a sample, more than without the box (about 0.06 m). Holding a vehicle
+  // shoved that hard, shown that late, does not pay; an avatar's box does.
+  for (const ram_case c : {ram_case{"avatar", 0, 0.005, true}, ram_case{"avatar", 12, 0.005, true},
+                           ram_case{"jolt", 12, 0.2, false}}) {
+    SCOPED_TRACE(std::string(c.what) + " " + std::to_string(c.delay));
+    ram_run held, through;
+    ram_parked(c.what, true, held, c.delay);
+    ram_parked(c.what, false, through, c.delay);
+    std::printf("  OW5P %s, shown %d ticks behind: relay's car got to x %.2f, moved it %.3f m; the "
+                "model %.4f m off at a sample holding its box (%.0f kg), %.4f m without\n",
+                c.what, c.delay, held.stopped_at, held.parked_moved, held.worst, held.mass,
+                through.worst);
+    EXPECT_EQ(held.held, 1u);
+    EXPECT_GT(held.parked_moved, 1.0) << "the relay's car knocked it";
+    EXPECT_LT(held.worst, c.within) << "the model meets it as the relay's car does";
+    if (c.pays)
+      EXPECT_LT(held.worst, through.worst);
+  }
+  // Its walker, knocked loose: the relay's walker brings the avatar it knocks back to rest. The
+  // model's box, without one, slides on where the knock sent it until where it is shown catches
+  // up with it; with one it stops as the relay's avatar does.
+  ram_run walks, slides;
+  ram_parked("avatar", true, walks, 12, true, true);
+  ram_parked("avatar", true, slides, 12, false, true);
+  std::printf(
+      "  OW5P the avatar knocked by a braking car (knocked %.2f m): its box at worst %.3f m "
+      "from the relay's with its walker, %.3f m without\n",
+      walks.parked_moved, walks.box_off, slides.box_off);
+  EXPECT_LT(walks.box_off, 0.5 * slides.box_off) << "its walker stops it as the relay's does";
+}
+
+// The room in a dynamic plant's model (OW5p): on the relay a dynamic or dynamic4w vehicle's
+// chassis box is in the world, and what it hits goes back into its plant; the client's model has
+// its box in a world of its own with the statics and the room's boxes, so it meets the parked
+// vehicle and the avatar as the relay's does. Without them it drives on into them between
+// samples. The square it drives on is ground: touching it is not a hit.
+TEST(AriadneOneWorld, AClientsDynamicCarMeetsTheRoom) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  for (const char *drives : {"dynamic", "dynamic4w"})
+    for (const char *what : {"kinematic", "avatar"}) {
+      SCOPED_TRACE(std::string(drives) + " into " + what);
+      ram_run held, through;
+      ram_parked(what, true, held, 0, true, false, drives);
+      ram_parked(what, false, through, 0, true, false, drives);
+      std::printf("  OW5Q %s into a parked %s: relay's car got to x %.2f, moved it %.3f m; the "
+                  "model %.4f m off at a sample holding its box, %.4f m without\n",
+                  drives, what, held.stopped_at, held.parked_moved, held.worst, through.worst);
+      EXPECT_EQ(held.held, 1u);
+      EXPECT_LT(held.worst, 0.002) << "holding its box, the model meets it as the relay's does";
+      EXPECT_LT(held.worst, through.worst);
+      if (std::string(what) == "kinematic") {
+        EXPECT_LT(held.stopped_at, -10.0 + 2.0) << "the relay's car met the parked vehicle";
+        EXPECT_GT(through.worst, 0.1) << "without, it drives into it between samples";
+      }
+    }
+}
 
 TEST(AriadneOneWorld, AClientRunsTheDynamicVehicleItDrivesAsTheWorldDoes) {
   REQUIRE_YAML();
@@ -9341,12 +11967,745 @@ TEST(AriadneOneWorld, AClientRunsTheJoltVehicleItDrivesAsTheWorldDoes) {
   EXPECT_EQ(run.drive.plant, "jolt");
   EXPECT_GT(over.climb, 0.5) << "up the hill, on the client's statics";
   for (const client_run *c : {&run, &over}) {
+    EXPECT_LT(c->ride_gap, 1e-6) << "the driver's pose is the chassis's attitude";
+    EXPECT_LT(c->entity_gap, 1e-6) << "and so is the room's entity's, which clients draw";
     EXPECT_LT(c->end_speed, -0.5) << "and backed up at the end";
     EXPECT_LT(c->worst, 0.02) << "within a sample's 4 ticks";
     EXPECT_LT(c->worst_yaw, 0.005);
     EXPECT_LT(c->worst_z, 0.02) << "the ride height";
     EXPECT_LT(c->worst_tilt, 0.05) << "the body's pitch and roll";
   }
+}
+
+// The same on the dynamicboat plant (OW5j): the client's model is the relay's boat plant in a
+// world of its own made as the relay's is, on the same document's statics and water, so it keeps
+// to the relay's launch, its height and attitude afloat included, through throttle, a turn,
+// astern and reverse on the lake.
+TEST(AriadneOneWorld, AClientRunsTheBoatItDrivesAsTheWorldDoes) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  client_run run;
+  drive_as_the_world_does(kBoatDrivable, "dynamicboat", run, false, false, "launch", -25.0, 2.0);
+  EXPECT_EQ(run.drive.plant, "dynamicboat");
+  // A launch's propeller astern is slow to stop it: 2 s astern and 2 s reversing take it from
+  // 3.1 m/s to under 1 (a car would be backing up by then).
+  EXPECT_LT(run.end_speed, 1.5) << "astern slowed it";
+  EXPECT_LT(run.worst, 0.02) << "within a sample's 4 ticks";
+  EXPECT_LT(run.worst_yaw, 0.005);
+  EXPECT_LT(run.worst_z, 0.02) << "afloat at the relay's height";
+  EXPECT_LT(run.worst_tilt, 0.05) << "the hull's pitch and roll";
+}
+
+// A boat's model, as a relay sends it to its clients (conference::room_entities_of): fitted to its
+// length overall, its base its keel (its hull's bottom, hull-body z), where the boat node and a
+// scene's own entity layer put it; not the lake's bed under it, which a car's base is the ground.
+TEST(AriadneWorldBoats, ABoatsModelSitsOnItsKeelOnARelaysClients) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  cvc::app app;
+  register_world_block(app);
+  LoadResult r = load_string(app, kBoatDrivable);
+  ASSERT_TRUE(r.ok) << r.error;
+  {
+    const Value *world = find_world_block(r);
+    ASSERT_NE(world, nullptr);
+    world_rules rules = default_world_rules();
+    ASSERT_EQ(parse_world_block(*world, rules), "");
+    r.scene.vehicles = rules.vehicles;
+  }
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+  ASSERT_NE(w, nullptr);
+  WorldVehicles &v = *w->vehicles();
+  w->sync(&warnings);
+  const std::uint64_t id = spawn_kind(v, "launch", -25.0, 0.0);
+  for (int i = 0; i < 60; ++i) {
+    v.before_step();
+    w->world().step();
+    v.after_step();
+  }
+  const entity_info e = entity(v, id);
+  ASSERT_TRUE(e.placed);
+  const cvc::physics::dyn_boat_desc b = boat_desc_of(r.scene.vehicles[0]);
+  double keel = 1e30;
+  for (const cvc::physics::vec3 &p : b.boat.hull.hull->vertices)
+    keel = std::min(keel, p.z);
+  const std::vector<conference::room_entity> wire = conference::room_entities_of(v);
+  ASSERT_EQ(wire.size(), 1u);
+  EXPECT_DOUBLE_EQ(wire[0].base_z, keel) << "its keel";
+  EXPECT_LT(keel, 0.0);
+  EXPECT_LT(e.ground_z - e.z, keel - 1.0) << "the lake's bed is well below its keel";
+  if (b.length_overall > 0.0)
+    EXPECT_DOUBLE_EQ(wire[0].fit_length, b.length_overall);
+}
+
+// A lake with a wind sea on it (OW5l): kBoatDrivable's made wider and deeper (12 m at its
+// middle, so the waves do not fade over its shallows), the wind at 14 m/s over a long fetch, no
+// lee.
+const char *kBoatWaves = R"(
+world:
+  vehicles:
+    archetypes:
+      launch:
+        plant: dynamicboat:launch
+        controllers: [nav@1, none, external]
+        drivable: true
+scene:
+  physics: {}
+  world: { source: lakeside, cell: 2 }
+  nodes:
+    - node: terrain
+      world: lakeside
+      source:
+        heightfield:
+          size: 300
+          resolution: 151
+          layers:
+            - { kind: dome, amplitude: -13, radius: 110 }
+      body: static
+    - node: water
+      type: water
+      ground: terrain
+      level: -1
+      wind_speed: 14
+      fetch: 20000
+      lee: 0
+      body: {}
+)";
+
+// The same boat on a lake with waves (OW5l). The relay reads its water's waves at the clock's time
+// (SceneWorld::follow anchors its world's field time there), and the client's model reads them at
+// the sample's tick's time, so the client's boat rides the relay's waves, here with the relay's
+// holon 7 s on before its world was attached. The driver's pose carries the hull's attitude and
+// vertical speed (OW5m), so the model takes them from each sample, from the first.
+TEST(AriadneOneWorld, AClientsBoatRidesTheRelaysWaves) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  client_run still, waves;
+  drive_as_the_world_does(kBoatDrivable, "dynamicboat", still, false, false, "launch", -25.0, 2.0,
+                          7.0);
+  drive_as_the_world_does(kBoatWaves, "dynamicboat", waves, false, false, "launch", -25.0, 2.0, 7.0,
+                          120);
+  std::printf(
+      "  the relay's launch heaved %.3f m on still water, %.3f m on the waves; a model "
+      "reading the waves a second off is %.3f m off its height; from the second second, "
+      "%.4f rad of heading and %.4f of attitude at worst (%.4f in the first); the driver's pose "
+      "%.2g rad from the hull's attitude\n",
+      still.heave, waves.heave, waves.phase_z, waves.settled_yaw, waves.settled_tilt,
+      waves.worst_tilt, waves.ride_gap);
+  EXPECT_GT(waves.heave, 2.0 * still.heave + 0.1) << "the waves move it";
+  // Each sample puts the hull at the relay's height, attitude and spin (OW5m, OW5n), so a model
+  // reading the waves a second off has only 4 ticks to drift from them; it still drifts 2.5 x as
+  // far (half a second off drifts only 2.3 x: 8 mm).
+  EXPECT_GT(waves.phase_z, 2.5 * waves.worst_z) << "on the relay's waves, not others";
+  for (const client_run *c : {&still, &waves}) {
+    EXPECT_LT(c->ride_gap, 1e-6) << "the driver's pose is the hull's attitude";
+    EXPECT_LT(c->entity_gap, 1e-6) << "and so is the room's entity's, which clients draw";
+    EXPECT_LT(c->worst, 0.02) << "within a sample's 4 ticks";
+    EXPECT_LT(c->worst_z, 0.02) << "afloat at the relay's height";
+    EXPECT_LT(c->worst_yaw, 0.01);
+    EXPECT_LT(c->worst_tilt, 0.02) << "the hull's pitch and roll, from the first sample";
+    EXPECT_LT(c->settled_tilt, 0.01) << "from the second second";
+  }
+}
+
+// A launch on a lake in a 6 m/s wind (OW5q), the water's sea grown by the scene's wind, and a
+// storm (add_storm, time-lapsed by 15) whose front reaches the lake a few seconds in.
+const char *kStormBoat = R"(
+world:
+  vehicles:
+    archetypes:
+      launch:
+        plant: dynamicboat:launch
+        controllers: [nav@1, none, external]
+        drivable: true
+scene:
+  physics: {}
+  wind: { speed: 6, dir: 0, gustiness: 0 }
+  world: { source: lakeside, cell: 2 }
+  nodes:
+    - node: terrain
+      world: lakeside
+      source:
+        heightfield:
+          size: 400
+          resolution: 201
+          layers:
+            - { kind: dome, amplitude: -30, radius: 150 }
+      body: static
+    - node: water
+      type: water
+      ground: terrain
+      level: 0
+      wave_amp: 0.3
+      lee: 0
+      body: {}
+)";
+
+// The fluid fields WORLD has (a water node's), and with AIR its flow fields after them (the scene's
+// wind with the storms' fronts), as world_replica takes them (OW5q).
+std::vector<cvc::physics::field> water_of(const SceneWorld &world, bool air = false) {
+  std::vector<cvc::physics::field> out;
+  for (const cvc::physics::field_snapshot &f : world.world().snapshot().fields)
+    if (f.desc.kind == cvc::physics::field_kind::fluid)
+      out.push_back(f.desc);
+  if (air)
+    for (const cvc::physics::field_snapshot &f : world.world().snapshot().fields)
+      if (f.desc.kind == cvc::physics::field_kind::flow)
+        out.push_back(f.desc);
+  return out;
+}
+
+// A sea the relay's storms grow (OW5q). The relay's holon runs its world on its own clock, so the
+// sea's keyframes are timed on it, and the storm's front grows the sea under the relay's launch as
+// it crosses the lake. The relay publishes each water node's last keyframe (world_on_of's seas),
+// and a client's world from the same document makes the same sea from it (SceneWorld::follow_sea),
+// which its boat's model floats on from the tick the relay's went in after (set_water). One that
+// keeps its document's sea floats on another sea once the front is over the lake.
+TEST(AriadneOneWorld, AClientsBoatRidesTheSeaTheRelaysStormsGrow) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  cvc::app app;
+  register_world_block(app);
+  LoadResult r = load_string(app, kStormBoat);
+  ASSERT_TRUE(r.ok) << r.error;
+  {
+    const Value *world = find_world_block(r);
+    ASSERT_NE(world, nullptr);
+    world_rules rules = default_world_rules();
+    ASSERT_EQ(parse_world_block(*world, rules), "");
+    r.scene.vehicles = rules.vehicles;
+  }
+  add_storm(r, -1200.0, 0.0, 15.0);
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+  ASSERT_NE(w, nullptr);
+  WorldVehicles &v = *w->vehicles();
+  w->sync(&warnings);
+  const std::uint64_t id = spawn_kind(v, "launch", -40.0, 0.0);
+  holon h(holon_role::server, one_world_holon());
+  std::string why;
+  ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
+  cvc::physics::body_state feet;
+  feet.position = {-40.0, 3.0, 0.0};
+  h.add_participant("ann", false, feet);
+  for (int i = 0; i < 30; ++i)
+    h.advance(1.0 / 60.0);
+  ASSERT_TRUE(h.get_in("ann", id, &why)) << why;
+  const double dt = h.clock().fixed_dt();
+  for (int i = 0; i < 20; ++i)
+    h.advance(dt);
+  cvc::ariadne::dynamic_drive k;
+  ASSERT_TRUE(v.dynamics(id, k));
+  ASSERT_EQ(k.plant, "dynamicboat");
+
+  // The client's world from the same document, on the relay's ticks (world_replica's), and two
+  // models of the launch on its statics and water: one follows the relay's sea, one does not.
+  Scene copy = r.scene;
+  copy.vehicles.clear();
+  std::unique_ptr<SceneWorld> mine = SceneWorld::from_scene(app, copy, "client", "", &warnings);
+  ASSERT_NE(mine, nullptr);
+  mine->sync(h.clock(), &warnings);
+  cvc::ariadne::jolt_vehicle_world jw;
+  for (const SceneWorldBody &b : mine->bodies())
+    if (!b.moves && b.desc) {
+      cvc::ariadne::avatar_static s;
+      s.type = cvc::ariadne::avatar_static::kind::body;
+      s.body = b.desc;
+      s.material = std::make_shared<const cvc::physics::material>(
+          mine->world().get_material(b.desc->material));
+      jw.statics.push_back(std::move(s));
+    }
+  jw.gravity = mine->world().config().gravity;
+  jw.water = water_of(*mine);
+  ASSERT_EQ(jw.water.size(), 1u) << "the water node's field";
+  cvc::ariadne::jolt_vehicle_world aired = jw;
+  aired.water = water_of(*mine, true);
+  ASSERT_EQ(aired.water.size(), 2u) << "and the air, the scene's wind with the storm's front";
+  // FOLLOWS: the relay's sea and its air (world_replica's); STILL: the relay's sea, no air; KEEPS:
+  // its document's sea, no air.
+  cvc::ariadne::dynamic_vehicle_model follows(k, dt, {}, &aired), still(k, dt, {}, &jw),
+      keeps(k, dt, {}, &jw);
+  pose_stream_encoder enc;
+  pose_stream_decoder dec;
+  const auto sample = [&]() {
+    pose_subject s;
+    s.pid = "ann";
+    s.state = h.state("ann");
+    s.steer = h.steer("ann");
+    const cvc::pose_snapshot snap = enc.encode(h.tick(), {s}, 0);
+    enc.commit();
+    std::vector<pose_sample> got;
+    EXPECT_TRUE(dec.decode(snap, got));
+    return got.empty() ? pose_sample{} : got.front();
+  };
+  pose_sample now = sample();
+  cvc::ariadne::dynamic_vehicle mf = follows.at(now.state, h.tick(), nullptr, now.steer);
+  cvc::ariadne::dynamic_vehicle mk = keeps.at(now.state, h.tick(), nullptr, now.steer);
+  cvc::ariadne::dynamic_vehicle ms = still.at(now.state, h.tick(), nullptr, now.steer);
+  double xy_s = 0.0, tilt_s = 0.0, z_s = 0.0;
+  std::map<std::string, SceneWaterKeyframe> had;
+  int taken = 0;
+  double worst_f = 0.0, worst_k = 0.0, heave_lo = 1e9, heave_hi = -1e9;
+  double tilt_f = 0.0, tilt_k = 0.0, xy_f = 0.0, xy_k = 0.0;
+  // The angle between the model's hull and the relay's.
+  const auto apart = [](const cvc::physics::quat &a, const cvc::physics::quat &b) {
+    const double na = std::sqrt(a.w * a.w + a.x * a.x + a.y * a.y + a.z * a.z);
+    const double nb = std::sqrt(b.w * b.w + b.x * b.x + b.y * b.y + b.z * b.z);
+    const double d = std::fabs(a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z) / (na * nb);
+    return 2.0 * std::acos(std::min(1.0, d));
+  };
+  avatar_intent in;
+  in.throttle = 0.6;
+  in.steer = 0.15;
+  for (int step = 0; step < 1080; ++step) {
+    h.set_intent("ann", in);
+    const std::uint64_t before = h.tick();
+    h.advance(dt);
+    // The relay's seas as the room carries them, and the client's world after them.
+    std::uint64_t from = 0;
+    bool fresh = false;
+    for (const conference::room_water_sea &s : world_on_of(*w).seas) {
+      SceneWaterKeyframe kf;
+      kf.from = {s.from_speed, s.from_dir, s.from_fetch};
+      kf.to = {s.to_speed, s.to_dir, s.to_fetch};
+      kf.t0 = s.t0;
+      kf.t1 = s.t1;
+      kf.keyframe = s.keyframe;
+      kf.from_tick = s.from_tick;
+      if (had[s.node] == kf)
+        continue;
+      had[s.node] = kf;
+      EXPECT_TRUE(mine->follow_sea(s.node, kf));
+      fresh = true;
+      from = std::max(from, kf.from_tick);
+    }
+    mine->sync(h.clock(), &warnings);
+    if (fresh) {
+      follows.set_water(water_of(*mine, true), from);
+      still.set_water(water_of(*mine), from);
+      ++taken;
+    }
+    for (std::uint64_t t = before + 1; t <= h.tick(); ++t) {
+      follows.step(mf, t);
+      command_after(mf, k, in, dt);
+      keeps.step(mk, t);
+      command_after(mk, k, in, dt);
+      still.step(ms, t);
+      command_after(ms, k, in, dt);
+    }
+    const cvc::physics::body_state relay = h.state("ann");
+    heave_lo = std::min(heave_lo, relay.position.z);
+    heave_hi = std::max(heave_hi, relay.position.z);
+    if (step >= 120) {
+      const cvc::physics::body_state f = cvc::ariadne::dynamic_vehicle_state(mf);
+      const cvc::physics::body_state g = cvc::ariadne::dynamic_vehicle_state(mk);
+      worst_f = std::max(worst_f, std::fabs(f.position.z - relay.position.z));
+      worst_k = std::max(worst_k, std::fabs(g.position.z - relay.position.z));
+      tilt_f = std::max(tilt_f, apart(f.rotation, relay.rotation));
+      tilt_k = std::max(tilt_k, apart(g.rotation, relay.rotation));
+      xy_f = std::max(xy_f,
+                      std::hypot(f.position.x - relay.position.x, f.position.y - relay.position.y));
+      xy_k = std::max(xy_k,
+                      std::hypot(g.position.x - relay.position.x, g.position.y - relay.position.y));
+      const cvc::physics::body_state e = cvc::ariadne::dynamic_vehicle_state(ms);
+      z_s = std::max(z_s, std::fabs(e.position.z - relay.position.z));
+      tilt_s = std::max(tilt_s, apart(e.rotation, relay.rotation));
+      xy_s = std::max(xy_s,
+                      std::hypot(e.position.x - relay.position.x, e.position.y - relay.position.y));
+    }
+    if (h.tick() % 4 == 0) {
+      now = sample();
+      mf = follows.at(now.state, h.tick(), &mf, now.steer);
+      mk = keeps.at(now.state, h.tick(), &mk, now.steer);
+      ms = still.at(now.state, h.tick(), &ms, now.steer);
+    }
+  }
+  const SceneWaterKeyframe relays = w->water("water")->keyframe();
+  const SceneWaterKeyframe clients = mine->water("water")->keyframe();
+  std::printf("  OW5Q the relay's sea: %llu keyframes (the last in after tick %llu), the client's "
+              "%llu (%d taken); the launch heaved %.3f m; the model off its height, attitude and "
+              "place by %.4f m, %.4f rad, %.4f m following the relay's sea, %.4f m, %.4f rad, "
+              "%.4f m on its document's\n",
+              static_cast<unsigned long long>(relays.keyframe),
+              static_cast<unsigned long long>(relays.from_tick),
+              static_cast<unsigned long long>(clients.keyframe), taken, heave_hi - heave_lo,
+              worst_f, tilt_f, xy_f, worst_k, tilt_k, xy_k);
+  std::printf("  OW5Q without the relay's air on the hull: %.4f m, %.4f rad, %.4f m\n", z_s, tilt_s,
+              xy_s);
+  // The client's air is the relay's to the bit, the storm's front in it, at the clock's time.
+  ASSERT_TRUE(w->wind_field().valid());
+  const cvc::physics::field relay_air = w->world().get_field(w->wind_field());
+  const cvc::physics::field client_air = water_of(*mine, true).back();
+  ASSERT_TRUE(relay_air.wind && client_air.wind);
+  int air_off = 0;
+  double strongest = 0.0;
+  for (double t : {0.0, 3.0, 6.0, 9.0})
+    for (double x : {-300.0, -100.0, -40.0, 0.0, 60.0}) {
+      const cvc::physics::vec3 p{x, 5.0, 2.0};
+      const cvc::physics::vec3 a = relay_air.wind->velocity(p, t),
+                               b = client_air.wind->velocity(p, t);
+      if (a.x != b.x || a.y != b.y || a.z != b.z)
+        ++air_off;
+      strongest = std::max(strongest, std::hypot(a.x, a.y));
+    }
+  EXPECT_EQ(air_off, 0) << "the client's air, the relay's";
+  EXPECT_GT(strongest, 8.0) << "a front in it (the wind is 6 m/s)";
+  EXPECT_LE(xy_f, xy_s + 1e-4) << "the air on the hull, as on the relay's";
+  EXPECT_GE(relays.keyframe, 2u) << "the front grew the relay's sea";
+  EXPECT_EQ(clients.keyframe, relays.keyframe);
+  EXPECT_TRUE(clients == relays) << "the same keyframe, the same tick";
+  EXPECT_GE(taken, 2);
+  EXPECT_LT(worst_f, 0.5 * worst_k) << "on the relay's sea, not its document's";
+}
+
+// The water a client's boat floats on (OW5j): the replica of the relay's document carries its
+// world's water (the water node's field) with the statics, and the holon has it from client_pump.
+// A world without water of its own over the grid's lake gets the still water the relay adds for
+// its boats (boat_still_water); one with it, none.
+TEST(AriadneOneWorld, AClientsReplicaHasTheRelaysWater) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "cvc_ow5j_water";
+  fs::create_directories(dir);
+  const fs::path doc = dir / "lake.ari";
+  {
+    std::ofstream out(doc, std::ios::binary);
+    out << "meta: { name: lake, min_libcvc: \"0.0.0\" }" << kBoatDrivable;
+  }
+  cvc::app app;
+  register_world_block(app);
+  const std::string room = "lake";
+  conference::write_room_world_source(app, room,
+                                      {doc.string(), conference::file_sha256(doc.string())});
+  world_replica world;
+  for (int i = 0; i < 5 && !world.ready(); ++i)
+    world.pump(app, room);
+  ASSERT_TRUE(world.ready()) << world.status();
+  ASSERT_EQ(world.water().size(), 1u) << "the water node's field";
+  EXPECT_EQ(world.water()[0].kind, cvc::physics::field_kind::fluid);
+  // The same document's world, as the replica builds it: its grid's lake under the water node.
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  r.scene.vehicles.clear();
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> mine = SceneWorld::from_scene(app, r.scene, "mine", "", &warnings);
+  ASSERT_NE(mine, nullptr);
+  mine->sync(&warnings);
+  std::shared_ptr<const cvc::nav::world_grid> grid;
+  std::shared_ptr<const cvc::height_field> terrain;
+  mine->vehicle_ground(grid, terrain);
+  ASSERT_NE(grid, nullptr);
+  ASSERT_TRUE(grid->has_water());
+  EXPECT_FALSE(cvc::ariadne::boat_still_water(app, *grid, mine->world()).has_value())
+      << "the world has its own water there";
+  cvc::physics::world dry;
+  const std::optional<cvc::physics::field> still = cvc::ariadne::boat_still_water(app, *grid, dry);
+  ASSERT_TRUE(still.has_value()) << "a world without water over the lake";
+  dry.add_field(*still);
+  EXPECT_DOUBLE_EQ(dry.water_at({0.0, 0.0, -2.0}).density, 1000.0) << "under the level";
+  EXPECT_FALSE(dry.water_at({0.0, 0.0, -0.5}).wet) << "over it";
+
+  // The holon has it with the statics.
+  holon client(holon_role::client, room_holon_config());
+  conference::room_join(app, room, "ann");
+  cvc::physics::body_state feet;
+  feet.position = {60.0, 0.0, 1.0};
+  write_pose(app, room, "ann", feet, 100);
+  client_pump(client, app, room, "ann", 1.0 / 60.0, nullptr, &world);
+  EXPECT_TRUE(client.statics_stamp().same(world.stamp()));
+  vehicle_archetype launch;
+  launch.id = "launch";
+  launch.plant = "dynamicboat";
+  launch.preset = "launch";
+  const cvc::physics::vehicle_desc d = vehicle_desc_of(launch);
+  cvc::ariadne::dynamic_drive k;
+  k.plant = "dynamicboat";
+  k.preset = "launch";
+  k.mass = d.mass;
+  k.max_speed = d.max_speed;
+  k.max_steer = d.max_steer;
+  k.vmax = d.max_speed;
+  k.tick_steps = 12;
+  EXPECT_TRUE(client.predict_vehicle("ann", k)) << "a boat's model, on that water";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// The relay's sea through the room (OW5q): the relay publishes each water node's last keyframe with
+// what it has on (room_world_on's seas), and a client's replica of its document makes the same sea
+// (WaterRuntime::follow_sea) and hands the holon the new water with the tick it goes in after
+// (world_replica::water_revision, water_from_tick; holon::set_water). The same keyframe again is
+// the sea it has. The relay's storms the same way (room_world_on's weathers: a live
+// weather.events, a new storm-wind peak): the replica's air is made again with them. And the
+// document the client draws shows the relay's sea at the relay's time and its storms
+// (show_relay_seas: the scene's shown_clock, the water node's water.sea, the weather node's keys,
+// the sun), where it has those nodes.
+TEST(AriadneOneWorld, AClientsReplicaFollowsTheRelaysSea) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "cvc_ow5q_sea";
+  fs::create_directories(dir);
+  const fs::path doc = dir / "sea.ari";
+  {
+    std::ofstream out(doc, std::ios::binary);
+    out << "meta: { name: sea, min_libcvc: \"0.0.0\" }" << kStormBoat
+        << "    - node: weather\n      type: weather\n      chance: 0\n      area: 100\n";
+  }
+  cvc::app app;
+  register_world_block(app);
+  const std::string room = "sea";
+  conference::write_room_world_source(app, room,
+                                      {doc.string(), conference::file_sha256(doc.string())});
+  world_replica world;
+  for (int i = 0; i < 5 && !world.ready(); ++i)
+    world.pump(app, room);
+  ASSERT_TRUE(world.ready()) << world.status();
+  ASSERT_EQ(world.water().size(), 2u) << "the water node's field, then the air";
+  EXPECT_EQ(world.water()[0].kind, cvc::physics::field_kind::fluid);
+  EXPECT_EQ(world.water()[1].kind, cvc::physics::field_kind::flow);
+  const cvc::physics::field grown = world.water()[0];
+  EXPECT_EQ(world.water_revision(), 0u);
+  const section_stamp built = world.stamp();
+  world.pump(app, room);
+  EXPECT_TRUE(world.stamp().same(built)) << "a frame with nothing new builds nothing";
+  const WaterRuntime *water = world.world()->water("water");
+  ASSERT_NE(water, nullptr);
+  EXPECT_FALSE(water->following()) << "its own sea until the relay's comes";
+  const double fetch = water->keyframe().to.fetch_m;
+
+  // The relay's sea: its third keyframe, 6 m/s grown to 9, its field in after tick 600.
+  conference::room_world_on on;
+  on.world = world.world()->world_on();
+  conference::room_water_sea s;
+  s.node = "water";
+  s.keyframe = 3;
+  s.from_tick = 600;
+  s.from_speed = 6.0;
+  s.from_dir = 0.0;
+  s.from_fetch = fetch;
+  s.to_speed = 9.0;
+  s.to_dir = 0.2;
+  s.to_fetch = fetch;
+  s.t0 = 5.0;
+  s.t1 = 9.0;
+  on.seas.push_back(s);
+  conference::write_room_world_on(app, room, on);
+  conference::room_world_on back;
+  ASSERT_TRUE(conference::read_room_world_on(app, room, back));
+  EXPECT_TRUE(back == on) << "the seas come back to the bit";
+  world.pump(app, room);
+  EXPECT_TRUE(water->following());
+  const SceneWaterKeyframe got = water->keyframe();
+  EXPECT_EQ(got.keyframe, 3u);
+  EXPECT_EQ(got.from_tick, 600u);
+  EXPECT_EQ(got.to.speed_mps, 9.0);
+  EXPECT_EQ(got.to.dir_rad, 0.2);
+  EXPECT_EQ(got.t0, 5.0);
+  EXPECT_EQ(got.t1, 9.0);
+  EXPECT_EQ(world.water_revision(), 1u) << "the new sea";
+  EXPECT_EQ(world.water_from_tick(), 600u);
+  ASSERT_EQ(world.water().size(), 2u);
+  EXPECT_NE(world.water()[0].surface.get(), grown.surface.get()) << "its field made again";
+  world.pump(app, room);
+  EXPECT_EQ(world.water_revision(), 1u) << "the sea it has";
+  EXPECT_TRUE(world.stamp().same(built)) << "the statics are as they were";
+
+  // The relay's storms: a storm its live weather.events put over the lake, and a storm-wind peak
+  // of 24 m/s from tick 300.
+  cvc::world::weather_event e;
+  e.t = 0.0;
+  e.tau = -1500.0;
+  e.x = -1200.0;
+  e.y = 0.0;
+  e.radius = 400.0;
+  e.peak = 1.0;
+  e.life = 3000.0;
+  const std::string events = cvc::world::format_weather_events({e});
+  ASSERT_FALSE(world.world()->weathers().empty());
+  const WeatherFriction &replica_weather = *world.world()->weathers().front();
+  EXPECT_NE(replica_weather.events_text(), events);
+  const void *calm_air = world.water()[1].wind.get();
+  conference::room_weather x;
+  x.node = "weather";
+  x.events = events;
+  x.gust = 24.0;
+  x.gust_from = 300;
+  on.weathers.push_back(x);
+  conference::write_room_world_on(app, room, on);
+  ASSERT_TRUE(conference::read_room_world_on(app, room, back));
+  EXPECT_TRUE(back == on) << "the weathers come back";
+  world.pump(app, room);
+  EXPECT_EQ(replica_weather.events_text(), events) << "the relay's storms";
+  EXPECT_EQ(replica_weather.gust_front(), 24.0);
+  EXPECT_EQ(replica_weather.gust_from(), 300u);
+  EXPECT_EQ(world.water_revision(), 2u) << "the air made again with them";
+  EXPECT_EQ(world.water_from_tick(), 300u);
+  ASSERT_EQ(world.water().size(), 2u);
+  EXPECT_NE(world.water()[1].wind.get(), calm_air);
+  world.pump(app, room);
+  EXPECT_EQ(world.water_revision(), 2u) << "the storms it has";
+
+  // The holon takes it from client_pump.
+  holon client(holon_role::client, room_holon_config());
+  conference::room_join(app, room, "ann");
+  cvc::physics::body_state feet;
+  feet.position = {0.0, 0.0, 1.0};
+  write_pose(app, room, "ann", feet, 100);
+  client_pump(client, app, room, "ann", 1.0 / 60.0, nullptr, &world);
+  EXPECT_TRUE(client.statics_stamp().same(world.stamp()));
+  EXPECT_EQ(client.water_revision(), 2u);
+
+  // The document the client draws, the same one under its own prefix: its water node shows the
+  // relay's sea at the relay's time, and its weather node the relay's storms.
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  r.scene.vehicles.clear();
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> drawn = SceneWorld::from_scene(app, r.scene, "drawn", "", &warnings);
+  ASSERT_NE(drawn, nullptr);
+  cvc::state &root = cvc::state::instance(app);
+  // The relay's sun: its document's key light in the room's scene env; the drawn document's rig
+  // keys, as its stage lighting has them.
+  conference::room_scene_env env;
+  SceneLight rig;
+  rig.id = "sun";
+  rig.rig = "three_point";
+  rig.has_key = true;
+  rig.key_azimuth = 30.0f;
+  rig.key_elevation = 20.0f;
+  env.lights.push_back(rig);
+  conference::write_scene_env(app, room, env);
+  root("drawn.lighting.key_azimuth").value("-52");
+  root("drawn.lighting.key_elevation").value("34");
+  EXPECT_EQ(show_relay_seas(app, room, client, world, "elsewhere"), 0u) << "no such nodes there";
+  EXPECT_GE(show_relay_seas(app, room, client, world, "drawn"), 6u);
+  EXPECT_EQ(show_relay_seas(app, room, client, world, "drawn"), 0u) << "as they are";
+  SceneWaterKeyframe shown;
+  ASSERT_TRUE(parse_sea_keyframe(root("drawn.water.sea").value(), shown));
+  EXPECT_TRUE(shown == got) << "the relay's keyframe";
+  EXPECT_EQ(std::strtod(root(std::string("drawn.") + kShownClockKey).value().c_str(), nullptr),
+            client.clock().t())
+      << "the scene drawn at the relay's time";
+  EXPECT_EQ(root("drawn.weather.events").value(), events);
+  EXPECT_EQ(std::strtod(root("drawn.lighting.key_azimuth").value().c_str(), nullptr), 30.0)
+      << "the relay's sun";
+  EXPECT_EQ(std::strtod(root("drawn.lighting.key_elevation").value().c_str(), nullptr), 20.0);
+  drawn->sync(&warnings);
+  const WaterRuntime *drawn_water = drawn->water("water");
+  ASSERT_NE(drawn_water, nullptr);
+  EXPECT_TRUE(drawn_water->following()) << "its water.sea key";
+  EXPECT_TRUE(drawn_water->keyframe() == got);
+  EXPECT_EQ(scene_water_time(app, "drawn", -1.0), client.clock().t()) << "the relay's time";
+  EXPECT_EQ(shown_time(app, "drawn", -1.0), client.clock().t());
+  EXPECT_EQ(scene_water_time(app, "elsewhere", -1.0), -1.0) << "else the app's";
+  EXPECT_EQ(drawn->weathers().front()->events_text(), events);
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// A boat's model floats on the water its tick has (OW5q): water from a tick on goes in at the step
+// that ends past it, and a replay from before it floats on the water before it, so two models
+// stepped from the same state across the tick agree with one stepped without the change up to it,
+// and differ after. The water before is kept (kWaterKept).
+TEST(AriadneOneWorld, ABoatsModelTakesTheWaterAtItsTick) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  cvc::app app;
+  register_world_block(app);
+  LoadResult r = load_string(app, kStormBoat);
+  ASSERT_TRUE(r.ok) << r.error;
+  r.scene.vehicles.clear();
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> mine = SceneWorld::from_scene(app, r.scene, "client", "", &warnings);
+  ASSERT_NE(mine, nullptr);
+  mine->sync(&warnings);
+  cvc::ariadne::jolt_vehicle_world jw;
+  for (const SceneWorldBody &b : mine->bodies())
+    if (!b.moves && b.desc) {
+      cvc::ariadne::avatar_static st;
+      st.type = cvc::ariadne::avatar_static::kind::body;
+      st.body = b.desc;
+      jw.statics.push_back(std::move(st));
+    }
+  jw.water = water_of(*mine);
+  ASSERT_EQ(jw.water.size(), 1u);
+  // A rougher sea: the same node's after a 14 m/s keyframe.
+  const double fetch = mine->water("water")->keyframe().to.fetch_m;
+  SceneWaterKeyframe kf;
+  kf.from = {6.0, 0.0, fetch};
+  kf.to = {14.0, 0.0, fetch};
+  kf.keyframe = 1;
+  kf.from_tick = 130;
+  ASSERT_TRUE(mine->follow_sea("water", kf));
+  mine->sync(&warnings);
+  const std::vector<cvc::physics::field> rough = water_of(*mine);
+  ASSERT_EQ(rough.size(), 1u);
+  vehicle_archetype launch;
+  launch.id = "launch";
+  launch.plant = "dynamicboat";
+  launch.preset = "launch";
+  const cvc::physics::vehicle_desc d = vehicle_desc_of(launch);
+  cvc::ariadne::dynamic_drive k;
+  k.plant = "dynamicboat";
+  k.preset = "launch";
+  k.mass = d.mass;
+  k.max_speed = d.max_speed;
+  k.max_steer = d.max_steer;
+  k.vmax = d.max_speed;
+  k.tick_steps = 12;
+  const double dt = 1.0 / 120.0;
+  cvc::ariadne::dynamic_vehicle_model calm(k, dt, {}, &jw), changes(k, dt, {}, &jw);
+  changes.set_water(rough, 130);
+  ASSERT_EQ(changes.waters().size(), 2u);
+  // A model made with the change in its world has it too.
+  cvc::ariadne::jolt_vehicle_world later = jw;
+  later.water_after.push_back({130, rough});
+  cvc::ariadne::dynamic_vehicle_model made(k, dt, {}, &later);
+  EXPECT_EQ(made.waters().size(), 2u);
+  cvc::physics::body_state at;
+  at.position = {-40.0, 0.0, 0.0};
+  at.rotation = {1.0, 0.0, 0.0, 0.0};
+  cvc::ariadne::dynamic_vehicle a = calm.at(at, 100, nullptr);
+  cvc::ariadne::dynamic_vehicle b = changes.at(at, 100, nullptr);
+  cvc::ariadne::dynamic_vehicle c = made.at(at, 100, nullptr);
+  std::vector<double> za, zb, zc;
+  for (std::uint64_t t = 101; t <= 200; ++t) {
+    calm.step(a, t);
+    changes.step(b, t);
+    made.step(c, t);
+    za.push_back(cvc::ariadne::dynamic_vehicle_state(a).position.z);
+    zb.push_back(cvc::ariadne::dynamic_vehicle_state(b).position.z);
+    zc.push_back(cvc::ariadne::dynamic_vehicle_state(c).position.z);
+  }
+  // Up to tick 130 the same water; from 131 the rougher one.
+  for (std::size_t i = 0; i < 30; ++i)
+    EXPECT_EQ(za[i], zb[i]) << "tick " << 101 + i;
+  double apart = 0.0;
+  for (std::size_t i = 30; i < za.size(); ++i)
+    apart = std::max(apart, std::fabs(za[i] - zb[i]));
+  EXPECT_GT(apart, 1e-4) << "on the rougher sea from tick 131";
+  for (std::size_t i = 0; i < za.size(); ++i)
+    EXPECT_EQ(zb[i], zc[i]) << "a model made with it floats alike, tick " << 101 + i;
+  // Replayed from tick 100 again after it has floated on the rough sea: the calm water first.
+  cvc::ariadne::dynamic_vehicle again = changes.at(at, 100, nullptr);
+  for (std::uint64_t t = 101; t <= 130; ++t) {
+    changes.step(again, t);
+    EXPECT_EQ(cvc::ariadne::dynamic_vehicle_state(again).position.z, za[t - 101])
+        << "the water before it, tick " << t;
+  }
+  std::printf("  OW5Q a boat's model on a 14 m/s keyframe from tick 131: %.4f m off the one on its "
+              "first water by tick 200\n",
+              apart);
 }
 
 TEST(AriadneOneWorld, AClientRunsTheFourWheelVehicleItDrivesAsTheWorldDoes) {
@@ -9358,4 +12717,129 @@ TEST(AriadneOneWorld, AClientRunsTheFourWheelVehicleItDrivesAsTheWorldDoes) {
   EXPECT_NEAR(run.drive.ground, 0.0, 1e-6) << "the square's top";
   EXPECT_LT(run.worst_z, 0.01) << "the ride height";
   EXPECT_LT(run.worst_tilt, 0.01) << "the body's pitch and roll";
+}
+
+// A client that starts predicting a four-wheel vehicle the relay is already driving (OW5n): on
+// flat ground and on the relay's dome, mid-turn (2.5 s in, steering at half lock) and while it
+// accelerates (1 s in), with the relay's samples every 4 ticks through the pose stream. The pose
+// carries the chassis's attitude (OW5m), its angular velocity and the plant's steering angle
+// (OW5n), so the model starts from the relay's suspension, spin and front wheels and is put back
+// on them at each sample, not settled at rest with its wheels straight. Before, it was 94 to
+// 98 mrad of attitude, 10.5 mrad of heading and up to 10 mm of height off joining mid-turn; with
+// the attitude alone (no spin or steering), 24 to 25 mrad and 10.4 mrad: its wheels started
+// straight, and its roll rate strayed while they turned to the relay's.
+// A client that starts predicting a jolt vehicle the relay is already driving, mid-turn (OW5r):
+// the pose carries the relay's steering angle (OW5n), which the jolt model now puts on its
+// steering actuator (world::set_vehicle_steer), so its wheels turn as the relay's from the first
+// step; before, its spin was the relay's but its wheels straight, and slewed to the command at
+// the actuator's rate: 2.75 mrad of heading and 4.7 of attitude off at worst, now 0.31 and 1.26.
+// A sample places the actuator at its angle (clamped to the lock), and one without a steering
+// angle leaves it as predicted.
+TEST(AriadneOneWorld, AClientJoinsAJoltVehicleMidTurn) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  client_run run;
+  drive_as_the_world_does(kJoltDrivable, "jolt", run, false, false, "humvee", -40.0, 5.0, 0.0, 0,
+                          true, 300);
+  std::printf("  OW5R joining the jolt Humvee mid-turn: %.4f m, %.5f rad of heading, %.5f rad of "
+              "attitude at worst (%.5f a second on)\n",
+              run.worst, run.worst_yaw, run.worst_tilt, run.settled_tilt);
+  EXPECT_LT(run.worst, 0.02);
+  EXPECT_LT(run.worst_yaw, 0.005);
+  EXPECT_LT(run.worst_tilt, 0.02);
+
+  // The actuator at a sample's angle; clamped to the lock; a sample without one keeps it.
+  cvc::ariadne::jolt_vehicle_world jw;
+  cvc::ariadne::dynamic_vehicle_model model(run.drive, 1.0 / 120.0, {}, &jw);
+  ASSERT_NE(model.jolt(), nullptr);
+  cvc::physics::body_state s;
+  s.position = {0.0, 0.0, run.drive.ground + 1.0};
+  s.rotation = {1.0, 0.0, 0.0, 0.0};
+  s.linear_velocity = {5.0, 0.0, 0.0};
+  const auto steer_of = [&](const cvc::ariadne::dynamic_vehicle &) {
+    return const_cast<cvc::ariadne::avatar_world *>(model.jolt())
+        ->world()
+        .vehicle_state(model.jolt_vehicle())
+        .steer;
+  };
+  cvc::ariadne::dynamic_vehicle a = model.at(s, 0, nullptr, 0.2);
+  EXPECT_NEAR(steer_of(a), 0.2, 1e-12) << "the relay's angle";
+  const double lock = const_cast<cvc::ariadne::avatar_world *>(model.jolt())
+                          ->world()
+                          .get_vehicle(model.jolt_vehicle())
+                          .max_steer;
+  cvc::ariadne::dynamic_vehicle b = model.at(s, 0, &a, 5.0);
+  EXPECT_NEAR(steer_of(b), lock, 1e-12) << "clamped to the lock";
+  cvc::ariadne::dynamic_vehicle c = model.at(s, 0, &a, std::nullopt);
+  EXPECT_NEAR(steer_of(c), 0.2, 1e-12) << "an older relay's sample: as predicted";
+}
+
+TEST(AriadneOneWorld, AClientJoinsAFourWheelVehicleMidTurn) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const std::string hill = hill_drivable("dynamic4w");
+  struct {
+    const char *doc;
+    bool on_ground;
+    int join;
+    double tilt, z; // the worst gaps allowed (rad, m)
+  } runs[] = {{kDynamic4wDrivable, false, 300, 0.002, 0.002},
+              {hill.c_str(), true, 300, 0.002, 0.003},
+              {hill.c_str(), true, 120, 0.002, 0.002}};
+  cvc::ariadne::dynamic_drive drive;
+  for (const auto &c : runs) {
+    SCOPED_TRACE(std::string(c.on_ground ? "on the dome" : "on flat ground") +
+                 ", joining at step " + std::to_string(c.join));
+    client_run run;
+    drive_as_the_world_does(c.doc, "dynamic4w", run, c.on_ground, false, "humvee", -40.0, 5.0, 0.0,
+                            0, true, c.join);
+    EXPECT_LT(run.ride_gap, 1e-6) << "the pose is the chassis's attitude";
+    EXPECT_LT(run.worst_tilt, c.tilt);
+    EXPECT_LT(run.settled_tilt, 0.002) << "a second on";
+    EXPECT_LT(run.worst_z, c.z) << "height, the pose stream's millimetres";
+    EXPECT_LT(run.worst_yaw, 0.001) << "the heading, with the relay's yaw rate";
+    EXPECT_LT(run.worst, 0.005);
+    drive = run.drive;
+  }
+
+  // A rolled sample puts the model's suspension on its roll; a heading-only one (a relay before
+  // OW5m) leaves the roll LIKE's.
+  cvc::ariadne::dynamic_vehicle_model model(drive, 1.0 / 120.0);
+  cvc::physics::body_state s;
+  s.rotation = {std::cos(0.2), 0.0, 0.0, std::sin(0.2)}; // heading 0.4
+  const cvc::ariadne::dynamic_vehicle level = model.at(s, 0);
+  EXPECT_NEAR(level.roll, 0.0, 0.01) << "settled at rest";
+  const double h = 0.05; // a roll of 0.1 about x, then the heading
+  s.rotation = {std::cos(0.2) * std::cos(h), std::cos(0.2) * std::sin(h),
+                std::sin(0.2) * std::sin(h), std::sin(0.2) * std::cos(h)};
+  const cvc::ariadne::dynamic_vehicle rolled = model.at(s, 0, &level);
+  EXPECT_NEAR(rolled.roll, 0.1, 1e-9);
+  EXPECT_NEAR(rolled.box[3], 0.4, 1e-9);
+  s.rotation = {std::cos(0.2), 0.0, 0.0, std::sin(0.2)};
+  const cvc::ariadne::dynamic_vehicle kept = model.at(s, 0, &rolled);
+  EXPECT_NEAR(kept.roll, 0.1, 1e-9) << "the model's roll";
+  EXPECT_NEAR(kept.box[3], 0.4, 1e-9);
+
+  // A sample that carries its angular velocity and steering angle (OW5n) puts the model's front
+  // wheels and its yaw, roll and pitch rates on them: the box spins as the plant puts it,
+  // (c phid - s thd, s phid + c thd, r) at heading psi. One that does not keeps LIKE's.
+  const auto body_of = [](const cvc::ariadne::dynamic_vehicle &dv) {
+    return std::get<cvc::physics::dyn_4w_saved>(dv.model).body;
+  };
+  const double c = std::cos(0.4), sn = std::sin(0.4), phid = 0.3, thd = -0.1;
+  s.angular_velocity = {c * phid - sn * thd, sn * phid + c * thd, 0.25};
+  const cvc::ariadne::dynamic_vehicle spun = model.at(s, 0, &kept, 0.2);
+  EXPECT_NEAR(body_of(spun).delta, 0.2, 1e-12);
+  EXPECT_NEAR(body_of(spun).r, 0.25, 1e-12);
+  EXPECT_NEAR(spun.wz, 0.25, 1e-12);
+  EXPECT_NEAR(body_of(spun).phid, phid, 1e-12);
+  EXPECT_NEAR(body_of(spun).thd, thd, 1e-12);
+  const cvc::ariadne::dynamic_vehicle unspun = model.at(s, 0, &spun);
+  EXPECT_NEAR(body_of(unspun).delta, 0.2, 1e-12) << "LIKE's";
+  EXPECT_NEAR(body_of(unspun).r, 0.25, 1e-12) << "LIKE's";
+  const cvc::ariadne::dynamic_vehicle fresh = model.at(s, 0);
+  EXPECT_EQ(body_of(fresh).delta, 0.0) << "none known: straight";
+  EXPECT_EQ(body_of(fresh).r, 0.0);
 }

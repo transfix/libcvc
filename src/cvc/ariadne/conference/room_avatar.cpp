@@ -152,11 +152,14 @@ std::vector<std::string> present_in_order(cvc::app &app, const std::string &path
   return out;
 }
 
-// Soft-remove (present = 0) the ids under PATH that KEEP does not name.
+// Remove the ids under PATH that KEEP does not name: a delete each, which every client applies.
 void retire_others(cvc::app &app, const std::string &path, const std::set<std::string> &keep) {
+  cvc::state *parent = find(app, path);
+  if (!parent)
+    return;
   for (const std::string &id : child_ids(app, path))
-    if (!keep.count(id) && get_b(app, sub(path, {id, "present"}), false))
-      set_b(app, sub(path, {id, "present"}), false);
+    if (!keep.count(id))
+      parent->removeChild(id);
 }
 
 void write_part(cvc::app &app, const std::string &base, const avatar_part &p) {
@@ -442,6 +445,19 @@ bool read_avatar_reserve(cvc::app &app, const std::string &room_id, const std::s
   joules = std::strtod(r.c_str(), nullptr);
   server_tick = std::strtoull(t.c_str(), nullptr, 10);
   return true;
+}
+
+void write_avatar_motion(cvc::app &app, const std::string &room_id, const std::string &pid,
+                         avatar_motion motion) {
+  const std::string path = sub(room_participant_path(room_id, pid), {"motion"});
+  if (motion == avatar_motion::walking && get_s(app, path).empty())
+    return; // only ever walked: nothing to say
+  set_changed(app, path, avatar_motion_name(motion));
+}
+
+bool read_avatar_motion(cvc::app &app, const std::string &room_id, const std::string &pid,
+                        avatar_motion &out) {
+  return avatar_motion_of(get_s(app, sub(room_participant_path(room_id, pid), {"motion"})), out);
 }
 
 bool avatar_part_fits(const avatar_part &part) {

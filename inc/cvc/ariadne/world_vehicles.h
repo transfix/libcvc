@@ -18,17 +18,20 @@
 
 #include <array>
 #include <cstdint>
+#include <cvc/ariadne/people_walk.h>        // walker_car: footprints() (OW7d)
 #include <cvc/ariadne/vehicle_drive.h>      // dynamic_drive
 #include <cvc/ariadne/vehicle_kinematics.h> // kinematic_drive
 #include <cvc/ariadne/world_rules.h>        // vehicle_archetype
 #include <cvc/ariadne/world_spawns.h>
 #include <cvc/nav/detail/dyn_4w.h> // the models a twin steps: dyn4_params, dyn_bike_params, bike_veh
 #include <cvc/physics/dyn_boat_plant.h> // dyn_boat_desc
+#include <cvc/physics/field.h>          // boat_still_water's field
 #include <cvc/physics/types.h>
 #include <cvc/physics/vehicle.h> // vehicle_desc
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -123,11 +126,14 @@ struct SceneData;
 // Each archetype's look as a view can draw it wherever it runs: a model by name found (a fitted
 // file), a document asset's file, a file beside the document (`doc_dir`), a data: entry's package
 // (`data`: its uri and path: copied into the look, so it is whole without the document; a view
-// loads it, cvcGL's vehicle_model_state), and the default look made explicit (the Humvee model for
-// a humvee when it is installed, else the box). A parted look's files (its chassis, its wheel,
-// its rig's file) each beside the document, else installed where the vehicle models are
-// (find_vehicle_model: `humvee/chassis.glb`), else beside the document still (the view warns when
-// it cannot read one). A look that cannot be found is drawn as its box, with a warning.
+// loads it, cvcGL's vehicle_model_state), and the default look made explicit (for a humvee, or
+// `model: humvee` with no scale:, yaw: or z:, the Humvee in parts when humvee/chassis.glb,
+// humvee/wheel.glb and humvee/rig.json are installed together, as a parted file look whose path
+// is the one-piece model; else the Humvee model when it is installed; else the box). A parted
+// look's files (its chassis, its wheel, its rig's file) each beside the document, else installed
+// where the vehicle models are (find_vehicle_model: `humvee/chassis.glb`), else beside the
+// document still (the view warns when it cannot read one). A look that cannot be found is drawn as
+// its box, with a warning.
 void resolve_vehicle_looks(std::vector<vehicle_archetype> &archetypes, const std::string &doc_dir,
                            const std::vector<SceneAsset> &assets,
                            std::vector<std::string> *warnings, const std::vector<SceneData> &data);
@@ -136,6 +142,13 @@ void resolve_vehicle_looks(std::vector<vehicle_archetype> &archetypes, const std
 void resolve_vehicle_looks(std::vector<vehicle_archetype> &archetypes, const std::string &doc_dir,
                            const std::vector<SceneAsset> &assets,
                            std::vector<std::string> *warnings = nullptr);
+// A look by a model's name, resolved as resolve_vehicle_looks resolves a world vehicle's, for a
+// host that draws vehicles of its own (a nav_swarm's agents, nav_scrub's runs): `humvee` a humvee's
+// default look (the Humvee in parts, else Humvee.glb, else the box); a file that is there, that
+// file, fitted; any other name `model: NAME` (found where the vehicle models are, fitted, else the
+// box, with a warning).
+vehicle_look vehicle_look_named(const std::string &name,
+                                std::vector<std::string> *warnings = nullptr);
 
 // What a vehicle_selector shows of a vehicle.
 struct vehicle_stats {
@@ -294,6 +307,7 @@ struct entity_info {
   // kinematic box's obstacles are its footprint on the grid's blocked cells.
   int obstacle_contacts = 0;
   bool vehicle_contact = false;
+  bool person_contact = false; // with a person's body (set_people), over the same steps
   // The command its plant took on the last navigator tick: rad and m/s^2, as entity_intent's.
   double command_steer = 0.0, command_accel = 0.0;
   entity_intent intent; // as of the last navigator tick
@@ -303,6 +317,15 @@ struct entity_info {
   entity_pose pose;
   bool posed = false;
 };
+
+// An entity's pose for the pose stream: its chassis's centre, heading and horizontal velocity, and
+// when its chassis is a body in WORLD (a jolt vehicle's, a boat's hull, a dynamic plant's box)
+// that body's attitude, vertical speed and angular velocity too, so a client draws it pitched and
+// rolled as it is and a driver's model takes them from the sample (OW5m; the angular velocity
+// OW5n). Without one, a turn about z alone, not turning. The relay's room entities
+// (conference::entity_pose_subjects) and a driver's pose (holon) alike; entity_info::steer is the
+// steering angle that goes with it.
+physics::body_state entity_ride(const entity_info &e, const physics::world *world);
 
 // The navigator's drive on an entity's last tick, as a twin replays it: the coefficients its
 // policy gave (alpha, the walls' barrier; beta, the goal's pull; gamma, the damping), the point it
@@ -348,10 +371,11 @@ struct entity_plant {
   double rear_x = 0.0;        // the rear axle along the body from the chassis's centre (m)
   bool placed = false;        // in the world; nothing below is set otherwise
   // The model that stands for the plant:
-  //   dyn4      dynamic4w: the plant's own (physics::dyn_4w_plant), `exact`. jolt: the four-wheel
-  //             model with the vehicle's own numbers (nav_plant::dyn4_si_of), its pose and twist
-  //             read from the chassis, its heave 0 and its drive state 0 (not `exact`).
-  //   dyn_bike  dynamic: the plant's own (physics::dyn_bike_plant), `exact`.
+  //   dyn4      dynamic4w: the plant's own (physics::dyn_4w_plant), `exact` unless it waded in
+  //             the last tick (dyn_wading.h). jolt: the four-wheel model with the vehicle's own
+  //             numbers (nav_plant::dyn4_si_of), its pose and twist read from the chassis, its
+  //             heave 0 and its drive state 0 (not `exact`).
+  //   dyn_bike  dynamic: the plant's own (physics::dyn_bike_plant), `exact` unless it waded.
   //   bike      kinematic: nav's bicycle, `exact`; `bike_state` holds the rear axle, the heading
   //             and the speed (as vx), `limits` its limits. dynamicboat: the bicycle nav plans the
   //             boat with (physics::dyn_boat_plant drives it; not `exact`).
@@ -552,6 +576,20 @@ public:
   // Nothing moves them; kept until set again, empty for none (the default).
   void set_movers(std::vector<std::array<double, 2>> xy);
   const std::vector<std::array<double, 2>> &movers() const;
+  // The bodies in the world that are people (a holon's avatars, which holon::attach_world sets
+  // with the movers): a chassis's contact with one is a person's (entity_info::person_contact),
+  // not an obstacle's. Kept until set again, empty for none (the default).
+  void set_people(std::vector<cvc::physics::body_id> bodies);
+  const std::vector<cvc::physics::body_id> &people() const;
+  // Whether the navigators brake for the movers (people) in their lanes (OW7c,
+  // cvc::nav::sim_world::people_brake: a person's radius 0.4 m, people stepping in at up to
+  // 1.5 m/s, a 0.3 s reaction, stopping 1 m short), as well as steering round them. On by
+  // default. A vehicle a participant or a gym commands is its commander's to brake.
+  void set_brake_for_people(bool on);
+  bool brakes_for_people() const;
+  // Each placed vehicle as a walker sees it (people_walk.h's walker_car: its chassis's centre,
+  // heading, half-length, half-width and velocity), for a scripted person to walk round (OW7d).
+  std::vector<walker_car> footprints() const;
   // What the navigators know of the world (the vehicles.sense key, "known" or "fog", sets it
   // too, read each poll; a document's init: may set it before the world is made):
   //   known  the world's grid, whole (the default): nothing to sense
@@ -616,6 +654,8 @@ public:
   const std::vector<float> &sdf() const;
 
   std::vector<entity_info> entities() const;
+  // The physics world its entities are in.
+  const physics::world &world() const;
   // Entity `id`'s wheels as drawn (entity_wheel), as of the last step: a view poses each one.
   // Empty for an id that is not a placed entity.
   std::vector<entity_wheel> wheels(std::uint64_t id) const;
@@ -677,6 +717,14 @@ private:
 // same (OW5g: SceneWorld::vehicle_ground gives the two).
 double vehicle_ground_height(const nav::world_grid *grid, const cvc::height_field *terrain,
                              double x, double y);
+
+// The still water WorldVehicles adds for its boats when WORLD has none over GRID's water: a
+// fluid field (1000 kg/m^3, drag coefficient 1, damping 1e4) at the grid's water level over the
+// grid, from a metre below its lowest ground. Nothing for a grid without water, or where the
+// world's own water (a water node's field) covers the grid's first deep cell. A client predicting
+// a boat floats it on the same (OW5j: world_replica's water).
+std::optional<physics::field> boat_still_water(cvc::app &app, const nav::world_grid &grid,
+                                               const physics::world &world);
 
 } // namespace ariadne
 } // namespace cvc

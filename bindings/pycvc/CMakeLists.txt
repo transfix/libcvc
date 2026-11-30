@@ -335,12 +335,14 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_params:test_pycvc_params.py
              pycvc_jobs:test_pycvc_jobs.py
              pycvc_skeleton:test_pycvc_skeleton.py
+             pycvc_tight_cocone:test_pycvc_tight_cocone.py
              pycvc_contours:test_pycvc_contours.py
              pycvc_point_classes:test_pycvc_point_classes.py
              pycvc_segmentation:test_pycvc_segmentation.py
              pycvc_tiler:test_pycvc_tiler.py
              pycvc_volume_slice:test_pycvc_volume_slice.py
              pycvc_volume_grid:test_pycvc_volume_grid.py
+             pycvc_volume_grid_segment:test_pycvc_volume_grid_segment.py
              pycvc_volume_grid_contours:test_pycvc_volume_grid_contours.py
              pycvc_image:test_pycvc_image.py
              pycvc_model:test_pycvc_model.py
@@ -369,6 +371,7 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_input_trace:test_pycvc_input_trace.py
              pycvc_nav_lab:test_pycvc_nav_lab.py
              pycvc_ph:test_pycvc_ph.py
+             pycvc_nav_coph:test_pycvc_nav_coph.py
              pycvc_world_units:test_pycvc_world_units.py
              pycvc_dataprep:test_pycvc_dataprep.py
              pycvc_volslice:test_pycvc_volslice.py
@@ -406,6 +409,11 @@ if(CVC_BUILD_PYCVC_CORE)
   add_test(NAME pycvc_physics
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_pycvc_physics.py)
   set_tests_properties(pycvc_physics PROPERTIES ENVIRONMENT "${_pycvc_physics_env}")
+  # The water physics' knobs (OCEAN-AND-WEATHER-ROADMAP.md): the wake, wading, the wind and boats,
+  # against C++'s pinned hashes and its tests' scenarios.
+  add_test(NAME pycvc_physics_water
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_pycvc_physics_water.py)
+  set_tests_properties(pycvc_physics_water PROPERTIES ENVIRONMENT "${_pycvc_test_env}")
   # cvc::physics::mujoco_robot (docs/MUJOCO.md). With CVC_WITH_MUJOCO the test drives the Go2 from
   # cvcpkg's mujoco-menagerie, whose directory it gets in CVC_MUJOCO_MENAGERIE_DIR; without it, it
   # checks that the robot refuses.

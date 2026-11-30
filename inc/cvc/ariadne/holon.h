@@ -34,6 +34,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -80,6 +81,12 @@ struct holon_config {
 
   cvc::world_clock::config clock; // the holon's own quantum / scale / mode
   double reconcile_tol = 0.05;    // metres; the client's snap threshold (slice 2)
+  // CLIENT: a predicted vehicle is placed again from a sample also when its heading or its
+  // velocity is off what was predicted for that tick by more than these (rad, m/s), not only its
+  // place (OW5r): a heading a little off, its place still within reconcile_tol, carries it off
+  // line.
+  double reconcile_yaw_tol = 0.01;
+  double reconcile_speed_tol = 0.05;
   // CLIENT: how far (in ticks) the replica's clock may drift from the server's tick before
   // apply_authoritative re-aligns it. 60 = 0.5 s at the default 120 Hz. See apply_authoritative.
   std::uint64_t max_skew_ticks = 60;
@@ -136,9 +143,12 @@ struct holon_config {
   // every controller spends under (§5k), gravity. A room's holons take the room's from its tree
   // (holon_sync), the relay's and each client's alike.
   world_rules rules;
-  // SERVER with physics: an avatar that fell off the world (below this z) respawns where it
-  // joined.
+  // SERVER with physics: an avatar with no ground beneath it (ground_at) respawns (spawn_for)
+  // once it is below this z, or `respawn_depth` metres below where it last stood, whichever
+  // comes first. An avatar over ground never respawns, however low that ground is (a valley, a
+  // seabed), and one that walked off a city's edge high above 0 comes back after a short fall.
   double respawn_below_z = -10.0;
+  double respawn_depth = 10.0;
 };
 
 // CFG on a clock of HZ ticks a second (a world's rate, cvc::sim_rate_valid: a room's, room_clock):
@@ -211,6 +221,8 @@ public:
   // pid is ignored -- a client cannot drive a peer). Either way the intent passes
   // sanitize_intent first.
   void set_intent(const std::string &pid, const avatar_intent &in);
+  // PID's intent now (the last set_intent, or the queued one in force); false for an unknown pid.
+  bool intent(const std::string &pid, avatar_intent &out) const;
 
   // The server's VETO over a proposed intent (§5h propose -> veto -> override), under the policy
   // in force now: a non-finite move is no move, a non-finite yaw faces +X, the vertical is dropped
@@ -262,6 +274,24 @@ public:
   // then as it was. WORLD must outlive the holon, or be detached first.
   bool attach_world(SceneWorld *world, std::string *why = nullptr);
   SceneWorld *attached_world() const noexcept { return _scene; }
+
+  // SERVER: where avatars start and come back (ARISRV_SCENES.md, SC1). The points of SPAWNS that
+  // serve avatars -- archetype "", "avatar" or one of the rules' avatar archetype ids, and world
+  // "" or the one the attached world has on -- taken by its policy: `fixed` the first, `random`,
+  // `round_robin`, or `nearest_free` the first no other avatar stands within 1.5 m of (else
+  // random). With none, the 4 m golden-angle ring round the origin, and an avatar that fell off
+  // the world comes back where it joined. Either way the feet go on the ground there (ground_at),
+  // so a joiner on a generated world or a city stands on it rather than inside it. The relay gives
+  // it the document's world: spawns: (the room carries no spawns).
+  void set_avatar_spawns(const spawn_rules &spawns);
+  const spawn_rules &avatar_spawns() const noexcept { return _avatar_spawns; }
+  // Where the next avatar starts, or where PID comes back: as above, its feet on the ground.
+  cvc::physics::body_state spawn_for(const std::string &pid);
+  // SERVER with physics: the height of the first static surface straight down from (x, y, Z_FROM)
+  // -- a terrain, a building, a floor; never a body with mass (an avatar, a dynamic vehicle) or one
+  // in motion. A kinematic body standing still counts as ground (the physics world tells static
+  // from kinematic only by motion). False when there is none below, or no physics.
+  bool ground_at(double x, double y, double z_from, double &z) const;
 
   // GENERIC ENTITIES (ARIADNE_WORLDS.md section 18.4). Every thing that moves in the holon's world,
   // one table: each participant's person, and the attached world's entities (its vehicles, boats).
@@ -336,10 +366,16 @@ public:
 
   // With physics: the room's static objects (the ground, the cube, ...), from the room scene at
   // STAMP (scene_stamp; a pump compares it to the tree's). Avatars stand still until the first
-  // set_statics with a written stamp (there is nothing to stand on).
-  void set_statics(const std::vector<avatar_static> &statics, const section_stamp &stamp);
+  // set_statics with a written stamp (there is nothing to stand on). WATER: the world's water
+  // with them (OW5j: world_replica's), which a boat's model floats on, and the avatars too in a
+  // world of the holon's own (OW9a: a dynamic avatar floats and is dragged in it as in the relay's
+  // world, the water of each tick's step in a replay as set_water keeps it by tick). An attached
+  // world (attach_world) has its own water.
+  void set_statics(const std::vector<avatar_static> &statics, const section_stamp &stamp,
+                   const std::vector<cvc::physics::field> &water = {});
   // ... at REVISION of no epoch (a host with no room tree).
-  void set_statics(const std::vector<avatar_static> &statics, std::uint64_t revision);
+  void set_statics(const std::vector<avatar_static> &statics, std::uint64_t revision,
+                   const std::vector<cvc::physics::field> &water = {});
   const section_stamp &statics_stamp() const noexcept { return _statics; }
 
   // THE WORLD'S RULES (world_rules.h; ARIADNE_WORLDS.md §3): four sections, each from its
@@ -379,6 +415,9 @@ public:
   // With physics: PID's energy now (on a client, the local avatar's is its prediction). False
   // without physics or for a pid with no body.
   bool energy(const std::string &pid, avatar_energy &out) const;
+  // With physics: PID's motion as of its last drive (walker@2: walking, wading or swimming; always
+  // walking under walker@1). False without physics or for a pid with no body.
+  bool motion(const std::string &pid, avatar_motion &out) const;
   // CLIENT: the server's reserve for the local avatar PID as of SERVER_TICK. The prediction is
   // corrected by how far it was off at that tick (its log of what it predicted then), and the
   // inputs replayed since keep their spending on top; with no log entry for that tick it takes
@@ -421,8 +460,12 @@ public:
   // the pose stream's samples are current, and seeking back to it, then forward again
   // at the next, would drop the local avatar's logged inputs twice. One more than
   // holon_config::stale_reading_ticks older is a restarted relay: a reading.
+  //
+  // STEER: the sample carries its angular velocity and steering angle (pose_sample::steer, OW5n):
+  // the vehicle the local participant drives takes them at reconcile (dynamic_vehicle_model::at).
+  // Unset (an older relay), auth's angular velocity is not known and the model's are kept.
   void apply_authoritative(const std::string &pid, const cvc::physics::body_state &auth,
-                           std::uint64_t server_tick);
+                           std::uint64_t server_tick, std::optional<double> steer = std::nullopt);
 
   // CLIENT: how many times apply_authoritative has re-aligned the replica's clock (each seek also
   // drops the local avatar's unacknowledged inputs: a visible jump). The first sample after
@@ -446,6 +489,10 @@ public:
   // client-local avatar's current prediction, or a peer's newest sample. Throws
   // std::out_of_range for an unknown pid.
   cvc::physics::body_state state(const std::string &pid) const;
+  // SERVER: the steering angle (rad, + left) of the vehicle a participant drives, with state()'s
+  // pose for the pose stream (OW5n); 0 for one on foot. Throws std::out_of_range for an unknown
+  // pid.
+  double steer(const std::string &pid) const;
 
   // A participant's DISPLAY pose this frame: predicted for the local avatar (between its last two
   // quanta), the integrated pose on a server, and for a peer its path through its samples.
@@ -476,12 +523,28 @@ public:
   // from AT along AT's velocity; a replay holds it where it is. The host holds each again every
   // frame (holon_sync's client_pump with an entity_playout does) and releases one it no longer
   // shows. False on a server, without physics, or for a size that is not finite and positive.
+  // MASS (kg): the vehicle's on the relay, when something there can push it (a jolt vehicle, a
+  // dynamic plant's box); 0 for a kinematic box. A jolt or boat model the participant drives meets
+  // it so (OW5o, held_obstacles).
   bool hold_entity(std::uint64_t id, const std::array<double, 3> &size,
-                   const cvc::physics::body_state &at);
+                   const cvc::physics::body_state &at, double mass = 0.0);
   void release_entity(std::uint64_t id);
   // The entities held, in id order; and where entity ID's box is now (false for one not held).
   std::vector<std::uint64_t> held_entities() const;
   bool held_entity_state(std::uint64_t id, cvc::physics::body_state &out) const;
+  // The entities held as the vehicle the local participant drives meets them (OW5o): a jolt or
+  // boat model holds their boxes in its world (dynamic_vehicle_model::hold_obstacles), each where
+  // it is at the end of the coming step; so does a dynamic plant's model, in a world made for its
+  // chassis box with the statics (OW5p). How many times a model was made again for room for more.
+  // With them, the peers' avatars (OW5p): each peer the walker's world holds, as a frictionless
+  // box of the avatar body's size and mass where it is shown, so the car shoves it as the relay's
+  // shoves that avatar -- but not one aboard a vehicle (set_aboard), whose pose is the vehicle's.
+  std::vector<vehicle_obstacle> held_obstacles() const;
+  // CLIENT: peer PID rides a vehicle the room shows (drives it, or is it): its pose is that
+  // vehicle's, so the car the local participant drives meets the vehicle, not an avatar there
+  // (held_obstacles). holon_sync's client_pump sets it from the room's entities.
+  void set_aboard(const std::string &pid, bool aboard);
+  std::uint64_t vehicle_rebuilds() const { return _vehicle_rebuilds; }
 
   // THE VEHICLE IT DRIVES, PREDICTED (section 18.5, OW5b). CLIENT: the local avatar PID drives (or
   // is) a vehicle on the kinematic plant with DRIVE's numbers (room_entity::drive): from now on its
@@ -496,13 +559,14 @@ public:
   // peer or an unknown pid, or for a DRIVE that is not valid(). A host stops it by registering the
   // participant again (client_pump does when the relay lets it out).
   bool predict_vehicle(const std::string &pid, const kinematic_drive &drive);
-  // The same for a vehicle on the dynamic, dynamic4w or jolt plant (OW5d, OW5e, OW5i,
-  // room_entity::dynamics): each quantum one step of its model (dynamic_vehicle_model: the relay's
-  // dyn_bike_plant or dyn_4w_plant without a world; a Jolt vehicle in a world of its own with the
-  // statics, set_statics, and the physics rules' gravity), and a sample it is not within
-  // reconcile_tol of starts it again from the sample, with the yaw rate, steering and driver (on
-  // jolt, the whole of its world) it had predicted for that tick (dynamic_vehicle_model::at). New
-  // statics rebuild a jolt model, its vehicle placed again where it is, at rest.
+  // The same for a vehicle on the dynamic, dynamic4w, jolt or dynamicboat plant (OW5d, OW5e,
+  // OW5i, OW5j, room_entity::dynamics): each quantum one step of its model (dynamic_vehicle_model:
+  // the relay's dyn_bike_plant or dyn_4w_plant without a world; a Jolt vehicle, or a boat, in a
+  // world of its own with the statics and water, set_statics, and the physics rules' gravity), and
+  // a sample it is not within reconcile_tol of starts it again from the sample, with the yaw rate,
+  // steering and driver (on jolt and dynamicboat, the whole of its world) it had predicted for that
+  // tick (dynamic_vehicle_model::at). New statics rebuild a jolt or boat model, its vehicle placed
+  // again where it is, at rest. A boat without water (no set_statics gave any) is not predicted.
   bool predict_vehicle(const std::string &pid, const dynamic_drive &drive);
   // The ground a dynamic plant's vehicle is predicted on (OW5g): the ground the relay's vehicles
   // drive on, as this client has it (world_replica::ground: the same document's grid and terrain);
@@ -510,6 +574,14 @@ public:
   // kept); 0 is none. client_pump sets it from its world_replica.
   void set_vehicle_ground(std::function<double(double, double)> ground, std::uint64_t revision);
   std::uint64_t vehicle_ground_revision() const { return _vground_rev; }
+  // The world's water from the step that ends past FROM_TICK on (OW5q): the relay's sea took a new
+  // keyframe, which its storms grew (world_replica::water, after water_from_tick). A boat's model
+  // and the avatars float on it from that step, and on the water before it in a replay from
+  // before it; a boat's model made later has it too. REVISION names it
+  // (world_replica::water_revision); set_statics starts the water afresh with its own.
+  void set_water(const std::vector<cvc::physics::field> &water, std::uint64_t from_tick,
+                 std::uint64_t revision);
+  std::uint64_t water_revision() const { return _water_rev; }
   // Whether PID's vehicle is predicted (predict_vehicle), and its model as of now (false for the
   // other plant's).
   bool predicts_vehicle(const std::string &pid) const;
@@ -530,11 +602,16 @@ private:
     cvc::physics::body_state parked_feet;
     double parked_reserve = 0.0;
     cvc::physics::body_state ride;
+    double ride_steer = 0.0; // its vehicle's steering angle (rad, + left), with ride
     // SERVER with a world attached: its feet after the last step, where it goes back in if the
     // world is replaced.
     cvc::physics::body_state last_feet;
     // CLIENT: its pose is real (added with one, or a sample has arrived); see add_participant.
     bool pose_known = true;
+    // CLIENT peer: aboard a vehicle the room shows (set_aboard), and the key its avatar's box has
+    // in the car the local participant drives (held_obstacles; apart from the entities' ids).
+    bool aboard = false;
+    std::uint64_t obstacle_key = 0;
     avatar_sim sim;       // server authoritative integrator
     avatar_intent intent; // latest intent (server input / client-local input)
     // SERVER: stamped intents waiting for their tick (queue_intent), in tick order.
@@ -584,9 +661,12 @@ private:
     cvc::physics::quat ease_rot;
     bool have_shown = false;
     cvc::physics::pose shown;
-    // physics: where it joined (a SERVER respawn point), and the CLIENT-local avatar's
+    // physics: where it joined, and the CLIENT-local avatar's
     // prediction log -- predicted_avatar's, over the Jolt world instead of avatar_sim.
     cvc::physics::body_state spawn;
+    // SERVER with physics: the ground's height where it last stood (respawn_if_lost).
+    double last_ground_z = 0.0;
+    bool stood = false;
     struct logged {
       std::uint64_t tick = 0;
       avatar_intent in;
@@ -627,18 +707,26 @@ private:
     cvc::physics::vec3 half_extents;
     cvc::physics::body_state at;
     int steps = 0;
+    double mass = 0.0;
   };
   std::map<std::uint64_t, held> _held;
+  std::uint64_t _vehicle_rebuilds = 0; // models made again for room for the room's vehicles
+  std::uint64_t _next_obstacle_key = std::uint64_t{1} << 63; // a peer's avatar box's (OW5p)
   bool world_reconcile(const std::string &pid, participant &p, const cvc::physics::body_state &auth,
                        std::uint64_t server_tick);
   // CLIENT: the predicted vehicle one quantum at TICK on IN (its step, then the command for the
   // navigator's next tick); and reconciled to a sample.
   void vehicle_step(participant &p, const avatar_intent &in, std::uint64_t tick);
   void vehicle_reconcile(participant &p, const cvc::physics::body_state &auth,
-                         std::uint64_t server_tick);
+                         std::uint64_t server_tick, std::optional<double> steer);
+  // Whether a vehicle predicted at heading YAW and velocity (VX, VY) moves as the sample AUTH does:
+  // within reconcile_yaw_tol and reconcile_speed_tol (OW5r).
+  bool moves_as_predicted(double yaw, double vx, double vy,
+                          const cvc::physics::body_state &auth) const;
   void dynamic_reconcile(participant &p, const cvc::physics::body_state &auth,
-                         std::uint64_t server_tick);
-  // The world a jolt vehicle is predicted in: the statics and the gravity (OW5i).
+                         std::uint64_t server_tick, std::optional<double> steer);
+  // The world a jolt vehicle or a boat is predicted in: the statics, the water and the gravity
+  // (OW5i, OW5j).
   jolt_vehicle_world jolt_world() const;
   // CLIENT: the predicted vehicle's chassis now, and before the last quantum.
   static cvc::physics::body_state vehicle_body(const participant &p, bool before = false);
@@ -656,8 +744,10 @@ private:
   void world_rules_for(std::uint64_t tick);
   // The veto's policy-free part (non-finite moves and yaws; set_intent keeps this), and its
   // policy part (the vertical and the speed cap; each step applies it under its tick's policy).
+  // DIVES (a walker@2 avatar with physics, OW9c): move.z without allow_vertical is a swimmer's
+  // dive or rise, kept from -1 to 1 rather than dropped.
   static avatar_intent finite_intent(const avatar_intent &in);
-  static avatar_intent veto(const avatar_intent &in, const avatar_policy &p);
+  static avatar_intent veto(const avatar_intent &in, const avatar_policy &p, bool dives = false);
   // Without physics: an avatar standing at `feet` under the rules at `tick` moves as `in` asks
   // plus its drift in the rules' wind (avatar_wind_drift), the same on the server and in a
   // client's prediction, at the tick's time.
@@ -712,11 +802,37 @@ private:
   std::uint64_t _newest_reading = 0;    // CLIENT: the newest tick taken as a clock reading
   section_stamp _statics;               // the room scene the statics came from
   std::vector<avatar_static> _statics_list; // ... and the statics themselves (for a detach)
+  std::vector<cvc::physics::field> _water;  // ... and the water with them (a boat's model's)
+  std::vector<timed_water> _water_after;    // ... and since, by tick (set_water, OW5q)
+  std::uint64_t _water_rev = 0;
+  // The water in the avatar world (OW9a): which of the above, as of which change to them. The
+  // water a step ends in is put there before it (avatar_water_for), so a replay from before a
+  // change runs in the water before it.
+  std::uint64_t _water_gen = 0;                        // bumped by set_statics and set_water
+  std::uint64_t _avatar_water_gen = ~std::uint64_t{0}; // _water_gen when it was put there
+  std::size_t _avatar_water_index = 0;                 // 0: _water; i: _water_after[i - 1]
+  bool _water_trimmed = false; // _water_after lost its oldest: _water is older than any kept
+  void avatar_water_for(std::uint64_t tick);
   SceneWorld *_scene = nullptr;             // SERVER: the world attached (attach_world)
+  std::uint64_t _scene_ground = 0;          // ... its ground_rev when everyone last spawned
   const void *_scene_world = nullptr;       // ... its physics world when the avatars went in
   void scene_step();                        // SERVER with a world attached: the due steps
   void update_rides();                      // ... each driver's ride, from its vehicle
   void get_out(const std::string &pid, participant &p); // ... its person back beside it
+
+  // SERVER with physics: PID back at a spawn point (where it joined, when the world has no avatar
+  // spawns) when it has fallen off the world.
+  void respawn_if_lost(const std::string &pid, participant &p);
+  // SERVER with a world attached: its ground changed (SceneWorld::ground_rev: a switch, a
+  // Regenerate, a dataset loaded), so drives end (get_out) and every avatar respawns (spawn_for)
+  // on the new ground. One whose own body is a vehicle stays in it.
+  void respawn_all_on_new_ground();
+  std::vector<const spawn_point *> avatar_points() const; // the spawns that serve avatars now
+  cvc::physics::body_state grounded(cvc::physics::body_state s) const; // s's feet on the ground
+  spawn_rules _avatar_spawns;                                          // SERVER: set_avatar_spawns
+  std::uint64_t _spawn_draw = 0; // ... the random draw's state
+  std::size_t _spawn_cursor = 0; // ... round_robin's next point
+  std::uint64_t _spawned = 0;    // ... the ring's next step
 };
 
 } // namespace ariadne

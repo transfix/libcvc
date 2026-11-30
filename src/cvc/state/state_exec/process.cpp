@@ -107,11 +107,11 @@ void process::release_state() {
 }
 
 bool process::heap_measure_due(uint64_t state_bytes) const {
-  if (max_memory == 0 || heap_measuring)
+  if (!measures_heap() || heap_measuring)
     return false;
   if (heap_alloc_bytes >= heap_remeasure_bytes(static_cast<std::size_t>(heap_bytes)))
     return true;
-  if (state_bytes + heap_bytes + heap_alloc_bytes >= max_memory)
+  if (max_memory > 0 && state_bytes + heap_bytes + heap_alloc_bytes >= max_memory)
     return heap_alloc_bytes > 0; // what natives allocated since may have crossed the budget
   return heap_check_steps > 0 && heap_steps >= heap_check_steps;
 }
@@ -284,7 +284,7 @@ const process_ptr &process_table::insert(process_ptr p) {
   (void)inserted;
   if (!is_finished(proc.status))
     assign_slot(proc, &it->second);
-  update(proc);
+  update(proc); // moves the generation
   return it->second;
 }
 
@@ -294,10 +294,15 @@ bool process_table::erase(int pid) {
     return false;
   update(*it->second); // out of every index (it already is, unless a field changed since)
   map_.erase(it);
+  ++generation_;
   return true;
 }
 
 void process_table::update(process &p) {
+  // S2-Q9: every status change but ready <-> running (set_status), and every priority change (a
+  // set-priority, a relevel), comes through here, so a publisher rebuilds its rows only when this
+  // moved. One that changed nothing a row shows moves it too: a rebuild costs nothing wrong.
+  ++generation_;
   process::table_entry &e = p.table;
   const bool finished = is_finished(p.status);
 
@@ -411,6 +416,14 @@ process_table::level *process_table::first_nonempty() {
     if (l.count > 0)
       return &l;
   return nullptr;
+}
+
+std::optional<int> process_table::best_runnable() const {
+  // levels_ is sorted by key, the best (lowest) first.
+  for (const level &l : levels_)
+    if (l.count > 0)
+      return l.key;
+  return std::nullopt;
 }
 
 std::uint32_t process_table::kth(const level &l, std::uint32_t k) const {
@@ -777,10 +790,27 @@ bool process_table::check() const {
 
 namespace detail {
 
+// S2-Q2: written under notifier_mu_, which notify() holds while it calls the notifier, so this
+// returns once no call of the old one runs, and none starts after.
+void wakeup::set_notifier(wake_notifier fn, void *ctx) {
+  std::lock_guard<std::mutex> lock(notifier_mu_);
+  // One owner at a time (K-12; attach refuses a scheduler with one, C-m3): a second notifier would
+  // take the first's place silently, and the first owner's clear would leave the second with none.
+  assert((!fn || notifier_.load(std::memory_order_relaxed) == nullptr) &&
+         "wakeup::set_notifier: a notifier is installed already");
+  notifier_ctx_ = fn ? ctx : nullptr;
+  notifier_.store(fn, std::memory_order_release);
+}
+
 #if defined(_WIN32)
 struct wakeup::impl {
   HANDLE event = nullptr; // auto-reset: a wait it satisfies consumes the notification
   HANDLE timer = nullptr; // a synchronization timer, high-resolution where there is one
+
+  void signal() {
+    if (event)
+      SetEvent(event);
+  }
 };
 
 wakeup::wakeup() : impl_(std::make_unique<impl>()) {
@@ -799,11 +829,6 @@ wakeup::~wakeup() {
     CloseHandle(impl_->timer);
   if (impl_->event)
     CloseHandle(impl_->event);
-}
-
-void wakeup::notify() {
-  if (impl_->event)
-    SetEvent(impl_->event);
 }
 
 bool wakeup::wait_until(clock::time_point t, bool precise) {
@@ -874,18 +899,18 @@ struct wakeup::impl {
   std::mutex mu;
   std::condition_variable cv;
   bool signaled = false;
+
+  void signal() {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      signaled = true;
+    }
+    cv.notify_one();
+  }
 };
 
 wakeup::wakeup() : impl_(std::make_unique<impl>()) {}
 wakeup::~wakeup() = default;
-
-void wakeup::notify() {
-  {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    impl_->signaled = true;
-  }
-  impl_->cv.notify_one();
-}
 
 bool wakeup::wait_until(clock::time_point t, bool /*precise*/) {
   // A far deadline (time_point::max(): none) is waited for an hour at a time, so no standard
@@ -904,6 +929,19 @@ bool wakeup::wait_until(clock::time_point t, bool /*precise*/) {
   }
 }
 #endif
+
+void wakeup::notify() {
+  // While a notifier is installed it is called instead of the signal (S2-Q2), under its lock. With
+  // none, one load and no lock. The lock re-checks it: after a set_notifier(nullptr), a signal.
+  if (notifier_.load(std::memory_order_acquire) != nullptr) {
+    std::lock_guard<std::mutex> lock(notifier_mu_);
+    if (const wake_notifier fn = notifier_.load(std::memory_order_relaxed)) {
+      fn(notifier_ctx_);
+      return;
+    }
+  }
+  impl_->signal();
+}
 
 // ---------------------------------------------------------------------------
 // detail::tree_changes

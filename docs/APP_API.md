@@ -31,6 +31,9 @@ threads, and named-mutex hub used throughout libcvc.*
   - [Scoped Locks](#scoped-locks)
   - [Mutex Debugging](#mutex-debugging)
 - [Program Execution (state_exec)](#program-execution-state_exec)
+  - [Continuous mode](#continuous-mode)
+  - [Messaging and control across groups](#messaging-and-control-across-groups)
+  - [The kernel pools](#the-kernel-pools)
   - [Ariadne hosts and the frame pump](#ariadne-hosts-and-the-frame-pump)
 - [Type Registration](#type-registration)
   - [Registering Type Names](#registering-type-names)
@@ -989,14 +992,15 @@ says which host and lane runs on which scheduler, and
   pids from `exec_pid_source()`.
 - `exec_async_host()`: the async host for `exec_scheduler()`, which it builds first. An async
   function registered with it parks its calling process while the kernel runs on the app's
-  background pool.
+  kernel pools ([below](#the-kernel-pools)).
 - `lock_manager()`: the `with-lock` table that `exec_scheduler()`, Ariadne's `init:` lane,
   pycvc's `Exec`s and every `exec_group` built on the app share. Made at the first call to it, to
   `exec_scheduler()`, to `exec_pool()` asking for threads, or by building an `exec_group` on the
   app, which fixes its mode from `state_exec.locks.threading`.
 - `exec_pool()` and `exec_pool(const pool_options &)` (`<cvc/core/exec_pool.h>`): the app's one
   pool of execution groups, which pumps `exec_group`s fork-join on persistent workers and the
-  calling thread (Ariadne's frame groups from Stage 1b, pycvc's `ExecPool`, a host's own groups).
+  calling thread (Ariadne's frame groups from Stage 1b, pycvc's `ExecPool`, a host's own groups),
+  or, for the groups a host attaches, continuously ([below](#continuous-mode)).
   It is built at the first call, under its own mutex: from the `pool_options` that call gives, else
   from the tree's `state_exec.threads` (a whole number or `auto`; the `CVC_EXEC_THREADS`
   environment variable overrides it), `state_exec.cpu_set` (`performance` or `all`) and
@@ -1011,12 +1015,20 @@ says which host and lane runs on which scheduler, and
   (`hardware_concurrency() - 1`, the affinity mask) and any worker that failed to start are logged
   once.
 - `exec_pool_probe()`: the pool if it has been built, else null. It never builds it.
+- `exec_scheduler_probe()`: group 0 if it has been built, else null. It never builds it (a host
+  that drains group 0 only once it exists, as pycvc's `ExecPool.run_all` does).
+- `exec_router()`: the app's router and pid directory (`<cvc/state/state_exec/exec_router.h>`,
+  threaded execution's S2b; [below](#messaging-and-control-across-groups)), made with group 0's
+  state at its first call and kept until the app goes. `exec_scheduler()` registers group 0 with
+  it, and each `exec_group` built on the app its channel prefixes.
 - `exec_pump_frame()`: one frame's pump of the app's groups, on the host thread, outside a pump:
   a single `exec_pool().pump_all` with a 0.1 s deadline from its entry and Ariadne's budget (200000
   steps and 0.1 s per group) over every registered frame group, with group 0 (`exec_scheduler()`,
-  once it is built and holds a live process; never built here) pumped first on the calling thread
-  as a host-affinity group: its token taken, `drain_ingress`, `wake_awaiting` and
-  `sync_run_steps`. A frame group the deadline skipped last frame starts before group 0 whenever
+  once it is built and holds a live process or has anything posted to it; never built here)
+  pumped first on the calling thread as a host-affinity group: its token taken, `drain_ingress`,
+  `wake_awaiting` and `sync_run_steps`. The token is taken in a try: while another thread holds it
+  (`ExecPool.run_all` draining group 0, `kill_owner` draining it inline) group 0 waits for the next
+  frame. A frame group the deadline skipped last frame starts before group 0 whenever
   the calling thread pumps it, so a busy group 0 delays it by one frame at most. In deterministic
   mode (the pool's, or with no pool the tree's `state_exec.deterministic` and
   `CVC_EXEC_DETERMINISTIC`) group 0 is pumped with steps only and no deadline, and its
@@ -1074,6 +1086,150 @@ for (;;) {
 }
 ```
 
+### Continuous mode
+
+A C++ host that wants its groups pumped whenever they have work, with no frame barrier, attaches
+them to the pool (threaded execution's S2a; [STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.4,
+4.9, 4.12). The thread that calls `attach` is the group's **attaching thread**, its host thread
+from then on:
+
+- `pool.attach(group)`: from now on the pool's workers pump the group whenever it has work (a
+  message, a completed async call, a lock grant, a timer), one pump at a time on the pool's budget
+  (`pool_options::pump_steps`, 20000 steps, and `pump_seconds`, 2 ms). A `group_affinity::host`
+  group, a group on a single lock manager, and every group of a pool with no workers or in
+  deterministic mode are pumped by the attaching thread alone, in `pump_host`. `attach` refuses
+  (`std::logic_error`) a group attached already, one a `pump_all` holds, and one whose scheduler
+  has a wake notifier installed; `pump_all` refuses an attached group.
+- `pool.with_group(group, fn)`: how the host touches an attached group's scheduler (submit, read
+  process info, kill, reap), since a worker may pump it at any time. `fn` runs on this thread under
+  the group's token, once a pump in progress has ended, and the group is woken after it, since what
+  `fn` did posts nothing. `group.execute(...)` called outside `with_group` runs under it by itself.
+  Posts (`group.sched().post_message`, `post_control`) need no token, and wake the group.
+- `pool.pump_host(max_seconds)` and `pool.wait_for_work(seconds)`, the host loop: `pump_host` runs
+  this thread's host queue (the `host_proxied` bodies of its groups, and the `on_complete`
+  callbacks of those a worker pumped), then pumps the groups only it pumps, and never blocks;
+  `wait_for_work` blocks until there is work for `pump_host`, or `seconds` passed, running the
+  queue meanwhile. An exception a body or callback threw is rethrown from them. Keep calling them:
+  a worker whose process waits for a host body (a `host_proxied` call that cannot park) waits until
+  this thread runs it, and is logged after 10 ms.
+- `pool.take_failed()`: this thread's groups whose pump failed (a C++ exception escaped it, and
+  their processes were killed with "internal error"), each once, detached and logged.
+  `wait_for_work` counts one as work until it is taken, so call it in the loop.
+- `pool.detach(group)`: no worker touches the group once it returns, its queued bodies and
+  callbacks have run on this thread, and it is an ordinary group again, which `pump_all` takes.
+  Detach what you attached before the attaching thread exits (nothing checks it, and `~exec_pool`
+  asserts that nothing is attached), or destroy the group attached, on its attaching thread: its
+  destructor leaves the pool first.
+- What would wait for itself is refused: `detach` from inside the group's own pump (a native or
+  callback of a group this thread pumps) or its own waiting body, and `with_group` inside its own
+  waiting body, throw `std::logic_error`; destroying a group inside `with_group`, a host body or a
+  waiting body of it aborts.
+- `pool.attached(group)` asks from any thread; `pool.stats()` adds continuous mode's counters
+  (`wakes`, `timer_wakes`, `requeues`, `parks`, `empty_wakes`, `moves`, `host_pumps`,
+  `long_host_waits`, `attached`, `active_workers`).
+
+```cpp
+cvc::app app;
+cvc::pool_options po;
+po.threads = 4;
+cvc::exec_pool &pool = app.exec_pool(po);  // first: the lock manager is shared
+
+cvc::state_exec::exec_group::options o;
+o.name = "sim";
+o.app = &app;
+cvc::state_exec::exec_group sim(std::move(o));
+bool done = false;
+pool.attach(sim);                          // this thread is sim's attaching thread
+pool.with_group(sim, [&] {                 // under sim's token: a worker may pump it at any time
+  cvc::state_exec::execute_options eo;
+  eo.on_complete = [&done](cvc::state_exec::value_t) { done = true; }; // runs on this thread
+  sim.execute(std::string("(begin (defun fib (n) (if (< n 2) n "
+                          "(+ (fib (- n 1)) (fib (- n 2))))) (fib 25))"),
+              eo);
+});
+while (!done) {
+  if (!pool.pump_host(0.002))              // bodies and callbacks, then groups only it pumps
+    pool.wait_for_work(0.016);             // until work comes, or the next frame is due
+  for (cvc::state_exec::exec_group *g : pool.take_failed())
+    (void)g;                               // failed and detached: log it, destroy or resubmit
+  // ... events: pool.with_group(sim, [&] { /* read, submit, kill, reap */ });
+}
+pool.detach(sim);                          // before this thread exits
+```
+
+### Messaging and control across groups
+
+Since threaded execution's S2b ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.5, 4.6) the
+groups of an app exchange messages and control each other's processes through the app's router.
+A group is the home of the channel keys under its `exec_group::options::channel_prefixes` (an
+isolated Ariadne document's group its prefix, a pooled pycvc `Exec` its chroot), registered when it
+is built; group 0 is the home of every key no prefix covers. While a group other than group 0 has
+a prefix, a program's `msg-send` on a key homed elsewhere goes to the home, and a `msg-recv` parks
+and subscribes there; a `#` key never moves. With no prefix registered nothing changes, and a group
+with no prefix keeps every key no prefix covers, as before.
+
+The pool's calls (`app.exec_pool()`, which is built with the app; any thread):
+
+- `pool.post_message(channel, value)`: post on `channel`, a resolved key (no chroot is applied), to
+  its home group. False when the home refused it: its ingress already holds
+  `state_exec.groups.ingress_cap` posts and sends not yet drained (65536 by default, 0 for none).
+  The value is moved in, as any post's.
+- `pool.post_control(pid, cmd)`: `cmd` (`kill`, `pause`, `resume`, `signal` or `set_priority`, a
+  host's, unchecked) to the group `pid` is in. True when that group took it, and its `done` is then
+  called once, where it is applied; false, `done` never called, for a pid the app does not know or a
+  group being destroyed. It never blocks.
+- `pool.kill_owner(owner)`: kill every process of `owner` in every group of the app, group 0
+  included, and return once every group has done it. The groups this thread may pump are drained
+  here; the others are waited for, this thread servicing its host queue meanwhile. Not from inside
+  a pump, a host body or a callback of the pool (`std::logic_error`).
+- `pool.info(pid)`: the process's row as its group last published it (`published_process`: pid,
+  name, owner, uid, scope, parent pid, status, priorities, floor, locks held, what it waits on,
+  steps, run seconds and memory, the last three up to 100 ms old), or `nullopt` for a pid the app
+  does not know or one not published since it was made. A group publishes at the end of each run
+  loop.
+
+`async_scheduler::post_message` returns `bool` too: false, posting nothing, past the cap (or while
+the scheduler is destroyed). With the router on it forwards a key homed in another group there,
+so a post to `exec_scheduler()` on an isolated document's channel reaches the document (one hop
+more than a post to its group). A program's `kill`, `pause` and `resume` reach a process in
+another group only when it has the program's own, non-empty, owner (`#t` for "requested"); a
+program with an owner sees only its owner's processes in its own group too, and owner `""` (a
+plain host's programs) has no rights across groups.
+
+```cpp
+cvc::exec_pool &pool = app.exec_pool();
+const bool posted =                           // false: its home's ingress is full
+    pool.post_message("docs.d1.inbox", cvc::state_exec::value_t(std::string("hello")));
+cvc::state_exec::control_cmd cmd;
+cmd.what = cvc::state_exec::control_cmd::kind::pause;
+pool.post_control(pid, std::move(cmd));       // to whichever group runs pid
+pool.kill_owner("ari#3:docs.d1");             // before freeing what its contexts point at
+if (auto row = pool.info(pid))
+  std::cout << row->name << ' ' << row->steps << '\n';
+```
+
+### The kernel pools
+
+An async function's kernel (`executor::background()`, the default) runs on the app's kernel pools
+(`trySubmitKernel`; [STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.9). Until this app's exec
+pool is built with workers, that is the background pool (`submitPooled`'s persistent workers),
+for every kernel, as before. Once it has workers the pools split, for the app's life:
+
+- `background_cpu`, max(1, cores - exec workers) persistent workers of its own, started together
+  when its first kernel comes, runs every kernel but an I/O call's, in priority order and FIFO
+  within one, so CPU-bound kernels and the exec workers fill the cores without oversubscribing
+  them;
+- the background pool, `background_io` then, keeps its size and its other tasks, and runs the
+  kernels of I/O calls (`async_options::io`, set by the net and room calls) and `compute_async`'s
+  blocking jobs.
+
+`setThreadPoolSize` ([THREAD_POOL.md](THREAD_POOL.md)) then sizes `background_io` only, and
+`getActiveThreadCount()` and `getPendingThreadCount()` count its tasks only;
+`backgroundCpuPoolSize()` is `background_cpu`'s size (0 until the split), and `kernelPoolHere()`
+says which pool the calling thread works for. `wait_for_threads()` and `~app` interrupt and wait
+for `background_cpu`'s tasks as they do the background pool's. A pool built apart from the app's,
+and an app whose pool has no workers, never split the kernel pools.
+
 ### Ariadne hosts and the frame pump
 
 An Ariadne document's programs run on `exec_scheduler()`, or on an execution group of the
@@ -1084,7 +1240,8 @@ document's own when the app tree's `ariadne.exec.isolate_documents` isolates it
 - `Runtime::drain()` is `drain_begin()` then `drain_end()`. `drain_begin()` is the frame's host
   work (the queued events and key bindings, the actions and residents submitted, the frame's tick
   posted) and notes `exec_pump_generation()`. `drain_end()` pumps the document's scheduler (group
-  0 a bounded slice, when the document used it or anything lives on it; the document's group, if
+  0 a bounded slice, when the document used it, anything lives on it or anything is posted to it,
+  under its token, left for the next drain while another thread holds it; the document's group, if
   it has one, through `exec_pool().pump_all`, 200000 steps and a 0.1 s deadline) unless
   `exec_pump_generation()` moved since this Runtime's `drain_begin()`, that is, unless the host
   called `exec_pump_frame()` in between; then it sweeps what finished. `drain_end()` alone runs

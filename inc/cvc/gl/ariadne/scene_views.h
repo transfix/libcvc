@@ -29,10 +29,10 @@
 // slices face the main camera, draws slices swept for a view's own camera (VolSliceNode::viewProp);
 // a volren node, raycast for the main view and composited into its pixels, is in no view. A
 // `type: volume` node takes an opacity override.
-// The widget reserves its rect in the window,
-// cuts it out of the window's background (ImGuiBackend::cut_window_background) and puts the
-// viewport there, so the view sits where the widget is, scrolls and moves with its window, and is
-// hidden on any frame the widget is not drawn (a closed or collapsed window, another tab).
+// The view draws into a texture of its own, the widget's size (Viewport::setTextureSize), and the
+// widget draws that texture as an image in its window, so the window stacks, clips and scrolls the
+// view as it does any of its content: a window in front covers it, and it covers a window behind.
+// It is hidden on any frame the widget is not drawn (a closed or collapsed window, another tab).
 // Dragging in it orbits its camera (the middle or right button pans), the wheel zooms, and a
 // double-click puts the camera back where azimuth: / elevation: / zoom: start it. In mode: slice
 // (CameraController::Mode::Slice) it looks straight down one axis: drags pan, the wheel zooms
@@ -53,15 +53,31 @@
 // renderer for the length of its draw (main_view_begin / main_view_end), so the views still have
 // them.
 //
+// A document mounted in the Ariadne shell (docs/roadmap/ARIADNE_SHELL.md 4.3, SH3) keeps its
+// scene, realized by the host at the mount's sub-prefix. Its own viewports (in its own windows)
+// show its scene, as when it runs alone: a viewport with no `scene:`, or `scene: <id>` naming one
+// of its scenes:, inside a mount with a scene finds the mount's. `scene: { mount: <as> }` shows
+// the scene of the document mounted as <as> beside it (includes.<as> in the viewport's scope): a
+// further view, which mirrors that scene's own viewport. Its scene window is that own viewport,
+// drawn into the window's texture: the scene's own renderer, with its lights, background and
+// shadows, from <sub>.viewers.main.camera. A view of a mounted scene is named after the mount
+// (two documents' views of one name never meet); its camera is <sub>.viewers.<view>.camera, as
+// alone. `fill: true` makes a view as tall as the rest of its window.
+//
 // AriRuntime owns one and registers the widget, so every AriRuntime host (arigl, pycvc_gl) has it.
 #pragma once
 
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
+
+class vtkProp;
+class vtkRenderer;
 
 namespace cvc {
 namespace ariadne {
@@ -73,6 +89,7 @@ class SceneRenderer;
 class ImGuiBackend;
 class CameraController;
 class SceneGraph;
+class GraphicsNode;
 namespace ariadne {
 
 struct RealizedScene; // scene_realize.h
@@ -90,8 +107,8 @@ struct SceneSlot {
   SceneGraph *sg = nullptr;                // its graph
   const RealizedScene *realized = nullptr; // its nodes and named cameras (null: none realized)
   std::string source;                      // the viewport its views mirror
-  bool anchor = false; // `source` is the scene's own, never shown: the views draw a pixel of it
-                       // under one of them so its shadow maps are baked
+  bool anchor = false; // `source` is the scene's own, never shown: while one of its views shows it
+                       // draws a pixel into a texture of its own, so its shadow maps are baked
 };
 
 class SceneViews {
@@ -108,6 +125,28 @@ public:
 
   // Register `type: viewport` with the backend.
   void register_widget();
+
+  // The mount whose scene the widgets at a scope see as their document's (ARIADNE_SHELL.md 4.3):
+  // the deepest one at or above it with a realized scene, "" for none. AriRuntime sets it to its
+  // adapter's. Without one, a view inside a mount shows the document's scene.
+  void set_mount_lookup(std::function<std::string(const std::string &scope)> mount_at);
+  // Whether a view of scene `scene` ("mount:<sub>" for a mount's) was drawn in the last walk: a
+  // mount's world that holds in the background holds while none was.
+  bool scene_drawn(const std::string &scene) const { return drawn_scenes_.count(scene) != 0; }
+  // Remove the views of scene `scene` and of its scenes: ("<scene>/<id>"), and their named
+  // cameras: a mount's scene is going (its viewports go after its views).
+  void drop_scene(const std::string &scene);
+  // The scene drawn in the main view in place of the document's (ARIADNE_SHELL.md 4.4, SH6): a
+  // mount's, "mount:<sub>", or "" for none. Its own viewport (the one its scene window draws into
+  // a texture) is drawn into the window's frame instead, the whole window, from its own camera,
+  // each frame whether a widget draws it or not; it counts as drawn (scene_drawn), so a world held
+  // in the background runs while it is in front. Set back to "", it goes back to its window,
+  // which draws it into a texture again when it is next drawn.
+  void set_front(const std::string &scene);
+  const std::string &front() const { return front_; }
+  // The views' own viewport for scene `scene`, by the viewport's name ("" when no view has it):
+  // for tests.
+  std::string own_viewport(const std::string &scene) const;
 
   // After the frame's widget walk (inside the render, before the renderers draw): hide each view
   // no widget drew this frame.
@@ -129,6 +168,8 @@ public:
     bool hit = false;
     double world[3] = {0.0, 0.0, 0.0};
     std::string node; // the realized node's id ("" when the prop is no node's)
+    // The on_pick: a press here runs: that node's own, else its nearest ancestor's ("" none).
+    std::string on_pick;
     // On a volume_slice node: the voxel the point lies in and its value. In a slice view the
     // pick meets the plane of the slice on the view's axis exactly; `world` is that point even
     // past the volume's edge (then hit and voxel are false), so a drag keeps reporting.
@@ -138,9 +179,10 @@ public:
     double value = 0.0;
     int axis = -1; // with plane: the axis the slice looks down (0 x, 1 y, 2 z)
   };
-  // Pick in view `view` at (x, y) in VTK display coordinates (framebuffer pixels from the lower
-  // left), against what the view drew last frame: what an `input: pick` viewport's left button
-  // does, for tests and hosts. False for a miss or no such view.
+  // Pick in view `view` at (x, y) in VTK display coordinates of the window (framebuffer pixels from
+  // the lower left; the view's texture is shown at its region), against what the view drew last
+  // frame: what an `input: pick` viewport's left button does, for tests and hosts. False for a
+  // miss or no such view.
   bool pick(const std::string &view, double x, double y, PickHit &hit) const;
 
   // The scene a viewport would show for `scene` ("" the main one), as the constructor's lookup
@@ -149,33 +191,70 @@ public:
     return scenes_ && scenes_(scene, out);
   }
 
+  // §5.30 the main view's pick at the pointer, for the document's right-click menu
+  // (Runtime::set_main_view_pick): what a viewport's pick writes (x, y, z, hit, node, i, j, k,
+  // value, axis, tags, app, view "main", mods), against the main scene's nodes as the main view
+  // draws them (main_view: hides some), or, while an application is in front (set_front), against
+  // its scene, `app` naming it. Empty where there is no ImGui.
+  std::vector<std::pair<std::string, std::string>> main_pick_fields() const;
+
 private:
   struct View;
   struct Camera; // a named camera (scene: cameras:) and its controller
-  View *view_for(const std::string &name, const std::string &scene);
+  // The view named `name` of scene `scene` ("" the main one, a scenes: id, or "mount:<sub>" and
+  // "mount:<sub>/<id>" for a mount's); `own`: the scene's own viewport (a mount's scene window).
+  View *view_for(const std::string &name, const std::string &scene, bool own);
+  void release(View &v); // its shadow pass's GL objects and its mirror viewport (not an own one)
+  void place_front();    // set_front's scene, drawn whole into the frame this frame
   Camera *named_camera(const std::string &scene, const std::string &name);
   void main_view_begin(); // the main renderer's StartEvent: take out what main_view: hides
   void main_view_end();   // ... and its EndEvent: put it back
   void bind_camera(View &v, const std::string &name); // "" its own, "main", or a named camera
   CameraController &controller(View &v);              // what a drag in v moves
+  // A view's frame: what it leaves out and restyles, its shadows, its camera framed once it has
+  // something to show and moved by dt. update() runs it for every view; the widget runs it for a
+  // view made in this frame's walk, so its first frame shows it.
+  void prepare(View &v, double dt);
+  // A named camera framed on its whole scene, the first time a shown view draws from it; `whole`
+  // is that scene's bounds (false when it has none).
+  bool frame_named(Camera &c, double whole[6]);
   // Where the keys of the viewport being drawn (pick:, pointer:, axis: { bind }) resolve, for a
   // view of `sg`: the scope its widget sits in, as its bind: (Backend::custom_scope).
   std::string key_scope(const SceneGraph &sg) const;
   bool pick_at(View &v, double x, double y, PickHit &hit) const;
   // An input: pick view's pick at the pointer, in `phase` (down, drag, up): written under its
-  // pick key, and its on_pick raised through `edit`.
+  // pick key, and through `edit` the on_pick: of the node the press landed on (PickHit::on_pick)
+  // raised, and the view's own.
   void pick(View &v, const char *phase, ::cvc::ariadne::CustomEdit &edit);
   // A pointer: view's pick at the pointer as it moves with no button down: written under its
   // pointer key with phase "hover" (no on_pick).
   void pointer(View &v);
-  // The keys a pick at the pointer writes (x, y, z, hit, node, i, j, k, value, axis, button,
-  // mods, phase, view, seq), `seq` counted by `seq`.
+  // The keys a pick at the pointer writes (x, y, z, hit, node, i, j, k, value, axis, tags,
+  // button, mods, phase, view, seq), `seq` counted by `seq`, and what it hit in `hit`.
   std::vector<std::pair<std::string, std::string>> pick_fields(View &v, const char *phase,
-                                                               long &seq) const;
+                                                               long &seq, PickHit &hit) const;
+  // A cell pick at (x, y) in `ren`'s display coordinates against the props `node_of` names, each
+  // by its node's id and the node (for its on_pick:), and on a volume_slice node of `realized`
+  // its voxel. pick_at's, and the main view's.
+  bool pick_props(
+      vtkRenderer *ren, double x, double y,
+      const std::unordered_map<vtkProp *, std::pair<std::string, const GraphicsNode *>> &node_of,
+      const RealizedScene *realized, PickHit &hit) const;
+  // §5.30 a hit's fields (x, y, z, hit, node, i, j, k, value, axis, tags: the node's own tags in
+  // scene `scene`, space-separated; app: app_of(scene)), as a pick writes them.
+  std::vector<std::pair<std::string, std::string>> hit_fields(const PickHit &hit,
+                                                              const std::string &scene) const;
+  // The application whose scene `scene` is, as the document's ariadne.focus names one: a mount's
+  // scope under the document's prefix ("includes.<as>"), "" for the document's own scenes. A
+  // pick's `app` field (ARIADNE_SHELL.md 4.4).
+  std::string app_of(const std::string &scene) const;
 
   SceneRenderer *view_;
   ImGuiBackend *backend_;
   std::function<bool(const std::string &, SceneSlot &)> scenes_;
+  std::function<std::string(const std::string &)> mount_at_; // set_mount_lookup
+  std::set<std::string> drawn_scenes_;                       // scene_drawn
+  std::string front_;                                        // set_front
   CameraController *main_;
   std::map<std::string, std::unique_ptr<View>> views_;
   std::map<std::string, std::unique_ptr<Camera>> cameras_; // by "<scene>|<name>"

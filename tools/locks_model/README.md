@@ -32,6 +32,10 @@ to `results/`, which is not committed.
 | `random_runs.py` | long random runs over larger worlds |
 | `run_long.sh` | the long run: all of the above at their full sizes |
 | `export_traces.py` | the manager operations of one-home scenarios and random runs (phases L1 and L2), as traces the C++ model check replays |
+| `state_word.py` | the group state word of the continuous pool (S2a, PL-1): a separate model, below |
+| `test_state_word.py` | its tests: the quick suite, and checks of its explorer |
+| `router.py` | the router protocol across exec groups (S2b, MS): a separate model, below |
+| `test_router.py` | its tests: the quick suite, and checks of its explorer |
 
 ## Running it
 
@@ -449,6 +453,741 @@ rest at 2 (at most `wide`'s 26 s); Release runs every one at 3 but `wide` (48-12
 `LocksModelStress` covers. The sanitizer lanes run bound 2. `PortMatchesPythonStateCountsHomes`
 replays its configurations only in an optimized build: copied and replayed, it would take about a
 minute in that Debug lane.
+
+## The state-word model (S2a, PL-1)
+
+`state_word.py` is a second model, separate from the lock model: the group state word of
+threaded execution's continuous pool (S2a;
+[`docs/STATE_EXEC_THREADED.md`](../../docs/STATE_EXEC_THREADED.md) 4.4 and 8.3's PL-1; the plan's
+S2-Q2, S2-Q4, S2-Q5 and S2-Q15), as the S2a interface commit froze it in its comment on
+`detail::group_pool_link` in
+[`exec_group.h`](../../inc/cvc/state/state_exec/exec_group.h): the bits SCHEDULED, NOTIFIED,
+PUMPING and DETACHING, and the pool's `queued`, `host_held` and `deferred` beside them under the
+ready-queue mutex Q. It shares only `Violation` with the lock model, and like `gdestroy` it has no
+C++ port. `test_state_word.py` tests it.
+
+**A step** is one atomic operation: a fetch_or, fetch_and, CAS, load or store of the word; a take
+or release of Q, of the notifier lock NL (`detail::wakeup`'s, held while the notifier runs), of an
+ingress mutex or of the lock port's mutex; a take or release of the token. What only Q's holder
+touches (the ready queue, the pool's record of the group, the timer heap) is folded into the step
+that holds Q. A state is a flat list of small ints, kept as bytes, explored breadth first, so each
+trace is a shortest one. The workers are interchangeable, so a state is kept with its workers
+sorted; and with one group pop is under Q and the group is queued once, so at most one worker is
+past its pop at a time: a third worker adds no state (`deep-three-workers` has the default's
+count).
+
+**The actors** (S2-Q15):
+- posters, alternately an ingress post (the ingress mutex, the entry, then `wakeup::notify`
+  under NL calling wake(g)) and a lock post (the same under the port's mutex, dropped once the
+  port is closed);
+- workers: pop and PUMPING in one step under Q, clear NOTIFIED, take the token, drain and run,
+  release the token, the release under Q. A run's outcome is a choice: runnable work left or
+  not, a sleeper's deadline (none, future, or already due at the release), a failure
+  (`failures`), a waiting host body (`waiting`, run by the attaching thread under the blocked
+  worker's token);
+- the timer: a filed deadline firing under Q as wake(g), at any time, so stale fires are
+  explored;
+- hosts: with_group on other threads. Its fn does nothing, posts, or submits directly under the
+  token, as `exec_group::execute` does (a ready process, no post). A host may race a detach at
+  any point, but not a teardown: a host program does not use a group it is destroying, so only a
+  with_group that set host_held before the teardown began is the teardown's to wait for. With the
+  hold handoff, or in the liveness check, a host waits as the pool waits: a look under Q, then a
+  wait linked on the group until a release or a hold's end notifies it, then a look again;
+- the attaching thread: attach's wake, its own with_group calls (`bodies`), its host entries
+  (`entries`: bodies or callbacks a pump queued, each run under the token as the pool's
+  `service_once` runs one), the servicing of waiting bodies, take_failed, and last the teardown
+  or the detach, S2-Q4's five steps.
+
+**The properties** (PL-1), each a violation name. In every state: `double-queue`,
+`queued-while-pumped`, `queued-unscheduled`, `two-pumpers`, `pump-host-held`, `token-contended`
+(a take finds another thread's token) and `body-without-token`. After the detach:
+`wake-after-detach`, `read-after-detach` (a worker or the timer), `record-after-detach` (anyone,
+once the attachment is dropped) and `use-after-free`. When every actor is idle (between posts, at
+the top of its loop, not started or done, between operations), for an attached group not
+detaching: `lost-wake` (a post not drained, or runnable work left, and the group not queued),
+`lost-timer` and `stuck-scheduled` (SCHEDULED set, the group in no queue, so every later wake is a
+no-op). No step enabled while an actor is not idle is a `deadlock`. With the hold handoff:
+`stranded-hold` (at an idle point, a hold handed to a host that will not take it up),
+`frozen-while-host-away` (a hold handed to the attaching thread while it is busy outside the
+pool: every pop defers until it services again), `handoff-over-hold`, `handed-without-holder`
+and `waiting-body-dropped` (step 4 drops a waiting body its worker blocks on). The liveness check
+(`--opts live=1`) adds `host-starved` and `entry-starved`, below.
+
+**Running it.**
+
+    python -I state_word.py --actors posters=2,workers=2,hosts=1,bodies=1,teardown=1 --amend all
+    python -I state_word.py --suite quick     # the CI checks, about 30 s
+    python -I state_word.py --suite deep      # quick, then the larger bounds (locks-deep.yml)
+    python -I test_state_word.py              # unittest: the quick suite, and the explorer's checks
+
+The first prints JSON like `explore.py`'s: `states`, `transitions`, `idle_states`, `seconds`,
+`complete` and `violations`, each with its detail, its length in steps and its trace. `--actors`
+counts posters, workers, hosts and bodies and ends the attaching thread with `teardown=1` (the
+default) or `detach=1`; `--opts` sets `posts` (per poster), `timer`, `sleeps` (sleepers the runs
+may arm), `waiting`, `failures`, `pre` (posts before attach), `nested` (a body that detaches
+inside its fn), `entries` (host entries the pumps may queue), `repop` (a worker whose release
+queues the group again pops it in the same critical section, as the pool's next slot does) and
+`live` (the liveness check); `--amend` takes `all` (the default: the transitions as amended in
+`exec_group.h`, with the hold handoff, `handoff-idle`, `handoff-waiting` and `handoff-giveback`),
+`none` (as S2a.0 first froze them) or names; `--mutation` a name; `away=1` lets the attaching
+thread leave the pool's calls for good (busy elsewhere). `--suite` exits 0 only when every check
+holds: the amended transitions find nothing, each finding is found without its amendment, and
+each mutation is caught.
+
+### What it finds in the frozen transitions
+
+Posters, workers, the timer and the teardown alone satisfy every property at every bound tried.
+The host side does not. Each finding has an amendment (`--amend`); with all four nothing is found.
+The `finding-*` checks of the quick suite run every amendment but one and must find its violation.
+
+1. **`host-wake`, a lost wake.** with_group's release re-queues the group only "if deferred". A
+   with_group or host body that submits under the token (with_group's purpose: "submit, read,
+   kill, reap"), or a deferred `on_complete` that submits a follow-up, makes an idle group
+   runnable and posts nothing, so nothing ever pumps it. The amendment: when no pop was deferred,
+   the release does wake's transition under Q (fetch_or(S|N), and queue unless SCHEDULED or
+   DETACHING was set).
+2. **`host-excl`.** Hosts wait only for PUMPING, and host_held is one flag: a with_group on
+   another thread and the attaching thread's body take the token side by side
+   (`token-contended`), and in a teardown one's release clears the other's flag, step 2 passes,
+   and the group is destroyed under a with_group (`use-after-free`, 33 steps). The amendment:
+   host_held names its thread, and a host also waits while another thread holds it.
+3. **`host-detaching`.** A with_group racing a detach sets host_held without looking at
+   DETACHING, after step 2 looked: the token is contended at step 3, and the host's release
+   writes the pool's record after step 4 dropped it (`record-after-detach`). The amendment: a
+   host that finds DETACHING set, or the group no longer attached, under Q sets nothing and takes
+   the token as for an unattached group once the detach is over.
+4. **`nested-release`** (`--opts nested=1`). Step 2 waits for "a host_held of another thread",
+   which admits a detach inside the same thread's with_group; with_group's release then writes
+   the dropped record (25 steps). The amendment: the release reads the attachment first (or a
+   detach inside with_group is refused).
+
+With the four amendments, now in `exec_group.h`, the host transition reads as follows (with the
+fourth finding's other choice its last sentence would be "Never a detach or a teardown of g
+inside fn (asserted)", and step 2 would wait for any host_held); step 4 says too that the word is
+stored 0 only after the notifier is cleared (the mutation `zero-before-clear` below). The hold
+handoff changes this row again (next section):
+
+    - with_group, or a non-waiting host body, on a host thread: under Q (each time it looks):
+      if detaching is set or g is no longer attached, set nothing and take the token as for an
+      unattached group once the detach is over (at once on the attaching thread); else wait
+      while pumping is set or another thread holds host_held (servicing that thread's host
+      queue meanwhile), then set host_held to this thread; take the token, run, release it;
+      under Q clear host_held, and if deferred, clear it and queue g again, else as wake(g) (fn
+      may have submitted, killed or resumed under the token, which posts nothing). If fn
+      detached g, the release leaves the pool's record alone.
+
+The shortest traces of the first three (`hh` host_held, `tok` the token, `fl` posts not drained,
+`ready` runnable work left; `python -I state_word.py` with the options shown prints them):
+
+`finding-host-wake`, `lost-wake` (23 steps):
+
+    python -I state_word.py --actors posters=0,workers=1,bodies=0,teardown=0 --opts timer=0 \
+        --amend host-excl,host-detaching,nested-release
+
+    initial: word 0, nothing queued or held
+    H1: with_group: the group is attached                          0
+    A: attach: installs the notifier; wakes g: fetch_or(S|N) finds 0 S|N
+    A: takes Q                                                     S|N
+    A: queues g                                                    S|N queued
+    A: releases Q                                                  S|N queued
+    W1: takes Q, pops g, fetch_or(P)                               S|N|P
+    W1: releases Q                                                 S|N|P
+    W1: fetch_and(~N)                                              S|P
+    W1: takes the token                                            S|P tok=W1
+    W1: run: ends with runnable=False, next_deadline=none          S|P tok=W1
+    W1: releases the token                                         S|P
+    W1: takes Q                                                    S|P
+    W1: release: fetch_and(~P)                                     S
+    W1: release: CAS(S -> 0) succeeds                              0
+    W1: releases Q                                                 0
+    H1: takes Q, looks: free: sets host_held                       0 hh=H1
+    H1: releases Q                                                 0 hh=H1
+    H1: takes the token                                            0 hh=H1 tok=H1
+    H1: runs fn: submits a process directly (exec_group::execute: no post) 0 hh=H1 tok=H1 ready
+    H1: releases the token                                         0 hh=H1 ready
+    H1: takes Q                                                    0 hh=H1 ready
+    H1: clears host_held (not deferred)                            0 ready
+    H1: releases Q                                                 0 ready
+    every actor is idle or done -> VIOLATION lost-wake: runnable work left and the group is not queued (word 0)
+
+`finding-host-excl`, `token-contended` (12 steps):
+
+    python -I state_word.py --actors posters=0,workers=1,teardown=0 --opts timer=0 --amend \
+        host-wake,host-detaching,nested-release
+
+    initial: word 0, nothing queued or held
+    H1: with_group: the group is attached                          0
+    H1: takes Q (PUMPING clear), sets host_held                    0 hh=H1
+    H1: releases Q                                                 0 hh=H1
+    H1: takes the token                                            0 hh=H1 tok=H1
+    A: attach: installs the notifier; wakes g: fetch_or(S|N) finds 0 S|N hh=H1 tok=H1
+    A: takes Q                                                     S|N hh=H1 tok=H1
+    A: queues g                                                    S|N queued hh=H1 tok=H1
+    A: releases Q                                                  S|N queued hh=H1 tok=H1
+    A: starts a host body                                          S|N queued hh=H1 tok=H1
+    A: takes Q (PUMPING clear), sets host_held                     S|N queued hh=A tok=H1
+    A: releases Q                                                  S|N queued hh=A tok=H1
+    A: takes the token  -> VIOLATION token-contended: A takes the token while H1 holds it
+
+`finding-host-detaching`, `token-contended` (15 steps):
+
+    python -I state_word.py --actors posters=0,workers=1,bodies=0,teardown=0,detach=1 --opts \
+        timer=0 --amend host-wake,host-excl,nested-release
+
+    initial: word 0, nothing queued or held
+    H1: with_group: the group is attached                          0
+    A: attach: installs the notifier; wakes g: fetch_or(S|N) finds 0 S|N
+    A: takes Q                                                     S|N
+    A: queues g                                                    S|N queued
+    A: releases Q                                                  S|N queued
+    A: starts the detach                                           S|N queued
+    A: detach step 1: takes Q                                      S|N queued
+    A: fetch_or(D)                                                 S|N|D queued
+    A: releases Q                                                  S|N|D queued
+    A: step 2: takes Q: PUMPING clear, no host_held of another thread S|N|D queued
+    A: releases Q                                                  S|N|D queued
+    H1: takes Q, looks: free: sets host_held                       S|N|D queued hh=H1
+    H1: releases Q                                                 S|N|D queued hh=H1
+    A: step 3: takes the token                                     S|N|D queued hh=H1 tok=A
+    H1: takes the token  -> VIOLATION token-contended: H1 takes the token while A holds it
+
+### The hold handoff and dropped host entries (S2a.4)
+
+The pool (S2a.4) added two things to the amended transitions; the model checks both.
+
+**The handoff** (`hold-handoff`). A release that queues the group again (runnable, a deadline
+due, or the CAS failed on NOTIFIED) first sets host_held for a host waiting to hold it, on its
+behalf: a with_group linked as waiting, else the attaching thread when it has host entries for
+the group. The pop that follows finds host_held set and leaves the group notified and deferred;
+the host takes the hold up at its next look (or, the attaching thread, when it runs the entry),
+runs, and releases as the host row says (deferred: queue it again; else wake's transition). A
+detach's step 1 takes back a hold handed over and not yet taken up. Without it, a worker that
+queues its group and pops it again in one critical section (`repop=1`, as the pool's next slot
+does) keeps every host off a group that stays runnable: the pool saw with_group and host bodies
+starve (CT-3 took 359 s), and the model finds it (`finding-no-handoff`: `host-starved`,
+`entry-starved`).
+
+**It is safe**: with the handoff, every property holds at every bound below, with host entries,
+the same-section re-pop, failures, waiting bodies, detach and teardown; no hold is stranded,
+handed over another or left without a holder, and no token is contended. Its progress has two
+holes, each with a fix the model checks: a group made idle and woken again at once, and an
+attaching thread busy outside the pool.
+
+**But it does not stop starvation** (`finding-handoff-idle`). A release that makes the group
+idle (its CAS succeeds) hands nothing over. When the group is woken again at once (a short timer,
+such as the 1 ms frame-waiter beat, or a steady stream of posts), a worker pops it before the
+waiting host, notified by the release, takes Q and looks; the host finds it pumping, links itself
+again, and the next release again makes the group idle. The trace below repeats for ever.
+**`handoff-idle`**, the same handoff in a release whose CAS makes the group idle, cures it: the
+host then holds an idle group, and its release's wake queues the group again (one spurious pump
+at most). With both, the liveness check finds no starvation at any bound below.
+
+**To whom the attaching thread's hold goes.** As built, the release hands the hold to the
+attaching thread whenever it has a host entry for the group, whatever that thread is doing. A
+thread busy outside the pool (not in pump_host, wait_for_work, with_group or a detach) then has
+the group frozen: every pop defers, and nothing pumps the group's posted or runnable work until
+the thread services again (R2b's probe: one pump in 10 s). The model lets the attaching thread
+leave the pool's calls for good (`--opts away=1`) and checks, when every actor is idle, that no
+hold is handed to it then (`frozen-while-host-away`; `finding-handoff-as-built`, 18 steps). The
+fix handing the hold only to a host waiting now (`handoff-waiting`: a with_group linked as
+waiting, or the attaching thread inside pump_host or wait_for_work with entries for the group) is
+not enough alone: the thread can be handed the hold while it services and then return from
+pump_host or wait_for_work before it runs the entry (`finding-handoff-giveback`, 18 steps).
+`handoff-giveback` closes it: a thread leaving those calls gives back a hold handed to it and not
+taken up (host_held cleared, its waiters notified, and the group queued again if a pop deferred
+it). With both, nothing is found, and an attaching thread that services is never starved (the
+liveness check, `live-amended-away`).
+
+**The liveness check** (`--opts live=1`, without the symmetry reduction) looks, for each host
+waiting to hold the group and for the group's host entries, for a reachable cycle that keeps it
+waiting and is fair: each actor enabled in every state of the cycle steps in it (weak fairness),
+and so does each actor that waits only for a free mutex in some state of it (the mutexes are taken
+as starvation-free; a host notified by a release waits only for Q). Each strongly connected
+component of the waiting states is tested; one with such a cycle is reported with the path to it
+and the cycle.
+
+**Revoking a handed hold** (step 1) is safe, and not needed for safety as the pool builds the
+wait: a host linked as waiting always takes a handed hold up at its next look, before it looks at
+DETACHING, and step 2 then waits for it. The revocation is what keeps a hold from stranding should
+a host ever stop waiting: the mutation `no-revoke`, where a with_group stops waiting when a
+teardown begins, leaves step 2 waiting for ever (`deadlock`). With the revocation, a with_group
+that was waiting when ~exec_group began is turned away to the unattached path and then uses a
+destroyed group; that is the host program's race, as before the handoff (it held nothing of its
+own when the teardown began).
+
+**Host entries dropped by `detach_end`** (the teardown's step 4; `detach` runs them in step 5).
+No waiting body can be among them: step 2 waited for PUMPING, and a waiting body's worker pumps
+until the body ran (the check `waiting-body-dropped` holds). After step 4 nothing runs one, and
+no worker or host waits on one; the processes parked on them are killed in step 5.
+
+In the words of `exec_group.h`'s comment, the rows that change (the model runs these):
+
+    - release, under Q: clear pumping. detaching: done (the teardown waits for this). A failed
+      pump: see failure. Else, when a host waits to hold g now (a with_group linked on g as
+      waiting, else its attaching thread inside pump_host or wait_for_work with host entries for
+      g), set host_held to that host on its behalf (the hold is handed over: the pop that follows
+      leaves g notified and deferred); an attaching thread that leaves pump_host or
+      wait_for_work with a hold handed to it and not taken up gives it back under Q (host_held
+      cleared, its waiters notified, and g queued again if deferred).
+      Then pump_result::runnable, or its next_deadline due: queue g again. Else CAS the word
+      from exactly `scheduled` to 0, and only if that succeeds file next_deadline (if any) in
+      the pool's timer heap; if it fails (a post set notified), queue g again.
+    - with_group, or a non-waiting host body, on a host thread: under Q (each time it looks): a
+      hold a release handed this thread is taken up; else if detaching is set or g is no longer
+      attached, [as now]; else wait, linked on g as waiting to hold it, while pumping is set or
+      another thread holds host_held (servicing this thread's host queue meanwhile), then set
+      host_held to this thread; [the rest as now].
+    - detach and teardown: (1) under Q set detaching, and take back a hold handed over and not
+      yet taken up (host_held and deferred cleared, its host notified); [(2), (3) as now]; (4)
+      under Q leave the ready queue, the next slots, the ready list, the failed list and the
+      timer heap, and take the group's host-queue entries off its attaching thread's queue (no
+      waiting body is among them: step 2 waited for pumping); [the rest of (4) as now]; (5) the
+      teardown drops those entries unrun and kills (which settles their calls), shuts the host
+      down, purges and reaps; detach runs them instead and releases the token.
+
+The cycle (`hh` host_held):
+
+`finding-handoff-idle`, `host-starved` (27 steps):
+
+    python -I state_word.py --actors posters=0,workers=1,bodies=0,teardown=0 --opts \
+        pre=1,repop=1,live=1,entries=1 --amend \
+        host-wake,host-excl,host-detaching,nested-release,hold-handoff,handoff-waiting,handoff-giveback
+
+    initial: word 0, nothing queued or held
+    H1: with_group: the group is attached                          0 fl=1
+    A: attach: installs the notifier; wakes g: fetch_or(S|N) finds 0 S|N fl=1
+    A: takes Q                                                     S|N fl=1
+    A: queues g                                                    S|N queued fl=1
+    A: releases Q                                                  S|N queued fl=1
+    W1: takes Q, pops g, fetch_or(P)                               S|N|P fl=1
+    W1: releases Q                                                 S|N|P fl=1
+    W1: fetch_and(~N)                                              S|P fl=1
+    W1: takes the token                                            S|P tok=W1 fl=1
+    W1: drains 1 post(s); run: ends with runnable=False, next_deadline=future (armed a sleeper) S|P tok=W1
+    H1: takes Q, looks: pumping: links itself as waiting to hold g S|P tok=W1
+    H1: releases Q, waits                                          S|P tok=W1
+    W1: releases the token                                         S|P
+    W1: takes Q                                                    S|P
+    W1: release: fetch_and(~P)                                     S
+    W1: release: CAS(S -> 0) succeeds; files next_deadline in the heap 0
+    W1: releases Q                                                 0
+    T: takes Q, the deadline falls due                             0
+    T: as wake: fetch_or(S|N) finds 0: queues g                    S|N queued
+    T: releases Q                                                  S|N queued
+    W1: takes Q, pops g, fetch_or(P)                               S|N|P
+    W1: releases Q                                                 S|N|P
+    W1: fetch_and(~N)                                              S|P
+    W1: takes the token                                            S|P tok=W1
+    W1: run: ends with runnable=False, next_deadline=future        S|P tok=W1
+    H1: wakes, takes Q, unlinks itself, looks again: pumping: links itself as waiting to hold g S|P tok=W1
+    H1: releases Q, waits                                          S|P tok=W1
+    ... and the cycle from step 13 repeats for ever: H1, waiting to hold g in with_group, waits for ever: a fair cycle of 24 states keeps it pending (each actor enabled throughout, or waiting for a free mutex, steps in it)
+
+### The mutations
+
+Each breaks one transition of the amended protocol and must be caught (`mutation-*`):
+- `release-store`: the release clears SCHEDULED by a load and a plain store
+  instead of the CAS. A post lands between them: its wake finds SCHEDULED and leaves NOTIFIED,
+  which the store wipes, so its entry is never drained (`lost-wake`, below).
+- `pump-host-held`: pop pumps a host-held group; the worker holds the token
+  with host_held set (`pump-host-held`, below), or finds the host's token (`token-contended`).
+- `zero-before-clear`: the detach stores 0 before clearing the notifier. A wake in progress finds
+  DETACHING clear under Q and queues the detached group (`queued-unscheduled`, then a worker's
+  `read-after-detach` and `use-after-free`): the word goes to 0 only after the notifier is
+  cleared.
+- `wake-no-recheck`: wake queues without looking at DETACHING again under Q; a wake whose fetch_or
+  preceded step 1 queues the group after step 4 left the queue (`read-after-detach`).
+- `pop-no-detaching`: pop pumps a detaching group after step 2 passed (`read-after-detach`,
+  `token-contended`).
+
+`mutation-release-store`, `lost-wake` (19 steps):
+
+    python -I state_word.py --actors posters=1,workers=1,hosts=0,bodies=0,teardown=0 --amend \
+        all --mutation release-store
+
+    initial: word 0, nothing queued or held
+    A: attach: installs the notifier; wakes g: fetch_or(S|N) finds 0 S|N
+    A: takes Q                                                     S|N
+    A: queues g                                                    S|N queued
+    A: releases Q                                                  S|N queued
+    W1: takes Q, pops g, fetch_or(P)                               S|N|P
+    W1: releases Q                                                 S|N|P
+    W1: fetch_and(~N)                                              S|P
+    W1: takes the token                                            S|P tok=W1
+    W1: run: ends with runnable=False, next_deadline=none          S|P tok=W1
+    P1: takes IM, pushes an ingress entry                          S|P tok=W1 fl=1
+    P1: takes NL: calls the notifier, wake(g)                      S|P tok=W1 fl=1
+    W1: releases the token                                         S|P fl=1
+    W1: takes Q                                                    S|P fl=1
+    W1: release: fetch_and(~P)                                     S fl=1
+    W1: release (mutated): loads S                                 S fl=1
+    P1: wake: fetch_or(S|N) finds S: done                          S|N fl=1
+    P1: releases NL, IM                                            S|N fl=1
+    W1: release (mutated): stores 0                                0 fl=1
+    W1: releases Q                                                 0 fl=1
+    every actor is idle or done -> VIOLATION lost-wake: a post not drained and the group is not queued (word 0)
+
+`mutation-pump-host-held`, `pump-host-held` (11 steps):
+
+    python -I state_word.py --actors posters=1,workers=1,bodies=0,teardown=0 --amend all \
+        --mutation pump-host-held
+
+    initial: word 0, nothing queued or held
+    H1: with_group: the group is attached                          0
+    H1: takes Q, looks: free: sets host_held                       0 hh=H1
+    H1: releases Q                                                 0 hh=H1
+    A: attach: installs the notifier; wakes g: fetch_or(S|N) finds 0 S|N hh=H1
+    A: takes Q                                                     S|N hh=H1
+    A: queues g                                                    S|N queued hh=H1
+    A: releases Q                                                  S|N queued hh=H1
+    W1: takes Q, pops g, fetch_or(P)                               S|N|P hh=H1
+    W1: releases Q                                                 S|N|P hh=H1
+    W1: fetch_and(~N)                                              S|P hh=H1
+    W1: takes the token  -> VIOLATION pump-host-held: W1 holds the token while H1 holds host_held
+
+### State counts and times
+
+Measured on 2026-11-20 on the Windows builder (Python 3.11, one process, other builds beside it):
+the states (one per orbit of the workers), the transitions and the seconds of each check.
+
+| Check | Configuration (beside the defaults) | States | Transitions | Seconds | Found |
+|---|---|---|---|---|---|
+| `amended` | amend all | 364,236 | 1,144,396 | 6.6 | - |
+| `amended-detach` | posters=1, hosts=2, bodies=0, detach, failures=1, amend all | 195,532 | 548,287 | 3.5 | - |
+| `amended-waiting` | posters=1, hosts=0, waiting=1, failures=1, amend all | 14,060 | 30,548 | 0.2 | - |
+| `amended-nested` | posters=1, workers=1, hosts=0, detach, timer=0, nested=1, amend all | 5,892 | 11,471 | 0.0 | - |
+| `finding-host-wake` | posters=0, workers=1, bodies=0, no teardown, timer=0, amend all but host-wake | 423 | 666 | 0.0 | lost-wake |
+| `finding-host-excl` | posters=0, workers=1, no teardown, timer=0, amend all but host-excl, hold-handoff, handoff-idle, handoff-waiting, handoff-giveback | 5,500 | 11,044 | 0.0 | token-contended |
+| `finding-host-excl-teardown` | posters=0, workers=1, timer=0, amend all but host-excl, hold-handoff, handoff-idle, handoff-waiting, handoff-giveback | 13,992 | 30,397 | 0.1 | record-after-detach, token-contended, use-after-free |
+| `finding-host-detaching` | posters=0, workers=1, bodies=0, detach, timer=0, amend all but host-detaching | 1,976 | 3,491 | 0.0 | record-after-detach, token-contended |
+| `finding-nested` | posters=1, workers=1, hosts=0, detach, timer=0, nested=1, amend all but nested-release | 5,832 | 11,413 | 0.1 | record-after-detach |
+| `mutation-release-store` | posters=1, workers=1, hosts=0, bodies=0, no teardown, amend all, mutation release-store | 395 | 652 | 0.0 | lost-wake |
+| `mutation-pump-host-held` | posters=1, workers=1, bodies=0, no teardown, amend all, mutation pump-host-held | 6,970 | 16,974 | 0.1 | pump-host-held, token-contended |
+| `mutation-zero-before-clear` | posters=1, workers=1, hosts=0, bodies=0, amend all, mutation zero-before-clear | 1,604 | 3,077 | 0.0 | queued-unscheduled, read-after-detach, use-after-free |
+| `mutation-wake-no-recheck` | posters=1, workers=1, hosts=0, bodies=0, amend all, mutation wake-no-recheck | 1,632 | 3,112 | 0.0 | read-after-detach, use-after-free |
+| `mutation-pop-no-detaching` | posters=1, workers=1, hosts=0, bodies=0, amend all, mutation pop-no-detaching | 2,350 | 4,592 | 0.0 | read-after-detach, token-contended, use-after-free |
+| `amended-entries` | posters=1, entries=1, amend all | 239,232 | 657,070 | 4.6 | - |
+| `amended-entries-repop` | posters=1, entries=1, repop=1, amend all | 216,575 | 586,388 | 4.4 | - |
+| `live-amended` | posters=1, workers=1, no teardown, pre=1, repop=1, live=1, entries=1, amend all | 229,885 | 614,407 | 4.9 | - |
+| `live-amended-detach` | posters=0, workers=1, detach, pre=1, repop=1, live=1, entries=1, failures=1, amend all | 76,059 | 175,725 | 1.1 | - |
+| `finding-no-handoff` | posters=0, workers=1, no teardown, pre=1, repop=1, live=1, entries=1, amend all but hold-handoff, handoff-idle, handoff-waiting, handoff-giveback | 35,576 | 79,834 | 0.5 | entry-starved, host-starved |
+| `finding-handoff-idle` | posters=0, workers=1, bodies=0, no teardown, pre=1, repop=1, live=1, entries=1, amend all but handoff-idle | 5,742 | 11,003 | 0.1 | entry-starved, host-starved |
+| `mutation-no-revoke` | posters=0, workers=1, bodies=0, timer=0, pre=1, entries=1, amend all, mutation no-revoke | 20,359 | 40,836 | 0.2 | deadlock |
+| `finding-handoff-as-built` | posters=1, workers=1, hosts=0, bodies=0, no teardown, entries=1, away=1, timer=0, amend all but handoff-waiting, handoff-giveback | 1,627 | 2,686 | 0.0 | frozen-while-host-away |
+| `finding-handoff-giveback` | posters=1, workers=1, hosts=0, bodies=0, no teardown, entries=1, away=1, timer=0, amend all but handoff-giveback | 1,780 | 2,982 | 0.0 | frozen-while-host-away |
+| `amended-away` | posters=1, workers=1, bodies=0, no teardown, entries=1, away=1, amend all | 29,426 | 68,476 | 0.3 | - |
+| `live-amended-away` | posters=1, workers=1, bodies=0, no teardown, entries=1, away=1, pre=1, repop=1, live=1, amend all | 61,999 | 158,532 | 0.8 | - |
+| `deep-frozen` | amend none | 548,193 | 1,813,537 | 10.0 | lost-wake, record-after-detach, token-contended, use-after-free |
+| `deep-finding-host-wake` | amend all but host-wake | 361,885 | 1,137,139 | 6.2 | lost-wake |
+| `deep-finding-host-excl` | amend all but host-excl, hold-handoff, handoff-idle, handoff-waiting, handoff-giveback | 577,188 | 1,906,407 | 10.5 | record-after-detach, token-contended, use-after-free |
+| `deep-finding-host-detaching` | detach, amend all but host-detaching | 382,114 | 1,187,265 | 6.3 | record-after-detach, token-contended |
+| `deep-finding-nested` | detach, nested=1, amend all but nested-release | 400,652 | 1,220,874 | 6.7 | record-after-detach |
+| `deep-nested` | detach, nested=1, amend all | 404,180 | 1,229,336 | 6.9 | - |
+| `deep-failures-waiting` | failures=1, waiting=1, amend all | 796,689 | 2,485,259 | 13.9 | - |
+| `deep-three-workers` | workers=3, amend all | 364,236 | 1,179,637 | 7.2 | - |
+| `deep-two-posts` | posts=2, pre=1, amend all | 2,796,143 | 9,936,948 | 58.1 | - |
+| `deep-detach` | hosts=2, detach, failures=1, amend all | 3,180,277 | 10,934,786 | 64.7 | - |
+| `deep-two-hosts` | posters=1, hosts=2, failures=1, waiting=1, amend all | 1,122,487 | 3,428,831 | 22.4 | - |
+| `deep-entries` | posters=1, hosts=2, entries=2, failures=1, amend all | 4,814,071 | 15,293,942 | 181.7 | - |
+| `deep-away` | entries=1, away=1, amend all | 1,622,436 | 5,223,772 | 57.6 | - |
+| `deep-entries-detach` | posters=1, hosts=2, bodies=0, detach, entries=2, failures=1, waiting=1, amend all | 2,632,485 | 7,678,855 | 83.4 | - |
+| `deep-live-two-hosts` | posters=1, workers=1, hosts=2, no teardown, pre=1, repop=1, live=1, entries=1, amend all | 1,676,924 | 5,057,074 | 53.4 | - |
+| `deep-live-detach` | posters=1, workers=1, hosts=2, detach, pre=1, repop=1, live=1, entries=1, failures=1, amend all | 3,134,547 | 9,706,436 | 106.6 | - |
+
+`--suite deep` runs the quick checks, then the deep ones: about 12 minutes in all here, the quick
+ones 28 s; its largest check peaks at a working set of
+2.5 GB (deep-entries, 4.8 million states). The defaults
+(`posters=2,workers=2,hosts=1,bodies=1,teardown=1`, the timer, one sleeper) are the `amended`
+check; posters, posts and hosts multiply the states, workers do not. Larger runs outside the
+suites found nothing either. Before the handoff: `--actors posters=3 --opts posts=2` (8,554,393
+states, 389 s) and `--actors hosts=2,bodies=2 --opts posts=2` (9,135,178 states, 390 s). With
+the handoff and `handoff-idle`, the liveness check (no symmetry reduction): two workers and
+`--actors posters=1,hosts=2,teardown=0,detach=1 --opts pre=1,repop=1,live=1,entries=1,failures=1`
+(4,330,051 states, 136 s); two workers and
+`--actors posters=1 --opts pre=1,repop=1,live=1,entries=2,waiting=1` (2,470,913 states, 66 s);
+and `--actors posters=1,workers=1,hosts=2,teardown=0 --opts pre=1,repop=1,live=1,entries=1`
+(1,666,942 states, 53 s).
+
+## The router model (S2b, MS)
+
+`router.py` is a third model, separate from the other two: the router protocol across exec groups
+of threaded execution's Stage 2 (S2b;
+[`docs/STATE_EXEC_THREADED.md`](../../docs/STATE_EXEC_THREADED.md) 4.6, 4.11 and 8.4's MS-1..MS-12;
+the plan's S2-Q10 and S2-Q15), as the S2b interface commit froze it in the header comment of
+[`exec_router.h`](../../inc/cvc/state/state_exec/exec_router.h): the homes, islands, when the
+router is on, the ordered ingress's throw rule, the protocol's entries (send, subscribe,
+unsubscribe, deliver, requeue, taken, adopt), broadcast tracking, the cap, and teardown and
+rehoming. `--amend none` is S2b.0's text; the default, `--amend all`, is the text as S2b.0a
+amended it from this model's findings. It shares only `Violation` with the lock model and has no
+C++ port. `test_router.py` tests it.
+
+**The world.** One resolved channel key, homed at a group H that registered its prefix, and at
+group 0 (G0) once H's teardown unregisters it; receiving groups R1 and R2, a sender group S (any
+group may hold senders, H and G0 included), and X, host threads posting with
+exec_pool::post_message. Processes run scripts: `r` a msg-recv, `t` one with a deadline, `s` a
+msg-send of a new message, `p` (in X) a host's post of one. A process whose group is the home
+receives locally (the FIFO's front, else it parks as a local waiter); elsewhere it parks with a
+new recv_seq and subscribes at the home. A send applied at the home goes to every current waiter
+(a local one at once, a remote one by a deliver), else joins the pending FIFO. R1, R2 and S
+register prefixes of their own elsewhere, so the router is on throughout, unless
+`--opts islands=1`: they register none, and once H is gone the key is each island's own (S2b.0a's
+island rule; in S2b.0's text, its own while the router is off, which it is once H is gone and no
+record is left).
+
+**A step** is one group's thread doing one thing atomically: applying the head of its ordered
+ingress, stepping a process, firing a timeout, applying a kill, or one step of its teardown; or
+a timed wait's deadline passing (after which the home skips its record and its group may fire the
+timeout). A post is an atomic append; a closed handle refuses it, and a home-bound poster
+re-resolves the home. With the amended order (S2b.R3) nobody waits: until its teardown is done, a
+closed handle takes a post into its late queue, which the teardown forwards before it is done
+(H unregisters then), and a post to a done handle follows its forwarding address (G0).
+Every interleaving is explored breadth first, so each trace is a shortest one. A state is kept as
+its pickle with no memo (`encode`; equal states give equal bytes), about 300 bytes with its
+index.
+
+**The properties**, each a violation name. At a receipt: `duplicate` (a message reaches a second
+wait: one it went pending for, or one outside the waiters its send found once one of those took
+it) and `misaddressed`. At a tracker's creation or adoption, and at each answer: `id-collision`
+(a home tracks two broadcasts under one id, or an answer lands on another message's tracker).
+When a message is first handed to a wait (a receipt or a deliver posted): `fifo` (an earlier
+message of the same sender group is not handed out yet: td 4.11's FIFO per (sender group,
+channel), as the home's order). When every ingress is empty, no teardown is under way and no
+process is runnable: `lost` (neither received nor pending; a fresh send a full FIFO dropped is
+today's behaviour, counted, and allowed), `duplicate` (pending twice, or pending and received),
+`stranded` (a message pending where a wait not past its deadline is served, or an island's own
+message, sent once H was gone, pending elsewhere while that island waits locally: liveness, as
+the state graph has no cycle), `orphan-wait` (such a wait with no local waiter or record where
+it is served), `stale-record` and `tracker-leak`. No step enabled while not idle is a
+`deadlock`. With `--opts choice=1` the requeue's "next waiter" is chosen every way the text
+allows, and a step whose choices give different states is `nondeterministic`. The documented gaps
+are reported under their own names and do not stop the exploration: `gap-requeue-order` and
+`gap-island-rehomed` (below).
+
+**Running it.**
+
+    python -I router.py --procs S:ss,R1:t,R2:t --opts kills=1      # S2b.0a's text
+    python -I router.py --procs S:ss,R1:t --but rehome-order        # every amendment but one
+    python -I router.py --suite quick     # the CI checks, about 20 s
+    python -I router.py --suite deep      # quick, then the larger bounds (locks-deep.yml)
+    python -I test_router.py              # unittest: the quick suite, and the explorer's checks
+
+The first prints JSON like `state_word.py`'s, with `peak_mb`. `--opts` sets `kills` (a budget of
+kills, any process but X's, any time), `teardown` (H's, default 1), `rdie` (R1's teardown),
+`throws` (a deliver that throws before it patches its frame), `icap` (the ingress cap), `fcap`
+and `fcap0` (H's and G0's max_pending_messages), `busy0` (a capped send on another key in G0's
+ingress at the start), `choice` and `islands`. `--amend` takes `all` (the default), `none`
+(S2b.0's text) or names; `--but` every amendment but the ones named; `--mutation` a name.
+`--suite` exits 0 only when every check holds.
+
+### What it found in S2b.0's text, and S2b.0a
+
+S2b.0's text had twelve findings. S2b.0a took ten amendments as proposed, answered the eleventh
+with the island rule, and closed the broadcast gap with `adopt`; with every amendment nothing is
+found at any bound tried but the two documented gaps. Each `finding-*` check runs every amendment
+but one and must find its violation.
+
+1. **`rehome-order`: FIFO and stale records across a teardown** (`fifo`, 6 steps;
+   `stale-record`, 13). The teardown unregistered, then closed, then forwarded: in between, a
+   sender whose cache saw the new epoch posted to G0 directly, ahead of its earlier message still
+   queued at H, and a receiver's unsubscribe reached G0 before the subscribe H forwarded, which
+   left a record for a wait that ended. S2b.0a: close the handle first, forward to homes resolved
+   without closed groups, unregister last; a poster the closed handle refuses waits while the
+   home is still that group. `adopt` relies on it (`finding-rehome-order-adopt`: without it a
+   late answer reaches G0 before the adopt, is applied untracked, and the tracker waits for ever,
+   14 steps). S2b.R3 (K-1) replaced the wait, which the code had dropped for a teardown's own
+   posts (a receiving group's teardown and kills went past the closed home at once: `duplicate`,
+   `stale-record`, `tracker-leak`, the `teardown-no-wait` mutation) and which, kept for every
+   poster, would deadlock two homes torn down at once, each holding an entry for the other. Now
+   nobody waits: until the teardown is done, the closed handle takes every router entry posted to
+   it into a late queue, with no cap; after the pending messages, records, trackers and queued
+   entries, the teardown forwards the late ones in arrival order, as queued ones go, until none is
+   left, and only then is done and unregisters; a post to a done handle goes to its forwarding
+   address (G0 here). R1's handle takes a deliver into its late queue the same way. The model has
+   one home, so it cannot show the two-home deadlock or a forwarding address other than G0.
+2. **`forward-pending-first`** (`fifo`, 9 steps; `duplicate`, 13). The text listed the queued
+   entries, then the records, then the pending messages; forwarded in that order, entries H took
+   after it applied its pending messages reached G0 first: a queued send overtook its sender's
+   pending ones, and two queued subscribes made records at G0 before a pending message arrived
+   there as a send, which G0 then broadcast to both waiters (it went pending for one taker).
+   S2b.0a: pending messages, then records, then trackers, then the queued entries.
+3. **`forward-uncapped`** (`lost`, 9 steps). A queued send was forwarded capped: a new home at
+   its ingress cap (other traffic) refused it, and its sender had been told it was sent.
+4. **`uncapped-past-cap`** (`lost`, 14 steps, `--opts fcap0=1`). A rehomed pending message was
+   applied at the new home as a send, so a FIFO there at its max_pending_messages (a
+   per-scheduler field) dropped a message H had accepted.
+5. **`stale-rule`** (`duplicate`, 10 steps with `rdie=1`, 10 with `throws=1`). "A deliver as a
+   requeue" (a receiving group's teardown) and the throw rule's requeue ignored
+   requeue_if_stale: a copy of a message a local waiter at the home took came back and was handed
+   to another waiter.
+6. **`throw-resubscribe`** (`orphan-wait`, `stranded`, 6 steps). After a deliver threw before it
+   patched the frame, the process still waited with that seq, but the home had used its record.
+7. **`refused-stale`** (`lost`, 7 steps, `rdie=1`). Nothing said what a home does when a
+   receiving group's closed handle refuses a deliver; dropped, the message was lost.
+8. **`queue-as-requeue`** (`stranded`, 17 steps). "If every copy comes back stale H queues it
+   once": into the FIFO, past a waiter that parked meanwhile.
+9. **`unique-ids`** (`id-collision`; its effect, `lost`, 30 steps in
+   `deep-finding-unique-ids-lost`). With per-home ids and `adopt`, G0 tracks H's adopted b1 and
+   then its own b1: G0's own copy's taken ends H's tracker, and H's stale copy is absorbed by
+   G0's, so H's message is lost. (Without `adopt` an orphan answer for H's b1 ended G0's b1 early,
+   and a message was delivered twice, 26 steps.)
+10. **`next-waiter-order`** (`nondeterministic`, 12 steps, `choice=1`). "The next waiter" was open
+    between a local waiter and a record, and among records.
+11. **`island-rule`** (`stranded`, 10 steps, `islands=1`). `active()` counts prefixes, so groups
+    without one switched between routed and local messaging as the router turned on and off:
+    once H was gone, an island's send went to G0 while a record left there kept the router on,
+    and its own receiver, parked locally while it was off, never saw it. S2b.0a's island rule (not
+    this model's first proposal, the router on while any group exists, which would have routed
+    every plain group's own messaging through group 0): a group with no prefix keeps every key no
+    other group's prefix covers in its own scheduler, router on or off. It homes nothing for
+    another group, so its teardown forwards none of its own keys' messages: they die with it,
+    counted, as a Stage 1 group's do, which the model expects (not `lost`).
+12. **`adopt`** (`duplicate`, 15 steps; S2b.0 documented it as a gap). A tracked broadcast whose
+    home was torn down with copies outstanding lost its tracking, each stale copy was applied
+    untracked at the new home, and the message reached a second wait. S2b.0a: the teardown
+    forwards each tracker as an `adopt` (value, id, outstanding, taken) after the records and
+    before the queued entries; the new home takes it over.
+13. **`forward-host-posts`** (`lost`, 7 steps). A host's post_message queued at a dying home is
+    not a router entry; read as "its queued router entries", it died there although the host was
+    told it was taken. S2b.0a: forwarded as an uncapped send, in queue order.
+
+Three of the shortest traces, condensed (each command prints its trace in full, with the state
+after every step, as the `finding-*` checks' configurations print the others):
+
+`finding-rehome-order`, `fifo` (6 steps):
+
+    python -I router.py --procs S:ss,R1:t --but rehome-order
+
+    p1@S step: posts send(m1) to H                       [H<-[send(m1)]]
+    H teardown step: unregisters its prefix               [home G0; H<-[send(m1)]]
+    p1@S step: posts send(m2) to G0                       [G0<-[send(m2)]; H<-[send(m1)]]
+    G0 drains: applies send(m2): no waiter: joins G0's FIFO
+    p2@R1 step: parks (#1); posts subscribe(p2@R1#1) to G0
+    G0 drains: applies subscribe(p2@R1#1)  -> VIOLATION fifo: m2 is handed out before m1, sent
+        earlier by S
+
+`finding-pending-first`, `duplicate` (13 steps):
+
+    python -I router.py --procs S:ss,R1:r,R2:r --but forward-pending-first
+
+    p1@S step: posts send(m1) to H; H drains: m1: no waiter: joins H's FIFO
+    p2@R1 step: parks (#1); posts subscribe(p2@R1#1) to H
+    p3@R2 step: parks (#1); posts subscribe(p3@R2#1) to H
+    H teardown step: closes its handle; to forward: subscribe(p2@R1#1), subscribe(p3@R2#1),
+        send(m1, uncapped)
+    H forwards both subscribes; G0 records p2@R1#1 and p3@R2#1
+    H forwards send(m1, uncapped); G0 drains: posts deliver(m1) to R1 and to R2 (tracked)
+    R1 drains: p2@R1 takes m1
+    R2 drains: p3@R2 takes m1  -> VIOLATION duplicate: m1 reaches a second wait
+
+`finding-island-rule`, `stranded` (10 steps):
+
+    python -I router.py --procs R1:r,R1:s,R2:t --opts islands=1 --but island-rule
+
+    p3@R2 step: parks (#1); posts subscribe(p3@R2#1, timed) to H; its deadline passes
+    H teardown step: closes its handle; forwards subscribe(p3@R2#1) to G0; unregisters
+                                                          [home G0; router off]
+    p1@R1 step: parks locally (#1)                        [R1{waiters p1@R1}]
+    G0 drains: records p3@R2#1 (past its deadline)        [router on]
+    p2@R1 step: posts send(m1) to G0; G0 drains: no live waiter: joins G0's FIFO
+    idle -> VIOLATION stranded: m1 pending at G0 while p1@R1 waits (served at R1)
+
+### The documented gaps
+
+The amended text keeps two gaps, and the model reports what they allow (`gap-*` checks: each must
+be found):
+- `gap-requeue-order`: a requeued message is handed out after messages its sender sent later (15
+  steps: m1's deliver goes stale while m2 is handed to the same process's next wait; m1 returns
+  to the front of the FIFO and goes to the next receiver). Nothing is lost or duplicated.
+- `gap-island-rehomed` (`islands=1`): once H is gone the key is each island's own, so islands no
+  longer exchange messages on it: a message pending in one place while a wait is served in
+  another, never handed over (5 steps: S's send stays in S's FIFO while R1 parks in its own
+  scheduler; or a wait parked at H, rehomed to G0, beside its island's later messages). Nothing is
+  lost or duplicated, and an island's own messaging works (an island's own message, sent once H
+  was gone, never strands beside its own local wait: that is `stranded`, found only without the
+  island rule).
+
+### The mutations
+
+Each breaks one rule of the amended protocol and must be caught (`mutation-*`): `no-requeue` (a
+stale deliver dropped: `lost`), `requeue-always` (a stale copy requeued although a local waiter
+took the message: `duplicate`), `untracked` (k >= 2 copies untracked: `duplicate`),
+`no-unsubscribe` (`stale-record`), `subscribe-no-fifo` (a subscribe recorded beside pending
+messages: `stranded`), `deliver-no-seq` (a deliver patches a later wait of its process:
+`misaddressed`), `teardown-no-wait` (S2b.R2's code, the skeptic's K-1: a receiving group's
+teardown posts past its closed, still registered home to G0 instead of into its late queue: its
+requeue of a tracked broadcast's copy reaches G0 before the adopt, `duplicate` and
+`tracker-leak`, and its kill's unsubscribe before the forwarded record, `stale-record`; found on
+each of the skeptic's four configurations, quick's `mutation-teardown-no-wait` and the deep
+`deep-mutation-teardown-no-wait*`).
+
+### Its state counts and times
+
+Measured on 2026-11-26 on the Windows builder (Python 3.11, one process, other work beside it),
+on the text as S2b.R3 amends it (the late queue): the states, the transitions and the seconds of
+each check, in `--suite deep`'s run (the quick checks keep their states as tuples, the deep ones
+encoded).
+
+| Check | Configuration | States | Transitions | Seconds | Found |
+|---|---|---|---|---|---|
+| `amended` | `S:ss,R1:t,R2:t`, amend all | 112,653 | 287,302 | 1.8 | - |
+| `amended-kills` | `S:s,G0:t,R1:t`, kills=1, amend all | 54,897 | 130,310 | 0.8 | - |
+| `amended-receiver-teardown` | `S:s,H:r,R1:t,R2:r`, choice=1, rdie=1, throws=1, amend all | 83,204 | 215,353 | 1.6 | - |
+| `amended-two-teardowns` | `S:s,R1:r,R2:r`, rdie=1, amend all | 4,437 | 10,618 | 0.1 | - |
+| `amended-caps` | `S:ss,R1:t,R2:r`, busy0=1, fcap=1, fcap0=1, icap=1, amend all | 31,615 | 79,529 | 0.6 | - |
+| `amended-islands` | `S:ss,R1:t,R2:r`, islands=1, kills=1, amend all | 111,926 | 278,820 | 2.0 | gap-island-rehomed |
+| `amended-island-teardown` | `R1:r,R1:s,R2:t`, islands=1, rdie=1, amend all | 19,614 | 51,457 | 0.4 | gap-island-rehomed |
+| `amended-host-posts` | `X:p,S:s,R1:t,R2:r`, icap=1, amend all | 40,481 | 97,009 | 0.8 | - |
+| `gap-island-rehomed` | `S:s,R1:r`, islands=1, amend all | 103 | 170 | 0.0 | gap-island-rehomed |
+| `gap-requeue-order` | `S:ss,R1:tr,R2:r`, teardown=0, amend all | 2,806 | 5,269 | 0.0 | gap-requeue-order |
+| `finding-rehome-order` | `S:ss,R1:t`, all but rehome-order | 2,881 | 6,100 | 0.0 | fifo, stale-record |
+| `finding-rehome-order-adopt` | `H:s,R1:t,R2:t`, all but rehome-order | 12,542 | 28,738 | 0.2 | duplicate, stale-record, tracker-leak |
+| `finding-pending-first` | `S:ss,R1:r,R2:r`, all but forward-pending-first | 4,144 | 9,285 | 0.1 | duplicate, fifo |
+| `finding-forward-uncapped` | `S:ss,R1:r`, busy0=1, icap=1, all but forward-uncapped | 818 | 1,684 | 0.0 | fifo, lost |
+| `finding-uncapped-past-cap` | `S:ss,R1:r`, fcap0=1, all but uncapped-past-cap | 438 | 846 | 0.0 | lost |
+| `finding-stale-rule-teardown` | `S:s,H:r,R1:r`, rdie=1, teardown=0, all but stale-rule | 172 | 307 | 0.0 | duplicate |
+| `finding-stale-rule-throw` | `S:s,H:r,R1:r,R2:r`, teardown=0, throws=1, all but stale-rule | 378 | 661 | 0.0 | duplicate |
+| `finding-throw-resubscribe` | `S:s,R1:r`, teardown=0, throws=1, all but throw-resubscribe | 17 | 18 | 0.0 | orphan-wait, stranded |
+| `finding-refused-stale` | `S:s,R1:r`, rdie=1, teardown=0, all but refused-stale | 75 | 105 | 0.0 | lost |
+| `finding-queue-as-requeue` | `S:s,H:r,R1:t,R2:t`, teardown=0, all but queue-as-requeue | 2,292 | 5,496 | 0.0 | stranded |
+| `finding-unique-ids` | `S:ss,R1:rr,R2:r,R2:t`, all but unique-ids | 569,072 | 1,439,938 | 12.2 | gap-requeue-order, id-collision |
+| `finding-next-waiter-order` | `S:s,H:r,R1:t,R2:r`, choice=1, teardown=0, all but next-waiter-order | 605 | 1,268 | 0.0 | nondeterministic |
+| `finding-island-rule` | `R1:r,R1:s,R2:t`, islands=1, all but island-rule | 3,415 | 7,632 | 0.1 | gap-island-rehomed, stranded |
+| `finding-adopt` | `H:s,R1:t,R2:t`, all but adopt | 7,401 | 17,807 | 0.1 | duplicate |
+| `finding-forward-host-posts` | `X:pp,R1:r`, all but forward-host-posts | 338 | 637 | 0.0 | fifo, lost |
+| `mutation-no-requeue` | `S:s,R1:t`, teardown=0, amend all, mutation no-requeue | 44 | 61 | 0.0 | lost |
+| `mutation-requeue-always` | `S:s,H:r,R1:t`, teardown=0, amend all, mutation requeue-always | 110 | 191 | 0.0 | duplicate |
+| `mutation-untracked` | `S:s,R1:t,R2:r`, teardown=0, amend all, mutation untracked | 233 | 404 | 0.0 | duplicate |
+| `mutation-no-unsubscribe` | `R1:t`, teardown=0, amend all, mutation no-unsubscribe | 7 | 8 | 0.0 | stale-record |
+| `mutation-subscribe-no-fifo` | `S:s,R1:r`, teardown=0, amend all, mutation subscribe-no-fifo | 12 | 13 | 0.0 | stranded |
+| `mutation-deliver-no-seq` | `S:s,R1:tr`, teardown=0, amend all, mutation deliver-no-seq | 91 | 133 | 0.0 | misaddressed |
+| `mutation-teardown-no-wait` | `S:s,R1:r,R2:r`, rdie=1, amend all, mutation teardown-no-wait | 4,999 | 11,859 | 0.1 | duplicate, stale-record, tracker-leak |
+| `deep-frozen` | `S:ss,R1:t,R2:r,H:r`, busy0=1, fcap0=1, icap=1, rdie=1, throws=1, amend none | 759,298 | 2,001,279 | 24.5 | duplicate, fifo, gap-requeue-order, lost, orphan-wait, stale-record, stranded, tracker-leak |
+| `deep-frozen-choice-islands` | `S:s,H:r,R1:t,R2:r`, choice=1, islands=1, kills=1, amend none | 57,999 | 130,307 | 1.6 | duplicate, gap-island-rehomed, nondeterministic, stale-record, stranded |
+| `deep-amended` | `S:ss,R1:t,R2:t,H:t`, kills=1, amend all | 2,349,416 | 6,002,317 | 77.7 | gap-requeue-order |
+| `deep-amended-g0` | `S:ss,R1:t,R2:t,G0:t`, amend all | 9,522,813 | 25,388,968 | 414.5 | gap-requeue-order |
+| `deep-amended-receiver-teardown` | `S:ss,R1:t,R2:t`, rdie=1, throws=1, amend all | 1,887,040 | 5,468,631 | 83.2 | gap-requeue-order |
+| `deep-amended-two-teardowns-kills` | `S:s,R1:t,R2:r`, kills=1, rdie=1, amend all | 82,554 | 223,587 | 2.7 | - |
+| `deep-amended-two-teardowns` | `S:ss,R1:t,R2:t`, rdie=1, amend all | 570,895 | 1,638,679 | 22.1 | - |
+| `deep-amended-choice` | `H:t,S:ss,R1:t,R2:t`, choice=1, amend all | 523,869 | 1,342,117 | 18.2 | gap-requeue-order |
+| `deep-amended-caps` | `S:ss,R1:tr,R2:t`, busy0=1, fcap=1, fcap0=1, icap=1, amend all | 643,727 | 1,706,827 | 20.5 | gap-requeue-order |
+| `deep-amended-two-senders` | `S:ss,R1:st,R2:t`, amend all | 452,496 | 1,207,859 | 15.2 | - |
+| `deep-amended-ids` | `S:ss,R1:rr,R2:r,R2:t`, kills=1, amend all | 6,358,748 | 16,416,940 | 230.7 | gap-requeue-order |
+| `deep-amended-islands` | `S:ss,R1:t,R2:t`, islands=1, kills=1, rdie=1, amend all | 1,774,066 | 5,233,802 | 65.5 | gap-island-rehomed |
+| `deep-amended-host-posts` | `X:pp,R1:t,R2:t`, icap=1, kills=1, amend all | 443,183 | 1,108,266 | 14.3 | - |
+| `deep-finding-unique-ids-lost` | `H:s,S:s,R1:tr,R2:tr`, all but unique-ids | 1,696,091 | 4,302,154 | 56.7 | id-collision, lost |
+| `deep-mutation-teardown-no-wait-throw` | `S:s,H:r,R1:t,R2:r`, choice=1, rdie=1, throws=1, amend all, mutation teardown-no-wait | 94,104 | 240,002 | 3.1 | duplicate, stale-record, tracker-leak |
+| `deep-mutation-teardown-no-wait-kill` | `S:s,R1:t,R2:r`, kills=1, rdie=1, amend all, mutation teardown-no-wait | 90,973 | 244,832 | 3.2 | duplicate, stale-record, tracker-leak |
+| `deep-mutation-teardown-no-wait` | `S:ss,R1:t,R2:t`, rdie=1, amend all, mutation teardown-no-wait | 635,194 | 1,813,509 | 21.4 | duplicate, stale-record, tracker-leak |
+
+`--suite deep` runs the quick checks, then the deep ones: 49 checks in about 18 minutes here,
+the quick ones about 21 s; the process peaks at a working set of 3.5 GB (`deep-amended-g0`, 9.5
+million states, about 370 bytes a state). The late queue more than doubled the amended checks'
+states (posters no longer wait while the home is closed, so their posts interleave with its
+forward): S2b.0a's 42 checks took about 8 minutes on the same box, side by side. Processes and
+messages multiply the states; kills, deadlines (each adds a clock step) and a second message per
+sender most of all. Outside the
+suites, on S2b.0's text, `--procs S:ss,R1:st,R2:tt --opts kills=1` and the frozen text with
+every option at once passed 4 million states and were stopped there, finding nothing new.
 
 ## Revisions
 

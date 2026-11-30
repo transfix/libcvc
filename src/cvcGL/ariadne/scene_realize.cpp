@@ -3,22 +3,27 @@
 #include <boost/any.hpp>
 #include <boost/property_tree/json_parser.hpp> // the sdf generator's params
 #include <boost/property_tree/ptree.hpp>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/data.h> // source: { data } — a dataset of the document's data: block
 #include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_animation.h>
 #include <cvc/ariadne/scene_geometry.h> // a node's mesh from data (core)
 #include <cvc/ariadne/scene_wind.h>     // the scene's one wind (O14)
 #include <cvc/ariadne/scene_world.h>    // the scene's world: physics and bodies (core)
 #include <cvc/ariadne/uri.h> // §13.4 resolve a node source: URI to a local path (temp-file bridge)
 #include <cvc/ariadne/world_vehicles.h> // its vehicles: their intents key
 #include <cvc/core/app.h>
+#include <cvc/core/scene_clocks.h> // a mounted scene's own clock (ARIADNE_SHELL.md 4.4)
 #include <cvc/core/world_clock.h> // §9 time: tick_scene drives app.world_clock() for a clock: scene
 #include <cvc/geometry/geometry.h>
 #include <cvc/geometry/geometry_file_io.h>
 #include <cvc/geometry/height_field.h> // a heightfield source is the world's own cvc::height_field
 #include <cvc/geometry/mesh_ops.h>     // mesh_ops_available() — source.sdf.algorithm: igl
+#include <cvc/geometry/simplify.h>     // generate: mesh decimates with it
 #include <cvc/gl/GeometryNode.h>
 #include <cvc/gl/GraphicsNode.h>
 #include <cvc/gl/LabelLayer.h> // label: and entity_labels: (scene_labels.h)
@@ -30,16 +35,19 @@
 #include <cvc/gl/VolRenNode.h>
 #include <cvc/gl/VolSliceNode.h>
 #include <cvc/gl/VolumeNode.h>
-#include <cvc/gl/ariadne/node_data.h> // a node's data on the state tree, followed
+#include <cvc/gl/ariadne/entity_view.h> // the world's vehicles at scale (FL2)
+#include <cvc/gl/ariadne/node_data.h>   // a node's data on the state tree, followed
 #include <cvc/gl/ariadne/scene_labels.h>
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/gl/ariadne/stream_texture_binding.h> // material: { texture: { stream } }
 #include <cvc/gl/ariadne/tf_binding.h>    // every volume node's editable transfer-function model
 #include <cvc/gl/ariadne/vehicle_view.h>  // the world's vehicles, drawn on their chassis
+#include <cvc/gl/ariadne/world_nodes.h>   // a world dataset, drawn with the world renderer
 #include <cvc/gl/physics_scene_binding.h> // body: the nodes physics moves
 #include <cvc/gl/state_publisher.h>       // a copy's published pose lands before it goes
 #include <cvc/gl/world_geometry_nodes.h>  // a dataset's world_geometry, drawn
 #include <cvc/image/image.h>              // cvc::read_image — material: { texture: <uri> }
+#include <cvc/model/model.h>              // a clip: track poses its node's model
 #include <cvc/physics/world.h>            // physics: the scene's rigid-body world
 #include <cvc/physics/world_geometry.h>   // ... and its bodies (a data node's body:)
 #include <cvc/state/state.h>
@@ -52,6 +60,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -93,6 +102,38 @@ struct SceneRepeatBinding {
   std::set<std::string> warned;
 };
 
+// A scene's animation as it plays (animations:, scene_animation.h): its playhead, moved by the
+// scene clock's step, and its state keys, <prefix>.animations.<id>.time, .playing and .speed:
+// written as it plays and read each frame, so a script seeks, plays, pauses or changes its speed.
+// What it wrote last is kept as text, so a value it reads back that differs is a script's.
+struct SceneAnimationBinding {
+  cvc::ariadne::SceneAnimation anim;
+  cvc::ariadne::SceneAnimationPlayhead head;
+  std::string time_path, playing_path, speed_path;
+  cvc::state_key time_key, playing_key, speed_key;
+  std::string time_written, playing_written;
+  double last_world = std::numeric_limits<double>::quiet_NaN(); // the clock when it last moved
+  double applied = std::numeric_limits<double>::quiet_NaN();    // the time its tracks were set at
+  // What each track moves: the nodes it names (found again when the scene's nodes change), or the
+  // state key it writes and what it wrote there last.
+  struct Target {
+    std::vector<std::weak_ptr<GraphicsNode>> nodes;
+    std::size_t found_among = static_cast<std::size_t>(-1); // RealizedScene::nodes' size then
+    std::string state_path;
+    cvc::state_key state_key;
+    std::string written;
+    // A clip: track: the model its node draws, the clip, and the node's fit:; what it posed last
+    // (the points the nodes take, flattened); whether it has said why a node was not posed.
+    std::shared_ptr<const cvc::model> model;
+    int clip = -1;
+    bool fitted = false;
+    cvc::ariadne::SceneFit fit;
+    std::vector<double> xyz, normal_xyz;
+    std::set<const GraphicsNode *> refused;
+  };
+  std::vector<Target> targets; // one per track
+};
+
 namespace {
 
 void warn(std::vector<std::string> *w, const std::string &m) {
@@ -103,10 +144,20 @@ void warn(std::vector<std::string> *w, const std::string &m) {
 // §13.4: resolve a node's source: URI to a local path a reader (read_geometry / cvc::volume) can
 // open — file:// in place, any other scheme spilled to an owned temp file. On failure, warn with
 // the node id and return an unset ResolvedFile (ok=false); the caller returns early. The returned
-// object must stay alive for the whole read (it owns any temp file).
+// object must stay alive for the whole read (it owns any temp file). A relative path is the
+// declaring document's (n.base_dir), as a custom node type resolves its own, or else the working
+// directory's.
 cvc::ariadne::ResolvedFile resolve_source(cvc::app &app, const cvc::ariadne::SceneNode &n,
                                           std::vector<std::string> *warnings) {
-  cvc::ariadne::ResolvedFile rf = cvc::ariadne::resolve_to_file(app, n.source_file);
+  cvc::ariadne::ResolvedFile rf = cvc::ariadne::resolve_to_file(app, n.source_file, n.base_dir);
+  if (rf.ok && !n.base_dir.empty()) {
+    std::error_code ec;
+    if (!std::filesystem::exists(rf.path, ec)) {
+      cvc::ariadne::ResolvedFile cwd = cvc::ariadne::resolve_to_file(app, n.source_file);
+      if (cwd.ok && std::filesystem::exists(cwd.path, ec))
+        rf = std::move(cwd);
+    }
+  }
   if (!rf.ok)
     warn(warnings, "ari: scene node '" + n.id + "': " + rf.error);
   return rf;
@@ -881,6 +932,13 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
       b.group = node;
       if (!n.frame.empty()) // the main view's camera (CameraController::viewerStatePath)
         b.frame_key = cvc::ariadne::resolve_bind(bind_prefix, "viewers.main.camera.frame");
+      // A world dataset draws with the world renderer, its job and install in flight until the
+      // world is in (a settled frame waits for it).
+      b.world = make_data_world_view(sg, n, node, bind_prefix);
+      out.pending_work.push_back([view = std::weak_ptr<DataWorldView>(b.world)]() {
+        const std::shared_ptr<DataWorldView> v = view.lock();
+        return v && data_world_busy(*v);
+      });
       cvc::ariadne::DataStore::of(sg.appContext())->touch(b.path); // a lazy dataset loads now
       out.data_nodes.push_back(std::move(b));
     }
@@ -1099,7 +1157,7 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
   bind_live_texture(sg, n, node, bind_prefix, out, warnings); // material: { texture: { stream } }
   if (n.body.present && n.source_data.empty()) // a data node's come with its dataset
     bodies.push_back({&n, node});              // added once every node exists (realize_physics)
-  out.nodes.push_back({n.id, n.tags, node});
+  out.nodes.push_back({n.id, n.tags, node, true, n.on_pick});
 
   // Children nest UNDER this node, so each child's transform is local to it.
   for (const auto &c : n.children)
@@ -1590,11 +1648,19 @@ void apply_node_material(GeometryNode &g, const cvc::ariadne::SceneNode &n) {
     return;
   g.setUseSingleColor(n.use_single_color);
   g.setColor(n.color[0], n.color[1], n.color[2]);
-  g.setAmbient(n.ambient);
-  g.setDiffuse(n.diffuse);
-  if (n.has_specular) {
-    g.setSpecular(n.specular);
-    g.setSpecularPower(n.specular_power);
+  if (n.has_pbr) { // physically based: the Phong keys do not apply
+    g.setMetallic(n.pbr_metallic);
+    g.setRoughness(n.pbr_roughness);
+    g.setEmissive(n.pbr_emissive[0], n.pbr_emissive[1], n.pbr_emissive[2]);
+    g.setCoat(n.pbr_coat, n.pbr_coat_roughness);
+    g.setPBR(true);
+  } else {
+    g.setAmbient(n.ambient);
+    g.setDiffuse(n.diffuse);
+    if (n.has_specular) {
+      g.setSpecular(n.specular);
+      g.setSpecularPower(n.specular_power);
+    }
   }
   if (n.has_opacity) // see-through below 1, even when forced opaque (GeometryNode::setForceOpaque)
     g.setOpacity(n.opacity);
@@ -1697,6 +1763,54 @@ void register_sdf_data_generator(cvc::app &app) {
   });
 }
 
+void register_mesh_data_generator(cvc::app &app) {
+  cvc::ariadne::register_data_generator(app, "mesh", [](cvc::ariadne::DataDecode &d) {
+    namespace pt = boost::property_tree;
+    pt::ptree j;
+    try {
+      std::istringstream in(d.spec.params.empty() ? std::string("{}") : d.spec.params);
+      pt::read_json(in, j);
+    } catch (const std::exception &e) {
+      throw std::runtime_error(std::string("generate: mesh: params are not a JSON object: ") +
+                               e.what());
+    }
+    std::string mesh = j.get<std::string>("mesh", "");
+    if (mesh.empty())
+      throw std::runtime_error("generate: mesh: params need a mesh (a mesh URI or a file)");
+    if (!d.spec.base.empty() && d.spec.base.find("://") == std::string::npos) {
+      std::error_code ec; // a file beside the document; an embedded mesh's name stays as it is
+      const std::filesystem::path beside = std::filesystem::path(d.spec.base) / mesh;
+      if (std::filesystem::path(mesh).is_relative() && std::filesystem::exists(beside, ec))
+        mesh = beside.string();
+    }
+    const long triangles = j.get<long>("triangles", 0);
+    if (triangles < 0)
+      throw std::runtime_error("generate: mesh: triangles " + std::to_string(triangles) +
+                               " is negative");
+    cvc::geometry g = cvc::read_geometry(d.app, mesh);
+    if (triangles > 0 && g.const_tris().size() > std::size_t(triangles)) {
+      cvc::simplify_params sp;
+      sp.target_tris = std::uint64_t(triangles);
+      g = cvc::simplify(g, sp);
+    }
+    if (const boost::optional<pt::ptree &> fit = j.get_child_optional("fit")) {
+      const std::string up = fit->get<std::string>("up", "z");
+      const bool flip = fit->get<std::string>("flip", "false") == "true" ||
+                        fit->get<std::string>("flip", "0") == "1";
+      g = fit_to_ground(g,
+                        up == "y"   ? 'y'
+                        : up == "x" ? 'x'
+                                    : 'z',
+                        flip, fit->get<float>("height", 1.0f));
+    }
+    d.out("geometry").value(std::string("geometry"));
+    d.out("geometry")
+        .data(boost::any(std::shared_ptr<const cvc::geometry>(
+            std::make_shared<const cvc::geometry>(std::move(g)))));
+    return std::vector<cvc::archive::file>(); // its output written: no files to decode
+  });
+}
+
 // The volume a volren/volslice (or custom) node draws: loaded from `source: { file }`, or computed
 // as the SDF of a mesh (`source: { sdf: { mesh:, dim:, algorithm: } }`). Throws on failure — the
 // caller's try/catch warns and skips the node.
@@ -1773,9 +1887,11 @@ void realize_physics(SceneGraph &sg, const cvc::ariadne::Scene &scene,
       in.data_path = b.path;
       inputs.push_back(std::move(in));
     }
-  cvc::ariadne::SceneWorld::use_vehicle_clock(sg.appContext(), scene, warnings);
-  out.world = cvc::ariadne::SceneWorld::build(sg.appContext(), scene.physics, inputs,
-                                              out.height_fields, stats_key, warnings);
+  // On the scene's clock: a mounted document's own (ARIADNE_SHELL.md 4.4), else the app's.
+  cvc::ariadne::SceneWorld::use_vehicle_clock(out.scene_world_clock(), scene, warnings);
+  out.world =
+      cvc::ariadne::SceneWorld::build(sg.appContext(), scene.physics, inputs, out.height_fields,
+                                      stats_key, warnings, out.own_world_clock());
   if (!out.world)
     return;
   out.physics = &out.world->world();
@@ -1788,6 +1904,340 @@ void realize_physics(SceneGraph &sg, const cvc::ariadne::Scene &scene,
   out.body_nodes = std::move(nodes);
 }
 
+} // namespace
+
+namespace {
+// ---- animations: (scene_animation.h) ------------------------------------------------------------
+
+// The nodes a track names: every realized node with its id; for a path a/b/c, the c under the b
+// under each node a.
+std::vector<std::weak_ptr<GraphicsNode>> animated_nodes(const RealizedScene &r,
+                                                        const std::string &name) {
+  std::vector<std::weak_ptr<GraphicsNode>> out;
+  std::vector<GraphicsNode *> seen;
+  const std::size_t slash = name.find('/');
+  const std::string head = name.substr(0, slash);
+  for (const RealizedScene::TaggedNode &tagged : r.nodes) {
+    if (tagged.id != head)
+      continue;
+    std::shared_ptr<GraphicsNode> n = tagged.node.lock();
+    for (std::size_t at = slash; n && at != std::string::npos;) {
+      const std::size_t next = name.find('/', at + 1);
+      n = n->findChildByName(name.substr(at + 1, next == std::string::npos ? next : next - at - 1));
+      at = next;
+    }
+    if (n && std::find(seen.begin(), seen.end(), n.get()) == seen.end()) {
+      seen.push_back(n.get());
+      out.push_back(n);
+    }
+  }
+  return out;
+}
+
+// A node track's value on one node.
+void set_animated_key(GraphicsNode &n, const std::string &key, const std::vector<double> &v) {
+  if (key == "position") {
+    n.setPosition(v[0], v[1], v[2]);
+  } else if (key == "rotation") {
+    n.setRotation(v[0], v[1], v[2]);
+  } else if (key == "scale") {
+    n.setScale(v[0], v[1], v[2]);
+  } else if (key == "visible") {
+    n.setVisible(v[0] > 0.5);
+  } else { // color or opacity: the node's mesh, or each rung of its LOD ladder
+    const auto set = [&](GraphicsNode *g) {
+      auto *mesh = dynamic_cast<GeometryNode *>(g);
+      if (!mesh)
+        return;
+      if (key == "color")
+        mesh->setColor(std::clamp(v[0], 0.0, 1.0), std::clamp(v[1], 0.0, 1.0),
+                       std::clamp(v[2], 0.0, 1.0));
+      else
+        mesh->setOpacity(std::clamp(v[0], 0.0, 1.0));
+    };
+    set(&n);
+    if (auto *lod = dynamic_cast<LodGraphicsNode *>(&n))
+      for (int k = 0; k < lod->rungCount(); ++k)
+        set(lod->rung(k).get());
+  }
+}
+
+// Numbers as a state value: one as it is, several joined by commas (as a node's position key).
+std::string animation_text(const std::vector<double> &v) {
+  std::string s;
+  char buf[32];
+  for (std::size_t k = 0; k < v.size(); ++k) {
+    std::snprintf(buf, sizeof buf, "%.9g", v[k]);
+    s += (k ? "," : "") + std::string(buf);
+  }
+  return s;
+}
+
+std::string key_text(cvc::state_key &key) {
+  try {
+    cvc::state *s = key.find();
+    return s ? s->value() : std::string();
+  } catch (const std::exception &) {
+    return std::string();
+  }
+}
+
+bool truthy(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return s == "1" || s == "true" || s == "yes" || s == "on";
+}
+
+// A clip: track at `time`: its node's model posed that far into its clip, fitted as the node's
+// mesh was, and drawn by every node the track names. A node whose mesh is not the model's (another
+// vertex count: a LOD ladder, a model: in its place) is left as it is, said once.
+void pose_clip_track(RealizedScene &r, const cvc::ariadne::SceneAnimationTrack &tr,
+                     SceneAnimationBinding::Target &tg, double time) {
+  if (!tg.model || tg.clip < 0)
+    return;
+  bool stale = tg.found_among != r.nodes.size();
+  for (const std::weak_ptr<GraphicsNode> &w : tg.nodes)
+    stale = stale || w.expired();
+  if (stale) {
+    tg.nodes = animated_nodes(r, tr.node);
+    tg.found_among = r.nodes.size();
+  }
+  cvc::geometry::points_t points;
+  cvc::geometry::normals_t normals;
+  tg.model->posed(tg.clip, time, points, normals);
+  if (tg.fitted) {
+    cvc::ariadne::apply_scene_fit(tg.fit, points, normals, tg.xyz, tg.normal_xyz);
+  } else {
+    tg.xyz.resize(points.size() * 3);
+    for (std::size_t i = 0; i < points.size(); ++i)
+      for (int a = 0; a < 3; ++a)
+        tg.xyz[3 * i + a] = points[i][a];
+    tg.normal_xyz.resize(normals.size() * 3);
+    for (std::size_t i = 0; i < normals.size(); ++i)
+      for (int a = 0; a < 3; ++a)
+        tg.normal_xyz[3 * i + a] = normals[i][a];
+  }
+  for (const std::weak_ptr<GraphicsNode> &w : tg.nodes) {
+    const std::shared_ptr<GraphicsNode> n = w.lock();
+    auto *mesh = dynamic_cast<GeometryNode *>(n.get());
+    const cvc::geometry *g =
+        mesh && !dynamic_cast<LodGraphicsNode *>(n.get()) ? mesh->getGeometry() : nullptr;
+    if (!g || g->num_points() * 3 != tg.xyz.size()) {
+      if (n && tg.refused.insert(n.get()).second && r.app)
+        r.app->log(1, "ari: scene node '" + tr.node + "': its mesh is not its model's (" +
+                          std::to_string(g ? g->num_points() : 0) + " points, the model " +
+                          std::to_string(tg.xyz.size() / 3) + "): clip '" + tr.clip +
+                          "' does not pose it\n");
+      continue;
+    }
+    mesh->updateVertices(tg.xyz);
+    if (!tg.normal_xyz.empty() && g->const_normals().size() * 3 == tg.normal_xyz.size())
+      mesh->updateNormals(tg.normal_xyz);
+  }
+}
+
+// Set what each track moves to its value at the playhead.
+void apply_animation(RealizedScene &r, SceneAnimationBinding &b) {
+  std::vector<double> v;
+  for (std::size_t i = 0; i < b.anim.tracks.size() && i < b.targets.size(); ++i) {
+    const cvc::ariadne::SceneAnimationTrack &tr = b.anim.tracks[i];
+    SceneAnimationBinding::Target &tg = b.targets[i];
+    if (!tr.clip.empty()) {
+      pose_clip_track(r, tr, tg, b.head.time);
+      continue;
+    }
+    cvc::ariadne::sample_track(tr, b.head.time, v);
+    if (v.empty())
+      continue;
+    if (!tr.state.empty()) {
+      const std::string text = animation_text(v);
+      if (text != tg.written && r.app) {
+        cvc::ariadne::write<std::string>(
+            cvc::ariadne::kept_key(tg.state_key, *r.app, tg.state_path), text);
+        tg.written = text;
+      }
+      continue;
+    }
+    bool stale = tg.found_among != r.nodes.size();
+    for (const std::weak_ptr<GraphicsNode> &w : tg.nodes)
+      stale = stale || w.expired();
+    if (stale) { // the scene's nodes changed (a repeat: copy came or went): find them again
+      tg.nodes = animated_nodes(r, tr.node);
+      tg.found_among = r.nodes.size();
+    }
+    if (static_cast<int>(v.size()) < cvc::ariadne::node_key_width(tr.key))
+      continue;
+    for (const std::weak_ptr<GraphicsNode> &w : tg.nodes)
+      if (std::shared_ptr<GraphicsNode> n = w.lock())
+        set_animated_key(*n, tr.key, v);
+  }
+}
+
+// Write the playhead's time and whether it plays to the animation's keys, where they changed.
+void publish_animation(cvc::app &app, SceneAnimationBinding &b) {
+  const std::string time = animation_text({b.head.time});
+  if (time != b.time_written) {
+    cvc::ariadne::write<std::string>(cvc::ariadne::kept_key(b.time_key, app, b.time_path), time);
+    b.time_written = time;
+  }
+  const std::string playing = b.head.playing ? "1" : "0";
+  if (playing != b.playing_written) {
+    cvc::ariadne::write<std::string>(cvc::ariadne::kept_key(b.playing_key, app, b.playing_path),
+                                     playing);
+    b.playing_written = playing;
+  }
+}
+
+// Whether a declared node, at any depth, has the id `head` (or an id a repeat: fills in later).
+bool declares_node(const std::vector<cvc::ariadne::SceneNode> &nodes, const std::string &head) {
+  for (const cvc::ariadne::SceneNode &n : nodes)
+    if (n.id == head || n.id.find('{') != std::string::npos || declares_node(n.children, head))
+      return true;
+  return false;
+}
+
+// The node a path names as the document declares it: its last segment's id, at any depth.
+const cvc::ariadne::SceneNode *declared_node(const std::vector<cvc::ariadne::SceneNode> &nodes,
+                                             const std::string &id) {
+  for (const cvc::ariadne::SceneNode &n : nodes) {
+    if (n.id == id)
+      return &n;
+    if (const cvc::ariadne::SceneNode *c = declared_node(n.children, id))
+      return c;
+  }
+  return nullptr;
+}
+
+// A clip: track's model (read from the file its node's source: names), its clip and the node's
+// fit:. False, with a warning, when there is no such node, model or clip.
+bool bind_clip(cvc::app &app, const cvc::ariadne::Scene &scene, const std::string &animation,
+               const cvc::ariadne::SceneAnimationTrack &tr, SceneAnimationBinding::Target &tg,
+               std::vector<std::string> *warnings) {
+  const std::string at = "ari: scene animation '" + animation + "': clip '" + tr.clip + "'";
+  const std::size_t slash = tr.node.rfind('/');
+  const cvc::ariadne::SceneNode *n =
+      declared_node(scene.nodes, slash == std::string::npos ? tr.node : tr.node.substr(slash + 1));
+  if (!n)
+    return false; // said: no node to move
+  auto model = std::make_shared<cvc::model>();
+  std::vector<std::string> why;
+  if (!cvc::ariadne::read_scene_node_model(app, *n, *model, &why)) {
+    for (const std::string &w : why) // its own warning, under this one's "ari: "
+      warn(warnings, at + ": " + (w.rfind("ari: ", 0) == 0 ? w.substr(5) : w));
+    return false;
+  }
+  tg.clip = model->find_clip(tr.clip);
+  if (tg.clip < 0) {
+    std::string names;
+    for (const cvc::model::clip &c : model->clips)
+      names += (names.empty() ? "" : ", ") + (c.name.empty() ? std::string("(unnamed)") : c.name);
+    warn(warnings, at + ": node '" + n->id + "''s model has no such clip" +
+                       (names.empty() ? std::string(" (it has none)") : " (it has " + names + ")"));
+    return false;
+  }
+  if (n->has_fit) { // posed points take the fit the node's mesh was drawn with
+    tg.fit = cvc::ariadne::scene_fit(model->merged(), cvc::ariadne::fit_up_axis(*n), n->fit_flip,
+                                     n->fit_height);
+    tg.fitted = true;
+  }
+  tg.model = std::move(model);
+  return true;
+}
+
+// The scene's animations, bound to the keys under `bind_prefix` and set at their start: a scene
+// with any runs on the scene clock (tick_scene drives it, as for `clock: {}`).
+void realize_animations(RealizedScene &out, const cvc::ariadne::Scene &scene,
+                        const std::string &bind_prefix, std::vector<std::string> *warnings) {
+  if (scene.animations.empty() || !out.app)
+    return;
+  out.clock.present = true;
+  for (const cvc::ariadne::SceneAnimation &a : scene.animations) {
+    auto b = std::make_shared<SceneAnimationBinding>();
+    b->anim = a;
+    const std::string base = "animations." + a.id;
+    b->time_path = cvc::ariadne::resolve_bind(bind_prefix, base + ".time");
+    b->playing_path = cvc::ariadne::resolve_bind(bind_prefix, base + ".playing");
+    b->speed_path = cvc::ariadne::resolve_bind(bind_prefix, base + ".speed");
+    b->head.playing = a.autoplay;
+    b->last_world = out.scene_world_clock().t(); // the first frame moves it by that frame's step
+    b->targets.resize(a.tracks.size());
+    double clips_end = 0.0;
+    for (std::size_t i = 0; i < a.tracks.size(); ++i) {
+      const cvc::ariadne::SceneAnimationTrack &tr = a.tracks[i];
+      if (!tr.state.empty())
+        b->targets[i].state_path = cvc::ariadne::resolve_bind(bind_prefix, tr.state);
+      else if (!declares_node(scene.nodes, tr.node.substr(0, tr.node.find('/'))))
+        warn(warnings, "ari: scene animation '" + a.id + "': no node '" + tr.node + "' to move");
+      if (!tr.clip.empty() && bind_clip(*out.app, scene, a.id, tr, b->targets[i], warnings))
+        clips_end = std::max(clips_end, b->targets[i].model->clips[b->targets[i].clip].duration);
+    }
+    if (!(b->anim.duration > 0.0) && clips_end > b->anim.length())
+      b->anim.duration = clips_end; // as long as its longest clip
+    cvc::ariadne::write<std::string>(cvc::ariadne::kept_key(b->speed_key, *out.app, b->speed_path),
+                                     animation_text({a.speed}));
+    publish_animation(*out.app, *b);
+    apply_animation(out, *b); // the start pose, playing or not
+    b->applied = b->head.time;
+    out.animations.push_back(std::move(b));
+  }
+}
+
+// Each animation one frame on: a script's writes to its keys taken first (a seek, play or pause, a
+// speed), then its playhead moved by the scene clock's step, published, and its tracks set.
+void tick_scene_animations(RealizedScene &r, const cvc::world_clock::step_result &step) {
+  if (!r.app || r.animations.empty())
+    return;
+  cvc::world_clock &wc = r.scene_world_clock();
+  const double now = wc.t() + step.alpha * wc.fixed_dt(); // between quanta, as a body is posed
+  for (const std::shared_ptr<SceneAnimationBinding> &bp : r.animations) {
+    SceneAnimationBinding &b = *bp;
+    const double len = b.anim.length();
+    double speed = cvc::ariadne::read_or<double>(
+        cvc::ariadne::kept_key(b.speed_key, *r.app, b.speed_path), b.anim.speed);
+    if (!std::isfinite(speed))
+      speed = b.anim.speed;
+    const std::string time = key_text(cvc::ariadne::kept_key(b.time_key, *r.app, b.time_path));
+    if (!time.empty() && time != b.time_written) { // a seek
+      try {
+        const double t = std::stod(time);
+        if (std::isfinite(t))
+          b.head.time = std::clamp(t, 0.0, std::max(0.0, len));
+      } catch (const std::exception &) {
+      }
+    }
+    const std::string playing =
+        key_text(cvc::ariadne::kept_key(b.playing_key, *r.app, b.playing_path));
+    if (!playing.empty() && playing != b.playing_written) { // played or paused
+      const bool play = truthy(playing);
+      // A once animation played again from the end it stopped at starts over.
+      if (play && !b.head.playing && b.anim.loop == cvc::ariadne::SceneAnimation::loop_mode::once) {
+        if (speed >= 0.0 && b.head.time >= len)
+          b.head.time = 0.0;
+        else if (speed < 0.0 && b.head.time <= 0.0)
+          b.head.time = len;
+      }
+      b.head.playing = play;
+    }
+    const double dt = std::isnan(b.last_world) || now < b.last_world ? 0.0 : now - b.last_world;
+    b.last_world = now;
+    cvc::ariadne::advance_animation(b.anim, speed, dt, b.head);
+    publish_animation(*r.app, b);
+    if (b.head.time != b.applied) {
+      apply_animation(r, b);
+      b.applied = b.head.time;
+    }
+  }
+}
+} // namespace
+
+namespace {
+// Whether a node, at any depth, has a pbr: material.
+bool scene_has_pbr(const std::vector<cvc::ariadne::SceneNode> &nodes) {
+  for (const cvc::ariadne::SceneNode &n : nodes)
+    if ((n.has_material && n.has_pbr) || scene_has_pbr(n.children))
+      return true;
+  return false;
+}
 } // namespace
 
 RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
@@ -1811,6 +2261,7 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
   out.main_hide = scene.main_hide;
   out.entity_labels = scene.entity_labels;
   out.data = scene.data;
+  out.height_fields = options.height_fields; // the host's grounds, before a node names one
   if (!scene.entity_labels.empty()) // the labels' layer now, so it is this scene's (out.created)
     LabelLayerNode::of(sg);
   // The scene's one wind (O14): its keys before any node reads its wind (scene_wind.h).
@@ -1916,6 +2367,22 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
   }
   if (scene.has_chrome) // strip/show the SceneGraph diagnostic chrome (grid/axis/bbox)
     sg.setDiagnosticChromeVisible(scene.chrome_visible);
+  realize_animations(out, scene, bind_prefix, warnings); // once every node they move exists
+  // The light from all round, for the pbr: materials: the scene's environment:, or the default
+  // one when it has a pbr: node and no environment: (environment: false lights them with the
+  // lights alone).
+  if (scene.environment_off) {
+    sg.setImageBasedLighting(false);
+  } else if (scene.has_environment || scene_has_pbr(scene.nodes)) {
+    double sky[3], horizon[3], ground[3];
+    for (int c = 0; c < 3; ++c) {
+      sky[c] = scene.environment_sky[c];
+      horizon[c] = scene.environment_horizon[c];
+      ground[c] = scene.environment_ground[c];
+    }
+    sg.setEnvironment(sky, horizon, ground);
+    sg.setImageBasedLighting(true);
+  }
   return out;
 }
 
@@ -2078,7 +2545,27 @@ bool draw_dataset(RealizedScene &r, SceneDataBinding &b, const std::string &stor
   using geometry_ptr = std::shared_ptr<const cvc::geometry>;
   using field_ptr = std::shared_ptr<const cvc::height_field>;
   using volume_ptr = std::shared_ptr<const cvc::volume>;
-  if (const world_ptr *w = boost::any_cast<world_ptr>(&obj)) {
+  const world_ptr *w = boost::any_cast<world_ptr>(&obj);
+  // A world draws with the world renderer, but for a terrain that takes a live texture: the plain
+  // draw below binds that to the terrain's mesh.
+  const bool renderer = w && b.world && n.material_texture_stream.empty();
+  if (b.world && !renderer)
+    data_world_clear(*b.world); // what it drew before goes
+  if (renderer) {
+    // The world's ground and bounds now, from the dataset; what it draws comes off the frame
+    // thread (data_world_load), and the world drawn before stays until the new one is in.
+    if (std::shared_ptr<const cvc::height_field> t = (*w)->terrain())
+      r.height_fields[n.id] = t;
+    const cvc::world::world_bounds wb = (*w)->bounds();
+    if (!wb.empty()) {
+      for (int k = 0; k < 3; ++k) {
+        bounds[k] = wb.min[k];
+        bounds[3 + k] = wb.max[k];
+      }
+      has_bounds = true;
+    }
+    data_world_load(*b.world, store);
+  } else if (w) {
     b.drawn = cvc::gl::add_world_geometry(*r.sg, **w, n.id + "_", group);
     const cvc::world::world_bounds wb = (*w)->bounds();
     if (!wb.empty()) {
@@ -2112,11 +2599,18 @@ bool draw_dataset(RealizedScene &r, SceneDataBinding &b, const std::string &stor
     has_bounds = true;
   } else if (const volume_ptr *v = boost::any_cast<volume_ptr>(&obj)) {
     b.drawn.push_back(group->createChild<VolumeNode>(n.id + "_" + key, **v));
-  } else {
+  } else if (n.source_item.empty() || !obj.empty()) {
     warn(warnings,
          "ari: scene node '" + n.id + "': the dataset " + store + " has " +
              (n.source_item.empty() ? "nothing to draw (a world, geometry, terrain or volume)"
-                                    : "no " + n.source_item + " to draw"));
+                                    : "a " + n.source_item +
+                                          " that is not a world, geometry, "
+                                          "terrain or volume"));
+    return false;
+  } else {
+    // An output the dataset does not hold yet, which a program puts there later (data-put: a
+    // component's result, such as tight_cocone's surface): nothing drawn until it is in, and no
+    // warning, since the put raises the rev and draws it.
     return false;
   }
   // Its bodies are the scene world's to make (SceneWorld::sync, as a headless host's are).
@@ -2212,6 +2706,14 @@ int sync_scene_data(RealizedScene &realized, std::vector<std::string> *warnings)
   return rebuilt;
 }
 
+int finish_scene_data(RealizedScene &realized) {
+  int shown = 0;
+  for (SceneDataBinding &b : realized.data_nodes)
+    if (b.world && data_world_finish(*b.world))
+      ++shown;
+  return shown;
+}
+
 bool restart_scene_world(RealizedScene &realized, std::vector<std::string> *warnings) {
   if (!realized.world)
     return false;
@@ -2235,6 +2737,17 @@ bool restart_scene_world(RealizedScene &realized, std::vector<std::string> *warn
   return true;
 }
 
+cvc::world_clock &RealizedScene::scene_world_clock() const {
+  return cvc::scene_clock(*app, bind_prefix);
+}
+
+cvc::world_clock *RealizedScene::own_world_clock() const {
+  if (!app)
+    return nullptr;
+  cvc::world_clock &c = cvc::scene_clock(*app, bind_prefix);
+  return &c == &app->world_clock() ? nullptr : &c;
+}
+
 cvc::world_clock::step_result tick_scene(RealizedScene &realized, vtkRenderer *renderer,
                                          double wall_dt) {
   { // a repeat: whose count changed adds or removes copies this frame, before they are drawn
@@ -2246,9 +2759,14 @@ cvc::world_clock::step_result tick_scene(RealizedScene &realized, vtkRenderer *r
   }
   sync_scene_data(realized);    // a data node whose dataset (re)loaded draws it this frame
   sync_scene_opacity(realized); // bound material opacities, on what was just drawn too
-  for (SceneDataBinding &d : realized.data_nodes) // a data node's terrain's live texture
-    if (d.texture)
+  for (SceneDataBinding &d : realized.data_nodes) {
+    if (d.texture) // a data node's terrain's live texture
       d.texture->tick();
+    if (d.world) { // a world dataset's drawing: its job, its install, its LOD for this camera
+      data_world_set_air(*d.world, realized.world ? realized.world->wind() : nullptr); // F4
+      data_world_tick(*d.world, renderer);
+    }
+  }
   cvc::world_clock::step_result clock_step;
   // §9 time — drive the authoritative simulation clock FIRST, so every ticker below (and any
   // custom_tick reading app.world_clock().t()) sees ONE coherent world time for this frame. Opt-in:
@@ -2257,21 +2775,36 @@ cvc::world_clock::step_result tick_scene(RealizedScene &realized, vtkRenderer *r
   // an app — the one driver is the host that owns the clock: scene).
   if (realized.clock.present && realized.app) {
     if (!realized.clock_driver)
-      realized.clock_driver =
-          std::make_unique<cvc::ariadne::SceneClockDriver>(*realized.app, realized.clock);
+      realized.clock_driver = std::make_unique<cvc::ariadne::SceneClockDriver>(
+          *realized.app, realized.clock, realized.own_world_clock());
     // Wall delta: a caller-injected fixed dt (deterministic offscreen capture) when non-negative,
     // else real elapsed since the last tick (real-time animation, no crawl under a slow frame
     // rate). Pull, advance, push.
-    clock_step = realized.clock_driver->drive(wall_dt);
+    // A world on a worker that has fallen behind holds the clock this frame: it runs slower than
+    // its speed, as a world too heavy for this thread would, rather than further behind.
+    // A mounted scene whose world the user holds in the background, drawn nowhere, holds too
+    // (ARIADNE_SHELL.md 4.4).
+    const bool held = realized.held ||
+                      (realized.world_worker && wall_dt < 0.0 && realized.world_worker->behind());
+    clock_step = held ? realized.clock_driver->hold() : realized.clock_driver->drive(wall_dt);
   }
 
   // physics: step the world by the quanta the clock just ran, then pose the moving bodies' nodes
   // between the last two states, before the tickers (a custom tick may read a body's node).
   if (realized.physics_binding && realized.world && realized.app) {
-    cvc::world_clock &wc = realized.app->world_clock();
+    cvc::world_clock &wc = realized.scene_world_clock();
     try {
       cvc::gl::physics_scene_binding &view = *realized.physics_binding;
-      realized.world->follow(wc, [&view] { view.tracker().capture(); });
+      if (realized.world_worker) {
+        // D3: the worker steps it (and captures its poses); this thread publishes what it ran,
+        // under the frame's lock (AriRuntime::frame), with the world's syncs.
+        if (const std::string failed = realized.world_worker->error(); !failed.empty())
+          throw std::runtime_error(failed);
+        realized.world->publish_due();
+      } else {
+        realized.world->follow(wc, [&view] { view.tracker().capture(); });
+      }
+      update_entity_view(realized, renderer);  // the entity layers, and who is promoted
       sync_vehicle_markers(realized, nullptr); // spawned, removed or placed again: drawn again
       pose_vehicle_wheels(realized);           // each wheel where its plant has it
       sync_spawn_markers(realized, nullptr);   // the spawn points, as edited
@@ -2290,6 +2823,10 @@ cvc::world_clock::step_result tick_scene(RealizedScene &realized, vtkRenderer *r
   // reads its planes in tick()).
   if (realized.app)
     cvc::ariadne::sync_scene_clip(*realized.app, realized.clip);
+
+  // animations: each playhead moved by the clock's step and its tracks set, before the tickers
+  // (a custom tick may read a node an animation moved).
+  tick_scene_animations(realized, clock_step);
 
   // shadows: { focus: camera }: the maps on a sphere `lead` radii ahead of the focal point, the
   // radius growing with the camera's distance from it (tight behind a chase camera, wide over an

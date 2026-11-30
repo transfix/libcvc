@@ -15,10 +15,12 @@
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/tvision_backend.h> // §5.20 the desktop has rich text too
 #include <cvc/core/app.h>
+#include <cvc/core/exec_pool.h> // pool_options: the app's pool (S2b.6)
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_call.h>      // async_kernel, async_call
 #include <cvc/state/state_exec/async_scheduler.h> // policy (--exec-policy)
 #include <cvc/state/state_exec/exceptions.h> // dsl_error
+#include <cvc/state/state_exec/intrinsics.h> // resolve_channel_key (S2b.6)
 #include <cvc/state/state_exec/types.h>
 #include <cvc/volume/point_classes.h> // data-save's point_classes
 #include <cvc/volume/volume.h>        // data-put's volume
@@ -801,6 +803,100 @@ TEST(AriadneHostVerbs, AModulesInitAsksHas) {
   art.runtime().render(); // mounts the module and runs its init:
   EXPECT_EQ(val(app, "ui.docs.mh.includes.m.verb"), "yes");
   EXPECT_EQ(val(app, "ui.docs.mh.includes.m.absent"), "no");
+  const std::vector<std::string> warnings = art.take_warnings();
+  EXPECT_TRUE(warnings.empty()) << warnings.front();
+}
+
+// ── state: (§5.3) ───────────────────────────────────────────────────────────────────────────────
+
+// The document's state: is on the tree under its prefix before init: runs: init: reads a seed and
+// overrides another, an app-root key lands at the root, and a widget's def: does not replace a
+// seed.
+TEST(AriadneState, AppRuntimeWritesItBeforeInit) {
+  REQUIRE_YAML();
+  const fs::path doc = write(test_dir("state_doc"), "s.ari",
+                             "meta: {min_libcvc: 3.4.0}\n"
+                             "state:\n"
+                             "  run: {crop: 600, paused: 0}\n"
+                             "  view.camera: follow\n"
+                             "  /state_test_theme: dark\n"
+                             "  pos: [1, 2, 3]\n"
+                             "  empty:\n"
+                             "init: |\n"
+                             "  (begin (state-set \"got.crop\" (state-get \"run.crop\"))\n"
+                             "         (state-set \"run.paused\" \"1\"))\n"
+                             "windows:\n"
+                             "  - window: W\n"
+                             "    children:\n"
+                             "      - slider_int: Crop\n"
+                             "        bind: run.crop\n"
+                             "        def: 5\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.s");
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  EXPECT_EQ(val(app, "ui.docs.s.got.crop"), "600"); // init: read the seed
+  EXPECT_EQ(val(app, "ui.docs.s.run.paused"), "1"); // and overrode this one
+  EXPECT_EQ(val(app, "ui.docs.s.view.camera"), "follow");
+  EXPECT_EQ(val(app, "state_test_theme"), "dark");
+  EXPECT_EQ(cvc::state::instance(app).findDescendant("ui.docs.s.state_test_theme"), nullptr);
+  EXPECT_EQ(val(app, "ui.docs.s.pos"), "1,2,3");
+  ASSERT_NE(cvc::state::instance(app).findDescendant("ui.docs.s.empty"), nullptr);
+  EXPECT_EQ(val(app, "ui.docs.s.empty"), "");
+  art.runtime().render();
+  EXPECT_EQ(val(app, "ui.docs.s.run.crop"), "600"); // the slider's def: did not replace it
+}
+
+// Like init:, it is written on every load: a reload puts back a seed the user changed.
+TEST(AriadneState, AReloadWritesItAgain) {
+  REQUIRE_YAML();
+  const fs::path doc = write(test_dir("state_reload"), "r.ari",
+                             "meta: {min_libcvc: 3.4.0}\n"
+                             "state: {run: {cars: 6}}\n"
+                             "root: [ { text: hi } ]\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.r");
+  art.set_backend(be);
+  art.load(doc.string());
+  EXPECT_EQ(val(app, "ui.docs.r.run.cars"), "6");
+  cvc::state::instance(app)("ui.docs.r.run.cars").value("9");
+  art.load(doc.string());
+  EXPECT_EQ(val(app, "ui.docs.r.run.cars"), "6");
+}
+
+// A load:ed module's state: is written at its mount's sub-prefix just before its init: (which
+// reads it), and a module with a state: and no init: is seeded too; neither touches the parent's
+// keys of the same name.
+TEST(AriadneState, AModulesStateIsWrittenAtItsMountBeforeItsInit) {
+  REQUIRE_YAML();
+  const fs::path dir = test_dir("state_mount");
+  write(dir, "mod.ari",
+        "state:\n  run: {crop: 600}\n"
+        "init: (state-set \"got\" (state-get \"run.crop\"))\n"
+        "root: [ { text: m } ]\n");
+  write(dir, "bare.ari", "state: {view.camera: follow}\nroot: [ { text: b } ]\n");
+  const fs::path doc =
+      write(dir, "p.ari",
+            "meta: {min_libcvc: 3.4.0}\n"
+            "state: {run: {crop: 1}}\n"
+            "root:\n  - load: mod.ari\n    as: m\n  - load: bare.ari\n    as: b\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.sm");
+  art.set_backend(be);
+  art.load(doc.string());
+  art.runtime().render(); // mounts the modules: their state: and init: run
+  EXPECT_EQ(val(app, "ui.docs.sm.includes.m.run.crop"), "600");
+  EXPECT_EQ(val(app, "ui.docs.sm.includes.m.got"), "600");
+  EXPECT_EQ(val(app, "ui.docs.sm.includes.b.view.camera"), "follow");
+  EXPECT_EQ(val(app, "ui.docs.sm.run.crop"), "1"); // the parent's own
+  // Once: a second frame does not seed again.
+  cvc::state::instance(app)("ui.docs.sm.includes.m.run.crop").value("7");
+  art.runtime().render();
+  EXPECT_EQ(val(app, "ui.docs.sm.includes.m.run.crop"), "7");
   const std::vector<std::string> warnings = art.take_warnings();
   EXPECT_TRUE(warnings.empty()) << warnings.front();
 }
@@ -2059,4 +2155,48 @@ TEST(AriadneRichText, ADocumentRequiringTextRunsLoadsAndItsLinksTakeTheKeys) {
       << "opened '" << val(app, "ui.docs.rich.opened") << "'";
   TvisionBackend desk;
   EXPECT_TRUE(desk.capabilities().rich_text);
+}
+
+// --- Stage 2b router (S2b.6) ---
+
+// S2.md section 0 row 21: the host seam app.h's compute_async and intrinsics.h's
+// resolve_channel_key document posts to app.exec_scheduler(). For an isolated document's channel
+// such a post used to stay in group 0's queue; with the router (S2b) group 0 passes it on to the
+// document's group, the home of its prefix, where it reaches the waiting action, and group 0 keeps
+// nothing. The document has no channels: block (eligible since S2-Q16). At threads 0, 1 and 2,
+// with a 30 s hang guard. Needs the router's routing (S2b.4): on S2b.0's stubs the post stays in
+// group 0.
+TEST(AriadneRouterHost, S2b6_AHostPostToGroupZeroReachesAnIsolatedDocument) {
+  REQUIRE_YAML();
+  const fs::path dir = test_dir("s2b6_host_post");
+  const fs::path doc = write(dir, "hp.ari", "meta: {min_libcvc: 3.4.0}\nroot:\n  - text: hp\n");
+  for (const unsigned threads : {0u, 1u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    cvc::app app;
+    cvc::pool_options o;
+    o.threads = threads;
+    app.exec_pool(o); // before anything makes the lock manager, so it is shared (S1-Q1)
+    cvc::state::instance(app)("ariadne.exec.isolate_documents").value(std::string("1"));
+    FtxuiBackend be;
+    AppRuntime art(app, "ui.docs.hp");
+    art.set_backend(be);
+    art.load(doc.string());
+    ASSERT_NE(art.runtime().isolated_group(), nullptr) << art.runtime().isolation_reason();
+    std::string how = "running";
+    art.run_program(R"((state-set "got" (msg-recv "wake")))",
+                    [&](const std::string &h) { how = h; });
+    art.drain(); // the action starts and waits
+    const std::string key = se::resolve_channel_key("ui.docs.hp", "wake");
+    se::async_scheduler &g0 = app.exec_scheduler();
+    EXPECT_TRUE(g0.post_message(key, se::value_t(std::string("woken"))));
+    const auto t0 = std::chrono::steady_clock::now();
+    while (how == "running" && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(30)) {
+      art.drain();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(how, "") << "the host's post to group 0 never reached the document";
+    EXPECT_EQ(val(app, "ui.docs.hp.got"), "woken");
+    g0.drain_ingress();
+    EXPECT_EQ(g0.total_pending_messages(), 0u) << "the post stayed in group 0";
+  }
 }

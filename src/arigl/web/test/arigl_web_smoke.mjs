@@ -20,6 +20,17 @@
 // guest over Chrome's 8 MB (big.wasm, the guest with a 9 MiB custom section after it, which this
 // makes) compiled and instantiated asynchronously.
 //
+// A relay that goes silent without closing (its host gone, the path to it cut) must not hold the
+// page's conference link for good: the page closes a link that has sent nothing for 10 s
+// (state_transport::reap_idle) and dials again. Only arigl-web has a conference link (ariglx-web is
+// built without the WebSocket transport), so the case runs there alone.
+//
+// The browser gate (docs/roadmap/WASM_JSPI_EXCEPTIONS.md, JX4): with WebAssembly.Suspending deleted
+// before the page's own script runs, as in a browser without JSPI, each page must show the browsers
+// it needs (Chrome 137, Firefox 153, Safari 27; iOS 27 on an iPhone or iPad, whatever the browser)
+// in place of the load, and fetch neither the module's .js nor its .wasm. Every other case is the
+// normal run, through the same gate.
+//
 //   node arigl_web_smoke.mjs --web <share/arigl-web> --docset <src/cvc/tests/data/ariadne_docset> \
 //        --chrome <chrome or chromium> [--pydocs DIR [--expect-pil]] [--wasmdocs DIR]
 //        [--isolated] [--shots DIR] [--keep]
@@ -38,6 +49,11 @@
 //   /apps/tiler/        the app again, with a page config that preloads the contour tiler's series
 //                       from /apps/data/, the repository's examples/data
 //   /apps/mol/          the app again, with a page config that preloads PDB entry 1GRL from there
+//   /apps/flaky/        the app again, with a page config that preloads blob.bin, whose first
+//                       download breaks off half-way (the page must fetch it again)
+//   /apps/silent/       the app again, with a page config that makes it a conference client of
+//                       /apps/silent-relay: a WebSocket "relay" that sends one empty frame, then
+//                       nothing, and keeps the connection open
 //   /apps/py/           ariglx-web's files again, beside the --pydocs documents; /apps/pyprog/ the
 //                       same with a page config that runs program.py and preloads program.ari
 //   /apps/wasm/         ariglx-web's files again, beside the --wasmdocs documents and guests
@@ -51,9 +67,11 @@
 // crossOriginIsolated, so one that fell back fails. The CSP stays: the module's workers are
 // same-origin scripts. Chrome is driven over the DevTools protocol; each case reads
 // window.ariadneWeb (the page's state, everything the runtime printed, and ari's terminal text)
-// and fails on any CSP violation the page reports. Exit status 0 when every case passes.
+// and fails on any CSP violation the page reports. A case whose page's renderer dies runs once
+// more in a fresh Chrome (see the loop at the end). Exit status 0 when every case passes.
 
-import {spawn} from 'node:child_process';
+import {execFileSync, spawn} from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -133,6 +151,59 @@ const TILER_CONFIG = JSON.stringify({
 // /apps/mol/: the app again, preloading the PDB file molecule.ari's mesh_lab reads (a node's
 // source file is not a reference the page follows).
 const MOL_CONFIG = JSON.stringify({preload: ['../data/molecules/1grl.pdb']});
+// /apps/pix/ and /apps/pixsixel/: ari.html with a page config asking for pictures in pixels
+// (iTerm2 images; Sixel, whose cell size the page measures), on pixels.ari's picture, the
+// repository's src/ari/tests/media/checker.png preloaded beside the page.
+const PIX_CONFIG = JSON.stringify({src: 'pixels.ari', flags: ['--graphics', 'iterm'],
+                                   preload: ['checker.png']});
+const PIX_SIXEL_CONFIG = JSON.stringify({src: 'pixels.ari', flags: ['--graphics', 'sixel'],
+                                         preload: ['checker.png']});
+const CHECKER = fileURLToPath(new URL('../../../ari/tests/media/checker.png', import.meta.url));
+// /apps/flaky/: the app again, preloading blob.bin, which the server sends whole except the first
+// time: then it promises all of it (Content-Length) and drops the connection half-way, as a cut-off
+// download does. arigl must ask again past the browser's cache (cache: 'reload'), so the page runs.
+const FLAKY_CONFIG = JSON.stringify({preload: ['blob.bin']});
+// /apps/silent/: the app again, as a conference client (arigl's CVC_ARIADNE_RELAY) of
+// /apps/silent-relay on this server. That end takes the WebSocket upgrade, sends one empty binary
+// frame (an empty Frame: the page has heard from it once) and then nothing, and never closes. The
+// page must close the link once it has been silent for 10 s, and dial again: a second upgrade.
+const SILENT_CONFIG = JSON.stringify({
+  env: {CVC_ARIADNE_RELAY: '{ws_origin}/apps/silent-relay', CVC_ARIADNE_NAME: 'smoke'},
+});
+const silent = {opens: 0, closes: 0};
+// Whether the package's page is a conference client: the single-threaded arigl-web, whose module
+// has the WebSocket transport (the browser's WebSocket API in arigl.js's glue, as cyprty's stage.sh
+// checks). Not ariglx-web, built without the transport (CVC_ENABLE_WS off), where
+// CVC_ARIADNE_RELAY runs the document locally. Nor the threaded (wasm-mt) arigl-web:
+// build-wasm.sh builds the transport single-threaded only (libopus has no -pthread wasm build), so
+// a threaded package (served --isolated) runs the document locally too. A threaded glue has the
+// WebSocket API all the same, so the glue alone can't tell. If a threaded build gains the
+// transport, drop the !ISOLATED here.
+const HAS_WS = !PYTHON && !ISOLATED && fs.existsSync(path.join(WEB, 'arigl.js')) &&
+               fs.readFileSync(path.join(WEB, 'arigl.js'), 'utf8').includes('emscripten_websocket');
+function silentRelay(req, socket) {
+  const key = req.headers['sec-websocket-key'];
+  if (!key) return socket.destroy();
+  const accept = crypto.createHash('sha1')
+                     .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  silent.opens++;
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n' +
+               `Connection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  socket.write(Buffer.from([0x82, 0x00])); // one empty binary frame, then silence
+  // The page's close frame (opcode 8; a client's frames are masked) is all this end reads.
+  socket.on('data', d => { if (d.length && (d[0] & 0x0f) === 0x08) { silent.closes++; socket.end(); } });
+  socket.on('error', () => {});
+}
+const FLAKY_BLOB = Buffer.alloc(256 * 1024, 7);
+const flaky = {hits: 0, reloads: 0};
+function serveFlaky(req, res) {
+  flaky.hits++;
+  if (/no-cache/.test(req.headers.pragma || '')) flaky.reloads++;
+  res.writeHead(200, {'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-cache',
+                      'Content-Length': String(FLAKY_BLOB.length), ...ISOLATION});
+  if (flaky.hits > 1) return res.end(FLAKY_BLOB);
+  res.write(FLAKY_BLOB.subarray(0, FLAKY_BLOB.length / 2), () => res.socket.destroy());
+}
 function fileFor(urlPath) {
   const p = decodeURIComponent(urlPath);
   if (!p.startsWith('/apps/') || p.includes('..')) return null;
@@ -140,9 +211,18 @@ function fileFor(urlPath) {
   if (rest === 'cfg/ariadne.config.json') return {json: CONFIG};
   if (rest === 'tiler/ariadne.config.json') return {json: TILER_CONFIG};
   if (rest === 'mol/ariadne.config.json') return {json: MOL_CONFIG};
+  if (rest === 'flaky/ariadne.config.json') return {json: FLAKY_CONFIG};
+  if (rest === 'silent/ariadne.config.json') return {json: SILENT_CONFIG};
+  if (rest === 'pix/ariadne.config.json') return {json: PIX_CONFIG};
+  if (rest === 'pixsixel/ariadne.config.json') return {json: PIX_SIXEL_CONFIG};
+  if (rest === 'pix/checker.png' || rest === 'pixsixel/checker.png') return CHECKER;
   if (rest.startsWith('data/')) return path.join(EXAMPLES_DATA, rest.slice('data/'.length));
   if (rest.startsWith('tiler/')) rest = 'app/' + rest.slice('tiler/'.length);
   if (rest.startsWith('mol/')) rest = 'app/' + rest.slice('mol/'.length);
+  if (rest.startsWith('flaky/')) rest = 'app/' + rest.slice('flaky/'.length);
+  if (rest.startsWith('silent/')) rest = 'app/' + rest.slice('silent/'.length);
+  if (rest.startsWith('pix/')) rest = 'app/' + rest.slice('pix/'.length);
+  if (rest.startsWith('pixsixel/')) rest = 'app/' + rest.slice('pixsixel/'.length);
   if (PYDOCS && rest === 'pyprog/ariadne.config.json') return {json: PY_CONFIG};
   if (PYDOCS && (rest.startsWith('py/') || rest.startsWith('pyprog/'))) {
     const name = rest.slice(rest.indexOf('/') + 1);
@@ -194,8 +274,21 @@ function upload(req, res) {
 // The file the test hands the page's picker: 5000 bytes, five chunks, the last one short.
 const PICKED = Array.from({length: 5000}, (_, i) => (i * 7 + 3) % 251);
 
+// Every path the page asked for, for the gate's cases (cleared before each of them).
+let requested = [];
+// Every request of the current case, for one that fails: when it came (ms into the case), its path,
+// its status, and whether the whole response went out ('cut': the connection closed first).
+let served = [];
+let caseStart = Date.now();
+const since = () => Date.now() - caseStart;
 const server = http.createServer((req, res) => {
+  requested.push(new URL(req.url, 'http://x').pathname);
+  const rec = {at: since(), path: new URL(req.url, 'http://x').pathname, status: 0, end: ''};
+  served.push(rec);
+  res.on('finish', () => { rec.status = res.statusCode; rec.end = rec.end || 'sent'; });
+  res.on('close', () => { rec.status = res.statusCode; rec.end = rec.end || 'cut'; });
   if (new URL(req.url, 'http://x').pathname === '/apps/up') return upload(req, res);
+  if (new URL(req.url, 'http://x').pathname === '/apps/flaky/blob.bin') return serveFlaky(req, res);
   const f = fileFor(new URL(req.url, 'http://x').pathname);
   if (f && f.json) {
     res.writeHead(200, {'Content-Type': 'application/json', 'Cache-Control': 'no-cache',
@@ -220,27 +313,15 @@ const server = http.createServer((req, res) => {
   res.writeHead(200, headers);
   fs.createReadStream(f).pipe(res);
 });
+server.on('upgrade', (req, socket) => {
+  if (new URL(req.url, 'http://x').pathname === '/apps/silent-relay') return silentRelay(req, socket);
+  socket.destroy();
+});
 await new Promise(r => server.listen(0, '127.0.0.1', r));
 const PORT = server.address().port;
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 
-// Chrome, headless, its DevTools endpoint on a port it picks.
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'arigl-web-smoke-'));
-const chrome = spawn(CHROME, [
-  '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
-  '--no-first-run', '--no-default-browser-check', '--no-sandbox',
-  '--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--ignore-gpu-blocklist',
-  '--window-size=1024,768', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']});
-const devtools = await new Promise((resolve, reject) => {
-  let err = '';
-  const t = setTimeout(() => reject(new Error('Chrome did not start:\n' + err)), 30000);
-  chrome.stderr.on('data', d => {
-    err += d;
-    const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(err);
-    if (m) { clearTimeout(t); resolve(new URL(m[1])); }
-  });
-  chrome.on('exit', c => reject(new Error(`Chrome exited (${c}):\n` + err)));
-});
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // A page whose main thread is blocked (a hung module) never answers a call that runs on that
 // thread, Runtime.evaluate or Page.captureScreenshot, and one already pending when it blocks never
@@ -252,72 +333,320 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
-// One tab per case, driven through its own DevTools socket. It opens blank, gets a listener that
-// records the page's CSP violations (injected by DevTools, so the policy does not apply to it),
-// then goes to the case's URL.
-async function openPage(url, inject) {
-  const r = await fetch(`http://${devtools.host}/json/new?about:blank`, {method: 'PUT'});
-  const target = await r.json();
-  const ws = new WebSocket(target.webSocketDebuggerUrl);
+// A DevTools socket (the browser's, or a page's): send(method, params, ms) gives the reply, or null
+// once ms have gone by or the socket closed; on(f) hears every event.
+async function devtoolsSocket(url) {
+  const ws = new WebSocket(url);
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
   let id = 0;
-  const pending = new Map();
+  const pending = new Map(), listeners = [];
+  const stats = {messages: 0, lastAt: 0};
   ws.onmessage = e => {
     const m = JSON.parse(e.data);
-    if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
+    stats.messages++;
+    stats.lastAt = Date.now();
+    if (m.id) {
+      const p = pending.get(m.id);
+      pending.delete(m.id);
+      if (p) p(m);
+    } else {
+      for (const f of listeners) f(m);
+    }
   };
-  const send = (method, params = {}) => new Promise(res => {
-    pending.set(++id, res);
-    ws.send(JSON.stringify({id, method, params}));
+  ws.onclose = () => {
+    for (const p of pending.values()) p(null);
+    pending.clear();
+  };
+  const send = (method, params = {}, ms = 0, sessionId = undefined) => {
+    const n = ++id;
+    const reply = new Promise(res => {
+      pending.set(n, res);
+      try {
+        ws.send(JSON.stringify({id: n, method, params, sessionId}));
+      } catch (e) {
+        pending.delete(n);
+        res(null);
+      }
+    });
+    if (!ms) return reply;
+    return withTimeout(reply, ms).then(m => {
+      pending.delete(n);
+      return m;
+    });
+  };
+  return {send, on: f => listeners.push(f), close: () => ws.close(), stats};
+}
+
+// Chrome, headless, with a profile of its own, its DevTools endpoint on a port it picks, and a
+// DevTools socket on the browser. What it writes to stderr is kept (the last 500 lines, timed) for
+// a case that fails: a GPU process or a renderer that died says so there.
+async function startChrome() {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'arigl-web-smoke-'));
+  const proc = spawn(CHROME, [
+    '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
+    '--no-first-run', '--no-default-browser-check', '--no-sandbox',
+    '--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--ignore-gpu-blocklist',
+    '--window-size=1024,768', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']});
+  const stderr = [];
+  let partial = '';
+  const devtools = await new Promise((resolve, reject) => {
+    const said = () => stderr.map(([, l]) => l).join('\n');
+    const t = setTimeout(() => reject(new Error('Chrome did not start:\n' + said())), 30000);
+    proc.stderr.on('data', d => {
+      const lines = (partial + d).split('\n');
+      partial = lines.pop();
+      for (const l of lines) {
+        stderr.push([Date.now(), l]);
+        if (stderr.length > 500) stderr.shift();
+        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(l);
+        if (m) { clearTimeout(t); resolve(new URL(m[1])); }
+      }
+    });
+    proc.on('exit', c => reject(new Error(`Chrome exited (${c}):\n` + said())));
   });
+  const browser = await devtoolsSocket(devtools.href);
+  // A renderer that dies: which target, when, and how (Chrome's termination status, and the
+  // signal or exit code).
+  const crashes = new Map();
+  browser.on(m => {
+    if (m.method === 'Target.targetCrashed')
+      crashes.set(m.params.targetId,
+                  {at: Date.now(), status: m.params.status, errorCode: m.params.errorCode});
+  });
+  await browser.send('Target.setDiscoverTargets', {discover: true}, 10000);
+  return {proc, profile, devtools, browser, stderr, crashes};
+}
+
+// Close Chrome over its browser DevTools socket, which stops every process it started. A SIGTERM
+// to the main process alone leaves its helpers writing the profile after it has exited, so
+// removing the profile failed with ENOTEMPTY (in CI, and here). A profile left behind in a temp
+// directory never fails the run.
+async function closeChrome(c) {
+  const {proc} = c;
+  if (proc.exitCode === null && proc.signalCode === null) {
+    const exited = new Promise(r => proc.once('exit', () => r('exited')));
+    const after = ms => new Promise(r => setTimeout(() => r('timeout'), ms));
+    c.browser.send('Browser.close'); // no reply to wait for: it closes
+    if (await Promise.race([exited, after(10000)]) === 'timeout') {
+      proc.kill('SIGKILL');
+      await Promise.race([exited, after(5000)]);
+    }
+  }
+  c.browser.close();
+  if (!argv.includes('--keep')) {
+    try {
+      fs.rmSync(c.profile, {recursive: true, force: true, maxRetries: 5, retryDelay: 200});
+    } catch (e) {
+      console.warn(`could not remove ${c.profile}: ${e.message}`);
+    }
+  }
+}
+
+let chrome = await startChrome();
+
+// What a page did, from its DevTools events, which arrive even while its main thread is blocked
+// (each sent before it blocked): what it printed (the module's stdout and stderr), its exceptions,
+// the browser's log for it (a lost WebGL context, a refused fetch), its load, a dialog, a crash.
+// Each line is timed in ms from the case's start. The last 200 are kept.
+function pageEvents(socket) {
+  const lines = [];
+  const add = text => {
+    lines.push(`${String(since()).padStart(6)} ms  ${text}`);
+    if (lines.length > 200) lines.shift();
+  };
+  socket.on(m => {
+    const p = m.params || {};
+    if (m.method === 'Runtime.consoleAPICalled')
+      add(`console.${p.type}: ` +
+          (p.args || []).map(a => a.value !== undefined ? a.value : a.description).join(' '));
+    else if (m.method === 'Runtime.exceptionThrown')
+      add('exception: ' + ((p.exceptionDetails.exception || {}).description ||
+                           p.exceptionDetails.text));
+    else if (m.method === 'Log.entryAdded')
+      add(`log ${p.entry.source} ${p.entry.level}: ${p.entry.text}` +
+          (p.entry.url ? ` (${p.entry.url})` : ''));
+    else if (m.method === 'Page.frameNavigated' && !p.frame.parentId)
+      add('navigated: ' + p.frame.url);
+    else if (m.method === 'Page.domContentEventFired' || m.method === 'Page.loadEventFired')
+      add(m.method.replace('Page.', ''));
+    else if (m.method === 'Page.javascriptDialogOpening')
+      add(`dialog ${p.type}: ${p.message}`);
+    else if (m.method === 'Inspector.targetCrashed' || m.method === 'Inspector.detached')
+      add(m.method + (p.reason ? ': ' + p.reason : ''));
+  });
+  return lines;
+}
+
+// One page per case, driven through its own DevTools socket. It opens blank, gets a listener that
+// records the page's CSP violations (injected by DevTools, so the policy does not apply to it),
+// then goes to the case's URL. Each page has a browser context of its own, as an incognito window
+// has: its own renderer processes, HTTP cache and connections, so nothing one case leaves behind
+// (a renderer still busy, a cached or half-sent response) reaches the next, and closing it ends
+// its processes whatever state they are in.
+async function openPage(url, inject) {
+  const {browser, devtools, crashes} = chrome;
+  const ctx = await browser.send('Target.createBrowserContext', {disposeOnDetach: true}, 10000);
+  const browserContextId = ctx.result.browserContextId;
+  const t = await browser.send('Target.createTarget', {url: 'about:blank', browserContextId},
+                               10000);
+  const targetId = t.result.targetId;
+  const socket = await devtoolsSocket(`ws://${devtools.host}/devtools/page/${targetId}`);
+  const events = pageEvents(socket);
+  const {send} = socket;
+  // Settles when the page's renderer dies. A call pending then never gets its answer, so each one
+  // races this rather than waiting out its timeout.
+  let crashedAt = 0;
+  const died = new Promise(res => socket.on(m => {
+    if (m.method === 'Inspector.targetCrashed') {
+      crashedAt = Date.now();
+      res();
+    }
+  }));
+  // How the renderer died, once it has: when, and Chrome's termination status and code, which
+  // reach the browser's socket a moment after the page's own socket hears of it.
+  const crashed = () => crashedAt ? Object.assign({at: crashedAt}, crashes.get(targetId)) : null;
+  // The reply's value; undefined when the page gave no answer in 10 s (or died), null when the
+  // expression threw.
   const evaluate = async expr => {
-    const m = await withTimeout(
-        send('Runtime.evaluate', {expression: expr, returnByValue: true}), 10000);
-    return m && m.result && m.result.result ? m.result.result.value : undefined;
+    const m = await Promise.race([
+      send('Runtime.evaluate', {expression: expr, returnByValue: true}, 10000), died]);
+    if (!m) return undefined;
+    return m.result && m.result.result && !m.result.exceptionDetails ? m.result.result.value :
+                                                                         null;
   };
   await send('Page.enable');
+  await send('Runtime.enable');
+  await send('Log.enable');
   await send('Page.addScriptToEvaluateOnNewDocument', {
     source: 'window.__csp = []; document.addEventListener("securitypolicyviolation", ' +
             'e => window.__csp.push(e.effectiveDirective + " " + (e.blockedURI || "inline")));'});
   if (inject) await send('Page.addScriptToEvaluateOnNewDocument', {source: inject});
   await send('Page.navigate', {url});
   const close = async () => {
-    ws.close();
-    await fetch(`http://${devtools.host}/json/close/${target.id}`).catch(() => {});
+    socket.close();
+    await browser.send('Target.disposeBrowserContext', {browserContextId}, 10000);
   };
   // False, and no file, when the page gave no picture (a blocked page gives none in 15 s).
   const screenshot = async file => {
-    const m = await withTimeout(send('Page.captureScreenshot', {format: 'png'}), 15000);
+    const m = await Promise.race([send('Page.captureScreenshot', {format: 'png'}, 15000), died]);
     if (!(m && m.result && m.result.data)) return false;
     fs.writeFileSync(file, Buffer.from(m.result.data, 'base64'));
     return true;
   };
-  return {evaluate, screenshot, close};
+  return {evaluate, screenshot, close, events, targetId, stats: socket.stats, crashed};
 }
 
+// The same page asked over a second channel while its own socket gets no answers: a session on the
+// browser's socket (Target.attachToTarget, flattened), which reaches the page's renderer by
+// another way. An answer here means the page's main thread is free and the page's own socket is
+// what stopped; none means the page itself is not answering.
+async function probePage(page) {
+  const {browser} = chrome;
+  const a = await browser.send('Target.attachToTarget', {targetId: page.targetId, flatten: true},
+                               5000);
+  const sessionId = a && a.result && a.result.sessionId;
+  if (!sessionId)
+    return `attach over the browser's socket: ${a ? JSON.stringify(a.error) : 'no answer'}`;
+  const r = await browser.send('Runtime.evaluate', {
+    expression: 'JSON.stringify({href: location.href, ready: document.readyState,' +
+                ' state: window.ariadneWeb ? ariadneWeb.state : null})',
+    returnByValue: true}, 5000, sessionId);
+  browser.send('Target.detachFromTarget', {sessionId}, 5000);
+  return 'evaluate over the browser\'s socket: ' +
+         (r ? (r.result && r.result.result ? r.result.result.value : JSON.stringify(r.error)) :
+              'no answer in 5 s');
+}
+
+// Chrome's processes while a page is not answering: each one's type, the CPU it used over two
+// seconds and its memory, and (on Linux, from ps) the state and kernel wait of its main threads,
+// so a log says whether the page's renderer was busy or waiting, and on what (the GPU process,
+// say). Then the machine's load and free memory.
+async function processReport() {
+  const out = [];
+  const info = async () => {
+    const m = await chrome.browser.send('SystemInfo.getProcessInfo', {}, 5000);
+    return new Map(((m && m.result && m.result.processInfo) || []).map(p => [p.id, p]));
+  };
+  const a = await info();
+  await sleep(2000);
+  const b = await info();
+  let threads = [];
+  if (process.platform === 'linux') {
+    try {
+      threads = execFileSync('ps', ['-eLo', 'pid=,ppid=,stat=,wchan:32=,time=,rss=,comm='],
+                             {encoding: 'utf8'}).split('\n').map(l => l.trim().split(/\s+/));
+    } catch (e) {
+      out.push('ps: ' + e.message);
+    }
+  }
+  for (const [id, p] of b) {
+    const cpu = a.has(id) ? (p.cpuTime - a.get(id).cpuTime).toFixed(2) : '?';
+    const mine = threads.filter(t => Number(t[0]) === id);
+    const rss = mine.length ? ` rss ${Math.round(Number(mine[0][5]) / 1024)} MB` : '';
+    out.push(`${p.type} ${id}: ${cpu} s of CPU in 2 s${rss}`);
+    for (const t of mine.filter(t => /^Cr|^Viz|^Compositor|^chrome$/.test(t[6])))
+      out.push(`  ${t[6]} ${t[2]} wchan ${t[3]} time ${t[4]}`);
+  }
+  const mb = n => Math.round(n / 1048576);
+  out.push(`load ${os.loadavg().map(x => x.toFixed(1)).join(' ')}, ` +
+           `free ${mb(os.freemem())} of ${mb(os.totalmem())} MB`);
+  return out;
+}
+
+// How long a page may go without answering before the case calls it hung and reports Chrome's
+// processes. Whatever runs on the page's main thread (the module's start, an import, a frame)
+// yields far sooner, and a call it is held behind waits up to 10 s, so 30 s is three unanswered
+// calls in a row.
+const HUNG_MS = 30000;
+
 // Wait until the case's check passes, or the page has left 'loading' and a few seconds more have
-// gone by (ari draws after it reports running); the state, the runtime's output, the terminal text.
-async function settle(page, check) {
+// gone by (ari draws after it reports running; GRACE_MS, 15 s unless the case says); the state, the
+// runtime's output, the terminal text.
+async function settle(page, check, GRACE_MS = 15000) {
   const start = Date.now(), until = start + TIMEOUT_MS;
-  let settledAt = 0, runningMs = 0;
+  let settledAt = 0, runningMs = 0, answered = start, hung = null, last = null;
   for (;;) {
     const s = await page.evaluate(
         'JSON.stringify(window.ariadneWeb ? {state: ariadneWeb.state, log: ariadneWeb.log,' +
         ' text: ariadneWeb.text ? ariadneWeb.text() : "", csp: window.__csp || [],' +
         ' warnings: ariadneWeb.warnings || [], out: window.__out || [],' +
+        ' needs: ariadneWeb.needs || null,' +
         ' isolated: self.crossOriginIsolated === true, sab: typeof SharedArrayBuffer,' +
+        // ari.html with PIXELS injected: how often xterm.js's image layer had the picture
+        ' pixels: window.__pixels || null,' +
         ' warning: (w => w && !w.hidden ? w.textContent : "")(' +
         '    document.getElementById("warning")),' +
         ' status: document.getElementById("status").textContent} : null)');
     const v = s ? JSON.parse(s) : null;
+    if (s !== undefined) answered = Date.now();
+    if (v) last = v;
+    // A page whose renderer died will not answer again: the case ends here, with how it died.
+    if (page.crashed()) {
+      if (!page.crashed().status) await sleep(1000); // the status, from the browser's socket
+      const crash = Object.assign(page.crashed(), {in: page.crashed().at - start,
+                                                   was: last ? last.state : null});
+      return Object.assign(last || {log: [], text: '', status: '', csp: [], warnings: [], out: []},
+                           {state: 'crashed', crash, runningMs});
+    }
     // How long the page took to run its document, from the navigation (to within the poll).
     if (v && v.state === 'running' && !runningMs) runningMs = Date.now() - start;
     if (v) v.runningMs = runningMs;
     if (v && check(v)) return v;
     if (v && v.state !== 'loading' && !settledAt) settledAt = Date.now();
-    if ((settledAt && Date.now() > settledAt + 15000) || Date.now() > until)
-      return v || {state: 'timeout', log: [], text: '', status: '', csp: [], warnings: [], out: []};
-    await new Promise(r => setTimeout(r, 500));
+    if (!hung && Date.now() - answered >= HUNG_MS) {
+      const st = page.stats;
+      hung = {silentFrom: answered - start, report: [
+        `the page's socket: ${st.messages} message(s), the last ${
+            st.lastAt ? `${((st.lastAt - start) / 1000).toFixed(1)} s in` : 'never'}`,
+        await probePage(page), ...await processReport()]};
+    }
+    if ((settledAt && Date.now() > settledAt + GRACE_MS) || Date.now() > until) {
+      const end = last || {state: 'timeout', log: [], text: '', status: '', csp: [], warnings: [],
+                           out: []};
+      if (hung && s === undefined) hung.atEnd = await processReport();
+      return Object.assign(end, {hung, answering: s !== undefined});
+    }
+    await sleep(500);
   }
 }
 
@@ -352,7 +681,86 @@ const cases = [
     check: v => v.state === 'failed' && v.log.some(l => /HTTP 404/.test(l)) &&
                 /Could not run/.test(v.status),
   },
+  {
+    name: 'a preload cut off half-way is fetched again past the cache',
+    url: `${ORIGIN}/apps/flaky/?src=main.ari`,
+    before: () => { flaky.hits = flaky.reloads = 0; },
+    check: v => v.state === 'running' && flaky.hits === 2 && flaky.reloads === 1,
+  },
 ];
+if (HAS_WS)
+  cases.push({
+    name: 'a relay link silent for 10 s is closed, and the page dials again',
+    url: `${ORIGIN}/apps/silent/?src=main.ari`,
+    before: () => { silent.opens = silent.closes = 0; },
+    graceMs: 40000,
+    check: v => v.state === 'running' && silent.opens >= 2 && silent.closes >= 1 &&
+                v.log.some(l => /closing a silent link/.test(l)),
+    report: () => [`relay opens ${silent.opens}, closes ${silent.closes}`],
+  });
+else
+  console.log('skip  a relay link silent for 10 s is closed (this package has no WebSocket transport)');
+
+// The browser gate. NO_JSPI runs before the page's own script, as a browser without JSPI would
+// be; IPHONE and IPAD make it Chrome on an iPhone, and Safari on an iPad (whose user agent is a
+// Mac's). The page must name what it needs and load nothing of the module: neither its .js nor its
+// .wasm (nor ariglx-web's python312.zip).
+const NO_JSPI = 'delete WebAssembly.Suspending;';
+// ari.html's pictures in pixels: every 50 ms, whether xterm.js's image layer has the picture. Once
+// it first has, a sample without it is a draw the picture was missing from.
+// It also keeps the picture's bounds (w x h, the opaque pixels' box).
+const PIXELS = 'window.__pixels = {shown: 0, missing: 0, px: 0, w: 0, h: 0}; setInterval(() => {' +
+  ' const c = document.querySelector(".xterm-image-layer"); if (!c || !c.width) return;' +
+  ' const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data; let n = 0;' +
+  ' let x0 = c.width, y0 = c.height, x1 = -1, y1 = -1;' +
+  ' for (let i = 3, k = 0; i < d.length; i += 4, ++k) if (d[i]) {' +
+  '   ++n; const x = k % c.width, y = (k - x) / c.width;' +
+  '   if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }' +
+  ' const p = window.__pixels;' +
+  ' if (n) { ++p.shown; p.px = n; p.w = x1 - x0 + 1; p.h = y1 - y0 + 1; }' +
+  ' else if (p.shown) ++p.missing;' +
+  '}, 50);';
+// Two seconds of the picture with no sample missing it.
+const steady = p => !!p && p.shown >= 40 && p.missing === 0;
+// checker.png is square, and so is its picture, to within whole cells: its rows follow the cell
+// the page measures (--cell-size). Without it ari took 8 x 16, and on a 7 x 17 cell a picture was a
+// fifth too tall.
+const square = p => !!p && p.h > 0 && Math.abs(p.w / p.h - 1) < 0.08;
+// xterm.js's image addon decodes an iTerm2 picture with createImageBitmap, and xterm.js parses
+// nothing more of that write until it resolves. SLOW_DECODE makes each decode take 150 ms, longer
+// than a frame, so a render due in the meantime would always land in that wait.
+const SLOW_DECODE = 'const decode = window.createImageBitmap.bind(window);' +
+  ' window.createImageBitmap = (...a) =>' +
+  ' new Promise(r => setTimeout(r, 150)).then(() => decode(...a));';
+const asAgent = (ua, touch) =>
+  `Object.defineProperty(Navigator.prototype, 'userAgent', {get: () => ${JSON.stringify(ua)}});` +
+  `Object.defineProperty(Navigator.prototype, 'maxTouchPoints', {get: () => ${touch}});`;
+const IPHONE = asAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) ' +
+                       'AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/138.0.7204.156 ' +
+                       'Mobile/15E148 Safari/604.1', 5);
+const IPAD = asAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 ' +
+                     '(KHTML, like Gecko) Version/18.5 Safari/605.1.15', 5);
+const needsText = v => (v.needs || []).join('\n');
+const namesBrowsers = v => v.state === 'unsupported' && /Chrome 137/.test(needsText(v)) &&
+                           /Firefox 153/.test(needsText(v)) && /Safari 27/.test(needsText(v));
+const namesIos = v => namesBrowsers(v) && /iOS 27/.test(needsText(v));
+const loadedNothing = () => !requested.some(p => /\.(wasm|zip)$|\/(arigl|ariglx|ari)\.js$/.test(p));
+cases.push(
+  {
+    name: 'without JSPI the page names the browsers it needs and loads nothing of the module',
+    url: `${ORIGIN}/apps/app/?src=main.ari`,
+    inject: NO_JSPI,
+    before: () => { requested = []; },
+    check: v => namesBrowsers(v) && !/iOS 27/.test(needsText(v)) &&
+                /needs a newer browser/.test(v.status) && loadedNothing(),
+  },
+  {
+    name: 'without JSPI on an iPhone, in Chrome, the page asks for iOS 27',
+    url: `${ORIGIN}/apps/app/?src=main.ari`,
+    inject: IPHONE + NO_JSPI,
+    before: () => { requested = []; },
+    check: v => namesIos(v) && loadedNothing(),
+  });
 
 // The page's file picker, handed a File by the test (a headless page has no one to choose it), and
 // what the page writes to the console (Module.print).
@@ -406,6 +814,16 @@ console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(
     check: v => v.state === 'running' && v.warnings.length === 0 &&
                 v.out.some(l => /volume_grid: 32 32 32, slice view down y, added \(10, 15, 12\) to seeds/.test(l)),
   });
+  // The volume_grid's Segmentation tab (P9): its document marks a seed by a pick, then runs the
+  // grid's `segment` request, segmented and surfaced as a sliced task on the single-threaded page;
+  // it prints the node's status once the run is done.
+  cases.push({
+    name: 'a volume_grid segments its volume and surfaces the class (VolumeGridRover\'s Segmentation tab)',
+    url: `${ORIGIN}/apps/app/?src=volume_grid_segment.ari`,
+    inject: LOGGED,
+    check: v => v.state === 'running' && v.warnings.length === 0 &&
+                v.out.some(l => /volume_grid segment: segmented: 1 classes, [1-9]\d* voxels labelled, 1 surfaces \([1-9]\d* triangles\)/.test(l)),
+  });
   // The volume_grid's contours (P10): its document traces the bunny's field on every other plane,
   // the tiler tiles the curves as a sliced task on the page, then three clicks draw a curve and a
   // fourth closes it; it prints one line once the tile is done and the curve closed. Its `vgc:`
@@ -442,6 +860,17 @@ console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(
     inject: LOGGED,
     check: v => v.state === 'running' && v.warnings.length === 0 &&
                 v.out.some(l => /molecule skeleton: [1-9]\d* strands, \d+ sheets \(done: /.test(l)),
+  });
+  // The tight_cocone component (V1): the app makes a dataset of the embedded bunny, decimated; the
+  // component runs cocone.tight on its points a slice at a time on the single-threaded page and
+  // puts the surface back in the dataset, where the scene draws it; the document prints one line
+  // once it is in (or the error, which fails the case).
+  cases.push({
+    name: 'the tight_cocone component makes a surface through a point set the app holds (Tight Cocone)',
+    url: `${ORIGIN}/apps/app/?src=tight_cocone.ari`,
+    inject: LOGGED,
+    check: v => v.state === 'running' && v.warnings.length === 0 &&
+                v.out.some(l => /tight_cocone: [1-9]\d* triangles over [1-9]\d* points \(done: /.test(l)),
   });
   // The contour tiler (arigl only, as the orthoslicer): a contour_lab node reads a Reconstruct
   // series the page config preloads and tiles it as a sliced task on the page's scheduler; the
@@ -491,11 +920,57 @@ if (fs.existsSync(path.join(WEB, 'ari.html'))) {
       check: v => v.state === 'failed' && /not this page's origin/.test(v.text),
     },
     {
+      name: 'ari: without JSPI the page names the browsers it needs, in place of the terminal',
+      url: `${ORIGIN}/apps/app/ari.html?src=main.ari`,
+      inject: NO_JSPI,
+      before: () => { requested = []; },
+      check: v => namesBrowsers(v) && !/iOS 27/.test(needsText(v)) &&
+                  v.text === needsText(v) && loadedNothing(),
+    },
+    {
+      name: 'ari: without JSPI on an iPad (a Mac\'s user agent and touch), it asks for iOS 27',
+      url: `${ORIGIN}/apps/app/ari.html?src=main.ari`,
+      inject: IPAD + NO_JSPI,
+      before: () => { requested = []; },
+      check: v => namesIos(v) && loadedNothing(),
+    },
+    {
       name: 'ari: a picked file goes to the page\'s origin in chunks',
       url: `${ORIGIN}/apps/cfg/ari.html?src=upload.ari`,
       inject: PICK,
       before: () => { uploaded = Buffer.alloc(0); },
       check: v => v.state === 'running' && sent(v.text) && uploadedAll(),
+    },
+    // A frame with pictures is a synchronized update the page writes in one piece. Written apart,
+    // the next frame's repaint (pixels.ari ticks, so every frame repaints) covered the pictures
+    // before xterm.js drew them: the picture was missing from most draws, or all of them.
+    {
+      name: 'ari: a config asking for iTerm2 pictures gets them in pixels, every draw, in shape',
+      url: `${ORIGIN}/apps/pix/ari.html`,
+      inject: PIXELS,
+      check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels) &&
+                  square(v.pixels),
+      report: v => [`image layer: ${JSON.stringify(v.pixels)}`],
+    },
+    // While xterm.js waits for a picture's decode, a render that was already due (the last
+    // write's) draws the repaint, which dropped the old picture's cells, without the new picture.
+    // That happened now and then on a CI runner (2 of 304 samples). The page writes the next frame
+    // only once xterm.js has drawn the last, so nothing is due during the wait, however long the
+    // decode takes.
+    {
+      name: 'ari: iTerm2 pictures show every draw when each takes longer than a frame to decode',
+      url: `${ORIGIN}/apps/pix/ari.html`,
+      inject: PIXELS + SLOW_DECODE,
+      check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels),
+      report: v => [`image layer: ${JSON.stringify(v.pixels)}`],
+    },
+    {
+      name: 'ari: a config asking for Sixel pictures gets them, cut to the measured cell size',
+      url: `${ORIGIN}/apps/pixsixel/ari.html`,
+      inject: PIXELS,
+      check: v => v.state === 'running' && /pixels: a picture/.test(v.text) && steady(v.pixels) &&
+                  square(v.pixels),
+      report: v => [`image layer: ${JSON.stringify(v.pixels)}`],
     });
 }
 // ariglx-web's Python, with --pydocs: what the native ariglx ctests check, in the page.
@@ -522,6 +997,15 @@ if (PYDOCS) {
                     /^ariglx-web: console >>> print\('hello from the page'\)\|\.\.\. 6 \* 7\|/.test(l) &&
                     /\|hello from the page\|42$/.test(l)),
       report: v => v.log.filter(l => /^ariglx-web: console /.test(l)),
+    },
+    {
+      // libcvc's C++ CoPH from Python in the page (pycvc.NavCophFleet), a few ticks at a time.
+      name: 'ariglx: CoPH\'s crossing runs natively in the page',
+      url: `${ORIGIN}/apps/py/?src=coph.ari`,
+      check: v => v.state === 'running' && v.log.some(l =>
+                    /^ariglx-web: coph 121 ticks, [1-9]\d* sent, [1-9]\d* delivered; agent 0 version \d+ residual [^;]*; \d+ ms$/
+                        .test(l)),
+      report: v => v.log.filter(l => /^ariglx-web: coph /.test(l)),
     },
     {
       name: 'ariglx: a Python program in place of the document',
@@ -606,21 +1090,46 @@ if (fs.existsSync(path.join(WEB, 'ari_tvision.html'))) {
   });
 }
 
-let failures = 0;
-for (const c of cases) {
+// Run one case in a page of its own and print what it did. A case whose page's renderer died is
+// marked RETRY instead of FAIL when it will be run again.
+async function runCase(c, mayRetry) {
   if (c.before) c.before();
+  served = [];
+  caseStart = Date.now();
   const page = await openPage(c.url, c.inject);
-  const v = await settle(page, ISOLATED ? x => x.isolated && c.check(x) : c.check);
+  const v = await settle(page, ISOLATED ? x => x.isolated && c.check(x) : c.check, c.graceMs);
   const ok = !!(v && c.check(v) && v.csp.length === 0 && (!ISOLATED || v.isolated));
-  if (!ok) failures++;
   const took = v && v.runningMs ? `, running after ${(v.runningMs / 1000).toFixed(1)} s` : '';
-  console.log(`${ok ? 'PASS' : 'FAIL'}  ${c.name}  [${v ? v.state : 'no state'}${took}]`);
+  const word = ok ? 'PASS' : v && v.crash && mayRetry ? 'RETRY' : 'FAIL';
+  console.log(`${word}  ${c.name}  [${v ? v.state : 'no state'}${took}]`);
   if (c.report && v) for (const l of c.report(v)) console.log('  ' + l);
   if (ISOLATED && v && v.isolated === false)
     console.log(`  not cross-origin isolated (SharedArrayBuffer: ${v.sab})`);
   if (v && v.state === 'timeout')
     console.log('  the page never reported its state (a blocked main thread, or no ariadneWeb)');
-  if (SHOTS) {
+  if (v && v.crash) {
+    const {crash} = v;
+    // On Linux and macOS a process a signal ended has code 128 + the signal (139: SIGSEGV).
+    const n = process.platform !== 'win32' && crash.errorCode > 128 ? crash.errorCode - 128 : 0;
+    const signal = (Object.entries(os.constants.signals).find(([, s]) => s === n) || [])[0];
+    const how = `${crash.status || 'no status'}, code ${crash.errorCode}` +
+                (signal ? ` = ${signal}` : '');
+    const when = !crash.was ? 'before the page reported its state' :
+        `the page ${crash.was === 'loading' ? 'still loading' : crash.was}`;
+    console.log(`  the page's renderer died ${(crash.in / 1000).toFixed(1)} s in (${how}), ` +
+                when + (mayRetry ? '; the case runs once more, in a fresh Chrome' : ''));
+  }
+  if (v && v.hung) {
+    console.log(`  HUNG: the page gave no answer from ${(v.hung.silentFrom / 1000).toFixed(1)} s ` +
+                `in${v.answering ? ', then answered again' : ' to the end'}; Chrome's processes ` +
+                `${HUNG_MS / 1000} s after its last answer:`);
+    for (const l of v.hung.report) console.log('  ~ ' + l);
+    if (v.hung.atEnd) {
+      console.log('  and at the end:');
+      for (const l of v.hung.atEnd) console.log('  ~ ' + l);
+    }
+  }
+  if (SHOTS && !(v && v.crash)) {
     await new Promise(r => setTimeout(r, 3000)); // a few frames past the load
     fs.mkdirSync(SHOTS, {recursive: true});
     if (!await page.screenshot(path.join(SHOTS, `${cases.indexOf(c) + 1}.png`)))
@@ -631,38 +1140,49 @@ for (const c of cases) {
     for (const x of v.csp) console.log('  CSP violation: ' + x);
     for (const l of v.log.slice(-25)) console.log('  | ' + l);
     if (v.text) for (const l of v.text.split('\n').filter(x => x.trim()).slice(-25)) console.log('  > ' + l);
+    // What the page did as DevTools saw it, what it asked the server for, and what Chrome said,
+    // in ms from the case's start.
+    console.log('  the page, from DevTools:');
+    for (const l of page.events.slice(-40)) console.log('  : ' + l);
+    console.log('  the server:');
+    for (const r of served)
+      console.log(`  - ${String(r.at).padStart(6)} ms  ${r.status} ${r.path} ${r.end || 'open'}`);
+    const said = chrome.stderr.filter(([t]) => t >= caseStart);
+    if (said.length) console.log('  Chrome said:');
+    for (const [t, l] of said.slice(-40))
+      console.log(`  ! ${String(t - caseStart).padStart(6)} ms  ${l.slice(0, 300)}`);
   }
   await page.close();
+  return {ok, v};
 }
 
-// Close Chrome over its browser DevTools socket, which stops every process it started. A SIGTERM
-// to the main process alone leaves its helpers writing the profile after it has exited, so
-// removing the profile failed with ENOTEMPTY (in CI, and here). A profile left behind in a temp
-// directory never fails the run.
-async function closeChrome() {
-  if (chrome.exitCode !== null || chrome.signalCode !== null) return;
-  const exited = new Promise(r => chrome.once('exit', () => r('exited')));
-  const after = ms => new Promise(r => setTimeout(() => r('timeout'), ms));
-  try {
-    const ws = new WebSocket(devtools.href);
-    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-    ws.send(JSON.stringify({id: 1, method: 'Browser.close'}));
-  } catch (e) {
-    chrome.kill();
+// Now and then a renderer of this headless Chrome dies of a SIGSEGV about a second into a page
+// that loads ariglx's module (the build with Python): in about one run in ten, in CI and in loops
+// of this smoke alike, with nothing on stderr but the crash handler's. It was the "[timeout]" this
+// smoke used to report, a dead page polled for three minutes. A Chrome that has had one is more
+// likely to have more, and the next Chrome is as healthy as any. So a case whose renderer died
+// is run once more in a fresh Chrome, and the run says so (an Actions warning in CI); a second
+// death fails it.
+let failures = 0;
+const reran = [];
+for (const c of cases) {
+  let r = await runCase(c, true);
+  if (!r.ok && r.v && r.v.crash) {
+    await closeChrome(chrome);
+    chrome = await startChrome();
+    r = await runCase(c, false);
+    if (r.ok) reran.push(c.name);
   }
-  if (await Promise.race([exited, after(10000)]) === 'timeout') {
-    chrome.kill('SIGKILL');
-    await Promise.race([exited, after(5000)]);
-  }
+  if (!r.ok) failures++;
 }
-await closeChrome();
+
+await closeChrome(chrome);
 server.close();
-if (!argv.includes('--keep')) {
-  try {
-    fs.rmSync(profile, {recursive: true, force: true, maxRetries: 5, retryDelay: 200});
-  } catch (e) {
-    console.warn(`could not remove ${profile}: ${e.message}`);
-  }
+if (reran.length) {
+  const said = `${reran.length} case(s) passed only on a second try, in a fresh Chrome, after ` +
+               `their page's renderer died: ${reran.join('; ')}`;
+  console.log(said);
+  if (process.env.GITHUB_ACTIONS) console.log(`::warning title=arigl_web_smoke::${said}`);
 }
 console.log(failures ? `${failures} of ${cases.length} failed` : `all ${cases.length} passed`);
 process.exit(failures ? 1 : 0);

@@ -52,10 +52,16 @@
 // check loads the document as run would, offscreen, and prints its warnings.
 //
 // run in a window adds a Settings menu after the document's own (the scene's shadows, grid, axis
-// and bounding boxes). A gallery: with $CVC_ARIGL_GALLERY naming a catalog of demos (gallery.h),
-// the menu bar is arigl's, the same for every document: Demos, Document (the document's own menus)
-// and Settings. A demo picked from Demos that is a .ari document replaces the running one in the
-// same window; any other opens on its own (its page in the browser, its program natively).
+// and bounding boxes).
+//
+// The Ariadne shell (docs/roadmap/ARIADNE_SHELL.md SH10): `arigl --shell [catalog]` runs
+// cvc://components/shell.ari on a catalog of documents (gallery.h's format; by default
+// $CVC_ARIGL_GALLERY's, else <prefix>/share/libcvc-examples/gallery.json), whose Apps menu loads
+// each when it is picked. Natively $CVC_ARIGL_GALLERY makes run and snapshot of a document open the
+// shell on its catalog, the document one of its applications (stage_shell). In the browser it still
+// gives the old gallery's menu bar, the same for every document: Demos, Document (the document's
+// own menus) and Settings, where a .ari demo picked from Demos replaces the running one and any
+// other opens its page.
 //
 // The network is off unless a flag turns it on, in both modes and in the browser: --net,
 // --net-allow ORIGIN, --net-policy FILE and --credential-store NAME|PATH (net_host.h;
@@ -90,9 +96,11 @@
 #include <cvc/ariadne/uri_http_cache.h> // has_http_cache: Settings > Network cache...
 #include <cvc/ariadne/web_document.h>   // arigl-web: a document named by URL
 #include <cvc/core/app.h>
+#include <cvc/core/process.h> // self_path: the examples' catalog beside arigl (--shell)
 #include <cvc/media/player.h> // cvcMedia's FFmpeg + SDL3 player for video: / audio:
 #include <cvc/net/browser.h>
-#include <random> // std::random_device — the conference node id's per-launch suffix
+#include <filesystem> // --shell: the shell document and its catalog
+#include <random>     // std::random_device — the conference node id's per-launch suffix
 #include <set>
 #include <sstream> // arigl info: the GL report, line by line
 #if CVC_ENABLE_WS || CVC_ENABLE_GRPC
@@ -103,7 +111,7 @@
 #include <cvc/ariadne/conference/avatar_panel.h>    // the Avatar window: settings, energy, ledger
 #include <cvc/ariadne/conference/room_aoi.h>        // the relay's AOI params -> peers' audio gain
 #include <cvc/ariadne/conference/room_calls.h>      // room-call: the relay's functions
-#include <cvc/ariadne/conference/room_intrinsics.h> // room_join (re-assert after a reconnect)
+#include <cvc/ariadne/conference/room_intrinsics.h> // room_join, room_reassert (after a reconnect)
 #include <cvc/ariadne/conference/room_lane.h>       // the fast lane (CVC_ARIADNE_LANE=1)
 #include <cvc/ariadne/conference/room_net.h>        // our link quality + voice activity to the room
 #include <cvc/ariadne/conference/voice_monitor.h>   // the Audio window: jitter buffers
@@ -308,6 +316,8 @@ int usage(int code) {
                "\n"
                "flags (before the document):\n"
                "  --terminal             run in the terminal, the scene drawn behind the widgets\n"
+               "  --world-thread         run: step the scene's world on a thread of its own, in a\n"
+               "                         local holon (not in a browser, or with --terminal)\n"
                "%s"
                "\n"
                "A window by default (ImGui over the VTK scene). snapshot renders offscreen: write\n"
@@ -326,9 +336,13 @@ int usage(int code) {
                "with, the capabilities a document's requires: and (has? ...) see, and how many\n"
                "functions programs can call (--functions lists them; --json prints JSON).\n"
                "\n"
-               "With CVC_ARIGL_GALLERY naming a catalog of demos (JSON), run adds a Demos menu\n"
-               "and puts the document's own menus under Document; a .ari demo picked from Demos\n"
-               "replaces the document in this window.\n"
+               "arigl --shell [catalog] [shell args...] (or run|snapshot|check [flags] --shell\n"
+               "...) runs the Ariadne shell (cvc://components/shell.ari) on a catalog of\n"
+               "documents (gallery.json; by default CVC_ARIGL_GALLERY's, else the examples'\n"
+               "installed one): its Apps menu lists them, loads one when it is picked, and\n"
+               "runs several at once, each closed again to free it. With CVC_ARIGL_GALLERY\n"
+               "naming a catalog, run and snapshot of a document open the shell on it, with\n"
+               "the document opened as one of its applications.\n"
                "\n"
                "The network is off unless --net, --net-allow, --net-policy, --credential-store\n"
                "or --credential-env turns it on. Then the document may reach only the origins\n"
@@ -682,12 +696,15 @@ struct ConferenceSession {
   // round trip and traffic both ways), publish it to the room as participants.<pid>.net.* so every
   // roster shows it next to our name, and show it in our own row (self.ping / self.down / self.up).
   // If the link is gone (the relay restarted, the network dropped, or a long-backgrounded tab was
-  // reaped) dial the relay again every few seconds, and after reconnecting re-assert our presence
-  // for a few seconds (the relay marked us as left; our write must land after its snapshot).
+  // reaped) or silent past kRelayIdleS (gone without closing), dial the relay again every few
+  // seconds, and after reconnecting re-assert our presence for a few seconds (the relay marked us
+  // as left; our write must land after its snapshot), and what we published (own_): a relay
+  // removes a participant away past its grace, and its delete takes our copy too.
   std::string relay_url_;
   bool relay_grpc_ = false;
   bool ever_linked_ = false;
   double next_net_s_ = 0.0, next_reconnect_s_ = 0.0, rejoin_until_s_ = 0.0;
+  cvc::ariadne::conference::room_own_leaves own_; // room_own_state before the redial; one outage
   cvc::state_link_rate_meter link_meter_; // our own row, each second
   // What the room gets, over room_net's net_publish_period_s.
   cvc::state_link_rate_meter publish_meter_;
@@ -1259,6 +1276,9 @@ struct ConferenceSession {
       aoi_ = ap;
     else
       aoi_.reset();
+    // A link that went silent (the relay, or the path to it, gone without closing) is closed, so
+    // it is no longer a link and we dial again below. The relay probes it every 2 s.
+    tp_->reap_idle(std::chrono::seconds(static_cast<long long>(kRelayIdleS)));
     const std::vector<cvc::state_link_report> links = tp_->link_reports();
     const cvc::state_link_report *relay = nullptr;
     for (const cvc::state_link_report &r : links)
@@ -1314,8 +1334,12 @@ struct ConferenceSession {
         }
       }
     }
-    if (now < rejoin_until_s_)
+    if (now < rejoin_until_s_) {
       cvc::ariadne::conference::room_join(*app_, room_, pid_, st(prefix_ + ".conf.self").value());
+      cvc::ariadne::conference::room_reassert(*app_, room_, pid_, own_);
+    } else {
+      own_.clear(); // back for the whole window: the next outage takes its own
+    }
   }
 
   // Run our holon's clock ahead of the relay's by the round trip plus a margin (holon::
@@ -1334,11 +1358,16 @@ struct ConferenceSession {
   static constexpr double kLeadMarginS = 0.06;
   static constexpr double kLaneRetryS = 5.0; // a lane that has not opened by then is offered again
   static constexpr double kLaneIdleS = 3.0;  // an open lane silent this long is offered anew
+  static constexpr double kRelayIdleS = 10.0; // the relay link silent this long is closed
 
   void reconnect(double now) {
     next_reconnect_s_ = now + 3.0;
     std::fprintf(stderr, "arigl: conference: lost the relay link; reconnecting to %s\n",
                  relay_url_.c_str());
+    // What we published, before the relay's admit can delete it here: added to what an earlier
+    // try of this outage took, which that admit may have deleted since.
+    for (auto &kv : cvc::ariadne::conference::room_own_state(*app_, room_, pid_))
+      own_[kv.first] = std::move(kv.second);
     bool ok = false;
 #if CVC_ENABLE_GRPC
     if (relay_grpc_ && grpc_)
@@ -1541,6 +1570,7 @@ struct ConferenceSession {
       in = gla::intent_from_axes(walk_f, walk_r, facing_yaw_,
                                  holon_->controller().param("walk_speed", kWalkSpeed));
       in.jump = controls_.held("jump");
+      in.move.z = controls_.held("dive") ? -1.0 : 0.0; // a swimmer's dive (walker@2)
     } else if (driving != 0) {
       controls_.drive_axes(in); // the vehicle's: steer, throttle, brake
     }
@@ -1608,6 +1638,8 @@ struct ConferenceSession {
       entities_->pump(*app_, room_, f.wall_dt);
     cvc::ariadne::client_pump(*holon_, *app_, room_, pid_, f.wall_dt, entities_.get(),
                               &world_replica_);
+    // The relay's sea and storms in the document we draw, at the relay's time (OW5q).
+    cvc::ariadne::show_relay_seas(*app_, room_, *holon_, world_replica_, prefix_);
     if (world_replica_.status() != world_status_) {
       world_status_ = world_replica_.status();
       std::fprintf(stderr, "arigl: room: world document: %s\n", world_status_.c_str());
@@ -1631,7 +1663,7 @@ struct ConferenceSession {
       std::fprintf(stderr, "arigl: room: clock re-aligned to the relay (%llu)\n",
                    static_cast<unsigned long long>(logged_realigns_));
     }
-    room_view_->update(*holon_, f.wall_dt);
+    room_view_->update(*holon_, f.wall_dt, &world_replica_); // and the relay's world (OW9e)
     if (entities_)
       room_view_->update_entities(*entities_);
     log_lod();
@@ -1815,6 +1847,13 @@ struct ConferenceSession {
   // media stamp, frame().t) and fires the conference's per-frame steps as the ordered observers
   // install_observers() registered. Called from the input pump (run mode) and directly per frame
   // (snapshot mode); a plain local document has no driver and no-ops.
+  // A snapshot's last frame: the relay's world the room view draws (OW9e) all in, its dataset's
+  // job and install run to their end, rather than the pieces that went in during its frames.
+  void finish_view() {
+    if (room_view_)
+      room_view_->finish_world();
+  }
+
   void pump() {
     if (!tp_ || !driver_)
       return;
@@ -2549,6 +2588,7 @@ struct ConferenceSession {
   }
   void gamepad(cvc::gl::SdlGamepad *) {}
   void pump() {}
+  void finish_view() {}
   void stop() {}
 #endif
 };
@@ -2702,11 +2742,16 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     info.gl = describe_gl(view, info.gl_info);
     return print_info(std::move(info), o);
   }
-  // A gallery ($CVC_ARIGL_GALLERY): a demo picked from its Demos menu that is a document loads in
-  // this window between frames (the run loop below).
+  // A gallery ($CVC_ARIGL_GALLERY) in the browser: a demo picked from its Demos menu that is a
+  // document loads in this window between frames (the run loop below). Natively the shell has
+  // taken its place (stage_shell): the catalog is its Apps menu.
   std::string gallery_error;
+#ifdef __EMSCRIPTEN__
   const arigl::gallery gallery = arigl::gallery::load(
       std::getenv("CVC_ARIGL_GALLERY") ? std::getenv("CVC_ARIGL_GALLERY") : "", &gallery_error);
+#else
+  const arigl::gallery gallery{};
+#endif
   if (!gallery_error.empty())
     std::fprintf(stderr, "arigl: CVC_ARIGL_GALLERY: %s\n", gallery_error.c_str());
   std::string gallery_next;  // a document the Demos menu asked for
@@ -2725,9 +2770,13 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     // Controls... (the camera's keys and mouse) and the scene's display settings mean nothing to a
     // document with no scene (a feed, a form): they show only while the loaded one has a scene
     // (AriRuntime::load writes ariadne.scene), so they come and go with a gallery's documents.
-    // The cache is the app's, so its item is in every document's.
+    // In the Ariadne shell they also show while an application's scene has the focus, and act on
+    // it (ariadne.scene_focus, ARIADNE_SHELL.md 4.4). The cache is the app's, so its item is in
+    // every document's.
     const auto scene_only = [](ari::Widget w) {
-      w.visible_when = "(= (state-get \"ariadne.scene\") \"1\")";
+      w.visible_when = "(or (= (state-get \"ariadne.scene\") \"1\")"
+                       " (not (or (is-null (state-get \"ariadne.scene_focus\"))"
+                       " (= (state-get \"ariadne.scene_focus\") \"\"))))";
       return w;
     };
     std::vector<ari::Widget> settings = {scene_only(keys_menu_item()), clock_menu_item(),
@@ -2781,7 +2830,9 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       const gla::RealizedScene *realized = rt.realized();
       cvc::gl::StageLighting *rig =
           realized && !realized->rigs.empty() ? realized->rigs.front().get() : nullptr;
-      gla::register_scene_panels(rt.backend(), sg, rig);
+      // Settings' scene items act on the scene that has the focus: an Ariadne shell application's
+      // in the main view or in its scene window, else the document's (ARIADNE_SHELL.md 4.4).
+      gla::register_scene_panels(rt.backend(), sg, rig, [&rt] { return rt.focused_scene(); });
     };
     register_panels();
     // Between frames: load the document the Demos menu picked, in place of this one. A document
@@ -2836,6 +2887,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         if (last)
           settle = !rt.app_runtime().should_close() &&
                    (o.net.enabled || rt.app_runtime().runtime().media_stale());
+        if (last)
+          conf.finish_view(); // the relay's world drawn all in (OW9e)
         if (last && !settle)
           view.writePNG(o.png.c_str()); // renders and writes the last frame
         else
@@ -2889,14 +2942,17 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       if (!sdl.attached())
         sdl.attach(view.renderWindow()); // once VTK has made its window
       // What ImGui takes -- the keys typed into a field, a click on a window -- is not the
-      // document's. A release always is, so nothing the document saw go down stays held.
+      // document's: it goes marked `ui`, for a mounted application whose window has the focus or
+      // the pointer, if it holds delegate.keys or delegate.pointer (ARIADNE_SHELL.md 4.6). A
+      // release always is the document's, so nothing the document saw go down stays held.
       for (const cvc::gl::InputEvent &e : sdl.poll()) {
         using K = cvc::gl::InputEvent::Kind;
-        if ((e.kind == K::KeyDown && ui.wantsKeyboard()) ||
+        ari::InputEvent ev = to_ari(e);
+        ev.ui =
+            (e.kind == K::KeyDown && ui.wantsKeyboard()) ||
             ((e.kind == K::MouseMove || e.kind == K::MouseButtonDown || e.kind == K::MouseWheel) &&
-             ui.wantsMouse()))
-          continue;
-        rt.post_input(to_ari(e));
+             ui.wantsMouse());
+        rt.post_input(ev);
       }
       // The gamepad: its new presses for the Controls window's gamepad Change, and itself for the
       // room's controls, unless that Change is waiting for one.
@@ -2916,7 +2972,15 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     const double fps = o.fps > 0 ? o.fps : 120.0;
 #ifndef __EMSCRIPTEN__
     const auto period = std::chrono::duration<double>(1.0 / fps);
+    if (has_flag(o, "--world-thread")) // D3: the world steps while the frame renders and sleeps
+      rt.set_world_thread(true);
 #else
+    // A browser steps the world on the frame's thread (single-threaded or not, its main thread
+    // must not wait on a worker's step), as it does without the flag; the scene's max_lag is then
+    // the catch-up a frame may run.
+    if (has_flag(o, "--world-thread"))
+      std::fprintf(stderr, "arigl: --world-thread: a browser steps the scene's world on the "
+                           "frame's thread\n");
     // $CVC_ARIGL_YIELD=timeout (the page's ?yield=timeout) yields on a 0 ms timer instead of the
     // next animation frame: the pacing's A/B.
     const char *yield_env = std::getenv("CVC_ARIGL_YIELD");
@@ -3181,6 +3245,104 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
   return rt.exit_code();
 }
 
+// ── the Ariadne shell in place of the gallery (docs/roadmap/ARIADNE_SHELL.md SH10) ──────────────
+
+// The shell document, cvc://components/shell.ari, where the component library's search list finds
+// it (--component-path first); "" when it is not there.
+std::string find_shell_document(const std::vector<std::string> &component_paths) {
+  namespace fs = std::filesystem;
+  for (const std::string &d : ari::cvc_uri_search_dirs(component_paths)) {
+    std::error_code ec;
+    const fs::path p = fs::path(d) / "components" / "shell.ari";
+    if (fs::is_regular_file(p, ec))
+      return p.lexically_normal().string();
+  }
+  return std::string();
+}
+
+// The examples' catalog installed beside arigl (<prefix>/share/libcvc-examples/gallery.json), or
+// "".
+std::string installed_catalog() {
+#ifndef __EMSCRIPTEN__
+  namespace fs = std::filesystem;
+  const fs::path self = cvc::process::self_path().parent_path();
+  std::error_code ec;
+  const fs::path p = self / ".." / "share" / "libcvc-examples" / "gallery.json";
+  if (!self.empty() && fs::is_regular_file(p, ec))
+    return p.lexically_normal().string();
+#endif
+  return std::string();
+}
+
+// `--shell [catalog]` runs the shell on the catalog (by default $CVC_ARIGL_GALLERY's, else the
+// examples' installed one), the arguments after the catalog its own (--open SLUG,...). Natively,
+// $CVC_ARIGL_GALLERY makes `run` and `snapshot` of a document open the shell on that catalog with
+// the document as one of its applications: its catalog entry when the catalog lists it, else as a
+// document from elsewhere. The browser keeps the Demos menu (gallery.h) for now. Rewrites `o` to
+// run the shell; returns -1 to go on, else the exit status.
+int stage_shell(ari::HostOptions &o) {
+  namespace fs = std::filesystem;
+  const char *env = std::getenv("CVC_ARIGL_GALLERY");
+  const std::string gallery = env ? env : "";
+  const bool asked = has_flag(o, "--shell");
+  bool from_env = false;
+#ifndef __EMSCRIPTEN__
+  from_env = !asked && !gallery.empty() && (o.command == "run" || o.command == "snapshot");
+#ifdef CVC_ARIADNE_PYTHON
+  from_env = from_env && !is_python_program(o.doc);
+#endif
+#endif
+  if (o.command == "info" || (!asked && !from_env))
+    return -1;
+  const std::string shell = find_shell_document(o.component_paths);
+  if (shell.empty()) {
+    std::fprintf(stderr,
+                 "arigl: the Ariadne shell (cvc://components/shell.ari) is not in the component "
+                 "library; name its directory with --component-path%s\n",
+                 asked ? "" : " (CVC_ARIGL_GALLERY: running the document on its own)");
+    return asked ? 2 : -1;
+  }
+  std::vector<std::string> args;
+  if (asked) {
+    std::string catalog = o.doc; // the catalog took the document's place on the command line
+    if (catalog.empty())
+      catalog = !gallery.empty() ? gallery : installed_catalog();
+    if (catalog.empty()) {
+      std::fprintf(stderr, "arigl: --shell: no catalog given, and none installed beside arigl "
+                           "(share/libcvc-examples/gallery.json); name one: arigl --shell "
+                           "CATALOG\n");
+      return 2;
+    }
+    args = {"--catalog", catalog};
+    args.insert(args.end(), o.doc_args.begin(), o.doc_args.end());
+  } else {
+    std::error_code ec;
+    if (fs::equivalent(o.doc, shell, ec))
+      return -1; // the shell itself, run as asked
+    if (!o.doc_args.empty()) {
+      std::fprintf(stderr,
+                   "arigl: CVC_ARIGL_GALLERY: the shell opens a document without arguments of "
+                   "its own, so %s runs on its own\n",
+                   o.doc.c_str());
+      return -1;
+    }
+    std::string error;
+    const arigl::gallery g = arigl::gallery::load(gallery, &error);
+    if (!error.empty()) {
+      std::fprintf(stderr, "arigl: CVC_ARIGL_GALLERY: %s (running %s on its own)\n", error.c_str(),
+                   o.doc.c_str());
+      return -1;
+    }
+    std::string open = g.slug_of(o.doc);
+    if (open.empty())
+      open = fs::absolute(fs::path(o.doc), ec).lexically_normal().generic_string();
+    args = {"--catalog", gallery, "--open", open};
+  }
+  o.doc = shell;
+  o.doc_args = std::move(args);
+  return -1;
+}
+
 int arigl_main(int argc, char **argv) {
 #ifdef CVC_ARIGL_WASM_TERMINAL
   // arigl_term, the browser terminal (web/arigl_term.html): the page passes the command line, and
@@ -3201,8 +3363,16 @@ int arigl_main(int argc, char **argv) {
     return ari::python::Engine::python_main({kRuntimeName, {}},
                                             std::vector<std::string>(argv + 2, argv + argc));
 #endif
-  const ari::HostOptions o =
-      ari::parse_host_args(argc, argv, {"--terminal", "--json", "--functions"});
+  // `arigl --shell [catalog]` is `arigl run --shell [catalog]`; --shell's catalog takes the
+  // document's place, so with none there is no document yet (stage_shell finds the catalog).
+  std::vector<const char *> args(argv, argv + argc);
+  if (argc >= 2 && std::string(argv[1]) == "--shell")
+    args.insert(args.begin() + 1, "run");
+  ari::HostOptions o =
+      ari::parse_host_args(static_cast<int>(args.size()), args.data(),
+                           {"--terminal", "--json", "--functions", "--world-thread", "--shell"});
+  if (has_flag(o, "--shell") && o.doc.empty() && o.error == "no document given")
+    o.error.clear();
   if (o.help)
     return usage(0);
   if (!o.error.empty()) {
@@ -3259,6 +3429,8 @@ int arigl_main(int argc, char **argv) {
 #ifdef CVC_ARIGL_COMPONENT_DIR
   staged.component_paths.push_back(CVC_ARIGL_COMPONENT_DIR); // arigl-web's embedded library
 #endif
+  if (const int status = stage_shell(staged); status >= 0) // --shell, $CVC_ARIGL_GALLERY
+    return status;
 #ifdef CVC_ARIADNE_PYTHON
   if (terminal && is_python_program(staged.doc)) {
     std::fprintf(stderr,

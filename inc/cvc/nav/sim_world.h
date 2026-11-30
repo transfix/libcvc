@@ -53,6 +53,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -89,6 +90,22 @@ public:
     // pull can hold a speed: a Humvee-sized agent parked at 5.5 m/s drove on to the map's edge.
     bool stop_at_goal = false;
     bool park_hold = false;
+    // THE PLANT ARM'S TIGHT TURNS (default false = OFF, byte-identical; plant_drive::backing): a
+    // vehicle on a plant that must turn hard with a wall within its stopping distance ahead backs
+    // up with its wheels the other way until it has a wheelbase of room (a three-point turn), and
+    // the stopping governor takes the wall ahead whatever way its measured speed points. Without
+    // it a Humvee on Jolt that met a wall it had to turn along stood there: the kinematic arm
+    // creeps into the wall's margin to turn, which a vehicle with mass and a turning circle cannot.
+    bool plant_turns = false;
+    // THE PLANT ARM'S ROOM FOR EACH OTHER (default false = OFF, byte-identical; plant_drive::peers
+    // and ::give_way): a vehicle on a plant brakes for another of this world's agents in its lane
+    // ahead within its stopping distance, as for a wall, and backing up for one behind it; one
+    // held at rest by another at rest for 1 s backs off with its wheels the other way and passes
+    // it (on its right, as two meeting head on both turn right), held as state so jitter cannot
+    // flip it. Without it a Jolt fleet's vehicles pushed into each other at full throttle and
+    // stood there: min_gap moves positions, which cannot move a body, and the drive braked only
+    // for walls and people. The kinematic arm is unchanged.
+    bool plant_give_way = false;
     int sense_every = 4;
     bool freeze_sense = false; // static known map: skip the sense/rebuild path
     double l_occ = 2.2, l_free = -1.4, l_clamp = 8.0;
@@ -124,12 +141,20 @@ public:
     // and GUARANTEES agents never visibly overlap regardless of what the routing asks for.
     float min_gap = 0.0f;
     int min_gap_iters = 4; // relaxation sweeps per step (a few converge a short column)
+    // With min_gap: the agents at rest (arrived, parked) are kept apart too, pushed like the
+    // others, so a crowd at one goal spreads instead of stacking. Default false: only the agents
+    // still driving (byte-unchanged runs).
+    bool min_gap_parked = false;
+    // With min_gap: the gap is measured between points this far ahead of each agent along its
+    // heading (normalized units): a vehicle's middle, its position being its rear axle. Default 0:
+    // between the positions themselves.
+    float min_gap_ahead = 0.0f;
 
     // Where scatter_free() places agent starts and goals. `scattered` (default)
     // picks each uniformly at random from every free cell — the original look.
     // `opposed` clusters every start into a band on one edge of the map and every
     // goal into the opposite edge, so the swarm reads as a deliberate cross-map
-    // migration instead of a random tangle (used by nav_city_swarm).
+    // migration instead of a random tangle (a fleet's `spawn: opposed`).
     enum class spawn { scattered, opposed };
     spawn spawn_layout = spawn::scattered;
   };
@@ -483,6 +508,30 @@ public:
   // them is byte-unchanged.
   void set_foreign_agents(std::vector<float> xy) { foreign_ = std::move(xy); }
   const std::vector<float> &foreign_agents() const { return foreign_; }
+
+  // PEOPLE IN THE WAY (ARIADNE_WORLDS.md OW7c): points (x, y pairs, normalized) that are people
+  // (a holon's avatars), and how the agents brake for them. With people_brake::on, an agent the
+  // drive drives (not one an override_command commands, which is its caller's to brake, nor a
+  // parked one) brakes for a person in its lane ahead within its stopping distance, keeping the
+  // drive's steering. Its lane is its half-width (the footprint's rr) and the person's radius,
+  // widened by how far a person walking at `person_speed` gets while it stops; its front is a
+  // wheelbase and its half-width ahead of its rear axle. It brakes as hard as stopping `gap` short
+  // of the person needs, up to its braking (on a plant the plant's, on the kinematic arm a_max),
+  // and holds a stop while the person is there. Off, or with no people (the defaults):
+  // byte-unchanged.
+  struct people_brake {
+    bool on = false;
+    float person_r = 0.0f;     // normalized: a person's radius
+    float person_speed = 0.0f; // normalized / s: how fast a person may step into the lane
+    float reaction_s = 0.3f;   // s before the brake takes
+    float gap = 0.0f;          // normalized: how far short of the person it means to stop
+  };
+  void set_people(std::vector<float> xy) { people_ = std::move(xy); }
+  const std::vector<float> &people() const { return people_; }
+  void set_people_brake(const people_brake &c) { people_cfg_ = c; }
+  const people_brake &people_brake_settings() const { return people_cfg_; }
+  // Which agents braked for a person in the last step (1), [n].
+  const std::vector<std::uint8_t> &braked_for_people() const { return people_braked_; }
   const yield_config &yield_settings() const { return yield_cfg_; }
   // Agent i's priority (higher goes first; all 0 by default) and team (a convoy; 0 by default),
   // as its intent carries them.
@@ -562,6 +611,8 @@ public:
     cfg_.ttl_s = c.ttl_s;
     cfg_.min_gap = c.min_gap;
     cfg_.min_gap_iters = c.min_gap_iters;
+    cfg_.min_gap_parked = c.min_gap_parked;
+    cfg_.min_gap_ahead = c.min_gap_ahead;
     cfg_.sep_radius = c.sep_radius;
     cfg_.sep_gain = c.sep_gain;
   }
@@ -811,6 +862,12 @@ public:
   // only — never call while a sim-thread worker is stepping.
   episode_nav_stats nav_stats() const;
   bool nav_stats_armed() const { return static_cast<bool>(stats_); }
+  // The CoPH ledger's terms of each agent for the next step(), one per agent by index
+  // (cvc/nav/coph_driver.h feeds them from apply(); D11 of docs/roadmap/NAV-COPH-ROADMAP.md). That
+  // step folds them into the armed nav_stats as nav_samplers::coph; an agent past the end of
+  // `samples` is untracked for it. A no-op while nav_stats is not armed, so a run without it is
+  // untouched.
+  void feed_coph(std::span<const coph_sample> samples);
 
 private:
   // step()'s yielding pass (set_yield).
@@ -839,7 +896,8 @@ private:
   // each phase took since the last report, and the ticks (and sensed ticks) that covers.
   struct step_profile {
     bool on = false;
-    double sense = 0, rebuild = 0, sdf = 0, carrot = 0, sep = 0, gate = 0, drive = 0, total = 0;
+    double sense = 0, rebuild = 0, sdf = 0, carrot = 0, sep = 0, gate = 0, drive = 0, yield = 0,
+           overlap = 0, rest = 0, total = 0;
     long ticks = 0, sense_ticks = 0;
   };
   step_profile prof_;
@@ -881,6 +939,9 @@ private:
   std::vector<float> o_, goal_, th_, sp_, color_, wall_entry_, pos_hist_;
   std::vector<float> carrot_; // [n*2] last tick's FSM steering target (for renderers)
   std::vector<float> foreign_; // [m*2] set_foreign_agents: points the separation steers from
+  std::vector<float> people_;  // [m*2] set_people: points the agents brake for (people_brake)
+  people_brake people_cfg_{};
+  std::vector<std::uint8_t> people_braked_; // [n] the last step's
   // Yielding (set_yield): its settings, channel (null = the perfect one below), resolver, each
   // agent's priority / team / announced path override, and the last tick's intents and shifts.
   yield_config yield_cfg_{};
@@ -973,6 +1034,12 @@ private:
   bool ov_any_ = false;
   bool pl_has_a_max_ = false, pl_has_vmax_ = false, pl_has_a_lat_ = false, pl_fp_ = false;
   std::vector<float> pl_steer_cmd_, pl_accel_cmd_, pl_v_stop_; // [n], the last tick's
+  std::vector<std::uint8_t> pl_backing_; // [n], each one's tight turn (config::plant_turns)
+  // config::plant_give_way: [4 n] each one's x, y, heading, speed at the tick's start (the drive's
+  // view of the others), [3 n] its outline (ahead of and behind its rear axle, its half width),
+  // [n] its giving way.
+  std::vector<float> pl_peer_, pl_outline_;
+  std::vector<give_way_state> pl_give_way_;
   std::vector<plant_state> pl_start_;                          // [n], the tick's start
   std::vector<drift_sample> pl_drift_;                         // [n], the last tick's
   std::vector<plant_sample> pl_sample_;                        // [n], the last tick's
@@ -996,6 +1063,8 @@ private:
   friction_field ter_slope_; // the slope planes, as a two-plane field
   std::vector<int> ter_entries_;
   std::vector<int> st_entries_; // [n], this tick's, for nav_stats
+  std::vector<coph_sample> st_coph_; // [n], the next step's CoPH terms (feed_coph)
+  bool st_coph_fed_ = false;
   bool infeasible_at(float onx, float ony) const;
 
   field_stack field_view() const;

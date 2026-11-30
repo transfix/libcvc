@@ -97,17 +97,82 @@ int *cache_int(const char *key, int seed, bool active) {
   return slot;
 }
 
+// §5.28 what a field's context menu asked of it, done once the field has the focus again, in its
+// own callback, so ImGui's undo has it: Cut deletes [a, b) (the whole text when it is empty), Paste
+// puts `text` there, Select all selects it all, Focus only puts the cursor back at b. A Paste in a
+// browser waits for the clipboard's answer first (`ticket`).
+struct FieldAction {
+  enum class Op { None, Focus, Cut, Paste, SelectAll };
+  Op op = Op::None;
+  ImGuiID field = 0; // the field's id
+  int a = 0, b = 0;
+  std::string text;
+  int ticket = 0;
+  int frames = 0; // frames waited for the field to take the focus, which ends at kFocusFrames
+  bool asked = false;
+};
+constexpr int kFocusFrames = 30;
+
+// TEXT without its line breaks (a one-line field's paste), or with CR LF as LF (a multi-line
+// field's).
+std::string paste_text(const std::string &text, bool one_line) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char c : text)
+    if (c != '\r' && (c != '\n' || !one_line))
+      out += c;
+  return out;
+}
+
 // InputText writing straight into a std::string — what imgui_stdlib's std::string overload does,
 // inlined so this TU need not depend on that optional vendored file. CallbackResize grows the
-// string to fit as the user types; the buffer handed to ImGui is the string's own storage.
+// string to fit as the user types; the buffer handed to ImGui is the string's own storage. With
+// `act` (and CallbackAlways), the field does its context menu's action while it is active.
 struct InputTextStr {
   std::string *str;
+  FieldAction *act = nullptr;
+  bool one_line = true;
 };
 int input_text_resize(ImGuiInputTextCallbackData *data) {
+  InputTextStr &u = *static_cast<InputTextStr *>(data->UserData);
   if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
-    std::string *s = static_cast<InputTextStr *>(data->UserData)->str;
+    std::string *s = u.str;
     s->resize(static_cast<std::size_t>(data->BufTextLen));
     data->Buf = s->data();
+  } else if (data->EventFlag == ImGuiInputTextFlags_CallbackAlways && u.act &&
+             u.act->op != FieldAction::Op::None) {
+    FieldAction &f = *u.act;
+    const int len = data->BufTextLen;
+    int a = ImClamp(f.a, 0, len), b = ImClamp(f.b, 0, len);
+    if (a > b)
+      std::swap(a, b);
+    switch (f.op) {
+    case FieldAction::Op::Cut:
+      if (a == b) {
+        a = 0;
+        b = len;
+      }
+      data->DeleteChars(a, b - a);
+      data->CursorPos = a;
+      break;
+    case FieldAction::Op::Paste: {
+      const std::string t = paste_text(f.text, u.one_line);
+      if (b > a)
+        data->DeleteChars(a, b - a);
+      data->InsertChars(a, t.c_str(), t.c_str() + t.size());
+      data->CursorPos = ImMin(a + static_cast<int>(t.size()), data->BufTextLen);
+      break;
+    }
+    case FieldAction::Op::SelectAll:
+      data->CursorPos = len;
+      break;
+    default:
+      data->CursorPos = b;
+      break;
+    }
+    data->SelectionStart = f.op == FieldAction::Op::SelectAll ? 0 : data->CursorPos;
+    data->SelectionEnd = data->CursorPos;
+    f.op = FieldAction::Op::None;
   }
   return 0;
 }
@@ -176,7 +241,498 @@ struct ImGuiBackend::TextViewState {
     }
   }
 };
+
+// §5.28 the context menus. One is open at a time, and what it offers is taken when it opens, so an
+// item that changes under it (a log that grows, a field written from outside) leaves it as it was.
+// The item it opened on begins its popup, at that item's own popup depth (a bell's entry: inside
+// the bell's menu), under an id of its own: a field's comes from the field's id; a text's, from its
+// place among the texts under the same id stack this frame, as a rich text's links are.
+struct ImGuiBackend::ContextMenus {
+  // Document: a document's context_menu: (§5.30) over something with no menu of its own, which
+  // offers only the items the core adds.
+  enum class Kind { Text, Field, TextView, Selection, Save, Document };
+  static constexpr float kLongPress = 0.5f; // s a finger stays still for a menu
+
+  // §5.30 the document's context_menu: areas open in the walk (begin_context_area), innermost
+  // last, by ImGui id; and the one whose items join the open menu, under a separator (0: none):
+  // the innermost area around the item it opened on, or the area itself when it opened over
+  // nothing with a menu of its own. The frame open() ran in (a frame's one request to open a
+  // menu is then taken), and how and where (the pointer) it opened.
+  std::vector<ImGuiID> areas;
+  ImGuiID area = 0;
+  int opened_frame = -1;
+  const char *via = "pointer";
+  ImVec2 at;
+  bool taken() const { return opened_frame == ImGui::GetFrameCount(); }
+
+  // The menu open, and what it offers.
+  ImGuiID host = 0;
+  Kind kind = Kind::Text;
+  std::string copy; // Copy's: a text's; a text view's line under the pointer; a selection's
+  std::string all;  // Select text's (a text view's Copy all's too)
+  // A field's: its id, text and selection [a, b) when the menu opened, whether it is a password's,
+  // and where it is (a refused Paste's hint goes under it).
+  ImGuiID field = 0;
+  std::string text;
+  int a = 0, b = 0;
+  bool masked = false;
+  ImVec2 field_min, field_max;
+  FieldAction action;  // what the menu asked of its field
+  bool pushed = false; // begin() made the menu's items take no click (held)
+
+  // next_item_copy's text, for the next item.
+  std::string next_copy;
+  bool have_next_copy = false;
+
+  // §5.29 a picture's: what its Save saves; and in a browser, whether its Save item is under the
+  // pointer this frame, and whether the page was last told it is (browser_save_arm).
+  cvc::ariadne::MediaSave save;
+  bool save_arm_now = false, save_armed = false;
+
+  // A long press (a finger held still kLongPress s) opens the menu of the item under it. The menu
+  // takes no click until the finger has lifted: the release would pick what opened under it.
+  bool long_press = false;
+  bool held = false;
+
+  // Select text: the text in a read-only field, to select a part of it and copy that.
+  std::string select;
+  bool select_open = false;
+  bool select_focus = false; // it has just opened: it takes the focus
+  bool select_all = false;   // Select all: the field selects all once it has the focus
+
+  // A refused browser Paste: what to do instead, shown under the field until hint_until.
+  std::string hint;
+  double hint_until = -1.0;
+  ImVec2 hint_at;
+
+  // The browser's (clipboard::arm): the menu item under the pointer this frame, and the one the
+  // page was last told of.
+  ImGuiID arm_now = 0, armed = 0;
+  std::string arm_copy;
+  bool arm_has_copy = false, arm_paste = false;
+
+  // The texts drawn this frame, per id-stack key: each one's place among them (text_id).
+  int frame = -1;
+  std::unordered_map<ImGuiID, int> seen;
+
+  ImGuiBackend *be = nullptr; // its context_item_drawn
+
+  const char *mod() const { return ImGui::GetIO().ConfigMacOSXBehaviors ? "Cmd+" : "Ctrl+"; }
+
+  // The item just drawn, labelled LABEL, for a test (context_item_drawn).
+  void drawn(const char *label) const {
+    const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+    const float r[4] = {lo.x, lo.y, hi.x, hi.y};
+    be->context_item_drawn(label, r);
+  }
+  bool item(const char *label, const char *shortcut, bool enabled) const {
+    const bool clicked = ImGui::MenuItem(label, shortcut, false, enabled);
+    drawn(label);
+    return clicked;
+  }
+
+  ImGuiID text_id() { return nth_id("##cvc.copy"); }
+  ImGuiID save_id() { return nth_id("##cvc.save"); } // §5.29 a picture's, as a text's
+  ImGuiID nth_id(const char *what) {
+    if (frame != ImGui::GetFrameCount()) {
+      frame = ImGui::GetFrameCount();
+      seen.clear();
+    }
+    const ImGuiID key = ImGui::GetID(what);
+    const int nth = seen[key]++;
+    return ImHashData(&nth, sizeof nth, key);
+  }
+
+  // A right-click on the item just drawn (or its window), or a long press on it. A popup over it
+  // does not stop a right-click, so one on another item moves the menu there.
+  bool requested(bool window) const {
+    const ImGuiHoveredFlags f =
+        ImGuiHoveredFlags_AllowWhenBlockedByPopup | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem;
+    const bool over = window ? ImGui::IsWindowHovered(f) : ImGui::IsItemHovered(f);
+    return over && (ImGui::IsMouseReleased(ImGuiMouseButton_Right) || long_press);
+  }
+
+  void open(ImGuiID id) {
+    host = id;
+    ImGui::OpenPopupEx(id);
+    via = long_press ? "touch" : ImGui::IsMouseReleased(ImGuiMouseButton_Right) ? "pointer" : "key";
+    held = long_press;
+    long_press = false; // the item under the finger has it
+    area = areas.empty() ? 0 : areas.back(); // §5.30 the document's items around it join it
+    opened_frame = ImGui::GetFrameCount();
+    at = ImGui::GetIO().MousePos;
+  }
+
+  bool begin(ImGuiID id) {
+    if (host != id || !ImGui::IsPopupOpen(id, ImGuiPopupFlags_None))
+      return false;
+    if (!ImGui::BeginPopupEx(id, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar |
+                                     ImGuiWindowFlags_NoSavedSettings))
+      return false;
+    pushed = held;
+    if (pushed) // looks as it does, but takes no click
+      ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
+    // Escape closes it (ImGui does so itself only with its keyboard navigation on, which the
+    // overlay leaves off).
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+      ImGui::CloseCurrentPopup();
+    return true;
+  }
+  void end() {
+    if (pushed)
+      ImGui::PopItemFlag();
+    pushed = false;
+    ImGui::EndPopup();
+  }
+
+  // The item just drawn is under the pointer: what a pointer release over it copies or pastes.
+  void arm_item(const std::string *text, bool paste) {
+    if (!ImGui::IsItemHovered())
+      return;
+    arm_now = ImGui::GetItemID();
+    arm_has_copy = text != nullptr;
+    if (text)
+      arm_copy = *text;
+    arm_paste = paste;
+  }
+
+  // A menu item that copies TEXT.
+  bool copy_item(const char *label, const char *shortcut, const std::string &t, bool enabled) {
+    const bool clicked = item(label, shortcut, enabled);
+    if (enabled)
+      arm_item(&t, false);
+    if (clicked)
+      ImGui::SetClipboardText(t.c_str());
+    return clicked;
+  }
+
+  void open_select(const std::string &t) {
+    select = t;
+    select_open = true;
+    select_focus = true;
+    select_all = false;
+  }
+
+  void start(FieldAction::Op op) {
+    action = FieldAction{};
+    action.op = op;
+    action.field = field;
+    action.a = a;
+    action.b = b;
+  }
+
+  // The open menu's items.
+  void draw() {
+    const std::string m = mod();
+    switch (kind) {
+    case Kind::Field: {
+      const std::string part = b > a ? text.substr(a, b - a) : text; // the selection, else all
+      const bool can = !masked && !part.empty();
+      if (copy_item("Cut", (m + "X").c_str(), part, can))
+        start(FieldAction::Op::Cut);
+      copy_item("Copy", (m + "C").c_str(), part, can);
+      const bool paste = item("Paste", (m + "V").c_str(), clipboard::canPaste());
+      arm_item(nullptr, true);
+      if (paste) {
+        start(FieldAction::Op::Paste);
+        if (clipboard::readIsAsync()) {
+          action.ticket = clipboard::beginRead();
+        } else {
+          const char *t = ImGui::GetClipboardText();
+          action.text = t ? t : "";
+        }
+      }
+      ImGui::Separator();
+      if (item("Select all", (m + "A").c_str(), !text.empty()))
+        start(FieldAction::Op::SelectAll);
+      break;
+    }
+    case Kind::TextView:
+      if (!copy.empty())
+        copy_item("Copy line", nullptr, copy, true);
+      copy_item("Copy all", nullptr, all, !all.empty());
+      ImGui::Separator();
+      if (item("Select text...", nullptr, !all.empty()))
+        open_select(all);
+      break;
+    case Kind::Text:
+      copy_item("Copy", nullptr, copy, !copy.empty());
+      if (item("Select text...", nullptr, !all.empty()))
+        open_select(all);
+      break;
+    case Kind::Selection:
+      copy_item("Copy", (m + "C").c_str(), copy, !copy.empty());
+      if (item("Select all", (m + "A").c_str(), !select.empty()))
+        select_all = true;
+      break;
+    case Kind::Document: // §5.30 only the items the core adds
+      break;
+    case Kind::Save: { // §5.29 the core saves it, from its next drain
+      const bool clicked = item(save.video ? "Save video..." : "Save image...", nullptr, true);
+      if (ImGui::IsItemHovered())
+        save_arm_now = true; // a browser page's release over it downloads it, inside the click
+      if (clicked)
+        be->media_save_chosen(save);
+      break;
+    }
+    }
+  }
+
+  // A field's menu, after the field (id ID, in state under KEY, showing T).
+  void field_menu(ImGuiID id, const std::string &t, bool pw) {
+    const ImGuiID menu = ImHashStr("##cvc.menu", 0, id);
+    const ImGuiIO &io = ImGui::GetIO();
+    const bool active = ImGui::GetActiveID() == id;
+    const bool keyboard = active && (ImGui::IsKeyPressed(ImGuiKey_Menu, false) ||
+                                     (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false)));
+    if (requested(false) || keyboard) {
+      kind = Kind::Field;
+      field = id;
+      text = t;
+      masked = pw;
+      field_min = ImGui::GetItemRectMin();
+      field_max = ImGui::GetItemRectMax();
+      a = b = static_cast<int>(t.size()); // not being edited: after its text
+      if (ImGuiInputTextState *st = active ? ImGui::GetInputTextState(id) : nullptr) {
+        a = st->HasSelection() ? st->GetSelectionStart() : st->GetCursorPos();
+        b = st->HasSelection() ? st->GetSelectionEnd() : a;
+        if (a > b)
+          std::swap(a, b);
+        a = ImClamp(a, 0, static_cast<int>(t.size()));
+        b = ImClamp(b, a, static_cast<int>(t.size()));
+      }
+      open(menu);
+    }
+    if (begin(menu)) {
+      draw();
+      end();
+    }
+  }
+
+  // Before field ID is drawn: the action its menu asked of it, once it can be done (a browser's
+  // Paste: once the clipboard answered), the focus asked back for it. Null: none.
+  FieldAction *field_action(ImGuiID id) {
+    if (action.op == FieldAction::Op::None || action.field != id)
+      return nullptr;
+    if (action.ticket != 0) {
+      std::string t;
+      const clipboard::ReadState st = clipboard::pollRead(action.ticket, t);
+      if (st == clipboard::ReadState::Pending)
+        return nullptr;
+      action.ticket = 0;
+      if (st == clipboard::ReadState::Done) {
+        action.text = t;
+      } else { // refused: the field takes the focus, for the keyboard's paste
+        action.op = FieldAction::Op::Focus;
+        hint = std::string("The browser did not give the clipboard: press ") + mod() + "V to paste";
+        hint_until = ImGui::GetTime() + 5.0;
+        hint_at = ImVec2(field_min.x, field_max.y + 2.0f);
+      }
+    }
+    if (ImGui::GetActiveID() != id) {
+      if (!action.asked) {
+        ImGui::SetKeyboardFocusHere();
+        action.asked = true;
+      }
+      if (++action.frames > kFocusFrames) { // the field never took it (gone, or another took it)
+        action.op = FieldAction::Op::None;
+        return nullptr;
+      }
+    }
+    return &action;
+  }
+
+  // The selection in the Select text field ID, else all of its text.
+  std::string selected(ImGuiID id) const {
+    const ImGuiInputTextState *st = ImGui::GetInputTextState(id);
+    if (!st || !st->HasSelection())
+      return select;
+    int lo = st->GetSelectionStart(), hi = st->GetSelectionEnd();
+    if (lo > hi)
+      std::swap(lo, hi);
+    lo = ImClamp(lo, 0, static_cast<int>(select.size()));
+    hi = ImClamp(hi, lo, static_cast<int>(select.size()));
+    return select.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));
+  }
+
+  void begin_frame() {
+    const ImGuiIO &io = ImGui::GetIO();
+    if (held && !io.MouseDown[ImGuiMouseButton_Left] && !io.MouseReleased[ImGuiMouseButton_Left])
+      held = false; // lifted a frame ago: the menu takes clicks again
+    long_press = io.MouseSource == ImGuiMouseSource_TouchScreen &&
+                 io.MouseDown[ImGuiMouseButton_Left] &&
+                 io.MouseDownDuration[ImGuiMouseButton_Left] >= kLongPress &&
+                 io.MouseDownDurationPrev[ImGuiMouseButton_Left] < kLongPress &&
+                 !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left);
+  }
+
+  // The Select text window: the text in a read-only field, word-wrapped, with Copy (the selection,
+  // or all of it), Select all and Close, and the same two in the field's own menu.
+  void draw_select() {
+    if (!select_open)
+      return;
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const ImGuiStyle &st = ImGui::GetStyle();
+    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(
+        ImVec2(ImMin(vp->WorkSize.x * 0.9f, 36.0f * ImGui::GetFontSize()), 0.0f),
+        ImGuiCond_Appearing);
+    if (select_focus)
+      ImGui::SetNextWindowFocus();
+    select_focus = false;
+    bool shown = true; // its X clears it
+    if (ImGui::Begin("Select text###cvc.select", &shown,
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse)) {
+      const float w = ImGui::GetContentRegionAvail().x;
+      const float th = ImGui::CalcTextSize(select.c_str(), nullptr, false,
+                                           ImMax(w - 2.0f * st.FramePadding.x - st.ScrollbarSize,
+                                                 ImGui::GetFontSize()))
+                           .y;
+      const float h = ImClamp(th + 2.0f * st.FramePadding.y + ImGui::GetTextLineHeight(),
+                              2.0f * ImGui::GetFrameHeight(), ImMax(vp->WorkSize.y * 0.6f, 1.0f));
+      const ImGuiID id = ImGui::GetID("##cvc.select.text");
+      if (select_all && ImGui::GetActiveID() != id)
+        ImGui::SetKeyboardFocusHere();
+      ImGui::InputTextMultiline("##cvc.select.text", select.data(), select.size() + 1,
+                                ImVec2(-FLT_MIN, h),
+                                ImGuiInputTextFlags_ReadOnly | ImGuiInputTextFlags_WordWrap);
+      if (select_all && ImGui::GetActiveID() == id)
+        if (ImGuiInputTextState *s = ImGui::GetInputTextState(id)) {
+          s->SelectAll();
+          select_all = false;
+        }
+      const ImGuiID menu = ImHashStr("##cvc.menu", 0, id);
+      if (requested(false)) {
+        kind = Kind::Selection;
+        copy = selected(id);
+        open(menu);
+      }
+      if (begin(menu)) {
+        draw();
+        end();
+      }
+      const std::string part = selected(id);
+      if (ImGui::Button("Copy##cvc.select"))
+        ImGui::SetClipboardText(part.c_str());
+      drawn("Copy##cvc.select");
+      arm_item(&part, false);
+      ImGui::SameLine();
+      if (ImGui::Button("Select all##cvc.select"))
+        select_all = true;
+      drawn("Select all##cvc.select");
+      ImGui::SameLine();
+      if (ImGui::Button("Close##cvc.select"))
+        shown = false;
+      drawn("Close##cvc.select");
+      if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+          ImGui::GetActiveID() != id && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+        shown = false;
+    }
+    ImGui::End();
+    if (!shown) {
+      select_open = false;
+      select.clear();
+    }
+  }
+
+  void end_frame() {
+    draw_select();
+    if (hint_until > ImGui::GetTime()) {
+      ImGui::SetNextWindowPos(hint_at);
+      if (ImGui::BeginTooltip()) {
+        ImGui::TextUnformatted(hint.c_str());
+        ImGui::EndTooltip();
+      }
+    }
+    if (arm_now != armed) { // the page's pointer release does what the item under it does
+      clipboard::arm(arm_now && arm_has_copy ? &arm_copy : nullptr, arm_now && arm_paste);
+      armed = arm_now;
+    }
+    arm_now = 0;
+#ifdef __EMSCRIPTEN__
+    if (save_arm_now != save_armed) { // §5.29 so does it over a Save item
+      const std::string key = cvc::ariadne::media_save_key(save);
+      cvc::ariadne::browser_save_arm(save_arm_now ? &key : nullptr);
+      save_armed = save_arm_now;
+    }
 #endif
+    save_arm_now = false;
+  }
+};
+#else
+struct ImGuiBackend::ContextMenus {};
+#endif
+
+ImGuiBackend::ContextMenus &ImGuiBackend::context_menus() {
+  if (!m_menus) {
+    m_menus = std::make_shared<ContextMenus>();
+#ifdef CVC_ENABLE_IMGUI
+    m_menus->be = this;
+#endif
+  }
+  return *m_menus;
+}
+
+void ImGuiBackend::next_item_copy(const std::string &text) {
+#ifdef CVC_ENABLE_IMGUI
+  ContextMenus &cm = context_menus();
+  cm.next_copy = text;
+  cm.have_next_copy = true;
+#else
+  (void)text;
+#endif
+}
+
+void ImGuiBackend::item_save(const cvc::ariadne::MediaSave &m) {
+#ifdef CVC_ENABLE_IMGUI
+  ContextMenus &cm = context_menus();
+  const ImGuiID id = cm.save_id();
+  if (cm.requested(false)) {
+    cm.kind = ContextMenus::Kind::Save;
+    cm.save = m;
+    cm.open(id);
+#ifdef __EMSCRIPTEN__
+    media_save_prepare(m); // the page fetches it while the pointer goes to Save
+#endif
+  }
+  if (cm.begin(id)) {
+    cm.draw();
+    cm.end();
+  }
+#else
+  (void)m;
+#endif
+}
+
+void ImGuiBackend::copy_menu(const std::string &shown, bool menu_item) {
+#ifdef CVC_ENABLE_IMGUI
+  ContextMenus &cm = context_menus();
+  const bool given = cm.have_next_copy;
+  cm.have_next_copy = false;
+  if (menu_item && !given)
+    return;
+  const ImGuiID id = cm.text_id();
+  if (cm.requested(false)) {
+    cm.kind = ContextMenus::Kind::Text;
+    cm.copy = given ? cm.next_copy : shown;
+    cm.all = cm.copy;
+    cm.open(id);
+  }
+  if (cm.begin(id)) {
+    cm.draw();
+    cm.end();
+  }
+#else
+  (void)shown;
+  (void)menu_item;
+#endif
+}
+
+void ImGuiBackend::end_frame() {
+#ifdef CVC_ENABLE_IMGUI
+  context_menus().end_frame();
+#endif
+}
 
 ariadne::Capabilities ImGuiBackend::capabilities() const {
   ariadne::Capabilities c;
@@ -198,12 +754,29 @@ ariadne::Capabilities ImGuiBackend::capabilities() const {
   c.rich_text = true;
   c.button_icon = true;
   c.button_selected = true;
+  c.context_menu = true;
+  c.menu_icon = true;
   return c;
 }
 
 bool ImGuiBackend::begin_main_menu_bar() { return ui::BeginMainMenuBar(); }
 void ImGuiBackend::end_main_menu_bar() { ui::EndMainMenuBar(); }
-bool ImGuiBackend::begin_menu(const char *label) { return ui::BeginMenu(label); }
+bool ImGuiBackend::begin_menu(const char *label) {
+  const bool open = ui::BeginMenu(label);
+  probe_menu_item(label);
+  return open;
+}
+void ImGuiBackend::probe_menu_item(const char *label) {
+#ifdef CVC_ENABLE_IMGUI
+  if (!m_menuItemProbe || ImGui::GetCurrentContext() == nullptr)
+    return;
+  const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+  const float rect[4] = {a.x, a.y, b.x, b.y};
+  m_menuItemProbe(label ? label : "", rect);
+#else
+  (void)label;
+#endif
+}
 void ImGuiBackend::end_menu() { ui::EndMenu(); }
 
 #ifdef CVC_ENABLE_IMGUI
@@ -611,18 +1184,6 @@ void ImGuiBackend::focus_next_window() {
 #endif
 }
 
-#ifdef CVC_ENABLE_IMGUI
-struct ImGuiBackend::WindowCuts {
-  std::string name;    // the ImGui window's name ("title###id")
-  bool paints = false; // ImGui's background is clear this frame and end_window paints it
-  ImDrawList *dl = nullptr;
-  ImDrawListSplitter split; // channel 0 the background, 1 the window's content
-  std::vector<ImRect> holes;
-};
-#else
-struct ImGuiBackend::WindowCuts {};
-#endif
-
 bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne::Size &size,
                                 float border, bool *p_open) {
   int pushes = 0;
@@ -962,14 +1523,6 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   const ImGuiWindowFlags flags = ImGuiWindowFlags_HorizontalScrollbar |
                                  (!maximized && fits ? ImGuiWindowFlags_AlwaysAutoResize : 0) |
                                  (resizable ? 0 : ImGuiWindowFlags_NoResize);
-  // A window that cut a hole in its background last frame (a viewport widget) paints its own in
-  // end_window, around this frame's cuts: ImGui's is made clear, and the content goes on a channel
-  // above the one that background is drawn on.
-  auto cuts = std::make_shared<WindowCuts>();
-  cuts->name = name;
-  cuts->paints = m_cutWindows.count(name) != 0;
-  if (cuts->paints)
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
   // With a maximize button the title is drawn after Begin, short of that button (title_text): the
   // window is begun as "###<id>", which is the same ImGui window (its id hashes from the "###").
   const bool own_title = maximize != nullptr && *title;
@@ -1000,13 +1553,6 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   if (maximize)
     maximize_button(maximize, p_open != nullptr);
   title_button_tooltip(ImGui::GetCurrentWindow(), p_open != nullptr, maximize);
-  if (cuts->paints) {
-    ImGui::PopStyleColor();
-    cuts->dl = ImGui::GetWindowDrawList();
-    cuts->split.Split(cuts->dl, 2);
-    cuts->split.SetCurrentChannel(cuts->dl, 1);
-  }
-  m_windowCuts.push_back(std::move(cuts));
 #else
   (void)size;
   (void)border;
@@ -1022,7 +1568,11 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   // seed). A build without ImGui reports nothing (has_pos/has_size stay false). In logical px
   // (ui_px), as the seed is.
   m_lastWindowGeom = ariadne::WindowGeom{};
+  m_windowFocused = m_windowHovered = false;
 #ifdef CVC_ENABLE_IMGUI
+  // ARIADNE_SHELL.md 4.6 whether it has the keyboard focus, and the pointer, a child of it too.
+  m_windowFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+  m_windowHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
   const float unit = ui_px(1.0f);
   const ImVec2 wp = ImGui::GetWindowPos();
   m_lastWindowGeom.has_pos = true;
@@ -1065,18 +1615,6 @@ void ImGuiBackend::end_window() {
 #endif
   m_lastTextView.reset();
   m_lastTextViewWindow = nullptr;
-#ifdef CVC_ENABLE_IMGUI
-  if (!m_windowCuts.empty()) {
-    std::shared_ptr<WindowCuts> cuts = std::move(m_windowCuts.back());
-    m_windowCuts.pop_back();
-    if (cuts->paints)
-      paint_window_background(*cuts);
-    if (cuts->holes.empty())
-      m_cutWindows.erase(cuts->name);
-    else
-      m_cutWindows.insert(cuts->name);
-  }
-#endif
   ui::End(); // unconditional per ImGui's contract
   if (!m_windowStylePushes.empty()) {
     const int n = m_windowStylePushes.back();
@@ -1185,6 +1723,7 @@ bool ImGuiBackend::begin_grid(const ariadne::Layout &layout, const char *id) {
   const bool open = ImGui::BeginTable(tid.c_str(), gs.cols, flags);
   if (open) {
     gs.resizable = layout.resizable;
+    gs.header = layout.header_row;
     for (int i = 0; i < gs.cols; ++i) {
       ImGuiTableColumnFlags cf = ImGuiTableColumnFlags_WidthStretch;
       float w = 1.0f;
@@ -1295,7 +1834,8 @@ void ImGuiBackend::grid_next_cell() {
   const int row = g.cell / g.cols;
   if (col == 0) {
     const float h = (row < static_cast<int>(g.row_px.size())) ? g.row_px[row] : 0.0f;
-    ImGui::TableNextRow(ImGuiTableRowFlags_None, h);
+    ImGui::TableNextRow(row == 0 && g.header ? ImGuiTableRowFlags_Headers : ImGuiTableRowFlags_None,
+                        h);
   }
   ImGui::TableSetColumnIndex(col);
   ++g.cell;
@@ -1467,20 +2007,27 @@ void ImGuiBackend::fitted_text(const char *text, const float *rgb) {
 #endif
 }
 
-void ImGuiBackend::text_line(const char *text) { fitted_text(text, nullptr); }
+// §5.28 each text has a context menu: Copy (a value's: the value), and Select text...
+void ImGuiBackend::text_line(const char *text) {
+  fitted_text(text, nullptr);
+  copy_menu(text ? text : "");
+}
 void ImGuiBackend::text_value(const char *label, const std::string &value) {
   // A non-empty label prefixes "label: value"; an empty label shows just the value (e.g. a roster
   // name bound with no caption).
   std::string line = (label && *label) ? (std::string(label) + ": " + value) : value;
   fitted_text(line.c_str(), nullptr);
+  copy_menu(value);
 }
 void ImGuiBackend::text_line_colored(const char *text, const float rgb[3]) {
   fitted_text(text, rgb);
+  copy_menu(text ? text : "");
 }
 void ImGuiBackend::text_value_colored(const char *label, const std::string &value,
                                       const float rgb[3]) {
   std::string line = (label && *label) ? (std::string(label) + ": " + value) : value;
   fitted_text(line.c_str(), rgb);
+  copy_menu(value);
 }
 void ImGuiBackend::begin_text_color(const float rgb[3]) {
 #ifdef CVC_ENABLE_IMGUI
@@ -1525,6 +2072,10 @@ bool ImGuiBackend::text_runs(const std::vector<cvc::ariadne::TextRun> &runs, con
   ImGui::EndGroup();
   if (rgb)
     ImGui::PopStyleColor();
+  std::string shown; // a picture as its :shortcode:
+  for (const cvc::ariadne::TextRun &r : runs)
+    shown += r.text;
+  copy_menu(shown);
   return true;
 #else
   (void)runs;
@@ -1691,6 +2242,10 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
   ImGui::SetCursorScreenPos(origin);
   ImGui::Dummy(ImVec2(std::max(1.0f, layout.width), lh * static_cast<float>(layout.lines.size())));
   ImGui::EndGroup();
+  std::string shown; // §5.28 the paragraph's text, a picture as its :shortcode:
+  for (const ariadne::TextRun &r : runs)
+    shown += r.text;
+  copy_menu(shown);
   return ev;
 #else
   (void)runs;
@@ -1773,6 +2328,23 @@ void ImGuiBackend::spinner(const char *label, double seconds, bool ascii) {
 }
 bool ImGuiBackend::button(const char *label) { return ui::Button(label); }
 
+// A header cell as ImGui's TableHeadersRow draws one: under the column's own id, so two columns
+// with the same label (or none) are two items.
+bool ImGuiBackend::table_header(const std::string &label, int dir, bool sortable) {
+#ifdef CVC_ENABLE_IMGUI
+  if (!ImGui::GetCurrentTable())
+    return Backend::table_header(label, dir, sortable);
+  const std::string text = cvc::ariadne::table_header_text(label, dir, unicode_glyphs());
+  ImGui::PushID(ImGui::TableGetColumnIndex());
+  ImGui::TableHeader(text.c_str());
+  const bool clicked = sortable && ImGui::IsItemClicked();
+  ImGui::PopID();
+  return clicked;
+#else
+  return Backend::table_header(label, dir, sortable);
+#endif
+}
+
 bool ImGuiBackend::view_is_phone() const {
 #ifdef CVC_ENABLE_IMGUI
   return ImGui::GetCurrentContext() != nullptr && phone_view();
@@ -1852,7 +2424,70 @@ bool ImGuiBackend::button_with(const char *label, const cvc::ariadne::ButtonLook
   return button(label);
 #endif
 }
-bool ImGuiBackend::menu_item_action(const char *label) { return ui::MenuItemClicked(label); }
+bool ImGuiBackend::menu_item_action(const char *label) {
+  const bool clicked = ui::MenuItemClicked(label);
+  probe_menu_item(label);
+  copy_menu(label ? label : "", true); // §5.28 only one next_item_copy gave a menu
+  return clicked;
+}
+bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
+#ifdef CVC_ENABLE_IMGUI
+  int W = 0, H = 0;
+  const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
+  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
+    return menu_item_action(label);
+  // ImGui's menu item has an icon column before the label (MenuItemEx's `icon`, a text): a run of
+  // spaces at least a line wide holds it open, and the picture is drawn over it, a line square.
+  const float h = ImGui::GetFontSize();
+  const float space = std::max(1.0f, ImGui::CalcTextSize(" ").x);
+  const std::string room(static_cast<std::size_t>(std::ceil(h / space)), ' ');
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const bool clicked = ImGui::MenuItemEx(label, room.c_str());
+  probe_menu_item(label);
+  copy_menu(label ? label : "", true); // §5.28 as menu_item_action
+  if (!ImGui::IsItemVisible())
+    return clicked;
+  ImDrawList *dl = ImGui::GetWindowDrawList();
+  const ImU32 tint = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)); // dimmed when disabled
+  if (tex != 0 && W > 0 && H > 0) {
+    // At its own shape, fitted in the square (an application's icon is square; a picture may not
+    // be).
+    const float k = h / static_cast<float>(std::max(W, H));
+    const ImVec2 size(static_cast<float>(W) * k, static_cast<float>(H) * k);
+    const ImVec2 p = at + ImVec2((h - size.x) * 0.5f, (h - size.y) * 0.5f);
+    dl->AddImage(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)), p, p + size,
+                 ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), tint);
+    return clicked;
+  }
+  // No icon: the letter on a tile, its colour picked by the letter, so an application keeps the
+  // same one from run to run.
+  unsigned hash = 2166136261u;
+  for (const char c : look.letter)
+    hash = (hash ^ static_cast<unsigned char>(c)) * 16777619u;
+  float r = 0.0f, g = 0.0f, b = 0.0f;
+  ImGui::ColorConvertHSVtoRGB(static_cast<float>(hash % 360u) / 360.0f, 0.45f, 0.62f, r, g, b);
+  const float inset = std::max(1.0f, std::floor(h * 0.06f));
+  dl->AddRectFilled(at + ImVec2(inset, inset), at + ImVec2(h - inset, h - inset),
+                    ImGui::GetColorU32(ImVec4(r, g, b, 1.0f)), h * 0.2f);
+  const ImVec2 ts = ImGui::CalcTextSize(look.letter.c_str());
+  dl->AddText(at + ImVec2((h - ts.x) * 0.5f, (h - ts.y) * 0.5f),
+              ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), look.letter.c_str());
+  return clicked;
+#else
+  (void)look;
+  return menu_item_action(label);
+#endif
+}
+int ImGuiBackend::menu_icon_px() const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext() == nullptr)
+    return 16;
+  const float scale = std::max(1.0f, ImGui::GetIO().DisplayFramebufferScale.y);
+  return std::max(1, static_cast<int>(std::lround(ImGui::GetFontSize() * scale)));
+#else
+  return 0;
+#endif
+}
 // §4.6 widget on_click: was the last-submitted item clicked (left button, released over it)? Works
 // for any item ImGui submitted this frame — the walk queries it right after drawing the widget.
 // Guarded like the other raw-ImGui calls: without imgui the overlay is inert, so no widget clicks.
@@ -2191,6 +2826,18 @@ ariadne::IndexEdit ImGuiBackend::tab_bar(const char *label, const char *id, int 
   auto told = m_tabSelected.find(id);
   const bool force = told == m_tabSelected.end() || told->second != current;
   int shown = -1;
+  // The bar fits the line's visible room. ImGui spans it to the window's work rect, which runs
+  // under a vertical scroll bar (and, in a window that scrolls sideways, as wide as last frame's
+  // content), and tabs that cannot shrink into it scroll there, their arrows hidden; the tabs
+  // scrolled out of the bar are not the line's width either. Else a flowing row (§5.8) sees the
+  // bar's cell run past its room and moves it to the next line for good (volume_grid's side
+  // panel, its Contours page taller than the window, below the views).
+  ImGuiWindow *win = ImGui::GetCurrentWindow();
+  const float work_right = win->WorkRect.Max.x;
+  const float visible_right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+  const float widest_before = win->DC.CursorMaxPos.x;
+  if (visible_right < work_right)
+    win->WorkRect.Max.x = visible_right;
   if (ImGui::BeginTabBar(id)) {
     for (std::size_t i = 0; i < labels.size(); ++i) {
       const ImGuiTabItemFlags flags = force && static_cast<int>(i) == current
@@ -2205,6 +2852,8 @@ ariadne::IndexEdit ImGuiBackend::tab_bar(const char *label, const char *id, int 
     }
     ImGui::EndTabBar();
   }
+  win->WorkRect.Max.x = work_right;
+  win->DC.CursorMaxPos.x = std::max(widest_before, std::min(win->DC.CursorMaxPos.x, visible_right));
   if (force) {
     m_tabSelected[id] = current;
   } else if (shown >= 0 && shown != current) {
@@ -2282,7 +2931,10 @@ ariadne::StringEdit ImGuiBackend::input_text(const char *label, const char *key,
   std::string &buf = m_textEdits[key];
   if (!ImGui::IsAnyItemActive())
     buf = current;
-  InputTextStr ud{&buf};
+  ContextMenus &cm = context_menus();
+  const ImGuiID id = ImGui::GetID(label);
+  FieldAction *act = cm.field_action(id); // §5.28 what its context menu asked of it
+  InputTextStr ud{&buf, act, true};
   reserve_label_width(label, in_flow_row());
   // EnterReturnsTrue commits on Enter (a chat box's send); IsItemDeactivatedAfterEdit commits on
   // focus-leave; CallbackResize lets the std::string grow past its initial capacity as typed.
@@ -2290,8 +2942,11 @@ ariadne::StringEdit ImGuiBackend::input_text(const char *label, const char *key,
   const bool entered =
       ImGui::InputText(label, buf.data(), buf.capacity() + 1,
                        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackResize |
-                           (masked ? ImGuiInputTextFlags_Password : 0),
+                           (masked ? ImGuiInputTextFlags_Password : 0) |
+                           (act ? ImGuiInputTextFlags_CallbackAlways : 0),
                        input_text_resize, &ud);
+  m_fieldKeyboard = ImGui::IsItemActive(); // being typed into (ARIADNE_SHELL.md 4.6)
+  cm.field_menu(id, buf, masked);
   const bool committed = entered || ImGui::IsItemDeactivatedAfterEdit();
   return {buf != current, committed, buf};
 #else
@@ -2346,7 +3001,11 @@ ariadne::MessageEdit ImGuiBackend::message_input(const char *label, const char *
     ImGui::SetKeyboardFocusHere();
     f.refocus = false;
   }
-  InputTextStr ud{&f.text};
+  ContextMenus &cm = context_menus();
+  const ImGuiID id = ImGui::GetID("##message");
+  FieldAction *act = cm.field_action(id); // §5.28 what its context menu asked of it
+  const ImGuiInputTextFlags menu_flags = act ? ImGuiInputTextFlags_CallbackAlways : 0;
+  InputTextStr ud{&f.text, act, !o.multiline};
   bool entered = false;
   if (o.multiline) {
     // As tall as the wrapped text, from one line to max_lines, then it scrolls.
@@ -2363,17 +3022,19 @@ ariadne::MessageEdit ImGuiBackend::message_input(const char *label, const char *
         ImVec2(width, rows * lh + 2.0f * st.FramePadding.y),
         ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CtrlEnterForNewLine |
             ImGuiInputTextFlags_WordWrap | ImGuiInputTextFlags_NoHorizontalScroll |
-            ImGuiInputTextFlags_CallbackResize,
+            ImGuiInputTextFlags_CallbackResize | menu_flags,
         input_text_resize, &ud);
   } else {
     ImGui::SetNextItemWidth(width);
-    entered =
-        ImGui::InputText("##message", f.text.data(), f.text.capacity() + 1,
-                         ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackResize,
-                         input_text_resize, &ud);
+    entered = ImGui::InputText("##message", f.text.data(), f.text.capacity() + 1,
+                               ImGuiInputTextFlags_EnterReturnsTrue |
+                                   ImGuiInputTextFlags_CallbackResize | menu_flags,
+                               input_text_resize, &ud);
   }
+  cm.field_menu(id, f.text, false);
   const bool active = ImGui::IsItemActive();
   const bool left = ImGui::IsItemDeactivatedAfterEdit();
+  m_fieldKeyboard = active; // being typed into (ARIADNE_SHELL.md 4.6)
   if (f.text.empty() && !active && !o.hint.empty())
     ImGui::GetWindowDrawList()->AddText(ImVec2(ImGui::GetItemRectMin().x + st.FramePadding.x,
                                                ImGui::GetItemRectMin().y + st.FramePadding.y),
@@ -2495,10 +3156,30 @@ ariadne::TextViewEvent ImGuiBackend::text_view(const char *label, const char *ke
       v.target = -1.0f;
     wheel_up_at_top =
         ImGui::IsWindowHovered() && ImGui::GetIO().MouseWheel > 0.0f && v.scroll <= 0.5f;
-    if (ImGui::BeginPopupContextWindow("##text_view_menu")) {
-      if (ImGui::MenuItem("Copy"))
-        ImGui::SetClipboardText(v.text.c_str());
-      ImGui::EndPopup();
+    // §5.28 its context menu: Copy line (the line under the pointer, a chat message), Copy all and
+    // Select text...
+    ContextMenus &cm = context_menus();
+    const ImGuiID menu = ImGui::GetID("##text_view_menu");
+    if (cm.requested(true)) {
+      const float y = ImGui::GetMousePos().y - ImGui::GetWindowPos().y + v.scroll -
+                      st.WindowPadding.y; // in the text's own px, from its top
+      cm.kind = ContextMenus::Kind::TextView;
+      cm.copy.clear();
+      if (y >= 0.0f && y < total) {
+        const std::size_t at = static_cast<std::size_t>(
+            std::upper_bound(v.tops.begin(), v.tops.begin() + static_cast<std::ptrdiff_t>(n), y) -
+            v.tops.begin());
+        if (at > 0) {
+          const auto &ln = v.lines[at - 1];
+          cm.copy = v.text.substr(ln.first, ln.second - ln.first);
+        }
+      }
+      cm.all = v.text;
+      cm.open(menu);
+    }
+    if (cm.begin(menu)) {
+      cm.draw();
+      cm.end();
     }
   }
   ImGui::EndChild();
@@ -2550,6 +3231,24 @@ ariadne::ColorEdit ImGuiBackend::color(const char *label, const float rgb[3]) {
   // (like a discrete widget) — the core writes each change, so the picker reads its own value back
   // next frame with no per-widget edit cache (a colour edit is infrequent, not a continuous drag).
   e.changed = ImGui::ColorEdit3(label, e.rgb);
+  e.committed = e.changed;
+#else
+  (void)label;
+#endif
+  return e;
+}
+
+ariadne::ColorEdit ImGuiBackend::color_hex(const char *label, const float rgb[3]) {
+  ariadne::ColorEdit e;
+  e.rgb[0] = rgb[0];
+  e.rgb[1] = rgb[1];
+  e.rgb[2] = rgb[2];
+#ifdef CVC_ENABLE_IMGUI
+  e.drawn = true;
+  reserve_label_width(label, in_flow_row());
+  // One "#RRGGBB" field beside the swatch (typed in, or the swatch's picker), not R, G and B
+  // fields.
+  e.changed = ImGui::ColorEdit3(label, e.rgb, ImGuiColorEditFlags_DisplayHex);
   e.committed = e.changed;
 #else
   (void)label;
@@ -2641,56 +3340,6 @@ bool ImGuiBackend::draw_image(const char *name, float width) {
 }
 
 #ifdef CVC_ENABLE_IMGUI
-void ImGuiBackend::cut_window_background(float x0, float y0, float x1, float y1) {
-  if (m_windowCuts.empty() || !(x1 > x0) || !(y1 > y0))
-    return;
-  m_windowCuts.back()->holes.emplace_back(x0, y0, x1, y1);
-}
-
-// The window's background below its title bar, less its holes: for each band between the holes'
-// top and bottom edges, the stretches of it no hole covers.
-void ImGuiBackend::paint_window_background(WindowCuts &cuts) {
-  ImGuiWindow *win = ImGui::GetCurrentWindow();
-  ImDrawList *dl = cuts.dl;
-  cuts.split.SetCurrentChannel(dl, 0);
-  const ImRect bg(win->Pos.x, win->InnerRect.Min.y, win->Pos.x + win->Size.x,
-                  win->Pos.y + win->Size.y);
-  if (bg.Max.y > bg.Min.y && !win->Collapsed) {
-    const ImU32 col = ImGui::GetColorU32(ImGuiCol_WindowBg);
-    std::vector<ImRect> holes;
-    std::vector<float> ys{bg.Min.y, bg.Max.y};
-    for (ImRect h : cuts.holes) {
-      h.ClipWithFull(bg);
-      if (h.Max.x > h.Min.x && h.Max.y > h.Min.y) {
-        holes.push_back(h);
-        ys.push_back(h.Min.y);
-        ys.push_back(h.Max.y);
-      }
-    }
-    std::sort(ys.begin(), ys.end());
-    ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
-    dl->PushClipRect(bg.Min, bg.Max, false);
-    for (std::size_t i = 0; i + 1 < ys.size(); ++i) {
-      const float ya = ys[i], yb = ys[i + 1];
-      std::vector<std::pair<float, float>> covered;
-      for (const ImRect &h : holes)
-        if (h.Min.y < yb && h.Max.y > ya)
-          covered.emplace_back(h.Min.x, h.Max.x);
-      std::sort(covered.begin(), covered.end());
-      float x = bg.Min.x;
-      for (const auto &c : covered) {
-        if (c.first > x)
-          dl->AddRectFilled(ImVec2(x, ya), ImVec2(c.first, yb), col);
-        x = std::max(x, c.second);
-      }
-      if (bg.Max.x > x)
-        dl->AddRectFilled(ImVec2(x, ya), ImVec2(bg.Max.x, yb), col);
-    }
-    dl->PopClipRect();
-  }
-  cuts.split.Merge(dl);
-}
-
 struct ImGuiBackend::BackdropFrame {
   cvc::ariadne::Backdrop bd;
   ImDrawList *dl = nullptr;
@@ -2709,7 +3358,6 @@ struct ImGuiBackend::ItemGroupFrame {
   float right = 0.0f; // the right edge of the room it started with
 };
 #else
-void ImGuiBackend::cut_window_background(float, float, float, float) {}
 struct ImGuiBackend::BackdropFrame {};
 struct ImGuiBackend::ItemGroupFrame {};
 #endif
@@ -2794,7 +3442,98 @@ bool ImGuiBackend::pick_files(const cvc::ariadne::FilePickRequest &req,
 #endif
 }
 
+// §5.29 the Save dialog: what SDL answers (on its thread, under `m`), and what it needs until then.
+struct ImGuiBackend::SaveDialog {
+  std::mutex m;
+  bool answered = false;
+  std::string path, error;
+  cvc::ariadne::SavePathDone done; // the drawing thread's
+  std::string filter_name, filter_pattern, location, title;
+#ifdef CVC_IMGUI_FILE_DIALOG
+  SDL_DialogFileFilter filter{nullptr, nullptr};
+#endif
+};
+
+bool ImGuiBackend::ask_save_path(const cvc::ariadne::SavePathRequest &req,
+                                 cvc::ariadne::SavePathDone done) {
+#ifdef CVC_IMGUI_FILE_DIALOG
+  if (SDL_WasInit(SDL_INIT_VIDEO) == 0 || m_saveDialog)
+    return false;
+  auto d = std::make_shared<SaveDialog>();
+  d->done = std::move(done);
+  const std::string ext = cvc::ariadne::mime_extension(req.mime);
+  if (!ext.empty()) {
+    const std::string major = req.mime.substr(0, req.mime.find('/'));
+    d->filter_name = major == "image" ? "Image" : major == "video" ? "Video" : "File";
+    d->filter_name += " (." + ext + ")";
+    d->filter_pattern = ext;
+    d->filter = SDL_DialogFileFilter{d->filter_name.c_str(), d->filter_pattern.c_str()};
+  }
+  // In the Downloads folder, the name filled in, as a browser asks; the system's choice of folder
+  // when there is none.
+  const std::string dir = cvc::ariadne::downloads_dir();
+#ifdef _WIN32
+  d->location = dir.empty() ? req.name : dir + "\\" + req.name;
+#else
+  d->location = dir.empty() ? req.name : dir + "/" + req.name;
+#endif
+  d->title = req.title;
+  m_saveDialog = d;
+  auto *keep = new std::shared_ptr<SaveDialog>(d);
+  const SDL_PropertiesID props = SDL_CreateProperties();
+  if (!d->filter_pattern.empty()) {
+    SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_FILTERS_POINTER, &d->filter);
+    SDL_SetNumberProperty(props, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, 1);
+  }
+  SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, SDL_GetKeyboardFocus());
+  SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_LOCATION_STRING, d->location.c_str());
+  if (!d->title.empty())
+    SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_TITLE_STRING, d->title.c_str());
+  SDL_ShowFileDialogWithProperties(
+      SDL_FILEDIALOG_SAVEFILE,
+      [](void *userdata, const char *const *filelist, int) {
+        std::unique_ptr<std::shared_ptr<SaveDialog>> held(
+            static_cast<std::shared_ptr<SaveDialog> *>(userdata));
+        SaveDialog &st = **held;
+        std::lock_guard<std::mutex> lock(st.m);
+        if (!filelist) {
+          const char *why = SDL_GetError();
+          st.error = why && *why ? why : "the save dialog failed";
+        } else if (*filelist) {
+          st.path = *filelist; // none: the user cancelled
+        }
+        st.answered = true;
+      },
+      keep, props);
+  SDL_DestroyProperties(props);
+  return true;
+#else
+  (void)req;
+  (void)done;
+  return false;
+#endif
+}
+
 void ImGuiBackend::begin_frame() {
+#ifdef CVC_ENABLE_IMGUI
+  context_menus().begin_frame(); // §5.28 a long press
+#endif
+  if (m_saveDialog) { // §5.29 the Save dialog's answer, to the core
+    const std::shared_ptr<SaveDialog> d = m_saveDialog;
+    std::string path, error;
+    bool answered = false;
+    {
+      std::lock_guard<std::mutex> lock(d->m);
+      answered = d->answered;
+      path = std::move(d->path);
+      error = std::move(d->error);
+    }
+    if (answered) {
+      m_saveDialog.reset();
+      if (d->done)
+        d->done(std::move(path), std::move(error));
+    }
+  }
   if (!m_fileDialog)
     return;
   const std::shared_ptr<FileDialog> d = m_fileDialog;
@@ -2914,6 +3653,183 @@ void ImGuiBackend::end_item_group() {
     f->dl->AddRectFilled(mn, mx, ImGui::GetColorU32(col), ImGui::GetStyle().FrameRounding);
   }
   f->split.Merge(f->dl);
+#endif
+}
+
+void ImGuiBackend::begin_context_area(const char *id, cvc::ariadne::ContextMenuOver over) {
+#ifdef CVC_ENABLE_IMGUI
+  const bool item = over == cvc::ariadne::ContextMenuOver::Item;
+  m_contextAreas.push_back(item);
+  context_menus().areas.push_back(ImGui::GetID(id)); // a menu opened inside it takes its items
+  if (item)
+    ImGui::BeginGroup();
+#else
+  (void)id;
+  (void)over;
+#endif
+}
+
+void ImGuiBackend::end_context_area() {
+#ifdef CVC_ENABLE_IMGUI
+  if (m_contextAreas.empty())
+    return;
+  const bool item = m_contextAreas.back();
+  m_contextAreas.pop_back();
+  ContextMenus &cm = context_menus();
+  if (!cm.areas.empty())
+    cm.areas.pop_back();
+  if (!item)
+    return;
+  // The group makes the area one rect for the menu; the item drawn last inside it stays the last
+  // item, so the core's on_click, on_hover and tooltip after it still see the widget's own.
+  ImGuiContext &g = *ImGui::GetCurrentContext();
+  const ImGuiLastItemData inner = g.LastItemData;
+  ImGui::EndGroup();
+  const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+  m_contextRect[0] = mn.x;
+  m_contextRect[1] = mn.y;
+  m_contextRect[2] = mx.x;
+  m_contextRect[3] = mx.y;
+  g.LastItemData = inner;
+#endif
+}
+
+bool ImGuiBackend::begin_context_menu(const char *id, cvc::ariadne::ContextMenuOver over,
+                                      cvc::ariadne::ContextMenuOpen &opened) {
+#ifdef CVC_ENABLE_IMGUI
+  using cvc::ariadne::ContextMenuOver;
+  ContextMenus &cm = context_menus();
+  const ImGuiID area = ImGui::GetID(id);
+  const ImGuiID popup = ImHashStr("##cvc.area", 0, area);
+  const ImGuiIO &io = ImGui::GetIO();
+  // Where in the area it opened from: its top left (a window's content's; the screen's).
+  ImVec2 origin(0.0f, 0.0f);
+  if (over == ContextMenuOver::Item)
+    origin = ImVec2(m_contextRect[0], m_contextRect[1]);
+  else if (over == ContextMenuOver::Window)
+    origin = ImGui::GetCurrentWindow()->InnerRect.Min;
+  // This frame's one request to open a menu, when nothing inside the area took it (a text's, a
+  // field's own menu): a right-click released where it went down (a right-drag pans a view or
+  // turns the main view's camera, so it opens nothing), a touch screen's long press (the menu
+  // takes no tap until the finger lifts), or the Menu key or Shift+F10 at the pointer. Over this
+  // menu's area, and no window above it (a popup open there included).
+  if (!cm.taken()) {
+    const float slop2 = io.MouseDragThreshold * io.MouseDragThreshold;
+    const bool asked = (io.MouseReleased[ImGuiMouseButton_Right] &&
+                        io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Right] <= slop2) ||
+                       cm.long_press || ImGui::IsKeyPressed(ImGuiKey_Menu, false) ||
+                       (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false));
+    constexpr ImGuiHoveredFlags kWin =
+        ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem;
+    bool over_it = false;
+    if (asked && over == ContextMenuOver::Item)
+      over_it = ImGui::IsWindowHovered(kWin) &&
+                ImGui::IsMouseHoveringRect(origin, ImVec2(m_contextRect[2], m_contextRect[3]));
+    else if (asked && over == ContextMenuOver::Window)
+      over_it = ImGui::IsWindowHovered(kWin);
+    else if (asked) // the main view: wherever no window is
+      over_it = !ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow |
+                                        ImGuiHoveredFlags_AllowWhenBlockedByActiveItem |
+                                        ImGuiHoveredFlags_AllowWhenBlockedByPopup);
+    if (over_it) {
+      cm.kind = ContextMenus::Kind::Document;
+      cm.open(popup);
+      cm.area = area;
+    }
+  }
+  // Open over this area: a menu of its own, or one opened on something inside it, whose own items
+  // come first and this area's after them, under a separator (the same popup, begun again).
+  if (cm.area != area || cm.host == 0 || !cm.begin(cm.host))
+    return false;
+  if (cm.taken()) {
+    opened.now = true;
+    opened.via = cm.via;
+    if (std::strcmp(cm.via, "key") != 0) {
+      opened.x = cm.at.x - origin.x;
+      opened.y = cm.at.y - origin.y;
+    }
+  }
+  if (cm.kind != ContextMenus::Kind::Document)
+    ImGui::Separator();
+  return true;
+#else
+  (void)id;
+  (void)over;
+  (void)opened;
+  return false;
+#endif
+}
+
+void ImGuiBackend::end_context_menu() {
+#ifdef CVC_ENABLE_IMGUI
+  context_menus().end();
+#endif
+}
+
+void ImGuiBackend::draw_main_window(const cvc::ariadne::MainWindowDraw &mw) {
+#ifdef CVC_ENABLE_IMGUI
+  namespace ari = cvc::ariadne;
+  const ari::MainWindow &look = mw.look;
+  if (look.show == ari::MainWindowShow::Scene)
+    return; // the main view shows
+  const ImGuiIO &io = ImGui::GetIO();
+  const float w = io.DisplaySize.x, h = io.DisplaySize.y;
+  if (w <= 0.0f || h <= 0.0f)
+    return;
+  ImDrawList *dl = ImGui::GetBackgroundDrawList();
+  const auto rgb = [](const std::array<float, 3> &c) {
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(c[0], c[1], c[2], 1.0f));
+  };
+  if (look.show == ari::MainWindowShow::Gradient) {
+    // Each band a convex polygon, a colour at each vertex: a fan of triangles that ImGui shades
+    // across, which is the linear blend exactly.
+    const ImVec2 white = dl->_Data->TexUvWhitePixel;
+    for (const ari::GradientPolygon &g :
+         ari::gradient_polygons(ari::gradient_stops(look), look.gradient_angle, w, h)) {
+      const int n = static_cast<int>(g.size());
+      dl->PrimReserve((n - 2) * 3, n);
+      const ImDrawIdx base = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+      for (int i = 1; i + 1 < n; ++i) {
+        dl->PrimWriteIdx(base);
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + i));
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + i + 1));
+      }
+      for (const ari::GradientVertex &v : g)
+        dl->PrimWriteVtx(ImVec2(v.x, v.y), white, rgb(v.rgb));
+    }
+    return;
+  }
+  // The colour, under a picture's margins and its transparent pixels, and alone until it loads.
+  dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(w, h), rgb(look.color));
+  if (look.show == ari::MainWindowShow::Color || mw.image.empty())
+    return;
+  int W = 0, H = 0;
+  const unsigned int tex = image_texture(mw.image.c_str(), W, H);
+  if (tex == 0)
+    return;
+  // Scaled to the display, so smoothed both ways (a published picture is nearest when enlarged).
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  // tile and center are at one picture pixel per display pixel: the display's own scale.
+  const float sx = io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
+  const float sy = io.DisplayFramebufferScale.y > 0.0f ? io.DisplayFramebufferScale.y : 1.0f;
+  const ari::MainWindowFit fit =
+      look.show == ari::MainWindowShow::Video ? look.video_fit : look.image_fit;
+  const ImTextureID id = static_cast<ImTextureID>(static_cast<std::intptr_t>(tex));
+  for (const ari::ImageQuad &q : ari::image_quads(fit, w, h, W / sx, H / sy))
+    dl->AddImage(id, ImVec2(q.x0, q.y0), ImVec2(q.x1, q.y1), ImVec2(q.u0, q.v0),
+                 ImVec2(q.u1, q.v1));
+#else
+  (void)mw;
+#endif
+}
+
+bool ImGuiBackend::begin_section(const char *title, const char *id) {
+#ifdef CVC_ENABLE_IMGUI
+  const std::string label = std::string(title ? title : "") + "##" + (id ? id : "");
+  return ImGui::CollapsingHeader(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen);
+#else
+  return Backend::begin_section(title, id);
 #endif
 }
 

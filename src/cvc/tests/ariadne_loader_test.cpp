@@ -13,6 +13,7 @@
 #include <cvc/ariadne/ariadne.h> // register_widget_type (customs gate tests)
 #include <cvc/ariadne/ftxui_backend.h> // a deep document drawn in a terminal
 #include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
 #include <cvc/ariadne/state_io.h>  // §13.10 save_state / restore_state
 #include <cvc/ariadne/uri.h>       // §13 resolver (import routes through it)
 #include <cvc/ariadne/uri_http.h>  // §13.6 http:// handler
@@ -67,6 +68,27 @@ int count(const Widget &w, Kind k) {
 bool has_warning(const LoadResult &r, const std::string &needle) {
   for (const std::string &w : r.warnings)
     if (w.find(needle) != std::string::npos)
+      return true;
+  return false;
+}
+
+// The loader's own warnings: every one but the schema's ("ari: schema: ...", which a build with
+// the validator adds for the same mistakes; has_schema_issue checks those).
+std::vector<std::string> loader_warnings(const LoadResult &r) {
+  std::vector<std::string> out;
+  for (const std::string &w : r.warnings)
+    if (w.rfind("ari: schema: ", 0) != 0)
+      out.push_back(w);
+  return out;
+}
+
+// Whether the schema check reported the value at `pointer` (true without the validator, which
+// checks nothing).
+bool has_schema_issue(const LoadResult &r, const std::string &pointer) {
+  if (!have_jsonschema())
+    return true;
+  for (const SchemaIssue &i : r.schema_issues)
+    if (i.pointer == pointer)
       return true;
   return false;
 }
@@ -641,6 +663,137 @@ windows:
   EXPECT_TRUE(is_builtin_widget_type("settings")) << "so requires: and (has? \"settings\") see it";
 }
 
+// type: table: its columns (label, width, sort), cells (one per column, {i} kept for the walk),
+// rows:, bind:, on:, resizable: (default true) and borders:, laid out as one grid with a header
+// row; a cells/columns count that differs is a warning, the extra cells dropped.
+TEST(AriadneLoader, TableWidget) {
+  SKIP_WITHOUT_YAML();
+  const std::string doc = R"(
+meta: { name: T, min_libcvc: 3.4.0 }
+windows:
+  - window: W
+    children:
+      - type: table
+        id: results
+        bind: search.sort
+        on: (state-set "req.search" "1")
+        rows: (state-get "search.count")
+        borders: { show: inner }
+        columns:
+          - { label: "", width: 64 }
+          - { label: name, width: 232, sort: name }
+          - { label: version, width: "40%", sort: version }
+          - { label: size, sort: size }
+        cells:
+          - type: button
+            label: Open
+            on: (state-set "nav.open" (state-get "search.res.packages.{i}.name"))
+          - text: ""
+            bind: search.res.packages.{i}.name
+          - text: ""
+            bind: search.res.packages.{i}.version
+          - text: ""
+            bind: search.res.packages.{i}.size_text
+      - type: table
+        id: fixed
+        resizable: false
+        rows: 2
+        columns: [{ label: a }, { label: b }]
+        cells:
+          - text: a{i}
+          - text: b{i}
+          - text: dropped
+      - table: Short
+        rows: 1
+        columns: [{ label: a }, { label: b }]
+        cells:
+          - text: only
+)";
+  const LoadResult r = fresh_load(doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *t = find(r.root, Kind::Table);
+  ASSERT_NE(t, nullptr);
+  EXPECT_EQ(t->id, "results");
+  EXPECT_EQ(t->bind, "search.sort");
+  EXPECT_EQ(t->on, "(state-set \"req.search\" \"1\")");
+  ASSERT_TRUE(t->table);
+  EXPECT_EQ(t->table->rows, "(state-get \"search.count\")");
+  ASSERT_EQ(t->table->columns.size(), 4u);
+  EXPECT_EQ(t->table->columns[0].label, "");
+  EXPECT_EQ(t->table->columns[0].sort, "") << "no sort: key: its header doesn't sort";
+  EXPECT_EQ(t->table->columns[0].width.unit, Unit::Px);
+  EXPECT_EQ(t->table->columns[0].width.value, 64.0f);
+  EXPECT_EQ(t->table->columns[1].label, "name");
+  EXPECT_EQ(t->table->columns[1].sort, "name");
+  EXPECT_EQ(t->table->columns[2].width.unit, Unit::Percent);
+  EXPECT_EQ(t->table->columns[2].width.value, 40.0f);
+  EXPECT_EQ(t->table->columns[3].width.unit, Unit::Auto);
+  // The grid the columns make: one track a column, resizable by default, with its header row.
+  EXPECT_EQ(t->layout.kind, LayoutKind::Grid);
+  ASSERT_EQ(t->layout.col_widths.size(), 4u);
+  EXPECT_EQ(t->layout.col_widths[1].unit, Unit::Px);
+  EXPECT_EQ(t->layout.col_widths[1].value, 232.0f);
+  EXPECT_TRUE(t->layout.resizable);
+  EXPECT_TRUE(t->layout.header_row);
+  EXPECT_EQ(t->layout.borders, BorderShow::Inner);
+  // The cells, one per column, their {i} left for the walk to make the row.
+  ASSERT_EQ(t->children.size(), 4u);
+  EXPECT_EQ(t->children[0].kind, Kind::Button);
+  EXPECT_EQ(t->children[0].label, "Open");
+  EXPECT_NE(t->children[0].on.find("search.res.packages.{i}.name"), std::string::npos);
+  EXPECT_EQ(t->children[1].kind, Kind::Text);
+  EXPECT_EQ(t->children[1].bind, "search.res.packages.{i}.name");
+  EXPECT_FALSE(has_warning(r, "table 'results'")) << ::testing::PrintToString(r.warnings);
+
+  const Widget *win = find(r.root, Kind::Window);
+  ASSERT_NE(win, nullptr);
+  ASSERT_EQ(win->children.size(), 3u);
+  const Widget *fixed = &win->children[1];
+  ASSERT_EQ(fixed->id, "fixed");
+  EXPECT_FALSE(fixed->layout.resizable);
+  EXPECT_EQ(fixed->table->rows, "2");
+  ASSERT_EQ(fixed->children.size(), 2u) << "the extra cell is dropped";
+  EXPECT_EQ(fixed->children[1].label, "b{i}");
+  EXPECT_TRUE(has_warning(r, "table 'fixed' has 3 cells: for 2 columns: — the extra cells are "
+                             "dropped"));
+  EXPECT_TRUE(has_warning(r, "table 'Short' has 1 cells: for 2 columns: — the missing cells are "
+                             "empty"));
+  const Widget *shrt = find(r.root, Kind::Table, "Short");
+  ASSERT_NE(shrt, nullptr) << "table: <label> is its short form";
+  EXPECT_EQ(shrt->children.size(), 1u);
+  EXPECT_TRUE(r.schema_issues.empty()) << ::testing::PrintToString(r.warnings);
+  EXPECT_TRUE(is_builtin_widget_type("table")) << "so requires: and (has? \"table\") see it";
+}
+
+// A table with no columns: or no rows: says so; a cell's own repeat: is dropped (rows: repeats).
+TEST(AriadneLoader, TableWidgetWarnings) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: 3.4.0 }
+windows:
+  - window: W
+    children:
+      - type: table
+        id: empty
+      - type: table
+        id: rep
+        rows: 3
+        columns: [{ label: a }]
+        cells:
+          - text: x{i}
+            repeat: 2
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(has_warning(r, "table 'empty' has no columns:"));
+  EXPECT_TRUE(has_warning(r, "table 'empty' has no rows:"));
+  EXPECT_TRUE(has_warning(r, "table 'rep': a cell's repeat: is ignored"));
+  const Widget *w = find(r.root, Kind::Window);
+  ASSERT_NE(w, nullptr);
+  ASSERT_EQ(w->children.size(), 2u);
+  ASSERT_EQ(w->children[1].children.size(), 1u);
+  EXPECT_TRUE(w->children[1].children[0].repeat.empty());
+}
+
 TEST(AriadneLoader, InputTextAndInputInt) {
   SKIP_WITHOUT_YAML();
   const char *doc = R"(
@@ -780,10 +933,12 @@ windows:
   ASSERT_EQ(win->children.size(), 5u);
   EXPECT_EQ(win->children[3].kind, Kind::Spinner) << "a bare spinner";
   EXPECT_EQ(win->children[3].label, "");
-  ASSERT_EQ(r.warnings.size(), 1u);
-  EXPECT_NE(r.warnings[0].find("spinner 'Odd': glyphs 'emoji' is not braille or ascii"),
+  const std::vector<std::string> warnings = loader_warnings(r);
+  ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_NE(warnings[0].find("spinner 'Odd': glyphs 'emoji' is not braille or ascii"),
             std::string::npos)
-      << r.warnings[0];
+      << warnings[0];
+  EXPECT_TRUE(has_schema_issue(r, "/windows/0/children/4/glyphs"));
 }
 
 // text_view: a scrollable text buffer (height, follow, wrap, on_top); message_input: a field to
@@ -848,10 +1003,13 @@ windows:
   EXPECT_TRUE(odd->multiline) << "multi-line by default";
   EXPECT_EQ(odd->max_lines, 4);
   EXPECT_EQ(odd->send, "") << "no send button by default";
-  ASSERT_EQ(r.warnings.size(), 2u);
-  EXPECT_NE(r.warnings[0].find("message_input 'Odd' has no on:"), std::string::npos)
-      << r.warnings[0];
-  EXPECT_NE(r.warnings[1].find("max_lines must be >= 1"), std::string::npos) << r.warnings[1];
+  const std::vector<std::string> warnings = loader_warnings(r);
+  ASSERT_EQ(warnings.size(), 2u);
+  EXPECT_NE(warnings[0].find("message_input 'Odd' has no on:"), std::string::npos) << warnings[0];
+  EXPECT_NE(warnings[1].find("max_lines must be >= 1"), std::string::npos) << warnings[1];
+  // The schema says so too, and that a message_input has no height: (a text_view's).
+  EXPECT_TRUE(has_schema_issue(r, "/windows/0/children/3/max_lines"));
+  EXPECT_TRUE(has_schema_issue(r, "/windows/0/children/3"));
 }
 
 // radio: and radio_row: take a combo's keys (options, values, def, on) and build Kind::Radio,
@@ -1886,6 +2044,406 @@ scene:
   EXPECT_TRUE(b->fit_up_y);
 }
 
+// prototypes: and use: (gap item 6): an instance is the prototype's node with the using node's keys
+// over it (material: merged, children: after the prototype's), its {name} args filled in, its
+// mesh parts read once for every instance (hidden assets), nested prototypes expanded, and a cycle
+// or an unknown name refused with a warning.
+TEST(AriadneScene, PrototypesAndUse) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+prototypes:
+  lamp:
+    type: group
+    args: { switch: lamps.on, label: plain }
+    tags: ["{label}"]
+    children:
+      - node: pole
+        source: { box: { size: [0.2, 0.2, 5] } }
+        material: { color: [0.2, 0.2, 0.2] }
+      - node: bulb
+        source: { sphere: 0.4 }
+        transform: { position: [0, 0, 5] }
+        visible: "{switch}"
+        material: { color: [1, 0.9, 0.6], ambient: 0.5 }
+      - node: crate
+        source: { box: 1 }
+        body: static
+  shade:
+    source: { sphere: "{radius}" }
+    args: { radius: 0.5 }
+  post:
+    type: group
+    children:
+      - { node: cap, use: shade }
+  loop_a:
+    children: [{ node: inner, use: loop_b }]
+  loop_b:
+    children: [{ node: inner, use: loop_a }]
+scene:
+  nodes:
+    - node: lamp_a
+      use: lamp
+      transform: { position: [1, 2, 3] }
+    - node: lamp_b
+      use: lamp
+      args: { switch: lamps.north, label: north }
+      children:
+        - { node: sign, source: { box: 0.3 } }
+    - { node: big_shade, use: shade, args: { radius: 2 }, material: { color: [0, 1, 0] } }
+    - { node: one_post, use: post }
+    - { node: own_mesh, use: lamp, source: { box: 3 }, type: geometry }
+    - { node: nowhere, use: missing }
+    - { node: looped, use: loop_a }
+scenes:
+  - scene: other
+    nodes:
+      - { node: lamp_c, use: lamp }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+
+  const SceneNode *a = find_scene_node(r.scene.nodes, "lamp_a");
+  ASSERT_NE(a, nullptr);
+  EXPECT_EQ(a->type, "group");
+  EXPECT_FLOAT_EQ(a->position[0], 1.0f);
+  EXPECT_FLOAT_EQ(a->position[2], 3.0f);
+  ASSERT_EQ(a->children.size(), 3u);
+  EXPECT_EQ(a->children[0].id, "pole");
+  EXPECT_EQ(a->children[1].visible_bind, "lamps.on"); // the arg's default
+  ASSERT_EQ(a->tags.size(), 1u);
+  EXPECT_EQ(a->tags[0], "plain");
+
+  // The meshes every instance shares: a hidden asset per part, read once.
+  EXPECT_EQ(a->children[0].source_asset, "prototype:lamp/0");
+  EXPECT_EQ(a->children[1].source_asset, "prototype:lamp/1");
+  EXPECT_TRUE(a->children[2].source_asset.empty()); // a part with a body keeps its own primitive
+  EXPECT_EQ(a->children[2].source_primitive, "box");
+  EXPECT_TRUE(a->children[2].body.present);
+  EXPECT_FLOAT_EQ(a->children[1].color[0], 1.0f); // the part's other keys are its own still
+  EXPECT_FLOAT_EQ(a->children[1].ambient, 0.5f);
+
+  const SceneNode *b = find_scene_node(r.scene.nodes, "lamp_b");
+  ASSERT_NE(b, nullptr);
+  ASSERT_EQ(b->children.size(), 4u); // the prototype's three, then its own
+  EXPECT_EQ(b->children[1].visible_bind, "lamps.north");
+  EXPECT_EQ(b->children[0].source_asset, "prototype:lamp/0"); // the same asset as lamp_a's
+  EXPECT_EQ(b->children[3].id, "sign");
+  EXPECT_EQ(b->children[3].source_primitive, "box"); // the use site's own part: not shared
+  ASSERT_EQ(b->tags.size(), 1u);
+  EXPECT_EQ(b->tags[0], "north");
+  EXPECT_FALSE(b->has_transform);
+
+  // A token in a part's source: each instance reads its own, with its own radius.
+  const SceneNode *s = find_scene_node(r.scene.nodes, "big_shade");
+  ASSERT_NE(s, nullptr);
+  EXPECT_TRUE(s->source_asset.empty());
+  EXPECT_EQ(s->source_primitive, "sphere");
+  EXPECT_FLOAT_EQ(s->sphere_radius, 2.0f);
+  EXPECT_FLOAT_EQ(s->color[1], 1.0f); // the use site's material
+
+  // Nested: post's cap is a shade, with shade's default radius.
+  const SceneNode *cap = find_scene_node(r.scene.nodes, "cap");
+  ASSERT_NE(cap, nullptr);
+  EXPECT_EQ(cap->source_primitive, "sphere");
+  EXPECT_FLOAT_EQ(cap->sphere_radius, 0.5f);
+
+  // A source of the use site's own replaces the prototype's root mesh, and is not shared.
+  const SceneNode *own = find_scene_node(r.scene.nodes, "own_mesh");
+  ASSERT_NE(own, nullptr);
+  EXPECT_EQ(own->type, "geometry");
+  EXPECT_EQ(own->source_primitive, "box");
+  EXPECT_TRUE(own->source_asset.empty());
+  EXPECT_EQ(own->children.size(), 3u);
+
+  EXPECT_TRUE(has_warning(r, "'nowhere': use: 'missing' names no prototype"));
+  EXPECT_NE(find_scene_node(r.scene.nodes, "nowhere"), nullptr); // parsed as written
+  EXPECT_TRUE(has_warning(r, "use: 'loop_a' is within itself"));
+
+  // Each shared part is one asset, in every scene.
+  const auto count = [](const std::vector<SceneAsset> &as, const std::string &id) {
+    return std::count_if(as.begin(), as.end(), [&id](const SceneAsset &x) { return x.id == id; });
+  };
+  EXPECT_EQ(count(r.scene.assets, "prototype:lamp/0"), 1);
+  EXPECT_EQ(count(r.scene.assets, "prototype:lamp/1"), 1);
+  EXPECT_EQ(count(r.scene.assets, "prototype:lamp/2"), 0);
+  ASSERT_EQ(r.scenes.size(), 1u);
+  EXPECT_EQ(count(r.scenes[0].assets, "prototype:lamp/0"), 1);
+  for (const SceneAsset &x : r.scene.assets)
+    if (x.id == "prototype:lamp/1") {
+      EXPECT_EQ(x.source.source_primitive, "sphere");
+      EXPECT_FLOAT_EQ(x.source.sphere_radius, 0.4f);
+    }
+  const SceneNode *c = find_scene_node(r.scenes[0].nodes, "lamp_c");
+  ASSERT_NE(c, nullptr);
+  ASSERT_EQ(c->children.size(), 3u);
+  EXPECT_EQ(c->children[0].source_asset, "prototype:lamp/0");
+}
+
+// scene: animations: (gap item 7): each animation's keys and tracks, keyframes put in time order,
+// and a bad track left out with a warning.
+TEST(AriadneScene, AnimationsParsed) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - { node: door, source: { box: 1 } }
+  animations:
+    - animation: swing
+      loop: pingpong
+      autoplay: false
+      speed: 0.5
+      duration: 4
+      tracks:
+        - node: door
+          key: rotation
+          interpolation: smooth
+          keys: [[2, [0, 0, 90]], [0, [0, 0, 0]]]
+        - { state: door.angle, interpolation: step, keys: [[0, 0], [2, 90]] }
+        - { node: door, key: wobble, keys: [[0, 1]] }
+        - { node: door, key: position, keys: [[0, [1, 2]]] }
+        - { node: door, state: x, key: scale, keys: [[0, [1, 1, 1]]] }
+        - { state: a.b, keys: [[0, 1], [1, [1, 2]]] }
+    - { animation: spin, loop: true, tracks: [{ node: door, key: opacity, keys: [[0, 1], [1, 0]] }] }
+    - { animation: "bad.id", tracks: [] }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.scene.animations.size(), 2u);
+  const SceneAnimation &s = r.scene.animations[0];
+  EXPECT_EQ(s.id, "swing");
+  EXPECT_EQ(s.loop, SceneAnimation::loop_mode::pingpong);
+  EXPECT_FALSE(s.autoplay);
+  EXPECT_DOUBLE_EQ(s.speed, 0.5);
+  EXPECT_DOUBLE_EQ(s.length(), 4.0); // its duration, not its last key's 2
+  ASSERT_EQ(s.tracks.size(), 2u);    // four bad tracks left out
+  const SceneAnimationTrack &rot = s.tracks[0];
+  EXPECT_EQ(rot.node, "door");
+  EXPECT_EQ(rot.key, "rotation");
+  EXPECT_EQ(rot.interpolation, SceneAnimationTrack::interp::smooth);
+  ASSERT_EQ(rot.times.size(), 2u);
+  EXPECT_DOUBLE_EQ(rot.times[0], 0.0); // in time order
+  EXPECT_DOUBLE_EQ(rot.values[1][2], 90.0);
+  EXPECT_EQ(s.tracks[1].state, "door.angle");
+  EXPECT_EQ(s.tracks[1].interpolation, SceneAnimationTrack::interp::step);
+  EXPECT_TRUE(has_warning(r, "track 2: a node's key: is position, rotation"));
+  EXPECT_TRUE(has_warning(r, "track 3: keys: is a list of [seconds, value] with the value 3"));
+  EXPECT_TRUE(
+      has_warning(r, "track 4: names a node: (with a key: or a clip:) or a state:, one of them"));
+  EXPECT_TRUE(has_warning(r, "track 5: keys: is a list of [seconds, value] with the value one"));
+  const SceneAnimation &spin = r.scene.animations[1];
+  EXPECT_EQ(spin.loop, SceneAnimation::loop_mode::loop);
+  EXPECT_TRUE(spin.autoplay);
+  EXPECT_DOUBLE_EQ(spin.length(), 1.0);
+  EXPECT_TRUE(has_warning(r, "scene animation 'bad.id': its animation: name is a key segment"));
+}
+
+// sample_track: the first value before the first key, the last after the last; linear, step and
+// smooth between (smooth flat at the ends, so a two-key track eases in and out).
+TEST(AriadneScene, AnimationTrackSampling) {
+  SceneAnimationTrack tr;
+  tr.times = {1.0, 3.0, 5.0};
+  tr.values = {{0.0, 10.0}, {4.0, 10.0}, {0.0, 20.0}};
+  std::vector<double> v;
+  sample_track(tr, 0.0, v);
+  ASSERT_EQ(v.size(), 2u);
+  EXPECT_DOUBLE_EQ(v[0], 0.0);
+  sample_track(tr, 9.0, v);
+  EXPECT_DOUBLE_EQ(v[1], 20.0);
+  sample_track(tr, 2.0, v);
+  EXPECT_DOUBLE_EQ(v[0], 2.0); // halfway, linear
+  sample_track(tr, 4.5, v);
+  EXPECT_DOUBLE_EQ(v[1], 17.5);
+  tr.interpolation = SceneAnimationTrack::interp::step;
+  sample_track(tr, 2.9, v);
+  EXPECT_DOUBLE_EQ(v[0], 0.0);
+  sample_track(tr, 3.0, v);
+  EXPECT_DOUBLE_EQ(v[0], 4.0);
+  tr.interpolation = SceneAnimationTrack::interp::smooth;
+  sample_track(tr, 3.0, v); // through every key
+  EXPECT_DOUBLE_EQ(v[0], 4.0);
+  sample_track(tr, 2.0, v); // eases out of the first key: 0 tangent at 1, (0 - 0) / 4 at 3
+  EXPECT_DOUBLE_EQ(v[0], 2.0);
+  SceneAnimationTrack two;
+  two.interpolation = SceneAnimationTrack::interp::smooth;
+  two.times = {0.0, 1.0};
+  two.values = {{0.0}, {1.0}};
+  sample_track(two, 0.25, v);
+  EXPECT_NEAR(v[0], 0.15625, 1e-12); // smoothstep: 3u^2 - 2u^3
+  SceneAnimationTrack none;
+  sample_track(none, 1.0, v);
+  EXPECT_TRUE(v.empty());
+}
+
+// advance_animation: once stops at either end, loop wraps, pingpong turns back; a paused or
+// zero-length animation holds.
+TEST(AriadneScene, AnimationPlayback) {
+  SceneAnimation a;
+  a.duration = 2.0;
+  SceneAnimationPlayhead h;
+  advance_animation(a, 1.0, 0.5, h);
+  EXPECT_DOUBLE_EQ(h.time, 0.5);
+  advance_animation(a, 1.0, 5.0, h);
+  EXPECT_DOUBLE_EQ(h.time, 2.0);
+  EXPECT_FALSE(h.playing); // once: stopped at the end
+  advance_animation(a, 1.0, 1.0, h);
+  EXPECT_DOUBLE_EQ(h.time, 2.0); // and holds while stopped
+  h.playing = true;
+  advance_animation(a, -2.0, 0.5, h); // backwards
+  EXPECT_DOUBLE_EQ(h.time, 1.0);
+  advance_animation(a, -2.0, 1.0, h);
+  EXPECT_DOUBLE_EQ(h.time, 0.0);
+  EXPECT_FALSE(h.playing);
+
+  a.loop = SceneAnimation::loop_mode::loop;
+  h = SceneAnimationPlayhead{};
+  advance_animation(a, 1.0, 5.5, h);
+  EXPECT_DOUBLE_EQ(h.time, 1.5);
+  EXPECT_TRUE(h.playing);
+  advance_animation(a, -1.0, 2.0, h);
+  EXPECT_DOUBLE_EQ(h.time, 1.5);
+
+  a.loop = SceneAnimation::loop_mode::pingpong;
+  h = SceneAnimationPlayhead{};
+  advance_animation(a, 1.0, 2.5, h); // there, and half a second back
+  EXPECT_DOUBLE_EQ(h.time, 1.5);
+  EXPECT_FALSE(h.forward);
+  advance_animation(a, 1.0, 2.0, h); // back to 0, and half a second out again
+  EXPECT_DOUBLE_EQ(h.time, 0.5);
+  EXPECT_TRUE(h.forward);
+
+  SceneAnimation empty;
+  h = SceneAnimationPlayhead{};
+  advance_animation(empty, 1.0, 1.0, h);
+  EXPECT_DOUBLE_EQ(h.time, 0.0);
+}
+
+// A clip: track (gap item 8) names a node and its model's clip, with no key or keys; one with no
+// node is left out, and one with keys or a state: keeps the clip and says the rest is not used.
+TEST(AriadneScene, AnimationClipTracks) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - { node: robot, source: { file: robot.glb } }
+  animations:
+    - animation: walk
+      loop: true
+      tracks:
+        - { node: robot, clip: walk }
+        - { node: robot, clip: 2, keys: [[0, 1]] }
+        - { state: a.b, clip: wave }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.scene.animations.size(), 1u);
+  const SceneAnimation &a = r.scene.animations[0];
+  ASSERT_EQ(a.tracks.size(), 2u);
+  EXPECT_EQ(a.tracks[0].node, "robot");
+  EXPECT_EQ(a.tracks[0].clip, "walk");
+  EXPECT_TRUE(a.tracks[0].key.empty());
+  EXPECT_TRUE(a.tracks[0].times.empty());
+  EXPECT_EQ(a.tracks[1].clip, "2");
+  EXPECT_TRUE(a.tracks[1].times.empty()); // its keys are not used
+  EXPECT_DOUBLE_EQ(a.length(), 0.0);      // the clip's length is known once the scene reads it
+  EXPECT_TRUE(has_warning(r, "track 1: a clip: track plays the node's model's clip"));
+  EXPECT_TRUE(has_warning(r, "track 2: a clip: plays a node's model's clip, and names no node:"));
+}
+
+// material: { pbr: ... } and the scene's environment: (gap item 5): every key read, defaults kept,
+// a bad value clamped or left out with a warning, and the Phong keys beside pbr: warned about.
+TEST(AriadneScene, PbrMaterialAndEnvironment) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+scene:
+  environment: { sky: [0.6, 0.7, 0.9], ground: [0.1, 0.1, 0.1] }
+  nodes:
+    - node: car
+      source: { box: 1 }
+      material:
+        color: [0.8, 0.1, 0.1]
+        pbr: { metallic: 0.9, roughness: 0.3, emissive: [1, 0.5, 0], coat: { strength: 1, roughness: 0.1 } }
+    - node: plain
+      source: { box: 1 }
+      material: { pbr: true }
+    - node: off
+      source: { box: 1 }
+      material: { pbr: false, specular: 0.5 }
+    - node: bad
+      source: { box: 1 }
+      material: { specular: 0.5, pbr: { metallic: 1.5, roughness: x, emissive: [1, 2], coat: 0.4 } }
+    - node: phong
+      source: { box: 1 }
+      material: { color: [1, 1, 1] }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const SceneNode *car = find_scene_node(r.scene.nodes, "car");
+  ASSERT_NE(car, nullptr);
+  EXPECT_TRUE(car->has_pbr);
+  EXPECT_FLOAT_EQ(car->pbr_metallic, 0.9f);
+  EXPECT_FLOAT_EQ(car->pbr_roughness, 0.3f);
+  EXPECT_FLOAT_EQ(car->pbr_emissive[0], 1.0f);
+  EXPECT_FLOAT_EQ(car->pbr_emissive[1], 0.5f);
+  EXPECT_FLOAT_EQ(car->pbr_emissive[2], 0.0f);
+  EXPECT_FLOAT_EQ(car->pbr_coat, 1.0f);
+  EXPECT_FLOAT_EQ(car->pbr_coat_roughness, 0.1f);
+  EXPECT_FLOAT_EQ(car->color[0], 0.8f); // still the base colour
+
+  const SceneNode *plain = find_scene_node(r.scene.nodes, "plain");
+  ASSERT_NE(plain, nullptr);
+  EXPECT_TRUE(plain->has_pbr);
+  EXPECT_FLOAT_EQ(plain->pbr_metallic, 0.0f);
+  EXPECT_FLOAT_EQ(plain->pbr_roughness, 0.5f);
+  EXPECT_FLOAT_EQ(plain->pbr_emissive[0], 0.0f);
+  EXPECT_FLOAT_EQ(plain->pbr_coat, 0.0f);
+
+  const SceneNode *off = find_scene_node(r.scene.nodes, "off");
+  ASSERT_NE(off, nullptr);
+  EXPECT_FALSE(off->has_pbr);
+  EXPECT_TRUE(off->has_specular);
+  EXPECT_FALSE(has_warning(r, "'off': material.pbr shades it physically"));
+
+  const SceneNode *bad = find_scene_node(r.scene.nodes, "bad");
+  ASSERT_NE(bad, nullptr);
+  EXPECT_TRUE(bad->has_pbr);
+  EXPECT_FLOAT_EQ(bad->pbr_metallic, 1.0f);    // clamped
+  EXPECT_FLOAT_EQ(bad->pbr_roughness, 0.5f);   // not a number: the default
+  EXPECT_FLOAT_EQ(bad->pbr_emissive[0], 0.0f); // two channels: not used
+  EXPECT_FLOAT_EQ(bad->pbr_coat, 0.4f);
+  EXPECT_FLOAT_EQ(bad->pbr_coat_roughness, 0.0f);
+  EXPECT_TRUE(has_warning(r, "'bad': material.pbr.metallic is 0..1, not 1.5"));
+  EXPECT_TRUE(has_warning(r, "'bad': material.pbr.roughness is a number 0..1"));
+  EXPECT_TRUE(has_warning(r, "'bad': material.pbr.emissive is a colour"));
+  EXPECT_TRUE(has_warning(r, "'bad': material.pbr shades it physically"));
+
+  const SceneNode *phong = find_scene_node(r.scene.nodes, "phong");
+  ASSERT_NE(phong, nullptr);
+  EXPECT_FALSE(phong->has_pbr);
+
+  EXPECT_TRUE(r.scene.has_environment);
+  EXPECT_FALSE(r.scene.environment_off);
+  EXPECT_FLOAT_EQ(r.scene.environment_sky[2], 0.9f);
+  EXPECT_FLOAT_EQ(r.scene.environment_horizon[0], 0.42f); // unset: the default
+  EXPECT_FLOAT_EQ(r.scene.environment_ground[1], 0.1f);
+
+  for (const char *spelling : {"false", "none", "true", "[1, 2]"}) {
+    LoadResult e = fresh_load(std::string(R"(
+meta: { min_libcvc: "0.0.0" }
+scene:
+  environment: )") + spelling +
+                              R"(
+  nodes:
+    - node: n
+      source: { box: 1 }
+)");
+    ASSERT_TRUE(e.ok) << e.error;
+    const std::string s = spelling;
+    EXPECT_EQ(e.scene.has_environment, s != "[1, 2]") << s;
+    EXPECT_EQ(e.scene.environment_off, s == "false" || s == "none") << s;
+    EXPECT_EQ(has_warning(e, "scene environment is"), s == "[1, 2]") << s;
+  }
+}
+
 // A volren/volslice volume declared as the signed distance field of a MESH:
 // source: { sdf: { mesh: <uri>, dim: N } } — no pre-baked volume asset.
 TEST(AriadneScene, VolumeSdfMeshSource) {
@@ -2486,6 +3044,7 @@ scene:
 )");
   ASSERT_TRUE(r.ok) << r.error;
   EXPECT_EQ(r.scene.clock.hz, 60.0);
+  EXPECT_TRUE(r.schema_issues.empty()) << "the schema takes hz too";
   for (const char *bad : {"7", "241", "59.5", "-60", "fast"}) {
     LoadResult b = fresh_load(
         std::string("meta: { min_libcvc: \"0.0.0\" }\nscene:\n  clock: { hz: ") + bad + " }\n");
@@ -2495,6 +3054,34 @@ scene:
     for (const std::string &w : b.warnings)
       warned = warned || w.find("clock: hz") != std::string::npos;
     EXPECT_TRUE(warned) << bad << ": a rate it cannot run at is said";
+    EXPECT_TRUE(has_schema_issue(b, "/scene/clock/hz")) << bad;
+  }
+}
+
+// How far the world may fall behind its clock: clock: { max_lag } takes seconds, more than 0 and
+// at most cvc::kSimCatchupMax; anything else is a warning, and the clock keeps its catch-up.
+TEST(AriadneScene, ClockBlockTakesAMaxLag) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+scene:
+  clock: { max_lag: 0.5 }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.scene.clock.max_lag, 0.5);
+  LoadResult unset = fresh_load("meta: { min_libcvc: \"0.0.0\" }\nscene:\n  clock: {}\n");
+  ASSERT_TRUE(unset.ok) << unset.error;
+  EXPECT_EQ(unset.scene.clock.max_lag, 0.0) << "unset: the host's catch-up";
+  for (const char *bad : {"0", "-0.25", "11", "slow"}) {
+    LoadResult b =
+        fresh_load(std::string("meta: { min_libcvc: \"0.0.0\" }\nscene:\n  clock: { max_lag: ") +
+                   bad + " }\n");
+    ASSERT_TRUE(b.ok) << b.error;
+    EXPECT_EQ(b.scene.clock.max_lag, 0.0) << bad;
+    bool warned = false;
+    for (const std::string &w : b.warnings)
+      warned = warned || w.find("clock: max_lag") != std::string::npos;
+    EXPECT_TRUE(warned) << bad << ": a lag it cannot use is said";
   }
 }
 
@@ -3046,6 +3633,36 @@ scene:
   EXPECT_EQ(scene_node_instance(r.scene.nodes[0], 2).material_texture_stream, "fog.tile2");
 }
 
+// A node's on_pick: is its own (not a custom type's prop), at any depth, and a copy's names it.
+TEST(AriadneScene, OnPickParsedOntoNodeAndCopies) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - node: shelf
+      on_pick: shelf_clicked
+      children:
+        - node: jar
+          source: { box: 1 }
+    - node: crate_{i}
+      repeat: 3
+      source: { box: 1 }
+      on_pick: (state-set "selected" "crate_{i}")
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w;
+  ASSERT_EQ(r.scene.nodes.size(), 2u);
+  EXPECT_EQ(r.scene.nodes[0].on_pick, "shelf_clicked");
+  EXPECT_EQ(r.scene.nodes[0].props.find("on_pick"), nullptr);
+  ASSERT_EQ(r.scene.nodes[0].children.size(), 1u);
+  EXPECT_EQ(r.scene.nodes[0].children[0].on_pick, "");
+  EXPECT_EQ(r.scene.nodes[1].on_pick, "(state-set \"selected\" \"crate_{i}\")");
+  EXPECT_EQ(scene_node_instance(r.scene.nodes[1], 2).on_pick,
+            "(state-set \"selected\" \"crate_2\")");
+}
+
 // A copy has no body and no world (both are built once from the declared nodes), and a nested
 // repeat: cannot see the outer index: each is said, not silent.
 TEST(AriadneScene, RepeatDropsBodiesAndWarnsNested) {
@@ -3199,9 +3816,11 @@ windows:
 
 // A document nested 40 levels deep, each level a unit included with args (a feed's window, view,
 // profile, card list, card, media grid, tile, ... and more), loads, and a terminal draws its
-// innermost widget. Loading and drawing recurse once a level: at Windows' default 1 MB main-thread
-// stack about 15 levels overflowed it (0xC00000FD), so the hosts and these tests link with 8 MB
-// there, as Linux has (CMake/CvcHostStack.cmake).
+// innermost widget. Loading recurses once a level (drawing no longer does:
+// ariadne_deep_nesting_test). It took about 100 KB of stack a level, and at Windows' default 1 MB
+// main-thread stack about 15 levels overflowed it (0xC00000FD), so the hosts and these tests link
+// with 8 MB there, as Linux has (CMake/CvcHostStack.cmake); it takes about 1 KB now, and a document
+// nests at most kMaxNesting levels (§6.7: this one is 82).
 TEST(AriadneLoader, ADocumentNested40DeepThroughIncludesLoadsAndDraws) {
   SKIP_WITHOUT_YAML();
   constexpr int kDepth = 40;
@@ -3251,6 +3870,204 @@ TEST(AriadneLoader, ADocumentNested40DeepThroughIncludesLoadsAndDraws) {
   rt.set_root(std::move(r.root));
   const std::string screen = b.render_to_string(rt, 60, 0);
   EXPECT_NE(screen.find("deepest " + std::to_string(kDepth - 1)), std::string::npos) << screen;
+}
+
+// ---- §6.7 how deep a document nests ------------------------------------------------------------
+//
+// Each widget is a level, and so is each include: and load: entry: the unit's or the fragment's
+// widgets go on a level below it. A document whose deepest widget is at kMaxNesting loads; one a
+// level deeper fails, its error at the first widget past the limit.
+
+// The 1-based number of the first line of `doc` that holds `needle` (0 when none does).
+int line_of(const std::string &doc, const std::string &needle) {
+  const std::size_t at = doc.find(needle);
+  return at == std::string::npos
+             ? 0
+             : 1 + static_cast<int>(std::count(doc.begin(), doc.begin() + at, '\n'));
+}
+
+// `inner` inside `n` groups written out inline, in flow style (each a level).
+std::string inline_groups(std::size_t n, const std::string &inner) {
+  std::string s;
+  for (std::size_t i = 0; i < n; ++i)
+    s += "{type: group, children: [";
+  s += inner;
+  for (std::size_t i = 0; i < n; ++i)
+    s += "]}";
+  return s;
+}
+
+// Units u0..u<units>: each but the last a group around an include: of the next, the last a group
+// around `groups` groups written inline around a text. The window's include: of u0 is level 1, so
+// the text is at level 2 * units + 3 + groups.
+std::string plain_nesting_doc(std::size_t units, std::size_t groups) {
+  std::string doc = "meta: { min_libcvc: \"0.0.0\" }\nwindows:\n  - include: u0\nunits:\n";
+  for (std::size_t i = 0; i < units; ++i)
+    doc += "  u" + std::to_string(i) + ": {type: group, children: [{include: u" +
+           std::to_string(i + 1) + "}]}\n";
+  doc += "  u" + std::to_string(units) + ": {type: group, children: [" +
+         inline_groups(groups, "{text: deepest}") + "]}\n";
+  return doc;
+}
+
+TEST(AriadneLoader, NestingLimitCountsPlainChildren) {
+  SKIP_WITHOUT_YAML();
+  // 30 units, then 193 groups inline: the text at 2 * 30 + 3 + 193 = 256. (One document's widgets
+  // alone cannot nest 256 deep: yaml-cpp parses at most about 500 levels of YAML, two a widget.)
+  ASSERT_EQ(kMaxNesting, 256u);
+  LoadResult r = fresh_load(plain_nesting_doc(30, 193));
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_NE(find(r.root, Kind::Text, "deepest"), nullptr);
+
+  // A group more: the text is at 257, refused where it is written in the unit.
+  const std::string doc = plain_nesting_doc(30, 194);
+  r = fresh_load(doc);
+  ASSERT_FALSE(r.ok);
+  EXPECT_TRUE(r.root.children.empty());
+  EXPECT_NE(r.error.find("a widget nested deeper than 256 levels"), std::string::npos) << r.error;
+  EXPECT_NE(r.error.find("with 31 include: and 0 load: on the way"), std::string::npos) << r.error;
+  EXPECT_EQ(r.error.find("by way of"), std::string::npos) << r.error; // all in the one document
+  const int line = line_of(doc, "  u30:");
+  const std::string row = doc.substr(doc.find("  u30:"));
+  const int column = 1 + static_cast<int>(row.find("{text: deepest}"));
+  EXPECT_EQ(r.error_source, "");
+  EXPECT_EQ(r.error_line, line);
+  EXPECT_EQ(r.error_column, column);
+  EXPECT_EQ(
+      r.error.rfind("ari: line " + std::to_string(line) + ":" + std::to_string(column) + ": ", 0),
+      0u)
+      << r.error;
+}
+
+// AriadneDeepNesting's include chain: units level0..level<n-1>, each a group around an include: of
+// the next, the last a group around a text, in a window: the text is at 2 * n + 2.
+std::string include_nesting_doc(std::size_t n) {
+  std::string doc = "meta: { min_libcvc: \"0.0.0\" }\nunits:\n";
+  for (std::size_t i = 0; i < n; ++i) {
+    doc += "  level" + std::to_string(i) + ":\n    type: group\n    children:\n";
+    if (i + 1 < n)
+      doc += "      - include: level" + std::to_string(i + 1) + "\n";
+    else
+      doc += "      - text: deepest\n";
+  }
+  return doc + "windows:\n  - window: Deep\n    children:\n      - include: level0\n";
+}
+
+TEST(AriadneLoader, NestingLimitCountsIncludes) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(include_nesting_doc(127)); // the text at 256
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_NE(find(r.root, Kind::Text, "deepest"), nullptr);
+
+  // 128 units: level127's group is at 257, refused at the unit's top in its template.
+  const std::string doc = include_nesting_doc(128);
+  r = fresh_load(doc);
+  ASSERT_FALSE(r.ok);
+  EXPECT_NE(r.error.find("a widget nested deeper than 256 levels"), std::string::npos) << r.error;
+  EXPECT_NE(r.error.find("with 128 include: and 0 load: on the way"), std::string::npos) << r.error;
+  EXPECT_EQ(r.error_line, line_of(doc, "  level127:") + 1); // its `type: group`
+  EXPECT_EQ(r.error_column, 5);
+}
+
+// Fragments level0.ari (the document) .. level<loads>.ari in a directory of their own: each holds
+// 15 groups written inline, around a load: of the next (the 16th level), and the last `last`
+// groups around a text. So the text is at 16 * loads + last + 1.
+struct LoadChain {
+  std::filesystem::path dir;
+  LoadChain(int loads, int last) {
+    dir = std::filesystem::temp_directory_path() /
+          ("ari_nesting_loads_" +
+           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    for (int i = 0; i <= loads; ++i) {
+      std::ofstream out(dir / ("level" + std::to_string(i) + ".ari"));
+      out << "meta: { min_libcvc: \"0.0.0\" }\nchildren:\n  - ";
+      out << (i < loads ? inline_groups(15, "{load: level" + std::to_string(i + 1) + ".ari}")
+                        : inline_groups(last, "{text: deepest}"))
+          << "\n";
+    }
+  }
+  ~LoadChain() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+  std::string document() const { return (dir / "level0.ari").string(); }
+};
+
+TEST(AriadneLoader, NestingLimitCountsLoads) {
+  SKIP_WITHOUT_YAML();
+  {
+    const LoadChain chain(15, 15); // the text at 16 * 15 + 15 + 1 = 256
+    const LoadResult r = fresh_load_file(chain.document());
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_NE(find(r.root, Kind::Text, "deepest"), nullptr);
+  }
+  const LoadChain chain(15, 16); // at 257
+  const LoadResult r = fresh_load_file(chain.document());
+  ASSERT_FALSE(r.ok);
+  EXPECT_NE(r.error.find("a widget nested deeper than 256 levels"), std::string::npos) << r.error;
+  EXPECT_NE(r.error.find("with 0 include: and 15 load: on the way, by way of "), std::string::npos)
+      << r.error;
+  // Each load: goes into another file, so each is named, where it is written.
+  for (int i = 0; i < 15; ++i)
+    EXPECT_NE(r.error.find("level" + std::to_string(i) + ".ari:3:" + std::to_string(5 + 25 * 15) +
+                           " load: level" + std::to_string(i + 1) + ".ari"),
+              std::string::npos)
+        << r.error;
+  // The text, in the last fragment.
+  EXPECT_EQ(std::filesystem::path(r.error_source).filename().string(), "level15.ari");
+  EXPECT_EQ(r.error_line, 3);
+  EXPECT_EQ(r.error_column, 5 + 25 * 16);
+}
+
+// A scene of a use: of p0, prototypes p0..p<n-1> each a node whose child is a use: of the next, the
+// last a node around `inline_nodes` nodes written inline, around a node named deepest: each use:
+// and each node a level, so deepest is at 2n + inline_nodes + 1.
+std::string scene_nesting_doc(std::size_t n, std::size_t inline_nodes) {
+  std::string doc = "meta: { min_libcvc: \"0.0.0\" }\nprototypes:\n";
+  for (std::size_t i = 0; i + 1 < n; ++i)
+    doc += "  p" + std::to_string(i) + ": {node: n" + std::to_string(i) + ", children: [{use: p" +
+           std::to_string(i + 1) + "}]}\n";
+  std::string inner = "{node: deepest}";
+  for (std::size_t i = inline_nodes; i > 0; --i)
+    inner = "{node: c" + std::to_string(i - 1) + ", children: [" + inner + "]}";
+  doc += "  p" + std::to_string(n - 1) + ": {node: last, children: [" + inner + "]}\n";
+  return doc + "scene:\n  nodes: [{use: p0}]\n";
+}
+
+TEST(AriadneLoader, NestingLimitCountsSceneNodesAndUses) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(scene_nesting_doc(100, 55)); // deepest at 2 * 100 + 55 + 1 = 256
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_NE(find_scene_node(r.scene.nodes, "deepest"), nullptr);
+
+  // A node more: deepest is at 257, refused where it is written, in the last prototype.
+  const std::string doc = scene_nesting_doc(100, 56);
+  r = fresh_load(doc);
+  ASSERT_FALSE(r.ok);
+  EXPECT_TRUE(r.scene.nodes.empty());
+  EXPECT_NE(r.error.find("a scene node nested deeper than 256 levels"), std::string::npos)
+      << r.error;
+  EXPECT_NE(r.error.find("each scene node and use: a level"), std::string::npos) << r.error;
+  EXPECT_NE(r.error.find("with 100 use: on the way"), std::string::npos) << r.error;
+  const int line = line_of(doc, "  p99:");
+  const std::string row = doc.substr(doc.find("  p99:"));
+  EXPECT_EQ(r.error_source, "");
+  EXPECT_EQ(r.error_line, line);
+  EXPECT_EQ(r.error_column, 1 + static_cast<int>(row.find("{node: deepest}")));
+}
+
+// A scenes: entry's tree counts the same.
+TEST(AriadneLoader, NestingLimitCountsEveryScene) {
+  SKIP_WITHOUT_YAML();
+  std::string doc = scene_nesting_doc(120, 16); // deepest at 257
+  doc.replace(doc.find("scene:\n  nodes:"), 15, "scenes:\n  - scene: deep\n    nodes:");
+  const LoadResult r = fresh_load(doc);
+  ASSERT_FALSE(r.ok);
+  EXPECT_TRUE(r.scenes.empty());
+  EXPECT_NE(r.error.find("a scene node nested deeper than 256 levels"), std::string::npos)
+      << r.error;
+  EXPECT_EQ(r.error_line, line_of(doc, "  p119:"));
 }
 
 TEST(AriadneScene, ScalarScaleIsUniform) {
@@ -3864,6 +4681,74 @@ windows: [ { window: W, children: [] } ]
 )");
   ASSERT_TRUE(r.ok) << r.error;
   EXPECT_NE(r.init_script.find("state-set"), std::string::npos);
+}
+
+// state: (§5.3): flattened to (path, text) in document order, every value as it is spelled.
+TEST(AriadneState, BlockFlattenedInOrder) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+state:
+  run:
+    world: data
+    crop: 600
+    ratio: 1.50
+    deep: { er: x }
+  view.camera: follow
+  /app.theme: dark
+  pos: [1, 2.5, -3]
+  none: []
+  empty:
+  quoted: "a: b"
+  flag: yes
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const StateSeeds want = {{"run.world", "data"},
+                           {"run.crop", "600"},
+                           {"run.ratio", "1.50"},
+                           {"run.deep.er", "x"},
+                           {"view.camera", "follow"},
+                           {"/app.theme", "dark"},
+                           {"pos", "1,2.5,-3"},
+                           {"none", ""},
+                           {"empty", ""},
+                           {"quoted", "a: b"},
+                           {"flag", "yes"}};
+  EXPECT_EQ(r.state_seeds, want);
+  for (const std::string &w : r.warnings)
+    EXPECT_EQ(w.find("state:"), std::string::npos) << w;
+}
+
+TEST(AriadneState, BadEntriesWarnAndAreLeftOut) {
+  SKIP_WITHOUT_YAML();
+  LoadResult list = fresh_load("meta: { min_libcvc: \"0.0.0\" }\nstate: [a, b]\n");
+  ASSERT_TRUE(list.ok) << list.error;
+  EXPECT_TRUE(list.state_seeds.empty());
+  EXPECT_TRUE(has_warning(list, "state: is a map of state keys to their values"));
+  LoadResult none = fresh_load("meta: { min_libcvc: \"0.0.0\" }\nstate:\n");
+  ASSERT_TRUE(none.ok) << none.error;
+  EXPECT_TRUE(none.state_seeds.empty());
+  EXPECT_FALSE(has_warning(none, "state:")); // an empty block seeds nothing, and is no mistake
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+state:
+  run:
+    /abs: 1
+    ok: 2
+  a..b: 3
+  trailing.: 4
+  mixed: [1, { b: 2 }]
+  twice: { a: 1 }
+  twice.a: 2
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const StateSeeds want = {{"run.ok", "2"}, {"twice.a", "1"}, {"twice.a", "2"}};
+  EXPECT_EQ(r.state_seeds, want);
+  EXPECT_TRUE(has_warning(r, "state: 'run./abs' is not a state path"));
+  EXPECT_TRUE(has_warning(r, "state: 'a..b' is not a state path"));
+  EXPECT_TRUE(has_warning(r, "state: 'trailing.' is not a state path"));
+  EXPECT_TRUE(has_warning(r, "state: 'mixed': a list's items are scalars"));
+  EXPECT_TRUE(has_warning(r, "state: 'twice.a' is given twice — the later value is used"));
 }
 
 // tests: (`ari test`): name -> program, captured in document order and never run by the loader.
@@ -4521,13 +5406,30 @@ TEST(AriadneComponents, ShippedComponentsLoadClean) {
     EXPECT_TRUE(src.ok && fs::equivalent(fs::path(src.canonical), e.path(), eq_ec))
         << "cvc://components/" << file << " resolved to '" << src.canonical
         << "', not the source file " << e.path().string();
+    // A component that is a document of its own (shell.ari: INDEX.ari says `document: true`) is
+    // run, not imported: it loads clean as it is.
+    const std::size_t entry = index.find("file: " + file);
+    const std::size_t next = index.find("- component:", entry == std::string::npos ? 0 : entry);
+    if (entry != std::string::npos &&
+        index.substr(entry, next == std::string::npos ? std::string::npos : next - entry)
+                .find("document: true") != std::string::npos) {
+      const LoadResult d = load_file(app, e.path().string());
+      ASSERT_TRUE(d.ok) << d.error;
+      EXPECT_TRUE(d.schema_issues.empty()) << d.schema_issues.front().text();
+      for (const std::string &w : d.warnings)
+        ADD_FAILURE() << file << ": " << w;
+      ++checked;
+      continue;
+    }
     LoadResult r = load_string(app, "meta: { min_libcvc: \"0.0.0\" }\nimport: cvc://components/" +
                                         file + "\nwindows:\n  - include: " + unit + "\n");
     ASSERT_TRUE(r.ok) << r.error;
-    // A window, or a widget to embed in a document's own window (card.ari's card).
-    const bool embeddable = index.find("file: " + file) != std::string::npos &&
-                            index.find("not a window: include it") != std::string::npos &&
-                            unit == "card";
+    // A window, or a widget to embed in a document's own window (card.ari's card, paged_table.ari's
+    // paged_table): its own INDEX.ari entry says "not a window: include it".
+    const bool embeddable =
+        entry != std::string::npos &&
+        index.substr(entry, next == std::string::npos ? std::string::npos : next - entry)
+                .find("not a window: include it") != std::string::npos;
     EXPECT_TRUE(
         find(r.root, Kind::Window) != nullptr ||
         (embeddable && !r.root.children.empty() && r.root.children.front().kind == Kind::Group))
@@ -5695,8 +6597,9 @@ windows:
   ASSERT_NE(a, nullptr);
   EXPECT_FALSE(a->writable); // an unrecognized mode ('readonly') fails CLOSED to read-only
   ASSERT_NE(b, nullptr);
-  EXPECT_TRUE(b->writable); // no mode -> rw default
-  EXPECT_TRUE(has_warning(r, "unknown mode"));
+  EXPECT_FALSE(b->writable); // and so does a missing one (docs/ARIADNE.md §7.4)
+  EXPECT_TRUE(has_warning(r, "link 'a' has unknown mode"));
+  EXPECT_FALSE(has_warning(r, "link 'b'")); // a missing mode is no mistake: it means ro
 }
 
 TEST(AriadneMount, LinkNameLeadingSlashIsRejected) {
@@ -6067,6 +6970,7 @@ windows:
         channels:
           done: nav.done
           risk: { to: risk.overlay, mode: ro }
+          feed: { to: news.feed }
 )");
   LoadResult r = fresh_load_file(main);
   ASSERT_TRUE(r.ok) << r.error;
@@ -6076,11 +6980,14 @@ windows:
   // wire_holes plants it and resolve_channel follows it.
   const LinkHole *done = nullptr;
   const LinkHole *risk = nullptr;
+  const LinkHole *feed = nullptr;
   for (const LinkHole &h : m->links) {
     if (h.name == "channels.done")
       done = &h;
     if (h.name == "channels.risk")
       risk = &h;
+    if (h.name == "channels.feed")
+      feed = &h;
   }
   ASSERT_NE(done, nullptr);
   EXPECT_EQ(done->target, "channels.nav.done"); // resolved against the PARENT scope by wire_holes
@@ -6088,6 +6995,9 @@ windows:
   ASSERT_NE(risk, nullptr);
   EXPECT_EQ(risk->target, "channels.risk.overlay");
   EXPECT_FALSE(risk->writable); // mode: ro
+  ASSERT_NE(feed, nullptr);
+  EXPECT_FALSE(feed->writable); // a map with no mode fails closed too (docs/ARIADNE.md §7.4)
+  EXPECT_FALSE(has_warning(r, "channel grant 'feed'"));
 }
 
 // ===========================================================================
@@ -6270,15 +7180,11 @@ TEST(AriadneLoader, ADataEntryNamesAUriOrAGenerator) {
                           "windows: []\n";
   const LoadResult r = fresh_load(doc);
   ASSERT_TRUE(r.ok) << r.error;
-  bool flagged = false;
-  for (const std::string &w : r.warnings) {
-    if (w.find("schema:") == std::string::npos)
-      continue;
-    EXPECT_EQ(w.find("'made'"), std::string::npos) << w;
-    EXPECT_EQ(w.find("'fetched'"), std::string::npos) << w;
-    flagged = flagged || w.find("'neither'") != std::string::npos;
+  for (const SchemaIssue &i : r.schema_issues) {
+    EXPECT_EQ(i.pointer.rfind("/data/made", 0), std::string::npos) << i.text();
+    EXPECT_EQ(i.pointer.rfind("/data/fetched", 0), std::string::npos) << i.text();
   }
-  EXPECT_TRUE(flagged);
+  EXPECT_TRUE(has_schema_issue(r, "/data/neither"));
 }
 
 // ---- §10 tf_editor: the transfer-function editor widget, and the loader seams it needs ---------
@@ -6511,11 +7417,11 @@ windows:
         default: {a: 1}
 )");
   ASSERT_TRUE(bad.ok) << bad.error;
-  EXPECT_TRUE(has_warning(bad, "schema: /windows/0/children/0/default"));
-  EXPECT_TRUE(has_warning(bad, "schema: /windows/0/children/0/height"));
-  EXPECT_TRUE(has_warning(bad, "schema: /windows/0/children/0/interactive_updates"));
-  EXPECT_TRUE(has_warning(bad, "schema: /windows/0/children/0/layers"));
-  EXPECT_TRUE(has_warning(bad, "schema: /windows/0/children/1/default"));
+  EXPECT_TRUE(has_schema_issue(bad, "/windows/0/children/0/default"));
+  EXPECT_TRUE(has_schema_issue(bad, "/windows/0/children/0/height"));
+  EXPECT_TRUE(has_schema_issue(bad, "/windows/0/children/0/interactive_updates"));
+  EXPECT_TRUE(has_schema_issue(bad, "/windows/0/children/0/layers"));
+  EXPECT_TRUE(has_schema_issue(bad, "/windows/0/children/1/default"));
 }
 
 // id: names any widget (not only a window), so a backend / the core can key per-instance state.
@@ -7172,8 +8078,10 @@ windows:
         range: data
 )");
   ASSERT_TRUE(r.ok) << r.error;
-  ASSERT_EQ(r.warnings.size(), 1u);
-  EXPECT_NE(r.warnings[0].find("range: 'data'"), std::string::npos) << r.warnings[0];
+  const std::vector<std::string> warnings = loader_warnings(r);
+  ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_NE(warnings[0].find("range: 'data'"), std::string::npos) << warnings[0];
+  EXPECT_TRUE(has_schema_issue(r, "/windows/0/children/2/range"));
   const Widget *plane = find(r.root, Kind::SliderInt, "Plane");
   const Widget *scale = find(r.root, Kind::SliderFloat, "Scale");
   const Widget *odd = find(r.root, Kind::SliderInt, "Odd");
@@ -7413,4 +8321,722 @@ TEST(AriadneFunctions, GrantsChainThroughNestedMounts) {
   const Widget *inner = find_scope(r.root, "includes.inner");
   ASSERT_TRUE(inner && inner->functions);
   EXPECT_EQ(names_of(inner->functions->defs), (std::vector<std::string>{"double"}));
+}
+
+// §5.30 context_menu: on a window, a group, a viewport and the document's top level: its items as a
+// menu's, its id kept for contributes: (SH9), a list or { id, items }.
+TEST(AriadneLoader, ContextMenusParseOnWindowsGroupsViewportsAndTheDocument) {
+  SKIP_WITHOUT_YAML();
+  cvc::app app;
+  register_known_widget_type(app, "viewport"); // cvcGL's, which this test has not got
+  const LoadResult r = load_string(app, R"(
+meta: { min_libcvc: "0.0.0" }
+context_menu:
+  id: scene
+  items:
+    - { menu_item: Spawn here, on: (state-set "spawned" "1") }
+windows:
+  - window: Map
+    id: map
+    context_menu:
+      - { menu_item: Reset view, on: (state-set "reset" "1") }
+      - separator
+      - menu: More
+        items:
+          - { menu_item: Close, on: (state-set "closed" "1") }
+    children:
+      - group:
+        id: card
+        context_menu: { id: card_menu, items: [{ menu_item: Open, on: open }] }
+        children: [ "a card" ]
+      - type: viewport
+        view: overview
+        context_menu:
+          - menu_item: Flatten
+            visible_when: (= (get-attr event "node") "terrain")
+            on: (state-set "flat" (get-attr event "node"))
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.warnings.empty()) << r.warnings.front();
+  // The document's own, over the main view: named, so contributes: can add to it later.
+  EXPECT_TRUE(r.root.context_menu);
+  EXPECT_EQ(r.root.context_menu_id, "scene");
+  ASSERT_EQ(r.root.context_items.size(), 1u);
+  EXPECT_EQ(r.root.context_items[0].kind, Kind::MenuItemAction);
+  EXPECT_EQ(r.root.context_items[0].label, "Spawn here");
+  // A window's, as a list: no id, so it takes items from no one.
+  const Widget *map = find(r.root, Kind::Window, "Map");
+  ASSERT_NE(map, nullptr);
+  EXPECT_TRUE(map->context_menu);
+  EXPECT_TRUE(map->context_menu_id.empty());
+  ASSERT_EQ(map->context_items.size(), 3u);
+  EXPECT_EQ(map->context_items[1].kind, Kind::Separator);
+  EXPECT_EQ(map->context_items[2].kind, Kind::Menu);
+  ASSERT_EQ(map->context_items[2].children.size(), 1u);
+  EXPECT_EQ(map->context_items[2].children[0].label, "Close");
+  // Its items are not its children: the window's body is the group and the viewport.
+  EXPECT_EQ(find(*map, Kind::MenuItemAction, "Reset view"), nullptr);
+  // A group's, as { id, items }.
+  const Widget *card = nullptr;
+  for (const Widget &c : map->children)
+    if (c.kind == Kind::Group && c.id == "card")
+      card = &c;
+  ASSERT_NE(card, nullptr);
+  EXPECT_TRUE(card->context_menu);
+  EXPECT_EQ(card->context_menu_id, "card_menu");
+  ASSERT_EQ(card->context_items.size(), 1u);
+  EXPECT_EQ(card->context_items[0].on, "open");
+  // A viewport's, its items' visible_when kept; the key does not reach the widget's props.
+  const Widget *view = find(*map, Kind::Custom);
+  ASSERT_NE(view, nullptr);
+  EXPECT_EQ(view->custom_type, "viewport");
+  EXPECT_TRUE(view->context_menu);
+  EXPECT_FALSE(view->props.has("context_menu"));
+  ASSERT_EQ(view->context_items.size(), 1u);
+  EXPECT_EQ(view->context_items[0].visible_when, "(= (get-attr event \"node\") \"terrain\")");
+  // A document without one has none.
+  const LoadResult plain =
+      fresh_load("meta: { min_libcvc: \"0.0.0\" }\nwindows: [{ window: W }]\n");
+  ASSERT_TRUE(plain.ok) << plain.error;
+  EXPECT_FALSE(plain.root.context_menu);
+}
+
+TEST(AriadneLoader, AContextMenuInTheWrongPlaceOrShapeWarns) {
+  SKIP_WITHOUT_YAML();
+  const auto warned = [](const LoadResult &r, const std::string &what) {
+    for (const std::string &w : r.warnings)
+      if (w.find(what) != std::string::npos)
+        return true;
+    return false;
+  };
+  // On a button: menus go on a window, a group, a viewport or the document.
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+windows:
+  - window: W
+    children:
+      - button: Go
+        on: go
+        context_menu: [{ menu_item: X, on: x }]
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(warned(r, "context_menu: goes on a window, a group, a viewport or the document"));
+  EXPECT_FALSE(find(r.root, Kind::Button, "Go")->context_menu);
+  // A map with a key it does not take, a scalar, an id that is not a name.
+  r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+windows:
+  - window: A
+    context_menu: { id: a, items: [], title: nope }
+  - window: B
+    context_menu: just text
+  - window: C
+    context_menu: { id: [x], items: [{ menu_item: X, on: x }] }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(warned(r, "context_menu: has no key 'title'"));
+  EXPECT_TRUE(warned(r, "context_menu: is a list of items or { id: <name>, items: [...] }"));
+  EXPECT_TRUE(warned(r, "context_menu: id: is a name"));
+  EXPECT_TRUE(find(r.root, Kind::Window, "A")->context_menu); // its id still names it
+  EXPECT_EQ(find(r.root, Kind::Window, "A")->context_menu_id, "a");
+  EXPECT_FALSE(find(r.root, Kind::Window, "B")->context_menu);
+  EXPECT_EQ(find(r.root, Kind::Window, "C")->context_items.size(), 1u);
+  // A loaded document's top-level menu: the main view is the outermost document's.
+  const std::string frag = write_temp_ari("ctx_fragment.ari", R"(
+meta: { min_libcvc: "0.0.0" }
+context_menu: [{ menu_item: Mine, on: mine }]
+windows:
+  - window: Inner
+    context_menu: [{ menu_item: Kept, on: kept }]
+)");
+  r = fresh_load("meta: { min_libcvc: \"0.0.0\" }\nroot:\n  - load: " + frag + "\n    as: inner\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(warned(r, "the fragment's top-level context_menu: is ignored"));
+  EXPECT_FALSE(r.root.context_menu);
+  const Widget *inner = find(r.root, Kind::Window, "Inner");
+  ASSERT_NE(inner, nullptr);
+  EXPECT_TRUE(inner->context_menu) << "its windows keep theirs";
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.2 a mounts: slot: its key, allow: and catalog: (a list, or a
+// bound key), the document's directory for its entries; the schema knows it; and a data: entry's
+// uri from an argument (4.1).
+TEST(AriadneLoader, MountsSlotAndADataUriFromAnArgument) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(meta: { min_libcvc: "0.0.0" }
+args:
+  catalog: { type: string }
+data:
+  catalog: { uri: { arg: catalog }, as: json }
+root:
+  - mounts: shell.apps
+    allow: { bind: shell.allow }
+    catalog: [a.ari, apps/]
+  - mounts: other
+    allow: docs/
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.schema_issues.empty()) << r.schema_issues.front().text();
+  const Widget *m = find(r.root, Kind::Mounts);
+  ASSERT_NE(m, nullptr);
+  EXPECT_EQ(m->bind, "shell.apps");
+  ASSERT_TRUE(m->mounts);
+  EXPECT_EQ(m->mounts->allow_bind, "shell.allow");
+  EXPECT_TRUE(m->mounts->allow.empty());
+  EXPECT_EQ(m->mounts->catalog, (std::vector<std::string>{"a.ari", "apps/"}));
+  EXPECT_EQ(count(r.root, Kind::Mounts), 2);
+  ASSERT_EQ(r.data.size(), 1u);
+  EXPECT_EQ(r.data[0].uri_arg, "catalog");
+  EXPECT_TRUE(r.data[0].uri.empty()) << "filled in from the command line";
+  // A misspelt key under mounts: breaks the schema; a mounts: with no key warns.
+  LoadResult bad =
+      fresh_load("meta: { min_libcvc: \"0.0.0\" }\nroot:\n  - mounts: x\n    alow: y\n");
+  ASSERT_TRUE(bad.ok);
+  EXPECT_TRUE(has_schema_issue(bad, "/root/0/alow") || has_schema_issue(bad, "/root/0"));
+  LoadResult empty = fresh_load("meta: { min_libcvc: \"0.0.0\" }\nroot:\n  - mounts: \"\"\n");
+  ASSERT_TRUE(empty.ok);
+  EXPECT_TRUE(has_warning(empty, "mounts: needs a state key"));
+  LoadResult noarg =
+      fresh_load("meta: { min_libcvc: \"0.0.0\" }\ndata:\n  d: { uri: { arg: \"\" } }\n");
+  ASSERT_TRUE(noarg.ok);
+  EXPECT_TRUE(noarg.data.empty());
+}
+
+// load_mount: a mounts: entry's document through the static load:'s path, stateless: the wrapper
+// at includes.<as> with the fragment's init:, on_tick:, requires:, name and args substituted; why
+// one is not mounted; its sources for hot reload.
+TEST(AriadneLoader, LoadMountParsesAnEntrysDocument) {
+  SKIP_WITHOUT_YAML();
+  const std::string frag =
+      write_temp_ari("mount_frag.ari", R"(meta: { name: Frag, min_libcvc: "0.0.0" }
+requires: [json-parse]
+init: (state-set "seeded" "1")
+on_tick: (state-set "t" "{who}")
+windows:
+  - window: "For {who}"
+)");
+  const std::string dir = std::filesystem::path(frag).parent_path().string();
+  cvc::app app;
+  MountRequest rq;
+  rq.uri = "mount_frag.ari"; // relative to the slot's document
+  rq.as = "f";
+  rq.args = {{"who", "ada"}};
+  rq.base_dir = dir;
+  const MountResult m = load_mount(app, rq);
+  ASSERT_TRUE(m.ok) << m.error;
+  EXPECT_EQ(m.wrapper.scope, "includes.f");
+  EXPECT_EQ(m.wrapper.app_name, "Frag");
+  EXPECT_NE(m.wrapper.init_script.find("seeded"), std::string::npos);
+  EXPECT_NE(m.wrapper.tick_script.find("ada"), std::string::npos) << "its args substituted";
+  ASSERT_EQ(m.wrapper.requirements.size(), 1u);
+  EXPECT_NE(find(m.wrapper, Kind::Window, "For ada"), nullptr);
+  EXPECT_FALSE(m.has_scene);
+  ASSERT_FALSE(m.sources.empty());
+  EXPECT_TRUE(std::filesystem::equivalent(m.sources.front(), frag));
+  EXPECT_EQ(m.source_stamps.count(m.sources.front()), 1u);
+  EXPECT_TRUE(std::filesystem::equivalent(m.canonical, frag));
+
+  rq.uri = "no_such_document.ari";
+  const MountResult missing = load_mount(app, rq);
+  EXPECT_FALSE(missing.ok);
+  EXPECT_NE(missing.error.find("could not be resolved"), std::string::npos) << missing.error;
+
+  rq.uri = write_temp_ari("mount_newer.ari", "meta: { min_libcvc: \"99.0.0\" }\n");
+  const MountResult newer = load_mount(app, rq);
+  EXPECT_FALSE(newer.ok);
+  EXPECT_NE(newer.error.find("requires libcvc >= 99.0.0"), std::string::npos) << newer.error;
+
+  rq.uri =
+      write_temp_ari("mount_scene.ari", "meta: { min_libcvc: \"0.0.0\" }\nscene:\n  nodes: []\n");
+  const MountResult scene = load_mount(app, rq);
+  EXPECT_TRUE(scene.ok) << scene.error;
+  EXPECT_TRUE(scene.has_scene) << "the host decides (gl.scene)";
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): a fragment's scene:, scenes:, data:, assets: and keys:
+// are parsed and carried on the mount, for a static load: and a mounts: entry alike, each node's
+// and dataset's relative paths against the fragment's own directory; one with a scene: gets its
+// scene window (a window in its tree, titled by its name, with its scene's own view); the load:'s
+// view: and in_background: are kept; a dataset whose URI is an argument is not loaded in a mount.
+TEST(AriadneLoader, AFragmentsSceneIsParsed) {
+  SKIP_WITHOUT_YAML();
+  const std::string frag =
+      write_temp_ari("sh3_scene_frag.ari", R"(meta: { name: Spinner, min_libcvc: "0.0.0" }
+assets:
+  cube: { source: { primitive: cube } }
+data:
+  table: { uri: table.json, as: json }
+  given: { uri: { arg: file } }
+keys:
+  spin:
+    label: Spin
+    key: S
+    on: (state-set "spun" "1")
+scene:
+  clock: { hz: 30 }
+  nodes:
+    - { node: box, source: { asset: cube }, visible: show_box }
+scenes:
+  - scene: side
+    nodes:
+      - { node: ball, source: { primitive: sphere } }
+windows:
+  - window: Controls
+)");
+  const std::string dir = std::filesystem::path(frag).parent_path().string();
+  write_temp_ari("sh3_data_frag.ari", "meta: { min_libcvc: \"0.0.0\" }\ndata:\n  d: d.json\n");
+  write_temp_ari("sh3_plain_frag.ari",
+                 "meta: { min_libcvc: \"0.0.0\" }\nwindows:\n  - window: P\n");
+  const std::string main = write_temp_ari("sh3_scene_main.ari", R"(meta: { min_libcvc: "0.0.0" }
+root:
+  - load: sh3_scene_frag.ari
+    as: spin
+    view: window
+    in_background: hold
+  - load: sh3_data_frag.ari
+    as: dat
+  - load: sh3_plain_frag.ari
+    as: plain
+  - mounts: shell.apps
+    in_background: { bind: shell.settings.hold }
+)");
+  LoadResult r = fresh_load_file(main);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_FALSE(r.scene.any()) << "the fragment's scene is its own, not the document's";
+  EXPECT_TRUE(r.scenes.empty());
+  EXPECT_TRUE(r.data.empty());
+  const Widget *spin = find_scope(r.root, "includes.spin");
+  ASSERT_NE(spin, nullptr);
+  ASSERT_NE(spin->mount_scene, nullptr);
+  const MountScene &ms = *spin->mount_scene;
+  ASSERT_EQ(ms.scene.nodes.size(), 1u);
+  EXPECT_EQ(ms.scene.nodes[0].id, "box");
+  EXPECT_EQ(ms.scene.nodes[0].visible_bind, "show_box") << "kept relative: the mount resolves it";
+  EXPECT_EQ(ms.scene.clock.hz, 30.0);
+  ASSERT_EQ(ms.scene.assets.size(), 1u);
+  EXPECT_EQ(ms.scene.assets[0].id, "cube");
+  ASSERT_EQ(ms.scenes.size(), 1u);
+  EXPECT_EQ(ms.scenes[0].id, "side");
+  ASSERT_EQ(ms.data.size(), 1u) << "the argument's dataset is left out";
+  EXPECT_EQ(ms.data[0].name, "table");
+  EXPECT_TRUE(std::filesystem::equivalent(ms.data[0].base, dir)) << "relative to the fragment";
+  EXPECT_EQ(ms.view, "window");
+  EXPECT_EQ(ms.background, "hold");
+  EXPECT_TRUE(has_warning(r, "data.given: its uri is the argument 'file'"));
+  // Its scene window, in its own tree: titled by its name, with its scene's own view filling it.
+  const Widget *win = find(*spin, Kind::Window, "Spinner");
+  ASSERT_NE(win, nullptr);
+  EXPECT_EQ(win->id, kSceneWindowId);
+  EXPECT_NE(win->visible_when.find("ariadne.scene"), std::string::npos);
+  ASSERT_EQ(win->children.size(), 1u);
+  EXPECT_EQ(win->children[0].custom_type, "viewport");
+  EXPECT_TRUE(win->children[0].props.flag("scene_window", false));
+  EXPECT_TRUE(win->children[0].props.flag("fill", false));
+  EXPECT_NE(find(*spin, Kind::Window, "Controls"), nullptr) << "its own windows stay";
+  // Datasets alone: carried, no scene window.
+  const Widget *dat = find_scope(r.root, "includes.dat");
+  ASSERT_NE(dat, nullptr);
+  ASSERT_NE(dat->mount_scene, nullptr);
+  EXPECT_FALSE(dat->mount_scene->has_scene());
+  EXPECT_EQ(dat->mount_scene->data.size(), 1u);
+  EXPECT_EQ(find(*dat, Kind::Window, "sh3_data_frag"), nullptr);
+  // Nothing but widgets: nothing carried.
+  const Widget *plain = find_scope(r.root, "includes.plain");
+  ASSERT_NE(plain, nullptr);
+  EXPECT_EQ(plain->mount_scene, nullptr);
+  // The slot's in_background:.
+  const Widget *slot = find(r.root, Kind::Mounts);
+  ASSERT_NE(slot, nullptr);
+  ASSERT_NE(slot->mounts, nullptr);
+  EXPECT_EQ(slot->mounts->background_bind, "shell.settings.hold");
+
+  // A mounts: entry's document carries the same.
+  cvc::app app;
+  MountRequest rq;
+  rq.uri = "sh3_scene_frag.ari";
+  rq.as = "s";
+  rq.base_dir = dir;
+  const MountResult m = load_mount(app, rq);
+  ASSERT_TRUE(m.ok) << m.error;
+  EXPECT_TRUE(m.has_scene);
+  ASSERT_NE(m.wrapper.mount_scene, nullptr);
+  EXPECT_EQ(m.wrapper.mount_scene->scene.nodes.size(), 1u);
+  EXPECT_EQ(m.wrapper.mount_scene->scenes.size(), 1u);
+  EXPECT_EQ(m.wrapper.mount_scene->background, "") << "an entry's background is its state key's";
+  EXPECT_NE(find(m.wrapper, Kind::Window, "Spinner"), nullptr);
+
+  // view: main is kept for the Runtime, which puts the mount in the main view (ARIADNE_SHELL.md
+  // 4.4, SH6); any view but window and main warns, and it shows in a window.
+  LoadResult v =
+      fresh_load_file(write_temp_ari("sh3_view_main.ari", R"(meta: { min_libcvc: "0.0.0" }
+root:
+  - load: sh3_scene_frag.ari
+    as: front
+    view: main
+  - load: sh3_scene_frag.ari
+    as: side
+    view: sideways
+)"));
+  ASSERT_TRUE(v.ok) << v.error;
+  EXPECT_FALSE(has_warning(v, "view: 'main'"));
+  EXPECT_TRUE(has_warning(v, "view: 'sideways' is window or main"));
+  const Widget *front = find_scope(v.root, "includes.front");
+  ASSERT_NE(front, nullptr);
+  ASSERT_NE(front->mount_scene, nullptr);
+  EXPECT_EQ(front->mount_scene->view, "main");
+  const Widget *side = find_scope(v.root, "includes.side");
+  ASSERT_NE(side, nullptr);
+  ASSERT_NE(side->mount_scene, nullptr);
+  EXPECT_EQ(side->mount_scene->view, "window");
+}
+
+// A mounts: entry's document nests at most kMaxNesting levels, counted as a document of its own's
+// are (§6.7): one a level past it is not mounted, with the nesting error, rather than mounted cut
+// short where its parse stopped.
+TEST(AriadneLoader, LoadMountRefusesADocumentNestedPastTheLimit) {
+  SKIP_WITHOUT_YAML();
+  ASSERT_EQ(kMaxNesting, 256u);
+  cvc::app app;
+  MountRequest rq;
+  rq.as = "deep";
+  rq.uri = write_temp_ari("mount_at_limit.ari", plain_nesting_doc(30, 193)); // its text at 256
+  rq.base_dir = std::filesystem::path(rq.uri).parent_path().string();
+  const MountResult at = load_mount(app, rq);
+  ASSERT_TRUE(at.ok) << at.error;
+  EXPECT_NE(find(at.wrapper, Kind::Text, "deepest"), nullptr);
+
+  rq.uri = write_temp_ari("mount_past_limit.ari", plain_nesting_doc(30, 194)); // at 257
+  const MountResult past = load_mount(app, rq);
+  EXPECT_FALSE(past.ok);
+  EXPECT_NE(past.error.find("a widget nested deeper than 256 levels"), std::string::npos)
+      << past.error;
+  EXPECT_EQ(find(past.wrapper, Kind::Text, "deepest"), nullptr);
+}
+
+// The defects docs/ARIADNE_SPEC.md §9 listed, each fixed here and checked against its rule.
+namespace {
+std::size_t warnings_with(const LoadResult &r, const std::string &needle) {
+  std::size_t n = 0;
+  for (const std::string &w : r.warnings)
+    n += w.find(needle) != std::string::npos ? 1 : 0;
+  return n;
+}
+} // namespace
+
+// Spec §3: a fragment carries its own meta: and is gated on its own, a static load: as a mounts:
+// entry is. One too new for this build is not mounted, and is not read past its meta:.
+TEST(AriadneSpec, AStaticLoadFragmentTooNewIsNotMounted) {
+  SKIP_WITHOUT_YAML();
+  const std::string newer = write_temp_ari("spec_frag_newer.ari", R"(meta: {min_libcvc: "99.0.0"}
+brand_new_block: {made: later}
+root:
+  - text: too new
+)");
+  const std::string older = write_temp_ari("spec_frag_older.ari", R"(meta: {min_libcvc: "0.0.1"}
+root:
+  - text: old enough
+)");
+  const LoadResult r = fresh_load("meta: {min_libcvc: \"0.0.0\"}\nroot:\n  - load: " + newer +
+                                  "\n    as: newer\n  - load: " + older + "\n    as: older\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(has_warning(r, "requires libcvc >= 99.0.0"));
+  EXPECT_EQ(find(r.root, Kind::Text, "too new"), nullptr);
+  EXPECT_NE(find(r.root, Kind::Text, "old enough"), nullptr);
+  EXPECT_EQ(warnings_with(r, "brand_new_block"), 0u) << "a fragment too new is not checked";
+}
+
+// Spec §2.1: a map must not repeat a key. Each repeat warns at its place, and every reader reads
+// the first: a lookup (a widget's text:), an iteration (units:) and the schema check.
+TEST(AriadneSpec, ARepeatedKeyWarnsAndTheFirstIsRead) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(meta: {min_libcvc: "0.0.0"}
+units:
+  card: {text: mine}
+  card: {text: theirs}
+root:
+  - text: one
+    text: two
+  - include: card
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(has_warning(r, "line 4:3: key 'card' repeats the one at line 3"));
+  EXPECT_TRUE(has_warning(r, "line 7:5: key 'text' repeats the one at line 6"));
+  EXPECT_NE(find(r.root, Kind::Text, "one"), nullptr);
+  EXPECT_EQ(find(r.root, Kind::Text, "two"), nullptr);
+  EXPECT_NE(find(r.root, Kind::Text, "mine"), nullptr) << "units: iterated reads the first too";
+  EXPECT_EQ(find(r.root, Kind::Text, "theirs"), nullptr);
+
+  // An alias shares its anchor's map: its repeat is one warning, however often it is used.
+  const LoadResult alias = fresh_load(R"(meta: {min_libcvc: "0.0.0"}
+x-card: &c {text: hi, text: again}
+root: [*c, *c, *c]
+)");
+  ASSERT_TRUE(alias.ok) << alias.error;
+  EXPECT_EQ(warnings_with(alias, "key 'text' repeats"), 1u);
+  EXPECT_EQ(find(alias.root, Kind::Text, "again"), nullptr);
+
+  // The schema check, run on its own, reads the first as well.
+  if (have_jsonschema()) {
+    cvc::app app;
+    const ValidationResult v = validate_string(app, "meta: {min_libcvc: \"0.0.0\"}\n"
+                                                    "windows: []\nwindows: 5\n");
+    EXPECT_TRUE(v.issues.empty()) << v.issues.front().text();
+  }
+}
+
+// Spec §2.1: a file holds one YAML document. A reader reads the first and warns about the rest,
+// even when a later one does not parse; one document between --- and ... is no warning.
+TEST(AriadneSpec, ASecondYamlDocumentWarns) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult two = fresh_load("meta: {min_libcvc: \"0.0.0\"}\nroot: [{text: one}]\n---\n"
+                                    "root: [{text: two}]\n");
+  ASSERT_TRUE(two.ok) << two.error;
+  EXPECT_TRUE(has_warning(two, "the document holds more than one YAML document"));
+  EXPECT_NE(find(two.root, Kind::Text, "one"), nullptr);
+  EXPECT_EQ(find(two.root, Kind::Text, "two"), nullptr);
+
+  const LoadResult bad = fresh_load("meta: {min_libcvc: \"0.0.0\"}\nroot: [{text: one}]\n---\n"
+                                    "root: [unclosed\n");
+  ASSERT_TRUE(bad.ok) << bad.error;
+  EXPECT_TRUE(has_warning(bad, "more than one YAML document"));
+  EXPECT_NE(find(bad.root, Kind::Text, "one"), nullptr);
+
+  const LoadResult broken = fresh_load("root: [unclosed\n---\nroot: []\n");
+  EXPECT_FALSE(broken.ok) << "the first document's error still refuses";
+
+  const LoadResult one =
+      fresh_load("---\nmeta: {min_libcvc: \"0.0.0\"}\nroot: [{text: one}]\n...\n");
+  ASSERT_TRUE(one.ok) << one.error;
+  EXPECT_EQ(warnings_with(one, "YAML document"), 0u);
+
+  const std::string file = write_temp_ari("spec_two_documents.ari",
+                                          "meta: {min_libcvc: \"0.0.0\"}\nroot: []\n---\nx: 1\n");
+  const LoadResult from_file = fresh_load_file(file);
+  ASSERT_TRUE(from_file.ok) << from_file.error;
+  EXPECT_TRUE(has_warning(from_file, "spec_two_documents.ari holds more than one YAML document"));
+
+  const std::string lib = write_temp_ari("spec_two_document_lib.ari",
+                                         "units:\n  card: {text: from the library}\n---\nx: 1\n");
+  const LoadResult imported =
+      fresh_load("meta: {min_libcvc: \"0.0.0\"}\nimport: " + lib + "\nroot:\n  - include: card\n");
+  ASSERT_TRUE(imported.ok) << imported.error;
+  EXPECT_TRUE(has_warning(imported, "spec_two_document_lib.ari holds more than one YAML document"));
+  EXPECT_NE(find(imported.root, Kind::Text, "from the library"), nullptr);
+}
+
+// Spec §2.2: an import's optional: and a unit's fallback: are flags, in any of a flag's spellings.
+TEST(AriadneSpec, ImportOptionalAndUnitFallbackAreFlags) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult missing = fresh_load(R"(meta: {min_libcvc: "0.0.0"}
+import: [{uri: /nowhere/lib.ari, optional: yes}]
+units:
+  card: {fallback: On, text: mine}
+root:
+  - include: card
+)");
+  ASSERT_TRUE(missing.ok) << missing.error;
+  EXPECT_EQ(warnings_with(missing, "could not be resolved"), 0u) << "optional: yes";
+  EXPECT_NE(find(missing.root, Kind::Text, "mine"), nullptr);
+
+  const std::string lib = write_temp_ari("spec_flag_lib.ari", "units:\n  card: {text: theirs}\n");
+  const LoadResult present = fresh_load("meta: {min_libcvc: \"0.0.0\"}\nimport: [{uri: " + lib +
+                                        ", optional: 1}]\nunits:\n  card: {fallback: True, text: "
+                                        "mine}\nroot:\n  - include: card\n");
+  ASSERT_TRUE(present.ok) << present.error;
+  EXPECT_NE(find(present.root, Kind::Text, "theirs"), nullptr) << "fallback: True yields";
+  EXPECT_EQ(find(present.root, Kind::Text, "mine"), nullptr);
+  EXPECT_EQ(warnings_with(present, "more than one library"), 0u);
+
+  const LoadResult no = fresh_load(R"(meta: {min_libcvc: "0.0.0"}
+import: [{uri: /nowhere/lib.ari, optional: no}]
+root: []
+)");
+  EXPECT_TRUE(has_warning(no, "could not be resolved")) << "optional: no is not optional";
+}
+
+// Spec §8.4: children: stands for root:. A document with both reads root: and warns.
+TEST(AriadneSpec, RootAndChildrenTogetherWarn) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult both = fresh_load(R"(meta: {min_libcvc: "0.0.0"}
+root: [{text: from root}]
+children: [{text: from children}]
+)");
+  ASSERT_TRUE(both.ok) << both.error;
+  EXPECT_TRUE(has_warning(both, "both root: and children:"));
+  EXPECT_NE(find(both.root, Kind::Text, "from root"), nullptr);
+  EXPECT_EQ(find(both.root, Kind::Text, "from children"), nullptr);
+
+  const LoadResult alone = fresh_load("meta: {min_libcvc: \"0.0.0\"}\nchildren: [{text: kids}]\n");
+  ASSERT_TRUE(alone.ok) << alone.error;
+  EXPECT_NE(find(alone.root, Kind::Text, "kids"), nullptr);
+  EXPECT_EQ(warnings_with(alone, "root:"), 0u);
+}
+
+// Spec §8 and the schema: background: is a window's, an overlay's or a group's (a panel, an
+// include: or load: site). The loader reads it there only, and says so anywhere else.
+TEST(AriadneSpec, BackgroundIsReadOnWindowsAndGroupsOnly) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(meta: {min_libcvc: "0.0.0"}
+windows:
+  - window: W
+    background: wall.png
+    children:
+      - text: plain
+        background: wall.png
+      - panel: P
+        id: p
+        background: [0.1, 0.2, 0.3]
+        children: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *w = find(r.root, Kind::Window, "W");
+  ASSERT_NE(w, nullptr);
+  EXPECT_EQ(w->background.src, "wall.png");
+  const Widget *text = find(r.root, Kind::Text, "plain");
+  ASSERT_NE(text, nullptr);
+  EXPECT_FALSE(text->background.any());
+  const Widget *panel = find_id(r.root, "p");
+  ASSERT_NE(panel, nullptr);
+  EXPECT_TRUE(panel->background.any());
+  std::size_t ignored = 0;
+  for (const std::string &m : loader_warnings(r))
+    ignored += m.find("background: is for a window, overlay or group") != std::string::npos;
+  EXPECT_EQ(ignored, 1u);
+}
+
+// ---- docs/roadmap/ARIADNE_SHELL.md 4.9 (SH10): applications' icons ----------------------------
+
+// A document's meta.icons, read without running any of it: each src a file:// URI against the
+// document's own directory with its size, a URL as it is, a bare string a src of no said size.
+TEST(AriadneAppIcons, MetaIconsAreReadWithoutRunningTheDocument) {
+  SKIP_WITHOUT_YAML();
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "ariadne_app_icons_meta";
+  fs::remove_all(dir);
+  fs::create_directories(dir / "sub");
+  std::ofstream(dir / "sub" / "app.ari", std::ios::binary) << R"(meta:
+  name: Icon App
+  description: An application with icons
+  min_libcvc: "0.0.0"
+  icons:
+    - { src: icons/a-16.png, size: 16 }
+    - { src: ../shared/a-64.png, size: 64 }
+    - https://example.invalid/a.png
+init: (state-set "ran" "1")
+root:
+  - text: hello
+)";
+  cvc::app app;
+  const AppInfo info = read_app_info(app, (dir / "sub" / "app.ari").string());
+  ASSERT_TRUE(info.ok) << info.error;
+  EXPECT_EQ(info.meta.name, "Icon App");
+  EXPECT_EQ(info.meta.description, "An application with icons");
+  ASSERT_EQ(info.meta.icons.size(), 3u);
+  const fs::path own = fs::path(info.canonical).parent_path(); // its directory, as resolved
+  EXPECT_EQ(info.meta.icons[0].src,
+            "file://" + (own / "icons" / "a-16.png").lexically_normal().generic_string());
+  EXPECT_EQ(info.meta.icons[0].size, 16);
+  EXPECT_EQ(info.meta.icons[1].src,
+            "file://" + (own / ".." / "shared" / "a-64.png").lexically_normal().generic_string());
+  EXPECT_EQ(info.meta.icons[1].size, 64);
+  EXPECT_EQ(info.meta.icons[2].src, "https://example.invalid/a.png");
+  EXPECT_EQ(info.meta.icons[2].size, 0);
+  EXPECT_EQ(cvc::state::instance(app).findDescendant("ran"), nullptr) << "nothing in it ran";
+  const AppInfo missing = read_app_info(app, (dir / "none.ari").string());
+  EXPECT_FALSE(missing.ok);
+  EXPECT_FALSE(missing.error.empty());
+  fs::remove_all(dir);
+}
+
+// The size drawn: the smallest at least the line, scaled down; none that large, the largest,
+// scaled up; one whose size is not said only when there is no other.
+TEST(AriadneAppIcons, TheSmallestAtLeastTheLineElseTheLargest) {
+  const std::vector<AppIcon> set = {{"a64", 64}, {"a16", 16}, {"a32", 32}, {"any", 0}};
+  EXPECT_EQ(choose_icon(set, 16)->src, "a16");
+  EXPECT_EQ(choose_icon(set, 1)->src, "a16");
+  EXPECT_EQ(choose_icon(set, 17)->src, "a32");
+  EXPECT_EQ(choose_icon(set, 26)->src, "a32") << "a 13 px line on a display at 2x";
+  EXPECT_EQ(choose_icon(set, 33)->src, "a64");
+  EXPECT_EQ(choose_icon(set, 200)->src, "a64") << "none that large: the largest, scaled up";
+  EXPECT_EQ(choose_icon({{"any", 0}}, 16)->src, "any");
+  EXPECT_EQ(choose_icon({}, 16), nullptr);
+  EXPECT_EQ(choose_icon({{"", 16}}, 16), nullptr) << "an empty src is no icon";
+}
+
+// The tile of an application with no icon shows its name's first letter or digit; an icon's
+// path is made a URI against the document's directory.
+TEST(AriadneAppIcons, TheLetterAndTheIconsUri) {
+  EXPECT_EQ(icon_letter("counter"), "C");
+  EXPECT_EQ(icon_letter("  json feed"), "J");
+  EXPECT_EQ(icon_letter("3d viewer"), "3");
+  EXPECT_EQ(icon_letter("\xC3\xA9t\xC3\xA9"), "\xC3\xA9") << "a letter beyond ASCII, whole";
+  EXPECT_EQ(icon_letter("!?"), "");
+  EXPECT_EQ(icon_letter(""), "");
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() / "docs";
+  EXPECT_EQ(icon_uri("https://x.invalid/a.png", base.string()), "https://x.invalid/a.png");
+  EXPECT_EQ(icon_uri("cvc://components/a.png", base.string()), "cvc://components/a.png");
+  EXPECT_EQ(icon_uri("", base.string()), "");
+  EXPECT_EQ(icon_uri("icons/a.png", base.string()),
+            "file://" + (base / "icons" / "a.png").lexically_normal().generic_string());
+  const std::string abs = (base / "b.png").lexically_normal().string();
+  EXPECT_EQ(icon_uri(abs, "/elsewhere"),
+            "file://" + fs::path(abs).lexically_normal().generic_string());
+}
+
+// A menu item's icon: a picture (as a button's), a list of {src, size} against the document's
+// directory, { bind: KEY } (a set a program writes), and an empty list (no icon: its letter).
+TEST(AriadneAppIcons, AMenuItemTakesAPictureASetOrABoundSet) {
+  SKIP_WITHOUT_YAML();
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "ariadne_app_icons_menu";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  std::ofstream(dir / "menu.ari", std::ios::binary) << R"(meta: { name: Menu, min_libcvc: "0.0.0" }
+menubar:
+  - menu: Apps
+    items:
+      - menu_item: Pic
+        icon: https://example.invalid/p.png
+        on: (state-set "x" "pic")
+      - menu_item: Set
+        icon: [{ src: icons/s-16.png, size: 16 }, { src: icons/s-32.png, size: 32 }]
+        on: (state-set "x" "set")
+      - menu_item: Bound
+        icon:
+          bind: apps.counter.icons
+        on: (state-set "x" "bound")
+      - menu_item: None
+        icon: []
+        on: (state-set "x" "none")
+      - menu_item: Plain
+        on: (state-set "x" "plain")
+)";
+  cvc::app app;
+  const LoadResult r = load_file(app, (dir / "menu.ari").string());
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w; // icon: is a menu item's key, in the loader and the schema alike
+  const Widget *pic = find(r.root, Kind::MenuItemAction, "Pic");
+  const Widget *set = find(r.root, Kind::MenuItemAction, "Set");
+  const Widget *bound = find(r.root, Kind::MenuItemAction, "Bound");
+  const Widget *none = find(r.root, Kind::MenuItemAction, "None");
+  const Widget *plain = find(r.root, Kind::MenuItemAction, "Plain");
+  ASSERT_TRUE(pic && set && bound && none && plain);
+  EXPECT_EQ(pic->button_icon, "https://example.invalid/p.png");
+  EXPECT_EQ(pic->menu_icons, nullptr);
+  ASSERT_NE(set->menu_icons, nullptr);
+  ASSERT_EQ(set->menu_icons->list.size(), 2u);
+  EXPECT_EQ(set->menu_icons->list[0].src.rfind("file://", 0), 0u) << set->menu_icons->list[0].src;
+  EXPECT_NE(set->menu_icons->list[0].src.find("/icons/s-16.png"), std::string::npos);
+  EXPECT_EQ(set->menu_icons->list[1].size, 32);
+  ASSERT_NE(bound->menu_icons, nullptr);
+  EXPECT_EQ(bound->menu_icons->bind, "apps.counter.icons");
+  EXPECT_TRUE(bound->menu_icons->list.empty());
+  ASSERT_NE(none->menu_icons, nullptr) << "an empty set: an application with no icon";
+  EXPECT_TRUE(none->menu_icons->list.empty());
+  EXPECT_TRUE(none->menu_icons->bind.empty());
+  EXPECT_EQ(plain->menu_icons, nullptr);
+  EXPECT_TRUE(plain->button_icon.empty());
+  fs::remove_all(dir);
 }

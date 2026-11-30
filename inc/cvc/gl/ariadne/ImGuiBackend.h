@@ -55,6 +55,12 @@ public:
   void seed_window_geometry(const cvc::ariadne::WindowGeom &g) override; // §11.4 (pre begin_window)
   cvc::ariadne::WindowGeom window_geometry() const override; // §11.4 (post begin_window)
   void focus_next_window() override;                         // raise edge (pre begin_window)
+  // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are: the window just begun (post
+  // begin_window) and the text field just drawn (post input_text / message_input).
+  bool reports_focus() const override { return true; }
+  bool window_focused() const override { return m_windowFocused; }
+  bool window_hovered() const override { return m_windowHovered; }
+  bool item_has_keyboard() const override { return m_fieldKeyboard; }
   bool next_window_maximize(bool *maximized) override;       // §5.9 a title-bar square button
   void next_window_resizable(bool resizable) override;       // §5.9 `resizable: false`: NoResize
   void reset_layout() override; // a new document: each window is laid out afresh when next drawn
@@ -96,6 +102,9 @@ public:
   // hovered cell outlined, and the legend, on the draw list over one item (the tooltip's).
   cvc::ariadne::HeatmapEvent heatmap(const char *label,
                                      const cvc::ariadne::HeatmapSpec &spec) override;
+  // Kind::Table: ImGui's own header cell (TableHeader: its background, lit under the pointer) in
+  // the table's header row (begin_grid's Layout::header_row); the text, a click on it.
+  bool table_header(const std::string &label, int dir, bool sortable) override;
   // Kind::Settings (settings_imgui.cpp): a collapsing header for each branch under the root and a
   // tree node for each deeper one, a reset on a header whose keys can be reset; each key a row of
   // its name, its editor (a checkbox, a slider by ratio over a wide range, a field, a combo, or a
@@ -110,6 +119,10 @@ public:
   // and the others raised beside it.
   bool button_with(const char *label, const cvc::ariadne::ButtonLook &look) override;
   bool menu_item_action(const char *label) override;
+  // ARIADNE_SHELL.md 4.9 an action item with its icon (a published image) or its letter tile, a
+  // line tall, in the menu's icon column before the label; menu_icon_px is that line in device px.
+  bool menu_item_with(const char *label, const cvc::ariadne::MenuItemLook &look) override;
+  int menu_icon_px() const override;
   bool item_clicked() override; // §4.6 widget on_click: ImGui::IsItemClicked() on the last item
   bool item_hovered() override; // §4.6 widget on_hover: ImGui::IsItemHovered() on the last item
   bool item_visible() override; // §5.13 autoplay: ImGui::IsItemVisible() on the last item
@@ -125,6 +138,17 @@ public:
   // channel below it) while hovered with `highlight`.
   void begin_item_group(const char *id, const cvc::ariadne::ItemGroupOptions &opts) override;
   void end_item_group() override;
+  // §5.30 a document's context_menu:, one of the context menus (§5.28): an item's area is an ImGui
+  // group, the item drawn last inside it staying the last item. A menu a text, a field or a
+  // picture inside it opens takes the area's items after its own, under a separator; elsewhere
+  // over the area a right-click released without a drag (a drag pans a view), a long press on a
+  // touch screen, or the Menu key or Shift+F10 opens a menu of the area's items alone. One menu a
+  // frame: the innermost asks first.
+  void begin_context_area(const char *id, cvc::ariadne::ContextMenuOver over) override;
+  void end_context_area() override;
+  bool begin_context_menu(const char *id, cvc::ariadne::ContextMenuOver over,
+                          cvc::ariadne::ContextMenuOpen &opened) override;
+  void end_context_menu() override;
   // (clipboard-set TEXT): cvc::gl::clipboard::set on the document's app (SDL's, the platform's, the
   // browser's navigator.clipboard, which wants the click's user activation: an action a frame later
   // still has it).
@@ -136,8 +160,23 @@ public:
   // its "Open file" window with this backend's widgets.
   bool pick_files(const cvc::ariadne::FilePickRequest &req,
                   cvc::ariadne::FilePickDone done) override;
-  // Hands a file dialog's answer to the program that asked (pick_files).
+  // Hands a file dialog's answer to the program that asked (pick_files), and sees a touch screen's
+  // long press (§5.28).
   void begin_frame() override;
+  // §5.28 after the document's windows: the Select text window, a refused browser Paste's hint, and
+  // the browser's armed Copy or Paste (cvc::gl::clipboard::arm).
+  void end_frame() override;
+  // §5.28 the next text or menu item copies `text` from its context menu.
+  void next_item_copy(const std::string &text) override;
+  // §5.29 the picture just drawn offers Save image... / Save video... in its context menu. In a
+  // browser its opening asks the core to fetch the bytes (media_save_prepare), and the page's
+  // pointer release over the item downloads them (browser_save_arm).
+  void item_save(const cvc::ariadne::MediaSave &m) override;
+  // §5.29 SDL3's Save dialog, where SDL's video is up (not in a browser): it opens in the user's
+  // Downloads folder with the name filled in, and answers from begin_frame. False when one is open
+  // already, or there is no SDL: the core then uses the Downloads folder itself.
+  bool ask_save_path(const cvc::ariadne::SavePathRequest &req,
+                     cvc::ariadne::SavePathDone done) override;
   // The window's fullscreen, as the host does it (AriRuntime: the VTK / SDL window natively,
   // requestFullscreen on the canvas in a browser): `set(on)` asks and says whether it could, `is()`
   // says whether the window covers the screen now. Until one is installed, (fullscreen ON)
@@ -192,6 +231,7 @@ public:
   cvc::ariadne::TextViewEvent text_view(const char *label, const char *key, const std::string &text,
                                         const cvc::ariadne::TextViewOptions &opts) override;
   cvc::ariadne::ColorEdit color(const char *label, const float rgb[3]) override; // §G7 RGB picker
+  cvc::ariadne::ColorEdit color_hex(const char *label, const float rgb[3]) override; // #rrggbb
   // §10 transfer-function editor: the ColorTable2 port drawn with the ImGui draw list (zoom strip,
   // colour ramp, opacity curve, isocontour bars, histogram / contour spectrum / contour tree
   // layers, context menu, colour picker, isocontour info). src/cvcGL/ariadne/tf_editor_imgui.cpp.
@@ -223,6 +263,12 @@ public:
   // the picture, which is drawn once the content's area is known (a window's inner area).
   void begin_backdrop(const cvc::ariadne::Backdrop &bd) override;
   void end_backdrop() override;
+  // §5.31 the main window, on the background draw list under every window (ARIADNE_SHELL.md 4.14):
+  // its colour over the whole display, then its picture's quads, or the gradient's bands.
+  void draw_main_window(const cvc::ariadne::MainWindowDraw &mw) override;
+  // ARIADNE_SHELL.md 4.14 an application's settings page: a collapsing header, open at first.
+  bool begin_section(const char *title, const char *id) override;
+  void end_section() override {}
   bool draw_image_fit(const char *name, float box_w, float box_h) override;
 
   // Convenience: install `rt`'s per-frame walk as `overlay`'s draw callback, so
@@ -230,18 +276,18 @@ public:
   // rt.set_backend(this). `rt` must outlive the overlay's callback.
   void install(cvc::ariadne::Runtime &rt, ImGuiOverlay &overlay);
 
-  // Leave the screen-pixel rect (x0, y0)-(x1, y1) of the current window's background undrawn, so
-  // what the renderers drew under the UI shows through it: a `viewport` widget's view of the
-  // scene. A window that cut its background last frame paints its own (ImGui's is made clear),
-  // around the cuts it makes this frame; so the first frame a window cuts one it is still opaque.
-  void cut_window_background(float x0, float y0, float x1, float y1);
-
   // Make `ctx` the current Dear ImGui context of the module this backend runs in (libcvcGL), for a
   // host that created the context itself rather than through ImGuiOverlay. Where imgui is a static
   // library linked into both the host and libcvcGL (the cvcpkg Windows imgui), each copy keeps its
   // own current context, so without this the backend sees none and crashes. With ImGuiOverlay, or
   // a shared imgui, it is not needed and harmless. Pass nullptr before destroying `ctx`.
   static void setImGuiContext(ImGuiContext *ctx);
+
+  // After each menu title (begin_menu) and action item of a menu bar's menus: its label and screen
+  // rect (x0, y0, x1, y1), for a test or a tool driving the menus of a backend it does not own (an
+  // AriRuntime's). Empty: none.
+  using MenuItemProbe = std::function<void(const std::string &label, const float rect[4])>;
+  void set_menu_item_probe(MenuItemProbe probe) { m_menuItemProbe = std::move(probe); }
 
 protected:
   // settings() calls this after each key's row, with the screen rects (x0, y0, x1, y1) of its
@@ -252,11 +298,20 @@ protected:
     (void)editor;
     (void)reset;
   }
+  // §5.28 after each item of a context menu, and each button of the Select text window: its label
+  // and screen rect (x0, y0, x1, y1), for a test or a tool driving the menu.
+  virtual void context_item_drawn(const char *label, const float rect[4]) {
+    (void)label;
+    (void)rect;
+  }
 
 private:
   // §10.8 the file dialog out (pick_files), shared with SDL's callback until it answers.
   struct FileDialog;
   std::shared_ptr<FileDialog> m_fileDialog;
+  // §5.29 the Save dialog out (ask_save_path), shared with SDL's callback until it answers.
+  struct SaveDialog;
+  std::shared_ptr<SaveDialog> m_saveDialog;
 
   // Per-instance tf_editor state (the drag gesture, the working model while a delayed-update drag
   // is in flight, popups), keyed by the editor's `key`. Defined in tf_editor_imgui.cpp; shared_ptr
@@ -276,6 +331,7 @@ private:
     bool split = false;     // split-pane mode vs table mode
     bool flow = false;      // a horizontal row with no col_widths: cells side by side
     bool resizable = false; // table mode: draggable columns, whose widths persist (§11.4)
+    bool header = false;    // table mode: its first row is a header row (Layout::header_row)
     int cols = 1;
     int cell = 0;              // cells emitted so far
     std::vector<float> row_px; // resolved row heights (px; 0 = auto/fit)
@@ -310,6 +366,9 @@ private:
   // window_geometry() / grid_tracks() return. No ImGui types (backend-header-clean).
   cvc::ariadne::WindowGeom m_pendingSeed;
   bool m_haveSeed = false;
+  // ARIADNE_SHELL.md 4.6 the last window begun had the focus / the pointer; the last text field
+  // drawn was being typed into.
+  bool m_windowFocused = false, m_windowHovered = false, m_fieldKeyboard = false;
   // The menubar's tray this frame: where its next icon goes (screen x), and whether it is drawn at
   // all (not when even the overflow icon has no room beside the menus).
   float m_trayX = 0.0f, m_trayY = 0.0f;
@@ -401,13 +460,6 @@ private:
   // W x H; 0 when nothing is published under it. Render thread (the GL context current).
   unsigned int image_texture(const char *name, int &W, int &H);
 
-  // cut_window_background(): each open window's cuts, innermost last, and the windows (by ImGui
-  // name) that made cuts the last time they were drawn, which draw their own background.
-  struct WindowCuts;
-  std::vector<std::shared_ptr<WindowCuts>> m_windowCuts;
-  void paint_window_background(WindowCuts &cuts); // end_window, ImGui builds only
-  std::unordered_set<std::string> m_cutWindows;
-
   // §5.12 backdrops open in this frame, innermost last (a splitter each, so they nest).
   struct BackdropFrame;
   std::vector<std::shared_ptr<BackdropFrame>> m_backdrops;
@@ -422,7 +474,14 @@ private:
   std::vector<std::shared_ptr<ItemGroupFrame>> m_itemGroups;
   unsigned int m_groupHitId = 0;
   bool m_groupHit = false;
+  // §5.30 the document's context areas open, innermost last (true: an item's, an ImGui group); the
+  // last item area closed, as a screen rect (min x, min y, max x, max y). Which menu is open, and
+  // the areas' ids, are ContextMenus'.
+  std::vector<bool> m_contextAreas;
+  float m_contextRect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   std::function<bool(bool)> m_setFullscreen; // set_fullscreen_handler
+  MenuItemProbe m_menuItemProbe;             // set_menu_item_probe
+  void probe_menu_item(const char *label);   // the last item, to m_menuItemProbe
   std::function<bool()> m_isFullscreen;
   bool m_inFullscreenView = false; // between begin_ and end_fullscreen_view: an ImGui window open
 
@@ -455,6 +514,17 @@ private:
   // end_window measures what the window draws after it.
   std::shared_ptr<TextViewState> m_lastTextView;
   void *m_lastTextViewWindow = nullptr;
+
+  // §5.28 context menus (ImGuiBackend.cpp): the one open and what it offers, a field's action
+  // waiting for the field to have the focus again, the Select text window, a long press, and what
+  // the browser's pointer release would copy or paste. Made on first use.
+  struct ContextMenus;
+  std::shared_ptr<ContextMenus> m_menus;
+  ContextMenus &context_menus();
+  // The context menu of the read-only item just drawn, which shows `shown`: Copy (it, or the
+  // next_item_copy text) and Select text... `menu_item`: a menu item, which has one only when
+  // next_item_copy gave it one.
+  void copy_menu(const std::string &shown, bool menu_item = false);
 };
 
 } // namespace gl

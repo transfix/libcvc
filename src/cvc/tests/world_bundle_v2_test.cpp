@@ -12,9 +12,13 @@
 // as a bundle and read back is the same world, a generated world included, and writing what was
 // read gives the same bytes, so its hash is the world's.
 
+#include <boost/property_tree/json_parser.hpp>
 #include <cmath>
 #include <cvc/core/app.h>
 #include <cvc/geometry/height_field.h>
+#include <cvc/image/image.h>
+#include <cvc/image/image_decode.h>
+#include <cvc/image/image_encode.h>
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h>
 #include <cvc/physics/world.h>
@@ -23,11 +27,15 @@
 #include <cvc/world/generated_world.h>
 #include <cvc/world/surface.h>
 #include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <map>
+#include <optional>
+#include <sstream>
 #include <string>
 
 using namespace cvc::world;
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -329,6 +337,9 @@ TEST(CityBundleV2, AGeneratedWorldIsTheSameWorldReadBack) {
   city_bundle_write info;
   info.generator = b.generator;
   info.water_level = b.water_level;
+  for (const char *extra : {"props.json", "streets.json", "ground.png"})
+    if (files.count(extra))
+      info.extra[extra] = files.at(extra);
   const city_bundle_files again = city_bundle_bytes(app, b.geometry, info);
   EXPECT_EQ(city_bundle_hash(again), b.hash);
   // And the same params make the same bundle.
@@ -377,4 +388,362 @@ TEST(CityBundleV2, PhysicsRunsTheSameOnEveryLoad) {
         worst = std::max(worst, std::fabs(hit->point.z - gw.height(x, y)));
     }
   EXPECT_LT(worst, 0.01);
+}
+
+// ── GB3: everything the renderer draws is in the bundle (world_from_bundle) ──
+
+// A generated world's bundle holds the props' coarser rungs and their cells, the streets and the
+// painted ground; read back, it is the world the renderer drew: the same meshes, cells, streets,
+// counts, terrain chunks and water, rebuilt where they are derived. Written again with its ground,
+// it is the same bundle.
+TEST(CityBundleV2, AGeneratedWorldReadsBackAsTheWorldItDraws) {
+  cvc::app app;
+  if (!have_glb())
+    GTEST_SKIP() << "no glb writer (Assimp off)";
+  generated_world_params p = small_params();
+  p.water_level_m = 2.0; // some water, so the rebuilt water has something to match
+  const generated_world gw = generate_world(app, p);
+  ASSERT_FALSE(gw.prop_cells.empty());
+  ASSERT_FALSE(gw.props_r1.const_tris().empty());
+  const city_bundle_files files = generated_world_bundle(app, gw, "test");
+  for (const char *f : {"props_r1.glb", "props_r2.glb", "props.json", "streets.json", "ground.png"})
+    EXPECT_EQ(files.count(f), 1u) << f;
+  const city_bundle b = load_city_bundle(app, city_bundle_memory_reader(files), "generated");
+  const bundle_world bw = world_from_bundle(app, b, city_bundle_memory_reader(files));
+  ASSERT_TRUE(bw.world);
+  const generated_world &w = *bw.world;
+
+  EXPECT_EQ(generated_world_params_json(w.params), generated_world_params_json(gw.params));
+  EXPECT_EQ(w.terrain->heights(), gw.terrain->heights());
+  EXPECT_EQ(w.terrain->cell_materials(), gw.terrain->cell_materials());
+  auto same_faces = [](const cvc::geometry &a, const cvc::geometry &c, const char *what) {
+    EXPECT_EQ(a.const_tris().size(), c.const_tris().size()) << what;
+    EXPECT_EQ(a.const_lines().size(), c.const_lines().size()) << what;
+    EXPECT_EQ(a.const_colors().empty(), c.const_colors().empty()) << what;
+  };
+  same_faces(w.buildings, gw.buildings, "buildings");
+  same_faces(w.roads, gw.roads, "roads");
+  same_faces(w.props, gw.props, "props");
+  same_faces(w.foliage, gw.foliage, "foliage");
+  same_faces(w.needles, gw.needles, "needles");
+  same_faces(w.props_r1, gw.props_r1, "props_r1");
+  same_faces(w.props_r2, gw.props_r2, "props_r2");
+
+  // The cells: the same runs of faces and bounds; each cell's mesh is the cell's.
+  EXPECT_DOUBLE_EQ(w.prop_cell_m, gw.prop_cell_m);
+  ASSERT_EQ(w.prop_cells.size(), gw.prop_cells.size());
+  for (std::size_t i = 0; i < w.prop_cells.size(); ++i) {
+    const auto &a = w.prop_cells[i], &c = gw.prop_cells[i];
+    for (int k = 0; k < 3; ++k) {
+      EXPECT_DOUBLE_EQ(a.min[k], c.min[k]) << i;
+      EXPECT_DOUBLE_EQ(a.max[k], c.max[k]) << i;
+    }
+    const std::pair<const generated_world::prop_span *, const generated_world::prop_span *>
+        spans[] = {{&a.props, &c.props},
+                   {&a.foliage, &c.foliage},
+                   {&a.needles, &c.needles},
+                   {&a.props_r1, &c.props_r1},
+                   {&a.props_r2, &c.props_r2}};
+    const cvc::geometry *meshes[][2] = {{&w.props, &gw.props},
+                                        {&w.foliage, &gw.foliage},
+                                        {&w.needles, &gw.needles},
+                                        {&w.props_r1, &gw.props_r1},
+                                        {&w.props_r2, &gw.props_r2}};
+    for (int s = 0; s < 5; ++s) {
+      EXPECT_EQ(spans[s].first->c0, spans[s].second->c0) << i << " " << s;
+      EXPECT_EQ(spans[s].first->c1, spans[s].second->c1) << i << " " << s;
+      const cvc::geometry got = prop_span_mesh(*meshes[s][0], *spans[s].first);
+      const cvc::geometry want = prop_span_mesh(*meshes[s][1], *spans[s].second);
+      EXPECT_EQ(got.const_tris().size(), want.const_tris().size()) << i << " " << s;
+      EXPECT_EQ(got.const_lines().size(), want.const_lines().size()) << i << " " << s;
+      EXPECT_LE(got.const_points().size(), want.const_points().size()) << i << " " << s;
+      for (const auto &f : got.const_tris())
+        for (int k = 0; k < 3; ++k)
+          EXPECT_LT(std::size_t(f[k]), got.const_points().size()) << i << " " << s;
+    }
+  }
+
+  // The streets and the city's counts.
+  ASSERT_EQ(w.streets.nodes.size(), gw.streets.nodes.size());
+  ASSERT_EQ(w.streets.segments.size(), gw.streets.segments.size());
+  for (std::size_t i = 0; i < w.streets.segments.size(); ++i) {
+    EXPECT_EQ(w.streets.segments[i].a, gw.streets.segments[i].a);
+    EXPECT_EQ(w.streets.segments[i].b, gw.streets.segments[i].b);
+    EXPECT_DOUBLE_EQ(w.streets.segments[i].width, gw.streets.segments[i].width);
+    EXPECT_EQ(w.streets.segments[i].kind, gw.streets.segments[i].kind);
+    EXPECT_EQ(w.streets.segments[i].arterial, gw.streets.segments[i].arterial);
+  }
+  for (std::size_t i = 0; i < w.streets.nodes.size(); ++i) {
+    EXPECT_DOUBLE_EQ(w.streets.nodes[i].x, gw.streets.nodes[i].x);
+    EXPECT_DOUBLE_EQ(w.streets.nodes[i].y, gw.streets.nodes[i].y);
+  }
+  EXPECT_EQ(w.building_count, gw.building_count);
+  EXPECT_EQ(w.archetypes, gw.archetypes);
+  EXPECT_EQ(w.districts, gw.districts);
+  EXPECT_DOUBLE_EQ(w.road_length, gw.road_length);
+
+  // Rebuilt from the stored terrain: the same chunks, and the same water.
+  EXPECT_EQ(w.terrain_layout.chunk_rows, gw.terrain_layout.chunk_rows);
+  EXPECT_EQ(w.terrain_layout.chunk_cols, gw.terrain_layout.chunk_cols);
+  ASSERT_EQ(w.terrain_chunks.size(), gw.terrain_chunks.size());
+  for (std::size_t i = 0; i < w.terrain_chunks.size(); ++i) {
+    const auto &a = w.terrain_chunks[i], &c = gw.terrain_chunks[i];
+    ASSERT_EQ(a.rungs.size(), c.rungs.size()) << i;
+    EXPECT_EQ(a.error_m, c.error_m) << i;
+    ASSERT_EQ(a.water.size(), c.water.size()) << i;
+    for (std::size_t k = 0; k < a.rungs.size(); ++k) {
+      EXPECT_EQ(a.rungs[k].const_tris().size(), c.rungs[k].const_tris().size()) << i;
+      if (k < a.water.size())
+        EXPECT_EQ(a.water[k].const_tris().size(), c.water[k].const_tris().size()) << i;
+    }
+  }
+  EXPECT_GT(gw.water.wet_cells(), 0u);
+  EXPECT_EQ(w.water.wet_cells(), gw.water.wet_cells());
+  EXPECT_EQ(w.water_ground.size(), gw.water_ground.size());
+
+  // The ground: the material painting at the bundle's size for the world (the largest, on a world
+  // 400 m across), texel for texel.
+  const int T = world_ground_size_for(gw);
+  EXPECT_EQ(T, world_ground_size);
+  ASSERT_EQ(bw.ground.width, T);
+  ASSERT_EQ(bw.ground.height, T);
+  EXPECT_TRUE(bw.ground.rgb == paint_surface(gw, surface_color::material, T));
+
+  // Written again, with its ground: the same bundle.
+  const city_bundle_files again = generated_world_bundle(app, w, "test", &bw.ground);
+  EXPECT_EQ(city_bundle_hash(again), b.hash);
+  for (const auto &[name, bytes] : files)
+    if (name != "world.json") {
+      ASSERT_EQ(again.count(name), 1u) << name;
+      EXPECT_TRUE(*again.at(name) == *bytes) << name;
+    }
+}
+
+// A world under 256 m across has a ground of fewer texels: the fewest, a power of two, at most
+// world_ground_texel_m apart over its grid's extent. A 200 m world's is 1024 a side (2048 was 10 cm
+// a texel), and its bundle holds that painting, texel for texel.
+TEST(CityBundleV2, ASmallWorldsGroundIsSizedToIt) {
+  auto sized = [](double across) {
+    generated_world w;
+    w.grid.min_x = w.grid.min_y = -0.5 * across;
+    w.grid.max_x = w.grid.max_y = 0.5 * across;
+    return world_ground_size_for(w);
+  };
+  EXPECT_EQ(sized(100.0), 512); // the smallest world (half_m 50)
+  EXPECT_EQ(sized(200.0), 1024);
+  EXPECT_EQ(sized(255.0), 1024);
+  EXPECT_EQ(sized(256.0), world_ground_size);
+  EXPECT_EQ(sized(1200.0), world_ground_size); // the default world
+  EXPECT_EQ(sized(10000.0), world_ground_size);
+  EXPECT_EQ(sized(0.0), world_ground_size); // no extent: the largest
+  for (const double across : {100.0, 200.0, 255.0, 256.0, 1200.0}) {
+    const int T = sized(across);
+    if (T < world_ground_size) // fine enough
+      EXPECT_LE(across / (T - 1), world_ground_texel_m) << across;
+    if (T > 256) // and the fewest that are
+      EXPECT_GT(across / (T / 2 - 1), world_ground_texel_m) << across;
+  }
+
+  cvc::app app;
+  if (!have_glb())
+    GTEST_SKIP() << "no glb writer (Assimp off)";
+  generated_world_params p = small_params();
+  p.half_m = 100.0;
+  p.trees = 4;
+  p.rocks = 2;
+  p.buildings = 4;
+  const generated_world gw = generate_world(app, p);
+  ASSERT_EQ(world_ground_size_for(gw), 1024);
+  const city_bundle_files files = generated_world_bundle(app, gw, "test");
+  const city_bundle b = load_city_bundle(app, city_bundle_memory_reader(files), "small");
+  const bundle_world bw = world_from_bundle(app, b, city_bundle_memory_reader(files));
+  ASSERT_EQ(bw.ground.width, 1024);
+  ASSERT_EQ(bw.ground.height, 1024);
+  EXPECT_TRUE(bw.ground.rgb == paint_surface(gw, surface_color::material, 1024));
+}
+
+// A version 1 city (terrain.json, satellite.png) is a world to draw too: its terrain and chunks,
+// no water (it has no level), and the satellite image as its ground.
+TEST(CityBundleV2, AVersionOneCityIsAWorldToDraw) {
+  cvc::app app;
+  const fs::path dir = fs::temp_directory_path() / "cvc_gb3_v1_city";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  {
+    std::ofstream tj(dir / "terrain.json");
+    tj << R"({"bounds": {"min_x": 100, "min_y": -50, "max_x": 400, "max_y": 150},
+  "rows": 5, "cols": 7, "grid": [)";
+    for (int r = 0; r < 5; ++r) {
+      tj << (r ? ", [" : "[");
+      for (int c = 0; c < 7; ++c)
+        tj << (c ? ", " : "") << (4 - r) + 0.5 * c;
+      tj << "]";
+    }
+    tj << "]}";
+  }
+  {
+    std::vector<unsigned char> px(16 * 8 * 3);
+    for (int y = 0; y < 8; ++y)
+      for (int x = 0; x < 16; ++x)
+        px[std::size_t(y * 16 + x) * 3] = static_cast<unsigned char>(y * 30); // red rises south
+    const std::string png = cvc::encode_png(
+        cvc::image(16, 8, cvc::image::pixel_format::RGB, cvc::image::data_type::u8, px.data()));
+    std::ofstream(dir / "satellite.png", std::ios::binary) << png;
+  }
+  city_bundle_options o;
+  o.buildings = false;
+  const city_bundle b = load_city_bundle(app, dir.string(), o);
+  const bundle_world bw = world_from_bundle(app, b, city_bundle_dir_reader(dir.string()));
+  ASSERT_TRUE(bw.world);
+  const generated_world &w = *bw.world;
+  EXPECT_EQ(w.terrain->rows(), 5);
+  EXPECT_EQ(w.terrain->cols(), 7);
+  EXPECT_DOUBLE_EQ(w.grid.min_x, 100.0);
+  EXPECT_DOUBLE_EQ(w.grid.max_y, 150.0);
+  EXPECT_DOUBLE_EQ(w.params.half_m, 150.0);
+  EXPECT_EQ(w.params.terrain, "bundle");
+  EXPECT_FALSE(w.terrain_chunks.empty());
+  EXPECT_EQ(w.water.wet_cells(), 0u);
+  EXPECT_LT(w.params.water_level_m, w.height_min);
+  for (const terrain_chunk &ch : w.terrain_chunks)
+    EXPECT_TRUE(ch.water.empty());
+  EXPECT_TRUE(w.buildings.const_points().empty());
+  EXPECT_TRUE(w.prop_cells.empty());
+  // The satellite image, rows south first: the image's bottom row (red 210) is row 0.
+  ASSERT_EQ(bw.ground.width, 16);
+  ASSERT_EQ(bw.ground.height, 8);
+  EXPECT_EQ(bw.ground.rgb[0], 210);
+  EXPECT_EQ(bw.ground.rgb[std::size_t(7 * 16) * 3], 0);
+  fs::remove_all(dir);
+}
+
+// A props.json or streets.json that does not fit the meshes says so.
+TEST(CityBundleV2, ABadRendererFileSaysWhy) {
+  cvc::app app;
+  if (!have_glb())
+    GTEST_SKIP() << "no glb writer (Assimp off)";
+  const generated_world gw = generate_world(app, small_params());
+  city_bundle_files files = generated_world_bundle(app, gw, "test");
+  const city_bundle b = load_city_bundle(app, city_bundle_memory_reader(files), "generated");
+  auto why = [&](const city_bundle_files &f) {
+    try {
+      world_from_bundle(app, b, city_bundle_memory_reader(f));
+    } catch (const std::runtime_error &e) {
+      return std::string(e.what());
+    }
+    return std::string();
+  };
+  city_bundle_files bad = files;
+  bad["props.json"] = std::make_shared<const std::string>(
+      R"({"cell_m": 50, "cells": [[0, 0, 0, 1, 1, 1, 0, 99999999, 0, 0, 0, 0, 0, 0, 0, 0]]})");
+  EXPECT_NE(why(bad).find("outside its mesh"), std::string::npos) << why(bad);
+  bad = files;
+  bad["props.json"] = std::make_shared<const std::string>(R"({"cells": [[1, 2, 3]]})");
+  EXPECT_NE(why(bad).find("is not 16 numbers"), std::string::npos) << why(bad);
+  bad = files;
+  bad["streets.json"] = std::make_shared<const std::string>(
+      R"({"nodes": [[0, 0, 1]], "segments": [[0, 5, 6, 0, false]]})");
+  EXPECT_NE(why(bad).find("not in nodes"), std::string::npos) << why(bad);
+  bad = files;
+  bad["ground.png"] = std::make_shared<const std::string>("not a png");
+  EXPECT_NE(why(bad).find("ground.png"), std::string::npos) << why(bad);
+}
+
+// A saved world's files for other software (GB4): the terrain as a glb with a mesh per surface its
+// cells use, a 16-bit height map at full size with the north row at the top, and the JSON that
+// reads it; under export/, which the hash leaves out and a directory keeps as a subdirectory.
+TEST(CityBundleV2, AWorldsExportsAreItsTerrainForOtherSoftware) {
+  cvc::app app;
+  if (!have_glb())
+    GTEST_SKIP() << "no glb writer (Assimp off)";
+  const world_geometry w = small_world_geometry();
+  const city_bundle_files ex = city_bundle_exports(app, w, 1.5);
+  ASSERT_EQ(ex.size(), 3u);
+  ASSERT_TRUE(ex.count("export/terrain.glb") && ex.count("export/heightmap.png") &&
+              ex.count("export/heightmap.json"));
+  const cvc::height_field &t = *w.terrain();
+  float lo = t.heights().front(), hi = lo;
+  for (float v : t.heights()) {
+    lo = std::min(lo, v);
+    hi = std::max(hi, v);
+  }
+
+  boost::property_tree::ptree j;
+  {
+    std::istringstream in(*ex.at("export/heightmap.json"));
+    boost::property_tree::read_json(in, j);
+  }
+  EXPECT_EQ(j.get<int>("rows"), 5);
+  EXPECT_EQ(j.get<int>("cols"), 6);
+  EXPECT_DOUBLE_EQ(j.get<double>("bounds.min_x"), -10.0);
+  EXPECT_DOUBLE_EQ(j.get<double>("bounds.max_y"), 8.0);
+  EXPECT_DOUBLE_EQ(j.get<double>("min_height_m"), lo);
+  EXPECT_DOUBLE_EQ(j.get<double>("max_height_m"), hi);
+  EXPECT_DOUBLE_EQ(j.get<double>("water_level_m"), 1.5);
+  EXPECT_EQ(j.get<int>("mesh.rows"), 5);
+  EXPECT_EQ(j.get<int>("mesh.cols"), 6);
+
+  // The height map: 6 x 5, row 0 the north row; an 8-bit read gives each sample's high byte.
+  const std::string &png = *ex.at("export/heightmap.png");
+  EXPECT_EQ(static_cast<unsigned char>(png[24]), 16u);
+  const cvc::image img = cvc::decode_image(png.data(), png.size());
+  ASSERT_EQ(img.width(), 6);
+  ASSERT_EQ(img.height(), 5);
+  const auto *px = static_cast<const unsigned char *>(img.data());
+  for (int r = 0; r < 5; ++r)
+    for (int c = 0; c < 6; ++c) {
+      const double u = (t.height_at(r, c) - lo) / (hi - lo);
+      const long v = std::lround(u * 65535.0);
+      EXPECT_EQ(px[((4 - r) * 6 + c) * 4], v >> 8) << r << "," << c;
+    }
+
+  // The mesh: two triangles a cell, a mesh for each of the two surfaces, its material named by it.
+  const std::string &glb = *ex.at("export/terrain.glb");
+  const cvc::model m = cvc::read_model_from_memory(app, glb.data(), glb.size(), ".glb");
+  std::size_t tris = 0;
+  std::map<std::string, std::size_t> materials;
+  for (const auto &mm : m.meshes) {
+    tris += mm.geom.const_tris().size();
+    ASSERT_GE(mm.material, 0);
+    ++materials[m.materials[mm.material].name];
+  }
+  EXPECT_EQ(tris, 4u * 5u * 2u);
+  EXPECT_EQ(m.meshes.size(), 2u);
+  EXPECT_EQ(materials.count("asphalt"), 1u);
+  EXPECT_EQ(materials.count("dirt"), 1u);
+
+  // A mesh cap resamples the mesh over the same extent; the height map stays full size.
+  const city_bundle_files capped = city_bundle_exports(app, w, std::nullopt, 3);
+  {
+    std::istringstream in(*capped.at("export/heightmap.json"));
+    boost::property_tree::ptree s;
+    boost::property_tree::read_json(in, s);
+    EXPECT_EQ(s.get<int>("rows"), 5);
+    EXPECT_EQ(s.get<int>("mesh.rows"), 3);
+    EXPECT_EQ(s.get<int>("mesh.cols"), 3);
+    EXPECT_FALSE(s.get_optional<double>("water_level_m"));
+  }
+  const std::string &sg = *capped.at("export/terrain.glb");
+  const cvc::model sm = cvc::read_model_from_memory(app, sg.data(), sg.size(), ".glb");
+  std::size_t stris = 0;
+  for (const auto &mm : sm.meshes)
+    stris += mm.geom.const_tris().size();
+  EXPECT_EQ(stris, 2u * 2u * 2u);
+
+  // Beside the bundle: the hash is the bundle's, and a directory reads as the same world.
+  city_bundle_files files = city_bundle_bytes(app, w);
+  const std::string hash = city_bundle_hash(files);
+  for (const auto &[name, bytes] : ex)
+    files[name] = bytes;
+  EXPECT_EQ(city_bundle_hash(files), hash);
+  const auto dir = fs::temp_directory_path() / "cvc_city_bundle_v2_exports";
+  fs::remove_all(dir);
+  write_city_bundle(dir.string(), files);
+  EXPECT_TRUE(fs::is_regular_file(dir / "export" / "heightmap.png"));
+  const city_bundle b = load_city_bundle(app, dir.string());
+  EXPECT_EQ(b.hash, hash);
+  EXPECT_EQ(b.geometry.items().size(), 3u);
+  fs::remove_all(dir);
+  EXPECT_THROW(write_city_bundle(dir.string(), {{"../escape", nullptr}}), std::invalid_argument);
+  fs::remove_all(dir);
 }

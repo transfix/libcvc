@@ -135,6 +135,10 @@ TEST(RoomAvatar, TheCatalogRoundTripsAndSeedsOnce) {
   const conf::avatar_catalog now = conf::read_avatar_catalog(app, "r");
   ASSERT_EQ(now.colors.size(), 1u);
   EXPECT_EQ(now.colors[0].id, want.colors[1].id);
+  EXPECT_EQ(
+      app.root().findDescendant(conf::room_avatars_path("r") + ".colors." + want.colors[0].id),
+      nullptr)
+      << "a dropped option leaves the tree";
   ASSERT_EQ(now.accessories.size(), 1u);
   EXPECT_EQ(now.accessories[0].parts.size(), 1u);
   EXPECT_THROW(
@@ -261,6 +265,26 @@ TEST(RoomAvatar, ThePolicyAndAReserveRoundTrip) {
   EXPECT_EQ(t, 77u);
 }
 
+// An avatar's motion (walker@2, OW9c): nothing while it has only walked, so a dry world's tree is
+// unchanged; then what it is doing in the water, back to walking once it was anything else.
+TEST(RoomAvatar, TheMotionIsPublishedOnceItLeavesTheLand) {
+  cvc::app app;
+  using cvc::ariadne::avatar_motion;
+  avatar_motion m = avatar_motion::swimming;
+  conf::write_avatar_motion(app, "r", "A", avatar_motion::walking);
+  EXPECT_FALSE(conf::read_avatar_motion(app, "r", "A", m)) << "only walked: nothing written";
+  conf::write_avatar_motion(app, "r", "A", avatar_motion::wading);
+  ASSERT_TRUE(conf::read_avatar_motion(app, "r", "A", m));
+  EXPECT_EQ(m, avatar_motion::wading);
+  conf::write_avatar_motion(app, "r", "A", avatar_motion::swimming);
+  ASSERT_TRUE(conf::read_avatar_motion(app, "r", "A", m));
+  EXPECT_EQ(m, avatar_motion::swimming);
+  conf::write_avatar_motion(app, "r", "A", avatar_motion::walking);
+  ASSERT_TRUE(conf::read_avatar_motion(app, "r", "A", m));
+  EXPECT_EQ(m, avatar_motion::walking) << "out of the water again";
+  EXPECT_FALSE(cvc::ariadne::avatar_motion_of("flying", m));
+}
+
 // Across the wire: the relay's catalog reaches a client, the client's choice reaches the relay and
 // the other client, and both clients resolve the chooser's look the same -- the chooser included.
 // The relay's write gate lets a participant write its own choice and nothing else.
@@ -356,7 +380,10 @@ TEST(RoomAvatar, ThePanelPublishesTheBudgetLedgerAndHistory) {
   EXPECT_EQ(get("ready"), "1");
   EXPECT_EQ(get("look.color"), "Teal");
   EXPECT_EQ(get("look.accessory"), "Cap");
-  EXPECT_EQ(get("controller"), "walker@1") << "the room's (its rules' default)";
+  EXPECT_EQ(get("controller"), "walker@2") << "the room's (its rules' default)";
+  EXPECT_EQ(get("density"), "985 kg/m^3: floats head-out") << "a person's (OW9b)";
+  EXPECT_EQ(get("motion"), "walking") << "on the floor (OW9d)";
+  EXPECT_EQ(get("ledger.swam"), "none") << "not a stroke yet";
   EXPECT_EQ(get("body"), "0.50 x 0.50 x 1.70 m box, 70 kg");
   EXPECT_EQ(get("policy.reserve"), "30.0 kJ");
   EXPECT_EQ(get("policy.sustains"), "2.2 m/s");
@@ -443,6 +470,37 @@ TEST(RoomAvatar, ThePanelRereadsTheCatalogOnlyWhenItChanges) {
   panel.update(client, app, "elsewhere", "A", 1.0 / 60.0);
   EXPECT_EQ(shown(), " / ");
   EXPECT_EQ(panel.catalog_reads(), 4u);
+}
+
+// A document that left with (room-leave) and joins again gets back what it had published, here its
+// avatar choice, though the relay removed its participant node meanwhile.
+TEST(RoomAvatar, ARejoinAfterALeaveBringsTheChoiceBack) {
+  cvc::app app;
+  conf::register_room_intrinsics(app);
+  cvc::ariadne::Runtime rt(app, "");
+  const auto get = [&](const std::string &path) {
+    cvc::state *n = app.root().findDescendant(path);
+    return n ? n->value() : std::string("<missing>");
+  };
+  conf::seed_avatar_catalog(app, "room");
+  ASSERT_EQ(run_to_end(rt, "(begin (set j (room-join \"ep\" \"room\"))"
+                           "  (state-set \"tok\" (get-attr j \"token\"))"
+                           "  (state-set \"pid\" (get-attr j \"pid\"))"
+                           "  (room-set-avatar (state-get \"tok\") \"teal\" \"cap\"))"),
+            "");
+  const std::string pid = get("pid");
+  ASSERT_NE(pid, "<missing>");
+  const std::string choice = conf::room_participant_path("room", pid) + ".avatar.color";
+  ASSERT_EQ(get(choice), "teal");
+
+  ASSERT_EQ(run_to_end(rt, "(room-leave (state-get \"tok\"))"), "");
+  ASSERT_TRUE(conf::room_remove(app, "room", pid)); // the relay, after its grace
+  ASSERT_EQ(get(choice), "<missing>");
+
+  ASSERT_EQ(run_to_end(rt, "(state-set \"tok\" (get-attr (room-join \"ep\" \"room\") \"token\"))"),
+            "");
+  EXPECT_EQ(get(choice), "teal");
+  EXPECT_EQ(get(conf::room_participant_path("room", pid) + ".presence.joined"), "1");
 }
 
 // The avatar verbs a document calls every tick (conference_roster.ari's on_tick:

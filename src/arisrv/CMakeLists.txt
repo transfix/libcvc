@@ -86,9 +86,10 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARISRV_WITH_PYTHON))
     endif()
     cvc_ariadne_python_host(arisrvx SERVER)
     # ... and clients' WebAssembly guests (client_guests:, roadmap §6.3 and §8.6, G4) where
-    # wasmtime's C API is found (src/ariadne_wasm); with -DARISRV_WITH_WASM=ON a missing one is a
-    # configure error. Stock arisrv carries no wasm runtime.
-    option(ARISRV_WITH_WASM "arisrvx requires WebAssembly guests (wasmtime's C API)" OFF)
+    # a runtime is found (src/ariadne_wasm: wasmtime's C API, or WAMR's where there is no wasmtime);
+    # with -DARISRV_WITH_WASM=ON a missing one is a configure error. Stock arisrv carries no wasm
+    # runtime.
+    option(ARISRV_WITH_WASM "arisrvx requires WebAssembly guests (wasmtime's or WAMR's C API)" OFF)
     include("${CMAKE_CURRENT_LIST_DIR}/../ariadne_wasm/ariadne_wasm.cmake")
     cvc_find_ariadne_wasm(ARISRV_WITH_WASM)
     set(ARISRVX_WASM ${CVC_ARIADNE_WASM_FOUND})
@@ -123,6 +124,12 @@ endif()
 if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   set(_srv_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests")
   set(_srv_listen "--room@@ctest@@--state-listen@@127.0.0.1:0@@--media-listen@@127.0.0.1:0@@--ws-listen@@127.0.0.1:0")
+  # The schemes a client dials the relay by: gRPC always, and the WebSocket only with
+  # CVC_ENABLE_WS. Without it the relay has no WebSocket, and a ws pair would only fail.
+  set(_srv_schemes grpc)
+  if(CVC_ENABLE_WS)
+    list(APPEND _srv_schemes ws)
+  endif()
   add_test(NAME arisrv_doc_echo
            COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
                    "-DARGS=--doc@@${_srv_tests}/echo_server.ari@@${_srv_listen}" -DSTATUS=0
@@ -167,7 +174,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                    "-DARGS=--doc@@${_srv_tests}/set_after_world.ari@@--set@@conf.rooms.ctest.scene.rev=7@@--set@@conf.rooms.ctest.scene.objects.ref.transform.pos.z=2@@${_srv_listen}"
                    -DSTATUS=0
                    "-DEXPECT1=world: cvc://worlds/default\\.ari for room 'ctest': 2 objects, 1 light, shadows on"
-                   "-DEXPECT2=rules: cvc://worlds/default\\.ari: avatars are person \\(70 kg, 0\\.50 x 0\\.50 x 1\\.70 m\\) on walker@1, at most 4\\.0 m/s, gravity 9\\.81 m/s\\^2; energy on; an empty reserve rests"
+                   "-DEXPECT2=rules: cvc://worlds/default\\.ari: avatars are person \\(70 kg, 0\\.50 x 0\\.50 x 1\\.70 m\\) on walker@2, at most 4\\.0 m/s, gravity 9\\.81 m/s\\^2; energy on; an empty reserve rests"
                    -P "${_srv_tests}/run_arisrv.cmake")
   set_tests_properties(arisrv_set_after_world PROPERTIES
                        ENVIRONMENT "CVC_ARIADNE_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
@@ -304,7 +311,8 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "-DARGS=--python@@${_srv_tests}/net_program.py@@--net-threads@@3@@${_x_path}@@${_srv_listen}"
                      -DSTATUS=0 "-DEXPECT1=net: the connection engine runs 3 I/O thread"
                      "-DEXPECT2=net_program: ok: .*3 I/O threads"
-                     "-DEXPECT3=net_program: closed peer_closed" "-DREJECT=FAILED"
+                     "-DEXPECT3=net_program: closed peer_closed"
+                     "-DEXPECT4=net_program: tls (ok|skipped)" "-DREJECT=FAILED"
                      -P "${_srv_tests}/run_arisrv.cmake")
     add_test(NAME arisrvx_python_interpreter
              COMMAND arisrvx python -c "import _arihost; print(_arihost.host(), _arihost.attached())")
@@ -412,11 +420,14 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        --scheme grpc ${_auth_relay} ${_auth_client}
                        --client-env=CVC_ARIADNE_ROOM_TOKEN=staff-token-0123456789
                        "--client-arg=${_srv_tests}/auth_staff.ari")
-      add_test(NAME arisrvx_auth_user_ws
-               COMMAND ${_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:ari>
-                       --scheme ws ${_auth_relay} ${_auth_client}
-                       --client-env=CVC_ARIADNE_ROOM_TOKEN=user-token-0123456789
-                       "--client-arg=${_srv_tests}/auth_user.ari")
+      if(CVC_ENABLE_WS)
+        add_test(NAME arisrvx_auth_user_ws
+                 COMMAND ${_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:ari>
+                         --scheme ws ${_auth_relay} ${_auth_client}
+                         --client-env=CVC_ARIADNE_ROOM_TOKEN=user-token-0123456789
+                         "--client-arg=${_srv_tests}/auth_user.ari")
+        list(APPEND _call_tests arisrvx_auth_user_ws)
+      endif()
       foreach(_case wrong:nope-token-0123456789 slow:slow-token-0123456789
                     raises:boom-token-0123456789)
         string(REPLACE ":" ";" _case "${_case}")
@@ -438,7 +449,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        --scheme grpc ${_auth_relay} ${_auth_client}
                        --client-credential=relaytok=staff-token-0123456789
                        "--client-arg=${_srv_tests}/auth_credential.ari")
-      list(APPEND _call_tests arisrvx_auth_staff arisrvx_auth_user_ws arisrvx_auth_credential)
+      list(APPEND _call_tests arisrvx_auth_staff arisrvx_auth_credential)
 
       # The read_scope hook (S6, §6.5.6): tests/scope_service.py admits bob, who reads svc.public
       # and his projects; tests/scope_user.ari sees a project's subtree arrive as he joins it, go
@@ -451,7 +462,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       foreach(_a IN LISTS CVC_ARIADNE_PYTHON_TEST_PATH)
         list(APPEND _scope_relay "--relay-arg=${_a}")
       endforeach()
-      foreach(_scheme grpc ws)
+      foreach(_scheme IN LISTS _srv_schemes)
         set(_name arisrvx_read_scope)
         if(_scheme STREQUAL "ws")
           set(_name arisrvx_read_scope_ws)
@@ -492,7 +503,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        "--client-arg=${_srv_tests}/echo_client.ari")
       list(APPEND _call_tests arisrvx_echo_service)
     endif()
-    if(TARGET arix)
+    if(TARGET arix AND CVC_ENABLE_WS)
       add_test(NAME arisrvx_room_call_ws_arix
                COMMAND ${_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:arix>
                        --scheme ws ${_call_relay} "--expect=room-call explode from arix_[a-z0-9]+ raised"
@@ -509,13 +520,22 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   # Client identity (docs/roadmap/ARISRV_IDENTITY.md, ID1): stock arisrv keeps a record of each
   # client, answers server.whoami and server.set itself, owns profile.name (room-join asks for
   # it), and never sends a client arisrv.clients. tests/relay_pair.py runs the relay and the
-  # client, as the room-call tests do; it needs only a Python to run it, not arisrvx.
+  # client, as the room-call tests do; it needs only a Python to run it, not arisrvx. Only pycvc
+  # and arisrvx look Python up, so a build with neither (CI's gRPC job) finds an interpreter here,
+  # or these tests, rcon's among them, would silently not exist.
+  if(TARGET ari AND NOT Python3_EXECUTABLE)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+  endif()
+  if(TARGET ari AND NOT Python3_EXECUTABLE)
+    message(STATUS "arisrv: the client identity and rcon tests are off: no Python interpreter "
+                   "to run tests/relay_pair.py")
+  endif()
   if(TARGET ari AND Python3_EXECUTABLE)
     set(_id_pair "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py")
     set(_id_relay --relay-arg=--room --relay-arg=ctest --relay-arg=--state-listen
                   --relay-arg=127.0.0.1:0 --relay-arg=--media-listen --relay-arg=127.0.0.1:0
                   --relay-arg=--ws-listen --relay-arg=127.0.0.1:0)
-    foreach(_scheme grpc ws)
+    foreach(_scheme IN LISTS _srv_schemes)
       add_test(NAME arisrv_identity_${_scheme}
                COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
                        --scheme ${_scheme} ${_id_relay} --client-only --client-arg=--relay-room
@@ -559,8 +579,17 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "--relay-arg=${_srv_tests}/client_programs_server.ari" --client-only
                      --client-arg=--relay-room --client-arg=ctest
                      "--client-arg=${_srv_tests}/client_limits.ari")
+    # An admin regenerates the relay's world (ARIADNE_WORLDS section 18.8, GB5): server.regenerate
+    # is refused before server.rcon, and after it the relay's generated world is made again.
+    add_test(NAME arisrv_world_regenerate
+             COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                     --scheme grpc ${_id_relay} --relay-arg=--rcon-password-file
+                     "--relay-arg=${_srv_tests}/rcon_password.txt" --relay-arg=--doc
+                     "--relay-arg=${_srv_tests}/world_regen_server.ari" --client-only
+                     --client-arg=--relay-room --client-arg=ctest
+                     "--client-arg=${_srv_tests}/world_regen_client.ari")
     set_tests_properties(arisrv_guest_password arisrv_guest_password_refuses arisrv_rcon
-                         arisrv_client_limits PROPERTIES ENVIRONMENT "PYTHONIOENCODING=utf-8"
+                         arisrv_client_limits arisrv_world_regenerate PROPERTIES ENVIRONMENT "PYTHONIOENCODING=utf-8"
                          SKIP_REGULAR_EXPRESSION "built without yaml-cpp" TIMEOUT 120)
     # rcon's role in arisrvx (ID3): a connection rcon made an admin has the role admin in
     # ctx.principal, so tests/rcon_service.py's @export(roles=["admin"]) answers it; before rcon,
@@ -579,6 +608,51 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        "--client-arg=${_srv_tests}/rcon_admin.ari")
       cvc_ariadne_python_test_properties(arisrvx_rcon_admin_role)
       set_tests_properties(arisrvx_rcon_admin_role PROPERTIES
+                           SKIP_REGULAR_EXPRESSION "No module named '(fastapi|uvicorn|starlette)';built without yaml-cpp;needs pycvc beside arisrvx;no pycvc to convert"
+                           TIMEOUT 120)
+      # A program's connections in the client list (ID5b, ID4c): tests/clients_program_service.py
+      # opens them through host.clients as an NMDC hub would, the admin lists them, and
+      # server.kick and server.ban reach them through the program's closer.
+      set(_id_clients_relay --relay-arg=--python
+                            "--relay-arg=${_srv_tests}/clients_program_service.py"
+                            --relay-arg=--rcon-password-file
+                            "--relay-arg=${_srv_tests}/rcon_password.txt")
+      foreach(_a IN LISTS CVC_ARIADNE_PYTHON_TEST_PATH)
+        list(APPEND _id_clients_relay "--relay-arg=${_a}")
+      endforeach()
+      add_test(NAME arisrvx_clients_program
+               COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:ari>
+                       --scheme grpc ${_id_relay} ${_id_clients_relay} --client-only
+                       --client-arg=--relay-room --client-arg=ctest
+                       "--client-arg=${_srv_tests}/clients_program.ari")
+      cvc_ariadne_python_test_properties(arisrvx_clients_program)
+      set_tests_properties(arisrvx_clients_program PROPERTIES
+                           SKIP_REGULAR_EXPRESSION "No module named '(fastapi|uvicorn|starlette)';built without yaml-cpp;needs pycvc beside arisrvx;no pycvc to convert"
+                           TIMEOUT 120)
+      # A guest password through the authenticate hook (ID4c): tests/guest_hook_service.py admits a
+      # connection whose bearer host.guest_password_ok accepts (the relay compares it), and
+      # refuses a wrong one.
+      set(_id_guest_hook --relay-arg=--python "--relay-arg=${_srv_tests}/guest_hook_service.py")
+      foreach(_a IN LISTS CVC_ARIADNE_PYTHON_TEST_PATH)
+        list(APPEND _id_guest_hook "--relay-arg=${_a}")
+      endforeach()
+      add_test(NAME arisrvx_guest_password_hook
+               COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:ari>
+                       --scheme grpc ${_id_relay} ${_id_guest} ${_id_guest_hook} --client-only
+                       "--client-env=CVC_ARIADNE_GUEST_PASSWORD=correct horse battery staple"
+                       --client-arg=--relay-room --client-arg=ctest
+                       "--client-arg=${_srv_tests}/guest_hook.ari")
+      add_test(NAME arisrvx_guest_password_hook_refuses
+               COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:ari>
+                       --scheme grpc ${_id_relay} ${_id_guest} ${_id_guest_hook} --client-only
+                       --client-status 1 "--client-expect=refused this host \\(unauthenticated"
+                       "--client-env=CVC_ARIADNE_GUEST_PASSWORD=wrong horse battery staple"
+                       --client-arg=--relay-room --client-arg=ctest
+                       "--client-arg=${_srv_tests}/guest_hook.ari")
+      cvc_ariadne_python_test_properties(arisrvx_guest_password_hook)
+      cvc_ariadne_python_test_properties(arisrvx_guest_password_hook_refuses)
+      set_tests_properties(arisrvx_guest_password_hook arisrvx_guest_password_hook_refuses
+                           PROPERTIES
                            SKIP_REGULAR_EXPRESSION "No module named '(fastapi|uvicorn|starlette)';built without yaml-cpp;needs pycvc beside arisrvx;no pycvc to convert"
                            TIMEOUT 120)
     endif()

@@ -13,6 +13,9 @@
 #ifdef CVC_ENABLE_IMGUI
 
 #include "ImGuiKeyNames.h" // VTK's key names (X11's, or a browser's) as ImGui keys
+#ifdef CVC_ENABLE_SDL
+#include "SdlWindow.h" // the window's display scale (the UI's pixel ratio natively), its Cmd key
+#endif
 
 #include <cvc/gl/CameraController.h>
 #include <cvc/gl/Clipboard.h>
@@ -37,10 +40,44 @@ EM_JS(int, cvcgl_is_touch_device, (), {
           (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0)) ? 1 : 0;
 });
 
+// How far up from the page's bottom the show/hide button reaches, in CSS pixels (0: no button), as
+// the CSS variable --cvcgl-toggle-clear on the page's root: arigl-web.css stacks its Fullscreen
+// button above it, so the two never share the corner (a tap there went to Fullscreen).
+EM_JS(void, cvcgl_toggle_clearance, (double css_px), {
+  if (typeof document !== 'undefined' && document.documentElement)
+    document.documentElement.style.setProperty('--cvcgl-toggle-clear', css_px + 'px');
+});
+
 // Device pixels per CSS pixel: what VTK multiplies the canvas's CSS size by.
 EM_JS(double, cvcgl_device_pixel_ratio, (), {
   var r = globalThis.devicePixelRatio;
   return r > 0 ? r : 1.0;
+});
+
+// The page's platform name, for isApplePlatformName: navigator.userAgentData.platform where the
+// browser has it, else navigator.platform.
+EM_JS(int, cvcgl_page_platform, (char *buf, int cap), {
+  var s = '';
+  try {
+    if (typeof navigator !== 'undefined')
+      s = String((navigator.userAgentData && navigator.userAgentData.platform) ||
+                 navigator.platform || '');
+  } catch (e) {
+  }
+  stringToUTF8(s, buf, cap);
+  return lengthBytesUTF8(s);
+});
+
+// The page's ?mackeys=1|0, which overrules the platform: 1 or 0, -1 when absent or anything else.
+EM_JS(int, cvcgl_mac_keys_url, (), {
+  try {
+    if (typeof location === 'undefined' || !location.search)
+      return -1;
+    var v = new URLSearchParams(location.search).get('mackeys');
+    return v === '1' ? 1 : (v === '0' ? 0 : -1);
+  } catch (e) {
+    return -1;
+  }
 });
 
 // The system keyboard (see the header). A phone raises its keyboard only for a focused text
@@ -53,7 +90,10 @@ EM_JS(double, cvcgl_device_pixel_ratio, (), {
 // sends keyCode 229 for most keys, composes words (Android), and replaces them (autocorrect,
 // suggestions). Each change is compared with the last: Backspaces for what went, then what came.
 // The field starts as two spaces so a Backspace always has something to delete (a keyboard sends
-// nothing for a Backspace in an empty field), and is reset to them when it runs short or long.
+// nothing for a Backspace in an empty field), and is reset to them when it runs short. Never while
+// it runs long: a keyboard tracks the field's text itself, and one changed under it mid-message
+// (Samsung Keyboard) deletes or repeats what it thinks is there. The message's own length (a
+// chat's max_length) bounds it, and Enter and the field's closing reset it.
 //
 // iOS raises the keyboard only for a focus made inside a user gesture. The interactor turns a
 // touch into a press that ImGui takes at the next frame, so by the time the finger lifts the field
@@ -117,7 +157,7 @@ EM_JS(void, cvcgl_ime_install, (const char *sel), {
       st.q.push(cp == 10 || cp == 13 ? -2 : cp);
     });
     st.last = cur;
-    if (!st.composing && (cur.length < SENT.length || cur.length > 64))
+    if (!st.composing && cur.length < SENT.length)
       reset();
   }
   // Focus the input. Already focused with the keyboard up (a tap that moved the caret): leave it.
@@ -442,12 +482,18 @@ constexpr float kPhoneShortSide = 500.0f;
 
 float clampUiScale(float scale) { return scale < 0.25f ? 0.25f : scale > 4.0f ? 4.0f : scale; }
 
-// Device pixels per logical pixel (see setPixelRatio).
-float detectPixelRatio() {
+// Device pixels per logical pixel (see setPixelRatio): the page's devicePixelRatio in a browser;
+// natively the window's display scale (SdlGLRenderWindow::displayScale: the monitor's on Windows,
+// 1 elsewhere and for VTK's own windows, offscreen ones included).
+float detectPixelRatio([[maybe_unused]] vtkRenderWindow *window) {
 #ifdef __EMSCRIPTEN__
   const double r = cvcgl_device_pixel_ratio();
   return r > 0.0 ? static_cast<float>(r) : 1.0f;
 #else
+#ifdef CVC_ENABLE_SDL
+  if (const auto *sdl = SdlGLRenderWindow::SafeDownCast(window))
+    return sdl->displayScale();
+#endif
   return 1.0f;
 #endif
 }
@@ -553,6 +599,7 @@ struct ImGuiOverlay::Impl {
   bool visible = true;  // caller intent
   CameraController *cam = nullptr;
   bool hadKeyboard = false; // for the rising edge of WantCaptureKeyboard
+  bool cmdDown = false;     // ImGui's shortcut key on a Mac (Cmd) at the last key event
   // Where the windows drawn last frame are (x0 y0 x1 y1 each, ImGui's pixels): a press there is
   // the UI's, though ImGui hears of the pointer only in its next frame.
   std::vector<float> uiRegions;
@@ -568,8 +615,9 @@ struct ImGuiOverlay::Impl {
   TouchScroll touchScroll;              // touch mode: a finger's drag scrolls, a fling glides
   bool panelsOpen = true;               // the floating toggle drives this
   bool showToggle = true;               // draw the floating show/hide button
+  float publishedClear = -1.0f;         // the button's reach last told the page (CSS px)
   bool sizedOnce = false;               // first frame with a real DisplaySize
-  bool phoneHides = true; // a phone's view starts with the panels hidden (setPhoneHidesPanels)
+  bool phoneHides = false; // a phone's view starts with the panels hidden (setPhoneHidesPanels)
   bool phoneHid = false;  // ... and they are hidden for that, not by the user's choice
   std::unique_ptr<UiSettings> settings; // the state mirror
   bool applyingState = false;           // re-entry guard
@@ -634,7 +682,7 @@ struct ImGuiOverlay::Impl {
     lastTime = now;
     // Scale changes (the UI size, the display's pixel ratio) land here, between frames: the style
     // must not change under a frame's widgets, and the open windows come along.
-    pixelRatio = ratioOverride > 0.0f ? ratioOverride : detectPixelRatio();
+    pixelRatio = ratioOverride > 0.0f ? ratioOverride : detectPixelRatio(window);
     applyScale();
     if (windowRescale != 1.0f) {
       rescaleWindows(windowRescale);
@@ -652,15 +700,14 @@ struct ImGuiOverlay::Impl {
       touchScroll.beginFrame();
     else
       touchScroll.reset();
-    // On a SMALL viewport (a phone), start with the panels hidden. Finger-sized
-    // widgets on a 400px-wide screen would otherwise bury the scene the moment
-    // it loads — the UI has to be reachable, not permanently in the way. The
-    // toggle button is always there to bring it back. Decided once, on the
-    // first frame that has a real size, so a later resize does not fight the
-    // user's own choice. In logical pixels: a phone's canvas is ~1200 device
-    // pixels across. Under 500 on the short side, either way up: phones are
-    // 360-430, and a laptop's browser canvas can be under 600 (577 on a
-    // 1366 x 768 screen), whose panels should start open.
+    // On a SMALL viewport (a phone), a host may start with the panels hidden
+    // (setPhoneHidesPanels(true)), so a scene is not buried the moment it
+    // loads; the toggle button brings them back. Off by default: the panels
+    // show on a phone as anywhere else. Decided once, on the first frame that
+    // has a real size, so a later resize does not fight the user's own choice.
+    // In logical pixels: a phone's canvas is ~1200 device pixels across. Under
+    // 500 on the short side, either way up: phones are 360-430, and a laptop's
+    // browser canvas can be under 600 (577 on a 1366 x 768 screen).
     if (!sizedOnce && io.DisplaySize.x > 1.0f && io.DisplaySize.y > 1.0f) {
       sizedOnce = true;
       const float shortSide =
@@ -677,6 +724,7 @@ struct ImGuiOverlay::Impl {
       drawLookCue(cam->pointerCapture());
     // The toggle is drawn FIRST so it is always reachable, even when the panels
     // it hides would have covered this corner.
+    float clear = 0.0f; // what the button takes of the bottom-right corner, in logical pixels
     if (showToggle) {
       const float d = 34.0f * (appliedScale > 0.0f ? appliedScale : 1.0f);
       const bool was = panelsOpen;
@@ -685,7 +733,15 @@ struct ImGuiOverlay::Impl {
         phoneHid = false; // the user's now
         syncSettings();   // the button is a setting change like any other
       }
+      // Its margin (floatingCircleToggle's) and its height.
+      clear = (ImGui::GetFontSize() * 0.75f + d) / (pixelRatio > 0.0f ? pixelRatio : 1.0f);
     }
+#ifdef __EMSCRIPTEN__
+    if (clear < publishedClear - 0.5f || clear > publishedClear + 0.5f) {
+      cvcgl_toggle_clearance(clear);
+      publishedClear = clear;
+    }
+#endif
     if (draw && panelsOpen)
       draw();
   }
@@ -837,6 +893,13 @@ struct ImGuiOverlay::Impl {
   }
 
   // ---- input --------------------------------------------------------------
+  // Lets go of each key ImGui has down, but the modifiers, which the event that called this sets.
+  static void releaseKeys(ImGuiIO &io) {
+    for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_GamepadStart; ++k)
+      if ((k < ImGuiKey_LeftCtrl || k > ImGuiKey_RightSuper) && ImGui::IsKeyDown(ImGuiKey(k)))
+        io.AddKeyEvent(ImGuiKey(k), false);
+  }
+
   // Feed ImGui the interactor's pointer state, then decide whether VTK's style
   // is allowed to see this event. Returning true ABORTS the style's handling.
   bool intercept(unsigned long eid) {
@@ -906,14 +969,51 @@ struct ImGuiOverlay::Impl {
       // or code-editor panel). Without this ImGui never receives keys, so an
       // active InputText sets WantCaptureKeyboard yet no character ever lands.
       // VTK exposes only aggregate modifier state (no left/right split), so feed
-      // ImGui the combined mods; it derives io.KeyCtrl/Shift/Alt from these.
+      // ImGui the combined mods; it derives io.KeyCtrl/Shift/Alt/Super from these.
       const bool down = (eid == vtkCommand::KeyPressEvent);
-      io.AddKeyEvent(ImGuiMod_Ctrl, interactor->GetControlKey() != 0);
+      const bool mac = io.ConfigMacOSXBehaviors;
+      bool ctrl = interactor->GetControlKey() != 0, super = false;
+      ImGuiKey key = imguiKeyForVtkKeySym(interactor->GetKeySym());
+      bool sdlWindow = false;
+#ifdef CVC_ENABLE_SDL
+      if (const auto *sdl = SdlRenderWindowInteractor::SafeDownCast(interactor)) {
+        // SDL's window tells Ctrl from the GUI key (Cmd on a Mac, a browser's Meta). ImGui gets
+        // each as it is, as imgui_impl_sdl3 hands them over, and on a Mac swaps them itself.
+        super = sdl->GetSuperKey() != 0;
+        sdlWindow = true;
+      }
+#endif
+      if (mac && !sdlWindow) {
+        // VTK's own window has one control flag, which its Cocoa view sets for Cmd or Ctrl
+        // (vtkCocoaGLView.mm). ImGui with ConfigMacOSXBehaviors (its default on Apple) swaps Cmd
+        // and Ctrl in AddKeyEvent, so there the flag goes in as Super and comes out as ImGui's
+        // shortcut key: Cmd+Z, C, V, X and A work in a field. Sent as Ctrl it came out as Super,
+        // and Cmd+Z did nothing and Cmd+C typed a "c". The Control_L the view reports for the flag
+        // goes in as Super too.
+        super = ctrl;
+        ctrl = false;
+        if (key == ImGuiKey_LeftCtrl)
+          key = ImGuiKey_LeftSuper;
+        else if (key == ImGuiKey_RightCtrl)
+          key = ImGuiKey_RightSuper;
+      }
+      // A Mac sends no key-up for a key let go while Cmd is down (Chrome and Safari in a browser;
+      // Cocoa, unless the app asks for them, as SDL does). So under Cmd a key's press is a tap
+      // (below), and Cmd's release lets go of any key still down, one pressed before Cmd too.
+      // Left down, Cmd+Z's Z repeated the undo for as long as Cmd was held, and a second Cmd+Z
+      // was no press at all. Where the key-ups do come, they change nothing.
+      if (mac && cmdDown && !super)
+        releaseKeys(io);
+      cmdDown = mac && super;
+      io.AddKeyEvent(ImGuiMod_Ctrl, ctrl);
+      io.AddKeyEvent(ImGuiMod_Super, super);
       io.AddKeyEvent(ImGuiMod_Shift, interactor->GetShiftKey() != 0);
       io.AddKeyEvent(ImGuiMod_Alt, interactor->GetAltKey() != 0);
-      const ImGuiKey key = imguiKeyForVtkKeySym(interactor->GetKeySym());
-      if (key != ImGuiKey_None)
+      if (key != ImGuiKey_None) {
         io.AddKeyEvent(key, down);
+        if (down && cmdDown && (key < ImGuiKey_LeftCtrl || key > ImGuiKey_RightSuper))
+          io.AddKeyEvent(key, false); // the tap: ImGui takes the release a frame later
+      }
       break;
     }
     case vtkCommand::CharEvent: {
@@ -934,8 +1034,8 @@ struct ImGuiOverlay::Impl {
     // Rising edge of "UI owns the keyboard": drop the camera's held keys so a
     // key released while the UI has focus can't leave it drifting.
     const bool wantsKeys = io.WantCaptureKeyboard;
-    if (cam && wantsKeys && !hadKeyboard)
-      cam->releaseHeldKeys();
+    if (cam && wantsKeys && !hadKeyboard) // ... and of the one it hands its input to
+      (cam->inputTarget() ? cam->inputTarget() : cam)->releaseHeldKeys();
     hadKeyboard = wantsKeys;
     // Swallow the event only when ImGui actually wants it — otherwise the
     // CameraController must keep receiving everything it always did. A press
@@ -978,6 +1078,26 @@ ImGuiOverlay::ImGuiOverlay(SceneRenderer &viewer) : m_impl(new Impl) {
   ImGuiIO &io = ImGui::GetIO();
   io.IniFilename = nullptr; // don't litter imgui.ini next to the binary
   ImGui::StyleColorsDark();
+#ifdef __EMSCRIPTEN__
+  // A browser on a Mac: Cmd is the shortcut key there too (Cmd+Z, C, V, X and A in a field, and
+  // the menus' "Cmd+"), as ImGui makes it on Apple. A wasm build has no __APPLE__, so the page's
+  // platform decides, and its ?mackeys=1|0 overrules that; a host can still set
+  // io.ConfigMacOSXBehaviors after this. SDL's window hands the browser's Meta over as Super.
+  {
+    char platform[64] = {};
+    cvcgl_page_platform(platform, sizeof platform);
+    const int url = cvcgl_mac_keys_url();
+    io.ConfigMacOSXBehaviors = url >= 0 ? url == 1 : isApplePlatformName(platform);
+    // ImGui chose its window-switching shortcut when the context was made: choose it again.
+    ImGuiContext &g = *m_impl->ctx;
+    const ImGuiKeyChord cmd = io.ConfigMacOSXBehaviors ? ImGuiMod_Super : ImGuiMod_Ctrl;
+    g.ConfigNavWindowingKeyNext = cmd | ImGuiKey_Tab;
+    g.ConfigNavWindowingKeyPrev = cmd | ImGuiMod_Shift | ImGuiKey_Tab;
+    std::printf("cvcGL: %s is the shortcut key (the page's platform '%s'%s)\n",
+                io.ConfigMacOSXBehaviors ? "Cmd" : "Ctrl", platform,
+                url >= 0 ? ", overruled by ?mackeys" : "");
+  }
+#endif
 
   // Be explicit about the font. AddFontDefault() is a HEURISTIC that picks the
   // 13px bitmap ProggyClean below an expected size of 15 and the scalable
@@ -1003,7 +1123,7 @@ ImGuiOverlay::ImGuiOverlay(SceneRenderer &viewer) : m_impl(new Impl) {
   // the start, so the first frame is already at its size.
   m_impl->touchMode = detectTouchDevice();
   m_impl->uiScale = m_impl->touchMode ? kTouchUiScale : 1.0f;
-  m_impl->pixelRatio = detectPixelRatio();
+  m_impl->pixelRatio = detectPixelRatio(m_impl->window);
   m_impl->applyScale();
 
   // Every UI setting is reachable as cvc::state, like the camera and the HUD.
@@ -1044,6 +1164,7 @@ ImGuiOverlay::ImGuiOverlay(SceneRenderer &viewer) : m_impl(new Impl) {
     impl->clipboardText = cvc::gl::clipboard::get(*impl->app);
     return impl->clipboardText.c_str();
   };
+  cvc::gl::clipboard::install(); // in a browser, before the first Ctrl+V
 #ifdef __EMSCRIPTEN__
   // The system keyboard, for a phone (see the header): ImGui reports here, at the end of each
   // frame where it changed, whether a text field wants text and where its caret is.
@@ -1051,10 +1172,18 @@ ImGuiOverlay::ImGuiOverlay(SceneRenderer &viewer) : m_impl(new Impl) {
   pio.Platform_SetImeDataFn = [](ImGuiContext *ctx, ImGuiViewport *, ImGuiPlatformImeData *d) {
     // A password field (input_text with password: true): the hidden input is one too, so the
     // phone's keyboard neither suggests nor learns what is typed in it.
-    const bool password = ctx && ctx->ActiveId != 0 && ctx->InputTextState.ID == ctx->ActiveId &&
-                          (ctx->InputTextState.Flags & ImGuiInputTextFlags_Password) != 0;
-    cvcgl_ime_set(kCanvas, d->WantTextInput || d->WantVisible ? 1 : 0, d->InputPos.x, d->InputPos.y,
-                  d->InputLineHeight, password ? 1 : 0);
+    const bool editing = ctx && ctx->ActiveId != 0 && ctx->InputTextState.ID == ctx->ActiveId &&
+                         (ctx->InputTextState.Flags & ImGuiInputTextFlags_ReadOnly) == 0;
+    const bool password =
+        editing && (ctx->InputTextState.Flags & ImGuiInputTextFlags_Password) != 0;
+    // The keyboard is wanted while a field is being edited, whatever this frame's flags say.
+    // ImGui sets WantVisible only on a frame that draws the field's caret, and a word-wrapped field
+    // whose width changes draws none for a frame (it re-centres the caret): a chat box growing a
+    // line, or its window's scroll bar coming or going. Closing the keyboard for that frame blurred
+    // the hidden input under a phone's keyboard mid-word, and it lost or replayed the word: Samsung
+    // Keyboard erased the message, Gboard doubled the word's start.
+    cvcgl_ime_set(kCanvas, d->WantTextInput || d->WantVisible || editing ? 1 : 0, d->InputPos.x,
+                  d->InputPos.y, d->InputLineHeight, password ? 1 : 0);
   };
 #endif
 
@@ -1126,7 +1255,7 @@ float ImGuiOverlay::uiScale() const { return m_impl->uiScale; }
 
 void ImGuiOverlay::setPixelRatio(float ratio) {
   m_impl->ratioOverride = ratio > 0.0f ? ratio : 0.0f;
-  m_impl->pixelRatio = ratio > 0.0f ? ratio : detectPixelRatio();
+  m_impl->pixelRatio = ratio > 0.0f ? ratio : detectPixelRatio(m_impl->window);
 }
 float ImGuiOverlay::pixelRatio() const { return m_impl->pixelRatio; }
 
