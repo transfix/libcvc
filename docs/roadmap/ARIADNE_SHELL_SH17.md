@@ -1,12 +1,13 @@
 # Ariadne shell SH17: sandboxed applications in processes of their own
 
-*Draft design and plan, 2026-11-30, at master b02b33470. Nothing in it is built. It is the "design
+*Design and plan, 2026-11-30, at master b02b33470. Joe approved its decisions (section 7) on
+2026-11-30, as recommended. Nothing in it is built. It is the "design
 of its own" that phase SH17 of [ARIADNE_SHELL.md](ARIADNE_SHELL.md) asks for ("the shell doc"
 below). Other short names: td = [STATE_EXEC_THREADED.md](../STATE_EXEC_THREADED.md), the guide =
 [STATE_EXEC_DEVELOPER_GUIDE.md](../STATE_EXEC_DEVELOPER_GUIDE.md), locks =
 [STATE_EXEC_LOCKS.md](../STATE_EXEC_LOCKS.md). Citations are `path:line` at b02b33470; implementers
 re-check each one before editing. Section 10 says how the facts were gathered and checked. The
-decisions for Joe are section 7. SH17-Q1 amends the premise of the shell doc's decision 13: read it
+decisions are section 7. SH17-Q1 amended the premise of the shell doc's decision 13: read it
 first.*
 
 ## 1. Goal
@@ -224,8 +225,9 @@ Four read-only surveys of the code at b02b33470 found the following.
 - **The FFmpeg player's clock is its audio sink** (`src/cvcMedia/player/ffmpeg_player.cpp:126-142`).
   The frame thread opens the sound device.
 
-**Shell gaps found along the way.** These are not SH17's. SH17-Q14 asks who fixes them, and the
-libcvc workstream records them as an open item of their own. SH17b depends on the first three
+**Shell gaps found along the way.** These are not SH17's. SH17-Q14 decided who fixes them (an SH12
+follow-up PR by a shell session), and the libcvc workstream records them as an open item of their
+own. SH17b depends on the first three
 escapes being fixed (4.5).
 
 - **Four escapes from a sandboxed mount to the app root:**
@@ -276,16 +278,16 @@ A sandboxed application's processes could reach their sandbox process in two way
 - **Move there.** The shell opens the mount as SH12 does, runs `init:` and starts the resident on
   its own scheduler, then pauses the family and migrates it.
 
-**Recommended: start there.**
+**Decided: start there** (SH17-Q1).
 
 - Moving there runs a stranger's `init:` in the shell first, and avoiding that is what SH17 is
   for. The init lane is the least confined lane there is: the host thread, no budget, up to 5 s.
 - It would also make every SH17 phase wait for the whole codec (section 6) and for the family
   unit, and neither exists.
 
-**This amends decision 13's premise.** The shell doc's decision 13 and its SH17 row say SH17 is
+**This amended decision 13's premise.** The shell doc's decision 13 and its SH17 row said SH17 is
 built on state_exec's process migration. Under SH17-Q1, SH17 is built on starting programs in the
-sandbox process, and uses migration only in the late case below.
+sandbox process, and uses migration only in the late case below. Both now say so.
 
 **When migration is needed.** Two cases only, both later.
 
@@ -961,8 +963,8 @@ as Restart does in process. No restart happens automatically (SH17-Q11).
 
 ### 4.9 Network, credentials, files and storage (SH17-Q5, SH17-Q6)
 
-**Recommended: the shell proxies.** The sandbox process holds no network, no credential store, no
-end-to-end keys and no storage of its own.
+**Decided: the shell proxies** (SH17-Q5). The sandbox process holds no network, no credential
+store, no end-to-end keys and no storage of its own.
 
 - **Its network verbs are calls:** `http-get`, `http-request`, `fetch`, `ws-*`, `http-upload`,
   `net-*`, `oidc-*` and `e2ee-*`. The shell runs each one bound to the mount's principal, exactly
@@ -988,7 +990,7 @@ end-to-end keys and no storage of its own.
 
 ### 4.10 The transport, its framing, and the latency budget (SH17-Q7, SH17-Q8)
 
-**Recommended: a new local transport, `state_transport_pipe`**, over the inherited pipes. It
+**Decided: a new local transport, `state_transport_pipe`** (SH17-Q7), over the inherited pipes. It
 carries the same protobuf `Frame` as gRPC and WS.
 
 - **The pipe:** on POSIX, an `AF_UNIX` `socketpair`; on Windows, two anonymous pipes, one each
@@ -1266,7 +1268,7 @@ td gives Stage M as a whole 3-4 weeks. That estimate covers one process. It does
 MC.3a, MC.5, MC.6, MC.7 or the families. td's own leases and fencing (locks L7's second half) are
 not in this list.
 
-**Placement**, as SH17-Q13 recommends:
+**Placement**, as SH17-Q13 decided:
 
 - **MC.0 to MC.2 now, beside Stage 3.**
   - They fix a bug in the existing `snapshot`/`restore`, which pycvc and the scheduler API already
@@ -1285,33 +1287,34 @@ not in this list.
 SH17a to SH17e need none of these commits, so they do not wait for Stage 3's state_exec work.
 SH17c does wait for Stage 3's Ariadne half to leave `ariadne.cpp` quiet (section 5).
 
-## 7. Decisions for Joe
+## 7. Decisions
 
-Each decision gives the recommendation first, then the alternatives weighed.
+Joe approved SH17-Q1 to SH17-Q19 on 2026-11-30, each as recommended. Each decision gives what was
+decided first, then the alternatives that were weighed, kept as history.
 
 - **SH17-Q1. Start there or move there** (4.1).
-  - **Recommended: start there.** The sandbox process is started when the mount opens, and every
+  - **Decided: start there.** The sandbox process is started when the mount opens, and every
     program of the mount is created in it.
   - Migration is used only to move a running application out (SH17f).
-  - **This amends decision 13's premise** and the SH17 row's wording ("built on state_exec's
-    process migration"). The row should say so once Joe agrees. This PR only links the design from
-    the row.
+  - **This amended decision 13's premise** and the SH17 row's wording ("built on state_exec's
+    process migration"). Both now say that SH17 starts programs in the sandbox process and uses
+    migration only for SH17f.
   - Alternative: load the application in the shell, then migrate it. That runs a stranger's
     `init:` in the shell, and waits for the whole codec.
 - **SH17-Q2. One process per application, or per principal** (4.2).
-  - **Recommended: per application**, that is per top-level mount. Nested mounts and `repeat:`
+  - **Decided: per application**, that is per top-level mount. Nested mounts and `repeat:`
     instances run in their entry's process.
   - Alternative: per principal. That means fewer processes, but one application's crash takes its
     siblings down, and the budgets and caps must be split inside one OS limit.
 - **SH17-Q3. Who parses and who runs** (4.3).
-  - **Recommended:** the shell parses the document and keeps its lifecycle. The sandbox process is
+  - **Decided:** the shell parses the document and keeps its lifecycle. The sandbox process is
     a program host that runs what it is sent.
   - Alternatives:
     - a headless `Runtime` in the sandbox process, which parses the document itself and receives
       events by widget id;
     - parsing in the sandbox process, which sends the shell a canonical form.
 - **SH17-Q4. The read lane** (4.5).
-  - **Recommended:** it stays in the shell, over the shell's copy of the state. A picked point or
+  - **Decided:** it stays in the shell, over the shell's copy of the state. A picked point or
     the camera is current, and nothing crosses each frame.
   - Its cost: the stranger's expressions run on the shell's evaluator, bounded to pure builtins
     and a step budget (4.13).
@@ -1319,40 +1322,40 @@ Each decision gives the recommendation first, then the alternatives weighed.
     That would keep the evaluator out of the shell. But the values would be a frame or more stale,
     and the sandbox process would need the shell's picks, focus and camera sent to it.
 - **SH17-Q5. Network, credentials and storage** (4.9).
-  - **Recommended:** the shell proxies them.
+  - **Decided:** the shell proxies them.
   - Alternative: the sandbox process holds its own. It would then need sockets, and the allowlist
     would be enforced inside the attacker's process.
 - **SH17-Q6. Files** (4.9).
-  - **Recommended:** brokered reads, and picked files as capabilities.
+  - **Decided:** brokered reads, and picked files as capabilities.
   - Alternative: read-only file-system access to the document's `files_root`, through ACLs or bind
     mounts on each platform.
 - **SH17-Q7. Transport** (4.10).
-  - **Recommended:** a new `state_transport_pipe` on the `Frame` wire, over inherited pipes.
+  - **Decided:** a new `state_transport_pipe` on the `Frame` wire, over inherited pipes.
   - Alternatives:
     - extend `state_transport_ipc` with Windows support, a `Frame` mode and the gate;
     - WS or gRPC over loopback.
 - **SH17-Q8. Shared memory for frames** (4.10).
-  - **Recommended:** only if SH17d measures the pipe as too slow for the caps' worst case.
+  - **Decided:** only if SH17d measures the pipe as too slow for the caps' worst case.
 - **SH17-Q9. Platforms with no OS confinement** (4.1, 4.7).
-  - **Recommended:** run the application in process under SH12, its badge saying *not isolated*,
+  - **Decided:** run the application in process under SH12, its badge saying *not isolated*,
     with a setting that refuses such documents.
   - Where confinement exists, a sandbox process that fails to start stops the application. It is
     never run in process instead.
   - Alternative: always refuse on such platforms.
 - **SH17-Q10. The default.**
-  - **Recommended:** off until SH17e, since without confinement a sandbox process buys only crash
+  - **Decided:** off until SH17e, since without confinement a sandbox process buys only crash
     isolation. Then on, wherever confinement exists.
 - **SH17-Q11. Crashes** (4.8).
-  - **Recommended:** no automatic restart. The feed posts a notice, whose window has Restart.
+  - **Decided:** no automatic restart. The feed posts a notice, whose window has Restart.
   - Alternative: one automatic restart, then stop.
 - **SH17-Q12. Locks** (4.11).
-  - **Recommended:**
+  - **Decided:**
     - no lock crosses the pipe;
     - the shell refuses its own programs' locks on keys under an out-of-process mount;
     - SH17f does not move lock holders: it retries for a second, then refuses. It never uses
       `release_locks`.
 - **SH17-Q13. Does Stage M's codec part go ahead of threaded Stage 3?**
-  - **Recommended: no, except the bug fix.**
+  - **Decided: no, except the bug fix.**
     - MC.0 to MC.2 now, beside Stage 3. They fix a bug, and share no files with Stage 3.
     - MC.3 to MC.8 after Stage 3's `async_scheduler.cpp` and `heap.cpp` commits. MC.6 reuses
       Stage 3's isolation walk.
@@ -1371,26 +1374,26 @@ Each decision gives the recommendation first, then the alternatives weighed.
   format checks that look only at the URI (the `ftyp` path to ImageMagick among them), the mount
   lifecycle, and the network policy's private addresses.
   - Who fixes them, and when?
-  - **Recommended:** one SH12 follow-up PR by a shell session, before SH15's golden and before
+  - **Decided:** one SH12 follow-up PR by a shell session, before SH15's golden and before
     SH17b. It starts from the failing cases recorded in the libcvc workstream. The private-address
     check is SH11's, in its own PR.
   - These are not SH17's work. But SH17b needs the first three escapes fixed, since a `/` bind,
     seed or link target would give the pipe a way out of the mount.
 - **SH17-Q15. The browser** (4.7).
-  - **Recommended:** record the Web Worker design. Do not schedule it until the native SH17e
+  - **Decided:** record the Web Worker design. Do not schedule it until the native SH17e
     lands.
 - **SH17-Q16. `local` applications out of process**, as an option for crash isolation of heavy
   applications.
-  - **Recommended:** later, and off by default.
+  - **Decided:** later, and off by default.
 - **SH17-Q17. The binary.**
-  - **Recommended:** `ari-sandbox`, built in a variant per package with that package's readers, and
+  - **Decided:** `ari-sandbox`, built in a variant per package with that package's readers, and
     found next to the libcvc library.
 - **SH17-Q18. A sandboxed video's sound** (4.6).
-  - **Recommended:** decode there, present here. The sandbox process sends PCM with presentation
+  - **Decided:** decode there, present here. The sandbox process sends PCM with presentation
     times, and the shell's player keeps the clock on its own sound device.
   - Alternative: sandboxed video plays muted, on a wall clock.
 - **SH17-Q19. How many sandbox processes at once** (4.2).
-  - **Recommended:** at most 16. Past that, a new sandboxed application is refused, naming the
+  - **Decided:** at most 16. Past that, a new sandboxed application is refused, naming the
     limit. A setting changes the number.
   - Alternative: no limit beyond the shell's 256 mounts.
 
