@@ -1126,7 +1126,10 @@ class Host:
 
 def main_args(argv: Sequence[str] | None = None, *, frames: int = 0):
     """The command line every example host takes: ``[--offscreen | --headless] [--frames N]
-    [--png PATH] [--width W] [--height H]``. Returns an ``argparse.Namespace`` with ``mode``."""
+    [--png PATH] [--width W] [--height H]``. Returns an ``argparse.Namespace`` with ``mode``:
+    ``"headless"`` or ``"offscreen"`` as asked (30 frames unless ``--frames`` says otherwise), else
+    ``"embedded"`` inside a scripting host (arix, ariglx, a browser page on ariglx-web), which
+    adopts the host, else ``"window"``. Arguments it does not know are in ``rest``."""
     import argparse
 
     p = argparse.ArgumentParser(add_help=True)
@@ -1139,9 +1142,13 @@ def main_args(argv: Sequence[str] | None = None, *, frames: int = 0):
     p.add_argument("--height", type=int, default=768)
     ns, rest = p.parse_known_args(argv)
     ns.rest = rest
-    ns.mode = "headless" if ns.headless else ("offscreen" if (ns.offscreen or ns.png) else
-                                              "window")
-    if ns.mode != "window" and ns.frames <= 0:
+    if ns.headless:
+        ns.mode = "headless"
+    elif ns.offscreen or ns.png:
+        ns.mode = "offscreen"
+    else:  # Host's own default: adopt the scripting host this program runs in, if any
+        ns.mode = "embedded" if _arihost() is not None else "window"
+    if ns.mode in ("headless", "offscreen") and ns.frames <= 0:
         ns.frames = 30
     return ns
 
