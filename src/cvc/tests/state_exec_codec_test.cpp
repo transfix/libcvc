@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
@@ -18,6 +19,7 @@
 #include <cvc/state/state_list.h>
 #include <deque>
 #include <gtest/gtest.h>
+#include <map>
 #include <optional>
 #include <thread>
 
@@ -583,6 +585,138 @@ TEST_F(EvaluatorStateCodecTest, WithMacros) {
   EXPECT_EQ(std::get<int64_t>(restored.result.v), 42);
   EXPECT_EQ(restored.user_macros.size(), 1u);
   EXPECT_TRUE(restored.user_macros.count("double-it"));
+}
+
+// ===========================================================================
+// What a process's parts share, after a snapshot and a restore (Stage M's codec part, MC.1;
+// docs/STATE_EXEC_THREADED.md 4.20). A process's frames, its global scope and its signal
+// handlers hold the same scopes; a restored process must too, or a change made through one of
+// them is lost to the others.
+// ===========================================================================
+
+namespace {
+
+// `script` on the default builtins, stepped until `stop` holds (or it finished).
+template <class Stop>
+evaluator_state stepped_until(stackless_evaluator &ev, const std::string &script, Stop stop) {
+  evaluator_state st = ev.create_state(script);
+  while (!stop(st) && !ev.step(st)) {
+  }
+  return st;
+}
+
+bool inside_a_call(const evaluator_state &st) {
+  return std::any_of(st.stack.begin(), st.stack.end(),
+                     [](const eval_frame &f) { return f.function_body; });
+}
+
+bool inside_a_loop(const evaluator_state &st) {
+  return std::any_of(st.stack.begin(), st.stack.end(), [](const eval_frame &f) {
+    return f.phase == eval_phase::while_cond || f.phase == eval_phase::while_body;
+  });
+}
+
+// A process holding `st`, snapshotted at `node` (encode_process).
+void snapshot_of(cvc::state &node, evaluator_state st,
+                 const std::map<std::string, value_t> &handlers = {}) {
+  const process_ptr p = make_process();
+  p->state = std::move(st);
+  for (const auto &[sig, handler] : handlers)
+    p->signal_handlers[sig] = handler;
+  encode_process(node, *p);
+}
+
+} // namespace
+
+// FM-1: a process paused inside a function that changes a global, snapshotted and restored: the
+// frame that called the function then reads the change. (`set` binds in the innermost scope, so
+// a function changes a global through what the global holds, here a dict.) The function's scope
+// must extend the same global scope as its caller's frame. Each frame's scope chain decoded as a
+// copy of its own before (MC.2), so the caller read the copy's 0.
+TEST(SharedScopes, TheCallerReadsWhatAFunctionChangedAfterARestore) {
+  cvc::app app;
+  stackless_evaluator ev(builtins::make_default_environment());
+  evaluator_state st = stepped_until(ev,
+                                     "(set counter (dict)) (set-attr counter \"n\" 0) "
+                                     "(defun bump () (begin (set i 0) "
+                                     "  (while (< i 20) (set i (+ i 1))) "
+                                     "  (set-attr counter \"n\" 1))) "
+                                     "(bump) (get-attr counter \"n\")",
+                                     inside_a_call);
+  ASSERT_FALSE(st.done);
+  ASSERT_TRUE(inside_a_call(st));
+  cvc::state &node = cvc::state::instance(app)("snap");
+  snapshot_of(node, std::move(st));
+
+  scheduler sched;
+  const int pid = sched.restore(node, builtins::make_default_environment());
+  sched.run();
+  const std::optional<value_t> result = sched.get_result(pid);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(to_string(*result), "1");
+}
+
+// The same with a binding: frames that share the global scope, paused while an inner one has
+// still to `set` a global that an outer one reads next.
+TEST(SharedScopes, AFrameReadsTheGlobalAnInnerFrameSetAfterARestore) {
+  cvc::app app;
+  stackless_evaluator ev(builtins::make_default_environment());
+  evaluator_state st = stepped_until(
+      ev, "(set g 0) (+ (begin (set i 0) (while (< i 20) (set i (+ i 1))) (set g 1) 0) g)",
+      inside_a_loop);
+  ASSERT_FALSE(st.done);
+  ASSERT_TRUE(inside_a_loop(st));
+  cvc::state &node = cvc::state::instance(app)("snap");
+  snapshot_of(node, std::move(st));
+
+  scheduler sched;
+  const int pid = sched.restore(node, builtins::make_default_environment());
+  sched.run();
+  const std::optional<value_t> result = sched.get_result(pid);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(to_string(*result), "1");
+}
+
+// A signal handler that closes over the global scope (it calls a closure made there), restored
+// with the process: the closure's scope is the restored global scope, so the program reads what
+// the handler changed. The handlers were a walk of their own before (MC.2), so the closure's
+// scope decoded as a copy, which rebind_natives does not reach either (it binds the natives
+// again in the global scope's chain and the frames').
+TEST(SharedScopes, ASignalHandlerKeepsTheGlobalScopeItClosesOver) {
+  cvc::app app;
+  stackless_evaluator ev(builtins::make_default_environment());
+  evaluator_state st =
+      stepped_until(ev,
+                    "(set flags (dict)) (set-attr flags \"hit\" 0) (set i 0) "
+                    "(while (and (< i 2000) (= (get-attr flags \"hit\") 0)) (set i (+ i 1))) "
+                    "(get-attr flags \"hit\")",
+                    inside_a_loop);
+  ASSERT_FALSE(st.done);
+  ASSERT_TRUE(inside_a_loop(st));
+  const value_t on_hit =
+      ev.evaluate(parse("(lambda () (set-attr flags \"hit\" 1))"), st.global_env);
+  ASSERT_EQ(std::get<closure_ptr>(on_hit.v)->env_snapshot, st.global_env);
+  // The handler is (apply <the closure> (list)): a form's head must be a name, and the closure
+  // value, an argument, evaluates to itself.
+  const value_t call =
+      make_list({value_t{symbol{"apply"}}, on_hit, make_list({value_t{symbol{"list"}}})});
+  cvc::state &node = cvc::state::instance(app)("snap");
+  snapshot_of(node, std::move(st), {{"SIGUSR1", call}});
+
+  const process_ptr back = decode_process(node);
+  const value_t &handler = back->signal_handlers.at("SIGUSR1");
+  ASSERT_TRUE(std::holds_alternative<list_ptr>(handler.v));
+  const value_t &called = std::get<list_ptr>(handler.v)->at(1);
+  ASSERT_TRUE(std::holds_alternative<closure_ptr>(called.v));
+  EXPECT_EQ(std::get<closure_ptr>(called.v)->env_snapshot, back->state.global_env);
+
+  scheduler sched;
+  const int pid = sched.restore(node, builtins::make_default_environment());
+  ASSERT_TRUE(sched.send_signal(pid, "SIGUSR1"));
+  sched.run();
+  const std::optional<value_t> result = sched.get_result(pid);
+  ASSERT_TRUE(result) << sched.get_exit_error(pid).value_or("(no exit error)");
+  EXPECT_EQ(to_string(*result), "1");
 }
 
 // ===========================================================================
