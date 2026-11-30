@@ -64,12 +64,38 @@ evaluator_state decode_evaluator_state(cvc::state &node, exec_context *ctx = nul
 // Process codec
 // ---------------------------------------------------------------------------
 
-/// Encode a process for a snapshot: its evaluator state (as encode_evaluator_state), its name,
-/// identity, chroot, owner, priority, limits and signal handlers, and what it has used so far:
-/// its steps by kind, accumulated_time, cpu_time_charged, its message counts, and what its async
-/// calls were charged (async_calls, async_time, async_cpu_time, async_steps;
+/// Encode a process for a snapshot.
+///
+/// Kept: its evaluator state (as encode_evaluator_state), its name, identity, chroot, owner,
+/// priority, limits and signal handlers, its exit code and error once it has finished, and what
+/// it has used so far: its steps by kind, accumulated_time, cpu_time_charged, its message counts,
+/// and what its async calls were charged (async_calls, async_time, async_cpu_time, async_steps;
 /// docs/STATE_EXEC_EXCEPTIONS.md 3.8). A call in flight keeps what was charged for it so far;
-/// it can't resume after a restore. Not kept: on_complete, the inbox, watches, pending signals.
+/// it can't resume after a restore.
+///
+/// Each of those values (the root expression, the result, each frame's expression, scopes and
+/// values, the global scope, each macro body, the signal handlers, the exit values) is written as
+/// a walk of its own (encode_value). A scope or a list that two of them share decodes as two
+/// copies: a frame inside a function and the frame that called it no longer share the global
+/// scope after a restore.
+///
+/// Not kept (a restore does not bring these back):
+/// - on_complete;
+/// - the inbox (process::inbox, which nothing fills), and the messages waiting on the process's
+///   channels, which the scheduler holds;
+/// - watches (watch_handlers, next_watch_id, pending_watch_events) and pending signals;
+/// - the park: recv_path, recv_seq, recv_deadline, wake_time and awaiting_frame. A scheduler's
+///   restore() makes the process ready, so a (msg-recv ...), sleep or (await) it was parked in
+///   does not wait again;
+/// - a signal or watch handler that is running: saved_stack, saved_result and the in-handler
+///   flags. The snapshot holds the handler's stack alone, so the restored process ends when the
+///   handler does, without the program it interrupted;
+/// - generators: a generator is written as nothing and decodes as nil;
+/// - user classes: a class's constructor, its methods and its default init and finalize are
+///   native functions, which are not written (a native in a list or dict decodes as nil), so a
+///   restored instance has no methods and (Name ...) is unbound;
+/// - locks: a holder is refused (a runtime_error naming its keys); a waiter's wait is written as
+///   nil, and the restored process queues afresh.
 void encode_process(cvc::state &node, const process &proc);
 
 /// Decode a process encode_process wrote, for a scheduler's restore(). Its status is `ready`,
