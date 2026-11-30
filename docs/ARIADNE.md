@@ -3892,6 +3892,7 @@ entry warns. An entry is one of:
   | `ui.fullscreen` | `(fullscreen ON)` makes the window cover the screen: a GL window, or the canvas in a browser; never a terminal (§10.7) |
   | `ui.maximize` | a window's title bar has a maximize button that fills it to the screen under the menu bar, and back (`tree.<id>.maximized`, §5.9); ImGui and FTXUI |
   | `button.icon` | `button:` takes `icon:`, a picture drawn in place of its label (§5.27); ImGui |
+  | `menu.icon` | a `menu_item:` takes `icon:`, a picture or an application's icon at several sizes, drawn before its label at the size that fits the line (§6.8, *Icons*); ImGui. Elsewhere the label alone |
   | `button.selected` | `button:` takes `selected:`, the chosen button of a row drawn pressed in (§5.27); ImGui, FTXUI and tvision |
   | `input.mouse`, `input.keyboard` | pointer input; key and text input |
   | `ui.group_click` | a group with `on_click:` is one item over its whole area, and `hover: highlight` lights it (§5.19); ImGui, FTXUI and tvision |
@@ -7380,13 +7381,19 @@ value split at spaces (and, for
                             the same URI is returned as it is
 (app-close AS)              remove the entry: the mount closes at the next frame. #t when there was one
 (app-focus AS)              give the keyboard focus to application AS (an entry of the slot, else
-                            the document's load: of that id); "" takes it off every one
+                            the document's load: of that id), and raise its open windows (SH10);
+                            "" takes it off every one
 (app-signal AS NAME)        pass signal NAME ("SIGTERM") on to AS's on_signal:, when it holds
                             delegate.signals for it
+(app-info URI)              what a document shows of itself, read without running any of it:
+                            {ok, uri, name, description, icons}, each of its meta.icons as
+                            {src, size}, src a URI against the document's directory; {ok: #f,
+                            error} when it cannot be read. A local document (a file, cvc://,
+                            state://): one from the network gets {ok: #f} until SH13 fetches it
 ```
 
 A mounted document's programs get a `PermissionError`: opening others needs a grant
-(`request.open`, SH14). A document with no slot gets a `RuntimeError`.
+(`request.open`, SH14). A document with no slot gets a `RuntimeError` (`app-info` needs none).
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one
@@ -7466,23 +7473,61 @@ budget.
 ```
 ari run cvc://components/shell.ari --catalog <prefix>/share/libcvc-examples/ariadne/documents/shell_apps.json
 ari run cvc://components/shell.ari --catalog shell_apps.json --open counter,json_feed
+arigl --shell                         # on the examples' catalog, in arigl's window (§9)
 ```
 
 `--catalog` is in the format arigl's gallery reads (`{"demos": [{slug, title, desc, doc}]}`,
 each `doc` relative to the catalog; an entry without one is left out). It is a `data:` entry
 whose uri is the argument (§5.17). Nothing in it loads until it is picked: the Apps menu lists
-the entries by title, and the Launcher window lists them with Open and Close and each one's
-state. `--open` opens entries at start. The catalog's documents run as `local`; any other
-document opened by `(app-open)` runs as `file:` or `remote:`. It includes the Processes window
+the entries by icon and title, and the Launcher window lists them with Open and Close and each
+one's state. Picking an entry that is open brings it to the front (`(app-focus)`: the keys go to
+it and its windows are raised). `--open` opens entries at start: a slug opens that catalog
+entry, anything else (a document's absolute path or a URI) a document from elsewhere. The
+catalog's documents run as `local`; any other document opened by `(app-open)` runs as `file:` or
+`remote:`. The applications opened from elsewhere are listed in the Apps menu too, under a
+separator, while they run (`shell.others.<k>.{id, uri, title}`, `shell.others` their count), and
+closing one takes it off. It includes the Processes window
 (§6.5). `examples/ariadne/documents/shell_apps.json` lists the example documents without scenes
 (`tray_demo`, `json_feed`, `apps/counter`). For the Apps menu, a `menu_item:` whose label is an
 expression is worked out each frame on the read lane, as a text's bind is:
 
 ```yaml
 - menu_item: '(state-get "shell.catalog.{i}.title")'
+  icon:
+    bind: shell.catalog.{i}.icons
   repeat: (int (state-get "shell.catalog"))
   on: (shell-open {i})
 ```
+
+**Icons** (ARIADNE_SHELL.md 4.9, SH10). A document names its icon at several sizes, as a web page
+names its favicons, each `src` relative to the document:
+
+```yaml
+meta:
+  name: Counter
+  icons:
+    - { src: ../icons/counter-16.png, size: 16 }
+    - { src: ../icons/counter-32.png, size: 32 }
+    - { src: ../icons/counter-64.png, size: 64 }
+```
+
+A host reads them without running any of the document: `(app-info URI)`, or `read_app_info` in
+C++ ([`loader.h`](../inc/cvc/ariadne/loader.h)). An action `menu_item:` takes `icon:`:
+
+- a picture, as a button's (§5.27): a URI, a published image's name, or an expression;
+- an icon set, as a list of `{src, size}` written as `meta.icons` writes them (each `src` against
+  the document's directory), or `{ bind: KEY }`, a set a program wrote at `KEY.0`, `KEY.1`, ...,
+  each with `src` and `size`, ended by an empty `src`. The shell writes each catalog entry's at
+  `shell.catalog.<i>.icons` from `(app-info)`.
+
+The backend draws it before the label, a line tall (`Backend::menu_item_with`, a `MenuItemLook`).
+Of a set it draws the smallest icon at least as large as the line (its height times the display's
+scale, `Backend::menu_icon_px`), scaled down, or the largest, scaled up, when none is that large
+(`choose_icon`, [`app_icons.h`](../inc/cvc/ariadne/app_icons.h)). A set with no icon (an empty
+list, a key nothing wrote) draws a tile with the label's first letter, as does one whose picture
+is still loading or failed. ImGui draws them (`menu.icon`, §5.7). A backend that draws no
+pictures in a menu, the terminals among them, shows the label alone, where it would be with no
+`icon:`.
 
 ## 7. State prefix and mount scoping
 
@@ -7765,8 +7810,23 @@ The cvcGL examples
 (`ariadne_hello`, `ariadne_stream`, `ariadne_conference`, `ariadne_terminal`) still build;
 `arigl` is meant to replace them once it does everything they do.
 
-**A gallery of documents.** With `CVC_ARIGL_GALLERY` naming a catalog of demos (JSON,
-[`src/arigl/gallery.h`](../src/arigl/gallery.h)), `arigl run`'s menu bar is its own and the same
+**The shell, in place of the gallery** (ARIADNE_SHELL.md SH10). `arigl --shell [catalog]
+[shell args...]` (or `arigl run|snapshot|check [flags] --shell ...`) runs the Ariadne shell,
+`cvc://components/shell.ari` (§6.8), on a catalog of documents in the gallery's format: the
+catalog named, else `CVC_ARIGL_GALLERY`'s, else the examples' installed one
+(`<prefix>/share/libcvc-examples/gallery.json`). Its Apps menu lists the documents with their icons
+and loads one only when it is picked; several run at once, each in its scene window, and Close
+frees one until it is picked again. What follows the catalog is the shell's own (`--open
+SLUG,...`). Natively, `CVC_ARIGL_GALLERY` naming a catalog makes `arigl run` and `snapshot` of a
+document open the shell on that catalog, with the document opened as one of its applications: its
+catalog entry when the catalog lists it, else as a document from elsewhere. A document given
+arguments of its own, or a component library without the shell, runs on its own as before, with a
+note. The catalog's entries that are programs (`program:`), not documents, are not in the shell's
+menu.
+
+**A gallery of documents, in the browser.** The browser gallery still runs the gallery mode, until
+it moves to the shell too. With `CVC_ARIGL_GALLERY` naming a catalog of demos (JSON,
+[`src/arigl/gallery.h`](../src/arigl/gallery.h)), arigl-web's menu bar is its own and the same
 for every document: **Demos**, **Document** (the document's own menus, as submenus) and
 **Settings** (the scene's shadows, grid, origin axis, bounding boxes and extent labels, which
 `arigl` without a gallery adds after the document's menus). Settings' *Controls...* and the
@@ -7776,8 +7836,8 @@ writes `ariadne.scene` (`1` or `0`) under the document's prefix, and the items'
 notifications* alone, and *Network cache...* while the network is on: it opens the `http_cache`
 component (§6.5), the settings window of the app's HTTP cache (§10.3), which arigl puts in every
 document, closed, in a window and in `--terminal` alike. A demo picked from Demos that is a
-`.ari` document loads in place of the running one, in the same window; any other demo opens on
-its own (its page in the browser, its program natively). That is how the examples' browser gallery runs every `.ari` demo in one app
+`.ari` document loads in place of the running one, in the same window; any other demo opens its
+page. That is how the examples' browser gallery runs every `.ari` demo in one app
 (`<gallery>/arigl/?doc=<name>`). The catalogs come from `examples/web/demos.json`: the build tree
 and the `libcvc-examples` install get one (`share/libcvc-examples/gallery.json`), and the browser
 gallery writes one for what it deployed.

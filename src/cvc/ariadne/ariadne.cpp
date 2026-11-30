@@ -300,6 +300,20 @@ void substitute_index_one(Widget &out, const std::string &idx) {
   replace_in(out.emoji, kTok, idx);  // §5.11 a post's own shortcodes
   replace_in(out.button_icon, kTok, idx); // §5.27 a row's button: its picture, whether it's chosen
   replace_in(out.selected, kTok, idx);
+  // ARIADNE_SHELL.md 4.9 a row's menu item: its icon set (icon: { bind: shell.catalog.{i}.icons })
+  if (out.menu_icons) {
+    const auto has_tok = [&](const std::string &s) { return s.find(kTok) != std::string::npos; };
+    bool any = has_tok(out.menu_icons->bind);
+    for (const AppIcon &a : out.menu_icons->list)
+      any = any || has_tok(a.src);
+    if (any) {
+      auto m = std::make_shared<MenuIcons>(*out.menu_icons);
+      replace_in(m->bind, kTok, idx);
+      for (AppIcon &a : m->list)
+        replace_in(a.src, kTok, idx);
+      out.menu_icons = std::move(m);
+    }
+  }
   // §5.20 rich text: a row's runs (runs: feed.items.{i}.runs) and its handlers
   replace_in(out.runs_src, kTok, idx);
   replace_in(out.on_link, kTok, idx);
@@ -2789,6 +2803,9 @@ struct Runtime::Impl {
   // Out of emit_node, so its frame (the stack one step of the walk takes) stays small:
   void emit_mounts(const Widget &w);      // ARIADNE_SHELL.md 4.2 a mounts: slot's mounts
   bool menu_item_action(const Widget &w); // a menu item, its label an expression or not
+  // ARIADNE_SHELL.md 4.9 how a menu item's icon: draws this frame: the picture it names, the icon
+  // of its set that fits the backend's menu line, or for a set with none its label's first letter.
+  MenuItemLook menu_look(const Widget &w, const std::string &shown);
   void emit_children(const Widget &w);
   void emit_container(const Widget &w); // lay children out per w.layout (§3.0.3b)
   void render();
@@ -3604,10 +3621,67 @@ CVC_ARI_NOINLINE void Runtime::Impl::emit_mounts(const Widget &w) {
 // A label that is an expression is worked out each frame on the read lane, as a text's bind is
 // (ARIADNE_SHELL.md 4.9: the shell's Apps menu lists its catalog by name).
 CVC_ARI_NOINLINE bool Runtime::Impl::menu_item_action(const Widget &w) {
-  if (!is_expr(w.label))
+  const bool icon = (!w.button_icon.empty() || w.menu_icons) && backend->capabilities().menu_icon;
+  if (!is_expr(w.label) && !icon)
     return backend->menu_item_action(w.label.c_str());
-  const std::string shown = eval_text_or_literal(w.label);
+  const std::string shown = is_expr(w.label) ? eval_text_or_literal(w.label) : w.label;
+  if (icon) { // ARIADNE_SHELL.md 4.9; a backend that draws no pictures shows the label alone
+    const MenuItemLook look = menu_look(w, shown);
+    if (!look.icon.empty() || !look.letter.empty())
+      return backend->menu_item_with(shown.c_str(), look);
+  }
   return backend->menu_item_action(shown.c_str());
+}
+
+MenuItemLook Runtime::Impl::menu_look(const Widget &w, const std::string &shown) {
+  MenuItemLook look;
+  const int px = std::max(1, backend->menu_icon_px()); // a line of the menu, in device px
+  std::string src;
+  if (w.menu_icons) {
+    // The set: as written, then what a program wrote at its key (KEY.0, KEY.1, ...).
+    std::vector<AppIcon> set = w.menu_icons->list;
+    if (!w.menu_icons->bind.empty()) {
+      const std::string key = resolve(w.menu_icons->bind);
+      const std::string sep = cvc::state::SEPARATOR;
+      for (int i = 0; i < 64; ++i) {
+        const std::string at = key + sep + std::to_string(i) + sep;
+        AppIcon a;
+        a.src = read_string(app, at + "src");
+        if (a.src.empty() || a.src == "<unset>")
+          break;
+        a.size = std::atoi(read_string(app, at + "size").c_str());
+        set.push_back(std::move(a));
+      }
+    }
+    const AppIcon *chosen = choose_icon(set, px);
+    if (!chosen) { // an application with no icon: its name's first letter
+      look.letter = icon_letter(shown);
+      return look;
+    }
+    src = chosen->src;
+  } else {
+    src = is_expr(w.button_icon) ? eval_text(w.button_icon) : w.button_icon;
+  }
+  if (src.empty())
+    return look;
+  if (!media::is_uri(src)) {
+    look.icon = src; // a host-published picture
+  } else if (!media::is_video_uri(src)) {
+    // Fetched and kept as a button's picture is, scaled to the line (the cache keeps the sharper
+    // copy a dense screen wants). Until it is ready, and if it fails, a set shows its letter.
+    media::ImageRequest rq;
+    rq.uri = src;
+    rq.scope = current_prefix(); // fetched as its principal (ARIADNE_SHELL.md 4.12)
+    rq.auth = w.media_auth;
+    rq.w = px;
+    media::ImageView v;
+    const std::string name = media_picture(rq, v);
+    if (v.status == media::Status::Ready)
+      look.icon = name;
+    else if (w.menu_icons)
+      look.letter = icon_letter(shown);
+  }
+  return look;
 }
 
 // One step of the walk: the top frame does what the recursive walk did next for it. A step never
@@ -8595,6 +8669,13 @@ void Runtime::Impl::take_app_requests() {
   };
   if (focus)
     focused_app_ = focus->empty() ? std::string() : sub_of(*focus);
+  // ARIADNE_SHELL.md 4.9 and its open windows come to the front, as a window manager's focus
+  // raises (the shell's Apps menu, picking an application that is running).
+  if (focus && !focused_app_.empty())
+    for (const WindowsMenuPlan::Item &it : windows_menu.items)
+      if (path_under(it.open_path, focused_app_) && windows_menu_listed(it) &&
+          read_bool_or(app, it.open_path, 1) != 0)
+        write<std::string>(app, it.raise_path, "1");
   for (const auto &[as, signal] : signals)
     if (const std::string sub = sub_of(as); !sub.empty())
       signal_mount(sub, signal, "app-signal");
@@ -9200,6 +9281,43 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
         } catch (const std::exception &) {
         }
         return se::value_t(false);
+      });
+  // ARIADNE_SHELL.md 4.9 (app-info URI): what the shell shows of a document without running any
+  // of it, read from its meta: block: {ok, uri, name, description, icons: [{src, size}]}, each
+  // icon's src a URI against the document's directory; {ok: #f, error} when it cannot be read. A
+  // local document only for now: one from the network is read when it is fetched (SH13).
+  se::builtins::register_fn(
+      env, "app-info", [on_app, own](std::span<const se::value_t> args) -> se::value_t {
+        if (!own)
+          throw se::dsl_error("PermissionError",
+                              "app-info: a mounted document reads no other document's meta: "
+                              "(docs/roadmap/ARIADNE_SHELL.md 4.9)");
+        if (args.size() != 1)
+          throw se::dsl_error("TypeError", "app-info: expected (app-info URI)");
+        const auto *uri = std::get_if<std::string>(&args[0].v);
+        if (!uri || uri->empty())
+          throw se::dsl_error("TypeError", "app-info: URI is a string");
+        const auto failed = [](std::string why) {
+          return se::make_dict(
+              {{"ok", se::value_t(false)}, {"error", se::value_t(std::move(why))}});
+        };
+        const std::string scheme = parse_uri(*uri).scheme;
+        if (scheme == "http" || scheme == "https")
+          return failed("app-info: '" + *uri +
+                        "' is on the network; a remote document's meta: is read when it is "
+                        "fetched (docs/roadmap/ARIADNE_SHELL.md SH13)");
+        const AppInfo info = read_app_info(*on_app, *uri);
+        if (!info.ok)
+          return failed(info.error);
+        std::vector<se::value_t> icons;
+        for (const AppIcon &i : info.meta.icons)
+          icons.push_back(se::make_dict(
+              {{"src", se::value_t(i.src)}, {"size", se::value_t(static_cast<int64_t>(i.size))}}));
+        return se::make_dict({{"ok", se::value_t(true)},
+                              {"uri", se::value_t(info.canonical)},
+                              {"name", se::value_t(info.meta.name)},
+                              {"description", se::value_t(info.meta.description)},
+                              {"icons", se::make_list(std::move(icons))}});
       });
   // ARIADNE_SHELL.md 4.14 the main window:
   //   (app-request-view "main"|"window")  an application asks to take over the main window

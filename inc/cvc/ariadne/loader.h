@@ -63,7 +63,25 @@ struct Meta {
   std::string description;
   std::string version;    // the .ari document's own version (informational)
   std::string min_libcvc; // minimum libcvc semver required to load this document
+  // ARIADNE_SHELL.md 4.9 its icon at several sizes (`icons: [{src, size}]`), each src as written
+  // (relative to the document; read_app_info makes it a URI).
+  std::vector<AppIcon> icons;
 };
+
+// ARIADNE_SHELL.md 4.9 what a host shows of a document without running any of it: its meta: block
+// (name, description, icons, each icon's src a URI against the document's directory) and where it
+// was read from. `ok` false with `error` when it could not be read or parsed.
+struct AppInfo {
+  bool ok = false;
+  std::string error;
+  std::string canonical; // the document's identity (a file's absolute path)
+  Meta meta;
+};
+
+// Read `uri`'s meta: block (a file, cvc://, or a scheme `app` resolves; `base` the directory a
+// relative path is read against). Parses the document and nothing more: no program runs, nothing
+// it loads or imports is read.
+AppInfo read_app_info(cvc::app &app, const std::string &uri, const std::string &base = {});
 
 // A custom type the document declares it USES, in the `customs:` block — so a load on
 // a system missing that custom either warns (the default) or fails hard (`required:

@@ -1736,6 +1736,9 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/scene_quality.h)
 # §5.26 the colours a document gives its widgets (color:, background: { color: }).
 list(APPEND SOURCE_FILES ariadne/color_value.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/color_value.h)
+# ARIADNE_SHELL.md 4.9 applications' icons: meta.icons, a menu item's icon:, the size drawn.
+list(APPEND SOURCE_FILES ariadne/app_icons.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)
 # What the main window shows (ARIADNE_SHELL.md 4.14, main_window:): its leaves and its geometry.
 list(APPEND SOURCE_FILES ariadne/main_window.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/main_window.h)
