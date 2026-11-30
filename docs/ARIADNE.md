@@ -3892,6 +3892,7 @@ entry warns. An entry is one of:
   | `ui.fullscreen` | `(fullscreen ON)` makes the window cover the screen: a GL window, or the canvas in a browser; never a terminal (§10.7) |
   | `ui.maximize` | a window's title bar has a maximize button that fills it to the screen under the menu bar, and back (`tree.<id>.maximized`, §5.9); ImGui and FTXUI |
   | `button.icon` | `button:` takes `icon:`, a picture drawn in place of its label (§5.27); ImGui |
+  | `menu.icon` | a `menu_item:` takes `icon:`, a picture or an application's icon at several sizes, drawn before its label at the size that fits the line (§6.8, *Icons*); ImGui. Elsewhere the label alone |
   | `button.selected` | `button:` takes `selected:`, the chosen button of a row drawn pressed in (§5.27); ImGui, FTXUI and tvision |
   | `input.mouse`, `input.keyboard` | pointer input; key and text input |
   | `ui.group_click` | a group with `on_click:` is one item over its whole area, and `hover: highlight` lights it (§5.19); ImGui, FTXUI and tvision |
@@ -3923,9 +3924,10 @@ entry warns. An entry is one of:
   | `delegate.keys` | has its `on_key:` and `keys:` run for the keys it has the focus for (§6.8) |
   | `delegate.pointer` | has its `on_pointer:` run for the pointer over its own windows |
   | `delegate.signals` | has its `on_signal:` run for the signals passed on to it: an interrupt while it has the focus, a request to end always; `{delegate.signals: [SIGTERM]}` in `grants:` limits which |
-  | `extend.menubar`, `extend.context_menu`, `extend.settings` | may add to the parent's menus, right-click menus and Settings window (ARIADNE_SHELL.md SH9) |
+  | `extend.menubar`, `extend.context_menu` | adds its `contributes:` items to the parent's menus and right-click menus (§6.3) |
+  | `extend.settings` | adds its Settings page to the parent's Settings window (ARIADNE_SHELL.md SH18) |
   | `extend.tray` | has its tray icons join the parent's tray |
-  | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent shares (SH9) |
+  | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent's `shares:` names, at `host.settings.<name>` (§6.3); `{access.settings: [theme]}` in `grants:` limits which |
   | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
   | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
 
@@ -6547,9 +6549,13 @@ windows:
   worked out anew for each menu, never reused from the last one. Outside a menu's items `event` is
   `nil`.
 - **`id:`** names the menu (`context_menu: { id: <name>, items: [...] }`) so that a document it
-  loads can add to it with `contributes: context_menus: <name>` (the shell's phase SH9,
-  [roadmap/ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) §4.7). A menu without one takes items from
-  no one. Until SH9 the id is read and kept, and nothing adds to any menu.
+  loads can add to it with `contributes: context_menus: <name>` (§6.3,
+  [roadmap/ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) §4.7): the items of each one that holds
+  `extend.context_menu` follow the menu's own, under a rule and its name, and run in its scope
+  with this menu's `event`. A menu without an id takes items from no one. `scene` is the shell's:
+  the view in a mounted document's scene window opens it with what that document adds, and the
+  main view's menu takes what the document itself adds to `scene`, opening with those alone. A
+  menu opens only when it has items, its own or added.
 - In a `repeat:`, `{i}` reaches its items: each row's menu acts on its row.
 - `(has? "ui.context_menu")` says whether the backend opens them (§5.7): ImGui, FTXUI and
   tvision. Elsewhere a document with them still loads; no menu opens.
@@ -6629,8 +6635,9 @@ main_window:
   `gl.scene`, `video` a window that is not a terminal (`term`), `image` real pixels
   (`raster.bitmap`) or a colour terminal's half-blocks (`ui.color`), and `gradient` `ui.color`. A
   host without `ui.color` draws none of it. What is drawn is mirrored to `ariadne.main_window.shows`
-  (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block), so a settings
-  page can say when the host shows the colour in place of what was chosen.
+  (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block, and `front`
+  while an application's scene is in the main view, below), so a settings page can say when the
+  host shows the colour in place of what was chosen.
 - **Every other kind covers the main view.** The host stops drawing it, and its camera stops taking
   the pointer (`SceneAdapter::show_main_view`); the scene stays realized, its world runs on, and the
   other views of it still draw. The colour fills the window first, so it shows around a `contain`ed
@@ -6659,8 +6666,10 @@ main_window:
 
 **Taking the main window over.** `front: <key>` names the key that holds the application in the
 main view, by its id (a `mounts:` entry's `as`, a `load:`'s mount id). Writing it is how an
-application takes the main window over; drawing that application's scene there is the shell's
-next phase (SH6), and until then the main window keeps showing the default.
+application takes the main window over: the main view then draws that application's scene, in
+place of the document's and of the default main window (§6.8, *The main view*). Only an open
+application whose scene this host draws can be named: any other `front:` names is emptied at the
+next frame, with the reason posted, and the verbs below refuse it by name.
 
 - **`(app-request-view "main")`**, from an application's own programs, asks for it, and returns
   `granted`, `asked` or `refused`. It asks only if it holds `request.main_view` (its `requires:`
@@ -6712,7 +6721,8 @@ contributes:
   its values stay in its state, which a closed application keeps for the run (§6.8), so it shows
   them again when it reopens. A document alone shows its own pages where it places
   `app_settings:`.
-- `contributes:`'s `menus:` and `context_menus:` are not built yet: they warn and are ignored.
+- `contributes:` also takes `menus:` and `context_menus:`: items for the loading document's menus
+  and right-click menus (§6.3).
 
 `ariadne_main_window_test` checks each kind's fallback on a terminal and on one without colour,
 FTXUI's cells for a colour, a gradient and a picture, tvision's desktop, and the real `shell.ari`
@@ -6876,6 +6886,48 @@ A module with a `menubar:` of its own is an application: its bar becomes one men
 bar, with Restart and Quit, and its tray icons join the outer tray (§5.25). The loader names it
 by the fragment's `meta.name` (`Widget::app_name`), else by the mount id.
 
+A module adds to the document that loads it in a top-level `contributes:` block
+([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.7):
+
+```yaml
+contributes:
+  menus:                     # extend.menubar
+    File:
+      - { menu_item: Export STL..., on: (export-stl) }
+  context_menus:             # extend.context_menu
+    scene:
+      - { menu_item: Smooth this mesh, on: (smooth-mesh (get-attr event "node")) }
+```
+
+- **Menus** are matched by title: the items join the parent's menu of that title (one straight in
+  its bar), after its own, under a rule and the module's name, which is drawn dimmed and never
+  runs, so a module cannot pass an item off as the parent's. An item runs in the module's scope
+  with its functions, never in the parent's. A title the parent has not got, and every title
+  without `extend.menubar`, goes in the module's own application menu.
+- **Right-click menus** are matched by id (`context_menu: { id: ... }`, §5.30), with
+  `extend.context_menu`, the same way; their items get the menu's `event`.
+- **Alone**, a document adds the same items to its own menus (with no name: they are its own),
+  and a menu title its bars have not got becomes a menu of its first bar.
+- `settings:` adds pages to the parent's Settings window (§5.31).
+
+A document names the settings the modules it loads may change in a top-level `shares:` block
+(ARIADNE_SHELL.md 4.8):
+
+```yaml
+shares:
+  settings:
+    theme: shell.settings.theme      # a module with access.settings finds it at host.settings.theme
+```
+
+- A module holding `access.settings` for a name finds it at `host.settings.<name>` in its own
+  scope, a read-write `link:` hole the runtime plants (§7.4); with `access.settings.read` it is
+  read-only. `grants: [{access.settings: [theme]}]` limits the names. The document's other keys
+  stay out of reach.
+- A name is `[A-Za-z0-9_-]`; a key is the document's own (not empty, not app-root-absolute, not
+  an expression). An entry at or above the key `main_window:` reads `override` from is refused:
+  whether applications may take over the main window is the user's answer.
+- A withdrawn token (§6.8, *Permissions...*) takes its holes away at the next frame.
+
 A module keeps its scene ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.3, 4.4). The loader
 carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mount_scene`,
 [`mount_scene.h`](../inc/cvc/ariadne/mount_scene.h)); its `keys:` are its grants' (above):
@@ -6887,8 +6939,9 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
 - **Its scene** is realized at its sub-prefix by a host with a scene (§5.18, *Scenes of mounted
   documents*) and shown in its scene window, a window the loader adds to the module's tree
   (`tree.ariadne_scene`, titled by its name), shown once the scene is realized
-  (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so; the main view is SH6's. A
-  host with no scene warns that it ignores it. A repeated `load:`'s scene is not drawn (each
+  (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so, the default; `view: main`
+  puts it in the document's main view once, as its front application (§6.8, *The main view*), and
+  then `<sub>.ariadne.scene` is `main`. A host with no scene warns that it ignores it. A repeated `load:`'s scene is not drawn (each
   instance would need a scene of its own), with a warning.
 - **Its world** steps on a world clock of its own, at its `clock: hz`, else at the rate of the
   clock above it (the document's). The clock is the app's, kept by the sub-prefix
@@ -7217,6 +7270,9 @@ shell.apps.<id>.argv              its command line (§5.6)
 shell.apps.<id>.net_policy        a local application's own network (§10.3 "Per principal"):
 shell.apps.<id>.credential_store    a --net-policy file, a --credential-store and an
 shell.apps.<id>.e2ee_store          --e2ee-store SPEC, read as it opens
+shell.apps.<id>.verbs             the host verbs a sandboxed one may call beyond the safe ones,
+                                    by name (a list, or one string joined by commas; §10.3
+                                    "The sandbox")
 ```
 
 and the Runtime writes back `status` (`open`, `refused`, `closed`, or `fetching` while a link's
@@ -7225,7 +7281,9 @@ grant tokens it holds) and `net_origins` (the origins it reaches beyond its prin
 last two comma-separated, and `source.*`: where a link's document came from (§9.4). `<id>` is a state key
 segment (`[A-Za-z0-9_]`, not starting with a digit). `background` is the slot's `in_background:`
 when the entry says neither run nor hold (that a value, or a key holding `hold` or a true value;
-else run). `view` is SH6's. `grants` and `argv` are each a value split at spaces (and, for
+else run). `view` (`window` or `main`) is where its scene is drawn: written, it moves it (*The
+main view*, below), and the Runtime writes it back as it moves. `grants` and `argv` are each a
+value split at spaces (and, for
 `grants`, commas) or a child per item (`argv.0`, `argv.1`, ...).
 
 - **Mounting.** When an entry with a `uri` appears, the Runtime asks its host's loader for the
@@ -7271,6 +7329,18 @@ else run). `view` is SH6's. `grants` and `argv` are each a value split at spaces
   requires a token it is not granted is refused, naming it; its entry's `holds` lists what it
   holds. An entry whose `grants` change is closed and opened again with them, resumed (its
   `init:` not run again).
+- **Asking the user** (ARIADNE_SHELL.md 4.5). `grants: { grant: [...], ask: [...] }` also names
+  tokens the slot puts to the user when an application asks for them (`grant:` absent: the
+  defaults). A dialog names the application and each token in words, with *Allow*, *Deny* and
+  *Remember*. A required asked token holds the entry at status `asking` (its entry's `asking`
+  lists what it waits for) until the user answers: allowed, it opens with it; denied, it is
+  refused, naming it. An optional one lets it open without, and allowed later opens it again
+  with it, resumed. The answers are kept for the run under `ariadne.grants.<key>` (`allowed`,
+  `denied`, `remember`), per application.
+- **Permissions...** in each application's menu lists what it asked for and what it holds, each a
+  checkbox. Unticked, a token comes off at the next frame: `(has? ...)` answers without it, its
+  input and signals stop, its contributed items leave the parent's menus and its settings holes
+  are cut. `ariadne.apps.<key>.asked` and `.grants` mirror both lists.
 - **Argv** (§5.6, ARIADNE_SHELL.md 4.6). An entry's `argv` is parsed by the document's `args:`;
   `argv` and `args.*` are published under its sub-prefix before its `init:` runs. A bad one
   refuses it, with its usage in `error` and in the feed. An entry whose `argv` changes is closed
@@ -7289,7 +7359,8 @@ else run). `view` is SH6's. `grants` and `argv` are each a value split at spaces
     changes. The document reads it at `ariadne.focus` (`includes.<id>`, "" for none);
   - the pointer over an application's window (`Backend::window_hovered`) goes to its
     `on_pointer:` when it holds `delegate.pointer`; a button's moves and release go where it went
-    down. Over the main view it goes to the front application's (SH6);
+    down. Over the main view it goes to the front application's (*The main view*, below), and a
+    press there that no window takes gives that application the focus;
   - without an `on_signal:` of the document's own, an interrupt (SIGINT, SIGQUIT) goes to the
     focused application, which takes it over (the host does not end), and a request to end
     (SIGTERM, SIGHUP, ...) to every application holding `delegate.signals` for it: their handlers
@@ -7310,13 +7381,49 @@ else run). `view` is SH6's. `grants` and `argv` are each a value split at spaces
                             the same URI is returned as it is
 (app-close AS)              remove the entry: the mount closes at the next frame. #t when there was one
 (app-focus AS)              give the keyboard focus to application AS (an entry of the slot, else
-                            the document's load: of that id); "" takes it off every one
+                            the document's load: of that id), and raise its open windows (SH10);
+                            "" takes it off every one
 (app-signal AS NAME)        pass signal NAME ("SIGTERM") on to AS's on_signal:, when it holds
                             delegate.signals for it
+(app-info URI)              what a document shows of itself, read without running any of it:
+                            {ok, uri, name, description, icons}, each of its meta.icons as
+                            {src, size}, src a URI against the document's directory; {ok: #f,
+                            error} when it cannot be read. A local document (a file, cvc://,
+                            state://): one from the network gets {ok: #f} until SH13 fetches it
 ```
 
 A mounted document's programs get a `PermissionError`: opening others needs a grant
-(`request.open`, SH14). A document with no slot gets a `RuntimeError`.
+(`request.open`, SH14). A document with no slot gets a `RuntimeError` (`app-info` needs none).
+
+**The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
+is drawn in its scene window, or in the main view as the document's front application: the one
+its top-level `front:` key names (§5.31, *Taking the main window over*). One application at a
+time; another put there sends the one before back to its window.
+
+- **What is drawn.** The scene's own renderer, the one its scene window draws into a texture,
+  draws into the window's frame instead, the whole window under every window, from the camera
+  its window showed (`<sub>.viewers.main.camera`), which the main view's pointer, wheel and keys
+  then steer. The document's own main view is not drawn under it (one scene, never two), the
+  default main window draws nothing (`ariadne.main_window.shows` is `front`), and its scene
+  window is hidden: its `<sub>.ariadne.scene` is `main` while it is in front, `1` in its window.
+  Moving it moves nothing else: its graph, world, clock and camera are the ones it had, and a
+  world held in the background runs while it is in front.
+- **Who moves it.** `(app-view AS "main"|"window")` (§5.31), the application's menu (*Show in the
+  main view*, *Show in a window*, offered while the document has a `front:` key and the
+  application's scene is drawn), a `load:`'s `view: main` (once, as it is first drawn) and an
+  entry's `view` (when written): the user's choices, which the `override` setting never sends
+  back. An application asks with `(app-request-view "main")` (§5.31). Escape held for a second
+  sends the front application back to its window, whatever anything binds.
+- **What can be in front.** Only an open application whose scene this host draws: on a host
+  without `gl.scene` (`ari` on FTXUI or tvision) none, so `app-view` throws naming `gl.scene`, a
+  request is refused, a `load:`'s `view: main` is warned about, and the main window keeps its
+  colour; an application without a scene is refused the same way, naming why. A `front:` written
+  to any other is emptied at the next frame, the reason posted.
+- **Focus.** A press on the main view that no window takes gives the keyboard focus to the front
+  application; `ariadne.scene_focus` names the scene a host's scene settings act on (arigl's
+  Settings: shadows, grid, axes, box): after a press on the main view the front application's
+  (`includes.<id>`; "" the document's own), and an application's whose window takes the focus
+  while its scene is drawn. Opening a menu moves neither.
 
 **Principals and budgets.** Every mount runs as a principal, from where its bytes came: `local`
 for a `cvc://` or `state://` document and for a local file that is the document's catalog's,
@@ -7348,7 +7455,10 @@ killed for it. The others run on. The scheduler does it (`frame_account`,
 [`process.h`](../inc/cvc/state/state_exec/process.h): `execute_options::account`, a spawned or
 forked child keeping its parent's). A mount's memory is its processes' heap shares, which the
 scheduler measures for a process under an account with a memory cap (`(inspect)`'s
-`heap_memory`), summed by the Runtime four times a second. A mount held every frame for 3
+`heap_memory`), summed by the Runtime four times a second. A sandboxed mount's state on the tree
+counts too: each node's name and value and 256 bytes for the node, weighed once a second, links
+not followed (a granted hole is its parent's, a dataset the store's), and more than 20000 nodes
+weighs more than any cap (`sandbox_state_bytes`). A mount held every frame for 3
 seconds posts a notice: *Counter is using all the time it is allowed. Click for Allow more,
 Quit or Restart.* Its click opens the Budgets window, whose Allow more doubles the mount's
 budget in its entry. The mirror carries each mount's share,
@@ -7363,23 +7473,61 @@ budget.
 ```
 ari run cvc://components/shell.ari --catalog <prefix>/share/libcvc-examples/ariadne/documents/shell_apps.json
 ari run cvc://components/shell.ari --catalog shell_apps.json --open counter,json_feed
+arigl --shell                         # on the examples' catalog, in arigl's window (§9)
 ```
 
 `--catalog` is in the format arigl's gallery reads (`{"demos": [{slug, title, desc, doc}]}`,
 each `doc` relative to the catalog; an entry without one is left out). It is a `data:` entry
 whose uri is the argument (§5.17). Nothing in it loads until it is picked: the Apps menu lists
-the entries by title, and the Launcher window lists them with Open and Close and each one's
-state. `--open` opens entries at start. The catalog's documents run as `local`; any other
-document opened by `(app-open)` runs as `file:` or `remote:`. It includes the Processes window
+the entries by icon and title, and the Launcher window lists them with Open and Close and each
+one's state. Picking an entry that is open brings it to the front (`(app-focus)`: the keys go to
+it and its windows are raised). `--open` opens entries at start: a slug opens that catalog
+entry, anything else (a document's absolute path or a URI) a document from elsewhere. The
+catalog's documents run as `local`; any other document opened by `(app-open)` runs as `file:` or
+`remote:`. The applications opened from elsewhere are listed in the Apps menu too, under a
+separator, while they run (`shell.others.<k>.{id, uri, title}`, `shell.others` their count), and
+closing one takes it off. It includes the Processes window
 (§6.5). `examples/ariadne/documents/shell_apps.json` lists the example documents without scenes
 (`tray_demo`, `json_feed`, `apps/counter`). For the Apps menu, a `menu_item:` whose label is an
 expression is worked out each frame on the read lane, as a text's bind is:
 
 ```yaml
 - menu_item: '(state-get "shell.catalog.{i}.title")'
+  icon:
+    bind: shell.catalog.{i}.icons
   repeat: (int (state-get "shell.catalog"))
   on: (shell-open {i})
 ```
+
+**Icons** (ARIADNE_SHELL.md 4.9, SH10). A document names its icon at several sizes, as a web page
+names its favicons, each `src` relative to the document:
+
+```yaml
+meta:
+  name: Counter
+  icons:
+    - { src: ../icons/counter-16.png, size: 16 }
+    - { src: ../icons/counter-32.png, size: 32 }
+    - { src: ../icons/counter-64.png, size: 64 }
+```
+
+A host reads them without running any of the document: `(app-info URI)`, or `read_app_info` in
+C++ ([`loader.h`](../inc/cvc/ariadne/loader.h)). An action `menu_item:` takes `icon:`:
+
+- a picture, as a button's (§5.27): a URI, a published image's name, or an expression;
+- an icon set, as a list of `{src, size}` written as `meta.icons` writes them (each `src` against
+  the document's directory), or `{ bind: KEY }`, a set a program wrote at `KEY.0`, `KEY.1`, ...,
+  each with `src` and `size`, ended by an empty `src`. The shell writes each catalog entry's at
+  `shell.catalog.<i>.icons` from `(app-info)`.
+
+The backend draws it before the label, a line tall (`Backend::menu_item_with`, a `MenuItemLook`).
+Of a set it draws the smallest icon at least as large as the line (its height times the display's
+scale, `Backend::menu_icon_px`), scaled down, or the largest, scaled up, when none is that large
+(`choose_icon`, [`app_icons.h`](../inc/cvc/ariadne/app_icons.h)). A set with no icon (an empty
+list, a key nothing wrote) draws a tile with the label's first letter, as does one whose picture
+is still loading or failed. ImGui draws them (`menu.icon`, §5.7). A backend that draws no
+pictures in a menu, the terminals among them, shows the label alone, where it would be with no
+`icon:`.
 
 ## 7. State prefix and mount scoping
 
@@ -7662,8 +7810,23 @@ The cvcGL examples
 (`ariadne_hello`, `ariadne_stream`, `ariadne_conference`, `ariadne_terminal`) still build;
 `arigl` is meant to replace them once it does everything they do.
 
-**A gallery of documents.** With `CVC_ARIGL_GALLERY` naming a catalog of demos (JSON,
-[`src/arigl/gallery.h`](../src/arigl/gallery.h)), `arigl run`'s menu bar is its own and the same
+**The shell, in place of the gallery** (ARIADNE_SHELL.md SH10). `arigl --shell [catalog]
+[shell args...]` (or `arigl run|snapshot|check [flags] --shell ...`) runs the Ariadne shell,
+`cvc://components/shell.ari` (§6.8), on a catalog of documents in the gallery's format: the
+catalog named, else `CVC_ARIGL_GALLERY`'s, else the examples' installed one
+(`<prefix>/share/libcvc-examples/gallery.json`). Its Apps menu lists the documents with their icons
+and loads one only when it is picked; several run at once, each in its scene window, and Close
+frees one until it is picked again. What follows the catalog is the shell's own (`--open
+SLUG,...`). Natively, `CVC_ARIGL_GALLERY` naming a catalog makes `arigl run` and `snapshot` of a
+document open the shell on that catalog, with the document opened as one of its applications: its
+catalog entry when the catalog lists it, else as a document from elsewhere. A document given
+arguments of its own, or a component library without the shell, runs on its own as before, with a
+note. The catalog's entries that are programs (`program:`), not documents, are not in the shell's
+menu.
+
+**A gallery of documents, in the browser.** The browser gallery still runs the gallery mode, until
+it moves to the shell too. With `CVC_ARIGL_GALLERY` naming a catalog of demos (JSON,
+[`src/arigl/gallery.h`](../src/arigl/gallery.h)), arigl-web's menu bar is its own and the same
 for every document: **Demos**, **Document** (the document's own menus, as submenus) and
 **Settings** (the scene's shadows, grid, origin axis, bounding boxes and extent labels, which
 `arigl` without a gallery adds after the document's menus). Settings' *Controls...* and the
@@ -7673,8 +7836,8 @@ writes `ariadne.scene` (`1` or `0`) under the document's prefix, and the items'
 notifications* alone, and *Network cache...* while the network is on: it opens the `http_cache`
 component (§6.5), the settings window of the app's HTTP cache (§10.3), which arigl puts in every
 document, closed, in a window and in `--terminal` alike. A demo picked from Demos that is a
-`.ari` document loads in place of the running one, in the same window; any other demo opens on
-its own (its page in the browser, its program natively). That is how the examples' browser gallery runs every `.ari` demo in one app
+`.ari` document loads in place of the running one, in the same window; any other demo opens its
+page. That is how the examples' browser gallery runs every `.ari` demo in one app
 (`<gallery>/arigl/?doc=<name>`). The catalogs come from `examples/web/demos.json`: the build tree
 and the `libcvc-examples` install get one (`share/libcvc-examples/gallery.json`), and the browser
 gallery writes one for what it deployed.
@@ -9403,6 +9566,46 @@ with `shell.apps.<as>.net_policy`, `.credential_store` and `.e2ee_store`, as `bi
 `--net-policy fleet.policy --credential-store ...` today; a policy file that does not load refuses
 the mount. A sandboxed principal may name none of them. `data:` entries are not split yet: they
 read over the launcher's allowlist, into one store the documents share.
+
+**The sandbox** ([`sandbox.h`](../inc/cvc/ariadne/sandbox.h); docs/roadmap/ARIADNE_SHELL.md 4.12,
+SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it asks for:
+
+- **Host verbs and functions.** It keeps the DSL's own builtins and intrinsics and a short list of
+  host verbs that reach nothing beyond it (`sandbox_safe_verbs()`: `has?`, `notify` and
+  `notify-clear-all`, the `raster-*` verbs, the mount verbs, which refuse for a mounted document
+  anyway, `app-request-view`, which its `request.main_view` token and the document's override
+  answer (§5.31), and the network verbs above, bound to its own origin). Every other host verb or
+  function raises a `PermissionError` naming it and the principal: `quit`, the `data-*` verbs,
+  `file-pick`, `clipboard-set`, `open-url`, `http-upload`, `save-url`, the `oidc-*` and `e2ee-*`
+  verbs, the feed's other verbs, anything a host or extension registered. `(has? NAME)` is false
+  for them, and a required one in its `requires:` refuses the mount, named; an optional one does
+  not. The shell grants one by name in the entry's `verbs`; a mount inside a sandboxed document
+  gets no verb that document lacks.
+- **Processes.** `(ps)` and `(inspect)` show only the processes under its own scope; `(kill)`,
+  `(pause)` and `(resume)` of another's raise. At most 64 of its processes may be live at once
+  (`(spawn)` and `(fork)` past it raise).
+- **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
+  only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
+  key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`
+  and `(await-all)` alike, and so does a channel future that names another scope's key. An async
+  call's reply channel carries a random part of its own, so a program that sees its own reply
+  channels cannot name the next one.
+- **Files.** A `file:` document reads its own directory and below; a `remote:` one its origin and
+  its fetched set; both read `cvc://` components and `cvcpkg://` packages. `file://`, `state://`,
+  another origin and a path outside are refused before a byte is read: the document itself, its
+  `load:`s and `import:`s, a colour table, a nested mount's document, its `data:` entries, its
+  scene's files and its pictures and videos.
+- **Formats.** It loads only what the shipped documents load: `.ari` and `.aria` documents, PNG
+  and JPEG pictures, `.glb` and `.off` models, RawIV and MRC volumes, `.contour`, `.ser` and
+  `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
+  which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
+  source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
+  A dataset made by a generator is refused (native code over its parameters). A picture's or a
+  video's fetched bytes must be PNG, JPEG or MP4 by their signature. A dataset or a scene file off
+  the list refuses the mount, named; a picture or a video fails in its widget, and the refusal is
+  posted to the feed once.
+- **`python:`** refuses the mount, on every host. A `wasm:` block is allowed.
+- **Its state** counts against its memory cap, with its processes' heap (below).
 
 A policy file holds one directive a line, `#` starting a comment:
 

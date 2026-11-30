@@ -97,6 +97,14 @@ public:
     (void)id;
     (void)hold;
   }
+  // docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): draw mount `id`'s scene in the main view, the front
+  // application's, or none ("" ). The main view then draws that scene from its own renderer, from
+  // <sub>.viewers.main.camera, into the window's frame in place of the document's scene (which
+  // AppRuntime stops with show_main_view(false)), and the main view's pointer and keys steer that
+  // camera. The scene, its world and its camera are the ones its scene window draws: only where it
+  // is drawn changes, so moving it back keeps both. The one in front before goes back to its
+  // window. False when mount `id` has no realized scene here: the default draws none.
+  virtual bool show_front(const std::string &id) { return id.empty(); }
 
   // Take down what the last realize() built (its nodes, lights, physics, and the view properties
   // it set), and every mount's scene, so the next document starts on an empty stage.

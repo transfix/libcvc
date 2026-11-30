@@ -23,6 +23,7 @@
 #include <cvc/ariadne/media.h>    // §5.11 image: fit / shape / URI src
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
 #include <cvc/ariadne/requires.h> // free_heads: a granted function brings the ones it calls
+#include <cvc/ariadne/sandbox.h>  // ARIADNE_SHELL.md 4.12 what a sandboxed mount may read (SH12)
 #include <cvc/ariadne/uri.h>      // §12/§13 import: resolve library URIs (file/state/http)
 #include <cvc/core/app.h>         // app.slot: the app's block parsers
 #include <cvc/core/config.h>      // CVC_VERSION_STRING (generated from project(VERSION))
@@ -110,7 +111,7 @@ constexpr const char *kBuiltinBlocks[] = {
     "on_signal",    "units",   "import",       "channels",      "lint",          "args",
     "requires",     "keys",    "windows_menu", "tests",         "functions",     "data",
     "assets",       "scenes",  "clock",        "menu_collapse", "notifications", "prototypes",
-    "context_menu", "state",   "main_window",  "front",         "contributes"};
+    "context_menu", "state",   "main_window",  "front",         "contributes",   "shares"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -348,6 +349,11 @@ struct Ctx {
   // grants:/deny: and argv: keys. Read for the top site alone; a sub-Ctx never has them.
   const GrantSet *site_grants = nullptr;
   const std::vector<std::string> *site_argv = nullptr;
+  // ARIADNE_SHELL.md 4.12 (SH12) who a mounts: entry's document runs as, when that is sandboxed:
+  // every document, import and colour table it reads must be one sandbox_uri_refusal allows, and
+  // a python: block in any of its fragments refuses it. Null: trusted, as before. A sub-Ctx keeps
+  // it: what a sandboxed document loads runs as it does.
+  std::shared_ptr<const ScopePrincipal> sandbox;
 
   // §14 the .ari schema: the file being parsed (SchemaIssue::source; "" for a string), and the
   // issues found across the whole import/mount graph — shared, like `sources`, so a sub-Ctx adds
@@ -369,6 +375,19 @@ void note_source(Ctx &ctx, const std::string &canonical) {
     if (ctx.source_stamps) // stamp its mtime at read time for the hot-reload baseline
       (*ctx.source_stamps)[canonical] = file_mtime(canonical);
   }
+}
+
+// The resolver, as the document being parsed may use it: a sandboxed mount's (Ctx::sandbox) URI is
+// refused, naming why, before a byte of it is read when the sandbox does not let it read it
+// (ARIADNE_SHELL.md 4.12, SH12).
+UriResult resolve_for(const Ctx &ctx, const std::string &uri, const std::string &base) {
+  if (ctx.sandbox)
+    if (std::string why = sandbox_uri_refusal(*ctx.sandbox, uri, base); !why.empty()) {
+      UriResult r;
+      r.error = std::move(why);
+      return r;
+    }
+  return resolve(*ctx.app, uri, base);
 }
 
 // Where the value `tokens` names is in `root` (with `key`, where its last token's key is): null
@@ -1078,6 +1097,75 @@ void parse_context_menu(Ctx &ctx, const YAML::Node &n, Widget &w, const std::str
   w.context_menu = true;
 }
 
+// docs/roadmap/ARIADNE_SHELL.md 4.8 `shares: { settings: { name: key } }`: the settings a document
+// lets the mounts holding access.settings reach, each at host.settings.<name> in theirs. A name is
+// one key segment; a key is the document's own (relative: never app-root-absolute, never empty,
+// never an expression). An entry at or above the key the document's main_window: reads `override`
+// from (its bind: + ".override", 4.14) is refused: that is the user's answer to applications, never
+// theirs to change. Null when it shares nothing.
+CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML::Node &n,
+                                                            const YAML::Node &main_window,
+                                                            const std::string &where) {
+  if (!n || n.IsNull())
+    return nullptr;
+  if (!n.IsMap()) {
+    ctx.warn("ari: " + where + "shares: must be a map (settings:) — ignored");
+    return nullptr;
+  }
+  std::string guarded; // the override key, without a leading '/'
+  if (main_window && main_window.IsMap())
+    if (const YAML::Node b = main_window["bind"];
+        b && b.IsScalar() && !b.Scalar().empty() && b.Scalar().front() != '(')
+      guarded = (b.Scalar().front() == '/' ? b.Scalar().substr(1) : b.Scalar()) + ".override";
+  auto out = std::make_shared<Shares>();
+  for (const auto &kv : n) {
+    const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    if (key.rfind("x-", 0) == 0)
+      continue;
+    if (key != "settings") {
+      ctx.warn("ari: " + where + "shares: has no key '" + key + "' (it takes settings:) — ignored");
+      continue;
+    }
+    if (!kv.second.IsMap()) {
+      ctx.warn("ari: " + where + "shares: settings: maps a name to a key — ignored");
+      continue;
+    }
+    for (const auto &e : kv.second) {
+      const std::string name = e.first.IsScalar() ? e.first.Scalar() : std::string();
+      const std::string to = e.second.IsScalar() ? e.second.Scalar() : std::string();
+      const std::string what = "shares: settings: '" + name + "'";
+      const bool clean = !name.empty() && std::all_of(name.begin(), name.end(), [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-';
+      });
+      if (!clean) {
+        ctx.warn("ari: " + where + what + " is not a name ([A-Za-z0-9_-]) — refused");
+        continue;
+      }
+      if (to.empty() || to.front() == '/' || to.front() == '(') {
+        ctx.warn("ari: " + where + what +
+                 " needs a key of the document's own (not empty, not app-root-absolute, not an "
+                 "expression) — refused");
+        continue;
+      }
+      if (!guarded.empty() && (to == guarded || guarded.rfind(to + ".", 0) == 0)) {
+        ctx.warn("ari: " + where + what + " (" + to + ") is at or above " + guarded +
+                 ", which main_window: reads override from — refused: whether applications may "
+                 "take over the main window is the user's answer, never shared");
+        continue;
+      }
+      if (std::any_of(out->settings.begin(), out->settings.end(),
+                      [&](const auto &s) { return s.first == name; })) {
+        ctx.warn("ari: " + where + what + " is named twice — the first is kept");
+        continue;
+      }
+      out->settings.emplace_back(name, to);
+    }
+  }
+  if (out->settings.empty())
+    return nullptr;
+  return out;
+}
+
 std::string widget_type(const YAML::Node &n, std::string &label) {
   // An explicit `type:` naming a builtin wins over the short-form key scan: a tf_editor's config
   // may carry a `color:` node list, which the scan would otherwise take for a colour picker.
@@ -1304,6 +1392,33 @@ CVC_ARI_NOINLINE void parse_menu_item(Ctx &ctx, const YAML::Node &n, const std::
   if (on.empty())
     ctx.warn("ari: menu_item '" + label + "' has neither bind: nor on: — it does nothing");
   w = menu_action(label, on);
+  // ARIADNE_SHELL.md 4.9 its icon: a picture as a button's (a URI, a published name, an
+  // expression), a list of {src, size} as meta.icons writes them, or { bind: KEY }, a set a
+  // program wrote on the state tree. The backend draws the size that fits its line, or, where it
+  // draws no pictures, the label alone.
+  if (const YAML::Node icon = n["icon"]; icon) {
+    if (icon.IsScalar()) {
+      w.button_icon = icon.Scalar();
+    } else if (icon.IsSequence() || (icon.IsMap() && icon["bind"])) {
+      auto set = std::make_shared<MenuIcons>();
+      if (icon.IsMap()) {
+        set->bind = str(icon, "bind");
+      } else {
+        for (const YAML::Node &i : icon) {
+          AppIcon a;
+          a.src = i.IsScalar() ? i.Scalar() : i.IsMap() ? str(i, "src") : std::string();
+          a.size = i.IsMap() ? static_cast<int>(num(i, "size", 0.0)) : 0;
+          a.src = icon_uri(a.src, ctx.base_dir);
+          if (!a.src.empty())
+            set->list.push_back(std::move(a));
+        }
+      }
+      w.menu_icons = std::move(set);
+    } else {
+      ctx.warn("ari: menu_item '" + label +
+               "': icon: is a picture, a list of {src, size}, or { bind: KEY }");
+    }
+  }
 }
 
 // A text: a caption, a bound value, or rich text (runs:).
@@ -1608,21 +1723,42 @@ CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ct
 // docs/roadmap/ARIADNE_SHELL.md 4.14 `contributes:` (a document's or a fragment's): its `settings:`
 // pages, each `{ page, section, children }` (widgets of its own) or `{ page, section, root, ... }`
 // (a settings: widget over subtrees of its own; filter:, groups:, search: as that widget takes
-// them). `menus:` and `context_menus:` are SH9's, not built: they warn. Null when it adds nothing.
+// them); and (4.7) its `menus:`, items by the title of the menu they join, and its
+// `context_menus:`, items by the id of the right-click menu they join, each list as a menu's
+// `items:`. Null when it adds nothing.
 CVC_ARI_NOINLINE std::shared_ptr<const Contributions>
 parse_contributes(Ctx &ctx, const YAML::Node &n, const std::string &where) {
   if (!n || n.IsNull())
     return nullptr;
   if (!n.IsMap()) {
-    ctx.warn("ari: " + where + "contributes: must be a map (settings:) — ignored");
+    ctx.warn("ari: " + where +
+             "contributes: must be a map (settings:, menus:, context_menus:) — ignored");
     return nullptr;
   }
   auto out = std::make_shared<Contributions>();
   for (const auto &kv : n) {
     const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
     if (key == "menus" || key == "context_menus") {
-      ctx.warn("ari: " + where + "contributes: " + key +
-               ": is not built yet (ARIADNE_SHELL.md SH9) — ignored");
+      std::vector<ContributedMenu> &into = key == "menus" ? out->menus : out->context_menus;
+      const char *what = key == "menus" ? "a menu's title" : "a right-click menu's id";
+      if (!kv.second.IsMap()) {
+        ctx.warn("ari: " + where + "contributes: " + key + ": maps " + what +
+                 " to a list of items — ignored");
+        continue;
+      }
+      for (const auto &m : kv.second) {
+        const std::string name = m.first.IsScalar() ? m.first.Scalar() : std::string();
+        if (name.empty() || !m.second.IsSequence()) {
+          ctx.warn("ari: " + where + "contributes: " + key + ": '" + name + "' needs " + what +
+                   " and a list of items — skipped");
+          continue;
+        }
+        ContributedMenu menu;
+        menu.name = name;
+        parse_seq(ctx, m.second, menu.items);
+        if (!menu.items.empty())
+          into.push_back(std::move(menu));
+      }
       continue;
     }
     if (key.rfind("x-", 0) == 0)
@@ -3072,7 +3208,7 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
                " libraries) — remaining imports skipped");
       break;
     }
-    const UriResult res = resolve(*ctx.app, uri, base_dir);
+    const UriResult res = resolve_for(ctx, uri, base_dir);
     if (!res.ok) {
       if (!optional)
         ctx.warn("ari: import '" + uri + "' could not be resolved: " + res.error);
@@ -3361,7 +3497,7 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
   uri = str(n, "load");
   if (uri.empty())
     return fail("ari: load: entry has no URI");
-  const UriResult res = resolve(*ctx.app, uri, ctx.base_dir);
+  const UriResult res = resolve_for(ctx, uri, ctx.base_dir);
   if (!res.ok)
     return fail("ari: load '" + uri + "' could not be resolved: " + res.error);
   if (outcome)
@@ -3394,6 +3530,11 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
   if (!m.min_libcvc.empty() && !version_at_least(libcvc_version(), m.min_libcvc))
     return fail("ari: load '" + uri + "' requires libcvc >= " + m.min_libcvc +
                 " but this build is " + libcvc_version());
+  // ARIADNE_SHELL.md 4.12 (SH12) a python: block runs CPython in a scripting host: a sandboxed
+  // document's refuses the mount, on every host, before anything of it is read further.
+  if (ctx.sandbox && frag.IsMap() && frag["python"])
+    return fail("ari: load '" + uri + "': its python: block runs native code, which a sandboxed " +
+                "document (" + ctx.sandbox->principal + ") may not (ARIADNE_SHELL.md 4.12)");
   warn_more_documents(ctx, more, res.canonical);
   drop_repeated_keys(ctx, frag, res.canonical);
   if (outcome && frag.IsMap() && (frag["scene"] || frag["scenes"]))
@@ -3426,33 +3567,66 @@ std::vector<std::string> scalar_list(const YAML::Node &v) {
 
 // ARIADNE_SHELL.md 4.5 a load: site's or a mounts: slot's `grants:` and `deny:` (in `n`): what it
 // grants a mount, before that is bounded by what the granting document holds. No grants: the
-// defaults; `grants: []` (or `grants:` alone) nothing.
-GrantSet parse_grants(Ctx &ctx, const YAML::Node &n, const std::string &where) {
+// defaults; `grants: []` (or `grants:` alone) nothing. On a mounts: slot (`slot`), the map form
+// `grants: { grant: [...], ask: [...] }` also names the tokens put to the user when an application
+// asks for them (grant: absent: the defaults are granted).
+GrantSet parse_grants(Ctx &ctx, const YAML::Node &n, const std::string &where, bool slot) {
   GrantSet g = default_grant_set();
+  // A list of grant items into `b`: a token, or a token with what it covers.
+  const auto add_items = [&](GrantBuilder &b, const YAML::Node &list, const char *key) {
+    for (const YAML::Node &e : list) {
+      std::string why;
+      if (e.IsScalar()) {
+        why = b.add(e.Scalar());
+      } else if (e.IsMap() && e.size() == 1) {
+        for (const auto &kv : e) {
+          const std::vector<std::string> covers = scalar_list(kv.second);
+          why = kv.first.IsScalar() ? b.add(kv.first.Scalar(), &covers)
+                                    : std::string("an item's token is a name");
+        }
+      } else {
+        why = "an item is a token, or {delegate.signals: [...]}, {net.origin: [...]} or "
+              "{access.settings: [...]}";
+      }
+      if (!why.empty())
+        ctx.warn("ari: " + where + key + why + " — ignored");
+    }
+  };
   if (const YAML::Node gr = n["grants"]) {
     if (gr.IsSequence() || gr.IsNull()) {
       GrantBuilder b;
-      for (const YAML::Node &e : gr) {
-        std::string why;
-        if (e.IsScalar()) {
-          why = b.add(e.Scalar());
-        } else if (e.IsMap() && e.size() == 1) {
-          for (const auto &kv : e) {
-            const std::vector<std::string> covers = scalar_list(kv.second);
-            why = kv.first.IsScalar() ? b.add(kv.first.Scalar(), &covers)
-                                      : std::string("an item's token is a name");
-          }
-        } else {
-          why = "an item is a token, or {delegate.signals: [...]} or {net.origin: [...]}";
+      add_items(b, gr, "grants: ");
+      g = b.take();
+    } else if (gr.IsMap()) {
+      GrantBuilder b;
+      for (const auto &kv : gr)
+        if (!kv.first.IsScalar() || (kv.first.Scalar() != "grant" && kv.first.Scalar() != "ask"))
+          ctx.warn("ari: " + where + "grants: has no key '" +
+                   (kv.first.IsScalar() ? kv.first.Scalar() : std::string("?")) +
+                   "' (it takes grant: and ask:) — ignored");
+      if (const YAML::Node give = gr["grant"]; !give) {
+        for (const std::string &t : default_grants())
+          b.add(t);
+      } else if (give.IsSequence() || give.IsNull()) {
+        add_items(b, give, "grants: grant: ");
+      } else {
+        ctx.warn("ari: " + where + "grants: grant: is a list of grant tokens — nothing granted");
+      }
+      if (const YAML::Node ask = gr["ask"]; ask && !slot) {
+        ctx.warn("ari: " + where +
+                 "grants: ask: puts tokens to the user, which only a mounts: slot does — those "
+                 "tokens are not granted");
+      } else if (ask && !ask.IsSequence()) {
+        ctx.warn("ari: " + where + "grants: ask: is a list of grant tokens — ignored");
+      } else if (ask) {
+        for (const YAML::Node &e : ask) {
+          const std::string why =
+              e.IsScalar() ? b.ask(e.Scalar()) : std::string("an asked item is a token");
+          if (!why.empty())
+            ctx.warn("ari: " + where + "grants: ask: " + why + " — ignored");
         }
-        if (!why.empty())
-          ctx.warn("ari: " + where + "grants: " + why + " — ignored");
       }
       g = b.take();
-    } else if (gr.IsMap() && gr["ask"]) {
-      ctx.warn("ari: " + where +
-               "grants: { ask: [...] } (asking the user) comes with ARIADNE_SHELL.md SH9 — those "
-               "tokens are not granted, and the defaults are");
     } else {
       ctx.warn("ari: " + where +
                "grants: is a list of grant tokens — ignored, so the defaults are "
@@ -3533,12 +3707,13 @@ CVC_ARI_NOINLINE void open_mount(Ctx &ctx, const YAML::Node &n, const std::strin
   sub.source_stamps = ctx.source_stamps;
   sub.source = canonical; // §14 its include:s' issues name it, and add to the one list
   sub.schema_issues = ctx.schema_issues;
+  sub.sandbox = ctx.sandbox; // ARIADNE_SHELL.md 4.12 what it loads runs as it does
   // ARIADNE_SHELL.md 4.5 what it holds, before its own load:s are parsed (they grant out of it):
   // what the site grants (a mounts: entry's, or its own grants: and deny:), bounded by what this
   // document holds, of what its requires: asks for.
   const std::string where = "load '" + uri + "': ";
   const GrantSet granted = bound_grants(
-      ctx.site_grants ? *ctx.site_grants : parse_grants(ctx, n, where), ctx.held.get());
+      ctx.site_grants ? *ctx.site_grants : parse_grants(ctx, n, where, false), ctx.held.get());
   if (frag.IsMap())
     sub.asks = parse_requires(ctx, frag["requires"], where);
   sub.held = std::make_shared<const MountGrants>(hold_grants(granted, sub.asks));
@@ -3646,9 +3821,13 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
     if (frag.IsMap() && frag[k])
       ctx.warn("ari: load '" + uri + "': the fragment's " + k +
                ": is ignored — the main window is the outermost document's");
-  if (frag.IsMap() && frag["contributes"]) {
+  // ... what else it adds to the document that loads it (4.7: items for its menus and right-click
+  // menus), and the settings it shares with the documents it loads in turn (4.8; a fragment has no
+  // main window to guard).
+  if (frag.IsMap() && (frag["contributes"] || frag["shares"])) {
     const std::size_t seen = sub.warnings.size();
     w.contributes = parse_contributes(sub, frag["contributes"], "load '" + uri + "': ");
+    w.shares = parse_shares(sub, frag["shares"], YAML::Node(), "load '" + uri + "': ");
     for (std::size_t i = seen; i < sub.warnings.size(); ++i)
       ctx.warn(sub.warnings[i]);
   }
@@ -3817,7 +3996,7 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
   spec->base = ctx.base_dir;
   // ARIADNE_SHELL.md 4.5 the most any of its applications may get (the defaults without grants:),
   // bounded by what this document holds when the Runtime opens one.
-  spec->grants = std::make_shared<const GrantSet>(parse_grants(ctx, n, "mounts: "));
+  spec->grants = std::make_shared<const GrantSet>(parse_grants(ctx, n, "mounts: ", true));
   w.mounts = std::move(spec);
 }
 
@@ -3842,10 +4021,13 @@ CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const Y
     d = ms->data.erase(d);
   }
   if (const YAML::Node v = n["view"]) {
+    // ARIADNE_SHELL.md 4.4: its window, or the main view, which the Runtime gives it once, as the
+    // document's front: application (SH6).
     const std::string view = v.IsScalar() ? v.Scalar() : std::string();
-    if (view != "window")
-      ctx.warn("ari: load '" + uri + "': view: '" + view +
-               "' — only window is built (the main view is ARIADNE_SHELL.md SH6); in a window");
+    if (view == "window" || view == "main")
+      ms->view = view;
+    else
+      ctx.warn("ari: load '" + uri + "': view: '" + view + "' is window or main — in a window");
   }
   if (const YAML::Node bg = n["in_background"]) {
     const std::string b = bg.IsScalar() ? bg.Scalar() : std::string();
@@ -3874,6 +4056,10 @@ Widget scene_window(const std::string &title) {
     e.second.scalar = "true";
     vp.props.entries.push_back(std::move(e));
   }
+  // 4.7 the shell's `scene` right-click menu: what the application adds to it with contributes:
+  // context_menus: scene (opened only when something is in it).
+  vp.context_menu = true;
+  vp.context_menu_id = "scene";
   Widget win;
   win.kind = Kind::Window;
   win.id = kSceneWindowId;
@@ -4365,7 +4551,7 @@ SceneTransferFunction parse_scene_tf(Ctx &ctx, const YAML::Node &t, const std::s
   }
   if (const YAML::Node v = t["vinay"]) {
     const std::string uri = v.IsScalar() ? v.Scalar() : std::string();
-    const UriResult res = uri.empty() ? UriResult{} : resolve(*ctx.app, uri, ctx.base_dir);
+    const UriResult res = uri.empty() ? UriResult{} : resolve_for(ctx, uri, ctx.base_dir);
     if (uri.empty()) {
       ctx.warn(pfx + "vinay: must be a URI");
     } else if (!res.ok) {
@@ -5572,6 +5758,19 @@ Meta parse_meta(const YAML::Node &m) {
   meta.description = str(m, "description");
   meta.version = str(m, "version");
   meta.min_libcvc = str(m, "min_libcvc");
+  // ARIADNE_SHELL.md 4.9 its icons, at several sizes: {src, size} each (a bare string: a src).
+  if (const YAML::Node icons = m["icons"]; icons && icons.IsSequence())
+    for (const YAML::Node &i : icons) {
+      AppIcon icon;
+      if (i.IsScalar()) {
+        icon.src = i.Scalar();
+      } else if (i.IsMap()) {
+        icon.src = str(i, "src");
+        icon.size = static_cast<int>(num(i, "size", 0.0));
+      }
+      if (!icon.src.empty())
+        meta.icons.push_back(std::move(icon));
+    }
   return meta;
 }
 
@@ -6333,7 +6532,10 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
         r.root.front.clear();
       }
     }
+    // ... and (4.7, 4.8) alone, its own menus take what it contributes; it shares settings with
+    // the documents it loads
     r.root.contributes = parse_contributes(ctx, doc["contributes"], "");
+    r.root.shares = parse_shares(ctx, doc["shares"], doc["main_window"], "");
   }
   // §6.7 a document nested deeper than the loader goes fails: its parse stopped at the first
   // widget past the limit.
@@ -6482,6 +6684,13 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     ctx.held = req.held_by;
     ctx.site_grants = req.grants.get(); // null: the site has no grants:, so the defaults
     ctx.site_argv = req.has_argv ? &req.argv : nullptr;
+    // ARIADNE_SHELL.md 4.12 who it runs as: a sandboxed one reads only what the sandbox lets it.
+    if (!req.principal.empty() && sandboxed_principal(req.principal)) {
+      auto who = std::make_shared<ScopePrincipal>();
+      who->principal = req.principal;
+      who->files_root = req.files_root;
+      ctx.sandbox = std::move(who);
+    }
     YAML::Node site(YAML::NodeType::Map);
     site["load"] = req.uri;
     site["as"] = req.as;
@@ -6517,6 +6726,40 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     r.error = std::string("ari: load '") + req.uri + "': " + e.what();
   }
   return r;
+}
+
+AppInfo read_app_info(cvc::app &app, const std::string &uri, const std::string &base) {
+  AppInfo info;
+  const UriResult res = resolve(app, uri, base);
+  if (!res.ok) {
+    info.error = "ari: app-info '" + uri + "': " + res.error;
+    return info;
+  }
+  info.canonical = res.canonical;
+  try {
+    bool more = false;
+    const YAML::Node doc = first_document([&] { return YAML::LoadAll(res.content); },
+                                          [&] { return YAML::Load(res.content); }, more);
+    info.meta = doc.IsMap() ? parse_meta(doc["meta"]) : Meta{};
+  } catch (const std::exception &e) {
+    info.error = "ari: app-info '" + uri + "' parse error: " + e.what();
+    return info;
+  }
+  // Its icons' files are the document's: relative to its own directory (a URL's is the URL's).
+  std::string dir;
+  const Uri u = parse_uri(res.canonical);
+  if (u.scheme == "file")
+    dir = std::filesystem::path(u.path).parent_path().string();
+  for (AppIcon &i : info.meta.icons) {
+    if (u.scheme == "file" || i.src.find("://") != std::string::npos) {
+      i.src = icon_uri(i.src, dir);
+    } else { // a document from another scheme: its icon beside it, the same way
+      const std::size_t slash = res.canonical.rfind('/');
+      i.src = slash == std::string::npos ? i.src : res.canonical.substr(0, slash + 1) + i.src;
+    }
+  }
+  info.ok = true;
+  return info;
 }
 
 LoadResult load_file(cvc::app &app, const std::string &path) {
@@ -6644,6 +6887,11 @@ LoadResult unavailable() {
 
 LoadResult load_string(cvc::app &, const std::string &) { return unavailable(); }
 LoadResult load_file(cvc::app &, const std::string &) { return unavailable(); }
+AppInfo read_app_info(cvc::app &, const std::string &, const std::string &) {
+  AppInfo info;
+  info.error = unavailable().error;
+  return info;
+}
 MountResult load_mount(cvc::app &, const MountRequest &) {
   MountResult r;
   r.error = unavailable().error;

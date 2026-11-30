@@ -10,6 +10,8 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/ftxui_backend.h>
+#include <cvc/ariadne/grants.h>        // ARIADNE_SHELL.md 4.5 a mount's grants (MountGrants)
+#include <cvc/ariadne/loader.h>        // ARIADNE_SHELL.md 4.9 a menu with icons, loaded
 #include <cvc/ariadne/term_graphics.h> // §5.28 osc52_copy, the context menu's Copy
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/core/app.h>
@@ -21,6 +23,8 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -772,6 +776,44 @@ TEST(AriadneFtxui, MenuByMouse) {
   t.rt.drain();
   EXPECT_EQ(quit, 1);
   EXPECT_FALSE(t.shows("Quit")) << t.screen;
+}
+
+// ARIADNE_SHELL.md 4.9 a terminal draws no pictures in a menu: a menu of applications with their
+// icons (a set, a picture, none at all: a letter on a backend that draws them) shows each name
+// alone, cell for cell what the same menu with no icon: shows, and an item still runs.
+TEST(AriadneFtxui, AMenusIconsAreLeftOutAndItsNamesShowAlone) {
+  REQUIRE_FTXUI();
+  const auto doc = [](bool icons) {
+    const std::string set = icons ? "        icon: [{ src: icons/c-16.png, size: 16 }, { src: "
+                                    "icons/c-32.png, size: 32 }]\n"
+                                  : "";
+    const std::string none = icons ? "        icon: []\n" : "";
+    const std::string bound = icons ? "        icon:\n          bind: apps.notes.icons\n" : "";
+    const std::string pic = icons ? "        icon: https://example.invalid/feed.png\n" : "";
+    return "meta: { name: Apps, min_libcvc: \"0.0.0\" }\nmenubar:\n  - menu: Apps\n    items:\n"
+           "      - menu_item: Counter\n" +
+           set + "        on: (state-set \"picked\" \"counter\")\n      - menu_item: Tray demo\n" +
+           none + "        on: (state-set \"picked\" \"tray\")\n      - menu_item: Notes\n" +
+           bound + "        on: (state-set \"picked\" \"notes\")\n      - menu_item: JSON feed\n" +
+           pic + "        on: (state-set \"picked\" \"feed\")\n";
+  };
+  cvc::app loader_app;
+  const LoadResult with = load_string(loader_app, doc(true));
+  const LoadResult without = load_string(loader_app, doc(false));
+  ASSERT_TRUE(with.ok) << with.error;
+  ASSERT_TRUE(without.ok) << without.error;
+  Term t(with.root);
+  Term plain(without.root);
+  EXPECT_FALSE(t.be.capabilities().menu_icon) << "FTXUI draws no pictures in a menu";
+  ASSERT_TRUE(t.click("Apps"));
+  ASSERT_TRUE(plain.click("Apps"));
+  for (const char *name : {"Counter", "Tray demo", "Notes", "JSON feed"})
+    EXPECT_TRUE(t.shows(name)) << name << "\n" << t.screen;
+  EXPECT_FALSE(t.shows("T Tray demo")) << "no letter tile\n" << t.screen;
+  EXPECT_EQ(t.screen, plain.screen) << "the names alone, where they would be with no icon:";
+  ASSERT_TRUE(t.click("Notes"));
+  t.rt.drain();
+  EXPECT_EQ(val(t.app, "picked"), "notes");
 }
 
 // §5.22 the tray sits at the bar's right end: its last icon ends in the last column.
@@ -4378,4 +4420,144 @@ TEST(AriadneFtxuiShell, HostedTheHostSaysWhichWindowHasTheFocusAndThePointer) {
   s.be.set_window_focus("", "");
   s.frame();
   EXPECT_EQ(s.get("ariadne.focus"), "") << "the desktop has the focus";
+}
+
+// ---- ARIADNE_SHELL.md 4.7, 4.5 what a mounted document adds, and Permissions... ---------------
+
+namespace {
+// A mount as the loader builds a load:'s, in its own scope: FE Lab, holding `held`, adding an item
+// to File and one to the `tools` right-click menu, with a menu bar of its own (an application).
+Widget lab_mount(std::set<std::string> held) {
+  Widget m =
+      group({menubar({menu("Lab", {menu_action("About lab", "(state-set \"about\" \"1\")")})}),
+             text("lab")});
+  m.scope = "includes.lab";
+  m.app_name = "FE Lab";
+  auto g = std::make_shared<MountGrants>();
+  g->held = std::move(held);
+  m.grants = g;
+  auto c = std::make_shared<Contributions>();
+  c->menus.push_back({"File", {menu_action("Export STL...", "(state-set \"exported\" \"yes\")")}});
+  c->context_menus.push_back(
+      {"tools", {menu_action("Smooth", "(state-set \"smoothed\" (get-attr event \"id\"))")}});
+  m.contributes = c;
+  return m;
+}
+// Line `y` of a screen.
+std::string screen_line(const std::string &screen, int y) {
+  std::size_t at = 0;
+  for (int i = 0; i < y && at != std::string::npos; ++i)
+    at = screen.find('\n', at) == std::string::npos ? std::string::npos : screen.find('\n', at) + 1;
+  if (at == std::string::npos)
+    return {};
+  return screen.substr(at, screen.find('\n', at) - at);
+}
+} // namespace
+
+// An item a mount adds to File is drawn after the shell's own, under a rule and the application's
+// name (dimmed: it never runs), and runs in the application's scope; withdrawn in its
+// Permissions... window, it leaves File at the next frame.
+TEST(AriadneFtxui, AContributedItemJoinsTheMenuUnderItsNameAndLeavesWhenWithdrawn) {
+  REQUIRE_FTXUI();
+  Term t(group({menubar({menu("File", {menu_action("Open", "(state-set \"opened\" \"1\")")})}),
+                lab_mount({"extend.menubar", "extend.context_menu"})}));
+  t.draw();
+  ASSERT_TRUE(t.click("File"));
+  int ex = 0, ey = 0, ox = 0, oy = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Export STL...", ex, ey)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, " Open ", ox, oy)) << t.screen;
+  EXPECT_GT(ey, oy) << "after the shell's own\n" << t.screen;
+  EXPECT_NE(screen_line(t.screen, ey - 1).find("FE Lab"), std::string::npos)
+      << "under the application's name\n"
+      << t.screen;
+  ASSERT_TRUE(t.click("Export STL..."));
+  for (int i = 0; i < 50; ++i)
+    t.rt.drain();
+  EXPECT_EQ(val(t.app, "includes.lab.exported"), "yes") << "the application's scope";
+  EXPECT_EQ(val(t.app, "exported"), "");
+
+  // Its Permissions..., in its own menu: untick extend.menubar.
+  ASSERT_TRUE(t.click("FE Lab"));
+  ASSERT_TRUE(t.click("Permissions..."));
+  for (int i = 0; i < 20; ++i)
+    t.rt.drain();
+  t.draw();
+  ASSERT_TRUE(t.shows("FE Lab: Permissions")) << t.screen;
+  ASSERT_TRUE(t.shows("[x] add items to the shell's menus (extend.menubar)")) << t.screen;
+  ASSERT_TRUE(t.click("[x] add items to the shell's menus"));
+  for (int i = 0; i < 20; ++i)
+    t.rt.drain();
+  t.draw();
+  EXPECT_TRUE(t.shows("[ ] add items to the shell's menus (extend.menubar)")) << t.screen;
+  EXPECT_EQ(val(t.app, "ariadne.grants.lab.denied"), "extend.menubar");
+  ASSERT_TRUE(t.click("File"));
+  EXPECT_TRUE(t.shows(" Open ")) << t.screen;
+  EXPECT_FALSE(t.shows("Export STL...")) << "withdrawn: not in the shell's File\n" << t.screen;
+}
+
+// A right-click menu with an id takes what a granted mount adds to it, under its name.
+TEST(AriadneFtxui, AContributedRightClickItemRunsWithTheMenusEvent) {
+  REQUIRE_FTXUI();
+  Widget card = group({text("card text")});
+  card.id = "card";
+  card =
+      with_context_menu(card, {menu_action("Inspect", "(state-set \"inspected\" \"1\")")}, "tools");
+  Term t(group({window("W", {card}), lab_mount({"extend.context_menu"})}));
+  ASSERT_TRUE(t.rclick("card text")) << t.screen;
+  ASSERT_TRUE(t.shows("Inspect")) << t.screen;
+  ASSERT_TRUE(t.shows("FE Lab")) << t.screen;
+  ASSERT_TRUE(t.click("Smooth")) << t.screen;
+  for (int i = 0; i < 200 && val(t.app, "includes.lab.smoothed") != "card"; ++i)
+    t.rt.drain();
+  EXPECT_EQ(val(t.app, "includes.lab.smoothed"), "card");
+}
+
+// tvision's host: the contributed item is in the menu model, the name a disabled entry; the
+// application's Permissions... is in its menu, and its window is one the host frames.
+TEST(AriadneFtxuiHosted, AContributedItemAndPermissionsAreInTheHostsModel) {
+  REQUIRE_FTXUI();
+  Term t(group({menubar({menu("File", {menu_action("Open", "(state-set \"opened\" \"1\")")})}),
+                lab_mount({"extend.menubar"})}),
+         hosted_opts());
+  t.draw();
+  const auto find_menu = [&](const std::string &label) {
+    for (const FtxuiBackend::HostedMenu &m : t.be.hosted_menus())
+      if (m.label == label)
+        return m;
+    return FtxuiBackend::HostedMenu{};
+  };
+  const FtxuiBackend::HostedMenu file = find_menu("File");
+  ASSERT_EQ(file.items.size(), 4u);
+  EXPECT_EQ(file.items[0].label, "Open");
+  EXPECT_TRUE(file.items[1].separator);
+  EXPECT_EQ(file.items[2].label, "FE Lab");
+  EXPECT_TRUE(file.items[2].disabled) << "the name: shown, never run";
+  EXPECT_EQ(file.items[3].label, "Export STL...");
+  EXPECT_FALSE(file.items[3].disabled);
+  t.be.activate_menu_item(t.rt, file.items[3].id);
+  for (int i = 0; i < 50; ++i)
+    t.rt.drain();
+  EXPECT_EQ(val(t.app, "includes.lab.exported"), "yes");
+
+  const FtxuiBackend::HostedMenu lab = find_menu("FE Lab");
+  std::string permissions;
+  for (const FtxuiBackend::HostedMenuItem &it : lab.items)
+    if (it.label == "Permissions...")
+      permissions = it.id;
+  ASSERT_FALSE(permissions.empty());
+  t.be.activate_menu_item(t.rt, permissions);
+  for (int i = 0; i < 20; ++i)
+    t.rt.drain();
+  t.draw();
+  t.draw();
+  bool framed = false;
+  for (const FtxuiBackend::HostedWindow &w : t.be.hosted_windows())
+    framed = framed || (w.id == "_permissions" && w.title == "FE Lab: Permissions");
+  ASSERT_TRUE(framed);
+  const TermRows rows = t.be.render_window("_permissions", 70, 8);
+  std::string body;
+  for (std::size_t y = 0; y < rows.size(); ++y)
+    body += row_text(rows, y) + "\n";
+  EXPECT_NE(body.find("[x] add items to the shell's menus (extend.menubar)"), std::string::npos)
+      << body;
 }

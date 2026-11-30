@@ -259,6 +259,20 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::material_params's widgets with no window: include it in a window"
     args: { keys: "materials" }
+  - component: tight_cocone_panel
+    file: tight_cocone_panel.ari
+    unit: tight_cocone_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::tight_cocone_params as a window"
+    args: { keys: "tight_cocone.params", title: "Tight Cocone", id: tight_cocone_panel }
+  - component: tight_cocone_params
+    file: tight_cocone_panel.ari
+    unit: tight_cocone_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::tight_cocone_params's widgets with no window: include it in a window"
+    args: { keys: "tight_cocone.params" }
   - component: volume_filter_panel
     file: volume_filter_panel.ari
     unit: volume_filter_panel
