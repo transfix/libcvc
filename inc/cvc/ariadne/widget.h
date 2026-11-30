@@ -14,6 +14,7 @@
 // Widget tree from a .ari document; the state-tree layout, expressions, and the
 // full widget vocabulary follow the roadmap (docs/roadmap/CVCGL-UI-DSL-ROADMAP.md).
 
+#include <cvc/ariadne/app_icons.h>   // MenuIcons: a menu item's icon set (ARIADNE_SHELL.md 4.9)
 #include <cvc/ariadne/color_value.h> // ItemColor: a widget's colour (§5.26)
 #include <cvc/ariadne/value.h>       // Widget::props for a Kind::Custom widget
 #include <memory>
@@ -281,6 +282,7 @@ struct MountsSpec;     // Kind::Mounts's slot, below
 struct MountScene;     // a mount's scene and datasets (mount_scene.h)
 struct MainWindowSpec; // a document's main_window: block (main_window.h)
 struct Contributions;  // what a document's contributes: adds, below
+struct Shares;         // what a document's shares: names, below
 
 // Kind::Table: one of its `columns:`: the header's text, the column's track (`width:`, as a
 // col_widths entry takes it) and the key a click on the header sorts by (`sort:`; "": the column
@@ -694,12 +696,19 @@ struct WidgetNode {
   std::shared_ptr<const MainWindowSpec> main_window;
   std::string front;
   // ... on the document's root and on a mount wrapper: what its `contributes:` adds (its settings
-  // pages, which an `app_settings:` widget shows while it runs; SH9's menus and right-click menus).
-  // Null when it adds nothing.
+  // pages, which an `app_settings:` widget shows while it runs; items for the menus and right-click
+  // menus of the document that loads it, 4.7), and the settings its `shares:` names for the
+  // documents it loads (4.8). Null when it adds or shares nothing.
   std::shared_ptr<const Contributions> contributes;
+  std::shared_ptr<const Shares> shares;
   // Kind::Table: its columns and its row count (TableSpec, above), out of line as `mounts` is. Null
   // for every other kind.
   std::shared_ptr<const TableSpec> table;
+
+  // ARIADNE_SHELL.md 4.9 Kind::MenuItemAction's `icon:` as an icon set (MenuIcons, above), out of
+  // line as `mounts` is. A picture `icon:` (a URI, a published name, an expression) is in
+  // button_icon, as a button's. Null for every other widget.
+  std::shared_ptr<const MenuIcons> menu_icons;
 
   // §6.6 functions: set on the document's root and on every mount wrapper, null elsewhere. The
   // programs started inside this subtree (on: actions, the mount's init:) run with these
@@ -844,6 +853,11 @@ struct Contributions {
   std::vector<SettingsPage> pages;
   std::vector<ContributedMenu> menus;
   std::vector<ContributedMenu> context_menus;
+};
+// ARIADNE_SHELL.md 4.8 a document's `shares: settings:`: each a name and the key, in the
+// document's own scope, that a mount holding access.settings finds at host.settings.<name>.
+struct Shares {
+  std::vector<std::pair<std::string, std::string>> settings;
 };
 
 // §5.30 `w` with a right-click menu of `items` (named `id`, "" for none).

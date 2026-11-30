@@ -890,6 +890,57 @@ std::string inflate(std::string_view raw, std::uint64_t size) {
   return out;
 }
 
+std::uint32_t adler32(std::string_view bytes, std::uint32_t adler) {
+  constexpr std::uint32_t mod = 65521;
+  std::uint32_t a = adler & 0xFFFF, b = adler >> 16;
+  const auto *p = reinterpret_cast<const unsigned char *>(bytes.data());
+  std::size_t n = bytes.size();
+  while (n) {
+    // 5552 bytes is the most that cannot overflow b before the reduction (as zlib does).
+    std::size_t k = std::min<std::size_t>(n, 5552);
+    n -= k;
+    while (k--) {
+      a += *p++;
+      b += a;
+    }
+    a %= mod;
+    b %= mod;
+  }
+  return b << 16 | a;
+}
+
+namespace {
+// One raw deflate stream inflated up to `max_bytes`, for a stream whose size is not known
+// beforehand (a MAT-file's compressed element gives none); bytes after its final block are
+// ignored.
+std::string inflate_capped(std::string_view bytes, std::uint64_t max_bytes) {
+  inflate_source s(bytes, false, max_bytes);
+  std::string out;
+  char chunk[65536];
+  for (std::size_t k; (k = s.read(chunk, sizeof chunk)) != 0;)
+    out.append(chunk, k);
+  return out;
+}
+} // namespace
+
+std::string zlib_decompress(std::string_view bytes, std::uint64_t max_bytes) {
+  if (bytes.size() < 6)
+    fail("truncated zlib data");
+  const unsigned cmf = static_cast<unsigned char>(bytes[0]);
+  const unsigned flg = static_cast<unsigned char>(bytes[1]);
+  if ((cmf & 0x0F) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flg) % 31 != 0)
+    fail("not zlib data");
+  if (flg & 0x20)
+    fail("zlib data with a preset dictionary");
+  std::string out = inflate_capped(bytes.substr(2), max_bytes);
+  const auto *t = reinterpret_cast<const unsigned char *>(bytes.data()) + bytes.size() - 4;
+  const std::uint32_t want =
+      std::uint32_t(t[0]) << 24 | std::uint32_t(t[1]) << 16 | std::uint32_t(t[2]) << 8 | t[3];
+  if (adler32(out) != want)
+    fail("zlib data fails its Adler-32 check");
+  return out;
+}
+
 std::string safe_path(std::string_view path) {
   std::string s(path);
   std::replace(s.begin(), s.end(), '\\', '/');

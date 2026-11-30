@@ -25,11 +25,14 @@
 #include <cvc/gl/ViewportManager.h>
 #include <cvc/gl/VolRenNode.h>
 #include <cvc/gl/VolSliceNode.h>
+#include <cvc/gl/VolumeLook.h>
 #include <cvc/gl/VolumeNode.h>
 #include <cvc/gl/VolumeSliceNode.h>
 #include <cvc/gl/ariadne/ImGuiBackend.h>
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/gl/ariadne/scene_views.h>
+#include <cvc/gl/ariadne/volume_slice_nodes.h> // transfer_function_value: an override's model
+#include <cvc/tf/model.h>
 #include <cvc/volume/volume_slice.h> // parse_slice_axis: a slice view's axis
 #include <string>
 #include <unordered_map>
@@ -39,6 +42,7 @@
 #include <vtkActor.h>
 #include <vtkCamera.h>
 #include <vtkCellPicker.h>
+#include <vtkColorTransferFunction.h>
 #include <vtkCommand.h>
 #include <vtkMapper.h>
 #include <vtkMatrix4x4.h>
@@ -81,10 +85,22 @@ struct Look {
   bool replace = false;   // mode: replace: start over from the node's own look
   bool has_xform = false; // transform: { position, rotation, scale }
   double xform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  // A volume's own transfer function (VolumeLook): a model given in place, or the model string at
+  // a state key (`transfer_function: { bind: <key> }`, tf_key; read every frame by the widget).
+  bool has_tf = false;
+  cvc::tf::model tf;
+  std::string tf_key;
+  // Nothing for a mesh's actors (a transfer function is a volume's only).
   bool empty() const {
     return rep < 0 && opacity < 0.0 && line_width < 0.0 && point_size < 0.0 && !has_color;
   }
+  bool mesh_only() const { return rep >= 0 || line_width >= 0.0 || point_size >= 0.0; }
   void merge(const Look &o) {
+    if (o.has_tf || !o.tf_key.empty()) {
+      has_tf = o.has_tf;
+      tf = o.tf;
+      tf_key = o.tf_key;
+    }
     if (o.rep >= 0)
       rep = o.rep;
     if (o.opacity >= 0.0)
@@ -101,9 +117,72 @@ struct Look {
   bool operator==(const Look &o) const {
     return rep == o.rep && opacity == o.opacity && line_width == o.line_width &&
            point_size == o.point_size && has_color == o.has_color &&
-           (!has_color || std::equal(color, color + 3, o.color));
+           (!has_color || std::equal(color, color + 3, o.color)) && has_tf == o.has_tf &&
+           (!has_tf || tf == o.tf) && tf_key == o.tf_key;
   }
 };
+
+// What a look does to a volume: its transfer function, colour and opacity, in that order.
+VolumeLook volume_look(const Look &l) {
+  VolumeLook v;
+  v.has_tf = l.has_tf;
+  if (l.has_tf)
+    v.tf = l.tf;
+  v.has_color = l.has_color;
+  std::copy(l.color, l.color + 3, v.color.begin());
+  v.opacity = l.opacity;
+  return v;
+}
+
+// A `type: volume` node's property restyled for a view: the view's transfer function (lowered over
+// the node's data range [lo, hi]) or a copy of the node's own functions, then every colour point
+// in one colour, then every opacity point scaled. New functions: the node's are never touched.
+void restyle_volume_property(vtkVolumeProperty *q, vtkVolumeProperty *ap, const VolumeLook &look,
+                             double lo, double hi) {
+  vtkSmartPointer<vtkColorTransferFunction> c = vtkSmartPointer<vtkColorTransferFunction>::New();
+  vtkSmartPointer<vtkPiecewiseFunction> o = vtkSmartPointer<vtkPiecewiseFunction>::New();
+  if (look.has_tf) {
+    double a = 0.0, b = 1.0;
+    cvc::tf::effective_domain(look.tf, true, lo, hi, a, b);
+    const std::vector<double> ct = cvc::tf::color_table(look.tf, a, b);
+    const std::vector<double> ot = cvc::tf::opacity_table(look.tf, a, b);
+    for (std::size_t i = 0; i + 3 < ct.size(); i += 4)
+      c->AddRGBPoint(ct[i], ct[i + 1], ct[i + 2], ct[i + 3]);
+    for (std::size_t i = 0; i + 1 < ot.size(); i += 2)
+      o->AddPoint(ot[i], ot[i + 1]);
+    // A transparent model lowers to no points; the mapper would draw a ramp of its own for an empty
+    // function, so it gets explicit transparent black instead.
+    if (c->GetSize() == 0) {
+      c->AddRGBPoint(a, 0.0, 0.0, 0.0);
+      c->AddRGBPoint(b, 0.0, 0.0, 0.0);
+    }
+    if (o->GetSize() == 0) {
+      o->AddPoint(a, 0.0);
+      o->AddPoint(b, 0.0);
+    }
+  } else {
+    if (vtkColorTransferFunction *f = ap->GetRGBTransferFunction())
+      c->DeepCopy(f);
+    if (vtkPiecewiseFunction *f = ap->GetScalarOpacity())
+      o->DeepCopy(f);
+  }
+  if (look.has_color)
+    for (int i = 0; i < c->GetSize(); ++i) {
+      double node[6];
+      c->GetNodeValue(i, node);
+      std::copy(look.color.begin(), look.color.end(), node + 1);
+      c->SetNodeValue(i, node);
+    }
+  if (look.opacity >= 0.0)
+    for (int i = 0; i < o->GetSize(); ++i) {
+      double node[4];
+      o->GetNodeValue(i, node);
+      node[1] = std::clamp(node[1] * look.opacity, 0.0, 1.0);
+      o->SetNodeValue(i, node);
+    }
+  q->SetColor(c);
+  q->SetScalarOpacity(o);
+}
 
 // A restyled stand-in for one of the main view's actors: its own vtkActor and vtkProperty over the
 // SAME mapper (the geometry is not copied), kept in step with the original each frame.
@@ -114,6 +193,7 @@ struct Twin {
   vtkSmartPointer<vtkMatrix4x4> placed;       // where a transform: override puts it
   vtkMTimeType copied = 0; // the original's property MTime when it was last copied
   Look look;               // the look last applied
+  VolumeLook vlook;        // ... to a volume
   bool seen = false;       // drawn this frame
 };
 
@@ -210,6 +290,9 @@ struct SceneViews::View {
   std::vector<Entry> entries; // ... resolved to props, this frame
   std::unordered_map<vtkProp *, VolumeProp> volumes;
   bool own_eye = true; // its camera is not the main view's
+  std::unordered_set<std::string> warned; // override: entries already warned about
+  // transfer_function: { bind } models, by key: the string last read there and the model it is.
+  std::unordered_map<std::string, std::pair<std::string, cvc::tf::model>> bound_tf;
   std::unordered_map<vtkProp *, Twin> twins;
   bool dragging = false, panning = false;
   int settle = 0; // frames a throttled view (refresh_hz) still draws after input on it
@@ -218,20 +301,6 @@ struct SceneViews::View {
   vtkProp *draw(vtkProp *p) {
     if (hidden.count(p))
       return nullptr;
-    // The volumes drawn for the main view: a volslice node's slices face its camera, so a view from
-    // another camera draws slices of its own; a volren node's picture is raycast for one camera and
-    // one size, so every view draws a raycast of its own (camera: main too, at its own size). A
-    // volren node takes no override: yet.
-    vtkProp *src = p;
-    auto vi = volumes.find(p);
-    if (vi != volumes.end()) {
-      if (vi->second.kind == VolumeKind::raycast)
-        return static_cast<VolRenNode *>(vi->second.node)->viewProp(vp->renderer());
-      if (own_eye && vi->second.kind == VolumeKind::slices)
-        src = static_cast<VolSliceNode *>(vi->second.node)->viewProp(vp->renderer());
-      if (!src)
-        return nullptr;
-    }
     // Its look: the entries that cover it, in order; their transforms compose, each in the frame of
     // the node it names.
     Look look;
@@ -266,13 +335,53 @@ struct SceneViews::View {
         moved = true;
       }
     }
+    // The volumes take their own restyling (VolumeLook: transfer function, colour, opacity); a
+    // drawstyle, line_width or point_size means nothing to them (prepare warns once).
+    const VolumeLook vlook = volume_look(look);
+    const VolumeLook *styled = vlook.empty() ? nullptr : &vlook;
+    auto vi = volumes.find(p);
+    if (vi != volumes.end()) {
+      switch (vi->second.kind) {
+      case VolumeKind::raycast:
+        // A volren node's picture is raycast for one camera and one size, so every view draws a
+        // raycast of its own (camera: main too, at its own size), with the view's look. A
+        // transform: does not move it.
+        return static_cast<VolRenNode *>(vi->second.node)->viewProp(vp->renderer(), styled);
+      case VolumeKind::slices: {
+        // A volslice node's slices face the camera they were swept for: a view from another camera,
+        // or a restyled one, draws slices of its own, with uniforms of its own and its look's
+        // transfer-function texture. A transform: moves them.
+        vtkProp *src = p;
+        if (own_eye || styled)
+          src = static_cast<VolSliceNode *>(vi->second.node)->viewProp(vp->renderer(), styled);
+        if (!src || !moved)
+          return src;
+        if (vtkActor *a = vtkActor::SafeDownCast(src))
+          return actor_twin(p, a, Look{}, X);
+        return src;
+      }
+      case VolumeKind::gpu:
+        if (!styled && !moved)
+          return p;
+        if (vtkVolume *vol = vtkVolume::SafeDownCast(p))
+          return volume_twin(p, vol, vlook, moved ? X : nullptr,
+                             static_cast<VolumeNode *>(vi->second.node));
+        return p;
+      }
+    }
+    if (vtkVolume *vol = vtkVolume::SafeDownCast(p)) // another node's volume
+      return styled || moved ? volume_twin(p, vol, vlook, moved ? X : nullptr, nullptr) : p;
     if (look.empty() && !moved)
-      return src;
-    if (vtkVolume *vol = vtkVolume::SafeDownCast(src))
-      return volume_twin(p, vol, look, moved ? X : nullptr);
-    vtkActor *a = vtkActor::SafeDownCast(src);
+      return p;
+    vtkActor *a = vtkActor::SafeDownCast(p);
     if (!a || !a->GetMapper())
-      return src;
+      return p;
+    return actor_twin(p, a, look, moved ? X : nullptr);
+  }
+
+  // A restyled or moved stand-in for actor a (the main view's prop p, or a volslice view's slices):
+  // an actor of its own over a's mapper, with a's property and `look`, at a's place or X times it.
+  vtkProp *actor_twin(vtkProp *p, vtkActor *a, const Look &look, const double *X) {
     Twin &t = twins[p];
     if (!t.actor)
       t.actor = vtkSmartPointer<vtkActor>::New();
@@ -281,7 +390,7 @@ struct SceneViews::View {
       b->SetMapper(a->GetMapper());
     b->SetShaderProperty(a->GetShaderProperty()); // the node's shader: replacements, shared
     b->SetTexture(a->GetTexture());
-    place(b, a, moved ? X : nullptr, t.placed);
+    place(b, a, X, t.placed);
     b->SetVisibility(a->GetVisibility()); // an LOD ladder shows one rung
     b->SetPickable(false);
     const vtkMTimeType m = a->GetProperty()->GetMTime();
@@ -309,11 +418,15 @@ struct SceneViews::View {
     return b;
   }
 
-  // A `type: volume` node's stand-in: moved by a transform: override over the node's own mapper,
-  // or, with an opacity, a property and mapper of its own (a GPU volume mapper keeps one set of
-  // transfer-function tables, for the property it last drew, so a second property needs a second
-  // mapper, which uploads the volume again).
-  vtkProp *volume_twin(vtkProp *p, vtkVolume *a, const Look &look, const double *X) {
+  // A `type: volume` node's stand-in (or another node's volume, `node` null): a vtkVolume of its
+  // own, moved by a transform: override, over the node's own mapper; restyled, with a property of
+  // its own (restyle_volume_property, over the node's data range). With cvcpkg's VTK (9.5.0+cvc.8,
+  // vtkGPUVolumeRayCastMapper::TransferFunctionsPerProperty) the node's mapper draws them all: it
+  // uploads the volume once and keeps each property's transfer-function tables. With an older VTK
+  // a GPU volume mapper uploads its volume again whenever another vtkVolume draws it, so a restyled
+  // stand-in gets a mapper of its own, which holds a second copy of the volume.
+  vtkProp *volume_twin(vtkProp *p, vtkVolume *a, const VolumeLook &look, const double *X,
+                       VolumeNode *node) {
     vtkVolumeProperty *ap = a->GetProperty();
     if (!a->GetMapper() || !ap)
       return a;
@@ -324,8 +437,14 @@ struct SceneViews::View {
     place(b, a, X, t.placed);
     b->SetVisibility(a->GetVisibility());
     b->SetPickable(false);
+    b->SetShaderProperty(a->GetShaderProperty()); // the node's shader replacements, shared
     t.seen = true;
-    if (look.opacity < 0.0) {
+    auto *am = vtkSmartVolumeMapper::SafeDownCast(a->GetMapper());
+#ifdef CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY
+    if (am)
+      am->TransferFunctionsPerPropertyOn(); // stays on: the node and every stand-in share it
+#endif
+    if (look.empty()) {
       t.vmap = nullptr;
       if (b->GetMapper() != a->GetMapper())
         b->SetMapper(a->GetMapper());
@@ -333,9 +452,13 @@ struct SceneViews::View {
         b->SetProperty(ap);
       return b;
     }
-    auto *am = vtkSmartVolumeMapper::SafeDownCast(a->GetMapper());
     if (!am)
       return a; // only VolumeNode's mapper is restyled
+#ifdef CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY
+    t.vmap = nullptr;
+    if (b->GetMapper() != am)
+      b->SetMapper(am);
+#else
     if (!t.vmap)
       t.vmap = vtkSmartPointer<vtkSmartVolumeMapper>::New();
     vtkSmartVolumeMapper *bm = t.vmap;
@@ -352,28 +475,26 @@ struct SceneViews::View {
     bm->SetClippingPlanes(am->GetClippingPlanes());
     if (b->GetMapper() != bm)
       b->SetMapper(bm);
-    // Its property: the node's, with every opacity point scaled, copied again when the node's
-    // property or the look changes.
+#endif
+    // Its property: the node's, restyled, made again when the node's property (or one of its
+    // functions) or the look changes.
     vtkMTimeType m = ap->GetMTime();
     if (vtkPiecewiseFunction *f = ap->GetScalarOpacity())
       m = std::max(m, f->GetMTime());
-    if (b->GetProperty() == ap || m != t.copied || !(look == t.look)) {
+    if (vtkColorTransferFunction *f = ap->GetRGBTransferFunction())
+      m = std::max(m, f->GetMTime());
+    if (b->GetProperty() == ap || m != t.copied || look != t.vlook) {
+      double lo = 0.0, hi = 1.0;
+      if (node)
+        node->dataRange(lo, hi);
+      else if (vtkColorTransferFunction *f = ap->GetRGBTransferFunction())
+        f->GetRange(lo, hi);
       vtkSmartPointer<vtkVolumeProperty> q = vtkSmartPointer<vtkVolumeProperty>::New();
       q->DeepCopy(ap);
-      if (vtkPiecewiseFunction *f = ap->GetScalarOpacity()) {
-        vtkSmartPointer<vtkPiecewiseFunction> g = vtkSmartPointer<vtkPiecewiseFunction>::New();
-        g->DeepCopy(f);
-        for (int i = 0; i < g->GetSize(); ++i) {
-          double node[4];
-          g->GetNodeValue(i, node);
-          node[1] = std::clamp(node[1] * look.opacity, 0.0, 1.0);
-          g->SetNodeValue(i, node);
-        }
-        q->SetScalarOpacity(g);
-      }
+      restyle_volume_property(q, ap, look, lo, hi);
       b->SetProperty(q);
       t.copied = m;
-      t.look = look;
+      t.vlook = look;
     }
     return b;
   }
@@ -481,6 +602,16 @@ Look look_of(const ari::Value &v) {
   l.opacity = v.num("opacity", -1.0);
   l.line_width = v.num("line_width", -1.0);
   l.point_size = v.num("point_size", -1.0);
+  // transfer_function: a volume's own (VolumeLook): `preset:` and the cvc::tf::model keys, as a
+  // volume node's transfer_function: takes them, or { bind: <key> } (resolved by the widget).
+  if (const ari::Value *tf = v.find("transfer_function")) {
+    if (tf->is_map() && tf->has("bind")) {
+      l.tf_key = tf->str("bind");
+    } else {
+      l.tf = transfer_function_value(*tf, "viewport override", nullptr);
+      l.has_tf = true;
+    }
+  }
   if (const ari::Value *c = v.find("color"))
     if (c->is_seq() && c->items.size() >= 3) {
       l.has_color = true;
@@ -1096,11 +1227,73 @@ SceneViews::hit_fields(const PickHit &hit, const std::string &scene) const {
           {"k", ijk(2)},
           {"value", hit.voxel ? num(hit.value) : ""},
           {"axis", hit.plane && hit.axis >= 0 && hit.axis < 3 ? axes[hit.axis] : ""},
-          {"tags", tags}};
+          {"tags", tags},
+          {"app", app_of(scene)}};
+}
+
+std::string SceneViews::app_of(const std::string &scene) const {
+  if (scene.rfind("mount:", 0) != 0)
+    return std::string(); // the document's own scene, or one of its scenes:
+  const std::string sub = scene.substr(
+      6, scene.find('/') == std::string::npos ? std::string::npos : scene.find('/') - 6);
+  const std::string &doc = view_->scene().getStatePrefix();
+  const std::string sep = cvc::state::SEPARATOR;
+  if (doc.empty())
+    return sub;
+  if (sub.size() > doc.size() + sep.size() && sub.compare(0, doc.size(), doc) == 0 &&
+      sub.compare(doc.size(), sep.size(), sep) == 0)
+    return sub.substr(doc.size() + sep.size());
+  return sub;
+}
+
+void SceneViews::set_front(const std::string &scene) { front_ = scene; }
+
+std::string SceneViews::own_viewport(const std::string &scene) const {
+  for (const auto &kv : views_)
+    if (kv.second->own_viewport && kv.second->scene == scene)
+      return kv.second->vp->name();
+  return std::string();
+}
+
+void SceneViews::place_front() {
+  if (front_.empty() || view_->isClosed())
+    return;
+  View *v = view_for("main", front_, true);
+  if (!v)
+    return; // its scene is not realized (yet, or any more)
+  Viewport &vp = *v->vp;
+  if (vp.textured())
+    vp.setTextureSize(0, 0); // into the window's frame, under every window
+  static const double whole[4] = {0.0, 0.0, 1.0, 1.0};
+  bool moved = false;
+  for (int i = 0; i < 4; ++i)
+    moved = moved || std::fabs(whole[i] - v->region[i]) > 1e-9;
+  if (moved) { // setRegion writes the layout to state, so only when it moves
+    vp.setRegion(whole[0], whole[1], whole[2], whole[3]);
+    std::copy(whole, whole + 4, v->region);
+  }
+  if (!vp.visible())
+    vp.setVisible(true);
+  v->fresh = false;
+  v->drawn = true;
 }
 
 std::vector<std::pair<std::string, std::string>> SceneViews::main_pick_fields() const {
 #ifdef CVC_ENABLE_IMGUI
+  // An application in front (ARIADNE_SHELL.md 4.4): the main view shows its scene, from its own
+  // viewport, so the pick is in that scene, as its scene window's would be.
+  if (!front_.empty())
+    for (const auto &kv : views_)
+      if (kv.second->own_viewport && kv.second->scene == front_) {
+        const ImGuiIO &io = ImGui::GetIO();
+        PickHit hit;
+        pick_at(*kv.second, io.MousePos.x * io.DisplayFramebufferScale.x,
+                (io.DisplaySize.y - io.MousePos.y) * io.DisplayFramebufferScale.y, hit);
+        std::vector<std::pair<std::string, std::string>> f = hit_fields(hit, front_);
+        f.emplace_back("view", "main");
+        f.emplace_back("mods", pointer_mods());
+        return f;
+      }
   vtkRenderer *ren = view_->renderer();
   SceneSlot slot;
   if (!ren || !scenes_ || !scenes_("", slot))
@@ -1268,6 +1461,7 @@ SceneViews::View *SceneViews::view_for(const std::string &name, const std::strin
 
 void SceneViews::end_walk() {
   walked_ = true;
+  place_front(); // the application in front: its own viewport, the whole frame (4.4)
   // The scenes a view drew (a mount's world that holds in the background follows it), and the
   // scenes' own viewports a scene window drew, at the window's size.
   drawn_scenes_.clear();
@@ -1392,6 +1586,15 @@ void SceneViews::update(double dt) {
       v.vp->setVisible(false);
     prepare(v, dt);
   }
+  // The application in front is drawn with or without a walk: it is the main view (4.4).
+  if (!walked && !front_.empty()) {
+    place_front();
+    for (auto &kv : views_)
+      if (kv.second->own_viewport && kv.second->scene == front_) {
+        drawn_scenes_.insert(front_); // its world runs while it is the main view
+        kv.second->drawn = false;     // as end_walk leaves every view
+      }
+  }
 
   // The named cameras: each framed on its whole scene the first time a view shows it, then moved
   // once a frame however many views draw from it. Its near / far planes span the whole scene, so
@@ -1488,6 +1691,21 @@ void SceneViews::prepare(View &v, double dt) {
       if (vtkProp *own = n->prop())
         v.volumes[own] = vol;
     }
+  // drawstyle, line_width and point_size mean nothing to a volume: an entry that sets one over a
+  // volume node is warned about once a view, and the volume draws without them.
+  for (std::size_t i = 0; i < v.overrides.size() && i < v.entries.size(); ++i) {
+    if (!v.overrides[i].second.mesh_only() || v.warned.count(v.overrides[i].first))
+      continue;
+    const Entry &e = v.entries[i];
+    for (const auto &vol : v.volumes)
+      if (e.all || e.props.count(vol.first)) {
+        v.warned.insert(v.overrides[i].first);
+        sg.appContext().log(1, "ari: viewport '" + v.name + "': override '" + v.overrides[i].first +
+                                   "' sets drawstyle, line_width or point_size on a volume, which "
+                                   "ignores them");
+        break;
+      }
+  }
   // The twins of props no longer drawn (a node removed, an override dropped) go.
   for (auto it = v.twins.begin(); it != v.twins.end();) {
     if (!it->second.seen)
@@ -1609,6 +1827,12 @@ void SceneViews::register_widget() {
         std::string named = scene; // as the document names it, for the message below
         if (own) {
           scene = "mount:" + scope;
+          // In the main view (4.4): its own viewport draws the whole frame, not this window's
+          // texture. Its window is hidden then; this keeps one that a document shows anyway empty.
+          if (scene == front_) {
+            ImGui::TextDisabled("[in the main view]");
+            return {};
+          }
         } else if (const ari::Value *sv = w.props.find("scene"); sv && sv->is_map()) {
           const std::string as = sv->str("mount");
           named = "mount: " + as;
@@ -1716,12 +1940,35 @@ void SceneViews::register_widget() {
                 ? "off"
                 : "shared";
         // override: { <node id | tag | "*">: { drawstyle, opacity, color, line_width,
-        // point_size }, ... }, in order.
+        // point_size, transfer_function, transform }, ... }, in order.
         v->overrides.clear();
         if (const ari::Value *ov = w.props.find("override"))
-          if (ov->is_map())
-            for (const auto &e : ov->entries)
-              v->overrides.emplace_back(e.first, look_of(e.second));
+          if (ov->is_map()) {
+            SceneSlot slot;
+            const bool scoped = scenes_ && scenes_(v->scene, slot) && slot.sg;
+            for (const auto &e : ov->entries) {
+              Look l = look_of(e.second);
+              // transfer_function: { bind: <key> }: the model string at that key (a tf_editor's),
+              // read every frame. Unset or malformed: the node's own transfer function.
+              if (!l.tf_key.empty()) {
+                l.has_tf = false;
+                if (scoped) {
+                  l.tf_key = ari::resolve_bind(key_scope(*slot.sg), l.tf_key);
+                  const std::string s =
+                      ari::read_or<std::string>(slot.sg->appContext(), l.tf_key, "");
+                  auto &cached = v->bound_tf[l.tf_key];
+                  cvc::tf::model m;
+                  if (!s.empty() && (s == cached.first || cvc::tf::from_string(s, m))) {
+                    if (s != cached.first)
+                      cached = {s, std::move(m)};
+                    l.has_tf = true;
+                    l.tf = cached.second;
+                  }
+                }
+              }
+              v->overrides.emplace_back(e.first, std::move(l));
+            }
+          }
         if (const ari::Value *bg = w.props.find("clear_color"))
           if (bg->is_seq() && bg->items.size() >= 3) {
             v->vp->setBackground(bg->items[0].as_double(), bg->items[1].as_double(),
