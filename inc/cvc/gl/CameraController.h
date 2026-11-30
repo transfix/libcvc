@@ -110,6 +110,14 @@ public:
   void setRenderWindow(vtkRenderWindow *window); // for onscreen pointer capture
   void attach(vtkRenderWindowInteractor *interactor);
   void detach();
+  // Where the attached interactor's events go: this controller (null, the default), or `target`,
+  // another controller that has no interactor of its own (a viewport's), which then takes the
+  // pointer, the wheel and the keys as if it were attached. An Ariadne shell application in the
+  // main view is steered this way: the main view's interactor drives its scene's own camera
+  // (docs/roadmap/ARIADNE_SHELL.md 4.4). What this controller was doing ends when it hands over;
+  // the caller sets it back to null before `target` goes.
+  void setInputTarget(CameraController *target);
+  CameraController *inputTarget() const;
 
   // Mode. toggleMode() carries the pose across so the switch is seamless. Written
   // to / read from state "mode".

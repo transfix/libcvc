@@ -71,10 +71,12 @@ NetHostConfig allow(std::initializer_list<std::string> origins) {
   return c;
 }
 
-ScopePrincipal as(const std::string &principal, std::vector<std::string> granted = {}) {
+ScopePrincipal as(const std::string &principal, std::vector<std::string> granted = {},
+                  std::vector<std::string> verbs = {}) {
   ScopePrincipal p;
   p.principal = principal;
   p.net_origins = std::move(granted);
+  p.host_verbs = std::move(verbs); // SH12: the host verbs it is granted beyond the sandbox's
   return p;
 }
 
@@ -541,9 +543,16 @@ TEST(AriadneNetPrincipal, ASignInIsItsPrincipalsAlone) {
   ASSERT_TRUE(launcher->credentials->capture("svc", *cvc::net::parse_origin("https://id.example"),
                                              kReaderToken));
   const std::string feed = "shell.includes.feed", stranger = "shell.includes.stranger";
-  ASSERT_EQ(set_scope_principal(app, stranger, as("remote:https://id.example")), "");
   AppRuntime art(app, "shell");
   const char *status = "(state-set \"phase\" (get-attr (oidc-status \"svc\") \"phase\"))";
+  // A sandboxed document signs in only with a grant (ARIADNE_SHELL.md 4.12, SH12) ...
+  ASSERT_EQ(set_scope_principal(app, stranger, as("remote:https://id.example")), "");
+  EXPECT_NE(run_in(art, stranger, status).find("PermissionError: oidc-status"), std::string::npos);
+  // ... and with one, its sign-ins are its own.
+  ASSERT_EQ(
+      set_scope_principal(app, stranger,
+                          as("remote:https://id.example", {}, {"oidc-status", "oidc-sign-out"})),
+      "");
   ASSERT_EQ(run_in(art, feed, status), "");
   ASSERT_EQ(run_in(art, stranger, status), "");
   EXPECT_EQ(val(app, feed + ".phase"), "stored");
@@ -562,7 +571,11 @@ TEST(AriadneNetPrincipal, EndToEndKeysAreAPrincipalsOwn) {
   ASSERT_TRUE(store->open());
   cvc::ariadne::register_e2ee_intrinsics(app, store);
   const std::string feed = "shell.includes.feed", stranger = "shell.includes.stranger";
-  ASSERT_EQ(set_scope_principal(app, stranger, as("remote:https://apps.example.org")), "");
+  // Its keys need a grant (SH12); with one, they are its own.
+  ASSERT_EQ(set_scope_principal(app, stranger,
+                                as("remote:https://apps.example.org", {},
+                                   {"e2ee-identity", "e2ee-status", "e2ee-create", "e2ee-forget"})),
+            "");
   AppRuntime art(app, "shell");
   ASSERT_EQ(
       run_in(art, feed, "(state-set \"fp\" (get-attr (e2ee-create \"me\" 1) \"fingerprint\"))"),

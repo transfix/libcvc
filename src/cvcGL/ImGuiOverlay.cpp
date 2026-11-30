@@ -1034,8 +1034,8 @@ struct ImGuiOverlay::Impl {
     // Rising edge of "UI owns the keyboard": drop the camera's held keys so a
     // key released while the UI has focus can't leave it drifting.
     const bool wantsKeys = io.WantCaptureKeyboard;
-    if (cam && wantsKeys && !hadKeyboard)
-      cam->releaseHeldKeys();
+    if (cam && wantsKeys && !hadKeyboard) // ... and of the one it hands its input to
+      (cam->inputTarget() ? cam->inputTarget() : cam)->releaseHeldKeys();
     hadKeyboard = wantsKeys;
     // Swallow the event only when ImGui actually wants it — otherwise the
     // CameraController must keep receiving everything it always did. A press

@@ -1022,6 +1022,9 @@ std::string grant_missing(const HostRequirement &req, const Widget *mount) {
     return held_alone(req.name) ? std::string() : req.name;
   const MountGrants g =
       mount->grants ? *mount->grants : hold_grants(default_grant_set(), mount->requirements);
+  // Put to the user (a mounts: slot's grants: { ask }): it waits for the answer, not refused.
+  if (std::find(g.waiting.begin(), g.waiting.end(), req.name) != g.waiting.end())
+    return {};
   if (req.name == "net.origin") {
     if (req.origins.empty())
       return g.granted.has("net.origin") ? std::string() : req.name;
@@ -1356,6 +1359,7 @@ MountResult AppRuntime::load_link_mount(const MountRequest &rq) {
   MountRequest local = rq;
   local.uri = d.entry;
   local.base_dir.clear();
+  local.files_root = d.root; // SH12: the loader's sandbox reads the fetched set, and nothing else
   MountResult m = load_mount(app_, local);
   m.source = r.source;
   m.files_root = d.root;
@@ -1641,6 +1645,7 @@ void AppRuntime::drain_begin() { rt_.drain_begin(); }
 void AppRuntime::drain_end() {
   rt_.drain_end(); // pump a slice (unless app.exec_pump_frame() did) and sweep
   sync_mount_scenes(); // ARIADNE_SHELL.md 4.3 the mounts' scenes opened or closed since
+  sync_front();        // ARIADNE_SHELL.md 4.4 (SH6) the front application's in the main view
   if (scene_) {
     // ARIADNE_SHELL.md 4.14 a main window that covers the main view: the adapter stops drawing it,
     // before this frame draws (the Runtime's own drawing of the main window comes in its render).
@@ -1697,7 +1702,9 @@ void AppRuntime::sync_mount_scenes() {
       continue;
     }
     if (scene_ && it->second.drawn)
-      scene_->clear_mount(it->first);
+      scene_->clear_mount(it->first); // the main view lets go of it too, when it is in front
+    if (it->first == frontShown_)
+      frontShown_.clear(); // sync_front shows it again once it is realized again
     write<std::string>(app_, resolve_bind(it->first, "ariadne.scene"), "0");
     it = mountScenes_.erase(it);
   }
@@ -1735,6 +1742,33 @@ void AppRuntime::forget_mount_scenes() {
   for (const auto &[sub, rm] : mountScenes_)
     write<std::string>(app_, resolve_bind(sub, "ariadne.scene"), "0");
   mountScenes_.clear();
+  frontShown_.clear(); // the adapter's clear() let it go
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): the front application's scene in the main view, once the
+// adapter has realized it. The one there before goes back to its window (its <sub>.ariadne.scene
+// back to 1, which shows its scene window again); the new one's is "main", which hides its window
+// and tells the Runtime the main view shows it.
+void AppRuntime::sync_front() {
+  std::string want = rt_.front_scope();
+  if (!want.empty()) {
+    const auto it = mountScenes_.find(want);
+    if (it == mountScenes_.end() || !it->second.drawn)
+      want.clear(); // not realized here (yet): the main view keeps the document's own
+  }
+  if (want == frontShown_)
+    return;
+  if (!frontShown_.empty() && mountScenes_.count(frontShown_))
+    write<std::string>(app_, resolve_bind(frontShown_, "ariadne.scene"), "1");
+  frontShown_.clear();
+  if (!scene_)
+    return;
+  if (want.empty() || !scene_->show_front(want)) {
+    scene_->show_front(std::string());
+    return;
+  }
+  frontShown_ = want;
+  write<std::string>(app_, resolve_bind(want, "ariadne.scene"), "main");
 }
 
 // The Runtime reads the declarations when it decides where the document runs, at load (S1-Q6).

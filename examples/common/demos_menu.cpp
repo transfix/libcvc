@@ -97,7 +97,8 @@ fs::path first_existing(const std::vector<fs::path> &candidates) {
 }
 
 // Natively: a C++ demo is its program beside this one; an .ari demo is arigl on its document, given
-// the gallery's catalog so it has the Demos menu too. The terminal pages are browser-only.
+// the gallery's catalog, so arigl opens it in the Ariadne shell with the rest of the catalog in its
+// Apps menu. The terminal pages are browser-only.
 std::vector<std::string> argv_for(const demo_entry &d) {
   if (!d.doc[0]) {
     const std::string slug = d.slug;
