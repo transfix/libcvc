@@ -1732,7 +1732,9 @@ void kept_leaves(cvc::app &app, const std::string &abs, const std::string &rel,
       const std::string &v = node.data();
       if (v.empty() || v.size() > kSavedValueMax)
         continue; // a branch, nothing kept, or too large to keep
-      const std::string key = path.empty() ? rel : rel + cvc::state::SEPARATOR + path;
+      const std::string key = path.empty()  ? rel
+                              : rel.empty() ? path
+                                            : rel + cvc::state::SEPARATOR + path;
       if (saved_key_ok(key))
         out[key] = v;
     }
@@ -1830,12 +1832,13 @@ void AppRuntime::restore_app(const Runtime::KeptApp &a) {
   if (!rec)
     return;
   const std::string sep = cvc::state::SEPARATOR;
-  // Its answers, unless this run has answered it already.
-  if (!rec->answers.empty() && kept_leaf(app_, a.answers + sep + "allowed").empty() &&
-      kept_leaf(app_, a.answers + sep + "denied").empty())
-    for (const char *name : {"allowed", "denied", "remember"})
-      if (const auto it = rec->answers.find(name); it != rec->answers.end())
-        write<std::string>(app_, a.answers + sep + name, it->second);
+  // Its answers (allowed, denied, remember, and what else is kept beside them: SH14's consent),
+  // unless this run has answered it already.
+  std::map<std::string, std::string> now;
+  kept_leaves(app_, a.answers, std::string(), now);
+  if (!rec->answers.empty() && now.empty())
+    for (const auto &[name, value] : rec->answers)
+      write<std::string>(app_, a.answers + sep + name, value);
   // Its budget, unless this run has changed it.
   for (const char *name : {"steps", "time", "memory"})
     if (const auto it = rec->budget.find(name); it != rec->budget.end())
@@ -1871,13 +1874,9 @@ std::string AppRuntime::keep_settings(bool now) {
       next.apps.push_back(std::move(fresh));
       rec = &next.apps.back();
     }
-    rec->answers.clear(); // kept while its Remember is set
-    if (read_bool_or(app_, a.answers + sep + "remember", 0) != 0) {
-      rec->answers["remember"] = "1";
-      for (const char *name : {"allowed", "denied"})
-        if (std::string v = kept_leaf(app_, a.answers + sep + name); !v.empty())
-          rec->answers[name] = std::move(v);
-    }
+    rec->answers.clear(); // every leaf under its answers, while its Remember is set
+    if (read_bool_or(app_, a.answers + sep + "remember", 0) != 0)
+      kept_leaves(app_, a.answers, std::string(), rec->answers);
     rec->budget.clear();
     for (const char *name : {"steps", "time", "memory"})
       if (std::string v = kept_leaf(app_, a.entry + sep + "budget" + sep + name); !v.empty())

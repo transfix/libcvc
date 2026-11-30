@@ -1400,7 +1400,8 @@ The settings live in the shell's state (`shell.settings.*`) for the run. Saving 
   `saved:`, each application the document's `mounts:` open has a record, found again by its
   principal and its document's URI made absolute (never by its id: another document opened under
   the same id gets nothing). The record holds its answers while *Remember* is ticked
-  (`<prefix>.ariadne.grants.<key>`: allowed, denied, remember), its budget
+  (every leaf under `<prefix>.ariadne.grants.<key>`: allowed, denied, remember, and SH14's
+  `consent` beside them), its budget
   (`shell.apps.<as>.budget.*`, 4.11), and the values its `contributes: settings:` pages bind or edit
   (4.14), relative to its scope. *Permissions...* gained the same *Remember* box as the asking
   dialog, writing the same key, so a withdrawal is kept the same way.

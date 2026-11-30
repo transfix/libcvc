@@ -526,6 +526,7 @@ TEST(SavedSettingsRuntime, AnApplicationsRecordComesBackAsItOpens) {
     // The user: Allow with Remember on the dialog, a budget doubled, the page's settings.
     put(run.app, "ui.shell.ariadne.grants.racer.allowed", "request.main_view");
     put(run.app, "ui.shell.ariadne.grants.racer.remember", "1");
+    put(run.app, "ui.shell.ariadne.grants.racer.consent", racer); // the sheet's (SH14), beside them
     put(run.app, "ui.shell.shell.apps.racer.budget.steps", "200000");
     put(run.app, "ui.shell.includes.racer.settings.hud", "1");
     put(run.app, "ui.shell.includes.racer.settings.camera", "cockpit");
@@ -548,6 +549,7 @@ TEST(SavedSettingsRuntime, AnApplicationsRecordComesBackAsItOpens) {
     ASSERT_TRUE(run.open("racer", racer)) << peek(run.app, "ui.shell.shell.apps.racer.error");
     EXPECT_EQ(peek(run.app, "ui.shell.ariadne.grants.racer.allowed"), "request.main_view");
     EXPECT_EQ(peek(run.app, "ui.shell.ariadne.grants.racer.remember"), "1");
+    EXPECT_EQ(peek(run.app, "ui.shell.ariadne.grants.racer.consent"), racer) << "kept beside them";
     const Runtime::MountState *m = run.mount("racer");
     ASSERT_NE(m, nullptr);
     EXPECT_EQ(std::count(m->grants.begin(), m->grants.end(), "request.main_view"), 1)

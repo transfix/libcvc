@@ -33,8 +33,8 @@ namespace ariadne {
 struct SavedApp {
   std::string principal; // local, file:<dir> or remote:<origin> (4.12)
   std::string uri;       // its document, as its entry named it, made absolute
-  // Its answers (4.5): allowed, denied and remember, as <prefix>.ariadne.grants.<key> holds them.
-  // Kept only while remember is set.
+  // Its answers (4.5): every leaf under <prefix>.ariadne.grants.<key> (allowed, denied, remember,
+  // and what is kept beside them: the sheet's consent, SH14), kept only while remember is set.
   std::map<std::string, std::string> answers;
   std::map<std::string, std::string> budget; // steps, time, memory (4.11)
   // Its settings pages' values (4.14): each leaf under a key a page binds or edits, relative to

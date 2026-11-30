@@ -578,7 +578,7 @@ public:
     std::string uri;       // its entry's document, made absolute against its slot's base
     std::string scope;     // its sub-prefix (<slot's scope>.includes.<as>)
     std::string entry;     // its mounts: entry (<slot key>.<as>), where its budget.* is
-    std::string answers;   // <prefix>.ariadne.grants.<key>: allowed, denied, remember (4.5)
+    std::string answers;   // <prefix>.ariadne.grants.<key>: its answers, remember beside them (4.5)
     // The keys its settings pages bind or edit (4.14: a widget's bind:, a page's root:), under
     // its scope. Empty before its document is loaded.
     std::vector<std::string> pages;
