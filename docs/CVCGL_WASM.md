@@ -729,16 +729,27 @@ the first of these places:
 2. the deps prefix: cvcpkg's `xterm-js`, `xterm-js-addon-fit` and `xterm-js-addon-webgl`
    packages install them in `share/xterm.js/`. They are noarch, so they are installed beside a
    wasm prefix's deps rather than listed in its recipes (a wasm resolve is static, and no static
-   request matches a noarch bundle yet):
-   `cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl --platform any --prefix <deps>`;
+   request matches a noarch bundle yet), with the image addon's package (below):
+   `cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl xterm-js-addon-image --platform any --prefix <deps>`;
 3. a download of the same npm packages from registry.npmjs.org, pinned by SHA-256, once per
    build tree.
 
 All three give the files the page used to pin by SRI hash on jsDelivr. The gallery copies them
 with the page: `build-pages.py` copies what `<page>.page-files` lists. The image addon
-(`addon-image.js` 0.8.0, the release for xterm.js 5.5) is looked for on its own, the same three
-ways: in `CVC_XTERM_DIR`, in a prefix's `share/xterm.js/` (cvcpkg's `xterm-js-addon-image`), or
+(`addon-image.js` 0.8.0) and the Unicode 11 addon (`addon-unicode11.js` 0.8.0), the releases for
+xterm.js 5.5, are each looked for on their own, the same three ways: in `CVC_XTERM_DIR`, in a
+prefix's `share/xterm.js/` (cvcpkg's `xterm-js-addon-image` and `xterm-js-addon-unicode11`), or
 downloaded, so a prefix with only the other three packages still gives them.
+
+**Character widths.** xterm.js's own width table is Unicode 6's, where most emoji take one column.
+`ari`'s backends give them two, as Unicode 9 and later do, so a line with one ended a column short
+of its window's border. The page loads the Unicode 11 addon and makes its table the terminal's
+(`term.unicode.activeVersion = '11'`).
+
+**Copying.** A document's `(clipboard-set TEXT)` reaches the page as OSC 52, and the page writes it
+with the Clipboard API. Where the browser refuses that write (it needs a permission that some
+embedding hosts never grant, as the Claude desktop app's browser pane does), the page copies again
+with `document.execCommand('copy')` from a hidden text box, within the same click.
 
 **Pictures in pixels.** The page loads xterm.js's image addon, which draws Sixel and iTerm2
 inline images. `ari` can't ask a page what it draws, so it sends a document's pictures as
@@ -750,14 +761,20 @@ image modes):
 ```
 
 `iterm` sends each picture as a JPEG that the terminal scales to its cells, so a zoom keeps it
-in place. `sixel` sends exact pixels cut to the cell size, which the page measures once the
-terminal has its size and passes as `--cell-size` (unless the flags give one). `ari` keeps
+in place. `sixel` sends exact pixels cut to the cell size. Either way the page measures the cell
+once the terminal has its size and passes it as `--cell-size` (unless the flags give one): a
+picture's rows follow the cell's shape, so without it (`ari` takes 8 × 16) a picture on a 7 × 17
+cell came out a fifth too tall, half-blocks too. `sixel` gets it in CSS pixels, and `ari` keeps
 cutting at that size, so after a zoom the pictures keep their pixels and no longer fill their
-cells exactly; `iterm` is the one to use in a page. With pixels on, `ari`
+cells exactly; the others get it in device pixels, the whole numbers xterm.js draws a cell at, so
+the shape is exact and an `iterm` picture goes at the screen's resolution. `iterm` is the one to
+use in a page. With pixels on, `ari`
 sends each frame as a synchronized update (`CSI ? 2026 h` … `l`) and the pictures after the
 repaint. xterm.js 5.5 has no synchronized updates, so the page writes each update to the terminal
 in one piece; split at the repaint's NUL, the next frame's repaint covered the pictures before
-the terminal showed them.
+the terminal showed them. It also writes the next update only once xterm.js has drawn the last.
+xterm.js parses nothing more of a write while the image addon decodes an iTerm2 picture, and a
+render already due then drew the repaint, which had dropped the old picture, without the new one.
 
 **The tvision page.** `ari_tvision.html` is the same page on the tvision desktop. It needs
 cvcpkg's tvision with its browser console (`tvision` cvc.4, wasm column, on the catalog since

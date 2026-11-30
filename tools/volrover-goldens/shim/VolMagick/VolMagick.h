@@ -8,11 +8,18 @@
 #ifndef VOLROVER_GOLDENS_SHIM_VOLMAGICK_H
 #define VOLROVER_GOLDENS_SHIM_VOLMAGICK_H
 
+// <cmath>, as the real VolMagick includes it: legacy TightCocone's header uses M_PI and includes
+// nothing else that defines it (MSVC's build has _USE_MATH_DEFINES; GCC needs <cmath>).
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 namespace VolMagick {
+
+// Named, never defined: legacy TightCocone's header declares its volume entries with it, which
+// the goldens leave out (CMakeLists.txt builds its point-cloud entry alone).
+class Volume;
 
 class VolumeFileInfo {
 public:
