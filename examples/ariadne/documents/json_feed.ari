@@ -17,6 +17,11 @@ meta:
   name: JSON feed
   author: cvc
   min_libcvc: 3.7.4
+  # Its icon, as the shell's Apps menu shows it (docs/roadmap/ARIADNE_SHELL.md 4.9).
+  icons:
+    - { src: icons/json_feed-16.png, size: 16 }
+    - { src: icons/json_feed-32.png, size: 32 }
+    - { src: icons/json_feed-64.png, size: 64 }
 
 requires:
   - json-parse

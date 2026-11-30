@@ -1,0 +1,23 @@
+# main_view.ari — golden: an application's scene in the main view (docs/roadmap/ARIADNE_SHELL.md
+# 4.4, SH6). A shell-like document with a front: key opens two documents in a `mounts:` slot. The
+# shapes application opens in the main view (its entry's view: main): its own renderer draws its
+# scene, its gradient and its lights into the window's frame, from its own camera, in place of the
+# document's main view, and its scene window is not shown. The volume application stays in its
+# scene window, which floats over the main view, its volren node raycast for that window's camera.
+# The window's place is seeded through its geometry key, as a user's last placement would be.
+
+meta:
+  name: golden main view
+  min_libcvc: 4.0.6
+
+front: front
+
+state:
+  apps:
+    shapes: { uri: data/scene_windows_shapes.ari, view: main }
+    volume: { uri: data/scene_windows_volume.ari }
+  includes:
+    volume: { tree: { ariadne_scene: { geometry: "480,320,440,340" } } }
+
+root:
+  - mounts: apps

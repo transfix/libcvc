@@ -9,6 +9,11 @@
 meta:
   name: Counter
   min_libcvc: 3.6.0
+  # Its icon, as the shell's Apps menu shows it (docs/roadmap/ARIADNE_SHELL.md 4.9).
+  icons:
+    - { src: ../icons/counter-16.png, size: 16 }
+    - { src: ../icons/counter-32.png, size: 32 }
+    - { src: ../icons/counter-64.png, size: 64 }
 
 requires:
   - ui.menubar                     # its menus and its tray icon live in a menu bar

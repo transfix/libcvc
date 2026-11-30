@@ -146,6 +146,11 @@ public:
   // The mounted documents' realized scenes (docs/roadmap/ARIADNE_SHELL.md 4.3): each mount's and
   // each of its scenes:, for a host or a test that waits on their work as on realized()'s.
   std::vector<const RealizedScene *> mounted_scenes() const;
+  // The scene that has the focus (docs/roadmap/ARIADNE_SHELL.md 4.4): the mounted application's the
+  // Runtime names at <prefix>.ariadne.scene_focus (the one in the main view, or the one whose scene
+  // window took the focus), else the document's own. What a host's scene settings act on
+  // (register_scene_panels' `focused`).
+  cvc::gl::SceneGraph *focused_scene();
   // The document's `viewport` widgets' views of the scene (scene_views.h).
   SceneViews &views();
 

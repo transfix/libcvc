@@ -52,10 +52,16 @@
 // check loads the document as run would, offscreen, and prints its warnings.
 //
 // run in a window adds a Settings menu after the document's own (the scene's shadows, grid, axis
-// and bounding boxes). A gallery: with $CVC_ARIGL_GALLERY naming a catalog of demos (gallery.h),
-// the menu bar is arigl's, the same for every document: Demos, Document (the document's own menus)
-// and Settings. A demo picked from Demos that is a .ari document replaces the running one in the
-// same window; any other opens on its own (its page in the browser, its program natively).
+// and bounding boxes).
+//
+// The Ariadne shell (docs/roadmap/ARIADNE_SHELL.md SH10): `arigl --shell [catalog]` runs
+// cvc://components/shell.ari on a catalog of documents (gallery.h's format; by default
+// $CVC_ARIGL_GALLERY's, else <prefix>/share/libcvc-examples/gallery.json), whose Apps menu loads
+// each when it is picked. Natively $CVC_ARIGL_GALLERY makes run and snapshot of a document open the
+// shell on its catalog, the document one of its applications (stage_shell). In the browser it still
+// gives the old gallery's menu bar, the same for every document: Demos, Document (the document's
+// own menus) and Settings, where a .ari demo picked from Demos replaces the running one and any
+// other opens its page.
 //
 // The network is off unless a flag turns it on, in both modes and in the browser: --net,
 // --net-allow ORIGIN, --net-policy FILE and --credential-store NAME|PATH (net_host.h;
@@ -90,9 +96,11 @@
 #include <cvc/ariadne/uri_http_cache.h> // has_http_cache: Settings > Network cache...
 #include <cvc/ariadne/web_document.h>   // arigl-web: a document named by URL
 #include <cvc/core/app.h>
+#include <cvc/core/process.h> // self_path: the examples' catalog beside arigl (--shell)
 #include <cvc/media/player.h> // cvcMedia's FFmpeg + SDL3 player for video: / audio:
 #include <cvc/net/browser.h>
-#include <random> // std::random_device — the conference node id's per-launch suffix
+#include <filesystem> // --shell: the shell document and its catalog
+#include <random>     // std::random_device — the conference node id's per-launch suffix
 #include <set>
 #include <sstream> // arigl info: the GL report, line by line
 #if CVC_ENABLE_WS || CVC_ENABLE_GRPC
@@ -328,9 +336,13 @@ int usage(int code) {
                "with, the capabilities a document's requires: and (has? ...) see, and how many\n"
                "functions programs can call (--functions lists them; --json prints JSON).\n"
                "\n"
-               "With CVC_ARIGL_GALLERY naming a catalog of demos (JSON), run adds a Demos menu\n"
-               "and puts the document's own menus under Document; a .ari demo picked from Demos\n"
-               "replaces the document in this window.\n"
+               "arigl --shell [catalog] [shell args...] (or run|snapshot|check [flags] --shell\n"
+               "...) runs the Ariadne shell (cvc://components/shell.ari) on a catalog of\n"
+               "documents (gallery.json; by default CVC_ARIGL_GALLERY's, else the examples'\n"
+               "installed one): its Apps menu lists them, loads one when it is picked, and\n"
+               "runs several at once, each closed again to free it. With CVC_ARIGL_GALLERY\n"
+               "naming a catalog, run and snapshot of a document open the shell on it, with\n"
+               "the document opened as one of its applications.\n"
                "\n"
                "The network is off unless --net, --net-allow, --net-policy, --credential-store\n"
                "or --credential-env turns it on. Then the document may reach only the origins\n"
@@ -2730,11 +2742,16 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     info.gl = describe_gl(view, info.gl_info);
     return print_info(std::move(info), o);
   }
-  // A gallery ($CVC_ARIGL_GALLERY): a demo picked from its Demos menu that is a document loads in
-  // this window between frames (the run loop below).
+  // A gallery ($CVC_ARIGL_GALLERY) in the browser: a demo picked from its Demos menu that is a
+  // document loads in this window between frames (the run loop below). Natively the shell has
+  // taken its place (stage_shell): the catalog is its Apps menu.
   std::string gallery_error;
+#ifdef __EMSCRIPTEN__
   const arigl::gallery gallery = arigl::gallery::load(
       std::getenv("CVC_ARIGL_GALLERY") ? std::getenv("CVC_ARIGL_GALLERY") : "", &gallery_error);
+#else
+  const arigl::gallery gallery{};
+#endif
   if (!gallery_error.empty())
     std::fprintf(stderr, "arigl: CVC_ARIGL_GALLERY: %s\n", gallery_error.c_str());
   std::string gallery_next;  // a document the Demos menu asked for
@@ -2753,9 +2770,13 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     // Controls... (the camera's keys and mouse) and the scene's display settings mean nothing to a
     // document with no scene (a feed, a form): they show only while the loaded one has a scene
     // (AriRuntime::load writes ariadne.scene), so they come and go with a gallery's documents.
-    // The cache is the app's, so its item is in every document's.
+    // In the Ariadne shell they also show while an application's scene has the focus, and act on
+    // it (ariadne.scene_focus, ARIADNE_SHELL.md 4.4). The cache is the app's, so its item is in
+    // every document's.
     const auto scene_only = [](ari::Widget w) {
-      w.visible_when = "(= (state-get \"ariadne.scene\") \"1\")";
+      w.visible_when = "(or (= (state-get \"ariadne.scene\") \"1\")"
+                       " (not (or (is-null (state-get \"ariadne.scene_focus\"))"
+                       " (= (state-get \"ariadne.scene_focus\") \"\"))))";
       return w;
     };
     std::vector<ari::Widget> settings = {scene_only(keys_menu_item()), clock_menu_item(),
@@ -2809,7 +2830,9 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       const gla::RealizedScene *realized = rt.realized();
       cvc::gl::StageLighting *rig =
           realized && !realized->rigs.empty() ? realized->rigs.front().get() : nullptr;
-      gla::register_scene_panels(rt.backend(), sg, rig);
+      // Settings' scene items act on the scene that has the focus: an Ariadne shell application's
+      // in the main view or in its scene window, else the document's (ARIADNE_SHELL.md 4.4).
+      gla::register_scene_panels(rt.backend(), sg, rig, [&rt] { return rt.focused_scene(); });
     };
     register_panels();
     // Between frames: load the document the Demos menu picked, in place of this one. A document
@@ -3222,6 +3245,104 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
   return rt.exit_code();
 }
 
+// ── the Ariadne shell in place of the gallery (docs/roadmap/ARIADNE_SHELL.md SH10) ──────────────
+
+// The shell document, cvc://components/shell.ari, where the component library's search list finds
+// it (--component-path first); "" when it is not there.
+std::string find_shell_document(const std::vector<std::string> &component_paths) {
+  namespace fs = std::filesystem;
+  for (const std::string &d : ari::cvc_uri_search_dirs(component_paths)) {
+    std::error_code ec;
+    const fs::path p = fs::path(d) / "components" / "shell.ari";
+    if (fs::is_regular_file(p, ec))
+      return p.lexically_normal().string();
+  }
+  return std::string();
+}
+
+// The examples' catalog installed beside arigl (<prefix>/share/libcvc-examples/gallery.json), or
+// "".
+std::string installed_catalog() {
+#ifndef __EMSCRIPTEN__
+  namespace fs = std::filesystem;
+  const fs::path self = cvc::process::self_path().parent_path();
+  std::error_code ec;
+  const fs::path p = self / ".." / "share" / "libcvc-examples" / "gallery.json";
+  if (!self.empty() && fs::is_regular_file(p, ec))
+    return p.lexically_normal().string();
+#endif
+  return std::string();
+}
+
+// `--shell [catalog]` runs the shell on the catalog (by default $CVC_ARIGL_GALLERY's, else the
+// examples' installed one), the arguments after the catalog its own (--open SLUG,...). Natively,
+// $CVC_ARIGL_GALLERY makes `run` and `snapshot` of a document open the shell on that catalog with
+// the document as one of its applications: its catalog entry when the catalog lists it, else as a
+// document from elsewhere. The browser keeps the Demos menu (gallery.h) for now. Rewrites `o` to
+// run the shell; returns -1 to go on, else the exit status.
+int stage_shell(ari::HostOptions &o) {
+  namespace fs = std::filesystem;
+  const char *env = std::getenv("CVC_ARIGL_GALLERY");
+  const std::string gallery = env ? env : "";
+  const bool asked = has_flag(o, "--shell");
+  bool from_env = false;
+#ifndef __EMSCRIPTEN__
+  from_env = !asked && !gallery.empty() && (o.command == "run" || o.command == "snapshot");
+#ifdef CVC_ARIADNE_PYTHON
+  from_env = from_env && !is_python_program(o.doc);
+#endif
+#endif
+  if (o.command == "info" || (!asked && !from_env))
+    return -1;
+  const std::string shell = find_shell_document(o.component_paths);
+  if (shell.empty()) {
+    std::fprintf(stderr,
+                 "arigl: the Ariadne shell (cvc://components/shell.ari) is not in the component "
+                 "library; name its directory with --component-path%s\n",
+                 asked ? "" : " (CVC_ARIGL_GALLERY: running the document on its own)");
+    return asked ? 2 : -1;
+  }
+  std::vector<std::string> args;
+  if (asked) {
+    std::string catalog = o.doc; // the catalog took the document's place on the command line
+    if (catalog.empty())
+      catalog = !gallery.empty() ? gallery : installed_catalog();
+    if (catalog.empty()) {
+      std::fprintf(stderr, "arigl: --shell: no catalog given, and none installed beside arigl "
+                           "(share/libcvc-examples/gallery.json); name one: arigl --shell "
+                           "CATALOG\n");
+      return 2;
+    }
+    args = {"--catalog", catalog};
+    args.insert(args.end(), o.doc_args.begin(), o.doc_args.end());
+  } else {
+    std::error_code ec;
+    if (fs::equivalent(o.doc, shell, ec))
+      return -1; // the shell itself, run as asked
+    if (!o.doc_args.empty()) {
+      std::fprintf(stderr,
+                   "arigl: CVC_ARIGL_GALLERY: the shell opens a document without arguments of "
+                   "its own, so %s runs on its own\n",
+                   o.doc.c_str());
+      return -1;
+    }
+    std::string error;
+    const arigl::gallery g = arigl::gallery::load(gallery, &error);
+    if (!error.empty()) {
+      std::fprintf(stderr, "arigl: CVC_ARIGL_GALLERY: %s (running %s on its own)\n", error.c_str(),
+                   o.doc.c_str());
+      return -1;
+    }
+    std::string open = g.slug_of(o.doc);
+    if (open.empty())
+      open = fs::absolute(fs::path(o.doc), ec).lexically_normal().generic_string();
+    args = {"--catalog", gallery, "--open", open};
+  }
+  o.doc = shell;
+  o.doc_args = std::move(args);
+  return -1;
+}
+
 int arigl_main(int argc, char **argv) {
 #ifdef CVC_ARIGL_WASM_TERMINAL
   // arigl_term, the browser terminal (web/arigl_term.html): the page passes the command line, and
@@ -3242,8 +3363,16 @@ int arigl_main(int argc, char **argv) {
     return ari::python::Engine::python_main({kRuntimeName, {}},
                                             std::vector<std::string>(argv + 2, argv + argc));
 #endif
-  const ari::HostOptions o =
-      ari::parse_host_args(argc, argv, {"--terminal", "--json", "--functions", "--world-thread"});
+  // `arigl --shell [catalog]` is `arigl run --shell [catalog]`; --shell's catalog takes the
+  // document's place, so with none there is no document yet (stage_shell finds the catalog).
+  std::vector<const char *> args(argv, argv + argc);
+  if (argc >= 2 && std::string(argv[1]) == "--shell")
+    args.insert(args.begin() + 1, "run");
+  ari::HostOptions o =
+      ari::parse_host_args(static_cast<int>(args.size()), args.data(),
+                           {"--terminal", "--json", "--functions", "--world-thread", "--shell"});
+  if (has_flag(o, "--shell") && o.doc.empty() && o.error == "no document given")
+    o.error.clear();
   if (o.help)
     return usage(0);
   if (!o.error.empty()) {
@@ -3300,6 +3429,8 @@ int arigl_main(int argc, char **argv) {
 #ifdef CVC_ARIGL_COMPONENT_DIR
   staged.component_paths.push_back(CVC_ARIGL_COMPONENT_DIR); // arigl-web's embedded library
 #endif
+  if (const int status = stage_shell(staged); status >= 0) // --shell, $CVC_ARIGL_GALLERY
+    return status;
 #ifdef CVC_ARIADNE_PYTHON
   if (terminal && is_python_program(staged.doc)) {
     std::fprintf(stderr,
