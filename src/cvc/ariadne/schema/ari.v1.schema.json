@@ -21,6 +21,21 @@
             "author": {"$ref": "#/$defs/scalar"},
             "description": {"$ref": "#/$defs/scalar"},
             "version": {"$ref": "#/$defs/scalar"},
+            "icons": {
+              "type": "array",
+              "description": "Its icon at several sizes, as a web page names its favicons (ARIADNE_SHELL.md 4.9): src relative to the document, size in px.",
+              "items": {
+                "anyOf": [
+                  {"type": "string"},
+                  {
+                    "type": "object",
+                    "properties": {"src": {"type": "string"}, "size": {"type": "number", "minimum": 0}},
+                    "required": ["src"],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
             "min_libcvc": {
               "type": ["string", "number"],
               "pattern": "^\\s*[vV]?[0-9]+(\\.[0-9]+){0,2}([-+].*)?$",
@@ -38,6 +53,13 @@
         "root": {"$ref": "#/$defs/widget_list", "description": "Top-level widgets (alias: children)."},
         "children": {"$ref": "#/$defs/widget_list"},
         "context_menu": {"$ref": "#/$defs/context_menu"},
+        "main_window": {"$ref": "#/$defs/main_window"},
+        "front": {
+          "$ref": "#/$defs/string",
+          "description": "The state key that names the application in the main view (docs/roadmap/ARIADNE_SHELL.md 4.4, 4.14)."
+        },
+        "contributes": {"$ref": "#/$defs/contributes"},
+        "shares": {"$ref": "#/$defs/shares"},
         "windows_menu": {
           "anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}],
           "description": "false turns the built-in Windows menu off; a string renames it."
@@ -658,6 +680,33 @@
       "properties": {
         "menu_item": {"$ref": "#/$defs/label", "description": "The widget's label."},
         "bind": {"$ref": "#/$defs/string", "description": "A toggle item: the boolean key it flips."},
+        "icon": {
+          "description": "An action item's icon (ARIADNE_SHELL.md 4.9): a picture (a URI, a published image, or an expression), a list of {src, size} as meta.icons writes them, or { bind: KEY }, a set on the state tree.",
+          "anyOf": [
+            {"$ref": "#/$defs/string"},
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {"type": "string"},
+                  {
+                    "type": "object",
+                    "properties": {"src": {"type": "string"}, "size": {"type": "number", "minimum": 0}},
+                    "required": ["src"],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            {
+              "type": "object",
+              "properties": {"bind": {"$ref": "#/$defs/string"}},
+              "required": ["bind"],
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
         "def": {"$ref": "#/$defs/flag"},
         "on": {
           "$ref": "#/$defs/program",
@@ -925,6 +974,116 @@
           "$ref": "#/$defs/program",
           "description": "A state_exec program run when the widget commits (the action lane), or a bare name the host handles."
         }
+      },
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "main_window_fit": {
+      "enum": ["cover", "contain", "fill", "stretch", "tile", "center", "centre"],
+      "description": "cover fills the area (cropped), contain shows all of it, fill (stretch) stretches it, tile repeats it at its own size, center centres it at its own size."
+    },
+    "main_window": {
+      "type": "object",
+      "description": "What the main window shows behind every window (docs/roadmap/ARIADNE_SHELL.md 4.14, docs/ARIADNE.md §5.31): the literal fields are the defaults for the leaves of the bind: subtree, which is read each frame.",
+      "properties": {
+        "bind": {"$ref": "#/$defs/string", "description": "The state subtree its leaves are read from."},
+        "show": {"enum": ["scene", "image", "video", "color", "colour", "gradient"]},
+        "image": {
+          "anyOf": [
+            {"$ref": "#/$defs/string"},
+            {
+              "type": "object",
+              "properties": {"src": {"$ref": "#/$defs/string"}, "fit": {"$ref": "#/$defs/main_window_fit"}},
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
+        "video": {
+          "anyOf": [
+            {"$ref": "#/$defs/string"},
+            {
+              "type": "object",
+              "properties": {
+                "src": {"$ref": "#/$defs/string"},
+                "fit": {"$ref": "#/$defs/main_window_fit"},
+                "loop": {"$ref": "#/$defs/flag"},
+                "muted": {"$ref": "#/$defs/flag"}
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
+        "color": {"$ref": "#/$defs/color"},
+        "gradient": {
+          "type": "object",
+          "properties": {
+            "angle": {"type": "number", "description": "Degrees, as CSS's linear-gradient: 0 runs from the bottom up, 90 from left to right."},
+            "colors": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {"$ref": "#/$defs/color"},
+                  {
+                    "type": "object",
+                    "properties": {"color": {"$ref": "#/$defs/color"}, "at": {"type": "number", "minimum": 0, "maximum": 1}},
+                    "required": ["color"],
+                    "patternProperties": {"^x-": true},
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "override": {"enum": ["never", "ask", "always"], "description": "Whether an application may take over the main window when it asks."}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "contributes": {
+      "type": "object",
+      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7, 4.14): its settings pages. menus: and context_menus: are not built yet (SH9).",
+      "properties": {
+        "settings": {"type": "array", "items": {"$ref": "#/$defs/settings_page"}},
+        "menus": {},
+        "context_menus": {}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "settings_page": {
+      "type": "object",
+      "description": "A settings page: widgets of the document's own (children:), or a settings: editor over subtrees of its own (root:, with that widget's keys).",
+      "properties": {
+        "page": {"$ref": "#/$defs/label"},
+        "section": {"enum": ["applications", "main_window"]},
+        "children": {"$ref": "#/$defs/widget_list"},
+        "root": {"$ref": "#/$defs/strings"},
+        "filter": {"$ref": "#/$defs/strings"},
+        "groups": {"type": "array"},
+        "search": {"$ref": "#/$defs/flag"},
+        "readouts": {"$ref": "#/$defs/flag"},
+        "open": {"$ref": "#/$defs/flag"},
+        "commit": {"enum": ["live", "release"]},
+        "on": {"$ref": "#/$defs/program"}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "w_app_settings": {
+      "type": "object",
+      "description": "The settings pages the running applications add, of one section (docs/roadmap/ARIADNE_SHELL.md 4.14).",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {
+        "app_settings": {"anyOf": [{"enum": ["applications", "main_window"]}, {"type": "null"}]},
+        "section": {"enum": ["applications", "main_window"]}
       },
       "patternProperties": {
         "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
@@ -1645,8 +1804,8 @@
         },
         "background": {"$ref": "#/$defs/background"},
         "view": {
-          "enum": ["window"],
-          "description": "Where the module's scene is drawn: window, its scene window (docs/roadmap/ARIADNE_SHELL.md 4.4)."
+          "enum": ["window", "main"],
+          "description": "Where the module's scene is drawn: window, its scene window (the default), or main, the main view, as the document's front: application (docs/roadmap/ARIADNE_SHELL.md 4.4)."
         },
         "in_background": {
           "enum": ["run", "hold"],
@@ -1683,22 +1842,64 @@
     },
     "grants": {
       "type": "array",
-      "description": "What the mounted document may reach beyond its scope, of what it asks for in its requires: (docs/roadmap/ARIADNE_SHELL.md 4.5): grant tokens, or {delegate.signals: [SIGTERM, ...]} and {net.origin: [https://..., ...]} to grant only those signals or origins. Absent: extend.tray and extend.settings; []: nothing.",
-      "items": {
-        "anyOf": [
-          {"$ref": "#/$defs/grant_token"},
-          {
-            "type": "object",
-            "properties": {
-              "delegate.signals": {"$ref": "#/$defs/strings"},
-              "net.origin": {"$ref": "#/$defs/strings"}
-            },
-            "minProperties": 1,
-            "maxProperties": 1,
-            "additionalProperties": false
-          }
-        ]
-      }
+      "description": "What the mounted document may reach beyond its scope, of what it asks for in its requires: (docs/roadmap/ARIADNE_SHELL.md 4.5): grant tokens, or {delegate.signals: [SIGTERM, ...]}, {net.origin: [https://..., ...]}, {access.settings: [name, ...]} and {access.settings.read: [name, ...]} to grant only those signals, origins or shared settings. Absent: extend.tray and extend.settings; []: nothing.",
+      "items": {"$ref": "#/$defs/grant_item"}
+    },
+    "grant_item": {
+      "anyOf": [
+        {"$ref": "#/$defs/grant_token"},
+        {
+          "type": "object",
+          "properties": {
+            "delegate.signals": {"$ref": "#/$defs/strings"},
+            "net.origin": {"$ref": "#/$defs/strings"},
+            "access.settings": {"$ref": "#/$defs/strings"},
+            "access.settings.read": {"$ref": "#/$defs/strings"}
+          },
+          "minProperties": 1,
+          "maxProperties": 1,
+          "additionalProperties": false
+        }
+      ]
+    },
+    "slot_grants": {
+      "description": "A mounts: slot's grants: a list (as a load:'s), or { grant: [...], ask: [...] }: what it grants, and the tokens it puts to the user when an application asks for them (docs/roadmap/ARIADNE_SHELL.md 4.5). grant: absent: the defaults.",
+      "anyOf": [
+        {"$ref": "#/$defs/grants"},
+        {
+          "type": "object",
+          "properties": {
+            "grant": {"$ref": "#/$defs/grants"},
+            "ask": {"type": "array", "items": {"$ref": "#/$defs/grant_token"}}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      ]
+    },
+    "contributes": {
+      "type": "object",
+      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7): menus: items by the title of the menu they join (extend.menubar), context_menus: items by the id of the right-click menu they join (extend.context_menu), each list as a menu's items:. Alone, the document adds them to its own menus. settings: is SH18's.",
+      "properties": {
+        "menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
+        "context_menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
+        "settings": {"type": "array", "items": {"type": "object"}}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "shares": {
+      "type": "object",
+      "description": "The settings the document lets the documents it loads change (docs/roadmap/ARIADNE_SHELL.md 4.8): settings: { name: key }, each found at host.settings.<name> by a mount holding access.settings (access.settings.read: read-only). A key is the document's own; one at or above the key main_window: reads override from is refused.",
+      "properties": {
+        "settings": {
+          "type": "object",
+          "patternProperties": {"^[A-Za-z0-9_-]+$": {"$ref": "#/$defs/string"}},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
     },
     "uri_list": {
       "description": "URI prefixes: one, a list of them, or { bind: <key> } naming a state key that holds them.",
@@ -1721,7 +1922,7 @@
         "mounts": {"$ref": "#/$defs/string"},
         "allow": {"$ref": "#/$defs/uri_list", "description": "The URI prefixes that may be mounted; absent or empty: any file or link."},
         "catalog": {"$ref": "#/$defs/uri_list", "description": "The catalog's documents, which run as the local principal; the rest run as file: or remote: ones."},
-        "grants": {"$ref": "#/$defs/grants", "description": "The most any of the slot's applications may get; an entry's own <key>.<as>.grants picks from it (docs/roadmap/ARIADNE_SHELL.md 4.5)."},
+        "grants": {"$ref": "#/$defs/slot_grants", "description": "The most any of the slot's applications may get, and what it asks the user for; an entry's own <key>.<as>.grants picks from it (docs/roadmap/ARIADNE_SHELL.md 4.5)."},
         "deny": {"$ref": "#/$defs/grant_tokens", "description": "Tokens taken away from what the slot grants (the defaults when there is no grants:)."},
         "in_background": {
           "description": "Whether its applications' worlds keep stepping while their scenes are drawn nowhere, where an entry's own background says nothing: run (the default), hold, or { bind: <key> } naming a state key that holds hold (or a true value) or run.",
@@ -1838,6 +2039,10 @@
           "then": {"$ref": "#/$defs/w_heatmap"}
         },
         {"if": {"properties": {"type": {"const": "table"}}}, "then": {"$ref": "#/$defs/w_table"}},
+        {
+          "if": {"properties": {"type": {"const": "app_settings"}}},
+          "then": {"$ref": "#/$defs/w_app_settings"}
+        },
         {"if": {"properties": {"type": {"const": "color"}}}, "then": {"$ref": "#/$defs/w_color"}}
       ]
     },
@@ -1877,9 +2082,10 @@
       "if": {"required": ["list"]}, "then": {"$ref": "#/$defs/w_list"}, "else": {
       "if": {"required": ["heatmap"]}, "then": {"$ref": "#/$defs/w_heatmap"}, "else": {
       "if": {"required": ["table"]}, "then": {"$ref": "#/$defs/w_table"}, "else": {
+      "if": {"required": ["app_settings"]}, "then": {"$ref": "#/$defs/w_app_settings"}, "else": {
       "if": {"required": ["color"]}, "then": {"$ref": "#/$defs/w_color"}, "else": {
       "if": {"required": ["type"]}, "then": {"$ref": "#/$defs/w_custom"}, "else": {"$ref": "#/$defs/w_group"}
-    }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
+    }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
     "widget_map": {
       "if": {"required": ["include"]},
       "then": {"$ref": "#/$defs/include_site"},
@@ -1930,6 +2136,7 @@
                   "list",
                   "heatmap",
                   "table",
+                  "app_settings",
                   "color"
                 ]
               }

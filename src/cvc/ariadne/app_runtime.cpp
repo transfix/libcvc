@@ -3,7 +3,10 @@
 // scene, if any, is delegated to a SceneAdapter, so this file pulls in no renderer.
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/backend.h>  // cvc::ariadne::Backend (set_backend)
 #include <cvc/ariadne/bind.h>     // resolve_bind / read_or_seed / write
@@ -21,6 +24,7 @@
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>              // §5.24 its own warnings to the app's feed
 #include <cvc/core/world_clock_binding.h> // world_clock_keys (the scene clock's step key)
+#include <cvc/net/http_client.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>      // register_async_fn
 #include <cvc/state/state_exec/async_scheduler.h> // exec_scheduler().post_message
@@ -48,6 +52,15 @@
 
 namespace cvc {
 namespace ariadne {
+
+// ARIADNE_SHELL.md 4.12 (SH13) a link being fetched on a thread of its own, and what came back.
+struct AppRuntime::LinkFetch {
+  std::atomic<bool> cancelled{false};
+  std::atomic<bool> done{false};
+  std::chrono::steady_clock::time_point done_at; // written before `done`
+  FetchedDoc result;                             // ... and so is this
+  std::thread thread;
+};
 
 AppRuntime::AppRuntime(cvc::app &app, std::string prefix, SceneAdapter *scene)
     : app_(app), prefix_(std::move(prefix)), scene_(scene), rt_(app, prefix_),
@@ -125,6 +138,11 @@ AppRuntime::~AppRuntime() {
   }
   if (netEnabled_)
     disable_net(app_); // its provider holds app_ by reference
+  for (auto &[uri, job] : linkFetches_) // 4.12 a link still being fetched: ended, then waited for
+    job->cancelled.store(true);
+  for (auto &[uri, job] : linkFetches_)
+    if (job->thread.joinable())
+      job->thread.join();
 }
 
 bool AppRuntime::idle() const {
@@ -139,6 +157,11 @@ bool AppRuntime::idle() const {
       return false;
   if (rt_.retired_calls_in_flight() != 0)
     return false;
+  // ARIADNE_SHELL.md 4.12 (SH13) a mounts: entry whose link is being fetched: it opens at a frame
+  // to come.
+  for (const Runtime::MountState &m : rt_.mounts())
+    if (m.fetching)
+      return false;
   return app_.exec_async_host().in_flight() == 0 &&
          app_.exec_scheduler().async_calls_in_flight() == 0 &&
          !app_.exec_scheduler().has_runnable() && !rt_.media_busy() && !oidc_busy(app_);
@@ -999,6 +1022,9 @@ std::string grant_missing(const HostRequirement &req, const Widget *mount) {
     return held_alone(req.name) ? std::string() : req.name;
   const MountGrants g =
       mount->grants ? *mount->grants : hold_grants(default_grant_set(), mount->requirements);
+  // Put to the user (a mounts: slot's grants: { ask }): it waits for the answer, not refused.
+  if (std::find(g.waiting.begin(), g.waiting.end(), req.name) != g.waiting.end())
+    return {};
   if (req.name == "net.origin") {
     if (req.origins.empty())
       return g.granted.has("net.origin") ? std::string() : req.name;
@@ -1232,9 +1258,118 @@ std::string mount_needs(const Runtime &rt, const Widget &wrapper,
 
 } // namespace
 
+void AppRuntime::set_doc_cache(const std::string &dir, std::uint64_t max_bytes) {
+  docCache_ = std::make_shared<DocCache>(dir, max_bytes);
+}
+
+std::shared_ptr<DocCache> AppRuntime::doc_cache() {
+  if (!docCache_)
+    docCache_ = std::make_shared<DocCache>();
+  return docCache_;
+}
+
+void AppRuntime::set_publisher_keys(PublisherKeys keys) { publisherKeys_ = std::move(keys); }
+
+namespace {
+bool is_link_uri(const std::string &uri) {
+  const auto starts = [&](const char *scheme) {
+    const std::size_t n = std::strlen(scheme);
+    if (uri.size() < n)
+      return false;
+    for (std::size_t i = 0; i < n; ++i)
+      if (std::tolower(static_cast<unsigned char>(uri[i])) != scheme[i])
+        return false;
+    return true;
+  };
+  return starts("https://") || starts("http://");
+}
+} // namespace
+
+MountResult AppRuntime::load_link_mount(const MountRequest &rq) {
+  MountResult r;
+  DocLink link;
+  if (!parse_doc_link(rq.uri, link, &r.error))
+    return r;
+  r.source.url = link.url;
+  if (!netEnabled_) {
+    r.error = "this host's network is off, so it opens no document from a link (--net turns it "
+              "on)";
+    return r;
+  }
+  const std::shared_ptr<cvc::net::HttpClient> client = cvc::net::http_client(app_);
+  if (!client || !client->is_real()) {
+    r.error = "this host has no HTTP client to fetch documents with";
+    return r;
+  }
+  const std::shared_ptr<DocCache> cache = doc_cache();
+  DocLinkOptions options;
+  options.publisher_keys = publisherKeys_;
+  FetchedDoc d;
+  bool have = false;
+  // A fetch that landed is taken; one long done (an entry closed while it was fetched) is stale,
+  // so an unpinned link is fetched again when it is opened again.
+  if (const auto it = linkFetches_.find(rq.uri); it != linkFetches_.end()) {
+    if (!it->second->done.load()) {
+      r.pending = true;
+      return r;
+    }
+    it->second->thread.join();
+    const bool fresh =
+        std::chrono::steady_clock::now() - it->second->done_at < std::chrono::seconds(30);
+    if (fresh) {
+      d = std::move(it->second->result);
+      have = true;
+    }
+    linkFetches_.erase(it);
+  }
+  // A pinned link in the cache is opened at once, nothing fetched.
+  if (!have && !link.pin.empty() && cache->has(link.principal, link.pin)) {
+    d = fetch_doc_link(rq.uri, DocFetcher{}, *cache, options);
+    have = d.from_cache;
+  }
+  if (!have) {
+    auto job = std::make_shared<LinkFetch>();
+    const std::string origin = link.parsed.origin();
+    const std::string uri = rq.uri;
+    const std::size_t max = static_cast<std::size_t>(options.limits.max_archive);
+    job->thread = std::thread([job, cache, client, origin, uri, options, max] {
+      LinkFetch &j = *job;
+      FetchedDoc out = fetch_doc_link(
+          uri, http_doc_fetcher(client, origin, max, [&j] { return j.cancelled.load(); }), *cache,
+          options);
+      j.result = std::move(out);
+      j.done_at = std::chrono::steady_clock::now();
+      j.done.store(true);
+    });
+    linkFetches_[rq.uri] = std::move(job);
+    r.pending = true;
+    return r;
+  }
+  r.source.kind = d.kind == LinkKind::other ? std::string() : link_kind_name(d.kind);
+  r.source.pinned = d.pinned && d.ok;
+  r.source.sha256 = d.sha256;
+  r.source.signature = aria_signed_name(d.signature.status);
+  r.source.signer = d.signature.key;
+  r.source.publisher = d.publisher;
+  r.source.from_cache = d.from_cache;
+  if (!d.ok) {
+    r.error = d.error;
+    return r;
+  }
+  MountRequest local = rq;
+  local.uri = d.entry;
+  local.base_dir.clear();
+  local.files_root = d.root; // SH12: the loader's sandbox reads the fetched set, and nothing else
+  MountResult m = load_mount(app_, local);
+  m.source = r.source;
+  m.files_root = d.root;
+  m.warnings.insert(m.warnings.begin(), d.warnings.begin(), d.warnings.end());
+  return m;
+}
+
 MountResult AppRuntime::load_mount_checked(const MountRequest &rq) {
   register_cvc_uri_handler(app_, componentPaths_); // cvc:// documents and their imports
-  MountResult r = load_mount(app_, rq);
+  MountResult r = is_link_uri(rq.uri) ? load_link_mount(rq) : load_mount(app_, rq);
   if (!r.ok)
     return r;
   std::string needs = mount_needs(rt_, r.wrapper, r.warnings);
@@ -1448,7 +1583,10 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
                               "' declares a scene but no SceneAdapter is set; scene ignored");
     }
   } else if (scene_) {
-    scene_->no_scene();
+    // A document with a main_window: and no scene of its own (the shell) keeps the host's own
+    // stage as its 3D scene (ARIADNE_SHELL.md 4.14): `show: scene` shows it, so it is not hidden.
+    if (!lr.root.main_window)
+      scene_->no_scene();
     if (!lr.scenes.empty()) { // scenes: alone, each drawn in the viewports that name it
       std::vector<std::string> warns;
       if (scene_->verify(lr, &warns))
@@ -1507,7 +1645,15 @@ void AppRuntime::drain_begin() { rt_.drain_begin(); }
 void AppRuntime::drain_end() {
   rt_.drain_end(); // pump a slice (unless app.exec_pump_frame() did) and sweep
   sync_mount_scenes(); // ARIADNE_SHELL.md 4.3 the mounts' scenes opened or closed since
+  sync_front();        // ARIADNE_SHELL.md 4.4 (SH6) the front application's in the main view
   if (scene_) {
+    // ARIADNE_SHELL.md 4.14 a main window that covers the main view: the adapter stops drawing it,
+    // before this frame draws (the Runtime's own drawing of the main window comes in its render).
+    const bool shown = rt_.main_window_shows_scene();
+    if (shown != mainViewShown_) {
+      mainViewShown_ = shown;
+      scene_->show_main_view(shown);
+    }
     scene_->sync_visibility(app_); // bound visible: -> node .visible
     scene_->tick();                // volren/volslice per-frame service
   }
@@ -1556,7 +1702,9 @@ void AppRuntime::sync_mount_scenes() {
       continue;
     }
     if (scene_ && it->second.drawn)
-      scene_->clear_mount(it->first);
+      scene_->clear_mount(it->first); // the main view lets go of it too, when it is in front
+    if (it->first == frontShown_)
+      frontShown_.clear(); // sync_front shows it again once it is realized again
     write<std::string>(app_, resolve_bind(it->first, "ariadne.scene"), "0");
     it = mountScenes_.erase(it);
   }
@@ -1594,6 +1742,33 @@ void AppRuntime::forget_mount_scenes() {
   for (const auto &[sub, rm] : mountScenes_)
     write<std::string>(app_, resolve_bind(sub, "ariadne.scene"), "0");
   mountScenes_.clear();
+  frontShown_.clear(); // the adapter's clear() let it go
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): the front application's scene in the main view, once the
+// adapter has realized it. The one there before goes back to its window (its <sub>.ariadne.scene
+// back to 1, which shows its scene window again); the new one's is "main", which hides its window
+// and tells the Runtime the main view shows it.
+void AppRuntime::sync_front() {
+  std::string want = rt_.front_scope();
+  if (!want.empty()) {
+    const auto it = mountScenes_.find(want);
+    if (it == mountScenes_.end() || !it->second.drawn)
+      want.clear(); // not realized here (yet): the main view keeps the document's own
+  }
+  if (want == frontShown_)
+    return;
+  if (!frontShown_.empty() && mountScenes_.count(frontShown_))
+    write<std::string>(app_, resolve_bind(frontShown_, "ariadne.scene"), "1");
+  frontShown_.clear();
+  if (!scene_)
+    return;
+  if (want.empty() || !scene_->show_front(want)) {
+    scene_->show_front(std::string());
+    return;
+  }
+  frontShown_ = want;
+  write<std::string>(app_, resolve_bind(want, "ariadne.scene"), "main");
 }
 
 // The Runtime reads the declarations when it decides where the document runs, at load (S1-Q6).

@@ -1,9 +1,9 @@
 # VolumeRover and TexMol as Ariadne Applications — Roadmap (sketch)
 
 **Status:** 2026-11-28. Joe accepted every §9 recommendation, then moved PEDetection from "left
-behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b have PRs open, from parallel sessions; none
-has merged yet. V0 is built (§2.4). V11a has started, and Joe added per-case FUMPE data packages to
-it (§2.4).
+behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions: PP1 and V1
+have merged; V0 is built (§2.4); CC1 and M0b have PRs open. V11a has started, and Joe added
+per-case FUMPE data packages to it (§2.4).
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -235,8 +235,9 @@ continues from that plan's P11.
     (`src/cvcGL/test/golden/volume_filters.ari`) and an arigl-web case. The golden harness waits on
     a document's `golden.wait` key, for DSL jobs no node knows of;
   - the panel is written by hand; it moves to PP1's generated `volume_filter_*_params` units
-    once PP1 lands.
-- **V1 Tight Cocone (S–M).** The core is in libcvc; what is missing:
+    next, now that PP1 has landed.
+- **V1 Tight Cocone (S–M). Built in transfix/libcvc#1625**, apart from the volume path. The core was
+  in libcvc; what was missing:
   - a public `cvc::tight_cocone` with a parameter table (robust, big-ball ratio, the two angles,
     cocone φ, flat φ, flatness). The skeleton's defaults already match (`cvc/geometry/skeleton.h:69-79`);
   - the surface extraction, a port of `wt_to_geometry` (`src/TightCocone/op.cpp:306-397`): the facets
@@ -249,6 +250,13 @@ continues from that plan's P11.
   comes second, on libcvc's `gradient_vector_diffusion` and segmentation code. The legacy robust
   mode never resets its bounding box between its two triangulations (`tight_cocone.cpp:602-700`);
   the A/B records whether that changes results and the port resets it.
+
+  What #1625 found: the port's surface is the legacy's, triangle for triangle, on 7 of the 11 A/B
+  cases, and of the same topology on the rest (95-99% of the triangles shared; Tight Cocone's
+  peeling takes close choices in the cells' order, CGAL's memory order in the legacy). The box
+  changes nothing: no reader on the surface path, and Robust Cocone keeps every convex-hull vertex,
+  so its points span the input's box anyway; the port keeps none (tools/volrover-goldens/README.md).
+  The volume path is the follow-up.
 - **V2 Surface curation (S),** on V1 and PocketTunnel's stable manifolds:
   - the merge-ratio clubbing (`smax.cpp:139-170`), `curate_tr`, and the count of pockets and
     tunnels to keep;
@@ -383,14 +391,40 @@ continues from that plan's P11.
       - the go/stop report doesn't wait for the packages, and the recipes can be a PR of their own;
       - publishing them to cvcpkg.org's public `cvc` org needs Joe's OK at that step, after a
         dry-run pack reports each package's size and contents.
-  - **V11b–V11d, if it goes:**
-    - V11b: the EM material classification as a `cvc::volume` job, useful beyond CT, with each
-      cluster's role found from the data rather than by a fixed index;
-    - V11c: the lung, heart and artery segmentation and the detection, as resumable steppers whose
-      results are label volumes and a candidate list on the state tree, with an A/B against V11a's
-      outputs;
-    - V11d: `volume/pe_detection.ari` with a demo that loads a FUMPE package by `cvcpkg://`, and
-      arirov's window for it. That window is new function, since VolumeRover2 never had one.
+  - **V11a result (2026-11-28):** [PEDETECTION-FEASIBILITY.md](PEDETECTION-FEASIBILITY.md).
+    - It builds with MSVC and runs in 4–6 minutes per scan.
+    - As written, it fails on five FUMPE scans. The EM step finds 11–12 clusters, the fixed
+      indices then pick soft tissue as "vessels", and three runs crash on legacy bugs.
+    - With the ranges set by hand, as the 2006 runs did, every run finishes. The lungs are good,
+      the artery tree mostly fails, and detection hits 1 of 8 clot regions with 12 false
+      positives.
+    - The report recommends stopping V11c–V11d as a port, and doing V11b only on its own merits.
+    - **Joe's answer, 2026-11-28** (asked "Stop PEDetection at V11a, as the report recommends?"):
+      "Stop, but do V11b". V11c and V11d are stopped. If PE detection is wanted later, it starts
+      from a current method with a public benchmark (FUMPE, CAD-PE), not from this code.
+    - For the data packages:
+      - the case archives open with libarchive (Windows' bsdtar);
+      - the scans are uncompressed DICOM (512×512, 1–1.5 mm slices), stored feet first in
+        InstanceNumber order;
+      - each mask is a MATLAB v5 `Mask` array (uint8, rows × columns × slices), in the same order;
+      - `tools/pedetection-goldens/run_pedetection.py prepare` reads both, with pydicom and scipy
+        from cvcpkg.
+  - **V11b (goes, Joe 2026-11-28):** the EM material classification as a `cvc::volume` job, useful
+    beyond CT, with each cluster's role found from the data rather than by a fixed index:
+    - the EM and its initialisation ported (about 2k lines), not the indices;
+    - a resumable job, a `cvc` CLI command, a DSL intrinsic and a pycvc binding, on wasm too;
+    - a `volume/` component once CC1 merges, or a panel from PP1's parameter table;
+    - an A/B against the legacy EM (`tools/pedetection-goldens`) on the five FUMPE cases, saying
+      where the data-driven roles differ from the hand-set ranges;
+    - a demo (Joe 2026-11-28: "the tissue classifier is still useful, we can make a demo with
+      that"). Its `data:` block loads a FUMPE case by `cvcpkg://cvc/fumpe-pat001` (or the case that
+      shows best) and runs the classifier. It shows the material labels over the CT (lungs, soft
+      tissue, contrast-filled vessels, bone), with the expert clot mask as an optional overlay. It
+      works in the wasm app with no data bundled, and its golden image is not a patient scan
+      without Joe's OK.
+  - **V11c and V11d: stopped** (Joe 2026-11-28). They were the lung, heart and artery
+    segmentation and the detection as resumable steppers, and `volume/pe_detection.ari` with
+    arirov's window. V11b's demo takes the place of V11d's PE demo.
   - It is research code. Its component and docs say it is not for clinical use.
 
 ---
@@ -660,6 +694,58 @@ DSL from it. **PP1** adds one more generator: a parameter table's widget list as
 generated panel, with its run and stop buttons and its result picker added by hand. That makes the
 windows in §5 and §6 small. The jobs window is `jobs.ari`, planned by the TexMol plan's J1.
 
+**Built** (PP1, transfix/libcvc#1620):
+- **The generator.** `cvc::param_panel_ari<P>(spec)` (`inc/cvc/core/param_panel.h`) sits beside
+  `params_markdown<P>()`. A table becomes a file with these units:
+  - `<stem>_params`: the widgets alone, a group;
+  - `<stem>_panel`: a window holding them, with a `before` slot above and an `after` slot below for
+    a port's run and stop buttons and its result picker;
+  - `<stem>_<group>_params` for each group of dotted fields (volume_grid's `slice.*`), so a window
+    can show one group at a time, as V0's filter window does with each filter's fields.
+
+  All take `keys`, the key root the fields sit under, and the window also takes `title` and `id`.
+  Each widget binds `{keys}.<field>`, the key `params_to_state` and `params_from_state` use. `keys`
+  is one arg rather than `node` plus a prefix because a table can sit under more than one node:
+  `tile_params` is contour_lab's `tiler.*` and volume_grid's `grid.tile.*`.
+- **The widgets.**
+  - A bool is a `checkbox`.
+  - An enum is a `combo`: it shows the names in words and stores the names.
+  - A string or a list is an `input_text`.
+  - An int is a `slider_int` over a range of at most 1000, and an `input_int` otherwise.
+  - A number is a `slider_float`, log when its range spans three decades above 0. A number whose
+    default is infinite (a threshold that is off) is an `input_text`, since no slider holds it.
+
+  The schema has no `input_float` and no slider step until SDK-5. So a number with an open end
+  gets a slider over a range made up from its default, and its tooltip says so. A slider over the
+  table's own range takes `range: key`, so it follows the key's `min` and `max` properties when a
+  node rewrites them.
+- **The shipped panels.**
+  - All 24 tables, every `cvc::param_table` in `inc/`, are at `src/cvc/ariadne/components/params/`,
+    served as `cvc://components/params/<stem>_panel.ari`. `params/INDEX.ari` is generated in CC1's
+    collection format.
+  - They are checked in, not generated at build time. The components directory is installed and
+    embedded in every wasm host as it is, so a build-time directory would need its own install and
+    embed lines in each host.
+  - `param_panel_test` fails when a file is not what the generator writes, and when a table in
+    `inc/` has no panel. `CVC_WRITE_PARAM_PANELS=1` writes them again.
+- **pycvc:** `P.ari_panel(stem, keys, title)` on every wrapped params struct.
+- **Tests.** `param_panel_test` is a port test, so it runs natively and as wasm-mt under node. The
+  ports lane now installs yaml-cpp, so the loading cases run there too. It checks that:
+  - every panel loads clean, as a window and inside a window of one's own with its slots filled,
+    each field bound in table order, and each group unit alone;
+  - an edit in each kind of widget writes its key, and `params_from_state` reads it;
+  - a state change shows in the widgets;
+  - the seeded segmentation panel drives volume_grid's keys, and its range follows the keys'
+    properties;
+  - two apps do not share a panel's state.
+- **Left.**
+  - V0's three filters arrive as fields of `volume_filter_params`, so their panel only needs
+    writing again. V1's `tight_cocone_params` joins the list. In both cases whichever PR lands
+    second does it.
+  - The open-ended number sliders become `input_float` with SDK-5.
+  - A node that knows its data's range (volume_grid for the thresholds) can write `min` and `max`
+    on those keys, so their sliders follow the data.
+
 ### 7.6 Documentation fixes found on the way
 
 - ARIADNE_SHELL.md's status line ("Nothing in it is built").
@@ -676,13 +762,13 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | Phase | Size | What lands | Needs |
 |---|---|---|---|
 | CC1 Collections | S–M | §4.2: `volume/`, `mesh/` and `dev/` with forwarders at the old paths, per-collection `INDEX.ari`, the recursive test and globs, the resolver's containment check | — |
-| PP1 Parameter panels | S–M | §7.5's generator, with a test that every port's table yields a panel that loads clean | — |
+| PP1 Parameter panels | S–M | §7.5's generator, with a test that every port's table yields a panel that loads clean. *Built:* transfix/libcvc#1620, 24 panels in `cvc://components/params/` | — |
 | SDK-7 | L | `tree`, `table`, selection bound to state, in ImGui, FTXUI and tvision | — |
 | SDK-4 + open | M | `file_dialog`, `message_box`, modal windows, §7.4's open verb | — |
 | SDK-3, SDK-5 | M | Toolbar, status bar, shortcuts, icons; `input_float`, editable `combo` | — |
 | DT1 Dev tools | M | §7.3's state inspector and exec console in `dev/` | SDK-7, SDK-8, SDK-9 |
 | V0 Filter jobs | S | §2.4. Built | — |
-| V1 Tight Cocone | S–M | §2.4 | — |
+| V1 Tight Cocone | S–M | §2.4; built in #1625 (the volume path follows) | — |
 | V2 Curation | S | §2.4 | V1 |
 | V3 Super-secondary structures | S | §2.4 | V1, §9 item 3 |
 | V4 HLS surface | M | §2.4; also TexMol's T2 HLevelSet | — |
@@ -692,8 +778,9 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | V8 SecStruct | M | §2.4 | T5's component, §9 item 3 |
 | V9 Hex meshes | S–M | §2.4 | §9 item 3 |
 | V10 SDF2D | S | §2.4, when wanted | — |
-| V11a PEDetection feasibility | M | §2.4: the legacy build, runs on five FUMPE cases, a report; the DICOM and `.mat` readers and the per-case FUMPE data packages | — |
-| V11b–V11d PEDetection | L | §2.4 | V11a and Joe's go |
+| V11a PEDetection feasibility | M | §2.4: the legacy build, runs on five FUMPE cases, a report (done: [PEDETECTION-FEASIBILITY.md](PEDETECTION-FEASIBILITY.md)); the DICOM and `.mat` readers and the per-case FUMPE data packages | — |
+| V11b EM material classification | M | §2.4: a data-driven EM classifier job (Joe 2026-11-28: "Stop, but do V11b") | V11a |
+| V11c–V11d PEDetection | — | stopped (Joe 2026-11-28) | — |
 | T5b | S | T5's CLI, pycvc, intrinsics, `mesh_lab` request and components | CC1 |
 | M0b | L | M0 part 2 with the molecular scene nodes | — |
 | T1b | M–L | T1 part 2 | — |

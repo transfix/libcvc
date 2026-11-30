@@ -13,13 +13,19 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cvc/ariadne/avatar_sim.h>
 #include <cvc/ariadne/conference/room_avatar.h>
 #include <cvc/ariadne/conference/room_entities.h>
+#include <cvc/ariadne/conference/room_intrinsics.h> // room_join
 #include <cvc/ariadne/conference/room_scene.h>
 #include <cvc/ariadne/holon.h>
-#include <cvc/ariadne/holon_sync.h> // entity_playout
+#include <cvc/ariadne/holon_sync.h>  // entity_playout, world_replica, show_relay_seas
+#include <cvc/ariadne/loader.h>      // have_yaml
+#include <cvc/ariadne/scene_water.h> // the drawn sea's keyframe and time
+#include <cvc/ariadne/scene_world.h> // the replica's world
 #include <cvc/ariadne/section.h> // section_epoch, section_stamp
+#include <cvc/ariadne/world_rules.h> // register_world_block
 #include <cvc/core/app.h>
 #include <cvc/gl/CameraController.h>
 #include <cvc/gl/GeometryNode.h>
@@ -27,11 +33,14 @@
 #include <cvc/gl/LodGraphicsNode.h>
 #include <cvc/gl/SceneGraph.h>
 #include <cvc/gl/SceneRenderer.h>
+#include <cvc/gl/ariadne/extensions.h> // the water node, the world renderer
 #include <cvc/gl/ariadne/room_view.h>
 #include <cvc/lod/select.h>
 #include <cvc/physics/field.h> // a pool for the swimmer
 #include <cvc/state/state.h> // the relay's scene leaves, ingested by hand
 #include <cvc/volume/volume.h>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -815,6 +824,158 @@ int main() {
       run(avatar_intent{}, 120); // it stops stroking: treading water, though it still glides
       t = n ? n->getTransform() : nullptr;
       chk(t && t->GetElement(2, 2) > 0.95, "treading water, drawn upright again");
+    }
+  }
+
+  // ── the relay's world drawn: its island and its sea, the waves on the relay's (OW9e) ──
+  // A room whose relay runs a generated world and a water node: the client's world_replica builds
+  // them for its physics, and room_view draws them from it -- the island from the replica's own
+  // dataset of it, the sea over the terrain the replica's physics has -- while show_relay_seas
+  // keeps the drawn sea on the relay's keyframe and clock.
+  if (!cvc::ariadne::have_yaml()) {
+    printf("  SKIP  the relay's world drawn (no YAML in this build)\n");
+  } else {
+    namespace fs = std::filesystem;
+    cvc::app wapp;
+    cvc::gl::ariadne::register_cvcgl_extensions(wapp);
+    cvc::ariadne::register_world_block(wapp);
+    holon h(holon_role::client, cvc::ariadne::room_holon_config());
+    if (!h.physics()) {
+      printf("  SKIP  the relay's world drawn (no Jolt in this build)\n");
+    } else {
+      const fs::path dir = fs::temp_directory_path() / "cvcgl_room_view_ow9e";
+      fs::create_directories(dir);
+      const fs::path doc = dir / "isle.ari";
+      {
+        std::ofstream out(doc, std::ios::binary);
+        out << R"(meta: { name: isle, min_libcvc: "0.0.0" }
+scene:
+  physics: {}
+  nodes:
+    - node: isle
+      type: generated_world
+      seed: 5
+      half: 120
+      trees: 4
+      rocks: 2
+      buildings: 0
+      amp: 20
+      water_level: 0
+      water: 0
+      edge: shore
+      body: {}
+    - node: sea
+      type: water
+      world: isle
+      level: 0
+      swell_height: 0.5
+      body: {}
+)";
+      }
+      const std::string room = "isle";
+      {
+        rs::room_scene_env env = rs::default_scene_env(); // a sun for the sea to shade by
+        cvc::ariadne::SceneLight sun;
+        sun.id = "sun";
+        env.lights.push_back(sun);
+        rs::write_scene_env(wapp, room, env);
+      }
+      rs::write_room_world_source(wapp, room, {doc.string(), rs::file_sha256(doc.string())});
+      rs::room_join(wapp, room, "ann");
+      body_state feet;
+      feet.position = vec3{0.0, 0.0, 30.0};
+      cvc::ariadne::write_pose(wapp, room, "ann", feet, 100);
+      cvc::ariadne::world_replica world;
+      for (int i = 0; i < 10 && !world.ready(); ++i)
+        cvc::ariadne::client_pump(h, wapp, room, "ann", 1.0 / 60.0, nullptr, &world);
+      chk(world.ready(), "the replica builds the relay's document: " + world.status());
+      const cvc::ariadne::WaterRuntime *replica_sea =
+          world.world() ? world.world()->water("sea") : nullptr;
+      chk(replica_sea != nullptr, "its physics has the sea");
+      if (world.ready() && replica_sea) {
+        // The relay's sea: its third keyframe, published with what it has on.
+        rs::room_world_on on;
+        rs::room_water_sea s;
+        s.node = "sea";
+        s.keyframe = 3;
+        s.from_tick = 120;
+        s.from_speed = 6.0;
+        s.to_speed = 9.0;
+        s.to_dir = 0.3;
+        s.from_fetch = s.to_fetch = replica_sea->keyframe().to.fetch_m;
+        s.t0 = 1.0;
+        s.t1 = 4.0;
+        on.seas.push_back(s);
+        rs::write_room_world_on(wapp, room, on);
+
+        SceneGraph sg(wapp, "room_world");
+        SceneRenderer view(sg, 160, 120, /*offscreen=*/true, "main");
+        const std::string prefix = sg.getStatePrefix();
+        const std::string isle = room_view::world_node_id("isle");
+        const std::string sea = room_view::world_node_id("sea");
+        {
+          room_view rv(view, wapp, room, "ann", prefix);
+          const auto frame = [&](const cvc::ariadne::world_replica *w) {
+            cvc::ariadne::client_pump(h, wapp, room, "ann", 1.0 / 60.0, nullptr, &world);
+            cvc::ariadne::show_relay_seas(wapp, room, h, world, prefix); // as arigl does
+            rv.update(h, 1.0 / 60.0, w);
+          };
+          frame(nullptr);
+          chk(rv.world_ids().empty() && !sg.getGraphics(isle),
+              "without the replica, no world is drawn");
+          frame(&world);
+          frame(&world); // the sea's keys, seeded by the first, take the relay's
+          chk(sg.getGraphics(isle) != nullptr, "the island is drawn");
+          chk(sg.getGraphics(sea) != nullptr, "and its sea");
+          for (const std::string &w : rv.take_warnings())
+            printf("    warning: %s\n", w.c_str());
+          chk(rv.finish_world() == 1, "the island drawn all in, from the replica's dataset");
+          std::shared_ptr<cvc::gl::GraphicsNode> land = sg.getGraphics(isle);
+          chk(land && !land->getGraphicsChildren().empty(),
+              "its terrain and parts: " +
+                  std::to_string(land ? land->getGraphicsChildren().size() : 0) + " nodes");
+          std::shared_ptr<cvc::gl::GraphicsNode> water = sg.getGraphics(sea);
+          chk(water && water->getGraphicsChildren().size() >= 2, "the sea's near and far grids");
+          // In step: the drawn sea follows the relay's keyframe, which the replica's physics
+          // follows too, at the relay's time as the holon counts it.
+          cvc::ariadne::SceneNode drawn;
+          drawn.id = sea;
+          drawn.type = "water";
+          cvc::ariadne::SceneWaterKeyframe k;
+          chk(cvc::ariadne::scene_water_followed(wapp, drawn, prefix, k) && k.keyframe == 3 &&
+                  k.from_tick == 120 && k.to.speed_mps == 9.0 && k.t1 == 4.0,
+              "the drawn sea is the relay's keyframe");
+          const cvc::ariadne::SceneWaterKeyframe p = replica_sea->keyframe();
+          chk(replica_sea->following() && p.keyframe == k.keyframe && p.t0 == k.t0 &&
+                  p.to.dir_rad == k.to.dir_rad,
+              "the same keyframe the physics floats the holon on");
+          chk(cvc::ariadne::scene_water_time(wapp, prefix, -1.0) == h.clock().t(),
+              "drawn at the relay's time: " + std::to_string(h.clock().t()) + " s");
+          for (int i = 0; i < 3; ++i) {
+            frame(&world);
+            sg.processEvents();
+            view.render();
+          }
+          if (const char *png = std::getenv("CVCGL_ROOM_VIEW_PNG")) { // a look, by hand
+            const double eye[3] = {-150.0, -150.0, 90.0}, focal[3] = {0.0, 0.0, 0.0};
+            look(view, eye, focal);
+            view.renderer()->ResetCameraClippingRange();
+            frame(&world);
+            view.writePNG(png);
+          }
+          // A hosting document that draws the island itself keeps it: none drawn twice.
+          sg.addGraphics("isle");
+          frame(&world);
+          chk(!sg.getGraphics(isle) && !sg.getGraphics(sea),
+              "the document's own island is left to it, and its sea with it");
+          sg.removeGraphics("isle");
+          frame(&world);
+          chk(sg.getGraphics(isle) && sg.getGraphics(sea), "drawn again once it goes");
+        }
+        chk(!sg.getGraphics(isle) && !sg.getGraphics(sea), "teardown removes the world's nodes");
+      }
+      std::error_code ec;
+      fs::remove_all(dir, ec);
     }
   }
 

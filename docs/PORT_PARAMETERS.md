@@ -8,8 +8,9 @@ properties, the CLI flags, the pycvc keywords and the DSL dict keys. The tables 
 declarations printed by `cvc::params_markdown<P>()`, the generator that ships with
 `cvc::param_table`. They are not written by hand.
 
-**Generated** on 2026-11-27 from transfix/libcvc master at fc507d7e0. Each table is the
-generator's output exactly; the headings and the "Read by" lines are not generated.
+**Generated** on 2026-11-27 from transfix/libcvc master at fc507d7e0, and `tight_cocone_params`
+on 2026-11-28 with V1. Each table is the generator's output exactly; the headings and the "Read
+by" lines are not generated.
 `port_parameters_doc_test` ([`src/cvc/tests/port_parameters_doc_test.cpp`](../src/cvc/tests/port_parameters_doc_test.cpp))
 keeps them current: it checks each `### <struct>` table against `cvc::params_markdown<P>()`, and
 when a param_table changes it fails and prints the table to paste over the old one. A table added
@@ -19,6 +20,10 @@ floating `to_chars`. The wasm-mt build's libc++ has none, and there `format_doub
 ranges longer (`1000000000` for `1e+09`).
 
 pycvc prints the same table for the structs it wraps: `pycvc.skeleton_params.markdown()`.
+
+Each table is also an Ariadne panel, generated the same way: `cvc://components/params/<stem>_panel.ari`
+(`cvc::param_panel_ari<P>()`, [`param_panel.h`](../inc/cvc/core/param_panel.h)), with a widget per
+field bound to the keys below.
 
 **Columns.** *Range* is the field's `min .. max` (`1e+300` and `1e+09` are the table's stand-ins for
 no upper bound). An enum's choices follow its type. A list's default is written as the CLI and the
@@ -43,6 +48,7 @@ state key take it. An empty string default prints as two backticks.
 | [`volume_filter_params`](#volume_filter_params) | [`volume_filter.h`](../inc/cvc/volume/volume_filter.h) | `cvc::filter_volume` and its job, `cvc filter`, `volume.filter`, `pycvc.volume_filter_params`, the volume_filters component's keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 | [`pocket_tunnel_params`](#pocket_tunnel_params) | [`pocket_tunnel_params.h`](../inc/cvc/geometry/pocket_tunnel_params.h) | `cvc::pocket_tunnel` and its job (C++ only) |
 | [`secondary_params`](#secondary_params) | [`secondary_structures_params.h`](../inc/cvc/geometry/secondary_structures_params.h) | `cvc::find_secondary_structures` and its job (C++ only) |
+| [`tight_cocone_params`](#tight_cocone_params) | [`tight_cocone_params.h`](../inc/cvc/geometry/tight_cocone_params.h) | `cvc::tight_cocone`, `cvc cocone`, `cocone.tight`, `pycvc.tight_cocone_params`, the tight_cocone component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 
 The shared types' tables (`contour_read_params`, `contour_component`, `point_class_read_params`,
 `point_class`) are in [PORT_SHARED_TYPES.md](PORT_SHARED_TYPES.md).
@@ -282,3 +288,18 @@ branch, after the rest of this page.
 | `sheet_max_width` | number | `3` |  | 0 .. 1e+300 | sheets: the thickest polygon drawn |
 | `sheet_min_area` | number | `10` |  | 0 .. 1e+300 | sheets: a component of polygons smaller than this is never a sheet |
 | `sheet_count` | int | `2` |  | 0 .. 1e+09 | sheets: how many of the largest components are the sheets |
+
+## Tight Cocone
+
+### tight_cocone_params
+
+| Key | Type | Default | Unit | Range | Description |
+|---|---|---|---|---|---|
+| `robust` | bool | `0` |  |  | filter a noisy sample with Robust Cocone first |
+| `big_ball_ratio` | number | `0.0625` |  | 0 .. 1e+300 | Robust Cocone: a Delaunay ball is big when its squared radius exceeds this times a corner's mean squared nearest-neighbour distance |
+| `theta_if` | number | `0.08726646259971647` | rad | 0 .. 1.5707963267948966 | Robust Cocone: the angle below which a big ball meets the infinite one deeply |
+| `theta_ff` | number | `0.17453292519943295` | rad | 0 .. 3.141592653589793 | Robust Cocone: the angle below which two big balls meet deeply |
+| `cocone_phi` | number | `0.39269908169872414` | rad | 0 .. 1.5707963267948966 | Tight Cocone: half the cocone's opening angle around the surface |
+| `sharp_phi` | number | `2.0943951023931953` | rad | 0 .. 3.141592653589793 | Tight Cocone: facets meeting at more than this dihedral angle make a sharp edge (a constant in the legacy library) |
+| `flat_phi` | number | `1.0471975511965976` | rad | 0 .. 1.5707963267948966 | Tight Cocone: the normal deviation allowed between cocone neighbours of a flat point |
+| `flatness_ratio` | number | `1.44` |  | 0 .. 1e+300 | Tight Cocone: the squared thinness factor of a flat point |

@@ -718,6 +718,53 @@ thing: the scene's time.) **Guide:** §5.22.
 Whether the tray shows the bell for the host's notification feed: `true`, `false`, or `always`
 (shown even when the feed is empty). **Guide:** §5.24.
 
+#### `main_window:`
+
+**Schema:** `$defs/main_window`. **When:** load step 7; read and drawn each frame, before the menu
+bar.
+
+What the main window shows behind every window: `show:` is `scene` (the default), `image`, `video`,
+`color` or `gradient`. Images and videos take a `fit:` (`cover`, `contain`, `fill`, `tile`,
+`center`); a gradient takes `colors:` and an `angle:`. With `bind:`, each field is a leaf of that
+state subtree and the literal fields are its defaults; `override:` (`never`, `ask`, `always`)
+answers an application's request to take the main window over. A host draws what its capabilities
+allow and shows the colour in place of the rest. Only the outermost document's counts: a
+fragment's warns and is ignored. **Guide:** §5.31.
+
+#### `front:`
+
+**Schema:** `$defs/document/properties/front`. **When:** load step 7; read each frame.
+
+The state key that names the application in the main view (its mount id), empty for none. It is
+written by a granted `(app-request-view "main")`, by `(app-view ...)`, by the application menu's
+*Show in the main view* and *Show in a window*, by a `load:`'s `view: main` and a `mounts:` entry's
+`view`, and emptied by Escape held for a second. It names only an open application whose scene the
+host draws: any other is emptied at the next frame, the reason posted. That application's scene
+is drawn in the main view, in place of the document's and of the main window. Only the outermost
+document's counts. **Guide:** §5.31, §6.8.
+
+#### `contributes:`
+
+**Schema:** `$defs/contributes`. **When:** load step 7 (a fragment's when it is mounted); its pages
+are drawn each frame while it runs, its items with the menus they join.
+
+What a document adds to the document that loads it. `settings:` lists pages (`page:`, `section:`,
+and `children:` or a `root:` for a settings editor), drawn where that document places an
+`app_settings:` widget while this one runs and holds `extend.settings`, bound in its own scope.
+`menus:` lists items by the title of the menu they join, with `extend.menubar`, and
+`context_menus:` items by the id of the right-click menu they join, with `extend.context_menu`;
+each runs in the contributing document's scope. A document running alone lists its own pages in
+its own `app_settings:` and adds its items to its own menus. **Guide:** §5.31, §6.3, §5.30.
+
+#### `shares:`
+
+**Schema:** `$defs/shares`. **When:** load step 7; its holes planted as each mount is drawn.
+
+The settings the documents it loads may reach, `settings: { name: key }`: a mount holding
+`access.settings` finds each at `host.settings.<name>`, read-only with `access.settings.read`. A
+reader MUST refuse a key that is empty, app-root-absolute or an expression, and one at or above
+the key `main_window:` reads `override` from. **Guide:** §6.3.
+
 ### 8.5 The scene
 
 These blocks are read in load step 9 and realized in start step 8, by a host that draws scenes.

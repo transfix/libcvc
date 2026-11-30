@@ -239,6 +239,14 @@ catalog:
     args: { id: card, avatar: "", avatar_auth: "", avatar_size: 40, title: "", subtitle: "", time: "", body: "" }
     slots: [media, actions]                # widget lists the include site supplies (§6.1)
     note: "not a window: include it in a document's own window, once per item of a repeat: (id: post_{i})"
+  - component: paged_table
+    file: paged_table.ari
+    unit: paged_table
+    binds: "<prefix>.{table}.* (sort, offset, page_size, count, total, rows.<i>, all, held) and a page cache's <prefix>.<cache>.* (size, ttl, use, meta: its slots and their keys as one JSON value, pages.<n>)"
+    for: "a type: table's rows sorted, paged and cached, and its pager: rows the document holds sorted by the table's sort and paged into {table}.rows (table-set-rows, table-show, table-resort, table-turn), or a server's pages kept in an LRU page cache with a time to live (table-cache-init, -key, -get, -put, -has, -drop, -clear)"
+    args: { table: table, on: "nil", prev: "< Prev", next: "Next >" }   # defaults
+    slots: [table]                         # the document's own type: table (§6.1)
+    note: "not a window: include it in a document's own window, the type: table in its table slot. The functions come with the import, so a document may use them without the unit"
   - component: chat
     file: chat.ari
     unit: chat
@@ -354,7 +362,7 @@ catalog:
   - component: shell
     file: shell.ari
     document: true                         # run it, not import it: it has no unit
-    binds: "<prefix>.shell.{apps,catalog,catalog_uris,allow}.*, <prefix>.data.catalog (its --catalog), <prefix>.includes.<id> (each application's own state)"
-    for: "a document of its own, not a unit: runs a catalog of .ari documents as applications on demand, with an Apps menu, a Launcher window, a mounts: slot and the Processes window (docs/roadmap/ARIADNE_SHELL.md, SH1; docs/ARIADNE.md §6.8)"
-    args: { catalog: "a gallery.json-format catalog (required)", open: "catalog slugs to open at start" }
-    note: "ari run cvc://components/shell.ari --catalog <prefix>/share/libcvc-examples/ariadne/documents/shell_apps.json"
+    binds: "<prefix>.shell.{apps,catalog,catalog_uris,others,allow}.*, <prefix>.data.catalog (its --catalog), <prefix>.includes.<id> (each application's own state)"
+    for: "a document of its own, not a unit: runs a catalog of .ari documents as applications on demand, with an Apps menu (each with its icon, and the applications opened from elsewhere under a separator), a Launcher window, a mounts: slot and the Processes window (docs/roadmap/ARIADNE_SHELL.md, SH1 and SH10; docs/ARIADNE.md §6.8)"
+    args: { catalog: "a gallery.json-format catalog (required)", open: "what to open at start: catalog slugs, or documents (an absolute path or a URI)" }
+    note: "ari run cvc://components/shell.ari --catalog <prefix>/share/libcvc-examples/ariadne/documents/shell_apps.json; arigl --shell"

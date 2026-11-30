@@ -11,12 +11,14 @@
 //   delegate.pointer    its on_pointer: runs for the pointer over its own windows
 //   delegate.signals    its on_signal: runs for the signals passed on to it; a list
 //                       ({delegate.signals: [SIGTERM, SIGHUP]} in grants:) limits which
-//   extend.menubar      it may add items to the parent's menus (SH9)
+//   extend.menubar      it may add items to the parent's menus (contributes: menus:)
 //   extend.tray         its tray icons join the parent's tray
-//   extend.context_menu it may add items to the parent's right-click menus (SH9)
-//   extend.settings     its settings are a page of the parent's Settings window (SH9)
-//   access.settings     it reads and writes the settings the parent shares (SH9);
-//   access.settings.read  ... reads only
+//   extend.context_menu it may add items to the parent's right-click menus (contributes:
+//                       context_menus:)
+//   extend.settings     its settings are a page of the parent's Settings window (SH18)
+//   access.settings     it reads and writes the settings the parent shares (shares:), at
+//                       host.settings.<name>; a list ({access.settings: [theme]}) limits which;
+//   access.settings.read  ... reads only (a list of its own limits which it reads)
 //   request.main_view   it may ask to be shown in the main view (SH6)
 //   request.open        it may ask its shell to open a document as the shell's own (SH14)
 //   net.origin          it reaches the network origins it names in requires:
@@ -32,7 +34,13 @@
 // - With no grants:, a mount is granted the defaults, [extend.tray, extend.settings]; `deny:`
 //   takes tokens away, and `grants: []` gives nothing. A mounts: slot's grants: is the most any
 //   of its applications may get, and an entry's own `grants` picks from it. A mount grants its own
-//   mounts only what it holds itself, so a grant never widens down the tree.
+//   mounts only what it holds itself, so a grant never widens down the tree. The outermost
+//   document passes on every token it grants, request.* and access.* included: it is the one that
+//   answers them.
+// - A mounts: slot may put tokens to the user instead: `grants: { grant: [...], ask: [...] }`.
+//   An asked token the document asks for is held once the user allows it (the Runtime adds it to
+//   what it grants); until then it is `asking`, and a required one holds the application back
+//   (`waiting`) rather than refusing it.
 //
 // Pure functions over plain data: the loader works out a static load:'s grants, the Runtime a
 // mounts: entry's, and both hand the result to the mount (Widget::grants).
@@ -78,38 +86,61 @@ struct GrantSet {
   // scheme://host[:port]).
   bool every_origin = true;
   std::vector<std::string> origins;
+  // access.settings covers every name the granting document shares, or only `settings` (its
+  // shares: names); access.settings.read, likewise `read_settings`.
+  bool every_setting = true;
+  std::vector<std::string> settings;
+  bool every_read_setting = true;
+  std::vector<std::string> read_settings;
+  // ARIADNE_SHELL.md 4.5 the tokens a mounts: slot puts to the user (`grants: { ask: [...] }`):
+  // not granted until the user allows them.
+  std::set<std::string> ask;
 
   bool has(const std::string &token) const { return tokens.count(token) != 0; }
+  bool asks(const std::string &token) const { return ask.count(token) != 0; }
   bool covers_signal(const std::string &signal) const;
   bool covers_origin(const std::string &origin) const;
+  bool covers_setting(const std::string &name) const;      // access.settings
+  bool covers_read_setting(const std::string &name) const; // access.settings.read
   bool operator==(const GrantSet &) const = default;
 };
 
 // A `grants:` list, an item at a time, as the loader reads one from a document and the Runtime
 // from a mounts: entry: a token, or a token with what it covers ({delegate.signals: [SIGTERM]},
-// {net.origin: [https://api.example.org]}). A bare token covers everything; a list limits it.
+// {net.origin: [https://api.example.org]}, {access.settings: [theme]}). A bare token covers
+// everything; a list limits it.
 class GrantBuilder {
 public:
   // Add one item: "" when it was added, else why not (not a grant token; a list on a token that
   // takes none; an origin that is not an http(s) origin, which is left out).
   std::string add(const std::string &token, const std::vector<std::string> *covers = nullptr);
+  // Put one token to the user (a mounts: slot's `grants: { ask: [...] }`): "" when it was added,
+  // else why not (not a grant token). An asked token covers everything the document asks for.
+  std::string ask(const std::string &token);
   GrantSet take() const;
 
 private:
   GrantSet g_;
   bool bare_signals_ = false, listed_signals_ = false;
   bool bare_origins_ = false, listed_origins_ = false;
+  bool bare_settings_ = false, listed_settings_ = false;
+  bool bare_read_settings_ = false, listed_read_settings_ = false;
 };
 
 // The defaults (default_grants()), as a GrantSet.
 GrantSet default_grant_set();
 
-// `granted` minus every token in `deny`.
+// `granted` minus every token in `deny`, granted or asked.
 GrantSet deny_tokens(GrantSet granted, const std::vector<std::string> &deny);
 
 // `granted` narrowed to `pick` (an entry's own grants, picked from its slot's): the tokens in
-// both. A token in `pick` the slot does not grant is left out.
+// both, and the asked tokens in both. A token in `pick` the slot does not grant is left out.
 GrantSet pick_tokens(GrantSet granted, const std::vector<std::string> &pick);
+
+// `granted` with the user's answers to its asked tokens (ARIADNE_SHELL.md 4.5): an allowed one is
+// granted, a denied one is neither granted nor asked any more, an unanswered one stays asked.
+GrantSet answer_asks(GrantSet granted, const std::set<std::string> &allowed,
+                     const std::set<std::string> &denied);
 
 // One mounted document's asks and grants, worked out where it is mounted, and what it may run
 // for them. Carried on its mount (Widget::grants).
@@ -128,6 +159,17 @@ struct MountGrants {
   // What it requires and was not granted, each named for the refusal ("delegate.keys", or
   // "net.origin https://api.example.org"). Not empty: the mount is refused.
   std::vector<std::string> refused;
+  // access.settings, when held: the shared names it writes, every one or these; and the ones it
+  // reads with access.settings.read (held through an access.settings grant: the same names).
+  bool every_setting = true;
+  std::vector<std::string> settings;
+  bool every_read_setting = true;
+  std::vector<std::string> read_settings;
+  // ARIADNE_SHELL.md 4.5 what it asks for that its slot puts to the user and the user has not
+  // answered yet, in the order it asks; `waiting` the required ones among them, which hold it back
+  // until the user answers (not empty: it does not run yet).
+  std::vector<std::string> asking;
+  std::vector<std::string> waiting;
 
   // Its input and signals (docs/ARIADNE.md §6.3), kept when it holds the token for them.
   std::string on_key;
@@ -137,16 +179,30 @@ struct MountGrants {
 
   bool holds(const std::string &token) const { return held.count(token) != 0; }
   bool takes_signal(const std::string &signal) const;
+  // A shared setting it writes (access.settings, covering `name`), and one it reaches at all
+  // (that, or access.settings.read covering it).
+  bool writes_setting(const std::string &name) const;
+  bool reaches_setting(const std::string &name) const;
 };
 
-// `granted` bounded by `parent`, what the loading document holds (null: it is the outermost
-// document, running alone): a token it does not hold is not passed on, delegate.signals covers no
-// signal it does not take, and net.origin no origin it does not reach.
+// `granted` bounded by `parent`, what the loading document holds: a token it does not hold is not
+// passed on, delegate.signals covers no signal it does not take, and net.origin no origin it does
+// not reach. Null `parent` (the outermost document, running alone) passes on all of `granted`,
+// request.* and access.* included: it is the document that answers them. What it asks the user
+// for (GrantSet::ask) is bounded the same way.
 GrantSet bound_grants(GrantSet granted, const MountGrants *parent);
 
 // A mount's grants from what it is granted (already bounded) and what it asks for (its
-// requires:): held, signals, net_origins and refused. The input fields are left empty.
+// requires:): held, signals, net_origins, settings, refused, asking and waiting. The input fields
+// are left empty.
 MountGrants hold_grants(const GrantSet &granted, const std::vector<HostRequirement> &asks);
+
+// ARIADNE_SHELL.md 4.5 `g` with the tokens the user withdrew taken off (Permissions...): not
+// held, and what they let it run gone with them (its on_key: and keys: with delegate.keys, its
+// on_pointer: with delegate.pointer, its on_signal: with delegate.signals, its origins with
+// net.origin). Withdrawing access.settings leaves access.settings.read held when it asked for that
+// too.
+MountGrants withdraw_tokens(MountGrants g, const std::set<std::string> &withdrawn);
 
 // An origin as a network policy writes it (cvc::net::parse_origin_spec(origin)->str()):
 // scheme://host[:port], scheme and host lower case, a default port (80 for http, 443 for https)

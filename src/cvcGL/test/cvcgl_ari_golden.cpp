@@ -116,6 +116,9 @@ const GoldenCase kCases[] = {
     // Click "File" on the menu bar: the dropdown opens on the press and stays open.
     {"menus",
      {{1, 22.0f, 10.0f, -1, false}, {2, 22.0f, 10.0f, 0, true}, {3, 22.0f, 10.0f, 0, false}}},
+    // Click "Apps" the same way: its applications' icons, scaled to the line, and letter tiles.
+    {"app_icons",
+     {{1, 22.0f, 10.0f, -1, false}, {2, 22.0f, 10.0f, 0, true}, {3, 22.0f, 10.0f, 0, false}}},
     // Rest over the "Reset" button: its tooltip shows (no hover delay on the backend's tooltips).
     {"widgets", {{1, 52.0f, 391.0f, -1, false}}}, // under the Windows menu bar (§5.9)
     // Right-click the card (button 1, ImGui's right): its menu opens on the release and stays open.
@@ -308,6 +311,15 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
     injectPointer(ui, gc, f);
 #endif
     rt.step(kDt);
+  }
+  // A picture still loading (an image:, a menu item's icon, fetched on the app's pool) changes the
+  // frame when it lands: step on until none is (Runtime::media_stale). A document with none takes
+  // no frames here; the ceiling is a hang guard.
+  {
+    const auto start = std::chrono::steady_clock::now();
+    while (rt.app_runtime().runtime().media_stale() &&
+           std::chrono::steady_clock::now() - start < std::chrono::seconds(10))
+      rt.step(kDt);
   }
   // ImGui's GL backend initialises at a first render. Where it cannot (VTK fell back to EGL with
   // no X display, which imgui's GLX-based loader cannot reach) nothing here can be tested.

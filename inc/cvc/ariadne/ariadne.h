@@ -434,6 +434,21 @@ public:
   // Whether a scene adapter realizes this document's scene: (the gl.scene capability). AppRuntime
   // sets it from its SceneAdapter.
   void set_scene_capable(bool on);
+  // docs/roadmap/ARIADNE_SHELL.md 4.14: whether the main window shows the host's main view (the
+  // document's scene) now: true without a main_window: block, or while it says `show: scene`, and
+  // false while an application's scene is in front (front_scene). Read from the state tree when
+  // called, so a host asks before it draws the frame (AppRuntime tells its SceneAdapter, which
+  // stops drawing a main view nothing would see).
+  bool main_window_shows_scene();
+  // docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): the front application, the one the document's front:
+  // key names, as its sub-prefix, while it is open and has a scene this host can show (gl.scene);
+  // "" otherwise. AppRuntime has its scene adapter draw that scene in the main view
+  // (SceneAdapter::show_front) and marks it there (<sub>.ariadne.scene is "main").
+  std::string front_scope() const;
+  // ... while the host draws it in the main view (its <sub>.ariadne.scene is "main"): the main
+  // window then draws nothing (ariadne.main_window.shows is "front"), keys and the pointer over the
+  // main view go to it, and Escape held for a second sends it back to its window.
+  std::string front_scene() const;
   // Whether that adapter's renderer runs the GLSL a document gives its scene (the gl.scene.shaders
   // capability; SceneAdapter::runs_shaders). AppRuntime sets it with set_scene_capable().
   void set_scene_shaders(bool on);
@@ -523,6 +538,7 @@ public:
   struct MountState {
     std::string as, scope, uri, canonical, principal, refused;
     bool mounted = false;
+    bool fetching = false; // ARIADNE_SHELL.md 4.12 (SH13) a link's document is on its way
     MountBudget budget;
     std::uint64_t steps = 0;
     double time = 0.0;

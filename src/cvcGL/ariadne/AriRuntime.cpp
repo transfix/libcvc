@@ -161,10 +161,41 @@ public:
   // what to do before a mount's viewports go (its views go first: a mirror's source cannot be
   // removed under it). AriRuntime sets both to its SceneViews'.
   void set_view_hooks(std::function<bool(const std::string &)> drawn,
-                      std::function<void(const std::string &)> drop) {
+                      std::function<void(const std::string &)> drop,
+                      std::function<void(const std::string &)> front = {}) {
     drawn_ = std::move(drawn);
     drop_views_ = std::move(drop);
+    front_views_ = std::move(front);
   }
+
+  // ARIADNE_SHELL.md 4.4 (SH6) mount `id`'s scene in the main view: its own viewport, which its
+  // scene window draws into a texture, drawn into the window's frame instead (the views place it:
+  // SceneViews::set_front), and the main view's interactor steering that viewport's camera
+  // (<sub>.viewers.main.camera). Nothing else moves: the same renderer, graph, world and camera.
+  bool show_front(const std::string &id) override {
+    if (id == front_)
+      return true;
+    if (!front_.empty()) { // the one in front goes back to its window
+      cam_->setInputTarget(nullptr);
+      front_.clear();
+      if (front_views_)
+        front_views_(std::string());
+    }
+    if (id.empty())
+      return true;
+    const auto it = mounts_.find(id);
+    if (it == mounts_.end() || view_->isClosed())
+      return false;
+    ViewportManager &vm = view_->viewportManager();
+    if (!vm.hasViewport(it->second->anchor))
+      return false;
+    front_ = id;
+    cam_->setInputTarget(&vm.viewport(it->second->anchor).camera());
+    if (front_views_)
+      front_views_("mount:" + id);
+    return true;
+  }
+  const std::string &front() const { return front_; }
 
   bool realize_mount(const std::string &id, const ari::Scene &scene,
                      const std::vector<ari::Scene> &scenes, const std::string &sub_prefix,
@@ -246,6 +277,8 @@ public:
     const auto it = mounts_.find(id);
     if (it == mounts_.end())
       return;
+    if (id == front_)
+      show_front(std::string()); // the main view lets go of its camera before it goes (4.4)
     if (drop_views_)
       drop_views_("mount:" + id); // its views first: a mirror's source cannot go under it
     MountedScene &m = *it->second;
@@ -398,6 +431,15 @@ public:
     save_view(sg);
     sg.setDiagnosticChromeVisible(false);
     chromeHidden_ = true;
+  }
+
+  // ARIADNE_SHELL.md 4.14 the document's main window covers the main view, or shows it again: its
+  // renderer stops drawing and the camera stops taking the pointer, while the scene stays realized
+  // and its world runs on (the other views of it still draw, from renderers of their own).
+  void show_main_view(bool on) override {
+    if (vtkRenderer *r = view_->renderer())
+      r->SetDraw(on ? 1 : 0);
+    cam_->setPointerEnabled(on);
   }
 
   const RealizedScene *realized() const { return haveScene_ ? &realized_ : nullptr; }
@@ -597,6 +639,8 @@ private:
   std::map<std::string, std::unique_ptr<MountedScene>> mounts_; // by id (the sub-prefix)
   std::function<bool(const std::string &)> drawn_;              // set_view_hooks
   std::function<void(const std::string &)> drop_views_;
+  std::function<void(const std::string &)> front_views_;
+  std::string front_; // show_front: the mount in the main view ("" none)
   // D3: the main scene's world on a worker (set_world_thread), declared after realized_ so it goes
   // first; realize() and clear() stop it before they replace the scene.
   bool world_thread_ = false, world_thread_tried_ = false;
@@ -712,7 +756,8 @@ AriRuntime::AriRuntime(SceneRenderer &view, CameraController &cam, ImGuiOverlay 
     views_->set_mount_lookup(
         [adapter](const std::string &scope) { return adapter->mount_at(scope); });
     adapter->set_view_hooks([v](const std::string &key) { return v->scene_drawn(key); },
-                            [v](const std::string &key) { v->drop_scene(key); });
+                            [v](const std::string &key) { v->drop_scene(key); },
+                            [v](const std::string &key) { v->set_front(key); });
   }
   {
     cvc::ariadne::Runtime *r = &app_rt_.runtime();
@@ -755,6 +800,7 @@ AriRuntime::~AriRuntime() {
   if (overlay_)
     overlay_->setDrawCallback([] {});
   app_rt_.runtime().set_main_view_pick({}); // it picks through views_
+  static_cast<GlSceneAdapter *>(scene_.get())->show_front(std::string()); // the main camera's own
   views_->clear(); // the viewports, while the view they are in is still the host's
   static_cast<GlSceneAdapter *>(scene_.get())->set_view_hooks({}, {}); // no views from here on
 }
@@ -984,6 +1030,17 @@ const RealizedScene *AriRuntime::realized() const {
 
 std::vector<const RealizedScene *> AriRuntime::mounted_scenes() const {
   return static_cast<const GlSceneAdapter *>(scene_.get())->mounted_scenes();
+}
+
+cvc::gl::SceneGraph *AriRuntime::focused_scene() {
+  const std::string p = prefix();
+  const std::string rel =
+      ari::read_or<std::string>(app_, ari::resolve_bind(p, "ariadne.scene_focus"), std::string());
+  if (!rel.empty())
+    if (const GlSceneAdapter::MountedScene *m =
+            static_cast<const GlSceneAdapter *>(scene_.get())->mounted(ari::resolve_bind(p, rel)))
+      return m->sg.get();
+  return &view_->scene();
 }
 
 std::vector<std::string> AriRuntime::take_warnings() { return app_rt_.take_warnings(); }
