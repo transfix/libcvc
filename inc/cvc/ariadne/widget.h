@@ -819,6 +819,21 @@ inline Widget::~Widget() {
 // is whether its applications' worlds keep stepping while their scenes are drawn nowhere, where an
 // entry's own `background` says nothing (ARIADNE_SHELL.md 4.4); both empty: run.
 struct GrantSet; // grants.h
+// ARIADNE_SHELL.md 4.12, 4.13 (SH14) a mounts: slot's `opening:`: how it opens a document from a
+// file or the network (a `file:` or `remote:` principal). `bind` names the subtree the settings
+// are read from each time one opens (the shell's shell.settings.opening); the literal fields are
+// the defaults for the leaves it does not hold. A slot without `opening:` opens as SH1 to SH13
+// built it: no sheet, no badge, nothing refused for being unsigned.
+//   open             any (any file or link) | catalog (only the catalog's applications)
+//   ask              1: the sheet comes before every such document, not only one that asks more
+//   refuse_unsigned  1: an unsigned one is not opened
+//   trusted.<i>      the publishers the user chose to always trust: {publisher, key, asks}
+struct OpeningSpec {
+  std::string bind;
+  std::string open = "any";
+  bool ask = false;
+  bool refuse_unsigned = false;
+};
 struct MountsSpec {
   std::vector<std::string> allow;
   std::string allow_bind;
@@ -830,6 +845,8 @@ struct MountsSpec {
   // ARIADNE_SHELL.md 4.5 its `grants:` with its `deny:` applied: the most any of its applications
   // may get, an entry's own `grants` picking from it. Null: the defaults.
   std::shared_ptr<const GrantSet> grants;
+  // 4.12 (SH14) its `opening:`; null: none.
+  std::shared_ptr<const OpeningSpec> opening;
 };
 
 // docs/roadmap/ARIADNE_SHELL.md 4.14 one page a document's `contributes: settings:` adds to the
