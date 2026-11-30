@@ -386,6 +386,12 @@ async function startChrome() {
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     '--no-first-run', '--no-default-browser-check', '--no-sandbox',
     '--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--ignore-gpu-blocklist',
+    // Chrome 158 and 159 on Linux: the sampling heap profiler, which Chrome turns on in a random
+    // few of its sessions, unwinds a stack by its frame pointers, and from a WebAssembly JSPI
+    // stack (these pages' main runs on one) it scans past the stack's top into its guard page and
+    // the renderer dies of a SIGSEGV (crbug.com/558415432). Chromium main@{#1753072}, in Chrome
+    // 160, turns this guard on by default on Linux; this turns it on in the Chromes before.
+    '--enable-features=StackScanMaxFramePointerToStackEndGap',
     '--window-size=1024,768', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']});
   const stderr = [];
   let partial = '';
@@ -1156,13 +1162,14 @@ async function runCase(c, mayRetry) {
   return {ok, v};
 }
 
-// Now and then a renderer of this headless Chrome dies of a SIGSEGV about a second into a page
-// that loads ariglx's module (the build with Python): in about one run in ten, in CI and in loops
-// of this smoke alike, with nothing on stderr but the crash handler's. It was the "[timeout]" this
-// smoke used to report, a dead page polled for three minutes. A Chrome that has had one is more
-// likely to have more, and the next Chrome is as healthy as any. So a case whose renderer died
-// is run once more in a fresh Chrome, and the run says so (an Actions warning in CI); a second
-// death fails it.
+// Now and then a renderer of this headless Chrome died of a SIGSEGV about a second into a page
+// that loads ariglx's module (the build with Python), in about one run in ten, with nothing on
+// stderr but the crash handler's: Chrome 158-159's heap profiler scanning past the top of the
+// page's JSPI stack (see startChrome). Chrome draws which of its sessions profile, so a Chrome
+// that had one death had more and the next was as healthy as any. startChrome turns on Chrome's
+// guard against it. For a Chrome that does not know that switch, or a renderer that dies of
+// something else, a case whose renderer died is run once more in a fresh Chrome, and the run
+// says so (an Actions warning in CI); a second death fails it.
 let failures = 0;
 const reran = [];
 for (const c of cases) {
