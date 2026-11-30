@@ -76,6 +76,14 @@ struct channel_policy {
   bool quiet = false;                // advisory; the load-time lint owns the "relaxed" notices
   std::vector<std::string> declared; // channel names the document declared
   std::vector<std::string> global;   // declared app-root-globals (the '/'-escape allowlist)
+  // A sandboxed program's policy (a document from a file or the network, docs/roadmap/
+  // ARIADNE_SHELL.md 4.12): its principal, which names it in the refusal; "" = not sandboxed. Such
+  // a program names no '/'-global, and of the '#' channels, which are never scoped, only those
+  // `own_hash` accepts (its own tick, an async call's reply). A channel future it waits on must be
+  // one of those or under its own root. Every refusal is a PermissionError, whatever `enforce`
+  // says.
+  std::string sandbox;
+  std::function<bool(const std::string &channel)> own_hash;
 };
 
 // A per-DOCUMENT resource scope, threaded through intrinsics_context by a non-owning pointer. The
@@ -275,6 +283,13 @@ cvc::state &pinned_root(intrinsics_context *ctx);
 /// on the scheduler thread (the intrinsic path does that) and capture the string — never walk the
 /// tree off-thread.
 std::string resolve_channel_key(const std::string &root_path, const std::string &channel);
+
+/// The sandbox's check (channel_policy::sandbox) of a channel a program names to `verb`: `channel`
+/// as msg-* takes it, or, `resolved`, the scheduler key a channel future carries. Throws a
+/// PermissionError naming the channel and the principal when the sandbox does not allow it; a no-op
+/// for a context with no sandboxed policy.
+void enforce_sandbox_channel(const intrinsics_context *ctx, const std::string &channel,
+                             bool resolved, const char *verb);
 
 // §13.8 async park primitive — suspend the CURRENTLY-RUNNING process until a value is delivered on
 // scheduler channel `ch`, returning a nil placeholder that the scheduler's delivery

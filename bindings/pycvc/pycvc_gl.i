@@ -920,6 +920,12 @@ static PyObject *pycvc_gl_stream_stats(const cvc::gl::StreamStats &s) {
 %ignore cvc::gl::VolumeNode::getBoundingBox;
 %include "cvc/gl/VolumeNode.h"
 
+// A view's look on a volume (cvc/gl/VolumeLook.h), the optional last argument of
+// VolRenNode::viewProp and VolSliceNode::viewProp. It is a C++ type for the
+// Ariadne viewports, so SWIG only learns its name here: Python passes None (or
+// leaves the argument out) and gets the node's own look in that view.
+namespace cvc { namespace gl { struct VolumeLook; } }
+
 // ── VolRenNode: the cvc::volren software raycaster as a scene node ──────────
 // Derives from GeometryNode (already shared_ptr'd/director'd above); the volren
 // value types it takes (volume_settings/render_settings) come from pycvc_volren.i
@@ -1862,6 +1868,8 @@ def _typed_node(sg, name):
 %ignore cvc::gl::CameraController::setRenderer;
 %ignore cvc::gl::CameraController::setRenderWindow;
 %ignore cvc::gl::CameraController::attach;
+%ignore cvc::gl::CameraController::setInputTarget; // a raw controller the host keeps alive (SH6)
+%ignore cvc::gl::CameraController::inputTarget;
 %ignore cvc::gl::CameraController::setScene; // raw SceneGraph* — the viewer ctor sets it
 %ignore cvc::gl::CameraController::getPose;
 %ignore cvc::gl::CameraController::getUpAxis;

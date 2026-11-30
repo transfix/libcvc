@@ -11,6 +11,8 @@
 
 set(CVC_PORT_TESTS
   param_table_test
+  port_parameters_doc_test
+  param_panel_test
   result_job_test
   job_intrinsics_test
   tet_complex_test
@@ -18,6 +20,8 @@ set(CVC_PORT_TESTS
   skeleton_intrinsics_test
   pocket_tunnel_test
   secondary_structures_test
+  tight_cocone_test
+  tight_cocone_intrinsics_test
   contour_stack_test
   point_classes_test
   molecule_test
@@ -78,6 +82,13 @@ target_compile_definitions(pocket_tunnel_test PRIVATE
 target_compile_definitions(secondary_structures_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 
+# tight_cocone_test compares the TightCocone port with the legacy library's goldens the same way, and
+# tight_cocone_intrinsics_test loads the tight_cocone component from the source tree.
+target_compile_definitions(tight_cocone_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(tight_cocone_intrinsics_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+
 # segmentation_test compares the GenSeg port with the legacy library's goldens the same way, and
 # critical_points_test the paper mode with SegMed's.
 target_compile_definitions(segmentation_test PRIVATE
@@ -96,4 +107,13 @@ target_compile_definitions(tiler_test PRIVATE
 target_compile_definitions(molecule_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 target_compile_definitions(blur_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+
+# port_parameters_doc_test checks docs/PORT_PARAMETERS.md's tables against params_markdown<P>().
+target_compile_definitions(port_parameters_doc_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+
+# param_panel_test reads the shipped panels (src/cvc/ariadne/components/params) and the headers
+# whose tables make them from the source tree, and loads the panels through cvc://.
+target_compile_definitions(param_panel_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")

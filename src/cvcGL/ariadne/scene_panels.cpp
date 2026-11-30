@@ -16,7 +16,8 @@ namespace cvc {
 namespace gl {
 namespace ariadne {
 
-void register_scene_panels(ImGuiBackend &backend, SceneGraph &sg, StageLighting *rig) {
+void register_scene_panels(ImGuiBackend &backend, SceneGraph &sg, StageLighting *rig,
+                           std::function<SceneGraph *()> focused) {
   // The panel open-flags, shared by all three composites so the menu's ticks drive the panels. Held
   // in a shared_ptr captured by each draw fn, so they outlive as long as the backend holds them and
   // are freed when the widgets are re-registered / the backend is destroyed.
@@ -37,10 +38,12 @@ void register_scene_panels(ImGuiBackend &backend, SceneGraph &sg, StageLighting 
       });
 
   // The same items without the panel ticks, which do nothing in a document that places no panels:
-  // what a host puts in a menu of its own (arigl's Settings).
+  // what a host puts in a menu of its own (arigl's Settings). On the focused scene, when the host
+  // says which (an Ariadne shell application's, ARIADNE_SHELL.md 4.4).
   backend.register_widget(app, "scene_settings",
-                          [&sg](const std::string &, const cvc::ariadne::Widget &) {
-                            cvc::gl::ui::SceneMenuItems(sg, nullptr, nullptr);
+                          [&sg, focused](const std::string &, const cvc::ariadne::Widget &) {
+                            SceneGraph *on = focused ? focused() : nullptr;
+                            cvc::gl::ui::SceneMenuItems(on ? *on : sg, nullptr, nullptr);
                             return cvc::ariadne::CustomEdit{};
                           });
 

@@ -14,6 +14,7 @@
 // Widget tree from a .ari document; the state-tree layout, expressions, and the
 // full widget vocabulary follow the roadmap (docs/roadmap/CVCGL-UI-DSL-ROADMAP.md).
 
+#include <cvc/ariadne/app_icons.h>   // MenuIcons: a menu item's icon set (ARIADNE_SHELL.md 4.9)
 #include <cvc/ariadne/color_value.h> // ItemColor: a widget's colour (§5.26)
 #include <cvc/ariadne/value.h>       // Widget::props for a Kind::Custom widget
 #include <memory>
@@ -68,6 +69,8 @@ enum class Kind {
                   // an optional text, corner mark and tooltip; hover and click report the cell
   Mounts,         // on-demand mounts (docs/roadmap/ARIADNE_SHELL.md 4.2): one isolated mount per
                   // child of the state key at `bind`, loaded when it appears, freed when it goes
+  AppSettings,    // the settings pages the running applications add (ARIADNE_SHELL.md 4.14), of
+                  // the section in `bind` (applications | main_window), each in its own scope
   Table,          // a header row of columns (a click on a sortable one sorts by it) over rows of
                   // cells, one per column from its `children` with {i} the row, all in one grid
 };
@@ -217,12 +220,18 @@ struct Layout {
 // see the target; a write stays on the hole's own local value, never scribbling the target).
 // One entry of a `requires:` list (roadmap §7.6): something a document or a module needs from the
 // host — a capability token, a function its programs call, or a widget type
-// (cvc/ariadne/requires.h). AppRuntime::load checks them: a missing entry fails the load, an
-// `optional: true` one warns.
+// (cvc/ariadne/requires.h) — or from the document that loads it, a grant token (grants.h).
+// AppRuntime::load checks them: a missing entry fails the load, an `optional: true` one warns.
+// `origins` is net.origin's ({name: net.origin, origins: [...]}): the network origins it asks to
+// reach.
 struct HostRequirement {
   std::string name;
   bool optional = false;
+  std::vector<std::string> origins;
 };
+
+struct MountGrants;      // grants.h: a mount's asks and grants, and the input it holds for them
+struct MountCommandLine; // doc_args.h: a mount's args: block and the argv it was given
 
 struct LinkHole {
   std::string name; // segment the module sees inside its chroot
@@ -269,8 +278,11 @@ struct TextRunSpec {
   bool operator==(const TextRunSpec &) const = default;
 };
 
-struct MountsSpec; // Kind::Mounts's slot, below
-struct MountScene; // a mount's scene, datasets and keys (mount_scene.h)
+struct MountsSpec;     // Kind::Mounts's slot, below
+struct MountScene;     // a mount's scene and datasets (mount_scene.h)
+struct MainWindowSpec; // a document's main_window: block (main_window.h)
+struct Contributions;  // what a document's contributes: adds, below
+struct Shares;         // what a document's shares: names, below
 
 // Kind::Table: one of its `columns:`: the header's text, the column's track (`width:`, as a
 // col_widths entry takes it) and the key a click on the header sorts by (`sort:`; "": the column
@@ -645,6 +657,13 @@ struct WidgetNode {
   // cover them too. Only on a mount wrapper.
   std::vector<HostRequirement> requirements;
 
+  // ARIADNE_SHELL.md 4.5 and 4.6, only on a mount wrapper (null elsewhere, and on a wrapper built
+  // by hand, which then has the default grants): what the loading document grants it and it holds,
+  // with the input and signal programs it holds the tokens for (grants.h), and its command line,
+  // its args: block and argv (doc_args.h). Out of line, so every other widget stays its size.
+  std::shared_ptr<const MountGrants> grants;
+  std::shared_ptr<const MountCommandLine> command_line;
+
   // §12 load: the mounted fragment's own init: script (a state_exec program), run ONCE at the
   // mount's sub-prefix when it first appears — after its holes are wired, so init may seed through
   // them. A seed, not a per-frame action: it does not re-run on a reconcile. Only on a mount
@@ -672,9 +691,24 @@ struct WidgetNode {
   // below). Out of line, so every other widget stays the size it was. Null for every other kind.
   std::shared_ptr<const MountsSpec> mounts;
 
+  // docs/roadmap/ARIADNE_SHELL.md 4.14, on the document's root only: its `main_window:` block (null
+  // without one) and its `front:` key, which names the application in the main view.
+  std::shared_ptr<const MainWindowSpec> main_window;
+  std::string front;
+  // ... on the document's root and on a mount wrapper: what its `contributes:` adds (its settings
+  // pages, which an `app_settings:` widget shows while it runs; items for the menus and right-click
+  // menus of the document that loads it, 4.7), and the settings its `shares:` names for the
+  // documents it loads (4.8). Null when it adds or shares nothing.
+  std::shared_ptr<const Contributions> contributes;
+  std::shared_ptr<const Shares> shares;
   // Kind::Table: its columns and its row count (TableSpec, above), out of line as `mounts` is. Null
   // for every other kind.
   std::shared_ptr<const TableSpec> table;
+
+  // ARIADNE_SHELL.md 4.9 Kind::MenuItemAction's `icon:` as an icon set (MenuIcons, above), out of
+  // line as `mounts` is. A picture `icon:` (a URI, a published name, an expression) is in
+  // button_icon, as a button's. Null for every other widget.
+  std::shared_ptr<const MenuIcons> menu_icons;
 
   // §6.6 functions: set on the document's root and on every mount wrapper, null elsewhere. The
   // programs started inside this subtree (on: actions, the mount's init:) run with these
@@ -784,6 +818,7 @@ inline Widget::~Widget() {
 // URIs resolve against it. `background` (run | hold) or `background_bind` (a state key holding one)
 // is whether its applications' worlds keep stepping while their scenes are drawn nowhere, where an
 // entry's own `background` says nothing (ARIADNE_SHELL.md 4.4); both empty: run.
+struct GrantSet; // grants.h
 struct MountsSpec {
   std::vector<std::string> allow;
   std::string allow_bind;
@@ -792,6 +827,37 @@ struct MountsSpec {
   std::string base;
   std::string background;
   std::string background_bind;
+  // ARIADNE_SHELL.md 4.5 its `grants:` with its `deny:` applied: the most any of its applications
+  // may get, an entry's own `grants` picking from it. Null: the defaults.
+  std::shared_ptr<const GrantSet> grants;
+};
+
+// docs/roadmap/ARIADNE_SHELL.md 4.14 one page a document's `contributes: settings:` adds to the
+// Settings window of the document that loads it: its title ("" takes the application's name), its
+// section (applications, or main_window: shown only while it is in the main view), and its body:
+// its own widgets (`children:`), or a settings: widget over subtrees of its own state (`root:`).
+// Bound, and run, in the contributing document's scope.
+struct SettingsPage {
+  std::string title;
+  std::string section = "applications";
+  Widget body; // a group: the page's own widgets, or one settings: widget over its roots
+};
+// ARIADNE_SHELL.md 4.7 items a document's `contributes:` adds to a menu of the document that loads
+// it (`menus:`, by the menu's title) or to a right-click menu (`context_menus:`, by its id). SH9's.
+struct ContributedMenu {
+  std::string name;
+  std::vector<Widget> items;
+};
+// Everything a document's `contributes:` adds (4.7, 4.14).
+struct Contributions {
+  std::vector<SettingsPage> pages;
+  std::vector<ContributedMenu> menus;
+  std::vector<ContributedMenu> context_menus;
+};
+// ARIADNE_SHELL.md 4.8 a document's `shares: settings:`: each a name and the key, in the
+// document's own scope, that a mount holding access.settings finds at host.settings.<name>.
+struct Shares {
+  std::vector<std::pair<std::string, std::string>> settings;
 };
 
 // §5.30 `w` with a right-click menu of `items` (named `id`, "" for none).

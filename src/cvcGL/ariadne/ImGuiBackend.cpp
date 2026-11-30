@@ -755,12 +755,28 @@ ariadne::Capabilities ImGuiBackend::capabilities() const {
   c.button_icon = true;
   c.button_selected = true;
   c.context_menu = true;
+  c.menu_icon = true;
   return c;
 }
 
 bool ImGuiBackend::begin_main_menu_bar() { return ui::BeginMainMenuBar(); }
 void ImGuiBackend::end_main_menu_bar() { ui::EndMainMenuBar(); }
-bool ImGuiBackend::begin_menu(const char *label) { return ui::BeginMenu(label); }
+bool ImGuiBackend::begin_menu(const char *label) {
+  const bool open = ui::BeginMenu(label);
+  probe_menu_item(label);
+  return open;
+}
+void ImGuiBackend::probe_menu_item(const char *label) {
+#ifdef CVC_ENABLE_IMGUI
+  if (!m_menuItemProbe || ImGui::GetCurrentContext() == nullptr)
+    return;
+  const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+  const float rect[4] = {a.x, a.y, b.x, b.y};
+  m_menuItemProbe(label ? label : "", rect);
+#else
+  (void)label;
+#endif
+}
 void ImGuiBackend::end_menu() { ui::EndMenu(); }
 
 #ifdef CVC_ENABLE_IMGUI
@@ -1552,7 +1568,11 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   // seed). A build without ImGui reports nothing (has_pos/has_size stay false). In logical px
   // (ui_px), as the seed is.
   m_lastWindowGeom = ariadne::WindowGeom{};
+  m_windowFocused = m_windowHovered = false;
 #ifdef CVC_ENABLE_IMGUI
+  // ARIADNE_SHELL.md 4.6 whether it has the keyboard focus, and the pointer, a child of it too.
+  m_windowFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+  m_windowHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
   const float unit = ui_px(1.0f);
   const ImVec2 wp = ImGui::GetWindowPos();
   m_lastWindowGeom.has_pos = true;
@@ -2406,8 +2426,67 @@ bool ImGuiBackend::button_with(const char *label, const cvc::ariadne::ButtonLook
 }
 bool ImGuiBackend::menu_item_action(const char *label) {
   const bool clicked = ui::MenuItemClicked(label);
+  probe_menu_item(label);
   copy_menu(label ? label : "", true); // §5.28 only one next_item_copy gave a menu
   return clicked;
+}
+bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
+#ifdef CVC_ENABLE_IMGUI
+  int W = 0, H = 0;
+  const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
+  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
+    return menu_item_action(label);
+  // ImGui's menu item has an icon column before the label (MenuItemEx's `icon`, a text): a run of
+  // spaces at least a line wide holds it open, and the picture is drawn over it, a line square.
+  const float h = ImGui::GetFontSize();
+  const float space = std::max(1.0f, ImGui::CalcTextSize(" ").x);
+  const std::string room(static_cast<std::size_t>(std::ceil(h / space)), ' ');
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const bool clicked = ImGui::MenuItemEx(label, room.c_str());
+  probe_menu_item(label);
+  copy_menu(label ? label : "", true); // §5.28 as menu_item_action
+  if (!ImGui::IsItemVisible())
+    return clicked;
+  ImDrawList *dl = ImGui::GetWindowDrawList();
+  const ImU32 tint = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)); // dimmed when disabled
+  if (tex != 0 && W > 0 && H > 0) {
+    // At its own shape, fitted in the square (an application's icon is square; a picture may not
+    // be).
+    const float k = h / static_cast<float>(std::max(W, H));
+    const ImVec2 size(static_cast<float>(W) * k, static_cast<float>(H) * k);
+    const ImVec2 p = at + ImVec2((h - size.x) * 0.5f, (h - size.y) * 0.5f);
+    dl->AddImage(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)), p, p + size,
+                 ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), tint);
+    return clicked;
+  }
+  // No icon: the letter on a tile, its colour picked by the letter, so an application keeps the
+  // same one from run to run.
+  unsigned hash = 2166136261u;
+  for (const char c : look.letter)
+    hash = (hash ^ static_cast<unsigned char>(c)) * 16777619u;
+  float r = 0.0f, g = 0.0f, b = 0.0f;
+  ImGui::ColorConvertHSVtoRGB(static_cast<float>(hash % 360u) / 360.0f, 0.45f, 0.62f, r, g, b);
+  const float inset = std::max(1.0f, std::floor(h * 0.06f));
+  dl->AddRectFilled(at + ImVec2(inset, inset), at + ImVec2(h - inset, h - inset),
+                    ImGui::GetColorU32(ImVec4(r, g, b, 1.0f)), h * 0.2f);
+  const ImVec2 ts = ImGui::CalcTextSize(look.letter.c_str());
+  dl->AddText(at + ImVec2((h - ts.x) * 0.5f, (h - ts.y) * 0.5f),
+              ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), look.letter.c_str());
+  return clicked;
+#else
+  (void)look;
+  return menu_item_action(label);
+#endif
+}
+int ImGuiBackend::menu_icon_px() const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext() == nullptr)
+    return 16;
+  const float scale = std::max(1.0f, ImGui::GetIO().DisplayFramebufferScale.y);
+  return std::max(1, static_cast<int>(std::lround(ImGui::GetFontSize() * scale)));
+#else
+  return 0;
+#endif
 }
 // §4.6 widget on_click: was the last-submitted item clicked (left button, released over it)? Works
 // for any item ImGui submitted this frame — the walk queries it right after drawing the widget.
@@ -2866,6 +2945,7 @@ ariadne::StringEdit ImGuiBackend::input_text(const char *label, const char *key,
                            (masked ? ImGuiInputTextFlags_Password : 0) |
                            (act ? ImGuiInputTextFlags_CallbackAlways : 0),
                        input_text_resize, &ud);
+  m_fieldKeyboard = ImGui::IsItemActive(); // being typed into (ARIADNE_SHELL.md 4.6)
   cm.field_menu(id, buf, masked);
   const bool committed = entered || ImGui::IsItemDeactivatedAfterEdit();
   return {buf != current, committed, buf};
@@ -2954,6 +3034,7 @@ ariadne::MessageEdit ImGuiBackend::message_input(const char *label, const char *
   cm.field_menu(id, f.text, false);
   const bool active = ImGui::IsItemActive();
   const bool left = ImGui::IsItemDeactivatedAfterEdit();
+  m_fieldKeyboard = active; // being typed into (ARIADNE_SHELL.md 4.6)
   if (f.text.empty() && !active && !o.hint.empty())
     ImGui::GetWindowDrawList()->AddText(ImVec2(ImGui::GetItemRectMin().x + st.FramePadding.x,
                                                ImGui::GetItemRectMin().y + st.FramePadding.y),
@@ -3682,6 +3763,73 @@ bool ImGuiBackend::begin_context_menu(const char *id, cvc::ariadne::ContextMenuO
 void ImGuiBackend::end_context_menu() {
 #ifdef CVC_ENABLE_IMGUI
   context_menus().end();
+#endif
+}
+
+void ImGuiBackend::draw_main_window(const cvc::ariadne::MainWindowDraw &mw) {
+#ifdef CVC_ENABLE_IMGUI
+  namespace ari = cvc::ariadne;
+  const ari::MainWindow &look = mw.look;
+  if (look.show == ari::MainWindowShow::Scene)
+    return; // the main view shows
+  const ImGuiIO &io = ImGui::GetIO();
+  const float w = io.DisplaySize.x, h = io.DisplaySize.y;
+  if (w <= 0.0f || h <= 0.0f)
+    return;
+  ImDrawList *dl = ImGui::GetBackgroundDrawList();
+  const auto rgb = [](const std::array<float, 3> &c) {
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(c[0], c[1], c[2], 1.0f));
+  };
+  if (look.show == ari::MainWindowShow::Gradient) {
+    // Each band a convex polygon, a colour at each vertex: a fan of triangles that ImGui shades
+    // across, which is the linear blend exactly.
+    const ImVec2 white = dl->_Data->TexUvWhitePixel;
+    for (const ari::GradientPolygon &g :
+         ari::gradient_polygons(ari::gradient_stops(look), look.gradient_angle, w, h)) {
+      const int n = static_cast<int>(g.size());
+      dl->PrimReserve((n - 2) * 3, n);
+      const ImDrawIdx base = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+      for (int i = 1; i + 1 < n; ++i) {
+        dl->PrimWriteIdx(base);
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + i));
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(base + i + 1));
+      }
+      for (const ari::GradientVertex &v : g)
+        dl->PrimWriteVtx(ImVec2(v.x, v.y), white, rgb(v.rgb));
+    }
+    return;
+  }
+  // The colour, under a picture's margins and its transparent pixels, and alone until it loads.
+  dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(w, h), rgb(look.color));
+  if (look.show == ari::MainWindowShow::Color || mw.image.empty())
+    return;
+  int W = 0, H = 0;
+  const unsigned int tex = image_texture(mw.image.c_str(), W, H);
+  if (tex == 0)
+    return;
+  // Scaled to the display, so smoothed both ways (a published picture is nearest when enlarged).
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  // tile and center are at one picture pixel per display pixel: the display's own scale.
+  const float sx = io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
+  const float sy = io.DisplayFramebufferScale.y > 0.0f ? io.DisplayFramebufferScale.y : 1.0f;
+  const ari::MainWindowFit fit =
+      look.show == ari::MainWindowShow::Video ? look.video_fit : look.image_fit;
+  const ImTextureID id = static_cast<ImTextureID>(static_cast<std::intptr_t>(tex));
+  for (const ari::ImageQuad &q : ari::image_quads(fit, w, h, W / sx, H / sy))
+    dl->AddImage(id, ImVec2(q.x0, q.y0), ImVec2(q.x1, q.y1), ImVec2(q.u0, q.v0),
+                 ImVec2(q.u1, q.v1));
+#else
+  (void)mw;
+#endif
+}
+
+bool ImGuiBackend::begin_section(const char *title, const char *id) {
+#ifdef CVC_ENABLE_IMGUI
+  const std::string label = std::string(title ? title : "") + "##" + (id ? id : "");
+  return ImGui::CollapsingHeader(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen);
+#else
+  return Backend::begin_section(title, id);
 #endif
 }
 

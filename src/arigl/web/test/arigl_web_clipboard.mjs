@@ -16,7 +16,9 @@
 //      browser's own paste event comes, and the field takes its text;
 //   5. on a page just loaded, the first thing done, Ctrl+V into the field, pastes too;
 //   6. when the package has ari's terminal page (ari.html), the same document there: Shift+F10 on
-//      the field and Paste, which the program asks for with an OSC 52 read that the page answers.
+//      the field and Paste, which the program asks for with an OSC 52 read that the page answers;
+//   7. there, with the page's clipboard write refused, the field's Copy still copies (the page
+//      falls back to the copy command).
 //
 // Ctrl+V is the browser's own paste: DevTools' "paste" editing command goes with the key, as a
 // key binding's does, and the browser runs it only when the keydown is not cancelled.
@@ -338,6 +340,24 @@ try {
       /Name: \[into the terminal/.test(await evaluate('ariadneWeb.text()')), 10000)
                       .catch(() => false);
     step(shown, 'its Paste reads the clipboard through the page (OSC 52) into the field');
+
+    // 7. The same field's Copy with the Clipboard API's write refused, as some embedding hosts
+    // refuse it (the Claude desktop app's browser pane does): the page copies again with the copy
+    // command, within the same key press, so the text still reaches the clipboard.
+    await evaluate('navigator.clipboard.writeText("not copied yet")', true);
+    await browser.send('Browser.setPermission', {origin: ORIGIN,
+                       permission: {name: 'clipboard-write'}, setting: 'denied'});
+    const refused = await evaluate(
+        'navigator.clipboard.writeText("x").then(() => "", (e) => e.name)', true);
+    step(refused === 'NotAllowedError', `the page's write is refused: ${refused || 'it was not'}`);
+    await key('F10', 'F10', 121, 8); // Shift+F10: Cut, Copy, Paste, Select all, on Cut
+    await key('ArrowDown', 'ArrowDown', 40);
+    await enter();
+    await sleep(500);
+    await grant(true); // to read it back
+    const copied = await evaluate('navigator.clipboard.readText()', true);
+    step(copied === 'into the terminal',
+         `its Copy still reaches the clipboard, by the copy command: ${JSON.stringify(copied)}`);
   }
 } catch (e) {
   step(false, e.message);
