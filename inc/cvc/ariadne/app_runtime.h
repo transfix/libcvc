@@ -21,6 +21,7 @@
 #include <cvc/ariadne/data.h>          // DataStore
 #include <cvc/ariadne/doc_link.h>      // DocCache, PublisherKeys (documents from links)
 #include <cvc/ariadne/net_host.h>      // NetHostConfig
+#include <cvc/ariadne/saved_settings.h> // SettingsStore (settings kept across runs)
 #include <cvc/ariadne/scene_adapter.h> // cvc::ariadne::SceneAdapter (optional)
 #include <cvc/ariadne/scene_world.h>   // SceneWorld: a scene's world with no adapter
 #include <cvc/state/state_exec/async_call.h> // async_marshal (register_async_function)
@@ -231,6 +232,24 @@ public:
   // against the block and declared arguments take their defaults.
   void set_document_args(std::vector<std::string> argv, std::string invocation = std::string(),
                          bool validate = true);
+
+  // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16): keep what the document's saved: block names across
+  // runs in `store` (saved_settings.h), under its meta.name: the leaves under those keys, and its
+  // applications' remembered answers, budgets and settings pages, each under its principal and its
+  // document. Off (null, the default) unless called, and nothing is kept for a document without a
+  // saved: block; ari run and arigl call it unless --no-saved-settings. Call before load().
+  //
+  // load() writes the kept leaves back after the document's state: and before its init:, and each
+  // application's record goes back as it opens (its answers before they are read, its budget and
+  // values before its init:). What changes is written back, the whole text in one step, at most
+  // four times a second from drain(), and when this runtime goes. What the store refuses (a file
+  // another user owns, or others can write) is posted to the feed, and nothing is read from it or
+  // written over it.
+  void set_settings_store(std::shared_ptr<SettingsStore> store);
+  // Write what changed since the last write now. "" or what went wrong (also posted).
+  std::string save_settings();
+  // Where the document's settings are kept: a path or localStorage['...']; "" when nothing is.
+  std::string settings_location() const;
 
   // --- document ---
 
@@ -474,6 +493,14 @@ private:
   std::vector<std::function<void()>> frameHooks_;          // add_frame_hook, in order
   // load()'s part for them: unload what the last document loaded, then hand each its block.
   void run_script_blocks(LoadResult &lr, const std::string &path);
+  // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16) what this runtime keeps across runs
+  // (set_settings_store): the store, what the document's saved: names, and what was last read or
+  // written. Its own, not a static: two runtimes keep apart.
+  struct Kept;
+  std::unique_ptr<Kept> kept_;
+  void restore_settings(LoadResult &lr, const std::string &path, bool new_document);
+  void restore_app(const Runtime::KeptApp &k); // Runtime::set_app_opening
+  std::string keep_settings(bool now);         // drain_end (throttled), save_settings, ~
 };
 
 } // namespace ariadne

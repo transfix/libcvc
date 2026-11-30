@@ -53,6 +53,18 @@
 namespace cvc {
 namespace ariadne {
 
+// ARIADNE_SHELL.md 4.13 (SH16) what an AppRuntime keeps across runs (set_settings_store).
+struct AppRuntime::Kept {
+  std::shared_ptr<SettingsStore> store;
+  bool active = false;            // a document with a saved: block is loaded, its text read
+  std::string name;               // what the store keeps it under (its meta.name)
+  std::vector<std::string> roots; // its saved: keys, relative to the prefix
+  SavedSettings saved;            // what is kept: as read, then as last written
+  std::string written;            // the text last read or written
+  std::chrono::steady_clock::time_point at{}; // when it was last looked at
+  std::string error;                          // the last write error posted (each once)
+};
+
 // ARIADNE_SHELL.md 4.12 (SH13) a link being fetched on a thread of its own, and what came back.
 struct AppRuntime::LinkFetch {
   std::atomic<bool> cancelled{false};
@@ -114,6 +126,13 @@ bool AppRuntime::restart_world() {
 }
 
 AppRuntime::~AppRuntime() {
+  if (kept_) { // ARIADNE_SHELL.md 4.13 what changed since the last write, while rt_ is whole
+    try {
+      keep_settings(true);
+    } catch (...) {
+    }
+    rt_.set_app_opening(nullptr);
+  }
   if (scene_) // the adapter outlives us: it must not count on a runtime that has gone
     scene_->set_count_fn({});
   // The tap reaches the lanes: no event goes to them now.
@@ -1478,6 +1497,8 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
 
   // §5.3 state: the document's literal seeds, just before init:, which reads and may override them.
   seed_state(app_, prefix_, lr.state_seeds);
+  // ARIADNE_SHELL.md 4.13 what it kept from an earlier run, over its seeds, before init: reads it.
+  restore_settings(lr, path, new_document);
 
   std::vector<std::string> initErrors;
   // §init: seeds win over widget defaults. It runs with the document's functions (§6.6), and with
@@ -1684,6 +1705,219 @@ void AppRuntime::drain_end() {
     const std::function<void()> hook = frameHooks_[i]; // a copy: a hook may add another
     hook();
   }
+  keep_settings(false); // ARIADNE_SHELL.md 4.13 what changed, at most four times a second
+}
+
+// ── settings kept across runs (docs/roadmap/ARIADNE_SHELL.md 4.13, SH16) ─────────────────────────
+
+namespace {
+constexpr const char *kKeptWhat = "the saved settings";
+// The value at `key`, "" when there is none.
+std::string kept_leaf(cvc::app &app, const std::string &key) {
+  try {
+    cvc::state *n = cvc::state::instance(app).findDescendant(key);
+    return n ? n->value() : std::string();
+  } catch (const std::exception &) {
+    return std::string();
+  }
+}
+// Every leaf with a value under `abs` (itself too), into `out` keyed `rel` and its path below.
+void kept_leaves(cvc::app &app, const std::string &abs, const std::string &rel,
+                 std::map<std::string, std::string> &out) {
+  try {
+    cvc::state *n = cvc::state::instance(app).findDescendant(abs);
+    if (!n)
+      return;
+    for (const auto &[path, node] : n->ptree()) {
+      const std::string &v = node.data();
+      if (v.empty() || v.size() > kSavedValueMax)
+        continue; // a branch, nothing kept, or too large to keep
+      const std::string key = path.empty() ? rel : rel + cvc::state::SEPARATOR + path;
+      if (saved_key_ok(key))
+        out[key] = v;
+    }
+  } catch (const std::exception &) {
+  }
+}
+bool under_root(const std::string &key, const std::vector<std::string> &roots) {
+  for (const std::string &r : roots)
+    if (key == r || (key.size() > r.size() && key.compare(0, r.size(), r) == 0 &&
+                     key[r.size()] == cvc::state::SEPARATOR[0]))
+      return true;
+  return false;
+}
+} // namespace
+
+void AppRuntime::set_settings_store(std::shared_ptr<SettingsStore> store) {
+  if (!kept_)
+    kept_ = std::make_unique<Kept>();
+  kept_->store = std::move(store);
+  if (kept_->store)
+    rt_.set_app_opening([this](const Runtime::KeptApp &k) { restore_app(k); });
+  else
+    rt_.set_app_opening(nullptr);
+}
+
+std::string AppRuntime::save_settings() { return keep_settings(true); }
+
+std::string AppRuntime::settings_location() const {
+  return kept_ && kept_->active && kept_->store ? kept_->store->where(kept_->name) : std::string();
+}
+
+void AppRuntime::restore_settings(LoadResult &lr, const std::string &path, bool new_document) {
+  if (!kept_ || !kept_->store)
+    return;
+  Kept &k = *kept_;
+  if (!new_document && k.active && lr.has_saved_block) { // a reload: what this run has stays
+    k.roots = lr.saved;
+    return;
+  }
+  if (k.active) // another document comes: the last one's changes are kept first
+    keep_settings(true);
+  k.active = false;
+  k.saved = SavedSettings{};
+  k.written.clear();
+  k.error.clear();
+  k.roots.clear();
+  if (!lr.has_saved_block)
+    return;
+  k.roots = lr.saved;
+  k.name = settings_name(!lr.meta.name.empty() ? lr.meta.name
+                                               : std::filesystem::path(path).stem().string());
+  std::string error;
+  const std::optional<std::string> text = k.store->read(k.name, &error);
+  if (!text) {
+    if (!error.empty()) { // refused: neither read nor written over
+      lr.warnings.push_back("ari: " + error +
+                            " — the settings are neither read from it nor saved over it");
+      return;
+    }
+    k.active = true; // nothing kept yet: the first change writes it
+    return;
+  }
+  SavedSettings s;
+  std::string why;
+  if (!parse_saved_settings(*text, s, &why)) {
+    lr.warnings.push_back(std::string("ari: ") + kKeptWhat + " " + k.store->where(k.name) +
+                          " could not be read: " + why +
+                          " — not saved over it (remove it to start afresh)");
+    return;
+  }
+  if (!why.empty())
+    lr.warnings.push_back(std::string("ari: ") + kKeptWhat + " " + k.store->where(k.name) + ": " +
+                          why);
+  k.saved = std::move(s);
+  k.written = *text;
+  k.active = true;
+  // Over the document's state: seeds; a key the host set before the load (--set) keeps its value.
+  std::set<std::string> seeded;
+  for (const auto &[key, value] : lr.state_seeds)
+    seeded.insert(resolve_bind(prefix_, key));
+  for (const auto &[key, value] : k.saved.leaves) {
+    if (!under_root(key, k.roots))
+      continue; // the document no longer keeps it
+    const std::string at = resolve_bind(prefix_, key);
+    if (!seeded.count(at) && !kept_leaf(app_, at).empty())
+      continue;
+    write<std::string>(app_, at, value);
+  }
+}
+
+void AppRuntime::restore_app(const Runtime::KeptApp &a) {
+  if (!kept_ || !kept_->active)
+    return;
+  const SavedApp *rec = kept_->saved.app(a.principal, a.uri);
+  if (!rec)
+    return;
+  const std::string sep = cvc::state::SEPARATOR;
+  // Its answers, unless this run has answered it already.
+  if (!rec->answers.empty() && kept_leaf(app_, a.answers + sep + "allowed").empty() &&
+      kept_leaf(app_, a.answers + sep + "denied").empty())
+    for (const char *name : {"allowed", "denied", "remember"})
+      if (const auto it = rec->answers.find(name); it != rec->answers.end())
+        write<std::string>(app_, a.answers + sep + name, it->second);
+  // Its budget, unless this run has changed it.
+  for (const char *name : {"steps", "time", "memory"})
+    if (const auto it = rec->budget.find(name); it != rec->budget.end())
+      if (kept_leaf(app_, a.entry + sep + "budget" + sep + name).empty())
+        write<std::string>(app_, a.entry + sep + "budget" + sep + name, it->second);
+  // Its pages' values: where it has none yet as it opens, and over its state: seeds.
+  for (const auto &[key, value] : rec->values) {
+    const std::string at = a.scope + sep + key;
+    if (a.seeded || kept_leaf(app_, at).empty())
+      write<std::string>(app_, at, value);
+  }
+}
+
+std::string AppRuntime::keep_settings(bool now) {
+  if (!kept_ || !kept_->active || !kept_->store)
+    return std::string();
+  Kept &k = *kept_;
+  const auto t = std::chrono::steady_clock::now();
+  if (!now && t - k.at < std::chrono::milliseconds(250))
+    return std::string();
+  k.at = t;
+  SavedSettings next = k.saved; // the applications not open now keep their records
+  next.leaves.clear();
+  for (const std::string &root : k.roots)
+    kept_leaves(app_, resolve_bind(prefix_, root), root, next.leaves);
+  const std::string sep = cvc::state::SEPARATOR;
+  for (const Runtime::KeptApp &a : rt_.kept_apps()) {
+    SavedApp *rec = next.app(a.principal, a.uri);
+    if (!rec) {
+      SavedApp fresh;
+      fresh.principal = a.principal;
+      fresh.uri = a.uri;
+      next.apps.push_back(std::move(fresh));
+      rec = &next.apps.back();
+    }
+    rec->answers.clear(); // kept while its Remember is set
+    if (read_bool_or(app_, a.answers + sep + "remember", 0) != 0) {
+      rec->answers["remember"] = "1";
+      for (const char *name : {"allowed", "denied"})
+        if (std::string v = kept_leaf(app_, a.answers + sep + name); !v.empty())
+          rec->answers[name] = std::move(v);
+    }
+    rec->budget.clear();
+    for (const char *name : {"steps", "time", "memory"})
+      if (std::string v = kept_leaf(app_, a.entry + sep + "budget" + sep + name); !v.empty())
+        rec->budget[name] = std::move(v);
+    rec->values.clear();
+    for (const std::string &key : a.pages)
+      kept_leaves(app_, key, key.substr(a.scope.size() + 1), rec->values);
+  }
+  next.apps.erase(std::remove_if(next.apps.begin(), next.apps.end(),
+                                 [](const SavedApp &x) { return x.empty(); }),
+                  next.apps.end());
+  const std::string text = write_saved_settings(next);
+  if (text.size() > kSavedTextMax) { // the last text stays, and stays readable
+    const std::string error = std::string(kKeptWhat) + " grew past " +
+                              std::to_string(kSavedTextMax / 1024) + " KB and were not saved (" +
+                              k.store->where(k.name) + ")";
+    if (error != k.error) {
+      k.error = error;
+      post_warning("ari: " + error);
+    }
+    return error;
+  }
+  if (text == k.written) {
+    k.saved = std::move(next);
+    return std::string();
+  }
+  std::string error;
+  if (!k.store->write(k.name, text, &error)) {
+    if (error.empty())
+      error = std::string("could not keep ") + kKeptWhat + " (" + k.store->where(k.name) + ")";
+    if (error != k.error) {
+      k.error = error;
+      post_warning("ari: " + error);
+    }
+    return error;
+  }
+  k.error.clear();
+  k.written = text;
+  k.saved = std::move(next);
+  return std::string();
 }
 
 // docs/roadmap/ARIADNE_SHELL.md 4.3: realize the scenes of the mounts that opened since the last
