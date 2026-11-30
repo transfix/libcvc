@@ -15388,13 +15388,21 @@ TEST(AriadneComponents, TheShellsAppsMenuShowsIconsAndAppsFromElsewhere) {
   for (const std::string &w : art.load(shell.string()))
     ADD_FAILURE() << "load warning: " << w;
   Runtime &rt = art.runtime();
+  // The one from elsewhere is counted in shell.others once its entry's uri is written ((app-open)
+  // in a drain); its mount opens, and its status is written, at a later frame's render. So wait for
+  // its own status too, not only the count (under CVC_EXEC_THREADS=auto the count can come first).
+  const auto other_status = [&] {
+    const std::string id = peek(app, "ui.shell.shell.others.0.id");
+    return id.empty() ? std::string() : peek(app, "ui.shell.shell.apps." + id + ".status");
+  };
   ASSERT_TRUE(pump_until(rt,
                          [&] {
                            return peek(app, "ui.shell.shell.apps.counter.status") == "open" &&
-                                  peek(app, "ui.shell.shell.others") == "1";
+                                  peek(app, "ui.shell.shell.others") == "1" &&
+                                  other_status() == "open";
                          }))
       << "counter " << peek(app, "ui.shell.shell.apps.counter.status") << ", others "
-      << peek(app, "ui.shell.shell.others") << "; " << [&] {
+      << peek(app, "ui.shell.shell.others") << ", the other " << other_status() << "; " << [&] {
            std::string all;
            for (const std::string &w : rt.take_reactive_warnings())
              all += w + "; ";
