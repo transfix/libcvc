@@ -62,7 +62,8 @@
 #   * Linux   — libcvc + cvcgl + libcvc-examples + ari + ari-media + arisrv + arigl +
 #               pycvc-cp311/312/313 + pycvc-gl-cp311/312/313 (release config; the 312/313
 #               columns on x86_64 only; libcvc-examples, ari, ari-media, arisrv and arigl
-#               from the pyver-311 column only).
+#               from the pyver-311 column only). libcvc, ari, ari-media and arisrv in
+#               debug too.
 #   * Windows — libcvc + cvcgl + ari + ari-media + arisrv + arigl always; pycvc-cp312 +
 #               pycvc-gl-cp312 + arix + ariglx + arisrvx from the cp312 job;
 #               pycvc-cp311/pycvc-gl-cp311 only behind the `windows_pycvc` dispatch
@@ -70,9 +71,23 @@
 #   * macOS   — libcvc + ari + ari-media + arisrv, and where the catalog has macOS VTK (arm64)
 #               cvcgl + arigl + pycvc-cp311; pycvc-cp312 + arix + arisrvx from the cp312
 #               jobs, and pycvc-gl-cp312 + ariglx there once vtk-python-cp312 has a macOS
-#               bundle (cy-pca/cvcpkg#638).
-# The family packages are built in the RELEASE matrix jobs only (they pack
-# with `--config release` against the release Python/numpy/VTK bundles).
+#               bundle (cy-pca/cvcpkg#638). libcvc, ari, ari-media and arisrv in debug too.
+#   * Windows has no debug row (see the matrix exclude): a debug build there needs debug
+#               builds of its C++ deps, which the catalog lacks.
+#   * FreeBSD, OpenBSD, NetBSD — libcvc + ari + arisrv + ari-media + arix (its wasm guests on
+#               WAMR) + arisrvx + cvcgl + arigl + pycvc-cp312, release only (Haiku: libcvc
+#               + ari have rows, not submitted yet; see fleet-bsd-haiku). Built by the
+#               cvcpkg.org fleet, not here
+#               (GitHub has no such runners): push-recipes pushes the recipes with this run's
+#               tarball as their source, and fleet-bsd-haiku submits them as one DAG, for the
+#               columns each recipe's matrix names.
+# ari, ari-media and arisrv also build in the DEBUG jobs (Linux and macOS: the rows
+# with a debug libcvc), packed `--config debug` against that job's debug libcvc and
+# the release public deps it links. A `cvcpkg install <pkg> --config debug` installs
+# that same closure: the cvc org's packages in debug, other orgs' in release, where
+# debug and release share an ABI (every platform but Windows; cy-pca/cvcpkg#645).
+# The rest of the family builds in the RELEASE jobs only (they pack with
+# `--config release` against the release Python/numpy/VTK bundles).
 #
 # Requires two repository secrets:
 #   CVCPKG_TOKEN       — publisher token for the cvc org. IMPORTANT: in prod
@@ -181,10 +196,21 @@ jobs:
   # --no-default-recipes is important: without it push-all would also push
   # whatever recipe set the installed cvcpkg carries (all ~557 libcvc-deps
   # recipes), which this repo does not own and must not overwrite.
+  #
+  # The recipes are pushed with their source pinned to this run's tarball (the
+  # tag's, or the commit's on a dispatch) and each family package's +cvc.N from
+  # compute-revisions, by .github/scripts/pin-recipe-source.py. In the repository
+  # they build from the checkout (`source: vendored`), which a cvcpkg.org builder
+  # does not have; pinned, the fleet can build them, and the fleet-bsd-haiku job
+  # below has it build the columns GitHub has no runners for.
+  #
+  # A dry run pins too (so it checks the tarball and the rewrite) and stops before the push.
   push-recipes:
-    needs: ensure-org
+    needs: [ensure-org, compute-revisions]
     runs-on: ubuntu-latest
-    if: ${{ github.event_name == 'push' || github.event.inputs.dry_run == 'false' }}
+    outputs:
+      source_url: ${{ steps.pin.outputs.url }}
+      source_sha256: ${{ steps.pin.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v5
       - name: Install cvcpkg
@@ -193,7 +219,38 @@ jobs:
           set -euo pipefail
           python -m pip install --upgrade pip
           pip install 'cvcpkg[publish] @ git+https://github.com/cy-pca/cvcpkg@master'
+      - name: Pin the recipes' source to this run's tarball
+        id: pin
+        shell: bash
+        env:
+          REVISIONS: ${{ toJSON(needs.compute-revisions.outputs) }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            url="https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz"
+          else
+            url="https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz"
+          fi
+          # GitHub makes the archive on request: hash two downloads, and pin only a
+          # tarball that came out the same both times.
+          sums=()
+          for i in 1 2; do
+            code=$(curl -sSL --retry 5 --retry-all-errors -o "src$i.tar.gz" -w '%{http_code}' "$url")
+            [ "$code" = 200 ] || { echo "::error::$url answered HTTP $code"; exit 1; }
+            sums+=("$(sha256sum "src$i.tar.gz" | cut -d' ' -f1)")
+          done
+          if [ "${sums[0]}" != "${sums[1]}" ]; then
+            echo "::error::$url hashed ${sums[0]} then ${sums[1]}"
+            exit 1
+          fi
+          rm -f src1.tar.gz src2.tar.gz
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "sha256=${sums[0]}" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/pin-recipe-source.py --recipes cvcpkg/recipes \
+            --out "$RUNNER_TEMP/recipes" --url "$url" --sha256 "${sums[0]}" \
+            --revisions-json "$REVISIONS"
       - name: Push libcvc's recipes
+        if: ${{ github.event_name == 'push' || github.event.inputs.dry_run == 'false' }}
         shell: bash
         env:
           CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
@@ -206,9 +263,80 @@ jobs:
           cvcpkg recipe push-all \
             --server "$CVCPKG_SERVER" \
             --org "$CVCPKG_ORG" \
-            --recipes-dir cvcpkg/recipes \
+            --recipes-dir "$RUNNER_TEMP/recipes" \
             --no-default-recipes \
             --token "$CVCPKG_TOKEN"
+
+  # The BSD and Haiku columns, built by the cvcpkg.org fleet: GitHub has no BSD or
+  # Haiku runners, and the fleet's builders made every dependency those bundles
+  # link (OpenBSD keeps no ABI between releases, so libcvc there has to build on
+  # the same 7.7 the deps did). push-recipes put the pinned recipes on the server;
+  # this submits them as one DAG in the cvc org, so the builders fetch them and
+  # publish under it, at compute-revisions' +cvc.N.
+  #
+  # A recipe builds only on the columns its matrix names (submit-dag skips the
+  # rest). Haiku is not submitted yet: libcvc and ari have rows, but the fleet's
+  # Haiku box is unreachable and their Haiku deps wait on cy-pca/cvcpkg#644; add
+  # haiku to --platform when both are back.
+  # --no-deps: every dependency comes from the catalog, which cy-pca/cvcpkg
+  # populates; an auto-added dep job would publish under the cvc org, where it
+  # does not belong. A missing one fails that column's install-deps, by name.
+  # --skip-existing: a rerun builds only what is not published yet.
+  # A wait past --wait-timeout with nothing failed exits 75: the builds go on on
+  # the fleet and publish when they finish, so this job passes with a notice.
+  fleet-bsd-haiku:
+    needs: [compute-revisions, push-recipes]
+    if: ${{ github.event_name == 'push' || github.event.inputs.dry_run == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install cvcpkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install 'cvcpkg[publish] @ git+https://github.com/cy-pca/cvcpkg@master'
+      - name: Pin the recipes as push-recipes did
+        shell: bash
+        env:
+          REVISIONS: ${{ toJSON(needs.compute-revisions.outputs) }}
+          SOURCE_URL: ${{ needs.push-recipes.outputs.source_url }}
+          SOURCE_SHA256: ${{ needs.push-recipes.outputs.source_sha256 }}
+        run: |
+          python3 .github/scripts/pin-recipe-source.py --recipes cvcpkg/recipes \
+            --out "$RUNNER_TEMP/recipes" --url "$SOURCE_URL" --sha256 "$SOURCE_SHA256" \
+            --revisions-json "$REVISIONS"
+      - name: Build the family's BSD and Haiku columns on the fleet
+        id: dag
+        shell: bash
+        run: |
+          set -uo pipefail
+          dag="libcvc-${GITHUB_REF_NAME//[^A-Za-z0-9._-]/-}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          dag="${dag:0:64}"
+          echo "DAG_ID=$dag" >> "$GITHUB_ENV"
+          echo "DAG $dag: $CVCPKG_SERVER/v1/builds?dag_id=$dag"
+          cvcpkg builds submit-dag \
+            --server "$CVCPKG_SERVER" --token "$CVCPKG_TOKEN" --org "$CVCPKG_ORG" \
+            --platform freebsd,openbsd,netbsd --arch x86_64 \
+            --config release --link shared \
+            --recipes-dir "$RUNNER_TEMP/recipes" \
+            --dag-id "$dag" --no-deps --skip-existing \
+            --wait --wait-timeout 6000 \
+            libcvc ari arisrv ari-media arix arisrvx cvcgl arigl pycvc-cp312
+          rc=$?
+          if [ "$rc" = 75 ]; then
+            echo "::notice::Still building on the fleet after 100 min, nothing failed; the bundles publish when they finish ($CVCPKG_SERVER/v1/builds?dag_id=$dag)."
+            exit 0
+          fi
+          exit "$rc"
+      # A cancelled run cancels its queued fleet jobs; running ones finish and publish.
+      - name: Cancel this run's queued fleet jobs
+        if: cancelled() && env.DAG_ID != ''
+        shell: bash
+        run: cvcpkg builds cancel-dag "$DAG_ID" --server "$CVCPKG_SERVER" --token "$CVCPKG_TOKEN" || true
 
   compute-revisions:
     needs: ensure-org
@@ -334,8 +462,10 @@ jobs:
   # Ends a run whose CUDA lane job never got a runner, instead of leaving it
   # open until GitHub cancels the job at 24 h.
   #
-  # Exits as soon as every CUDA job of this run has a runner (usually within
-  # minutes). If one waits STALE_MINUTES while no job runs on that lane, it
+  # Exits as soon as each CUDA lane's first job of this run (build-cuda,
+  # build-cuda-windows) has a runner, usually within minutes. build-cuda-gl
+  # starts hours later and is not watched (see there). If one waits
+  # STALE_MINUTES while no job runs on that lane, it
   # warns, waits for the rest of the run to finish, then cancels the run, so
   # `gh run rerun --failed` is possible right away. A normal Windows CUDA build
   # takes about 30 min, so 60 min of queueing with nothing running on the lane
@@ -1014,8 +1144,8 @@ jobs:
           bash cvcpkg/recipes/libcvc-examples/build.sh
           # Every program the recipe lists, and the documents arigl and ari run.
           for b in lsystem_forest lsystem_coast terrain_lab bunny_shadow volren_bunny \
-                   volslice_bunny nav_city_swarm nav_city_drive nav_fog_ghost nav_finale \
-                   nav_swarm_demo nav_train_demo nav_material_demo libcvc-examples-web; do
+                   volslice_bunny nav_swarm_demo nav_train_demo nav_material_demo \
+                   libcvc-examples-web; do
             test -x "stage-libcvc-examples/bin/$b" \
               || { echo "::error::libcvc-examples did not install bin/$b"; exit 1; }
           done
@@ -1047,7 +1177,9 @@ jobs:
         # against the libcvc just installed into $STAGE, so the published ari always
         # matches the libcvc built from this tree (its FTXUI backend and .ari loader
         # live in libcvc).  The macOS and Windows twins are at the end of this job.
-        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'linux' && matrix.config == 'release' && matrix.pyver == '311' }}
+        # In a debug row it is a Debug build against the debug libcvc there, packed
+        # `--config debug`; so are ari-media and arisrv, on Linux and macOS.
+        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'linux' && matrix.pyver == '311' }}
         shell: bash
         env:
           CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
@@ -1061,7 +1193,7 @@ jobs:
           export CVC_BUILD_DIR="$GITHUB_WORKSPACE/build-ari"
           export CVC_INSTALL_DIR="$GITHUB_WORKSPACE/stage-ari"
           export CVC_DEPS_PREFIX="$STAGE;$DEPS"
-          export CVC_BUILD_TYPE=Release
+          export CVC_BUILD_TYPE="${{ matrix.config }}"
           export CVC_JOBS="$(nproc)"
           bash cvcpkg/recipes/ari/build.sh
           test -x stage-ari/bin/ari
@@ -1073,7 +1205,7 @@ jobs:
           cvcpkg pack cvcpkg/recipes/ari \
             --from-prefix stage-ari \
             --platform "${{ matrix.target.platform }}" \
-            --config release --link shared --local \
+            --config "${{ matrix.config }}" --link shared --local \
             --cvc-revision ${{ needs.compute-revisions.outputs.ari }} \
             --output-dir dist
           if [ "$DO_PUBLISH" = "1" ]; then
@@ -1083,7 +1215,7 @@ jobs:
             cvcpkg publish ari \
               --server "$CVCPKG_SERVER" --org "$CVCPKG_ORG" \
               --platform "${{ matrix.target.platform }}" \
-              --config release --link shared --output-dir dist \
+              --config "${{ matrix.config }}" --link shared --output-dir dist \
               --token "$CVCPKG_TOKEN"
           else
             echo "dry-run: skipping ari publish"
@@ -1097,7 +1229,7 @@ jobs:
         # so no host FFmpeg stands in for it. Without FFmpeg it would still build and pack, with no
         # player, so it must say it has one, play the clip the player test plays, and link
         # ffmpeg-lgpl's libavformat. The macOS and Windows twins are at the end of this job.
-        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'linux' && matrix.config == 'release' && matrix.pyver == '311' }}
+        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'linux' && matrix.pyver == '311' }}
         shell: bash
         env:
           CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
@@ -1114,7 +1246,7 @@ jobs:
           export CVC_INSTALL_DIR="$GITHUB_WORKSPACE/stage-ari-media"
           export CVC_DEPS_PREFIX="$STAGE;$DEPS;$MEDIA"
           export CVC_FFMPEG_PREFIX="$MEDIA"
-          export CVC_BUILD_TYPE=Release
+          export CVC_BUILD_TYPE="${{ matrix.config }}"
           export CVC_JOBS="$(nproc)"
           bash cvcpkg/recipes/ari-media/build.sh
           test -x stage-ari-media/bin/ari-media
@@ -1145,7 +1277,7 @@ jobs:
           cvcpkg pack cvcpkg/recipes/ari-media \
             --from-prefix stage-ari-media \
             --platform "${{ matrix.target.platform }}" \
-            --config release --link shared --local \
+            --config "${{ matrix.config }}" --link shared --local \
             --cvc-revision ${{ needs.compute-revisions.outputs.ari_media }} \
             --output-dir dist
           if [ "$DO_PUBLISH" = "1" ]; then
@@ -1155,7 +1287,7 @@ jobs:
             cvcpkg publish ari-media \
               --server "$CVCPKG_SERVER" --org "$CVCPKG_ORG" \
               --platform "${{ matrix.target.platform }}" \
-              --config release --link shared --output-dir dist \
+              --config "${{ matrix.config }}" --link shared --output-dir dist \
               --token "$CVCPKG_TOKEN"
           else
             echo "dry-run: skipping ari-media publish"
@@ -1171,7 +1303,7 @@ jobs:
         # (PRIVATE to cvc, so only the binary can say). So it must open a room on loopback and report
         # each of them, then stop cleanly on SIGTERM, the way a service manager stops it. The macOS
         # and Windows twins are at the end of this job.
-        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'linux' && matrix.config == 'release' && matrix.pyver == '311' }}
+        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'linux' && matrix.pyver == '311' }}
         shell: bash
         env:
           CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
@@ -1185,7 +1317,7 @@ jobs:
           export CVC_BUILD_DIR="$GITHUB_WORKSPACE/build-arisrv"
           export CVC_INSTALL_DIR="$GITHUB_WORKSPACE/stage-arisrv"
           export CVC_DEPS_PREFIX="$STAGE;$DEPS"
-          export CVC_BUILD_TYPE=Release
+          export CVC_BUILD_TYPE="${{ matrix.config }}"
           export CVC_JOBS="$(nproc)"
           bash cvcpkg/recipes/arisrv/build.sh
           test -x stage-arisrv/bin/arisrv
@@ -1208,7 +1340,7 @@ jobs:
           cvcpkg pack cvcpkg/recipes/arisrv \
             --from-prefix stage-arisrv \
             --platform "${{ matrix.target.platform }}" \
-            --config release --link shared --local \
+            --config "${{ matrix.config }}" --link shared --local \
             --cvc-revision ${{ needs.compute-revisions.outputs.arisrv }} \
             --output-dir dist
           if [ "$DO_PUBLISH" = "1" ]; then
@@ -1218,7 +1350,7 @@ jobs:
             cvcpkg publish arisrv \
               --server "$CVCPKG_SERVER" --org "$CVCPKG_ORG" \
               --platform "${{ matrix.target.platform }}" \
-              --config release --link shared --output-dir dist \
+              --config "${{ matrix.config }}" --link shared --output-dir dist \
               --token "$CVCPKG_TOKEN"
           else
             echo "dry-run: skipping arisrv publish"
@@ -1860,7 +1992,7 @@ jobs:
           tools: cmake ninja
 
       - name: Build, pack & publish ari [macOS]
-        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'macos' && matrix.config == 'release' && matrix.pyver == '311' }}
+        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'macos' && matrix.pyver == '311' }}
         shell: bash
         env:
           CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
@@ -1874,7 +2006,7 @@ jobs:
           export CVC_BUILD_DIR="$GITHUB_WORKSPACE/build-ari"
           export CVC_INSTALL_DIR="$GITHUB_WORKSPACE/stage-ari"
           export CVC_DEPS_PREFIX="$STAGE;$DEPS"
-          export CVC_BUILD_TYPE=Release
+          export CVC_BUILD_TYPE="${{ matrix.config }}"
           export CVC_JOBS="$(sysctl -n hw.ncpu)"
           bash cvcpkg/recipes/ari/build.sh
           test -x stage-ari/bin/ari
@@ -1897,7 +2029,7 @@ jobs:
           cvcpkg pack cvcpkg/recipes/ari \
             --from-prefix stage-ari \
             --platform macos \
-            --config release --link shared --local \
+            --config "${{ matrix.config }}" --link shared --local \
             --cvc-revision ${{ needs.compute-revisions.outputs.ari }} \
             --output-dir dist
           if [ "$DO_PUBLISH" = "1" ]; then
@@ -1907,7 +2039,7 @@ jobs:
             cvcpkg publish ari \
               --server "$CVCPKG_SERVER" --org "$CVCPKG_ORG" \
               --platform macos \
-              --config release --link shared --output-dir dist \
+              --config "${{ matrix.config }}" --link shared --output-dir dist \
               --token "$CVCPKG_TOKEN"
           else
             echo "dry-run: skipping ari publish"
@@ -1915,7 +2047,7 @@ jobs:
 
       - name: Build, pack & publish ari-media [macOS]
         # The twin of "... ari-media [Linux]", with otool in place of readelf.
-        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'macos' && matrix.config == 'release' && matrix.pyver == '311' }}
+        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'macos' && matrix.pyver == '311' }}
         shell: bash
         env:
           CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
@@ -1932,7 +2064,7 @@ jobs:
           export CVC_INSTALL_DIR="$GITHUB_WORKSPACE/stage-ari-media"
           export CVC_DEPS_PREFIX="$STAGE;$DEPS;$MEDIA"
           export CVC_FFMPEG_PREFIX="$MEDIA"
-          export CVC_BUILD_TYPE=Release
+          export CVC_BUILD_TYPE="${{ matrix.config }}"
           export CVC_JOBS="$(sysctl -n hw.ncpu)"
           bash cvcpkg/recipes/ari-media/build.sh
           test -x stage-ari-media/bin/ari-media
@@ -1961,7 +2093,7 @@ jobs:
           cvcpkg pack cvcpkg/recipes/ari-media \
             --from-prefix stage-ari-media \
             --platform macos \
-            --config release --link shared --local \
+            --config "${{ matrix.config }}" --link shared --local \
             --cvc-revision ${{ needs.compute-revisions.outputs.ari_media }} \
             --output-dir dist
           if [ "$DO_PUBLISH" = "1" ]; then
@@ -1971,7 +2103,7 @@ jobs:
             cvcpkg publish ari-media \
               --server "$CVCPKG_SERVER" --org "$CVCPKG_ORG" \
               --platform macos \
-              --config release --link shared --output-dir dist \
+              --config "${{ matrix.config }}" --link shared --output-dir dist \
               --token "$CVCPKG_TOKEN"
           else
             echo "dry-run: skipping ari-media publish"
@@ -1980,7 +2112,7 @@ jobs:
       - name: Build, pack & publish arisrv [macOS]
         # The same checks as on Linux. macOS has no GNU timeout, so the relay runs in the background
         # and gets its SIGTERM by pid, with a SIGKILL 30 s later if it has not stopped by then.
-        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'macos' && matrix.config == 'release' && matrix.pyver == '311' }}
+        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'macos' && matrix.pyver == '311' }}
         shell: bash
         env:
           CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
@@ -1994,7 +2126,7 @@ jobs:
           export CVC_BUILD_DIR="$GITHUB_WORKSPACE/build-arisrv"
           export CVC_INSTALL_DIR="$GITHUB_WORKSPACE/stage-arisrv"
           export CVC_DEPS_PREFIX="$STAGE;$DEPS"
-          export CVC_BUILD_TYPE=Release
+          export CVC_BUILD_TYPE="${{ matrix.config }}"
           export CVC_JOBS="$(sysctl -n hw.ncpu)"
           bash cvcpkg/recipes/arisrv/build.sh
           test -x stage-arisrv/bin/arisrv
@@ -2026,7 +2158,7 @@ jobs:
           cvcpkg pack cvcpkg/recipes/arisrv \
             --from-prefix stage-arisrv \
             --platform macos \
-            --config release --link shared --local \
+            --config "${{ matrix.config }}" --link shared --local \
             --cvc-revision ${{ needs.compute-revisions.outputs.arisrv }} \
             --output-dir dist
           if [ "$DO_PUBLISH" = "1" ]; then
@@ -2036,7 +2168,7 @@ jobs:
             cvcpkg publish arisrv \
               --server "$CVCPKG_SERVER" --org "$CVCPKG_ORG" \
               --platform macos \
-              --config release --link shared --output-dir dist \
+              --config "${{ matrix.config }}" --link shared --output-dir dist \
               --token "$CVCPKG_TOKEN"
           else
             echo "dry-run: skipping arisrv publish"
@@ -3292,7 +3424,7 @@ jobs:
             --output-dir dist \
             --token "$CVCPKG_TOKEN"
 
-      # ── CUDA family: pycvc-cp311-cuda + pycvc-gl-cp311-cuda ─────────────────────────
+      # ── CUDA family: pycvc-cp311-cuda here, pycvc-gl-cp311-cuda in build-cuda-gl ────
       #
       # Which packages need a -cuda peer is decided by ONE question: does this
       # package's own compiled output change when CVC_USING_CUDA flips?
@@ -3312,8 +3444,10 @@ jobs:
       # These steps mirror the CPU `build` job's Linux family steps; the only
       # deltas are the CUDA stage prefix and the -cuda recipe names. Guarded
       # with !cancelled() so one package failing does not skip the others.
+      # pycvc-gl-cp311-cuda links this release's published cvcgl, which the
+      # `build` job publishes, so it is built in build-cuda-gl, after that job.
 
-      # swig for the pycvc-cp311-cuda / pycvc-gl-cp311-cuda steps below, FROM THE
+      # swig for the pycvc-cp311-cuda step below (and build-cuda-gl's), FROM THE
       # CATALOG — the same `swig` those recipes already declare under host_tools.
       # fetch-cvcpkg installs build+runtime deps only ("host_tools excluded —
       # CI provides cmake/ninja"), which is true of the GitHub-hosted images but
@@ -3328,16 +3462,15 @@ jobs:
         if: ${{ !cancelled() && matrix.config == 'release' }}
         uses: ./.github/actions/install-cvcpkg-swig
 
-      - name: Install CUDA family deps (Python 3.11 + numpy + VTK)
+      - name: Install CUDA family deps (Python 3.11 + numpy)
         if: ${{ !cancelled() && matrix.config == 'release' }}
         shell: bash
         run: |
           set -euo pipefail
           PY="$GITHUB_WORKSPACE/py"
-          # Same set as the CPU family step. The PUBLISHED cvcgl that
-          # pycvc-gl-cp311-cuda links comes later, from "Install this release's
-          # cvcgl", which waits for the build job to publish it.
-          cvcpkg install python311 numpy-cp311 vtk vtk-python-cp311 xorgproto \
+          # The core bindings need no VTK (bindings/pycvc finds it only for
+          # pycvc.gl); build-cuda-gl installs VTK and cvcgl for pycvc-gl-cp311-cuda.
+          cvcpkg install python311 numpy-cp311 \
             --prefix "$PY" --config release --link shared
           # numpy's bundled openblas is not self-resolved by RPATH, so a bare
           # `import numpy` (which find_package(Python3 ... NumPy) performs)
@@ -3345,10 +3478,7 @@ jobs:
           #
           # This reaches every later step (GITHUB_ENV), so each cvcpkg call below
           # drops it (env -u LD_LIBRARY_PATH): cvcpkg is a frozen binary with its
-          # own libraries, and once cvcgl's closure is in $PY/lib it loads those
-          # instead and segfaults on exit. v4.0.3's cvcgl install did, 40 times out
-          # of 40, each after "done", and the wait below read it as "not on the
-          # catalog yet" for 120 min.
+          # own libraries, and loads $PY/lib's instead (see build-cuda-gl).
           export LD_LIBRARY_PATH="$PY/lib/python3.11/site-packages/numpy.libs:$PY/lib:${LD_LIBRARY_PATH:-}"
           NPY_INC="$("$PY/bin/python3.11" -c 'import numpy; print(numpy.get_include())')"
           {
@@ -3407,23 +3537,185 @@ jobs:
             echo "dry-run: skipping pycvc-cp311-cuda publish"
           fi
 
-      # pycvc-gl-cp311-cuda links the published cvcgl (this job does not build
-      # cvcgl; see the family header above), and it must be THIS release's: its
-      # recipe pins cvcgl ==<version>, so consumers install it beside this
-      # release's cvcgl whatever it was built against. An unversioned install
-      # took the newest cvcgl on the catalog, and the build job publishes cvcgl
-      # well after this lane gets here: v4.0.1's pycvc-gl-cp311-cuda was built
-      # against cvcgl 4.0.0+cvc.3 (installed 20:16Z; cvcgl 4.0.1 published at
-      # 21:05Z). So wait for `cvcgl==<version>` (any +cvc.N) on the catalog, up
-      # to WAIT_MINUTES, and fail rather than link another release. A dry run
-      # publishes nothing, so there it falls back to the newest cvcgl.
-      - name: Install this release's cvcgl (waits for the build job to publish it)
+      # The container runs as root (--user root, needed for apt) but the
+      # workspace is a bind-mount of the runner's _work dir on the host, and the
+      # runner service there is an unprivileged user. Everything this job writes
+      # — including .git — therefore lands root-owned, and the NEXT job to use
+      # this runner fails trying to clean or re-checkout it. The symptom is an
+      # unrelated job going red on a machine nobody touched, so restore
+      # ownership here rather than leaving that landmine.
+      # if: always() — a failed build leaves exactly the same root-owned tree.
+      - name: Restore workspace ownership to the runner user
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The parent dir is created by the runner process itself (outside the
+          # container), so it still carries the host user's uid:gid.
+          owner="$(stat -c '%u:%g' "$(dirname "$GITHUB_WORKSPACE")")"
+          echo "Restoring $GITHUB_WORKSPACE to $owner"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  # ── pycvc-gl-cp311-cuda, once the build matrix has published cvcgl ────────
+  #
+  # pycvc-gl-cp311-cuda links the published cvcgl (no CUDA lane builds cvcgl; see
+  # build-cuda's family header), and it must be THIS release's: its recipe pins
+  # cvcgl ==<version>, so consumers install it beside this release's cvcgl
+  # whatever it was built against. v4.0.1's was built against cvcgl 4.0.0+cvc.3,
+  # by an unversioned install that took the newest cvcgl on the catalog. The
+  # cvcgl comes from the `build` job's linux x86_64 release row (pyver 311).
+  #
+  # This used to be the last step of build-cuda, which polled the catalog for that
+  # cvcgl for up to 120 min. The build rows wait in the GitHub-hosted queue, often
+  # for hours, while build-cuda gets its self-hosted runner at once, so the wait
+  # ran out first: v4.0.10's build-cuda gave up at 16:10Z, and the linux row
+  # published cvcgl 4.0.10 at 17:00Z. v4.0.9 failed the same way, and the last
+  # pycvc-gl-cp311-cuda on the catalog was 4.0.7. A job of its own that needs
+  # `build` starts once every build row has finished, however late, and holds no
+  # runner while it waits. A job cannot need a single matrix row, so it waits for
+  # all of them (in v4.0.10 the linux row finished last anyway).
+  #
+  # It also needs build-cuda: it does not publish unless libcvc-cuda and
+  # pycvc-cp311-cuda, its runtime deps, did. It rebuilds libcvc-cuda from the
+  # same source with the recipe's script (about 8 min on this runner) instead of
+  # installing the published one, so a dry run, which publishes nothing, builds
+  # what a tag builds.
+  #
+  # Reruns publish only what is missing: `cvcpkg publish` skips a variant whose
+  # exact version (+cvc.N), platform, arch, config and link are on the server
+  # already ("skipping ... (already on server)"), and every pack pins its +cvc.N
+  # from compute-revisions, which a rerun of failed jobs keeps. `gh run rerun
+  # --failed` reruns this job along with a failed build row or build-cuda.
+  #
+  # cuda-lane-watchdog does not cover this job: it exits once build-cuda and
+  # build-cuda-windows have runners, hours before this job exists. If the linux
+  # CUDA runner goes offline between build-cuda and the end of the build
+  # matrix, this job waits for it until GitHub cancels it at 24 h. Everything
+  # else in the run has published by then.
+  build-cuda-gl:
+    needs: [compute-revisions, build, build-cuda]
+    # !cancelled(): a failed build row must not skip it. It checks the catalog
+    # for this release's cvcgl instead, so it fails only when the linux row did
+    # not publish one.
+    if: ${{ !cancelled() && needs.build-cuda.result == 'success' }}
+    runs-on: [self-hosted, linux, cuda]
+    timeout-minutes: 120
+    # build-cuda's image, for build-cuda's reason: the glibc floor.
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu22.04
+      options: --user root
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [release]
+    steps:
+      # build-cuda's first steps, for its reasons (see there): this bare toolkit
+      # image has no cmake, ninja, python or git, and they must be in place
+      # before actions/checkout.
+      - name: Install build toolchain (container)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential git curl ca-certificates \
+            python3 python3-pip python3-venv python-is-python3
+          pip install --no-cache-dir 'cmake<4' ninja
+
+      - uses: actions/checkout@v5
+
+      - name: Install cvcpkg (from cy-pca/cvcpkg master)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install 'cvcpkg[publish] @ git+https://github.com/cy-pca/cvcpkg@master'
+          cvcpkg --version
+
+      - name: Fetch cvcpkg
+        id: libcvc-deps
+        uses: ./.github/actions/fetch-cvcpkg
+        with:
+          build_type: Release
+          link: shared
+
+      - name: Ensure cvcpkg can publish (httpx)
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="$(command -v cvcpkg)"
+          if [ "$(head -c 2 "$exe")" != "#!" ]; then
+            echo "cvcpkg publish extra ok: $exe is the frozen cvcpkg, which bundles httpx"
+            exit 0
+          fi
+          py="$(head -n1 "$exe" | sed -e 's/^#!//' -e 's/[[:space:]].*$//')"
+          if [ "$py" = "/bin/sh" ]; then
+            py="$(sed -n "2s/^'''exec' \"\([^\"]*\)\".*/\1/p" "$exe")"
+          fi
+          case "$py" in */python*) ;; *) py="$(command -v python3)" ;; esac
+          "$py" -m pip install 'httpx>=0.24'
+          "$py" -c 'import httpx; print("cvcpkg publish extra ok: httpx", httpx.__version__)'
+
+      # The libcvc-cuda that pycvc-gl-cp311-cuda compiles against, built as
+      # build-cuda builds the one it publishes. build-cuda checks that configure
+      # enabled each feature; this job runs only after it passed.
+      - name: Build & install libcvc-cuda (the recipe's script)
+        shell: bash
+        run: |
+          set -euo pipefail
+          deps="${{ steps.libcvc-deps.outputs.path }}"
+          if [ -z "$deps" ]; then
+            deps="${LIBCVC_DEPS_PREFIX:-$HOME/libcvc-deps}"
+          fi
+          export CVC_SOURCE_DIR="$GITHUB_WORKSPACE"
+          export CVC_BUILD_DIR="$GITHUB_WORKSPACE/build"
+          export CVC_INSTALL_DIR="$GITHUB_WORKSPACE/stage"
+          export CVC_DEPS_PREFIX="$deps"
+          export CVC_BUILD_TYPE="${{ matrix.config }}"
+          export CVC_LINK=shared
+          bash cvcpkg/recipes/libcvc-cuda/build.sh
+
+      # swig from the catalog, as in build-cuda (the container has none).
+      - name: Install swig (cvcpkg)
+        uses: ./.github/actions/install-cvcpkg-swig
+
+      - name: Install pycvc-gl deps (Python 3.11 + numpy + VTK)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$GITHUB_WORKSPACE/py"
+          # Same set as the CPU family step. The published cvcgl comes next.
+          cvcpkg install python311 numpy-cp311 vtk vtk-python-cp311 xorgproto \
+            --prefix "$PY" --config release --link shared
+          # numpy's bundled openblas is not self-resolved by RPATH, so a bare
+          # `import numpy` (which find_package(Python3 ... NumPy) performs)
+          # fails without numpy.libs on the loader path. Same guard as the CPU job.
+          #
+          # This reaches every later step (GITHUB_ENV), so each cvcpkg call below
+          # drops it (env -u LD_LIBRARY_PATH): cvcpkg is a frozen binary with its
+          # own libraries, and once cvcgl's closure is in $PY/lib it loads those
+          # instead and segfaults on exit. v4.0.3's cvcgl install did, 40 times out
+          # of 40, each after "done", and the old 120-min wait read it as "not on
+          # the catalog yet".
+          export LD_LIBRARY_PATH="$PY/lib/python3.11/site-packages/numpy.libs:$PY/lib:${LD_LIBRARY_PATH:-}"
+          NPY_INC="$("$PY/bin/python3.11" -c 'import numpy; print(numpy.get_include())')"
+          {
+            echo "PY=$PY"
+            echo "NPY_INC=$NPY_INC"
+            echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+          } >> "$GITHUB_ENV"
+
+      # `cvcgl==<version>` (any +cvc.N). The build job has finished, so the linux
+      # row has published it or never will: WAIT_MINUTES only absorbs a slow
+      # catalog. A dry run publishes nothing, so there it falls back to the newest
+      # cvcgl when this version is not on the catalog.
+      - name: Install this release's cvcgl
         id: cvcgl
-        if: ${{ !cancelled() && steps.swig.outcome == 'success' && matrix.config == 'release' }}
         shell: bash
         env:
           DO_PUBLISH: ${{ (github.event_name == 'push' || github.event.inputs.dry_run == 'false') && '1' || '0' }}
-          WAIT_MINUTES: '120'
+          WAIT_MINUTES: '10'
         run: |
           set -euo pipefail
           PY="$GITHUB_WORKSPACE/py"
@@ -3434,8 +3726,8 @@ jobs:
             env -u LD_LIBRARY_PATH cvcpkg install "cvcgl==$VER" --prefix "$PY" --config release \
               --link shared >"$log" 2>&1
           }
-          # Exit 128 + N is cvcpkg killed by signal N (a crash), not a cvcgl still
-          # to come: say so and stop rather than wait out WAIT_MINUTES.
+          # Exit 128 + N is cvcpkg killed by signal N (a crash), not a cvcgl
+          # missing from the catalog: say so and stop.
           crashed() {
             [ "$1" -ge 128 ] || return 1
             cat "$log"
@@ -3464,16 +3756,15 @@ jobs:
             fi
             if [ "$(date +%s)" -ge "$deadline" ]; then
               cat "$log"
-              echo "::error::cvcgl $VER (linux/x86_64/release) did not reach the catalog within $WAIT_MINUTES min, so pycvc-gl-cp311-cuda is not built against another release's cvcgl. Rerun this job once the build job has published cvcgl $VER."
+              echo "::error::cvcgl $VER (linux/x86_64/release) is not on the catalog, and every build row has finished: the 'build (release, 311, ubuntu-22.04, linux, x86_64)' row did not publish it. Fix that row, then rerun the failed jobs (gh run rerun --failed reruns this one with it)."
               exit 1
             fi
-            echo "$(date -u +%H:%M:%SZ) cvcgl $VER is not on the catalog yet (the build job publishes it); retrying in 2 min"
-            sleep 120
+            echo "$(date -u +%H:%M:%SZ) cvcgl $VER is not on the catalog yet; retrying in 1 min"
+            sleep 60
           done
           cat "$log"
 
       - name: Build, pack & publish pycvc-gl-cp311-cuda
-        if: ${{ !cancelled() && steps.swig.outcome == 'success' && steps.cvcgl.outcome == 'success' && matrix.config == 'release' }}
         shell: bash
         env:
           CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
@@ -3487,7 +3778,7 @@ jobs:
           : "${CVC_SWIG_EXECUTABLE:?cvcpkg swig missing -- the Install swig (cvcpkg) step did not run}"
           : "${SWIG_LIB:?SWIG_LIB unset -- the Install swig (cvcpkg) step did not run}"
           # Scene module. cvcgl comes from $PY (the published single package),
-          # not from a source build — see the family header above.
+          # not from a source build — see build-cuda's family header.
           #
           # -L$PY/lib: the published static cvcgl's export links libX11 BY NAME
           # ($<LINK_ONLY:X11> -> a bare -lX11). This container has no system
@@ -3530,21 +3821,13 @@ jobs:
             echo "dry-run: skipping pycvc-gl-cp311-cuda publish"
           fi
 
-      # The container runs as root (--user root, needed for apt) but the
-      # workspace is a bind-mount of the runner's _work dir on the host, and the
-      # runner service there is an unprivileged user. Everything this job writes
-      # — including .git — therefore lands root-owned, and the NEXT job to use
-      # this runner fails trying to clean or re-checkout it. The symptom is an
-      # unrelated job going red on a machine nobody touched, so restore
-      # ownership here rather than leaving that landmine.
-      # if: always() — a failed build leaves exactly the same root-owned tree.
+      # Root-owned files on the runner's bind-mounted workspace break the next
+      # job there; see the same step in build-cuda.
       - name: Restore workspace ownership to the runner user
         if: always()
         shell: bash
         run: |
           set -euo pipefail
-          # The parent dir is created by the runner process itself (outside the
-          # container), so it still carries the host user's uid:gid.
           owner="$(stat -c '%u:%g' "$(dirname "$GITHUB_WORKSPACE")")"
           echo "Restoring $GITHUB_WORKSPACE to $owner"
           chown -R "$owner" "$GITHUB_WORKSPACE"

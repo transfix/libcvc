@@ -133,7 +133,9 @@ cvc::world_clock_keys scene_clock_keys(const SceneClock &clock);
 // host's bind prefix. The declared rate and pause go on the clock when the first drive() binds it.
 class SceneClockDriver {
 public:
-  SceneClockDriver(cvc::app &app, const SceneClock &resolved);
+  // `clock` is the clock it drives: null, the app's (app.world_clock()); a mounted scene's own
+  // (cvc::scene_clock, ARIADNE_SHELL.md 4.4) otherwise, which must outlive this driver.
+  SceneClockDriver(cvc::app &app, const SceneClock &resolved, cvc::world_clock *clock = nullptr);
   ~SceneClockDriver();
   SceneClockDriver(const SceneClockDriver &) = delete;
   SceneClockDriver &operator=(const SceneClockDriver &) = delete;
@@ -188,6 +190,9 @@ public:
   // realize_scene) does too.
   static void use_vehicle_clock(cvc::app &app, const Scene &scene,
                                 std::vector<std::string> *warnings = nullptr);
+  // The same on `clock`: a mounted scene's own (ARIADNE_SHELL.md 4.4).
+  static void use_vehicle_clock(cvc::world_clock &clock, const Scene &scene,
+                                std::vector<std::string> *warnings = nullptr);
   // The world of `scene` from its spec alone: the node transforms composed, each body node's mesh
   // read from its source: (a primitive, a heightfield, a file or an asset), its heightfield's grid
   // for a terrain; each generated_world node run here (its world made now, its world.* keys under
@@ -202,10 +207,13 @@ public:
   // The world from bodies a renderer already holds: their nodes, world matrices and meshes, and
   // the heightfields by node id for terrain bodies. Problems warn, naming the node, and leave that
   // body out. Null only when the physics world itself could not be made.
+  // `clock` is the clock it steps on (its physics step is whole quanta of it, and sync() times
+  // with it): null, the app's; a mounted scene's own (ARIADNE_SHELL.md 4.4), which must outlive it.
   static std::unique_ptr<SceneWorld>
   build(cvc::app &app, const ScenePhysics &spec, const std::vector<SceneBodyInput> &bodies,
         const std::map<std::string, std::shared_ptr<const cvc::height_field>> &fields,
-        const std::string &stats_key, std::vector<std::string> *warnings);
+        const std::string &stats_key, std::vector<std::string> *warnings,
+        cvc::world_clock *clock = nullptr);
 
   ~SceneWorld();
   SceneWorld(const SceneWorld &) = delete;
@@ -232,11 +240,17 @@ public:
   // one. The bodies take a new world at the next sync().
   std::shared_ptr<const cvc::world::world_geometry>
   world_geometry(const std::string &id, std::uint64_t *revision = nullptr) const;
+  // Goes up each time the ground of the world on changes: a switch to another world (set_world),
+  // or a new world's bodies put in for one of its nodes (a generated world's Regenerate, a
+  // dataset loaded or reloaded). A water's sea changing doesn't count. A server's holon respawns
+  // everyone when it moves (holon::attach_world).
+  std::uint64_t ground_rev() const noexcept;
   // That world as the navigator sees it (cvc::nav::world_grid): `cell` m samples over its terrain,
   // or a square `half` m either side of the terrain's centre. A terrain node's grid is its height
   // field's; a node with a body of its own is a flat ground: an open walled grid over its
-  // footprint. Made once per world revision, cell and half, and kept until the next. Null when the
-  // node has no world yet, no body, or its world has no terrain (it warns).
+  // footprint (the world's grid, scene.world.grid and the vehicles', also blocks what stands on it:
+  // the world's other static nodes). Made once per world revision, cell and half, and kept until
+  // the next. Null when the node has no world yet, no body, or its world has no terrain (it warns).
   std::shared_ptr<const cvc::nav::world_grid> grid(const std::string &id, double cell,
                                                    double half = 0.0,
                                                    std::vector<std::string> *warnings = nullptr);
@@ -406,6 +420,11 @@ private:
   // vehicles take them.
   void ground_of_world_on(std::shared_ptr<const cvc::nav::world_grid> &grid,
                           std::shared_ptr<const cvc::world::world_geometry> &made);
+  // The world on's grid, as the navigator sees it: its first node's that has one (grid()). A flat
+  // ground's has the world's other static nodes over it blocked: each sample under one's footprint
+  // that its top stands 0.5 m or more over. Kept while that ground's grid is the same.
+  std::shared_ptr<const cvc::nav::world_grid> grid_of_world_on(double cell,
+                                                               std::vector<std::string> *warnings);
   // The scene.world keys, when the world on changed since the last time (or `force`).
   void publish_worlds(bool force);
   // The wind's field after the scene wind's keys (bind_wind) and the weathers' storms.

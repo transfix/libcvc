@@ -90,6 +90,22 @@ public:
     // pull can hold a speed: a Humvee-sized agent parked at 5.5 m/s drove on to the map's edge.
     bool stop_at_goal = false;
     bool park_hold = false;
+    // THE PLANT ARM'S TIGHT TURNS (default false = OFF, byte-identical; plant_drive::backing): a
+    // vehicle on a plant that must turn hard with a wall within its stopping distance ahead backs
+    // up with its wheels the other way until it has a wheelbase of room (a three-point turn), and
+    // the stopping governor takes the wall ahead whatever way its measured speed points. Without
+    // it a Humvee on Jolt that met a wall it had to turn along stood there: the kinematic arm
+    // creeps into the wall's margin to turn, which a vehicle with mass and a turning circle cannot.
+    bool plant_turns = false;
+    // THE PLANT ARM'S ROOM FOR EACH OTHER (default false = OFF, byte-identical; plant_drive::peers
+    // and ::give_way): a vehicle on a plant brakes for another of this world's agents in its lane
+    // ahead within its stopping distance, as for a wall, and backing up for one behind it; one
+    // held at rest by another at rest for 1 s backs off with its wheels the other way and passes
+    // it (on its right, as two meeting head on both turn right), held as state so jitter cannot
+    // flip it. Without it a Jolt fleet's vehicles pushed into each other at full throttle and
+    // stood there: min_gap moves positions, which cannot move a body, and the drive braked only
+    // for walls and people. The kinematic arm is unchanged.
+    bool plant_give_way = false;
     int sense_every = 4;
     bool freeze_sense = false; // static known map: skip the sense/rebuild path
     double l_occ = 2.2, l_free = -1.4, l_clamp = 8.0;
@@ -125,12 +141,20 @@ public:
     // and GUARANTEES agents never visibly overlap regardless of what the routing asks for.
     float min_gap = 0.0f;
     int min_gap_iters = 4; // relaxation sweeps per step (a few converge a short column)
+    // With min_gap: the agents at rest (arrived, parked) are kept apart too, pushed like the
+    // others, so a crowd at one goal spreads instead of stacking. Default false: only the agents
+    // still driving (byte-unchanged runs).
+    bool min_gap_parked = false;
+    // With min_gap: the gap is measured between points this far ahead of each agent along its
+    // heading (normalized units): a vehicle's middle, its position being its rear axle. Default 0:
+    // between the positions themselves.
+    float min_gap_ahead = 0.0f;
 
     // Where scatter_free() places agent starts and goals. `scattered` (default)
     // picks each uniformly at random from every free cell — the original look.
     // `opposed` clusters every start into a band on one edge of the map and every
     // goal into the opposite edge, so the swarm reads as a deliberate cross-map
-    // migration instead of a random tangle (used by nav_city_swarm).
+    // migration instead of a random tangle (a fleet's `spawn: opposed`).
     enum class spawn { scattered, opposed };
     spawn spawn_layout = spawn::scattered;
   };
@@ -587,6 +611,8 @@ public:
     cfg_.ttl_s = c.ttl_s;
     cfg_.min_gap = c.min_gap;
     cfg_.min_gap_iters = c.min_gap_iters;
+    cfg_.min_gap_parked = c.min_gap_parked;
+    cfg_.min_gap_ahead = c.min_gap_ahead;
     cfg_.sep_radius = c.sep_radius;
     cfg_.sep_gain = c.sep_gain;
   }
@@ -870,7 +896,8 @@ private:
   // each phase took since the last report, and the ticks (and sensed ticks) that covers.
   struct step_profile {
     bool on = false;
-    double sense = 0, rebuild = 0, sdf = 0, carrot = 0, sep = 0, gate = 0, drive = 0, total = 0;
+    double sense = 0, rebuild = 0, sdf = 0, carrot = 0, sep = 0, gate = 0, drive = 0, yield = 0,
+           overlap = 0, rest = 0, total = 0;
     long ticks = 0, sense_ticks = 0;
   };
   step_profile prof_;
@@ -1007,6 +1034,12 @@ private:
   bool ov_any_ = false;
   bool pl_has_a_max_ = false, pl_has_vmax_ = false, pl_has_a_lat_ = false, pl_fp_ = false;
   std::vector<float> pl_steer_cmd_, pl_accel_cmd_, pl_v_stop_; // [n], the last tick's
+  std::vector<std::uint8_t> pl_backing_; // [n], each one's tight turn (config::plant_turns)
+  // config::plant_give_way: [4 n] each one's x, y, heading, speed at the tick's start (the drive's
+  // view of the others), [3 n] its outline (ahead of and behind its rear axle, its half width),
+  // [n] its giving way.
+  std::vector<float> pl_peer_, pl_outline_;
+  std::vector<give_way_state> pl_give_way_;
   std::vector<plant_state> pl_start_;                          // [n], the tick's start
   std::vector<drift_sample> pl_drift_;                         // [n], the last tick's
   std::vector<plant_sample> pl_sample_;                        // [n], the last tick's

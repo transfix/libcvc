@@ -108,6 +108,9 @@ struct LaneProcess {
   std::function<void(const std::string &)> done;
 };
 
+struct MountRequest; // loader.h: a mounts: entry's document, as the host's loader is asked for it
+struct MountResult;
+
 class Runtime {
 public:
   // `prefix` is the cvc::state prefix that relative bind paths splice onto
@@ -211,10 +214,14 @@ public:
   bool has_signal_program() const;
   // Deliver `signal` to the on_signal program, and to the tap that takes signals
   // (set_event_tap). Returns true when one of them will handle it, false when neither is set (the
-  // host then applies the default). `source` says where it came from (e.g. "terminal" for a Ctrl-C
-  // keypress, "os" for a delivered signal). Host thread, outside a pump (it may start the
-  // program's resident; debug builds check it), like post_input; the program runs in the next
-  // drain(). A host that catches an OS signal on another thread hands it over.
+  // host then applies the default). Without an on_signal program, the document passes it on to
+  // its mounted applications that hold delegate.signals for it (docs/roadmap/ARIADNE_SHELL.md
+  // 4.6): an interrupt (SIGINT, SIGQUIT) to the focused one, which takes it over (true), a request
+  // to end to every one, whose handlers run in the next drain (the host's default still applies).
+  // `source` says where it came from (e.g. "terminal" for a Ctrl-C keypress, "os" for a delivered
+  // signal). Host thread, outside a pump (it may start the program's resident; debug builds check
+  // it), like post_input; the program runs in the next drain(). A host that catches an OS signal on
+  // another thread hands it over.
   bool post_signal(const std::string &signal, const std::string &source = "host");
 
   // §12 channel enforcement (runtime backstop): install the document's channel policy so a program
@@ -233,7 +240,10 @@ public:
   // input source (e.g. cvc::gl::SdlInput), BEFORE drain(), so the event is delivered to the
   // on_key/on_pointer residents this same frame (drain() drains the ingress + pumps). Host thread,
   // outside a pump: it may start the residents, then posts to the document's scheduler's ingress
-  // (debug builds check it). A no-op if no matching handler is registered.
+  // (debug builds check it). A no-op if no matching handler is registered. The next drain also
+  // routes it to a mounted application that holds delegate.keys or delegate.pointer: a key to the
+  // one with the focus, the pointer to the one whose window it is over (ARIADNE_SHELL.md 4.6). An
+  // event the host's UI took (InputEvent::ui) goes only there, never to the document's own.
   void post_input(const InputEvent &ev);
 
   // A listener of the document's input events and signals besides its on_key:/on_pointer:/
@@ -256,6 +266,11 @@ public:
   // ending is reported only to `done`, never as a warning. `ari test` runs a tests: case this way.
   // Host thread, outside a pump.
   void run_program(std::string script, std::function<void(const std::string &)> done);
+  // The same in the open mounts: entry `as` (docs/roadmap/ARIADNE_SHELL.md 4.2): chrooted to its
+  // sub-prefix, with its functions, its budget and what it holds. False, and nothing run, when no
+  // entry by that id is open. `ari test --mounted` runs a mounted document's tests: this way.
+  bool run_program_in_mount(const std::string &as, std::string script,
+                            std::function<void(const std::string &)> done);
 
   // Start `p` now as a process of the document's program lane on the document's scheduler (its
   // isolated group's, else app.exec_scheduler()), as an action or a resident is: in an environment
@@ -419,6 +434,21 @@ public:
   // Whether a scene adapter realizes this document's scene: (the gl.scene capability). AppRuntime
   // sets it from its SceneAdapter.
   void set_scene_capable(bool on);
+  // docs/roadmap/ARIADNE_SHELL.md 4.14: whether the main window shows the host's main view (the
+  // document's scene) now: true without a main_window: block, or while it says `show: scene`, and
+  // false while an application's scene is in front (front_scene). Read from the state tree when
+  // called, so a host asks before it draws the frame (AppRuntime tells its SceneAdapter, which
+  // stops drawing a main view nothing would see).
+  bool main_window_shows_scene();
+  // docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): the front application, the one the document's front:
+  // key names, as its sub-prefix, while it is open and has a scene this host can show (gl.scene);
+  // "" otherwise. AppRuntime has its scene adapter draw that scene in the main view
+  // (SceneAdapter::show_front) and marks it there (<sub>.ariadne.scene is "main").
+  std::string front_scope() const;
+  // ... while the host draws it in the main view (its <sub>.ariadne.scene is "main"): the main
+  // window then draws nothing (ariadne.main_window.shows is "front"), keys and the pointer over the
+  // main view go to it, and Escape held for a second sends it back to its window.
+  std::string front_scene() const;
   // Whether that adapter's renderer runs the GLSL a document gives its scene (the gl.scene.shaders
   // capability; SceneAdapter::runs_shaders). AppRuntime sets it with set_scene_capable().
   void set_scene_shaders(bool on);
@@ -479,6 +509,68 @@ public:
   // verb (stream_verbs.h). Lives on the Impl, torn down with the Runtime; call between construction
   // and the first drain().
   cvc::state_exec::document_scope &document_scope();
+
+  // ---- on-demand mounts (docs/roadmap/ARIADNE_SHELL.md 4.2, docs/ARIADNE.md §6.8) ----
+  // A `mounts: <key>` widget holds one isolated mount per child of <key>. When a child with a
+  // `uri` appears, the Runtime asks `loader` for its document (load_mount: the loader resolves and
+  // parses it as a static load: with as: <child> would be) and mounts it at includes.<child> under
+  // the slot's scope: its init: runs, its on_tick: starts. When the child goes, the mount is quit
+  // and freed, and its state stays, so the same child resumes it. The host's loader checks the
+  // document's requires: against the host too; AppRuntime gives one. With none, none mounts.
+  using MountLoader = std::function<MountResult(const MountRequest &)>;
+  void set_mount_loader(MountLoader loader);
+  // A mount's frame budget (4.11): the steps and the seconds its processes may use in a frame and
+  // the bytes they may hold, counted over every process whose scope is under the mount (0: none).
+  struct MountBudget {
+    std::uint64_t steps = 0;
+    double time = 0.0;
+    std::uint64_t memory = 0;
+  };
+  // The default for a principal: `local` (the catalog's, cvc:// and state:// documents), and a
+  // tighter one for `file:<dir>` and `remote:<origin>` documents.
+  static MountBudget default_mount_budget(const std::string &principal);
+  // One mount as it stands: its child's name, its sub-prefix, the URI its entry gives and where it
+  // came from, its principal, why it was refused ("" when mounted), its budget and its use in the
+  // last whole frame, whether it was held to its budget then, and how often it has been.
+  // ARIADNE_SHELL.md 4.5 and 4.12 too: the grant tokens it holds, the network origins it reaches
+  // beyond its principal's (SH11's net_origins), its tests: (ari test --mounted runs them), and
+  // what its load warned (each also posted to the feed).
+  struct MountState {
+    std::string as, scope, uri, canonical, principal, refused;
+    bool mounted = false;
+    bool fetching = false; // ARIADNE_SHELL.md 4.12 (SH13) a link's document is on its way
+    MountBudget budget;
+    std::uint64_t steps = 0;
+    double time = 0.0;
+    std::uint64_t memory = 0;
+    bool held = false;
+    std::uint64_t holds = 0;
+    std::vector<std::string> grants;
+    std::vector<std::string> net_origins;
+    std::vector<std::pair<std::string, std::string>> tests;
+    std::vector<std::string> warnings;
+  };
+  std::vector<MountState> mounts() const;
+  // The local files the open mounts were parsed from (hot reload watches them with the
+  // document's: AppRuntime::reload_if_changed).
+  std::vector<std::string> mount_sources() const;
+  // Whether a mount's file changed since it was parsed; each one that did is parsed again at the
+  // next frame, and keeps its on_tick: resident when its program did not change. Host thread.
+  bool reload_mounts_if_changed();
+  // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): the mounts that carry a scene or datasets
+  // (Widget::mount_scene), as they stand: every load: in the tree (not one under repeat:) and
+  // every open mounts: entry, less the applications the user quit. `hold` is whether its world
+  // holds while its scene is drawn nowhere: its load:'s in_background:, or its entry's
+  // `background` (run | hold), else its slot's in_background:. AppRuntime realizes each one's
+  // scene from this list and takes it down when it leaves the list. False (and `out` left alone)
+  // while a new tree waits for the next frame: the list would be the old tree's. Host thread.
+  struct SceneMount {
+    std::string scope; // its sub-prefix
+    std::string name;  // its application name
+    std::shared_ptr<const MountScene> scene;
+    bool hold = false;
+  };
+  bool scene_mounts(std::vector<SceneMount> &out) const;
 
 private:
   struct Impl;
@@ -546,6 +638,12 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
               std::vector<std::string> *errors = nullptr,
               const std::function<bool(const std::string &)> &has = {},
               const ActionIntrinsicProvider &own = {});
+
+// Write a `state:` block's seeds (LoadResult::state_seeds, a mount's Widget::state_seeds; §5.3),
+// each at resolve_bind(prefix, path), in order: the same keys an init: `(state-set path value)`
+// would write. Call it just before run_init, so init: reads the seeds and may override them, and
+// like init's they win over a widget's def:.
+void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds);
 
 // ---------------------------------------------------------------------------
 // Host-contributed state_exec intrinsics for the PROGRAM lanes (init: and a program `on:` action).

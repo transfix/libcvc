@@ -56,9 +56,10 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARIGL_WITH_PYTHON))
     target_link_libraries(ariglx PRIVATE cvc::cvcGL ${VTK_LIBRARIES})
     vtk_module_autoinit(TARGETS ariglx MODULES ${VTK_LIBRARIES})
     cvc_ariadne_python_host(ariglx)
-    # ... with WebAssembly guests where wasmtime's C API is found (src/ariadne_wasm); with
-    # -DARIGL_WITH_WASM=ON a missing one is a configure error.
-    option(ARIGL_WITH_WASM "ariglx requires WebAssembly guests (wasmtime's C API)" OFF)
+    # ... with WebAssembly guests where a runtime is found (src/ariadne_wasm: wasmtime's C API, or
+    # WAMR's where there is no wasmtime); with -DARIGL_WITH_WASM=ON a missing one is a configure
+    # error.
+    option(ARIGL_WITH_WASM "ariglx requires WebAssembly guests (wasmtime's or WAMR's C API)" OFF)
     include("${CMAKE_CURRENT_LIST_DIR}/../ariadne_wasm/ariadne_wasm.cmake")
     cvc_find_ariadne_wasm(ARIGL_WITH_WASM)
     if(CVC_ARIADNE_WASM_FOUND)
@@ -204,10 +205,33 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   add_test(NAME arigl_url_document COMMAND arigl check https://example.invalid/app/main.ari)
   set_tests_properties(arigl_url_document PROPERTIES
                        PASS_REGULAR_EXPRESSION "arigl runs a document from a path")
+  # The Ariadne shell in place of the gallery (docs/roadmap/ARIADNE_SHELL.md SH10): --shell runs
+  # components/shell.ari on a catalog, the arguments after it the shell's own; CVC_ARIGL_GALLERY
+  # opens the shell on its catalog with the document as one of its applications; --shell with no
+  # catalog, and none installed beside arigl, says so. (cvcgl_ariadne_shell_apps drives the Apps
+  # menu in a window.)
+  set(_arigl_shell_catalog "${_arigl_examples}/shell_apps.json")
+  set(_arigl_components "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
+  add_test(NAME arigl_shell
+           COMMAND arigl snapshot --terminal --width 120 --height 12 --frames 120 --fps 60
+                   --component-path "${_arigl_components}" --shell "${_arigl_shell_catalog}"
+                   --open counter,json_feed)
+  set_tests_properties(arigl_shell PROPERTIES PASS_REGULAR_EXPRESSION "Apps.*Counter.*JSON feed")
+  add_test(NAME arigl_gallery_opens_the_shell
+           COMMAND arigl snapshot --terminal --width 120 --height 12 --frames 120 --fps 60
+                   --component-path "${_arigl_components}" "${_arigl_examples}/apps/counter.ari")
+  set_tests_properties(arigl_gallery_opens_the_shell PROPERTIES
+                       ENVIRONMENT "CVC_ARIGL_GALLERY=${_arigl_shell_catalog}"
+                       PASS_REGULAR_EXPRESSION "Apps.*Counter")
+  add_test(NAME arigl_shell_needs_a_catalog
+           COMMAND arigl snapshot --terminal --component-path "${_arigl_components}" --shell)
+  set_tests_properties(arigl_shell_needs_a_catalog PROPERTIES ENVIRONMENT "CVC_ARIGL_GALLERY="
+                       PASS_REGULAR_EXPRESSION "--shell: no catalog given")
   set_tests_properties(
     arigl_terminal_snapshot arigl_document_args arigl_rejects_bad_document_args
     arigl_terminal_stream_view arigl_window_snapshot arigl_check arigl_docset arigl_url_document
-    arigl_record_needs_seconds arigl_record_not_in_terminal
+    arigl_record_needs_seconds arigl_record_not_in_terminal arigl_shell
+    arigl_gallery_opens_the_shell arigl_shell_needs_a_catalog
     PROPERTIES RESOURCE_LOCK cvcgl_gl_context
                SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 
@@ -228,7 +252,12 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       list(APPEND _relay_python_path "--relay-arg=${_a}")
     endforeach()
     set(_relay_tests)
-    foreach(_scheme grpc ws)
+    # The WebSocket pairs only with CVC_ENABLE_WS: without it the relay has no WebSocket.
+    set(_relay_schemes grpc)
+    if(CVC_ENABLE_WS)
+      list(APPEND _relay_schemes ws)
+    endif()
+    foreach(_scheme IN LISTS _relay_schemes)
       add_test(NAME arisrvx_room_call_arigl_${_scheme}
                COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py"
                        --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:arigl>
@@ -301,8 +330,9 @@ if(EMSCRIPTEN)
     -sSTACK_SIZE=2097152
     -sEXIT_RUNTIME=0
     -sFETCH=1)
+  # Threaded, as arigl's pool below: 4, and two for a physics world's Jolt workers.
   if(CVC_WASM_PTHREADS)
-    target_link_options(cyprty PRIVATE -sPTHREAD_POOL_SIZE=4)
+    target_link_options(cyprty PRIVATE -sPTHREAD_POOL_SIZE=6)
   endif()
   # The component library the document imports (cvc://components/...: its Users and Chat windows),
   # embedded where an install keeps it, as arigl-web does.
@@ -341,8 +371,11 @@ if(EMSCRIPTEN)
       -sSTACK_SIZE=2097152
       -sEXIT_RUNTIME=0
       -sFETCH=1)
+  # Threaded (wasm-mt), a pool of 4 workers and two more for a physics world's Jolt workers
+  # (SceneWorld::build gives its world two in a threaded browser): they start with the world, and
+  # a new worker can't load while the page's main thread waits, so the pool has them ready.
   if(CVC_WASM_PTHREADS)
-    list(APPEND _arigl_wasm_link -sPTHREAD_POOL_SIZE=4)
+    list(APPEND _arigl_wasm_link -sPTHREAD_POOL_SIZE=6)
   endif()
   set(_arigl_components "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components")
   file(GLOB _arigl_component_files CONFIGURE_DEPENDS "${_arigl_components}/*.ari")
@@ -461,15 +494,16 @@ if(EMSCRIPTEN)
       # 16 MB does not.
       list(TRANSFORM _arigl_wasm_link REPLACE "^-sSTACK_SIZE=.*" "-sSTACK_SIZE=8388608"
            OUTPUT_VARIABLE _ariglx_wasm_link)
-      # Threaded (wasm-mt), a pool of 8 workers where arigl has 4, for Python's threads. Their
+      # Threaded (wasm-mt), a pool of 10 workers where arigl has 6, for Python's threads. Their
       # start() waits for the thread to run, and on the page's main thread (init:, an export, a
       # tick) a thread only runs on a worker the pool already has: a new one can't load while
-      # that thread waits, so the page hangs. By init: the shell holds one, so 4 left room for 3
-      # threads at once and 8 leaves 7. Each thread gets the 8 MB stack above (the default
-      # pthread stack is STACK_SIZE).
+      # that thread waits, so the page hangs. By init: the shell holds one, and a physics world's
+      # Jolt workers two, so 10 leaves room for 7 threads at once (4 left 3 before Jolt had
+      # workers). Each thread gets the 8 MB stack above (the default pthread stack is
+      # STACK_SIZE).
       if(CVC_WASM_PTHREADS)
         list(TRANSFORM _ariglx_wasm_link REPLACE "^-sPTHREAD_POOL_SIZE=.*"
-             "-sPTHREAD_POOL_SIZE=8")
+             "-sPTHREAD_POOL_SIZE=10")
       endif()
       target_link_options(ariglx PRIVATE
         "--embed-file=${_arigl_components}@/usr/share/libcvc/ariadne/components"

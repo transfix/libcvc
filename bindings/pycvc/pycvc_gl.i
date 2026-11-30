@@ -920,6 +920,12 @@ static PyObject *pycvc_gl_stream_stats(const cvc::gl::StreamStats &s) {
 %ignore cvc::gl::VolumeNode::getBoundingBox;
 %include "cvc/gl/VolumeNode.h"
 
+// A view's look on a volume (cvc/gl/VolumeLook.h), the optional last argument of
+// VolRenNode::viewProp and VolSliceNode::viewProp. It is a C++ type for the
+// Ariadne viewports, so SWIG only learns its name here: Python passes None (or
+// leaves the argument out) and gets the node's own look in that view.
+namespace cvc { namespace gl { struct VolumeLook; } }
+
 // ── VolRenNode: the cvc::volren software raycaster as a scene node ──────────
 // Derives from GeometryNode (already shared_ptr'd/director'd above); the volren
 // value types it takes (volume_settings/render_settings) come from pycvc_volren.i
@@ -1862,6 +1868,8 @@ def _typed_node(sg, name):
 %ignore cvc::gl::CameraController::setRenderer;
 %ignore cvc::gl::CameraController::setRenderWindow;
 %ignore cvc::gl::CameraController::attach;
+%ignore cvc::gl::CameraController::setInputTarget; // a raw controller the host keeps alive (SH6)
+%ignore cvc::gl::CameraController::inputTarget;
 %ignore cvc::gl::CameraController::setScene; // raw SceneGraph* — the viewer ctor sets it
 %ignore cvc::gl::CameraController::getPose;
 %ignore cvc::gl::CameraController::getUpAxis;
@@ -1964,15 +1972,19 @@ def _typed_node(sg, name):
 %pythonappend cvc::gl::ViewportManager::activeViewport %{
     if val is not None: val._pycvc_keepalive = self
 %}
-// addSceneViewport is a named-parameter proxy (single signature, no *args), so
-// reference the `scene` argument by name — `args` is undefined here, which raised
-// NameError the moment a viewport was added. (See the %pythonappend note above.)
+// SWIG gives addSceneViewport's proxy named parameters (`scene`) or `*args`
+// (test_pycvc_proxy_hooks.py says when); adding its defaulted `viewer` turned it into
+// `*args`. So the scene is found in the proxy's locals under either name, never by a
+// bare name the other shape leaves undefined (a NameError the moment a viewport is
+// added; test_pycvc_proxy_hooks checks every proxy's names).
 // The MANAGER keeps the added scene: it holds it by pointer for its whole life. On
 // the returned Viewport proxy, the scene died with that proxy, under the manager.
 // A tuple, not a list: the collector can empty a list and free the scenes under the
 // manager; a tuple it never clears (see pycvc._keepalive).
 %pythonappend cvc::gl::ViewportManager::addSceneViewport %{
-    self._pycvc_scenes = self.__dict__.get("_pycvc_scenes", ()) + (pycvc._keepalive(scene),)
+    _pycvc_args = locals()
+    _pycvc_scene = _pycvc_args["scene"] if "scene" in _pycvc_args else _pycvc_args["args"][1]
+    self._pycvc_scenes = self.__dict__.get("_pycvc_scenes", ()) + (pycvc._keepalive(_pycvc_scene),)
     if val is not None:
         val._pycvc_keepalive = self
 %}
@@ -2099,6 +2111,21 @@ namespace pycvc {
 void poke_update(const std::shared_ptr<cvc::gl::GraphicsNode> &node) {
   if (node)
     node->update();
+}
+} // namespace pycvc
+%}
+
+// cvcGL's vehicle fit (cvc::gl::ariadne::fit_vehicle_geometry, vehicle_view.h): a vehicle
+// model's mesh up +z on z = 0, its length along +x to `length`, its nose at +x, centred — the one
+// a world vehicle's model look and the swarm layer draw with. pycvc_gl.vehicle.VehicleModel fits
+// with it, so Python has no fit of its own. Throws (RuntimeError) for a geometry with no points.
+%{
+#include <cvc/gl/ariadne/vehicle_view.h>
+%}
+%inline %{
+namespace pycvc {
+cvc::geometry fit_vehicle_geometry(const cvc::geometry &g, double length) {
+  return cvc::gl::ariadne::fit_vehicle_geometry(g, length);
 }
 } // namespace pycvc
 %}

@@ -1,7 +1,7 @@
 schema_version: 1
 recipe:
   name: arisrvx
-  upstream_version: "4.0.9"
+  upstream_version: "4.0.12"
   cvc_revision: 1
   maintainer: "cvcpkg group"
   maintainer_email: "info@cvcpkg.org"
@@ -45,12 +45,12 @@ patches: []
 depends:
   build:
     - name: libcvc
-      version: "==4.0.9"
+      version: "==4.0.12"
     # libpython3.12 and its headers, the interpreter arisrvx embeds.
     - name: python312
   runtime:
     - name: libcvc
-      version: "==4.0.9"
+      version: "==4.0.12"
     - name: python312
   host_tools:
     - cmake
@@ -66,6 +66,14 @@ build:
         MACOSX_DEPLOYMENT_TARGET: "13.0"
     - platform: windows
       script: build.ps1
+    # The BSDs build on the cvcpkg.org fleet from the release tag's tarball, against the fleet's
+    # libcvc (see the libcvc recipe's matrix).
+    - platform: freebsd
+      script: build.sh
+    - platform: openbsd
+      script: build.sh
+    - platform: netbsd
+      script: build.sh
 
 package:
   # Just the `arisrvx` executable (bin/arisrvx, bin/arisrvx.exe on Windows). No cmake package

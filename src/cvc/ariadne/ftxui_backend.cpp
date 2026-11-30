@@ -211,6 +211,33 @@ public:
 
 fx::Element isolated(fx::Element e) { return std::make_shared<Isolated>(std::move(e)); }
 
+// Records the box its child is laid out in. Inside a frame that scrolls, a window's body is laid
+// out past the frame's edges and moved by the frame's scroll, so this box's top-left against the
+// frame's is where the body shows from. (fx::reflect can't tell: it keeps only what shows.)
+class LayoutBox : public fx::Node {
+public:
+  LayoutBox(fx::Element child, fx::Box &box)
+      : fx::Node(fx::Elements{std::move(child)}), layout_(box) {}
+
+  void ComputeRequirement() override {
+    children_[0]->ComputeRequirement();
+    requirement_ = children_[0]->requirement();
+  }
+
+  void SetBox(fx::Box box) override {
+    layout_ = box;
+    fx::Node::SetBox(box);
+    children_[0]->SetBox(box);
+  }
+
+private:
+  fx::Box &layout_;
+};
+
+fx::Decorator layout_box(fx::Box &box) {
+  return [&box](fx::Element e) { return std::make_shared<LayoutBox>(std::move(e), box); };
+}
+
 // §5.20 where a rich text's links are on the screen, as of the frame last drawn: each piece of a
 // link (one a line, for a link that wraps) and its cells. The hit-test reads it (Impl::link_at).
 struct RichHits {
@@ -381,9 +408,103 @@ private:
   RichLayout layout_;
 };
 
+// `src` cut to a box `box_w` x `box_h` wide (any unit: only the shape counts), about its centre.
+// A picture's box is whole cells (draw_image's picture_cells), which can't always hold its shape: a
+// square four columns wide on a 7 x 17 cell is 28 x 34 px. So it loses a sliver off two sides
+// instead of being stretched. `src` itself when it already has the box's shape.
+cvc::image cut_to_shape(const cvc::image &src, double box_w, double box_h) {
+  const int sw = src.width(), sh = src.height();
+  if (src.empty() || !(box_w > 0.0) || !(box_h > 0.0))
+    return src;
+  int cw = sw, ch = sh;
+  if (sw * box_h > sh * box_w) // wider than the box: its sides go
+    cw = std::clamp(static_cast<int>(std::lround(sh * box_w / box_h)), 1, sw);
+  else // taller: its top and bottom go
+    ch = std::clamp(static_cast<int>(std::lround(sw * box_h / box_w)), 1, sh);
+  if (cw == sw && ch == sh)
+    return src;
+  const std::size_t bpp = src.bytes_per_pixel(), row = static_cast<std::size_t>(cw) * bpp;
+  const std::size_t stride = src.row_stride_bytes();
+  const unsigned char *at = src.data() + static_cast<std::size_t>((sh - ch) / 2) * stride +
+                            static_cast<std::size_t>((sw - cw) / 2) * bpp;
+  std::vector<unsigned char> out(row * static_cast<std::size_t>(ch));
+  for (int y = 0; y < ch; ++y)
+    std::copy_n(at + static_cast<std::size_t>(y) * stride, row,
+                out.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(y) * row));
+  return cvc::image(cw, ch, src.format(), src.type(), out.data());
+}
+
 // An RGB image drawn as half-block cells: each cell is two vertically stacked pixels, the upper
 // one the glyph's foreground and the lower one its background ('▀'). On a terminal with no colour
 // it falls back to a luminance ramp, one glyph per cell. `pixels` is cols x (2 * rows) RGB8.
+// ARIADNE_SHELL.md 4.14, §5.31 the main window composed for the screen's raster (w x h RGB8): its
+// colour, each pixel's blend for a gradient, or the picture (`rgb`, its `alpha` or none) placed for
+// its fit over the colour, `ppw` x `pph` being the picture's own size in raster pixels (tile and
+// center draw it at that size).
+cvc::image compose_main_window(const cvc::ariadne::MainWindow &look, const cvc::image &rgb,
+                               const cvc::image &alpha, float ppw, float pph, int w, int h) {
+  namespace ari = cvc::ariadne;
+  cvc::image out(w, h, cvc::image::pixel_format::RGB, cvc::image::data_type::u8);
+  unsigned char *d = out.data();
+  const auto byte = [](float v) {
+    return static_cast<unsigned char>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+  };
+  for (int i = 0; i < w * h; ++i)
+    for (int k = 0; k < 3; ++k)
+      d[3 * i + k] = byte(look.color[k]);
+  if (look.show == ari::MainWindowShow::Gradient) {
+    const ari::GradientStops stops = ari::gradient_stops(look);
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        const std::array<float, 3> c = ari::gradient_color(
+            stops, ari::gradient_param(look.gradient_angle, static_cast<float>(w),
+                                       static_cast<float>(h), x + 0.5f, y + 0.5f));
+        for (int k = 0; k < 3; ++k)
+          d[3 * (y * w + x) + k] = byte(c[k]);
+      }
+    return out;
+  }
+  if (rgb.empty() ||
+      (look.show != ari::MainWindowShow::Image && look.show != ari::MainWindowShow::Video))
+    return out;
+  const ari::MainWindowFit fit =
+      look.show == ari::MainWindowShow::Video ? look.video_fit : look.image_fit;
+  // Each quad shows part of the whole picture at one scale: the picture is resampled once to the
+  // size it has at that scale, and the part copied over.
+  cvc::image scaled, scaled_alpha;
+  for (const ari::ImageQuad &q :
+       ari::image_quads(fit, static_cast<float>(w), static_cast<float>(h), ppw, pph)) {
+    const int fw = std::max(1, static_cast<int>(std::lround((q.x1 - q.x0) / (q.u1 - q.u0))));
+    const int fh = std::max(1, static_cast<int>(std::lround((q.y1 - q.y0) / (q.v1 - q.v0))));
+    if (scaled.width() != fw || scaled.height() != fh) {
+      scaled = rgb.resized(fw, fh, cvc::image::resize_filter::box);
+      scaled_alpha =
+          alpha.empty() ? cvc::image() : alpha.resized(fw, fh, cvc::image::resize_filter::box);
+    }
+    const int x0 = static_cast<int>(std::lround(q.x0)), x1 = static_cast<int>(std::lround(q.x1));
+    const int y0 = static_cast<int>(std::lround(q.y0)), y1 = static_cast<int>(std::lround(q.y1));
+    const int sx0 = static_cast<int>(std::lround(q.u0 * fw));
+    const int sy0 = static_cast<int>(std::lround(q.v0 * fh));
+    const unsigned char *s = scaled.data();
+    const unsigned char *a = scaled_alpha.empty() ? nullptr : scaled_alpha.data();
+    for (int y = std::max(0, y0); y < std::min(h, y1); ++y)
+      for (int x = std::max(0, x0); x < std::min(w, x1); ++x) {
+        const int sx = std::clamp(sx0 + (x - x0), 0, fw - 1);
+        const int sy = std::clamp(sy0 + (y - y0), 0, fh - 1);
+        const std::size_t si = static_cast<std::size_t>(sy) * fw + sx;
+        const float k = a ? a[si] / 255.0f : 1.0f;
+        unsigned char *p = d + 3 * (static_cast<std::size_t>(y) * w + x);
+        for (int c = 0; c < 3; ++c)
+          p[c] = static_cast<unsigned char>(k * s[3 * si + c] + (1.0f - k) * p[c] + 0.5f);
+      }
+  }
+  return out;
+}
+
+// The published name the composed main window goes by: not a name a document can publish.
+constexpr const char *kMainWindowImage = "\x1F"
+                                         "main_window";
+
 class HalfBlockImage : public fx::Node {
 public:
   // `alpha` (GRAY u8, the size of `pixels`, or empty: all opaque): a pixel under half opacity is
@@ -848,6 +969,13 @@ struct FtxuiBackend::Impl {
     std::vector<std::string> windows;                           // windows, in emit order
     std::set<std::string> closable;                             // windows drawn with an [x]
     std::set<std::string> maximizable;                          // ... with a maximize marker
+    // §5.9 the windows the user may resize by an edge or a corner, and each one's authored min:
+    // and max: in cells (0 and INT_MAX: none), which a resize keeps to.
+    std::set<std::string> resizable;
+    struct Bounds {
+      int min_w = 0, max_w = INT_MAX, min_h = 0, max_h = INT_MAX;
+    };
+    std::map<std::string, Bounds> bounds;
     std::string menu_popup;                                     // dropdown drawn, if any
     std::string combo_popup;                                    // combo list drawn, if any
     // §5.30 the document's context_menu: areas: each window's own (its area's key), the
@@ -978,6 +1106,10 @@ struct FtxuiBackend::Impl {
     // and view_h its height and the rows that show, as of the last layout.
     int scroll_top = -1;
     int content_h = 0, view_h = 0;
+    // Hosted (render_window), sideways as well: a host's scroll bar sets scroll_left (-1: it
+    // follows the focus), content_w / view_w the body's width and the columns that show.
+    int scroll_left = -1;
+    int content_w = 0, view_w = 0;
   };
   struct Edit {
     std::string text;
@@ -1126,6 +1258,17 @@ struct FtxuiBackend::Impl {
   std::string drag_win;
   int drag_dx = 0, drag_dy = 0;
   bool drag_from_max = false; // §5.9 drag_win was maximized when its title bar was pressed
+  // §5.9 a window being resized by an edge or a corner: the edges that follow the pointer, and the
+  // window's outer box and the pointer's cell when the press came.
+  struct ResizeDrag {
+    std::string win;
+    bool left = false, right = false, bottom = false;
+    int x0 = 0, y0 = 0, w0 = 0, h0 = 0; // the window's top-left cell and outer size
+    int px = 0, py = 0;                 // where the press was
+    bool from_max = false;              // it was maximized when the press came
+    bool moved = false;                 // the pointer has left the press's cell: it resizes now
+  };
+  ResizeDrag resize_drag;
   std::map<std::string, Edit> edits;
   std::map<std::string, TextView> text_views;
   std::string wheel_id;  // the item the wheel last turned over (a text_view takes it) ...
@@ -1142,9 +1285,17 @@ struct FtxuiBackend::Impl {
   std::map<std::string, fx::Elements> win_popups; // hosted: popups by owning window, this walk
   std::map<std::string, int> body_h;              // hosted: each body's last rendered height
   std::string host_window;                        // hosted: the window the current input is for
+  // ARIADNE_SHELL.md 4.6 the window the keyboard focus is in ("" the body outside every window):
+  // the focused widget's, else the one last clicked or raised; hosted, the host's, as is the
+  // window under the pointer (standalone that is the window at ptr_x, ptr_y).
+  std::string focus_win, host_hover;
   long walks = 0;               // walks finished (hosted menus join from the second)
   std::string background;       // the published image drawn behind everything ("" = none)
   cvc::image background_scaled; // that image resampled to the screen's cells
+  // §5.31 the main window this frame (draw_main_window): the composed picture's name, or "" when
+  // the document draws none (the host's background shows), and what it was composed from.
+  std::string main_bg, main_key;
+  PixCache main_px; // its pixel modes' resampling
   long z_top = 0;
   std::unordered_map<std::string, fx::Box> boxes; // node-based: reflect() keeps references
   std::map<std::string, Picture> images;
@@ -1402,14 +1553,18 @@ struct FtxuiBackend::Impl {
   }
 
   // Lay picture `p` out as a pixel-mode image of cols x rows cells, recorded for this walk.
+  // `keep_shape`: a picture (draw_image) is cut to the box's shape rather than stretched to it; the
+  // backdrop is stretched over the screen.
   std::shared_ptr<PixelGfx> pixel_image(const std::string &key, const Picture &p, PixCache &pc,
-                                        int cols, int rows, ImageMode md) {
+                                        int cols, int rows, ImageMode md, bool keep_shape = false) {
     int w = 0, h = 0;
     raster_size(cols, rows, md, w, h);
     if (pc.gen != p.gen || pc.raster.width() != w || pc.raster.height() != h) {
-      pc.raster = p.rgb.width() == w && p.rgb.height() == h
-                      ? p.rgb
-                      : p.rgb.resized(w, h, cvc::image::resize_filter::box);
+      // w x h has the box's shape
+      const cvc::image shaped = keep_shape ? cut_to_shape(p.rgb, w, h) : p.rgb;
+      pc.raster = shaped.width() == w && shaped.height() == h
+                      ? shaped
+                      : shaped.resized(w, h, cvc::image::resize_filter::box);
       pc.gen = p.gen;
       pc.cells = cvc::image();
     }
@@ -1608,8 +1763,11 @@ struct FtxuiBackend::Impl {
     if (!focused.empty() && edits.count(focused))
       blur_commit.insert(focused); // the field it leaves commits on the next walk
     focused = id;
-    if (const Item *it = find_item(last, id))
+    if (const Item *it = find_item(last, id)) {
       raise(it->win);
+      if (!opt.hosted)
+        focus_win = it->win;
+    }
   }
 
   void focus_step(int dir) {
@@ -1628,7 +1786,7 @@ struct FtxuiBackend::Impl {
     set_focus(order[static_cast<std::size_t>(i)]);
     // Moved by the keys: its window follows the focus again, however the wheel left it.
     if (const Item *it = find_item(last, focused); it && windows.count(it->win))
-      windows[it->win].scroll_top = -1;
+      windows[it->win].scroll_top = windows[it->win].scroll_left = -1;
   }
 
   // Scroll window `win`'s body `dir` notches (3 rows each, up < 0), from where it shows now.
@@ -1728,7 +1886,8 @@ struct FtxuiBackend::Impl {
     r.separator = sep;
     r.submenu = submenu;
     r.depth = ctx_depth;
-    const bool hit = !sep && !submenu && !ctx.pick.empty() && ctx.pick == r.id;
+    r.disabled = is_disabled(); // shown, never run (a contributed part's name, ARIADNE_SHELL 4.7)
+    const bool hit = !sep && !submenu && !r.disabled && !ctx.pick.empty() && ctx.pick == r.id;
     if (hit) {
       ctx.pick.clear();
       ctx_ran = true; // the walk's end closes the menu
@@ -1745,7 +1904,7 @@ struct FtxuiBackend::Impl {
     if (i < e)
       return ctx.enabled[static_cast<std::size_t>(i)];
     const FtxuiBackend::HostedMenuItem &r = ctx.rows[static_cast<std::size_t>(i - e)];
-    return !r.separator && !r.submenu;
+    return !r.separator && !r.submenu && !r.disabled;
   }
 
   std::string window_at(int x, int y) const {
@@ -2073,7 +2232,7 @@ struct FtxuiBackend::Impl {
         continue;
       }
       add(e + static_cast<int>(j),
-          indent + (r.toggle ? (r.checked ? "[x] " : "[ ] ") : "") + r.label, true);
+          indent + (r.toggle ? (r.checked ? "[x] " : "[ ] ") : "") + r.label, !r.disabled);
     }
     if (rows.empty())
       rows.push_back(fx::text(" (empty) ") | fx::dim);
@@ -2235,6 +2394,9 @@ struct FtxuiBackend::Impl {
       if (seam_drag.active) {
         drag_seam(seam_drag.rows ? e.y : e.x);
         consumed = true;
+      } else if (!resize_drag.win.empty()) {
+        resize_to(e.x, e.y);
+        consumed = true;
       } else if (!drag_win.empty()) {
         Win &w = windows[drag_win];
         if (drag_from_max) {
@@ -2259,6 +2421,10 @@ struct FtxuiBackend::Impl {
     case TermEvent::Mouse::Release:
       if (seam_drag.active) {
         seam_drag.active = false;
+        consumed = true;
+      } else if (!resize_drag.win.empty()) {
+        resize_to(e.x, e.y);
+        resize_drag.win.clear();
         consumed = true;
       } else if (!drag_win.empty()) {
         drag_win.clear();
@@ -2331,6 +2497,8 @@ struct FtxuiBackend::Impl {
         return;
       }
     const std::string win = opt.hosted ? host_window : window_at(x, y);
+    if (!opt.hosted)
+      focus_win = win; // a click puts the focus in its window, or outside every one (4.6)
     if (!win.empty() && !opt.hosted) { // a hosted window's chrome is the host's
       raise(win);
       if (shown.closable.count(win) && on_title("winx|" + win)) {
@@ -2341,12 +2509,30 @@ struct FtxuiBackend::Impl {
         max_win = win;
         return;
       }
-      if (y == boxes["win|" + win].y_min) { // the title bar: a move (out of maximized, too)
+      const fx::Box wb = boxes["win|" + win];
+      if (y == wb.y_min) { // the title bar: a move (out of maximized, too)
         const Win &w = windows[win];
         drag_win = win;
         drag_dx = x - w.sx;
         drag_dy = y - w.sy;
         drag_from_max = w.maximized;
+        return;
+      }
+      // §5.9 its left, right or bottom edge, or a bottom corner: a resize. The size the user
+      // leaves it at is its own (persisted); a maximized window comes out of it at that size.
+      if (shown.resizable.count(win) && (x == wb.x_min || x == wb.x_max || y == wb.y_max)) {
+        resize_drag = ResizeDrag{};
+        resize_drag.win = win;
+        resize_drag.left = x == wb.x_min;
+        resize_drag.right = x == wb.x_max && !resize_drag.left;
+        resize_drag.bottom = y == wb.y_max;
+        resize_drag.x0 = wb.x_min;
+        resize_drag.y0 = wb.y_min;
+        resize_drag.w0 = wb.x_max - wb.x_min + 1;
+        resize_drag.h0 = wb.y_max - wb.y_min + 1;
+        resize_drag.px = x;
+        resize_drag.py = y;
+        resize_drag.from_max = windows[win].maximized;
         return;
       }
     }
@@ -2380,6 +2566,44 @@ struct FtxuiBackend::Impl {
       if (win.empty())
         consumed = false; // the background's: RunOptions::background_input, then the document
     }
+  }
+
+  // §5.9 resize_drag's window, its edges at the pointer's cell (px, py): the right or left edge
+  // across, the bottom down; the other edges stay. It keeps to its min: and max:, at least a
+  // title bar's width and a row inside its frame, and to the screen. The size is the user's from
+  // the first move (Win::sized, persisted), and a maximized window comes out of it there.
+  void resize_to(int px, int py) {
+    ResizeDrag &r = resize_drag;
+    if (!r.moved && px == r.px && py == r.py)
+      return; // a press on the edge, not (yet) a drag
+    r.moved = true;
+    Win &w = windows[r.win];
+    if (r.from_max) {
+      r.from_max = false;
+      max_win = r.win; // its next begin_window ends the maximize; it stays where it was drawn
+      w.maximized = false;
+    }
+    Walk::Bounds lim;
+    if (const auto b = shown.bounds.find(r.win); b != shown.bounds.end())
+      lim = b->second;
+    const int min_w = std::max(8, lim.min_w), min_h = std::max(3, lim.min_h);
+    const int dx = px - r.px, dy = py - r.py;
+    int x = r.x0, cols = r.w0;
+    if (r.left) { // the right edge stays put
+      const int right = r.x0 + r.w0 - 1;
+      cols = std::clamp(r.w0 - dx, min_w, std::max(min_w, std::min(lim.max_w, right + 1)));
+      x = std::max(0, right - cols + 1);
+    } else {
+      cols = std::clamp(r.right ? r.w0 + dx : r.w0, min_w,
+                        std::max(min_w, std::min(lim.max_w, term_w - x)));
+    }
+    const int rows = std::clamp(r.bottom ? r.h0 + dy : r.h0, min_h,
+                                std::max(min_h, std::min(lim.max_h, term_h - r.y0)));
+    w.x = w.sx = x;
+    w.y = w.sy = r.y0;
+    w.w = cols;
+    w.h = rows;
+    w.sized = true;
   }
 
   // A seam drag resizes the two tracks either side of it, keeping their sum (each at least 1 cell).
@@ -2432,8 +2656,23 @@ struct FtxuiBackend::Impl {
 
   // ---- composing the frame ---------------------------------------------------------------------
 
-  // The backdrop (set_background) as a screen-filling half-block image, or nullptr.
+  // The backdrop as a screen-filling image, or nullptr: the document's main window (§5.31),
+  // composed for this screen, else the host's (set_background).
   fx::Element backdrop() {
+    if (!main_bg.empty()) {
+      const auto mw = images.find(main_bg);
+      if (mw != images.end() && !mw->second.rgb.empty()) {
+        const int cols = std::max(1, term_w), rows = std::max(1, term_h);
+        if (pixels())
+          return std::make_shared<PixelImage>(
+              pixel_image("mw|", mw->second, main_px, cols, rows, mode()));
+        return std::make_shared<HalfBlockImage>(
+            mw->second.rgb.width() == cols && mw->second.rgb.height() == 2 * rows
+                ? mw->second.rgb
+                : mw->second.rgb.resized(cols, 2 * rows, cvc::image::resize_filter::box),
+            cols, rows, opt.image_color);
+      }
+    }
     const auto it = images.find(background);
     if (background.empty() || it == images.end() || it->second.rgb.empty())
       return nullptr;
@@ -2536,6 +2775,7 @@ Capabilities FtxuiBackend::capabilities() const {
 
 void FtxuiBackend::begin_frame() {
   Impl &m = *m_;
+  m.main_bg.clear(); // §5.31 drawn again this frame, or not at all
   m.stack.clear();
   m.stack.emplace_back(); // the root list
   m.ids.clear();
@@ -2882,8 +3122,11 @@ bool FtxuiBackend::menu_item_action(const char *label) {
   m.leaf_menu(Impl::Menu::Text, label, /*menu_item=*/true); // §5.28 a notification's entry
   if (hit && !m.cur_menu.empty())
     m.menu_close_req = true;
-  if (m.opt.hosted && !m.cur_menu.empty())
-    m.hosted_add(HostedMenuItem{id, label, false, false, false});
+  if (m.opt.hosted && !m.cur_menu.empty()) {
+    HostedMenuItem item{id, label, false, false, false};
+    item.disabled = m.is_disabled(); // the host shows it dimmed, and it never runs
+    m.hosted_add(std::move(item));
+  }
   return hit;
 }
 
@@ -3022,6 +3265,7 @@ void FtxuiBackend::seed_window_geometry(const WindowGeom &g) {
 void FtxuiBackend::reset_layout() {
   m_->windows.clear();
   m_->drag_win.clear();
+  m_->resize_drag = Impl::ResizeDrag{};
 }
 
 bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &size,
@@ -3061,8 +3305,10 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
   // Raised (focus_next_window): to the top of the stack, or, hosted, the host is told to.
   const bool raise = m.raise_next;
   m.raise_next = false;
-  if (raise && !m.opt.hosted)
+  if (raise && !m.opt.hosted) {
     m.raise(wid);
+    m.focus_win = wid;
+  }
   // Keep it on screen where it is DRAWN, never by moving where it is placed: a frame drawn on a
   // momentarily tiny screen (a terminal or browser page before its first resize) must not pile
   // every window into the corner for good.
@@ -3127,6 +3373,24 @@ WindowGeom FtxuiBackend::window_geometry() const {
   return g;
 }
 
+bool FtxuiBackend::reports_focus() const { return true; }
+
+bool FtxuiBackend::window_focused() const {
+  const Impl &m = *m_;
+  return !m.last_window.empty() && m.last_window == m.focus_win;
+}
+
+bool FtxuiBackend::window_hovered() const {
+  const Impl &m = *m_;
+  return !m.last_window.empty() &&
+         m.last_window == (m.opt.hosted ? m.host_hover : m.window_at(m.ptr_x, m.ptr_y));
+}
+
+bool FtxuiBackend::item_has_keyboard() const {
+  const Impl &m = *m_;
+  return !m.last_item.empty() && m.has_focus(m.last_item);
+}
+
 void FtxuiBackend::end_window() {
   Impl &m = *m_;
   Impl::Frame f = m.pop();
@@ -3183,7 +3447,7 @@ void FtxuiBackend::end_window() {
   Impl::Win &wm = m.windows[f.id];
   wm.content_h = content_h;
   wm.view_h = scroll_y ? win_h - 2 - (scroll_x ? 1 : 0) : 0;
-  body = body | fx::reflect(m.boxes["wbody|" + f.id]);
+  body = body | layout_box(m.boxes["wbody|" + f.id]);
   if (scroll_y && wm.scroll_top >= 0) {
     wm.scroll_top = std::min(wm.scroll_top, std::max(0, content_h - wm.view_h));
     body = Impl::scrolled(body, wm.scroll_top, wm.view_h);
@@ -3211,12 +3475,20 @@ void FtxuiBackend::end_window() {
     bar.push_back(fx::text("[x]") | fx::reflect(m.boxes["winx|" + f.id]));
     m.walk.closable.insert(f.id);
   }
+  if (f.resizable)
+    m.walk.resizable.insert(f.id);
+  m.walk.bounds[f.id] = Impl::Walk::Bounds{min_w, max_w, min_h, max_h};
   fx::Element el =
       fx::window(fx::hbox(std::move(bar)), body, holds_focus ? fx::HEAVY : fx::ROUNDED);
-  if (win_w)
+  if (win_w) {
     el = el | fx::size(fx::WIDTH, fx::EQUAL, win_w);
-  else if (min_w)
-    el = el | fx::size(fx::WIDTH, fx::GREATER_THAN, min_w);
+  } else {
+    // §5.8 its content's width: content that would stretch (a bordered group, a filler, a
+    // separator) takes the window's width rather than widening it to the screen's edge, as
+    // under ImGui's auto-fit.
+    el->ComputeRequirement();
+    el = el | fx::size(fx::WIDTH, fx::EQUAL, std::max(min_w, el->requirement().min_x));
+  }
   if (win_h)
     el = el | fx::size(fx::HEIGHT, fx::EQUAL, win_h);
   else if (min_h)
@@ -3890,6 +4162,17 @@ void FtxuiBackend::separator() {
 }
 
 bool FtxuiBackend::button(const char *label) { return button_with(label, ButtonLook{}); }
+
+bool FtxuiBackend::table_header(const std::string &label, int dir, bool sortable) {
+  Impl &m = *m_;
+  const std::string id = m.uid("th|" + label);
+  const bool hit = sortable && m.activated(id);
+  fx::Element el = text_block(table_header_text(label, dir, unicode_glyphs())) | fx::bold;
+  if (sortable && m.has_focus(id))
+    el = el | fx::inverted;
+  m.leaf(id, sortable, el);
+  return hit;
+}
 
 // §5.27 a chosen button is [>label<] in bold, as wide as [ label ], so choosing one moves nothing.
 // A picture (look.icon) isn't drawn: a button is its label in a terminal.
@@ -4757,6 +5040,40 @@ void FtxuiBackend::set_image(const std::string &name, const cvc::image &img) {
 
 void FtxuiBackend::clear_image(const std::string &name) { m_->images.erase(name); }
 
+void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
+  Impl &s = *m_;
+  s.main_bg.clear();
+  const ImageMode md = s.mode();
+  // The scene is the host's (a terminal draws none; arigl --terminal sets its own background), and
+  // a terminal without colour draws no picture behind the windows (§5.12).
+  if (mw.look.show == MainWindowShow::Scene || md == ImageMode::Mono)
+    return;
+  const int cols = std::max(1, s.term_w), rows = std::max(1, s.term_h);
+  int w = 0, h = 0;
+  s.raster_size(cols, rows, md, w, h);
+  const Impl::Picture *pic = nullptr;
+  if ((mw.look.show == MainWindowShow::Image || mw.look.show == MainWindowShow::Video) &&
+      !mw.image.empty())
+    if (const auto it = s.images.find(mw.image); it != s.images.end() && !it->second.rgb.empty())
+      pic = &it->second;
+  // Composed again only when what it shows, the picture or the raster changed.
+  std::string key = std::to_string(w) + "x" + std::to_string(h) + "|" + mw.image + "#" +
+                    std::to_string(pic ? pic->gen : 0);
+  for (const auto &[leaf, text] : main_window_leaves(mw.look))
+    key += "|" + text;
+  if (key != s.main_key) {
+    s.main_key = key;
+    // A picture pixel per terminal pixel: the raster's pixels are cells' worth of them scaled.
+    const float sx = static_cast<float>(w) / static_cast<float>(cols * std::max(1, s.cell_w()));
+    const float sy = static_cast<float>(h) / static_cast<float>(rows * std::max(1, s.cell_h()));
+    const cvc::image composed = compose_main_window(
+        mw.look, pic ? pic->rgb : cvc::image(), pic ? pic->alpha : cvc::image(),
+        pic ? pic->rgb.width() * sx : 0.0f, pic ? pic->rgb.height() * sy : 0.0f, w, h);
+    set_image(kMainWindowImage, composed);
+  }
+  s.main_bg = kMainWindowImage;
+}
+
 void FtxuiBackend::set_background(const std::string &image_name) {
   m_->background = image_name;
   m_->background_scaled = cvc::image();
@@ -4791,32 +5108,65 @@ void FtxuiBackend::image_raster(int cols, int rows, int &w, int &h) const {
 std::string FtxuiBackend::take_graphics() { return m_->emit_graphics(); }
 std::string FtxuiBackend::release_graphics() { return m_->release_graphics(); }
 
+namespace {
+
+// The box of whole cells a picture is drawn in, at most `cols` wide: `aspect` is the picture's
+// height over its width, `cell` a cell's width over its height. Rows round to whole cells, up to
+// half a row off, which is a fifth of the height of a picture three rows tall (an avatar). So of
+// the boxes from `cols` down to three quarters of it, the widest whose shape is within 2% of the
+// picture's, else the nearest.
+void picture_cells(double aspect, double cell, int cols, int &c, int &r) {
+  const auto rows_at = [&](int n) {
+    return std::max(1, static_cast<int>(std::lround(n * aspect * cell)));
+  };
+  const auto off = [&](int n, int m) { return std::abs(std::log(m / (n * aspect * cell))); };
+  c = std::max(1, cols);
+  r = rows_at(c);
+  double best = off(c, r);
+  const int narrowest = std::max(1, c - c / 4);
+  for (int n = c - 1; n >= narrowest && best > 0.02; --n) {
+    const int m = rows_at(n);
+    const double e = off(n, m);
+    if (e < best) {
+      best = e;
+      c = n;
+      r = m;
+    }
+  }
+}
+
+} // namespace
+
 bool FtxuiBackend::draw_image(const char *name, float width) {
   Impl &m = *m_;
   const auto it = m.images.find(name ? name : "");
   if (it == m.images.end() || it->second.rgb.empty())
     return false;
   Impl::Picture &p = it->second;
-  // `width` px -> columns; rows keep the image's aspect given the cell's (each cell is two pixels
-  // tall, so a cell_px_w x cell_px_h cell shows a 1 x 2 block of square pixels at the right scale).
-  const int cols = std::clamp(m.px_to_cols(width), 1, std::max(1, m.term_w - 2));
+  // `width` px -> at most that many columns, and rows that keep the picture's shape on the
+  // terminal's cell: its real size where the terminal or --cell-size gave one (a browser page
+  // measures it), else cell_px_w x cell_px_h. A half-block cell shows a 1 x 2 block of the
+  // picture's pixels, a pixel-mode cell its share of them; either way the box has the picture's
+  // shape, to within whole cells, and the picture is cut to the box (cut_to_shape: a sliver off two
+  // sides), never stretched. (On a 7 x 17 cell, 8 x 16 made every picture a fifth too tall.)
+  const int most = std::clamp(m.px_to_cols(width), 1, std::max(1, m.term_w - 2));
   const double aspect = double(p.rgb.height()) / double(p.rgb.width());
-  if (m.pixels()) { // real pixels: the rows follow the terminal's real cell shape
-    const int rows =
-        std::max(1, static_cast<int>(std::lround(cols * aspect * m.cell_w() / double(m.cell_h()))));
+  int cols = most, rows = 1;
+  picture_cells(aspect, m.cell_w() / double(m.cell_h()), most, cols, rows);
+  if (m.pixels()) {
     const std::string id = m.uid("img|");
     m.leaf(id, false,
-           std::make_shared<PixelImage>(m.pixel_image(id, p, p.px, cols, rows, m.mode())));
+           std::make_shared<PixelImage>(m.pixel_image(id, p, p.px, cols, rows, m.mode(), true)));
     m.last_picture_cols = cols;
     return true;
   }
-  const int rows =
-      std::max(1, static_cast<int>(std::lround(cols * aspect * m.opt.cell_px_w / m.opt.cell_px_h)));
   if (p.scaled.width() != cols || p.scaled.height() != 2 * rows) {
-    p.scaled = p.rgb.resized(cols, 2 * rows, cvc::image::resize_filter::box);
-    p.scaled_alpha = p.alpha.empty()
-                         ? cvc::image()
-                         : p.alpha.resized(cols, 2 * rows, cvc::image::resize_filter::box);
+    const double box_w = double(cols) * m.cell_w(), box_h = double(rows) * m.cell_h();
+    p.scaled =
+        cut_to_shape(p.rgb, box_w, box_h).resized(cols, 2 * rows, cvc::image::resize_filter::box);
+    p.scaled_alpha = p.alpha.empty() ? cvc::image()
+                                     : cut_to_shape(p.alpha, box_w, box_h)
+                                           .resized(cols, 2 * rows, cvc::image::resize_filter::box);
   }
   m.leaf(m.uid("img|"), false,
          std::make_shared<HalfBlockImage>(p.scaled, cols, rows, m.opt.image_color, p.scaled_alpha));
@@ -5006,26 +5356,50 @@ TermRows FtxuiBackend::render_window(const std::string &id, int width, int heigh
   if (b == m.last.bodies.end() || width <= 0 || height <= 0)
     return rows;
   m.body_h[id] = height;
-  // The wheel's scroll, as in a window of our own (end_window): the host's rows are the view.
+  // The wheel's scroll, as in a window of our own (end_window): the host's cells are the view.
+  // A body wider than them scrolls sideways too, under the host's scroll bar (scroll_window_to).
   fx::Element body = b->second.body;
   if (body) {
     body->ComputeRequirement();
     Impl::Win &w = m.windows[id];
+    w.content_w = body->requirement().min_x;
     w.content_h = body->requirement().min_y;
+    w.view_w = width;
     w.view_h = height;
-    body = body | fx::reflect(m.boxes["wbody|" + id]);
-    if (w.scroll_top >= 0 && w.content_h > height) {
-      w.scroll_top = std::min(w.scroll_top, w.content_h - height);
-      body = Impl::scrolled(body, w.scroll_top, height);
+    const bool tall = w.content_h > height, wide = w.content_w > width;
+    if (!tall)
+      w.scroll_top = -1;
+    if (!wide)
+      w.scroll_left = -1;
+    if (w.scroll_top >= 0 || w.scroll_left >= 0) {
+      // Moved on one axis: the other stays where it shows now (it no longer follows the focus,
+      // which would pull the moved one back).
+      const HostedScroll now = window_scroll(id);
+      if (tall)
+        w.scroll_top = std::min(w.scroll_top >= 0 ? w.scroll_top : now.top, w.content_h - height);
+      if (wide)
+        w.scroll_left =
+            std::min(w.scroll_left >= 0 ? w.scroll_left : now.left, w.content_w - width);
     }
-    body = body | fx::yframe | fx::reflect(m.boxes["wview|" + id]);
+    body = body | layout_box(m.boxes["wbody|" + id]);
+    if (w.scroll_top >= 0 || w.scroll_left >= 0) // a frame centres the focus: half a view on
+      body = body | fx::focusPosition(std::max(0, w.scroll_left) + (width - 1) / 2,
+                                      std::max(0, w.scroll_top) + (height - 1) / 2);
+    body = body | (wide ? fx::frame : fx::yframe) | fx::reflect(m.boxes["wview|" + id]);
   }
   fx::Elements stack{body ? body : fx::emptyElement()};
   for (const fx::Element &p : b->second.popups)
     stack.push_back(p);
   fx::Element el = fx::dbox(std::move(stack));
   fx::Screen screen(width, height);
-  fx::Render(screen, el);
+  {
+    // In the palette the bodies were laid out in (tvision's: full colour, §5.26), as a frame's
+    // walk is: a picture's half-blocks and the main window (§5.31) make their colours as they
+    // render, and FTXUI gives a colour the terminal's nearest when it is made. Without it a
+    // terminal FTXUI takes for 16 colours (TERM, no COLORTERM) would get the nearest of those.
+    const PaletteScope palette(false, m.opt.palette);
+    fx::Render(screen, el);
+  }
   m.shown = m.last; // this window's boxes now hold its layout, in its own cells
   rows.resize(static_cast<std::size_t>(height));
   for (int y = 0; y < height; ++y) {
@@ -5047,9 +5421,40 @@ TermRows FtxuiBackend::render_window(const std::string &id, int width, int heigh
   return rows;
 }
 
+FtxuiBackend::HostedScroll FtxuiBackend::window_scroll(const std::string &id) const {
+  const Impl &m = *m_;
+  HostedScroll s;
+  const auto w = m.windows.find(id);
+  if (w == m.windows.end())
+    return s;
+  s.content_w = w->second.content_w;
+  s.content_h = w->second.content_h;
+  s.view_w = w->second.view_w;
+  s.view_h = w->second.view_h;
+  // The body's box is its whole layout, moved by the frame's scroll (layout_box); the view's is
+  // what shows.
+  const auto body = m.boxes.find("wbody|" + id), view = m.boxes.find("wview|" + id);
+  if (body != m.boxes.end() && view != m.boxes.end()) {
+    s.left = std::max(0, view->second.x_min - body->second.x_min);
+    s.top = std::max(0, view->second.y_min - body->second.y_min);
+  }
+  return s;
+}
+
+void FtxuiBackend::scroll_window_to(const std::string &id, int left, int top) {
+  Impl::Win &w = m_->windows[id];
+  w.scroll_left = std::max(0, left);
+  w.scroll_top = std::max(0, top);
+}
+
 bool FtxuiBackend::feed_window(Runtime &rt, const std::string &id, const TermEvent &ev) {
   m_->host_window = id;
   return feed(rt, ev);
+}
+
+void FtxuiBackend::set_window_focus(const std::string &focused, const std::string &hovered) {
+  m_->focus_win = focused;
+  m_->host_hover = hovered;
 }
 
 void FtxuiBackend::activate_menu_item(Runtime &rt, const std::string &item_id) {
@@ -5385,35 +5790,65 @@ FtxuiBackend::RunExit FtxuiBackend::run(Runtime &rt, const RunOptions &opts) {
 
 FtxuiBackend::RunExit FtxuiBackend::run(AppRuntime &app) { return run(app, RunOptions{}); }
 
-void FtxuiBackend::forward_to_document(AppRuntime &app, const TermEvent &e) const {
-  const int cw = m_->opt.cell_px_w, ch = m_->opt.cell_px_h;
-  // Keys carry SDL's modifier bits (shift 0x1, ctrl 0x40, alt 0x100) and go as a press + release
-  // pair (a terminal reports no key-up).
+namespace {
+
+// A terminal event as the Runtime's input: keys with SDL's modifier bits (shift 0x1, ctrl 0x40,
+// alt 0x100) as a press + release pair (a terminal reports no key-up), pointer events at the
+// cell's centre in px.
+std::vector<InputEvent> input_events(const TermEvent &e, int cw, int ch, bool ui) {
+  std::vector<InputEvent> out;
   if (e.kind != TermEvent::Kind::Mouse) {
     if (e.key.empty())
-      return;
-    const int mods = (e.shift ? 0x1 : 0) | (e.ctrl ? 0x40 : 0) | (e.alt ? 0x100 : 0);
-    app.post_key(true, e.key, mods);
-    app.post_key(false, e.key, mods);
-    return;
+      return out;
+    InputEvent k;
+    k.kind = InputEvent::Kind::KeyDown;
+    k.key = e.key;
+    k.mods = (e.shift ? 0x1u : 0u) | (e.ctrl ? 0x40u : 0u) | (e.alt ? 0x100u : 0u);
+    k.ui = ui;
+    out.push_back(k);
+    k.kind = InputEvent::Kind::KeyUp;
+    out.push_back(k);
+    return out;
   }
-  const double x = e.x * cw + cw / 2.0, y = e.y * ch + ch / 2.0;
+  InputEvent p;
+  p.x = static_cast<float>(e.x * cw + cw / 2.0);
+  p.y = static_cast<float>(e.y * ch + ch / 2.0);
+  p.ui = ui;
   switch (e.mouse) {
   case TermEvent::Mouse::Press:
-    app.post_pointer(static_cast<int>(InputEvent::Kind::MouseButtonDown), x, y, 0, 0, e.button, 1);
+    p.kind = InputEvent::Kind::MouseButtonDown;
+    p.button = e.button;
+    p.clicks = 1;
     break;
   case TermEvent::Mouse::Release:
-    app.post_pointer(static_cast<int>(InputEvent::Kind::MouseButtonUp), x, y, 0, 0, e.button, 1);
+    p.kind = InputEvent::Kind::MouseButtonUp;
+    p.button = e.button;
+    p.clicks = 1;
     break;
   case TermEvent::Mouse::Move:
-    app.post_pointer(static_cast<int>(InputEvent::Kind::MouseMove), x, y, 0, 0, e.button, 0);
+    p.kind = InputEvent::Kind::MouseMove;
+    p.button = e.button;
     break;
   case TermEvent::Mouse::WheelUp:
   case TermEvent::Mouse::WheelDown:
-    app.post_pointer(static_cast<int>(InputEvent::Kind::MouseWheel), x, y, 0,
-                     e.mouse == TermEvent::Mouse::WheelUp ? 1.0 : -1.0, 0, 0);
+    p.kind = InputEvent::Kind::MouseWheel;
+    p.dy = e.mouse == TermEvent::Mouse::WheelUp ? 1.0f : -1.0f;
     break;
   }
+  out.push_back(p);
+  return out;
+}
+
+} // namespace
+
+void FtxuiBackend::forward_to_document(AppRuntime &app, const TermEvent &e) const {
+  for (const InputEvent &ev : input_events(e, m_->opt.cell_px_w, m_->opt.cell_px_h, false))
+    app.runtime().post_input(ev);
+}
+
+void FtxuiBackend::post_taken(Runtime &rt, const TermEvent &e) const {
+  for (const InputEvent &ev : input_events(e, m_->opt.cell_px_w, m_->opt.cell_px_h, true))
+    rt.post_input(ev);
 }
 
 FtxuiBackend::RunExit FtxuiBackend::run(AppRuntime &app, const RunOptions &opts) {
@@ -5476,6 +5911,7 @@ void FtxuiBackend::text_value_colored(const char *, const std::string &, const f
 void FtxuiBackend::begin_text_color(const float[3]) {}
 void FtxuiBackend::end_text_color() {}
 HeatmapEvent FtxuiBackend::heatmap(const char *, const HeatmapSpec &) { return {}; }
+bool FtxuiBackend::table_header(const std::string &, int, bool) { return false; }
 RichTextEvent FtxuiBackend::rich_text(const std::vector<TextRun> &, const RichTextOptions &) {
   return {};
 }
@@ -5543,6 +5979,7 @@ bool FtxuiBackend::draw_image_fit(const char *, float, float) { return false; }
 ColorEdit FtxuiBackend::color(const char *, const float[3]) { return {}; }
 void FtxuiBackend::set_image(const std::string &, const cvc::image &) {}
 void FtxuiBackend::clear_image(const std::string &) {}
+void FtxuiBackend::draw_main_window(const MainWindowDraw &) {}
 void FtxuiBackend::set_background(const std::string &) {}
 int FtxuiBackend::screen_width() const { return 0; }
 int FtxuiBackend::screen_height() const { return 0; }
@@ -5569,6 +6006,8 @@ std::vector<FtxuiBackend::HostedTrayIcon> FtxuiBackend::hosted_tray() const { re
 bool FtxuiBackend::hosted_root() const { return false; }
 std::string FtxuiBackend::tooltip() const { return {}; }
 TermRows FtxuiBackend::render_window(const std::string &, int, int) { return {}; }
+FtxuiBackend::HostedScroll FtxuiBackend::window_scroll(const std::string &) const { return {}; }
+void FtxuiBackend::scroll_window_to(const std::string &, int, int) {}
 bool FtxuiBackend::feed_window(Runtime &, const std::string &, const TermEvent &) { return false; }
 void FtxuiBackend::activate_menu_item(Runtime &, const std::string &) {}
 FtxuiBackend::HostedContextMenu FtxuiBackend::hosted_context_menu() const { return {}; }
@@ -5587,6 +6026,12 @@ FtxuiBackend::RunExit FtxuiBackend::run(Runtime &, const RunOptions &) { return 
 FtxuiBackend::RunExit FtxuiBackend::run(AppRuntime &) { return {}; }
 FtxuiBackend::RunExit FtxuiBackend::run(AppRuntime &, const RunOptions &) { return {}; }
 void FtxuiBackend::forward_to_document(AppRuntime &, const TermEvent &) const {}
+void FtxuiBackend::post_taken(Runtime &, const TermEvent &) const {}
+void FtxuiBackend::set_window_focus(const std::string &, const std::string &) {}
+bool FtxuiBackend::reports_focus() const { return false; }
+bool FtxuiBackend::window_focused() const { return false; }
+bool FtxuiBackend::window_hovered() const { return false; }
+bool FtxuiBackend::item_has_keyboard() const { return false; }
 bool FtxuiBackend::available() { return false; }
 
 #endif
@@ -5598,7 +6043,9 @@ void FtxuiBackend::route(Runtime &rt, const TermEvent &ev,
     unhandled(ev);
     return;
   }
-  if (!feed(rt, ev) && !(background && background(ev)) && unhandled)
+  if (feed(rt, ev))
+    post_taken(rt, ev); // never the document's; a mounted application's, if it holds it (4.6)
+  else if (!(background && background(ev)) && unhandled)
     unhandled(ev);
 }
 

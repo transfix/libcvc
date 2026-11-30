@@ -1,0 +1,93 @@
+# volume_restyle.ari — golden: one volume three ways, a `type: volume` node (VTK's GPU
+# raycaster), a `volslice` node and a `volren` node, side by side in the main view and in three
+# viewports that follow the main camera and restyle them (docs/ARIADNE.md §5.18, "Volumes in
+# views"): another preset (hot, at the nodes' own opacity), one colour (every colour point cyan,
+# the opacity kept) and half the opacity. The main view draws each node with its own grayscale
+# transfer function, transparent below 0.3 so the ball's core shows. The volume
+# is a 32^3 ball whose value falls from its centre, rippled along x so a ramp shows bands
+# (data/volume_restyle_ball.rawiv).
+
+meta:
+  name: golden volume restyle
+  min_libcvc: 4.0.12
+
+# The main view set on the first tick (after the host framed the realized scene): the three
+# volumes in a row, seen from the front and a little above, clear of the windows.
+on_tick: |
+  (if (!= (state-get "golden.opened") "1")
+      (begin (state-set "viewers.main.camera.mode" "0")
+             (state-set "viewers.main.camera.orbit.center.x" "0")
+             (state-set "viewers.main.camera.orbit.center.y" "0")
+             (state-set "viewers.main.camera.orbit.center.z" "-0.9")
+             (state-set "viewers.main.camera.orbit.azimuth" "-90")
+             (state-set "viewers.main.camera.orbit.elevation" "12")
+             (state-set "viewers.main.camera.orbit.distance" "13")
+             (state-set "golden.opened" "1")))
+
+windows:
+  - window: Hot
+    id: hot
+    pos: [16, 470]
+    size: [300, 234]
+    children:
+      - type: viewport
+        view: hot
+        camera: main
+        chrome: false
+        shadows: false
+        width: 280
+        height: 190
+        override:
+          "*": { transfer_function: { preset: hot, alpha: [[0, 0], [0.3, 0], [1, 0.8]] } }
+  - window: One colour
+    id: tint
+    pos: [330, 470]
+    size: [300, 234]
+    children:
+      - type: viewport
+        view: tint
+        camera: main
+        chrome: false
+        shadows: false
+        width: 280
+        height: 190
+        override:
+          "*": { color: [0.2, 0.8, 1.0] }
+  - window: Half opacity
+    id: half
+    pos: [644, 470]
+    size: [300, 234]
+    children:
+      - type: viewport
+        view: half
+        camera: main
+        chrome: false
+        shadows: false
+        width: 280
+        height: 190
+        override:
+          "*": { opacity: 0.5 }
+
+scene:
+  chrome: false
+  background: { top: [0.10, 0.12, 0.16], bottom: [0.02, 0.02, 0.03] }
+  nodes:
+    - node: gpu
+      type: volume
+      source: { file: data/volume_restyle_ball.rawiv }
+      transform: { position: [-2.4, 0, 0] }
+      volume: { shaded: false, transfer_function: { preset: grayscale, alpha: [[0, 0], [0.3, 0], [1, 0.8]] } }
+    - node: slices
+      type: volslice
+      source: { file: data/volume_restyle_ball.rawiv }
+      volslice: { quality: 0.6, transfer_function: { preset: grayscale, alpha: [[0, 0], [0.3, 0], [1, 0.8]] } }
+    - node: raycast
+      type: volren
+      source: { file: data/volume_restyle_ball.rawiv }
+      transform: { position: [2.4, 0, 0] }
+      volren:
+        shaded: false
+        unshaded: true
+        steps: 128
+        resolution_scale: 0.5
+        transfer_function: { preset: grayscale, alpha: [[0, 0], [0.3, 0], [1, 0.8]] }

@@ -14,7 +14,7 @@
 */
 
 // The nav_swarm and swarm_layer scene node types (swarm_nodes.h). What each layer draws, and how,
-// is what examples/nav/nav_city_swarm.cpp and nav_city_drive.cpp drew by hand: one merged mesh a
+// is what the C++ nav_city_swarm and nav_city_drive (since retired) drew by hand: one merged mesh a
 // layer, every vehicle an instance of its template, streamed with updateVertices each frame.
 
 #include <algorithm>
@@ -24,26 +24,26 @@
 #include <cstdint>
 #include <cstdio>
 #include <cvc/ariadne/bind.h>
+#include <cvc/ariadne/color_value.h> // a layer's color:
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_swarm.h>
-#include <cvc/ariadne/world_vehicles.h> // find_vehicle_model
+#include <cvc/ariadne/world_vehicles.h> // vehicle_look_named, vehicle_desc_of
 #include <cvc/core/app.h>
+#include <cvc/core/scene_clocks.h> // a mounted scene's own clock (ARIADNE_SHELL.md 4.4)
 #include <cvc/core/world_clock.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/gl/GeometryNode.h>
 #include <cvc/gl/GraphicsNode.h>
 #include <cvc/gl/SceneGraph.h>
-#include <cvc/gl/ariadne/mesh_lod.h> // decimate_mesh: the model's rungs
+#include <cvc/gl/ariadne/mesh_lod.h> // decimate_mesh_by_role: the model's rungs
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/gl/ariadne/swarm_nodes.h>
+#include <cvc/gl/ariadne/vehicle_view.h> // vehicle_look_mesh_of: the model's template
 #include <cvc/image/image.h>
 #include <cvc/lod/select.h>
-#include <cvc/model/model.h>
-#include <cvc/model/model_file_io.h>
 #include <cvc/state/state.h>
 #include <cvc/world/world_geometry.h>
 #include <exception>
-#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -81,10 +81,13 @@ void warn(std::vector<std::string> *w, const std::string &m) {
 class glyphs {
 public:
   // `verts` [3V] in the template's frame (forward +x, up +z, resting on z >= 0), `tris` [3T];
-  // `color` [3n] (null: teal); `uvs` [2V] or null.
+  // `color` [3n] (null: teal); `uvs` [2V] or null; `role` [V] and `own` [3V] (vehicle_look_mesh's)
+  // or null: a point of role 2 in its own colour (a tyre's dark), the others in its instance's.
   cvc::geometry build(cvc::app &app, int n, const float *color, const std::vector<double> &verts,
                       const std::vector<std::uint32_t> &tris, double z = 0.0,
-                      const std::vector<float> *uvs = nullptr) {
+                      const std::vector<float> *uvs = nullptr,
+                      const std::vector<unsigned char> *role = nullptr,
+                      const std::vector<unsigned char> *own = nullptr) {
     tmpl_ = verts;
     tris_ = tris;
     z_ = z;
@@ -109,7 +112,11 @@ public:
       const double r = color ? color[3 * i] : 0.20, gg = color ? color[3 * i + 1] : 0.80,
                    bb = color ? color[3 * i + 2] : 0.75;
       for (int k = 0; k < v_; ++k)
-        cols.push_back({r, gg, bb});
+        if (own_at(role, own, k))
+          cols.push_back(
+              {(*own)[3 * k] / 255.0, (*own)[3 * k + 1] / 255.0, (*own)[3 * k + 2] / 255.0});
+        else
+          cols.push_back({r, gg, bb});
       if (uv)
         for (int k = 0; k < v_; ++k)
           g.uvs().push_back({uvs_[2 * k], uvs_[2 * k + 1]});
@@ -173,6 +180,13 @@ public:
   int capacity() const { return n_; }
   int verts_per_instance() const { return v_; }
 
+  // Whether template point k keeps its own colour (role 2, a tyre's dark).
+  static bool own_at(const std::vector<unsigned char> *role, const std::vector<unsigned char> *own,
+                     int k) {
+    const auto i = static_cast<std::size_t>(k);
+    return role && own && i < role->size() && 3 * i + 2 < own->size() && (*role)[i] == 2;
+  }
+
 private:
   int n_ = 0, v_ = 0;
   double z_ = 0.0;
@@ -187,99 +201,6 @@ void arrow_template(double size, std::vector<double> &v, std::vector<std::uint32
   const double tip = size, back = -0.45 * size, half = 0.42 * size;
   v = {tip, 0.0, 0.0, back, half, 0.0, back, -half, 0.0};
   t = {0, 1, 2};
-}
-
-// A vehicle model read once: its merged mesh, UVs and base-colour texture.
-struct vehicle_model {
-  cvc::geometry mesh;
-  cvc::image texture;
-  bool ok = false;
-};
-
-vehicle_model read_vehicle(cvc::app &app, const std::string &path) {
-  vehicle_model m;
-  if (path.empty() || !std::filesystem::exists(path))
-    return m;
-  try {
-    cvc::model md = cvc::read_model(app, path);
-    m.mesh = md.merged();
-    for (const auto &mat : md.materials)
-      if (mat.has_base_color_texture()) {
-        m.texture = mat.base_color_texture;
-        break;
-      }
-    m.ok = m.mesh.num_tris() > 0;
-  } catch (const std::exception &e) {
-    std::fprintf(stderr, "nav_swarm: vehicle model %s: %s\n", path.c_str(), e.what());
-  }
-  return m;
-}
-
-// The model as a vehicle template (forward +x, side +y, up +z resting on 0, its longest side
-// `len`): the height axis is its smallest extent, forward the longer of the others, and the nose
-// the end whose top sits lower (a hood below a cabin), else the end with fewer vertices.
-void vehicle_template(const cvc::geometry &g, double len, std::vector<double> &verts,
-                      std::vector<std::uint32_t> &tris, std::vector<float> &uvs) {
-  const auto &pts = g.const_points();
-  double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
-  for (const auto &v : pts)
-    for (int k = 0; k < 3; ++k) {
-      lo[k] = std::min(lo[k], v[k]);
-      hi[k] = std::max(hi[k], v[k]);
-    }
-  const double ext[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
-  int up = 0;
-  for (int k = 1; k < 3; ++k)
-    if (ext[k] < ext[up])
-      up = k;
-  int fwd = (up + 1) % 3, side = (up + 2) % 3;
-  if (ext[side] > ext[fwd])
-    std::swap(fwd, side);
-  const double s = ext[fwd] > 1e-9 ? len / ext[fwd] : 1.0;
-  const double cf = 0.5 * (lo[fwd] + hi[fwd]), cs = 0.5 * (lo[side] + hi[side]);
-  int front = +1;
-  {
-    long npos = 0, nneg = 0, tpos = 0, tneg = 0;
-    double spos = 0.0, sneg = 0.0;
-    const double top = lo[up] + 0.6 * ext[up];
-    for (const auto &v : pts) {
-      const double f = v[fwd] - cf;
-      const bool pos = f > 0;
-      (pos ? npos : nneg) += 1;
-      if (v[up] >= top) {
-        if (pos) {
-          spos += f;
-          ++tpos;
-        } else {
-          sneg += f;
-          ++tneg;
-        }
-      }
-    }
-    const int lighter = npos < nneg ? +1 : -1;
-    int lower_top = 0;
-    if (tpos > 8 && tneg > 8)
-      lower_top = (spos / tpos) < std::abs(sneg / tneg) ? +1 : -1;
-    front = lower_top != 0 ? lower_top : lighter;
-  }
-  verts.clear();
-  verts.reserve(pts.size() * 3);
-  for (const auto &v : pts) {
-    verts.push_back((v[fwd] - cf) * s * front);
-    verts.push_back((v[side] - cs) * s);
-    verts.push_back((v[up] - lo[up]) * s);
-  }
-  tris.clear();
-  for (const auto &t : g.const_tris())
-    for (int k = 0; k < 3; ++k)
-      tris.push_back(static_cast<std::uint32_t>(t[k]));
-  uvs.clear();
-  const auto &mu = g.const_uvs();
-  if (mu.size() == pts.size())
-    for (const auto &uv : mu) {
-      uvs.push_back(static_cast<float>(uv[0]));
-      uvs.push_back(static_cast<float>(uv[1]));
-    }
 }
 
 // The synthetic city's blocks: each building (4-connected component) one height in
@@ -379,11 +300,15 @@ cvc::geometry occupancy_walls(const ari::swarm_city &c, double height, const dou
   return g;
 }
 
-// A flat quad over the city at z, UVs over it (the fog texture's).
+// A flat quad under the city's cells at z (each cell centred on its grid point, so the quad is
+// half a cell wider than the bounds all round), UVs over it: a texel column per cell lies under
+// that cell (the fog texture's).
 cvc::geometry ground_quad(const ari::swarm_city &c, double z, const double rgb[3]) {
   cvc::geometry g;
-  const double corner[4][2] = {
-      {c.min_x, c.min_y}, {c.max_x, c.min_y}, {c.max_x, c.max_y}, {c.min_x, c.max_y}};
+  const double hx = c.cols > 1 ? 0.5 * c.span() / (c.cols - 1) : 0.0;
+  const double hy = c.rows > 1 ? 0.5 * (c.max_y - c.min_y) / (c.rows - 1) : 0.0;
+  const double x0 = c.min_x - hx, x1 = c.max_x + hx, y0 = c.min_y - hy, y1 = c.max_y + hy;
+  const double corner[4][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
   const double uv[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
   for (int k = 0; k < 4; ++k) {
     g.points().push_back({corner[k][0], corner[k][1], z});
@@ -489,7 +414,9 @@ struct swarm_view {
   std::string city;       // the data: name
   std::string city_path;  // <prefix>.data.<city>
   std::string city_seen;  // the dataset's rev drawn from
-  bool synthetic = false; // the synthetic city is in
+  bool synthetic = false; // the synthetic city (or the node's arena) is in
+  bool has_arena = false; // the node's arena:, in place of the synthetic city
+  ari::swarm_arena arena;
   int grid = 96;
   double top = 0.0; // the city's highest point (z): the map markers fly over it
 
@@ -505,6 +432,7 @@ struct swarm_view {
   // points.
   int trail_k = 0;
   int trail_every = 3;
+  long trail_frames = 0; // navigator frames kept (the trails sample every trail_every of them)
   std::vector<double> trail_xyz;
   std::vector<float> trail_last;
   std::vector<int> trail_wr;
@@ -514,13 +442,23 @@ struct swarm_view {
 
   int follow() const { return ari::read_or<int>(app, follow_key, -1); }
 
-  // The dataset's world, once it is ready (and again each time it changes); the synthetic city
-  // when there is none, or it failed.
+  // The city when there is no dataset (or it failed): the node's arena, else the synthetic city.
+  ari::swarm_city fallback_city() const {
+    if (has_arena) {
+      ari::swarm_city c = ari::arena_swarm_city(arena, grid);
+      if (c.rows >= 2)
+        return c;
+    }
+    return ari::synthetic_swarm_city(grid);
+  }
+
+  // The dataset's world, once it is ready (and again each time it changes); the arena or the
+  // synthetic city when there is none, or it failed.
   void watch_city() {
     if (city.empty()) {
       if (!synthetic) {
         synthetic = true;
-        use(ari::synthetic_swarm_city(grid));
+        use(fallback_city());
       }
       return;
     }
@@ -532,7 +470,7 @@ struct swarm_view {
                      id.c_str(), city.c_str(),
                      ari::read_or<std::string>(app, city_path + ".error", "").c_str());
         synthetic = true;
-        use(ari::synthetic_swarm_city(grid));
+        use(fallback_city());
       }
       return;
     }
@@ -555,7 +493,7 @@ struct swarm_view {
                    id.c_str(), city.c_str());
       if (!synthetic) {
         synthetic = true;
-        use(ari::synthetic_swarm_city(grid));
+        use(fallback_city());
       }
       return;
     }
@@ -594,8 +532,14 @@ struct swarm_view {
       ++trail_rev;
       return;
     }
-    if (frame % std::max(1, trail_every))
+    // Every trail_every-th navigator frame: counted in the navigator's frames, not the view's, so
+    // a world slower than the view (a story at half speed) still samples each vehicle often.
+    if (++trail_frames % std::max(1, trail_every))
       return;
+    // A move longer than three vehicle lengths (at least 3 m) since the last sample is a jump (a
+    // restart, a teleport): a chord would cut a corner through a wall, so the trail starts again.
+    const double jump = std::max(3.0, 3.0 * swarm->vehicle_length());
+    const float jump2 = static_cast<float>(jump * jump);
     bool any = false;
     for (int i = 0; i < n; ++i) {
       const float dx = f.pos[2 * i] - trail_last[2 * i],
@@ -603,7 +547,7 @@ struct swarm_view {
       const float m2 = dx * dx + dy * dy;
       if (m2 < 1.0f)
         continue;
-      if (m2 > 9.0f) { // too far since the last sample: a chord would cut a corner through a wall
+      if (m2 > jump2) { // too far since the last sample: a chord would cut a corner through a wall
         trail_last[2 * i] = f.pos[2 * i];
         trail_last[2 * i + 1] = f.pos[2 * i + 1];
         continue;
@@ -661,7 +605,7 @@ struct swarm_view {
 
   void tick_swarm(vtkRenderer *r) {
     if (speed0 <= 0.0)
-      speed0 = std::max(1e-6, app.world_clock().scale());
+      speed0 = std::max(1e-6, cvc::scene_clock(app, prefix).scale());
     watch_city();
     const std::string restarts = ari::read_or<std::string>(app, restarts_key, "");
     if (restarts != restarts_seen) {
@@ -676,6 +620,7 @@ struct swarm_view {
     if (swarm->generation() != gen) {
       gen = swarm->generation();
       trail_wr.clear();
+      trail_frames = 0;
       for (const auto &l : layers)
         l->build(*this);
     }
@@ -714,7 +659,11 @@ struct agents_layer : layer {
   bool lod = true;
   int near_cap = 10;
   bool model_read = false;
-  vehicle_model model;
+  // The look's mesh, read once at a Humvee's own size (model_length, its chassis box's length):
+  // drawn at the swarm's vehicle length, scaled alike on every axis.
+  vehicle_look_mesh model;
+  bool have_model = false;
+  double model_length = 1.0;
   // The finer rungs' size floors: a vehicle takes rung k only while its radius on screen is at
   // least floor_px[k] (and the rung has room), so an overview, where every vehicle is a few pixels,
   // draws them all on the coarsest rung. lod_px: [rung 0, rung 1, rung 2].
@@ -724,42 +673,58 @@ struct agents_layer : layer {
     std::weak_ptr<GeometryNode> node;
     int cap = 0;
     bool textured = false;
+    std::vector<unsigned char> role, own; // the template's points' roles, [V] and [3V]
     std::vector<unsigned char> rgb;
     std::vector<std::uint32_t> idx;
     std::size_t shown = ~std::size_t(0); // vehicles it drew last frame
+    // One instance's colours at p ([3V]): `c`, but where a point keeps its own (a tyre's dark).
+    void paint(unsigned char *p, const unsigned char c[3]) const {
+      const int V = g.verts_per_instance();
+      for (int q = 0; q < V; ++q) {
+        const unsigned char *from = glyphs::own_at(&role, &own, q) ? &own[3 * q] : c;
+        p[3 * q] = from[0];
+        p[3 * q + 1] = from[1];
+        p[3 * q + 2] = from[2];
+      }
+    }
   };
   std::vector<rung> rungs; // one without lod: every vehicle, every frame
   bool use_lod = false;
   std::vector<unsigned char> color_u8, restyle;
   std::vector<std::pair<float, int>> score;
 
+  // The look, resolved and read as a world vehicle's (vehicle_look_named; vehicle_look_mesh_of, as
+  // an entity layer's template): `humvee` the Humvee in parts where they are installed (its wheels
+  // at rest, in a tyre's dark), else the one-piece Humvee.glb; another model by its name or its
+  // file. None of them (the box): arrows.
+  void load_look(cvc::app &app) {
+    model_read = true;
+    if (look == "arrow" || look == "none")
+      return;
+    std::vector<std::string> why;
+    const ari::vehicle_look resolved = ari::vehicle_look_named(look, &why);
+    if (resolved.kind == "file") {
+      vehicle_shape shape;
+      try {
+        shape = vehicle_shape_of(ari::vehicle_desc_of(ari::vehicle_archetype{})); // a Humvee's
+      } catch (const std::exception &) {
+      }
+      model_length = shape.length;
+      const std::shared_ptr<vehicle_model_cache> cache = make_vehicle_model_cache();
+      have_model = vehicle_look_mesh_of(app, *cache, resolved, shape, 0.0, model, &why) ==
+                       vehicle_model_status::ready &&
+                   model.model;
+    }
+    for (const std::string &w : why)
+      std::fprintf(stderr, "nav_swarm: %s\n", w.c_str());
+    if (!have_model)
+      std::fprintf(stderr, "nav_swarm: no vehicle model '%s'; arrows\n", look.c_str());
+  }
+
   void build(swarm_view &v) override {
     ari::SceneSwarm &s = *v.swarm;
-    if (!model_read) {
-      model_read = true;
-      if (look != "arrow" && look != "none") {
-        std::string path = ari::find_vehicle_model(look);
-        if (path.empty() && std::filesystem::exists(look))
-          path = look;
-        // Beside a city bundle read from a directory: in it, or in the shared/ the vehicle-humvee
-        // package installs beside the scenes (the nav demos' <bundle>/../../shared/Humvee.glb).
-        const std::string dir = v.city_path.empty()
-                                    ? std::string()
-                                    : ari::read_or<std::string>(v.app, v.city_path + ".uri", "");
-        const std::string file = look == "humvee" ? "Humvee.glb" : look;
-        if (path.empty() && !dir.empty() && std::filesystem::is_directory(dir))
-          for (const char *rel : {"", "../shared", "../../shared"}) {
-            const std::filesystem::path p = std::filesystem::path(dir) / rel / file;
-            if (std::filesystem::exists(p)) {
-              path = p.lexically_normal().string();
-              break;
-            }
-          }
-        model = read_vehicle(v.app, path);
-        if (!model.ok)
-          std::fprintf(stderr, "nav_swarm: no vehicle model '%s'; arrows\n", look.c_str());
-      }
-    }
+    if (!model_read)
+      load_look(v.app);
     for (std::size_t k = 0; k < rungs.size(); ++k)
       drop("_lod" + std::to_string(k));
     drop("_body");
@@ -769,30 +734,42 @@ struct agents_layer : layer {
     std::vector<double> tv;
     std::vector<std::uint32_t> tt;
     std::vector<float> tuv;
-    if (model.ok)
-      vehicle_template(model.mesh, len, tv, tt, tuv);
-    else
+    std::vector<unsigned char> trole, town;
+    if (have_model) { // at the swarm's length, resting on z 0 (the look's base)
+      const double k = model_length > 1e-9 ? len / model_length : 1.0;
+      tv = model.verts;
+      for (double &x : tv)
+        x *= k;
+      tt = model.tris;
+      tuv = model.uvs;
+      trole = model.role;
+      town = model.own;
+    } else {
       arrow_template(len, tv, tt);
-    const bool textured = model.ok && !tuv.empty() && !model.texture.empty();
+    }
+    const bool textured = have_model && !tuv.empty() && model.texture && !model.texture->empty();
     color_u8.resize(s.colors().size());
     for (std::size_t i = 0; i < color_u8.size(); ++i)
       color_u8[i] =
           static_cast<unsigned char>(std::lround(std::clamp(s.colors()[i], 0.0f, 1.0f) * 255.0f));
-    use_lod = lod && model.ok;
+    use_lod = lod && have_model;
     if (!use_lod) {
       rungs.resize(1);
       rung &r = rungs[0];
       r.cap = n;
       r.textured = textured;
-      cvc::geometry g = r.g.build(v.app, n, s.colors().data(), tv, tt, model.ok ? 0.0 : 0.6,
-                                  textured ? &tuv : nullptr);
+      r.role = trole;
+      r.own = town;
+      cvc::geometry g = r.g.build(v.app, n, s.colors().data(), tv, tt, have_model ? 0.0 : 0.6,
+                                  textured ? &tuv : nullptr, &r.role, &r.own);
       auto node = mesh("_body", g, 0.32, 0.9, 0.2, 18.0);
       if (node && textured)
-        node->setTexture(model.texture, false);
+        node->setTexture(*model.texture, false);
       r.node = node;
       return;
     }
-    // Finest first; the last rung takes every vehicle the others do not.
+    // Finest first; the last rung takes every vehicle the others do not. A coarser rung's colour
+    // roles each decimated on their own (decimate_mesh_by_role), so the tyres keep their dark.
     const struct {
       double reduction;
       int cap;
@@ -802,20 +779,20 @@ struct agents_layer : layer {
                  {0.985, n}};
     rungs.resize(4);
     for (int k = 0; k < 4; ++k) {
+      rung &r = rungs[k];
       std::vector<double> rv = tv;
       std::vector<std::uint32_t> rt = tt;
-      if (specs[k].reduction > 0.0 && !decimate_mesh(tv, tt, specs[k].reduction, rv, rt)) {
-        rv = tv;
-        rt = tt;
-      }
-      rung &r = rungs[k];
+      r.role = trole;
+      r.own = town;
+      if (specs[k].reduction > 0.0)
+        decimate_mesh_by_role(tv, tt, trole, town, specs[k].reduction, rv, rt, r.role, r.own);
       r.cap = std::max(1, specs[k].cap);
       r.textured = k == 0 && textured;
-      cvc::geometry g =
-          r.g.build(v.app, r.cap, s.colors().data(), rv, rt, 0.0, r.textured ? &tuv : nullptr);
+      cvc::geometry g = r.g.build(v.app, r.cap, s.colors().data(), rv, rt, 0.0,
+                                  r.textured ? &tuv : nullptr, &r.role, &r.own);
       auto node = mesh("_lod" + std::to_string(k), g, 0.34, 0.9, 0.18, 18.0);
       if (node && r.textured)
-        node->setTexture(model.texture, false);
+        node->setTexture(*model.texture, false);
       else
         r.rgb.assign(static_cast<std::size_t>(r.cap) * r.g.verts_per_instance() * 3, 180);
       r.node = node;
@@ -850,12 +827,7 @@ struct agents_layer : layer {
             c[1] = color_u8[3 * i + 1];
             c[2] = color_u8[3 * i + 2];
           }
-          unsigned char *p = restyle.data() + static_cast<std::size_t>(3) * V * i;
-          for (int k = 0; k < V; ++k) {
-            p[3 * k] = c[0];
-            p[3 * k + 1] = c[1];
-            p[3 * k + 2] = c[2];
-          }
+          rungs[0].paint(restyle.data() + static_cast<std::size_t>(3) * V * i, c);
         }
         node->updateColors(restyle);
       }
@@ -928,12 +900,7 @@ struct agents_layer : layer {
           if (j < prev.size() && prev[j] == r.idx[j])
             continue;
           const int a = static_cast<int>(r.idx[j]);
-          for (int q = 0; q < V; ++q) {
-            const std::size_t o = (j * V + q) * 3;
-            r.rgb[o] = color_u8[3 * a];
-            r.rgb[o + 1] = color_u8[3 * a + 1];
-            r.rgb[o + 2] = color_u8[3 * a + 2];
-          }
+          r.paint(r.rgb.data() + j * V * 3, &color_u8[3 * a]);
         }
         node->updateColors(r.rgb);
       }
@@ -1163,7 +1130,7 @@ struct belief_layer : layer {
   }
   void tick(swarm_view &v, vtkRenderer *, bool) override {
     ari::SceneSwarm &s = *v.swarm;
-    const double phase = std::fmod(v.app.world_clock().t() / (5.0 * v.speed0), 1.0);
+    const double phase = std::fmod(cvc::scene_clock(v.app, v.prefix).t() / (5.0 * v.speed0), 1.0);
     if (s.coverage_revision() != seen) {
       seen = s.coverage_revision();
       const auto &walls = s.sensed_walls();
@@ -1333,30 +1300,48 @@ struct targets_layer : layer {
   }
 };
 
-// The synthetic city: its blocks and its ground, which shows the fleet's fog under fog.
+// The synthetic city, or an arena: its walls and its ground, which shows the fleet's fog under
+// fog, and with `belief: true` what the fleet believes, a light per cell its map blocks.
 struct city_layer : layer {
   std::weak_ptr<GeometryNode> ground;
   cvc::image fog; // borrowed by the ground's texture (zero-copy) for the node's life
+  // Its pixels, taken before the texture shares the image: the image is copy-on-write, so a
+  // fog.data() after setTexture would paint a private copy the texture never sees.
+  unsigned char *pixels = nullptr;
   std::uint64_t seen = ~std::uint64_t(0);
   bool fog_on = false;
+  bool leds = false; // belief: true
+  int px = 1;        // texels a cell a side: 3 with the lights (2 lit and a dark gutter), else 1
   void build(swarm_view &v) override {
     ari::SceneSwarm &s = *v.swarm;
     drop("_walls");
     drop("_ground");
     ground.reset();
+    pixels = nullptr;
     const ari::swarm_city &c = s.city();
     if (c.real)
       return; // a real city: the data node draws it
-    static const double wall_rgb[3] = {0.58, 0.58, 0.64}, ground_rgb[3] = {0.20, 0.23, 0.27};
-    mesh("_walls", occupancy_walls(c, s.wall_height(), wall_rgb, 0.45), 0.35, 0.8, 0.1);
+    static const double wall_rgb[3] = {0.58, 0.58, 0.64}, arena_rgb[3] = {0.42, 0.44, 0.50},
+                        ground_rgb[3] = {0.20, 0.23, 0.27};
+    // An arena's walls are one height (its wall_height); the synthetic city's blocks vary.
+    mesh("_walls",
+         occupancy_walls(c, s.wall_height(), c.arena ? arena_rgb : wall_rgb, c.arena ? 0.0 : 0.45),
+         0.35, 0.8, 0.1);
     auto gn = mesh("_ground", ground_quad(c, 0.0, ground_rgb), 0.65, 0.5);
     fog_on = s.fog();
+    px = leds ? 3 : 1;
     if (gn) {
       gn->setUseSingleColor(true);
-      if (fog_on) {
-        fog = cvc::image(c.cols, c.rows, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+      if (fog_on || leds) {
+        fog = cvc::image(px * c.cols, px * c.rows, cvc::image::pixel_format::RGBA,
+                         cvc::image::data_type::u8);
+        pixels = fog.data();
         paint(s);
         gn->setColor(1, 1, 1);
+        if (leds) { // the lights are the picture: flat, never shaded
+          gn->setAmbient(1.0);
+          gn->setDiffuse(0.0);
+        }
         gn->setTexture(fog, true);
       } else {
         gn->setColor(ground_rgb[0], ground_rgb[1], ground_rgb[2]);
@@ -1365,32 +1350,279 @@ struct city_layer : layer {
     ground = gn;
     seen = s.coverage_revision();
   }
-  // Never seen near black, seen dim, in view lit; image row 0 is the grid's top (max y) row.
+  // Never seen near black, seen dim, in view lit (with no fog, all lit); image row 0 is the grid's
+  // top (max y) row. With the lights, a cell the fleet's map blocks is red where the city has a
+  // wall and amber where it has none (a ghost), its texels but the gutter's.
   void paint(ari::SceneSwarm &s) {
     const ari::swarm_city &c = s.city();
     const auto &cov = s.coverage();
-    unsigned char *px = fog.data();
-    if (!px)
+    const auto &bel = s.belief();
+    unsigned char *img = pixels;
+    if (!img)
       return;
+    static const unsigned char tiers[3][3] = {{20, 22, 26}, {40, 44, 50}, {62, 68, 78}};
+    static const unsigned char wall[3] = {217, 64, 56}, ghost[3] = {242, 184, 64};
+    const int W = px * c.cols;
     for (int r = 0; r < c.rows; ++r)
       for (int k = 0; k < c.cols; ++k) {
         const std::size_t i = static_cast<std::size_t>(r) * c.cols + k;
-        const int tier = i < cov.size() ? cov[i] : 0;
-        unsigned char *p = px + 4 * (static_cast<std::size_t>(c.rows - 1 - r) * c.cols + k);
-        const unsigned char t[3][3] = {{20, 22, 26}, {40, 44, 50}, {62, 68, 78}};
-        p[0] = t[tier][0];
-        p[1] = t[tier][1];
-        p[2] = t[tier][2];
-        p[3] = 255;
+        const int tier = !fog_on ? 2 : (i < cov.size() ? cov[i] : 0);
+        const int b = leds && i < bel.size() ? bel[i] : 0;
+        const int ir = c.rows - 1 - r;
+        for (int sy = 0; sy < px; ++sy)
+          for (int sx = 0; sx < px; ++sx) {
+            unsigned char *p = img + 4 * (static_cast<std::size_t>(px * ir + sy) * W + px * k + sx);
+            const bool gutter = px > 1 && (sx == px - 1 || sy == px - 1);
+            const unsigned char *col = b && !gutter ? (b == 2 ? ghost : wall) : tiers[tier];
+            p[0] = col[0];
+            p[1] = col[1];
+            p[2] = col[2];
+            p[3] = 255;
+          }
       }
   }
   void tick(swarm_view &v, vtkRenderer *, bool) override {
     std::shared_ptr<GeometryNode> gn = ground.lock();
-    if (!gn || !fog_on || v.swarm->coverage_revision() == seen)
+    if (!gn || !(fog_on || leds) || v.swarm->coverage_revision() == seen)
       return;
     seen = v.swarm->coverage_revision();
     paint(*v.swarm);
     gn->texture_modified();
+  }
+};
+
+// The ghosts: the cells the fleet's map blocks that the city does not, as a see-through wall
+// standing in the world (amber; material: { opacity }, 0.45), worn away cell by cell as the
+// fleet's sensors clear them, and gone with the last.
+struct ghosts_layer : layer {
+  std::weak_ptr<GeometryNode> node;
+  double height = 0.0;
+  double rgb[3] = {0.95, 0.72, 0.25};
+  int shown = -1; // the ghost count it was meshed for
+  void build(swarm_view &) override {
+    drop("_mesh");
+    node.reset();
+    shown = -1;
+  }
+  void tick(swarm_view &v, vtkRenderer *, bool) override {
+    ari::SceneSwarm &s = *v.swarm;
+    const int n = s.ghosts();
+    if (n == shown)
+      return;
+    shown = n;
+    std::shared_ptr<GeometryNode> nd = node.lock();
+    if (n <= 0) {
+      if (nd)
+        nd->setVisible(false);
+      return;
+    }
+    ari::swarm_city m = s.city(); // the ghost cells as a city's blocks, to mesh them as its walls
+    const auto &bel = s.belief();
+    m.occ.assign(m.occ.size(), 0);
+    for (std::size_t i = 0; i < bel.size() && i < m.occ.size(); ++i)
+      m.occ[i] = bel[i] == 2 ? 1 : 0;
+    m.prior.clear();
+    m.terrain.reset();
+    const cvc::geometry g = occupancy_walls(m, height > 0.0 ? height : s.wall_height(), rgb, 0.0);
+    if (!nd) {
+      nd = mesh("_mesh", g, 0.9, 0.2);
+      if (nd) {
+        if (!spec.has_opacity)
+          nd->setOpacity(0.45); // visibly a wall, visibly not solid
+        if (!spec.has_casts_shadow)
+          nd->setCastsShadow(false);
+      }
+      node = nd;
+    } else {
+      nd->setGeometry(g);
+      nd->setVisible(true);
+    }
+  }
+};
+
+// Lines streamed each frame: `segs` segments a vehicle, each two points, in one colour.
+cvc::geometry segment_lines(int n, int segs, const double rgb[3]) {
+  cvc::geometry g;
+  for (int i = 0; i < n * segs; ++i) {
+    for (int e = 0; e < 2; ++e) {
+      g.points().push_back({0.0, 0.0, 0.0});
+      g.colors().push_back({rgb[0], rgb[1], rgb[2]});
+    }
+    g.lines().push_back({static_cast<cvc::geometry::index_t>(2 * i),
+                         static_cast<cvc::geometry::index_t>(2 * i + 1)});
+  }
+  return g;
+}
+
+// A line layer's node: flat colour, over the ground (a decal: never z-fighting it), no shadow.
+void line_style(GeometryNode &nd, const layer &l, double width, double depth, bool tubes) {
+  nd.setRenderMode(GeometryRenderMode::LINES);
+  nd.setUseSingleColor(true);
+  nd.setLineWidth(width);
+  nd.setRenderLinesAsTubes(tubes);
+  nd.setDepthOffset(depth);
+  nd.setAmbient(1.0);
+  nd.setDiffuse(0.0);
+  if (!l.spec.has_casts_shadow)
+    nd.setCastsShadow(false);
+}
+
+// Each vehicle's plan, live: from it to its carrot (what the drive steers at), and on to its
+// route's waypoint (its goal without a route). The carrot bows round what the vehicle believes is
+// there, and straightens once it believes otherwise.
+struct plan_layer : layer {
+  std::weak_ptr<GeometryNode> node;
+  live_number width;
+  double rgb[3] = {0.35, 0.65, 1.00};
+  bool tubes = true;
+  int n = 0;
+  std::vector<double> xyz;
+  void build(swarm_view &v) override {
+    n = v.swarm->size();
+    auto nd = mesh("_lines", segment_lines(n, 2, rgb), 1.0, 0.0);
+    if (nd) {
+      line_style(*nd, *this, width.read(v.app), 2.0, tubes);
+      nd->setColor(rgb[0], rgb[1], rgb[2]);
+    }
+    node = nd;
+    xyz.assign(static_cast<std::size_t>(12) * n, 0.0);
+  }
+  void tick(swarm_view &v, vtkRenderer *, bool fresh) override {
+    std::shared_ptr<GeometryNode> nd = node.lock();
+    ari::SceneSwarm &s = *v.swarm;
+    const ari::SceneSwarm::frame &f = s.now();
+    if (!nd || !fresh || f.n != n || f.carrot.size() != static_cast<std::size_t>(2) * n)
+      return;
+    nd->setLineWidth(width.read(v.app));
+    const auto &routes = s.routes();
+    const auto &cur = s.route_cursor();
+    const auto &goals = s.goals();
+    for (int i = 0; i < n; ++i) {
+      double ex = goals.size() >= static_cast<std::size_t>(2) * n ? goals[2 * i] : f.carrot[2 * i];
+      double ey =
+          goals.size() >= static_cast<std::size_t>(2) * n ? goals[2 * i + 1] : f.carrot[2 * i + 1];
+      if (i < static_cast<int>(routes.size()) && i < static_cast<int>(cur.size())) {
+        const auto &r = routes[static_cast<std::size_t>(i)];
+        const std::size_t k = static_cast<std::size_t>(cur[i]);
+        if (2 * k + 1 < r.size()) {
+          ex = r[2 * k];
+          ey = r[2 * k + 1];
+        }
+      }
+      const double z = f.ground[i] + 0.7;
+      double *p = xyz.data() + static_cast<std::size_t>(12) * i;
+      const double pts[4][2] = {{f.pos[2 * i], f.pos[2 * i + 1]},
+                                {f.carrot[2 * i], f.carrot[2 * i + 1]},
+                                {f.carrot[2 * i], f.carrot[2 * i + 1]},
+                                {ex, ey}};
+      for (int e = 0; e < 4; ++e) {
+        p[3 * e] = pts[e][0];
+        p[3 * e + 1] = pts[e][1];
+        p[3 * e + 2] = z;
+      }
+    }
+    nd->updateVertices(xyz);
+  }
+};
+
+// Each vehicle's route ahead (route: belief): from its current waypoint to its goal, made again
+// whenever it is planned again or the vehicle passes a waypoint.
+struct route_layer : layer {
+  std::weak_ptr<GeometryNode> node;
+  live_number width;
+  double rgb[3] = {0.20, 0.90, 1.00};
+  bool tubes = true;
+  std::uint64_t rev = ~std::uint64_t(0);
+  std::vector<int> cur;
+  void build(swarm_view &) override {
+    drop("_lines");
+    node.reset();
+    rev = ~std::uint64_t(0);
+    cur.clear();
+  }
+  void tick(swarm_view &v, vtkRenderer *, bool) override {
+    ari::SceneSwarm &s = *v.swarm;
+    if (s.routes_revision() == rev && s.route_cursor() == cur)
+      return;
+    rev = s.routes_revision();
+    cur = s.route_cursor();
+    cvc::geometry g;
+    const auto &routes = s.routes();
+    const ari::swarm_city &c = s.city();
+    for (std::size_t i = 0; i < routes.size() && i < cur.size(); ++i) {
+      const auto &r = routes[i];
+      for (std::size_t k = static_cast<std::size_t>(std::max(0, cur[i])); 2 * k + 3 < r.size();
+           ++k) {
+        const auto base = static_cast<cvc::geometry::index_t>(g.points().size());
+        for (int e = 0; e < 2; ++e) {
+          const double x = r[2 * (k + e)], y = r[2 * (k + e) + 1];
+          g.points().push_back({x, y, c.ground(x, y) + 0.72});
+          g.colors().push_back({rgb[0], rgb[1], rgb[2]});
+        }
+        g.lines().push_back({base, static_cast<cvc::geometry::index_t>(base + 1)});
+      }
+    }
+    std::shared_ptr<GeometryNode> nd = node.lock();
+    if (g.points().empty()) { // nothing ahead (no routes, or each at its goal's leg)
+      if (nd)
+        nd->setVisible(false);
+      return;
+    }
+    if (!nd) {
+      nd = mesh("_lines", g, 1.0, 0.0);
+      if (nd) {
+        line_style(*nd, *this, width.read(v.app), 1.5, tubes);
+        nd->setColor(rgb[0], rgb[1], rgb[2]);
+      }
+      node = nd;
+    } else {
+      nd->setGeometry(g);
+      nd->setLineWidth(width.read(v.app));
+      nd->setVisible(true);
+    }
+  }
+};
+
+// A ring the sensor's range round each vehicle (its footprint on the ground).
+struct sensor_layer : layer {
+  std::weak_ptr<GeometryNode> node;
+  live_number width;
+  double rgb[3] = {0.30, 0.72, 0.95};
+  bool tubes = true;
+  static constexpr int kSeg = 72;
+  int n = 0;
+  double radius = 0.0;
+  std::vector<double> xyz;
+  void build(swarm_view &v) override {
+    n = v.swarm->size();
+    radius = v.swarm->sensor_range();
+    auto nd = mesh("_lines", segment_lines(n, kSeg, rgb), 1.0, 0.0);
+    if (nd) {
+      line_style(*nd, *this, width.read(v.app), 1.0, tubes);
+      nd->setColor(rgb[0], rgb[1], rgb[2]);
+    }
+    node = nd;
+    xyz.assign(static_cast<std::size_t>(6) * kSeg * n, 0.0);
+  }
+  void tick(swarm_view &v, vtkRenderer *, bool fresh) override {
+    std::shared_ptr<GeometryNode> nd = node.lock();
+    const ari::SceneSwarm::frame &f = v.swarm->now();
+    if (!nd || !fresh || f.n != n)
+      return;
+    nd->setLineWidth(width.read(v.app));
+    for (int i = 0; i < n; ++i) {
+      const double cx = f.pos[2 * i], cy = f.pos[2 * i + 1], z = f.ground[i] + 0.8;
+      double *p = xyz.data() + static_cast<std::size_t>(6) * kSeg * i;
+      for (int s = 0; s < kSeg; ++s)
+        for (int e = 0; e < 2; ++e) {
+          const double a = 2.0 * kPi * ((s + e) % kSeg) / kSeg;
+          double *q = p + 6 * s + 3 * e;
+          q[0] = cx + radius * std::cos(a);
+          q[1] = cy + radius * std::sin(a);
+          q[2] = z;
+        }
+    }
+    nd->updateVertices(xyz);
   }
 };
 
@@ -1410,6 +1642,21 @@ struct follow_layer : layer {
   }
 };
 
+// A layer's `color:` ([r, g, b] in 0..1, or a colour's text), over its default.
+void layer_rgb(const ari::Value &props, double rgb[3]) {
+  const ari::Value *v = props.find("color");
+  if (!v)
+    return;
+  float c[3];
+  if (v->is_seq() && v->items.size() >= 3) {
+    for (int k = 0; k < 3; ++k)
+      rgb[k] = std::clamp(v->items[k].as_double(rgb[k]), 0.0, 1.0);
+  } else if (ari::parse_color_text(v->as_string(), c)) {
+    for (int k = 0; k < 3; ++k)
+      rgb[k] = c[k];
+  }
+}
+
 std::shared_ptr<GraphicsNode> realize_nav_swarm(SceneGraph &sg, const ari::SceneNode &n,
                                                 GraphicsNode *parent, RealizedScene &out,
                                                 std::vector<std::string> *warnings) {
@@ -1427,6 +1674,8 @@ std::shared_ptr<GraphicsNode> realize_nav_swarm(SceneGraph &sg, const ari::Scene
     return nullptr;
   }
   view->city = n.props.str("city");
+  view->has_arena = spec.has_arena;
+  view->arena = spec.arena;
   if (!view->city.empty())
     view->city_path = ari::resolve_bind(out.bind_prefix, "data." + view->city);
   view->restarts_key = ari::resolve_bind(out.bind_prefix, "sim.restarts");
@@ -1470,9 +1719,11 @@ std::shared_ptr<GraphicsNode> realize_swarm_layer(SceneGraph &sg, const ari::Sce
     l = std::make_shared<goals_layer>();
   } else if (kind == "trails" || kind == "path") {
     view->trail_k =
-        std::max(view->trail_k, std::clamp(static_cast<int>(n.props.num("segments", 12)), 1, 256));
-    if (kind == "trails") {
+        std::max(view->trail_k, std::clamp(static_cast<int>(n.props.num("segments", 12)), 1, 1024));
+    // Either layer may set the sampling (navigator frames); the rings are the view's, one for both.
+    if (n.props.find("every") || kind == "trails")
       view->trail_every = std::max(1, static_cast<int>(n.props.num("every", 3)));
+    if (kind == "trails") {
       auto t = std::make_shared<trails_layer>();
       t->width = live_prop(n.props, "width", 1.5, out.bind_prefix);
       l = t;
@@ -1490,13 +1741,38 @@ std::shared_ptr<GraphicsNode> realize_swarm_layer(SceneGraph &sg, const ari::Sce
   } else if (kind == "targets") {
     l = std::make_shared<targets_layer>();
   } else if (kind == "city") {
-    l = std::make_shared<city_layer>();
+    auto c = std::make_shared<city_layer>();
+    c->leds = n.props.flag("belief", false);
+    l = c;
+  } else if (kind == "ghosts") {
+    auto g = std::make_shared<ghosts_layer>();
+    g->height = n.props.num("height", 0.0);
+    layer_rgb(n.props, g->rgb);
+    l = g;
+  } else if (kind == "plan") {
+    auto p = std::make_shared<plan_layer>();
+    p->width = live_prop(n.props, "width", 5.0, out.bind_prefix);
+    p->tubes = n.props.flag("tubes", true);
+    layer_rgb(n.props, p->rgb);
+    l = p;
+  } else if (kind == "route") {
+    auto r = std::make_shared<route_layer>();
+    r->width = live_prop(n.props, "width", 4.0, out.bind_prefix);
+    r->tubes = n.props.flag("tubes", true);
+    layer_rgb(n.props, r->rgb);
+    l = r;
+  } else if (kind == "sensor") {
+    auto s = std::make_shared<sensor_layer>();
+    s->width = live_prop(n.props, "width", 2.0, out.bind_prefix);
+    s->tubes = n.props.flag("tubes", true);
+    layer_rgb(n.props, s->rgb);
+    l = s;
   } else if (kind == "follow") {
     l = std::make_shared<follow_layer>();
   } else {
-    warn(warnings,
-         "ari: swarm_layer '" + n.id + "': no layer '" + kind +
-             "' (agents, flags, goals, trails, path, belief, dots, targets, city, follow)");
+    warn(warnings, "ari: swarm_layer '" + n.id + "': no layer '" + kind +
+                       "' (agents, flags, goals, trails, path, belief, dots, targets, city, "
+                       "ghosts, plan, route, sensor, follow)");
     return nullptr;
   }
   std::shared_ptr<GraphicsNode> group = parent->createChild(n.id);
