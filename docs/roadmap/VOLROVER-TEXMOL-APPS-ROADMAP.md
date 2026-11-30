@@ -1,6 +1,8 @@
 # VolumeRover and TexMol as Ariadne Applications — Roadmap (sketch)
 
-**Status:** sketch, 2026-11-27. Nothing in it is built. §9 lists the decisions for Joe.
+**Status:** 2026-11-28. Joe accepted every §9 recommendation, then moved PEDetection from "left
+behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b have PRs open, from parallel sessions; none
+has merged yet. V11a has started, and Joe added per-case FUMPE data packages to it (§2.4).
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -57,10 +59,12 @@ as ariadne applications and component collections".
   super-secondary structures, the HLS surface, MMHLS, the level-set segmentations, the virus-map
   segmentations, SecStruct's density-based secondary structure, and SweetMesh's hex meshes. SDF2D
   (V10) waits until someone wants it.
+- Sangmin Park's pulmonary-embolism detection (PEDetection) is V11. It starts with a feasibility
+  step, because it has never run in volrover's build. Its test data, five FUMPE CT angiograms with
+  expert clot masks, become cvcpkg data packages that a document fetches by `cvcpkg://`.
 - ET Reconstruction is reserved by its authors ("All right are reserved") and links GPL FFTW, so it
   stays behind unless they relicense it.
-- Left behind: PEDetection, ContourFilter, SweetLBIE, the multi-tile server, the ray tracer and
-  SegServ (§2.3).
+- Left behind: ContourFilter, SweetLBIE, the multi-tile server, the ray tracer and SegServ (§2.3).
 
 **What is left of TexMol** (§3): M0 part 2 with the molecular scene nodes, T1 part 2, T2 (whose
 HLevelSet is the same port as VolumeRover's HLS surface), T3, T4, T5's CLI, pycvc and intrinsics,
@@ -162,7 +166,7 @@ SecondaryStructures.
 | Reconstruction | Iterative B-spline electron tomography (CIMOR) from SPIDER tilt series | 16.5k | "All right are reserved by The National Key Lab of Scientific and Engineering Computing, CAS" | FFTW3 (GPL), Qt3 APIs | ET Reconstruction | Only filtered back-projection (`vol_back_project`), a different algorithm |
 | SDF2D (in VolumeGridRover) | A 2D signed distance image of contour polygons | 762 | UT LGPL-2.1 | CGAL Spatial_searching and Partition_2 (GPL) | None (its callers are commented out) | No; `cvc::planar` and nanoflann are the parts it needs |
 | SweetLBIE | Experimental octree hex meshing | 485 | None | SweetMesh | None | No |
-| PEDetection | Pulmonary-embolism detection on CT: vessels, thinning, quantification | about 54k compiled (plus 9.6k of tables) | UT LGPL-2.1 | Pre-standard STL (`<map.h>`) | None | No |
+| PEDetection | Pulmonary-embolism detection on contrast CT (Sangmin Park, 2006): materials, lungs, heart, arteries, clots | about 54k compiled (plus 9.6k of tables) | UT LGPL-2.1 | Pre-standard STL (`<map.h>`) | None | No |
 | ContourFilter | Reconstruct `.ser` reading and spline smoothing by simulated annealing | 5.3k | None; an Eberly snippet is "All Rights Reserved" | STL | None directly | The `.ser` reader (`cvc/geometry/contours.h`) |
 
 **Already in libcvc,** so not in the table:
@@ -181,13 +185,22 @@ SecondaryStructures.
   licence, links GPL FFTW, and blocks on `getchar()` about 31 times. Its build is off and its
   `add_subdirectory` is misspelled (`src/CMakeLists.txt:166-170`). libcvc keeps filtered
   back-projection. §9 item 4.
-- **PEDetection.** No dialog uses it, its build is off ("doesn't work for most compilers"), and it
-  has about 245 `exit()` calls. A port would be a rewrite for a use no one has asked for. §9 item 5.
-- **ContourFilter,** as the VolumeRover plan's §8 already says: no licence, a singleton, an "All
-  Rights Reserved" snippet. The `.ser` reader is in libcvc; the smoothing comes back only if a
-  dataset needs it.
-- **SweetLBIE:** no licence, experimental, and it names constructors as types, which modern
-  compilers reject.
+- **ContourFilter,** as the VolumeRover plan's §8 already says.
+  - It is Justin Kinney's `reconstruct2contourtiler` (2009). It reads Reconstruct `.ser` series,
+    fits splines to each contour, smooths them by simulated annealing and writes the tiler's input.
+  - No VolumeRover2 dialog calls it; ContourTiler only includes one of its headers.
+  - Kinney's files carry no licence, and he is not a CVC author, so §9 item 3's precedent does not
+    cover them. It also keeps its settings in a `Controls::instance()` singleton and holds a
+    point-to-segment distance marked "All Rights Reserved" (Eberly, `parameter.cc:46-52`).
+  - libcvc already reads `.ser` (`cvc/geometry/contours.h`). If smoothing noisy traced contours is
+    wanted, it would be a clean implementation of the method in P10's Contours tab, not a port.
+- **SweetLBIE:** an unfinished start on Zhang and Bajaj's adaptive hex meshing, which LBIE, already
+  in libcvc, implements in full.
+  - `generateOctree` lays a uniform grid, and three of its four subdivision patterns
+    (`dividePattern_edge`, `_face` and `_all` in `meshGeneration.cpp`) are empty.
+  - VolumeRover2 includes its header but never calls it.
+  - It has no licence header (§9 item 3 would cover that), and it names constructors as types,
+    which modern compilers reject.
 - **The multi-tile server** (XML-RPC to a display wall, §1.10), **the ray tracer** (it writes
   `test.cnf` to the current directory; `volren` and "Save image" cover the need), **SegServ** (the
   XML-RPC front of the segmentations) and the **Slice Rendering** dialog (a stub).
@@ -204,7 +217,8 @@ continues from that plan's P11.
   `volume/volume_filters.ari` component drives all four. VolumeRover2's defaults (anisotropic 20
   iterations; bilateral 200, 1.5, 2; contrast 0.95; GDTV exponent 2, λ 1e-4, one iteration) are the
   parameter tables' defaults.
-- **V1 Tight Cocone (S–M).** The core is in libcvc; what is missing:
+- **V1 Tight Cocone (S–M). Built in transfix/libcvc#1625**, apart from the volume path. The core was
+  in libcvc; what was missing:
   - a public `cvc::tight_cocone` with a parameter table (robust, big-ball ratio, the two angles,
     cocone φ, flat φ, flatness). The skeleton's defaults already match (`cvc/geometry/skeleton.h:69-79`);
   - the surface extraction, a port of `wt_to_geometry` (`src/TightCocone/op.cpp:306-397`): the facets
@@ -217,6 +231,13 @@ continues from that plan's P11.
   comes second, on libcvc's `gradient_vector_diffusion` and segmentation code. The legacy robust
   mode never resets its bounding box between its two triangulations (`tight_cocone.cpp:602-700`);
   the A/B records whether that changes results and the port resets it.
+
+  What #1625 found: the port's surface is the legacy's, triangle for triangle, on 7 of the 11 A/B
+  cases, and of the same topology on the rest (95-99% of the triangles shared; Tight Cocone's
+  peeling takes close choices in the cells' order, CGAL's memory order in the legacy). The box
+  changes nothing: no reader on the surface path, and Robust Cocone keeps every convex-hull vertex,
+  so its points span the input's box anyway; the port keeps none (tools/volrover-goldens/README.md).
+  The volume path is the follow-up.
 - **V2 Surface curation (S),** on V1 and PocketTunnel's stable manifolds:
   - the merge-ratio clubbing (`smax.cpp:139-170`), `curate_tr`, and the count of pockets and
     tunnels to keep;
@@ -279,6 +300,113 @@ continues from that plan's P11.
   nanoflann, as a `grid-contours.sdf` action in P10's Contours tab. Its legacy callers are commented
   out and contour curation never existed in volrover, so this is new function, not parity. It waits
   until someone needs it.
+- **V11 Pulmonary-embolism detection (L, behind a feasibility step).** Sangmin Park's PEDetection
+  (UT LGPL-2.1 on every file, 2006, advisor Bajaj). Joe, 2026-11-28: "it would be nice to get this
+  working if possible/practical".
+  - **What it does** (`src/PEDetection/main.cpp`, `Control.cpp`, `VesselSeg.cpp`):
+    1. anisotropic diffusion of the CT volume;
+    2. gradient vectors, and GVF seed points;
+    3. second derivatives;
+    4. EM classification into eight materials from the histogram, seeded by the GVF points;
+    5. `VesselExtraction`: the lungs, the heart, the pulmonary arteries traced by chains of maximal
+       spheres from the heart outward, seed-point vessel extraction and skeletonisation;
+    6. `PE_Detection` on the thickened vessel volume: clots are darker regions inside the
+       contrast-filled arteries.
+  - **What libcvc already has:** anisotropic diffusion, bilateral filtering, gradient vector
+    diffusion, critical points and seed generators, fast marching, the skeleton, marching cubes and
+    octrees.
+  - **Where the new code is.** 53.7k lines are compiled.
+    - The new algorithm is the EM classification (about 2k lines with its initialisation) and
+      `VesselSeg.cpp` (26.8k lines, 215 member functions).
+    - `TFGeneration.cpp` (7.8k) generates transfer functions for rendering, and `Control.cpp`
+      (4.3k) is mostly debug image writers.
+    - About 90k more lines of backups and alternatives (`VesselSeg_backup*.cpp`, `VesselSeg2D*.cpp`,
+      `Skeleton_Org.cpp` and others) are not compiled.
+  - **Why it needs a feasibility step:**
+    - it is off in volrover's build ("doesn't work for most compilers") and uses pre-standard
+      headers (`<map.h>`, `<iostream.h>`, `<fstream.h>`);
+    - its compiled code has 207 `exit()` calls, keeps every parameter in a global (`*_gi`, `*_gf`,
+      `VesselSeg_g`), picks its stages with `#define`s in `CompileOptions.h`, and writes
+      intermediate files beside the input;
+    - it reads the eight EM clusters by fixed index (lungs 1–2, soft tissue 3, muscle 4, vessels
+      5–6; `Control.cpp`, around line 1000), as tuned on the 2006 Houston scans (512×512×181,
+      clipped to `uchar`), so whether it generalises is unknown;
+    - those scans are not available here.
+  - **V11a, the feasibility step (S–M):**
+    - build the legacy library and a driver in a goldens tool, as `tools/texmol-goldens` and the
+      volrover goldens do, with only the fixes it needs to compile;
+    - run it on public CT pulmonary angiograms that have expert PE masks: five FUMPE cases (PAT001,
+      PAT002, PAT005, PAT021 and PAT024). Joe approved the download on 2026-11-28 ("Yes,
+      download"). FUMPE's figshare articles are CC BY 4.0 and state no other restriction;
+    - report whether its classification, lungs, artery tree and detections are sensible, and how its
+      detections compare with the masks.
+
+    It ends in a report and Joe's go or stop. Nothing is ported before then.
+  - **The FUMPE data packages (in V11a's scope).** Joe, 2026-11-28: "maybe we should make those
+    scans an asset package? then we can make a PEDetection demo using that data, the wasm app can
+    download it directly from cvcpkg so it doesn't need to be packaged with the demo". Asked whether
+    to add them to V11a and the roadmap: "Yes, do both".
+    - **One noarch data package per patient:** `cvc/fumpe-pat001`, `-pat002`, `-pat005`, `-pat021`
+      and `-pat024`. A `data:` block downloads a whole archive before `path:` filters it, so
+      per-case packages keep a demo to one download (31–47 MB as figshare serves the cases).
+    - **Each holds three things:**
+      - the CT, as a volume libcvc's `volume` decoder reads;
+      - that patient's clot mask, on the same grid;
+      - a PROVENANCE.md with the citation, the DOIs, CC BY 4.0, what was changed, and "research use,
+        not for clinical use".
+    - **The recipes go in libcvc's `cvcpkg/recipes/`,** beside `ari` and `arigl-web`, shaped like
+      GRL-SNAM's `grl-snam-weights` (`kind: data`, `platform: any`). Unlike that recipe, each
+      fetches its case from figshare's stable file URL, pinned by sha256; figshare publishes MD5s.
+    - **Converting at pack time:**
+      - each case is a RAR archive, opened with libarchive (BSD), not unrar;
+      - the masks are MATLAB `.mat` files, and the scans are expected to be DICOM (no archive has
+        been opened yet);
+      - libcvc reads neither format today, so both readers become a `cvc` CLI import step that the
+        recipe runs; V11a's goldens tool needs the same readers.
+    - **How a document uses one:** it names `cvcpkg://cvc/fumpe-pat001` in its `data:` block, and
+      the app, the wasm one included, fetches it from the registry (`inc/cvc/ariadne/data.h`). No
+      demo bundles the data. A browser doesn't cache the download.
+    - **They are useful on a stop too.** arirov gets a real CT angiogram with radiologists' clot
+      masks to view, filter (V0) and segment.
+    - **Order and publishing:**
+      - the go/stop report doesn't wait for the packages, and the recipes can be a PR of their own;
+      - publishing them to cvcpkg.org's public `cvc` org needs Joe's OK at that step, after a
+        dry-run pack reports each package's size and contents.
+  - **V11a result (2026-11-28):** [PEDETECTION-FEASIBILITY.md](PEDETECTION-FEASIBILITY.md).
+    - It builds with MSVC and runs in 4–6 minutes per scan.
+    - As written, it fails on five FUMPE scans. The EM step finds 11–12 clusters, the fixed
+      indices then pick soft tissue as "vessels", and three runs crash on legacy bugs.
+    - With the ranges set by hand, as the 2006 runs did, every run finishes. The lungs are good,
+      the artery tree mostly fails, and detection hits 1 of 8 clot regions with 12 false
+      positives.
+    - The report recommends stopping V11c–V11d as a port, and doing V11b only on its own merits.
+    - **Joe's answer, 2026-11-28** (asked "Stop PEDetection at V11a, as the report recommends?"):
+      "Stop, but do V11b". V11c and V11d are stopped. If PE detection is wanted later, it starts
+      from a current method with a public benchmark (FUMPE, CAD-PE), not from this code.
+    - For the data packages:
+      - the case archives open with libarchive (Windows' bsdtar);
+      - the scans are uncompressed DICOM (512×512, 1–1.5 mm slices), stored feet first in
+        InstanceNumber order;
+      - each mask is a MATLAB v5 `Mask` array (uint8, rows × columns × slices), in the same order;
+      - `tools/pedetection-goldens/run_pedetection.py prepare` reads both, with pydicom and scipy
+        from cvcpkg.
+  - **V11b (goes, Joe 2026-11-28):** the EM material classification as a `cvc::volume` job, useful
+    beyond CT, with each cluster's role found from the data rather than by a fixed index:
+    - the EM and its initialisation ported (about 2k lines), not the indices;
+    - a resumable job, a `cvc` CLI command, a DSL intrinsic and a pycvc binding, on wasm too;
+    - a `volume/` component once CC1 merges, or a panel from PP1's parameter table;
+    - an A/B against the legacy EM (`tools/pedetection-goldens`) on the five FUMPE cases, saying
+      where the data-driven roles differ from the hand-set ranges;
+    - a demo (Joe 2026-11-28: "the tissue classifier is still useful, we can make a demo with
+      that"). Its `data:` block loads a FUMPE case by `cvcpkg://cvc/fumpe-pat001` (or the case that
+      shows best) and runs the classifier. It shows the material labels over the CT (lungs, soft
+      tissue, contrast-filled vessels, bone), with the expert clot mask as an optional overlay. It
+      works in the wasm app with no data bundled, and its golden image is not a patient scan
+      without Joe's OK.
+  - **V11c and V11d: stopped** (Joe 2026-11-28). They were the lung, heart and artery
+    segmentation and the detection as resumable steppers, and `volume/pe_detection.ari` with
+    arirov's window. V11b's demo takes the place of V11d's PE demo.
+  - It is research code. Its component and docs say it is not for clinical use.
 
 ---
 
@@ -355,7 +483,7 @@ The TexMol plan's open decisions (its §9 items 1, 2, 3, 5 and 6, and T0) stay o
 
 | Collection | Moves into it | Comes from the ports |
 |---|---|---|
-| `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function` | `volume_filters` (V0), `hls_surface` (V4), `level_set` (V6), `virus_segmentation` (V7), `multi_domain_mesh` (V5) |
+| `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function` | `volume_filters` (V0), `hls_surface` (V4), `level_set` (V6), `virus_segmentation` (V7), `multi_domain_mesh` (V5), `pe_detection` (V11) |
 | `mesh/` | `mesh_tools` (with the skeleton), `fe_controls` (LBIE), `contour_tiler` | `tight_cocone` (V1), `curation` (V2), `super_secondary` (V3), `pocket_tunnel` and `secondary_structures` (T5, V8), hex meshes in `fe_controls` (V9) |
 | `mol/` | — | the molecule view and its styles (M0 part 2), surfaces (T1), pockets (T2), characteristics and interfaces (T3), curvature and colouring (T6), docking (F3, from aridock) |
 | `dev/` | `processes`, `py_console` | the state inspector and exec console (§7.3), `jobs` (J1, §7.5) |
@@ -547,6 +675,58 @@ DSL from it. **PP1** adds one more generator: a parameter table's widget list as
 generated panel, with its run and stop buttons and its result picker added by hand. That makes the
 windows in §5 and §6 small. The jobs window is `jobs.ari`, planned by the TexMol plan's J1.
 
+**Built** (PP1, transfix/libcvc#1620):
+- **The generator.** `cvc::param_panel_ari<P>(spec)` (`inc/cvc/core/param_panel.h`) sits beside
+  `params_markdown<P>()`. A table becomes a file with these units:
+  - `<stem>_params`: the widgets alone, a group;
+  - `<stem>_panel`: a window holding them, with a `before` slot above and an `after` slot below for
+    a port's run and stop buttons and its result picker;
+  - `<stem>_<group>_params` for each group of dotted fields (volume_grid's `slice.*`), so a window
+    can show one group at a time, as V0's filter window does with each filter's fields.
+
+  All take `keys`, the key root the fields sit under, and the window also takes `title` and `id`.
+  Each widget binds `{keys}.<field>`, the key `params_to_state` and `params_from_state` use. `keys`
+  is one arg rather than `node` plus a prefix because a table can sit under more than one node:
+  `tile_params` is contour_lab's `tiler.*` and volume_grid's `grid.tile.*`.
+- **The widgets.**
+  - A bool is a `checkbox`.
+  - An enum is a `combo`: it shows the names in words and stores the names.
+  - A string or a list is an `input_text`.
+  - An int is a `slider_int` over a range of at most 1000, and an `input_int` otherwise.
+  - A number is a `slider_float`, log when its range spans three decades above 0. A number whose
+    default is infinite (a threshold that is off) is an `input_text`, since no slider holds it.
+
+  The schema has no `input_float` and no slider step until SDK-5. So a number with an open end
+  gets a slider over a range made up from its default, and its tooltip says so. A slider over the
+  table's own range takes `range: key`, so it follows the key's `min` and `max` properties when a
+  node rewrites them.
+- **The shipped panels.**
+  - All 24 tables, every `cvc::param_table` in `inc/`, are at `src/cvc/ariadne/components/params/`,
+    served as `cvc://components/params/<stem>_panel.ari`. `params/INDEX.ari` is generated in CC1's
+    collection format.
+  - They are checked in, not generated at build time. The components directory is installed and
+    embedded in every wasm host as it is, so a build-time directory would need its own install and
+    embed lines in each host.
+  - `param_panel_test` fails when a file is not what the generator writes, and when a table in
+    `inc/` has no panel. `CVC_WRITE_PARAM_PANELS=1` writes them again.
+- **pycvc:** `P.ari_panel(stem, keys, title)` on every wrapped params struct.
+- **Tests.** `param_panel_test` is a port test, so it runs natively and as wasm-mt under node. The
+  ports lane now installs yaml-cpp, so the loading cases run there too. It checks that:
+  - every panel loads clean, as a window and inside a window of one's own with its slots filled,
+    each field bound in table order, and each group unit alone;
+  - an edit in each kind of widget writes its key, and `params_from_state` reads it;
+  - a state change shows in the widgets;
+  - the seeded segmentation panel drives volume_grid's keys, and its range follows the keys'
+    properties;
+  - two apps do not share a panel's state.
+- **Left.**
+  - V0's three filters arrive as fields of `volume_filter_params`, so their panel only needs
+    writing again. V1's `tight_cocone_params` joins the list. In both cases whichever PR lands
+    second does it.
+  - The open-ended number sliders become `input_float` with SDK-5.
+  - A node that knows its data's range (volume_grid for the thresholds) can write `min` and `max`
+    on those keys, so their sliders follow the data.
+
 ### 7.6 Documentation fixes found on the way
 
 - ARIADNE_SHELL.md's status line ("Nothing in it is built").
@@ -563,13 +743,13 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | Phase | Size | What lands | Needs |
 |---|---|---|---|
 | CC1 Collections | S–M | §4.2: `volume/`, `mesh/` and `dev/` with forwarders at the old paths, per-collection `INDEX.ari`, the recursive test and globs, the resolver's containment check | — |
-| PP1 Parameter panels | S–M | §7.5's generator, with a test that every port's table yields a panel that loads clean | — |
+| PP1 Parameter panels | S–M | §7.5's generator, with a test that every port's table yields a panel that loads clean. *Built:* transfix/libcvc#1620, 24 panels in `cvc://components/params/` | — |
 | SDK-7 | L | `tree`, `table`, selection bound to state, in ImGui, FTXUI and tvision | — |
 | SDK-4 + open | M | `file_dialog`, `message_box`, modal windows, §7.4's open verb | — |
 | SDK-3, SDK-5 | M | Toolbar, status bar, shortcuts, icons; `input_float`, editable `combo` | — |
 | DT1 Dev tools | M | §7.3's state inspector and exec console in `dev/` | SDK-7, SDK-8, SDK-9 |
 | V0 Filter jobs | S | §2.4 | — |
-| V1 Tight Cocone | S–M | §2.4 | — |
+| V1 Tight Cocone | S–M | §2.4; built in #1625 (the volume path follows) | — |
 | V2 Curation | S | §2.4 | V1 |
 | V3 Super-secondary structures | S | §2.4 | V1, §9 item 3 |
 | V4 HLS surface | M | §2.4; also TexMol's T2 HLevelSet | — |
@@ -579,6 +759,9 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | V8 SecStruct | M | §2.4 | T5's component, §9 item 3 |
 | V9 Hex meshes | S–M | §2.4 | §9 item 3 |
 | V10 SDF2D | S | §2.4, when wanted | — |
+| V11a PEDetection feasibility | M | §2.4: the legacy build, runs on five FUMPE cases, a report (done: [PEDETECTION-FEASIBILITY.md](PEDETECTION-FEASIBILITY.md)); the DICOM and `.mat` readers and the per-case FUMPE data packages | — |
+| V11b EM material classification | M | §2.4: a data-driven EM classifier job (Joe 2026-11-28: "Stop, but do V11b") | V11a |
+| V11c–V11d PEDetection | — | stopped (Joe 2026-11-28) | — |
 | T5b | S | T5's CLI, pycvc, intrinsics, `mesh_lab` request and components | CC1 |
 | M0b | L | M0 part 2 with the molecular scene nodes | — |
 | T1b | M–L | T1 part 2 | — |
@@ -591,7 +774,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | AM3 arimol in the shell, retirement | S–M | §6.3 | AM2, as AR3 |
 
 **Parallel tracks.**
-- CC1, PP1, SDK-7, SDK-4, V0, V1, V4, V6 and M0b share no files and can start at once.
+- CC1, PP1, SDK-7, SDK-4, V0, V1, V4, V6, V11a and M0b share no files and can start at once.
 - The V ports run as separate sessions, as P1–P10 did. V2 and V3 follow V1; V5 follows V4.
 - AR1 is the first app milestone. It mostly assembles what exists, so it shows the app shape early
   and makes every later port land as a window in a running app.
@@ -601,6 +784,10 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 ---
 
 ## 9. Decisions for Joe
+
+**Answered 2026-11-28.** Joe accepted every recommendation below ("Yes, all of them"). He then
+moved PEDetection out of item 5: "this was pulmonary embolism detection by sangmin park, it would be
+nice to get this working if possible/practical". It is V11 (§2.4).
 
 1. **Build the apps from component collections, not by conversion.**
    - cyconv's §7 and §8 build arirov and arimol by converting their Qt UIs with a probe and a
@@ -636,16 +823,15 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 4. **ET Reconstruction.** It is "All right are reserved" by CAS, with no licence, and links GPL FFTW.
    **Recommended:** leave it behind unless its authors relicense it. libcvc's filtered back-projection
    stays.
-5. **What else stays behind:** PEDetection, ContourFilter, SweetLBIE, the multi-tile server, the ray
-   tracer and SegServ (§2.3). **Recommended:** as listed. PEDetection is the one with a use (CT
-   vessel analysis) if anyone wants it later.
+5. **What else stays behind:** ContourFilter, SweetLBIE, the multi-tile server, the ray tracer and
+   SegServ (§2.3). **Recommended:** as listed. PEDetection was on this list; it is now V11.
 6. **The level-set segmentations' CUDA.** **Recommended:** a CPU stepper first, for wasm and the A/B,
    then the CUDA kernels as an option on the per-device cache.
 7. **The collections.** **Recommended:** domain collections (`volume/`, `mesh/`, `mol/`, `dev/`) that
    both apps assemble, with forwarders at the old paths. The alternative is one collection per app
    (`volrover/`, `texmol/`), which would split shared windows such as the volume grid between them.
 8. **Names:** arirov and arimol (from cyconv's D3); the collections `volume`, `mesh`, `mol` and
-   `dev`; `cvc::tight_cocone` and `cvc cocone`; the phase names CC1, PP1, V0–V10, AR1–AR3 and
+   `dev`; `cvc::tight_cocone` and `cvc cocone`; the phase names CC1, PP1, V0–V11, AR1–AR3 and
    AM1–AM3.
 9. **Where to start.** **Recommended:** CC1, PP1, V0, V1 and M0b first, in parallel sessions, then
    AR1 as soon as CC1, PP1 and the two widget phases land.

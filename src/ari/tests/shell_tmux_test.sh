@@ -10,6 +10,8 @@
 #      has none.
 #   2. The JSON feed's window draws its title (the windows overlap, so the Counter's may be under
 #      it).
+#   3. On FTXUI, the Apps menu (F10) lists the catalog by name alone, with no icon or letter tile
+#      (SH10: a terminal draws no pictures in a menu).
 # The AppRuntime stand-in (ariadne_runtime_test's AriadneComponents.ShellOpensItsCatalogOnDemand)
 # covers the same document with Close and Open again. Exits 77 (skipped) without tmux or without
 # the backend in this ari.
@@ -64,3 +66,17 @@ echo "ari run --backend $backend: the shell's bar holds Apps, Counter and JSON f
 # looked for).
 wait_for "tx.wtf/public" || fail "the JSON feed's window never drew its title"
 echo "ari run --backend $backend: the JSON feed's window drew"
+
+# 3. On FTXUI the Apps menu, opened with F10, lists the catalog by name alone: a terminal draws no
+# pictures in a menu, so no icon and no letter tile goes before a name (ARIADNE_SHELL.md 4.9).
+if [ "$backend" = ftxui ]; then
+  tmux -L "$sock" send-keys -t ari F10
+  wait_for "Launcher..." || fail "F10 did not open the Apps menu"
+  wait_for "Tray demo" || fail "the Apps menu does not list the tray demo"
+  menu=$(screen)
+  for tile in "T Tray demo" "J JSON feed" "C Counter"; do
+    grep -qF "$tile" <<<"$menu" && fail "an icon's letter went before a name: $tile"
+  done
+  tmux -L "$sock" send-keys -t ari Escape
+  echo "ari run --backend $backend: the Apps menu lists the catalog by name alone"
+fi

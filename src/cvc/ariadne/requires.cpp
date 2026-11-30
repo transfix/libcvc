@@ -111,6 +111,10 @@ std::span<const TokenRule> rules() {
       {{"button.selected", "button: takes selected: (true, or an expression): the chosen button "
                            "of a row is drawn pressed in"},
        [](const HostFacts &f) { return f.caps.button_selected; }},
+      {{"menu.icon", "a menu_item: takes icon: (a picture, or an application's icon at several "
+                     "sizes), drawn before its label at the size that fits the line; elsewhere "
+                     "the label alone"},
+       [](const HostFacts &f) { return f.caps.menu_icon; }},
       {{"text.emoji", "text: takes emoji: (a map of :shortcode: names to picture URIs), drawn "
                       "in the line where the backend can put a picture there"},
        [](const HostFacts &) { return true; }},

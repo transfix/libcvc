@@ -32,16 +32,18 @@
 #include <cvc/ariadne/uri_http_cache.h>    // the app's HTTP cache: the http_cache window's Clear
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
-#include <cvc/core/async_task.h>   // launch_pool_task generalization test
-#include <cvc/core/exec_pool.h>    // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
-#include <cvc/core/notify.h>       // §5.24 the notification feed and the tray's bell
-#include <cvc/core/server_clock.h> // §5.22 the relay's time in the clock's tooltip
-#include <cvc/core/thread_pool.h> // item 2: full type for app.computePool().parallel_for
-#include <cvc/net/browser.h>      // OIDC: a fake browser, a browser page
-#include <cvc/net/credentials.h>  // the ws-send test's CredentialStore
-#include <cvc/net/http_client.h>  // §13.8: swap the transport for a fake in the http-get test
-#include <cvc/net/net_policy.h>   // the ws-* verb tests' policy
-#include <cvc/net/ws_client.h>    // have_ws_backend()
+#include <cvc/core/async_task.h>    // launch_pool_task generalization test
+#include <cvc/core/exec_pool.h>     // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
+#include <cvc/core/notify.h>        // §5.24 the notification feed and the tray's bell
+#include <cvc/core/server_clock.h>  // §5.22 the relay's time in the clock's tooltip
+#include <cvc/core/thread_pool.h>   // item 2: full type for app.computePool().parallel_for
+#include <cvc/image/image.h>        // SH10: the icons a menu item draws
+#include <cvc/image/image_encode.h> // ... written as PNG files
+#include <cvc/net/browser.h>        // OIDC: a fake browser, a browser page
+#include <cvc/net/credentials.h>    // the ws-send test's CredentialStore
+#include <cvc/net/http_client.h>    // §13.8: swap the transport for a fake in the http-get test
+#include <cvc/net/net_policy.h>     // the ws-* verb tests' policy
+#include <cvc/net/ws_client.h>      // have_ws_backend()
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>      // register_async_fn on app.exec_async_host()
 #include <cvc/state/state_exec/async_scheduler.h> // exec_scheduler().post_message end-to-end test
@@ -170,6 +172,13 @@ struct MockBackend : Backend {
   }
   bool item_clicked_flag = false; // §4.6: report the last item as clicked (widget on_click test)
   bool item_clicked() override { return item_clicked_flag; }
+  // Kind::Table: each header as "table_header:<label>:<dir>[:s]" (s: it sorts), and a click on the
+  // one labelled `click_header`.
+  std::string click_header;
+  bool table_header(const std::string &l, int dir, bool sortable) override {
+    rec("table_header:" + l + ":" + std::to_string(dir) + (sortable ? ":s" : ""));
+    return !click_header.empty() && l == click_header;
+  }
   bool item_hovered_flag = false; // §4.6: report the last item as hovered (widget on_hover test)
   bool item_hovered() override { return item_hovered_flag; }
   bool item_dragged_flag = false; // §4.6: report the last item as dragged (widget on_drag test)
@@ -2973,6 +2982,209 @@ TEST(AriadneRuntime, GridDispatchesBeginGridAndCells) {
   EXPECT_TRUE(mb.saw("text_line:b"));
 }
 
+// --- Kind::Table --------------------------------------------------------------------------------
+
+namespace {
+// A three-column table "t": name and size sort, the first column does not; two rows of cells.
+Widget sample_table(std::string rows = "2", std::string bind = std::string(),
+                    std::string on = std::string()) {
+  return table("t",
+               {TableColumn{"", Track{Unit::Px, 64.0f}, ""},
+                TableColumn{"name", Track{Unit::Px, 200.0f}, "name"},
+                TableColumn{"size", Track{}, "size"}},
+               std::move(rows), {text("open{i}"), text("name{i}"), text("size{i}")},
+               std::move(bind), std::move(on));
+}
+std::string state_value(cvc::app &app, const std::string &path) {
+  return cvc::state::instance(app)(path).value();
+}
+std::ptrdiff_t log_at(const MockBackend &mb, const std::string &s) {
+  const auto it = std::find(mb.log.begin(), mb.log.end(), s);
+  return it == mb.log.end() ? -1 : it - mb.log.begin();
+}
+} // namespace
+
+// One grid for the whole table: the header's cells, then rows x columns cells, each row under its
+// own id with {i} the row.
+TEST(AriadneTable, OneGridHoldsTheHeaderAndEveryRow) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_root(group({sample_table()}));
+  rt.render();
+  EXPECT_EQ(mb.times("begin_grid:cols=3"), 1) << ::testing::PrintToString(mb.log);
+  EXPECT_EQ(mb.times("end_grid"), 1);
+  EXPECT_EQ(mb.times("next_cell"), 3 + 2 * 3) << "the header, then two rows of three";
+  ASSERT_EQ(mb.grid_ids.size(), 1u);
+  EXPECT_EQ(mb.grid_ids[0], "t");
+  EXPECT_TRUE(mb.saw("table_header::0"));
+  EXPECT_TRUE(mb.saw("table_header:name:0:s"));
+  EXPECT_TRUE(mb.saw("table_header:size:0:s"));
+  for (const char *cell : {"open0", "name0", "size0", "open1", "name1", "size1"})
+    EXPECT_TRUE(mb.saw(std::string("text_line:") + cell)) << cell;
+  // In order: the header, row 0 under its id, row 1 under its id.
+  const std::ptrdiff_t header = log_at(mb, "table_header:size:0:s"), row0 = log_at(mb, "push_id:0"),
+                       first = log_at(mb, "text_line:open0"), row1 = log_at(mb, "push_id:1"),
+                       last = log_at(mb, "text_line:size1");
+  EXPECT_LT(header, row0);
+  EXPECT_LT(row0, first);
+  EXPECT_LT(first, row1);
+  EXPECT_LT(row1, last);
+  EXPECT_LT(last, log_at(mb, "end_grid"));
+}
+
+// A hidden cell keeps its cell (drawn empty), so the cells after it stay in their columns; a
+// table with fewer cells than columns leaves the rest empty.
+TEST(AriadneTable, AHiddenCellKeepsItsSlot) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  Widget t = sample_table();
+  t.children[1].visible_when = "(= {i} 1)"; // the name only on row 1
+  t.children.pop_back();                    // and no cell for the size column
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_EQ(mb.times("next_cell"), 3 + 2 * 3) << "every row still has three cells";
+  EXPECT_FALSE(mb.saw("text_line:name0"));
+  EXPECT_TRUE(mb.saw("text_line:name1"));
+  EXPECT_TRUE(mb.saw("text_line:open0"));
+  EXPECT_TRUE(mb.saw("text_line:open1"));
+}
+
+// A click on a sortable header: that column ascending, then descending, then ascending again; a
+// click on another column sorts by it, ascending. The header after shows the arrow's way.
+TEST(AriadneTable, HeaderClicksToggleTheSort) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_root(group({sample_table()}));
+  const auto click = [&](const std::string &label) {
+    mb.click_header = label;
+    rt.render();
+    mb.click_header.clear();
+  };
+  click("name");
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "name") << "no bind: tree.<id>.sort";
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("table_header:name:1:s")) << ::testing::PrintToString(mb.log);
+  EXPECT_TRUE(mb.saw("table_header:size:0:s"));
+  click("name");
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "-name");
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("table_header:name:-1:s"));
+  click("name");
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "name");
+  click("size");
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "size");
+  click("name");
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "name") << "another column: it, ascending";
+  // A write from anywhere is the sort the header shows.
+  cvc::state::instance(app)("tree.t.sort").value(std::string("-size"));
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("table_header:size:-1:s"));
+  EXPECT_TRUE(mb.saw("table_header:name:0:s"));
+}
+
+// on: runs after the user changes the sort, seeing the new value; never on load. A header that
+// does not sort ignores a click.
+TEST(AriadneTable, OnRunsAfterTheWriteAndNotOnLoad) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_root(group(
+      {sample_table("2", "search.sort", "(state-set \"seen\" (state-get \"search.sort\"))")}));
+  rt.render();
+  rt.drain();
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "seen"), "") << "not on load";
+  mb.click_header = "size";
+  rt.render();
+  mb.click_header.clear();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "search.sort"), "size") << "the bind holds the sort";
+  EXPECT_EQ(state_value(app, "seen"), "size") << "on: ran after the write";
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "") << "a bind: replaces tree.<id>.sort";
+}
+
+TEST(AriadneTable, AHeaderWithoutASortKeyDoesNothing) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  Widget t = sample_table("1", "", "(state-set \"seen\" \"1\")");
+  auto spec = std::make_shared<TableSpec>(*t.table);
+  spec->columns[0].label = "open"; // a label to click, still no sort: key
+  t.table = spec;
+  rt.set_root(group({t}));
+  mb.click_header = "open";
+  rt.render();
+  rt.drain();
+  EXPECT_TRUE(mb.saw("table_header:open:0"));
+  EXPECT_EQ(state_value(app, "tree.t.sort"), "");
+  EXPECT_EQ(state_value(app, "seen"), "") << "no on: either";
+}
+
+// The columns' widths persist as a resizable grid's do: seeded from tree.<id>.columns before the
+// grid opens, written back from what the backend reports after it closes.
+TEST(AriadneTable, ColumnWidthsPersistUnderItsId) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("tree.t.columns").value(std::string("90,100,0"));
+  mb.grid_columns_ret = {64.0f, 230.0f, 0.0f};
+  rt.set_root(group({sample_table()}));
+  rt.render();
+  ASSERT_TRUE(mb.seeded_columns_called);
+  EXPECT_EQ(mb.seeded_columns, (std::vector<float>{90.0f, 100.0f, 0.0f}));
+  EXPECT_EQ(state_value(app, "tree.t.columns"), "64,230,0");
+}
+
+// rows: is a count as repeat: takes it (here an expression), and a table that is itself repeated
+// keeps its cells' {i} for its rows: the outer index reaches its own keys (id:, rows:), not them.
+TEST(AriadneTable, RowsCountAndARepeatedTable) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("n0").value(std::string("1"));
+  cvc::state::instance(app)("n1").value(std::string("2"));
+  Widget t = sample_table("(state-get \"n{i}\")");
+  t.id = "t{i}";
+  t.repeat = "2";
+  rt.set_root(group({t}));
+  rt.render();
+  ASSERT_EQ(mb.grid_ids.size(), 2u);
+  EXPECT_EQ(mb.grid_ids[0], "t0");
+  EXPECT_EQ(mb.grid_ids[1], "t1");
+  EXPECT_EQ(mb.times("next_cell"), (3 + 1 * 3) + (3 + 2 * 3));
+  EXPECT_EQ(mb.times("text_line:name0"), 2) << "row 0 of each table";
+  EXPECT_EQ(mb.times("text_line:name1"), 1) << "row 1 of the second";
+}
+
+// The default header (FTXUI, tvision, any backend without one): the label and the arrow as a line
+// of text, a click on it the backend's item_clicked.
+TEST(AriadneTable, TheDefaultHeaderIsATextLine) {
+  MockBackend mb;
+  mb.item_clicked_flag = true;
+  EXPECT_TRUE(mb.Backend::table_header("name", 1, true));
+  EXPECT_FALSE(mb.Backend::table_header("open", 0, false)) << "a click on it does not sort";
+  EXPECT_TRUE(mb.saw("text_line:name \xE2\x96\xB2"));
+  EXPECT_TRUE(mb.saw("text_line:open"));
+  mb.Backend::table_header("name", -1, true);
+  EXPECT_TRUE(mb.saw("text_line:name \xE2\x96\xBC"));
+  EXPECT_EQ(table_header_text("name", 1, false), "name ^");
+  EXPECT_EQ(table_header_text("name", -1, false), "name v");
+}
+
 TEST(AriadneRuntime, VerticalGroupDoesNotOpenAGrid) {
   cvc::app app;
   Runtime rt(app, "");
@@ -3951,6 +4163,8 @@ TEST(AriadneStdlib, PredicateRunsTheMaterializersButNotRandom) {
       {"reduce", "(= (collections.reduce (collections.range 5) (lambda (a x) (+ a x)) 0) 10)"},
       {"unique", "(= (collections.unique (string.split (state-get \"csv\") \",\")) "
                  "(list \"b\" \"a\" \"c\"))"},
+      {"sort-by", "(= (collections.sort-by (list (list \"v10\") (list \"v9\")) 0) "
+                  "(list (list \"v9\") (list \"v10\")))"},
       {"dicts", "(= (collections.dict-keys (collections.dict-merge (dict \"a\" 1) (dict \"b\" 2))) "
                 "(list \"a\" \"b\"))"},
       {"shape", "(= (collections.flatten (collections.zip (list 1 2) (collections.reverse (list 3 "
@@ -14831,13 +15045,188 @@ on_tick: |
   fs::remove_all(dir);
 }
 
+// docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): every mount with a scene, a mounts: entry as it opens
+// and a load: as the document runs, is realized at its own sub-prefix through the host's adapter,
+// and taken down as it closes; its data: is bound at its sub-prefix before its init: reads it; its
+// world holds in the background as its entry, its slot or its load: says.
+TEST(AriadneMounts, AMountsSceneIsRealizedAtItsSubPrefix) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_scenes";
+  fs::remove_all(dir);
+  write_doc(dir, "table.json", "{\"rows\": 3}");
+  const char *const scene_doc = R"(meta: { name: "{who}", min_libcvc: "0.0.0" }
+data:
+  table: { uri: table.json, as: json }
+init: (state-set "seen" (if (is-null (state-get "data.table.status")) "no" "yes"))
+scene:
+  nodes:
+    - { node: "box_{who}", source: { primitive: cube }, visible: show }
+scenes:
+  - scene: side
+    nodes:
+      - { node: ball, source: { primitive: sphere } }
+)";
+  const fs::path spin = write_doc(dir, "spin.ari", scene_doc);
+  write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - load: spin.ari
+    as: st
+    args: { who: st }
+    in_background: hold
+  - mounts: apps
+    in_background: { bind: hold_all }
+)");
+  struct Realized {
+    std::string id, sub, node;
+    std::size_t scenes = 0;
+  };
+  struct RecordingScene : SceneAdapter {
+    std::vector<Realized> realized;
+    std::vector<std::string> cleared;
+    std::map<std::string, bool> holds;
+    void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
+    bool realize_mount(const std::string &id, const Scene &scene, const std::vector<Scene> &scenes,
+                       const std::string &sub, std::vector<std::string> *) override {
+      realized.push_back(
+          {id, sub, scene.nodes.empty() ? std::string() : scene.nodes[0].id, scenes.size()});
+      return true;
+    }
+    void clear_mount(const std::string &id) override { cleared.push_back(id); }
+    void hold_mount(const std::string &id, bool hold) override { holds[id] = hold; }
+    void sync_visibility(cvc::app &) override {}
+    void tick() override {}
+    bool has(const std::string &id) const {
+      return std::any_of(realized.begin(), realized.end(),
+                         [&](const Realized &r) { return r.id == id; });
+    }
+  } scene;
+  cvc::app app;
+  AppRuntime art(app, "ui.shell", &scene);
+  TrayBackend be;
+  art.set_backend(be);
+  art.load((dir / "shell.ari").string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  const auto frame = [&] {
+    rt.render();
+    art.drain();
+  };
+  tree("ui.shell.apps.a.uri").value(spin.generic_string());
+  tree("ui.shell.apps.a.args.who").value("a");
+  tree("ui.shell.apps.b.uri").value(spin.generic_string());
+  tree("ui.shell.apps.b.args.who").value("b");
+  for (int i = 0;
+       i < 40 && !(scene.has("ui.shell.includes.a") && scene.has("ui.shell.includes.b") &&
+                   scene.has("ui.shell.includes.st"));
+       ++i)
+    frame();
+  ASSERT_TRUE(scene.has("ui.shell.includes.a"));
+  ASSERT_TRUE(scene.has("ui.shell.includes.b"));
+  ASSERT_TRUE(scene.has("ui.shell.includes.st")) << "a load:'s scene too";
+  for (const Realized &r : scene.realized) {
+    EXPECT_EQ(r.sub, r.id) << "realized at its own sub-prefix";
+    EXPECT_EQ(r.scenes, 1u) << "with its scenes:";
+    EXPECT_EQ(r.node, "box_" + r.id.substr(r.id.rfind('.') + 1)) << "its own scene";
+  }
+  for (const char *who : {"a", "b", "st"}) {
+    const std::string sub = std::string("ui.shell.includes.") + who;
+    EXPECT_EQ(sval(app, (sub + ".ariadne.scene").c_str()), "1") << sub;
+    EXPECT_EQ(sval(app, (sub + ".seen").c_str()), "yes") << sub << ": its data: before its init:";
+    EXPECT_NE(tree.findDescendant(sub + ".data.table"), nullptr) << sub;
+  }
+  // In the background: the load: holds; the entries run until the slot's key says hold, and an
+  // entry's own background wins over the slot's.
+  EXPECT_TRUE(scene.holds["ui.shell.includes.st"]);
+  EXPECT_FALSE(scene.holds["ui.shell.includes.a"]);
+  tree("ui.shell.hold_all").value("1");
+  tree("ui.shell.apps.b.background").value("run");
+  frame();
+  frame();
+  EXPECT_TRUE(scene.holds["ui.shell.includes.a"]);
+  EXPECT_FALSE(scene.holds["ui.shell.includes.b"]);
+  // Closing one takes its scene down; the others stay.
+  tree("ui.shell.apps").removeChild("a");
+  for (int i = 0; i < 10 && scene.cleared.empty(); ++i)
+    frame();
+  ASSERT_EQ(scene.cleared.size(), 1u);
+  EXPECT_EQ(scene.cleared[0], "ui.shell.includes.a");
+  EXPECT_EQ(sval(app, "ui.shell.includes.a.ariadne.scene"), "0");
+  frame();
+  EXPECT_EQ(scene.cleared.size(), 1u) << "b and st stay";
+  fs::remove_all(dir);
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3) on a host that draws no mounted scene (ari's terminals,
+// with no scene adapter; an adapter whose realize_mount says no): a load:'s scene is ignored with
+// a warning, its scene window stays hidden, and the Windows menu does not offer it. Where the
+// scene is drawn, the menu lists it under the application's name.
+TEST(AriadneMounts, AHostThatDrawsNoSceneListsNoSceneWindow) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_no_scene";
+  fs::remove_all(dir);
+  write_doc(dir, "spin.ari", R"(meta: { name: Spinner, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - { node: box, source: { primitive: cube } }
+)");
+  const fs::path host = write_doc(dir, "host.ari", R"(meta: { name: Host, min_libcvc: "0.0.0" }
+root:
+  - window: Main
+  - load: spin.ari
+    as: sp
+)");
+  struct Drawn : SceneAdapter {
+    bool draws = false;
+    void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
+    bool realize_mount(const std::string &, const Scene &, const std::vector<Scene> &,
+                       const std::string &, std::vector<std::string> *) override {
+      return draws;
+    }
+    void sync_visibility(cvc::app &) override {}
+    void tick() override {}
+  };
+  struct Case {
+    const char *what;
+    bool adapter, draws;
+  };
+  for (const Case c : {Case{"no scene adapter (ari)", false, false},
+                       Case{"an adapter that draws no mounted scene", true, false},
+                       Case{"an adapter that draws it", true, true}}) {
+    SCOPED_TRACE(c.what);
+    Drawn scene;
+    scene.draws = c.draws;
+    cvc::app app;
+    AppRuntime art(app, "ui", c.adapter ? &scene : nullptr);
+    TrayBackend be;
+    art.set_backend(be);
+    art.load((dir / "host.ari").string());
+    for (int i = 0; i < 4; ++i) {
+      be.log.clear();
+      art.runtime().render();
+      art.drain();
+    }
+    be.log.clear();
+    art.runtime().render(); // a frame after the mount's scene was settled
+    EXPECT_EQ(sval(app, "ui.includes.sp.ariadne.scene"), c.draws ? "1" : "0");
+    EXPECT_TRUE(be.saw("toggle:Main")) << be.dump();
+    EXPECT_EQ(be.saw("toggle:Spinner"), c.draws) << be.dump();
+    if (!c.adapter) {
+      bool warned = false;
+      for (const std::string &w : art.runtime().take_reactive_warnings())
+        warned = warned || w.find("this host draws no scene") != std::string::npos;
+      for (const cvc::notification_entry &e : cvc::notifications(app))
+        warned = warned || e.text.find("this host draws no scene") != std::string::npos;
+      EXPECT_TRUE(warned) << "the scene is ignored aloud";
+    }
+  }
+  fs::remove_all(dir);
+}
+
 // The budget defaults (Runtime::default_mount_budget) settled against the shipped examples
 // (docs/roadmap/ARIADNE_SHELL.md 4.11): every example document, mounted in a shell as a catalog
 // application (the local principal), runs 60 frames, and none is held to its budget. Its busiest
 // frame's steps and seconds are printed: the numbers ARIADNE.md §6.8 cites. A stub scene adapter
-// lets the documents with a scene mount (their scene is not drawn in a mount yet; their programs
-// run). A document this host refuses (it needs the network, a player, a relay) is listed, and
-// counts as not held.
+// lets the documents with a scene mount (it draws no mounted scene, so theirs is not drawn; their
+// programs run). A document this host refuses (it needs the network, a player, a relay) is listed,
+// and counts as not held.
 //
 // Each entry's budget.time is 0, so a hold is its steps' or its memory's, both held to the
 // defaults in every build. Its seconds are wall-clock time, which a loaded machine stretches
@@ -15042,6 +15431,271 @@ TEST(AriadneComponents, ShellOpensItsCatalogOnDemand) {
   ASSERT_TRUE(
       pump_until(rt, [&] { return peek(app, "ui.shell.shell.apps.counter.status") == "open"; }));
   EXPECT_EQ(sval(app, "ui.shell.includes.counter.count"), "1") << "resumed with its state";
+}
+
+// ---- docs/roadmap/ARIADNE_SHELL.md 4.9 (SH10): menu items' icons and the shell's Apps menu ------
+
+namespace {
+
+// The tray mock as a backend that draws icons in its menus (menu.icon), each a line `px` tall:
+// every menu_item_with is logged "menu_icon:<label>|<icon>|<letter>", and each published picture
+// is kept by its name.
+struct IconBackend : TrayBackend {
+  bool icons = true;
+  int px = 20;
+  std::map<std::string, cvc::image> images;
+  Capabilities capabilities() const override {
+    Capabilities c = TrayBackend::capabilities();
+    c.menu_icon = icons;
+    return c;
+  }
+  int menu_icon_px() const override { return icons ? px : 0; }
+  bool menu_item_with(const char *label, const MenuItemLook &look) override {
+    rec(std::string("menu_icon:") + label + "|" + look.icon + "|" + look.letter);
+    return !pick.empty() && std::string(label).rfind(pick, 0) == 0;
+  }
+  void set_image(const std::string &name, const cvc::image &img) override {
+    TrayBackend::set_image(name, img);
+    images[name] = img;
+  }
+  // "<icon>|<letter>" as `label` was last drawn with one ("" when it never was).
+  std::string look_of(const std::string &label) const {
+    const std::string p = "menu_icon:" + label + "|";
+    for (auto it = log.rbegin(); it != log.rend(); ++it)
+      if (it->rfind(p, 0) == 0)
+        return it->substr(p.size());
+    return std::string();
+  }
+  // The colour at the middle of the picture `label` was last drawn with: "r,g,b", or "".
+  std::string colour_of(const std::string &label) const {
+    const std::string look = look_of(label);
+    const auto it = images.find(look.substr(0, look.find('|')));
+    if (it == images.end() || it->second.empty() || it->second.channels() < 3)
+      return std::string();
+    const cvc::image &img = it->second;
+    const unsigned char *p = img.data() + (static_cast<std::size_t>(img.height() / 2) *
+                                               static_cast<std::size_t>(img.width()) +
+                                           static_cast<std::size_t>(img.width() / 2)) *
+                                              static_cast<std::size_t>(img.channels());
+    return std::to_string(p[0]) + "," + std::to_string(p[1]) + "," + std::to_string(p[2]);
+  }
+};
+
+// A square PNG of one colour, `px` wide, at `path`.
+void write_square_png(const fs::path &path, int px, unsigned char r, unsigned char g,
+                      unsigned char b) {
+  cvc::image img(px, px, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+  unsigned char *p = img.data();
+  for (int i = 0; i < px * px; ++i) {
+    p[4 * i] = r;
+    p[4 * i + 1] = g;
+    p[4 * i + 2] = b;
+    p[4 * i + 3] = 255;
+  }
+  fs::create_directories(path.parent_path());
+  std::ofstream(path, std::ios::binary) << cvc::encode_png(img);
+}
+
+std::string file_uri(const fs::path &p) {
+  return "file://" + p.lexically_normal().generic_string();
+}
+
+} // namespace
+
+// A menu item's icon on a backend that draws them: of a set, the smallest at least the menu's
+// line, else the largest; a set with none (written empty, or a key nothing wrote yet) its label's
+// first letter; a published picture by its name. A set written by a program at the bound key is
+// drawn once it is there. Without menu.icon, every item is its label alone.
+TEST(AriadneMenuIcons, TheIconThatFitsTheLineIsDrawnElseTheLetter) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_menu_icons";
+  fs::remove_all(dir);
+  write_square_png(dir / "icons" / "small-16.png", 16, 0, 200, 0);  // green
+  write_square_png(dir / "icons" / "medium-32.png", 32, 0, 0, 200); // blue
+  write_square_png(dir / "icons" / "large-64.png", 64, 200, 0, 0);  // red
+  const fs::path doc = write_doc(dir, "menu.ari", R"(meta: { name: Menu, min_libcvc: "0.0.0" }
+menubar:
+  - menu: Apps
+    items:
+      - menu_item: Counter
+        icon:
+          - { src: icons/small-16.png, size: 16 }
+          - { src: icons/medium-32.png, size: 32 }
+          - { src: icons/large-64.png, size: 64 }
+        on: (state-set "picked" "counter")
+      - menu_item: tray demo
+        icon: []
+        on: (state-set "picked" "tray")
+      - menu_item: Bound
+        icon:
+          bind: apps.bound.icons
+        on: (state-set "picked" "bound")
+      - menu_item: Published
+        icon: pub_pic
+        on: (state-set "picked" "pub")
+      - menu_item: Plain
+        on: (state-set "picked" "plain")
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.icons");
+  IconBackend be;
+  art.set_backend(be);
+  for (const std::string &w : art.load(doc.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  ASSERT_TRUE(pump_until(rt, [&] { return !be.colour_of("Counter").empty(); }))
+      << be.look_of("Counter") << "\n"
+      << be.dump();
+  EXPECT_EQ(be.colour_of("Counter"), "0,0,200") << "a 20 px line: the 32 px icon, scaled down";
+  EXPECT_EQ(be.look_of("tray demo"), "|T") << "no icon: its first letter";
+  EXPECT_EQ(be.look_of("Bound"), "|B") << "nothing at its key yet: its letter";
+  EXPECT_EQ(be.look_of("Published"), "pub_pic|") << "a published picture, by its name";
+  EXPECT_TRUE(be.saw("menu_action:Plain")) << "an item without icon: is drawn as it always was";
+  EXPECT_EQ(be.look_of("Plain"), "");
+
+  // A program writes the bound set (as the shell does from (app-info URI)): one 16 px icon, which
+  // is the largest there is, scaled up to the line.
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.icons.apps.bound.icons.0.src").value(file_uri(dir / "icons" / "small-16.png"));
+  tree("ui.icons.apps.bound.icons.0.size").value("16");
+  EXPECT_TRUE(pump_until(rt, [&] { return be.colour_of("Bound") == "0,200,0"; }))
+      << be.look_of("Bound");
+
+  // A display at a larger scale: a 64 px line takes the 64 px icon.
+  be.px = 64;
+  EXPECT_TRUE(pump_until(rt, [&] { return be.colour_of("Counter") == "200,0,0"; }))
+      << be.look_of("Counter");
+
+  // A backend that draws no pictures in a menu (a terminal): the names alone.
+  be.icons = false;
+  be.log.clear();
+  rt.render();
+  EXPECT_TRUE(be.saw("menu_action:Counter")) << be.dump();
+  EXPECT_TRUE(be.saw("menu_action:tray demo"));
+  EXPECT_FALSE(be.saw_prefix("menu_icon:"));
+
+  // An item with an icon runs as any other.
+  be.icons = true;
+  be.pick = "Counter";
+  rt.render();
+  rt.drain();
+  be.pick.clear();
+  EXPECT_TRUE(pump_until(rt, [&] { return sval(app, "ui.icons.picked") == "counter"; }));
+  fs::remove_all(dir);
+}
+
+// The shell's Apps menu (components/shell.ari, SH10): each catalog entry with its document's icon,
+// read from its meta: without running it ((app-info URI)), and a tile with its first letter for one
+// with none; an application opened from elsewhere (--open naming a document, not a slug) listed
+// under a separator while it runs and gone when it closes; and picking an open one brings it to the
+// front, its windows raised.
+TEST(AriadneComponents, TheShellsAppsMenuShowsIconsAndAppsFromElsewhere) {
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  const fs::path catalog = root / "examples" / "ariadne" / "documents" / "shell_apps.json";
+  if (!fs::exists(shell) || !fs::exists(catalog))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  const fs::path dir = fs::temp_directory_path() / "ariadne_shell_elsewhere";
+  fs::remove_all(dir);
+  const fs::path notes = write_doc(dir, "notes.ari",
+                                   "meta: { name: Notes, min_libcvc: \"0.0.0\" }\n"
+                                   "windows:\n  - window: Notes\n    id: notes\n    children:\n"
+                                   "      - text: a note\n");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  IconBackend be;
+  art.set_backend(be);
+  art.set_document_args({"--catalog", catalog.string(), "--open",
+                         "counter," + notes.lexically_normal().generic_string()},
+                        "ari run shell.ari", true);
+  for (const std::string &w : art.load(shell.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  // The one from elsewhere is counted in shell.others once its entry's uri is written ((app-open)
+  // in a drain); its mount opens, and its status is written, at a later frame's render. So wait for
+  // its own status too, not only the count (under CVC_EXEC_THREADS=auto the count can come first).
+  const auto other_status = [&] {
+    const std::string id = peek(app, "ui.shell.shell.others.0.id");
+    return id.empty() ? std::string() : peek(app, "ui.shell.shell.apps." + id + ".status");
+  };
+  ASSERT_TRUE(pump_until(rt,
+                         [&] {
+                           return peek(app, "ui.shell.shell.apps.counter.status") == "open" &&
+                                  peek(app, "ui.shell.shell.others") == "1" &&
+                                  other_status() == "open";
+                         }))
+      << "counter " << peek(app, "ui.shell.shell.apps.counter.status") << ", others "
+      << peek(app, "ui.shell.shell.others") << ", the other " << other_status() << "; " << [&] {
+           std::string all;
+           for (const std::string &w : rt.take_reactive_warnings())
+             all += w + "; ";
+           for (const cvc::notification_entry &e : cvc::notifications(app))
+             all += e.text + "; ";
+           return all;
+         }();
+  // The catalog's icons, from each document's meta: (Counter has three, the tray demo none).
+  const std::string counter_icon = peek(app, "ui.shell.shell.catalog.2.icons.0.src");
+  EXPECT_EQ(counter_icon.rfind("file://", 0), 0u) << counter_icon;
+  EXPECT_NE(counter_icon.find("/icons/counter-16.png"), std::string::npos) << counter_icon;
+  EXPECT_EQ(peek(app, "ui.shell.shell.catalog.2.icons.0.size"), "16");
+  EXPECT_EQ(peek(app, "ui.shell.shell.catalog.2.icons.2.size"), "64");
+  EXPECT_EQ(peek(app, "ui.shell.shell.catalog.2.icons.3.src"), "") << "the set ends there";
+  EXPECT_EQ(peek(app, "ui.shell.shell.catalog.0.icons.0.src"), "") << "the tray demo has none";
+  // The one from elsewhere, by its meta: name.
+  const std::string other = peek(app, "ui.shell.shell.others.0.id");
+  EXPECT_FALSE(other.empty());
+  EXPECT_EQ(peek(app, "ui.shell.shell.others.0.title"), "Notes");
+  EXPECT_EQ(peek(app, "ui.shell.shell.apps." + other + ".status"), "open");
+  EXPECT_NE(peek(app, "ui.shell.shell.apps." + other + ".principal"), "local")
+      << "not the catalog's: a file: principal";
+
+  // The menu: Counter's icon (the 32 px one fits a 20 px line), the tray demo's letter, then the
+  // separator and Notes, with its letter.
+  ASSERT_TRUE(pump_until(rt, [&] {
+    const std::string look = be.look_of("Counter");
+    return !look.empty() && look[0] != '|';
+  })) << be.look_of("Counter");
+  EXPECT_EQ(be.look_of("Tray demo"), "|T");
+  EXPECT_TRUE(pump_until(rt, [&] { return be.look_of("JSON feed").rfind("media:", 0) == 0; }))
+      << "JSON feed's icon: " << be.look_of("JSON feed");
+  be.log.clear();
+  rt.render();
+  const auto at = [&](const std::string &prefix) {
+    for (std::size_t i = 0; i < be.log.size(); ++i)
+      if (be.log[i].rfind(prefix, 0) == 0)
+        return static_cast<long>(i);
+    return -1L;
+  };
+  const long counter_at = at("menu_icon:Counter|"), notes_at = at("menu_icon:Notes|");
+  ASSERT_GE(counter_at, 0) << be.dump();
+  ASSERT_GT(notes_at, counter_at) << "listed after the catalog\n" << be.dump();
+  EXPECT_EQ(be.look_of("Notes"), "|N");
+  bool rule = false;
+  for (long i = counter_at; i < notes_at; ++i)
+    rule = rule || be.log[static_cast<std::size_t>(i)] == "separator";
+  EXPECT_TRUE(rule) << "under a separator\n" << be.dump();
+
+  // Picking Counter while it runs brings it to the front: its window is raised.
+  cvc::state::instance(app)("ui.shell.includes.counter.tree.count.raise").value("0");
+  be.pick = "Counter";
+  rt.render();
+  rt.drain();
+  be.pick.clear();
+  EXPECT_TRUE(pump_until(
+      rt, [&] { return peek(app, "ui.shell.includes.counter.tree.count.raise") == "1"; }))
+      << "raise " << peek(app, "ui.shell.includes.counter.tree.count.raise");
+  EXPECT_EQ(peek(app, "ui.shell.shell.apps.counter.status"), "open") << "still the one";
+
+  // Closing the one from elsewhere takes it off the menu; the catalog's entries stay.
+  std::string how = "running";
+  art.run_program("(app-close \"" + other + "\")", [&](const std::string &h) { how = h; });
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.shell.shell.others") == "0"; })) << how;
+  be.log.clear();
+  rt.render();
+  EXPECT_FALSE(be.saw_prefix("menu_icon:Notes")) << be.dump();
+  EXPECT_TRUE(be.saw_prefix("menu_icon:Counter|"));
+  EXPECT_TRUE(be.saw_prefix("menu_icon:Tray demo|"));
+  fs::remove_all(dir);
 }
 
 // ---- docs/roadmap/ARIADNE_SHELL.md SH11: a mount reaches the network as its principal

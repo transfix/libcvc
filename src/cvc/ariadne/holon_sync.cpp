@@ -23,16 +23,18 @@
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path, room_roster
 #include <cvc/ariadne/conference/room_rules.h>      // the world rules sections
 #include <cvc/ariadne/conference/room_scene.h>      // read_scene_objects, scene_stamp
+#include <cvc/ariadne/data.h>                       // kDataRoot: a generated world's dataset
 #include <cvc/ariadne/holon.h>                      // cvc::ariadne::holon (server_pump)
 #include <cvc/ariadne/holon_sync.h>
-#include <cvc/ariadne/loader.h>         // load_file: the world document
-#include <cvc/ariadne/scene_water.h>    // the relay's seas (OW5q)
-#include <cvc/ariadne/scene_weather.h>  // the relay's storms (OW5q)
-#include <cvc/ariadne/scene_world.h>    // world_replica's world
-#include <cvc/ariadne/shown_clock.h>    // the relay's time, shown (OW5q)
-#include <cvc/ariadne/uri.h>            // resolve
-#include <cvc/ariadne/world_pack.h>     // world_replica's packs
-#include <cvc/ariadne/world_vehicles.h> // vehicle_ground_height
+#include <cvc/ariadne/loader.h>                // load_file: the world document
+#include <cvc/ariadne/scene_generated_world.h> // generated_world_data_name
+#include <cvc/ariadne/scene_water.h>           // the relay's seas (OW5q)
+#include <cvc/ariadne/scene_weather.h>         // the relay's storms (OW5q)
+#include <cvc/ariadne/scene_world.h>           // world_replica's world
+#include <cvc/ariadne/shown_clock.h>           // the relay's time, shown (OW5q)
+#include <cvc/ariadne/uri.h>                   // resolve
+#include <cvc/ariadne/world_pack.h>            // world_replica's packs
+#include <cvc/ariadne/world_vehicles.h>        // vehicle_ground_height
 #include <cvc/core/app.h>
 #include <cvc/core/sim_tick.h> // the room's rate (on_room_clock)
 #include <cvc/physics/types.h> // vec3, quat
@@ -49,6 +51,10 @@ namespace cvc {
 namespace ariadne {
 
 namespace {
+
+// The bind prefix a world_replica builds its world under: its keys (the world switch, a dataset's)
+// apart from the client's document.
+constexpr const char *kReplicaPrefix = "world_replica";
 
 // Round-trip-safe double text (17 significant digits exactly recovers a binary64),
 // portable across every CI toolchain (no std::to_chars floating-point dependency).
@@ -540,18 +546,12 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
   sync_rules(h, app, room);
   // The present participants, straight from the replicated room tree.
   const std::vector<conference::room_participant> roster = conference::room_roster(app, room);
-  // Add any newcomer -- spawned on a 4 m ring around the room's origin (where the seeded
-  // reference object stands), each at the next golden-angle step so joiners never stack
-  // -- then feed each one's latest proposed intent to the holon.
+  // Add any newcomer at a spawn point (holon::spawn_for: the world's avatar spawns, else the
+  // 4 m golden-angle ring round the origin, its feet on the ground there) -- then feed each
+  // one's latest proposed intent to the holon.
   for (const conference::room_participant &p : roster) {
-    if (!h.has_participant(p.pid)) {
-      constexpr double kSpawnRadius = 4.0;
-      constexpr double kGoldenAngle = 2.39996322972865332; // radians
-      const double a = kGoldenAngle * static_cast<double>(h.participants().size());
-      cvc::physics::body_state start;
-      start.position = {kSpawnRadius * std::cos(a), kSpawnRadius * std::sin(a), 0.0};
-      h.add_participant(p.pid, /*local=*/false, start);
-    }
+    if (!h.has_participant(p.pid))
+      h.add_participant(p.pid, /*local=*/false, h.spawn_for(p.pid));
     avatar_intent in;
     std::uint64_t stamp = 0;
     if (read_intent(app, room, p.pid, in, &stamp)) {
@@ -562,7 +562,7 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
     }
   }
   // Drop anyone who left (room_leave): the holon stops integrating them, and a later rejoin under
-  // the same id respawns them on the ring rather than wherever a stale intent carried them.
+  // the same id respawns them at a spawn point rather than wherever a stale intent carried them.
   std::set<std::string> present;
   for (const conference::room_participant &p : roster)
     present.insert(p.pid);
@@ -944,6 +944,7 @@ void world_replica::pump(cvc::app &app, const std::string &room, const cvc::worl
       ++_ground_rev; // none now
     _world.reset();
     _nodes.clear();
+    _drawn.clear();
     _taken.clear();
     _statics.clear();
     _water.clear();
@@ -982,7 +983,8 @@ void world_replica::pump(cvc::app &app, const std::string &room, const cvc::worl
           std::vector<std::string> warnings;
           // Its keys (the world switch, a dataset's) under a prefix of its own, apart from the
           // client's document.
-          _world = SceneWorld::from_scene(app, r.scene, "world_replica", "", &warnings);
+          _world = SceneWorld::from_scene(app, r.scene, kReplicaPrefix, "", &warnings);
+          ++_world_rev;
           // Its water and weather nodes' keys, for a document of the same nodes (OW5q).
           _water_keys.clear();
           _weather_keys.clear();
@@ -1004,6 +1006,11 @@ void world_replica::pump(cvc::app &app, const std::string &room, const cvc::worl
                 for (const SceneNode &n : nodes) {
                   if (!n.id.empty())
                     _nodes.push_back(n.id);
+                  if (!n.id.empty() && (n.type == "generated_world" || n.type == "water")) {
+                    SceneNode d = n; // what a client draws its world with (room_view, OW9e)
+                    d.children.clear();
+                    _drawn.push_back(std::move(d));
+                  }
                   ids(n.children);
                 }
               };
@@ -1067,6 +1074,15 @@ void world_replica::refresh_ground() {
   _ground_grid = std::move(g);
   _ground_terrain = std::move(t);
   ++_ground_rev;
+}
+
+std::string world_replica::dataset_path(const std::string &node) const {
+  // Where its world's GeneratedWorldRuntime publishes it (SceneWorld::from_scene's data path).
+  for (const SceneNode &n : _drawn)
+    if (n.id == node && n.type == "generated_world")
+      return resolve_bind(kReplicaPrefix,
+                          std::string(kDataRoot) + "." + generated_world_data_name(n));
+  return {};
 }
 
 std::function<double(double, double)> world_replica::ground() const {
