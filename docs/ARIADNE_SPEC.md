@@ -243,6 +243,9 @@ text. The guide's §6 explains each with examples.
   `[A-Za-z0-9_]` replaced. A second mount with the same id at the same level gets `_2`, a third
   `_3`, and the reader warns. The mount's scope is `includes.<id>`, under the scope it stands in
   (§7.2).
+- `{i}` and `{key}` in `as:` are kept as written, for a repeated mount's instances to fill in
+  (§7.2). `{key}` without `repeat: {children: ...}`, or `{i}` without any `repeat:`, warns and is
+  taken literally, as `_key_` or `_i_`.
 - A fragment that mounts itself, directly or not, warns and is an empty group. Mounts nest at
   most 32 deep, and a document mounts at most 256 fragments. Past either warns, and the mount is
   an empty group.
@@ -388,7 +391,16 @@ hole's target) resolves against the scope it is written in:
 - **A mount's scope** is its `includes.<id>` resolved against the scope the mount stands in
   (§4.4). The mount's own keys are evaluated in the outer scope; everything in the fragment, in
   the mount's.
-- **A repeated mount** (`repeat:`) gets `.<i>` after its scope, so each instance has its own.
+- **A repeated mount** (`repeat:`, §10.2) gets its instance's key after its scope, so each
+  instance has its own: `.<i>` under a count, and `.<name>`, the child's name, under
+  `repeat: {children: KEY}`. A character of the name other than a letter, a digit, `_` or `-` is
+  `_` there, so a name is always one segment. An `as:` holding `{i}` or `{key}` gives the scope
+  with them filled in instead: `as: "{key}"` mounts each child at `includes.<name>`.
+- **A mount repeated over a key's children** is its child, not a place. A child added or taken out
+  leaves the other instances' scopes, and so their state, `init:` and residents, as they were. A
+  child taken out has its resident stopped and its instance freed; its state stays under its
+  scope. If the child comes back, the instance is made again over that state, and its `init:` is
+  not run again.
 
 ### 7.3 Confinement and holes
 
@@ -1935,17 +1947,27 @@ keyboard focus ignores it.
 
 #### `repeat:`
 
-A count, worked out every frame: a number, a state key holding one, or a read-lane expression
-giving one. The widget is a template drawn that many times, each copy an instance.
+A count, or `{children: KEY}`, worked out every frame. The widget is a template drawn once per
+instance.
 
-- A count below 0 is 0. A count past 4096 is 4096, and the reader warns. A frame draws at most
-  16384 instances across all its repeats; past that the rest are skipped, and the reader warns.
-- A count that fails to evaluate warns once and keeps the last count it gave, or 0 when it never
-  gave one.
+- **A count** is a number, a state key holding one, or a read-lane expression giving one: that
+  many instances. A count below 0 is 0. A count past 4096 is 4096, and the reader warns. A count
+  that fails to evaluate warns once and keeps the last count it gave, or 0 when it never gave one.
+- **`{children: KEY}`** draws an instance per child of the state key `KEY`, in name order. `KEY`
+  is resolved as a `bind:` is, through a `link:` hole too (§7.3). A key that is not there, or has
+  no children, draws no instances. Past 4096 children the rest are left out, and the reader warns.
+  `KEY` MUST be a state key: an expression, or a map without `children`, warns, and the widget is
+  drawn once, not repeated. Another key in the map warns and is ignored.
+- A frame draws at most 16384 instances across all its repeats; past that the rest are skipped,
+  and the reader warns.
 - Each instance is drawn under an identity of its own, so the backend keeps instances' edits
-  apart. State a type keeps under `tree.<id>` is shared by the instances unless `id:` holds `{i}`.
-- In each instance, `{i}` is its index, from 0. The reader replaces it, in the instance and in its
-  children and its context menu's items, in: `id`, the label, `bind`, `on`, `visible_when`,
+  apart: a count's instance under its index, a child's under the child's name. A child added or
+  taken out leaves the other children's instances, and what the backend keeps for them, as they
+  were. State a type keeps under `tree.<id>` is shared by the instances unless `id:` holds `{i}`
+  or `{key}`.
+- In each instance, `{i}` is its place this frame, from 0, and `{key}` is its child's name, or
+  under a count its index again. The reader replaces both, in the instance and in its children
+  and its context menu's items, in: `id`, the label, `bind`, `on`, `visible_when`,
   `enabled_when`, `disabled_when`, `tooltip` and the pointer handlers; a chart's `series:` binds
   and labels, `cursor:`, `log_y:` and `pick:`; a heatmap's `pick:`; a `text_view:`'s `on_top:`; a
   `message_input:`'s `hint:`, `send:` and `on_change:`; a list's `current:`, `on_add:` and
@@ -1957,10 +1979,10 @@ giving one. The widget is a template drawn that many times, each copy an instanc
   a key or an expression; a `background:`'s `src`, `bind`, `status` and `color` from a key or an
   expression; a table's `rows:` and column labels; and a `load:` site's `name:`, `link:` holes and
   scope (§7.2). A table's cells keep their `{i}`, which is the table's row. Static `options:`,
-  `values:`, `def:`, `default:` and a custom type's props keep `{i}` as written.
-- A `repeat:` inside a repeated widget is not nested: its instances' `{i}` is its own index, and
-  the outer index does not reach it. The reader warns about such a `repeat:`, except inside a
-  repeated `load:` site, whose fragment's repeats are its own.
+  `values:`, `def:`, `default:` and a custom type's props keep `{i}` and `{key}` as written.
+- A `repeat:` inside a repeated widget is not nested: its instances' `{i}` and `{key}` are its
+  own, and the outer instance's do not reach it. The reader warns about such a `repeat:`, except
+  inside a repeated `load:` site, whose fragment's repeats are its own.
 
 #### The pointer handlers
 
