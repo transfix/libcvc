@@ -134,6 +134,12 @@ is an empty group, and a `mounts:` entry is refused when it opens. Libraries are
 In this version of the format `min_libcvc` selects no behaviour. It is only the gate: no key
 means something different because of it.
 
+`meta.schema` is the version of the `.ari` schema the document is written to: 1, this file's,
+when none is written. A reader MUST refuse a document written to a version it does not have, at
+the same point as the `min_libcvc` gate and with the same consequences for a fragment, since it
+cannot check it. This version of the format has only version 1; a later version may give keys a
+new meaning, and the document says which it means by `meta.schema`.
+
 ## 4. Loading
 
 ### 4.1 The order of loading
@@ -141,7 +147,8 @@ means something different because of it.
 A reader loads a document in these steps. A refused step ends the load.
 
 1. **Read and parse** the file (§2.1). A YAML error refuses.
-2. **The version gate** (§3). A document too new refuses.
+2. **The version gate** (§3). A document too new, or written to a schema version the reader
+   does not have, refuses.
 3. **The schema check** of the document (§4.2).
 4. **`customs:`.** A required custom type or block the reader lacks refuses; an optional one warns.
 5. **`channels:`, `lint:` and `args:`.** A malformed `args:` refuses.
@@ -188,7 +195,7 @@ says so when asked to validate.
 A load is refused for:
 
 - a YAML error in the document (§2.1);
-- a `min_libcvc` newer than the reader (§3);
+- a `min_libcvc` newer than the reader, or a `meta.schema` version it does not have (§3);
 - a required `customs:` entry the reader lacks;
 - a malformed `args:`;
 - a widget tree or scene past the nesting limit (§4.5);
@@ -466,7 +473,8 @@ Each top-level key the schema allows has an entry here. **Schema** names its str
 Provenance and the version gate. `name` names the document: as an application (the guide's
 §5.25) and in process views, and the host writes it to `ariadne.name`. `author`, `description`
 and `version` are provenance only; a reader MUST NOT change behaviour by them. `min_libcvc` is
-the gate (§3). A fragment's `meta:` gates the fragment. **Guide:** §5.2.
+the gate, and `schema` the schema version the document is written to (§3). A fragment's `meta:`
+gates the fragment. **Guide:** §5.2.
 
 #### `customs:`
 
@@ -476,7 +484,9 @@ The custom types and blocks the document uses: each entry names one `widget:`, `
 `block:`, with `required:`. A required widget or block the reader lacks refuses the load; an
 optional one warns. A declared block is allowed by the schema check (§4.2). A node type is checked
 by the host that draws scenes. A custom widget type the reader cannot draw is drawn as a
-placeholder. **Guide:** §5.1, §5.4.
+placeholder. The schema checks the own keys of the custom types libcvc bundles and of those the
+host registered a schema for (guide §14.5), and leaves any other custom type's open.
+**Guide:** §5.1, §5.4.
 
 #### `requires:`
 

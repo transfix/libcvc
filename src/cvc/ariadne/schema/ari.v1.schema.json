@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://cvcpkg.org/schemas/ari.v1.schema.json",
   "title": "Ariadne .ari document, version 1",
-  "description": "The structure of an Ariadne .ari document (docs/ARIADNE.md). Every map is closed: a key the schema does not list is an error, except keys that start with x- (ignored everywhere), a custom widget's or custom scene node's own keys, and top-level blocks a host registers (register_ari_block) or the document declares in customs:.",
+  "description": "The structure of an Ariadne .ari document (docs/ARIADNE.md). Every map is closed: a key the schema does not list is an error, except keys that start with x- (ignored everywhere), the own keys of a custom widget or scene node type with no entry here (the types libcvc bundles have theirs, n_<type> and w_<type>, and a host registers its own with register_custom_schema), and top-level blocks a host registers (register_ari_block) or the document declares in customs:.",
   "$comment": "Written to the draft-7-compatible subset json-schema-validator implements: no unevaluatedProperties or prefixItems, and no assertion beside a $ref. A map whose values all have a schema says so with patternProperties ^.*$, not additionalProperties: the validator reports a value's error under additionalProperties as one message at the map, with no pointer into the value (additionalProperties is false only, closing a map). A widget's type is the first of the loader's type keys present (kBuiltinWidgetTypes order, loader.cpp): $defs/short_widget is that order as an if/else chain. A new widget type needs its w_<type> entry, a link in short_widget at its place in that order, and an entry in typed_widget.",
   "type": ["object", "array"],
   "if": {"type": "array"},
@@ -35,6 +35,10 @@
                   }
                 ]
               }
+            },
+            "schema": {
+              "enum": [1],
+              "description": "The .ari schema version the document is written to (default 1): a build without that version refuses the load (docs/ARIADNE.md §14.1)."
             },
             "min_libcvc": {
               "type": ["string", "number"],
@@ -75,7 +79,7 @@
         },
         "prototypes": {
           "type": "object",
-          "description": "Node trees a node's use: stands for (§5.18, Prototypes). Not checked as nodes here: a prototype's values may hold {name} tokens its instances fill in.",
+          "description": "Node trees a node's use: stands for (§5.18, Prototypes). Here only its args: are checked, as its values may hold {name} tokens its instances fill in; each is checked as a node where a use: expands it, its args filled in, and by validate_* with the args it declares.",
           "patternProperties": {
             "^.*$": {
               "type": "object",
@@ -110,12 +114,13 @@
                     "path": {"$ref": "#/$defs/string"},
                     "as": {"$ref": "#/$defs/string"},
                     "generate": {"$ref": "#/$defs/string"},
-                    "params": {"type": "object"},
+                    "params": {"type": "object", "description": "The generator's params (data_generate checks the bundled ones' and the ones a host registered)."},
                     "load": {"enum": ["eager", "lazy"]}
                   },
                   "patternProperties": {"^x-": true},
                   "additionalProperties": false,
-                  "anyOf": [{"required": ["uri"]}, {"required": ["generate"]}]
+                  "anyOf": [{"required": ["uri"]}, {"required": ["generate"]}],
+                  "allOf": [{"$ref": "#/$defs/data_generate"}]
                 }
               ]
             }
@@ -1696,7 +1701,7 @@
     },
     "w_custom": {
       "type": "object",
-      "description": "A custom widget type, written with type: <name>. Its keys are its handler's (Widget::props), so only the shared ones are checked.",
+      "description": "A custom widget type, written with type: <name>, that the schema has no entry for (custom_widget). Its keys are its handler's (Widget::props), so only the shared ones are checked. A host can register the type's entry (register_custom_schema, docs/ARIADNE.md §14.5).",
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {
         "bind": {"$ref": "#/$defs/string"},
@@ -1706,6 +1711,430 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "required": ["type"]
+    },
+    "custom_widget": {
+      "description": "A widget of a custom type (written with type:): its type's entry (w_<type>) when the schema has one, w_custom otherwise. A host's register_custom_schema adds or replaces an entry (docs/ARIADNE.md §14.5).",
+      "allOf": [
+        {
+          "if": {"properties": {"type": {"const": "labeled"}}},
+          "then": {"$ref": "#/$defs/w_labeled"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "scene_menu"}}},
+          "then": {"$ref": "#/$defs/w_scene_menu"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "scene_panel"}}},
+          "then": {"$ref": "#/$defs/w_scene_panel"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "scene_settings"}}},
+          "then": {"$ref": "#/$defs/w_scene_settings"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "stage_lighting_panel"}}},
+          "then": {"$ref": "#/$defs/w_stage_lighting_panel"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "status_dot"}}},
+          "then": {"$ref": "#/$defs/w_status_dot"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "stream_view"}}},
+          "then": {"$ref": "#/$defs/w_stream_view"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "viewport"}}},
+          "then": {"$ref": "#/$defs/w_viewport"}
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "not": {
+                  "enum": [
+                    "labeled",
+                    "scene_menu",
+                    "scene_panel",
+                    "scene_settings",
+                    "stage_lighting_panel",
+                    "status_dot",
+                    "stream_view",
+                    "viewport"
+                  ]
+                }
+              }
+            }
+          },
+          "then": {"$ref": "#/$defs/w_custom"}
+        }
+      ]
+    },
+    "w_labeled": {
+      "type": "object",
+      "description": "type: labeled: a caption (its title:, else label:) and, under it, the bound value read-only, composed from text widgets so it draws on every backend (cvcGL bundles.cpp).",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {
+        "bind": {"$ref": "#/$defs/string", "description": "The state key whose value it shows."},
+        "context_menu": {"$ref": "#/$defs/context_menu"}
+      },
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_scene_menu": {
+      "type": "object",
+      "description": "type: scene_menu: the Scene menu's items (shadows and the grid, axes and bounds toggles) with ticks that open the scene_panel and, when the host has a lighting rig, the stage_lighting_panel; placed as a child of a menu:, into which it emits its items (cvcGL scene_panels.cpp).",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {"context_menu": {"$ref": "#/$defs/context_menu"}},
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_scene_panel": {
+      "type": "object",
+      "description": "type: scene_panel: cvcGL's scene panel, in a window of its own, opened by scene_menu's tick (cvcGL scene_panels.cpp).",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {"context_menu": {"$ref": "#/$defs/context_menu"}},
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_scene_settings": {
+      "type": "object",
+      "description": "type: scene_settings: the Scene menu's items without the panel ticks, on the focused scene when the host names one (arigl's Settings menu) (cvcGL scene_panels.cpp).",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {"context_menu": {"$ref": "#/$defs/context_menu"}},
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_stage_lighting_panel": {
+      "type": "object",
+      "description": "type: stage_lighting_panel: the stage lighting rig's panel, in a window of its own, opened by scene_menu's lighting tick; draws nothing when the host has no rig (cvcGL scene_panels.cpp).",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {"context_menu": {"$ref": "#/$defs/context_menu"}},
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_status_dot": {
+      "type": "object",
+      "description": "type: status_dot: a small filled circle whose colour comes from state, a status light beside a name; the words after the colour show as a tooltip (cvcGL status_dot_widget.cpp).",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {
+        "bind": {
+          "$ref": "#/$defs/string",
+          "description": "A state key holding \"COLOUR\" or \"COLOUR TOOLTIP...\": green, red, black, amber or grey, or \"r,g,b\" in 0..1. Empty: no dot, its space kept."
+        },
+        "size": {
+          "type": "number",
+          "description": "The dot's diameter in px (more than 0, at most 64). Default 10."
+        },
+        "context_menu": {"$ref": "#/$defs/context_menu"}
+      },
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_stream_view": {
+      "type": "object",
+      "description": "type: stream_view: the latest frame of a live video stream, or a still image the host published under the same name, drawn as an image in a window (cvcGL stream_view_widget.cpp; the terminal one in cvc stream/stream_view.cpp).",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {
+        "stream": {
+          "$ref": "#/$defs/string",
+          "description": "The stream's token (e.g. streams.cam0). A non-empty bound value wins over it."
+        },
+        "bind": {
+          "$ref": "#/$defs/string",
+          "description": "A state key holding the stream's token, so the view can switch streams at run time."
+        },
+        "size": {
+          "description": "A width in px (the height follows each frame's aspect), or [w, h] in px, a box each frame is fitted inside with its shape kept. Missing, malformed or not positive: a 256 px width.",
+          "anyOf": [
+            {"type": "number"},
+            {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}
+          ]
+        },
+        "context_menu": {"$ref": "#/$defs/context_menu"}
+      },
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_viewport": {
+      "type": "object",
+      "description": "type: viewport: a view of the document's scene (or of one of its scenes:, or a mounted document's) inside a window, from a camera of its own or a named one, drawing the nodes its tags let in, restyled per view by override: (cvcGL scene_views.cpp; docs/ARIADNE.md §5.18).",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {
+        "view": {
+          "$ref": "#/$defs/scalar",
+          "description": "The view's name; its camera is <prefix>.viewers.<view>.camera. Defaults to the widget's id, else view."
+        },
+        "scene": {
+          "description": "The scene it shows: a scenes: entry's id (unset or \"\": the document's scene:), or { mount: <as> }, the scene of the document mounted as <as> in the widget's scope.",
+          "anyOf": [
+            {"$ref": "#/$defs/scalar"},
+            {
+              "type": "object",
+              "properties": {
+                "mount": {"$ref": "#/$defs/string", "description": "The mounted document's as: name."}
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
+        "show": {
+          "$ref": "#/$defs/strings",
+          "description": "Tags, a list or one string split at commas and spaces: the view draws the untagged nodes and those with one of these tags. Unset: every tag."
+        },
+        "hide": {
+          "$ref": "#/$defs/strings",
+          "description": "Tags the view leaves out, whatever show: says (a list or one string)."
+        },
+        "bind": {
+          "$ref": "#/$defs/string",
+          "description": "A state key whose value is the tag list to show (space- or comma-separated), read every frame; it replaces show:."
+        },
+        "chrome": {
+          "$ref": "#/$defs/flag",
+          "description": "false leaves out the scene's grid, axes and bounding box. Default true."
+        },
+        "input": {
+          "description": "true (the default): a drag orbits the camera (middle or right button pans), the wheel zooms, a double-click reframes; false: ignores the mouse; pick: the left button picks instead of orbiting.",
+          "anyOf": [{"$ref": "#/$defs/flag"}, {"enum": ["pick"]}]
+        },
+        "on_pick": {
+          "$ref": "#/$defs/program",
+          "description": "With input: pick, an action run on each pick (press, drag, release), with the pick's fields in event."
+        },
+        "pick": {
+          "$ref": "#/$defs/string",
+          "description": "With input: pick, the state key a pick writes its fields under, resolved as bind: is. Default viewers.<view>.pick."
+        },
+        "pointer": {
+          "$ref": "#/$defs/string",
+          "description": "A state key (resolved as bind: is) the view writes a pick's fields under whenever the pointer moves over it with no button down (phase hover)."
+        },
+        "camera": {
+          "$ref": "#/$defs/scalar",
+          "description": "Draw from a named camera (a scene: cameras: entry's id) or main (the main view's) instead of its own. orbit, fly, map, track or slice here name a mode, as mode: does."
+        },
+        "mode": {
+          "enum": ["orbit", "fly", "map", "track", "slice"],
+          "description": "Its own camera's mode: orbit (the default), fly, map (top-down), track (with track:) or slice (straight down axis:)."
+        },
+        "track": {
+          "$ref": "#/$defs/scalar",
+          "description": "With mode: track, the id of the node the camera follows."
+        },
+        "azimuth": {
+          "type": "number",
+          "description": "Where its own orbit camera starts once framed: the azimuth, degrees."
+        },
+        "elevation": {
+          "type": "number",
+          "description": "Where its own orbit camera starts once framed: the elevation, degrees."
+        },
+        "zoom": {
+          "type": "number",
+          "description": "A zoom factor on the framed distance (2: twice as close). Default 1."
+        },
+        "position": {
+          "type": "array",
+          "items": {"type": "number"},
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Its own camera's eye, [x, y, z] in world coordinates."
+        },
+        "target": {
+          "type": "array",
+          "items": {"type": "number"},
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "The point its own camera looks at, [x, y, z] in world coordinates."
+        },
+        "up": {
+          "type": "array",
+          "items": {"type": "number"},
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "The world's up axis its camera turns about, [x, y, z], not all 0. Default [0, 0, 1]."
+        },
+        "fov": {
+          "type": "number",
+          "description": "The vertical field of view, degrees (0 to 180; unset or out of range: VTK's 30)."
+        },
+        "near": {
+          "type": "number",
+          "description": "A fixed near clipping distance (unset: fitted every frame)."
+        },
+        "far": {
+          "type": "number",
+          "description": "A fixed far clipping distance (unset: fitted every frame)."
+        },
+        "orthographic": {
+          "$ref": "#/$defs/flag",
+          "description": "A parallel projection in orbit, fly and track. Default false."
+        },
+        "height": {
+          "type": "number",
+          "description": "The view's height in logical px (unset or 0: 3/4 of the width). The same value is read as an orthographic camera's height at the target."
+        },
+        "axis": {
+          "description": "With mode: slice, the axis it looks down: x, y or z (or 0, 1, 2), or a view's name, xy (z), xz (y) or zy (x); case and blanks ignored. { bind: <key> } reads it from a state key every frame. Default z.",
+          "anyOf": [
+            {"enum": [0, 1, 2]},
+            {
+              "type": "string",
+              "pattern": "^\\s*([xXyYzZ012]|[xX]\\s*[yYzZ]|[yY]\\s*[xXzZ]|[zZ]\\s*[xXyY])\\s*$"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "bind": {
+                  "$ref": "#/$defs/string",
+                  "description": "The state key holding the axis, resolved as bind: is."
+                }
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
+        "shadows": {
+          "description": "true (the default): the shadow maps the scene's own renderer bakes; own: maps of its own from what this view draws; false (or off, no, 0): none.",
+          "anyOf": [{"type": "boolean"}, {"enum": [0, 1, "own", "on", "off", "yes", "no"]}]
+        },
+        "override": {
+          "type": "object",
+          "description": "Per-view restyling: each key a node id, a tag or \"*\" (everything), its look applied to that subtree in this view only, in order, each entry adding to the ones before it.",
+          "patternProperties": {
+            "^.*$": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "enum": ["replace"],
+                  "description": "replace: start over from the node's own look (the entries before it no longer apply to what it covers)."
+                },
+                "drawstyle": {"enum": ["surface", "wireframe", "points"], "description": "How a mesh is drawn."},
+                "opacity": {
+                  "type": "number",
+                  "description": "Opacity, 0..1 (on a volume, every opacity point scaled)."
+                },
+                "color": {
+                  "$ref": "#/$defs/rgb",
+                  "description": "[r, g, b] in 0..1 (on a volume, every colour point replaced, the opacity kept)."
+                },
+                "line_width": {"type": "number", "description": "Line width, px."},
+                "point_size": {"type": "number", "description": "Point size, px."},
+                "transfer_function": {
+                  "description": "On a volume, the view's own transfer function: preset: and the cvc::tf::model keys, as a volume node's transfer_function: takes them, or { bind: <key> }, the model string at that state key, read every frame.",
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {"bind": {"$ref": "#/$defs/string"}},
+                      "required": ["bind"],
+                      "patternProperties": {"^x-": true},
+                      "additionalProperties": false
+                    },
+                    {"$ref": "#/$defs/transfer_function"}
+                  ]
+                },
+                "transform": {
+                  "type": "object",
+                  "description": "Moves, turns and scales what the entry covers in this view, in the named node's frame (\"*\": world space), as a node's transform: is spelled.",
+                  "properties": {
+                    "position": {
+                      "description": "[x, y, z] (one number: all three). Default 0.",
+                      "anyOf": [{"type": "number"}, {"$ref": "#/$defs/vec3"}]
+                    },
+                    "rotation": {
+                      "description": "[rx, ry, rz], degrees, x then y then z (one number: all three). Default 0.",
+                      "anyOf": [{"type": "number"}, {"$ref": "#/$defs/vec3"}]
+                    },
+                    "scale": {
+                      "description": "One number, or [sx, sy, sz] along the node's own axes. Default 1.",
+                      "anyOf": [{"type": "number"}, {"$ref": "#/$defs/vec3"}]
+                    }
+                  },
+                  "patternProperties": {"^x-": true},
+                  "additionalProperties": false
+                },
+                "material": {
+                  "type": "object",
+                  "description": "The same look fields spelled as a node's material: is (color, opacity, ...), merged over the entry's.",
+                  "properties": {
+                    "color": {"$ref": "#/$defs/rgb", "description": "[r, g, b] in 0..1."},
+                    "opacity": {"type": "number", "description": "Opacity, 0..1."},
+                    "drawstyle": {"enum": ["surface", "wireframe", "points"]},
+                    "line_width": {"type": "number"},
+                    "point_size": {"type": "number"},
+                    "transfer_function": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {"bind": {"$ref": "#/$defs/string"}},
+                          "required": ["bind"],
+                          "patternProperties": {"^x-": true},
+                          "additionalProperties": false
+                        },
+                        {"$ref": "#/$defs/transfer_function"}
+                      ]
+                    }
+                  },
+                  "patternProperties": {"^x-": true},
+                  "additionalProperties": false
+                }
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          }
+        },
+        "clear_color": {
+          "$ref": "#/$defs/rgb",
+          "description": "[r, g, b] in 0..1 the view clears to (one colour, not the scene's gradient). Default: the main view's background."
+        },
+        "refresh_hz": {
+          "type": "number",
+          "description": "Draw the scene at most this many times a second and show the last picture in between. 0 or unset: every frame."
+        },
+        "width": {
+          "type": "number",
+          "description": "The view's width in logical px (unset or 0: the window's width)."
+        },
+        "fill": {
+          "$ref": "#/$defs/flag",
+          "description": "As wide and as tall as the rest of its window (a mount's scene window has it). Default false."
+        },
+        "caption": {
+          "$ref": "#/$defs/scalar",
+          "description": "A label in the view's top-left corner. Default none."
+        },
+        "context_menu": {"$ref": "#/$defs/context_menu"}
+      },
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
     },
     "include_site": {
       "type": "object",
@@ -2084,7 +2513,7 @@
       "if": {"required": ["table"]}, "then": {"$ref": "#/$defs/w_table"}, "else": {
       "if": {"required": ["app_settings"]}, "then": {"$ref": "#/$defs/w_app_settings"}, "else": {
       "if": {"required": ["color"]}, "then": {"$ref": "#/$defs/w_color"}, "else": {
-      "if": {"required": ["type"]}, "then": {"$ref": "#/$defs/w_custom"}, "else": {"$ref": "#/$defs/w_group"}
+      "if": {"required": ["type"]}, "then": {"$ref": "#/$defs/custom_widget"}, "else": {"$ref": "#/$defs/w_group"}
     }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
     "widget_map": {
       "if": {"required": ["include"]},
@@ -2314,7 +2743,16 @@
             "file": {"$ref": "#/$defs/string"},
             "state": {},
             "stream": {},
-            "node": {}
+            "node": {},
+            "key": {
+              "$ref": "#/$defs/string",
+              "description": "With node: the key of that node's subtree its data is on (a contour_lab's contours from a volume_grid)."
+            },
+            "replace": {
+              "$ref": "#/$defs/flag",
+              "description": "With stream: each frame is the whole line (true) or adds to it (false, the default)."
+            },
+            "depth": {"type": "number", "description": "With stream: the frames kept in flight (default 4)."}
           },
           "patternProperties": {"^x-": true},
           "additionalProperties": false
@@ -2736,7 +3174,7 @@
     },
     "node_custom": {
       "type": "object",
-      "description": "A node of a custom type (register_scene_node_type): its own keys are its realizer's (SceneNode::props), so only the built-in ones are checked.",
+      "description": "A node of a custom type the schema has no entry for (node_typed): its own keys are its realizer's (SceneNode::props), so only the shared ones are checked. A host can register the type's entry (register_custom_schema, docs/ARIADNE.md §14.5).",
       "properties": {
         "node": {"$ref": "#/$defs/scalar", "description": "The node's id."},
         "id": {"$ref": "#/$defs/scalar"},
@@ -2875,7 +3313,2360 @@
         ]
       },
       "then": {"$ref": "#/$defs/node_builtin"},
-      "else": {"$ref": "#/$defs/node_custom"}
+      "else": {"$ref": "#/$defs/node_typed"}
+    },
+    "node_typed": {
+      "description": "A node of a custom type: its type's entry (n_<type>) when the schema has one, node_custom otherwise. A host's register_custom_schema adds or replaces an entry (docs/ARIADNE.md §14.5).",
+      "allOf": [
+        {"if": {"properties": {"type": {"const": "boat"}}}, "then": {"$ref": "#/$defs/n_boat"}},
+        {
+          "if": {"properties": {"type": {"const": "cloud_sky"}}},
+          "then": {"$ref": "#/$defs/n_cloud_sky"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "contour_lab"}}},
+          "then": {"$ref": "#/$defs/n_contour_lab"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "draped_link"}}},
+          "then": {"$ref": "#/$defs/n_draped_link"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "entity_layer"}}},
+          "then": {"$ref": "#/$defs/n_entity_layer"}
+        },
+        {"if": {"properties": {"type": {"const": "fe_lab"}}}, "then": {"$ref": "#/$defs/n_fe_lab"}},
+        {
+          "if": {"properties": {"type": {"const": "forest_trees"}}},
+          "then": {"$ref": "#/$defs/n_forest_trees"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "generated_world"}}},
+          "then": {"$ref": "#/$defs/n_generated_world"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "mesh_lab"}}},
+          "then": {"$ref": "#/$defs/n_mesh_lab"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "nav_swarm"}}},
+          "then": {"$ref": "#/$defs/n_nav_swarm"}
+        },
+        {"if": {"properties": {"type": {"const": "ribbon"}}}, "then": {"$ref": "#/$defs/n_ribbon"}},
+        {"if": {"properties": {"type": {"const": "stream"}}}, "then": {"$ref": "#/$defs/n_stream"}},
+        {
+          "if": {"properties": {"type": {"const": "swarm_layer"}}},
+          "then": {"$ref": "#/$defs/n_swarm_layer"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "vehicle_preview"}}},
+          "then": {"$ref": "#/$defs/n_vehicle_preview"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "volume_grid"}}},
+          "then": {"$ref": "#/$defs/n_volume_grid"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "volume_render"}}},
+          "then": {"$ref": "#/$defs/n_volume_render"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "volume_slice"}}},
+          "then": {"$ref": "#/$defs/n_volume_slice"}
+        },
+        {"if": {"properties": {"type": {"const": "water"}}}, "then": {"$ref": "#/$defs/n_water"}},
+        {
+          "if": {"properties": {"type": {"const": "wave_sea"}}},
+          "then": {"$ref": "#/$defs/n_wave_sea"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "weather"}}},
+          "then": {"$ref": "#/$defs/n_weather"}
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "not": {
+                  "enum": [
+                    "boat",
+                    "cloud_sky",
+                    "contour_lab",
+                    "draped_link",
+                    "entity_layer",
+                    "fe_lab",
+                    "forest_trees",
+                    "generated_world",
+                    "mesh_lab",
+                    "nav_swarm",
+                    "ribbon",
+                    "stream",
+                    "swarm_layer",
+                    "vehicle_preview",
+                    "volume_grid",
+                    "volume_render",
+                    "volume_slice",
+                    "water",
+                    "wave_sea",
+                    "weather"
+                  ]
+                }
+              }
+            }
+          },
+          "then": {"$ref": "#/$defs/node_custom"}
+        }
+      ]
+    },
+    "n_boat": {
+      "type": "object",
+      "description": "type: boat: a boat (hull, propeller, rudder or outboard) in the scene's physics world, afloat on a water node's sea at the transform's x, y and heading, driven by its keys or by a navigator. Drawn as its hull at the boat's pose, or as its model: fitted to the hull (cvcGL boat_node.cpp; core scene_boat.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "water": {
+          "$ref": "#/$defs/scalar",
+          "description": "The id of the water node it floats on; default the scene's first."
+        },
+        "preset": {
+          "enum": ["launch", "jonboat", "tactical"],
+          "description": "The boat: launch (4 m box hull, 900 kg, shaft propeller and rudder), jonboat (3.6 m, 350 kg, outboard) or tactical (7.8 m patrol boat, 2800 kg). Default launch; another name warns and takes launch."
+        },
+        "mass": {"type": "number", "description": "kg, over the preset's (0 or less: the preset's)."},
+        "max_speed": {"type": "number", "description": "m/s, over the preset's (0 or less: the preset's)."},
+        "drive": {
+          "enum": ["keys", "nav"],
+          "description": "Seeds its drive key: keys (its throttle and rudder keys steer it) or nav (the navigator takes it to its goal). Default keys; any other value reads as keys."
+        },
+        "goal": {
+          "$ref": "#/$defs/vec2",
+          "description": "[x, y], world metres: nav's goal; seeds its goal key as \"x,y\". Default where it starts."
+        },
+        "keys": {
+          "$ref": "#/$defs/string",
+          "description": "The root of its keys (drive, throttle, rudder, goal and its telemetry); default its id."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_cloud_sky": {
+      "type": "object",
+      "description": "type: cloud_sky: a deck of drifting, slowly changing L-system cumulus over a ground node's extent, the nearest clouds as volumes and the rest as distance slices, shading the ground and its receivers. Its props seed the sky.* keys sky_controls and a weather node drive live (cvcGL lsystem_nodes.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "ground": {
+          "$ref": "#/$defs/scalar",
+          "description": "The id of the height-field node whose extent the deck covers (followed live) and whose meshes take its shade; default terrain."
+        },
+        "receivers": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/scalar"},
+          "description": "More node ids whose meshes (and their children) take the clouds' shade, a water node's included; default none."
+        },
+        "area": {
+          "type": "number",
+          "description": "m: a fixed half-width to cover in place of the ground's extent; default the ground's, else half, else extent."
+        },
+        "half": {
+          "type": "number",
+          "description": "m: the half-width to cover when there is no ground and no area; default extent."
+        },
+        "extent": {"type": "number", "description": "m: a cloud's half-width; default 150."},
+        "base": {"type": "number", "description": "m: the deck's base height; seeds sky.base; default 74."},
+        "top": {
+          "type": "number",
+          "description": "m: the deck's top height (at least base + 1); seeds sky.top; default 122."
+        },
+        "spacing": {"type": "number", "description": "m: the cell size; 0 is 2.5 x extent; default 0."},
+        "coverage": {
+          "type": "number",
+          "description": "The share of cells holding a cloud, 0..1; seeds sky.coverage; default 0.6."
+        },
+        "variants": {
+          "type": "number",
+          "description": "How many cumulus maps the cells morph through (at least 1); default 4."
+        },
+        "seed": {"type": "number", "description": "The clouds' seed; default 20."},
+        "sun_az": {
+          "type": "number",
+          "description": "Degrees: the sun's azimuth the clouds are lit from and cast along, used only without a light rig; default -52."
+        },
+        "sun_el": {
+          "type": "number",
+          "description": "Degrees: the sun's elevation, used only without a light rig; default 34."
+        },
+        "near": {
+          "type": "number",
+          "description": "How many of the clouds nearest the camera draw as volumes, 1-8; default 4."
+        },
+        "layers": {
+          "type": "number",
+          "description": "The far opacity's slices between base and top (at least 1); default 10."
+        },
+        "horizon": {
+          "type": "number",
+          "description": "m: how far past the ground the near volumes draw clouds; default a cloud's half-width or its shadow's throw, whichever is more."
+        },
+        "far_reach": {
+          "type": "number",
+          "description": "m: how far past the ground the far clouds reach; default 4000."
+        },
+        "shade_k": {
+          "type": "number",
+          "description": "The shade's strength on the receivers (optical depth per unit of opacity); default 4 x the volume's own."
+        },
+        "shade_floor": {
+          "type": "number",
+          "description": "The darkest the shade makes the direct light, 0..1; default 0.2."
+        },
+        "light_k": {
+          "type": "number",
+          "description": "The clouds' own shade toward the sun (optical depth per metre of opacity); 0 lights them evenly; default 2 x the volume's own."
+        },
+        "shadow": {"type": "number", "description": "0 starts the shade off; seeds sky.shadow; default 1."},
+        "wind_az": {
+          "type": "number",
+          "description": "Degrees: the heading the wind blows toward (90 is +x), used only without a scene wind; seeds sky.wind_az; default 90."
+        },
+        "evolve": {
+          "type": "number",
+          "description": "The weather's rate: 1 is a step every 5 s, 0 holds the clouds; seeds sky.evolve; default 1."
+        },
+        "orographic": {
+          "type": "number",
+          "description": "How strongly windward flanks gather cloud (0 none); seeds sky.orographic; default 1."
+        },
+        "fade": {"type": "number", "description": "s: how long a cloud takes to come or go; default 20."},
+        "darkness": {
+          "type": "number",
+          "description": "0..1: the colour ramp's move toward a storm's grey; seeds sky.darkness; default 0."
+        },
+        "fog": {
+          "type": "number",
+          "description": "The scene's own haze, its density per km; seeds sky.fog; default 0."
+        },
+        "deck_threading": {
+          "enum": ["automatic", "cooperative", "threaded"],
+          "description": "How a storm deck is built off the frame: automatic (on the pool where there are threads), cooperative (a share a frame) or threaded; default automatic (also for any other value)."
+        },
+        "keys": {
+          "$ref": "#/$defs/string",
+          "description": "The root of its keys in place of sky (sky.coverage is <keys>.coverage); a weather node's sky: names it; default sky."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_contour_lab": {
+      "type": "object",
+      "description": "type: contour_lab: a stack of planar contours on parallel slices, read from a file, another node or a state key, drawn as polylines, and the surfaces cvc::tile_contours builds through them, one per component; each prop seeds a key under <node>.tiler (cvcGL contour_lab_nodes.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "auto_tile": {
+          "$ref": "#/$defs/flag",
+          "description": "auto: tile once the contours load, and after every load; default false."
+        },
+        "show_contours": {
+          "$ref": "#/$defs/flag",
+          "description": "view.contours: draw the contours' polylines; default true."
+        },
+        "show_tiles": {
+          "$ref": "#/$defs/flag",
+          "description": "view.tiles: draw the tiled surfaces; default true."
+        },
+        "opacity": {"type": "number", "description": "view.opacity: the surfaces' opacity, 0..1; default 1."},
+        "line_width": {
+          "type": "number",
+          "description": "view.line_width: the polylines' width in pixels, clamped to 0.5..20; default 2."
+        },
+        "read": {
+          "type": "object",
+          "description": "Seeds read.<field>: how a file source is read (cvc::contour_read_params). A value that does not parse or is out of range fails the load, and status says why.",
+          "properties": {
+            "first": {
+              "type": "integer",
+              "minimum": -1,
+              "description": "The first slice index read (-1: the file's first); default -1."
+            },
+            "last": {
+              "type": "integer",
+              "minimum": -1,
+              "description": "The last slice index read (-1: the file's last); default -1."
+            },
+            "include": {
+              "$ref": "#/$defs/strings",
+              "description": "Component names kept, as regular expressions matched against the whole name (none: every one); a list, or text separated by commas or blanks."
+            },
+            "exclude": {
+              "$ref": "#/$defs/strings",
+              "description": "Component names dropped, as regular expressions; a list, or text separated by commas or blanks."
+            },
+            "min_points": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Polygons with fewer vertices are dropped; default 3."
+            },
+            "z_spacing": {
+              "type": "number",
+              "minimum": 0,
+              "description": "The slice spacing in world units, in place of the file's (0: the file's); default 0."
+            },
+            "apply_transforms": {
+              "$ref": "#/$defs/flag",
+              "description": "Reconstruct: map traces through their section transforms; default true."
+            },
+            "keep_open": {
+              "$ref": "#/$defs/flag",
+              "description": "Reconstruct: keep open traces as polygons; default false."
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "tiler": {
+          "type": "object",
+          "description": "Seeds <node>.tiler.<field>: the tiler's parameters (cvc::tile_params), read when a tile starts. A value that does not parse is reported in status and the tile does not start.",
+          "properties": {
+            "collinear_epsilon": {
+              "type": "number",
+              "minimum": 0,
+              "description": "A contour vertex whose triangle with its neighbours has at most this area (world units^2) is dropped as collinear; default 0."
+            },
+            "curation_delta": {
+              "type": "number",
+              "minimum": 0,
+              "description": "The least distance kept between contours of one slice, in world units (0: no curation), less than the slice spacing; default 1e-8."
+            },
+            "remove_intersections": {
+              "$ref": "#/$defs/flag",
+              "description": "Remove intersections between different components' tiles (needs curation_delta > 0); default false."
+            },
+            "correspondence_overlap": {
+              "type": "number",
+              "description": "Contours of consecutive slices correspond only above this overlap area (world units^2; negative: any); default -1."
+            },
+            "include": {
+              "$ref": "#/$defs/strings",
+              "description": "Components tiled, as regular expressions on the name (none: every one); a list, or text separated by commas or blanks."
+            },
+            "exclude": {
+              "$ref": "#/$defs/strings",
+              "description": "Components not tiled, as regular expressions; a list, or text separated by commas or blanks."
+            },
+            "z_first": {
+              "type": "integer",
+              "minimum": -1,
+              "description": "The first slice index tiled (-1: the stack's first); default -1."
+            },
+            "z_last": {
+              "type": "integer",
+              "minimum": -1,
+              "description": "The last slice index tiled (-1: the stack's last); default -1."
+            },
+            "cap_ends": {
+              "$ref": "#/$defs/flag",
+              "description": "Close every component beyond each end of the slice range; default true."
+            },
+            "color": {
+              "description": "One colour for every surface: [r, g, b] in 0..1, or that as \"r,g,b\" text; absent: each component's own.",
+              "anyOf": [{"$ref": "#/$defs/rgb"}, {"$ref": "#/$defs/string"}]
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "components": {
+          "type": "object",
+          "description": "Per component, by its name in the stack: the row's starting colour, shown and tiled (a row already listed keeps its edits across a load).",
+          "patternProperties": {
+            "^.*$": {
+              "type": "object",
+              "properties": {
+                "color": {
+                  "description": "Its colour: [r, g, b] in 0..1, or \"r,g,b\" / \"r g b\" text; default the stack's.",
+                  "anyOf": [{"$ref": "#/$defs/rgb"}, {"$ref": "#/$defs/string"}]
+                },
+                "visible": {
+                  "$ref": "#/$defs/flag",
+                  "description": "Whether its polylines and surface are drawn; default the stack's."
+                },
+                "tile": {
+                  "$ref": "#/$defs/flag",
+                  "description": "Whether the next tile includes it; default true."
+                }
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          }
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_draped_link": {
+      "type": "object",
+      "description": "type: draped_link: a strip between two ground points that follows the terrain, placed in the vertex shader, its ends two nodes, two points or a source:, its colour fixed or a value through a ramp (cvcGL ribbon_nodes.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "between": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/scalar"},
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "Two node ids, anywhere in the scene: its ends follow their origins each frame."
+        },
+        "from": {
+          "description": "One end, when there is no between: or source:: [x, y], or a state key holding \"x, y\".",
+          "anyOf": [{"$ref": "#/$defs/vec2"}, {"$ref": "#/$defs/string"}]
+        },
+        "to": {
+          "description": "The other end: [x, y], or a state key holding \"x, y\".",
+          "anyOf": [{"$ref": "#/$defs/vec2"}, {"$ref": "#/$defs/string"}]
+        },
+        "ground": {
+          "$ref": "#/$defs/scalar",
+          "description": "A heightfield, terrain or generated_world node declared before this one; without one, a flat ground at z = 0 under the scene."
+        },
+        "width": {"type": "number", "description": "Full width in metres; default 2."},
+        "lift": {"type": "number", "description": "Height above the ground, metres; default 0.5."},
+        "stations": {"type": "number", "description": "Points along it, 2 to 4096; default 24."},
+        "color": {
+          "description": "Its colour: [r, g, b] (0..1), \"#rrggbb\" or c0..c7; default c0.",
+          "anyOf": [{"$ref": "#/$defs/rgb"}, {"type": "string", "pattern": "^(#[0-9A-Fa-f]{6}|[cC][0-7])$"}]
+        },
+        "ramp": {
+          "description": "Colours it by value:, read each frame: quality (red, yellow, green over 0..1), heat (blue, yellow, red), or up to 8 [value, colour] stops.",
+          "anyOf": [
+            {"enum": ["quality", "heat"]},
+            {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "array",
+                "minItems": 2,
+                "items": [
+                  {"type": "number"},
+                  {
+                    "anyOf": [
+                      {"$ref": "#/$defs/rgb"},
+                      {"type": "string", "pattern": "^(#[0-9A-Fa-f]{6}|[cC][0-7])$"}
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "range": {
+          "$ref": "#/$defs/vec2",
+          "description": "[lo, hi]: the values a named ramp: runs over; default [0, 1]."
+        },
+        "value": {
+          "description": "The value ramp: colours it by: a number or a state key read each frame; read only with ramp:.",
+          "anyOf": [{"type": "number"}, {"$ref": "#/$defs/string"}]
+        },
+        "opacity": {
+          "description": "Opacity 0..1: a number or a state key read each frame; default 1.",
+          "anyOf": [{"type": "number"}, {"$ref": "#/$defs/string"}]
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_entity_layer": {
+      "type": "object",
+      "description": "type: entity_layer: a layer of the world's vehicles drawn at scale, one mesh per archetype and level of detail, the nearest and the followed as their own nodes; its material: sets the meshes' opacity, specular and shadows (cvcGL entity_view.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "of": {
+          "anyOf": [
+            {"enum": ["all", "", null]},
+            {
+              "type": "object",
+              "properties": {
+                "fleet": {"$ref": "#/$defs/scalar", "description": "The entities of this fleet."},
+                "archetype": {"$ref": "#/$defs/scalar", "description": "The entities of this archetype."},
+                "team": {"type": "integer", "description": "The entities of this team."}
+              },
+              "minProperties": 1,
+              "maxProperties": 1,
+              "anyOf": [{"required": ["fleet"]}, {"required": ["archetype"]}, {"required": ["team"]}],
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ],
+          "description": "Which entities the layer takes: all (the default), or one of { fleet: NAME }, { archetype: ID }, { team: N }. An entity goes to the first layer that takes it."
+        },
+        "layer": {
+          "enum": ["bodies"],
+          "description": "What the layer draws: bodies (the only layer yet; any other is not drawn); default bodies."
+        },
+        "lod": {
+          "anyOf": [
+            {"$ref": "#/$defs/flag"},
+            {
+              "type": "object",
+              "properties": {
+                "near_cap": {
+                  "type": "number",
+                  "description": "At most this many entities on the finest rung (at least 1); default 10."
+                },
+                "px": {
+                  "type": "array",
+                  "items": {"type": "number"},
+                  "description": "The three finer rungs' least radius on screen, in pixels; default [24, 8, 3]."
+                }
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ],
+          "description": "Levels of detail: false puts every entity on the finest rung, or a map tuning the rungs; default on."
+        },
+        "promote": {
+          "type": "number",
+          "description": "How many entities are drawn as their own nodes: the followed, then the nearest; default 8."
+        },
+        "threshold": {
+          "type": "number",
+          "description": "A layer of at most this many entities draws each as its own node; default 32."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_fe_lab": {
+      "type": "object",
+      "description": "type: fe_lab: a volume or a mesh's signed distance field (source: { file } or { sdf }) meshed into tetrahedra or hexahedra by the LBIE mesher, with a Poisson, heat or eigenmode problem solved on the tetrahedra by cvc::fem and drawn on the boundary and a cut, or the elements themselves cut away; each prop seeds a key under <node>.fe (libigl builds only; cvcGL mesh_nodes.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "resample": {
+          "type": "number",
+          "description": "A volume source: resample to N^3 before meshing, seeds source.dim (clamped to 0..1024; 0 = as stored; an sdf source takes source.sdf.dim instead); default 0."
+        },
+        "auto_mesh": {
+          "$ref": "#/$defs/flag",
+          "description": "auto.mesh: mesh after each load (true also seeds request with mesh); default false."
+        },
+        "auto_solve": {"$ref": "#/$defs/flag", "description": "auto.solve: solve after each mesh; default false."},
+        "interval": {
+          "description": "Shorthand: [a, b] is region interval, isovalue a, isovalue2 b; true is region interval alone. An explicit region, isovalue or isovalue2 wins over it.",
+          "anyOf": [
+            {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+            {"type": "boolean"},
+            {"enum": [0, 1, "true", "false", "yes", "no", "on", "off"]}
+          ]
+        },
+        "region": {
+          "enum": ["solid", "interval"],
+          "description": "mesh.region: solid (one side of isovalue) or interval (the shell between isovalue and isovalue2; tetrahedra only); any other name is solid; default solid, or interval with interval:."
+        },
+        "isovalue": {
+          "type": "number",
+          "description": "mesh.isovalue: the bounding level in the volume's units; default 0, or interval:'s a."
+        },
+        "isovalue2": {
+          "type": "number",
+          "description": "mesh.isovalue2: an interval's second bound; default interval:'s b, else a tenth of the value range from isovalue on the inside side."
+        },
+        "inside": {
+          "enum": ["above", "below"],
+          "description": "mesh.inside: the side of isovalue a solid mesh fills; any name but above is below; default below for an sdf source, else above."
+        },
+        "improve": {
+          "type": "number",
+          "description": "mesh.improve: cvc::improvement_method 0..5 (0 none, 1 geometric flow, 2 edge contraction, 3 Joe-Liu, 4 minimal volume, 5 optimization), clamped; default 0."
+        },
+        "improve_iterations": {
+          "type": "number",
+          "description": "mesh.improve_iterations: the improvement's passes, clamped to 0..100; default 1."
+        },
+        "elements": {
+          "enum": ["tet", "hex"],
+          "description": "mesh.elements: tetrahedra or hexahedra (a solve refuses hexahedra); any name but hex is tet; default tet."
+        },
+        "problem": {
+          "enum": ["poisson", "heat", "modes"],
+          "description": "problem: poisson (-lap u = f, u = 0 on the boundary), heat (hot floor) or modes (free-vibration eigenmodes); default poisson."
+        },
+        "poisson_f": {"type": "number", "description": "poisson.f: the constant source; default 1."},
+        "heat_kappa": {
+          "type": "number",
+          "description": "heat.kappa: the diffusivity relative to the domain (kappa times extent squared); default 1."
+        },
+        "heat_dt": {"type": "number", "description": "heat.dt: the backward-Euler time step; default 0.01."},
+        "heat_steps": {
+          "type": "number",
+          "description": "heat.steps: time steps, clamped to 1..1000000; default 100."
+        },
+        "mode": {
+          "type": "number",
+          "description": "modes.index: the eigenmode modes solves for (1 is the first non-constant, up to 50); default 1."
+        },
+        "colormap": {
+          "type": "string",
+          "pattern": "^([Vv][Ii][Rr][Ii][Dd][Ii][Ss]|[Mm][Aa][Gg][Mm][Aa]|[Pp][Ll][Aa][Ss][Mm][Aa]|[Ii][Nn][Ff][Ee][Rr][Nn][Oo]|[Tt][Uu][Rr][Bb][Oo]|[Jj][Ee][Tt]|[Pp][Aa][Rr][Uu][Ll][Aa]|[Gg][Rr][Aa][Yy])$",
+          "description": "view.colormap: viridis, magma, plasma, inferno, turbo, jet, parula or gray (any case); seeds the field colours' ramp; default viridis."
+        },
+        "show_surface": {
+          "$ref": "#/$defs/flag",
+          "description": "view.show_surface: draw the field on the boundary; default true."
+        },
+        "show_slice": {
+          "$ref": "#/$defs/flag",
+          "description": "view.show_slice: draw the field on the cut; default true."
+        },
+        "slice_axis": {
+          "type": "number",
+          "description": "view.slice_axis: the cut's axis, 0, 1 or 2 (clamped); default 0."
+        },
+        "slice_offset": {
+          "type": "number",
+          "description": "view.slice_offset: the cut's place across the mesh bounds, -1..1; default 0."
+        },
+        "surface_opacity": {
+          "type": "number",
+          "description": "view.surface_opacity: the boundary's opacity while a slice shows, 0..1; default 0.35."
+        },
+        "view": {
+          "enum": ["field", "elements"],
+          "description": "view.mode: the field on the boundary and the cut, or the elements cut away; any name but elements is field; default field."
+        },
+        "boundary": {
+          "enum": ["input", "mesh"],
+          "description": "view.boundary: the field view's boundary, the smooth input surface or the elements' own; any name but mesh is input; default input."
+        },
+        "color_by": {
+          "enum": ["size", "quality"],
+          "description": "view.color_by: the elements view's colour, element size or quality; any name but quality is size; default size."
+        },
+        "cut_side": {
+          "type": "number",
+          "description": "view.cut_side: the side of the cut the elements view keeps, 1 (+) or -1 (-; any negative); default 1."
+        },
+        "ghost": {
+          "type": "number",
+          "description": "view.ghost: the outer surface's opacity in the elements view, 0..1 (0 = off); default 0."
+        },
+        "fixed_range": {
+          "$ref": "#/$defs/flag",
+          "description": "view.fixed_range: colour over range_min..range_max instead of the data's range; default false."
+        },
+        "range_min": {"type": "number", "description": "view.range_min: the fixed range's low end; default 0."},
+        "range_max": {"type": "number", "description": "view.range_max: the fixed range's high end; default 1."},
+        "auto_remesh": {
+          "$ref": "#/$defs/flag",
+          "description": "Re-mesh when a transfer-function editor moves the isovalue bars of <node>.transfer_function (else only the isovalue keys change); default true."
+        },
+        "remesh_debounce": {
+          "type": "number",
+          "description": "Seconds after the last isovalue bar move before auto_remesh re-meshes; default 0.5."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_forest_trees": {
+      "type": "object",
+      "description": "type: forest_trees: a forest of L-system pines and branchy trees (cvc::lsys::grow_forest) scattered on a ground node's dry land, the pines swaying in the wind. Its props seed the forest.* keys forest_controls drives live (cvcGL lsystem_nodes.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "ground": {
+          "$ref": "#/$defs/scalar",
+          "description": "The id of the heightfield node (or generated_world) to plant on; default terrain. Without one, a flat plane at z = 0."
+        },
+        "count": {
+          "type": "number",
+          "description": "How many trees to plant (at most count x 6 attempts); seeds forest.count; default 60."
+        },
+        "seed": {
+          "type": "number",
+          "description": "The scatter's and the trees' seed; seeds forest.seed; default 1337."
+        },
+        "span": {
+          "type": "number",
+          "description": "m: the scatter's half-extent (a disc of this radius); seeds forest.span; default 100."
+        },
+        "sea_level": {
+          "type": "number",
+          "description": "m: trees go only where the ground is above sea_level + 0.5; seeds forest.sea_level; default 0.5."
+        },
+        "species": {
+          "enum": ["mix", "pine", "branchy"],
+          "description": "Which species to plant; seeds forest.species; default mix (also for an unknown name)."
+        },
+        "scale": {
+          "type": "number",
+          "description": "The branchy trees' overall scale (multiplies length and radius); seeds forest.scale; default 1."
+        },
+        "length": {
+          "type": "number",
+          "description": "m: a branchy tree's trunk length before scale; seeds forest.length; default 6."
+        },
+        "radius": {
+          "type": "number",
+          "description": "m: a branchy tree's trunk radius before scale; seeds forest.radius; default 0.7."
+        },
+        "levels": {
+          "type": "number",
+          "description": "A branchy tree's recursion depth; seeds forest.levels; default 4."
+        },
+        "branches": {
+          "type": "number",
+          "description": "A branchy tree's child limbs per node; seeds forest.branches; default 3."
+        },
+        "pine_scale": {
+          "type": "number",
+          "description": "The pines' trunk-size multiplier; seeds forest.pine_scale; default 1.35."
+        },
+        "wind": {
+          "type": "number",
+          "description": "The pines' sway strength (0 holds them still); seeds forest.wind; default 1."
+        },
+        "keys": {
+          "$ref": "#/$defs/string",
+          "description": "The root of its keys in place of forest (forest.count is <keys>.count), so two forests keep separate panels; default forest."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_generated_world": {
+      "type": "object",
+      "description": "type: generated_world: a world from cvc::world::generate_world (terrain, roads, buildings, trees, rocks and water), drawn as LOD meshes; the node is the terrain, its height field is ground: for other nodes, and each world it makes is its dataset data.<data>. Its props seed the world.* keys world_controls drives live (cvcGL world_nodes.cpp; core scene_generated_world.cpp, scene_world.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "seed": {"type": "number", "description": "The world's seed; seeds world.seed; default 5."},
+        "half": {
+          "type": "number",
+          "description": "m: the world spans [-half, half] in x and y; seeds world.half; default 600."
+        },
+        "preset": {
+          "enum": ["standard", "forest", "urban", "sparse", "island"],
+          "description": "Quick-sets trees, rocks, buildings, amp and water_level before the ones given (island also shapes the relief); seeds world.preset; default standard (also for an unknown name)."
+        },
+        "trees": {
+          "type": "number",
+          "description": "How many trees to scatter; seeds world.trees; default the preset's (500)."
+        },
+        "rocks": {
+          "type": "number",
+          "description": "How many rocks to scatter; seeds world.rocks; default the preset's (90)."
+        },
+        "buildings": {
+          "type": "number",
+          "description": "The most buildings the city builds, from the district cores out; seeds world.buildings; default the preset's (110)."
+        },
+        "tree_gen": {
+          "type": "number",
+          "description": "The L-system trees' generations; seeds world.tree_gen; default 5."
+        },
+        "amp": {
+          "type": "number",
+          "description": "m: the relief's amplitude; seeds world.amp; default the preset's (90)."
+        },
+        "water_level": {
+          "type": "number",
+          "description": "m from sea level (0, the shoreline): everything below it is water; seeds world.water_level; default the preset's (0)."
+        },
+        "ontology": {
+          "enum": ["merged_default", "soft_vegetation", "strict_water_mud"],
+          "description": "The material ontology; seeds world.ontology; default merged_default (also for an unknown name)."
+        },
+        "terrain": {
+          "$ref": "#/$defs/string",
+          "description": "The terrain generator by name: fbm (the analytic relief), dem (an elevation .npy at terrain_file) or one the host registered; seeds world.terrain; default fbm."
+        },
+        "city": {
+          "$ref": "#/$defs/string",
+          "description": "The city generator by name: districts (roads first), none, or one the host registered; seeds world.city; default districts."
+        },
+        "terrain_file": {
+          "$ref": "#/$defs/string",
+          "description": "The dem generator's elevation .npy: a URI or a path relative to the document; seeds world.terrain_file; default none."
+        },
+        "edge": {
+          "enum": ["wall", "shore", "none"],
+          "description": "What is at the world's edge: wall (invisible walls in the physics), shore (a beach and the sea past the world) or none; seeds world.edge; default wall (also for an unknown name)."
+        },
+        "theme": {
+          "$ref": "#/$defs/string",
+          "description": "A world theme by name (temperate_town, coastal_town, tropical, or one the host registered): which model assets the city builds and which trees it plants; seeds world.theme; default none."
+        },
+        "building_library": {
+          "$ref": "#/$defs/string",
+          "description": "The building archetypes' glb: a URI or a path relative to the document; default $CVC_NAV_BUNDLE, else /bundle/buildings.glb, else procedural buildings."
+        },
+        "auto_regenerate": {
+          "type": "number",
+          "description": "Seeds world.auto: non-zero rebuilds the world after every world.* edit, 0 waits for Regenerate; default 0."
+        },
+        "save_as": {
+          "$ref": "#/$defs/string",
+          "description": "Seeds world.save.file, where Save writes the world shown (a directory beside the document, or a zip when it ends in .zip); default its dataset's name."
+        },
+        "data": {
+          "$ref": "#/$defs/scalar",
+          "description": "The name its world's dataset goes under (data.<name>); default the node's id."
+        },
+        "color": {
+          "enum": ["material", "risk", "occupancy", "height", "water"],
+          "description": "The ground texture's colour mode (water: the water bodies' debug view); seeds world.color; default material (also for an unknown name)."
+        },
+        "texture": {
+          "type": "number",
+          "description": "The ground and water textures' size in texels; default 2048, clamped to 256-4096."
+        },
+        "look": {
+          "enum": ["soft", "classic"],
+          "description": "soft (matte daylight materials) or classic (terrain_lab's); any other value reads as soft; default soft."
+        },
+        "water": {
+          "type": "number",
+          "description": "0 leaves the world's own water surfaces (and the sea past a shore) out; default 1."
+        },
+        "underside": {
+          "type": "number",
+          "description": "0 leaves out the rock drawn under a world with walls or no edge; default 1."
+        },
+        "sway": {
+          "type": "number",
+          "description": "How far its trees sway in the scene's wind; seeds world.sway; default 1."
+        },
+        "keys": {
+          "$ref": "#/$defs/string",
+          "description": "The root of its keys in place of world (world.seed is <keys>.seed), so two worlds keep separate panels; default world."
+        },
+        "region": {
+          "type": "array",
+          "items": {"type": "number"},
+          "minItems": 4,
+          "maxItems": 4,
+          "description": "[min_x, min_y, max_x, max_y] in world metres: the cut its dataset's world takes before the physics and the navigator see it (with body:); the drawing is not cut; default none."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_mesh_lab": {
+      "type": "object",
+      "description": "type: mesh_lab: a triangle mesh from source: that cvc::mesh_ops smooths, decimates, repairs and orients on request, coloured by curvature, geodesic distance or a Laplace-Beltrami eigenfunction, with its skeleton drawn on request; each prop seeds a key under <node>.mesh_ops (libigl builds only; cvcGL mesh_nodes.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "blobbiness": {
+          "type": "number",
+          "description": "A molecule file's surface: the atoms' blur exponent B (negative), seeds source.blobbiness; default -2.3442."
+        },
+        "resolution": {
+          "type": "number",
+          "description": "A molecule file's surface: the blur grid's spacing in angstroms, seeds source.resolution; default 1."
+        },
+        "isovalue": {
+          "type": "number",
+          "description": "A molecule file's surface: the blur map's isovalue, seeds source.isovalue; default 1."
+        },
+        "hydrogens": {
+          "$ref": "#/$defs/flag",
+          "description": "A molecule file's surface: keep the hydrogen atoms, seeds source.hydrogens; default false."
+        },
+        "smooth_method": {
+          "enum": ["cotan", "uniform", "taubin"],
+          "description": "smooth.method: cotan (implicit), uniform or taubin; any other name is cotan; default cotan."
+        },
+        "smooth_iterations": {"type": "number", "description": "smooth.iterations, clamped to 1..1000; default 3."},
+        "smooth_lambda": {"type": "number", "description": "smooth.lambda, the smoothing step; default 0.001."},
+        "fix_boundary": {
+          "$ref": "#/$defs/flag",
+          "description": "smooth.fix_boundary: keep boundary vertices in place; default false."
+        },
+        "target_faces": {
+          "type": "number",
+          "description": "decimate.target_faces: the triangle count decimate aims for (at least 1); default 5000."
+        },
+        "weld": {
+          "$ref": "#/$defs/flag",
+          "description": "repair.weld: merge coincident vertices; default true."
+        },
+        "remove_degenerate": {
+          "$ref": "#/$defs/flag",
+          "description": "repair.remove_degenerate: drop zero-area faces; default true."
+        },
+        "remove_unreferenced": {
+          "$ref": "#/$defs/flag",
+          "description": "repair.remove_unreferenced: drop vertices no face uses; default true."
+        },
+        "orient": {
+          "$ref": "#/$defs/flag",
+          "description": "repair.orient: make the faces' winding consistent; default true."
+        },
+        "color_mode": {
+          "enum": ["none", "mean", "gaussian", "k1", "k2", "geodesic", "modes"],
+          "description": "color.mode: none, a curvature (mean, gaussian, k1, k2), geodesic distance or an eigenfunction (modes); default none."
+        },
+        "colormap": {
+          "type": "string",
+          "pattern": "^([Vv][Ii][Rr][Ii][Dd][Ii][Ss]|[Mm][Aa][Gg][Mm][Aa]|[Pp][Ll][Aa][Ss][Mm][Aa]|[Ii][Nn][Ff][Ee][Rr][Nn][Oo]|[Tt][Uu][Rr][Bb][Oo]|[Jj][Ee][Tt]|[Pp][Aa][Rr][Uu][Ll][Aa]|[Gg][Rr][Aa][Yy])$",
+          "description": "color.colormap: viridis, magma, plasma, inferno, turbo, jet, parula or gray (any case); seeds the field colours' ramp; default viridis."
+        },
+        "geodesic_source": {
+          "type": "number",
+          "description": "geodesic.source: the source vertex for geodesic colouring (clamped to the last vertex; negative is the highest vertex); default 0."
+        },
+        "mode": {
+          "type": "number",
+          "description": "modes.index: the eigenfunction modes shows (1 is the first non-constant, up to 50); default 1."
+        },
+        "skeleton": {
+          "type": "object",
+          "description": "Seeds skeleton.<field>: cvc::skeleton_params' fields (skeleton_params.h). A field that does not parse, an unknown name or a value out of range drops the whole map (the defaults stand).",
+          "properties": {
+            "robust": {
+              "$ref": "#/$defs/flag",
+              "description": "Filter a noisy sample with Robust Cocone first; default false."
+            },
+            "big_ball_ratio": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Robust Cocone: a ball is big above this times its corners' mean squared nearest-neighbour distance; default 1/16."
+            },
+            "theta_if": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1.5707963267948966,
+              "description": "Robust Cocone: radians, 0..pi/2; default 5 degrees."
+            },
+            "theta_ff": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3.141592653589793,
+              "description": "Robust Cocone: radians, 0..pi; default 10 degrees."
+            },
+            "cocone_phi": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1.5707963267948966,
+              "description": "Tight Cocone: half the cocone's opening angle, radians, 0..pi/2; default pi/8."
+            },
+            "sharp_phi": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3.141592653589793,
+              "description": "Tight Cocone: the dihedral angle of a sharp edge, radians, 0..pi; default 2pi/3."
+            },
+            "flat_phi": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1.5707963267948966,
+              "description": "Tight Cocone: a flat point's normal deviation, radians, 0..pi/2; default pi/3."
+            },
+            "flatness_ratio": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Tight Cocone: a flat point's squared thinness factor; default 1.44."
+            },
+            "medial_theta": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1.5707963267948966,
+              "description": "Medial axis: angle condition, radians, 0..pi/2; default 22.5 degrees."
+            },
+            "medial_ratio": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Medial axis: length condition ratio; default 64."
+            },
+            "discard_small": {
+              "$ref": "#/$defs/flag",
+              "description": "Sheets: keep every cluster of at least threshold times the largest area instead of the largest sheet_count; default false."
+            },
+            "threshold": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Sheets: the area fraction discard_small keeps; default 0.1."
+            },
+            "sheet_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000000,
+              "description": "Sheets: how many of the largest planar clusters are sheets; default 2."
+            },
+            "helix_window": {
+              "$ref": "#/$defs/flag",
+              "description": "Also output each strand's Voronoi vertices of cell radius in (2, 3); default false."
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_nav_swarm": {
+      "type": "object",
+      "description": "type: nav_swarm: a swarm of navigating vehicles (cvc::nav::sim_world) crossing a city dataset, an arena or the synthetic city; its swarm_layer children draw it (cvcGL swarm_nodes.cpp; the simulation is scene_swarm.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "keys": {
+          "$ref": "#/$defs/string",
+          "description": "The state path its keys go under, in the document's scope; default swarm."
+        },
+        "city": {
+          "$ref": "#/$defs/string",
+          "description": "A data: entry whose dataset's world it crosses; without one, the arena:, else the synthetic city."
+        },
+        "agents": {
+          "type": "number",
+          "description": "Agents the next build makes (at least 1); default 800, or the number of vehicles: listed."
+        },
+        "grid": {
+          "type": "number",
+          "description": "Occupancy cells a side (an arena's longer side), 8 to 1024; default 96."
+        },
+        "belief": {
+          "enum": ["shared", "grouped", "private"],
+          "$comment": "The code lowercases it first; an unknown name builds as grouped.",
+          "description": "Belief planes: shared (one), grouped (one per 64 agents, at least 2), private (one each); default grouped."
+        },
+        "fog": {
+          "$ref": "#/$defs/flag",
+          "description": "Sense the city into the belief planes; false: every plane is the known map. Default true."
+        },
+        "seed": {
+          "type": "number",
+          "description": "The seed of the starts' and goals' scatter (0 or more); default 7."
+        },
+        "spawn": {
+          "enum": ["opposed", "scattered"],
+          "$comment": "The code lowercases it and compares it with scattered; anything else is opposed.",
+          "description": "opposed: spawned on one edge, goals on the other; scattered. Default opposed."
+        },
+        "targets": {"type": "number", "description": "Rally points, 1 to 64; default 16."},
+        "reach": {
+          "type": "number",
+          "description": "Arrival tolerance in navigator units (0.05 a metre), at least 0.01; default 0.8."
+        },
+        "separate": {"$ref": "#/$defs/flag", "description": "Inter-agent avoidance; default true."},
+        "sep_radius": {"type": "number", "description": "The avoidance radius in vehicle radii; default 3."},
+        "sep_gain": {"type": "number", "description": "The avoidance gain in vehicle radii; default 1.5."},
+        "plant": {
+          "$ref": "#/$defs/string",
+          "description": "plant_host's name: kinematic (the default, nav's bicycle), humvee, roboracer, a list, dynamic[:presets]."
+        },
+        "policy": {
+          "$ref": "#/$defs/string",
+          "description": "A .cvcnav to drive with; empty (the default): the published trained CoefMLP, else the built-in net; default: the built-in biased net."
+        },
+        "sense_every": {
+          "type": "number",
+          "description": "Navigator steps between the fog and discovered-wall repaints (at least 1); default 15."
+        },
+        "sense_ticks": {"type": "number", "description": "Navigator steps between senses (at least 1); default 4."},
+        "noun": {
+          "$ref": "#/$defs/string",
+          "description": "What the status line calls the agents; default agents."
+        },
+        "groups": {
+          "$ref": "#/$defs/string",
+          "description": "What the status line calls the groups a target makes (convoys); empty (the default): not counted."
+        },
+        "vehicles": {
+          "type": "array",
+          "description": "Vehicles listed in place of the scatter and the targets: each starts and drives where it says, its own target in its own colour.",
+          "items": {
+            "type": "object",
+            "required": ["start", "goal"],
+            "properties": {
+              "start": {"$ref": "#/$defs/vec2", "description": "Where it starts, [x, y] in world units."},
+              "goal": {"$ref": "#/$defs/vec2", "description": "Where it drives to, [x, y] in world units."},
+              "color": {
+                "description": "Its colour: [r, g, b] (0..1), \"#rrggbb\", \"#rgb\", c0..c7 or \"r, g, b\"; unset: the targets' hsv colour for its place in the list.",
+                "anyOf": [
+                  {"$ref": "#/$defs/rgb"},
+                  {
+                    "type": "string",
+                    "pattern": "^\\s*(#[0-9A-Fa-f]{3}|#[0-9A-Fa-f]{6}|[cC][0-7]|\\[?\\s*[-+]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][-+]?[0-9]+)?[\\s,]+[-+]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][-+]?[0-9]+)?[\\s,]+[-+]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][-+]?[0-9]+)?\\s*\\]?)\\s*$"
+                  }
+                ]
+              },
+              "name": {"$ref": "#/$defs/scalar", "description": "Its name."}
+            },
+            "patternProperties": {"^x-": true},
+            "additionalProperties": false
+          }
+        },
+        "arena": {
+          "type": "object",
+          "description": "An open field in world units (metres), walled at its edge, in place of a city.",
+          "properties": {
+            "bounds": {
+              "type": "array",
+              "items": {"type": "number"},
+              "minItems": 4,
+              "description": "[x0, y0, x1, y1]; default [-100, -100, 100, 100]."
+            },
+            "size": {
+              "description": "Its size about the origin: one number (a square) or [w, h]; read when bounds: is not given. Default 200.",
+              "anyOf": [{"type": "number"}, {"$ref": "#/$defs/vec2"}]
+            },
+            "walls": {
+              "type": "array",
+              "description": "Walls in the field and in its map, each [x0, y0, x1, y1].",
+              "items": {"type": "array", "items": {"type": "number"}, "minItems": 4}
+            },
+            "phantoms": {
+              "type": "array",
+              "description": "Walls of a stale map, in the map only, each [x0, y0, x1, y1].",
+              "items": {"type": "array", "items": {"type": "number"}, "minItems": 4}
+            },
+            "wall_height": {
+              "type": "number",
+              "description": "The height its walls are drawn at, metres; default 6."
+            },
+            "name": {
+              "$ref": "#/$defs/string",
+              "description": "Its name in the status line; default \"the arena\"."
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "route": {
+          "enum": ["none", "belief"],
+          "$comment": "The code lowercases it; anything but belief is none.",
+          "description": "belief: each agent drives an 8-connected A* route over its own belief plane, planned again as the plane changes; default none."
+        },
+        "range": {
+          "type": "number",
+          "description": "The sensor's range in world units (at least 1); default 60."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_ribbon": {
+      "type": "object",
+      "description": "type: ribbon: a streaming line strip whose points come from source: (a state key, a dataset's output or a stream) or points:, uploading only what changed; optionally draped on a ground and coloured by a value ramp (cvcGL ribbon_nodes.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "points": {
+          "type": "array",
+          "description": "A fixed line instead of source:: [[x, y, z], ...] or the floats flat, read in the order fields: gives.",
+          "items": {"anyOf": [{"type": "number"}, {"type": "array", "items": {"type": "number"}}]}
+        },
+        "fields": {
+          "type": "string",
+          "pattern": "^[xyzwvXYZWV]{2,5}$",
+          "description": "What each point's floats are, in order: x and y, and any of z, w (that point's full width) and v (its value), each once; default xyz."
+        },
+        "width": {"type": "number", "description": "Full width in metres; default 2."},
+        "lift": {
+          "type": "number",
+          "description": "Added to each point's z (or to the ground's height under it); default 0."
+        },
+        "ground": {
+          "$ref": "#/$defs/scalar",
+          "description": "A heightfield, terrain or generated_world node declared before this one: each point's z is the ground's height there plus lift:."
+        },
+        "capacity": {
+          "type": "number",
+          "description": "Points allocated at first (2 to 1e7), doubled when exceeded; default 256."
+        },
+        "color": {
+          "description": "Its flat, unlit colour: [r, g, b] (0..1), \"#rrggbb\" or c0..c7; default c0. Ignored when material: is given (drawn lit).",
+          "anyOf": [{"$ref": "#/$defs/rgb"}, {"type": "string", "pattern": "^(#[0-9A-Fa-f]{6}|[cC][0-7])$"}]
+        },
+        "opacity": {"type": "number", "description": "Opacity 0..1; default 1."},
+        "depth_offset": {
+          "type": "number",
+          "description": "Polygon offset toward the camera, for a line laid on a surface; default 0."
+        },
+        "ramp": {
+          "description": "Colours each point by its v field: quality (red, yellow, green over 0..1), heat (blue, yellow, red), or up to 8 [value, colour] stops (a colour as color: takes it).",
+          "anyOf": [
+            {"enum": ["quality", "heat"]},
+            {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "array",
+                "minItems": 2,
+                "items": [
+                  {"type": "number"},
+                  {
+                    "anyOf": [
+                      {"$ref": "#/$defs/rgb"},
+                      {"type": "string", "pattern": "^(#[0-9A-Fa-f]{6}|[cC][0-7])$"}
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "range": {
+          "$ref": "#/$defs/vec2",
+          "description": "[lo, hi]: the values a named ramp: runs over; default [0, 1]."
+        },
+        "window": {
+          "type": "object",
+          "description": "Draws part of the line, with no upload.",
+          "properties": {
+            "from": {
+              "description": "Where the drawn part starts: a number or a state key read each frame; default 0.",
+              "anyOf": [{"type": "number"}, {"$ref": "#/$defs/string"}]
+            },
+            "to": {
+              "description": "Where it ends: a number, a state key read each frame, or end (the default): the last point.",
+              "anyOf": [{"type": "number"}, {"$ref": "#/$defs/string"}]
+            },
+            "tail": {
+              "description": "Draw only the last n (a number or a state key read each frame), in place of from: and to:.",
+              "anyOf": [{"type": "number"}, {"$ref": "#/$defs/string"}]
+            },
+            "units": {
+              "enum": ["point", "points", "m", "metres", "meters"],
+              "$comment": "The code lowercases it first.",
+              "description": "point: from:, to: and tail: count points, fractionally (the default); m: metres along the line."
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_stream": {
+      "type": "object",
+      "description": "type: stream: a quad in the XY plane textured with an open live stream's frames (a raster stream or its mirror drawn a rectangle at a time, other streams frame by frame). The realizer never opens the stream (cvcGL stream_node.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "stream": {
+          "$ref": "#/$defs/string",
+          "description": "The open stream's token (e.g. streams.cam0), or the state path of a raster's mirror. Required (or token): without either the node is dropped."
+        },
+        "token": {
+          "$ref": "#/$defs/string",
+          "description": "Alias of stream, read when stream is missing or empty."
+        },
+        "width": {
+          "type": "number",
+          "description": "The quad's width, scene units; default 1 (0 or less: 1)."
+        },
+        "height": {
+          "type": "number",
+          "description": "The quad's height, scene units; default 1 (0 or less: 1)."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_swarm_layer": {
+      "type": "object",
+      "description": "type: swarm_layer: one drawn part of the nav_swarm node it sits under (its vehicles, flags, trails, belief walls, map markers, city, routes, sensor rings or the followed vehicle) (cvcGL swarm_nodes.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "layer": {
+          "enum": [
+            "agents",
+            "flags",
+            "goals",
+            "trails",
+            "path",
+            "belief",
+            "dots",
+            "targets",
+            "city",
+            "ghosts",
+            "plan",
+            "route",
+            "sensor",
+            "follow"
+          ],
+          "description": "What it draws. agents: the vehicles; flags; goals: a beacon over each goal; trails; path: the followed vehicle's trail; belief: the sensed walls; dots and targets: map markers; city: the synthetic city or the arena; ghosts: believed walls the field lacks; plan: each vehicle to its carrot and on; route: each route ahead; sensor: a ring of the sensor's range; follow: an empty node at the followed vehicle."
+        },
+        "look": {
+          "$ref": "#/$defs/string",
+          "description": "agents: the vehicle model, a model's name or a mesh file (vehicle_look_named); arrow or none: arrows. Default humvee."
+        },
+        "lod": {
+          "$ref": "#/$defs/flag",
+          "description": "agents: draw four decimated rungs, picked per vehicle by its size on screen; default true."
+        },
+        "near_cap": {
+          "type": "number",
+          "description": "agents: the most vehicles the finest rung takes (at least 1); default 10."
+        },
+        "lod_px": {
+          "type": "array",
+          "items": {"type": "number"},
+          "maxItems": 3,
+          "description": "agents: each finer rung's least on-screen radius in pixels, [rung 0, rung 1, rung 2]; default [24, 8, 3]."
+        },
+        "segments": {
+          "type": "number",
+          "description": "trails, path: segments kept a vehicle, 1 to 1024; default 12."
+        },
+        "every": {
+          "type": "number",
+          "description": "trails, path: navigator frames between trail samples (at least 1); default 3."
+        },
+        "width": {
+          "description": "trails, path, plan, route, sensor: the line width, a number, a state key read each frame, or { bind, default }; default 1.5 (trails), 4 (path, route), 5 (plan), 2 (sensor).",
+          "anyOf": [
+            {"type": "number"},
+            {"$ref": "#/$defs/string"},
+            {
+              "type": "object",
+              "properties": {
+                "bind": {"$ref": "#/$defs/string", "description": "The state key read each frame."},
+                "default": {"type": "number", "description": "The width while the key holds no number."}
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
+        "height": {
+          "type": "number",
+          "description": "belief, ghosts: the walls' height; 0 or less (the default): belief's is 0.013 of the city's span (at most 40), ghosts' the city's wall height."
+        },
+        "belief": {
+          "$ref": "#/$defs/flag",
+          "description": "city: its ground also shows the fleet's map, a light per cell it blocks; default false."
+        },
+        "color": {
+          "description": "ghosts, plan, route, sensor: [r, g, b] (0..1), \"#rrggbb\", \"#rgb\", c0..c7 or \"r, g, b\"; default the layer's own.",
+          "anyOf": [
+            {"$ref": "#/$defs/rgb"},
+            {
+              "type": "string",
+              "pattern": "^\\s*(#[0-9A-Fa-f]{3}|#[0-9A-Fa-f]{6}|[cC][0-7]|\\[?\\s*[-+]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][-+]?[0-9]+)?[\\s,]+[-+]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][-+]?[0-9]+)?[\\s,]+[-+]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][-+]?[0-9]+)?\\s*\\]?)\\s*$"
+            }
+          ]
+        },
+        "tubes": {
+          "$ref": "#/$defs/flag",
+          "description": "plan, route, sensor: draw the lines as tubes; default true."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_vehicle_preview": {
+      "type": "object",
+      "description": "type: vehicle_preview: the archetype <vehicles>.selected names, in the spawn keys' colours, standing at the node's position and turning (cvcGL vehicle_view.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "vehicles": {
+          "$ref": "#/$defs/string",
+          "description": "The vehicle catalog's state key root (relative to the document's scope); default vehicles."
+        },
+        "spin": {
+          "type": "number",
+          "description": "How fast the vehicle turns, in degrees a second; default 20."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_volume_grid": {
+      "type": "object",
+      "description": "type: volume_grid: VolumeGridRover as a node: three axis-aligned planes of a volume the app holds, with point classes, contours and a segmentation drawn on them; each prop seeds a <node>.grid.* key while that key is empty (cvcGL volume_grid_nodes.cpp, volume_grid_contour_props.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "view": {
+          "enum": ["xy", "xz", "zy"],
+          "description": "grid.view: the plane the view switch shows (xy looks down z, xz down y, zy down x); default xy."
+        },
+        "tool": {
+          "enum": ["navigate", "points", "probe", "contours"],
+          "description": "grid.tool: what a click in a slice view does; default points."
+        },
+        "slice": {
+          "type": "object",
+          "description": "grid.slice.{x,y,z}: the plane index down each axis, from 0; -1 (the default) is the middle one.",
+          "properties": {
+            "x": {
+              "type": "integer",
+              "description": "The plane looking down x (the ZY view), in voxels; -1 the middle."
+            },
+            "y": {
+              "type": "integer",
+              "description": "The plane looking down y (the XZ view), in voxels; -1 the middle."
+            },
+            "z": {
+              "type": "integer",
+              "description": "The plane looking down z (the XY view), in voxels; -1 the middle."
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "display": {
+          "type": "object",
+          "description": "grid.display.*: cvc::volume_grid_display_params, how the slices and their overlays draw.",
+          "properties": {
+            "point_scale": {
+              "type": "number",
+              "description": "Every class's radius times this, for drawing and picking (0.1..10); default 1."
+            },
+            "show_points": {
+              "$ref": "#/$defs/flag",
+              "description": "Draw the point classes on the slices; default true."
+            },
+            "crosshairs": {
+              "$ref": "#/$defs/flag",
+              "description": "Draw where the other two planes cross each slice; default true."
+            },
+            "grey": {
+              "$ref": "#/$defs/flag",
+              "description": "Draw the slices in grey, not through the transfer function; default false."
+            },
+            "render": {
+              "enum": ["none", "vtk", "volren", "volslice"],
+              "description": "What draws the volume in the 3D view, through the same transfer function; default none (the planes alone)."
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "classes": {
+          "type": "array",
+          "description": "grid.classes: the point classes the grid starts with (no points), seeded while it has none.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/scalar",
+                "description": "The class's name (a row without one is skipped)."
+              },
+              "color": {
+                "anyOf": [{"$ref": "#/$defs/rgb"}, {"$ref": "#/$defs/string"}],
+                "description": "[r, g, b] or \"r,g,b\"; default the palette's colour for its row."
+              },
+              "radius": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "A point's radius, in voxels; default 1."
+              }
+            },
+            "required": ["name"],
+            "patternProperties": {"^x-": true},
+            "additionalProperties": false
+          }
+        },
+        "points": {
+          "type": "object",
+          "description": "grid.source.points: point classes the app holds, { data: <name>, item } (item classes by default) or { state: <key> }; they replace the classes each time they change.",
+          "properties": {
+            "data": {"$ref": "#/$defs/string", "description": "A data: entry."},
+            "item": {"$ref": "#/$defs/string", "description": "The entry's output; default classes."},
+            "state": {"$ref": "#/$defs/string", "description": "A state key whose data channel holds them."}
+          },
+          "anyOf": [{"required": ["data"]}, {"required": ["state"]}],
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "session": {
+          "type": "object",
+          "description": "grid.source.session: a volume_grid_session the app holds, { data: <name>, item } (item session by default) or { state: <key> }; applied each time it changes.",
+          "properties": {
+            "data": {"$ref": "#/$defs/string", "description": "A data: entry."},
+            "item": {"$ref": "#/$defs/string", "description": "The entry's output; default session."},
+            "state": {"$ref": "#/$defs/string", "description": "A state key whose data channel holds it."}
+          },
+          "anyOf": [{"required": ["data"]}, {"required": ["state"]}],
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "var": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "grid.source.var: the variable the volume holds (other variables' classes are kept, not shown); default 0."
+        },
+        "time": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "grid.source.time: the timestep the volume holds; default 0."
+        },
+        "segment": {
+          "type": "object",
+          "description": "grid.segment.*: the Segmentation tab's keys: cvc::seeded_segmentation_params' and cvc::volume_grid_segment_view_params' fields, and under mesh: cvc::class_surface_params'.",
+          "properties": {
+            "t_low": {
+              "type": "number",
+              "description": "Voxels below this stop every front (data units, or 0..255 with normalized_thresholds); default 0."
+            },
+            "t_high": {
+              "type": "number",
+              "description": "Automatic seeds are the smoothed volume's local maxima above this; default 0."
+            },
+            "normalized_thresholds": {
+              "$ref": "#/$defs/flag",
+              "description": "t_low and t_high are on the legacy 0..255 scale; default false."
+            },
+            "gamma": {
+              "type": "number",
+              "description": "Front speed exp(gamma |grad I|) (-1..0); default -0.12."
+            },
+            "automatic": {
+              "enum": ["none", "local_maxima", "critical_points", "local-maxima", "critical-points"],
+              "description": "Automatic seeds added to the point classes'; default local_maxima."
+            },
+            "variable": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The point classes of this variable seed the run; default 0."
+            },
+            "timestep": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The point classes of this timestep seed the run; default 0."
+            },
+            "class_volumes": {"$ref": "#/$defs/flag", "description": "Also output a volume per class; default true."},
+            "cp_iterations": {
+              "type": "integer",
+              "description": "critical_points: iterations of the gradient vector diffusion (0..100000); default 10."
+            },
+            "cp_k": {"type": "number", "description": "critical_points: Eq. 3's k (0..1000); default 2."},
+            "cp_feature_threshold": {
+              "anyOf": [
+                {"type": "number"},
+                {"type": "string", "pattern": "^\\s*[-+]?[Ii][Nn][Ff]([Ii][Nn][Ii][Tt][Yy])?\\s*$"}
+              ],
+              "description": "critical_points: a maximum below this joins the background (data units); default -inf (none does)."
+            },
+            "cp_background_threshold": {
+              "anyOf": [
+                {"type": "number"},
+                {"type": "string", "pattern": "^\\s*[-+]?[Ii][Nn][Ff]([Ii][Nn][Ii][Tt][Yy])?\\s*$"}
+              ],
+              "description": "critical_points: a minimum above this joins the feature (data units); default inf (none does)."
+            },
+            "cp_field": {
+              "enum": ["image", "gradient_magnitude", "gradient-magnitude"],
+              "description": "critical_points: the critical points of the volume's gradient or of its gradient magnitude; default image."
+            },
+            "cp_weights": {
+              "enum": ["current", "initial"],
+              "description": "critical_points: the field whose angles weigh the diffusion's neighbours; default current."
+            },
+            "cp_sample": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "critical_points: one seed in every cp_sample + 1 of a run of critical voxels (0 keeps all); default 0."
+            },
+            "show": {"$ref": "#/$defs/flag", "description": "Draw the labels on the slices; default true."},
+            "opacity": {
+              "type": "number",
+              "description": "How much of the slice a label hides (0..1); default 0.5."
+            },
+            "show_surfaces": {
+              "$ref": "#/$defs/flag",
+              "description": "Draw each class's surface in the 3D view; default true."
+            },
+            "surface_opacity": {"type": "number", "description": "The class surfaces' opacity (0..1); default 1."},
+            "make_surfaces": {
+              "$ref": "#/$defs/flag",
+              "description": "A run makes each class's surface after its labels; default true."
+            },
+            "live": {
+              "$ref": "#/$defs/flag",
+              "description": "Draw the labels while the fronts advance; default true."
+            },
+            "mesh": {
+              "type": "object",
+              "description": "grid.segment.mesh.*: cvc::class_surface_params, how the class surfaces are made.",
+              "properties": {
+                "smoothing": {
+                  "type": "integer",
+                  "description": "Passes of Taubin's smoothing (0..1000; 0 keeps the voxel steps); default 10."
+                },
+                "lambda": {"type": "number", "description": "Taubin's lambda (0..1); default 0.5."},
+                "mu": {
+                  "type": "number",
+                  "description": "Taubin's mu (-1..0, below -lambda); default -0.53."
+                },
+                "close": {
+                  "$ref": "#/$defs/flag",
+                  "description": "Cap each class where it meets the volume's faces; default true."
+                },
+                "background": {
+                  "type": "integer",
+                  "description": "The label of no class, which gets no surface; default 255."
+                },
+                "labels": {
+                  "anyOf": [{"type": "integer"}, {"type": "array", "items": {"type": "integer"}}],
+                  "description": "Only these labels get a surface; default none (every label but the background)."
+                }
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "request": {
+          "$ref": "#/$defs/string",
+          "description": "grid.request: one command the grid runs once its volume is there (segment, tile, step <n>, trace <iso> ..., select_all, ...)."
+        },
+        "objects": {
+          "type": "array",
+          "description": "grid.objects: the contour objects the grid starts with, seeded while it has none.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/scalar",
+                "description": "The object's name (a row without one is skipped)."
+              },
+              "color": {
+                "anyOf": [{"$ref": "#/$defs/rgb"}, {"$ref": "#/$defs/string"}],
+                "description": "[r, g, b] or \"r,g,b\", each 0..1; default the palette's colour for its row."
+              },
+              "interpolation": {
+                "enum": ["linear", "spline"],
+                "description": "How its curves draw between control points; default linear."
+              },
+              "samples": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Points per span of a spline; default 5."
+              },
+              "visible": {"$ref": "#/$defs/flag", "description": "Whether its curves draw; default true."}
+            },
+            "required": ["name"],
+            "patternProperties": {"^x-": true},
+            "additionalProperties": false
+          }
+        },
+        "contours": {
+          "type": "object",
+          "description": "grid.contour.source: contours the app holds, { data: <name>, item } (item contours by default) or { state: <key> }; they replace the grid's each time they change.",
+          "properties": {
+            "data": {"$ref": "#/$defs/string", "description": "A data: entry."},
+            "item": {"$ref": "#/$defs/string", "description": "The entry's output; default contours."},
+            "state": {"$ref": "#/$defs/string", "description": "A state key whose data channel holds them."}
+          },
+          "anyOf": [{"required": ["data"]}, {"required": ["state"]}],
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "contour": {
+          "type": "object",
+          "description": "grid.contour.*: cvc::volume_grid_contour_params, how the contours draw and edit.",
+          "properties": {
+            "show": {"$ref": "#/$defs/flag", "description": "Draw the curves on the slices; default true."},
+            "control_points": {
+              "$ref": "#/$defs/flag",
+              "description": "Draw the curves' control points; default true."
+            },
+            "point_size": {
+              "type": "number",
+              "description": "A control point's radius, in voxels (0.1..10); default 0.6."
+            },
+            "line_width": {"type": "number", "description": "The curves' width, in pixels (0.5..20); default 2."},
+            "snap": {
+              "$ref": "#/$defs/flag",
+              "description": "Put new and moved points on voxel centres; default false."
+            },
+            "show_3d": {
+              "$ref": "#/$defs/flag",
+              "description": "Draw every slice's curves in the 3D view; default true."
+            },
+            "show_surfaces": {
+              "$ref": "#/$defs/flag",
+              "description": "Draw the tiled surfaces in the 3D view; default true."
+            },
+            "surface_opacity": {"type": "number", "description": "The tiled surfaces' opacity (0..1); default 1."},
+            "auto_tile": {
+              "$ref": "#/$defs/flag",
+              "description": "Tile each time the contours are replaced or traced; default false."
+            },
+            "source": {
+              "$ref": "#/$defs/string",
+              "description": "A state key whose data channel holds contours, followed; contours: also sets it."
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "tile": {
+          "type": "object",
+          "description": "grid.tile.*: cvc::tile_params, the contour tiler's parameters (lengths in object units).",
+          "properties": {
+            "collinear_epsilon": {
+              "type": "number",
+              "description": "A vertex whose triangle with its neighbours has at most this area is dropped (world^2); default 0."
+            },
+            "curation_delta": {
+              "type": "number",
+              "description": "The least distance kept between contours of one slice (0: no curation); default 1e-8."
+            },
+            "remove_intersections": {
+              "$ref": "#/$defs/flag",
+              "description": "Remove intersections between different components' tiles (needs curation_delta > 0); default false."
+            },
+            "correspondence_overlap": {
+              "type": "number",
+              "description": "Crossing contours of consecutive slices correspond only above this overlap area (negative: any); default -1."
+            },
+            "include": {
+              "$ref": "#/$defs/strings",
+              "description": "Components tiled, as regular expressions on the name; default every one."
+            },
+            "exclude": {
+              "$ref": "#/$defs/strings",
+              "description": "Components not tiled, as regular expressions; default none."
+            },
+            "z_first": {
+              "type": "integer",
+              "description": "The first slice index tiled (-1: the stack's first); default -1."
+            },
+            "z_last": {
+              "type": "integer",
+              "description": "The last slice index tiled (-1: the stack's last); default -1."
+            },
+            "cap_ends": {
+              "$ref": "#/$defs/flag",
+              "description": "Close every component beyond each end of the slice range; default true."
+            },
+            "color": {
+              "anyOf": [{"$ref": "#/$defs/rgb"}, {"$ref": "#/$defs/string"}],
+              "description": "One colour [r, g, b] for every surface; default empty (each component's)."
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "transfer_function": {
+          "$ref": "#/$defs/transfer_function",
+          "description": "The model <node>.transfer_function starts as, colouring all three planes: preset: (grayscale by default) and the model's keys over it."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_volume_render": {
+      "type": "object",
+      "description": "type: volume_render: one volume the app holds, drawn by the renderer <node>.renderer picks (VTK's GPU mapper, libcvc's raycaster or texture slices), switchable while the document runs, through one transfer function (cvcGL volume_render_nodes.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "renderer": {
+          "enum": ["vtk", "volren", "volslice", "none"],
+          "description": "Seeds <node>.renderer: vtk (VTK's GPU mapper), volren (libcvc's raycaster), volslice (view-aligned texture slices) or none (nothing drawn); default vtk."
+        },
+        "transfer_function": {
+          "$ref": "#/$defs/transfer_function",
+          "description": "The model <node>.transfer_function starts as, bound to whichever renderer draws: preset: (grayscale by default) and the model's keys over it."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_volume_slice": {
+      "type": "object",
+      "description": "type: volume_slice: one axis-aligned plane of a volume, a textured quad coloured through the node's transfer function; its children draw on top as overlays (cvcGL volume_slice_nodes.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "axis": {
+          "anyOf": [
+            {"enum": [0, 1, 2]},
+            {
+              "type": "string",
+              "pattern": "^\\s*([XxYyZz012]|[Xx][YyZz]|[Yy][XxZz]|[Zz][XxYy])\\s*$"
+            }
+          ],
+          "$comment": "parse_slice_axis: case-insensitive x|y|z, 0|1|2, or a view's name (xy/yx = z, xz/zx = y, zy/yz = x).",
+          "description": "slice.axis: the axis the plane looks down: x, y or z (or 0, 1, 2, or a view's name: xy for z, xz for y, zy for x); default z."
+        },
+        "index": {
+          "type": "integer",
+          "description": "slice.index: the plane's number along the axis, from 0; -1 (the default) is the middle one."
+        },
+        "filter": {
+          "enum": ["nearest", "linear"],
+          "description": "slice.filter: nearest draws each voxel as a square, linear blends between voxel centres; default nearest."
+        },
+        "opaque": {
+          "$ref": "#/$defs/flag",
+          "description": "slice.opaque: every voxel at full opacity; off takes the opacity from the transfer function; default true."
+        },
+        "overlay_offset": {
+          "type": "number",
+          "description": "slice.overlay_offset: how far back in depth the plane draws (polygon-offset units), so overlays in its plane stay on top; default 2."
+        },
+        "volume_of": {
+          "$ref": "#/$defs/scalar",
+          "description": "In place of source:, the id of a volume_slice node realized before this one: another plane of its volume, through its transfer function."
+        },
+        "region_reads": {
+          "enum": ["auto", "true", "false", true, false],
+          "description": "With source: { file }: auto (the default) reads a file of more than 64 Mi voxels one plane at a time, true always, false never; other sources ignore it with a warning."
+        },
+        "transfer_function": {
+          "$ref": "#/$defs/transfer_function",
+          "description": "The model <node>.transfer_function starts as: preset: (grayscale by default) and the model's keys over it; ignored with volume_of:."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_water": {
+      "type": "object",
+      "description": "type: water: the GPU FFT sea over everything below level on a ground (world: a generated_world, or ground: a height-field node): three wind cascades and a swell following the coast, foam, the swash on the beach and optional spray. With body: it is also one fluid field in the scene's physics world, the same sea on the CPU (cvcGL water_node.cpp; core scene_water.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "ground": {
+          "$ref": "#/$defs/scalar",
+          "description": "The id of the generated_world or height-field node whose ground it fills; used in place of world: when given."
+        },
+        "level": {"type": "number", "description": "m: the still-water level; default 0."},
+        "outer": {
+          "type": "number",
+          "description": "m the sea goes past the ground's rim when the whole rim is under water; default 6000."
+        },
+        "swash": {
+          "type": "number",
+          "description": "0 leaves the swash on the beach out of the drawing and the physics sea; default 1."
+        },
+        "wind_speed": {
+          "type": "number",
+          "description": "m/s: its own wind, seeds water.wind_speed (used only without a scene wind); default 9."
+        },
+        "wind_dir": {
+          "type": "number",
+          "description": "Degrees, the way the waves travel from +x toward +y; seeds water.wind_dir; default 30."
+        },
+        "gustiness": {
+          "type": "number",
+          "description": "The gusts' strength; seeds water.gustiness; default 0.25."
+        },
+        "fetch": {
+          "type": "number",
+          "description": "m: the open sea's fetch; seeds water.fetch; default 120000 (at least 400)."
+        },
+        "lee": {
+          "type": "number",
+          "description": "0: every cascade at full height (no fetch and lee); seeds water.lee; default 1."
+        },
+        "sea_lag": {
+          "type": "number",
+          "description": "s: the time constant the sea's wind follows the wind with; seeds water.sea_lag; default 20."
+        },
+        "sea_fade": {
+          "type": "number",
+          "description": "s: a new sea state crossfades in over this; seeds water.sea_fade; default 4."
+        },
+        "current": {
+          "type": "number",
+          "description": "m/s: the current's RMS speed; seeds water.current; default 0 (none)."
+        },
+        "chop": {
+          "type": "number",
+          "description": "The cascades' sideways moves; seeds water.chop; default 1.15."
+        },
+        "wave_amp": {
+          "type": "number",
+          "description": "A height scale on the cascades (not the swell); seeds water.wave_amp; default 1."
+        },
+        "shore_fade": {
+          "type": "number",
+          "description": "m: the most depth a cascade fades over toward the shore; seeds water.shore_fade; default 3 (at least 0.05)."
+        },
+        "swell_height": {
+          "type": "number",
+          "description": "m: the swell's deep-water significant height; seeds water.swell_height; default 0 (no swell)."
+        },
+        "swell_period": {
+          "type": "number",
+          "description": "s: the swell's period; seeds water.swell_period; default 10 (at least 3)."
+        },
+        "swell_dir": {
+          "type": "number",
+          "description": "Degrees, the way the swell travels from +x toward +y; seeds water.swell_dir; default 200."
+        },
+        "wake_push": {
+          "type": "number",
+          "description": "1: the waves floating bodies make push the other bodies (physics); seeds water.wake_push; default 0."
+        },
+        "wake_push_cells": {
+          "type": "number",
+          "description": "The physics wake window's cells a side, taken to the nearest power of two in 8..128; default 64."
+        },
+        "wake_push_cell": {
+          "type": "number",
+          "description": "m: the physics wake window's cell, 0.05..100; default 1."
+        },
+        "wake_push_depth": {
+          "type": "number",
+          "description": "m: the physics wake's water depth, at most 10000; default 0 (deep water)."
+        },
+        "sea_threading": {
+          "enum": ["automatic", "cooperative", "threaded", "frame"],
+          "description": "While the scene has storms, how a sea keyframe is built: automatic (the default: off the frame, threaded where there are threads), cooperative (a slice a frame), threaded, or frame (in the frame)."
+        },
+        "near": {
+          "type": "number",
+          "description": "m: the near grid's half-width around the camera; default 192 (at least 16)."
+        },
+        "cells": {"type": "number", "description": "The near grid's vertices a side, 16..512; default 192."},
+        "far_cells": {"type": "number", "description": "The far grid's vertices a side, 2..1024; default 160."},
+        "foam_bias": {
+          "type": "number",
+          "description": "0 or above fixes the whitecaps' threshold; seeds water.foam_bias; default -1 (found from the wind)."
+        },
+        "whitecaps": {
+          "type": "number",
+          "description": "Scales the whitecaps' and foam's cover; seeds water.whitecaps; default 1."
+        },
+        "foam_ramp": {"type": "number", "description": "Seeds water.foam_ramp, the foam's ramp; default 0.1."},
+        "foam_fray": {
+          "type": "number",
+          "description": "Seeds water.foam_fray, the foam's fraying; default 0.12."
+        },
+        "foam_decay": {
+          "type": "number",
+          "description": "s: the persistent foam's e-folding time; seeds water.foam_decay; default 2.5 (0: the whitecaps alone)."
+        },
+        "shore_foam": {
+          "type": "number",
+          "description": "The foam band at the waterline and the swash's foam; seeds water.shore_foam; default 1."
+        },
+        "wake": {
+          "type": "number",
+          "description": "0 turns the drawn wake window off; seeds water.wake; default 1."
+        },
+        "wake_foam": {
+          "type": "number",
+          "description": "The drawn wake's foam; seeds water.wake_foam; default 0.35."
+        },
+        "lod_foam": {
+          "type": "number",
+          "description": "m: the foam keeps its detail within this; seeds water.lod_foam; default 150."
+        },
+        "lod_shade": {
+          "type": "number",
+          "description": "m: the full shading's reach; seeds water.lod_shade; default 1500."
+        },
+        "lod_waves": {
+          "type": "number",
+          "description": "m: the short cascade fades out by this; seeds water.lod_waves; default 150."
+        },
+        "quality": {
+          "type": "number",
+          "description": "Seeds water.quality: -1 follows the scene's adaptive quality, 0..4 holds that tier; default -1."
+        },
+        "spray": {
+          "type": "number",
+          "description": "The wind-blown spray's strength (1: all of it); seeds water.spray; default 0 (off)."
+        },
+        "lod_spray": {
+          "type": "number",
+          "description": "m: how far from the camera the spray reaches; seeds water.lod_spray; default 160."
+        },
+        "spray_count": {
+          "type": "number",
+          "description": "The spray mesh's particles, 0..65536 (0: no spray mesh); default 8000."
+        },
+        "keys": {
+          "$ref": "#/$defs/string",
+          "description": "The root of its keys in place of water (water.chop is <keys>.chop); default water."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_wave_sea": {
+      "type": "object",
+      "description": "type: wave_sea: a water-depth volume of travelling waves (cvc::lsys::sea_field) over a ground node's terrain, filled again each frame so the sea rolls. Its props seed the sea.* keys sea_controls drives live (cvcGL lsystem_nodes.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "ground": {
+          "$ref": "#/$defs/scalar",
+          "description": "The id of the heightfield node the water sits on; default terrain. Without one, a flat floor 20 m under sea_level."
+        },
+        "half": {"type": "number", "description": "m: the sea's half-extent in x and y; default 120."},
+        "sea_level": {
+          "type": "number",
+          "description": "m: the still-water level; seeds sea.sea_level; default 0."
+        },
+        "wave_amp": {
+          "type": "number",
+          "description": "m: the waves' amplitude; seeds sea.wave_amp; default 2.4."
+        },
+        "keys": {
+          "$ref": "#/$defs/string",
+          "description": "The root of its keys in place of sea (sea.wave_amp is <keys>.wave_amp); default sea."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_weather": {
+      "type": "object",
+      "description": "type: weather: the scene's weather model, storm cells on a hashed schedule and authored events over the ground's extent; it drives a cloud_sky's storms, deck top and darkness, draws the rain's streaks and the lightning's bolt, and sets the wet ground's friction and the storms' gust fronts (cvcGL weather_node.cpp; core scene_weather.cpp).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "ground": {
+          "$ref": "#/$defs/scalar",
+          "description": "The id of the height-field node whose extent the storms serve; default world. Without its height field (or with area given), area around cx, cy."
+        },
+        "area": {
+          "type": "number",
+          "description": "m: the half-width of the area the storms serve, around cx, cy, in place of the ground's box; default 600 (at least 1)."
+        },
+        "cx": {
+          "type": "number",
+          "description": "m: the area's centre x, when area is given or there is no ground; default 0."
+        },
+        "cy": {
+          "type": "number",
+          "description": "m: the area's centre y, when area is given or there is no ground; default 0."
+        },
+        "sky": {
+          "$ref": "#/$defs/string",
+          "description": "The key root of the cloud_sky it drives; default sky; \"\" drives none."
+        },
+        "seed": {"type": "number", "description": "The schedule's seed (a whole number); default 1."},
+        "interval": {
+          "type": "number",
+          "description": "Weather seconds per schedule slot; default 3600 (at least 1)."
+        },
+        "chance": {
+          "type": "number",
+          "description": "The share of slots that hold a storm, 0..1; default 0.5 (0: authored storms only)."
+        },
+        "quiet": {
+          "type": "number",
+          "description": "Weather seconds before the first scheduled storm; default 600."
+        },
+        "life_min": {
+          "type": "number",
+          "description": "A storm's shortest life, weather seconds; default 1200 (at least 1)."
+        },
+        "life_max": {
+          "type": "number",
+          "description": "A storm's longest life, weather seconds; default 3600 (at least life_min)."
+        },
+        "growth": {"type": "number", "description": "The share of a life spent growing, 0..1; default 0.3."},
+        "decay": {
+          "type": "number",
+          "description": "The share of a life spent decaying, 0..1 - growth; default 0.35."
+        },
+        "radius_min": {
+          "type": "number",
+          "description": "m: a storm cell's smallest radius at maturity; default 1500 (at least 1)."
+        },
+        "radius_max": {
+          "type": "number",
+          "description": "m: a storm cell's largest radius at maturity; default 3000 (at least radius_min)."
+        },
+        "peak_min": {"type": "number", "description": "A storm's lowest peak intensity, 0..1; default 0.75."},
+        "peak_max": {
+          "type": "number",
+          "description": "A storm's highest peak intensity, peak_min..1; default 1."
+        },
+        "miss": {
+          "type": "number",
+          "description": "How far to the side of the area's centre a storm passes, in half-widths; default 0.5."
+        },
+        "rain_onset": {"type": "number", "description": "The intensity rain starts at, 0..0.999; default 0.35."},
+        "rain_max": {"type": "number", "description": "mm/h of rain at full intensity; default 50."},
+        "calm": {
+          "type": "number",
+          "description": "A calm event's fade, weather seconds; default 300 (at least 1)."
+        },
+        "flash_rate": {
+          "type": "number",
+          "description": "Lightning strikes per weather second at full intensity; default 0.05."
+        },
+        "flash_onset": {
+          "type": "number",
+          "description": "The share of its peak a storm strikes from, 0..0.999; default 0.55."
+        },
+        "ground_share": {
+          "type": "number",
+          "description": "The share of strikes that reach the ground, 0..1; default 0.6."
+        },
+        "gust_front": {
+          "type": "number",
+          "description": "m/s: a full cell's gust front at its edge; seeds weather.gust_front; default 12 (0: none)."
+        },
+        "front_ahead": {
+          "type": "number",
+          "description": "How far the front's edge is ahead of the cell along its motion, in its radii; default 1.5."
+        },
+        "front_behind": {
+          "type": "number",
+          "description": "How far the front's edge is behind the cell, in its radii; default 0.9."
+        },
+        "front_width": {
+          "type": "number",
+          "description": "How far past its edge the front dies away, in that distance; default 0.6."
+        },
+        "time_scale": {
+          "type": "number",
+          "description": "Weather seconds per world second; seeds weather.time_scale; default 1."
+        },
+        "soak": {
+          "type": "number",
+          "description": "Weather seconds of rain that soak the ground; default 300 (at least 1)."
+        },
+        "dry": {
+          "type": "number",
+          "description": "Weather seconds the ground takes to dry by 1/e; default 900 (at least 1)."
+        },
+        "events": {
+          "$ref": "#/$defs/string",
+          "description": "Authored events as weather.events text (\"storm t=120 r=2000; steer t=300 speed=4 az=135; rate t=0 scale=30; calm t=900\"); seeds weather.events; default none."
+        },
+        "friction": {
+          "type": "number",
+          "description": "0: the rain leaves the physics world's friction alone; seeds weather.friction; default 1."
+        },
+        "storm_top": {
+          "type": "number",
+          "description": "m: the cloud deck's top in a full storm (sky.top); default 3200."
+        },
+        "storm_base": {
+          "type": "number",
+          "description": "m: the cloud deck's base in a full storm; unset, the base stays put."
+        },
+        "darkness": {
+          "type": "number",
+          "description": "The deck's darkness with a storm in view, 0..1; default 0.6."
+        },
+        "reach": {"type": "number", "description": "m past a storm's edge the deck feels it; default 4000."},
+        "rain_quality": {
+          "type": "number",
+          "description": "The share of the streaks a downpour draws, 0..1; seeds weather.rain_quality; default 1."
+        },
+        "rain_count": {
+          "type": "number",
+          "description": "The rain mesh's drops, 0..65536 (0: no streaks); default 12000."
+        },
+        "lightning": {
+          "type": "number",
+          "description": "The bolt's and the flash's strength; seeds weather.lightning; default 1."
+        },
+        "keys": {
+          "$ref": "#/$defs/string",
+          "description": "The root of its keys in place of weather (weather.events is <keys>.events); default weather."
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "data_generate": {
+      "description": "A dataset's generator's params: its entry (p_<generator>) when the schema has one; any map otherwise. A host's register_custom_schema adds or replaces an entry (docs/ARIADNE.md §14.5).",
+      "allOf": [
+        {
+          "if": {"required": ["generate"], "properties": {"generate": {"const": "generated_world"}}},
+          "then": {"properties": {"params": {"$ref": "#/$defs/p_generated_world"}}}
+        },
+        {
+          "if": {"required": ["generate"], "properties": {"generate": {"const": "sdf"}}},
+          "then": {"properties": {"params": {"$ref": "#/$defs/p_sdf"}}}
+        },
+        {
+          "if": {"required": ["generate"], "properties": {"generate": {"const": "mesh"}}},
+          "then": {"properties": {"params": {"$ref": "#/$defs/p_mesh"}}}
+        },
+        {
+          "if": {"properties": {"generate": {"not": {"enum": ["generated_world", "sdf", "mesh"]}}}},
+          "then": {}
+        }
+      ]
+    },
+    "p_generated_world": {
+      "type": "object",
+      "description": "generate: generated_world's params: cvc::world::generated_world_params' fields by name (any left out the defaults), and a building library (scene_generated_world.cpp).",
+      "properties": {
+        "seed": {"type": "integer", "description": "The world's seed (default 5)."},
+        "half_m": {
+          "type": "number",
+          "description": "Half the world's side, m: it spans [-half_m, half_m]^2 (default 600)."
+        },
+        "trees": {"type": "integer", "description": "Trees planted (default 500)."},
+        "rocks": {"type": "integer", "description": "Rocks placed (default 90)."},
+        "buildings": {"type": "integer", "description": "The most buildings the city builds (default 110)."},
+        "tree_gen": {"type": "integer", "description": "L-system generations of each tree (default 5)."},
+        "amp_m": {"type": "number", "description": "The relief's amplitude, m (default 90)."},
+        "water_level_m": {
+          "type": "number",
+          "description": "The water surface over sea level (0 m, the shoreline every relief is laid against), m (default 0)."
+        },
+        "preset": {
+          "type": "integer",
+          "description": "world_preset: a preset quick-sets trees, rocks, buildings, amp_m and water_level_m first; island also shapes the relief (default 0)."
+        },
+        "ontology": {"type": "integer", "description": "world_ontology_name's index (default 0)."},
+        "cell_m": {"type": "number", "description": "The terrain mesh's target cell size, m (default 5)."},
+        "max_terrain_n": {
+          "type": "integer",
+          "description": "The terrain's samples per side are capped at this (default 2049)."
+        },
+        "raster_n": {
+          "type": "integer",
+          "description": "The material raster's cells per side (default 385; capped by the terrain's)."
+        },
+        "waterline_sliver_m": {
+          "type": "number",
+          "description": "A dry ridge one sample wide and less than this over the water is lowered under it, m (default 0.5; 0 keeps them)."
+        },
+        "terrain": {
+          "$ref": "#/$defs/string",
+          "description": "The terrain generator: fbm (the default), dem, or one the app registered."
+        },
+        "city": {
+          "$ref": "#/$defs/string",
+          "description": "The city generator: districts (the default), none, or one the app registered."
+        },
+        "terrain_file": {"$ref": "#/$defs/string", "description": "dem's elevation .npy, relative to the document."},
+        "edge": {
+          "type": "integer",
+          "description": "world_edge: walls, a shore and the sea, or nothing at the world's edge (default 0)."
+        },
+        "theme": {
+          "$ref": "#/$defs/string",
+          "description": "The world theme (find_world_theme): which models the city builds and which trees it plants; none by default."
+        },
+        "building_library": {
+          "$ref": "#/$defs/string",
+          "description": "A building library's URI, relative to the document: the city builds its lots from it."
+        }
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "p_sdf": {
+      "type": "object",
+      "description": "generate: sdf's params (cvcGL hosts): a mesh's signed distance field, as volume (scene_realize.cpp).",
+      "properties": {
+        "mesh": {
+          "$ref": "#/$defs/string",
+          "description": "The mesh: a mesh URI (stanford.bunny) or a file beside the document. Required."
+        },
+        "dim": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 1024,
+          "description": "The volume's samples per side (default 64)."
+        },
+        "algorithm": {
+          "enum": ["v1", "v2", "igl"],
+          "description": "The distance algorithm (default v2; igl only in a build with libigl)."
+        },
+        "fit": {
+          "type": "object",
+          "description": "Stand the mesh on the ground first, as a node's fit: does.",
+          "properties": {
+            "height": {"type": "number", "description": "Its tallest extent after (default 1)."},
+            "up": {"enum": ["x", "y", "z"], "description": "The mesh's own up axis (default z)."},
+            "flip": {"$ref": "#/$defs/flag", "description": "A half turn about x first (default false)."}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "required": ["mesh"],
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "p_mesh": {
+      "type": "object",
+      "description": "generate: mesh's params (cvcGL hosts): a mesh, as geometry, decimated or not (scene_realize.cpp).",
+      "properties": {
+        "mesh": {
+          "$ref": "#/$defs/string",
+          "description": "The mesh: a mesh URI (stanford.bunny) or a file beside the document. Required."
+        },
+        "triangles": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Decimate it to at most this many triangles with cvc::simplify (default 0: as it is)."
+        },
+        "fit": {
+          "type": "object",
+          "description": "Stand the mesh on the ground first, as a node's fit: does.",
+          "properties": {
+            "height": {"type": "number", "description": "Its tallest extent after (default 1)."},
+            "up": {"enum": ["x", "y", "z"], "description": "The mesh's own up axis (default z)."},
+            "flip": {"$ref": "#/$defs/flag", "description": "A half turn about x first (default false)."}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "required": ["mesh"],
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
     },
     "light": {
       "type": "object",

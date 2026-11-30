@@ -130,9 +130,120 @@ TEST(AriSchema, EveryBuiltinWidgetTypeHasItsSchema) {
   }
   EXPECT_EQ(chain, types)
       << "short_widget's chain is not the loader's order (builtin_widget_types)";
+  std::set<std::string> custom;
+  for (const njson &e : defs["custom_widget"]["allOf"])
+    if (e["if"]["properties"]["type"].contains("const"))
+      custom.insert(e["if"]["properties"]["type"]["const"].get<std::string>());
   for (const auto &kv : defs.items())
     if (kv.key().rfind("w_", 0) == 0 && kv.key() != "w_custom")
-      EXPECT_TRUE(is_builtin_widget_type(kv.key().substr(2))) << kv.key();
+      EXPECT_TRUE(is_builtin_widget_type(kv.key().substr(2)) || custom.count(kv.key().substr(2)))
+          << kv.key() << " is neither a built-in type nor in custom_widget";
+}
+
+namespace {
+// A dispatch (node_typed, custom_widget): an allOf of {if: type is T, then: <prefix>T} cases, one
+// for each type in `entries`, then the open fallback for every other type.
+void check_dispatch(const njson &defs, const std::string &dispatch, const std::string &prefix,
+                    const std::string &fallback, const std::set<std::string> &entries) {
+  const njson &cases = defs[dispatch]["allOf"];
+  ASSERT_TRUE(cases.is_array() && !cases.empty()) << dispatch;
+  std::set<std::string> typed;
+  for (std::size_t i = 0; i + 1 < cases.size(); ++i) {
+    const std::string t = cases[i]["if"]["properties"]["type"].value("const", std::string());
+    typed.insert(t);
+    EXPECT_EQ(cases[i]["then"], (njson{{"$ref", "#/$defs/" + prefix + t}}))
+        << dispatch << ": " << t;
+  }
+  EXPECT_EQ(typed, entries) << dispatch << "'s cases are not the " << prefix << "* entries";
+  const njson &last = cases.back();
+  EXPECT_EQ(last["then"], (njson{{"$ref", "#/$defs/" + fallback}})) << dispatch;
+  std::set<std::string> excluded;
+  for (const njson &t : last["if"]["properties"]["type"]["not"]["enum"])
+    excluded.insert(t.get<std::string>());
+  EXPECT_EQ(excluded, typed) << dispatch << "'s fallback does not leave out exactly its cases";
+}
+} // namespace
+
+// §14.5 each custom node type the schema has an entry for (n_<type>, a type libcvc bundles) is
+// closed over its own keys, the shared ones (node_custom's, by reference and by the one pattern)
+// and x-, and lists no shared key as its own; node_typed dispatches each type to its entry and
+// every other to node_custom. The custom widget types' entries (w_<type>) likewise in
+// custom_widget (EveryWidgetTakesTheSharedKeys checks their shape).
+TEST(AriSchema, EveryCustomTypeEntryIsDispatchedToAndTakesTheSharedKeys) {
+  const njson s = schema();
+  const njson &defs = s["$defs"];
+  std::set<std::string> shared;
+  for (const auto &kv : defs["node_custom"]["properties"].items())
+    shared.insert(kv.key());
+  std::set<std::string> nodes, widgets;
+  for (const auto &kv : defs.items()) {
+    const std::string &k = kv.key();
+    if (k.rfind("w_", 0) == 0 && k != "w_custom" && !is_builtin_widget_type(k.substr(2)))
+      widgets.insert(k.substr(2));
+    if (k.rfind("n_", 0) != 0)
+      continue;
+    nodes.insert(k.substr(2));
+    const njson &n = kv.value();
+    EXPECT_EQ(n.value("additionalProperties", true), false) << k << " is not closed";
+    EXPECT_EQ(n["allOf"][0], (njson{{"$ref", "#/$defs/node_custom"}})) << k;
+    std::set<std::string> names;
+    bool ext = false;
+    for (const auto &p : n["patternProperties"].items()) {
+      if (p.key() == "^x-")
+        ext = true;
+      else
+        names = alternatives(p.key());
+    }
+    EXPECT_TRUE(ext) << k << " takes no x- keys";
+    EXPECT_EQ(names, shared) << k << "'s shared keys are not node_custom's";
+    for (const auto &p : n["properties"].items())
+      EXPECT_FALSE(shared.count(p.key())) << k << " lists the shared key " << p.key();
+  }
+  EXPECT_FALSE(nodes.empty());
+  check_dispatch(defs, "node_typed", "n_", "node_custom", nodes);
+  check_dispatch(defs, "custom_widget", "w_", "w_custom", widgets);
+  for (const std::string &t : builtin_scene_node_types())
+    EXPECT_FALSE(nodes.count(t)) << t << " is built in";
+}
+
+// Each bundled data generator's params (p_<generator>) are closed, with x- keys; data_generate
+// holds a dataset's params: to its generator's entry, and leaves any other generator's open.
+TEST(AriSchema, EveryGeneratorEntryIsDispatchedTo) {
+  const njson s = schema();
+  const njson &defs = s["$defs"];
+  std::set<std::string> entries, cased;
+  for (const auto &kv : defs.items()) {
+    if (kv.key().rfind("p_", 0) != 0)
+      continue;
+    entries.insert(kv.key().substr(2));
+    EXPECT_EQ(kv.value().value("additionalProperties", true), false) << kv.key();
+    EXPECT_TRUE(kv.value()["patternProperties"].contains("^x-")) << kv.key();
+  }
+  const njson &cases = defs["data_generate"]["allOf"];
+  ASSERT_GE(cases.size(), 2u);
+  for (std::size_t i = 0; i + 1 < cases.size(); ++i) {
+    const std::string g = cases[i]["if"]["properties"]["generate"].value("const", std::string());
+    cased.insert(g);
+    EXPECT_EQ(cases[i]["if"]["required"], njson::array({"generate"})) << g;
+    EXPECT_EQ(cases[i]["then"]["properties"]["params"], (njson{{"$ref", "#/$defs/p_" + g}})) << g;
+  }
+  EXPECT_EQ(cased, entries);
+  std::set<std::string> excluded;
+  for (const njson &g : cases.back()["if"]["properties"]["generate"]["not"]["enum"])
+    excluded.insert(g.get<std::string>());
+  EXPECT_EQ(excluded, entries);
+  EXPECT_TRUE(entries.count("generated_world") && entries.count("sdf") && entries.count("mesh"));
+}
+
+// The built-in node types (builtin_scene_node_types) are the ones the schema's node takes to
+// node_builtin.
+TEST(AriSchema, TheBuiltinNodeTypesAreTheSchemas) {
+  const njson s = schema();
+  std::set<std::string> in_schema;
+  for (const njson &t : s["$defs"]["node"]["if"]["anyOf"][1]["properties"]["type"]["enum"])
+    in_schema.insert(t.get<std::string>());
+  const std::vector<std::string> builtin = builtin_scene_node_types();
+  EXPECT_EQ(in_schema, std::set<std::string>(builtin.begin(), builtin.end()));
 }
 
 // Each widget type's schema is closed over its own keys, the shared ones (widget_common) and x-.
@@ -257,16 +368,32 @@ const Mistake kMistakes[] = {
     {"a table's cells: that is not a list",
      "windows:\n  - window: W\n    children:\n      - type: table\n        cells: {text: a}\n",
      "/windows/0/children/0/cells", "a map is the wrong type here", 5, 16},
+    // §14.5 the custom types libcvc bundles have their entries
+    {"a misspelt key on a bundled node type",
+     "scene:\n  nodes:\n    - node: w\n      type: water\n      swell_heigth: 2\n",
+     "/scene/nodes/0", "unknown key 'swell_heigth'", 5, 7},
+    {"a bundled node type's value not in the list",
+     "scene:\n  nodes:\n    - node: b\n      type: boat\n      preset: canoe\n",
+     "/scene/nodes/0/preset", "'canoe' is not one of the values this key takes", 5, 15},
+    {"a misspelt key on a bundled widget type",
+     "windows:\n  - window: W\n    children:\n      - type: viewport\n        heigth: 200\n",
+     "/windows/0/children/0", "unknown key 'heigth'", 5, 9},
+    {"a misspelt param of a bundled generator",
+     "data:\n  head:\n    generate: sdf\n    params:\n      mesh: stanford.bunny\n      dimm: 64\n",
+     "/data/head/params", "unknown key 'dimm'", 6, 7},
+    {"a generator's params without the one it needs",
+     "data:\n  head:\n    generate: mesh\n    params:\n      triangles: 100\n", "/data/head/params",
+     "missing key 'mesh'", 0, 0},
 };
 
 const char *const kValid[] = {
     // x- keys are anyone's, anywhere
     "windows:\n  - window: W\n    x-layout-note: hi\n    children:\n      - slider_int: N\n        "
     "bind: n\n        x-note: hi\nx-tooling: {a: 1}\n",
-    // a custom widget's and a custom node's own keys are theirs
+    // the own keys of a custom widget or node type the schema has no entry for are theirs
     "windows:\n  - window: W\n    children:\n      - type: gauge\n        gauge: 0.8\n        "
     "needle: red\n",
-    "scene:\n  nodes:\n    - node: f\n      type: forest_trees\n      count: 30\n",
+    "scene:\n  nodes:\n    - node: f\n      type: hedge_rows\n      count: 30\n",
     // a type key that is another type's field (a progress's caption), or no label at all
     "windows:\n  - window: W\n    children:\n      - progress: P\n        bind: p\n        "
     "overlay: '50%'\n",
@@ -373,6 +500,266 @@ TEST(AriSchema, ARegisteredOrDeclaredBlockIsAllowed) {
   const ValidationResult declared =
       validate_string(other, "customs:\n  - block: theme\ntheme: {name: midnight}\n");
   EXPECT_TRUE(declared.ok()) << all_issues(declared.issues);
+}
+
+namespace {
+// The one issue `v` has, or a failure.
+SchemaIssue only_issue(const ValidationResult &v) {
+  EXPECT_TRUE(v.checked) << v.error;
+  EXPECT_EQ(v.issues.size(), 1u) << all_issues(v.issues);
+  return v.issues.empty() ? SchemaIssue() : v.issues[0];
+}
+} // namespace
+
+// §14.1 meta: schema: is the schema version a document is written to: 1, or none, loads; one this
+// build does not have refuses the load, a load:ed fragment's too, and is a schema issue.
+TEST(AriSchema, ASchemaVersionThisBuildLacksIsRefused) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  ASSERT_EQ(kAriSchemaVersion, 1);
+  cvc::app app;
+  const LoadResult one = load_string(app, "meta: {min_libcvc: 0.0.0, schema: 1}\nwindows: []\n");
+  EXPECT_TRUE(one.ok) << one.error;
+  EXPECT_EQ(one.meta.schema, "1");
+  const LoadResult two = load_string(app, "meta: {min_libcvc: 0.0.0, schema: 2}\nwindows: []\n");
+  EXPECT_FALSE(two.ok);
+  EXPECT_NE(two.error.find("schema version 2 but this build has version 1"), std::string::npos)
+      << two.error;
+  if (have_jsonschema()) {
+    const SchemaIssue i =
+        only_issue(validate_string(app, "meta: {min_libcvc: 0.0.0, schema: 2}\nwindows: []\n"));
+    EXPECT_EQ(i.pointer, "/meta/schema");
+    EXPECT_EQ(i.message, "'2' is not one of the values this key takes");
+  }
+  const fs::path dir = fs::temp_directory_path() / "ari_schema_test_version";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  std::ofstream(dir / "frag.ari") << "meta: {min_libcvc: 0.0.0, schema: 2}\n"
+                                     "windows:\n  - window: F\n";
+  std::ofstream(dir / "main.ari") << "meta: {min_libcvc: 0.0.0}\n"
+                                     "windows:\n  - window: Main\n    children:\n"
+                                     "      - load: frag.ari\n";
+  const LoadResult r = load_file(app, (dir / "main.ari").string());
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(std::any_of(r.warnings.begin(), r.warnings.end(), [](const std::string &w) {
+    return w.find("schema version 2") != std::string::npos;
+  })) << ::testing::PrintToString(r.warnings);
+  fs::remove_all(dir);
+}
+
+// A prototype is checked as a node: by validate_* with the args it declares, and where a use:
+// expands it, with its args filled in, once for each set of args, its problems placed in the
+// prototype. A value only an instance's args make wrong is found at its use:'s expansion.
+TEST(AriSchema, PrototypesAreCheckedAsNodes) {
+  SKIP_WITHOUT_VALIDATOR();
+  cvc::app app;
+  const std::string misspelt = R"(prototypes:
+  lamp:
+    args: {h: "2"}
+    transform: {positon: [0, 0, "{h}"]}
+scene:
+  nodes:
+    - node: a
+      use: lamp
+    - node: b
+      use: lamp
+    - node: c
+      use: lamp
+      args: {h: "3"}
+)";
+  const SchemaIssue declared = only_issue(validate_string(app, misspelt));
+  EXPECT_EQ(declared.context, "prototype lamp");
+  EXPECT_EQ(declared.pointer, "/transform");
+  EXPECT_EQ(declared.message, "unknown key 'positon'");
+  EXPECT_EQ(declared.line, 4);
+  const LoadResult r = load_string(app, misspelt);
+  ASSERT_EQ(r.schema_issues.size(), 1u)
+      << "once, though three nodes use it" << all_issues(r.schema_issues);
+  EXPECT_EQ(r.schema_issues[0].context, "use lamp");
+  EXPECT_EQ(r.schema_issues[0].message, "unknown key 'positon'");
+  EXPECT_EQ(r.schema_issues[0].line, 4);
+
+  const std::string by_args = R"(prototypes:
+  lamp:
+    args: {shadow: "false"}
+    casts_shadow: "{shadow}"
+scene:
+  nodes:
+    - node: a
+      use: lamp
+      args: {shadow: maybe}
+)";
+  const ValidationResult v = validate_string(app, by_args);
+  EXPECT_TRUE(v.ok()) << "with the args it declares it is a node" << all_issues(v.issues);
+  const LoadResult maybe = load_string(app, by_args);
+  ASSERT_TRUE(maybe.ok) << maybe.error;
+  ASSERT_EQ(maybe.schema_issues.size(), 1u) << all_issues(maybe.schema_issues);
+  EXPECT_EQ(maybe.schema_issues[0].context, "use lamp");
+  EXPECT_EQ(maybe.schema_issues[0].pointer, "/casts_shadow");
+  EXPECT_EQ(maybe.schema_issues[0].message, "'maybe' is not any of the forms this key takes");
+  EXPECT_EQ(maybe.schema_issues[0].line, 4);
+}
+
+// ---- §14.5 custom types' schemas ----------------------------------------------------------------
+
+namespace {
+using CustomKind = CustomSchemaKind;
+
+std::string gauge_node(const std::string &own) {
+  return "scene:\n  nodes:\n    - node: g\n      type: gauge3d\n      transform: {position: [0, 0, "
+         "1]}\n      " +
+         own + "\n";
+}
+std::string gauge_widget(const std::string &own) {
+  return "windows:\n  - window: W\n    children:\n      - type: gauge\n        title: Fuel\n"
+         "        " +
+         own + "\n";
+}
+
+} // namespace
+
+// A custom node type's own keys are open until the app registers their schema; then a misspelt
+// key or a wrong value is found where it is, the shared keys (transform:) still pass, and an app
+// that did not register it goes on taking anything. The registration comes after a check, so the
+// app's compiled schema is rebuilt.
+TEST(AriSchema, ACustomNodeTypesSchemaChecksItsKeys) {
+  SKIP_WITHOUT_VALIDATOR();
+  cvc::app host, plain;
+  const std::string good = gauge_node("radius: 2"), typo = gauge_node("radiuss: 2"),
+                    wrong = gauge_node("radius: big");
+  EXPECT_TRUE(validate_string(host, typo).ok()) << "no schema yet: the type's keys are open";
+  EXPECT_EQ(register_custom_schema(host, CustomKind::Node, "gauge3d",
+                                   R"({"properties": {"radius": {"type": "number"}}})"),
+            "");
+  EXPECT_TRUE(has_custom_schema(host, CustomKind::Node, "gauge3d"));
+  EXPECT_FALSE(has_custom_schema(plain, CustomKind::Node, "gauge3d"));
+  EXPECT_FALSE(has_custom_schema(host, CustomKind::Widget, "gauge3d"));
+  const ValidationResult ok = validate_string(host, good);
+  EXPECT_TRUE(ok.ok()) << all_issues(ok.issues);
+  const SchemaIssue misspelt = only_issue(validate_string(host, typo));
+  EXPECT_EQ(misspelt.pointer, "/scene/nodes/0");
+  EXPECT_EQ(misspelt.message, "unknown key 'radiuss'");
+  EXPECT_EQ(misspelt.line, 6);
+  EXPECT_EQ(misspelt.column, 7);
+  const SchemaIssue mistyped = only_issue(validate_string(host, wrong));
+  EXPECT_EQ(mistyped.pointer, "/scene/nodes/0/radius");
+  EXPECT_EQ(mistyped.message, "'big' is the wrong type here");
+  // A load says so too, as a warning.
+  const LoadResult r = load_string(host, typo);
+  ASSERT_EQ(r.schema_issues.size(), 1u) << all_issues(r.schema_issues);
+  EXPECT_EQ(r.schema_issues[0].message, "unknown key 'radiuss'");
+  EXPECT_TRUE(validate_string(plain, typo).ok()) << "another app's check is its own";
+}
+
+// A custom widget type the same, with a widget's shared keys (title:); and its schema checks an
+// include: expansion too, which is checked as a widget.
+TEST(AriSchema, ACustomWidgetTypesSchemaChecksItsKeys) {
+  SKIP_WITHOUT_VALIDATOR();
+  cvc::app host, plain;
+  EXPECT_EQ(register_custom_schema(host, CustomKind::Widget, "gauge",
+                                   R"({"properties": {"value": {"type": "number"},
+                                       "bind": {"$ref": "#/$defs/string"}}})"),
+            "");
+  const ValidationResult ok = validate_string(host, gauge_widget("value: 0.5"));
+  EXPECT_TRUE(ok.ok()) << all_issues(ok.issues);
+  const SchemaIssue misspelt = only_issue(validate_string(host, gauge_widget("vaule: 0.5")));
+  EXPECT_EQ(misspelt.pointer, "/windows/0/children/0");
+  EXPECT_EQ(misspelt.message, "unknown key 'vaule'");
+  EXPECT_EQ(misspelt.line, 6);
+  EXPECT_TRUE(validate_string(plain, gauge_widget("vaule: 0.5")).ok());
+  const std::string included = "units:\n  fuel:\n    type: gauge\n    vaule: 0.5\n"
+                               "windows:\n  - window: W\n    children:\n      - include: fuel\n";
+  const LoadResult r = load_string(host, included);
+  ASSERT_EQ(r.schema_issues.size(), 1u) << all_issues(r.schema_issues);
+  EXPECT_EQ(r.schema_issues[0].context, "include fuel");
+  EXPECT_EQ(r.schema_issues[0].message, "unknown key 'vaule'");
+}
+
+// A custom block's schema is the whole block's, used as it is; without one a registered block
+// takes anything.
+TEST(AriSchema, ACustomBlocksSchemaChecksIt) {
+  SKIP_WITHOUT_VALIDATOR();
+  cvc::app app;
+  register_ari_block(app, "telemetry", [](const Value &, LoadResult &) {});
+  EXPECT_TRUE(validate_string(app, "telemetry: {rat: 1}\n").ok());
+  const std::string telemetry = R"({
+    "type": "object",
+    "properties": {"rate": {"type": "number"}},
+    "patternProperties": {"^x-": true},
+    "additionalProperties": false
+  })";
+  EXPECT_EQ(register_custom_schema(app, CustomKind::Block, "telemetry", telemetry), "");
+  EXPECT_TRUE(validate_string(app, "telemetry: {rate: 10, x-note: hi}\n").ok());
+  EXPECT_EQ(only_issue(validate_string(app, "telemetry: {rat: 1}\n")).message, "unknown key 'rat'");
+  EXPECT_EQ(only_issue(validate_string(app, "telemetry: {rate: fast}\n")).message,
+            "'fast' is the wrong type here");
+}
+
+// A data generator's params: open until the app registers their schema, then closed, for that
+// generator's datasets only.
+TEST(AriSchema, ACustomGeneratorsSchemaChecksItsParams) {
+  SKIP_WITHOUT_VALIDATOR();
+  cvc::app host, plain;
+  const auto doc = [](const std::string &params) {
+    return "data:\n  field:\n    generate: noise\n    params: {" + params + "}\n";
+  };
+  EXPECT_TRUE(validate_string(host, doc("octavs: 3")).ok()) << "no schema yet: open";
+  EXPECT_EQ(register_custom_schema(host, CustomKind::Generator, "noise",
+                                   R"({"properties": {"octaves": {"type": "integer"}}})"),
+            "");
+  const ValidationResult ok = validate_string(host, doc("octaves: 3"));
+  EXPECT_TRUE(ok.ok()) << all_issues(ok.issues);
+  const SchemaIssue misspelt = only_issue(validate_string(host, doc("octavs: 3")));
+  EXPECT_EQ(misspelt.pointer, "/data/field/params");
+  EXPECT_EQ(misspelt.message, "unknown key 'octavs'");
+  EXPECT_EQ(only_issue(validate_string(host, doc("octaves: many"))).message,
+            "'many' is the wrong type here");
+  EXPECT_TRUE(validate_string(plain, doc("octavs: 3")).ok()) << "another app's check is its own";
+  const ValidationResult other =
+      validate_string(host, "data:\n  f:\n    generate: perlin\n    params: {octavs: 3}\n");
+  EXPECT_TRUE(other.ok()) << "another generator's params stay open" << all_issues(other.issues);
+}
+
+// What register_custom_schema refuses, and that a refusal registers nothing.
+TEST(AriSchema, ACustomSchemaThatCannotBeUsedIsRefused) {
+  cvc::app app;
+  const std::string fine = R"({"properties": {}})";
+  EXPECT_NE(register_custom_schema(app, CustomKind::Widget, "button", fine), "")
+      << "a built-in widget";
+  EXPECT_NE(register_custom_schema(app, CustomKind::Node, "geometry", fine), "")
+      << "a built-in node";
+  EXPECT_NE(register_custom_schema(app, CustomKind::Block, "windows", fine), "")
+      << "a built-in block";
+  EXPECT_NE(register_custom_schema(app, CustomKind::Node, "", fine), "") << "no name";
+  EXPECT_NE(register_custom_schema(app, CustomKind::Node, "a/b", fine), "") << "not a name";
+  EXPECT_FALSE(has_custom_schema(app, CustomKind::Widget, "button"));
+  EXPECT_FALSE(has_custom_schema(app, CustomKind::Node, "geometry"));
+  if (have_jsonschema()) {
+    EXPECT_NE(register_custom_schema(app, CustomKind::Node, "gauge3d", "{"), "") << "not JSON";
+    EXPECT_NE(register_custom_schema(app, CustomKind::Node, "gauge3d", "[1]"), "")
+        << "not an object";
+    EXPECT_NE(register_custom_schema(app, CustomKind::Node, "gauge3d", R"({"properties": 3})"), "");
+    EXPECT_FALSE(has_custom_schema(app, CustomKind::Node, "gauge3d"));
+  }
+  EXPECT_EQ(register_custom_schema(app, CustomKind::Node, "gauge-3d.v2", fine), "");
+}
+
+// ari_schema_json(app) is the schema the app checks with: the .ari schema itself until it
+// registers a custom schema, then with the entry merged in, dispatched to like a bundled one.
+TEST(AriSchema, TheAppsSchemaHasItsCustomEntries) {
+  cvc::app app;
+  EXPECT_EQ(ari_schema_json(app), ari_schema_json());
+  ASSERT_EQ(register_custom_schema(app, CustomKind::Node, "gauge3d",
+                                   R"({"properties": {"radius": {"type": "number"}}})"),
+            "");
+  if (!have_jsonschema()) {
+    EXPECT_EQ(ari_schema_json(app), ari_schema_json()) << "nothing to merge with";
+    return;
+  }
+  const std::string merged = ari_schema_json(app);
+  EXPECT_NE(merged.find("\"n_gauge3d\""), std::string::npos);
+  EXPECT_NE(merged.find("\"const\": \"gauge3d\""), std::string::npos) << "node_typed's case";
+  EXPECT_EQ(ari_schema_json().find("\"n_gauge3d\""), std::string::npos);
 }
 
 // A unit is checked with the args it declares; a token only an include site fills is not a value.

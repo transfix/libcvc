@@ -1008,6 +1008,12 @@ add_executable(cvcgl_multi_app test/cvcgl_multi_app.cpp)
 target_link_libraries(cvcgl_multi_app PRIVATE cvcGL)
 add_test(NAME cvcgl_multi_app COMMAND cvcgl_multi_app)
 
+# Every scene node type cvcGL registers, and the custom widget its basics bundle registers, has
+# its entry in the .ari schema (docs/ARIADNE.md §14.5). Headless.
+add_executable(cvcgl_ariadne_schema test/cvcgl_ariadne_schema.cpp)
+target_link_libraries(cvcgl_ariadne_schema PRIVATE cvcGL)
+add_test(NAME cvcgl_ariadne_schema COMMAND cvcgl_ariadne_schema)
+
 add_executable(cvcgl_nav_stats_publish test/cvcgl_nav_stats_publish.cpp)
 target_link_libraries(cvcgl_nav_stats_publish PRIVATE cvcGL)
 add_test(NAME cvcgl_nav_stats_publish COMMAND cvcgl_nav_stats_publish)
