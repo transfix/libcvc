@@ -86,6 +86,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cvc/gl/GeometryNode.h>
+#include <cvc/gl/VolumeLook.h>
 #include <cvc/volren/raycaster.h>
 #include <cvc/volren/state_settings.h>
 #include <memory>
@@ -318,10 +319,19 @@ public:
   // throttled one, Viewport::setRefreshHz) raycasts less often too.
   //
   // Null until the view's first raycast lands (its picture then shows from the
-  // next call), and before the node has a volume.  The quad takes no
-  // restyling.  It lives until releaseViewProp(view), or until `view` is gone,
-  // which the next tick() or viewProp() notices.  Owner thread.
-  vtkActor *viewProp(vtkRenderer *view);
+  // next call), and before the node has a volume.  It lives until
+  // releaseViewProp(view), or until `view` is gone, which the next tick() or
+  // viewProp() notices.  Owner thread.
+  //
+  // `look` restyles the volume in that view only (VolumeLook.h): the view's
+  // raycast takes the node's settings with the look applied to each volume's
+  // transfer function -- the view's own transfer function lowered over that
+  // volume's range (its isocontours become the volume's isosurfaces, as the
+  // node's tf_binding lowers them), then one colour (the isosurfaces' too),
+  // then every opacity scaled (the isosurfaces' too).  A change of look
+  // raycasts the view again.  The volumes are the node's: nothing is copied.
+  // Null or empty: the node's own look.
+  vtkActor *viewProp(vtkRenderer *view, const VolumeLook *look = nullptr);
   void releaseViewProp(vtkRenderer *view);
 
   // How many views hold a prop now (owner thread).
@@ -375,8 +385,9 @@ private:
 
   void seedOwnState();
   // Owner thread; false when not renderable yet. `ren` is the renderer whose camera and size the
-  // raycast is for, `view` its id (0 the node's own renderer).
-  bool buildSnapshot(snapshot &out, vtkRenderer *ren, std::uint64_t view);
+  // raycast is for, `view` its id (0 the node's own renderer), `look` a view's restyling.
+  bool buildSnapshot(snapshot &out, vtkRenderer *ren, std::uint64_t view,
+                     const VolumeLook *look = nullptr);
   void applyFrame(const cvc::volren::frame &f, const snapshot &snap); // owner thread
   void applyViewFrame(const cvc::volren::frame &f, const snapshot &snap); // owner thread
   void poseQuad(const snapshot &snap); // owner thread; every tick, hugs the live camera

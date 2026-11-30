@@ -11,6 +11,7 @@
 #include "file_picker.h"    // §10.8 the Runtime's own "Open file" window
 #include "heatmap_emit.h"   // Kind::Heatmap (the subtree read on a write, the cell events)
 #include "settings_emit.h"  // Kind::Settings (the key walk, its write watch, the edits)
+#include "table_emit.h"     // Kind::Table (the sort format, the header row)
 #include "tf_editor_emit.h" // Kind::TfEditor (model / overlay / view state edges)
 
 #include <algorithm>
@@ -27,18 +28,23 @@
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/bind.h>
-#include <cvc/ariadne/files.h> // §10.8 (file-pick): the files the app's programs hold
-#include <cvc/ariadne/icons.h> // §5.22 a tray icon's named glyphs
+#include <cvc/ariadne/data.h>     // ARIADNE_SHELL.md 4.3 a mount's datasets, bound as it opens
+#include <cvc/ariadne/doc_args.h> // ARIADNE_SHELL.md 4.6 a mount's command line
+#include <cvc/ariadne/files.h>    // §10.8 (file-pick): the files the app's programs hold
+#include <cvc/ariadne/grants.h>   // ARIADNE_SHELL.md 4.5 what a mount asks for and holds
+#include <cvc/ariadne/icons.h>    // §5.22 a tray icon's named glyphs
 #include <cvc/ariadne/input.h>  // §4.6 InputEvent — Runtime::post_input feeds on_key/on_pointer
 #include <cvc/ariadne/loader.h> // is_builtin_widget_type (has?)
 #include <cvc/ariadne/media.h>  // §5.11 pictures by URI
 #include <cvc/ariadne/media_player.h> // §5.13 video: / audio: players
 #include <cvc/ariadne/media_save.h>   // §5.29 saving a picture or a video
+#include <cvc/ariadne/mount_scene.h>  // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
 #include <cvc/ariadne/net_host.h>     // net_host_status (the net capability tokens)
 #include <cvc/ariadne/oidc_host.h>    // pump_oidc
 #include <cvc/ariadne/principal.h>    // set_scope_principal: what a mount runs as (SH11)
 #include <cvc/ariadne/requires.h>     // free_heads: the isolation rules' oidc check
 #include <cvc/ariadne/rich_text.h>    // §5.20 parse_text_style
+#include <cvc/ariadne/sandbox.h>      // SH12: a document from a file or the network, default deny
 #include <cvc/ariadne/stream_intrinsics.h> // retarget_document_streams: a move takes its streams
 #include <cvc/ariadne/uri.h>               // parse_uri: a mount's principal (ARIADNE_SHELL.md 4.12)
 #include <cvc/core/app.h>
@@ -294,6 +300,20 @@ void substitute_index_one(Widget &out, const std::string &idx) {
   replace_in(out.emoji, kTok, idx);  // §5.11 a post's own shortcodes
   replace_in(out.button_icon, kTok, idx); // §5.27 a row's button: its picture, whether it's chosen
   replace_in(out.selected, kTok, idx);
+  // ARIADNE_SHELL.md 4.9 a row's menu item: its icon set (icon: { bind: shell.catalog.{i}.icons })
+  if (out.menu_icons) {
+    const auto has_tok = [&](const std::string &s) { return s.find(kTok) != std::string::npos; };
+    bool any = has_tok(out.menu_icons->bind);
+    for (const AppIcon &a : out.menu_icons->list)
+      any = any || has_tok(a.src);
+    if (any) {
+      auto m = std::make_shared<MenuIcons>(*out.menu_icons);
+      replace_in(m->bind, kTok, idx);
+      for (AppIcon &a : m->list)
+        replace_in(a.src, kTok, idx);
+      out.menu_icons = std::move(m);
+    }
+  }
   // §5.20 rich text: a row's runs (runs: feed.items.{i}.runs) and its handlers
   replace_in(out.runs_src, kTok, idx);
   replace_in(out.on_link, kTok, idx);
@@ -309,6 +329,20 @@ void substitute_index_one(Widget &out, const std::string &idx) {
   if (!out.scope.empty())
     out.scope += "." + idx;
   replace_in(out.app_name_bind, kTok, idx); // §5.25 and its name: (slots.{i}.name)
+  // A table's row count and its headers (rows: runs.{i}.count). Its cells keep their {i}: the row.
+  if (out.table) {
+    const auto has_tok = [&](const std::string &s) { return s.find(kTok) != std::string::npos; };
+    bool any = has_tok(out.table->rows);
+    for (const TableColumn &c : out.table->columns)
+      any = any || has_tok(c.label);
+    if (any) {
+      auto t = std::make_shared<TableSpec>(*out.table);
+      replace_in(t->rows, kTok, idx);
+      for (TableColumn &c : t->columns)
+        replace_in(c.label, kTok, idx);
+      out.table = std::move(t);
+    }
+  }
   // §12: and its parent-scope holes are {i}-substituted too, so an instance can grant a
   // per-instance target (link: { slot: fleet.{i} }) — mirroring the bind/on substitution above.
   for (LinkHole &h : out.links) {
@@ -327,7 +361,10 @@ void substitute_index_in(Widget &out, const std::string &idx) {
     // than the outer index clobbering the inner template's bindings). Single-level still: the
     // inner cannot also reference the outer index — the loader warns on a nested repeat.
     // §5.30 a row's right-click menu acts on that row (on: (delete-row {i})).
-    for (std::vector<Widget> *list : {&w->children, &w->context_items})
+    // A table's cells are its rows' template, left as they are: their {i} is the table's row.
+    for (std::vector<Widget> *list : {&w->children, &w->context_items}) {
+      if (list == &w->children && w->kind == Kind::Table)
+        continue;
       for (Widget &c : *list) {
         if (!c.repeat.empty())
           continue;
@@ -336,6 +373,7 @@ void substitute_index_in(Widget &out, const std::string &idx) {
         else
           todo.push_back(&c);
       }
+    }
     if (todo.empty())
       break;
     w = todo.back();
@@ -803,8 +841,9 @@ constexpr const char *kReadLaneBuiltins[] = {
     "math.floor", "math.ceil", "math.round", "math.pow", "math.log", "math.sin", "math.cos",
     "math.tan", "math.min", "math.max", "math.clamp", "math.pi", "math.e", "collections.map",
     "collections.filter", "collections.reduce", "collections.zip", "collections.flatten",
-    "collections.sort", "collections.reverse", "collections.range", "collections.unique",
-    "collections.dict-keys", "collections.dict-values", "collections.dict-merge"};
+    "collections.sort", "collections.sort-by", "collections.reverse", "collections.range",
+    "collections.unique", "collections.dict-keys", "collections.dict-values",
+    "collections.dict-merge"};
 } // namespace
 
 std::span<const char *const> read_lane_builtins() { return kReadLaneBuiltins; }
@@ -1356,10 +1395,12 @@ private:
     rec_->paths.push_back(cvc::state::normalize_path(path));
   }
 
-  // (has? NAME), asked once a frame per name; an evaluation notes what it asked.
+  // (has? NAME), asked once a frame per name; an evaluation notes what it asked. A grant token
+  // (ARIADNE_SHELL.md 4.5) is answered for the scope the engine reads, so once a frame per scope.
   bool has_answer(const std::string &name) {
-    const auto it = has_frame_.find(name);
-    const bool v = it != has_frame_.end() ? it->second : (has_frame_[name] = has_(name));
+    const std::string key = is_grant_token(name) ? root_path_ + '\x1f' + name : name;
+    const auto it = has_frame_.find(key);
+    const bool v = it != has_frame_.end() ? it->second : (has_frame_[key] = has_(name));
     if (rec_)
       rec_->asked.emplace_back(name, v);
     return v;
@@ -1630,6 +1671,123 @@ std::uint64_t next_runtime_owner_id(cvc::app &app) {
 }
 } // namespace
 
+namespace {
+// ARIADNE_SHELL.md 4.14 the override gate's state, which the verbs read and write on any thread (a
+// program's) and the frame refreshes: the document's main_window: and front: as resolved, which
+// application a request put in front, and each application's ask.
+struct MainViewGate {
+  std::mutex m;
+  std::shared_ptr<const MainWindowSpec> spec; // null: the document has no main_window:
+  std::string look_key;                       // its bind:, resolved ("" for none)
+  std::string front_key;                      // the document's front:, resolved ("" for none)
+  std::string by_request;                     // the application id a request put in front
+  struct Ask {
+    bool allowed = false;     // the user allowed it, for the run
+    std::uint64_t notice = 0; // the notification asking the user, 0 when none is up
+  };
+  std::map<std::string, Ask> asks; // by the application's prefix
+  // Whether each application holds request.main_view, by its prefix, as this frame found it
+  // (refresh_view_grants). A request reads it when it is made, so a grant withdrawn while the
+  // application runs refuses its next one; an application no frame has seen yet answers from its
+  // program's start.
+  std::map<std::string, bool> holds;
+  // ARIADNE_SHELL.md 4.4 (SH6) what the main view can show, refreshed each frame: the open
+  // applications whose scene this host draws (id -> sub-prefix), and why each other one it knows
+  // of cannot be shown there (id -> why). Without gl.scene, none can (`scene_capable`).
+  bool scene_capable = true;
+  std::map<std::string, std::string> showable;
+  std::map<std::string, std::string> unshowable;
+};
+// SH6 why application `id` cannot be shown in the main view (call with g.m held): "" when it can,
+// or when the frame does not know it yet (an entry opened this frame), which the frame settles.
+std::string why_not_shown(const MainViewGate &g, const std::string &id) {
+  if (!g.scene_capable)
+    return "the main view needs gl.scene, which this host does not provide";
+  if (g.showable.count(id))
+    return std::string();
+  const auto it = g.unshowable.find(id);
+  return it == g.unshowable.end() ? std::string() : it->second;
+}
+} // namespace
+
+namespace {
+// ARIADNE_SHELL.md 4.14 the application a program at `scope` belongs to: the document's mount it is
+// in, outermost (a nested one's is its outer application's), as its prefix; "" for the document's
+// own programs.
+std::string outer_app_scope(const std::string &doc, const std::string &scope) {
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string lead =
+      doc.empty() ? std::string("includes") + sep : doc + sep + "includes" + sep;
+  if (scope.compare(0, lead.size(), lead) != 0)
+    return std::string();
+  const std::size_t end = scope.find(sep, lead.size());
+  return end == std::string::npos ? scope : scope.substr(0, end);
+}
+// The application id an application's prefix gives: the entry's (or the load:'s) mount id.
+std::string app_id_of(const std::string &app_scope) {
+  return app_scope.substr(app_scope.rfind(cvc::state::SEPARATOR[0]) + 1);
+}
+// 4.14 the one writer of the document's front: key (call with g.m held): application `id` in front,
+// "" for none. `by_request` says an application's request put it there, so an override set to
+// never sends it back; otherwise it is the user's choice, which nothing sends back. Does nothing
+// without a front: key.
+void set_front(MainViewGate &g, cvc::app &app, const std::string &id, bool by_request) {
+  if (g.front_key.empty())
+    return;
+  write<std::string>(app, g.front_key, id);
+  g.by_request = by_request ? id : std::string();
+}
+// Application `id` out of the main view if it is there, and no longer there by request (call with
+// g.m held).
+void give_back_front(MainViewGate &g, cvc::app &app, const std::string &id) {
+  if (!g.front_key.empty() && read_string(app, g.front_key) == id)
+    set_front(g, app, std::string(), false);
+  else if (g.by_request == id)
+    g.by_request.clear();
+}
+// 4.14 an application's request to take over the main window. It must hold request.main_view
+// now (MainViewGate::holds; `held_at_start`, what its program found when it started, until a
+// frame has seen it); the document's override answers. Returns granted, asked or refused.
+std::string request_main_view(cvc::app &app, MainViewGate &g, const std::string &doc_prefix,
+                              const std::string &app_scope, const std::string &name,
+                              bool held_at_start, const std::string &allow_event) {
+  std::lock_guard<std::mutex> lock(g.m);
+  const auto held = g.holds.find(app_scope);
+  if (!(held != g.holds.end() ? held->second : held_at_start))
+    return "refused";
+  if (g.front_key.empty())
+    return "refused"; // the document names no front: key, so nothing takes its main window
+  const MainWindowOverride ov = g.spec
+                                    ? read_main_window(app, g.look_key, g.spec->defaults).override
+                                    : MainWindowOverride::Ask;
+  if (ov == MainWindowOverride::Never)
+    return "refused";
+  const std::string id = app_id_of(app_scope);
+  if (!why_not_shown(g, id).empty())
+    return "refused"; // SH6: no scene of its own to show, or no gl.scene on this host
+  MainViewGate::Ask &ask = g.asks[app_scope];
+  if (ov == MainWindowOverride::Always || ask.allowed) {
+    set_front(g, app, id, true);
+    return "granted";
+  }
+  // Ask the user, once while the question stands: a dismissed notice may be asked again.
+  if (ask.notice != 0) {
+    for (const cvc::notification_entry &e : cvc::notifications(app))
+      if (e.id == ask.notice)
+        return "asked";
+  }
+  cvc::notification n;
+  n.text = name + " asks to take over the main window. Click to allow it.";
+  n.level = 0;
+  n.source = name;
+  n.path = app_scope;
+  n.on = allow_event;
+  n.scope = doc_prefix;
+  ask.notice = cvc::notify(app, std::move(n));
+  return "asked";
+}
+} // namespace
+
 struct Runtime::Impl {
   cvc::app &app;
   Backend *backend = nullptr;
@@ -1829,7 +1987,11 @@ struct Runtime::Impl {
     f.relay = relay_document;
     return f;
   }
+  // `name` here, for the document's own programs: a grant token as the outermost document alone
+  // holds it (ARIADNE_SHELL.md 4.5; a mount's are grant_holds').
   bool has(const std::string &name) const {
+    if (is_grant_token(name))
+      return held_alone(name);
     if (is_capability_token(name))
       return capability_holds(name, facts());
     return has_function(name) || is_builtin_widget_type(name) || has_widget_type(app, name);
@@ -2098,6 +2260,12 @@ struct Runtime::Impl {
     std::shared_ptr<const NotifyScope> notify; // its notify verbs', which its children bind too
     // The frame budget of the mounts: entry its scope is under (ARIADNE_SHELL.md 4.11), or null.
     std::shared_ptr<cvc::state_exec::frame_account> account;
+    // The grant tokens the mount its scope is under holds (ARIADNE_SHELL.md 4.5), which its has?
+    // answers from, taken on the host thread; null: the document's own scope. Its children's too.
+    std::shared_ptr<const std::set<std::string>> held;
+    // ARIADNE_SHELL.md 4.12 a sandboxed program's channel policy (ictx.channels points at it), kept
+    // as long as the context; null for a local one, which uses the document's.
+    std::shared_ptr<const cvc::state_exec::channel_policy> sandbox_channels;
   };
   std::unordered_map<int, std::shared_ptr<ActionContext>> live_actions_;
   // A program's process carries its context's chroot, as a spawned child's does, and this
@@ -2191,8 +2359,12 @@ struct Runtime::Impl {
   HostFacts facts_snapshot_;
   void snapshot_has();
   bool has_snapshot(const std::string &name) const;
-  // has? for a program in `group` (null: group 0): live on the host thread, else the snapshot.
-  std::function<bool(const std::string &)> program_has(cvc::state_exec::exec_group *group);
+  // has? for a program in `group` (null: group 0): live on the host thread, else the snapshot. A
+  // grant token from `held`, what the program's mount holds, taken on the host thread when its
+  // context was made (null: the document's own scope, which holds them as it would alone).
+  std::function<bool(const std::string &)>
+  program_has(cvc::state_exec::exec_group *group,
+              std::shared_ptr<const std::set<std::string>> held);
   // The drain's halves (Runtime::drain_begin/drain_end).
   std::uint64_t begin_generation_ = 0; // app.exec_pump_generation() at drain_begin
   bool drain_begun_ = false;
@@ -2211,15 +2383,38 @@ struct Runtime::Impl {
                                                      std::optional<double> lock_default_timeout);
   // A context's env: the intrinsics, the providers by kind for `group` (null: group 0) and has?.
   void finish_context(ActionContext &ac, cvc::state_exec::exec_group *group);
+  // ARIADNE_SHELL.md 4.12 (SH12, sandbox.h): when `scope` runs as a sandboxed principal, close
+  // `env`, which the host's providers have filled, around it: the intrinsics bound again over any
+  // provider's, every host verb it may not call bound to one that raises naming it, the process
+  // intrinsics confined to its own processes, and `ictx` given the sandbox's channel policy,
+  // which `keep` holds. Returns the verbs it may not call (has? is false for them); nothing for a
+  // local scope, whose env is left as it is.
+  std::set<std::string> sandbox_env(const cvc::state_exec::environment_ptr &env,
+                                    cvc::state_exec::intrinsics_context &ictx,
+                                    const std::string &scope,
+                                    std::shared_ptr<const cvc::state_exec::channel_policy> &keep);
+  // The names the intrinsics bind (make_default_environment's own scope and register_intrinsics),
+  // which sandbox_env leaves to the DSL: worked out once.
+  const std::set<std::string> &core_names();
+  std::once_flag core_names_once_;
+  std::set<std::string> core_names_;
+  // Why a mount whose document is `wrapper`, about to run as `who` (or, for a local `who`, as the
+  // sandboxed document holding its slot at `parent_scope`), is refused before anything of it runs:
+  // a host verb it may not call that its requires: says it needs, a data: entry or a scene file
+  // the sandbox does not let it read. "" when it is not.
+  std::string sandbox_mount_refusal(const Widget &wrapper, const ScopePrincipal &who,
+                                    const std::string &parent_scope);
   // The spawn_context of an action's or a resident's context (docs/STATE_EXEC_THREADED.md 4.15): a
   // child runs in a context of its own, made from its parent's: its scheduler and host, its
   // chroot as the parent holds it (a child of a deleted chroot writes the parent's detached node),
   // its lock fields, so a child of an action gives up after the action's default, and its spawn
   // context. It runs on the pumping thread (a worker in an `any` group). The child's process
   // keeps it alive, and the child keeps the document's owner (intrinsic_spawn), so ~Impl's
-  // kill_owner reaps it. `notify` is its parent's notify scope, taken on the host thread.
+  // kill_owner reaps it. `notify` is its parent's notify scope, taken on the host thread, and
+  // `held` its parent's grants (ActionContext::held).
   cvc::state_exec::spawn_setup spawn_child(const cvc::state_exec::intrinsics_context &parent,
-                                           std::shared_ptr<const NotifyScope> notify);
+                                           std::shared_ptr<const NotifyScope> notify,
+                                           std::shared_ptr<const std::set<std::string>> held);
 
   // Submit a program `on:` as a process on the document's scheduler (owner-tagged, chrooted
   // to `prefix`), keeping its ActionContext alive in live_actions_. Returns immediately.
@@ -2448,8 +2643,10 @@ struct Runtime::Impl {
   // matching where its binds resolve. Every reactive helper goes through here.
   ReactiveEngine &ensure_reactive() {
     if (!reactive) {
-      reactive = std::make_unique<ReactiveEngine>(app, prefix,
-                                                  [this](const std::string &n) { return has(n); });
+      // A grant token holds per mount: the walk's scope is the one the engine reads.
+      reactive = std::make_unique<ReactiveEngine>(app, prefix, [this](const std::string &n) {
+        return is_grant_token(n) ? grant_holds(current_prefix(), n) : has(n);
+      });
       for (const auto &[name, fn] : read_functions)
         reactive->bind_read_function(name, fn);
       reactive->begin_frame(reactive_budget); // made mid-frame: this frame's budget is the host's
@@ -2552,6 +2749,7 @@ struct Runtime::Impl {
       Children,    // emit_children: `w`'s children (context_items, when `items`) from `next`
       Cells,       // a grid's children from `next`, each instance a cell (emit_container)
       Instances,   // a repeat's instances from `next` (begin_repeat), as cells when `cell`
+      TableRows,   // a table's cells from `next`, row after row, `count` rows (begin_table)
       Container,   // emit_container after the children: end_grid and its writes, the scope pops
       Node,        // emit_node after a container's children, by w->kind and `stage`
       ContextMenu, // emit_context_menu after its items
@@ -2562,7 +2760,8 @@ struct Runtime::Impl {
     bool items = false;     // Children: the context menu's items
     bool cell = false;      // Instances: as a grid's cells
     bool outermost = false; // Instances: the outermost repeat (emitting_repeat_ is its template)
-    bool open_item = false; // Instances: an instance's id and instance_path entry are pushed
+    bool open_item = false; // Instances, TableRows: an instance's (a row's) id and instance_path
+                            // entry are pushed
     bool scoped = false;    // Container: a mount pushed its scope
     bool fns = false;       // Container: and its functions
     bool grid = false;      // Container: begin_grid opened one
@@ -2570,12 +2769,14 @@ struct Runtime::Impl {
     bool flag = false;      // Node: Window open, Menu merges the Windows menu, Group inner click
     bool backdrop = false;  // Node: a backdrop is open (Window, Group)
     bool item = false;      // Node(Group): an item group is open
-    std::size_t next = 0;   // Children, Cells, Instances: the next index
-    int count = 0;          // Instances: how many; Node(Group): clicks_fired before its children
+    std::size_t next = 0;   // Children, Cells, Instances, TableRows: the next index
+    int count = 0; // Instances, TableRows: how many; Node(Group): clicks_fired before its children
     const Widget *w = nullptr;
-    std::unique_ptr<std::optional<Widget>> inst; // Instances: the instance drawn now
+    std::unique_ptr<std::optional<Widget>> inst; // Instances, TableRows: the instance drawn now
     std::string path, path2;          // Container: tracks, columns; Node(Window): its open path
     const MenuEvent *outer = nullptr; // ContextMenu: the menu event it took the place of
+    // Children: these in place of w's children (what a contributes: adds, ARIADNE_SHELL.md 4.7)
+    const std::vector<Widget> *list = nullptr;
     std::function<void()> then;
   };
   std::vector<WalkFrame> walk_;
@@ -2592,9 +2793,19 @@ struct Runtime::Impl {
   // `{i}` substituted) for a `repeat` template: drawn by begin_emit, or as a grid's cells.
   void begin_repeat(const Widget &w, bool cell);
   void begin_cells(const Widget &c); // a grid's child: its instances, each in a cell
+  // Kind::Table: its grid, its header row, then its rows on the walk (Op::TableRows). False when
+  // nothing of it is drawn (no columns, or the grid did not open).
+  bool begin_table(const Widget &w, bool dis);
+  // A grid's identity (emit_container, begin_table): its id:, else its label, else its place.
+  std::string grid_id(const Widget &w) const;
+  // §11.4 a grid's persisted track sizes at `path` (none on a forget_layout()'s first frame).
+  std::vector<float> persisted_sizes(const std::string &path);
   // Out of emit_node, so its frame (the stack one step of the walk takes) stays small:
   void emit_mounts(const Widget &w);      // ARIADNE_SHELL.md 4.2 a mounts: slot's mounts
   bool menu_item_action(const Widget &w); // a menu item, its label an expression or not
+  // ARIADNE_SHELL.md 4.9 how a menu item's icon: draws this frame: the picture it names, the icon
+  // of its set that fits the backend's menu line, or for a set with none its label's first letter.
+  MenuItemLook menu_look(const Widget &w, const std::string &shown);
   void emit_children(const Widget &w);
   void emit_container(const Widget &w); // lay children out per w.layout (§3.0.3b)
   void render();
@@ -2615,6 +2826,10 @@ struct Runtime::Impl {
     // raise paths.
     struct Item {
       std::string title, open_path, raise_path;
+      // Listed only while this key is "1": a mount's scene window (ARIADNE_SHELL.md 4.3), at
+      // <sub>.ariadne.scene, which only a host that drew its scene sets. Elsewhere (ari's
+      // terminals, a scene adapter that draws no mounted scene) the window never shows.
+      std::string when_path;
     };
     std::vector<Item> items;
     // The windows a `repeat:` makes (conference_roster's per-peer cameras): their template in
@@ -2647,6 +2862,15 @@ struct Runtime::Impl {
       std::string name_bind;
     };
     std::vector<App> apps;
+    // ARIADNE_SHELL.md 4.7, 4.14 the mounts whose contributes: adds something, in tree order (a
+    // mounts: entry's after its slot), each with its composed prefix and the prefix of the document
+    // that loads it: app_settings: draws their pages, SH9 their menus and right-click menus.
+    struct Contributor {
+      const Widget *mount = nullptr;
+      std::string scope;
+      std::string parent_scope;
+    };
+    std::vector<Contributor> contributors;
   };
   WindowsMenuPlan windows_menu;
   int menubar_depth = 0;           // > 0 while a menubar's items are being drawn
@@ -2668,6 +2892,38 @@ struct Runtime::Impl {
   void emit_app_menus();
   void app_menu(std::size_t k); // frame_apps[k]'s menu (the next running one from k), then the rest
   void app_commands(const WindowsMenuPlan::App &a); // its menu's Restart, Quit (Close), its end
+
+  // ---- what a document adds to the one that loads it: contributes: (ARIADNE_SHELL.md 4.7) ----
+  // One part of a menu a contributes: adds: its items, drawn in its document's scope with its
+  // functions, under its name ("" for the document's own, alone).
+  struct Contribution {
+    const std::vector<Widget> *items = nullptr;
+    std::string scope;
+    const FunctionScope *functions = nullptr;
+    std::string name;
+  };
+  // Made with the plan: the root's own contributed menus its bars have not got (each an empty menu
+  // its own items fill, drawn after its first bar's menus), the titles of the menus straight in its
+  // bars, and each contributing mount's menus as menus, by its scope, for its own application menu
+  // (a title its parent has not got, or all of them without extend.menubar).
+  std::vector<Widget> root_contributed_menus_;
+  std::set<std::string> root_bar_menus_;
+  std::map<std::string, std::vector<Widget>> own_contributed_menus_;
+  bool contributed_menus_drawn = false; // this frame
+  void emit_root_contributed_menus();
+  std::string contributor_name(const WindowsMenuPlan::Contributor &c) const;
+  bool contributes_now(const std::string &scope, const char *token) const; // running, granted
+  // What joins the top-level menu `title` drawn in the current scope, and the right-click menu
+  // over `w` (`over`), in order: the document's own (alone), then each granted mount's.
+  std::vector<Contribution> menu_contributions(const std::string &title) const;
+  std::vector<Contribution> context_contributions(const Widget &w, ContextMenuOver over) const;
+  // Whether the right-click menu over `w` opens: it has items, of its own or added to it.
+  bool context_menu_shown(const Widget &w, ContextMenuOver over) const;
+  // On the walk: each part, under a separator (when anything is above it) and its name.
+  void emit_contributions(std::vector<Contribution> parts, bool after_items);
+  bool parent_has_menu(const std::string &parent, const std::string &title) const;
+  std::vector<const Widget *> own_menus_for(const WindowsMenuPlan::App &a) const;
+  void push_menus(const std::vector<const Widget *> &menus); // on the walk, in order
   void quit_app(const std::string &scope);
   void restart_app(const std::string &scope);
   bool app_running(const std::string &scope) const;
@@ -2678,6 +2934,11 @@ struct Runtime::Impl {
   struct MirroredApp {
     std::string name, scope, principal;
     bool running = true;
+    std::string asked, grants; // ARIADNE_SHELL.md 4.9 comma-separated grant tokens
+    // ARIADNE_SHELL.md 4.14 whether it holds the main window, and its request's state there:
+    // asked, allowed, or "".
+    bool front = false;
+    std::string main_view;
   };
   std::map<std::string, MirroredApp> mirrored_apps;
   std::string mirrored_name;
@@ -2708,8 +2969,42 @@ struct Runtime::Impl {
     double held_since = -1.0; // the frame clock since which it has been held every frame; -1 not
     bool noticed = false;     // the notice for this stretch at its limit was posted
     bool by_memory = false;   // its memory, not its time, is what holds it
+    std::uint64_t opened = 0; // ARIADNE_SHELL.md 4.14 its place in the order the entries opened
+    // ARIADNE_SHELL.md 4.5, 4.6 the entry's own grants (picked from the slot's; has_grants: it
+    // names any) and argv (has_argv: it has one), as the entry gave them when it opened.
+    bool has_grants = false;
+    std::vector<std::string> grants;
+    bool has_argv = false;
+    std::vector<std::string> argv;
+    // 4.12 the network origins it holds beyond its principal's (SH11's net_origins).
+    std::vector<std::string> net_origins;
+    std::vector<std::pair<std::string, std::string>> tests; // its tests: (ari test --mounted)
+    std::vector<std::string> warnings;                      // what its last parse warned
+    // 4.5 asking the user: what its slot puts to the user (picked by the entry, as it opened) and
+    // what of it the user had allowed then; what it asks for that has no answer yet, and the
+    // required ones among those, which hold it back (status asking, no wrapper) until answered.
+    std::set<std::string> asked_tokens, opened_allowed;
+    std::vector<std::string> asking, waiting;
+    // 4.12 (SH13) a link its document is fetched from: still on its way (asked for again each
+    // reconcile), and where it came from (<entry>.source.*).
+    bool pending = false;
+    MountSource source;
   };
   std::map<std::string, MountSlot> mount_slots_;
+  // ARIADNE_SHELL.md 4.3 (SH3): the mounts that carry a scene or datasets, as
+  // plan_windows_menu last walked the tree: each load: (not one under repeat:) and each open
+  // mounts: entry, with what its world does in the background (Runtime::scene_mounts).
+  struct ScenePlan {
+    std::string scope, name, parent_scope;
+    std::shared_ptr<const MountScene> scene;
+    std::string entry;                      // a mounts: entry's key (<slot key>.<as>); "" a load:
+    std::shared_ptr<const MountsSpec> spec; // ... and its slot's
+  };
+  std::vector<ScenePlan> scene_plan_;
+  // The load: mounts of this tree whose datasets are bound (emit_container binds each once).
+  std::set<std::string> data_bound_;
+  // A mount's data: at its sub-prefix (<sub>.data.<name>), each started as a document's is.
+  void bind_mount_data(const std::string &sub, const MountScene &ms);
   // The slots in the tree, each with the scope it sits in, as plan_windows_menu last walked it
   // (into the open mounts too, for theirs).
   std::vector<std::pair<const Widget *, std::string>> mounts_widgets_;
@@ -2730,6 +3025,9 @@ struct Runtime::Impl {
   };
   std::shared_ptr<SlotKey> doc_slot_ = std::make_shared<SlotKey>();
   double mounts_measured_at_ = -1.0; // the frame clock their memory and holds were last read at
+  // 4.11/4.12 (SH12) the frame clock a sandboxed mount's state was last weighed at, once a second.
+  double mount_state_weighed_at_ = -1.0;
+  std::map<std::string, std::uint64_t> mount_state_bytes_; // by sub-prefix
   double mounts_mirrored_at_ = -1.0; // ... and their budgets mirrored at
   static constexpr double kMountHeldNotice = 3.0; // seconds held at the limit before the notice
   static constexpr int kMaxOpenMounts = 256;      // as a document's load: total (kMaxMounts)
@@ -2740,6 +3038,8 @@ struct Runtime::Impl {
   void close_mount(const std::string &sub_prefix, bool forget_init);
   void refuse_mount(MountSlot &slot, const std::string &why);
   void publish_mount_status(const MountSlot &slot);
+  // What the loader is asked for an entry: its URI, args, grants and argv (4.2, 4.5, 4.6).
+  MountRequest mount_request(const MountSlot &slot, const MountsSpec &spec) const;
   std::vector<std::string> mount_list(const std::vector<std::string> &literal,
                                       const std::string &bind, const std::string &scope) const;
   std::string mount_norm(const std::string &uri, const std::string &base) const;
@@ -2749,10 +3049,185 @@ struct Runtime::Impl {
   void apply_mount_budget(MountSlot &slot);
   void measure_mounts(); // their memory, their time held at the limit, the notice, the mirror
   void emit_budget_window();
+  // ---- application settings (docs/roadmap/ARIADNE_SHELL.md 4.14; docs/ARIADNE.md §5.31) ----
+  // The main window behind every window: the document's main_window: read once a frame and handed
+  // to the backend (emit_main_window), its picture resolved through the cache and the players as
+  // a background:'s is.
+  void emit_main_window();
+  std::string main_window_picture(const MainWindow &mw);
+  MainWindow main_look(std::vector<std::string> *warns);
+  std::string front_path() const; // the document's front: key, resolved ("" without one)
+  // An application that quits or closes leaves the main window: the default comes back.
+  void release_front(const std::string &sub);
+  // Each frame, whether each application holds request.main_view, for its requests to read.
+  void refresh_view_grants();
+  // The pages the running applications add (app_settings:), each drawn in its own scope.
+  void emit_app_settings(const Widget &w);
+  // The override gate's state (MainViewGate), shared, so a program that outlives the Runtime
+  // still reads valid memory.
+  using ViewGate = MainViewGate;
+  std::shared_ptr<ViewGate> view_gate_ = std::make_shared<ViewGate>();
+  std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
+  std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
+
+  // ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ----
+  // The front application's sub-prefix while it can be shown (Runtime::front_scope), and while the
+  // host draws it there (front_scene: its <sub>.ariadne.scene is "main").
+  std::string front_scope() const;
+  std::string front_scene() const;
+  // Each frame, with the gate's mutex held: which applications the main view can show (the
+  // gate's showable and unshowable), a front: that names one it cannot sent back, said why, and
+  // the view: main of what opened since put in front.
+  void settle_front(ViewGate &g);
+  // A load:'s view: main and a mounts: entry's `view`, already applied: a load:'s once (by its
+  // sub-prefix, so a hot reload leaves it where the user put it), an entry's by the value its key
+  // held last (a change is a request; the Runtime writes the key back as the application moves).
+  std::set<std::string> load_views_applied_;
+  std::map<std::string, std::string> entry_views_;
+  // Escape held for a second sends the application in front back to its window, whatever anything
+  // binds (post_input): whether it is down, since when (the frame clock; -1 until the next render
+  // reads it), and whether this hold has sent one back.
+  bool escape_down_ = false;
+  double escape_since_ = -1.0;
+  bool escape_fired_ = false;
+  static constexpr double kEscapeHold = 1.0;
+  void escape_hold(); // render: a hold long enough sends the front application back
+  // A press on the main view (not one the host's UI took) since the last frame: the focus, the
+  // pointer and the Settings' scene go to the front application (or the document's).
+  bool main_click_ = false;
+  void note_main_view_input(const InputEvent &ev);
+  // The scene arigl's Settings act on (ariadne.scene_focus): the application whose window last
+  // took the focus, when its scene is drawn, or the main view's (the front application's, ""
+  // the document's) when the main view was last clicked. Opening a menu moves neither.
+  std::string scene_focus_;
+  bool mount_scene_drawn(const std::string &sub) const; // its <sub>.ariadne.scene is 1 or main
   std::shared_ptr<cvc::state_exec::frame_account> account_for(const std::string &scope) const;
   void bind_mount_verbs(const cvc::state_exec::environment_ptr &env,
                         const std::string &scope) const;
   bool is_mounts_app(const std::string &scope) const { return mount_slots_.count(scope) != 0; }
+
+  // ---- asks and grants: what a mount holds, its input, signals and command line
+  // (docs/roadmap/ARIADNE_SHELL.md 4.5, 4.6) ----
+  // The static load:s' mounts as the walk last met them, by sub-prefix, and what each holds (null:
+  // a wrapper built without grants, which holds the defaults). The mounts: slots' are on their
+  // wrappers. Cleared with the tree.
+  std::map<std::string, std::shared_ptr<const MountGrants>> load_grants_;
+  // The static mounts whose command line and key defaults are published (publish_command_line,
+  // once each since the tree was set, before their init:).
+  std::set<std::string> prepared_mounts_;
+  MountGrants default_mount_grants_ = hold_grants(default_grant_set(), {});
+  // The mount at sub-prefix `sub` (a mounts: slot's open one, or a static load: the walk met):
+  // what it holds, or null when there is none there.
+  const MountGrants *grants_of(const std::string &sub) const;
+  // The innermost mount `scope` is in, its sub-prefix; "" for the document's own scope.
+  std::string app_of(const std::string &scope) const;
+  // What a program at `scope` holds: its mount's tokens (null: the document's own scope).
+  std::shared_ptr<const std::set<std::string>> held_at(const std::string &scope) const;
+  // Whether grant token `name` holds at `scope` (the read lane's has?).
+  bool grant_holds(const std::string &scope, const std::string &name) const {
+    const std::string sub = app_of(scope);
+    if (sub.empty())
+      return held_alone(name);
+    const MountGrants *g = grants_of(sub);
+    return g && g->holds(name);
+  }
+  // ... before the user withdrew any of it (Permissions...): its wrapper's.
+  const MountGrants *base_grants_of(const std::string &sub) const;
+  // 4.5 the user's answers for the application at `sub`, kept for the run under
+  // <prefix>.ariadne.grants.<key> (key as ariadne.apps names it): allowed and denied, each a
+  // comma-separated list of tokens, and remember (the dialog's Remember, which SH16 saves).
+  // Allowed: a token its slot asks the user for is granted. Denied: one asked for is not, and one
+  // it holds is withdrawn.
+  struct Answers {
+    std::set<std::string> allowed, denied;
+  };
+  std::string grants_key(const std::string &sub) const; // ariadne.grants.<key>, under prefix
+  Answers answers(const std::string &sub) const;
+  void answer(const std::string &sub, const std::vector<std::string> &tokens, bool allow);
+  GrantSet slot_grant_set(const MountSlot &slot, const MountsSpec &spec) const; // picked
+  bool asks_answered(const std::string &sub, const MountSlot &slot) const;      // open it again
+  // What each application holds with what the user withdrew taken off, by sub-prefix (grants_of
+  // answers from it): the tokens, the grants they came off (kept alive, compared by address) and
+  // what is left. Made each frame from the answers (refresh_withdrawals).
+  struct Withdrawn {
+    std::set<std::string> off;
+    std::shared_ptr<const MountGrants> keep;
+    const MountGrants *base = nullptr;
+    std::shared_ptr<const MountGrants> grants;
+  };
+  std::map<std::string, Withdrawn> withdrawn_;
+  void refresh_withdrawals();
+  // The dialog that puts a slot's asked tokens to the user, and each application's Permissions...
+  // window (runtime-drawn, so every backend has them).
+  static constexpr const char *kAskWindowId = "_grants_ask";
+  static constexpr const char *kPermissionsWindowId = "_permissions";
+  Widget ask_window_, permissions_window_;
+  void emit_ask_window();
+  void emit_permissions_window();
+  // 4.8 each document's shares: by its scope (the root's at prefix, a mount's at its sub-prefix),
+  // as the plan last met them, and the host.settings.<name> holes planted in each mount, by its
+  // sub-prefix: planted afresh whenever what it holds or what is shared changes, so a withdrawn
+  // access.settings takes them away at the next frame.
+  std::map<std::string, std::shared_ptr<const Shares>> shares_of_;
+  struct SettingsHole {
+    std::string name, target;
+    bool writable = false;
+    bool operator==(const SettingsHole &) const = default;
+  };
+  std::map<std::string, std::vector<SettingsHole>> settings_holes_;
+  void sync_settings_holes(const std::string &parent, const std::string &sub);
+  void clear_settings_holes(const std::string &under); // every mount's under `under` ("" all)
+  // 4.6 publish a mount's command line at its sub-prefix, before its init: runs.
+  void publish_command_line(const std::string &sub, const Widget &wrapper);
+  // The keyboard focus: the application (a mount's sub-prefix, "" none) that keys go to, when it
+  // holds delegate.keys. It moves to the application whose window takes the focus
+  // (Backend::window_focused), off every one when the focus leaves every window (a backend that
+  // reports it), and to the one (app-focus) names.
+  std::string focused_app_;
+  std::optional<std::string> last_focus_window_; // the scope of the window focused last frame
+  // This frame's, as the walk meets them, and the last whole frame's: the scope of the focused
+  // window, of the window the pointer is over, of the text field that holds the keyboard.
+  std::optional<std::string> frame_focus_, frame_hover_, frame_keyboard_;
+  std::optional<std::string> hover_scope_, keyboard_scope_;
+  void note_window(Backend &b) {
+    if (b.window_focused())
+      frame_focus_ = current_prefix();
+    if (b.window_hovered())
+      frame_hover_ = current_prefix();
+  }
+  void note_text_field(Backend &b) {
+    if (b.item_has_keyboard())
+      frame_keyboard_ = current_prefix();
+  }
+  void end_frame_focus(); // the frame's focus, hover and keyboard become the last whole frame's
+  // The input events a mount may take, queued by post_input (any thread) when one could take it,
+  // routed by the next drain (route_mount_input): a key to the focused application, the pointer to
+  // the one whose window it is over.
+  std::mutex mount_input_mutex_;
+  std::vector<InputEvent> mount_input_;
+  std::atomic<bool> mount_input_wanted_{false};  // a known mount holds delegate.keys or .pointer
+  std::map<std::string, std::string> keys_down_; // a key that went down to an application: its up
+  std::string pointer_app_; // the application a button went down over: its moves and up go there
+  void want_mount_input();  // mount_input_wanted_ from the mounts as they stand
+  void route_mount_input();
+  // Run `body` (a mount's on_key:, on_pointer: or on_signal:, or a binding's on:) as an action in
+  // the mount at `sub`, with its functions and `event` bound to `fields`.
+  void run_in_mount(const std::string &sub, const std::string &body,
+                    std::vector<std::pair<std::string, cvc::state_exec::value_t>> fields);
+  // 4.6 `signal` to the mounts that hold delegate.signals for it and have an on_signal:: an
+  // interrupt to the focused one, a request to end to every one. True when an interrupt reached
+  // one (the host then does not apply its default; a request to end always ends the shell).
+  bool signal_mounts(const std::string &signal, const std::string &source);
+  bool signal_mount(const std::string &sub, const std::string &signal, const std::string &source);
+  // (app-focus AS) and (app-signal AS NAME) from the document's programs (any thread), handled by
+  // the next drain. Shared, as the slot key is.
+  struct AppRequests {
+    std::mutex m;
+    std::optional<std::string> focus;
+    std::vector<std::pair<std::string, std::string>> signals; // as, signal
+  };
+  std::shared_ptr<AppRequests> app_requests_ = std::make_shared<AppRequests>();
+  void take_app_requests();
   static constexpr const char *kAppEvent = "\x1F"
                                            "app.";
   // Draw as if inside the mount at `scope` (its prefix and functions), for an application's menus
@@ -2803,6 +3278,7 @@ struct Runtime::Impl {
   };
   std::vector<RepeatedWindow> repeated_windows(); // this frame's instances
   bool windows_menu_has_items();                  // anything to list this frame
+  bool windows_menu_listed(const WindowsMenuPlan::Item &it); // its when_path, if any, is "1"
   void emit_windows_menu(const std::string &title);
   void emit_windows_menu_items();
 
@@ -3078,6 +3554,10 @@ namespace {
 // §5.30 a context menu's items in emit_path: apart from the widget's children (instance keys,
 // unnamed ids).
 constexpr std::size_t kItemsPath = std::size_t(1) << 30;
+// ARIADNE_SHELL.md 4.7 what a contributes: adds to a menu, apart from the menu's own items.
+constexpr std::size_t kContribPath = std::size_t(1) << 28;
+// ARIADNE_SHELL.md 4.14 an application's settings page in emit_path: apart from the tree's own.
+constexpr std::size_t kSettingsPagePath = std::size_t(1) << 29;
 // §3 the repeat instances one frame draws, across all its repeats: each repeat is capped on its
 // own (kMaxRepeat), but many could still compound into an unbounded walk (an instance's deep copy
 // and its emit), which the eval-time budget doesn't see.
@@ -3141,10 +3621,67 @@ CVC_ARI_NOINLINE void Runtime::Impl::emit_mounts(const Widget &w) {
 // A label that is an expression is worked out each frame on the read lane, as a text's bind is
 // (ARIADNE_SHELL.md 4.9: the shell's Apps menu lists its catalog by name).
 CVC_ARI_NOINLINE bool Runtime::Impl::menu_item_action(const Widget &w) {
-  if (!is_expr(w.label))
+  const bool icon = (!w.button_icon.empty() || w.menu_icons) && backend->capabilities().menu_icon;
+  if (!is_expr(w.label) && !icon)
     return backend->menu_item_action(w.label.c_str());
-  const std::string shown = eval_text_or_literal(w.label);
+  const std::string shown = is_expr(w.label) ? eval_text_or_literal(w.label) : w.label;
+  if (icon) { // ARIADNE_SHELL.md 4.9; a backend that draws no pictures shows the label alone
+    const MenuItemLook look = menu_look(w, shown);
+    if (!look.icon.empty() || !look.letter.empty())
+      return backend->menu_item_with(shown.c_str(), look);
+  }
   return backend->menu_item_action(shown.c_str());
+}
+
+MenuItemLook Runtime::Impl::menu_look(const Widget &w, const std::string &shown) {
+  MenuItemLook look;
+  const int px = std::max(1, backend->menu_icon_px()); // a line of the menu, in device px
+  std::string src;
+  if (w.menu_icons) {
+    // The set: as written, then what a program wrote at its key (KEY.0, KEY.1, ...).
+    std::vector<AppIcon> set = w.menu_icons->list;
+    if (!w.menu_icons->bind.empty()) {
+      const std::string key = resolve(w.menu_icons->bind);
+      const std::string sep = cvc::state::SEPARATOR;
+      for (int i = 0; i < 64; ++i) {
+        const std::string at = key + sep + std::to_string(i) + sep;
+        AppIcon a;
+        a.src = read_string(app, at + "src");
+        if (a.src.empty() || a.src == "<unset>")
+          break;
+        a.size = std::atoi(read_string(app, at + "size").c_str());
+        set.push_back(std::move(a));
+      }
+    }
+    const AppIcon *chosen = choose_icon(set, px);
+    if (!chosen) { // an application with no icon: its name's first letter
+      look.letter = icon_letter(shown);
+      return look;
+    }
+    src = chosen->src;
+  } else {
+    src = is_expr(w.button_icon) ? eval_text(w.button_icon) : w.button_icon;
+  }
+  if (src.empty())
+    return look;
+  if (!media::is_uri(src)) {
+    look.icon = src; // a host-published picture
+  } else if (!media::is_video_uri(src)) {
+    // Fetched and kept as a button's picture is, scaled to the line (the cache keeps the sharper
+    // copy a dense screen wants). Until it is ready, and if it fails, a set shows its letter.
+    media::ImageRequest rq;
+    rq.uri = src;
+    rq.scope = current_prefix(); // fetched as its principal (ARIADNE_SHELL.md 4.12)
+    rq.auth = w.media_auth;
+    rq.w = px;
+    media::ImageView v;
+    const std::string name = media_picture(rq, v);
+    if (v.status == media::Status::Ready)
+      look.icon = name;
+    else if (w.menu_icons)
+      look.letter = icon_letter(shown);
+  }
+  return look;
 }
 
 // One step of the walk: the top frame does what the recursive walk did next for it. A step never
@@ -3160,7 +3697,9 @@ void Runtime::Impl::step_walk() {
     return;
   }
   case Op::Children: {
-    const std::vector<Widget> &list = f.items ? f.w->context_items : f.w->children;
+    const std::vector<Widget> &list = f.list    ? *f.list
+                                      : f.items ? f.w->context_items
+                                                : f.w->children;
     if (f.next > 0)
       emit_path.pop_back(); // the child before is done
     if (f.next == list.size()) {
@@ -3248,6 +3787,53 @@ void Runtime::Impl::step_walk() {
     }
     return;
   }
+  case Op::TableRows: {
+    // Row i is under push_id(i), its cells one per column, each a copy of the column's cell with
+    // {i} the row. A hidden cell, or one the table has no cell for, is drawn empty: it keeps its
+    // place, so the columns stay in line.
+    const std::size_t cols = f.w->table->columns.size();
+    const std::size_t total = static_cast<std::size_t>(f.count) * cols;
+    if (f.next > 0)
+      emit_path.pop_back(); // the cell before is done
+    if (f.next < total && frame_instances >= kMaxFrameInstances) {
+      warn_once("ari: too many repeated widget instances this frame (cap " +
+                std::to_string(kMaxFrameInstances) + ") — the table's remaining rows skipped");
+      f.next = total;
+    }
+    if (f.open_item && (f.next % cols == 0 || f.next >= total)) { // the row before is done
+      f.open_item = false;
+      instance_path.pop_back();
+      backend->pop_id();
+    }
+    if (f.next >= total) {
+      walk_.pop_back();
+      return;
+    }
+    const std::size_t k = f.next % cols;
+    const int i = static_cast<int>(f.next / cols);
+    ++f.next;
+    if (k == 0) {
+      backend->push_id(std::to_string(i).c_str());
+      instance_path.push_back(i);
+      f.open_item = true;
+    }
+    emit_path.push_back(k);
+    backend->grid_next_cell();
+    if (k >= f.w->children.size())
+      return; // fewer cells than columns: this one is empty
+    ++frame_instances;
+    if (!f.inst)
+      f.inst = std::make_unique<std::optional<Widget>>();
+    Widget &made = f.inst->emplace(f.w->children[k]);
+    substitute_index_in(made, std::to_string(i));
+    made.repeat.clear();
+    if (!visible(made))
+      return; // hidden: its cell stays, empty
+    autofocus(made, i);
+    next_is_cell = true; // §5.26 a group's fill covers its cell
+    emit_node(made);
+    return;
+  }
   case Op::Container: {
     // Nothing here pushes to walk_, so the frame is popped once it is done with.
     if (f.grid) {
@@ -3327,12 +3913,31 @@ void Runtime::Impl::wire_holes(const std::string &parent_prefix, const std::stri
 void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::string &script) {
   std::vector<std::string> errs;
   // (has? ...) and the document's own intrinsics as in its own init: and every action: a module's
-  // host is the same host.
+  // host is the same host. A grant token answers from what the mount holds (ARIADNE_SHELL.md 4.5).
+  const std::shared_ptr<const std::set<std::string>> held = held_at(sub_prefix);
+  // ARIADNE_SHELL.md 4.12 a sandboxed mount's init: runs in its sandbox too (SH12). Each context's
+  // channel policy is kept as long as the callback, which its children's spawn contexts copy; the
+  // init lane runs them all on this thread.
+  const ScopePrincipal who = scope_principal(app, sub_prefix);
+  auto keep =
+      std::make_shared<std::vector<std::shared_ptr<const cvc::state_exec::channel_policy>>>();
   run_init(
-      app, sub_prefix, script, &errs, [this](const std::string &n) { return has(n); },
-      [this](const std::shared_ptr<cvc::state_exec::environment> &env,
-             cvc::state_exec::intrinsics_context &ictx) {
+      app, sub_prefix, script, &errs,
+      [this, held, who](const std::string &n) {
+        if (is_grant_token(n))
+          return held ? held->count(n) != 0 : held_alone(n);
+        if (!who.local() && !core_names().count(n) && !sandbox_verb_allowed(who, n) &&
+            has_function(n))
+          return false;
+        return has(n);
+      },
+      [this, sub_prefix, keep](const std::shared_ptr<cvc::state_exec::environment> &env,
+                               cvc::state_exec::intrinsics_context &ictx) {
         bind_own_intrinsics(env, ictx, nullptr);
+        std::shared_ptr<const cvc::state_exec::channel_policy> policy;
+        sandbox_env(env, ictx, sub_prefix, policy);
+        if (policy)
+          keep->push_back(std::move(policy));
       });
   for (const std::string &e : errs)
     warn_once("ari: mount init at '" + sub_prefix + "': " + e);
@@ -3353,6 +3958,18 @@ void Runtime::Impl::emit_container(const Widget &w) {
     // Plant the mount's parent-scope holes once, BEFORE emitting the fragment that reads them.
     if (!w.links.empty() && wired_mounts.insert(sub_prefix).second)
       wire_holes(parent_prefix, sub_prefix, w.links);
+    // ARIADNE_SHELL.md 4.8 ... and the settings the document that loads it shares, as it holds
+    // access.settings now (each frame: a withdrawn one goes at once).
+    sync_settings_holes(parent_prefix, sub_prefix);
+    // ARIADNE_SHELL.md 4.6 a load:'s command line and its keys' defaults, once, before its init:
+    // (a mounts: entry's are published as it opens, open_mount).
+    if ((w.command_line || w.grants) && !is_mounts_app(sub_prefix) &&
+        prepared_mounts_.insert(sub_prefix).second)
+      publish_command_line(sub_prefix, w);
+    // ARIADNE_SHELL.md 4.3 its datasets at its sub-prefix, before its init: (which may read their
+    // status), as a document's are bound before its own.
+    if (w.mount_scene && !w.mount_scene->data.empty() && data_bound_.insert(sub_prefix).second)
+      bind_mount_data(sub_prefix, *w.mount_scene);
     // Run the fragment's init: once (after its holes exist, so init may seed through them), its
     // state: seeds (§5.3) just before. Kept in ran_inits, NOT cleared on reconcile — a one-shot
     // seed, never re-run per frame/rebuild.
@@ -3385,16 +4002,7 @@ void Runtime::Impl::emit_container(const Widget &w) {
   after.fns = static_cast<bool>(w.functions);
 
   if (w.layout.kind == LayoutKind::Grid || w.layout.kind == LayoutKind::Horizontal) {
-    // The grid's identity: its id:, else its label, else where it sits in the tree. Backends key
-    // their per-grid state by it (ImGui its table, whose column widths it keeps), and so does the
-    // persisted tree.<id>, so two unnamed grids in one window must not share it. The generated id
-    // is one state-path segment ("~0_2_1"), so tree.<id>.tracks stays one key.
-    std::string id = !w.id.empty() ? w.id : w.label;
-    if (id.empty()) {
-      id = "~";
-      for (std::size_t i = 0; i < emit_path.size(); ++i)
-        id += (i ? "_" : "") + std::to_string(emit_path[i]);
-    }
+    const std::string id = grid_id(w);
     // §11.4 two-way track edge: a resizable row-split grid persists its dragged pane sizes to
     // tree.<id>.tracks, and a resizable table its column widths to tree.<id>.columns. Seed the
     // backend from the persisted sizes before opening (apply-once on the backend side), then write
@@ -3403,21 +4011,15 @@ void Runtime::Impl::emit_container(const Widget &w) {
     const bool split = w.layout.is_row_split();
     const bool table = w.layout.resizable && !split;
     std::string tracks_path, columns_path;
-    // After forget_layout(), as for a window: the first frame takes no sizes the last document
-    // persisted.
-    const auto persisted = [&](const std::string &path) {
-      const bool fresh = windows_forgotten && laid_out.insert(path).second;
-      return fresh ? std::vector<float>{} : parse_tracks(read_string(app, path));
-    };
     if (split) {
       tracks_path = resolve("tree." + id + ".tracks");
-      const std::vector<float> seed = persisted(tracks_path);
+      const std::vector<float> seed = persisted_sizes(tracks_path);
       if (!seed.empty())
         b.seed_grid_tracks(seed);
     }
     if (table) {
       columns_path = resolve("tree." + id + ".columns");
-      const std::vector<float> seed = persisted(columns_path);
+      const std::vector<float> seed = persisted_sizes(columns_path);
       if (!seed.empty())
         b.seed_grid_columns(seed);
     }
@@ -3447,6 +4049,72 @@ void Runtime::Impl::emit_container(const Widget &w) {
     scope_stack.pop_back();
   if (after.fns)
     fn_stack.pop_back();
+}
+
+// The grid's identity: its id:, else its label, else where it sits in the tree. Backends key their
+// per-grid state by it (ImGui its table, whose column widths it keeps), and so does the persisted
+// tree.<id>, so two unnamed grids in one window must not share it. The generated id is one
+// state-path segment ("~0_2_1"), so tree.<id>.tracks stays one key.
+std::string Runtime::Impl::grid_id(const Widget &w) const {
+  std::string id = !w.id.empty() ? w.id : w.label;
+  if (id.empty()) {
+    id = "~";
+    for (std::size_t i = 0; i < emit_path.size(); ++i)
+      id += (i ? "_" : "") + std::to_string(emit_path[i]);
+  }
+  return id;
+}
+
+// After forget_layout(), as for a window: the first frame takes no sizes the last document
+// persisted.
+std::vector<float> Runtime::Impl::persisted_sizes(const std::string &path) {
+  const bool fresh = windows_forgotten && laid_out.insert(path).second;
+  return fresh ? std::vector<float>{} : parse_tracks(read_string(app, path));
+}
+
+// Kind::Table: one grid under the table's id, its column widths seeded and persisted as a resizable
+// grid's (tree.<id>.columns), the header row drawn here (emit_table_header), then on the walk the
+// rows (Op::TableRows), the grid's end and the widths written back (Op::Container), and the table's
+// own end (leave_node). The sort is at its bind, else tree.<id>.sort, as tabs keep tree.<id>.tab.
+CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
+  if (!w.table || w.table->columns.empty())
+    return false;
+  Backend &b = *backend;
+  const std::string id = grid_id(w);
+  b.push_id(id.c_str());
+  std::string columns_path;
+  if (w.layout.resizable) {
+    columns_path = resolve("tree." + id + ".columns");
+    const std::vector<float> seed = persisted_sizes(columns_path);
+    if (!seed.empty())
+      b.seed_grid_columns(seed);
+  }
+  if (!b.begin_grid(w.layout, id.c_str())) {
+    b.pop_id();
+    return false;
+  }
+  const std::string sort_path = resolve(!w.bind.empty() ? w.bind : "tree." + id + ".sort");
+  TableHeaderContext header{app, b, sort_path, read_string(app, sort_path),
+                            [this](const std::string &event) { enqueue(event); }};
+  if (emit_table_header(header, w)) // a header's click is the table's, not a card's around it
+    ++clicks_fired;
+  WalkFrame leave; // last: pop_id and the table's tail (leave_node)
+  leave.op = WalkFrame::Op::Node;
+  leave.w = &w;
+  leave.dis = dis;
+  walk_.push_back(std::move(leave));
+  WalkFrame after; // then end_grid and the widths written back
+  after.op = WalkFrame::Op::Container;
+  after.w = &w;
+  after.grid = true;
+  after.path2 = std::move(columns_path);
+  walk_.push_back(std::move(after));
+  WalkFrame rows; // first: the rows
+  rows.op = WalkFrame::Op::TableRows;
+  rows.w = &w;
+  rows.count = w.table->rows.empty() ? 0 : eval_count(w.table->rows);
+  walk_.push_back(std::move(rows));
+  return true;
 }
 
 // A `repeat` template: the count and the outermost repeat's bookkeeping, then its instances, one a
@@ -3583,6 +4251,8 @@ void Runtime::Impl::emit_context_menu(const Widget &w, ContextMenuOver over,
   after.op = WalkFrame::Op::ContextMenu;
   after.outer = std::exchange(menu_event, &it->second);
   walk_.push_back(std::move(after));
+  // ARIADNE_SHELL.md 4.7 what the granted documents add to it, after its own items.
+  emit_contributions(context_contributions(w, over), !w.context_items.empty());
   // Its items, apart from the widget's children in the tree's paths (instance keys, unnamed ids).
   if (!w.context_items.empty()) {
     WalkFrame items;
@@ -3621,6 +4291,9 @@ void Runtime::Impl::emit_node(const Widget &w) {
   case Kind::Mounts: // ARIADNE_SHELL.md 4.2: each mount open in this slot, in its own scope
     emit_mounts(w);
     break;
+  case Kind::AppSettings: // ARIADNE_SHELL.md 4.14: the applications' pages, each in its scope
+    emit_app_settings(w);
+    break;
   case Kind::Menubar:
     // §5.25 a loaded document's (a repeated one's instance too): one menu of the outer bar
     if (!scope_stack.empty() && is_app_scope(current_prefix()))
@@ -3646,6 +4319,9 @@ void Runtime::Impl::emit_node(const Widget &w) {
         if (!windows_menu.placed)
           emit_windows_menu(windows_menu.title);
       };
+      // ARIADNE_SHELL.md 4.7 after its own menus, the ones its contributes: adds that it has not
+      // got (once a frame, in the document's own first bar).
+      const bool contributed = current_prefix() == prefix && !contributed_menus_drawn;
       if (collapse) {
         // §5.23 one menu, its items the bar's menus as submenus. menu_depth stays 0 for it, so a
         // menu titled as the Windows menu still takes the Windows menu's items (§5.9).
@@ -3654,11 +4330,15 @@ void Runtime::Impl::emit_node(const Widget &w) {
           push_then([this] { backend->end_menu(); });
           push_then(windows_menu_last);
           push_then([this] { emit_app_menus(); });
+          if (contributed)
+            push_then([this] { emit_root_contributed_menus(); });
           emit_children(w);
         }
       } else {
         push_then(windows_menu_last);
         push_then([this] { emit_app_menus(); });
+        if (contributed)
+          push_then([this] { emit_root_contributed_menus(); });
         emit_children(w);
       }
       return;
@@ -3677,6 +4357,9 @@ void Runtime::Impl::emit_node(const Widget &w) {
     // §5.9: a menu straight in the bar with the Windows menu's title takes its items.
     const bool merge = windows_menu.merged && menubar_depth > 0 && menu_depth == 0 &&
                        app_menu_depth == 0 && w.label == windows_menu.title;
+    // ARIADNE_SHELL.md 4.7 one of a bar's menus (the document's, or an application's in its menu)
+    // takes what the granted documents it loads add to its title, after its own items.
+    const bool top = menubar_depth > 0 && menu_depth == 0;
     if (b.begin_menu(label)) {
       ++menu_depth;
       WalkFrame after; // its items, then the Windows menu's when it merges, end_menu (leave_node)
@@ -3685,6 +4368,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
       after.dis = dis;
       after.flag = merge;
       walk_.push_back(std::move(after));
+      if (top)
+        emit_contributions(menu_contributions(w.label), !w.children.empty());
       emit_children(w);
       return;
     }
@@ -3787,6 +4472,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
     const std::string backend_id = scope_stack.empty() ? id : id + "@" + current_prefix();
     const bool visible = b.begin_window(wtitle.c_str(), backend_id.c_str(), w.size, w.frame_border,
                                         w.closable ? &open : nullptr);
+    note_window(b); // ARIADNE_SHELL.md 4.6 whose window has the focus, and the pointer
     if (can_maximize && maximized != was_maximized)
       write<int>(app, max_path, maximized ? 1 : 0); // its button
     if (maximized)
@@ -3803,7 +4489,9 @@ void Runtime::Impl::emit_node(const Widget &w) {
       write<std::string>(app, geo_path, format_geom(persist));
     if (visible) {
       b.push_id(id.c_str());
-      if (w.context_menu) // §5.30 its right-click menu: over its body, inside the window
+      // §5.30 its right-click menu: over its body, inside the window (one with items, its own or
+      // added, ARIADNE_SHELL.md 4.7)
+      if (context_menu_shown(w, ContextMenuOver::Window))
         b.begin_context_area(context_id(w).c_str(), ContextMenuOver::Window);
       // After its body: the backdrop and context area end, its menu, pop_id, end_window and the
       // open state written (leave_node).
@@ -3831,7 +4519,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
       b.push_id(w.id.c_str());
     // §5.30 its right-click menu is over all of it (the document root's is the main view's, which
     // render() opens after the walk).
-    const bool menu = w.context_menu && &w != &root;
+    const bool menu = &w != &root && context_menu_shown(w, ContextMenuOver::Item);
     if (menu)
       b.begin_context_area(context_id(w).c_str(), ContextMenuOver::Item);
     // §4.6 a group with pointer handlers of its own, or `hover: highlight`, is one item over its
@@ -3970,6 +4658,11 @@ void Runtime::Impl::emit_node(const Widget &w) {
       ++clicks_fired;
     break;
   }
+
+  case Kind::Table: // the header row, then its rows on the walk; its end is leave_node's
+    if (begin_table(w, dis))
+      return;
+    break;
 
   case Kind::Settings: {
     if (!settings_watch) {
@@ -4207,6 +4900,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
     const std::string path = resolve(w.bind);
     const std::string cur = read_or_seed<std::string>(app, path, w.sdef);
     const StringEdit e = b.input_text(label, path.c_str(), cur, w.password);
+    note_text_field(b); // ARIADNE_SHELL.md 4.6 a field being typed into keeps keys from mounts
     if (e.committed) {
       write<std::string>(app, path, e.value);
       if (!w.on.empty()) // send-on-commit (e.g. a chat box's Enter) — fire AFTER the write so the
@@ -4226,6 +4920,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
     o.send = w.send;
     o.live = w.live || !w.on_change.empty();
     const MessageEdit e = b.message_input(label, path.c_str(), cur, o);
+    note_text_field(b);
     if (e.submitted) {
       write<std::string>(app, path, std::string()); // sent: the draft is done with
       enqueue_fields(w.on, {{"text", e.value}});    // a program reads (get-attr event "text")
@@ -4264,6 +4959,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
     const std::string path = resolve(w.bind);
     const int cur = read_or_seed<int>(app, path, w.idef);
     const StringEdit e = b.input_text(label, path.c_str(), std::to_string(cur), false);
+    note_text_field(b);
     if (e.committed) {
       int next = cur; // fail-safe: a non-numeric entry keeps the current value
       try {
@@ -4415,7 +5111,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
     //     the bound value, hands it in, and writes back on the committed edge;
     //  3. else a placeholder (neither knows this type).
     // §5.30 its right-click menu is over all of it; a scene view (a viewport) adds its pick.
-    if (w.context_menu)
+    const bool shown_menu = context_menu_shown(w, ContextMenuOver::Item);
+    if (shown_menu)
       b.begin_context_area(context_id(w).c_str(), ContextMenuOver::Item);
     Runtime::ContextPick pick;
     if (const WidgetEmitFn fn = lookup_widget(app, w.custom_type)) {
@@ -4447,7 +5144,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
       if (e.handled)
         pick = std::move(e.context_pick);
     }
-    if (w.context_menu) {
+    if (shown_menu) {
       b.end_context_area();
       WalkFrame after; // the rest of the widget after its menu (leave_node)
       after.op = WalkFrame::Op::Node;
@@ -4488,8 +5185,9 @@ void Runtime::Impl::emit_node_tail(const Widget &w, bool dis, bool inner_click) 
   };
   // A group's click is the innermost taker's: a widget inside it with an on_click of its own (an
   // avatar opening a profile in a card opening a post), or a button, keeps it.
-  // A heatmap's on_click, on_hover and tooltip are per cell, its own (emit_heatmap).
-  const bool own_pointer = w.kind == Kind::Heatmap;
+  // A heatmap's on_click, on_hover and tooltip are per cell, its own (emit_heatmap). A table has
+  // none of its own: they go on its cells (the last item drawn is its last cell).
+  const bool own_pointer = w.kind == Kind::Heatmap || w.kind == Kind::Table;
   if (!own_pointer && !w.on_click.empty() && !inner_click && b.item_clicked()) {
     fire_pointer(w.on_click);
     ++clicks_fired;
@@ -4548,7 +5246,7 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
     if (f.stage == 0) {
       if (f.backdrop)
         b.end_backdrop();
-      if (w.context_menu) {
+      if (context_menu_shown(w, ContextMenuOver::Window)) {
         b.end_context_area();
         f.stage = 1;
         walk_.push_back(std::move(f));
@@ -4568,7 +5266,7 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
       f.flag = clicks_fired != f.count; // something inside it took this walk's click
       if (f.item)
         b.end_item_group();
-      if (w.context_menu && &w != &root) {
+      if (&w != &root && context_menu_shown(w, ContextMenuOver::Item)) {
         b.end_context_area();
         f.stage = 1;
         walk_.push_back(std::move(f));
@@ -4581,6 +5279,7 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
       b.pop_id();
     break;
   case Kind::Tabs:
+  case Kind::Table: // its rows and its grid are done
     b.pop_id();
     break;
   default: // Kind::Custom, after its menu
@@ -5625,7 +6324,13 @@ void Runtime::Impl::render() {
     }
     planted_holes.clear();
     wired_mounts.clear();
+    clear_settings_holes(std::string()); // ARIADNE_SHELL.md 4.8 planted afresh as the walk meets
+                                         // each mount
+    data_bound_.clear(); // the new tree's load:s bind theirs as they first draw
     drop_mount_ticks(); // §12 the old tree's module ticks the new one does not keep
+    // ARIADNE_SHELL.md 4.6 the new tree's load:s publish their command lines again as the walk
+    // meets them (plan_windows_menu, above, found them and what they hold).
+    prepared_mounts_.clear();
     if (fullscreen.active)
       close_fullscreen(); // §5.13 its widget is the old tree's
   }
@@ -5633,6 +6338,7 @@ void Runtime::Impl::render() {
       pinned_clock
           ? *pinned_clock
           : std::chrono::duration<double>(std::chrono::steady_clock::now() - clock_epoch).count();
+  escape_hold(); // ARIADNE_SHELL.md 4.4 (SH6) Escape held a second: the front application back
   if (forget_layout_pending) { // a new document: its windows are laid out afresh
     forget_layout_pending = false;
     laid_out.clear();
@@ -5648,15 +6354,19 @@ void Runtime::Impl::render() {
   windows_menu_drawn = false;
   apps_drawn = false;
   first_bar_drawn = false;
-  reconcile_mounts(); // ARIADNE_SHELL.md 4.2 the mounts: entries opened, closed or changed
-  plan_frame_apps();  // §5.25 the repeated applications' instances this frame
-  measure_mounts();   // 4.11 their memory, their time at the limit, the notice
+  contributed_menus_drawn = false;
+  reconcile_mounts();    // ARIADNE_SHELL.md 4.2 the mounts: entries opened, closed or changed
+  refresh_withdrawals(); // 4.5 what the user withdrew comes off at this frame
+  plan_frame_apps();     // §5.25 the repeated applications' instances this frame
+  measure_mounts();      // 4.11 their memory, their time at the limit, the notice
   mirror_apps();
+  refresh_view_grants(); // 4.14 who may ask for the main window, as their grants now stand
   backend->begin_frame();
   clicks_fired = 0;
   instance_path.clear();
   // §5.13 the fullscreen view, when one is open, in place of the whole tree.
   if (!fullscreen.active || !emit_fullscreen()) {
+    emit_main_window(); // ARIADNE_SHELL.md 4.14 behind every window, before the menu bar
     // §5.9: a document with no menubar but a closable window gets a menubar holding just the
     // Windows menu, so a window closed with its X can be opened again.
     // §5.25 and one whose loaded documents have menubars gets one holding theirs.
@@ -5685,10 +6395,12 @@ void Runtime::Impl::render() {
     emit(root);
     // §5.30 the document's own right-click menu, over the main view: after every window, so a
     // window's or a group's menu under the pointer opens instead.
-    if (root.context_menu && root.repeat.empty() && visible(root))
+    if (root.repeat.empty() && visible(root) && context_menu_shown(root, ContextMenuOver::Main))
       run_walk([&] { emit_context_menu(root, ContextMenuOver::Main, main_view_pick); });
-    emit_notify_window(); // §5.24, while Show all... has it open
-    emit_budget_window(); // ARIADNE_SHELL.md 4.11, while a notice's click has it open
+    emit_notify_window();      // §5.24, while Show all... has it open
+    emit_budget_window();      // ARIADNE_SHELL.md 4.11, while a notice's click has it open
+    emit_ask_window();         // 4.5 while an application asks the user
+    emit_permissions_window(); // 4.5 while an application's Permissions... has it open
     // §10.8 the Runtime's own "Open file" window, over the document, while a (file-pick) waits
     // on it.
     if (file_pick->cancel.exchange(false))
@@ -5700,6 +6412,7 @@ void Runtime::Impl::render() {
   std::erase_if(menu_events, [this](const auto &kv) { return kv.second.walk != walk_no; });
   ++walk_no;
   backend->end_frame();
+  end_frame_focus(); // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer were this frame
   autofocus_shown.swap(autofocus_now);
   autofocus_now.clear();
   maximized_shown.swap(maximized_now);
@@ -5726,9 +6439,18 @@ void Runtime::Impl::render() {
 void Runtime::Impl::plan_windows_menu() {
   WindowsMenuPlan p;
   std::vector<std::pair<const Widget *, std::string>> mounts; // the mounts: slots met
+  std::map<std::string, std::shared_ptr<const MountGrants>> loads; // the load:s' mounts met
+  // ARIADNE_SHELL.md 4.8 the documents' shares:, by scope: the root's, then each mount's.
+  std::map<std::string, std::shared_ptr<const Shares>> shares;
+  if (root.shares)
+    shares[prefix] = root.shares;
   std::set<std::string> toggled;   // open-state paths a menu item of the document already toggles
   std::set<std::string> bar_menus; // the titles of the menus straight in a menubar
   std::vector<WindowsMenuPlan::Item> windows;
+  // ARIADNE_SHELL.md 4.3 the mounts with a scene or datasets (scene_plan_), and the open
+  // mounts: entries' wrappers among them (a load: met in the walk is any other mount).
+  std::vector<ScenePlan> scene_plan;
+  std::set<const Widget *> slot_wrappers;
   // Walk the tree with the scope each node resolves its binds in (a load: mount scopes its
   // children, §12). A repeated widget is made per frame: a repeated window's instances are listed
   // as the menu is drawn (repeated_windows).
@@ -5792,6 +6514,11 @@ void Runtime::Impl::plan_windows_menu() {
           p.repeated.emplace_back(&w, scope);
           p.any_closable = p.any_closable || w.closable;
         }
+        // ARIADNE_SHELL.md 4.3 its scene would need a SceneGraph per instance: not drawn.
+        if (!w.scope.empty() && w.mount_scene && w.mount_scene->has_scene())
+          warn_once("ari: a repeated load:'s scene is not drawn (" + resolve_bind(scope, w.scope) +
+                    "): its instances share one sub-prefix pattern, and each would need a scene "
+                    "of its own");
         // §5.25 a repeated mount with a menubar of its own: an application per instance.
         if (!w.scope.empty()) {
           if (const Widget *bar = first_bar(w)) {
@@ -5813,6 +6540,17 @@ void Runtime::Impl::plan_windows_menu() {
         v.mount = &w;
         v.mount_scope = inner;
         v.mount_parent = scope;
+        if (w.contributes) // ARIADNE_SHELL.md 4.7, 4.14 what it adds
+          p.contributors.push_back({&w, inner, scope});
+        if (w.shares) // 4.8 and what it shares with the documents it loads
+          shares[inner] = w.shares;
+        // ARIADNE_SHELL.md 4.5 a load:'s mount and what it holds (a mounts: entry's is its slot's)
+        if (!is_mounts_app(inner))
+          loads[inner] = w.grants;
+        if (w.mount_scene && !slot_wrappers.count(&w)) // a load:'s (4.3)
+          scene_plan.push_back(
+              {inner, !w.app_name.empty() ? w.app_name : w.scope.substr(w.scope.rfind('.') + 1),
+               scope, w.mount_scene, std::string(), nullptr});
       }
       const Widget *const mount = v.mount;
       const std::string &mount_scope = v.mount_scope;
@@ -5885,6 +6623,12 @@ void Runtime::Impl::plan_windows_menu() {
           todo.push_back({nullptr, scope, false, nullptr, {}, {}, *e}); // then its application
           todo.push_back({(*e)->second.wrapper.get(), scope, false, nullptr, {}, {}});
         }
+        for (const auto *e : open) // 4.3 each one's scene and datasets
+          if (const Widget *wr = e->second.wrapper.get(); wr->mount_scene) {
+            slot_wrappers.insert(wr);
+            scene_plan.push_back({e->first, e->second.name, scope, wr->mount_scene,
+                                  key + cvc::state::SEPARATOR + e->second.as, w.mounts});
+          }
         break;
       }
       case Kind::Window: {
@@ -5892,6 +6636,8 @@ void Runtime::Impl::plan_windows_menu() {
         windows.push_back({w.label.empty() ? id : w.label,
                            resolve_bind(scope, "tree." + id + ".open"),
                            resolve_bind(scope, "tree." + id + ".raise")});
+        if (mount && id == kSceneWindowId) // the loader's scene window, shown as its scene is
+          windows.back().when_path = resolve_bind(scope, "ariadne.scene");
         p.any_closable = p.any_closable || w.closable;
         in_menubar = false;
         break;
@@ -5916,8 +6662,25 @@ void Runtime::Impl::plan_windows_menu() {
     if (!a.repeat && named[a.name] > 1)
       a.name += " (" + a.mount->scope.substr(a.mount->scope.rfind('.') + 1) + ")";
   p.toggled = std::move(toggled);
+  // ARIADNE_SHELL.md 4.7 the root's own contributed menus its bars have not got (empty: its items
+  // join as they join any of its menus), and each contributor's menus for its application menu.
+  std::vector<Widget> root_menus;
+  if (root.contributes)
+    for (const ContributedMenu &m : root.contributes->menus)
+      if (!bar_menus.count(m.name))
+        root_menus.push_back(menu(m.name, {}));
+  std::map<std::string, std::vector<Widget>> own_menus;
+  for (const WindowsMenuPlan::Contributor &c : p.contributors)
+    for (const ContributedMenu &m : c.mount->contributes->menus)
+      own_menus[c.scope].push_back(menu(m.name, m.items));
+  root_contributed_menus_ = std::move(root_menus);
+  root_bar_menus_ = std::move(bar_menus);
+  own_contributed_menus_ = std::move(own_menus);
   windows_menu = std::move(p);
   mounts_widgets_ = std::move(mounts);
+  load_grants_ = std::move(loads);
+  shares_of_ = std::move(shares);
+  scene_plan_ = std::move(scene_plan);
 }
 
 std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
@@ -5948,9 +6711,14 @@ std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
   return out;
 }
 
+bool Runtime::Impl::windows_menu_listed(const WindowsMenuPlan::Item &it) {
+  return it.when_path.empty() || read_string(app, it.when_path) == "1";
+}
+
 bool Runtime::Impl::windows_menu_has_items() {
-  return !windows_menu.items.empty() || !frame_apps.empty() ||
-         (!windows_menu.repeated.empty() && !repeated_windows().empty());
+  return std::any_of(windows_menu.items.begin(), windows_menu.items.end(),
+                     [&](const WindowsMenuPlan::Item &it) { return windows_menu_listed(it); }) ||
+         !frame_apps.empty() || (!windows_menu.repeated.empty() && !repeated_windows().empty());
 }
 
 void Runtime::Impl::emit_windows_menu(const std::string &title) {
@@ -5977,8 +6745,9 @@ void Runtime::Impl::emit_windows_menu_items() {
     }
   };
   for (const WindowsMenuPlan::Item &it : windows_menu.items)
-    if (quit_apps.empty() || app_running(it.open_path)) // §5.25 a quit application's come back
-      item(it.title, it.open_path, it.raise_path);      // with it
+    if ((quit_apps.empty() || app_running(it.open_path)) && // §5.25 a quit application's come
+        windows_menu_listed(it))                            // back with it
+      item(it.title, it.open_path, it.raise_path);
   for (const RepeatedWindow &r : repeated_windows()) {
     b.push_id(r.id.c_str()); // two instances may share a title (the label, before their names)
     item(r.title, r.open_path, r.raise_path);
@@ -6195,6 +6964,16 @@ void Runtime::Impl::mirror_apps() {
     return;
   const std::string base = resolve_bind(prefix, "ariadne.apps");
   std::map<std::string, MirroredApp> now;
+  // 4.14 the application in front, and the requests the gate holds (each frame: both change by
+  // the verbs, on the programs' threads).
+  const std::string fk = front_path();
+  const std::string front = fk.empty() ? std::string() : read_string(app, fk);
+  std::map<std::string, std::string> asked;
+  {
+    std::lock_guard<std::mutex> lock(view_gate_->m);
+    for (const auto &[scope, ask] : view_gate_->asks)
+      asked[scope] = ask.allowed ? "allowed" : (ask.notice != 0 ? "asked" : "");
+  }
   // ARIADNE_SHELL.md 4.11 a mounts: application's budget and its share of it, for the Processes
   // view: its last frame's steps and seconds, its memory, each limit, and whether it was held; at
   // most twice a second, as the view polls.
@@ -6207,9 +6986,21 @@ void Runtime::Impl::mirror_apps() {
     m.name = a.name;
     m.scope = cvc::state_exec::process_scope(a.scope, prefix);
     m.running = app_running(a.scope);
+    m.front = !front.empty() && app_id_of(a.scope) == front;
+    if (const auto it = asked.find(a.scope); it != asked.end())
+      m.main_view = it->second;
     const auto slot = mount_slots_.find(a.scope);
     if (slot != mount_slots_.end())
       m.principal = slot->second.principal;
+    // ARIADNE_SHELL.md 4.9 what it asked for (its requires:'s grant tokens) and what it holds now
+    if (a.mount)
+      for (const HostRequirement &req : a.mount->requirements)
+        if (is_grant_token(req.name) &&
+            (',' + m.asked + ',').find(',' + req.name + ',') == std::string::npos)
+          m.asked += (m.asked.empty() ? "" : ",") + req.name;
+    if (const MountGrants *g = grants_of(a.scope))
+      for (const std::string &t : g->held)
+        m.grants += (m.grants.empty() ? "" : ",") + t;
     std::string key = app_key(m.scope);
     if (key.empty())
       key = "app";
@@ -6225,6 +7016,14 @@ void Runtime::Impl::mirror_apps() {
       write<int>(app, at + "running", m.running ? 1 : 0);
     if (was == mirrored_apps.end() || was->second.principal != m.principal)
       write<std::string>(app, at + "principal", m.principal);
+    if (was == mirrored_apps.end() || was->second.asked != m.asked)
+      write<std::string>(app, at + "asked", m.asked);
+    if (was == mirrored_apps.end() || was->second.grants != m.grants)
+      write<std::string>(app, at + "grants", m.grants);
+    if (was == mirrored_apps.end() || was->second.front != m.front)
+      write<int>(app, at + "front", m.front ? 1 : 0);
+    if (was == mirrored_apps.end() || was->second.main_view != m.main_view)
+      write<std::string>(app, at + "main_view", m.main_view);
     if (slot != mount_slots_.end() && slot->second.account &&
         (budgets || was == mirrored_apps.end())) {
       const cvc::state_exec::frame_account &acc = *slot->second.account;
@@ -6275,8 +7074,11 @@ void Runtime::Impl::app_menu(std::size_t k) {
     b.pop_id();
     return;
   }
-  if (!a.bar) { // ARIADNE_SHELL.md 4.9 a mounts: application without a bar: its commands alone
-    app_commands(a);
+  // ARIADNE_SHELL.md 4.7 the menus it contributes that its parent has not got (or all of them,
+  // without extend.menubar), as submenus after its bar's entries.
+  const std::vector<const Widget *> own = own_menus_for(a);
+  if (!a.bar && own.empty()) { // ARIADNE_SHELL.md 4.9 a mounts: application without a bar: its
+    app_commands(a);           // commands alone
     return;
   }
   const PushedScope in = push_scope(a.scope, a.functions);
@@ -6287,12 +7089,27 @@ void Runtime::Impl::app_menu(std::size_t k) {
     backend->separator();
     app_commands(frame_apps[k]);
   });
-  emit_children(*a.bar);
+  push_menus(own);
+  if (a.bar)
+    emit_children(*a.bar);
 }
 
-// The end of an application's menu: Restart and Quit, and Close for a mounts: entry's.
+// The end of an application's menu: where its scene is drawn (ARIADNE_SHELL.md 4.4),
+// Permissions..., Restart and Quit, and Close for a mounts: entry's.
 void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
   Backend &b = *backend;
+  // SH6 the main view or its window, the user's choice (whatever the document's override says):
+  // offered while the document has a front: key and the application's scene is drawn here.
+  if (!front_path().empty() && outer_app_scope(prefix, a.scope) == a.scope &&
+      mount_scene_drawn(a.scope)) {
+    const bool in_front = front_scene() == a.scope;
+    if (b.menu_item_action(in_front ? "Show in a window" : "Show in the main view"))
+      queued_events.push_back(
+          {kAppEvent + std::string(in_front ? "view-window:" : "view-main:") + a.scope, prefix});
+  }
+  // ARIADNE_SHELL.md 4.5, 4.9 what it asked for and holds, each token one the user can withdraw
+  if (b.menu_item_action("Permissions..."))
+    queued_events.push_back({kAppEvent + std::string("permissions:") + a.scope, prefix});
   if (b.menu_item_action(("Restart " + a.name).c_str()))
     queued_events.push_back({kAppEvent + std::string("restart:") + a.scope, prefix});
   if (b.menu_item_action(("Quit " + a.name).c_str()))
@@ -6306,6 +7123,7 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
 // §5.25 Quit: the application's windows, menus and tray icons go, its on_tick: and the programs it
 // started stop. Its state stays, so opening it again (Windows > Applications) resumes it.
 void Runtime::Impl::quit_app(const std::string &scope) {
+  release_front(scope); // ARIADNE_SHELL.md 4.14 the default main window comes back
   for (auto it = mount_ticks_.begin(); it != mount_ticks_.end();) {
     if (path_under(it->first, scope)) {
       stop_resident(it->second.resident);
@@ -6342,6 +7160,7 @@ void Runtime::Impl::restart_app(const std::string &scope) {
   for (std::set<std::string> *done : {&wired_mounts, &ran_inits})
     for (auto it = done->begin(); it != done->end();)
       it = path_under(*it, scope) ? done->erase(it) : std::next(it);
+  clear_settings_holes(scope); // ARIADNE_SHELL.md 4.8 its subtree went: planted again as it draws
   cvc::notify_clear_under(app, scope);
   quit_apps.erase(scope);
 }
@@ -6357,6 +7176,49 @@ bool clean_mount_id(const std::string &as) {
   return std::all_of(as.begin(), as.end(), [](char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
   });
+}
+
+// ARIADNE_SHELL.md 4.5, 4.6 a mounts: entry's list at `path` (its grants, its argv): its children's
+// values, in order (numbered children by their number), else its own value split at spaces (and
+// at commas, with `commas`). `has` says whether the entry has the key at all.
+std::vector<std::string> entry_list(cvc::app &app, const std::string &path, bool &has,
+                                    bool commas) {
+  std::vector<std::string> out;
+  has = false;
+  try {
+    cvc::state *n = cvc::state::instance(app).findDescendant(path);
+    if (!n)
+      return out;
+    has = true;
+    std::vector<std::string> kids = n->childNames();
+    if (!kids.empty()) {
+      const auto number = [](const std::string &s) {
+        return !s.empty() &&
+               std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
+      };
+      if (std::all_of(kids.begin(), kids.end(), number))
+        std::sort(kids.begin(), kids.end(), [](const std::string &a, const std::string &b) {
+          return a.size() != b.size() ? a.size() < b.size() : a < b;
+        });
+      for (const std::string &k : kids)
+        out.push_back(read_string(app, path + cvc::state::SEPARATOR + k));
+      return out;
+    }
+    std::string item;
+    for (const char c : read_string(app, path)) {
+      if (c == ' ' || c == '\t' || c == '\n' || (commas && c == ',')) {
+        if (!item.empty())
+          out.push_back(std::move(item));
+        item.clear();
+      } else {
+        item.push_back(c);
+      }
+    }
+    if (!item.empty())
+      out.push_back(std::move(item));
+  } catch (const std::exception &) {
+  }
+  return out;
 }
 
 // `uri` as an id: its last path segment without its extension, made a clean segment.
@@ -6550,12 +7412,79 @@ Runtime::Impl::account_for(const std::string &scope) const {
 void Runtime::Impl::publish_mount_status(const MountSlot &slot) {
   const std::string at = slot.slot_key + cvc::state::SEPARATOR + slot.as + cvc::state::SEPARATOR;
   try {
-    write<std::string>(app, at + "status", slot.wrapper ? "open" : "refused");
+    // ARIADNE_SHELL.md 4.12 (SH13) a link still being fetched, and 4.5 asking: held back until
+    // the user answers what it requires.
+    write<std::string>(app, at + "status",
+                       slot.wrapper            ? "open"
+                       : slot.pending          ? "fetching"
+                       : !slot.waiting.empty() ? "asking"
+                                               : "refused");
+    // 4.12 (SH13) where a link's document came from, for the shell's badge: source.kind is ""
+    // for a document no link named.
+    const std::string src = at + "source" + cvc::state::SEPARATOR;
+    write<std::string>(app, src + "kind", slot.source.kind);
+    write<std::string>(app, src + "url", slot.source.url);
+    write<long long>(app, src + "pinned", slot.source.pinned ? 1 : 0);
+    write<std::string>(app, src + "sha256", slot.source.sha256);
+    write<std::string>(app, src + "signature", slot.source.signature);
+    write<std::string>(app, src + "signer", slot.source.signer);
+    write<std::string>(app, src + "publisher", slot.source.publisher);
+    write<long long>(app, src + "from_cache", slot.source.from_cache ? 1 : 0);
     write<std::string>(app, at + "error", slot.refused);
     write<std::string>(app, at + "principal", slot.principal);
     write<std::string>(app, at + "name", slot.name);
+    // ARIADNE_SHELL.md 4.5 the grant tokens it holds (less what the user withdrew), what it asks
+    // the user for, and 4.12 the origins it reaches beyond its principal's, each a comma-separated
+    // list ("" when refused).
+    std::string holds, origins, asking;
+    if (slot.wrapper)
+      if (const MountGrants *g = grants_of(resolve_bind(slot.parent_scope, "includes." + slot.as)))
+        for (const std::string &t : g->held)
+          holds += (holds.empty() ? "" : ",") + t;
+    for (const std::string &o : slot.wrapper ? slot.net_origins : std::vector<std::string>{})
+      origins += (origins.empty() ? "" : ",") + o;
+    for (const std::string &t : slot.asking)
+      asking += (asking.empty() ? "" : ",") + t;
+    write<std::string>(app, at + "holds", holds);
+    write<std::string>(app, at + "asking", asking);
+    write<std::string>(app, at + "net_origins", origins);
   } catch (const std::exception &) {
   }
+}
+
+namespace {
+// 4.12 the origins a mount holds beyond its principal's default: what it asked for and was granted
+// (in the form SH11's net host reads), less a remote principal's own origin, which it reaches
+// anyway.
+std::vector<std::string> held_origins(const Widget &wrapper, const std::string &principal) {
+  std::vector<std::string> out =
+      wrapper.grants ? wrapper.grants->net_origins : std::vector<std::string>{};
+  const std::string remote = "remote:";
+  if (principal.rfind(remote, 0) == 0)
+    std::erase(out, policy_origin(principal.substr(remote.size())));
+  return out;
+}
+} // namespace
+
+MountRequest Runtime::Impl::mount_request(const MountSlot &slot, const MountsSpec &spec) const {
+  MountRequest rq;
+  rq.uri = slot.uri;
+  rq.as = slot.as;
+  rq.args = slot.args;
+  rq.base_dir = spec.base;
+  // 4.5 what the entry is granted: its slot's grants: (the defaults without one), picked by its
+  // own grants, with the user's answers to what the slot asks them, which the loader bounds by
+  // what the document holding the slot holds.
+  const Answers ans = answers(resolve_bind(slot.parent_scope, "includes." + slot.as));
+  GrantSet granted = answer_asks(slot_grant_set(slot, spec), ans.allowed, ans.denied);
+  rq.grants = std::make_shared<const GrantSet>(std::move(granted));
+  if (const std::string up = app_of(slot.parent_scope); !up.empty())
+    if (const MountGrants *g = grants_of(up))
+      rq.held_by = std::make_shared<const MountGrants>(*g);
+  // 4.6 and its command line.
+  rq.has_argv = slot.has_argv;
+  rq.argv = slot.argv;
+  return rq;
 }
 
 void Runtime::Impl::refuse_mount(MountSlot &slot, const std::string &why) {
@@ -6596,11 +7525,21 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     return refuse_mount(slot, "it is mounted too deep (" + std::to_string(kMaxMountDepth) + ")");
   if (!mount_loader_)
     return refuse_mount(slot, "this host does not mount documents (it has no loader)");
-  MountRequest rq;
-  rq.uri = slot.uri;
-  rq.as = slot.as;
-  rq.args = slot.args;
-  rq.base_dir = spec.base;
+  MountRequest rq = mount_request(slot, spec);
+  // 4.12 (SH12) who it will run as, before the loader reads a byte of it. A mount inside a
+  // sandboxed document may open only what that document may read, and runs as its own principal,
+  // or as that document's when its own is local: what a document loads cannot raise it.
+  {
+    const ScopePrincipal up = scope_principal(app, slot.parent_scope);
+    if (const std::string why = sandbox_uri_refusal(up, slot.uri, spec.base); !why.empty())
+      return refuse_mount(slot, why);
+    ScopePrincipal pre;
+    pre.principal = mount_principal(w, slot.parent_scope, slot.uri, std::string(), slot.catalog);
+    if (pre.local())
+      pre = up;
+    rq.principal = pre.principal;
+    rq.files_root = pre.files_root;
+  }
   MountResult r;
   try {
     r = mount_loader_(rq);
@@ -6608,6 +7547,17 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     r.ok = false;
     r.error = e.what();
   }
+  if (r.pending) { // 4.12 (SH13) a link still being fetched: shown as fetching, asked again
+    if (!slot.pending) {
+      slot.pending = true;
+      slot.refused.clear();
+      slot.source = r.source;
+      publish_mount_status(slot);
+    }
+    return;
+  }
+  slot.pending = false;
+  slot.source = r.source;
   const std::string sub = resolve_bind(slot.parent_scope, "includes." + slot.as);
   for (const std::string &warning : r.warnings) { // its own parse's, named as the mount's
     cvc::notification n;
@@ -6617,12 +7567,35 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     n.source = slot.as;
     cvc::notify(app, std::move(n));
   }
+  slot.warnings = r.warnings;
   slot.canonical = r.canonical;
   slot.sources = std::move(r.sources);
   slot.stamps = std::move(r.source_stamps);
   if (!r.ok)
     return refuse_mount(slot, r.error.empty() ? "it could not be loaded" : r.error);
+  // 4.5 what its slot puts to the user: what the user allowed it opens with; what it asks for and
+  // has no answer is put to the user (emit_ask_window), and a required one holds it back until
+  // then, unrefused (status asking).
+  slot.asked_tokens = slot_grant_set(slot, spec).ask;
+  slot.opened_allowed.clear();
+  for (const std::string &t : answers(sub).allowed)
+    if (slot.asked_tokens.count(t))
+      slot.opened_allowed.insert(t);
+  slot.asking = r.wrapper.grants ? r.wrapper.grants->asking : std::vector<std::string>{};
+  slot.waiting = r.wrapper.grants ? r.wrapper.grants->waiting : std::vector<std::string>{};
+  if (!slot.waiting.empty()) {
+    if (!r.wrapper.app_name.empty())
+      slot.name = r.wrapper.app_name;
+    slot.wrapper.reset();
+    slot.account.reset();
+    slot.refused.clear();
+    publish_mount_status(slot);
+    return;
+  }
   slot.principal = mount_principal(w, slot.parent_scope, slot.uri, slot.canonical, slot.catalog);
+  // 4.12 the origins it holds beyond its principal's default (its net.origin asks, as granted),
+  // recorded with its principal below, where SH11's net host reads them.
+  slot.net_origins = held_origins(r.wrapper, slot.principal);
   // 4.12 SH11: what its programs and widgets reach (the network, its credentials, end-to-end keys
   // and sign-ins) is its principal's, recorded under its scope before any of them is built. The
   // entry may give a local application a network of its own (shell.apps.<as>.net_policy,
@@ -6631,11 +7604,32 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   {
     ScopePrincipal who;
     who.principal = slot.principal;
+    who.net_origins = slot.net_origins;
     const std::string entry =
         slot.slot_key + cvc::state::SEPARATOR + slot.as + cvc::state::SEPARATOR;
     who.net_policy = read_string(app, entry + "net_policy");
     who.credential_store = read_string(app, entry + "credential_store");
     who.e2ee_store = read_string(app, entry + "e2ee_store");
+    // SH12: the host verbs the shell grants it by name (the entry's verbs:, a list, or one string
+    // of names joined by commas), and where its local files are (SH13's fetched set).
+    for (const std::string &v : mount_list({}, entry + "verbs", std::string())) {
+      std::istringstream names(v);
+      for (std::string name; std::getline(names, name, ',');) {
+        name.erase(0, name.find_first_not_of(" \t"));
+        name.erase(name.find_last_not_of(" \t") + 1);
+        if (!name.empty())
+          who.host_verbs.push_back(name);
+      }
+    }
+    // A mount inside a sandboxed document gets no verb that document does not hold: the entry is
+    // that document's to write.
+    if (const ScopePrincipal up = scope_principal(app, slot.parent_scope); !up.local())
+      std::erase_if(who.host_verbs,
+                    [&up](const std::string &v) { return !sandbox_verb_allowed(up, v); });
+    who.files_root = r.files_root.empty() ? rq.files_root : r.files_root;
+    if (const std::string why = sandbox_mount_refusal(r.wrapper, who, slot.parent_scope);
+        !why.empty())
+      return refuse_mount(slot, why);
     if (const std::string why = set_scope_principal(app, sub, who); !why.empty())
       return refuse_mount(slot, why);
     slot.principal = scope_principal(app, sub).principal; // as the store keys it
@@ -6644,6 +7638,9 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   if (!slot.wrapper->app_name.empty())
     slot.name = slot.wrapper->app_name;
   slot.refused.clear();
+  if (slot.opened == 0) // ARIADNE_SHELL.md 4.14 its place in the order (kept when parsed again)
+    slot.opened = ++mounts_opened_;
+  slot.tests = std::move(r.tests);
   slot.account = std::make_shared<cvc::state_exec::frame_account>();
   apply_mount_budget(slot);
   publish_mount_status(slot);
@@ -6655,6 +7652,10 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   if (!fns.empty())
     mount_functions[sub] = fns;
   const Widget &wrapper = *slot.wrapper;
+  publish_command_line(sub, wrapper); // 4.6 its argv and args, before its init: reads them
+  sync_settings_holes(slot.parent_scope, sub); // 4.8 ... and the settings shared with it
+  if (wrapper.mount_scene && !wrapper.mount_scene->data.empty()) // before its init: (4.3)
+    bind_mount_data(sub, *wrapper.mount_scene);
   if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty()) &&
       ran_inits.insert(sub).second) {
     seed_state(app, sub, wrapper.state_seeds); // just before init:, which may override them
@@ -6688,8 +7689,17 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
   // 4.12: its programs and their children are gone (cleared only now, so none is built in between
   // as the scope's parent); the next open records it again.
   clear_scope_principal(app, sub);
+  clear_settings_holes(sub); // 4.8 what it reached of the shared settings
+  for (auto e = withdrawn_.begin(); e != withdrawn_.end();)
+    e = path_under(e->first, sub) ? withdrawn_.erase(e) : std::next(e);
   for (auto q = quit_apps.begin(); q != quit_apps.end();)
     q = path_under(*q, sub) ? quit_apps.erase(q) : std::next(q);
+  // 4.6 the keyboard focus, the keys held down and the pointer's button go with it.
+  if (!focused_app_.empty() && path_under(focused_app_, sub))
+    focused_app_.clear();
+  if (!pointer_app_.empty() && path_under(pointer_app_, sub))
+    pointer_app_.clear();
+  std::erase_if(keys_down_, [&](const auto &kv) { return path_under(kv.second, sub); });
   for (std::map<std::string, std::string> *m : {&mount_names, &mount_functions})
     for (auto e = m->begin(); e != m->end();)
       e = path_under(e->first, sub) ? m->erase(e) : std::next(e);
@@ -6730,6 +7740,8 @@ bool Runtime::Impl::reconcile_mounts_once() {
     std::string key, scope, as, uri, sub;
     std::vector<std::pair<std::string, std::string>> args;
     bool catalog = false; // 4.12 <entry>.catalog: the slot's document says it is its catalog's
+    bool has_grants = false, has_argv = false; // ARIADNE_SHELL.md 4.5, 4.6
+    std::vector<std::string> grants, argv;
   };
   std::vector<Want> want;
   std::set<std::string> wanted;
@@ -6769,6 +7781,9 @@ bool Runtime::Impl::reconcile_mounts_once() {
                                                         cvc::state::SEPARATOR + a));
       } catch (const std::exception &) {
       }
+      // Its own grants (picked from the slot's) and its argv, when it names them.
+      x.grants = entry_list(app, entry + cvc::state::SEPARATOR + "grants", x.has_grants, true);
+      x.argv = entry_list(app, entry + cvc::state::SEPARATOR + "argv", x.has_argv, false);
       if (!wanted.insert(x.sub).second) {
         warn_once("ari: two mounts: slots mount '" + as + "' in one scope — the first is kept");
         continue;
@@ -6786,8 +7801,13 @@ bool Runtime::Impl::reconcile_mounts_once() {
         std::find_if(want.begin(), want.end(), [&](const Want &v) { return v.sub == sub; });
     if (x == want.end() || x->key != slot.slot_key) {
       closing.emplace_back(sub, false);
-    } else if (x->uri != slot.uri || x->args != slot.args) {
+    } else if (x->uri != slot.uri || x->args != slot.args || x->has_argv != slot.has_argv ||
+               x->argv != slot.argv) { // another command line: its state: and init: as at a new run
       closing.emplace_back(sub, true);
+    } else if (x->has_grants != slot.has_grants || x->grants != slot.grants) {
+      closing.emplace_back(sub, false); // other grants: opened again with them, resumed
+    } else if (asks_answered(sub, slot)) {
+      closing.emplace_back(sub, false); // 4.5 the user allowed what it asked for: again, resumed
     } else if (x->catalog != slot.catalog) {
       if (mount_principal(*x->w, slot.parent_scope, slot.uri, slot.canonical, x->catalog) !=
           slot.principal)
@@ -6814,12 +7834,21 @@ bool Runtime::Impl::reconcile_mounts_once() {
       slot.uri = x.uri;
       slot.args = x.args;
       slot.catalog = x.catalog;
+      slot.has_grants = x.has_grants;
+      slot.grants = x.grants;
+      slot.has_argv = x.has_argv;
+      slot.argv = x.argv;
       MountSlot &s = mount_slots_.emplace(x.sub, std::move(slot)).first->second;
       open_mount(s, *x.w);
       changed = true;
       continue;
     }
     MountSlot &s = it->second;
+    if (s.pending && !s.wrapper) { // 4.12 (SH13) a link being fetched: has it landed?
+      open_mount(s, *x.w);
+      changed = changed || !s.pending;
+      continue;
+    }
     if (s.stale && s.wrapper) {
       // 4.2 Caching: parsed again only now that a file changed. Its nested slots close first
       // (they live in the old tree) and reopen from the new one.
@@ -6840,11 +7869,8 @@ bool Runtime::Impl::reconcile_mounts_once() {
         mount_slots_.at(x.sub).stale = true; // parsed at the next pass, with the plan made again
         return true;
       }
-      MountRequest rq;
-      rq.uri = s.uri;
-      rq.as = s.as;
-      rq.args = s.args;
-      rq.base_dir = x.w->mounts ? x.w->mounts->base : std::string();
+      const MountsSpec none{}; // a slot without a spec (a local, so no static state)
+      const MountRequest rq = mount_request(s, x.w->mounts ? *x.w->mounts : none);
       MountResult r;
       try {
         r = mount_loader_ ? mount_loader_(rq) : MountResult{};
@@ -6861,6 +7887,19 @@ bool Runtime::Impl::reconcile_mounts_once() {
       s.wrapper = std::make_unique<Widget>(std::move(r.wrapper));
       if (!s.wrapper->app_name.empty())
         s.name = s.wrapper->app_name;
+      // 4.5, 4.6 what it holds now, and its command line as the new text has it; its origins also
+      // where the net host reads them (4.12), for the programs built from now on.
+      s.net_origins = held_origins(*s.wrapper, s.principal);
+      if (ScopePrincipal who = scope_principal(app, x.sub); who.net_origins != s.net_origins) {
+        who.net_origins = s.net_origins;
+        if (const std::string why = set_scope_principal(app, x.sub, std::move(who)); !why.empty())
+          warn_once("ari: mount '" + s.as + "' keeps the origins it had: " + why);
+      }
+      s.tests = std::move(r.tests);
+      publish_mount_status(s);
+      publish_command_line(x.sub, *s.wrapper);
+      if (s.wrapper->mount_scene && !s.wrapper->mount_scene->data.empty())
+        bind_mount_data(x.sub, *s.wrapper->mount_scene); // its data: as it is now
       mount_instances_.clear();
       // Its on_tick: resident stays when its program is the same (drop_mount_ticks compares).
       drop_mount_ticks();
@@ -6890,6 +7929,758 @@ void Runtime::Impl::reconcile_mounts() {
   }
 }
 
+// ── asks and grants: what a mount holds, its input, signals and command line ────────────────────
+// (docs/roadmap/ARIADNE_SHELL.md 4.5, 4.6)
+
+const MountGrants *Runtime::Impl::grants_of(const std::string &sub) const {
+  const MountGrants *base = base_grants_of(sub);
+  if (const auto w = withdrawn_.find(sub);
+      base && w != withdrawn_.end() && w->second.base == base && w->second.grants)
+    return w->second.grants.get(); // 4.5 less what the user withdrew
+  return base;
+}
+
+const MountGrants *Runtime::Impl::base_grants_of(const std::string &sub) const {
+  if (const auto s = mount_slots_.find(sub); s != mount_slots_.end()) {
+    const Widget *w = s->second.wrapper.get();
+    return !w ? nullptr : w->grants ? w->grants.get() : &default_mount_grants_;
+  }
+  if (const auto l = load_grants_.find(sub); l != load_grants_.end())
+    return l->second ? l->second.get() : &default_mount_grants_;
+  return nullptr;
+}
+
+std::string Runtime::Impl::app_of(const std::string &scope) const {
+  std::string best;
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper && sub.size() > best.size() && path_under(scope, sub))
+      best = sub;
+  for (const auto &[sub, g] : load_grants_)
+    if (sub.size() > best.size() && path_under(scope, sub))
+      best = sub;
+  return best;
+}
+
+std::shared_ptr<const std::set<std::string>>
+Runtime::Impl::held_at(const std::string &scope) const {
+  const std::string sub = app_of(scope);
+  if (sub.empty())
+    return nullptr;
+  const MountGrants *g = grants_of(sub);
+  return std::make_shared<const std::set<std::string>>(g ? g->held : std::set<std::string>{});
+}
+
+// ── what a document adds to the one that loads it; asking the user; withdrawing ─────────────────
+// (docs/roadmap/ARIADNE_SHELL.md 4.5, 4.7, 4.8)
+
+namespace {
+// A grant token in the words the user decides on (grants.h's table).
+std::string token_words(const std::string &token) {
+  for (const GrantToken &t : grant_tokens())
+    if (token == t.name)
+      return t.words;
+  return token;
+}
+
+// A comma-separated list of tokens, as the answers keep them, and back.
+std::set<std::string> token_set(const std::string &list) {
+  std::set<std::string> out;
+  std::size_t at = 0;
+  while (at <= list.size()) {
+    std::size_t comma = list.find(',', at);
+    if (comma == std::string::npos)
+      comma = list.size();
+    if (comma > at)
+      out.insert(list.substr(at, comma - at));
+    at = comma + 1;
+  }
+  return out;
+}
+std::string token_list(const std::set<std::string> &tokens) {
+  std::string out;
+  for (const std::string &t : tokens)
+    out += (out.empty() ? "" : ",") + t;
+  return out;
+}
+
+// The viewport the loader puts in a mount's scene window (loader.cpp scene_window): the shell's
+// `scene` right-click menu over the application's scene.
+bool is_scene_view(const Widget &w) {
+  if (w.kind != Kind::Custom || w.custom_type != "viewport")
+    return false;
+  for (const auto &e : w.props.entries)
+    if (e.first == "scene_window")
+      return true;
+  return false;
+}
+} // namespace
+
+std::string Runtime::Impl::contributor_name(const WindowsMenuPlan::Contributor &c) const {
+  if (const auto n = mount_names.find(c.scope); n != mount_names.end() && !n->second.empty())
+    return n->second;
+  if (const auto s = mount_slots_.find(c.scope); s != mount_slots_.end() && !s->second.name.empty())
+    return s->second.name;
+  return !c.mount->app_name.empty() ? c.mount->app_name : c.scope.substr(c.scope.rfind('.') + 1);
+}
+
+bool Runtime::Impl::contributes_now(const std::string &scope, const char *token) const {
+  return app_running(scope) && grant_holds(scope, token);
+}
+
+std::vector<Runtime::Impl::Contribution>
+Runtime::Impl::menu_contributions(const std::string &title) const {
+  std::vector<Contribution> out;
+  const std::string &here = current_prefix();
+  const auto add = [&](const Contributions *c, const std::string &scope, const FunctionScope *fns,
+                       const std::string &name) {
+    if (c)
+      for (const ContributedMenu &m : c->menus)
+        if (m.name == title)
+          out.push_back({&m.items, scope, fns, name});
+  };
+  if (here == prefix) // alone, what the document contributes joins its own menus
+    add(root.contributes.get(), std::string(), nullptr, std::string());
+  for (const WindowsMenuPlan::Contributor &c : windows_menu.contributors)
+    if (c.parent_scope == here && contributes_now(c.scope, "extend.menubar"))
+      add(c.mount->contributes.get(), c.scope, c.mount->functions.get(), contributor_name(c));
+  return out;
+}
+
+std::vector<Runtime::Impl::Contribution>
+Runtime::Impl::context_contributions(const Widget &w, ContextMenuOver over) const {
+  std::vector<Contribution> out;
+  // The main view's menu is the shell's `scene` menu over the document's own scene (the front
+  // application's is SH6's); any other takes items only when it has an id.
+  const std::string id = over == ContextMenuOver::Main ? std::string("scene") : w.context_menu_id;
+  if (id.empty())
+    return out;
+  const std::string &here = current_prefix();
+  const auto add = [&](const Contributions *c, const std::string &scope, const FunctionScope *fns,
+                       const std::string &name) {
+    if (c)
+      for (const ContributedMenu &m : c->context_menus)
+        if (m.name == id)
+          out.push_back({&m.items, scope, fns, name});
+  };
+  if (here == prefix) // alone, its own menus take what it contributes
+    add(root.contributes.get(), std::string(), nullptr, std::string());
+  if (over == ContextMenuOver::Main)
+    return out;
+  // `scene` is over an application's scene: its scene window takes what that application adds.
+  // Any other id takes what the documents loaded here add.
+  const bool scene = id == "scene";
+  if (scene && !is_scene_view(w))
+    return out;
+  for (const WindowsMenuPlan::Contributor &c : windows_menu.contributors)
+    if ((scene ? c.scope == here : c.parent_scope == here) &&
+        contributes_now(c.scope, "extend.context_menu"))
+      add(c.mount->contributes.get(), c.scope, c.mount->functions.get(), contributor_name(c));
+  return out;
+}
+
+bool Runtime::Impl::context_menu_shown(const Widget &w, ContextMenuOver over) const {
+  if (w.context_menu && !w.context_items.empty())
+    return true;
+  if (!w.context_menu && over != ContextMenuOver::Main)
+    return false;
+  return !context_contributions(w, over).empty();
+}
+
+void Runtime::Impl::emit_contributions(std::vector<Contribution> parts, bool after_items) {
+  for (std::size_t k = parts.size(); k-- > 0;)
+    push_then([this, part = std::move(parts[k]), rule = after_items || k > 0, k] {
+      Backend &b = *backend;
+      b.push_id(("##contributed." + part.scope + "." + std::to_string(k)).c_str());
+      if (rule)
+        b.separator();
+      if (!part.name.empty()) { // who added it: an application never passes its item off as the
+        b.begin_disabled();     // parent's
+        b.menu_item_action(part.name.c_str());
+        b.end_disabled();
+      }
+      const PushedScope in = push_scope(part.scope, part.functions);
+      emit_path.push_back(kContribPath + k);
+      push_then([this, in] {
+        emit_path.pop_back();
+        pop_scope(in);
+        backend->pop_id();
+      });
+      WalkFrame items;
+      items.op = WalkFrame::Op::Children;
+      items.list = part.items;
+      walk_.push_back(std::move(items));
+    });
+}
+
+bool Runtime::Impl::parent_has_menu(const std::string &parent, const std::string &title) const {
+  if (parent == prefix)
+    return windows_menu.has_menubar &&
+           (root_bar_menus_.count(title) != 0 ||
+            std::any_of(root_contributed_menus_.begin(), root_contributed_menus_.end(),
+                        [&](const Widget &m) { return m.label == title; }));
+  for (const WindowsMenuPlan::App &p : frame_apps)
+    if (p.scope == parent && p.bar)
+      for (const Widget &c : p.bar->children)
+        if (c.kind == Kind::Menu && c.label == title)
+          return true;
+  return false;
+}
+
+std::vector<const Widget *> Runtime::Impl::own_menus_for(const WindowsMenuPlan::App &a) const {
+  std::vector<const Widget *> out;
+  const auto own = own_contributed_menus_.find(a.scope);
+  if (own == own_contributed_menus_.end())
+    return out;
+  const bool extend = grant_holds(a.scope, "extend.menubar");
+  for (const Widget &m : own->second)
+    if (!extend || !parent_has_menu(a.parent_scope, m.label))
+      out.push_back(&m);
+  return out;
+}
+
+void Runtime::Impl::push_menus(const std::vector<const Widget *> &menus) {
+  for (std::size_t k = menus.size(); k-- > 0;)
+    push_then([this, k, m = menus[k]] {
+      emit_path.push_back(kContribPath + k);
+      push_then([this] { emit_path.pop_back(); });
+      begin_emit(*m);
+    });
+}
+
+void Runtime::Impl::emit_root_contributed_menus() {
+  if (contributed_menus_drawn)
+    return;
+  contributed_menus_drawn = true;
+  std::vector<const Widget *> menus;
+  for (const Widget &m : root_contributed_menus_)
+    menus.push_back(&m);
+  push_menus(menus);
+}
+
+std::string Runtime::Impl::grants_key(const std::string &sub) const {
+  const std::string key = app_key(cvc::state_exec::process_scope(sub, prefix));
+  return "ariadne.grants." + (key.empty() ? std::string("app") : key);
+}
+
+Runtime::Impl::Answers Runtime::Impl::answers(const std::string &sub) const {
+  const std::string at = resolve_bind(prefix, grants_key(sub)) + cvc::state::SEPARATOR;
+  Answers a;
+  a.allowed = token_set(read_string(app, at + "allowed"));
+  a.denied = token_set(read_string(app, at + "denied"));
+  return a;
+}
+
+void Runtime::Impl::answer(const std::string &sub, const std::vector<std::string> &tokens,
+                           bool allow) {
+  if (tokens.empty())
+    return;
+  Answers a = answers(sub);
+  for (const std::string &t : tokens) {
+    (allow ? a.allowed : a.denied).insert(t);
+    (allow ? a.denied : a.allowed).erase(t);
+  }
+  const std::string at = resolve_bind(prefix, grants_key(sub)) + cvc::state::SEPARATOR;
+  try {
+    write<std::string>(app, at + "allowed", token_list(a.allowed));
+    write<std::string>(app, at + "denied", token_list(a.denied));
+  } catch (const std::exception &) {
+  }
+}
+
+GrantSet Runtime::Impl::slot_grant_set(const MountSlot &slot, const MountsSpec &spec) const {
+  GrantSet g = spec.grants ? *spec.grants : default_grant_set();
+  if (slot.has_grants)
+    g = pick_tokens(std::move(g), slot.grants);
+  return g;
+}
+
+bool Runtime::Impl::asks_answered(const std::string &sub, const MountSlot &slot) const {
+  if (slot.asked_tokens.empty())
+    return false;
+  const Answers a = answers(sub);
+  for (const std::string &t : a.allowed)
+    if (slot.asked_tokens.count(t) && !slot.opened_allowed.count(t))
+      return true;   // allowed since it opened: opened again with it
+  if (!slot.wrapper) // held back: an answer to what it waits for settles it, either way
+    for (const std::string &t : slot.waiting)
+      if (a.allowed.count(t) || a.denied.count(t))
+        return true;
+  return false;
+}
+
+void Runtime::Impl::refresh_withdrawals() {
+  std::map<std::string, Withdrawn> next;
+  std::vector<std::string> changed;
+  const auto visit = [&](const std::string &sub, const std::shared_ptr<const MountGrants> &keep) {
+    const MountGrants *base = keep ? keep.get() : &default_mount_grants_;
+    std::set<std::string> off;
+    for (const std::string &t : answers(sub).denied)
+      if (base->holds(t))
+        off.insert(t);
+    const auto was = withdrawn_.find(sub);
+    const bool same =
+        was != withdrawn_.end() ? was->second.base == base && was->second.off == off : off.empty();
+    if (!same)
+      changed.push_back(sub);
+    if (off.empty())
+      return;
+    if (same) {
+      next.emplace(sub, std::move(was->second));
+      return;
+    }
+    Withdrawn w;
+    w.grants = std::make_shared<const MountGrants>(withdraw_tokens(*base, off));
+    w.off = std::move(off);
+    w.keep = keep;
+    w.base = base;
+    next.emplace(sub, std::move(w));
+  };
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper)
+      visit(sub, slot.wrapper->grants);
+  for (const auto &[sub, g] : load_grants_)
+    visit(sub, g);
+  withdrawn_ = std::move(next);
+  for (const std::string &sub : changed) {
+    // Its on_tick: starts again, so its (has? ...) answers as it holds now (a program started from
+    // now on reads the new grants as it starts; one already running keeps what it started with).
+    if (const auto t = mount_ticks_.find(sub); t != mount_ticks_.end()) {
+      stop_resident(t->second.resident);
+      mount_ticks_.erase(t);
+    }
+    const auto s = mount_slots_.find(sub);
+    if (s == mount_slots_.end() || !s->second.wrapper)
+      continue;
+    // 4.12 the origins the net host lets it reach, and what its slot's document shows.
+    const MountGrants *g = grants_of(sub);
+    const std::vector<std::string> origins =
+        g && g->holds("net.origin") ? s->second.net_origins : std::vector<std::string>{};
+    if (ScopePrincipal who = scope_principal(app, sub); who.net_origins != origins) {
+      who.net_origins = origins;
+      if (const std::string why = set_scope_principal(app, sub, std::move(who)); !why.empty())
+        warn_once("ari: mount '" + s->second.as + "' keeps the origins it had: " + why);
+    }
+    publish_mount_status(s->second);
+  }
+}
+
+void Runtime::Impl::sync_settings_holes(const std::string &parent, const std::string &sub) {
+  std::vector<SettingsHole> want;
+  const auto shared = shares_of_.find(parent);
+  if (shared != shares_of_.end() && shared->second)
+    if (const MountGrants *g = grants_of(sub))
+      for (const auto &[name, key] : shared->second->settings)
+        if (g->reaches_setting(name))
+          want.push_back({name, resolve_bind(parent, key), g->writes_setting(name)});
+  const auto have = settings_holes_.find(sub);
+  if (have == settings_holes_.end() ? want.empty() : have->second == want)
+    return;
+  // Planted afresh: what it reached before is cut first, so a hole it no longer holds is a plain
+  // local node again (as a load:'s link: holes are, §7.4).
+  cvc::state &tree = cvc::state::instance(app);
+  if (have != settings_holes_.end())
+    for (const SettingsHole &h : have->second) {
+      try {
+        if (cvc::state *n = tree.findDescendant(resolve_bind(sub, "host.settings." + h.name)))
+          n->clearLink();
+      } catch (const std::exception &) {
+      }
+    }
+  for (const SettingsHole &h : want) {
+    try {
+      cvc::state &node = tree(resolve_bind(sub, "host.settings." + h.name));
+      node.linkTo(h.target, cvc::state::link_mode::transparent);
+      node.setLinkWritable(h.writable); // access.settings writes the parent's key; .read cannot
+    } catch (const std::exception &) {
+    }
+  }
+  if (want.empty())
+    settings_holes_.erase(sub);
+  else
+    settings_holes_[sub] = std::move(want);
+}
+
+void Runtime::Impl::clear_settings_holes(const std::string &under) {
+  cvc::state &tree = cvc::state::instance(app);
+  for (auto e = settings_holes_.begin(); e != settings_holes_.end();) {
+    if (!under.empty() && !path_under(e->first, under)) {
+      ++e;
+      continue;
+    }
+    for (const SettingsHole &h : e->second) {
+      try {
+        if (cvc::state *n = tree.findDescendant(resolve_bind(e->first, "host.settings." + h.name)))
+          n->clearLink();
+      } catch (const std::exception &) {
+      }
+    }
+    e = settings_holes_.erase(e);
+  }
+}
+
+// 4.5 the dialog that puts what a slot asks the user for to them, one application at a time: its
+// name, each token in words, Allow, Deny and Remember (kept under its answers, which SH16 saves).
+void Runtime::Impl::emit_ask_window() {
+  for (const auto &[sub, slot] : mount_slots_) {
+    if (slot.asking.empty() || (!slot.wrapper && slot.waiting.empty()))
+      continue;
+    const Answers ans = answers(sub);
+    std::vector<std::string> pending;
+    for (const std::string &t : slot.asking)
+      if (!ans.allowed.count(t) && !ans.denied.count(t))
+        pending.push_back(t);
+    if (pending.empty())
+      continue;
+    std::vector<Widget> kids;
+    kids.push_back(text(slot.name + " asks to:"));
+    for (const std::string &t : pending)
+      kids.push_back(text("- " + token_words(t)));
+    if (!slot.wrapper)
+      kids.push_back(text("It does not open without being allowed."));
+    kids.push_back(checkbox("Remember", grants_key(sub) + ".remember"));
+    Widget row = group({button("Allow", kAppEvent + std::string("ask-allow:") + sub),
+                        button("Deny", kAppEvent + std::string("ask-deny:") + sub)});
+    row.layout.kind = LayoutKind::Horizontal;
+    kids.push_back(std::move(row));
+    Widget w = window(slot.name + " asks", std::move(kids));
+    w.id = kAskWindowId;
+    ask_window_ = std::move(w);
+    emit(ask_window_);
+    return;
+  }
+}
+
+// 4.5 Permissions...: what the application asked for and what it holds, each a checkbox the user
+// unticks to withdraw it (it comes off at the next frame) or ticks to allow it again; one it asked
+// for that its slot neither grants nor asks the user for is shown, not offered.
+void Runtime::Impl::emit_permissions_window() {
+  const std::string open =
+      resolve_bind(prefix, std::string("tree.") + kPermissionsWindowId + ".open");
+  if (read_bool_or(app, open, 0) == 0)
+    return;
+  const std::string sub = read_string(app, resolve_bind(prefix, "ariadne.permissions.app"));
+  const WindowsMenuPlan::App *a = nullptr;
+  for (const WindowsMenuPlan::App &x : frame_apps)
+    if (x.scope == sub)
+      a = &x;
+  std::vector<Widget> kids;
+  std::string title = "Permissions";
+  if (!a) {
+    kids.push_back(text("That application is not open."));
+  } else {
+    title = a->name + ": Permissions";
+    const MountGrants *base = base_grants_of(sub);
+    const MountGrants *now = grants_of(sub);
+    std::set<std::string> asked, askable;
+    if (a->mount)
+      for (const HostRequirement &req : a->mount->requirements)
+        if (is_grant_token(req.name))
+          asked.insert(req.name);
+    if (const auto s = mount_slots_.find(sub); s != mount_slots_.end())
+      askable = s->second.asked_tokens;
+    kids.push_back(text("What " + a->name + " asked for, and what it holds:"));
+    const std::span<const GrantToken> tokens = grant_tokens();
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      const std::string name = tokens[i].name;
+      const bool held = base && base->holds(name);
+      if (!held && !asked.count(name))
+        continue;
+      const std::string label = std::string(tokens[i].words) + " (" + name + ")";
+      const bool offered = asked.count(name) &&
+                           (askable.count(name) ||
+                            (name == "access.settings.read" && askable.count("access.settings")));
+      if (!held && !offered) {
+        kids.push_back(text(label + ": asked for, not granted"));
+        continue;
+      }
+      const std::string key = "ariadne.permissions.held." + std::to_string(i);
+      const int holds = now && now->holds(name) ? 1 : 0;
+      if (read_bool_or(app, resolve_bind(prefix, key), -1) != holds)
+        write<int>(app, resolve_bind(prefix, key), holds);
+      Widget c = checkbox(label, key);
+      // The event says what the click asks for (a click turns over what is shown), so frames drawn
+      // before it is handled cannot undo it.
+      c.on = kAppEvent + std::string("perm:") + std::to_string(i) + (holds ? ":0:" : ":1:") + sub;
+      kids.push_back(std::move(c));
+    }
+  }
+  Widget w = window(title, std::move(kids));
+  w.id = kPermissionsWindowId;
+  w.closable = true;
+  permissions_window_ = std::move(w);
+  emit(permissions_window_);
+}
+
+void Runtime::Impl::publish_command_line(const std::string &sub, const Widget &wrapper) {
+  // Its keys: bindings' defaults too, where nothing has rebound them yet (keys.h): its keys live at
+  // <sub>.keys.<id>, its own, as the document's live at keys.<id>.
+  if (wrapper.grants)
+    for (const KeyBinding &b : wrapper.grants->keys) {
+      const std::string at = resolve_bind(sub, key_binding_path(b));
+      try {
+        if (!cvc::state::instance(app).findDescendant(at))
+          write<std::string>(app, at, join_keys(b.keys));
+      } catch (const std::exception &) {
+      }
+    }
+  if (!wrapper.command_line)
+    return;
+  const MountCommandLine &cl = *wrapper.command_line;
+  try {
+    publish_document_args(app, sub, cl.argv, cl.has_args_block ? &cl.args : nullptr,
+                          cl.has_args_block ? &cl.parsed : nullptr);
+  } catch (const std::exception &e) {
+    warn_once("ari: mount '" + sub + "': its command line was not published: " + e.what());
+  }
+}
+
+void Runtime::Impl::end_frame_focus() {
+  hover_scope_ = std::move(frame_hover_);
+  keyboard_scope_ = std::move(frame_keyboard_);
+  // The focus follows the window that has it, when the backend says which: to its application,
+  // or off every application when it went to the document's own window or to none. Between moves
+  // it stays where (app-focus) put it.
+  const bool focus_moved = frame_focus_ != last_focus_window_;
+  if (backend && backend->reports_focus()) {
+    if (focus_moved)
+      focused_app_ = frame_focus_ ? app_of(*frame_focus_) : std::string();
+    last_focus_window_ = frame_focus_;
+  }
+  // ARIADNE_SHELL.md 4.4 (SH6) a press on the main view, which no window has the focus over, gives
+  // the focus to the application in front (none: the document keeps it). The Settings' scene
+  // follows the main view's then, and a window of an application with a scene drawn when it takes
+  // the focus; opening a menu moves neither.
+  const std::string front = front_scene();
+  if (main_click_ && !frame_focus_) {
+    focused_app_ = front;
+    scene_focus_ = front;
+  } else if (frame_focus_ && focus_moved) {
+    const std::string a = app_of(*frame_focus_);
+    if (!a.empty() && mount_scene_drawn(a))
+      scene_focus_ = a;
+  }
+  main_click_ = false;
+  if (!scene_focus_.empty() && !mount_scene_drawn(scene_focus_))
+    scene_focus_.clear(); // its scene went (closed, quit, its window's mount parsed again)
+  {
+    const std::string rel = scene_focus_.empty() ? std::string()
+                            : prefix.empty()     ? scene_focus_
+                            : path_under(scene_focus_, prefix) && scene_focus_ != prefix
+                                ? scene_focus_.substr(prefix.size() + 1)
+                                : scene_focus_;
+    const std::string at = resolve_bind(prefix, "ariadne.scene_focus");
+    if (read_or<std::string>(app, at, std::string(1, '\x01')) != rel)
+      write<std::string>(app, at, rel);
+  }
+  frame_focus_.reset();
+  frame_hover_.reset();
+  frame_keyboard_.reset();
+  if (!focused_app_.empty() && !grants_of(focused_app_))
+    focused_app_.clear(); // its mount went
+  // The focused application, for the document to show: its scope ("includes.<as>"), as the
+  // ariadne.apps mirror names it.
+  const std::string focus = focused_app_.empty() ? std::string()
+                            : prefix.empty()     ? focused_app_
+                            : path_under(focused_app_, prefix) && focused_app_ != prefix
+                                ? focused_app_.substr(prefix.size() + 1)
+                                : focused_app_;
+  const std::string at = resolve_bind(prefix, "ariadne.focus");
+  if (read_or<std::string>(app, at, std::string(1, '\x01')) != focus)
+    write<std::string>(app, at, focus);
+  want_mount_input();
+}
+
+void Runtime::Impl::want_mount_input() {
+  const auto takes = [this](const std::string &sub) {
+    const MountGrants *g = grants_of(sub);
+    return g && ((g->holds("delegate.keys") && (!g->on_key.empty() || !g->keys.empty())) ||
+                 (g->holds("delegate.pointer") && !g->on_pointer.empty()));
+  };
+  bool want = false;
+  for (const auto &[sub, slot] : mount_slots_)
+    want = want || takes(sub);
+  for (const auto &[sub, g] : load_grants_)
+    want = want || takes(sub);
+  mount_input_wanted_.store(want);
+}
+
+void Runtime::Impl::run_in_mount(
+    const std::string &sub, const std::string &body,
+    std::vector<std::pair<std::string, cvc::state_exec::value_t>> fields) {
+  QueuedAction a;
+  // A handler's body may be several forms, as the document's on_key: is; a binding's on: is a
+  // program or a bare event name, as it is as the document's.
+  a.event = fields.empty() && !is_expr(body) ? body : "(begin\n" + body + "\n)";
+  a.prefix = sub;
+  a.event_values = std::move(fields);
+  if (const auto fn = mount_functions.find(sub); fn != mount_functions.end())
+    a.functions = fn->second;
+  queued_events.push_back(std::move(a));
+}
+
+namespace {
+// An input event as the dict an on_key:/on_pointer: program reads as `event` (deliver_input's).
+std::vector<std::pair<std::string, cvc::state_exec::value_t>> input_fields(const InputEvent &ev) {
+  namespace se = cvc::state_exec;
+  std::vector<std::pair<std::string, se::value_t>> f;
+  f.emplace_back("kind", se::value_t(std::string(ev.kind_name())));
+  f.emplace_back("key", se::value_t(ev.key));
+  f.emplace_back("mods", se::value_t(static_cast<int64_t>(ev.mods)));
+  f.emplace_back("repeat", se::value_t(ev.repeat));
+  f.emplace_back("x", se::value_t(static_cast<double>(ev.x)));
+  f.emplace_back("y", se::value_t(static_cast<double>(ev.y)));
+  f.emplace_back("dx", se::value_t(static_cast<double>(ev.dx)));
+  f.emplace_back("dy", se::value_t(static_cast<double>(ev.dy)));
+  f.emplace_back("button", se::value_t(static_cast<int64_t>(ev.button)));
+  f.emplace_back("clicks", se::value_t(static_cast<int64_t>(ev.clicks)));
+  return f;
+}
+} // namespace
+
+void Runtime::Impl::route_mount_input() {
+  std::vector<InputEvent> events;
+  {
+    std::lock_guard<std::mutex> lock(mount_input_mutex_);
+    events.swap(mount_input_);
+  }
+  if (events.empty())
+    return;
+  // A binding of the document's, or of a mount between it and `target`, that has `key`: the key
+  // is theirs, and never reaches the application (4.6).
+  const auto bound_above = [this](const std::string &target, const std::string &key) {
+    for (const KeyBinding &b : key_bindings_)
+      if (key_matches(read_or<std::string>(app, resolve_bind(prefix, key_binding_path(b)), ""),
+                      key))
+        return true;
+    for (std::string up = app_of(target.substr(0, target.rfind('.'))); !up.empty();
+         up = app_of(up.substr(0, up.rfind('.'))))
+      if (const MountGrants *g = grants_of(up))
+        for (const KeyBinding &b : g->keys)
+          if (key_matches(read_or<std::string>(app, resolve_bind(up, key_binding_path(b)), ""),
+                          key))
+            return true;
+    return false;
+  };
+  const bool capture = key_capture_pending(); // the Keys window waits for a key: it is its
+  for (const InputEvent &ev : events) {
+    if (ev.is_keyboard()) {
+      if (capture)
+        continue;
+      const std::string key = canonical_key(ev.key);
+      if (ev.kind == InputEvent::Kind::KeyUp) { // to the application its key went down to
+        const auto it = keys_down_.find(key);
+        if (it == keys_down_.end())
+          continue;
+        const std::string target = it->second;
+        keys_down_.erase(it);
+        const MountGrants *g = grants_of(target);
+        if (g && g->holds("delegate.keys") && !g->on_key.empty())
+          run_in_mount(target, g->on_key, input_fields(ev));
+        continue;
+      }
+      // A key goes to the focused application, when it holds delegate.keys, no text field outside
+      // it has the keyboard, and no binding above it has the key.
+      const std::string &target = focused_app_;
+      const MountGrants *g = target.empty() ? nullptr : grants_of(target);
+      if (!g || !g->holds("delegate.keys") || !app_running(target))
+        continue;
+      if (keyboard_scope_ && !path_under(*keyboard_scope_, target))
+        continue;
+      if (bound_above(target, ev.key))
+        continue;
+      keys_down_[key] = target;
+      if (!g->on_key.empty())
+        run_in_mount(target, g->on_key, input_fields(ev));
+      for (const KeyBinding &b : g->keys)
+        if (!b.on.empty() &&
+            key_matches(read_or<std::string>(app, resolve_bind(target, key_binding_path(b)), ""),
+                        ev.key))
+          run_in_mount(target, b.on, {});
+      continue;
+    }
+    // The pointer: to the application whose window it is over, when it holds delegate.pointer, and
+    // over the main view (no window) to the application in front (SH6); a button's moves and its
+    // release to the one it went down over.
+    std::string target = hover_scope_ ? app_of(*hover_scope_) : front_scene();
+    if (ev.kind == InputEvent::Kind::MouseButtonDown)
+      pointer_app_ = target;
+    else if (!pointer_app_.empty() &&
+             (ev.kind == InputEvent::Kind::MouseMove || ev.kind == InputEvent::Kind::MouseButtonUp))
+      target = pointer_app_;
+    if (ev.kind == InputEvent::Kind::MouseButtonUp)
+      pointer_app_.clear();
+    const MountGrants *g = target.empty() ? nullptr : grants_of(target);
+    if (g && g->holds("delegate.pointer") && !g->on_pointer.empty() && app_running(target))
+      run_in_mount(target, g->on_pointer, input_fields(ev));
+  }
+}
+
+bool Runtime::Impl::signal_mount(const std::string &sub, const std::string &signal,
+                                 const std::string &source) {
+  namespace se = cvc::state_exec;
+  const MountGrants *g = grants_of(sub);
+  if (!g || g->on_signal.empty() || !g->takes_signal(signal) || !app_running(sub))
+    return false;
+  run_in_mount(sub, g->on_signal,
+               {{"kind", se::value_t(std::string("signal"))},
+                {"signal", se::value_t(signal)},
+                {"source", se::value_t(source)}});
+  return true;
+}
+
+bool Runtime::Impl::signal_mounts(const std::string &signal, const std::string &source) {
+  const std::string name = signal_name(signal);
+  // An interrupt (Ctrl-C, Ctrl-\) is the focused application's, as a terminal's is its foreground
+  // program's: taken, it does not end the shell.
+  if (name == "SIGINT" || name == "SIGQUIT")
+    return !focused_app_.empty() && signal_mount(focused_app_, signal, source);
+  // A request to end goes to every one, so each can save: their handlers run in the next drain,
+  // before the host's default ends the shell.
+  std::vector<std::string> subs;
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper)
+      subs.push_back(sub);
+  for (const auto &[sub, g] : load_grants_)
+    subs.push_back(sub);
+  for (const std::string &sub : subs)
+    signal_mount(sub, signal, source);
+  return false;
+}
+
+void Runtime::Impl::take_app_requests() {
+  std::optional<std::string> focus;
+  std::vector<std::pair<std::string, std::string>> signals;
+  {
+    std::lock_guard<std::mutex> lock(app_requests_->m);
+    focus.swap(app_requests_->focus);
+    signals.swap(app_requests_->signals);
+  }
+  if (!focus && signals.empty())
+    return;
+  // The document's own application named AS: an entry of its first mounts: slot, else its load:
+  // of that id.
+  const std::string key = doc_slot_->get();
+  const auto sub_of = [&](const std::string &as) -> std::string {
+    for (const auto &[sub, slot] : mount_slots_)
+      if (slot.slot_key == key && slot.as == as && slot.wrapper)
+        return sub;
+    const std::string sub = resolve_bind(prefix, "includes." + as);
+    return load_grants_.count(sub) ? sub : std::string();
+  };
+  if (focus)
+    focused_app_ = focus->empty() ? std::string() : sub_of(*focus);
+  // ARIADNE_SHELL.md 4.9 and its open windows come to the front, as a window manager's focus
+  // raises (the shell's Apps menu, picking an application that is running).
+  if (focus && !focused_app_.empty())
+    for (const WindowsMenuPlan::Item &it : windows_menu.items)
+      if (path_under(it.open_path, focused_app_) && windows_menu_listed(it) &&
+          read_bool_or(app, it.open_path, 1) != 0)
+        write<std::string>(app, it.raise_path, "1");
+  for (const auto &[as, signal] : signals)
+    if (const std::string sub = sub_of(as); !sub.empty())
+      signal_mount(sub, signal, "app-signal");
+}
+
 // 4.11 Each frame: every mount's memory (once every quarter second: the bytes each of its processes
 // holds, summed into its account), how long it has been held to its budget, and after
 // kMountHeldNotice seconds of it the shell's notice, whose click opens the Budgets window.
@@ -6916,9 +8707,24 @@ void Runtime::Impl::measure_mounts() {
       } catch (const std::exception &) {
       }
     }
+    // 4.12 (SH12) a sandboxed mount's state counts too: what its programs keep on the tree is
+    // memory they hold as much as their heap is. Weighed once a second, and at most
+    // kSandboxStateNodes nodes of it: past that it is over any cap (sandbox.h).
+    if (mount_state_weighed_at_ < 0.0 || frame_t - mount_state_weighed_at_ >= 1.0 ||
+        frame_t < mount_state_weighed_at_) {
+      mount_state_weighed_at_ = frame_t;
+      mount_state_bytes_.clear();
+      for (const auto &[sub, slot] : mount_slots_)
+        if (slot.account && sandboxed_principal(slot.principal))
+          mount_state_bytes_[sub] = sandbox_state_bytes(app, sub, slot.budget.memory);
+    }
     for (auto &[sub, slot] : mount_slots_)
-      if (slot.account)
-        slot.account->memory.store(bytes[sub], std::memory_order_relaxed);
+      if (slot.account) {
+        const auto weighed = mount_state_bytes_.find(sub);
+        slot.account->memory.store(bytes[sub] +
+                                       (weighed == mount_state_bytes_.end() ? 0 : weighed->second),
+                                   std::memory_order_relaxed);
+      }
   }
   for (auto &[sub, slot] : mount_slots_) {
     if (!slot.account)
@@ -6982,6 +8788,403 @@ void Runtime::Impl::emit_budget_window() {
   w.closable = true;
   budget_window = std::move(w);
   emit(budget_window);
+}
+
+// ---- application settings (docs/roadmap/ARIADNE_SHELL.md 4.14; docs/ARIADNE.md §5.31) ----------
+
+MainWindow Runtime::Impl::main_look(std::vector<std::string> *warns) {
+  const MainWindowSpec *spec = root.main_window.get();
+  if (!spec)
+    return MainWindow{};
+  return read_main_window(app,
+                          spec->bind.empty() ? std::string() : resolve_bind(prefix, spec->bind),
+                          spec->defaults, warns);
+}
+
+std::string Runtime::Impl::front_path() const {
+  return root.front.empty() ? std::string() : resolve_bind(prefix, root.front);
+}
+
+std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
+  const bool as_video = mw.show == MainWindowShow::Video;
+  const std::string &ref = as_video ? mw.video_src : mw.image_src;
+  if (ref.empty())
+    return std::string();
+  if (as_video || media::is_video_uri(ref)) {
+    // A player of its own, as a video background:'s (§5.13): silent and looping unless the leaves
+    // say otherwise, its frames at their own shape (the backend fits them), as wide as a display.
+    media::PlayerSource ps;
+    ps.uri = ref;
+    ps.scope = prefix; // fetched as the document's principal (ARIADNE_SHELL.md 4.12)
+    ps.video = true;
+    ps.frame_w = 1920;
+    ps.frame_h = 1080;
+    ps.loop = as_video ? mw.video_loop : true;
+    ps.muted = as_video ? mw.video_muted : true;
+    ps.audio = !ps.muted;
+    PlayerSlot &p = player_slot("main_window#" + ref, ps);
+    // It has no controls, so it plays whenever it is shown: once its player is ready, and again
+    // when it is back (players_end_walk paused it while it was not drawn, as while another kind
+    // was chosen or an application had the main window).
+    if (p.player) {
+      const media::PlayerState st = p.player->state();
+      if (st == media::PlayerState::Ready || st == media::PlayerState::Paused) {
+        p.autoplay_done = true;
+        p.player->play();
+      }
+    }
+    if (player_frame(p, 1920, 0, ImageFit::Contain, ImageShape::Rect, steady_seconds()))
+      return p.frame_name;
+    return std::string();
+  }
+  if (media::is_uri(ref)) { // the picture at its own size, up to the cache's cap
+    media::ImageRequest rq;
+    rq.uri = ref;
+    rq.scope = prefix;
+    rq.w = std::max(1, image_cache().limits().max_image_px);
+    rq.h = 0;
+    const media::ImageView v = image_cache().image(rq);
+    drew_loading = drew_loading || v.status == media::Status::Loading;
+    if (v.status != media::Status::Ready)
+      return std::string();
+    publish_media(v);
+    return v.name;
+  }
+  return ref; // a host-published image, by name
+}
+
+void Runtime::Impl::emit_main_window() {
+  const MainWindowSpec *spec = root.main_window.get();
+  const std::string front_key = front_path();
+  std::vector<std::string> warns;
+  const MainWindow look = main_look(&warns);
+  for (const std::string &w : warns)
+    warn_once(w);
+  {
+    std::lock_guard<std::mutex> lock(view_gate_->m);
+    ViewGate &g = *view_gate_;
+    g.spec = root.main_window;
+    g.look_key = spec && !spec->bind.empty() ? resolve_bind(prefix, spec->bind) : std::string();
+    g.front_key = front_key;
+    // Set to never: an application a request put in front goes back; one the user put there stays.
+    if (look.override == MainWindowOverride::Never && !g.by_request.empty()) {
+      const std::string sent_back = g.by_request; // a copy: giving it back clears by_request
+      give_back_front(g, app, sent_back);
+    }
+    settle_front(g); // ARIADNE_SHELL.md 4.4 (SH6) what the main view can show, view: main
+  }
+  // What this host draws of it, mirrored for a Settings page to say when it is not what was asked.
+  const auto shown = [this](const std::string &what) {
+    if (what != main_shown_written) {
+      main_shown_written = what;
+      write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.shows"), what);
+    }
+  };
+  // ARIADNE_SHELL.md 4.4 (SH6) an application in front: the main view draws its scene, so the main
+  // window draws nothing (and its video pauses: players_end_walk).
+  if (!front_scene().empty())
+    return shown("front");
+  if (!spec)
+    return shown(std::string());
+  MainWindowDraw d;
+  d.look = look;
+  // Every host draws what it can (ARIADNE_SHELL.md 4.14), and the colour stands in for the rest,
+  // so a document never fails over it: the scene needs gl.scene, a video a window that is not a
+  // terminal, a picture real pixels (raster.bitmap) or a colour terminal's half-blocks, a gradient
+  // colour; a host without colour draws none of it.
+  const Capabilities caps = backend->capabilities();
+  MainWindowShow &s = d.look.show;
+  if (s == MainWindowShow::Scene && !scene_capable)
+    s = MainWindowShow::Color;
+  if (s == MainWindowShow::Video && caps.terminal)
+    s = MainWindowShow::Color;
+  if ((s == MainWindowShow::Image && !caps.bitmap && !caps.color) ||
+      (s == MainWindowShow::Gradient && !caps.color))
+    s = MainWindowShow::Color;
+  if (s == MainWindowShow::Color && !caps.color)
+    return shown("none");
+  shown(main_window_show_name(s));
+  if (s == MainWindowShow::Image || s == MainWindowShow::Video)
+    d.image = main_window_picture(d.look);
+  backend->draw_main_window(d);
+}
+
+void Runtime::Impl::release_front(const std::string &sub) {
+  std::lock_guard<std::mutex> lock(view_gate_->m);
+  ViewGate &g = *view_gate_;
+  give_back_front(g, app, app_id_of(sub));
+  if (const auto it = g.asks.find(sub); it != g.asks.end()) {
+    if (it->second.notice != 0)
+      cvc::notify_clear(app, it->second.notice);
+    g.asks.erase(it);
+  }
+  g.holds.erase(sub); // opened again, it answers from its new programs until the next frame
+}
+
+// 4.14 whether each application (the document's mounts, outermost) holds request.main_view, read
+// here on the host thread, where the mounts are, for its requests to read on its programs'
+// threads. Each frame after the mounts are reconciled, so a grant withdrawn while it runs
+// (Permissions...) refuses its next request. The cost is a lookup per open application, and the
+// map is written only when an answer changes. An application that loses the grant goes back from
+// the main view if a request put it there, as a never override sends it back, and the notice
+// asking for it goes: given back, it asks again. Nothing to do for a document without front:.
+void Runtime::Impl::refresh_view_grants() {
+  if (root.front.empty() && view_gate_->holds.empty())
+    return;
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string lead =
+      prefix.empty() ? std::string("includes") + sep : prefix + sep + "includes" + sep;
+  const auto outermost = [&](const std::string &sub) {
+    return sub.size() > lead.size() && sub.compare(0, lead.size(), lead) == 0 &&
+           sub.find(sep, lead.size()) == std::string::npos;
+  };
+  const auto holds = [&](const std::string &sub) {
+    const MountGrants *g = grants_of(sub);
+    return g && g->holds("request.main_view");
+  };
+  std::lock_guard<std::mutex> lock(view_gate_->m);
+  ViewGate &g = *view_gate_;
+  std::size_t seen = 0;
+  bool same = true;
+  const auto check = [&](const std::string &sub) {
+    if (!outermost(sub))
+      return;
+    ++seen;
+    const auto it = g.holds.find(sub);
+    same = same && it != g.holds.end() && it->second == holds(sub);
+  };
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper)
+      check(sub);
+  for (const auto &[sub, grants] : load_grants_)
+    check(sub);
+  if (same && seen == g.holds.size())
+    return;
+  std::map<std::string, bool> now;
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper && outermost(sub))
+      now[sub] = holds(sub);
+  for (const auto &[sub, grants] : load_grants_)
+    if (outermost(sub))
+      now[sub] = holds(sub);
+  for (const auto &[sub, held] : now) {
+    const auto was = g.holds.find(sub);
+    if (held || was == g.holds.end() || !was->second)
+      continue; // it holds it, or it did not before: nothing to take back
+    if (const std::string id = app_id_of(sub); g.by_request == id)
+      give_back_front(g, app, id);
+    if (const auto it = g.asks.find(sub); it != g.asks.end()) {
+      if (it->second.notice != 0)
+        cvc::notify_clear(app, it->second.notice);
+      g.asks.erase(it);
+    }
+  }
+  g.holds = std::move(now);
+}
+
+// ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ------
+
+std::string Runtime::Impl::front_scope() const {
+  const std::string fk = front_path();
+  if (fk.empty())
+    return std::string();
+  const std::string id = read_string(app, fk);
+  if (id.empty())
+    return std::string();
+  std::lock_guard<std::mutex> lock(view_gate_->m);
+  const auto it = view_gate_->showable.find(id);
+  return it == view_gate_->showable.end() ? std::string() : it->second;
+}
+
+std::string Runtime::Impl::front_scene() const {
+  const std::string sub = front_scope();
+  return !sub.empty() && read_string(app, resolve_bind(sub, "ariadne.scene")) == "main"
+             ? sub
+             : std::string();
+}
+
+bool Runtime::Impl::mount_scene_drawn(const std::string &sub) const {
+  const std::string v = read_string(app, resolve_bind(sub, "ariadne.scene"));
+  return v == "1" || v == "main";
+}
+
+void Runtime::Impl::settle_front(ViewGate &g) {
+  const std::string sep = cvc::state::SEPARATOR;
+  const char *const no_gl = "the main view needs gl.scene, which this host does not provide";
+  // Which applications it can show: each open one whose scene this host draws (an application is
+  // the document's outermost mount; a nested one's scene is its own application's business).
+  g.scene_capable = scene_capable;
+  g.showable.clear();
+  g.unshowable.clear();
+  const auto top = [this](const std::string &scope) {
+    return outer_app_scope(prefix, scope) == scope;
+  };
+  for (const ScenePlan &p : scene_plan_) {
+    if (!p.scene || !p.scene->has_scene() || !top(p.scope) || !app_running(p.scope))
+      continue;
+    if (scene_capable)
+      g.showable[app_id_of(p.scope)] = p.scope;
+    else
+      g.unshowable[app_id_of(p.scope)] = no_gl;
+  }
+  for (const WindowsMenuPlan::App &a : windows_menu.apps)
+    if (top(a.scope))
+      g.unshowable.emplace(app_id_of(a.scope), "it has no scene to show in the main view");
+  for (const auto &[sub, slot] : mount_slots_)
+    if (top(sub))
+      g.unshowable.emplace(app_id_of(sub), slot.wrapper ? "it has no scene to show in the main view"
+                                                        : "it is not open");
+  for (const auto &[id, scope] : g.showable)
+    g.unshowable.erase(id);
+  // A load:'s view: main, once as it is first planned, and a mounts: entry's `view` when
+  // its key changes: the document's choice, as (app-view) is.
+  const auto view_named = [&](const std::string &id, const std::string &want) {
+    if (want == "window") {
+      give_back_front(g, app, id);
+    } else if (g.front_key.empty()) {
+      warn_once("ari: '" + id + "': view: main needs the document's front: key — in its window");
+    } else if (const std::string why = why_not_shown(g, id); !why.empty()) {
+      warn_once("ari: '" + id + "' cannot be in the main view: " + why);
+    } else {
+      set_front(g, app, id, false);
+    }
+  };
+  std::set<std::string> planned;
+  for (const ScenePlan &p : scene_plan_) {
+    if (!top(p.scope) || !app_running(p.scope))
+      continue;
+    planned.insert(p.scope);
+    if (p.entry.empty()) {
+      if (p.scene && p.scene->view == "main" && load_views_applied_.insert(p.scope).second)
+        view_named(app_id_of(p.scope), "main");
+      continue;
+    }
+    const std::string v = read_string(app, p.entry + sep + "view");
+    std::string &seen = entry_views_[p.scope];
+    if (v != seen) {
+      seen = v;
+      if (v == "main" || v == "window")
+        view_named(app_id_of(p.scope), v);
+    }
+  }
+  for (auto it = entry_views_.begin(); it != entry_views_.end();) // closed or quit: forgotten,
+    it = planned.count(it->first) ? std::next(it) : entry_views_.erase(it); // so reopened, it asks
+  // A front: that names what it cannot show goes back to empty, said why (a program wrote it, or
+  // its application lost its scene or closed).
+  std::string front = g.front_key.empty() ? std::string() : read_string(app, g.front_key);
+  if (!front.empty() && !g.showable.count(front)) {
+    std::string why = why_not_shown(g, front);
+    if (why.empty())
+      why = "no application of that id is open";
+    warn_once("ari: '" + front + "' cannot be in the main view: " + why);
+    set_front(g, app, std::string(), false);
+    front.clear();
+  }
+  // Each entry's `view` says where it is now.
+  for (const ScenePlan &p : scene_plan_) {
+    if (p.entry.empty() || !planned.count(p.scope))
+      continue;
+    const std::string key = p.entry + sep + "view";
+    const std::string now = app_id_of(p.scope) == front ? "main" : "window";
+    const std::string v = read_string(app, key);
+    if (v != now && (now == "main" || !v.empty())) {
+      write<std::string>(app, key, now);
+      entry_views_[p.scope] = now;
+    }
+  }
+}
+
+void Runtime::Impl::escape_hold() {
+  if (!escape_down_)
+    return;
+  if (escape_since_ < 0.0)
+    escape_since_ = frame_t;
+  if (escape_fired_ || frame_t - escape_since_ < kEscapeHold)
+    return;
+  escape_fired_ = true; // one a hold
+  const std::string sub = front_scene();
+  if (sub.empty())
+    return;
+  std::lock_guard<std::mutex> lock(view_gate_->m);
+  give_back_front(*view_gate_, app, app_id_of(sub)); // the user's: nothing sends it back
+}
+
+void Runtime::Impl::note_main_view_input(const InputEvent &ev) {
+  if (ev.is_keyboard() && canonical_key(ev.key) == canonical_key("Escape")) {
+    if (ev.kind != InputEvent::Kind::KeyDown) {
+      escape_down_ = false;
+    } else if (!escape_down_) { // its auto-repeat keeps the hold it started
+      escape_down_ = true;
+      escape_since_ = -1.0;
+      escape_fired_ = false;
+    }
+  }
+  if (ev.kind == InputEvent::Kind::MouseButtonDown && !ev.ui)
+    main_click_ = true;
+}
+
+// 4.14 app_settings: the pages of its section the running applications add, the document's own
+// first (it runs alone, or its own pages sit beside the applications'), then each application's in
+// the order it opened (a static load: first, in tree order). A main_window page shows only while
+// its application is in front: the document's while no application is.
+void Runtime::Impl::emit_app_settings(const Widget &w) {
+  const std::string &section = w.bind;
+  const std::string fk = front_path();
+  const std::string front = fk.empty() ? std::string() : read_string(app, fk);
+  struct Item {
+    std::string scope, name;
+    const SettingsPage *page = nullptr;
+    const FunctionScope *functions = nullptr;
+    std::uint64_t order = 0;
+  };
+  std::vector<Item> items;
+  const auto add = [&](const Widget &m, const std::string &scope, std::uint64_t order) {
+    if (!m.contributes || m.contributes->pages.empty())
+      return;
+    const bool own = scope == prefix;
+    if (!own && (!app_running(scope) || !grant_holds(scope, "extend.settings")))
+      return;
+    if (section == "main_window" && (own ? !front.empty() : app_id_of(scope) != front))
+      return;
+    std::string name = own ? root.app_name : std::string();
+    if (!own) {
+      const auto it = mount_names.find(scope);
+      name = it != mount_names.end() && !it->second.empty()
+                 ? it->second
+                 : (!m.app_name.empty() ? m.app_name : app_id_of(scope));
+    }
+    for (const SettingsPage &pg : m.contributes->pages)
+      if (pg.section == section)
+        items.push_back({scope, name, &pg, m.functions.get(), order});
+  };
+  add(root, prefix, 0);
+  for (const WindowsMenuPlan::Contributor &c : windows_menu.contributors) {
+    const auto slot = mount_slots_.find(c.scope);
+    add(*c.mount, c.scope, slot != mount_slots_.end() ? slot->second.opened : 0);
+  }
+  std::stable_sort(items.begin(), items.end(),
+                   [](const Item &a, const Item &b) { return a.order < b.order; });
+  for (std::size_t k = items.size(); k-- > 0;) // the last first: the first is drawn first
+    push_then([this, k, it = items[k]] {
+      std::string title = it.name;
+      if (!it.page->title.empty())
+        title += title.empty() ? it.page->title : " — " + it.page->title;
+      const std::string id = "app_settings|" + it.scope + "|" + it.page->title;
+      if (!backend->begin_section(title.c_str(), id.c_str()))
+        return;
+      emit_path.push_back(kSettingsPagePath + k);
+      backend->push_id(id.c_str());
+      // The application's scope and functions (the document's own page needs neither pushed).
+      const PushedScope in =
+          it.scope != prefix ? push_scope(it.scope, it.functions) : PushedScope{};
+      push_then([this, in] { // after the page
+        pop_scope(in);
+        backend->pop_id();
+        emit_path.pop_back();
+        backend->end_section();
+      });
+      begin_emit(it.page->body);
+    });
 }
 
 // ARIADNE_SHELL.md 4.2 the verbs, on the document that calls them (`scope` its programs' prefix):
@@ -7078,6 +9281,158 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
         } catch (const std::exception &) {
         }
         return se::value_t(false);
+      });
+  // ARIADNE_SHELL.md 4.9 (app-info URI): what the shell shows of a document without running any
+  // of it, read from its meta: block: {ok, uri, name, description, icons: [{src, size}]}, each
+  // icon's src a URI against the document's directory; {ok: #f, error} when it cannot be read. A
+  // local document only for now: one from the network is read when it is fetched (SH13).
+  se::builtins::register_fn(
+      env, "app-info", [on_app, own](std::span<const se::value_t> args) -> se::value_t {
+        if (!own)
+          throw se::dsl_error("PermissionError",
+                              "app-info: a mounted document reads no other document's meta: "
+                              "(docs/roadmap/ARIADNE_SHELL.md 4.9)");
+        if (args.size() != 1)
+          throw se::dsl_error("TypeError", "app-info: expected (app-info URI)");
+        const auto *uri = std::get_if<std::string>(&args[0].v);
+        if (!uri || uri->empty())
+          throw se::dsl_error("TypeError", "app-info: URI is a string");
+        const auto failed = [](std::string why) {
+          return se::make_dict(
+              {{"ok", se::value_t(false)}, {"error", se::value_t(std::move(why))}});
+        };
+        const std::string scheme = parse_uri(*uri).scheme;
+        if (scheme == "http" || scheme == "https")
+          return failed("app-info: '" + *uri +
+                        "' is on the network; a remote document's meta: is read when it is "
+                        "fetched (docs/roadmap/ARIADNE_SHELL.md SH13)");
+        const AppInfo info = read_app_info(*on_app, *uri);
+        if (!info.ok)
+          return failed(info.error);
+        std::vector<se::value_t> icons;
+        for (const AppIcon &i : info.meta.icons)
+          icons.push_back(se::make_dict(
+              {{"src", se::value_t(i.src)}, {"size", se::value_t(static_cast<int64_t>(i.size))}}));
+        return se::make_dict({{"ok", se::value_t(true)},
+                              {"uri", se::value_t(info.canonical)},
+                              {"name", se::value_t(info.meta.name)},
+                              {"description", se::value_t(info.meta.description)},
+                              {"icons", se::make_list(std::move(icons))}});
+      });
+  // ARIADNE_SHELL.md 4.14 the main window:
+  //   (app-request-view "main"|"window")  an application asks to take over the main window
+  //                                       (granted, asked or refused, as the document's override
+  //                                       and its request.main_view say), or gives it back
+  //   (app-view AS "main"|"window")       the document's own: puts application AS in front, or
+  //                                       takes it back, whatever the override says (the user's)
+  {
+    const std::string app_scope = outer_app_scope(prefix, scope);
+    // Whether it holds request.main_view as this program starts; a request reads the gate's
+    // answer, which the frames keep as its grants stand, once a frame has seen it.
+    const bool may_ask = !app_scope.empty() && grant_holds(app_scope, "request.main_view");
+    std::string name = app_scope.empty() ? std::string() : app_id_of(app_scope);
+    if (const auto it = mount_names.find(app_scope); it != mount_names.end() && !it->second.empty())
+      name = it->second;
+    std::shared_ptr<ViewGate> gate = view_gate_;
+    const std::string doc = prefix;
+    const std::string allow_event = std::string(kAppEvent) + "mainview:" + app_scope;
+    const auto where = [](std::span<const se::value_t> args, const char *verb, std::size_t at) {
+      const auto *s = args.size() > at ? std::get_if<std::string>(&args[at].v) : nullptr;
+      if (!s || (*s != "main" && *s != "window"))
+        throw se::dsl_error("TypeError", std::string(verb) + ": expected \"main\" or \"window\"");
+      return *s;
+    };
+    se::builtins::register_fn(
+        env, "app-request-view",
+        [on_app, gate, doc, app_scope, may_ask, name, allow_event,
+         where](std::span<const se::value_t> args) -> se::value_t {
+          if (args.size() != 1)
+            throw se::dsl_error(
+                "TypeError", "app-request-view: expected (app-request-view \"main\"|\"window\")");
+          const std::string to = where(args, "app-request-view", 0);
+          if (app_scope.empty())
+            return se::value_t(std::string("granted")); // the document's own main window
+          if (to == "window") {
+            std::lock_guard<std::mutex> lock(gate->m);
+            give_back_front(*gate, *on_app, app_id_of(app_scope));
+            return se::value_t(std::string("granted"));
+          }
+          return se::value_t(
+              request_main_view(*on_app, *gate, doc, app_scope, name, may_ask, allow_event));
+        });
+    se::builtins::register_fn(
+        env, "app-view",
+        [on_app, gate, own, where](std::span<const se::value_t> args) -> se::value_t {
+          if (!own)
+            throw se::dsl_error("PermissionError",
+                                "app-view: a mounted document moves no application; it asks with "
+                                "(app-request-view) (docs/roadmap/ARIADNE_SHELL.md 4.14)");
+          if (args.size() != 2)
+            throw se::dsl_error("TypeError",
+                                "app-view: expected (app-view AS \"main\"|\"window\")");
+          const auto *as = std::get_if<std::string>(&args[0].v);
+          if (!as || as->empty())
+            throw se::dsl_error("TypeError", "app-view: AS is a string");
+          const std::string to = where(args, "app-view", 1);
+          std::lock_guard<std::mutex> lock(gate->m);
+          if (gate->front_key.empty())
+            throw se::dsl_error("RuntimeError", "app-view: this document has no front: key");
+          if (to == "main") {
+            // SH6 (4.4): only an application with a scene this host draws, named when it is not.
+            const std::string why = why_not_shown(*gate, *as);
+            if (!why.empty())
+              throw se::dsl_error("RuntimeError", "app-view: '" + *as + "': " + why);
+            set_front(*gate, *on_app, *as, false);
+          } else
+            give_back_front(*gate, *on_app, *as);
+          gate->by_request.clear(); // the user's choice, which never is sent back
+          return se::value_t(true);
+        });
+  }
+  // ARIADNE_SHELL.md 4.6 the document's own applications (its first mounts: slot's entries, else
+  // its load:s by id): which one the keys go to, and a signal passed on, both taken by the next
+  // drain. A mounted document's programs may do neither: the focus and the signals are its
+  // parent's to give.
+  const auto mine = [own](const char *verb) {
+    if (!own)
+      throw se::dsl_error("PermissionError",
+                          std::string(verb) + ": a mounted document moves no focus and passes on "
+                                              "no signals (docs/roadmap/ARIADNE_SHELL.md 4.6)");
+  };
+  const auto id_arg = [](const char *verb, const se::value_t &v, bool empty_ok) {
+    const auto *s = std::get_if<std::string>(&v.v);
+    if (!s)
+      throw se::dsl_error("TypeError", std::string(verb) + ": AS is a string");
+    if (!(empty_ok && s->empty()) && !clean_mount_id(*s))
+      throw se::dsl_error("ValueError", std::string(verb) + ": AS '" + *s +
+                                            "' is not an id ([A-Za-z0-9_], not starting with a "
+                                            "digit)");
+    return *s;
+  };
+  se::builtins::register_fn(
+      env, "app-focus",
+      [mine, id_arg, requests = app_requests_](std::span<const se::value_t> args) -> se::value_t {
+        mine("app-focus");
+        if (args.size() != 1)
+          throw se::dsl_error("TypeError", "app-focus: expected (app-focus AS), \"\" for none");
+        const std::string as = id_arg("app-focus", args[0], true);
+        std::lock_guard<std::mutex> lock(requests->m);
+        requests->focus = as;
+        return se::value_t(true);
+      });
+  se::builtins::register_fn(
+      env, "app-signal",
+      [mine, id_arg, requests = app_requests_](std::span<const se::value_t> args) -> se::value_t {
+        mine("app-signal");
+        if (args.size() != 2)
+          throw se::dsl_error("TypeError", "app-signal: expected (app-signal AS NAME)");
+        const std::string as = id_arg("app-signal", args[0], false);
+        const auto *name = std::get_if<std::string>(&args[1].v);
+        if (!name || signal_name(*name).size() <= 3)
+          throw se::dsl_error("TypeError", "app-signal: NAME is a signal's name (\"SIGTERM\")");
+        std::lock_guard<std::mutex> lock(requests->m);
+        requests->signals.emplace_back(as, signal_name(*name));
+        return se::value_t(true);
       });
 }
 
@@ -7221,6 +9576,67 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
     const std::size_t colon = what.find(':');
     const std::string verb = what.substr(0, colon);
     const std::string scope = colon == std::string::npos ? std::string() : what.substr(colon + 1);
+    // ARIADNE_SHELL.md 4.5 the ask dialog's Allow and Deny, for the application it asks for (one
+    // held back while it waits is no application yet): every token it is waiting on an answer for.
+    if (verb == "ask-allow" || verb == "ask-deny") {
+      if (const auto s = mount_slots_.find(scope); s != mount_slots_.end()) {
+        const Answers ans = answers(scope);
+        std::vector<std::string> pending;
+        for (const std::string &t : s->second.asking)
+          if (!ans.allowed.count(t) && !ans.denied.count(t))
+            pending.push_back(t);
+        answer(scope, pending, verb == "ask-allow");
+      }
+      return true;
+    }
+    // ... and a token ticked or unticked in the Permissions window:
+    // perm:<token's index>:<1 allow | 0 withdraw>:<scope>.
+    if (verb == "perm") {
+      const std::size_t at = scope.find(':');
+      const std::span<const GrantToken> tokens = grant_tokens();
+      std::size_t i = tokens.size();
+      try {
+        i = at == std::string::npos ? tokens.size() : std::stoul(scope.substr(0, at));
+      } catch (const std::exception &) {
+      }
+      const bool allow = at != std::string::npos && scope.compare(at + 1, 2, "1:") == 0;
+      const std::string sub = at == std::string::npos ? std::string() : scope.substr(at + 3);
+      bool open = false;
+      for (const WindowsMenuPlan::App &app_ : frame_apps)
+        open = open || app_.scope == sub;
+      if (i < tokens.size() && open && scope.size() > at + 2 && scope[at + 2] == ':') {
+        answer(sub, {tokens[i].name}, allow);
+        refresh_withdrawals();
+        mirror_apps();
+      }
+      return true;
+    }
+    if (verb == "mainview") { // ARIADNE_SHELL.md 4.14 Allow, on the notice that asked
+      std::lock_guard<std::mutex> lock(view_gate_->m);
+      ViewGate &g = *view_gate_;
+      const auto it = g.asks.find(scope);
+      // ... while it runs and still holds request.main_view (a grant withdrawn since it asked).
+      if (it != g.asks.end() && app_running(scope) && !g.front_key.empty() &&
+          grant_holds(scope, "request.main_view")) {
+        it->second.allowed = true;
+        if (it->second.notice != 0)
+          cvc::notify_clear(app, it->second.notice);
+        it->second.notice = 0;
+        set_front(g, app, app_id_of(scope), true);
+      }
+      return true;
+    }
+    // ARIADNE_SHELL.md 4.4 (SH6) its menu's Show in the main view / Show in a window: the user's.
+    if (verb == "view-main" || verb == "view-window") {
+      std::lock_guard<std::mutex> lock(view_gate_->m);
+      ViewGate &g = *view_gate_;
+      const std::string id = app_id_of(scope);
+      if (verb == "view-window")
+        give_back_front(g, app, id);
+      else if (app_running(scope) && why_not_shown(g, id).empty())
+        set_front(g, app, id, false);
+      return true;
+    }
     bool known = false;
     for (const WindowsMenuPlan::App &app_ : frame_apps)
       known = known || app_.scope == scope;
@@ -7260,6 +9676,12 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
       write<int>(app, resolve_bind(prefix, std::string("tree.") + kBudgetWindowId + ".open"), 1);
       write<std::string>(
           app, resolve_bind(prefix, std::string("tree.") + kBudgetWindowId + ".raise"), "1");
+    } else if (verb == "permissions") { // ARIADNE_SHELL.md 4.5 its Permissions window
+      write<std::string>(app, resolve_bind(prefix, "ariadne.permissions.app"), scope);
+      write<int>(app, resolve_bind(prefix, std::string("tree.") + kPermissionsWindowId + ".open"),
+                 1);
+      write<std::string>(
+          app, resolve_bind(prefix, std::string("tree.") + kPermissionsWindowId + ".raise"), "1");
     }
     mirror_apps(); // its running at once, not at the next frame
     return true;
@@ -7523,6 +9945,9 @@ std::vector<Runtime::Impl::TrayEntry> Runtime::Impl::tray_entries(const Widget &
   if (!apps_drawn)
     for (const WindowsMenuPlan::App &a : frame_apps) {
       if (!app_running(a.scope) || !a.bar)
+        continue;
+      // ARIADNE_SHELL.md 4.5 only one that holds extend.tray (granted by default; deny: takes it).
+      if (!grant_holds(a.scope, "extend.tray"))
         continue;
       const ScopedTo in(*this, a.scope, a.functions);
       for (const Widget &c : a.bar->children) {
@@ -8148,10 +10573,14 @@ bool Runtime::Impl::has_snapshot(const std::string &name) const {
 }
 
 std::function<bool(const std::string &)>
-Runtime::Impl::program_has(cvc::state_exec::exec_group *group) {
-  if (group && group->opts().affinity == cvc::state_exec::group_affinity::any)
-    return [this](const std::string &n) { return has_snapshot(n); };
-  return [this](const std::string &n) { return has(n); };
+Runtime::Impl::program_has(cvc::state_exec::exec_group *group,
+                           std::shared_ptr<const std::set<std::string>> held) {
+  const bool snapshot = group && group->opts().affinity == cvc::state_exec::group_affinity::any;
+  return [this, snapshot, held](const std::string &n) {
+    if (is_grant_token(n)) // ARIADNE_SHELL.md 4.5: the mount's own, fixed when it was made
+      return held ? held->count(n) != 0 : held_alone(n);
+    return snapshot ? has_snapshot(n) : has(n);
+  };
 }
 
 std::shared_ptr<Runtime::Impl::ActionContext>
@@ -8178,6 +10607,7 @@ Runtime::Impl::make_action_context(const std::string &scope_prefix,
   ac->scope = scope_prefix;
   ac->notify = std::make_shared<const NotifyScope>(notify_scope(scope_prefix));
   ac->account = account_for(scope_prefix); // under a mounts: entry: its frame budget
+  ac->held = held_at(scope_prefix);        // ... and what its mount holds (ARIADNE_SHELL.md 4.5)
   finish_context(*ac, group);
   return ac;
 }
@@ -8191,7 +10621,180 @@ void Runtime::Impl::finish_context(ActionContext &ac, cvc::state_exec::exec_grou
   install_providers(app, ac.env, ac.ictx, group);
   bind_own_intrinsics(ac.env, ac.ictx, group);
   install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
-  bind_has(ac.env, program_has(group));
+  // ARIADNE_SHELL.md 4.12 a document from a file or the network: default deny (SH12).
+  std::function<bool(const std::string &)> has = program_has(group, ac.held);
+  if (std::set<std::string> denied = sandbox_env(ac.env, ac.ictx, ac.scope, ac.sandbox_channels);
+      !denied.empty())
+    has = [has, denied = std::move(denied)](const std::string &n) {
+      return !denied.count(n) && has(n);
+    };
+  bind_has(ac.env, std::move(has));
+}
+
+std::string Runtime::Impl::sandbox_mount_refusal(const Widget &wrapper, const ScopePrincipal &own,
+                                                 const std::string &parent_scope) {
+  ScopePrincipal who = own;
+  if (who.local())
+    if (const ScopePrincipal up = scope_principal(app, parent_scope); !up.local())
+      who = up;
+  if (who.local())
+    return std::string();
+  std::string denied;
+  for (const HostRequirement &q : wrapper.requirements)
+    if (!q.optional && !is_capability_token(q.name) && !is_grant_token(q.name) &&
+        !core_names().count(q.name) && !sandbox_verb_allowed(who, q.name) && has_function(q.name))
+      denied += (denied.empty() ? "" : ", ") + q.name;
+  if (!denied.empty())
+    return "it requires what a sandboxed document (" + who.principal +
+           ") may not call without a grant: " + denied +
+           " (ARIADNE_SHELL.md 4.12; the shell entry's verbs: grants one by name)";
+  // Its datasets and scene, and those of every document it load:s.
+  std::vector<const Widget *> todo{&wrapper};
+  while (!todo.empty()) {
+    const Widget *x = todo.back();
+    todo.pop_back();
+    if (x->mount_scene)
+      if (std::string why = sandbox_scene_refusal(*x->mount_scene, who); !why.empty())
+        return why;
+    for (const Widget &c : x->children)
+      todo.push_back(&c);
+  }
+  return std::string();
+}
+
+const std::set<std::string> &Runtime::Impl::core_names() {
+  std::call_once(core_names_once_, [this] {
+    namespace se = cvc::state_exec;
+    se::intrinsics_context probe;
+    const se::environment_ptr env = se::builtins::make_default_environment();
+    se::register_intrinsics(env, &probe);
+    for (const auto &kv : env->bindings)
+      core_names_.insert(kv.first);
+  });
+  return core_names_;
+}
+
+std::set<std::string>
+Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
+                           cvc::state_exec::intrinsics_context &ictx, const std::string &scope,
+                           std::shared_ptr<const cvc::state_exec::channel_policy> &keep) {
+  namespace se = cvc::state_exec;
+  std::set<std::string> denied;
+  const ScopePrincipal who = scope_principal(app, scope);
+  if (who.local())
+    return denied;
+  // The intrinsics again, over any provider that bound one of their names: what a sandboxed
+  // program keeps of the host is decided by name below, never by a provider's override.
+  se::register_intrinsics(env, &ictx);
+  const std::set<std::string> &core = core_names();
+  for (auto &[name, value] : env->bindings) {
+    if (core.count(name) || !std::holds_alternative<se::native_fn>(value.v) ||
+        sandbox_verb_allowed(who, name))
+      continue;
+    denied.insert(name);
+  }
+  for (const std::string &name : denied)
+    se::builtins::register_fn(
+        env, name, [why = sandbox_verb_refusal(who.principal, name)](se::call_args) -> se::value_t {
+          throw se::dsl_error("PermissionError", why);
+        });
+  // Its processes: the ones under its scope, the Runtime's owner's (every mount's programs share
+  // the owner, so the owner rule alone would let one see and stop another's).
+  const std::string owner = owner_, root = prefix;
+  const auto mine = [owner, root, scope](const se::process_info &p) {
+    if (p.owner != owner)
+      return false;
+    const std::string at = p.scope.empty()          ? root
+                           : p.scope.front() == '/' ? p.scope.substr(1)
+                                                    : root + cvc::state::SEPARATOR + p.scope;
+    return path_under(at, scope);
+  };
+  const auto core_fn = [&env](const char *name) {
+    const se::value_t *v = env->lookup(name);
+    return v && std::holds_alternative<se::native_fn>(v->v) ? std::get<se::native_fn>(v->v)
+                                                            : se::native_fn();
+  };
+  const std::string principal = who.principal;
+  const auto not_mine = [principal](const char *verb, std::int64_t pid) {
+    return se::dsl_error("PermissionError", std::string(verb) + ": process " + std::to_string(pid) +
+                                                " is not this sandboxed document's (" + principal +
+                                                "; ARIADNE_SHELL.md 4.12)");
+  };
+  se::intrinsics_context *const c = &ictx;
+  if (se::native_fn ps = core_fn("ps"))
+    se::builtins::register_fn(env, "ps", [ps, c, mine](se::call_args args) {
+      const se::value_t all = ps(args);
+      const se::list_ptr *rows = std::get_if<se::list_ptr>(&all.v);
+      if (!rows || !*rows || !c->sched)
+        return all;
+      std::vector<se::value_t> out;
+      for (const se::value_t &row : **rows) {
+        const se::dict_ptr *d = std::get_if<se::dict_ptr>(&row.v);
+        if (!d || !*d)
+          continue;
+        for (const auto &[key, v] : **d) {
+          const std::int64_t *n = key == "pid" ? std::get_if<std::int64_t>(&v.v) : nullptr;
+          if (!n)
+            continue;
+          if (const std::optional<se::process_info> p =
+                  c->sched->get_process_info(static_cast<int>(*n));
+              p && mine(*p))
+            out.push_back(row);
+          break;
+        }
+      }
+      return se::make_list(std::move(out));
+    });
+  if (se::native_fn inspect = core_fn("inspect"))
+    se::builtins::register_fn(env, "inspect", [inspect, c, mine](se::call_args args) {
+      const std::int64_t *n = args.size() == 1 ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
+      if (n && c->sched) {
+        const std::optional<se::process_info> p = c->sched->get_process_info(static_cast<int>(*n));
+        if (!p || !mine(*p))
+          return se::value_t(); // unknown to it, as another owner's is
+      }
+      return inspect(args);
+    });
+  for (const char *verb : {"kill", "pause", "resume"})
+    if (se::native_fn fn = core_fn(verb))
+      se::builtins::register_fn(env, verb, [fn, c, mine, not_mine, verb](se::call_args args) {
+        const std::int64_t *n = args.size() == 1 ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
+        if (n && c->sched) {
+          const std::optional<se::process_info> p =
+              c->sched->get_process_info(static_cast<int>(*n));
+          if (p && !mine(*p))
+            throw not_mine(verb, *n);
+        }
+        return fn(args);
+      });
+  // ... and at most kSandboxMaxProcesses of them live at once.
+  for (const char *verb : {"spawn", "fork"})
+    if (se::native_fn fn = core_fn(verb))
+      se::builtins::register_fn(env, verb, [fn, c, mine, principal, verb](se::call_args args) {
+        if (c->sched) {
+          std::size_t live = 0;
+          for (const se::process_info &p : c->sched->list_processes())
+            live += mine(p) && !se::is_finished(p.status) ? 1 : 0;
+          if (live >= kSandboxMaxProcesses)
+            throw se::dsl_error("PermissionError",
+                                std::string(verb) + ": a sandboxed document (" + principal +
+                                    ") may run at most " + std::to_string(kSandboxMaxProcesses) +
+                                    " processes at once (ARIADNE_SHELL.md 4.12)");
+        }
+        return fn(args);
+      });
+  // Its channels: its own tick and its own calls' replies of the runtime's '#' ones, and no
+  // '/'-global (state_exec channel_policy::sandbox).
+  auto policy = std::make_shared<se::channel_policy>(channel_policy_);
+  policy->sandbox = principal;
+  policy->own_hash = [tick = owner_ + "#tick@", scope](const std::string &ch) {
+    if (ch.find(".async#") != std::string::npos || ch.find(".external#") != std::string::npos)
+      return true; // an async call's reply, which only the call's future names (async_host.cpp)
+    return ch.compare(0, tick.size(), tick) == 0 && path_under(ch.substr(tick.size()), scope);
+  };
+  ictx.channels = policy.get();
+  keep = std::move(policy);
+  return denied;
 }
 
 void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &env,
@@ -8839,7 +11442,8 @@ void Runtime::Impl::finish_save(const SaveJob &job, const SaveOutcome &o) {
 
 cvc::state_exec::spawn_setup
 Runtime::Impl::spawn_child(const cvc::state_exec::intrinsics_context &parent,
-                           std::shared_ptr<const NotifyScope> notify) {
+                           std::shared_ptr<const NotifyScope> notify,
+                           std::shared_ptr<const std::set<std::string>> held) {
   namespace se = cvc::state_exec;
   // Everything from the parent's context (td 4.15), nothing by path: no tree walk, so it is safe on
   // the pumping thread, and a child of a deleted chroot keeps writing its parent's detached node,
@@ -8864,6 +11468,7 @@ Runtime::Impl::spawn_child(const cvc::state_exec::intrinsics_context &parent,
   ac->ictx.spawn_context = parent.spawn_context; // grandchildren get one too
   ac->scope = parent.root_path;
   ac->notify = std::move(notify); // its parent's: mount_names is the host thread's
+  ac->held = std::move(held);     // ... and its grants, for the same reason
   se::exec_group *const group = group_ && parent.sched == &group_->sched() ? group_.get() : nullptr;
   finish_context(*ac, group);
   // A child it forks shares `ac`, which the fork's process keeps alive too (process::keep_alive).
@@ -8888,8 +11493,9 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
         make_action_context(action_prefix, action_lock_timeout(root));
     se::async_scheduler &sched = current_sched(); // the document's: its group's, else group 0's
     // A child it spawns runs in the document's scope with the action's lock default.
-    ac->ictx.spawn_context = [this, notify = ac->notify](const se::intrinsics_context &parent) {
-      return spawn_child(parent, notify);
+    ac->ictx.spawn_context = [this, notify = ac->notify,
+                              held = ac->held](const se::intrinsics_context &parent) {
+      return spawn_child(parent, notify, held);
     };
     // §4.6 event scope: a widget pointer handler runs with an `event` dict of the item's local
     // pointer coords, so the program can read (get-attr event "x"/"y"/"dx"/"dy"/"button").
@@ -9132,8 +11738,9 @@ void Runtime::Impl::ensure_resident(const std::string &channel, const std::strin
     // A child it spawns runs in the resident's scope (its document's or its mount's); one it forks
     // shares the resident's context, which lives until the Runtime does. Both are reaped once they
     // end.
-    ac->ictx.spawn_context = [this, notify = ac->notify](const se::intrinsics_context &parent) {
-      return spawn_child(parent, notify);
+    ac->ictx.spawn_context = [this, notify = ac->notify,
+                              held = ac->held](const se::intrinsics_context &parent) {
+      return spawn_child(parent, notify, held);
     };
     ac->ictx.on_child = [this](int pid) { spawned_children_.push_back(pid); };
     // Park-then-run loop on `channel`: msg-recv parks the process between deliveries and BINDS each
@@ -9337,6 +11944,13 @@ std::vector<std::string> Runtime::program_names() const {
 }
 
 void Runtime::set_scene_capable(bool on) { m_->scene_capable = on; }
+bool Runtime::main_window_shows_scene() {
+  if (!m_->front_scene().empty())
+    return false; // ARIADNE_SHELL.md 4.4 an application's scene is in front: one scene, never two
+  return !m_->root.main_window || m_->main_look(nullptr).show == MainWindowShow::Scene;
+}
+std::string Runtime::front_scope() const { return m_->front_scope(); }
+std::string Runtime::front_scene() const { return m_->front_scene(); }
 void Runtime::set_scene_shaders(bool on) { m_->scene_shaders = on; }
 void Runtime::set_relay_document(bool on) { m_->relay_document = on; }
 
@@ -9492,8 +12106,12 @@ bool Runtime::post_signal(const std::string &signal, const std::string &source) 
     m_->ensure_resident(m_->signal_channel(), m_->signal_script_, m_->signal_resident_);
     resident = m_->signal_resident_.pid >= 0; // one that failed to start has warned
   }
+  // ARIADNE_SHELL.md 4.6 without an on_signal: of its own (which passes signals on itself, with
+  // app-signal), the document passes them on to its applications that hold delegate.signals: an
+  // interrupt to the focused one, which takes it over, a request to end to every one.
+  const bool taken = !resident && m_->signal_mounts(signal, source);
   if (!resident && !tapped)
-    return false; // no handler (or it failed to start): the host applies the signal's default
+    return taken; // no handler (or it failed to start): the host applies the signal's default
   namespace se = cvc::state_exec;
   std::vector<std::pair<std::string, se::value_t>> f;
   f.emplace_back("kind", se::value_t(std::string("signal")));
@@ -9534,6 +12152,17 @@ void Runtime::post_input(const InputEvent &ev) {
   // deliver it. The pump in drain() steps the resident; feed input BEFORE drain() for same-frame
   // delivery (see the header contract). Host thread, outside a pump (S1.10).
   assert_outside_pump(m_->app, m_->group_.get());
+  // ARIADNE_SHELL.md 4.4 (SH6) Escape held, and a press on the main view, whoever takes them.
+  m_->note_main_view_input(ev);
+  // ARIADNE_SHELL.md 4.6 a mounted application that holds delegate.keys or delegate.pointer may
+  // take it: the next drain routes it (route_mount_input), after the document's bindings.
+  if (m_->mount_input_wanted_.load()) {
+    std::lock_guard<std::mutex> lock(m_->mount_input_mutex_);
+    if (m_->mount_input_.size() < 1024) // a host that feeds input and never drains
+      m_->mount_input_.push_back(ev);
+  }
+  if (ev.ui)
+    return; // the host's UI took it: never the document's own
   m_->ensure_input_residents();
   if (ev.kind == InputEvent::Kind::KeyDown && m_->have_key_bindings_.load()) {
     const bool capture = m_->key_capture_pending();
@@ -9672,6 +12301,23 @@ void Runtime::run_program(std::string script, std::function<void(const std::stri
   m_->queued_events.push_back(std::move(a));
 }
 
+bool Runtime::run_program_in_mount(const std::string &as, std::string script,
+                                   std::function<void(const std::string &)> done) {
+  for (const auto &[sub, slot] : m_->mount_slots_) {
+    if (slot.as != as || !slot.wrapper)
+      continue;
+    Impl::QueuedAction a;
+    a.event = std::move(script);
+    a.prefix = sub;
+    a.done = std::move(done);
+    if (slot.wrapper->functions)
+      a.functions = slot.wrapper->functions->prelude;
+    m_->queued_events.push_back(std::move(a));
+    return true;
+  }
+  return false;
+}
+
 int Runtime::start_process(LaneProcess p) {
   namespace se = cvc::state_exec;
   // Host thread, from a step too: an exported script call and an on: hook start their activations
@@ -9700,8 +12346,9 @@ int Runtime::start_process(LaneProcess p) {
   std::shared_ptr<Impl::ActionContext> ac = m_->make_action_context(
       p.scope.empty() ? m_->prefix : p.scope,
       action ? std::optional<double>(action_lock_timeout(root)) : std::nullopt);
-  ac->ictx.spawn_context = [this, notify = ac->notify](const se::intrinsics_context &parent) {
-    return m_->spawn_child(parent, notify);
+  ac->ictx.spawn_context = [this, notify = ac->notify,
+                            held = ac->held](const se::intrinsics_context &parent) {
+    return m_->spawn_child(parent, notify, held);
   };
   ac->ictx.on_child = [raw = ac.get()](int pid) { raw->children.push_back(pid); };
   ac->done = std::move(p.done); // without one, the sweep warns of a failure as it does an action's
@@ -9789,6 +12436,10 @@ void Runtime::drain_begin() {
   // from inside render() (the deferred intent-buffer discipline, §7.2/§4.7). The keys pressed since
   // the last drain queue theirs first.
   m.run_key_bindings();
+  // ARIADNE_SHELL.md 4.6 then the applications': (app-focus) and (app-signal) since, and the input
+  // a mounted application holds the token for, each queued as an action in its mount.
+  m.take_app_requests();
+  m.route_mount_input();
   m.pump_saves(); // §5.29 the saves asked for since, and the steps of those under way
   if (m.images) // §5.11: a build without threads loads its pictures here, a step per drain
     m.images->pump();
@@ -9910,7 +12561,16 @@ std::vector<Runtime::MountState> Runtime::mounts() const {
     m.principal = slot.principal;
     m.refused = slot.refused;
     m.mounted = slot.wrapper != nullptr;
+    m.fetching = slot.pending && !slot.wrapper;
     m.budget = slot.budget;
+    if (slot.wrapper) {
+      const MountGrants &g =
+          slot.wrapper->grants ? *slot.wrapper->grants : m_->default_mount_grants_;
+      m.grants.assign(g.held.begin(), g.held.end());
+      m.net_origins = slot.net_origins;
+      m.tests = slot.tests;
+    }
+    m.warnings = slot.warnings;
     if (slot.account) {
       m.steps = slot.account->last_steps.load(std::memory_order_relaxed);
       m.time = slot.account->last_seconds.load(std::memory_order_relaxed);
@@ -9942,6 +12602,50 @@ bool Runtime::reload_mounts_if_changed() {
       any = true;
     }
   return any;
+}
+
+void Runtime::Impl::bind_mount_data(const std::string &sub, const MountScene &ms) {
+  const std::shared_ptr<DataStore> store = DataStore::of(app);
+  for (const DataSpec &d : ms.data) {
+    try {
+      store->bind(sub, d);
+    } catch (const std::exception &e) {
+      warn_once("ari: mount '" + sub + "': data." + d.name + ": " + e.what());
+    }
+  }
+}
+
+bool Runtime::scene_mounts(std::vector<SceneMount> &out) const {
+  if (m_->has_pending)
+    return false; // the plan is the old tree's until the next frame swaps the new one in
+  out.clear();
+  for (const Impl::ScenePlan &p : m_->scene_plan_) {
+    if (!p.scene || !m_->app_running(p.scope))
+      continue; // §5.25 an application the user quit: its scene comes down until Restart
+    SceneMount s;
+    s.scope = p.scope;
+    s.name = p.name;
+    s.scene = p.scene;
+    // ARIADNE_SHELL.md 4.4: a load:'s in_background:; a mounts: entry's background, else its
+    // slot's in_background: (a value, or a key holding hold or a true value).
+    std::string bg = p.scene->background;
+    if (!p.entry.empty()) {
+      bg = read_string(m_->app, p.entry + cvc::state::SEPARATOR + "background");
+      if (bg != "run" && bg != "hold") {
+        bg.clear();
+        if (p.spec && !p.spec->background.empty()) {
+          bg = p.spec->background;
+        } else if (p.spec && !p.spec->background_bind.empty()) {
+          const std::string v =
+              read_string(m_->app, resolve_bind(p.parent_scope, p.spec->background_bind));
+          bg = v == "hold" || v == "1" || v == "true" ? "hold" : "run";
+        }
+      }
+    }
+    s.hold = bg == "hold";
+    out.push_back(std::move(s));
+  }
+  return true;
 }
 
 // A backend with no list draws the rows as stacked radio buttons (the first shown picked while

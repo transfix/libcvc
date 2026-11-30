@@ -47,6 +47,14 @@ struct ScopePrincipal {
   std::string net_policy;
   std::string credential_store;
   std::string e2ee_store;
+  // SH12 (sandbox.h): the host verbs and functions a sandboxed principal may call beyond the safe
+  // ones (sandbox_safe_verbs), each by name: the shell entry's `verbs`, which only the shell's own
+  // document writes. A local principal calls every verb, so it ignores them.
+  std::vector<std::string> host_verbs;
+  // Where a sandboxed principal's local files are: "" takes a `file:<dir>` principal's directory
+  // and gives a `remote:` one none. A remote document's fetched set (SH13's cache) goes here, so
+  // its relative paths resolve in it and nowhere else.
+  std::string files_root;
 
   bool local() const { return principal == "local"; }
   bool operator==(const ScopePrincipal &) const = default;

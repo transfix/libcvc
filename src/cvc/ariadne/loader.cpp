@@ -19,8 +19,11 @@
 #include <cvc/ariadne/ariadne.h> // has_widget_type (custom-widget load-time check)
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/main_window.h> // main_window: (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media.h>    // §5.11 image: fit / shape / URI src
+#include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
 #include <cvc/ariadne/requires.h> // free_heads: a granted function brings the ones it calls
+#include <cvc/ariadne/sandbox.h>  // ARIADNE_SHELL.md 4.12 what a sandboxed mount may read (SH12)
 #include <cvc/ariadne/uri.h>      // §12/§13 import: resolve library URIs (file/state/http)
 #include <cvc/core/app.h>         // app.slot: the app's block parsers
 #include <cvc/core/config.h>      // CVC_VERSION_STRING (generated from project(VERSION))
@@ -108,7 +111,7 @@ constexpr const char *kBuiltinBlocks[] = {
     "on_signal",    "units",   "import",       "channels",      "lint",          "args",
     "requires",     "keys",    "windows_menu", "tests",         "functions",     "data",
     "assets",       "scenes",  "clock",        "menu_collapse", "notifications", "prototypes",
-    "context_menu", "state"};
+    "context_menu", "state",   "main_window",  "front",         "contributes",   "shares"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -220,14 +223,16 @@ namespace {
 // ORDER MATTERS: the short-form dispatch (widget_type) takes the FIRST of these present as a key,
 // so color comes last — a tf_editor's own config may carry a `color:` node list, and a text, radio,
 // button or menu item a `color:` of its own (§5.26) — and progress and plot precede overlay, their
-// caption. A chart's keys name no widget type, nor do a heatmap's or a settings editor's.
+// caption. A chart's keys name no widget type, nor do a heatmap's, a settings editor's or a
+// table's.
 constexpr const char *kBuiltinWidgetTypes[] = {
     "group",        "menubar",    "menu",         "menu_item", "window",    "progress",
     "plot",         "chart",      "settings",     "overlay",   "panel",     "text",
     "checkbox",     "slider_int", "slider_float", "combo",     "radio",     "radio_row",
     "input_text",   "input_int",  "tf_editor",    "image",     "button",    "separator",
     "windows_menu", "spinner",    "video",        "audio",     "text_view", "message_input",
-    "tray_icon",    "tabs",       "list",         "heatmap",   "color"};
+    "tray_icon",    "tabs",       "list",         "heatmap",   "table",     "app_settings",
+    "color"};
 } // namespace
 
 bool is_builtin_widget_type(const std::string &type) {
@@ -335,6 +340,21 @@ struct Ctx {
   std::vector<FunctionDef> functions;
   std::set<std::string> granted;
 
+  // ARIADNE_SHELL.md 4.5 what the document being parsed holds: its mount's grants (null: it is the
+  // outermost document, alone), which bound what its own load:s grant theirs. A sub-Ctx gets its
+  // fragment's (open_mount), and `asks` its fragment's requires:, parsed once there.
+  std::shared_ptr<const MountGrants> held;
+  std::vector<HostRequirement> asks;
+  // load_mount's: what a mounts: entry grants and the argv it passes, in place of the site's own
+  // grants:/deny: and argv: keys. Read for the top site alone; a sub-Ctx never has them.
+  const GrantSet *site_grants = nullptr;
+  const std::vector<std::string> *site_argv = nullptr;
+  // ARIADNE_SHELL.md 4.12 (SH12) who a mounts: entry's document runs as, when that is sandboxed:
+  // every document, import and colour table it reads must be one sandbox_uri_refusal allows, and
+  // a python: block in any of its fragments refuses it. Null: trusted, as before. A sub-Ctx keeps
+  // it: what a sandboxed document loads runs as it does.
+  std::shared_ptr<const ScopePrincipal> sandbox;
+
   // §14 the .ari schema: the file being parsed (SchemaIssue::source; "" for a string), and the
   // issues found across the whole import/mount graph — shared, like `sources`, so a sub-Ctx adds
   // to the one list. Null when nothing is checked (no validator in this build).
@@ -355,6 +375,19 @@ void note_source(Ctx &ctx, const std::string &canonical) {
     if (ctx.source_stamps) // stamp its mtime at read time for the hot-reload baseline
       (*ctx.source_stamps)[canonical] = file_mtime(canonical);
   }
+}
+
+// The resolver, as the document being parsed may use it: a sandboxed mount's (Ctx::sandbox) URI is
+// refused, naming why, before a byte of it is read when the sandbox does not let it read it
+// (ARIADNE_SHELL.md 4.12, SH12).
+UriResult resolve_for(const Ctx &ctx, const std::string &uri, const std::string &base) {
+  if (ctx.sandbox)
+    if (std::string why = sandbox_uri_refusal(*ctx.sandbox, uri, base); !why.empty()) {
+      UriResult r;
+      r.error = std::move(why);
+      return r;
+    }
+  return resolve(*ctx.app, uri, base);
 }
 
 // Where the value `tokens` names is in `root` (with `key`, where its last token's key is): null
@@ -425,9 +458,12 @@ njson yaml_to_json(const YAML::Node &n) {
     return a;
   }
   case YAML::NodeType::Map: {
+    // A repeated key keeps the first, as the loader reads it (drop_repeated_keys, §2.1).
     njson o = njson::object();
     for (const auto &kv : n)
-      o[kv.first.IsScalar() ? kv.first.Scalar() : std::string()] = yaml_to_json(kv.second);
+      if (const std::string k = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+          !o.contains(k))
+        o[k] = yaml_to_json(kv.second);
     return o;
   }
   case YAML::NodeType::Scalar: {
@@ -837,11 +873,12 @@ std::string action(const YAML::Node &n) {
 void parse_widget(Ctx &ctx, const YAML::Node &n, Widget &w);
 void expand_include(Ctx &ctx, const YAML::Node &n, Widget &w); // §12 include: a units: template
 // What expand_load tells a caller that asks (load_mount): why the fragment was not mounted, where
-// its bytes came from, and whether it has a scene (not mounted until SH3).
+// its bytes came from, and whether it has a scene (scene: or scenes:, drawn by a host with one).
 struct LoadOutcome {
   std::string error;
   std::string canonical;
   bool has_scene = false;
+  std::vector<std::pair<std::string, std::string>> tests; // the fragment's tests:
 };
 void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w,
                  LoadOutcome *outcome = nullptr);            // §12 load: an isolated fragment
@@ -849,8 +886,14 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w); // ARIADNE_SHELL.md
 Meta parse_meta(const YAML::Node &m);                        // a document's meta: block
 std::vector<HostRequirement> parse_requires(Ctx &ctx, const YAML::Node &n,
                                             const std::string &where = ""); // §7.6
+std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &error); // §5.6
+void parse_tests(Ctx &ctx, const YAML::Node &t,
+                 std::vector<std::pair<std::string, std::string>> &out);              // §13 tests:
 StateSeeds parse_state(Ctx &ctx, const YAML::Node &n, const std::string &where = ""); // §5.3
 void parse_document(Ctx &ctx, const YAML::Node &doc, Widget &w); // §12 a document, or a fragment
+// §9 a document's (or a fragment's) prototypes:, scene:, data:, assets: and scenes:.
+void parse_scene_blocks(Ctx &ctx, const YAML::Node &doc, Scene &scene, std::vector<Scene> &scenes,
+                        std::vector<DataSpec> &data);
 Value to_value(const YAML::Node &n); // defined below; used by the Kind::Custom fallback
 std::string start_maximized(Ctx &ctx, const YAML::Node &n, const std::string &label); // §5.9
 
@@ -1054,6 +1097,75 @@ void parse_context_menu(Ctx &ctx, const YAML::Node &n, Widget &w, const std::str
   w.context_menu = true;
 }
 
+// docs/roadmap/ARIADNE_SHELL.md 4.8 `shares: { settings: { name: key } }`: the settings a document
+// lets the mounts holding access.settings reach, each at host.settings.<name> in theirs. A name is
+// one key segment; a key is the document's own (relative: never app-root-absolute, never empty,
+// never an expression). An entry at or above the key the document's main_window: reads `override`
+// from (its bind: + ".override", 4.14) is refused: that is the user's answer to applications, never
+// theirs to change. Null when it shares nothing.
+CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML::Node &n,
+                                                            const YAML::Node &main_window,
+                                                            const std::string &where) {
+  if (!n || n.IsNull())
+    return nullptr;
+  if (!n.IsMap()) {
+    ctx.warn("ari: " + where + "shares: must be a map (settings:) — ignored");
+    return nullptr;
+  }
+  std::string guarded; // the override key, without a leading '/'
+  if (main_window && main_window.IsMap())
+    if (const YAML::Node b = main_window["bind"];
+        b && b.IsScalar() && !b.Scalar().empty() && b.Scalar().front() != '(')
+      guarded = (b.Scalar().front() == '/' ? b.Scalar().substr(1) : b.Scalar()) + ".override";
+  auto out = std::make_shared<Shares>();
+  for (const auto &kv : n) {
+    const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    if (key.rfind("x-", 0) == 0)
+      continue;
+    if (key != "settings") {
+      ctx.warn("ari: " + where + "shares: has no key '" + key + "' (it takes settings:) — ignored");
+      continue;
+    }
+    if (!kv.second.IsMap()) {
+      ctx.warn("ari: " + where + "shares: settings: maps a name to a key — ignored");
+      continue;
+    }
+    for (const auto &e : kv.second) {
+      const std::string name = e.first.IsScalar() ? e.first.Scalar() : std::string();
+      const std::string to = e.second.IsScalar() ? e.second.Scalar() : std::string();
+      const std::string what = "shares: settings: '" + name + "'";
+      const bool clean = !name.empty() && std::all_of(name.begin(), name.end(), [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-';
+      });
+      if (!clean) {
+        ctx.warn("ari: " + where + what + " is not a name ([A-Za-z0-9_-]) — refused");
+        continue;
+      }
+      if (to.empty() || to.front() == '/' || to.front() == '(') {
+        ctx.warn("ari: " + where + what +
+                 " needs a key of the document's own (not empty, not app-root-absolute, not an "
+                 "expression) — refused");
+        continue;
+      }
+      if (!guarded.empty() && (to == guarded || guarded.rfind(to + ".", 0) == 0)) {
+        ctx.warn("ari: " + where + what + " (" + to + ") is at or above " + guarded +
+                 ", which main_window: reads override from — refused: whether applications may "
+                 "take over the main window is the user's answer, never shared");
+        continue;
+      }
+      if (std::any_of(out->settings.begin(), out->settings.end(),
+                      [&](const auto &s) { return s.first == name; })) {
+        ctx.warn("ari: " + where + what + " is named twice — the first is kept");
+        continue;
+      }
+      out->settings.emplace_back(name, to);
+    }
+  }
+  if (out->settings.empty())
+    return nullptr;
+  return out;
+}
+
 std::string widget_type(const YAML::Node &n, std::string &label) {
   // An explicit `type:` naming a builtin wins over the short-form key scan: a tf_editor's config
   // may carry a `color:` node list, which the scan would otherwise take for a colour picker.
@@ -1199,6 +1311,26 @@ Size parse_size(const YAML::Node &n) {
   return sz;
 }
 
+// A layout's (or a table's) `borders: { show, color }` onto `L`.
+void parse_borders(const YAML::Node &b, Layout &L) {
+  if (!b || !b.IsMap())
+    return;
+  const std::string show = str(b, "show");
+  if (show == "inner")
+    L.borders = BorderShow::Inner;
+  else if (show == "outer")
+    L.borders = BorderShow::Outer;
+  else if (show == "all")
+    L.borders = BorderShow::All;
+  const YAML::Node col = b["color"];
+  if (col && col.IsSequence() && col.size() >= 3) {
+    L.has_border_color = true;
+    L.border_color[3] = 1.0f;
+    for (std::size_t i = 0; i < 4 && i < col.size(); ++i)
+      L.border_color[i] = static_cast<float>(col[i].as<double>());
+  }
+}
+
 Layout parse_layout(const YAML::Node &n) {
   Layout L;
   if (!n || !n.IsMap())
@@ -1223,23 +1355,7 @@ Layout parse_layout(const YAML::Node &n) {
   tracks(n["col_widths"], L.col_widths);
   tracks(n["row_heights"], L.row_heights);
   L.resizable = flag(n, "resizable");
-  const YAML::Node b = n["borders"];
-  if (b && b.IsMap()) {
-    const std::string show = str(b, "show");
-    if (show == "inner")
-      L.borders = BorderShow::Inner;
-    else if (show == "outer")
-      L.borders = BorderShow::Outer;
-    else if (show == "all")
-      L.borders = BorderShow::All;
-    const YAML::Node col = b["color"];
-    if (col && col.IsSequence() && col.size() >= 3) {
-      L.has_border_color = true;
-      L.border_color[3] = 1.0f;
-      for (std::size_t i = 0; i < 4 && i < col.size(); ++i)
-        L.border_color[i] = static_cast<float>(col[i].as<double>());
-    }
-  }
+  parse_borders(n["borders"], L);
   return L;
 }
 
@@ -1276,6 +1392,33 @@ CVC_ARI_NOINLINE void parse_menu_item(Ctx &ctx, const YAML::Node &n, const std::
   if (on.empty())
     ctx.warn("ari: menu_item '" + label + "' has neither bind: nor on: — it does nothing");
   w = menu_action(label, on);
+  // ARIADNE_SHELL.md 4.9 its icon: a picture as a button's (a URI, a published name, an
+  // expression), a list of {src, size} as meta.icons writes them, or { bind: KEY }, a set a
+  // program wrote on the state tree. The backend draws the size that fits its line, or, where it
+  // draws no pictures, the label alone.
+  if (const YAML::Node icon = n["icon"]; icon) {
+    if (icon.IsScalar()) {
+      w.button_icon = icon.Scalar();
+    } else if (icon.IsSequence() || (icon.IsMap() && icon["bind"])) {
+      auto set = std::make_shared<MenuIcons>();
+      if (icon.IsMap()) {
+        set->bind = str(icon, "bind");
+      } else {
+        for (const YAML::Node &i : icon) {
+          AppIcon a;
+          a.src = i.IsScalar() ? i.Scalar() : i.IsMap() ? str(i, "src") : std::string();
+          a.size = i.IsMap() ? static_cast<int>(num(i, "size", 0.0)) : 0;
+          a.src = icon_uri(a.src, ctx.base_dir);
+          if (!a.src.empty())
+            set->list.push_back(std::move(a));
+        }
+      }
+      w.menu_icons = std::move(set);
+    } else {
+      ctx.warn("ari: menu_item '" + label +
+               "': icon: is a picture, a list of {src, size}, or { bind: KEY }");
+    }
+  }
 }
 
 // A text: a caption, a bound value, or rich text (runs:).
@@ -1467,6 +1610,216 @@ CVC_ARI_NOINLINE void parse_settings(Ctx &ctx, const YAML::Node &n, const std::s
   w.settings_open = flag(n, "open", false);
   w.commit_on_release = commit_on_release(ctx, n, label);
   w.on = action(n); // optional: after each committed write or reset
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.14 `main_window:` on the outermost document: `bind:`, the state
+// subtree read each frame, and the literal fields, as leaves (main_window.h), the defaults for
+// leaves the subtree does not hold. `image:` and `video:` may be a URI alone; a colour may be
+// written as text or [r, g, b]; a gradient's colours as a list, each a colour or {color, at}.
+CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ctx,
+                                                                         const YAML::Node &n) {
+  auto spec = std::make_shared<MainWindowSpec>();
+  if (!n.IsMap()) {
+    ctx.warn("ari: main_window: must be a map (show:, image:, video:, color:, gradient:, "
+             "override:, bind:) — ignored");
+    return spec;
+  }
+  const auto scalar_text = [](const YAML::Node &v) -> std::string {
+    if (v.IsScalar())
+      return v.Scalar();
+    if (v.IsSequence() && v.size() == 3) { // [r, g, b]
+      std::string t;
+      for (const YAML::Node &c : v)
+        t += (t.empty() ? "" : ",") + (c.IsScalar() ? c.Scalar() : std::string());
+      return t;
+    }
+    return std::string();
+  };
+  const auto put = [&](const std::string &leaf, const YAML::Node &v) {
+    const std::string t = scalar_text(v);
+    if (t.empty())
+      ctx.warn("ari: main_window: " + leaf + " must be a value — ignored");
+    else
+      spec->defaults.emplace_back(leaf, t);
+  };
+  const auto ext = [](const std::string &k) { return k.rfind("x-", 0) == 0; }; // ignored
+  for (const auto &kv : n) {
+    const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    const YAML::Node v = kv.second;
+    if (ext(key))
+      continue;
+    if (key == "bind") {
+      spec->bind = v.IsScalar() ? v.Scalar() : std::string();
+      if (spec->bind.empty() || spec->bind.front() == '(') {
+        ctx.warn("ari: main_window: bind: needs a state key (bind: shell.settings.main_window)");
+        spec->bind.clear();
+      }
+    } else if (key == "show" || key == "color" || key == "override") {
+      put(key, v);
+    } else if (key == "image" || key == "video") {
+      if (v.IsScalar()) {
+        put(key + ".src", v);
+        continue;
+      }
+      if (!v.IsMap()) {
+        ctx.warn("ari: main_window: " + key + ": is a URI or { src, fit" +
+                 (key == "video" ? ", loop, muted" : "") + " } — ignored");
+        continue;
+      }
+      for (const auto &f : v) {
+        const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
+        if (fk == "src" || fk == "fit" || (key == "video" && (fk == "loop" || fk == "muted")))
+          put(key + "." + fk, f.second);
+        else if (!ext(fk))
+          ctx.warn("ari: main_window: " + key + ": has no key '" + fk + "' — ignored");
+      }
+    } else if (key == "gradient") {
+      if (!v.IsMap()) {
+        ctx.warn("ari: main_window: gradient: is { angle, colors } — ignored");
+        continue;
+      }
+      if (v["angle"])
+        put("gradient.angle", v["angle"]);
+      if (const YAML::Node cs = v["colors"]; cs && !cs.IsSequence()) {
+        ctx.warn("ari: main_window: gradient: colors: must be a list — ignored");
+      } else if (cs) {
+        int i = 0;
+        for (const YAML::Node &c : cs) {
+          const std::string at = std::to_string(i);
+          if (c.IsMap()) {
+            put("gradient.colors." + at, c["color"]);
+            if (c["at"])
+              put("gradient.at." + at, c["at"]);
+          } else {
+            put("gradient.colors." + at, c);
+          }
+          ++i;
+        }
+      }
+      for (const auto &f : v) {
+        const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
+        if (fk != "angle" && fk != "colors" && !ext(fk))
+          ctx.warn("ari: main_window: gradient: has no key '" + fk + "' — ignored");
+      }
+    } else {
+      ctx.warn("ari: main_window: has no key '" + key + "' — ignored");
+    }
+  }
+  // The literal fields must make sense on their own: a bad one warns once, here.
+  std::vector<std::string> warns;
+  (void)main_window_from_leaves(
+      [&](std::string_view leaf) {
+        for (const auto &[k, t] : spec->defaults)
+          if (k == leaf)
+            return t;
+        return std::string();
+      },
+      &warns);
+  for (std::string &w : warns)
+    ctx.warn(w);
+  return spec;
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.14 `contributes:` (a document's or a fragment's): its `settings:`
+// pages, each `{ page, section, children }` (widgets of its own) or `{ page, section, root, ... }`
+// (a settings: widget over subtrees of its own; filter:, groups:, search: as that widget takes
+// them); and (4.7) its `menus:`, items by the title of the menu they join, and its
+// `context_menus:`, items by the id of the right-click menu they join, each list as a menu's
+// `items:`. Null when it adds nothing.
+CVC_ARI_NOINLINE std::shared_ptr<const Contributions>
+parse_contributes(Ctx &ctx, const YAML::Node &n, const std::string &where) {
+  if (!n || n.IsNull())
+    return nullptr;
+  if (!n.IsMap()) {
+    ctx.warn("ari: " + where +
+             "contributes: must be a map (settings:, menus:, context_menus:) — ignored");
+    return nullptr;
+  }
+  auto out = std::make_shared<Contributions>();
+  for (const auto &kv : n) {
+    const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    if (key == "menus" || key == "context_menus") {
+      std::vector<ContributedMenu> &into = key == "menus" ? out->menus : out->context_menus;
+      const char *what = key == "menus" ? "a menu's title" : "a right-click menu's id";
+      if (!kv.second.IsMap()) {
+        ctx.warn("ari: " + where + "contributes: " + key + ": maps " + what +
+                 " to a list of items — ignored");
+        continue;
+      }
+      for (const auto &m : kv.second) {
+        const std::string name = m.first.IsScalar() ? m.first.Scalar() : std::string();
+        if (name.empty() || !m.second.IsSequence()) {
+          ctx.warn("ari: " + where + "contributes: " + key + ": '" + name + "' needs " + what +
+                   " and a list of items — skipped");
+          continue;
+        }
+        ContributedMenu menu;
+        menu.name = name;
+        parse_seq(ctx, m.second, menu.items);
+        if (!menu.items.empty())
+          into.push_back(std::move(menu));
+      }
+      continue;
+    }
+    if (key.rfind("x-", 0) == 0)
+      continue;
+    if (key != "settings") {
+      ctx.warn("ari: " + where + "contributes: has no key '" + key + "' — ignored");
+      continue;
+    }
+    if (!kv.second.IsSequence()) {
+      ctx.warn("ari: " + where + "contributes: settings: must be a list of pages — ignored");
+      continue;
+    }
+    for (const YAML::Node &e : kv.second) {
+      if (!e.IsMap()) {
+        ctx.warn("ari: " + where +
+                 "contributes: settings: a page is a map (page:, children: or root:) — skipped");
+        continue;
+      }
+      SettingsPage page;
+      page.title = str(e, "page");
+      page.section = str(e, "section", "applications");
+      if (page.section != "applications" && page.section != "main_window") {
+        ctx.warn("ari: " + where + "contributes: settings: page '" + page.title + "' section '" +
+                 page.section + "' is not applications or main_window — applications is used");
+        page.section = "applications";
+      }
+      const bool kids = e["children"].IsDefined(), root = e["root"].IsDefined();
+      if (kids == root) {
+        ctx.warn("ari: " + where + "contributes: settings: page '" + page.title +
+                 "' needs children: or root:, not both — skipped");
+        continue;
+      }
+      page.body.kind = Kind::Group;
+      if (kids) {
+        parse_seq(ctx, e["children"], page.body.children);
+      } else {
+        page.body.children.emplace_back();
+        parse_settings(ctx, e, "", page.body.children.back());
+      }
+      out->pages.push_back(std::move(page));
+    }
+  }
+  if (out->pages.empty() && out->menus.empty() && out->context_menus.empty())
+    return nullptr;
+  return out;
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.14 `app_settings: <section>` (or `type: app_settings` with
+// `section:`): where the running applications' pages of that section are drawn.
+CVC_ARI_NOINLINE void parse_app_settings(Ctx &ctx, const YAML::Node &n, const std::string &label,
+                                         Widget &w) {
+  w = Widget{};
+  w.kind = Kind::AppSettings;
+  std::string section = str(n, "section", label.empty() ? std::string("applications") : label);
+  if (section != "applications" && section != "main_window") {
+    ctx.warn("ari: app_settings: section '" + section +
+             "' is not applications or main_window — applications is used");
+    section = "applications";
+  }
+  w.bind = section;
+  w.label = section;
 }
 
 // A checkbox bound to a key.
@@ -1816,6 +2169,8 @@ CVC_ARI_NOINLINE bool parse_leaf(Ctx &ctx, const YAML::Node &n, const std::strin
     parse_heatmap(ctx, n, label, w);
   else if (type == "settings")
     parse_settings(ctx, n, label, w);
+  else if (type == "app_settings") // ARIADNE_SHELL.md 4.14 the applications' settings pages
+    parse_app_settings(ctx, n, label, w);
   else if (type == "checkbox")
     parse_checkbox(ctx, n, label, w);
   else if (type == "slider_int")
@@ -1977,6 +2332,60 @@ CVC_ARI_NOINLINE void parse_tabs(Ctx &ctx, const YAML::Node &n, const std::strin
   }
 }
 
+// A table's keys besides its cells: the sort's bind and on:, its columns (each a label, a width as
+// a col_widths entry takes it, and a sort key), rows:, and the grid they make (resizable: by
+// default, borders:, the header row).
+CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::string &label,
+                                 Widget &w) {
+  const std::string name = "ari: table '" + (has(n, "id") ? str(n, "id") : label) + "'";
+  std::vector<TableColumn> columns;
+  if (const YAML::Node cols = n["columns"]; cols && cols.IsSequence()) {
+    for (const YAML::Node &c : cols) {
+      TableColumn col;
+      if (c.IsMap()) {
+        col.label = str(c, "label");
+        const Extent e = parse_extent(c["width"]);
+        col.width.unit = e.unit;
+        col.width.value = e.value;
+        col.sort = str(c, "sort");
+      } else if (c.IsScalar()) {
+        col.label = c.Scalar(); // a column with only its label
+      } else {
+        ctx.warn(name + " has a column that is not { label, width, sort } — an empty one");
+      }
+      columns.push_back(std::move(col));
+    }
+  }
+  if (columns.empty())
+    ctx.warn(name + " has no columns: — it draws nothing");
+  w = table(std::string(), std::move(columns), str(n, "rows"), {}, str(n, "bind"), action(n),
+            flag(n, "resizable", true));
+  w.label = label;
+  parse_borders(n["borders"], w.layout);
+  if (!has(n, "rows"))
+    ctx.warn(name + " has no rows: — it draws its header alone");
+}
+
+// A table: its keys, then its cells (the row template, one per column), as many as it has columns.
+CVC_ARI_NOINLINE void parse_table(Ctx &ctx, const YAML::Node &n, const std::string &label,
+                                  Widget &w) {
+  table_keys(ctx, n, label, w);
+  parse_seq(ctx, n["cells"], w.children);
+  const std::size_t cols = w.table->columns.size(), cells = w.children.size();
+  const std::string name = "ari: table '" + (has(n, "id") ? str(n, "id") : label) + "'";
+  if (cells != cols && cols > 0)
+    ctx.warn(name + " has " + std::to_string(cells) + " cells: for " + std::to_string(cols) +
+             " columns: — " +
+             (cells > cols ? "the extra cells are dropped" : "the missing cells are empty"));
+  if (cells > cols)
+    w.children.erase(w.children.begin() + static_cast<std::ptrdiff_t>(cols), w.children.end());
+  for (Widget &c : w.children)
+    if (!c.repeat.empty()) {
+      ctx.warn(name + ": a cell's repeat: is ignored — rows: repeats the cells");
+      c.repeat.clear();
+    }
+}
+
 // A custom widget's props: every key the loader does not read itself, for its emit fn; and a
 // warning when no handler is registered for `type`.
 CVC_ARI_NOINLINE void custom_props(Ctx &ctx, const YAML::Node &n, const std::string &type,
@@ -2086,6 +2495,8 @@ void parse_widget_impl(Ctx &ctx, const YAML::Node &n, Widget &w) {
     parse_window(ctx, n, label, w);
   else if (type == "tabs")
     parse_tabs(ctx, n, label, w);
+  else if (type == "table")
+    parse_table(ctx, n, label, w);
   else if (parse_leaf(ctx, n, type, label, w))
     return;
   else if (!type.empty() && type != "group" && type != "panel")
@@ -2412,6 +2823,76 @@ std::string place_text(const Place &p) {
   return p.source.empty() ? "line " + at : p.source + ":" + at;
 }
 
+// §2.1 a file holds one YAML document: the first of those `all` reads (a YAML::LoadAll), and in
+// `more` whether any follow it, which the reader warns about (warn_more_documents). When a later
+// one does not parse, `first` reads the first alone, and throws if the first is the bad one.
+template <class All, class First>
+YAML::Node first_document(const All &all, const First &first, bool &more) {
+  std::vector<YAML::Node> docs;
+  try {
+    docs = all();
+  } catch (const YAML::BadFile &) {
+    throw;
+  } catch (const YAML::Exception &) {
+    YAML::Node one = first();
+    more = true;
+    return one;
+  }
+  more = docs.size() > 1;
+  return docs.empty() ? YAML::Node() : docs.front();
+}
+
+// §2.1 the warning for a file (`file`, "" for a string) that holds more than one YAML document.
+void warn_more_documents(Ctx &ctx, bool more, const std::string &file) {
+  if (more)
+    ctx.warn("ari: " + (file.empty() ? std::string("the document") : file) +
+             " holds more than one YAML document — a file holds one, so only the first is read");
+}
+
+// §2.1 a map must not repeat a key. Each repeat in `root` (a file's document; `file` its path, ""
+// for a string) warns at its place and is removed, so every reader of the map, by lookup, by
+// iteration or by the schema check, reads the first. A loop over a list, not a call a level
+// (§6.7). Each container is walked once, by its place in the text: an alias shares its anchor's
+// node, so it is neither walked nor warned about again.
+CVC_ARI_NOINLINE void drop_repeated_keys(Ctx &ctx, const YAML::Node &root,
+                                         const std::string &file) {
+  std::set<int> walked; // the text positions of the containers walked
+  std::vector<YAML::Node> todo{root};
+  while (!todo.empty()) {
+    YAML::Node n = todo.back();
+    todo.pop_back();
+    if (!n.IsMap() && !n.IsSequence())
+      continue;
+    if (const YAML::Mark m = n.Mark(); !m.is_null() && !walked.insert(m.pos).second)
+      continue;
+    if (n.IsSequence()) {
+      for (const YAML::Node &e : n)
+        todo.push_back(e);
+      continue;
+    }
+    std::map<std::string, YAML::Mark> first;
+    std::vector<YAML::Node> repeats; // each the repeated key's own node: remove() takes that pair
+    for (const auto &kv : n) {
+      if (kv.first.IsScalar()) {
+        const auto [at, fresh] = first.emplace(kv.first.Scalar(), kv.first.Mark());
+        if (!fresh) {
+          const std::string was = at->second.is_null()
+                                      ? std::string()
+                                      : " at line " + std::to_string(at->second.line + 1);
+          ctx.warn("ari: " + place_text({file, kv.first.Mark()}) + ": key '" + kv.first.Scalar() +
+                   "' repeats the one" + was +
+                   " — a map must not repeat a key, so the first is read");
+          repeats.push_back(kv.first);
+          continue;
+        }
+      }
+      todo.push_back(kv.second);
+    }
+    for (const YAML::Node &k : repeats)
+      n.remove(k);
+  }
+}
+
 // §6.7 refuse `n`, the first widget (or with `scene`, scene node) past the nesting limit: the parse
 // stops, and the load fails with an error at `n`, which counts the include:s and load:s (a scene
 // node's use:s) on the way down and names each that goes into another file.
@@ -2505,9 +2986,7 @@ void merge_units(Ctx &ctx, const YAML::Node &unitsNode, bool warn_collision,
     // §6.2 a document's own unit marked `fallback: true` stands in only where no import defines
     // the name (a component the host's library may not have yet). The key stays on the stored
     // template (an include drops it, instantiate_unit), so the template keeps its positions.
-    const bool fallback = kv.second.IsMap() && kv.second["fallback"] &&
-                          kv.second["fallback"].IsScalar() &&
-                          kv.second["fallback"].as<std::string>("") == "true";
+    const bool fallback = kv.second.IsMap() && flag(kv.second, "fallback", false);
     if (fallback && ctx.units.count(name))
       continue;
     if (warn_collision && ctx.units.count(name))
@@ -2716,8 +3195,7 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
     if (p.IsScalar())
       uris.emplace_back(p.Scalar(), false);
     else if (p.IsMap() && p["uri"] && p["uri"].IsScalar())
-      uris.emplace_back(p["uri"].Scalar(),
-                        p["optional"] && p["optional"].as<std::string>("") == "true");
+      uris.emplace_back(p["uri"].Scalar(), flag(p, "optional", false));
   };
   if (imp && imp.IsSequence())
     for (const auto &p : imp)
@@ -2730,7 +3208,7 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
                " libraries) — remaining imports skipped");
       break;
     }
-    const UriResult res = resolve(*ctx.app, uri, base_dir);
+    const UriResult res = resolve_for(ctx, uri, base_dir);
     if (!res.ok) {
       if (!optional)
         ctx.warn("ari: import '" + uri + "' could not be resolved: " + res.error);
@@ -2740,12 +3218,16 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
     if (!ctx.imported.insert(res.canonical).second)
       continue; // already imported (dedup) or on the stack (cycle) — skip
     YAML::Node sub;
+    bool more = false;
     try {
-      sub = YAML::Load(res.content);
+      sub = first_document([&] { return YAML::LoadAll(res.content); },
+                           [&] { return YAML::Load(res.content); }, more);
     } catch (const std::exception &e) {
       ctx.warn("ari: import '" + uri + "' parse error: " + e.what());
       continue;
     }
+    warn_more_documents(ctx, more, res.canonical);
+    drop_repeated_keys(ctx, sub, res.canonical);
     // §14 a library is a document too: its structure is checked (its units as they are included).
     check_schema(ctx, sub, /*widget=*/false, res.canonical, "", sub, YAML::Mark::null_mark(), "");
     const std::string sub_base = std::filesystem::path(res.canonical).parent_path().string();
@@ -3015,7 +3497,7 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
   uri = str(n, "load");
   if (uri.empty())
     return fail("ari: load: entry has no URI");
-  const UriResult res = resolve(*ctx.app, uri, ctx.base_dir);
+  const UriResult res = resolve_for(ctx, uri, ctx.base_dir);
   if (!res.ok)
     return fail("ari: load '" + uri + "' could not be resolved: " + res.error);
   if (outcome)
@@ -3035,20 +3517,28 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
     return fail("ari: load: mount limit reached (" + std::to_string(kMaxMounts) +
                 " fragments) — refused");
   ++*ctx.mount_count;
+  bool more = false;
   try {
-    frag = YAML::Load(res.content);
+    frag = first_document([&] { return YAML::LoadAll(res.content); },
+                          [&] { return YAML::Load(res.content); }, more);
   } catch (const std::exception &e) {
     return fail("ari: load '" + uri + "' parse error: " + e.what());
   }
-  if (outcome) {
-    if (frag.IsMap() && (frag["scene"] || frag["scenes"]))
-      outcome->has_scene = true;
-    // A mount at run time keeps the min_libcvc gate a top-level document has (§3.1a).
-    const Meta m = frag.IsMap() ? parse_meta(frag["meta"]) : Meta{};
-    if (!m.min_libcvc.empty() && !version_at_least(libcvc_version(), m.min_libcvc))
-      return fail("ari: load '" + uri + "' requires libcvc >= " + m.min_libcvc +
-                  " but this build is " + libcvc_version());
-  }
+  // Every fragment keeps the min_libcvc gate a top-level document has (§3.1a), before anything
+  // else is read: a static load: is an empty group, a mounts: entry is refused.
+  const Meta m = frag.IsMap() ? parse_meta(frag["meta"]) : Meta{};
+  if (!m.min_libcvc.empty() && !version_at_least(libcvc_version(), m.min_libcvc))
+    return fail("ari: load '" + uri + "' requires libcvc >= " + m.min_libcvc +
+                " but this build is " + libcvc_version());
+  // ARIADNE_SHELL.md 4.12 (SH12) a python: block runs CPython in a scripting host: a sandboxed
+  // document's refuses the mount, on every host, before anything of it is read further.
+  if (ctx.sandbox && frag.IsMap() && frag["python"])
+    return fail("ari: load '" + uri + "': its python: block runs native code, which a sandboxed " +
+                "document (" + ctx.sandbox->principal + ") may not (ARIADNE_SHELL.md 4.12)");
+  warn_more_documents(ctx, more, res.canonical);
+  drop_repeated_keys(ctx, frag, res.canonical);
+  if (outcome && frag.IsMap() && (frag["scene"] || frag["scenes"]))
+    outcome->has_scene = true;
   // Args substitute into the cloned fragment before parse (same single-pass rule as include:).
   std::map<std::string, std::string> args;
   const YAML::Node a = n["args"];
@@ -3061,6 +3551,144 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
   check_schema(ctx, frag, /*widget=*/false, res.canonical, "", frag, YAML::Mark::null_mark(), "");
   canonical = res.canonical;
   return true;
+}
+
+// A scalar, or a list of scalars, as strings (anything else: none).
+std::vector<std::string> scalar_list(const YAML::Node &v) {
+  std::vector<std::string> out;
+  if (v && v.IsScalar())
+    out.push_back(v.Scalar());
+  else if (v && v.IsSequence())
+    for (const YAML::Node &x : v)
+      if (x.IsScalar())
+        out.push_back(x.Scalar());
+  return out;
+}
+
+// ARIADNE_SHELL.md 4.5 a load: site's or a mounts: slot's `grants:` and `deny:` (in `n`): what it
+// grants a mount, before that is bounded by what the granting document holds. No grants: the
+// defaults; `grants: []` (or `grants:` alone) nothing. On a mounts: slot (`slot`), the map form
+// `grants: { grant: [...], ask: [...] }` also names the tokens put to the user when an application
+// asks for them (grant: absent: the defaults are granted).
+GrantSet parse_grants(Ctx &ctx, const YAML::Node &n, const std::string &where, bool slot) {
+  GrantSet g = default_grant_set();
+  // A list of grant items into `b`: a token, or a token with what it covers.
+  const auto add_items = [&](GrantBuilder &b, const YAML::Node &list, const char *key) {
+    for (const YAML::Node &e : list) {
+      std::string why;
+      if (e.IsScalar()) {
+        why = b.add(e.Scalar());
+      } else if (e.IsMap() && e.size() == 1) {
+        for (const auto &kv : e) {
+          const std::vector<std::string> covers = scalar_list(kv.second);
+          why = kv.first.IsScalar() ? b.add(kv.first.Scalar(), &covers)
+                                    : std::string("an item's token is a name");
+        }
+      } else {
+        why = "an item is a token, or {delegate.signals: [...]}, {net.origin: [...]} or "
+              "{access.settings: [...]}";
+      }
+      if (!why.empty())
+        ctx.warn("ari: " + where + key + why + " — ignored");
+    }
+  };
+  if (const YAML::Node gr = n["grants"]) {
+    if (gr.IsSequence() || gr.IsNull()) {
+      GrantBuilder b;
+      add_items(b, gr, "grants: ");
+      g = b.take();
+    } else if (gr.IsMap()) {
+      GrantBuilder b;
+      for (const auto &kv : gr)
+        if (!kv.first.IsScalar() || (kv.first.Scalar() != "grant" && kv.first.Scalar() != "ask"))
+          ctx.warn("ari: " + where + "grants: has no key '" +
+                   (kv.first.IsScalar() ? kv.first.Scalar() : std::string("?")) +
+                   "' (it takes grant: and ask:) — ignored");
+      if (const YAML::Node give = gr["grant"]; !give) {
+        for (const std::string &t : default_grants())
+          b.add(t);
+      } else if (give.IsSequence() || give.IsNull()) {
+        add_items(b, give, "grants: grant: ");
+      } else {
+        ctx.warn("ari: " + where + "grants: grant: is a list of grant tokens — nothing granted");
+      }
+      if (const YAML::Node ask = gr["ask"]; ask && !slot) {
+        ctx.warn("ari: " + where +
+                 "grants: ask: puts tokens to the user, which only a mounts: slot does — those "
+                 "tokens are not granted");
+      } else if (ask && !ask.IsSequence()) {
+        ctx.warn("ari: " + where + "grants: ask: is a list of grant tokens — ignored");
+      } else if (ask) {
+        for (const YAML::Node &e : ask) {
+          const std::string why =
+              e.IsScalar() ? b.ask(e.Scalar()) : std::string("an asked item is a token");
+          if (!why.empty())
+            ctx.warn("ari: " + where + "grants: ask: " + why + " — ignored");
+        }
+      }
+      g = b.take();
+    } else {
+      ctx.warn("ari: " + where +
+               "grants: is a list of grant tokens — ignored, so the defaults are "
+               "granted");
+    }
+  }
+  if (const YAML::Node d = n["deny"]) {
+    const std::vector<std::string> deny = scalar_list(d);
+    for (const std::string &t : deny)
+      if (!is_grant_token(t))
+        ctx.warn("ari: " + where + "deny: '" + t + "' is not a grant token — ignored");
+    g = deny_tokens(std::move(g), deny);
+  }
+  return g;
+}
+
+// The warning for a fragment's `what` (on_key:, keys:, ...) that it does not hold `token` for.
+std::string not_held(const std::string &uri, const std::string &what, const std::string &token) {
+  return "ari: load '" + uri + "': the fragment's " + what + " is ignored — it does not hold " +
+         token + " (list it in requires:, and grant it where it is loaded: grants: [" + token +
+         "])";
+}
+
+// ARIADNE_SHELL.md 4.6 a mount's command line: the site's argv: (or a mounts: entry's,
+// ctx.site_argv) parsed by the fragment's own args: block, as a top-level document's is. "" with
+// `out` set (left null when it has neither an args: block nor an argv), else why the mount is
+// refused: its args: block is malformed, or the argv does not match it (with its usage).
+std::string mount_command_line(Ctx &ctx, const YAML::Node &n, const std::string &uri,
+                               const YAML::Node &frag,
+                               std::shared_ptr<const MountCommandLine> &out) {
+  auto cl = std::make_shared<MountCommandLine>();
+  if (ctx.site_argv) {
+    cl->has_argv = true;
+    cl->argv = *ctx.site_argv;
+  } else if (const YAML::Node a = n["argv"]) {
+    cl->has_argv = true;
+    if (!a.IsSequence() && !a.IsNull())
+      ctx.warn("ari: load '" + uri + "': argv: is a list of strings ([--room, lobby])");
+    cl->argv = scalar_list(a);
+  }
+  if (frag.IsMap() && frag["args"]) {
+    cl->has_args_block = true;
+    std::string err;
+    cl->args = parse_args(ctx, frag["args"], err);
+    if (!err.empty())
+      return err;
+    cl->parsed = parse_document_args(cl->args, cl->argv);
+    if (cl->parsed.help || !cl->parsed.errors.empty()) {
+      std::string what;
+      for (const std::string &e : cl->parsed.errors)
+        what += (what.empty() ? "" : "; ") + e;
+      const Meta meta = frag["meta"] ? parse_meta(frag["meta"]) : Meta{};
+      const std::string usage = format_document_usage(
+          uri, !meta.description.empty() ? meta.description : meta.name, cl->args);
+      return (cl->parsed.help ? std::string("its argv asks for its usage (--help)")
+                              : "its argv does not match its args: " + what) +
+             "\n" + usage;
+    }
+  }
+  if (cl->has_args_block || cl->has_argv)
+    out = std::move(cl);
+  return {};
 }
 
 // §12 the ISOLATED sub-context fragment `frag` (at `canonical`) parses in, `sub`.
@@ -3079,6 +3707,16 @@ CVC_ARI_NOINLINE void open_mount(Ctx &ctx, const YAML::Node &n, const std::strin
   sub.source_stamps = ctx.source_stamps;
   sub.source = canonical; // §14 its include:s' issues name it, and add to the one list
   sub.schema_issues = ctx.schema_issues;
+  sub.sandbox = ctx.sandbox; // ARIADNE_SHELL.md 4.12 what it loads runs as it does
+  // ARIADNE_SHELL.md 4.5 what it holds, before its own load:s are parsed (they grant out of it):
+  // what the site grants (a mounts: entry's, or its own grants: and deny:), bounded by what this
+  // document holds, of what its requires: asks for.
+  const std::string where = "load '" + uri + "': ";
+  const GrantSet granted = bound_grants(
+      ctx.site_grants ? *ctx.site_grants : parse_grants(ctx, n, where, false), ctx.held.get());
+  if (frag.IsMap())
+    sub.asks = parse_requires(ctx, frag["requires"], where);
+  sub.held = std::make_shared<const MountGrants>(hold_grants(granted, sub.asks));
   // §6.6: the functions the mount grants come first, then the module's imports' and its own.
   sub.functions = grant_functions(ctx, n["functions"], uri);
   for (const FunctionDef &f : sub.functions)
@@ -3144,25 +3782,61 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
       ctx.warn("ari: load '" + uri +
                "': the fragment's on_tick: must be a scalar state_exec script string — ignored");
   }
-  // §7.6 and its requires:, which AppRuntime checks against the host like the document's.
-  if (frag.IsMap())
-    w.requirements = parse_requires(ctx, frag["requires"], "load '" + uri + "': ");
-  for (const char *lane : {"on_key", "on_pointer", "on_signal"})
-    if (frag.IsMap() && frag[lane])
-      ctx.warn("ari: load '" + uri + "': the fragment's " + lane +
-               ": is ignored — only the outermost document receives input and signals; pass "
-               "what the module needs through a link: hole");
+  // §7.6 and its requires: (parsed as it opened, open_mount), which AppRuntime checks against the
+  // host like the document's, its grant tokens against what it was granted.
+  w.requirements = sub.asks;
+  // ARIADNE_SHELL.md 4.5, 4.6 its input and signals: kept when it holds the token for them (it
+  // asked, and was granted it), else ignored with a warning, as a module's always were.
+  auto grants = std::make_shared<MountGrants>(sub.held ? *sub.held : MountGrants{});
+  struct Lane {
+    const char *key;
+    const char *token;
+    std::string MountGrants::*script;
+  };
+  for (const Lane &lane : {Lane{"on_key", "delegate.keys", &MountGrants::on_key},
+                           Lane{"on_pointer", "delegate.pointer", &MountGrants::on_pointer},
+                           Lane{"on_signal", "delegate.signals", &MountGrants::on_signal}}) {
+    const YAML::Node v = frag.IsMap() ? frag[lane.key] : YAML::Node();
+    if (!v)
+      continue;
+    if (!v.IsScalar())
+      ctx.warn("ari: load '" + uri + "': the fragment's " + lane.key +
+               ": must be a scalar state_exec script string — ignored");
+    else if (grants->holds(lane.token))
+      (*grants).*lane.script = v.Scalar();
+    else
+      ctx.warn(not_held(uri, std::string(lane.key) + ":", lane.token));
+  }
+  if (frag.IsMap() && frag["keys"]) {
+    if (grants->holds("delegate.keys"))
+      grants->keys = parse_keys(ctx, frag["keys"]);
+    else
+      ctx.warn(not_held(uri, "keys:", "delegate.keys"));
+  }
+  w.grants = std::move(grants);
+  // ARIADNE_SHELL.md 4.14 the main window is the outermost document's too: a module changes what
+  // it shows only by taking it over (app-request-view). Its settings pages are its own, shown in
+  // the Settings window of the document that loads it while it runs.
+  for (const char *k : {"main_window", "front"})
+    if (frag.IsMap() && frag[k])
+      ctx.warn("ari: load '" + uri + "': the fragment's " + k +
+               ": is ignored — the main window is the outermost document's");
+  // ... what else it adds to the document that loads it (4.7: items for its menus and right-click
+  // menus), and the settings it shares with the documents it loads in turn (4.8; a fragment has no
+  // main window to guard).
+  if (frag.IsMap() && (frag["contributes"] || frag["shares"])) {
+    const std::size_t seen = sub.warnings.size();
+    w.contributes = parse_contributes(sub, frag["contributes"], "load '" + uri + "': ");
+    w.shares = parse_shares(sub, frag["shares"], YAML::Node(), "load '" + uri + "': ");
+    for (std::size_t i = seen; i < sub.warnings.size(); ++i)
+      ctx.warn(sub.warnings[i]);
+  }
   // §5.30 the main view is the outermost document's: a module's top-level context_menu: has
   // nothing to open over (its windows, groups and viewports keep theirs).
   if (frag.IsMap() && frag["context_menu"])
     ctx.warn("ari: load '" + uri +
              "': the fragment's top-level context_menu: is ignored — the main view is the "
              "outermost document's; put the menu on one of its windows or groups");
-  // Only the outermost document takes arguments (doc_args.h); a module reaches them through a hole.
-  if (frag.IsMap() && frag["args"])
-    ctx.warn("ari: load '" + uri +
-             "': the fragment's args: is ignored — only the outermost document takes arguments; "
-             "grant them with link: {args: {to: args, mode: ro}}");
   // §12 link: parent-scope holes — each entry becomes a transparent link node the Runtime plants
   // inside the mount's sub-prefix (created there, not here — the loader is state-free). Value form
   // `name: target` (rw); map form `name: { to: target, mode: ro|rw }` (no mode: ro).
@@ -3197,6 +3871,16 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
       if (h.name[0] == '/') {
         ctx.warn("ari: load '" + uri + "': link name '" + h.name +
                  "' must not start with '/' (it would escape the mount) — skipped");
+        continue;
+      }
+      // ARIADNE_SHELL.md 4.6 a module with a command line of its own (an args: block, or an argv:
+      // passed) has its argv and args published where a hole of that name would go.
+      const std::string head = h.name.substr(0, h.name.find('.'));
+      if (w.command_line && (head == "args" || head == "argv")) {
+        ctx.warn("ari: load '" + uri + "': link '" + h.name +
+                 "' is skipped — the module has a command line of its own (its args: block, or "
+                 "the argv: passed it), published at its own " +
+                 head);
         continue;
       }
       w.links.push_back(std::move(h));
@@ -3298,8 +3982,93 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
   auto spec = std::make_shared<MountsSpec>();
   uris("allow", spec->allow, spec->allow_bind);
   uris("catalog", spec->catalog, spec->catalog_bind);
+  // in_background: run | hold, or { bind: <key> } (ARIADNE_SHELL.md 4.4): its applications'
+  // worlds while their scenes are drawn nowhere, where an entry's own background says nothing.
+  // (background: is every widget's backdrop.)
+  if (const YAML::Node bg = n["in_background"]) {
+    if (bg.IsScalar() && (bg.Scalar() == "run" || bg.Scalar() == "hold"))
+      spec->background = bg.Scalar();
+    else if (bg.IsMap() && bg["bind"] && bg["bind"].IsScalar())
+      spec->background_bind = bg["bind"].Scalar();
+    else
+      ctx.warn("ari: mounts: in_background: is run, hold or { bind: <key> } — they run");
+  }
   spec->base = ctx.base_dir;
+  // ARIADNE_SHELL.md 4.5 the most any of its applications may get (the defaults without grants:),
+  // bounded by what this document holds when the Runtime opens one.
+  spec->grants = std::make_shared<const GrantSet>(parse_grants(ctx, n, "mounts: ", true));
   w.mounts = std::move(spec);
+}
+
+// ARIADNE_SHELL.md 4.3 what fragment `frag` carries besides its widgets, parsed in its own context
+// `sub`: its scene:, scenes:, data: and assets:, and the load: node's view: and in_background:
+// (its keys: are its grants', finish_mount). Null when the fragment has none of them.
+CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const YAML::Node &n,
+                                                               const std::string &uri,
+                                                               const YAML::Node &frag, Ctx &sub) {
+  auto ms = std::make_shared<MountScene>();
+  if (frag.IsMap())
+    parse_scene_blocks(sub, frag, ms->scene, ms->scenes, ms->data);
+  // Only the outermost document takes arguments (doc_args.h), so a dataset whose URI is one has
+  // nothing to load in a mount.
+  for (auto d = ms->data.begin(); d != ms->data.end();) {
+    if (d->uri_arg.empty()) {
+      ++d;
+      continue;
+    }
+    ctx.warn("ari: load '" + uri + "': data." + d->name + ": its uri is the argument '" +
+             d->uri_arg + "', and only the outermost document takes arguments — not loaded");
+    d = ms->data.erase(d);
+  }
+  if (const YAML::Node v = n["view"]) {
+    // ARIADNE_SHELL.md 4.4: its window, or the main view, which the Runtime gives it once, as the
+    // document's front: application (SH6).
+    const std::string view = v.IsScalar() ? v.Scalar() : std::string();
+    if (view == "window" || view == "main")
+      ms->view = view;
+    else
+      ctx.warn("ari: load '" + uri + "': view: '" + view + "' is window or main — in a window");
+  }
+  if (const YAML::Node bg = n["in_background"]) {
+    const std::string b = bg.IsScalar() ? bg.Scalar() : std::string();
+    if (b == "run" || b == "hold")
+      ms->background = b;
+    else
+      ctx.warn("ari: load '" + uri + "': in_background: is run or hold — it runs");
+  }
+  if (!ms->has_scene() && ms->data.empty())
+    return nullptr;
+  return ms;
+}
+
+// ARIADNE_SHELL.md 4.4 the window a mount's scene is drawn in (its scene window), in the mount's
+// own tree: titled by the application's name, with a viewport that is the scene's own renderer
+// drawing into the window's texture. Shown once the host has realized the scene, which writes
+// <sub-prefix>.ariadne.scene; a host that draws no scene never shows it.
+Widget scene_window(const std::string &title) {
+  Widget vp;
+  vp.kind = Kind::Custom;
+  vp.custom_type = "viewport";
+  vp.props.kind = Value::Kind::Map;
+  for (const char *k : {"scene_window", "fill"}) {
+    Value::Entry e;
+    e.first = k;
+    e.second.scalar = "true";
+    vp.props.entries.push_back(std::move(e));
+  }
+  // 4.7 the shell's `scene` right-click menu: what the application adds to it with contributes:
+  // context_menus: scene (opened only when something is in it).
+  vp.context_menu = true;
+  vp.context_menu_id = "scene";
+  Widget win;
+  win.kind = Kind::Window;
+  win.id = kSceneWindowId;
+  win.label = title;
+  win.visible_when = "(= (state-get \"ariadne.scene\") \"1\")";
+  win.size.w = {Unit::Px, 480.0f};
+  win.size.h = {Unit::Px, 360.0f};
+  win.children.push_back(std::move(vp));
+  return win;
 }
 
 // §12: mount a `load: <uri>` fragment — resolve + parse another .ari as an ISOLATED module, in `w`:
@@ -3315,11 +4084,33 @@ void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w, LoadOutcome *outcome)
   YAML::Node frag;
   if (!read_fragment(ctx, n, uri, canonical, frag, outcome))
     return; // an empty group
+  // ARIADNE_SHELL.md 4.6 its command line, checked before anything of it is built: a bad one
+  // refuses the mount (a load:'s is left out, with a warning that carries its usage).
+  std::shared_ptr<const MountCommandLine> command_line;
+  if (const std::string why = mount_command_line(ctx, n, uri, frag, command_line); !why.empty()) {
+    if (outcome)
+      outcome->error = why;
+    else
+      ctx.warn("ari: load '" + uri + "' is not mounted: " + why);
+    return; // an empty group
+  }
   Ctx sub;
   open_mount(ctx, n, uri, canonical, frag, sub);
   w.children.emplace_back();
   parse_document(sub, frag, w.children.back());
+  w.command_line = std::move(command_line);
+  // ARIADNE_SHELL.md 4.3 its scene and datasets, in its own context (its warnings go up with the
+  // rest in finish_mount), and a window for its scene once the mount has its name. Its keys: are
+  // its grants' (4.6, finish_mount), bound when it holds delegate.keys.
+  std::shared_ptr<MountScene> ms = parse_mount_scene(ctx, n, uri, frag, sub);
   finish_mount(ctx, n, uri, frag, sub, w);
+  if (ms) {
+    if (ms->scene.any())
+      w.children.back().children.push_back(scene_window(w.app_name));
+    w.mount_scene = std::move(ms);
+  }
+  if (outcome && frag.IsMap()) // `ari test --mounted` runs them in the mount's scope
+    parse_tests(ctx, frag["tests"], outcome->tests);
 }
 
 // A document's settings that are widgets in its group, after its own widgets: the Windows menu's,
@@ -3366,6 +4157,10 @@ void parse_document(Ctx &ctx, const YAML::Node &doc, Widget &w) {
   }
   for (const char *k : {"windows", "overlays"})
     parse_seq(ctx, doc[k], w.children);
+  // children: stands for root:; a document with both reads root: (§8.4).
+  if (doc["root"].IsDefined() && doc["children"].IsDefined())
+    ctx.warn("ari: the document has both root: and children:, which mean the same — "
+             "children: is ignored");
   parse_seq(ctx, doc["root"].IsDefined() ? doc["root"] : doc["children"], w.children);
   document_settings(doc, w.children);
 }
@@ -3756,7 +4551,7 @@ SceneTransferFunction parse_scene_tf(Ctx &ctx, const YAML::Node &t, const std::s
   }
   if (const YAML::Node v = t["vinay"]) {
     const std::string uri = v.IsScalar() ? v.Scalar() : std::string();
-    const UriResult res = uri.empty() ? UriResult{} : resolve(*ctx.app, uri, ctx.base_dir);
+    const UriResult res = uri.empty() ? UriResult{} : resolve_for(ctx, uri, ctx.base_dir);
     if (uri.empty()) {
       ctx.warn(pfx + "vinay: must be a URI");
     } else if (!res.ok) {
@@ -4963,6 +5758,19 @@ Meta parse_meta(const YAML::Node &m) {
   meta.description = str(m, "description");
   meta.version = str(m, "version");
   meta.min_libcvc = str(m, "min_libcvc");
+  // ARIADNE_SHELL.md 4.9 its icons, at several sizes: {src, size} each (a bare string: a src).
+  if (const YAML::Node icons = m["icons"]; icons && icons.IsSequence())
+    for (const YAML::Node &i : icons) {
+      AppIcon icon;
+      if (i.IsScalar()) {
+        icon.src = i.Scalar();
+      } else if (i.IsMap()) {
+        icon.src = str(i, "src");
+        icon.size = static_cast<int>(num(i, "size", 0.0));
+      }
+      if (!icon.src.empty())
+        meta.icons.push_back(std::move(icon));
+    }
   return meta;
 }
 
@@ -5000,6 +5808,26 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
     out.push_back(std::move(d));
   }
   return out;
+}
+
+// §13 a document's `tests:` block: a map of name -> program that `ari test` runs (the loader only
+// captures them), into `out`. `tests:` alone holds none.
+void parse_tests(Ctx &ctx, const YAML::Node &t,
+                 std::vector<std::pair<std::string, std::string>> &out) {
+  if (!t || t.IsNull())
+    return;
+  if (!t.IsMap()) {
+    ctx.warn("ari: tests: must be a MAP of test name -> state_exec program — ignored");
+    return;
+  }
+  for (const auto &kv : t) {
+    const std::string name = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    if (name.empty() || !kv.second.IsScalar() || kv.second.Scalar().empty())
+      ctx.warn("ari: tests: '" + name +
+               "' must be a non-empty scalar state_exec program — ignored");
+    else
+      out.emplace_back(name, kv.second.Scalar());
+  }
 }
 
 // The document's `args:` block (doc_args.h): a MAP of name -> {type:, default:, help:, required:,
@@ -5208,6 +6036,24 @@ std::vector<HostRequirement> parse_requires(Ctx &ctx, const YAML::Node &n,
     } else if (e.IsMap()) {
       req.name = str(e, "name");
       req.optional = flag(e, "optional", false);
+      // ARIADNE_SHELL.md 4.12 {name: net.origin, origins: [...]}: the origins it asks to reach.
+      if (const YAML::Node o = e["origins"]) {
+        if (req.name != "net.origin")
+          ctx.warn("ari: " + where + "requires: '" + req.name +
+                   "' takes no origins: (only net.origin does) — they are ignored");
+        else if (o.IsScalar())
+          req.origins.push_back(o.Scalar());
+        else if (o.IsSequence())
+          for (const YAML::Node &x : o)
+            if (x.IsScalar())
+              req.origins.push_back(x.Scalar());
+        for (const std::string &x : req.origins) {
+          std::string bad;
+          if (policy_origin(x, &bad).empty())
+            ctx.warn("ari: " + where + "requires: net.origin: " + bad +
+                     " — it cannot be granted (write https://host[:port])");
+        }
+      }
     }
     if (req.name.empty()) {
       ctx.warn("ari: " + where + "requires: entry with no name — ignored");
@@ -5488,13 +6334,96 @@ CVC_ARI_NOINLINE void fail_nesting(Ctx &ctx, LoadResult &r) {
     r.schema_issues = *ctx.schema_issues;
 }
 
+// A document's scene blocks (a fragment's too, ARIADNE_SHELL.md 4.3): its prototypes:, scene:,
+// data:, assets: and scenes:. A node's relative paths and a dataset's URI are relative to the
+// document's directory (ctx.base_dir); every scene gets the assets and the datasets.
+void parse_scene_blocks(Ctx &ctx, const YAML::Node &doc, Scene &scene, std::vector<Scene> &scenes,
+                        std::vector<DataSpec> &data) {
+  // prototypes: { <name>: <node> } — scene-node templates a node's use: instantiates, in any
+  // scene (expand_use). Kept raw, like units, so each instance fills in its own args.
+  if (const YAML::Node ps = doc["prototypes"]; ps && ps.IsMap()) {
+    for (const auto &kv : ps) {
+      if (kv.first.IsScalar() && kv.second.IsMap())
+        ctx.prototypes[kv.first.Scalar()] = kv.second;
+      else
+        ctx.warn("ari: prototypes: '" + (kv.first.IsScalar() ? kv.first.Scalar() : "?") +
+                 "' is not a node — ignored");
+    }
+  } else if (ps) {
+    ctx.warn("ari: prototypes: must be a map of name -> node — ignored");
+  }
+  scene = parse_scene(ctx, doc["scene"]);    // §9: the scene graph, alongside the widgets
+  stamp_base_dir(scene.nodes, ctx.base_dir); // relative paths in a node's keys resolve here
+  data = parse_data(ctx, doc["data"]);       // the datasets, relative to the document too
+  // The scenes' nodes and looks name the entries too (a boat's model, a vehicle's look): their
+  // sources made absolute, as the store reads them.
+  std::vector<SceneData> scene_data;
+  for (const DataSpec &d : data) {
+    SceneData e;
+    e.name = d.name;
+    e.uri = d.uri;
+    if (e.uri.find("://") == std::string::npos && std::filesystem::path(e.uri).is_relative() &&
+        !d.base.empty())
+      e.uri = (std::filesystem::path(d.base) / e.uri).lexically_normal().generic_string();
+    e.path = d.path;
+    scene_data.push_back(std::move(e));
+  }
+  scene.data = scene_data;
+  // assets: { <id>: { source: ..., fit: ... } } — meshes loaded once, shared by every scene.
+  std::vector<SceneAsset> assets;
+  if (const YAML::Node as = doc["assets"]; as && as.IsMap()) {
+    for (const auto &kv : as) {
+      if (!kv.first.IsScalar() || !kv.second.IsMap())
+        continue;
+      SceneAsset a;
+      a.id = kv.first.Scalar();
+      a.source = parse_scene_node(ctx, kv.second);
+      a.source.id = a.id;
+      a.source.base_dir = ctx.base_dir;
+      assets.push_back(std::move(a));
+    }
+  } else if (as) {
+    ctx.warn("ari: assets: must be a map of id -> { source, fit } — ignored");
+  }
+  scene.assets = assets;
+  // scenes: [{ scene: <id>, nodes, lights, shadows, background, cameras, ... }] — scenes of
+  // their own, each drawn by the viewports that name it (scene: <id>).
+  if (const YAML::Node ss = doc["scenes"]; ss && ss.IsSequence()) {
+    for (const YAML::Node &s : ss) {
+      Scene sc = parse_scene(ctx, s);
+      sc.id = str(s, "scene", str(s, "id"));
+      if (sc.id.empty()) {
+        ctx.warn("ari: a scenes: entry has no `scene:` name — ignored");
+        continue;
+      }
+      stamp_base_dir(sc.nodes, ctx.base_dir);
+      sc.assets = assets;
+      sc.data = scene_data;
+      scenes.push_back(std::move(sc));
+    }
+  } else if (ss) {
+    ctx.warn("ari: scenes: must be a list of { scene: <id>, ... } — ignored");
+  }
+  // The meshes the prototypes' instances share (share_proto_meshes), as assets of every scene.
+  for (const auto &[id, part] : ctx.proto_assets) {
+    SceneAsset a;
+    a.id = id;
+    a.source = parse_scene_node(ctx, part);
+    a.source.id = id;
+    a.source.base_dir = ctx.base_dir;
+    scene.assets.push_back(a);
+    for (Scene &sc : scenes)
+      sc.assets.push_back(a);
+  }
+}
+
 // Parse an already-loaded YAML node into a LoadResult, applying the meta gate. `base_dir` is
 // the document's directory (relative `import:`s resolve against it; empty = cwd for a string);
 // `self_path` is its canonical identity, seeded into the import cycle-guard so a library that
 // imports back to this document is caught.
 LoadResult load_node(cvc::app &app, const YAML::Node &doc,
                      const std::string &base_dir = std::string(),
-                     const std::string &self_path = std::string()) {
+                     const std::string &self_path = std::string(), bool more_documents = false) {
   LoadResult r;
   Ctx ctx;
   ctx.app = &app;
@@ -5518,6 +6447,9 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
               libcvc_version();
     return r;
   }
+  // §2.1 one YAML document, and no map repeating a key: what follows reads the first of each.
+  warn_more_documents(ctx, more_documents, self_path);
+  drop_repeated_keys(ctx, doc, self_path);
 
   // §14 the document's structure, before anything below reads it (so a load that fails further
   // on still says what in it breaks the schema). Its imports, fragments and include: expansions
@@ -5590,6 +6522,21 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   parse_document(ctx, doc, r.root);
   if (doc.IsMap() && doc["context_menu"]) // §5.30 over the main view: the document root's
     parse_context_menu(ctx, doc["context_menu"], r.root, "the document's ");
+  if (doc.IsMap()) { // ARIADNE_SHELL.md 4.14 its main window, its front key, its own pages
+    if (doc["main_window"])
+      r.root.main_window = parse_main_window(ctx, doc["main_window"]);
+    if (const YAML::Node fr = doc["front"]) {
+      r.root.front = fr.IsScalar() ? fr.Scalar() : std::string();
+      if (r.root.front.empty() || r.root.front.front() == '(') {
+        ctx.warn("ari: front: needs a state key (front: shell.front) — ignored");
+        r.root.front.clear();
+      }
+    }
+    // ... and (4.7, 4.8) alone, its own menus take what it contributes; it shares settings with
+    // the documents it loads
+    r.root.contributes = parse_contributes(ctx, doc["contributes"], "");
+    r.root.shares = parse_shares(ctx, doc["shares"], doc["main_window"], "");
+  }
   // §6.7 a document nested deeper than the loader goes fails: its parse stopped at the first
   // widget past the limit.
   if (ctx.nesting->refused) {
@@ -5602,82 +6549,7 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   r.functions = ctx.functions;
   r.root.functions = make_function_scope(ctx.functions);
   if (doc.IsMap()) {
-    // prototypes: { <name>: <node> } — scene-node templates a node's use: instantiates, in any
-    // scene (expand_use). Kept raw, like units, so each instance fills in its own args.
-    if (const YAML::Node ps = doc["prototypes"]; ps && ps.IsMap()) {
-      for (const auto &kv : ps) {
-        if (kv.first.IsScalar() && kv.second.IsMap())
-          ctx.prototypes[kv.first.Scalar()] = kv.second;
-        else
-          ctx.warn("ari: prototypes: '" + (kv.first.IsScalar() ? kv.first.Scalar() : "?") +
-                   "' is not a node — ignored");
-      }
-    } else if (ps) {
-      ctx.warn("ari: prototypes: must be a map of name -> node — ignored");
-    }
-    r.scene = parse_scene(ctx, doc["scene"]);    // §9: the scene graph, alongside the widgets
-    stamp_base_dir(r.scene.nodes, ctx.base_dir); // relative paths in a node's keys resolve here
-    r.data = parse_data(ctx, doc["data"]);       // the datasets, relative to the document too
-    // The scenes' nodes and looks name the entries too (a boat's model, a vehicle's look): their
-    // sources made absolute, as the store reads them.
-    std::vector<SceneData> scene_data;
-    for (const DataSpec &d : r.data) {
-      SceneData e;
-      e.name = d.name;
-      e.uri = d.uri;
-      if (e.uri.find("://") == std::string::npos && std::filesystem::path(e.uri).is_relative() &&
-          !d.base.empty())
-        e.uri = (std::filesystem::path(d.base) / e.uri).lexically_normal().generic_string();
-      e.path = d.path;
-      scene_data.push_back(std::move(e));
-    }
-    r.scene.data = scene_data;
-    // assets: { <id>: { source: ..., fit: ... } } — meshes loaded once, shared by every scene.
-    std::vector<SceneAsset> assets;
-    if (const YAML::Node as = doc["assets"]; as && as.IsMap()) {
-      for (const auto &kv : as) {
-        if (!kv.first.IsScalar() || !kv.second.IsMap())
-          continue;
-        SceneAsset a;
-        a.id = kv.first.Scalar();
-        a.source = parse_scene_node(ctx, kv.second);
-        a.source.id = a.id;
-        a.source.base_dir = ctx.base_dir;
-        assets.push_back(std::move(a));
-      }
-    } else if (as) {
-      ctx.warn("ari: assets: must be a map of id -> { source, fit } — ignored");
-    }
-    r.scene.assets = assets;
-    // scenes: [{ scene: <id>, nodes, lights, shadows, background, cameras, ... }] — scenes of
-    // their own, each drawn by the viewports that name it (scene: <id>).
-    if (const YAML::Node ss = doc["scenes"]; ss && ss.IsSequence()) {
-      for (const YAML::Node &s : ss) {
-        Scene sc = parse_scene(ctx, s);
-        sc.id = str(s, "scene", str(s, "id"));
-        if (sc.id.empty()) {
-          ctx.warn("ari: a scenes: entry has no `scene:` name — ignored");
-          continue;
-        }
-        stamp_base_dir(sc.nodes, ctx.base_dir);
-        sc.assets = assets;
-        sc.data = scene_data;
-        r.scenes.push_back(std::move(sc));
-      }
-    } else if (ss) {
-      ctx.warn("ari: scenes: must be a list of { scene: <id>, ... } — ignored");
-    }
-    // The meshes the prototypes' instances share (share_proto_meshes), as assets of every scene.
-    for (const auto &[id, part] : ctx.proto_assets) {
-      SceneAsset a;
-      a.id = id;
-      a.source = parse_scene_node(ctx, part);
-      a.source.id = id;
-      a.source.base_dir = ctx.base_dir;
-      r.scene.assets.push_back(a);
-      for (Scene &sc : r.scenes)
-        sc.assets.push_back(a);
-    }
+    parse_scene_blocks(ctx, doc, r.scene, r.scenes, r.data);
     // §6.7 a scene nested deeper than the loader goes fails the load too, as a widget tree does.
     if (ctx.nesting->refused) {
       fail_nesting(ctx, r);
@@ -5721,19 +6593,7 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
       ctx.warn("ari: on_signal: must be a scalar state_exec script string — ignored");
     r.keys = parse_keys(ctx, doc["keys"]);
     // tests: a map of name -> program that `ari test` runs (the loader only captures them).
-    if (const YAML::Node ts = doc["tests"]; ts && !ts.IsNull()) { // `tests:` alone: none
-      if (!ts.IsMap())
-        ctx.warn("ari: tests: must be a MAP of test name -> state_exec program — ignored");
-      else
-        for (const auto &kv : ts) {
-          const std::string name = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
-          if (name.empty() || !kv.second.IsScalar() || kv.second.Scalar().empty())
-            ctx.warn("ari: tests: '" + name +
-                     "' must be a non-empty scalar state_exec program — ignored");
-          else
-            r.tests.emplace_back(name, kv.second.Scalar());
-        }
-    }
+    parse_tests(ctx, doc["tests"], r.tests);
   }
   // §12 channel lint (A): now that root + all scripts are populated, scan static msg-* refs
   // (only if the doc declared channels:). A strict violation fails the load (r.error set).
@@ -5790,7 +6650,10 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
 
 LoadResult load_string(cvc::app &app, const std::string &yaml) {
   try {
-    return load_node(app, YAML::Load(yaml));
+    bool more = false;
+    const YAML::Node doc =
+        first_document([&] { return YAML::LoadAll(yaml); }, [&] { return YAML::Load(yaml); }, more);
+    return load_node(app, doc, std::string(), std::string(), more);
   } catch (const YAML::Exception &e) {
     LoadResult r;
     r.error = std::string("ari: YAML parse error: ") + e.what();
@@ -5816,6 +6679,18 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     ctx.nesting = std::make_shared<Nesting>(); // §6.7 how deep the mount's widgets nest
     if (have_jsonschema())
       ctx.schema_issues = std::make_shared<std::vector<SchemaIssue>>();
+    // ARIADNE_SHELL.md 4.5, 4.6 what the entry is granted, bounded by what the slot's document
+    // holds, and the argv it passes, in place of a load: site's own keys.
+    ctx.held = req.held_by;
+    ctx.site_grants = req.grants.get(); // null: the site has no grants:, so the defaults
+    ctx.site_argv = req.has_argv ? &req.argv : nullptr;
+    // ARIADNE_SHELL.md 4.12 who it runs as: a sandboxed one reads only what the sandbox lets it.
+    if (!req.principal.empty() && sandboxed_principal(req.principal)) {
+      auto who = std::make_shared<ScopePrincipal>();
+      who->principal = req.principal;
+      who->files_root = req.files_root;
+      ctx.sandbox = std::move(who);
+    }
     YAML::Node site(YAML::NodeType::Map);
     site["load"] = req.uri;
     site["as"] = req.as;
@@ -5830,6 +6705,7 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     expand_load(ctx, site, wrapper, &outcome);
     r.canonical = outcome.canonical;
     r.has_scene = outcome.has_scene;
+    r.tests = std::move(outcome.tests);
     r.warnings = std::move(ctx.warnings);
     if (ctx.schema_issues)
       r.schema_issues = *ctx.schema_issues;
@@ -5852,13 +6728,50 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
   return r;
 }
 
+AppInfo read_app_info(cvc::app &app, const std::string &uri, const std::string &base) {
+  AppInfo info;
+  const UriResult res = resolve(app, uri, base);
+  if (!res.ok) {
+    info.error = "ari: app-info '" + uri + "': " + res.error;
+    return info;
+  }
+  info.canonical = res.canonical;
+  try {
+    bool more = false;
+    const YAML::Node doc = first_document([&] { return YAML::LoadAll(res.content); },
+                                          [&] { return YAML::Load(res.content); }, more);
+    info.meta = doc.IsMap() ? parse_meta(doc["meta"]) : Meta{};
+  } catch (const std::exception &e) {
+    info.error = "ari: app-info '" + uri + "' parse error: " + e.what();
+    return info;
+  }
+  // Its icons' files are the document's: relative to its own directory (a URL's is the URL's).
+  std::string dir;
+  const Uri u = parse_uri(res.canonical);
+  if (u.scheme == "file")
+    dir = std::filesystem::path(u.path).parent_path().string();
+  for (AppIcon &i : info.meta.icons) {
+    if (u.scheme == "file" || i.src.find("://") != std::string::npos) {
+      i.src = icon_uri(i.src, dir);
+    } else { // a document from another scheme: its icon beside it, the same way
+      const std::size_t slash = res.canonical.rfind('/');
+      i.src = slash == std::string::npos ? i.src : res.canonical.substr(0, slash + 1) + i.src;
+    }
+  }
+  info.ok = true;
+  return info;
+}
+
 LoadResult load_file(cvc::app &app, const std::string &path) {
   try {
     // §12: a relative `import:` in this file resolves against the file's directory, and the
     // file's own canonical path seeds the import cycle-guard.
     const std::string self = resolve_file_path(path, std::string());
     const std::string dir = std::filesystem::path(self).parent_path().string();
-    return load_node(app, YAML::LoadFile(path), dir, self);
+    bool more = false;
+    const YAML::Node doc = first_document([&] { return YAML::LoadAllFromFile(path); },
+                                          [&] { return YAML::LoadFile(path); }, more);
+    return load_node(app, doc, dir, self, more);
   } catch (const YAML::BadFile &e) {
     LoadResult r;
     r.error = std::string("ari: cannot open '") + path + "': " + e.what();
@@ -5974,6 +6887,11 @@ LoadResult unavailable() {
 
 LoadResult load_string(cvc::app &, const std::string &) { return unavailable(); }
 LoadResult load_file(cvc::app &, const std::string &) { return unavailable(); }
+AppInfo read_app_info(cvc::app &, const std::string &, const std::string &) {
+  AppInfo info;
+  info.error = unavailable().error;
+  return info;
+}
 MountResult load_mount(cvc::app &, const MountRequest &) {
   MountResult r;
   r.error = unavailable().error;
