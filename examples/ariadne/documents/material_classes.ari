@@ -171,6 +171,13 @@ windows:
         height: 640
         caption: "drag: pan   wheel: zoom   double-click: frame"
 
+# Behind the windows, a gradient in the scene's background colours, in place of the main view: the
+# planes are drawn in the Axial slice view, and the main view's camera, framed on what the scene
+# holds when it is realized, would show the CT's plane edge-on between the windows.
+main_window:
+  show: gradient
+  gradient: { colors: ["#1a1f29", "#050508"] }
+
 # Every plane is mirrored in y (scale -1): a DICOM image's rows run from the patient's front to
 # their back, so with y up the spine would be at the top. Mirrored, the slice shows as radiologists
 # read it, the front at the top and the patient's left on the right.
