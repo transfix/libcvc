@@ -303,6 +303,63 @@ TEST(AriSpec, EveryTopLevelBlockHasItsEntry) {
     EXPECT_TRUE(keys.count(e)) << "ARIADNE_SPEC.md §8 has an entry for " << e
                                << ":, which is not a top-level key of the schema";
 }
+
+namespace {
+// The entries (`#### \`<name>\``, the name as written) of ARIADNE_SPEC.md from the heading line
+// that starts `from` to the one that starts `to`.
+std::multiset<std::string> spec_entries(const std::string &from, const std::string &to) {
+  const std::string spec = read_file(kSource / "docs" / "ARIADNE_SPEC.md");
+  const auto a = spec.find("\n" + from);
+  const auto b = a == std::string::npos ? a : spec.find("\n" + to, a + 1);
+  EXPECT_NE(a, std::string::npos) << "docs/ARIADNE_SPEC.md has no " << from;
+  EXPECT_NE(b, std::string::npos) << "docs/ARIADNE_SPEC.md has no " << to;
+  std::multiset<std::string> out;
+  if (a == std::string::npos || b == std::string::npos)
+    return out;
+  std::istringstream in(spec.substr(a, b - a));
+  for (std::string line; std::getline(in, line);)
+    if (line.rfind("#### `", 0) == 0 && line.size() > 7 && line.back() == '`')
+      out.insert(line.substr(6, line.size() - 7));
+  return out;
+}
+
+void expect_entries(const std::multiset<std::string> &entries, const std::set<std::string> &want,
+                    const std::string &where) {
+  for (const std::string &w : want)
+    EXPECT_EQ(entries.count(w), 1u)
+        << "ARIADNE_SPEC.md " << where << " needs one entry `" << w << "`";
+  for (const std::string &e : entries)
+    EXPECT_TRUE(want.count(e)) << "ARIADNE_SPEC.md " << where << " has an entry `" << e
+                               << "`, which the schema has no entry for";
+}
+} // namespace
+
+// §9.5 and §9.6 give each scene node type the schema has an entry for its entry, `type: <name>`:
+// the built-in ones (builtin_scene_node_types) and the ones libcvc bundles (n_<type>).
+TEST(AriSpec, EveryNodeTypeHasItsEntry) {
+  const njson s = schema();
+  std::set<std::string> want;
+  for (const std::string &t : builtin_scene_node_types())
+    want.insert("type: " + t);
+  for (const auto &kv : s["$defs"].items())
+    if (kv.key().rfind("n_", 0) == 0)
+      want.insert("type: " + kv.key().substr(2));
+  expect_entries(spec_entries("### 9.5 ", "### 9.7 "), want, "§9.5-9.6");
+}
+
+// §10.3 and §10.4 give each widget type the schema has an entry for its entry: a built-in type as
+// its type key (`button:`), a custom type libcvc bundles as `type: <name>` (w_<type>).
+TEST(AriSpec, EveryWidgetTypeHasItsEntry) {
+  const njson s = schema();
+  std::set<std::string> want;
+  for (const std::string &t : builtin_widget_types())
+    want.insert(t + ":");
+  for (const auto &kv : s["$defs"].items())
+    if (kv.key().rfind("w_", 0) == 0 && kv.key() != "w_custom" &&
+        !is_builtin_widget_type(kv.key().substr(2)))
+      want.insert("type: " + kv.key().substr(2));
+  expect_entries(spec_entries("### 10.3 ", "### 10.5 "), want, "§10.3-10.4");
+}
 #endif // CVC_SCHEMA_TEST_HAVE_JSON
 
 // ---- what a check finds -----------------------------------------------------------------------
