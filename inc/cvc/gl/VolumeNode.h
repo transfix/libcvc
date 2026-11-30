@@ -101,6 +101,13 @@ public:
   std::vector<double> getTransferFunctionColorTable() const;
   std::vector<double> getTransferFunctionOpacityTable() const;
 
+  // The data range a transfer function's `auto` domain spans (data_min / data_max: the volume's
+  // range unless the document set them), as the node's tf_binding lowers its model over.
+  void dataRange(double &lo, double &hi) const {
+    lo = m_dataMin;
+    hi = m_dataMax;
+  }
+
   // Volume rendering property getters and setters
   void setShading(bool enabled);
   bool getShading() const { return m_shading; }

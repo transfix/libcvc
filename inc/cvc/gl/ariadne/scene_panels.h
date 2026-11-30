@@ -30,6 +30,8 @@
 // must also load on a terminal backend should gate these widgets with a `requires:`/`customs:`
 // preflight.
 
+#include <functional>
+
 namespace cvc {
 namespace gl {
 class ImGuiBackend;
@@ -38,8 +40,12 @@ class StageLighting;
 
 namespace ariadne {
 
+// `focused`, when given, is the scene scene_settings acts on as it draws, in place of `sg` (null
+// from it: `sg`): in the Ariadne shell, the scene that has the focus, the main view's or an
+// application's scene window's (docs/roadmap/ARIADNE_SHELL.md 4.4; AriRuntime::focused_scene).
 void register_scene_panels(cvc::gl::ImGuiBackend &backend, cvc::gl::SceneGraph &sg,
-                           cvc::gl::StageLighting *rig = nullptr);
+                           cvc::gl::StageLighting *rig = nullptr,
+                           std::function<cvc::gl::SceneGraph *()> focused = {});
 
 } // namespace ariadne
 } // namespace gl

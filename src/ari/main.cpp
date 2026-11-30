@@ -26,6 +26,7 @@
 //   ari snapshot [flags] doc.ari [document args...]
 //   ari check    [flags] doc.ari
 //   ari test     [flags] doc.ari...
+//   ari pack     DIR [-o OUT.aria] [--sign KEYFILE]   (an .aria archive, ARIADNE_SHELL.md 4.12)
 //
 // ari's own flags (host_cli.h) come BEFORE the document path; everything after it belongs to the
 // document (doc_args.h). The document reads it as the read-only list argv, or declares an args:
@@ -68,9 +69,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/aria.h> // ari pack: .aria archives (ARIADNE_SHELL.md 4.12)
 #include <cvc/ariadne/conference/relay_session.h> // --relay, a relay: block
 #include <cvc/ariadne/doc_args.h>
 #include <cvc/ariadne/ftxui_backend.h>
+#include <cvc/ariadne/grants.h> // ari test --mounted: the tokens a document alone holds
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/host_info.h>
 #include <cvc/ariadne/media_player.h> // §5.13 the play policy (--media-play)
@@ -189,11 +192,12 @@ bool is_python_program(const std::string &doc) {
 int usage(int code) {
   std::fprintf(code ? stderr : stdout,
                "usage: ari run|snapshot|check [flags] doc.ari [document args...]\n"
-               "       ari test [flags] [--tap] [--timeout S] [--frames N] [--action-time S]\n"
-               "                doc.ari...\n"
+               "       ari test [flags] [--tap] [--mounted] [--timeout S] [--frames N]\n"
+               "                [--action-time S] doc.ari...\n"
                "       ari validate [--structural-only] [--strict] [--json] doc.ari|-...\n"
                "       ari schema\n"
                "       ari info [--json] [--functions] [--backend B] [--graphics MODE]\n"
+               "       ari pack DIR [-o OUT.aria] [--sign KEYFILE]   (ari pack --help)\n"
                "\n"
                "flags (before the document):\n"
                "%s"
@@ -391,8 +395,17 @@ TestOutcome run_test_document(const cvc::ariadne::HostOptions &o, const std::str
   const double timeout = o.timeout > 0 ? o.timeout : kTestTimeoutSeconds;
   const auto deadline = start + std::chrono::duration<double>(timeout);
   const auto fail = [&](std::string why) { out.failures.push_back(std::move(why)); };
+  // --mounted (docs/roadmap/ARIADNE_SHELL.md 4.2, 4.5): the document runs as the one application
+  // of a shell document made for the run, whose mounts: slot grants it what it would hold alone,
+  // and its tests: run in its scope. A document passes alone and mounted when it runs the same.
+  const bool mounted = has_flag(o, "--mounted");
+  std::filesystem::path shell_dir;
   const auto finish = [&] {
     out.seconds = std::chrono::duration<double>(clock::now() - start).count();
+    if (!shell_dir.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(shell_dir, ec);
+    }
     return out;
   };
 
@@ -438,8 +451,28 @@ TestOutcome run_test_document(const cvc::ariadne::HostOptions &o, const std::str
   const cvc::ariadne::python::Attachment lent = lend_python(scripting, app, rt, "headless");
 #endif
   ari::apply_state_sets(app, o.prefix.empty() ? "ui.docs.ari" : o.prefix, o.sets);
+  std::string load_path = path;
+  if (mounted) {
+    std::error_code ec;
+    const std::filesystem::path doc = std::filesystem::absolute(path, ec);
+    shell_dir = std::filesystem::temp_directory_path(ec) /
+                ("ari_test_mounted_" + std::to_string(clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(shell_dir, ec);
+    std::string grants;
+    for (const ari::GrantToken &t : ari::grant_tokens())
+      if (ari::held_alone(t.name))
+        grants += std::string(grants.empty() ? "" : ", ") + t.name;
+    const std::filesystem::path shell = shell_dir / "shell.ari";
+    std::ofstream(shell, std::ios::binary)
+        << "meta: { name: ari test --mounted, min_libcvc: \"0.0.0\" }\n"
+        << "root:\n  - mounts: ari_test.apps\n    grants: [" << grants << "]\n";
+    load_path = shell.string();
+    cvc::state::instance(app)((o.prefix.empty() ? std::string("ui.docs.ari") : o.prefix) +
+                              ".ari_test.apps.doc.uri")
+        .value((ec ? std::filesystem::path(path) : doc).generic_string());
+  }
   try {
-    for (const std::string &w : rt.load(path))
+    for (const std::string &w : rt.load(load_path))
       fail("load warning: " + trim_ari(w));
   } catch (const std::exception &e) {
     fail("load failed: " + trim_ari(e.what()));
@@ -447,7 +480,9 @@ TestOutcome run_test_document(const cvc::ariadne::HostOptions &o, const std::str
   if (!out.passed())
     return finish();
 
-  const std::vector<std::pair<std::string, std::string>> &tests = rt.tests();
+  // Mounted, its tests are the mount's, once it has opened.
+  std::vector<std::pair<std::string, std::string>> tests = mounted ? decltype(tests){} : rt.tests();
+  bool opened = !mounted;
   std::size_t next = 0; // the next tests: case to start
   bool running = false; // one is running
   bool ended = false;   // ... and has ended, with `how`
@@ -480,6 +515,25 @@ TestOutcome run_test_document(const cvc::ariadne::HostOptions &o, const std::str
     }
     if (warned)
       break;
+    if (!opened) { // --mounted: it opens as the slot's first frame reconciles, or is refused
+      const std::vector<ari::Runtime::MountState> ms = rt.runtime().mounts();
+      const auto m = std::find_if(ms.begin(), ms.end(),
+                                  [](const ari::Runtime::MountState &s) { return s.as == "doc"; });
+      if (m != ms.end() && m->mounted) {
+        opened = true;
+        tests = m->tests;
+        for (const std::string &w : m->warnings)
+          fail("load warning: " + trim_ari(w));
+        if (!out.passed())
+          break;
+      } else if (m != ms.end() && !m->refused.empty()) {
+        fail("not mounted: " + trim_ari(m->refused));
+        break;
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+    }
     if (ended) {
       if (!how.empty())
         fail("test '" + tests[next - 1].first + "' " + how);
@@ -488,10 +542,14 @@ TestOutcome run_test_document(const cvc::ariadne::HostOptions &o, const std::str
     }
     if (!running && next < tests.size()) { // after the first frame: init: has run, residents too
       running = true;
-      rt.runtime().run_program(tests[next++].second, [&](const std::string &h) {
+      const auto done = [&](const std::string &h) {
         how = h;
         ended = true;
-      });
+      };
+      if (mounted)
+        rt.runtime().run_program_in_mount("doc", tests[next++].second, done);
+      else
+        rt.runtime().run_program(tests[next++].second, done);
     } else if (!running && !tests.empty()) {
       break; // every test has run
     }
@@ -736,10 +794,157 @@ int run_validate(const cvc::ariadne::HostOptions &o) {
   return worst;
 }
 
+// ari pack (docs/roadmap/ARIADNE_SHELL.md 4.12): a directory into an .aria archive, a new signing
+// key, or an archive checked as the shell reads one. Exits 0, 1 when it failed (or the archive was
+// refused), 2 for a bad command line.
+int run_pack(const std::vector<std::string> &args) {
+  namespace ari = cvc::ariadne;
+  const auto hex = [](const std::string &raw) {
+    static const char *const digits = "0123456789abcdef";
+    std::string out;
+    for (const unsigned char c : raw)
+      out += {digits[c >> 4], digits[c & 15]};
+    return out;
+  };
+  const auto pack_usage = [](int code) {
+    std::fprintf(
+        code ? stderr : stdout,
+        "usage: ari pack DIR [-o OUT.aria] [--entry PATH] [--publisher NAME]\n"
+        "                [--sign KEYFILE]\n"
+        "       ari pack --new-key KEYFILE\n"
+        "       ari pack --check FILE.aria [--pin SHA256]\n"
+        "\n"
+        "Packs every file under DIR (names starting with '.' and links left out) into an\n"
+        ".aria archive with its aria.manifest: the entry document (main.ari, or DIR's one\n"
+        ".ari at its top), its meta (name, version, description, icons) and each file's\n"
+        "size and SHA-256. It prints the manifest's SHA-256: a link pins the archive with\n"
+        "#sha256=<it>. --sign signs the manifest with a signing key of your own (aria.sig);\n"
+        "--publisher names the account that lists the key. --new-key writes a new key and\n"
+        "prints its public key, for the account. --check reads an archive strictly, as the\n"
+        "shell does, and says what it holds and who signed it.\n");
+    return code;
+  };
+  std::string dir, out, entry, publisher, sign, new_key, check, pin;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const std::string &a = args[i];
+    const auto value = [&](std::string &into) {
+      if (i + 1 >= args.size())
+        return false;
+      into = args[++i];
+      return true;
+    };
+    if (a == "-h" || a == "--help")
+      return pack_usage(0);
+    if ((a == "-o" || a == "--output") ? !value(out)
+        : a == "--entry"               ? !value(entry)
+        : a == "--publisher"           ? !value(publisher)
+        : a == "--sign"                ? !value(sign)
+        : a == "--new-key"             ? !value(new_key)
+        : a == "--check"               ? !value(check)
+        : a == "--pin"                 ? !value(pin)
+                                       : false) {
+      std::fprintf(stderr, "ari pack: %s needs a value\n", a.c_str());
+      return pack_usage(2);
+    }
+    if (a.rfind("-", 0) != 0) {
+      if (!dir.empty()) {
+        std::fprintf(stderr, "ari pack: one directory at a time ('%s', '%s')\n", dir.c_str(),
+                     a.c_str());
+        return pack_usage(2);
+      }
+      dir = a;
+    } else if (a != "-o" && a != "--output" && a != "--entry" && a != "--publisher" &&
+               a != "--sign" && a != "--new-key" && a != "--check" && a != "--pin") {
+      std::fprintf(stderr, "ari pack: unknown flag '%s'\n", a.c_str());
+      return pack_usage(2);
+    }
+  }
+  if (!new_key.empty()) {
+    if (!dir.empty() || !check.empty())
+      return pack_usage(2);
+    ari::AriaSigningKey key;
+    if (!ari::aria_new_signing_key(key)) {
+      std::fprintf(stderr, "ari pack: this build cannot make signing keys (it has no Ed25519)\n");
+      return 1;
+    }
+    std::string why;
+    if (!ari::save_aria_signing_key(new_key, key, &why)) {
+      std::fprintf(stderr, "ari pack: %s\n", why.c_str());
+      return 1;
+    }
+    std::printf("wrote %s\npublic key %s\n", new_key.c_str(), hex(key.public_key).c_str());
+    return 0;
+  }
+  if (!check.empty()) {
+    std::ifstream in(check, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "ari pack: cannot read %s\n", check.c_str());
+      return 1;
+    }
+    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    ari::AriaOpenOptions o;
+    o.pin = pin;
+    const ari::AriaContents c = ari::open_aria(bytes, o);
+    if (!c.ok) {
+      std::printf("%s: refused: %s\n", check.c_str(), c.error.c_str());
+      return 1;
+    }
+    std::uint64_t total = 0;
+    for (const auto &f : c.manifest.files)
+      total += f.size;
+    std::printf("%s: ok\nentry %s\nname %s\nfiles %zu (%llu bytes)\nsha256 %s\nsigned %s%s%s\n",
+                check.c_str(), c.manifest.entry.c_str(), c.manifest.name.c_str(),
+                c.manifest.files.size(), static_cast<unsigned long long>(total),
+                c.manifest_sha256.c_str(), ari::aria_signed_name(c.signature.status),
+                c.signature.key.empty() ? "" : " by key ", c.signature.key.c_str());
+    return 0;
+  }
+  if (dir.empty())
+    return pack_usage(2);
+  ari::AriaPackOptions o;
+  o.entry = entry;
+  o.publisher = publisher;
+  ari::AriaSigningKey key;
+  if (!sign.empty()) {
+    std::string why;
+    if (!ari::load_aria_signing_key(sign, key, &why)) {
+      std::fprintf(stderr, "ari pack: %s\n", why.c_str());
+      return 1;
+    }
+    o.key = &key;
+  }
+  const ari::AriaPacked p = ari::pack_aria(dir, o);
+  for (const std::string &w : p.warnings)
+    std::fprintf(stderr, "ari pack: warning: %s\n", w.c_str());
+  if (!p.ok) {
+    std::fprintf(stderr, "ari pack: %s\n", p.error.c_str());
+    return 1;
+  }
+  if (out.empty()) {
+    std::filesystem::path d = std::filesystem::absolute(dir).lexically_normal();
+    if (d.filename().empty())
+      d = d.parent_path();
+    out = d.filename().string() + ".aria";
+  }
+  std::ofstream f(out, std::ios::binary | std::ios::trunc);
+  f.write(p.archive.data(), static_cast<std::streamsize>(p.archive.size()));
+  f.close();
+  if (!f) {
+    std::fprintf(stderr, "ari pack: cannot write %s\n", out.c_str());
+    return 1;
+  }
+  std::printf("wrote %s (%zu files, %zu bytes, %s)\nsha256 %s\n", out.c_str(),
+              p.manifest.files.size(), p.archive.size(), o.key ? "signed" : "unsigned",
+              p.manifest_sha256.c_str());
+  return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   namespace ari = cvc::ariadne;
+  if (argc >= 2 && std::string(argv[1]) == "pack") // before the host's flags: pack has its own
+    return run_pack(std::vector<std::string>(argv + 2, argv + argc));
 #ifdef CVC_ARIADNE_WASM_DOC
   // The browser build (ari.html over xterm.js). Opened on ?src=, the page passes a command line
   // naming the document by URL; without one, run the document baked into MEMFS (see the
@@ -756,7 +961,7 @@ int main(int argc, char **argv) {
                                             std::vector<std::string>(argv + 2, argv + argc));
 #endif
   ari::HostOptions o = ari::parse_host_args(
-      argc, argv, {"--json", "--functions", "--tap", "--structural-only", "--strict"});
+      argc, argv, {"--json", "--functions", "--tap", "--mounted", "--structural-only", "--strict"});
 #ifdef CVC_ARI_WASM_BACKEND // ari_tvision: its documents run on the tvision desktop
   if (o.backend.empty())
     o.backend = CVC_ARI_WASM_BACKEND;
@@ -783,7 +988,7 @@ int main(int argc, char **argv) {
   for (const std::string &f : o.extra_flags) {
     // The command a flag is for: --tap test's, --structural-only and --strict validate's, the
     // rest info's (and --json validate's too).
-    const char *for_cmd = f == "--tap"                                    ? "test"
+    const char *for_cmd = (f == "--tap" || f == "--mounted")              ? "test"
                           : (f == "--structural-only" || f == "--strict") ? "validate"
                                                                           : "info";
     if (cmd != for_cmd && !(f == "--json" && cmd == "validate")) {

@@ -395,6 +395,8 @@ public:
   vtkTypeMacro(CvcCameraInteractorStyle, vtkInteractorStyle);
 
   void setController(cvc::gl::CameraController *c) { m_controller = c; }
+  // The pointer's events reach the controller (CameraController::setPointerEnabled).
+  bool pointer() const { return m_controller && m_controller->pointerEnabled(); }
 
   void OnKeyDown() override {
     if (!m_controller || !this->Interactor)
@@ -411,7 +413,7 @@ public:
   void OnChar() override {} // our navigation owns the keyboard
 
   void OnMouseMove() override {
-    if (!m_controller || !this->Interactor)
+    if (!pointer() || !this->Interactor)
       return;
     int x, y, lx, ly;
     this->Interactor->GetEventPosition(x, y);
@@ -420,7 +422,7 @@ public:
     m_controller->mouseLook(x - lx, y - ly);
   }
   void OnLeftButtonDown() override {
-    if (!m_controller)
+    if (!pointer())
       return;
     if (this->Interactor) {
       int x, y;
@@ -431,7 +433,7 @@ public:
       m_controller->beginDrag();
   }
   void OnLeftButtonUp() override {
-    if (!m_controller)
+    if (!pointer())
       return;
     if (this->Interactor) {
       int x, y;
@@ -442,7 +444,7 @@ public:
   }
   // Right button: turns the view, whatever the primary drag does (one that steers).
   void OnRightButtonDown() override {
-    if (m_controller)
+    if (pointer())
       m_controller->beginSecondaryDrag();
   }
   void OnRightButtonUp() override {
@@ -451,7 +453,7 @@ public:
   }
   // Middle button = pan, the standard "move the scene" drag.
   void OnMiddleButtonDown() override {
-    if (m_controller)
+    if (pointer())
       m_controller->beginPan();
   }
   void OnMiddleButtonUp() override {
@@ -464,7 +466,7 @@ public:
   void OnMouseWheelForward() override { wheel(1.0); }
   void OnMouseWheelBackward() override { wheel(-1.0); }
   void wheel(double steps) {
-    if (!m_controller)
+    if (!pointer())
       return;
     if (this->Interactor) {
       const int *p = this->Interactor->GetEventPosition();
@@ -486,7 +488,7 @@ public:
       m_lastScale = this->Interactor->GetScale();
   }
   void OnPinch() override {
-    if (!m_controller || !this->Interactor)
+    if (!pointer() || !this->Interactor)
       return;
     const double s = this->Interactor->GetScale();
     if (s > 0.0 && m_lastScale > 0.0 && std::abs(s - m_lastScale) > 1e-6) {
@@ -496,7 +498,7 @@ public:
   }
   void OnEndPinch() override { m_lastScale = 1.0; }
   void OnPan() override {
-    if (!m_controller || !this->Interactor)
+    if (!pointer() || !this->Interactor)
       return;
     double *t = this->Interactor->GetTranslation();
     double *lt = this->Interactor->GetLastTranslation();
@@ -517,6 +519,7 @@ namespace cvc {
 namespace gl {
 
 struct CameraController::Impl {
+  bool pointerEnabled = true; // setPointerEnabled: the pointer reaches the camera
   // config / pose (mirrored to state)
   Mode mode = Mode::Orbit;
   Vec3 up{0, 0, 1};
@@ -642,6 +645,7 @@ struct CameraController::Impl {
   vtkRenderWindowInteractor *interactor = nullptr;
   SceneGraph *scene = nullptr;
   vtkSmartPointer<CvcCameraInteractorStyle> style;
+  CameraController *inputTarget = nullptr; // setInputTarget: the style feeds it instead
 
   // What applyToCamera() last put on the camera, and everything its clipping
   // range was derived from. update() re-applies only when one of them moved; see
@@ -776,7 +780,7 @@ void CameraController::attach(vtkRenderWindowInteractor *interactor) {
   if (!m_impl->camera && m_impl->renderer)
     m_impl->camera = m_impl->renderer->GetActiveCamera();
   m_impl->style = vtkSmartPointer<CvcCameraInteractorStyle>::New();
-  m_impl->style->setController(this);
+  m_impl->style->setController(m_impl->inputTarget ? m_impl->inputTarget : this);
   if (m_impl->renderer)
     m_impl->style->SetDefaultRenderer(m_impl->renderer);
   interactor->SetInteractorStyle(m_impl->style);
@@ -789,6 +793,24 @@ void CameraController::detach() {
   m_impl->style = nullptr;
   m_impl->interactor = nullptr;
 }
+
+void CameraController::setInputTarget(CameraController *target) {
+  if (target == this)
+    target = nullptr;
+  if (target == m_impl->inputTarget)
+    return;
+  // What the one handing over was doing ends with it: a drag, a turn, a pan, a held key.
+  CameraController &from = m_impl->inputTarget ? *m_impl->inputTarget : *this;
+  from.cancelPointer();
+  from.endSecondaryDrag();
+  from.endPan();
+  from.releaseHeldKeys();
+  m_impl->inputTarget = target;
+  if (m_impl->style)
+    m_impl->style->setController(target ? target : this);
+}
+
+CameraController *CameraController::inputTarget() const { return m_impl->inputTarget; }
 
 // ---- state seeding / sync ----
 void CameraController::seedState() {
@@ -2036,6 +2058,16 @@ void CameraController::cancelPointer() {
   s.steering = false;
   s.dragging = false;
 }
+
+void CameraController::setPointerEnabled(bool on) {
+  if (!on && m_impl->pointerEnabled) { // what the pointer was doing ends with it
+    cancelPointer();
+    endSecondaryDrag();
+    endPan();
+  }
+  m_impl->pointerEnabled = on;
+}
+bool CameraController::pointerEnabled() const { return m_impl->pointerEnabled; }
 
 void CameraController::notePointerUp(int x, int y) {
   Impl &s = *m_impl;

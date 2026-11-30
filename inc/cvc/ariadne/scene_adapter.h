@@ -68,16 +68,61 @@ public:
       warns->push_back("ari: this host draws one scene: the document's scenes: are ignored");
   }
 
+  // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): a mounted document's scene. Realize `scene` (its
+  // `scene:`) and `scenes` (its `scenes:`) as a scene of their own, `id`, whose state is under
+  // `sub_prefix` (the mount's): its nodes at <sub_prefix>.graphics.root.children.<node>, its
+  // physics at <sub_prefix>.physics, its scenes: at <sub_prefix>.scenes.<id>, its camera at
+  // <sub_prefix>.viewers.main.camera, and every relative bind in it resolved against
+  // <sub_prefix>, as it did when the document ran alone. Its world steps on a clock of its own
+  // (cvc::scene_clock at <sub_prefix>), at its `clock: hz` or at the rate of the clock above it.
+  // AppRuntime calls it from drain() when a mount with a scene opens (a load: as the document
+  // runs, a mounts: entry as it opens), and clear_mount(id) when it closes; clear() takes every
+  // mount's down too. False when it was not realized: the default cannot draw it and says so.
+  virtual bool realize_mount(const std::string &id, const Scene &scene,
+                             const std::vector<Scene> &scenes, const std::string &sub_prefix,
+                             std::vector<std::string> *warns) {
+    (void)id;
+    (void)scene;
+    (void)scenes;
+    if (warns)
+      warns->push_back("ari: this host draws one scene: the scene of the document mounted at '" +
+                       sub_prefix + "' is ignored");
+    return false;
+  }
+  virtual void clear_mount(const std::string &id) { (void)id; }
+  // Whether mount `id`'s world holds (stops stepping) while its scene is drawn nowhere: its scene
+  // window closed or collapsed and no other view of it drawn (ARIADNE_SHELL.md 4.4). False, the
+  // default: it keeps stepping. AppRuntime sets it as it changes.
+  virtual void hold_mount(const std::string &id, bool hold) {
+    (void)id;
+    (void)hold;
+  }
+  // docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): draw mount `id`'s scene in the main view, the front
+  // application's, or none ("" ). The main view then draws that scene from its own renderer, from
+  // <sub>.viewers.main.camera, into the window's frame in place of the document's scene (which
+  // AppRuntime stops with show_main_view(false)), and the main view's pointer and keys steer that
+  // camera. The scene, its world and its camera are the ones its scene window draws: only where it
+  // is drawn changes, so moving it back keeps both. The one in front before goes back to its
+  // window. False when mount `id` has no realized scene here: the default draws none.
+  virtual bool show_front(const std::string &id) { return id.empty(); }
+
   // Take down what the last realize() built (its nodes, lights, physics, and the view properties
-  // it set), so the next document starts on an empty stage. AppRuntime::load() calls it before
-  // each load, when a host switches documents as much as on a hot reload. The default keeps
-  // everything, which is right only for an adapter that never realizes.
+  // it set), and every mount's scene, so the next document starts on an empty stage.
+  // AppRuntime::load() calls it before each load, when a host switches documents as much as on a
+  // hot reload. The default keeps everything, which is right only for an adapter that never
+  // realizes.
   virtual void clear() {}
 
   // The document just loaded has no `scene:` (called after clear()). It is its widgets alone, so a
   // host that draws a scene of its own by default (arigl's grid, axes and bounds box) can hide it
   // rather than show it behind them. The default does nothing.
   virtual void no_scene() {}
+
+  // docs/roadmap/ARIADNE_SHELL.md 4.14: the document's main window covers the main view (a picture,
+  // a video, a colour or a gradient) or shows it again. A host that draws the main view may stop
+  // drawing it, and stop taking the pointer for its camera, while nothing would see it; the scene
+  // stays realized and its world runs on. The default does nothing.
+  virtual void show_main_view(bool on) { (void)on; }
 
   // Mirror bound `visible:` state onto the realized scene's nodes. Called once per
   // AppRuntime::drain(). A no-op until something has been realized.
