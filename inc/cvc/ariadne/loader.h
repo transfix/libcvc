@@ -63,7 +63,25 @@ struct Meta {
   std::string description;
   std::string version;    // the .ari document's own version (informational)
   std::string min_libcvc; // minimum libcvc semver required to load this document
+  // ARIADNE_SHELL.md 4.9 its icon at several sizes (`icons: [{src, size}]`), each src as written
+  // (relative to the document; read_app_info makes it a URI).
+  std::vector<AppIcon> icons;
 };
+
+// ARIADNE_SHELL.md 4.9 what a host shows of a document without running any of it: its meta: block
+// (name, description, icons, each icon's src a URI against the document's directory) and where it
+// was read from. `ok` false with `error` when it could not be read or parsed.
+struct AppInfo {
+  bool ok = false;
+  std::string error;
+  std::string canonical; // the document's identity (a file's absolute path)
+  Meta meta;
+};
+
+// Read `uri`'s meta: block (a file, cvc://, or a scheme `app` resolves; `base` the directory a
+// relative path is read against). Parses the document and nothing more: no program runs, nothing
+// it loads or imports is read.
+AppInfo read_app_info(cvc::app &app, const std::string &uri, const std::string &base = {});
 
 // A custom type the document declares it USES, in the `customs:` block — so a load on
 // a system missing that custom either warns (the default) or fails hard (`required:
@@ -246,6 +264,14 @@ struct MountRequest {
   // 4.6 the entry's argv, when it has one (has_argv), parsed by the document's args: block.
   bool has_argv = false;
   std::vector<std::string> argv;
+  // 4.12 (SH12, sandbox.h) who the document will run as, worked out before a byte of it is read:
+  // "" or "local" trusts it as before. A file:<dir> or remote:<origin> one is sandboxed: every
+  // document, import and colour table it reads must be one sandbox_uri_refusal allows, and a
+  // python: block refuses it.
+  std::string principal;
+  // Where a sandboxed document's local files are: "" takes a file:<dir> principal's directory and
+  // gives a remote: one none. SH13's fetcher sets it to a remote document's fetched set.
+  std::string files_root;
 };
 // ARIADNE_SHELL.md 4.12 (SH13): where a mount's document came from when a link named it, for the
 // shell's badge: <entry>.source.* as the Runtime publishes it.
@@ -276,8 +302,9 @@ struct MountResult {
   std::vector<std::pair<std::string, std::string>> tests;
   // ARIADNE_SHELL.md 4.12 (SH13) a document a link names. `pending`: it is being fetched (not ok,
   // no error): the Runtime shows the entry as fetching and asks again at the next frame.
-  // `files_root`: the cache directory its fetched set runs from (its files, nothing outside).
   bool pending = false;
+  // 4.12 where a host's loader put a remote document's fetched set (SH13), which the Runtime
+  // records as its principal's files (ScopePrincipal::files_root); "" keeps the request's.
   std::string files_root;
   MountSource source;
 };

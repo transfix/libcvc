@@ -402,12 +402,25 @@ struct async_host::shared_state {
   // the same scheduler nor one made again (in this app or another) repeats one.
   const std::string channel_tag = new_channel_tag();
   std::atomic<std::uint64_t> channel_seq{0};
+  // Each reply channel's random part (below), drawn under its own lock: std::random_device is not
+  // safe to call from two threads at once.
+  std::mutex nonce_m;
+  std::random_device nonce_rd;
 
   // A call's reply channel: '#' makes it the identity under channel scoping, and exempt from the
-  // channel policy.
+  // channel policy. The tag and the count keep it unique; the random part keeps a program from
+  // naming another's: a program sees its own futures' channels, so without it the next count on
+  // the same host would be another program's reply (docs/roadmap/ARIADNE_SHELL.md 4.12, SH12).
   std::string reply_channel(const std::string &name, const char *kind) {
+    unsigned long long r;
+    {
+      std::lock_guard<std::mutex> lk(nonce_m);
+      r = (static_cast<unsigned long long>(nonce_rd()) << 32) ^ nonce_rd();
+    }
+    char nonce[17];
+    std::snprintf(nonce, sizeof nonce, "%016llx", r);
     return name + kind + channel_tag + "-" +
-           std::to_string(channel_seq.fetch_add(1, std::memory_order_relaxed));
+           std::to_string(channel_seq.fetch_add(1, std::memory_order_relaxed)) + "-" + nonce;
   }
 
   void add(const std::shared_ptr<async_call> &call, bool runs) {

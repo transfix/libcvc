@@ -755,12 +755,28 @@ ariadne::Capabilities ImGuiBackend::capabilities() const {
   c.button_icon = true;
   c.button_selected = true;
   c.context_menu = true;
+  c.menu_icon = true;
   return c;
 }
 
 bool ImGuiBackend::begin_main_menu_bar() { return ui::BeginMainMenuBar(); }
 void ImGuiBackend::end_main_menu_bar() { ui::EndMainMenuBar(); }
-bool ImGuiBackend::begin_menu(const char *label) { return ui::BeginMenu(label); }
+bool ImGuiBackend::begin_menu(const char *label) {
+  const bool open = ui::BeginMenu(label);
+  probe_menu_item(label);
+  return open;
+}
+void ImGuiBackend::probe_menu_item(const char *label) {
+#ifdef CVC_ENABLE_IMGUI
+  if (!m_menuItemProbe || ImGui::GetCurrentContext() == nullptr)
+    return;
+  const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+  const float rect[4] = {a.x, a.y, b.x, b.y};
+  m_menuItemProbe(label ? label : "", rect);
+#else
+  (void)label;
+#endif
+}
 void ImGuiBackend::end_menu() { ui::EndMenu(); }
 
 #ifdef CVC_ENABLE_IMGUI
@@ -2410,8 +2426,67 @@ bool ImGuiBackend::button_with(const char *label, const cvc::ariadne::ButtonLook
 }
 bool ImGuiBackend::menu_item_action(const char *label) {
   const bool clicked = ui::MenuItemClicked(label);
+  probe_menu_item(label);
   copy_menu(label ? label : "", true); // §5.28 only one next_item_copy gave a menu
   return clicked;
+}
+bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
+#ifdef CVC_ENABLE_IMGUI
+  int W = 0, H = 0;
+  const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
+  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
+    return menu_item_action(label);
+  // ImGui's menu item has an icon column before the label (MenuItemEx's `icon`, a text): a run of
+  // spaces at least a line wide holds it open, and the picture is drawn over it, a line square.
+  const float h = ImGui::GetFontSize();
+  const float space = std::max(1.0f, ImGui::CalcTextSize(" ").x);
+  const std::string room(static_cast<std::size_t>(std::ceil(h / space)), ' ');
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const bool clicked = ImGui::MenuItemEx(label, room.c_str());
+  probe_menu_item(label);
+  copy_menu(label ? label : "", true); // §5.28 as menu_item_action
+  if (!ImGui::IsItemVisible())
+    return clicked;
+  ImDrawList *dl = ImGui::GetWindowDrawList();
+  const ImU32 tint = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)); // dimmed when disabled
+  if (tex != 0 && W > 0 && H > 0) {
+    // At its own shape, fitted in the square (an application's icon is square; a picture may not
+    // be).
+    const float k = h / static_cast<float>(std::max(W, H));
+    const ImVec2 size(static_cast<float>(W) * k, static_cast<float>(H) * k);
+    const ImVec2 p = at + ImVec2((h - size.x) * 0.5f, (h - size.y) * 0.5f);
+    dl->AddImage(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)), p, p + size,
+                 ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), tint);
+    return clicked;
+  }
+  // No icon: the letter on a tile, its colour picked by the letter, so an application keeps the
+  // same one from run to run.
+  unsigned hash = 2166136261u;
+  for (const char c : look.letter)
+    hash = (hash ^ static_cast<unsigned char>(c)) * 16777619u;
+  float r = 0.0f, g = 0.0f, b = 0.0f;
+  ImGui::ColorConvertHSVtoRGB(static_cast<float>(hash % 360u) / 360.0f, 0.45f, 0.62f, r, g, b);
+  const float inset = std::max(1.0f, std::floor(h * 0.06f));
+  dl->AddRectFilled(at + ImVec2(inset, inset), at + ImVec2(h - inset, h - inset),
+                    ImGui::GetColorU32(ImVec4(r, g, b, 1.0f)), h * 0.2f);
+  const ImVec2 ts = ImGui::CalcTextSize(look.letter.c_str());
+  dl->AddText(at + ImVec2((h - ts.x) * 0.5f, (h - ts.y) * 0.5f),
+              ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), look.letter.c_str());
+  return clicked;
+#else
+  (void)look;
+  return menu_item_action(label);
+#endif
+}
+int ImGuiBackend::menu_icon_px() const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext() == nullptr)
+    return 16;
+  const float scale = std::max(1.0f, ImGui::GetIO().DisplayFramebufferScale.y);
+  return std::max(1, static_cast<int>(std::lround(ImGui::GetFontSize() * scale)));
+#else
+  return 0;
+#endif
 }
 // §4.6 widget on_click: was the last-submitted item clicked (left button, released over it)? Works
 // for any item ImGui submitted this frame — the walk queries it right after drawing the widget.

@@ -8738,15 +8738,29 @@ root:
   EXPECT_EQ(m.wrapper.mount_scene->background, "") << "an entry's background is its state key's";
   EXPECT_NE(find(m.wrapper, Kind::Window, "Spinner"), nullptr);
 
-  // view: other than window warns (the main view is SH6's) and it shows in a window.
+  // view: main is kept for the Runtime, which puts the mount in the main view (ARIADNE_SHELL.md
+  // 4.4, SH6); any view but window and main warns, and it shows in a window.
   LoadResult v =
       fresh_load_file(write_temp_ari("sh3_view_main.ari", R"(meta: { min_libcvc: "0.0.0" }
 root:
   - load: sh3_scene_frag.ari
+    as: front
     view: main
+  - load: sh3_scene_frag.ari
+    as: side
+    view: sideways
 )"));
   ASSERT_TRUE(v.ok) << v.error;
-  EXPECT_TRUE(has_warning(v, "view: 'main'"));
+  EXPECT_FALSE(has_warning(v, "view: 'main'"));
+  EXPECT_TRUE(has_warning(v, "view: 'sideways' is window or main"));
+  const Widget *front = find_scope(v.root, "includes.front");
+  ASSERT_NE(front, nullptr);
+  ASSERT_NE(front->mount_scene, nullptr);
+  EXPECT_EQ(front->mount_scene->view, "main");
+  const Widget *side = find_scope(v.root, "includes.side");
+  ASSERT_NE(side, nullptr);
+  ASSERT_NE(side->mount_scene, nullptr);
+  EXPECT_EQ(side->mount_scene->view, "window");
 }
 
 // A mounts: entry's document nests at most kMaxNesting levels, counted as a document of its own's
@@ -8961,4 +8975,141 @@ windows:
   for (const std::string &m : loader_warnings(r))
     ignored += m.find("background: is for a window, overlay or group") != std::string::npos;
   EXPECT_EQ(ignored, 1u);
+}
+
+// ---- docs/roadmap/ARIADNE_SHELL.md 4.9 (SH10): applications' icons ----------------------------
+
+// A document's meta.icons, read without running any of it: each src a file:// URI against the
+// document's own directory with its size, a URL as it is, a bare string a src of no said size.
+TEST(AriadneAppIcons, MetaIconsAreReadWithoutRunningTheDocument) {
+  SKIP_WITHOUT_YAML();
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "ariadne_app_icons_meta";
+  fs::remove_all(dir);
+  fs::create_directories(dir / "sub");
+  std::ofstream(dir / "sub" / "app.ari", std::ios::binary) << R"(meta:
+  name: Icon App
+  description: An application with icons
+  min_libcvc: "0.0.0"
+  icons:
+    - { src: icons/a-16.png, size: 16 }
+    - { src: ../shared/a-64.png, size: 64 }
+    - https://example.invalid/a.png
+init: (state-set "ran" "1")
+root:
+  - text: hello
+)";
+  cvc::app app;
+  const AppInfo info = read_app_info(app, (dir / "sub" / "app.ari").string());
+  ASSERT_TRUE(info.ok) << info.error;
+  EXPECT_EQ(info.meta.name, "Icon App");
+  EXPECT_EQ(info.meta.description, "An application with icons");
+  ASSERT_EQ(info.meta.icons.size(), 3u);
+  const fs::path own = fs::path(info.canonical).parent_path(); // its directory, as resolved
+  EXPECT_EQ(info.meta.icons[0].src,
+            "file://" + (own / "icons" / "a-16.png").lexically_normal().generic_string());
+  EXPECT_EQ(info.meta.icons[0].size, 16);
+  EXPECT_EQ(info.meta.icons[1].src,
+            "file://" + (own / ".." / "shared" / "a-64.png").lexically_normal().generic_string());
+  EXPECT_EQ(info.meta.icons[1].size, 64);
+  EXPECT_EQ(info.meta.icons[2].src, "https://example.invalid/a.png");
+  EXPECT_EQ(info.meta.icons[2].size, 0);
+  EXPECT_EQ(cvc::state::instance(app).findDescendant("ran"), nullptr) << "nothing in it ran";
+  const AppInfo missing = read_app_info(app, (dir / "none.ari").string());
+  EXPECT_FALSE(missing.ok);
+  EXPECT_FALSE(missing.error.empty());
+  fs::remove_all(dir);
+}
+
+// The size drawn: the smallest at least the line, scaled down; none that large, the largest,
+// scaled up; one whose size is not said only when there is no other.
+TEST(AriadneAppIcons, TheSmallestAtLeastTheLineElseTheLargest) {
+  const std::vector<AppIcon> set = {{"a64", 64}, {"a16", 16}, {"a32", 32}, {"any", 0}};
+  EXPECT_EQ(choose_icon(set, 16)->src, "a16");
+  EXPECT_EQ(choose_icon(set, 1)->src, "a16");
+  EXPECT_EQ(choose_icon(set, 17)->src, "a32");
+  EXPECT_EQ(choose_icon(set, 26)->src, "a32") << "a 13 px line on a display at 2x";
+  EXPECT_EQ(choose_icon(set, 33)->src, "a64");
+  EXPECT_EQ(choose_icon(set, 200)->src, "a64") << "none that large: the largest, scaled up";
+  EXPECT_EQ(choose_icon({{"any", 0}}, 16)->src, "any");
+  EXPECT_EQ(choose_icon({}, 16), nullptr);
+  EXPECT_EQ(choose_icon({{"", 16}}, 16), nullptr) << "an empty src is no icon";
+}
+
+// The tile of an application with no icon shows its name's first letter or digit; an icon's
+// path is made a URI against the document's directory.
+TEST(AriadneAppIcons, TheLetterAndTheIconsUri) {
+  EXPECT_EQ(icon_letter("counter"), "C");
+  EXPECT_EQ(icon_letter("  json feed"), "J");
+  EXPECT_EQ(icon_letter("3d viewer"), "3");
+  EXPECT_EQ(icon_letter("\xC3\xA9t\xC3\xA9"), "\xC3\xA9") << "a letter beyond ASCII, whole";
+  EXPECT_EQ(icon_letter("!?"), "");
+  EXPECT_EQ(icon_letter(""), "");
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() / "docs";
+  EXPECT_EQ(icon_uri("https://x.invalid/a.png", base.string()), "https://x.invalid/a.png");
+  EXPECT_EQ(icon_uri("cvc://components/a.png", base.string()), "cvc://components/a.png");
+  EXPECT_EQ(icon_uri("", base.string()), "");
+  EXPECT_EQ(icon_uri("icons/a.png", base.string()),
+            "file://" + (base / "icons" / "a.png").lexically_normal().generic_string());
+  const std::string abs = (base / "b.png").lexically_normal().string();
+  EXPECT_EQ(icon_uri(abs, "/elsewhere"),
+            "file://" + fs::path(abs).lexically_normal().generic_string());
+}
+
+// A menu item's icon: a picture (as a button's), a list of {src, size} against the document's
+// directory, { bind: KEY } (a set a program writes), and an empty list (no icon: its letter).
+TEST(AriadneAppIcons, AMenuItemTakesAPictureASetOrABoundSet) {
+  SKIP_WITHOUT_YAML();
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "ariadne_app_icons_menu";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  std::ofstream(dir / "menu.ari", std::ios::binary) << R"(meta: { name: Menu, min_libcvc: "0.0.0" }
+menubar:
+  - menu: Apps
+    items:
+      - menu_item: Pic
+        icon: https://example.invalid/p.png
+        on: (state-set "x" "pic")
+      - menu_item: Set
+        icon: [{ src: icons/s-16.png, size: 16 }, { src: icons/s-32.png, size: 32 }]
+        on: (state-set "x" "set")
+      - menu_item: Bound
+        icon:
+          bind: apps.counter.icons
+        on: (state-set "x" "bound")
+      - menu_item: None
+        icon: []
+        on: (state-set "x" "none")
+      - menu_item: Plain
+        on: (state-set "x" "plain")
+)";
+  cvc::app app;
+  const LoadResult r = load_file(app, (dir / "menu.ari").string());
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w; // icon: is a menu item's key, in the loader and the schema alike
+  const Widget *pic = find(r.root, Kind::MenuItemAction, "Pic");
+  const Widget *set = find(r.root, Kind::MenuItemAction, "Set");
+  const Widget *bound = find(r.root, Kind::MenuItemAction, "Bound");
+  const Widget *none = find(r.root, Kind::MenuItemAction, "None");
+  const Widget *plain = find(r.root, Kind::MenuItemAction, "Plain");
+  ASSERT_TRUE(pic && set && bound && none && plain);
+  EXPECT_EQ(pic->button_icon, "https://example.invalid/p.png");
+  EXPECT_EQ(pic->menu_icons, nullptr);
+  ASSERT_NE(set->menu_icons, nullptr);
+  ASSERT_EQ(set->menu_icons->list.size(), 2u);
+  EXPECT_EQ(set->menu_icons->list[0].src.rfind("file://", 0), 0u) << set->menu_icons->list[0].src;
+  EXPECT_NE(set->menu_icons->list[0].src.find("/icons/s-16.png"), std::string::npos);
+  EXPECT_EQ(set->menu_icons->list[1].size, 32);
+  ASSERT_NE(bound->menu_icons, nullptr);
+  EXPECT_EQ(bound->menu_icons->bind, "apps.counter.icons");
+  EXPECT_TRUE(bound->menu_icons->list.empty());
+  ASSERT_NE(none->menu_icons, nullptr) << "an empty set: an application with no icon";
+  EXPECT_TRUE(none->menu_icons->list.empty());
+  EXPECT_TRUE(none->menu_icons->bind.empty());
+  EXPECT_EQ(plain->menu_icons, nullptr);
+  EXPECT_TRUE(plain->button_icon.empty());
+  fs::remove_all(dir);
 }

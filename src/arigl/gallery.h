@@ -11,6 +11,11 @@
 //
 // `doc` is relative to the catalog's directory. `href` is where the browser goes; `program` is a
 // program natively started from arigl's own directory. An entry this build can't open is left out.
+//
+// Natively the Ariadne shell has replaced the Demos menu (docs/roadmap/ARIADNE_SHELL.md SH10):
+// `arigl --shell [catalog]`, and $CVC_ARIGL_GALLERY opens the shell on its catalog with the
+// document as one of its applications (main.cpp's stage_shell, which reads the catalog here). The
+// browser still has the Demos menu, until the browser gallery moves to the shell too.
 #pragma once
 
 #include <cvc/ariadne/widget.h>
@@ -30,6 +35,10 @@ public:
   // Read the catalog. Empty when `path` is empty; on a bad catalog, empty with *error set.
   static gallery load(const std::string &path, std::string *error);
   bool empty() const { return entries_.empty(); }
+
+  // The slug of the entry whose document is `doc` (the same file), or "": natively the shell opens
+  // the document arigl was given as that catalog entry (main.cpp's stage_shell).
+  std::string slug_of(const std::string &doc) const;
 
   // The Demos menu, with the entry whose document is `current` greyed out. Its items raise
   // "gallery:<n>", which install() handles.
