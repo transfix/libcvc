@@ -10,12 +10,13 @@
 // least 500 px on its short side, so the small-screen rule never closes them), ImGui's frame delta
 // pinned, and several frames at a fixed dt before the capture, so new windows have finished
 // appearing; where a custom node has work in flight (RealizedScene::pending_work: a contour_lab's
-// tile, a mesh_lab skeleton, a colour job), more frames until it is done, then those again for the
-// UI to show what it published; where the scene has volren nodes, more frames until each shows a
-// finished raycast (they raycast on a worker thread). The test then renders one frame more and
-// requires it to be identical to the capture. When ImGui drew exactly the same UI in both and only
-// the rasterizer moved (the Apple Software Renderer, in a process's first frames), it renders up
-// to kRasterSettleFrames more until two agree.
+// tile, a mesh_lab skeleton, a colour job), or the document says it has (its golden.wait key is 1:
+// a DSL job it started, such as volume_filters' filter), more frames until it is done, then those
+// again for the UI to show what it published; where the scene has volren nodes, more frames until
+// each shows a finished raycast (they raycast on a worker thread). The test then renders one frame
+// more and requires it to be identical to the capture. When ImGui drew exactly the same UI in both
+// and only the rasterizer moved (the Apple Software Renderer, in a process's first frames), it
+// renders up to kRasterSettleFrames more until two agree.
 //
 // Goldens are made under Mesa llvmpipe, the rasterizer of the Linux and Windows CI jobs. Other
 // rasterizers, and other Mesa versions, draw anti-aliased edges and shading a little differently,
@@ -39,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cvc/ariadne/app_runtime.h>
 #include <cvc/core/app.h>
 #include <cvc/gl/CameraController.h>
 #include <cvc/gl/ImGuiOverlay.h>
@@ -92,7 +94,8 @@ const double kBackground[3] = {0.09, 0.10, 0.12};
 // contour_tiler: lines and translucent surfaces; volren_views: box edges and the volren's
 // shading; volume_grid, _quad, _contours, _segment: texel edges, and on _quad the Probe tab's
 // Min/Max text, the bunny SDF's range a float32 ulp apart on the arm64 runner), so they have
-// them too, as view_stacking does.
+// them too, as view_stacking does. scene_windows (2026-11-27) leaves 759: the shapes' and the
+// volren's edges in its two windows, so it has one as well.
 const Tolerance kTolerance{40, 0.00002};
 
 // A scripted pointer for documents whose interesting state needs one (an open menu, a tooltip).
@@ -112,6 +115,9 @@ struct GoldenCase {
 const GoldenCase kCases[] = {
     // Click "File" on the menu bar: the dropdown opens on the press and stays open.
     {"menus",
+     {{1, 22.0f, 10.0f, -1, false}, {2, 22.0f, 10.0f, 0, true}, {3, 22.0f, 10.0f, 0, false}}},
+    // Click "Apps" the same way: its applications' icons, scaled to the line, and letter tiles.
+    {"app_icons",
      {{1, 22.0f, 10.0f, -1, false}, {2, 22.0f, 10.0f, 0, true}, {3, 22.0f, 10.0f, 0, false}}},
     // Rest over the "Reset" button: its tooltip shows (no hover delay on the backend's tooltips).
     {"widgets", {{1, 52.0f, 391.0f, -1, false}}}, // under the Windows menu bar (§5.9)
@@ -306,6 +312,15 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
 #endif
     rt.step(kDt);
   }
+  // A picture still loading (an image:, a menu item's icon, fetched on the app's pool) changes the
+  // frame when it lands: step on until none is (Runtime::media_stale). A document with none takes
+  // no frames here; the ceiling is a hang guard.
+  {
+    const auto start = std::chrono::steady_clock::now();
+    while (rt.app_runtime().runtime().media_stale() &&
+           std::chrono::steady_clock::now() - start < std::chrono::seconds(10))
+      rt.step(kDt);
+  }
   // ImGui's GL backend initialises at a first render. Where it cannot (VTK fell back to EGL with
   // no X display, which imgui's GLX-based loader cannot reach) nothing here can be tested.
   if (!ui.enabled())
@@ -321,13 +336,27 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
   // the one it went idle on, so the windows show the keys it published; a probe busy again (a
   // request a finished job left) starts the count over. A slow machine only takes more frames
   // here; a document whose nodes register no probe takes none. The ceiling is a hang guard.
+  // The document's scene, and its mounted documents' (ARIADNE_SHELL.md 4.3), alike. Work no node
+  // knows of (a DSL job a document started with a -start form, a dataset loading before it) is
+  // the document's to declare: while its golden.wait key is 1, it is in flight too.
   int workFrames = 0;
-  const cvc::gl::ariadne::RealizedScene *realized = rt.realized();
-  if (realized && !realized->pending_work.empty()) {
+  std::vector<const cvc::gl::ariadne::RealizedScene *> scenes = rt.mounted_scenes();
+  if (const cvc::gl::ariadne::RealizedScene *own = rt.realized())
+    scenes.insert(scenes.begin(), own);
+  const auto any_scene = [&scenes](auto has) {
+    return std::any_of(scenes.begin(), scenes.end(), has);
+  };
+  cvc::state &docWait = rt.app_runtime().app().root()(
+      rt.prefix().empty() ? std::string("golden.wait") : rt.prefix() + ".golden.wait");
+  const auto docBusy = [&] { return docWait.value() == "1"; };
+  if (any_scene([](const auto *s) { return !s->pending_work.empty(); }) || docBusy()) {
     const auto busy = [&] {
-      for (const auto &probe : realized->pending_work)
-        if (probe && probe())
-          return true;
+      if (docBusy())
+        return true;
+      for (const auto *s : scenes)
+        for (const auto &probe : s->pending_work)
+          if (probe && probe())
+            return true;
       return false;
     };
     const auto start = std::chrono::steady_clock::now();
@@ -342,13 +371,14 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
           std::to_string(workFrames) + " frames more");
   }
   int volrenFrames = 0;
-  if (realized && !realized->volren_ticks.empty()) {
+  if (any_scene([](const auto *s) { return !s->volren_ticks.empty(); })) {
     const auto raycastsDone = [&] {
-      for (const auto &weak : realized->volren_ticks) {
-        const auto node = weak.lock();
-        if (node && (!node->converged() || node->framesRendered() == 0))
-          return false;
-      }
+      for (const auto *s : scenes)
+        for (const auto &weak : s->volren_ticks) {
+          const auto node = weak.lock();
+          if (node && (!node->converged() || node->framesRendered() == 0))
+            return false;
+        }
       return true;
     };
     const auto start = std::chrono::steady_clock::now();

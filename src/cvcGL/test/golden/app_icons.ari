@@ -1,0 +1,49 @@
+# app_icons.ari — golden: a menu of applications with their icons (docs/roadmap/ARIADNE_SHELL.md
+# 4.9), as the shell's Apps menu draws them. cvcgl_ari_golden clicks "Apps" (its pointer script for
+# this document), so the capture shows the dropdown:
+#   - Counter: an icon at 16, 32 and 64 px, each a colour of its own: the menu draws the smallest
+#     at least a line tall (green, 16 px, at this golden's font size);
+#   - Feed: one icon, 64 px only (red): scaled down to the line;
+#   - Tray demo: an empty set, an application with no icon: a tile with its first letter;
+#   - Notes: a set bound to a state key nothing wrote: its letter too;
+#   - a plain item and a toggle after a separator, their labels in the same column.
+
+meta:
+  name: golden app icons
+  min_libcvc: 4.0.12
+
+menubar:
+  - menu: Apps
+    items:
+      - menu_item: Counter
+        icon:
+          - { src: data/icons/small-16.png, size: 16 }
+          - { src: data/icons/medium-32.png, size: 32 }
+          - { src: data/icons/large-64.png, size: 64 }
+        on: (state-set "icons.log" "counter")
+      - menu_item: Feed
+        icon: [{ src: data/icons/large-64.png, size: 64 }]
+        on: (state-set "icons.log" "feed")
+      - menu_item: Tray demo
+        icon: []
+        on: (state-set "icons.log" "tray")
+      - menu_item: Notes
+        icon: { bind: icons.notes }
+        on: (state-set "icons.log" "notes")
+      - separator
+      - menu_item: Launcher...
+        on: (state-set "icons.log" "launcher")
+      - menu_item: Pinned
+        bind: icons.pinned
+  - menu: Help
+    items:
+      - menu_item: About
+        on: (state-set "icons.log" "about")
+
+windows:
+  - window: Under the menu
+    id: under
+    pos: [24, 60] # below the menu bar, so the open Apps menu draws over the window's top
+    size: [360, 120]
+    children:
+      - text: "The open Apps menu draws over this window."

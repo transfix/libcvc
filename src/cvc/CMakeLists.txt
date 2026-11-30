@@ -33,6 +33,9 @@ set(INCLUDE_FILES
   ../../inc/cvc/geometry/pocket_tunnel_params.h
   ../../inc/cvc/geometry/secondary_structures.h
   ../../inc/cvc/geometry/secondary_structures_params.h
+  ../../inc/cvc/geometry/tight_cocone.h
+  ../../inc/cvc/geometry/tight_cocone_params.h
+  ../../inc/cvc/geometry/tight_cocone_intrinsics.h
   ../../inc/cvc/geometry/tiler.h
   ../../inc/cvc/geometry/tiler_params.h
   ../../inc/cvc/geometry/tiler_intrinsics.h
@@ -74,6 +77,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/core/clock_follower.h
   ../../inc/cvc/core/clock_driver.h
   ../../inc/cvc/core/world_units.h
+  ../../inc/cvc/core/scene_clocks.h
   ../../inc/cvc/core/unit_registry.h
   ../../inc/cvc/physics/types.h
   ../../inc/cvc/physics/shape.h
@@ -163,6 +167,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/core/param_table.h
   ../../inc/cvc/core/param_cli.h
   ../../inc/cvc/core/param_dsl.h
+  ../../inc/cvc/core/param_panel.h
   ../../inc/cvc/core/result_job.h
   ../../inc/cvc/core/job_keys.h
   ../../inc/cvc/core/notify.h
@@ -205,6 +210,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/volume/contour_spectrum.h
   ../../inc/cvc/volume/resize_stepper.h
   ../../inc/cvc/volume/volume_slice.h
+  ../../inc/cvc/volume/dicom.h
+  ../../inc/cvc/volume/mat_file.h
   ../../inc/cvc/volume/volume_grid.h
   ../../inc/cvc/volume/volume_grid_segment.h
   ../../inc/cvc/volume/class_surfaces.h
@@ -227,6 +234,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/ph/ad.h
   ../../inc/cvc/ph/compose.h
   ../../inc/cvc/ph/mat3.h
+  ../../inc/cvc/ph/mechanical.h
   ../../inc/cvc/ph/microgrid.h
   ../../inc/cvc/ph/query.h
   ../../inc/cvc/ph/optim.h
@@ -322,6 +330,7 @@ set(SOURCE_FILES
   core/async_lane.cpp
   core/sliced_task.cpp
   core/param_dsl.cpp
+  core/param_panel.cpp
   core/job_keys.cpp
   core/notify.cpp
   core/job_intrinsics.cpp
@@ -348,6 +357,7 @@ set(SOURCE_FILES
   geometry/cocone/util.cpp
   geometry/cocone/tcocone.cpp
   geometry/cocone/rcocone.cpp
+  geometry/cocone/surface.cpp
   geometry/skeleton/medax.cpp
   geometry/skeleton/u2.cpp
   geometry/skeleton/skel.cpp
@@ -357,6 +367,8 @@ set(SOURCE_FILES
   geometry/secondary/secondary_axis.cpp
   geometry/secondary/secondary_select.cpp
   geometry/secondary/secondary_structures.cpp
+  geometry/tight_cocone/tight_cocone.cpp
+  geometry/tight_cocone/tight_cocone_intrinsics.cpp
   geometry/tiler/tile_contours.cpp
   geometry/tiler/tiler_intrinsics.cpp
   geometry/sliced_ldlt.cpp
@@ -436,6 +448,7 @@ set(SOURCE_FILES
   state/state_exec/priority.cpp
   core/world_clock.cpp
   core/world_clock_binding.cpp
+  core/scene_clocks.cpp
   core/input_trace.cpp
   core/input_trace_json.cpp
   core/clock_driver.cpp
@@ -521,6 +534,8 @@ set(SOURCE_FILES
   volume/contour_spectrum.cpp
   volume/resize_stepper.cpp
   volume/volume_slice.cpp
+  volume/dicom.cpp
+  volume/mat_file.cpp
   volume/volume_grid.cpp
   volume/volume_grid_segment.cpp
   volume/class_surfaces.cpp
@@ -585,6 +600,7 @@ set(SOURCE_FILES
   nav/rollout_plant.cpp
   nav/dyn4_ledger.cpp
   ph/compose.cpp
+  ph/mechanical.cpp
   ph/microgrid.cpp
   ph/query.cpp
   ph/train.cpp
@@ -1713,9 +1729,12 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/net/oidc.h ../../inc/cvc/net/loopback_re
 # the retained Widget tree, the Runtime + reconcile boundary, and direct
 # cvc::state binding, walking a pluggable Backend. It touches NO VTK/ImGui/GL —
 # the ImGui-over-VTK backend lives in cvcGL (src/cvcGL/ariadne). Roadmap §16.1.
-list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/requires.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/settings_emit.cpp)
+list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp)
 # A document set fetched from a URL, and a runtime's browser page loading one (arigl-web, ari).
 list(APPEND SOURCE_FILES ariadne/doc_fetch.cpp ariadne/web_document.cpp)
+# Documents from links, into the shell: link kinds, pins, the cache per principal and hash, .aria
+# archives and their signatures (docs/roadmap/ARIADNE_SHELL.md 4.12, SH13).
+list(APPEND SOURCE_FILES ariadne/doc_link.cpp ariadne/aria.cpp)
 # The document a relay runs (arisrv --doc) and the namespaces it publishes.
 list(APPEND SOURCE_FILES ariadne/server_document.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/server_document.h)
@@ -1725,6 +1744,12 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/scene_quality.h)
 # §5.26 the colours a document gives its widgets (color:, background: { color: }).
 list(APPEND SOURCE_FILES ariadne/color_value.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/color_value.h)
+# ARIADNE_SHELL.md 4.9 applications' icons: meta.icons, a menu item's icon:, the size drawn.
+list(APPEND SOURCE_FILES ariadne/app_icons.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)
+# What the main window shows (ARIADNE_SHELL.md 4.14, main_window:): its leaves and its geometry.
+list(APPEND SOURCE_FILES ariadne/main_window.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/main_window.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)
@@ -1749,6 +1774,8 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/controls.h
   ../../inc/cvc/ariadne/doc_args.h
   ../../inc/cvc/ariadne/doc_fetch.h
+  ../../inc/cvc/ariadne/doc_link.h
+  ../../inc/cvc/ariadne/aria.h
   ../../inc/cvc/ariadne/web_document.h
   ../../inc/cvc/ariadne/host_cli.h
   ../../inc/cvc/ariadne/host_signals.h
@@ -1788,6 +1815,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/term_graphics.h
   ../../inc/cvc/ariadne/tvision_backend.h
   ../../inc/cvc/ariadne/requires.h
+  ../../inc/cvc/ariadne/grants.h
   ../../inc/cvc/ariadne/script_engine.h
   ../../inc/cvc/ariadne/host_info.h
 )

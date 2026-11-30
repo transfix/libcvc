@@ -8,12 +8,15 @@
 #include <cvc/gl/VolSliceNode.h>
 #include <cvc/volslice/slicer.h>
 #include <vtkActor.h>
+#include <vtkCallbackCommand.h>
 #include <vtkCamera.h>
 #include <vtkCellArray.h>
 #include <vtkFloatArray.h>
 #include <vtkMapper.h>
 #include <vtkMatrix4x4.h>
 #include <vtkNew.h>
+#include <vtkObjectFactory.h>
+#include <vtkOpenGLActor.h>
 #include <vtkOpenGLRenderWindow.h>
 #include <vtkPoints.h>
 #include <vtkPolyData.h>
@@ -21,7 +24,9 @@
 #include <vtkPropCollection.h>
 #include <vtkProperty.h>
 #include <vtkRenderer.h>
+#include <vtkShaderProgram.h>
 #include <vtkTextureObject.h>
+#include <vtkWeakPointer.h>
 
 namespace cvc {
 namespace gl {
@@ -89,6 +94,58 @@ cvc::volslice::mat4 to_mat4(vtkMatrix4x4 *m) {
 }
 
 } // namespace
+
+// A view's slices (VolSliceNode::viewProp): a plain actor, but for the transfer-function texture of
+// its own that its draw activates (onViewShader), which lets go of its texture unit once the draw
+// is done, as the node's own actor's textures do (GeometryNode::bindShaderTextures).
+class VolSliceViewActor : public vtkOpenGLActor {
+public:
+  static VolSliceViewActor *New();
+  vtkTypeMacro(VolSliceViewActor, vtkOpenGLActor);
+  void Render(vtkRenderer *ren, vtkMapper *mapper) override {
+    vtkOpenGLActor::Render(ren, mapper);
+    for (auto &t : Bound)
+      if (t)
+        t->Deactivate();
+    Bound.clear();
+  }
+  std::vector<vtkWeakPointer<vtkTextureObject>> Bound; // activated for the draw under way
+
+protected:
+  VolSliceViewActor() = default;
+  ~VolSliceViewActor() override = default;
+
+private:
+  VolSliceViewActor(const VolSliceViewActor &) = delete;
+  void operator=(const VolSliceViewActor &) = delete;
+};
+vtkStandardNewMacro(VolSliceViewActor);
+
+struct VolSliceNode::ViewSlices {
+  vtkWeakPointer<vtkRenderer> view;
+  vtkSmartPointer<VolSliceViewActor> actor;
+  vtkSmartPointer<vtkPolyData> poly;
+  vtkSmartPointer<vtkPolyDataMapper> mapper;
+  vtkSmartPointer<vtkCallbackCommand> shader_cb;
+  std::array<double, 16> applied{};
+  std::uint64_t settings = std::uint64_t(-1), volume = std::uint64_t(-1);
+  // Its uniforms, its camera's and its slices' (onViewShader).
+  float eye[3] = {0.f, 0.f, 0.f}, dir[3] = {0.f, 0.f, -1.f};
+  float growth = 0.f, alpha_exp = 1.f;
+  // Its own transfer-function texture while it is restyled, and what it was built from.
+  vtkSmartPointer<vtkTextureObject> tf;
+  VolumeLook look;
+  std::uint64_t tf_settings = std::uint64_t(-1), tf_volume = std::uint64_t(-1);
+
+  ~ViewSlices() {
+    // A renderer may still hold the actor until its mirror re-syncs: its draws must not reach
+    // this record through the callback once it is gone.
+    if (mapper && shader_cb)
+      mapper->RemoveObserver(shader_cb);
+    if (actor)
+      actor->VisibilityOff();
+  }
+};
 
 VolSliceNode::VolSliceNode(cvc::app &ctx, const std::string &statePath, const std::string &name)
     : GeometryNode(ctx, statePath, name) {
@@ -316,15 +373,7 @@ bool VolSliceNode::uploadTransferFunction(const cvc::volslice::render_settings &
 
   // 256 RGBA8 entries over the normalization window, so LUT index i
   // corresponds exactly to density byte i (the legacy coldentbl layout).
-  std::array<unsigned char, 256 * 4> lut{};
-  for (int i = 0; i < 256; ++i) {
-    const double v = lo + (hi - lo) * (double(i) / 255.0);
-    const cvc::volslice::rgba_f c = s.tf.sample(v);
-    lut[i * 4 + 0] = static_cast<unsigned char>(std::fmin(1.f, std::fmax(0.f, c.r)) * 255.f + 0.5f);
-    lut[i * 4 + 1] = static_cast<unsigned char>(std::fmin(1.f, std::fmax(0.f, c.g)) * 255.f + 0.5f);
-    lut[i * 4 + 2] = static_cast<unsigned char>(std::fmin(1.f, std::fmax(0.f, c.b)) * 255.f + 0.5f);
-    lut[i * 4 + 3] = static_cast<unsigned char>(std::fmin(1.f, std::fmax(0.f, c.a)) * 255.f + 0.5f);
-  }
+  std::array<unsigned char, 256 * 4> lut = bakeLut(s.tf, lo, hi);
 
   if (!m_tfTexture) {
     m_tfTexture = vtkSmartPointer<vtkTextureObject>::New();
@@ -346,28 +395,14 @@ cvc::volslice::slice_geometry VolSliceNode::sliceFor(vtkRenderer *renderer,
                                                      const cvc::volslice::box3d &box, double eye[3],
                                                      double view[3], double &growth) const {
   growth = 0.0;
+  // The camera's eye and view direction in the node's local space: the sample shader's
+  // volsliceEye / volsliceView with either sweep, and what distance slicing measures from.
+  const bool posed = localEyeAndView(renderer, eye, view);
   if (!m_distance || !renderer || !renderer->GetActiveCamera())
     return cvc::volslice::compute_slices(localToClip, box, s.slices);
-  // The camera's eye and view direction in the node's local space.
-  vtkCamera *cam = renderer->GetActiveCamera();
-  double cp[4] = {0.0, 0.0, 0.0, 1.0}, fp[4] = {0.0, 0.0, 0.0, 1.0};
-  cam->GetPosition(cp);
-  cam->GetFocalPoint(fp);
-  if (vtkMatrix4x4 *w = getWorldTransform()) {
-    vtkNew<vtkMatrix4x4> inv;
-    vtkMatrix4x4::Invert(w, inv);
-    inv->MultiplyPoint(cp, cp);
-    inv->MultiplyPoint(fp, fp);
-  }
-  double f[3] = {fp[0] - cp[0], fp[1] - cp[1], fp[2] - cp[2]};
-  const double fl = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
   cvc::volslice::slice_geometry out;
-  if (!(fl > 0.0))
+  if (!posed)
     return out;
-  for (int k = 0; k < 3; ++k) {
-    eye[k] = cp[k];
-    view[k] = f[k] / fl;
-  }
   // From `start` out to the box's farthest corner along the view, each plane a fixed fraction
   // further than the last; far to near, the draw order.
   const distance_slicing &d = *m_distance;
@@ -459,11 +494,18 @@ void VolSliceNode::rebuildSliceGeometry(const cvc::volslice::mat4 &localToClip,
   setShaderUniform3f("volsliceTexOffset", float(-box.min.x * sx), float(-box.min.y * sy),
                      float(-box.min.z * sz));
 
+  setShaderUniformf("volsliceAlphaExp", alphaExponent(s, geo, box));
+}
+
+float VolSliceNode::alphaExponent(const cvc::volslice::render_settings &s,
+                                  const cvc::volslice::slice_geometry &geo,
+                                  const cvc::volslice::box3d &box) {
   // Opacity correction (see volslice/types.h): exponent = actual spacing over
   // the spacing at DEFAULT quality for this box, so TF alpha is authored at
   // default quality and other qualities change sharpness, not density.
   float alphaExp = 1.f;
   if (s.opacity_correction && geo.plane_spacing > 0.0) {
+    const double dx = box.max.x - box.min.x, dy = box.max.y - box.min.y, dz = box.max.z - box.min.z;
     cvc::volslice::slice_params ref; // defaults
     const double longest = std::fmax(dx, std::fmax(dy, dz));
     if (longest > 0.0) {
@@ -474,7 +516,71 @@ void VolSliceNode::rebuildSliceGeometry(const cvc::volslice::mat4 &localToClip,
         alphaExp = float(geo.plane_spacing / refSpacing);
     }
   }
-  setShaderUniformf("volsliceAlphaExp", alphaExp);
+  return alphaExp;
+}
+
+bool VolSliceNode::localEyeAndView(vtkRenderer *renderer, double eye[3], double view[3]) const {
+  vtkCamera *cam = renderer ? renderer->GetActiveCamera() : nullptr;
+  if (!cam)
+    return false;
+  double cp[4] = {0.0, 0.0, 0.0, 1.0}, fp[4] = {0.0, 0.0, 0.0, 1.0};
+  cam->GetPosition(cp);
+  cam->GetFocalPoint(fp);
+  if (vtkMatrix4x4 *w = getWorldTransform()) {
+    vtkNew<vtkMatrix4x4> inv;
+    vtkMatrix4x4::Invert(w, inv);
+    inv->MultiplyPoint(cp, cp);
+    inv->MultiplyPoint(fp, fp);
+  }
+  const double f[3] = {fp[0] - cp[0], fp[1] - cp[1], fp[2] - cp[2]};
+  const double fl = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+  if (!(fl > 0.0))
+    return false;
+  for (int k = 0; k < 3; ++k) {
+    eye[k] = cp[k];
+    view[k] = f[k] / fl;
+  }
+  return true;
+}
+
+std::array<unsigned char, 256 * 4> VolSliceNode::bakeLut(const cvc::volren::transfer_function &tf,
+                                                         double lo, double hi) {
+  std::array<unsigned char, 256 * 4> lut{};
+  for (int i = 0; i < 256; ++i) {
+    const double v = lo + (hi - lo) * (double(i) / 255.0);
+    const cvc::volslice::rgba_f c = tf.sample(v);
+    lut[i * 4 + 0] = static_cast<unsigned char>(std::fmin(1.f, std::fmax(0.f, c.r)) * 255.f + 0.5f);
+    lut[i * 4 + 1] = static_cast<unsigned char>(std::fmin(1.f, std::fmax(0.f, c.g)) * 255.f + 0.5f);
+    lut[i * 4 + 2] = static_cast<unsigned char>(std::fmin(1.f, std::fmax(0.f, c.b)) * 255.f + 0.5f);
+    lut[i * 4 + 3] = static_cast<unsigned char>(std::fmin(1.f, std::fmax(0.f, c.a)) * 255.f + 0.5f);
+  }
+  return lut;
+}
+
+void VolSliceNode::onViewShader(vtkObject *, unsigned long, void *clientData, void *callData) {
+  auto *v = static_cast<ViewSlices *>(clientData);
+  auto *program = static_cast<vtkShaderProgram *>(callData);
+  if (!v || !program)
+    return;
+  // After the node's own inputs (observeShaderInputs): the uniforms that are the view's.
+  if (program->IsUniformUsed("volsliceEye"))
+    program->SetUniform3f("volsliceEye", v->eye);
+  if (program->IsUniformUsed("volsliceView"))
+    program->SetUniform3f("volsliceView", v->dir);
+  if (program->IsUniformUsed("volsliceGrowth"))
+    program->SetUniformf("volsliceGrowth", v->growth);
+  if (program->IsUniformUsed("volsliceAlphaExp"))
+    program->SetUniformf("volsliceAlphaExp", v->alpha_exp);
+  if (v->tf && v->tf->GetContext() && program->IsUniformUsed("volsliceTfTex")) {
+    const bool wasActive = v->tf->GetTextureUnit() >= 0;
+    v->tf->Activate();
+    const int unit = v->tf->GetTextureUnit();
+    if (unit >= 0) {
+      program->SetUniformi("volsliceTfTex", unit);
+      if (!wasActive && v->actor)
+        v->actor->Bound.emplace_back(v->tf);
+    }
+  }
 }
 
 void VolSliceNode::depthSortSliceProps(vtkRenderer *renderer,
@@ -550,37 +656,48 @@ cvc::volslice::mat4 VolSliceNode::localToClip(vtkRenderer *renderer) const {
   return worldToClip * to_mat4(getWorldTransform());
 }
 
-vtkActor *VolSliceNode::viewProp(vtkRenderer *view) {
+vtkActor *VolSliceNode::viewProp(vtkRenderer *view, const VolumeLook *look) {
   if (!view || !view->GetActiveCamera() || !hasVolume())
     return nullptr;
-  m_views.erase(
-      std::remove_if(m_views.begin(), m_views.end(), [](const ViewSlices &v) { return !v.view; }),
-      m_views.end());
+  m_views.erase(std::remove_if(m_views.begin(), m_views.end(),
+                               [](const std::unique_ptr<ViewSlices> &v) { return !v->view; }),
+                m_views.end());
   ViewSlices *vs = nullptr;
-  for (ViewSlices &v : m_views)
-    if (v.view.GetPointer() == view)
-      vs = &v;
+  for (const std::unique_ptr<ViewSlices> &v : m_views)
+    if (v->view.GetPointer() == view)
+      vs = v.get();
   if (!vs) {
-    ViewSlices v;
-    v.view = view;
-    v.poly = vtkSmartPointer<vtkPolyData>::New();
-    v.mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
-    v.mapper->SetInputData(v.poly);
-    v.mapper->ScalarVisibilityOff();
+    auto v = std::make_unique<ViewSlices>();
+    v->view = view;
+    v->poly = vtkSmartPointer<vtkPolyData>::New();
+    v->mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+    v->mapper->SetInputData(v->poly);
+    v->mapper->ScalarVisibilityOff();
     // The vertex shader reads the true model coordinate (see the constructor).
-    v.mapper->SetVBOShiftScaleMethod(vtkPolyDataMapper::ShiftScaleMethodType::DISABLE_SHIFT_SCALE);
-    v.actor = vtkSmartPointer<vtkActor>::New();
-    v.actor->SetMapper(v.mapper);
-    v.actor->SetShaderProperty(actor()->GetShaderProperty()); // the sampling shader
-    v.actor->SetProperty(actor()->GetProperty());             // unlit white, as the node's
-    v.actor->ForceTranslucentOn();
-    v.actor->SetPickable(false);
-    observeShaderInputs(v.mapper); // the volume and LUT textures, the uniforms
+    v->mapper->SetVBOShiftScaleMethod(vtkPolyDataMapper::ShiftScaleMethodType::DISABLE_SHIFT_SCALE);
+    v->actor = vtkSmartPointer<VolSliceViewActor>::New();
+    v->actor->SetMapper(v->mapper);
+    v->actor->SetShaderProperty(actor()->GetShaderProperty()); // the sampling shader
+    v->actor->SetProperty(actor()->GetProperty());             // unlit white, as the node's
+    v->actor->ForceTranslucentOn();
+    v->actor->SetPickable(false);
+    observeShaderInputs(v->mapper); // the volume and LUT textures, the uniforms
+    // Then the view's own: a lower priority runs after the node's inputs.
+    v->shader_cb = vtkSmartPointer<vtkCallbackCommand>::New();
+    v->shader_cb->SetClientData(v.get());
+    v->shader_cb->SetCallback(&VolSliceNode::onViewShader);
+    v->mapper->AddObserver(vtkCommand::UpdateShaderEvent, v->shader_cb, -1.0f);
     m_views.push_back(std::move(v));
-    vs = &m_views.back();
+    vs = m_views.back().get();
   }
   if (view->GetUseOIT())
     view->UseOITOff(); // sequential blending, as addToRenderer (see the header)
+  // A texture a draw of its slices activated that no draw of its own actor let go (a stand-in drew
+  // them: a view's transform: override) is let go before the next.
+  for (auto &t : vs->actor->Bound)
+    if (t)
+      t->Deactivate();
+  vs->actor->Bound.clear();
   // The slices are in the node's own frame, as its own actor's are: place it as that one is.
   vtkActor *own = actor();
   vs->actor->SetPosition(own->GetPosition());
@@ -590,6 +707,48 @@ vtkActor *VolSliceNode::viewProp(vtkRenderer *view) {
   vs->actor->SetUserMatrix(own->GetUserMatrix());
   vs->actor->SetUserTransform(own->GetUserTransform());
   vs->actor->SetVisibility(actor()->GetVisibility());
+
+  // Its look: a transfer-function texture of its own while it is restyled, rebuilt when the look,
+  // the settings or the volume change.
+  if (!look || look->empty()) {
+    vs->tf = nullptr;
+    vs->look = VolumeLook{};
+  } else if (!vs->tf || vs->look != *look || vs->tf_settings != m_settingsVersion ||
+             vs->tf_volume != m_volumeVersion) {
+    auto *win = vtkOpenGLRenderWindow::SafeDownCast(view->GetRenderWindow());
+    if (win && win->GetInitialized()) {
+      const cvc::volslice::render_settings s = m_stateSettings->get();
+      double lo = 0.0, hi = 1.0, rlo = 0.0, rhi = 1.0;
+      {
+        std::lock_guard<std::mutex> lock(m_volumeMutex);
+        std::tie(lo, hi) = effectiveWindow(s);
+        rlo = m_volume->min();
+        rhi = m_volume->max();
+      }
+      std::vector<double> coupled;
+      for (const cvc::volren::transfer_point &p : s.tf.points())
+        coupled.insert(coupled.end(),
+                       {p.value, double(p.r), double(p.g), double(p.b), double(p.a)});
+      look->apply_coupled(coupled, rlo, rhi);
+      cvc::volren::transfer_function tf;
+      for (std::size_t i = 0; i + 4 < coupled.size(); i += 5)
+        tf.add({coupled[i], float(coupled[i + 1]), float(coupled[i + 2]), float(coupled[i + 3]),
+                float(coupled[i + 4])});
+      std::array<unsigned char, 256 * 4> lut = bakeLut(tf, lo, hi);
+      if (!vs->tf) {
+        vs->tf = vtkSmartPointer<vtkTextureObject>::New();
+        vs->tf->SetContext(win);
+      }
+      vs->tf->Create2DFromRaw(256, 1, 4, VTK_UNSIGNED_CHAR, lut.data());
+      vs->tf->SetWrapS(vtkTextureObject::ClampToEdge);
+      vs->tf->SetWrapT(vtkTextureObject::ClampToEdge);
+      vs->tf->SetMinificationFilter(vtkTextureObject::Linear);
+      vs->tf->SetMagnificationFilter(vtkTextureObject::Linear);
+      vs->look = *look;
+      vs->tf_settings = m_settingsVersion;
+      vs->tf_volume = m_volumeVersion;
+    }
+  }
 
   const cvc::volslice::mat4 l2c = localToClip(view);
   if (l2c.m == vs->applied && vs->settings == m_settingsVersion && vs->volume == m_volumeVersion)
@@ -602,7 +761,7 @@ vtkActor *VolSliceNode::viewProp(vtkRenderer *view) {
     box.min = {bb.minx, bb.miny, bb.minz};
     box.max = {bb.maxx, bb.maxy, bb.maxz};
   }
-  double eye[3], dir[3], growth = 0.0;
+  double eye[3] = {0.0, 0.0, 0.0}, dir[3] = {0.0, 0.0, -1.0}, growth = 0.0;
   const cvc::volslice::slice_geometry geo = sliceFor(view, l2c, s, box, eye, dir, growth);
   vtkNew<vtkPoints> pts;
   pts->SetDataTypeToFloat();
@@ -622,6 +781,13 @@ vtkActor *VolSliceNode::viewProp(vtkRenderer *view) {
   vs->poly->SetPoints(pts);
   vs->poly->SetPolys(tris);
   vs->poly->Modified();
+  // Its uniforms: its camera's eye and view direction, its slices' growth and opacity correction.
+  for (int k = 0; k < 3; ++k) {
+    vs->eye[k] = static_cast<float>(eye[k]);
+    vs->dir[k] = static_cast<float>(dir[k]);
+  }
+  vs->growth = static_cast<float>(growth);
+  vs->alpha_exp = alphaExponent(s, geo, box);
   vs->applied = l2c.m;
   vs->settings = m_settingsVersion;
   vs->volume = m_volumeVersion;
@@ -630,7 +796,9 @@ vtkActor *VolSliceNode::viewProp(vtkRenderer *view) {
 
 void VolSliceNode::releaseViewProp(vtkRenderer *view) {
   m_views.erase(std::remove_if(m_views.begin(), m_views.end(),
-                               [view](const ViewSlices &v) { return !v.view || v.view == view; }),
+                               [view](const std::unique_ptr<ViewSlices> &v) {
+                                 return !v->view || v->view == view;
+                               }),
                 m_views.end());
 }
 
