@@ -3009,8 +3009,14 @@ scene:
     point an avatar's only, and an untagged point serves avatars too; a point tagged with a
     vehicle is never an avatar's. The relay's holon (`holon::set_avatar_spawns`, which arisrv
     calls with the document's spawns: the room itself carries none) starts each joiner at one by
-    the same policies (`nearest_free`: no other avatar within 1.5 m), facing its heading; with
-    none, on the 4 m ring round the origin. Either way its feet go on the first static surface
+    the same policies (`nearest_free`: no other avatar within 1.5 m), facing its heading. A world
+    with none for it (a captured city such as Austin, most generated worlds) gets eight read off
+    its ground (`open_ground_spawn_points` over the world's navigation grid, made again when the
+    ground changes): the open, dry, gentle spots nearest the middle (the origin, or the grid's
+    centre when the origin is off it), 2 m clear of buildings, 4 m apart, each where a ray down
+    lands on a ground body (a terrain, not a roof or a tree), taken first free, nearest first.
+    Only before there is any ground (a city still loading) does the 4 m ring round the origin
+    serve. Either way its feet go on the first static surface
     straight down (`holon::ground_at`: a terrain, a building, a floor, never something that
     moves), so a joiner on a generated world or a city stands on it. One with no ground beneath
     it comes back once `respawn_depth` (10 m) below where it last stood, or below

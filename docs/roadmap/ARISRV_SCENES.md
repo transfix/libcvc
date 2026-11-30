@@ -62,7 +62,7 @@ draws with the generated-world renderer. A saved lab world (GB4) loads the same 
 - The points are fixed x/y positions: a new terrain leaves them where they were. Whether the check
   re-runs after a Regenerate is unverified.
 
-**Avatar spawns don't exist:**
+**Avatar spawns didn't exist (before SC1; section 3.1 says what replaced this):**
 - A joining avatar goes on a 4 m ring around the origin, at the next golden-angle step, at
   z = 0 (holon_sync.cpp, "Add any newcomer").
 - One that falls below `respawn_below_z` (-10 m) goes back to where it joined (holon.cpp).
@@ -118,8 +118,12 @@ These carry over unchanged:
   - It sets z to the ground of the world that's on at (x, y), plus the archetype's half height and
     a small clearance. The ground comes from the server's `SceneWorld`, a raycast or
     `vehicle_ground`.
-  - With no avatar points, the golden-angle ring stays, but each spot is put on the ground the
-    same way.
+  - With no avatar points, the server reads them off the ground of the world that's on
+    (`open_ground_spawn_points` over the world's navigation grid, again at each ground change):
+    eight open, dry, gentle spots nearest the middle, 2 m clear of anything the grid blocks, 4 m
+    apart, each where a ray down lands on a ground body (a terrain, not a building's roof or a
+    tree), taken first free. Austin has no `spawns:` of its own, so this is how its joiners
+    start. The golden-angle ring serves only while there is no ground yet (a city loading).
 
 **Respawn uses the ground and the points.**
 - An avatar respawns when it is `respawn_depth` (default 10 m) below the lowest ground of the
@@ -391,7 +395,7 @@ checker, which reads OW5k's index fields, is shared.
 
 | Phase | What | Size |
 |---|---|---|
-| SC1 | **Avatar spawns** (done: `holon::set_avatar_spawns`, `spawn_for`, `ground_at`, ground-relative respawn, and everyone respawning when `SceneWorld::ground_rev` moves: a world switch, a Regenerate, a dataset loaded; drives end. Not yet tested on Austin): points tagged for avatars in `world: spawns:`. Newcomers and respawns take them by the policy, put on the ground of the world that's on (the ring when there are none, also on the ground). Respawn is relative to the ground. Everyone respawns on a world change. Tests: on a generated world and on Austin, a joining avatar stands on the ground, and a Regenerate under it re-places it. | M |
+| SC1 | **Avatar spawns** (done: `holon::set_avatar_spawns`, `spawn_for`, `ground_at`, ground-relative respawn, everyone respawning when `SceneWorld::ground_rev` moves (a world switch, a Regenerate, a dataset loaded; drives end), and a world with no avatar points getting them from its ground (`open_ground_spawn_points`). Tested on Austin's bundle (`AustinJoinersStandOnOpenGround`, with `CVC_CITY_BUNDLE`)): points tagged for avatars in `world: spawns:`. Newcomers and respawns take them by the policy, put on the ground of the world that's on (the ring when there are none, also on the ground). Respawn is relative to the ground. Everyone respawns on a world change. Tests: on a generated world and on Austin, a joining avatar stands on the ground, and a Regenerate under it re-places it. | M |
 | SC2 | **`server.spawns.set`** (admin): spawns re-published at an activation tick. The minimap's tools send their edits to the server while joined. | S–M |
 | SC3 | **`server.scene.load` from the server's list** (stock worlds, `--scene-root`, cvcpkg): background load, swap at a tick, everything re-published, everyone respawned. Joined hosts follow the room's scene by default (`--follow-room off` to opt out). `server.scene.list`. | L |
 | SC4 | **Bundles as scenes:** `scene_for_bundle` wrapper documents, `world_source` by bundle hash, Austin and saved lab worlds loadable. | M |

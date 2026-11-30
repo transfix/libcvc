@@ -19,8 +19,10 @@
 #include <cstdio>
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/scene_world.h>
+#include <cvc/ariadne/world_spawns.h> // open_ground_spawn_points
 #include <cvc/ariadne/world_vehicles.h>
 #include <cvc/core/sim_tick.h> // holon_config_at: a world's rate
+#include <cvc/nav/world_grid.h>
 #include <cvc/physics/world.h>
 #include <exception>
 #include <iterator>
@@ -187,8 +189,8 @@ bool holon::ground_at(double x, double y, double z_from, double &z) const {
   return false;
 }
 
-std::vector<const spawn_point *> holon::avatar_points() const {
-  // The points that serve avatars, in the world on.
+std::vector<const spawn_point *> holon::avatar_points() {
+  // The points that serve avatars, in the world on; else the ones its ground offers.
   const world_rules &r = rules();
   const std::string on = _scene ? _scene->world_on() : std::string();
   std::vector<const spawn_point *> pts;
@@ -199,7 +201,73 @@ std::vector<const spawn_point *> holon::avatar_points() const {
     if (avatar && (sp.world.empty() || sp.world == on))
       pts.push_back(&sp);
   }
+  if (pts.empty()) {
+    read_ground_spawns();
+    for (const spawn_point &sp : _ground_spawns)
+      pts.push_back(&sp);
+  }
   return pts;
+}
+
+void holon::read_ground_spawns() {
+  if (!_scene || !_world) {
+    _ground_spawns.clear();
+    return;
+  }
+  const std::uint64_t rev = _scene->ground_rev();
+  const std::string &on = _scene->world_on();
+  if (rev == _ground_spawns_rev && on == _ground_spawns_world)
+    return;
+  _ground_spawns_rev = rev;
+  _ground_spawns_world = on;
+  _ground_spawns.clear();
+  // The ground: the static bodies SceneWorld counts as ground (a terrain, a flat ground's own
+  // body; not a city's buildings, trees or walls).
+  std::vector<cvc::physics::body_id> ground;
+  std::vector<std::string> ground_nodes;
+  for (const SceneWorldBody &b : _scene->bodies())
+    if (b.ground && !b.moves) {
+      ground.push_back(b.id);
+      if (std::find(ground_nodes.begin(), ground_nodes.end(), b.node) == ground_nodes.end())
+        ground_nodes.push_back(b.node);
+    }
+  // Its grid: the world on's, as its vehicles have it; in a scene with no worlds bound, the first
+  // ground node's own.
+  std::shared_ptr<const cvc::nav::world_grid> grid;
+  std::shared_ptr<const cvc::height_field> terrain;
+  _scene->vehicle_ground(grid, terrain);
+  constexpr double kCell = 2.0; // m, the world block's default
+  for (std::size_t i = 0; !grid && i < ground_nodes.size(); ++i)
+    grid = _scene->grid(ground_nodes[i], kCell);
+  if (!grid || ground.empty())
+    return; // nothing to read yet: the ring, until the ground comes (and ground_rev moves)
+  // The middle: the origin, or the grid's centre when the origin is off it.
+  const bool origin_on = grid->min_x <= 0.0 && 0.0 <= grid->max_x && grid->min_y <= 0.0 &&
+                         0.0 <= grid->max_y;
+  const double cx = origin_on ? 0.0 : grid->center_x(), cy = origin_on ? 0.0 : grid->center_y();
+  constexpr int kPoints = 8;         // spots, so a few joiners at once don't share one
+  constexpr double kSpacing = 4.0;   // m between them
+  constexpr double kClearance = 2.0; // m from a wall or anything else blocked
+  constexpr double kMaxSlope = 0.6;  // rise over run, about 31 degrees
+  constexpr double kReach = 100.0;   // m round the middle first, then wider
+  // A ray down from high above must land on the ground: past whatever moves, the first static
+  // body is a ground body, not a roof, a tree or anything else the grid doesn't block.
+  const cvc::physics::world &w = _world->world();
+  const auto lands = [&w, &ground](double x, double y, double) {
+    constexpr double kBottom = -1.0e5;
+    double top = 1.0e4;
+    for (int i = 0; i < 64 && top > kBottom; ++i) {
+      const std::optional<cvc::physics::ray_hit> hit = w.raycast({x, y, top}, {x, y, kBottom});
+      if (!hit)
+        return false;
+      if (w.get_body(hit->body).mass == 0.0 && !w.state(hit->body).active)
+        return std::find(ground.begin(), ground.end(), hit->body) != ground.end();
+      top = std::min(top, hit->point.z) - 0.05;
+    }
+    return false;
+  };
+  _ground_spawns = open_ground_spawn_points(*grid, cx, cy, kPoints, kSpacing, kClearance,
+                                            _avatar_spawns.ford_depth, kMaxSlope, kReach, lands);
 }
 
 cvc::physics::body_state holon::grounded(cvc::physics::body_state s) const {
@@ -218,7 +286,10 @@ cvc::physics::body_state holon::spawn_for(const std::string &pid) {
   };
   double x = 0.0, y = 0.0, heading = 0.0;
   if (!pts.empty()) {
-    const std::string &policy = _avatar_spawns.policy;
+    // The ground's own points go first free, nearest the middle first: whatever the document's
+    // policy says of its own points, joiners don't stack on one spot.
+    const bool from_ground = !_ground_spawns.empty() && pts.front() == _ground_spawns.data();
+    const std::string &policy = from_ground ? std::string("nearest_free") : _avatar_spawns.policy;
     std::size_t k = 0;
     if (policy == "fixed") {
       k = 0;
