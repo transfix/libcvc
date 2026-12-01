@@ -743,10 +743,16 @@ TEST(WorldThemedGeneration, APortTownStacksContainerYardsByTheWater) {
     for (std::size_t j = i + 1; j < boxes.size(); ++j)
       if (std::fabs(boxes[i]->z - boxes[j]->z) < 0.1)
         EXPECT_GE(std::hypot(boxes[i]->x - boxes[j]->x, boxes[i]->y - boxes[j]->y), 2.45);
-  // The containers collide, a box each, with the model buildings.
-  for (const geometry_item &it : w.geometry().items())
-    if (it.name == "model_buildings")
+  // The containers collide, a box each, with the model buildings. The geometry is held: items()
+  // refers into it, and a range-for over a temporary's items() reads it after it is destroyed.
+  const world_geometry g = w.geometry();
+  bool collide = false;
+  for (const geometry_item &it : g.items())
+    if (it.name == "model_buildings") {
+      collide = true;
       EXPECT_EQ(it.geometry->num_tris(), 12u * (w.model_buildings + w.model_props));
+    }
+  EXPECT_TRUE(collide);
   // A bundle keeps the count.
   const city_bundle_files files = generated_world_bundle(app, w, "test");
   const city_bundle b = load_city_bundle(app, city_bundle_memory_reader(files), "port");
