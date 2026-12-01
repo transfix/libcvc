@@ -293,6 +293,24 @@ with tempfile.TemporaryDirectory() as tmp:
         fast = time.perf_counter() - t0
         check(fast < 2.5, f"run(frames=50) runs back to back: {fast:.3f} s (paced: 5 s)")
 check("pycvc_gl" not in sys.modules, "pycvc.ari and a headless Host never import pycvc_gl")
+# main_args, an example's command line: no mode flag means a window under plain python, and
+# "embedded" inside a scripting host (arix, ariglx, a browser page), which adopts the host, as
+# Host's own default does. A headless or offscreen run is a batch of 30 frames unless told.
+ns = ari.main_args(["--packets"])
+check(ns.mode == "window" and ns.frames == 0 and ns.rest == ["--packets"],
+      f"main_args under plain python: a window ({ns.mode}, {ns.frames}, {ns.rest})")
+ns = ari.main_args(["--headless"])
+check(ns.mode == "headless" and ns.frames == 30, f"main_args --headless: {ns.mode}, {ns.frames}")
+plain = ari._arihost
+try:
+    ari._arihost = lambda: object()  # as if a scripting host had lent its document
+    ns = ari.main_args(["--packets"])
+    check(ns.mode == "embedded" and ns.frames == 0 and ns.rest == ["--packets"],
+          f"main_args in a scripting host: embedded ({ns.mode}, {ns.frames}, {ns.rest})")
+    check(ari.main_args(["--offscreen"]).mode == "offscreen",
+          "main_args in a scripting host: --offscreen is still a Host of its own")
+finally:
+    ari._arihost = plain
 if importlib.util.find_spec("pycvc_gl") is None:
     try:
         ari.Host(mode="window")
