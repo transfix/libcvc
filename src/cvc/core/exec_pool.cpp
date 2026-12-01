@@ -285,7 +285,10 @@ struct call_state {
   std::size_t helpers_pending = 0; // helpers woken (counted) that no worker has answered yet
   std::deque<host_call> queue;
   se::exec_group *running_body = nullptr; // whose host body its caller runs now
-  std::condition_variable cv;             // its caller: a group done, a host call queued
+  // Stage 3 (S3d): the host family (exec_group::options::host_family) whose body its caller runs
+  // now, queued or waited for inline: no group of it starts a pump meanwhile. Null: none.
+  const void *family_body = nullptr;
+  std::condition_variable cv; // its caller: a group done, a host call queued; a family body done
   std::uint64_t finish_seq = 0;
   std::vector<se::exec_group *> failed;
   se::exec_group *single_note = nullptr; // a single-manager group to log, once per pool
@@ -295,6 +298,20 @@ struct call_state {
 
   std::size_t remaining() const { return back - front; }
 };
+
+// Stage 3 (S3d): a group's host family (exec_group::options::host_family), or null.
+const void *family_of(const se::exec_group *g) noexcept {
+  return g ? g->opts().host_family.get() : nullptr;
+}
+
+// Under the pool's mutex: whether a group of host family `f` in `c` is being stepped now: pumped,
+// and its worker not blocked on a body it queued.
+bool family_stepping(const call_state &c, const void *f) noexcept {
+  for (const entry &x : c.entries)
+    if (x.running && !x.blocked && family_of(x.group) == f)
+      return true;
+  return false;
+}
 
 // What one pump did, for the bookkeeping done under the pool's mutex.
 struct pumped {
@@ -1129,6 +1146,11 @@ void pool_state::worker_main(int index, bool p_core, bool place) {
           if (c->remaining() > 0 && c->wakes_left > 0)
             wake_helper(*this, *c);
           entry &e = c->entries[*idx];
+          // Stage 3 (S3d): a group of a host family starts no pump while a body of its family
+          // runs on the caller (exec_group::options::host_family). Its entry is running already,
+          // so no later body of the family starts before this pump ends.
+          if (const void *f = family_of(e.group))
+            c->cv.wait(lk, [&] { return c->family_body != f; });
           lk.unlock();
           const pumped r = pump_entry(*c, e);
           lk.lock();
@@ -1270,16 +1292,20 @@ void run_for_group(call_state &c, se::exec_group &group, std::function<void()> &
 // Under the pool's mutex: the next queued host body the caller may run. A group's bodies run in
 // the order they were queued; one runs once no other thread pumps its group: the group's pump has
 // ended (its process resumes at its next pump), or its worker is blocked on a body it queued (a
-// generator body's call, run_on_host_waiting). Bodies of different groups run as they become
-// runnable, not in queue order across groups.
+// generator body's call, run_on_host_waiting). A group of a host family waits for every group of
+// the family so (S3d). Bodies of different groups run as they become runnable, not in queue order
+// across groups.
 std::optional<std::size_t> runnable_body(const call_state &c) {
   for (std::size_t i = 0; i < c.queue.size(); ++i) {
     const entry *e = c.queue[i].e;
     bool earlier = false;
     for (std::size_t j = 0; j < i && !earlier; ++j)
       earlier = c.queue[j].e == e;
-    if (!earlier && (!e->running || e->blocked))
-      return i;
+    if (earlier || (e->running && !e->blocked))
+      continue;
+    if (const void *f = family_of(e->group); f && family_stepping(c, f))
+      continue;
+    return i;
   }
   return std::nullopt;
 }
@@ -1295,6 +1321,18 @@ entry *pumped_on_this_worker(se::exec_group &group) noexcept {
   entry *e = entry_of(group);
   const std::thread::id self = std::this_thread::get_id();
   if (!e || e->pumper.v.load(std::memory_order_relaxed) != self || e->call->caller == self)
+    return nullptr;
+  return e;
+}
+
+// Stage 3 (S3d): the entry of `group`, a group of a host family, when the calling thread is the
+// caller of a pump_all with workers and pumps it now (its family's other groups may be stepping
+// on workers meanwhile), or null.
+entry *family_pumped_by_caller(se::exec_group &group) noexcept {
+  entry *e = entry_of(group);
+  const std::thread::id self = std::this_thread::get_id();
+  if (!e || !e->call->threaded || e->call->caller != self ||
+      e->pumper.v.load(std::memory_order_relaxed) != self || !family_of(e->group))
     return nullptr;
   return e;
 }
@@ -2168,12 +2206,17 @@ std::vector<state_exec::exec_group *> exec_pool::pump_all(
           host_call hc = std::move(c.queue[*at]);
           c.queue.erase(c.queue.begin() + static_cast<std::ptrdiff_t>(*at));
           c.running_body = hc.e->group;
+          c.family_body = family_of(hc.e->group); // no group of its family starts a pump (S3d)
           lk.unlock();
           run_for_group(c, *hc.e->group, hc.fn, &lk);
           lk.lock();
           if (hc.waits)
             hc.e->blocked = false; // its worker resumes now
           c.running_body = nullptr;
+          if (c.family_body) {
+            c.family_body = nullptr;
+            c.cv.notify_all(); // a worker waiting to start a pump of the family
+          }
           p.purge_cv.notify_all();
           continue;
         }
@@ -2325,6 +2368,12 @@ void exec_pool::run_on_host(state_exec::exec_group &group, std::function<void()>
   // Stage 2 (S2-Q5): a worker pumping an attached group queues it for its attaching thread.
   if (attachment *a = e ? nullptr : attached_on_this_worker(group); a && a->pool == impl_.get()) {
     queue_host_entry(*a, std::move(fn), false);
+    return;
+  }
+  // Stage 3 (S3d): the caller pumping a group of a host family queues it on its own call, so it
+  // runs at the join once the family has stopped stepping.
+  if (entry *const f = family_pumped_by_caller(group); f && f->call->pool == impl_.get()) {
+    queue_host_call(*f->call, *f, std::move(fn), false);
     return;
   }
   fn(); // the caller of the pump_all, or no pump_all: a caller never waits for itself
@@ -3038,6 +3087,11 @@ exec_pool *worker_pool(state_exec::exec_group &group) noexcept {
     return e->call->pool->self;
   if (const attachment *a = attached_on_this_worker(group)) // Stage 2: attached, on a worker
     return a->pool->self;
+  // Stage 3 (S3d): the caller pumping a group of a host family proxies its bodies as a worker
+  // does (run_on_host queues them; run_on_host_waiting waits for the family), since its family's
+  // other groups may be stepping on workers.
+  if (const entry *e = family_pumped_by_caller(group))
+    return e->call->pool->self;
   return nullptr;
 }
 
@@ -3298,6 +3352,31 @@ void run_on_host_waiting(exec_pool &pool, state_exec::exec_group &group, std::fu
   // Stage 2 (S2-Q5): its attaching thread runs it under this blocked worker's token.
   if (attachment *a = e ? nullptr : attached_on_this_worker(group); a && a->pool->self == &pool) {
     queue_host_entry(*a, std::move(fn), true);
+    return;
+  }
+  // Stage 3 (S3d): the caller pumping a group of a host family, at a call that cannot park: it
+  // cannot queue for itself, so it waits here until no group of the family is stepping (each pump
+  // ends within its budget; a worker blocked on a body it queued counts as not stepping), holds
+  // off the family's pumps as a queued body does, and runs it.
+  if (entry *const f = family_pumped_by_caller(group); f && f->call->pool->self == &pool) {
+    call_state &c = *f->call;
+    const void *const fam = family_of(f->group);
+    std::unique_lock<std::mutex> lk(c.pool->m);
+    f->blocked = true; // not stepping while it waits and runs
+    c.cv.wait(lk, [&] { return !c.family_body && !family_stepping(c, fam); });
+    c.family_body = fam;
+    lk.unlock();
+    struct release {
+      call_state &c;
+      entry &f;
+      ~release() {
+        std::lock_guard<std::mutex> lock(c.pool->m);
+        c.family_body = nullptr;
+        f.blocked = false;
+        c.cv.notify_all();
+      }
+    } done{c, *f};
+    fn();
     return;
   }
   fn();

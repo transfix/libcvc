@@ -47,16 +47,21 @@ namespace {
 constexpr const char *kStreamSlot = "cvc.ariadne.stream"; // document_scope slot key
 struct stream_table {
   std::mutex mu;
-  std::unordered_map<std::string, std::unique_ptr<cvc::ariadne::stream::stream>> by_token;
+  // Shared (threaded Stage 3, S3d): a stream verb is `any`, and with parallel actions two of the
+  // document's groups step at once, so a (stream-info) in one holds its stream while a
+  // (stream-close) in another drops it from the table; the last holder destroys it, outside the
+  // lock.
+  std::unordered_map<std::string, std::shared_ptr<cvc::ariadne::stream::stream>> by_token;
 
   void own(std::unique_ptr<cvc::ariadne::stream::stream> s) {
     std::lock_guard<std::mutex> lk(mu);
-    by_token[s->token()] = std::move(s); // token is unique in this scope (open() refused a dup)
+    const std::string token = s->token();
+    by_token[token] = std::move(s); // token is unique in this scope (open() refused a dup)
   }
-  cvc::ariadne::stream::stream *find(const std::string &token) {
+  std::shared_ptr<cvc::ariadne::stream::stream> find(const std::string &token) {
     std::lock_guard<std::mutex> lk(mu);
     auto it = by_token.find(token);
-    return it == by_token.end() ? nullptr : it->second.get();
+    return it == by_token.end() ? nullptr : it->second;
   }
   // Re-point each stream it owns from `from` to `to` (stream::retarget), under the table's lock.
   std::size_t retarget(se::async_scheduler *from, se::async_scheduler *to) {
@@ -69,14 +74,14 @@ struct stream_table {
   }
   // Close and drop every stream it owns, each destroyed OUTSIDE the lock (as close() does).
   void close_all() {
-    std::unordered_map<std::string, std::unique_ptr<cvc::ariadne::stream::stream>> victims;
+    std::unordered_map<std::string, std::shared_ptr<cvc::ariadne::stream::stream>> victims;
     {
       std::lock_guard<std::mutex> lk(mu);
       victims.swap(by_token);
     }
   }
   bool close(const std::string &token) {
-    std::unique_ptr<cvc::ariadne::stream::stream> victim; // destroyed OUTSIDE the lock: ~stream ->
+    std::shared_ptr<cvc::ariadne::stream::stream> victim; // destroyed OUTSIDE the lock: ~stream ->
     {                                                     // close() touches state + the scheduler.
       std::lock_guard<std::mutex> lk(mu);
       auto it = by_token.find(token);
@@ -303,7 +308,7 @@ void register_stream_intrinsics(cvc::app &app) {
           const std::string token = handle_token(args[0]);
           if (token.empty())
             return err("stream-info: handle must be a stream dict or a token string");
-          cvc::ariadne::stream::stream *s = tbl->find(token);
+          const std::shared_ptr<cvc::ariadne::stream::stream> s = tbl->find(token); // held
           if (!s)
             return se::make_dict({{"ok", se::value_t(true)},
                                   {"live", se::value_t(false)},
@@ -537,7 +542,7 @@ void register_stream_intrinsics(cvc::app &app) {
 // without the table type leaking out of this TU.
 stream::stream *document_stream(se::document_scope *doc, const std::string &token) {
   stream_table *tbl = doc_streams(doc);
-  return tbl ? tbl->find(token) : nullptr;
+  return tbl ? tbl->find(token).get() : nullptr; // the table keeps it (host bodies run apart, S3d)
 }
 
 std::size_t retarget_document_streams(se::document_scope *doc, se::async_scheduler *from,

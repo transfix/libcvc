@@ -169,6 +169,11 @@ public:
   //   ended, or its worker waits for a body it queued (run_on_host_waiting); `fn` runs with the
   //   group's registry and stream bound. A parked process so resumes at its group's next pump,
   //   never within the pump that parked it;
+  // - Stage 3 (S3d): for a group of a host family (exec_group::options::host_family), "no other
+  //   thread pumps the group" holds for every group of the family, and no group of the family
+  //   starts a pump while one of its bodies runs; the caller pumping such a group queues its body
+  //   too (its process parks as on a worker), and at a call that cannot park waits for the family
+  //   to stop stepping before it runs the body;
   // - one group's bodies run in the order they were queued; bodies of different groups run as
   //   they become runnable, not in queue order across groups;
   // - "the host thread" is the caller of that pump_all: two callers run their own queues at once.
@@ -329,7 +334,9 @@ private:
 namespace detail {
 // The pool whose worker the calling thread is, while it pumps `group` for a pump_all or as an
 // attached group (Stage 2); else null. A host_proxied native of `group` queues its body there
-// (run_on_host), and runs it inline anywhere else.
+// (run_on_host), and runs it inline anywhere else. Stage 3 (S3d): also the pool of a pump_all with
+// workers whose caller pumps `group`, a group of a host family (exec_group::options::host_family),
+// so its bodies wait for the family as a worker's do.
 exec_pool *worker_pool(state_exec::exec_group &group) noexcept;
 // While a threaded pump_all pumps `group` on the calling thread (a worker, or its caller): queue
 // `callback` (an on_complete call of the group's) for that call's caller, which runs it after the

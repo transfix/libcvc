@@ -465,31 +465,38 @@ programs (a `NameError`) meanwhile, and the app's log says so once. A host regis
 
 **Parallel actions (`parallel_actions`).** The app tree's `ariadne.exec.parallel_actions: k` gives
 an isolated document whose group is `any` k action groups beside its own, where its fire-once
-handlers run ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.12; threaded Stage 3, S3d). It is
-read as `isolate_documents` is, when the document is placed: a whole number from 1 to 64 (a larger
-one counts as 64); 0, the default, unset or anything else gives none, and the document runs as
+programs run (`on:` handlers, key bindings' programs, a host's `Runtime::run_program`;
+[STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.12; threaded Stage 3, S3d). It is read as
+`isolate_documents` is, when the document is placed: a whole number from 1 to 64 (a larger one, of
+any size, counts as 64); 0, the default, unset or anything else gives none, and the document runs as
 above. A document in group 0 or in a `host` group gets none at any setting, so no arigl document
 does. A changed value takes effect at the next placement decision ("When it moves", above) and
 moves the document, as any placement change does. `Runtime::action_groups()` lists them.
-- A fire-once handler of the document's own scope or of a `load:`ed include goes to the action
+- A fire-once program of the document's own scope or of a `load:`ed include goes to the action
   group with the fewest live actions (the first on a tie), so with the pool's workers one frame's
   actions step on several threads, even for a host with one document. Everything else stays in
   the document's group: a `mounts:` entry's actions, a sandboxed principal's, the residents, the
   mount ticks and the programs `Runtime::start_process` starts. A child an action spawns or forks
   runs in the action's group. What "What changes for a document in its own group" says holds in
-  its action groups too.
+  its action groups too. A host verb's body (`host_proxied`) runs on the frame's thread only while
+  none of the document's groups is stepping, so it never runs beside the document's other actions:
+  the document's group and its action groups are one host family (STATE_EXEC_THREADED.md 4.9).
 - They are made and retired with the document's group. A move kills and reaps in each of them,
   the streams an action opened in one follow the document, and they are set aside with the old
   group until their async calls end. Teardown kills the Runtime's processes in every group first
   (the pool's `kill_owner`), then reaps each group, and destroys the action groups before the
-  document's.
+  document's. That `kill_owner` reaches group 0 too: a process of the Runtime's there, such as a
+  sliced job an action started (`(<op>-start ...)`), ends with the document when it has action
+  groups, where without them it runs on.
 - **What it costs.** One frame's state writes from different actions land in no fixed order
   ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 5 item 15). A message an action sends on one of
   the document's channels goes to the document's group, its home, and arrives at that group's next
-  drain, possibly a frame later. `(ps)` and `(inspect)` see only the group they run in, so a
-  resident's `(ps)` (the `processes` component's, §6.5) misses the action groups' processes until
-  `ps` merges groups (threaded Stage 2's S2c). Each idle action group costs one check per frame
-  pump.
+  drain, possibly a frame later, and one between two actions (or from a fork to its parent) on
+  such a channel takes two hops. `(msg-pending)` of a document channel gives 0 in an action group.
+  `(ps)` and `(inspect)` see only the group they run in, so a resident's `(ps)` (the `processes`
+  component's, §6.5) misses the action groups' processes until `ps` merges groups (threaded Stage
+  2's S2c), and `(set-priority)` and `(get-priority)` of a pid in another of the document's groups
+  give `#f` and nil. Each idle action group costs one check per frame pump.
 
 **Limits.** An `AriApp` (or any Ariadne host) and a pycvc `ExecPool.run_all` on one app run on one
 thread: both drive group 0, and the Runtime submits programs to group 0 and kills them there

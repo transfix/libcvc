@@ -220,6 +220,16 @@ public:
     /// Ariadne's action groups (and Stage 3's spawn groups) set it false. Ignored with a prefix (a
     /// group with one is never an island) and without an app.
     bool island = true;
+    /// Stage 3 (S3d): groups given the same non-null token are one host family. In a pump_all with
+    /// workers (fork-join), a host_proxied body of one runs only while no group of the family is
+    /// being stepped (its pump over, or its worker blocked on a body it queued), and no group of
+    /// the family starts a pump while one runs: a body never runs beside a step of its family, as
+    /// td 4.9 has it for its own group. A body called from a step the pump_all's caller runs is
+    /// queued too, so its process parks as on a worker; where it cannot park, the call waits on
+    /// the caller for the family to stop stepping, then runs. Ariadne gives one token to a
+    /// document's group and its action groups, whose programs write one subtree. Null (the
+    /// default): the group's own rule only. Ignored by an attached group.
+    std::shared_ptr<const void> host_family;
     /// Tests: called inside each pump, holding the token (GR-12 throws from it).
     std::function<void(exec_group &)> pump_hook_for_test;
     /// Tests: called in the teardown between closing the lock port and the kills (GL-2).

@@ -1676,11 +1676,15 @@ int parallel_actions_on(cvc::state &root) {
   if (!node)
     return 0;
   const std::string v = node->value();
-  int k = 0;
+  if (v.empty() || !std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }))
+    return 0; // a sign, a point, a word: not a whole number
+  unsigned long long k = 0;
   const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), k);
+  if (ec == std::errc::result_out_of_range)
+    return kMaxActionGroups; // a whole number past any limit counts as the most
   if (ec != std::errc() || end != v.data() + v.size() || k < 1)
     return 0;
-  return std::min(k, kMaxActionGroups);
+  return static_cast<int>(std::min<unsigned long long>(k, kMaxActionGroups));
 }
 
 // The channels a program names statically: the string-literal first argument of each (msg-send
@@ -4158,6 +4162,8 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
           return held ? held->count(n) != 0 : held_alone(n);
         if (!who.local() && !core_names().count(n) && !sandbox_verb_allowed(who, n) &&
             has_function(n))
+          return false;
+        if (!who.local() && n == "spawn-isolated") // refused in a sandbox (sandbox_env, S3d.2)
           return false;
         return has(n);
       },
@@ -11370,6 +11376,12 @@ void Runtime::Impl::ensure_placement(bool submitting) {
         // row 23): the constructor registers it with the app's router, so a message sent on one
         // from another group comes here.
         o.channel_prefixes = {prefix};
+        // With action groups (S3d), one host family: their programs step at once and write one
+        // subtree, so a host_proxied body of any of them (a raw tree walk, a raw pointer into
+        // the document scope) runs only while none of them steps (td 4.9; exec_pool.h).
+        const std::shared_ptr<const void> family =
+            actions_wanted > 0 ? std::make_shared<const int>(0) : nullptr;
+        o.host_family = family;
         group_ = std::make_unique<se::exec_group>(std::move(o));
         frame_handle_ = app.register_frame_group(*group_);
         // Its action groups (S3d): its options with no prefix, so the prefix's home stays group_,
@@ -11381,6 +11393,7 @@ void Runtime::Impl::ensure_placement(bool submitting) {
           a.affinity = affinity;
           a.app = &app;
           a.island = false;
+          a.host_family = family;
           auto ag = std::make_unique<ActionGroup>();
           ag->group = std::make_unique<se::exec_group>(std::move(a));
           ag->frame_handle = app.register_frame_group(*ag->group);
@@ -11694,7 +11707,10 @@ Runtime::Impl::make_action_context(const std::string &scope_prefix,
                                    std::optional<double> lock_default_timeout,
                                    cvc::state_exec::exec_group *in) {
   namespace se = cvc::state_exec;
-  ensure_placement(/*submitting=*/true); // decided already when `in` is given: it moves nothing
+  // Not again when `in` is given: submit_action placed the document and chose `in` from it, and a
+  // second decision (a provider registered meanwhile) could retire `in` (S3d.R3a m3).
+  if (!in)
+    ensure_placement(/*submitting=*/true);
   assert(!in || (group_for(&in->sched()) == in && in != group_.get()));
   se::exec_group *const group = in ? in : group_.get();
   se::async_scheduler &sched = group ? group->sched() : app.exec_scheduler();

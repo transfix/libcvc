@@ -16054,7 +16054,11 @@ TEST(AriadneFrames, AR05_ParallelActions) {
   ASSERT_TRUE(shell.opened());
   ASSERT_EQ(rt.isolated_group(), group) << "opening the mounts moved the document";
   const std::thread::id frame_thread = std::this_thread::get_id();
-  const int spin = s1b_under_sanitizer() ? 300 : 3000;
+#ifdef NDEBUG
+  const int spin = s1b_under_sanitizer() ? 50 : 1000;
+#else
+  const int spin = 100; // a Debug build (coverage too) runs about 10x slower
+#endif
   int rounds = 0;
   bool spread = false;
   std::vector<std::string> how; // outlives every round's callbacks
@@ -16188,12 +16192,21 @@ TEST(AriadneIsolatedDocs, PA01_ASandboxCannotKillAcrossGroups) {
 // PA-2 (S3d.1; td 4.5, 4.17): a Runtime torn down with actions running in its 4 action groups, each
 // with a fork and a spawned child, all parked: the pool's kill_owner and each group's kills and
 // reaps end every one before the contexts go (ASan), the directory names none of them after, and
-// no group of the document is left.
+// no group of the document is left. CVC_EXEC_FORCE_MOVE puts the groups on the workers, so the
+// spawns and forks (spawn_child, finish_context, the per-group records) run on two threads at once
+// (TSan). The pool's kill_owner reaches group 0 too: a process of the Runtime's owner there (a
+// sliced job's, say) is killed with the document when it has action groups (S3d.R3b M2).
 TEST(AriadneIsolatedDocs, PA02_TeardownWithActionGroups) {
   namespace se = cvc::state_exec;
+  isolated_env_var force("CVC_EXEC_FORCE_MOVE", "1"); // read when the pool is built, below
   cvc::app app;
   parallel_actions(app, 2, "4");
   std::vector<int> pids;
+  // A parked process of the Runtime's owner in group 0, its context outliving it.
+  se::memory_tracker g0_tracker;
+  se::intrinsics_context g0_ictx;
+  se::environment_ptr g0_env;
+  int g0_pid = -1;
   {
     Runtime rt(app, "docs.pa2");
     MockBackend mb;
@@ -16228,8 +16241,29 @@ TEST(AriadneIsolatedDocs, PA02_TeardownWithActionGroups) {
     }
     EXPECT_EQ(rt.isolated_group()->sched().list_processes().size(), 0u);
     EXPECT_EQ(se::detail::live_groups(app), 5u);
+    se::async_scheduler &g0 = app.exec_scheduler();
+    g0_ictx.sched = &g0;
+    g0_ictx.root = &cvc::state::instance(app);
+    g0_ictx.tracker = &g0_tracker;
+    g0_ictx.proc = se::make_process();
+    g0_ictx.proc->status = se::process_status::ready;
+    g0_env = se::builtins::make_default_environment();
+    se::register_intrinsics(g0_env, &g0_ictx);
+    se::execute_options o;
+    o.env = g0_env;
+    o.owner = rt.isolated_group()->opts().owner;
+    g0_pid = g0.execute(std::string("(while t (await #f))"), o); // a frame-waiter
+    isolated_frame(app, rt);
+    const auto parked0 = g0.get_process_info(g0_pid);
+    ASSERT_TRUE(parked0.has_value());
+    EXPECT_FALSE(se::is_finished(parked0->status)) << se::to_string(parked0->status);
   }
   EXPECT_EQ(se::detail::live_groups(app), 0u);
+  const auto g0_after = app.exec_scheduler().get_process_info(g0_pid);
+  ASSERT_TRUE(g0_after.has_value());
+  EXPECT_EQ(g0_after->status, se::process_status::killed)
+      << "the pool's kill_owner did not reach the owner's process in group 0";
+  app.exec_scheduler().reap(g0_pid);
   ASSERT_EQ(pids.size(), 24u);
   for (const int pid : pids)
     EXPECT_FALSE(app.exec_router().directory().find(pid).has_value())
@@ -16303,7 +16337,8 @@ TEST(AriadneIsolatedDocs, PA03_AMoveRetiresTheActionGroups) {
 
 // PA-4 (S3d.1): with parallel_actions unset, 0 (the default), or not a whole number of at least 1,
 // an isolated document has no action group and runs its actions in its own group, as before; a
-// host-affinity document and a group-0 one get none at any setting.
+// whole number past 64 counts as 64; a host-affinity document and a group-0 one get none at any
+// setting.
 TEST(AriadneIsolatedDocs, PA04_ZeroIsToday) {
   namespace se = cvc::state_exec;
   for (const char *setting : {"", "0", "-2", "two", "1.5"}) {
@@ -16329,6 +16364,19 @@ TEST(AriadneIsolatedDocs, PA04_ZeroIsToday) {
     ASSERT_FALSE(isolated_value(app, "docs.pa4.pid").empty());
     EXPECT_TRUE(g->sched().get_process_info(std::stoi(isolated_value(app, "docs.pa4.pid"))))
         << "the action did not run in the document's group";
+  }
+  // A whole number past 64, past any integer included, counts as 64.
+  for (const char *setting : {"100", "99999999999999999999999999"}) {
+    SCOPED_TRACE(std::string("parallel_actions: ") + setting);
+    cvc::app app;
+    parallel_actions(app, 0, setting);
+    Runtime rt(app, "docs.pa4m");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({}, {}, true, true);
+    rt.set_root(group({text("many")}));
+    ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+    EXPECT_EQ(rt.action_groups().size(), 64u);
   }
   { // a host-affinity document
     cvc::app app;
@@ -16359,8 +16407,9 @@ TEST(AriadneIsolatedDocs, PA04_ZeroIsToday) {
 }
 
 // PA-5 (S3d.2, S3-Q11): a sandboxed principal's spawn-isolated raises PermissionError, naming the
-// sandbox, and has? does not see it; a local program's is not refused by the sandbox (until S3b
-// binds the intrinsic it is unbound, a NameError).
+// sandbox, and has? does not see it, in a program and in its init: (S3d.R3b M4: there has? answers
+// a core name live, which spawn-isolated becomes in S3b); a local program's is not refused by the
+// sandbox (until S3b binds the intrinsic it is unbound, a NameError).
 TEST(AriadneIsolatedDocs, PA05_SandboxRefusesSpawnIsolated) {
   if (!have_yaml())
     GTEST_SKIP() << "libcvc built without yaml-cpp";
@@ -16382,6 +16431,16 @@ TEST(AriadneIsolatedDocs, PA05_SandboxRefusesSpawnIsolated) {
   EXPECT_EQ(peek(app, "docs.pa5.includes.sbx.has"), "no");
   EXPECT_EQ(loc.find("PermissionError"), std::string::npos) << loc;
   EXPECT_EQ(doc.find("PermissionError"), std::string::npos) << doc;
+  // A sandboxed entry's init: (the init lane's own has?).
+  const fs::path init_doc =
+      write_doc(shell.dir, "init.ari", R"(meta: { name: Init, min_libcvc: "0.0.0" }
+init: (state-set "init_has" (if (has? "spawn-isolated") "yes" "no"))
+root:
+  - text: init
+)");
+  cvc::state::instance(app)("docs.pa5.apps.sbi.uri").value(init_doc.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return !peek(app, "docs.pa5.includes.sbi.init_has").empty(); }));
+  EXPECT_EQ(peek(app, "docs.pa5.includes.sbi.init_has"), "no");
 }
 
 // PA-6 (S3d.1): a stream an action opened in an action group posts there; when the document turns
@@ -16449,4 +16508,308 @@ TEST(AriadneIsolatedDocs, PA06_AStreamOpenedInAnActionGroup) {
         << "the producer's post after the move never reached the resident in group 0";
   }
   EXPECT_EQ(se::detail::live_groups(app), 0u);
+}
+
+// PA-7 (S3d.1; S3d.R3b M5): Quit of a load:ed document's application stops its action where it
+// runs, in an action group: quit_app kills each action on its own scheduler.
+TEST(AriadneIsolatedDocs, PA07_QuitKillsAnActionInAnActionGroup) {
+  cvc::app app;
+  parallel_actions(app, 0, "2");
+  Runtime rt(app, "ui.pa7");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, /*strict=*/true, /*quiet=*/true);
+  Widget frag = group({menubar({menu("Mesh", {menu_action("Remesh", R"S((begin
+                                    (state-set "remeshed" "started") (sleep 600)
+                                    (state-set "remeshed" "done")))S")})}),
+                       window_with_id("FE", "fe", true)});
+  Widget m = group({frag});
+  m.scope = "includes.fe_lab";
+  m.app_name = "FE Lab";
+  rt.set_root(group({menubar({menu("File", {})}), m}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.action_groups().size(), 2u);
+  const auto frames_until = [&](auto pred) {
+    for (int frame = 0; frame < 200 && !pred(); ++frame) {
+      rt.render();
+      isolated_frame(app, rt);
+    }
+    return pred();
+  };
+  const auto in_action_groups = [&] {
+    int n = 0;
+    for (cvc::state_exec::exec_group *g : rt.action_groups())
+      n += g->sched().process_count();
+    return n;
+  };
+  mb.pick = "Remesh";
+  rt.render();
+  isolated_frame(app, rt);
+  mb.pick.clear();
+  ASSERT_TRUE(frames_until(
+      [&] { return isolated_value(app, "ui.pa7.includes.fe_lab.remeshed") == "started"; }));
+  EXPECT_EQ(in_action_groups(), 1) << "the Remesh action, asleep, in an action group";
+  EXPECT_EQ(rt.isolated_group()->sched().process_count(), 0);
+  mb.pick = "Quit FE Lab";
+  rt.render();
+  isolated_frame(app, rt);
+  mb.pick.clear();
+  EXPECT_TRUE(frames_until([&] { return in_action_groups() == 0; }))
+      << "Quit left the action running in its action group";
+  EXPECT_EQ(isolated_value(app, "ui.pa7.includes.fe_lab.remeshed"), "started");
+}
+
+// PA-8 (S3d.1; S3d.R3b M5): a sandboxed principal's action stays in the document's group though no
+// mounts: entry covers its scope (place_action's principal rule alone): the document's own scope,
+// recorded as a remote principal.
+TEST(AriadneIsolatedDocs, PA08_ASandboxedScopesActionStaysInTheDocumentsGroup) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  parallel_actions(app, 0, "2");
+  ScopePrincipal who;
+  who.principal = "remote:https://pa8.test";
+  ASSERT_EQ(set_scope_principal(app, "docs.pa8", who), "");
+  {
+    Runtime rt(app, "docs.pa8");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({}, {}, true, true);
+    rt.set_root(group({text("pa8")}));
+    se::exec_group *g = rt.isolated_group();
+    ASSERT_NE(g, nullptr) << rt.isolation_reason();
+    ASSERT_EQ(rt.action_groups().size(), 2u);
+    rt.run_program("(begin (state-set \"p\" 1) (sleep 600))", [](const std::string &) {});
+    for (int f = 0; f < 50 && isolated_value(app, "docs.pa8.p").empty(); ++f)
+      isolated_frame(app, rt);
+    ASSERT_EQ(isolated_value(app, "docs.pa8.p"), "1");
+    EXPECT_EQ(g->sched().process_count(), 1) << "the sandboxed action left the document's group";
+    for (se::exec_group *a : rt.action_groups())
+      EXPECT_EQ(a->sched().process_count(), 0) << a->opts().name;
+  }
+  clear_scope_principal(app, "docs.pa8");
+}
+
+// PA-9 (S3d.R3a M1; exec_group::options::host_family): a document's host_proxied bodies never run
+// beside a step of its groups. With 3 action groups on the workers (CVC_EXEC_FORCE_MOVE), some
+// actions call an `any` probe whose step raises a counter while it runs, and others call a
+// host_proxied probe whose body samples the counter: parked calls, calls inside a native's callback
+// (collections.map: they cannot park, so a worker waits for its body, or the frame's caller waits
+// for the family), from steps the workers and the caller pump. Every body sees the counter at 0.
+// Before the host family a body ran once its own group's pump ended, beside its siblings' steps.
+TEST(AriadneIsolatedDocs, PA09_HostBodiesNeverRunBesideTheDocumentsSteps) {
+  namespace se = cvc::state_exec;
+  isolated_env_var force("CVC_EXEC_FORCE_MOVE", "1"); // read when the pool is built, below
+  cvc::app app;
+  const unsigned workers = parallel_actions(app, 4, "3");
+  cvc::state::instance(app)("ariadne.limits.action_max_steps").value(std::string("0"));
+  auto in_step = std::make_shared<std::atomic<int>>(0);
+  auto overlaps = std::make_shared<std::atomic<int>>(0);
+  auto bodies = std::make_shared<std::atomic<int>>(0);
+  register_action_intrinsics(
+      app,
+      [in_step](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+        se::builtins::register_fn(env, "pa9-step",
+                                  [in_step](std::span<const se::value_t>) -> se::value_t {
+                                    in_step->fetch_add(1);
+                                    volatile int sink = 0;
+                                    for (int k = 0; k < 2000; ++k)
+                                      sink = sink + k;
+                                    in_step->fetch_sub(1);
+                                    return se::value_t(std::monostate{});
+                                  });
+      },
+      se::provider_affinity::any);
+  register_action_intrinsics(
+      app,
+      [in_step, overlaps, bodies](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+        se::builtins::register_fn(
+            env, "pa9-host",
+            [in_step, overlaps, bodies](std::span<const se::value_t>) -> se::value_t {
+              bodies->fetch_add(1);
+              for (int k = 0; k < 200; ++k) {
+                if (in_step->load() > 0) {
+                  overlaps->fetch_add(1);
+                  break;
+                }
+                volatile int sink = k;
+                (void)sink;
+              }
+              return se::value_t(std::monostate{});
+            });
+      },
+      se::provider_affinity::host_proxied);
+  Runtime rt(app, "docs.pa9");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, true, true);
+  rt.set_root(group({text("pa9")}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.action_groups().size(), 3u);
+  const int steps = s1b_under_sanitizer() ? 40 : 200;
+  constexpr int kRounds = 15;
+  int expected = 0;
+  for (int round = 0; round < kRounds; ++round) {
+    auto left = std::make_shared<int>(0);
+    const auto done = [left](const std::string &) { --*left; };
+    for (int i = 0; i < 3; ++i) {
+      ++*left;
+      rt.run_program("(begin (set i 0) (while (< i " + std::to_string(steps) +
+                         ") (begin (pa9-step) (set i (+ i 1)))))",
+                     done);
+    }
+    for (int i = 0; i < 2; ++i) {
+      ++*left;
+      rt.run_program("(begin (pa9-host) (pa9-host))", done);
+    }
+    ++*left;
+    rt.run_program("(collections.map (list 1 2) (lambda (x) (pa9-host)))", done);
+    expected += 6;
+    ASSERT_TRUE(frames_until([&] { isolated_frame(app, rt); }, [&] { return *left == 0; }))
+        << "round " << round << ": an action never ended";
+  }
+  std::printf("PA-9: %d host bodies at %u workers, %d beside a step of the document\n",
+              bodies->load(), workers, overlaps->load());
+  EXPECT_EQ(bodies->load(), expected);
+  EXPECT_EQ(overlaps->load(), 0) << "a host body ran beside a step of the document's groups";
+}
+
+// PA-10 (S3d.R3a M2): (stream-info) and (stream-close) of one stream from two action groups at
+// once: the info holds its stream while the close drops it from the table (no use after free: ASan,
+// TSan), and both end.
+TEST(AriadneIsolatedDocs, PA10_StreamInfoAndCloseFromTwoActionGroups) {
+  isolated_env_var force("CVC_EXEC_FORCE_MOVE", "1"); // read when the pool is built, below
+  cvc::app app;
+  parallel_actions(app, 2, "2");
+  cvc::state::instance(app)("ariadne.limits.action_max_steps").value(std::string("0"));
+  register_stream_intrinsics(app);
+  Runtime rt(app, "docs.pa10");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, true, true);
+  rt.set_root(group({text("pa10")}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.action_groups().size(), 2u);
+  const int infos = s1b_under_sanitizer() ? 60 : 300;
+  for (int round = 0; round < 12; ++round) {
+    const std::string id = "pa10cam" + std::to_string(round);
+    std::string opened = "pending";
+    rt.run_program("(state-set \"tok\" (get-attr (stream-open (dict \"id\" \"" + id +
+                       "\" \"w\" 4 \"h\" 2 \"heartbeat_hz\" 0)) \"token\"))",
+                   [&](const std::string &h) { opened = h; });
+    ASSERT_TRUE(
+        frames_until([&] { isolated_frame(app, rt); }, [&] { return opened != "pending"; }));
+    ASSERT_EQ(opened, "");
+    const std::string tok = isolated_value(app, "docs.pa10.tok");
+    ASSERT_FALSE(tok.empty());
+    std::string info = "pending", closed = "pending";
+    rt.run_program("(begin (set i 0) (while (< i " + std::to_string(infos) +
+                       ") (begin (stream-info \"" + tok + "\") (set i (+ i 1)))))",
+                   [&](const std::string &h) { info = h; });
+    rt.run_program("(begin (set i 0) (while (< i 30) (set i (+ i 1))) (stream-close \"" + tok +
+                       "\"))",
+                   [&](const std::string &h) { closed = h; });
+    ASSERT_TRUE(frames_until([&] { isolated_frame(app, rt); },
+                             [&] { return info != "pending" && closed != "pending"; }));
+    EXPECT_EQ(info, "") << "round " << round;
+    EXPECT_EQ(closed, "") << "round " << round;
+  }
+}
+
+// PA-11 (S3d.R3b M3): AppRuntime::idle() counts a message still in a group's ingress once the
+// document has action groups: an action in the action group sends on a channel its resident waits
+// on in the document's group; after that frame the send waits in the document group's ingress (at
+// threads 0 the groups are pumped in creation order), and idle() says so until it is delivered.
+TEST(AriadneIsolatedDocs, PA11_IdleSeesAMessageBetweenGroups) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  parallel_actions(app, 0, "1");
+  TempDocs paths;
+  const std::string path = paths.write(
+      "pa11", std::string(kS1bMeta) + "channels:\n"
+                                      "  - box\n"
+                                      "on_tick: |\n"
+                                      "  (state-set \"got\" (get-attr (msg-recv \"box\") "
+                                      "\"payload\"))\n"
+                                      "root:\n"
+                                      "  - text: pa11\n");
+  MockBackend mb;
+  AppRuntime art(app, "docs.pa11");
+  art.set_backend(mb);
+  art.load(path);
+  ASSERT_NE(art.runtime().isolated_group(), nullptr) << art.runtime().isolation_reason();
+  ASSERT_EQ(art.runtime().action_groups().size(), 1u);
+  for (int f = 0; f < 3; ++f)
+    s3d_frame(app, art); // the resident starts and waits on box
+  std::string sent = "pending";
+  art.run_program("(msg-send \"box\" \"x\")", [&](const std::string &h) { sent = h; });
+  s3d_frame(app, art);
+  ASSERT_EQ(sent, "");
+  ASSERT_TRUE(found_value(app, "docs.pa11.got").empty())
+      << "delivered in the frame it was sent: the groups were not pumped in creation order";
+  EXPECT_FALSE(art.idle()) << "idle() missed the message waiting in the document group's ingress";
+  EXPECT_TRUE(frames_until([&] { s3d_frame(app, art); },
+                           [&] { return found_value(app, "docs.pa11.got") == "x"; }));
+}
+
+// PA-12 (S3d.R3a m3): a placement decided again between submit_action's choice of an action group
+// and the action's context does not strand the action. A host handler, run in the drain before the
+// program, registers a provider, so submit_action's ensure_placement decides again; its probe runs
+// an `any` provider that registers a host_only one then, which a second decision would see (the
+// document becomes `host`, its action groups retired). The action must run where it was placed:
+// its write lands and its caller is told only after. Before the fix, make_action_context decided
+// again, so a Debug build aborted on its assertion and a Release build ran the action in a retired,
+// unpumped group, and told the caller it completed.
+TEST(AriadneIsolatedDocs, PA12_ASecondDecisionDoesNotStrandAPlacedAction) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  parallel_actions(app, 0, "1");
+  auto armed = std::make_shared<std::atomic<bool>>(false);
+  register_action_intrinsics(
+      app,
+      [&app, armed](std::shared_ptr<se::environment>, se::intrinsics_context &) {
+        if (armed->exchange(false))
+          register_action_intrinsics(
+              app,
+              [](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+                se::builtins::register_fn(env, "pa12-host-only",
+                                          [](std::span<const se::value_t>) -> se::value_t {
+                                            return se::value_t(std::monostate{});
+                                          });
+              },
+              se::provider_affinity::host_only);
+      },
+      se::provider_affinity::any);
+  Runtime rt(app, "docs.pa12");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, true, true);
+  rt.on("pa12-register", [&app, armed] {
+    armed->store(true);
+    register_action_intrinsics( // moves the providers' generation: the next submission decides
+        app, [](std::shared_ptr<se::environment>, se::intrinsics_context &) {},
+        se::provider_affinity::any);
+  });
+  rt.set_root(
+      group({menubar({menu("Test", {menu_action("Register", "pa12-register")})}), text("pa12")}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.action_groups().size(), 1u);
+  for (int f = 0; f < 2; ++f) { // decided again with nothing running: still `any`, one group
+    rt.render();
+    isolated_frame(app, rt);
+  }
+  ASSERT_EQ(rt.action_groups().size(), 1u);
+  std::string how = "pending", at_done;
+  mb.pick = "Register";
+  rt.render(); // queues the handler's event
+  mb.pick.clear();
+  rt.run_program("(state-set \"w\" 1)", [&](const std::string &h) {
+    how = h;
+    at_done = isolated_value(app, "docs.pa12.w");
+  });
+  for (int f = 0; f < 20 && how == "pending"; ++f)
+    isolated_frame(app, rt);
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(at_done, "1") << "the caller was told before the action's write";
+  EXPECT_EQ(isolated_value(app, "docs.pa12.w"), "1") << "the action never ran";
 }

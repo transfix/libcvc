@@ -3302,7 +3302,9 @@ jobs:
       # Stage 3's S3d required lines (the matrix's `required` format), the same in every leg: the
       # router's non-island groups (RT-3), Ariadne's parallel actions on workers (AR-5), and its
       # action groups' sandbox, teardown, moves, default and streams (PA-1..PA-6; S3.md section
-      # 4). A case added to them adds its line.
+      # 4), with the review's cases: Quit, a sandboxed scope, host bodies apart from the
+      # document's steps, streams from two groups, idle(), a placement decided again
+      # (PA-7..PA-12). A case added to them adds its line.
       SAN_REQUIRED_S3D: |
         state_exec_router_test: OK ] Router.RT03_NonIslandGroups
         ariadne_runtime_test: OK ] AriadneFrames.AR05_ParallelActions
@@ -3312,6 +3314,12 @@ jobs:
         ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA04_ZeroIsToday
         ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA05_SandboxRefusesSpawnIsolated
         ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA06_AStreamOpenedInAnActionGroup
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA07_QuitKillsAnActionInAnActionGroup
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA08_ASandboxedScopesActionStaysInTheDocumentsGroup
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA09_HostBodiesNeverRunBesideTheDocumentsSteps
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA10_StreamInfoAndCloseFromTwoActionGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA11_IdleSeesAMessageBetweenGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA12_ASecondDecisionDoesNotStrandAPlacedAction
       # ^ SAN_REQUIRED_S3D ends here (no comment line inside it).
       # The connection engine's (cvc/net/net_engine.h, ARIADNE_NET_ENGINE.md N1, N3) required
       # lines, in every leg: its I/O threads take commands from the test's thread and post events

@@ -1915,6 +1915,17 @@ The tree is the one mutable structure all groups share. Stage 0 made the DSL's u
 | `host_proxied` | installed as it is | installed as a wrapper. On the `pump_all`'s caller, at threads 0, or with no `pump_all` active, the body runs inline, as today. On a worker the process parks through `begin_external`, and the body goes onto the call's host-call queue with copies of its arguments (a share-mode copy, made as the process's deep-data work when one is compound); the caller runs it once the group's pump has ended, and the result comes back as a completion at the group's next pump. For an attached group (Stage 2) the queue is its attaching thread's, below |
 | `host_only` (`register_action_intrinsics`'s kind when given none) | installed as it is | not installed: a call is a NameError at any thread count, never a race, and `has?` does not see it. A document whose env would hold one is `affinity::host` (4.12) |
 
+**Host families** (Stage 3, built in S3d; `exec_group::options::host_family`). Groups given one
+token are a family: in a `pump_all` with workers, a body of one runs only while no group of the
+family is being stepped (its pump over, or its worker blocked on a body it queued), and no group of
+the family starts a pump while one runs, so a body never runs beside a step of its family, as the
+rule above has it for its own group. The caller pumping a family's group queues its bodies too (the
+process parks as on a worker), and at a call that cannot park waits for the family to stop
+stepping before it runs the body. Ariadne gives one token to an isolated document's group and its
+action groups (4.12), whose steps write one subtree while the bodies (raster mirrors, the `data-*`
+and `app-*` verbs) walk it unpinned and use the document scope's raw pointers. No token: the rule
+above alone. An attached group ignores it (`exec_pool.h`, `run_on_host`).
+
 - **Ariadne's providers** (built in Stage 1b, S1-Q7, S1.9). `register_action_intrinsics(app,
   provider, affinity)` (`ariadne.h`) adds a provider of the program lanes' natives with its kind
   to the app's own list; the forms without a kind register it `host_only`.
@@ -2880,10 +2891,16 @@ and 9.1).
   - **Host verbs.** Stream verbs are `any` already, and a stream posts to the group it was opened
     in, so nothing is reclassified: a `host_proxied` verb an action calls in an action group runs on
     the host thread (AR-5), and a `host_only` one makes the document `host`, without action groups.
+    The document's group and its action groups are one host family (4.9), so a body never runs
+    beside a step of any of them (PA-9). The document's stream table holds its streams shared, so
+    a `(stream-info)` in one group keeps its stream while a `(stream-close)` in another drops it
+    (PA-10).
   - **Teardown** (`~Impl`), in order: `refuse_if_held` for the document's group and each action
     group; `doc_scope_.clear()`; with action groups, `pool.kill_owner(owner)` once (a
     `std::logic_error` inside a pump is logged, and the per-group kills do it); kills and reaps on
     each scheduler; the frame handles; the action groups; the document's group; retired groups.
+    That `kill_owner` reaches group 0 as well: a process of the Runtime's owner there (a sliced job
+    an action started) ends with the document when it has action groups, and runs on without them.
   - **A move** kills and reaps in every group, re-points the streams opened in action groups with
     the document's (or closes them), and retires the action groups with the document's group: they
     leave the router at once and are destroyed at a later `drain_begin` once their kernels end.
@@ -2891,9 +2908,11 @@ and 9.1).
     lists them (it decides nothing).
   - **Costs:** actions from one frame may run at the same time, so their state writes within a
     frame are in no fixed order (5 item 15); a message an action sends to a document channel
-    arrives at the document group's next drain, possibly a frame later; `(ps)` in a resident misses
-    processes in action groups until S2c's merged `ps` (`components/processes.ari`); an idle action
-    group costs one check per frame pump.
+    arrives at the document group's next drain, possibly a frame later, and one between two actions
+    takes two hops; `(msg-pending)` of a document channel gives 0 in an action group; `(ps)` in a
+    resident misses processes in action groups until S2c's merged `ps`
+    (`components/processes.ari`), and `(set-priority)`/`(get-priority)` of a pid in another of the
+    document's groups give `#f`/nil; an idle action group costs one check per frame pump.
   - **Always, whatever the setting** (S3d.2): a sandboxed program's `kill`, `pause` and `resume`
     answer `#f` for a pid its own scheduler does not have (they used to post it to the group the
     directory had it in for the Runtime's owner, which every action group shares), and a sandboxed
@@ -4737,8 +4756,13 @@ reaches group 0, and RT-1 still holds without one; 4.6); and S3.md's PA-1..PA-6,
 from 8.2's PA-1, in `ariadne_runtime_test`'s `AriadneIsolatedDocs`:
 `PA01_ASandboxCannotKillAcrossGroups`, `PA02_TeardownWithActionGroups`,
 `PA03_AMoveRetiresTheActionGroups`, `PA04_ZeroIsToday`, `PA05_SandboxRefusesSpawnIsolated` and
-`PA06_AStreamOpenedInAnActionGroup`. All eight are required lines in every sanitizer leg
-(`SAN_REQUIRED_S3D`).
+`PA06_AStreamOpenedInAnActionGroup`; then the R3 reviews' PA-7..PA-12:
+`PA07_QuitKillsAnActionInAnActionGroup`, `PA08_ASandboxedScopesActionStaysInTheDocumentsGroup`,
+`PA09_HostBodiesNeverRunBesideTheDocumentsSteps` (the host family, 4.9: a body that samples a
+counter its family's steps raise sees it at 0, parked calls and calls that cannot park included),
+`PA10_StreamInfoAndCloseFromTwoActionGroups`, `PA11_IdleSeesAMessageBetweenGroups` and
+`PA12_ASecondDecisionDoesNotStrandAPlacedAction`. All fourteen are required lines in every
+sanitizer leg (`SAN_REQUIRED_S3D`).
 
 ### 8.7 Sanitizers (TS)
 
