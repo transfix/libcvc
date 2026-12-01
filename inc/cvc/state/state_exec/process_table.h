@@ -121,6 +121,8 @@ public:
     run_level_ = no_run;
   }
   bool preempted() const noexcept { return preempted_; }
+  /// Stage 3: the process a run is running (begin_run), or null (a move refuses it, S3-Q7).
+  const process *runner() const noexcept { return runner_; }
 
   std::size_t runnable_count() const { return queued_; }
   /// Stage 2 (S2a, S2-Q4, S2-Q13): the best (lowest) effective priority among the ready and
@@ -202,10 +204,15 @@ private:
   level *level_for(int key, bool create);
   level *first_nonempty();
   std::uint32_t kth(const level &l, std::uint32_t k) const;
+  // The queued processes of `l` in the slots before `slot` (Stage 3: insert_ordered's rr shift).
+  std::uint32_t rank(const level &l, std::uint32_t slot) const;
   void fen_add(level &l, std::uint32_t slot, std::int32_t delta);
   void assign_slot(process &p, const process_ptr *pp);
   void release_slot(process &p);
-  void regrow();
+  // With `add` (insert_ordered's newcomer), it goes in at its pid's place, and no level goes.
+  void regrow(const process_ptr *add = nullptr);
+  // The tree size regrow gives `live` slots.
+  static std::uint32_t cap_for(std::uint32_t live);
   void enqueue(process &p, int key);
   void dequeue(process &p);
   void add_receiver(process &p);

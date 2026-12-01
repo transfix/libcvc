@@ -4088,3 +4088,260 @@ TYPED_TEST(HazardsWatchRoot, HZ07c_AnUnchrootedWatchSetsTheRootAndPollsAreGatedP
     EXPECT_TRUE(step_until(sched, [&] { return sched.get_result(doc.pid).has_value(); }));
   }
 }
+
+// --- S3a (T) ---
+
+// Stage 3 (S3-Q6; S3.md S3a.2): process_table::detach takes a live process out of every index,
+// and insert_ordered puts one in at its pid's place, whatever pid it brings (a spawn entry's drawn
+// pid, an adopted process). check() holds after any sequence of them, the pick order stays pid
+// order, and the round-robin index moves past an insert before the next pick.
+
+namespace {
+
+process_ptr s3a_proc(int pid, process_status st = process_status::ready, int priority = 0) {
+  auto p = make_process();
+  p->pid = pid;
+  p->status = st;
+  p->priority = priority;
+  return p;
+}
+
+// The runnable pids of the table's best level, in pid order (a round-robin cycle's visits).
+std::vector<int> s3a_best_runnable(const detail::process_table &table, bool by_priority) {
+  std::vector<std::pair<int, int>> run; // (priority, pid)
+  for (const auto &[pid, p] : table.all())
+    if (p->status == process_status::ready || p->status == process_status::running)
+      run.emplace_back(by_priority ? p->effective_priority() : 0, pid);
+  std::sort(run.begin(), run.end());
+  std::vector<int> out;
+  for (const auto &[prio, pid] : run)
+    if (prio == run.front().first)
+      out.push_back(pid);
+  return out;
+}
+
+} // namespace
+
+TEST(ProcessTableS3a, DetachTakesALiveProcessOutOfEveryIndex) {
+  detail::process_table table;
+  const auto t0 = std::chrono::steady_clock::now();
+  table.insert(s3a_proc(1));
+  auto sleeper = s3a_proc(2, process_status::waiting);
+  sleeper->wake_time = t0 + std::chrono::seconds(5);
+  table.insert(std::move(sleeper));
+  auto receiver = s3a_proc(3, process_status::waiting);
+  receiver->recv_path = "chan";
+  receiver->recv_deadline = t0 + std::chrono::seconds(5);
+  table.insert(std::move(receiver));
+  auto framer = s3a_proc(4, process_status::waiting);
+  framer->awaiting_frame = true;
+  table.insert(std::move(framer));
+  auto watcher = s3a_proc(5);
+  watcher->watch_handlers[1] = {};
+  table.insert(std::move(watcher));
+  table.insert(lock_waiter(6, t0 + std::chrono::seconds(5)));
+  table.insert(s3a_proc(7, process_status::paused));
+  table.insert(s3a_proc(8, process_status::killed));
+  ASSERT_TRUE(table.check());
+  EXPECT_EQ(table.runnable_count(), 2u);
+  EXPECT_EQ(table.sleeping_count(), 1u);
+  EXPECT_EQ(table.receiving_count(), 1u);
+  EXPECT_EQ(table.awaiting_count(), 1u);
+  EXPECT_EQ(table.watchers().size(), 1u);
+  EXPECT_EQ(table.lock_waiting_count(), 1u);
+  EXPECT_EQ(table.timed_count(), 3u);
+
+  EXPECT_EQ(table.detach(99), nullptr); // unknown
+  EXPECT_EQ(table.detach(8), nullptr);  // ended: erase's, not detach's
+  std::vector<process_ptr> out;
+  for (int pid = 1; pid <= 7; ++pid) {
+    const std::uint64_t gen = table.generation();
+    process_ptr p = table.detach(pid);
+    ASSERT_TRUE(p) << pid;
+    EXPECT_EQ(p->pid, pid);
+    EXPECT_GT(table.generation(), gen) << pid;
+    EXPECT_EQ(p->table.slot, process::table_entry::none) << pid;
+    EXPECT_FALSE(p->table.queued || p->table.timer || p->table.sleeping) << pid;
+    EXPECT_EQ(table.find(pid), nullptr) << pid;
+    ASSERT_TRUE(table.check()) << pid;
+    out.push_back(std::move(p));
+  }
+  EXPECT_EQ(table.size(), 1u); // the ended one
+  EXPECT_EQ(table.runnable_count(), 0u);
+  EXPECT_EQ(table.sleeping_count(), 0u);
+  EXPECT_EQ(table.receiving_count(), 0u);
+  EXPECT_EQ(table.awaiting_count(), 0u);
+  EXPECT_TRUE(table.watchers().empty());
+  EXPECT_EQ(table.lock_waiting_count(), 0u);
+  EXPECT_EQ(table.timed_count(), 0u);
+  EXPECT_FALSE(table.next_timer().has_value()); // the detached ones' timer entries are stale
+
+  // Back in, highest first (each below the ones in already): every index as before.
+  for (auto it = out.rbegin(); it != out.rend(); ++it) {
+    table.insert_ordered(std::move(*it));
+    ASSERT_TRUE(table.check());
+  }
+  EXPECT_EQ(table.runnable_count(), 2u);
+  EXPECT_EQ(table.sleeping_count(), 1u);
+  EXPECT_EQ(table.receiving_count(), 1u);
+  EXPECT_EQ(table.awaiting_count(), 1u);
+  EXPECT_EQ(table.watchers().size(), 1u);
+  EXPECT_EQ(table.lock_waiting_count(), 1u);
+  EXPECT_EQ(table.timed_count(), 3u);
+  EXPECT_EQ(table.next_timer(), t0 + std::chrono::seconds(5));
+  int rr = 0;
+  EXPECT_EQ((*table.pick_round_robin(rr))->pid, 1);
+  EXPECT_EQ((*table.pick_round_robin(rr))->pid, 5);
+  EXPECT_EQ((*table.pick_round_robin(rr))->pid, 1);
+}
+
+TEST(ProcessTableS3a, TheRoundRobinIndexMovesPastAnInsertBeforeTheNextPick) {
+  detail::process_table table;
+  for (const int pid : {10, 20, 30, 40})
+    table.insert(s3a_proc(pid));
+  int rr = 0;
+  EXPECT_EQ((*table.pick_round_robin(rr))->pid, 10);
+  EXPECT_EQ((*table.pick_round_robin(rr))->pid, 20);
+  table.insert_ordered(s3a_proc(15), &rr); // before the next pick (30)
+  table.insert_ordered(s3a_proc(35), &rr); // after it
+  ASSERT_TRUE(table.check());
+  std::vector<int> picks;
+  for (int i = 0; i < 7; ++i)
+    picks.push_back((*table.pick_round_robin(rr))->pid);
+  EXPECT_EQ(picks, (std::vector<int>{30, 35, 40, 10, 15, 20, 30}));
+  // At the next pick's place: still the one it would have been, the newcomer after it.
+  table.insert_ordered(s3a_proc(33), &rr); // next is 35
+  EXPECT_EQ((*table.pick_round_robin(rr))->pid, 35);
+  // An index past the count (processes ended since the last pick) is read as the pick reads it.
+  for (const int pid : {10, 15, 20})
+    table.set_status(*table.find(pid), process_status::terminated);
+  rr = 5; // 5 mod 4 runnable (30 33 35 40): the next pick is 33
+  table.insert_ordered(s3a_proc(12), &rr);
+  EXPECT_EQ((*table.pick_round_robin(rr))->pid, 33);
+  // A paused newcomer moves nothing; above every pid it is insert's append, an index in range
+  // untouched.
+  const int before = rr;
+  table.insert_ordered(s3a_proc(31, process_status::paused), &rr);
+  EXPECT_EQ(rr, before);
+  table.insert_ordered(s3a_proc(99), &rr);
+  EXPECT_EQ(rr, before);
+  // Appended with the index past the count: read mod the count first, so the next pick stays.
+  rr = 9; // 9 mod 6 runnable (12 30 33 35 40 99): the next pick is 35
+  table.insert_ordered(s3a_proc(120), &rr);
+  EXPECT_EQ((*table.pick_round_robin(rr))->pid, 35);
+  EXPECT_TRUE(table.check());
+}
+
+TEST(ProcessTableS3a, AnInsertAtAnotherPriorityLevelLeavesTheIndex) {
+  detail::process_table table(true);
+  for (const int pid : {10, 20, 30})
+    table.insert(s3a_proc(pid, process_status::ready, 0));
+  int rr = 0;
+  EXPECT_EQ((*table.pick_round_robin(rr))->pid, 10);
+  table.insert_ordered(s3a_proc(5, process_status::ready, 3), &rr); // a worse level
+  EXPECT_EQ(rr, 1);
+  EXPECT_EQ((*table.pick_round_robin(rr))->pid, 20);
+  table.insert_ordered(s3a_proc(15, process_status::ready, 0), &rr); // the best level, before 30
+  EXPECT_EQ((*table.pick_round_robin(rr))->pid, 30);
+  table.insert_ordered(s3a_proc(7, process_status::ready, -2), &rr); // a better level: next
+  EXPECT_EQ((*table.pick_first())->pid, 7);
+  EXPECT_EQ((*table.pick_round_robin(rr))->pid, 7);
+  EXPECT_TRUE(table.check());
+}
+
+// PT-1's shape (K writes PT-1 itself in state_exec_moves_test): 10^4 random inserts at drawn pids
+// among the live ones, mixed with detaches, status and priority changes and erases, under every
+// policy. check() holds after each; the pick under priority is the lowest pid of the best
+// priority; a round-robin cycle visits each of the best level's runnable processes once, in pid
+// order.
+TEST(ProcessTableS3a, RandomOrderedInsertsKeepPidOrder) {
+  for (const bool by_priority : {false, true}) {
+    SCOPED_TRACE(by_priority ? "by priority" : "round robin");
+    detail::process_table table(by_priority);
+    std::mt19937 rng(by_priority ? 31u : 7u);
+    std::set<int> used;
+    std::vector<process_ptr> detached;
+    int rr = 0;
+    const auto now = std::chrono::steady_clock::now();
+    int inserts = 0;
+    for (int op = 0; inserts < 10000; ++op) {
+      const int kind = static_cast<int>(rng() % 100);
+      std::vector<process *> all;
+      for (const auto &[pid, pp] : table.all())
+        all.push_back(pp.get());
+      std::sort(all.begin(), all.end(),
+                [](const process *a, const process *b) { return a->pid < b->pid; });
+      const bool grow = table.size() < 300; // keeps check()'s O(n) walks short
+      if (all.empty() || (kind < 40 && grow)) {
+        // A drawn pid (among the live ones, mostly), or a detached process coming back.
+        process_ptr p;
+        if (!detached.empty() && rng() % 4 == 0) {
+          p = std::move(detached.back());
+          detached.pop_back();
+        } else {
+          int pid = 0;
+          do
+            pid = 1 + static_cast<int>(rng() % 50000);
+          while (used.count(pid));
+          used.insert(pid);
+          p = s3a_proc(pid, rng() % 5 == 0 ? process_status::paused : process_status::ready,
+                       static_cast<int>(rng() % 3) - 1);
+          if (rng() % 6 == 0) {
+            p->status = process_status::waiting;
+            p->wake_time = now + std::chrono::milliseconds(rng() % 1000);
+          }
+        }
+        // Without the index now and then: the index's shift is the dedicated test's.
+        table.insert_ordered(std::move(p), rng() % 2 ? &rr : nullptr);
+        ++inserts;
+      } else if (kind < 55) {
+        process &p = *all[rng() % all.size()];
+        if (is_finished(p.status)) {
+          ASSERT_EQ(table.detach(p.pid), nullptr);
+          ASSERT_TRUE(table.erase(p.pid));
+        } else {
+          process_ptr out = table.detach(p.pid);
+          ASSERT_TRUE(out);
+          detached.push_back(std::move(out));
+        }
+      } else if (kind < 80) {
+        process &p = *all[rng() % all.size()];
+        if (is_finished(p.status))
+          continue;
+        const process_status st = kStatuses[rng() % std::size(kStatuses)];
+        p.wake_time.reset();
+        p.recv_path.reset();
+        p.recv_deadline.reset();
+        p.awaiting_frame = false;
+        if (st == process_status::waiting) {
+          if (rng() % 2)
+            p.recv_path = "chan." + std::to_string(rng() % 3);
+          else
+            p.awaiting_frame = true;
+        }
+        table.set_status(p, st);
+      } else if (kind < 88) {
+        process &p = *all[rng() % all.size()];
+        p.priority = static_cast<int>(rng() % 3) - 1;
+        table.update(p);
+      } else {
+        const std::vector<int> best = s3a_best_runnable(table, by_priority);
+        if (best.empty()) {
+          ASSERT_EQ(table.pick_first(), nullptr);
+          continue;
+        }
+        ASSERT_EQ((*table.pick_first())->pid, best.front()) << "op " << op;
+        // One cycle from wherever the index is: each once, in pid order, rotated.
+        std::vector<int> cycle;
+        for (std::size_t i = 0; i < best.size(); ++i)
+          cycle.push_back((*table.pick_round_robin(rr))->pid);
+        const auto first = std::find(best.begin(), best.end(), cycle.front());
+        ASSERT_NE(first, best.end()) << "op " << op;
+        std::vector<int> rotated(first, best.end());
+        rotated.insert(rotated.end(), best.begin(), first);
+        ASSERT_EQ(cycle, rotated) << "op " << op;
+      }
+      ASSERT_TRUE(table.check()) << "op " << op;
+    }
+  }
+}
