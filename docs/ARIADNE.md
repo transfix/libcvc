@@ -2701,7 +2701,8 @@ scene:
     An entity's keys are all written when it is listed, and again whenever the entities change
     (`rev`: a spawn, a placing, a removal). Between those, its pose, speed, books and command, the
     summary and the fleets' keys are written at the world's telemetry rate (`physics.telemetry_hz`,
-    above). The identity, `ids`, `count` and `rev` are never late.
+    above). The identity, `ids`, `count` and `rev` are never late, nor is what a fleet says
+    (`status`, `drives`, `planes`, `plans`): a change to one writes that fleet's keys at once.
   - **Intents.** Any entity can be steered from outside. A document, a script or a server writes
     its keys, and a C++ or Python host calls `WorldVehicles::set_intent` (`pycvc.WorldEntities`,
     below). Each navigator tick (0.06 s by default, `cvc::kSimTick`) reads them, and a change

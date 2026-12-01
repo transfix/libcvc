@@ -1049,6 +1049,9 @@ struct WorldVehicles::impl {
     fleet_plants plants;
     std::string base_plant, seen_plant;
     std::string metric = "policy", seen_metric;
+    // What its keys last said of it (status, drives, planes, plans; publish_groups): one changed
+    // writes its keys at once, not at the telemetry rate.
+    std::string said;
     bool summary() const { return start.keys != "all"; }
     std::string key(const std::string &plant) const { return plant + "/" + start.fleet; } // nav_ref
   };
@@ -2856,12 +2859,13 @@ struct WorldVehicles::impl {
         std::atomic_store(&book, std::shared_ptr<const pose_book>());
       return;
     }
-    const bool keys = with_keys && !vkey.empty() && root();
+    const bool keyed = !vkey.empty() && root();
+    const bool keys = with_keys && keyed;
     auto next = std::make_shared<pose_book>();
     const std::uint64_t tick = world->tick();
     std::string names;
     for (std::size_t gi = 0; gi < groups.size(); ++gi) {
-      const fleet_group &g = groups[gi];
+      fleet_group &g = groups[gi];
       names += (names.empty() ? "" : ",") + g.start.fleet;
       auto fp = std::make_shared<fleet_poses>();
       fp->tick = tick;
@@ -2895,8 +2899,20 @@ struct WorldVehicles::impl {
       }
       const fleet_poses &now = *fp;
       (*next)[g.start.fleet] = std::move(fp);
-      if (!keys)
+      if (!keyed)
         continue;
+      int planes = 0;
+      for (const auto &[k, nav] : fleets)
+        if (nav && nav->group == static_cast<int>(gi))
+          planes += nav->sim->planes() - (g.belief == "private" ? 1 : 0); // plane 0 unused
+      const char *plans = trained_metric(static_cast<int>(gi)) ? "trained" : "vehicle";
+      // What the fleet says changes with its keys and its loads, not with the steps: a change is
+      // written at once, between the rate's frames too.
+      const std::string said =
+          g.status + '\n' + g.drives + '\n' + std::to_string(planes) + '\n' + plans;
+      if (!keys && said == g.said)
+        continue;
+      g.said = said;
       const std::string at = vkey + ".fleets." + g.start.fleet + ".";
       put(at + "tick", std::to_string(tick));
       put(at + "bounds", placed ? num(now.min_x) + "," + num(now.min_y) + "," + num(now.max_x) +
@@ -2909,12 +2925,8 @@ struct WorldVehicles::impl {
       put(at + "seed", std::to_string(g.seed));
       put(at + "status", g.status);
       put(at + "drives", g.drives);
-      int planes = 0;
-      for (const auto &[k, nav] : fleets)
-        if (nav && nav->group == static_cast<int>(gi))
-          planes += nav->sim->planes() - (g.belief == "private" ? 1 : 0); // plane 0 unused
       put(at + "planes", std::to_string(planes));
-      put(at + "plans", trained_metric(static_cast<int>(gi)) ? "trained" : "vehicle");
+      put(at + "plans", plans);
     }
     if (keys)
       put(vkey + ".fleets.names", names);
