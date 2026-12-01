@@ -1,0 +1,1515 @@
+# Ariadne shell SH17: sandboxed applications in processes of their own
+
+*Design and plan, 2026-11-30, at master b02b33470. Joe approved its decisions (section 7) on
+2026-11-30, as recommended. Nothing in it is built. It is the "design
+of its own" that phase SH17 of [ARIADNE_SHELL.md](ARIADNE_SHELL.md) asks for ("the shell doc"
+below). Other short names: td = [STATE_EXEC_THREADED.md](../STATE_EXEC_THREADED.md), the guide =
+[STATE_EXEC_DEVELOPER_GUIDE.md](../STATE_EXEC_DEVELOPER_GUIDE.md), locks =
+[STATE_EXEC_LOCKS.md](../STATE_EXEC_LOCKS.md). Citations are `path:line` at b02b33470; implementers
+re-check each one before editing. Section 10 says how the facts were gathered and checked. The
+decisions are section 7. SH17-Q1 amended the premise of the shell doc's decision 13: read it
+first.*
+
+## 1. Goal
+
+**What SH12 leaves.** SH12 confines a sandboxed document (principal `file:` or `remote:`) at the
+level of the DSL and the host. Its host verbs are default-deny. It sees only its own files and
+origin and the formats the shipped documents load. It has its own budget and memory cap (shell doc
+4.12, *As built in SH12*). All of that still runs in the shell's process. A stranger's bytes or
+program can reach a memory bug in many places:
+
+- FFmpeg;
+- stb_image, libwebp and ImageMagick, which `decode_image` and `read_image` pick between;
+- Assimp, which reads `.glb`;
+- libcvc's OFF, RawIV, MRC and contour readers;
+- yaml-cpp;
+- the state_exec evaluator itself.
+
+Any such bug is a bug in the shell. The shell holds nicotina's credentials, the end-to-end keys,
+every other application's state and the user's files. The shell doc says it plainly: "a reader's
+memory bug is still the shell's (SH17)".
+
+**What SH17 adds.** Each sandboxed application runs in an OS process of its own, its *sandbox
+process*, which the OS confines:
+
+- no files, no network and no other processes;
+- its memory and CPU capped;
+- killable at any moment without harm to the shell.
+
+Its DSL processes run there, and its untrusted bytes are decoded there. It talks to the shell over
+a private pipe that carries the state transport's frames. The shell keeps everything a compromised
+sandbox process could abuse: the state tree of record, the credentials and keys, the network, the
+files, the audio device and the screen.
+
+**Rules.**
+
+1. **A document runs the same out of process as in.** Under its mount it finds the same keys,
+   verbs, errors and refusals that SH12 gives it in process. The exceptions are latency (4.10) and
+   the differences 4.3 lists, each of them tested.
+2. **The sandbox process is untrusted.** The shell checks everything it sends as if it came from
+   the network:
+   - state writes only under its mount;
+   - host verbs only as granted;
+   - buffers validated and capped;
+   - every rate and every quantity bounded.
+
+   The shell never takes its word for its principal, its grants, its clock, a pin or a signature.
+3. **It fails safe.** A sandbox process that crashes, hangs or overruns is killed or left alone.
+   The shell runs on, and the application shows as stopped, with Restart. A failure never brings
+   an application back into the shell's process (4.1).
+4. **It works without GL.** The sandbox process draws nothing and needs no GL. The terminal hosts
+   (`ari` on FTXUI and tvision; Joe's rule of 2026-11-27, shell doc section 1) get SH17 just as
+   arigl does.
+
+**Not the goal.**
+
+- `local` principals stay in the shell's process. Running them out of process is an option for
+  later (SH17-Q16).
+- Moving programs between machines is td Stage M itself. SH17 stays on one machine, and shares
+  Stage M's codec work (section 6).
+- Drawing in the sandbox process. The shell draws every window and scene, and plays every sound.
+- The browser host in the first version (4.7, SH17-Q15).
+
+## 2. What exists
+
+| Piece | Where | What SH17 takes from it |
+|---|---|---|
+| SH12's sandbox | `inc/cvc/ariadne/sandbox.h`; `Runtime::Impl::sandbox_env` (`src/cvc/ariadne/ariadne.cpp:10796-10916`); `kSafeVerbs` (`src/cvc/ariadne/sandbox.cpp:25-61`); `channel_policy::sandbox` (`inc/cvc/state/state_exec/intrinsics.h:79-85`) | The rules the shell keeps enforcing. The verb list becomes the shell's call gate (4.5) |
+| SH11's principals | `ScopePrincipal` (`inc/cvc/ariadne/principal.h:36-61`); `scope_principal` (`src/cvc/ariadne/principal.cpp:66-80`); the network verbs bound per principal (`src/cvc/ariadne/net_intrinsics.cpp:2276-2278`) | The network and credentials the shell proxies (4.9) |
+| SH1's budgets | `frame_account` (`inc/cvc/state/state_exec/process.h:62-113`); `measure_mounts` (`ariadne.cpp:8805-8845`); `default_mount_budget` (`ariadne.cpp:7394-7409`) | The numbers the OS limits come from (4.8) |
+| The process codec | `encode_process`, `decode_process`, `rebind_natives` (`inc/cvc/state/state_exec/state_value_codec.h:66-84`); `async_scheduler::restore` and `snapshot` (`src/cvc/state/state_exec/async_scheduler.cpp:1971-2003`, `2375-2389`); the same pair on the synchronous scheduler (`inc/cvc/state/state_exec/scheduler.h:420-429`) | Moving a running application out (4.14). Its gaps are listed in section 3 |
+| The coordinator's migration | `exec_coordinator::migrate` (`src/cvc/state/state_exec/exec_coordinator.cpp:793-863`), `ingest_migrated_process` (`:972-1018`) | Its pause and send. Stage M's protocol (td 4.20) adds the wait for an acknowledgement before the kill. Today it kills the source right after sending, and the acknowledgement only updates counters (`:847-860, 889-906`). It carries metadata only |
+| State transports | `inc/cvc/state/state_transport.h`. gRPC and WS carry the protobuf `Frame` (`proto/state_transport.proto:227-243`). `state_transport_ipc` uses Unix sockets with its own envelope and is POSIX-only (`src/cvc/CMakeLists.txt:840-844`) | The `Frame` wire, chunks and snapshots (4.10) |
+| Shards and gates | `state_cluster_shard` (journal, `drain_local`, outbound publish prefixes; `ingest_remote` at `src/cvc/state/state_cluster_shard.cpp:201-384`); `state_inbound_gate` (`inc/cvc/state/state_inbound_gate.h:34-47, 95-97`); `room_write_gate` (`inc/cvc/ariadne/conference/room_write_gate.h:32-52`) | The replication of the mount's subtree and its write rule (4.5) |
+| room-call | `inc/cvc/ariadne/conference/room_calls.h:18-45`: a request id, CBOR arguments (`value_cbor.h`), progress, result and error replies with codes, `send_message_to_holder` | The shape of host verbs sent as calls (4.5) |
+| arisrv's client programs | `ServerDocument::run_client_program` (`src/cvc/ariadne/server_document.cpp:374-414`) and `start_client` (`:416-496`); `Runtime::start_process` with `allow` (`ariadne.cpp:12452-12530`) | The precedent for running a stranger's program against a chrooted state view: default-deny names, caps, and errors returned as codes. That program runs in the relay's own process |
+| Data codecs | `cvc.volume.v1` and `cvc.geometry.v1` (`inc/cvc/state/state_volume_codec.h:29-72`); `state_chunked_blob`, with 1 MiB chunks (`inc/cvc/state/state_chunked_blob.h:41-78`); `ChunkRequest`/`ChunkResponse`, pulled by digest (`proto/state_transport.proto:94-106`) | Carrying buffers across the pipe. The validators still have to be written (4.6) |
+| Child processes | `cvc::process::spawn_detached` (`src/cvc/core/process.cpp:127-157`); the ffmpeg encoder's pipe (`src/cvcMedia/record/video_writer.cpp:350-369, 434-444`) | Little: no kept pipe, and no OS confinement anywhere in the repository |
+| Fuzzing | `src/cvc/tests/fuzz/` (shell doc 4.12) | Its order stays. SH17 makes a reader's bug the sandbox process's |
+
+## 3. What the code says that the roadmap does not
+
+Four read-only surveys of the code at b02b33470 found the following.
+
+**Migration.**
+
+- Coordinator migration ships only metadata, and the target runs `"nil"` in its place
+  (`exec_coordinator.cpp:940-970, 972-1018`).
+  - The guide's section 9 says the evaluator state migrates
+    (`STATE_EXEC_DEVELOPER_GUIDE.md:3217-3222`). It does not.
+  - td 4.12 and 4.20 describe this correctly.
+- The coordinator attaches only to the synchronous `scheduler` (`exec_coordinator.h:155, 284`;
+  `exec_coordinator.cpp:230`). Ariadne's processes run on `async_scheduler`s. `attach_pool` belongs
+  to S2c and is not built (td 4.12).
+- A control message for a pid that is gone gets no answer and no forwarding
+  (`exec_coordinator.cpp:1244-1261`).
+- `async_scheduler::pause` refuses a process that is neither ready nor running
+  (`async_scheduler.cpp:2302-2316`). A parked process cannot be paused, so it cannot be migrated
+  either. That rules out most of a mount's family, whose residents sit parked on their ticks.
+
+**The codec** (`src/cvc/state/state_exec/state_value_codec.cpp`; tests in
+`src/cvc/tests/state_exec_codec_test.cpp`).
+
+- **Shared scopes are not kept.** Each of these is a separate walk with its own `__envs__` table:
+  - each frame's `env`, `extra_env` and `expr`;
+  - every element of a frame's `results`, `extra_vals` and `extra_lists` (`encode_value_list`,
+    `:865-869`);
+  - the global env, `root_expr`, `result` and each macro's body (`:976-1043`);
+  - the signal handlers and the exit values (`:1261-1272`).
+
+  (`:880-943`.) So a scope shared between them decodes as separate copies.
+  Nothing tests identity across frames. `PauseResumeProducesCorrectResult` calls it "a future
+  Phase 3 item" (`state_exec_codec_test.cpp:493-495`). td does not record it.
+- **What it leaves out:**
+  - pending signals;
+  - watches (`process::watch_handlers`, `pending_watch_events`);
+  - park state (`recv_path`, `recv_deadline`, `wake_time`, `awaiting_frame`), all of which
+    `restore` resets (`async_scheduler.cpp:1989-1992`);
+  - a signal handler's saved stack (`saved_stack`, `in_signal_handler`).
+
+  Read from the code, not tested: a process parked in `(msg-recv ...)` comes back ready and
+  resumes with nil as its message, and a sleep ends at once.
+- **The per-process `inbox` is dead.** Nothing in the library pushes to it (`process.h:182`; read
+  at `intrinsics.cpp:1081-1083, 1933-1936`). Waiting messages live in the scheduler's
+  `pending_messages_`, keyed by channel (`async_scheduler.h:732`). When td 4.20 says "the inbox",
+  that is what it means.
+- **Values.**
+  - A generator has no branch in `encode_leaf` and decodes as nil (`:637-691`).
+  - A list or dict reached twice is written twice. Only scopes are shared (`:281`).
+  - A user class's constructor is a native binding, which is skipped, so `(Name ...)` is unbound
+    after a restore. Its methods and its default `init` and `finalize` are natives too
+    (`evaluator.cpp:722-727, 750-753`), written as `"__native__"` and decoded as nil
+    (`:666-669, 712-715`). So a restored instance loses its methods as well (read from the code).
+- **Natives.**
+  - `rebind_natives` reaches only the global env and the frames' envs (`:1164-1194`). A closure
+    held in a frame's results, in a signal handler or in an exit value is left with no natives.
+    `state_exec_data_steps_test.cpp:852-854` patches them by hand.
+  - The natives it copies capture the `intrinsics_context` of the environment passed in
+    (`intrinsics.cpp:1649-1651`). So a host must build that environment for each process it
+    restores.
+- **Locks.** `encode_process` refuses a lock holder (`:1196-1201`), and `restore` refuses a stack
+  that holds a lock (`async_scheduler.cpp:1973-1983`).
+
+**A mount's processes** (`ariadne.cpp`).
+
+- **The init lane** runs synchronously on the host thread, on a private scheduler, with no owner,
+  no account and no memory cap (`max_bytes` 0, `:838`). Its caps are 10,000,000 steps and 5 s
+  (`:737-836`; `run_mount_init`, `:3988-4019`). So a sandboxed `init:` can hold the shell's frame
+  for up to 5 s today, and allocate without SH12's cap.
+- **Residents, actions, spawned children and forked children** all run on the document's scheduler
+  under the Runtime's one owner tag, `"ari#N:"+prefix` (`:2276`). The owner is per Runtime, not per
+  mount. A mount's processes are found by owner and scope (`close_mount`, `:7796-7806`).
+- **A mount's processes share no environment, except forks.**
+  - `functions:` is a text prelude (`inc/cvc/ariadne/widget.h:250-257`), and every context builds
+    its own environment (`:10735`).
+  - A fork gets its own copy of the global scope and of every frame scope under it
+    (`async_scheduler.cpp:2441-2447`; `fork_scopes`, `process.cpp:137-177`).
+  - It shares its parent's context (`keep_alive`, `async_scheduler.cpp:2433`; `:11592,
+    11636-11637`), every value, and the scopes that closures captured before the fork. So a closure
+    made before the fork still sees the parent's globals.
+- **Per-Runtime objects that every mount's contexts share:**
+  - the channel policy (`:2042`), except that each sandboxed context gets its own copy
+    (`sandbox_env`, `:10906-10914`);
+  - the stream owner, `doc_scope_` (`:2050`). Rasters and streams publish through its tables
+    (`stream_intrinsics.cpp:99-108, 523-532`) to the shell's widgets;
+  - the scheduler and the async host (`:10716-10717`);
+  - the app's lock manager.
+- **Work that needs the host thread:**
+  - the `host_only` and `host_proxied` verbs (`:10939-10948`; `app_runtime.cpp:671, 701, 919-991`);
+  - the file picker (`:11206-11209`);
+  - engine activations, whose `extend` needs the host thread (`:12460-12470`).
+- **The shell writes keys under a mount's own sub-prefix**, so the mount's subtree has more than
+  one writer. Found by a grep of `resolve_bind(<scope>, ...)` in `ariadne.cpp`, `app_runtime.cpp`
+  and cvcGL:
+  - `tree.<id>.*` (a window's raise and visibility);
+  - `ariadne.scene`, `ariadne.scene_focus`, `ariadne.focus`, `ariadne.permissions.app` and
+    `ariadne.main_window.shows`;
+  - `host.settings.*`, the settings holes, which are links;
+  - `viewers.main.camera.*`, which the camera controller and a program both write;
+  - `scene.world`, `physics`, `vehicles`, `entities` and `spawns`, written by the world;
+  - `args` and `argv`.
+
+**Readers.**
+
+- **Decoding is already apart from VTK.** Every reader produces a plain cvc type:
+  - `cvc::image`, `cvc::geometry` and `cvc::volume`;
+  - `contour_stack`, `point_classes` and `height_field`;
+  - a JSON subtree.
+
+  VTK objects are built from those afterwards, on the frame thread (`draw_dataset`,
+  `src/cvcGL/ariadne/scene_realize.cpp:2597-2601`). No production code uses a VTK reader. So every
+  decode can move away from the VTK building.
+- **Scene sources are the exception.** `realize_scene` reads a `source: { file }`, a material
+  texture or an SDF mesh and builds VTK in the same call, on the frame thread
+  (`scene_realize.cpp:951-1021, 1703`). mesh_lab reads its PDB file and computes its surface on the
+  frame thread too (`mesh_nodes.cpp:739-781`).
+  - A texture is read through `read_image` from a file, with no size cap and no signature check
+    (`scene_realize.cpp:984-990`).
+- **Several readers need a file, not bytes:**
+  - `decode_mesh` writes `.off` and every format Assimp cannot read from memory to a temporary file
+    (`data.cpp:260-263`);
+  - `decode_volume` always does, so RawIV and MRC go through a temporary file
+    (`data.cpp:269-272`);
+  - Assimp writes a `.glb`'s embedded compressed texture to the temporary directory and reads it
+    back with `read_image` (`assimp_io.cpp:143-174`);
+  - scene sources and SDF meshes are read by path.
+
+  A confined process that may open no file (4.7) needs these to read from memory (4.6).
+- **Assimp reads `.glb`** (`src/cvc/model/assimp_io.cpp:616-625`), not tinygltf.
+- **Pictures reach more decoders than stb_image.** `decode_image` hands WebP to libwebp, and TIFF,
+  AVIF and HEIC to ImageMagick, and checks the size caps only after the whole decode
+  (`image_decode.cpp:296-340`). `read_image` picks ImageMagick for any extension stb lacks
+  (`magick_io.cpp:378-382`), and ImageMagick is on by default (`src/cvc/CMakeLists.txt:1363`).
+- **The data store decodes one load at a time.** Each decode holds `DataStoreLife::mu` and writes
+  the tree while holding it (`src/cvc/ariadne/data.cpp:1201-1205, 1316-1319`).
+- **The FFmpeg player's clock is its audio sink** (`src/cvcMedia/player/ffmpeg_player.cpp:126-142`).
+  The frame thread opens the sound device.
+
+**Shell gaps found along the way.** These are not SH17's. SH17-Q14 decided who fixes them (an SH12
+follow-up PR by a shell session), and the libcvc workstream records them as an open item of their
+own. SH17b depends on the first three
+escapes being fixed (4.5).
+
+- **Four escapes from a sandboxed mount to the app root:**
+  - a widget bind beginning with `/` (`inc/cvc/ariadne/bind.h:28-37`; `ariadne.cpp:2697-2699`);
+  - a `state:` seed beginning with `/` (`loader.cpp:6014-6018`; `seed_state`,
+    `ariadne.cpp:846-849`);
+  - a `link:` target beginning with `/` in a sandboxed document's nested `load:`
+    (`loader.cpp:3897-3906`; `wire_holes`, `ariadne.cpp:3965-3975`);
+  - a lock key beginning with `/` outside strict mode
+    (`src/cvc/state/state_exec/lock_intrinsics.cpp:50-63` consults `enforce`, not `sandbox`).
+- **The format checks look only at the URI** (`sandbox.cpp:269`):
+  - an archive's contents are unpacked and decoded according to the inner file's name
+    (`data.cpp:253-276, 838-868`), so a `.glb` URI holding a zip of an `.fbx` reaches Assimp's FBX
+    reader;
+  - a `.glb`'s embedded texture picks its reader from its own format hint
+    (`assimp_io.cpp:144-170`);
+  - a redirect renames the file (`data.cpp:812-816`);
+  - a heightfield's DEM file is not checked (`sandbox.cpp:287-291`);
+  - mesh_lab reads its `source.file` key again (`mesh_nodes.cpp:1016, 1035`);
+  - arigl-web's video skips the signature check (`media_browser.cpp:537-562`);
+  - the signature check takes any `ftyp` box as MP4 (`sandbox.cpp:250`), and `decode_image` hands an
+    `avif`, `heic` or `mif1` brand to ImageMagick (`image_decode.cpp:326-336`). So a sandboxed
+    picture with no extension reaches ImageMagick's AVIF and HEIC decoders.
+- **A file escape through Assimp.** A `.glb`'s external texture path is used as given when it is
+  absolute. When it is relative, it is joined to the model's directory, which is empty for a model
+  read from memory, so it becomes `"/" + path` (`assimp_io.cpp:216`; the comment at `:576` says
+  "empty: none resolve"). So a sandboxed `.glb` dataset makes the shell read any image file on the
+  disk, through stb or ImageMagick.
+- **Mount lifecycle:**
+  - Quit leaves a mount's spawned children running until Close (`ariadne.cpp:7253-7261`);
+  - closing a mount does not unbind its datasets, and the data store has no unbind.
+- **The network policy** allows by origin. It has no check for private addresses and none for DNS
+  rebinding (`src/cvc/net/net_policy.cpp`), so an allowed origin whose name resolves to a LAN
+  address reaches that address.
+
+## 4. Design
+
+### 4.1 Start there, not move there (SH17-Q1)
+
+A sandboxed application's processes could reach their sandbox process in two ways:
+
+- **Start there.** The shell starts the sandbox process when the mount opens. Every program of the
+  mount is created there:
+  - its `init:`;
+  - its `on_tick:` resident;
+  - its actions;
+  - its spawned and forked children.
+- **Move there.** The shell opens the mount as SH12 does, runs `init:` and starts the resident on
+  its own scheduler, then pauses the family and migrates it.
+
+**Decided: start there** (SH17-Q1).
+
+- Moving there runs a stranger's `init:` in the shell first, and avoiding that is what SH17 is
+  for. The init lane is the least confined lane there is: the host thread, no budget, up to 5 s.
+- It would also make every SH17 phase wait for the whole codec (section 6) and for the family
+  unit, and neither exists.
+
+**This amended decision 13's premise.** The shell doc's decision 13 and its SH17 row said SH17 is
+built on state_exec's process migration. Under SH17-Q1, SH17 is built on starting programs in the
+sandbox process, and uses migration only in the late case below. Both now say so.
+
+**When migration is needed.** Two cases only, both later.
+
+- **Moving a running application out** (4.14, SH17f). An application opened in process moves to
+  its own process without a restart. That happens in two situations:
+  - SH17 was off when the application opened, and the user turns it on;
+  - the user picks *Move to its own process*.
+
+  Without SH17f, *Restart in its own process* gives the same result, losing only its programs'
+  stacks. Its state is kept under `includes.<as>` (shell doc 4.2).
+- **Hibernating a background application** to disk. This is not planned (section 9).
+
+**When it is not needed.**
+
+- **A crash.** The sandbox process's memory is gone. Restart reopens the mount from the shell's
+  copy of its state (4.8).
+- **Moving back into the shell.** Nothing ever does.
+- **A start-up failure.** Where the platform can confine a process, a sandbox process that fails
+  to start, or crashes while starting, stops the application with the reason. The application is
+  never opened in process instead: a document that could make its own start fail would otherwise
+  choose to run unconfined. Only a platform with no confinement at all runs sandboxed
+  applications in process (SH17-Q9).
+
+So SH17's first five phases need nothing from state_exec beyond what exists. Section 6's codec
+work serves SH17f and Stage M.
+
+### 4.2 The sandbox process
+
+- **One per application** (SH17-Q2).
+  - That is one per top-level `mounts:` entry whose principal is `file:` or `remote:`.
+  - What that document mounts or loads already runs as its principal (shell doc 4.12), so it runs
+    in the same process.
+  - Every instance of one entry (`repeat:`) shares that process.
+  - Two applications from one origin get two processes. They share nothing in process today
+    (separate subtrees, SH12's confinement). One process each makes Quit, Restart, the budget and
+    the memory cap one OS object each.
+  - The principal's credentials and storage stay in the shell (4.9), so nothing per principal
+    needs a shared process.
+  - The shell runs at most 16 sandbox processes at once (SH17-Q19). Opening another sandboxed
+    application past that refuses it, naming the limit.
+- **A binary of its own, `ari-sandbox`** (SH17-Q17).
+  - **What it contains:**
+    - libcvc's core and state_exec;
+    - the Ariadne program host (4.3);
+    - the data decoders, and cvcMedia's player where the host ships one;
+    - the wasm runtimes where the host ships them.
+  - **What it leaves out:** GL, VTK rendering, any UI toolkit, OpenSSL (the shell does the
+    network) and FFmpeg's `avdevice`.
+  - **On Windows, win32k lockdown** (4.7) needs a process that imports neither `user32` nor
+    `gdi32`. The libraries as linked today do import them:
+    - libcvc's Ariadne code links `shell32` for its save folders (`media_save.cpp:29, 280`), and
+      `shell32` imports both;
+    - cvcMedia links SDL3 publicly whenever it is found (`src/cvcMedia/CMakeLists.txt:58-61`);
+    - ImageMagick is on by default.
+
+    So SH17a delay-loads or splits these out of what `ari-sandbox` links, and a CI step checks its
+    imports. If that cannot be done for a library, `ari-sandbox` runs without win32k lockdown, and
+    the PR says so.
+  - **Variants.** It is built once per package, with that package's readers:
+    - beside `ari`: no FFmpeg, no wasm;
+    - beside `ari-media` and `arigl`: FFmpeg;
+    - beside `arix` and the other hosts built with wasm guests (`ARI_WITH_WASM`, `ARIGL_WITH_WASM`):
+      wasm.
+
+    Its `Hello` reports what it has. The shell then answers `has?` and checks `requires:` for an
+    out-of-process mount against what both processes have.
+  - **Where the shell finds it:** next to the libcvc library it loaded, never on `PATH`. This also
+    works for a pycvc host, whose executable is Python.
+- **Starting it.**
+  1. The shell creates two anonymous pipes on Windows, or one `AF_UNIX` `socketpair` on POSIX
+     (4.10).
+  2. It starts `ari-sandbox` from a long-lived thread of its own (`PR_SET_PDEATHSIG` fires when the
+     thread that started the child exits).
+     - The child runs in a session of its own: `setsid` on POSIX; on Windows,
+       `CREATE_NEW_PROCESS_GROUP` and `CREATE_NO_WINDOW`. So a Ctrl-C at the terminal reaches the
+       shell alone.
+     - Only its pipe ends are inherited:
+       - on Windows, through `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`;
+       - on POSIX, with close-on-exec on everything else and the pipe as fd 3.
+     - fds 0 to 2 go to a log pipe. The shell reads it, rate-limited, into its own log, so
+       FFmpeg's `av_log` cannot write over an FTXUI or tvision screen.
+     - The environment is empty, except `SystemRoot` on Windows. The working directory is empty.
+  3. The child warms up before it confines itself:
+     - it loads every library and delay-loaded DLL it will need;
+     - it initialises the locale, the time zone and anything that reads files on first use (NSS,
+       ICU).
+  4. It applies the OS confinement (4.7). The shell checks that the confinement holds before it
+     sends any untrusted byte: on Linux, `Seccomp: 2` and `NoNewPrivs: 1` in `/proc/<pid>/status`.
+  5. It sends `Hello`, with the protocol version, the build id and its capabilities.
+     - A different build refuses the mount: "ari-sandbox is from another build".
+     - A confinement check that fails refuses it: "ari-sandbox could not be confined".
+- **Lifecycle.**
+  - The states are `starting` (until its first tick acknowledgement), `running`, and `stopped`
+    with the exit reason. The entry's `status` (`shell.apps.<as>.status`) and the mirror's
+    `running` carry them.
+  - Closing or quitting the application sends `close`, waits 500 ms, then kills the process (4.8).
+    Quit ends the OS process. The state stays under `includes.<as>`, as in process.
+  - When the shell exits, every sandbox process dies with it:
+    - on Windows, through the job object's kill-on-close;
+    - on Linux, through `PR_SET_PDEATHSIG`;
+    - on macOS, the child exits when its pipe reaches EOF. A compromised child can ignore that, so
+      the shell records each child's pid and start time and, on its next start, kills any it
+      finds still running. A confined orphan can still burn CPU until then.
+
+### 4.3 The shell decides, the sandbox process runs (SH17-Q3)
+
+The shell keeps the mount's lifecycle exactly as SH1 to SH18 built it:
+
+1. it reads the `mounts:` entry;
+2. it fetches and checks the document (SH13) and parses it (`load_mount`);
+3. it shows SH14's sheet when one is due, before anything starts;
+4. it checks `requires:` and runs the sandbox's mount checks;
+5. it records the principal and seeds `state:`;
+6. it plans the menus and windows;
+7. it reconciles, reloads and closes.
+
+The only change is where a program runs. Where the Runtime now submits a program to its scheduler,
+for an out-of-process mount it sends the program to the mount's sandbox process.
+
+**The rule.** Every program the shell would start for the mount goes to the sandbox process as a
+`start`. That includes:
+
+- a widget's handler;
+- a contributed menu item, a right-click menu item, a tray item and a Settings page's action;
+- a delegated key, pointer event or signal (SH7);
+- a notification's click (its `on` source);
+- the budget window's *Allow more*.
+
+| In process today | Out of process |
+|---|---|
+| `run_mount_init` on a private scheduler, synchronously | `start {kind: init, scope, source}`. The shell shows the mount's windows as *starting* until init is acknowledged, or for 5 s |
+| `ensure_mount_tick` → `ensure_resident` | `start {kind: tick, scope, source, channel}` |
+| `submit_action` | `start {kind: action, scope, source, event}` |
+| `spawn_child`, `fork` | stay inside the sandbox process |
+| `quit_app`, `close_mount`'s kill by scope | `kill {scope}` |
+| `(ps)`, `(inspect)` and `(kill pid)` from `processes.ari` | answered from rows the sandbox process pushes; `kill {pid}` |
+| SIGTERM to granted applications (SH7) | `signal {scope, name}` |
+
+**The protocol's order on open:**
+
+1. `Hello`, and the shell's answer: the capabilities both processes have, and the budget;
+2. the snapshot of the subtree (4.5);
+3. `argv`, the settings holes' values and SH16's saved values, as state;
+4. `define {scope, version, prelude}`: the `functions:` prelude and the `import:`ed modules, sent
+   once per scope. A hot reload sends a new version, and each `start` names the version it uses;
+5. `start {kind: init, ...}`, then the resident.
+
+**Caps.**
+
+- `init:` keeps its in-process caps of 10,000,000 steps and 5 s, enforced in the sandbox process.
+  The shell stops holding the windows after 5 s whatever the sandbox process says.
+- Pointer events: a handler's `start` is sent once. Moves arriving while it runs are coalesced
+  into the latest, one per frame.
+
+**The program host.** The sandbox process is an Ariadne *program host*: the part of
+`Runtime::Impl` that builds a program's context and environment, factored out so that both the
+Runtime and `ari-sandbox` use it:
+
+- `make_action_context`, `finish_context` and `sandbox_env`;
+- `spawn_child`;
+- the frame accounts;
+- a resource scope of its own (`document_scope`), for the mount's streams and rasters.
+
+Every host verb in it is bound to a call to the shell (4.5). It needs no YAML loader, no widgets
+and no backend.
+
+**The alternative.** A headless `Runtime` in the sandbox process could parse the document itself
+and receive input events by widget id. That would duplicate the lifecycle in two processes that
+must agree on one widget tree, and keep the loader in both. Parsing stays in the shell either way,
+because the shell must know the widget tree to draw it. 4.13 says what that leaves exposed.
+
+**What changes for a document.** SH17c tests each.
+
+- `init:` no longer completes inside the frame that opens the mount. The windows wait as
+  *starting*, so the document's first drawing is the same as before, a frame or two later.
+- A synchronous host verb, such as `notify` returning an id, becomes a call that parks the
+  program. Where parking is forbidden (`park_forbidden`, `stackless_evaluator.cpp:754`), the call
+  raises a `RuntimeError` saying the verb needs the shell.
+- `(has? NAME)` answers from a table the shell keeps current, so it changes at once when a grant
+  changes. In process, a context keeps the grants it was built with.
+- A withdrawn verb refuses at its next call. In process, it refuses in programs started after the
+  change.
+- Ticks the sandbox process has not taken yet are coalesced (4.8).
+- `state-cas`, `state-incr` and `state-swap` are atomic within the sandbox process's replica only.
+  A write the shell makes to the same key (a widget edit) can interleave. The shell's copy keeps
+  the last write it applies (4.5).
+- A nested mount inside a sandboxed application cannot hold fewer verbs than its top-level mount
+  in any way the shell can enforce, because one compromised process holds both. The shell's call
+  gate applies the top-level mount's grants to every call from that process. In process, SH12
+  narrows a nested mount further.
+- Quit kills the mount's spawned children as well. In process they live until Close (section 3).
+
+### 4.4 The family as one unit
+
+With start-there, a mount's whole family is born in one sandbox process and never leaves it. So in
+SH17a to SH17e the family needs no codec.
+
+- **Shared environments** never cross. Forks share their parent's environment and context inside
+  the sandbox process.
+- **Pids.**
+  - Each sandbox process draws pids from a range of its own, which the shell assigns: the slot's
+    number times 2²⁴, above every pid the shell's own scheduler draws.
+  - So a bare pid names one process across the shell and all its children. `(kill pid)` from
+    `processes.ari` reaches the right process, and SH17f's kept pids cannot collide.
+  - Inside the family, `(self-pid)`, `(kill pid)` and what `spawn` and `fork` return mean what they
+    mean today.
+- **`(ps)`.** The sandbox process pushes its rows with the tick acknowledgement when they change,
+  at most twice a second. The shell's `(ps)` merges them synchronously, from the last rows pushed.
+  Each row carries the application's id.
+- **Channels.** The family's channels resolve under its chroot, `<root>.channels.<name>`
+  (`intrinsics.cpp:1874-1882`), so they belong to the sandbox process. A message the shell sends
+  to a key under the mount (SH9's shared settings, a host post) crosses as a `Message` frame.
+- **`kill_owner`.** The sandbox process runs one owner. The shell's teardown (`kill_and_reap` in
+  `~Impl`) also closes each sandbox process (4.8). No pid crosses.
+
+The family unit for moving a family that is already running is in 4.14 and section 6.
+
+### 4.5 What crosses the pipe
+
+One pipe per sandbox process carries four kinds of traffic, all as `Frame`s (4.10). **Before
+SH17b, the shell gap fixes of SH17-Q14 must land.** A `/` bind, seed or link target would
+otherwise give the pipe a way out of the mount.
+
+#### 1. The mount's state, both ways
+
+**The tree of record** for `includes.<as>` stays the shell's. The sandbox process holds a replica
+rooted at the same path, so a program reads and writes the keys it would in process.
+
+**The replication.** One `state_cluster_shard` per sandbox process, on the shell's side, over the
+app's tree:
+
+- its outbound publish prefix is the mount's subtree;
+- its journal (`drain_local`) carries the shell's own writes there to the pipe;
+- its `ingest_remote` takes what comes back.
+
+In the sandbox process, an ordinary shard holds the replica.
+
+**Into the shell.** A `Mutation` reaches the app's tree only if a `mount_write_gate` admits it.
+This is a `state_inbound_gate`, as `room_write_gate` is.
+
+- **Path.** At or below `includes.<as>`, canonical (no empty or padded segment), at most 16
+  segments and 512 bytes.
+- **Links.** The gate resolves links along the path. A write that would land outside the mount is
+  admitted only through a settings hole planted read-write for a name `access.settings` grants
+  (SH9). The write then goes through the hole, as in process.
+- **Size.** Its value is at most 1 MiB.
+- **Type.** Its `type_name` is a plain value or one of 4.6's buffer codecs. Every other codec in
+  the registry is refused, so no other decoder runs on the child's bytes.
+- **Operation.** Not a delegate, revoke, link, read-only or hidden operation. Delegation
+  operations skip every shard gate today (`state_cluster_shard.cpp:215-234`).
+- **Owner.** Not a key the shell owns under the mount. Each key the shell writes there (section 3)
+  gets an owner and a rule in SH17b, from a complete list:
+  - **The shell's alone, refused from the child:** `tree.*`, `ariadne.*` (`scene`, `scene_focus`,
+    `focus`, `permissions.app`, `main_window.shows`), `args`, `argv`, and the hole nodes
+    themselves.
+  - **Both write, and the last write the shell applies wins:** `viewers.main.camera.*`. The camera
+    controller writes it from input, and a program writes it from code.
+  - **The world's, refused from the child while a world runs:** `scene.world`, `physics`,
+    `vehicles`, `entities`, `spawns`.
+- **Clock.** The shell stamps each admitted mutation with its own HLC time and sequence, and
+  ignores the child's (`proto/state_transport.proto:42-55` carries both). A child cannot win
+  last-writer-wins races with a far-future time, or push forward the clock the shell shares with
+  its other transports.
+- **Refused writes** are counted and posted once.
+  - For a key under the mount, the shell answers with the key's current value, so the replica does
+    not drift.
+  - Outside the mount, it answers nothing, so the gate cannot be used to read the shell's state.
+- **Rate and memory.** Admitted mutations wait in a queue. The host thread applies them at its
+  drain, as other writes to the tree are applied, at most 2000 a frame.
+  - Past a backlog of 10,000, the pipe is closed and the application stopped.
+  - A write that would take the shell's copy of the mount past its memory cap is refused. The
+    cap is weighed with SH12's `sandbox_state_bytes`.
+
+  SH17b measures both numbers and may change them.
+
+**Out of the shell.** The shell's writes under the mount go to the replica:
+
+- a widget edit;
+- `args` and `argv`;
+- the grants' mirror;
+- what the world writes.
+
+The settings holes are links to keys outside the mount. The shell sends their values under the
+holes' own paths, never following a link. When a hole's target changes, it forwards the new value
+under the hole's path. The read scope (`state_transport::set_read_scope`, `state_transport.h:374`)
+keeps everything else out.
+
+**On open**, the shell sends a snapshot of the subtree (`SnapshotResponse`). It follows no link,
+except the granted holes' values as above. So a reopened application resumes as it does in
+process.
+
+#### 2. Host verbs as calls
+
+In the sandbox process, every host verb a program may name is bound to a stub. The stub sends a
+call and parks the program, as an async call does.
+
+**The wire.**
+
+- A request is `{id, verb, args, pid, scope}`. `args` is typed CBOR (`value_cbor.h`, with symbols
+  kept as symbols).
+- Replies are `progress`, `result` or `error`, with room-call's codes plus `permission`, in the
+  shape of `room_calls.h`.
+
+**The shell's call gate** checks, before anything runs:
+
+- the verb, against `sandbox_safe_verbs()` and the top-level mount's current
+  `ScopePrincipal::host_verbs`;
+- the scope, against the mount;
+- the arguments' size: at most 64 KiB;
+- the quantities, per application:
+  - at most 32 calls in flight;
+  - 100 calls a second;
+  - 8 open WebSockets;
+  - 1024 live handles;
+  - 4 MiB of proxied stream data buffered.
+
+A call over a quantity is refused with `resource_exhausted`. A denied verb answers `PermissionError`
+with SH12's own text. An allowed verb runs in the shell, on the thread its kind needs (`host_only`,
+`host_proxied`), bound to the mount's principal. So SH11's network and credentials apply as they
+do in process.
+
+**`(has? NAME)`** is answered inside the sandbox process from a table the shell sends. The shell
+updates the table when grants change (SH9's *Permissions...*), so testing for a verb costs no round
+trip.
+
+**What stays in the sandbox process, with no call:**
+
+- the DSL and its stdlib;
+- the state verbs, on the replica;
+- `msg-*` on its own channels, and timers;
+- `raster-*` painting and the granted `stream-*` verbs (their frames cross as pictures; see part 4
+  below);
+- `data-*`, when granted. The data store for a sandboxed mount lives in the sandbox process;
+- wasm guests;
+- the decoders.
+
+**What becomes a call:**
+
+- `notify*`;
+- `clipboard-set`;
+- `open-url`, which the shell accepts for `https:` alone, and for `http:` to localhost in tests;
+- `file-pick`, `save-url` and `data-save`;
+- the mount verbs (`app-open` as `request.open`, `app-request-view`, ...);
+- the network verbs (4.9).
+
+**Files the user picks.** A file the user picks (`file-pick`) is a capability, not a path. The
+child gets a handle, and reads the file's bytes through the shell. When the child names a file for
+the user to save (`save-url`, `data-save`), the shell cleans the name: no separators, no reserved
+device names, at most 255 bytes. The user's own save dialog decides where the file goes.
+
+**SH14's one-second rule** for `request.open` is the shell's alone. The shell stamps each input it
+delivers to the application. It counts the second to the moment the call's frame arrives. The
+child's own times are never used.
+
+**Values that do not cross.** A closure or a native function fails the call inside the sandbox
+process with a `TypeError`, as room-call does.
+
+**Handles.** A host object crosses as a handle, in a table per sandbox process (`cbor_handles`).
+The shell sends `release {handle}` when it drops the object, and drops every handle when the
+process stops.
+
+#### 3. Notifications and the widgets' read lane
+
+- **`notify`** is a call. The shell posts it to the feed with the mount's `NotifyScope`, its
+  `meta.name` and badge. A sandbox process may post at most 10 notifications a minute, which keeps
+  it from flooding the feed.
+- **The read lane stays in the shell** (SH17-Q4).
+  - A widget's reactive expressions come from the shell's parse. The shell's `ReactiveEngine`
+    evaluates them every frame against the shell's copy of the subtree (`ariadne.cpp:2703-2716`).
+  - They use pure builtins only (`kReadLaneBuiltins`, `:854-883`) and have a step budget per
+    frame. Nothing crosses, and a picked point or a camera is current.
+  - The cost: the stranger's expressions still run on the shell's evaluator (4.13).
+
+#### 4. Scenes, pictures, video and data
+
+- **A scene's description** is state: nodes under the mount's `graphics.root.children.*`. It
+  crosses as state, and the shell's `SceneAdapter` realizes it as SH3 built.
+- **Procedural nodes.** Nodes whose parameters make the shell compute (L-systems, swarms, water,
+  weather, vehicles, physics bodies) get caps on those parameters for an out-of-process mount, in
+  SH17d. Examples: an L-system's iterations, a swarm's count, a body count. Past a cap, the node is
+  refused by name, not built.
+- **Heavy parts.** Meshes, textures, volumes, decoded datasets, pictures, rasters and video frames
+  are decoded in the sandbox process (4.6), then cross as typed buffers.
+- **The world clock and physics** (SH3) stay in the shell, fed by the scene's state and the
+  decoded meshes.
+
+### 4.6 Where native readers run
+
+**In the sandbox process: every reader a sandboxed document can reach.**
+
+- **The data store's decoders** (`data.cpp:424-436`):
+  - images, kept as bytes;
+  - `.glb`, through Assimp;
+  - OFF, RawIV and MRC;
+  - contours and `.vgr`;
+  - JSON and heightfields;
+  - cvcpkg payloads.
+
+  The store's nodes for a sandboxed mount are the sandbox process's. The shell keeps a separate
+  node per mount for the validated buffers it draws, never one shared by content with another
+  principal's.
+- **The image cache's `decode_image`** (stb_image, libwebp and ImageMagick), for every
+  `ImageRequest` whose scope is the mount's: `image:` widgets, backgrounds, icons, textures. The
+  shell routes such a request to the sandbox process by scope, and gets back the fitted picture.
+- **Icons decoded before any sandbox process exists**: `meta.icons` for the Launcher, the Apps
+  menu, `app-info` and SH14's sheet. A short-lived, decode-only sandbox process
+  (`ari-sandbox --decode`) handles them, under the same confinement.
+- **The FFmpeg player**, for every `PlayerSource` whose scope is the mount's. *Decode there,
+  present here*:
+  - the sandbox process demuxes and decodes;
+  - it sends video frames and PCM sound, each stamped with its presentation time;
+  - the shell's player keeps the clock on the shell's own audio sink, as today, and shows the
+    frame due at each moment.
+
+  So the child needs no audio device (SH17-Q18).
+- **Rasters and streams**: `raster-*` painting and granted `stream-*` verbs run in the sandbox
+  process. Each published frame crosses as a picture.
+- **Scene sources**: `source: { file }`, material textures, SDF meshes and assets.
+- **mesh_lab's PDB surface.**
+- **SceneWorld's body meshes** on a host without GL (`scene_world.cpp:1263-1273`).
+
+**In the shell:**
+
+- building VTK objects and GL textures from validated buffers, which already happens on the frame
+  thread (section 3);
+- the strict `.aria` reader, the pins and the signatures (SH13). The badge must not take the
+  sandbox process's word for them (rule 2);
+- the document's YAML (4.13).
+
+**What crosses, and what the shell checks** before it builds anything from it. Every cap is the
+smaller of the kind's cap and what is left of the mount's memory cap. The default memory cap is
+64 MiB, so a 40 MP picture (160 MB of RGBA) never fits a default sandboxed mount whatever its kind's
+cap says. SH17d re-runs SH1's check of the shipped examples (`AriadneMounts.TheShippedExamples...`)
+with SH17 on, so that none of them hits a cap.
+
+| Kind | Crosses as | The shell checks | Kind's cap (proposed; SH17d settles it) |
+|---|---|---|---|
+| Picture | `cvc::image` RGBA8: width, height, stride, pixels | width × height × 4 = bytes; width and height ≥ 1 | 8192 px a side and 40 MP (`image_decode.h:31-35`); 2048 px for the widget path's fitted size (`media.h:137-144`) |
+| Video frame | RGBA8 frames at the box's size, with a time | as for a picture; the stream's size is fixed when it opens | the box's size; 60 frames a second; 6 queued (`ffmpeg_player.cpp:63`) |
+| Sound | interleaved float PCM, with a time | channel count and rate fixed when the stream opens; bytes a whole number of samples | 2 channels, 48 kHz, 1 s queued |
+| Mesh | `cvc.geometry.v1` (`state_volume_codec.h`) | vertex and index counts against the bytes; every index below the vertex count (the codec checks only truncation today, `state_volume_codec.cpp:275-356`); normals and colours sized to the vertices | 16 M vertices and 32 M triangles |
+| Volume | `cvc.volume.v1` | each dimension ≥ 1; product of dimensions × voxel size = bytes; a known voxel type | 1024³ voxels |
+| Contours, point classes, heightfield | new typed codecs on the same pattern | counts against the bytes; indices in range | as the memory cap allows |
+| JSON | a state subtree under the dataset's node | the write gate's rules | SH12's state weight |
+| Raw bytes (`decode_bytes`) | bytes | size | the data store's 2 GiB |
+
+- **Buffers travel in chunks.**
+  1. The sandbox process announces a buffer in a message: its kind, its header, and the digests of
+     its 1 MiB chunks (`BlobRef`).
+  2. The shell checks the header and the total size first.
+  3. It then pulls the chunks with `ChunkRequest`, at its own pace.
+
+  A sandbox process may have at most 64 MiB in chunks waiting for the shell, or less if the memory
+  cap leaves less. The shell drops a buffer it has not finished reassembling when the process
+  stops.
+- **Memory.** Everything the shell holds for the mount counts against the mount's memory cap:
+  - its copy of the state (SH12's weight);
+  - the decoded buffers it keeps;
+  - the textures and meshes built from them.
+
+  That closes SH12's "datasets not counted" item for out-of-process mounts.
+- **Scene sources need a cvcGL change.** `realize_scene` reads files and builds VTK in one call
+  (section 3). SH17d splits the two: the scene adapter asks a provider for the decoded object
+  behind a node's source.
+  - In process, the provider reads the file, as now.
+  - Out of process, it asks the sandbox process.
+- **Readers read from memory.** The sandbox process may open no file (4.7), so SH17d makes every
+  reader that now needs a path read from bytes instead: OFF, RawIV, MRC, Assimp's embedded
+  textures (through `decode_image` from memory), scene sources and SDF meshes.
+  - Only on Linux's namespace path could a private tmpfs stand in. Everywhere else, the reader
+    must take bytes.
+  - An external texture of a `.glb` never resolves to a file in the sandbox process. In process,
+    that is section 3's Assimp escape.
+- **Validators check before they allocate.** The geometry codec resizes its arrays from the
+  header's counts before it checks them against the bytes (`state_volume_codec.cpp:288-313`), so a
+  forged header is an allocation bomb. Every validator checks the header's counts against the
+  buffer's size and the caps first.
+- **Fuzzing.** The order in shell doc 4.12 stays. SH17 makes a reader's bug the sandbox process's,
+  and adds harnesses for what the shell now parses from it (4.13).
+
+### 4.7 The OS sandbox on each platform
+
+Each platform confines the sandbox process after its warm-up (4.2) and before it reads its first
+untrusted byte. After that it may only:
+
+- read and write its pipes;
+- allocate memory up to its cap;
+- make threads;
+- read the clock.
+
+Files, the network and sound come through the shell (4.9, 4.6), so it needs none of them once
+SH17d's readers read from memory (4.6).
+
+**Windows.**
+
+- **A restricted token** at untrusted integrity, with deny-only and restricting SIDs and every
+  privilege removed.
+  - The process is created with that lockdown token as its primary token. It runs its warm-up
+    impersonating a less restricted token, so it can load its DLLs from wherever the package lives:
+    a cvcpkg prefix in the user's directory need not be readable by an AppContainer.
+  - It drops the impersonation (`RevertToSelf`) before it answers `Hello`. This is Chromium's
+    `LowerToken` arrangement.
+  - An AppContainer, or a less-privileged AppContainer, is the stronger step later. It needs the
+    package's directory to grant the container read and execute.
+- **A job object:**
+  - kill on close;
+  - one active process, so no grandchildren;
+  - the memory cap as the process memory limit;
+  - die on an unhandled exception;
+  - the UI restrictions: no clipboard, no desktop switching, no global atoms, and no USER handles
+    of other processes;
+  - optionally, a hard cap on the CPU rate.
+
+  The memory limit makes an allocation fail; it does not kill. The shell takes
+  `JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT` from the job's completion port, kills the process, and
+  reports "out of memory".
+- **Mitigation policies** set at creation:
+  - win32k system calls disabled, which is why `ari-sandbox` imports no `user32` or `gdi32`;
+  - no child processes;
+  - no image loads from remote or low-label files;
+  - strict handle checks;
+  - extension points disabled;
+  - dynamic code prohibited. That forbids a JIT and loading AOT-compiled code, so wasm guests in
+    `ari-sandbox` run on WAMR's interpreter. Their step budget then buys less work than in process.
+- **Handles.** Only the pipes' handles are inherited.
+
+**Linux.**
+
+- **Start-up flags.** `PR_SET_PDEATHSIG(SIGKILL)`, set from the long-lived thread that started the
+  child (4.2), and `PR_SET_NO_NEW_PRIVS`.
+- **Namespaces, where unprivileged user namespaces really work:** new user, mount, PID, network,
+  IPC and UTS namespaces. After its warm-up, the binary pivots into an empty tmpfs root.
+  - Ubuntu 24.04's AppArmor restriction can let `unshare` succeed but strip the namespace's
+    capabilities. So the shell tests that the namespace is usable, not that `unshare` returned 0.
+  - These namespaces are the stronger layer, not the only one.
+- **seccomp-bpf, always.**
+  - The allow list:
+    - read and write on its fds, and `recvmsg`/`sendmsg`;
+    - memory, with no new executable mappings;
+    - futexes;
+    - threads, through `clone` with thread flags;
+    - the clock;
+    - `exit_group`.
+  - `clone3` returns `ENOSYS`, so glibc falls back to the `clone` the filter can check.
+  - Nothing that opens a file or a socket, executes a program, forks a process, or traces or
+    signals another process.
+- **Landlock** (kernel 5.13 and later), where namespaces are not available: a ruleset that grants
+  no file access.
+- **Limits.**
+  - `RLIMIT_DATA` at the memory cap plus the process's own measured base. It counts the heap and
+    private mappings. `RLIMIT_AS` would not work, because allocators' address reservations make it
+    useless.
+  - `RLIMIT_NOFILE` 16.
+  - `RLIMIT_CORE` and `RLIMIT_FSIZE` 0.
+
+  An rlimit also makes allocations fail rather than kill. The process then aborts, and the shell
+  reports "stopped (abort)", adding "likely out of memory" when the last reading was near the cap.
+  The child could raise its own soft limit, so the hard limit is the real ceiling. The shell sets
+  the hard limit to the cap *Allow more* may reach without a restart (4.8).
+- **cgroup v2.** Where the shell can have systemd create a transient scope for it with
+  `Delegate=yes` (a user session's systemd can), each sandbox process gets a child cgroup with
+  `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`. The shell keeps no process of its
+  own in that scope, as cgroup v2's "no internal processes" rule requires.
+  - `memory.max` kills inside the cgroup, and the shell reads the kill from `memory.events`.
+  - The shell can raise these limits at run time.
+
+**macOS.**
+
+- **The profile.** After its warm-up the sandbox process calls `sandbox_init` with a profile that
+  denies files, the network, process creation and every Mach service it does not need. At the
+  least this is the named `kSBXProfilePureComputation`.
+  - The API is deprecated but works, and Chromium confines its renderers through the same
+    mechanism.
+  - File descriptors already open, the pipe among them, keep working.
+- **Memory.** macOS does not enforce `RLIMIT_DATA` or `RLIMIT_AS` reliably. The shell reads the
+  process's footprint (`proc_pid_rusage`, `ri_phys_footprint`) four times a second and kills it
+  past its cap. Between two readings, a burst can overshoot by what the process can allocate in a
+  quarter of a second.
+- **Signing.** It is signed with the app, with the hardened runtime and no JIT entitlement.
+
+**The BSDs.** libcvc ships there.
+
+- OpenBSD: `pledge("stdio")`, and `unveil` with nothing.
+- FreeBSD: Capsicum's `cap_enter()`.
+
+Both apply after the warm-up. Neither is tested until a BSD CI leg runs SH17e's probes; until
+then the badge says *not isolated* there. NetBSD and Haiku have no equivalent.
+
+**Where no OS confinement exists** (SH17-Q9): NetBSD, Haiku, an untested BSD, or a Linux with none
+of user namespaces, seccomp or Landlock. The application runs in process under SH12, and its badge
+says *not isolated*. A setting refuses such documents instead.
+
+**arigl-web** (SH17-Q15).
+
+- **What the browser's sandbox covers.** It protects the user's machine, not the shell's other
+  principals. libcvc is one wasm instance, so a reader's memory bug corrupts that one linear
+  memory, nicotina's tokens included.
+- **The browser's answer** is a Web Worker per sandboxed application, with its own wasm instance,
+  and `postMessage` carrying the same `Frame` bytes. It is recorded here, not scheduled.
+- **The shell doc's wording.** Its sentence that arigl-web "has the browser's sandbox around all of
+  it already" should say what that sandbox covers.
+
+### 4.8 Budgets, the memory cap, crashes and restarts
+
+**Steps and time.**
+
+- The sandbox process keeps SH1's frame account for its mount and charges it as the shell does now.
+- Each frame, the shell sends `tick {frame}`. On each tick the sandbox process starts a new frame
+  on its accounts (`wake_awaiting`), so `(await)` and the per-frame budget behave as in process.
+- The sandbox process does not wait for ticks to run: it pumps whenever input arrives (4.10).
+- The shell never waits for it. Ticks it has not yet taken are coalesced into the latest.
+- Because the sandbox process has its own CPU, a busy one cannot hold up the shell's frame at all.
+  The budget now keeps the machine fair, and an OS CPU cap backs it: the job's rate control on
+  Windows, `cpu.max` on Linux.
+
+**The budget notice** ("FE Lab is using all the time it is allowed") comes from the account
+readings the sandbox process returns with each tick's acknowledgement. The shell checks them
+against the OS's own count of the process's CPU time.
+
+**Memory.**
+
+- **One cap, two sides.** SH12's cap (64 MiB by default for sandboxed principals,
+  `ariadne.cpp:7394-7409`) applies to each side:
+  - the sandbox process's own accounting parks programs when it reaches the cap, as today;
+  - the OS limit (4.7) is set at the cap plus the process's measured base, and backs that
+    accounting;
+  - what the shell holds for the mount counts against the same cap (4.6), and past it the shell
+    refuses more.
+
+  So an application uses at most twice its cap, plus the sandbox process's base. SH17a measures
+  the base. The documentation and *Permissions...* say so.
+- ***Allow more* and *Permissions...*** change the OS limits at run time where the platform allows
+  it: the job's limit, `memory.max`, the footprint watch. With rlimits alone, a cap above the hard
+  limit restarts the application.
+
+**Crashes.**
+
+- **Seeing them.** The shell sees the process exit:
+  - Windows: through the job's completion port;
+  - Linux: through a pidfd, or `waitpid` on SIGCHLD;
+  - macOS: through kqueue's `EVFILT_PROC`;
+
+  or sees its pipe close.
+- **What it does:**
+  - marks the application `stopped`, with the reason: exit code, signal, "out of memory" or
+    "killed";
+  - keeps its windows showing the last state, greyed, refusing their actions;
+  - posts *FE Lab stopped* to the feed. Its click opens the application's window, with Restart.
+- **What it cleans up:**
+  - calls in flight, dropped;
+  - WebSockets and proxied requests, closed;
+  - handles, released;
+  - buffers waiting to be reassembled, dropped;
+  - `front:` and the main view, released;
+  - an open file picker, cancelled.
+
+**Hangs.**
+
+- If no tick has been acknowledged for 5 s while ticks were being sent, the shell posts *FE Lab
+  is not responding*. Its click opens a window with Wait and Restart, as the budget notice opens
+  its Budgets window (shell doc 4.11).
+- A sandbox process that stops reading its pipe fills the shell's send queue (4 MiB) and is
+  killed.
+
+**Shutdown and SIGTERM.**
+
+- A SIGTERM to the shell reaches each granted application's handlers as `signal` (SH7), so each
+  can save.
+- The shell waits up to 2 s for them, then kills what is left.
+
+**Restart** starts a new sandbox process and reopens the mount from the shell's copy of its state,
+as Restart does in process. No restart happens automatically (SH17-Q11).
+
+### 4.9 Network, credentials, files and storage (SH17-Q5, SH17-Q6)
+
+**Decided: the shell proxies** (SH17-Q5). The sandbox process holds no network, no credential
+store, no end-to-end keys and no storage of its own.
+
+- **Its network verbs are calls:** `http-get`, `http-request`, `fetch`, `ws-*`, `http-upload`,
+  `net-*`, `oidc-*` and `e2ee-*`. The shell runs each one bound to the mount's principal, exactly
+  as SH11 binds it in process (`net_host_access(app, scope)`).
+- **Why.** If the sandbox process had a network of its own, the OS would have to let it open
+  sockets, and the per-principal allowlist would be enforced inside a process an attacker controls.
+  Proxied, a compromised sandbox process reaches only what its principal's allowlist allows, and
+  the allowlist lives where it cannot be patched.
+  - The allowlist is by origin. It does not stop an allowed name from resolving to a LAN address
+    (section 3). That is SH11's to close, in process and out.
+- **Credentials and keys** never enter the sandbox process. The shell uses its principal's own
+  tokens (SH11) on its behalf.
+- **Files are brokered reads** (SH17-Q6).
+  - The shell reads a `data:` entry, a scene source, a picture or a video from the document's own
+    files, through SH12's `sandbox_uri_refusal`, and sends the bytes.
+  - A `remote:` document's files come from SH13's cache.
+  - A file the user picked is read through its handle (4.5).
+  - The sandbox process opens nothing, so the OS sandbox can forbid every open.
+- **Persistent storage per principal** (the table in shell doc 4.12) stays in the shell, with its
+  quota, and is reached by calls.
+- **Cost.** A request makes one more hop, over a local pipe. Streaming responses (a WebSocket, a
+  long download) travel as chunks, within the call gate's quantities.
+
+### 4.10 The transport, its framing, and the latency budget (SH17-Q7, SH17-Q8)
+
+**Decided: a new local transport, `state_transport_pipe`** (SH17-Q7), over the inherited pipes. It
+carries the same protobuf `Frame` as gRPC and WS.
+
+- **The pipe:** on POSIX, an `AF_UNIX` `socketpair`; on Windows, two anonymous pipes, one each
+  way. Anonymous pipes have no name, so no other process can open them. A blocking reader thread
+  serves each pipe. Closing a handle ends that thread's read with `ERROR_BROKEN_PIPE`.
+- **Framing.** A 4-byte little-endian length, then the `Frame`'s bytes.
+  - A frame larger than 4 MiB is refused and closes the pipe. The existing transports allow
+    64 MiB (`state_transport_ipc.cpp:42`).
+  - A `Frame` kind other than those listed below is refused and closes the pipe.
+- **The frames it uses:**
+  - `Hello`, with the version, the build id, the capabilities and the application id;
+  - `Mutation`;
+  - `Message`, for calls, replies, ticks and control, on reserved paths under the mount;
+  - `ChunkRequest` and `ChunkResponse`, for buffers;
+  - `SnapshotRequest` and `SnapshotResponse`, for the subtree on open;
+  - `Ping` and `Pong`.
+- **Gate and scope.** The shell's end installs the `mount_write_gate` and the read scope. Today
+  only the gRPC and WS transports honour those.
+- **Waking.** Neither side polls. Each side's loop wakes on input from its pipe, or on its
+  scheduler's next timer. On Windows that timer is a high-resolution waitable timer, not a timed
+  wait at the default 15.6 ms resolution. A `start` therefore runs as soon as it arrives, not at
+  the next tick.
+
+**Why not the others.**
+
+- **gRPC or WS over loopback** each need three things the pipe does not: a listening socket that
+  another local process could reach; a TCP stack, for which the sandbox process would need sockets;
+  and tokens to tell the child from anyone else. The inherited pipe has no address.
+- **`state_transport_ipc`** is POSIX-only, has its own envelope rather than `Frame`, and has no gate
+  and no read scope (`state_transport_ipc.cpp:941-961`).
+  - Extending it is the alternative.
+  - The `Frame` wire is worth keeping, because a sandbox process on another host later (Stage M)
+    can then use gRPC unchanged. WS could be used too once it implements `fetch_chunk`, which it
+    lacks today (`state_transport_ws.h:250`; WS_STATE_TRANSPORT.md, Phase 2).
+- **Shared memory** for video frames and large volumes, only if SH17d measures the pipe as too slow
+  for the caps' worst case: frames at 1920×1080, 60 a second, about 500 MB/s of RGBA. Then each
+  stream gets a ring in a section the shell creates and maps into the child (SH17-Q8).
+
+**The latency budget for widget input.**
+
+- **The requirement.** A click on a sandboxed application's button starts its action in the
+  sandbox process. The action writes state, and the write comes back to the shell's copy. In
+  process, the write is drawn in the next frame. Out of process, it must land before the next
+  frame's drain, so it is still drawn in the next frame.
+- **The transport's share.** With a trivial action, which writes one key, the transport's own
+  round trip should be **at most 2 ms at the 99th percentile on a quiet machine**: 12% of a 60 Hz
+  frame. That leaves the rest of the frame for the action's own run, as in process. The action's
+  run time is the document's, and it counts as it does in process.
+- **What is known:**
+  - a loopback TCP write costs 16.5 µs (`ARIADNE_NET_ENGINE.md:359-361`);
+  - an in-scheduler message round trip costs 23-95 µs, but 1.94-1.99 ms with 1000 parked
+    bystanders (td 2.5);
+  - Unix-socket transports are estimated at 5-20 µs (`DISTRIBUTED_STATE_ROADMAP.md:352-356`; not
+    measured).
+
+  Nothing measures a state transport's latency today. The bystander figure shows that the sandbox
+  process's own scheduler can use the whole 2 ms by itself. That cost is the document's, as it is
+  in process, and the bench measures the transport with a family of one.
+- **How it is verified.**
+  - SH17b adds a bench point, `sh17.roundtrip`: a call's round trip, and a click's trivial write,
+    each at p50 and p99. It is run locally and recorded in the PR.
+  - A frame-count test that CI does gate: with frames paced at 60 Hz, a click delivered in frame N
+    has its write in the shell's copy by frame N+1. On a loaded runner it is allowed N+2, and the
+    test records which.
+- **Typing** into a field bound to a sandboxed key is drawn by the shell's widget at once. Only the
+  program's reaction waits for the round trip.
+
+### 4.11 Locks (SH17-Q12)
+
+- **Inside the sandbox process**, locks are its own: its lock manager, over its replica's keys. A
+  relative key resolves under the mount (`lock_intrinsics.cpp:155-175`), as today.
+- **No lock crosses the pipe.** A shell program's `with-lock` on a key under an out-of-process
+  mount would not exclude the sandbox process's holders. So the shell refuses it with a
+  `PermissionError` that says why.
+- **App-global (`/`) keys** are refused to a sandboxed program inside the sandbox process. In
+  process, the fourth escape in section 3 needs the same fix.
+- **Moving a running family out** (4.14). Lock holders and waiters are not moved.
+  - A holder's section is short. So the move waits until the family holds no locks, trying again
+    each frame for up to a second, then gives up and says why.
+  - It never uses `release_locks` (locks 10.1). That would raise `LockError` ("lost") into the
+    moved program, a change the application sees, whereas a later retry or a Restart loses
+    nothing.
+
+### 4.12 Terminal hosts and the browser
+
+**`ari` (FTXUI, tvision).** SH17 works the same there.
+
+- `ari-sandbox` needs no GL.
+- A mount with a scene is refused on a host without `gl.scene` before any sandbox process starts
+  (`app_runtime.cpp:1376-1388`).
+- Pictures decoded in the sandbox process reach the terminal through `Backend::set_image`, as they
+  do in process (`ftxui_backend.h:300`). Datasets decode there too (`ariadne.cpp:12738`).
+- FFmpeg exists only in `ari-media` and `arigl` (`src/ari/CMakeLists.txt:54-56`). So the
+  `ari-sandbox` beside `ari` has no player (4.2).
+- The children's output goes to the shell's log, never to the terminal (4.2). A Ctrl-C reaches the
+  shell alone.
+- SH17c's and SH17d's tests include tmux runs of `shell.ari` on FTXUI and tvision, with a sandboxed
+  application out of process (`src/ari/tests/shell_tmux_test.sh`):
+  - the application works;
+  - a child writing to its stderr leaves the screen intact;
+  - a Ctrl-C closes the shell, and the shell closes the child.
+
+**arigl-web:** see 4.7.
+
+### 4.13 What a compromised sandbox process can still reach in the shell
+
+SH17 narrows the shell's exposure to what it must parse or compute from the sandbox process, and to
+what it already parses from the document. Each item is listed with its defence.
+
+1. **The pipe:** the `Frame` protobuf and the framing. Length capped; only the listed kinds.
+2. **State:** the write gate's checks, and the apply of the mutations it admits. Rates and memory
+   are capped (4.5).
+3. **Calls:** CBOR arguments. `decode_cbor` is strict, with a depth limit of 64 (`value_cbor.h`).
+4. **Buffers:** headers through the validators of 4.6, then building VTK objects and textures from
+   checked arrays.
+5. **Host verbs:** the ones it may call, as SH12 already exposes them, within the call gate's
+   quantities.
+6. **Strings:** what it puts in state, which the shell's widgets draw.
+7. **Procedural computation** on parameters it writes: L-systems, swarms, water, weather,
+   vehicles, physics. Per-node caps (4.5).
+8. **The read lane:** the document's reactive expressions, run on the shell's evaluator with a
+   step budget. Its builtins are free of side effects, but include `time-now` and the state readers
+   (`ariadne.cpp:862-867`). They keep evaluating over state the sandbox process writes, so a
+   crafted value reaches `json-parse` or `collections.sort` in the shell (SH17-Q4).
+9. **The document itself**, which the shell parses because it must draw the widget tree:
+   - the YAML, by yaml-cpp, fuzzed by `fuzz_ari_yaml`;
+   - the static scan behind the `requires:` check, which reads the DSL.
+
+   SH17-Q3 keeps both in the shell. A canonical form read by a smaller parser is possible later.
+10. **Fetching:** the `.aria` reader's inflate and checks (SH13). `fuzz_archive` does not yet reach
+    `open_aria`'s own zip parser.
+
+SH17b adds harnesses for items 1 to 4, as one target, `fuzz_sh17_pipe`:
+
+- frames of every kind through the transport and the gate;
+- CBOR through the call gate;
+- buffers through the validators.
+
+It takes the same smoke-pass form as the others.
+
+### 4.14 Moving a running application out (SH17f)
+
+This is the one place SH17 uses migration, and it needs section 6's codec commits. *Move to its own
+process* is offered in an application's menu. The shell also uses it when SH17 is turned on while
+sandboxed applications are running in process.
+
+1. **The family** is the processes with the Runtime's owner whose scope is under the mount, found
+   as `close_mount` finds them (`ariadne.cpp:7796-7806`).
+2. **Freeze** them all, at a step boundary, under the document's group token. A ready process is
+   paused. A parked process is frozen in its park (MC.3a): it stays parked, and is not woken until
+   it is thawed.
+3. **Check eligibility.**
+   - Not eligible: an async call in flight, data work, a lock held or awaited, or an engine
+     activation tied to the host thread.
+   - Not eligible either: a family that shares an object with a process outside it, such as a
+     value the shell posted to its channel. The isolation walk (MC.6) checks this.
+   - Eligible: a process parked on a channel, a sleep or the frame. MC.3 carries its wait.
+
+   If any of these fails, the shell thaws them all and tries again next frame. After a second it
+   gives up and says why.
+4. **Snapshot the family** with one `snapshot_family` (MC.6):
+   - one walk with one `__envs__` table, so the scopes and values that forks share stay shared;
+   - the pending messages on the family's channel keys;
+   - the pids kept.
+5. **Restore it in the sandbox process.**
+   1. The shell starts the sandbox process and sends the snapshot as chunks, with the mount's
+      state.
+   2. The sandbox process restores the family frozen, with the same pids. Those pids fall outside
+      its own range (4.4), so they cannot collide, and its pid source carries on past them. Their
+      natives come from environments its program host builds for each process (MC.7).
+   3. It acknowledges.
+6. **Finish, or roll back.**
+   - On the acknowledgement, the shell kills its copies and routes the mount out of process. The
+     sandbox process thaws the family.
+   - On a refusal, or no acknowledgement within 5 s, the shell kills the sandbox process and thaws
+     its own copies.
+
+   The family never runs on both sides at once. This is td 4.20's rule, applied to a whole family.
+
+## 5. Phases
+
+Each phase is one PR with its tests. The shell's `ari` path is tested in every phase that touches
+programs or drawing, as section 1 of the shell doc requires.
+
+| Phase | Content | Tests |
+|---|---|---|
+| SH17a | `ari-sandbox` and its launcher: the session, the inherited pipes, the stdio log pipe, the warm-up, `Hello` with capabilities, ping, `close`, kill; exit and hang detection; the job object or process group (no confinement yet); the pid ranges; the limit of 16 processes; the shell's setting *Run sandboxed documents in their own process*, off. On Windows, `shell32`, SDL3 and ImageMagick delay-loaded or split out of what `ari-sandbox` links, with the CI import check | starts and answers; on Windows, the import check finds no `user32` or `gdi32`; a build-id mismatch is refused; the child is killed when the shell exits, on each platform, and after the starting thread ends; a crash posts *stopped* with its reason and the shell runs on; a start-up crash stops the application and never opens it in process; a sandbox process that stops reading is killed; a 17th sandboxed application is refused; the idle process's memory is measured and recorded |
+| SH17b | `state_transport_pipe` on the `Frame` wire; the replicating shard; the `mount_write_gate` with links, types, owners, HLC stamping, rates and the memory cap; the read scope and the holes' values; the subtree's snapshot on open; `fuzz_sh17_pipe`; the bench point `sh17.roundtrip`; the frame-count latency test. Needs SH17-Q14's escape fixes merged | writes under the mount cross both ways; each is refused and counted: a write outside the mount, one through a link to outside, one to a shell-owned key, a delegation, an unlisted `type_name`, an oversize frame, an oversize value, a write past the memory cap; a refused write outside the mount gets no value back; a far-future HLC is restamped; a write through a granted read-write hole lands, and one through a read-only hole does not; a hole's target change reaches the child; the backlog limit stops the application; a reopened mount's state arrives, with no key from outside the mount; every unlisted `Frame` kind closes the pipe; the transport passes the suite the gRPC and WS transports pass (`state_transport_*_test`); the fuzz smoke pass; the click's write by frame N+1; the bench is recorded |
+| SH17c | Programs in the sandbox process: the program host factored out of `Runtime::Impl`; `define` and `start` (init with windows held as *starting*, the resident, actions, and every other started program by the rule of 4.3); spawned and forked children; host verbs as calls through the call gate, with its quantities; the `has?` table; handles and file capabilities; notifications; ticks and the accounts; pushed `ps` rows and `kill`; signals and shutdown; Quit kills spawned children | every SH12 refusal in `ariadne_sandbox_test` holds out of process, with the same text; each of 4.3's differences, as stated there; a granted verb works, and a withdrawn one refuses at its next call; each quantity of the call gate refuses its excess; `(ps)` is confined and merged; a busy loop leaves the shell's frame time unchanged and posts the notice; Kill from `processes.ari`; hot reload sends a new `define` and keeps an unchanged resident; Restart; SIGTERM reaches a handler, then the child is killed after 2 s; the tmux runs on FTXUI and tvision; `init:`'s windows are held, then shown; a request.open with no input before it is dropped |
+| SH17d | Readers in the sandbox process, each reading from memory (OFF, RawIV, MRC, Assimp's embedded textures, scene sources and SDF meshes made to take bytes): data entries, routed pictures and players (decode there, present here, sound as PCM), rasters and streams as pictures, scene sources (the `realize_scene` split), mesh_lab, SceneWorld meshes, the decode-only process for icons; brokered file reads and proxied fetches; the validators and caps of 4.6, each against the memory cap; procedural nodes' parameter caps; the mount's memory counting its buffers; shared memory only if measured | each format is decoded out of process and drawn as in process (the SH3 and SH12 goldens); a video plays in sync with its sound; each is refused, by name: a malformed buffer header, an index out of range, an oversize image, a buffer past the remaining memory cap, a procedural parameter past its cap; a crash injected in a decoder (a test-only format) stops only that application; the memory cap counts a loaded volume; SH1's shipped-examples check passes with SH17 on; `ari` shows a picture |
+| SH17e | The OS sandbox: the Windows token, job and mitigations; Linux seccomp, namespaces or Landlock, rlimits and the delegated cgroup; the macOS profile and footprint watch; OpenBSD and FreeBSD, untested until a BSD leg exists; the confinement check before `Hello`; the *not isolated* badge and the refusal setting; then the setting on by default where confinement exists. Needs SH17d, so that the readers run under confinement before it is on by default | a test-only probe build of `ari-sandbox` (`CVC_SH17_PROBES`) tries each of these from inside: open a file, connect a socket, start a process, allocate past the cap, open another process, read the clipboard, map executable memory. Each is denied or kills the process. CI legs: Windows; macOS; Linux on the namespace path; Linux with seccomp and Landlock alone (Ubuntu 24.04's AppArmor default). SH17c's and SH17d's suites run again under confinement |
+| SH17f | Moving a running application out (4.14), on section 6's commits | a family moved mid-run ends as an unmoved one does (results, step counts); scopes that forks share stay shared; parked receivers get their messages; a move is refused while a call is in flight, a lock is held, or an object is shared with the shell, then made once it is free; a failure leaves the in-process family running |
+| SH17g | The golden: `shell_remote_golden` (SH15) run with SH17 on | its own checks, and: the remote document's process is confined (the probes are refused); killing it leaves the feed and nicotina's stand-in running |
+
+**Order.**
+
+- SH17a, SH17b, SH17c and SH17d go in that order. SH17b also needs SH17-Q14's escape fixes.
+- SH17e needs SH17d.
+- SH17f needs SH17c and section 6's MC.0 to MC.8.
+- SH17g needs SH15 and SH17e.
+
+SH17 as a whole stays off the golden's critical path (decision 13).
+
+**Files.** The program host (SH17c) is factored out of `ariadne.cpp`, which the shell sessions edit
+in every phase. Threaded Stage 3's Ariadne half (`ariadne.exec.parallel_actions`, td 4.15) edits
+the same functions. So SH17c starts from a master on which no open PR still edits `open_mount`,
+`make_action_context`, `finish_context`, `sandbox_env`, `spawn_child` or `submit_action`. The
+scene-source split (SH17d) edits `scene_realize.cpp` and `AriRuntime.cpp`, which SH3, SH4, SH5 and
+SH6 own, with the same rule.
+
+**Size.** These are engineer-day estimates, for ordering and comparing the phases, not a calendar:
+
+| Phase | Engineer-days |
+|---|---|
+| SH17a | 8-10 (the Windows link work included) |
+| SH17b | 8-10 |
+| SH17c | 14-18 |
+| SH17d | 18-24 (the readers from memory included) |
+| SH17e | 12-18 (three platforms, each with CI probes) |
+| SH17f | 5-7, after section 6 |
+| SH17g | 2-3 |
+
+## 6. state_exec prerequisites: Stage M's codec part
+
+The commits below are Stage M's codec part (td 4.20, 7), extended to families. They are labelled
+MC.n.
+
+- SH17f needs MC.0 to MC.8.
+- MC.9 and MC.10 complete the codec part of Stage M itself.
+- Where they go in state-exec-perf's plan is SH17-Q13.
+
+| Commit | Files | Change |
+|---|---|---|
+| MC.0 docs | the guide, section 9; td 4.20; `state_value_codec.h` | Say that migration ships metadata today, and what the codec keeps and leaves out |
+| MC.1 test: shared scopes (failing first) | `state_exec_codec_test.cpp` | A process paused inside a function that `set!`s a global is snapshotted and restored, and the outer frame must then read the new value. This fails on master, where the frames' environments decode as separate copies. A second case: a signal handler that closes over the global environment |
+| MC.2 codec: one walk per process | `state_value_codec.cpp` | One `value_writer` and one `value_reader` for the whole process, so one `__envs__` table and one `__spill__` table. The walk covers each frame's env, extra_env, expr, results, extra_vals and extra_lists, the global env, the macros, the signal handlers and the exit values. A list or dict reached twice is written once and decodes as one object. Older snapshots still decode |
+| MC.3 codec: park and handler state | `state_value_codec.cpp`; `restore` in `async_scheduler.cpp` and `scheduler.cpp` | The wait a process is parked in is kept: the channel key, `recv_seq`, the time left of `recv_deadline` and of `wake_time`, `awaiting_frame`. `restore` parks it again. A signal or watch handler's saved stack and result are kept too. Tests come first: a parked `msg-recv`, restored, gets its message, not nil; a sleep keeps its remaining time; a snapshot inside a handler resumes the interrupted program |
+| MC.3a freezing a parked process | `async_scheduler.*`, `process_table.h` | `freeze(pid)` and `thaw(pid)`: a parked process stays parked, keeps its park, and is not woken while frozen. A delivery or timer that falls due meanwhile is applied at the thaw. `pause` keeps its meaning. The codec takes a frozen process as it takes a paused one |
+| MC.4 codec: watches and pending signals | the same | `watch_handlers` (handler, path, last value; the restoring scheduler makes the root pin again), `next_watch_id`, `pending_watch_events`, `pending_signals` |
+| MC.5 codec: values | `state_value_codec.cpp`, `evaluator.cpp` | User classes and their instances are carried. The constructor, the methods and the default `init` and `finalize`, which are all natives today, are bound again at restore. A generator refuses the snapshot, naming it. Today it silently becomes nil |
+| MC.6 the family unit | `state_value_codec.*`, `async_scheduler.*`, `heap.cpp` | `snapshot_family(pids)` and `restore_family(node, env_for, pid_policy)`. The snapshot is one walk over several processes. It includes their pending messages on channel keys under given roots, and their parent links. **The isolation walk** checks that no object the family holds is held by a process outside it, and refuses with the object named if one is. td 4.15's Stage 3 needs the same walk: whichever lands first builds it, and the other reuses it. **Pids** are either kept (refused if one is taken), with the scheduler's pid source moved past them, or remapped (the map is returned; integers inside values are not rewritten, and this is documented). `restore_family` restores the family frozen. A member that cannot move is named: a call in flight, data work, a lock |
+| MC.7 rebind, and restore environments | `state_value_codec.cpp`, `async_scheduler.*` | `rebind_natives` covers every closure the walk decoded, which one table makes reachable. `restore` takes a function that builds each process's environment, because a host must build the context its natives capture |
+| MC.8 forwarding for moved pids | `async_scheduler.*`, `exec_router.h` | A directory entry "moved to <place>, pid <n>" for a family's old pids, kept until the family ends, so that `(kill pid)` and the router answer as td 4.20 says |
+| MC.9 the coordinator's migrate | `exec_coordinator.*` | It ships the full encode (MC.2 to MC.5) as chunks, with the process's pending messages on its channel keys. The target restores the process paused and acknowledges. The source kills its copy only after the acknowledgement, and resumes it on a failure, so one copy is left (MG-6). Until the source forgets the process, it forwards messages that arrive later on those keys to the target, and answers a control message for the moved pid with its new place. Built and tested on the synchronous scheduler the coordinator uses today: td says Stage M needs no groups. The coordinator on `async_scheduler` follows with S2c's `attach_pool` |
+| MC.10 lock holders (the first half of locks L7) | `exec_coordinator.cpp`, `state_value_codec.cpp` | A holder refused in the paused entry; `release_locks`; `locks_lost` and its `LockError` (locks 10.1). No leases yet |
+| MC.11 tests | `state_exec_codec_test.cpp`, `state_exec_coordinator_test.cpp` | FM-1 to FM-9 (below). MG-1, MG-4, MG-5 and MG-6, through two coordinators over a transport in one process. MG-2, with MC.10. MG-3 stays with locks L7's leases |
+
+**The family tests (FM):**
+
+| ID | Situation | Result |
+|---|---|---|
+| FM-1 | a process paused inside a function that `set!`s a global, snapshotted and restored (MC.1) | the outer frame reads the new value |
+| FM-2 | a fork family snapshotted together | parent and child still share the values and the closure-captured scopes they shared, and each keeps its own global scope |
+| FM-3 | a parked receiver and a sleeper | the receiver gets its message; the sleeper wakes at its time |
+| FM-4 | watches and pending signals | kept, and delivered after the restore |
+| FM-5 | a snapshot inside a signal handler | the interrupted program resumes after the handler |
+| FM-6 | a user-class instance; a generator | the instance's methods work and `(Name ...)` constructs; the generator is refused by name |
+| FM-7 | pids kept in a fresh scheduler | kept, and new pids come after them; refused when one is taken; the remap map is returned |
+| FM-8 | a member with a call in flight, with data work, or holding a lock | the family is refused, and every member is unchanged |
+| FM-9 | a family frozen while parked, with a message delivered and a timer due during the freeze | both take effect at the thaw, in order; nothing runs while frozen |
+
+**Size** (engineer-days):
+
+| Commits | Engineer-days |
+|---|---|
+| MC.0-MC.2 | 3-4 |
+| MC.3-MC.5 | 8-10 |
+| MC.6-MC.8 | 7-9 |
+| MC.9 | 5-6 |
+| MC.10 | 3 |
+| Tests and docs | 3 |
+| Total | about 29-35 |
+
+td gives Stage M as a whole 3-4 weeks. That estimate covers one process. It does not plan MC.3,
+MC.3a, MC.5, MC.6, MC.7 or the families. td's own leases and fencing (locks L7's second half) are
+not in this list.
+
+**Placement**, as SH17-Q13 decided:
+
+- **MC.0 to MC.2 now, beside Stage 3.**
+  - They fix a bug in the existing `snapshot`/`restore`, which pycvc and the scheduler API already
+    expose. The brief for this design called it a Stage 0 follow-up; td does not record it, and the
+    codec test calls it "a future Phase 3 item".
+  - They touch only `state_value_codec.*`, `state_exec_codec_test.cpp` and the docs. Stage 3's
+    files (td 7): `intrinsics.cpp`, `exec_pool.cpp`, a new `group_scheduler_ref`, `async_host.cpp`,
+    `async_scheduler.cpp` (`adopt`, detach), `heap.cpp` (the isolation walk) and `ariadne.cpp`
+    (`parallel_actions`).
+- **MC.3 to MC.8 after Stage 3's `async_scheduler.cpp` and `heap.cpp` commits merge.** They edit
+  `restore`, the park state and `pending_messages_` in `async_scheduler.cpp`, and MC.6 reuses
+  Stage 3's walk in `heap.cpp`. Stage 3's walk proves that one process shares nothing. MC.6 asks
+  the same question of a set: does any object the family holds belong to a process outside it.
+- **MC.9 and MC.10 after MC.5**, on the synchronous scheduler. MC.10 is with locks L7.
+
+SH17a to SH17e need none of these commits, so they do not wait for Stage 3's state_exec work.
+SH17c does wait for Stage 3's Ariadne half to leave `ariadne.cpp` quiet (section 5).
+
+## 7. Decisions
+
+Joe approved SH17-Q1 to SH17-Q19 on 2026-11-30, each as recommended. Each decision gives what was
+decided first, then the alternatives that were weighed, kept as history.
+
+- **SH17-Q1. Start there or move there** (4.1).
+  - **Decided: start there.** The sandbox process is started when the mount opens, and every
+    program of the mount is created in it.
+  - Migration is used only to move a running application out (SH17f).
+  - **This amended decision 13's premise** and the SH17 row's wording ("built on state_exec's
+    process migration"). Both now say that SH17 starts programs in the sandbox process and uses
+    migration only for SH17f.
+  - Alternative: load the application in the shell, then migrate it. That runs a stranger's
+    `init:` in the shell, and waits for the whole codec.
+- **SH17-Q2. One process per application, or per principal** (4.2).
+  - **Decided: per application**, that is per top-level mount. Nested mounts and `repeat:`
+    instances run in their entry's process.
+  - Alternative: per principal. That means fewer processes, but one application's crash takes its
+    siblings down, and the budgets and caps must be split inside one OS limit.
+- **SH17-Q3. Who parses and who runs** (4.3).
+  - **Decided:** the shell parses the document and keeps its lifecycle. The sandbox process is
+    a program host that runs what it is sent.
+  - Alternatives:
+    - a headless `Runtime` in the sandbox process, which parses the document itself and receives
+      events by widget id;
+    - parsing in the sandbox process, which sends the shell a canonical form.
+- **SH17-Q4. The read lane** (4.5).
+  - **Decided:** it stays in the shell, over the shell's copy of the state. A picked point or
+    the camera is current, and nothing crosses each frame.
+  - Its cost: the stranger's expressions run on the shell's evaluator, bounded to pure builtins
+    and a step budget (4.13).
+  - Alternative: the sandbox process computes the reactive values and writes them into state.
+    That would keep the evaluator out of the shell. But the values would be a frame or more stale,
+    and the sandbox process would need the shell's picks, focus and camera sent to it.
+- **SH17-Q5. Network, credentials and storage** (4.9).
+  - **Decided:** the shell proxies them.
+  - Alternative: the sandbox process holds its own. It would then need sockets, and the allowlist
+    would be enforced inside the attacker's process.
+- **SH17-Q6. Files** (4.9).
+  - **Decided:** brokered reads, and picked files as capabilities.
+  - Alternative: read-only file-system access to the document's `files_root`, through ACLs or bind
+    mounts on each platform.
+- **SH17-Q7. Transport** (4.10).
+  - **Decided:** a new `state_transport_pipe` on the `Frame` wire, over inherited pipes.
+  - Alternatives:
+    - extend `state_transport_ipc` with Windows support, a `Frame` mode and the gate;
+    - WS or gRPC over loopback.
+- **SH17-Q8. Shared memory for frames** (4.10).
+  - **Decided:** only if SH17d measures the pipe as too slow for the caps' worst case.
+- **SH17-Q9. Platforms with no OS confinement** (4.1, 4.7).
+  - **Decided:** run the application in process under SH12, its badge saying *not isolated*,
+    with a setting that refuses such documents.
+  - Where confinement exists, a sandbox process that fails to start stops the application. It is
+    never run in process instead.
+  - Alternative: always refuse on such platforms.
+- **SH17-Q10. The default.**
+  - **Decided:** off until SH17e, since without confinement a sandbox process buys only crash
+    isolation. Then on, wherever confinement exists.
+- **SH17-Q11. Crashes** (4.8).
+  - **Decided:** no automatic restart. The feed posts a notice, whose window has Restart.
+  - Alternative: one automatic restart, then stop.
+- **SH17-Q12. Locks** (4.11).
+  - **Decided:**
+    - no lock crosses the pipe;
+    - the shell refuses its own programs' locks on keys under an out-of-process mount;
+    - SH17f does not move lock holders: it retries for a second, then refuses. It never uses
+      `release_locks`.
+- **SH17-Q13. Does Stage M's codec part go ahead of threaded Stage 3?**
+  - **Decided: no, except the bug fix.**
+    - MC.0 to MC.2 now, beside Stage 3. They fix a bug, and share no files with Stage 3.
+    - MC.3 to MC.8 after Stage 3's `async_scheduler.cpp` and `heap.cpp` commits. MC.6 reuses
+      Stage 3's isolation walk.
+    - MC.9 and MC.10 after MC.5, on the synchronous scheduler; MC.10 with locks L7.
+
+    SH17a to SH17e go ahead now, independently of all of it. That keeps Joe's local-first order of
+    2026-11-12 for everything but a bug fix.
+  - Alternatives:
+    - **All of MC ahead of Stage 3.** td allows it, since Stage M needs only Stage 0 and locks L1 to
+      L3. MC.6 would then build the isolation walk, and Stage 3 would reuse it. It makes SH17f
+      possible about a month sooner, but Stage 3 waits about 6 weeks, and Stage 3 rebases its
+      `adopt` and move paths onto MC.3's changes in the same files.
+    - **Joe's 2026-11-12 order whole:** all of MC after S2c and locks L5 and L6, the bug fix
+      included. SH17f waits until then. SH17a to SH17e still go ahead.
+- **SH17-Q14. The shell gaps of section 3**: the four escapes, the Assimp texture escape, the
+  format checks that look only at the URI (the `ftyp` path to ImageMagick among them), the mount
+  lifecycle, and the network policy's private addresses.
+  - Who fixes them, and when?
+  - **Decided:** one SH12 follow-up PR by a shell session, before SH15's golden and before
+    SH17b. It starts from the failing cases recorded in the libcvc workstream. The private-address
+    check is SH11's, in its own PR.
+  - These are not SH17's work. But SH17b needs the first three escapes fixed, since a `/` bind,
+    seed or link target would give the pipe a way out of the mount.
+- **SH17-Q15. The browser** (4.7).
+  - **Decided:** record the Web Worker design. Do not schedule it until the native SH17e
+    lands.
+- **SH17-Q16. `local` applications out of process**, as an option for crash isolation of heavy
+  applications.
+  - **Decided:** later, and off by default.
+- **SH17-Q17. The binary.**
+  - **Decided:** `ari-sandbox`, built in a variant per package with that package's readers, and
+    found next to the libcvc library.
+- **SH17-Q18. A sandboxed video's sound** (4.6).
+  - **Decided:** decode there, present here. The sandbox process sends PCM with presentation
+    times, and the shell's player keeps the clock on its own sound device.
+  - Alternative: sandboxed video plays muted, on a wall clock.
+- **SH17-Q19. How many sandbox processes at once** (4.2).
+  - **Decided:** at most 16. Past that, a new sandboxed application is refused, naming the
+    limit. A setting changes the number.
+  - Alternative: no limit beyond the shell's 256 mounts.
+
+## 8. Risks
+
+- **Two copies of the subtree can drift apart**, through refused writes or ordering. The shell's
+  copy is the one of record. A refused write under the mount is answered with the current value.
+  SH17b tests both.
+- **Platform confinement is fragile:**
+  - Ubuntu's restriction of user namespaces;
+  - macOS's deprecated API;
+  - Windows DLL loading under a lowered token.
+
+  Each platform has layers that work without the strongest one. SH17e's probes run on every CI
+  leg, and the confinement check refuses a mount whose child is not confined.
+- **Memory.** Each sandboxed application costs a process and its base. SH17a measures the base,
+  and the limit of 16 processes bounds the total (SH17-Q19).
+- **Latency.** Under load, an action's change may be drawn one frame later than in process (4.10).
+- **Refactoring conflicts.** The program-host refactor touches the code the shell sessions and
+  Stage 3's Ariadne half edit most, so SH17c waits for a quiet `ariadne.cpp` (section 5).
+- **`init:` semantics** change slightly (4.3). Windows held as *starting* keep what the user sees
+  the same.
+- **The shell still parses the document** (YAML and the static scan), and still runs its read
+  lane (4.13). Both are bounded, and SH17-Q3 and SH17-Q4 are where to revisit them.
+- **wasm guests run interpreted** in the sandbox process (4.7). A guest-heavy document gets less
+  done within its step budget than in process.
+
+## 9. Not in scope
+
+- `local` principals out of process (SH17-Q16).
+- Hibernating background applications to disk. The family codec would allow it later.
+- Moving programs between machines: td Stage M, which reuses section 6.
+- Decoding on the GPU, or drawing, in the sandbox process.
+- The browser's workers (SH17-Q15).
+
+## 10. How this was made
+
+The facts come from four read-only surveys of master b02b33470, each citing `path:line`:
+
+1. the Ariadne mount family, the sandbox, principals, budgets, notifications, scenes and data, and
+   the terminal hosts;
+2. state transports, shards and gates, the coordinator's bus, arisrv's client programs, and any
+   subprocess, IPC or OS-sandbox code;
+3. every reader on the sandbox's format list: what it produces, on which thread, and the caps it
+   has;
+4. state_exec's process fields, messaging, watches, signals, fork and spawn, pids, the codec's
+   value types and its tests, and the coordinator.
+
+The codec and coordinator facts the task named were checked again by hand:
+
+- `ingest_migrated_process` runs `"nil"` (`exec_coordinator.cpp:972-1018`);
+- `encode_process` leaves out the inbox, watches and pending signals (`state_value_codec.h:66-73`);
+- `decode_frame` decodes each frame's env separately (`state_value_codec.cpp:916-919`).
+
+Two adversarial reviews then checked the draft: one of the code claims, one of completeness.
+Every finding is fixed in this text (10.1).
+
+### 10.1 Review findings
+
+**The code-claims review** made 18 findings: 3 major and 15 minor. It also listed about a hundred
+claims it found correct. The major three:
+
+- The readers need files. This led to the memory readers of 4.6 and SH17d.
+- `ari-sandbox` as linked would import `user32` and `gdi32`. This led to the link work in 4.2 and
+  SH17a.
+- The Assimp texture escape was missing from section 3 and SH17-Q14.
+
+The minor ones were wording and citations:
+
+- how fine the codec's walks are;
+- user-class methods;
+- what a fork shares;
+- the sandboxed channel policy;
+- today's migrate, which kills without waiting;
+- chunks, and WS's missing `fetch_chunk`;
+- Stage 3's files;
+- MC.9's link to S2c;
+- the geometry codec allocating before it checks;
+- three citation slips;
+- the init lane's missing memory cap;
+- the read lane's builtins;
+- td's figure for 1000 bystanders;
+- ImageMagick, libwebp, and the `ftyp` path to them.
+
+**The completeness review** made 25 findings: 17 major and 8 minor. The major ones and their fixes:
+
+| Finding | Fix |
+|---|---|
+| A refused write's answer leaked values from outside the mount | answered only under the mount (4.5) |
+| Links passed the gate, and SH9's read-write settings broke | the gate resolves links, holes are sent by their own paths, and SH17b waits for the escape fixes (4.5, SH17-Q14) |
+| Mutation metadata was trusted, and the replication was unnamed | the shell stamps its own HLC, `type_name` is on a list, and the shard, thread and conflict rule are named (4.5) |
+| The list of keys the shell owns under a mount was wrong | the keys the shell writes there, found by grep (section 3), each with an owner and a rule (4.5) |
+| Quantities were unbounded | caps on calls, sockets, handles, chunks, backlog and memory, with tests (4.5, 4.6, SH17b, SH17c) |
+| The evaluator, the static scan and procedural nodes were missing from what stays exposed | added to 4.13, with parameter caps on procedural nodes |
+| Falling back to in process was a downgrade a document could cause | no fallback where confinement exists (4.1, SH17-Q9) |
+| Widget pictures, players, icons and sound had no route | routing by scope, a decode-only process, and decode there, present here (4.6, SH17-Q18) |
+| Rasters, streams and `data-*` contradicted each other | they live in the sandbox process and cross as pictures; picked files are capabilities (4.5) |
+| SH17f could not pause a parked family | MC.3a's freeze, the family defined by owner and scope, the walk used as a check only (4.14, section 6) |
+| The prerequisites and their placement did not hold together | MC.9 on the synchronous scheduler with messages and forwarding; Q13's alternatives rewritten; sizes reconciled with td (section 6) |
+| The latency budget had unstated assumptions | waking on input, the budget defined against the next frame, and a frame-count test CI gates (4.10) |
+| The OS limits did not behave as stated | allocation failure against kill stated, one cap on two sides, caps against the remaining memory (4.6, 4.7, 4.8) |
+| wasm and the host's capabilities | interpreted guests, package variants, capabilities in `Hello` (4.2, 4.7) |
+| Signals, shutdown and the terminal | a session of its own, a log pipe for stdio, SIGTERM with a bounded wait, and tmux tests (4.2, 4.8, 4.12) |
+| The phase order | SH17e after SH17d, two Linux CI legs, BSD untested (section 5) |
+| Decision 13's premise | flagged as an amendment in 4.1 and SH17-Q1 |
+
+The minor ones:
+
+- pid ranges per sandbox process, and pushed `ps` rows (4.4);
+- the complete list of behaviour differences (4.3);
+- the program host's protocol: `define`, the order on open, the caps, the rule for every started
+  program (4.3);
+- SH14's one-second rule (4.5);
+- the hang window, the crash cleanup and Quit (4.8);
+- platform details: the starting thread, `clone3`, the warm-up, cgroup delegation, testing user
+  namespaces, the confinement check, `SystemRoot`, USER handles, the import check, one Windows pipe
+  kind (4.2, 4.7, 4.10);
+- the process limit, finding the binary, and the network claim (4.2, 4.9, SH17-Q19);
+- MC.5 against FM-6, and Q4's alternative (section 6, SH17-Q4).

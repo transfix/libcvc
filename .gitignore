@@ -42,6 +42,8 @@ doxygen_warnings.txt
 *.zip
 *.deb
 *.rpm
+# ... except a golden test's data, packaged like the data it stands in for
+!src/cvcGL/test/golden/data/*.tar.gz
 
 # Testing artifacts
 Testing/

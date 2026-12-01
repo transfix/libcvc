@@ -227,6 +227,7 @@ void t7_frame_run(const t7_subject<S, R> &s, const t7_options &opt, const R &ref
   std::string why;
   const int pid = cvc::schedule_sliced_job(a, job, o, &why);
   EXPECT_GE(pid, 0) << s.name << ": " << why;
+  EXPECT_EQ(cvc::sliced_jobs_running(a), pid >= 0 ? 1u : 0u) << s.name << ": the app's tasks";
   const auto start = std::chrono::steady_clock::now();
   while (pid >= 0 && cvc::sliced_job_running(a, pid)) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -240,6 +241,7 @@ void t7_frame_run(const t7_subject<S, R> &s, const t7_options &opt, const R &ref
       break;
     }
   }
+  EXPECT_EQ(cvc::sliced_jobs_running(a), 0u) << s.name << ": a task left running";
   ::testing::Test::RecordProperty("t7_frames", std::to_string(rep.frames));
   ::testing::Test::RecordProperty("t7_slowest_frame_ms", std::to_string(rep.slowest_frame_ms));
   std::cout << "[ T7 ] " << s.name << ": cooperative run " << rep.frames << " frames, slowest "

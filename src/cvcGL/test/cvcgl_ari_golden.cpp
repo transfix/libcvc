@@ -10,8 +10,8 @@
 // least 500 px on its short side, so the small-screen rule never closes them), ImGui's frame delta
 // pinned, and several frames at a fixed dt before the capture, so new windows have finished
 // appearing; where a custom node has work in flight (RealizedScene::pending_work: a contour_lab's
-// tile, a mesh_lab skeleton, a colour job), or the document says it has (its golden.wait key is 1:
-// a DSL job it started, such as volume_filters' filter), more frames until it is done, then those
+// tile, a mesh_lab skeleton, a colour job), a sliced task the document started runs, or it says it
+// has (golden.wait is 1: a dataset loading), more frames until it is done, then those
 // again for the UI to show what it published; where the scene has volren nodes, more frames until
 // each shows a finished raycast (they raycast on a worker thread). The test then renders one frame
 // more and requires it to be identical to the capture. When ImGui drew exactly the same UI in both
@@ -42,6 +42,7 @@
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/core/app.h>
+#include <cvc/core/sliced_task.h>
 #include <cvc/gl/CameraController.h>
 #include <cvc/gl/ImGuiOverlay.h>
 #include <cvc/gl/SceneGraph.h>
@@ -337,8 +338,10 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
   // request a finished job left) starts the count over. A slow machine only takes more frames
   // here; a document whose nodes register no probe takes none. The ceiling is a hang guard.
   // The document's scene, and its mounted documents' (ARIADNE_SHELL.md 4.3), alike. Work no node
-  // knows of (a DSL job a document started with a -start form, a dataset loading before it) is
-  // the document's to declare: while its golden.wait key is 1, it is in flight too.
+  // knows of is in flight too: a job the document's own program started ((<op>-start ...): a
+  // sliced task on the app's scheduler, until it ends; cvc::sliced_jobs_running), and whatever
+  // else the document declares (a dataset loading before its job starts) by keeping its
+  // golden.wait key at 1.
   int workFrames = 0;
   std::vector<const cvc::gl::ariadne::RealizedScene *> scenes = rt.mounted_scenes();
   if (const cvc::gl::ariadne::RealizedScene *own = rt.realized())
@@ -348,7 +351,7 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
   };
   cvc::state &docWait = rt.app_runtime().app().root()(
       rt.prefix().empty() ? std::string("golden.wait") : rt.prefix() + ".golden.wait");
-  const auto docBusy = [&] { return docWait.value() == "1"; };
+  const auto docBusy = [&] { return docWait.value() == "1" || cvc::sliced_jobs_running(app) > 0; };
   if (any_scene([](const auto *s) { return !s->pending_work.empty(); }) || docBusy()) {
     const auto busy = [&] {
       if (docBusy())
