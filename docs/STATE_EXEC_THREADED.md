@@ -1912,16 +1912,17 @@ The tree is the one mutable structure all groups share. Stage 0 made the DSL's u
 | Kind | In group 0 or a host-affinity group | In an `any` group |
 |---|---|---|
 | `any` | installed as it is | installed as it is; it runs on whatever thread pumps the group, so it touches only its own context, thread-safe tables and the tree through pinned lookups |
-| `host_proxied` | installed as it is | installed as a wrapper. On the `pump_all`'s caller, at threads 0, or with no `pump_all` active, the body runs inline, as today. On a worker the process parks through `begin_external`, and the body goes onto the call's host-call queue with copies of its arguments (a share-mode copy, made as the process's deep-data work when one is compound); the caller runs it once the group's pump has ended, and the result comes back as a completion at the group's next pump. For an attached group (Stage 2) the queue is its attaching thread's, below |
+| `host_proxied` | installed as it is | installed as a wrapper. On the `pump_all`'s caller, at threads 0, or with no `pump_all` active, the body runs inline, as today (a host family's group in a threaded `pump_all` excepted: below). On a worker the process parks through `begin_external`, and the body goes onto the call's host-call queue with copies of its arguments (a share-mode copy, made as the process's deep-data work when one is compound); the caller runs it once the group's pump has ended, and the result comes back as a completion at the group's next pump. For an attached group (Stage 2) the queue is its attaching thread's, below |
 | `host_only` (`register_action_intrinsics`'s kind when given none) | installed as it is | not installed: a call is a NameError at any thread count, never a race, and `has?` does not see it. A document whose env would hold one is `affinity::host` (4.12) |
 
 **Host families** (Stage 3, built in S3d; `exec_group::options::host_family`). Groups given one
-token are a family: in a `pump_all` with workers, a body of one runs only while no group of the
-family is being stepped (its pump over, or its worker blocked on a body it queued), and no group of
-the family starts a pump while one runs, so a body never runs beside a step of its family, as the
-rule above has it for its own group. The caller pumping a family's group queues its bodies too (the
-process parks as on a worker), and at a call that cannot park waits for the family to stop
-stepping before it runs the body. Ariadne gives one token to an isolated document's group and its
+token are a family: in a threaded `pump_all` (workers, not deterministic), a body of one runs only
+while no group of the family is being stepped (its pump over, or its worker blocked on a body it
+queued), and no group of the family starts a pump while one runs, so a body never runs beside a
+step of its family, as the rule above has it for its own group. The caller pumping a family's group
+queues its bodies too (the process parks as on a worker), and at a call that cannot park waits for
+the family to stop stepping, runs the bodies its group queued earlier, then this one (a
+host_proxied call inside those runs inline, the family held). Ariadne gives one token to an isolated document's group and its
 action groups (4.12), whose steps write one subtree while the bodies (raster mirrors, the `data-*`
 and `app-*` verbs) walk it unpinned and use the document scope's raw pointers. No token: the rule
 above alone. An attached group ignores it (`exec_pool.h`, `run_on_host`).

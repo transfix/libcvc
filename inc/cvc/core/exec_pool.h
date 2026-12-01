@@ -173,7 +173,8 @@ public:
   //   thread pumps the group" holds for every group of the family, and no group of the family
   //   starts a pump while one of its bodies runs; the caller pumping such a group queues its body
   //   too (its process parks as on a worker), and at a call that cannot park waits for the family
-  //   to stop stepping before it runs the body;
+  //   to stop stepping, runs the bodies its group queued earlier, then this one (a host_proxied
+  //   call inside those runs inline, the family held);
   // - one group's bodies run in the order they were queued; bodies of different groups run as
   //   they become runnable, not in queue order across groups;
   // - "the host thread" is the caller of that pump_all: two callers run their own queues at once.

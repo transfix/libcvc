@@ -1982,6 +1982,69 @@ TEST(Groups, GR11_AProxiedCallInAGeneratorBlocksItsWorker) {
   }
 }
 
+// GR-11b (td 4.9; S3d's skeptic #1): two host_proxied calls that cannot park (apply calls a native
+// inline, under native nesting), one after the other, on a worker. The caller runs the first body,
+// which releases the worker inside it; the worker queues the second while the caller is still
+// destroying the first body's closure (its capture waits a moment as it goes, once), and the second
+// body must still run: the worker is blocked again. Before the fix the caller marked the worker
+// unblocked after the second was queued, so that body never ran and pump_all never returned; a
+// watchdog turns the hang into a failure (it only bounds a hang: rule 7).
+TEST(Groups, GR11b_TwoBlockedProxiedCallsInARowOnAWorker) {
+  struct slow_once {
+    std::shared_ptr<std::atomic<bool>> armed; // a moved-from copy holds none
+    explicit slow_once(std::shared_ptr<std::atomic<bool>> a) : armed(std::move(a)) {}
+    slow_once(const slow_once &) = default;
+    slow_once(slow_once &&) noexcept = default;
+    slow_once &operator=(const slow_once &) = default;
+    slow_once &operator=(slow_once &&) noexcept = default;
+    ~slow_once() {
+      if (armed && armed->exchange(false))
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  };
+  pool_app w(4);
+  if (w.pool.threads() == 0)
+    GTEST_SKIP() << "the pool has no worker";
+  caller_hold hold(w, "gr11bhold");
+  std::thread::id pumped_on;
+  group_world target(w, "gr11b", group_affinity::any, [&](exec_group::options &o) {
+    o.pump_hook_for_test = [&](exec_group &) {
+      if (!hold.go.load())
+        pumped_on = std::this_thread::get_id();
+      hold.go.store(true);
+    };
+  });
+  slow_once slow(std::make_shared<std::atomic<bool>>(false));
+  target.g().install(
+      target.env, "proxied",
+      [slow](call_args) -> value_t {
+        (void)slow;
+        return value_t(int64_t(7));
+      },
+      provider_affinity::host_proxied);
+  slow.armed->store(true); // the copies made by install are gone: the first body's goes slowly
+  const int uses = target.submit("(+ (apply proxied (list)) (apply proxied (list)))");
+  w.pool.set_last_pump_for_test(hold.g(), 1e-3);
+  w.pool.set_last_pump_for_test(target.g(), 1e-3);
+  std::atomic<bool> returned{false};
+  std::thread watchdog([&] {
+    for (int i = 0; i < 1200 && !returned.load(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (!returned.load()) {
+      std::fprintf(stderr, "GR-11b: pump_all did not return: the second body never ran\n");
+      std::fflush(stderr);
+      std::_Exit(3);
+    }
+  });
+  w.pool.pump_all(std::vector<exec_group *>{&hold.g(), &target.g()}, steps_only(100000),
+                  clock_type::now() + std::chrono::hours(1));
+  returned.store(true);
+  watchdog.join();
+  EXPECT_NE(pumped_on, std::this_thread::get_id()) << "the group was pumped on the caller";
+  EXPECT_EQ(target.outcome(uses), "14");
+  EXPECT_FALSE(slow.armed->load()) << "the first body's closure was not destroyed slowly";
+}
+
 // --- Stage 2a continuous pool (td 8.3, 8.11) ---
 //
 // S2.md section 4's CT cases and ST-3 (S2a.9): attached groups in continuous mode (exec_pool's

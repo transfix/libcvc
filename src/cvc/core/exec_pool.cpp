@@ -95,6 +95,10 @@ struct entry {
   std::uint64_t skipped_since = 0; // skipped from that call on: starts first
   bool running = false;            // being pumped now (under the pool's mutex)
   bool blocked = false; // its worker waits for a host body it queued (under the pool's mutex)
+  // Stage 3 (S3d): its caller runs a body of it inline, holding its host family (the pump_all's
+  // caller, at a call that cannot park): a host_proxied call inside runs inline too. Only that
+  // thread reads or writes it.
+  bool caller_body = false;
   std::vector<std::function<void()>> deferred; // its on_complete calls, for after the join
   std::uint64_t finished = 0;                  // when its pump ended (the callbacks' order)
 };
@@ -1332,7 +1336,7 @@ entry *family_pumped_by_caller(se::exec_group &group) noexcept {
   entry *e = entry_of(group);
   const std::thread::id self = std::this_thread::get_id();
   if (!e || !e->call->threaded || e->call->caller != self ||
-      e->pumper.v.load(std::memory_order_relaxed) != self || !family_of(e->group))
+      e->pumper.v.load(std::memory_order_relaxed) != self || !family_of(e->group) || e->caller_body)
     return nullptr;
   return e;
 }
@@ -2210,8 +2214,12 @@ std::vector<state_exec::exec_group *> exec_pool::pump_all(
           lk.unlock();
           run_for_group(c, *hc.e->group, hc.fn, &lk);
           lk.lock();
+          // Its worker resumes now, released inside the body (proxy_on_worker's rendezvous), and
+          // may have queued its next waiting body before this relock: it is blocked again then,
+          // and that body must stay runnable (S3d skeptic #1; a worker has one at most).
           if (hc.waits)
-            hc.e->blocked = false; // its worker resumes now
+            hc.e->blocked = std::any_of(c.queue.begin(), c.queue.end(),
+                                        [&](const host_call &q) { return q.e == hc.e && q.waits; });
           c.running_body = nullptr;
           if (c.family_body) {
             c.family_body = nullptr;
@@ -3357,7 +3365,9 @@ void run_on_host_waiting(exec_pool &pool, state_exec::exec_group &group, std::fu
   // Stage 3 (S3d): the caller pumping a group of a host family, at a call that cannot park: it
   // cannot queue for itself, so it waits here until no group of the family is stepping (each pump
   // ends within its budget; a worker blocked on a body it queued counts as not stepping), holds
-  // off the family's pumps as a queued body does, and runs it.
+  // off the family's pumps as a queued body does, runs the bodies its group queued before this
+  // one (one group's bodies run in the order they were queued), and then this one. A
+  // host_proxied call inside them runs inline (caller_body): the family is held.
   if (entry *const f = family_pumped_by_caller(group); f && f->call->pool->self == &pool) {
     call_state &c = *f->call;
     const void *const fam = family_of(f->group);
@@ -3365,17 +3375,30 @@ void run_on_host_waiting(exec_pool &pool, state_exec::exec_group &group, std::fu
     f->blocked = true; // not stepping while it waits and runs
     c.cv.wait(lk, [&] { return !c.family_body && !family_stepping(c, fam); });
     c.family_body = fam;
+    std::vector<std::function<void()>> earlier;
+    for (auto it = c.queue.begin(); it != c.queue.end();) {
+      if (it->e == f) {
+        earlier.push_back(std::move(it->fn));
+        it = c.queue.erase(it);
+      } else {
+        ++it;
+      }
+    }
     lk.unlock();
     struct release {
       call_state &c;
       entry &f;
       ~release() {
+        f.caller_body = false;
         std::lock_guard<std::mutex> lock(c.pool->m);
         c.family_body = nullptr;
         f.blocked = false;
         c.cv.notify_all();
       }
     } done{c, *f};
+    f->caller_body = true;
+    for (std::function<void()> &body : earlier)
+      run_for_group(c, *f->group, body, &lk);
     fn();
     return;
   }

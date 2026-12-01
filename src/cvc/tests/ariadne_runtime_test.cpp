@@ -48,6 +48,7 @@
 #include <cvc/state/state_exec/async_host.h>      // register_async_fn on app.exec_async_host()
 #include <cvc/state/state_exec/async_scheduler.h> // exec_scheduler().post_message end-to-end test
 #include <cvc/state/state_exec/builtins.h>        // host-intrinsic seam test: register_fn
+#include <cvc/state/state_exec/data_job.h>        // PA-14: call_function from a host body
 #include <cvc/state/state_exec/exec_group.h>      // Stage 1b: an isolated document's group
 #include <cvc/state/state_exec/heap.h>            // collect_cycles / tracked_objects
 #include <cvc/state/state_exec/intrinsics.h>      // intrinsics_context.root_path (pool-task test)
@@ -16592,9 +16593,10 @@ TEST(AriadneIsolatedDocs, PA08_ASandboxedScopesActionStaysInTheDocumentsGroup) {
 // PA-9 (S3d.R3a M1; exec_group::options::host_family): a document's host_proxied bodies never run
 // beside a step of its groups. With 3 action groups on the workers (CVC_EXEC_FORCE_MOVE), some
 // actions call an `any` probe whose step raises a counter while it runs, and others call a
-// host_proxied probe whose body samples the counter: parked calls, calls inside a native's callback
-// (collections.map: they cannot park, so a worker waits for its body, or the frame's caller waits
-// for the family), from steps the workers and the caller pump. Every body sees the counter at 0.
+// host_proxied probe whose body samples the counter: parked calls, and calls through apply, two in
+// a row (apply calls a native inline, under native nesting, so they cannot park: a worker waits for
+// its body, or the frame's caller waits for the family), from steps the workers and the caller
+// pump. Every body sees the counter at 0.
 // Before the host family a body ran once its own group's pump ended, beside its siblings' steps.
 TEST(AriadneIsolatedDocs, PA09_HostBodiesNeverRunBesideTheDocumentsSteps) {
   namespace se = cvc::state_exec;
@@ -16662,7 +16664,7 @@ TEST(AriadneIsolatedDocs, PA09_HostBodiesNeverRunBesideTheDocumentsSteps) {
       rt.run_program("(begin (pa9-host) (pa9-host))", done);
     }
     ++*left;
-    rt.run_program("(collections.map (list 1 2) (lambda (x) (pa9-host)))", done);
+    rt.run_program("(begin (apply pa9-host (list)) (apply pa9-host (list)))", done);
     expected += 6;
     ASSERT_TRUE(frames_until([&] { isolated_frame(app, rt); }, [&] { return *left == 0; }))
         << "round " << round << ": an action never ended";
@@ -16812,4 +16814,171 @@ TEST(AriadneIsolatedDocs, PA12_ASecondDecisionDoesNotStrandAPlacedAction) {
   EXPECT_EQ(how, "");
   EXPECT_EQ(at_done, "1") << "the caller was told before the action's write";
   EXPECT_EQ(isolated_value(app, "docs.pa12.w"), "1") << "the action never ran";
+}
+
+namespace {
+
+// For PA-13 and PA-14: an `any` probe that records the thread its step ran on, and a frame whose
+// pump_all wakes no helper (each of the document's groups last pumped in 0 s, under the pool's
+// inline_below), so its caller pumps the action group itself.
+struct where_probe {
+  std::mutex m;
+  std::vector<std::thread::id> threads;
+  void note() {
+    std::lock_guard<std::mutex> lock(m);
+    threads.push_back(std::this_thread::get_id());
+  }
+  bool all_on(std::thread::id t) {
+    std::lock_guard<std::mutex> lock(m);
+    return !threads.empty() &&
+           std::all_of(threads.begin(), threads.end(), [t](std::thread::id x) { return x == t; });
+  }
+  void clear() {
+    std::lock_guard<std::mutex> lock(m);
+    threads.clear();
+  }
+};
+
+void register_where_probe(cvc::app &app, const std::shared_ptr<where_probe> &w,
+                          const std::string &name) {
+  namespace se = cvc::state_exec;
+  register_action_intrinsics(
+      app,
+      [w, name](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+        se::builtins::register_fn(env, name, [w](std::span<const se::value_t>) -> se::value_t {
+          w->note();
+          return se::value_t(std::monostate{});
+        });
+      },
+      se::provider_affinity::any);
+}
+
+void caller_pumped_frame(cvc::app &app, Runtime &rt) {
+  app.exec_pool().set_last_pump_for_test(*rt.isolated_group(), 0.0);
+  for (cvc::state_exec::exec_group *g : rt.action_groups())
+    app.exec_pool().set_last_pump_for_test(*g, 0.0);
+  isolated_frame(app, rt);
+}
+
+// Turns a hang into a failure (rule 7: it bounds, it asserts no time).
+struct hang_watchdog {
+  std::atomic<bool> done{false};
+  std::thread t;
+  explicit hang_watchdog(const char *what)
+      : t([this, what] {
+          for (int i = 0; i < 1200 && !done.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          if (!done.load()) {
+            std::fprintf(stderr, "%s: hung\n", what);
+            std::fflush(stderr);
+            std::_Exit(3);
+          }
+        }) {}
+  ~hang_watchdog() {
+    done.store(true);
+    t.join();
+  }
+};
+
+} // namespace
+
+// PA-13 (S3d skeptic #3): one group's host bodies run in the order they were queued, when the
+// frame's caller pumps a group of a host family. An action's parkable call queues its body (it
+// parks); a later action's call that cannot park (apply) waits for the family, then runs the
+// earlier body first and its own after: it reads what the first one wrote.
+TEST(AriadneIsolatedDocs, PA13_ACallThatCannotParkRunsAfterItsGroupsQueuedBodies) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  parallel_actions(app, 1, "1");
+  auto where = std::make_shared<where_probe>();
+  register_where_probe(app, where, "pa13-where");
+  auto stored = std::make_shared<std::string>();
+  register_action_intrinsics(
+      app,
+      [stored](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+        se::builtins::register_fn(env, "pa13-set",
+                                  [stored](std::span<const se::value_t> a) -> se::value_t {
+                                    if (const auto *s = std::get_if<std::string>(&a[0].v))
+                                      *stored = *s;
+                                    return se::value_t(std::monostate{});
+                                  });
+        se::builtins::register_fn(
+            env, "pa13-get",
+            [stored](std::span<const se::value_t>) -> se::value_t { return se::value_t(*stored); });
+      },
+      se::provider_affinity::host_proxied);
+  Runtime rt(app, "docs.pa13");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, true, true);
+  rt.set_root(group({text("pa13")}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.action_groups().size(), 1u);
+  const std::thread::id frame_thread = std::this_thread::get_id();
+  int on_caller = 0;
+  for (int round = 0; round < 20 && on_caller == 0; ++round) {
+    const std::string v = "v" + std::to_string(round);
+    where->clear();
+    std::string set_how = "pending", get_how = "pending";
+    rt.run_program("(begin (pa13-where) (pa13-set \"" + v + "\"))",
+                   [&](const std::string &h) { set_how = h; });
+    rt.run_program("(begin (pa13-where) (state-set \"got\" (apply pa13-get (list))))",
+                   [&](const std::string &h) { get_how = h; });
+    caller_pumped_frame(app, rt);
+    for (int f = 0; f < 20 && (set_how == "pending" || get_how == "pending"); ++f)
+      isolated_frame(app, rt);
+    ASSERT_EQ(set_how, "");
+    ASSERT_EQ(get_how, "");
+    if (!where->all_on(frame_thread))
+      continue; // a worker pumped it: its bodies run in order at the join anyway
+    ++on_caller;
+    EXPECT_EQ(isolated_value(app, "docs.pa13.got"), v)
+        << "the call that cannot park ran ahead of its group's queued body";
+  }
+  EXPECT_EQ(on_caller, 1) << "the frame's caller never pumped the action group";
+}
+
+// PA-14 (S3d skeptic #4): a host_proxied call made inside a body the frame's caller runs at a call
+// that cannot park (its family held) runs inline, instead of waiting for the hold it is under.
+TEST(AriadneIsolatedDocs, PA14_AProxiedCallInsideACallersBodyRunsInline) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  parallel_actions(app, 1, "1");
+  auto where = std::make_shared<where_probe>();
+  register_where_probe(app, where, "pa14-where");
+  register_action_intrinsics(
+      app,
+      [](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+        se::builtins::register_fn(env, "pa14-call", [](se::call_args a) -> se::value_t {
+          return se::call_function(a.context(), a[0], {}, "pa14-call");
+        });
+        se::builtins::register_fn(env, "pa14-leaf", [](std::span<const se::value_t>) {
+          return se::value_t(std::string("leaf"));
+        });
+      },
+      se::provider_affinity::host_proxied);
+  Runtime rt(app, "docs.pa14");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, true, true);
+  rt.set_root(group({text("pa14")}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.action_groups().size(), 1u);
+  const std::thread::id frame_thread = std::this_thread::get_id();
+  hang_watchdog dog("PA-14");
+  int on_caller = 0;
+  for (int round = 0; round < 20 && on_caller == 0; ++round) {
+    where->clear();
+    cvc::state::instance(app)("docs.pa14.r").value(std::string(""));
+    std::string how = "pending";
+    rt.run_program("(begin (pa14-where) (state-set \"r\" (apply pa14-call (list pa14-leaf))))",
+                   [&](const std::string &h) { how = h; });
+    caller_pumped_frame(app, rt);
+    for (int f = 0; f < 20 && how == "pending"; ++f)
+      isolated_frame(app, rt);
+    ASSERT_EQ(how, "");
+    EXPECT_EQ(isolated_value(app, "docs.pa14.r"), "leaf");
+    on_caller += where->all_on(frame_thread) ? 1 : 0;
+  }
+  EXPECT_EQ(on_caller, 1) << "the frame's caller never pumped the action group";
 }
