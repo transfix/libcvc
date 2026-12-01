@@ -4978,6 +4978,42 @@ TEST(MovesT, AMoveOfEveryProcessTakesEachMovableReadyOne) {
   EXPECT_TRUE(w.a->sched().get_process_info(held));
 }
 
+// (the walk) A message delivered in the drain that applies the move holds no owner there once
+// applied: the waiting process's frame alone holds it, so the walk finds it isolated and the move
+// goes through (it was refused as sharing a dict, its frame's result, while the drain's batch
+// still held the message).
+TEST(MovesT, AMoveInTheDrainThatDeliversItsMessage) {
+  t3_world w;
+  // Its intrinsics bound to a context of its own, which only it keeps alive; its base frozen.
+  auto ctx = std::make_shared<se::intrinsics_context>();
+  se::intrinsics_context *const raw = ctx.get();
+  raw->sched = &w.a->sched();
+  raw->proc = se::make_process();
+  raw->proc->pid = 0;
+  se::apply_chroot(*raw, cvc::state::instance(w.app), "");
+  const se::environment_ptr base = se::builtins::make_default_environment();
+  se::register_intrinsics(base, raw);
+  base->frozen = true;
+  se::execute_options o;
+  o.env = se::environment::extend(base);
+  o.keep_alive = std::move(ctx);
+  o.rebind = [raw](se::exec_group &g) { raw->sched = &g.sched(); };
+  const int pid = w.a->execute(std::string(R"((get-attr (msg-recv "t4.k") "payload"))"), o);
+  o = se::execute_options{};
+  t3_world::pump(*w.a);
+  ASSERT_EQ(w.a->sched().get_process_info(pid)->status, se::process_status::waiting);
+  ASSERT_TRUE(w.a->sched().post_message("t4.k", envelope("hi")));
+  t4_move m;
+  ASSERT_TRUE(t4_post_move(*w.a, pid, *w.b, m));
+  w.a->sched().drain_ingress(); // the message, then the move, in one batch
+  ASSERT_EQ(m.done, std::optional<bool>(true));
+  t3_world::pump(*w.b);
+  EXPECT_EQ(m.adopted, (std::vector<std::pair<int, bool>>{{pid, true}}));
+  const std::optional<se::value_t> r = w.b->sched().get_result(pid);
+  ASSERT_TRUE(r && std::holds_alternative<std::string>(r->v));
+  EXPECT_EQ(std::get<std::string>(r->v), "hi");
+}
+
 // (the walk) AD-9's shape: the moved process's frame account leaves the source, whose frame reset
 // no longer touches it; the target's does.
 TEST(MovesT, TheMovedAccountLeavesTheSource) {
@@ -5009,12 +5045,24 @@ TEST(MovesT, AMoveRacingTheTargetsTeardownLosesNothing) {
   int refused = 0, posted = 0;
   for (int round = 0; round < 40; ++round) {
     std::unique_ptr<se::exec_group> c = w.make("c");
-    const int pid = t4_movable(w, *w.a, kT4Loop);
+    // A heap of its own big enough that the walk takes a while: the teardown may land before the
+    // detach looks at the target, during the walk (between its two looks), or after the post.
+    se::execute_options o;
+    o.env = se::environment::extend(se::frozen_builtins(w.app));
+    o.rebind = [](se::exec_group &) {};
+    std::vector<se::value_t> rows;
+    for (int i = 0; i < 4000; ++i)
+      rows.push_back(se::make_list({se::value_t(static_cast<int64_t>(i))}));
+    o.env->set("rows", se::make_list(std::move(rows)));
+    const int pid = w.a->execute(std::string(kT4Loop), o);
+    o = se::execute_options{};
     t4_move m;
     ASSERT_TRUE(t4_post_move(*w.a, pid, *c, m));
     std::atomic<bool> go{false};
     std::thread killer([&] {
       while (!go.load())
+        std::this_thread::yield();
+      for (int s = 0; s < round % 8; ++s) // a start that varies by round
         std::this_thread::yield();
       c.reset();
     });

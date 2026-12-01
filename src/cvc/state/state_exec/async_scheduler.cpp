@@ -2646,14 +2646,19 @@ void async_scheduler::apply_control(int pid, control_cmd &cmd, bool &counted_out
 }
 
 void async_scheduler::apply_entry(ingress_entry &e, bool &counted_out) {
+  // Stage 3: an entry applied keeps no owner of its message in the batch, so a move applied later
+  // in the same drain walks its receiver's frame as the only holder (S3-Q2's counts).
   if (posted_message *m = std::get_if<posted_message>(&e)) {
-    deliver_home(m->key, m->value, false); // a host's message for a key homed here (or '#')
+    const value_t msg = std::move(m->value);
+    deliver_home(m->key, msg, false); // a host's message for a key homed here (or '#')
   } else if (posted_control *c = std::get_if<posted_control>(&e)) {
     apply_control(c->pid, c->cmd, counted_out);
   } else if (posted_process_box *pp = std::get_if<posted_process_box>(&e)) {
     apply_process(*pp); // Stage 3: a spawn or an adopt
   } else {
-    apply_route(std::get<detail::route_entry>(e));
+    detail::route_entry &r = std::get<detail::route_entry>(e);
+    apply_route(r);
+    r.value = value_t{}; // applied (a throw keeps it: entry_threw reads it)
   }
 }
 
