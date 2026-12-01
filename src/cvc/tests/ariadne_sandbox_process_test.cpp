@@ -912,6 +912,44 @@ root:
   EXPECT_TRUE(contains(warnings, "processes: 'colour' is not one of bind, own, max")) << warnings;
 }
 
+// The schema (ari.v1.schema.json, with #1663's rules) takes the block as the loader does, and
+// points at each bad key.
+TEST(AriSandboxLoader, TheSchemaTakesASlotsProcessesAndFindsItsMistakes) {
+  if (!ca::have_yaml() || !ca::have_jsonschema())
+    GTEST_SKIP() << "libcvc built without yaml-cpp or json-schema-validator";
+  cvc::app app;
+  const ca::ValidationResult good =
+      ca::validate_string(app, R"(meta: { name: S, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    processes: { bind: s.processes, own: true, max: 4 }
+  - mounts: more
+    processes: { own: false }
+)");
+  std::string issues;
+  for (const ca::SchemaIssue &i : good.issues)
+    issues += "\n  " + i.text();
+  EXPECT_TRUE(good.ok()) << good.error << issues;
+  const ca::ValidationResult bad =
+      ca::validate_string(app, R"(meta: { name: S, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    processes: { own: maybe, max: 200, colour: blue }
+)");
+  ASSERT_TRUE(bad.checked) << bad.error;
+  std::set<std::string> pointers;
+  for (const ca::SchemaIssue &i : bad.issues)
+    pointers.insert(i.pointer);
+  for (const char *p : {"/root/0/processes/own", "/root/0/processes/max"})
+    EXPECT_TRUE(pointers.count(p)) << p << " in" << [&] {
+      std::string s;
+      for (const std::string &q : pointers)
+        s += " " + q;
+      return s;
+    }();
+  EXPECT_FALSE(bad.ok());
+}
+
 TEST_F(OwnProcessShell, TheSettingIsOffByDefault) {
   start(false);
   const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
