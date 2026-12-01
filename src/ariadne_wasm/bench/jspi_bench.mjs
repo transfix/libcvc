@@ -157,7 +157,11 @@ const URL_ = `http://127.0.0.1:${server.address().port}/jspi_bench.html${QUERY ?
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'jspi-bench-chrome-'));
 const chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=0',
                               `--user-data-dir=${profile}`, '--no-first-run',
-                              '--no-default-browser-check', 'about:blank'],
+                              '--no-default-browser-check',
+                              // Chrome 158-159's renderer SIGSEGV on a JSPI stack: see
+                              // src/arigl/web/test/arigl_web_smoke.mjs's startChrome.
+                              '--enable-features=StackScanMaxFramePointerToStackEndGap',
+                              'about:blank'],
                      {stdio: ['ignore', 'ignore', 'pipe']});
 const devtools = await new Promise((resolve, reject) => {
   let err = '';

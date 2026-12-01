@@ -260,6 +260,8 @@ async function launch(name, micWav) {
     `--use-file-for-fake-audio-capture=${micWav}`, '--autoplay-policy=no-user-gesture-required',
     ...(GPU ? ['--enable-gpu', '--ignore-gpu-blocklist', '--use-angle=gl']
             : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
+    // Chrome 158-159's renderer SIGSEGV on a JSPI stack: see arigl_web_smoke.mjs's startChrome.
+    '--enable-features=StackScanMaxFramePointerToStackEndGap',
     '--window-size=1280,800',
     ...(AUDIBLE ? [] : ['--mute-audio']), 'about:blank'
   ], {stdio: ['ignore', 'ignore', 'pipe']});
