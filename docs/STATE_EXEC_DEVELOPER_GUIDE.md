@@ -25,7 +25,10 @@ own. Stage S lets a pick run several steps ([Runs](#runs-several-steps-a-pick-sl
 built continuous mode, groups pumped whenever they have work ([Continuous mode](#continuous-mode)),
 the split kernel pools and the long-step monitor. S2b built the router, messages and process control
 across groups ([Messages and control across groups](#messages-and-control-across-groups)), and the
-owner rule ([Process Lifecycle](#process-lifecycle-from-dsl)). Which scheduler each host and Ariadne
+owner rule ([Process Lifecycle](#process-lifecycle-from-dsl)). Stage 3's first part, S3a, is built
+too: the move core, which moves a live process from one group to another with its pid ([Moving a
+process between groups](#moving-a-process-between-groups)); isolated spawns (S3b), the pool's moves
+(S3c) and Ariadne's parallel actions (S3d) are to come. Which scheduler each host and Ariadne
 lane runs, and which settings choose what, is in [Which Scheduler Runs a
 Program](#which-scheduler-runs-a-program).
 
@@ -673,6 +676,19 @@ opts.on_complete = [](value_t result) {
 int pid = sched.execute(std::string("(fib 20)"), opts);
 ```
 
+Two options are threaded execution's Stage 3 (S3a). The async scheduler keeps both; the sync one
+ignores both, since its processes never move:
+
+- **`on_end`** (`std::function<void(const process &)>`) is called once when the process ends,
+  finished, failed or killed, on the thread that ends it, after its locks are released (and before
+  `on_complete`, for one that finished); and when a scheduler refuses the process: a spawn entry it
+  refused (with a stand-in process, ended `killed` with the reason) or a moved process it killed on
+  arrival. A throw from it is caught and ignored. Unlike `on_complete`, it does not keep a process
+  from moving.
+- **`rebind`** (`std::function<void(exec_group &)>`) makes the process movable: a move calls it on
+  the target's thread with the target group ([Moving a process between
+  groups](#moving-a-process-between-groups)). `fork` never copies it, and `restore` clears it.
+
 ### Running & Stepping
 
 ```cpp
@@ -739,6 +755,15 @@ it picks.)
   processes interleaves is fixed by their pids, their statuses and their priorities, step by step.
   The run queue finds the pick without scanning (order statistics over the processes in pid
   order).
+- **A pid below the newest** (threaded execution's S3a). `process_table::insert` appends, so it
+  takes only a pid above every live one, which is what `execute`, `fork` and `restore` draw. A
+  process that comes with a pid of its own (a spawn entry whose pid another thread drew, a process
+  moved in from another group) goes into the async scheduler's table through
+  `insert_ordered(p, &rr_index)`: at its pid's place among the live slots, the later slots
+  renumbered and the order statistics rebuilt, O(n), and the round-robin index moved past it, so
+  the next pick is the one it would have been. `detach(pid)` takes a live process out of every
+  index and the table (a move's detach; the caller makes sure it waits for nothing). Neither runs
+  until something posts a process or a move.
 - **Sleeps and timed waits** wake from a timer heap, when their deadline comes; a message wakes
   the processes waiting on its channel from an index of waiters by channel.
 - **The sync `run()` does not spin.** `max_steps` counts the run loop's iterations, the idle ones
@@ -1418,6 +1443,96 @@ throws (STATE_EXEC_THREADED.md 4.17).
 so those groups stop meeting on them; and registering a prefix moves nothing already parked, so
 messages and waits left in group 0 for a key that a new group then homes stay there.
 
+#### Moving a process between groups
+
+Threaded execution's S3a (STATE_EXEC_THREADED.md 4.3, 4.7, 4.15; the rules are in the comment
+above `class async_scheduler` in `<cvc/state/state_exec/async_scheduler.h>`) moves a live process
+from one group's scheduler to another's, with its pid, its state and everything it holds. Nothing
+in the tree moves a process yet: S3b's `spawn-isolated` will make movable processes, and S3c adds
+`pool.move(pid, group)` and forced moves. Until then a C++ host makes a process movable itself and
+posts the move:
+
+```cpp
+// The process, made movable. Its context (ictx, the intrinsics_context its natives were registered
+// against) is its own, held only by the process; its env is its own scope over a frozen base.
+// rebind runs on the target's thread when the process arrives.
+se::execute_options o;
+o.env = se::environment::extend(frozen_base);
+o.keep_alive = ictx;                   // std::shared_ptr<se::intrinsics_context>
+o.rebind = [raw = ictx.get()](se::exec_group &to) {
+  raw->sched = &to.sched();            // and its host and tracker, if its natives use them
+};
+int pid = a.execute(script, o);
+o = {};                                // nothing but the process may hold its env
+ictx.reset();                          // nor its context
+
+// The move: applied in a's next drain, between steps; adopted in b's.
+se::control_cmd cmd;
+cmd.what = se::control_cmd::kind::move;
+cmd.move = std::make_shared<se::move_order>();
+cmd.move->to = &b;
+cmd.move->to_handle = b.route();
+cmd.move->on_adopt = [](int pid, bool adopted) { /* b's thread: false if killed on arrival */ };
+cmd.done = [](bool moved) { /* a's thread: true once the adopt is posted */ };
+a.sched().post_control(pid, std::move(cmd));
+```
+
+**What happens.** The source applies the control in its drain: `can_move`, the isolation walk,
+then the detach, which takes the process out of its table and posts it to the target's ordered
+ingress. A posted process is the ingress's fourth kind of entry, after messages, commands and
+router entries, and the pid's directory entry moves to the target inside the same post. The
+target adopts it at its next drain: at its pid's place in its run queue, its tracked objects in
+its registry, then its `rebind`. It keeps its pid, state, inbox, signal handlers, pending signals
+and budgets, and the move costs it no step. `done(true)` means the adopt was posted, not applied
+(the target may already have applied it); `on_adopt` says how it ended. Pid -1 moves every movable
+ready process of the source. A control posted to the source for a pid that moved on (one of the
+last 4096) is forwarded to the target, so one posted with the directory's answer from before the
+move still lands. `move_counters()` (any thread) counts moves, refused moves, adopts, adopts
+killed, spawn entries made and refused, and forwarded controls.
+
+**What refuses a move.** `sched.can_move(pid)` (the scheduler's thread) says why a process can't
+move now, as a `move_refusal` that `to_string` names: `unknown`, `current`, `reap_marked`,
+`not_ready` (parked, paused, running or ended), `data_work` (a heap measurement included),
+`reading`, `async_call`, `watches`, `fork_family`, `lock_wait`, `holder` (until S3c moves lock
+holders), `on_complete`, `not_movable`, `shared_account` or `owner_closing`. Each is a public
+single check too (`check_status`, `check_locks`, ...). The move itself adds `other_manager`,
+`shared` (the walk refused) and `target_closed`. A refused move leaves the process where it was;
+its `done` gets false when nothing moved.
+
+**The isolation walk** (`check_isolated(members, options, &census)`, `heap.h`) takes processes of
+one scheduler, on the thread holding its token, between steps. In `counts` mode (a move's) it
+refuses anything the members reach that something outside them holds: every list, dict, unfrozen
+environment, closure and generator must have exactly as many owners as the members' references to
+it. In `reach` mode (Stage M's family snapshot) it refuses only what one of the `outsiders`
+reaches too. It skips frozen scopes, the built-in class dicts and read-only `data_object`s, and
+refuses data work, a release backlog, an `on_complete`, a future with an owner and a lock wait
+outright. The report's verdict (`isolated`, `shared`, `refused_kind`, `opaque`, `too_large`),
+kind, pid and path say what and where; `message()` gives, say, "move: pid 12 shares a list
+(global_env.acc[3])". `take_tracking` and `retrack` carry an isolated process's tracked objects
+from one cycle registry to another ([Reference cycles](#reference-cycles)).
+`async_scheduler::post_process` (any thread) posts a spawn entry or an adopt; it returns false,
+and leaves the entry with its caller, when the target is routed out or being destroyed.
+
+**Gotchas.**
+- **A move needs `rebind`.** Without it the process is `not_movable`, and `fork` and `restore`
+  never pass one on. `rebind` must point everything the process's natives captured at the target
+  group: a native still pointing at the source calls it from the target's thread. A process whose
+  natives capture what `rebind` can't reach (Ariadne's providers, pycvc's natives) must not be made
+  movable.
+- **Anything held outside refuses it** (`shared`): an unfrozen base two processes share (freeze it
+  once it is built), the `execute_options` or env a host kept after `execute`, a value the host
+  holds, a `keep_alive` something else holds too (the walk's `opaque`). A garbage cycle that
+  points into the process refuses until it is collected: the move collects once and walks again.
+- **Messages don't move.** A message pending on one of the process's keys stays at that key's home.
+  A group with no channel prefix is the home of every key no prefix covers, so between two such
+  groups the moved process receives from the target's queue, and what was left in the source's
+  stays there. Give its keys a home both reach: a prefix ([Messages and control across
+  groups](#messages-and-control-across-groups)).
+- **A heap measurement in flight refuses it** (`data_work`), so a process with `max_memory` is
+  refused now and then: post the move again.
+- **The target** is an `exec_group` of the source's app, with the same lock manager (an app's
+  groups have it), never group 0; a scheduler outside the app's routing moves nothing.
+
 #### `ExecPool` or several `Exec`s
 
 From Python there are two ways to run programs at once (`bindings/pycvc/README.md`):
@@ -1489,9 +1604,12 @@ sched.post_control(pid, std::move(cmd));
 | `set_priority` | `set_priority(pid, cmd.value)` | what `set_priority` returned |
 | `query` | `cmd.query(sched)`, which must not throw | nothing: a query has no `done` |
 | `kill_owner` (async, S2b) | `kill_owner(cmd.owner)`; the pid is not read (what `pool.kill_owner` posts) | true |
+| `move` (async, S3a) | detach `pid` (-1: each movable ready process) and post its adopt to `cmd.move->to_handle` ([Moving a process between groups](#moving-a-process-between-groups)); the sync scheduler refuses it | true once an adopt was posted |
 
 - **Host paths.** Each command is the direct call a host makes, unchecked: no permission or
-  floor check. An unknown pid is found then, so its `done` gets false.
+  floor check. An unknown pid is found then, so its `done` gets false; a pid this async scheduler
+  moved to another group (one of its last 4096 moves) is posted on to that group instead, with its
+  `done` (S3a).
 - **`done`** is optional. It is called once, on the scheduler's thread, with what the direct call
   returned, or with false from the scheduler's destructor for a command never applied. It must
   not throw, block or take the GIL; one that throws anyway is not called again (it is taken from
@@ -1503,9 +1621,10 @@ sched.post_control(pid, std::move(cmd));
   tests for a runnable process (so resuming the only process, or killing the last one, takes
   effect in a run with nothing else to do); the async scheduler at its next drain (a step's, or
   `drain_ingress()`), in the order they were posted with its messages (and, across groups, router
-  entries), before that drain's settled async calls. (Before threaded execution's S2b the async
-  drain applied its messages and settled calls first, whatever the order they were all posted in:
-  a command posted before a message now sees the message not yet delivered.)
+  entries and, since S3a, posted processes: spawn entries and moved processes' adopts; four kinds
+  in one ordered ingress), before that drain's settled async calls. (Before threaded execution's
+  S2b the async drain applied its messages and settled calls first, whatever the order they were
+  all posted in: a command posted before a message now sees the message not yet delivered.)
 - **A command that throws** (a kill releases locks and cancels async calls, which can write the
   tree, whose slots may throw) gets `done(false)`, unless its call had returned (a kill that killed
   before it threw gets `done(true)`). What was posted after it (commands, and on the async
@@ -2762,6 +2881,13 @@ does nothing inside a step. From Python, `Exec.collect_cycles()` and `Exec.track
 on an `Exec`'s registry, and a bare `stackless_evaluator`'s `collect_cycles()` and
 `tracked_objects()` on its own. A host that runs evaluators without a scheduler for long calls
 `collect_cycles(*ev.context().registry)` itself, between steps.
+
+A process moved to another group (S3a, [Moving a process between
+groups](#moving-a-process-between-groups)) takes its tracked objects along: the source takes their
+entries out of its registry once the isolation walk has found them (`take_tracking`), and the
+target tracks them in its own as it adopts the process (`retrack`); a move the target refused
+tracks them in the source again. A registry has no lock, so each side touches only its own, on its
+own thread.
 
 ### Cluster-Level Resource Policy
 
