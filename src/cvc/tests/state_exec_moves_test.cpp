@@ -1806,10 +1806,10 @@ TEST(Moves, GT01_TheOwnerGate) {
 // --- S3a fix1 (T) ---
 //
 // R3-mid's fix round (R3mid-C-notes.md, R3mid-S-notes.md, brief-fix1.md): each case failed before
-// its fix. The reviewers' probes, made tests: C's P1, P2, P2b, P4 and S's S1, S3, S4, S5.
+// its fix. The reviewers' probes, made tests: C's P1, P2, P2b, P3, P4 and S's S1, S3, S4, S5. D-1's
+// test is the lead's (MovesT.ABadSpawnEntryLeavesAPoolPumpedGroupRunning).
 
 #include <cstdlib>
-#include <cvc/core/exec_pool.h>
 
 namespace {
 
@@ -1883,43 +1883,6 @@ se::control_cmd fx_set_priority(std::vector<int> &applied, int value) {
 }
 
 } // namespace
-
-// D-1: a spawn entry whose child can't be made (its script, read as it is made, doesn't parse) is
-// the poster's error: refused (placed(pid, false), its on_end told why), and the drain goes on.
-// It used to rethrow out of the drain, so a pool-pumped group failed and every process in it was
-// killed "internal error".
-TEST(Moves, FX01_ASpawnThatCannotBeMadeLeavesItsPoolGroupRunning) {
-  mv_world w;
-  cvc::pool_options po;
-  po.threads = 0;
-  cvc::exec_pool &pool = w.app.exec_pool(po);
-  w.a->sched().set_parser_defaults(se::parse_options{}); // a script is read as it is made
-  const mv_proc runner = mv_submit(w, *w.a, kMvLoop);
-  mv_pump_until(*w.a, [&] { return runner.self() != nullptr; });
-  const int pid = w.app.exec_pid_source()->fetch_add(1);
-  w.dir().add(pid, w.a->route(), "");
-  std::vector<std::pair<int, bool>> placed;
-  std::string why;
-  auto pp = std::make_unique<se::posted_process>();
-  pp->what = se::posted_process::kind::spawn;
-  pp->pid = pid;
-  pp->script = "(+ 1";
-  pp->opts.on_end = [&why](const se::process &p) { why = p.exit_error.value_or(""); };
-  pp->placed = [&placed](int p, bool created) { placed.emplace_back(p, created); };
-  ASSERT_TRUE(w.a->sched().post_process(std::move(pp)));
-  std::vector<se::exec_group *> groups = {w.a.get()};
-  std::vector<se::exec_group *> failed;
-  EXPECT_NO_THROW(
-      failed = pool.pump_all(groups, {50, kMvInf}, std::chrono::steady_clock::time_point::max()));
-  EXPECT_TRUE(failed.empty()) << "the bad spawn failed the whole group";
-  EXPECT_EQ(placed, (mv_adopts{{pid, false}}));
-  EXPECT_NE(why, "");
-  EXPECT_FALSE(w.dir().find(pid));
-  EXPECT_EQ(w.a->sched().move_counters().spawn_refused, 1u);
-  ASSERT_TRUE(w.a->sched().get_process_info(runner.pid));
-  EXPECT_EQ(w.a->sched().get_process_info(runner.pid)->status, se::process_status::ready)
-      << w.a->sched().get_exit_error(runner.pid).value_or("");
-}
 
 // C-1 (C's P2): once its child is made, a spawn entry keeps nothing the child holds, so a move of
 // the child applied later in the same drain is not refused (the entry's copy of the env was a
