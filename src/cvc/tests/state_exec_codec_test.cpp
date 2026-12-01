@@ -205,6 +205,98 @@ TEST_F(ValueCodecTest, MixedList) {
   EXPECT_DOUBLE_EQ(std::get<double>(elems[4].v), 3.14);
 }
 
+TEST_F(ValueCodecTest, AListOrDictReachedTwiceDecodesAsOne) {
+  // Written once, where it is first reached; the second place refers to it (MC.2).
+  const value_t inner = make_list({value_t{int64_t(3)}});
+  const value_t d = make_dict({{"k", value_t{int64_t(4)}}});
+  auto &node = ctx.root()("__codec_shared__");
+  encode_value(node, make_list({inner, d, inner, d}));
+  EXPECT_EQ(node("__elems__.000000.__shared__").value(), "0");
+  EXPECT_EQ(node("__elems__.000001.__shared__").value(), "1");
+  EXPECT_EQ(node("__elems__.000002.__type__").value(), "shared_ref");
+  EXPECT_EQ(node("__elems__.000002").value(), "0");
+  EXPECT_EQ(node("__elems__.000003.__type__").value(), "shared_ref");
+  EXPECT_EQ(node("__elems__.000003").value(), "1");
+  const value_t back = decode_value(node);
+  const auto &l = *std::get<list_ptr>(back.v);
+  ASSERT_EQ(l.size(), 4u);
+  EXPECT_EQ(std::get<list_ptr>(l[0].v), std::get<list_ptr>(l[2].v));
+  EXPECT_EQ(std::get<dict_ptr>(l[1].v), std::get<dict_ptr>(l[3].v));
+  EXPECT_TRUE(values_equal(back, make_list({inner, d, inner, d})));
+}
+
+TEST_F(ValueCodecTest, ASpilledListReachedTwiceDecodesAsOne) {
+  // 20 lists deep, so the first place spills part of it; the second place, and a third that
+  // names a list 15 levels down (inside a spill entry), refer to what was written.
+  value_t deep = value_t{int64_t(1)};
+  value_t level15;
+  for (int i = 20; i >= 1; --i) {
+    deep = make_list({deep});
+    if (i == 15)
+      level15 = deep;
+  }
+  auto &node = ctx.root()("__codec_shared_spill__");
+  encode_value(node, make_list({deep, deep, level15}));
+  ASSERT_NE(node.findDescendant("__spill__"), nullptr);
+  const value_t back = decode_value(node);
+  const auto &l = *std::get<list_ptr>(back.v);
+  ASSERT_EQ(l.size(), 3u);
+  EXPECT_EQ(std::get<list_ptr>(l[0].v), std::get<list_ptr>(l[1].v));
+  const value_t *at15 = &l[0];
+  for (int i = 1; i < 15; ++i)
+    at15 = &std::get<list_ptr>(at15->v)->at(0);
+  EXPECT_EQ(std::get<list_ptr>(at15->v), std::get<list_ptr>(l[2].v));
+  EXPECT_TRUE(values_equal(l[0], deep));
+}
+
+TEST_F(ValueCodecTest, ABuiltinClassReachedTwiceDecodesAsTheClass) {
+  // A built-in exception class is relinked to the class itself once read (S0.1), and the second
+  // place, a reference to the first, is the class too.
+  const environment_ptr env = builtins::make_default_environment();
+  const value_t *cls = env->lookup("ValueError.__cls_dict__");
+  ASSERT_NE(cls, nullptr);
+  const value_t back = roundtrip(make_list({*cls, *cls}));
+  const auto &l = *std::get<list_ptr>(back.v);
+  ASSERT_EQ(l.size(), 2u);
+  EXPECT_EQ(std::get<dict_ptr>(l[0].v), std::get<dict_ptr>(cls->v));
+  EXPECT_EQ(std::get<dict_ptr>(l[1].v), std::get<dict_ptr>(cls->v));
+}
+
+TEST_F(ValueCodecTest, BadSharedReferencesThrow) {
+  const value_t inner = make_list({value_t{int64_t(3)}});
+  auto &node = ctx.root()("__codec_bad_shared__");
+  encode_value(node, make_list({inner, inner}));
+  cvc::state &ref = node("__elems__.000001");
+  ASSERT_EQ(ref("__type__").value(), "shared_ref");
+  ref.value(std::string("7")); // no object has that id
+  EXPECT_THROW(decode_value(node), std::runtime_error);
+  ref.value(std::string("x"));
+  EXPECT_THROW(decode_value(node), std::runtime_error);
+  ref.value(std::string("0"));
+  EXPECT_NO_THROW(decode_value(node));
+
+  // A reference before its object, and two objects with one id: refused.
+  const auto set_type = [](cvc::state &n, const char *t) { n("__type__").value(std::string(t)); };
+  for (const bool ref_first : {true, false}) {
+    SCOPED_TRACE(ref_first ? "reference first" : "one id twice");
+    auto &n = ctx.root()(ref_first ? "__codec_ref_first__" : "__codec_id_twice__");
+    set_type(n, "list");
+    cvc::state_list elems(n("__elems__"));
+    for (int i = 0; i < 2; ++i) {
+      cvc::state &e = elems.push_back();
+      if (ref_first && i == 0) {
+        set_type(e, "shared_ref");
+        e.value(std::string("0"));
+      } else {
+        set_type(e, "list");
+        e("__shared__").value(std::string("0"));
+        (void)cvc::state_list(e("__elems__"));
+      }
+    }
+    EXPECT_THROW(decode_value(n), std::runtime_error);
+  }
+}
+
 // ===========================================================================
 // Environment round-trip tests
 // ===========================================================================
@@ -489,12 +581,36 @@ TEST_F(EvaluatorStateCodecTest, PausedState) {
   EXPECT_EQ(restored.stack.size(), state.stack.size());
 }
 
+TEST_F(EvaluatorStateCodecTest, PausedLoopResumesWithItsVariables) {
+  // The loop's frames and the global scope are one walk (MC.2): its frames still share the scope
+  // that sum and i live in, so the resumed loop goes on from where it was. Before, each frame's
+  // scope decoded as a copy, and the loop's changes never reached the frame that reads sum.
+  auto state =
+      ev->create_state(std::string("(begin (set sum 0) (set i 0) "
+                                   "(while (< i 100) (begin (set sum (+ sum i)) (set i (+ i 1)))) "
+                                   "sum)"));
+  ev->run(state, 40);
+  ASSERT_FALSE(state.done);
+  auto &node = ctx.root()("__es_paused_loop__");
+  encode_evaluator_state(node, state);
+  EXPECT_EQ(node("__one_walk__").value(), "1");
+  evaluator_state restored = decode_evaluator_state(node);
+  for (const eval_frame &f : restored.stack)
+    EXPECT_EQ(f.env, restored.global_env);
+  // Rebound once, though every frame reaches the global scope: the stdlib scope past it is left
+  // as it was, not made its own outer scope.
+  const environment_ptr natives = builtins::make_default_environment();
+  rebind_natives(restored, natives);
+  ASSERT_TRUE(natives->outer);
+  EXPECT_EQ(natives->outer->outer, nullptr);
+  stackless_evaluator ev2(builtins::make_default_environment());
+  EXPECT_EQ(to_string(ev2.run(restored)), "4950");
+}
+
 TEST_F(EvaluatorStateCodecTest, PauseResumeProducesCorrectResult) {
-  // Pause/resume test using deep nested arithmetic that doesn't depend
-  // on shared environment mutation across frames.
-  // NOTE: A more sophisticated codec that deduplicates environment_ptr
-  //       identity (not just value) is needed to support pausing loops
-  //       with mutable variables.  This is tracked as a future Phase 3 item.
+  // Pause/resume test using deep nested arithmetic. A loop that changes its variables across
+  // frames resumes too, since a snapshot keeps the scopes its frames share
+  // (PausedLoopResumesWithItsVariables, SharedScopes).
   auto state = ev->create_state(std::string("(+ 1 2 3 4 5 6 7 8 9 10)"));
 
   // Run 3 steps — enough to start arg evaluation but not finish
@@ -717,6 +833,612 @@ TEST(SharedScopes, ASignalHandlerKeepsTheGlobalScopeItClosesOver) {
   const std::optional<value_t> result = sched.get_result(pid);
   ASSERT_TRUE(result) << sched.get_exit_error(pid).value_or("(no exit error)");
   EXPECT_EQ(to_string(*result), "1");
+}
+
+namespace {
+
+// A context to decode in, whose registry frees what the decoded closures close into cycles (a
+// defun's scope binds the function) once the decoded values are gone: make it before them.
+struct decode_context {
+  cycle_registry_ptr registry = make_cycle_registry();
+  exec_context ctx;
+  decode_context() { ctx.registry = registry.get(); }
+};
+
+// The paths under `node` whose last name is `name`.
+std::vector<std::string> paths_named(cvc::state &node, const std::string &name) {
+  const std::size_t prefix = node.fullName().size() + 1;
+  std::vector<std::string> out;
+  for (const std::string &full : node.children()) {
+    const std::string path = full.substr(prefix);
+    if (path == name || (path.size() > name.size() && path.ends_with("." + name)))
+      out.push_back(path);
+  }
+  return out;
+}
+
+} // namespace
+
+// A list a function was passed, restored: the caller's global and the function's parameter are
+// one list, so the caller reads what the function set in it. The function's scope chain reaches
+// the list twice (its parameter, then the global), and it was written twice before (MC.2).
+TEST(SharedScopes, AListAFunctionWasPassedIsTheCallersAfterARestore) {
+  cvc::app app;
+  stackless_evaluator ev(builtins::make_default_environment());
+  evaluator_state st = stepped_until(ev,
+                                     "(set xs (list 0 0)) "
+                                     "(defun mark (lst) (begin (set i 0) "
+                                     "  (while (< i 20) (set i (+ i 1))) "
+                                     "  (set-nth lst 0 1))) "
+                                     "(mark xs) (car xs)",
+                                     inside_a_call);
+  ASSERT_FALSE(st.done);
+  ASSERT_TRUE(inside_a_call(st));
+  cvc::state &node = cvc::state::instance(app)("snap");
+  snapshot_of(node, std::move(st));
+  {
+    decode_context dc;
+    const process_ptr back = decode_process(node, &dc.ctx);
+    const auto body = std::find_if(back->state.stack.begin(), back->state.stack.end(),
+                                   [](const eval_frame &f) { return f.function_body; });
+    ASSERT_NE(body, back->state.stack.end());
+    const value_t *lst = body->env->lookup("lst");
+    const value_t *xs = back->state.global_env->lookup("xs");
+    ASSERT_TRUE(lst && xs);
+    EXPECT_EQ(std::get<list_ptr>(lst->v), std::get<list_ptr>(xs->v));
+    EXPECT_EQ(body->env->outer, back->state.global_env);
+  }
+
+  scheduler sched;
+  const int pid = sched.restore(node, builtins::make_default_environment());
+  sched.run();
+  const std::optional<value_t> result = sched.get_result(pid);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(to_string(*result), "1");
+}
+
+// A process's snapshot is one walk: one __envs__ table and one __spill__ table, both under the
+// process's node, which says so; none under its parts.
+TEST(SharedScopes, AProcessSnapshotHasOneEnvsTableAndOneSpillTable) {
+  cvc::app app;
+  stackless_evaluator ev(builtins::make_default_environment());
+  // deep is 12 lists deep, more than a stretch of the walk (8), so part of it spills.
+  const std::string deep = std::string(12, '(') + "1" + std::string(12, ')');
+  evaluator_state st = stepped_until(ev,
+                                     "(set deep (quote " + deep +
+                                         ")) "
+                                         "(defun f (x) (begin (set i 0) "
+                                         "  (while (< i 20) (set i (+ i 1))) x)) "
+                                         "(f deep)",
+                                     inside_a_call);
+  ASSERT_FALSE(st.done);
+  const value_t get_deep = ev.evaluate(parse("(lambda () deep)"), st.global_env);
+  const value_t handler =
+      make_list({value_t{symbol{"apply"}}, get_deep, make_list({value_t{symbol{"list"}}})});
+  cvc::state &node = cvc::state::instance(app)("snap");
+  snapshot_of(node, std::move(st), {{"SIGUSR1", handler}});
+
+  EXPECT_EQ(node("__one_walk__").value(), "1");
+  EXPECT_EQ(paths_named(node, "__envs__"), std::vector<std::string>{"__envs__"});
+  EXPECT_EQ(paths_named(node, "__spill__"), std::vector<std::string>{"__spill__"});
+  EXPECT_EQ(paths_named(node, "__one_walk__"), std::vector<std::string>{"__one_walk__"});
+
+  scheduler sched;
+  const int pid = sched.restore(node, builtins::make_default_environment());
+  sched.run();
+  const std::optional<value_t> result = sched.get_result(pid);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(to_string(*result), deep);
+}
+
+// ===========================================================================
+// A snapshot written before it was one walk still decodes (MC.2).
+// ===========================================================================
+
+namespace {
+
+// What encode_process wrote at b02b33470, before a snapshot was one walk, as cvc::state::json()
+// writes it (one entry per line here): a process paused inside the second call of
+//   (defun add3 (a b c) (+ a b c)) (+ (add3 1 2 3) (add3 4 5 6))
+// run on the builtins' native functions alone (no stdlib scope, which every walk copied), with
+// the SIGUSR1 handler (quote (((((((((1)))))))))), deep enough to spill. Each part is a walk of
+// its own, with its tables under it.
+const char *const kOldProcessSnapshot =
+    R"json({
+"__type__":"process",
+"gid":"",
+"limits.heap_check_steps":"4096",
+"limits.max_alloc_bytes":"16777216",
+"limits.max_memory":"0",
+"limits.max_message_bytes":"0",
+"limits.max_messages":"0",
+"limits.max_step_time":"0",
+"limits.max_steps":"0",
+"limits.max_time":"0",
+"name":"old-format",
+"owner":"codec-test",
+"parent_pid":"-1",
+"priority":"0",
+"root_path":"",
+"signal_handlers.__entries__.000000.__key__":"SIGUSR1",
+"signal_handlers.__entries__.000000.__val__.__elems__.000000":"quote",
+"signal_handlers.__entries__.000000.__val__.__elems__.000000.__type__":"symbol",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.000000":"0",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.000000.__type__":"spill_ref",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.__len__":"1",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.000000.__type__":"list",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.__len__":"1",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.000000.__type__":"list",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.000000.__elems__.000000.__elems__.000000.__elems__.__len__":"1",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.000000.__elems__.000000.__elems__.000000.__type__":"list",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.000000.__elems__.000000.__elems__.__len__":"1",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.000000.__elems__.000000.__type__":"list",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.000000.__elems__.__len__":"1",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.000000.__type__":"list",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__elems__.__len__":"1",
+"signal_handlers.__entries__.000000.__val__.__elems__.000001.__type__":"list",
+"signal_handlers.__entries__.000000.__val__.__elems__.__len__":"2",
+"signal_handlers.__entries__.000000.__val__.__type__":"list",
+"signal_handlers.__entries__.__len__":"1",
+"signal_handlers.__spill__.000000.__elems__.000000.__elems__.000000.__elems__.000000":"1",
+"signal_handlers.__spill__.000000.__elems__.000000.__elems__.000000.__elems__.000000.__type__":"int",
+"signal_handlers.__spill__.000000.__elems__.000000.__elems__.000000.__elems__.__len__":"1",
+"signal_handlers.__spill__.000000.__elems__.000000.__elems__.000000.__type__":"list",
+"signal_handlers.__spill__.000000.__elems__.000000.__elems__.__len__":"1",
+"signal_handlers.__spill__.000000.__elems__.000000.__type__":"list",
+"signal_handlers.__spill__.000000.__elems__.__len__":"1",
+"signal_handlers.__spill__.000000.__type__":"list",
+"signal_handlers.__spill__.__len__":"1",
+"signal_handlers.__type__":"dict",
+"state.__type__":"evaluator_state",
+"state.done":"0",
+"state.global_env":"0",
+"state.global_env.__envs__.000000.__bindings__.000000.__key__":"add3",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000000":"+",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000000.__type__":"symbol",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000001":"a",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000001.__type__":"symbol",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000002":"b",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000002.__type__":"symbol",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000003":"c",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000003.__type__":"symbol",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.__len__":"4",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__type__":"list",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__body__.__len__":"1",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__env__":"0",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__env__.__type__":"env_ref",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__params__.000000":"a",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__params__.000001":"b",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__params__.000002":"c",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__params__.__len__":"3",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__type__":"closure",
+"state.global_env.__envs__.000000.__bindings__.000000.__val__.__variadic__":"0",
+"state.global_env.__envs__.000000.__bindings__.__len__":"1",
+"state.global_env.__envs__.000000.__outer__":"1",
+"state.global_env.__envs__.000000.__outer__.__type__":"env_ref",
+"state.global_env.__envs__.000001.__bindings__.__len__":"0",
+"state.global_env.__envs__.__len__":"2",
+"state.global_env.__type__":"env_ref",
+"state.result.__type__":"nil",
+"state.root_expr.__elems__.000000":"begin",
+"state.root_expr.__elems__.000000.__type__":"symbol",
+"state.root_expr.__elems__.000001.__elems__.000000":"defun",
+"state.root_expr.__elems__.000001.__elems__.000000.__type__":"symbol",
+"state.root_expr.__elems__.000001.__elems__.000001":"add3",
+"state.root_expr.__elems__.000001.__elems__.000001.__type__":"symbol",
+"state.root_expr.__elems__.000001.__elems__.000002.__elems__.000000":"a",
+"state.root_expr.__elems__.000001.__elems__.000002.__elems__.000000.__type__":"symbol",
+"state.root_expr.__elems__.000001.__elems__.000002.__elems__.000001":"b",
+"state.root_expr.__elems__.000001.__elems__.000002.__elems__.000001.__type__":"symbol",
+"state.root_expr.__elems__.000001.__elems__.000002.__elems__.000002":"c",
+"state.root_expr.__elems__.000001.__elems__.000002.__elems__.000002.__type__":"symbol",
+"state.root_expr.__elems__.000001.__elems__.000002.__elems__.__len__":"3",
+"state.root_expr.__elems__.000001.__elems__.000002.__type__":"list",
+"state.root_expr.__elems__.000001.__elems__.000003.__elems__.000000":"+",
+"state.root_expr.__elems__.000001.__elems__.000003.__elems__.000000.__type__":"symbol",
+"state.root_expr.__elems__.000001.__elems__.000003.__elems__.000001":"a",
+"state.root_expr.__elems__.000001.__elems__.000003.__elems__.000001.__type__":"symbol",
+"state.root_expr.__elems__.000001.__elems__.000003.__elems__.000002":"b",
+"state.root_expr.__elems__.000001.__elems__.000003.__elems__.000002.__type__":"symbol",
+"state.root_expr.__elems__.000001.__elems__.000003.__elems__.000003":"c",
+"state.root_expr.__elems__.000001.__elems__.000003.__elems__.000003.__type__":"symbol",
+"state.root_expr.__elems__.000001.__elems__.000003.__elems__.__len__":"4",
+"state.root_expr.__elems__.000001.__elems__.000003.__type__":"list",
+"state.root_expr.__elems__.000001.__elems__.__len__":"4",
+"state.root_expr.__elems__.000001.__type__":"list",
+"state.root_expr.__elems__.000002.__elems__.000000":"+",
+"state.root_expr.__elems__.000002.__elems__.000000.__type__":"symbol",
+"state.root_expr.__elems__.000002.__elems__.000001.__elems__.000000":"add3",
+"state.root_expr.__elems__.000002.__elems__.000001.__elems__.000000.__type__":"symbol",
+"state.root_expr.__elems__.000002.__elems__.000001.__elems__.000001":"1",
+"state.root_expr.__elems__.000002.__elems__.000001.__elems__.000001.__type__":"int",
+"state.root_expr.__elems__.000002.__elems__.000001.__elems__.000002":"2",
+"state.root_expr.__elems__.000002.__elems__.000001.__elems__.000002.__type__":"int",
+"state.root_expr.__elems__.000002.__elems__.000001.__elems__.000003":"3",
+"state.root_expr.__elems__.000002.__elems__.000001.__elems__.000003.__type__":"int",
+"state.root_expr.__elems__.000002.__elems__.000001.__elems__.__len__":"4",
+"state.root_expr.__elems__.000002.__elems__.000001.__type__":"list",
+"state.root_expr.__elems__.000002.__elems__.000002.__elems__.000000":"add3",
+"state.root_expr.__elems__.000002.__elems__.000002.__elems__.000000.__type__":"symbol",
+"state.root_expr.__elems__.000002.__elems__.000002.__elems__.000001":"4",
+"state.root_expr.__elems__.000002.__elems__.000002.__elems__.000001.__type__":"int",
+"state.root_expr.__elems__.000002.__elems__.000002.__elems__.000002":"5",
+"state.root_expr.__elems__.000002.__elems__.000002.__elems__.000002.__type__":"int",
+"state.root_expr.__elems__.000002.__elems__.000002.__elems__.000003":"6",
+"state.root_expr.__elems__.000002.__elems__.000002.__elems__.000003.__type__":"int",
+"state.root_expr.__elems__.000002.__elems__.000002.__elems__.__len__":"4",
+"state.root_expr.__elems__.000002.__elems__.000002.__type__":"list",
+"state.root_expr.__elems__.000002.__elems__.__len__":"3",
+"state.root_expr.__elems__.000002.__type__":"list",
+"state.root_expr.__elems__.__len__":"3",
+"state.root_expr.__type__":"list",
+"state.stack.000000.env":"0",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__key__":"add3",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000000":"+",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000000.__type__":"symbol",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000001":"a",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000001.__type__":"symbol",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000002":"b",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000002.__type__":"symbol",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000003":"c",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000003.__type__":"symbol",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.__len__":"4",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__type__":"list",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__body__.__len__":"1",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__env__":"0",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__env__.__type__":"env_ref",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__params__.000000":"a",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__params__.000001":"b",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__params__.000002":"c",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__params__.__len__":"3",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__type__":"closure",
+"state.stack.000000.env.__envs__.000000.__bindings__.000000.__val__.__variadic__":"0",
+"state.stack.000000.env.__envs__.000000.__bindings__.__len__":"1",
+"state.stack.000000.env.__envs__.000000.__outer__":"1",
+"state.stack.000000.env.__envs__.000000.__outer__.__type__":"env_ref",
+"state.stack.000000.env.__envs__.000001.__bindings__.__len__":"0",
+"state.stack.000000.env.__envs__.__len__":"2",
+"state.stack.000000.env.__type__":"env_ref",
+"state.stack.000000.expr.__elems__.000000":"begin",
+"state.stack.000000.expr.__elems__.000000.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000001.__elems__.000000":"defun",
+)json"
+    R"json("state.stack.000000.expr.__elems__.000001.__elems__.000000.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000001.__elems__.000001":"add3",
+"state.stack.000000.expr.__elems__.000001.__elems__.000001.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000001.__elems__.000002.__elems__.000000":"a",
+"state.stack.000000.expr.__elems__.000001.__elems__.000002.__elems__.000000.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000001.__elems__.000002.__elems__.000001":"b",
+"state.stack.000000.expr.__elems__.000001.__elems__.000002.__elems__.000001.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000001.__elems__.000002.__elems__.000002":"c",
+"state.stack.000000.expr.__elems__.000001.__elems__.000002.__elems__.000002.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000001.__elems__.000002.__elems__.__len__":"3",
+"state.stack.000000.expr.__elems__.000001.__elems__.000002.__type__":"list",
+"state.stack.000000.expr.__elems__.000001.__elems__.000003.__elems__.000000":"+",
+"state.stack.000000.expr.__elems__.000001.__elems__.000003.__elems__.000000.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000001.__elems__.000003.__elems__.000001":"a",
+"state.stack.000000.expr.__elems__.000001.__elems__.000003.__elems__.000001.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000001.__elems__.000003.__elems__.000002":"b",
+"state.stack.000000.expr.__elems__.000001.__elems__.000003.__elems__.000002.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000001.__elems__.000003.__elems__.000003":"c",
+"state.stack.000000.expr.__elems__.000001.__elems__.000003.__elems__.000003.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000001.__elems__.000003.__elems__.__len__":"4",
+"state.stack.000000.expr.__elems__.000001.__elems__.000003.__type__":"list",
+"state.stack.000000.expr.__elems__.000001.__elems__.__len__":"4",
+"state.stack.000000.expr.__elems__.000001.__type__":"list",
+"state.stack.000000.expr.__elems__.000002.__elems__.000000":"+",
+"state.stack.000000.expr.__elems__.000002.__elems__.000000.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000002.__elems__.000001.__elems__.000000":"add3",
+"state.stack.000000.expr.__elems__.000002.__elems__.000001.__elems__.000000.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000002.__elems__.000001.__elems__.000001":"1",
+"state.stack.000000.expr.__elems__.000002.__elems__.000001.__elems__.000001.__type__":"int",
+"state.stack.000000.expr.__elems__.000002.__elems__.000001.__elems__.000002":"2",
+"state.stack.000000.expr.__elems__.000002.__elems__.000001.__elems__.000002.__type__":"int",
+"state.stack.000000.expr.__elems__.000002.__elems__.000001.__elems__.000003":"3",
+"state.stack.000000.expr.__elems__.000002.__elems__.000001.__elems__.000003.__type__":"int",
+"state.stack.000000.expr.__elems__.000002.__elems__.000001.__elems__.__len__":"4",
+"state.stack.000000.expr.__elems__.000002.__elems__.000001.__type__":"list",
+"state.stack.000000.expr.__elems__.000002.__elems__.000002.__elems__.000000":"add3",
+"state.stack.000000.expr.__elems__.000002.__elems__.000002.__elems__.000000.__type__":"symbol",
+"state.stack.000000.expr.__elems__.000002.__elems__.000002.__elems__.000001":"4",
+"state.stack.000000.expr.__elems__.000002.__elems__.000002.__elems__.000001.__type__":"int",
+"state.stack.000000.expr.__elems__.000002.__elems__.000002.__elems__.000002":"5",
+"state.stack.000000.expr.__elems__.000002.__elems__.000002.__elems__.000002.__type__":"int",
+"state.stack.000000.expr.__elems__.000002.__elems__.000002.__elems__.000003":"6",
+"state.stack.000000.expr.__elems__.000002.__elems__.000002.__elems__.000003.__type__":"int",
+"state.stack.000000.expr.__elems__.000002.__elems__.000002.__elems__.__len__":"4",
+"state.stack.000000.expr.__elems__.000002.__elems__.000002.__type__":"list",
+"state.stack.000000.expr.__elems__.000002.__elems__.__len__":"3",
+"state.stack.000000.expr.__elems__.000002.__type__":"list",
+"state.stack.000000.expr.__elems__.__len__":"3",
+"state.stack.000000.expr.__type__":"list",
+"state.stack.000000.extra_vals.000000.__elems__.000000":"defun",
+"state.stack.000000.extra_vals.000000.__elems__.000000.__type__":"symbol",
+"state.stack.000000.extra_vals.000000.__elems__.000001":"add3",
+"state.stack.000000.extra_vals.000000.__elems__.000001.__type__":"symbol",
+"state.stack.000000.extra_vals.000000.__elems__.000002.__elems__.000000":"a",
+"state.stack.000000.extra_vals.000000.__elems__.000002.__elems__.000000.__type__":"symbol",
+"state.stack.000000.extra_vals.000000.__elems__.000002.__elems__.000001":"b",
+"state.stack.000000.extra_vals.000000.__elems__.000002.__elems__.000001.__type__":"symbol",
+"state.stack.000000.extra_vals.000000.__elems__.000002.__elems__.000002":"c",
+"state.stack.000000.extra_vals.000000.__elems__.000002.__elems__.000002.__type__":"symbol",
+"state.stack.000000.extra_vals.000000.__elems__.000002.__elems__.__len__":"3",
+"state.stack.000000.extra_vals.000000.__elems__.000002.__type__":"list",
+"state.stack.000000.extra_vals.000000.__elems__.000003.__elems__.000000":"+",
+"state.stack.000000.extra_vals.000000.__elems__.000003.__elems__.000000.__type__":"symbol",
+"state.stack.000000.extra_vals.000000.__elems__.000003.__elems__.000001":"a",
+"state.stack.000000.extra_vals.000000.__elems__.000003.__elems__.000001.__type__":"symbol",
+"state.stack.000000.extra_vals.000000.__elems__.000003.__elems__.000002":"b",
+"state.stack.000000.extra_vals.000000.__elems__.000003.__elems__.000002.__type__":"symbol",
+"state.stack.000000.extra_vals.000000.__elems__.000003.__elems__.000003":"c",
+"state.stack.000000.extra_vals.000000.__elems__.000003.__elems__.000003.__type__":"symbol",
+"state.stack.000000.extra_vals.000000.__elems__.000003.__elems__.__len__":"4",
+"state.stack.000000.extra_vals.000000.__elems__.000003.__type__":"list",
+"state.stack.000000.extra_vals.000000.__elems__.__len__":"4",
+"state.stack.000000.extra_vals.000000.__type__":"list",
+"state.stack.000000.extra_vals.000001.__elems__.000000":"+",
+"state.stack.000000.extra_vals.000001.__elems__.000000.__type__":"symbol",
+"state.stack.000000.extra_vals.000001.__elems__.000001.__elems__.000000":"add3",
+"state.stack.000000.extra_vals.000001.__elems__.000001.__elems__.000000.__type__":"symbol",
+"state.stack.000000.extra_vals.000001.__elems__.000001.__elems__.000001":"1",
+"state.stack.000000.extra_vals.000001.__elems__.000001.__elems__.000001.__type__":"int",
+"state.stack.000000.extra_vals.000001.__elems__.000001.__elems__.000002":"2",
+"state.stack.000000.extra_vals.000001.__elems__.000001.__elems__.000002.__type__":"int",
+"state.stack.000000.extra_vals.000001.__elems__.000001.__elems__.000003":"3",
+"state.stack.000000.extra_vals.000001.__elems__.000001.__elems__.000003.__type__":"int",
+"state.stack.000000.extra_vals.000001.__elems__.000001.__elems__.__len__":"4",
+"state.stack.000000.extra_vals.000001.__elems__.000001.__type__":"list",
+"state.stack.000000.extra_vals.000001.__elems__.000002.__elems__.000000":"add3",
+"state.stack.000000.extra_vals.000001.__elems__.000002.__elems__.000000.__type__":"symbol",
+"state.stack.000000.extra_vals.000001.__elems__.000002.__elems__.000001":"4",
+"state.stack.000000.extra_vals.000001.__elems__.000002.__elems__.000001.__type__":"int",
+"state.stack.000000.extra_vals.000001.__elems__.000002.__elems__.000002":"5",
+"state.stack.000000.extra_vals.000001.__elems__.000002.__elems__.000002.__type__":"int",
+"state.stack.000000.extra_vals.000001.__elems__.000002.__elems__.000003":"6",
+"state.stack.000000.extra_vals.000001.__elems__.000002.__elems__.000003.__type__":"int",
+"state.stack.000000.extra_vals.000001.__elems__.000002.__elems__.__len__":"4",
+"state.stack.000000.extra_vals.000001.__elems__.000002.__type__":"list",
+"state.stack.000000.extra_vals.000001.__elems__.__len__":"3",
+"state.stack.000000.extra_vals.000001.__type__":"list",
+"state.stack.000000.extra_vals.__len__":"2",
+"state.stack.000000.index":"1",
+"state.stack.000000.phase":"begin_next",
+"state.stack.000000.results.000000.__body__.000000.__elems__.000000":"+",
+"state.stack.000000.results.000000.__body__.000000.__elems__.000000.__type__":"symbol",
+"state.stack.000000.results.000000.__body__.000000.__elems__.000001":"a",
+"state.stack.000000.results.000000.__body__.000000.__elems__.000001.__type__":"symbol",
+"state.stack.000000.results.000000.__body__.000000.__elems__.000002":"b",
+"state.stack.000000.results.000000.__body__.000000.__elems__.000002.__type__":"symbol",
+"state.stack.000000.results.000000.__body__.000000.__elems__.000003":"c",
+"state.stack.000000.results.000000.__body__.000000.__elems__.000003.__type__":"symbol",
+"state.stack.000000.results.000000.__body__.000000.__elems__.__len__":"4",
+"state.stack.000000.results.000000.__body__.000000.__type__":"list",
+"state.stack.000000.results.000000.__body__.__len__":"1",
+"state.stack.000000.results.000000.__env__":"0",
+"state.stack.000000.results.000000.__env__.__type__":"env_ref",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__key__":"add3",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000000":"+",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000000.__type__":"symbol",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000001":"a",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000001.__type__":"symbol",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000002":"b",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000002.__type__":"symbol",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000003":"c",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000003.__type__":"symbol",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.__len__":"4",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__type__":"list",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__body__.__len__":"1",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__env__":"0",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__env__.__type__":"env_ref",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__params__.000000":"a",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__params__.000001":"b",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__params__.000002":"c",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__params__.__len__":"3",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__type__":"closure",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.000000.__val__.__variadic__":"0",
+"state.stack.000000.results.000000.__envs__.000000.__bindings__.__len__":"1",
+"state.stack.000000.results.000000.__envs__.000000.__outer__":"1",
+"state.stack.000000.results.000000.__envs__.000000.__outer__.__type__":"env_ref",
+"state.stack.000000.results.000000.__envs__.000001.__bindings__.__len__":"0",
+"state.stack.000000.results.000000.__envs__.__len__":"2",
+"state.stack.000000.results.000000.__params__.000000":"a",
+"state.stack.000000.results.000000.__params__.000001":"b",
+"state.stack.000000.results.000000.__params__.000002":"c",
+"state.stack.000000.results.000000.__params__.__len__":"3",
+"state.stack.000000.results.000000.__type__":"closure",
+"state.stack.000000.results.000000.__variadic__":"0",
+"state.stack.000000.results.__len__":"1",
+"state.stack.000001.env":"0",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__key__":"add3",
+)json"
+    R"json("state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000000":"+",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000000.__type__":"symbol",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000001":"a",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000001.__type__":"symbol",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000002":"b",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000002.__type__":"symbol",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000003":"c",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.000003.__type__":"symbol",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__elems__.__len__":"4",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__body__.000000.__type__":"list",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__body__.__len__":"1",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__env__":"0",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__env__.__type__":"env_ref",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__params__.000000":"a",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__params__.000001":"b",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__params__.000002":"c",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__params__.__len__":"3",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__type__":"closure",
+"state.stack.000001.env.__envs__.000000.__bindings__.000000.__val__.__variadic__":"0",
+"state.stack.000001.env.__envs__.000000.__bindings__.__len__":"1",
+"state.stack.000001.env.__envs__.000000.__outer__":"1",
+"state.stack.000001.env.__envs__.000000.__outer__.__type__":"env_ref",
+"state.stack.000001.env.__envs__.000001.__bindings__.__len__":"0",
+"state.stack.000001.env.__envs__.__len__":"2",
+"state.stack.000001.env.__type__":"env_ref",
+"state.stack.000001.expr.__elems__.000000":"+",
+"state.stack.000001.expr.__elems__.000000.__type__":"symbol",
+"state.stack.000001.expr.__elems__.000001.__elems__.000000":"add3",
+"state.stack.000001.expr.__elems__.000001.__elems__.000000.__type__":"symbol",
+"state.stack.000001.expr.__elems__.000001.__elems__.000001":"1",
+"state.stack.000001.expr.__elems__.000001.__elems__.000001.__type__":"int",
+"state.stack.000001.expr.__elems__.000001.__elems__.000002":"2",
+"state.stack.000001.expr.__elems__.000001.__elems__.000002.__type__":"int",
+"state.stack.000001.expr.__elems__.000001.__elems__.000003":"3",
+"state.stack.000001.expr.__elems__.000001.__elems__.000003.__type__":"int",
+"state.stack.000001.expr.__elems__.000001.__elems__.__len__":"4",
+"state.stack.000001.expr.__elems__.000001.__type__":"list",
+"state.stack.000001.expr.__elems__.000002.__elems__.000000":"add3",
+"state.stack.000001.expr.__elems__.000002.__elems__.000000.__type__":"symbol",
+"state.stack.000001.expr.__elems__.000002.__elems__.000001":"4",
+"state.stack.000001.expr.__elems__.000002.__elems__.000001.__type__":"int",
+"state.stack.000001.expr.__elems__.000002.__elems__.000002":"5",
+"state.stack.000001.expr.__elems__.000002.__elems__.000002.__type__":"int",
+"state.stack.000001.expr.__elems__.000002.__elems__.000003":"6",
+"state.stack.000001.expr.__elems__.000002.__elems__.000003.__type__":"int",
+"state.stack.000001.expr.__elems__.000002.__elems__.__len__":"4",
+"state.stack.000001.expr.__elems__.000002.__type__":"list",
+"state.stack.000001.expr.__elems__.__len__":"3",
+"state.stack.000001.expr.__type__":"list",
+"state.stack.000001.extra_vals.000000.__elems__.000000":"add3",
+"state.stack.000001.extra_vals.000000.__elems__.000000.__type__":"symbol",
+"state.stack.000001.extra_vals.000000.__elems__.000001":"1",
+"state.stack.000001.extra_vals.000000.__elems__.000001.__type__":"int",
+"state.stack.000001.extra_vals.000000.__elems__.000002":"2",
+"state.stack.000001.extra_vals.000000.__elems__.000002.__type__":"int",
+"state.stack.000001.extra_vals.000000.__elems__.000003":"3",
+"state.stack.000001.extra_vals.000000.__elems__.000003.__type__":"int",
+"state.stack.000001.extra_vals.000000.__elems__.__len__":"4",
+"state.stack.000001.extra_vals.000000.__type__":"list",
+"state.stack.000001.extra_vals.000001.__elems__.000000":"add3",
+"state.stack.000001.extra_vals.000001.__elems__.000000.__type__":"symbol",
+"state.stack.000001.extra_vals.000001.__elems__.000001":"4",
+"state.stack.000001.extra_vals.000001.__elems__.000001.__type__":"int",
+"state.stack.000001.extra_vals.000001.__elems__.000002":"5",
+"state.stack.000001.extra_vals.000001.__elems__.000002.__type__":"int",
+"state.stack.000001.extra_vals.000001.__elems__.000003":"6",
+"state.stack.000001.extra_vals.000001.__elems__.000003.__type__":"int",
+"state.stack.000001.extra_vals.000001.__elems__.__len__":"4",
+"state.stack.000001.extra_vals.000001.__type__":"list",
+"state.stack.000001.extra_vals.__len__":"2",
+"state.stack.000001.index":"1",
+"state.stack.000001.phase":"eval_args",
+"state.stack.000001.results.000000":"6",
+"state.stack.000001.results.000000.__type__":"int",
+"state.stack.000001.results.__len__":"1",
+"state.stack.000002.env":"0",
+"state.stack.000002.env.__envs__.000000.__bindings__.000000.__key__":"a",
+"state.stack.000002.env.__envs__.000000.__bindings__.000000.__val__":"4",
+"state.stack.000002.env.__envs__.000000.__bindings__.000000.__val__.__type__":"int",
+"state.stack.000002.env.__envs__.000000.__bindings__.000001.__key__":"b",
+"state.stack.000002.env.__envs__.000000.__bindings__.000001.__val__":"5",
+"state.stack.000002.env.__envs__.000000.__bindings__.000001.__val__.__type__":"int",
+"state.stack.000002.env.__envs__.000000.__bindings__.000002.__key__":"c",
+"state.stack.000002.env.__envs__.000000.__bindings__.000002.__val__":"6",
+"state.stack.000002.env.__envs__.000000.__bindings__.000002.__val__.__type__":"int",
+"state.stack.000002.env.__envs__.000000.__bindings__.__len__":"3",
+"state.stack.000002.env.__envs__.000000.__outer__":"1",
+"state.stack.000002.env.__envs__.000000.__outer__.__type__":"env_ref",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__key__":"add3",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__body__.000000.__elems__.000000":"+",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__body__.000000.__elems__.000000.__type__":"symbol",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__body__.000000.__elems__.000001":"a",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__body__.000000.__elems__.000001.__type__":"symbol",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__body__.000000.__elems__.000002":"b",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__body__.000000.__elems__.000002.__type__":"symbol",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__body__.000000.__elems__.000003":"c",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__body__.000000.__elems__.000003.__type__":"symbol",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__body__.000000.__elems__.__len__":"4",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__body__.000000.__type__":"list",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__body__.__len__":"1",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__env__":"1",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__env__.__type__":"env_ref",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__params__.000000":"a",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__params__.000001":"b",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__params__.000002":"c",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__params__.__len__":"3",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__type__":"closure",
+"state.stack.000002.env.__envs__.000001.__bindings__.000000.__val__.__variadic__":"0",
+"state.stack.000002.env.__envs__.000001.__bindings__.__len__":"1",
+"state.stack.000002.env.__envs__.000001.__outer__":"2",
+"state.stack.000002.env.__envs__.000001.__outer__.__type__":"env_ref",
+"state.stack.000002.env.__envs__.000002.__bindings__.__len__":"0",
+"state.stack.000002.env.__envs__.__len__":"3",
+"state.stack.000002.env.__type__":"env_ref",
+"state.stack.000002.expr.__elems__.000000":"+",
+"state.stack.000002.expr.__elems__.000000.__type__":"symbol",
+"state.stack.000002.expr.__elems__.000001":"a",
+"state.stack.000002.expr.__elems__.000001.__type__":"symbol",
+"state.stack.000002.expr.__elems__.000002":"b",
+"state.stack.000002.expr.__elems__.000002.__type__":"symbol",
+"state.stack.000002.expr.__elems__.000003":"c",
+"state.stack.000002.expr.__elems__.000003.__type__":"symbol",
+"state.stack.000002.expr.__elems__.__len__":"4",
+"state.stack.000002.expr.__type__":"list",
+"state.stack.000002.extra_vals.000000":"a",
+"state.stack.000002.extra_vals.000000.__type__":"symbol",
+"state.stack.000002.extra_vals.000001":"b",
+"state.stack.000002.extra_vals.000001.__type__":"symbol",
+"state.stack.000002.extra_vals.000002":"c",
+"state.stack.000002.extra_vals.000002.__type__":"symbol",
+"state.stack.000002.extra_vals.__len__":"3",
+"state.stack.000002.function_body":"1",
+"state.stack.000002.index":"0",
+"state.stack.000002.phase":"eval_args",
+"state.stack.000002.results.000000":"4",
+"state.stack.000002.results.000000.__type__":"int",
+"state.stack.000002.results.__len__":"1",
+"state.stack.__len__":"3",
+"state.step_count":"31",
+"status":"ready",
+"uid":"",
+"used.accumulated_time":"0",
+"used.async_calls":"0",
+"used.async_cpu_time":"0",
+"used.async_steps":"0",
+"used.async_time":"0",
+"used.cpu_time_charged":"0",
+"used.heap_bytes":"0",
+"used.heap_measurements":"0",
+"used.message_bytes":"0",
+"used.message_count":"0",
+"used.steps.async":"0",
+"used.steps.data":"0",
+"used.steps.eval":"31",
+"used.steps.read":"0"
+})json";
+
+} // namespace
+
+TEST(OlderSnapshots, AProcessWrittenAsAWalkPerPartStillDecodes) {
+  cvc::app app;
+  cvc::state &node = cvc::state::instance(app)("old");
+  node.json(kOldProcessSnapshot);
+  // The older layout: no __one_walk__, and tables under the parts.
+  EXPECT_EQ(node.findDescendant("__one_walk__"), nullptr);
+  EXPECT_EQ(node.findDescendant("__envs__"), nullptr);
+  EXPECT_NE(node.findDescendant("state.stack.000002.env.__envs__"), nullptr);
+  EXPECT_NE(node.findDescendant("state.global_env.__envs__"), nullptr);
+  EXPECT_NE(node.findDescendant("signal_handlers.__spill__"), nullptr);
+
+  {
+    decode_context dc;
+    const process_ptr back = decode_process(node, &dc.ctx);
+    EXPECT_EQ(back->name, "old-format");
+    EXPECT_EQ(back->owner, "codec-test");
+    ASSERT_EQ(back->state.stack.size(), 3u);
+    EXPECT_TRUE(back->state.stack.back().function_body);
+    // What its parts shared decodes as copies, as it always did.
+    EXPECT_NE(back->state.stack.front().env, back->state.global_env);
+    EXPECT_EQ(to_string(back->signal_handlers.at("SIGUSR1")), "(quote (((((((((1))))))))))");
+  }
+
+  scheduler sched;
+  const int pid = sched.restore(node, builtins::make_default_environment());
+  sched.run();
+  const std::optional<value_t> result = sched.get_result(pid);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(to_string(*result), "21");
 }
 
 // ===========================================================================

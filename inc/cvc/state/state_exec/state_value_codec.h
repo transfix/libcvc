@@ -28,7 +28,8 @@ namespace cvc::state_exec {
 /// native_fn values are stored as a marker ("__native__") since functions
 /// cannot be serialized. The scopes the value's closures capture are written once each,
 /// in an `__envs__` table under `node` that the closures refer to, so closures that share a
-/// scope share it again when decoded, and a closure its own scope binds is no cycle.
+/// scope share it again when decoded, and a closure its own scope binds is no cycle. A list or
+/// dict the value reaches twice is written once, and decodes as one object.
 void encode_value(cvc::state &node, const value_t &val);
 
 /// Decode a value_t from a state subtree previously written by encode_value.
@@ -54,10 +55,16 @@ environment_ptr decode_environment(cvc::state &node, exec_context *ctx = nullptr
 // Evaluator-state codec (stackless)
 // ---------------------------------------------------------------------------
 
-/// Encode a full evaluator_state snapshot into a state subtree.
+/// Encode a full evaluator_state snapshot into a state subtree, as one walk: the root
+/// expression, the result, each frame's expression, scopes and values, the global scope and the
+/// macros share one `__envs__` and one `__spill__` table under `node`, so a scope, list or dict
+/// that two of them hold decodes as one.
 void encode_evaluator_state(cvc::state &node, const evaluator_state &es);
 
-/// Decode a full evaluator_state snapshot from a state subtree.
+/// Decode a full evaluator_state snapshot from a state subtree written by encode_evaluator_state.
+/// A snapshot from before it was one walk (each part a walk of its own) still decodes as it did,
+/// with what its parts shared as copies. A process's state is part of the process's walk: read it
+/// with decode_process.
 evaluator_state decode_evaluator_state(cvc::state &node, exec_context *ctx = nullptr);
 
 // ---------------------------------------------------------------------------
@@ -73,11 +80,12 @@ evaluator_state decode_evaluator_state(cvc::state &node, exec_context *ctx = nul
 /// docs/STATE_EXEC_EXCEPTIONS.md 3.8). A call in flight keeps what was charged for it so far;
 /// it can't resume after a restore.
 ///
-/// Each of those values (the root expression, the result, each frame's expression, scopes and
-/// values, the global scope, each macro body, the signal handlers, the exit values) is written as
-/// a walk of its own (encode_value). A scope or a list that two of them share decodes as two
-/// copies: a frame inside a function and the frame that called it no longer share the global
-/// scope after a restore.
+/// The process is one walk (Stage M's codec part, MC.2): its evaluator state, its signal
+/// handlers and its exit values share one `__envs__` and one `__spill__` table under `node`. So a
+/// scope, list or dict that frames, the global scope and the handlers share stays shared: a frame
+/// inside a function and the frame that called it still share the global scope after a restore,
+/// and so does a handler's closure that captured it. A snapshot from before (each part a walk of
+/// its own) still decodes, with what its parts shared as copies.
 ///
 /// Not kept (a restore does not bring these back):
 /// - on_complete;

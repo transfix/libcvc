@@ -3429,10 +3429,12 @@ hardened: nothing here uses groups, and a cross-host restore is not an in-proces
   - user classes, whose constructor, methods and default `init` and `finalize` are natives and
     decode as nil.
 
-  Each value is written as a walk of its own, so a scope or list that frames, the global scope
-  and the handlers share decodes as separate copies.
+  A snapshot is one walk (MC.2): the frames, the global scope, the macros, the signal handlers
+  and the exit values share one `__envs__` and one `__spill__` table, so a scope, list or dict
+  they share decodes as one object. A snapshot written before that, with a walk per part, still
+  decodes, with what its parts shared as copies.
 - **The codec gaps close here.** The messages waiting on the process's channels, its watches,
-  pending signals and park state travel with it, and what its frames share stays shared.
+  pending signals and park state travel with it.
 - **Eligibility:** ready, no async call in flight, no fork family (a subset of Stage 3's rules:
   watches travel, and a codec copy needs no isolation walk). A lock waiter is never moved, since
   `pause` fails on a waiting process.
