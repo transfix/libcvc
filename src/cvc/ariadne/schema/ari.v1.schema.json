@@ -1948,6 +1948,18 @@
               "additionalProperties": false
             }
           ]
+        },
+        "opening": {
+          "type": "object",
+          "description": "How a document from a file or the network (a file: or remote: principal) opens here (docs/roadmap/ARIADNE_SHELL.md 4.12, 4.13): bind names the state subtree the settings are read from each time one opens (open, ask, refuse_unsigned, trusted.<i>.{publisher,key,asks}); the other fields are the defaults for the leaves it does not hold. With opening:, such a document opens at once with its badge, after a sheet only when it asks for more than the sandbox gives (or ask is on).",
+          "properties": {
+            "bind": {"$ref": "#/$defs/string"},
+            "open": {"enum": ["any", "catalog"], "description": "any file or link (the default), or only the catalog's applications."},
+            "ask": {"type": "boolean", "description": "The sheet comes before every such document, not only one that asks for more."},
+            "refuse_unsigned": {"type": "boolean", "description": "An unsigned document is not opened."}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
         }
       },
       "patternProperties": {
