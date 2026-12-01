@@ -1255,7 +1255,11 @@ is in a default build. The kinds are:
 - `ping` and `pong`, each with a `seq`;
 - `close`.
 
-SH17b decides whether ari-sandbox needs protobuf, or carries `Frame` bytes in the same framing.
+`encode_sandbox_frame` and `take_sandbox_frames` are the codec seam. Joe decided on 2026-12-01 to
+keep `Frame` (SH17-Q7 stands; the libcvc workstream records it), so SH17b replaces these CBOR
+bodies with `Frame`. ari-sandbox and `state_transport_pipe` then build only where protobuf is
+found, and a build without it runs sandboxed documents in process, badged *not isolated*
+(SH17-Q9).
 
 **The build id** is libcvc's version, the commit it was configured at and the compiler, for
 example `4.0.12+ed10031b9a3c.MSVC-19.44.35207.1`. It is generated into `cvc/ariadne/sandbox_build.h`,
