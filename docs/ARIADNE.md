@@ -1373,7 +1373,8 @@ types behind one call, `register_cvcgl_extensions`
 `generated_world` (terrain_lab's world, [`world_nodes.h`](../inc/cvc/gl/ariadne/world_nodes.h)),
 `volume_slice` (one axis-aligned plane of a volume, below), `volume_grid` (VolumeGridRover: three
 such planes with point classes, below), `contour_lab` (planar contours and the surfaces the contour
-tiler builds through them, below), `water` (its sea, lakes and ponds as the
+tiler builds through them, below), `molecule` (a molecule drawn as ball-and-stick, spheres, sticks
+or a cartoon, below), `water` (its sea, lakes and ponds as the
 GPU FFT ocean, below), `weather` (the scene's storms, below), `ribbon` and `draped_link` (lines
 drawn from data, below), `nav_swarm` and `swarm_layer` (a swarm of navigating vehicles and
 what of it is drawn, below), and — on a libcvc built with `CVC_ENABLE_LIBIGL` — `mesh_lab` and
@@ -3622,6 +3623,54 @@ third and two mitochondria traced through 72 sections of a Reconstruct series of
 (`examples/data/contours/kuwajima2019`, CC0), tiled into see-through surfaces (`cvcgl_contour_lab`,
 and the `contour_tiler` golden).
 
+**`type: molecule`** ([`molecule_nodes.h`](../inc/cvc/gl/ariadne/molecule_nodes.h),
+[`MoleculeNode.h`](../inc/cvc/gl/MoleculeNode.h)) is a molecule the app holds (a `data:` entry the
+`molecule` decoder read, §5.17, or a key a program wrote), drawn as the view
+[`cvc/mol/view.h`](../inc/cvc/mol/view.h) builds:
+
+```yaml
+data:
+  grl: ../data/molecules/1grl.pdb    # decoded as: molecule (the default for .pdb, .pqr, .xyzr)
+scene:
+  nodes:
+    - node: protein
+      type: molecule
+      source: { data: grl }          # or { state: <key> }, or { node: <id> } (its `molecule`)
+      style: cartoon                 # ball_and_stick (the default), spacefill, sticks, cartoon
+      color_by: structure            # element (the default), chain, residue, b_factor, structure
+      spheres: auto                  # auto, impostor, mesh
+      frame: true                    # frame the main view on it once drawn
+```
+
+- **The styles.** Ball-and-stick: each atom a sphere of `atom_scale` (0.25) times its radius, each
+  bond a cylinder of `bond_radius` half in each atom's colour. Spacefill: each atom a sphere of its
+  radius. Sticks: the bonds, with a sphere of `bond_radius` at each atom. Cartoon: each chain's
+  trace (C-alphas, or nucleotides' phosphorus) as a smooth tube, a wide flat ribbon through the
+  file's HELIX ranges and a flat strand with an arrow through its SHEET strands. Bonds are found by
+  distance: covalent radii plus `bond_tolerance` (0.45 Å), within a model, never between
+  alternate locations, and none to metal ions.
+- **The spheres** are impostors (VTK's sphere mapper: one point an atom, its fragments shaded and
+  depth-written as the sphere's surface). `spheres: mesh` draws them tessellated instead, and
+  `auto` (the default) does so by itself where the impostors' shader can't be built (and on the
+  web from the start: WebGL 2 has no geometry shaders, which the sphere mapper needs); `info.spheres`
+  says which draws. Both depth-test as spheres (`cvcgl_molecule`).
+- **Its keys:** `source.molecule` (the key it follows), `source.status`, the view's parameters
+  (`style`, `color_by`, `atoms` (all, polymer or hetero), `hydrogens`, `water`, `atom_scale`,
+  `bond_radius`, `bond_tolerance`, `helix_width`, `sheet_width`, `ribbon_thickness`,
+  `coil_radius`, `subdivisions`, `sides`, `sphere_detail`, `b_range`; each with its table's
+  properties), `spheres`, `chains` (a list: `.id`, `.visible`, `.atoms`, `.color`), `info.*`
+  (`atoms`, `drawn`, `bonds`, `residues`, `helices`, `sheets`, `id`, `title`, `spheres`, and
+  `bounds`, a camera frame request) and the job keys. A change rebuilds the view as a sliced job;
+  what was drawn stays until the new one is done. It publishes the molecule it draws at
+  `<node>.molecule`, the very pointer.
+- **Picks.** A pick meets its spheres exactly and reports the atom beside the usual fields:
+  `atom`, `serial`, `name`, `element`, `residue`, `residue_seq`, `chain`, `model`, `b_factor`,
+  `hetero` and `structure`; a pick on its sticks or cartoon names the atom nearest the point
+  (`cvcgl_molecule_pick`).
+
+The `molecule` golden draws 1GRL's cartoon in the main view and its ball-and-stick in a viewport,
+from one copy of the molecule.
+
 **`type: volume_render`** ([`volume_render_nodes.h`](../inc/cvc/gl/ariadne/volume_render_nodes.h),
 [`VolumeRenderNode.h`](../inc/cvc/gl/VolumeRenderNode.h)) is one volume the app holds, drawn by the
 renderer a key picks, switchable while the document runs:
@@ -4957,6 +5006,7 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 | `point_classes` | `classes`: a `cvc::point_classes` from a `.vgr` (VolumeGridRover's point classes; the default for `.vgr`), its point count as the value |
 | `volume_grid_session` | `session`: a `cvc::volume_grid_session` from a session's JSON (`as:` names it: `.json` alone is `json`) |
 | `contours` | `contours`: a `cvc::contour_stack` from any contour format the app reads (the default for `.ser`, `.contour` and `.cvcc`), its polygon count as the value; a Reconstruct series' section files come from its archive or the page's preload |
+| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read, with the readers' defaults; its atom count as the value. A file with no atoms fails the load |
 
 A host adds its own with `register_data_decoder`.
 
@@ -5160,6 +5210,9 @@ under the `pick:` key:
   (empty elsewhere), and `axis` (`x`, `y` or `z`), the axis that slice looks down;
 - `tags`: the node's own `tags:`, space-separated (in a context menu's `event`, a list,
   §5.30);
+- on a `molecule` node (§5.4), the atom: `atom`, `serial`, `name`, `element`, `residue`,
+  `residue_seq`, `chain`, `model`, `b_factor`, `hetero` and `structure` (written only on a hit
+  there: check `node`);
 - `button` (`1`), `mods` (`shift`, `ctrl`, `alt`, `super`, comma-separated), `phase` (`down`,
   `drag` or `up`) and `view`. The mods are ImGui's, so on a Mac `ctrl` is Cmd, the shortcut key,
   and `super` is Control. VTK's own window reports both keys as one flag, which is `ctrl`;
@@ -6064,6 +6117,23 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
 
   A repeated mount isn't a nested repeat: the module's own `repeat:`s use their `{i}` at its
   instance's sub-prefix, so the loader doesn't warn about them.
+- **A mount repeated over a key's children** (`repeat: {children: sites}`, §6.3) is an application
+  per child. With no `name:`, it is named by its child: `as: "{key}"` with no `meta.name` names
+  the instance by the child's name (`tx_wtf`), and otherwise the child's name follows the name
+  (`Site tx_wtf`) where a count's number would. A `name:` takes `{key}`
+  (`name: sites.{key}.title`). Since an instance is its child, a site added or removed while the
+  document runs leaves the others' applications as they were, quit or running. The numbered
+  slots above can then be keyed by site:
+
+  ```yaml
+  windows:
+    - load: nicotina.ari
+      as: "{key}"
+      repeat: {children: sites}
+      name: sites.{key}.host
+      link:
+        session: {to: "sessions.{key}", mode: rw}
+  ```
 - **Mechanism:** `plan_windows_menu` walks the tree with each node's composed scope. It records
   each mount's first menubar (the mount, its bar, its name, its prefix and its functions), and a
   repeated mount's from its template. Each frame `plan_frame_apps` expands the repeated ones into
@@ -6886,6 +6956,38 @@ A module with a `menubar:` of its own is an application: its bar becomes one men
 bar, with Restart and Quit, and its tray icons join the outer tray (§5.25). The loader names it
 by the fragment's `meta.name` (`Widget::app_name`), else by the mount id.
 
+**A module per child of a key.** A `load:` with `repeat: {children: KEY}` (§6.5) mounts the
+fragment once per child of `KEY`, while the document runs: a child added mounts a new instance,
+and a child taken out unmounts its instance. With `as: "{key}"` each instance's mount id is its
+child's name, so it is mounted at `includes.<name>`. Its `link:` targets, its `name:` and its
+handlers take `{key}` as they take `{i}`:
+
+```yaml
+windows:
+  - load: site.ari
+    as: "{key}"                     # includes.tx_wtf for sites.tx_wtf
+    repeat: {children: sites}
+    name: sites.{key}.title
+    link:
+      session: {to: "sessions.{key}", mode: rw}
+```
+
+- **Its mount id.** `{key}` and `{i}` are the only parts of `as:` kept as written; the rest is
+  sanitized as before. With a token, the instance's sub-prefix is `as:` with it filled in. Without
+  one, the child's name is appended, as a count's index is: `as: site` mounts `includes.site.<name>`.
+  A name's characters other than letters, digits, `_` and `-` are `_` in the sub-prefix, so a
+  child always makes one segment. A `{key}` in `as:` without `repeat: {children: ...}`, or an `{i}`
+  without any `repeat:`, warns and is taken literally (`_key_`).
+- **An instance is its child.** Its sub-prefix, its holes, its `init:` and its `on_tick:` resident
+  belong to the child. A sibling added or taken out does not move it: it keeps its state, its
+  `init:` is not run again and its resident runs on. A positional `repeat:` count would shift
+  every instance after the change onto its neighbour's sub-prefix.
+- **A child taken out** has its resident stopped and its instance freed at the next frame. Its
+  state stays under its sub-prefix, as a quit application's does. If the child comes back, the
+  instance is made again over that state, and its `init:` does not run again (it ran once for the
+  sub-prefix).
+- `examples/ariadne/documents/sites.ari` mounts `apps/site.ari` per site, with Add and Remove.
+
 A module adds to the document that loads it in a top-level `contributes:` block
 ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.7):
 
@@ -6952,8 +7054,9 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
   other view of it is drawn, and goes on when one is. Its `on_tick:` and actions run either way.
 - **Its keys** are carried for when it is granted the keyboard (SH7); they are not bound yet.
 
-To mount documents while the document runs, picked by the user or a program, use a `mounts:`
-slot (§6.8).
+To mount one document per child of a key, the same document with the same grants each time, use
+the repeat above. To mount documents while the document runs, picked by the user or a program,
+use a `mounts:` slot (§6.8).
 
 ### 6.4 The URI resolver
 
@@ -7138,6 +7241,31 @@ names state or shows text: `id`, `label`, `bind`, `on`, the pointer handlers (`o
 mount's `link:` holes. A nested `repeat:` keeps its own `{i}`: the outer index does not reach
 into it.
 
+**Repeating over a key's children.** `repeat: {children: KEY}` draws an instance per child of the
+state key `KEY` (resolved as a `bind:` is, through a `link:` hole too), in name order, worked out
+each frame. In each instance `{key}` is the child's name, filled in wherever `{i}` is, and `{i}` is
+its place this frame:
+
+```yaml
+- type: group
+  repeat: {children: sites}
+  layout: {kind: horizontal}
+  children:
+    - text: "{key}"
+    - button: Remove
+      on: (state-delete "sites.{key}")
+```
+
+- An instance is its child, not a position. Its backend id is the child's name (a count's is its
+  index), and a repeated mount's sub-prefix goes by it (§6.3). So when a child is added before
+  the others, or one is taken out, the others keep their ids, their state and their programs.
+- A key that isn't there, or has no children, draws nothing. Past 4096 children the rest are
+  left out, with a warning, as a count is capped.
+- `KEY` is a state key, not an expression. Any other key in the map warns and is ignored.
+- A count's instances have `{key}` too: their index, the same as `{i}`.
+- `{key}` is a runtime token, as `{i}` is. An `include:` arg named `key` fills `{key}` in when
+  the document loads, before any repeat sees it.
+
 Slots `note` (a row above the header), `extra` (lines under the byline, in the header's text
 column) and `body` (widgets after the body text) take more of a post's parts. A part whose key
 is empty is not drawn. The avatar is a circle `avatar_size` px across (40),
@@ -7296,6 +7424,7 @@ root:
     allow: { bind: shell.allow }       # the URI prefixes that may be mounted; empty: any
     catalog: { bind: shell.catalog_uris }   # the documents that run as the local principal
     in_background: { bind: shell.settings.hold_background }   # run, hold, or a key holding one
+    opening: { bind: shell.settings.opening }   # how a document from a file or a link opens (below)
 ```
 
 Each child of the key is an entry:
@@ -7316,10 +7445,13 @@ shell.apps.<id>.e2ee_store          --e2ee-store SPEC, read as it opens
 shell.apps.<id>.verbs             the host verbs a sandboxed one may call beyond the safe ones,
                                     by name (a list, or one string joined by commas; §10.3
                                     "The sandbox")
+shell.apps.<id>.requested_by      who asked to open it, and what they said: a request.open's
+shell.apps.<id>.from                (below), shown on its sheet and its badge
 ```
 
-and the Runtime writes back `status` (`open`, `refused`, `closed`, or `fetching` while a link's
-document is on its way, §9.4), `error` (why it was refused), `principal`, `name`, `holds` (the
+and the Runtime writes back `status` (`open`, `refused`, `closed`, `fetching` while a link's
+document is on its way, §9.4, or `asking` while it waits for the user's answer: SH9's dialog, or
+its sheet below), `badge` (below), `error` (why it was refused), `principal`, `name`, `holds` (the
 grant tokens it holds) and `net_origins` (the origins it reaches beyond its principal's), the
 last two comma-separated, and `source.*`: where a link's document came from (§9.4). `<id>` is a state key
 segment (`[A-Za-z0-9_]`, not starting with a digit). `background` is the slot's `in_background:`
@@ -7435,8 +7567,55 @@ value split at spaces (and, for
                             state://): one from the network gets {ok: #f} until SH13 fetches it
 ```
 
-A mounted document's programs get a `PermissionError`: opening others needs a grant
-(`request.open`, SH14). A document with no slot gets a `RuntimeError` (`app-info` needs none).
+A mounted document's `(app-close)`, `(app-focus)` and `(app-signal)` raise a `PermissionError`.
+Its `(app-open)` and `(app-info)` ask its shell, under `request.open` (without it, a
+`PermissionError` naming the token), and park the program until the shell knows what the URI
+names:
+
+```
+(app-open URI [OPTS])  open URI as the shell's own application, beside this one: an entry in the
+                       first mounts: slot of the nearest document around it that has one, with
+                       requested_by (this application's name) and from (OPTS's "from", text).
+                       {opened kind error}: kind is ari, aria or other (the media type, then the
+                       extension); for other, or an error, nothing opens. Taken only within a
+                       second of this application's own input (a click, a key, a link in its
+                       window), counted to the call; otherwise {opened #f, error "dropped: ..."}
+(app-info URI)         a document's meta:, fetched and read without running any of it: {ok kind
+                       name description icons origin pinned publisher signature size error}
+```
+
+A URI that is not a link must be one the requester may read itself (a `file:` one's directory, a
+`remote:` one nothing local); a relative one resolves against its own document. A document with
+no slot gets a `RuntimeError` from its own `(app-open)` (`app-info` needs none).
+
+**Opening documents from files and the network** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md)
+4.12, 4.13, SH14). A slot with `opening:` opens a document whose principal is `file:` or
+`remote:` as a browser opens a page: at once, sandboxed (§10.3), with a badge. The block's
+literal fields are the defaults for the leaves its `bind:` subtree does not hold, read each time
+one opens:
+
+```
+opening.open               any (any file or link) | catalog (only the catalog's applications)
+opening.ask                1: the sheet comes before every such document
+opening.refuse_unsigned    1: one whose signature is not verified, retired or unbound is refused
+opening.trusted.<i>.publisher, .key, .asks, .name   the publishers the user always trusts
+```
+
+- **The sheet.** Before any of its programs runs, its `init:` included, the entry is held
+  (`asking`) when it asks for more than the sandbox gives (a token its slot puts to the user, a
+  host verb it may not call, network origins: `asking` lists them, a verb as `verb:<name>`), or
+  when `ask` is on and the user has not let this URI open yet. The Runtime draws the sheet over
+  every window: the document's own words, where it comes from, who published it, who asked to
+  open it, what it asks for in words, its size; *Allow*, *Open without them* (everything optional),
+  *Cancel* (the entry goes, nothing of it ran) and, signed, *Always trust this publisher*. The
+  answers are kept with SH9's (`ariadne.grants.<id>.allowed`, `denied`, `consent`), and the entry
+  opens with them. A trusted publisher's document asking no more than it was trusted with opens
+  without the sheet.
+- **The badge**: where it comes from and how far it is trusted (`127.0.0.1, pinned, signed by
+  alice, opened from Feed`), in the entry's `badge`, after each of its windows' titles and as the
+  first line of its application menu.
+- A catalog (`local`) document never shows a sheet or a badge, and a slot without `opening:` opens
+  every document at once, as before.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one
@@ -7625,7 +7804,9 @@ the runtime emits a container it computes `sub_prefix = resolve_bind(parent_pref
 scope)`, pushes it (RAII `ScopeGuard`), and resolves the children against it
 (`Runtime::Impl::emit_container`, [`ariadne.cpp`](../src/cvc/ariadne/ariadne.cpp)). A mount's
 *own* reactive fields (e.g. its `visible_when`) stay in the **parent** scope — they are evaluated
-before the push. A repeated mount gets `includes.<as>.<i>` per instance.
+before the push. A repeated mount gets `includes.<as>.<i>` per instance. One repeated over a
+key's children gets `includes.<as>.<name>` per child, or `includes.<name>` with `as: "{key}"`
+(§6.3).
 
 ### 7.4 Default-deny and `link:` holes
 
@@ -7672,8 +7853,8 @@ resident starts right after it (§2.3). A reconcile keeps that resident running 
 has the same mount at the same sub-prefix with the same program (its body and its functions), as
 a reload of an unchanged document does, and stops it otherwise. A repeated mount's resident runs
 per instance and restarts at a reconcile. An instance stops when its outermost `repeat:` count
-drops below it (a nested repeat's count is not watched: its instances stop at the next
-reconcile). A module's functions come
+drops below it, or, under `repeat: {children: ...}`, when its child is gone (a nested repeat's
+instances are not watched: they stop at the next reconcile). A module's functions come
 only from its own `functions:` and the mount's `functions:` grant, never from its parent
 implicitly.
 
@@ -8572,6 +8753,9 @@ host.run()  # the host's own loop: run's window, snapshot's frames
   loop drives them. An exception in one is printed and closes the document with status 1.
 - `pycvc.ari.current_host()` is that Host (None under plain `python`), and the same program
   runs under plain `python`, where `Host()` opens a window.
+- The examples under `examples/ariadne/python/` take their mode from `pycvc.ari.main_args`. With no
+  `--offscreen` or `--headless` it says `"embedded"` inside a scripting host, so `Host(mode=...)`
+  adopts it as `Host()` would, and `"window"` under plain `python`.
 - In `arix` the Host has no GL (its mode is `"headless"`).
 
 **`<host> python`.** The embedded interpreter as `python3`, with the host's packages:
@@ -9616,14 +9800,16 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
 - **Host verbs and functions.** It keeps the DSL's own builtins and intrinsics and a short list of
   host verbs that reach nothing beyond it (`sandbox_safe_verbs()`: `has?`, `notify` and
   `notify-clear-all`, the `raster-*` verbs, the mount verbs, which refuse for a mounted document
-  anyway, `app-request-view`, which its `request.main_view` token and the document's override
+  anyway, `app-open` and `app-info`, which its shell answers only under `request.open` (§6.8),
+  `app-request-view`, which its `request.main_view` token and the document's override
   answer (§5.31), and the network verbs above, bound to its own origin). Every other host verb or
   function raises a `PermissionError` naming it and the principal: `quit`, the `data-*` verbs,
   `file-pick`, `clipboard-set`, `open-url`, `http-upload`, `save-url`, the `oidc-*` and `e2ee-*`
   verbs, the feed's other verbs, anything a host or extension registered. `(has? NAME)` is false
   for them, and a required one in its `requires:` refuses the mount, named; an optional one does
-  not. The shell grants one by name in the entry's `verbs`; a mount inside a sandboxed document
-  gets no verb that document lacks.
+  not. The shell grants one by name in the entry's `verbs`, or the user on its sheet (§6.8,
+  *Opening documents from files and the network*); a mount inside a sandboxed document gets no
+  verb that document lacks.
 - **Processes.** `(ps)` and `(inspect)` show only the processes under its own scope; `(kill)`,
   `(pause)` and `(resume)` of another's raise. At most 64 of its processes may be live at once
   (`(spawn)` and `(fork)` past it raise).
@@ -10360,7 +10546,10 @@ A capture is made repeatable by:
   result not drawn yet), more frames until it is done, then 4 more with none in flight so the
   windows show what it published. A node type says so through `RealizedScene::pending_work`, a
   probe per node (mesh_lab registers one: its skeleton, its colour jobs; contour_lab one: its
-  tile). The skeleton and contour tiler goldens wait for their runs this way;
+  tile). The skeleton and contour tiler goldens wait for their runs this way. A job the
+  document's own program started (`(<op>-start ...)`, a sliced task with no node to probe) is
+  work in flight too, while `cvc::sliced_jobs_running` counts it: the material_classes golden
+  waits for its classifier so;
 - where the scene has `volren` nodes, more frames until each shows a finished raycast.
 
 The test then renders one more frame and requires it to be identical, so a UI that is still

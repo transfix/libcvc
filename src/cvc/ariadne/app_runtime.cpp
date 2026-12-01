@@ -82,6 +82,8 @@ AppRuntime::AppRuntime(cvc::app &app, std::string prefix, SceneAdapter *scene)
   // The loader itself keeps no state; this runtime adds its component paths and the requires:
   // check against its host.
   rt_.set_mount_loader([this](const MountRequest &rq) { return load_mount_checked(rq); });
+  // 4.12 (SH14) what a link names, for a mounted document's request.open (app-open) and app-info.
+  rt_.set_link_prober([this](const std::string &uri) { return probe_link(uri); });
 }
 
 void AppRuntime::step_world(std::uint64_t n) {
@@ -1285,6 +1287,95 @@ bool is_link_uri(const std::string &uri) {
 }
 } // namespace
 
+void AppRuntime::start_link_fetch(const std::string &uri, const std::string &origin) {
+  const std::shared_ptr<DocCache> cache = doc_cache();
+  const std::shared_ptr<cvc::net::HttpClient> client = cvc::net::http_client(app_);
+  DocLinkOptions options;
+  options.publisher_keys = publisherKeys_;
+  auto job = std::make_shared<LinkFetch>();
+  const std::size_t max = static_cast<std::size_t>(options.limits.max_archive);
+  job->thread = std::thread([job, cache, client, origin, uri, options, max] {
+    LinkFetch &j = *job;
+    FetchedDoc out = fetch_doc_link(
+        uri, http_doc_fetcher(client, origin, max, [&j] { return j.cancelled.load(); }), *cache,
+        options);
+    j.result = std::move(out);
+    j.done_at = std::chrono::steady_clock::now();
+    j.done.store(true);
+  });
+  linkFetches_[uri] = std::move(job);
+}
+
+Runtime::LinkProbe AppRuntime::probe_link(const std::string &uri) {
+  Runtime::LinkProbe p;
+  DocLink link;
+  if (!parse_doc_link(uri, link, &p.error)) {
+    p.kind = "other";
+    return p;
+  }
+  p.origin = link.parsed.origin();
+  if (!netEnabled_) { // its extension is all that can be known of it here
+    p.kind = link_kind_name(link_kind(std::string(), link.url));
+    p.error = "this host's network is off, so it opens no document from a link (--net turns it on)";
+    return p;
+  }
+  const std::shared_ptr<cvc::net::HttpClient> client = cvc::net::http_client(app_);
+  if (!client || !client->is_real()) {
+    p.kind = link_kind_name(link_kind(std::string(), link.url));
+    p.error = "this host has no HTTP client to fetch documents with";
+    return p;
+  }
+  const std::shared_ptr<DocCache> cache = doc_cache();
+  FetchedDoc d;
+  bool have = false;
+  // The fetch an entry for it would make: a landed one is read, and kept for that entry while it
+  // is fresh (load_link_mount takes it); one long done is fetched again.
+  if (const auto it = linkFetches_.find(uri); it != linkFetches_.end()) {
+    if (!it->second->done.load()) {
+      p.pending = true;
+      return p;
+    }
+    if (std::chrono::steady_clock::now() - it->second->done_at < std::chrono::seconds(30)) {
+      d = it->second->result;
+      have = true;
+    } else {
+      it->second->thread.join();
+      linkFetches_.erase(it);
+    }
+  }
+  if (!have && !link.pin.empty() && cache->has(link.principal, link.pin)) {
+    DocLinkOptions options;
+    options.publisher_keys = publisherKeys_;
+    d = fetch_doc_link(uri, DocFetcher{}, *cache, options);
+    have = d.from_cache;
+  }
+  if (!have) {
+    start_link_fetch(uri, p.origin);
+    p.pending = true;
+    return p;
+  }
+  p.kind = link_kind_name(d.kind);
+  p.error = d.ok ? std::string() : d.error;
+  p.entry = d.ok ? d.entry : std::string();
+  p.pinned = d.pinned && d.ok;
+  p.signature = aria_signed_name(d.signature.status);
+  p.publisher = d.publisher;
+  if (d.ok && !d.root.empty()) {
+    std::error_code ec;
+    for (std::filesystem::recursive_directory_iterator f(d.root, ec), end; !ec && f != end;
+         f.increment(ec))
+      if (f->is_regular_file(ec))
+        p.bytes += static_cast<std::uint64_t>(f->file_size(ec));
+  }
+  // Not a document: nothing will open it, so its fetch is not kept for an entry.
+  if (d.kind == LinkKind::other)
+    if (const auto it = linkFetches_.find(uri); it != linkFetches_.end()) {
+      it->second->thread.join();
+      linkFetches_.erase(it);
+    }
+  return p;
+}
+
 MountResult AppRuntime::load_link_mount(const MountRequest &rq) {
   MountResult r;
   DocLink link;
@@ -1328,20 +1419,7 @@ MountResult AppRuntime::load_link_mount(const MountRequest &rq) {
     have = d.from_cache;
   }
   if (!have) {
-    auto job = std::make_shared<LinkFetch>();
-    const std::string origin = link.parsed.origin();
-    const std::string uri = rq.uri;
-    const std::size_t max = static_cast<std::size_t>(options.limits.max_archive);
-    job->thread = std::thread([job, cache, client, origin, uri, options, max] {
-      LinkFetch &j = *job;
-      FetchedDoc out = fetch_doc_link(
-          uri, http_doc_fetcher(client, origin, max, [&j] { return j.cancelled.load(); }), *cache,
-          options);
-      j.result = std::move(out);
-      j.done_at = std::chrono::steady_clock::now();
-      j.done.store(true);
-    });
-    linkFetches_[rq.uri] = std::move(job);
+    start_link_fetch(rq.uri, link.parsed.origin());
     r.pending = true;
     return r;
   }
