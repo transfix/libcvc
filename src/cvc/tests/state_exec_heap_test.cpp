@@ -897,25 +897,31 @@ isolation_options reach_mode(std::span<const process *const> outsiders = {},
   return o;
 }
 
-// A call's handle whose owner is `owner` (a threaded call's), or none (an inline one's).
+// A settled call whose owner is `owner` (a threaded call's), or none (an inline one's). As an
+// async_call does, it keeps its outcome and gives every await that same value.
 class owned_awaitable final : public detail::awaitable {
 public:
-  explicit owned_awaitable(const async_scheduler *owner) : owner_(owner) {}
+  explicit owned_awaitable(const async_scheduler *owner, value_t outcome = {})
+      : owner_(owner), outcome_(std::move(outcome)) {}
   const std::string &function_name() const override { return name_; }
   const async_scheduler *owner() const noexcept override { return owner_; }
   bool finished() const override { return true; }
   bool wait(std::optional<double>) override { return true; }
-  value_t outcome() override { return nil_value(); }
+  value_t outcome() override { return outcome_; }
 
 private:
   const async_scheduler *owner_;
+  value_t outcome_;
   std::string name_ = "call";
 };
 
+// A future (as make_async_future makes one) of the call `handle` holds.
+value_t future_dict(value_t handle) {
+  return make_dict({{"__future__", value_t(std::string("c"))}, {"__call__", std::move(handle)}});
+}
+
 value_t future_of(const async_scheduler *owner) {
-  return make_dict(
-      {{"__future__", value_t(std::string("c"))},
-       {"__call__", detail::make_awaitable_handle(std::make_shared<owned_awaitable>(owner))}});
+  return future_dict(detail::make_awaitable_handle(std::make_shared<owned_awaitable>(owner)));
 }
 
 } // namespace
@@ -1151,8 +1157,9 @@ TEST(IsolationWalkTest, MembersAreTakenTogether) {
 
 TEST(IsolationWalkTest, RefusedKindsAreNamed) {
   // What never changes group, in either mode: a future whose call has an owner, a lock wait, an
-  // evaluator_method native, a lock form held outside the members. A future of an inline call, a
-  // lock form only the members hold, and an ordinary data_object others hold too are walked by.
+  // evaluator_method native, a lock form held outside the members. A lock form only the members
+  // hold, and an ordinary data_object others hold too, are walked by. (An inline call's future:
+  // AnInlineFuturesOutcomeIsOpaque.)
   const environment_ptr base = frozen_base();
   async_scheduler owner; // a threaded call's scheduler
   const auto refused = [](const process &p, const char *kind, const std::string &path) {
@@ -1167,10 +1174,6 @@ TEST(IsolationWalkTest, RefusedKindsAreNamed) {
   {
     // Each process in a statement of its own: a braced list's elements are owners until the end
     // of the full-expression.
-    auto p = walk_proc(1, base, {{"f", future_of(nullptr)}});
-    EXPECT_TRUE(walk_one(*p));
-  }
-  {
     auto p = walk_proc(1, base, {{"f", future_of(&owner)}});
     refused(*p, "future", "global_env.f.__call__");
     EXPECT_EQ(walk_one(*p).message(), "move: pid 1 holds a future (global_env.f.__call__)");
@@ -1540,4 +1543,37 @@ TEST(IsolationWalkTest, TiesGoToTheRootsInTheirOrder) {
   r = walk_one(*p);
   EXPECT_EQ(r.what, verdict::shared);
   EXPECT_EQ(r.path, "result");
+}
+
+TEST(IsolationWalkTest, AnInlineFuturesOutcomeIsOpaque) {
+  // An inline call's future (no owner: settled before it returned) keeps its outcome, and every
+  // await of a handle to the call is given that same value, which the walk can't see. Two
+  // processes holding one such future whose kernel returned a list would both reach the list from
+  // two threads after a move: the walk refuses a member holding one, as opaque, in either mode.
+  // The other way round, a member that kept the outcome while the call is held elsewhere, is
+  // shared: the call is an owner the member's references don't account for.
+  const environment_ptr base = frozen_base();
+  value_t handle =
+      detail::make_awaitable_handle(std::make_shared<owned_awaitable>(nullptr, make_list({1, 2})));
+  auto p1 = walk_proc(1, base, {{"f", future_dict(handle)}});
+  auto p2 = walk_proc(2, base, {{"g", future_dict(handle)}});
+  const std::shared_ptr<detail::awaitable> call = detail::awaitable_of(handle);
+  handle = nil_value();
+  ASSERT_EQ(call->owner(), nullptr);
+  ASSERT_EQ(std::get<list_ptr>(call->outcome().v), std::get<list_ptr>(call->outcome().v));
+  for (const isolation_options &o : {isolation_options{}, reach_mode()}) {
+    const isolation_report r = walk_one(*p1, o);
+    EXPECT_EQ(r.what, verdict::opaque) << r.message();
+    EXPECT_STREQ(r.kind, "inline future");
+    EXPECT_EQ(r.pid, 1);
+    EXPECT_EQ(r.path, "global_env.f.__call__");
+  }
+  EXPECT_EQ(walk_one(*p1).message(),
+            "move: pid 1 has opaque state: inline future (global_env.f.__call__)");
+  // p2 awaits the call and keeps its outcome, then lets its future go; p1 still holds the call.
+  p2->state.global_env->set("g", call->outcome());
+  const isolation_report kept = walk_one(*p2);
+  EXPECT_EQ(kept.what, verdict::shared) << kept.message();
+  EXPECT_STREQ(kept.kind, "list");
+  EXPECT_EQ(kept.path, "global_env.g");
 }
