@@ -45,6 +45,7 @@
 #include <cvc/core/sim_tick.h>
 #include <cvc/core/sliced_task.h>
 #include <cvc/core/world_clock.h>
+#include <cvc/geometry/geometry_file_io.h> // write_geometry: a node source on disk
 #include <cvc/geometry/height_field.h>
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/coef_train.h> // training_scene: the trainer's vehicle
@@ -283,6 +284,41 @@ TEST(AriadneSceneWorld, StepsOnTheClockAndPublishesItsStats) {
   EXPECT_EQ(val(app, "sim.time").substr(0, 1), "6"); // the clock's own telemetry
 }
 
+// A geometry node's relative file source: is the declaring document's (ARIADNE_SPEC.md 9.3): read
+// from its directory (SceneNode::base_dir), not the working directory, where no such file is; and
+// a relative path found only in the working directory is still read from there.
+TEST(AriadneSceneWorld, AGeometryNodesRelativeSourceIsTheDocuments) {
+  namespace fs = std::filesystem;
+  cvc::app app;
+  std::error_code ec;
+  const fs::path dir = fs::temp_directory_path(ec) / "ariadne_scene_relative_source";
+  fs::create_directories(dir, ec);
+  cvc::geometry tri;
+  tri.points() = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+  tri.tris() = {{0, 1, 2}};
+  cvc::write_geometry(app, tri, (dir / "ari_rel_tri.off").string());
+  ASSERT_FALSE(fs::exists("ari_rel_tri.off", ec)) << "no file of that name here";
+  SceneNode n;
+  n.id = "tri";
+  n.type = "geometry";
+  n.source_file = "ari_rel_tri.off";
+  n.base_dir = dir.string();
+  cvc::geometry g;
+  std::shared_ptr<const cvc::height_field> field;
+  std::vector<std::string> warnings;
+  EXPECT_TRUE(read_scene_node_geometry(app, n, g, field, &warnings))
+      << (warnings.empty() ? std::string() : warnings.front());
+  EXPECT_EQ(g.const_points().size(), 3u);
+  // The working directory's, when the document's directory has none.
+  const std::string cwd_name = "ari_rel_cwd_only.off";
+  cvc::write_geometry(app, tri, cwd_name);
+  const ResolvedFile here = resolve_node_file(app, cwd_name, dir.string());
+  EXPECT_TRUE(here.ok && fs::equivalent(here.path, fs::current_path(ec) / cwd_name, ec))
+      << here.path;
+  fs::remove(cwd_name, ec);
+  fs::remove_all(dir, ec);
+}
+
 TEST(AriadneSceneWorld, OnlyAGeometryNodesBodyRunsWithoutARenderer) {
   REQUIRE_YAML();
   LoadResult r = fresh_load(R"(
@@ -504,7 +540,7 @@ scene:
       body: {}
     - node: water
       type: water
-      world: world
+      ground: world
       level: 200
       wind_speed: 3
       body: {}
@@ -548,6 +584,45 @@ scene:
   }
   EXPECT_EQ(w->world().field_count(), 1u);
   EXPECT_NEAR(w->world().state(w->body("raft")).position.z, 200.2, 1.0);
+}
+
+// A water node's ground is its ground: node alone (ARIADNE_SPEC.md 9.6). Its world: names the scene
+// world it is in, as on any node (9.11), so a water with world: and no ground: makes no field and
+// says so, and is a node of that world.
+TEST(AriadneSceneWorld, AWaterNodesWorldIsNotItsGround) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(R"(
+scene:
+  physics: {}
+  nodes:
+    - node: island
+      type: generated_world
+      world: island
+      seed: 5
+      half: 150
+      trees: 0
+      rocks: 0
+      buildings: 0
+      water_level: 200
+      body: {}
+    - node: water
+      type: water
+      world: island
+      level: 200
+      body: {}
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+  ASSERT_NE(w, nullptr);
+  bool said = false;
+  for (const std::string &m : warnings)
+    said = said || (m.find("'water' (water): no ground:") != std::string::npos);
+  EXPECT_TRUE(said) << "the water says it has no ground:";
+  EXPECT_EQ(w->water("water"), nullptr) << "world: is not its ground";
+  EXPECT_EQ(w->world_on(), "island");
+  EXPECT_EQ(val(app, "scene.world.on.water"), "1"); // a node of the world on
 }
 
 // The physics sea is the drawn one at the coast too (scene_water.h): over a beach the wind sea's

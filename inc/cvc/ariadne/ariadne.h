@@ -462,6 +462,10 @@ public:
   // call (has_function), or a registered widget type. Programs and reactive expressions both have
   // it, e.g. `visible: (has? "gl.scene")`.
   bool has(const std::string &name) const;
+  // What (has? "name") answers in init: (run_init): as has(), but a function only when init: can
+  // call it, so not the runtime's own verbs (app-open, the window and notify verbs, file-pick,
+  // ...), which the init lane does not bind (ARIADNE_SPEC.md 11.1).
+  bool has_in_init(const std::string &name) const;
   // Forget the cached program names, so has_function() / has() see verbs registered since they
   // were last asked. AppRuntime::register_verb calls it; a new register_action_intrinsics provider
   // or add_program_intrinsics provider is noticed without it. Like a new provider, it has the

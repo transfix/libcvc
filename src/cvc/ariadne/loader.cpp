@@ -1044,8 +1044,8 @@ double num(const YAML::Node &n, const char *key, double dflt) {
   return dflt;
 }
 
-bool flag(const YAML::Node &n, const char *key, bool dflt = false) {
-  const YAML::Node v = n[key];
+// A scalar as a flag (ARIADNE_SPEC.md 2.2); `dflt` for anything else.
+bool flag_scalar(const YAML::Node &v, bool dflt) {
   if (!v || !v.IsScalar())
     return dflt;
   // Case-insensitive over the YAML boolean spellings (yaml-cpp's Scalar() is the raw,
@@ -1059,6 +1059,10 @@ bool flag(const YAML::Node &n, const char *key, bool dflt = false) {
   if (s == "false" || s == "0" || s == "no" || s == "off" || s == "n")
     return false;
   return dflt;
+}
+
+bool flag(const YAML::Node &n, const char *key, bool dflt = false) {
+  return flag_scalar(n[key], dflt);
 }
 
 std::string action(const YAML::Node &n) {
@@ -2917,7 +2921,8 @@ CVC_ARI_NOINLINE void common_keys(Ctx &ctx, const YAML::Node &n, Widget &w) {
     parse_repeat_children(ctx, rep, w); // §3: {children: key} -> once per child of the key
   else if (has(n, "repeat"))
     w.repeat = str(n, "repeat"); // §3: a count expression -> emit this template N times
-  if (has(n, "background"))
+  // A custom type's background: is one of its props, its handler's to read (ARIADNE_SPEC.md 10.4).
+  if (has(n, "background") && w.kind != Kind::Custom)
     parse_background(ctx, n["background"], w);
   // §5.26 a colour, written here or computed each frame. The other kinds that take a `color:`
   // key (the colour picker, whose label it is, a tf_editor, a custom type) read their own.
@@ -4603,13 +4608,14 @@ SceneBody parse_scene_body(const YAML::Node &b) {
 
 // physics: { gravity: [x, y, z], fixed_dt, backend: auto|jolt|null, materials: { <name>: {
 // friction, restitution } } } — the scene's physics world (ScenePhysics). `physics: {}` (or
-// `physics: true`) takes the defaults; `physics: false` declares none.
+// `physics: true`) takes the defaults; `physics: false` declares none. A scalar is a flag (no,
+// off, n and 0 declare none too).
 ScenePhysics parse_scene_physics(const YAML::Node &p) {
   ScenePhysics ph;
   if (!p)
     return ph;
   if (p.IsScalar()) {
-    ph.present = lowered(p.Scalar()) != "false";
+    ph.present = flag_scalar(p, true);
     return ph;
   }
   ph.present = true;

@@ -569,7 +569,7 @@ struct SceneWorld::impl {
     std::shared_ptr<const cvc::nav::world_grid> grid;
   };
   std::map<std::string, grid_cache> grids;
-  // Each water node's ground node (its world: or ground:), by the water node, and its level when a
+  // Each water node's ground node (its ground:), by the water node, and its level when a
   // renderer runs the node (bind_boats reads the props; from_scene's runtimes give theirs).
   std::map<std::string, std::string> water_ground;
   std::map<std::string, double> water_levels;
@@ -687,7 +687,7 @@ struct SceneWorld::impl {
     return true;
   }
 
-  // Whether a scene water node stands on node `id` (its world: or ground:).
+  // Whether a scene water node stands on node `id` (its ground:).
   bool water_ground_of(const std::string &id) const {
     for (const auto &[water, ground] : water_ground)
       if (ground == id)
@@ -1196,11 +1196,10 @@ std::unique_ptr<SceneWorld> SceneWorld::from_scene(cvc::app &app, const Scene &s
         inputs.push_back(std::move(in));
       }
     } else if (n.type == "water" && n.body.present) {
-      // The water's field (scene_water.h) over its ground: a generated world named earlier in the
-      // document (`world:`), followed through its regenerates, or a height-field node's
-      // (`ground:`).
-      const std::string world = n.props.str("world");
-      const std::string groundId = n.props.str("ground").empty() ? world : n.props.str("ground");
+      // The water's field (scene_water.h) over its ground (`ground:`): a generated world named
+      // earlier in the document, followed through its regenerates, or a height-field node's.
+      // `world:` is the scene world the water is in, not its ground (ARIADNE_SPEC.md 9.6).
+      const std::string groundId = n.props.str("ground");
       std::function<std::shared_ptr<const cvc::height_field>()> ground;
       for (const auto &g : generated)
         if (g->node() == groundId) {
@@ -1221,9 +1220,11 @@ std::unique_ptr<SceneWorld> SceneWorld::from_scene(cvc::app &app, const Scene &s
           ground = [hf]() { return hf; };
         }
       if (!ground) {
-        warn(warnings, "ari: scene node '" + n.id + "' (water): no ground '" + groundId +
-                           "' before it (world: a generated_world, or ground: a height field "
-                           "with a body:); no water in the world");
+        warn(warnings, "ari: scene node '" + n.id + "' (water): " +
+                           (groundId.empty() ? std::string("no ground:")
+                                             : "no ground '" + groundId + "' before it") +
+                           " (ground: a generated_world, or a height field with a body:); no "
+                           "water in the world");
       } else {
         waters.push_back(std::make_unique<WaterRuntime>(app, n, bind_prefix, std::move(ground)));
         water_ground[n.id] = groundId;
@@ -1593,8 +1594,7 @@ void SceneWorld::bind_boats(const Scene &scene, const std::string &bind_prefix,
     if (n.type == "water" && n.body.present && !d.water_ground.count(n.id)) {
       // A water node a renderer runs (from_scene runs its own): its ground and level, for the
       // grids' water and the boats.
-      const std::string ground =
-          n.props.str("ground").empty() ? n.props.str("world") : n.props.str("ground");
+      const std::string ground = n.props.str("ground");
       if (!ground.empty()) {
         d.water_ground[n.id] = ground;
         d.water_levels[n.id] = n.props.num("level", 0.0);

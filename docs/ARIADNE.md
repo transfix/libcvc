@@ -1433,7 +1433,7 @@ scale (0, or below 0, included) and a new `scale` keeps the rotation. Writing `m
 pose exactly, so an outside simulation or an importer can give any orientation without Euler
 angles (a vehicle's `pose` takes the same `matrix`). A `rotation` or `scale` written after it
 keeps the rest of that matrix: its columns' lengths as the scale (the last negative when it
-mirrors) and what is left as the rotation.
+mirrors) and what is left as the rotation. A `matrix` that is not 16 numbers is ignored.
 
 **Repeated nodes.** `repeat:` on a node makes it a template, drawn as copies beside one another,
 as a widget's `repeat:` draws its instances (§6.5). A pool of markers sized by a list in state is
@@ -1941,8 +1941,9 @@ plant reads the one material table, so tires and boxes both feel it, and it drie
 ground. `weather.friction` (`friction:`, default 1; 0 restores the dry friction at the next step)
 turns it off, and `weather.wetness` publishes the wetness it last applied.
 
-**Water.** `water` draws everything below `level` on a ground (`world:` a `generated_world`, or
-`ground:` any height-field node) as the GPU FFT sea of OCEAN-AND-WEATHER-ROADMAP.md (§11.2, O15):
+**Water.** `water` draws everything below `level` on a ground (`ground:` a `generated_world` or
+any height-field node; `world:` is the scene world the water is in, as on any node, not its
+ground) as the GPU FFT sea of OCEAN-AND-WEATHER-ROADMAP.md (§11.2, O15):
 three wave cascades for the wind (`wind_speed`, `wind_dir`, `fetch`), and a swell
 (`swell_height` m, 0 for none; `swell_period`, `swell_dir`) carried by the shore layer, which
 refracts it over the bottom, shoals it, and breaks it on the beaches that face it; a quarter of it
@@ -2033,7 +2034,7 @@ propeller and rudder read the others' waves in the water they turn in, never the
 Bodies outside its window (a group farther away than the window is wide) make and feel none.
 With a
 swell, the swash runs up the beach on the ground itself. The node adds it to the fragment shader
-of every mesh under its ground node (the `world:` / `ground:` node, found by id at the top of the
+of every mesh under its ground node (the `ground:` node, found by id at the top of the
 scene, its LOD rungs and regenerated chunks included), as the cloud deck adds its shade to its
 receivers. Each wave's front runs up to the shore layer's runup and drains back, a film of water
 with a lace of foam under it, the sand dark and glossy behind it until it dries. The physics sea
@@ -3341,8 +3342,8 @@ units, so an SDF scaled to the fit height would refine a small model everywhere.
 
 **Relative paths** in the `source.*` keys of both node types resolve against the directory of
 the document that declared the node (`SceneNode::base_dir`); a path found only relative to the
-working directory is read from there. A built-in node's `source: { file }` still resolves
-against the working directory.
+working directory is read from there. A built-in node's `source: { file }`, `material:` texture
+and `sdf:` mesh resolve the same way.
 
 Both node types run their kernels on one `cvc::async_lane` per node — off the render
 thread, or deferred onto it in a single-threaded wasm build — and apply results in their
@@ -8578,10 +8579,10 @@ the manifest's publisher lists the key (`AppRuntime::set_publisher_keys`, the ac
 `retired` when they list it as rotated out, and `unbound` when it is valid but no account lists
 it.
 
-A path the document hands a scene source or a data reader (`source: { file: ... }`) is
-relative to the working directory, not to the document. The browser shell runs in the
-document's directory. Natively the working directory is the caller's, so a launcher for
-such a document `cd`s to its directory first.
+A relative path the document hands a scene source (`source: { file: ... }`, a `material:`
+texture, an `sdf:` mesh) resolves against the document's directory, wherever the host was
+started; one found only relative to the working directory is still read from there
+(ARIADNE_SPEC.md §9.3).
 
 ### 9.5 From Python (DSL only, via `pycvc.Exec`)
 

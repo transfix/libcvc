@@ -1558,13 +1558,13 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
   seed_state(app_, prefix_, lr.state_seeds);
 
   std::vector<std::string> initErrors;
-  // §init: seeds win over widget defaults. It runs with the document's functions (§6.6), and with
-  // this runtime's verbs and host functions, as an action has them.
+  // §init: seeds win over widget defaults. It runs with the document's functions (§6.6) and the
+  // host's functions, but not this runtime's own verbs, and (has? ...) answers to match.
   const std::string init = lr.init_script.empty() || !lr.root.functions
                                ? lr.init_script
                                : lr.root.functions->prelude + lr.init_script;
   run_init(
-      app_, prefix_, init, &initErrors, [this](const std::string &n) { return rt_.has(n); },
+      app_, prefix_, init, &initErrors, [this](const std::string &n) { return rt_.has_in_init(n); },
       rt_.program_intrinsics());
   for (std::string &e : initErrors) // a failed init: is not fatal, but it must not be silent
     lr.warnings.push_back(std::move(e));

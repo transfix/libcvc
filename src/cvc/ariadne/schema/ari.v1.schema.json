@@ -5194,12 +5194,12 @@
     },
     "n_water": {
       "type": "object",
-      "description": "type: water: the GPU FFT sea over everything below level on a ground (world: a generated_world, or ground: a height-field node): three wind cascades and a swell following the coast, foam, the swash on the beach and optional spray. With body: it is also one fluid field in the scene's physics world, the same sea on the CPU (cvcGL water_node.cpp; core scene_water.cpp).",
+      "description": "type: water: the GPU FFT sea over everything below level on a ground (ground: a generated_world or a height-field node): three wind cascades and a swell following the coast, foam, the swash on the beach and optional spray. With body: it is also one fluid field in the scene's physics world, the same sea on the CPU (cvcGL water_node.cpp; core scene_water.cpp).",
       "allOf": [{"$ref": "#/$defs/node_custom"}],
       "properties": {
         "ground": {
           "$ref": "#/$defs/scalar",
-          "description": "The id of the generated_world or height-field node whose ground it fills; used in place of world: when given."
+          "description": "The id of the generated_world or height-field node whose ground it fills. world: is the scene world the water is in, not its ground."
         },
         "level": {"type": "number", "description": "m: the still-water level; default 0."},
         "outer": {

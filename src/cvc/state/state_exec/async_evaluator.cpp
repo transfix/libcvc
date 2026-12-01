@@ -529,6 +529,8 @@ task<value_t> async_evaluator::do_defclass(const std::vector<value_t> &args, env
             super_cls_dict = std::get<dict_ptr>(cd->v);
         }
       }
+      if (!super_cls_dict) // a name no class has: not a class with no parent
+        throw dsl_error("NameError", "defclass: no class named " + parent_sym->name);
       methods_start = 2;
     } else if (auto *parent_list = std::get_if<list_ptr>(&args[1].v)) {
       auto &pl = **parent_list;
@@ -542,6 +544,11 @@ task<value_t> async_evaluator::do_defclass(const std::vector<value_t> &args, env
                 super_cls_dict = std::get<dict_ptr>(cd->v);
             }
           }
+          if (!super_cls_dict)
+            if (auto *cd = env->lookup(ps->name + ".__cls_dict__"))
+              super_cls_dict = std::get<dict_ptr>(cd->v);
+          if (!super_cls_dict)
+            throw dsl_error("NameError", "defclass: no class named " + ps->name);
           methods_start = 2;
         }
       }

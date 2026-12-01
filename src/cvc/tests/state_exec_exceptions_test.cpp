@@ -410,6 +410,20 @@ TEST(ExceptionsFromErrors, SpecCases) {
       {"UN-4", "(try (int \"abc\") (catch (ValueError e) \"value\"))", "value"},
       {"UN-5", "(try (nth (list 1) 5) (catch (IndexError e) \"index\"))", "index"},
       {"UN-6", "(try (/ 1 0) (catch (ArithmeticError e) \"arith\"))", "arith"},
+      // The reciprocal of 0 too, as (/ 1 0) (ARIADNE_SPEC.md 11.3).
+      {"UN-6b", "(try (/ 0) (catch (ArithmeticError e) \"arith\"))", "arith"},
+      {"UN-6c", "(try (/ 0.0) (catch (ArithmeticError e) \"arith\"))", "arith"},
+      {"UN-6d", "(/ 4)", "0.25"},
+      // A defclass parent that is no class is a NameError, not a class with no parent.
+      {"UN-17", "(try (defclass Leaf NoSuchClass) (catch (NameError e) \"name\"))", "name"},
+      {"UN-17b", "(try (defclass Leaf (NoSuchClass)) (catch (NameError e) \"name\"))", "name"},
+      {"UN-17c", "(begin (set x 1) (try (defclass Leaf x) (catch (NameError e) \"name\")))",
+       "name"},
+      {"UN-17d", "(begin (defclass Base) (defclass Leaf Base) 1)", "1"},
+      {"UN-17e",
+       "(begin (defclass MyError RuntimeError)"
+       " (try (raise (MyError \"x\")) (catch (RuntimeError e) 2)))",
+       "2"},
       {"UN-8",
        "(try (throw-invalid) (catch (ValueError e) (list (get-attr e \"origin\") (get-attr e "
        "\"function\") (get-attr e \"message\"))))",

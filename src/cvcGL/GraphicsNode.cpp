@@ -797,17 +797,28 @@ void GraphicsNode::handleStateChanged(const std::string &childState) {
     } else if (childState == "matrix") {
       try {
         std::string matrixStr = getState("matrix").value<std::string>();
-        std::istringstream iss(matrixStr);
+        // Exactly 16 comma-separated numbers, row by row; anything else (fewer, more, a
+        // non-number) is ignored and the pose stays as it is (ARIADNE_SPEC.md 9.2).
         double values[16];
-        char comma;
-
-        // Read 16 comma-separated values
-        for (int i = 0; i < 16; ++i) {
-          if (i > 0)
-            iss >> comma;
-          if (!(iss >> values[i]))
+        std::istringstream iss(matrixStr);
+        std::string tok;
+        int count = 0;
+        bool ok = true;
+        while (ok && std::getline(iss, tok, ',')) {
+          if (count == 16) {
+            ok = false;
             break;
+          }
+          try {
+            std::size_t used = 0;
+            values[count++] = std::stod(tok, &used);
+            ok = tok.find_first_not_of(" \t", used) == std::string::npos;
+          } catch (const std::exception &) {
+            ok = false;
+          }
         }
+        if (!ok || count != 16)
+          return;
 
         // Update matrix (row-major input)
         for (int i = 0; i < 4; ++i) {

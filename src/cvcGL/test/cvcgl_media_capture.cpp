@@ -62,6 +62,13 @@ int main() {
   for (const std::string &w : rt.take_reactive_warnings())
     std::printf("warn: %s\n", w.c_str());
   assert(rt.take_reactive_warnings().empty() && "the capture program evaluated with no warnings");
+
+  // hz: the one asked for; without one the camera's own rate, and 30 where it reports none (a
+  // synthetic source). Before, an hz left out was 30, so a camera's own rate was never used.
+  assert(cvc::gl::ariadne::camera_capture_hz(240.0, 15.0) == 240.0);
+  assert(cvc::gl::ariadne::camera_capture_hz(0.0, 15.0) == 15.0);
+  assert(cvc::gl::ariadne::camera_capture_hz(-1.0, 24.0) == 24.0);
+  assert(cvc::gl::ariadne::camera_capture_hz(0.0, 0.0) == 30.0);
   assert(cvc::state::instance(app)("cap.done").value() == "1" && "the capture program ran");
 
   // The stream is open + registered under the canonical token for the empty-root scope.

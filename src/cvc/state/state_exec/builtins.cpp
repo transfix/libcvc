@@ -257,8 +257,12 @@ value_t builtin_mul(std::span<const value_t> args) {
 value_t builtin_div(std::span<const value_t> args) {
   if (args.empty())
     return value_t{int64_t{1}};
-  if (args.size() == 1)
-    return value_t{1.0 / as_double(args[0])};
+  if (args.size() == 1) { // the reciprocal; of 0 an error, as (/ x 0) is
+    const double d = as_double(args[0]);
+    if (d == 0.0)
+      throw dsl_error("ArithmeticError", "/: division by zero");
+    return value_t{1.0 / d};
+  }
   // Division always produces double (like Python3)
   double r = as_double(args[0]);
   for (size_t i = 1; i < args.size(); ++i) {

@@ -772,6 +772,67 @@ TEST(AriadneHttpUpload, AsABodyItIsTheFileAsItIs) {
   EXPECT_EQ(seen[0].body, "MP4BYTES");
 }
 
+// timeout is what it says, 30 included; without one an upload waits 300 seconds a request
+// (ARIADNE_SPEC.md 11.7).
+TEST(AriadneHttpUpload, ItsTimeoutIsTheOneGiven) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "libcvc built without an HTTP backend";
+  cvc::app app;
+  NetGuard guard{app};
+  auto *net = new FnHttpClient([](const cvc::net::HttpRequest &) { return reply(201, ""); });
+  cvc::net::set_http_client(app, std::unique_ptr<cvc::net::HttpClient>(net));
+  ASSERT_EQ(enable_net(app, allow({"http://api.test"})), "");
+  const std::string h = picked_files(app).add(memory_file_source("clip.mp4", "MP4BYTES"));
+  Runtime rt(app, "");
+  PickMock mb;
+  rt.set_backend(&mb);
+  for (const char *opts : {"(dict \"as\" \"body\" \"timeout\" 30)",
+                           "(dict \"as\" \"body\" \"timeout\" 31)", "(dict \"as\" \"body\")"}) {
+    cvc::state::instance(app)("done").value(std::string());
+    run(rt, mb,
+        upload_program("(http-upload \"http://api.test/put\" " + lit(h) + " " + opts + ")"));
+    ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "done") == "1"; })) << opts;
+  }
+  const std::vector<cvc::net::HttpRequest> seen = net->requests();
+  ASSERT_EQ(seen.size(), 3u);
+  EXPECT_EQ(seen[0].timeout_secs, 30);
+  EXPECT_EQ(seen[1].timeout_secs, 31);
+  EXPECT_EQ(seen[2].timeout_secs, 300);
+}
+
+// A fetch a program calls after the host turned the network off raises, as the other network
+// verbs bound before then do (ARIADNE_SPEC.md 11.7; net_intrinsics.h NetAccess::live).
+TEST(AriadneNetOff, AFetchBoundBeforeTheNetworkWentOffRaises) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "libcvc built without an HTTP backend";
+  cvc::app app;
+  NetGuard guard{app};
+  auto *net = new FnHttpClient([](const cvc::net::HttpRequest &) { return reply(200, "hi"); });
+  cvc::net::set_http_client(app, std::unique_ptr<cvc::net::HttpClient>(net));
+  ASSERT_EQ(enable_net(app, allow({"http://api.test"})), "");
+  Runtime rt(app, "");
+  PickMock mb;
+  rt.set_backend(&mb);
+  // Bound now, while the network is on; each call waits for its go key.
+  run(rt, mb,
+      "(begin (while (!= (state-get \"go.fetch\") \"1\") (sleep 0.01))"
+      "  (try (begin (fetch \"http://api.test/a\") (state-set \"fetch\" \"sent\"))"
+      "    (catch (e) (state-set \"fetch\" (get-attr e \"message\"))))"
+      "  (while (!= (state-get \"go.get\") \"1\") (sleep 0.01))"
+      "  (try (begin (http-get \"http://api.test/b\") (state-set \"get\" \"sent\"))"
+      "    (catch (e) (state-set \"get\" (get-attr e \"message\"))))"
+      "  (state-set \"done\" \"1\"))");
+  frames(rt, 3);
+  disable_net(app);
+  cvc::state::instance(app)("go.fetch").value(std::string("1"));
+  cvc::state::instance(app)("go.get").value(std::string("1"));
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "done") == "1"; }));
+  EXPECT_NE(sval(app, "fetch").find("turned the network off"), std::string::npos)
+      << sval(app, "fetch");
+  EXPECT_NE(sval(app, "get").find("turned the network off"), std::string::npos) << sval(app, "get");
+  EXPECT_TRUE(net->requests().empty()) << "nothing was sent";
+}
+
 TEST(AriadneHttpUpload, ChunksResumeAfterAConflictAFailureAndALostReply) {
   if (!cvc::net::have_http_backend())
     GTEST_SKIP() << "libcvc built without an HTTP backend";

@@ -910,7 +910,7 @@ them into gtest and pytest cases with these IDs.
 | UN-3 | `(5 1)` | `TypeError` | not callable |
 | UN-4 | `(int "abc")` | `ValueError` | |
 | UN-5 | `(nth (list 1) 5)` | `IndexError` | |
-| UN-6 | `(/ 1 0)` | `ArithmeticError` | |
+| UN-6 | `(/ 1 0)`; `(/ 0)` | `ArithmeticError` | |
 | UN-7 | `(eval "(+ 1")` | `ParseError` | `line`, `col` |
 | UN-8 | a C++ native throwing `std::invalid_argument` | `ValueError` | `origin` `"native"`, `function` |
 | UN-9 | a C++ native throwing a custom `std::exception` subclass | `NativeError` | `native_type` names it |
@@ -921,6 +921,7 @@ them into gtest and pytest cases with these IDs.
 | UN-14 | a method raising inside `send`, and inside `super` | caught by the caller | |
 | UN-15 | a signal handler raising | caught by the program's `try` around the interrupted point | |
 | UN-16 | a macro expansion that raises | caught | |
+| UN-17 | `(defclass Leaf NoSuchClass)`, or a parent bound to something that is not a class | `NameError` | a class with a real parent, built in or not, still has it |
 
 ### 6.3 Not catchable (KL)
 

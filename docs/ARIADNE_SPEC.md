@@ -1072,9 +1072,10 @@ body on it collides with (§9.11).
 
 **Volumes from meshes.** `sdf: {mesh, dim, algorithm}` gives a `volren`, `volslice` or
 `volume_slice` node a volume: the signed distance field of the mesh (negative inside) on a `dim`³
-grid (default 64) framed to the mesh after its `fit:`. `algorithm` is `v2` (the default), `v1` or
-`igl`. A reader that lacks `igl` warns and uses `v2`; another value warns and uses `v2`. A reader
-built without SDF support warns, and the node is left out.
+grid (default 64) framed to the mesh after its `fit:`. The mesh resolves as a file source does.
+`algorithm` is `v2` (the default), `v1` or `igl`. A reader that lacks `igl` warns and uses `v2`;
+another value warns and uses `v2`. A reader built without SDF support warns, and the node is left
+out.
 
 **Assets.** `source: {asset: <id>}` draws the mesh of the document's `assets:` entry `<id>`. An
 asset is read and fitted once, from its own `source:` and `fit:`, the first time a node uses it, and
@@ -1467,10 +1468,10 @@ another `volume_slice` node's (`volume_of:`). It seeds `<node>.slice.*`. **Guide
 
 The sea over everything below `level` on a ground: wave cascades for the wind, a swell following
 the coast, foam, and the swash on the beach. Its ground is its `ground:` node (a `generated_world`
-or a heightfield), else its `world:`. A document SHOULD name it with `ground:`, since `world:` also
-makes the node one of that scene world's nodes (§9.11). It seeds the `water.*` keys. With `body:`
-it is also one fluid field in the physics world, the same sea, so bodies float on the waves drawn.
-It runs without a renderer too. **Guide:** §5.4.
+or a heightfield); without one it warns and draws nothing. Its `world:`, as on any node, makes it
+one of that scene world's nodes (§9.11), and does not name its ground. It seeds the `water.*` keys.
+With `body:` it is also one fluid field in the physics world, the same sea, so bodies float on the
+waves drawn. It runs without a renderer too. **Guide:** §5.4.
 
 #### `type: wave_sea`
 
@@ -1754,10 +1755,10 @@ of them leaves it alone.
 **Schema:** `$defs/scene/properties/physics`. **When:** start step 8, once every node exists;
 stepped each frame.
 
-The scene's rigid-body world. `physics: {}` or `true` takes the defaults, and `false` declares
-none. A scene has a physics world when it has `physics:` (not `false`), a scene `world:`, or a
-node with `body:` or `world:`; a data node's `body:` alone needs `physics:`. The world runs on the
-scene clock, as `clock: {}` would make it.
+The scene's rigid-body world. `physics: {}` or a true flag (§2.2) takes the defaults, and a false
+flag declares none. A scene has a physics world when it has `physics:` (not a false flag), a scene
+`world:`, or a node with `body:` or `world:`; a data node's `body:` alone needs `physics:`. The
+world runs on the scene clock, as `clock: {}` would make it.
 
 - `gravity` is `[x, y, z]` in m/s² (default `[0, 0, -9.80665]`).
 - `fixed_dt` is the seconds a step takes: a whole number of the clock's quanta (1/120 s by
@@ -3160,8 +3161,7 @@ is a binding the state verbs add, and a program may rebind it.
 - `(defclass Name [Parent] (method (self param…) body…)…)`: binds `Name` to a constructor and
   `Name.__cls_dict__` to the class: a dict with `__name__`, `__super__` (the parent's class dict,
   when there is a parent), and each method as a closure that takes the instance first.
-  - `Parent` is a symbol or a one-symbol list. A document MUST NOT name a parent that is not a
-    class.
+  - `Parent` is a symbol or a one-symbol list. A parent that is not a class is a `NameError`.
   - A class without its own `init` or `finalize` has its parent's; with no parent, `init`
     returns the instance.
   - `(Name arg…)` makes an instance, a dict whose `__class__` is the class dict, calls `init`
@@ -3727,7 +3727,8 @@ These are the verbs libcvc's hosts register for documents' programs. They are ac
 
 A verb's **needs** column names what must hold for a call to succeed: a grant token (§11.9), the
 host's network policy, or a sandbox grant. **sandbox-safe** marks a verb a sandboxed program has
-without a grant (§11.1).
+without a grant (§11.1). An async verb's `-async` form is sandbox-safe, or granted, as its plain
+form is.
 
 #### `has?`
 
@@ -3882,7 +3883,8 @@ which a network host always has. **Lanes:** action, and `init:`, where the async
 - `http-upload`'s `file` is a `file-pick` handle. Its options: `query`, `headers`, `auth`,
   `method`, `as` (`multipart`, `body` or `chunks`), `field`, `filename`, `content_type`, `form`,
   `chunk_size`, `offset`, `offset_header`, `content_range`, `status_url`, `retries` (0 to 10),
-  `timeout` (1 to 3600 s), `progress` (a state path). An unknown option is an error.
+  `timeout` (1 to 3600 s; 300 when left out), `progress` (a state path). An unknown option is an
+  error.
 - `ws-open`'s options: `query`, `headers`, `auth`, `timeout` (seconds, 15 by default),
   `protocols`, `auth_protocol`. A program holds at most 64 sockets open.
 - A request the policy refuses, or that fails to send, is a reply with `ok` false, not an error.
@@ -3983,7 +3985,8 @@ not raised.
 
 - `token` names a stream this document opened with `stream-open`. Failures come back as
   `{ok: false, error}`.
-- Without `device` the camera is a synthetic test pattern. `quality` is 1 to 100.
+- Without `device` the camera is a synthetic test pattern. `hz` is the rate frames are taken at:
+  without it, the camera's own, and 30 for the test pattern. `quality` is 1 to 100.
 - `gl-bind-stream` shows the stream on a scene node; it needs the GL renderer's sink, so it fails
   on `--terminal`.
 
@@ -4165,47 +4168,8 @@ passed to `apply`, so it only warns; `requires:` is the authoritative list. A ca
 
 ## 12. Where libcvc 4.0.12 differs
 
-Each of these is a defect in libcvc, to be fixed in the code; until it is, a document SHOULD avoid
-depending on either behaviour.
-
-- **Relative paths in a scene.** A `geometry` node's file `source:`, a relative
-  `material: {texture}` and the mesh of a `source: {sdf: {mesh}}` are resolved against the working
-  directory, not the document's directory (§4.4, §9.3). The volume types and the `sdf` data
-  generator resolve against the document's directory. (`scene_geometry.cpp` `resolve_source`,
-  `scene_realize.cpp`.)
-- **`physics:` as a scalar.** Only the text `false` declares no physics world; `no`, `off`, `n` and
-  `0` declare one (§9.11). It should be read as a flag. (`loader.cpp` `parse_scene_physics`.)
-- **A data node's `water:` and `underside:`** are read as numbers, so `water: false` still draws the
-  water and `underside: true` draws no rock (§9.3). They should be read as flags.
-  (`world_nodes.cpp`.)
-- **A `matrix` key of fewer than 16 numbers** is applied with the missing elements unset (§9.2). It
-  should be ignored. (`GraphicsNode.cpp`.)
-- **A `water` node's `world:`** is read both as its ground and as the scene world the node belongs
-  to (§9.6, §9.11). A document SHOULD name the ground with `ground:`.
-- **A widget's `repeat:` and a table's `rows:` that are a bare state key** are evaluated as a
-  program, so the key is an undefined name: the reader warns and draws no copies (§10.2). They
-  should read the key, as a scene node's `repeat:` does. (`ariadne.cpp` `eval_count`.)
-- **`{i}` in `overlay:`**, the key behind a repeated progress bar's or plot's caption, is not filled
-  in (§10.2). (`ariadne.cpp` `substitute_index_one`.)
-- **A custom widget's `background:`** is handed to its handler, and the loader also warns that
-  `background:` belongs on a window, overlay or group (§10.4). It should not warn.
-  (`loader.cpp` `parse_background`.)
-- **`(has? ...)` in `init:`** answers true for the runtime's own verbs, which `init:` cannot call
-  (§11.1): calling one there is a NameError. It should answer false. (`ariadne.cpp` `run_init`.)
-- **Under a sandbox**, the `-async` network verbs (`http-get-async`, `fetch-async`,
-  `ws-open-async`, ...) raise PermissionError where their plain forms work (§11.7). They should be
-  allowed alike. (`sandbox.cpp`.)
-- **`http-upload`** with a `timeout` of 30 waits 300 seconds (§11.7). (`net_intrinsics.cpp`.)
-- **`fetch`** still works after the network is turned off; it should raise, as the other network
-  verbs do (§11.7). (`net_intrinsics.cpp`.)
-- **`app-open`** drops an open entry's args before it checks that ARGS is a dict, so a bad call
-  still changes the entry (§11.7). (`ariadne.cpp`.)
-- **`(/ x)`** with one argument 0 gives infinity; it should raise ArithmeticError, as `(/ x 0)`
-  does (§11.3). (`builtins.cpp` `builtin_div`.)
-- **A camera stream's `hz`** defaults to 30, so the camera's own rate is never used when `hz` is
-  left out (§11.7). (`media_verbs.cpp`.)
-- **`defclass` with a parent no class has** makes a class with no parent; it should be a NameError
-  (§11.3). (`stackless_evaluator.cpp`.)
+None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
+libcvc to be fixed in the code, until it is fixed.
 
 ## 13. Not yet specified
 
