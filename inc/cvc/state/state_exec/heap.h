@@ -179,8 +179,9 @@ std::size_t tracked_since_collection(const cycle_registry &r);
 //
 // Refused outright, whatever the mode: a future whose call has an owner (refused_kind), a lock
 // wait, an evaluator_method native, a lock form anything outside the members holds; data work, a
-// non-empty release backlog, an on_complete (opaque); in counts, with check_keep_alive, a
-// keep_alive with more owners than the members holding it (opaque).
+// non-empty release backlog, an on_complete, an inline call's future (its outcome is every
+// holder's; opaque); in counts, with check_keep_alive, a keep_alive with more owners than the
+// members holding it (opaque).
 //
 // Threads: it reads use counts without holding anything, so it is synchronous: on the thread that
 // holds the members' group's token, between steps, with no member stepping (asserted). Under
@@ -220,7 +221,7 @@ struct isolation_report {
     refused_kind, ///< a node that never changes group: a future with an owner, a lock wait, an
                   ///< evaluator_method native, a lock form held outside the members
     opaque,       ///< state the walk can't see into: data work, a release backlog, on_complete,
-                  ///< a keep_alive held outside the members (check_keep_alive)
+                  ///< an inline future, a keep_alive held outside the members (check_keep_alive)
     too_large     ///< more than max_nodes reachable
   };
   verdict what = verdict::isolated;

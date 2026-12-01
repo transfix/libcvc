@@ -902,26 +902,35 @@ const char *kind_name(node_kind k) {
 
 // What the walk makes of a data_object (S3-Q2), known as data_job.cpp's refused_object knows
 // them (by type name, and by payload type): a lock wait, and a future whose call has an owner,
-// never change group (refused); a lock form holds its context's raw pointer, so it must be the
-// members' own (counted like a node); any other is read-only by contract and shared across
-// threads, its count racy, so it is never compared (skipped: kind null).
+// never change group (refused_kind); an inline call's future is refused as opaque (below); a lock
+// form holds its context's raw pointer, so it must be the members' own (counted like a node:
+// `refusal` isolated); any other is read-only by contract and shared across threads, its count
+// racy, so it is never compared (skipped: kind null).
+//
+// An inline future: its call keeps its outcome, and every await of any handle to the call is
+// given that same value, which the walk can't see. Counting the handle would not do: another
+// process may have awaited the call and kept the outcome, then let its own handle go. So a member
+// holding one is refused. The other way round needs nothing more: a member that kept an outcome
+// the call still holds finds it with an owner more than its references (shared).
 struct data_rule {
   const char *kind = nullptr;
-  bool refused = false;
+  verdict refusal = verdict::isolated;
 };
 data_rule rule_of(const data_object &o) {
   const std::type_info &payload = o.payload.type();
   if (o.type_name == detail::kAwaitableType ||
       payload == typeid(std::shared_ptr<detail::awaitable>)) {
     const auto *a = boost::any_cast<std::shared_ptr<detail::awaitable>>(&o.payload);
-    if (a && *a && (*a)->owner())
-      return {"future", true};
-    return {}; // an inline call's, settled before it returned: a plain value (S1-Q2)
+    if (!a || !*a)
+      return {}; // decoded from a snapshot: no call, no outcome
+    if ((*a)->owner())
+      return {"future", verdict::refused_kind};
+    return {"inline future", verdict::opaque};
   }
   if (o.type_name == detail::kLockOpsType || payload == typeid(detail::lock_ops))
-    return {"lock form", false};
+    return {"lock form", verdict::isolated};
   if (o.type_name == detail::kLockWaitType)
-    return {"lock wait", true};
+    return {"lock wait", verdict::refused_kind};
   return {};
 }
 
@@ -1224,8 +1233,9 @@ private:
       refused_ = refusal{what, kind, target, outsider};
   }
 
-  // A member's state the walk can't see into (S3-Q2), or null: data work (a heap measurement
-  // too: the caller drops one first), last owners a release backlog keeps, a host's on_complete.
+  // A member's state the walk can't see into (S3-Q2), or null: data work (a heap measurement in
+  // flight too, which refuses the move: S3a.0a), last owners a release backlog keeps, a host's
+  // on_complete.
   static const char *opaque_state(const process &p) {
     if (p.state.data_work)
       return "data work";
@@ -1259,8 +1269,8 @@ private:
       const data_rule rule = rule_of(*sp);
       if (!rule.kind)
         return;
-      if (rule.refused)
-        return refuse(verdict::refused_kind, rule.kind, sp.get());
+      if (rule.refusal != verdict::isolated)
+        return refuse(rule.refusal, rule.kind, sp.get());
     } else if constexpr (std::is_same_v<T, ordered_map>) {
       if (detail::is_builtin_class(*sp))
         return; // read-only, every group's (td 5 item 1)
@@ -1459,13 +1469,22 @@ moved_tracking take_tracking(cycle_registry &from, const isolation_census &censu
   }
   auto m = std::make_unique<moved_tracking::impl>();
   if (taken > 0) {
+    // What allocates comes first (the entries' room, and the index of what stays, as reindex()
+    // builds it), so a bad_alloc leaves `from` as it was; the commit below allocates nothing
+    // (C-8).
+    const std::size_t n = from.objects.size();
     std::vector<tracked_object> kept;
-    kept.reserve(from.objects.size() - taken);
+    kept.reserve(n - taken);
     m->entries.reserve(taken);
-    for (std::size_t i = 0; i < from.objects.size(); ++i)
-      (take[i] ? m->entries : kept).push_back(std::move(from.objects[i]));
-    from.objects = std::move(kept);
-    from.reindex();
+    std::unordered_map<const void *, std::size_t> index;
+    index.reserve(n - taken);
+    for (std::size_t i = 0, at = 0; i < n; ++i)
+      if (!take[i])
+        index.emplace(from.objects[i].raw, at++);
+    for (std::size_t i = 0; i < n; ++i)
+      (take[i] ? m->entries : kept).push_back(std::move(from.objects[i])); // within capacity
+    from.objects.swap(kept);
+    from.index.swap(index);
     // They no longer survive here; since_last counts what was tracked, and stays.
     from.survivors -= std::min(from.survivors, taken);
   }
@@ -1482,9 +1501,43 @@ moved_tracking take_tracking(cycle_registry &from, const isolation_census &censu
 void retrack(cycle_registry &to, moved_tracking &&moved) {
   if (!moved.impl_)
     return;
-  for (const tracked_object &t : moved.impl_->entries)
-    if (const std::shared_ptr<void> p = t.ptr.lock())
-      track_in(to, t.kind, p); // deduplicated as any tracking is
+  std::vector<tracked_object> &entries = moved.impl_->entries;
+  // What each live entry becomes in `to`, as track_in decides it: nothing (tracked already), the
+  // reuse of a dead object's entry at its address, or a new entry. What allocates comes first (the
+  // new entries' index nodes, in a map of their own, and the room for them), so a bad_alloc leaves
+  // `to` as it was and the entries in `moved`; the commit allocates nothing (C-8). (Unlike
+  // track_in, it never compacts: that rebuilds the index.)
+  enum class fate : std::uint8_t { skip, reuse, add };
+  std::vector<fate> fates(entries.size(), fate::skip);
+  std::unordered_map<const void *, std::size_t> added;
+  std::size_t end = to.objects.size();
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    const tracked_object &t = entries[i];
+    if (t.ptr.expired())
+      continue; // gone: dropped
+    if (auto it = to.index.find(t.raw); it != to.index.end()) {
+      const tracked_object &there = to.objects[it->second];
+      if (there.ptr.owner_before(t.ptr) || t.ptr.owner_before(there.ptr))
+        fates[i] = fate::reuse; // a dead object's address, reused
+      continue;
+    }
+    if (added.try_emplace(t.raw, end).second) {
+      fates[i] = fate::add;
+      ++end;
+    }
+  }
+  to.objects.reserve(end);
+  to.index.reserve(to.index.size() + added.size()); // so the merge below never rehashes
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    if (fates[i] == fate::skip)
+      continue;
+    if (fates[i] == fate::reuse)
+      to.objects[to.index.find(entries[i].raw)->second] = std::move(entries[i]);
+    else
+      to.objects.push_back(std::move(entries[i])); // within capacity, at its place in `added`
+    ++to.since_last;
+  }
+  to.index.merge(added); // moves the nodes over: no allocation
   moved.impl_.reset();
 }
 
