@@ -15220,6 +15220,57 @@ root:
   fs::remove_all(dir);
 }
 
+// ARIADNE_SHELL.md 4.12 (SH15): a mounts: entry's document whose scene is optional (it lists
+// gl.scene as optional) opens on a host that draws no scene (ari), without its scene; one that
+// does not say so is refused there, naming gl.scene, as before.
+TEST(AriadneMounts, AnOptionalSceneOpensWithoutItWhereNoSceneIsDrawn) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_optional_scene";
+  fs::remove_all(dir);
+  const char *const scene = "scene:\n  nodes:\n    - { node: box, source: { primitive: cube } }\n";
+  write_doc(dir, "needs.ari",
+            std::string("meta: { name: Needs, min_libcvc: \"0.0.0\" }\n") +
+                "init: (state-set \"inits\" \"1\")\nroot:\n  - window: Needs\n" + scene);
+  write_doc(dir, "copes.ari",
+            std::string("meta: { name: Copes, min_libcvc: \"0.0.0\" }\n") +
+                "requires: [{name: gl.scene, optional: true}]\n"
+                "init: (state-set \"inits\" (if (has? \"gl.scene\") \"scene\" \"none\"))\n"
+                "root:\n  - window: Copes\n" +
+                scene);
+  const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui"); // no scene adapter: ari's terminals
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.apps.needs.uri").value((dir / "needs.ari").generic_string());
+  tree("ui.apps.copes.uri").value((dir / "copes.ari").generic_string());
+  const auto settled = [&](const char *as) {
+    const std::string s = sval(app, (std::string("ui.apps.") + as + ".status").c_str());
+    return s == "open" || s == "refused";
+  };
+  for (int i = 0; i < 200 && !(settled("needs") && settled("copes")); ++i) {
+    art.runtime().render();
+    art.drain();
+  }
+  EXPECT_EQ(sval(app, "ui.apps.needs.status"), "refused");
+  EXPECT_NE(sval(app, "ui.apps.needs.error").find("gl.scene"), std::string::npos)
+      << sval(app, "ui.apps.needs.error");
+  EXPECT_EQ(sval(app, "ui.includes.needs.inits"), "") << "nothing of it ran";
+  ASSERT_EQ(sval(app, "ui.apps.copes.status"), "open") << sval(app, "ui.apps.copes.error");
+  EXPECT_EQ(sval(app, "ui.includes.copes.inits"), "none") << "(has? \"gl.scene\") tells it";
+  for (int i = 0; i < 3; ++i) {
+    be.log.clear();
+    art.runtime().render();
+    art.drain();
+  }
+  EXPECT_NE(sval(app, "ui.includes.copes.ariadne.scene"), "1") << "its scene window stays hidden";
+  fs::remove_all(dir);
+}
+
 // The budget defaults (Runtime::default_mount_budget) settled against the shipped examples
 // (docs/roadmap/ARIADNE_SHELL.md 4.11): every example document, mounted in a shell as a catalog
 // application (the local principal), runs 60 frames, and none is held to its budget. Its busiest

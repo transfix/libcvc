@@ -71,6 +71,10 @@ add_executable(ariadne_aria_test ariadne_aria_test.cpp)
 add_executable(ariadne_doc_link_test ariadne_doc_link_test.cpp)
 # ... and opening them (4.12, 4.13, SH14): the sheet, the badge, the settings, request.open.
 add_executable(ariadne_opening_test ariadne_opening_test.cpp)
+# ... and the golden (4.12, SH15): the real shell opens signed archives a fixture feed links to,
+# fetched over https from a localhost server with a certificate the test makes, GL-free and on
+# FTXUI (cvcGL's cvcgl_shell_remote_golden draws the opened scene window).
+add_executable(shell_remote_golden shell_remote_golden_test.cpp)
 # docs/roadmap/ARIADNE_SHELL.md SH12: the sandbox around a document from a file or the network.
 add_executable(ariadne_sandbox_test ariadne_sandbox_test.cpp)
 # The connection engine (cvc/net/net_engine.h): it listens, so native only.
@@ -529,6 +533,7 @@ set(TEST_TARGETS
   ariadne_aria_test
   ariadne_doc_link_test
   ariadne_opening_test
+  shell_remote_golden
   ariadne_sandbox_test
   uri_http_cache_test
   state_test
@@ -1293,6 +1298,21 @@ target_link_libraries(ariadne_opening_test
     GTest::gtest_main
 )
 target_compile_features(ariadne_opening_test PRIVATE cxx_std_20)
+
+target_link_libraries(shell_remote_golden
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(shell_remote_golden PRIVATE cxx_std_20)
+# Its https server and the certificate it makes as it runs are OpenSSL's (local_https_server.h);
+# without libssl the golden skips.
+find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+  target_link_libraries(shell_remote_golden PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  target_compile_definitions(shell_remote_golden PRIVATE CVC_SH15_HAVE_TLS=1)
+endif()
 
 target_link_libraries(ariadne_sandbox_test
   PRIVATE
@@ -3547,6 +3567,7 @@ cvc_discover_tests(ariadne_main_view_test)
 cvc_discover_tests(ariadne_aria_test)
 cvc_discover_tests(ariadne_doc_link_test)
 cvc_discover_tests(ariadne_opening_test)
+cvc_discover_tests(shell_remote_golden)
 cvc_discover_tests(ariadne_sandbox_test)
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the

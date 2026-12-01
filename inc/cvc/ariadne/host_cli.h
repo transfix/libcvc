@@ -83,6 +83,12 @@ struct HostOptions {
   // --settle SECONDS: how long snapshot waits, with the network on, for the document to go idle
   // after its frames; 0 = kDefaultSettleSeconds.
   double settle = 0;
+  // --click TEXT (repeatable): ari snapshot, after its frames, clicks where each TEXT is drawn, in
+  // order, as a person's mouse would (the left button pressed and released on its first cells),
+  // and waits for what the click starts before the next. A test's way to follow a link or press a
+  // button in a document that answers only the user's own input (request.open, ARIADNE_SHELL.md
+  // 4.12).
+  std::vector<std::string> clicks;
   double timeout = 0; // --timeout SECONDS (ari test); 0 = the default
   // --action-time SECONDS (ari test): how long one program may run
   // (ariadne.limits.action_max_time); below 0 = the run's timeout, 0 = no limit.

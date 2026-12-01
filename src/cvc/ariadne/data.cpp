@@ -1561,6 +1561,16 @@ std::string DataStore::reload(const std::string &path) {
   return load(spec, true);
 }
 
+bool DataStore::loading() const {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (impl_->stopped)
+    return false;
+  for (const auto &[key, job] : impl_->jobs)
+    if (!job.done->load())
+      return true;
+  return false;
+}
+
 bool DataStore::wait(const std::string &path, double timeout_seconds) {
   const auto start = std::chrono::steady_clock::now();
   touch(path);

@@ -3297,8 +3297,13 @@ struct Runtime::Impl {
     if (sub.empty())
       return held_alone(name);
     const MountGrants *g = grants_of(sub);
-    return g && g->holds(name);
+    return g && g->holds(name) && (name != kRequestOpen || !request_slot(sub).empty());
   }
+  // ARIADNE_SHELL.md 4.12 (SH15) request.open holds only where there is a mounts: slot around the
+  // holder to open a document in: nicotina on its own holds it from its own document, which grants
+  // any token as the outermost one, and has none. Its (has? "request.open") is false there, as it
+  // is with no grant, so it copies a link rather than asking (app-open raises, naming the token).
+  static constexpr const char *kRequestOpen = "request.open";
   // ... before the user withdrew any of it (Permissions...): its wrapper's.
   const MountGrants *base_grants_of(const std::string &sub) const;
   // 4.5 the user's answers for the application at `sub`, kept for the run under
@@ -8317,7 +8322,10 @@ Runtime::Impl::held_at(const std::string &scope) const {
   if (sub.empty())
     return nullptr;
   const MountGrants *g = grants_of(sub);
-  return std::make_shared<const std::set<std::string>>(g ? g->held : std::set<std::string>{});
+  std::set<std::string> held = g ? g->held : std::set<std::string>{};
+  if (held.count(kRequestOpen) && request_slot(sub).empty()) // no slot around to open one in
+    held.erase(kRequestOpen);
+  return std::make_shared<const std::set<std::string>>(std::move(held));
 }
 
 // ── what a document adds to the one that loads it; asking the user; withdrawing ─────────────────

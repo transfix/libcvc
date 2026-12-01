@@ -11,8 +11,10 @@
 
 #include <atomic>
 #include <boost/any.hpp>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/core/app.h>
@@ -37,8 +39,10 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -664,6 +668,35 @@ TEST(AriadneData, AGeneratorThatWritesItsOutputsNeedsNoDecoder) {
   cvc::state *answer = cvc::state::instance(app).findThroughLinks("data.m.answer");
   ASSERT_NE(answer, nullptr);
   EXPECT_EQ(answer->value(), "42");
+}
+
+// A load running is what a host's settle waits for besides its requests (AppRuntime::idle;
+// ARIADNE_SHELL.md SH15): a snapshot shows the dataset an opened document started, loaded.
+TEST(AriadneData, AHostIsNotIdleWhileALoadRuns) {
+  cvc::app app;
+  auto release = std::make_shared<std::atomic<bool>>(false);
+  cvc::ariadne::register_data_generator(app, "slow", [release](cvc::ariadne::DataDecode &d) {
+    while (!release->load())
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    d.out("answer").value(std::string("42"));
+    return std::vector<cvc::archive::file>();
+  });
+  cvc::ariadne::AppRuntime art(app, "ui");
+  auto store = DataStore::of(app);
+  EXPECT_FALSE(store->loading());
+  EXPECT_TRUE(art.idle());
+  DataSpec spec;
+  spec.name = "m";
+  spec.generate = "slow";
+  store->bind("", spec);
+  EXPECT_TRUE(store->loading());
+  EXPECT_FALSE(art.idle()) << "a dataset loading";
+  release->store(true);
+  ASSERT_TRUE(store->wait("data.m", 30)) << cvc::state::instance(app)("data.m.error").value();
+  for (int i = 0; i < 1000 && store->loading(); ++i) // its worker ends just after it says ready
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  EXPECT_FALSE(store->loading());
+  EXPECT_TRUE(art.idle());
 }
 
 TEST(AriadneData, AFailedLoadSaysWhy) {
