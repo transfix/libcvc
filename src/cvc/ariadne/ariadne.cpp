@@ -241,119 +241,156 @@ std::string replace_all(std::string s, std::string_view token, const std::string
 // A repeat's loop-index token.
 constexpr std::string_view kIndexToken = "{i}";
 
-// §3 repeat: substitute the loop-index token `{i}` with the 0-based index `idx`, in place on an
-// instance's own copy of its template, in every field an instance uses to address distinct state
-// or to display (id/label/bind/on and the pointer handlers/predicates/tooltip/options). Goes
-// through its children (substitute_index_in), without recursing. (Single-level: a nested `repeat`
-// shares the same `{i}` token and is not independently indexed — a follow-up.)
-void substitute_index_one(Widget &out, const std::string &idx) {
-  constexpr std::string_view kTok = kIndexToken;
-  replace_in(out.id, kTok, idx);
-  replace_in(out.label, kTok, idx);
-  replace_in(out.bind, kTok, idx);
-  replace_in(out.on, kTok, idx);
-  replace_in(out.pick, kTok, idx); // a chart's or a heatmap's pick: key
+// ... and a repeat over a key's children (repeat: {children: key}): the child's name.
+constexpr std::string_view kKeyToken = "{key}";
+
+// One repeat instance: its place this frame (`{i}`) and its key (`{key}`), the child's name under
+// repeat: {children: key}, its index again under a count.
+struct InstanceTokens {
+  std::string idx, key;
+};
+
+// A repeated mount's instance sub-prefix: the mount's scope with its tokens filled in (as: "{key}"
+// mounts each child at includes.<name>), else with the instance's key appended
+// (includes.<as>.<i>). A key is a child's name, one segment; what isn't a letter, a digit, `_` or
+// `-` in it is `_` here, so a name can only ever make one segment of the scope.
+std::string instance_scope(std::string scope, const InstanceTokens &t) {
+  std::string seg = t.key;
+  for (char &c : seg)
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-')
+      c = '_';
+  if (scope.find(kKeyToken) == std::string::npos && scope.find(kIndexToken) == std::string::npos)
+    return scope + "." + seg;
+  replace_in(scope, kKeyToken, seg);
+  replace_in(scope, kIndexToken, t.idx);
+  return scope;
+}
+
+// §3 repeat: substitute the loop-index token `{i}` with the 0-based index, and `{key}` with the
+// instance's key, in place on an instance's own copy of its template, in every field an instance
+// uses to address distinct state or to display (id/label/bind/on and the pointer
+// handlers/predicates/tooltip/options). Goes through its children (substitute_index_in), without
+// recursing. (Single-level: a nested `repeat` shares the same tokens and is not independently
+// indexed — a follow-up.)
+void substitute_index_one(Widget &out, const InstanceTokens &t) {
+  const auto sub = [&t](std::string &s) {
+    if (s.find('{') == std::string::npos)
+      return;
+    replace_in(s, kIndexToken, t.idx);
+    replace_in(s, kKeyToken, t.key);
+  };
+  sub(out.id);
+  sub(out.label);
+  sub(out.bind);
+  sub(out.on);
+  sub(out.pick); // a chart's or a heatmap's pick: key
   // A chart's series, cursor and log axis: a row's own curves (series: [{bind: runs.{i}.y}]).
   for (ChartSeriesBind &s : out.chart_series) {
-    replace_in(s.bind, kTok, idx);
-    replace_in(s.label, kTok, idx);
+    sub(s.bind);
+    sub(s.label);
   }
-  replace_in(out.cursor, kTok, idx);
-  replace_in(out.log_y, kTok, idx);
+  sub(out.cursor);
+  sub(out.log_y);
   // §4.6 the pointer handlers, a text_view's on_top, and a message_input's hint and send label: a
   // row's handler acts on that row (on_click: (state-set "tree.cam_{i}.open" "1")).
-  replace_in(out.on_click, kTok, idx);
-  replace_in(out.on_hover, kTok, idx);
-  replace_in(out.on_drag, kTok, idx);
-  replace_in(out.on_drag_start, kTok, idx);
-  replace_in(out.on_drag_end, kTok, idx);
-  replace_in(out.on_hover_end, kTok, idx);
-  replace_in(out.on_top, kTok, idx);
-  replace_in(out.hint, kTok, idx);
-  replace_in(out.send, kTok, idx);
-  replace_in(out.on_change, kTok, idx);
+  sub(out.on_click);
+  sub(out.on_hover);
+  sub(out.on_drag);
+  sub(out.on_drag_start);
+  sub(out.on_drag_end);
+  sub(out.on_hover_end);
+  sub(out.on_top);
+  sub(out.hint);
+  sub(out.send);
+  sub(out.on_change);
   // A list's selection key and edit handlers, and a tab bar's titles.
-  replace_in(out.list_current, kTok, idx);
-  replace_in(out.on_add, kTok, idx);
-  replace_in(out.on_remove, kTok, idx);
-  for (std::string &t : out.tab_titles)
-    replace_in(t, kTok, idx);
+  sub(out.list_current);
+  sub(out.on_add);
+  sub(out.on_remove);
+  for (std::string &title : out.tab_titles)
+    sub(title);
   // A settings editor's roots and filter (root: vehicles.{i}).
   for (std::string &r : out.settings_roots)
-    replace_in(r, kTok, idx);
+    sub(r);
   for (std::string &f : out.settings_filter)
-    replace_in(f, kTok, idx);
-  replace_in(out.visible_when, kTok, idx);
-  replace_in(out.enabled_when, kTok, idx);
-  replace_in(out.disabled_when, kTok, idx);
-  replace_in(out.tooltip, kTok, idx);
-  replace_in(out.badge, kTok, idx); // §5.11 a picture's "+3"
-  replace_in(out.options_expr, kTok, idx);
-  replace_in(out.src, kTok, idx); // §5.11: a picture per item (src: feed.{i}.png)
-  replace_in(out.media_status, kTok, idx);
-  replace_in(out.background.src, kTok, idx); // §5.12
-  replace_in(out.background.bind, kTok, idx);
-  replace_in(out.background.status, kTok, idx);
-  replace_in(out.background.color_src, kTok, idx); // §5.26
-  replace_in(out.color_src, kTok, idx);            // §5.26 a row's colour (palette.{i})
-  replace_in(out.poster, kTok, idx); // §5.13
-  replace_in(out.emoji, kTok, idx);  // §5.11 a post's own shortcodes
-  replace_in(out.button_icon, kTok, idx); // §5.27 a row's button: its picture, whether it's chosen
-  replace_in(out.selected, kTok, idx);
+    sub(f);
+  sub(out.visible_when);
+  sub(out.enabled_when);
+  sub(out.disabled_when);
+  sub(out.tooltip);
+  sub(out.badge); // §5.11 a picture's "+3"
+  sub(out.options_expr);
+  sub(out.src); // §5.11: a picture per item (src: feed.{i}.png)
+  sub(out.media_status);
+  sub(out.background.src); // §5.12
+  sub(out.background.bind);
+  sub(out.background.status);
+  sub(out.background.color_src); // §5.26
+  sub(out.color_src);            // §5.26 a row's colour (palette.{i})
+  sub(out.poster);               // §5.13
+  sub(out.emoji);                // §5.11 a post's own shortcodes
+  sub(out.button_icon);          // §5.27 a row's button: its picture, whether it's chosen
+  sub(out.selected);
   // ARIADNE_SHELL.md 4.9 a row's menu item: its icon set (icon: { bind: shell.catalog.{i}.icons })
   if (out.menu_icons) {
-    const auto has_tok = [&](const std::string &s) { return s.find(kTok) != std::string::npos; };
+    const auto has_tok = [](const std::string &s) {
+      return s.find(kIndexToken) != std::string::npos || s.find(kKeyToken) != std::string::npos;
+    };
     bool any = has_tok(out.menu_icons->bind);
     for (const AppIcon &a : out.menu_icons->list)
       any = any || has_tok(a.src);
     if (any) {
       auto m = std::make_shared<MenuIcons>(*out.menu_icons);
-      replace_in(m->bind, kTok, idx);
+      sub(m->bind);
       for (AppIcon &a : m->list)
-        replace_in(a.src, kTok, idx);
+        sub(a.src);
       out.menu_icons = std::move(m);
     }
   }
   // §5.20 rich text: a row's runs (runs: feed.items.{i}.runs) and its handlers
-  replace_in(out.runs_src, kTok, idx);
-  replace_in(out.on_link, kTok, idx);
+  sub(out.runs_src);
+  sub(out.on_link);
   for (TextRunSpec &r : out.runs) {
-    replace_in(r.text, kTok, idx);
-    replace_in(r.href, kTok, idx);
-    replace_in(r.on_click, kTok, idx);
-    replace_in(r.tooltip, kTok, idx);
+    sub(r.text);
+    sub(r.href);
+    sub(r.on_click);
+    sub(r.tooltip);
   }
-  // §12: a repeated MOUNT (Widget::scope set) gets a per-instance sub-prefix — append the loop
-  // index so each instance's fragment binds to its OWN state subtree (includes.<as>.<i>), rather
-  // than all N instances sharing one, which would violate repeat's per-instance-state contract.
+  // §12: a repeated MOUNT (Widget::scope set) gets a per-instance sub-prefix — its key appended,
+  // or filled in where its as: has a token, so each instance's fragment binds to its OWN state
+  // subtree (includes.<as>.<i>, includes.<key>), rather than all N instances sharing one, which
+  // would violate repeat's per-instance-state contract.
   if (!out.scope.empty())
-    out.scope += "." + idx;
-  replace_in(out.app_name_bind, kTok, idx); // §5.25 and its name: (slots.{i}.name)
+    out.scope = instance_scope(std::move(out.scope), t);
+  sub(out.app_name);      // §5.25 a name from as: "{key}"
+  sub(out.app_name_bind); // §5.25 and its name: (slots.{i}.name)
   // A table's row count and its headers (rows: runs.{i}.count). Its cells keep their {i}: the row.
   if (out.table) {
-    const auto has_tok = [&](const std::string &s) { return s.find(kTok) != std::string::npos; };
+    const auto has_tok = [](const std::string &s) {
+      return s.find(kIndexToken) != std::string::npos || s.find(kKeyToken) != std::string::npos;
+    };
     bool any = has_tok(out.table->rows);
     for (const TableColumn &c : out.table->columns)
       any = any || has_tok(c.label);
     if (any) {
-      auto t = std::make_shared<TableSpec>(*out.table);
-      replace_in(t->rows, kTok, idx);
-      for (TableColumn &c : t->columns)
-        replace_in(c.label, kTok, idx);
-      out.table = std::move(t);
+      auto tbl = std::make_shared<TableSpec>(*out.table);
+      sub(tbl->rows);
+      for (TableColumn &c : tbl->columns)
+        sub(c.label);
+      out.table = std::move(tbl);
     }
   }
   // §12: and its parent-scope holes are {i}-substituted too, so an instance can grant a
   // per-instance target (link: { slot: fleet.{i} }) — mirroring the bind/on substitution above.
   for (LinkHole &h : out.links) {
-    replace_in(h.name, kTok, idx);
-    replace_in(h.target, kTok, idx);
+    sub(h.name);
+    sub(h.target);
   }
 }
 
 // `out` and its subtree (its children and its context menu's items), each node on its own: no
 // call per level, and only a node with a subtree of its own waits in `todo`.
-void substitute_index_in(Widget &out, const std::string &idx) {
+void substitute_index_in(Widget &out, const InstanceTokens &idx) {
   std::vector<Widget *> todo;
   for (Widget *w = &out;;) {
     substitute_index_one(*w, idx);
@@ -384,9 +421,9 @@ void substitute_index_in(Widget &out, const std::string &idx) {
 // One deep copy of the template, then the index substituted through it in place. (Copying each
 // level and then its children again copied a subtree once per level above it, each frame, for
 // every instance of a feed's repeat.)
-Widget substitute_index(const Widget &w, int index) {
+Widget substitute_index(const Widget &w, const InstanceTokens &t) {
   Widget out = w;
-  substitute_index_in(out, std::to_string(index));
+  substitute_index_in(out, t);
   return out;
 }
 
@@ -1630,6 +1667,26 @@ bool isolate_documents_on(cvc::state &root) {
   return v == "1" || v == "true";
 }
 
+// ariadne.exec.parallel_actions (S3d, S3-Q11): the action groups an isolated `any` document gets
+// beside its own group, read as isolate_documents is. 0 (the default), unset, or not a whole number
+// of at least 1: none. At most kMaxActionGroups.
+constexpr int kMaxActionGroups = 64;
+int parallel_actions_on(cvc::state &root) {
+  cvc::state *node = root.findDescendant("ariadne.exec.parallel_actions");
+  if (!node)
+    return 0;
+  const std::string v = node->value();
+  if (v.empty() || !std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }))
+    return 0; // a sign, a point, a word: not a whole number
+  unsigned long long k = 0;
+  const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), k);
+  if (ec == std::errc::result_out_of_range)
+    return kMaxActionGroups; // a whole number past any limit counts as the most
+  if (ec != std::errc() || end != v.data() + v.size() || k < 1)
+    return 0;
+  return static_cast<int>(std::min<unsigned long long>(k, kMaxActionGroups));
+}
+
 // The channels a program names statically: the string-literal first argument of each (msg-send
 // ...), (msg-recv ...) and (msg-pending ...), as the loader's channel lint reads them. The walk
 // keeps its open lists on a heap stack, so any depth the parser accepts is read.
@@ -1708,6 +1765,39 @@ std::string why_not_shown(const MainViewGate &g, const std::string &id) {
   const auto it = g.unshowable.find(id);
   return it == g.unshowable.end() ? std::string() : it->second;
 }
+} // namespace
+
+namespace {
+// ARIADNE_SHELL.md 4.12 (SH14) request.open: what a mounted document's (app-open) and (app-info)
+// read on its program's thread, which the frame keeps, and the requests they make, which the frame
+// answers. Per Runtime (no singleton): two documents in one app each keep their own.
+struct OpenGate {
+  std::mutex m;
+  // Each open application (a mounts: entry or a load:) as this frame found it, by its sub-prefix:
+  // whether it holds request.open, the slot its requests go to (the first mounts: slot of the
+  // nearest document around it that has one: "" none), its name, and where its relative URIs
+  // resolve.
+  struct App {
+    bool holds = false;
+    std::string slot_key;
+    std::string name;
+    std::string base;
+  };
+  std::map<std::string, App> apps;
+  // When each application last had input of its own (a click or a key in its window, a link it
+  // drew, a key routed to it), by its sub-prefix: a request counts only within a second of it.
+  std::map<std::string, std::chrono::steady_clock::time_point> input;
+  // A request the frame answers: (app-open) or (app-info), for `requester`, at `uri` (resolved).
+  struct Request {
+    bool info = false;
+    std::string requester, uri, from;
+    std::shared_ptr<cvc::state_exec::async_call> call;
+    cvc::state_exec::async_host::finisher fin;
+    std::shared_ptr<std::atomic<bool>> settled;
+  };
+  std::vector<Request> queue;
+  static constexpr double kInputWindow = 1.0; // seconds after its own input a request is taken
+};
 } // namespace
 
 namespace {
@@ -2040,6 +2130,9 @@ struct Runtime::Impl {
     // A latest-only handler's key (on_change: its draft's path): a later one with the same key
     // replaces it while it waits for the drain.
     std::string coalesce;
+    // ARIADNE_SHELL.md 4.12 (SH14) the user's own input (a click, a key, a field's edit): false
+    // for what the pointer leaving starts and for what a host or a test runs.
+    bool input = true;
   };
   std::vector<QueuedAction> queued_events;
 
@@ -2056,9 +2149,10 @@ struct Runtime::Impl {
   // Where the walk is in the tree, as child indices from the root: names an unnamed grid
   // (emit_container), so two in one window never share a backend id.
   std::vector<std::size_t> emit_path;
-  // The repeat instances the walk is inside, outermost first (emit, emit_container): with
-  // emit_path, one widget instance's identity across frames (instance_key).
-  std::vector<int> instance_path;
+  // The repeat instances the walk is inside, outermost first (emit, emit_container), by key (an
+  // index, or a child's name under repeat: {children: key}): with emit_path, one widget instance's
+  // identity across frames (instance_key).
+  std::vector<std::string> instance_path;
   // A widget's backend id as an item (begin_item_group): its id:, else its place in the tree.
   std::string item_id(const Widget &w) const {
     if (!w.id.empty())
@@ -2072,8 +2166,8 @@ struct Runtime::Impl {
     std::string key;
     for (const std::size_t k : emit_path)
       key += std::to_string(k) + ".";
-    for (const int i : instance_path)
-      key += "#" + std::to_string(i);
+    for (const std::string &i : instance_path)
+      key += "#" + i;
     return key;
   }
   // §4.6 on_click handlers and button presses fired so far this walk: a group fires its own
@@ -2093,7 +2187,7 @@ struct Runtime::Impl {
     bool active = false;
     Widget w;
     std::vector<std::size_t> emit_path;
-    std::vector<int> instance_path;
+    std::vector<std::string> instance_path;
     std::vector<std::string> scope_stack;
     std::shared_ptr<const FunctionScope> functions;
     bool made_os = false, saw_os = false;
@@ -2109,7 +2203,7 @@ struct Runtime::Impl {
   // §5.9 windows drawn maximized last frame and this one (their tree.<id>.maximized paths): one
   // that becomes maximized comes to the front.
   std::set<std::string> maximized_shown, maximized_now;
-  void autofocus(const Widget &inst, int i);
+  void autofocus(const Widget &inst, const std::string *key); // key: a repeat instance's
   // §3: last successful repeat-count per expression. A reactive repeat-count eval fail-safes to 0
   // on a transient per-frame budget exhaustion (reactive eval is slow in wasm, and video decode can
   // eat the frame); collapsing a repeated list — the conference roster, the per-peer camera windows
@@ -2281,7 +2375,8 @@ struct Runtime::Impl {
   // joined to them once the walk is over.
   bool sweeping_actions_ = false;
   std::vector<std::pair<int, std::shared_ptr<ActionContext>>> started_in_sweep_;
-  // Pids of the children actions and residents spawned (spawn_child), reaped once they finish.
+  // Pids of the children actions and residents spawned (spawn_child), reaped once they finish:
+  // those in the document's group (an action group keeps its own, ActionGroup::children, S3d).
   std::vector<int> spawned_children_;
   bool used_scheduler_ = false; // did we ever submit to the app scheduler? (gate teardown reap)
 
@@ -2295,7 +2390,21 @@ struct Runtime::Impl {
   // reaps.
   std::unique_ptr<cvc::state_exec::exec_group> group_;
   cvc::frame_group_handle frame_handle_; // group_'s registration; goes before group_
-  bool document_set_ = false;            // set_root has given it a document
+  // ---- parallel actions (threaded Stage 3, S3d, S3-Q11) ----
+  // ariadne.exec.parallel_actions: k action groups beside an isolated `any` document's group_,
+  // made with it (ensure_placement) and retired with it. Each is an `any` exec_group of the owner
+  // with no prefix that is not an island (exec_group::options::island), so the document's keys stay
+  // group_'s and a `/` key reaches group 0, and each is a frame group of the app. submit_action
+  // puts a fire-once action of the document's local scopes on the one with the fewest live actions
+  // (place_action); every other process stays in group_ (td 4.12, S3-Q11). A step on a worker
+  // writes only its own group's `children`: two groups are pumped at once.
+  struct ActionGroup {
+    std::vector<int> children; // the children spawned in it, reaped by the sweep; outlives it
+    std::unique_ptr<cvc::state_exec::exec_group> group;
+    cvc::frame_group_handle frame_handle; // its registration; goes before the group
+  };
+  std::vector<std::unique_ptr<ActionGroup>> action_groups_; // go before group_
+  bool document_set_ = false;                               // set_root has given it a document
   bool placement_decided_ = false;       // for the document set_root last gave
   std::string isolation_reason_ = "no document has been set yet";
   std::string logged_reason_; // the last reason decided with a document set (the log's)
@@ -2317,6 +2426,8 @@ struct Runtime::Impl {
   struct RetiredGroup {
     std::unique_ptr<cvc::state_exec::exec_group> group;
     std::vector<std::shared_ptr<ActionContext>> contexts; // go after the group
+    // Its action groups (S3d), retired with it and destroyed with it, before the contexts.
+    std::vector<std::unique_ptr<ActionGroup>> action_groups;
   };
   std::vector<RetiredGroup> retired_groups_;
   std::vector<std::shared_ptr<ActionContext>> retired_contexts_;
@@ -2354,6 +2465,21 @@ struct Runtime::Impl {
                                           cvc::state_exec::intrinsics_context &)> &fill) const;
   // The scheduler the document's processes run on now: its group's, or group 0's.
   cvc::state_exec::async_scheduler &current_sched();
+  // S3d: the document's group or the action group whose scheduler is `sched`; null for group 0 or
+  // a scheduler that is none of them (spawn_child's; S3b adds the spawn groups). Any thread, while
+  // the groups are not being made or retired (the host thread does that outside a pump).
+  cvc::state_exec::exec_group *group_for(const cvc::state_exec::scheduler_base *sched) const;
+  // S3d: where the children spawned in `group` (group_for's answer) are recorded: an action
+  // group's own list, else spawned_children_ (group_'s or group 0's).
+  std::vector<int> &children_in(cvc::state_exec::exec_group *group);
+  // S3d (S3-Q11): the action group a fire-once action at `scope` runs in, the one with the fewest
+  // live actions (the first of them on a tie); null for the document's group: there are no action
+  // groups, the scope is under a mounts: entry (its frame account is charged as a plain load and
+  // store, and every scheduler resets the accounts it knows each frame), or it runs as a sandboxed
+  // principal (the spawn cap, ps and the process verbs count its own scheduler). So a mount's
+  // processes, its children included, are all in the document's group, where quit_app, close_mount
+  // and measure_mounts look for them. Host thread, after ensure_placement.
+  cvc::state_exec::exec_group *place_action(const std::string &scope);
   // has? in an `any` group, which a worker may pump: the facts and names drain_begin snapshotted
   // on the host thread (S1-Q7), read under names_mutex.
   HostFacts facts_snapshot_;
@@ -2378,9 +2504,11 @@ struct Runtime::Impl {
   // host (its group's, else group 0's), a placeholder proc, writes chrooted to `scope_prefix`,
   // the document's channel policy and resource scope, the intrinsics, the host's action intrinsic
   // providers (by kind) and has?, and the with-lock default (nullopt: a request with no :timeout
-  // waits as long as it takes).
+  // waits as long as it takes). `in`: an action group submit_action placed it in (S3d), whose
+  // scheduler and host it gets instead of the document's group's.
   std::shared_ptr<ActionContext> make_action_context(const std::string &scope_prefix,
-                                                     std::optional<double> lock_default_timeout);
+                                                     std::optional<double> lock_default_timeout,
+                                                     cvc::state_exec::exec_group *in = nullptr);
   // A context's env: the intrinsics, the providers by kind for `group` (null: group 0) and has?.
   void finish_context(ActionContext &ac, cvc::state_exec::exec_group *group);
   // ARIADNE_SHELL.md 4.12 (SH12, sandbox.h): when `scope` runs as a sandboxed principal, close
@@ -2607,16 +2735,37 @@ struct Runtime::Impl {
     Resident resident;
     const Widget *repeat = nullptr; // the outermost repeat: template it was emitted under, if any
     int instance = -1;              // and that repeat's instance index
+    std::string key;                // ... and its key (a child's name under repeat: {children:})
   };
   std::map<std::string, MountTick> mount_ticks_; // by sub-prefix
   // The outermost repeat: template being emitted and the instance index (a template in `root`,
   // whose address holds until the next reconcile; an inner one is copied per frame).
   const Widget *emitting_repeat_ = nullptr;
   int emitting_instance_ = -1;
+  std::string emitting_key_; // and its key
   // §12 a repeated mount's instances, made once from its template (in `root`, whose address holds
   // until the next reconcile, which clears them) rather than copied each frame: an instance is a
-  // whole loaded document, and its copy each frame cost as much as drawing it.
-  std::map<std::pair<const Widget *, int>, Widget> mount_instances_;
+  // whole loaded document, and its copy each frame cost as much as drawing it. By key, so under
+  // repeat: {children: key} an instance stays itself as its siblings come and go; one whose key
+  // is gone is dropped (begin_repeat).
+  std::map<std::pair<const Widget *, std::string>, Widget> mount_instances_;
+  // §3 a repeat's instances this frame: `count` of them, and under repeat: {children: key} the
+  // children's names, in name order (a count's keys are its indices).
+  struct RepeatInstances {
+    int count = 0;
+    bool keyed = false;
+    std::vector<std::string> keys;
+    InstanceTokens tokens(int i) const {
+      std::string idx = std::to_string(i);
+      return {idx, keyed ? keys[static_cast<std::size_t>(i)] : idx};
+    }
+    bool has(int index, const std::string &key) const {
+      return keyed ? std::binary_search(keys.begin(), keys.end(), key) : index < count;
+    }
+  };
+  // `w`'s instances, its count or its key worked out in the current scope (a key's children are
+  // read at `scope` when it is given).
+  RepeatInstances eval_repeat(const Widget &w, const std::string *scope = nullptr);
   // §5.25 a mount's `name:`, worked out in the current scope: a key's value, or an expression's;
   // "" when it has none or it comes out empty.
   std::string mount_name_of(const std::string &spec) {
@@ -2628,8 +2777,9 @@ struct Runtime::Impl {
   // On a reconcile: stop every mount tick the new tree does not have at the same sub-prefix with
   // the same program (a repeated mount's restart at their next frame).
   void drop_mount_ticks();
-  // A repeat of `tmpl` made `count` instances this frame: stop the ticks of the ones past it.
-  void sweep_repeated_ticks(const Widget *tmpl, int count);
+  // A repeat of `tmpl` made `live` this frame: stop the ticks of the ones it no longer has (past
+  // its count, or a child no longer there), and drop those mounts' instances.
+  void sweep_repeated_ticks(const Widget *tmpl, const RepeatInstances &live);
 
   // Resolve a widget bind path to an absolute cvc::state path. Delegates to the
   // shared rule (bind.h) so widget binds and scene `visible:` binds collide on the
@@ -2773,6 +2923,7 @@ struct Runtime::Impl {
     int count = 0; // Instances, TableRows: how many; Node(Group): clicks_fired before its children
     const Widget *w = nullptr;
     std::unique_ptr<std::optional<Widget>> inst; // Instances, TableRows: the instance drawn now
+    std::vector<std::string> keys;    // Instances: the children's names (repeat: {children: key})
     std::string path, path2;          // Container: tracks, columns; Node(Window): its open path
     const MenuEvent *outer = nullptr; // ContextMenu: the menu event it took the place of
     // Children: these in place of w's children (what a contributes: adds, ARIADNE_SHELL.md 4.7)
@@ -2948,12 +3099,16 @@ struct Runtime::Impl {
   // The host's loader (AppRuntime's, which keeps the loader itself free of state): a mounts:
   // entry's document, parsed as a load: of it would be, its requires: checked against this host.
   Runtime::MountLoader mount_loader_;
+  // ARIADNE_SHELL.md 4.13 (SH16) told as each entry opens, so what it kept goes back first.
+  std::function<void(const Runtime::KeptApp &)> app_opening_;
   // One child of a mounts: slot's key, by its sub-prefix (<the slot's scope>.includes.<as>).
   struct MountSlot {
     std::string slot_key;     // the slot's state key, resolved: the entry is <slot_key>.<as>
     std::string parent_scope; // the scope the slot sits in
     std::string as;
     std::string uri; // as the entry gives it
+    // 4.13 (SH16) what it is kept under: who it runs as and its URI made absolute, as it opened.
+    std::string keep_principal, keep_uri;
     std::vector<std::pair<std::string, std::string>> args;
     bool catalog = false;            // the entry's catalog flag as it opened (4.12)
     std::string canonical;           // where its bytes came from
@@ -2989,6 +3144,24 @@ struct Runtime::Impl {
     // reconcile), and where it came from (<entry>.source.*).
     bool pending = false;
     MountSource source;
+    // 4.12 (SH14) a sandboxed document in a slot with opening:: who asked to open it (the entry's
+    // requested_by and from, a request.open's), its badge, and the sheet that holds it back until
+    // the user answers (sheet.uri "" when none is up). SH9's ask dialog leaves such an entry to it.
+    bool opening = false;
+    std::string requested_by, requested_from;
+    std::string badge;
+    struct Sheet {
+      std::string uri;               // the entry's URI it asks for ("" when no sheet is up)
+      std::string name, description; // the document's own words (its meta:)
+      std::vector<std::string> tokens, verbs; // what it asks for beyond the sandbox, unanswered
+      std::set<std::string> required;         // ... the ones it does not open without (tokens and
+                                              // verb:<name>)
+      std::vector<std::string> origins;       // net.origin's, in words
+      std::uint64_t bytes = 0;
+      bool trustable = false; // signed: Always trust this publisher is offered
+      std::string trust_key;  // where the slot's opening: keeps trusted publishers
+      std::string publisher, signer, signature;
+    } sheet;
   };
   std::map<std::string, MountSlot> mount_slots_;
   // ARIADNE_SHELL.md 4.3 (SH3): the mounts that carry a scene or datasets, as
@@ -3035,6 +3208,8 @@ struct Runtime::Impl {
   void reconcile_mounts(); // render: open, close, parse again; plans the windows menu after
   bool reconcile_mounts_once();
   void open_mount(MountSlot &slot, const Widget &w);
+  // 4.13 (SH16) what the application at `sub` keeps across runs; its pages' keys when `pages`.
+  Runtime::KeptApp kept_app(const std::string &sub, const MountSlot &slot, bool pages) const;
   void close_mount(const std::string &sub_prefix, bool forget_init);
   void refuse_mount(MountSlot &slot, const std::string &why);
   void publish_mount_status(const MountSlot &slot);
@@ -3067,6 +3242,53 @@ struct Runtime::Impl {
   // still reads valid memory.
   using ViewGate = MainViewGate;
   std::shared_ptr<ViewGate> view_gate_ = std::make_shared<ViewGate>();
+  // ---- opening documents from files and the network (docs/roadmap/ARIADNE_SHELL.md 4.12, SH14) --
+  // A slot's opening: settings as they stand when an entry opens: the literal block's fields under
+  // what its bind: subtree holds, and the publishers the user trusts.
+  struct TrustedPublisher {
+    std::string publisher, key;
+    std::set<std::string> asks; // what it was trusted with: tokens, and host verbs as verb:<name>
+  };
+  struct Opening {
+    bool on = false; // the slot has opening:
+    std::string key; // its bind:, resolved ("" for a literal block)
+    std::string open = "any";
+    bool ask = false;
+    bool refuse_unsigned = false;
+    std::vector<TrustedPublisher> trusted;
+  };
+  Opening opening_of(const MountsSpec &spec, const std::string &scope) const;
+  // Whether an entry opening as `principal` in a slot with `spec` goes by its opening: (a
+  // sandboxed one in a slot that has one).
+  static bool uses_opening(const MountsSpec &spec, const std::string &principal);
+  // An entry opened by its slot's opening:, once its document is read and before any of it runs:
+  // true when it was refused (unsigned, and the shell refuses those) or is held back, by the sheet
+  // (what it asks for beyond the sandbox, or every document while the shell asks first) or to be
+  // opened again with what a trusted publisher was trusted with. False: it opens now.
+  bool open_by_opening(MountSlot &slot, const MountsSpec &spec, const MountResult &r,
+                       const std::string &sub);
+  std::string sheet_badge(const MountSlot &slot) const; // its origin and how far it is trusted
+  void emit_sheet_window();
+  bool sheet_answered(const std::string &sub, const MountSlot &slot) const;
+  void answer_sheet(const std::string &sub, const std::string &how);
+  // The consent ask: an entry's answers keep the URI the user let open (Allow, Open without them).
+  std::string consent_of(const std::string &sub) const;
+  Widget sheet_window_;
+  std::string sheet_shown_; // the sub-prefix the sheet was last drawn for (raised when it changes)
+  // The badge of each open sandboxed application of a slot with opening:, by sub-prefix: its window
+  // titles and its menu carry it (4.12).
+  std::map<std::string, std::string> badges_;
+  std::string window_badge() const; // for the window the walk is drawing: " [<badge>]" or ""
+  // request.open: the gate the verbs read and the requests they leave (OpenGate), and the host's
+  // prober for what a link names (Runtime::set_link_prober).
+  std::shared_ptr<OpenGate> open_gate_ = std::make_shared<OpenGate>();
+  Runtime::LinkProber link_prober_;
+  void refresh_open_gate();                  // each frame: who may ask, and where their requests go
+  void pump_open_requests();                 // each frame: answer what the verbs asked
+  void note_input(const std::string &scope); // an action of the user's ran in `scope`
+  std::string request_slot(const std::string &sub) const;
+  void bind_open_verbs(const cvc::state_exec::environment_ptr &env,
+                       cvc::state_exec::async_host &host, const std::string &scope) const;
   std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
   std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
 
@@ -3161,6 +3383,10 @@ struct Runtime::Impl {
   // window (runtime-drawn, so every backend has them).
   static constexpr const char *kAskWindowId = "_grants_ask";
   static constexpr const char *kPermissionsWindowId = "_permissions";
+  // 4.12 (SH14) the sheet's window, and how a host verb it asks for is kept with the answers
+  // (verb:<name>, beside the grant tokens).
+  static constexpr const char *kSheetWindowId = "_opening_sheet";
+  static constexpr const char *kVerbAsk = "verb:";
   Widget ask_window_, permissions_window_;
   void emit_ask_window();
   void emit_permissions_window();
@@ -3581,6 +3807,7 @@ template <class Start> void Runtime::Impl::run_walk(Start &&start) {
   const std::size_t functions = fn_stack.size();
   const Widget *const repeat = emitting_repeat_;
   const int instance = emitting_instance_;
+  const std::string key = emitting_key_;
   try {
     start();
     while (walk_.size() > base)
@@ -3591,6 +3818,7 @@ template <class Start> void Runtime::Impl::run_walk(Start &&start) {
     fn_stack.resize(functions);
     emitting_repeat_ = repeat;
     emitting_instance_ = instance;
+    emitting_key_ = key;
     throw;
   }
 }
@@ -3739,21 +3967,28 @@ void Runtime::Impl::step_walk() {
       if (f.outermost) {
         emitting_repeat_ = nullptr;
         emitting_instance_ = -1;
+        emitting_key_.clear();
       }
       walk_.pop_back();
       return;
     }
     const int i = static_cast<int>(f.next++);
     ++frame_instances;
-    if (f.outermost)
+    // Its tokens: `{i}` its place, `{key}` the child it is under repeat: {children: key}.
+    InstanceTokens tok{std::to_string(i), std::string()};
+    tok.key = f.keys.empty() ? tok.idx : f.keys[static_cast<std::size_t>(i)];
+    if (f.outermost) {
       emitting_instance_ = i;
+      emitting_key_ = tok.key;
+    }
     const Widget *inst = nullptr;
     if (f.outermost && !f.w->scope.empty()) { // a repeated mount: its instance, made once
-      auto it = mount_instances_.find({f.w, i});
+      auto it = mount_instances_.find({f.w, tok.key});
       if (it == mount_instances_.end()) {
-        Widget made = substitute_index(*f.w, i);
+        Widget made = substitute_index(*f.w, tok);
         made.repeat.clear();
-        it = mount_instances_.emplace(std::make_pair(f.w, i), std::move(made)).first;
+        made.repeat_children = false;
+        it = mount_instances_.emplace(std::make_pair(f.w, tok.key), std::move(made)).first;
       }
       inst = &it->second;
     } else {
@@ -3761,8 +3996,9 @@ void Runtime::Impl::step_walk() {
       if (!f.inst)
         f.inst = std::make_unique<std::optional<Widget>>();
       Widget &made = f.inst->emplace(*f.w);
-      substitute_index_in(made, std::to_string(i));
+      substitute_index_in(made, tok);
       made.repeat.clear(); // the instance renders once
+      made.repeat_children = false;
       inst = &made;
     }
     if (f.cell) {
@@ -3770,19 +4006,21 @@ void Runtime::Impl::step_walk() {
       if (!visible(*inst))
         return; // the next instance, at the next step
       backend->grid_next_cell();
-      backend->push_id(std::to_string(i).c_str());
-      instance_path.push_back(i);
+      backend->push_id(tok.key.c_str());
+      instance_path.push_back(tok.key);
       walk_.back().open_item = true;
-      autofocus(*inst, i);
+      autofocus(*inst, &tok.key);
       next_is_cell = true; // §5.26 a group's fill covers its cell
       emit_node(*inst);
       return;
     }
-    backend->push_id(std::to_string(i).c_str()); // per-instance identity
-    instance_path.push_back(i);
+    // Per-instance identity: its key, so a child's instance keeps its backend state as its
+    // siblings come and go (a count's key is its index, as before).
+    backend->push_id(tok.key.c_str());
+    instance_path.push_back(tok.key);
     f.open_item = true;
     if (visible(*inst)) { // §4: a falsy visible_when hides it + subtree
-      autofocus(*inst, i);
+      autofocus(*inst, &tok.key);
       emit_node(*inst);
     }
     return;
@@ -3810,11 +4048,12 @@ void Runtime::Impl::step_walk() {
       return;
     }
     const std::size_t k = f.next % cols;
-    const int i = static_cast<int>(f.next / cols);
+    // The row: its index is its key too, as a counted repeat's instance's is.
+    const std::string row = std::to_string(f.next / cols);
     ++f.next;
     if (k == 0) {
-      backend->push_id(std::to_string(i).c_str());
-      instance_path.push_back(i);
+      backend->push_id(row.c_str());
+      instance_path.push_back(row);
       f.open_item = true;
     }
     emit_path.push_back(k);
@@ -3825,11 +4064,12 @@ void Runtime::Impl::step_walk() {
     if (!f.inst)
       f.inst = std::make_unique<std::optional<Widget>>();
     Widget &made = f.inst->emplace(f.w->children[k]);
-    substitute_index_in(made, std::to_string(i));
+    substitute_index_in(made, InstanceTokens{row, row});
     made.repeat.clear();
+    made.repeat_children = false;
     if (!visible(made))
       return; // hidden: its cell stays, empty
-    autofocus(made, i);
+    autofocus(made, &row);
     next_is_cell = true; // §5.26 a group's fill covers its cell
     emit_node(made);
     return;
@@ -3928,6 +4168,8 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
           return held ? held->count(n) != 0 : held_alone(n);
         if (!who.local() && !core_names().count(n) && !sandbox_verb_allowed(who, n) &&
             has_function(n))
+          return false;
+        if (!who.local() && n == "spawn-isolated") // refused in a sandbox (sandbox_env, S3d.2)
           return false;
         return has(n);
       },
@@ -4120,21 +4362,49 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
 // A `repeat` template: the count and the outermost repeat's bookkeeping, then its instances, one a
 // step (step_walk, Op::Instances).
 void Runtime::Impl::begin_repeat(const Widget &w, bool cell) {
-  const int n = eval_count(w.repeat); // capped, fail-safe 0
+  RepeatInstances live = eval_repeat(w); // capped, fail-safe 0
   // §12 the outermost repeat's instance, for the mount ticks started under it (a nested repeat is
   // a per-frame copy, so its instances are tracked by the outer one's).
   const bool outermost = emitting_repeat_ == nullptr;
-  if (outermost && !mount_ticks_.empty())
-    sweep_repeated_ticks(&w, n);
+  if (outermost && (!mount_ticks_.empty() || !w.scope.empty()))
+    sweep_repeated_ticks(&w, live);
   if (outermost)
     emitting_repeat_ = &w; // until its last instance is done (Op::Instances)
   WalkFrame f;
   f.op = WalkFrame::Op::Instances;
   f.w = &w;
-  f.count = n;
+  f.count = live.count;
+  f.keys = std::move(live.keys);
   f.cell = cell;
   f.outermost = outermost;
   walk_.push_back(std::move(f));
+}
+
+Runtime::Impl::RepeatInstances Runtime::Impl::eval_repeat(const Widget &w,
+                                                          const std::string *scope) {
+  RepeatInstances r;
+  if (!w.repeat_children) {
+    r.count = eval_count(w.repeat);
+    return r;
+  }
+  // repeat: {children: key}: a child per instance, in name order, read through a link: hole as
+  // every read is (a module can repeat over a granted key).
+  constexpr std::size_t kMaxRepeat = 4096; // as eval_count's cap
+  r.keyed = true;
+  const std::string path = scope ? resolve_bind(*scope, w.repeat) : resolve(w.repeat);
+  try {
+    if (cvc::state *n = read_node(app, path))
+      r.keys = n->childNames(); // in name order, so has() can look one up
+  } catch (const std::exception &e) {
+    warn_once("ari: repeat: {children: " + w.repeat + "}: " + e.what());
+  }
+  if (r.keys.size() > kMaxRepeat) {
+    warn_once("ari: repeat: {children: " + w.repeat + "} has " + std::to_string(r.keys.size()) +
+              " children, past the cap (" + std::to_string(kMaxRepeat) + ") — clamped");
+    r.keys.resize(kMaxRepeat);
+  }
+  r.count = static_cast<int>(r.keys.size());
+  return r;
 }
 
 // A grid's child: a plain one is one cell; a `repeat` child a cell per instance. Visibility is
@@ -4148,19 +4418,19 @@ void Runtime::Impl::begin_cells(const Widget &c) {
   if (!visible(c))
     return;
   backend->grid_next_cell();
-  autofocus(c, -1);
+  autofocus(c, nullptr);
   next_is_cell = true; // §5.26 a group's fill covers its cell
   emit_node(c);
 }
 
-void Runtime::Impl::autofocus(const Widget &inst, int i) {
+void Runtime::Impl::autofocus(const Widget &inst, const std::string *instance) {
   if (!inst.autofocus)
     return;
   std::string key;
   for (const std::size_t k : emit_path)
     key += std::to_string(k) + ".";
-  if (i >= 0)
-    key += "#" + std::to_string(i);
+  if (instance)
+    key += "#" + *instance;
   if (!autofocus_shown.count(key))
     backend->focus_next_widget();
   autofocus_now.insert(std::move(key));
@@ -4176,7 +4446,7 @@ void Runtime::Impl::begin_emit(const Widget &w) {
     return;
   }
   if (visible(w)) { // §4: a falsy visible_when hides it + subtree
-    autofocus(w, -1);
+    autofocus(w, nullptr);
     emit_node(w);
   }
 }
@@ -4448,6 +4718,9 @@ void Runtime::Impl::emit_node(const Widget &w) {
       if (!t.empty())
         wtitle = t;
     }
+    // ARIADNE_SHELL.md 4.12 (SH14) a window of a document from a file or the network carries its
+    // badge in its title, which the document cannot write (the id stays the backend's identity).
+    wtitle += window_badge();
     // §5.9 maximize: tree.<id>.maximized (1: the window fills the screen under the menu bar), and a
     // button in its title bar where the backend has one (`maximizable: false`: none). While it is
     // maximized its geometry is not persisted, so tree.<id>.geometry keeps where it goes back to.
@@ -5192,8 +5465,10 @@ void Runtime::Impl::emit_node_tail(const Widget &w, bool dis, bool inner_click) 
     fire_pointer(w.on_click);
     ++clicks_fired;
   }
-  if (!own_pointer && !w.on_hover.empty() && b.item_hovered())
+  if (!own_pointer && !w.on_hover.empty() && b.item_hovered()) {
     fire_pointer(w.on_hover);
+    queued_events.back().input = false; // ARIADNE_SHELL.md 4.12 a hover is not the user's input
+  }
   // on_hover_end: kept while the item is hovered, run once the walk after it is not (render()).
   if (!w.on_hover_end.empty() && b.item_hovered())
     hovered_now[instance_key()] = HoverEnd{w.on_hover_end, current_prefix(), current_functions()};
@@ -6361,6 +6636,7 @@ void Runtime::Impl::render() {
   measure_mounts();      // 4.11 their memory, their time at the limit, the notice
   mirror_apps();
   refresh_view_grants(); // 4.14 who may ask for the main window, as their grants now stand
+  refresh_open_gate();   // 4.12 (SH14) who may ask to open a document, and where it would open
   backend->begin_frame();
   clicks_fired = 0;
   instance_path.clear();
@@ -6401,6 +6677,7 @@ void Runtime::Impl::render() {
     emit_budget_window();      // ARIADNE_SHELL.md 4.11, while a notice's click has it open
     emit_ask_window();         // 4.5 while an application asks the user
     emit_permissions_window(); // 4.5 while an application's Permissions... has it open
+    emit_sheet_window();       // 4.12 (SH14) while a document waits for the user to open it
     // §10.8 the Runtime's own "Open file" window, over the document, while a (file-pick) waits
     // on it.
     if (file_pick->cancel.exchange(false))
@@ -6423,6 +6700,7 @@ void Runtime::Impl::render() {
     if (!hovered_now.count(key)) {
       queued_events.push_back({h.handler, h.prefix});
       queued_events.back().functions = h.functions;
+      queued_events.back().input = false; // the pointer leaving is not the user's input
     }
   hovered_last.swap(hovered_now);
   hovered_now.clear();
@@ -6685,21 +6963,26 @@ void Runtime::Impl::plan_windows_menu() {
 
 std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
   std::vector<RepeatedWindow> out;
-  constexpr std::string_view kTok = kIndexToken;
   for (const auto &[tmpl, scope] : windows_menu.repeated) {
-    const int n = eval_count(tmpl->repeat); // the count its windows are drawn with this frame
-    for (int i = 0; i < n; ++i) {
-      const std::string idx = std::to_string(i);
+    // The instances its windows are drawn with this frame.
+    const RepeatInstances live = eval_repeat(*tmpl, &scope);
+    for (int i = 0; i < live.count; ++i) {
+      const InstanceTokens tok = live.tokens(i);
+      const auto fill = [&tok](std::string s) {
+        replace_in(s, kIndexToken, tok.idx);
+        replace_in(s, kKeyToken, tok.key);
+        return s;
+      };
       RepeatedWindow r;
-      r.id = replace_all(tmpl->id.empty() ? tmpl->label : tmpl->id, kTok, idx);
+      r.id = fill(tmpl->id.empty() ? tmpl->label : tmpl->id);
       r.open_path = resolve_bind(scope, "tree." + r.id + ".open");
       r.raise_path = resolve_bind(scope, "tree." + r.id + ".raise");
       if (windows_menu.toggled.count(r.open_path))
         continue;
       // Its title as the window shows it: the bound one (a peer's name), else its label.
-      r.title = replace_all(tmpl->label, kTok, idx);
+      r.title = fill(tmpl->label);
       if (!tmpl->bind.empty()) {
-        const std::string bind = replace_all(tmpl->bind, kTok, idx);
+        const std::string bind = fill(tmpl->bind);
         const std::string t =
             is_expr(bind) ? eval_text(bind) : read_string(app, resolve_bind(scope, bind));
         if (!t.empty())
@@ -6893,23 +7176,33 @@ void Runtime::Impl::plan_frame_apps() {
       frame_apps.push_back(std::move(app_));
       continue;
     }
-    int n = 0;
+    RepeatInstances live;
     {
       const ScopedTo in(*this, a.parent_scope, nullptr);
-      n = eval_count(a.repeat->repeat);
+      live = eval_repeat(*a.repeat);
     }
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < live.count; ++i) {
+      const InstanceTokens tok = live.tokens(i);
+      const auto fill = [&tok](std::string s) {
+        replace_in(s, kIndexToken, tok.idx);
+        replace_in(s, kKeyToken, tok.key);
+        return s;
+      };
       WindowsMenuPlan::App inst = a;
-      inst.scope = resolve_bind(a.parent_scope, a.repeat->scope + "." + std::to_string(i));
+      inst.scope = resolve_bind(a.parent_scope, instance_scope(a.repeat->scope, tok));
       std::string name;
-      if (!a.name_bind.empty()) { // this instance's name:, {i} filled in
-        std::string spec = a.name_bind;
-        replace_in(spec, kIndexToken, std::to_string(i));
+      if (!a.name_bind.empty()) { // this instance's name:, {i} and {key} filled in
         const ScopedTo in(*this, a.parent_scope, nullptr);
-        name = mount_name_of(spec);
+        name = mount_name_of(fill(a.name_bind));
       }
-      inst.name = unique(name.empty() ? a.name + " " + std::to_string(i + 1) : std::move(name));
-      frame_app_bars.push_back(substitute_index(*a.bar, i));
+      // Else its name, numbered ("Lab 1") or by its child ("Lab tx_wtf"); a name with a token
+      // (as: "{key}" makes the mount id one) has it filled in instead.
+      if (name.empty())
+        name = a.name.find('{') != std::string::npos ? fill(a.name)
+               : live.keyed                          ? a.name + " " + tok.key
+                                                     : a.name + " " + std::to_string(i + 1);
+      inst.name = unique(std::move(name));
+      frame_app_bars.push_back(substitute_index(*a.bar, tok));
       inst.bar = &frame_app_bars.back();
       inst.repeat = nullptr;
       frame_apps.push_back(std::move(inst));
@@ -7107,6 +7400,13 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
       queued_events.push_back(
           {kAppEvent + std::string(in_front ? "view-window:" : "view-main:") + a.scope, prefix});
   }
+  // ARIADNE_SHELL.md 4.12 (SH14) a document from a file or the network: its badge, the shell's
+  // words (drawn disabled: it never runs), where it comes from and how far it is trusted.
+  if (const auto badge = badges_.find(a.scope); badge != badges_.end()) {
+    b.begin_disabled();
+    b.menu_item_action(badge->second.c_str());
+    b.end_disabled();
+  }
   // ARIADNE_SHELL.md 4.5, 4.9 what it asked for and holds, each token one the user can withdraw
   if (b.menu_item_action("Permissions..."))
     queued_events.push_back({kAppEvent + std::string("permissions:") + a.scope, prefix});
@@ -7136,9 +7436,12 @@ void Runtime::Impl::quit_app(const std::string &scope) {
     cvc::state_exec::async_scheduler &sched = current_sched();
     for (const auto &[pid, ac] : live_actions_)
       if (ac && !ac->ended && path_under(ac->scope, scope)) {
-        sched.kill(pid);
+        // An action and its forks on its own scheduler: an action group's (S3d), else `sched`.
+        cvc::state_exec::exec_group *const in = group_for(ac->ictx.sched);
+        cvc::state_exec::async_scheduler &where = in ? in->sched() : sched;
+        where.kill(pid);
         for (const int child : ac->children)
-          sched.kill(child);
+          where.kill(child);
       }
   }
   quit_apps.insert(scope);
@@ -7414,11 +7717,13 @@ void Runtime::Impl::publish_mount_status(const MountSlot &slot) {
   try {
     // ARIADNE_SHELL.md 4.12 (SH13) a link still being fetched, and 4.5 asking: held back until
     // the user answers what it requires.
+    // 4.12 (SH14) and held back by the sheet, until the user answers it.
     write<std::string>(app, at + "status",
-                       slot.wrapper            ? "open"
-                       : slot.pending          ? "fetching"
-                       : !slot.waiting.empty() ? "asking"
-                                               : "refused");
+                       slot.wrapper                                       ? "open"
+                       : slot.pending                                     ? "fetching"
+                       : !slot.waiting.empty() || !slot.sheet.uri.empty() ? "asking"
+                                                                          : "refused");
+    write<std::string>(app, at + "badge", slot.wrapper ? slot.badge : std::string());
     // 4.12 (SH13) where a link's document came from, for the shell's badge: source.kind is ""
     // for a document no link named.
     const std::string src = at + "source" + cvc::state::SEPARATOR;
@@ -7445,6 +7750,13 @@ void Runtime::Impl::publish_mount_status(const MountSlot &slot) {
       origins += (origins.empty() ? "" : ",") + o;
     for (const std::string &t : slot.asking)
       asking += (asking.empty() ? "" : ",") + t;
+    if (!slot.sheet.uri.empty()) { // what the sheet asks for: its tokens and verbs
+      asking.clear();
+      for (const std::string &t : slot.sheet.tokens)
+        asking += (asking.empty() ? "" : ",") + t;
+      for (const std::string &v : slot.sheet.verbs)
+        asking += (asking.empty() ? "" : ",") + (kVerbAsk + v);
+    }
     write<std::string>(app, at + "holds", holds);
     write<std::string>(app, at + "asking", asking);
     write<std::string>(app, at + "net_origins", origins);
@@ -7487,6 +7799,42 @@ MountRequest Runtime::Impl::mount_request(const MountSlot &slot, const MountsSpe
   return rq;
 }
 
+namespace {
+// 4.14 the keys a settings page binds or edits, resolved in its application's scope: each
+// widget's bind: and a settings: widget's roots, through its children. A bind with a repeat:
+// placeholder, or one that leaves the scope, is not the application's own setting.
+void page_keys(const Widget &w, const std::string &scope, std::vector<std::string> &out) {
+  const auto add = [&](const std::string &bind) {
+    if (bind.empty() || bind.find('{') != std::string::npos)
+      return;
+    const std::string key = resolve_bind(scope, bind);
+    if (key.size() > scope.size() && key.compare(0, scope.size(), scope) == 0 &&
+        key[scope.size()] == cvc::state::SEPARATOR[0] &&
+        std::find(out.begin(), out.end(), key) == out.end())
+      out.push_back(key);
+  };
+  add(w.bind);
+  for (const std::string &root : w.settings_roots)
+    add(root);
+  for (const Widget &c : w.children)
+    page_keys(c, scope, out);
+}
+} // namespace
+
+Runtime::KeptApp Runtime::Impl::kept_app(const std::string &sub, const MountSlot &slot,
+                                         bool pages) const {
+  Runtime::KeptApp k;
+  k.principal = slot.keep_principal;
+  k.uri = slot.keep_uri;
+  k.scope = sub;
+  k.entry = slot.slot_key + cvc::state::SEPARATOR + slot.as;
+  k.answers = resolve_bind(prefix, grants_key(sub));
+  if (pages && slot.wrapper && slot.wrapper->contributes)
+    for (const SettingsPage &p : slot.wrapper->contributes->pages)
+      page_keys(p.body, sub, k.pages);
+  return k;
+}
+
 void Runtime::Impl::refuse_mount(MountSlot &slot, const std::string &why) {
   slot.wrapper.reset();
   slot.account.reset();
@@ -7525,21 +7873,51 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     return refuse_mount(slot, "it is mounted too deep (" + std::to_string(kMaxMountDepth) + ")");
   if (!mount_loader_)
     return refuse_mount(slot, "this host does not mount documents (it has no loader)");
-  MountRequest rq = mount_request(slot, spec);
   // 4.12 (SH12) who it will run as, before the loader reads a byte of it. A mount inside a
   // sandboxed document may open only what that document may read, and runs as its own principal,
   // or as that document's when its own is local: what a document loads cannot raise it.
+  ScopePrincipal pre;
   {
     const ScopePrincipal up = scope_principal(app, slot.parent_scope);
     if (const std::string why = sandbox_uri_refusal(up, slot.uri, spec.base); !why.empty())
       return refuse_mount(slot, why);
-    ScopePrincipal pre;
     pre.principal = mount_principal(w, slot.parent_scope, slot.uri, std::string(), slot.catalog);
     if (pre.local())
       pre = up;
-    rq.principal = pre.principal;
-    rq.files_root = pre.files_root;
+    // 4.12 (SH14) a document from a file or the network, in a slot with opening:: refused before a
+    // byte of it is read when the shell opens only its catalog's; answers kept for another
+    // document at this id are not this one's.
+    slot.opening = uses_opening(spec, pre.principal);
+    if (slot.opening) {
+      slot.principal = pre.principal; // what the sheet names; settled once it is read
+      const Opening op = opening_of(spec, slot.parent_scope);
+      if (op.open == "catalog")
+        return refuse_mount(slot, "it is not one of this shell's catalog applications, and the "
+                                  "shell opens only those (its Open setting)");
+      const std::string sub = resolve_bind(slot.parent_scope, "includes." + slot.as);
+      if (const std::string was = consent_of(sub); !was.empty() && was != slot.uri) {
+        const std::string at = resolve_bind(prefix, grants_key(sub)) + cvc::state::SEPARATOR;
+        for (const char *leaf : {"allowed", "denied", "consent"})
+          write<std::string>(app, at + leaf, std::string());
+      }
+    }
   }
+  // 4.13 (SH16) what the application kept from an earlier run goes back first: its answers before
+  // they are read (mount_request), its budget and its pages' values before its state: and init:.
+  // After SH14's clear above, so this document's own saved answers are what mount_request reads.
+  slot.keep_principal = pre.principal;
+  slot.keep_uri = mount_norm(slot.uri, spec.base);
+  if (app_opening_) {
+    const std::string at = resolve_bind(slot.parent_scope, "includes." + slot.as);
+    try {
+      app_opening_(kept_app(at, slot, false));
+    } catch (const std::exception &e) {
+      warn_once(std::string("ari: what '") + slot.as + "' kept could not be put back: " + e.what());
+    }
+  }
+  MountRequest rq = mount_request(slot, spec);
+  rq.principal = pre.principal;
+  rq.files_root = pre.files_root;
   MountResult r;
   try {
     r = mount_loader_(rq);
@@ -7573,6 +7951,11 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   slot.stamps = std::move(r.source_stamps);
   if (!r.ok)
     return refuse_mount(slot, r.error.empty() ? "it could not be loaded" : r.error);
+  // 4.12 (SH14) opened by its slot's opening:: refused when unsigned and the shell refuses those,
+  // or held back by the sheet, before any of its programs runs, its init: included.
+  slot.sheet = MountSlot::Sheet{};
+  if (slot.opening && open_by_opening(slot, spec, r, sub))
+    return;
   // 4.5 what its slot puts to the user: what the user allowed it opens with; what it asks for and
   // has no answer is put to the user (emit_ask_window), and a required one holds it back until
   // then, unrefused (status asking).
@@ -7621,6 +8004,11 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
           who.host_verbs.push_back(name);
       }
     }
+    // 4.12 (SH14) ... and those the user allowed on the sheet.
+    if (slot.opening)
+      for (const std::string &a : answers(sub).allowed)
+        if (a.rfind(kVerbAsk, 0) == 0)
+          who.host_verbs.push_back(a.substr(std::strlen(kVerbAsk)));
     // A mount inside a sandboxed document gets no verb that document does not hold: the entry is
     // that document's to write.
     if (const ScopePrincipal up = scope_principal(app, slot.parent_scope); !up.local())
@@ -7638,6 +8026,13 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   if (!slot.wrapper->app_name.empty())
     slot.name = slot.wrapper->app_name;
   slot.refused.clear();
+  // 4.12 (SH14) the badge its windows and its menu carry: where it comes from, how far it is
+  // trusted, and who asked to open it.
+  slot.badge = slot.opening ? sheet_badge(slot) : std::string();
+  if (slot.badge.empty())
+    badges_.erase(sub);
+  else
+    badges_[sub] = slot.badge;
   if (slot.opened == 0) // ARIADNE_SHELL.md 4.14 its place in the order (kept when parsed again)
     slot.opened = ++mounts_opened_;
   slot.tests = std::move(r.tests);
@@ -7659,6 +8054,16 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty()) &&
       ran_inits.insert(sub).second) {
     seed_state(app, sub, wrapper.state_seeds); // just before init:, which may override them
+    if (app_opening_) { // 4.13 (SH16) what it kept goes over its seeds, before its init: reads it
+      Runtime::KeptApp k = kept_app(sub, slot, true);
+      k.seeded = true;
+      try {
+        app_opening_(k);
+      } catch (const std::exception &e) {
+        warn_once(std::string("ari: what '") + slot.as +
+                  "' kept could not be put back: " + e.what());
+      }
+    }
     if (!wrapper.init_script.empty())
       run_mount_init(sub, fns + wrapper.init_script);
   }
@@ -7690,6 +8095,8 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
   // as the scope's parent); the next open records it again.
   clear_scope_principal(app, sub);
   clear_settings_holes(sub); // 4.8 what it reached of the shared settings
+  for (auto e = badges_.begin(); e != badges_.end();) // 4.12 (SH14) its badge
+    e = path_under(e->first, sub) ? badges_.erase(e) : std::next(e);
   for (auto e = withdrawn_.begin(); e != withdrawn_.end();)
     e = path_under(e->first, sub) ? withdrawn_.erase(e) : std::next(e);
   for (auto q = quit_apps.begin(); q != quit_apps.end();)
@@ -7808,6 +8215,8 @@ bool Runtime::Impl::reconcile_mounts_once() {
       closing.emplace_back(sub, false); // other grants: opened again with them, resumed
     } else if (asks_answered(sub, slot)) {
       closing.emplace_back(sub, false); // 4.5 the user allowed what it asked for: again, resumed
+    } else if (sheet_answered(sub, slot)) {
+      closing.emplace_back(sub, false); // 4.12 (SH14) the sheet answered: opened again with that
     } else if (x->catalog != slot.catalog) {
       if (mount_principal(*x->w, slot.parent_scope, slot.uri, slot.canonical, x->catalog) !=
           slot.principal)
@@ -8322,6 +8731,8 @@ void Runtime::Impl::clear_settings_holes(const std::string &under) {
 // name, each token in words, Allow, Deny and Remember (kept under its answers, which SH16 saves).
 void Runtime::Impl::emit_ask_window() {
   for (const auto &[sub, slot] : mount_slots_) {
+    if (slot.opening) // 4.12 (SH14) its slot's opening: puts what it asks for on the sheet
+      continue;
     if (slot.asking.empty() || (!slot.wrapper && slot.waiting.empty()))
       continue;
     const Answers ans = answers(sub);
@@ -8403,12 +8814,663 @@ void Runtime::Impl::emit_permissions_window() {
       c.on = kAppEvent + std::string("perm:") + std::to_string(i) + (holds ? ":0:" : ":1:") + sub;
       kids.push_back(std::move(c));
     }
+    // 4.13 (SH16) the same Remember as the asking dialog's: with it, the answers are saved.
+    kids.push_back(checkbox("Remember these answers", grants_key(sub) + ".remember"));
   }
   Widget w = window(title, std::move(kids));
   w.id = kPermissionsWindowId;
   w.closable = true;
   permissions_window_ = std::move(w);
   emit(permissions_window_);
+}
+
+// ── opening documents from files and the network (docs/roadmap/ARIADNE_SHELL.md 4.12, 4.13) ────
+// SH14: a slot with opening: opens a document from a file or a link at once, sandboxed, with its
+// badge; the sheet comes first only when it asks for more than the sandbox gives (a token the slot
+// puts to the user, a host verb), or when the shell asks before every one. Its settings narrow
+// what opens: only the catalog's applications, nothing unsigned. A mounted document holding
+// request.open asks its shell to open one, within a second of its own input.
+
+namespace {
+// The signature outcomes that name who signed (SH13's aria_signed_name).
+bool signed_outcome(const std::string &s) {
+  return s == "verified" || s == "retired" || s == "unbound";
+}
+// The kind a path names by its extension (its query and fragment left out): ari, aria or other.
+std::string kind_by_extension(const std::string &uri) {
+  std::string path = uri.substr(0, uri.find_first_of("?#"));
+  path =
+      path.substr(path.find_last_of("/\\") == std::string::npos ? 0 : path.find_last_of("/\\") + 1);
+  const std::size_t dot = path.rfind('.');
+  std::string ext = dot == std::string::npos ? std::string() : path.substr(dot);
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return ext == ".ari" ? "ari" : ext == ".aria" ? "aria" : "other";
+}
+bool is_link(const std::string &uri) {
+  const std::string scheme = parse_uri(uri).scheme;
+  return scheme == "http" || scheme == "https";
+}
+// A path on the local disk (no scheme written: parse_uri calls it file).
+bool is_local_path(const std::string &uri) { return uri.find("://") == std::string::npos; }
+// URI as a request names it: a link or a URI with a scheme as it is, an absolute path as it is, a
+// relative one against `base` (a document's directory, or a link's, ending in '/').
+std::string request_uri(const std::string &uri, const std::string &base) {
+  if (uri.empty() || !is_local_path(uri) || uri.front() == '/' || uri.front() == '\\' ||
+      (uri.size() > 1 && uri[1] == ':') || base.empty())
+    return uri;
+  return base.back() == '/' ? base + uri : base + "/" + uri;
+}
+std::string size_words(std::uint64_t bytes) {
+  if (bytes < 1024)
+    return std::to_string(bytes) + " bytes";
+  if (bytes < 1024 * 1024)
+    return std::to_string((bytes + 1023) / 1024) + " KB";
+  return std::to_string((bytes + 1024 * 1024 - 1) / (1024 * 1024)) + " MB";
+}
+// What a set of files weighs: every file under `root`, else the files themselves.
+std::uint64_t files_bytes(const std::string &root, const std::vector<std::string> &files) {
+  std::uint64_t n = 0;
+  std::error_code ec;
+  if (!root.empty()) {
+    for (std::filesystem::recursive_directory_iterator f(root, ec), end; !ec && f != end;
+         f.increment(ec))
+      if (f->is_regular_file(ec))
+        n += static_cast<std::uint64_t>(f->file_size(ec));
+    return n;
+  }
+  for (const std::string &f : files) {
+    const std::uintmax_t s = std::filesystem::file_size(f, ec);
+    if (!ec)
+      n += static_cast<std::uint64_t>(s);
+  }
+  return n;
+}
+} // namespace
+
+bool Runtime::Impl::uses_opening(const MountsSpec &spec, const std::string &principal) {
+  return spec.opening && sandboxed_principal(principal);
+}
+
+Runtime::Impl::Opening Runtime::Impl::opening_of(const MountsSpec &spec,
+                                                 const std::string &scope) const {
+  Opening o;
+  if (!spec.opening)
+    return o;
+  const OpeningSpec &s = *spec.opening;
+  o.on = true;
+  o.open = s.open;
+  o.ask = s.ask;
+  o.refuse_unsigned = s.refuse_unsigned;
+  if (s.bind.empty())
+    return o;
+  o.key = resolve_bind(scope, s.bind);
+  const std::string at = o.key + cvc::state::SEPARATOR;
+  if (const std::string open = read_string(app, at + "open"); open == "any" || open == "catalog")
+    o.open = open;
+  o.ask = read_bool_or(app, at + "ask", o.ask ? 1 : 0) != 0;
+  o.refuse_unsigned = read_bool_or(app, at + "refuse_unsigned", o.refuse_unsigned ? 1 : 0) != 0;
+  // trusted.<i>.{publisher, key, asks}, from 0, as many as are set in a row.
+  for (int i = 0; i < 256; ++i) {
+    const std::string t =
+        at + "trusted" + cvc::state::SEPARATOR + std::to_string(i) + cvc::state::SEPARATOR;
+    TrustedPublisher p{read_string(app, t + "publisher"), read_string(app, t + "key"),
+                       token_set(read_string(app, t + "asks"))};
+    if (p.publisher.empty() && p.key.empty())
+      break;
+    o.trusted.push_back(std::move(p));
+  }
+  return o;
+}
+
+std::string Runtime::Impl::consent_of(const std::string &sub) const {
+  return read_string(app,
+                     resolve_bind(prefix, grants_key(sub)) + cvc::state::SEPARATOR + "consent");
+}
+
+bool Runtime::Impl::open_by_opening(MountSlot &slot, const MountsSpec &spec, const MountResult &r,
+                                    const std::string &sub) {
+  const std::string entry = slot.slot_key + cvc::state::SEPARATOR + slot.as + cvc::state::SEPARATOR;
+  slot.requested_by = read_string(app, entry + "requested_by");
+  slot.requested_from = read_string(app, entry + "from");
+  const Opening op = opening_of(spec, slot.parent_scope);
+  const std::string &sig = r.source.signature;
+  if (op.refuse_unsigned && !signed_outcome(sig)) {
+    refuse_mount(slot, sig == "unchecked"
+                           ? "its signature cannot be checked on this host, and the shell refuses "
+                             "unsigned documents (its Refuse unsigned documents setting)"
+                           : "it is unsigned, and the shell refuses unsigned documents (its Refuse "
+                             "unsigned documents setting)");
+    return true;
+  }
+  // What it asks for beyond the sandbox and has no answer yet: the tokens its slot puts to the
+  // user, and the host verbs it may not call without a grant (its entry's verbs: grants some).
+  const MountGrants *g = r.wrapper.grants.get();
+  std::vector<std::string> tokens = g ? g->asking : std::vector<std::string>{};
+  std::set<std::string> required;
+  if (g)
+    required.insert(g->waiting.begin(), g->waiting.end());
+  const Answers ans = answers(sub);
+  std::set<std::string> entry_verbs;
+  for (const std::string &v : mount_list({}, entry + "verbs", std::string())) {
+    std::istringstream names(v);
+    for (std::string name; std::getline(names, name, ',');) {
+      name.erase(0, name.find_first_not_of(" \t"));
+      name.erase(name.find_last_not_of(" \t") + 1);
+      entry_verbs.insert(name);
+    }
+  }
+  std::vector<std::string> verbs, origins;
+  const bool asks_origins = std::find(tokens.begin(), tokens.end(), "net.origin") != tokens.end();
+  for (const HostRequirement &q : r.wrapper.requirements) {
+    if (q.name == "net.origin" && asks_origins)
+      origins.insert(origins.end(), q.origins.begin(), q.origins.end());
+    if (is_capability_token(q.name) || is_grant_token(q.name) || core_names().count(q.name) ||
+        !has_function(q.name) || sandbox_safe_verb(q.name) || entry_verbs.count(q.name) ||
+        ans.allowed.count(kVerbAsk + q.name) || ans.denied.count(kVerbAsk + q.name) ||
+        std::find(verbs.begin(), verbs.end(), q.name) != verbs.end())
+      continue;
+    verbs.push_back(q.name);
+    if (!q.optional)
+      required.insert(kVerbAsk + q.name);
+  }
+  const bool consented = !op.ask || consent_of(sub) == slot.uri;
+  if (tokens.empty() && verbs.empty() && consented)
+    return false; // it asks for nothing beyond the sandbox: it opens at once
+  std::set<std::string> asks(tokens.begin(), tokens.end());
+  for (const std::string &v : verbs)
+    asks.insert(kVerbAsk + v);
+  const std::string at = resolve_bind(prefix, grants_key(sub)) + cvc::state::SEPARATOR;
+  // A publisher the user always trusts, asking for no more than it was trusted with, opens without
+  // the sheet: its answers are given as they were, and it is opened again with them.
+  for (const TrustedPublisher &t : op.trusted) {
+    const bool same =
+        (sig == "verified" && !t.publisher.empty() && t.publisher == r.source.publisher) ||
+        ((sig == "verified" || sig == "unbound") && !t.key.empty() && t.key == r.source.signer);
+    if (!same || !std::includes(t.asks.begin(), t.asks.end(), asks.begin(), asks.end()))
+      continue;
+    answer(sub, std::vector<std::string>(asks.begin(), asks.end()), true);
+    write<std::string>(app, at + "consent", slot.uri);
+    if (asks.empty())
+      return false; // nothing to grant: it opens now
+    break;          // held below, answered: the next pass opens it again with them
+  }
+  MountSlot::Sheet &sh = slot.sheet;
+  sh.uri = slot.uri;
+  sh.name = r.wrapper.app_name;
+  if (const AppInfo info = read_app_info(app, r.canonical); info.ok)
+    sh.description = info.meta.description;
+  sh.tokens = std::move(tokens);
+  sh.verbs = std::move(verbs);
+  sh.required = std::move(required);
+  for (const std::string &o : origins)
+    sh.origins.push_back(o);
+  sh.bytes = files_bytes(r.files_root, r.sources);
+  sh.publisher = r.source.publisher;
+  sh.signer = r.source.signer;
+  sh.signature = sig;
+  sh.trust_key = op.key;
+  sh.trustable = !op.key.empty() && !r.source.signer.empty() && signed_outcome(sig);
+  if (!r.wrapper.app_name.empty())
+    slot.name = r.wrapper.app_name;
+  slot.wrapper.reset();
+  slot.account.reset();
+  slot.refused.clear();
+  slot.asking.clear();
+  slot.waiting.clear();
+  slot.asked_tokens.clear();
+  publish_mount_status(slot);
+  return true;
+}
+
+bool Runtime::Impl::sheet_answered(const std::string &sub, const MountSlot &slot) const {
+  if (slot.wrapper || slot.sheet.uri.empty() || consent_of(sub) != slot.sheet.uri)
+    return false;
+  const Answers a = answers(sub);
+  const auto answered = [&](const std::string &t) {
+    return a.allowed.count(t) || a.denied.count(t);
+  };
+  for (const std::string &t : slot.sheet.tokens)
+    if (!answered(t))
+      return false;
+  for (const std::string &v : slot.sheet.verbs)
+    if (!answered(kVerbAsk + v))
+      return false;
+  return true;
+}
+
+void Runtime::Impl::answer_sheet(const std::string &sub, const std::string &how) {
+  const auto s = mount_slots_.find(sub);
+  if (s == mount_slots_.end() || s->second.wrapper || s->second.sheet.uri.empty())
+    return;
+  const MountSlot &slot = s->second;
+  const MountSlot::Sheet sh = slot.sheet;
+  if (how == "cancel") { // nothing of it ran: its entry goes, and nothing opens
+    try {
+      if (cvc::state *node = cvc::state::instance(app).findDescendant(slot.slot_key))
+        node->removeChild(slot.as);
+    } catch (const std::exception &) {
+    }
+    return;
+  }
+  if (how == "without" && !sh.required.empty())
+    return; // offered only when everything it asks for is optional
+  std::vector<std::string> asks = sh.tokens;
+  for (const std::string &v : sh.verbs)
+    asks.push_back(kVerbAsk + v);
+  answer(sub, asks, how != "without");
+  const std::string at = resolve_bind(prefix, grants_key(sub)) + cvc::state::SEPARATOR;
+  write<std::string>(app, at + "consent", sh.uri);
+  if (how != "trust" || !sh.trustable)
+    return;
+  // Always trust this publisher: kept with the shell's settings, with what it was allowed, so the
+  // sheet comes back only when its asks grow.
+  const std::string list = sh.trust_key + cvc::state::SEPARATOR + "trusted" + cvc::state::SEPARATOR;
+  int n = 0;
+  while (n < 256 && (!read_string(app, list + std::to_string(n) + ".publisher").empty() ||
+                     !read_string(app, list + std::to_string(n) + ".key").empty()))
+    ++n;
+  const std::string row = list + std::to_string(n) + cvc::state::SEPARATOR;
+  write<std::string>(app, row + "publisher",
+                     sh.signature == "verified" ? sh.publisher : std::string());
+  write<std::string>(app, row + "key", sh.signer);
+  write<std::string>(app, row + "asks", token_list(answers(sub).allowed));
+  write<std::string>(app, row + "name", sh.publisher.empty() ? sh.signer : sh.publisher);
+}
+
+std::string Runtime::Impl::sheet_badge(const MountSlot &slot) const {
+  std::vector<std::string> parts;
+  const std::string remote = "remote:", file = "file:";
+  if (slot.principal.rfind(remote, 0) == 0) {
+    const std::string origin = slot.principal.substr(remote.size());
+    const std::size_t host = origin.find("://");
+    parts.push_back(host == std::string::npos ? origin : origin.substr(host + 3));
+    if (!slot.source.kind.empty())
+      parts.emplace_back(slot.source.pinned ? "pinned" : "unpinned");
+  } else if (slot.principal.rfind(file, 0) == 0) {
+    parts.push_back("a file in " + slot.principal.substr(file.size()));
+  }
+  const std::string &sig = slot.source.signature;
+  const std::string &who = slot.source.publisher;
+  parts.push_back(sig == "verified"    ? "signed by " + who
+                  : sig == "retired"   ? std::string("signed with a retired key")
+                  : sig == "unbound"   ? std::string("signed, its publisher not verified")
+                  : sig == "unchecked" ? std::string("its signature not checked")
+                                       : std::string("unsigned"));
+  if (!slot.requested_by.empty())
+    parts.push_back("opened from " + slot.requested_by);
+  std::string out;
+  for (const std::string &p : parts)
+    out += (out.empty() ? "" : ", ") + p;
+  return out;
+}
+
+std::string Runtime::Impl::window_badge() const {
+  if (badges_.empty())
+    return std::string();
+  const std::string &here = current_prefix();
+  const std::string *best = nullptr;
+  std::size_t len = 0;
+  for (const auto &[sub, badge] : badges_)
+    if (sub.size() >= len && path_under(here, sub)) {
+      best = &badge;
+      len = sub.size();
+    }
+  return best ? " [" + *best + "]" : std::string();
+}
+
+// The sheet: the shell's own window, over every other, for one held document at a time.
+void Runtime::Impl::emit_sheet_window() {
+  for (const auto &[sub, slot] : mount_slots_) {
+    if (slot.wrapper || slot.sheet.uri.empty() || sheet_answered(sub, slot))
+      continue;
+    const MountSlot::Sheet &sh = slot.sheet;
+    const std::string name = sh.name.empty() ? slot.as : sh.name;
+    std::vector<Widget> kids;
+    // Its own words, marked as such: a document names and describes itself as it likes.
+    kids.push_back(text("In its own words: \"" + name + "\"" +
+                        (sh.description.empty() ? std::string() : " - " + sh.description)));
+    // The shell's: where it comes from, who published it, who asked to open it.
+    const std::string remote = "remote:", file = "file:";
+    if (slot.principal.rfind(remote, 0) == 0)
+      kids.push_back(text("From: " + slot.principal.substr(remote.size()) +
+                          (slot.source.kind.empty() ? std::string()
+                           : slot.source.pinned     ? ", pinned by its link"
+                                                    : ", not pinned by its link")));
+    else if (slot.principal.rfind(file, 0) == 0)
+      kids.push_back(text("From: a file in " + slot.principal.substr(file.size())));
+    kids.push_back(text(
+        sh.signature == "verified" ? "Published by: " + sh.publisher + " (verified)"
+        : sh.signature == "retired"
+            ? "Signed with a retired key" +
+                  (sh.publisher.empty() ? std::string() : " by " + sh.publisher)
+        : sh.signature == "unbound"
+            ? "Signed, but no account lists its key" +
+                  (sh.publisher.empty() ? std::string() : " (it says " + sh.publisher + ")")
+        : sh.signature == "unchecked" ? std::string("Its signature cannot be checked on this host")
+                                      : std::string("Unsigned: no one vouches for it")));
+    if (!slot.requested_by.empty())
+      kids.push_back(
+          text("Opened from " + slot.requested_by +
+               (slot.requested_from.empty() ? std::string() : ": " + slot.requested_from)));
+    if (sh.tokens.empty() && sh.verbs.empty()) {
+      kids.push_back(text("It asks for nothing beyond what every document from a file or the "
+                          "network gets."));
+    } else {
+      kids.push_back(text("It asks to:"));
+      const auto must = [&](const std::string &ask) {
+        return sh.required.count(ask) ? std::string(" (it does not open without this)")
+                                      : std::string();
+      };
+      for (const std::string &t : sh.tokens) {
+        std::string line = "- " + token_words(t);
+        if (t == "net.origin" && !sh.origins.empty()) {
+          line += ":";
+          for (const std::string &o : sh.origins)
+            line += " " + o;
+        }
+        kids.push_back(text(line + must(t)));
+      }
+      for (const std::string &v : sh.verbs)
+        kids.push_back(text("- call (" + v + ")" + must(kVerbAsk + v)));
+    }
+    kids.push_back(text("Size: " + size_words(sh.bytes)));
+    const std::string ev = std::string(kAppEvent) + "sheet-";
+    std::vector<Widget> buttons{button("Allow", ev + "allow:" + sub)};
+    if ((!sh.tokens.empty() || !sh.verbs.empty()) && sh.required.empty())
+      buttons.push_back(button("Open without them", ev + "without:" + sub));
+    buttons.push_back(button("Cancel", ev + "cancel:" + sub));
+    Widget row = group(std::move(buttons));
+    row.layout.kind = LayoutKind::Horizontal;
+    kids.push_back(std::move(row));
+    if (sh.trustable)
+      kids.push_back(button("Always trust this publisher", ev + "trust:" + sub));
+    Widget w = window("Open " + name + "?", std::move(kids));
+    w.id = kSheetWindowId;
+    if (sheet_shown_ != sub) { // a new document asks: the sheet comes to the front
+      write<std::string>(
+          app, resolve_bind(prefix, std::string("tree.") + kSheetWindowId + ".raise"), "1");
+      sheet_shown_ = sub;
+    }
+    sheet_window_ = std::move(w);
+    emit(sheet_window_);
+    return;
+  }
+  sheet_shown_.clear();
+}
+
+// request.open's slot for application `sub`: the first mounts: slot of the nearest document
+// around it that has one ("" when none does).
+std::string Runtime::Impl::request_slot(const std::string &sub) const {
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string marker = sep + "includes" + sep;
+  std::string doc = sub;
+  while (true) {
+    // The document around `doc`: its prefix with the last includes.<id> taken off.
+    const std::size_t at = doc.rfind(marker);
+    if (at != std::string::npos)
+      doc = doc.substr(0, at);
+    else if (doc.rfind("includes" + sep, 0) == 0)
+      doc.clear();
+    else
+      return std::string();
+    for (const auto &[w, scope] : mounts_widgets_)
+      if (scope == doc && !w->bind.empty())
+        return resolve_bind(scope, w->bind);
+    if (doc.empty() || doc == prefix)
+      return std::string();
+  }
+}
+
+void Runtime::Impl::refresh_open_gate() {
+  std::map<std::string, OpenGate::App> apps;
+  const auto add = [&](const std::string &sub, const std::string &name, const std::string &base) {
+    OpenGate::App a;
+    a.holds = grant_holds(sub, "request.open");
+    a.slot_key = a.holds ? request_slot(sub) : std::string();
+    a.name = name.empty() ? app_id_of(sub) : name;
+    a.base = base;
+    apps.emplace(sub, std::move(a));
+  };
+  for (const auto &[sub, slot] : mount_slots_) {
+    if (!slot.wrapper)
+      continue;
+    std::string base;
+    if (!slot.source.url.empty())
+      base = slot.source.url.substr(0, slot.source.url.rfind('/') + 1);
+    else if (!slot.canonical.empty() && is_local_path(slot.canonical))
+      base = std::filesystem::path(slot.canonical).parent_path().generic_string();
+    add(sub, slot.name, base);
+  }
+  for (const auto &[sub, g] : load_grants_) {
+    const auto n = mount_names.find(sub);
+    add(sub, n == mount_names.end() ? std::string() : n->second, std::string());
+  }
+  std::lock_guard<std::mutex> lock(open_gate_->m);
+  open_gate_->apps.swap(apps);
+  for (auto e = open_gate_->input.begin(); e != open_gate_->input.end();)
+    e = open_gate_->apps.count(e->first) ? std::next(e) : open_gate_->input.erase(e);
+}
+
+void Runtime::Impl::note_input(const std::string &scope) {
+  const std::string a = app_of(scope);
+  if (a.empty())
+    return;
+  std::lock_guard<std::mutex> lock(open_gate_->m);
+  open_gate_->input[a] = std::chrono::steady_clock::now();
+}
+
+void Runtime::Impl::pump_open_requests() {
+  namespace se = cvc::state_exec;
+  std::vector<OpenGate::Request> todo, later;
+  {
+    std::lock_guard<std::mutex> lock(open_gate_->m);
+    todo.swap(open_gate_->queue);
+  }
+  for (OpenGate::Request &q : todo) {
+    if (q.settled->load() || q.call->cancel_requested())
+      continue;
+    // What it names: a link's media type, then its extension (the host's prober fetches it); a
+    // local document's extension.
+    Runtime::LinkProbe probe;
+    if (is_link(q.uri) && link_prober_) {
+      probe = link_prober_(q.uri);
+      if (probe.pending) {
+        later.push_back(std::move(q));
+        continue;
+      }
+    } else {
+      probe.kind = kind_by_extension(q.uri);
+      if (is_local_path(q.uri)) {
+        std::error_code ec;
+        if (!std::filesystem::exists(q.uri, ec))
+          probe.error = "there is no document at '" + q.uri + "'";
+        else
+          probe.bytes = files_bytes(std::string(), {q.uri});
+      }
+      probe.entry = probe.error.empty() ? q.uri : std::string();
+    }
+    if (probe.kind.empty())
+      probe.kind = "other";
+    se::value_t result;
+    if (q.info) {
+      // app-info: its meta:, read without running any of it.
+      AppInfo info;
+      if (probe.kind != "other" && !probe.entry.empty())
+        info = read_app_info(app, probe.entry);
+      std::vector<se::value_t> icons;
+      for (const AppIcon &i : info.meta.icons)
+        icons.push_back(se::make_dict(
+            {{"src", se::value_t(i.src)}, {"size", se::value_t(static_cast<int64_t>(i.size))}}));
+      std::string error = probe.error;
+      if (error.empty() && probe.kind == "other")
+        error = "'" + q.uri + "' is not an Ariadne document";
+      if (error.empty() && !info.ok)
+        error = info.error;
+      result = se::make_dict({{"ok", se::value_t(error.empty())},
+                              {"kind", se::value_t(probe.kind)},
+                              {"name", se::value_t(info.meta.name)},
+                              {"description", se::value_t(info.meta.description)},
+                              {"icons", se::make_list(std::move(icons))},
+                              {"origin", se::value_t(probe.origin)},
+                              {"pinned", se::value_t(probe.pinned)},
+                              {"publisher", se::value_t(probe.publisher)},
+                              {"signature", se::value_t(probe.signature)},
+                              {"size", se::value_t(static_cast<int64_t>(probe.bytes))},
+                              {"error", se::value_t(error)}});
+    } else {
+      // app-open: an Ariadne document opens as the shell's own application, beside the requester:
+      // an entry in the first mounts: slot of the nearest document around it. Its allow:, its
+      // opening: settings and the sheet decide from there.
+      std::string error = probe.error;
+      bool opened = false;
+      const auto app_it = mount_slots_.find(q.requester);
+      const std::string slot_key = request_slot(q.requester);
+      if (error.empty() && probe.kind != "other") {
+        if (slot_key.empty()) {
+          error = "there is no mounts: slot around it to open a document in";
+        } else if (app_of(q.requester) != q.requester) {
+          error = "it is no longer open";
+        } else {
+          std::string name = app_id_of(q.requester);
+          if (app_it != mount_slots_.end() && !app_it->second.name.empty())
+            name = app_it->second.name;
+          else if (const auto n = mount_names.find(q.requester); n != mount_names.end())
+            name = n->second;
+          const std::string sep = cvc::state::SEPARATOR;
+          cvc::state &tree = cvc::state::instance(app);
+          cvc::state *node = nullptr;
+          try {
+            node = tree.findDescendant(slot_key);
+          } catch (const std::exception &) {
+          }
+          std::string as;
+          if (node) // one open on it already is the one asked for
+            for (const std::string &c : node->childNames())
+              if (read_string(app, slot_key + sep + c + sep + "uri") == q.uri)
+                as = c;
+          if (as.empty()) {
+            const std::string base = mount_id_from_uri(q.uri);
+            as = base;
+            for (int n = 2; node && !read_string(app, slot_key + sep + as + sep + "uri").empty();
+                 ++n)
+              as = base + "_" + std::to_string(n);
+            const std::string entry = slot_key + sep + as + sep;
+            write<std::string>(app, entry + "requested_by", name);
+            write<std::string>(app, entry + "from", q.from);
+            write<std::string>(app, entry + "uri", q.uri); // last: the entry is whole
+          }
+          opened = true;
+        }
+      }
+      result = se::make_dict({{"opened", se::value_t(opened)},
+                              {"kind", se::value_t(probe.kind)},
+                              {"error", se::value_t(error)}});
+    }
+    if (!q.settled->exchange(true) && q.call->settle(std::move(result), nullptr))
+      q.fin.finish(q.call);
+  }
+  if (!later.empty()) {
+    std::lock_guard<std::mutex> lock(open_gate_->m);
+    open_gate_->queue.insert(open_gate_->queue.begin(), std::make_move_iterator(later.begin()),
+                             std::make_move_iterator(later.end()));
+  }
+}
+
+// (app-open URI [OPTS]) and (app-info URI), as a mounted document's programs call them: answered
+// by its shell, under request.open (4.12). Each parks the program until the shell knows what the
+// URI names; app-open returns {opened kind error}, app-info {ok kind name description icons origin
+// pinned publisher signature size error}. A request to open is taken only within a second of the
+// requester's own input, counted to when it is called; otherwise it is dropped. Without the
+// token both raise a PermissionError, as they did before SH14. The document's own are
+// bind_mount_verbs'.
+void Runtime::Impl::bind_open_verbs(const cvc::state_exec::environment_ptr &env,
+                                    cvc::state_exec::async_host &host,
+                                    const std::string &scope) const {
+  namespace se = cvc::state_exec;
+  if (scope == prefix)
+    return;
+  const std::weak_ptr<OpenGate> weak = open_gate_;
+  cvc::app *const app_ptr = &app;
+  se::async_options io; // the wait is the shell's (a fetch), not the program's: one step
+  io.io = true;
+  const auto verb = [weak, app_ptr, scope, &host](bool info) {
+    return [weak, app_ptr, scope, &host,
+            info](std::span<const se::value_t> args) -> se::async_work {
+      const std::string name = info ? "app-info" : "app-open";
+      if (args.empty() || args.size() > (info ? 1u : 2u))
+        throw se::dsl_error("TypeError", info ? "app-info: expected (app-info URI)"
+                                              : "app-open: expected (app-open URI [OPTS])");
+      const auto *uri = std::get_if<std::string>(&args[0].v);
+      if (!uri || uri->empty())
+        throw se::dsl_error("TypeError", name + ": URI is a string");
+      std::string from;
+      if (args.size() > 1 && !std::holds_alternative<std::monostate>(args[1].v)) {
+        const auto *d = std::get_if<se::dict_ptr>(&args[1].v);
+        if (!d || !*d)
+          throw se::dsl_error("TypeError", "app-open: OPTS is a dict ({\"from\" TEXT})");
+        for (const auto &[k, v] : **d)
+          if (k == "from") {
+            const se::value_t &value = v;
+            const auto *s = std::get_if<std::string>(&value.v);
+            from = s ? *s : se::to_string(value);
+          }
+      }
+      const std::shared_ptr<OpenGate> gate = weak.lock();
+      if (!gate)
+        throw se::dsl_error("RuntimeError", name + ": the document is gone");
+      std::string requester;
+      OpenGate::App who;
+      bool fresh = false;
+      {
+        std::lock_guard<std::mutex> lock(gate->m);
+        for (const auto &[sub, a] : gate->apps)
+          if (sub.size() > requester.size() && path_under(scope, sub)) {
+            requester = sub;
+            who = a;
+          }
+        if (const auto in = gate->input.find(requester); in != gate->input.end())
+          fresh = std::chrono::duration<double>(std::chrono::steady_clock::now() - in->second)
+                      .count() <= OpenGate::kInputWindow;
+      }
+      if (requester.empty() || !who.holds)
+        throw se::dsl_error("PermissionError",
+                            name + ": a mounted document opens no applications and reads no other "
+                                   "document's meta: without request.open "
+                                   "(docs/roadmap/ARIADNE_SHELL.md 4.12)");
+      // A link, or a document within its own reach, a relative one against its own place.
+      const std::string target = request_uri(*uri, who.base);
+      std::string refusal;
+      if (!is_link(target))
+        refusal = sandbox_uri_refusal(scope_principal(*app_ptr, requester), target, who.base);
+      if (refusal.empty() && !info && !fresh)
+        refusal = "dropped: the shell takes a request to open a document only within a second of "
+                  "the requester's own input (a click, a key or a link in its window)";
+      se::async_work work;
+      work.start = [gate, requester, target, from, info, refusal,
+                    fin = host.make_finisher()](const std::shared_ptr<se::async_call> &call) {
+        auto settled = std::make_shared<std::atomic<bool>>(false);
+        if (!refusal.empty()) {
+          settled->store(true);
+          se::value_t value = info ? se::make_dict({{"ok", se::value_t(false)},
+                                                    {"kind", se::value_t(std::string())},
+                                                    {"error", se::value_t(refusal)}})
+                                   : se::make_dict({{"opened", se::value_t(false)},
+                                                    {"kind", se::value_t(std::string())},
+                                                    {"error", se::value_t(refusal)}});
+          if (call->settle(std::move(value), nullptr))
+            fin.finish(call);
+          return;
+        }
+        call->on_cancel([settled] { settled->store(true); });
+        std::lock_guard<std::mutex> lock(gate->m);
+        gate->queue.push_back({info, requester, target, from, call, fin, settled});
+      };
+      return work;
+    };
+  };
+  se::register_async_fn(env, host, "app-open", verb(false), io);
+  se::register_async_fn(env, host, "app-info", verb(true), io);
 }
 
 void Runtime::Impl::publish_command_line(const std::string &sub, const Widget &wrapper) {
@@ -9193,7 +10255,8 @@ void Runtime::Impl::emit_app_settings(const Widget &w) {
 //                               without AS one is made from the URI's name, and an entry already
 //                               open on the same URI is returned as it is
 //   (app-close AS)              remove the entry; #t when there was one
-// A mounted document's programs get an error: opening others needs a grant (4.12 request.open).
+// A mounted document's programs get an error from these; its (app-open) and (app-info) are bound
+// over them by bind_open_verbs, which its shell answers under request.open (4.12, SH14).
 void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env,
                                      const std::string &scope) const {
   namespace se = cvc::state_exec;
@@ -9587,6 +10650,13 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
             pending.push_back(t);
         answer(scope, pending, verb == "ask-allow");
       }
+      return true;
+    }
+    // ARIADNE_SHELL.md 4.12 (SH14) the sheet's Allow, Open without them, Cancel and Always trust
+    // this publisher, for the document it holds back.
+    if (verb == "sheet-allow" || verb == "sheet-without" || verb == "sheet-cancel" ||
+        verb == "sheet-trust") {
+      answer_sheet(scope, verb.substr(6));
       return true;
     }
     // ... and a token ticked or unticked in the Permissions window:
@@ -10132,6 +11202,8 @@ Runtime::Impl::~Impl() {
   // Host thread, outside a pump: the kills below would race a worker on the group, and its
   // destruction abort. Refused in every build, before anything is touched.
   refuse_if_held(app, group_.get(), "tearing down the document at '" + prefix + "'");
+  for (const auto &ag : action_groups_) // S3d: its action groups too
+    refuse_if_held(app, ag->group.get(), "tearing down the document at '" + prefix + "'");
   // Teardown (S1.10, S1-Q8), each step catching and logging what it throws. First close anything
   // the document left open (a (stream-open) with no (stream-close)), while the app, its state tree
   // and the document's scheduler are still alive: each owned resource's destructor runs here
@@ -10152,13 +11224,29 @@ Runtime::Impl::~Impl() {
   } catch (const std::exception &e) {
     teardown_note("tearing down", "finding its scheduler", e.what());
   }
+  // With action groups (S3d), the pool's kill_owner first, once (td 4.5): every process of the
+  // owner in every group, each group's kill acknowledged before the contexts go. Refused inside a
+  // pump (std::logic_error): each group's own kill below does it then.
+  if (!action_groups_.empty()) {
+    try {
+      if (cvc::exec_pool *pool = app.exec_pool_probe())
+        pool->kill_owner(owner_);
+    } catch (const std::exception &e) {
+      teardown_note("tearing down", "killing its processes in every group", e.what());
+    }
+  }
   if (sched)
     kill_and_reap(*sched, "tearing down");
-  // Last the group, which the app's frames stop pumping first: its own teardown (S1.5) kills and
-  // reaps whatever is left, before channel_policy_ and doc_scope_ go, which its processes'
-  // contexts point at; then any retired group, waiting for its kernels as a teardown does. Both
-  // catch and log what they throw.
+  for (const auto &ag : action_groups_)
+    kill_and_reap(ag->group->sched(), "tearing down");
+  // Last the groups, which the app's frames stop pumping first: each one's own teardown (S1.5)
+  // kills and reaps whatever is left, before channel_policy_ and doc_scope_ go, which its
+  // processes' contexts point at; the action groups, then the document's; then any retired group,
+  // waiting for its kernels as a teardown does. Each catches and logs what it throws.
+  for (const auto &ag : action_groups_)
+    ag->frame_handle.reset();
   frame_handle_.reset();
+  action_groups_.clear();
   group_.reset();
   retired_groups_.clear();
   // ARIADNE_SHELL.md 4.12 its mounts' principals, which the app keeps by scope, once none of their
@@ -10211,6 +11299,8 @@ std::vector<int> Runtime::Impl::own_pids() const {
     pids.insert(pids.end(), ac->children.begin(), ac->children.end());
   }
   pids.insert(pids.end(), spawned_children_.begin(), spawned_children_.end());
+  for (const auto &ag : action_groups_)
+    pids.insert(pids.end(), ag->children.begin(), ag->children.end());
   for (const Resident *r : {&tick_resident_, &key_resident_, &pointer_resident_, &signal_resident_})
     if (r->pid >= 0)
       pids.push_back(r->pid);
@@ -10224,9 +11314,52 @@ cvc::state_exec::async_scheduler &Runtime::Impl::current_sched() {
   return group_ ? group_->sched() : app.exec_scheduler();
 }
 
+cvc::state_exec::exec_group *
+Runtime::Impl::group_for(const cvc::state_exec::scheduler_base *sched) const {
+  if (!sched)
+    return nullptr;
+  if (group_ && sched == &group_->sched())
+    return group_.get();
+  for (const auto &ag : action_groups_)
+    if (sched == &ag->group->sched())
+      return ag->group.get();
+  return nullptr;
+}
+
+std::vector<int> &Runtime::Impl::children_in(cvc::state_exec::exec_group *group) {
+  for (const auto &ag : action_groups_)
+    if (group && group == ag->group.get())
+      return ag->children;
+  return spawned_children_;
+}
+
+cvc::state_exec::exec_group *Runtime::Impl::place_action(const std::string &scope) {
+  if (action_groups_.empty() || !scope_principal(app, scope).local())
+    return nullptr;
+  for (const auto &[sub, slot] : mount_slots_)
+    if (path_under(scope, sub))
+      return nullptr;
+  ActionGroup *best = nullptr;
+  std::size_t fewest = 0;
+  for (const auto &ag : action_groups_) {
+    const cvc::state_exec::async_scheduler *const s = &ag->group->sched();
+    std::size_t live = 0;
+    for (const auto &[pid, ac] : live_actions_)
+      live += ac && !ac->ended && ac->ictx.sched == s ? 1 : 0;
+    if (!best || live < fewest) {
+      best = ag.get();
+      fewest = live;
+    }
+  }
+  return best->group.get();
+}
+
 bool Runtime::Impl::nothing_running() const {
   if (!live_actions_.empty() || !spawned_children_.empty())
     return false;
+  for (const auto &ag : action_groups_)
+    if (!ag->children.empty())
+      return false;
   for (const Resident *r : {&tick_resident_, &key_resident_, &pointer_resident_, &signal_resident_})
     if (r->pid >= 0)
       return false;
@@ -10269,7 +11402,14 @@ void Runtime::Impl::ensure_placement(bool submitting) {
   }
   const se::group_affinity affinity =
       host_affinity ? se::group_affinity::host : se::group_affinity::any;
-  const bool stays = reason.empty() ? group_ && group_->opts().affinity == affinity : !group_;
+  // S3d (S3-Q11): an `any` group gets the action groups the setting asks for; a `host` one none.
+  const std::size_t actions_wanted =
+      reason.empty() && affinity == se::group_affinity::any
+          ? static_cast<std::size_t>(parallel_actions_on(cvc::state::instance(app)))
+          : 0;
+  const bool stays = reason.empty() ? group_ && group_->opts().affinity == affinity &&
+                                          action_groups_.size() == actions_wanted
+                                    : !group_;
   if (!stays) {
     // Where its programs and streams were (null: nothing ran yet).
     se::async_scheduler *const from = group_            ? &group_->sched()
@@ -10278,11 +11418,17 @@ void Runtime::Impl::ensure_placement(bool submitting) {
     // A move kills and reaps on the group a worker may be pumping, and takes the group away: host
     // thread, outside a pump. Refused in every build, before the kills, while a pump holds it.
     refuse_if_held(app, group_.get(), "moving the document at '" + prefix + "'");
+    for (const auto &ag : action_groups_)
+      refuse_if_held(app, ag->group.get(), "moving the document at '" + prefix + "'");
     // What an earlier document runs, killed and reaped where it runs.
     std::vector<std::shared_ptr<ActionContext>> taken = move_out();
     std::unique_ptr<se::exec_group> old_group = std::move(group_);
-    frame_handle_.reset(); // the app's frames stop pumping the old group now
-    if (!old_group)        // group 0's contexts stay with the Runtime (m5)
+    std::vector<std::unique_ptr<ActionGroup>> old_actions = std::move(action_groups_);
+    action_groups_.clear();
+    frame_handle_.reset(); // the app's frames stop pumping the old groups now
+    for (const auto &ag : old_actions)
+      ag->frame_handle.reset();
+    if (!old_group) // group 0's contexts stay with the Runtime (m5)
       retired_contexts_.insert(retired_contexts_.end(), std::make_move_iterator(taken.begin()),
                                std::make_move_iterator(taken.end()));
     if (reason.empty()) {
@@ -10296,9 +11442,33 @@ void Runtime::Impl::ensure_placement(bool submitting) {
         // row 23): the constructor registers it with the app's router, so a message sent on one
         // from another group comes here.
         o.channel_prefixes = {prefix};
+        // With action groups (S3d), one host family: their programs step at once and write one
+        // subtree, so a host_proxied body of any of them (a raw tree walk, a raw pointer into
+        // the document scope) runs only while none of them steps (td 4.9; exec_pool.h).
+        const std::shared_ptr<const void> family =
+            actions_wanted > 0 ? std::make_shared<const int>(0) : nullptr;
+        o.host_family = family;
         group_ = std::make_unique<se::exec_group>(std::move(o));
         frame_handle_ = app.register_frame_group(*group_);
+        // Its action groups (S3d): its options with no prefix, so the prefix's home stays group_,
+        // and not islands, so a `/` key reaches group 0. Frame groups too.
+        for (std::size_t i = 0; i < actions_wanted; ++i) {
+          se::exec_group::options a;
+          a.name = owner_ + "/actions." + std::to_string(i);
+          a.owner = owner_;
+          a.affinity = affinity;
+          a.app = &app;
+          a.island = false;
+          a.host_family = family;
+          auto ag = std::make_unique<ActionGroup>();
+          ag->group = std::make_unique<se::exec_group>(std::move(a));
+          ag->frame_handle = app.register_frame_group(*ag->group);
+          action_groups_.push_back(std::move(ag));
+        }
       } catch (const std::exception &e) {
+        for (const auto &ag : action_groups_)
+          ag->frame_handle.reset();
+        action_groups_.clear();
         frame_handle_.reset();
         group_.reset();
         reason = std::string("its group could not be made: ") + e.what();
@@ -10309,8 +11479,10 @@ void Runtime::Impl::ensure_placement(bool submitting) {
     // naming the old place.
     if (from) {
       try {
-        retarget_document_streams(&doc_scope_, from,
-                                  group_ ? &group_->sched() : &app.exec_scheduler());
+        se::async_scheduler *const to = group_ ? &group_->sched() : &app.exec_scheduler();
+        retarget_document_streams(&doc_scope_, from, to);
+        for (const auto &ag : old_actions) // and those its actions opened in an action group (S3d)
+          retarget_document_streams(&doc_scope_, &ag->group->sched(), to);
       } catch (const std::exception &e) {
         teardown_note("moving", "re-pointing its streams (they are closed)", e.what());
         try {
@@ -10321,12 +11493,16 @@ void Runtime::Impl::ensure_placement(bool submitting) {
         }
       }
     }
-    // The old group is retired, with the contexts taken from it, until its kernels end (m1). It
-    // leaves the router now, after the new group registered the prefix (S2b): nothing pumps it,
-    // so the messages and waits it is the home of go to the new home.
+    // The old group is retired, with the contexts taken from it and its action groups, until their
+    // kernels end (m1). Each leaves the router now, after the new group registered the prefix
+    // (S2b): nothing pumps them, so the messages and waits the old group is the home of go to the
+    // new home, and what an action group holds goes to its keys' homes.
     if (old_group) {
       retire_from_router(*old_group);
-      retired_groups_.push_back(RetiredGroup{std::move(old_group), std::move(taken)});
+      for (const auto &ag : old_actions)
+        retire_from_router(*ag->group);
+      retired_groups_.push_back(
+          RetiredGroup{std::move(old_group), std::move(taken), std::move(old_actions)});
     }
   }
   // Why a document stays in group 0 is logged when the reason changes (a new document's, or a
@@ -10355,6 +11531,8 @@ std::vector<std::shared_ptr<Runtime::Impl::ActionContext>> Runtime::Impl::move_o
   if (!sched)
     return taken; // nothing ran yet
   kill_and_reap(*sched, "moving");
+  for (const auto &ag : action_groups_) // S3d: and in its action groups
+    kill_and_reap(ag->group->sched(), "moving");
   // Its records go; their contexts go with the place they ran in (the caller keeps them), for a
   // process a failed kill left there.
   for (auto &[pid, ac] : live_actions_) {
@@ -10364,6 +11542,8 @@ std::vector<std::shared_ptr<Runtime::Impl::ActionContext>> Runtime::Impl::move_o
   }
   live_actions_.clear();
   spawned_children_.clear();
+  for (const auto &ag : action_groups_)
+    ag->children.clear();
   for (Resident *r : {&tick_resident_, &key_resident_, &pointer_resident_, &signal_resident_}) {
     if (r->ctx)
       taken.push_back(r->ctx);
@@ -10380,7 +11560,12 @@ std::vector<std::shared_ptr<Runtime::Impl::ActionContext>> Runtime::Impl::move_o
 
 void Runtime::Impl::destroy_idle_retired_groups() {
   std::erase_if(retired_groups_, [](const RetiredGroup &r) {
-    return !r.group || r.group->host().in_flight() == 0; // its kernels have ended: it goes now
+    if (r.group && r.group->host().in_flight() != 0)
+      return false;
+    for (const auto &ag : r.action_groups) // S3d: its action groups' kernels too
+      if (ag->group && ag->group->host().in_flight() != 0)
+        return false;
+    return true; // its kernels have ended: it goes now
   });
 }
 
@@ -10585,10 +11770,15 @@ Runtime::Impl::program_has(cvc::state_exec::exec_group *group,
 
 std::shared_ptr<Runtime::Impl::ActionContext>
 Runtime::Impl::make_action_context(const std::string &scope_prefix,
-                                   std::optional<double> lock_default_timeout) {
+                                   std::optional<double> lock_default_timeout,
+                                   cvc::state_exec::exec_group *in) {
   namespace se = cvc::state_exec;
-  ensure_placement(/*submitting=*/true);
-  se::exec_group *const group = group_.get();
+  // Not again when `in` is given: submit_action placed the document and chose `in` from it, and a
+  // second decision (a provider registered meanwhile) could retire `in` (S3d.R3a m3).
+  if (!in)
+    ensure_placement(/*submitting=*/true);
+  assert(!in || (group_for(&in->sched()) == in && in != group_.get()));
+  se::exec_group *const group = in ? in : group_.get();
   se::async_scheduler &sched = group ? group->sched() : app.exec_scheduler();
   if (!group)
     used_scheduler_ = true;
@@ -10755,6 +11945,9 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
       }
       return inspect(args);
     });
+  // A pid its own scheduler does not have answers #f, as an unknown pid does (S3d, S3-Q11): the
+  // core verb would post it to whatever group the directory has it in for the Runtime's owner,
+  // which every action group shares.
   for (const char *verb : {"kill", "pause", "resume"})
     if (se::native_fn fn = core_fn(verb))
       se::builtins::register_fn(env, verb, [fn, c, mine, not_mine, verb](se::call_args args) {
@@ -10762,7 +11955,9 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
         if (n && c->sched) {
           const std::optional<se::process_info> p =
               c->sched->get_process_info(static_cast<int>(*n));
-          if (p && !mine(*p))
+          if (!p)
+            return se::value_t(false);
+          if (!mine(*p))
             throw not_mine(verb, *n);
         }
         return fn(args);
@@ -10783,6 +11978,14 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
         }
         return fn(args);
       });
+  // No spawn-isolated (threaded Stage 3, S3-Q11): its child would run in another group, outside
+  // the cap above and the process verbs' own scheduler. Bound before the intrinsic exists, so a
+  // core name of that name never reaches a sandboxed program.
+  se::builtins::register_fn(env, "spawn-isolated", [principal](se::call_args) -> se::value_t {
+    throw se::dsl_error("PermissionError", "spawn-isolated: not allowed in a sandbox (" +
+                                               principal + "; ARIADNE_SHELL.md 4.12)");
+  });
+  denied.insert("spawn-isolated");
   // Its channels: its own tick and its own calls' replies of the runtime's '#' ones, and no
   // '/'-global (state_exec channel_policy::sandbox).
   auto policy = std::make_shared<se::channel_policy>(channel_policy_);
@@ -10816,6 +12019,7 @@ void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &e
     bind_backend_verbs(env);
     bind_notify_verbs(env, notify);
     bind_mount_verbs(env, notify.scope); // ARIADNE_SHELL.md 4.2 (app-open), (app-close)
+    bind_open_verbs(env, host, notify.scope);
     return;
   }
   const se::environment_ptr scratch = se::environment::extend(env);
@@ -10828,6 +12032,10 @@ void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &e
     else
       env->set(name, std::move(value));
   }
+  // ARIADNE_SHELL.md 4.12 (SH14) a mounted document's (app-open) and (app-info), which its shell
+  // answers under request.open, over bind_mount_verbs' (which raise for a mount): async, so bound
+  // as they are, as (file-pick) is, in every group.
+  bind_open_verbs(env, host, notify.scope);
 }
 
 void Runtime::Impl::bind_backend_verbs(
@@ -11469,12 +12677,15 @@ Runtime::Impl::spawn_child(const cvc::state_exec::intrinsics_context &parent,
   ac->scope = parent.root_path;
   ac->notify = std::move(notify); // its parent's: mount_names is the host thread's
   ac->held = std::move(held);     // ... and its grants, for the same reason
-  se::exec_group *const group = group_ && parent.sched == &group_->sched() ? group_.get() : nullptr;
+  // The document's group its parent runs in, an action group included (S3d); null: group 0.
+  se::exec_group *const group = group_for(parent.sched);
   finish_context(*ac, group);
-  // A child it forks shares `ac`, which the fork's process keeps alive too (process::keep_alive).
-  ac->ictx.on_child = [this](int pid) { spawned_children_.push_back(pid); };
-  // Recorded so the drain reaps it once it finishes: its process keeps `ac` alive.
-  return se::spawn_setup{ac->env, ac, [this](int pid) { spawned_children_.push_back(pid); }};
+  // Recorded where it runs (S3d: two groups' steps run at once, each writes its own list), so the
+  // drain reaps it once it finishes: its process keeps `ac` alive. A child it forks shares `ac`,
+  // which the fork's process keeps alive too (process::keep_alive).
+  std::vector<int> *const record = &children_in(group);
+  ac->ictx.on_child = [record](int pid) { record->push_back(pid); };
+  return se::spawn_setup{ac->env, ac, [record](int pid) { record->push_back(pid); }};
 }
 
 void Runtime::Impl::submit_action(const QueuedAction &action) {
@@ -11489,9 +12700,13 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   try {
     cvc::state &root = cvc::state::instance(app);
     const uint64_t max_bytes = action_max_memory(root);
+    // Placed first (a move retires the action groups), then put in an action group or the
+    // document's group (S3d, S3-Q11: place_action).
+    ensure_placement(/*submitting=*/true);
+    se::exec_group *const in = place_action(action_prefix); // null: the document's group
     std::shared_ptr<ActionContext> ac =
-        make_action_context(action_prefix, action_lock_timeout(root));
-    se::async_scheduler &sched = current_sched(); // the document's: its group's, else group 0's
+        make_action_context(action_prefix, action_lock_timeout(root), in);
+    se::async_scheduler &sched = in ? in->sched() : current_sched(); // ... else group 0's
     // A child it spawns runs in the document's scope with the action's lock default.
     ac->ictx.spawn_context = [this, notify = ac->notify,
                               held = ac->held](const se::intrinsics_context &parent) {
@@ -11608,9 +12823,12 @@ void Runtime::Impl::pump_frame() {
   token.reset(); // not held across the document's group's pump
   // An isolated document's group, one pump through the app's pool, as exec_pump_frame() would
   // pump it: a host with one Runtime that opts in may keep calling drain() (td 4.12). Its pump
-  // drains, wakes the frame-waiters and runs a slice of the same budget.
+  // drains, wakes the frame-waiters and runs a slice of the same budget. Its action groups (S3d)
+  // in the same call, as exec_pump_frame lists them.
   if (group_) {
-    se::exec_group *const groups[] = {group_.get()};
+    std::vector<se::exec_group *> groups{group_.get()};
+    for (const auto &ag : action_groups_)
+      groups.push_back(ag->group.get());
     app.exec_pool().pump_all(groups, se::pump_budget{kPumpMaxSteps, kPumpMaxSeconds},
                              std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
   }
@@ -11620,19 +12838,21 @@ void Runtime::Impl::sweep_actions(cvc::state_exec::async_scheduler &sched) {
   namespace se = cvc::state_exec;
   // Sweep: a finished process is reaped (nothing reads its result), a killed or failed one is
   // reported, and a still-parked one is kept for a later frame. A run_program one's caller is told
-  // how it ended instead.
-  const auto reap_ended = [&](int pid, const char *what, const std::string &script = std::string(),
+  // how it ended instead. Each on the scheduler it runs on (S3d): an action's and its forks' are
+  // its context's, an action group's children are its, the rest are `sched`'s (the document's).
+  const auto reap_ended = [&](se::async_scheduler &on, int pid, const char *what,
+                              const std::string &script = std::string(),
                               const std::function<void(const std::string &)> &done = {}) {
-    const auto info = sched.get_process_info(pid);
+    const auto info = on.get_process_info(pid);
     if (info && !se::is_finished(info->status))
       return false; // ready/running/waiting — still in flight (e.g. parked on await/msg-recv)
     if (done) {     // run_program: its caller reports it
       std::string how;
       if (info && info->status == se::process_status::killed)
-        how = "did not complete: " + sched.get_exit_error(pid).value_or("killed");
+        how = "did not complete: " + on.get_exit_error(pid).value_or("killed");
       else if (info && info->status == se::process_status::failed)
         how = "failed: " + failure_report(info->exit_exception, info->exit_error);
-      sched.reap(pid);
+      on.reap(pid);
       done(how);
       return true;
     }
@@ -11640,22 +12860,24 @@ void Runtime::Impl::sweep_actions(cvc::state_exec::async_scheduler &sched) {
       // The exit error says why: a syntax error (scripts are read inside the process), a runtime
       // error or a resource limit.
       warn_once(std::string("ari: on: ") + what + " did not complete: " +
-                sched.get_exit_error(pid).value_or("killed") + program_tag(script));
+                on.get_exit_error(pid).value_or("killed") + program_tag(script));
     else if (info && info->status == se::process_status::failed)
       // An exception the program didn't catch: its class, message and where it was raised.
       warn_once(std::string("ari: on: ") + what + " failed: " +
                 failure_report(info->exit_exception, info->exit_error) + program_tag(script));
-    sched.reap(pid);
+    on.reap(pid);
     return true;
   };
   sweeping_actions_ = true;
   for (auto it = live_actions_.begin(); it != live_actions_.end();) {
     ActionContext &ac = *it->second;
+    se::exec_group *const in = group_for(ac.ictx.sched);
+    se::async_scheduler &where = in ? in->sched() : sched;
     if (!ac.ended)
-      ac.ended = reap_ended(it->first, "action program", ac.script, ac.done);
+      ac.ended = reap_ended(where, it->first, "action program", ac.script, ac.done);
     // The children it forked share its context, so the context stays until they end too.
     std::erase_if(ac.children,
-                  [&](int pid) { return reap_ended(pid, "forked program", ac.script); });
+                  [&](int pid) { return reap_ended(where, pid, "forked program", ac.script); });
     if (ac.ended && ac.children.empty())
       it = live_actions_.erase(it);
     else
@@ -11667,7 +12889,11 @@ void Runtime::Impl::sweep_actions(cvc::state_exec::async_scheduler &sched) {
   started_in_sweep_.clear();
   // Spawned children, and what they and the residents fork: a finished one's process would keep
   // its context (an environment with every intrinsic) for the app's life.
-  std::erase_if(spawned_children_, [&](int pid) { return reap_ended(pid, "spawned program"); });
+  std::erase_if(spawned_children_,
+                [&](int pid) { return reap_ended(sched, pid, "spawned program"); });
+  for (const auto &ag : action_groups_)
+    std::erase_if(ag->children,
+                  [&](int pid) { return reap_ended(ag->group->sched(), pid, "spawned program"); });
   // A resident never finishes on its own, so one that was killed or failed is reported and
   // restarted (retire_if_stopped).
   retire_if_stopped(sched, tick_resident_, "on_tick:", tick_channel());
@@ -11808,6 +13034,7 @@ void Runtime::Impl::ensure_mount_tick(const std::string &sub_prefix, const Widge
   t.channel = owner_ + "#tick@" + sub_prefix;
   t.repeat = emitting_repeat_;
   t.instance = emitting_instance_;
+  t.key = emitting_key_;
   ensure_resident(t.channel, t.body, t.resident, sub_prefix, t.functions);
 }
 
@@ -11846,14 +13073,26 @@ void Runtime::Impl::drop_mount_ticks() {
   }
 }
 
-void Runtime::Impl::sweep_repeated_ticks(const Widget *tmpl, int count) {
+void Runtime::Impl::sweep_repeated_ticks(const Widget *tmpl, const RepeatInstances &live) {
   for (auto it = mount_ticks_.begin(); it != mount_ticks_.end();) {
-    if (it->second.repeat == tmpl && it->second.instance >= count) {
+    if (it->second.repeat == tmpl && !live.has(it->second.instance, it->second.key)) {
       stop_resident(it->second.resident);
       it = mount_ticks_.erase(it);
     } else {
       ++it;
     }
+  }
+  // A repeated mount's instances it no longer has (a site the user removed): made again if the
+  // child comes back. Its state, under its sub-prefix, stays, as a quit application's does.
+  for (auto it = mount_instances_.lower_bound({tmpl, std::string()});
+       it != mount_instances_.end() && it->first.first == tmpl;) {
+    int index = -1;
+    if (!live.keyed)
+      index = std::atoi(it->first.second.c_str());
+    if (!live.has(index, it->first.second))
+      it = mount_instances_.erase(it);
+    else
+      ++it;
   }
 }
 
@@ -12310,6 +13549,7 @@ bool Runtime::run_program_in_mount(const std::string &as, std::string script,
     a.event = std::move(script);
     a.prefix = sub;
     a.done = std::move(done);
+    a.input = false; // a host's program, not the user's input (ARIADNE_SHELL.md 4.12)
     if (slot.wrapper->functions)
       a.functions = slot.wrapper->functions->prelude;
     m_->queued_events.push_back(std::move(a));
@@ -12440,12 +13680,17 @@ void Runtime::drain_begin() {
   // a mounted application holds the token for, each queued as an action in its mount.
   m.take_app_requests();
   m.route_mount_input();
+  m.pump_open_requests(); // ARIADNE_SHELL.md 4.12 (SH14) what request.open's verbs asked since
   m.pump_saves(); // §5.29 the saves asked for since, and the steps of those under way
   if (m.images) // §5.11: a build without threads loads its pictures here, a step per drain
     m.images->pump();
   std::vector<Impl::QueuedAction> events;
   events.swap(m.queued_events);
   for (const Impl::QueuedAction &a : events) {
+    // ARIADNE_SHELL.md 4.12 (SH14) the user's own input to an application (a click, a key, a link
+    // in its window): a request.open from it counts for a second after.
+    if (!a.done && a.input)
+      m.note_input(a.prefix);
     // A program action (`on:` starting with '(', like a computed `bind:`/`tooltip:`) runs through
     // state_exec — the north-star lane: a flag toggle or reset is pure .ari, no C++ handler.
     if (a.done || is_expr(a.event)) { // a program on: (whitespace-tolerant, like a computed bind:)
@@ -12517,18 +13762,31 @@ void Runtime::require_host_thread(const std::string &why) {
 
 cvc::state_exec::exec_group *Runtime::current_group() const { return m_->group_.get(); }
 
+std::vector<cvc::state_exec::exec_group *> Runtime::action_groups() const {
+  std::vector<cvc::state_exec::exec_group *> out;
+  for (const auto &ag : m_->action_groups_)
+    out.push_back(ag->group.get());
+  return out;
+}
+
 std::size_t Runtime::retired_calls_in_flight() const {
   std::size_t n = 0;
-  for (const Impl::RetiredGroup &r : m_->retired_groups_)
+  for (const Impl::RetiredGroup &r : m_->retired_groups_) {
     if (r.group)
       n += r.group->host().in_flight();
+    for (const auto &ag : r.action_groups) // S3d: its action groups'
+      n += ag->group->host().in_flight();
+  }
   return n;
 }
 
 void Runtime::wait_retired_calls() {
-  for (Impl::RetiredGroup &r : m_->retired_groups_)
+  for (Impl::RetiredGroup &r : m_->retired_groups_) {
     if (r.group)
       r.group->host().wait_idle();
+    for (const auto &ag : r.action_groups) // S3d: its action groups'
+      ag->group->host().wait_idle();
+  }
 }
 
 void Runtime::set_document_programs(std::vector<std::string> programs) {
@@ -12549,6 +13807,25 @@ cvc::state_exec::document_scope &Runtime::document_scope() { return m_->doc_scop
 // ---- on-demand mounts (docs/roadmap/ARIADNE_SHELL.md 4.2) ----
 
 void Runtime::set_mount_loader(MountLoader loader) { m_->mount_loader_ = std::move(loader); }
+
+void Runtime::set_link_prober(LinkProber prober) { m_->link_prober_ = std::move(prober); }
+
+std::vector<Runtime::KeptApp> Runtime::kept_apps() const {
+  std::vector<std::pair<std::uint64_t, KeptApp>> open;
+  for (const auto &[sub, slot] : m_->mount_slots_)
+    if (slot.wrapper && !slot.keep_principal.empty())
+      open.emplace_back(slot.opened, m_->kept_app(sub, slot, true));
+  std::stable_sort(open.begin(), open.end(),
+                   [](const auto &a, const auto &b) { return a.first < b.first; });
+  std::vector<KeptApp> out;
+  for (auto &[at, k] : open)
+    out.push_back(std::move(k));
+  return out;
+}
+
+void Runtime::set_app_opening(std::function<void(const KeptApp &)> fn) {
+  m_->app_opening_ = std::move(fn);
+}
 
 std::vector<Runtime::MountState> Runtime::mounts() const {
   std::vector<MountState> out;
