@@ -110,7 +110,9 @@ const ORIGIN = `http://127.0.0.1:${server.address().port}`;
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'arigl-web-download-'));
 const chrome = spawn(CHROME, [
   '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
-  '--no-first-run', '--no-default-browser-check', '--no-sandbox', 'about:blank'],
+  '--no-first-run', '--no-default-browser-check', '--no-sandbox',
+  // Chrome 158-159's renderer SIGSEGV on a JSPI stack: see arigl_web_smoke.mjs's startChrome.
+  '--enable-features=StackScanMaxFramePointerToStackEndGap', 'about:blank'],
   {stdio: ['ignore', 'ignore', 'pipe']});
 const devtools = await new Promise((resolve, reject) => {
   let err = '';

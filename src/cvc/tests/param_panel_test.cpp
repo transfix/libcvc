@@ -44,10 +44,12 @@
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/mol/blur.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/mol/view.h>
 #include <cvc/state/state.h>
 #include <cvc/volume/class_surfaces.h>
 #include <cvc/volume/contour_tree_params.h>
 #include <cvc/volume/gradient_vector_diffusion_params.h>
+#include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/seed_generators_params.h>
 #include <cvc/volume/segmentation_params.h>
@@ -189,6 +191,8 @@ std::vector<table_panel> shipped_panels() {
             "inc/cvc/geometry/pocket_tunnel_params.h", ""),
       PANEL(cvc::secondary_params, "secondary_structures", "secondary_structures",
             "Secondary structures", "inc/cvc/geometry/secondary_structures_params.h", ""),
+      PANEL(cvc::material_params, "material_classes", "materials", "Material classes",
+            "inc/cvc/volume/material_classes.h", ""),
       PANEL(cvc::tight_cocone_params, "tight_cocone", "tight_cocone.params", "Tight Cocone",
             "inc/cvc/geometry/tight_cocone_params.h", ""),
       PANEL(cvc::volume_filter_params, "volume_filter", "volume_filter", "Volume filter",
@@ -199,6 +203,9 @@ std::vector<table_panel> shipped_panels() {
             ""),
       PANEL(cvc::mol::molecule_read_params, "molecule_read", "molecule_read", "Molecule reading",
             "inc/cvc/mol/molecule.h", ""),
+      PANEL(cvc::mol::view_params, "molecule_view", "graphics.root.children.molecule",
+            "Molecule view", "inc/cvc/mol/view.h",
+            "molecule's style, color_by and other view keys"),
       PANEL(cvc::contour_read_params, "contour_read", "graphics.root.children.contours.tiler.read",
             "Contour reading", "inc/cvc/geometry/contours.h", "contour_lab's tiler.read.*"),
       PANEL(cvc::contour_component, "contour_component",
