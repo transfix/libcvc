@@ -1393,6 +1393,18 @@ request, colours by curvature, geodesic distance or an eigenfunction, and skelet
 `<node>.mesh_ops.*`. Its surface is tagged `surface` and its skeleton's children `skeleton`, so a
 view can show either. libigl builds only. **Guide:** §5.4.
 
+#### `type: molecule`
+
+**Schema:** `$defs/n_molecule`.
+
+A molecule the app holds, drawn as ball-and-stick, spacefill, sticks or a cartoon. `source:` names
+it: `{data}` a dataset the `molecule` decoder read, `{state}` or `{node}`. A `source: {file}` warns,
+since the node reads no file. Its props seed `<node>.*`, a key per view parameter and `spheres`,
+and it keeps `<node>.chains.<i>.visible` per chain. A parameter out of range or not one of its
+choices is an error in `<node>.status`, and what was drawn stays until it is fixed. It publishes
+the molecule at `<node>.molecule`. A pick on it reports the atom it meets, or on its sticks or
+cartoon the nearest atom. **Guide:** §5.4.
+
 #### `type: nav_swarm`
 
 **Schema:** `$defs/n_nav_swarm`.
