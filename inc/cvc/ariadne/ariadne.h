@@ -523,6 +523,26 @@ public:
   // document's requires: against the host too; AppRuntime gives one. With none, none mounts.
   using MountLoader = std::function<MountResult(const MountRequest &)>;
   void set_mount_loader(MountLoader loader);
+  // ARIADNE_SHELL.md 4.12 (SH14) what a link names, for a mounted document's (app-open URI) under
+  // request.open and its (app-info URI): asked on the frame thread, again each frame while it is
+  // `pending` (the host fetches it off the frame, as a link mounts: entry is fetched). `kind` is
+  // ari, aria or other (not an Ariadne document: nothing is opened); `error` says why it could not
+  // be known or would not open. For app-info, the rest: where its fetched set's entry document is
+  // (read for its meta:, nothing run), its origin, whether its pin held, its signature and
+  // publisher, and its set's size. AppRuntime gives one; with none, a link's kind is its extension.
+  struct LinkProbe {
+    bool pending = false;
+    std::string kind;
+    std::string error;
+    std::string entry;  // the fetched set's document, absolute ("" when not fetched)
+    std::string origin; // https://host[:port]
+    bool pinned = false;
+    std::string signature; // aria_signed_name: unsigned, verified, retired, unbound...
+    std::string publisher;
+    std::uint64_t bytes = 0;
+  };
+  using LinkProber = std::function<LinkProbe(const std::string &uri)>;
+  void set_link_prober(LinkProber prober);
   // A mount's frame budget (4.11): the steps and the seconds its processes may use in a frame and
   // the bytes they may hold, counted over every process whose scope is under the mount (0: none).
   struct MountBudget {
