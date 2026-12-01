@@ -10450,7 +10450,10 @@ A capture is made repeatable by:
   result not drawn yet), more frames until it is done, then 4 more with none in flight so the
   windows show what it published. A node type says so through `RealizedScene::pending_work`, a
   probe per node (mesh_lab registers one: its skeleton, its colour jobs; contour_lab one: its
-  tile). The skeleton and contour tiler goldens wait for their runs this way;
+  tile). The skeleton and contour tiler goldens wait for their runs this way. A job the
+  document's own program started (`(<op>-start ...)`, a sliced task with no node to probe) is
+  work in flight too, while `cvc::sliced_jobs_running` counts it: the material_classes golden
+  waits for its classifier so;
 - where the scene has `volren` nodes, more frames until each shows a finished raycast.
 
 The test then renders one more frame and requires it to be identical, so a UI that is still
