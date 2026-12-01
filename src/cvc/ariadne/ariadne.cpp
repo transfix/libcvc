@@ -12979,8 +12979,9 @@ std::vector<std::string> Runtime::program_names() const {
   return {m_->names.begin(), m_->names.end()};
 }
 
-void Runtime::set_scene_capable(bool on) { m_->scene_capable = on; }
+void Runtime::set_scene_capable(bool on) { m_->scene_capable = m_->mount_scenes = on; }
 void Runtime::set_mount_scenes(bool on) { m_->mount_scenes = on; }
+bool Runtime::mount_scenes() const { return m_->mount_scenes; }
 bool Runtime::main_window_shows_scene() {
   if (!m_->front_scene().empty())
     return false; // ARIADNE_SHELL.md 4.4 an application's scene is in front: one scene, never two

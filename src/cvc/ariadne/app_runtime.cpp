@@ -1479,7 +1479,7 @@ MountResult AppRuntime::load_mount_checked(const MountRequest &rq) {
   // naming gl.scene, as a static load of it would warn that the scene is ignored. So does a host
   // whose adapter draws only its document's own scene (arigl --terminal: SceneAdapter::
   // draws_mounts).
-  if (r.has_scene && !(rt_.has("gl.scene") && scene_ && scene_->draws_mounts())) {
+  if (r.has_scene && !(rt_.has("gl.scene") && rt_.mount_scenes())) {
     const std::string prefix = "this host does not provide what it requires: ";
     const std::string what = rt_.has("gl.scene")
                                  ? "a mounted scene (its scene:; this host draws only its own)"

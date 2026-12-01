@@ -3,8 +3,8 @@
 // the deferred action drain, cvc::state read/seed/commit, bind-path resolution, and
 // the §3.0.3b grid dispatch.
 
-#include "local_http_server.h"  // localhost origins for the net host tests
-#include "local_ws_server.h"    // a localhost WebSocket server for the ws-* verb tests
+#include "local_http_server.h" // localhost origins for the net host tests
+#include "local_ws_server.h"   // a localhost WebSocket server for the ws-* verb tests
 #include "stub_oidc_provider.h" // a stub OpenID Provider for the sign-in tests
 
 #include <algorithm>
@@ -32,10 +32,10 @@
 #include <cvc/ariadne/uri_http_cache.h>    // the app's HTTP cache: the http_cache window's Clear
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
-#include <cvc/core/async_task.h> // launch_pool_task generalization test
-#include <cvc/core/exec_pool.h>  // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
-#include <cvc/core/notify.h>     // §5.24 the notification feed and the tray's bell
-#include <cvc/core/scene_clocks.h>
+#include <cvc/core/async_task.h>    // launch_pool_task generalization test
+#include <cvc/core/exec_pool.h>     // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
+#include <cvc/core/notify.h>        // §5.24 the notification feed and the tray's bell
+#include <cvc/core/scene_clocks.h>  // SH3: a mounted scene's own clock
 #include <cvc/core/server_clock.h>  // §5.22 the relay's time in the clock's tooltip
 #include <cvc/core/thread_pool.h>   // item 2: full type for app.computePool().parallel_for
 #include <cvc/image/image.h>        // SH10: the icons a menu item draws
@@ -45,7 +45,7 @@
 #include <cvc/net/http_client.h>    // §13.8: swap the transport for a fake in the http-get test
 #include <cvc/net/net_policy.h>     // the ws-* verb tests' policy
 #include <cvc/net/ws_client.h>      // have_ws_backend()
-#include <cvc/physics/backend.h>
+#include <cvc/physics/backend.h>    // backend_available: the mounted worlds' tests need Jolt
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>      // register_async_fn on app.exec_async_host()
 #include <cvc/state/state_exec/async_scheduler.h> // exec_scheduler().post_message end-to-end test
@@ -15158,6 +15158,23 @@ root:
   fs::remove_all(dir);
 }
 
+// Whether this build runs under ThreadSanitizer. The mounted worlds' tests step a Jolt world on
+// Jolt's own job threads, in libJolt, which is not built with TSan: TSan cannot see that library's
+// synchronization and reports its temp allocator as racing. The sanitizer lanes leave Jolt's
+// worlds out (ariadne_scene_world_test is not among their suites), and so do these two tests.
+#if defined(__SANITIZE_THREAD__)
+#define CVC_RUNTIME_TEST_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define CVC_RUNTIME_TEST_TSAN 1
+#endif
+#endif
+#if defined(CVC_RUNTIME_TEST_TSAN)
+constexpr bool kUnderTsan = true;
+#else
+constexpr bool kUnderTsan = false;
+#endif
+
 // ARIADNE_WORLDS.md section 14 ("Headless first") for a mounted scene: on a host that draws no
 // scene (ari), a load:'s scene is not drawn but its world runs, on a clock of its own at its
 // sub-prefix (ARIADNE_SHELL.md 4.4), as the document's own world does there. A load: that holds in
@@ -15165,6 +15182,8 @@ root:
 TEST(AriadneMounts, AHostThatDrawsNoSceneRunsAMountedScenesWorld) {
   if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
     GTEST_SKIP() << "no Jolt in this build";
+  if (kUnderTsan)
+    GTEST_SKIP() << "Jolt's job threads are not instrumented for TSan (see kUnderTsan)";
   const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_headless_world";
   fs::remove_all(dir);
   write_doc(dir, "fall.ari", R"(meta: { name: Fall, min_libcvc: "0.0.0" }
@@ -15228,6 +15247,8 @@ root:
 TEST(AriadneMounts, AMountedDocumentsWorldBlockSpawnsItsVehicles) {
   if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
     GTEST_SKIP() << "no Jolt in this build";
+  if (kUnderTsan)
+    GTEST_SKIP() << "Jolt's job threads are not instrumented for TSan (see kUnderTsan)";
   const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_world_block";
   fs::remove_all(dir);
   write_doc(dir, "cars.ari", R"(meta: { name: Cars, min_libcvc: "0.0.0" }
