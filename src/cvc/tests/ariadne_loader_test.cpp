@@ -8165,8 +8165,9 @@ TEST(AriadneComponents, VolumeFiltersComponentLoadsClean) {
         << fn << " comes with the import";
 }
 
-// The volume filters demo: the CT as a data: entry on three volume_slice planes, the Filters
-// window over it, and a slice view.
+// The volume filters demo: the CT as a data: entry, its original item on the Before plane and its
+// volume on the After plane and three 3D planes, the Filters window over it, the Before and after
+// window and a 3D view.
 TEST(AriadneComponents, VolumeFiltersDemoLoadsClean) {
   SKIP_WITHOUT_YAML();
   namespace fs = std::filesystem;
@@ -8181,13 +8182,16 @@ TEST(AriadneComponents, VolumeFiltersDemoLoadsClean) {
   ASSERT_TRUE(r.ok) << r.error;
   for (const std::string &w : r.warnings)
     EXPECT_NE(w.find("'viewport' has no registered handler"), std::string::npos) << w;
-  ASSERT_EQ(r.scene.nodes.size(), 3u);
+  ASSERT_EQ(r.scene.nodes.size(), 5u);
   for (const auto &n : r.scene.nodes) {
     EXPECT_EQ(n.type, "volume_slice");
     EXPECT_EQ(n.source_data, "ct");
+    // Only the Before plane views the original item; the rest view the volume filters replace.
+    EXPECT_EQ(n.source_item, n.id == "before_c" ? "original" : "") << n.id;
   }
   EXPECT_NE(find(r.root, Kind::Window, "Filters"), nullptr);
-  EXPECT_NE(find(r.root, Kind::Window, "Slice"), nullptr);
+  EXPECT_NE(find(r.root, Kind::Window, "Before and after"), nullptr);
+  EXPECT_NE(find(r.root, Kind::Window, "3D"), nullptr);
 }
 
 // The volume_render demo: one volume_render node on a data: entry, a Renderer combo bound to its
