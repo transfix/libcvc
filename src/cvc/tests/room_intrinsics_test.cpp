@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cvc/ariadne/bind.h> // resolve_bind: where the client's seeds go
 #include <cvc/ariadne/conference/room_intrinsics.h>
 #include <cvc/ariadne/conference/room_net.h>
 #include <cvc/ariadne/conference/room_rungs.h>
@@ -59,6 +60,38 @@ std::size_t publish_drained(cvc::state_transport_inproc &tp, cvc::state_cluster_
 }
 
 } // namespace
+
+// A conference client's room and display name come from its environment, which arigl-web's page
+// fills from its URL, so they reach the document's state as values (seed_client_state) whatever
+// they hold: a quote, a parenthesis or a backslash is kept as it is, and nothing in them runs.
+TEST(RoomIntrinsics, ClientSeedsAreWrittenAsValues) {
+  cvc::app app;
+  const std::string prefix = "ui.docs.conf";
+  conf::client_seed seed;
+  seed.self = "x\") (state-set \"ran\" \"1\") (\"";
+  seed.room = "r\\\" (state-set \"ran\" \"2\")";
+  seed.pid = "x_____ab12cd";
+  seed.synthetic_cam = true;
+  conf::seed_client_state(app, prefix, seed);
+  const auto at = [&](const std::string &key) {
+    cvc::state *n =
+        cvc::state::instance(app).findDescendant(cvc::ariadne::resolve_bind(prefix, key));
+    return n ? n->value() : std::string("<unset>");
+  };
+  EXPECT_EQ(at("conf.self"), seed.self);
+  EXPECT_EQ(at("conf.room"), seed.room);
+  EXPECT_EQ(at("self.pid"), seed.pid);
+  EXPECT_EQ(at("cam_synthetic"), "1");
+  EXPECT_EQ(at("peer.count"), "0");
+  for (const char *device :
+       {"cam.want_device", "mic.want_device", "cam.cur_device", "mic.cur_device"})
+    EXPECT_EQ(at(device), "") << device;
+  EXPECT_EQ(at("ran"), "<unset>"); // nothing ran
+  // Without the synthetic camera, its flag is "0".
+  seed.synthetic_cam = false;
+  conf::seed_client_state(app, prefix, seed);
+  EXPECT_EQ(at("cam_synthetic"), "0");
+}
 
 // The model works standalone (no cluster): a join writes a participant subtree that the roster
 // reads back in pid order, and a leave retracts it.

@@ -88,7 +88,7 @@
 #include <cvc/ariadne/host_signals.h>
 #include <cvc/ariadne/host_warnings.h>
 #include <cvc/ariadne/keys.h>   // split_keys, MouseControls
-#include <cvc/ariadne/loader.h> // run_init — seed conf.room / conf.self before the first tick
+#include <cvc/ariadne/loader.h> // load_string, LoadResult
 #include <cvc/ariadne/media_player.h> // §5.13 the play policy (--media-play)
 #include <cvc/ariadne/stream/stream_view.h>
 #include <cvc/ariadne/tvision_backend.h>
@@ -111,7 +111,7 @@
 #include <cvc/ariadne/conference/avatar_panel.h>    // the Avatar window: settings, energy, ledger
 #include <cvc/ariadne/conference/room_aoi.h>        // the relay's AOI params -> peers' audio gain
 #include <cvc/ariadne/conference/room_calls.h>      // room-call: the relay's functions
-#include <cvc/ariadne/conference/room_intrinsics.h> // room_join, room_reassert (after a reconnect)
+#include <cvc/ariadne/conference/room_intrinsics.h> // seed_client_state, room_join, room_reassert
 #include <cvc/ariadne/conference/room_lane.h>       // the fast lane (CVC_ARIADNE_LANE=1)
 #include <cvc/ariadne/conference/room_net.h>        // our link quality + voice activity to the room
 #include <cvc/ariadne/conference/voice_monitor.h>   // the Audio window: jitter buffers
@@ -1219,28 +1219,18 @@ struct ConferenceSession {
     // hardware-free MJPEG test pattern instead of the real camera, so the conference — peer video
     // included — can be exercised in a browser with no camera.
     const char *synthEnv = std::getenv("CVC_ARIADNE_SYNTHETIC_CAM");
-    const std::string synth = (synthEnv && *synthEnv && std::string(synthEnv) != "0") ? "1" : "0";
-    std::vector<std::string> ce;
-    ari::run_init(
-        app, prefix,
-        "(state-set \"conf.room\" \"" + room + "\") (state-set \"conf.self\" \"" + self +
-            "\") (state-set \"cam_synthetic\" \"" + synth + "\") (state-set \"self.pid\" \"" +
-            nodeId +
-            // Seed peer.count to a valid integer BEFORE the first render, so the roster's
-            // `repeat: (state-get "peer.count")` never evaluates an empty node on frame 0
-            // (which warns "did not yield an integer" until the first on_tick sets it).
-            "\") (state-set \"peer.count\" \"0\")"
-            // Seed the device-selection fields to EMPTY STRINGS. state-get on an UNSET node
-            // returns nil, not "", so the real-camera on_tick guard (= cam.want_device "")
-            // was false before the host first populated it, running the device-switch body
-            // and evaluating (int nil) — which THROWS and permanently kills the on_tick
-            // resident, so the roster never builds (synthetic skips that block, so it was
-            // only ever broken for real cameras). With "" seeded the guard is correct.
-            " (state-set \"cam.want_device\" \"\") (state-set \"mic.want_device\" \"\")"
-            " (state-set \"cam.cur_device\" \"\") (state-set \"mic.cur_device\" \"\")",
-        &ce);
-    for (const std::string &e : ce)
-      std::fprintf(stderr, "arigl: conference init: %s\n", e.c_str());
+    // What the document reads about this client: the room, the display name, the node id, the
+    // synthetic flag, peer.count as an integer before the roster's first repeat:, and the device
+    // fields as "" (the real-camera on_tick compares them with "", and state-get on an unset node
+    // is nil, whose (int nil) would kill that resident). Written as values, not as an init:
+    // program: the room and the name come from the environment, which arigl-web's page fills from
+    // its URL.
+    cvc::ariadne::conference::client_seed seed;
+    seed.room = room;
+    seed.self = self;
+    seed.pid = nodeId;
+    seed.synthetic_cam = synthEnv && *synthEnv && std::string(synthEnv) != "0";
+    cvc::ariadne::conference::seed_client_state(app, prefix, seed);
     // NOTE: device enumeration is deferred to pump() (see devices_enumerated_), NOT done here —
     // on single-threaded wasm, SDL camera/audio device queries before the Asyncify event loop runs
     // block/stall and hang startup.

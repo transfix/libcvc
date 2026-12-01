@@ -628,6 +628,63 @@ root:
   EXPECT_EQ(open("req2", req), "open") << error("req2");
 }
 
+// A bare-name action (§7.5) from a sandboxed mount reaches a host handler (Runtime::on) only as the
+// verb of that name would: granted by name (the entry's verbs:). The Runtime's own events (its
+// windows' and the bell's) are not a mount's to name at all. The shell's own reach both.
+TEST_F(MountFixture, ABareNameReachesAHostHandlerOnlyWhenGranted) {
+  int quits = 0;
+  art->on("quit", [&] { ++quits; });
+  const fs::path doc =
+      write_file(dir, "apps/bare.ari", R"(meta: { name: Bare, min_libcvc: "0.0.0" }
+root:
+  - text: hi
+)");
+  ASSERT_EQ(open("bare", doc), "open") << error("bare");
+  const auto frames = [&](int n) {
+    for (int i = 0; i < n; ++i) {
+      rt().render();
+      rt().drain();
+    }
+  };
+  // The bell's Mark all read, from the mount: refused, and nothing is marked read.
+  cvc::notification n;
+  n.text = "kept unread";
+  const std::uint64_t id = cvc::notify(app, std::move(n));
+  const auto is_read = [&] {
+    for (const cvc::notification_entry &e : cvc::notifications(app))
+      if (e.id == id)
+        return e.read;
+    return true;
+  };
+  ASSERT_FALSE(is_read());
+  ASSERT_TRUE(rt().run_program_in_mount("bare", std::string(1, '\x1F') + "notify.read_all", {}));
+  frames(3);
+  EXPECT_FALSE(is_read());
+  const std::vector<std::string> warned = art->take_warnings();
+  EXPECT_TRUE(std::any_of(warned.begin(), warned.end(), [](const std::string &w) {
+    return contains(w, "names one of the Runtime's own events");
+  })) << "the refusal is named";
+  // From the shell's own scope it is the bell's.
+  rt().run_program(std::string(1, '\x1F') + "notify.read_all", {});
+  frames(3);
+  EXPECT_TRUE(is_read());
+  // `quit` from the mount, not granted: refused, named on the feed.
+  ASSERT_TRUE(rt().run_program_in_mount("bare", "quit", {}));
+  frames(3);
+  EXPECT_EQ(quits, 0);
+  EXPECT_TRUE(posted(app, "quit: a sandboxed document"));
+  // From the shell's own scope it runs.
+  rt().run_program("quit", {});
+  frames(3);
+  EXPECT_EQ(quits, 1);
+  // Granted by name (the entry's verbs:), a mount's reaches it too.
+  cvc::state::instance(app)("ui.shell.apps.granted.verbs").value("quit");
+  ASSERT_EQ(open("granted", doc), "open") << error("granted");
+  ASSERT_TRUE(rt().run_program_in_mount("granted", "quit", {}));
+  frames(3);
+  EXPECT_EQ(quits, 2);
+}
+
 TEST_F(MountFixture, AMountInsideASandboxedOneReadsOnlyWhatItMay) {
   write_file(dir, "secret.ari", R"(meta: { name: Secret, min_libcvc: "0.0.0" }
 root:

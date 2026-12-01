@@ -10609,6 +10609,31 @@ TEST(AriadneAppRuntime, KeysWindowListsTheDocumentsAndTheHostsKeys) {
   EXPECT_TRUE(mb.saw("text_line:No keys to change here."));
 }
 
+// A binding's Change names it in the capture as its id is, whatever the id holds: the button's
+// program quotes it, so a quote or a backslash in it is kept and nothing in it runs.
+TEST(AriadneAppRuntime, KeysWindowChangeKeepsTheIdAsItIs) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  MockBackend mb;
+  AppRuntime art(app, "ui.docs.q");
+  art.set_backend(mb);
+  const std::string id = "say \\\"hi\" (state-set \"ran\" 1)";
+  art.set_host_keys({{id, "Odd", "", {}, "", "/odd.keys"}});
+  art.load(write_doc("keys_window_q.ari", "meta: {min_libcvc: 3.4.0}\n"
+                                          "root:\n"
+                                          "  - text: hi\n"));
+  auto &st = cvc::state::instance(app);
+  st("ui.docs.q.tree.ariadne_keys.open").value(1);
+  art.runtime().render();
+  mb.button_click = true;
+  art.runtime().render();
+  mb.button_click = false;
+  art.drain();
+  EXPECT_EQ(st("ui.docs.q.tree.ariadne_keys.capture").value(), id);
+  EXPECT_EQ(st.findDescendant("ui.docs.q.ran"), nullptr) << "nothing in the id ran";
+}
+
 // A binding the host reads a gamepad for (KeyBinding::pad_path) has a gamepad column beside its
 // keys, seeded with its defaults, and a Change of its own: the next gamepad input pressed
 // (post_pad_press) is its new one. Keys go on waiting, and Escape keeps the old one; a gamepad
