@@ -16,6 +16,7 @@
 #include <cvc/state/state_exec/stdlib.h>
 #include <exception>
 #include <iterator>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -3249,10 +3250,24 @@ void async_scheduler::apply_spawn(posted_process &pp) {
     refuse_spawn(pp, "owner_reaped"); // pool.kill_owner's rounds are on (S3-Q10)
     return;
   }
+  // A child that can't be made (its script doesn't parse) is the poster's error, not this group's
+  // (R3-mid D-1): refused, its placed and on_end telling the poster, and the drain goes on. No
+  // memory keeps the throw rule (process_threw).
   const submit_settings *set = nullptr;
-  process_ptr child = make_submitted(pp.pid, pp.opts, set);
+  process_ptr child;
+  try {
+    child = make_submitted(pp.pid, pp.opts, set);
+    child->state = evaluator_.create_state(pp.script, pp.opts.env, set->parse);
+  } catch (const std::bad_alloc &) {
+    throw;
+  } catch (const std::exception &e) {
+    refuse_spawn(pp, e.what());
+    return;
+  } catch (...) {
+    refuse_spawn(pp, "internal error");
+    return;
+  }
   process &proc = *child;
-  proc.state = evaluator_.create_state(pp.script, pp.opts.env, set->parse);
   proc.state.data_step_nodes = set->data_step_nodes;
   proc.state.stats.start();
   // CVC_EXEC_VERIFY (S3-Q15): a movable child is isolated as it is made.

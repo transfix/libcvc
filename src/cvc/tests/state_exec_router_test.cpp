@@ -4479,10 +4479,12 @@ TEST(MovesT, ASpawnEntryQueuedAtADestroyedGroupIsRefused) {
   EXPECT_FALSE(w.dir().find(pid));
 }
 
-// A spawn entry that throws as it is made (a script read at submit, with a syntax error) is
-// refused, never dropped: the throw rule's drain throws, and the entry is counted as refused, not
-// as dropped. One behind an entry that throws is put back, and the next drain makes it.
-TEST(MovesT, ASpawnEntryThatThrowsIsRefusedAndOneBehindAThrowIsKept) {
+// A spawn entry whose child can't be made (a script read at submit, with a syntax error) is
+// refused, never dropped, and the drain goes on (R3-mid D-1: the error is the poster's, not the
+// group's): placed and on_end hear it with the parser's message, and the entry behind it is made
+// in the same drain. One behind an entry that throws (the throw rule) is put back, and the next
+// drain makes it.
+TEST(MovesT, ASpawnEntryThatCannotBeMadeIsRefusedAndOneBehindAThrowIsKept) {
   se::async_scheduler sched; // parse_options{}: a script is read at submit
   t3_log log;
   se::execute_options o;
@@ -4490,13 +4492,22 @@ TEST(MovesT, ASpawnEntryThatThrowsIsRefusedAndOneBehindAThrowIsKept) {
   auto bad = t3_spawn(5001, "(+ 1", o);
   bad->placed = log.on_placed();
   ASSERT_TRUE(sched.post_process(std::move(bad)));
-  EXPECT_THROW(sched.drain_ingress(), std::exception);
-  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{5001, false}}));
+  auto next = t3_spawn(5003, "(+ 2 3)");
+  next->placed = log.on_placed();
+  ASSERT_TRUE(sched.post_process(std::move(next)));
+  EXPECT_NO_THROW(sched.drain_ingress());
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{5001, false}, {5003, true}}));
   ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_EQ(std::get<0>(log.ended[0]), 5001);
+  EXPECT_EQ(std::get<1>(log.ended[0]), se::process_status::killed);
   EXPECT_NE(std::get<2>(log.ended[0]), "");
+  EXPECT_NE(std::get<2>(log.ended[0]), "internal error"); // the parser's message
   EXPECT_EQ(sched.move_counters().spawn_refused, 1u);
+  EXPECT_EQ(sched.move_counters().spawned, 1u);
   EXPECT_EQ(sched.ingress_counters().throw_dropped, 0u);
-  EXPECT_EQ(sched.live_processes(), 0u);
+  EXPECT_EQ(sched.live_processes(), 1u);
+  sched.sync_run();
+  EXPECT_EQ(t3_int(sched, 5003), 5);
 
   ASSERT_TRUE(sched.post_control(
       -1, query([](se::scheduler_base &) { throw std::runtime_error("the query threw"); })));
@@ -4504,12 +4515,47 @@ TEST(MovesT, ASpawnEntryThatThrowsIsRefusedAndOneBehindAThrowIsKept) {
   kept->placed = log.on_placed();
   ASSERT_TRUE(sched.post_process(std::move(kept)));
   EXPECT_THROW(sched.drain_ingress(), std::runtime_error);
-  EXPECT_EQ(log.placed.size(), 1u); // not yet: put back
+  EXPECT_EQ(log.placed.size(), 2u); // not yet: put back
   EXPECT_TRUE(sched.has_pending_ingress());
   sched.drain_ingress();
   EXPECT_EQ(log.placed.back(), std::make_pair(5002, true));
   sched.sync_run();
   EXPECT_EQ(t3_int(sched, 5002), 42);
+}
+
+// A spawn entry whose script doesn't parse, posted to a group a pool pumps, costs the group
+// nothing (R3-mid D-1): its pump does not fail, and the process already running there runs on to
+// its result. (Before the fix the drain rethrew the parse error, the pump failed, and the pool
+// killed every process in the group with "internal error", GR-12.)
+TEST(MovesT, ABadSpawnEntryLeavesAPoolPumpedGroupRunning) {
+  t3_world w;
+  t3_log log;
+  const int running = w.b->execute(std::string(
+      "(begin (set s 0) (set i 0) (while (< i 2000) (set s (+ s i)) (set i (+ i 1))) s)"));
+  const int drawn = w.draw();
+  w.dir().add(drawn, w.b->route(), "");
+  auto bad = t3_spawn(drawn, "(+ 1");
+  bad->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(bad)));
+  se::exec_group *const g = w.b.get();
+  const auto pump = [&] {
+    return w.app.exec_pool().pump_all(std::span<se::exec_group *const>(&g, 1),
+                                      se::pump_budget{200, kT3Inf},
+                                      std::chrono::steady_clock::time_point::max());
+  };
+  EXPECT_TRUE(pump().empty()); // no group failed
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{drawn, false}}));
+  EXPECT_FALSE(w.dir().find(drawn)); // the refusal erased the poster's entry
+  std::optional<se::process_info> p = w.b->sched().get_process_info(running);
+  ASSERT_TRUE(p);
+  EXPECT_FALSE(se::is_finished(p->status)) << "the first pump ran it to its end: raise the loop";
+  for (int i = 0; i < 10000 && !se::is_finished(p->status); ++i) {
+    EXPECT_TRUE(pump().empty());
+    p = w.b->sched().get_process_info(running);
+    ASSERT_TRUE(p);
+  }
+  EXPECT_EQ(p->status, se::process_status::terminated);
+  EXPECT_EQ(t3_int(w.b->sched(), running), 1999000);
 }
 
 // An adopt is taken at its own pid, below the target's newest, in order; its rebind hears the
