@@ -1468,6 +1468,7 @@ struct pycvc_py_conversion {
 %include "pycvc_material_classes.i" // after segmentation.i: it uses _params_from
 %include "pycvc_tiler.i"
 %include "pycvc_volume_slice.i"
+%include "pycvc_volume_filter.i"
 %include "pycvc_volume_grid_contours.i" // before volume_grid.i: its session holds contours
 %include "pycvc_volume_grid.i"
 %include "pycvc_volume_grid_segment.i"
