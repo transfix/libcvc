@@ -931,7 +931,11 @@ data_rule rule_of(const data_object &o) {
 // "signal handler 'x'", "exit_exception", "extra_roots[1]"); then an env's binding or a dict's key
 // is ".name", a list's element "[i]", an env's outer ".(outer)", a closure's scope, body forms and
 // (begin ...) ".(env)", ".(body)[i]" and ".(body)", a generator's scope ".(global_env)" and its
-// state ".(state) " and a root's name: "global_env.acc[3]", "inbox[0].payload".
+// state ".(state) " and a root's name: "global_env.acc[3]", "inbox[0].payload". The roots are
+// seeded in this order, which breaks ties between routes of one length: global_env, result,
+// root_expr, the frames, the macros, the inbox, exit_code, the signal handlers, the saved frames,
+// saved_result, the watch handlers, exit_exception, uncaught, converted, the script's forms. So a
+// scope that is both the global env and frame 0's is named through "global_env".
 class path_finder {
 public:
   explicit path_finder(const void *target) : target_(target) {}
@@ -952,6 +956,7 @@ public:
       value(w.handler, kRoot, "watch handler " + std::to_string(id));
     if (p.exit_exception)
       value(*p.exit_exception, kRoot, "exit_exception");
+    state_extras(p.state, kRoot, "");
     return drain();
   }
 
@@ -1036,16 +1041,20 @@ private:
     env(fr.extra_env, parent, at + " extra_env");
   }
 
-  // state_edges and state_extra_edges, labelled `at` + the field: "" for a process's own state,
-  // ".(state) " for a generator's.
+  // state_edges, labelled `at` + the field ("" for a process's own state, ".(state) " for a
+  // generator's), in the seeding order above.
   void state(const evaluator_state &st, std::size_t parent, const std::string &at) {
-    for (std::size_t i = 0; i < st.stack.size(); ++i)
-      frame(st.stack[i], parent, at + "frame " + std::to_string(i));
+    env(st.global_env, parent, at + "global_env");
     value(st.result, parent, at + "result");
     value(st.root_expr, parent, at + "root_expr");
-    env(st.global_env, parent, at + "global_env");
+    for (std::size_t i = 0; i < st.stack.size(); ++i)
+      frame(st.stack[i], parent, at + "frame " + std::to_string(i));
     for (const auto &[name, macro] : st.user_macros)
       value(macro.second, parent, at + "macro '" + name + "'");
+  }
+
+  // state_extra_edges, labelled as state().
+  void state_extras(const evaluator_state &st, std::size_t parent, const std::string &at) {
     if (st.uncaught)
       value(*st.uncaught, parent, at + "uncaught");
     value(st.converted, parent, at + "converted");
@@ -1091,6 +1100,7 @@ private:
       const auto &g = *static_cast<const generator *>(p);
       env(g.evaluator.global_env(), i, ".(global_env)");
       state(g.state, i, ".(state) ");
+      state_extras(g.state, i, ".(state) ");
       break;
     }
     case node_kind::data:
