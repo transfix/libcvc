@@ -1404,6 +1404,14 @@ if(NOT EMSCRIPTEN)
                                CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY=1)
   endif()
   add_test(NAME cvcgl_ariadne_volume_restyle COMMAND cvcgl_ariadne_volume_restyle)
+  # Two documents' volren raycasts settled frame by frame in six renderers: 4 s on a GPU, 45-81 s
+  # in a Linux Release job (Xvfb, llvmpipe), 159-186 s in a Linux Debug job and 275-296 s in a
+  # macOS Debug one (CI runs of 2026-11-29 and -30). On a slower runner's Linux Debug job (where
+  # cvcgl_ariadne_views ran 58-68 s instead of 31-37 s and cvcgl_volren_node 870-999 s instead of
+  # 347-426 s) it ran past ctest's 300 s on all three attempts, cut off later in the test the
+  # faster the runner: a budget, not a hang. Its own, as cvcgl_ariadne_realize's, so only a real
+  # hang fails.
+  set_tests_properties(cvcgl_ariadne_volume_restyle PROPERTIES TIMEOUT 1200)
 endif()
 
 # A `viewport` widget's view drawn into a texture and shown as an image in its window (§5.18): a
