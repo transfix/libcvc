@@ -1265,17 +1265,20 @@ void pool_state::worker_main(int index, bool p_core, bool place) {
   }
 }
 
+// The caller runs a queued host body or a deferred on_complete while it lives (in_pool_callback).
+struct in_callback_scope {
+  std::atomic<bool> &flag;
+  bool outer;
+  explicit in_callback_scope(std::atomic<bool> &f) : flag(f), outer(f.exchange(true)) {}
+  ~in_callback_scope() { flag.store(outer); }
+};
+
 // Run `fn` (a queued host body or a deferred on_complete) for `group` on the caller (no other
 // thread pumps the group meanwhile; a host body runs in a context with the group's registry and
 // stream), and keep its first exception in `c`.
 void run_for_group(call_state &c, se::exec_group &group, std::function<void()> &fn,
                    std::unique_lock<std::mutex> *lk) noexcept {
-  struct in_callback_scope {
-    std::atomic<bool> &flag;
-    bool outer;
-    explicit in_callback_scope(std::atomic<bool> &f) : flag(f), outer(f.exchange(true)) {}
-    ~in_callback_scope() { flag.store(outer); }
-  } in_callback(c.in_callback);
+  in_callback_scope in_callback(c.in_callback);
   (void)group;
   try {
     fn();
@@ -3372,10 +3375,14 @@ void run_on_host_waiting(exec_pool &pool, state_exec::exec_group &group, std::fu
     call_state &c = *f->call;
     const void *const fam = family_of(f->group);
     std::unique_lock<std::mutex> lk(c.pool->m);
+    // Room for the earlier bodies before the hold, so nothing below throws while it is set and
+    // `done` (which takes the lock) does not yet exist. Only this thread queues for its group.
+    std::vector<std::function<void()>> earlier;
+    earlier.reserve(static_cast<std::size_t>(std::count_if(
+        c.queue.begin(), c.queue.end(), [f](const host_call &q) { return q.e == f; })));
     f->blocked = true; // not stepping while it waits and runs
     c.cv.wait(lk, [&] { return !c.family_body && !family_stepping(c, fam); });
     c.family_body = fam;
-    std::vector<std::function<void()>> earlier;
     for (auto it = c.queue.begin(); it != c.queue.end();) {
       if (it->e == f) {
         earlier.push_back(std::move(it->fn));
@@ -3399,7 +3406,8 @@ void run_on_host_waiting(exec_pool &pool, state_exec::exec_group &group, std::fu
     f->caller_body = true;
     for (std::function<void()> &body : earlier)
       run_for_group(c, *f->group, body, &lk);
-    fn();
+    in_callback_scope in_callback(c.in_callback); // as the earlier bodies; its exception is its
+    fn();                                         // caller's, as at the call below
     return;
   }
   fn();

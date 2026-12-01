@@ -2026,20 +2026,29 @@ TEST(Groups, GR11b_TwoBlockedProxiedCallsInARowOnAWorker) {
   const int uses = target.submit("(+ (apply proxied (list)) (apply proxied (list)))");
   w.pool.set_last_pump_for_test(hold.g(), 1e-3);
   w.pool.set_last_pump_for_test(target.g(), 1e-3);
-  std::atomic<bool> returned{false};
-  std::thread watchdog([&] {
-    for (int i = 0; i < 1200 && !returned.load(); ++i)
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    if (!returned.load()) {
-      std::fprintf(stderr, "GR-11b: pump_all did not return: the second body never ran\n");
-      std::fflush(stderr);
-      std::_Exit(3);
+  struct watchdog { // joined however pump_all leaves
+    std::atomic<bool> returned{false};
+    std::thread t;
+    watchdog()
+        : t([this] {
+            for (int i = 0; i < 1200 && !returned.load(); ++i)
+              std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!returned.load()) {
+              std::fprintf(stderr, "GR-11b: pump_all did not return: the second body never ran\n");
+              std::fflush(stderr);
+              std::_Exit(3);
+            }
+          }) {}
+    ~watchdog() {
+      returned.store(true);
+      t.join();
     }
-  });
-  w.pool.pump_all(std::vector<exec_group *>{&hold.g(), &target.g()}, steps_only(100000),
-                  clock_type::now() + std::chrono::hours(1));
-  returned.store(true);
-  watchdog.join();
+  };
+  {
+    watchdog guard;
+    w.pool.pump_all(std::vector<exec_group *>{&hold.g(), &target.g()}, steps_only(100000),
+                    clock_type::now() + std::chrono::hours(1));
+  }
   EXPECT_NE(pumped_on, std::this_thread::get_id()) << "the group was pumped on the caller";
   EXPECT_EQ(target.outcome(uses), "14");
   EXPECT_FALSE(slow.armed->load()) << "the first body's closure was not destroyed slowly";

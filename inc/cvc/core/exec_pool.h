@@ -168,7 +168,8 @@ public:
   // - the caller runs a queued `fn` once no other thread pumps the group: the group's pump has
   //   ended, or its worker waits for a body it queued (run_on_host_waiting); `fn` runs with the
   //   group's registry and stream bound. A parked process so resumes at its group's next pump,
-  //   never within the pump that parked it;
+  //   or at its next step when the body runs while its group's pump is held (a blocked worker's
+  //   earlier bodies; the caller's, below);
   // - Stage 3 (S3d): for a group of a host family (exec_group::options::host_family), "no other
   //   thread pumps the group" holds for every group of the family, and no group of the family
   //   starts a pump while one of its bodies runs; the caller pumping such a group queues its body
