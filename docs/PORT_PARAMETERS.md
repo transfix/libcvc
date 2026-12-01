@@ -47,6 +47,7 @@ state key take it. An empty string default prints as two backticks.
 | [`grid_contour_object`](#grid_contour_object) | [`volume_grid_contours.h`](../inc/cvc/volume/volume_grid_contours.h) | volume_grid's `grid.objects.<i>.*` rows, `grid-contours.object`, `pycvc.grid_contour_object` |
 | [`pocket_tunnel_params`](#pocket_tunnel_params) | [`pocket_tunnel_params.h`](../inc/cvc/geometry/pocket_tunnel_params.h) | `cvc::pocket_tunnel` and its job (C++ only) |
 | [`secondary_params`](#secondary_params) | [`secondary_structures_params.h`](../inc/cvc/geometry/secondary_structures_params.h) | `cvc::find_secondary_structures` and its job (C++ only) |
+| [`material_params`](#material_params) | [`material_classes.h`](../inc/cvc/volume/material_classes.h) | `cvc::classify_materials` and its job, `cvc materials`, `volume.materials`, `pycvc.material_params` |
 | [`tight_cocone_params`](#tight_cocone_params) | [`tight_cocone_params.h`](../inc/cvc/geometry/tight_cocone_params.h) | `cvc::tight_cocone`, `cvc cocone`, `cocone.tight`, `pycvc.tight_cocone_params`, the tight_cocone component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 
 The shared types' tables (`contour_read_params`, `contour_component`, `point_class_read_params`,
@@ -266,6 +267,28 @@ The shared types' tables (`contour_read_params`, `contour_component`, `point_cla
 | `sheet_max_width` | number | `3` |  | 0 .. 1e+300 | sheets: the thickest polygon drawn |
 | `sheet_min_area` | number | `10` |  | 0 .. 1e+300 | sheets: a component of polygons smaller than this is never a sheet |
 | `sheet_count` | int | `2` |  | 0 .. 1e+09 | sheets: how many of the largest components are the sheets |
+
+## Material classification (EM)
+
+### material_params
+
+| Key | Type | Default | Unit | Range | Description |
+|---|---|---|---|---|---|
+| `classes` | int | `0` |  | 0 .. 255 | the number of materials; 0 finds it from the data, at most max_classes |
+| `max_classes` | int | `12` |  | 2 .. 255 | with classes 0: at most this many materials |
+| `init` | enum: `seeds`, `peaks` | `seeds` |  |  | the initial values: seeds (uniform regions' values, PEDetection's) or peaks (the histogram's) |
+| `mixing` | enum: `per_value`, `global` | `per_value` |  |  | per_value (PEDetection's spatially variant mixture: crisp materials) or global (one weight per class) |
+| `bins` | int | `256` |  | 16 .. 65536 | histogram bins over the values' range |
+| `initial_sigma` | number | `0` | data | 0 ..  | every class's starting width; 0: 34.64/255 of the range, PEDetection's |
+| `iterations` | int | `100` |  | 1 .. 1e+05 | at most this many EM steps |
+| `tolerance` | number | `1e-06` |  | 0 .. 1 | stop when no mean moves and no variance changes by more than this share |
+| `membership` | number | `0.1` |  | 0 .. 1 | a class's member range: the values where its probability is at least this |
+| `separation` | number | `0.5` |  | 0 .. 10 | with classes 0: neighbouring classes closer than this many sigmas, or with no dip in the histogram between them, become one; 0 keeps them all |
+| `seed_stride` | int | `2` | voxel | 1 .. 64 | init seeds: voxels between seed candidates along each axis |
+| `seed_fraction` | number | `0.05` |  | 0 .. 1 | init seeds: the lowest-gradient share of the candidates tested |
+| `roles` | enum: `automatic`, `ct`, `none` | `automatic` |  |  | automatic (CT roles when the values look like HU), ct, or none |
+| `hu_slope` | number | `1` |  |  | roles: HU = value x hu_slope + hu_intercept |
+| `hu_intercept` | number | `0` |  |  | roles: HU = value x hu_slope + hu_intercept |
 
 ## Tight Cocone
 

@@ -39,7 +39,7 @@ def main(argv=None):
 
     host.load(os.path.join(HERE, "hello.ari"))  # its warnings are logged
 
-    if args.mode != "window":  # press the buttons ourselves
+    if args.mode in ("offscreen", "headless"):  # no one to press the buttons: press them ourselves
         host.set("name", "offscreen")
         host.run_program('(state-set "message" (greet (state-get "name")))')
         host.emit("count")  # as the Count button raises it

@@ -44,6 +44,7 @@ set(CVC_PORT_TESTS
   class_surfaces_test
   volume_grid_segment_test
   volume_filter_test
+  volume_material_classes_test
   volume_grid_contours_test
   volume_grid_contour_intrinsics_test
 )
