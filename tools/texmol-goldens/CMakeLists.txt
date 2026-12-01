@@ -100,3 +100,33 @@ if(MSVC)
 else()
   target_compile_options(ses_legacy PRIVATE -w -ffp-contract=off)
 endif()
+
+# f2d_legacy: GOAFileTypes' PQR reader and F2DGenerator with DPG's point grid, F2Dock's input file
+# (cvc::mol::f2d's A/B).
+file(GLOB _goafiletypes "${TEXMOL_DIR}/src/GOAFileTypes/*.cpp")
+add_executable(f2d_legacy f2d_driver.cpp
+  ${_pdbparser}
+  ${_usefulmath}
+  ${_goafiletypes}
+  ${TEXMOL_DIR}/src/Utility/utility.cpp
+  ${TEXMOL_DIR}/src/ByteOrder/ByteSwapping.cpp
+  ${TEXMOL_DIR}/src/ColorManager/Color.cpp
+  ${TEXMOL_DIR}/src/ColorManager/ColorGenerator.cpp
+  ${TEXMOL_DIR}/src/ColorManager/PastelColorGenerator.cpp
+  ${TEXMOL_DIR}/src/SimpleVolumeData/SimpleVolumeData.cpp
+  ${TEXMOL_DIR}/src/Blurmaps/F2dGenerator.cpp
+  ${TEXMOL_DIR}/src/DPG/PG.cpp
+  ${TEXMOL_DIR}/src/DPG/cuckoo.cc)
+target_include_directories(f2d_legacy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shim ${TEXMOL_DIR}/inc)
+if(WIN32)
+  target_compile_definitions(f2d_legacy PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+endif()
+if(MSVC)
+  target_compile_options(f2d_legacy PRIVATE /w /fp:precise)
+  # DPG's cuckoo hashing draws its multipliers from rand(): 15 bits with MSVC, 31 with glibc.
+  # msvc_rand31.h gives 31 bits (see it).
+  set_source_files_properties(${TEXMOL_DIR}/src/DPG/cuckoo.cc PROPERTIES COMPILE_OPTIONS
+                              "/FI${CMAKE_CURRENT_SOURCE_DIR}/msvc_rand31.h")
+else()
+  target_compile_options(f2d_legacy PRIVATE -w -ffp-contract=off)
+endif()

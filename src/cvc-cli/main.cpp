@@ -53,6 +53,8 @@
 #include <cvc/geometry/tiler.h>
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/f2d.h>
+#include <cvc/mol/f2d_io.h>
 #include <cvc/mol/groups.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/ses.h>
@@ -1301,6 +1303,52 @@ static int cmd_mol_ses(cvc::app &app, int argc, char **argv) {
   std::cout << "Wrote a " << field.XDim() << "x" << field.YDim() << "x" << field.ZDim()
             << " SES field of " << m.atoms.size() << " atoms (probe " << ps.value.probe_radius
             << " A) to " << out << "\n";
+  return 0;
+}
+
+static int cmd_mol_f2d(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-f2d - F2Dock's input file from a molecule and its points (cvc::mol::make_f2d, "
+      "TexMol's F2DGenerator)\n\n"
+      "The points file is TexMol's .xyz: a count, then I (an interior atom's centre) or E (a "
+      "skin point), x, y, z and a charge a line. Writes the .f2d and, as TexMol did, the records "
+      "as a PQR beside it (--pqr, else <points minus its extension>_f2d.pqr; any molecule format "
+      "by its extension).\n\n"
+      "Example:\n"
+      "  cvc mol-f2d receptor.pqr receptor.xyz receptor.f2d --role receptor --skin-radius 1.1\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule (a PQR file has the charges)")(
+      "points,p", po::value<std::string>()->required(), "TexMol's points file (.xyz)")(
+      "output,o", po::value<std::string>()->required(),
+      "output .f2d")("pqr", po::value<std::string>(), "the records' molecule file beside it");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::f2d_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("points", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::f2d_params> pf =
+      cvc::params_from_options<cvc::mol::f2d_params>(vm);
+  if (!pf.ok())
+    throw std::runtime_error("cvc mol-f2d: " + pf.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-f2d");
+  const std::string points_path = vm["points"].as<std::string>();
+  const cvc::mol::f2d_points points = cvc::mol::read_f2d_points(app, points_path);
+  const cvc::mol::f2d_molecule f = cvc::mol::make_f2d(m, points, pf.value);
+  const std::string out = vm["output"].as<std::string>();
+  const std::string pqr = vm.count("pqr") ? vm["pqr"].as<std::string>()
+                          : points_path.size() > 4
+                              ? points_path.substr(0, points_path.size() - 4) + "_f2d.pqr"
+                              : points_path + "_f2d.pqr";
+  cvc::mol::write_f2d(app, f, out);
+  cvc::mol::write_molecule(app, f.atoms, pqr);
+  std::cout << "Wrote " << out << " and " << pqr << " (" << f.size() << " records from "
+            << m.atoms.size() << " atoms and " << points.points.size() << " points)\n";
   return 0;
 }
 
@@ -4135,6 +4183,7 @@ static const command_entry commands[] = {
   {"mol-view",       "Molecules",       "a molecule as a mesh: spheres, sticks, cartoon", cmd_mol_view},
   {"mol-blur",       "Molecules",       "a molecule's density as a volume",                cmd_mol_blur},
   {"mol-ses",        "Molecules",       "a molecule's solvent-excluded surface field",     cmd_mol_ses},
+  {"mol-f2d",        "Molecules",       "F2Dock's input file from a molecule and its points", cmd_mol_f2d},
 
   // ── Volume arithmetic ──
   {"add",            "Vol Arithmetic",  "add two volumes element-wise",                   cmd_add},

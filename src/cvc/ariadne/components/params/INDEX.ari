@@ -315,6 +315,20 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::mol::ses_params's widgets with no window: include it in a window"
     args: { keys: "mol_ses" }
+  - component: mol_f2d_panel
+    file: mol_f2d_panel.ari
+    unit: mol_f2d_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::f2d_params as a window"
+    args: { keys: "mol_f2d", title: "F2Dock input", id: mol_f2d_panel }
+  - component: mol_f2d_params
+    file: mol_f2d_panel.ari
+    unit: mol_f2d_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::f2d_params's widgets with no window: include it in a window"
+    args: { keys: "mol_f2d" }
   - component: molecule_read_panel
     file: molecule_read_panel.ari
     unit: molecule_read_panel

@@ -30,6 +30,7 @@ set(CVC_PORT_TESTS
   molecule_intrinsics_test
   blur_test
   ses_test
+  f2d_test
   planar_test
   tiler_test
   tiler_legacy_test
@@ -119,6 +120,8 @@ target_compile_definitions(molecule_view_test PRIVATE
 target_compile_definitions(blur_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 target_compile_definitions(ses_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(f2d_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 
 # port_parameters_doc_test checks docs/PORT_PARAMETERS.md's tables against params_markdown<P>().

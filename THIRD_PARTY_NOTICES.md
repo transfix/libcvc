@@ -1366,6 +1366,8 @@ that users cite the structure's authors.
   field). cvc::mol's blur tests read it.
 - `src/cvc/tests/data/texmol-goldens/blur/1pnx_n*` -- TexMol's blur maps of it (its charges, and
   colours) and its atoms as TexMol held them (`tools/texmol-goldens`).
+- `src/cvc/tests/data/texmol-goldens/f2d/` -- points made from it, and the F2Dock input files
+  TexMol's F2DGenerator wrote from them (`tools/texmol-goldens`).
 
 Source: the Protein Data Bank, https://www.rcsb.org/structure/1PNX, as a PQR file from the CVC
 lab's ribosome data. The file's header asks that PDB2PQR be cited: Dolinsky TJ, Nielsen JE,

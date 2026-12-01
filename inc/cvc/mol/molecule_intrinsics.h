@@ -22,6 +22,13 @@
 //                                    grid), the colour of the atom giving each point the most;
 //                                    params as mol.blur's, with color_by (element, chain,
 //                                    residue, b_factor or structure)
+//   (mol.f2d m points [params])      F2Dock's input (cvc/mol/f2d.h, TexMol's F2DGenerator): a dict,
+//                                    f2d (a cvc::mol::f2d_molecule) and molecule (its records), and
+//                                    the counts records, interior, exterior and skin; points a
+//                                    cvc::mol::f2d_points (a data: entry as f2d_points, or a state
+//                                    path) or a list of ("I" or "E" x y z); params f2d_params'
+//                                    fields (role, skin_radius); at once. data-save writes the f2d
+//                                    as .f2d and the molecule as a PQR
 //   (mol.ses m [params])             its solvent-excluded surface's distance field, a cvc::volume
 //                                    (cvc/mol/ses.h; its isosurface at probe_radius is the SES);
 //                                    params ses_params' fields
