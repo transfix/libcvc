@@ -1087,6 +1087,11 @@ int main(int argc, char **argv) {
     rt.add_component_path(d);
   rt.register_quit(); // on: quit and (quit [code]), e.g. from an on_signal: program
   rt.runtime().set_clock(cmd == "run"); // the tray's clock (§5.22): not in a snapshot's frames
+  // ARIADNE_SHELL.md 4.13 a run keeps what the document's saved: names (a snapshot or a check
+  // reads nothing kept, so it draws the same every time): the owner-only file natively,
+  // localStorage in the browser.
+  if (cmd == "run" && o.saved_settings)
+    rt.set_settings_store(ari::default_settings_store(o.settings_dir));
   std::string relayError;
   const auto relay = join_relay(app, rt, o, /*join=*/cmd != "check", relayError);
   if (!relay) {

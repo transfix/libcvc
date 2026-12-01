@@ -45,6 +45,7 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--credential-store",
                                        "--credential-env",
                                        "--e2ee-store",
+                                       "--settings-dir",
                                        "--settle",
                                        "--timeout",
                                        "--action-time",
@@ -59,7 +60,8 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--relay-room",
                                        "--relay-ca",
                                        "--relay-credential"};
-constexpr const char *kBoolFlags[] = {"--no-mouse", "--ansi", "--net", "--no-browser"};
+constexpr const char *kBoolFlags[] = {"--no-mouse", "--ansi", "--net", "--no-browser",
+                                      "--no-saved-settings"};
 
 bool is_general_flag(const std::string &a) {
   const std::string name = a.substr(0, a.find('='));
@@ -125,6 +127,8 @@ bool apply(const po::option &opt, HostOptions &o) {
     o.net.enabled = true;
   } else if (a == "--no-browser") {
     o.net.oidc.no_browser = true;
+  } else if (a == "--no-saved-settings") {
+    o.saved_settings = false;
   } else if (!is_general_flag(a)) {
     o.extra_flags.push_back(a); // one of the runtime's own
   } else if (a == "--fps" || a == "--width" || a == "--height" || a == "--frames") {
@@ -178,6 +182,12 @@ bool apply(const po::option &opt, HostOptions &o) {
     o.mp4 = value;
   } else if (a == "--log") {
     o.log = value;
+  } else if (a == "--settings-dir") {
+    if (value.empty()) {
+      o.error = "--settings-dir needs a directory";
+      return false;
+    }
+    o.settings_dir = value;
   } else if (a == "--graphics") {
     if (value != "auto" && value != "kitty" && value != "sixel" && value != "iterm" &&
         value != "color" && value != "mono") {
@@ -408,6 +418,9 @@ std::string host_flags_help() {
          "                         browser; unset V supplies nothing)\n"
          "  --e2ee-store S         keep end-to-end encryption keys in S (a name in the user's\n"
          "                         config dir, or a path) for the e2ee-* verbs; not in a browser\n"
+         "  --no-saved-settings    run: keep nothing across runs (a document's saved: block)\n"
+         "  --settings-dir DIR     run: keep a document's saved: settings in DIR, not in the\n"
+         "                         user's config dir (cvc/shell)\n"
          "  --oidc-issuer ISSUER   documents may sign in (oidc-sign-in) with ISSUER only; allows\n"
          "                         its origin (repeatable)\n"
          "  --oidc-client I=ID     sign in to issuer I as client ID, the launcher's registration\n"

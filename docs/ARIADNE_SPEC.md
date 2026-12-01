@@ -618,6 +618,20 @@ Since `init:` runs after it, `init:` reads the seeds and may override them, and 
 a widget's `def:`, which seeds only an unset key. A fragment's `state:` is written at its mount's
 scope, once per mount (§5.2). **Guide:** §5.3.
 
+#### `saved:`
+
+**Schema:** `$defs/document/properties/saved`. **When:** load step 7; written back in start step
+5, after `state:` and before `init:`, by a host that keeps settings.
+
+The state keys, relative to the document's scope, whose leaves a host keeps across runs: a key or
+a list of keys, each a path of segments of letters, digits, `_` and `-`. A host that keeps settings
+(AppRuntime::set_settings_store) writes the kept leaves under those keys back over the `state:`
+seeds, except a key the host set before the load, and keeps what changes; it also keeps, for each
+application the document's `mounts:` open, that application's remembered answers, budget and
+settings pages' values, and writes them back as it opens. A key that is not such a path warns and
+is left out; a reader MUST NOT write back a kept leaf outside the keys. Only the outermost
+document's counts: a fragment's warns and is ignored. **Guide:** §5.31.
+
 #### `init:`
 
 **Schema:** `$defs/program`. **When:** start step 6, and for a fragment when its mount is first

@@ -34,6 +34,9 @@
 //   --credential-store S  keep credentials across runs in S, a name or a path (implies --net)
 //   --credential-env N=V  credential N is the token in environment variable V (repeatable)
 //   --e2ee-store S        keep end-to-end encryption keys in S, a name or a path (implies --net)
+//   --no-saved-settings   run: keep nothing across runs (a document's saved:, saved_settings.h)
+//   --settings-dir DIR    run: keep a document's saved: settings in DIR (default: the user's
+//                         config dir, cvc/shell)
 //   --media-play WHEN     video: / audio: play here: auto (not over SSH), always or never
 //   --exec-policy P       the app scheduler's policy, state_exec.policy: round_robin (the
 //                         default), priority or priority_rr (apply_exec_policy)
@@ -93,6 +96,10 @@ struct HostOptions {
   std::vector<std::pair<std::string, std::string>> images; // --image NAME=FILE, in order
   std::vector<std::pair<std::string, std::string>> sets;   // --set KEY=VALUE, in order
   int cell_w = 0, cell_h = 0;                              // --cell-size; 0 = ask the terminal
+  // --no-saved-settings, --settings-dir DIR: whether `run` keeps a document's saved: settings
+  // across runs (AppRuntime::set_settings_store), and where ("" = the user's config dir).
+  bool saved_settings = true;
+  std::string settings_dir;
   NetHostConfig net;                    // --net, --net-allow, --net-policy, --credential-store
   std::string media_play;               // --media-play auto|always|never; "" = auto (§5.13)
   std::string exec_policy; // --exec-policy round_robin|priority|priority_rr; "" = the app's
