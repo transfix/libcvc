@@ -673,9 +673,8 @@ root:
   EXPECT_EQ(peek(s.app, "ui.shell.includes.app.includes.feed.holds"), "yes");
   put(s.app, "ui.shell.includes.app.includes.feed.link", s.uri("plain.ari"));
   s.click("Open the link");
-  ASSERT_TRUE(pump_until(s.rt(), [&] {
-    return !peek(s.app, "ui.shell.includes.app.includes.feed.opened").empty();
-  }));
+  ASSERT_TRUE(pump_until(
+      s.rt(), [&] { return !peek(s.app, "ui.shell.includes.app.includes.feed.opened").empty(); }));
   EXPECT_EQ(peek(s.app, "ui.shell.includes.app.includes.feed.opened"), "yes")
       << peek(s.app, "ui.shell.includes.app.includes.feed.why");
   ASSERT_TRUE(pump_until(s.rt(), [&] { return s.entry("plain", "status") == "open"; }))

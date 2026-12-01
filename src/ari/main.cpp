@@ -1196,17 +1196,15 @@ int main(int argc, char **argv) {
         if (rt.should_close())
           break;
         int x = -1, y = -1;
-        const auto until =
-            std::chrono::steady_clock::now() + std::chrono::duration<double>(settle);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(settle);
         for (;;) {
           rt.runtime().set_frame_clock(next_frame++ / fps);
           rt.drain();
-          const std::string plain =
-              backend->render_to_string(rt.runtime(), width, o.height, false);
+          const std::string plain = backend->render_to_string(rt.runtime(), width, o.height, false);
           if (find_drawn(plain, text, x, y) || std::chrono::steady_clock::now() >= until) {
             if (x < 0)
-              frame = o.ansi ? backend->render_to_string(rt.runtime(), width, o.height, true)
-                             : plain;
+              frame =
+                  o.ansi ? backend->render_to_string(rt.runtime(), width, o.height, true) : plain;
             break;
           }
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1219,7 +1217,8 @@ int main(int argc, char **argv) {
           return 1;
         }
         const int at = x + (text.size() > 1 ? 1 : 0);
-        backend->feed(rt.runtime(), ari::TermEvent::mouse_event(ari::TermEvent::Mouse::Press, at, y));
+        backend->feed(rt.runtime(),
+                      ari::TermEvent::mouse_event(ari::TermEvent::Mouse::Press, at, y));
         backend->feed(rt.runtime(),
                       ari::TermEvent::mouse_event(ari::TermEvent::Mouse::Release, at, y));
         for (int i = 0; i < 3 && !rt.should_close(); ++i) {
