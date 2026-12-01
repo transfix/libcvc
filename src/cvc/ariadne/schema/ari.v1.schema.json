@@ -3373,6 +3373,10 @@
           "then": {"$ref": "#/$defs/n_mesh_lab"}
         },
         {
+          "if": {"properties": {"type": {"const": "molecule"}}},
+          "then": {"$ref": "#/$defs/n_molecule"}
+        },
+        {
           "if": {"properties": {"type": {"const": "nav_swarm"}}},
           "then": {"$ref": "#/$defs/n_nav_swarm"}
         },
@@ -3422,6 +3426,7 @@
                     "forest_trees",
                     "generated_world",
                     "mesh_lab",
+                    "molecule",
                     "nav_swarm",
                     "ribbon",
                     "stream",
@@ -4347,6 +4352,102 @@
           },
           "patternProperties": {"^x-": true},
           "additionalProperties": false
+        }
+      },
+      "patternProperties": {
+        "^(node|id|type|world|source|material|casts_shadow|frame|tags|transform|fit|visible|on_pick|use|args|volren|volslice|volume|shader|clip|body|children|repeat|label|model|tint)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "n_molecule": {
+      "type": "object",
+      "description": "type: molecule: a molecule the app holds (source: { data } of a data: entry the molecule decoder read, { state: <key> } or { node: <id> }), drawn as the view cvc::mol builds: ball-and-stick, spacefill, sticks or cartoon. Each prop seeds its key under the node while the key is empty; a value out of range or not one of a key's choices is an error the node's status shows, and nothing is drawn until it is fixed (cvcGL molecule_nodes.cpp; inc/cvc/mol/view.h).",
+      "allOf": [{"$ref": "#/$defs/node_custom"}],
+      "properties": {
+        "style": {
+          "enum": ["ball_and_stick", "spacefill", "sticks", "cartoon"],
+          "description": "How it is drawn; default ball_and_stick."
+        },
+        "color_by": {
+          "enum": ["element", "chain", "residue", "b_factor", "structure"],
+          "description": "What colours the atoms; default element."
+        },
+        "atoms": {
+          "enum": ["all", "polymer", "hetero"],
+          "description": "Which atoms are drawn: all, the polymer's (ATOM records) or the rest (HETATM); default all."
+        },
+        "hydrogens": {"$ref": "#/$defs/flag", "description": "Draw hydrogen atoms; default true."},
+        "water": {"$ref": "#/$defs/flag", "description": "Draw water (HOH) residues; default true."},
+        "atom_scale": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 2,
+          "description": "ball_and_stick: a sphere's radius as a fraction of the atom's; default 0.25."
+        },
+        "bond_radius": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 2,
+          "description": "Å: a bond cylinder's radius (sticks: also the joints' spheres); default 0.15."
+        },
+        "bond_tolerance": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2,
+          "description": "Å: how far past the covalent radii's sum two atoms still bond; default 0.45."
+        },
+        "helix_width": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 10,
+          "description": "Å: a cartoon helix's width; default 2.4."
+        },
+        "sheet_width": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 10,
+          "description": "Å: a cartoon strand's width (its arrow 1.6 times that); default 2."
+        },
+        "ribbon_thickness": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 5,
+          "description": "Å: a cartoon helix's and strand's thickness; default 0.5."
+        },
+        "coil_radius": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 5,
+          "description": "Å: a cartoon coil's tube radius; default 0.3."
+        },
+        "subdivisions": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32,
+          "description": "A cartoon's samples between two residues; default 8."
+        },
+        "sides": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 64,
+          "description": "A cartoon's vertices round a cross-section; default 12."
+        },
+        "sphere_detail": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4,
+          "description": "Tessellated spheres: icosahedron subdivisions (0: 20 faces, 1: 80, 2: 320); default 1."
+        },
+        "b_range": {
+          "type": "array",
+          "items": {"type": "number"},
+          "maxItems": 2,
+          "description": "b_factor colours: [blue, red] in Å^2, the first below the second; empty (the default) for the drawn atoms' range."
+        },
+        "spheres": {
+          "enum": ["auto", "impostor", "mesh"],
+          "description": "The spheres as impostors, or tessellated; auto (the default) tessellates them where the impostors' shader can't be built. Another value warns, and auto is used."
         }
       },
       "patternProperties": {
