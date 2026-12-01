@@ -74,8 +74,9 @@ struct random_stream; // stdlib.h
 //   applied while the gate is closing is refused (placed(pid, false)); an adopt applied then is
 //   killed, its on_end called.
 // - A move (control_cmd::kind::move, applied in the source's drain: no process current, no run
-//   open, its token held). Detach, on the source, in order: can_move and check_target; drop a
-//   heap measurement in flight; check_isolated({p}) in counts mode with a census (on `shared`,
+//   open, its token held). Detach, on the source, in order: can_move and check_target (a heap
+//   measurement in flight refuses, as other data work does: dropping and redoing it would add
+//   steps to the moved process); check_isolated({p}) in counts mode with a census (on `shared`,
 //   collect the source's registry once, if anything was tracked since its last collection, and
 //   walk again); end a stale remote wait with its unsubscribe; take it out of the table
 //   (process_table::detach) and its account out of the source's accounts; take_tracking; enter
@@ -98,7 +99,7 @@ enum class move_refusal : std::uint8_t {
   not_ready,      ///< parked, paused, running or ended
   current,        ///< being stepped, or inside a run
   reap_marked,    ///< to be reaped after its step
-  data_work,      ///< deep-data work (or a heap measurement on top of it) in flight
+  data_work,      ///< deep-data work or a heap measurement in flight
   reading,        ///< its script is still being read
   async_call,     ///< an async call in flight (async_calls_ scanned)
   watches,        ///< state watches, or watch events pending, or in a watch handler
