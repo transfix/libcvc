@@ -751,4 +751,48 @@ detail::body_slots *detail::body_slots_of(exec_context &ctx) noexcept {
 
 bool exit_pending_for_test(const cycle_registry &r) { return r.exit_pending; }
 
+std::size_t tracked_since_collection(const cycle_registry &r) { return r.since_last; }
+
+// ---------------------------------------------------------------------------
+// The isolation walk (Stage 3, S3-Q2). S3a.0's stubs: H writes them in S3a.1.
+// ---------------------------------------------------------------------------
+
+struct isolation_census::impl {};
+isolation_census::isolation_census() = default;
+isolation_census::~isolation_census() = default;
+isolation_census::isolation_census(isolation_census &&) noexcept = default;
+isolation_census &isolation_census::operator=(isolation_census &&) noexcept = default;
+std::size_t isolation_census::size() const noexcept { return 0; }
+
+struct moved_tracking::impl {};
+moved_tracking::moved_tracking() = default;
+moved_tracking::~moved_tracking() = default;
+moved_tracking::moved_tracking(moved_tracking &&) noexcept = default;
+moved_tracking &moved_tracking::operator=(moved_tracking &&) noexcept = default;
+std::size_t moved_tracking::size() const noexcept { return 0; }
+
+std::string isolation_report::message() const { return {}; }
+
+isolation_report check_isolated(std::span<const process *const> members,
+                                const isolation_options &opts, isolation_census *out) {
+  (void)members;
+  (void)opts;
+  (void)out;
+  isolation_report r;
+  r.what = isolation_report::verdict::opaque; // refuse until S3a.1
+  r.kind = "unimplemented";
+  return r;
+}
+
+moved_tracking take_tracking(cycle_registry &from, const isolation_census &census) {
+  (void)from;
+  (void)census;
+  return {};
+}
+
+void retrack(cycle_registry &to, moved_tracking &&moved) {
+  (void)to;
+  (void)moved;
+}
+
 } // namespace cvc::state_exec

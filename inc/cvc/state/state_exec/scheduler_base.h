@@ -88,6 +88,11 @@ struct execute_options {
   /// The frame budget the process shares (an Ariadne mount's, docs/roadmap/ARIADNE_SHELL.md
   /// 4.11), or null: see frame_account. The async scheduler keeps it; the sync one ignores it.
   std::shared_ptr<frame_account> account;
+  /// Stage 3 (S3-Q5): process::rebind. Non-null: the process is created movable. The async
+  /// scheduler keeps it; the sync one ignores it (its processes never move).
+  std::function<void(exec_group &)> rebind;
+  /// Stage 3 (S3-Q7): process::on_end, called on every end of the process and on a refusal.
+  std::function<void(const process &)> on_end;
 };
 
 /// Snapshot of a single process for query purposes.
@@ -239,15 +244,19 @@ struct priority_info {
 enum class priority_change { applied, unknown, refused };
 
 class scheduler_base;
+class exec_router; // exec_router.h
+struct move_order; // async_scheduler.h (Stage 3)
 
 /// A command posted to a scheduler from another thread, applied between its steps (td Stage 0's
 /// post_control; gap G-20). L2 has set_priority, and a query (pycvc's between-steps reads); Stage
 /// 0 adds kill, pause, resume and signal, each the direct call's host path, unchecked. Stage 2
 /// (S2b, S2-Q8) adds kill_owner: async_scheduler::kill_owner(owner), its done given true once
 /// applied (a destroyed scheduler refuses it, done(false), rather than dropping it); the pid it is
-/// posted with is not read.
+/// posted with is not read. Stage 3 (S3-Q7) adds move: the async scheduler detaches the pid (-1:
+/// each movable ready process) and posts its adopt to `move->to_handle`; done(true) once an adopt
+/// is posted, done(false) when nothing moved. The sync scheduler refuses it.
 struct control_cmd {
-  enum class kind { set_priority, query, kill, pause, resume, signal, kill_owner };
+  enum class kind { set_priority, query, kill, pause, resume, signal, kill_owner, move };
   kind what = kind::set_priority;
   int value = 0;
   std::function<void(scheduler_base &)> query;
@@ -257,6 +266,8 @@ struct control_cmd {
   /// call returned, or with false from the scheduler's destructor when the command was never
   /// applied. It must not throw, block or take the GIL.
   std::function<void(bool)> done;
+  /// kind::move (Stage 3): where to, and what to call at the target; null for the other kinds.
+  std::shared_ptr<move_order> move;
 };
 
 /// state_exec.policy under `root` (round_robin, priority, priority_rr), else `fallback`; an
@@ -464,6 +475,14 @@ public:
       return kill(pid);
     return what == control_cmd::kind::pause ? pause(pid) : resume(pid);
   }
+
+  // --- Stage 3 (S3-Q4) ---
+
+  /// The app's router this scheduler routes through (async_scheduler::set_router), where
+  /// spawn-isolated finds its owner's spawn set and the pid source; null for a scheduler outside
+  /// the routing (the sync scheduler, a plain pycvc Exec's, a bare one), whose spawn-isolated
+  /// children run in it.
+  virtual exec_router *app_router() const noexcept { return nullptr; }
 
 private:
   const std::uint64_t serial_ = detail::new_scheduler_serial();

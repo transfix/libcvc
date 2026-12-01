@@ -1074,13 +1074,18 @@ void async_scheduler::leave_router() {
   // (2d) Its queued messages and router entries, in queue order (taken out under the lock, sent on
   // outside it): a host post of a key it homed as an uncapped send, the router entries as
   // forward_on sends them on; a message of a key it did not home ('#' keys among them) dies with
-  // it, counted. Its commands stay for the destructor to refuse.
+  // it, counted. Its commands, and its posted processes (Stage 3), stay for the destructor to
+  // refuse.
   std::vector<ingress_entry> taken;
   {
     std::lock_guard<std::mutex> lock(ingress_mutex_);
     std::vector<ingress_entry> kept;
     for (ingress_entry &entry : ingress_)
-      (std::holds_alternative<posted_control>(entry) ? kept : taken).push_back(std::move(entry));
+      (std::holds_alternative<posted_control>(entry) ||
+               std::holds_alternative<posted_process_box>(entry)
+           ? kept
+           : taken)
+          .push_back(std::move(entry));
     ingress_.swap(kept);
     ingress_capped_ = 0; // what is left counts against no cap: nothing capped stays
   }

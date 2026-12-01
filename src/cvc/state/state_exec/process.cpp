@@ -298,6 +298,17 @@ bool process_table::erase(int pid) {
   return true;
 }
 
+// Stage 3 (S3-Q6). S3a.0's stubs: T writes them in S3a.2.
+process_ptr process_table::detach(int pid) {
+  (void)pid;
+  return nullptr;
+}
+
+const process_ptr &process_table::insert_ordered(process_ptr p, int *rr_index) {
+  (void)rr_index;
+  return insert(std::move(p));
+}
+
 void process_table::update(process &p) {
   // S2-Q9: every status change but ready <-> running (set_status), and every priority change (a
   // set-priority, a relevel), comes through here, so a publisher rebuilds its rows only when this

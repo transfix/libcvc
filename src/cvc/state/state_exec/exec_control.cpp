@@ -8,6 +8,7 @@
 #include <cvc/state/state_exec/exec_router.h>
 #include <iterator>
 #include <mutex>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -78,6 +79,68 @@ std::size_t exec_directory::size() const {
     n += shards_[i].entries.size();
   }
   return n;
+}
+
+void exec_directory::move(int pid, const group_ref &to) {
+  // Stage 3 (S3-Q7): inside the target's post_process, under its ingress mutex; the shard's mutex
+  // is still a leaf. The source's handle the entry held is let go after the lock.
+  group_ref old;
+  {
+    shard &s = shards_[shard_of(pid)];
+    std::lock_guard<std::mutex> lock(s.mu);
+    const auto it = s.entries.find(pid);
+    assert(it != s.entries.end() && "exec_directory: move of a pid not in the directory");
+    if (it == s.entries.end())
+      return;
+    old = std::exchange(it->second.group, to);
+  }
+}
+
+// --- Stage 3 (S3a.0; S3-Q3, S3-Q10): owner gates and the spawn-target registry ---
+
+std::shared_ptr<detail::owner_gate> exec_router::owner_gate(const std::string &owner) {
+  std::lock_guard<std::mutex> lock(stage3_mu_);
+  std::weak_ptr<detail::owner_gate> &slot = gates_[owner];
+  if (std::shared_ptr<detail::owner_gate> g = slot.lock())
+    return g;
+  auto g = std::make_shared<detail::owner_gate>();
+  slot = g;
+  // Gates nothing holds any more go each time the map reaches a power of two (from 64 on), so
+  // pruning costs O(1) a gate made.
+  if (const std::size_t n = gates_.size(); n >= 64 && (n & (n - 1)) == 0)
+    for (auto it = gates_.begin(); it != gates_.end();)
+      it = it->second.expired() ? gates_.erase(it) : std::next(it);
+  return g;
+}
+
+void exec_router::register_spawn_targets(const std::string &owner,
+                                         std::shared_ptr<detail::spawn_targets> targets) {
+  if (owner.empty())
+    throw std::invalid_argument("register_spawn_targets: owner \"\" has no spawn set");
+  if (!targets)
+    throw std::invalid_argument("register_spawn_targets: no spawn set");
+  std::lock_guard<std::mutex> lock(stage3_mu_);
+  if (!spawn_targets_.emplace(owner, std::move(targets)).second)
+    throw std::logic_error("register_spawn_targets: owner \"" + owner +
+                           "\" already has a spawn set");
+}
+
+void exec_router::unregister_spawn_targets(const std::string &owner) {
+  std::shared_ptr<detail::spawn_targets> gone; // released after the lock
+  std::lock_guard<std::mutex> lock(stage3_mu_);
+  if (const auto it = spawn_targets_.find(owner); it != spawn_targets_.end()) {
+    gone = std::move(it->second);
+    spawn_targets_.erase(it);
+  }
+}
+
+std::shared_ptr<detail::spawn_targets>
+exec_router::spawn_targets_of(const std::string &owner) const {
+  if (owner.empty())
+    return nullptr;
+  std::lock_guard<std::mutex> lock(stage3_mu_);
+  const auto it = spawn_targets_.find(owner);
+  return it == spawn_targets_.end() ? nullptr : it->second;
 }
 
 // --- The router's control entry points (S2b.5) and info (S2b.3) ---

@@ -878,6 +878,16 @@ void lock_home::apply_relevel(int pid) {
 
 bool lock_home::holds_locks(const process &p) { return p.locks && !p.locks->holds.empty(); }
 
+// Stage 3 (S3-Q8): holders move only once the protocol's move is specified and model-checked
+// (S3c); until then a move refuses a holder, and the rekey a move's post would make is a stub.
+bool lock_home::moves_holders() const noexcept { return false; }
+
+bool lock_home::rekey_for_move(process &p, lock_home &to) {
+  (void)to;
+  assert(!holds_locks(p) && "lock_home::rekey_for_move: holders do not move before S3c");
+  return !holds_locks(p);
+}
+
 std::string lock_home::show(std::string_view abs, std::string_view root) {
   if (root.empty())
     return std::string(abs);

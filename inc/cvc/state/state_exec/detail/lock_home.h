@@ -327,6 +327,15 @@ public:
   /// reads the manager's current value and re-levels the process only when it changed.
   void apply_post(const lock_post &post);
 
+  // -- Stage 3 (S3-Q8; protocol 9): a holder's move between homes ------------------------------
+  /// Whether a holder may move between homes: false until the protocol's move is specified and
+  /// model-checked (S3c), so a move refuses a holder (move_refusal::holder).
+  bool moves_holders() const noexcept;
+  /// Inside the target's post_process (under its ingress mutex): rekey `p`'s record from this home
+  /// to `to` (lock_table::move). False when `to` is no longer attached: the post is then refused
+  /// and the process goes back to the source. Until S3c a stub: `p` holds nothing (asserted), true.
+  bool rekey_for_move(process &p, lock_home &to);
+
   // -- the scheduler's per-step calls (protocol 5.9, design 8.4) --------------------------------
   /// Whether the port holds posts: the scheduler then calls drain_port() between steps, and its
   /// waits (wait_for_work, idle_wait) end.

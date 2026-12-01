@@ -23,6 +23,7 @@
 #include <cvc/state/state_exec/types.h>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 
 namespace cvc {
@@ -148,6 +149,147 @@ std::size_t tracked_objects(const cycle_registry &r);
 
 /// Tests: whether a process exit is noted in `r` since its last collection.
 bool exit_pending_for_test(const cycle_registry &r);
+/// Objects newly tracked in `r` since its last collection (Stage 3: a move refused as `shared`
+/// collects once, and walks again, only when this is not 0).
+std::size_t tracked_since_collection(const cycle_registry &r);
+
+// ---------------------------------------------------------------------------
+// The isolation walk (Stage 3, S3-Q2; docs/STATE_EXEC_THREADED.md 4.3, 4.7, 4.15)
+// ---------------------------------------------------------------------------
+
+// Whether a set of processes, taken together, holds anything that something outside them holds
+// too. A move between groups (async_scheduler's move control) asks it of one process in `counts`
+// mode, and Stage M's family snapshot (MC.6) of a family in `reach` mode.
+//
+// The roots of a member: what process_edges walks (its state, inbox, exit code, signal handlers,
+// saved stack and result, watch handlers), plus exit_exception, state.uncaught, state.converted,
+// the forms of a script still being read, and the options' extra_roots. The walk follows the
+// collector's edges (node_edges). It never enters a frozen env (env_edge), a built-in class dict
+// (recognized by address) or an ordinary data_object (read-only by contract, its count racy across
+// threads, so never compared).
+//
+// - counts: every non-frozen env, list, dict, closure and generator the members reach must have a
+//   use_count() equal to its references from the members' roots, extra_roots and each other. More
+//   owners: `shared` (held outside: by another process, the host, a pending message, a garbage
+//   cycle not yet collected). Fewer: the graph changed under the walk; refused as `shared`, and a
+//   CVC_EXEC_VERIFY build asserts.
+// - reach: it marks what the members reach, then walks `outsiders` and `outsider_values`, and
+//   reports the first node both reach (naming the outsider's pid). Holders that are not processes
+//   (a host's env, an Ariadne ActionContext) don't refuse: the codec copies values.
+//
+// Refused outright, whatever the mode: a future whose call has an owner (refused_kind), a lock
+// wait, an evaluator_method native, a lock form anything outside the members holds; data work, a
+// non-empty release backlog, an on_complete (opaque); in counts, with check_keep_alive, a
+// keep_alive with more owners than the members holding it (opaque).
+//
+// Threads: it reads use counts without holding anything, so it is synchronous: on the thread that
+// holds the members' group's token, between steps, with no member stepping (asserted). Under
+// invariant G nothing else touches the counts. O(nodes + edges reachable), about 40-60 bytes a
+// node, capped by max_nodes; the path is rebuilt by a second pass, only on a refusal.
+//
+// It cannot see a native's captures, nor what an opaque holder (an exception_ptr) holds: a false
+// accept is possible only through those, which is why movability is a flag set at spawn
+// (process::rebind) and checked before the walk. A leaked garbage cycle that points into the
+// process refuses until it is collected (the safe side): a move collects once and walks again.
+
+/// What check_isolated is asked (S3-Q2).
+struct isolation_options {
+  enum class mode : std::uint8_t {
+    counts, ///< nothing outside the members holds what they reach: use_count == references
+    reach   ///< no outsider process reaches what they reach (SH17: "held by a process outside it")
+  };
+  mode how = mode::counts;
+  /// Refuse as too_large past this many nodes (0: no cap). Forced moves pass 1 << 16.
+  std::size_t max_nodes = std::size_t{1} << 20;
+  /// counts: a member's keep_alive must be held only by members.
+  bool check_keep_alive = true;
+  /// Values counted as the members' own roots: pending messages on the members' keys, host
+  /// holders a restore rebuilds.
+  std::span<const value_t> extra_roots;
+  /// reach: the other processes to test against.
+  std::span<const process *const> outsiders;
+  /// reach: other holders (pending messages on other keys).
+  std::span<const value_t> outsider_values;
+};
+
+/// What check_isolated found.
+struct isolation_report {
+  enum class verdict : std::uint8_t {
+    isolated,     ///< nothing the members reach is held from outside them
+    shared,       ///< a node held outside the members (counts), or reached by an outsider (reach)
+    refused_kind, ///< a node that never changes group: a future with an owner, a lock wait, an
+                  ///< evaluator_method native, a lock form held outside the members
+    opaque,       ///< state the walk can't see into: data work, a release backlog, on_complete,
+                  ///< a keep_alive held outside the members (check_keep_alive)
+    too_large     ///< more than max_nodes reachable
+  };
+  verdict what = verdict::isolated;
+  /// "env", "list", "dict", "closure", "generator", "future", "lock wait", "data work", ...
+  const char *kind = nullptr;
+  int pid = -1;      ///< the member whose roots reach it
+  int outsider = -1; ///< reach: the outsider process that reaches it, if one does
+  /// Where the member holds it ("global_env.acc[3]"): rebuilt by a second pass, only on a refusal.
+  std::string path;
+  std::size_t nodes = 0; ///< nodes walked
+  explicit operator bool() const noexcept { return what == verdict::isolated; }
+  /// "move: pid 12 shares a list (global_env.acc[3])"; "" when isolated.
+  std::string message() const;
+};
+
+class isolation_census;
+class moved_tracking;
+
+/// Whether `members` hold nothing anything outside them holds (counts) or reaches (reach), as
+/// above. Members share one scheduler, whose token the caller holds, between steps. With `out`
+/// given and an `isolated` verdict, `out` keeps the nodes walked (for take_tracking).
+isolation_report check_isolated(std::span<const process *const> members,
+                                const isolation_options &opts = {},
+                                isolation_census *out = nullptr);
+
+/// The nodes a check_isolated walked (opaque, movable): what take_tracking takes. It holds no
+/// owner of them: use it before anything runs again on the members' group.
+class isolation_census {
+public:
+  isolation_census();
+  ~isolation_census();
+  isolation_census(isolation_census &&) noexcept;
+  isolation_census &operator=(isolation_census &&) noexcept;
+  /// Nodes recorded (0 for an empty census).
+  std::size_t size() const noexcept;
+  struct impl;
+
+private:
+  std::unique_ptr<impl> impl_;
+  friend isolation_report check_isolated(std::span<const process *const>, const isolation_options &,
+                                         isolation_census *);
+  friend moved_tracking take_tracking(cycle_registry &, const isolation_census &);
+};
+
+/// Registry entries taken out of one registry for another ({node kind, weak_ptr} each; opaque,
+/// movable). An empty one (default) retracks nothing.
+class moved_tracking {
+public:
+  moved_tracking();
+  ~moved_tracking();
+  moved_tracking(moved_tracking &&) noexcept;
+  moved_tracking &operator=(moved_tracking &&) noexcept;
+  /// Entries carried.
+  std::size_t size() const noexcept;
+  struct impl;
+
+private:
+  std::unique_ptr<impl> impl_;
+  friend moved_tracking take_tracking(cycle_registry &, const isolation_census &);
+  friend void retrack(cycle_registry &, moved_tracking &&);
+};
+
+/// On the source's thread (its token held), right after an isolated verdict: take the entries of
+/// `from` whose objects the census walked, and the closure-body slots pointing at their lists
+/// (closure_body.h), so the source's collect() never reaches the moved nodes.
+moved_tracking take_tracking(cycle_registry &from, const isolation_census &census);
+/// On the thread holding `to`'s group (the target's adopt; the source's, when a move is refused):
+/// track what take_tracking took in `to`. Entries whose object has gone are dropped.
+void retrack(cycle_registry &to, moved_tracking &&moved);
 
 } // namespace cvc::state_exec
 

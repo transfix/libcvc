@@ -2608,6 +2608,9 @@ void async_scheduler::apply_control(int pid, control_cmd &cmd, bool &counted_out
       kill_owner(cmd.owner); // S2b (S2-Q8): pool.kill_owner's command; the pid is not read
       applied = true;
       break;
+    case control_cmd::kind::move:
+      applied = cmd.move && apply_move(pid, *cmd.move); // Stage 3 (S3-Q7)
+      break;
     }
   } catch (...) {
     // A kill (or a SIGKILL) that throws has still killed its process (kill_process; R0-final), and
@@ -2627,12 +2630,18 @@ void async_scheduler::apply_entry(ingress_entry &e, bool &counted_out) {
     deliver_home(m->key, m->value, false); // a host's message for a key homed here (or '#')
   } else if (posted_control *c = std::get_if<posted_control>(&e)) {
     apply_control(c->pid, c->cmd, counted_out);
+  } else if (posted_process_box *pp = std::get_if<posted_process_box>(&e)) {
+    apply_process(*pp); // Stage 3: a spawn or an adopt
   } else {
     apply_route(std::get<detail::route_entry>(e));
   }
 }
 
 void async_scheduler::entry_threw(ingress_entry &e, bool counted_out) noexcept {
+  if (posted_process_box *pp = std::get_if<posted_process_box>(&e)) {
+    process_threw(*pp); // never dropped: an adopt killed, a spawn refused, counted there
+    return;
+  }
   if (posted_control *c = std::get_if<posted_control>(&e)) {
     // A command that threw is refused, unless its call returned (its done was called already).
     if (!counted_out) {
@@ -2669,6 +2678,8 @@ void async_scheduler::refuse_entry(ingress_entry &e) noexcept {
     ingress_counts_.control_refused.fetch_add(1, std::memory_order_relaxed);
   } else if (detail::route_entry *r = std::get_if<detail::route_entry>(&e)) {
     bounce_route(std::move(*r)); // to its home, or dropped and counted
+  } else if (posted_process_box *pp = std::get_if<posted_process_box>(&e)) {
+    refuse_process(*pp); // never dropped: a spawn refused, an adopt killed
   } else {
     ingress_counts_.destroy_dropped.fetch_add(1, std::memory_order_relaxed);
   }
@@ -2712,6 +2723,8 @@ void async_scheduler::requeue_ingress(std::vector<ingress_entry> &batch, std::si
         controls_waiting_.fetch_sub(1, std::memory_order_release);
         refuse_control(c->cmd);
         ingress_counts_.control_refused.fetch_add(1, std::memory_order_relaxed);
+      } else if (posted_process_box *pp = std::get_if<posted_process_box>(&batch[m])) {
+        refuse_process(*pp); // never dropped
       } else {
         ingress_counts_.throw_dropped.fetch_add(1, std::memory_order_relaxed);
       }
@@ -2924,5 +2937,138 @@ scheduler_stats async_scheduler::get_stats() const {
   }
   return s;
 }
+
+// ---------------------------------------------------------------------------
+// Stage 3: posted processes and moves (S3a; async_scheduler.h's rules). S3a.0's stubs: nothing
+// posts a process (post_process refuses every one) and every move is refused, so behaviour is
+// today's. T writes them in S3a.3 and S3a.4.
+// ---------------------------------------------------------------------------
+
+std::string to_string(move_refusal r) {
+  switch (r) {
+  case move_refusal::none:
+    return "none";
+  case move_refusal::unknown:
+    return "unknown";
+  case move_refusal::not_ready:
+    return "not ready";
+  case move_refusal::current:
+    return "current";
+  case move_refusal::reap_marked:
+    return "reap marked";
+  case move_refusal::data_work:
+    return "data work";
+  case move_refusal::reading:
+    return "reading";
+  case move_refusal::async_call:
+    return "async call";
+  case move_refusal::watches:
+    return "watches";
+  case move_refusal::fork_family:
+    return "fork family";
+  case move_refusal::lock_wait:
+    return "lock wait";
+  case move_refusal::holder:
+    return "holder";
+  case move_refusal::on_complete:
+    return "on_complete";
+  case move_refusal::not_movable:
+    return "not movable";
+  case move_refusal::shared_account:
+    return "shared account";
+  case move_refusal::other_manager:
+    return "other manager";
+  case move_refusal::owner_closing:
+    return "owner closing";
+  case move_refusal::shared:
+    return "shared";
+  case move_refusal::target_closed:
+    return "target closed";
+  }
+  return "unknown refusal";
+}
+
+bool async_scheduler::post_process(std::unique_ptr<posted_process> pp) {
+  (void)pp;
+  return false;
+}
+
+std::size_t async_scheduler::live_processes() const noexcept {
+  return live_count_.load(std::memory_order_relaxed);
+}
+
+move_refusal async_scheduler::can_move(int pid) const {
+  return procs_.find(pid) ? move_refusal::not_movable : move_refusal::unknown;
+}
+
+move_refusal async_scheduler::check_status(const process &) const noexcept {
+  return move_refusal::none;
+}
+move_refusal async_scheduler::check_not_current(const process &) const noexcept {
+  return move_refusal::none;
+}
+move_refusal async_scheduler::check_data_work(const process &) const noexcept {
+  return move_refusal::none;
+}
+move_refusal async_scheduler::check_async_calls(const process &) const noexcept {
+  return move_refusal::none;
+}
+move_refusal async_scheduler::check_watches(const process &) const noexcept {
+  return move_refusal::none;
+}
+move_refusal async_scheduler::check_fork_family(const process &) const noexcept {
+  return move_refusal::none;
+}
+move_refusal async_scheduler::check_locks(const process &) const noexcept {
+  return move_refusal::none;
+}
+move_refusal async_scheduler::check_on_complete(const process &) const noexcept {
+  return move_refusal::none;
+}
+move_refusal async_scheduler::check_movable(const process &p) const noexcept {
+  return p.rebind ? move_refusal::none : move_refusal::not_movable;
+}
+move_refusal async_scheduler::check_account(const process &) const noexcept {
+  return move_refusal::none;
+}
+move_refusal async_scheduler::check_owner_gate(const process &) const { return move_refusal::none; }
+move_refusal async_scheduler::check_target(const async_scheduler &) const noexcept {
+  return move_refusal::none;
+}
+
+async_scheduler::move_stats async_scheduler::move_counters() const noexcept {
+  move_stats m;
+  m.moves = move_counts_.moves.load(std::memory_order_relaxed);
+  m.moves_refused = move_counts_.moves_refused.load(std::memory_order_relaxed);
+  m.adopted = move_counts_.adopted.load(std::memory_order_relaxed);
+  m.adopt_killed = move_counts_.adopt_killed.load(std::memory_order_relaxed);
+  m.spawned = move_counts_.spawned.load(std::memory_order_relaxed);
+  m.spawn_refused = move_counts_.spawn_refused.load(std::memory_order_relaxed);
+  m.forwarded = move_counts_.forwarded.load(std::memory_order_relaxed);
+  return m;
+}
+
+void async_scheduler::apply_process(posted_process_box &pp) { refuse_process(pp); }
+
+void async_scheduler::process_threw(posted_process_box &pp) noexcept { refuse_process(pp); }
+
+void async_scheduler::refuse_process(posted_process_box &pp) noexcept {
+  // Unreachable at S3a.0 (post_process takes nothing).
+  (void)pp;
+}
+
+bool async_scheduler::apply_move(int pid, const move_order &order) {
+  (void)pid;
+  (void)order;
+  move_counts_.moves_refused.fetch_add(1, std::memory_order_relaxed);
+  return false;
+}
+
+move_refusal async_scheduler::detach(int pid, const move_order &order) {
+  (void)order;
+  return can_move(pid);
+}
+
+void async_scheduler::adopt(posted_process &pp) { (void)pp; }
 
 } // namespace cvc::state_exec
