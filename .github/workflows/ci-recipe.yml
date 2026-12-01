@@ -157,7 +157,9 @@ jobs:
       # version (macOS, whose newest registry package is 2.5.1), it falls back to
       # the checksum-verified standalone binary attached to the cvcpkg-v<version>
       # GitHub release. The pin keeps every lane on the same cvcpkg; bump it to
-      # take a new release.
+      # take a new release. The action re-runs the installer up to five times,
+      # so a cvcpkg.org outage of a few minutes does not fail the lane (#1597's
+      # Linux lane lost its run to one 503).
       #
       # Not transfix/libcvc-deps@master, which this lane used to pip install:
       # that copy stopped tracking upstream in September, and its builder still
@@ -170,31 +172,10 @@ jobs:
       # in what a binary cannot find at its install path or rpaths: system tools
       # keep the system libraries and the ctest step still finds the prefix's
       # dylibs.
-      - name: Install cvcpkg (POSIX)
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          CVCPKG_VERSION: "2.5.14"
-          CVCPKG_INSTALL_DIR: ${{ runner.temp }}/cvcpkg-bin
-        run: |
-          set -euo pipefail
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          echo "$CVCPKG_INSTALL_DIR" >> "$GITHUB_PATH"
-          "$CVCPKG_INSTALL_DIR/cvcpkg" --version
-
-      - name: Install cvcpkg (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          CVCPKG_VERSION: "2.5.14"
-          CVCPKG_INSTALL_DIR: ${{ runner.temp }}\cvcpkg-bin
-        run: |
-          $ErrorActionPreference = 'Stop'
-          irm https://cvcpkg.org/install.ps1 | iex
-          # install.ps1 adds the dir to the USER Path, which later steps do not
-          # read; GITHUB_PATH does.
-          Add-Content -Path $env:GITHUB_PATH -Value $env:CVCPKG_INSTALL_DIR
-          & (Join-Path $env:CVCPKG_INSTALL_DIR 'cvcpkg.exe') --version
+      - name: Install cvcpkg
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: "2.5.14"
 
       # cmake, ninja and pkg-config from cvcpkg, first on PATH for every later
       # step, so the recipe's build script never runs the runner image's

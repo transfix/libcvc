@@ -24,8 +24,11 @@ namespace {
 
 // Sorted, so sandbox_safe_verb can search it.
 constexpr std::string_view kSafeVerbs[] = {
-    // Its own applications (ARIADNE_SHELL.md 4.2): a mounted document's calls raise anyway.
+    // Its own applications (ARIADNE_SHELL.md 4.2): a mounted document's app-close raises; its
+    // app-open and app-info ask its shell, which answers them only under request.open, after its
+    // own input, and opens the document sandboxed by its own principal (4.12, SH14).
     "app-close",
+    "app-info",
     "app-open",
     // The main window (4.14): an application's request is answered by its request.main_view
     // token and the document's override; app-view is the document's own and raises for a mount.
