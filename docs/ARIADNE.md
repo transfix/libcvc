@@ -8606,6 +8606,9 @@ host.run()  # the host's own loop: run's window, snapshot's frames
   loop drives them. An exception in one is printed and closes the document with status 1.
 - `pycvc.ari.current_host()` is that Host (None under plain `python`), and the same program
   runs under plain `python`, where `Host()` opens a window.
+- The examples under `examples/ariadne/python/` take their mode from `pycvc.ari.main_args`. With no
+  `--offscreen` or `--headless` it says `"embedded"` inside a scripting host, so `Host(mode=...)`
+  adopts it as `Host()` would, and `"window"` under plain `python`.
 - In `arix` the Host has no GL (its mode is `"headless"`).
 
 **`<host> python`.** The embedded interpreter as `python3`, with the host's packages:
