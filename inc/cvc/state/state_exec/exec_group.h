@@ -212,6 +212,14 @@ public:
     /// teardown: Ariadne gives a document group its document prefix, a pooled Exec its chroot. A
     /// key no group's prefix covers is homed at group 0. Ignored without an app.
     std::vector<std::string> channel_prefixes;
+    /// Stage 3 (S3d.0, S3-Q16): with no channel_prefixes, whether the group is an island
+    /// (exec_router.h, "Islands"): true (the default) keeps every key no other group's prefix
+    /// covers in its own scheduler, as a Stage 1 host's group does. False: such a key is homed at
+    /// group 0, as for a group with a prefix, so a `/`-global key reaches group 0 and its waiters
+    /// there; the group homes no key itself, and it turns the router on while it is registered.
+    /// Ariadne's action groups (and Stage 3's spawn groups) set it false. Ignored with a prefix (a
+    /// group with one is never an island) and without an app.
+    bool island = true;
     /// Tests: called inside each pump, holding the token (GR-12 throws from it).
     std::function<void(exec_group &)> pump_hook_for_test;
     /// Tests: called in the teardown between closing the lock port and the kills (GL-2).
