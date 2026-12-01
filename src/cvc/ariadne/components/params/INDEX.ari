@@ -245,6 +245,20 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::secondary_params's widgets with no window: include it in a window"
     args: { keys: "secondary_structures" }
+  - component: material_classes_panel
+    file: material_classes_panel.ari
+    unit: material_classes_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::material_params as a window"
+    args: { keys: "materials", title: "Material classes", id: material_classes_panel }
+  - component: material_classes_params
+    file: material_classes_panel.ari
+    unit: material_classes_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::material_params's widgets with no window: include it in a window"
+    args: { keys: "materials" }
   - component: tight_cocone_panel
     file: tight_cocone_panel.ari
     unit: tight_cocone_panel
@@ -315,6 +329,20 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::mol::molecule_read_params's widgets with no window: include it in a window"
     args: { keys: "molecule_read" }
+  - component: molecule_view_panel
+    file: molecule_view_panel.ari
+    unit: molecule_view_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::view_params as a window; on a node: molecule's style, color_by and other view keys"
+    args: { keys: "graphics.root.children.molecule", title: "Molecule view", id: molecule_view_panel }
+  - component: molecule_view_params
+    file: molecule_view_panel.ari
+    unit: molecule_view_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::view_params's widgets with no window: include it in a window"
+    args: { keys: "graphics.root.children.molecule" }
   - component: contour_read_panel
     file: contour_read_panel.ari
     unit: contour_read_panel

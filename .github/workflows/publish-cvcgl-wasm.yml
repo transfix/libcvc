@@ -68,15 +68,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install the cvcpkg CLI
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg + cmake/ninja from the catalog
-        # cvcpkg standalone binary (>= 2.2.1: from-prefix wasm packs tag wasm32,
-        # not the host arch) into ~/.local/bin, then the cvcpkg-managed cmake 3.31
-        # + ninja so the build tools match the fleet on any runner (ubuntu-latest
+        # The cvcpkg-managed cmake 3.31 + ninja, with the cvcpkg the step above
+        # installed (>= 2.2.1: from-prefix wasm packs tag wasm32, not the host
+        # arch), so the build tools match the fleet on any runner (ubuntu-latest
         # ships an older cmake). No pre-installed host paths.
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           cvcpkg install cmake ninja --prefix "${{ github.workspace }}/tools" \
             --config release --link shared
           echo "${{ github.workspace }}/tools/bin" >> "$GITHUB_PATH"
@@ -342,11 +344,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install the cvcpkg CLI
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg, cmake/ninja and protoc from the catalog
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           # protobuf: the native protoc the conference's messages are generated with (the recipe's
           # host tool; the wasm protobuf ships none). build-wasm.sh refuses to start without it.
           cvcpkg install cmake ninja protobuf --prefix "${{ github.workspace }}/tools" \
@@ -486,11 +490,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install the cvcpkg CLI
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg, cmake/ninja and protoc from the catalog
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           cvcpkg install cmake ninja protobuf --prefix "${{ github.workspace }}/tools" \
             --config release --link shared
           echo "${{ github.workspace }}/tools/bin" >> "$GITHUB_PATH"
