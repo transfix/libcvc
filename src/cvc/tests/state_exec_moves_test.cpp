@@ -218,6 +218,7 @@ struct wk_world {
   se::cycle_registry_ptr reg = se::make_cycle_registry(); // outlives the scheduler
   se::async_scheduler sched;
   std::map<int, se::process_ptr> grabbed;
+  std::vector<int> expected; // the processes run() waits to see grabbed
 
   wk_world() { sched.set_cycle_registry(reg.get()); }
   wk_world(const wk_world &) = delete;
@@ -238,9 +239,19 @@ struct wk_world {
     o.max_time = kMvProcessCeiling;
     if (tweak)
       tweak(o);
-    return sched.execute(script, o);
+    const int pid = sched.execute(script, o);
+    expected.push_back(pid);
+    return pid;
   }
-  void run(std::uint64_t steps) { sched.sync_run_steps(steps); }
+  // Run `steps` steps, then on until every expected process has called (grab): at slice steps
+  // above 1 (CVC_EXEC_SLICE_STEPS) one pick may take a whole budget for one process.
+  void run(std::uint64_t steps) {
+    sched.sync_run_steps(steps);
+    for (int n = 0; n < 1000 && std::any_of(expected.begin(), expected.end(),
+                                            [this](int pid) { return !grabbed.count(pid); });
+         ++n)
+      sched.sync_run_steps(steps);
+  }
   const se::process *proc(int pid) const {
     const auto it = grabbed.find(pid);
     return it == grabbed.end() ? nullptr : it->second.get();
@@ -413,6 +424,7 @@ TEST(Walk, WK04_AFamilyAsASet) {
   w.run(50);
   const int child = w.sched.fork(parent);
   ASSERT_GT(child, 0);
+  w.expected.push_back(child);
   w.run(50);
   const se::process *pp = w.proc(parent);
   const se::process *cp = w.proc(child);
@@ -618,8 +630,11 @@ TEST(Walk, WK09_TakeAndRetrack) {
   // deleter collects once the scheduler has let go of them.
   se::cycle_registry_ptr target = se::make_cycle_registry();
   wk_world w;
+  // keep holds the cycle alone: the top-level begin keeps each of its forms' values in its frame,
+  // so the set is wrapped in a begin of its own, whose value is nil.
   const int pid = w.submit("(begin (defun mk () (begin (defun inner () inner) inner)) "
-                           "(set keep (mk)) (grab) (set i 0) (while #t (set i (+ i 1))))",
+                           "(begin (set keep (mk)) nil) (grab) (set i 0) "
+                           "(while #t (set i (+ i 1))))",
                            wk_frozen_base());
   w.run(kMvSteps);
   const se::process *p = w.proc(pid);
@@ -951,6 +966,15 @@ std::uint64_t mv_pump(se::exec_group &g, std::uint64_t steps = kMvSteps) {
   return g.pump({steps, kMvInf}).steps;
 }
 
+// Pump `g` until `ready()` holds, `steps` a pump, at most 1000 pumps (a hang guard): at slice
+// steps above 1 (CVC_EXEC_SLICE_STEPS) one pick may take a whole pump for one process, so a case
+// waits for what it needs (each process past its (grab)) rather than counting steps.
+void mv_pump_until(se::exec_group &g, const std::function<bool()> &ready,
+                   std::uint64_t steps = 20) {
+  for (int n = 0; n < 1000 && !ready(); ++n)
+    mv_pump(g, steps);
+}
+
 // What a move control came to: its done, and its on_adopt's calls.
 struct mv_move_log {
   std::optional<bool> done;
@@ -1251,7 +1275,8 @@ TEST(Moves, AD04_AControlInTheMoveWindow) {
   se::exec_directory &dir = w.dir();
   const mv_proc p1 = mv_submit(w, *w.a, kMvLoop);
   const mv_proc p2 = mv_submit(w, *w.a, kMvLoop);
-  mv_pump(*w.a, 20);
+  mv_pump_until(*w.a, [&] { return p1.self() && p2.self(); });
+  ASSERT_TRUE(p1.self() && p2.self());
 
   const std::optional<se::directory_entry> before = dir.find(p1.pid);
   ASSERT_TRUE(before);
@@ -1340,10 +1365,11 @@ void ad6_refused(mv_world &w, int pid) {
 
 // AD-6 (IS-7 at the scheduler level): each refusal is named, and the process is unaffected.
 TEST(Moves, AD06_EachRefusalIsNamed) {
+  // Each case runs in a lambda of its own, so an ASSERT ends only that case.
   const auto refusal = [](mv_world &w, int pid) {
     return se::to_string(w.a->sched().can_move(pid));
   };
-  {
+  [&] {
     SCOPED_TRACE("parked");
     mv_world w;
     const mv_proc p = mv_submit(w, *w.a, "(begin (grab) (msg-recv \"ad6.never\"))");
@@ -1354,8 +1380,8 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
     EXPECT_EQ(refusal(w, p.pid), "not ready");
     EXPECT_EQ(se::to_string(w.a->sched().check_status(*sp)), "not ready");
     ad6_refused(w, p.pid);
-  }
-  {
+  }();
+  [&] {
     SCOPED_TRACE("a call in flight");
     std::shared_ptr<se::async_call> call; // started, never settled: the teardown cancels it
     mv_world w;
@@ -1379,8 +1405,8 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
     EXPECT_EQ(refusal(w, p.pid), "async call");
     EXPECT_EQ(se::to_string(w.a->sched().check_async_calls(*sp)), "async call");
     ad6_refused(w, p.pid);
-  }
-  {
+  }();
+  [&] {
     SCOPED_TRACE("a watch");
     mv_world w;
     const mv_proc p = mv_submit(w, *w.a,
@@ -1393,8 +1419,8 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
     EXPECT_EQ(refusal(w, p.pid), "watches");
     EXPECT_EQ(se::to_string(w.a->sched().check_watches(*sp)), "watches");
     ad6_refused(w, p.pid);
-  }
-  {
+  }();
+  [&] {
     SCOPED_TRACE("a shared env");
     mv_world w;
     // Two movable processes over one unfrozen base: no single check refuses them, the walk does.
@@ -1411,7 +1437,7 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
     const mv_proc p1 = mv_submit(w, *w.a, kMvLoop, over_shared);
     const mv_proc p2 = mv_submit(w, *w.a, kMvLoop, over_shared);
     shared.reset();
-    mv_pump(*w.a);
+    mv_pump_until(*w.a, [&] { return grabbed->count(p1.pid) && grabbed->count(p2.pid); });
     ASSERT_TRUE(grabbed->count(p1.pid));
     ASSERT_TRUE(grabbed->count(p2.pid));
     EXPECT_EQ(refusal(w, p1.pid), "none");
@@ -1423,8 +1449,8 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
     EXPECT_STREQ(wk_name(r.what), "shared") << wk_says(r);
     EXPECT_EQ(wk_kind(r), "env") << wk_says(r);
     ad6_refused(w, p1.pid);
-  }
-  {
+  }();
+  [&] {
     SCOPED_TRACE("data work");
     mv_world w;
     const mv_proc p = mv_submit(w, *w.a,
@@ -1443,8 +1469,8 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
     EXPECT_EQ(refusal(w, p.pid), "data work");
     EXPECT_EQ(se::to_string(w.a->sched().check_data_work(*sp)), "data work");
     ad6_refused(w, p.pid);
-  }
-  {
+  }();
+  [&] {
     SCOPED_TRACE("current");
     mv_world w;
     std::string seen, single;
@@ -1462,8 +1488,8 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
     EXPECT_EQ(seen, "current");
     EXPECT_EQ(single, "current");
     EXPECT_EQ(refusal(w, p.pid), "none"); // between steps, nothing refuses it
-  }
-  {
+  }();
+  [&] {
     SCOPED_TRACE("a fork family");
     mv_world w;
     const mv_proc p = mv_submit(w, *w.a, kMvLoop);
@@ -1478,8 +1504,8 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
     EXPECT_EQ(se::to_string(w.a->sched().check_fork_family(*sp)), "fork family");
     ad6_refused(w, p.pid);
     ad6_refused(w, child);
-  }
-  {
+  }();
+  [&] {
     SCOPED_TRACE("a holder");
     mv_world w;
     const mv_proc p = mv_submit(w, *w.a,
@@ -1493,8 +1519,8 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
     EXPECT_EQ(refusal(w, p.pid), "holder"); // until S3c.3 (lock_home::moves_holders())
     EXPECT_EQ(se::to_string(w.a->sched().check_locks(*sp)), "holder");
     ad6_refused(w, p.pid);
-  }
-  {
+  }();
+  [&] {
     SCOPED_TRACE("not movable");
     mv_world w;
     const mv_proc p = mv_submit(
@@ -1506,8 +1532,8 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
     EXPECT_EQ(refusal(w, p.pid), "not movable");
     EXPECT_EQ(se::to_string(w.a->sched().check_movable(*sp)), "not movable");
     ad6_refused(w, p.pid);
-  }
-  {
+  }();
+  [&] {
     SCOPED_TRACE("a shared account");
     mv_world w;
     auto account = std::make_shared<se::frame_account>();
@@ -1515,14 +1541,15 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
                                        mv_ctx &) { o.account = account; };
     const mv_proc p1 = mv_submit(w, *w.a, kMvLoop, shares);
     const mv_proc p2 = mv_submit(w, *w.a, kMvLoop, shares);
-    mv_pump(*w.a, 40);
+    mv_pump_until(*w.a, [&] { return p1.self() && p2.self(); });
+    ASSERT_TRUE(p2.self());
     const std::shared_ptr<se::process> sp = p1.self();
     ASSERT_TRUE(sp);
     EXPECT_EQ(refusal(w, p1.pid), "shared account");
     EXPECT_EQ(refusal(w, p2.pid), "shared account");
     EXPECT_EQ(se::to_string(w.a->sched().check_account(*sp)), "shared account");
     ad6_refused(w, p1.pid);
-  }
+  }();
 }
 
 // AD-7: a spawn posted from another thread with a pid below the target's newest is created at
@@ -1697,7 +1724,8 @@ TEST(Moves, AD09_TheMovedAccountLeavesTheSource) {
       w, *w.a, kMvLoop, [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) {
         o.account = std::make_shared<se::frame_account>();
       });
-  mv_pump(*w.a, 20);
+  mv_pump_until(*w.a, [&] { return p.self() && stays.self(); });
+  ASSERT_TRUE(p.self() && stays.self());
   EXPECT_EQ(w.a->sched().accounts_seen(), 2u);
   EXPECT_EQ(w.b->sched().accounts_seen(), 0u);
   const std::uint64_t f0 = account->frames.load();
