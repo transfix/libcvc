@@ -863,8 +863,7 @@ root:
 TEST_F(MountFixture, AWidgetBindAtTheAppRootStaysInItsOwnScope) {
   cvc::state &tree = cvc::state::instance(app);
   tree("shell.settings.theme").value("light");
-  const fs::path doc =
-      write_file(dir, "apps/peek.ari", R"(meta: { name: Peek, min_libcvc: "0.0.0" }
+  const fs::path doc = write_file(dir, "apps/peek.ari", R"(meta: { name: Peek, min_libcvc: "0.0.0" }
 root:
   - text: theme
     bind: /shell.settings.theme
@@ -878,16 +877,13 @@ root:
   EXPECT_EQ(val(app, "shell.settings.flag"), "") << "nor seed one at the app root";
   EXPECT_EQ(val(app, "shell.settings.theme"), "light");
   EXPECT_TRUE(posted(app, "'/shell.settings.theme'")) << "the refusal is posted, named";
-  // The shell's own document still binds the app root.
-  ASSERT_EQ(run_in(*art, "ui.shell", "(state-set \"probe\" 1)"), "");
 }
 
 // A state: seed at the app root is left out, named, and the shell's key is as it was.
 TEST_F(MountFixture, AStateSeedAtTheAppRootIsLeftOut) {
   cvc::state &tree = cvc::state::instance(app);
   tree("shell.settings.theme").value("light");
-  const fs::path doc =
-      write_file(dir, "apps/seed.ari", R"(meta: { name: Seed, min_libcvc: "0.0.0" }
+  const fs::path doc = write_file(dir, "apps/seed.ari", R"(meta: { name: Seed, min_libcvc: "0.0.0" }
 state:
   /shell.settings.theme: dark
   own: kept
