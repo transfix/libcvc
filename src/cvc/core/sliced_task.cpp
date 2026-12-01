@@ -557,6 +557,15 @@ bool sliced_job_running(cvc::app &app, int pid) {
   return reg->tasks.count(pid) != 0;
 }
 
+std::size_t sliced_jobs_running(cvc::app &app) {
+  std::shared_ptr<task_registry> reg = registry_of(app, false);
+  if (!reg)
+    return 0;
+  sweep(app.exec_scheduler(), *reg);
+  std::lock_guard<std::mutex> lk(reg->mu);
+  return reg->tasks.size();
+}
+
 bool wait_sliced_job(cvc::app &app, int pid, double timeout_s) {
   se::async_scheduler &sched = app.exec_scheduler();
   const steady::time_point start = steady::now();

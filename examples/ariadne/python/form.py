@@ -80,7 +80,7 @@ def main(argv=None):
 
     host.load(os.path.join(HERE, "form.ari"))  # its warnings are logged
 
-    if args.mode != "window":  # press both buttons, as a user would
+    if args.mode in ("offscreen", "headless"):  # no one to press them: press both, as a user would
         host.set("samples", 400)
         host.run_program('(state-set-tree "result" (trajectory (state-get "speed") '
                          '(state-get "angle") (state-get "drag")))')

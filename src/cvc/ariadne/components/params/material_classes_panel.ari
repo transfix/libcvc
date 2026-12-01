@@ -1,0 +1,148 @@
+# material_classes_panel.ari — GENERATED from cvc::param_table<cvc::material_params> (inc/cvc/volume/material_classes.h)
+# by cvc::param_panel_ari (inc/cvc/core/param_panel.h). Do not edit: src/cvc/tests/param_panel_test.cpp
+# fails when it is not current, and writes it again when run with CVC_WRITE_PARAM_PANELS=1.
+#
+# One widget per field, in table order, bound to <keys>.<field>: the keys the table's
+# params_to_state and params_from_state read and seed (docs/PORT_PARAMETERS.md).
+#
+# Units:
+#   material_classes_panel   a window: args keys, title, id; slots before and after the widgets
+#   material_classes_params  the widgets alone, to include in a window of your own: args keys
+#
+# Args (every one has a default, so a bare include works):
+#   keys   the key root the fields sit under (default materials)
+#   title  the window's title (default Material classes)
+#   id     the instance id: the window's geometry persists under tree.<id> (default material_classes_panel)
+#
+# Use it:
+#     import: cvc://components/params/material_classes_panel.ari
+#     windows:
+#       - include: material_classes_panel
+#         args: { keys: materials }
+#         slots:
+#           after:
+#             - button: Run
+#               on: ...
+
+units:
+  material_classes_params:
+    args: { keys: "materials" }
+    type: group
+    children:
+      - slider_int: "Classes"
+        bind: "{keys}.classes"
+        lo: 0
+        hi: 255
+        range: key
+        def: 0
+        tooltip: "classes: the number of materials; 0 finds it from the data, at most max_classes (0 .. 255)"
+      - slider_int: "Max classes"
+        bind: "{keys}.max_classes"
+        lo: 2
+        hi: 255
+        range: key
+        def: 12
+        tooltip: "max_classes: with classes 0: at most this many materials (2 .. 255)"
+      - combo: "Init"
+        bind: "{keys}.init"
+        options: ["Seeds", "Peaks"]
+        values: ["seeds", "peaks"]
+        def: "seeds"
+        tooltip: "init: the initial values: seeds (uniform regions' values, PEDetection's) or peaks (the histogram's)"
+      - combo: "Mixing"
+        bind: "{keys}.mixing"
+        options: ["Per value", "Global"]
+        values: ["per_value", "global"]
+        def: "per_value"
+        tooltip: "mixing: per_value (PEDetection's spatially variant mixture: crisp materials) or global (one weight per class)"
+      - input_int: "Bins"
+        bind: "{keys}.bins"
+        lo: 16
+        hi: 65536
+        def: 256
+        tooltip: "bins: histogram bins over the values' range (16 .. 65536)"
+      - slider_float: "Initial sigma"
+        bind: "{keys}.initial_sigma"
+        lo: 0
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 0
+        tooltip: "initial_sigma: every class's starting width; 0: 34.64/255 of the range, PEDetection's (data; 0 .. ); the table sets no other end, so the slider's is a guess"
+      - input_int: "Iterations"
+        bind: "{keys}.iterations"
+        lo: 1
+        hi: 100000
+        def: 100
+        tooltip: "iterations: at most this many EM steps (1 .. 100000)"
+      - slider_float: "Tolerance"
+        bind: "{keys}.tolerance"
+        lo: 0
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 1e-06
+        tooltip: "tolerance: stop when no mean moves and no variance changes by more than this share (0 .. 1)"
+      - slider_float: "Membership"
+        bind: "{keys}.membership"
+        lo: 0
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 0.1
+        tooltip: "membership: a class's member range: the values where its probability is at least this (0 .. 1)"
+      - slider_float: "Separation"
+        bind: "{keys}.separation"
+        lo: 0
+        hi: 10
+        range: key
+        fmt: "%g"
+        def: 0.5
+        tooltip: "separation: with classes 0: neighbouring classes closer than this many sigmas, or with no dip in the histogram between them, become one; 0 keeps them all (0 .. 10)"
+      - slider_int: "Seed stride"
+        bind: "{keys}.seed_stride"
+        lo: 1
+        hi: 64
+        range: key
+        def: 2
+        tooltip: "seed_stride: init seeds: voxels between seed candidates along each axis (voxel; 1 .. 64)"
+      - slider_float: "Seed fraction"
+        bind: "{keys}.seed_fraction"
+        lo: 0
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 0.05
+        tooltip: "seed_fraction: init seeds: the lowest-gradient share of the candidates tested (0 .. 1)"
+      - combo: "Roles"
+        bind: "{keys}.roles"
+        options: ["Automatic", "Ct", "None"]
+        values: ["automatic", "ct", "none"]
+        def: "automatic"
+        tooltip: "roles: automatic (CT roles when the values look like HU), ct, or none"
+      - slider_float: "Hu slope"
+        bind: "{keys}.hu_slope"
+        lo: -10
+        hi: 10
+        range: key
+        fmt: "%g"
+        def: 1
+        tooltip: "hu_slope: roles: HU = value x hu_slope + hu_intercept; the table sets no range, so the slider's is a guess"
+      - slider_float: "Hu intercept"
+        bind: "{keys}.hu_intercept"
+        lo: -1
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 0
+        tooltip: "hu_intercept: roles: HU = value x hu_slope + hu_intercept; the table sets no range, so the slider's is a guess"
+
+  material_classes_panel:
+    args: { keys: "materials", title: "Material classes", id: material_classes_panel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - slot: before
+      - include: material_classes_params
+        args: { keys: "{keys}" }
+      - slot: after

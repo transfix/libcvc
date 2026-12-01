@@ -138,6 +138,11 @@ void cancel_sliced_job(app &app, int pid);
 // Whether the task is still running (finished tasks' processes are reaped here).
 bool sliced_job_running(app &app, int pid);
 
+// How many of the app's tasks are still running (finished ones are reaped first): what a host that
+// waits for a settled frame waits on beside its nodes' own work, as the golden-image harness does
+// for a document's (<op>-start ...) job.
+std::size_t sliced_jobs_running(app &app);
+
 // Ask a task's job to stop: its cancel(), so the job ends at its next step (or the running chunk's
 // next check) and the process then ends by itself, running on_cancelled. Unlike cancel_sliced_job
 // this touches no scheduler, so it is safe from any thread and from inside another process's step

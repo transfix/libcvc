@@ -1,0 +1,194 @@
+# material_classes.ari — golden: V11b's demo (examples/ariadne/documents/material_classes.ari) on a
+# synthetic chest CT in place of the FUMPE scan, so no patient image is committed: data/
+# chest_phantom.tar.gz, made by data/chest_phantom.py and laid out as the cvc/fumpe-pat001 package
+# is (share/<case>/ct.rawiv as DICOM stored values, mask.rawiv). The document is the demo's but for
+# that data: block: the classifier runs as a job (volume.materials-start, which the harness waits
+# for), its role labels are put back into the CT's dataset and drawn through the fixed palette over
+# the CT, the "clot" mask over both, and the panel lists each role's range in HU.
+
+meta:
+  name: golden material_classes
+  min_libcvc: 4.0.12
+
+data:
+  ct:   { uri: data/chest_phantom.tar.gz, path: share/chest-phantom/ct.rawiv, as: volume }
+  clot: { uri: data/chest_phantom.tar.gz, path: share/chest-phantom/mask.rawiv, as: volume }
+
+init: |
+  (state-set "mc.show_roles" "1")
+  (state-set "mc.show_clot" "1")
+
+# Classify once the CT is in; take the result in once the job is done; keep the overlay planes on
+# the CT plane's index.
+on_tick: |
+  (if (and (= (state-get "data.ct.status") "ready") (!= (state-get "mc.started") "1"))
+      (begin
+        (state-set "mc.started" "1")
+        (volume.materials-start "data.ct.volume" (dict "hu_intercept" -1024) "mc.job")))
+  (if (and (= (state-get "mc.job.busy") "0")
+           (!= (state-get "mc.job.pid") "")
+           (!= (state-get "mc.job.pid") (state-get "mc.stored")))
+      (let ((r (state-data-get "mc.job.result")))
+        (if r
+            (begin
+              (data-put "ct" "labels" (get-attr r "labels"))
+              (data-put "ct" "roles" (get-attr r "role_labels"))
+              (for role (list "lung" "partial_volume" "fat" "soft_tissue" "contrast" "bone")
+                (state-set (str-concat "mc.range." role) "none"))
+              (for g (get-attr r "role_ranges")
+                (state-set (str-concat "mc.range." (get-attr g "role"))
+                           (str-concat (str (int (- (get-attr g "lo") 1024))) " .. "
+                                       (str (int (- (get-attr g "hi") 1024))) " HU")))
+              (state-set "mc.classes" (str (length (get-attr r "classes"))))))
+        (state-set "mc.stored" (state-get "mc.job.pid"))))
+  (let ((n (state-get "graphics.root.children.ct_z.slice.count")))
+    (if (and n (!= n "") (> (int n) 0) (!= (state-get "mc.centred") "1"))
+        (begin                         ; the middle plane, once the CT is in
+          (state-set "graphics.root.children.ct_z.slice.index" (str (int (/ (int n) 2))))
+          (state-set "mc.centred" "1"))))
+  (let ((i (state-get "graphics.root.children.ct_z.slice.index")))
+    (if (!= i (state-get "graphics.root.children.roles_z.slice.index"))
+        (state-set "graphics.root.children.roles_z.slice.index" i))
+    (if (!= i (state-get "graphics.root.children.clot_z.slice.index"))
+        (state-set "graphics.root.children.clot_z.slice.index" i)))
+
+menubar:
+  - menu: Sim
+    items:
+      - menu_item: Quit
+        on: quit
+
+windows:
+  - window: Material classes
+    id: materials
+    pos: [8, 8]
+    size: [300, 704]
+    children:
+      - text: CT
+        bind: data.ct.status
+      - progress: loading
+        bind: data.ct.progress
+        overlay: data.ct.status
+      - separator: {}
+      - text: Classifier
+        bind: mc.job.status
+      - progress: progress
+        bind: mc.job.progress
+        hi: 100
+        overlay: mc.job.phase
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Stop
+            on: (job.cancel (int (state-get "mc.job.pid")))
+            enabled_when: (= (state-get "mc.job.stoppable") "1")
+          - button: Again
+            on: (state-set "mc.started" "0")
+            enabled_when: (and (= (state-get "data.ct.status") "ready") (!= (state-get "mc.job.busy") "1"))
+            tooltip: "classify the CT again"
+          - button: Save roles
+            on: (data-save "data.ct.roles" "material_roles.rawiv")
+            enabled_when: (!= (state-get "mc.classes") "")
+            tooltip: "each voxel's role index (0 air .. 6 bone) as a volume"
+      - text: Classes
+        bind: mc.classes
+      - separator: {}
+      # The palette the roles plane draws (its transfer function below), with each role's range.
+      - text: lung
+        bind: mc.range.lung
+        color: [0.35, 0.6, 1.0]
+      - text: partial volume
+        bind: mc.range.partial_volume
+        color: [0.55, 0.75, 0.85]
+      - text: fat
+        bind: mc.range.fat
+        color: [1.0, 0.85, 0.3]
+      - text: soft tissue
+        bind: mc.range.soft_tissue
+        color: [0.95, 0.55, 0.5]
+      - text: contrast (vessels)
+        bind: mc.range.contrast
+        color: [1.0, 0.2, 0.15]
+      - text: bone
+        bind: mc.range.bone
+        color: [1.0, 1.0, 0.8]
+      - text: clot (expert mask)
+        color: [0.2, 1.0, 0.4]
+      - separator: {}
+      - checkbox: Materials
+        bind: mc.show_roles
+      - checkbox: Clot mask
+        bind: mc.show_clot
+      - slider_int: Slice
+        bind: graphics.root.children.ct_z.slice.index
+        range: key                     # 0 .. the CT's last plane (the index key's min / max)
+        lo: 0
+        hi: 1                          # until the CT is in
+      - text: "Research use only; not for clinical use."
+  - window: Axial slice
+    id: axial
+    pos: [316, 8]
+    size: [636, 704]
+    children:
+      - type: viewport
+        view: axial
+        mode: slice
+        axis: z
+        chrome: false
+        clear_color: [0.0, 0.0, 0.0]
+        width: 616
+        height: 640
+        caption: "drag: pan   wheel: zoom   double-click: frame"
+
+# Behind the windows, a gradient in the scene's background colours, in place of the main view: the
+# planes are drawn in the Axial slice view, and the main view's camera, framed on what the scene
+# holds when it is realized, would show the CT's plane edge-on between the windows.
+main_window:
+  show: gradient
+  gradient: { colors: ["#1a1f29", "#050508"] }
+
+# Every plane is mirrored in y (scale -1): a DICOM image's rows run from the patient's front to
+# their back, so with y up the spine would be at the top. Mirrored, the slice shows as radiologists
+# read it, the front at the top and the patient's left on the right.
+scene:
+  chrome: false
+  background: { top: [0.10, 0.12, 0.16], bottom: [0.02, 0.02, 0.03] }
+  nodes:
+    # The CT, in grey from -1024 to 476 HU (stored 0 .. 1500): lungs and soft tissue both show.
+    - node: ct_z
+      type: volume_slice
+      source: { data: ct }
+      axis: z
+      transform: { scale: [1, -1, 1] }
+      overlay_offset: 4
+      transfer_function: { preset: grayscale, domain: [0, 1500] }
+    # The materials: each voxel's role index through one palette (domain -0.5 .. 6.5 puts index k
+    # at (k + 0.5) / 7, where its colour is), translucent over the CT; air clear.
+    - node: roles_z
+      type: volume_slice
+      source: { data: ct, item: roles }
+      axis: z
+      transform: { scale: [1, -1, 1] }
+      opaque: 0
+      overlay_offset: 2
+      visible: { bind: mc.show_roles, default: true }
+      transfer_function:
+        domain: [-0.5, 6.5]
+        color: [[0.0714, 0, 0, 0], [0.2143, 0.35, 0.6, 1.0], [0.3571, 0.55, 0.75, 0.85],
+                [0.5, 1.0, 0.85, 0.3], [0.6429, 0.95, 0.55, 0.5], [0.7857, 1.0, 0.2, 0.15],
+                [0.9286, 1.0, 1.0, 0.8]]
+        alpha: [[0.0714, 0], [0.2143, 0.45], [0.3571, 0.2], [0.5, 0.3], [0.6429, 0.18],
+                [0.7857, 0.8], [0.9286, 0.7]]
+    # The expert's clot mask: 1 inside, in green over both.
+    - node: clot_z
+      type: volume_slice
+      source: { data: clot }
+      axis: z
+      transform: { scale: [1, -1, 1] }
+      opaque: 0
+      overlay_offset: 0
+      visible: { bind: mc.show_clot, default: true }
+      transfer_function:
+        domain: [0, 1]
+        color: [[0, 0, 0, 0], [1, 0.2, 1.0, 0.4]]
+        alpha: [[0, 0], [0.5, 0], [1, 0.9]]
