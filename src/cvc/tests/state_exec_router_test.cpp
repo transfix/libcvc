@@ -2847,6 +2847,79 @@ TEST(Router, RT01_OneGroupNeverRoutes) {
   }
 }
 
+// RT-3 (S3.md 4, S3d.0): a group that is not an island (exec_group::options::island false) and has
+// no prefix homes the keys no prefix covers at group 0, as a group with a prefix does: its send on
+// a `/`-global key reaches a waiter in group 0, and its own wait on one is served from group 0. It
+// homes no key itself (a document group's prefix stays that group's, and an uncovered key stays
+// group 0's), turns the router on while it lives and off when it goes, and its teardown forwards
+// what it holds to the keys' homes. An island beside group 0 leaves the router off and never
+// consulted, as RT-1 has it; so does a non-island setting on a group with a prefix of its own.
+TEST(Router, RT03_NonIslandGroups) {
+  rt_app a;
+  rt_node g0(a.app);
+  {
+    rt_node island(a.app, "island", {}, "island");
+    EXPECT_FALSE(a.router().active()) << "an island turned the router on";
+    EXPECT_FALSE(a.router().has_prefix(island.group()->route()));
+  }
+  EXPECT_EQ(a.router().consulted(), 0u) << "the router was consulted with no group routed";
+  {
+    rt_node na(a.app, "na", {}, "na", [](exec_group::options &o) { o.island = false; });
+    EXPECT_TRUE(a.router().active()) << "a non-island group left the router off";
+    EXPECT_TRUE(a.router().has_prefix(na.group()->route()));
+    EXPECT_FALSE(a.router().prefix_registered("")) << "the non-island registered a real prefix";
+    EXPECT_TRUE(a.router().home_of("rt3.global").is_group0()) << "the non-island became a home";
+
+    // Its send on a `/` key from its chroot reaches group 0's waiter.
+    const int w = g0.submit(rt_recv("rt3.global"));
+    g0.pump();
+    ASSERT_EQ(g0.state(w), "waiting");
+    const int snd = na.submit(rt_send("/rt3.global", "from na"), "docs.na");
+    na.pump();
+    EXPECT_EQ(na.outcome(snd), "sent");
+    EXPECT_TRUE(g0.posted()) << "the send was not posted to group 0";
+    g0.pump();
+    EXPECT_EQ(g0.outcome(w), "from na");
+    EXPECT_EQ(na.sched().total_pending_messages(), 0u) << "queued in the non-island";
+
+    // Its wait on an uncovered key is served from group 0, by a later send there.
+    const int r = na.submit(rt_recv("/rt3.back"), "docs.na");
+    na.pump();
+    ASSERT_EQ(na.state(r), "waiting");
+    EXPECT_TRUE(g0.posted()) << "the wait did not subscribe at group 0";
+    const int back = g0.submit(rt_send("rt3.back", "from g0"));
+    EXPECT_TRUE(rt_settle({&g0, &na}));
+    EXPECT_EQ(g0.outcome(back), "sent");
+    EXPECT_EQ(na.outcome(r), "from g0");
+
+    // A document group's prefix stays its home: the non-island's send on it goes there.
+    rt_node d(a.app, "d", {"docs.d"}, "d");
+    const int dw = d.submit(rt_recv("docs.d.k"));
+    d.pump();
+    const int ds = na.submit(rt_send("docs.d.k", "to d"));
+    EXPECT_TRUE(rt_settle({&g0, &na, &d}));
+    EXPECT_EQ(na.outcome(ds), "sent");
+    EXPECT_EQ(d.outcome(dw), "to d");
+
+    // A host's post into the non-island on an uncovered key (unrouted: the caller chose the group)
+    // is forwarded to group 0 at its teardown, as a group with a prefix forwards what it holds.
+    ASSERT_TRUE(na.group()->route().post_message("rt3.held", value_t(std::string("held"))));
+  }
+  EXPECT_FALSE(a.router().active()) << "the router stayed on after the non-island went";
+  g0.pump();
+  EXPECT_EQ(g0.sched().pending_message_count("rt3.held"), 1u)
+      << "the non-island's teardown did not forward what it held to group 0";
+
+  // A non-island setting on a group with a prefix: it is the home of its prefix, as before.
+  {
+    rt_node p(a.app, "p", {"docs.p"}, "p", [](exec_group::options &o) { o.island = false; });
+    EXPECT_TRUE(a.router().active());
+    EXPECT_EQ(a.router().home_of("docs.p.k"), p.group()->route());
+    EXPECT_TRUE(a.router().home_of("rt3.other").is_group0());
+  }
+  EXPECT_FALSE(a.router().active());
+}
+
 // DT-3 (td 8.9; S2.md 4): MS-12's cells in deterministic mode against threaded mode (each step a
 // pump_all of one group on any of the pool's threads, each pump moved to another thread than the
 // last; settling pumps them all at once): the same outcomes, at threads 1, 2 and 4.

@@ -185,6 +185,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/geometry/contour_intrinsics.h
   ../../inc/cvc/mol/blur.h
   ../../inc/cvc/mol/molecule.h
+  ../../inc/cvc/mol/view.h
   ../../inc/cvc/volume/point_classes.h
   ../../inc/cvc/volume/point_class_intrinsics.h
   ../../inc/cvc/volume/segmentation.h
@@ -196,6 +197,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/volume/segmentation_intrinsics.h
   ../../inc/cvc/volume/volume_filter.h
   ../../inc/cvc/volume/volume_filter_intrinsics.h
+  ../../inc/cvc/volume/material_classes.h
+  ../../inc/cvc/volume/material_classes_intrinsics.h
   ../../inc/cvc/model/model.h
   ../../inc/cvc/model/model_file_io.h
   ../../inc/cvc/volume/volume_ops.h
@@ -375,6 +378,7 @@ set(SOURCE_FILES
   utility/xml_lite.cpp
   mol/blur.cpp
   mol/molecule.cpp
+  mol/view.cpp
   volume/point_classes.cpp
   volume/point_class_intrinsics.cpp
   volume/segmentation/genseg.cpp
@@ -385,6 +389,8 @@ set(SOURCE_FILES
   volume/segmentation/segmentation_intrinsics.cpp
   volume/volume_filter.cpp
   volume/volume_filter_intrinsics.cpp
+  volume/material_classes.cpp
+  volume/material_classes_intrinsics.cpp
   image/image.cpp
   image/image_decode.cpp
   image/magick_io.cpp
@@ -1742,6 +1748,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)
 # What the main window shows (ARIADNE_SHELL.md 4.14, main_window:): its leaves and its geometry.
 list(APPEND SOURCE_FILES ariadne/main_window.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/main_window.h)
+# A document's settings kept across runs (ARIADNE_SHELL.md 4.13, saved:): the format, the
+# owner-only file natively and localStorage in the browser.
+list(APPEND SOURCE_FILES ariadne/saved_settings.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/saved_settings.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)
@@ -3411,6 +3421,14 @@ else()
     target_compile_features(ariadne_wasm_browser_test PRIVATE cxx_std_20)
     # The process exits with main's status. -sFETCH: Ariadne links cvc::net's fetch backend.
     target_link_options(ariadne_wasm_browser_test PRIVATE -sEXIT_RUNTIME=1
+      -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=4mb -sFETCH=1)
+    # ARIADNE_SHELL.md 4.13 (SH16): the shell's settings in the page's localStorage, across a
+    # reload: two node processes on one --localstorage-file (ci.yml's wasm-guests job).
+    add_executable(ariadne_saved_settings_web_test tests/ariadne_saved_settings_web_test.cpp)
+    target_link_libraries(ariadne_saved_settings_web_test PRIVATE cvc GTest::gtest
+      GTest::gtest_main)
+    target_compile_features(ariadne_saved_settings_web_test PRIVATE cxx_std_20)
+    target_link_options(ariadne_saved_settings_web_test PRIVATE -sEXIT_RUNTIME=1
       -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=4mb -sFETCH=1)
   endif()
 endif()

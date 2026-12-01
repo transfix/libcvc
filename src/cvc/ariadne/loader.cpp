@@ -20,14 +20,15 @@
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h> // main_window: (ARIADNE_SHELL.md 4.14)
-#include <cvc/ariadne/media.h>    // §5.11 image: fit / shape / URI src
+#include <cvc/ariadne/media.h>       // §5.11 image: fit / shape / URI src
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
-#include <cvc/ariadne/requires.h> // free_heads: a granted function brings the ones it calls
-#include <cvc/ariadne/sandbox.h>  // ARIADNE_SHELL.md 4.12 what a sandboxed mount may read (SH12)
-#include <cvc/ariadne/uri.h>      // §12/§13 import: resolve library URIs (file/state/http)
-#include <cvc/core/app.h>         // app.slot: the app's block parsers
-#include <cvc/core/config.h>      // CVC_VERSION_STRING (generated from project(VERSION))
-#include <cvc/core/sim_tick.h>    // sim_rate_valid: scene: clock: hz
+#include <cvc/ariadne/requires.h>    // free_heads: a granted function brings the ones it calls
+#include <cvc/ariadne/sandbox.h>     // ARIADNE_SHELL.md 4.12 what a sandboxed mount may read (SH12)
+#include <cvc/ariadne/saved_settings.h> // saved: (ARIADNE_SHELL.md 4.13)
+#include <cvc/ariadne/uri.h>            // §12/§13 import: resolve library URIs (file/state/http)
+#include <cvc/core/app.h>               // app.slot: the app's block parsers
+#include <cvc/core/config.h>            // CVC_VERSION_STRING (generated from project(VERSION))
+#include <cvc/core/sim_tick.h>          // sim_rate_valid: scene: clock: hz
 // §12 channel lint: parse a script (parser.h) and walk its value_t / symbol / list_ptr AST
 // (types.h) for the static msg-* channel references.
 #include <cvc/state/state_exec/parser.h>
@@ -111,7 +112,8 @@ constexpr const char *kBuiltinBlocks[] = {
     "on_signal",    "units",   "import",       "channels",      "lint",          "args",
     "requires",     "keys",    "windows_menu", "tests",         "functions",     "data",
     "assets",       "scenes",  "clock",        "menu_collapse", "notifications", "prototypes",
-    "context_menu", "state",   "main_window",  "front",         "contributes",   "shares"};
+    "context_menu", "state",   "main_window",  "front",         "contributes",   "shares",
+    "saved"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -143,6 +145,23 @@ std::vector<std::string> builtin_ari_blocks() {
   return std::vector<std::string>(std::begin(kBuiltinBlocks), std::end(kBuiltinBlocks));
 }
 
+namespace {
+// The scene node types the loader and cvcGL build themselves (builtin_scene_node_types).
+constexpr const char *kBuiltinSceneNodeTypes[] = {"geometry", "volume", "volren", "volslice",
+                                                  "group"};
+bool is_builtin_scene_node_type(const std::string &type) {
+  for (const char *t : kBuiltinSceneNodeTypes)
+    if (type == t)
+      return true;
+  return false;
+}
+} // namespace
+
+std::vector<std::string> builtin_scene_node_types() {
+  return std::vector<std::string>(std::begin(kBuiltinSceneNodeTypes),
+                                  std::end(kBuiltinSceneNodeTypes));
+}
+
 // ---- the .ari schema (docs/ARIADNE.md §14) ----------------------------------
 // src/cvc/ariadne/schema/ari.v1.schema.json, compiled in by CMake/CvcEmbedText.cmake.
 namespace detail {
@@ -153,6 +172,163 @@ extern const std::size_t ari_schema_text_size;
 std::string ari_schema_json() {
   return std::string(reinterpret_cast<const char *>(detail::ari_schema_text),
                      detail::ari_schema_text_size);
+}
+
+// ---- §14.5 custom types' schemas ----------------------------------------------------------------
+namespace {
+// An app's custom schemas (register_custom_schema), by kind and name, as registered; and how many
+// registrations there have been, which a compiled check compares to know it is stale.
+struct custom_schema_table {
+  static constexpr const char *app_slot = "cvc.ariadne.custom-schemas";
+  std::mutex m;
+  std::map<std::pair<CustomSchemaKind, std::string>, std::string> schemas;
+  std::uint64_t generation = 0;
+};
+
+bool custom_schema_name_ok(const std::string &name) {
+  if (name.empty())
+    return false;
+  for (const char c : name)
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-' && c != '.')
+      return false;
+  return true;
+}
+
+#ifdef CVC_ARIADNE_HAVE_JSONSCHEMA
+using sjson = nlohmann::json;
+
+// "^(a|b|c)$": a pattern that takes exactly the keys of `props`.
+std::string names_pattern(const sjson &props) {
+  std::string out;
+  for (const auto &kv : props.items())
+    out += (out.empty() ? "" : "|") + kv.key();
+  return "^(" + out + ")$";
+}
+
+// A custom widget or node type's entry: its own keys (`own`), the shared ones (`$defs/<shared>`,
+// by reference for their values and by the pattern of their names; none when `shared` is empty),
+// x- keys, and closed unless `own` says otherwise: the shape every w_<type>, n_<type> and
+// p_<generator> of the schema has.
+sjson custom_entry(sjson own, const std::string &shared, const sjson &defs) {
+  own["type"] = "object";
+  if (!shared.empty()) {
+    sjson all = sjson::array({{{"$ref", "#/$defs/" + shared}}});
+    if (own.contains("allOf") && own["allOf"].is_array())
+      for (sjson &e : own["allOf"])
+        all.push_back(std::move(e));
+    own["allOf"] = std::move(all);
+  }
+  if (!own.contains("patternProperties") || !own["patternProperties"].is_object())
+    own["patternProperties"] = sjson::object();
+  if (!shared.empty())
+    own["patternProperties"][names_pattern(defs.at(shared).at("properties"))] = true;
+  own["patternProperties"]["^x-"] = true;
+  if (!own.contains("additionalProperties"))
+    own["additionalProperties"] = false;
+  return own;
+}
+
+// `entry` as $defs/<def>, the entry of `name` in the dispatch $defs/<dispatch>: an allOf of
+// {if: <key> is <name>, then: ...} cases, the last the open fallback for every other name (its
+// if: <key> is none of them). `then` is what the case holds the map to. A name the schema has a
+// case for keeps its case, which now names this entry.
+void add_case(sjson &defs, const std::string &dispatch, const std::string &key,
+              const std::string &def, const std::string &name, sjson entry, sjson then) {
+  defs[def] = std::move(entry);
+  sjson &cases = defs.at(dispatch).at("allOf");
+  for (const sjson &c : cases)
+    if (c.value(sjson::json_pointer("/if/properties/" + key + "/const"), std::string()) == name)
+      return;
+  cases.insert(cases.end() - 1,
+               sjson{{"if", {{"required", {key}}, {"properties", {{key, {{"const", name}}}}}}},
+                     {"then", std::move(then)}});
+  cases.back().at("if").at("properties").at(key).at("not").at("enum").push_back(name);
+}
+
+// The schema `app` checks with: the .ari schema and its custom schemas. `generation` (if given)
+// gets the count of registrations it holds.
+sjson effective_schema(cvc::app &app, std::uint64_t *generation) {
+  sjson root = sjson::parse(ari_schema_json());
+  custom_schema_table &t = app.slot<custom_schema_table>();
+  std::lock_guard<std::mutex> lock(t.m);
+  if (generation)
+    *generation = t.generation;
+  sjson &defs = root.at("$defs");
+  for (const auto &kv : t.schemas) {
+    sjson own = sjson::parse(kv.second); // it parsed when it was registered
+    const std::string &name = kv.first.second;
+    switch (kv.first.first) {
+    case CustomSchemaKind::Widget:
+      add_case(defs, "custom_widget", "type", "w_" + name, name,
+               custom_entry(std::move(own), "widget_common", defs),
+               {{"$ref", "#/$defs/w_" + name}});
+      break;
+    case CustomSchemaKind::Node:
+      add_case(defs, "node_typed", "type", "n_" + name, name,
+               custom_entry(std::move(own), "node_custom", defs), {{"$ref", "#/$defs/n_" + name}});
+      break;
+    case CustomSchemaKind::Generator:
+      add_case(defs, "data_generate", "generate", "p_" + name, name,
+               custom_entry(std::move(own), "", defs),
+               {{"properties", {{"params", {{"$ref", "#/$defs/p_" + name}}}}}});
+      break;
+    case CustomSchemaKind::Block:
+      defs.at("document").at("properties")[name] = std::move(own);
+      break;
+    }
+  }
+  return root;
+}
+
+std::uint64_t custom_schema_generation(cvc::app &app) {
+  custom_schema_table &t = app.slot<custom_schema_table>();
+  std::lock_guard<std::mutex> lock(t.m);
+  return t.generation;
+}
+#endif // CVC_ARIADNE_HAVE_JSONSCHEMA
+} // namespace
+
+std::string register_custom_schema(cvc::app &app, CustomSchemaKind kind, const std::string &name,
+                                   const std::string &schema_json) {
+  using Kind = CustomSchemaKind;
+  if (!custom_schema_name_ok(name))
+    return "'" + name + "' is not a type name (letters, digits, '_', '-' and '.')";
+  if ((kind == Kind::Widget && is_builtin_widget_type(name)) ||
+      (kind == Kind::Node && is_builtin_scene_node_type(name)) ||
+      (kind == Kind::Block && is_builtin_block(name)))
+    return "'" + name + "' is built in: its schema is the .ari schema's own";
+#ifdef CVC_ARIADNE_HAVE_JSONSCHEMA
+  try {
+    const sjson s = sjson::parse(schema_json);
+    if (!s.is_object())
+      return "the schema is not a JSON object";
+    if (kind != Kind::Block && s.contains("properties") && !s["properties"].is_object())
+      return "the schema's properties is not an object";
+  } catch (const std::exception &e) {
+    return std::string("the schema does not parse: ") + e.what();
+  }
+#endif
+  custom_schema_table &t = app.slot<custom_schema_table>();
+  std::lock_guard<std::mutex> lock(t.m);
+  t.schemas[{kind, name}] = schema_json;
+  ++t.generation;
+  return std::string();
+}
+
+bool has_custom_schema(cvc::app &app, CustomSchemaKind kind, const std::string &name) {
+  custom_schema_table &t = app.slot<custom_schema_table>();
+  std::lock_guard<std::mutex> lock(t.m);
+  return t.schemas.count({kind, name}) != 0;
+}
+
+std::string ari_schema_json(cvc::app &app) {
+#ifdef CVC_ARIADNE_HAVE_JSONSCHEMA
+  if (custom_schema_generation(app) != 0)
+    return effective_schema(app, nullptr).dump(2) + "\n";
+#else
+  (void)app;
+#endif
+  return ari_schema_json();
 }
 
 std::string SchemaIssue::text() const {
@@ -304,6 +480,8 @@ struct Ctx {
   std::map<std::string, YAML::Node> prototypes;
   std::set<std::string> using_protos;
   std::vector<std::pair<std::string, YAML::Node>> proto_assets;
+  // §14 the expansions already checked against the schema: a prototype's name and its args.
+  std::set<std::string> checked_uses;
 
   // §12 cross-file libraries: `import:` merges another .ari file's units in. base_dir is the
   // importing file's directory (relative imports resolve against it; empty for load_string).
@@ -425,6 +603,10 @@ YAML::Mark mark_at(const YAML::Node &root, const std::vector<std::string> &token
 
 // ---- §14 checking a document against the .ari schema -------------------------------------------
 
+// What a check holds a YAML tree to: the whole document, a widget (an include: expansion, a unit)
+// or a scene node (a use:'s expansion, a prototype).
+enum class schema_root { document, widget, node };
+
 #ifdef CVC_ARIADNE_HAVE_JSONSCHEMA
 // The top-level blocks a document may use besides the schema's own: the ones `app` registered
 // (register_ari_block) and the ones the document declares in customs: (`- block: <name>`).
@@ -491,31 +673,47 @@ njson yaml_to_json(const YAML::Node &n) {
   }
 }
 
-// The schema's two compiled validators — the document's, and $defs/widget's for an include:
-// expansion — each built on an app at its first use: compiling the schema is most of a check's
-// cost.
+// The schema's three compiled validators — the document's, $defs/widget's for an include:
+// expansion and $defs/node's for a use:'s — each built on an app at its first use: compiling the
+// schema is most of a check's cost. A custom schema registered since (register_custom_schema)
+// makes them stale.
 struct schema_checkers {
   static constexpr const char *app_slot = "cvc.ariadne.ari-schema";
   std::mutex m;
-  std::string error; // why the schema did not compile (a broken build; never otherwise)
-  std::unique_ptr<nlohmann::json_schema::json_validator> document, widget;
+  std::string error; // why the schema did not compile (a broken build or custom schema)
+  std::unique_ptr<nlohmann::json_schema::json_validator> document, widget, node;
+  std::uint64_t generation = 0; // the custom schemas' generation they were compiled with
 };
 
-// `c`'s validator for a document or a widget, compiled now if it is not yet; null (and c.error
-// set) when the schema does not compile. Call with c.m held.
-nlohmann::json_schema::json_validator *checker(schema_checkers &c, bool widget) {
-  std::unique_ptr<nlohmann::json_schema::json_validator> &v = widget ? c.widget : c.document;
+// `c`'s validator for `root`, compiled now if it is not yet (or `app` registered a custom schema
+// since); null (and c.error set) when the schema does not compile. Call with c.m held.
+nlohmann::json_schema::json_validator *checker(cvc::app &app, schema_checkers &c,
+                                               schema_root root) {
+  if (const std::uint64_t now = custom_schema_generation(app); now != c.generation) {
+    c.document.reset();
+    c.widget.reset();
+    c.node.reset();
+    c.error.clear();
+    c.generation = now;
+  }
+  std::unique_ptr<nlohmann::json_schema::json_validator> *slot = &c.document;
+  if (root == schema_root::widget)
+    slot = &c.widget;
+  else if (root == schema_root::node)
+    slot = &c.node;
+  std::unique_ptr<nlohmann::json_schema::json_validator> &v = *slot;
   if (v || !c.error.empty())
     return v.get();
   try {
-    njson root = njson::parse(ari_schema_json());
-    if (widget) { // $defs/widget as a root of its own: the same document, its top level a widget
+    njson schema = effective_schema(app, nullptr);
+    if (root != schema_root::document) { // $defs/widget or $defs/node as a root of its own
       for (const char *k : {"type", "if", "then", "else"})
-        root.erase(k);
-      root["allOf"] = njson::array({{{"$ref", "#/$defs/widget"}}});
+        schema.erase(k);
+      schema["allOf"] = njson::array(
+          {{{"$ref", root == schema_root::widget ? "#/$defs/widget" : "#/$defs/node"}}});
     }
     auto made = std::make_unique<nlohmann::json_schema::json_validator>();
-    made->set_root_schema(std::move(root));
+    made->set_root_schema(std::move(schema));
     v = std::move(made);
   } catch (const std::exception &e) {
     c.error = e.what();
@@ -540,11 +738,11 @@ struct raw_collector : nlohmann::json_schema::error_handler {
   }
 };
 
-std::vector<raw_issue> run_schema(cvc::app &app, const njson &instance, bool widget) {
+std::vector<raw_issue> run_schema(cvc::app &app, const njson &instance, schema_root root) {
   schema_checkers &c = app.slot<schema_checkers>();
   raw_collector collector;
   std::lock_guard<std::mutex> lock(c.m);
-  nlohmann::json_schema::json_validator *v = checker(c, widget);
+  nlohmann::json_schema::json_validator *v = checker(app, c, root);
   if (!v)
     return {{"", "the .ari schema does not compile (" + c.error + ")", njson()}};
   try {
@@ -690,12 +888,13 @@ std::string issue_message(const raw_issue &r) {
   return v + ": " + m;
 }
 
-// Where `node` (a document, or with `widget` a widget) breaks the .ari schema. Positions are
-// looked up in `positions` (the node itself, or the template a clone was made from); an issue
-// whose place it does not have is left at line 0. A top-level key in `allowed` is accepted, and
-// with `skip_tokens` so is a string still holding a {name} token (a unit checked with only the
-// args it declares); a repeat's {i} and {key} always are. Sorted by position. Needs the validator.
-std::vector<SchemaIssue> schema_issues(cvc::app &app, const YAML::Node &node, bool widget,
+// Where `node` (a document, a widget or a scene node, as `root` says) breaks the .ari schema.
+// Positions are looked up in `positions` (the node itself, or the template a clone was made from);
+// an issue whose place it does not have is left at line 0. A top-level key in `allowed` is
+// accepted, and with `skip_tokens` so is a string still holding a {name} token (a unit or a
+// prototype checked with only the args it declares); a repeat's {i} and {key} always are. Sorted
+// by position. Needs the validator.
+std::vector<SchemaIssue> schema_issues(cvc::app &app, const YAML::Node &node, schema_root root,
                                        const YAML::Node &positions,
                                        const std::set<std::string> &allowed, bool skip_tokens) {
   // §6.7 the validator goes down the tree a level of YAML at a time on the native stack: a tree
@@ -707,7 +906,10 @@ std::vector<SchemaIssue> schema_issues(cvc::app &app, const YAML::Node &node, bo
     i.message = "nested more than " + std::to_string(kMaxSchemaDepth) +
                 " levels of YAML deep, the most the schema check goes (docs/ARIADNE.md §6.7): "
                 "this " +
-                (widget ? "widget" : "document") + " is not checked";
+                (root == schema_root::widget ? "widget"
+                 : root == schema_root::node ? "node"
+                                             : "document") +
+                " is not checked";
     if (const YAML::Mark mark = mark_at(positions, deep, false); !mark.is_null()) {
       i.line = mark.line + 1;
       i.column = mark.column + 1;
@@ -722,7 +924,7 @@ std::vector<SchemaIssue> schema_issues(cvc::app &app, const YAML::Node &node, bo
     std::string place; // the pointer to the value at fault: the key's own for an unknown key
   };
   std::vector<found> all;
-  for (raw_issue &r : run_schema(app, yaml_to_json(node), widget)) {
+  for (raw_issue &r : run_schema(app, yaml_to_json(node), root)) {
     // An error inside an allOf, anyOf or oneOf comes with "[combination: allOf / case#0] " before
     // it, and an allOf adds a summary that repeats its cases' errors: the error is the same
     // without the prefix, and the summary says nothing more.
@@ -790,18 +992,19 @@ std::vector<SchemaIssue> schema_issues(cvc::app &app, const YAML::Node &node, bo
 }
 #endif // CVC_ARIADNE_HAVE_JSONSCHEMA
 
-// Check `node` (a document, or with `widget` a widget) found in `source` against the schema, and
-// add what it breaks to the load's issues and warnings. `positions` is where its positions are
-// (see schema_issues); an issue without one takes `fallback`'s, in `fallback_source`.
-void check_schema(Ctx &ctx, const YAML::Node &node, bool widget, const std::string &source,
+// Check `node` (a document, a widget or a scene node, as `root` says) found in `source` against
+// the schema, and add what it breaks to the load's issues and warnings. `positions` is where its
+// positions are (see schema_issues); an issue without one takes `fallback`'s, in
+// `fallback_source`.
+void check_schema(Ctx &ctx, const YAML::Node &node, schema_root root, const std::string &source,
                   const std::string &context, const YAML::Node &positions,
                   const YAML::Mark &fallback, const std::string &fallback_source) {
 #ifdef CVC_ARIADNE_HAVE_JSONSCHEMA
   if (!ctx.schema_issues)
     return;
   const std::set<std::string> allowed =
-      widget ? std::set<std::string>{} : allowed_blocks(*ctx.app, node);
-  for (SchemaIssue &i : schema_issues(*ctx.app, node, widget, positions, allowed, false)) {
+      root == schema_root::document ? allowed_blocks(*ctx.app, node) : std::set<std::string>{};
+  for (SchemaIssue &i : schema_issues(*ctx.app, node, root, positions, allowed, false)) {
     i.source = source;
     i.context = context;
     if (i.line == 0 && !fallback.is_null()) {
@@ -818,7 +1021,7 @@ void check_schema(Ctx &ctx, const YAML::Node &node, bool widget, const std::stri
     ctx.schema_issues->push_back(std::move(i));
   }
 #else
-  (void)ctx, (void)node, (void)widget, (void)source, (void)context, (void)positions, (void)fallback,
+  (void)ctx, (void)node, (void)root, (void)source, (void)context, (void)positions, (void)fallback,
       (void)fallback_source;
 #endif
 }
@@ -884,6 +1087,7 @@ void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w,
                  LoadOutcome *outcome = nullptr);            // §12 load: an isolated fragment
 void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w); // ARIADNE_SHELL.md 4.2 mounts:
 Meta parse_meta(const YAML::Node &m);                        // a document's meta: block
+std::string schema_version_refusal(const Meta &meta, const std::string &what); // §14.1
 std::vector<HostRequirement> parse_requires(Ctx &ctx, const YAML::Node &n,
                                             const std::string &where = ""); // §7.6
 std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &error); // §5.6
@@ -3253,7 +3457,8 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
     warn_more_documents(ctx, more, res.canonical);
     drop_repeated_keys(ctx, sub, res.canonical);
     // §14 a library is a document too: its structure is checked (its units as they are included).
-    check_schema(ctx, sub, /*widget=*/false, res.canonical, "", sub, YAML::Mark::null_mark(), "");
+    check_schema(ctx, sub, schema_root::document, res.canonical, "", sub, YAML::Mark::null_mark(),
+                 "");
     const std::string sub_base = std::filesystem::path(res.canonical).parent_path().string();
     process_imports(ctx, sub, sub_base, depth + 1); // the library's own imports, based at its dir
     merge_units(ctx, sub["units"], /*warn=*/true,
@@ -3411,8 +3616,9 @@ CVC_ARI_NOINLINE bool instantiate_include(Ctx &ctx, const YAML::Node &n, const s
   // §14 the expansion is a widget: checked as one. A clone has no positions, so they are looked up
   // in the template (in the unit's own file); what that cannot place, at the include site.
   const auto src = ctx.unit_sources.find(name);
-  check_schema(ctx, inst, /*widget=*/true, src != ctx.unit_sources.end() ? src->second : ctx.source,
-               "include " + name, it->second, n.Mark(), ctx.source);
+  check_schema(ctx, inst, schema_root::widget,
+               src != ctx.unit_sources.end() ? src->second : ctx.source, "include " + name,
+               it->second, n.Mark(), ctx.source);
   return true;
 }
 
@@ -3568,6 +3774,8 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
   if (!m.min_libcvc.empty() && !version_at_least(libcvc_version(), m.min_libcvc))
     return fail("ari: load '" + uri + "' requires libcvc >= " + m.min_libcvc +
                 " but this build is " + libcvc_version());
+  if (std::string refused = schema_version_refusal(m, "load '" + uri + "'"); !refused.empty())
+    return fail(refused);
   // ARIADNE_SHELL.md 4.12 (SH12) a python: block runs CPython in a scripting host: a sandboxed
   // document's refuses the mount, on every host, before anything of it is read further.
   if (ctx.sandbox && frag.IsMap() && frag["python"])
@@ -3586,7 +3794,8 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
         args[kv.first.Scalar()] = kv.second.Scalar();
   substitute_node(frag, args);
   // §14 a fragment is a document: its structure is checked, as its args made it.
-  check_schema(ctx, frag, /*widget=*/false, res.canonical, "", frag, YAML::Mark::null_mark(), "");
+  check_schema(ctx, frag, schema_root::document, res.canonical, "", frag, YAML::Mark::null_mark(),
+               "");
   canonical = res.canonical;
   return true;
 }
@@ -3875,6 +4084,11 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
     if (frag.IsMap() && frag[k])
       ctx.warn("ari: load '" + uri + "': the fragment's " + k +
                ": is ignored — the main window is the outermost document's");
+  // 4.13 (SH16) what is kept across runs is the outermost document's to say: its applications'
+  // pages are kept with their records, under their principals.
+  if (frag.IsMap() && frag["saved"])
+    ctx.warn("ari: load '" + uri +
+             "': the fragment's saved: is ignored — the outermost document says what is kept");
   // ... what else it adds to the document that loads it (4.7: items for its menus and right-click
   // menus), and the settings it shares with the documents it loads in turn (4.8; a fragment has no
   // main window to guard).
@@ -4046,6 +4260,42 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
       spec->background_bind = bg["bind"].Scalar();
     else
       ctx.warn("ari: mounts: in_background: is run, hold or { bind: <key> } — they run");
+  }
+  // opening: { bind: <key>, open: any | catalog, ask: bool, refuse_unsigned: bool }
+  // (ARIADNE_SHELL.md 4.12, 4.13, SH14): how a document from a file or the network opens here.
+  if (const YAML::Node op = n["opening"]) {
+    auto o = std::make_shared<OpeningSpec>();
+    if (!op.IsMap()) {
+      ctx.warn("ari: mounts: opening: is a map ({ bind: <key>, open, ask, refuse_unsigned }) — "
+               "documents open with the defaults");
+    } else {
+      for (const auto &kv : op) {
+        const std::string key = kv.first.as<std::string>();
+        const YAML::Node v = kv.second;
+        const auto flag = [&](bool &out) {
+          if (!v.IsScalar() || (v.Scalar() != "true" && v.Scalar() != "false" &&
+                                v.Scalar() != "1" && v.Scalar() != "0"))
+            ctx.warn("ari: mounts: opening: " + key + ": is true or false — it is off");
+          else
+            out = v.Scalar() == "true" || v.Scalar() == "1";
+        };
+        if (key == "bind" && v.IsScalar() && !v.Scalar().empty() && v.Scalar().front() != '(')
+          o->bind = v.Scalar();
+        else if (key == "open" && v.IsScalar() && (v.Scalar() == "any" || v.Scalar() == "catalog"))
+          o->open = v.Scalar();
+        else if (key == "ask")
+          flag(o->ask);
+        else if (key == "refuse_unsigned")
+          flag(o->refuse_unsigned);
+        else if (key == "bind" || key == "open")
+          ctx.warn("ari: mounts: opening: " + key +
+                   (key == "bind" ? ": is a state key" : ": is any or catalog") + " — ignored");
+        else
+          ctx.warn("ari: mounts: opening: '" + key +
+                   "' is not one of bind, open, ask, refuse_unsigned — ignored");
+      }
+    }
+    spec->opening = std::move(o);
   }
   spec->base = ctx.base_dir;
   // ARIADNE_SHELL.md 4.5 the most any of its applications may get (the defaults without grants:),
@@ -4883,6 +5133,34 @@ void share_proto_meshes(Ctx &ctx, const YAML::Node &part, YAML::Node inst, const
       share_proto_meshes(ctx, pc[k], ic[k], id + "/" + std::to_string(k), false);
 }
 
+// §14 a use:'s expansion of prototype `name` (`inst`: the prototype, its args filled in, before
+// the using node's keys go over it, which the document's own check has seen where they are written)
+// is a node: checked as one, once for each set of args. With the using node's type: when it gives
+// one, as the expansion takes it. A clone has no positions, so they are looked up in the prototype
+// (`proto`); what that cannot place, at the use: site.
+CVC_ARI_NOINLINE void check_use(Ctx &ctx, const YAML::Node &n, const std::string &name,
+                                const std::map<std::string, std::string> &args,
+                                const YAML::Node &inst, const YAML::Node &proto) {
+  if (!ctx.schema_issues)
+    return;
+  std::string checked = name;
+  for (const auto &kv : args)
+    checked += "\n" + kv.first + "=" + kv.second;
+  if (const YAML::Node type = n["type"]; type && type.IsScalar())
+    checked += "\ntype:" + type.Scalar();
+  if (!ctx.checked_uses.insert(checked).second)
+    return;
+  // reset() binds `node`: assigning one YAML::Node to another would overwrite the expansion.
+  YAML::Node node;
+  node.reset(inst);
+  if (const YAML::Node type = n["type"]; type && type.IsScalar()) {
+    node.reset(YAML::Clone(inst));
+    node["type"] = type.Scalar();
+  }
+  check_schema(ctx, node, schema_root::node, ctx.source, "use " + name, proto, n.Mark(),
+               ctx.source);
+}
+
 // A node's `use: <prototype>`, as the node it stands for: the prototype's, its {name} args filled
 // in (its own args: as defaults, then the node's args:), with the node's keys over it. Each key the
 // node has replaces the prototype's, but for material:, which merges key by key, and children:,
@@ -4916,6 +5194,7 @@ CVC_ARI_NOINLINE bool expand_use(Ctx &ctx, const YAML::Node &n, YAML::Node &out,
   if (inst["args"])
     inst.remove("args"); // the declaration, not a node key
   substitute_node(inst, args);
+  check_use(ctx, n, name, args, inst, it->second);
   share_proto_meshes(ctx, it->second, inst, "prototype:" + name, n["source"] || n["fit"]);
   if (n["node"] || n["id"]) { // the instance's own id, whichever spelling either side used
     inst.remove("node");
@@ -5803,6 +6082,22 @@ Scene parse_scene(Ctx &ctx, const YAML::Node &s) {
   return sc;
 }
 
+// §14.1 why a document (or fragment) written to schema version `meta.schema` is refused, or ""
+// when this build has that version (kAriSchemaVersion; none written is 1). `what` names it.
+std::string schema_version_refusal(const Meta &meta, const std::string &what) {
+  if (meta.schema.empty())
+    return std::string();
+  try { // the number as written (1, 1.0), as the schema check compares it
+    std::size_t pos = 0;
+    if (std::stod(meta.schema, &pos) == kAriSchemaVersion && pos == meta.schema.size())
+      return std::string();
+  } catch (...) {
+  }
+  return "ari: " + what + " is written to .ari schema version " + meta.schema +
+         " but this build has version " + std::to_string(kAriSchemaVersion) +
+         " (docs/ARIADNE.md §14.1)";
+}
+
 Meta parse_meta(const YAML::Node &m) {
   Meta meta;
   if (!m || !m.IsMap())
@@ -5812,6 +6107,7 @@ Meta parse_meta(const YAML::Node &m) {
   meta.description = str(m, "description");
   meta.version = str(m, "version");
   meta.min_libcvc = str(m, "min_libcvc");
+  meta.schema = str(m, "schema");
   // ARIADNE_SHELL.md 4.9 its icons, at several sizes: {src, size} each (a bare string: a src).
   if (const YAML::Node icons = m["icons"]; icons && icons.IsSequence())
     for (const YAML::Node &i : icons) {
@@ -6501,6 +6797,11 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
               libcvc_version();
     return r;
   }
+  // §14.1 and the schema version it is written to, which this build must have.
+  if (std::string refused = schema_version_refusal(r.meta, "the document"); !refused.empty()) {
+    r.error = std::move(refused);
+    return r;
+  }
   // §2.1 one YAML document, and no map repeating a key: what follows reads the first of each.
   warn_more_documents(ctx, more_documents, self_path);
   drop_repeated_keys(ctx, doc, self_path);
@@ -6508,7 +6809,7 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   // §14 the document's structure, before anything below reads it (so a load that fails further
   // on still says what in it breaks the schema). Its imports, fragments and include: expansions
   // are checked as the parse reaches them.
-  check_schema(ctx, doc, /*widget=*/false, ctx.source, "", doc, YAML::Mark::null_mark(), "");
+  check_schema(ctx, doc, schema_root::document, ctx.source, "", doc, YAML::Mark::null_mark(), "");
   if (ctx.schema_issues)
     r.schema_issues = *ctx.schema_issues;
 
@@ -6590,6 +6891,24 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
     // the documents it loads
     r.root.contributes = parse_contributes(ctx, doc["contributes"], "");
     r.root.shares = parse_shares(ctx, doc["shares"], doc["main_window"], "");
+    // ARIADNE_SHELL.md 4.13 (SH16) what it keeps across runs: a state key or a list of them.
+    if (const YAML::Node sv = doc["saved"]) {
+      r.has_saved_block = true;
+      std::vector<YAML::Node> keys;
+      if (sv.IsSequence())
+        for (const YAML::Node &k : sv)
+          keys.push_back(k);
+      else if (!sv.IsNull())
+        keys.push_back(sv);
+      for (const YAML::Node &k : keys) {
+        const std::string key = k.IsScalar() ? k.Scalar() : std::string();
+        if (!saved_key_ok(key))
+          ctx.warn("ari: saved: '" + (k.IsScalar() ? key : std::string("(not a key)")) +
+                   "' is not a state key under the document (saved: [shell.settings]) — ignored");
+        else if (std::find(r.saved.begin(), r.saved.end(), key) == r.saved.end())
+          r.saved.push_back(key);
+      }
+    }
   }
   // §6.7 a document nested deeper than the loader goes fails: its parse stopped at the first
   // widget past the limit.
@@ -6843,8 +7162,9 @@ LoadResult load_file(cvc::app &app, const std::string &path) {
 
 namespace {
 // §14 validate_*: the document, then each of its own units instantiated with the args it declares
-// (a unit is checked where it is included; this checks the ones nothing here includes too). A
-// string still holding a {name} token there is a value only an include site gives, so not checked.
+// (a unit is checked where it is included; this checks the ones nothing here includes too), and
+// each of its prototypes, a node, likewise (checked where a use: expands it). A string still
+// holding a {name} token there is a value only an include site or a use: gives, so not checked.
 ValidationResult validate_node(cvc::app &app, const YAML::Node &doc, const std::string &source) {
   ValidationResult v;
 #ifdef CVC_ARIADNE_HAVE_JSONSCHEMA
@@ -6861,7 +7181,7 @@ ValidationResult validate_node(cvc::app &app, const YAML::Node &doc, const std::
       v.issues.push_back(std::move(i));
     }
   };
-  add(schema_issues(app, doc, false, doc, allowed_blocks(app, doc), false), "",
+  add(schema_issues(app, doc, schema_root::document, doc, allowed_blocks(app, doc), false), "",
       YAML::Mark::null_mark());
   if (doc.IsMap())
     if (const YAML::Node units = doc["units"]; units && units.IsMap()) {
@@ -6872,10 +7192,26 @@ ValidationResult validate_node(cvc::app &app, const YAML::Node &doc, const std::
           continue;
         const std::string name = kv.first.Scalar();
         const YAML::Node inst = instantiate_unit(ctx, kv.second, YAML::Node(), YAML::Node(), name);
-        add(schema_issues(app, inst, true, kv.second, {}, /*skip_tokens=*/true), "unit " + name,
-            kv.first.Mark());
+        add(schema_issues(app, inst, schema_root::widget, kv.second, {}, /*skip_tokens=*/true),
+            "unit " + name, kv.first.Mark());
       }
     }
+  if (doc.IsMap())
+    if (const YAML::Node protos = doc["prototypes"]; protos && protos.IsMap())
+      for (const auto &kv : protos) {
+        if (!kv.first.IsScalar() || !kv.second.IsMap())
+          continue;
+        std::map<std::string, std::string> args;
+        if (const YAML::Node a = kv.second["args"]; a && a.IsMap())
+          for (const auto &arg : a)
+            if (arg.first.IsScalar() && arg.second.IsScalar())
+              args[arg.first.Scalar()] = arg.second.Scalar();
+        YAML::Node inst = YAML::Clone(kv.second);
+        inst.remove("args"); // the declaration, not a node key
+        substitute_node(inst, args);
+        add(schema_issues(app, inst, schema_root::node, kv.second, {}, /*skip_tokens=*/true),
+            "prototype " + kv.first.Scalar(), kv.first.Mark());
+      }
   std::stable_sort(v.issues.begin(), v.issues.end(),
                    [](const SchemaIssue &a, const SchemaIssue &b) {
                      return std::make_pair(a.line, a.column) < std::make_pair(b.line, b.column);

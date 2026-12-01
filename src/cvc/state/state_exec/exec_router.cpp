@@ -207,6 +207,9 @@ struct exec_router::impl {
   };
   std::vector<registration> regs; // every prefix but group 0's "", in registration order
   group_ref group0;               // the default home, once group 0 registered ""
+  // Groups that are not islands and have no prefix (exec_group::options::island false, S3d.0):
+  // each registered "", which homes no key; has_prefix() counts them, home_of() never names one.
+  std::vector<group_ref> non_islands;
   std::atomic<std::uint64_t> epoch{0};
   mutable std::atomic<std::uint64_t> consulted{0};
   std::atomic<std::uint64_t> broadcasts{0}; // new_broadcast_id
@@ -231,15 +234,25 @@ exec_router::~exec_router() = default;
 void exec_router::register_prefix(const group_ref &group, std::string prefix) {
   if (!group)
     return;
-  // "" is group 0's alone, the default home (S2b.R2, S-m8): another group's is ignored.
-  if (prefix.empty() && !group.is_group0()) {
+  // "" is group 0's alone, the default home (S2b.R2, S-m8): another group's is ignored, except a
+  // group that is not an island's (S3d.0), registered by its constructor (exec_group.cpp), which
+  // is then routed as a group with a prefix and homes nothing. Its options are read here, on the
+  // constructing thread, while the group is alive.
+  const bool non_island =
+      prefix.empty() && !group.is_group0() && group.group() && !group.group()->opts().island;
+  if (prefix.empty() && !group.is_group0() && !non_island) {
     assert(false && "exec_router::register_prefix: \"\" from a group other than group 0");
     return;
   }
   impl &m = *impl_;
   {
     std::unique_lock<std::shared_mutex> lock(m.mu);
-    if (prefix.empty() && group.is_group0()) {
+    if (non_island) {
+      if (std::find(m.non_islands.begin(), m.non_islands.end(), group) == m.non_islands.end()) {
+        m.non_islands.push_back(group);
+        others_.fetch_add(1, std::memory_order_relaxed); // the router is on while it is registered
+      }
+    } else if (prefix.empty() && group.is_group0()) {
       m.group0 = group;
     } else {
       m.regs.push_back({std::move(prefix), group});
@@ -257,8 +270,13 @@ void exec_router::unregister(const group_ref &group) {
   std::unique_lock<std::shared_mutex> lock(m.mu);
   const auto end = std::remove_if(m.regs.begin(), m.regs.end(),
                                   [&](const impl::registration &r) { return r.group == group; });
-  const auto removed = static_cast<int>(m.regs.end() - end);
+  int removed = static_cast<int>(m.regs.end() - end);
   m.regs.erase(end, m.regs.end());
+  if (const auto it = std::find(m.non_islands.begin(), m.non_islands.end(), group);
+      it != m.non_islands.end()) {
+    m.non_islands.erase(it);
+    ++removed;
+  }
   if (!group.is_group0())
     others_.fetch_sub(removed, std::memory_order_relaxed);
   if (m.group0 == group)
@@ -337,7 +355,10 @@ bool exec_router::has_prefix(const group_ref &group) const {
   for (const impl::registration &r : m.regs)
     if (r.group == group)
       return true;
-  return false;
+  // A group that is not an island (S3d.0) is routed as one with a prefix: its keys no prefix
+  // covers are homed at group 0, and its teardown forwards what it holds.
+  return group &&
+         std::find(m.non_islands.begin(), m.non_islands.end(), group) != m.non_islands.end();
 }
 
 bool exec_router::prefix_registered(std::string_view prefix) const {

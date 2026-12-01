@@ -1280,9 +1280,20 @@ while a document is in it). Extras:
   `exec_pump_frame`'s `pump_all`, the caller then taking that and leaving every `any` group to the
   list. 0 at `t=0` and, with every document isolated, at `docs=1`;
 - `effective_threads`, `ticks_per_frame` (1 when every document took every frame's tick) and
-  `caller_cpu`.
+  `caller_cpu`;
+- `action_groups`: the action groups beside the documents' own (threaded Stage 3, S3d), 0 unless
+  `CVC_BENCH_PARALLEL_ACTIONS` is set.
 
 Where libcvc was built without yaml-cpp (no `.ari` loader) every point is skipped.
+
+**`CVC_BENCH_PARALLEL_ACTIONS=k`** (S3d; S3.md section 6) sets `ariadne.exec.parallel_actions: k`,
+so each isolated `any` document gets k action groups. They stay idle (the `on_tick:` residents
+remain in each document's group), so the point records what the idle action groups cost a frame,
+not parallel actions themselves. It is an environment variable, not a size, so the point keeps the
+parameters master's binary records and `compare` matches the two: keep such runs in a file of their
+own, and tell them apart by `extra.action_groups`. `any_groups` and `wakeable` leave the action
+groups out (the small-frames gate reads them as without the knob). Unset: nothing is written, as
+before S3d.
 
 ### Threaded execution's Stage 1 gates
 
