@@ -1681,6 +1681,26 @@ bool isolate_documents_on(cvc::state &root) {
   return v == "1" || v == "true";
 }
 
+// ariadne.exec.parallel_actions (S3d, S3-Q11): the action groups an isolated `any` document gets
+// beside its own group, read as isolate_documents is. 0 (the default), unset, or not a whole number
+// of at least 1: none. At most kMaxActionGroups.
+constexpr int kMaxActionGroups = 64;
+int parallel_actions_on(cvc::state &root) {
+  cvc::state *node = root.findDescendant("ariadne.exec.parallel_actions");
+  if (!node)
+    return 0;
+  const std::string v = node->value();
+  if (v.empty() || !std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }))
+    return 0; // a sign, a point, a word: not a whole number
+  unsigned long long k = 0;
+  const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), k);
+  if (ec == std::errc::result_out_of_range)
+    return kMaxActionGroups; // a whole number past any limit counts as the most
+  if (ec != std::errc() || end != v.data() + v.size() || k < 1)
+    return 0;
+  return static_cast<int>(std::min<unsigned long long>(k, kMaxActionGroups));
+}
+
 // The channels a program names statically: the string-literal first argument of each (msg-send
 // ...), (msg-recv ...) and (msg-pending ...), as the loader's channel lint reads them. The walk
 // keeps its open lists on a heap stack, so any depth the parser accepts is read.
@@ -2388,7 +2408,8 @@ struct Runtime::Impl {
   // joined to them once the walk is over.
   bool sweeping_actions_ = false;
   std::vector<std::pair<int, std::shared_ptr<ActionContext>>> started_in_sweep_;
-  // Pids of the children actions and residents spawned (spawn_child), reaped once they finish.
+  // Pids of the children actions and residents spawned (spawn_child), reaped once they finish:
+  // those in the document's group (an action group keeps its own, ActionGroup::children, S3d).
   std::vector<int> spawned_children_;
   bool used_scheduler_ = false; // did we ever submit to the app scheduler? (gate teardown reap)
 
@@ -2402,7 +2423,21 @@ struct Runtime::Impl {
   // reaps.
   std::unique_ptr<cvc::state_exec::exec_group> group_;
   cvc::frame_group_handle frame_handle_; // group_'s registration; goes before group_
-  bool document_set_ = false;            // set_root has given it a document
+  // ---- parallel actions (threaded Stage 3, S3d, S3-Q11) ----
+  // ariadne.exec.parallel_actions: k action groups beside an isolated `any` document's group_,
+  // made with it (ensure_placement) and retired with it. Each is an `any` exec_group of the owner
+  // with no prefix that is not an island (exec_group::options::island), so the document's keys stay
+  // group_'s and a `/` key reaches group 0, and each is a frame group of the app. submit_action
+  // puts a fire-once action of the document's local scopes on the one with the fewest live actions
+  // (place_action); every other process stays in group_ (td 4.12, S3-Q11). A step on a worker
+  // writes only its own group's `children`: two groups are pumped at once.
+  struct ActionGroup {
+    std::vector<int> children; // the children spawned in it, reaped by the sweep; outlives it
+    std::unique_ptr<cvc::state_exec::exec_group> group;
+    cvc::frame_group_handle frame_handle; // its registration; goes before the group
+  };
+  std::vector<std::unique_ptr<ActionGroup>> action_groups_; // go before group_
+  bool document_set_ = false;                               // set_root has given it a document
   bool placement_decided_ = false;       // for the document set_root last gave
   std::string isolation_reason_ = "no document has been set yet";
   std::string logged_reason_; // the last reason decided with a document set (the log's)
@@ -2424,6 +2459,8 @@ struct Runtime::Impl {
   struct RetiredGroup {
     std::unique_ptr<cvc::state_exec::exec_group> group;
     std::vector<std::shared_ptr<ActionContext>> contexts; // go after the group
+    // Its action groups (S3d), retired with it and destroyed with it, before the contexts.
+    std::vector<std::unique_ptr<ActionGroup>> action_groups;
   };
   std::vector<RetiredGroup> retired_groups_;
   std::vector<std::shared_ptr<ActionContext>> retired_contexts_;
@@ -2461,6 +2498,21 @@ struct Runtime::Impl {
                                           cvc::state_exec::intrinsics_context &)> &fill) const;
   // The scheduler the document's processes run on now: its group's, or group 0's.
   cvc::state_exec::async_scheduler &current_sched();
+  // S3d: the document's group or the action group whose scheduler is `sched`; null for group 0 or
+  // a scheduler that is none of them (spawn_child's; S3b adds the spawn groups). Any thread, while
+  // the groups are not being made or retired (the host thread does that outside a pump).
+  cvc::state_exec::exec_group *group_for(const cvc::state_exec::scheduler_base *sched) const;
+  // S3d: where the children spawned in `group` (group_for's answer) are recorded: an action
+  // group's own list, else spawned_children_ (group_'s or group 0's).
+  std::vector<int> &children_in(cvc::state_exec::exec_group *group);
+  // S3d (S3-Q11): the action group a fire-once action at `scope` runs in, the one with the fewest
+  // live actions (the first of them on a tie); null for the document's group: there are no action
+  // groups, the scope is under a mounts: entry (its frame account is charged as a plain load and
+  // store, and every scheduler resets the accounts it knows each frame), or it runs as a sandboxed
+  // principal (the spawn cap, ps and the process verbs count its own scheduler). So a mount's
+  // processes, its children included, are all in the document's group, where quit_app, close_mount
+  // and measure_mounts look for them. Host thread, after ensure_placement.
+  cvc::state_exec::exec_group *place_action(const std::string &scope);
   // has? in an `any` group, which a worker may pump: the facts and names drain_begin snapshotted
   // on the host thread (S1-Q7), read under names_mutex.
   HostFacts facts_snapshot_;
@@ -2485,9 +2537,11 @@ struct Runtime::Impl {
   // host (its group's, else group 0's), a placeholder proc, writes chrooted to `scope_prefix`,
   // the document's channel policy and resource scope, the intrinsics, the host's action intrinsic
   // providers (by kind) and has?, and the with-lock default (nullopt: a request with no :timeout
-  // waits as long as it takes).
+  // waits as long as it takes). `in`: an action group submit_action placed it in (S3d), whose
+  // scheduler and host it gets instead of the document's group's.
   std::shared_ptr<ActionContext> make_action_context(const std::string &scope_prefix,
-                                                     std::optional<double> lock_default_timeout);
+                                                     std::optional<double> lock_default_timeout,
+                                                     cvc::state_exec::exec_group *in = nullptr);
   // A context's env: the intrinsics, the providers by kind for `group` (null: group 0) and has?.
   void finish_context(ActionContext &ac, cvc::state_exec::exec_group *group);
   // ARIADNE_SHELL.md 4.12 (SH12, sandbox.h): when `scope` runs as a sandboxed principal, close
@@ -4168,6 +4222,8 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
           return held ? held->count(n) != 0 : held_alone(n);
         if (!who.local() && !core_names().count(n) && !sandbox_verb_allowed(who, n) &&
             has_function(n))
+          return false;
+        if (!who.local() && n == "spawn-isolated") // refused in a sandbox (sandbox_env, S3d.2)
           return false;
         return has_in_init(n); // not the runtime's verbs, which init: lacks
       },
@@ -7434,9 +7490,12 @@ void Runtime::Impl::quit_app(const std::string &scope) {
     cvc::state_exec::async_scheduler &sched = current_sched();
     for (const auto &[pid, ac] : live_actions_)
       if (ac && !ac->ended && path_under(ac->scope, scope)) {
-        sched.kill(pid);
+        // An action and its forks on its own scheduler: an action group's (S3d), else `sched`.
+        cvc::state_exec::exec_group *const in = group_for(ac->ictx.sched);
+        cvc::state_exec::async_scheduler &where = in ? in->sched() : sched;
+        where.kill(pid);
         for (const int child : ac->children)
-          sched.kill(child);
+          where.kill(child);
       }
   }
   quit_apps.insert(scope);
@@ -11200,6 +11259,8 @@ Runtime::Impl::~Impl() {
   // Host thread, outside a pump: the kills below would race a worker on the group, and its
   // destruction abort. Refused in every build, before anything is touched.
   refuse_if_held(app, group_.get(), "tearing down the document at '" + prefix + "'");
+  for (const auto &ag : action_groups_) // S3d: its action groups too
+    refuse_if_held(app, ag->group.get(), "tearing down the document at '" + prefix + "'");
   // Teardown (S1.10, S1-Q8), each step catching and logging what it throws. First close anything
   // the document left open (a (stream-open) with no (stream-close)), while the app, its state tree
   // and the document's scheduler are still alive: each owned resource's destructor runs here
@@ -11220,13 +11281,29 @@ Runtime::Impl::~Impl() {
   } catch (const std::exception &e) {
     teardown_note("tearing down", "finding its scheduler", e.what());
   }
+  // With action groups (S3d), the pool's kill_owner first, once (td 4.5): every process of the
+  // owner in every group, each group's kill acknowledged before the contexts go. Refused inside a
+  // pump (std::logic_error): each group's own kill below does it then.
+  if (!action_groups_.empty()) {
+    try {
+      if (cvc::exec_pool *pool = app.exec_pool_probe())
+        pool->kill_owner(owner_);
+    } catch (const std::exception &e) {
+      teardown_note("tearing down", "killing its processes in every group", e.what());
+    }
+  }
   if (sched)
     kill_and_reap(*sched, "tearing down");
-  // Last the group, which the app's frames stop pumping first: its own teardown (S1.5) kills and
-  // reaps whatever is left, before channel_policy_ and doc_scope_ go, which its processes'
-  // contexts point at; then any retired group, waiting for its kernels as a teardown does. Both
-  // catch and log what they throw.
+  for (const auto &ag : action_groups_)
+    kill_and_reap(ag->group->sched(), "tearing down");
+  // Last the groups, which the app's frames stop pumping first: each one's own teardown (S1.5)
+  // kills and reaps whatever is left, before channel_policy_ and doc_scope_ go, which its
+  // processes' contexts point at; the action groups, then the document's; then any retired group,
+  // waiting for its kernels as a teardown does. Each catches and logs what it throws.
+  for (const auto &ag : action_groups_)
+    ag->frame_handle.reset();
   frame_handle_.reset();
+  action_groups_.clear();
   group_.reset();
   retired_groups_.clear();
   // ARIADNE_SHELL.md 4.12 its mounts' principals, which the app keeps by scope, once none of their
@@ -11279,6 +11356,8 @@ std::vector<int> Runtime::Impl::own_pids() const {
     pids.insert(pids.end(), ac->children.begin(), ac->children.end());
   }
   pids.insert(pids.end(), spawned_children_.begin(), spawned_children_.end());
+  for (const auto &ag : action_groups_)
+    pids.insert(pids.end(), ag->children.begin(), ag->children.end());
   for (const Resident *r : {&tick_resident_, &key_resident_, &pointer_resident_, &signal_resident_})
     if (r->pid >= 0)
       pids.push_back(r->pid);
@@ -11292,9 +11371,52 @@ cvc::state_exec::async_scheduler &Runtime::Impl::current_sched() {
   return group_ ? group_->sched() : app.exec_scheduler();
 }
 
+cvc::state_exec::exec_group *
+Runtime::Impl::group_for(const cvc::state_exec::scheduler_base *sched) const {
+  if (!sched)
+    return nullptr;
+  if (group_ && sched == &group_->sched())
+    return group_.get();
+  for (const auto &ag : action_groups_)
+    if (sched == &ag->group->sched())
+      return ag->group.get();
+  return nullptr;
+}
+
+std::vector<int> &Runtime::Impl::children_in(cvc::state_exec::exec_group *group) {
+  for (const auto &ag : action_groups_)
+    if (group && group == ag->group.get())
+      return ag->children;
+  return spawned_children_;
+}
+
+cvc::state_exec::exec_group *Runtime::Impl::place_action(const std::string &scope) {
+  if (action_groups_.empty() || !scope_principal(app, scope).local())
+    return nullptr;
+  for (const auto &[sub, slot] : mount_slots_)
+    if (path_under(scope, sub))
+      return nullptr;
+  ActionGroup *best = nullptr;
+  std::size_t fewest = 0;
+  for (const auto &ag : action_groups_) {
+    const cvc::state_exec::async_scheduler *const s = &ag->group->sched();
+    std::size_t live = 0;
+    for (const auto &[pid, ac] : live_actions_)
+      live += ac && !ac->ended && ac->ictx.sched == s ? 1 : 0;
+    if (!best || live < fewest) {
+      best = ag.get();
+      fewest = live;
+    }
+  }
+  return best->group.get();
+}
+
 bool Runtime::Impl::nothing_running() const {
   if (!live_actions_.empty() || !spawned_children_.empty())
     return false;
+  for (const auto &ag : action_groups_)
+    if (!ag->children.empty())
+      return false;
   for (const Resident *r : {&tick_resident_, &key_resident_, &pointer_resident_, &signal_resident_})
     if (r->pid >= 0)
       return false;
@@ -11337,7 +11459,14 @@ void Runtime::Impl::ensure_placement(bool submitting) {
   }
   const se::group_affinity affinity =
       host_affinity ? se::group_affinity::host : se::group_affinity::any;
-  const bool stays = reason.empty() ? group_ && group_->opts().affinity == affinity : !group_;
+  // S3d (S3-Q11): an `any` group gets the action groups the setting asks for; a `host` one none.
+  const std::size_t actions_wanted =
+      reason.empty() && affinity == se::group_affinity::any
+          ? static_cast<std::size_t>(parallel_actions_on(cvc::state::instance(app)))
+          : 0;
+  const bool stays = reason.empty() ? group_ && group_->opts().affinity == affinity &&
+                                          action_groups_.size() == actions_wanted
+                                    : !group_;
   if (!stays) {
     // Where its programs and streams were (null: nothing ran yet).
     se::async_scheduler *const from = group_            ? &group_->sched()
@@ -11346,11 +11475,17 @@ void Runtime::Impl::ensure_placement(bool submitting) {
     // A move kills and reaps on the group a worker may be pumping, and takes the group away: host
     // thread, outside a pump. Refused in every build, before the kills, while a pump holds it.
     refuse_if_held(app, group_.get(), "moving the document at '" + prefix + "'");
+    for (const auto &ag : action_groups_)
+      refuse_if_held(app, ag->group.get(), "moving the document at '" + prefix + "'");
     // What an earlier document runs, killed and reaped where it runs.
     std::vector<std::shared_ptr<ActionContext>> taken = move_out();
     std::unique_ptr<se::exec_group> old_group = std::move(group_);
-    frame_handle_.reset(); // the app's frames stop pumping the old group now
-    if (!old_group)        // group 0's contexts stay with the Runtime (m5)
+    std::vector<std::unique_ptr<ActionGroup>> old_actions = std::move(action_groups_);
+    action_groups_.clear();
+    frame_handle_.reset(); // the app's frames stop pumping the old groups now
+    for (const auto &ag : old_actions)
+      ag->frame_handle.reset();
+    if (!old_group) // group 0's contexts stay with the Runtime (m5)
       retired_contexts_.insert(retired_contexts_.end(), std::make_move_iterator(taken.begin()),
                                std::make_move_iterator(taken.end()));
     if (reason.empty()) {
@@ -11364,9 +11499,33 @@ void Runtime::Impl::ensure_placement(bool submitting) {
         // row 23): the constructor registers it with the app's router, so a message sent on one
         // from another group comes here.
         o.channel_prefixes = {prefix};
+        // With action groups (S3d), one host family: their programs step at once and write one
+        // subtree, so a host_proxied body of any of them (a raw tree walk, a raw pointer into
+        // the document scope) runs only while none of them steps (td 4.9; exec_pool.h).
+        const std::shared_ptr<const void> family =
+            actions_wanted > 0 ? std::make_shared<const int>(0) : nullptr;
+        o.host_family = family;
         group_ = std::make_unique<se::exec_group>(std::move(o));
         frame_handle_ = app.register_frame_group(*group_);
+        // Its action groups (S3d): its options with no prefix, so the prefix's home stays group_,
+        // and not islands, so a `/` key reaches group 0. Frame groups too.
+        for (std::size_t i = 0; i < actions_wanted; ++i) {
+          se::exec_group::options a;
+          a.name = owner_ + "/actions." + std::to_string(i);
+          a.owner = owner_;
+          a.affinity = affinity;
+          a.app = &app;
+          a.island = false;
+          a.host_family = family;
+          auto ag = std::make_unique<ActionGroup>();
+          ag->group = std::make_unique<se::exec_group>(std::move(a));
+          ag->frame_handle = app.register_frame_group(*ag->group);
+          action_groups_.push_back(std::move(ag));
+        }
       } catch (const std::exception &e) {
+        for (const auto &ag : action_groups_)
+          ag->frame_handle.reset();
+        action_groups_.clear();
         frame_handle_.reset();
         group_.reset();
         reason = std::string("its group could not be made: ") + e.what();
@@ -11377,8 +11536,10 @@ void Runtime::Impl::ensure_placement(bool submitting) {
     // naming the old place.
     if (from) {
       try {
-        retarget_document_streams(&doc_scope_, from,
-                                  group_ ? &group_->sched() : &app.exec_scheduler());
+        se::async_scheduler *const to = group_ ? &group_->sched() : &app.exec_scheduler();
+        retarget_document_streams(&doc_scope_, from, to);
+        for (const auto &ag : old_actions) // and those its actions opened in an action group (S3d)
+          retarget_document_streams(&doc_scope_, &ag->group->sched(), to);
       } catch (const std::exception &e) {
         teardown_note("moving", "re-pointing its streams (they are closed)", e.what());
         try {
@@ -11389,12 +11550,16 @@ void Runtime::Impl::ensure_placement(bool submitting) {
         }
       }
     }
-    // The old group is retired, with the contexts taken from it, until its kernels end (m1). It
-    // leaves the router now, after the new group registered the prefix (S2b): nothing pumps it,
-    // so the messages and waits it is the home of go to the new home.
+    // The old group is retired, with the contexts taken from it and its action groups, until their
+    // kernels end (m1). Each leaves the router now, after the new group registered the prefix
+    // (S2b): nothing pumps them, so the messages and waits the old group is the home of go to the
+    // new home, and what an action group holds goes to its keys' homes.
     if (old_group) {
       retire_from_router(*old_group);
-      retired_groups_.push_back(RetiredGroup{std::move(old_group), std::move(taken)});
+      for (const auto &ag : old_actions)
+        retire_from_router(*ag->group);
+      retired_groups_.push_back(
+          RetiredGroup{std::move(old_group), std::move(taken), std::move(old_actions)});
     }
   }
   // Why a document stays in group 0 is logged when the reason changes (a new document's, or a
@@ -11423,6 +11588,8 @@ std::vector<std::shared_ptr<Runtime::Impl::ActionContext>> Runtime::Impl::move_o
   if (!sched)
     return taken; // nothing ran yet
   kill_and_reap(*sched, "moving");
+  for (const auto &ag : action_groups_) // S3d: and in its action groups
+    kill_and_reap(ag->group->sched(), "moving");
   // Its records go; their contexts go with the place they ran in (the caller keeps them), for a
   // process a failed kill left there.
   for (auto &[pid, ac] : live_actions_) {
@@ -11432,6 +11599,8 @@ std::vector<std::shared_ptr<Runtime::Impl::ActionContext>> Runtime::Impl::move_o
   }
   live_actions_.clear();
   spawned_children_.clear();
+  for (const auto &ag : action_groups_)
+    ag->children.clear();
   for (Resident *r : {&tick_resident_, &key_resident_, &pointer_resident_, &signal_resident_}) {
     if (r->ctx)
       taken.push_back(r->ctx);
@@ -11448,7 +11617,12 @@ std::vector<std::shared_ptr<Runtime::Impl::ActionContext>> Runtime::Impl::move_o
 
 void Runtime::Impl::destroy_idle_retired_groups() {
   std::erase_if(retired_groups_, [](const RetiredGroup &r) {
-    return !r.group || r.group->host().in_flight() == 0; // its kernels have ended: it goes now
+    if (r.group && r.group->host().in_flight() != 0)
+      return false;
+    for (const auto &ag : r.action_groups) // S3d: its action groups' kernels too
+      if (ag->group && ag->group->host().in_flight() != 0)
+        return false;
+    return true; // its kernels have ended: it goes now
   });
 }
 
@@ -11653,10 +11827,15 @@ Runtime::Impl::program_has(cvc::state_exec::exec_group *group,
 
 std::shared_ptr<Runtime::Impl::ActionContext>
 Runtime::Impl::make_action_context(const std::string &scope_prefix,
-                                   std::optional<double> lock_default_timeout) {
+                                   std::optional<double> lock_default_timeout,
+                                   cvc::state_exec::exec_group *in) {
   namespace se = cvc::state_exec;
-  ensure_placement(/*submitting=*/true);
-  se::exec_group *const group = group_.get();
+  // Not again when `in` is given: submit_action placed the document and chose `in` from it, and a
+  // second decision (a provider registered meanwhile) could retire `in` (S3d.R3a m3).
+  if (!in)
+    ensure_placement(/*submitting=*/true);
+  assert(!in || (group_for(&in->sched()) == in && in != group_.get()));
+  se::exec_group *const group = in ? in : group_.get();
   se::async_scheduler &sched = group ? group->sched() : app.exec_scheduler();
   if (!group)
     used_scheduler_ = true;
@@ -11823,6 +12002,9 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
       }
       return inspect(args);
     });
+  // A pid its own scheduler does not have answers #f, as an unknown pid does (S3d, S3-Q11): the
+  // core verb would post it to whatever group the directory has it in for the Runtime's owner,
+  // which every action group shares.
   for (const char *verb : {"kill", "pause", "resume"})
     if (se::native_fn fn = core_fn(verb))
       se::builtins::register_fn(env, verb, [fn, c, mine, not_mine, verb](se::call_args args) {
@@ -11830,7 +12012,9 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
         if (n && c->sched) {
           const std::optional<se::process_info> p =
               c->sched->get_process_info(static_cast<int>(*n));
-          if (p && !mine(*p))
+          if (!p)
+            return se::value_t(false);
+          if (!mine(*p))
             throw not_mine(verb, *n);
         }
         return fn(args);
@@ -11851,6 +12035,14 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
         }
         return fn(args);
       });
+  // No spawn-isolated (threaded Stage 3, S3-Q11): its child would run in another group, outside
+  // the cap above and the process verbs' own scheduler. Bound before the intrinsic exists, so a
+  // core name of that name never reaches a sandboxed program.
+  se::builtins::register_fn(env, "spawn-isolated", [principal](se::call_args) -> se::value_t {
+    throw se::dsl_error("PermissionError", "spawn-isolated: not allowed in a sandbox (" +
+                                               principal + "; ARIADNE_SHELL.md 4.12)");
+  });
+  denied.insert("spawn-isolated");
   // Its channels: its own tick and its own calls' replies of the runtime's '#' ones, and no
   // '/'-global (state_exec channel_policy::sandbox).
   auto policy = std::make_shared<se::channel_policy>(channel_policy_);
@@ -12542,12 +12734,15 @@ Runtime::Impl::spawn_child(const cvc::state_exec::intrinsics_context &parent,
   ac->scope = parent.root_path;
   ac->notify = std::move(notify); // its parent's: mount_names is the host thread's
   ac->held = std::move(held);     // ... and its grants, for the same reason
-  se::exec_group *const group = group_ && parent.sched == &group_->sched() ? group_.get() : nullptr;
+  // The document's group its parent runs in, an action group included (S3d); null: group 0.
+  se::exec_group *const group = group_for(parent.sched);
   finish_context(*ac, group);
-  // A child it forks shares `ac`, which the fork's process keeps alive too (process::keep_alive).
-  ac->ictx.on_child = [this](int pid) { spawned_children_.push_back(pid); };
-  // Recorded so the drain reaps it once it finishes: its process keeps `ac` alive.
-  return se::spawn_setup{ac->env, ac, [this](int pid) { spawned_children_.push_back(pid); }};
+  // Recorded where it runs (S3d: two groups' steps run at once, each writes its own list), so the
+  // drain reaps it once it finishes: its process keeps `ac` alive. A child it forks shares `ac`,
+  // which the fork's process keeps alive too (process::keep_alive).
+  std::vector<int> *const record = &children_in(group);
+  ac->ictx.on_child = [record](int pid) { record->push_back(pid); };
+  return se::spawn_setup{ac->env, ac, [record](int pid) { record->push_back(pid); }};
 }
 
 void Runtime::Impl::submit_action(const QueuedAction &action) {
@@ -12562,9 +12757,13 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   try {
     cvc::state &root = cvc::state::instance(app);
     const uint64_t max_bytes = action_max_memory(root);
+    // Placed first (a move retires the action groups), then put in an action group or the
+    // document's group (S3d, S3-Q11: place_action).
+    ensure_placement(/*submitting=*/true);
+    se::exec_group *const in = place_action(action_prefix); // null: the document's group
     std::shared_ptr<ActionContext> ac =
-        make_action_context(action_prefix, action_lock_timeout(root));
-    se::async_scheduler &sched = current_sched(); // the document's: its group's, else group 0's
+        make_action_context(action_prefix, action_lock_timeout(root), in);
+    se::async_scheduler &sched = in ? in->sched() : current_sched(); // ... else group 0's
     // A child it spawns runs in the document's scope with the action's lock default.
     ac->ictx.spawn_context = [this, notify = ac->notify,
                               held = ac->held](const se::intrinsics_context &parent) {
@@ -12681,9 +12880,12 @@ void Runtime::Impl::pump_frame() {
   token.reset(); // not held across the document's group's pump
   // An isolated document's group, one pump through the app's pool, as exec_pump_frame() would
   // pump it: a host with one Runtime that opts in may keep calling drain() (td 4.12). Its pump
-  // drains, wakes the frame-waiters and runs a slice of the same budget.
+  // drains, wakes the frame-waiters and runs a slice of the same budget. Its action groups (S3d)
+  // in the same call, as exec_pump_frame lists them.
   if (group_) {
-    se::exec_group *const groups[] = {group_.get()};
+    std::vector<se::exec_group *> groups{group_.get()};
+    for (const auto &ag : action_groups_)
+      groups.push_back(ag->group.get());
     app.exec_pool().pump_all(groups, se::pump_budget{kPumpMaxSteps, kPumpMaxSeconds},
                              std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
   }
@@ -12693,19 +12895,21 @@ void Runtime::Impl::sweep_actions(cvc::state_exec::async_scheduler &sched) {
   namespace se = cvc::state_exec;
   // Sweep: a finished process is reaped (nothing reads its result), a killed or failed one is
   // reported, and a still-parked one is kept for a later frame. A run_program one's caller is told
-  // how it ended instead.
-  const auto reap_ended = [&](int pid, const char *what, const std::string &script = std::string(),
+  // how it ended instead. Each on the scheduler it runs on (S3d): an action's and its forks' are
+  // its context's, an action group's children are its, the rest are `sched`'s (the document's).
+  const auto reap_ended = [&](se::async_scheduler &on, int pid, const char *what,
+                              const std::string &script = std::string(),
                               const std::function<void(const std::string &)> &done = {}) {
-    const auto info = sched.get_process_info(pid);
+    const auto info = on.get_process_info(pid);
     if (info && !se::is_finished(info->status))
       return false; // ready/running/waiting — still in flight (e.g. parked on await/msg-recv)
     if (done) {     // run_program: its caller reports it
       std::string how;
       if (info && info->status == se::process_status::killed)
-        how = "did not complete: " + sched.get_exit_error(pid).value_or("killed");
+        how = "did not complete: " + on.get_exit_error(pid).value_or("killed");
       else if (info && info->status == se::process_status::failed)
         how = "failed: " + failure_report(info->exit_exception, info->exit_error);
-      sched.reap(pid);
+      on.reap(pid);
       done(how);
       return true;
     }
@@ -12713,22 +12917,24 @@ void Runtime::Impl::sweep_actions(cvc::state_exec::async_scheduler &sched) {
       // The exit error says why: a syntax error (scripts are read inside the process), a runtime
       // error or a resource limit.
       warn_once(std::string("ari: on: ") + what + " did not complete: " +
-                sched.get_exit_error(pid).value_or("killed") + program_tag(script));
+                on.get_exit_error(pid).value_or("killed") + program_tag(script));
     else if (info && info->status == se::process_status::failed)
       // An exception the program didn't catch: its class, message and where it was raised.
       warn_once(std::string("ari: on: ") + what + " failed: " +
                 failure_report(info->exit_exception, info->exit_error) + program_tag(script));
-    sched.reap(pid);
+    on.reap(pid);
     return true;
   };
   sweeping_actions_ = true;
   for (auto it = live_actions_.begin(); it != live_actions_.end();) {
     ActionContext &ac = *it->second;
+    se::exec_group *const in = group_for(ac.ictx.sched);
+    se::async_scheduler &where = in ? in->sched() : sched;
     if (!ac.ended)
-      ac.ended = reap_ended(it->first, "action program", ac.script, ac.done);
+      ac.ended = reap_ended(where, it->first, "action program", ac.script, ac.done);
     // The children it forked share its context, so the context stays until they end too.
     std::erase_if(ac.children,
-                  [&](int pid) { return reap_ended(pid, "forked program", ac.script); });
+                  [&](int pid) { return reap_ended(where, pid, "forked program", ac.script); });
     if (ac.ended && ac.children.empty())
       it = live_actions_.erase(it);
     else
@@ -12740,7 +12946,11 @@ void Runtime::Impl::sweep_actions(cvc::state_exec::async_scheduler &sched) {
   started_in_sweep_.clear();
   // Spawned children, and what they and the residents fork: a finished one's process would keep
   // its context (an environment with every intrinsic) for the app's life.
-  std::erase_if(spawned_children_, [&](int pid) { return reap_ended(pid, "spawned program"); });
+  std::erase_if(spawned_children_,
+                [&](int pid) { return reap_ended(sched, pid, "spawned program"); });
+  for (const auto &ag : action_groups_)
+    std::erase_if(ag->children,
+                  [&](int pid) { return reap_ended(ag->group->sched(), pid, "spawned program"); });
   // A resident never finishes on its own, so one that was killed or failed is reported and
   // restarted (retire_if_stopped).
   retire_if_stopped(sched, tick_resident_, "on_tick:", tick_channel());
@@ -13617,18 +13827,31 @@ void Runtime::require_host_thread(const std::string &why) {
 
 cvc::state_exec::exec_group *Runtime::current_group() const { return m_->group_.get(); }
 
+std::vector<cvc::state_exec::exec_group *> Runtime::action_groups() const {
+  std::vector<cvc::state_exec::exec_group *> out;
+  for (const auto &ag : m_->action_groups_)
+    out.push_back(ag->group.get());
+  return out;
+}
+
 std::size_t Runtime::retired_calls_in_flight() const {
   std::size_t n = 0;
-  for (const Impl::RetiredGroup &r : m_->retired_groups_)
+  for (const Impl::RetiredGroup &r : m_->retired_groups_) {
     if (r.group)
       n += r.group->host().in_flight();
+    for (const auto &ag : r.action_groups) // S3d: its action groups'
+      n += ag->group->host().in_flight();
+  }
   return n;
 }
 
 void Runtime::wait_retired_calls() {
-  for (Impl::RetiredGroup &r : m_->retired_groups_)
+  for (Impl::RetiredGroup &r : m_->retired_groups_) {
     if (r.group)
       r.group->host().wait_idle();
+    for (const auto &ag : r.action_groups) // S3d: its action groups'
+      ag->group->host().wait_idle();
+  }
 }
 
 void Runtime::set_document_programs(std::vector<std::string> programs) {

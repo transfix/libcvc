@@ -407,6 +407,10 @@ public:
   // The group the document's programs run in now, as isolated_group() last decided, without
   // deciding again or moving anything (AppRuntime::idle and wait_idle). Null in group 0.
   cvc::state_exec::exec_group *current_group() const;
+  // The action groups beside current_group() (threaded Stage 3, S3d): ariadne.exec.parallel_actions
+  // of them for an isolated `any` document, made and retired with its group, where its fire-once
+  // actions run (docs/ARIADNE.md); none otherwise. As current_group(), it decides nothing.
+  std::vector<cvc::state_exec::exec_group *> action_groups() const;
   // The kernels still running in the groups a move retired (each goes at a drain once its count
   // is 0), and a wait until they have all ended: AppRuntime::idle and wait_idle count them too,
   // so a host does not let go of what an async function uses while one still runs. Host thread;
