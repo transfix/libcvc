@@ -42,6 +42,7 @@
 #include <cvc/ph/se2_train.h>
 #include <cvc/physics/scrub_plant.h>
 #include <cvc/state/state.h>
+#include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
 // The DICOM and MAT-file writers volume_dicom_mat_test uses, for the import tests.
@@ -1813,6 +1814,52 @@ TEST_F(CvcCliTest, ImportDicomSeriesAndAMatMaskOnItsGrid) {
   r = cvc("import " + sq(mat) + " --variable Nope -o " + sq(mask));
   EXPECT_NE(0, r.exit_code);
   EXPECT_NE(std::string::npos, r.output.find("Mask")) << r.output; // the names it has
+}
+
+// materials: EM material classes of a volume, CT roles from its HU values (material_classes.h).
+TEST_F(CvcCliTest, MaterialsClassifiesACtVolumeWithRoles) {
+  cvc::app ctx;
+  const unsigned n = 10;
+  const double means[] = {-1000.0, -800.0, 40.0, 300.0};
+  cvc::volume v(ctx, cvc::dimension(4 * n, n, n), cvc::Float,
+                cvc::bounding_box(0, 0, 0, 4 * n - 1, n - 1, n - 1));
+  unsigned seed = 1;
+  for (unsigned z = 0; z < n; ++z)
+    for (unsigned y = 0; y < n; ++y)
+      for (unsigned x = 0; x < 4 * n; ++x) {
+        seed = seed * 1103515245u + 12345u; // a little noise, the same on every platform
+        v(x, y, z, means[x / n] + double(int(seed >> 16) % 41 - 20));
+      }
+  const std::string in = path("ct.rawiv"), labels = path("labels.rawiv"), json = path("m.json"),
+                    roles = path("roles.rawiv");
+  v.write(in);
+  auto r = cvc("materials " + sq(in) + " " + sq(labels) + " --json " + sq(json) +
+               " --role-labels " + sq(roles));
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("roles ct")) << r.output;
+  for (const char *role : {"air", "lung", "soft_tissue", "contrast"})
+    EXPECT_NE(std::string::npos, r.output.find(role)) << role << "\n" << r.output;
+  const cvc::volume l(ctx, labels);
+  EXPECT_EQ(l.voxelType(), cvc::UChar);
+  EXPECT_EQ(l.XDim(), 4u * n);
+  // The role labels: role indices, 0 air at the left .. 5 contrast at the right.
+  const cvc::volume rl(ctx, roles);
+  EXPECT_EQ(rl.voxelType(), cvc::UChar);
+  EXPECT_EQ(rl(0, n / 2, n / 2), 0.0);
+  EXPECT_EQ(rl(4 * n - 1, n / 2, n / 2), double(cvc::material_role_index("contrast")));
+  const std::string js = slurp(json);
+  EXPECT_NE(std::string::npos, js.find("\"role_ranges\"")) << js;
+  EXPECT_NE(std::string::npos, js.find("\"contrast\"")) << js;
+
+  r = cvc("materials " + sq(in) + " --classes 2 --roles none");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("2 materials")) << r.output;
+  r = cvc("materials " + sq(in) + " --roles none --role-labels " + sq(roles));
+  EXPECT_NE(0, r.exit_code); // no roles to write
+  EXPECT_NE(std::string::npos, r.output.find("CT roles")) << r.output;
+  r = cvc("materials " + sq(in) + " --bins 4");
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("bins")) << r.output;
 }
 
 TEST_F(CvcCliTest, RgbaMergeVolumes) {

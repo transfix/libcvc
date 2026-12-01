@@ -94,6 +94,8 @@ const chrome = spawn(CHROME, [
   '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
   '--no-first-run', '--no-default-browser-check', '--no-sandbox',
   '--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--ignore-gpu-blocklist',
+  // Chrome 158-159's renderer SIGSEGV on a JSPI stack: see arigl_web_smoke.mjs's startChrome.
+  '--enable-features=StackScanMaxFramePointerToStackEndGap',
   '--window-size=1024,768', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']});
 const devtools = await new Promise((resolve, reject) => {
   let err = '';

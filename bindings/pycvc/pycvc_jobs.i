@@ -188,6 +188,32 @@ def segment_seeded_job(vol, seeds, params=None, **keywords):
     return _segment_seeded_job(vol, seeds,
                                _seeded_segmentation_params(params, keywords, "segment_seeded_job"))
 %}
+// EM material classification as a job (cvc/volume/material_classes.h; pycvc_material_classes.i
+// wraps the result and its parameters): pycvc.material_job(vol, classes=4, ...) or
+// (vol, pycvc.material_params(...)). The job holds its own copy of the volume (sharing voxels).
+PYCVC_RESULT_JOB(result_job_material_classes, cvc::material_classes)
+%exception _material_job {
+  try {
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%inline %{
+std::unique_ptr<cvc::result_job<cvc::material_classes>>
+_material_job(const cvc::volume &vol, const cvc::material_params &p) {
+  return cvc::material_job(std::make_shared<const cvc::volume>(vol), p);
+}
+%}
+%pythoncode %{
+def material_job(vol, params=None, **keywords):
+    """classify_materials as a resumable job: step(budget), progress(), phase(), cancel(),
+    result()."""
+    return _material_job(vol, _params_from(material_params, params, keywords, "material_job"))
+%}
+
 // The paper's seeds as a job: pycvc.critical_point_seeds_job(vol, cp_feature_threshold=0.3, ...).
 PYCVC_RESULT_JOB(result_job_point_classes, cvc::point_classes)
 %exception _critical_point_seeds_job {

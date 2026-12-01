@@ -30,6 +30,7 @@
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/volume/class_surfaces.h>
 #include <cvc/volume/gradient_vector_diffusion_params.h>
+#include <cvc/volume/material_classes.h>
 #include <cvc/volume/seed_generators_params.h>
 #include <cvc/volume/segmentation_params.h>
 #include <cvc/volume/volume_filter.h>
@@ -84,6 +85,7 @@ std::vector<generated_table> generated() {
       table<cvc::volume_filter_params>("volume_filter_params"),
       table<cvc::pocket_tunnel_params>("pocket_tunnel_params"),
       table<cvc::secondary_params>("secondary_params"),
+      table<cvc::material_params>("material_params"),
       table<cvc::tight_cocone_params>("tight_cocone_params"),
   };
 }
