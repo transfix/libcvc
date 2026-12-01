@@ -177,6 +177,22 @@ std::vector<spawn_point> road_spawn_points(const cvc::world::world_geometry &wor
 std::vector<spawn_point> water_spawn_points(const nav::world_grid &grid, int n, double spacing,
                                             double clearance);
 
+// Where people start in a world that names no avatar spawns (ARISRV_SCENES SC1): a captured city
+// such as Austin, a generated world, a flat ground. At most `n` points on `grid`'s open ground
+// nearest (cx, cy), at least `spacing` m apart. Each point is:
+//   - free and at least `clearance` m from anything blocked (a building, the wall, water deeper
+//     than `ford_depth`);
+//   - on ground no steeper than `max_slope` (rise over run) to its four neighbours;
+//   - accepted by `accept(x, y, ground_z)` when given (a server checks that a ray down lands on
+//     the ground there, not on something the grid doesn't block).
+// The search starts within `reach` m of (cx, cy) and widens fourfold up to the whole grid while
+// fewer than n points are found. Each point faces (cx, cy) (heading in degrees, 0 for one within
+// a metre of it). The same on every platform.
+std::vector<spawn_point>
+open_ground_spawn_points(const nav::world_grid &grid, double cx, double cy, int n, double spacing,
+                         double clearance, double ford_depth, double max_slope, double reach,
+                         const std::function<bool(double, double, double)> &accept = nullptr);
+
 } // namespace ariadne
 } // namespace cvc
 
