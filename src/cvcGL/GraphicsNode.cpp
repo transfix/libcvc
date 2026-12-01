@@ -523,6 +523,33 @@ cvc::bounding_box transform_bbox(vtkMatrix4x4 *m, const cvc::bounding_box &b) {
   }
   return cvc::bounding_box(mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]);
 }
+
+// A pose or clip key's value: finite numbers joined by commas, blanks around each allowed, into
+// `out`. False, with `out` unspecified, for anything else: an empty item (a leading, doubled or
+// trailing comma), a non-number, trailing text on one, or an infinite one (ARIADNE_SPEC.md 9.2). An
+// empty value is no numbers.
+bool comma_numbers(const std::string &text, std::vector<double> &out) {
+  out.clear();
+  if (text.find_first_not_of(" \t") == std::string::npos)
+    return true;
+  std::size_t at = 0;
+  while (true) {
+    const std::size_t end = std::min(text.find(',', at), text.size());
+    const std::string item = text.substr(at, end - at);
+    try {
+      std::size_t used = 0;
+      const double v = std::stod(item, &used);
+      if (!std::isfinite(v) || item.find_first_not_of(" \t", used) != std::string::npos)
+        return false;
+      out.push_back(v);
+    } catch (const std::exception &) {
+      return false;
+    }
+    if (end == text.size())
+      return true;
+    at = end + 1;
+  }
+}
 } // namespace
 
 void GraphicsNode::localToWorld(const double local[3], double world[3]) const {
@@ -761,63 +788,38 @@ void GraphicsNode::handleStateChanged(const std::string &childState) {
         std::string posStr = getState("position").value<std::string>();
         if (posStr == m_echoPosition)
           return; // our own published value coming back; the node already has it
-        std::istringstream iss(posStr);
-        double x, y, z;
-        char comma;
-        if (iss >> x >> comma >> y >> comma >> z) {
+        // Three numbers; any other value is ignored (ARIADNE_SPEC.md 9.2).
+        std::vector<double> p;
+        if (comma_numbers(posStr, p) && p.size() == 3) {
           // Directly update matrix without triggering state update (avoid
           // loop)
-          m_transform->SetElement(0, 3, x);
-          m_transform->SetElement(1, 3, y);
-          m_transform->SetElement(2, 3, z);
+          m_transform->SetElement(0, 3, p[0]);
+          m_transform->SetElement(1, 3, p[1]);
+          m_transform->SetElement(2, 3, p[2]);
           updateTransform();
         }
       } catch (const boost::bad_lexical_cast &) {
       }
     } else if (childState == "rotation") {
       try {
-        std::string rotStr = getState("rotation").value<std::string>();
-        std::istringstream iss(rotStr);
-        double rx, ry, rz;
-        char comma;
-        if (iss >> rx >> comma >> ry >> comma >> rz)
-          applyRotation(rx, ry, rz); // keeps the scale, as setRotation does
+        std::vector<double> r;
+        if (comma_numbers(getState("rotation").value<std::string>(), r) && r.size() == 3)
+          applyRotation(r[0], r[1], r[2]); // keeps the scale, as setRotation does
       } catch (const boost::bad_lexical_cast &) {
       }
     } else if (childState == "scale") {
       try {
-        std::string scaleStr = getState("scale").value<std::string>();
-        std::istringstream iss(scaleStr);
-        double sx, sy, sz;
-        char comma;
-        if (iss >> sx >> comma >> sy >> comma >> sz)
-          applyScale(sx, sy, sz); // keeps the rotation, as setScale does
+        std::vector<double> sc;
+        if (comma_numbers(getState("scale").value<std::string>(), sc) && sc.size() == 3)
+          applyScale(sc[0], sc[1], sc[2]); // keeps the rotation, as setScale does
       } catch (const boost::bad_lexical_cast &) {
       }
     } else if (childState == "matrix") {
       try {
-        std::string matrixStr = getState("matrix").value<std::string>();
         // Exactly 16 comma-separated numbers, row by row; anything else (fewer, more, a
         // non-number) is ignored and the pose stays as it is (ARIADNE_SPEC.md 9.2).
-        double values[16];
-        std::istringstream iss(matrixStr);
-        std::string tok;
-        int count = 0;
-        bool ok = true;
-        while (ok && std::getline(iss, tok, ',')) {
-          if (count == 16) {
-            ok = false;
-            break;
-          }
-          try {
-            std::size_t used = 0;
-            values[count++] = std::stod(tok, &used);
-            ok = tok.find_first_not_of(" \t", used) == std::string::npos;
-          } catch (const std::exception &) {
-            ok = false;
-          }
-        }
-        if (!ok || count != 16)
+        std::vector<double> values;
+        if (!comma_numbers(getState("matrix").value<std::string>(), values) || values.size() != 16)
           return;
 
         // Update matrix (row-major input)
@@ -840,19 +842,7 @@ void GraphicsNode::handleStateChanged(const std::string &childState) {
       // px,py,pz,nx,ny,nz per plane; anything malformed (a count not a multiple
       // of six, a non-number) is ignored and the planes stay as they are.
       std::vector<double> v;
-      std::istringstream iss(getState("clip_planes").value<std::string>());
-      std::string tok;
-      bool ok = true;
-      while (ok && std::getline(iss, tok, ',')) {
-        try {
-          std::size_t used = 0;
-          v.push_back(std::stod(tok, &used));
-          ok = tok.find_first_not_of(" \t", used) == std::string::npos;
-        } catch (const std::exception &) {
-          ok = false;
-        }
-      }
-      if (ok && v.size() % 6 == 0) {
+      if (comma_numbers(getState("clip_planes").value<std::string>(), v) && v.size() % 6 == 0) {
         std::vector<ClipPlane> planes(v.size() / 6);
         for (std::size_t i = 0; i < planes.size(); ++i)
           for (int k = 0; k < 3; ++k) {

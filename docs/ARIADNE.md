@@ -1433,7 +1433,8 @@ scale (0, or below 0, included) and a new `scale` keeps the rotation. Writing `m
 pose exactly, so an outside simulation or an importer can give any orientation without Euler
 angles (a vehicle's `pose` takes the same `matrix`). A `rotation` or `scale` written after it
 keeps the rest of that matrix: its columns' lengths as the scale (the last negative when it
-mirrors) and what is left as the rotation. A `matrix` that is not 16 numbers is ignored.
+mirrors) and what is left as the rotation. A `position`, `rotation` or `scale` that is not three
+numbers joined by commas, or a `matrix` that is not 16, is ignored.
 
 **Repeated nodes.** `repeat:` on a node makes it a template, drawn as copies beside one another,
 as a widget's `repeat:` draws its instances (§6.5). A pool of markers sized by a list in state is

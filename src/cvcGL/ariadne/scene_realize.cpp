@@ -1224,8 +1224,8 @@ bool parse_triple(const std::string &v, float out[3]) {
   std::istringstream in(v);
   double x, y, z;
   char c1, c2;
-  if (!(in >> x >> c1 >> y >> c2 >> z) || c1 != ',' || c2 != ',')
-    return false;
+  if (!(in >> x >> c1 >> y >> c2 >> z) || c1 != ',' || c2 != ',' || !(in >> std::ws).eof())
+    return false; // three numbers and nothing after them, as the node reads its keys
   if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
     return false;
   out[0] = static_cast<float>(x);
