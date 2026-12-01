@@ -11036,6 +11036,9 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
       }
       return inspect(args);
     });
+  // A pid its own scheduler does not have answers #f, as an unknown pid does (S3d, S3-Q11): the
+  // core verb would post it to whatever group the directory has it in for the Runtime's owner,
+  // which every action group shares.
   for (const char *verb : {"kill", "pause", "resume"})
     if (se::native_fn fn = core_fn(verb))
       se::builtins::register_fn(env, verb, [fn, c, mine, not_mine, verb](se::call_args args) {
@@ -11043,7 +11046,9 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
         if (n && c->sched) {
           const std::optional<se::process_info> p =
               c->sched->get_process_info(static_cast<int>(*n));
-          if (p && !mine(*p))
+          if (!p)
+            return se::value_t(false);
+          if (!mine(*p))
             throw not_mine(verb, *n);
         }
         return fn(args);
@@ -11064,6 +11069,14 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
         }
         return fn(args);
       });
+  // No spawn-isolated (threaded Stage 3, S3-Q11): its child would run in another group, outside
+  // the cap above and the process verbs' own scheduler. Bound before the intrinsic exists, so a
+  // core name of that name never reaches a sandboxed program.
+  se::builtins::register_fn(env, "spawn-isolated", [principal](se::call_args) -> se::value_t {
+    throw se::dsl_error("PermissionError", "spawn-isolated: not allowed in a sandbox (" +
+                                               principal + "; ARIADNE_SHELL.md 4.12)");
+  });
+  denied.insert("spawn-isolated");
   // Its channels: its own tick and its own calls' replies of the runtime's '#' ones, and no
   // '/'-global (state_exec channel_policy::sandbox).
   auto policy = std::make_shared<se::channel_policy>(channel_policy_);
