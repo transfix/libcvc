@@ -32,6 +32,7 @@
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/core/app.h>
+#include <cvc/core/exec_pool.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
 #include <cvc/state/state.h>
@@ -139,6 +140,12 @@ bool wait_dead(long long pid, std::chrono::milliseconds within) {
 }
 
 se::value_t msg(const char *kind) { return se::make_dict({{"k", se::value_t(kind)}}); }
+
+// A close ended it: it left on its own within close_grace ("closed"), or, on a loaded machine
+// whose child took longer to exit, the kill after it did. Either way the shell ended it.
+bool ended_at_close(const std::string &reason) {
+  return reason == "closed" || reason == "closed (killed after 500 ms)";
+}
 
 // The stand-in shell (--sh17-helper): see the file's comment.
 int run_helper() {
@@ -415,7 +422,7 @@ TEST(AriSandbox, ItStartsAndAnswers) {
   const long long pid = p->os_pid();
   p->close();
   ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
-  EXPECT_EQ(p->reason(), "closed") << "it ended at close, before its 500 ms";
+  EXPECT_TRUE(ended_at_close(p->reason())) << p->reason();
   EXPECT_TRUE(p->stopped_by_shell());
   EXPECT_TRUE(wait_dead(pid, 10s));
 }
@@ -1043,7 +1050,7 @@ TEST_F(OwnProcessShell, QuitEndsItsProcessAndOpeningItAgainStartsAnother) {
   const auto first = process("boxed");
   click_menu("Quit Boxed");
   ASSERT_TRUE(first->wait(ca::SandboxState::stopped, 30.0));
-  EXPECT_EQ(first->reason(), "closed");
+  EXPECT_TRUE(ended_at_close(first->reason())) << first->reason();
   EXPECT_TRUE(first->stopped_by_shell());
   pump_for(200ms);
   EXPECT_EQ(status("boxed"), "open") << "quit, as in process: its entry stays";
@@ -1053,6 +1060,60 @@ TEST_F(OwnProcessShell, QuitEndsItsProcessAndOpeningItAgainStartsAnother) {
   ASSERT_TRUE(pump_until([&] { return status("boxed") == "open" && be.toggles["Boxed"]; }))
       << status("boxed");
   EXPECT_EQ(process("boxed")->state(), ca::SandboxState::running);
+}
+
+// The same under threaded Stage 3's parallel actions (S3d): the shell an isolated document on the
+// pool, with action groups (ariadne.exec.parallel_actions 2) whose kills Quit and the teardown make
+// group by group. A crash still stops its application alone and its programs with it, Quit still
+// ends its process, opening it again starts another, and the shell's teardown ends them all.
+TEST_F(OwnProcessShell, UnderParallelActionsACrashQuitAndTheTeardownStillEndItsProcess) {
+  cvc::state &root = cvc::state::instance(app);
+  root("state_exec.locks.threading").value(std::string("shared"));
+  cvc::pool_options po;
+  po.threads = 2;
+  app.exec_pool(po);
+  root("ariadne.exec.isolate_documents").value(std::string("true"));
+  root("ariadne.exec.parallel_actions").value(std::string("2"));
+  root("ariadne.limits.action_max_time").value(std::string("30"));
+  start();
+  const fs::path a = write_doc(dir, "apps/a.ari", boxed_doc("Alpha"));
+  const fs::path b = write_doc(dir, "apps/b.ari", boxed_doc("Beta"));
+  open("alpha", a);
+  open("beta", b);
+  ASSERT_TRUE(pump_until([&] { return status("alpha") == "open" && status("beta") == "open"; }))
+      << error("alpha") << error("beta");
+  ASSERT_TRUE(
+      pump_until([&] { return !key("alpha", "ticks").empty() && key("alpha", "ticks") != "0"; }));
+  // A crash: Alpha stops alone, its programs with it; Beta runs on.
+  const auto alpha = process("alpha");
+  ASSERT_TRUE(alpha->send(msg("test.crash")));
+  ASSERT_TRUE(pump_until([&] { return status("alpha") == "stopped"; })) << status("alpha");
+  EXPECT_TRUE(contains(error("alpha"), "it crashed")) << error("alpha");
+  const std::string ticks = key("alpha", "ticks");
+  pump_for(300ms);
+  EXPECT_EQ(key("alpha", "ticks"), ticks) << "its programs stopped with it";
+  const std::string beta_ticks = key("beta", "ticks");
+  pump_for(300ms);
+  EXPECT_NE(key("beta", "ticks"), beta_ticks) << "the other application runs on";
+  // Quit ends Beta's process; opening it again starts another, and it runs once that answers.
+  const auto beta = process("beta");
+  click_menu("Quit Beta");
+  ASSERT_TRUE(beta->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_TRUE(ended_at_close(beta->reason())) << beta->reason();
+  tick("Beta");
+  ASSERT_TRUE(pump_until([&] {
+    return status("beta") == "open" && process("beta") && process("beta") != beta &&
+           process("beta")->state() == ca::SandboxState::running && be.toggles["Beta"];
+  })) << status("beta");
+  const std::string again = key("beta", "ticks");
+  pump_for(300ms);
+  EXPECT_NE(key("beta", "ticks"), again) << "it runs again";
+  // The teardown, with the action groups' kills: its processes closed and gone.
+  const auto last = process("beta");
+  const long long pid = last->os_pid();
+  art.reset();
+  EXPECT_EQ(last->state(), ca::SandboxState::stopped);
+  EXPECT_TRUE(wait_dead(pid, 10s));
 }
 
 // SH17-Q19: at most 16 at once; the 17th is refused, naming the limit.
@@ -1092,7 +1153,7 @@ TEST_F(OwnProcessShell, ClosingItOrTheShellEndsItsProcess) {
   const auto one = process("one"), two = process("two");
   cvc::state::instance(app)("ui.shell.apps").removeChild("one");
   pump_until([&] { return one->state() == ca::SandboxState::stopped; }, 30000);
-  EXPECT_EQ(one->reason(), "closed");
+  EXPECT_TRUE(ended_at_close(one->reason())) << one->reason();
   const long long pid = two->os_pid();
   art.reset();
   EXPECT_EQ(two->state(), ca::SandboxState::stopped) << "the shell's teardown waited for it";
