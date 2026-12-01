@@ -172,6 +172,11 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Install the cvcpkg CLI
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       # clang-format 18 (the major the tree is formatted with) and the Python
       # that runs git-clang-format, both from cvcpkg: nothing from apt.
       # python311 names its interpreter python3.11, so the check below calls
@@ -180,8 +185,6 @@ jobs:
       - name: Install clang-format (cvcpkg)
         run: |
           set -euo pipefail
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
           fmt="$RUNNER_TEMP/clang-format"
           cvcpkg install clang-format python311 --prefix "$fmt" \
             --config release --link shared --no-fallback-to-source
@@ -278,11 +281,15 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "browser-side files changed: $run"
 
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Provision node from the cvcpkg emsdk bundle
         if: steps.paths.outputs.run == 'true'
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
           cvcpkg install emsdk --platform linux --prefix "$RUNNER_TEMP/emsdk" \
             --config release --link shared --no-fallback-to-source
           echo "CVC_EMSDK_DIR=$RUNNER_TEMP/emsdk" >> "$GITHUB_ENV"
@@ -343,12 +350,15 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "physics changed: $run"
 
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg, cmake/ninja and the Emscripten SDK from the catalog
         if: steps.paths.outputs.run == 'true'
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
           cvcpkg install emsdk --platform linux --prefix "$RUNNER_TEMP/emsdk" \
@@ -456,12 +466,15 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "ports changed: $run"
 
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg, cmake/ninja and the Emscripten SDK from the catalog
         if: steps.paths.outputs.run == 'true'
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
           cvcpkg install emsdk --platform linux --prefix "$RUNNER_TEMP/emsdk" \
@@ -574,12 +587,15 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "the wasm engine changed: $run"
 
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg, cmake/ninja and the Emscripten SDK from the catalog
         if: steps.paths.outputs.run == 'true'
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
           cvcpkg install emsdk --platform linux --prefix "$RUNNER_TEMP/emsdk" \
@@ -786,12 +802,15 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "permissive geometry changed: $run"
 
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg, cmake/ninja and the Emscripten SDK from the catalog
         if: steps.paths.outputs.run == 'true'
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
           cvcpkg install emsdk --platform linux --prefix "$RUNNER_TEMP/emsdk" \
@@ -898,12 +917,15 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "compared code changed: $run"
 
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg, cmake/ninja, boost, pegtl, CGAL, GMP, MPFR and the geometry packages
         if: steps.paths.outputs.run == 'true'
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
           mkdir -p "$AB_DEPS"
@@ -985,12 +1007,15 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "robot code changed: $run"
 
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg, cmake/ninja, boost, pegtl, mujoco, the Menagerie, Python and SWIG
         if: steps.paths.outputs.run == 'true'
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
           mkdir -p "$MJ_DEPS"
@@ -1101,11 +1126,15 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "goldens or their tool changed: $run"
 
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg, CGAL, GMP, MPFR and Boost (the legacy Skeletonization's)
         if: steps.paths.outputs.run == 'true'
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
           mkdir -p "$RUNNER_TEMP/goldens-deps"
           for p in boost cgal gmp mpfr; do
             echo "=== $p ==="
@@ -1229,12 +1258,15 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "ariadne changed: $run"
 
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg, cmake/ninja and the Emscripten SDK from the catalog
         if: steps.paths.outputs.run == 'true'
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
           cvcpkg install emsdk --platform linux --prefix "$RUNNER_TEMP/emsdk" \
@@ -1493,12 +1525,15 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "arigl-web changed: $run"
 
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg, cmake/ninja, protoc and the Emscripten SDK from the catalog
         if: steps.paths.outputs.run == 'true'
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           # protobuf: the native protoc the conference's messages are generated with (the recipe's
           # host tool; the wasm protobuf ships none).
           cvcpkg install cmake ninja protobuf --prefix "$RUNNER_TEMP/tools" --config release --link shared
@@ -1648,12 +1683,15 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "ariglx-web (${{ matrix.platform }}) changed: $run"
 
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
       - name: Install cvcpkg, cmake/ninja, protoc and the Emscripten SDK from the catalog
         if: steps.paths.outputs.run == 'true'
         run: |
-          curl -fsSL https://cvcpkg.org/install.sh | sh
-          export PATH="$HOME/.local/bin:$PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           cvcpkg install cmake ninja protobuf --prefix "$RUNNER_TEMP/tools" --config release --link shared
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
           cvcpkg install emsdk --platform linux --prefix "$RUNNER_TEMP/emsdk" \
@@ -2884,7 +2922,7 @@ jobs:
         net_engine_test ariadne_host_test param_table_test result_job_test job_intrinsics_test tet_complex_test
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test
-        tiler_test
+        tiler_test molecule_view_test
         tiler_legacy_test tiler_intrinsics_test segmentation_test segmentation_intrinsics_test
         gradient_vector_diffusion_test critical_points_test seed_generators_test
         volume_grid_test class_surfaces_test volume_grid_segment_test volume_grid_contours_test
