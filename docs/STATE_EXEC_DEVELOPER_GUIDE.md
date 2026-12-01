@@ -1485,13 +1485,23 @@ target adopts it at its next drain: at its pid's place in its run queue, its tra
 its registry, then its `rebind`. It keeps its pid, state, inbox, signal handlers, pending signals
 and budgets, and the move costs it no step. `done(true)` means the adopt was posted, not applied
 (the target may already have applied it); `on_adopt` says how it ended. Pid -1 moves every movable
-ready process of the source. A control posted to the source for a pid that moved on (one of the
-last 4096) is forwarded to the target, so one posted with the directory's answer from before the
-move still lands. `move_counters()` (any thread) counts moves, refused moves, adopts, adopts
-killed, spawn entries made and refused, and forwarded controls.
+ready process of the source.
+
+**Commands follow the process, in order.** One poster's commands for one pid are applied in the
+order it posted them, across a move. Commands still queued at the source for the pid go with the
+adopt, behind it (a drain puts what follows a `move` command back in the queue before applying it,
+then takes the queue again). A command posted to the source after the move finds the pid among the
+last 4096 it moved and is posted on to the target by the posting thread
+(`async_scheduler::post_control`; `pool.post_control` walks from group to group the same way), so
+one posted with the directory's answer from before the move still lands. If the target has closed
+meanwhile, the scheduler's `post_control` calls the `done` with false and returns false, and the
+pool's returns false without calling it, as for any group gone. `pool.info(pid)` finds a process
+in mid-move too: the target answers with the row the source built until it publishes its own.
+`move_counters()` (any thread) counts moves, refused moves, adopts, adopts killed, spawn entries
+made and refused, and commands sent on.
 
 **What refuses a move.** `sched.can_move(pid)` (the scheduler's thread) says why a process can't
-move now, as a `move_refusal` that `to_string` names: `unknown`, `current`, `reap_marked`,
+move now, as a `move_refusal` that `to_string` names: `unknown`, `reap_marked`, `current`,
 `not_ready` (parked, paused, running or ended), `data_work` (a heap measurement included),
 `reading`, `async_call`, `watches`, `fork_family`, `lock_wait`, `holder` (until S3c moves lock
 holders), `on_complete`, `not_movable`, `shared_account` or `owner_closing`. Each is a public
@@ -1505,11 +1515,12 @@ refuses anything the members reach that something outside them holds: every list
 environment, closure and generator must have exactly as many owners as the members' references to
 it. In `reach` mode (Stage M's family snapshot) it refuses only what one of the `outsiders`
 reaches too. It skips frozen scopes, the built-in class dicts and read-only `data_object`s, and
-refuses data work, a release backlog, an `on_complete`, a future with an owner and a lock wait
-outright. The report's verdict (`isolated`, `shared`, `refused_kind`, `opaque`, `too_large`),
-kind, pid and path say what and where; `message()` gives, say, "move: pid 12 shares a list
-(global_env.acc[3])". `take_tracking` and `retrack` carry an isolated process's tracked objects
-from one cycle registry to another ([Reference cycles](#reference-cycles)).
+refuses data work, a release backlog, an `on_complete`, a future with an owner, an inline call's
+future (whose outcome every await of the call shares) and a lock wait outright. The report's
+verdict (`isolated`, `shared`, `refused_kind`, `opaque`, `too_large`), kind, pid and path say
+what and where; `message()` gives, say, "move: pid 12 shares a list (global_env.acc[3])".
+`take_tracking` and `retrack` carry an isolated process's tracked objects from one cycle registry
+to another ([Reference cycles](#reference-cycles)).
 `async_scheduler::post_process` (any thread) posts a spawn entry or an adopt; it returns false,
 and leaves the entry with its caller, when the target is routed out or being destroyed.
 
@@ -1524,10 +1535,12 @@ and leaves the entry with its caller, when the target is routed out or being des
   holds, a `keep_alive` something else holds too (the walk's `opaque`). A garbage cycle that
   points into the process refuses until it is collected: the move collects once and walks again.
 - **Messages don't move.** A message pending on one of the process's keys stays at that key's home.
-  A group with no channel prefix is the home of every key no prefix covers, so between two such
-  groups the moved process receives from the target's queue, and what was left in the source's
-  stays there. Give its keys a home both reach: a prefix ([Messages and control across
-  groups](#messages-and-control-across-groups)).
+  A group with no channel prefix is, by default, an island: the home of every key no prefix
+  covers. So between two islands the moved process receives from the target's queue, and what was
+  left in the source's stays there. Give its keys a home both groups reach: a prefix ([Messages and
+  control across groups](#messages-and-control-across-groups)), or groups made with
+  `exec_group::options::island` false, which home no key themselves and send a key no prefix
+  covers to group 0 (as Ariadne's action groups do, and S3b's spawn groups will).
 - **A heap measurement in flight refuses it** (`data_work`), so a process with `max_memory` is
   refused now and then: post the move again.
 - **The target** is an `exec_group` of the source's app, with the same lock manager (an app's
@@ -1607,9 +1620,10 @@ sched.post_control(pid, std::move(cmd));
 | `move` (async, S3a) | detach `pid` (-1: each movable ready process) and post its adopt to `cmd.move->to_handle` ([Moving a process between groups](#moving-a-process-between-groups)); the sync scheduler refuses it | true once an adopt was posted |
 
 - **Host paths.** Each command is the direct call a host makes, unchecked: no permission or
-  floor check. An unknown pid is found then, so its `done` gets false; a pid this async scheduler
-  moved to another group (one of its last 4096 moves) is posted on to that group instead, with its
-  `done` (S3a).
+  floor check. An unknown pid is found then, so its `done` gets false. A pid this async scheduler
+  moved to another group (one of its last 4096 moves, S3a) is posted on to that group at the post,
+  by the posting thread, with its `done`, and `post_control` returns what that post returned
+  ([Moving a process between groups](#moving-a-process-between-groups)).
 - **`done`** is optional. It is called once, on the scheduler's thread, with what the direct call
   returned, or with false from the scheduler's destructor for a command never applied. It must
   not throw, block or take the GIL; one that throws anyway is not called again (it is taken from
