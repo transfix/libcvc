@@ -1802,3 +1802,613 @@ TEST(Moves, GT01_TheOwnerGate) {
 }
 
 } // namespace
+
+// --- S3a fix1 (T) ---
+//
+// R3-mid's fix round (R3mid-C-notes.md, R3mid-S-notes.md, brief-fix1.md): each case failed before
+// its fix. The reviewers' probes, made tests: C's P1, P2, P2b, P4 and S's S1, S3, S4, S5.
+
+#include <cstdlib>
+#include <cvc/core/exec_pool.h>
+
+namespace {
+
+// CVC_EXEC_VERIFY for the schedulers made while one lives (each reads it as it is made); the old
+// value back after.
+struct fx_verify_scope {
+  std::optional<std::string> old;
+  fx_verify_scope() {
+    if (const char *v = std::getenv("CVC_EXEC_VERIFY"))
+      old = v;
+    set("1");
+  }
+  ~fx_verify_scope() { set(old ? old->c_str() : ""); }
+  static void set(const char *v) {
+#ifdef _WIN32
+    _putenv_s("CVC_EXEC_VERIFY", v);
+#else
+    if (*v)
+      setenv("CVC_EXEC_VERIFY", v, 1);
+    else
+      unsetenv("CVC_EXEC_VERIFY");
+#endif
+  }
+};
+
+// A spawn entry for a movable child as S3b's spawn-isolated will post one (S3-Q4, S3-Q5): its own
+// context, which the child keeps alive, its env a scope of its own over a frozen base holding that
+// context's intrinsics (and `grab`), a rebind; the poster draws the pid and writes the directory.
+std::unique_ptr<se::posted_process> fx_movable_spawn(mv_world &w, se::exec_group &to,
+                                                     const std::string &script,
+                                                     std::weak_ptr<mv_ctx> *ctx_out = nullptr) {
+  auto ctx = std::make_shared<mv_ctx>();
+  mv_ctx *raw = ctx.get();
+  raw->ictx.sched = &to.sched();
+  raw->ictx.proc = se::make_process();
+  raw->ictx.proc->pid = 0;
+  se::apply_chroot(raw->ictx, w.app.root(), "");
+  se::environment_ptr base = se::builtins::make_default_environment();
+  se::register_intrinsics(base, &raw->ictx);
+  se::builtins::register_fn(base, "grab", [raw](se::call_args) -> value_t {
+    raw->self = raw->ictx.sched->current_process();
+    return se::nil_value();
+  });
+  base->frozen = true;
+  auto pp = std::make_unique<se::posted_process>();
+  pp->what = se::posted_process::kind::spawn;
+  pp->pid = w.app.exec_pid_source()->fetch_add(1);
+  pp->script = script;
+  pp->opts.env = se::environment::extend(base);
+  pp->opts.max_time = kMvProcessCeiling;
+  pp->opts.rebind = [raw](se::exec_group &g) {
+    raw->ictx.sched = &g.sched();
+    raw->rebound.push_back(g.opts().name);
+  };
+  if (ctx_out)
+    *ctx_out = ctx;
+  pp->opts.keep_alive = std::move(ctx);
+  w.dir().add(pp->pid, to.route(), "");
+  return pp;
+}
+
+se::control_cmd fx_set_priority(std::vector<int> &applied, int value) {
+  se::control_cmd c;
+  c.what = se::control_cmd::kind::set_priority;
+  c.value = value;
+  c.done = [&applied, value](bool ok) {
+    if (ok)
+      applied.push_back(value);
+  };
+  return c;
+}
+
+} // namespace
+
+// D-1: a spawn entry whose child can't be made (its script, read as it is made, doesn't parse) is
+// the poster's error: refused (placed(pid, false), its on_end told why), and the drain goes on.
+// It used to rethrow out of the drain, so a pool-pumped group failed and every process in it was
+// killed "internal error".
+TEST(Moves, FX01_ASpawnThatCannotBeMadeLeavesItsPoolGroupRunning) {
+  mv_world w;
+  cvc::pool_options po;
+  po.threads = 0;
+  cvc::exec_pool &pool = w.app.exec_pool(po);
+  w.a->sched().set_parser_defaults(se::parse_options{}); // a script is read as it is made
+  const mv_proc runner = mv_submit(w, *w.a, kMvLoop);
+  mv_pump_until(*w.a, [&] { return runner.self() != nullptr; });
+  const int pid = w.app.exec_pid_source()->fetch_add(1);
+  w.dir().add(pid, w.a->route(), "");
+  std::vector<std::pair<int, bool>> placed;
+  std::string why;
+  auto pp = std::make_unique<se::posted_process>();
+  pp->what = se::posted_process::kind::spawn;
+  pp->pid = pid;
+  pp->script = "(+ 1";
+  pp->opts.on_end = [&why](const se::process &p) { why = p.exit_error.value_or(""); };
+  pp->placed = [&placed](int p, bool created) { placed.emplace_back(p, created); };
+  ASSERT_TRUE(w.a->sched().post_process(std::move(pp)));
+  std::vector<se::exec_group *> groups = {w.a.get()};
+  std::vector<se::exec_group *> failed;
+  EXPECT_NO_THROW(
+      failed = pool.pump_all(groups, {50, kMvInf}, std::chrono::steady_clock::time_point::max()));
+  EXPECT_TRUE(failed.empty()) << "the bad spawn failed the whole group";
+  EXPECT_EQ(placed, (mv_adopts{{pid, false}}));
+  EXPECT_NE(why, "");
+  EXPECT_FALSE(w.dir().find(pid));
+  EXPECT_EQ(w.a->sched().move_counters().spawn_refused, 1u);
+  ASSERT_TRUE(w.a->sched().get_process_info(runner.pid));
+  EXPECT_EQ(w.a->sched().get_process_info(runner.pid)->status, se::process_status::ready)
+      << w.a->sched().get_exit_error(runner.pid).value_or("");
+}
+
+// C-1 (C's P2): once its child is made, a spawn entry keeps nothing the child holds, so a move of
+// the child applied later in the same drain is not refused (the entry's copy of the env was a
+// second owner until the drain ended).
+TEST(Moves, FX02_AChildMovedInTheDrainThatSpawnedItIsNotRefused) {
+  for (const bool same_drain : {false, true}) {
+    SCOPED_TRACE(same_drain ? "the spawn entry and the move in one drain" : "in two drains");
+    mv_world w;
+    w.a->sched().set_parser_defaults(se::parse_options{}); // read as it is made: movable at once
+    const int pid = w.app.exec_pid_source()->fetch_add(1);
+    w.dir().add(pid, w.a->route(), "");
+    se::environment_ptr base = se::builtins::make_default_environment();
+    base->frozen = true;
+    auto pp = std::make_unique<se::posted_process>();
+    pp->what = se::posted_process::kind::spawn;
+    pp->pid = pid;
+    pp->script = "(begin (set i 0) (while #t (set i (+ i 1))))";
+    pp->opts.env = se::environment::extend(base);
+    pp->opts.max_time = kMvProcessCeiling;
+    pp->opts.rebind = [](se::exec_group &) {};
+    base.reset();
+    ASSERT_TRUE(w.a->sched().post_process(std::move(pp)));
+    if (!same_drain)
+      mv_pump(*w.a, 0);
+    const std::shared_ptr<mv_move_log> log = mv_move(*w.a, pid, *w.b);
+    mv_pump(*w.a, 0);
+    ASSERT_TRUE(log->done.has_value());
+    EXPECT_TRUE(*log->done) << "moves_refused " << w.a->sched().move_counters().moves_refused;
+    mv_pump(*w.b, 20);
+    EXPECT_EQ(log->adopted, (mv_adopts{{pid, true}}));
+  }
+}
+
+// C-1 (C's P2b, once a death test): a verifying scheduler (CVC_EXEC_VERIFY; a debug build always)
+// takes a movable spawn as isolated as a spawn can make one, its own scope over a frozen base and
+// its own keep_alive. It aborted: S3-Q15's walk counted the entry's copies as outside owners.
+TEST(Moves, FX03_AVerifyingSchedulerTakesAMovableSpawn) {
+  std::unique_ptr<mv_world> w;
+  {
+    fx_verify_scope verify;
+    w = std::make_unique<mv_world>(); // its schedulers verify
+  }
+  ASSERT_TRUE(w->a->sched().verifies_pump_owner());
+  w->a->sched().set_parser_defaults(se::parse_options{});
+  const int pid = w->app.exec_pid_source()->fetch_add(1);
+  w->dir().add(pid, w->a->route(), "");
+  se::environment_ptr base = se::builtins::make_default_environment();
+  base->frozen = true;
+  auto pp = std::make_unique<se::posted_process>();
+  pp->what = se::posted_process::kind::spawn;
+  pp->pid = pid;
+  pp->script = "(+ 1 2)";
+  pp->opts.env = se::environment::extend(base);
+  pp->opts.keep_alive = std::make_shared<int>(0);
+  pp->opts.rebind = [](se::exec_group &) {};
+  base.reset();
+  ASSERT_TRUE(w->a->sched().post_process(std::move(pp)));
+  mv_pump(*w->a, 20);
+  EXPECT_EQ(mv_result(*w->a, pid), "3");
+}
+
+// C-1 (S's S1): a spawn child with its own context in keep_alive (S3b's shape) has that context
+// as its only owner once made (2 while the entry held its copy), and a verifying scheduler runs
+// it to its end.
+TEST(Moves, FX04_AMovableSpawnChildIsTheOnlyOwnerOfItsContext) {
+  {
+    std::unique_ptr<mv_world> w;
+    {
+      fx_verify_scope verify;
+      w = std::make_unique<mv_world>();
+    }
+    auto pp = fx_movable_spawn(*w, *w->b, "(+ 1 2)");
+    const int pid = pp->pid;
+    ASSERT_TRUE(w->b->sched().post_process(std::move(pp)));
+    for (int n = 0; n < 100 && !mv_finished(*w->b, pid); ++n)
+      mv_pump(*w->b);
+    EXPECT_EQ(mv_result(*w->b, pid), "3");
+  }
+  mv_world w;
+  std::weak_ptr<mv_ctx> ctx;
+  auto pp = fx_movable_spawn(w, *w.b, kMvLoop, &ctx);
+  long owners_at_placed = -1;
+  pp->placed = [&](int, bool created) {
+    if (created) // the entry alive, as at the verify walk just before
+      owners_at_placed = ctx.use_count();
+  };
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  mv_pump_until(*w.b, [&] {
+    const std::shared_ptr<mv_ctx> c = ctx.lock();
+    return c && c->self.lock();
+  });
+  EXPECT_EQ(owners_at_placed, 1) << "the entry still held the child's context";
+  std::shared_ptr<se::process> self;
+  if (const std::shared_ptr<mv_ctx> c = ctx.lock())
+    self = c->self.lock();
+  ASSERT_TRUE(self);
+  se::isolation_report r;
+  {
+    se::async_scheduler::pump_owner_scope token(w.b->sched());
+    r = wk_walk({self.get()});
+  }
+  EXPECT_TRUE(r) << wk_says(r);
+}
+
+// C-2 (C's P1): one host's two commands for one pid are applied in the order it posted them,
+// across a move. The first, posted through the router while the directory named the source,
+// queues there behind the move and goes with the adopt; the second, posted once the directory
+// names the target (from the move's done), queues behind it. They were applied {9, 3}.
+TEST(Moves, FX05_AHostsTwoCommandsForOnePidKeepTheirOrderAcrossAMove) {
+  mv_world w;
+  const mv_proc p = mv_submit(w, *w.a, kMvLoop);
+  mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+  se::exec_router &router = w.app.exec_router();
+  std::vector<int> applied;
+  bool second_posted = false;
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b, [&](bool ok) {
+    if (ok)
+      second_posted = router.post_control(p.pid, fx_set_priority(applied, 9));
+  });
+  ASSERT_TRUE(router.post_control(p.pid, fx_set_priority(applied, 3)));
+  mv_pump(*w.a, 0);
+  ASSERT_EQ(log->done, std::optional<bool>(true));
+  ASSERT_TRUE(second_posted);
+  EXPECT_FALSE(w.a->sched().has_pending_control()); // the first went with the adopt
+  EXPECT_TRUE(w.b->sched().has_pending_control());
+  mv_pump(*w.b, 20);
+  ASSERT_EQ(log->adopted, (mv_adopts{{p.pid, true}}));
+  EXPECT_EQ(applied, (std::vector<int>{3, 9})) << "the host set 3, then 9";
+  ASSERT_TRUE(w.b->sched().get_process_info(p.pid));
+  EXPECT_EQ(w.b->sched().get_process_info(p.pid)->priority, 9);
+}
+
+// C-2: a poster on another thread that looked the pid up before the move posts to the source
+// after it (its lookup stale): the source posts it on to the target, behind the adopt and the
+// command it posted first, which went with the adopt. In order: 3, then 9; a's forwarded count
+// has the redirect.
+TEST(Moves, FX06_ACommandPostedToTheSourceAfterTheMoveKeepsItsOrder) {
+  mv_world w;
+  const mv_proc p = mv_submit(w, *w.a, kMvLoop);
+  mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+  std::vector<int> applied;
+  std::atomic<int> stage{0};
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  std::thread poster([&] {
+    EXPECT_TRUE(w.a->sched().post_control(p.pid, fx_set_priority(applied, 3)));
+    stage = 1;
+    while (stage.load() != 2) // the move applied (a hang guard is the test's ceiling)
+      std::this_thread::yield();
+    EXPECT_TRUE(w.a->sched().post_control(p.pid, fx_set_priority(applied, 9)));
+    stage = 3;
+  });
+  while (stage.load() != 1)
+    std::this_thread::yield();
+  mv_pump(*w.a, 0); // the move, and the command queued behind it goes along
+  ASSERT_EQ(log->done, std::optional<bool>(true));
+  stage = 2;
+  poster.join();
+  EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u); // the stale post, redirected
+  EXPECT_FALSE(w.a->sched().has_pending_control());
+  mv_pump(*w.b, 20);
+  EXPECT_EQ(applied, (std::vector<int>{3, 9}));
+  ASSERT_TRUE(w.b->sched().get_process_info(p.pid));
+  EXPECT_EQ(w.b->sched().get_process_info(p.pid)->priority, 9);
+}
+
+// C-3 (C's P4): a process of the target that kills a process of its owner on its way in (the
+// directory names the target, the adopt is queued there) is heard: the kill queues behind the
+// adopt. control_as answered false and posted nothing, so the process ran on.
+TEST(Moves, FX07_AKillFromTheTargetOfAMoveInFlightIsNotLost) {
+  mv_world w;
+  const mv_proc p = mv_submit(
+      w, *w.a, kMvLoop,
+      [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) { o.owner = "doc.o"; });
+  mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  mv_pump(*w.a, 0);
+  ASSERT_EQ(log->done, std::optional<bool>(true));
+  ASSERT_EQ(w.dir().find(p.pid)->group, w.b->route());
+  EXPECT_TRUE(w.b->sched().control_as("doc.o", p.pid, se::control_cmd::kind::kill));
+  EXPECT_FALSE(w.b->sched().control_as("doc.other", p.pid, se::control_cmd::kind::kill));
+  mv_pump(*w.b, 20);
+  ASSERT_EQ(log->adopted, (mv_adopts{{p.pid, true}}));
+  ASSERT_TRUE(w.b->sched().get_process_info(p.pid));
+  EXPECT_EQ(w.b->sched().get_process_info(p.pid)->status, se::process_status::killed);
+}
+
+// S-3 (S's S4): exec_router::info finds a live process across its move: from the post (the
+// directory names the target) until the target publishes it, the target answers with the row the
+// detach handed it.
+TEST(Moves, FX08_InfoFindsAProcessAcrossItsMove) {
+  mv_world w;
+  const mv_proc p = mv_submit(
+      w, *w.a, kMvLoop,
+      [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) { o.owner = "doc.i"; });
+  mv_pump_until(*w.a, [&] { return bool(p.self()); });
+  ASSERT_TRUE(w.app.exec_router().info(p.pid));
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  mv_pump(*w.a, 20); // the detach in a's drain; a publishes without it
+  ASSERT_EQ(log->done, true);
+  EXPECT_FALSE(w.a->sched().published_info(p.pid));
+  const std::optional<se::published_process> moving = w.app.exec_router().info(p.pid);
+  ASSERT_TRUE(moving) << "alive, in flight to b";
+  EXPECT_EQ(moving->pid, p.pid);
+  EXPECT_EQ(moving->owner, "doc.i");
+  mv_pump(*w.b, 20); // b adopts and publishes it
+  EXPECT_TRUE(w.app.exec_router().info(p.pid));
+  EXPECT_TRUE(w.b->sched().published_info(p.pid));
+}
+
+// S-4 (S's S3): move_refusal::reap_marked is named: a process its own on_complete reaped is marked
+// to be reaped after its step (it answered `current`, which hid the mark).
+TEST(Moves, FX09_AReapMarkedProcessIsNamed) {
+  se::async_scheduler sched;
+  int pid = -1;
+  std::optional<se::move_refusal> seen;
+  bool reaped = false;
+  se::execute_options o;
+  o.on_complete = [&](value_t) {
+    reaped = sched.reap(pid); // erased once its step is over: marked meanwhile
+    seen = sched.can_move(pid);
+  };
+  pid = sched.execute(std::string("(+ 1 2)"), o);
+  sched.sync_run();
+  ASSERT_TRUE(reaped);
+  ASSERT_TRUE(seen);
+  EXPECT_EQ(*seen, se::move_refusal::reap_marked) << se::to_string(*seen);
+}
+
+namespace {
+
+// S-2's gate closer: a native's capture that closes the owner's gate when the native is freed.
+struct fx_closer {
+  std::shared_ptr<se::detail::owner_gate> gate;
+  ~fx_closer() {
+    if (gate)
+      gate->close();
+  }
+};
+
+// Three movable processes of one owner in a; with `refused_move`, a move of the lowest is posted
+// and refused after its detach (the owner's gate closes between can_move and the gate's enter: a
+// garbage cycle holding the gate's closer inflates a count the first walk sees, and the detach's
+// collection frees it). Returns which of the three takes a's next step.
+int fx_next_pick(bool refused_move) {
+  mv_world w;
+  const std::shared_ptr<se::detail::owner_gate> gate = w.app.exec_router().owner_gate("doc.r");
+  const char *const script =
+      "(begin (set xs (list 1 2)) (grab) (set i 0) (while #t (set i (+ i 1))))";
+  const auto owned = [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) {
+    o.owner = "doc.r";
+  };
+  const mv_proc ps[3] = {mv_submit(w, *w.a, script, owned), mv_submit(w, *w.a, script, owned),
+                         mv_submit(w, *w.a, script, owned)};
+  mv_pump_until(*w.a, [&] { return ps[0].self() && ps[1].self() && ps[2].self(); });
+  mv_pump(*w.a, 4);
+  {
+    const std::shared_ptr<se::process> low = ps[0].self();
+    EXPECT_TRUE(low);
+    if (!low)
+      return -3;
+    const value_t xs = *low->state.global_env->lookup("xs");
+    auto closer = std::make_shared<fx_closer>();
+    closer->gate = gate;
+    value_t gv = se::make_list({xs, value_t(se::native_fn([closer](se::call_args) -> value_t {
+                                  return se::nil_value();
+                                }))});
+    closer.reset();
+    const se::list_ptr g = std::get<se::list_ptr>(gv.v);
+    g->push_back(gv);
+    se::exec_context ctx;
+    ctx.registry = w.a->sched().registry();
+    se::track_mutated(&ctx, g);
+    ctx.registry = nullptr;
+  } // the host's references go: only a collection frees the cycle
+  std::uint64_t before[3];
+  for (int k = 0; k < 3; ++k)
+    before[k] = ps[k].self()->step_count();
+  std::shared_ptr<mv_move_log> log;
+  if (refused_move)
+    log = mv_move(*w.a, ps[0].pid, *w.b);
+  mv_pump(*w.a, 1); // the move in its drain, then one step
+  if (refused_move) {
+    EXPECT_EQ(log->done, false);
+    EXPECT_TRUE(gate->closing()) << "the detach's collection freed the closer";
+    EXPECT_EQ(gate->in_flight(), 0u);
+    EXPECT_TRUE(w.a->sched().get_process_info(ps[0].pid)); // put back in a
+    EXPECT_TRUE(w.a->sched().check_tables());
+    EXPECT_EQ(w.a->sched().move_counters().moves_refused, 1u);
+    EXPECT_EQ(w.a->sched().move_counters().moves, 0u);
+    if (gate->closing())
+      gate->reopen();
+  }
+  int moved = -1;
+  for (int k = 0; k < 3; ++k)
+    if (ps[k].self()->step_count() != before[k])
+      moved = moved == -1 ? k : -2;
+  return moved;
+}
+
+// C-5's probe: the target's wake notifier runs inside the source's post (under the target's
+// ingress mutex); it reads the source's counts there.
+struct fx_notified {
+  se::async_scheduler *source = nullptr;
+  int calls = 0;
+  std::uint64_t moves_seen = 0;
+  std::size_t live_seen = 0;
+};
+
+void fx_notify(void *ctx) noexcept {
+  auto *n = static_cast<fx_notified *>(ctx);
+  if (n->calls++ == 0) {
+    n->moves_seen = n->source->move_counters().moves;
+    n->live_seen = n->source->live_processes();
+  }
+}
+
+} // namespace
+
+// S-2 (S's S5): a move refused after its detach (the owner's gate closed before its enter) leaves
+// the source's next pick as it was: the put-back re-inserts the process at its place without
+// moving the round-robin index, which the detach left alone.
+TEST(Moves, FX10_AMoveRefusedAfterItsDetachLeavesThePickOrder) {
+  const int still = fx_next_pick(false);
+  const int refused = fx_next_pick(true);
+  ASSERT_GE(still, 0);
+  EXPECT_EQ(refused, still);
+}
+
+// C-5: the source's counts move with the post, so no moment counts the process in two groups:
+// when the target hears of the adopt (its wake notifier, inside the post), the source already
+// counts the move and no longer counts the process live.
+TEST(Moves, FX11_AMovesCountsComeWithItsPost) {
+  mv_world w;
+  const mv_proc p = mv_submit(w, *w.a, kMvLoop);
+  mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+  ASSERT_EQ(w.a->sched().live_processes(), 1u);
+  fx_notified seen;
+  seen.source = &w.a->sched();
+  w.b->sched().set_wake_notifier(&fx_notify, &seen);
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  mv_pump(*w.a, 0);
+  w.b->sched().set_wake_notifier(nullptr, nullptr);
+  ASSERT_EQ(log->done, std::optional<bool>(true));
+  ASSERT_GE(seen.calls, 1);
+  EXPECT_EQ(seen.moves_seen, 1u);
+  EXPECT_EQ(seen.live_seen, 0u);
+  mv_pump(*w.b, 20);
+  EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, true}}));
+}
+
+// C's P3, a check that held at R3-mid, kept for C-2's locking (redirects, the post under both
+// ingress mutexes, a target torn down mid-move).
+// a, b and c each pumped on a thread of its own; the test thread is the host: it
+// moves processes of one owner between the groups (each move posted where the directory names the
+// process, to another group; at most one in flight a process), sets their priorities through the
+// router meanwhile (some forwarded), and tears c down with moves to and from it in flight.
+// Afterwards every move's done and every adopt's placed came once, every process ended once, the
+// owner's gate has nothing in flight, the directory names the group each live process is in, and
+// no process is in two tables.
+TEST(Moves, FX12_MovesBothWaysOnThreadsLoseNothing) {
+  mv_world w;
+  std::unique_ptr<se::exec_group> c = w.group("c");
+  constexpr int kProcs = 12;
+  constexpr int kMoves = 400;   // moves done(true) wanted
+  constexpr int kCGoesAt = 150; // c torn down once this many moves were done(true)
+  const mv_tweak owned = [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) {
+    o.owner = "doc.r3c";
+  };
+  std::vector<mv_proc> procs;
+  for (int i = 0; i < kProcs; ++i)
+    procs.push_back(mv_submit(w, i % 3 == 0 ? *w.a : i % 3 == 1 ? *w.b : *c, kMvLoop, owned));
+  for (se::exec_group *g : {w.a.get(), w.b.get(), c.get()})
+    mv_pump(*g, 20);
+
+  struct counts {
+    std::atomic<int> move_dones{0}, moves_true{0}, placed_true{0}, placed_false{0};
+    std::atomic<int> prio_dones{0}, kill_dones{0};
+    std::atomic<bool> busy[kProcs] = {}; // a move of procs[i] posted and its done not yet heard
+  };
+  auto n = std::make_shared<counts>(); // callbacks may outlive a failed case's locals
+  std::atomic<bool> stop{false}, stop_c{false};
+  const auto pumper = [](se::exec_group &g, std::atomic<bool> &halt) {
+    while (!halt.load())
+      g.pump({50, kMvInf});
+  };
+  std::thread ta(pumper, std::ref(*w.a), std::ref(stop));
+  std::thread tb(pumper, std::ref(*w.b), std::ref(stop));
+  std::thread tc(pumper, std::ref(*c), std::ref(stop_c));
+
+  std::mt19937 rng(20261201u);
+  std::vector<se::exec_group *> groups = {w.a.get(), w.b.get(), c.get()};
+  int moves_posted = 0, prios_posted = 0, round = 0;
+  const mv_clock::time_point t0 = mv_clock::now();
+  while (n->moves_true.load() < kMoves && mv_since(t0) < kMvCeiling) { // a hang guard only
+    ++round;
+    if (c && n->moves_true.load() >= kCGoesAt) { // c goes, with what is in flight to and from it
+      stop_c = true;
+      tc.join();
+      c.reset();
+      groups.pop_back();
+    }
+    const int i = static_cast<int>(rng() % kProcs);
+    const mv_proc &p = procs[i];
+    const std::optional<se::directory_entry> e = w.dir().find(p.pid);
+    if (!e)
+      continue; // it ended with c
+    se::control_cmd sp;
+    sp.what = se::control_cmd::kind::set_priority;
+    sp.value = round % 5;
+    sp.done = [n](bool) { ++n->prio_dones; };
+    if (w.app.exec_router().post_control(p.pid, std::move(sp)))
+      ++prios_posted;
+    if (n->busy[i].exchange(true)) {
+      std::this_thread::yield();
+      continue;
+    }
+    std::size_t k = rng() % groups.size();
+    if (groups[k]->route() == e->group)
+      k = (k + 1) % groups.size();
+    se::control_cmd mv;
+    mv.what = se::control_cmd::kind::move;
+    mv.move = std::make_shared<se::move_order>();
+    mv.move->to = groups[k];
+    mv.move->to_handle = groups[k]->route();
+    mv.move->on_adopt = [n](int, bool ok) { ++(ok ? n->placed_true : n->placed_false); };
+    mv.done = [n, i](bool ok) {
+      ++n->move_dones;
+      if (ok)
+        ++n->moves_true;
+      n->busy[i] = false;
+    };
+    if (e->group.post_control(p.pid, std::move(mv)))
+      ++moves_posted;
+    else
+      n->busy[i] = false;
+  }
+  EXPECT_GE(n->moves_true.load(), kMoves) << "moves done(true) before the hang guard";
+  if (c) { // the guard ran out first
+    stop_c = true;
+    tc.join();
+    c.reset();
+  }
+  const auto wait_for = [](const std::function<bool()> &done) {
+    const mv_clock::time_point t0 = mv_clock::now();
+    while (!done() && mv_since(t0) < kMvCeiling) // a hang guard only
+      std::this_thread::yield();
+    return done();
+  };
+  EXPECT_TRUE(wait_for([&] {
+    return n->move_dones.load() >= moves_posted && n->prio_dones.load() >= prios_posted &&
+           n->placed_true.load() + n->placed_false.load() >= n->moves_true.load();
+  })) << "dones "
+      << n->move_dones << "/" << moves_posted << ", priorities " << n->prio_dones << "/"
+      << prios_posted << ", placed " << n->placed_true + n->placed_false << "/" << n->moves_true;
+  // Every process still in the directory killed through the router.
+  int kills_posted = 0;
+  for (const mv_proc &p : procs) {
+    se::control_cmd k;
+    k.what = se::control_cmd::kind::kill;
+    k.done = [n](bool) { ++n->kill_dones; };
+    if (w.app.exec_router().post_control(p.pid, std::move(k)))
+      ++kills_posted;
+  }
+  EXPECT_TRUE(wait_for([&] { return n->kill_dones.load() >= kills_posted; }));
+  stop = true;
+  ta.join();
+  tb.join();
+
+  EXPECT_EQ(n->move_dones.load(), moves_posted);
+  EXPECT_EQ(n->prio_dones.load(), prios_posted);
+  EXPECT_EQ(n->placed_true.load() + n->placed_false.load(), n->moves_true.load());
+  EXPECT_EQ(n->kill_dones.load(), kills_posted);
+  EXPECT_EQ(w.app.exec_router().owner_gate("doc.r3c")->in_flight(), 0u);
+  EXPECT_EQ(w.a->sched().live_processes() + w.b->sched().live_processes(), 0u);
+  EXPECT_TRUE(w.a->sched().check_tables());
+  EXPECT_TRUE(w.b->sched().check_tables());
+  for (const mv_proc &p : procs) {
+    EXPECT_EQ(p.end->calls, 1) << "pid " << p.pid << " ended " << p.end->calls << " times";
+    const bool in_a = w.a->sched().get_process_info(p.pid).has_value();
+    const bool in_b = w.b->sched().get_process_info(p.pid).has_value();
+    EXPECT_FALSE(in_a && in_b) << "pid " << p.pid << " is in both tables";
+    const std::optional<se::directory_entry> e = w.dir().find(p.pid);
+    if (e)
+      EXPECT_TRUE(e->group == w.a->route() ? in_a : e->group == w.b->route() && in_b)
+          << "pid " << p.pid << ": the directory names a group whose table lacks it";
+    else
+      EXPECT_FALSE(in_a || in_b) << "pid " << p.pid << " is in a table, not in the directory";
+  }
+  std::printf("FX12: %d moves posted, %d done true; %d placed true, %d false; %d priorities\n",
+              moves_posted, n->moves_true.load(), n->placed_true.load(), n->placed_false.load(),
+              prios_posted);
+}

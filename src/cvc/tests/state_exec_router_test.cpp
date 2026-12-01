@@ -4479,9 +4479,10 @@ TEST(MovesT, ASpawnEntryQueuedAtADestroyedGroupIsRefused) {
   EXPECT_FALSE(w.dir().find(pid));
 }
 
-// A spawn entry that throws as it is made (a script read at submit, with a syntax error) is
-// refused, never dropped: the throw rule's drain throws, and the entry is counted as refused, not
-// as dropped. One behind an entry that throws is put back, and the next drain makes it.
+// A spawn entry whose child can't be made (a script read at submit, with a syntax error) is
+// refused, never dropped, and is the poster's error (R3-mid D-1): the drain does not throw, and
+// applies what follows it. One behind an entry that throws is put back, and the next drain makes
+// it.
 TEST(MovesT, ASpawnEntryThatThrowsIsRefusedAndOneBehindAThrowIsKept) {
   se::async_scheduler sched; // parse_options{}: a script is read at submit
   t3_log log;
@@ -4490,13 +4491,20 @@ TEST(MovesT, ASpawnEntryThatThrowsIsRefusedAndOneBehindAThrowIsKept) {
   auto bad = t3_spawn(5001, "(+ 1", o);
   bad->placed = log.on_placed();
   ASSERT_TRUE(sched.post_process(std::move(bad)));
-  EXPECT_THROW(sched.drain_ingress(), std::exception);
-  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{5001, false}}));
+  auto behind = t3_spawn(5003, "(+ 2 3)");
+  behind->placed = log.on_placed();
+  ASSERT_TRUE(sched.post_process(std::move(behind)));
+  EXPECT_NO_THROW(sched.drain_ingress());
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{5001, false}, {5003, true}}));
   ASSERT_EQ(log.ended.size(), 1u);
   EXPECT_NE(std::get<2>(log.ended[0]), "");
   EXPECT_EQ(sched.move_counters().spawn_refused, 1u);
   EXPECT_EQ(sched.ingress_counters().throw_dropped, 0u);
+  EXPECT_EQ(sched.live_processes(), 1u);
+  sched.sync_run();
+  EXPECT_EQ(t3_int(sched, 5003), 5);
   EXPECT_EQ(sched.live_processes(), 0u);
+  log.placed.clear();
 
   ASSERT_TRUE(sched.post_control(
       -1, query([](se::scheduler_base &) { throw std::runtime_error("the query threw"); })));
@@ -4504,7 +4512,7 @@ TEST(MovesT, ASpawnEntryThatThrowsIsRefusedAndOneBehindAThrowIsKept) {
   kept->placed = log.on_placed();
   ASSERT_TRUE(sched.post_process(std::move(kept)));
   EXPECT_THROW(sched.drain_ingress(), std::runtime_error);
-  EXPECT_EQ(log.placed.size(), 1u); // not yet: put back
+  EXPECT_TRUE(log.placed.empty()); // not yet: put back
   EXPECT_TRUE(sched.has_pending_ingress());
   sched.drain_ingress();
   EXPECT_EQ(log.placed.back(), std::make_pair(5002, true));
@@ -4916,9 +4924,9 @@ TEST(MovesT, AMoveBetweenTwoGroupsKeepsItsPidResultAndSteps) {
 }
 
 // (the walk) The moved-to map: a control posted to the source after the detach (its poster looked
-// the pid up before the directory moved) is forwarded and lands at the target, behind the adopt;
-// one posted to the target after the move queues behind the adopt too. A forward to a target that
-// is gone is refused at the source, done(false).
+// the pid up before the directory moved) is posted on at once (R3-mid C-2) and lands at the
+// target, behind the adopt; one posted to the target after the move queues behind the adopt too.
+// One for a target that is gone is refused at the source, done(false).
 TEST(MovesT, AControlForAMovedPidIsForwarded) {
   t3_world w;
   const int pid = t4_movable(w, *w.a, kT4Loop);
@@ -4929,10 +4937,10 @@ TEST(MovesT, AControlForAMovedPidIsForwarded) {
   ASSERT_EQ(m.done, std::optional<bool>(true));
   std::optional<bool> killed;
   ASSERT_TRUE(w.a->sched().post_control(pid, t4_kill(killed)));
-  EXPECT_TRUE(w.a->sched().has_pending_control());
+  EXPECT_FALSE(w.a->sched().has_pending_control()); // b's now
+  EXPECT_TRUE(w.b->sched().has_pending_control());
   w.a->sched().drain_ingress();
   EXPECT_FALSE(killed.has_value()); // its done went with it
-  EXPECT_FALSE(w.a->sched().has_pending_control());
   EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u);
   t3_world::pump(*w.b);
   EXPECT_EQ(m.adopted, (std::vector<std::pair<int, bool>>{{pid, true}}));
@@ -4950,12 +4958,12 @@ TEST(MovesT, AControlForAMovedPidIsForwarded) {
   EXPECT_EQ(m2.adopted, (std::vector<std::pair<int, bool>>{{pid2, true}}));
   EXPECT_EQ(routed, std::optional<bool>(true));
 
-  // The target gone: a forward is refused here.
+  // The target gone: refused here, its done told at once.
   c.reset();
   std::optional<bool> late;
-  ASSERT_TRUE(w.a->sched().post_control(pid2, t4_kill(late)));
-  w.a->sched().drain_ingress();
+  EXPECT_FALSE(w.a->sched().post_control(pid2, t4_kill(late)));
   EXPECT_EQ(late, std::optional<bool>(false));
+  EXPECT_FALSE(w.a->sched().has_pending_control());
   EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u);
 }
 

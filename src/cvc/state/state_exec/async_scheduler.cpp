@@ -16,6 +16,7 @@
 #include <cvc/state/state_exec/stdlib.h>
 #include <exception>
 #include <iterator>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -298,6 +299,46 @@ void run_on_end(process &p) noexcept {
     fn(p);
   } catch (...) {
   }
+}
+
+// Stage 3: a command posted on to the group its pid moved to (the moved-to map) keeps its done,
+// called once, by whichever end settles or refuses it first.
+struct forwarded_done {
+  explicit forwarded_done(std::function<void(bool)> f) : fn(std::move(f)) {}
+  void operator()(bool result) {
+    if (!called.exchange(true, std::memory_order_acq_rel))
+      fn(result);
+  }
+  std::function<void(bool)> fn;
+  std::atomic<bool> called{false};
+};
+
+// Post `cmd` on to `to`: true once queued there. Refused (its handle closed), or a throw, its done
+// hears false here; a target being destroyed queues it and refuses it itself.
+bool post_on(const group_ref &to, int pid, control_cmd cmd) {
+  std::shared_ptr<forwarded_done> done;
+  try {
+    if (cmd.done) {
+      done = std::make_shared<forwarded_done>(std::move(cmd.done));
+      cmd.done = [done](bool result) { (*done)(result); };
+    }
+    if (to.post_control(pid, std::move(cmd)))
+      return true;
+  } catch (...) {
+    if (done)
+      (*done)(false);
+    else
+      refuse_control(cmd);
+    throw;
+  }
+  if (done)
+    (*done)(false);
+  return false;
+}
+
+// The commands that name a process, and so follow it across a move (not a query or kill_owner).
+bool follows_pid(control_cmd::kind k) noexcept {
+  return k != control_cmd::kind::query && k != control_cmd::kind::kill_owner;
 }
 } // namespace
 
@@ -835,8 +876,9 @@ void async_scheduler::drain(bool in_step) {
     chain_valid_ = false; // the posts are no step's time
   }
   // Cross-thread posts and settled calls, when there are any: the flag spares an empty ingress
-  // the lock.
-  if (ingress_pending_.load(std::memory_order_acquire)) {
+  // the lock. A move control takes the queue again after it (below), in the same drain.
+  for (bool take = ingress_pending_.load(std::memory_order_acquire); take;) {
+    take = false;
     std::vector<ingress_entry> batch;
     std::vector<std::shared_ptr<async_call>> finished;
     {
@@ -859,6 +901,16 @@ void async_scheduler::drain(bool in_step) {
     try {
       while (m < batch.size()) {
         counted_out = false;
+        // Stage 3 (R3-mid C-2): before a move control, what follows it goes back to the front of
+        // the queue (still counted as waiting), so the detach carries the moved pid's commands
+        // behind its adopt, in order; this drain then takes the queue again.
+        if (const posted_control *c = std::get_if<posted_control>(&batch[m]);
+            c && c->cmd.what == control_cmd::kind::move && m + 1 < batch.size()) {
+          requeue_ingress(batch, m + 1, finished, f);
+          batch.erase(batch.begin() + static_cast<std::ptrdiff_t>(m) + 1, batch.end());
+          finished.clear();
+          take = true;
+        }
         apply_entry(batch[m++], counted_out);
       }
       while (f < finished.size())
@@ -2569,13 +2621,29 @@ bool async_scheduler::post_control(int pid, control_cmd cmd) {
   // (S2b.1), and applied by the next drain, on the scheduler thread (apply_control): the posting
   // thread may not read procs_, so an unknown pid is found, and refused, there. Never capped.
   // Notified under the lock, as post_message is.
-  std::lock_guard<std::mutex> lock(ingress_mutex_);
-  ingress_.emplace_back(std::in_place_type<posted_control>, pid, std::move(cmd));
-  controls_waiting_.fetch_add(1, std::memory_order_release);
-  if (destroying_)
-    return false; // a done the destructor calls posted this: the destructor refuses it next
-  ingress_pending_.store(true, std::memory_order_seq_cst);
-  notify_work();
+  group_ref moved;
+  {
+    std::lock_guard<std::mutex> lock(ingress_mutex_);
+    // Stage 3 (R3-mid C-2): a pid that moved on is posted on where it went (below).
+    if (!moved_to_.empty() && follows_pid(cmd.what))
+      if (const auto it = moved_to_.find(pid); it != moved_to_.end())
+        moved = it->second;
+    if (!moved) {
+      ingress_.emplace_back(std::in_place_type<posted_control>, pid, std::move(cmd));
+      controls_waiting_.fetch_add(1, std::memory_order_release);
+      if (destroying_)
+        return false; // a done the destructor calls posted this: the destructor refuses it next
+      ingress_pending_.store(true, std::memory_order_seq_cst);
+      notify_work();
+      return true;
+    }
+  }
+  // By the posting thread, outside the mutex: it queues there behind the adopt and the commands
+  // that went with it, so one poster's commands for one pid keep their order (a chain of moves
+  // redirects again). Counted as forwarded, as one forwarded from a batch is.
+  if (!post_on(moved, pid, std::move(cmd)))
+    return false;
+  move_counts_.forwarded.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -2595,10 +2663,10 @@ void async_scheduler::apply_control(int pid, control_cmd &cmd, bool &counted_out
   };
   // Stage 3 (S3-Q7): a pid that moved on is posted on to where it went, its done with it (the
   // moved-to map). A query and kill_owner name no process.
-  if (!moved_to_.empty() && cmd.what != control_cmd::kind::query &&
-      cmd.what != control_cmd::kind::kill_owner && !procs_.find(pid)) {
-    if (const auto it = moved_to_.find(pid); it != moved_to_.end()) {
-      forward_control(pid, cmd, it->second, counted_out);
+  if (moved_count_.load(std::memory_order_relaxed) != 0 && follows_pid(cmd.what) &&
+      !procs_.find(pid)) {
+    if (group_ref to = moved_to(pid)) {
+      forward_control(pid, cmd, std::move(to), counted_out);
       return;
     }
   }
@@ -2909,6 +2977,7 @@ bool async_scheduler::reap(int pid, process_ptr *released) {
   // process stepping now (its on_complete reaping it) is erased once its step is over.
   if (!remote_waits_.empty())
     end_remote_wait(pid); // a wait no kill ended (S2b.4)
+  drop_arriving(pid);     // Stage 3: reaped before a publish had it (R3-mid S-3)
   if (pid == current_pid_) {
     reap_after_step_ = pid;
   } else {
@@ -2990,17 +3059,6 @@ void leave_gate(posted_process &pp) noexcept {
   }
 }
 
-// A forwarded control's done (the moved-to map): called once, by whichever end settles or refuses
-// the control first.
-struct forwarded_done {
-  explicit forwarded_done(std::function<void(bool)> f) : fn(std::move(f)) {}
-  void operator()(bool result) {
-    if (!called.exchange(true, std::memory_order_acq_rel))
-      fn(result);
-  }
-  std::function<void(bool)> fn;
-  std::atomic<bool> called{false};
-};
 
 // The message of the exception being handled, for a spawn entry that threw ("internal error" for
 // one that is no std::exception).
@@ -3066,22 +3124,19 @@ std::string to_string(move_refusal r) {
 
 bool async_scheduler::post_process(std::unique_ptr<posted_process> &&pp) {
   // Any thread. A refused entry stays in `pp`, so its poster can keep it (spawn-isolated tries the
-  // next group with it). A move's detach posts through push_process, which also takes S3c's rekey.
+  // next group with it). A move's detach posts through post_adopt, which also takes S3c's rekey.
   return pp && push_process(pp);
 }
 
-bool async_scheduler::push_process(posted_process_box &pp, detail::lock_home *rekey_from) {
+bool async_scheduler::push_process(posted_process_box &pp) {
   // Under the ingress mutex: open (not routed out, not being destroyed), room for the entry, then
-  // a holder's rekey (S3c) and the entry's under_lock (a move's directory move), then the push, so
-  // a control posted once the directory moved queues behind it. Never capped; notified under the
-  // lock, as post_control is.
+  // the entry's under_lock, then the push, so a control posted once under_lock ran queues behind
+  // it. Never capped; notified under the lock, as post_control is.
   std::lock_guard<std::mutex> lock(ingress_mutex_);
   if (destroying_ || routed_out_)
     return false;
   if (ingress_.size() == ingress_.capacity()) // the push can't fail once under_lock ran
     ingress_.reserve(std::max<std::size_t>(16, 2 * ingress_.capacity()));
-  if (rekey_from && (!home_ || !rekey_from->rekey_for_move(*pp->p, *home_)))
-    return false;
   if (pp->under_lock)
     pp->under_lock();
   if (pp->what == posted_process::kind::spawn) // placement's load from now on (live_processes)
@@ -3132,9 +3187,12 @@ move_refusal async_scheduler::check_status(const process &p) const noexcept {
 }
 
 move_refusal async_scheduler::check_not_current(const process &p) const noexcept {
-  if (p.pid == current_pid_ || procs_.runner() == &p)
-    return move_refusal::current;
-  return reap_after_step_ == p.pid ? move_refusal::reap_marked : move_refusal::none;
+  // The mark first: only the stepping process is ever marked (its own on_complete reaped it), so
+  // tested after `current` it would never be named (R3-mid S-4).
+  if (reap_after_step_ == p.pid)
+    return move_refusal::reap_marked;
+  return p.pid == current_pid_ || procs_.runner() == &p ? move_refusal::current
+                                                        : move_refusal::none;
 }
 
 move_refusal async_scheduler::check_data_work(const process &p) const noexcept {
@@ -3249,12 +3307,38 @@ void async_scheduler::apply_spawn(posted_process &pp) {
     refuse_spawn(pp, "owner_reaped"); // pool.kill_owner's rounds are on (S3-Q10)
     return;
   }
+  // A child that can't be made (its script doesn't parse) is the poster's error, not this group's
+  // (R3-mid D-1): refused, its placed and on_end telling the poster, and the drain goes on. No
+  // memory keeps the throw rule (process_threw).
   const submit_settings *set = nullptr;
-  process_ptr child = make_submitted(pp.pid, pp.opts, set);
+  process_ptr child;
+  try {
+    child = make_submitted(pp.pid, pp.opts, set);
+    child->state = evaluator_.create_state(pp.script, pp.opts.env, set->parse);
+  } catch (const std::bad_alloc &) {
+    throw;
+  } catch (const std::exception &e) {
+    refuse_spawn(pp, e.what());
+    return;
+  } catch (...) {
+    refuse_spawn(pp, "internal error");
+    return;
+  }
   process &proc = *child;
-  proc.state = evaluator_.create_state(pp.script, pp.opts.env, set->parse);
   proc.state.data_step_nodes = set->data_step_nodes;
   proc.state.stats.start();
+  // The entry keeps nothing the child holds (R3-mid C-1), so neither the walk below nor a move in
+  // this drain counts it as an owner: only what a refusal reads stays (its name, owner, parent and
+  // on_end, the last until the child is in the table).
+  {
+    execute_options kept;
+    kept.name = std::move(pp.opts.name);
+    kept.owner = std::move(pp.opts.owner);
+    kept.parent_pid = pp.opts.parent_pid;
+    kept.on_end = std::move(pp.opts.on_end);
+    pp.opts = std::move(kept);
+    std::string().swap(pp.script);
+  }
   // CVC_EXEC_VERIFY (S3-Q15): a movable child is isolated as it is made.
   if (proc.rebind && verifies_pump_owner()) {
     const process *const members[] = {&proc};
@@ -3266,6 +3350,7 @@ void async_scheduler::apply_spawn(posted_process &pp) {
     }
   }
   procs_.insert_ordered(child, &rr_index_); // live already: counted at the post
+  pp.opts.on_end = nullptr;                 // the child's alone now
   move_counts_.spawned.fetch_add(1, std::memory_order_relaxed);
   call_placed(pp, pp.pid, true);
   leave_gate(pp);
@@ -3312,7 +3397,6 @@ void async_scheduler::adopt(posted_process &pp) {
   live_count_.fetch_add(1, std::memory_order_relaxed);
   adopt_account(proc, proc.account);
   retrack(registry, std::move(pp.tracking));
-  forget_moved(pid); // back here: nothing to forward for it
   if (closing) {
     // Its owner's gate closed meanwhile (pool.kill_owner): killed here as kill kills it (on_end
     // included). Its directory entry, which names this group since the post, goes at its reap.
@@ -3371,14 +3455,23 @@ void async_scheduler::refuse_process(posted_process_box &box) noexcept {
 }
 
 void async_scheduler::kill_unadopted(posted_process &pp, const char *reason) noexcept {
-  process &p = *pp.p;
+  const int pid = pp.p->pid;
+  end_untabled(*pp.p, std::move(pp.tracking), reason);
+  drop_arriving(pid); // its in-flight row (R3-mid S-3)
+  move_counts_.adopt_killed.fetch_add(1, std::memory_order_relaxed);
+  call_placed(pp, pid, false);
+  leave_gate(pp);
+}
+
+void async_scheduler::end_untabled(process &p, moved_tracking &&tracking,
+                                   const char *reason) noexcept {
   const int pid = p.pid;
   // Its objects tracked here, so this registry collects what it leaked (its deleter, at the
   // latest).
   cycle_registry *registry = nullptr;
   try {
     registry = evaluator_.context().registry;
-    retrack(*registry, std::move(pp.tracking));
+    retrack(*registry, std::move(tracking));
   } catch (...) {
   }
   // Its lock mirror: a record rekeyed to this home (S3c) ends here with abandon; once the home is
@@ -3404,7 +3497,7 @@ void async_scheduler::kill_unadopted(posted_process &pp, const char *reason) noe
   }
   p.state.stats.mark_complete();
   if (router_)
-    router_->directory().remove(pid); // it named this group since the post
+    router_->directory().remove(pid); // it names this group
   if (p.on_end)
     run_on_end(p);
   if (registry) {
@@ -3413,9 +3506,6 @@ void async_scheduler::kill_unadopted(posted_process &pp, const char *reason) noe
     } catch (...) {
     }
   }
-  move_counts_.adopt_killed.fetch_add(1, std::memory_order_relaxed);
-  call_placed(pp, pid, false);
-  leave_gate(pp);
 }
 
 bool async_scheduler::apply_move(int pid, const move_order &order) {
@@ -3484,7 +3574,8 @@ move_refusal async_scheduler::detach(int pid, const move_order &order) {
   if (!verdict)
     return move_refusal::shared;
   // What the post needs, made before the process leaves the table: its gate, the entry, the
-  // directory's move to run under the target's ingress mutex.
+  // directory's move to run under the target's ingress mutex, and its row for the target's info
+  // until the target publishes one (R3-mid S-3).
   std::shared_ptr<detail::owner_gate> gate;
   if (!p.owner.empty())
     gate = router_->owner_gate(p.owner);
@@ -3496,6 +3587,7 @@ move_refusal async_scheduler::detach(int pid, const move_order &order) {
   box->under_lock = [dir = &router_->directory(), pid, to = order.to_handle] {
     dir->move(pid, to);
   };
+  published_process row = make_row(p, clock::now());
   // A stale remote wait ends with its unsubscribe (a ready process may keep one).
   if (!remote_waits_.empty())
     end_remote_wait(pid);
@@ -3507,12 +3599,28 @@ move_refusal async_scheduler::detach(int pid, const move_order &order) {
     std::erase_if(accounts_, [&](const std::weak_ptr<frame_account> &w) {
       return !w.owner_before(moving.account) && !moving.account.owner_before(w);
     });
-  // Back here untouched, as it was: refused by the gate or the target, or a throw.
+  // Back here untouched, as it was: refused by the gate or the target, or a throw. At its place,
+  // the round-robin index left as the detach left it, so the next pick is as it was (R3-mid S-2).
+  // With no room even for that, it ends here as an adopt no one could take ends (R3-mid C-4):
+  // never dropped. Its account and tracking come back after it, best effort.
   const auto put_back = [&]() noexcept {
+    bool in = false;
+    try {
+      procs_.insert_ordered(box->p);
+      in = true;
+    } catch (...) {
+    }
+    if (!in) {
+      end_untabled(moving, std::move(box->tracking), "internal error");
+      live_count_.fetch_sub(1, std::memory_order_relaxed);
+      return;
+    }
+    try {
+      adopt_account(moving, moving.account);
+    } catch (...) {
+    }
     try {
       retrack(registry, std::move(box->tracking));
-      procs_.insert_ordered(box->p, &rr_index_); // the index kept fair
-      adopt_account(moving, moving.account);
     } catch (...) {
     }
   };
@@ -3528,7 +3636,8 @@ move_refusal async_scheduler::detach(int pid, const move_order &order) {
     // since check_locks refuses holders).
     detail::lock_home *const rekey_from =
         detail::lock_home::holds_locks(moving) ? home_.get() : nullptr;
-    order.to_handle.visit([&](async_scheduler &t) { posted = t.push_process(box, rekey_from); });
+    order.to_handle.visit(
+        [&](async_scheduler &t) { posted = post_adopt(t, box, rekey_from, order.to_handle, row); });
   } catch (...) {
     if (box && box->gate)
       box->gate->leave();
@@ -3543,56 +3652,119 @@ move_refusal async_scheduler::detach(int pid, const move_order &order) {
     put_back();
     return move_refusal::target_closed;
   }
-  note_moved(pid, order.to_handle);
+  return move_refusal::none; // its counts and moved-to entry are post_adopt's
+}
+
+bool async_scheduler::post_adopt(async_scheduler &t, posted_process_box &box,
+                                 detail::lock_home *rekey_from, const group_ref &to,
+                                 published_process &row) {
+  // The detach's post (S3-Q7 step 7, R3-mid C-2): this scheduler's ingress mutex and the
+  // target's, the only place two ingress mutexes nest (std::scoped_lock takes them deadlock-free:
+  // two groups may move processes to each other at once). Then the target's pub_mu_ and a
+  // directory shard, leaves.
+  const int pid = box->pid;
+  std::scoped_lock lock(ingress_mutex_, t.ingress_mutex_);
+  if (t.destroying_ || t.routed_out_)
+    return false;
+  // This scheduler's queued commands for the pid go with it, behind the adopt, in their order: one
+  // poster's commands for one pid keep it across the move. What can fail comes first (room for
+  // them there, the moved-to entry, the target's row), so nothing fails once the push began.
+  std::size_t taken = 0;
+  for (const ingress_entry &e : ingress_)
+    if (const posted_control *c = std::get_if<posted_control>(&e);
+        c && c->pid == pid && follows_pid(c->cmd.what))
+      ++taken;
+  if (t.ingress_.capacity() - t.ingress_.size() < taken + 1)
+    t.ingress_.reserve(std::max(t.ingress_.size() + taken + 1, 2 * t.ingress_.capacity()));
+  try {
+    note_moved(pid, to); // posters read it under this mutex from now on
+    std::lock_guard<std::mutex> pub(t.pub_mu_);
+    t.pub_arriving_.insert_or_assign(pid, std::move(row));
+    t.pub_arriving_count_.store(t.pub_arriving_.size(), std::memory_order_relaxed);
+  } catch (...) {
+    forget_moved(pid);
+    throw;
+  }
+  // S3c: a holder's record rekeyed to the target's home (dead while moves_holders() is false).
+  if (rekey_from && (!t.home_ || !rekey_from->rekey_for_move(*box->p, *t.home_))) {
+    forget_moved(pid);
+    t.drop_arriving(pid);
+    return false;
+  }
+  t.forget_moved(pid); // back there: it forwards nothing for the pid any more
+  drop_arriving(pid);  // moving on before this scheduler published it
+  box->under_lock();   // the directory names the target from here on
+  t.ingress_.emplace_back(std::in_place_type<posted_process_box>, std::move(box));
+  auto kept = ingress_.begin();
+  for (auto it = ingress_.begin(); it != ingress_.end(); ++it) {
+    const posted_control *c = std::get_if<posted_control>(&*it);
+    if (c && c->pid == pid && follows_pid(c->cmd.what)) {
+      t.ingress_.push_back(std::move(*it));
+    } else {
+      if (kept != it)
+        *kept = std::move(*it);
+      ++kept;
+    }
+  }
+  ingress_.erase(kept, ingress_.end());
+  if (taken != 0) { // their waiting counts move with them
+    t.controls_waiting_.fetch_add(taken, std::memory_order_release);
+    controls_waiting_.fetch_sub(taken, std::memory_order_release);
+  }
+  // The source's counts with the post, so no moment counts the process twice (R3-mid C-5).
   live_count_.fetch_sub(1, std::memory_order_relaxed);
   move_counts_.moves.fetch_add(1, std::memory_order_relaxed);
-  return move_refusal::none;
+  t.ingress_pending_.store(true, std::memory_order_seq_cst);
+  t.notify_work();
+  return true;
 }
 
 void async_scheduler::forward_control(int pid, control_cmd &cmd, group_ref to, bool &counted_out) {
-  // Its done goes with it, called once at whichever end settles or refuses it: there, or here when
-  // the target refuses the post (one queued at a target being destroyed is refused there).
-  std::shared_ptr<forwarded_done> done;
-  if (cmd.done) {
-    done = std::make_shared<forwarded_done>(std::move(cmd.done));
-    cmd.done = [done](bool result) { (*done)(result); };
-  }
-  controls_waiting_.fetch_sub(1, std::memory_order_release); // no longer this scheduler's
-  counted_out = true;
+  // Its done goes with it (post_on). It stops counting here only once the target counted it
+  // (R3-mid C-6), so has_pending_control() is never false at both ends meanwhile.
   bool posted = false;
   try {
-    posted = to.post_control(pid, std::move(cmd));
+    posted = post_on(to, pid, std::move(cmd));
   } catch (...) {
-    if (done)
-      (*done)(false);
+    controls_waiting_.fetch_sub(1, std::memory_order_release);
+    counted_out = true;
     ingress_counts_.control_refused.fetch_add(1, std::memory_order_relaxed);
     throw;
   }
-  if (posted) {
+  controls_waiting_.fetch_sub(1, std::memory_order_release);
+  counted_out = true;
+  if (posted)
     move_counts_.forwarded.fetch_add(1, std::memory_order_relaxed);
-    return;
-  }
-  if (done)
-    (*done)(false);
-  ingress_counts_.control_refused.fetch_add(1, std::memory_order_relaxed);
+  else
+    ingress_counts_.control_refused.fetch_add(1, std::memory_order_relaxed);
 }
 
 void async_scheduler::note_moved(int pid, const group_ref &to) {
-  // The last 4096 moved pids (S3-Q7): an older poster's control is refused as an unknown pid.
+  // Under ingress_mutex_. The last 4096 moved pids (S3-Q7): an older poster's control is refused
+  // as an unknown pid.
   if (moved_to_.insert_or_assign(pid, to).second)
     moved_order_.push_back(pid);
   while (moved_order_.size() > 4096) {
     moved_to_.erase(moved_order_.front());
     moved_order_.pop_front();
   }
+  moved_count_.store(moved_to_.size(), std::memory_order_relaxed);
 }
 
 void async_scheduler::forget_moved(int pid) noexcept {
+  // Under ingress_mutex_.
   if (moved_to_.empty() || moved_to_.erase(pid) == 0)
     return;
   const auto it = std::find(moved_order_.begin(), moved_order_.end(), pid);
   if (it != moved_order_.end())
     moved_order_.erase(it);
+  moved_count_.store(moved_to_.size(), std::memory_order_relaxed);
+}
+
+group_ref async_scheduler::moved_to(int pid) {
+  std::lock_guard<std::mutex> lock(ingress_mutex_);
+  const auto it = moved_to_.find(pid);
+  return it == moved_to_.end() ? group_ref() : it->second;
 }
 
 } // namespace cvc::state_exec
