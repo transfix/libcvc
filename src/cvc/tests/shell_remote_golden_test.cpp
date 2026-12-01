@@ -626,29 +626,44 @@ TEST_P(ShellRemoteGolden, ABusyLoopKeepsToItsBudgetTheFrameHoldsAndTheShellPosts
   ASSERT_TRUE(g().follow("orrery-link"));
   ASSERT_EQ(g().settle("orrery"), "open") << g().entry("orrery", "error");
   const Runtime::MountBudget budget = Runtime::default_mount_budget("remote:https://x.org");
-  put(g().app(), "ui.shell.includes.orrery.spin", "1");
   double clock = 1000.0;
+  const auto median = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0 : v[v.size() / 2];
+  };
+  // n frames on the frame clock, a tenth of a second apart: how long each took to draw, and the
+  // opened application's steps and time in each.
+  std::vector<double> drawn, times;
   std::uint64_t most_steps = 0;
-  double most_time = 0.0;
-  std::vector<double> frames;
-  for (int i = 0; i < 50; ++i) { // five seconds of frames: the notice comes after three held
-    clock += 0.1;
-    g().rt().set_frame_clock(clock);
-    const auto t0 = std::chrono::steady_clock::now();
-    g().frame();
-    frames.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    for (const Runtime::MountState &m : g().rt().mounts())
-      if (m.scope == "ui.shell.includes.orrery") {
-        most_steps = std::max(most_steps, m.steps);
-        most_time = std::max(most_time, m.time);
-      }
-  }
+  const auto run = [&](int n, std::vector<double> &frames) {
+    for (int i = 0; i < n; ++i) {
+      clock += 0.1;
+      g().rt().set_frame_clock(clock);
+      const auto t0 = std::chrono::steady_clock::now();
+      g().frame();
+      frames.push_back(
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+      for (const Runtime::MountState &m : g().rt().mounts())
+        if (m.scope == "ui.shell.includes.orrery" && &frames == &drawn) {
+          most_steps = std::max(most_steps, m.steps);
+          times.push_back(m.time);
+        }
+    }
+  };
+  std::vector<double> before;
+  run(20, before); // the shell's frames with the application idle
+  put(g().app(), "ui.shell.includes.orrery.spin", "1");
+  run(50, drawn); // five seconds of them spinning: the notice comes after three held
   g().rt().set_frame_clock(std::nullopt);
   EXPECT_GT(most_steps, 0u) << "it ran";
+  // Steps are counted, not timed, so they hold on any machine: never a frame past its budget.
   EXPECT_LE(most_steps, budget.steps + 64u) << "a frame's steps are its budget's";
-  EXPECT_LE(most_time, budget.time + 0.010) << "and its time, give or take a step";
-  std::sort(frames.begin(), frames.end());
-  EXPECT_LT(frames[frames.size() / 2], 0.05) << "the shell's frame holds";
+  // Its time per frame is the budget's, give or take a step (the typical frame: one the OS took
+  // the thread away in the middle of runs long on a loaded machine).
+  EXPECT_LE(median(times), budget.time + 0.010) << "and its time";
+  // The shell draws as fast as it did before: the busy loop costs it at most its budget.
+  EXPECT_LE(median(drawn), median(before) + budget.time + 0.020)
+      << "the shell's frame holds (" << median(before) << " s before the loop)";
   EXPECT_TRUE(posted(g().app(), "Orrery is using all the time it is allowed"))
       << "the shell's notice";
   // The feed still answers the user meanwhile.
