@@ -4035,7 +4035,7 @@ windows:
     children:
       - button: Join call
         enabled_when: (has? "room-join")
-        on: (room-join "lobby")
+        on: (room-join "" "lobby")        # endpoint, room
 ```
 
 A host can ask the same thing in C++: `Runtime::has`, `has_function`, `program_names` and

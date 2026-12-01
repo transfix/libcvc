@@ -3065,7 +3065,7 @@
         },
         "fit": {
           "type": "object",
-          "description": "Stand a mesh on the ground at a height.",
+          "description": "Stand a mesh on the ground: its up axis turned to +z, centred, its lowest point at z = 0, scaled so its largest extent is height (default 1).",
           "properties": {
             "height": {"type": "number"},
             "up": {"enum": ["x", "y", "z"]},
@@ -3230,7 +3230,7 @@
         },
         "fit": {
           "type": "object",
-          "description": "Stand a mesh on the ground at a height.",
+          "description": "Stand a mesh on the ground: its up axis turned to +z, centred, its lowest point at z = 0, scaled so its largest extent is height (default 1).",
           "properties": {
             "height": {"type": "number"},
             "up": {"enum": ["x", "y", "z"]},
@@ -5752,7 +5752,7 @@
           "type": "object",
           "description": "Stand the mesh on the ground first, as a node's fit: does.",
           "properties": {
-            "height": {"type": "number", "description": "Its tallest extent after (default 1)."},
+            "height": {"type": "number", "description": "Its largest extent after, in any direction (default 1)."},
             "up": {"enum": ["x", "y", "z"], "description": "The mesh's own up axis (default z)."},
             "flip": {"$ref": "#/$defs/flag", "description": "A half turn about x first (default false)."}
           },
@@ -5781,7 +5781,7 @@
           "type": "object",
           "description": "Stand the mesh on the ground first, as a node's fit: does.",
           "properties": {
-            "height": {"type": "number", "description": "Its tallest extent after (default 1)."},
+            "height": {"type": "number", "description": "Its largest extent after, in any direction (default 1)."},
             "up": {"enum": ["x", "y", "z"], "description": "The mesh's own up axis (default z)."},
             "flip": {"$ref": "#/$defs/flag", "description": "A half turn about x first (default false)."}
           },

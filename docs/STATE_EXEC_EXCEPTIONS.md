@@ -132,7 +132,7 @@ from any of them and can add fields and methods in its `init`:
 ```lisp
 (defclass VolumeError RuntimeError
   (init (self message volume)
-    (super self "init" message)
+    (super self init message)          ;; the method is a symbol, not evaluated
     (set-attr self "volume" volume)
     self))
 
