@@ -1071,7 +1071,7 @@ struct ad1_run {
   int pid = -1;
   std::vector<std::string> rounds; // the process at each round's end
   std::string result;
-  int moves = 0, refused = 0, carried_inbox = 0, carried_signal = 0;
+  int moves = 0, refused = 0, carried_message = 0, carried_signal = 0;
   std::vector<std::string> rebound;
 };
 
@@ -1114,9 +1114,12 @@ ad1_run run_ad1(bool moved) {
       log = mv_move(*holder, out.pid, *other);
     mv_pump(*holder, kAd1Steps);
     if (log && log->done == true && sp) {
-      // In flight: in neither table, with what its source gave it and it has not taken yet.
-      if (!sp->inbox.empty())
-        ++out.carried_inbox;
+      // In flight: in neither table, with what its source gave it and it has not taken yet. The
+      // async scheduler never fills process::inbox: the drain that applied the move first
+      // delivered the message posted for the waiting process into its frame (a message posted
+      // before a receive waits in its key's home's pending queue, which does not move).
+      if (waiting)
+        ++out.carried_message;
       if (!sp->pending_signals.empty())
         ++out.carried_signal;
     }
@@ -1152,8 +1155,8 @@ TEST(Moves, AD01_DetachAndAdopt) {
   EXPECT_EQ(still.moves, 0);
   EXPECT_GE(moved.moves, 10) << moved.refused << " refused";
   EXPECT_EQ(moved.refused, 0);
-  EXPECT_GE(moved.carried_inbox, 1);  // a move took a message it had not read yet
-  EXPECT_GE(moved.carried_signal, 1); // and a signal it had not handled yet
+  EXPECT_GE(moved.carried_message, 1); // a move took a message delivered but not yet run
+  EXPECT_GE(moved.carried_signal, 1);  // and a signal it had not handled yet
   ASSERT_EQ(moved.rebound.size(), static_cast<std::size_t>(moved.moves));
   for (std::size_t k = 0; k < moved.rebound.size(); ++k)
     EXPECT_EQ(moved.rebound[k], k % 2 == 0 ? "b" : "a") << "move " << k;

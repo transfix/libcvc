@@ -4393,8 +4393,9 @@ TEST(MovesT, SpawnEntriesPostedFromAnotherThreadWhileItPumps) {
     EXPECT_EQ(t3_int(w.b->sched(), pids[i]), 2 * i) << pids[i];
 }
 
-// post_process refuses (false, nothing run, placed never called) once the target is routed out
-// or being destroyed; a refused entry leaves no directory change of its own.
+// post_process refuses (false, nothing run, placed never called, the entry left with its poster)
+// once the target is routed out or being destroyed; a refused entry leaves no directory change of
+// its own.
 TEST(MovesT, PostProcessRefusesUnlessOpen) {
   t3_world w;
   w.b->sched().leave_router(); // a teardown's first step: routed out
@@ -4403,7 +4404,9 @@ TEST(MovesT, PostProcessRefusesUnlessOpen) {
   auto pp = t3_spawn(w.draw(), "1");
   pp->under_lock = [&] { ran = true; };
   pp->placed = log.on_placed();
+  const se::posted_process *const entry = pp.get();
   EXPECT_FALSE(w.b->sched().post_process(std::move(pp)));
+  EXPECT_EQ(pp.get(), entry); // not taken: the poster keeps it
   EXPECT_FALSE(ran);
   EXPECT_TRUE(log.placed.empty());
   EXPECT_EQ(w.b->sched().live_processes(), 0u);

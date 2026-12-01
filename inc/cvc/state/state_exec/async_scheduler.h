@@ -58,10 +58,11 @@ struct random_stream; // stdlib.h
 //   child to create, its pid already drawn and its directory entry written by the poster) or an
 //   adopt (a live process another group detached). post_process pushes it, never capped, and
 //   refuses it (false) unless the scheduler is open: not routed out (leave_router's step 2d) and
-//   not being destroyed. Under the ingress mutex it first runs the entry's under_lock (a move's
-//   directory move; S3c's holder rekey), and only then pushes, so a control posted after the
-//   directory moved queues behind the adopt. Lock order: the ingress mutex, then a directory
-//   shard's mutex (and in S3c the lock manager's); nothing takes them the other way.
+//   not being destroyed; a refused entry stays with the poster. Under the ingress mutex it first
+//   rekeys a holder's lock record (S3c, a move's detach only; a failed rekey refuses the post),
+//   then runs the entry's under_lock (a move's directory move), and only then pushes, so a control
+//   posted after the directory moved queues behind the adopt. Lock order: the ingress mutex, then
+//   a directory shard's mutex (and in S3c the lock manager's); nothing takes them the other way.
 // - Never dropped. Every path that meets one has an explicit case: apply_entry applies it;
 //   entry_threw (an adopt that threw) kills the process with "internal error", counted; a spawn
 //   that threw is refused; requeue_ingress puts it back, and with no memory refuses it as the
@@ -366,7 +367,7 @@ public:
   /// Any thread: push `pp` (a spawn or an adopt) into the ordered ingress, never capped, after
   /// running its under_lock under the ingress mutex. False (nothing run, `pp` not taken, its placed
   /// never called) unless the scheduler is open: not routed out and not being destroyed.
-  bool post_process(std::unique_ptr<posted_process> pp);
+  bool post_process(std::unique_ptr<posted_process> &&pp);
   /// Any thread (relaxed): the live processes plus the spawn entries posted and not yet applied,
   /// for spawn-isolated's placement (the fewest wins).
   std::size_t live_processes() const noexcept;

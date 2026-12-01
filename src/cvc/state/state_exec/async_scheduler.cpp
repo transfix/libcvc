@@ -3064,9 +3064,9 @@ std::string to_string(move_refusal r) {
   return "unknown refusal";
 }
 
-bool async_scheduler::post_process(std::unique_ptr<posted_process> pp) {
-  // Any thread. Taken by value, so a refused entry goes with this call: a move's detach, which
-  // must keep its process, posts through push_process instead.
+bool async_scheduler::post_process(std::unique_ptr<posted_process> &&pp) {
+  // Any thread. A refused entry stays in `pp`, so its poster can keep it (spawn-isolated tries the
+  // next group with it). A move's detach posts through push_process, which also takes S3c's rekey.
   return pp && push_process(pp);
 }
 
