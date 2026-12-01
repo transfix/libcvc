@@ -5582,12 +5582,14 @@ mounted scene are named after the mount, so two documents' views of one name nev
 does).
 
 Only cvcGL's windowed host draws a mounted document's scene. `ari` on FTXUI or tvision has no scene
-adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene, and a `load:` runs
-without its scene, with a warning. arigl's terminal scene (TerminalScene, `arigl --terminal`) has
+adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene, and a `load:`'s
+scene is not drawn, with a warning. arigl's terminal scene (TerminalScene, `arigl --terminal`) has
 `gl.scene` but draws only the document's own scene (`SceneAdapter::draws_mounts` is false): a
-`mounts:` slot there refuses a document with a scene too, naming that, a `load:` runs without its
-scene, with a warning, and the main view shows no application's scene. Either way the mount's scene
-window stays hidden (`<sub>.ariadne.scene` stays 0), and the Windows menu does not list it.
+`mounts:` slot there refuses a document with a scene too, naming that, a `load:`'s scene is not
+drawn, with a warning, and the main view shows no application's scene. Either way the mount's scene
+window stays hidden (`<sub>.ariadne.scene` stays 0), and the Windows menu does not list it. Its
+world still runs (ARIADNE_WORLDS.md section 14, "Headless first"), as the document's own does on
+such a host: on a clock of its own at its sub-prefix, held while it holds in the background.
 
 **Groups in one scene.** Where the "scenes" should share the lights and the shadows, make them
 tagged groups of one scene. `main_view: { show: [...], hide: [...] }` in `scene:` picks the groups
@@ -10506,8 +10508,8 @@ below (G17–G21 in the internal gap report) are tracked for reconciliation.
   ([`loader.cpp`](../src/cvc/ariadne/loader.cpp)). A loaded document keeps its scene, datasets and
   keys (§6.3), but its `keys:` are bound only where the mount holds `delegate.keys` (SH7), its
   `world:` block (vehicles) is not read, and its scene is drawn only by a host whose scene adapter
-  draws mounted scenes (arigl's window and the other cvcGL windowed hosts); a host without one
-  runs no world for it. A node type that reads `app.world_clock()` itself rather than
+  draws mounted scenes (arigl's window and the other cvcGL windowed hosts); elsewhere its world
+  runs undrawn. A node type that reads `app.world_clock()` itself rather than
   `cvc::scene_clock(app, its prefix)` times a mounted scene by the document's clock: cvcGL's
   water, weather, L-system, world, swarm and vehicle nodes look theirs up, and so does a
   `nav_swarm` node's own navigator (`scene_swarm.cpp`).

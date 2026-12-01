@@ -3,8 +3,8 @@
 // the deferred action drain, cvc::state read/seed/commit, bind-path resolution, and
 // the §3.0.3b grid dispatch.
 
-#include "local_http_server.h" // localhost origins for the net host tests
-#include "local_ws_server.h"   // a localhost WebSocket server for the ws-* verb tests
+#include "local_http_server.h"  // localhost origins for the net host tests
+#include "local_ws_server.h"    // a localhost WebSocket server for the ws-* verb tests
 #include "stub_oidc_provider.h" // a stub OpenID Provider for the sign-in tests
 
 #include <algorithm>
@@ -32,9 +32,10 @@
 #include <cvc/ariadne/uri_http_cache.h>    // the app's HTTP cache: the http_cache window's Clear
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
-#include <cvc/core/async_task.h>    // launch_pool_task generalization test
-#include <cvc/core/exec_pool.h>     // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
-#include <cvc/core/notify.h>        // §5.24 the notification feed and the tray's bell
+#include <cvc/core/async_task.h> // launch_pool_task generalization test
+#include <cvc/core/exec_pool.h>  // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
+#include <cvc/core/notify.h>     // §5.24 the notification feed and the tray's bell
+#include <cvc/core/scene_clocks.h>
 #include <cvc/core/server_clock.h>  // §5.22 the relay's time in the clock's tooltip
 #include <cvc/core/thread_pool.h>   // item 2: full type for app.computePool().parallel_for
 #include <cvc/image/image.h>        // SH10: the icons a menu item draws
@@ -44,6 +45,7 @@
 #include <cvc/net/http_client.h>    // §13.8: swap the transport for a fake in the http-get test
 #include <cvc/net/net_policy.h>     // the ws-* verb tests' policy
 #include <cvc/net/ws_client.h>      // have_ws_backend()
+#include <cvc/physics/backend.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>      // register_async_fn on app.exec_async_host()
 #include <cvc/state/state_exec/async_scheduler.h> // exec_scheduler().post_message end-to-end test
@@ -15156,10 +15158,74 @@ root:
   fs::remove_all(dir);
 }
 
+// ARIADNE_WORLDS.md section 14 ("Headless first") for a mounted scene: on a host that draws no
+// scene (ari), a load:'s scene is not drawn but its world runs, on a clock of its own at its
+// sub-prefix (ARIADNE_SHELL.md 4.4), as the document's own world does there. A load: that holds in
+// the background does not step, its scene being drawn nowhere; both clocks go with the document.
+TEST(AriadneMounts, AHostThatDrawsNoSceneRunsAMountedScenesWorld) {
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_headless_world";
+  fs::remove_all(dir);
+  write_doc(dir, "fall.ari", R"(meta: { name: Fall, min_libcvc: "0.0.0" }
+scene:
+  physics: {}
+  nodes:
+    - node: ground
+      source: { box: { size: [10, 1, 10] } }
+      body: static
+    - node: crate
+      source: { box: { size: [1, 1, 1] } }
+      transform: { position: [0, 4, 0] }
+      body: { mass: 10 }
+)");
+  write_doc(dir, "host.ari", R"(meta: { name: Host, min_libcvc: "0.0.0" }
+root:
+  - window: Main
+  - load: fall.ari
+    as: run
+  - load: fall.ari
+    as: held
+    in_background: hold
+)");
+  write_doc(dir, "other.ari", "meta: { name: Other, min_libcvc: \"0.0.0\" }\nroot:\n  - text: x\n");
+  cvc::app app;
+  AppRuntime art(app, "ui"); // no scene adapter
+  TrayBackend be;
+  art.set_backend(be);
+  art.load((dir / "host.ari").string());
+  const auto tick = [&](const char *as) {
+    return sval(app, (std::string("ui.includes.") + as + ".physics.stats.tick").c_str());
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while ((tick("run").empty() || tick("run") == "0") &&
+         std::chrono::steady_clock::now() < deadline) {
+    art.runtime().render();
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_FALSE(tick("run").empty()) << "its world runs";
+  EXPECT_NE(tick("run"), "0");
+  EXPECT_TRUE(tick("held").empty() || tick("held") == "0")
+      << "held, drawn nowhere: " << tick("held");
+  EXPECT_TRUE(cvc::has_scene_clock(app, "ui.includes.run"));
+  EXPECT_TRUE(cvc::has_scene_clock(app, "ui.includes.held"));
+  EXPECT_EQ(sval(app, "ui.includes.run.ariadne.scene"), "0")
+      << "not drawn: its window stays hidden";
+  bool warned = false;
+  for (const cvc::notification_entry &e : cvc::notifications(app))
+    warned = warned || e.text.find("is not drawn") != std::string::npos;
+  EXPECT_TRUE(warned);
+  art.load((dir / "other.ari").string());
+  EXPECT_FALSE(cvc::has_scene_clock(app, "ui.includes.run")) << "the clocks go with the document";
+  EXPECT_FALSE(cvc::has_scene_clock(app, "ui.includes.held"));
+  fs::remove_all(dir);
+}
+
 // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3) on a host that draws no mounted scene (ari's terminals,
-// with no scene adapter; an adapter whose realize_mount says no): a load:'s scene is ignored with
-// a warning, its scene window stays hidden, and the Windows menu does not offer it. Where the
-// scene is drawn, the menu lists it under the application's name.
+// with no scene adapter; an adapter whose realize_mount says no): a load:'s scene is not drawn,
+// with a warning, its scene window stays hidden, and the Windows menu does not offer it. Where
+// the scene is drawn, the menu lists it under the application's name.
 TEST(AriadneMounts, AHostThatDrawsNoSceneListsNoSceneWindow) {
   const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_no_scene";
   fs::remove_all(dir);

@@ -238,10 +238,12 @@ the §11 caveat.
   `<sub>.scenes.<id>`). `SceneViews` resolves a viewport's scene by the scope it is drawn in: a
   mounted document's viewports find their mount's scene, `scene: { mount: <as> }` the scene at
   `includes.<as>`, and the scene window's view is the scene's own viewport drawn into the
-  window's texture (no mirror). Not built: a mounted scene's `world:` block (vehicles), its keys
-  (SH7), the main view (SH6, 4.4), a repeated `load:`'s scene, and a world for a mounted scene on a
-  host without a scene adapter (`ari`: a `mounts:` entry with a scene is refused there, naming
-  `gl.scene`, and a `load:`'s is warned about).
+  window's texture (no mirror). On a host whose adapter draws no mounted scene (`ari`, with none;
+  `arigl --terminal`, whose `TerminalScene` draws only its document's own) a `mounts:` entry with a
+  scene is refused, named, and a `load:`'s is not drawn, with a warning; its world runs there
+  undrawn, on its own clock, as the document's own does. Not built: a mounted scene's `world:`
+  block (vehicles) and a repeated `load:`'s scene. Its keys came with SH7 and the main view with
+  SH6 (4.4).
 
 ### 4.4 Where an application's scene is drawn: its window or the main view
 

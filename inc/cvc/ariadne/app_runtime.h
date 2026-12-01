@@ -423,9 +423,19 @@ private:
     std::shared_ptr<const MountScene> scene;
     bool hold = false;
     bool drawn = false; // the adapter realized it (else no adapter draws it)
+    // Not drawn, its world runs here (ARIADNE_WORLDS.md section 14, "Headless first"), as the
+    // document's own does without an adapter: on a clock of its own at its sub-prefix
+    // (cvc::scene_clock), driven each drain unless it holds. `clocked`: that clock is ours.
+    std::unique_ptr<SceneClockDriver> clock;
+    std::unique_ptr<SceneWorld> world;
+    bool clocked = false;
   };
   std::map<std::string, RealizedMount> mountScenes_;
   void sync_mount_scenes();
+  void start_mount_world(const std::string &sub, RealizedMount &rm,
+                         std::vector<std::string> *warns);
+  void stop_mount_world(const std::string &sub, RealizedMount &rm); // its world, then its clock
+  void drive_mount_worlds();  // each drain, after the document's own
   void forget_mount_scenes(); // every one's <sub>.ariadne.scene back to 0 (a new document)
   // docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): the front application (Runtime::front_scope) whose
   // scene the adapter draws in the main view (SceneAdapter::show_front), "" none. Its
