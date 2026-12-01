@@ -1002,6 +1002,26 @@ private:
   };
   move_counter_set move_counts_;
   std::atomic<std::size_t> live_count_{0};
+  // post_process's body, which takes `pp` only when it returns true: a move's detach posts through
+  // it on its target (this class's), so a refused adopt stays with the source. `rekey_from`: a
+  // holder's home, whose record is rekeyed to this one under the ingress mutex first (S3c; false
+  // refuses the post).
+  bool push_process(posted_process_box &pp, detail::lock_home *rekey_from = nullptr);
+  // The process execute() submits with `pid`: every field from `opts`, its state not made yet;
+  // `set` gets the submit settings it was made with.
+  process_ptr make_submitted(int pid, const execute_options &opts, const submit_settings *&set);
+  // A spawn entry's apply, and its refusal: its directory entry erased, its on_end given a
+  // stand-in ended `reason`, placed(pid, false), counted, the gate left.
+  void apply_spawn(posted_process &pp);
+  void refuse_spawn(posted_process &pp, const std::string &reason) noexcept;
+  // An adopt not in the table killed (`reason`): retracked here, marked killed, its lock mirror
+  // cleared, its directory entry erased, on_end, placed(pid, false), counted, the gate left.
+  void kill_unadopted(posted_process &pp, const char *reason) noexcept;
+  // apply_control's case for a pid in moved_to_: posted on to where it went, its done with it.
+  void forward_control(int pid, control_cmd &cmd, group_ref to, bool &counted_out);
+  // moved_to_'s bookkeeping: a pid posted away (the last 4096 kept), or adopted back here.
+  void note_moved(int pid, const group_ref &to);
+  void forget_moved(int pid) noexcept;
   uint64_t run_loop(std::optional<uint64_t> max_steps, std::optional<double> max_time);
   // The run loop's report (run_report_), at its end, while a wake notifier is installed.
   void fill_run_report();

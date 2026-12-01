@@ -4227,3 +4227,442 @@ TEST(RouterR3, AKillOwnerRetriesAfterAOneShotHolderOfGroupZero) {
 }
 
 } // namespace
+
+// --- S3a (T) ---
+
+// Stage 3's posted processes (S3.md S3a.3; async_scheduler.h's rules above the class): a spawn
+// entry made at the pid its poster drew, an adopt taken at its own pid, each never dropped (a
+// closing owner gate, a throw, a destroyed or routed-out target), the end hook on every end, and
+// live_processes(). The adopts here are posted by hand (a process made apart, as a move's detach
+// would hand one over), so they need neither the walk nor the move control.
+
+#include <cvc/state/state_exec/stackless_evaluator.h>
+#include <functional>
+#include <map>
+#include <tuple>
+#include <utility>
+
+namespace {
+
+constexpr double kT3Inf = std::numeric_limits<double>::infinity();
+
+// Two groups of one app (they share its router, directory and pid source), pumped by hand on the
+// test thread with steps-only budgets.
+struct t3_world {
+  cvc::app app;
+  std::unique_ptr<se::exec_group> a, b;
+  t3_world() : a(make("a")), b(make("b")) {}
+  std::unique_ptr<se::exec_group> make(const char *name) {
+    se::exec_group::options o;
+    o.name = name;
+    o.app = &app;
+    return std::make_unique<se::exec_group>(std::move(o));
+  }
+  static void pump(se::exec_group &g) { g.pump(se::pump_budget{100000, kT3Inf}); }
+  int draw() { return app.exec_pid_source()->fetch_add(1); }
+  se::exec_directory &dir() { return app.exec_router().directory(); }
+};
+
+// What placed and on_end heard.
+struct t3_log {
+  std::vector<std::pair<int, bool>> placed;
+  std::vector<std::tuple<int, se::process_status, std::string>> ended;
+  std::function<void(int, bool)> on_placed() {
+    return [this](int pid, bool created) { placed.emplace_back(pid, created); };
+  }
+  std::function<void(const se::process &)> on_end() {
+    return [this](const se::process &p) {
+      ended.emplace_back(p.pid, p.status, p.exit_error.value_or(""));
+    };
+  }
+};
+
+std::unique_ptr<se::posted_process> t3_spawn(int pid, std::string script,
+                                             se::execute_options opts = {}) {
+  auto pp = std::make_unique<se::posted_process>();
+  pp->what = se::posted_process::kind::spawn;
+  pp->pid = pid;
+  pp->script = std::move(script);
+  pp->opts = std::move(opts);
+  return pp;
+}
+
+// A process made apart, ready, its env private over `base`: what a detach hands over.
+se::process_ptr t3_loose(int pid, const se::environment_ptr &base, const std::string &script) {
+  se::stackless_evaluator ev(base);
+  se::process_ptr p = se::make_process();
+  p->pid = pid;
+  p->name = "loose-" + std::to_string(pid);
+  p->status = se::process_status::ready;
+  p->state = ev.create_state(script, se::environment::extend(base));
+  p->state.stats.start();
+  return p;
+}
+
+std::unique_ptr<se::posted_process> t3_adopt(se::process_ptr p, se::exec_group *to) {
+  auto pp = std::make_unique<se::posted_process>();
+  pp->what = se::posted_process::kind::adopt;
+  pp->p = std::move(p);
+  pp->to = to;
+  return pp;
+}
+
+int64_t t3_int(se::async_scheduler &s, int pid) {
+  const std::optional<se::value_t> r = s.get_result(pid);
+  return r && std::holds_alternative<int64_t>(r->v) ? std::get<int64_t>(r->v) : -1;
+}
+
+// A spawn entry posted with a pid drawn before the target's newest is made at that pid, in order:
+// the table holds, it runs to the same result in the same steps as the same script executed there,
+// its directory entry is its poster's, and placed hears it once, on the target's thread.
+TEST(MovesT, ASpawnEntryIsMadeAtItsDrawnPidInOrder) {
+  t3_world w;
+  t3_log log;
+  const int drawn = w.draw();
+  const char *const script = "(begin (set s 0) (set i 0) (while (< i 50) (set s (+ s i)) "
+                             "(set i (+ i 1))) s)";
+  const int newer = w.b->execute(std::string(script));
+  const int newest = w.b->execute(std::string("(+ 1 2)"));
+  ASSERT_LT(drawn, newer);
+  w.dir().add(drawn, w.b->route(), "doc.t");
+  se::execute_options o;
+  o.owner = "doc.t";
+  auto pp = t3_spawn(drawn, script, o);
+  const std::thread::id here = std::this_thread::get_id();
+  std::thread::id placed_on{};
+  pp->placed = [&](int pid, bool created) {
+    log.placed.emplace_back(pid, created);
+    placed_on = std::this_thread::get_id();
+  };
+  bool posted = false;
+  std::thread poster([&] { posted = w.b->sched().post_process(std::move(pp)); });
+  poster.join();
+  ASSERT_TRUE(posted);
+  EXPECT_EQ(w.b->sched().live_processes(), 3u); // two live, one posted
+  EXPECT_TRUE(w.b->sched().has_pending_ingress());
+  EXPECT_FALSE(w.b->sched().has_pending_control()); // a posted process is no command
+  t3_world::pump(*w.b);
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{drawn, true}}));
+  EXPECT_EQ(placed_on, here);
+  EXPECT_TRUE(w.b->sched().check_tables());
+  const std::vector<se::process_info> ps = w.b->sched().list_processes();
+  ASSERT_EQ(ps.size(), 3u);
+  EXPECT_EQ(ps[0].pid, drawn);
+  EXPECT_EQ(ps[1].pid, newer);
+  EXPECT_EQ(ps[2].pid, newest);
+  EXPECT_EQ(t3_int(w.b->sched(), drawn), 1225);
+  EXPECT_EQ(t3_int(w.b->sched(), newer), 1225);
+  EXPECT_EQ(w.b->sched().get_process_info(drawn)->step_count,
+            w.b->sched().get_process_info(newer)->step_count);
+  EXPECT_EQ(w.b->sched().get_process_info(drawn)->owner, "doc.t");
+  const std::optional<se::directory_entry> e = w.dir().find(drawn);
+  ASSERT_TRUE(e);
+  EXPECT_EQ(e->group, w.b->route());
+  EXPECT_EQ(w.b->sched().move_counters().spawned, 1u);
+  EXPECT_EQ(w.b->sched().live_processes(), 0u);
+  EXPECT_TRUE(w.b->sched().reap(drawn));
+  EXPECT_FALSE(w.dir().find(drawn)); // its reap erased it, as any other's
+}
+
+// Spawn entries posted from another thread while the target pumps: each made, in pid order, none
+// lost (TSan: every handoff through the ingress mutex).
+TEST(MovesT, SpawnEntriesPostedFromAnotherThreadWhileItPumps) {
+  t3_world w;
+  std::atomic<int> placed{0};
+  std::vector<int> pids;
+  std::thread poster([&] {
+    for (int i = 0; i < 40; ++i) {
+      const int pid = w.draw();
+      pids.push_back(pid);
+      w.dir().add(pid, w.b->route(), "");
+      auto pp = t3_spawn(pid, "(* " + std::to_string(i) + " 2)");
+      pp->placed = [&](int, bool created) { placed.fetch_add(created ? 1 : 1000); };
+      EXPECT_TRUE(w.b->sched().post_process(std::move(pp)));
+    }
+  });
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(60); // a hang guard
+  while (placed.load() < 40 && std::chrono::steady_clock::now() < give_up)
+    t3_world::pump(*w.b);
+  poster.join();
+  t3_world::pump(*w.b);
+  EXPECT_EQ(placed.load(), 40);
+  EXPECT_TRUE(w.b->sched().check_tables());
+  for (int i = 0; i < 40; ++i)
+    EXPECT_EQ(t3_int(w.b->sched(), pids[i]), 2 * i) << pids[i];
+}
+
+// post_process refuses (false, nothing run, placed never called) once the target is routed out
+// or being destroyed; a refused entry leaves no directory change of its own.
+TEST(MovesT, PostProcessRefusesUnlessOpen) {
+  t3_world w;
+  w.b->sched().leave_router(); // a teardown's first step: routed out
+  bool ran = false;
+  t3_log log;
+  auto pp = t3_spawn(w.draw(), "1");
+  pp->under_lock = [&] { ran = true; };
+  pp->placed = log.on_placed();
+  EXPECT_FALSE(w.b->sched().post_process(std::move(pp)));
+  EXPECT_FALSE(ran);
+  EXPECT_TRUE(log.placed.empty());
+  EXPECT_EQ(w.b->sched().live_processes(), 0u);
+
+  // Being destroyed: a done the destructor calls posts one, refused.
+  auto s = std::make_unique<se::async_scheduler>();
+  se::async_scheduler *raw = s.get();
+  bool refused_in_destroy = false;
+  se::control_cmd kill;
+  kill.what = se::control_cmd::kind::kill;
+  kill.done = [&](bool) {
+    auto late = t3_spawn(77777, "1");
+    late->under_lock = [&] { ran = true; };
+    refused_in_destroy = !raw->post_process(std::move(late));
+  };
+  ASSERT_TRUE(s->post_control(12345, std::move(kill)));
+  s.reset();
+  EXPECT_TRUE(refused_in_destroy);
+  EXPECT_FALSE(ran);
+}
+
+// A spawn entry applied while its owner's gate is closing is refused (S3-Q10): its directory entry
+// erased, its end hook told (a stand-in, killed owner_reaped), placed(pid, false), counted, and the
+// gate left once.
+TEST(MovesT, ASpawnEntryAtAClosingGateIsRefused) {
+  t3_world w;
+  t3_log log;
+  const std::shared_ptr<se::detail::owner_gate> gate = w.app.exec_router().owner_gate("doc.g");
+  const int pid = w.draw();
+  w.dir().add(pid, w.b->route(), "doc.g");
+  ASSERT_TRUE(gate->enter());
+  se::execute_options o;
+  o.owner = "doc.g";
+  o.on_end = log.on_end();
+  auto pp = t3_spawn(pid, "(+ 1 2)", o);
+  pp->gate = gate;
+  pp->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  gate->close();
+  t3_world::pump(*w.b);
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, false}}));
+  ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_EQ(std::get<0>(log.ended[0]), pid);
+  EXPECT_EQ(std::get<1>(log.ended[0]), se::process_status::killed);
+  EXPECT_EQ(std::get<2>(log.ended[0]), "owner_reaped");
+  EXPECT_FALSE(w.dir().find(pid));
+  EXPECT_FALSE(w.b->sched().get_process_info(pid));
+  EXPECT_EQ(gate->in_flight(), 0u);
+  EXPECT_EQ(w.b->sched().move_counters().spawn_refused, 1u);
+  EXPECT_EQ(w.b->sched().live_processes(), 0u);
+  gate->reopen();
+}
+
+// A spawn entry queued at a group destroyed before it drains is refused by the destructor: no
+// directory entry left, placed(pid, false), its end hook told.
+TEST(MovesT, ASpawnEntryQueuedAtADestroyedGroupIsRefused) {
+  t3_world w;
+  t3_log log;
+  const int pid = w.draw();
+  w.dir().add(pid, w.b->route(), "");
+  se::execute_options o;
+  o.on_end = log.on_end();
+  auto pp = t3_spawn(pid, "(+ 1 2)", o);
+  pp->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  w.b.reset();
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, false}}));
+  ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_EQ(std::get<2>(log.ended[0]), "killed_by_user");
+  EXPECT_FALSE(w.dir().find(pid));
+}
+
+// A spawn entry that throws as it is made (a script read at submit, with a syntax error) is
+// refused, never dropped: the throw rule's drain throws, and the entry is counted as refused, not
+// as dropped. One behind an entry that throws is put back, and the next drain makes it.
+TEST(MovesT, ASpawnEntryThatThrowsIsRefusedAndOneBehindAThrowIsKept) {
+  se::async_scheduler sched; // parse_options{}: a script is read at submit
+  t3_log log;
+  se::execute_options o;
+  o.on_end = log.on_end();
+  auto bad = t3_spawn(5001, "(+ 1", o);
+  bad->placed = log.on_placed();
+  ASSERT_TRUE(sched.post_process(std::move(bad)));
+  EXPECT_THROW(sched.drain_ingress(), std::exception);
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{5001, false}}));
+  ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_NE(std::get<2>(log.ended[0]), "");
+  EXPECT_EQ(sched.move_counters().spawn_refused, 1u);
+  EXPECT_EQ(sched.ingress_counters().throw_dropped, 0u);
+  EXPECT_EQ(sched.live_processes(), 0u);
+
+  ASSERT_TRUE(sched.post_control(
+      -1, query([](se::scheduler_base &) { throw std::runtime_error("the query threw"); })));
+  auto kept = t3_spawn(5002, "(+ 40 2)");
+  kept->placed = log.on_placed();
+  ASSERT_TRUE(sched.post_process(std::move(kept)));
+  EXPECT_THROW(sched.drain_ingress(), std::runtime_error);
+  EXPECT_EQ(log.placed.size(), 1u); // not yet: put back
+  EXPECT_TRUE(sched.has_pending_ingress());
+  sched.drain_ingress();
+  EXPECT_EQ(log.placed.back(), std::make_pair(5002, true));
+  sched.sync_run();
+  EXPECT_EQ(t3_int(sched, 5002), 42);
+}
+
+// An adopt is taken at its own pid, below the target's newest, in order; its rebind hears the
+// target group; it runs to its result there; placed(pid, true); counted; its directory entry (the
+// post's under_lock wrote it, as a move's moves it) names the target.
+TEST(MovesT, AnAdoptIsTakenAtItsPid) {
+  t3_world w;
+  t3_log log;
+  const int pid = w.draw();
+  const int newest = w.b->execute(std::string("(+ 1 2)"));
+  se::process_ptr p = t3_loose(pid, se::frozen_builtins(w.app), "(* 6 7)");
+  se::exec_group *rebound = nullptr;
+  p->rebind = [&](se::exec_group &g) { rebound = &g; };
+  p->inherited_priority = 3; // reset by the adopt
+  auto pp = t3_adopt(std::move(p), w.b.get());
+  pp->under_lock = [&] { w.dir().add(pid, w.b->route(), ""); };
+  pp->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  EXPECT_EQ(w.b->sched().live_processes(), 1u); // an adopt is counted once it is in
+  t3_world::pump(*w.b);
+  EXPECT_EQ(rebound, w.b.get());
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, true}}));
+  EXPECT_TRUE(w.b->sched().check_tables());
+  const std::vector<se::process_info> ps = w.b->sched().list_processes();
+  ASSERT_EQ(ps.size(), 2u);
+  EXPECT_EQ(ps[0].pid, pid);
+  EXPECT_EQ(ps[1].pid, newest);
+  EXPECT_EQ(t3_int(w.b->sched(), pid), 42);
+  EXPECT_EQ(w.b->sched().move_counters().adopted, 1u);
+  ASSERT_TRUE(w.dir().find(pid));
+  EXPECT_EQ(w.dir().find(pid)->group, w.b->route());
+  EXPECT_TRUE(w.b->sched().reap(pid));
+  EXPECT_FALSE(w.dir().find(pid));
+}
+
+// An adopt applied while its owner's gate is closing is killed there as kill kills it (S3-Q10):
+// its end hook runs, placed(pid, false), counted, the gate left; its directory entry goes at its
+// reap.
+TEST(MovesT, AnAdoptAtAClosingGateIsKilled) {
+  t3_world w;
+  t3_log log;
+  const std::shared_ptr<se::detail::owner_gate> gate = w.app.exec_router().owner_gate("doc.g");
+  const int pid = w.draw();
+  se::process_ptr p = t3_loose(pid, se::frozen_builtins(w.app), "(* 6 7)");
+  p->owner = "doc.g";
+  bool rebound = false;
+  p->rebind = [&](se::exec_group &) { rebound = true; };
+  p->on_end = log.on_end();
+  ASSERT_TRUE(gate->enter());
+  auto pp = t3_adopt(std::move(p), w.b.get());
+  pp->gate = gate;
+  pp->under_lock = [&] { w.dir().add(pid, w.b->route(), "doc.g"); };
+  pp->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  gate->close();
+  t3_world::pump(*w.b);
+  EXPECT_FALSE(rebound);
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, false}}));
+  ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_EQ(std::get<1>(log.ended[0]), se::process_status::killed);
+  EXPECT_EQ(std::get<2>(log.ended[0]), "owner_reaped");
+  EXPECT_EQ(w.b->sched().get_process_info(pid)->status, se::process_status::killed);
+  EXPECT_EQ(w.b->sched().move_counters().adopt_killed, 1u);
+  EXPECT_EQ(gate->in_flight(), 0u);
+  EXPECT_EQ(w.b->sched().live_processes(), 0u);
+  EXPECT_TRUE(w.dir().find(pid));
+  EXPECT_TRUE(w.b->sched().reap(pid));
+  EXPECT_FALSE(w.dir().find(pid));
+  gate->reopen();
+}
+
+// An adopt that throws (its rebind, a natural fault) is killed with "internal error", never
+// dropped (the throw rule's drain throws): its end hook runs, placed(pid, false), counted.
+TEST(MovesT, AnAdoptWhoseRebindThrowsIsKilledNotDropped) {
+  t3_world w;
+  t3_log log;
+  const int pid = w.draw();
+  se::process_ptr p = t3_loose(pid, se::frozen_builtins(w.app), "(* 6 7)");
+  p->rebind = [](se::exec_group &) { throw std::runtime_error("rebind failed"); };
+  p->on_end = log.on_end();
+  auto pp = t3_adopt(std::move(p), w.b.get());
+  pp->under_lock = [&] { w.dir().add(pid, w.b->route(), ""); };
+  pp->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  EXPECT_THROW(w.b->sched().drain_ingress(), std::runtime_error);
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, false}}));
+  ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_EQ(std::get<2>(log.ended[0]), "internal error");
+  EXPECT_EQ(w.b->sched().get_exit_error(pid).value_or(""), "internal error");
+  EXPECT_EQ(w.b->sched().move_counters().adopt_killed, 1u);
+  EXPECT_EQ(w.b->sched().ingress_counters().throw_dropped, 0u);
+  EXPECT_EQ(w.b->sched().live_processes(), 0u);
+  EXPECT_TRUE(w.b->sched().check_tables());
+}
+
+// An adopt queued at a group destroyed before it drains is killed by the destructor, as the
+// group's own processes are: its end hook runs, placed(pid, false), and its directory entry
+// (which named the destroyed group) is gone.
+TEST(MovesT, AnAdoptQueuedAtADestroyedGroupIsKilled) {
+  t3_world w;
+  t3_log log;
+  const int pid = w.draw();
+  se::process_ptr p = t3_loose(pid, se::frozen_builtins(w.app), "(* 6 7)");
+  p->rebind = [](se::exec_group &) {};
+  p->on_end = log.on_end();
+  std::weak_ptr<se::process> watch = p;
+  auto pp = t3_adopt(std::move(p), w.b.get());
+  pp->under_lock = [&] { w.dir().add(pid, w.b->route(), ""); };
+  pp->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  w.b.reset();
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, false}}));
+  ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_EQ(std::get<1>(log.ended[0]), se::process_status::killed);
+  EXPECT_EQ(std::get<2>(log.ended[0]), "killed_by_user");
+  EXPECT_FALSE(w.dir().find(pid));
+  EXPECT_TRUE(watch.expired()); // freed with the entry (ASan: nothing leaked)
+}
+
+// The end hook (S3-Q7) runs once on every end, on the ending thread: a finish, a failure, a kill.
+// A fork child gets none of its parent's; a restored process keeps none.
+TEST(MovesT, TheEndHookRunsOnceOnEveryEnd) {
+  se::async_scheduler sched;
+  t3_log log;
+  se::execute_options o;
+  o.on_end = log.on_end();
+  const int done = sched.execute(std::string("(+ 1 2)"), o);
+  const int failed = sched.execute(std::string("zz-unbound"), o);
+  const int killed = sched.execute(std::string("(begin (set i 0) (while #t (set i (+ i 1))))"), o);
+  const int forked = sched.fork(killed);
+  ASSERT_GT(forked, 0);
+  EXPECT_EQ(sched.live_processes(), 4u);
+  for (int i = 0; i < 20; ++i)
+    sched.sync_step();
+  ASSERT_TRUE(sched.kill(killed));
+  ASSERT_TRUE(sched.kill(forked));
+  EXPECT_FALSE(sched.kill(killed));
+  EXPECT_EQ(sched.live_processes(), 0u);
+  std::map<int, std::pair<se::process_status, int>> seen; // pid -> (status, calls)
+  for (const auto &[pid, st, why] : log.ended) {
+    seen[pid].first = st;
+    ++seen[pid].second;
+  }
+  EXPECT_EQ(seen.size(), 3u); // not the fork child
+  EXPECT_EQ(seen[done], std::make_pair(se::process_status::terminated, 1));
+  EXPECT_EQ(seen[failed], std::make_pair(se::process_status::failed, 1));
+  EXPECT_EQ(seen[killed], std::make_pair(se::process_status::killed, 1));
+  EXPECT_EQ(seen.count(forked), 0u);
+
+  se::process_ptr p = t3_loose(0, se::builtins::make_default_environment(), "(+ 1 2)");
+  p->on_end = log.on_end();
+  p->rebind = [](se::exec_group &) {};
+  const int restored = sched.restore(std::move(p));
+  EXPECT_EQ(sched.live_processes(), 1u);
+  sched.sync_run();
+  EXPECT_EQ(t3_int(sched, restored), 3);
+  EXPECT_EQ(log.ended.size(), 3u);
+  EXPECT_EQ(sched.live_processes(), 0u);
+}
+
+} // namespace

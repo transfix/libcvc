@@ -288,6 +288,17 @@ void refuse_control(control_cmd &cmd) noexcept {
 boost::shared_ptr<cvc::state> host_held(cvc::state *node) {
   return boost::shared_ptr<cvc::state>(boost::shared_ptr<cvc::state>(), node);
 }
+
+// Stage 3 (S3-Q7): process::on_end, taken from the process first so it runs once; one that
+// throws is ignored (the end path goes on).
+void run_on_end(process &p) noexcept {
+  try {
+    const std::function<void(const process &)> fn = std::move(p.on_end);
+    p.on_end = nullptr;
+    fn(p);
+  } catch (...) {
+  }
+}
 } // namespace
 
 async_scheduler::~async_scheduler() {
@@ -430,44 +441,15 @@ void async_scheduler::lock_ops_impl::for_each_process(const std::function<void(p
 int async_scheduler::execute(const std::string &script, const execute_options &opts) {
   check_not_in_kernel("async_scheduler::execute");
   verify_pump_owner(*this, "async_scheduler::execute");
-  int pid = draw_pid(pid_source_, next_pid_);
-  process_ptr pp = make_process(); // built in place: no move of its tables
+  const int pid = draw_pid(pid_source_, next_pid_);
+  const submit_settings *set = nullptr;
+  process_ptr pp = make_submitted(pid, opts, set);
   process &proc = *pp;
-  proc.pid = pid;
-  proc.name = opts.name.empty() ? ("proc-" + std::to_string(pid)) : opts.name;
-  proc.status = process_status::ready;
-  proc.priority = opts.priority;
-  proc.uid = opts.uid;
-  proc.gid = opts.gid;
-  proc.root_path = opts.root_path;
-  proc.owner = opts.owner;
-  proc.owner_root = opts.owner_root;
-  // The floor (design 7.2): a host's, explicit, or the submit priority; and what the process
-  // keeps alive (a spawned child's context, td 4.15).
-  proc.priority_floor = opts.priority_floor.value_or(opts.priority);
-  proc.priority_floor_explicit = opts.priority_floor.has_value() && opts.priority_floor_explicit;
-  proc.parent_pid = opts.parent_pid;
-  proc.keep_alive = opts.keep_alive;
-  adopt_account(proc, opts.account); // its frame budget (an Ariadne mount's)
-  proc.max_steps = opts.max_steps;
-  proc.max_time = opts.max_time;
-  proc.max_step_time = opts.max_step_time;
-  proc.max_memory = opts.max_memory;
-  proc.max_messages = opts.max_messages;
-  proc.max_message_bytes = opts.max_message_bytes;
-  if (opts.async_steps_per_cpu_ms && *opts.async_steps_per_cpu_ms >= 0.0)
-    proc.async_steps_per_cpu_ms = opts.async_steps_per_cpu_ms;
-  // No load_settings() here: the tree's settings as of this submission (submit_settings).
-  const submit_settings &set = settings_for_submit();
-  proc.max_alloc_bytes = set.max_alloc_bytes;
-  proc.heap_check_steps = set.heap_check_steps;
-  proc.signal_handlers = opts.signal_handlers;
-  proc.on_complete = opts.on_complete;
-  proc.create_time = std::chrono::steady_clock::now();
-  proc.state = evaluator_.create_state(script, opts.env, set.parse);
-  proc.state.data_step_nodes = set.data_step_nodes;
+  proc.state = evaluator_.create_state(script, opts.env, set->parse);
+  proc.state.data_step_nodes = set->data_step_nodes;
   proc.state.stats.start();
   procs_.insert(std::move(pp));
+  live_count_.fetch_add(1, std::memory_order_relaxed); // live_processes()
   if (router_) // the app's directory, from its creation until its reap (exec_router.h)
     router_->directory().add(pid, route_self_, opts.owner);
   return pid;
@@ -476,7 +458,22 @@ int async_scheduler::execute(const std::string &script, const execute_options &o
 int async_scheduler::execute(const value_t &expr, const execute_options &opts) {
   check_not_in_kernel("async_scheduler::execute");
   verify_pump_owner(*this, "async_scheduler::execute");
-  int pid = draw_pid(pid_source_, next_pid_);
+  const int pid = draw_pid(pid_source_, next_pid_);
+  const submit_settings *set = nullptr;
+  process_ptr pp = make_submitted(pid, opts, set);
+  process &proc = *pp;
+  proc.state = evaluator_.create_state(expr, opts.env);
+  proc.state.data_step_nodes = set->data_step_nodes;
+  proc.state.stats.start();
+  procs_.insert(std::move(pp));
+  live_count_.fetch_add(1, std::memory_order_relaxed); // live_processes()
+  if (router_) // the app's directory, from its creation until its reap (exec_router.h)
+    router_->directory().add(pid, route_self_, opts.owner);
+  return pid;
+}
+
+process_ptr async_scheduler::make_submitted(int pid, const execute_options &opts,
+                                            const submit_settings *&set) {
   process_ptr pp = make_process(); // built in place: no move of its tables
   process &proc = *pp;
   proc.pid = pid;
@@ -504,19 +501,15 @@ int async_scheduler::execute(const value_t &expr, const execute_options &opts) {
   if (opts.async_steps_per_cpu_ms && *opts.async_steps_per_cpu_ms >= 0.0)
     proc.async_steps_per_cpu_ms = opts.async_steps_per_cpu_ms;
   // No load_settings() here: the tree's settings as of this submission (submit_settings).
-  const submit_settings &set = settings_for_submit();
-  proc.max_alloc_bytes = set.max_alloc_bytes;
-  proc.heap_check_steps = set.heap_check_steps;
+  set = &settings_for_submit();
+  proc.max_alloc_bytes = set->max_alloc_bytes;
+  proc.heap_check_steps = set->heap_check_steps;
   proc.signal_handlers = opts.signal_handlers;
   proc.on_complete = opts.on_complete;
+  proc.rebind = opts.rebind; // Stage 3: movable (S3-Q5)
+  proc.on_end = opts.on_end; // Stage 3: its end hook (S3-Q7)
   proc.create_time = std::chrono::steady_clock::now();
-  proc.state = evaluator_.create_state(expr, opts.env);
-  proc.state.data_step_nodes = set.data_step_nodes;
-  proc.state.stats.start();
-  procs_.insert(std::move(pp));
-  if (router_) // the app's directory, from its creation until its reap (exec_router.h)
-    router_->directory().add(pid, route_self_, opts.owner);
-  return pid;
+  return pp;
 }
 
 const async_scheduler::submit_settings &async_scheduler::settings_for_submit() {
@@ -1997,6 +1990,11 @@ int async_scheduler::restore(process_ptr proc) {
   proc->lock_expired_pending = false;
   proc->inherited_priority = INT_MAX;
   proc->create_time = std::chrono::steady_clock::now();
+  // Nor its hooks (Stage 3): a restored process is not movable, and no end hook follows it.
+  proc->rebind = nullptr;
+  proc->on_end = nullptr;
+  if (!is_finished(proc->status))
+    live_count_.fetch_add(1, std::memory_order_relaxed); // live_processes()
   const process_ptr &added = procs_.insert(std::move(proc));
   if (router_) // the app's directory, from its creation until its reap (exec_router.h)
     router_->directory().add(pid, route_self_, added->owner);
@@ -2233,6 +2231,8 @@ void async_scheduler::check_limits(process &proc, clock::time_point now) {
 // ---------------------------------------------------------------------------
 
 void async_scheduler::terminate_process(process &proc, value_t result) {
+  if (!is_finished(proc.status))
+    live_count_.fetch_sub(1, std::memory_order_relaxed); // live_processes()
   procs_.set_status(proc, process_status::terminated);
   // Its locks go before on_complete runs (design 5.6); a hold left now is a leak, counted.
   if (const detail::lock_test_hooks *hooks = home_ ? home_->manager().test_hooks() : nullptr;
@@ -2242,6 +2242,8 @@ void async_scheduler::terminate_process(process &proc, value_t result) {
     home_->process_ended(proc, false);
   proc.exit_code = std::move(result);
   proc.state.stats.mark_complete();
+  if (proc.on_end) // Stage 3 (S3-Q7): every end, after the lock end
+    run_on_end(proc);
   if (proc.on_complete) {
     proc.on_complete(proc.exit_code);
   }
@@ -2264,11 +2266,14 @@ void async_scheduler::kill_process(process &proc, const std::string &reason) {
   // the process meanwhile: that stands.
   process *const p = procs_.find(pid);
   if (p && !is_finished(p->status)) {
+    live_count_.fetch_sub(1, std::memory_order_relaxed); // live_processes()
     procs_.set_status(*p, process_status::killed);
     if (p->locks && home_)
       home_->process_ended(*p, true); // a kill or a budget: the sections it was in are abandoned
     p->exit_error = reason;
     p->state.stats.mark_complete();
+    if (p->on_end) // Stage 3 (S3-Q7): every end, after the lock end
+      run_on_end(*p);
     release_if_idle(*p);
   }
   // A killed process waiting on a key homed elsewhere unsubscribes there (S2b.4; a group's
@@ -2280,6 +2285,8 @@ void async_scheduler::kill_process(process &proc, const std::string &reason) {
 }
 
 void async_scheduler::fail_process(process &proc, value_t exc, std::exception_ptr original) {
+  if (!is_finished(proc.status))
+    live_count_.fetch_sub(1, std::memory_order_relaxed); // live_processes()
   procs_.set_status(proc, process_status::failed);
   if (proc.locks && home_)
     home_->process_ended(proc, true);
@@ -2287,6 +2294,8 @@ void async_scheduler::fail_process(process &proc, value_t exc, std::exception_pt
   proc.exit_exception = std::move(exc);
   proc.exit_original = std::move(original);
   proc.state.stats.mark_complete();
+  if (proc.on_end) // Stage 3 (S3-Q7): every end, after the lock end
+    run_on_end(proc);
   release_if_idle(proc);
 }
 
@@ -2431,6 +2440,7 @@ int async_scheduler::fork(int pid) {
   child->create_time = std::chrono::steady_clock::now();
   child->parent_pid = pid;
   child->keep_alive = parent.keep_alive; // it shares the parent's context (td 4.15)
+  // Not its rebind or on_end (Stage 3, S3-Q5): a fork child shares its frames, so never moves.
 
   child->state.root_expr = parent.state.root_expr;
   child->state.result = parent.state.result;
@@ -2465,6 +2475,7 @@ int async_scheduler::fork(int pid) {
   child->state.result = value_t(static_cast<int64_t>(0));
 
   procs_.insert(std::move(child));
+  live_count_.fetch_add(1, std::memory_order_relaxed); // live_processes()
   if (router_) // the app's directory, from its creation until its reap (exec_router.h)
     router_->directory().add(child_pid, route_self_, parent.owner);
   return child_pid;
@@ -2939,10 +2950,49 @@ scheduler_stats async_scheduler::get_stats() const {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 3: posted processes and moves (S3a; async_scheduler.h's rules). S3a.0's stubs: nothing
-// posts a process (post_process refuses every one) and every move is refused, so behaviour is
-// today's. T writes them in S3a.3 and S3a.4.
+// Stage 3: posted processes and moves (S3a; async_scheduler.h's rules). Until something posts a
+// process or a move (S3b), none of it runs.
 // ---------------------------------------------------------------------------
+
+namespace {
+
+// posted_process::placed, once (taken first); one that throws is ignored.
+void call_placed(posted_process &pp, int pid, bool created) noexcept {
+  if (!pp.placed)
+    return;
+  try {
+    const std::function<void(int, bool)> fn = std::move(pp.placed);
+    pp.placed = nullptr;
+    fn(pid, created);
+  } catch (...) {
+  }
+}
+
+// The owner's gate the poster entered, left once.
+void leave_gate(posted_process &pp) noexcept {
+  if (pp.gate) {
+    pp.gate->leave();
+    pp.gate.reset();
+  }
+}
+
+// The message of the exception being handled, for a spawn entry that threw ("internal error" for
+// one that is no std::exception).
+std::string current_what() noexcept {
+  try {
+    if (const std::exception_ptr e = std::current_exception())
+      std::rethrow_exception(e);
+  } catch (const std::exception &x) {
+    try {
+      return x.what();
+    } catch (...) {
+    }
+  } catch (...) {
+  }
+  return "internal error";
+}
+
+} // namespace
 
 std::string to_string(move_refusal r) {
   switch (r) {
@@ -2989,8 +3039,31 @@ std::string to_string(move_refusal r) {
 }
 
 bool async_scheduler::post_process(std::unique_ptr<posted_process> pp) {
-  (void)pp;
-  return false;
+  // Any thread. Taken by value, so a refused entry goes with this call: a move's detach, which
+  // must keep its process, posts through push_process instead.
+  return pp && push_process(pp);
+}
+
+bool async_scheduler::push_process(posted_process_box &pp, detail::lock_home *rekey_from) {
+  // Under the ingress mutex: open (not routed out, not being destroyed), room for the entry, then
+  // a holder's rekey (S3c) and the entry's under_lock (a move's directory move), then the push, so
+  // a control posted once the directory moved queues behind it. Never capped; notified under the
+  // lock, as post_control is.
+  std::lock_guard<std::mutex> lock(ingress_mutex_);
+  if (destroying_ || routed_out_)
+    return false;
+  if (ingress_.size() == ingress_.capacity()) // the push can't fail once under_lock ran
+    ingress_.reserve(std::max<std::size_t>(16, 2 * ingress_.capacity()));
+  if (rekey_from && (!home_ || !rekey_from->rekey_for_move(*pp->p, *home_)))
+    return false;
+  if (pp->under_lock)
+    pp->under_lock();
+  if (pp->what == posted_process::kind::spawn) // placement's load from now on (live_processes)
+    live_count_.fetch_add(1, std::memory_order_relaxed);
+  ingress_.emplace_back(std::in_place_type<posted_process_box>, std::move(pp));
+  ingress_pending_.store(true, std::memory_order_seq_cst);
+  notify_work();
+  return true;
 }
 
 std::size_t async_scheduler::live_processes() const noexcept {
@@ -3048,13 +3121,193 @@ async_scheduler::move_stats async_scheduler::move_counters() const noexcept {
   return m;
 }
 
-void async_scheduler::apply_process(posted_process_box &pp) { refuse_process(pp); }
+void async_scheduler::apply_process(posted_process_box &pp) {
+  // Routed out (leave_router's step 2d kept it for the destructor): a teardown's kills may have
+  // run already, so it is refused now as the destructor would refuse it.
+  if (routed_out_) {
+    refuse_process(pp);
+    return;
+  }
+  if (pp->what == posted_process::kind::spawn)
+    apply_spawn(*pp);
+  else
+    adopt(*pp);
+}
 
-void async_scheduler::process_threw(posted_process_box &pp) noexcept { refuse_process(pp); }
+void async_scheduler::apply_spawn(posted_process &pp) {
+  // A spawn entry (S3-Q4): the child with the pid its poster drew, which wrote its directory entry
+  // too, made as execute makes one, at its pid's place in the run queue.
+  if (pp.gate && pp.gate->closing()) {
+    refuse_spawn(pp, "owner_reaped"); // pool.kill_owner's rounds are on (S3-Q10)
+    return;
+  }
+  const submit_settings *set = nullptr;
+  process_ptr child = make_submitted(pp.pid, pp.opts, set);
+  process &proc = *child;
+  proc.state = evaluator_.create_state(pp.script, pp.opts.env, set->parse);
+  proc.state.data_step_nodes = set->data_step_nodes;
+  proc.state.stats.start();
+  // CVC_EXEC_VERIFY (S3-Q15): a movable child is isolated as it is made.
+  if (proc.rebind && verifies_pump_owner()) {
+    const process *const members[] = {&proc};
+    const isolation_report r = check_isolated(members);
+    if (!r) {
+      std::fprintf(stderr, "spawn entry: movable child %d is not isolated: %s\n", proc.pid,
+                   r.message().c_str());
+      std::abort();
+    }
+  }
+  procs_.insert_ordered(child, &rr_index_); // live already: counted at the post
+  move_counts_.spawned.fetch_add(1, std::memory_order_relaxed);
+  call_placed(pp, pp.pid, true);
+  leave_gate(pp);
+}
 
-void async_scheduler::refuse_process(posted_process_box &pp) noexcept {
-  // Unreachable at S3a.0 (post_process takes nothing).
-  (void)pp;
+void async_scheduler::refuse_spawn(posted_process &pp, const std::string &reason) noexcept {
+  if (router_)
+    router_->directory().remove(pp.pid); // the poster wrote it
+  live_count_.fetch_sub(1, std::memory_order_relaxed);
+  if (pp.opts.on_end) {
+    // The end hook hears of a child that never ran: a stand-in, ended killed with `reason`.
+    try {
+      process stand_in;
+      stand_in.pid = pp.pid;
+      stand_in.name = pp.opts.name.empty() ? "proc-" + std::to_string(pp.pid) : pp.opts.name;
+      stand_in.owner = pp.opts.owner;
+      stand_in.parent_pid = pp.opts.parent_pid;
+      stand_in.status = process_status::killed;
+      stand_in.exit_error = reason;
+      stand_in.on_end = std::move(pp.opts.on_end);
+      run_on_end(stand_in);
+    } catch (...) {
+    }
+  }
+  move_counts_.spawn_refused.fetch_add(1, std::memory_order_relaxed);
+  call_placed(pp, pp.pid, false);
+  leave_gate(pp);
+}
+
+void async_scheduler::adopt(posted_process &pp) {
+  // A move's adopt (S3-Q7), in this scheduler's drain. Nothing is charged: no step.
+  const process_ptr p = pp.p; // held across: a throw before the insert leaves it in the entry
+  process &proc = *p;
+  const int pid = proc.pid;
+  pp.pid = pid;
+  cycle_registry &registry = *evaluator_.context().registry;
+  // The allocating steps first: room for its account's note (the insert makes room for itself).
+  if (proc.account && accounts_.size() == accounts_.capacity())
+    accounts_.reserve(std::max<std::size_t>(4, 2 * accounts_.capacity()));
+  const bool closing = pp.gate && pp.gate->closing();
+  proc.inherited_priority = INT_MAX; // before the insert: its level is its own priority's
+  procs_.insert_ordered(p, &rr_index_);
+  pp.p.reset(); // in the table: a throw from here on kills it there (process_threw)
+  live_count_.fetch_add(1, std::memory_order_relaxed);
+  adopt_account(proc, proc.account);
+  retrack(registry, std::move(pp.tracking));
+  forget_moved(pid); // back here: nothing to forward for it
+  if (closing) {
+    // Its owner's gate closed meanwhile (pool.kill_owner): killed here as kill kills it (on_end
+    // included). Its directory entry, which names this group since the post, goes at its reap.
+    kill_process(proc, "owner_reaped");
+    move_counts_.adopt_killed.fetch_add(1, std::memory_order_relaxed);
+    call_placed(pp, pid, false);
+    leave_gate(pp);
+    return;
+  }
+  if (pp.to && proc.rebind)
+    proc.rebind(*pp.to); // its context follows it (S3-Q5)
+  // A holder in a priority home (S3c; dead while lock_home::moves_holders() is false): the
+  // inherited priority its rekeyed record has here (protocol 9).
+  if (home_ && home_->applies_priorities() && detail::lock_home::holds_locks(proc))
+    home_->apply_post(detail::lock_post{detail::lock_post::kind::relevel, pid, 0});
+  move_counts_.adopted.fetch_add(1, std::memory_order_relaxed);
+  call_placed(pp, pid, true);
+  leave_gate(pp);
+}
+
+void async_scheduler::process_threw(posted_process_box &box) noexcept {
+  // The throw rule for a posted process: never dropped.
+  posted_process &pp = *box;
+  if (process *const p = procs_.find(pp.pid); p && !pp.p) {
+    // In the table (an adopt whose rebind threw, say): killed there as kill kills it, unless it
+    // ended already (a kill that threw has still killed it).
+    if (!is_finished(p->status)) {
+      try {
+        kill_process(*p, "internal error");
+      } catch (...) {
+      }
+    }
+    (pp.what == posted_process::kind::spawn ? move_counts_.spawn_refused
+                                            : move_counts_.adopt_killed)
+        .fetch_add(1, std::memory_order_relaxed);
+    call_placed(pp, pp.pid, false);
+    leave_gate(pp);
+  } else if (pp.what == posted_process::kind::spawn) {
+    refuse_spawn(pp, current_what()); // never made: its script's error, say
+  } else if (pp.p) {
+    kill_unadopted(pp, "internal error");
+  }
+}
+
+void async_scheduler::refuse_process(posted_process_box &box) noexcept {
+  // The destructor's (the target destroyed with it queued: as its own processes, killed by the
+  // teardown), a routed-out apply's, and requeue_ingress's with no memory.
+  if (!box)
+    return;
+  posted_process &pp = *box;
+  const char *const reason = destroying_ || routed_out_ ? "killed_by_user" : "internal error";
+  if (pp.what == posted_process::kind::spawn)
+    refuse_spawn(pp, reason);
+  else if (pp.p)
+    kill_unadopted(pp, reason);
+}
+
+void async_scheduler::kill_unadopted(posted_process &pp, const char *reason) noexcept {
+  process &p = *pp.p;
+  const int pid = p.pid;
+  // Its objects tracked here, so this registry collects what it leaked (its deleter, at the
+  // latest).
+  cycle_registry *registry = nullptr;
+  try {
+    registry = evaluator_.context().registry;
+    retrack(*registry, std::move(pp.tracking));
+  } catch (...) {
+  }
+  // Its lock mirror: a record rekeyed to this home (S3c) ends here with abandon; once the home is
+  // gone (the destructor), its detach_home has ended it.
+  if (p.locks && home_) {
+    try {
+      home_->process_ended(p, true);
+    } catch (...) {
+    }
+  }
+  if (p.locks) {
+    p.locks->holds.clear();
+    p.locks->ticket.reset();
+  }
+  p.lock_waiting = false;
+  p.lock_deadline.reset();
+  p.lock_expired_pending = false;
+  p.inherited_priority = INT_MAX;
+  p.status = process_status::killed;
+  try {
+    p.exit_error = reason;
+  } catch (...) {
+  }
+  p.state.stats.mark_complete();
+  if (router_)
+    router_->directory().remove(pid); // it named this group since the post
+  if (p.on_end)
+    run_on_end(p);
+  if (registry) {
+    try {
+      note_process_exit(*registry);
+    } catch (...) {
+    }
+  }
+  move_counts_.adopt_killed.fetch_add(1, std::memory_order_relaxed);
+  call_placed(pp, pid, false);
+  leave_gate(pp);
 }
 
 bool async_scheduler::apply_move(int pid, const move_order &order) {
@@ -3069,6 +3322,22 @@ move_refusal async_scheduler::detach(int pid, const move_order &order) {
   return can_move(pid);
 }
 
-void async_scheduler::adopt(posted_process &pp) { (void)pp; }
+void async_scheduler::note_moved(int pid, const group_ref &to) {
+  // The last 4096 moved pids (S3-Q7): an older poster's control is refused as an unknown pid.
+  if (moved_to_.insert_or_assign(pid, to).second)
+    moved_order_.push_back(pid);
+  while (moved_order_.size() > 4096) {
+    moved_to_.erase(moved_order_.front());
+    moved_order_.pop_front();
+  }
+}
+
+void async_scheduler::forget_moved(int pid) noexcept {
+  if (moved_to_.empty() || moved_to_.erase(pid) == 0)
+    return;
+  const auto it = std::find(moved_order_.begin(), moved_order_.end(), pid);
+  if (it != moved_order_.end())
+    moved_order_.erase(it);
+}
 
 } // namespace cvc::state_exec
