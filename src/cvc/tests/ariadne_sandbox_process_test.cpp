@@ -314,7 +314,84 @@ TEST(AriSandboxWire, AFrameLargerThan4MiBOrWithNoKindIsRefused) {
                std::length_error);
 }
 
+// 4.10's framing is apart from the body codec, so SH17b can put Frame bodies in the same framing;
+// the codec decodes strictly, naming what it refuses.
+TEST(AriSandboxWire, TheFramingIsApartFromTheBodyCodec) {
+  const std::string framed = ca::frame_sandbox_body("abc");
+  ASSERT_EQ(framed.size(), 7u);
+  EXPECT_EQ(framed.substr(0, 4), std::string("\x03\x00\x00\x00", 4));
+  std::string buf = framed + ca::frame_sandbox_body(std::string("\x00\xff", 2));
+  std::vector<std::string> bodies;
+  ca::take_sandbox_bodies(buf, bodies);
+  ASSERT_EQ(bodies.size(), 2u);
+  EXPECT_EQ(bodies[0], "abc");
+  EXPECT_EQ(bodies[1], std::string("\x00\xff", 2));
+  EXPECT_TRUE(buf.empty());
+  EXPECT_EQ(ca::sandbox_kind(ca::decode_sandbox_body(ca::encode_sandbox_body(msg("pong")))),
+            "pong");
+  const auto refusal = [](const std::string &body) {
+    try {
+      ca::decode_sandbox_body(body);
+    } catch (const std::runtime_error &e) {
+      return std::string(e.what());
+    }
+    return std::string();
+  };
+  EXPECT_EQ(refusal(ca::encode_sandbox_body(se::value_t("hello"))), "a frame that is not a map");
+  EXPECT_EQ(refusal(ca::encode_sandbox_body(se::make_list({msg("hello")}))),
+            "a frame that is not a map");
+  EXPECT_EQ(refusal(ca::encode_sandbox_body(se::make_dict({{"x", se::value_t("y")}}))),
+            "a frame with no kind");
+  EXPECT_TRUE(contains(refusal("abc"), "a frame that is not CBOR")) << "trailing bytes";
+  std::string deep(se::kMaxCborDepth + 6, '\x81'); // arrays of one, nested past the limit
+  deep += '\xf6';
+  EXPECT_TRUE(contains(refusal(deep), "a frame that is not CBOR")) << refusal(deep);
+  for (const char *k : {"hello", "ping", "pong", "close"})
+    EXPECT_TRUE(ca::sandbox_kind_taken(k)) << k;
+  EXPECT_FALSE(ca::sandbox_kind_taken("teleport"));
+  EXPECT_FALSE(ca::sandbox_kind_taken("test.crash"));
+}
+
 // ---- the process -------------------------------------------------------------------------
+
+// 4.10: the shell takes hello, ping, pong and close from it, and answers its ping. Any other kind,
+// a body that is not a map, or a map with no kind closes the pipe: it is killed, the frame named.
+TEST(AriSandbox, AnUnlistedKindOrABodyThatIsNotAMapClosesThePipe) {
+  ca::SandboxLauncher launcher(test_options());
+  const auto send = [](ca::SandboxProcess &p, se::value_t body) {
+    return p.send(se::make_dict({{"k", se::value_t("test.send")}, {"body", std::move(body)}}));
+  };
+  {
+    const auto p = launcher.start("listed");
+    ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+    ASSERT_TRUE(send(
+        *p, se::make_dict({{"k", se::value_t("ping")}, {"seq", se::value_t(std::int64_t{7})}})));
+    ASSERT_TRUE(send(*p, msg("close")));
+    std::this_thread::sleep_for(300ms);
+    EXPECT_TRUE(p->ping(10.0)) << "its ping and its close are taken";
+    EXPECT_EQ(p->state(), ca::SandboxState::running) << p->reason();
+  }
+  struct Case {
+    const char *app;
+    se::value_t body;
+    const char *reason;
+  };
+  const std::vector<Case> cases = {
+      {"unlisted", msg("teleport"), "killed: it sent a frame the shell does not take (teleport)"},
+      {"text", se::value_t("hello"), "killed: it sent a frame that is not a map"},
+      {"list", se::make_list({msg("hello")}), "killed: it sent a frame that is not a map"},
+      {"kindless", se::make_dict({{"x", se::value_t("y")}}),
+       "killed: it sent a frame with no kind"},
+  };
+  for (const Case &c : cases) {
+    const auto p = launcher.start(c.app);
+    ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << c.app << ": " << p->reason();
+    ASSERT_TRUE(send(*p, c.body)) << c.app;
+    ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0)) << c.app;
+    EXPECT_EQ(p->reason(), c.reason) << c.app;
+    EXPECT_FALSE(p->stopped_by_shell()) << c.app;
+  }
+}
 
 TEST(AriSandbox, ItStartsAndAnswers) {
   ASSERT_TRUE(std::filesystem::exists(test_binary())) << test_binary();

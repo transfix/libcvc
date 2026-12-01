@@ -35,10 +35,13 @@
 //   - at most max_processes at once (16, SH17-Q19); the next is refused, naming the limit.
 // No OS confinement yet (SH17e), and nothing of a document runs in it yet (SH17c).
 //
-// The wire (4.10): each frame is a 4-byte little-endian length, then its bytes, at most 4 MiB; a
-// longer one stops the process. In SH17a a frame's bytes are one CBOR map (value_cbor.h) whose "k"
-// names its kind: hello (child to shell), ping, pong, close. SH17b carries the state transport's
-// frames in the same framing.
+// The wire (4.10), in two layers. The framing: each frame is a 4-byte little-endian length, then
+// its body, at most 4 MiB; a longer one stops the process. The body codec, apart from it: in SH17a
+// one CBOR map (value_cbor.h, decoded strictly, with its depth limit) whose "k" names its kind. The
+// shell takes hello, ping, pong and close from the child; any other kind, or a body that is not
+// such a map, stops it, as 4.10 does for an unlisted Frame kind. SH17b replaces the body codec
+// with the state transport's protobuf Frame (Joe, 2026-12-01: "Keep Frame, need protobuf") and
+// keeps the framing.
 //
 // No state is static: a launcher is an object its owner keeps (Runtime::Impl, one per shell).
 #ifndef CVC_ARIADNE_SANDBOX_PROCESS_H
@@ -50,6 +53,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cvc::ariadne {
@@ -69,12 +73,22 @@ std::string sandbox_build_id();
 // own added).
 std::vector<std::string> sandbox_capabilities();
 
-// One frame: the length, then the CBOR of `msg` (a dict with a string "k").
+// The body codec, the seam SH17b replaces: a message's body, and the message a body holds. The
+// decode throws std::runtime_error, naming it, for a body that is not CBOR (decode_cbor's own
+// checks, kMaxCborDepth among them), not a map, or a map with no string "k".
+std::string encode_sandbox_body(const cvc::state_exec::value_t &msg);
+cvc::state_exec::value_t decode_sandbox_body(std::string_view body);
+// The framing: a body with its length before it (std::length_error past kSandboxFrameMax), and
+// every whole frame's body taken off the front of `buf` (std::runtime_error, naming it, for a
+// length past kSandboxFrameMax, read before the rest of the frame arrives).
+std::string frame_sandbox_body(std::string_view body);
+void take_sandbox_bodies(std::string &buf, std::vector<std::string> &out);
+// Both layers: one message framed, and every whole frame's message taken off `buf` (the errors of
+// both).
 std::string encode_sandbox_frame(const cvc::state_exec::value_t &msg);
-// Takes every whole frame off the front of `buf` and appends its message to `out`. Throws
-// std::runtime_error, naming it, for a frame longer than kSandboxFrameMax or one that is not a
-// CBOR dict with a string "k".
 void take_sandbox_frames(std::string &buf, std::vector<cvc::state_exec::value_t> &out);
+// The kinds the shell takes from a sandbox process.
+bool sandbox_kind_taken(const std::string &kind);
 // A message's field (nil when absent or `msg` is not a dict), and its kind ("" for none).
 cvc::state_exec::value_t sandbox_field(const cvc::state_exec::value_t &msg, const std::string &key);
 std::string sandbox_kind(const cvc::state_exec::value_t &msg);

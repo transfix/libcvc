@@ -1213,7 +1213,7 @@ SH6 own, with the same rule.
 | SH17f | 5-7, after section 6 |
 | SH17g | 2-3 |
 
-### 5.1 SH17a as built
+### 5.1 As built in SH17a
 
 **Where it is.**
 
@@ -1244,22 +1244,33 @@ SH6 own, with the same rule.
   application's lifecycle (start, Hello, ping, close, crash and hang detection, the limit), not
   isolation.
 
-**The wire.** SH17a uses 4.10's framing: a 4-byte little-endian length, then the frame's bytes.
-A frame over 4 MiB, a frame that is not a CBOR map with a kind, or a kind the shell does not take
-kills the process with the reason. Each frame's body is a CBOR map (`value_cbor.h`), not a
-protobuf `Frame`: the generated `Frame` messages are compiled only with gRPC or WS on, and neither
-is in a default build. The kinds are:
+**The wire: a deviation from 4.10, agreed with the coordinating session.** 4.10 says the pipe
+carries the state transport's protobuf `Frame`. The generated `Frame` messages are compiled only
+with `CVC_ENABLE_GRPC` or `CVC_ENABLE_WS`, and both are off by default. So SH17a keeps 4.10's
+framing but puts CBOR bodies in it, which adds no protobuf requirement. The wire has two layers:
 
-- `hello`, from the child: `protocol` (1), `build`, `caps`, `app`, `pid_base`, and `warm_pid`, the
-  pid its warm-up drew;
-- `ping` and `pong`, each with a `seq`;
-- `close`.
+- **The framing** (`frame_sandbox_body`, `take_sandbox_bodies`): a 4-byte little-endian length,
+  then the body. A length over 4 MiB kills the process, refused from the length alone.
+- **The body codec** (`encode_sandbox_body`, `decode_sandbox_body`): one CBOR map
+  (`value_cbor.h`), decoded strictly, with `decode_cbor`'s depth limit, one item and no trailing
+  bytes. Its `"k"` names the kind. A body that is not CBOR, not a map, or a map with no kind kills
+  the process, named.
+- **The kinds the shell takes** from the child, matching 4.10's `Hello` field for field:
+  - `hello`: `protocol` (4.10's version, 1), `build` (the build id), `caps` (the capabilities) and
+    `app` (the application id), plus `pid_base` and `warm_pid`, the pid its warm-up drew;
+  - `ping` and `pong`, each with a `seq`. The shell answers the child's own ping;
+  - `close`, the child leaving.
 
-`encode_sandbox_frame` and `take_sandbox_frames` are the codec seam. Joe decided on 2026-12-01 to
-keep `Frame` (SH17-Q7 stands; the libcvc workstream records it), so SH17b replaces these CBOR
-bodies with `Frame`. ari-sandbox and `state_transport_pipe` then build only where protobuf is
-found, and a build without it runs sandboxed documents in process, badged *not isolated*
-(SH17-Q9).
+  Any other kind, or one of these before Hello, kills the process as 4.10 does for an unlisted
+  `Frame` kind. `AriSandbox.AnUnlistedKindOrABodyThatIsNotAMapClosesThePipe` tests it.
+
+**SH17b settles the wire.** Joe decided it on 2026-12-01, in the coordinating session: "Keep Frame,
+need protobuf". SH17-Q7 stands: the pipe carries the protobuf `Frame`, and SH17 requires protobuf.
+SH17b replaces the CBOR bodies with `Frame` (state, `Hello`, `Ping` and `Pong`) behind the same body
+codec, keeping the framing, the launcher and what the tests assert. It also gates the build:
+ari-sandbox and `state_transport_pipe` build only where protobuf is found. A build without it runs
+sandboxed documents in process, badged *not isolated* (SH17-Q9's fallback). SH17a adds no such
+gate.
 
 **The build id** is libcvc's version, the commit it was configured at and the compiler, for
 example `4.0.12+ed10031b9a3c.MSVC-19.44.35207.1`. It is generated into `cvc/ariadne/sandbox_build.h`,

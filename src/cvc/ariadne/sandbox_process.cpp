@@ -88,8 +88,28 @@ std::vector<std::string> sandbox_capabilities() {
   return {"state_exec"};
 }
 
-std::string encode_sandbox_frame(const se::value_t &msg) {
-  const std::string body = se::encode_cbor(msg);
+// The body codec (SH17a's CBOR; SH17b's Frame in its place).
+
+std::string encode_sandbox_body(const se::value_t &msg) { return se::encode_cbor(msg); }
+
+se::value_t decode_sandbox_body(std::string_view body) {
+  se::value_t v;
+  try {
+    v = se::decode_cbor(body); // strict: one item, no trailing bytes, at most kMaxCborDepth deep
+  } catch (const std::exception &e) {
+    throw std::runtime_error(std::string("a frame that is not CBOR (") + e.what() + ")");
+  }
+  const auto *d = std::get_if<se::dict_ptr>(&v.v);
+  if (!d || !*d)
+    throw std::runtime_error("a frame that is not a map");
+  if (sandbox_kind(v).empty())
+    throw std::runtime_error("a frame with no kind");
+  return v;
+}
+
+// The framing, whatever the bodies are.
+
+std::string frame_sandbox_body(std::string_view body) {
   if (body.size() > kSandboxFrameMax)
     throw std::length_error("a sandbox frame of " + std::to_string(body.size()) +
                             " bytes is larger than 4 MiB");
@@ -102,7 +122,7 @@ std::string encode_sandbox_frame(const se::value_t &msg) {
   return out;
 }
 
-void take_sandbox_frames(std::string &buf, std::vector<se::value_t> &out) {
+void take_sandbox_bodies(std::string &buf, std::vector<std::string> &out) {
   std::size_t at = 0;
   while (buf.size() - at >= 4) {
     std::uint32_t n = 0;
@@ -112,18 +132,25 @@ void take_sandbox_frames(std::string &buf, std::vector<se::value_t> &out) {
       throw std::runtime_error("a frame larger than 4 MiB (" + std::to_string(n) + " bytes)");
     if (buf.size() - at - 4 < n)
       break;
-    se::value_t v;
-    try {
-      v = se::decode_cbor(std::string_view(buf).substr(at + 4, n));
-    } catch (const std::exception &e) {
-      throw std::runtime_error(std::string("a frame that is not CBOR (") + e.what() + ")");
-    }
-    if (sandbox_kind(v).empty())
-      throw std::runtime_error("a frame with no kind");
-    out.push_back(std::move(v));
+    out.emplace_back(buf, at + 4, n);
     at += 4 + n;
   }
   buf.erase(0, at);
+}
+
+std::string encode_sandbox_frame(const se::value_t &msg) {
+  return frame_sandbox_body(encode_sandbox_body(msg));
+}
+
+void take_sandbox_frames(std::string &buf, std::vector<se::value_t> &out) {
+  std::vector<std::string> bodies;
+  take_sandbox_bodies(buf, bodies);
+  for (const std::string &b : bodies)
+    out.push_back(decode_sandbox_body(b));
+}
+
+bool sandbox_kind_taken(const std::string &kind) {
+  return kind == "hello" || kind == "ping" || kind == "pong" || kind == "close";
 }
 
 se::value_t sandbox_field(const se::value_t &msg, const std::string &key) {
@@ -344,7 +371,8 @@ struct SandboxProcess::Impl {
 
 void SandboxProcess::Impl::on_message(const se::value_t &msg) {
   const std::string k = sandbox_kind(msg);
-  bool wake_it = false;
+  bool wake_it = false, answer = false;
+  se::value_t their_seq;
   {
     std::lock_guard<std::mutex> l(mu);
     if (k == "hello") {
@@ -383,14 +411,21 @@ void SandboxProcess::Impl::on_message(const se::value_t &msg) {
       pong_seq = std::max(pong_seq, seq);
       awaiting = false;
       responding = true;
+    } else if (k == "ping" && state == SandboxState::running) {
+      answer = true; // its own liveness check: pong, with its seq
+      their_seq = sandbox_field(msg, "seq");
+    } else if (k == "close" && state == SandboxState::running) {
+      // It is ending on its own: its exit, which follows, says why.
     } else {
-      // 4.10 a kind the wire does not list (or one before Hello) stops it.
+      // 4.10 a kind the wire does not list, or a listed one before Hello, stops it.
       ask_kill("killed: it sent a frame the shell does not take (" +
-               (k.empty() ? std::string("no kind") : k) + ")");
+               (sandbox_kind_taken(k) ? k + " before Hello" : k) + ")");
       wake_it = true;
     }
   }
   cv.notify_all();
+  if (answer)
+    enqueue(encode_sandbox_frame(se::make_dict({{"k", se::value_t("pong")}, {"seq", their_seq}})));
   if (wake_it)
     wake();
 }

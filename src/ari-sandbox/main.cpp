@@ -27,6 +27,7 @@
 //   --test-print N                 write N lines to stdout and to stderr before Hello
 //   {k: test.crash}                crash
 //   {k: test.stop_reading}         stop reading its pipe (and answering)
+//   {k: test.send, body: V}        send a frame whose body is V, whatever V is
 //   {k: test.exit, code: N}        exit with N
 
 #include <atomic>
@@ -270,6 +271,10 @@ int main(int argc, char **argv) {
       } else if (k == "test.stop_reading") {
         for (;;)
           std::this_thread::sleep_for(std::chrono::hours(1));
+      } else if (k == "test.send") { // a frame of its own making, whatever its body
+        if (!pipe.write(
+                ca::frame_sandbox_body(ca::encode_sandbox_body(ca::sandbox_field(m, "body")))))
+          return 1;
       } else if (k == "test.exit") {
         const se::value_t code = ca::sandbox_field(m, "code");
         const auto *c = std::get_if<std::int64_t>(&code.v);
