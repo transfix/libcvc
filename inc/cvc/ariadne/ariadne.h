@@ -595,6 +595,29 @@ public:
     bool hold = false;
   };
   bool scene_mounts(std::vector<SceneMount> &out) const;
+  // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16): what an application keeps across runs, found again
+  // by who it runs as and what it runs. Every key is absolute.
+  struct KeptApp {
+    std::string principal; // who it runs as (local, file:<dir>, remote:<origin>), as it opens
+    std::string uri;       // its entry's document, made absolute against its slot's base
+    std::string scope;     // its sub-prefix (<slot's scope>.includes.<as>)
+    std::string entry;     // its mounts: entry (<slot key>.<as>), where its budget.* is
+    std::string answers;   // <prefix>.ariadne.grants.<key>: its answers, remember beside them (4.5)
+    // The keys its settings pages bind or edit (4.14: a widget's bind:, a page's root:), under
+    // its scope. Empty before its document is loaded.
+    std::vector<std::string> pages;
+    // Set in the call made after its state: seeds are written, just before its init: runs (the
+    // first time it opens in a run): what it kept goes over the seeds.
+    bool seeded = false;
+  };
+  // The open applications (every mounts: entry that is mounted), in the order they opened. Host
+  // thread, between frames.
+  std::vector<KeptApp> kept_apps() const;
+  // Called on the host thread as each mounts: entry opens (a reopen too), before its answers are
+  // read and its document is loaded; and, the first time it opens in a run, again after its state:
+  // seeds and before its init: (`seeded`). AppRuntime writes what it kept for the application back
+  // here. None by default.
+  void set_app_opening(std::function<void(const KeptApp &)> fn);
 
 private:
   struct Impl;

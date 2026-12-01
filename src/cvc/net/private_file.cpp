@@ -5,12 +5,16 @@
 #include <cstdlib>
 #include <fstream>
 #include <system_error>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+// windows.h first
+#include <aclapi.h>
+#include <sddl.h>
 #elif !defined(__EMSCRIPTEN__)
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -114,6 +118,107 @@ bool check_owner_only(const fs::path &path, const std::string &what, std::string
   if ((st.st_mode & 077) != 0)
     return fail(error, what + " '" + path.string() +
                            "' is open to other users; it must be owner-only (chmod 600)");
+  return true;
+#endif
+}
+
+#if defined(_WIN32)
+namespace {
+// The well-known SID `kind` in `buf`; false when Windows cannot make it.
+bool well_known(WELL_KNOWN_SID_TYPE kind, BYTE (&buf)[SECURITY_MAX_SID_SIZE]) {
+  DWORD n = sizeof buf;
+  return ::CreateWellKnownSid(kind, nullptr, buf, &n) != 0;
+}
+std::string sid_text(PSID sid) {
+  LPSTR s = nullptr;
+  if (!::ConvertSidToStringSidA(sid, &s) || s == nullptr)
+    return "another account";
+  std::string out = s;
+  ::LocalFree(s);
+  return out;
+}
+} // namespace
+#endif
+
+bool check_writable_by_owner_only(const fs::path &path, const std::string &what,
+                                  std::string *error) {
+#if defined(__EMSCRIPTEN__)
+  (void)path;
+  (void)what;
+  (void)error;
+  return true;
+#elif defined(_WIN32)
+  PSID owner = nullptr;
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (::GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
+                              OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner,
+                              nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS)
+    return fail(error, "cannot read who may write " + what + " '" + path.string() + "'");
+  struct Free {
+    PSECURITY_DESCRIPTOR p;
+    ~Free() { ::LocalFree(p); }
+  } free_sd{sd};
+  // The user this process runs as.
+  std::vector<BYTE> user;
+  {
+    HANDLE token = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token))
+      return fail(error, "cannot tell who this process runs as, to check " + what);
+    DWORD n = 0;
+    ::GetTokenInformation(token, TokenUser, nullptr, 0, &n);
+    user.resize(n);
+    const bool ok = n > 0 && ::GetTokenInformation(token, TokenUser, user.data(), n, &n);
+    ::CloseHandle(token);
+    if (!ok)
+      return fail(error, "cannot tell who this process runs as, to check " + what);
+  }
+  const PSID me = reinterpret_cast<TOKEN_USER *>(user.data())->User.Sid;
+  BYTE system[SECURITY_MAX_SID_SIZE], admins[SECURITY_MAX_SID_SIZE],
+      owner_rights[SECURITY_MAX_SID_SIZE];
+  const bool have_system = well_known(WinLocalSystemSid, system);
+  const bool have_admins = well_known(WinBuiltinAdministratorsSid, admins);
+  const bool have_owner_rights = well_known(WinCreatorOwnerRightsSid, owner_rights);
+  const auto trusted = [&](PSID sid) {
+    return ::EqualSid(sid, me) || (have_system && ::EqualSid(sid, system)) ||
+           (have_admins && ::EqualSid(sid, admins));
+  };
+  if (owner == nullptr || !trusted(owner))
+    return fail(error, what + " '" + path.string() + "' belongs to another user (" +
+                           (owner ? sid_text(owner) : std::string("no owner")) + ")");
+  if (dacl == nullptr) // a null access list lets everyone do anything
+    return fail(error, what + " '" + path.string() + "' may be written by every user");
+  constexpr ACCESS_MASK kWrites =
+      FILE_WRITE_DATA | FILE_APPEND_DATA | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+  for (DWORD i = 0; i < dacl->AceCount; ++i) {
+    void *ace = nullptr;
+    if (!::GetAce(dacl, i, &ace) || ace == nullptr)
+      continue;
+    const ACE_HEADER *h = static_cast<const ACE_HEADER *>(ace);
+    if ((h->AceFlags & INHERIT_ONLY_ACE) != 0)
+      continue; // for what is made inside it, not for it
+    if (h->AceType != ACCESS_ALLOWED_ACE_TYPE && h->AceType != ACCESS_ALLOWED_CALLBACK_ACE_TYPE)
+      continue; // a deny entry takes access away; object entries are for directory services
+    const ACCESS_ALLOWED_ACE *a = static_cast<const ACCESS_ALLOWED_ACE *>(ace);
+    if ((a->Mask & kWrites) == 0)
+      continue;
+    const PSID sid = const_cast<DWORD *>(&a->SidStart);
+    if (trusted(sid) || (have_owner_rights && ::EqualSid(sid, owner_rights)))
+      continue;
+    return fail(error, what + " '" + path.string() + "' may be written by another account (" +
+                           sid_text(sid) + "); it must be the user's own");
+  }
+  return true;
+#else
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0)
+    return fail(error, "cannot read " + what + " '" + path.string() + "'");
+  if (st.st_uid != ::geteuid())
+    return fail(error, what + " '" + path.string() + "' belongs to another user");
+  if ((st.st_mode & 022) != 0)
+    return fail(error,
+                what + " '" + path.string() +
+                    "' may be written by other users; it must be the user's own (chmod 600)");
   return true;
 #endif
 }

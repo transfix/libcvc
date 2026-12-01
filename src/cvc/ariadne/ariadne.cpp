@@ -3078,12 +3078,16 @@ struct Runtime::Impl {
   // The host's loader (AppRuntime's, which keeps the loader itself free of state): a mounts:
   // entry's document, parsed as a load: of it would be, its requires: checked against this host.
   Runtime::MountLoader mount_loader_;
+  // ARIADNE_SHELL.md 4.13 (SH16) told as each entry opens, so what it kept goes back first.
+  std::function<void(const Runtime::KeptApp &)> app_opening_;
   // One child of a mounts: slot's key, by its sub-prefix (<the slot's scope>.includes.<as>).
   struct MountSlot {
     std::string slot_key;     // the slot's state key, resolved: the entry is <slot_key>.<as>
     std::string parent_scope; // the scope the slot sits in
     std::string as;
     std::string uri; // as the entry gives it
+    // 4.13 (SH16) what it is kept under: who it runs as and its URI made absolute, as it opened.
+    std::string keep_principal, keep_uri;
     std::vector<std::pair<std::string, std::string>> args;
     bool catalog = false;            // the entry's catalog flag as it opened (4.12)
     std::string canonical;           // where its bytes came from
@@ -3183,6 +3187,8 @@ struct Runtime::Impl {
   void reconcile_mounts(); // render: open, close, parse again; plans the windows menu after
   bool reconcile_mounts_once();
   void open_mount(MountSlot &slot, const Widget &w);
+  // 4.13 (SH16) what the application at `sub` keeps across runs; its pages' keys when `pages`.
+  Runtime::KeptApp kept_app(const std::string &sub, const MountSlot &slot, bool pages) const;
   void close_mount(const std::string &sub_prefix, bool forget_init);
   void refuse_mount(MountSlot &slot, const std::string &why);
   void publish_mount_status(const MountSlot &slot);
@@ -7788,6 +7794,42 @@ MountRequest Runtime::Impl::mount_request(const MountSlot &slot, const MountsSpe
   return rq;
 }
 
+namespace {
+// 4.14 the keys a settings page binds or edits, resolved in its application's scope: each
+// widget's bind: and a settings: widget's roots, through its children. A bind with a repeat:
+// placeholder, or one that leaves the scope, is not the application's own setting.
+void page_keys(const Widget &w, const std::string &scope, std::vector<std::string> &out) {
+  const auto add = [&](const std::string &bind) {
+    if (bind.empty() || bind.find('{') != std::string::npos)
+      return;
+    const std::string key = resolve_bind(scope, bind);
+    if (key.size() > scope.size() && key.compare(0, scope.size(), scope) == 0 &&
+        key[scope.size()] == cvc::state::SEPARATOR[0] &&
+        std::find(out.begin(), out.end(), key) == out.end())
+      out.push_back(key);
+  };
+  add(w.bind);
+  for (const std::string &root : w.settings_roots)
+    add(root);
+  for (const Widget &c : w.children)
+    page_keys(c, scope, out);
+}
+} // namespace
+
+Runtime::KeptApp Runtime::Impl::kept_app(const std::string &sub, const MountSlot &slot,
+                                         bool pages) const {
+  Runtime::KeptApp k;
+  k.principal = slot.keep_principal;
+  k.uri = slot.keep_uri;
+  k.scope = sub;
+  k.entry = slot.slot_key + cvc::state::SEPARATOR + slot.as;
+  k.answers = resolve_bind(prefix, grants_key(sub));
+  if (pages && slot.wrapper && slot.wrapper->contributes)
+    for (const SettingsPage &p : slot.wrapper->contributes->pages)
+      page_keys(p.body, sub, k.pages);
+  return k;
+}
+
 void Runtime::Impl::refuse_mount(MountSlot &slot, const std::string &why) {
   slot.wrapper.reset();
   slot.account.reset();
@@ -7826,20 +7868,17 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     return refuse_mount(slot, "it is mounted too deep (" + std::to_string(kMaxMountDepth) + ")");
   if (!mount_loader_)
     return refuse_mount(slot, "this host does not mount documents (it has no loader)");
-  MountRequest rq = mount_request(slot, spec);
   // 4.12 (SH12) who it will run as, before the loader reads a byte of it. A mount inside a
   // sandboxed document may open only what that document may read, and runs as its own principal,
   // or as that document's when its own is local: what a document loads cannot raise it.
+  ScopePrincipal pre;
   {
     const ScopePrincipal up = scope_principal(app, slot.parent_scope);
     if (const std::string why = sandbox_uri_refusal(up, slot.uri, spec.base); !why.empty())
       return refuse_mount(slot, why);
-    ScopePrincipal pre;
     pre.principal = mount_principal(w, slot.parent_scope, slot.uri, std::string(), slot.catalog);
     if (pre.local())
       pre = up;
-    rq.principal = pre.principal;
-    rq.files_root = pre.files_root;
     // 4.12 (SH14) a document from a file or the network, in a slot with opening:: refused before a
     // byte of it is read when the shell opens only its catalog's; answers kept for another
     // document at this id are not this one's.
@@ -7855,10 +7894,25 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
         const std::string at = resolve_bind(prefix, grants_key(sub)) + cvc::state::SEPARATOR;
         for (const char *leaf : {"allowed", "denied", "consent"})
           write<std::string>(app, at + leaf, std::string());
-        rq.grants = mount_request(slot, spec).grants;
       }
     }
   }
+  // 4.13 (SH16) what the application kept from an earlier run goes back first: its answers before
+  // they are read (mount_request), its budget and its pages' values before its state: and init:.
+  // After SH14's clear above, so this document's own saved answers are what mount_request reads.
+  slot.keep_principal = pre.principal;
+  slot.keep_uri = mount_norm(slot.uri, spec.base);
+  if (app_opening_) {
+    const std::string at = resolve_bind(slot.parent_scope, "includes." + slot.as);
+    try {
+      app_opening_(kept_app(at, slot, false));
+    } catch (const std::exception &e) {
+      warn_once(std::string("ari: what '") + slot.as + "' kept could not be put back: " + e.what());
+    }
+  }
+  MountRequest rq = mount_request(slot, spec);
+  rq.principal = pre.principal;
+  rq.files_root = pre.files_root;
   MountResult r;
   try {
     r = mount_loader_(rq);
@@ -7995,6 +8049,16 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty()) &&
       ran_inits.insert(sub).second) {
     seed_state(app, sub, wrapper.state_seeds); // just before init:, which may override them
+    if (app_opening_) { // 4.13 (SH16) what it kept goes over its seeds, before its init: reads it
+      Runtime::KeptApp k = kept_app(sub, slot, true);
+      k.seeded = true;
+      try {
+        app_opening_(k);
+      } catch (const std::exception &e) {
+        warn_once(std::string("ari: what '") + slot.as +
+                  "' kept could not be put back: " + e.what());
+      }
+    }
     if (!wrapper.init_script.empty())
       run_mount_init(sub, fns + wrapper.init_script);
   }
@@ -8745,6 +8809,8 @@ void Runtime::Impl::emit_permissions_window() {
       c.on = kAppEvent + std::string("perm:") + std::to_string(i) + (holds ? ":0:" : ":1:") + sub;
       kids.push_back(std::move(c));
     }
+    // 4.13 (SH16) the same Remember as the asking dialog's: with it, the answers are saved.
+    kids.push_back(checkbox("Remember these answers", grants_key(sub) + ".remember"));
   }
   Widget w = window(title, std::move(kids));
   w.id = kPermissionsWindowId;
@@ -13585,6 +13651,23 @@ cvc::state_exec::document_scope &Runtime::document_scope() { return m_->doc_scop
 void Runtime::set_mount_loader(MountLoader loader) { m_->mount_loader_ = std::move(loader); }
 
 void Runtime::set_link_prober(LinkProber prober) { m_->link_prober_ = std::move(prober); }
+
+std::vector<Runtime::KeptApp> Runtime::kept_apps() const {
+  std::vector<std::pair<std::uint64_t, KeptApp>> open;
+  for (const auto &[sub, slot] : m_->mount_slots_)
+    if (slot.wrapper && !slot.keep_principal.empty())
+      open.emplace_back(slot.opened, m_->kept_app(sub, slot, true));
+  std::stable_sort(open.begin(), open.end(),
+                   [](const auto &a, const auto &b) { return a.first < b.first; });
+  std::vector<KeptApp> out;
+  for (auto &[at, k] : open)
+    out.push_back(std::move(k));
+  return out;
+}
+
+void Runtime::set_app_opening(std::function<void(const KeptApp &)> fn) {
+  m_->app_opening_ = std::move(fn);
+}
 
 std::vector<Runtime::MountState> Runtime::mounts() const {
   std::vector<MountState> out;

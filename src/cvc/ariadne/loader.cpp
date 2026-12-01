@@ -20,14 +20,15 @@
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h> // main_window: (ARIADNE_SHELL.md 4.14)
-#include <cvc/ariadne/media.h>    // §5.11 image: fit / shape / URI src
+#include <cvc/ariadne/media.h>       // §5.11 image: fit / shape / URI src
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
-#include <cvc/ariadne/requires.h> // free_heads: a granted function brings the ones it calls
-#include <cvc/ariadne/sandbox.h>  // ARIADNE_SHELL.md 4.12 what a sandboxed mount may read (SH12)
-#include <cvc/ariadne/uri.h>      // §12/§13 import: resolve library URIs (file/state/http)
-#include <cvc/core/app.h>         // app.slot: the app's block parsers
-#include <cvc/core/config.h>      // CVC_VERSION_STRING (generated from project(VERSION))
-#include <cvc/core/sim_tick.h>    // sim_rate_valid: scene: clock: hz
+#include <cvc/ariadne/requires.h>    // free_heads: a granted function brings the ones it calls
+#include <cvc/ariadne/sandbox.h>     // ARIADNE_SHELL.md 4.12 what a sandboxed mount may read (SH12)
+#include <cvc/ariadne/saved_settings.h> // saved: (ARIADNE_SHELL.md 4.13)
+#include <cvc/ariadne/uri.h>            // §12/§13 import: resolve library URIs (file/state/http)
+#include <cvc/core/app.h>               // app.slot: the app's block parsers
+#include <cvc/core/config.h>            // CVC_VERSION_STRING (generated from project(VERSION))
+#include <cvc/core/sim_tick.h>          // sim_rate_valid: scene: clock: hz
 // §12 channel lint: parse a script (parser.h) and walk its value_t / symbol / list_ptr AST
 // (types.h) for the static msg-* channel references.
 #include <cvc/state/state_exec/parser.h>
@@ -111,7 +112,8 @@ constexpr const char *kBuiltinBlocks[] = {
     "on_signal",    "units",   "import",       "channels",      "lint",          "args",
     "requires",     "keys",    "windows_menu", "tests",         "functions",     "data",
     "assets",       "scenes",  "clock",        "menu_collapse", "notifications", "prototypes",
-    "context_menu", "state",   "main_window",  "front",         "contributes",   "shares"};
+    "context_menu", "state",   "main_window",  "front",         "contributes",   "shares",
+    "saved"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -4087,6 +4089,11 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
     if (frag.IsMap() && frag[k])
       ctx.warn("ari: load '" + uri + "': the fragment's " + k +
                ": is ignored — the main window is the outermost document's");
+  // 4.13 (SH16) what is kept across runs is the outermost document's to say: its applications'
+  // pages are kept with their records, under their principals.
+  if (frag.IsMap() && frag["saved"])
+    ctx.warn("ari: load '" + uri +
+             "': the fragment's saved: is ignored — the outermost document says what is kept");
   // ... what else it adds to the document that loads it (4.7: items for its menus and right-click
   // menus), and the settings it shares with the documents it loads in turn (4.8; a fragment has no
   // main window to guard).
@@ -6890,6 +6897,24 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
     // the documents it loads
     r.root.contributes = parse_contributes(ctx, doc["contributes"], "");
     r.root.shares = parse_shares(ctx, doc["shares"], doc["main_window"], "");
+    // ARIADNE_SHELL.md 4.13 (SH16) what it keeps across runs: a state key or a list of them.
+    if (const YAML::Node sv = doc["saved"]) {
+      r.has_saved_block = true;
+      std::vector<YAML::Node> keys;
+      if (sv.IsSequence())
+        for (const YAML::Node &k : sv)
+          keys.push_back(k);
+      else if (!sv.IsNull())
+        keys.push_back(sv);
+      for (const YAML::Node &k : keys) {
+        const std::string key = k.IsScalar() ? k.Scalar() : std::string();
+        if (!saved_key_ok(key))
+          ctx.warn("ari: saved: '" + (k.IsScalar() ? key : std::string("(not a key)")) +
+                   "' is not a state key under the document (saved: [shell.settings]) — ignored");
+        else if (std::find(r.saved.begin(), r.saved.end(), key) == r.saved.end())
+          r.saved.push_back(key);
+      }
+    }
   }
   // §6.7 a document nested deeper than the loader goes fails: its parse stopped at the first
   // widget past the limit.
