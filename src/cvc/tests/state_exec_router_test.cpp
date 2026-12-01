@@ -4962,9 +4962,9 @@ TEST(MovesT, AMoveBetweenTwoGroupsKeepsItsPidResultAndSteps) {
 }
 
 // (the walk) The moved-to map: a control posted to the source after the detach (its poster looked
-// the pid up before the directory moved) is forwarded and lands at the target, behind the adopt;
-// one posted to the target after the move queues behind the adopt too. A forward to a target that
-// is gone is refused at the source, done(false).
+// the pid up before the directory moved) is posted on at once (R3-mid C-2) and lands at the
+// target, behind the adopt; one posted to the target after the move queues behind the adopt too.
+// One for a target that is gone is refused at the source, done(false).
 TEST(MovesT, AControlForAMovedPidIsForwarded) {
   t3_world w;
   const int pid = t4_movable(w, *w.a, kT4Loop);
@@ -4975,10 +4975,10 @@ TEST(MovesT, AControlForAMovedPidIsForwarded) {
   ASSERT_EQ(m.done, std::optional<bool>(true));
   std::optional<bool> killed;
   ASSERT_TRUE(w.a->sched().post_control(pid, t4_kill(killed)));
-  EXPECT_TRUE(w.a->sched().has_pending_control());
+  EXPECT_FALSE(w.a->sched().has_pending_control()); // b's now
+  EXPECT_TRUE(w.b->sched().has_pending_control());
   w.a->sched().drain_ingress();
   EXPECT_FALSE(killed.has_value()); // its done went with it
-  EXPECT_FALSE(w.a->sched().has_pending_control());
   EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u);
   t3_world::pump(*w.b);
   EXPECT_EQ(m.adopted, (std::vector<std::pair<int, bool>>{{pid, true}}));
@@ -4996,12 +4996,12 @@ TEST(MovesT, AControlForAMovedPidIsForwarded) {
   EXPECT_EQ(m2.adopted, (std::vector<std::pair<int, bool>>{{pid2, true}}));
   EXPECT_EQ(routed, std::optional<bool>(true));
 
-  // The target gone: a forward is refused here.
+  // The target gone: refused here, its done told at once.
   c.reset();
   std::optional<bool> late;
-  ASSERT_TRUE(w.a->sched().post_control(pid2, t4_kill(late)));
-  w.a->sched().drain_ingress();
+  EXPECT_FALSE(w.a->sched().post_control(pid2, t4_kill(late)));
   EXPECT_EQ(late, std::optional<bool>(false));
+  EXPECT_FALSE(w.a->sched().has_pending_control());
   EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u);
 }
 

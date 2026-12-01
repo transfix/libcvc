@@ -58,14 +58,16 @@ struct random_stream; // stdlib.h
 //   child to create, its pid already drawn and its directory entry written by the poster) or an
 //   adopt (a live process another group detached). post_process pushes it, never capped, and
 //   refuses it (false) unless the scheduler is open: not routed out (leave_router's step 2d) and
-//   not being destroyed; a refused entry stays with the poster. Under the ingress mutex it first
-//   rekeys a holder's lock record (S3c, a move's detach only; a failed rekey refuses the post),
-//   then runs the entry's under_lock (a move's directory move), and only then pushes, so a control
-//   posted after the directory moved queues behind the adopt. Lock order: the ingress mutex, then
-//   a directory shard's mutex (and in S3c the lock manager's); nothing takes them the other way.
-// - Never dropped. Every path that meets one has an explicit case: apply_entry applies it;
-//   entry_threw (an adopt that threw) kills the process with "internal error", counted; a spawn
-//   that threw is refused; requeue_ingress puts it back, and with no memory refuses it as the
+//   not being destroyed; a refused entry stays with the poster. Under the ingress mutex it runs
+//   the entry's under_lock, and only then pushes. Lock order: the ingress mutex, then a directory
+//   shard's mutex (and in S3c the lock manager's); nothing takes them the other way. A move's post
+//   (below) holds the source's and the target's ingress mutexes together (std::scoped_lock, the
+//   only place two ingress mutexes nest), then the target's pub_mu_ and a directory shard.
+// - Never dropped. Every path that meets one has an explicit case: apply_entry applies it (a
+//   spawn whose child can't be made, its script not parsing, is refused there and the drain goes
+//   on: the poster's error); entry_threw (an adopt that threw) kills the process with "internal
+//   error", counted; a spawn that threw (no memory) is refused; requeue_ingress puts it back, and
+//   with no memory refuses it as the
 //   destructor does; leave_router's step 2d keeps it for the destructor, as it keeps commands;
 //   the destructor refuses it: a spawn's directory entry erased and placed(pid, false); an adopt's
 //   tracking retracked into this registry, the process marked killed, its lock mirror cleared,
@@ -81,10 +83,15 @@ struct random_stream; // stdlib.h
 //   collect the source's registry once, if anything was tracked since its last collection, and
 //   walk again); end a stale remote wait with its unsubscribe; take it out of the table
 //   (process_table::detach) and its account out of the source's accounts; take_tracking; enter
-//   the gate; post_process to the target, whose under_lock moves the directory entry. Refused:
-//   retrack into the source, re-insert the process untouched (insert_ordered), leave the gate,
-//   done(false). Posted: a moved-to entry (the last 4096 moved pids) forwards a control posted
-//   with the old directory answer to the target; done(true).
+//   the gate; the post, under both ingress mutexes: refused unless the target is open; S3c's
+//   holder rekey (a failure refuses it); the moved-to entry (the last 4096 moved pids); the adopt
+//   pushed, then the source's queued commands for the pid behind it, in order (the drain puts
+//   what follows a move control back into the queue before applying it, and takes it again
+//   after); the directory entry moved; the source's counts. So one poster's commands for one pid
+//   keep their order across the move: a command posted to the source afterwards is posted on to
+//   the target by the posting thread (post_control), and one already in a batch is forwarded.
+//   Refused: retrack into the source, re-insert the process untouched (insert_ordered, at its
+//   place), leave the gate, done(false). Posted: done(true).
 // - Adopt, in the target's drain: the allocating steps first, so a throw leaves nothing half done;
 //   if the owner's gate is closing, kill it (its on_end called); inherited_priority = INT_MAX,
 //   insert_ordered, adopt_account; retrack into this registry; rebind(target group); for a holder
@@ -995,8 +1002,12 @@ private:
   // A move's adopt (apply_process's adopt case), in the order the rules give.
   void adopt(posted_process &pp);
   // The moved-to map (S3-Q7): pid -> the target it was posted to, the last 4096 moved pids.
+  // Written under ingress_mutex_ only (this scheduler's detach, or a detach posting the pid back
+  // here), read under it (post_control, apply_control); moved_count_ is its size, for the
+  // unlocked test that it is empty.
   std::unordered_map<int, group_ref> moved_to_;
   std::deque<int> moved_order_;
+  std::atomic<std::size_t> moved_count_{0};
   // move_counters()'s counts, and live_processes()'s.
   struct move_counter_set {
     std::atomic<std::uint64_t> moves{0}, moves_refused{0}, adopted{0}, adopt_killed{0}, spawned{0},
@@ -1004,11 +1015,8 @@ private:
   };
   move_counter_set move_counts_;
   std::atomic<std::size_t> live_count_{0};
-  // post_process's body, which takes `pp` only when it returns true: a move's detach posts through
-  // it on its target (this class's), so a refused adopt stays with the source. `rekey_from`: a
-  // holder's home, whose record is rekeyed to this one under the ingress mutex first (S3c; false
-  // refuses the post).
-  bool push_process(posted_process_box &pp, detail::lock_home *rekey_from = nullptr);
+  // post_process's body, which takes `pp` only when it returns true.
+  bool push_process(posted_process_box &pp);
   // The process execute() submits with `pid`: every field from `opts`, its state not made yet;
   // `set` gets the submit settings it was made with.
   process_ptr make_submitted(int pid, const execute_options &opts, const submit_settings *&set);
@@ -1021,9 +1029,23 @@ private:
   void kill_unadopted(posted_process &pp, const char *reason) noexcept;
   // apply_control's case for a pid in moved_to_: posted on to where it went, its done with it.
   void forward_control(int pid, control_cmd &cmd, group_ref to, bool &counted_out);
-  // moved_to_'s bookkeeping: a pid posted away (the last 4096 kept), or adopted back here.
+  // moved_to_'s bookkeeping, under ingress_mutex_: a pid posted away (the last 4096 kept), or
+  // posted back here.
   void note_moved(int pid, const group_ref &to);
   void forget_moved(int pid) noexcept;
+  // moved_to_'s entry for `pid` (ingress_mutex_ taken here), or an empty handle.
+  group_ref moved_to(int pid);
+  // The detach's post (R3-mid C-2, C-5, S-3), under both ingress mutexes: the adopt pushed to `t`,
+  // this scheduler's queued controls for the pid behind it, the moved-to entry, the source's
+  // counts, `row` as the pid's published row at `t` until `t` publishes one. False (nothing done)
+  // when `t` is not open or the rekey refuses.
+  bool post_adopt(async_scheduler &t, posted_process_box &box, detail::lock_home *rekey_from,
+                  const group_ref &to, published_process &row);
+  // A row of `p` as publish_info builds one.
+  published_process make_row(const process &p, clock::time_point now) const;
+  // End a process that is in no table (a put-back that found no room; kill_unadopted's core):
+  // retracked here, lock mirror cleared, killed with `reason`, directory entry erased, on_end.
+  void end_untabled(process &p, moved_tracking &&tracking, const char *reason) noexcept;
   uint64_t run_loop(std::optional<uint64_t> max_steps, std::optional<double> max_time);
   // The run loop's report (run_report_), at its end, while a wake notifier is installed.
   void fill_run_report();
@@ -1207,6 +1229,14 @@ private:
   std::atomic<std::uint64_t> pub_count_{0};
   mutable std::mutex pub_mu_;
   std::vector<published_process> pub_rows_; // in pid order, under pub_mu_
+  /// Stage 3 (R3-mid S-3): the rows of processes posted here by a move and not yet in pub_rows_
+  /// (a detach writes one under its post), under pub_mu_; pub_arriving_count_ is its size, read
+  /// without the lock. published_info falls back to them; publish_info drops each once its rows
+  /// have the pid.
+  std::unordered_map<int, published_process> pub_arriving_;
+  std::atomic<std::size_t> pub_arriving_count_{0};
+  /// Drop `pid`'s arriving row, if any (the adopt killed, the process reaped or moved on).
+  void drop_arriving(int pid) noexcept;
   std::uint64_t pub_generation_ = ~std::uint64_t{0};
   clock::time_point pub_refreshed_{};
   /// Publish at the run loop's end (S2-Q9): the summary always; the rows when the table's

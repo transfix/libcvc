@@ -180,10 +180,14 @@ bool async_scheduler::control_as(const std::string &caller_owner, int pid, contr
   if (caller_owner.empty() || !router_)
     return false;
   const std::optional<directory_entry> e = router_->directory().find(pid);
-  if (!e || e->owner != caller_owner || e->group == route_self_)
+  if (!e || e->owner != caller_owner)
     return false;
   control_cmd cmd;
   cmd.what = what;
+  // Stage 3 (R3-mid C-3): the directory names this group for a pid its table lacks while the pid
+  // is on its way in (an adopt or a spawn entry queued here): the command queues behind it.
+  if (e->group == route_self_)
+    return post_control(pid, std::move(cmd));
   return e->group.post_control(pid, std::move(cmd));
 }
 
@@ -236,6 +240,41 @@ bool holds_moved(const detail::process_table &procs, const std::vector<published
 }
 } // namespace
 
+published_process async_scheduler::make_row(const process &p, clock::time_point now) const {
+  published_process r;
+  r.pid = p.pid;
+  r.name = p.name;
+  r.owner = p.owner;
+  r.uid = p.uid;
+  r.scope = process_scope(p.root_path, p.owner_root);
+  r.parent_pid = p.parent_pid;
+  r.status = p.status;
+  r.base_priority = p.priority;
+  // As get-priority and inspect report it: under round_robin the base (design 7.1).
+  r.effective_priority =
+      policy_ == scheduling_policy::round_robin ? p.priority : p.effective_priority();
+  r.floor = detail::floor_of(p);
+  if (holds_locks(p))
+    for (const detail::mhold &h : p.locks->holds)
+      for (const detail::lock_node *n : h.keys)
+        r.locks_held.push_back("/" + n->key);
+  // process_info::waiting_on, as make_info reads it.
+  if (p.status == process_status::waiting) {
+    if (p.lock_waiting)
+      r.waits_on = "lock /" + detail::lock_home::waiting_key(p);
+    else if (p.recv_path)
+      r.waits_on = "msg " + *p.recv_path;
+    else if (p.wake_time)
+      r.waits_on = "sleep";
+    else if (p.awaiting_frame)
+      r.waits_on = "frame";
+  }
+  r.steps = p.step_count();
+  r.run_seconds = p.elapsed_time(now);
+  r.memory = mem_tracker_.current_bytes(p.pid);
+  return r;
+}
+
 void async_scheduler::publish_info() {
   if (!router_)
     return;
@@ -266,40 +305,9 @@ void async_scheduler::publish_info() {
       rows.reserve(procs_.size());
       int live = 0;
       for (const auto &[pid, pp] : procs_.all()) {
-        const process &p = *pp;
-        if (!is_finished(p.status))
+        if (!is_finished(pp->status))
           ++live;
-        published_process &r = rows.emplace_back();
-        r.pid = p.pid;
-        r.name = p.name;
-        r.owner = p.owner;
-        r.uid = p.uid;
-        r.scope = process_scope(p.root_path, p.owner_root);
-        r.parent_pid = p.parent_pid;
-        r.status = p.status;
-        r.base_priority = p.priority;
-        // As get-priority and inspect report it: under round_robin the base (design 7.1).
-        r.effective_priority =
-            policy_ == scheduling_policy::round_robin ? p.priority : p.effective_priority();
-        r.floor = detail::floor_of(p);
-        if (holds_locks(p))
-          for (const detail::mhold &h : p.locks->holds)
-            for (const detail::lock_node *n : h.keys)
-              r.locks_held.push_back("/" + n->key);
-        // process_info::waiting_on, as make_info reads it.
-        if (p.status == process_status::waiting) {
-          if (p.lock_waiting)
-            r.waits_on = "lock /" + detail::lock_home::waiting_key(p);
-          else if (p.recv_path)
-            r.waits_on = "msg " + *p.recv_path;
-          else if (p.wake_time)
-            r.waits_on = "sleep";
-          else if (p.awaiting_frame)
-            r.waits_on = "frame";
-        }
-        r.steps = p.step_count();
-        r.run_seconds = p.elapsed_time(now);
-        r.memory = mem_tracker_.current_bytes(p.pid);
+        rows.push_back(make_row(*pp, now));
       }
       std::sort(
           rows.begin(), rows.end(),
@@ -307,6 +315,12 @@ void async_scheduler::publish_info() {
       {
         std::lock_guard<std::mutex> lock(pub_mu_);
         pub_rows_.swap(rows); // the old rows go outside the lock
+        // Stage 3 (R3-mid S-3): an arriving process's row goes once these rows have it.
+        if (pub_arriving_count_.load(std::memory_order_relaxed) != 0) {
+          for (auto it = pub_arriving_.begin(); it != pub_arriving_.end();)
+            it = row_of(pub_rows_, it->first) ? pub_arriving_.erase(it) : std::next(it);
+          pub_arriving_count_.store(pub_arriving_.size(), std::memory_order_relaxed);
+        }
       }
       pub_generation_ = generation;
       pub_refreshed_ = now;
@@ -351,7 +365,19 @@ std::optional<published_process> async_scheduler::published_info(int pid) const 
   std::lock_guard<std::mutex> lock(pub_mu_);
   if (const published_process *r = row_of(pub_rows_, pid))
     return *r;
+  // Stage 3 (R3-mid S-3): a process a move posted here, until this scheduler publishes it.
+  if (pub_arriving_count_.load(std::memory_order_relaxed) != 0)
+    if (const auto it = pub_arriving_.find(pid); it != pub_arriving_.end())
+      return it->second;
   return std::nullopt;
+}
+
+void async_scheduler::drop_arriving(int pid) noexcept {
+  if (pub_arriving_count_.load(std::memory_order_relaxed) == 0)
+    return;
+  std::lock_guard<std::mutex> lock(pub_mu_);
+  pub_arriving_.erase(pid);
+  pub_arriving_count_.store(pub_arriving_.size(), std::memory_order_relaxed);
 }
 
 std::vector<published_process> async_scheduler::published_rows() const {
