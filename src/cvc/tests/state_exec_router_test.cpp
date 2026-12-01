@@ -4256,7 +4256,9 @@ struct t3_world {
     se::exec_group::options o;
     o.name = name;
     o.app = &app;
-    return std::make_unique<se::exec_group>(std::move(o));
+    auto g = std::make_unique<se::exec_group>(std::move(o));
+    g->sched().set_parser_defaults(se::parse_options{}); // read at submit: ready to move at once
+    return g;
   }
   static void pump(se::exec_group &g) { g.pump(se::pump_budget{100000, kT3Inf}); }
   int draw() { return app.exec_pid_source()->fetch_add(1); }
@@ -4666,3 +4668,377 @@ TEST(MovesT, TheEndHookRunsOnceOnEveryEnd) {
 }
 
 } // namespace
+
+// --- S3a.4: can_move's checks, the move control, detach and adopt, forwarding ---
+//
+// The cases marked "(the walk)" need S3a.1's isolation walk to find a process isolated: on
+// S3a.0's stub every move is refused as shared, and they fail until the walk is merged.
+
+namespace {
+
+// A movable process of `g`, its env private over the app's frozen builtins (isolated, by the
+// walk), its rebind set by hand.
+int t4_movable(t3_world &w, se::exec_group &g, const std::string &script,
+               se::execute_options o = {}) {
+  o.env = se::environment::extend(se::frozen_builtins(w.app));
+  if (!o.rebind)
+    o.rebind = [](se::exec_group &) {};
+  return g.execute(script, o);
+}
+
+// What a move control's done and on_adopt heard.
+struct t4_move {
+  std::optional<bool> done;
+  std::vector<std::pair<int, bool>> adopted;
+};
+
+se::control_cmd t4_move_cmd(se::exec_group *to, const se::group_ref &handle, t4_move &m) {
+  se::control_cmd cmd;
+  cmd.what = se::control_cmd::kind::move;
+  cmd.move = std::make_shared<se::move_order>();
+  cmd.move->to = to;
+  cmd.move->to_handle = handle;
+  cmd.move->on_adopt = [&m](int pid, bool adopted) { m.adopted.emplace_back(pid, adopted); };
+  cmd.done = [&m](bool r) { m.done = r; };
+  return cmd;
+}
+
+bool t4_post_move(se::exec_group &from, int pid, se::exec_group &to, t4_move &m) {
+  return from.sched().post_control(pid, t4_move_cmd(&to, to.route(), m));
+}
+
+se::control_cmd t4_kill(std::optional<bool> &done) {
+  se::control_cmd k;
+  k.what = se::control_cmd::kind::kill;
+  k.done = [&done](bool r) { done = r; };
+  return k;
+}
+
+const char *const kT4Loop = "(begin (set s 0) (set i 0) (while (< i 300) (set s (+ s i)) "
+                            "(set i (+ i 1))) s)";
+
+} // namespace
+
+// Each single check names its refusal (S3-Q7), and can_move composes them in move_refusal's order.
+TEST(MovesT, EachSingleCheckNamesItsRefusal) {
+  t3_world w;
+  se::async_scheduler &a = w.a->sched();
+  const int ended = t4_movable(w, *w.a, "1");
+  t3_world::pump(*w.a);
+  EXPECT_EQ(a.can_move(99999), se::move_refusal::unknown);
+  EXPECT_EQ(a.can_move(ended), se::move_refusal::not_ready);
+  const int paused = t4_movable(w, *w.a, "1");
+  ASSERT_TRUE(a.pause(paused));
+  EXPECT_EQ(a.can_move(paused), se::move_refusal::not_ready);
+  const int sleeping = t4_movable(w, *w.a, "1");
+  ASSERT_TRUE(a.sleep(sleeping, 1000.0));
+  EXPECT_EQ(a.can_move(sleeping), se::move_refusal::not_ready);
+  const int plain = w.a->execute(std::string("1"));
+  EXPECT_EQ(a.can_move(plain), se::move_refusal::not_movable);
+  se::execute_options completes;
+  completes.on_complete = [](se::value_t) {};
+  EXPECT_EQ(a.can_move(t4_movable(w, *w.a, "1", completes)), se::move_refusal::on_complete);
+  const int calling = t4_movable(w, *w.a, "1");
+  a.track_async_call(std::make_shared<se::async_call>("probe", calling));
+  EXPECT_EQ(a.can_move(calling), se::move_refusal::async_call);
+  const int parent = t4_movable(w, *w.a, "1");
+  const int child = a.fork(parent);
+  ASSERT_GT(child, 0);
+  EXPECT_EQ(a.can_move(parent), se::move_refusal::fork_family);
+  EXPECT_EQ(a.can_move(child), se::move_refusal::fork_family);
+  se::execute_options charged;
+  charged.account = std::make_shared<se::frame_account>();
+  const int sharer = t4_movable(w, *w.a, "1", charged);
+  EXPECT_EQ(a.can_move(sharer), se::move_refusal::none);
+  t4_movable(w, *w.a, "1", charged);
+  EXPECT_EQ(a.can_move(sharer), se::move_refusal::shared_account);
+  se::execute_options owned;
+  owned.owner = "doc.c";
+  const int owner = t4_movable(w, *w.a, "1", owned);
+  const std::shared_ptr<se::detail::owner_gate> gate = w.app.exec_router().owner_gate("doc.c");
+  gate->close();
+  EXPECT_EQ(a.can_move(owner), se::move_refusal::owner_closing);
+  gate->reopen();
+  EXPECT_EQ(a.can_move(owner), se::move_refusal::none); // the walk is the detach's, not can_move's
+
+  // The single checks on a process made apart, its fields set by hand.
+  se::process_ptr p = t3_loose(0, se::frozen_builtins(w.app), "1");
+  p->watch_handlers[1] = {};
+  EXPECT_EQ(a.check_watches(*p), se::move_refusal::watches);
+  p->watch_handlers.clear();
+  p->pending_watch_events.push_back({1});
+  EXPECT_EQ(a.check_watches(*p), se::move_refusal::watches);
+  p->pending_watch_events.clear();
+  p->in_watch_handler = true;
+  EXPECT_EQ(a.check_watches(*p), se::move_refusal::watches);
+  p->in_watch_handler = false;
+  EXPECT_EQ(a.check_watches(*p), se::move_refusal::none);
+  p->lock_waiting = true;
+  EXPECT_EQ(a.check_locks(*p), se::move_refusal::lock_wait);
+  p->lock_waiting = false;
+  p->locks = std::make_shared<se::detail::process_locks>();
+  p->locks->ticket = 7;
+  EXPECT_EQ(a.check_locks(*p), se::move_refusal::lock_wait);
+  p->locks->ticket.reset();
+  p->locks->holds.emplace_back();
+  EXPECT_EQ(a.check_locks(*p), se::move_refusal::holder); // until S3c
+  p->locks->holds.clear();
+  EXPECT_EQ(a.check_locks(*p), se::move_refusal::none);
+  p->state.data_work = std::make_shared<se::pending_data_work>();
+  EXPECT_EQ(a.check_data_work(*p), se::move_refusal::data_work);
+  p->state.data_work->what = se::pending_data_work::kind::heap_measure;
+  EXPECT_EQ(a.check_data_work(*p), se::move_refusal::data_work); // a lone measurement too (S3a.0a)
+  p->state.data_work.reset();
+  EXPECT_EQ(a.check_data_work(*p), se::move_refusal::none);
+  se::parse_options slices;
+  slices.step_tokens = 16;
+  p->state = se::stackless_evaluator(se::frozen_builtins(w.app))
+                 .create_state(std::string("(+ 1 2)"), nullptr, slices);
+  EXPECT_EQ(a.check_data_work(*p), se::move_refusal::reading);
+  EXPECT_EQ(a.check_not_current(*p), se::move_refusal::none);
+
+  // From inside its own step the process is current (it is running too: current is named first).
+  se::async_scheduler s;
+  const se::environment_ptr own = se::environment::extend(se::builtins::make_default_environment());
+  std::string seen;
+  se::builtins::register_fn(own, "check-self", [&](se::call_args) -> se::value_t {
+    seen = se::to_string(s.can_move(s.current_pid()));
+    return se::nil_value();
+  });
+  se::execute_options self;
+  self.env = own;
+  self.rebind = [](se::exec_group &) {};
+  s.execute(std::string("(check-self)"), self);
+  s.sync_run();
+  EXPECT_EQ(seen, "current");
+
+  // The target's check: the same lock manager, compared without building one.
+  std::unique_ptr<se::exec_group> c = w.make("c");
+  EXPECT_EQ(a.check_target(c->sched()), se::move_refusal::none);
+  se::async_scheduler bare; // no home yet: a private manager to come
+  EXPECT_EQ(a.check_target(bare), se::move_refusal::other_manager);
+  EXPECT_FALSE(bare.has_lock_home());
+  c->sched().set_lock_manager(std::make_shared<se::lock_manager>());
+  EXPECT_EQ(a.check_target(c->sched()), se::move_refusal::other_manager);
+
+  ASSERT_TRUE(a.kill(calling)); // its call cancelled
+}
+
+// The move control refuses a bad order whole (no target, a target not its handle's group, this
+// group itself) and a pid it can't move, done(false), the process unaffected; pid -1 with
+// nothing movable is no refusal.
+TEST(MovesT, TheMoveControlRefusesABadOrder) {
+  t3_world w;
+  const int pid = t4_movable(w, *w.a, "(+ 1 2)");
+  t4_move none, wrong, self, unknown, all;
+  ASSERT_TRUE(w.a->sched().post_control(pid, t4_move_cmd(nullptr, w.b->route(), none)));
+  ASSERT_TRUE(w.a->sched().post_control(pid, t4_move_cmd(w.a.get(), w.b->route(), wrong)));
+  ASSERT_TRUE(w.a->sched().post_control(pid, t4_move_cmd(w.a.get(), w.a->route(), self)));
+  ASSERT_TRUE(t4_post_move(*w.a, 99999, *w.b, unknown));
+  w.a->sched().drain_ingress();
+  for (const t4_move *m : {&none, &wrong, &self, &unknown}) {
+    EXPECT_EQ(m->done, std::optional<bool>(false));
+    EXPECT_TRUE(m->adopted.empty());
+  }
+  EXPECT_EQ(w.a->sched().move_counters().moves_refused, 4u);
+  ASSERT_TRUE(w.a->sched().pause(pid));
+  ASSERT_TRUE(t4_post_move(*w.a, -1, *w.b, all)); // nothing ready and movable
+  w.a->sched().drain_ingress();
+  EXPECT_EQ(all.done, std::optional<bool>(false));
+  EXPECT_EQ(w.a->sched().move_counters().moves_refused, 4u);
+  ASSERT_TRUE(w.a->sched().resume(pid));
+  t3_world::pump(*w.a);
+  EXPECT_EQ(t3_int(w.a->sched(), pid), 3);
+  EXPECT_EQ(w.a->sched().move_counters().moves, 0u);
+}
+
+// A process the walk finds shared (its env extends the scheduler's own global env, which the
+// scheduler holds) is refused as shared, and runs on where it was, its directory entry untouched.
+TEST(MovesT, AMoveTheWalkRefusesLeavesItWhereItWas) {
+  t3_world w;
+  se::execute_options o;
+  o.rebind = [](se::exec_group &) {};
+  const int pid = w.a->execute(std::string(kT4Loop), o);
+  t4_move m;
+  ASSERT_TRUE(t4_post_move(*w.a, pid, *w.b, m));
+  w.a->sched().drain_ingress();
+  EXPECT_EQ(m.done, std::optional<bool>(false));
+  EXPECT_EQ(w.a->sched().move_counters().moves_refused, 1u);
+  EXPECT_EQ(w.dir().find(pid)->group, w.a->route());
+  EXPECT_TRUE(w.a->sched().check_tables());
+  t3_world::pump(*w.a);
+  EXPECT_EQ(t3_int(w.a->sched(), pid), 44850);
+}
+
+// (the walk) A ready process moved mid-run: detached in the source's drain (done(true), the
+// directory naming the target at once, the gate counting it), adopted in the target's (on_adopt,
+// rebind with the target), where it finishes with the same result and steps as an unmoved twin,
+// keeping its pid and owner. No step is charged for the move.
+TEST(MovesT, AMoveBetweenTwoGroupsKeepsItsPidResultAndSteps) {
+  t3_world w;
+  se::exec_group *rebound = nullptr;
+  se::execute_options o;
+  o.owner = "doc.m";
+  const int twin = t4_movable(w, *w.a, kT4Loop, o);
+  o.rebind = [&](se::exec_group &g) { rebound = &g; };
+  const int moved = t4_movable(w, *w.a, kT4Loop, o);
+  w.a->pump(se::pump_budget{40, kT3Inf}); // both part way, ready
+  ASSERT_EQ(w.a->sched().get_process_info(moved)->status, se::process_status::ready);
+  const std::shared_ptr<se::detail::owner_gate> gate = w.app.exec_router().owner_gate("doc.m");
+  t4_move m;
+  ASSERT_TRUE(t4_post_move(*w.a, moved, *w.b, m));
+  w.a->sched().drain_ingress();
+  ASSERT_EQ(m.done, std::optional<bool>(true));
+  EXPECT_TRUE(m.adopted.empty());
+  EXPECT_FALSE(w.a->sched().get_process_info(moved));
+  EXPECT_TRUE(w.a->sched().check_tables());
+  ASSERT_TRUE(w.dir().find(moved));
+  EXPECT_EQ(w.dir().find(moved)->group, w.b->route());
+  EXPECT_EQ(w.dir().find(moved)->owner, "doc.m");
+  EXPECT_EQ(gate->in_flight(), 1u);
+  EXPECT_EQ(w.a->sched().live_processes(), 1u);
+  EXPECT_EQ(w.a->sched().move_counters().moves, 1u);
+  t3_world::pump(*w.b);
+  EXPECT_EQ(m.adopted, (std::vector<std::pair<int, bool>>{{moved, true}}));
+  EXPECT_EQ(rebound, w.b.get());
+  EXPECT_EQ(gate->in_flight(), 0u);
+  EXPECT_EQ(w.b->sched().move_counters().adopted, 1u);
+  t3_world::pump(*w.a);
+  EXPECT_EQ(t3_int(w.b->sched(), moved), 44850);
+  EXPECT_EQ(t3_int(w.a->sched(), twin), 44850);
+  EXPECT_EQ(w.b->sched().get_process_info(moved)->step_count,
+            w.a->sched().get_process_info(twin)->step_count);
+  EXPECT_EQ(w.b->sched().get_process_info(moved)->owner, "doc.m");
+  EXPECT_TRUE(w.b->sched().check_tables());
+}
+
+// (the walk) The moved-to map: a control posted to the source after the detach (its poster looked
+// the pid up before the directory moved) is forwarded and lands at the target, behind the adopt;
+// one posted to the target after the move queues behind the adopt too. A forward to a target that
+// is gone is refused at the source, done(false).
+TEST(MovesT, AControlForAMovedPidIsForwarded) {
+  t3_world w;
+  const int pid = t4_movable(w, *w.a, kT4Loop);
+  const int pid2 = t4_movable(w, *w.a, kT4Loop);
+  t4_move m, m2;
+  ASSERT_TRUE(t4_post_move(*w.a, pid, *w.b, m));
+  w.a->sched().drain_ingress();
+  ASSERT_EQ(m.done, std::optional<bool>(true));
+  std::optional<bool> killed;
+  ASSERT_TRUE(w.a->sched().post_control(pid, t4_kill(killed)));
+  EXPECT_TRUE(w.a->sched().has_pending_control());
+  w.a->sched().drain_ingress();
+  EXPECT_FALSE(killed.has_value()); // its done went with it
+  EXPECT_FALSE(w.a->sched().has_pending_control());
+  EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u);
+  t3_world::pump(*w.b);
+  EXPECT_EQ(m.adopted, (std::vector<std::pair<int, bool>>{{pid, true}}));
+  EXPECT_EQ(killed, std::optional<bool>(true));
+  EXPECT_EQ(w.b->sched().get_process_info(pid)->status, se::process_status::killed);
+
+  // Through the router after the move: the directory names the target, behind the adopt.
+  std::unique_ptr<se::exec_group> c = w.make("c");
+  ASSERT_TRUE(t4_post_move(*w.a, pid2, *c, m2));
+  w.a->sched().drain_ingress();
+  ASSERT_EQ(m2.done, std::optional<bool>(true));
+  std::optional<bool> routed;
+  ASSERT_TRUE(w.app.exec_router().post_control(pid2, t4_kill(routed)));
+  t3_world::pump(*c);
+  EXPECT_EQ(m2.adopted, (std::vector<std::pair<int, bool>>{{pid2, true}}));
+  EXPECT_EQ(routed, std::optional<bool>(true));
+
+  // The target gone: a forward is refused here.
+  c.reset();
+  std::optional<bool> late;
+  ASSERT_TRUE(w.a->sched().post_control(pid2, t4_kill(late)));
+  w.a->sched().drain_ingress();
+  EXPECT_EQ(late, std::optional<bool>(false));
+  EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u);
+}
+
+// (the walk) A move of pid -1 detaches each movable ready process, in pid order; the others stay.
+TEST(MovesT, AMoveOfEveryProcessTakesEachMovableReadyOne) {
+  t3_world w;
+  const int p1 = t4_movable(w, *w.a, "(+ 1 1)");
+  const int plain = w.a->execute(std::string("(+ 2 2)"));
+  const int p2 = t4_movable(w, *w.a, "(+ 3 3)");
+  const int held = t4_movable(w, *w.a, "(+ 4 4)");
+  ASSERT_TRUE(w.a->sched().pause(held));
+  const int p3 = t4_movable(w, *w.a, "(+ 5 5)");
+  t4_move m;
+  ASSERT_TRUE(t4_post_move(*w.a, -1, *w.b, m));
+  w.a->sched().drain_ingress();
+  EXPECT_EQ(m.done, std::optional<bool>(true));
+  EXPECT_EQ(w.a->sched().move_counters().moves, 3u);
+  EXPECT_EQ(w.a->sched().move_counters().moves_refused, 0u);
+  t3_world::pump(*w.b);
+  EXPECT_EQ(m.adopted, (std::vector<std::pair<int, bool>>{{p1, true}, {p2, true}, {p3, true}}));
+  EXPECT_EQ(t3_int(w.b->sched(), p3), 10);
+  EXPECT_TRUE(w.a->sched().get_process_info(plain));
+  EXPECT_TRUE(w.a->sched().get_process_info(held));
+}
+
+// (the walk) AD-9's shape: the moved process's frame account leaves the source, whose frame reset
+// no longer touches it; the target's does.
+TEST(MovesT, TheMovedAccountLeavesTheSource) {
+  t3_world w;
+  se::execute_options o;
+  o.account = std::make_shared<se::frame_account>();
+  const int pid = t4_movable(w, *w.a, kT4Loop, o);
+  EXPECT_EQ(w.a->sched().accounts_seen(), 1u);
+  t4_move m;
+  ASSERT_TRUE(t4_post_move(*w.a, pid, *w.b, m));
+  w.a->sched().drain_ingress();
+  ASSERT_EQ(m.done, std::optional<bool>(true));
+  EXPECT_EQ(w.a->sched().accounts_seen(), 0u);
+  const std::uint64_t frames = o.account->frames.load();
+  w.a->sched().wake_awaiting();
+  EXPECT_EQ(o.account->frames.load(), frames);
+  w.b->sched().drain_ingress();
+  EXPECT_EQ(w.b->sched().accounts_seen(), 1u);
+  w.b->sched().wake_awaiting();
+  EXPECT_EQ(o.account->frames.load(), frames + 1);
+}
+
+// (the walk) Never dropped across a target torn down on another thread: each move either is
+// refused (done(false); the process back in the source, which runs it to its end) or posted
+// (done(true)), and then the dying target kills it (on_adopt(pid, false), its directory entry
+// gone). Run with 4 copies on 2 cores too.
+TEST(MovesT, AMoveRacingTheTargetsTeardownLosesNothing) {
+  t3_world w;
+  int refused = 0, posted = 0;
+  for (int round = 0; round < 40; ++round) {
+    std::unique_ptr<se::exec_group> c = w.make("c");
+    const int pid = t4_movable(w, *w.a, kT4Loop);
+    t4_move m;
+    ASSERT_TRUE(t4_post_move(*w.a, pid, *c, m));
+    std::atomic<bool> go{false};
+    std::thread killer([&] {
+      while (!go.load())
+        std::this_thread::yield();
+      c.reset();
+    });
+    go = true;
+    w.a->sched().drain_ingress();
+    killer.join();
+    ASSERT_TRUE(m.done.has_value());
+    if (!*m.done) {
+      ++refused;
+      EXPECT_TRUE(m.adopted.empty());
+      ASSERT_TRUE(w.a->sched().get_process_info(pid));
+      EXPECT_EQ(w.dir().find(pid)->group, w.a->route());
+    } else {
+      ++posted;
+      EXPECT_EQ(m.adopted, (std::vector<std::pair<int, bool>>{{pid, false}}));
+      EXPECT_FALSE(w.a->sched().get_process_info(pid));
+      EXPECT_FALSE(w.dir().find(pid));
+    }
+    EXPECT_TRUE(w.a->sched().check_tables());
+  }
+  for (int n = 0; n < 100 && w.a->sched().has_runnable(); ++n) // a hang guard only
+    t3_world::pump(*w.a);
+  for (const se::process_info &p : w.a->sched().list_processes())
+    EXPECT_EQ(p.status, se::process_status::terminated) << p.pid;
+  EXPECT_EQ(refused + posted, 40);
+  std::printf("a move racing its target's teardown: %d refused, %d posted\n", refused, posted);
+}
