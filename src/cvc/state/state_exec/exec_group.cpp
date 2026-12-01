@@ -228,6 +228,10 @@ exec_group::exec_group(options o) : impl_(std::make_unique<impl>()) {
     } registered{router, m.route};
     for (const std::string &prefix : m.opts.channel_prefixes)
       router.register_prefix(m.route, prefix);
+    // A group that is not an island and has no prefix registers the empty prefix (S3d.0): the
+    // router counts it as a group with a prefix (has_prefix, active()) and never makes it a home.
+    if (!m.opts.island && m.opts.channel_prefixes.empty())
+      router.register_prefix(m.route, std::string());
     m.sched->set_router(&router, m.route);
     if (!shared && !pool_built) {
       const bool first = !of_app->single_noted.exchange(true, std::memory_order_relaxed);

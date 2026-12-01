@@ -2896,6 +2896,15 @@ bool has_scene_node_type(cvc::app &app, const std::string &type) {
   return static_cast<bool>(find_node_type(app, type));
 }
 
+std::vector<std::string> scene_node_types(cvc::app &app) {
+  scene_extensions &x = app.slot<scene_extensions>();
+  std::lock_guard<std::mutex> lock(x.m);
+  std::vector<std::string> out;
+  for (const auto &kv : x.node_types)
+    out.push_back(kv.first);
+  return out;
+}
+
 void apply_mesh_keys(GeometryNode &g, const cvc::ariadne::SceneNode &n,
                      std::vector<std::string> *warnings) {
   if (n.has_casts_shadow)
