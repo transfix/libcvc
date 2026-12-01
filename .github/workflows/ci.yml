@@ -2658,6 +2658,11 @@ jobs:
   # cross-group points are required in all three legs: SAN_REQUIRED_S2B, appended as
   # SAN_REQUIRED_S1A is. The router protocol's model runs in CTest (its quick suite) and in
   # locks-deep.yml (its deep suite), under no sanitizer: it is Python.
+  #
+  # Threaded execution's Stage 3, S3d (Ariadne's parallel actions; S3.md section 5) adds no binary:
+  # its cases are in state_exec_router_test (RT-3, groups that are not islands) and
+  # ariadne_runtime_test (AR-5, PA-1..PA-6), which every leg runs already, and they are required in
+  # all three legs: SAN_REQUIRED_S3D, appended as SAN_REQUIRED_S1A is.
   sanitizers:
     name: sanitizers / ${{ matrix.name }}
     runs-on: ubuntu-24.04
@@ -2672,7 +2677,8 @@ jobs:
           # line for a point is its params ("t=8 prog=fib runs=1"). Stage 0's lines, the same in
           # both gcc legs, follow the locks phases'; "(" after a name keeps it from matching a
           # longer one. Stage 1a's are SAN_REQUIRED_S1A's, Stage 1b's SAN_REQUIRED_S1B's,
-          # Stage 2a's SAN_REQUIRED_S2A's and Stage 2b's SAN_REQUIRED_S2B's, in every leg. A leg
+          # Stage 2a's SAN_REQUIRED_S2A's, Stage 2b's SAN_REQUIRED_S2B's and Stage 3's S3d's
+          # SAN_REQUIRED_S3D's, in every leg. A leg
           # may also name its own C and C++ compilers (cc, cxx; the runner's gcc otherwise), C++
           # tests (cxx_tests, for SAN_CXX_TESTS), bench runs (bench, for SAN_BENCH) and how some
           # of its C++ tests run (cxx_runs, run.sh's SAN_CXX_RUNS, with SAN_CXX_RUNS_S2B's lines
@@ -3255,6 +3261,20 @@ jobs:
         mt.cross_group_msg: pattern=broadcast span=cross t=4 k=4 m=20 pump=fork_join
         mt.cross_group_msg: pattern=broadcast span=cross t=4 k=4 m=20 pump=continuous
       # ^ SAN_REQUIRED_S2B ends here (no comment line inside it).
+      # Stage 3's S3d required lines (the matrix's `required` format), the same in every leg: the
+      # router's non-island groups (RT-3), Ariadne's parallel actions on workers (AR-5), and its
+      # action groups' sandbox, teardown, moves, default and streams (PA-1..PA-6; S3.md section
+      # 4). A case added to them adds its line.
+      SAN_REQUIRED_S3D: |
+        state_exec_router_test: OK ] Router.RT03_NonIslandGroups
+        ariadne_runtime_test: OK ] AriadneFrames.AR05_ParallelActions
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA01_ASandboxCannotKillAcrossGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA02_TeardownWithActionGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA03_AMoveRetiresTheActionGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA04_ZeroIsToday
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA05_SandboxRefusesSpawnIsolated
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA06_AStreamOpenedInAnActionGroup
+      # ^ SAN_REQUIRED_S3D ends here (no comment line inside it).
       # The connection engine's (cvc/net/net_engine.h, ARIADNE_NET_ENGINE.md N1, N3) required
       # lines, in every leg: its I/O threads take commands from the test's thread and post events
       # back, so its ordering, group, backpressure, stop and fan-out cases (300 receivers under
@@ -3383,6 +3403,7 @@ jobs:
             ${{ env.SAN_REQUIRED_S1B }}
             ${{ env.SAN_REQUIRED_S2A }}
             ${{ env.SAN_REQUIRED_S2B }}
+            ${{ env.SAN_REQUIRED_S3D }}
             ${{ env.SAN_REQUIRED_NET }}
         run: bash .github/sanitizers/run.sh "${{ matrix.name }}"
 

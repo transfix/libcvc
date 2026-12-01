@@ -10,8 +10,9 @@ continuous pool (attached groups pumped whenever they have work, the split kerne
 long-step monitor), is built in `perf/threaded-s2a`; S2b, the router and process control across
 groups (channel homes, one ordered ingress, the pid directory, published info, the owner rule and
 `pool.kill_owner`), is built in `perf/threaded-s2b`; S2c (priority across groups, merged `ps` and
-`inspect`, the weights, the coordinator) is not, nor are Stages 3, 4 and M. Section 9.2 records
-the S2 decisions. Tracked in the
+`inspect`, the weights, the coordinator) is not. Of Stage 3 (`threaded-impl/S3.md`), S3d, Ariadne's
+parallel actions, is built in `perf/threaded-s3d`; S3a, S3b and S3c are not, nor are Stages 4 and
+M. Section 9.2 records the S2 decisions. Tracked in the
 `state-exec-perf` workstream, as its third track. The first two are the benchmark suite
 (transfix/libcvc#834) and the single-thread optimizations (branches `perf/sched`, `perf/async` and
 `perf/eval`).
@@ -687,7 +688,7 @@ like `exec_scheduler()`, 4.12):
 | A document group | an Ariadne `Runtime` whose document `ariadne.exec.isolate_documents` isolates (Stage 1b, 4.12), registered as a frame group | `host` when the document's env holds a `host_only` native or its host declared a thread-affine prefix at, above or under its prefix (4.8); else `any` |
 | A job group | `exec_coordinator::submit_local` with a pool attached (Stage 2, S2c) | `any` |
 | A spawn group | the pool, for `spawn-isolated` children (Stage 3); up to `threads` per owner, made lazily | `any` |
-| An action group | an Ariadne document with `ariadne.exec.parallel_actions: k` (Stage 3) | `any` |
+| An action group | an Ariadne `Runtime` whose isolated `any` document has `ariadne.exec.parallel_actions: k` (Stage 3, built in S3d; 4.12): k of them, made beside the document group in `ensure_placement` and retired with it, each with the Runtime's owner, no prefix and `island` false (4.6), registered as a frame group | `any` |
 
 **What a group shares with other groups.** Only frozen or immutable data:
 - the frozen stdlib scope;
@@ -1286,13 +1287,14 @@ the exit error (the pool's "internal error", 4.17). S2b built the pool's half,
   an attaching thread that is pumping or running a host entry or callback, on a `pump_all`'s caller
   (its group-0 frame, bodies and callbacks run there), inside a step of group 0, and inside the
   pump of a group it would drain.
-- It has no in-tree caller until Stage 3 (S2.md section 0, row 29). Then Ariadne calls it before
+- It had no in-tree caller before Stage 3 (S2.md section 0, row 29). Ariadne calls it before
   freeing the action contexts that intrinsics point at (`ictx.document`, `ictx.channels`, which
   `Runtime::Impl::make_action_context` points at the Runtime's document scope and channel policy),
-  when spawn groups hold the document's children: without the acknowledgement, a child in another
-  group could still run against a freed context. Until then a document's processes all run in its
-  own group or in group 0, and its own group is simply destroyed (section 4.2), after the Runtime's
-  own kills and reaps (4.17, "Teardown of an Ariadne Runtime").
+  when action groups (S3d, 4.12) or, from S3b, spawn groups hold the document's processes: without
+  the acknowledgement, a process in another group could still run against a freed context.
+  Without them a document's processes all run in its own group or in group 0, and its own group
+  is simply destroyed (section 4.2), after the Runtime's own kills and reaps (4.17, "Teardown of an
+  Ariadne Runtime").
 
 ### 4.6 Messaging between groups
 
@@ -1342,11 +1344,19 @@ for it).
   it, so a plain group's own messaging never changes home as the router turns on and off, and
   asking about one never builds group 0 (`exec_router::prefix_home_of`). Two plain groups exchange
   messages only on keys a group with a prefix homes: give one a prefix.
+
+  The exception (Stage 3, built in S3d; S3-Q16): a group made with `exec_group::options::island`
+  false and no prefix is not an island. Its constructor registers `""`, which the router counts
+  (`has_prefix` true) but never makes a home (`home_of` never names it). So it homes no key itself,
+  a key no prefix covers is homed at group 0 (a `/`-global key reaches group 0 and its waiters
+  there), it turns the router on while it is registered, and its teardown forwards what it holds
+  to the keys' homes, as a group with a prefix does. Ariadne's action groups set it (4.12), and
+  Stage 3's spawn groups will. With a prefix the option is ignored (RT-3).
 - **When the router is on** (`exec_router::active()`, two atomic loads): while a group other than
-  group 0 has a registered prefix, or a remote-waiter record (below) exists at some home. Group 0's
-  `""` alone never turns it on. Off, no scheduler consults it (RT-1): messaging is the one-scheduler
-  path, and `consulted()`, the count of lookups, does not move. So a host with one group, or with
-  groups and no prefix, never routes.
+  group 0 has a registered prefix (a group that is not an island counts), or a remote-waiter record
+  (below) exists at some home. Group 0's `""` alone never turns it on. Off, no scheduler consults it
+  (RT-1): messaging is the one-scheduler path, and `consulted()`, the count of lookups, does not
+  move. So a host with one group, or with groups that have no prefix and are islands, never routes.
 - **The cache.** Each scheduler caches its lookups of homes, on its own thread: at most 4096 keys
   (cleared when full, since computed keys are unbounded), dropped whenever the router's epoch moves
   (at every registration and unregistration). The router's lookup itself is uncached.
@@ -2834,18 +2844,61 @@ and 9.1).
   `exec_pump_frame`; several isolated documents spread over the workers. `CVC_EXEC_FORCE_MOVE`
   puts even a lone group on a worker (IS-1b, AR-3b).
 - **Teardown** destroys the group after the Runtime's own kills and reaps, then any group a move
-  retired (4.17), and, in Stage 3,
-  after `pool.kill_owner` when spawn groups hold the document's children.
+  retired (4.17). With action groups (S3d, below) one `pool.kill_owner` of the Runtime's owner
+  comes first; S3b adds it when spawn groups hold the document's children.
 - **The reactive lane** runs its own evaluator on the render thread under `park_forbidden_scope`
   (`ReactiveEngine`). It never touches a group and is unchanged.
-- **Parallel actions** (Stage 3, `ariadne.exec.parallel_actions: k`).
-  - A document gets k action groups beside its resident group. Fire-once actions are placed
-    least-loaded across them.
-  - Actions already get their own env and context (`make_action_context`), so an action placed in
-    another group needs no copy.
-  - The cost is that actions from one frame may run at the same time, so their state writes within
-    a frame are in no fixed order.
-  - `doc_scope_` verbs must be `any` or `host_proxied`.
+- **Parallel actions** (Stage 3, built in S3d; `ariadne.exec.parallel_actions: k`; S3-Q11).
+  - **The setting** is read from the app tree as `isolate_documents` is, when the document is
+    placed: a whole number from 1 to 64 (a larger one counts as 64); 0, the default, unset or
+    anything else gives no action group, and behaviour is as before. A changed value takes effect
+    at the next placement decision (a load, `set_root`, a lane's program), which moves the
+    document, killing and restarting its programs, as any placement change does.
+  - **Who gets them.** Only an isolated `any` document. `ensure_placement` makes k action groups
+    beside its group: `any` `exec_group`s with the Runtime's owner, no prefix and `island` false
+    (4.6), so the document group stays the home of its keys and a `/`-global key reaches group 0.
+    Each is a frame group of the app, and `drain()`'s own pump (`pump_frame`) lists them with the
+    document's group, so a host with one document gains workers too. A group-0 or `host` document
+    gets none. Every arigl document is `host`, so arigl gets none until cvcGL's `host_only` stream
+    and media verbs are reclassified.
+  - **Placement** (`submit_action`, `place_action`). A fire-once action of a local scope (the
+    document's own, a `load:`ed include) goes to the action group with the fewest live actions,
+    the first on a tie. Actions already get their own env and context (`make_action_context`,
+    which takes the group), so an action placed in another group needs no copy. These stay in the
+    document's group:
+    - actions under a `mounts:` entry: their frame account is charged as a plain load and store,
+      and every scheduler resets the accounts it knows each frame;
+    - a sandboxed principal's actions: the spawn cap, `ps` and the process verbs count its own
+      scheduler;
+    - residents (`on_tick`, `on_key`, `on_pointer`, `on_signal`), mount ticks and
+      `Runtime::start_process`'s lanes.
+
+    A child an action spawns or forks runs in the action's group (`spawn_child` finds it with
+    `group_for`), and each group keeps its own record of spawned children, since two groups' steps
+    run at once. A mount's processes never leave the document's group, so `close_mount` and
+    `measure_mounts` are unchanged; `quit_app` kills each action where it runs.
+  - **Host verbs.** Stream verbs are `any` already, and a stream posts to the group it was opened
+    in, so nothing is reclassified: a `host_proxied` verb an action calls in an action group runs on
+    the host thread (AR-5), and a `host_only` one makes the document `host`, without action groups.
+  - **Teardown** (`~Impl`), in order: `refuse_if_held` for the document's group and each action
+    group; `doc_scope_.clear()`; with action groups, `pool.kill_owner(owner)` once (a
+    `std::logic_error` inside a pump is logged, and the per-group kills do it); kills and reaps on
+    each scheduler; the frame handles; the action groups; the document's group; retired groups.
+  - **A move** kills and reaps in every group, re-points the streams opened in action groups with
+    the document's (or closes them), and retires the action groups with the document's group: they
+    leave the router at once and are destroyed at a later `drain_begin` once their kernels end.
+    `AppRuntime::idle()` and `wait_idle()` count the action groups, and `Runtime::action_groups()`
+    lists them (it decides nothing).
+  - **Costs:** actions from one frame may run at the same time, so their state writes within a
+    frame are in no fixed order (5 item 15); a message an action sends to a document channel
+    arrives at the document group's next drain, possibly a frame later; `(ps)` in a resident misses
+    processes in action groups until S2c's merged `ps` (`components/processes.ari`); an idle action
+    group costs one check per frame pump.
+  - **Always, whatever the setting** (S3d.2): a sandboxed program's `kill`, `pause` and `resume`
+    answer `#f` for a pid its own scheduler does not have (they used to post it to the group the
+    directory had it in for the Runtime's owner, which every action group shares), and a sandboxed
+    principal's `spawn-isolated` is bound to a refusal (`PermissionError` "spawn-isolated: not
+    allowed in a sandbox"), which `has?` does not see, before the intrinsic exists (S3b).
   - This is the first speedup for a single document.
 
 **pycvc.**
@@ -3069,7 +3122,7 @@ whichever pool pumps it.
 |---|---|---|
 | C++ embedder | make `exec_group`s; `app.exec_pool(opts).pump_all(...)`, or `register_frame_group` and `exec_pump_frame`; or `attach` them and drive them with `pump_host`, `wait_for_work`, `with_group` and `take_failed` (continuous mode, 4.12) | 1a, 2a |
 | Ariadne, several documents | `state_exec.threads: auto` (or `app.exec_pool(opts)` first), `ariadne.exec.isolate_documents: true`, and each frame `drain_begin` / `app.exec_pump_frame()` / `drain_end` (4.12) | 1b |
-| Ariadne, one document | `ariadne.exec.parallel_actions: k`; programs use `spawn-isolated` | 3 |
+| Ariadne, one document | as several documents, plus `ariadne.exec.parallel_actions: k`, for an isolated `any` document only (4.12); programs use `spawn-isolated` | 3 |
 | pycvc | `pycvc.ExecPool(app, threads=8).run_all(...)`; several `Exec`s on several threads | 1a (0) |
 | `exec_coordinator` | `attach_pool` | 2c |
 | CLI | none (sync scheduler) | - |
@@ -3295,7 +3348,7 @@ the judges' corrections. It is recorded here so the earlier stages do not close 
 | A group destroyed while pumping | Destruction takes the token, waiting for the pump; kernels in flight are waited for. Each teardown step catches and logs what it throws, so a kill or a lock release that throws (a Stage 0 follow-up) never terminates the process (4.2). Destroying a group inside a `pump_all` that holds it, or from a body or callback the pool runs, is a debug assertion; from inside its own pump (a native or inline callback of its own process) it aborts in every build. An attached group's teardown (S2a, S2-Q4) first leaves its pool: `detaching` set, its pump waited for while the host queue is serviced, the token, the lock port closed, then off the pool's queues with its notifier cleared, and only then the kills (4.4), so no worker or wake touches it after; destroyed inside its own `with_group`, host body or waiting body (`detail::host_held_here`) it aborts in every build too |
 | A worker that fails to start | The pool runs with the workers that started, and notes each failure for its owner to log (`take_notes`; `app::exec_pool` logs them); the caller always pumps |
 | Under `CVC_EXEC_FORCE_MOVE`, no worker reaches a call's groups before its deadline | The caller, which may not take a group it pumped last, waits for the workers no longer than the deadline, then skips those groups itself, and a worker that skips them tells it (4.4): the frame ends on time, and the skipped groups go first next frame |
-| Teardown of an Ariadne Runtime (`~Runtime`; built in Stage 1b, S1.10, S1-Q8) | On the host thread, outside a pump: while a `pump_all` of the app's pool holds the document's group it is refused in every build, from any thread, printed and logged and then aborted before anything is touched (`refuse_if_held`, 4.12); a group-0 document's, or one whose group no pump holds, goes ahead. In this order, each step catching and logging what it throws: (1) the document's resources close (`doc_scope_.clear()`: a stream marks its descriptor closed and posts its last seq and "closed" to the scheduler it names); (2) on the scheduler its processes run on (its group's, else group 0's if it ever used it), `kill_owner` of the Runtime's owner tag, then a reap of every process the Runtime knows of, its actions' own processes included: the actions and the children they forked, the spawned children, the residents and the mount ticks (S1-Q8: a killed record left in group 0 was a leak whose context was already gone; HZ-8); (3) its frame registration, then its group, whose own teardown (4.2) kills, shuts its host down and reaps whatever is left, and then any group a move retired, each waiting for its kernels (a cancelled http request ends its transfer within about a second, 4.9). The group goes first of the Runtime's members, before the channel policy and the document scope its processes' contexts point at. Why this order: an open stream holds the group's scheduler and posts to it, from its producer thread too, so the streams close while the group lives; a started net call holds the group's host's finisher, and the host's shutdown, after the kills, cancels it before the scheduler goes (4.9). A resident a reload or a mount reconcile stops is killed and reaped then (`stop_resident`), so nothing of the Runtime's owner is left in group 0 (`AriadneHazards.AResidentAReloadStopsIsReaped`) |
+| Teardown of an Ariadne Runtime (`~Runtime`; built in Stage 1b, S1.10, S1-Q8) | On the host thread, outside a pump: while a `pump_all` of the app's pool holds the document's group it is refused in every build, from any thread, printed and logged and then aborted before anything is touched (`refuse_if_held`, 4.12); a group-0 document's, or one whose group no pump holds, goes ahead. In this order, each step catching and logging what it throws: (1) the document's resources close (`doc_scope_.clear()`: a stream marks its descriptor closed and posts its last seq and "closed" to the scheduler it names); (2) on the scheduler its processes run on (its group's, else group 0's if it ever used it), `kill_owner` of the Runtime's owner tag, then a reap of every process the Runtime knows of, its actions' own processes included: the actions and the children they forked, the spawned children, the residents and the mount ticks (S1-Q8: a killed record left in group 0 was a leak whose context was already gone; HZ-8); (3) its frame registration, then its group, whose own teardown (4.2) kills, shuts its host down and reaps whatever is left, and then any group a move retired, each waiting for its kernels (a cancelled http request ends its transfer within about a second, 4.9). The group goes first of the Runtime's members, before the channel policy and the document scope its processes' contexts point at. Why this order: an open stream holds the group's scheduler and posts to it, from its producer thread too, so the streams close while the group lives; a started net call holds the group's host's finisher, and the host's shutdown, after the kills, cancels it before the scheduler goes (4.9). A resident a reload or a mount reconcile stops is killed and reaped then (`stop_resident`), so nothing of the Runtime's owner is left in group 0 (`AriadneHazards.AResidentAReloadStopsIsReaped`). With action groups (S3d, 4.12) each is refused as the document's group is, one `pool.kill_owner` of the owner precedes (2), (2) runs on each action group's scheduler too, and in (3) the action groups go before the document's group (`AriadneIsolatedDocs.PA02_TeardownWithActionGroups`) |
 | A document moved (its placement changed) while its programs run | Its processes are killed and reaped where they ran, a `run_program` caller whose program had not ended is told "did not complete: the document moved to another group", its residents start again in the new place, the streams it owns are re-pointed there (closed if that fails), and the old group is retired: unpumped at once, destroyed at a later `drain_begin` once its kernels have ended, so the move does not wait for them (4.12) |
 | Teardown of the app | The groups' owners destroy them first (an attached group's teardown detaches it); the pool owns none, and `~app` asserts in debug builds that none is left. Then `~app` destroys the pool, whose workers stop after their current pumps, before the app's async host shuts down and its kernel pools, which ran the groups' kernels, close (`background_cpu` with the background pool, its queued tasks destroyed unrun). Group 0's scheduler closes its handle first (S2b), then drops what is still posted to it, counted, and refuses its commands; the router and directory go after it, with group 0's state |
 
@@ -3575,8 +3628,9 @@ Each item says when it applies. "Always" items land whether or not a host enable
     - A message bounced by a vanished waiter may be reordered (handed out after later ones).
     - A full ingress makes `msg-send` return `{status: "error", path, reason: "ingress full"}`.
     - `msg-pending` on a key homed in another group gives 0 until S2c reads the home's count.
-    - A group with no prefix keeps the keys no prefix covers, as before; two such groups exchange
-      messages only on keys a group with a prefix homes.
+    - A group with no prefix keeps the keys no prefix covers, as before, unless it is made not an
+      island (Stage 3, 4.6); two such groups exchange messages only on keys a group with a prefix
+      homes.
 13. **Opt-in (Stage 2's S2b and S2c): cross-group control.** Built in S2b: `kill`, `pause` and
     `resume` on a process of the caller's (non-empty) owner in another group return `#t`,
     "requested", and land at its next drain; any other pid in another group gives `#f`. Not built
@@ -3584,8 +3638,13 @@ Each item says when it applies. "Always" items land whether or not a host enable
     groups' published rows (at most one slice old). `send-signal` is dropped: no intrinsic.
 14. **Opt-in (Stage 3): `spawn-isolated`.** The child runs in another group with copied arguments.
     It cannot share values with its parent, only messages and the tree.
-15. **Opt-in (Stage 3): `parallel_actions`.** A document's actions from one frame may run at the
-    same time, and their state writes are in no fixed order.
+15. **Opt-in (Stage 3, built in S3d): `parallel_actions`.** An isolated `any` document's fire-once
+    actions from one frame may run at the same time, in its action groups (4.12), so their state
+    writes within a frame are in no fixed order. With the setting at 0, the default, nothing
+    changes. Built with it and always on (S3-Q11): a sandboxed program's `kill`, `pause` and
+    `resume` give `#f` for a pid its own scheduler does not have, where item 13's rule posted one of
+    its owner's to the group holding it, and a sandboxed principal's `spawn-isolated` raises
+    `PermissionError`.
 16. **Opt-in (Stage S, `slice_steps > 1`; built in `perf/threaded-ss`): runs** (4.4).
     - Processes in one scheduler take turns in runs of up to `slice_steps` steps, so the
       interleaving changes. Each process's step count does not.
@@ -4598,7 +4657,7 @@ its quick suite in CTest (`state_exec_router_model_test`) and its deep one in `l
 | AR-3 | 1b | 4 eligible isolated documents, each with a busy resident, threads 4 (`AriadneFrames.AR03_IsolatedDocumentsRunOnWorkers`) | residents step on at least two threads and workers pump; no frame begins inside a `pump_all` (the test renders between pumps itself, so that check cannot fail: the real latch is render's debug assertion, compiled out of Release builds); a quick action completes in its drain, or in the next frame when the frame's deadline skipped its group (4.10: a Debug build on a 3-core runner, 2 workers and the caller for 4 busy groups); one document's `ps` lists none of the others' processes, and its `inspect` and `kill` of another's pid are refused; pids are unique |
 | AR-3b | 1b | an isolated `any` document at threads 4 under `CVC_EXEC_FORCE_MOVE`: an AppRuntime async verb with a done channel, a stream opened, posted to from a producer thread and closed, and a request to the suite's local HTTP server, each call held at a gate (`AriadneFrames.AR03b_ProvidersPostToTheirGroup`; required in both TSan legs) | each call is tracked by the document's group, never group 0; the done message, the stream's `live` and `closed` and the producer's seq reach a resident in the group; group 0's ingress count does not move across the action (`ingress_posts_for_test`), and it holds no message; a worker pumped the group, and an `any` probe in the action ran off the frame thread |
 | AR-4 | 1a | `pycvc.ExecPool(app, threads=8).run_all` of 64 fib programs; the same with a Python native; `fresh_env=True` (`test_ar04_run_all`) | correct results; with the native, at most one Python call at a time (a counter in the native); a fresh env per program. Scaling is recorded by the bench (`mt.groups`), not asserted |
-| AR-5 | 3 | a document with `parallel_actions: 4`, 8 actions in one frame | actions ran on several threads; each completed in its drain; `doc_scope_` verbs ran on the host thread |
+| AR-5 | 3 | an isolated `any` document with `parallel_actions: 4`, 8 actions in one frame, beside a local mount's action and a sandboxed mount's (`AriadneFrames.AR05_ParallelActions`, S3d) | ran on at least two threads (skipped with no workers); each completed in its drain; host-proxied verbs ran on the frame's thread; mount-scoped and sandboxed actions ran in the document's group |
 | AR-6 | 3 | a pycvc `Exec` program spawning 8 isolated children that report by message | correct; children on several threads; `Exec.run` wakes on their messages |
 | AR-7 | 2 | `exec_coordinator` with a pool attached: 16 local jobs | each in a job group; results correct; control from a bus thread is TSan-clean |
 
@@ -4670,6 +4729,16 @@ The implementers' own cases, beside the code's existing tests:
   call began (a caller thread started late on a loaded machine is tried again, five times at most).
 - cvcGL's `cvcgl_unattached_node_thread`:
   `test_another_threads_matrix_during_the_nodes_own_pose_write_is_not_its_echo` (4.8).
+
+As built in S3d (`threaded-impl/S3.md` section 4: counts and outcomes, no wall-clock assertion;
+the cells that count threads are skipped with no workers): AR-5 above; RT-3,
+`Router.RT03_NonIslandGroups` in `state_exec_router_test` (a non-island group's `/`-global key
+reaches group 0, and RT-1 still holds without one; 4.6); and S3.md's PA-1..PA-6, a series apart
+from 8.2's PA-1, in `ariadne_runtime_test`'s `AriadneIsolatedDocs`:
+`PA01_ASandboxCannotKillAcrossGroups`, `PA02_TeardownWithActionGroups`,
+`PA03_AMoveRetiresTheActionGroups`, `PA04_ZeroIsToday`, `PA05_SandboxRefusesSpawnIsolated` and
+`PA06_AStreamOpenedInAnActionGroup`. All eight are required lines in every sanitizer leg
+(`SAN_REQUIRED_S3D`).
 
 ### 8.7 Sanitizers (TS)
 

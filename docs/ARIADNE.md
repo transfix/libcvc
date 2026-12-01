@@ -213,7 +213,8 @@ Fire-once handlers (`on:` on a button, a menu item's program, or a bound widget'
 after each committed write: a checkbox or menu tick, a combo or radio pick, a slider's drag end
 or key step, a text field's Enter, a colour edit) and the resident
 handlers (`on_tick` / `on_key` / `on_pointer`) run in the action lane, on the
-**app-wide scheduler** (`app.exec_scheduler()`, or an isolated document's own group, §2.5),
+**app-wide scheduler** (`app.exec_scheduler()`, or an isolated document's own group and, for
+fire-once handlers, its action groups, §2.5),
 **off** the render walk, inside `Runtime::drain()`
 ([`ariadne.cpp`](../src/cvc/ariadne/ariadne.cpp)): its first half, `drain_begin()`, submits
 them, and its second, `drain_end()`, pumps the scheduler a slice and sweeps (§9.1).
@@ -439,7 +440,8 @@ functions; §9.1). Otherwise the pool's workers may pump it.
   resumes only its owner's processes ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.5). A
   `kill`, `pause` or `resume` of one of its own processes in another group (a sliced task in group
   0, for an isolated document) is passed there and returns `#t` for "requested"; another
-  document's pid gives `#f`, as an unknown one does.
+  document's pid gives `#f`, as an unknown one does, and so does a sandboxed program's for any pid
+  its own scheduler does not have (§10.3, "The sandbox").
 - When a worker pumps it, an action that calls a verb the host must run itself (`quit`, the
   `data-*` verbs, `open-url`, the room and chat verbs) parks at the call and resumes at the next
   frame, so it completes a frame later. `(has? ...)` there answers from what the frame's start saw.
@@ -460,6 +462,34 @@ something of it runs, the document stays where it is, at the latest until its ne
 the pool's workers may pump, a host verb that must run on the host thread is unknown to its
 programs (a `NameError`) meanwhile, and the app's log says so once. A host registers before
 `load()`, or before the first frame, to avoid that.
+
+**Parallel actions (`parallel_actions`).** The app tree's `ariadne.exec.parallel_actions: k` gives
+an isolated document whose group is `any` k action groups beside its own, where its fire-once
+handlers run ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.12; threaded Stage 3, S3d). It is
+read as `isolate_documents` is, when the document is placed: a whole number from 1 to 64 (a larger
+one counts as 64); 0, the default, unset or anything else gives none, and the document runs as
+above. A document in group 0 or in a `host` group gets none at any setting, so no arigl document
+does. A changed value takes effect at the next placement decision ("When it moves", above) and
+moves the document, as any placement change does. `Runtime::action_groups()` lists them.
+- A fire-once handler of the document's own scope or of a `load:`ed include goes to the action
+  group with the fewest live actions (the first on a tie), so with the pool's workers one frame's
+  actions step on several threads, even for a host with one document. Everything else stays in
+  the document's group: a `mounts:` entry's actions, a sandboxed principal's, the residents, the
+  mount ticks and the programs `Runtime::start_process` starts. A child an action spawns or forks
+  runs in the action's group. What "What changes for a document in its own group" says holds in
+  its action groups too.
+- They are made and retired with the document's group. A move kills and reaps in each of them,
+  the streams an action opened in one follow the document, and they are set aside with the old
+  group until their async calls end. Teardown kills the Runtime's processes in every group first
+  (the pool's `kill_owner`), then reaps each group, and destroys the action groups before the
+  document's.
+- **What it costs.** One frame's state writes from different actions land in no fixed order
+  ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 5 item 15). A message an action sends on one of
+  the document's channels goes to the document's group, its home, and arrives at that group's next
+  drain, possibly a frame later. `(ps)` and `(inspect)` see only the group they run in, so a
+  resident's `(ps)` (the `processes` component's, §6.5) misses the action groups' processes until
+  `ps` merges groups (threaded Stage 2's S2c). Each idle action group costs one check per frame
+  pump.
 
 **Limits.** An `AriApp` (or any Ariadne host) and a pycvc `ExecPool.run_all` on one app run on one
 thread: both drive group 0, and the Runtime submits programs to group 0 and kills them there
@@ -9662,8 +9692,12 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   not. The shell grants one by name in the entry's `verbs`; a mount inside a sandboxed document
   gets no verb that document lacks.
 - **Processes.** `(ps)` and `(inspect)` show only the processes under its own scope; `(kill)`,
-  `(pause)` and `(resume)` of another's raise. At most 64 of its processes may be live at once
-  (`(spawn)` and `(fork)` past it raise).
+  `(pause)` and `(resume)` of another's raise, and of a pid its own scheduler does not have give
+  `#f`, as an unknown pid does, whatever `parallel_actions` says (before threaded Stage 3's S3d,
+  one in another group of the document's owner was passed there, §2.5). At most 64 of its
+  processes may be live at once (`(spawn)` and `(fork)` past it raise). `(spawn-isolated)`, whose
+  child would run in another group, outside that cap, raises a `PermissionError`
+  ("spawn-isolated: not allowed in a sandbox"), and `(has? "spawn-isolated")` is false.
 - **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
   only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
   key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`

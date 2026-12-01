@@ -7921,6 +7921,12 @@ std::vector<scenario> make_scenarios() {
       pool_point pp(*app, workers, pc);
       cvc::state &root = cvc::state::instance(*app);
       root("ariadne.exec.isolate_documents").value(std::string("1"));
+      // Threaded Stage 3, S3d: ariadne.exec.parallel_actions from CVC_BENCH_PARALLEL_ACTIONS, so a
+      // run records the documents with that many action groups each (idle here: the on_tick
+      // residents stay in each document's group) under the point's usual parameters, which a
+      // size would change (S3.md section 6: recorded, not gated). Unset: not written, as before.
+      if (const char *k = std::getenv("CVC_BENCH_PARALLEL_ACTIONS"); k && *k)
+        root("ariadne.exec.parallel_actions").value(std::string(k));
       // Eligible (S1-Q6): a prefix of its own, a channels: block (strict lint is the default), no
       // global channel, no oidc, no link: hole. Each tick counts itself under the prefix.
       // A Debug build's heavy loop is 50 rounds, still far over inline_below there. 500 took about
@@ -8058,6 +8064,9 @@ std::vector<scenario> make_scenarios() {
         if (g0.total_processes - g0.terminated - g0.killed - g0.failed > 0)
           host_in_call = true;
         const auto any_groups = static_cast<int64_t>(any.size());
+        int64_t action_groups = 0; // S3d: frame groups beside the documents' own, pumped idle
+        for (const auto &d : docs)
+          action_groups += static_cast<int64_t>(d->runtime().action_groups().size());
         const int64_t workers_now = int64_t(s1.effective_threads);
         const int64_t wakeable =
             any_groups == 0 ? 0 : std::min(any_groups - (host_in_call ? 0 : 1), workers_now);
@@ -8077,6 +8086,7 @@ std::vector<scenario> make_scenarios() {
             .i("worker_pumps", int64_t(w1 - w0))
             .i("isolated", static_cast<int64_t>(own.size()))
             .i("any_groups", any_groups)
+            .i("action_groups", action_groups)
             .i("wakeable", std::max<int64_t>(0, wakeable))
             .i("pumps", int64_t(s1.pumps - s0.pumps))
             .i("skipped", int64_t(s1.skipped - s0.skipped))
