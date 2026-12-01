@@ -80,6 +80,7 @@ AppRuntime::AppRuntime(cvc::app &app, std::string prefix, SceneAdapter *scene)
   register_world_block(app_); // a document's world: block is kept, for its vehicles (world_rules.h)
   rt_.set_scene_capable(scene_ != nullptr); // the gl.scene capability (requires:, has?)
   rt_.set_scene_shaders(scene_ && scene_->runs_shaders()); // gl.scene.shaders
+  rt_.set_mount_scenes(scene_ && scene_->draws_mounts());  // a mounted document's scene drawn
   if (scene_) // a scene node's repeat: (expr), counted on this document's read lane
     scene_->set_count_fn([this](const std::string &expr) { return rt_.eval_count(expr); });
   std::lock_guard<std::mutex> lock(verbs_->mutex);
@@ -1471,12 +1472,16 @@ MountResult AppRuntime::load_mount_checked(const MountRequest &rq) {
     return r;
   std::string needs = mount_needs(rt_, r.wrapper, r.warnings);
   // Its scene (ARIADNE_SHELL.md 4.3): a host that draws no scene refuses a document with one,
-  // naming gl.scene, as a static load of it would warn that the scene is ignored.
-  if (r.has_scene && !rt_.has("gl.scene")) {
+  // naming gl.scene, as a static load of it would warn that the scene is ignored. So does a host
+  // whose adapter draws only its document's own scene (arigl --terminal: SceneAdapter::
+  // draws_mounts).
+  if (r.has_scene && !(rt_.has("gl.scene") && scene_ && scene_->draws_mounts())) {
     const std::string prefix = "this host does not provide what it requires: ";
-    needs = needs.rfind(prefix, 0) == 0
-                ? prefix + "gl.scene (its scene:), " + needs.substr(prefix.size())
-                : prefix + "gl.scene (its scene:)" + (needs.empty() ? "" : "; and " + needs);
+    const std::string what = rt_.has("gl.scene")
+                                 ? "a mounted scene (its scene:; this host draws only its own)"
+                                 : "gl.scene (its scene:)";
+    needs = needs.rfind(prefix, 0) == 0 ? prefix + what + ", " + needs.substr(prefix.size())
+                                        : prefix + what + (needs.empty() ? "" : "; and " + needs);
   }
   if (!needs.empty()) {
     r.ok = false;

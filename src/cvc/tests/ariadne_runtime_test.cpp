@@ -15080,6 +15080,7 @@ root:
     std::size_t scenes = 0;
   };
   struct RecordingScene : SceneAdapter {
+    bool draws_mounts() const override { return true; }
     std::vector<Realized> realized;
     std::vector<std::string> cleared;
     std::map<std::string, bool> holds;
@@ -15175,6 +15176,7 @@ root:
 )");
   struct Drawn : SceneAdapter {
     bool draws = false;
+    bool draws_mounts() const override { return draws; }
     void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
     bool realize_mount(const std::string &, const Scene &, const std::vector<Scene> &,
                        const std::string &, std::vector<std::string> *) override {
@@ -15224,9 +15226,9 @@ root:
 // (docs/roadmap/ARIADNE_SHELL.md 4.11): every example document, mounted in a shell as a catalog
 // application (the local principal), runs 60 frames, and none is held to its budget. Its busiest
 // frame's steps and seconds are printed: the numbers ARIADNE.md §6.8 cites. A stub scene adapter
-// lets the documents with a scene mount (it draws no mounted scene, so theirs is not drawn; their
-// programs run). A document this host refuses (it needs the network, a player, a relay) is listed,
-// and counts as not held.
+// that says it draws mounted scenes lets the documents with a scene mount (it draws none, so
+// theirs is not drawn; their programs run). A document this host refuses (it needs the network, a
+// player, a relay) is listed, and counts as not held.
 //
 // Each entry's budget.time is 0, so a hold is its steps' or its memory's, both held to the
 // defaults in every build. Its seconds are wall-clock time, which a loaded machine stretches
@@ -15257,6 +15259,7 @@ TEST(AriadneMounts, TheShippedExamplesKeepWithinTheLocalBudget) {
   if (!fs::exists(docs))
     GTEST_SKIP() << "examples not found at " << docs.string();
   struct StubScene : SceneAdapter {
+    bool draws_mounts() const override { return true; } // so the documents with a scene mount
     void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
     void sync_visibility(cvc::app &) override {}
     void tick() override {}

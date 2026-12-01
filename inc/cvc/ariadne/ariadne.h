@@ -434,6 +434,9 @@ public:
   // Whether a scene adapter realizes this document's scene: (the gl.scene capability). AppRuntime
   // sets it from its SceneAdapter.
   void set_scene_capable(bool on);
+  // Whether it also draws a mounted document's scene (SceneAdapter::draws_mounts): without it the
+  // main view shows no application's scene (ARIADNE_SHELL.md 4.4). AppRuntime sets it.
+  void set_mount_scenes(bool on);
   // docs/roadmap/ARIADNE_SHELL.md 4.14: whether the main window shows the host's main view (the
   // document's scene) now: true without a main_window: block, or while it says `show: scene`, and
   // false while an application's scene is in front (front_scene). Read from the state tree when

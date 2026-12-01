@@ -367,8 +367,8 @@ nothing else: the SceneGraph, its world and its bodies stay as they are.
   (`RealizedScene::scene_world_clock`, a `SceneClockDriver` and `SceneWorld::build` given that
   clock), so its physics, animations and `<sub>.sim.*` keys are its own; its `scenes:` read it and
   do not drive it. Node types look the clock up by their bind prefix (cvcGL's water, weather,
-  L-system, world, swarm and vehicle nodes do); a `nav_swarm` node's navigator
-  (`scene_swarm.cpp`) still reads `app.world_clock()`. The shell's setting is the slot's
+  L-system, world, swarm and vehicle nodes do, and a `nav_swarm` node's navigator,
+  `scene_swarm.cpp`, by its keys). The shell's setting is the slot's
   `in_background:` (`shell.ari` binds it to `shell.settings.hold_background`, with no page for it
   until SH14); an entry's `background` wins over it, and a `load:` takes `in_background:` (its
   `background:` is the backdrop every widget takes). Drawn nowhere means no view of the scene was
@@ -1957,6 +1957,7 @@ The closed `.ari` schema (transfix/libcvc#1464, open) learns the new keys (`moun
 - Relay and conference documents as applications. They need a `relay:` block and the host verbs
   of an `AppRuntime` of their own.
 - Scenes in the terminal hosts. `ari`'s backends draw no scene, so there the shell runs documents
-  without scenes; `arigl --terminal` draws scenes (§9.2).
+  without scenes; `arigl --terminal` draws its document's own scene (§9.2) but no mounted one, so
+  it refuses a `mounts:` entry with a scene as `ari` does (`SceneAdapter::draws_mounts`).
 - Out-of-process principals in the first version. They are on the roadmap as SH17, with a design
   of their own; the in-process sandbox and the format list come first.

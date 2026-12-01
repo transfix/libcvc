@@ -2022,6 +2022,7 @@ struct Runtime::Impl {
   // registered (the registry's generation moves), add_program_intrinsics adds one, or
   // refresh_program_names() drops it.
   bool scene_capable = false;
+  bool mount_scenes = false; // set_mount_scenes: a mounted document's scene drawn
   bool scene_shaders = false;
   bool relay_document = false;
   mutable std::mutex names_mutex;
@@ -10025,10 +10026,11 @@ void Runtime::Impl::settle_front(ViewGate &g) {
   for (const ScenePlan &p : scene_plan_) {
     if (!p.scene || !p.scene->has_scene() || !top(p.scope) || !app_running(p.scope))
       continue;
-    if (scene_capable)
+    if (scene_capable && mount_scenes)
       g.showable[app_id_of(p.scope)] = p.scope;
     else
-      g.unshowable[app_id_of(p.scope)] = no_gl;
+      g.unshowable[app_id_of(p.scope)] =
+          scene_capable ? "this host draws no application's scene (only its own)" : no_gl;
   }
   for (const WindowsMenuPlan::App &a : windows_menu.apps)
     if (top(a.scope))
@@ -12973,6 +12975,7 @@ std::vector<std::string> Runtime::program_names() const {
 }
 
 void Runtime::set_scene_capable(bool on) { m_->scene_capable = on; }
+void Runtime::set_mount_scenes(bool on) { m_->mount_scenes = on; }
 bool Runtime::main_window_shows_scene() {
   if (!m_->front_scene().empty())
     return false; // ARIADNE_SHELL.md 4.4 an application's scene is in front: one scene, never two
