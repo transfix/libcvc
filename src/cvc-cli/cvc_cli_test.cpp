@@ -3023,6 +3023,57 @@ TEST_F(CvcCliTest, MolBlurWritesADensity) {
   EXPECT_NE(std::string::npos, bad.output.find("blobbiness")) << bad.output;
 }
 
+// T1 part 2: F2Dock's input file.
+TEST_F(CvcCliTest, MolF2dWritesTheF2dAndItsPqr) {
+  const std::string in = path("pep.pdb"), pts = path("pep.xyz");
+  write_tripeptide(in);
+  {
+    std::ofstream o(pts);
+    o << "1\nE 9.0 9.0 9.0 0.0\n";
+  }
+  auto r = cvc("mol-f2d \"" + in + "\" \"" + pts + "\" \"" + path("pep.f2d") + "\"");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  std::ifstream f2d(path("pep.f2d")), pqr(path("pep_f2d.pqr"));
+  EXPECT_TRUE(f2d.good() && pqr.good());
+  std::string line;
+  std::getline(f2d, line);
+  EXPECT_EQ(line.rfind("HETATM", 0), 0u) << line; // no atom marked: the skin atom alone
+  std::getline(pqr, line); // the records as a molecule, libcvc's PQR: the skin atom, chain 9
+  EXPECT_NE(line.find("HOH 9"), std::string::npos) << line;
+  auto bad =
+      cvc("mol-f2d \"" + in + "\" \"" + pts + "\" \"" + path("b.f2d") + "\" --role bystander");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("role")) << bad.output;
+}
+
+// T1 part 2: the SES field.
+TEST_F(CvcCliTest, MolSesWritesAField) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  auto r = cvc("mol-ses \"" + in + "\" \"" + path("s.rawiv") + "\" --dims 20,20,20");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("SES field of 12 atoms")) << r.output;
+  auto bad = cvc("mol-ses \"" + in + "\" \"" + path("b.rawiv") + "\" --probe-radius=-1");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("probe")) << bad.output;
+}
+
+// T1 part 2: what the blobs carry, and a coloured map's four variables.
+TEST_F(CvcCliTest, MolBlurFunctionsAndColour) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  auto q = cvc("mol-blur \"" + in + "\" \"" + path("q.rawiv") + "\" --function charge");
+  ASSERT_EQ(0, q.exit_code) << q.output;
+  auto c = cvc("mol-blur \"" + in + "\" \"" + path("c.rawv") + "\" --color-by element");
+  ASSERT_EQ(0, c.exit_code) << c.output;
+  EXPECT_NE(std::string::npos, c.output.find("coloured by element")) << c.output;
+  auto info = cvc("info \"" + path("c.rawv") + "\"");
+  EXPECT_EQ(0, info.exit_code) << info.output;
+  auto bad = cvc("mol-blur \"" + in + "\" \"" + path("b.rawiv") + "\" --function vibes");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("function")) << bad.output;
+}
+
 // ===========================================================================
 // cvc cocone (the VolumeRover TightCocone port, V1; ports plan T12)
 // ===========================================================================

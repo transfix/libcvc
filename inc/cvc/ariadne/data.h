@@ -119,8 +119,10 @@ using DataDecoder = std::function<void(DataDecode &)>;
 // volume_grid_session (a volume grid session's JSON, cvc/volume/volume_grid.h, at `session`),
 // contours (a cvc::contour_stack, cvc/geometry/contours.h, at `contours`: .ser, .contour, .cvcc and
 // the other formats the app reads; a .ser's section files come from its archive or the page's
-// preload) and molecule (a cvc::mol::molecule, cvc/mol/molecule.h, at `molecule`: .pdb, .ent, .pqr
-// and .xyzr, and any other format the app's molecule handlers read).
+// preload), molecule (a cvc::mol::molecule, cvc/mol/molecule.h, at `molecule`: .pdb, .ent, .pqr
+// and .xyzr, and any other format the app's molecule handlers read), f2d (F2Dock's input, a
+// cvc::mol::f2d_molecule, cvc/mol/f2d_io.h, at `f2d`: .f2d) and f2d_points (TexMol's points file, a
+// cvc::mol::f2d_points, at `points`; named by as: alone, since .xyz is other software's too).
 // Thread-safe; a decoder runs on a load's worker thread and throws std::exception to fail the
 // load. Another app's documents don't see it.
 void register_data_decoder(cvc::app &app, const std::string &as, DataDecoder decoder);
@@ -154,8 +156,9 @@ using DataEncoder = std::function<std::string(const DataEncode &)>;
 // with: bytes (DataBytes or a std::string), volume (a cvc::volume, in any format libcvc writes, by
 // the file's extension; or a std::vector<cvc::volume> as one file's variables, in a format that
 // holds several, such as .rawv), point_classes (cvc::point_classes as .vgr), volume_grid_session
-// (its JSON), contours (a cvc::contour_stack in a one-file format: .cvcc, .contour or .pcd) and
-// molecule (a cvc::mol::molecule as .pdb, .ent, .pqr or .xyzr, by the file's extension).
+// (its JSON), contours (a cvc::contour_stack in a one-file format: .cvcc, .contour or .pcd),
+// molecule (a cvc::mol::molecule as .pdb, .ent, .pqr or .xyzr, by the file's extension), f2d (a
+// cvc::mol::f2d_molecule as .f2d) and f2d_points (a cvc::mol::f2d_points as TexMol's points file).
 // Each takes the payload as a std::shared_ptr<const T>, a std::shared_ptr<T> or a T.
 // Thread-safe and per app, as the decoders are.
 void register_data_encoder(cvc::app &app, const std::string &as, DataEncoder encoder);

@@ -1,8 +1,9 @@
 """pycvc's molecules (pycvc_mol.i, pycvc_jobs.i): the TexMol ports' cvc::mol from Python (TexMol
 plan M0 part 2, docs/roadmap/TEXMOL-F2DOCK-ARISRV-ROADMAP.md §2.2): 1GRL read with keywords and its
 facts, every writer's round trip, a file's IOError and a parameter's ValueError, a molecule built in
-Python, the view, the group tree against TexMol's (tools/texmol-goldens), the torsions, the blur, the
-GIL released during a call, and the jobs' steps, cancel and the app they keep alive."""
+Python, the view, the group tree against TexMol's (tools/texmol-goldens), the torsions, the blur (its
+functions, box and colours), the GIL released during a call, and the jobs' steps, cancel and the app
+they keep alive."""
 
 import gc
 import math
@@ -202,6 +203,81 @@ def test_the_blur():
     fine = pycvc.blur(app, grl, pycvc.blur_params(resolution=1.5, blobbiness=-0.5))
     assert fine.XDim() > vol.XDim()
     raises(ValueError, pycvc.blur, app, grl, resolution=-1.0)
+
+
+def test_the_blur_functions_box_and_colours():
+    # What each blob carries: TexMol's hydrophobicities and charges, from the residue-atom table.
+    ca = next(a for a in grl_atoms if a.name == "CA" and a.residue == "ALA")
+    assert pycvc.blur_weight(ca, "electron_density") == 1.0
+    assert pycvc.blur_weight(ca, "atom_hydrophobicity") == -1.0
+    raises(ValueError, pycvc.blur_weight, ca, "vibes")
+    hyd = pycvc.blur(app, grl, resolution=3.0, function="residue_hydrophobicity")
+    assert hyd.min_value() < 0.0 < hyd.max_value()  # hydrophobic and hydrophilic both
+    q = pycvc.blur(app, grl, resolution=3.0, function="charge")
+    assert q.min_value() < 0.0 < q.max_value()
+    raises(ValueError, pycvc.blur, app, grl, function="vibes")
+    # An explicit box: its extent over the resolution, plus 3.
+    boxed = pycvc.blur(app, grl, resolution=2.0, box=[-10, -10, -10, 10, 10, 10])
+    assert (boxed.XDim(), boxed.YDim(), boxed.ZDim()) == (13, 13, 13)
+    raises(ValueError, pycvc.blur, app, grl, box=[0, 0, 0, 1])
+    # Colour: by a scheme, or one colour an atom.
+    d, r, g, b = pycvc.blur_with_colors(app, grl, resolution=3.0, color_by="chain")
+    assert (r.XDim(), g.YDim(), b.ZDim()) == (d.XDim(), d.YDim(), d.ZDim())
+    assert max(r.max_value(), g.max_value(), b.max_value()) > 0
+    reds = [(255, 0, 0)] * len(grl_atoms)
+    d2, r2, g2, b2 = pycvc.blur_with_colors(app, grl, resolution=3.0, colors=reds)
+    assert r2.max_value() == 255 and g2.max_value() == 0 and b2.max_value() == 0
+    raises(ValueError, pycvc.blur_with_colors, app, grl, resolution=3.0)  # no colour asked for
+    raises(ValueError, pycvc.blur_with_colors, app, grl, colors=[(1, 2, 3)])  # 1 for 4186 atoms
+    raises(ValueError, pycvc.blur_with_colors, app, grl, colors=[(1, 2, 300)] * len(grl_atoms))
+    job = pycvc.blur_with_colors_job(app, grl, resolution=3.0, color_by="element")
+    res = job.run(budget=4096)
+    assert res.density.XDim() == d.XDim() and res.red.XDim() == d.XDim()
+    # Every atom red: every point red or black, never another colour.
+    assert g2.max_value() == 0 and b2.max_value() == 0
+
+
+def test_the_ses():
+    f = pycvc.ses(app, grl, dims=[24, 24, 24])
+    assert (f.XDim(), f.YDim(), f.ZDim()) == (24, 24, 24)
+    assert abs(f.min_value() - (-1.4)) < 1e-6 and f.max_value() > 1.4  # outside; inside the SES
+    raises(ValueError, pycvc.ses, app, grl, probe_radius=-1.0)
+    raises(ValueError, pycvc.ses, app, grl, dims=[1, 2])
+    job = pycvc.ses_job(app, grl, dims=[24, 24, 24])
+    g = job.run(budget=4096)
+    assert g.XDim() == 24
+
+
+def test_make_f2d():
+    # The goldens' points and TexMol's own files (tools/texmol-goldens), through the app's handlers.
+    pqr = pycvc.read_molecule(app, os.path.join(REPO, "examples", "data", "molecules",
+                                                "1pnx_n.pqr"))
+    points = pycvc.read_f2d_points(app, os.path.join(GOLDENS, "f2d", "1pnx_n.xyz"))
+    assert len(points) == len(points.points) > 0
+    with tempfile.TemporaryDirectory() as d:
+        for role in ("receptor", "ligand"):
+            f = pycvc.make_f2d(pqr, points, role=role)
+            assert len(f) == len(f.kinds) == len(f.atoms.atoms), role
+            assert f.count("interior") == sum(1 for k in f.kinds if k == "interior"), role
+            out = os.path.join(d, role + ".f2d")
+            pycvc.write_f2d(app, f, out)
+            golden = os.path.join(GOLDENS, "f2d", "1pnx_n_%s.f2d" % role)
+            with open(out) as got, open(golden) as want:
+                assert got.read() == want.read(), role
+            back = pycvc.read_f2d(app, out)
+            assert back.kinds == f.kinds, role
+            pycvc.write_molecule(app, f.atoms, os.path.join(d, role + "_f2d.pqr"))
+            side = pycvc.read_molecule(app, os.path.join(d, role + "_f2d.pqr"))
+            assert len(side.atoms) == len(f), role
+        pycvc.write_f2d_points(app, points, os.path.join(d, "p.xyz"))
+        assert len(pycvc.read_f2d_points(app, os.path.join(d, "p.xyz"))) == len(points)
+        raises(IOError, pycvc.read_f2d, app, os.path.join(d, "missing.f2d"))
+        raises(IOError, pycvc.write_f2d, app, f, os.path.join(d, "r.pdb"))
+    f = pycvc.make_f2d(pqr, [("E", 1.0, 2.0, 3.0)])
+    assert f.kinds == ("skin",) and f.atoms.atoms[0].residue == "HOH"
+    raises(ValueError, pycvc.make_f2d, pqr, points, role="bystander")
+    raises(ValueError, pycvc.make_f2d, pqr, [("X", 0, 0, 0)])
+    raises(ValueError, pycvc.make_f2d, pqr, [("I", 0, 0)])
 
 
 def test_the_gil_is_released():

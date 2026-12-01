@@ -46,6 +46,40 @@ scheduler in slices with progress for the UI, interactive on one thread (§1 ite
   pycvc's molecules and their jobs. The A/B against TexMol's own PDBParser on 1GRL
   (`tools/texmol-goldens`, `parser_legacy`): the tree line for line, the walk's atom order, and
   phi and psi to 2e-5 wherever TexMol's neighbour was the real one (874 angles).
+- **T1 part 2, the densities** (2026-11-28, in review, stacked on #1626; phase T1b of
+  VOLROVER-TEXMOL-APPS-ROADMAP.md): `cvc::mol::blur` carries what TexMol's other blur maps did
+  (`function`: the per-atom and per-residue hydrophobicities from the residue-atom table, and the
+  atoms' charges, which TexMol called its electrostatic potential: a charge-weighted blob reaching
+  12.5 Å, not a Coulomb potential), an explicit box, and colour (each grid point the colour of
+  the atom giving it the most). `mol.colored-blur`, `cvc mol-blur --function --color-by` and
+  pycvc's `blur_with_colors`. Its A/B: every case bit for bit against TexMol's GOABlur, on 1GRL
+  and on a PQR file (chain N of 1PNX, PDB2PQR's charges).
+- **T1 part 2, the solvent-excluded surface** (2026-11-29, in review, stacked on the densities):
+  `cvc::mol::ses` (`inc/cvc/mol/ses.h`), SkinRegion2 and SphericalPatch as a resumable stepper:
+  -probe outside the SAS, 10 probe radii inside an atom, and between, the distance to the SAS, so
+  its isosurface at the probe radius is the SES. `mol.ses`, `cvc mol-ses` and pycvc's `ses`. Its
+  A/B (`ses_legacy`): with `texmol_quirks`, 1GRL's 48^3 field bit for bit. SphericalPatch slipped
+  four ways (z faces never tested, a centre found by x alone, an edge's second crossing dropped, a
+  division by zero over a face circle's centre); by default all four are fixed. Area and
+  enclosed volume need no port: `compute_contour_spectrum` gives both on any grid, wasm
+  included (TexMol's AreaVolume also swapped two of its six tetrahedra's values and returned 0
+  for the area).
+- **T1 part 2, F2D generation** (2026-11-29, in review, stacked on the SES): `cvc::mol::make_f2d`
+  (`inc/cvc/mol/f2d.h`), F2DGenerator in memory: F2Dock's input records (a molecule and each
+  record's kind) from a molecule and its interior and skin points, for a receptor or a ligand.
+  Files are libcvc's (`inc/cvc/mol/f2d_io.h`): F2Dock's `.f2d` and TexMol's points (`.xyz`) as each
+  app's handlers and as the data system's `f2d` and `f2d_points` codecs; the records as a PQR are
+  a molecule's. `mol.f2d`, `cvc mol-f2d` and pycvc's `make_f2d`. Its A/B (`f2d_legacy`, with
+  TexMol's own PQR reader): the `.f2d` byte for byte and the side PQR's chains, for both roles, on
+  1PNX's chain N. F2Dock's own port (§3, F1 onward) builds on the same: in-memory records, files
+  through libcvc's handlers. Still to come in T1 part 2: the skin points themselves
+  (SkinGenerator from a surface mesh, AtomPopulator), the
+  molecular surface as a job (the field's or the blur's isosurface through mesher_stepper, which
+  arigl-web builds too). SignDistanceMolSurface (the "skin region" field) stays behind for now: it
+  indexes its grid as i dim0^2 + j dim1 + k (right for cubic grids only) and its interior test
+  skips the first slabs of y and z. Left out: TexMol's MultilevelBlur and
+  RadiusOptimizer, broken there (an uninitialised radius array, a loop over the wrong atom, a
+  `memset` with '0'), so nothing to compare against.
 **Asked for (Joe, 2026-11-09):** port TexMol's legacy libraries; port the F2Dock server to arisrv
 and Ariadne documents, with TexMol talking to it; consider conference mode for this; make arisrv
 general for TexMol and VolumeRover compute tasks; and load scientific visualizations and digital

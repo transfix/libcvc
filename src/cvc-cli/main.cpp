@@ -53,8 +53,11 @@
 #include <cvc/geometry/tiler.h>
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/f2d.h>
+#include <cvc/mol/f2d_io.h>
 #include <cvc/mol/groups.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/mol/ses.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 #include <cvc/nav/coef_mlp.h>
@@ -1213,12 +1216,16 @@ static int cmd_mol_view(cvc::app &app, int argc, char **argv) {
 
 static int cmd_mol_blur(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
-      "cvc mol-blur - a molecule's electron density as a volume (cvc::mol::blur, TexMol's "
-      "GOABlur)\n\n"
-      "Each atom adds exp(B (r^2/R^2 - 1)); --blobbiness is B (negative; nearer 0 blurs more), "
-      "--resolution the grid's spacing in Å.\n\n"
-      "Example:\n"
-      "  cvc mol-blur 1grl.pdb 1grl.rawiv --resolution 2 --blobbiness -0.5\n");
+      "cvc mol-blur - a molecule's density as a volume (cvc::mol::blur, TexMol's GOABlur)\n\n"
+      "Each atom adds w exp(B (r^2/R^2 - 1)); --blobbiness is B (negative; nearer 0 blurs more), "
+      "--resolution the grid's spacing in Å, and --function what w is: 1 (electron_density), "
+      "the residue-atom table's atom_hydrophobicity or residue_hydrophobicity, or the atom's "
+      "charge. --color-by colours the grid by the atom giving each point the most and writes "
+      "four variables, red, green, blue and the density (a .rawv, as TexMol's coloured maps).\n\n"
+      "Examples:\n"
+      "  cvc mol-blur 1grl.pdb 1grl.rawiv --resolution 2 --blobbiness -0.5\n"
+      "  cvc mol-blur 1abc.pqr charge.rawiv --function charge\n"
+      "  cvc mol-blur 1grl.pdb 1grl.rawv --color-by chain\n");
   desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
                                             "input molecule")(
       "output,o", po::value<std::string>()->required(), "output volume");
@@ -1238,11 +1245,111 @@ static int cmd_mol_blur(cvc::app &app, int argc, char **argv) {
   if (!pb.ok())
     throw std::runtime_error("cvc mol-blur: " + pb.message());
   const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-blur");
-  cvc::volume v = cvc::mol::blur(app, m, pb.value);
   const std::string out = vm["output"].as<std::string>();
+  if (!pb.value.color_by.empty()) {
+    cvc::mol::colored_density d = cvc::mol::blur_with_colors(app, m, pb.value);
+    cvc::writeVolumeFile(app, {d.colors.red, d.colors.green, d.colors.blue, d.density}, out);
+    std::cout << "Wrote a " << d.density.XDim() << "x" << d.density.YDim() << "x"
+              << d.density.ZDim() << " density of " << m.atoms.size() << " atoms, coloured by "
+              << pb.value.color_by << ", to " << out << "\n";
+    return 0;
+  }
+  cvc::volume v = cvc::mol::blur(app, m, pb.value);
   v.write(out);
   std::cout << "Wrote a " << v.XDim() << "x" << v.YDim() << "x" << v.ZDim() << " density of "
             << m.atoms.size() << " atoms to " << out << "\n";
+  return 0;
+}
+
+static int cmd_mol_ses(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-ses - a molecule's solvent-excluded surface as a distance field (cvc::mol::ses, "
+      "TexMol's SkinRegion2)\n\n"
+      "Each grid point holds -probe outside the solvent-accessible surface, 10 probe radii "
+      "inside an atom, and between, its distance to that surface: the isosurface at "
+      "--probe-radius is the SES. --color-by writes four variables, red, green, blue and the "
+      "field.\n\n"
+      "Examples:\n"
+      "  cvc mol-ses 1grl.pdb 1grl_ses.rawiv --dims 96,96,96\n"
+      "  cvc mol-ses 1grl.pdb 1grl_ses.rawv --color-by chain\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")(
+      "output,o", po::value<std::string>()->required(), "output volume");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::ses_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::ses_params> ps =
+      cvc::params_from_options<cvc::mol::ses_params>(vm);
+  if (!ps.ok())
+    throw std::runtime_error("cvc mol-ses: " + ps.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-ses");
+  const std::string out = vm["output"].as<std::string>();
+  cvc::mol::ses_stepper s(app, m, ps.value);
+  s.step(0);
+  cvc::volume field = s.take();
+  if (!ps.value.color_by.empty()) {
+    cvc::mol::blur_colors c = s.take_colors();
+    cvc::writeVolumeFile(app, {c.red, c.green, c.blue, field}, out);
+  } else {
+    field.write(out);
+  }
+  std::cout << "Wrote a " << field.XDim() << "x" << field.YDim() << "x" << field.ZDim()
+            << " SES field of " << m.atoms.size() << " atoms (probe " << ps.value.probe_radius
+            << " A) to " << out << "\n";
+  return 0;
+}
+
+static int cmd_mol_f2d(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-f2d - F2Dock's input file from a molecule and its points (cvc::mol::make_f2d, "
+      "TexMol's F2DGenerator)\n\n"
+      "The points file is TexMol's .xyz: a count, then I (an interior atom's centre) or E (a "
+      "skin point), x, y, z and a charge a line. Writes the .f2d and, as TexMol did, the records "
+      "as a PQR beside it (--pqr, else <points minus its extension>_f2d.pqr; any molecule format "
+      "by its extension).\n\n"
+      "Example:\n"
+      "  cvc mol-f2d receptor.pqr receptor.xyz receptor.f2d --role receptor --skin-radius 1.1\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule (a PQR file has the charges)")(
+      "points,p", po::value<std::string>()->required(), "TexMol's points file (.xyz)")(
+      "output,o", po::value<std::string>()->required(),
+      "output .f2d")("pqr", po::value<std::string>(), "the records' molecule file beside it");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::f2d_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("points", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::f2d_params> pf =
+      cvc::params_from_options<cvc::mol::f2d_params>(vm);
+  if (!pf.ok())
+    throw std::runtime_error("cvc mol-f2d: " + pf.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-f2d");
+  const std::string points_path = vm["points"].as<std::string>();
+  const cvc::mol::f2d_points points = cvc::mol::read_f2d_points(app, points_path);
+  const cvc::mol::f2d_molecule f = cvc::mol::make_f2d(m, points, pf.value);
+  const std::string out = vm["output"].as<std::string>();
+  const std::string pqr = vm.count("pqr") ? vm["pqr"].as<std::string>()
+                          : points_path.size() > 4
+                              ? points_path.substr(0, points_path.size() - 4) + "_f2d.pqr"
+                              : points_path + "_f2d.pqr";
+  cvc::mol::write_f2d(app, f, out);
+  cvc::mol::write_molecule(app, f.atoms, pqr);
+  std::cout << "Wrote " << out << " and " << pqr << " (" << f.size() << " records from "
+            << m.atoms.size() << " atoms and " << points.points.size() << " points)\n";
   return 0;
 }
 
@@ -4160,7 +4267,9 @@ static const command_entry commands[] = {
   {"mol-info",       "Molecules",       "what a molecule file holds (tree, torsions)",    cmd_mol_info},
   {"mol-convert",    "Molecules",       "write a molecule as PDB, PQR, XYZR or PTS",      cmd_mol_convert},
   {"mol-view",       "Molecules",       "a molecule as a mesh: spheres, sticks, cartoon", cmd_mol_view},
-  {"mol-blur",       "Molecules",       "a molecule's electron density as a volume",       cmd_mol_blur},
+  {"mol-blur",       "Molecules",       "a molecule's density as a volume",                cmd_mol_blur},
+  {"mol-ses",        "Molecules",       "a molecule's solvent-excluded surface field",     cmd_mol_ses},
+  {"mol-f2d",        "Molecules",       "F2Dock's input file from a molecule and its points", cmd_mol_f2d},
 
   // ── Volume arithmetic ──
   {"add",            "Vol Arithmetic",  "add two volumes element-wise",                   cmd_add},

@@ -8,23 +8,31 @@ TexMol original. This script:
      need), or uses --texmol DIR;
   2. builds blur_legacy and parser_legacy with this directory's CMakeLists.txt (never part of
      libcvc's build);
-  3. runs blur_legacy on each case below, and parser_legacy once, on
-     examples/data/molecules/1grl.pdb;
+  3. runs blur_legacy on each case below (PDB 1GRL, and for charges from a PQR file, chain N of
+     the ribosome 1PNX), and parser_legacy once, on examples/data/molecules/1grl.pdb;
   4. writes the goldens to src/cvc/tests/data/texmol-goldens/blur/ (or --out) and .../parser/ (or
      --parser-out), or, with --check, makes them in a scratch directory and compares them with
      what is committed.
 
 The goldens:
   1grl.atoms.txt        the atoms TexMol's parser read, in its order (x y z radius, %.9g); the same
-                        for every case, so written once
+                        for every 1GRL case, so written once (1pnx_n.atoms.txt for the PQR's)
   <case>.f32            the density (float32 little-endian, x fastest)
+  <case>.rgb            with colour, the grid's colours (red, green, blue a byte each, x fastest)
   <case>.grid.txt       the grid's dims, then its box's min and max (%.9g)
   <case>.json           the case, the TexMol sha, the platform and the files' SHA-256
+  ses/<case>.f32        SkinRegion2's solvent-excluded surface field (ses_driver.cpp), with its
+                        .grid.txt and .json
+  f2d/1pnx_n.xyz        the points F2DGenerator reads (an interior or exterior point a line),
+                        made from 1pnx_n.pqr by points_for_f2d() below
+  f2d/1pnx_n_<role>.f2d F2DGenerator's F2Dock input for the receptor and the ligand
+                        (f2d_driver.cpp), with the _f2d.pqr it writes beside it and a .json
   parser/1grl.tree.txt  the parser's group tree, a line a group, each residue with its phi and psi
                         (parser_driver.cpp), and 1grl.tree.json beside it
 
---check compares the atoms, grids and tree exactly, each density to within 1e-5 relative and each
-torsion to within 1e-6, since a compiler may round a float sum or an acos differently.
+--check compares the atoms, grids and tree exactly, each density to within 1e-5 relative, each
+torsion to within 1e-6 and the colours at all but 0.1% of the points, since a compiler may round a
+float sum, an exp or an acos differently.
 
     python3 tools/texmol-goldens/make_goldens.py            # write the goldens
     python3 tools/texmol-goldens/make_goldens.py --check    # they must not change
@@ -47,16 +55,36 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 TEXMOL_URL = "https://github.com/transfix/TexMol.git"
 SPARSE = ["inc/PDBParser", "src/PDBParser", "inc/Blurmaps", "src/Blurmaps", "inc/Utility",
+          "inc/GOAFileTypes", "src/GOAFileTypes", "src/DPG",
           "src/Utility", "inc/UsefulMath", "src/UsefulMath", "inc/SimpleVolumeData",
           "src/SimpleVolumeData", "inc/DPG", "inc/ByteOrder", "src/ByteOrder", "inc/ColorManager",
-          "src/ColorManager", "inc/TexMol"]
-PDB = os.path.join(REPO, "examples", "data", "molecules", "1grl.pdb")
-# name: (resolution in Å, blobbiness)
+          "src/ColorManager", "inc/TexMol", "inc/SphericalPatchIntersections",
+          "src/SphericalPatchIntersections"]
+MOLECULES = os.path.join(REPO, "examples", "data", "molecules")
+PDB = os.path.join(MOLECULES, "1grl.pdb")
+# name: (input, resolution in Å, blobbiness, blur_legacy's further arguments)
 CASES = {
-    "1grl_r1.5": (1.5, -2.3442),  # TexMol's default blobbiness
-    "1grl_coarse": (2.0, -0.5),   # a low-resolution map, the skeleton demo's kind
+    "1grl_r1.5": ("1grl.pdb", 1.5, -2.3442, []),  # TexMol's default blobbiness
+    "1grl_coarse": ("1grl.pdb", 2.0, -0.5, []),   # a low-resolution map, the skeleton demo's kind
+    # T1 part 2: the other densities, an explicit box, and charges and colours from a PQR file.
+    "1grl_atom_hydro": ("1grl.pdb", 2.0, -2.3442, ["atom_hydro"]),
+    "1grl_residue_hydro": ("1grl.pdb", 2.0, -2.3442, ["residue_hydro"]),
+    "1grl_charge": ("1grl.pdb", 2.0, -2.3442, ["charge"]),
+    "1grl_box": ("1grl.pdb", 2.0, -2.3442, ["--box", "-20", "-20", "-60", "30", "30", "0"]),
+    "1pnx_n_charge": ("1pnx_n.pqr", 1.5, -2.3442, ["charge"]),
+    "1pnx_n_colors": ("1pnx_n.pqr", 1.5, -2.3442, ["--colors"]),
 }
+# The SES field (ses_legacy): name: (grid points a side, probe radius in Å, depth)
+SES_CASES = {
+    "1grl_ses48": (48, 1.4, 3),  # TexMol's probe and depth
+}
+# F2D generation (f2d_legacy): the roles, a skin atom radius of 1.1 Å (molsurf's default).
+F2D_ROLES = ("receptor", "ligand")
+F2D_SKIN_RADIUS = 1.1
+FUNCTIONS = {"atom_hydro": "per-atom hydrophobicity", "residue_hydro": "per-residue hydrophobicity",
+             "charge": "charge (ELECTROSTATIC_POTENTIAL)"}
 TOLERANCE = 1e-5
+COLOR_TOLERANCE = 1e-3  # the fraction of grid points whose colour may differ (a near tie)
 TORSION_TOLERANCE = 1e-6  # radians
 
 
@@ -176,6 +204,40 @@ def densities_differ(made, kept):
     return None if worst <= TOLERANCE else "a voxel %.3g off (relative)" % worst
 
 
+def points_for_f2d(pqr, out):
+    """F2DGenerator's points from a PQR file, by a fixed rule: every atom but each third is an
+    interior point (I) at its centre as the file writes it; each tenth atom also gives an exterior
+    point (E) 2.5 Å along x from its centre. TexMol made these with SkinGenerator or molsurf's
+    -surfaceAtoms; any points serve to compare the generators."""
+    atoms = []
+    with open(pqr) as f:
+        for line in f:
+            if line.startswith(("ATOM", "HETATM")):
+                t = line.split()
+                atoms.append((t[-5], t[-4], t[-3]))
+    lines = []
+    for i, (x, y, z) in enumerate(atoms):
+        if i % 3 != 2:
+            lines.append("I %s %s %s 0.0" % (x, y, z))
+        if i % 10 == 0:
+            lines.append("E %.3f %s %s 0.0" % (float(x) + 2.5, y, z))
+    with open(out, "w", newline="\n") as f:
+        f.write("%d\n" % len(lines))
+        f.write("\n".join(lines) + "\n")
+
+
+def colors_differ(made, kept):
+    """Why two colour grids (.rgb) differ at more than COLOR_TOLERANCE of their points, or None:
+    another compiler's exp() may tip two atoms' nearly equal blobs the other way."""
+    with open(made, "rb") as f, open(kept, "rb") as g:
+        a, b = f.read(), g.read()
+    if len(a) != len(b):
+        return "%d bytes, not %d" % (len(a), len(b))
+    points = len(a) // 3
+    off = sum(1 for i in range(points) if a[3 * i:3 * i + 3] != b[3 * i:3 * i + 3])
+    return None if off <= COLOR_TOLERANCE * points else "%d of %d points" % (off, points)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--work", default=os.path.join(tempfile.gettempdir(), "texmol-goldens"),
@@ -185,6 +247,10 @@ def main():
                                                    "texmol-goldens", "blur"))
     ap.add_argument("--parser-out", default=os.path.join(REPO, "src", "cvc", "tests", "data",
                                                           "texmol-goldens", "parser"))
+    ap.add_argument("--ses-out", default=os.path.join(REPO, "src", "cvc", "tests", "data",
+                                                       "texmol-goldens", "ses"))
+    ap.add_argument("--f2d-out", default=os.path.join(REPO, "src", "cvc", "tests", "data",
+                                                       "texmol-goldens", "f2d"))
     ap.add_argument("--check", action="store_true",
                     help="make the goldens in a scratch directory and compare them with --out")
     args = ap.parse_args()
@@ -195,10 +261,14 @@ def main():
     texmol = os.path.abspath(args.texmol) if args.texmol else fetch(sha, work)
     exe = build(texmol, work)
     parser_exe = build(texmol, work, "parser_legacy")
+    ses_exe = build(texmol, work, "ses_legacy")
+    f2d_exe = build(texmol, work, "f2d_legacy")
 
     out = os.path.join(work, "check") if args.check else args.out
     parser_out = os.path.join(work, "check-parser") if args.check else args.parser_out
-    for d in (out, parser_out):
+    ses_out = os.path.join(work, "check-ses") if args.check else args.ses_out
+    f2d_out = os.path.join(work, "check-f2d") if args.check else args.f2d_out
+    for d in (out, parser_out, ses_out, f2d_out):
         if args.check and os.path.exists(d):
             shutil.rmtree(d)
         os.makedirs(d, exist_ok=True)
@@ -217,45 +287,104 @@ def main():
             "platform": describe_platform(),
         }, f, indent=2)
         f.write("\n")
-    atoms = None
-    for case, (resolution, blobbiness) in sorted(CASES.items()):
+    atoms = {}  # input: the atoms the first of its cases read
+    for case, (source, resolution, blobbiness, extra) in sorted(CASES.items()):
         prefix = os.path.join(out, case)
-        run([exe, PDB, repr(resolution), repr(blobbiness), prefix])
+        path = os.path.join(MOLECULES, source)
+        run([exe, path, repr(resolution), repr(blobbiness), prefix] + extra)
         with open(prefix + ".atoms.txt", "rb") as f:
             these = f.read()
         os.remove(prefix + ".atoms.txt")
-        if atoms is None:
-            atoms = these
-            with open(os.path.join(out, "1grl.atoms.txt"), "wb") as f:
-                f.write(atoms)
-        elif these != atoms:
+        stem = os.path.splitext(source)[0]
+        atoms_file = os.path.join(out, stem + ".atoms.txt")
+        if stem not in atoms:
+            atoms[stem] = these
+            with open(atoms_file, "wb") as f:
+                f.write(these)
+        elif these != atoms[stem]:
             raise SystemExit(case + ": the parser read other atoms than the first case")
+        what = [FUNCTIONS[a] for a in extra if a in FUNCTIONS] or ["electron density"]
+        if "--box" in extra:
+            what.append("an explicit box")
+        if "--colors" in extra:
+            what.append("with colour")
         golden = {
-            "library": "TexMol PDBParser + Blurmaps GOABlur (electron density, van der Waals radii)",
+            "library": "TexMol PDBParser + Blurmaps GOABlur (%s, van der Waals radii)" %
+                       ", ".join(what),
             "texmol": sha,
             "case": case,
-            "input": "examples/data/molecules/1grl.pdb",
-            "input_sha256": sha256(PDB, text=True),
+            "input": "examples/data/molecules/" + source,
+            "input_sha256": sha256(path, text=True),
             "resolution": resolution,
             "blobbiness": blobbiness,
+            "arguments": extra,
             "density_sha256": sha256(prefix + ".f32"),
             "grid_sha256": sha256(prefix + ".grid.txt", text=True),
-            "atoms_sha256": sha256(os.path.join(out, "1grl.atoms.txt"), text=True),
+            "atoms_sha256": sha256(atoms_file, text=True),
             "made_by": "tools/texmol-goldens/make_goldens.py",
             "platform": describe_platform(),
         }
+        if "--colors" in extra:
+            golden["colors_sha256"] = sha256(prefix + ".rgb")
         with open(prefix + ".json", "w", newline="\n") as f:
             json.dump(golden, f, indent=2)
             f.write("\n")
 
+    for case, (dim, probe, depth) in sorted(SES_CASES.items()):
+        prefix = os.path.join(ses_out, case)
+        run([ses_exe, PDB, str(dim), repr(probe), str(depth), prefix])
+        with open(prefix + ".json", "w", newline="\n") as f:
+            json.dump({
+                "library": "TexMol PDBParser + Blurmaps SkinRegion2 + SphericalPatch (the SES "
+                           "field, van der Waals radii)",
+                "texmol": sha,
+                "case": case,
+                "input": "examples/data/molecules/1grl.pdb",
+                "input_sha256": sha256(PDB, text=True),
+                "dims": [dim, dim, dim],
+                "probe_radius": probe,
+                "depth": depth,
+                "field_sha256": sha256(prefix + ".f32"),
+                "grid_sha256": sha256(prefix + ".grid.txt", text=True),
+                "made_by": "tools/texmol-goldens/make_goldens.py",
+                "platform": describe_platform(),
+            }, f, indent=2)
+            f.write("\n")
+
+    pqr = os.path.join(MOLECULES, "1pnx_n.pqr")
+    xyz = os.path.join(f2d_out, "1pnx_n.xyz")
+    points_for_f2d(pqr, xyz)
+    side = xyz[:-4] + "_f2d.pqr"  # F2DGenerator's own name for it
+    for role in F2D_ROLES:
+        f2d = os.path.join(f2d_out, "1pnx_n_%s.f2d" % role)
+        run([f2d_exe, pqr, xyz, role, repr(F2D_SKIN_RADIUS), f2d])
+        os.replace(side, os.path.join(f2d_out, "1pnx_n_%s_f2d.pqr" % role))
+    with open(os.path.join(f2d_out, "1pnx_n.json"), "w", newline="\n") as f:
+        json.dump({
+            "library": "TexMol GOAFileTypes (PQR) + Blurmaps F2DGenerator + DPG",
+            "texmol": sha,
+            "input": "examples/data/molecules/1pnx_n.pqr",
+            "input_sha256": sha256(pqr, text=True),
+            "points_sha256": sha256(xyz, text=True),
+            "skin_atom_radius": F2D_SKIN_RADIUS,
+            "f2d_sha256": {r: sha256(os.path.join(f2d_out, "1pnx_n_%s.f2d" % r), text=True)
+                           for r in F2D_ROLES},
+            "made_by": "tools/texmol-goldens/make_goldens.py",
+            "platform": describe_platform(),
+        }, f, indent=2)
+        f.write("\n")
+
     if not args.check:
-        print("wrote the goldens to " + out + " and " + parser_out)
+        print("wrote the goldens to " + out + ", " + parser_out + ", " + ses_out + " and " +
+              f2d_out)
         return
     problems = []
     why = trees_differ(tree, os.path.join(args.parser_out, "1grl.tree.txt"))
     if why:
         problems.append("1grl.tree.txt: " + why)
-    for name in ["1grl.atoms.txt"] + [c + ".grid.txt" for c in sorted(CASES)]:
+    names = sorted(set(os.path.splitext(c[0])[0] + ".atoms.txt" for c in CASES.values()))
+    names += [c + ".grid.txt" for c in sorted(CASES)]
+    for name in names:
         with open(os.path.join(out, name), "rb") as f, open(os.path.join(args.out, name), "rb") as g:
             if f.read().replace(b"\r\n", b"\n") != g.read().replace(b"\r\n", b"\n"):
                 problems.append(name + " differs")
@@ -263,6 +392,25 @@ def main():
         why = densities_differ(os.path.join(out, case + ".f32"), os.path.join(args.out, case + ".f32"))
         if why:
             problems.append(case + ".f32: " + why)
+        if "--colors" in CASES[case][3]:
+            why = colors_differ(os.path.join(out, case + ".rgb"),
+                                os.path.join(args.out, case + ".rgb"))
+            if why:
+                problems.append(case + ".rgb: " + why)
+    for case in sorted(SES_CASES):
+        made, kept = os.path.join(ses_out, case), os.path.join(args.ses_out, case)
+        with open(made + ".grid.txt", "rb") as f, open(kept + ".grid.txt", "rb") as g:
+            if f.read().replace(b"\r\n", b"\n") != g.read().replace(b"\r\n", b"\n"):
+                problems.append("ses/" + case + ".grid.txt differs")
+        why = densities_differ(made + ".f32", kept + ".f32")
+        if why:
+            problems.append("ses/" + case + ".f32: " + why)
+    for name in ["1pnx_n.xyz"] + ["1pnx_n_%s%s" % (r, e) for r in F2D_ROLES
+                                  for e in (".f2d", "_f2d.pqr")]:
+        with open(os.path.join(f2d_out, name), "rb") as f, \
+                open(os.path.join(args.f2d_out, name), "rb") as g:
+            if f.read().replace(b"\r\n", b"\n") != g.read().replace(b"\r\n", b"\n"):
+                problems.append("f2d/" + name + " differs")
     if problems:
         raise SystemExit("the goldens changed (the new ones are in %s):\n  %s" %
                          (out, "\n  ".join(problems)))

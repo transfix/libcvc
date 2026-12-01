@@ -24,8 +24,9 @@ You need git, cmake, a C++ compiler and Python 3.8 or later. Ninja is used when 
 `--work DIR` says where the checkout and the build go (default: the system temp directory).
 `--texmol DIR` uses an existing checkout instead of fetching one.
 
-CI's `texmol goldens` job runs `--check` on Linux whenever this directory, the goldens or 1GRL
-change. When the check fails, it uploads the goldens it made.
+CI's `texmol goldens` job runs `--check` on Linux whenever this directory, the goldens or the
+molecules (`examples/data/molecules`) change. When the check fails, it uploads the goldens it made
+(blur, parser, ses and f2d).
 
 ## The parser and GOABlur
 
@@ -58,6 +59,70 @@ change. When the check fails, it uploads the goldens it made.
   - The densities match to 1e-5 relative. Most voxels match bit for bit; the rest are the same float
     sums taken in TexMol's order. `--check` uses the same tolerance, so another compiler's rounding
     passes.
+
+## The other densities, a box, and a PQR's charges and colours (T1 part 2)
+
+- **What is run:** `blur_legacy` with a function (`atom_hydro`, `residue_hydro`, `charge`: GOABlur's
+  PER_ATOM_HYDROPHOBICITY, PER_RESIDUE_HYDROPHOBICITY, ELECTROSTATIC_POTENTIAL), with `--box`
+  (`generateBlurmap`'s overload with bbmin and bbmax), or on a PQR file. A PQR is read by the
+  driver itself, each atom made with the file's radius and charge as GOAFileTypes' reader would
+  (`GroupOfAtoms::addAtom` for an atom off the table), and blurred by `generateBlurmap2`, which
+  takes the atoms in file order. `--colors` colours atom i (67 i + 13, 131 i + 7, 29 i + 101) mod
+  256 with alpha 255 and blurs with colour.
+- **Cases:** `1grl_atom_hydro`, `1grl_residue_hydro`, `1grl_charge` (the table's charges) and
+  `1grl_box` (the box -20 -20 -60 to 30 30 0, which cuts the molecule), all at 2 Å; `1pnx_n_charge`
+  and `1pnx_n_colors` at 1.5 Å on `examples/data/molecules/1pnx_n.pqr`, chain N of the ribosome
+  1PNX as PDB2PQR wrote it.
+- **Goldens:** as above, with `1pnx_n.atoms.txt` for the PQR's atoms and `1pnx_n_colors.rgb`, the
+  colours (red, green, blue a byte each per grid point, x fastest).
+- **What `blur_test` checks:**
+  - Each matches bit for bit with MSVC, which made the goldens: the 1GRL cases blur the atoms in
+    TexMol's order (the group tree walked by `cvc::mol::flatten_atoms`), so the sums are TexMol's,
+    and the PQR is in file order on both sides. Elsewhere it allows another libm's exp(): every
+    voxel within 1e-5 of the largest magnitude, nine in ten bit for bit, and the colours at all
+    but 0.1% of the points (`--check` too).
+  - A hydrophobicity comes from the residue-atom table, so an atom off it (a PQR's, or a ligand's)
+    carries none; a charge's blob reaches 1 / (80 cutoff) Å whatever the atom.
+  - A grid point's colour is the atom's giving it the most there.
+
+## The solvent-excluded surface's field (T1 part 2)
+
+- **What is built:** `ses_legacy` (`ses_driver.cpp`), TexMol's PDBParser with Blurmaps'
+  `SkinRegion2.cpp` and SphericalPatchIntersections' `SphericalPatch.cpp` (GOABlur.cpp for the
+  `getTime` SkinRegion2 calls), as at the pinned sha. It runs `SkinRegion2::getSkinRegion` on 1GRL
+  with van der Waals radii and no colour: the field TexMol's "adaptive grid" molecular surface
+  isocontours at the probe radius.
+- **Case:** `1grl_ses48`, a 48^3 grid, probe 1.4 Å, depth 3 (TexMol's defaults).
+- **Goldens:** `src/cvc/tests/data/texmol-goldens/ses/1grl_ses48.f32` (the field, float32
+  little-endian, x fastest), `.grid.txt` and `.json`. `--check` compares the grid exactly and the
+  field to 1e-5 relative.
+- **What `ses_test` checks:**
+  - With `texmol_quirks` and the atoms in TexMol's order, the field is TexMol's bit for bit
+    (all 110,592 points, MSVC).
+  - Without the quirks (SphericalPatch's z faces tested, an edge's second crossing kept, the
+    centre test on all three axes, no division by zero over a face circle's centre), 151 points
+    come out nearer the SAS and none further.
+
+## F2Dock's input file (T1 part 2)
+
+- **What is built:** `f2d_legacy` (`f2d_driver.cpp`), TexMol's PQR reader (GOAFileTypes'
+  `GOALoader`) and Blurmaps' `F2dGenerator.cpp` with DPG's point grid, as at the pinned sha. DPG's
+  cuckoo hashing draws its multipliers from `rand()`, which gives 15 bits with MSVC and 31 with
+  glibc. With 15 the rehashing recurses until the stack overflows, so on MSVC `msvc_rand31.h` is
+  forced into `cuckoo.cc` to give 31 bits. Which multipliers are drawn doesn't change what the
+  generator writes.
+- **Case:** chain N of 1PNX (`examples/data/molecules/1pnx_n.pqr`) with points made from it by a
+  fixed rule (`points_for_f2d`: every atom but each third is an interior point at its centre; each
+  tenth atom also gives a skin point 2.5 Å along x), for the receptor and the ligand, skin atoms of
+  radius 1.1 Å.
+- **Goldens:** `src/cvc/tests/data/texmol-goldens/f2d/`: `1pnx_n.xyz` (the points),
+  `1pnx_n_receptor.f2d` and `1pnx_n_ligand.f2d`, the `_f2d.pqr` F2DGenerator wrote beside each,
+  and `1pnx_n.json`. `--check` compares them byte for byte (line endings aside: TexMol opened them
+  in text mode).
+- **What `f2d_test` checks:** for both roles, `cvc::mol::make_f2d`'s records, written by libcvc's
+  `.f2d` writer (`cvc/mol/f2d_io.h`), are TexMol's file byte for byte, and each record's chain is
+  the one in the PQR TexMol wrote beside it. libcvc writes that PQR with its own molecule writer
+  (`write_molecule`), so its layout is PDB2PQR's, not TexMol's.
 
 ## The parser's group tree and torsions
 
