@@ -149,7 +149,8 @@ const TILER_CONFIG = JSON.stringify({
   preload: [`${SERIES}.ser`, ...Array.from({length: 20}, (_, i) => `${SERIES}.${14 + i}`)],
 });
 // /apps/mol/: the app again, preloading the PDB file molecule.ari's mesh_lab reads (a node's
-// source file is not a reference the page follows).
+// source file is not a reference the page follows; molecule_nodes.ari's data: entry names the same
+// file).
 const MOL_CONFIG = JSON.stringify({preload: ['../data/molecules/1grl.pdb']});
 // /apps/pix/ and /apps/pixsixel/: ari.html with a page config asking for pictures in pixels
 // (iTerm2 images; Sixel, whose cell size the page measures), on pixels.ari's picture, the
@@ -866,6 +867,27 @@ console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(
     inject: LOGGED,
     check: v => v.state === 'running' && v.warnings.length === 0 &&
                 v.out.some(l => /molecule skeleton: [1-9]\d* strands, \d+ sheets \(done: /.test(l)),
+  });
+  // The `molecule` node type (M0b) on the same file, loaded as app data: a cartoon and
+  // ball-and-stick, each built as a sliced job on the single-threaded page. WebGL 2 has no geometry
+  // shaders, so the page draws tessellated spheres, never impostors. Its document prints one line
+  // once both are drawn, and every 300 ticks until then each node's status, which the report shows
+  // when the case fails. A sliced job gets a few milliseconds a frame, so the case allows the two
+  // builds 60 s. The line ends with the ball-and-stick build's status, its counts once it is done
+  // (a failed build's error otherwise).
+  const moleculeDrawn = v => v.state === 'running' && v.warnings.length === 0 &&
+      v.out.some(l => /molecule view: 4186 atoms, ([1-9]\d*) bonds, 518 residues \(mesh spheres; 4186 atoms, \1 bonds\)/.test(l));
+  cases.push({
+    name: 'molecule nodes draw a PDB molecule as a cartoon and as ball-and-stick on the page',
+    url: `${ORIGIN}/apps/mol/?src=molecule_nodes.ari`,
+    inject: LOGGED,
+    graceMs: 60000,
+    check: moleculeDrawn,
+    report: v => moleculeDrawn(v) ? [] : [
+      ...v.warnings.map(w => 'warning: ' + w),
+      ...(v.warning ? ['page warning: ' + v.warning] : []),
+      ...v.out.slice(-12).map(l => 'out: ' + l),
+    ],
   });
   // The tight_cocone component (V1): the app makes a dataset of the embedded bunny, decimated; the
   // component runs cocone.tight on its points a slice at a time on the single-threaded page and

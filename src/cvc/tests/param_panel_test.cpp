@@ -44,6 +44,7 @@
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/mol/blur.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/mol/view.h>
 #include <cvc/state/state.h>
 #include <cvc/volume/class_surfaces.h>
 #include <cvc/volume/contour_tree_params.h>
@@ -202,6 +203,9 @@ std::vector<table_panel> shipped_panels() {
             ""),
       PANEL(cvc::mol::molecule_read_params, "molecule_read", "molecule_read", "Molecule reading",
             "inc/cvc/mol/molecule.h", ""),
+      PANEL(cvc::mol::view_params, "molecule_view", "graphics.root.children.molecule",
+            "Molecule view", "inc/cvc/mol/view.h",
+            "molecule's style, color_by and other view keys"),
       PANEL(cvc::contour_read_params, "contour_read", "graphics.root.children.contours.tiler.read",
             "Contour reading", "inc/cvc/geometry/contours.h", "contour_lab's tiler.read.*"),
       PANEL(cvc::contour_component, "contour_component",
