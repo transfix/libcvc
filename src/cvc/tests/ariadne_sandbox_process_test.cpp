@@ -400,9 +400,14 @@ TEST(AriSandbox, AnUnlistedKindOrABodyThatIsNotAMapClosesThePipe) {
   }
 }
 
+// It starts and answers, and at close it leaves on its own: the graceful path, strictly. Its close
+// grace is 5 s here (the shell's is 500 ms), so a loaded machine still sees it exit by itself; a
+// child that ignored close would end in the kill and fail this test.
 TEST(AriSandbox, ItStartsAndAnswers) {
   ASSERT_TRUE(std::filesystem::exists(test_binary())) << test_binary();
-  ca::SandboxLauncher launcher(test_options());
+  ca::SandboxOptions o = test_options();
+  o.close_grace = 5.0;
+  ca::SandboxLauncher launcher(o);
   std::string why;
   const auto p = launcher.start("counter", &why);
   ASSERT_TRUE(p) << why;
@@ -422,9 +427,24 @@ TEST(AriSandbox, ItStartsAndAnswers) {
   const long long pid = p->os_pid();
   p->close();
   ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
-  EXPECT_TRUE(ended_at_close(p->reason())) << p->reason();
+  EXPECT_EQ(p->reason(), "closed") << "it left on its own at close, within its 5 s";
   EXPECT_TRUE(p->stopped_by_shell());
   EXPECT_TRUE(wait_dead(pid, 10s));
+}
+
+// 4.2: one that ignores close (it reads its pipe no more) is killed once its grace has passed, and
+// the reason says so, apart from "closed".
+TEST(AriSandbox, OneThatIgnoresCloseIsKilledAfterItsGrace) {
+  ca::SandboxLauncher launcher(test_options());
+  const auto p = launcher.start("deaf");
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  ASSERT_TRUE(p->ping(10.0));
+  ASSERT_TRUE(p->send(msg("test.stop_reading")));
+  std::this_thread::sleep_for(200ms);
+  p->close();
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_EQ(p->reason(), "closed (killed after 500 ms)");
+  EXPECT_TRUE(p->stopped_by_shell());
 }
 
 // ari-sandbox itself, from where the shell looks for it: next to the libcvc library.
