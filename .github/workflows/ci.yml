@@ -2658,6 +2658,14 @@ jobs:
   # cross-group points are required in all three legs: SAN_REQUIRED_S2B, appended as
   # SAN_REQUIRED_S1A is. The router protocol's model runs in CTest (its quick suite) and in
   # locks-deep.yml (its deep suite), under no sanitizer: it is Python.
+  #
+  # Threaded execution's Stage 3 (isolated spawns and moves between groups; S3.md section 5)
+  # adds, with S3a (the move core), state_exec_moves_test to every leg: the isolation walk's
+  # cases (WK-1..WK-10: frozen scopes, shared lists and envs, opaque kinds, take and retrack),
+  # the process table's ordered insert (PT-1), posted processes and their never-drop paths,
+  # moves between groups (detach and adopt, a closing or destroyed target, a throwing adopt, the
+  # move window's controls; AD-1..AD-9) and the owner gate (GT-1). Its cases are required in all
+  # three legs: SAN_REQUIRED_S3A, appended as SAN_REQUIRED_S1A is.
   sanitizers:
     name: sanitizers / ${{ matrix.name }}
     runs-on: ubuntu-24.04
@@ -2672,7 +2680,8 @@ jobs:
           # line for a point is its params ("t=8 prog=fib runs=1"). Stage 0's lines, the same in
           # both gcc legs, follow the locks phases'; "(" after a name keeps it from matching a
           # longer one. Stage 1a's are SAN_REQUIRED_S1A's, Stage 1b's SAN_REQUIRED_S1B's,
-          # Stage 2a's SAN_REQUIRED_S2A's and Stage 2b's SAN_REQUIRED_S2B's, in every leg. A leg
+          # Stage 2a's SAN_REQUIRED_S2A's, Stage 2b's SAN_REQUIRED_S2B's and Stage 3a's SAN_REQUIRED_S3A's,
+          # in every leg. A leg
           # may also name its own C and C++ compilers (cc, cxx; the runner's gcc otherwise), C++
           # tests (cxx_tests, for SAN_CXX_TESTS), bench runs (bench, for SAN_BENCH) and how some
           # of its C++ tests run (cxx_runs, run.sh's SAN_CXX_RUNS, with SAN_CXX_RUNS_S2B's lines
@@ -2856,7 +2865,7 @@ jobs:
               async_lane_test thread_pool_test state_exec_locks_test state_exec_locks_model_test
               ariadne_runtime_test state_lifetime_stress_test stream_test net_ws_client_test
               net_engine_test state_exec_coordinator_test state_exec_stackless_evaluator_test
-              state_exec_router_test state_exec_stress_test
+              state_exec_router_test state_exec_stress_test state_exec_moves_test
             cxx_runs: |
               ariadne_runtime_test: CVC_EXEC_THREADS=4 --gtest_filter=-AppLockManager.*
               state_exec_stackless_evaluator_test: --gtest_filter=NativeSite.*
@@ -2880,7 +2889,7 @@ jobs:
         state_exec_grammar_test state_exec_corpus_test state_exec_pegtl_test
         state_exec_gaps_test state_exec_advanced_integration_test state_exec_deep_data_test
         state_exec_bench_test state_exec_groups_test exec_pool_test stream_test net_ws_client_test
-        state_exec_router_test state_exec_stress_test
+        state_exec_router_test state_exec_stress_test state_exec_moves_test
         net_engine_test ariadne_host_test param_table_test result_job_test job_intrinsics_test tet_complex_test
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test
@@ -3255,6 +3264,38 @@ jobs:
         mt.cross_group_msg: pattern=broadcast span=cross t=4 k=4 m=20 pump=fork_join
         mt.cross_group_msg: pattern=broadcast span=cross t=4 k=4 m=20 pump=continuous
       # ^ SAN_REQUIRED_S2B ends here (no comment line inside it).
+      # Stage 3a's required lines (the matrix's `required` format), the same in every leg: the
+      # move test's cases (S3a.0's interface cases; S3.md section 4's WK-1..WK-10, PT-1,
+      # AD-1..AD-9 and GT-1). A case added to them adds its line.
+      SAN_REQUIRED_S3A: |
+        state_exec_moves_test: OK ] MovesInterfaces.TheOwnerGateCountsWhatIsInFlight
+        state_exec_moves_test: OK ] MovesInterfaces.TheRouterHandsOutOneGatePerOwner
+        state_exec_moves_test: OK ] MovesInterfaces.TheSpawnTargetRegistryIsByOwner
+        state_exec_moves_test: OK ] MovesInterfaces.TheDirectoryMoveKeepsTheOwner
+        state_exec_moves_test: OK ] MovesInterfaces.EachRefusalHasAName
+        state_exec_moves_test: OK ] MovesInterfaces.TheSyncSchedulerRefusesAMove
+        state_exec_moves_test: OK ] Walk.WK01_FrozenScopesAreSkipped
+        state_exec_moves_test: OK ] Walk.WK02_AnUnfrozenSharedBaseIsShared
+        state_exec_moves_test: OK ] Walk.WK03_AListAnotherProcessHolds
+        state_exec_moves_test: OK ] Walk.WK04_AFamilyAsASet
+        state_exec_moves_test: OK ] Walk.WK05_OpaqueAndRefusedKinds
+        state_exec_moves_test: OK ] Walk.WK06_KeepAliveAndExtraRoots
+        state_exec_moves_test: OK ] Walk.WK07_RetryAfterCollection
+        state_exec_moves_test: OK ] Walk.WK08_TooLarge
+        state_exec_moves_test: OK ] Walk.WK09_TakeAndRetrack
+        state_exec_moves_test: OK ] Walk.WK10_FrozenScopesHoldNoMutables
+        state_exec_moves_test: OK ] Moves.PT01_InsertOrderedKeepsPidOrder
+        state_exec_moves_test: OK ] Moves.AD01_DetachAndAdopt
+        state_exec_moves_test: OK ] Moves.AD02_AClosingTargetRefuses
+        state_exec_moves_test: OK ] Moves.AD03_ATargetDestroyedWithAnAdoptQueued
+        state_exec_moves_test: OK ] Moves.AD04_AControlInTheMoveWindow
+        state_exec_moves_test: OK ] Moves.AD05_AnAdoptThatThrows
+        state_exec_moves_test: OK ] Moves.AD06_EachRefusalIsNamed
+        state_exec_moves_test: OK ] Moves.AD07_ASpawnEntryWithADrawnPid
+        state_exec_moves_test: OK ] Moves.AD08_TheTargetReapsOrMovesItAtOnce
+        state_exec_moves_test: OK ] Moves.AD09_TheMovedAccountLeavesTheSource
+        state_exec_moves_test: OK ] Moves.GT01_TheOwnerGate
+      # ^ SAN_REQUIRED_S3A ends here (no comment line inside it).
       # The connection engine's (cvc/net/net_engine.h, ARIADNE_NET_ENGINE.md N1, N3) required
       # lines, in every leg: its I/O threads take commands from the test's thread and post events
       # back, so its ordering, group, backpressure, stop and fan-out cases (300 receivers under
@@ -3383,6 +3424,7 @@ jobs:
             ${{ env.SAN_REQUIRED_S1B }}
             ${{ env.SAN_REQUIRED_S2A }}
             ${{ env.SAN_REQUIRED_S2B }}
+            ${{ env.SAN_REQUIRED_S3A }}
             ${{ env.SAN_REQUIRED_NET }}
         run: bash .github/sanitizers/run.sh "${{ matrix.name }}"
 
