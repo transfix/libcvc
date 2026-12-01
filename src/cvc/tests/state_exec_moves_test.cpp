@@ -116,3 +116,1658 @@ TEST(MovesInterfaces, TheSyncSchedulerRefusesAMove) {
 }
 
 } // namespace
+
+// --- S3a: the walk, the table and moves (S3.md 4) ---
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cvc/state/state.h>
+#include <cvc/state/state_exec/async_call.h>
+#include <cvc/state/state_exec/async_host.h>
+#include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/data_job.h>
+#include <cvc/state/state_exec/detail/lock_home.h>
+#include <cvc/state/state_exec/exceptions.h>
+#include <cvc/state/state_exec/heap.h>
+#include <cvc/state/state_exec/intrinsics.h>
+#include <cvc/state/state_exec/parser.h>
+#include <cvc/state/state_exec/process_table.h>
+#include <cvc/state/state_exec/stackless_evaluator.h>
+#include <functional>
+#include <limits>
+#include <map>
+#include <optional>
+#include <queue>
+#include <random>
+#include <set>
+#include <span>
+#include <sstream>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using se::value_t;
+using wk_verdict = se::isolation_report::verdict;
+using mv_clock = std::chrono::steady_clock;
+
+constexpr double kMvInf = std::numeric_limits<double>::infinity();
+// A pump's steps where a case only needs its processes to get on with their programs.
+constexpr std::uint64_t kMvSteps = 200;
+// A process's own backstop, and the ceiling on any loop that waits for an event (rule 7: a hang
+// guard only, far above what the event takes).
+constexpr double kMvProcessCeiling = 300.0;
+constexpr double kMvCeiling = 60.0;
+
+double mv_since(mv_clock::time_point t) {
+  return std::chrono::duration<double>(mv_clock::now() - t).count();
+}
+
+value_t mv_envelope(const std::string &payload) {
+  return se::make_dict({{"payload", value_t(payload)}});
+}
+
+// --- The walk (WK): processes of a bare scheduler, or made by hand ---
+
+const char *wk_name(wk_verdict v) {
+  switch (v) {
+  case wk_verdict::isolated:
+    return "isolated";
+  case wk_verdict::shared:
+    return "shared";
+  case wk_verdict::refused_kind:
+    return "refused_kind";
+  case wk_verdict::opaque:
+    return "opaque";
+  case wk_verdict::too_large:
+    return "too_large";
+  }
+  return "?";
+}
+
+std::string wk_kind(const se::isolation_report &r) { return r.kind ? r.kind : ""; }
+
+// What a report says, for a failure's message.
+std::string wk_says(const se::isolation_report &r) {
+  return std::string(wk_name(r.what)) + " kind=" + (r.kind ? r.kind : "(none)") +
+         " pid=" + std::to_string(r.pid) + " outsider=" + std::to_string(r.outsider) +
+         " path=" + r.path + " nodes=" + std::to_string(r.nodes) + " message=" + r.message();
+}
+
+// A frozen scope over the stdlib, as a host builds a movable child's base: a default environment
+// frozen before any process extends it.
+se::environment_ptr wk_frozen_base() {
+  se::environment_ptr base = se::builtins::make_default_environment();
+  base->frozen = true;
+  return base;
+}
+
+se::isolation_report wk_walk(std::vector<const se::process *> members,
+                             const se::isolation_options &opts = {},
+                             se::isolation_census *census = nullptr) {
+  return se::check_isolated(std::span<const se::process *const>(members.data(), members.size()),
+                            opts, census);
+}
+
+// A bare async scheduler tracking into a registry of the case's, pumped on the test thread. Each
+// process runs in a scope of its own over the base the case gives, with `grab` bound in that
+// scope: (grab) keeps the process that calls it, so the case can walk it between steps.
+struct wk_world {
+  se::cycle_registry_ptr reg = se::make_cycle_registry(); // outlives the scheduler
+  se::async_scheduler sched;
+  std::map<int, se::process_ptr> grabbed;
+
+  wk_world() { sched.set_cycle_registry(reg.get()); }
+  wk_world(const wk_world &) = delete;
+  wk_world &operator=(const wk_world &) = delete;
+
+  // The process's options die with this call, so only the process holds its env.
+  int submit(const std::string &script, const se::environment_ptr &base,
+             std::vector<std::pair<std::string, value_t>> bindings = {},
+             const std::function<void(se::execute_options &)> &tweak = {}) {
+    se::execute_options o;
+    o.env = se::environment::extend(base);
+    for (auto &[name, v] : bindings)
+      o.env->set(name, std::move(v));
+    se::builtins::register_fn(o.env, "grab", [this](se::call_args) -> value_t {
+      grabbed[sched.current_pid()] = sched.current_process();
+      return se::nil_value();
+    });
+    o.max_time = kMvProcessCeiling;
+    if (tweak)
+      tweak(o);
+    return sched.execute(script, o);
+  }
+  void run(std::uint64_t steps) { sched.sync_run_steps(steps); }
+  const se::process *proc(int pid) const {
+    const auto it = grabbed.find(pid);
+    return it == grabbed.end() ? nullptr : it->second.get();
+  }
+  // The walk, on this thread as the scheduler's pump owner, between steps.
+  se::isolation_report walk(std::vector<const se::process *> members,
+                            const se::isolation_options &opts = {},
+                            se::isolation_census *census = nullptr) {
+    se::async_scheduler::pump_owner_scope token(sched);
+    return wk_walk(std::move(members), opts, census);
+  }
+};
+
+// A process made by hand, for the kinds no program makes between steps: a scope of its own over a
+// frozen base, and nothing else.
+se::process_ptr wk_hand_process(int pid) {
+  se::process_ptr p = se::make_process();
+  p->pid = pid;
+  p->state.global_env = se::environment::extend(wk_frozen_base());
+  return p;
+}
+
+// A threaded async call's handle as a future holds it: its call has an owner (a scheduler).
+struct wk_owned_call final : se::detail::awaitable {
+  explicit wk_owned_call(const se::async_scheduler *owner) : owner_(owner) {}
+  const std::string &function_name() const override { return name_; }
+  const se::async_scheduler *owner() const noexcept override { return owner_; }
+  std::uint64_t owner_serial() const noexcept override { return owner_->serial(); }
+  bool finished() const override { return false; }
+  bool wait(std::optional<double>) override { return false; }
+  value_t outcome() override { return se::nil_value(); }
+  std::string name_ = "wk-call";
+  const se::async_scheduler *owner_;
+};
+
+// The bindings of `env` and the scopes above it that hold a list or a dict (a built-in class dict
+// is read-only and shared by design: not counted).
+std::vector<std::string> wk_mutables(const se::environment_ptr &env) {
+  std::vector<std::string> found;
+  int depth = 0;
+  for (const se::environment *e = env.get(); e; e = e->outer.get(), ++depth)
+    for (const auto &[name, v] : e->bindings) {
+      if (std::holds_alternative<se::list_ptr>(v.v))
+        found.push_back(std::to_string(depth) + ":" + name + " (list)");
+      else if (const auto *d = std::get_if<se::dict_ptr>(&v.v);
+               d && *d && !se::is_builtin_class_dict(d->get()))
+        found.push_back(std::to_string(depth) + ":" + name + " (dict)");
+    }
+  return found;
+}
+
+// WK-1: a child over a frozen base, the stdlib and the built-in class dicts is isolated.
+TEST(Walk, WK01_FrozenScopesAreSkipped) {
+  cvc::app app;
+  wk_world w;
+  const int pid =
+      w.submit("(begin (set xs (list 1 2 (list 3 4))) (set d (dict \"a\" (list 5 6))) "
+               "(defun sq (x) (* x x)) (set ys (list (sq 2) (sq 3))) (set r (collections.range 4)) "
+               "(set e (try (raise (ValueError \"bad\")) (catch (ValueError err) err))) "
+               "(set cls (get-attr e \"__class__\")) (set f (math.floor 2.5)) (grab) "
+               "(set i 0) (while #t (set i (+ i 1))))",
+               se::frozen_builtins(app));
+  w.run(kMvSteps);
+  const se::process *p = w.proc(pid);
+  ASSERT_NE(p, nullptr) << w.sched.get_exit_error(pid).value_or("(not grabbed)");
+  ASSERT_EQ(p->status, se::process_status::ready);
+  // What it reaches holds the frozen base and a built-in class dict, which the walk skips.
+  ASSERT_TRUE(p->state.global_env->outer);
+  EXPECT_TRUE(p->state.global_env->outer->frozen);
+  const value_t *cls = p->state.global_env->lookup("cls");
+  ASSERT_TRUE(cls && std::holds_alternative<se::dict_ptr>(cls->v));
+  EXPECT_TRUE(se::is_builtin_class_dict(std::get<se::dict_ptr>(cls->v).get()));
+
+  se::isolation_census census;
+  const se::isolation_report r = w.walk({p}, {}, &census);
+  EXPECT_STREQ(wk_name(r.what), "isolated") << wk_says(r);
+  EXPECT_TRUE(r);
+  EXPECT_GT(r.nodes, 0u);
+  EXPECT_GT(census.size(), 0u);
+  EXPECT_EQ(r.message(), "");
+  se::isolation_options reach;
+  reach.how = se::isolation_options::mode::reach;
+  EXPECT_STREQ(wk_name(w.walk({p}, reach).what), "isolated");
+
+  // A second child over the same frozen base: each alone and both together are isolated (a
+  // frozen scope is never compared, however many hold it).
+  const int other =
+      w.submit("(begin (set zs (list 7)) (grab) (while #t 0))", se::frozen_builtins(app));
+  w.run(kMvSteps);
+  const se::process *q = w.proc(other);
+  ASSERT_NE(q, nullptr);
+  EXPECT_STREQ(wk_name(w.walk({q}).what), "isolated");
+  EXPECT_STREQ(wk_name(w.walk({p, q}).what), "isolated");
+  se::isolation_options against = reach;
+  const se::process *const outsiders[] = {q};
+  against.outsiders = outsiders;
+  EXPECT_STREQ(wk_name(w.walk({p}, against).what), "isolated");
+}
+
+// WK-2: two children over one unfrozen base: shared, the base named as an env.
+TEST(Walk, WK02_AnUnfrozenSharedBaseIsShared) {
+  wk_world w;
+  se::environment_ptr base = se::builtins::make_default_environment(); // not frozen
+  const char *script = "(begin (set xs (list 1 2)) (grab) (while #t 0))";
+  const int p1 = w.submit(script, base);
+  const int p2 = w.submit(script, base);
+  base.reset(); // the two children hold it now
+  w.run(kMvSteps);
+  ASSERT_NE(w.proc(p1), nullptr);
+  ASSERT_NE(w.proc(p2), nullptr);
+  const se::isolation_report r = w.walk({w.proc(p1)});
+  EXPECT_STREQ(wk_name(r.what), "shared") << wk_says(r);
+  EXPECT_EQ(wk_kind(r), "env") << wk_says(r);
+  EXPECT_EQ(r.pid, p1);
+  // The path names the base: held through the member's global env, past that env itself.
+  EXPECT_EQ(r.path.rfind("global_env", 0), 0u) << r.path;
+  EXPECT_GT(r.path.size(), std::string("global_env").size()) << r.path;
+  EXPECT_NE(r.message().find("env"), std::string::npos) << r.message();
+  EXPECT_NE(r.message().find(std::to_string(p1)), std::string::npos) << r.message();
+  // Its only holders taken together: isolated.
+  EXPECT_STREQ(wk_name(w.walk({w.proc(p1), w.proc(p2)}).what), "isolated");
+}
+
+// WK-3 (IS-9): a list another process holds: shared, named where the member holds it; in reach
+// mode, the outsider named.
+TEST(Walk, WK03_AListAnotherProcessHolds) {
+  wk_world w;
+  value_t acc = se::make_list({value_t(int64_t(1)), se::make_list({value_t(int64_t(2))})});
+  const char *script = "(begin (grab) (while #t 0))";
+  const int p1 = w.submit(script, wk_frozen_base(), {{"acc", acc}});
+  const int p2 = w.submit(script, wk_frozen_base(), {{"acc", acc}});
+  acc = se::nil_value(); // the two processes hold it now
+  w.run(kMvSteps);
+  const se::process *m = w.proc(p1);
+  const se::process *o = w.proc(p2);
+  ASSERT_NE(m, nullptr);
+  ASSERT_NE(o, nullptr);
+
+  const se::isolation_report r = w.walk({m});
+  EXPECT_STREQ(wk_name(r.what), "shared") << wk_says(r);
+  EXPECT_EQ(wk_kind(r), "list") << wk_says(r);
+  EXPECT_EQ(r.pid, p1);
+  EXPECT_NE(r.path.find("acc"), std::string::npos) << r.path;
+  EXPECT_NE(r.message().find("list"), std::string::npos) << r.message();
+
+  se::isolation_options reach;
+  reach.how = se::isolation_options::mode::reach;
+  const se::process *const outsiders[] = {o};
+  reach.outsiders = outsiders;
+  const se::isolation_report rr = w.walk({m}, reach);
+  EXPECT_STREQ(wk_name(rr.what), "shared") << wk_says(rr);
+  EXPECT_EQ(wk_kind(rr), "list") << wk_says(rr);
+  EXPECT_EQ(rr.pid, p1);
+  EXPECT_EQ(rr.outsider, p2) << wk_says(rr);
+  EXPECT_NE(rr.path.find("acc"), std::string::npos) << rr.path;
+  // Reach tests only against the outsiders it is given; both holders together are isolated.
+  se::isolation_options alone;
+  alone.how = se::isolation_options::mode::reach;
+  EXPECT_STREQ(wk_name(w.walk({m}, alone).what), "isolated");
+  EXPECT_STREQ(wk_name(w.walk({m, o}).what), "isolated");
+}
+
+// WK-4: MC.6's shape: a fork family passed whole is isolated in both modes; one member alone is
+// shared.
+TEST(Walk, WK04_AFamilyAsASet) {
+  wk_world w;
+  const int parent = w.submit("(begin (set xs (list 1 (list 2 3))) (set d (dict \"k\" xs)) "
+                              "(set i 0) (while #t (begin (grab) (set i (+ i 1)))))",
+                              wk_frozen_base());
+  w.run(50);
+  const int child = w.sched.fork(parent);
+  ASSERT_GT(child, 0);
+  w.run(50);
+  const se::process *pp = w.proc(parent);
+  const se::process *cp = w.proc(child);
+  ASSERT_NE(pp, nullptr);
+  ASSERT_NE(cp, nullptr) << "the child never stepped";
+
+  se::isolation_options reach;
+  reach.how = se::isolation_options::mode::reach;
+  const se::isolation_report whole = w.walk({pp, cp});
+  EXPECT_STREQ(wk_name(whole.what), "isolated") << wk_says(whole);
+  const se::isolation_report whole_reach = w.walk({pp, cp}, reach);
+  EXPECT_STREQ(wk_name(whole_reach.what), "isolated") << wk_says(whole_reach);
+
+  const se::isolation_report one = w.walk({pp});
+  EXPECT_STREQ(wk_name(one.what), "shared") << wk_says(one);
+  EXPECT_EQ(one.pid, parent);
+  const se::isolation_report other = w.walk({cp});
+  EXPECT_STREQ(wk_name(other.what), "shared") << wk_says(other);
+  EXPECT_EQ(other.pid, child);
+  se::isolation_options against = reach;
+  const se::process *const outsiders[] = {cp};
+  against.outsiders = outsiders;
+  const se::isolation_report one_reach = w.walk({pp}, against);
+  EXPECT_STREQ(wk_name(one_reach.what), "shared") << wk_says(one_reach);
+  EXPECT_EQ(one_reach.outsider, child) << wk_says(one_reach);
+}
+
+// WK-5: data work, a non-empty release backlog, on_complete, a future with an owner and a lock
+// wait are each refused, by name.
+TEST(Walk, WK05_OpaqueAndRefusedKinds) {
+  {
+    const se::process_ptr p = wk_hand_process(21);
+    const se::isolation_report r = wk_walk({p.get()});
+    EXPECT_STREQ(wk_name(r.what), "isolated") << "the baseline: " << wk_says(r);
+  }
+  {
+    SCOPED_TRACE("data work");
+    const se::process_ptr p = wk_hand_process(22);
+    auto work = std::make_shared<se::pending_data_work>();
+    work->job = se::make_copy_job(se::make_list({value_t(int64_t(1)), value_t(int64_t(2))}));
+    p->state.data_work = std::move(work);
+    const se::isolation_report r = wk_walk({p.get()});
+    EXPECT_STREQ(wk_name(r.what), "opaque") << wk_says(r);
+    EXPECT_EQ(wk_kind(r), "data work") << wk_says(r);
+    EXPECT_EQ(r.pid, 22);
+    EXPECT_NE(r.message(), "");
+  }
+  {
+    SCOPED_TRACE("a release backlog");
+    const se::process_ptr p = wk_hand_process(23);
+    p->state.backlog = std::make_shared<se::detail::release_backlog>();
+    p->state.backlog->add(se::make_list({value_t(int64_t(1)), value_t(int64_t(2))}));
+    ASSERT_FALSE(p->state.backlog->empty());
+    const se::isolation_report r = wk_walk({p.get()});
+    EXPECT_STREQ(wk_name(r.what), "opaque") << wk_says(r);
+    EXPECT_NE(wk_kind(r).find("backlog"), std::string::npos) << wk_says(r);
+    EXPECT_EQ(r.pid, 23);
+  }
+  {
+    SCOPED_TRACE("on_complete");
+    const se::process_ptr p = wk_hand_process(24);
+    p->on_complete = [](value_t) {};
+    const se::isolation_report r = wk_walk({p.get()});
+    EXPECT_STREQ(wk_name(r.what), "opaque") << wk_says(r);
+    EXPECT_NE(wk_kind(r).find("complete"), std::string::npos) << wk_says(r);
+    EXPECT_EQ(r.pid, 24);
+  }
+  {
+    SCOPED_TRACE("a future with an owner");
+    se::async_scheduler owner;
+    const se::process_ptr p = wk_hand_process(25);
+    p->state.global_env->set(
+        "f", se::make_dict({{"__future__", value_t(std::string("wk5.f"))},
+                            {"__async_call__", se::detail::make_awaitable_handle(
+                                                   std::make_shared<wk_owned_call>(&owner))}}));
+    ASSERT_TRUE(se::is_async_future(*p->state.global_env->lookup("f")));
+    const se::isolation_report r = wk_walk({p.get()});
+    EXPECT_STREQ(wk_name(r.what), "refused_kind") << wk_says(r);
+    EXPECT_EQ(wk_kind(r), "future") << wk_says(r);
+    EXPECT_EQ(r.pid, 25);
+    EXPECT_NE(r.path.find('f'), std::string::npos) << r.path;
+  }
+  {
+    SCOPED_TRACE("a lock wait");
+    const se::process_ptr p = wk_hand_process(26);
+    auto wait = std::make_shared<se::data_object>();
+    wait->type_name = se::detail::kLockWaitType;
+    p->state.global_env->set("w", value_t(std::move(wait)));
+    const se::isolation_report r = wk_walk({p.get()});
+    EXPECT_STREQ(wk_name(r.what), "refused_kind") << wk_says(r);
+    EXPECT_EQ(wk_kind(r), "lock wait") << wk_says(r);
+    EXPECT_EQ(r.pid, 26);
+  }
+}
+
+// WK-6: a keep_alive held outside is opaque with check_keep_alive and isolated without; a host-held
+// env is shared in counts, isolated given as an extra root, and isolated in reach.
+TEST(Walk, WK06_KeepAliveAndExtraRoots) {
+  wk_world w;
+  auto held = std::make_shared<int>(7);
+  const char *script = "(begin (set xs (list 1 2)) (grab) (while #t 0))";
+  const int kept = w.submit(script, wk_frozen_base(), {},
+                            [&held](se::execute_options &o) { o.keep_alive = held; });
+  const int own = w.submit(script, wk_frozen_base(), {}, [](se::execute_options &o) {
+    o.keep_alive = std::make_shared<int>(8); // the process's alone
+  });
+  const int hosted = w.submit(script, wk_frozen_base());
+  w.run(kMvSteps);
+  ASSERT_NE(w.proc(kept), nullptr);
+  ASSERT_NE(w.proc(own), nullptr);
+  ASSERT_NE(w.proc(hosted), nullptr);
+
+  const se::isolation_report r = w.walk({w.proc(kept)});
+  EXPECT_STREQ(wk_name(r.what), "opaque") << wk_says(r);
+  EXPECT_EQ(r.pid, kept);
+  se::isolation_options unchecked;
+  unchecked.check_keep_alive = false;
+  EXPECT_STREQ(wk_name(w.walk({w.proc(kept)}, unchecked).what), "isolated");
+  EXPECT_STREQ(wk_name(w.walk({w.proc(own)}).what), "isolated");
+  held.reset(); // now the process's alone too
+  EXPECT_STREQ(wk_name(w.walk({w.proc(kept)}).what), "isolated");
+
+  // The host keeps the process's global env (through a value of its own, as a holder a restore
+  // rebuilds would).
+  auto c = std::make_shared<se::closure>();
+  c->env_snapshot = w.proc(hosted)->state.global_env;
+  const value_t host_value(std::move(c));
+  const se::isolation_report counts = w.walk({w.proc(hosted)});
+  EXPECT_STREQ(wk_name(counts.what), "shared") << wk_says(counts);
+  EXPECT_EQ(wk_kind(counts), "env") << wk_says(counts);
+  se::isolation_options extra;
+  extra.extra_roots = std::span<const value_t>(&host_value, 1);
+  const se::isolation_report rooted = w.walk({w.proc(hosted)}, extra);
+  EXPECT_STREQ(wk_name(rooted.what), "isolated") << wk_says(rooted);
+  se::isolation_options reach;
+  reach.how = se::isolation_options::mode::reach;
+  const se::isolation_report reached = w.walk({w.proc(hosted)}, reach);
+  EXPECT_STREQ(wk_name(reached.what), "isolated") << wk_says(reached);
+}
+
+// WK-7: a dropped closure cycle whose outer is the global env refuses until one collection of the
+// process's registry.
+TEST(Walk, WK07_RetryAfterCollection) {
+  wk_world w;
+  const int pid = w.submit("(begin (set xs (list 1 2)) (let ((h nil)) (set h (lambda () h)) 1) "
+                           "(grab) (set i 0) (while #t (set i (+ i 1))))",
+                           wk_frozen_base());
+  w.run(kMvSteps);
+  const se::process *p = w.proc(pid);
+  ASSERT_NE(p, nullptr);
+  ASSERT_GT(se::tracked_since_collection(*w.reg), 0u);
+  const se::isolation_report r = w.walk({p});
+  EXPECT_STREQ(wk_name(r.what), "shared") << wk_says(r);
+  EXPECT_EQ(wk_kind(r), "env") << wk_says(r);
+  const se::cycle_stats s = se::collect_cycles(*w.reg);
+  EXPECT_GT(s.freed, 0u);
+  EXPECT_EQ(se::tracked_since_collection(*w.reg), 0u);
+  const se::isolation_report again = w.walk({p});
+  EXPECT_STREQ(wk_name(again.what), "isolated") << wk_says(again);
+}
+
+// WK-8: max_nodes 1000 over a 5000-node heap: too_large, and nothing taken.
+TEST(Walk, WK08_TooLarge) {
+  wk_world w;
+  std::vector<value_t> rows;
+  rows.reserve(5000);
+  for (int i = 0; i < 5000; ++i)
+    rows.push_back(se::make_list({value_t(int64_t(i))}));
+  const int pid = w.submit("(begin (defun f (x) x) (grab) (while #t 0))", wk_frozen_base(),
+                           {{"big", se::make_list(std::move(rows))}});
+  w.run(kMvSteps);
+  const se::process *p = w.proc(pid);
+  ASSERT_NE(p, nullptr);
+  const std::size_t tracked = se::tracked_objects(*w.reg);
+  ASSERT_GT(tracked, 0u); // the defun's scope
+
+  se::isolation_options capped;
+  capped.max_nodes = 1000;
+  se::isolation_census census;
+  const se::isolation_report r = w.walk({p}, capped, &census);
+  EXPECT_STREQ(wk_name(r.what), "too_large") << wk_says(r);
+  EXPECT_GE(r.nodes, 1000u);
+  EXPECT_EQ(census.size(), 0u);
+  {
+    se::async_scheduler::pump_owner_scope token(w.sched);
+    const se::moved_tracking taken = se::take_tracking(*w.reg, census);
+    EXPECT_EQ(taken.size(), 0u);
+  }
+  EXPECT_EQ(se::tracked_objects(*w.reg), tracked);
+
+  se::isolation_options uncapped;
+  uncapped.max_nodes = 0;
+  const se::isolation_report all = w.walk({p}, uncapped);
+  EXPECT_STREQ(wk_name(all.what), "isolated") << wk_says(all);
+  EXPECT_GE(all.nodes, 5001u);
+  EXPECT_STREQ(wk_name(w.walk({p}).what), "isolated"); // the default cap, 1 << 20
+}
+
+// WK-9: after take_tracking the source's collection never reaches the moved nodes; after retrack
+// the target's collects a moved cycle the process dropped.
+TEST(Walk, WK09_TakeAndRetrack) {
+  // The target's registry outlives the world: it ends up tracking the process's scopes, which its
+  // deleter collects once the scheduler has let go of them.
+  se::cycle_registry_ptr target = se::make_cycle_registry();
+  wk_world w;
+  const int pid = w.submit("(begin (defun mk () (begin (defun inner () inner) inner)) "
+                           "(set keep (mk)) (grab) (set i 0) (while #t (set i (+ i 1))))",
+                           wk_frozen_base());
+  w.run(kMvSteps);
+  const se::process *p = w.proc(pid);
+  ASSERT_NE(p, nullptr);
+  // The cycle it keeps: inner and the call scope inner is bound in.
+  std::weak_ptr<se::environment> scope;
+  {
+    const value_t *k = p->state.global_env->lookup("keep");
+    ASSERT_TRUE(k && std::holds_alternative<se::closure_ptr>(k->v));
+    scope = std::get<se::closure_ptr>(k->v)->env_snapshot;
+  }
+  ASSERT_FALSE(scope.expired());
+  ASSERT_GT(se::tracked_objects(*w.reg), 0u);
+
+  se::isolation_census census;
+  const se::isolation_report r = w.walk({p}, {}, &census);
+  ASSERT_STREQ(wk_name(r.what), "isolated") << wk_says(r);
+  se::moved_tracking moved;
+  {
+    se::async_scheduler::pump_owner_scope token(w.sched);
+    moved = se::take_tracking(*w.reg, census);
+  }
+  EXPECT_GT(moved.size(), 0u);
+
+  // The process drops the cycle (the host does it for it, between steps).
+  p->state.global_env->set("keep", se::nil_value());
+  // The source's collection doesn't reach the moved nodes: the dropped cycle is not freed there.
+  const se::cycle_stats at_source = se::collect_cycles(*w.reg);
+  EXPECT_EQ(at_source.freed, 0u);
+  EXPECT_FALSE(scope.expired());
+  // Retracked into the target, it is the target's collection that frees it.
+  se::retrack(*target, std::move(moved));
+  EXPECT_GT(se::tracked_objects(*target), 0u);
+  const se::cycle_stats at_target = se::collect_cycles(*target);
+  EXPECT_GT(at_target.freed, 0u);
+  EXPECT_TRUE(scope.expired());
+}
+
+// WK-10: the frozen-scope contract: make_default_environment()'s and frozen_builtins(app)'s
+// bindings hold no list or dict (the walk never enters frozen scopes).
+TEST(Walk, WK10_FrozenScopesHoldNoMutables) {
+  cvc::app app;
+  const se::environment_ptr fb = se::frozen_builtins(app);
+  for (const se::environment *e = fb.get(); e; e = e->outer.get())
+    EXPECT_TRUE(e->frozen);
+  EXPECT_EQ(wk_mutables(fb), std::vector<std::string>{});
+  const se::environment_ptr def = se::builtins::make_default_environment();
+  for (const se::environment *e = def->outer.get(); e; e = e->outer.get())
+    EXPECT_TRUE(e->frozen);
+  EXPECT_EQ(wk_mutables(def), std::vector<std::string>{});
+}
+
+// --- The table (PT-1) ---
+
+// The runnable pids of `t`, in pid order (the order a round-robin cycle picks them).
+std::vector<int> pt_runnable(const se::detail::process_table &t, std::optional<int> level = {}) {
+  std::vector<int> out;
+  for (const auto &[pid, p] : t.all())
+    if ((p->status == se::process_status::ready || p->status == se::process_status::running) &&
+        (!level || p->effective_priority() == *level))
+      out.push_back(pid);
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+// The round-robin pick at `rr` (rr moves on).
+int pt_pick(se::detail::process_table &t, int &rr) {
+  const se::process_ptr *p = t.pick_round_robin(rr);
+  return p ? (*p)->pid : -1;
+}
+
+// The next round-robin pick at `rr`, not taken.
+int pt_peek(se::detail::process_table &t, int rr) { return pt_pick(t, rr); }
+
+// One whole round-robin cycle from 0 visits each runnable process of the best level once, in pid
+// order, and the next cycle starts again at the first; a priority pick is the lowest pid of the
+// best priority.
+void pt_cycle(se::detail::process_table &t, bool by_priority, int op) {
+  std::optional<int> best;
+  if (by_priority)
+    for (const auto &[pid, p] : t.all())
+      if (p->status == se::process_status::ready || p->status == se::process_status::running)
+        best = best ? std::min(*best, p->effective_priority()) : p->effective_priority();
+  const std::vector<int> run = pt_runnable(t, best);
+  if (run.empty())
+    return;
+  int rr = 0;
+  std::vector<int> seen;
+  for (std::size_t k = 0; k < run.size(); ++k)
+    seen.push_back(pt_pick(t, rr));
+  EXPECT_EQ(seen, run) << "op " << op;
+  EXPECT_EQ(pt_pick(t, rr), run.front()) << "op " << op;
+  if (by_priority) {
+    const se::process_ptr *first = t.pick_first();
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ((*first)->pid, run.front()) << "op " << op;
+  }
+}
+
+// PT-1: 10^4 random inserts at drawn pids among live ones (insert_ordered, mixed with detach):
+// the indexes hold, picks are in pid order, and round robin visits each once a cycle. On the one
+// level table, an insert given the round-robin index leaves the next pick what it would have been.
+TEST(Moves, PT01_InsertOrderedKeepsPidOrder) {
+  const auto now = mv_clock::now();
+  for (const bool by_priority : {false, true}) {
+    SCOPED_TRACE(by_priority ? "a level per priority" : "one level");
+    se::detail::process_table table(by_priority);
+    std::mt19937 rng(by_priority ? 2026u : 1130u);
+    std::set<int> taken;               // pids live here, or detached and kept
+    std::vector<int> live;             // the live pids here
+    std::vector<se::process_ptr> kept; // detached, to insert again
+    const auto drop_live = [&live](int pid) {
+      const auto it = std::find(live.begin(), live.end(), pid);
+      *it = live.back();
+      live.pop_back();
+    };
+    int rr = 0, inserts = 0, below = 0, detaches = 0, reinserts = 0;
+    for (int op = 0; inserts < 10000; ++op) {
+      const unsigned kind = rng() % 100;
+      if (kind < 55 || live.empty()) {
+        se::process_ptr p;
+        if (!kept.empty() && kind % 4 == 0) {
+          p = std::move(kept.back());
+          kept.pop_back();
+          ++reinserts;
+        } else {
+          p = se::make_process();
+          int pid = 0;
+          do
+            pid = 1 + static_cast<int>(rng() % 60000);
+          while (taken.count(pid));
+          p->pid = pid;
+          taken.insert(pid);
+          p->priority = static_cast<int>(rng() % 5) - 2;
+          const unsigned s = rng() % 20;
+          if (s < 14) {
+            p->status = se::process_status::ready;
+          } else if (s < 17) {
+            p->status = se::process_status::paused;
+          } else {
+            p->status = se::process_status::waiting;
+            p->wake_time = now + std::chrono::milliseconds(1 + rng() % 1000);
+          }
+        }
+        const int pid = p->pid;
+        if (!live.empty() && pid < *std::max_element(live.begin(), live.end()))
+          ++below;
+        const bool runnable = p->status == se::process_status::ready;
+        int expect = -1;
+        if (!by_priority) {
+          const std::vector<int> run = pt_runnable(table);
+          if (!run.empty()) {
+            expect = run[static_cast<std::size_t>(rr) % run.size()];
+            ASSERT_EQ(pt_peek(table, rr), expect) << "op " << op;
+          }
+        }
+        const se::process_ptr &in = by_priority ? table.insert_ordered(std::move(p))
+                                                : table.insert_ordered(std::move(p), &rr);
+        ASSERT_TRUE(in) << "op " << op;
+        ASSERT_EQ(in->pid, pid) << "op " << op;
+        ASSERT_EQ(table.find(pid), in.get()) << "op " << op;
+        live.push_back(pid);
+        ++inserts;
+        if (!by_priority) {
+          if (expect != -1)
+            ASSERT_EQ(pt_peek(table, rr), expect)
+                << "op " << op << ": inserting pid " << pid << " changed the next pick";
+          else if (runnable)
+            ASSERT_EQ(pt_peek(table, rr), pid) << "op " << op;
+        }
+      } else if (kind < 85) {
+        // A detach takes a process in no wait: ready or paused.
+        int pid = -1;
+        for (int tries = 0; tries < 8 && pid < 0; ++tries) {
+          const int c = live[rng() % live.size()];
+          const se::process_status s = table.find(c)->status;
+          if (s == se::process_status::ready || s == se::process_status::paused)
+            pid = c;
+        }
+        if (pid < 0)
+          continue;
+        const std::uint64_t gen = table.generation();
+        se::process_ptr d = table.detach(pid);
+        ASSERT_TRUE(d) << "op " << op;
+        ASSERT_EQ(d->pid, pid) << "op " << op;
+        ASSERT_EQ(table.find(pid), nullptr) << "op " << op;
+        EXPECT_NE(table.generation(), gen) << "op " << op;
+        drop_live(pid);
+        ++detaches;
+        if (kept.size() < 256)
+          kept.push_back(std::move(d));
+        else
+          taken.erase(pid);
+      } else if (kind < 93) {
+        se::process &q = *table.find(live[rng() % live.size()]);
+        if (q.status == se::process_status::ready)
+          table.set_status(q, se::process_status::paused);
+        else if (q.status == se::process_status::paused)
+          table.set_status(q, se::process_status::ready);
+      } else if (kind < 97) {
+        const int pid = live[rng() % live.size()];
+        table.set_status(*table.find(pid), se::process_status::killed);
+        ASSERT_TRUE(table.erase(pid)) << "op " << op;
+        drop_live(pid);
+        taken.erase(pid);
+      } else if (!by_priority) {
+        pt_pick(table, rr); // a pick moves the index on
+      }
+      ASSERT_TRUE(table.check()) << "op " << op;
+      if (op % 1000 == 999)
+        pt_cycle(table, by_priority, op);
+    }
+    EXPECT_GT(below, 1000);
+    EXPECT_GT(detaches, 1000);
+    EXPECT_GT(reinserts, 100);
+    pt_cycle(table, by_priority, -1);
+    // Nothing is detached for an unknown pid or an ended one.
+    EXPECT_EQ(table.detach(1000000), nullptr);
+    const int last = live.back();
+    table.set_status(*table.find(last), se::process_status::terminated);
+    EXPECT_EQ(table.detach(last), nullptr);
+    EXPECT_NE(table.find(last), nullptr);
+    EXPECT_TRUE(table.erase(last));
+    EXPECT_TRUE(table.check());
+  }
+}
+
+// --- Moves (AD, GT): two groups of one app ---
+
+// An app's two groups, which share its router, directory and pid source, pumped by hand on the
+// test thread with steps-only budgets; async calls charge no CPU time (S2's oracles). Groups a
+// case makes (group()) go before the world.
+struct mv_world {
+  cvc::app app;
+  std::unique_ptr<se::exec_group> a, b;
+
+  mv_world() {
+    app.root()("state_exec.defaults.limits.async_steps_per_cpu_ms").value(std::string("0"));
+    app.root()("state_exec.locks.threading").value(std::string("shared"));
+    a = group("a");
+    b = group("b");
+  }
+  mv_world(const mv_world &) = delete;
+  mv_world &operator=(const mv_world &) = delete;
+
+  std::unique_ptr<se::exec_group> group(const std::string &name) {
+    se::exec_group::options o;
+    o.name = name;
+    o.app = &app;
+    o.watch_root = &app.root();
+    return std::make_unique<se::exec_group>(std::move(o));
+  }
+  se::exec_directory &dir() { return app.exec_router().directory(); }
+};
+
+// A movable process's own context, which the process keeps alive (keep_alive): the intrinsics,
+// bound to the scheduler of the group the process is in (its rebind follows it, as S3b's
+// group_scheduler_ref will), in a frozen scope of its own over the stdlib.
+struct mv_ctx {
+  se::intrinsics_context ictx;
+  std::weak_ptr<se::process> self;  // (grab)'s
+  std::vector<std::string> rebound; // the groups rebind was called with, in order
+};
+
+// What a process's on_end saw.
+struct mv_end {
+  int calls = 0;
+  se::process_status status = se::process_status::ready;
+  std::string error;
+};
+
+struct mv_proc {
+  int pid = -1;
+  std::weak_ptr<mv_ctx> ctx;
+  std::shared_ptr<mv_end> end;
+
+  std::shared_ptr<se::process> self() const {
+    const std::shared_ptr<mv_ctx> c = ctx.lock();
+    return c ? c->self.lock() : nullptr;
+  }
+};
+
+using mv_tweak =
+    std::function<void(se::execute_options &, const se::environment_ptr &base, mv_ctx &)>;
+
+// Submit `script` to `g` as a movable process (rebind set by hand) whose global env is its own
+// scope over its frozen base. `tweak` may change the options (o.rebind = nullptr: not movable;
+// o.env: another env) and bind more natives in the base before it is frozen.
+mv_proc mv_submit(mv_world &w, se::exec_group &g, const std::string &script,
+                  const mv_tweak &tweak = {}) {
+  auto ctx = std::make_shared<mv_ctx>();
+  mv_ctx *raw = ctx.get();
+  raw->ictx.sched = &g.sched();
+  raw->ictx.proc = se::make_process();
+  raw->ictx.proc->pid = 0;
+  se::apply_chroot(raw->ictx, w.app.root(), "");
+  se::environment_ptr base = se::builtins::make_default_environment();
+  se::register_intrinsics(base, &raw->ictx);
+  se::builtins::register_fn(base, "grab", [raw](se::call_args) -> value_t {
+    raw->self = raw->ictx.sched->current_process();
+    return se::nil_value();
+  });
+  mv_proc out;
+  out.ctx = ctx;
+  out.end = std::make_shared<mv_end>();
+  se::execute_options o;
+  o.max_time = kMvProcessCeiling;
+  o.rebind = [raw](se::exec_group &to) {
+    raw->ictx.sched = &to.sched();
+    raw->rebound.push_back(to.opts().name);
+  };
+  o.on_end = [end = out.end](const se::process &p) {
+    ++end->calls;
+    end->status = p.status;
+    end->error = p.exit_error.value_or("");
+  };
+  if (tweak)
+    tweak(o, base, *raw);
+  base->frozen = true;
+  if (!o.env)
+    o.env = se::environment::extend(base);
+  base.reset();
+  o.keep_alive = std::move(ctx);
+  out.pid = g.execute(script, o);
+  return out; // `o` goes here: the process alone holds its env
+}
+
+std::uint64_t mv_pump(se::exec_group &g, std::uint64_t steps = kMvSteps) {
+  return g.pump({steps, kMvInf}).steps;
+}
+
+// What a move control came to: its done, and its on_adopt's calls.
+struct mv_move_log {
+  std::optional<bool> done;
+  std::vector<std::pair<int, bool>> adopted;
+};
+
+using mv_adopts = std::vector<std::pair<int, bool>>;
+
+// Post a move of `pid` (-1: each movable ready process) from `from` to `to`; `also` runs in its
+// done, after the log has it.
+std::shared_ptr<mv_move_log> mv_move(se::exec_group &from, int pid, se::exec_group &to,
+                                     std::function<void(bool)> also = {}) {
+  auto log = std::make_shared<mv_move_log>();
+  se::control_cmd cmd;
+  cmd.what = se::control_cmd::kind::move;
+  cmd.move = std::make_shared<se::move_order>();
+  cmd.move->to = &to;
+  cmd.move->to_handle = to.route();
+  cmd.move->on_adopt = [log](int p, bool adopted) { log->adopted.emplace_back(p, adopted); };
+  cmd.done = [log, also = std::move(also)](bool ok) {
+    log->done = ok;
+    if (also)
+      also(ok);
+  };
+  EXPECT_TRUE(from.sched().post_control(pid, std::move(cmd)));
+  return log;
+}
+
+se::control_cmd mv_kill(std::optional<bool> &result) {
+  se::control_cmd k;
+  k.what = se::control_cmd::kind::kill;
+  k.done = [&result](bool r) { result = r; };
+  return k;
+}
+
+bool mv_finished(se::exec_group &g, int pid) {
+  const std::optional<se::process_info> i = g.sched().get_process_info(pid);
+  return i && se::is_finished(i->status);
+}
+
+std::string mv_result(se::exec_group &g, int pid) {
+  const std::optional<value_t> r = g.sched().get_result(pid);
+  return r ? se::to_string(*r) : "<" + g.sched().get_exit_error(pid).value_or("no result") + ">";
+}
+
+const char *const kMvLoop = "(begin (grab) (set i 0) (while #t (set i (+ i 1))))";
+
+// AD-1's program: it computes, waits for messages, sends some, and counts the signals its handler
+// takes (in a dict it mutates, which its registry tracks).
+const char *const kAd1Script =
+    "(begin (set box (dict \"hits\" 0)) (set acc 0) (set got (list)) (grab) (set i 0) "
+    "(while (< i 150) (begin (set acc (+ acc (* i i))) "
+    "(if (= (% i 12) 11) (append got (get-attr (msg-recv \"ad1.in\") \"payload\")) nil) "
+    "(if (= (% i 30) 0) (msg-send \"ad1.out\" \"tick\") nil) "
+    "(set i (+ i 1)))) (list acc (get-attr box \"hits\") got))";
+const char *const kAd1Handler = "(set-attr box \"hits\" (+ (get-attr box \"hits\") 1))";
+constexpr std::uint64_t kAd1Steps = 7; // a round's steps: a pump of the group that has it
+
+// The process as a round leaves it: everything AD-1 compares with the unmoved run's.
+std::string ad1_text(const se::process &p, se::exec_group &holder, se::exec_group &other,
+                     se::exec_directory &dir) {
+  std::ostringstream os;
+  os << "pid " << p.pid << " " << se::to_string(p.status) << " steps " << p.step_count()
+     << " inbox [";
+  for (std::queue<value_t> q = p.inbox; !q.empty(); q.pop())
+    os << se::to_string(q.front()) << ";";
+  std::vector<std::string> handlers;
+  for (const auto &[name, h] : p.signal_handlers)
+    handlers.push_back(name + "=" + se::to_string(h));
+  std::sort(handlers.begin(), handlers.end());
+  os << "] handlers [";
+  for (const std::string &h : handlers)
+    os << h << ";";
+  os << "] pending [";
+  for (const std::string &s : p.pending_signals)
+    os << s << ";";
+  os << "] priority " << p.priority << " max_steps " << p.max_steps << " max_time " << p.max_time
+     << " max_messages " << p.max_messages << " max_message_bytes " << p.max_message_bytes
+     << " messages " << p.message_count;
+  if (p.account)
+    os << " frames " << p.account->frames.load() << " frame_steps " << p.account->steps.load();
+  os << " here " << (holder.sched().get_process_info(p.pid) ? "yes" : "no") << " there "
+     << (other.sched().get_process_info(p.pid) ? "yes" : "no");
+  const std::optional<se::directory_entry> e = dir.find(p.pid);
+  os << " dir "
+     << (!e                           ? "none"
+         : e->group == holder.route() ? "here"
+         : e->group == other.route()  ? "there"
+                                      : "elsewhere");
+  return os.str();
+}
+
+struct ad1_run {
+  int pid = -1;
+  std::vector<std::string> rounds; // the process at each round's end
+  std::string result;
+  int moves = 0, refused = 0, carried_inbox = 0, carried_signal = 0;
+  std::vector<std::string> rebound;
+};
+
+// AD-1's run: the same rounds, posts and signals with and without moves. A round pumps the group
+// that has the process first, then the other, each for kAd1Steps steps; so the process runs
+// kAd1Steps steps a round either way (a move applies at the first pump's drain, and its adopt at
+// the second's). At round 10, 20, ... a SIGUSR1 is posted; a message is posted whenever the
+// process waits for one; a moved run also posts a move after them, to the other group, then.
+ad1_run run_ad1(bool moved) {
+  ad1_run out;
+  mv_world w;
+  const mv_proc p = mv_submit(w, *w.a, kAd1Script,
+                              [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) {
+                                o.priority = 3;
+                                o.max_steps = 1000000;
+                                o.max_messages = 100;
+                                o.max_message_bytes = 1 << 20;
+                                o.account = std::make_shared<se::frame_account>();
+                                o.signal_handlers["SIGUSR1"] = se::parse(kAd1Handler);
+                              });
+  out.pid = p.pid;
+  se::exec_group *holder = w.a.get();
+  se::exec_group *other = w.b.get();
+  int sent = 0;
+  for (int round = 1; round <= 5000; ++round) {
+    std::shared_ptr<se::process> sp = p.self();
+    const bool waiting = sp && sp->status == se::process_status::waiting && sp->recv_path &&
+                         *sp->recv_path == "ad1.in";
+    if (waiting)
+      EXPECT_TRUE(
+          holder->sched().post_message("ad1.in", mv_envelope("m" + std::to_string(++sent))));
+    if (round % 10 == 0) {
+      se::control_cmd sig;
+      sig.what = se::control_cmd::kind::signal;
+      sig.signal = "SIGUSR1";
+      EXPECT_TRUE(holder->sched().post_control(out.pid, std::move(sig)));
+    }
+    std::shared_ptr<mv_move_log> log;
+    if (moved && (round % 10 == 0 || waiting))
+      log = mv_move(*holder, out.pid, *other);
+    mv_pump(*holder, kAd1Steps);
+    if (log && log->done == true && sp) {
+      // In flight: in neither table, with what its source gave it and it has not taken yet.
+      if (!sp->inbox.empty())
+        ++out.carried_inbox;
+      if (!sp->pending_signals.empty())
+        ++out.carried_signal;
+    }
+    mv_pump(*other, kAd1Steps);
+    if (log) {
+      if (log->done == true) {
+        EXPECT_EQ(log->adopted, (mv_adopts{{out.pid, true}})) << "round " << round;
+        std::swap(holder, other);
+        ++out.moves;
+      } else {
+        ++out.refused;
+      }
+    }
+    sp = p.self();
+    out.rounds.push_back(sp ? ad1_text(*sp, *holder, *other, w.dir()) : "(not grabbed yet)");
+    if (sp && se::is_finished(sp->status)) {
+      out.result = mv_result(*holder, out.pid);
+      break;
+    }
+  }
+  if (const std::shared_ptr<mv_ctx> c = p.ctx.lock())
+    out.rebound = c->rebound;
+  return out;
+}
+
+// AD-1: a ready process moved between two schedulers every 10 pumps (and whenever a message
+// reaches it) ends as an unmoved run does, round by round: its result, step count, pid, inbox,
+// signal handlers, pending signals and budgets (limits, message counts, its frame account).
+TEST(Moves, AD01_DetachAndAdopt) {
+  const ad1_run still = run_ad1(false);
+  const ad1_run moved = run_ad1(true);
+  ASSERT_NE(still.result, "") << "the unmoved run did not finish";
+  EXPECT_EQ(still.moves, 0);
+  EXPECT_GE(moved.moves, 10) << moved.refused << " refused";
+  EXPECT_EQ(moved.refused, 0);
+  EXPECT_GE(moved.carried_inbox, 1);  // a move took a message it had not read yet
+  EXPECT_GE(moved.carried_signal, 1); // and a signal it had not handled yet
+  ASSERT_EQ(moved.rebound.size(), static_cast<std::size_t>(moved.moves));
+  for (std::size_t k = 0; k < moved.rebound.size(); ++k)
+    EXPECT_EQ(moved.rebound[k], k % 2 == 0 ? "b" : "a") << "move " << k;
+  EXPECT_EQ(moved.pid, still.pid);
+  EXPECT_EQ(moved.result, still.result);
+  ASSERT_EQ(moved.rounds.size(), still.rounds.size());
+  for (std::size_t k = 0; k < still.rounds.size(); ++k)
+    ASSERT_EQ(moved.rounds[k], still.rounds[k]) << "round " << k + 1;
+}
+
+const char *const kAd2Script = "(begin (defun f (x) x) (grab) (set i 0) "
+                               "(while (< i 30) (set i (+ i 1))) (list 7 i))";
+
+// AD-2's two targets: routed out (its teardown's leave_router ran), or destroyed before the source
+// applies the move.
+void ad2_case(bool destroy_target) {
+  mv_world w;
+  const mv_proc p = mv_submit(w, *w.a, kAd2Script);
+  mv_pump(*w.a, 8);
+  const std::shared_ptr<se::process> sp = p.self();
+  ASSERT_TRUE(sp);
+  ASSERT_EQ(sp->status, se::process_status::ready);
+  const std::weak_ptr<se::environment> genv = sp->state.global_env;
+  const std::uint64_t steps = sp->step_count();
+  const std::size_t inbox = sp->inbox.size();
+  const std::optional<se::directory_entry> entry = w.dir().find(p.pid);
+  ASSERT_TRUE(entry);
+  if (!destroy_target)
+    w.b->sched().leave_router();
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  if (destroy_target)
+    w.b.reset();
+  mv_pump(*w.a, 0); // its drain applies the move
+  EXPECT_EQ(log->done, false);
+  EXPECT_TRUE(log->adopted.empty());
+  // Back in the source, unchanged.
+  const std::optional<se::process_info> info = w.a->sched().get_process_info(p.pid);
+  ASSERT_TRUE(info);
+  EXPECT_EQ(info->status, se::process_status::ready);
+  EXPECT_EQ(sp->step_count(), steps);
+  EXPECT_EQ(sp->inbox.size(), inbox);
+  EXPECT_TRUE(w.a->sched().check_tables());
+  EXPECT_EQ(se::to_string(w.a->sched().can_move(p.pid)), "none");
+  // Its directory entry unchanged.
+  const std::optional<se::directory_entry> now = w.dir().find(p.pid);
+  ASSERT_TRUE(now);
+  EXPECT_EQ(now->group, entry->group);
+  EXPECT_EQ(now->group, w.a->route());
+  EXPECT_EQ(now->owner, entry->owner);
+  EXPECT_EQ(w.a->sched().move_counters().moves, 0u);
+  EXPECT_EQ(w.a->sched().move_counters().moves_refused, 1u);
+  // Its tracking is back in the source's registry: it runs to its end there, and the source's
+  // collection frees the cycle its scope and f make.
+  for (int n = 0; n < 100 && !mv_finished(*w.a, p.pid); ++n)
+    mv_pump(*w.a);
+  EXPECT_EQ(mv_result(*w.a, p.pid), "(7 30)");
+  se::collect_cycles(*w.a->registry());
+  EXPECT_TRUE(genv.expired());
+}
+
+// AD-2: a target routed out or destroying refuses: done(false), the process back in the source,
+// unchanged, its tracking back in the source's registry, its directory entry unchanged.
+TEST(Moves, AD02_AClosingTargetRefuses) {
+  {
+    SCOPED_TRACE("routed out");
+    ad2_case(false);
+  }
+  {
+    SCOPED_TRACE("destroyed");
+    ad2_case(true);
+  }
+}
+
+// AD-3: a target destroyed with an adopt queued kills the process with its own processes: its end
+// hook ran, its directory entry is gone, nothing leaks. (The target's adopt_killed goes with it:
+// what it counted is seen through on_adopt(pid, false), on_end and the directory.)
+TEST(Moves, AD03_ATargetDestroyedWithAnAdoptQueued) {
+  mv_world w;
+  se::exec_directory &dir = w.dir();
+  const mv_proc p =
+      mv_submit(w, *w.a, "(begin (defun f (x) x) (grab) (set i 0) (while #t (set i (+ i 1))))");
+  const mv_proc q = mv_submit(w, *w.b, kMvLoop);
+  mv_pump(*w.a, 8);
+  mv_pump(*w.b, 8);
+  std::weak_ptr<se::process> wp;
+  std::weak_ptr<se::environment> genv;
+  {
+    const std::shared_ptr<se::process> sp = p.self();
+    ASSERT_TRUE(sp);
+    wp = sp;
+    genv = sp->state.global_env;
+  }
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  mv_pump(*w.a, 0);
+  ASSERT_EQ(log->done, true);
+  EXPECT_FALSE(w.a->sched().get_process_info(p.pid));
+  ASSERT_TRUE(dir.find(p.pid));
+  EXPECT_EQ(dir.find(p.pid)->group, w.b->route()); // moved at the post
+  EXPECT_EQ(w.a->sched().move_counters().moves, 1u);
+
+  w.b.reset(); // destroyed with the adopt queued
+
+  EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, false}}));
+  EXPECT_EQ(p.end->calls, 1);
+  EXPECT_EQ(p.end->status, se::process_status::killed);
+  EXPECT_EQ(q.end->calls, 1); // killed with the target's own
+  EXPECT_EQ(q.end->status, se::process_status::killed);
+  EXPECT_FALSE(dir.find(p.pid));
+  EXPECT_FALSE(dir.find(q.pid));
+  EXPECT_TRUE(wp.expired()); // nothing holds the process
+  // Its scope's cycle with f was retracked into the target's registry, whose deleter collected it.
+  EXPECT_TRUE(genv.expired());
+}
+
+// AD-4: a kill looked up before the directory moved and posted after the detach is forwarded and
+// lands at the target; one looked up after it queues behind the adopt.
+TEST(Moves, AD04_AControlInTheMoveWindow) {
+  mv_world w;
+  se::exec_directory &dir = w.dir();
+  const mv_proc p1 = mv_submit(w, *w.a, kMvLoop);
+  const mv_proc p2 = mv_submit(w, *w.a, kMvLoop);
+  mv_pump(*w.a, 20);
+
+  const std::optional<se::directory_entry> before = dir.find(p1.pid);
+  ASSERT_TRUE(before);
+  ASSERT_EQ(before->group, w.a->route());
+  const std::shared_ptr<mv_move_log> log1 = mv_move(*w.a, p1.pid, *w.b);
+  mv_pump(*w.a, 0); // the detach: its adopt is posted, the directory names b
+  ASSERT_EQ(log1->done, true);
+  std::optional<bool> killed1;
+  EXPECT_TRUE(before->group.post_control(p1.pid, mv_kill(killed1)));
+  mv_pump(*w.a, 0); // the source forwards it, its done travelling with it
+  EXPECT_FALSE(killed1.has_value());
+  EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u);
+  mv_pump(*w.b, 0); // the adopt, then the kill
+  EXPECT_EQ(log1->adopted, (mv_adopts{{p1.pid, true}}));
+  EXPECT_EQ(killed1, true);
+  ASSERT_TRUE(w.b->sched().get_process_info(p1.pid));
+  EXPECT_EQ(w.b->sched().get_process_info(p1.pid)->status, se::process_status::killed);
+  EXPECT_EQ(p1.end->calls, 1);
+
+  const std::shared_ptr<mv_move_log> log2 = mv_move(*w.a, p2.pid, *w.b);
+  mv_pump(*w.a, 0);
+  ASSERT_EQ(log2->done, true);
+  const std::optional<se::directory_entry> after = dir.find(p2.pid);
+  ASSERT_TRUE(after);
+  EXPECT_EQ(after->group, w.b->route());
+  std::optional<bool> killed2;
+  EXPECT_TRUE(w.app.exec_router().post_control(p2.pid, mv_kill(killed2)));
+  mv_pump(*w.b, 0); // the adopt was pushed first
+  EXPECT_EQ(log2->adopted, (mv_adopts{{p2.pid, true}}));
+  EXPECT_EQ(killed2, true);
+  ASSERT_TRUE(w.b->sched().get_process_info(p2.pid));
+  EXPECT_EQ(w.b->sched().get_process_info(p2.pid)->status, se::process_status::killed);
+  EXPECT_EQ(w.b->sched().move_counters().adopted, 2u);
+  EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u);
+}
+
+// AD-5: an adopt that throws (its rebind, called on the target) kills the process with "internal
+// error": never dropped, counted.
+TEST(Moves, AD05_AnAdoptThatThrows) {
+  mv_world w;
+  se::exec_directory &dir = w.dir();
+  const mv_proc p = mv_submit(
+      w, *w.a, kMvLoop, [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) {
+        o.rebind = [](se::exec_group &) { throw std::runtime_error("rebind failed"); };
+      });
+  mv_pump(*w.a, 20);
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  mv_pump(*w.a, 0);
+  ASSERT_EQ(log->done, true);
+  mv_pump(*w.b, 0);
+  EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, false}}));
+  const std::optional<se::process_info> info = w.b->sched().get_process_info(p.pid);
+  ASSERT_TRUE(info) << "dropped";
+  EXPECT_EQ(info->status, se::process_status::killed);
+  EXPECT_EQ(w.b->sched().get_exit_error(p.pid).value_or(""), "internal error");
+  EXPECT_EQ(p.end->calls, 1);
+  EXPECT_EQ(p.end->status, se::process_status::killed);
+  EXPECT_EQ(w.b->sched().move_counters().adopt_killed, 1u);
+  EXPECT_TRUE(w.b->sched().check_tables());
+  ASSERT_TRUE(dir.find(p.pid));
+  EXPECT_EQ(dir.find(p.pid)->group, w.b->route());
+  EXPECT_TRUE(w.b->sched().reap(p.pid));
+  EXPECT_FALSE(dir.find(p.pid));
+}
+
+// Post a move of `pid` from a to b and drain a: refused, the process still in a with its status
+// and steps as they were, counted.
+void ad6_refused(mv_world &w, int pid) {
+  const std::optional<se::process_info> before = w.a->sched().get_process_info(pid);
+  ASSERT_TRUE(before);
+  const std::uint64_t refused = w.a->sched().move_counters().moves_refused;
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, pid, *w.b);
+  mv_pump(*w.a, 0);
+  EXPECT_EQ(log->done, false);
+  EXPECT_TRUE(log->adopted.empty());
+  const std::optional<se::process_info> after = w.a->sched().get_process_info(pid);
+  ASSERT_TRUE(after);
+  EXPECT_EQ(after->status, before->status);
+  EXPECT_EQ(after->step_count, before->step_count);
+  EXPECT_EQ(w.a->sched().move_counters().moves_refused, refused + 1);
+  EXPECT_FALSE(w.b->sched().get_process_info(pid));
+  ASSERT_TRUE(w.dir().find(pid));
+  EXPECT_EQ(w.dir().find(pid)->group, w.a->route());
+  EXPECT_TRUE(w.a->sched().check_tables());
+}
+
+// AD-6 (IS-7 at the scheduler level): each refusal is named, and the process is unaffected.
+TEST(Moves, AD06_EachRefusalIsNamed) {
+  const auto refusal = [](mv_world &w, int pid) {
+    return se::to_string(w.a->sched().can_move(pid));
+  };
+  {
+    SCOPED_TRACE("parked");
+    mv_world w;
+    const mv_proc p = mv_submit(w, *w.a, "(begin (grab) (msg-recv \"ad6.never\"))");
+    mv_pump(*w.a);
+    const std::shared_ptr<se::process> sp = p.self();
+    ASSERT_TRUE(sp);
+    ASSERT_EQ(sp->status, se::process_status::waiting);
+    EXPECT_EQ(refusal(w, p.pid), "not ready");
+    EXPECT_EQ(se::to_string(w.a->sched().check_status(*sp)), "not ready");
+    ad6_refused(w, p.pid);
+  }
+  {
+    SCOPED_TRACE("a call in flight");
+    std::shared_ptr<se::async_call> call; // started, never settled: the teardown cancels it
+    mv_world w;
+    const mv_proc p = mv_submit(
+        w, *w.a, "(begin (set f (hold-async)) (grab) (set i 0) (while #t (set i (+ i 1))))",
+        [&](se::execute_options &, const se::environment_ptr &base, mv_ctx &) {
+          se::register_async_fn(
+              base, w.a->host(), "hold", se::async_work_marshal([&call](std::span<const value_t>) {
+                se::async_work work;
+                work.start = [&call](const std::shared_ptr<se::async_call> &c) { call = c; };
+                return work;
+              }));
+        });
+    mv_pump(*w.a);
+    const std::shared_ptr<se::process> sp = p.self();
+    ASSERT_TRUE(sp) << mv_result(*w.a, p.pid);
+    ASSERT_TRUE(call);
+    EXPECT_FALSE(call->finished());
+    EXPECT_EQ(sp->status, se::process_status::ready);
+    EXPECT_EQ(w.a->sched().async_calls_in_flight(), 1u);
+    EXPECT_EQ(refusal(w, p.pid), "async call");
+    EXPECT_EQ(se::to_string(w.a->sched().check_async_calls(*sp)), "async call");
+    ad6_refused(w, p.pid);
+  }
+  {
+    SCOPED_TRACE("a watch");
+    mv_world w;
+    const mv_proc p = mv_submit(w, *w.a,
+                                "(begin (state-watch \"ad6.w\" (lambda (path value) 0)) (grab) "
+                                "(set i 0) (while #t (set i (+ i 1))))");
+    mv_pump(*w.a);
+    const std::shared_ptr<se::process> sp = p.self();
+    ASSERT_TRUE(sp) << mv_result(*w.a, p.pid);
+    ASSERT_FALSE(sp->watch_handlers.empty());
+    EXPECT_EQ(refusal(w, p.pid), "watches");
+    EXPECT_EQ(se::to_string(w.a->sched().check_watches(*sp)), "watches");
+    ad6_refused(w, p.pid);
+  }
+  {
+    SCOPED_TRACE("a shared env");
+    mv_world w;
+    // Two movable processes over one unfrozen base: no single check refuses them, the walk does.
+    se::environment_ptr shared = se::builtins::make_default_environment();
+    std::map<int, se::process_ptr> held; // goes before the world, which kills them
+    std::map<int, se::process_ptr> *grabbed = &held;
+    se::async_scheduler *as = &w.a->sched();
+    se::builtins::register_fn(shared, "grab", [as, grabbed](se::call_args) -> value_t {
+      (*grabbed)[as->current_pid()] = as->current_process();
+      return se::nil_value();
+    });
+    const mv_tweak over_shared = [&shared](se::execute_options &o, const se::environment_ptr &,
+                                           mv_ctx &) { o.env = se::environment::extend(shared); };
+    const mv_proc p1 = mv_submit(w, *w.a, kMvLoop, over_shared);
+    const mv_proc p2 = mv_submit(w, *w.a, kMvLoop, over_shared);
+    shared.reset();
+    mv_pump(*w.a);
+    ASSERT_TRUE(grabbed->count(p1.pid));
+    ASSERT_TRUE(grabbed->count(p2.pid));
+    EXPECT_EQ(refusal(w, p1.pid), "none");
+    se::isolation_report r;
+    {
+      se::async_scheduler::pump_owner_scope token(*as);
+      r = wk_walk({grabbed->at(p1.pid).get()});
+    }
+    EXPECT_STREQ(wk_name(r.what), "shared") << wk_says(r);
+    EXPECT_EQ(wk_kind(r), "env") << wk_says(r);
+    ad6_refused(w, p1.pid);
+  }
+  {
+    SCOPED_TRACE("data work");
+    mv_world w;
+    const mv_proc p = mv_submit(w, *w.a,
+                                "(begin (set big1 (collections.range 100000)) "
+                                "(set big2 (collections.range 100000)) (grab) "
+                                "(set same (= big1 big2)) (set i 0) (while #t (set i (+ i 1))))");
+    // A step at a time, until it is between two slices of its comparison.
+    std::shared_ptr<se::process> sp;
+    for (int n = 0; n < 5000; ++n) {
+      mv_pump(*w.a, 1);
+      sp = p.self();
+      if (sp && sp->state.data_work && sp->status == se::process_status::ready)
+        break;
+    }
+    ASSERT_TRUE(sp && sp->state.data_work) << mv_result(*w.a, p.pid);
+    EXPECT_EQ(refusal(w, p.pid), "data work");
+    EXPECT_EQ(se::to_string(w.a->sched().check_data_work(*sp)), "data work");
+    ad6_refused(w, p.pid);
+  }
+  {
+    SCOPED_TRACE("current");
+    mv_world w;
+    std::string seen, single;
+    const mv_proc p = mv_submit(
+        w, *w.a, "(begin (check-self) (set i 0) (while #t (set i (+ i 1))))",
+        [&](se::execute_options &, const se::environment_ptr &base, mv_ctx &) {
+          se::async_scheduler *s = &w.a->sched();
+          se::builtins::register_fn(base, "check-self", [s, &seen, &single](se::call_args) {
+            seen = se::to_string(s->can_move(s->current_pid()));
+            single = se::to_string(s->check_not_current(*s->current_process()));
+            return se::nil_value();
+          });
+        });
+    mv_pump(*w.a);
+    EXPECT_EQ(seen, "current");
+    EXPECT_EQ(single, "current");
+    EXPECT_EQ(refusal(w, p.pid), "none"); // between steps, nothing refuses it
+  }
+  {
+    SCOPED_TRACE("a fork family");
+    mv_world w;
+    const mv_proc p = mv_submit(w, *w.a, kMvLoop);
+    mv_pump(*w.a, 20);
+    const int child = w.a->sched().fork(p.pid);
+    ASSERT_GT(child, 0);
+    mv_pump(*w.a, 20);
+    const std::shared_ptr<se::process> sp = p.self();
+    ASSERT_TRUE(sp);
+    EXPECT_EQ(refusal(w, p.pid), "fork family");
+    EXPECT_EQ(refusal(w, child), "fork family");
+    EXPECT_EQ(se::to_string(w.a->sched().check_fork_family(*sp)), "fork family");
+    ad6_refused(w, p.pid);
+    ad6_refused(w, child);
+  }
+  {
+    SCOPED_TRACE("a holder");
+    mv_world w;
+    const mv_proc p = mv_submit(w, *w.a,
+                                "(begin (grab) (with-lock \"ad6.k\" (begin (set i 0) "
+                                "(while #t (set i (+ i 1))))))");
+    mv_pump(*w.a, 50); // inside the lock's body, between steps
+    const std::shared_ptr<se::process> sp = p.self();
+    ASSERT_TRUE(sp) << mv_result(*w.a, p.pid);
+    ASSERT_EQ(sp->status, se::process_status::ready);
+    ASSERT_EQ(w.a->sched().get_process_info(p.pid)->locks_held, 1u);
+    EXPECT_EQ(refusal(w, p.pid), "holder"); // until S3c.3 (lock_home::moves_holders())
+    EXPECT_EQ(se::to_string(w.a->sched().check_locks(*sp)), "holder");
+    ad6_refused(w, p.pid);
+  }
+  {
+    SCOPED_TRACE("not movable");
+    mv_world w;
+    const mv_proc p = mv_submit(
+        w, *w.a, kMvLoop,
+        [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) { o.rebind = nullptr; });
+    mv_pump(*w.a, 20);
+    const std::shared_ptr<se::process> sp = p.self();
+    ASSERT_TRUE(sp);
+    EXPECT_EQ(refusal(w, p.pid), "not movable");
+    EXPECT_EQ(se::to_string(w.a->sched().check_movable(*sp)), "not movable");
+    ad6_refused(w, p.pid);
+  }
+  {
+    SCOPED_TRACE("a shared account");
+    mv_world w;
+    auto account = std::make_shared<se::frame_account>();
+    const mv_tweak shares = [&account](se::execute_options &o, const se::environment_ptr &,
+                                       mv_ctx &) { o.account = account; };
+    const mv_proc p1 = mv_submit(w, *w.a, kMvLoop, shares);
+    const mv_proc p2 = mv_submit(w, *w.a, kMvLoop, shares);
+    mv_pump(*w.a, 40);
+    const std::shared_ptr<se::process> sp = p1.self();
+    ASSERT_TRUE(sp);
+    EXPECT_EQ(refusal(w, p1.pid), "shared account");
+    EXPECT_EQ(refusal(w, p2.pid), "shared account");
+    EXPECT_EQ(se::to_string(w.a->sched().check_account(*sp)), "shared account");
+    ad6_refused(w, p1.pid);
+  }
+}
+
+// AD-7: a spawn posted from another thread with a pid below the target's newest is created at
+// that pid, in order; a spawn refused at a dying target leaves no directory entry and calls
+// placed(pid, false); a target routed out takes none.
+TEST(Moves, AD07_ASpawnEntryWithADrawnPid) {
+  mv_world w;
+  se::exec_directory &dir = w.dir();
+  const std::shared_ptr<std::atomic<int>> pids = w.app.exec_pid_source();
+  const se::environment_ptr fb = se::frozen_builtins(w.app);
+  const int low = pids->fetch_add(1); // drawn as a poster draws it, before the target's newest
+  const std::string loop = "(begin (set i 0) (while (< i 3000) (set i (+ i 1))) i)";
+  const int n1 = w.b->execute(loop);
+  const int n2 = w.b->execute(loop);
+  ASSERT_GT(n1, low);
+  ASSERT_GT(n2, low);
+  mv_pump(*w.b, 20);
+
+  const auto spawn_entry = [&fb](int pid, std::shared_ptr<mv_adopts> placed) {
+    auto pp = std::make_unique<se::posted_process>();
+    pp->what = se::posted_process::kind::spawn;
+    pp->pid = pid;
+    pp->script = "(begin (set i 0) (while (< i 40) (set i (+ i 1))) (+ i 2))";
+    pp->opts.env = se::environment::extend(fb);
+    pp->opts.owner = "doc.s";
+    pp->opts.max_time = kMvProcessCeiling;
+    pp->placed = [placed = std::move(placed)](int p, bool created) {
+      placed->emplace_back(p, created);
+    };
+    return pp;
+  };
+
+  // b runs on, on this thread, while another thread posts the spawn (placed runs here, in b's
+  // drain).
+  auto placed = std::make_shared<mv_adopts>();
+  std::atomic<bool> posted{false};
+  bool accepted = false;
+  std::thread poster([&] {
+    dir.add(low, w.b->route(), "doc.s");
+    accepted = w.b->sched().post_process(spawn_entry(low, placed));
+    posted.store(true, std::memory_order_release);
+  });
+  const mv_clock::time_point start = mv_clock::now();
+  while (!posted.load(std::memory_order_acquire) && mv_since(start) < kMvCeiling)
+    mv_pump(*w.b, 10);
+  poster.join();
+  ASSERT_TRUE(accepted);
+  for (int n = 0; n < 1000 && !mv_finished(*w.b, low); ++n)
+    mv_pump(*w.b, 20);
+  EXPECT_EQ(*placed, (mv_adopts{{low, true}}));
+  const std::optional<se::process_info> info = w.b->sched().get_process_info(low);
+  ASSERT_TRUE(info);
+  EXPECT_EQ(info->pid, low);
+  EXPECT_EQ(info->owner, "doc.s");
+  EXPECT_EQ(mv_result(*w.b, low), "42");
+  EXPECT_TRUE(w.b->sched().check_tables());
+  EXPECT_EQ(w.b->sched().move_counters().spawned, 1u);
+  ASSERT_TRUE(dir.find(low));
+  EXPECT_EQ(dir.find(low)->group, w.b->route());
+  std::vector<int> listed;
+  for (const se::process_info &i : w.b->sched().list_processes())
+    listed.push_back(i.pid);
+  std::sort(listed.begin(), listed.end());
+  EXPECT_EQ(listed, (std::vector<int>{low, n1, n2}));
+
+  {
+    SCOPED_TRACE("a dying target");
+    std::unique_ptr<se::exec_group> c = w.group("c");
+    const int pid = pids->fetch_add(1);
+    auto refused = std::make_shared<mv_adopts>();
+    bool taken = false;
+    std::thread t([&] {
+      dir.add(pid, c->route(), "doc.s");
+      taken = c->sched().post_process(spawn_entry(pid, refused));
+    });
+    t.join();
+    ASSERT_TRUE(taken);
+    EXPECT_TRUE(refused->empty());
+    c.reset(); // destroyed with the spawn entry queued
+    EXPECT_EQ(*refused, (mv_adopts{{pid, false}}));
+    EXPECT_FALSE(dir.find(pid));
+  }
+  {
+    SCOPED_TRACE("a target routed out");
+    std::unique_ptr<se::exec_group> d = w.group("d");
+    d->sched().leave_router();
+    auto never = std::make_shared<mv_adopts>();
+    bool taken = true;
+    std::thread t([&] { taken = d->sched().post_process(spawn_entry(pids->fetch_add(1), never)); });
+    t.join();
+    EXPECT_FALSE(taken);
+    d.reset();
+    EXPECT_TRUE(never->empty()); // placed is never called for a refused post
+  }
+}
+
+// AD-8: the target runs the adopted process to its end and reaps it, or moves it on, before the
+// source's done runs (here, inside it): the directory never names a dead pid or the wrong group.
+TEST(Moves, AD08_TheTargetReapsOrMovesItAtOnce) {
+  {
+    SCOPED_TRACE("reaped");
+    mv_world w;
+    se::exec_directory &dir = w.dir();
+    const mv_proc p =
+        mv_submit(w, *w.a, "(begin (grab) (set i 0) (while (< i 20) (set i (+ i 1))) i)");
+    mv_pump(*w.a, 5);
+    ASSERT_TRUE(p.self());
+    bool reaped = false;
+    std::string at_done = "(done not run)";
+    const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b, [&](bool ok) {
+      if (!ok)
+        return;
+      for (int n = 0; n < 100 && !mv_finished(*w.b, p.pid); ++n)
+        mv_pump(*w.b);
+      reaped = w.b->sched().reap(p.pid);
+      at_done = dir.find(p.pid) ? "an entry" : "none";
+    });
+    mv_pump(*w.a, 0);
+    ASSERT_EQ(log->done, true);
+    EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, true}}));
+    EXPECT_TRUE(reaped);
+    EXPECT_EQ(at_done, "none");
+    EXPECT_FALSE(dir.find(p.pid)); // and nothing named it again after the done
+    EXPECT_EQ(p.end->calls, 1);
+    EXPECT_FALSE(w.a->sched().get_process_info(p.pid));
+    EXPECT_FALSE(w.b->sched().get_process_info(p.pid));
+  }
+  {
+    SCOPED_TRACE("moved on");
+    mv_world w;
+    std::unique_ptr<se::exec_group> c = w.group("c");
+    se::exec_directory &dir = w.dir();
+    const mv_proc p = mv_submit(w, *w.a, kMvLoop);
+    mv_pump(*w.a, 20);
+    std::shared_ptr<mv_move_log> onward;
+    std::string at_done = "(done not run)";
+    const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b, [&](bool ok) {
+      if (!ok)
+        return;
+      onward = mv_move(*w.b, p.pid, *c); // queued behind the adopt
+      mv_pump(*w.b, 0);                  // the adopt, then the move on
+      mv_pump(*c, 0);                    // c adopts it
+      const std::optional<se::directory_entry> e = dir.find(p.pid);
+      at_done = !e ? "none" : e->group == c->route() ? "c" : "another group";
+    });
+    mv_pump(*w.a, 0);
+    ASSERT_EQ(log->done, true);
+    ASSERT_TRUE(onward);
+    EXPECT_EQ(onward->done, true);
+    EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, true}}));
+    EXPECT_EQ(onward->adopted, (mv_adopts{{p.pid, true}}));
+    EXPECT_EQ(at_done, "c");
+    ASSERT_TRUE(dir.find(p.pid));
+    EXPECT_EQ(dir.find(p.pid)->group, c->route());
+    EXPECT_TRUE(c->sched().get_process_info(p.pid));
+    EXPECT_FALSE(w.b->sched().get_process_info(p.pid));
+    EXPECT_FALSE(w.a->sched().get_process_info(p.pid));
+    if (const std::shared_ptr<mv_ctx> ctx = p.ctx.lock())
+      EXPECT_EQ(ctx->rebound, (std::vector<std::string>{"b", "c"}));
+  }
+}
+
+// AD-9: after a move, the source's frame reset no longer touches the moved process's account.
+TEST(Moves, AD09_TheMovedAccountLeavesTheSource) {
+  mv_world w;
+  auto account = std::make_shared<se::frame_account>();
+  const mv_proc p = mv_submit(w, *w.a, kMvLoop,
+                              [&account](se::execute_options &o, const se::environment_ptr &,
+                                         mv_ctx &) { o.account = account; });
+  // Another account stays in a.
+  const mv_proc stays = mv_submit(
+      w, *w.a, kMvLoop, [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) {
+        o.account = std::make_shared<se::frame_account>();
+      });
+  mv_pump(*w.a, 20);
+  EXPECT_EQ(w.a->sched().accounts_seen(), 2u);
+  EXPECT_EQ(w.b->sched().accounts_seen(), 0u);
+  const std::uint64_t f0 = account->frames.load();
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  mv_pump(*w.a, 20); // the detach in its drain, then its frame reset, then its steps
+  ASSERT_EQ(log->done, true);
+  EXPECT_EQ(w.a->sched().accounts_seen(), 1u);
+  EXPECT_EQ(account->frames.load(), f0);
+  mv_pump(*w.b, 20);
+  EXPECT_EQ(w.b->sched().accounts_seen(), 1u);
+  EXPECT_EQ(account->frames.load(), f0 + 1);
+  for (int n = 0; n < 3; ++n) {
+    mv_pump(*w.a, 20);
+    w.a->sched().wake_awaiting();
+  }
+  EXPECT_EQ(account->frames.load(), f0 + 1);
+  mv_pump(*w.b, 20);
+  EXPECT_EQ(account->frames.load(), f0 + 2);
+  EXPECT_TRUE(w.a->sched().get_process_info(stays.pid));
+}
+
+// GT-1: a spawn entry and an adopt posted, then the owner's gate closed before they apply: the
+// spawn is refused and the adopt killed; the in-flight count returns to 0.
+TEST(Moves, GT01_TheOwnerGate) {
+  mv_world w;
+  se::exec_directory &dir = w.dir();
+  const std::shared_ptr<se::detail::owner_gate> gate = w.app.exec_router().owner_gate("doc.g");
+  const mv_proc p = mv_submit(
+      w, *w.a, kMvLoop,
+      [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) { o.owner = "doc.g"; });
+  mv_pump(*w.a, 20);
+
+  // A spawn entry for the owner: its pid drawn, its directory entry written, the gate entered.
+  const int spawned = w.app.exec_pid_source()->fetch_add(1);
+  dir.add(spawned, w.b->route(), "doc.g");
+  ASSERT_TRUE(gate->enter());
+  auto placed = std::make_shared<mv_adopts>();
+  auto pp = std::make_unique<se::posted_process>();
+  pp->what = se::posted_process::kind::spawn;
+  pp->pid = spawned;
+  pp->script = "(+ 1 2)";
+  pp->opts.env = se::environment::extend(se::frozen_builtins(w.app));
+  pp->opts.owner = "doc.g";
+  pp->gate = gate;
+  pp->placed = [placed](int pid, bool created) { placed->emplace_back(pid, created); };
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  EXPECT_EQ(w.b->sched().live_processes(), 1u); // the spawn entry counts until it is applied
+
+  // An adopt for the owner: detached from a (which entered the gate), queued in b.
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  mv_pump(*w.a, 0);
+  ASSERT_EQ(log->done, true);
+  EXPECT_EQ(gate->in_flight(), 2u);
+
+  gate->close(); // pool.kill_owner, before either applies
+  mv_pump(*w.b);
+  EXPECT_EQ(*placed, (mv_adopts{{spawned, false}}));
+  EXPECT_FALSE(dir.find(spawned));
+  EXPECT_FALSE(w.b->sched().get_process_info(spawned));
+  EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, false}}));
+  const std::optional<se::process_info> info = w.b->sched().get_process_info(p.pid);
+  ASSERT_TRUE(info);
+  EXPECT_EQ(info->status, se::process_status::killed);
+  EXPECT_EQ(p.end->calls, 1);
+  EXPECT_EQ(gate->in_flight(), 0u);
+  const se::async_scheduler::move_stats m = w.b->sched().move_counters();
+  EXPECT_EQ(m.spawn_refused, 1u);
+  EXPECT_EQ(m.spawned, 0u);
+  EXPECT_EQ(m.adopt_killed, 1u);
+  gate->reopen();
+}
+
+} // namespace
