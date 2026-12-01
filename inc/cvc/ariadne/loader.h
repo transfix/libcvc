@@ -213,6 +213,12 @@ struct LoadResult {
   // The `data:` block (data.h): the document's datasets, in document order, each with the
   // document's directory as its base. The host binds and loads them (DataStore::bind).
   std::vector<DataSpec> data;
+  // The `saved:` block (docs/roadmap/ARIADNE_SHELL.md 4.13, saved_settings.h): the state keys,
+  // relative to the document, whose leaves are kept across runs, with its applications' records.
+  // `has_saved_block` records presence (an empty list keeps the applications' records alone).
+  // Only the outermost document's counts; AppRuntime keeps them where its host's store says.
+  std::vector<std::string> saved;
+  bool has_saved_block = false;
   // Custom top-level blocks (register_ari_block), keyed by block name — whatever the
   // registered parser stored. Empty unless a document uses a registered custom block.
   std::vector<std::pair<std::string, Value>> extras;

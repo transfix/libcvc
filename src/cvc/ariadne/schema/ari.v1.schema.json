@@ -60,6 +60,14 @@
         },
         "contributes": {"$ref": "#/$defs/contributes"},
         "shares": {"$ref": "#/$defs/shares"},
+        "saved": {
+          "anyOf": [
+            {"type": "string", "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"},
+            {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"}},
+            {"type": "null"}
+          ],
+          "description": "The state keys whose leaves are kept across runs, with the applications' records (docs/roadmap/ARIADNE_SHELL.md 4.13): the outermost document's only."
+        },
         "windows_menu": {
           "anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}],
           "description": "false turns the built-in Windows menu off; a string renames it."

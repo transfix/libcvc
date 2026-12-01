@@ -6808,6 +6808,45 @@ application's pages while it runs, in front and after it closes and reopens. `cv
 checks each kind in ImGui's pixels: a colour, a gradient at 90, 0 and 135 degrees, a picture in
 each fit, a video's frame, the main view not drawn under them, and drawn again for `scene`.
 
+**Kept across runs: `saved:`.** The settings live in the state tree for the run. A document names
+what outlives the run in a top-level `saved:` (a key or a list of them; `shell.ari` has
+`saved: [shell.settings]`):
+
+```yaml
+saved: [shell.settings]     # these keys' leaves, and the applications' records, kept across runs
+```
+
+- **Where.** `ari run` and `arigl` keep them in the user's config directory beside the credential
+  store (§10.3): `%LOCALAPPDATA%\cvc\shell\<meta.name>.settings` on Windows, else
+  `$XDG_CONFIG_HOME/cvc/shell/...` or `~/.config/cvc/shell/...`. The file is JSON, written as the
+  credential store is (a temporary file beside it, owner-only, renamed over it), and refused, not
+  read and not written over, when another user owns it or others can write it (on Windows: its
+  owner, and its access list). In a browser build it is the page's `localStorage`, key
+  `cvc.settings.<meta.name>`, for the page's origin; no cookies. `--settings-dir DIR` moves the
+  file, `--no-saved-settings` keeps nothing; `snapshot`, `check` and `test` never read or keep any,
+  so they draw the same every time. A host turns it on with `AppRuntime::set_settings_store`
+  (`saved_settings.h`: `file_settings_store`, `browser_settings_store`, `memory_settings_store`).
+- **When.** The kept leaves go back at load, after `state:` and before `init:`, over the seeds; a
+  key `--set` wrote before the load keeps its value, and nothing outside the `saved:` keys is
+  ever written back, whatever the file says. What changes is written back, the whole file in one
+  step, at most four times a second from the drain, and when the runtime goes.
+- **Applications.** With `saved:`, each application its `mounts:` open has a record, found again by
+  its principal and its document (never by its id, so another document opened under the same id
+  gets nothing): its answers to what it asked for while *Remember* is ticked (the asking dialog's
+  and *Permissions...*'s), its budget (`<entry>.budget.*`, 4.11 of the shell's design), and the
+  values its settings pages bind or edit. They go back as it opens: its answers before they are
+  read, so it opens holding what was allowed; its budget before it is applied; its values over its
+  `state:` seeds and before its `init:`. A closed application's record is kept.
+
+`ariadne_saved_settings_test` checks the format and what it refuses to read back, the owner-only
+file replaced whole, a file others can write refused (POSIX modes, a Windows access-list entry for
+Everyone) and not written over, the settings surviving a restart (back before `init:`, over a
+seed, a `--set` winning), a drain writing what changed, nothing kept without `saved:`, an
+application's record (answers, budget, values) coming back as it opens and not for another
+document at the same id, two apps keeping apart, the real `shell.ari`, and the flags.
+`ariadne_saved_settings_web_test` (Emscripten, under node) checks `localStorage` across a reload:
+two node processes on one `--localstorage-file`.
+
 ## 6. Composition: include / import / load
 
 Three mechanisms compose documents. They differ in **isolation**, not in how they

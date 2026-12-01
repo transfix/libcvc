@@ -577,7 +577,7 @@ jobs:
           if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] \
              && git cat-file -e "${base}^{commit}" 2>/dev/null; then
             if ! git diff --name-only "$base" HEAD -- src/ariadne_wasm \
-                   src/cvc/tests/ariadne_wasm_browser_test.cpp \
+                   src/cvc/tests/ariadne_wasm_browser_test.cpp                    src/cvc/tests/ariadne_saved_settings_web_test.cpp \
                    src/cvc/ariadne inc/cvc/ariadne src/cvc/state inc/cvc/state \
                    CMakeLists.txt src/cvc/CMakeLists.txt CMake cvcpkg/recipes/libcvc \
                    .github/workflows/ci.yml | grep -q .; then
@@ -636,7 +636,7 @@ jobs:
           # Without yaml-cpp no document loads, and every case that runs a guest skips.
           grep -q "Ariadne: .ari YAML loader ENABLED" configure.log \
             || { echo "::error::the wasm configure did not find yaml-cpp (the .ari loader is a stub)"; exit 1; }
-          cmake --build build-wasm --target ariadne_wasm_browser_test -j"$(nproc)"
+          cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test -j"$(nproc)"
 
       - name: Run the guests on the browser backend under node
         if: steps.paths.outputs.run == 'true'
@@ -644,6 +644,20 @@ jobs:
           node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
           "$node" --version
           "$node" build-wasm/bin/ariadne_wasm_browser_test.js --gtest_color=no
+
+      # docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16): the shell's settings in the page's localStorage,
+      # across a reload. A reload is two node processes on one --localstorage-file (node's Web
+      # Storage, 22.4 or later): the first keeps the settings, the second reads them back.
+      - name: The shell's settings across a reload (localStorage, under node)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          kept="$RUNNER_TEMP/saved-settings.localstorage"
+          rm -f "$kept"
+          web=(--experimental-webstorage "--localstorage-file=$kept")
+          test=build-wasm/bin/ariadne_saved_settings_web_test.js
+          "$node" "${web[@]}" "$test" --gtest_color=no             --gtest_filter='SavedSettingsWeb.TheStore*:SavedSettingsWeb.FirstLoad*'
+          "$node" "${web[@]}" "$test" --gtest_color=no --gtest_filter='SavedSettingsWeb.AReload*'
 
   # WebAssembly guests on WAMR (src/ariadne_wasm/wamr_runtime.cpp, ARIADNE_SCRIPTING_HOSTS.md G3):
   # the runtime of arix and ariglx where cvcpkg has no wasmtime (the BSDs and Haiku), forced on
