@@ -91,7 +91,8 @@ struct execute_options {
   /// Stage 3 (S3-Q5): process::rebind. Non-null: the process is created movable. The async
   /// scheduler keeps it; the sync one ignores it (its processes never move).
   std::function<void(exec_group &)> rebind;
-  /// Stage 3 (S3-Q7): process::on_end, called on every end of the process and on a refusal.
+  /// Stage 3 (S3-Q7): process::on_end, called on every end of the process and on a refusal. The
+  /// async scheduler calls it; the sync one ignores it (its processes never move).
   std::function<void(const process &)> on_end;
 };
 

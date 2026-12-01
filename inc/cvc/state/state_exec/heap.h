@@ -284,8 +284,9 @@ private:
 };
 
 /// On the source's thread (its token held), right after an isolated verdict: take the entries of
-/// `from` whose objects the census walked, and the closure-body slots pointing at their lists
-/// (closure_body.h), so the source's collect() never reaches the moved nodes.
+/// `from` whose objects the census walked, and clear the closure-body slots pointing at their
+/// lists (closure_body.h's cache, not carried: a closure the source makes next must not share a
+/// moved list), so the source's collect() never reaches the moved nodes.
 moved_tracking take_tracking(cycle_registry &from, const isolation_census &census);
 /// On the thread holding `to`'s group (the target's adopt; the source's, when a move is refused):
 /// track what take_tracking took in `to`. Entries whose object has gone are dropped.
