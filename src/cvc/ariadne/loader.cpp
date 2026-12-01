@@ -4054,6 +4054,42 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
     else
       ctx.warn("ari: mounts: in_background: is run, hold or { bind: <key> } — they run");
   }
+  // opening: { bind: <key>, open: any | catalog, ask: bool, refuse_unsigned: bool }
+  // (ARIADNE_SHELL.md 4.12, 4.13, SH14): how a document from a file or the network opens here.
+  if (const YAML::Node op = n["opening"]) {
+    auto o = std::make_shared<OpeningSpec>();
+    if (!op.IsMap()) {
+      ctx.warn("ari: mounts: opening: is a map ({ bind: <key>, open, ask, refuse_unsigned }) — "
+               "documents open with the defaults");
+    } else {
+      for (const auto &kv : op) {
+        const std::string key = kv.first.as<std::string>();
+        const YAML::Node v = kv.second;
+        const auto flag = [&](bool &out) {
+          if (!v.IsScalar() || (v.Scalar() != "true" && v.Scalar() != "false" &&
+                                v.Scalar() != "1" && v.Scalar() != "0"))
+            ctx.warn("ari: mounts: opening: " + key + ": is true or false — it is off");
+          else
+            out = v.Scalar() == "true" || v.Scalar() == "1";
+        };
+        if (key == "bind" && v.IsScalar() && !v.Scalar().empty() && v.Scalar().front() != '(')
+          o->bind = v.Scalar();
+        else if (key == "open" && v.IsScalar() && (v.Scalar() == "any" || v.Scalar() == "catalog"))
+          o->open = v.Scalar();
+        else if (key == "ask")
+          flag(o->ask);
+        else if (key == "refuse_unsigned")
+          flag(o->refuse_unsigned);
+        else if (key == "bind" || key == "open")
+          ctx.warn("ari: mounts: opening: " + key +
+                   (key == "bind" ? ": is a state key" : ": is any or catalog") + " — ignored");
+        else
+          ctx.warn("ari: mounts: opening: '" + key +
+                   "' is not one of bind, open, ask, refuse_unsigned — ignored");
+      }
+    }
+    spec->opening = std::move(o);
+  }
   spec->base = ctx.base_dir;
   // ARIADNE_SHELL.md 4.5 the most any of its applications may get (the defaults without grants:),
   // bounded by what this document holds when the Runtime opens one.

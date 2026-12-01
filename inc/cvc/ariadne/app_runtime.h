@@ -406,6 +406,13 @@ private:
   MountResult load_link_mount(const MountRequest &rq);
   struct LinkFetch; // one link being fetched, by its URI
   std::map<std::string, std::shared_ptr<LinkFetch>> linkFetches_;
+  // ... its fetch started on a thread of its own, put in linkFetches_ under `uri`.
+  void start_link_fetch(const std::string &uri, const std::string &origin);
+  // 4.12 (SH14) the Runtime's link prober (set_link_prober): what a link names, for request.open's
+  // (app-open) and (app-info), on the frame thread. Its fetch is the one an entry for the link
+  // would make, so an entry written for it right after takes the fetched set rather than fetching
+  // it again.
+  Runtime::LinkProbe probe_link(const std::string &uri);
   std::shared_ptr<DocCache> docCache_;
   PublisherKeys publisherKeys_;
   // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): the mounts' scenes the adapter has realized, by

@@ -48,6 +48,18 @@
 # request.main_view, and the one in front is shell.front. Each running application adds its own
 # pages (its contributes: settings:), the one in front its main-window pages beside the main
 # window's.
+#
+# A document from a file or a link (not the catalog's) opens as a browser opens a page
+# (ARIADNE_SHELL.md 4.12): at once, sandboxed, its windows' titles and its menu carrying a badge
+# that says where it comes from and how far it is trusted (pinned, signed, unsigned, and who asked
+# to open it). Its sheet comes first, before any of its programs runs, only when it asks for more
+# than the sandbox gives (keys, the pointer, this shell's menus, other network origins, a host
+# verb), or when Settings says to ask before every one: Allow, Open without them, Cancel (nothing
+# of it runs), and for a signed one Always trust this publisher. Settings > Opening documents
+# narrows what opens (only catalog applications; nothing unsigned) and lists the trusted
+# publishers. An application holding request.open (nicotina) asks this shell to open a link it
+# was clicked on, with (app-open URL (dict "from" TEXT)): it opens here, beside that application.
+# The settings are kept for the run (shell.settings.*).
 
 meta:
   name: Shell
@@ -255,6 +267,24 @@ functions: |
         (set info (shell-icons row uri))
         (set name (if (get-attr info "ok") (shell-text (get-attr info "name")) ""))
         (state-set (str-concat row "title") (if (= name "") id name)))))
+  ; The publishers the user trusts (ARIADNE_SHELL.md 4.12): shell.settings.opening.trusted.<i>
+  ; .{publisher key asks name}, from 0, as many as have a key in a row (the sheet's Always trust
+  ; this publisher adds one).
+  (defun shell-trusted-count ()
+    (set n 0)
+    (while (not (= (shell-text (state-get (str-concat "shell.settings.opening.trusted." (str n) ".key"))) ""))
+      (set n (+ n 1)))
+    n)
+  ; Stop trusting publisher I: the ones after it move up one.
+  (defun shell-untrust (i)
+    (set n (shell-trusted-count))
+    (set at "shell.settings.opening.trusted.")
+    (for k (range i (- n 1))
+      (for leaf (list "publisher" "key" "asks" "name")
+        (state-set (str-concat at (str k) "." leaf)
+                   (shell-text (state-get (str-concat at (str (+ k 1)) "." leaf))))))
+    (if (> n 0) (state-delete (str-concat at (str (- n 1)))) #f)
+    (state-set "shell.trusted" (str (shell-trusted-count))))
   ; Each catalog entry's state, twice a second: open, refused (and why), or "".
   (defun shell-status ()
     (if (< (- (time-now) (shell-num "shell.status_at" 0)) 0.5)
@@ -269,6 +299,7 @@ functions: |
                        (str-concat "refused: " (shell-text (state-get (str-concat "shell.apps." id ".error"))))
                        (if (= st "closed") "" st))))
         (shell-others)
+        (state-set "shell.trusted" (str (shell-trusted-count)))
         #t)))
 
 init: |
@@ -412,6 +443,33 @@ windows:
         bind: shell.settings.hold_background
         tooltip: "An application's world stops while its scene is drawn nowhere, unless it asks to keep running"
       - separator
+      # ARIADNE_SHELL.md 4.12, 4.13 how a document from a file or the network opens (the slot's
+      # opening: reads these each time one opens). Kept for the run.
+      - text: Opening documents
+      - radio: Open
+        bind: shell.settings.opening.open
+        options: [Any file or link, Only catalog applications]
+        values: [any, catalog]
+        def: any
+      - checkbox: Ask before opening documents from files or the network
+        bind: shell.settings.opening.ask
+        tooltip: "The sheet comes before every such document, not only one that asks for more than the sandbox gives"
+      - checkbox: Refuse unsigned documents
+        bind: shell.settings.opening.refuse_unsigned
+        tooltip: "A document from a file or the network that no publisher signed is not opened"
+      - text: Trusted publishers
+      - text: "None yet: a signed document's sheet offers Always trust this publisher."
+        visible_when: '(= (if (is-null (state-get "shell.trusted")) 0 (int (state-get "shell.trusted"))) 0)'
+      - type: group
+        repeat: (if (is-null (state-get "shell.trusted")) 0 (int (state-get "shell.trusted")))
+        layout: { kind: grid, col_widths: [300, 90] }
+        children:
+          - text: ""
+            bind: shell.settings.opening.trusted.{i}.name
+          - button: Remove
+            on: (shell-untrust {i})
+            tooltip: "Its documents show their sheet again when they ask for more than the sandbox gives"
+      - separator
       # Each running application's own pages.
       - app_settings: applications
 
@@ -421,10 +479,21 @@ root:
   # shell-open writes carries the catalog flag, and catalog: lists the catalog's URIs for an entry
   # written any other way.
   - mounts: shell.apps
-    # What its applications may hold (ARIADNE_SHELL.md 4.5): the two every mount has had, and
-    # request.main_view, so one that asks for it may ask to take over the main window; the
-    # Settings window's "May take over the main window" answers each request (4.14).
-    grants: [extend.tray, extend.settings, request.main_view]
+    # What its applications may hold (ARIADNE_SHELL.md 4.5): the two every mount has had;
+    # request.main_view, so one that asks for it may ask to take over the main window (the
+    # Settings window's "May take over the main window" answers each request, 4.14); and
+    # request.open, so one may ask this shell to open a document beside it (4.12: each request is
+    # taken only within a second of its own input, and opens as any document from a file or a link
+    # does, below). What the user is asked for: keys and the pointer while it has the focus, its
+    # items in this shell's menus and right-click menus, more network origins than its own. A
+    # catalog application is asked in a dialog; a document from a file or the network on its sheet.
+    grants:
+      grant: [extend.tray, extend.settings, request.main_view, request.open]
+      ask: [delegate.keys, delegate.pointer, extend.menubar, extend.context_menu, net.origin]
+    # How a document from a file or the network opens (4.12, 4.13): at once in the sandbox, with
+    # its badge in its windows' titles and its menu; its sheet first only when it asks for more
+    # than the sandbox gives, or when Settings says to ask first. Settings > Opening documents.
+    opening: { bind: shell.settings.opening }
     allow: { bind: shell.allow }
     catalog: { bind: shell.catalog_uris }
     # Hold background applications' worlds (ARIADNE_SHELL.md 4.4): 1 holds every application's

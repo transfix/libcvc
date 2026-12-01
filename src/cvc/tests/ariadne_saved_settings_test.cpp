@@ -593,6 +593,49 @@ TEST(SavedSettingsRuntime, ARecordIsTheDocumentsNotTheIds) {
   }
 }
 
+// A slot with opening: (SH14): when another document takes an id, SH14 clears the answers the first
+// one left there (its Remember stays), and then the new one's own saved answers come back, before
+// its request is built.
+const char *const kOpeningShellDoc = R"(meta: { name: Test Shell, min_libcvc: "0.0.0" }
+saved: [shell.settings]
+root:
+  - mounts: shell.apps
+    grants: { grant: [extend.tray, extend.settings] }
+    opening: { open: any, ask: false }
+)";
+
+TEST(SavedSettingsRuntime, WhenAnotherDocumentTakesTheIdItsOwnAnswersComeBack) {
+  TempDir dir("ariadne_saved_settings_swap");
+  const fs::path doc = write_doc(dir.path, "shell.ari", kOpeningShellDoc);
+  const std::string first = write_doc(dir.path, "racer.ari", kRacerDoc).generic_string();
+  const std::string second = write_doc(dir.path / "other", "racer.ari", kRacerDoc).generic_string();
+  const std::string grants = "ui.shell.ariadne.grants.racer.";
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("racer", second)) << peek(run.app, "ui.shell.shell.apps.racer.error");
+    put(run.app, grants + "allowed", "request.main_view");
+    put(run.app, grants + "remember", "1");
+    put(run.app, grants + "consent", second);
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("racer", first)) << peek(run.app, "ui.shell.shell.apps.racer.error");
+    EXPECT_EQ(peek(run.app, grants + "allowed"), "") << "the second's record is not the first's";
+    put(run.app, grants + "allowed", "delegate.keys");
+    put(run.app, grants + "remember", "1");
+    put(run.app, grants + "consent", first);
+    // The second document takes the id.
+    put(run.app, "ui.shell.shell.apps.racer.uri", second);
+    ASSERT_TRUE(pump_until(run.rt(), [&] { return peek(run.app, grants + "consent") == second; }))
+        << "allowed: " << peek(run.app, grants + "allowed")
+        << ", consent: " << peek(run.app, grants + "consent");
+    EXPECT_EQ(peek(run.app, grants + "allowed"), "request.main_view") << "its own answers";
+    EXPECT_EQ(peek(run.app, grants + "remember"), "1");
+  }
+}
+
 // Two apps in one process, each with its own runtime and store, keep their settings apart: the
 // kept state is each AppRuntime's, never a static.
 TEST(SavedSettingsRuntime, TwoAppsKeepTheirOwnSettings) {
