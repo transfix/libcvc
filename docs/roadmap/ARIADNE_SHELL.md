@@ -241,9 +241,12 @@ the §11 caveat.
   window's texture (no mirror). On a host whose adapter draws no mounted scene (`ari`, with none;
   `arigl --terminal`, whose `TerminalScene` draws only its document's own) a `mounts:` entry with a
   scene is refused, named, and a `load:`'s is not drawn, with a warning; its world runs there
-  undrawn, on its own clock, as the document's own does. Not built: a mounted scene's `world:`
-  block (vehicles) and a repeated `load:`'s scene. Its keys came with SH7 and the main view with
-  SH6 (4.4).
+  undrawn, on its own clock, as the document's own does. A fragment's `world:` block is kept on
+  its mount (`MountScene::world`) and applied to its scene as a document's own is, so its vehicles
+  spawn at its sub-prefix. A `load:` under `repeat:` has a scene per instance, each a mount of its
+  own at its instance's scope (`ScenePlan::repeat`, counted each frame in `Runtime::scene_mounts`);
+  their scene windows are not in the Windows menu and the main view shows none. Its keys came with
+  SH7 and the main view with SH6 (4.4).
 
 ### 4.4 Where an application's scene is drawn: its window or the main view
 

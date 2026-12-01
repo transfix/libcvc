@@ -15222,6 +15222,111 @@ root:
   fs::remove_all(dir);
 }
 
+// A mounted document's world: block (ARIADNE_SHELL.md 4.3): its vehicles go to its scene as a
+// document's own do, spawned by its world at its sub-prefix (<sub>.vehicles, <sub>.entities), here
+// on a host that draws no scene.
+TEST(AriadneMounts, AMountedDocumentsWorldBlockSpawnsItsVehicles) {
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_world_block";
+  fs::remove_all(dir);
+  write_doc(dir, "cars.ari", R"(meta: { name: Cars, min_libcvc: "0.0.0" }
+world:
+  vehicles:
+    archetypes:
+      v: { plant: kinematic, vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { archetype: v, at: [10, -10], heading: 90, controller: none }
+      - { archetype: v, count: 3, name: car }
+scene:
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [120, 120, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)");
+  write_doc(dir, "host.ari", R"(meta: { name: Host, min_libcvc: "0.0.0" }
+root:
+  - window: Main
+  - load: cars.ari
+    as: cars
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui"); // no scene adapter: its world runs undrawn
+  TrayBackend be;
+  art.set_backend(be);
+  art.load((dir / "host.ari").string());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (sval(app, "ui.includes.cars.entities.count") != "4" &&
+         std::chrono::steady_clock::now() < deadline) {
+    art.runtime().render();
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_EQ(sval(app, "ui.includes.cars.entities.count"), "4")
+      << "its start: vehicles, at its sub-prefix; archetypes: "
+      << sval(app, "ui.includes.cars.vehicles.archetypes.count");
+  EXPECT_EQ(sval(app, "ui.entities.count"), "") << "not the document's own";
+  fs::remove_all(dir);
+}
+
+// A load: under repeat: (ARIADNE_SHELL.md 4.3): each instance's scene is a mount of its own at its
+// instance's scope, realized as the instance appears and taken down as it goes; its scene window,
+// in that instance's tree, shows once its scene is drawn.
+TEST(AriadneMounts, ARepeatedLoadsInstancesEachHaveAScene) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_repeated_scene";
+  fs::remove_all(dir);
+  write_doc(dir, "spin.ari", R"(meta: { name: Spinner, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - { node: box, source: { primitive: cube } }
+)");
+  write_doc(dir, "host.ari", R"(meta: { name: Host, min_libcvc: "0.0.0" }
+root:
+  - window: Main
+  - load: spin.ari
+    as: cell
+    repeat: (int (state-get "n"))
+)");
+  struct Live : SceneAdapter {
+    std::set<std::string> live;
+    bool draws_mounts() const override { return true; }
+    void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
+    bool realize_mount(const std::string &id, const Scene &, const std::vector<Scene> &,
+                       const std::string &, std::vector<std::string> *) override {
+      live.insert(id);
+      return true;
+    }
+    void clear_mount(const std::string &id) override { live.erase(id); }
+    void sync_visibility(cvc::app &) override {}
+    void tick() override {}
+  } scene;
+  cvc::app app;
+  cvc::state::instance(app)("ui.n").value("3");
+  AppRuntime art(app, "ui", &scene);
+  TrayBackend be;
+  art.set_backend(be);
+  art.load((dir / "host.ari").string());
+  const auto frames = [&] {
+    for (int i = 0; i < 4; ++i) {
+      art.runtime().render();
+      art.drain();
+    }
+  };
+  frames();
+  EXPECT_EQ(scene.live, (std::set<std::string>{"ui.includes.cell.0", "ui.includes.cell.1",
+                                               "ui.includes.cell.2"}));
+  EXPECT_EQ(sval(app, "ui.includes.cell.1.ariadne.scene"), "1");
+  cvc::state::instance(app)("ui.n").value("1");
+  frames();
+  EXPECT_EQ(scene.live, (std::set<std::string>{"ui.includes.cell.0"}));
+  EXPECT_EQ(sval(app, "ui.includes.cell.2.ariadne.scene"), "0") << "taken down with its instance";
+  fs::remove_all(dir);
+}
+
 // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3) on a host that draws no mounted scene (ari's terminals,
 // with no scene adapter; an adapter whose realize_mount says no): a load:'s scene is not drawn,
 // with a warning, its scene window stays hidden, and the Windows menu does not offer it. Where

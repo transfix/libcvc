@@ -2038,18 +2038,19 @@ void AppRuntime::sync_mount_scenes() {
       continue; // datasets alone
     auto it = mountScenes_.find(m.scope);
     if (it == mountScenes_.end()) {
-      RealizedMount rm;
+      it = mountScenes_.emplace(m.scope, RealizedMount{}).first; // its scene stays where it is
+      RealizedMount &rm = it->second;
       rm.scene = m.scene;
       std::vector<std::string> warns;
+      rm.realized = std::make_shared<const Scene>(mount_world_scene(*m.scene, &warns));
       if (scene_)
-        rm.drawn = scene_->realize_mount(m.scope, m.scene->scene, m.scene->scenes, m.scope, &warns);
+        rm.drawn = scene_->realize_mount(m.scope, *rm.realized, m.scene->scenes, m.scope, &warns);
       else
         warns.push_back("ari: this host draws no scene: the scene of " + m.name + " (mounted at '" +
                         m.scope + "') is not drawn");
       if (!rm.drawn)
         start_mount_world(m.scope, rm, &warns); // drawn or not, its world runs
-      rm.hold = !m.hold; // so the adapter hears the first answer below
-      it = mountScenes_.emplace(m.scope, std::move(rm)).first;
+      rm.hold = !m.hold;                        // so the adapter hears the first answer below
       write<std::string>(app_, resolve_bind(m.scope, "ariadne.scene"),
                          it->second.drawn ? "1" : "0");
       for (std::string &w : warns) {
@@ -2070,7 +2071,7 @@ void AppRuntime::sync_mount_scenes() {
 // sub-prefix (ARIADNE_SHELL.md 4.4): at its `clock: hz`, else at the rate of the clock above it.
 void AppRuntime::start_mount_world(const std::string &sub, RealizedMount &rm,
                                    std::vector<std::string> *warns) {
-  const Scene &scene = rm.scene->scene;
+  const Scene &scene = *rm.realized;
   const double quantum = scene.clock.hz > 0.0 ? cvc::sim_quantum(scene.clock.hz)
                                               : cvc::scene_clock(app_, sub).fixed_dt();
   rm.clocked = !cvc::has_scene_clock(app_, sub);
@@ -2087,6 +2088,28 @@ void AppRuntime::start_mount_world(const std::string &sub, RealizedMount &rm,
   c.time_key = resolve_bind(sub, c.time_key);
   c.tick_key = resolve_bind(sub, c.tick_key);
   rm.clock = std::make_unique<SceneClockDriver>(app_, c, &clock);
+}
+
+Scene AppRuntime::mount_world_scene(const MountScene &ms, std::vector<std::string> *warns) const {
+  Scene sc = ms.scene;
+  if (!ms.has_world)
+    return sc;
+  world_rules rules = default_world_rules();
+  std::vector<std::string> w;
+  if (std::string e = parse_world_block(ms.world, rules, &w); !e.empty()) {
+    warns->push_back("ari: " + e);
+  } else {
+    // A look as a path the view can read wherever it draws, beside the mounted document.
+    resolve_vehicle_looks(rules.vehicles, ms.dir, sc.assets, &w, sc.data);
+    sc.vehicles = rules.vehicles;
+    sc.spawns = rules.spawns;
+    sc.vehicle_intents = rules.vehicle_intents;
+    sc.vehicle_poses = rules.vehicle_poses;
+    sc.vehicle_starts = rules.vehicle_starts;
+  }
+  for (std::string &x : w)
+    warns->push_back("ari: " + x);
+  return sc;
 }
 
 void AppRuntime::stop_mount_world(const std::string &sub, RealizedMount &rm) {

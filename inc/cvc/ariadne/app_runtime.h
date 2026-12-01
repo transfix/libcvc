@@ -421,6 +421,8 @@ private:
   // and takes down the ones it no longer lists (or lists from another parse).
   struct RealizedMount {
     std::shared_ptr<const MountScene> scene;
+    // Its scene as realized: with its world: block's vehicles (mount_world_scene).
+    std::shared_ptr<const Scene> realized;
     bool hold = false;
     bool drawn = false; // the adapter realized it (else no adapter draws it)
     // Not drawn, its world runs here (ARIADNE_WORLDS.md section 14, "Headless first"), as the
@@ -434,6 +436,8 @@ private:
   void sync_mount_scenes();
   void start_mount_world(const std::string &sub, RealizedMount &rm,
                          std::vector<std::string> *warns);
+  // Its scene with its world: block applied, as load() applies a document's own.
+  Scene mount_world_scene(const MountScene &ms, std::vector<std::string> *warns) const;
   void stop_mount_world(const std::string &sub, RealizedMount &rm); // its world, then its clock
   void drive_mount_worlds();  // each drain, after the document's own
   void forget_mount_scenes(); // every one's <sub>.ariadne.scene back to 0 (a new document)
