@@ -60,6 +60,10 @@
 # publishers. An application holding request.open (nicotina) asks this shell to open a link it
 # was clicked on, with (app-open URL (dict "from" TEXT)): it opens here, beside that application.
 # The settings are kept for the run (shell.settings.*).
+#
+# Settings > Sandboxed documents runs each such document with an OS process of its own
+# (ari-sandbox, ARIADNE_SHELL_SH17.md): it opens once that process answers, and stops alone when
+# that process crashes. Off by default, and at most 16 at once.
 
 meta:
   name: Shell
@@ -285,7 +289,7 @@ functions: |
                    (shell-text (state-get (str-concat at (str (+ k 1)) "." leaf))))))
     (if (> n 0) (state-delete (str-concat at (str (- n 1)))) #f)
     (state-set "shell.trusted" (str (shell-trusted-count))))
-  ; Each catalog entry's state, twice a second: open, refused (and why), or "".
+  ; Each catalog entry's state, twice a second: open, starting, refused or stopped (and why), or "".
   (defun shell-status ()
     (if (< (- (time-now) (shell-num "shell.status_at" 0)) 0.5)
       #f
@@ -295,8 +299,8 @@ functions: |
           (set id (shell-find (state-get (str-concat "shell.catalog." (str i) ".uri"))))
           (set st (if (= id "") "" (shell-text (state-get (str-concat "shell.apps." id ".status")))))
           (state-set (str-concat "shell.catalog." (str i) ".state")
-                     (if (= st "refused")
-                       (str-concat "refused: " (shell-text (state-get (str-concat "shell.apps." id ".error"))))
+                     (if (or (= st "refused") (= st "stopped"))
+                       (str-concat st ": " (shell-text (state-get (str-concat "shell.apps." id ".error"))))
                        (if (= st "closed") "" st))))
         (shell-others)
         (state-set "shell.trusted" (str (shell-trusted-count)))
@@ -470,6 +474,20 @@ windows:
             on: (shell-untrust {i})
             tooltip: "Its documents show their sheet again when they ask for more than the sandbox gives"
       - separator
+      # ARIADNE_SHELL_SH17.md 4.2 (SH17a) whether such a document runs in an OS process of its own
+      # (the slot's processes: reads these each time one opens). Off by default until that process
+      # is confined (SH17e). Kept across runs with the rest of shell.settings.
+      - text: Sandboxed documents
+      - checkbox: Run sandboxed documents in their own process
+        bind: shell.settings.processes.own
+        tooltip: "A document from a file or the network starts a process of its own and opens once it answers; if that process crashes, the document stops alone"
+      - slider_int: At most this many at once
+        bind: shell.settings.processes.max
+        lo: 1
+        hi: 64
+        def: 16
+        tooltip: "Past it, another such document is refused"
+      - separator
       # Each running application's own pages.
       - app_settings: applications
 
@@ -494,6 +512,9 @@ root:
     # its badge in its windows' titles and its menu; its sheet first only when it asks for more
     # than the sandbox gives, or when Settings says to ask first. Settings > Opening documents.
     opening: { bind: shell.settings.opening }
+    # Each such document in an OS process of its own, when Settings says so (ARIADNE_SHELL_SH17.md
+    # 4.2): own and max under shell.settings.processes.
+    processes: { bind: shell.settings.processes }
     allow: { bind: shell.allow }
     catalog: { bind: shell.catalog_uris }
     # Hold background applications' worlds (ARIADNE_SHELL.md 4.4): 1 holds every application's

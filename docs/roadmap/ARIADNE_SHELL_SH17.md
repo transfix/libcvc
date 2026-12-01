@@ -1,7 +1,7 @@
 # Ariadne shell SH17: sandboxed applications in processes of their own
 
 *Design and plan, 2026-11-30, at master b02b33470. Joe approved its decisions (section 7) on
-2026-11-30, as recommended. Nothing in it is built. It is the "design
+2026-11-30, as recommended. SH17a is built (5.1); the rest is not. It is the "design
 of its own" that phase SH17 of [ARIADNE_SHELL.md](ARIADNE_SHELL.md) asks for ("the shell doc"
 below). Other short names: td = [STATE_EXEC_THREADED.md](../STATE_EXEC_THREADED.md), the guide =
 [STATE_EXEC_DEVELOPER_GUIDE.md](../STATE_EXEC_DEVELOPER_GUIDE.md), locks =
@@ -1212,6 +1212,124 @@ SH6 own, with the same rule.
 | SH17e | 12-18 (three platforms, each with CI probes) |
 | SH17f | 5-7, after section 6 |
 | SH17g | 2-3 |
+
+### 5.1 SH17a as built
+
+**Where it is.**
+
+- The launcher is `cvc::ariadne::SandboxLauncher` and `SandboxProcess`
+  (`inc/cvc/ariadne/sandbox_process.h`, `src/cvc/ariadne/sandbox_process.cpp`). The Runtime owns
+  one launcher per shell, made at the first process, and no state is static.
+- The binary is `src/ari-sandbox`, built and installed with libcvc. `ari-sandbox-test` is the same
+  program with the tests' hooks: a crash at start or on request, another build id, no Hello, a pipe
+  it stops reading.
+- The shell's setting is the `mounts:` slot's `processes: { bind, own, max }`. `shell.ari` binds it
+  to `shell.settings.processes.own` (*Run sandboxed documents in their own process*, off) and
+  `.max` (16). SH16 keeps both with the rest of `shell.settings`. ARIADNE.md section 6.8 documents
+  it.
+- **The seam.** `reconcile_mounts_once` calls `open_or_start` where it called `open_mount`. For a
+  top-level `file:` or `remote:` document with `own` on, `open_or_start` starts the process and
+  holds the entry as `starting` until Hello, then calls `open_mount` unchanged. A process that
+  stops first stops the entry, and `open_mount` is never called (4.1).
+  - `watch_sandboxes`, called each frame from `reconcile_mounts`, applies 4.8: a crash stops the
+    application as Quit does, with the entry `stopped` and the reason in `error`, and a notice
+    whose click opens it again. A Quit, a Restart or a reopen starts another process, and the
+    application stays quit until that process answers. A process that answers no ping for 5 s
+    posts *not responding*.
+  - `quit_app` closes the process. `~Impl` destroys the launcher before `kill_and_reap`.
+  - `publish_mount_status` adds the `starting` and `stopped` statuses.
+  - `open_mount`, `make_action_context`, `finish_context`, `sandbox_env`, `spawn_child` and
+    `submit_action` are untouched.
+- The document's programs still run in the shell's process. So in SH17a the process buys the
+  application's lifecycle (start, Hello, ping, close, crash and hang detection, the limit), not
+  isolation.
+
+**The wire.** SH17a uses 4.10's framing: a 4-byte little-endian length, then the frame's bytes.
+A frame over 4 MiB, a frame that is not a CBOR map with a kind, or a kind the shell does not take
+kills the process with the reason. Each frame's body is a CBOR map (`value_cbor.h`), not a
+protobuf `Frame`: the generated `Frame` messages are compiled only with gRPC or WS on, and neither
+is in a default build. The kinds are:
+
+- `hello`, from the child: `protocol` (1), `build`, `caps`, `app`, `pid_base`, and `warm_pid`, the
+  pid its warm-up drew;
+- `ping` and `pong`, each with a `seq`;
+- `close`.
+
+SH17b decides whether ari-sandbox needs protobuf, or carries `Frame` bytes in the same framing.
+
+**The build id** is libcvc's version, the commit it was configured at and the compiler, for
+example `4.0.12+ed10031b9a3c.MSVC-19.44.35207.1`. It is generated into `cvc/ariadne/sandbox_build.h`,
+which only the launcher and ari-sandbox include. ari-sandbox sends the id built into it, so an
+ari-sandbox from another build is refused even when it loads this build's libcvc.
+
+**Starting it** (4.2). The launcher's own thread starts every process and watches them all. Each
+process has three threads of its own: its reader, its writer and its log.
+
+- **Windows:**
+  - two anonymous pipes and a log pipe, handed over by `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, with
+    stdin from `NUL`;
+  - `CREATE_SUSPENDED`, `CREATE_NEW_PROCESS_GROUP` and `CREATE_NO_WINDOW`, then assigned to a job
+    object of its own, then resumed;
+  - the job kills on close and on an unhandled exception;
+  - the environment is `SystemRoot` and `PATH`. `PATH` is a deviation from 4.2's "empty except
+    `SystemRoot`": libcvc's dependencies are found on it when they are not beside the binary (a
+    build tree, a cvcpkg prefix). SH17e's lowered token revisits this.
+- **POSIX:**
+  - a `socketpair` as fd 3, the log pipe as fds 1 and 2, `/dev/null` as fd 0, every other fd
+    closed;
+  - `setsid`, and on Linux `PR_SET_PDEATHSIG(SIGKILL)` with the parent checked after it;
+  - the environment is empty, but for a `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH` the shell has.
+- The working directory is an empty directory the launcher makes, and removes when it is
+  destroyed.
+- **The warm-up:** the C locale, the time zone, and the evaluator run once with its pids drawn from
+  its range.
+
+**Its end** (4.8).
+
+- **Seeing an exit.** On Windows, the launcher waits on the process handles, rather than the job's
+  completion port. On POSIX it calls `waitpid` on the child's own pid, woken by the pipe's end of
+  file. A child that closes its pipe and lives on is killed a second later.
+- **The reasons** a process stops with:
+  - `it exited (code N)`;
+  - `it crashed (0xC0000005, access violation)`, or `it crashed (signal 11, SIGSEGV)`;
+  - `it was killed (signal 9, SIGKILL)`;
+  - `killed: it did not start (no Hello in 15 s)`;
+  - `killed: it stopped reading its pipe (more than 4 MiB waiting)`;
+  - `ari-sandbox is from another build`;
+  - `closed`, or `closed (killed after 500 ms)`;
+  - `ari-sandbox was not found next to the libcvc library`.
+- **Dying with the shell.** On Windows, the job's kill on close. On Linux, `PR_SET_PDEATHSIG`. On
+  macOS and the BSDs, the child exits at its pipe's end of file. 4.2's record of the children's
+  pids, killed at the next start, defends against a compromised child that ignores that end of
+  file. It comes with the confinement, in SH17e.
+
+**The Windows link work** (4.2, 4.7).
+
+- **Delay-loaded.** libcvc delay-loads every DLL through which it reaches `user32` or `gdi32`, so
+  ari-sandbox loads neither. `src/cvc/CMakeLists.txt` reads each DLL's name from its import
+  library (`lib /LIST`). On this box the list is `user32`, `shell32` and `ole32`, OpenSSL's
+  `libssl` and `libcrypto`, `libcurl`, and ImageMagick's `Magick++` and `MagickCore`. Each is used
+  on demand only: the clipboard, the save folders, `open-url`, the network, and ImageMagick's
+  formats.
+- **SDL3.** ari-sandbox links no cvcMedia, so it links no SDL3. The FFmpeg variant SH17d adds
+  beside `ari-media` and `arigl` must delay-load SDL3 or keep it out.
+- **The check.** `AriSandbox.OnWindowsItImportsNoUser32OrGdi32` (in
+  `ariadne_sandbox_process_test`, run by every Windows CI job's ctest) looks at two things:
+  - ari-sandbox's static import closure, resolved as the loader resolves it. Neither DLL, nor
+    `win32u` or their API sets, is in it;
+  - the modules loaded in a running ari-sandbox once it has answered. Neither is among them.
+- So SH17e can turn win32k lockdown on.
+
+**The idle process's memory** (4.8), read once the process has answered:
+
+| Platform | What is read | Private memory |
+|---|---|---|
+| Windows 11, MSVC Release | `PrivateUsage` | 3.0 MiB |
+| Linux | `Private_Clean` + `Private_Dirty` (`smaps_rollup`) | from CI: `AriSandbox.TheIdleProcesssMemoryIsMeasured` |
+| macOS | `ri_phys_footprint` | from CI: the same test |
+
+The DLLs' and shared libraries' shared pages are not counted. An application's worst case is
+therefore twice its cap plus this base.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 

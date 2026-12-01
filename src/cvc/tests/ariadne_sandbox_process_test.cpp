@@ -1,0 +1,1060 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// docs/roadmap/ARIADNE_SHELL_SH17.md SH17a: a sandboxed application's own process. The launcher
+// and ari-sandbox: it starts and answers; on Windows it imports no user32 or gdi32; another
+// build is refused; it dies with the shell, and lives on after the thread that started it ends; a
+// crash, a crash at start-up, an exit, no Hello and a pipe it stops reading each stop it with the
+// reason; the 17th is refused; its pid range; its log; the idle process's memory.
+//
+// Most tests start ari-sandbox-test, the same program with test hooks (src/ari-sandbox), from
+// beside this test. The import check and the memory reading use ari-sandbox itself.
+//
+// Run with --sh17-helper, this program is the tests' stand-in shell: it starts a sandbox process
+// from a thread that then ends, pings it, prints its own pid and the child's, and waits to be
+// killed.
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/ariadne.h>
+#include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/ftxui_backend.h>
+#include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/tvision_backend.h>
+#include <cvc/core/app.h>
+#include <cvc/core/notify.h>
+#include <cvc/core/process.h>
+#include <cvc/state/state.h>
+#include <cvc/state/state_exec/value_cbor.h>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <map>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <unistd.h>
+#endif
+
+namespace ca = cvc::ariadne;
+namespace se = cvc::state_exec;
+using namespace std::chrono_literals;
+
+namespace {
+
+std::filesystem::path beside_me(const char *name) {
+  std::filesystem::path p = cvc::process::self_path().parent_path() / name;
+#if defined(_WIN32)
+  p += ".exe";
+#endif
+  return p;
+}
+
+std::filesystem::path test_binary() { return beside_me("ari-sandbox-test"); }
+
+ca::SandboxOptions test_options() {
+  ca::SandboxOptions o;
+  o.binary = test_binary();
+  return o;
+}
+
+bool contains(const std::string &s, const std::string &part) {
+  return s.find(part) != std::string::npos;
+}
+
+long long my_pid() {
+#if defined(_WIN32)
+  return static_cast<long long>(GetCurrentProcessId());
+#else
+  return static_cast<long long>(getpid());
+#endif
+}
+
+// Whether OS process `pid` still runs (a zombie does not).
+bool os_alive(long long pid) {
+#if defined(_WIN32)
+  HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+  if (!h)
+    return false;
+  const bool alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+  CloseHandle(h);
+  return alive;
+#else
+  if (::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH)
+    return false;
+#if defined(__linux__)
+  std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+  std::string line;
+  if (std::getline(stat, line)) {
+    const std::size_t close = line.rfind(')');
+    if (close != std::string::npos && close + 2 < line.size() &&
+        (line[close + 2] == 'Z' || line[close + 2] == 'X'))
+      return false;
+  }
+#endif
+  return true;
+#endif
+}
+
+void os_kill_now(long long pid) {
+#if defined(_WIN32)
+  if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid))) {
+    TerminateProcess(h, 9);
+    CloseHandle(h);
+  }
+#else
+  ::kill(static_cast<pid_t>(pid), SIGKILL);
+#endif
+}
+
+bool wait_dead(long long pid, std::chrono::milliseconds within) {
+  const auto end = std::chrono::steady_clock::now() + within;
+  while (std::chrono::steady_clock::now() < end) {
+    if (!os_alive(pid))
+      return true;
+    std::this_thread::sleep_for(20ms);
+  }
+  return !os_alive(pid);
+}
+
+se::value_t msg(const char *kind) { return se::make_dict({{"k", se::value_t(kind)}}); }
+
+// The stand-in shell (--sh17-helper): see the file's comment.
+int run_helper() {
+  ca::SandboxLauncher launcher(test_options());
+  std::shared_ptr<ca::SandboxProcess> p;
+  std::thread([&] { p = launcher.start("helper"); }).join(); // the thread that started it ends
+  if (!p || !p->wait(ca::SandboxState::running, 60.0)) {
+    std::printf("failed %s\n", p ? p->reason().c_str() : "refused");
+    std::fflush(stdout);
+    return 1;
+  }
+  std::this_thread::sleep_for(300ms);
+  const bool pong = p->ping(10.0);
+  std::printf("helper %lld child %lld pong %d\n", my_pid(), p->os_pid(), pong ? 1 : 0);
+  std::fflush(stdout);
+  for (;;)
+    std::this_thread::sleep_for(1h);
+}
+
+#if defined(_WIN32)
+// A PE file's imported DLLs, those its loader resolves at start (normal) and the delay-loaded.
+struct PeImports {
+  std::vector<std::string> normal, delay;
+};
+
+std::optional<PeImports> read_pe_imports(const std::filesystem::path &path) {
+  std::ifstream f(path, std::ios::binary);
+  const std::string d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  const auto u16 = [&](std::size_t o) -> std::uint32_t {
+    return o + 2 <= d.size()
+               ? static_cast<unsigned char>(d[o]) | (static_cast<unsigned char>(d[o + 1]) << 8)
+               : 0;
+  };
+  const auto u32 = [&](std::size_t o) -> std::uint32_t { return u16(o) | (u16(o + 2) << 16); };
+  if (d.size() < 0x40 || d[0] != 'M' || d[1] != 'Z')
+    return std::nullopt;
+  const std::size_t pe = u32(0x3C);
+  if (d.compare(pe, 4, std::string("PE\0\0", 4)) != 0)
+    return std::nullopt;
+  const std::size_t coff = pe + 4, nsec = u16(coff + 2), optsz = u16(coff + 16), opt = coff + 20;
+  const std::size_t dirs = opt + (u16(opt) == 0x20B ? 112 : 96);
+  struct Section {
+    std::uint32_t va, size, raw;
+  };
+  std::vector<Section> secs;
+  for (std::size_t i = 0; i < nsec; ++i) {
+    const std::size_t s = opt + optsz + 40 * i;
+    secs.push_back({u32(s + 12), std::max(u32(s + 8), u32(s + 16)), u32(s + 20)});
+  }
+  const auto off = [&](std::uint32_t rva) -> std::size_t {
+    for (const Section &s : secs)
+      if (rva >= s.va && rva < s.va + s.size)
+        return rva - s.va + s.raw;
+    return std::string::npos;
+  };
+  const auto cstr = [&](std::uint32_t rva) {
+    const std::size_t o = off(rva);
+    if (o == std::string::npos || o >= d.size())
+      return std::string();
+    return std::string(d.c_str() + o);
+  };
+  PeImports out;
+  if (std::size_t o = off(u32(dirs + 8)); u32(dirs + 8) && o != std::string::npos)
+    for (; o + 20 <= d.size() && u32(o + 12); o += 20)
+      out.normal.push_back(cstr(u32(o + 12)));
+  if (std::size_t o = off(u32(dirs + 13 * 8)); u32(dirs + 13 * 8) && o != std::string::npos)
+    for (; o + 32 <= d.size() && u32(o + 4); o += 32)
+      out.delay.push_back(cstr(u32(o + 4)));
+  return out;
+}
+
+std::string lower(std::string s) {
+  for (char &c : s)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+bool win32k_dll(const std::string &name) {
+  const std::string n = lower(name);
+  return n == "user32.dll" || n == "gdi32.dll" || n == "win32u.dll" || n == "gdi32full.dll" ||
+         n.rfind("ext-ms-win-ntuser", 0) == 0 || n.rfind("ext-ms-win-gdi", 0) == 0 ||
+         n.rfind("ext-ms-win-rtcore-ntuser", 0) == 0;
+}
+
+// The DLLs the loader loads with `exe` at its start: its imports, theirs, and so on (delay-loaded
+// ones left out), each resolved as the loader finds it: beside the program, then on PATH, then in
+// System32. Each with the chain that reaches it.
+std::map<std::string, std::string> static_closure(const std::filesystem::path &exe,
+                                                  std::vector<std::string> &missing) {
+  std::vector<std::filesystem::path> dirs = {exe.parent_path()};
+  {
+    std::string path(32767, '\0');
+    path.resize(GetEnvironmentVariableA("PATH", path.data(), static_cast<DWORD>(path.size())));
+    std::stringstream ss(path);
+    for (std::string dir; std::getline(ss, dir, ';');)
+      if (!dir.empty())
+        dirs.emplace_back(dir);
+    char sys[MAX_PATH];
+    if (const UINT n = GetSystemDirectoryA(sys, MAX_PATH); n > 0 && n < MAX_PATH)
+      dirs.emplace_back(std::string(sys, n));
+  }
+  const auto find = [&](const std::string &name) -> std::filesystem::path {
+    for (const std::filesystem::path &d : dirs) {
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(d / name, ec))
+        return d / name;
+    }
+    return {};
+  };
+  std::map<std::string, std::string> chain; // dll -> how it is reached
+  std::vector<std::pair<std::string, std::filesystem::path>> todo = {
+      {lower(exe.filename().string()), exe}};
+  chain[todo[0].first] = todo[0].first;
+  while (!todo.empty()) {
+    const auto [name, path] = todo.back();
+    todo.pop_back();
+    const std::optional<PeImports> imp = read_pe_imports(path);
+    if (!imp)
+      continue;
+    for (const std::string &dep : imp->normal) {
+      const std::string n = lower(dep);
+      if (chain.count(n))
+        continue;
+      chain[n] = chain[name] + " -> " + n;
+      if (n.rfind("api-ms-win-", 0) == 0 || n.rfind("ext-ms-win-", 0) == 0)
+        continue; // an API set: resolved by the loader to system DLLs, flagged by name
+      const std::filesystem::path found = find(dep);
+      if (found.empty())
+        missing.push_back(n);
+      else
+        todo.emplace_back(n, found);
+    }
+  }
+  return chain;
+}
+#endif
+
+} // namespace
+
+// ---- the wire ----------------------------------------------------------------------------
+
+TEST(AriSandboxWire, FramesCrossWholeAndInPieces) {
+  const se::value_t hello = se::make_dict({{"k", se::value_t("hello")},
+                                           {"protocol", se::value_t(std::int64_t{1})},
+                                           {"x", se::value_t("y")}});
+  const std::string one = ca::encode_sandbox_frame(hello);
+  const std::string two = ca::encode_sandbox_frame(msg("ping"));
+  ASSERT_GE(one.size(), 4u);
+  std::string buf;
+  std::vector<se::value_t> out;
+  const std::string both = one + two;
+  for (char c : both) { // a byte at a time: nothing until a frame is whole
+    buf.push_back(c);
+    ca::take_sandbox_frames(buf, out);
+  }
+  ASSERT_EQ(out.size(), 2u);
+  EXPECT_TRUE(buf.empty());
+  EXPECT_EQ(ca::sandbox_kind(out[0]), "hello");
+  EXPECT_EQ(ca::sandbox_kind(out[1]), "ping");
+  EXPECT_EQ(std::get<std::string>(ca::sandbox_field(out[0], "x").v), "y");
+}
+
+TEST(AriSandboxWire, AFrameLargerThan4MiBOrWithNoKindIsRefused) {
+  std::string big = {'\x01', '\x00', '\x40', '\x00'}; // 4 MiB + 1, refused from its length alone
+  std::vector<se::value_t> out;
+  EXPECT_THROW(ca::take_sandbox_frames(big, out), std::runtime_error);
+  std::string kindless = ca::encode_sandbox_frame(se::make_dict({{"x", se::value_t("y")}}));
+  EXPECT_THROW(ca::take_sandbox_frames(kindless, out), std::runtime_error);
+  std::string text = ca::encode_sandbox_frame(se::value_t("hello"));
+  EXPECT_THROW(ca::take_sandbox_frames(text, out), std::runtime_error);
+  EXPECT_THROW(ca::encode_sandbox_frame(se::make_dict(
+                   {{"k", se::value_t("x")}, {"pad", se::make_bytes(std::string(4u << 20, 'p'))}})),
+               std::length_error);
+}
+
+// ---- the process -------------------------------------------------------------------------
+
+TEST(AriSandbox, ItStartsAndAnswers) {
+  ASSERT_TRUE(std::filesystem::exists(test_binary())) << test_binary();
+  ca::SandboxLauncher launcher(test_options());
+  std::string why;
+  const auto p = launcher.start("counter", &why);
+  ASSERT_TRUE(p) << why;
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  const ca::SandboxHello h = p->hello();
+  EXPECT_EQ(h.protocol, ca::kSandboxProtocol);
+  EXPECT_EQ(h.build_id, ca::sandbox_build_id());
+  EXPECT_EQ(h.app, "counter");
+  EXPECT_NE(std::find(h.capabilities.begin(), h.capabilities.end(), "state_exec"),
+            h.capabilities.end());
+  EXPECT_NE(std::find(h.capabilities.begin(), h.capabilities.end(), "test"), h.capabilities.end());
+  EXPECT_GT(p->os_pid(), 0);
+  EXPECT_TRUE(os_alive(p->os_pid()));
+  for (int i = 0; i < 3; ++i)
+    EXPECT_TRUE(p->ping(10.0)) << "ping " << i;
+  EXPECT_TRUE(p->responding());
+  const long long pid = p->os_pid();
+  p->close();
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_EQ(p->reason(), "closed") << "it ended at close, before its 500 ms";
+  EXPECT_TRUE(p->stopped_by_shell());
+  EXPECT_TRUE(wait_dead(pid, 10s));
+}
+
+// ari-sandbox itself, from where the shell looks for it: next to the libcvc library.
+TEST(AriSandbox, TheShellFindsItNextToLibcvcAndItAnswers) {
+  const std::filesystem::path bin = ca::sandbox_binary();
+  ASSERT_FALSE(bin.empty()) << "ari-sandbox next to the libcvc library";
+  ca::SandboxLauncher launcher;
+  const auto p = launcher.start("plain");
+  ASSERT_TRUE(p);
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  EXPECT_EQ(p->hello().build_id, ca::sandbox_build_id());
+  const std::vector<std::string> caps = p->hello().capabilities;
+  EXPECT_EQ(std::find(caps.begin(), caps.end(), "test"), caps.end()) << "no test hooks in it";
+  EXPECT_TRUE(p->ping(10.0));
+}
+
+// 4.2, 4.7: win32k lockdown (SH17e) needs a process that loads neither user32 nor gdi32. Its
+// import closure has neither (each DLL that would load them delay-loaded by libcvc), and once it
+// has warmed up and answered, neither is loaded in it.
+TEST(AriSandbox, OnWindowsItImportsNoUser32OrGdi32) {
+#if !defined(_WIN32)
+  GTEST_SKIP() << "win32k is Windows'";
+#else
+  const std::filesystem::path bin = ca::sandbox_binary();
+  ASSERT_FALSE(bin.empty());
+  std::vector<std::string> missing;
+  const std::map<std::string, std::string> closure = static_closure(bin, missing);
+  EXPECT_GT(closure.size(), 3u);
+  EXPECT_TRUE(closure.count("cvc.dll")) << "it links libcvc";
+  for (const auto &[dll, how] : closure)
+    EXPECT_FALSE(win32k_dll(dll)) << how;
+  EXPECT_TRUE(missing.empty()) << "not found: " << missing.front();
+  ca::SandboxLauncher launcher;
+  const auto p = launcher.start("plain");
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  ASSERT_TRUE(p->ping(10.0));
+  const std::vector<std::string> mods = p->modules();
+  EXPECT_NE(std::find(mods.begin(), mods.end(), "cvc.dll"), mods.end());
+  for (const std::string &m : mods)
+    EXPECT_FALSE(win32k_dll(m)) << m << " is loaded in it";
+#endif
+}
+
+TEST(AriSandbox, AnAriSandboxFromAnotherBuildIsRefused) {
+  ca::SandboxOptions o = test_options();
+  o.extra_args = {"--test-build-id", "4.0.0+0123456789ab.Other-1.0"};
+  ca::SandboxLauncher launcher(o);
+  const auto p = launcher.start("other");
+  ASSERT_TRUE(p);
+  EXPECT_FALSE(p->wait(ca::SandboxState::running, 60.0));
+  EXPECT_EQ(p->state(), ca::SandboxState::stopped);
+  EXPECT_EQ(p->reason(), "ari-sandbox is from another build");
+  EXPECT_EQ(p->hello().build_id, "4.0.0+0123456789ab.Other-1.0");
+}
+
+// 4.2: it dies with the shell, whatever way the shell ends (the stand-in is killed outright), and
+// it lived on after the thread that started it ended (the stand-in pinged it after).
+TEST(AriSandbox, ItIsKilledWhenTheShellExitsAndOutlivesTheThreadThatStartedIt) {
+  const std::filesystem::path self = cvc::process::self_path();
+  ASSERT_FALSE(self.empty());
+#if defined(_WIN32)
+  const std::string cmd = "\"\"" + self.string() + "\" --sh17-helper\"";
+  FILE *out = _popen(cmd.c_str(), "r");
+#else
+  const std::string cmd = "'" + self.string() + "' --sh17-helper";
+  FILE *out = popen(cmd.c_str(), "r");
+#endif
+  ASSERT_NE(out, nullptr);
+  char line[512] = {0};
+  const bool got = std::fgets(line, sizeof(line), out) != nullptr;
+  long long helper = 0, child = 0;
+  int pong = 0;
+  const bool parsed =
+      got && std::sscanf(line, "helper %lld child %lld pong %d", &helper, &child, &pong) == 3;
+  if (parsed) {
+    EXPECT_TRUE(os_alive(child));
+    EXPECT_EQ(pong, 1) << "it answered after the thread that started it had ended";
+    os_kill_now(helper);
+  }
+#if defined(_WIN32)
+  _pclose(out);
+#else
+  pclose(out);
+#endif
+  ASSERT_TRUE(parsed) << "the stand-in said: " << line;
+  EXPECT_TRUE(wait_dead(child, 15s)) << "the sandbox process outlived its shell";
+}
+
+TEST(AriSandbox, ItLivesOnAfterTheThreadThatStartedItEnds) {
+  ca::SandboxLauncher launcher(test_options());
+  std::shared_ptr<ca::SandboxProcess> p;
+  std::thread([&] { p = launcher.start("threaded"); }).join();
+  ASSERT_TRUE(p);
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  std::this_thread::sleep_for(300ms);
+  EXPECT_TRUE(p->ping(10.0));
+  EXPECT_EQ(p->state(), ca::SandboxState::running);
+}
+
+TEST(AriSandbox, ACrashStopsItWithItsReasonAndTheLauncherRunsOn) {
+  ca::SandboxLauncher launcher(test_options());
+  const auto p = launcher.start("crashy");
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  ASSERT_TRUE(p->send(msg("test.crash")));
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_TRUE(contains(p->reason(), "it crashed")) << p->reason();
+  EXPECT_FALSE(p->stopped_by_shell());
+  EXPECT_FALSE(p->send(msg("ping"))) << "nothing is sent to a stopped one";
+  const auto next = launcher.start("next");
+  ASSERT_TRUE(next->wait(ca::SandboxState::running, 60.0)) << next->reason();
+  EXPECT_TRUE(next->ping(10.0));
+}
+
+TEST(AriSandbox, ACrashAtStartUpStopsItBeforeHello) {
+  ca::SandboxOptions o = test_options();
+  o.extra_args = {"--test-crash-at-start"};
+  ca::SandboxLauncher launcher(o);
+  const auto p = launcher.start("early");
+  EXPECT_FALSE(p->wait(ca::SandboxState::running, 60.0));
+  EXPECT_EQ(p->state(), ca::SandboxState::stopped);
+  EXPECT_TRUE(contains(p->reason(), "it crashed")) << p->reason();
+  EXPECT_EQ(p->hello().protocol, 0) << "no Hello";
+}
+
+TEST(AriSandbox, AnExitIsSeenWithItsCode) {
+  ca::SandboxLauncher launcher(test_options());
+  const auto p = launcher.start("exits");
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  p->send(se::make_dict({{"k", se::value_t("test.exit")}, {"code", se::value_t(std::int64_t{7})}}));
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_EQ(p->reason(), "it exited (code 7)");
+}
+
+TEST(AriSandbox, NoHelloStopsItAtItsDeadline) {
+  ca::SandboxOptions o = test_options();
+  o.extra_args = {"--test-no-hello"};
+  o.hello_timeout = 1.5;
+  ca::SandboxLauncher launcher(o);
+  const auto p = launcher.start("silent");
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_TRUE(contains(p->reason(), "no Hello in 1.5 s")) << p->reason();
+}
+
+// 4.8: one that stops reading is marked not responding, and once more than 4 MiB waits for it, is
+// killed.
+TEST(AriSandbox, OneThatStopsReadingIsKilled) {
+  ca::SandboxOptions o = test_options();
+  o.ping_interval = 0.1;
+  o.hang_after = 0.5;
+  ca::SandboxLauncher launcher(o);
+  const auto p = launcher.start("stuck");
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  ASSERT_TRUE(p->ping(10.0));
+  ASSERT_TRUE(p->send(msg("test.stop_reading")));
+  for (int i = 0; i < 100 && p->responding(); ++i)
+    std::this_thread::sleep_for(50ms);
+  EXPECT_FALSE(p->responding()) << "no pong for 0.5 s";
+  EXPECT_EQ(p->state(), ca::SandboxState::running) << "not responding is not stopped";
+  const se::value_t pad = se::make_dict(
+      {{"k", se::value_t("pad")}, {"bytes", se::make_bytes(std::string(256 * 1024, 'p'))}});
+  int sent = 0;
+  while (sent < 64 && p->send(pad))
+    ++sent;
+  EXPECT_LT(sent, 64) << "the queue refused past 4 MiB";
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_EQ(p->reason(), "killed: it stopped reading its pipe (more than 4 MiB waiting)");
+}
+
+// SH17-Q19: at most 16 at once; the 17th is refused, naming the limit, and one more starts once one
+// has stopped.
+TEST(AriSandbox, The17thIsRefusedNamingTheLimit) {
+  ca::SandboxLauncher launcher(test_options());
+  ASSERT_EQ(launcher.max_processes(), 16);
+  std::vector<std::shared_ptr<ca::SandboxProcess>> ps;
+  std::set<int> slots;
+  for (int i = 0; i < 16; ++i) {
+    std::string why;
+    auto p = launcher.start("app" + std::to_string(i), &why);
+    ASSERT_TRUE(p) << i << ": " << why;
+    slots.insert(p->slot());
+    ps.push_back(std::move(p));
+  }
+  EXPECT_EQ(slots.size(), 16u);
+  std::string why;
+  EXPECT_FALSE(launcher.start("app16", &why));
+  EXPECT_EQ(why, "the shell already runs 16 sandbox processes, its limit (Settings)");
+  for (const auto &p : ps)
+    ASSERT_TRUE(p->wait(ca::SandboxState::running, 120.0)) << p->app() << ": " << p->reason();
+  EXPECT_EQ(launcher.live(), 16);
+  ps.front()->close();
+  ASSERT_TRUE(ps.front()->wait(ca::SandboxState::stopped, 30.0));
+  for (int i = 0; i < 200 && launcher.live() > 15; ++i)
+    std::this_thread::sleep_for(20ms);
+  const auto again = launcher.start("again", &why);
+  ASSERT_TRUE(again) << why;
+  EXPECT_EQ(again->slot(), ps.front()->slot()) << "the freed slot";
+  launcher.set_max_processes(2);
+  EXPECT_FALSE(launcher.start("over", &why)) << "a lower limit refuses, stopping none";
+  EXPECT_EQ(why, "the shell already runs 2 sandbox processes, its limit (Settings)");
+  EXPECT_EQ(ps.back()->state(), ca::SandboxState::running);
+}
+
+// 4.4: each draws its pids from a range of its own, slot << 24, above every pid the shell's own
+// scheduler draws; two launchers (two shells in one process) keep their own slots.
+TEST(AriSandbox, EachDrawsItsPidsFromARangeOfItsOwn) {
+  ca::SandboxLauncher launcher(test_options()), other(test_options());
+  const auto a = launcher.start("a"), b = launcher.start("b"), c = other.start("c");
+  for (const auto &p : {a, b, c})
+    ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  EXPECT_EQ(a->slot(), 1);
+  EXPECT_EQ(b->slot(), 2);
+  EXPECT_EQ(c->slot(), 1) << "another launcher's own slots";
+  for (const auto &p : {a, b, c}) {
+    const ca::SandboxHello h = p->hello();
+    EXPECT_EQ(h.pid_base, p->pid_base());
+    EXPECT_EQ(h.pid_base, std::int64_t{p->slot()} << 24);
+    EXPECT_GE(h.warm_pid, h.pid_base);
+    EXPECT_LT(h.warm_pid, h.pid_base + (std::int64_t{1} << 24));
+  }
+}
+
+TEST(AriSandbox, ItsOutputGoesToItsLogRateLimited) {
+  ca::SandboxOptions o = test_options();
+  o.extra_args = {"--test-print", "3"};
+  {
+    ca::SandboxLauncher launcher(o);
+    const auto p = launcher.start("chatty");
+    ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+    std::vector<std::string> log;
+    for (int i = 0; i < 200 && log.size() < 6; ++i) {
+      std::this_thread::sleep_for(10ms);
+      log = p->log();
+    }
+    for (const char *line : {"ari-sandbox-test stdout line 0", "ari-sandbox-test stderr line 2"})
+      EXPECT_NE(std::find(log.begin(), log.end(), line), log.end()) << line;
+  }
+  o.extra_args = {"--test-print", "2000"};
+  o.log_rate = 50;
+  o.log_lines = 40;
+  ca::SandboxLauncher launcher(o);
+  const auto p = launcher.start("flood");
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  for (int i = 0; i < 300 && p->log_dropped() < 3000; ++i)
+    std::this_thread::sleep_for(10ms);
+  EXPECT_LE(p->log().size(), 40u);
+  EXPECT_GE(p->log_dropped(), 3000u) << "past 50 lines a second, counted, not kept";
+}
+
+// 4.8 (SH17a measures the base): the idle process's private memory, recorded with the test's
+// properties (and in ARIADNE_SHELL_SH17.md's notes on SH17a).
+TEST(AriSandbox, TheIdleProcesssMemoryIsMeasured) {
+  ca::SandboxLauncher launcher;
+  const auto p = launcher.start("idle");
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  ASSERT_TRUE(p->ping(10.0));
+  std::this_thread::sleep_for(500ms);
+  const std::uint64_t bytes = p->memory();
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+  EXPECT_GT(bytes, std::uint64_t{1} << 20);
+#endif
+  EXPECT_LT(bytes, std::uint64_t{1} << 30);
+  RecordProperty("idle_private_bytes", std::to_string(bytes));
+  std::printf("SH17a idle sandbox process: %.1f MiB private\n",
+              static_cast<double>(bytes) / (1024.0 * 1024.0));
+}
+
+// ---- the shell ---------------------------------------------------------------------------
+// A mounts: slot whose processes: setting is on: a document from a file opens once its process
+// answers, never in the shell's process when its process cannot start, and stops alone when its
+// process crashes.
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// Draws nothing, but opens every menu, so Quit <app> can be picked and Windows > Applications
+// ticked.
+struct ShellBackend : ca::Backend {
+  std::string pick, toggle;
+  std::map<std::string, bool> toggles; // label -> the tick it was drawn with
+  ca::Capabilities capabilities() const override {
+    ca::Capabilities c;
+    c.windows = true;
+    c.menubar = true;
+    return c;
+  }
+  bool begin_main_menu_bar() override { return true; }
+  void end_main_menu_bar() override {}
+  bool begin_menu(const char *) override { return true; }
+  void end_menu() override {}
+  bool begin_window(const char *, const char *, const ca::Size &, float, bool *) override {
+    return false;
+  }
+  void end_window() override {}
+  void push_id(const char *) override {}
+  void pop_id() override {}
+  bool begin_grid(const ca::Layout &, const char *) override { return false; }
+  void grid_next_cell() override {}
+  void end_grid() override {}
+  void text_line(const char *) override {}
+  void text_value(const char *, const std::string &) override {}
+  void separator() override {}
+  bool button(const char *) override { return false; }
+  bool menu_item_action(const char *label) override { return pick == label; }
+  ca::BoolEdit menu_item_toggle(const char *label, bool current) override {
+    toggles[label] = current;
+    if (toggle == label)
+      return {true, true, !current};
+    return {false, false, current};
+  }
+  ca::BoolEdit checkbox(const char *, bool current) override { return {false, false, current}; }
+  ca::IntEdit slider_int(const char *, const char *, int current, int, int) override {
+    return {false, false, current};
+  }
+  ca::DoubleEdit slider_double(const char *, const char *, double current, double, double,
+                               const char *) override {
+    return {false, false, current};
+  }
+  ca::IndexEdit combo(const char *, int current, const std::vector<std::string> &) override {
+    return {false, false, current};
+  }
+  ca::StringEdit input_text(const char *, const char *, const std::string &current, bool) override {
+    ca::StringEdit e;
+    e.value = current;
+    return e;
+  }
+};
+
+const char *const kOwnShell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+menubar:
+  - menu: File
+    items:
+      - menu_item: Nothing
+        on: (+ 1 1)
+root:
+  - mounts: apps
+    processes: { bind: settings.processes }
+)";
+
+std::string boxed_doc(const std::string &name) {
+  return "meta: { name: " + name + R"(, min_libcvc: "0.0.0" }
+state: { ticks: 0 }
+init: |
+  (state-set "ran" 1)
+on_tick: |
+  (state-set "ticks" (+ (int (state-get "ticks")) 1))
+root:
+  - window: )" +
+         name +
+         R"(
+    id: main
+    children:
+      - text: hello from its own process
+)";
+}
+
+fs::path write_doc(const fs::path &dir, const std::string &name, const std::string &text) {
+  fs::create_directories((dir / name).parent_path());
+  std::ofstream(dir / name, std::ios::binary) << text;
+  return dir / name;
+}
+
+std::string val(cvc::app &app, const std::string &path) {
+  cvc::state *n = cvc::state::instance(app).findDescendant(path);
+  return n ? n->value() : std::string();
+}
+
+bool posted(cvc::app &app, const std::string &part) {
+  for (const cvc::notification_entry &e : cvc::notifications(app))
+    if (contains(e.text, part))
+      return true;
+  return false;
+}
+
+struct OwnProcessShell : ::testing::Test {
+  fs::path dir;
+  cvc::app app;
+  ShellBackend be;
+  std::unique_ptr<ca::AppRuntime> art;
+  void SetUp() override {
+    dir = fs::temp_directory_path() /
+          ("ari_sandbox_shell_" +
+           std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+  }
+  void TearDown() override {
+    art.reset();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+  // The shell, with its processes: setting `own` (and `max`, when not 0).
+  void start(bool own = true, ca::SandboxOptions o = test_options(), int max = 0) {
+    const fs::path shell = write_doc(dir, "shell.ari", kOwnShell);
+    art = std::make_unique<ca::AppRuntime>(app, "ui.shell");
+    art->set_backend(be);
+    art->runtime().set_sandbox_options(o);
+    cvc::state &tree = cvc::state::instance(app);
+    tree("ui.shell.settings.processes.own").value(own ? "1" : "0");
+    if (max > 0)
+      tree("ui.shell.settings.processes.max").value(std::to_string(max));
+    art->load(shell.string());
+  }
+  ca::Runtime &rt() { return art->runtime(); }
+  template <class Pred> bool pump_until(Pred pred, int ms = 60000) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      rt().render();
+      art->drain();
+      if (pred())
+        return true;
+      std::this_thread::sleep_for(2ms);
+    }
+    return pred();
+  }
+  void pump_for(std::chrono::milliseconds d) {
+    const auto end = std::chrono::steady_clock::now() + d;
+    while (std::chrono::steady_clock::now() < end) {
+      rt().render();
+      art->drain();
+      std::this_thread::sleep_for(2ms);
+    }
+  }
+  // Open document `doc` (in the test's directory: a file: principal) as entry `as`; its first
+  // status once the shell has looked at it.
+  std::string open(const std::string &as, const fs::path &doc) {
+    cvc::state::instance(app)("ui.shell.apps." + as + ".uri").value(doc.generic_string());
+    pump_until([&] { return !status(as).empty(); });
+    return status(as);
+  }
+  std::string status(const std::string &as) { return val(app, "ui.shell.apps." + as + ".status"); }
+  std::string error(const std::string &as) { return val(app, "ui.shell.apps." + as + ".error"); }
+  std::string key(const std::string &as, const std::string &k) {
+    return val(app, "ui.shell.includes." + as + "." + k);
+  }
+  std::shared_ptr<ca::SandboxProcess> process(const std::string &as) {
+    return rt().sandbox_process("ui.shell.includes." + as);
+  }
+  void click_menu(const std::string &label) {
+    be.pick = label;
+    rt().render();
+    art->drain();
+    be.pick.clear();
+  }
+  void tick(const std::string &label) {
+    be.toggle = label;
+    rt().render();
+    art->drain();
+    be.toggle.clear();
+  }
+};
+
+} // namespace
+
+TEST(AriSandboxLoader, ASlotsProcessesIsReadAndABadOneWarns) {
+  cvc::app app;
+  const ca::LoadResult r = ca::load_string(app, R"(meta: { name: S, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    processes: { bind: s.processes, own: true, max: 4 }
+  - mounts: more
+    processes: { own: maybe, max: lots, colour: blue }
+  - mounts: none
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  std::map<std::string, const ca::Widget *> slots;
+  std::vector<const ca::Widget *> todo{&r.root};
+  while (!todo.empty()) {
+    const ca::Widget *w = todo.back();
+    todo.pop_back();
+    if (w->kind == ca::Kind::Mounts)
+      slots[w->bind] = w;
+    for (const ca::Widget &c : w->children)
+      todo.push_back(&c);
+  }
+  ASSERT_EQ(slots.size(), 3u);
+  const ca::ProcessesSpec *a = slots["apps"]->mounts->processes.get();
+  ASSERT_NE(a, nullptr);
+  EXPECT_EQ(a->bind, "s.processes");
+  EXPECT_TRUE(a->own);
+  EXPECT_EQ(a->max, 4);
+  const ca::ProcessesSpec *b = slots["more"]->mounts->processes.get();
+  ASSERT_NE(b, nullptr) << "a bad block keeps the defaults";
+  EXPECT_FALSE(b->own);
+  EXPECT_EQ(b->max, 16);
+  EXPECT_EQ(slots["none"]->mounts->processes, nullptr) << "no block: every document in process";
+  std::string warnings;
+  for (const std::string &w : r.warnings)
+    warnings += w + "\n";
+  EXPECT_TRUE(contains(warnings, "processes: own: is true or false")) << warnings;
+  EXPECT_TRUE(contains(warnings, "processes: max: is a whole number")) << warnings;
+  EXPECT_TRUE(contains(warnings, "processes: 'colour' is not one of bind, own, max")) << warnings;
+}
+
+TEST_F(OwnProcessShell, TheSettingIsOffByDefault) {
+  start(false);
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  EXPECT_EQ(open("boxed", doc), "open") << "in this process, at once";
+  EXPECT_EQ(key("boxed", "ran"), "1");
+  EXPECT_EQ(process("boxed"), nullptr);
+}
+
+TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
+  start();
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  EXPECT_EQ(open("boxed", doc), "starting");
+  EXPECT_TRUE(key("boxed", "ran").empty()) << "nothing of it runs before its process answers";
+  ASSERT_TRUE(process("boxed"));
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
+  EXPECT_EQ(key("boxed", "ran"), "1");
+  const auto p = process("boxed");
+  ASSERT_TRUE(p);
+  EXPECT_EQ(p->state(), ca::SandboxState::running);
+  EXPECT_EQ(p->hello().app, "boxed");
+  EXPECT_TRUE(os_alive(p->os_pid()));
+  EXPECT_TRUE(p->ping(10.0));
+  // A catalog's document runs as local: in this process, setting or not.
+  const fs::path local = write_doc(dir, "cat/local.ari", boxed_doc("Local"));
+  cvc::state::instance(app)("ui.shell.apps.local.catalog").value("1");
+  EXPECT_EQ(open("local", local), "open");
+  EXPECT_EQ(process("local"), nullptr);
+}
+
+// 4.1, SH17-Q9: a process that cannot start stops the application; it never opens in the shell's
+// process instead.
+TEST_F(OwnProcessShell, AStartUpCrashStopsItAndNeverOpensItInThisProcess) {
+  ca::SandboxOptions o = test_options();
+  o.extra_args = {"--test-crash-at-start"};
+  start(true, o);
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  EXPECT_EQ(open("boxed", doc), "starting");
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "stopped"; })) << status("boxed");
+  EXPECT_TRUE(contains(error("boxed"), "it crashed")) << error("boxed");
+  EXPECT_TRUE(posted(app, "Not opened: " + doc.generic_string() + ": it crashed"));
+  pump_for(500ms);
+  EXPECT_EQ(status("boxed"), "stopped") << "nothing restarts it";
+  EXPECT_TRUE(key("boxed", "ran").empty()) << "its init: never ran here";
+  EXPECT_EQ(process("boxed"), nullptr);
+  for (const ca::Runtime::MountState &m : rt().mounts())
+    EXPECT_FALSE(m.mounted) << m.scope;
+}
+
+// 4.8: a crash stops that application alone, with its reason, and the feed says so; the shell and
+// its other applications run on, and opening it again starts another process.
+TEST_F(OwnProcessShell, ACrashStopsItWithItsReasonAndTheShellRunsOn) {
+  start();
+  const fs::path a = write_doc(dir, "apps/a.ari", boxed_doc("Alpha"));
+  const fs::path b = write_doc(dir, "apps/b.ari", boxed_doc("Beta"));
+  open("alpha", a);
+  open("beta", b);
+  ASSERT_TRUE(pump_until([&] { return status("alpha") == "open" && status("beta") == "open"; }))
+      << error("alpha") << error("beta");
+  ASSERT_TRUE(
+      pump_until([&] { return !key("alpha", "ticks").empty() && key("alpha", "ticks") != "0"; }));
+  const auto first = process("alpha");
+  ASSERT_TRUE(first->send(msg("test.crash")));
+  ASSERT_TRUE(pump_until([&] { return status("alpha") == "stopped"; })) << status("alpha");
+  EXPECT_TRUE(contains(error("alpha"), "it crashed")) << error("alpha");
+  EXPECT_TRUE(posted(app, "Alpha stopped: it crashed")) << "the feed says so";
+  EXPECT_EQ(process("alpha"), nullptr);
+  const std::string ticks = key("alpha", "ticks");
+  pump_for(300ms);
+  EXPECT_EQ(key("alpha", "ticks"), ticks) << "its programs stopped with it";
+  EXPECT_EQ(status("beta"), "open");
+  ASSERT_TRUE(process("beta"));
+  EXPECT_EQ(process("beta")->state(), ca::SandboxState::running);
+  const std::string beta = key("beta", "ticks");
+  pump_for(300ms);
+  EXPECT_NE(key("beta", "ticks"), beta) << "the other application runs on";
+  // Windows > Applications > Alpha: another process, then it runs again, its state kept.
+  tick("Alpha");
+  ASSERT_TRUE(pump_until([&] { return status("alpha") == "open" && process("alpha"); }))
+      << status("alpha") << " " << error("alpha");
+  EXPECT_NE(process("alpha")->os_pid(), first->os_pid());
+  pump_for(300ms);
+  EXPECT_NE(key("alpha", "ticks"), ticks) << "it runs again";
+}
+
+// 4.2: Quit ends the OS process; opening it again starts another, and it runs once that answers.
+TEST_F(OwnProcessShell, QuitEndsItsProcessAndOpeningItAgainStartsAnother) {
+  start();
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  open("boxed", doc);
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
+  const auto first = process("boxed");
+  click_menu("Quit Boxed");
+  ASSERT_TRUE(first->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_EQ(first->reason(), "closed");
+  EXPECT_TRUE(first->stopped_by_shell());
+  pump_for(200ms);
+  EXPECT_EQ(status("boxed"), "open") << "quit, as in process: its entry stays";
+  EXPECT_FALSE(be.toggles["Boxed"]) << "unticked: quit";
+  tick("Boxed");
+  ASSERT_TRUE(pump_until([&] { return process("boxed") && process("boxed") != first; }));
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "open" && be.toggles["Boxed"]; }))
+      << status("boxed");
+  EXPECT_EQ(process("boxed")->state(), ca::SandboxState::running);
+}
+
+// SH17-Q19: at most 16 at once; the 17th is refused, naming the limit.
+TEST_F(OwnProcessShell, The17thSandboxedApplicationIsRefused) {
+  start();
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  for (int i = 0; i < 16; ++i)
+    EXPECT_EQ(open("app" + std::to_string(i), doc), "starting") << i;
+  EXPECT_EQ(open("app16", doc), "refused");
+  EXPECT_EQ(error("app16"), "the shell already runs 16 sandbox processes, its limit (Settings)");
+  EXPECT_TRUE(posted(app, "Not opened: " + doc.generic_string() + ": the shell already runs 16"));
+  ASSERT_TRUE(pump_until(
+      [&] {
+        for (int i = 0; i < 16; ++i)
+          if (status("app" + std::to_string(i)) != "open")
+            return false;
+        return true;
+      },
+      120000));
+}
+
+TEST_F(OwnProcessShell, TheSettingChangesTheLimit) {
+  start(true, test_options(), 1);
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  EXPECT_EQ(open("one", doc), "starting");
+  EXPECT_EQ(open("two", doc), "refused");
+  EXPECT_EQ(error("two"), "the shell already runs 1 sandbox process, its limit (Settings)");
+}
+
+// 4.2, 4.8: closing the entry ends its process; the shell going ends them all.
+TEST_F(OwnProcessShell, ClosingItOrTheShellEndsItsProcess) {
+  start();
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  open("one", doc);
+  open("two", doc);
+  ASSERT_TRUE(pump_until([&] { return status("one") == "open" && status("two") == "open"; }));
+  const auto one = process("one"), two = process("two");
+  cvc::state::instance(app)("ui.shell.apps").removeChild("one");
+  pump_until([&] { return one->state() == ca::SandboxState::stopped; }, 30000);
+  EXPECT_EQ(one->reason(), "closed");
+  const long long pid = two->os_pid();
+  art.reset();
+  EXPECT_EQ(two->state(), ca::SandboxState::stopped) << "the shell's teardown waited for it";
+  EXPECT_TRUE(wait_dead(pid, 10s));
+}
+
+// Section 1 rule 4, 4.12: the terminal hosts get it as arigl does. ari's own backends, FTXUI and
+// tvision, draw the application once its process answers, and what the process writes to its
+// stderr goes to its log, never over the screen.
+TEST_F(OwnProcessShell, TheTerminalHostsRunItWithItsOwnProcess) {
+  if (!ca::FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  for (const bool tvision : {false, true}) {
+    if (tvision && !ca::TvisionBackend::available())
+      continue;
+    SCOPED_TRACE(tvision ? "tvision" : "FTXUI");
+    cvc::app term_app;
+    std::unique_ptr<ca::FtxuiBackend> be;
+    if (tvision)
+      be = std::make_unique<ca::TvisionBackend>();
+    else
+      be = std::make_unique<ca::FtxuiBackend>();
+    ca::SandboxOptions o = test_options();
+    o.extra_args = {"--test-print", "3"};
+    const fs::path shell = write_doc(dir, "shell.ari", kOwnShell);
+    const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+    auto term = std::make_unique<ca::AppRuntime>(term_app, "ui.shell");
+    term->set_backend(*be);
+    term->runtime().set_sandbox_options(o);
+    cvc::state &tree = cvc::state::instance(term_app);
+    tree("ui.shell.settings.processes.own").value("1");
+    term->load(shell.string());
+    tree("ui.shell.apps.boxed.uri").value(doc.generic_string());
+    // What the user sees: FTXUI's frame; on tvision, which draws the frames itself (hosted), each
+    // window's body as the backend lays it out.
+    const auto draw = [&] {
+      std::string s = be->render_to_string(term->runtime(), 100, 30);
+      if (tvision)
+        for (const ca::FtxuiBackend::HostedWindow &w : be->hosted_windows()) {
+          for (const auto &row : be->render_window(w.id, 60, 10)) {
+            for (const ca::TermCell &cell : row)
+              s += cell.ch;
+            s += '\n';
+          }
+        }
+      return s;
+    };
+    std::string screen;
+    const auto end = std::chrono::steady_clock::now() + 60s;
+    while (std::chrono::steady_clock::now() < end &&
+           (!contains(screen, "hello from its own process") ||
+            val(term_app, "ui.shell.apps.boxed.status") != "open")) {
+      screen = draw();
+      term->drain();
+      std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_EQ(val(term_app, "ui.shell.apps.boxed.status"), "open");
+    EXPECT_TRUE(contains(screen, "hello from its own process")) << screen;
+    const auto p = term->runtime().sandbox_process("ui.shell.includes.boxed");
+    ASSERT_TRUE(p);
+    EXPECT_EQ(p->state(), ca::SandboxState::running);
+    std::vector<std::string> log;
+    for (int i = 0; i < 200 && log.size() < 6; ++i) {
+      std::this_thread::sleep_for(10ms);
+      log = p->log();
+    }
+    EXPECT_NE(std::find(log.begin(), log.end(), "ari-sandbox-test stderr line 0"), log.end());
+    screen = draw();
+    EXPECT_FALSE(contains(screen, "ari-sandbox-test")) << "its output is never on the screen";
+    term.reset();
+    EXPECT_EQ(p->state(), ca::SandboxState::stopped);
+  }
+}
+
+int main(int argc, char **argv) {
+  if (argc >= 2 && std::string(argv[1]) == "--sh17-helper")
+    return run_helper();
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

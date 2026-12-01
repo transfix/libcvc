@@ -4,6 +4,11 @@ cmake_minimum_required(VERSION 3.15)
 option(CVC_USING_XMLRPC "Enable cvc::state network sharing with XMLRPC" OFF)
 
 add_subdirectory(cvc)
+# ari-sandbox: a sandboxed application's own process, beside libcvc wherever a shell can start one
+# (docs/roadmap/ARIADNE_SHELL_SH17.md, SH17a). A browser build starts no process.
+if(NOT EMSCRIPTEN)
+  add_subdirectory(ari-sandbox)
+endif()
 if(CVC_BUILD_CLI)
   add_subdirectory(cvc-cli)
 endif()

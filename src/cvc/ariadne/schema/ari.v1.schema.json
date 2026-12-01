@@ -1968,6 +1968,17 @@
           },
           "patternProperties": {"^x-": true},
           "additionalProperties": false
+        },
+        "processes": {
+          "type": "object",
+          "description": "Whether a top-level document from a file or the network runs in an OS process of its own, a sandbox process (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2): bind names the state subtree read each time one opens (own, max); the other fields are the defaults for the leaves it does not hold. With own on, such a document opens once its process has started and answered, and a process that fails to start stops it: it never opens in this process instead.",
+          "properties": {
+            "bind": {"$ref": "#/$defs/string"},
+            "own": {"type": "boolean", "description": "Run each such document in a process of its own (off by default)."},
+            "max": {"type": "integer", "minimum": 0, "maximum": 127, "description": "The most sandbox processes at once (16); past it, a document is refused, naming the limit."}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
         }
       },
       "patternProperties": {

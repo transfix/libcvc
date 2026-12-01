@@ -839,6 +839,17 @@ struct OpeningSpec {
   bool ask = false;
   bool refuse_unsigned = false;
 };
+// ARIADNE_SHELL_SH17.md 4.2 (SH17a) a mounts: slot's `processes:`: whether a top-level document
+// from a file or the network runs in an OS process of its own (a sandbox process), and how many of
+// those may run at once. `bind` names the subtree read each time one opens (the shell's
+// shell.settings.processes); the literal fields are the defaults for the leaves it does not hold.
+//   own   1: such a document opens only once its sandbox process has started and answered
+//   max   the most sandbox processes at once (SH17-Q19: 16); past it, one is refused
+struct ProcessesSpec {
+  std::string bind;
+  bool own = false;
+  int max = 16;
+};
 struct MountsSpec {
   std::vector<std::string> allow;
   std::string allow_bind;
@@ -852,6 +863,8 @@ struct MountsSpec {
   std::shared_ptr<const GrantSet> grants;
   // 4.12 (SH14) its `opening:`; null: none.
   std::shared_ptr<const OpeningSpec> opening;
+  // ARIADNE_SHELL_SH17.md 4.2 (SH17a) its `processes:`; null: none (every document in this one).
+  std::shared_ptr<const ProcessesSpec> processes;
 };
 
 // docs/roadmap/ARIADNE_SHELL.md 4.14 one page a document's `contributes: settings:` adds to the
