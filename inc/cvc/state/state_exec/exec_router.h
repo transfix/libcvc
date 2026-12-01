@@ -123,13 +123,15 @@
  *   own mutexes are leaves: nothing is posted, no group_ref lock is taken, and no scheduler is
  *   built, while either is held.
  * - **Stage 3** (S3a; S3-Q3, S3-Q7, S3-Q10; async_scheduler.h's rules for posted processes). A
- *   move's directory entry moves (exec_directory::move) inside the target's post_process, under its
- *   ingress mutex, before the adopt is pushed: the order is a group_ref's lock, the target's
- *   ingress mutex, then a directory shard's mutex, still a leaf. The router also keeps an owner
- *   gate per owner (detail::owner_gate: pool.kill_owner closes it while what is in flight for the
- *   owner across groups lands) and the spawn-target registry (a host's spawn set per owner, which
- *   spawn-isolated finds by its caller's owner; owner "" is never registered). Their mutex is a
- *   leaf too.
+ *   move's directory entry moves (exec_directory::move) inside the detach's post of the adopt,
+ *   before the adopt is pushed: the order is the target's group_ref lock, the source's and the
+ *   target's ingress mutexes (taken together, std::scoped_lock: the only place two ingress mutexes
+ *   nest), then a directory shard's mutex, still a leaf. A command posted for a pid that moved on
+ *   (the moved-to map) is posted on to its target with no group_ref lock held. The router also
+ * keeps an owner gate per owner (detail::owner_gate: pool.kill_owner closes it while what is in
+ * flight for the owner across groups lands) and the spawn-target registry (a host's spawn set per
+ * owner, which spawn-isolated finds by its caller's owner; owner "" is never registered). Their
+ * mutex is a leaf too.
  */
 #ifndef CVC_STATE_EXEC_EXEC_ROUTER_H
 #define CVC_STATE_EXEC_EXEC_ROUTER_H

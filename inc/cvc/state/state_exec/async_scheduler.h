@@ -404,7 +404,8 @@ public:
     std::uint64_t adopt_killed = 0;  ///< adopts killed here (gate, a throw, the destructor)
     std::uint64_t spawned = 0;       ///< spawn entries created here
     std::uint64_t spawn_refused = 0; ///< spawn entries refused here (gate, destructor, a throw)
-    std::uint64_t forwarded = 0;     ///< controls forwarded by the moved-to map
+    std::uint64_t forwarded = 0;     ///< commands the moved-to map sent on (one a target since
+                                     ///< closed refuses included)
   };
   move_stats move_counters() const noexcept;
   /// The router set_router gave (scheduler_base::app_router), or null.
@@ -1001,6 +1002,13 @@ private:
   move_refusal detach(int pid, const move_order &order);
   // A move's adopt (apply_process's adopt case), in the order the rules give.
   void adopt(posted_process &pp);
+  // post_control's first half, any thread, under ingress_mutex_: queue `cmd` here (true; false
+  // when this scheduler is being destroyed, whose destructor then refuses it), or, for a pid in
+  // the moved-to map, leave `cmd` as it is, set `moved` to where the pid went and count it
+  // forwarded, for the caller to post it on with no lock held (group_ref::post_control: with its
+  // handle's lock released, as exec_router.h's lock order requires).
+  bool post_control_here(int pid, control_cmd &cmd, group_ref &moved);
+  friend class group_ref;
   // The moved-to map (S3-Q7): pid -> the target it was posted to, the last 4096 moved pids.
   // Written under ingress_mutex_ only (this scheduler's detach, or a detach posting the pid back
   // here), read under it (post_control, apply_control); moved_count_ is its size, for the

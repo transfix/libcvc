@@ -166,10 +166,25 @@ bool group_ref::post_message(const std::string &key, const value_t &value) const
 }
 
 bool group_ref::post_control(int pid, control_cmd cmd) const {
-  if (!t_)
-    return false;
-  std::shared_lock<std::shared_mutex> lock(t_->mu);
-  return t_->sched && t_->sched->post_control(pid, std::move(cmd));
+  // A pid that moved on (Stage 3, the moved-to map) is posted on to where it went with this
+  // handle's lock released: one group_ref lock at a time (exec_router.h's lock order). A move back
+  // erases the map's entry, so the walk along the maps ends.
+  group_ref at = *this;
+  for (;;) {
+    if (!at.t_)
+      return false;
+    group_ref moved;
+    bool queued = false;
+    {
+      std::shared_lock<std::shared_mutex> lock(at.t_->mu);
+      if (!at.t_->sched)
+        return false;
+      queued = at.t_->sched->post_control_here(pid, cmd, moved);
+    }
+    if (!moved)
+      return queued;
+    at = std::move(moved);
+  }
 }
 
 bool group_ref::visit(const std::function<void(async_scheduler &)> &fn) const {

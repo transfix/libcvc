@@ -3266,7 +3266,8 @@ jobs:
       # ^ SAN_REQUIRED_S2B ends here (no comment line inside it).
       # Stage 3a's required lines (the matrix's `required` format), the same in every leg: the
       # move test's cases (S3a.0's interface cases; S3.md section 4's WK-1..WK-10, PT-1,
-      # AD-1..AD-9 and GT-1). A case added to them adds its line.
+      # AD-1..AD-9 and GT-1; the R3-mid fix round's FX cases) and the router test's MovesT cases
+      # that run on threads, at a teardown or under a pool. A case added to them adds its line.
       SAN_REQUIRED_S3A: |
         state_exec_moves_test: OK ] MovesInterfaces.TheOwnerGateCountsWhatIsInFlight
         state_exec_moves_test: OK ] MovesInterfaces.TheRouterHandsOutOneGatePerOwner
@@ -3295,6 +3296,22 @@ jobs:
         state_exec_moves_test: OK ] Moves.AD08_TheTargetReapsOrMovesItAtOnce
         state_exec_moves_test: OK ] Moves.AD09_TheMovedAccountLeavesTheSource
         state_exec_moves_test: OK ] Moves.GT01_TheOwnerGate
+        state_exec_moves_test: OK ] Moves.FX02_AChildMovedInTheDrainThatSpawnedItIsNotRefused
+        state_exec_moves_test: OK ] Moves.FX03_AVerifyingSchedulerTakesAMovableSpawn
+        state_exec_moves_test: OK ] Moves.FX04_AMovableSpawnChildIsTheOnlyOwnerOfItsContext
+        state_exec_moves_test: OK ] Moves.FX05_AHostsTwoCommandsForOnePidKeepTheirOrderAcrossAMove
+        state_exec_moves_test: OK ] Moves.FX06_ACommandPostedToTheSourceAfterTheMoveKeepsItsOrder
+        state_exec_moves_test: OK ] Moves.FX07_AKillFromTheTargetOfAMoveInFlightIsNotLost
+        state_exec_moves_test: OK ] Moves.FX08_InfoFindsAProcessAcrossItsMove
+        state_exec_moves_test: OK ] Moves.FX09_AReapMarkedProcessIsNamed
+        state_exec_moves_test: OK ] Moves.FX10_AMoveRefusedAfterItsDetachLeavesThePickOrder
+        state_exec_moves_test: OK ] Moves.FX11_AMovesCountsComeWithItsPost
+        state_exec_moves_test: OK ] Moves.FX12_MovesBothWaysOnThreadsLoseNothing
+        state_exec_router_test: OK ] MovesT.SpawnEntriesPostedFromAnotherThreadWhileItPumps
+        state_exec_router_test: OK ] MovesT.ASpawnEntryQueuedAtADestroyedGroupIsRefused
+        state_exec_router_test: OK ] MovesT.AnAdoptQueuedAtADestroyedGroupIsKilled
+        state_exec_router_test: OK ] MovesT.AMoveRacingTheTargetsTeardownLosesNothing
+        state_exec_router_test: OK ] MovesT.ABadSpawnEntryLeavesAPoolPumpedGroupRunning
       # ^ SAN_REQUIRED_S3A ends here (no comment line inside it).
       # The connection engine's (cvc/net/net_engine.h, ARIADNE_NET_ENGINE.md N1, N3) required
       # lines, in every leg: its I/O threads take commands from the test's thread and post events

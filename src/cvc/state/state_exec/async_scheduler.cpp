@@ -2622,28 +2622,31 @@ bool async_scheduler::post_control(int pid, control_cmd cmd) {
   // thread may not read procs_, so an unknown pid is found, and refused, there. Never capped.
   // Notified under the lock, as post_message is.
   group_ref moved;
-  {
-    std::lock_guard<std::mutex> lock(ingress_mutex_);
-    // Stage 3 (R3-mid C-2): a pid that moved on is posted on where it went (below).
-    if (!moved_to_.empty() && follows_pid(cmd.what))
-      if (const auto it = moved_to_.find(pid); it != moved_to_.end())
-        moved = it->second;
-    if (!moved) {
-      ingress_.emplace_back(std::in_place_type<posted_control>, pid, std::move(cmd));
-      controls_waiting_.fetch_add(1, std::memory_order_release);
-      if (destroying_)
-        return false; // a done the destructor calls posted this: the destructor refuses it next
-      ingress_pending_.store(true, std::memory_order_seq_cst);
-      notify_work();
-      return true;
-    }
-  }
+  const bool queued = post_control_here(pid, cmd, moved);
+  if (!moved)
+    return queued;
   // By the posting thread, outside the mutex: it queues there behind the adopt and the commands
   // that went with it, so one poster's commands for one pid keep their order (a chain of moves
-  // redirects again). Counted as forwarded, as one forwarded from a batch is.
-  if (!post_on(moved, pid, std::move(cmd)))
-    return false;
-  move_counts_.forwarded.fetch_add(1, std::memory_order_relaxed);
+  // redirects again).
+  return post_on(moved, pid, std::move(cmd));
+}
+
+bool async_scheduler::post_control_here(int pid, control_cmd &cmd, group_ref &moved) {
+  std::lock_guard<std::mutex> lock(ingress_mutex_);
+  // Stage 3 (R3-mid C-2): a pid that moved on goes on where it went, posted by the caller. Counted
+  // as forwarded here, where this scheduler is known alive (a target closed since refuses it).
+  if (!moved_to_.empty() && follows_pid(cmd.what))
+    if (const auto it = moved_to_.find(pid); it != moved_to_.end()) {
+      moved = it->second;
+      move_counts_.forwarded.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+  ingress_.emplace_back(std::in_place_type<posted_control>, pid, std::move(cmd));
+  controls_waiting_.fetch_add(1, std::memory_order_release);
+  if (destroying_)
+    return false; // a done the destructor calls posted this: the destructor refuses it next
+  ingress_pending_.store(true, std::memory_order_seq_cst);
+  notify_work();
   return true;
 }
 
@@ -3733,9 +3736,8 @@ void async_scheduler::forward_control(int pid, control_cmd &cmd, group_ref to, b
   }
   controls_waiting_.fetch_sub(1, std::memory_order_release);
   counted_out = true;
-  if (posted)
-    move_counts_.forwarded.fetch_add(1, std::memory_order_relaxed);
-  else
+  move_counts_.forwarded.fetch_add(1, std::memory_order_relaxed); // sent on, as at a post
+  if (!posted)
     ingress_counts_.control_refused.fetch_add(1, std::memory_order_relaxed);
 }
 

@@ -5002,7 +5002,7 @@ TEST(MovesT, AControlForAMovedPidIsForwarded) {
   EXPECT_FALSE(w.a->sched().post_control(pid2, t4_kill(late)));
   EXPECT_EQ(late, std::optional<bool>(false));
   EXPECT_FALSE(w.a->sched().has_pending_control());
-  EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u);
+  EXPECT_EQ(w.a->sched().move_counters().forwarded, 2u); // sent on, then refused there
 }
 
 // (the walk) A move of pid -1 detaches each movable ready process, in pid order; the others stay.
