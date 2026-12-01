@@ -1,0 +1,27 @@
+# sandbox_component.ari — `ari test --mounted` (docs/roadmap/ARIADNE_SHELL.md 4.12): mounted from a
+# file as a shell's application, a document is sandboxed (file:<its directory>), and it names
+# nothing at the app root, where the shell's keys are. Its lock there raises, and its checkbox bound
+# there binds its own /probe.flag, the node its programs reach by the same key. Only mounted: alone
+# it is the launcher's, which may. ctest: ari_sandbox_mounted.
+#
+#   ari test --mounted src/ari/tests/sandbox_component.ari
+
+meta: { name: Sandbox test, min_libcvc: 4.0.6 }
+
+root:
+  - checkbox: flag
+    bind: /probe.flag
+    def: true
+
+tests:
+  a_lock_at_the_app_root_raises: |
+    (set got (try (with-lock "/probe.lock" "held") (catch (e) (get-attr e "message"))))
+    (assert (string.contains got "a sandboxed document") got)
+  its_own_lock_it_may_take: |
+    (assert (= (with-lock "mine" "held") "held"))
+  a_bind_at_the_app_root_binds_its_own: |
+    (set n 0)
+    (while (and (< n 500) (is-null (state-get "/probe.flag")))
+      (sleep 0.01)
+      (set n (+ n 1)))
+    (assert (= (state-get "/probe.flag") "1") "its checkbox seeded its own /probe.flag")

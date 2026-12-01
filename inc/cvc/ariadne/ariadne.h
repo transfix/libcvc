@@ -633,11 +633,13 @@ bool has_widget_type(cvc::app &app, const std::string &type);
 // host/Runtime-side seam that has the app.)
 // `has`, when set, binds (has? "name") for the script (AppRuntime passes Runtime::has). `own`,
 // when set, binds the document's own intrinsics after the app's providers, in the script's env
-// and its children's (AppRuntime passes Runtime::program_intrinsics).
+// and its children's (AppRuntime passes Runtime::program_intrinsics). `max_bytes`, when not 0, caps
+// what the script and its children allocate (a sandboxed mount's memory budget, ARIADNE_SHELL.md
+// 4.11/4.12): past it the script is stopped, as its programs would be.
 bool run_init(cvc::app &app, const std::string &prefix, const std::string &script,
               std::vector<std::string> *errors = nullptr,
               const std::function<bool(const std::string &)> &has = {},
-              const ActionIntrinsicProvider &own = {});
+              const ActionIntrinsicProvider &own = {}, std::uint64_t max_bytes = 0);
 
 // Write a `state:` block's seeds (LoadResult::state_seeds, a mount's Widget::state_seeds; §5.3),
 // each at resolve_bind(prefix, path), in order: the same keys an init: `(state-set path value)`

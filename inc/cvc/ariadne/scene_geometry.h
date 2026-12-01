@@ -77,6 +77,14 @@ bool read_scene_node_geometry(cvc::app &ctx, const SceneNode &node, cvc::geometr
                               std::shared_ptr<const cvc::height_field> &field,
                               std::vector<std::string> *warnings);
 
+// A mesh file as a scene node reads it: with ctx's geometry handlers, or, for a sandboxed
+// document's node (`untrusted`: SceneNode::sandbox, docs/roadmap/ARIADNE_SHELL.md 4.12), as a
+// stranger's model where its format reads from memory (.glb): from its bytes, no texture file read
+// beside it or elsewhere, an embedded one only as PNG or JPEG (model_read_options::untrusted).
+// read_scene_node_geometry and a custom node's sources (cvcGL's mesh_lab) read through it. Throws
+// what the reader throws.
+cvc::geometry read_scene_mesh_file(cvc::app &ctx, const std::string &path, bool untrusted);
+
 // The model a node's `source:` file / URI holds (ctx's model handlers), its node tree, clips, skins
 // and morph targets with it: what read_scene_node_geometry draws as model::merged(), fitted. Warns,
 // naming the node, and returns false for a node with no file or one no handler reads.

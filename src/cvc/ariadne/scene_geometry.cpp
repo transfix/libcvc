@@ -12,6 +12,7 @@
 // a headless host builds the same bodies a window draws.
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +25,10 @@
 #include <cvc/model/model_file_io.h>
 #include <cvc/world/generated_world.h> // source.heightfield.generator: a cvc::world terrain
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
 #include <stdexcept>
 
 namespace cvc {
@@ -45,6 +50,26 @@ ResolvedFile resolve_source(cvc::app &app, const SceneNode &n, std::vector<std::
   if (!rf.ok)
     warn(warnings, "ari: scene node '" + n.id + "': " + rf.error);
   return rf;
+}
+
+// A sandboxed document's model file (SceneNode::sandbox, ARIADNE_SHELL.md 4.12), read as a
+// stranger's: from its bytes where its format reads from memory (.glb), so no texture file beside
+// it or elsewhere on the disk is read, and an embedded one only as PNG or JPEG
+// (model_read_options::untrusted). Empty for a format that does not read so (.off: libcvc's own
+// reader, which reads no texture), which the caller reads by its path.
+std::optional<cvc::model> read_untrusted_model(cvc::app &app, const std::string &path) {
+  std::string ext = std::filesystem::path(path).extension().string();
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (ext == ".off" || !cvc::can_read_model_from_memory(ext))
+    return std::nullopt;
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    throw std::runtime_error("cannot read '" + path + "'");
+  const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  cvc::model_read_options options;
+  options.untrusted = true;
+  return cvc::read_model_from_memory(app, bytes.data(), bytes.size(), ext, options);
 }
 
 } // namespace
@@ -333,6 +358,13 @@ cvc::geometry fit_to_ground(const cvc::geometry &raw, char up, bool flip, float 
   return g;
 }
 
+cvc::geometry read_scene_mesh_file(cvc::app &ctx, const std::string &path, bool untrusted) {
+  if (untrusted)
+    if (std::optional<cvc::model> m = read_untrusted_model(ctx, path))
+      return m->merged();
+  return cvc::read_geometry(ctx, path);
+}
+
 bool read_scene_node_geometry(cvc::app &ctx, const SceneNode &n, cvc::geometry &geom,
                               std::shared_ptr<const cvc::height_field> &field,
                               std::vector<std::string> *warnings) {
@@ -368,7 +400,7 @@ bool read_scene_node_geometry(cvc::app &ctx, const SceneNode &n, cvc::geometry &
     if (!src.ok)
       return false;
     try {
-      geom = cvc::read_geometry(ctx, src.path);
+      geom = read_scene_mesh_file(ctx, src.path, n.sandbox != nullptr);
     } catch (const std::exception &e) {
       warn(warnings, "ari: scene node '" + n.id + "': " + e.what());
       return false;
@@ -403,7 +435,10 @@ bool read_scene_node_model(cvc::app &ctx, const SceneNode &n, cvc::model &model,
   if (!src.ok)
     return false;
   try {
-    model = cvc::read_model(ctx, src.path);
+    std::optional<cvc::model> untrusted;
+    if (n.sandbox) // a sandboxed document's: a stranger's model
+      untrusted = read_untrusted_model(ctx, src.path);
+    model = untrusted ? std::move(*untrusted) : cvc::read_model(ctx, src.path);
   } catch (const std::exception &e) {
     warn(warnings, "ari: scene node '" + n.id + "': " + e.what());
     return false;

@@ -19,6 +19,7 @@
 #include <cvc/ariadne/bind.h> // read_or
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/net_host.h>
+#include <cvc/ariadne/sandbox.h> // a sandboxed request: what it fetched, checked again
 #include <cvc/ariadne/scene_generated_world.h> // the generated_world generator
 #include <cvc/ariadne/uri.h>
 #include <cvc/core/app.h>
@@ -255,8 +256,11 @@ void decode_mesh(DataDecode &d) {
   const std::string ext = extension(f.path);
   std::shared_ptr<cvc::geometry> geom;
   if (ext != ".off" && cvc::can_read_model_from_memory(ext)) { // .off: libcvc's own reader
+    cvc::model_read_options options;
+    options.untrusted = !d.spec.sandbox.empty(); // a sandboxed document's: a stranger's textures
     geom = std::make_shared<cvc::geometry>(
-        cvc::read_model_from_memory(d.app, f.bytes->data(), f.bytes->size(), ext).merged());
+        cvc::read_model_from_memory(d.app, f.bytes->data(), f.bytes->size(), ext, options)
+            .merged());
   } else { // a format only a path-based reader reads (.off, .raw*): the file, briefly
     temp_dir tmp;
     geom = std::make_shared<cvc::geometry>(
@@ -908,7 +912,8 @@ std::string canonical_request(const DataSpec &spec) {
            "\n" + spec.as;
   const Uri u = parse_uri(spec.uri);
   const std::string source = u.scheme == "file" ? resolve_file_path(u.path, spec.base) : spec.uri;
-  return source + "\n" + cvc::archive::safe_path(spec.path) + "\n" + spec.as;
+  return source + "\n" + cvc::archive::safe_path(spec.path) + "\n" + spec.as +
+         (spec.sandbox.empty() ? std::string() : "\nsandbox " + spec.sandbox);
 }
 
 } // namespace
@@ -1302,6 +1307,10 @@ void run_load(std::shared_ptr<DataStoreLife> life, DataSpec spec, std::string no
       size = f.directory ? 0 : f.bytes.size();
       canonical = f.canonical;
       sha256 = f.sha256;
+      // ARIADNE_SHELL.md 4.12 a sandboxed document's URI was checked; what came is checked too.
+      if (!spec.sandbox.empty() && !f.directory)
+        if (std::string why = sandbox_fetched_refusal(spec.uri, f.bytes); !why.empty())
+          fail(why);
       with_app(life, [&](cvc::app &a) { set_status(a, node, "unpacking", 0.5); });
       files = files_of(f, root, lim, &many);
     }
@@ -1309,6 +1318,13 @@ void run_load(std::shared_ptr<DataStoreLife> life, DataSpec spec, std::string no
     // A generator that made no files, with no as:, wrote its outputs itself: nothing to decode.
     const bool made_outputs = !spec.generate.empty() && files.empty() && spec.as.empty();
     decoded.as = made_outputs ? std::string() : decoder_name(spec, many, files);
+    // ... and each file by the name it arrived under (a redirect's, a directory's), which the
+    // decoders pick their readers by.
+    if (!spec.sandbox.empty())
+      for (const cvc::archive::file &file : files)
+        if (std::string why = sandbox_fetched_name_refusal(spec.uri, file.path, decoded.as);
+            !why.empty())
+          fail(why);
     with_app(life, [&](cvc::app &a) {
       publish_files(a, node, files);
       set_status(a, node, "decoding", 0.8);

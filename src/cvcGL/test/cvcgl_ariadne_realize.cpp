@@ -52,6 +52,7 @@
 #include <cvc/world/surface.h> // O20: the surface classes' wet friction // terrain source test: the generator it draws
 #include <cvc/world/weather.h> // F4: a storm west of the world
 #include <filesystem>          // mesh_lab / fe_lab sources: a temp "document directory"
+#include <fstream>             // a sandboxed mesh_lab's files
 #include <functional>
 #include <thread>
 #include <vtkAbstractVolumeMapper.h>
@@ -195,6 +196,81 @@ static LightSurvey survey(vtkRenderer *r) {
 }
 
 #ifdef CVC_ENABLE_LIBIGL
+// ── mesh_lab in a sandboxed document (docs/roadmap/ARIADNE_SHELL.md 4.12, SceneNode::sandbox): its
+// source.file key is its programs' and widgets' to write, so the file it names is checked as it is
+// read, as the mount's own files were when it opened: in its own directory (never the working
+// directory's), in a format on the list.
+static void test_lab_sandboxed_source(cvc::app &app) {
+  namespace fs = std::filesystem;
+  printf("== mesh_lab: a sandboxed document's source.file ==\n");
+  std::error_code ec;
+  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ari_lab_sandbox";
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir / "app", ec);
+  {
+    cvc::geometry tri;
+    tri.points().push_back({0.0, 0.0, 0.0});
+    tri.points().push_back({1.0, 0.0, 0.0});
+    tri.points().push_back({0.0, 1.0, 0.0});
+    tri.tris().push_back({0, 1, 2});
+    cvc::write_geometry(app, tri, (dir / "app" / "own.off").string());
+    cvc::write_geometry(app, tri, (dir / "outside.off").string());
+    std::ofstream(dir / "app" / "m.obj") << "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+  }
+  auto who = std::make_shared<cvc::ariadne::ScopePrincipal>();
+  who->principal = "file:" + fs::weakly_canonical(dir / "app", ec).generic_string();
+  cvc::state &st = cvc::state::instance(app);
+  SceneGraph sg(app, "lsbx");
+  SceneRenderer view(sg, 32, 32, /*offscreen=*/true, "main");
+  Scene scene;
+  SceneNode m;
+  m.id = "mesh";
+  m.type = "mesh_lab";
+  m.source_file = "own.off";
+  m.base_dir = (dir / "app").string();
+  m.sandbox = who;
+  scene.nodes.push_back(m);
+  std::vector<std::string> warnings;
+  auto realized = cvc::gl::ariadne::realize_scene(sg, scene, "lsbx", &warnings);
+  for (const std::string &w : warnings)
+    printf("     warning: %s\n", w.c_str());
+  const std::string mb = cvc::ariadne::resolve_bind("lsbx", "graphics.root.children.mesh.mesh_ops");
+  const auto val = [&](const std::string &path) { return st(path).value(); };
+  const auto load = [&](const std::string &file) {
+    st(mb + ".source.file").value(file);
+    st(mb + ".request").value(std::string("load"));
+    for (int i = 0; i < 12000; ++i) {
+      cvc::gl::ariadne::tick_scene(realized, view.renderer());
+      cvc::pump_exec_frame(app.exec_scheduler());
+      if (val(mb + ".request").empty() && val(mb + ".busy") == "0")
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return val(mb + ".status");
+  };
+  if (!sg.getGraphics("mesh")) {
+    chk(false, "sandboxed mesh_lab realized from its own own.off");
+    return;
+  }
+  std::string status = load("../outside.off");
+  chk(status.find("outside its own directory") != std::string::npos,
+      "sandboxed mesh_lab: a source.file outside its directory is refused (status '" + status +
+          "')");
+  status = load((dir / "outside.off").string());
+  chk(status.find("outside its own directory") != std::string::npos,
+      "sandboxed mesh_lab: ... and by an absolute path (status '" + status + "')");
+  status = load("m.obj");
+  chk(status.find("is a .obj file") != std::string::npos,
+      "sandboxed mesh_lab: a format off the list is refused (status '" + status + "')");
+  status = load("x.bunny");
+  chk(status.rfind("loaded x.bunny", 0) == 0,
+      "sandboxed mesh_lab: the built-in bunny is no file (status '" + status + "')");
+  status = load("own.off");
+  chk(status.rfind("loaded own.off", 0) == 0,
+      "sandboxed mesh_lab: its own file loads (status '" + status + "')");
+  fs::remove_all(dir, ec);
+}
+
 // ── mesh_lab / fe_lab: switching sources at run time, eigenmodes, interval and hex meshes, the
 // elements view. The data sits in a temp directory the nodes treat as the document's
 // (SceneNode::base_dir), named by relative paths.
@@ -4218,6 +4294,8 @@ int main() {
   }
   if (cvc::gl::ariadne::has_scene_node_type(app, "fe_lab"))
     test_lab_sources(app);
+  if (cvc::gl::ariadne::has_scene_node_type(app, "mesh_lab"))
+    test_lab_sandboxed_source(app);
 #endif
 
   printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "PASSED", fails, fails == 1 ? "" : "s");
