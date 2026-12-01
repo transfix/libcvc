@@ -1345,6 +1345,8 @@ https://creativecommons.org/publicdomain/zero/1.0/. The repository asks that the
 - `src/cvc/tests/data/texmol-goldens/blur/1grl*` -- TexMol's blur maps of it (the electron
   density, the hydrophobicities, the table's charges, an explicit box) and the atoms TexMol's
   parser read from it (`tools/texmol-goldens`), for the blur's parity test.
+- `src/cvc/tests/data/texmol-goldens/ses/1grl*` -- TexMol's solvent-excluded surface field of it
+  (SkinRegion2), for `cvc::mol::ses`'s parity test.
 - `tools/volrover-goldens/inputs/secondary/1grl.pts` -- the isosurface of its blur map, and
   `src/cvc/tests/data/volrover-goldens/secondary/1grl.*`, what the legacy SecondaryStructures
   found on it, for the port's parity test.
@@ -1364,6 +1366,8 @@ that users cite the structure's authors.
   field). cvc::mol's blur tests read it.
 - `src/cvc/tests/data/texmol-goldens/blur/1pnx_n*` -- TexMol's blur maps of it (its charges, and
   colours) and its atoms as TexMol held them (`tools/texmol-goldens`).
+- `src/cvc/tests/data/texmol-goldens/f2d/` -- points made from it, and the F2Dock input files
+  TexMol's F2DGenerator wrote from them (`tools/texmol-goldens`).
 
 Source: the Protein Data Bank, https://www.rcsb.org/structure/1PNX, as a PQR file from the CVC
 lab's ribosome data. The file's header asks that PDB2PQR be cited: Dolinsky TJ, Nielsen JE,

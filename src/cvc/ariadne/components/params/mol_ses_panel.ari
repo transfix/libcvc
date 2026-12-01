@@ -1,0 +1,80 @@
+# mol_ses_panel.ari — GENERATED from cvc::param_table<cvc::mol::ses_params> (inc/cvc/mol/ses.h)
+# by cvc::param_panel_ari (inc/cvc/core/param_panel.h). Do not edit: src/cvc/tests/param_panel_test.cpp
+# fails when it is not current, and writes it again when run with CVC_WRITE_PARAM_PANELS=1.
+#
+# One widget per field, in table order, bound to <keys>.<field>: the keys the table's
+# params_to_state and params_from_state read and seed (docs/PORT_PARAMETERS.md).
+#
+# Units:
+#   mol_ses_panel   a window: args keys, title, id; slots before and after the widgets
+#   mol_ses_params  the widgets alone, to include in a window of your own: args keys
+#
+# Args (every one has a default, so a bare include works):
+#   keys   the key root the fields sit under (default mol_ses)
+#   title  the window's title (default Solvent-excluded surface)
+#   id     the instance id: the window's geometry persists under tree.<id> (default mol_ses_panel)
+#
+# Use it:
+#     import: cvc://components/params/mol_ses_panel.ari
+#     windows:
+#       - include: mol_ses_panel
+#         args: { keys: mol_ses }
+#         slots:
+#           after:
+#             - button: Run
+#               on: ...
+
+units:
+  mol_ses_params:
+    args: { keys: "mol_ses" }
+    type: group
+    children:
+      - slider_float: "Probe radius"
+        bind: "{keys}.probe_radius"
+        lo: 0
+        hi: 14
+        range: key
+        fmt: "%g"
+        def: 1.4
+        tooltip: "probe_radius: the probe's radius: the SES is where it can't reach (Å; 0 .. ); the table sets no other end, so the slider's is a guess"
+      - input_text: "Dims"
+        bind: "{keys}.dims"
+        def: "[64, 64, 64]"
+        tooltip: "dims: the grid's points along x, y and z (2 .. ); a list, as [1, 2.5]"
+      - slider_int: "Depth"
+        bind: "{keys}.depth"
+        lo: 1
+        hi: 8
+        range: key
+        def: 3
+        tooltip: "depth: a boundary cell's subcells: 2^(depth-1) a side (1 .. 8)"
+      - slider_float: "Enlarged radius"
+        bind: "{keys}.enlarged_radius"
+        lo: 0
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 0
+        tooltip: "enlarged_radius: added to every atom's radius (Å; 0 .. ); the table sets no other end, so the slider's is a guess"
+      - input_text: "Box"
+        bind: "{keys}.box"
+        def: "[]"
+        tooltip: "box: the grid's box, min x y z then max x y z, instead of TexMol's padded bounds (Å); a list, as [1, 2.5]"
+      - input_text: "Color by"
+        bind: "{keys}.color_by"
+        def: ""
+        tooltip: "color_by: colour the field by the atom its distance came from: element, chain, residue, b_factor or structure; empty for no colour"
+      - checkbox: "Texmol quirks"
+        bind: "{keys}.texmol_quirks"
+        def: false
+        tooltip: "texmol_quirks: test a cell's y faces twice and its z faces never, as TexMol's SphericalPatch did"
+
+  mol_ses_panel:
+    args: { keys: "mol_ses", title: "Solvent-excluded surface", id: mol_ses_panel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - slot: before
+      - include: mol_ses_params
+        args: { keys: "{keys}" }
+      - slot: after

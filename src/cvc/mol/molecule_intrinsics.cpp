@@ -8,10 +8,13 @@
 // cvc::mol in the DSL. See inc/cvc/mol/molecule_intrinsics.h.
 #include <cmath>
 #include <cvc/ariadne/ariadne.h>
+#include <cvc/core/param_dsl.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/molecule_intrinsics.h>
+#include <cvc/mol/ses.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 #include <cvc/state/state_exec/builtins.h>
@@ -22,6 +25,7 @@
 #include <memory>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -116,6 +120,32 @@ se::value_t object(boost::any payload, const char *type) {
   return se::value_t(std::move(obj));
 }
 
+// mol.f2d's points given as a list: ("I" x y z) or ("E" x y z) each.
+mol::f2d_points points_from_list(const std::vector<se::value_t> &rows) {
+  mol::f2d_points out;
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const std::string where = "mol.f2d: point " + std::to_string(i + 1);
+    const se::list_ptr *row = std::get_if<se::list_ptr>(&rows[i].v);
+    if (!row || !*row || (*row)->size() != 4)
+      throw se::dsl_error("TypeError", where + " is not (\"I\" or \"E\" x y z)", "native");
+    const std::string *kind = std::get_if<std::string>(&(**row)[0].v);
+    if (!kind || (*kind != "I" && *kind != "E"))
+      throw se::dsl_error("ValueError", where + ": its kind is \"I\" or \"E\"", "native");
+    double xyz[3];
+    for (int k = 0; k < 3; ++k) {
+      const se::value_t &v = (**row)[k + 1];
+      if (const double *d = std::get_if<double>(&v.v))
+        xyz[k] = *d;
+      else if (const std::int64_t *n = std::get_if<std::int64_t>(&v.v))
+        xyz[k] = static_cast<double>(*n);
+      else
+        throw se::dsl_error("TypeError", where + ": x, y and z are numbers", "native");
+    }
+    out.points.push_back({*kind == "I", xyz[0], xyz[1], xyz[2]});
+  }
+  return out;
+}
+
 std::string subject_of(const job_call &c, const char *what) {
   const std::string *path = std::get_if<std::string>(&c.input(0).v);
   return path ? *path : std::string(what);
@@ -171,6 +201,21 @@ job_op molecule_colored_blur_op(sliced_threading threading) {
   return op;
 }
 
+job_op molecule_ses_op(sliced_threading threading) {
+  job_op op = make_job_op<mol::ses_params, volume>(
+      "mol.ses", 1,
+      [](const job_call &c, const mol::ses_params &p) {
+        return mol::ses_job(c.app(), *c.input_as<mol::molecule>(0), p);
+      },
+      [](volume &&v) {
+        return object(std::shared_ptr<const volume>(std::make_shared<volume>(std::move(v))),
+                      "cvc::volume");
+      },
+      [](const job_call &c, const mol::ses_params &) { return subject_of(c, "a molecule"); });
+  op.threading = threading;
+  return op;
+}
+
 job_op molecule_view_op(sliced_threading threading) {
   job_op op = make_job_op<mol::view_params, mol::molecule_view>(
       "mol.view", 1,
@@ -195,6 +240,7 @@ void register_molecule_intrinsics(se::environment_ptr env, se::intrinsics_contex
   register_job_op(env, ictx, app, molecule_torsions_op());
   register_job_op(env, ictx, app, molecule_blur_op());
   register_job_op(env, ictx, app, molecule_colored_blur_op());
+  register_job_op(env, ictx, app, molecule_ses_op());
   register_job_op(env, ictx, app, molecule_view_op());
   register_job_intrinsics(env, app);
   cvc::app *const a = &app;
@@ -205,6 +251,37 @@ void register_molecule_intrinsics(se::environment_ptr env, se::intrinsics_contex
     const job_call call(*a, *c, "mol.info", std::vector<se::value_t>(args.begin(), args.end()),
                         se::value_t());
     return info(*call.input_as<mol::molecule>(0));
+  });
+  se::builtins::register_fn(env, "mol.f2d", [a, c](std::span<const se::value_t> args) {
+    if (args.size() != 2 && args.size() != 3)
+      throw se::dsl_error("TypeError", "mol.f2d: takes a molecule, its points and params",
+                          "native");
+    const param_result<mol::f2d_params> pr =
+        params_from_value<mol::f2d_params>(args.size() == 3 ? args[2] : se::value_t());
+    if (!pr.ok())
+      throw se::dsl_error("ValueError", "mol.f2d: " + pr.message(), "native");
+    const job_call call(*a, *c, "mol.f2d", std::vector<se::value_t>(args.begin(), args.begin() + 2),
+                        se::value_t());
+    const se::list_ptr *rows = std::get_if<se::list_ptr>(&args[1].v);
+    const std::shared_ptr<const mol::f2d_points> points =
+        rows && *rows ? std::make_shared<const mol::f2d_points>(points_from_list(**rows))
+                      : call.input_as<mol::f2d_points>(1);
+    mol::f2d_molecule f = mol::make_f2d(*call.input_as<mol::molecule>(0), *points, pr.value);
+    const auto count = [&](mol::f2d_kind k) {
+      return se::value_t(static_cast<std::int64_t>(f.count(k)));
+    };
+    se::value_t records(static_cast<std::int64_t>(f.size())),
+        interior = count(mol::f2d_kind::interior), exterior = count(mol::f2d_kind::exterior),
+        skin = count(mol::f2d_kind::skin);
+    se::value_t atoms =
+        object(std::make_shared<const mol::molecule>(f.atoms), "cvc::mol::molecule");
+    return se::make_dict({{"f2d", object(std::make_shared<const mol::f2d_molecule>(std::move(f)),
+                                         "cvc::mol::f2d_molecule")},
+                          {"molecule", std::move(atoms)},
+                          {"records", std::move(records)},
+                          {"interior", std::move(interior)},
+                          {"exterior", std::move(exterior)},
+                          {"skin", std::move(skin)}});
   });
 }
 

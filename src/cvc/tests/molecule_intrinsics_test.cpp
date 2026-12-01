@@ -18,8 +18,10 @@
 #include <cvc/core/app.h>
 #include <cvc/core/job_intrinsics.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/molecule_intrinsics.h>
+#include <cvc/mol/ses.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 #include <cvc/state/state.h>
@@ -124,6 +126,7 @@ protected:
     cvc::register_job_op(env, ictx, app, cvc::molecule_torsions_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_blur_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_colored_blur_op(GetParam()));
+    cvc::register_job_op(env, ictx, app, cvc::molecule_ses_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_view_op(GetParam()));
     const std::string f = kRepo + "/examples/data/molecules/1grl.pdb";
     std::ifstream in(f, std::ios::binary);
@@ -284,6 +287,69 @@ TEST_P(MoleculeIntrinsics, ColoredBlurIsTheBlurWithColours) {
   const int bad = run("(mol.colored-blur \"doc.mol\" (dict \"resolution\" 3.0))");
   ASSERT_TRUE(pump_until([&] { return finished(bad); }));
   EXPECT_NE(exit_error(bad).find("color"), std::string::npos) << exit_error(bad);
+}
+
+// T1 part 2: mol.ses is ses().
+TEST_P(MoleculeIntrinsics, SesIsTheSes) {
+  mol::ses_params p;
+  p.dims = {20, 20, 20};
+  const cvc::volume want = mol::ses(app, *m, p);
+  const int pid =
+      run("(state-data-set \"r.ses\" (mol.ses \"doc.mol\" (dict \"dims\" (list 20 20 20))))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  EXPECT_EQ(exit_error(pid), "");
+  const auto v = data<cvc::volume>("r.ses");
+  ASSERT_TRUE(v);
+  EXPECT_EQ(v->XDim(), 20u);
+  EXPECT_EQ((*v)(9, 10, 11), want(9, 10, 11));
+  const int bad = run("(mol.ses \"doc.mol\" (dict \"probe_radius\" -1.0))");
+  ASSERT_TRUE(pump_until([&] { return finished(bad); }));
+  EXPECT_NE(exit_error(bad).find("probe_radius"), std::string::npos) << exit_error(bad);
+}
+
+// T1 part 2: mol.f2d is make_f2d, in memory: the records and their molecule as data objects, the
+// counts as numbers; the points a list, or a data object at a state path.
+TEST_P(MoleculeIntrinsics, F2dIsMakeF2d) {
+  const mol::atom &a0 = m->atoms[0];
+  const mol::f2d_points pts{{{true, a0.x, a0.y, a0.z}, {false, 1, 2, 3}}};
+  const mol::f2d_molecule want = mol::make_f2d(*m, pts, {});
+  std::ostringstream xyz;
+  xyz.precision(17);
+  xyz << "(list (list \"I\" " << a0.x << " " << a0.y << " " << a0.z << ") (list \"E\" 1 2 3))";
+  const int pid = run("(let ((f (mol.f2d \"doc.mol\" " + xyz.str() +
+                      " (dict \"role\" \"receptor\"))))"
+                      "  (state-data-set \"r.f2d\" (get-attr f \"f2d\"))"
+                      "  (state-data-set \"r.atoms\" (get-attr f \"molecule\"))"
+                      "  (state-set \"r.counts\" (str-concat (str (get-attr f \"records\")) \" \""
+                      "    (str (get-attr f \"interior\")) \" \" (str (get-attr f \"skin\")))))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  EXPECT_EQ(exit_error(pid), "");
+  const auto f = data<mol::f2d_molecule>("r.f2d");
+  ASSERT_TRUE(f);
+  EXPECT_EQ(f->kinds, want.kinds);
+  ASSERT_EQ(f->size(), 2u); // atom 0, then the skin atom
+  EXPECT_EQ(f->atoms.atoms[1].name, "O");
+  const auto atoms = data<mol::molecule>("r.atoms");
+  ASSERT_TRUE(atoms);
+  EXPECT_EQ(atoms->atoms.size(), 2u);
+  EXPECT_EQ(key("r.counts"), "2 1 1");
+
+  // Points a program put on the tree, as a data: entry's f2d_points would be.
+  app.root()("doc.pts").data(boost::any(std::make_shared<const mol::f2d_points>(pts)));
+  const int path = run("(state-data-set \"r.f2d2\" (get-attr (mol.f2d \"doc.mol\" \"doc.pts\") "
+                       "\"f2d\"))");
+  ASSERT_TRUE(pump_until([&] { return finished(path); }));
+  EXPECT_EQ(exit_error(path), "");
+  const auto f2 = data<mol::f2d_molecule>("r.f2d2");
+  ASSERT_TRUE(f2);
+  EXPECT_EQ(f2->kinds, want.kinds);
+
+  const int bad = run("(mol.f2d \"doc.mol\" (list (list \"X\" 0 0 0)))");
+  ASSERT_TRUE(pump_until([&] { return finished(bad); }));
+  EXPECT_NE(exit_error(bad).find("kind"), std::string::npos) << exit_error(bad);
+  const int wrong = run("(mol.f2d \"doc.mol\" \"doc.mol\")"); // a molecule, not points
+  ASSERT_TRUE(pump_until([&] { return finished(wrong); }));
+  EXPECT_NE(exit_error(wrong).find("argument 2"), std::string::npos) << exit_error(wrong);
 }
 
 TEST_P(MoleculeIntrinsics, ViewAsyncGivesTheMeshes) {
