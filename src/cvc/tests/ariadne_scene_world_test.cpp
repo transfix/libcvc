@@ -60,7 +60,7 @@
 #include <cvc/physics/world_geometry.h> // wet_friction
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h> // GB5: a joined lab's room_call_client
-#include <cvc/world/city_bundle.h> // SC1: Austin's joiners, on a real bundle
+#include <cvc/world/city_bundle.h>         // SC1: Austin's joiners, on a real bundle
 #include <cvc/world/surface.h>
 #include <cvc/world/weather.h>
 #include <cvc/world/world_geometry.h>
@@ -5373,8 +5373,7 @@ TEST(AriadneWorldSpawns, OpenGroundSpawnsKeepOffBuildingsWaterAndSlopes) {
 
   // The caller's check: only x >= 0 here.
   const std::vector<spawn_point> east = open_ground_spawn_points(
-      g, 0.0, 0.0, 8, 4.0, 2.0, 0.3, 0.6, 100.0,
-      [](double x, double, double) { return x >= 0.0; });
+      g, 0.0, 0.0, 8, 4.0, 2.0, 0.3, 0.6, 100.0, [](double x, double, double) { return x >= 0.0; });
   ASSERT_EQ(east.size(), 8u);
   for (const spawn_point &p : east)
     EXPECT_GE(p.x, 0.0);

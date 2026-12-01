@@ -242,8 +242,8 @@ void holon::read_ground_spawns() {
   if (!grid || ground.empty())
     return; // nothing to read yet: the ring, until the ground comes (and ground_rev moves)
   // The middle: the origin, or the grid's centre when the origin is off it.
-  const bool origin_on = grid->min_x <= 0.0 && 0.0 <= grid->max_x && grid->min_y <= 0.0 &&
-                         0.0 <= grid->max_y;
+  const bool origin_on =
+      grid->min_x <= 0.0 && 0.0 <= grid->max_x && grid->min_y <= 0.0 && 0.0 <= grid->max_y;
   const double cx = origin_on ? 0.0 : grid->center_x(), cy = origin_on ? 0.0 : grid->center_y();
   constexpr int kPoints = 8;         // spots, so a few joiners at once don't share one
   constexpr double kSpacing = 4.0;   // m between them

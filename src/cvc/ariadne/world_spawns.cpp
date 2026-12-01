@@ -301,10 +301,9 @@ open_ground_spawn_points(const nav::world_grid &grid, double cx, double cy, int 
           if (land.occupancy[j] || sdf[j] < clearance)
             continue;
           const double z = height(rr, cc);
-          const double rise = std::max({std::abs(height(rr, cc + 1) - z),
-                                        std::abs(height(rr, cc - 1) - z),
-                                        std::abs(height(rr + 1, cc) - z),
-                                        std::abs(height(rr - 1, cc) - z)});
+          const double rise =
+              std::max({std::abs(height(rr, cc + 1) - z), std::abs(height(rr, cc - 1) - z),
+                        std::abs(height(rr + 1, cc) - z), std::abs(height(rr - 1, cc) - z)});
           if (rise > max_slope * h)
             continue;
           const double x = win.min_x + cc * h, y = win.min_y + rr * h;
