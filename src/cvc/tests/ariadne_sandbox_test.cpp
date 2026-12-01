@@ -634,8 +634,7 @@ root:
 TEST_F(MountFixture, ABareNameReachesAHostHandlerOnlyWhenGranted) {
   int quits = 0;
   art->on("quit", [&] { ++quits; });
-  const fs::path doc =
-      write_file(dir, "apps/bare.ari", R"(meta: { name: Bare, min_libcvc: "0.0.0" }
+  const fs::path doc = write_file(dir, "apps/bare.ari", R"(meta: { name: Bare, min_libcvc: "0.0.0" }
 root:
   - text: hi
 )");
