@@ -1513,6 +1513,82 @@ Saving them across runs (SH16):
   user keeps the site's data.
 - An application's own storage (per principal, 4.12) is kept the same way, under its principal.
 
+**As built in SH16** (ARIADNE.md §5.31, *Kept across runs*;
+[`saved_settings.h`](../../inc/cvc/ariadne/saved_settings.h)).
+
+- **What a document keeps.** A top-level `saved:` names the keys whose leaves outlive the run (a
+  key or a list; only the outermost document's counts, a fragment's warns). `shell.ari` has
+  `saved: [shell.settings]`, so every setting under it is kept: the main window and the override
+  (SH18), *Pause applications whose scene is not shown* (SH3), and SH14's settings and trusted
+  publishers, which SH14 keeps under `shell.settings` too (see *The split with SH14* below). With
+  `saved:`, each application the document's `mounts:` open has a record, found again by its
+  principal and its document's URI made absolute (never by its id: another document opened under
+  the same id gets nothing). The record holds its answers while *Remember* is ticked
+  (every leaf under `<prefix>.ariadne.grants.<key>`: allowed, denied, remember, and SH14's
+  `consent` beside them), its budget
+  (`shell.apps.<as>.budget.*`, 4.11), and the values its `contributes: settings:` pages bind or edit
+  (4.14), relative to its scope. *Permissions...* gained the same *Remember* box as the asking
+  dialog, writing the same key, so a withdrawal is kept the same way.
+- **The format.** One JSON text per document (`cvc-saved-settings/1`): `leaves` (relative key to
+  value) and `apps` (principal, uri, answers, budget, values), keys sorted, so the same settings
+  write the same text. Reading it back takes only keys that are plain state paths and string
+  values, and the runtime writes back only leaves under the document's `saved:` keys, and an
+  application's values only under its own scope, whatever the file says.
+- **Natively**, `file_settings_store`: `<config dir>/shell/<meta.name>.settings`, the config dir
+  being the credential store's (`%LOCALAPPDATA%\cvc` on Windows, else `$XDG_CONFIG_HOME/cvc` or
+  `~/.config/cvc`). It is written through the credential store's own writer
+  (`src/cvc/net/private_file`: a temporary file beside it, 0600 and synced on POSIX, renamed over
+  it), and checked before it is read by a new `private_file::check_writable_by_owner_only`: on POSIX
+  its owner is the user and neither group nor others may write it; on Windows its owner is the
+  user (or the Administrators group or SYSTEM, which own what an elevated process makes) and no
+  allow entry in its access list gives write access to anyone else. A refused file is neither read
+  nor written over, and the load says why. (The credential store's own check, which also refuses
+  a file others can read, is unchanged; the settings hold no secret.)
+- **In the browser**, `browser_settings_store`: the page's `localStorage`, key
+  `cvc.settings.<meta.name>`, for the page's origin. `localStorage` rather than IDBFS: the text is a
+  few kilobytes and is read once before `init:`, and `localStorage` is synchronous, where IDBFS needs
+  an asynchronous `syncfs` before the document could load (decision 5 below, settled). The C++ side
+  allocates the buffer the text is copied into, so no build has to export `_malloc`.
+- **When.** `AppRuntime::set_settings_store` turns it on; `ari run` and `arigl` (window and
+  terminal) do, with `--settings-dir DIR` to move the file and `--no-saved-settings` to keep
+  nothing; `snapshot`, `check` and `test` never do, so their pictures do not depend on a user's
+  settings. `load()` writes the kept leaves back after `state:` and before `init:`, over the
+  seeds; a key the host set before the load (`--set`) keeps its value. Each application's record
+  goes back through `Runtime::set_app_opening` as its entry opens, before its answers are read (so
+  it opens holding what was allowed and the sheet does not ask again), and again after its
+  `state:` seeds and before its `init:` (its values over its seeds). What changed is written,
+  whole, at most four times a second from `drain()` and when the runtime goes;
+  `AppRuntime::save_settings()` writes at once. Nothing is a static: each AppRuntime keeps its own
+  store and text, and two apps in one process keep apart (tested).
+- **The split with SH14** (agreed with the SH14 session when both started, 2026-11-30): SH16 owns
+  the persistence (the format, the stores, load and save, the ownership checks) and keeps whatever
+  is under `shell.settings` and the answer, budget and page subtrees that exist; SH14 owns its new
+  settings (*Open*, *Ask before opening documents*, *Refuse unsigned documents*) and the trusted
+  publishers, and writes them under `shell.settings`, so they are kept with no further work. SH14's
+  sheet writes its answers and `consent` to the same answers key (it has no *Remember* of its own;
+  the asking dialog's and *Permissions...*'s decide whether they are kept). Merged (SH14 first), an
+  entry opens in this order in `open_mount`: SH14 clears the `allowed`, `denied` and `consent` that
+  another document left at the id, keeping its *Remember*; then SH16's `set_app_opening` puts back
+  this document's own record (a *Remember* alone does not count as this run's answers, so it does
+  not stop them); then the request is built, holding them. SH14's rebuild of the request after its
+  clear went, as the request is now built once, after both.
+- **Differences from the design above.** An application's "own storage" is its settings pages'
+  values: there is no other per-principal storage yet. Trusted publishers are kept as SH14 writes
+  them under `shell.settings`. The browser test is node's Web Storage, not a browser: two node
+  processes on one `--localstorage-file` stand for two loads of the page.
+- **Tests.** `ariadne_saved_settings_test`: the format and what it refuses to read back; the file
+  owner-only and replaced whole; a file others can write refused and not written over (POSIX
+  modes; on Windows an access-list entry for Everyone); the settings surviving a restart (back
+  before `init:`, over a seed, `--set` winning, nothing outside `saved:` written back); a drain
+  writing what changed; nothing kept without `saved:`; an application's answers, budget and values
+  coming back as it opens (it opens holding the remembered token), not for another document at
+  the same id, its own coming back when it takes an id from another document in a slot with
+  `opening:` (after SH14's clear), and its answers dropped when *Remember* is unticked; two apps
+  keeping apart; the
+  real `shell.ari`'s settings across a restart; the flags. `ariadne_saved_settings_web_test`
+  (Emscripten, ci.yml's wasm-guests job): the store is `localStorage`, and a second node process on
+  the same `--localstorage-file` reads back what the first kept, before `init:`.
+
 ### 4.14 Application settings: the main window, taking it over, and applications' own pages
 
 Joe's ask (2026-11-27): the shell has settings where the user sets options for the whole
@@ -1797,7 +1873,7 @@ ship drawn under the UI.
 | SH13 | Fetching into the shell (4.12): recognising a link by media type, then extension; `doc_fetch` natively into a cache per principal and hash; `#sha256=` pins; `.aria` archives (`aria.manifest` with the world-pack index's fields, the strict zip reader, `ari pack`); `aria.sig` signatures with a signing key of the publisher's own | a pinned set verifies and a tampered file is refused; each zip rule refuses its case; a signature verifies, or is reported missing, wrong or by a retired key; a second open comes from the cache |
 | SH14 | Opening (4.12): a slot's `opening:`; at once in the sandbox, the sheet (the Runtime's window: tokens the slot asks, host verbs, origins) only for asks beyond it or when the setting asks; the badge in its windows' titles and its menu; trusted publishers; `request.open`'s async `app-open` (`{opened kind error}`) and `app-info`, taken only within a second of the requester's own input; the shell's settings page (4.13), kept for the run. Built (*As built in SH14*, 4.12) | a document that asks for nothing opens with no sheet; one that asks shows it before any program runs; Cancel runs nothing; *Refuse unsigned* and *only catalog applications* refuse; a request with no input before it is dropped; the opened application is the requester's sibling (`ariadne_opening_test`, with FTXUI and tvision) |
 | SH15 | The golden (4.12): `shell_remote_golden` in libcvc; `open-link` and `tests/shell.sh` in cy-pca/nicotina | the checks 4.12 lists, in both repositories |
-| SH16 | The shell's settings saved across runs (4.13): the owner-only file natively, IndexedDB or `localStorage` in the browser; trusted publishers, remembered grants, budgets | settings survive a restart; a file another user can write is refused; the browser keeps them across a reload |
+| SH16 | The shell's settings saved across runs (4.13): a document's top-level `saved:` (`shell.ari`: `saved: [shell.settings]`); the owner-only file natively (the credential store's writer, refused when another user owns it or others can write it, on POSIX and Windows), the page's `localStorage` in the browser; with them each application's record under its principal and document: remembered answers (*Remember* in the asking dialog and *Permissions...*), its budget, its settings pages' values; `ari run` and `arigl` keep them (`--no-saved-settings`, `--settings-dir`) | settings survive a restart, back before `init:`; a file another user can write is refused and not written over; an application's record comes back as it opens, and not for another document at its id; two apps keep apart; the browser keeps them across a reload (two node processes on one `--localstorage-file`) |
 | SH17 | Sandboxed applications out of the process: each application of a `remote:` (or `file:`) principal, that is each top-level mount, in a process of its own, talking to the shell over a state transport. Its DSL processes start there when the mount opens; they are not moved there (decision 13 as amended, SH17-Q1). state_exec's migration (pause, serialize, send, resume; STATE_EXEC_DEVELOPER_GUIDE.md section 9) is used only to move an application already running in the shell out (SH17f). Design: [ARIADNE_SHELL_SH17.md](ARIADNE_SHELL_SH17.md) (phases SH17a-SH17g; its decisions approved by Joe 2026-11-30) | set by its design (that doc's section 5) |
 | SH18 | Application settings (4.14): `main_window:` and `MainWindow` (scene, image, video, colour, gradient; cover, contain, fill, tile, centre), `Backend::draw_main_window` (ImGui, the terminals), `SceneAdapter::show_main_view`; `front:`, `(app-request-view)` and the `override` gate (never, ask, always); `contributes: settings:` and `app_settings:`; `shell.ari`'s *Main window* page and its own scene | runtime: the settings round-trip through the state tree (written, read back, copied leaf by leaf to a fresh app, read the same), the literal block's defaults under a bound subtree, a mounted document's block ignored; each kind handed to the backend as written, the picture once loaded, the video's frame; the gate: no token refused, `never` refused, `always` granted, `ask` posts once and Allow grants, `never` sends a requested front application back and leaves one the user put there; an application's page listed while it runs, in its scope, in `main_window` only while it is in front, and gone after Close, Quit and a withdrawn `extend.settings`, its values kept for reopening; cvcGL: each kind's pixels in the main window (a colour, a gradient at 0, 90 and 135 degrees, a picture in each fit, a video frame), the main view not drawn under them; without GL: each kind's fallback on a terminal and none without colour, FTXUI's cells and tvision's desktop for each kind it draws, the real `shell.ari` in FTXUI with its Settings window and an application's page |
 
@@ -1870,7 +1946,7 @@ The closed `.ari` schema (transfix/libcvc#1464, open) learns the new keys (`moun
    the extension.
 3. The shape of TX.WTF's application attachment, and where its server change is made.
 4. ~~The default budget numbers per principal~~: settled in SH1 (4.11, *As built in SH1*).
-5. In the browser, IndexedDB or `localStorage` for the saved settings (4.13).
+5. ~~In the browser, IndexedDB or `localStorage` for the saved settings~~: `localStorage`, settled in SH16 (4.13, *As built in SH16*).
 6. Whether the main window's 3D scene may be another document's scene, a live wallpaper mounted
    without its windows (it would need SH6's main view), and whether a video main window may play
    its sound (it is muted by default; 4.14).
