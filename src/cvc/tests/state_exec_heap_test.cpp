@@ -1517,3 +1517,27 @@ TEST(IsolationWalkTest, MessagesNameEachVerdict) {
   r.nodes = 1001;
   EXPECT_EQ(r.message(), "move: the members reach more than 1000 nodes");
 }
+
+TEST(IsolationWalkTest, TiesGoToTheRootsInTheirOrder) {
+  // A node reached by routes of one length is named through the root that comes first in the
+  // path pass's order. A scheduler's process runs frame 0 in its global env, so an unfrozen base
+  // is named "global_env.(outer)", not through the frame; a list that is both the result and a
+  // frame's value is named "result".
+  auto mid = environment::extend(frozen_base());
+  auto p = walk_proc(3, mid);
+  auto q = walk_proc(4, mid);
+  eval_frame fr;
+  fr.env = p->state.global_env;
+  p->state.stack.push_back(std::move(fr));
+  isolation_report r = walk_one(*p);
+  EXPECT_EQ(r.what, verdict::shared);
+  EXPECT_STREQ(r.kind, "env");
+  EXPECT_EQ(r.path, "global_env.(outer)");
+  mid->frozen = true;
+  const value_t v{int_list(2)};
+  p->state.result = v;
+  p->state.stack[0].results = {v};
+  r = walk_one(*p);
+  EXPECT_EQ(r.what, verdict::shared);
+  EXPECT_EQ(r.path, "result");
+}
