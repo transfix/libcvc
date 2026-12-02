@@ -3487,8 +3487,27 @@ hardened: nothing here uses groups, and a cross-host restore is not an in-proces
 - **The move.** `exec_coordinator::migrate` pauses the process through `post_control` (under its
   group's token once Stage 2 runs the coordinator's jobs in groups), ships `encode_process`, and
   the target restores it. Today it ships metadata and the target starts `nil` (4.12).
-- **The codec gaps close here.** The inbox, watches and pending signals, which `encode_process`
-  omits (`state_value_codec.h:66-71`), travel with the process.
+- **What the codec keeps today.** `encode_process` (the comment on it in `state_value_codec.h`
+  has the full list) keeps the evaluator state, the name, identity, chroot, owner, priority,
+  limits, signal handlers, exit values and what the process has used. It leaves out:
+  - `on_complete`;
+  - the inbox: `process::inbox` is unused, and the messages waiting for the process are the
+    scheduler's `pending_messages_`, keyed by channel;
+  - watches and pending signals;
+  - the park state (`recv_path`, `recv_seq`, `recv_deadline`, `wake_time`, `awaiting_frame`):
+    `restore` makes the process ready, so a parked `msg-recv`, sleep or `(await)` does not wait
+    again;
+  - a running signal or watch handler's saved stack;
+  - generators, which decode as nil;
+  - user classes, whose constructor, methods and default `init` and `finalize` are natives and
+    decode as nil.
+
+  A snapshot is one walk (MC.2): the frames, the global scope, the macros, the signal handlers
+  and the exit values share one `__envs__` and one `__spill__` table, so a scope, list or dict
+  they share decodes as one object. A snapshot written before that, with a walk per part, still
+  decodes, with what its parts shared as copies.
+- **The codec gaps close here.** The messages waiting on the process's channels, its watches,
+  pending signals and park state travel with it.
 - **Eligibility:** ready, no async call in flight, no fork family (a subset of Stage 3's rules:
   watches travel, and a codec copy needs no isolation walk). A lock waiter is never moved, since
   `pause` fails on a waiting process.
