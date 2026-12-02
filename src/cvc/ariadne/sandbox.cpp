@@ -152,14 +152,26 @@ bool sandboxed_principal(const std::string &principal) { return principal != "lo
 
 std::span<const std::string_view> sandbox_safe_verbs() { return kSafeVerbs; }
 
+namespace {
+// An async verb's `-async` form (register_async_fn binds both) goes as its plain form does: the
+// verb it names, without the suffix. Any other name is itself.
+std::string_view plain_form(std::string_view name) {
+  constexpr std::string_view kAsync = "-async";
+  if (name.size() > kAsync.size() && name.substr(name.size() - kAsync.size()) == kAsync)
+    return name.substr(0, name.size() - kAsync.size());
+  return name;
+}
+} // namespace
+
 bool sandbox_safe_verb(std::string_view name) {
-  return std::binary_search(std::begin(kSafeVerbs), std::end(kSafeVerbs), name);
+  return std::binary_search(std::begin(kSafeVerbs), std::end(kSafeVerbs), plain_form(name));
 }
 
 bool sandbox_verb_allowed(const ScopePrincipal &who, std::string_view name) {
   if (who.local() || sandbox_safe_verb(name))
     return true;
-  return std::find(who.host_verbs.begin(), who.host_verbs.end(), name) != who.host_verbs.end();
+  const std::string_view plain = plain_form(name);
+  return std::find(who.host_verbs.begin(), who.host_verbs.end(), plain) != who.host_verbs.end();
 }
 
 std::string sandbox_verb_refusal(const std::string &principal, std::string_view name) {

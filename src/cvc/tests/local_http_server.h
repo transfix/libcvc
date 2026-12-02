@@ -1,17 +1,22 @@
 // A localhost HTTP/1.1 server for tests: it binds an OS-assigned port on 127.0.0.1, answers each
 // connection's one request with `handler`, and records every request it saw. Two of them are two
-// origins (the port differs), which is what the network-policy tests need.
+// origins (the port differs), which is what the network-policy tests need. A Hold keeps one
+// target's reply back, so a test can see its client with the request in flight.
 #ifndef CVC_TESTS_LOCAL_HTTP_SERVER_H
 #define CVC_TESTS_LOCAL_HTTP_SERVER_H
 
+#include <algorithm>
 #include <atomic>
 #include <boost/asio.hpp>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <functional>
 #include <istream>
 #include <iterator>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -50,6 +55,36 @@ public:
   };
   using Handler = std::function<Reply(const Request &)>;
 
+  // While it lives, a request for `target` is recorded as it arrives and its reply waits, until
+  // release() or the Hold's end. Declare it after whatever fetches (or in a scope inside it), so
+  // it is released before that waits on its fetch. The server answers one request at a time, so
+  // the ones behind a held reply wait too.
+  class Hold {
+  public:
+    Hold(LocalHttpServer &server, std::string target)
+        : server_(&server), target_(std::move(target)) {
+      std::lock_guard<std::mutex> lock(server_->mutex_);
+      server_->held_.insert(target_);
+    }
+    ~Hold() { release(); }
+    Hold(const Hold &) = delete;
+    Hold &operator=(const Hold &) = delete;
+    void release() {
+      if (!server_)
+        return;
+      {
+        std::lock_guard<std::mutex> lock(server_->mutex_);
+        server_->held_.erase(server_->held_.find(target_));
+      }
+      server_->cv_.notify_all();
+      server_ = nullptr;
+    }
+
+  private:
+    LocalHttpServer *server_;
+    std::string target_;
+  };
+
   explicit LocalHttpServer(Handler handler)
       : handler_(std::move(handler)),
         acceptor_(io_,
@@ -58,7 +93,11 @@ public:
     thread_ = std::thread([this] { serve(); });
   }
   ~LocalHttpServer() {
-    stop_ = true;
+    {
+      std::lock_guard<std::mutex> lock(mutex_); // a reply still held goes out
+      stop_ = true;
+    }
+    cv_.notify_all();
     boost::system::error_code ec; // wake the blocking accept
     boost::asio::io_context io;
     boost::asio::ip::tcp::socket poke(io);
@@ -76,6 +115,15 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);
     return requests_;
   }
+  // True once a request for `target` has arrived, waiting up to `budget` for one.
+  bool wait_for_request(const std::string &target,
+                        std::chrono::milliseconds budget = std::chrono::seconds(10)) const {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, budget, [&] {
+      return std::any_of(requests_.begin(), requests_.end(),
+                         [&](const Request &r) { return r.target == target; });
+    });
+  }
 
 private:
   void serve() {
@@ -89,8 +137,10 @@ private:
       if (!read_request(sock, req))
         continue;
       {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         requests_.push_back(req);
+        cv_.notify_all();
+        cv_.wait(lock, [&] { return stop_ || held_.count(req.target) == 0; });
       }
       const Reply r = handler_(req);
       std::string out = "HTTP/1.1 " + std::to_string(r.status) + " X\r\n";
@@ -146,7 +196,9 @@ private:
   std::atomic<bool> stop_{false};
   std::thread thread_;
   mutable std::mutex mutex_;
+  mutable std::condition_variable cv_; // a request arrived, a hold ended, or the server stops
   std::vector<Request> requests_;
+  std::multiset<std::string> held_; // targets whose replies wait
 };
 
 } // namespace cvc_test

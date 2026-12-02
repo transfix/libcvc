@@ -393,6 +393,26 @@ TEST(AriadneRuntime, ProgressDrawsTheBoundFraction) {
   EXPECT_TRUE(mb.saw("text_value:Over=[####################] 100%")) << "clamped to hi";
 }
 
+// A repeated progress bar's overlay: takes its instance's {i}, as its bind: does (ARIADNE_SPEC.md
+// 10.2), so each row shows its own caption.
+TEST(AriadneRuntime, ARepeatedProgressBarsOverlayTakesItsIndex) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state &tree = cvc::state::instance(app);
+  tree("runs.0.p").value("40");
+  tree("runs.0.status").value("meshing");
+  tree("runs.1.p").value("100");
+  tree("runs.1.status").value("done");
+  Widget bar = progress("Run {i}", "runs.{i}.p", 0.0, 100.0, "runs.{i}.status");
+  bar.repeat = "2";
+  rt.set_root(group({window("W", {bar})}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("text_value:Run 0=[########------------] meshing"));
+  EXPECT_TRUE(mb.saw("text_value:Run 1=[####################] done"));
+}
+
 TEST(AriadneRuntime, ColoredTextEmitsTintedLeaf) {
   cvc::app app;
   Runtime rt(app, "");
@@ -3173,6 +3193,22 @@ TEST(AriadneTable, RowsCountAndARepeatedTable) {
   EXPECT_EQ(mb.times("text_line:name1"), 1) << "row 1 of the second";
 }
 
+// rows: that is a state key is the key's value, as repeat:'s (ARIADNE_SPEC.md 10.2, 10.3).
+TEST(AriadneTable, RowsOfAStateKeyReadsTheKey) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("procs.count").value(std::string("2"));
+  rt.set_root(group({sample_table("procs.count")}));
+  rt.render();
+  EXPECT_EQ(mb.times("text_line:name0"), 1);
+  EXPECT_EQ(mb.times("text_line:name1"), 1);
+  EXPECT_EQ(mb.times("text_line:name2"), 0);
+  const std::vector<std::string> w = rt.take_reactive_warnings();
+  EXPECT_TRUE(w.empty()) << w.front();
+}
+
 // The default header (FTXUI, tvision, any backend without one): the label and the arrow as a line
 // of text, a click on it the backend's item_clicked.
 TEST(AriadneTable, TheDefaultHeaderIsATextLine) {
@@ -4847,6 +4883,40 @@ TEST(AriadneReactive, RepeatSubstitutesIndexInBindsForDistinctState) {
   rt.render();
   EXPECT_EQ(cvc::state::instance(app)("items.0.on").value(), "1");
   EXPECT_EQ(cvc::state::instance(app)("items.1.on").value(), "1"); // distinct, index-substituted
+}
+
+// A count that is a state key is the key's value (ARIADNE_SPEC.md 10.2), as a scene node's repeat:
+// reads it: resolved as a bind: is, under the document's prefix; a value that is not a number
+// counts 0; a literal number is that many. None of it is a program, so nothing warns.
+TEST(AriadneReactive, RepeatOfAStateKeyReadsTheKey) {
+  cvc::app app;
+  Runtime rt(app, "doc");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("doc.feed.count").value(std::string("3"));
+  Widget t = text("Item {i}");
+  t.repeat = "feed.count";
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("text_line:Item 2"));
+  EXPECT_FALSE(mb.saw("text_line:Item 3"));
+  cvc::state::instance(app)("doc.feed.count").value(std::string("1.9")); // cut to 1
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("text_line:Item 0"));
+  EXPECT_FALSE(mb.saw("text_line:Item 1"));
+  cvc::state::instance(app)("doc.feed.count").value(std::string("many"));
+  mb.log.clear();
+  rt.render();
+  EXPECT_FALSE(mb.saw("text_line:Item 0"));
+  t.repeat = " 2 ";
+  rt.set_root(group({t}));
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("text_line:Item 1"));
+  EXPECT_FALSE(mb.saw("text_line:Item 2"));
+  const std::vector<std::string> w = rt.take_reactive_warnings();
+  EXPECT_TRUE(w.empty()) << w.front();
 }
 
 TEST(AriadneReactive, RepeatBrokenCountEmitsNothing) {
@@ -10612,6 +10682,31 @@ TEST(AriadneAppRuntime, KeysWindowListsTheDocumentsAndTheHostsKeys) {
   EXPECT_TRUE(mb.saw("text_line:No keys to change here."));
 }
 
+// A binding's Change names it in the capture as its id is, whatever the id holds: the button's
+// program quotes it, so a quote or a backslash in it is kept and nothing in it runs.
+TEST(AriadneAppRuntime, KeysWindowChangeKeepsTheIdAsItIs) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  MockBackend mb;
+  AppRuntime art(app, "ui.docs.q");
+  art.set_backend(mb);
+  const std::string id = "say \\\"hi\" (state-set \"ran\" 1)";
+  art.set_host_keys({{id, "Odd", "", {}, "", "/odd.keys"}});
+  art.load(write_doc("keys_window_q.ari", "meta: {min_libcvc: 3.4.0}\n"
+                                          "root:\n"
+                                          "  - text: hi\n"));
+  auto &st = cvc::state::instance(app);
+  st("ui.docs.q.tree.ariadne_keys.open").value(1);
+  art.runtime().render();
+  mb.button_click = true;
+  art.runtime().render();
+  mb.button_click = false;
+  art.drain();
+  EXPECT_EQ(st("ui.docs.q.tree.ariadne_keys.capture").value(), id);
+  EXPECT_EQ(st.findDescendant("ui.docs.q.ran"), nullptr) << "nothing in the id ran";
+}
+
 // A binding the host reads a gamepad for (KeyBinding::pad_path) has a gamepad column beside its
 // keys, seeded with its defaults, and a Change of its own: the next gamepad input pressed
 // (post_pad_press) is its new one. Keys go on waiting, and Escape keeps the old one; a gamepad
@@ -13716,10 +13811,10 @@ TEST(AriadneRichText, AnEmptyListInStateIsNoRuns) {
   EXPECT_TRUE(mb.runs[0].empty()) << "not a run of text \"0\"";
 }
 
-// The Processes window (components/processes.ari, docs/roadmap/ARIADNE_SHELL.md 4.10): its step,
-// called from on_tick:, lists the document's processes by application (the document's own by its
-// meta.name, a loaded document's by its name in ariadne.apps), and a row's Kill kills that row's
-// process, here the loaded document's sleeping action, and leaves the rest running.
+// The Processes window (components/dev/processes.ari, docs/roadmap/ARIADNE_SHELL.md 4.10): its
+// step, called from on_tick:, lists the document's processes by application (the document's own by
+// its meta.name, a loaded document's by its name in ariadne.apps), and a row's Kill kills that
+// row's process, here the loaded document's sleeping action, and leaves the rest running.
 TEST(AriadneComponents, ProcessesListsByApplicationAndKillsARow) {
   namespace se = cvc::state_exec;
   struct KillBackend : TrayBackend {
@@ -13735,8 +13830,8 @@ TEST(AriadneComponents, ProcessesListsByApplicationAndKillsARow) {
     }
   };
   namespace fs = std::filesystem;
-  const fs::path file =
-      fs::path(__FILE__).parent_path().parent_path() / "ariadne" / "components" / "processes.ari";
+  const fs::path file = fs::path(__FILE__).parent_path().parent_path() / "ariadne" / "components" /
+                        "dev" / "processes.ari";
   if (!fs::exists(file))
     GTEST_SKIP() << "component sources not found at " << file.string();
   cvc::app app;
@@ -14679,7 +14774,8 @@ root:
 }
 
 // (app-open URI [AS [ARGS]]) writes the calling document's entry and returns its id; picking one
-// already open returns it; (app-close AS) removes it. A mounted document's programs may not.
+// already open returns it; ARGS that is not a dict is a TypeError that leaves the entry as it was;
+// (app-close AS) removes it. A mounted document's programs may not.
 TEST(AriadneMounts, AppOpenAndAppCloseActOnTheCallingDocument) {
   const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_verbs";
   fs::remove_all(dir);
@@ -14728,6 +14824,12 @@ root:
   ASSERT_TRUE(pump_until(rt, [&] { return be.saw("text_line:for ada"); })) << be.dump();
   EXPECT_EQ(sval(app, "ui.shell.id2"), "ada");
   EXPECT_EQ(sval(app, "ui.shell.apps.ada.args.who"), "ada") << "its args: substituted";
+  rt.run_program("(state-set \"bad\" (try (begin (app-open \"" + w +
+                     "\" \"ada\" \"who\") \"opened\") (catch (TypeError e) \"refused\")))",
+                 {});
+  ASSERT_TRUE(pump_until(rt, [&] { return !sval(app, "ui.shell.bad").empty(); }));
+  EXPECT_EQ(sval(app, "ui.shell.bad"), "refused");
+  EXPECT_EQ(sval(app, "ui.shell.apps.ada.args.who"), "ada") << "a bad call keeps the entry's args";
   click("Meddler");
   ASSERT_TRUE(pump_until(rt, [&] { return !sval(app, "ui.shell.includes.m.tried").empty(); }));
   EXPECT_EQ(sval(app, "ui.shell.includes.m.tried"), "refused")

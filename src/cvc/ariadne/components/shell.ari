@@ -77,7 +77,7 @@ args:
 data:
   catalog: { uri: { arg: catalog }, as: json }
 
-import: cvc://components/processes.ari
+import: cvc://components/dev/processes.ari
 
 # What the main window shows while no application has taken it over, read each frame from
 # shell.settings.main_window (these are its defaults), and which application has (front:).

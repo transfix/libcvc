@@ -11,10 +11,12 @@
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/data.h> // register_data_generator: a made dataset
 #include <cvc/ariadne/media.h>
+#include <cvc/ariadne/net_host.h> // enable_net: the network verbs, sandboxed
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
+#include <cvc/net/http_client.h> // have_http_backend
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h> // list_processes: a box's live processes
 #include <filesystem>
@@ -222,6 +224,43 @@ TEST(AriadneSandbox, TheSafeVerbsAreSortedAndNamed) {
   EXPECT_TRUE(sandbox_verb_allowed(as("local"), "quit"));
   EXPECT_FALSE(sandbox_verb_allowed(as("file:/x"), "quit"));
   EXPECT_TRUE(sandbox_verb_allowed(as("file:/x", {"quit"}), "quit"));
+  // An async verb's -async form goes as its plain form does (ARIADNE_SPEC.md 11.7): safe when it
+  // is, granted with it, refused without it.
+  for (const char *async : {"http-get-async", "http-request-async", "fetch-async", "ws-open-async",
+                            "app-open-async", "app-info-async"})
+    EXPECT_TRUE(sandbox_safe_verb(async)) << async;
+  EXPECT_FALSE(sandbox_safe_verb("file-pick-async"));
+  EXPECT_FALSE(sandbox_safe_verb("-async"));
+  EXPECT_FALSE(sandbox_verb_allowed(as("file:/x"), "file-pick-async"));
+  EXPECT_TRUE(sandbox_verb_allowed(as("file:/x", {"file-pick"}), "file-pick-async"));
+}
+
+// In a sandboxed program the network verbs' -async forms are there as their plain forms are:
+// bound as they are, so has? says so, not the stub that raises a PermissionError.
+TEST(AriadneSandbox, TheNetworkVerbsAsyncFormsGoAsTheirPlainForms) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "libcvc built without an HTTP backend";
+  cvc::app app;
+  NetHostConfig net;
+  net.enabled = true;
+  net.allow = {"http://api.test"};
+  ASSERT_EQ(enable_net(app, net), "");
+  {
+    Loaded doc(app, "shell", "async_net");
+    const std::string box = "shell.includes.box";
+    ASSERT_EQ(set_scope_principal(app, box, as("file:/tmp/apps")), "");
+    ASSERT_EQ(run_in(doc.art, box,
+                     "(begin (state-set \"plain\" (has? \"http-get\"))"
+                     " (state-set \"async\" (has? \"http-get-async\"))"
+                     " (state-set \"fetch\" (has? \"fetch-async\"))"
+                     " (state-set \"pick\" (has? \"file-pick-async\")))"),
+              "");
+    EXPECT_EQ(val(app, box + ".plain"), "true");
+    EXPECT_EQ(val(app, box + ".async"), "true");
+    EXPECT_EQ(val(app, box + ".fetch"), "true");
+    EXPECT_EQ(val(app, box + ".pick"), "false") << "file-pick needs a grant, in either form";
+  }
+  disable_net(app);
 }
 
 TEST(AriadneSandbox, ADocumentReadsItsOwnFilesAndNothingElse) {
@@ -626,6 +665,62 @@ root:
   pump_until(rt(), [&] { return rt().mounts().empty(); });
   tree("ui.shell.apps.req2.verbs").value("notify-list, notify-status");
   EXPECT_EQ(open("req2", req), "open") << error("req2");
+}
+
+// A bare-name action (§7.5) from a sandboxed mount reaches a host handler (Runtime::on) only as the
+// verb of that name would: granted by name (the entry's verbs:). The Runtime's own events (its
+// windows' and the bell's) are not a mount's to name at all. The shell's own reach both.
+TEST_F(MountFixture, ABareNameReachesAHostHandlerOnlyWhenGranted) {
+  int quits = 0;
+  art->on("quit", [&] { ++quits; });
+  const fs::path doc = write_file(dir, "apps/bare.ari", R"(meta: { name: Bare, min_libcvc: "0.0.0" }
+root:
+  - text: hi
+)");
+  ASSERT_EQ(open("bare", doc), "open") << error("bare");
+  const auto frames = [&](int n) {
+    for (int i = 0; i < n; ++i) {
+      rt().render();
+      rt().drain();
+    }
+  };
+  // The bell's Mark all read, from the mount: refused, and nothing is marked read.
+  cvc::notification n;
+  n.text = "kept unread";
+  const std::uint64_t id = cvc::notify(app, std::move(n));
+  const auto is_read = [&] {
+    for (const cvc::notification_entry &e : cvc::notifications(app))
+      if (e.id == id)
+        return e.read;
+    return true;
+  };
+  ASSERT_FALSE(is_read());
+  ASSERT_TRUE(rt().run_program_in_mount("bare", std::string(1, '\x1F') + "notify.read_all", {}));
+  frames(3);
+  EXPECT_FALSE(is_read());
+  const std::vector<std::string> warned = art->take_warnings();
+  EXPECT_TRUE(std::any_of(warned.begin(), warned.end(), [](const std::string &w) {
+    return contains(w, "names one of the Runtime's own events");
+  })) << "the refusal is named";
+  // From the shell's own scope it is the bell's.
+  rt().run_program(std::string(1, '\x1F') + "notify.read_all", {});
+  frames(3);
+  EXPECT_TRUE(is_read());
+  // `quit` from the mount, not granted: refused, named on the feed.
+  ASSERT_TRUE(rt().run_program_in_mount("bare", "quit", {}));
+  frames(3);
+  EXPECT_EQ(quits, 0);
+  EXPECT_TRUE(posted(app, "quit: a sandboxed document"));
+  // From the shell's own scope it runs.
+  rt().run_program("quit", {});
+  frames(3);
+  EXPECT_EQ(quits, 1);
+  // Granted by name (the entry's verbs:), a mount's reaches it too.
+  cvc::state::instance(app)("ui.shell.apps.granted.verbs").value("quit");
+  ASSERT_EQ(open("granted", doc), "open") << error("granted");
+  ASSERT_TRUE(rt().run_program_in_mount("granted", "quit", {}));
+  frames(3);
+  EXPECT_EQ(quits, 2);
 }
 
 TEST_F(MountFixture, AMountInsideASandboxedOneReadsOnlyWhatItMay) {

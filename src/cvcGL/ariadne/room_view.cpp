@@ -327,8 +327,7 @@ void room_view::sync_world(const cvc::ariadne::world_replica *world, double wall
         scene.nodes.push_back(std::move(d));
       } else if (n.type == "water") {
         // Over a generated world drawn here, on the terrain the replica's physics has.
-        const std::string ground =
-            n.props.str("ground").empty() ? n.props.str("world") : n.props.str("ground");
+        const std::string ground = n.props.str("ground");
         if (!in_world(n) || !drawn_worlds.count(ground) || own(ground) || own(n.id)) {
           key += "|not:" + n.id;
           continue;
@@ -352,9 +351,9 @@ void room_view::sync_world(const cvc::ariadne::world_replica *world, double wall
         for (const ari::Value::Entry &e : n.props.entries)
           if (e.first != "world" && e.first != "ground")
             props.entries.push_back(e);
-        ari::Value w;
+        ari::Value w; // its ground, the drawn world (ground: alone names it, not world:)
         w.scalar = world_node_id(ground);
-        props.entries.emplace_back("world", std::move(w));
+        props.entries.emplace_back("ground", std::move(w));
         d.props = std::move(props);
         options.height_fields[world_node_id(ground)] = std::move(terrain);
         scene.nodes.push_back(std::move(d));
