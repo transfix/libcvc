@@ -152,7 +152,7 @@ std::string sid_text(PSID sid) {
 
 bool check_writable_by_owner_only(const fs::path &path, const std::string &what,
                                   std::string *error) {
-#if defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) || defined(__wasi__) // wasip1: no users, no modes
   (void)path;
   (void)what;
   (void)error;
