@@ -28,6 +28,7 @@
 #include <cvc/gl/ariadne/extensions.h>
 #include <cvc/gl/ariadne/lsystem_nodes.h>
 #include <cvc/gl/ariadne/mesh_nodes.h>
+#include <cvc/gl/ariadne/molecule_nodes.h>
 #include <cvc/gl/ariadne/ribbon_nodes.h>  // register_ribbon_node_types
 #include <cvc/gl/ariadne/scene_realize.h> // register_default_shader_presets
 #include <cvc/gl/ariadne/swarm_nodes.h>   // register_swarm_node_types
@@ -36,6 +37,8 @@
 #include <cvc/gl/ariadne/volume_render_nodes.h>
 #include <cvc/gl/ariadne/volume_slice_nodes.h>
 #include <cvc/gl/ariadne/world_nodes.h>
+#include <cvc/mol/molecule_intrinsics.h>            // install_molecule_intrinsics
+#include <cvc/volume/material_classes_intrinsics.h> // install_material_classes_intrinsics
 #include <cvc/volume/segmentation_intrinsics.h> // install_segmentation_intrinsics
 #include <cvc/volume/volume_filter_intrinsics.h> // install_volume_filter_intrinsics
 #include <cvc/volume/volume_grid_contour_intrinsics.h>
@@ -62,10 +65,13 @@ void register_cvcgl_extensions(cvc::app &app) {
   register_sdf_data_generator(app);     // data: { generate: sdf } (a volume the app holds)
   register_mesh_data_generator(app);    // data: { generate: mesh } (a mesh the app holds)
   cvc::install_volume_filter_intrinsics(app); // (volume.filter vol) in its documents' programs
+  cvc::install_material_classes_intrinsics(app); // (volume.materials vol): EM material classes
   register_contour_lab_node_type(app);  // "contour_lab"
   cvc::install_tight_cocone_intrinsics(app); // (cocone.tight g) in its documents' programs
   register_swarm_node_types(app);       // "nav_swarm", "swarm_layer"
   register_entity_node_types(app);      // "entity_layer"
+  register_molecule_node_type(app);     // "molecule" (cvc::mol views: spheres, sticks, cartoon)
+  cvc::install_molecule_intrinsics(app); // mol.info, .torsions, .blur, .view in its documents
 }
 
 } // namespace ariadne

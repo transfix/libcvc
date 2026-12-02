@@ -9,3 +9,12 @@
   Joachimiak A, Horwich AL, Sigler PB (1994), "The crystal structure of the bacterial chaperonin
   GroEL at 2.8 Å", Nature 371: 578-586. License: CC0 1.0 (the PDB archive's files are free of
   copyright restrictions); cite the structure's authors. See THIRD_PARTY_NOTICES.md.
+- `1pnx_n.pqr`: chain N of PDB entry 1PNX, a ribosome structure (60 residues, 1,028 atoms with
+  their hydrogens), as PDB2PQR 1.0.2 wrote it with the AMBER force field: each atom's partial
+  charge and radius (total charge +16 e). It has no chain column, as PDB2PQR 1.0.2 wrote. The
+  blur's charge and colour tests read it.
+
+  Source: https://www.rcsb.org/structure/1PNX, from the CVC lab's ribosome data
+  (`1PNX_Proteins/1PNX_N.pdb.pqr`). License: CC0 1.0, as the PDB archive's files; its header
+  asks that PDB2PQR be cited (Dolinsky, Nielsen, McCammon and Baker, Nucleic Acids Research 32
+  W665-W667, 2004). See THIRD_PARTY_NOTICES.md.

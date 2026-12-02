@@ -23,6 +23,8 @@
 #include <cvc/image/image_encode.h>
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h>
+#include <cvc/mol/f2d.h>
+#include <cvc/mol/molecule.h>
 #include <cvc/net/http_client.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
@@ -37,6 +39,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -608,6 +611,142 @@ TEST(AriadneData, ContoursLoadAndSaveThroughTheApp) {
     ADD_FAILURE() << "a .ser saved as one file";
   } catch (const std::exception &e) {
     EXPECT_NE(std::string(e.what()).find("save as .cvcc"), std::string::npos) << e.what();
+  }
+}
+
+// A molecule (cvc/mol/molecule.h) loads by its extension, decoded `as: molecule` at `molecule`,
+// whose value is its atom count; a file with no atoms fails the load, saying so.
+TEST(AriadneData, MoleculesLoadByTheirExtension) {
+  cvc::app app;
+  TempDir t;
+  auto store = DataStore::of(app);
+  cvc::state &root = cvc::state::instance(app);
+  std::ofstream(t.dir / "two.pdb")
+      << "ATOM      1  N   ALA A   1      11.104   6.134  -6.504  1.00  0.00           N  \n"
+         "ATOM      2  CA  ALA A   1      11.639   6.071  -5.147  1.00  0.00           C  \n"
+         "END\n";
+  std::ofstream(t.dir / "three.xyzr") << "0 0 0 1.5\n1 0 0 1.5\n2 0 0 1.7\n";
+  std::ofstream(t.dir / "none.pdb") << "REMARK nothing here\nEND\n";
+  for (const auto &[name, atoms] :
+       std::vector<std::pair<std::string, std::size_t>>{{"two.pdb", 2}, {"three.xyzr", 3}}) {
+    DataSpec spec;
+    spec.uri = (t.dir / name).generic_string();
+    const std::string node = store->load(spec);
+    ASSERT_TRUE(store->wait(node, 30)) << root(node + ".error").value();
+    EXPECT_EQ(root(node + ".as").value(), "molecule") << name;
+    auto m =
+        boost::any_cast<std::shared_ptr<const cvc::mol::molecule>>(root(node + ".molecule").data());
+    ASSERT_TRUE(m) << name;
+    EXPECT_EQ(m->atoms.size(), atoms) << name;
+    EXPECT_EQ(root(node + ".molecule").value(), std::to_string(atoms)) << name;
+  }
+  DataSpec spec;
+  spec.uri = (t.dir / "none.pdb").generic_string();
+  const std::string node = store->load(spec);
+  EXPECT_FALSE(store->wait(node, 30));
+  EXPECT_EQ(status_of(app, node), "error");
+  EXPECT_NE(root(node + ".error").value().find("holds no atoms"), std::string::npos)
+      << root(node + ".error").value();
+  EXPECT_TRUE(cvc::ariadne::has_data_decoder(app, "molecule"));
+
+  // Saved through the app (the molecule encoder, by the file's extension) and loaded back.
+  DataSpec two;
+  two.uri = (t.dir / "two.pdb").generic_string();
+  const std::string two_node = store->load(two); // loaded above: the same request's node
+  ASSERT_TRUE(store->wait(two_node, 30));
+  auto loaded = boost::any_cast<std::shared_ptr<const cvc::mol::molecule>>(
+      root(two_node + ".molecule").data());
+  ASSERT_TRUE(loaded);
+  root("work.mol").data(boost::any(loaded));
+  EXPECT_EQ(cvc::ariadne::default_data_encoder(root("work.mol").data()), "molecule");
+  for (const char *name : {"saved.pdb", "saved.pqr", "saved.xyzr"}) {
+    SCOPED_TRACE(name);
+    cvc::ariadne::data_save(app, "work.mol", name, "", t.dir.generic_string());
+    DataSpec back;
+    back.uri = (t.dir / name).generic_string();
+    const std::string node = store->load(back);
+    ASSERT_TRUE(store->wait(node, 30)) << root(node + ".error").value();
+    EXPECT_EQ(root(node + ".molecule").value(), "2");
+  }
+  try {
+    cvc::ariadne::data_save(app, "work.mol", "saved.mol2", "", t.dir.generic_string());
+    ADD_FAILURE() << "a .mol2 saved";
+  } catch (const std::exception &e) {
+    EXPECT_NE(std::string(e.what()).find("no writer"), std::string::npos) << e.what();
+  }
+}
+
+// F2Dock's input (cvc/mol/f2d_io.h) loads by its extension, `as: f2d` at `f2d`; TexMol's points
+// load as f2d_points (named: .xyz names no decoder) at `points`. Each saves back through its
+// encoder, the same bytes; the records' molecule saves as a PQR.
+TEST(AriadneData, F2dRecordsAndPointsLoadAndSave) {
+  cvc::app app;
+  TempDir t;
+  auto store = DataStore::of(app);
+  cvc::state &root = cvc::state::instance(app);
+  const std::string f2d =
+      "ATOM       1  N   ALA     2       1.000   2.000   3.000 -0.5000 1.8000 I\n"
+      "HETATM     4  O   HOH     4       9.000   9.000   9.000  0.0000 1.1000 E\n";
+  const std::string xyz = "2\nI 1.000 2.000 3.000 0.0\nE 9.000 9.000 9.000 0.0\n";
+  std::ofstream(t.dir / "r.f2d", std::ios::binary) << f2d;
+  std::ofstream(t.dir / "r.xyz", std::ios::binary) << xyz;
+  std::ofstream(t.dir / "none.f2d", std::ios::binary) << "REMARK nothing\n";
+
+  DataSpec rs;
+  rs.uri = (t.dir / "r.f2d").generic_string();
+  const std::string rn = store->load(rs);
+  ASSERT_TRUE(store->wait(rn, 30)) << root(rn + ".error").value();
+  EXPECT_EQ(root(rn + ".as").value(), "f2d");
+  EXPECT_EQ(root(rn + ".f2d").value(), "2");
+  auto r = boost::any_cast<std::shared_ptr<const cvc::mol::f2d_molecule>>(root(rn + ".f2d").data());
+  ASSERT_TRUE(r);
+  ASSERT_EQ(r->kinds.size(), 2u);
+  EXPECT_EQ(r->kinds[0], cvc::mol::f2d_kind::interior);
+  EXPECT_EQ(r->kinds[1], cvc::mol::f2d_kind::skin);
+
+  DataSpec xs;
+  xs.uri = (t.dir / "r.xyz").generic_string();
+  const std::string bytes_node = store->load(xs);
+  ASSERT_TRUE(store->wait(bytes_node, 30));
+  EXPECT_EQ(root(bytes_node + ".as").value(), "bytes"); // .xyz alone names no decoder
+  xs.as = "f2d_points";
+  const std::string xn = store->load(xs);
+  ASSERT_TRUE(store->wait(xn, 30)) << root(xn + ".error").value();
+  EXPECT_EQ(root(xn + ".points").value(), "2");
+  auto p =
+      boost::any_cast<std::shared_ptr<const cvc::mol::f2d_points>>(root(xn + ".points").data());
+  ASSERT_TRUE(p);
+  EXPECT_FALSE(p->points[1].interior);
+
+  DataSpec none;
+  none.uri = (t.dir / "none.f2d").generic_string();
+  const std::string nn = store->load(none);
+  EXPECT_FALSE(store->wait(nn, 30));
+  EXPECT_NE(root(nn + ".error").value().find("holds no F2D records"), std::string::npos)
+      << root(nn + ".error").value();
+
+  const auto read = [&](const char *name) {
+    std::ifstream in(t.dir / name, std::ios::binary);
+    std::ostringstream s;
+    s << in.rdbuf();
+    return s.str();
+  };
+  root("work.f2d").data(boost::any(r));
+  root("work.points").data(boost::any(p));
+  root("work.atoms").data(boost::any(std::make_shared<const cvc::mol::molecule>(r->atoms)));
+  EXPECT_EQ(cvc::ariadne::default_data_encoder(root("work.f2d").data()), "f2d");
+  EXPECT_EQ(cvc::ariadne::default_data_encoder(root("work.points").data()), "f2d_points");
+  cvc::ariadne::data_save(app, "work.f2d", "saved.f2d", "", t.dir.generic_string());
+  cvc::ariadne::data_save(app, "work.points", "saved.xyz", "", t.dir.generic_string());
+  cvc::ariadne::data_save(app, "work.atoms", "saved.pqr", "", t.dir.generic_string());
+  EXPECT_EQ(read("saved.f2d"), f2d);
+  EXPECT_EQ(read("saved.xyz"), xyz);
+  EXPECT_NE(read("saved.pqr").find("HOH"), std::string::npos) << read("saved.pqr");
+  try {
+    cvc::ariadne::data_save(app, "work.f2d", "saved.pdb", "f2d", t.dir.generic_string());
+    ADD_FAILURE() << "F2D records saved as .pdb";
+  } catch (const std::exception &e) {
+    EXPECT_NE(std::string(e.what()).find("no writer"), std::string::npos) << e.what();
   }
 }
 

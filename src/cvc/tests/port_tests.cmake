@@ -25,7 +25,12 @@ set(CVC_PORT_TESTS
   contour_stack_test
   point_classes_test
   molecule_test
+  molecule_view_test
+  molecule_groups_test
+  molecule_intrinsics_test
   blur_test
+  ses_test
+  f2d_test
   planar_test
   tiler_test
   tiler_legacy_test
@@ -41,6 +46,7 @@ set(CVC_PORT_TESTS
   class_surfaces_test
   volume_grid_segment_test
   volume_filter_test
+  volume_material_classes_test
   volume_grid_contours_test
   volume_grid_contour_intrinsics_test
 )
@@ -106,7 +112,17 @@ target_compile_definitions(tiler_test PRIVATE
 # molecule_test reads PDB entry 1GRL from the source tree (examples/data/molecules).
 target_compile_definitions(molecule_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(molecule_intrinsics_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(molecule_groups_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(molecule_view_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 target_compile_definitions(blur_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(ses_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(f2d_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 
 # port_parameters_doc_test checks docs/PORT_PARAMETERS.md's tables against params_markdown<P>().

@@ -1008,6 +1008,12 @@ add_executable(cvcgl_multi_app test/cvcgl_multi_app.cpp)
 target_link_libraries(cvcgl_multi_app PRIVATE cvcGL)
 add_test(NAME cvcgl_multi_app COMMAND cvcgl_multi_app)
 
+# Every scene node type cvcGL registers, and the custom widget its basics bundle registers, has
+# its entry in the .ari schema (docs/ARIADNE.md §14.5). Headless.
+add_executable(cvcgl_ariadne_schema test/cvcgl_ariadne_schema.cpp)
+target_link_libraries(cvcgl_ariadne_schema PRIVATE cvcGL)
+add_test(NAME cvcgl_ariadne_schema COMMAND cvcgl_ariadne_schema)
+
 add_executable(cvcgl_nav_stats_publish test/cvcgl_nav_stats_publish.cpp)
 target_link_libraries(cvcgl_nav_stats_publish PRIVATE cvcGL)
 add_test(NAME cvcgl_nav_stats_publish COMMAND cvcgl_nav_stats_publish)
@@ -1319,6 +1325,22 @@ add_test(NAME cvcgl_mesh_skeleton COMMAND cvcgl_mesh_skeleton)
 add_test(NAME cvcgl_mesh_skeleton_cooperative COMMAND cvcgl_mesh_skeleton)
 set_tests_properties(cvcgl_mesh_skeleton_cooperative PROPERTIES
                      ENVIRONMENT CVC_SLICED_THREADING=cooperative RUN_SERIAL TRUE)
+# The `molecule` node type (cvc/gl/ariadne/molecule_nodes.h): 1GRL from the source tree followed on
+# the state tree, its view built as a sliced job (and again cooperatively, as single-threaded wasm
+# runs it), picks, two apps; then impostor and tessellated spheres drawn offscreen (skipped where
+# nothing rasterises), so it renders and stays among the GL tests.
+add_executable(cvcgl_molecule test/cvcgl_molecule.cpp)
+target_link_libraries(cvcgl_molecule PRIVATE cvcGL)
+target_compile_definitions(cvcgl_molecule PRIVATE CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../..")
+add_test(NAME cvcgl_molecule COMMAND cvcgl_molecule)
+add_test(NAME cvcgl_molecule_cooperative COMMAND cvcgl_molecule)
+set_tests_properties(cvcgl_molecule_cooperative PROPERTIES
+                     ENVIRONMENT CVC_SLICED_THREADING=cooperative)
+# Picking a molecule node in an `input: pick` viewport: its impostor spheres met exactly, the atom
+# in SceneViews::pick, the view's pick key and the node's on_pick:. Renders offscreen.
+add_executable(cvcgl_molecule_pick test/cvcgl_molecule_pick.cpp)
+target_link_libraries(cvcgl_molecule_pick PRIVATE cvcGL)
+add_test(NAME cvcgl_molecule_pick COMMAND cvcgl_molecule_pick)
 # ImGuiBackend's window sizing and placement on a bare ImGui context: a window with no size fits
 # its widgets, windows with no pos stack instead of overlapping (until the user moves one), and a
 # sized window scrolls both ways. No window, no GL.
@@ -1382,6 +1404,14 @@ if(NOT EMSCRIPTEN)
                                CVC_VTK_HAS_TRANSFER_FUNCTIONS_PER_PROPERTY=1)
   endif()
   add_test(NAME cvcgl_ariadne_volume_restyle COMMAND cvcgl_ariadne_volume_restyle)
+  # Two documents' volren raycasts settled frame by frame in six renderers: 4 s on a GPU, 45-81 s
+  # in a Linux Release job (Xvfb, llvmpipe), 159-186 s in a Linux Debug job and 275-296 s in a
+  # macOS Debug one (CI runs of 2026-11-29 and -30). On a slower runner's Linux Debug job (where
+  # cvcgl_ariadne_views ran 58-68 s instead of 31-37 s and cvcgl_volren_node 870-999 s instead of
+  # 347-426 s) it ran past ctest's 300 s on all three attempts, cut off later in the test the
+  # faster the runner: a budget, not a hang. Its own, as cvcgl_ariadne_realize's, so only a real
+  # hang fails.
+  set_tests_properties(cvcgl_ariadne_volume_restyle PROPERTIES TIMEOUT 1200)
 endif()
 
 # A `viewport` widget's view drawn into a texture and shown as an image in its window (§5.18): a
@@ -2001,4 +2031,5 @@ cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden 
                         cvcgl_ariadne_clip
                         cvcgl_ariadne_prototypes cvcgl_ari_record
                         cvcgl_imgui_colors cvcgl_contour_lab cvcgl_ariadne_volume_grid
-                        cvcgl_volume_grid cvcgl_volume_grid_contours cvcgl_ariadne_shared_volume)
+                        cvcgl_volume_grid cvcgl_volume_grid_contours cvcgl_ariadne_shared_volume
+                        cvcgl_molecule_pick)

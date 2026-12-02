@@ -279,10 +279,15 @@ public:
   // serve avatars -- archetype "", "avatar" or one of the rules' avatar archetype ids, and world
   // "" or the one the attached world has on -- taken by its policy: `fixed` the first, `random`,
   // `round_robin`, or `nearest_free` the first no other avatar stands within 1.5 m of (else
-  // random). With none, the 4 m golden-angle ring round the origin, and an avatar that fell off
-  // the world comes back where it joined. Either way the feet go on the ground there (ground_at),
-  // so a joiner on a generated world or a city stands on it rather than inside it. The relay gives
-  // it the document's world: spawns: (the room carries no spawns).
+  // random). With none, the points are read off the attached world's ground
+  // (open_ground_spawn_points over SceneWorld::vehicle_ground's grid): eight open, dry, gentle
+  // spots nearest the world's middle (the origin, or the grid's centre when the origin is off it),
+  // clear of buildings, each where a ray down lands on the ground, made again each time the ground
+  // changes (ground_rev). Only with no grid either (no world attached, or a world not loaded yet)
+  // does the 4 m golden-angle ring round the origin serve, and then an avatar that fell off the
+  // world comes back where it joined. Either way the feet go on the ground there (ground_at), so
+  // a joiner on a generated world or a city stands on it rather than inside it or on a roof. The
+  // relay gives it the document's world: spawns: (the room carries no spawns).
   void set_avatar_spawns(const spawn_rules &spawns);
   const spawn_rules &avatar_spawns() const noexcept { return _avatar_spawns; }
   // Where the next avatar starts, or where PID comes back: as above, its feet on the ground.
@@ -827,7 +832,13 @@ private:
   // Regenerate, a dataset loaded), so drives end (get_out) and every avatar respawns (spawn_for)
   // on the new ground. One whose own body is a vehicle stays in it.
   void respawn_all_on_new_ground();
-  std::vector<const spawn_point *> avatar_points() const; // the spawns that serve avatars now
+  std::vector<const spawn_point *> avatar_points(); // the spawns that serve avatars now
+  // The points read off the attached world's ground when the document gives none for the world on
+  // (made again when ground_rev or the world on changes).
+  std::vector<spawn_point> _ground_spawns;
+  std::uint64_t _ground_spawns_rev = ~std::uint64_t{0};
+  std::string _ground_spawns_world;
+  void read_ground_spawns();
   cvc::physics::body_state grounded(cvc::physics::body_state s) const; // s's feet on the ground
   spawn_rules _avatar_spawns;                                          // SERVER: set_avatar_spawns
   std::uint64_t _spawn_draw = 0; // ... the random draw's state

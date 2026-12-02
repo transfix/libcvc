@@ -1,0 +1,153 @@
+# molecule_view_panel.ari — GENERATED from cvc::param_table<cvc::mol::view_params> (inc/cvc/mol/view.h)
+# by cvc::param_panel_ari (inc/cvc/core/param_panel.h). Do not edit: src/cvc/tests/param_panel_test.cpp
+# fails when it is not current, and writes it again when run with CVC_WRITE_PARAM_PANELS=1.
+#
+# One widget per field, in table order, bound to <keys>.<field>: the keys the table's
+# params_to_state and params_from_state read and seed (docs/PORT_PARAMETERS.md).
+# On a node: molecule's style, color_by and other view keys.
+#
+# Units:
+#   molecule_view_panel   a window: args keys, title, id; slots before and after the widgets
+#   molecule_view_params  the widgets alone, to include in a window of your own: args keys
+#
+# Args (every one has a default, so a bare include works):
+#   keys   the key root the fields sit under (default graphics.root.children.molecule)
+#   title  the window's title (default Molecule view)
+#   id     the instance id: the window's geometry persists under tree.<id> (default molecule_view_panel)
+#
+# Use it:
+#     import: cvc://components/params/molecule_view_panel.ari
+#     windows:
+#       - include: molecule_view_panel
+#         args: { keys: graphics.root.children.molecule }
+#         slots:
+#           after:
+#             - button: Run
+#               on: ...
+
+units:
+  molecule_view_params:
+    args: { keys: "graphics.root.children.molecule" }
+    type: group
+    children:
+      - combo: "Style"
+        bind: "{keys}.style"
+        options: ["Ball and stick", "Spacefill", "Sticks", "Cartoon"]
+        values: ["ball_and_stick", "spacefill", "sticks", "cartoon"]
+        def: "ball_and_stick"
+        tooltip: "style: ball_and_stick, spacefill, sticks or cartoon"
+      - combo: "Color by"
+        bind: "{keys}.color_by"
+        options: ["Element", "Chain", "Residue", "B factor", "Structure"]
+        values: ["element", "chain", "residue", "b_factor", "structure"]
+        def: "element"
+        tooltip: "color_by: element, chain, residue, b_factor or structure"
+      - combo: "Atoms"
+        bind: "{keys}.atoms"
+        options: ["All", "Polymer", "Hetero"]
+        values: ["all", "polymer", "hetero"]
+        def: "all"
+        tooltip: "atoms: which atoms: all, polymer (ATOM) or hetero (HETATM)"
+      - checkbox: "Hydrogens"
+        bind: "{keys}.hydrogens"
+        def: true
+        tooltip: "hydrogens: draw hydrogen atoms"
+      - checkbox: "Water"
+        bind: "{keys}.water"
+        def: true
+        tooltip: "water: draw water (HOH) residues"
+      - slider_float: "Atom scale"
+        bind: "{keys}.atom_scale"
+        lo: 0.01
+        hi: 2
+        range: key
+        fmt: "%g"
+        def: 0.25
+        tooltip: "atom_scale: ball_and_stick: a sphere's radius as a fraction of the atom's (0.01 .. 2)"
+      - slider_float: "Bond radius"
+        bind: "{keys}.bond_radius"
+        lo: 0.01
+        hi: 2
+        range: key
+        fmt: "%g"
+        def: 0.15
+        tooltip: "bond_radius: a bond cylinder's radius (Å; 0.01 .. 2)"
+      - slider_float: "Bond tolerance"
+        bind: "{keys}.bond_tolerance"
+        lo: 0
+        hi: 2
+        range: key
+        fmt: "%g"
+        def: 0.45
+        tooltip: "bond_tolerance: how far past the covalent radii's sum two atoms still bond (Å; 0 .. 2)"
+      - slider_float: "Helix width"
+        bind: "{keys}.helix_width"
+        lo: 0.1
+        hi: 10
+        range: key
+        fmt: "%g"
+        def: 2.4
+        tooltip: "helix_width: a cartoon helix's width (Å; 0.1 .. 10)"
+      - slider_float: "Sheet width"
+        bind: "{keys}.sheet_width"
+        lo: 0.1
+        hi: 10
+        range: key
+        fmt: "%g"
+        def: 2
+        tooltip: "sheet_width: a cartoon strand's width (its arrow 1.6 times that) (Å; 0.1 .. 10)"
+      - slider_float: "Ribbon thickness"
+        bind: "{keys}.ribbon_thickness"
+        lo: 0.01
+        hi: 5
+        range: key
+        fmt: "%g"
+        def: 0.5
+        tooltip: "ribbon_thickness: a cartoon helix's and strand's thickness (Å; 0.01 .. 5)"
+      - slider_float: "Coil radius"
+        bind: "{keys}.coil_radius"
+        lo: 0.01
+        hi: 5
+        range: key
+        fmt: "%g"
+        def: 0.3
+        tooltip: "coil_radius: a cartoon coil's tube radius (Å; 0.01 .. 5)"
+      - slider_int: "Subdivisions"
+        bind: "{keys}.subdivisions"
+        lo: 1
+        hi: 32
+        range: key
+        def: 8
+        tooltip: "subdivisions: a cartoon's samples between two residues (1 .. 32)"
+      - slider_int: "Sides"
+        bind: "{keys}.sides"
+        lo: 4
+        hi: 64
+        range: key
+        def: 12
+        tooltip: "sides: a cartoon's vertices round a cross-section (4 .. 64)"
+      - slider_int: "Sphere detail"
+        bind: "{keys}.sphere_detail"
+        lo: 0
+        hi: 4
+        range: key
+        def: 1
+        tooltip: "sphere_detail: tessellated spheres: icosahedron subdivisions (0: 20 faces, 1: 80, 2: 320) (0 .. 4)"
+      - checkbox: "Sphere mesh"
+        bind: "{keys}.sphere_mesh"
+        def: false
+        tooltip: "sphere_mesh: make tessellated spheres too, where impostors can't be drawn"
+      - input_text: "B range"
+        bind: "{keys}.b_range"
+        def: "[]"
+        tooltip: "b_range: b_factor colours: [blue, red] in Å^2; empty for the drawn atoms' range; a list, as [1, 2.5]"
+
+  molecule_view_panel:
+    args: { keys: "graphics.root.children.molecule", title: "Molecule view", id: molecule_view_panel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - slot: before
+      - include: molecule_view_params
+        args: { keys: "{keys}" }
+      - slot: after

@@ -60,6 +60,7 @@
 #include <cvc/physics/world_geometry.h> // wet_friction
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h> // GB5: a joined lab's room_call_client
+#include <cvc/world/city_bundle.h>         // SC1: Austin's joiners, on a real bundle
 #include <cvc/world/surface.h>
 #include <cvc/world/weather.h>
 #include <cvc/world/world_geometry.h>
@@ -5421,6 +5422,74 @@ TEST(AriadneWorldBoats, TheGridCarriesTheWaterAndThePlantsSayTheirMedium) {
 // policy; boats start only on water deep enough for their draft and open for half their length
 // round them. The untagged points serve each archetype where its medium is; the tagged points
 // off their medium serve nothing.
+// Where people start in a world that names no avatar spawns (ARISRV_SCENES SC1): the open ground
+// nearest the middle, kept off a building, deep water and a steep slope, spaced apart, facing the
+// middle, and only where the caller's check (a server's ray down) accepts.
+TEST(AriadneWorldSpawns, OpenGroundSpawnsKeepOffBuildingsWaterAndSlopes) {
+  // 100 m square at 1 m: a 12 m building on the origin, deep water past x = 30, and a 45-degree
+  // bank south of y = -30.
+  cvc::nav::world_grid g = cvc::nav::flat_grid(-50.0, -50.0, 50.0, 50.0, 1.0);
+  ASSERT_EQ(g.rows, 101);
+  g.water_level = 0.0;
+  g.water_depth.assign(g.occupancy.size(), -1.0f);
+  for (int r = 0; r < g.rows; ++r)
+    for (int c = 0; c < g.cols; ++c) {
+      const double x = g.min_x + c, y = g.min_y + r;
+      const std::size_t i = static_cast<std::size_t>(r) * g.cols + c;
+      if (std::fabs(x) <= 6.0 && std::fabs(y) <= 6.0)
+        g.occupancy[i] = 1;
+      if (x >= 30.0)
+        g.water_depth[i] = 1.0f;
+      if (y < -30.0)
+        g.height[i] = static_cast<float>(-30.0 - y);
+    }
+  const std::vector<spawn_point> pts =
+      open_ground_spawn_points(g, 0.0, 0.0, 8, 4.0, 2.0, 0.3, 0.6, 100.0);
+  ASSERT_EQ(pts.size(), 8u);
+  for (std::size_t i = 0; i < pts.size(); ++i) {
+    const spawn_point &p = pts[i];
+    SCOPED_TRACE("point " + std::to_string(i) + " at (" + std::to_string(p.x) + ", " +
+                 std::to_string(p.y) + ")");
+    EXPECT_GE(std::max(std::fabs(p.x), std::fabs(p.y)), 8.0 - 1e-9) << "2 m off the building";
+    EXPECT_LE(std::hypot(p.x, p.y), 12.0) << "as near the middle as that allows";
+    EXPECT_LT(p.x, 30.0 - 2.0 + 1e-9) << "out of the water, with room";
+    EXPECT_GE(p.y, -30.0) << "off the bank";
+    const double face = std::atan2(-p.y, -p.x) * 180.0 / 3.14159265358979323846;
+    EXPECT_NEAR(std::remainder(p.heading - face, 360.0), 0.0, 1e-6) << "facing the middle";
+    for (std::size_t j = 0; j < i; ++j)
+      EXPECT_GE(std::hypot(p.x - pts[j].x, p.y - pts[j].y), 4.0) << "apart from point " << j;
+  }
+  EXPECT_EQ(open_ground_spawn_points(g, 0.0, 0.0, 8, 4.0, 2.0, 0.3, 0.6, 100.0), pts)
+      << "the same every time";
+
+  // The caller's check: only x >= 0 here.
+  const std::vector<spawn_point> east = open_ground_spawn_points(
+      g, 0.0, 0.0, 8, 4.0, 2.0, 0.3, 0.6, 100.0, [](double x, double, double) { return x >= 0.0; });
+  ASSERT_EQ(east.size(), 8u);
+  for (const spawn_point &p : east)
+    EXPECT_GE(p.x, 0.0);
+
+  // A first reach with no room in it widens until it has room.
+  const std::vector<spawn_point> wide =
+      open_ground_spawn_points(g, 0.0, 0.0, 8, 4.0, 2.0, 0.3, 0.6, 3.0);
+  EXPECT_EQ(wide.size(), 8u) << "the 3 m round the middle is all building";
+
+  // A ford is shallow enough to start in; the deep water isn't.
+  cvc::nav::world_grid ford = g;
+  for (float &d : ford.water_depth)
+    d = d > 0.0f ? 0.2f : d;
+  bool in_ford = false;
+  for (const spawn_point &p :
+       open_ground_spawn_points(ford, 40.0, 0.0, 8, 4.0, 2.0, 0.3, 0.6, 100.0))
+    in_ford = in_ford || p.x >= 30.0;
+  EXPECT_TRUE(in_ford) << "0.2 m of water is under the 0.3 m ford depth";
+
+  // Nowhere free: nothing.
+  cvc::nav::world_grid shut = g;
+  std::fill(shut.occupancy.begin(), shut.occupancy.end(), std::uint8_t{1});
+  EXPECT_TRUE(open_ground_spawn_points(shut, 0.0, 0.0, 8, 4.0, 2.0, 0.3, 0.6, 100.0).empty());
+}
+
 TEST(AriadneWorldBoats, SpawnsKeepCarsOutOfTheLakeAndBoatsInIt) {
   REQUIRE_YAML();
   if (!jolt())
@@ -9621,7 +9690,10 @@ TEST(AriadneOneWorld, GettingInIsAskedForInTheRoomAndRuledOn) {
   std::string why;
   ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
   const std::string room = "garage";
-  conference::room_join(app, room, "ann"); // the first joiner stands at (4, 0)
+  spawn_rules at_four; // where the joiner starts: beside the close humvee
+  at_four.points.push_back({4.0, 0.0, 0.0, -1, "avatar", ""});
+  h.set_avatar_spawns(at_four);
+  conference::room_join(app, room, "ann"); // so the first joiner stands at (4, 0)
   const auto pump = [&](int frames) {
     for (int i = 0; i < frames; ++i)
       server_pump(h, app, room, 1.0 / 60.0);
@@ -9692,7 +9764,10 @@ TEST(AriadneOneWorld, AnAvatarCanBeAVehicle) {
   racer.vehicle = "humvee";
   h.set_archetypes({person, racer});
   const std::string room = "garage";
-  conference::room_join(app, room, "ann"); // the first joiner stands at (4, 0)
+  spawn_rules at_four; // where the joiner starts: beside the close humvee
+  at_four.points.push_back({4.0, 0.0, 0.0, -1, "avatar", ""});
+  h.set_avatar_spawns(at_four);
+  conference::room_join(app, room, "ann"); // so the first joiner stands at (4, 0)
   const auto pump = [&](int frames) {
     for (int i = 0; i < frames; ++i)
       server_pump(h, app, room, 1.0 / 60.0);
@@ -10922,6 +10997,150 @@ TEST(AriadneOneWorld, AWorldSwitchEndsADriveAndRespawnsTheDriver) {
   EXPECT_NEAR(at.x, 10.0, 0.5) << "at the spawn point";
   EXPECT_NEAR(at.y, 20.0, 0.5);
   EXPECT_NEAR(at.z, 2.0, 0.2) << "on the deck";
+}
+
+// A world that names no avatar spawns (ARISRV_SCENES SC1): the server reads them off its ground.
+// Three joiners on a generated world with buildings, trees and rocks each stand on the terrain on
+// a spot of their own near the middle, not on a building or a tree.
+TEST(AriadneOneWorld, JoinersWithNoSpawnPointsStandOnOpenGround) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  w->sync(&warnings);
+  const std::shared_ptr<const cvc::world::generated_world> gw = w->generated_world("world");
+  ASSERT_NE(gw, nullptr);
+  const std::shared_ptr<const cvc::height_field> terrain = gw->geometry().terrain();
+  ASSERT_NE(terrain, nullptr);
+  const std::shared_ptr<const cvc::nav::world_grid> grid = w->grid("world", 2.0);
+  ASSERT_NE(grid, nullptr);
+
+  holon h(holon_role::server, one_world_holon());
+  std::string why;
+  ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
+  const std::vector<std::string> pids{"ann", "bob", "cy"};
+  for (const std::string &pid : pids)
+    h.add_participant(pid, false, h.spawn_for(pid));
+  for (int i = 0; i < 120; ++i)
+    h.advance(1.0 / 60.0);
+  std::vector<cvc::physics::vec3> at;
+  for (const std::string &pid : pids) {
+    at.push_back(h.state(pid).position);
+    const cvc::physics::vec3 &p = at.back();
+    const double ground = terrain->height(p.x, p.y);
+    std::printf("  %s: (%.1f, %.1f, %.2f), the terrain there at z %.2f\n", pid.c_str(), p.x, p.y,
+                p.z, ground);
+    SCOPED_TRACE(pid);
+    EXPECT_NEAR(p.z, ground, 0.3) << "standing on the terrain";
+    EXPECT_FALSE(grid->occupied(p.x, p.y)) << "not on anything the grid blocks";
+    EXPECT_LT(std::hypot(p.x, p.y), 60.0) << "near the middle";
+  }
+  for (std::size_t i = 0; i < at.size(); ++i)
+    for (std::size_t j = 0; j < i; ++j)
+      EXPECT_GT(std::hypot(at[i].x - at[j].x, at[i].y - at[j].y), 3.0)
+          << pids[i] << " and " << pids[j] << " on spots of their own";
+}
+
+// Austin (ARISRV_SCENES SC1), on the real bundle when one is at hand:
+// CVC_CITY_BUNDLE=<.../share/cvc-scenes/austin_south>. Someone joins while the city is still
+// loading, as on a relay that decodes it in the background; when it is in, they respawn on its
+// open ground, and a second joiner starts there too. Both stand on the terrain near the middle,
+// off every building. The old ring's spots round the origin are printed for comparison.
+TEST(AriadneOneWorld, AustinJoinersStandOnOpenGround) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const char *dir = std::getenv("CVC_CITY_BUNDLE");
+  if (!dir || !*dir)
+    GTEST_SKIP() << "set CVC_CITY_BUNDLE to a city bundle directory to run this";
+  cvc::app app;
+  LoadResult r = load_string(app, R"(
+scene:
+  physics: {}
+  nodes:
+    - node: city
+      source: { data: city }
+      body: {}
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  w->sync(&warnings);
+  holon h(holon_role::server, one_world_holon());
+  std::string why;
+  ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
+
+  // Before the city: nothing to stand on, so the ring.
+  const cvc::physics::body_state early = h.spawn_for("early");
+  h.add_participant("early", false, early);
+  for (int i = 0; i < 10; ++i)
+    h.advance(1.0 / 60.0);
+
+  using clk = std::chrono::steady_clock;
+  const auto t0 = clk::now();
+  const cvc::world::city_bundle city = cvc::world::load_city_bundle(app, dir);
+  ASSERT_TRUE(city.buildings_loaded) << city.buildings_error;
+  const std::shared_ptr<const cvc::height_field> terrain = city.geometry.terrain();
+  ASSERT_NE(terrain, nullptr);
+  cvc::state &root = cvc::state::instance(app);
+  root("data.city.world")
+      .data(std::shared_ptr<const cvc::world::world_geometry>(
+          std::make_shared<cvc::world::world_geometry>(city.geometry)));
+  root("data.city.rev").value("1");
+  root("data.city.status").value("ready");
+  const auto t1 = clk::now();
+  const std::uint64_t rev = w->ground_rev();
+  for (int i = 0; i < 3; ++i)
+    h.advance(1.0 / 60.0); // the city's bodies go in; everyone respawns on them
+  const auto t2 = clk::now();
+  ASSERT_FALSE(w->bodies_of("city").empty());
+  EXPECT_GT(w->ground_rev(), rev) << "the city's ground went in";
+
+  const cvc::physics::body_state late = h.spawn_for("late");
+  h.add_participant("late", false, late);
+  for (int i = 0; i < 120; ++i)
+    h.advance(1.0 / 60.0);
+  const auto ms = [](clk::duration d) {
+    return std::chrono::duration<double, std::milli>(d).count();
+  };
+  std::printf("  the bundle loaded in %.0f ms; its bodies and everyone's respawn took %.0f ms\n",
+              ms(t1 - t0), ms(t2 - t1));
+
+  const std::shared_ptr<const cvc::nav::world_grid> grid = w->grid("city", 2.0);
+  ASSERT_NE(grid, nullptr);
+  std::vector<cvc::physics::vec3> at;
+  for (const char *pid : {"early", "late"}) {
+    at.push_back(h.state(pid).position);
+    const cvc::physics::vec3 &p = at.back();
+    const double ground = terrain->height(p.x, p.y);
+    std::printf("  %s stands at (%.1f, %.1f, %.2f); Austin's terrain there is at z %.2f\n", pid,
+                p.x, p.y, p.z, ground);
+    SCOPED_TRACE(pid);
+    ASSERT_TRUE(std::isfinite(ground));
+    EXPECT_NEAR(p.z, ground, 0.3) << "standing on Austin's ground";
+    EXPECT_FALSE(grid->occupied(p.x, p.y)) << "off every building";
+    EXPECT_LT(std::hypot(p.x, p.y), 300.0) << "near the middle";
+  }
+  EXPECT_GT(std::hypot(at[0].x - at[1].x, at[0].y - at[1].y), 3.0) << "spots of their own";
+
+  // The old ring: 4 m round the origin, dropped on the first static surface there.
+  for (int k = 0; k < 4; ++k) {
+    const double a = 2.39996322972865332 * k;
+    const double x = 4.0 * std::cos(a), y = 4.0 * std::sin(a);
+    const std::optional<cvc::physics::ray_hit> hit =
+        w->world().raycast({x, y, 1.0e4}, {x, y, -1.0e5});
+    const double ground = terrain->height(x, y);
+    std::printf("  the old ring's spot %d at (%.1f, %.1f): first surface down z %.2f, terrain "
+                "z %.2f%s\n",
+                k, x, y, hit ? hit->point.z : std::nan(""), ground,
+                hit && hit->point.z > ground + 1.0 ? " (something over the ground)" : "");
+  }
 }
 
 // A lab joined to a relay that runs the same generated_world node (ARIADNE_WORLDS section 18.8,

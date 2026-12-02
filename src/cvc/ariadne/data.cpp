@@ -29,6 +29,8 @@
 #include <cvc/image/image_decode.h> // a city's satellite.png, from its bytes
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h> // read_model_from_memory
+#include <cvc/mol/f2d_io.h>
+#include <cvc/mol/molecule.h>
 #include <cvc/net/http_client.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
@@ -309,6 +311,61 @@ void decode_contours(DataDecode &d) {
   d.out("contours").data(boost::any(std::shared_ptr<const cvc::contour_stack>(std::move(stack))));
 }
 
+// A molecule (cvc/mol/molecule.h), at `molecule`: a .pdb, .ent, .pqr or .xyzr file read from its
+// bytes, any other through the app's molecule handlers (molecule_handlers), with the readers'
+// defaults (the first model, hetero atoms, water and hydrogens all kept). Its value is the atom
+// count.
+void decode_molecule(DataDecode &d) {
+  const auto &f = only_file(d);
+  const std::string ext = extension(f.path);
+  cvc::mol::molecule m;
+  if (ext == ".pdb" || ext == ".ent" || ext == ".pdb1" || ext == ".pqr" || ext == ".xyzr") {
+    std::istringstream in(*f.bytes);
+    if (ext == ".pqr")
+      m = cvc::mol::read_pqr(in, {}, f.path);
+    else if (ext == ".xyzr")
+      m = cvc::mol::read_xyzr(in, f.path);
+    else
+      m = cvc::mol::read_pdb(in, {}, f.path);
+  } else {
+    temp_dir tmp;
+    m = cvc::mol::read_molecule(d.app, tmp.put(basename(f.path), *f.bytes));
+  }
+  if (m.empty())
+    fail(f.path + " holds no atoms");
+  d.out("molecule").value(std::to_string(m.atoms.size()));
+  d.out("molecule").data(boost::any(std::make_shared<const cvc::mol::molecule>(std::move(m))));
+}
+
+// F2Dock's input (cvc/mol/f2d.h, f2d_io.h), at `f2d`: a .f2d file read from its bytes, any other
+// through the app's F2D handlers. Its value is the record count.
+void decode_f2d(DataDecode &d) {
+  const auto &f = only_file(d);
+  cvc::mol::f2d_molecule r;
+  if (extension(f.path) == ".f2d") {
+    std::istringstream in(*f.bytes);
+    r = cvc::mol::read_f2d(in, f.path);
+  } else {
+    temp_dir tmp;
+    r = cvc::mol::read_f2d(d.app, tmp.put(basename(f.path), *f.bytes));
+  }
+  if (r.size() == 0)
+    fail(f.path + " holds no F2D records");
+  d.out("f2d").value(std::to_string(r.size()));
+  d.out("f2d").data(boost::any(std::make_shared<const cvc::mol::f2d_molecule>(std::move(r))));
+}
+
+// TexMol's points (cvc/mol/f2d_io.h), at `points`: the file read from its bytes as TexMol's points
+// file, whatever its extension (.xyz is also other software's, so it names no decoder by itself).
+// Its value is the point count.
+void decode_f2d_points(DataDecode &d) {
+  const auto &f = only_file(d);
+  std::istringstream in(*f.bytes);
+  cvc::mol::f2d_points p = cvc::mol::read_f2d_points(in, f.path);
+  d.out("points").value(std::to_string(p.points.size()));
+  d.out("points").data(boost::any(std::make_shared<const cvc::mol::f2d_points>(std::move(p))));
+}
+
 // A volume grid session (cvc/volume/volume_grid.h's JSON), at `session`.
 void decode_volume_grid_session(DataDecode &d) {
   const auto &f = only_file(d);
@@ -433,6 +490,9 @@ struct decoder_table {
       {"point_classes", decode_point_classes},
       {"volume_grid_session", decode_volume_grid_session},
       {"contours", decode_contours},
+      {"molecule", decode_molecule},
+      {"f2d", decode_f2d},
+      {"f2d_points", decode_f2d_points},
   };
 };
 
@@ -488,8 +548,12 @@ std::string default_decoder(bool many, const std::string &name) {
       return "volume";
   if (ext == ".vgr")
     return "point_classes";
+  if (ext == ".pdb" || ext == ".ent" || ext == ".pdb1" || ext == ".pqr" || ext == ".xyzr")
+    return "molecule";
   if (ext == ".ser" || ext == ".contour" || ext == ".cvcc")
     return "contours";
+  if (ext == ".f2d")
+    return "f2d";
   return "bytes";
 }
 
@@ -568,6 +632,40 @@ std::string encode_contours(const DataEncode &e) {
   return read_whole(p);
 }
 
+// A molecule in the format FILE's extension names (.pdb, .ent, .pqr or .xyzr: the app's molecule
+// writers, cvc/mol/molecule.h).
+std::string encode_molecule(const DataEncode &e) {
+  const std::shared_ptr<const cvc::mol::molecule> m = held<cvc::mol::molecule>(e.payload);
+  if (!m)
+    fail("molecule: the data are not a molecule");
+  temp_dir tmp;
+  const std::string p = tmp.path() + "/" + basename(e.file);
+  cvc::mol::write_molecule(e.app, *m, p);
+  return read_whole(p);
+}
+
+// F2Dock's input in the format FILE's extension names (.f2d: the app's F2D writers,
+// cvc/mol/f2d_io.h).
+std::string encode_f2d(const DataEncode &e) {
+  const std::shared_ptr<const cvc::mol::f2d_molecule> f = held<cvc::mol::f2d_molecule>(e.payload);
+  if (!f)
+    fail("f2d: the data are not F2D records");
+  temp_dir tmp;
+  const std::string p = tmp.path() + "/" + basename(e.file);
+  cvc::mol::write_f2d(e.app, *f, p);
+  return read_whole(p);
+}
+
+// Points as TexMol's points file, whatever the file's extension.
+std::string encode_f2d_points(const DataEncode &e) {
+  const std::shared_ptr<const cvc::mol::f2d_points> p = held<cvc::mol::f2d_points>(e.payload);
+  if (!p)
+    fail("f2d_points: the data are not F2D points");
+  std::ostringstream out;
+  cvc::mol::write_f2d_points(out, *p);
+  return out.str();
+}
+
 std::string encode_volume_grid_session(const DataEncode &e) {
   const std::shared_ptr<const cvc::volume_grid_session> s =
       held<cvc::volume_grid_session>(e.payload);
@@ -586,6 +684,9 @@ struct encoder_table {
       {"point_classes", encode_point_classes},
       {"volume_grid_session", encode_volume_grid_session},
       {"contours", encode_contours},
+      {"molecule", encode_molecule},
+      {"f2d", encode_f2d},
+      {"f2d_points", encode_f2d_points},
   };
 };
 
@@ -1011,6 +1112,12 @@ std::string default_data_encoder(const boost::any &payload) {
     return "volume_grid_session";
   if (held<cvc::contour_stack>(payload))
     return "contours";
+  if (held<cvc::mol::molecule>(payload))
+    return "molecule";
+  if (held<cvc::mol::f2d_molecule>(payload))
+    return "f2d";
+  if (held<cvc::mol::f2d_points>(payload))
+    return "f2d_points";
   if (boost::any_cast<DataBytes>(&payload) || boost::any_cast<std::string>(&payload))
     return "bytes";
   return std::string();

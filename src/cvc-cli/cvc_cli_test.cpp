@@ -42,6 +42,7 @@
 #include <cvc/ph/se2_train.h>
 #include <cvc/physics/scrub_plant.h>
 #include <cvc/state/state.h>
+#include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
 // The DICOM and MAT-file writers volume_dicom_mat_test uses, for the import tests.
@@ -1610,6 +1611,56 @@ TEST_F(CvcCliTest, GdtvFilterVolume) {
   EXPECT_TRUE(fs::exists(out));
 }
 
+// `cvc filter`: the filter jobs (cvc/volume/volume_filter.h, VOLROVER-TEXMOL-APPS-ROADMAP.md V0),
+// flags from the parameter table, voxel for voxel the legacy commands' (compare exits 0 only on an
+// exact match), and a bad parameter refused naming it.
+TEST_F(CvcCliTest, FilterHelpListsTheTablesFlags) {
+  auto r = cvc("filter --help");
+  EXPECT_EQ(0, r.exit_code);
+  for (const char *flag :
+       {"--filter", "--radiometric-sigma", "--contrast-resistor", "--anisotropic-iterations",
+        "--gdtv-exponent", "--gdtv-lambda", "--gdtv-iterations", "--gdtv-neighbours", "--seconds"})
+    EXPECT_NE(std::string::npos, r.output.find(flag)) << flag;
+}
+
+TEST_F(CvcCliTest, FilterMatchesTheLegacyCommands) {
+  struct pair_case {
+    const char *name, *job, *legacy;
+  };
+  // gdtv: --gdtv-exponent p is the legacy --q 2 - p, as VolumeRover2's dialog passes it.
+  const pair_case cases[] = {
+      {"contrast", "--filter contrast --contrast-resistor 0.9", "contrast --resistor 0.9"},
+      {"anisotropic", "--filter anisotropic --anisotropic-iterations 2", "anisotropic -n 2"},
+      {"gdtv", "--filter gdtv --gdtv-exponent 0.5 --gdtv-lambda 0.3 --gdtv-iterations 2",
+       "gdtv --q 1.5 --lambda 0.3 -n 2 --neighbours 0"},
+      {"gdtv26", "--filter gdtv --gdtv-exponent 1 --gdtv-lambda 0.01 --gdtv-neighbours twenty_six",
+       "gdtv --q 1 --lambda 0.01 -n 1 --neighbours 1"},
+  };
+  for (const pair_case &c : cases) {
+    SCOPED_TRACE(c.name);
+    const std::string job = path(std::string("filter_") + c.name + ".rawiv");
+    const std::string legacy = path(std::string("legacy_") + c.name + ".rawiv");
+    auto r = cvc("filter " + test_vol + " " + job + " " + c.job);
+    ASSERT_EQ(0, r.exit_code) << r.output;
+    EXPECT_NE(std::string::npos, r.output.find("Wrote")) << r.output;
+    r = cvc(std::string(c.legacy) + " " + test_vol + " " + legacy);
+    ASSERT_EQ(0, r.exit_code) << r.output;
+    r = cvc("compare -i " + job + " " + legacy);
+    EXPECT_EQ(0, r.exit_code) << r.output;
+  }
+}
+
+TEST_F(CvcCliTest, FilterRefusesABadParameter) {
+  std::string out = path("filter_bad.rawiv");
+  auto r = cvc("filter " + test_vol + " " + out + " --filter contrast --contrast-resistor 2");
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("contrast.resistor")) << r.output;
+  r = cvc("filter " + test_vol + " " + out + " --filter sharpen");
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("filter")) << r.output;
+  EXPECT_FALSE(fs::exists(out));
+}
+
 // ===========================================================================
 // Rotate command (single angle and multi-rotation series)
 // ===========================================================================
@@ -1763,6 +1814,52 @@ TEST_F(CvcCliTest, ImportDicomSeriesAndAMatMaskOnItsGrid) {
   r = cvc("import " + sq(mat) + " --variable Nope -o " + sq(mask));
   EXPECT_NE(0, r.exit_code);
   EXPECT_NE(std::string::npos, r.output.find("Mask")) << r.output; // the names it has
+}
+
+// materials: EM material classes of a volume, CT roles from its HU values (material_classes.h).
+TEST_F(CvcCliTest, MaterialsClassifiesACtVolumeWithRoles) {
+  cvc::app ctx;
+  const unsigned n = 10;
+  const double means[] = {-1000.0, -800.0, 40.0, 300.0};
+  cvc::volume v(ctx, cvc::dimension(4 * n, n, n), cvc::Float,
+                cvc::bounding_box(0, 0, 0, 4 * n - 1, n - 1, n - 1));
+  unsigned seed = 1;
+  for (unsigned z = 0; z < n; ++z)
+    for (unsigned y = 0; y < n; ++y)
+      for (unsigned x = 0; x < 4 * n; ++x) {
+        seed = seed * 1103515245u + 12345u; // a little noise, the same on every platform
+        v(x, y, z, means[x / n] + double(int(seed >> 16) % 41 - 20));
+      }
+  const std::string in = path("ct.rawiv"), labels = path("labels.rawiv"), json = path("m.json"),
+                    roles = path("roles.rawiv");
+  v.write(in);
+  auto r = cvc("materials " + sq(in) + " " + sq(labels) + " --json " + sq(json) +
+               " --role-labels " + sq(roles));
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("roles ct")) << r.output;
+  for (const char *role : {"air", "lung", "soft_tissue", "contrast"})
+    EXPECT_NE(std::string::npos, r.output.find(role)) << role << "\n" << r.output;
+  const cvc::volume l(ctx, labels);
+  EXPECT_EQ(l.voxelType(), cvc::UChar);
+  EXPECT_EQ(l.XDim(), 4u * n);
+  // The role labels: role indices, 0 air at the left .. 5 contrast at the right.
+  const cvc::volume rl(ctx, roles);
+  EXPECT_EQ(rl.voxelType(), cvc::UChar);
+  EXPECT_EQ(rl(0, n / 2, n / 2), 0.0);
+  EXPECT_EQ(rl(4 * n - 1, n / 2, n / 2), double(cvc::material_role_index("contrast")));
+  const std::string js = slurp(json);
+  EXPECT_NE(std::string::npos, js.find("\"role_ranges\"")) << js;
+  EXPECT_NE(std::string::npos, js.find("\"contrast\"")) << js;
+
+  r = cvc("materials " + sq(in) + " --classes 2 --roles none");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("2 materials")) << r.output;
+  r = cvc("materials " + sq(in) + " --roles none --role-labels " + sq(roles));
+  EXPECT_NE(0, r.exit_code); // no roles to write
+  EXPECT_NE(std::string::npos, r.output.find("CT roles")) << r.output;
+  r = cvc("materials " + sq(in) + " --bins 4");
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("bins")) << r.output;
 }
 
 TEST_F(CvcCliTest, RgbaMergeVolumes) {
@@ -2878,6 +2975,153 @@ TEST_F(CvcCliTest, SkeletonOfAPlaneFails) {
   auto bad = cvc("skeleton \"" + in + "\" -o \"" + path("p.rawc") + "\" --threshold 5");
   EXPECT_NE(0, bad.exit_code);
   EXPECT_NE(std::string::npos, bad.output.find("threshold")) << bad.output;
+}
+
+// ===========================================================================
+// cvc mol-info, mol-convert, mol-view, mol-blur (the TexMol ports' cvc::mol; ports plan T12)
+// ===========================================================================
+
+// Three alanines, a helix over the first two, in PDB v3.3's columns.
+static void write_tripeptide(const std::string &file) {
+  std::ofstream f(file);
+  f << "HEADER    TEST PEPTIDE                            28-NOV-26   9MOL              \n"
+       "HELIX    1   1 ALA A    1  ALA A    2  1                                   2    \n";
+  const double x0[3] = {0.0, 3.8, 7.6};
+  int serial = 1;
+  char b[96];
+  for (int r = 0; r < 3; ++r) {
+    const double x = x0[r];
+    const struct {
+      const char *name, *el;
+      double dx, dy;
+    } atoms[] = {{" N  ", "N", -1.0, 0.8},
+                 {" CA ", "C", 0.0, 0.0},
+                 {" C  ", "C", 1.2, 0.6},
+                 {" O  ", "O", 1.4, 1.8}};
+    for (const auto &a : atoms) {
+      std::snprintf(b, sizeof b,
+                    "ATOM  %5d %s ALA A%4d    %8.3f%8.3f%8.3f  1.00 10.00          %2s", serial++,
+                    a.name, r + 1, x + a.dx, a.dy, 0.0, a.el);
+      f << b << "\n";
+    }
+  }
+  f << "END\n";
+}
+
+TEST_F(CvcCliTest, MolInfo) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  auto r = cvc("mol-info \"" + in + "\" --tree --torsions");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("entry:      9MOL")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("atoms:      12 (0 hetero)")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("1 helices")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("collection 1")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("helix 2")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("A 1 ALA amino_acid - ")) << r.output; // no phi
+  auto help = cvc("mol-info --help");
+  EXPECT_EQ(0, help.exit_code);
+  EXPECT_NE(std::string::npos, help.output.find("--hydrogens")) << help.output;
+  auto missing = cvc("mol-info \"" + path("none.pdb") + "\"");
+  EXPECT_NE(0, missing.exit_code);
+  EXPECT_NE(std::string::npos, missing.output.find("can't open")) << missing.output;
+}
+
+TEST_F(CvcCliTest, MolConvertReadsBack) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  for (const char *ext : {".xyzr", ".pqr", ".pts", ".pdb"}) {
+    const std::string out = path(std::string("back") + ext);
+    auto r = cvc("mol-convert \"" + in + "\" \"" + out + "\"");
+    ASSERT_EQ(0, r.exit_code) << ext << ": " << r.output;
+    EXPECT_NE(std::string::npos, r.output.find("Wrote 12 atoms")) << r.output;
+    auto info = cvc("mol-info \"" + out + "\"");
+    ASSERT_EQ(0, info.exit_code) << info.output;
+    EXPECT_NE(std::string::npos, info.output.find("atoms:      12")) << ext << ": " << info.output;
+  }
+  auto bad = cvc("mol-convert \"" + in + "\" \"" + path("x.mol2") + "\"");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("no writer")) << bad.output;
+}
+
+TEST_F(CvcCliTest, MolViewWritesAMesh) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  for (const char *style : {"cartoon", "ball_and_stick", "spacefill"}) {
+    const std::string out = path(std::string("v_") + style + ".rawc");
+    auto r = cvc("mol-view \"" + in + "\" \"" + out + "\" --style " + style + " --sphere-detail 0");
+    ASSERT_EQ(0, r.exit_code) << style << ": " << r.output;
+    EXPECT_NE(std::string::npos, r.output.find("triangles")) << r.output;
+    EXPECT_TRUE(fs::exists(out));
+    EXPECT_GT(fs::file_size(out), 0u);
+  }
+  auto bad = cvc("mol-view \"" + in + "\" \"" + path("v.rawc") + "\" --style ribbons");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("style")) << bad.output;
+}
+
+TEST_F(CvcCliTest, MolBlurWritesADensity) {
+  const std::string in = path("pep.pdb"), out = path("pep.rawiv");
+  write_tripeptide(in);
+  auto r = cvc("mol-blur \"" + in + "\" \"" + out + "\" --resolution 1 --blobbiness -0.5");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("density of 12 atoms")) << r.output;
+  auto info = cvc("info \"" + out + "\"");
+  EXPECT_EQ(0, info.exit_code) << info.output;
+  auto bad = cvc("mol-blur \"" + in + "\" \"" + out + "\" --blobbiness 1");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("blobbiness")) << bad.output;
+}
+
+// T1 part 2: F2Dock's input file.
+TEST_F(CvcCliTest, MolF2dWritesTheF2dAndItsPqr) {
+  const std::string in = path("pep.pdb"), pts = path("pep.xyz");
+  write_tripeptide(in);
+  {
+    std::ofstream o(pts);
+    o << "1\nE 9.0 9.0 9.0 0.0\n";
+  }
+  auto r = cvc("mol-f2d \"" + in + "\" \"" + pts + "\" \"" + path("pep.f2d") + "\"");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  std::ifstream f2d(path("pep.f2d")), pqr(path("pep_f2d.pqr"));
+  EXPECT_TRUE(f2d.good() && pqr.good());
+  std::string line;
+  std::getline(f2d, line);
+  EXPECT_EQ(line.rfind("HETATM", 0), 0u) << line; // no atom marked: the skin atom alone
+  std::getline(pqr, line); // the records as a molecule, libcvc's PQR: the skin atom, chain 9
+  EXPECT_NE(line.find("HOH 9"), std::string::npos) << line;
+  auto bad =
+      cvc("mol-f2d \"" + in + "\" \"" + pts + "\" \"" + path("b.f2d") + "\" --role bystander");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("role")) << bad.output;
+}
+
+// T1 part 2: the SES field.
+TEST_F(CvcCliTest, MolSesWritesAField) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  auto r = cvc("mol-ses \"" + in + "\" \"" + path("s.rawiv") + "\" --dims 20,20,20");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("SES field of 12 atoms")) << r.output;
+  auto bad = cvc("mol-ses \"" + in + "\" \"" + path("b.rawiv") + "\" --probe-radius=-1");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("probe")) << bad.output;
+}
+
+// T1 part 2: what the blobs carry, and a coloured map's four variables.
+TEST_F(CvcCliTest, MolBlurFunctionsAndColour) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  auto q = cvc("mol-blur \"" + in + "\" \"" + path("q.rawiv") + "\" --function charge");
+  ASSERT_EQ(0, q.exit_code) << q.output;
+  auto c = cvc("mol-blur \"" + in + "\" \"" + path("c.rawv") + "\" --color-by element");
+  ASSERT_EQ(0, c.exit_code) << c.output;
+  EXPECT_NE(std::string::npos, c.output.find("coloured by element")) << c.output;
+  auto info = cvc("info \"" + path("c.rawv") + "\"");
+  EXPECT_EQ(0, info.exit_code) << info.output;
+  auto bad = cvc("mol-blur \"" + in + "\" \"" + path("b.rawiv") + "\" --function vibes");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("function")) << bad.output;
 }
 
 // ===========================================================================

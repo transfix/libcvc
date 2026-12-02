@@ -456,6 +456,10 @@ void register_scene_node_type(cvc::app &app, const std::string &type, NodeRealiz
 // Whether `app` has a realizer for a custom scene node `type` (test/introspection).
 bool has_scene_node_type(cvc::app &app, const std::string &type);
 
+// Every custom scene node type `app` has a realizer for, sorted (test/introspection: each
+// bundled one has its schema entry, docs/ARIADNE.md §14.5).
+std::vector<std::string> scene_node_types(cvc::app &app);
+
 // --- the built-in source readers, for custom realizers -----------------------
 //
 // A custom node type that shows a mesh or a volume reads its `source:` exactly like the built-in

@@ -26,6 +26,7 @@
 // processing commands into a single tool with subcommands.
 
 #include <algorithm>
+#include <array>
 #include <boost/filesystem.hpp>
 #include <boost/format.hpp>
 #include <boost/lexical_cast.hpp>
@@ -51,6 +52,14 @@
 #include <cvc/geometry/tight_cocone_params.h>
 #include <cvc/geometry/tiler.h>
 #include <cvc/geometry/tiler_params.h>
+#include <cvc/mol/blur.h>
+#include <cvc/mol/f2d.h>
+#include <cvc/mol/f2d_io.h>
+#include <cvc/mol/groups.h>
+#include <cvc/mol/molecule.h>
+#include <cvc/mol/ses.h>
+#include <cvc/mol/torsions.h>
+#include <cvc/mol/view.h>
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/nav_panels.h>
 #include <cvc/nav/nav_scrub.h>
@@ -74,6 +83,7 @@
 #include <cvc/utility/utility.h>
 #include <cvc/volume/dicom.h>
 #include <cvc/volume/mat_file.h>
+#include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/seed_generators.h>
 #include <cvc/volume/seed_generators_params.h>
@@ -82,6 +92,7 @@
 #include <cvc/volume/volume.h>
 #include <cvc/volume/volume_file_info.h>
 #include <cvc/volume/volume_file_io.h>
+#include <cvc/volume/volume_filter.h>
 #include <cvc/volume/volume_ops.h>
 #include <filesystem>
 #include <fstream>
@@ -1037,6 +1048,312 @@ static std::vector<std::string> tile_legacy_flags(int argc, char **argv,
   return out;
 }
 
+// ── Molecules (cvc::mol; the TexMol ports) ──────────────────────────────────────────────────────
+
+// A molecule's file, read with the read flags (cvc::molecule_read_params' table).
+static cvc::mol::molecule read_molecule_arg(cvc::app &app, const po::variables_map &vm,
+                                            const char *cmd) {
+  const cvc::param_result<cvc::mol::molecule_read_params> pr =
+      cvc::params_from_options<cvc::mol::molecule_read_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error(std::string("cvc ") + cmd + ": " + pr.message());
+  return cvc::mol::read_molecule(app, vm["input"].as<std::string>(), pr.value);
+}
+
+static std::string degrees(double radians) {
+  if (std::isnan(radians))
+    return "-";
+  std::ostringstream s;
+  s << std::fixed << std::setprecision(1) << radians * 180.0 / 3.14159265358979323846;
+  return s.str();
+}
+
+static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-info - what a molecule file holds (PDB, PQR, XYZR, PTS)\n\n"
+      "Prints the entry, its atoms, models, chains, residues and secondary structures, and its "
+      "bounds. --tree prints TexMol's PDBParser group tree (cvc::mol::build_group_tree); "
+      "--torsions each residue's torsion angles in degrees (cvc::mol::torsions).\n\n"
+      "Example:\n"
+      "  cvc mol-info 1grl.pdb --torsions\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")(
+      "tree", po::bool_switch(), "print the group tree")("torsions", po::bool_switch(),
+                                                         "print each residue's torsion angles");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-info");
+  std::size_t residues = 0, hetero = 0, helices = 0, sheets = 0, turns = 0;
+  const cvc::mol::atom *last = nullptr;
+  for (const cvc::mol::atom &a : m.atoms) {
+    if (!last || last->model != a.model || last->chain != a.chain ||
+        last->residue_seq != a.residue_seq || last->insertion != a.insertion)
+      ++residues;
+    last = &a;
+    hetero += a.hetero ? 1 : 0;
+  }
+  for (const cvc::mol::secondary_structure &s : m.structures) {
+    helices += s.type == cvc::mol::secondary_structure::kind::helix ? 1 : 0;
+    sheets += s.type == cvc::mol::secondary_structure::kind::sheet ? 1 : 0;
+    turns += s.type == cvc::mol::secondary_structure::kind::turn ? 1 : 0;
+  }
+  std::string chains;
+  for (char c : cvc::mol::chain_ids(m))
+    chains += chains.empty() ? std::string(1, c == ' ' ? '_' : c)
+                             : std::string(" ") + (c == ' ' ? '_' : c);
+  const std::array<double, 6> b = m.bounds();
+  std::cout << "entry:      " << (m.id.empty() ? "-" : m.id) << "\n";
+  if (!m.title.empty())
+    std::cout << "title:      " << m.title << "\n";
+  std::cout << "atoms:      " << m.atoms.size() << " (" << hetero << " hetero)\n"
+            << "models:     " << m.models << "\n"
+            << "chains:     " << chains << "\n"
+            << "residues:   " << residues << "\n"
+            << "structures: " << helices << " helices, " << sheets << " sheet strands, " << turns
+            << " turns\n"
+            << "bounds:     " << b[0] << " " << b[1] << " " << b[2] << " - " << b[3] << " " << b[4]
+            << " " << b[5] << "\n";
+  if (vm["tree"].as<bool>())
+    std::cout << cvc::mol::describe(cvc::mol::build_group_tree(m));
+  if (vm["torsions"].as<bool>()) {
+    std::cout << "chain seq residue kind phi psi omega\n";
+    for (const cvc::mol::residue_torsions &r : cvc::mol::torsions(m)) {
+      const char *kind = r.type == cvc::mol::residue_torsions::kind::amino_acid   ? "amino_acid"
+                         : r.type == cvc::mol::residue_torsions::kind::nucleotide ? "nucleotide"
+                                                                                  : "other";
+      std::cout << (r.chain == ' ' ? '_' : r.chain) << " " << r.residue_seq
+                << (r.insertion == ' ' ? std::string() : std::string(1, r.insertion)) << " "
+                << (r.residue.empty() ? "-" : r.residue) << " " << kind << " ";
+      if (r.type == cvc::mol::residue_torsions::kind::nucleotide)
+        std::cout << "alpha " << degrees(r.alpha) << " beta " << degrees(r.beta) << " gamma "
+                  << degrees(r.gamma) << " delta " << degrees(r.delta) << " epsilon "
+                  << degrees(r.epsilon) << " zeta " << degrees(r.zeta) << " chi " << degrees(r.chi)
+                  << "\n";
+      else
+        std::cout << degrees(r.phi) << " " << degrees(r.psi) << " " << degrees(r.omega) << "\n";
+    }
+  }
+  return 0;
+}
+
+static int cmd_mol_convert(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-convert - write a molecule in another format (PDB, PQR, XYZR, PTS), by the "
+      "output's extension\n\n"
+      "The read flags choose what is read (a model, hetero atoms, water, hydrogens) and the "
+      "radii a PDB file lacks (from TexMol's residue-atom table).\n\n"
+      "Example:\n"
+      "  cvc mol-convert 1grl.pdb 1grl.xyzr --hydrogens 0\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")(
+      "output,o", po::value<std::string>()->required(), "output molecule");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-convert");
+  const std::string out = vm["output"].as<std::string>();
+  cvc::mol::write_molecule(app, m, out);
+  std::cout << "Wrote " << m.atoms.size() << " atoms to " << out << "\n";
+  return 0;
+}
+
+static int cmd_mol_view(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-view - a molecule's view as a mesh (cvc::mol::build_view): its spheres "
+      "(tessellated), bond cylinders and cartoon, merged into one geometry with per-vertex "
+      "colours\n\n"
+      "The view flags are the molecule node's parameters (cvc::mol::view_params): --style "
+      "ball_and_stick | spacefill | sticks | cartoon, --color-by element | chain | residue | "
+      "b_factor | structure, and the sizes.\n\n"
+      "Example:\n"
+      "  cvc mol-view 1grl.pdb 1grl_cartoon.rawc --style cartoon --color-by structure\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule (read whole)")(
+      "output,o", po::value<std::string>()->required(), "output geometry");
+  cvc::add_param_options<cvc::mol::view_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  cvc::param_result<cvc::mol::view_params> pr = cvc::params_from_options<cvc::mol::view_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc mol-view: " + pr.message());
+  pr.value.sphere_mesh = true; // a file has no impostors
+  const cvc::mol::molecule m = cvc::mol::read_molecule(app, vm["input"].as<std::string>());
+  const cvc::mol::molecule_view v = cvc::mol::build_view(app, m, pr.value);
+  cvc::geometry g(app);
+  for (const cvc::geometry *part : {&v.spheres, &v.sticks, &v.cartoon})
+    if (part->num_points() > 0)
+      g.merge(*part);
+  if (g.num_tris() == 0)
+    throw std::runtime_error("cvc mol-view: the view draws nothing (" +
+                             std::to_string(v.atoms_drawn) + " atoms drawn)");
+  const std::string out = vm["output"].as<std::string>();
+  cvc::write_geometry(app, g, out);
+  std::cout << "Wrote " << g.num_tris() << " triangles (" << v.atoms_drawn << " atoms, "
+            << v.bonds.size() << " bonds, " << v.residues << " residues) to " << out << "\n";
+  return 0;
+}
+
+static int cmd_mol_blur(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-blur - a molecule's density as a volume (cvc::mol::blur, TexMol's GOABlur)\n\n"
+      "Each atom adds w exp(B (r^2/R^2 - 1)); --blobbiness is B (negative; nearer 0 blurs more), "
+      "--resolution the grid's spacing in Å, and --function what w is: 1 (electron_density), "
+      "the residue-atom table's atom_hydrophobicity or residue_hydrophobicity, or the atom's "
+      "charge. --color-by colours the grid by the atom giving each point the most and writes "
+      "four variables, red, green, blue and the density (a .rawv, as TexMol's coloured maps).\n\n"
+      "Examples:\n"
+      "  cvc mol-blur 1grl.pdb 1grl.rawiv --resolution 2 --blobbiness -0.5\n"
+      "  cvc mol-blur 1abc.pqr charge.rawiv --function charge\n"
+      "  cvc mol-blur 1grl.pdb 1grl.rawv --color-by chain\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")(
+      "output,o", po::value<std::string>()->required(), "output volume");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::blur_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::blur_params> pb =
+      cvc::params_from_options<cvc::mol::blur_params>(vm);
+  if (!pb.ok())
+    throw std::runtime_error("cvc mol-blur: " + pb.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-blur");
+  const std::string out = vm["output"].as<std::string>();
+  if (!pb.value.color_by.empty()) {
+    cvc::mol::colored_density d = cvc::mol::blur_with_colors(app, m, pb.value);
+    cvc::writeVolumeFile(app, {d.colors.red, d.colors.green, d.colors.blue, d.density}, out);
+    std::cout << "Wrote a " << d.density.XDim() << "x" << d.density.YDim() << "x"
+              << d.density.ZDim() << " density of " << m.atoms.size() << " atoms, coloured by "
+              << pb.value.color_by << ", to " << out << "\n";
+    return 0;
+  }
+  cvc::volume v = cvc::mol::blur(app, m, pb.value);
+  v.write(out);
+  std::cout << "Wrote a " << v.XDim() << "x" << v.YDim() << "x" << v.ZDim() << " density of "
+            << m.atoms.size() << " atoms to " << out << "\n";
+  return 0;
+}
+
+static int cmd_mol_ses(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-ses - a molecule's solvent-excluded surface as a distance field (cvc::mol::ses, "
+      "TexMol's SkinRegion2)\n\n"
+      "Each grid point holds -probe outside the solvent-accessible surface, 10 probe radii "
+      "inside an atom, and between, its distance to that surface: the isosurface at "
+      "--probe-radius is the SES. --color-by writes four variables, red, green, blue and the "
+      "field.\n\n"
+      "Examples:\n"
+      "  cvc mol-ses 1grl.pdb 1grl_ses.rawiv --dims 96,96,96\n"
+      "  cvc mol-ses 1grl.pdb 1grl_ses.rawv --color-by chain\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")(
+      "output,o", po::value<std::string>()->required(), "output volume");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::ses_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::ses_params> ps =
+      cvc::params_from_options<cvc::mol::ses_params>(vm);
+  if (!ps.ok())
+    throw std::runtime_error("cvc mol-ses: " + ps.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-ses");
+  const std::string out = vm["output"].as<std::string>();
+  cvc::mol::ses_stepper s(app, m, ps.value);
+  s.step(0);
+  cvc::volume field = s.take();
+  if (!ps.value.color_by.empty()) {
+    cvc::mol::blur_colors c = s.take_colors();
+    cvc::writeVolumeFile(app, {c.red, c.green, c.blue, field}, out);
+  } else {
+    field.write(out);
+  }
+  std::cout << "Wrote a " << field.XDim() << "x" << field.YDim() << "x" << field.ZDim()
+            << " SES field of " << m.atoms.size() << " atoms (probe " << ps.value.probe_radius
+            << " A) to " << out << "\n";
+  return 0;
+}
+
+static int cmd_mol_f2d(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-f2d - F2Dock's input file from a molecule and its points (cvc::mol::make_f2d, "
+      "TexMol's F2DGenerator)\n\n"
+      "The points file is TexMol's .xyz: a count, then I (an interior atom's centre) or E (a "
+      "skin point), x, y, z and a charge a line. Writes the .f2d and, as TexMol did, the records "
+      "as a PQR beside it (--pqr, else <points minus its extension>_f2d.pqr; any molecule format "
+      "by its extension).\n\n"
+      "Example:\n"
+      "  cvc mol-f2d receptor.pqr receptor.xyz receptor.f2d --role receptor --skin-radius 1.1\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule (a PQR file has the charges)")(
+      "points,p", po::value<std::string>()->required(), "TexMol's points file (.xyz)")(
+      "output,o", po::value<std::string>()->required(),
+      "output .f2d")("pqr", po::value<std::string>(), "the records' molecule file beside it");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::f2d_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("points", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::f2d_params> pf =
+      cvc::params_from_options<cvc::mol::f2d_params>(vm);
+  if (!pf.ok())
+    throw std::runtime_error("cvc mol-f2d: " + pf.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-f2d");
+  const std::string points_path = vm["points"].as<std::string>();
+  const cvc::mol::f2d_points points = cvc::mol::read_f2d_points(app, points_path);
+  const cvc::mol::f2d_molecule f = cvc::mol::make_f2d(m, points, pf.value);
+  const std::string out = vm["output"].as<std::string>();
+  const std::string pqr = vm.count("pqr") ? vm["pqr"].as<std::string>()
+                          : points_path.size() > 4
+                              ? points_path.substr(0, points_path.size() - 4) + "_f2d.pqr"
+                              : points_path + "_f2d.pqr";
+  cvc::mol::write_f2d(app, f, out);
+  cvc::mol::write_molecule(app, f.atoms, pqr);
+  std::cout << "Wrote " << out << " and " << pqr << " (" << f.size() << " records from "
+            << m.atoms.size() << " atoms and " << points.points.size() << " points)\n";
+  return 0;
+}
+
 static int cmd_tile(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
       "cvc tile - surfaces between the contours of a stack of slices (the VolumeRover "
@@ -1680,6 +1997,91 @@ static int cmd_import(cvc::app &app, int argc, char **argv) {
   std::cout << "Imported " << input << " -> " << output << ": " << out.XDim() << " x " << out.YDim()
             << " x " << out.ZDim() << " " << out.voxelTypeStr() << ", values " << out.min()
             << " .. " << out.max() << " (" << out.desc() << ")\n";
+  return 0;
+}
+
+// EM material classification (cvc/volume/material_classes.h): a labels volume, the classes'
+// Gaussians and roles printed as a table, and with --json all of it as one JSON object.
+static int cmd_materials(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc materials - classify a volume's materials by EM, each with a role from its values");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input volume")(
+      "output,o", po::value<std::string>(),
+      "output volume for the labels (UChar: each voxel's class)")(
+      "json", po::value<std::string>(), "write the classes, roles and histogram to this JSON file")(
+      "role-labels", po::value<std::string>(),
+      "with CT roles: write each voxel's role index (0 air .. 6 bone) to this volume");
+  cvc::add_param_options<cvc::material_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::material_params> pr =
+      cvc::params_from_options<cvc::material_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc materials: " + pr.message());
+
+  auto vol = std::make_shared<cvc::volume>(app);
+  vol->read(vm["input"].as<std::string>());
+  const cvc::material_classes m = cvc::classify_materials(*vol, pr.value);
+  std::cout << m.classes.size() << " materials (init " << m.init << ", " << m.iterations
+            << " EM steps" << (m.converged ? "" : ", not converged") << ")"
+            << (m.roles.empty() ? "" : ", roles " + m.roles) << "\n";
+  std::cout << std::setw(6) << "class" << std::setw(12) << "mean" << std::setw(10) << "sigma"
+            << std::setw(9) << "weight" << std::setw(24) << "likeliest" << std::setw(12) << "voxels"
+            << "  role\n";
+  for (std::size_t k = 0; k < m.classes.size(); ++k) {
+    const cvc::material_class &c = m.classes[k];
+    std::ostringstream range;
+    range << c.lo << " .. " << c.hi;
+    std::cout << std::setw(6) << k << std::setw(12) << c.mean << std::setw(10) << c.sigma
+              << std::setw(9) << std::setprecision(3) << c.weight << std::setprecision(6)
+              << std::setw(24) << range.str() << std::setw(12) << c.voxels << "  " << c.role
+              << "\n";
+  }
+  if (vm.count("output")) {
+    cvc::volume(*m.labels).write(vm["output"].as<std::string>());
+    std::cout << "labels -> " << vm["output"].as<std::string>() << "\n";
+  }
+  if (vm.count("role-labels")) {
+    if (!m.role_labels)
+      throw std::runtime_error("cvc materials: --role-labels needs CT roles (--roles ct, or HU)");
+    cvc::volume(*m.role_labels).write(vm["role-labels"].as<std::string>());
+    std::cout << "role labels -> " << vm["role-labels"].as<std::string>() << "\n";
+  }
+  if (vm.count("json")) {
+    std::ofstream out(vm["json"].as<std::string>());
+    if (!out)
+      throw std::runtime_error("cvc materials: cannot write " + vm["json"].as<std::string>());
+    out << std::setprecision(17) << "{\"roles\": \"" << m.roles << "\", \"init\": \"" << m.init
+        << "\", \"iterations\": " << m.iterations
+        << ", \"converged\": " << (m.converged ? "true" : "false") << ", \"seeds\": " << m.seeds
+        << ", \"min\": " << m.min << ", \"max\": " << m.max << ",\n \"classes\": [";
+    for (std::size_t k = 0; k < m.classes.size(); ++k) {
+      const cvc::material_class &c = m.classes[k];
+      out << (k ? ",\n  " : "\n  ") << "{\"mean\": " << c.mean << ", \"sigma\": " << c.sigma
+          << ", \"weight\": " << c.weight << ", \"lo\": " << c.lo << ", \"hi\": " << c.hi
+          << ", \"member_lo\": " << c.member_lo << ", \"member_hi\": " << c.member_hi
+          << ", \"voxels\": " << c.voxels << ", \"role\": \"" << c.role << "\"}";
+    }
+    out << "],\n \"role_ranges\": [";
+    for (std::size_t k = 0; k < m.role_ranges.size(); ++k)
+      out << (k ? ", " : "") << "{\"role\": \"" << m.role_ranges[k].role
+          << "\", \"lo\": " << m.role_ranges[k].lo << ", \"hi\": " << m.role_ranges[k].hi << "}";
+    out << "],\n \"initial_means\": [";
+    for (std::size_t k = 0; k < m.initial_means.size(); ++k)
+      out << (k ? ", " : "") << m.initial_means[k];
+    out << "],\n \"histogram\": [";
+    for (std::size_t b = 0; b < m.histogram.size(); ++b)
+      out << (b ? ", " : "") << m.histogram[b];
+    out << "]}\n";
+  }
   return 0;
 }
 
@@ -2428,6 +2830,65 @@ static int cmd_gdtv(cvc::app &app, int argc, char **argv) {
   vol.gdtvFilter(vm["q"].as<double>(), vm["lambda"].as<double>(),
                  vm["iterations"].as<unsigned int>(), vm["neighbours"].as<unsigned int>());
   vol.write(vm["output"].as<std::string>());
+  return 0;
+}
+
+// ── The filter jobs (cvc/volume/volume_filter.h; VOLROVER-TEXMOL-APPS-ROADMAP.md V0) ──
+//
+// The four filters above through cvc::volume_filter_stepper, the resumable form the DSL's
+// volume.filter, pycvc and Ariadne's volume_filters component run: flags and defaults from the
+// parameter table (VolumeRover2's dialogs' defaults), every value in the volume's own voxel type.
+// The legacy commands keep VolUtils' flags and defaults.
+
+static int cmd_filter(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc filter - VolumeRover2's volume filters (bilateral, contrast, anisotropic, gdtv) as a "
+      "resumable job\n\n"
+      "--filter picks one; each reads only its own flags. The defaults are VolumeRover2's "
+      "dialogs'. "
+      "Each value is written in the input's voxel type, and the result equals the legacy commands' "
+      "(bilateral, contrast, anisotropic, gdtv) voxel for voxel, but bilateral's on a type other "
+      "than float and double, which the legacy writes as bytes.\n\n"
+      "Examples:\n"
+      "  cvc filter ct.rawiv smooth.rawiv --filter anisotropic --anisotropic-iterations 10\n"
+      "  cvc filter ct.rawiv tv.rawiv --filter gdtv --gdtv-exponent 1 --gdtv-iterations 3\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input volume file")(
+      "output,o", po::value<std::string>()->required(),
+      "output volume file")("seconds", po::value<double>()->default_value(0.0),
+                            "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::volume_filter_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::volume_filter_params> pr =
+      cvc::params_from_options<cvc::volume_filter_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc filter: " + pr.message());
+
+  const std::string output = vm["output"].as<std::string>();
+  auto in = std::make_shared<cvc::volume>(app);
+  in->read(vm["input"].as<std::string>());
+  cvc::volume_filter_stepper stepper(in, pr.value);
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper.step(65536)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc filter: " << stepper.status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  const std::shared_ptr<const cvc::volume> out = stepper.take();
+  cvc::volume result(*out);
+  result.write(output);
+  std::cout << "Wrote " << output << ": " << stepper.status() << "\n";
   return 0;
 }
 
@@ -3862,6 +4323,14 @@ static const command_entry commands[] = {
   {"tile",           "Geometry",        "surfaces between a contour stack's slices",      cmd_tile},
   {"cocone",         "Geometry",        "watertight surface through a point cloud",       cmd_cocone},
 
+  // ── Molecules ──
+  {"mol-info",       "Molecules",       "what a molecule file holds (tree, torsions)",    cmd_mol_info},
+  {"mol-convert",    "Molecules",       "write a molecule as PDB, PQR, XYZR or PTS",      cmd_mol_convert},
+  {"mol-view",       "Molecules",       "a molecule as a mesh: spheres, sticks, cartoon", cmd_mol_view},
+  {"mol-blur",       "Molecules",       "a molecule's density as a volume",                cmd_mol_blur},
+  {"mol-ses",        "Molecules",       "a molecule's solvent-excluded surface field",     cmd_mol_ses},
+  {"mol-f2d",        "Molecules",       "F2Dock's input file from a molecule and its points", cmd_mol_f2d},
+
   // ── Volume arithmetic ──
   {"add",            "Vol Arithmetic",  "add two volumes element-wise",                   cmd_add},
   {"subtract",       "Vol Arithmetic",  "subtract two volumes element-wise",              cmd_subtract},
@@ -3884,11 +4353,13 @@ static const command_entry commands[] = {
   {"contrast",       "Filters",         "Zeyun's contrast enhancement",                  cmd_contrast},
   {"anisotropic",    "Filters",         "anisotropic diffusion (edge-preserving)",       cmd_anisotropic},
   {"gdtv",           "Filters",         "Dr. Zhang's GDTV filter",                       cmd_gdtv},
+  {"filter",         "Filters",         "the four filters as a resumable job (VolumeRover2's defaults)", cmd_filter},
 
   // ── Analysis ──
   {"ssim",           "Analysis",        "compute SSIM between two volumes",              cmd_ssim},
   {"compare",        "Analysis",        "exact voxel comparison (nonzero exit on mismatch)", cmd_compare},
   {"segment",        "Analysis",        "seeded segmentation (GenSeg): labels and class volumes", cmd_segment},
+  {"materials",      "Analysis",        "EM material classification: labels, Gaussians and roles", cmd_materials},
   {"capsid-seeds",   "Analysis",        "seeds for a virus map: maxima kept for its T-number (VolUtils)", cmd_capsid_seeds},
   {"rotate-seeds",   "Analysis",        "N-fold rotational copies of seeds about an axis (VolUtils)", cmd_rotate_seeds},
 

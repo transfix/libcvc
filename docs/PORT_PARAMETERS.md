@@ -45,8 +45,10 @@ state key take it. An empty string default prints as two backticks.
 | [`class_surface_params`](#class_surface_params) | [`class_surfaces.h`](../inc/cvc/volume/class_surfaces.h) | `cvc::class_surfaces`, `segment.surfaces`, `pycvc.class_surface_params`, volume_grid's `grid.segment.mesh.*` keys |
 | [`volume_grid_contour_params`](#volume_grid_contour_params) | [`volume_grid_contours.h`](../inc/cvc/volume/volume_grid_contours.h) | volume_grid's `grid.contour.*` keys, `grid-contours.display`, `pycvc.volume_grid_contour_params` |
 | [`grid_contour_object`](#grid_contour_object) | [`volume_grid_contours.h`](../inc/cvc/volume/volume_grid_contours.h) | volume_grid's `grid.objects.<i>.*` rows, `grid-contours.object`, `pycvc.grid_contour_object` |
+| [`volume_filter_params`](#volume_filter_params) | [`volume_filter.h`](../inc/cvc/volume/volume_filter.h) | `cvc::filter_volume` and its job, `cvc filter`, `volume.filter`, `pycvc.volume_filter_params`, the volume_filters component's keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 | [`pocket_tunnel_params`](#pocket_tunnel_params) | [`pocket_tunnel_params.h`](../inc/cvc/geometry/pocket_tunnel_params.h) | `cvc::pocket_tunnel` and its job (C++ only) |
 | [`secondary_params`](#secondary_params) | [`secondary_structures_params.h`](../inc/cvc/geometry/secondary_structures_params.h) | `cvc::find_secondary_structures` and its job (C++ only) |
+| [`material_params`](#material_params) | [`material_classes.h`](../inc/cvc/volume/material_classes.h) | `cvc::classify_materials` and its job, `cvc materials`, `volume.materials`, `pycvc.material_params` |
 | [`tight_cocone_params`](#tight_cocone_params) | [`tight_cocone_params.h`](../inc/cvc/geometry/tight_cocone_params.h) | `cvc::tight_cocone`, `cvc cocone`, `cocone.tight`, `pycvc.tight_cocone_params`, the tight_cocone component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 
 The shared types' tables (`contour_read_params`, `contour_component`, `point_class_read_params`,
@@ -231,6 +233,27 @@ The shared types' tables (`contour_read_params`, `contour_component`, `point_cla
 | `samples` | int | `5` |  | 1 .. 64 | points per span of a spline |
 | `visible` | bool | `1` |  |  | whether its curves draw |
 
+## Volume filters
+
+VolumeRover2's Tools menu filters (VOLROVER-TEXMOL-APPS-ROADMAP.md V0). `filter` picks one, and
+each reads only its own fields; the defaults are VolumeRover2's dialogs'. Generated from the V0
+branch, after the rest of this page.
+
+### volume_filter_params
+
+| Key | Type | Default | Unit | Range | Description |
+|---|---|---|---|---|---|
+| `filter` | enum: `bilateral`, `contrast`, `anisotropic`, `gdtv` | `bilateral` |  |  | the filter: bilateral, contrast, anisotropic or gdtv |
+| `radiometric_sigma` | number | `200` | data | 1e-09 ..  | bilateral: how far apart two values may be and still blend (small keeps edges) |
+| `spatial_sigma` | number | `1.5` | voxel | 1e-09 ..  | bilateral: how fast a neighbour's weight falls with its distance |
+| `radius` | int | `2` | voxel | 0 .. 16 | bilateral: the neighbourhood's half-width (radius 2 is 5 x 5 x 5 voxels) |
+| `contrast.resistor` | number | `0.95` |  | 0 .. 1 | contrast: how much of a neighbour's local minimum, maximum and mean carries over (near 1 spreads them far) |
+| `anisotropic.iterations` | int | `20` |  | 1 .. 1000 | anisotropic: how many diffusion steps (more smooths further) |
+| `gdtv.exponent` | number | `1` |  | 0 .. 2 | gdtv: the power of the gradient's magnitude the flow lowers (1 total variation, 2 linear diffusion) |
+| `gdtv.lambda` | number | `1e-04` |  | 1e-09 ..  | gdtv: the penalty factor pulling each voxel back toward the input |
+| `gdtv.iterations` | int | `1` |  | 1 .. 1000 | gdtv: how many Jacobi passes |
+| `gdtv.neighbours` | enum: `six`, `twenty_six` | `six` |  |  | gdtv: the neighbourhood, six (faces) or twenty_six (faces, edges, corners) |
+
 ## PocketTunnel
 
 ### pocket_tunnel_params
@@ -266,6 +289,28 @@ The shared types' tables (`contour_read_params`, `contour_component`, `point_cla
 | `sheet_max_width` | number | `3` |  | 0 .. 1e+300 | sheets: the thickest polygon drawn |
 | `sheet_min_area` | number | `10` |  | 0 .. 1e+300 | sheets: a component of polygons smaller than this is never a sheet |
 | `sheet_count` | int | `2` |  | 0 .. 1e+09 | sheets: how many of the largest components are the sheets |
+
+## Material classification (EM)
+
+### material_params
+
+| Key | Type | Default | Unit | Range | Description |
+|---|---|---|---|---|---|
+| `classes` | int | `0` |  | 0 .. 255 | the number of materials; 0 finds it from the data, at most max_classes |
+| `max_classes` | int | `12` |  | 2 .. 255 | with classes 0: at most this many materials |
+| `init` | enum: `seeds`, `peaks` | `seeds` |  |  | the initial values: seeds (uniform regions' values, PEDetection's) or peaks (the histogram's) |
+| `mixing` | enum: `per_value`, `global` | `per_value` |  |  | per_value (PEDetection's spatially variant mixture: crisp materials) or global (one weight per class) |
+| `bins` | int | `256` |  | 16 .. 65536 | histogram bins over the values' range |
+| `initial_sigma` | number | `0` | data | 0 ..  | every class's starting width; 0: 34.64/255 of the range, PEDetection's |
+| `iterations` | int | `100` |  | 1 .. 1e+05 | at most this many EM steps |
+| `tolerance` | number | `1e-06` |  | 0 .. 1 | stop when no mean moves and no variance changes by more than this share |
+| `membership` | number | `0.1` |  | 0 .. 1 | a class's member range: the values where its probability is at least this |
+| `separation` | number | `0.5` |  | 0 .. 10 | with classes 0: neighbouring classes closer than this many sigmas, or with no dip in the histogram between them, become one; 0 keeps them all |
+| `seed_stride` | int | `2` | voxel | 1 .. 64 | init seeds: voxels between seed candidates along each axis |
+| `seed_fraction` | number | `0.05` |  | 0 .. 1 | init seeds: the lowest-gradient share of the candidates tested |
+| `roles` | enum: `automatic`, `ct`, `none` | `automatic` |  |  | automatic (CT roles when the values look like HU), ct, or none |
+| `hu_slope` | number | `1` |  |  | roles: HU = value x hu_slope + hu_intercept |
+| `hu_intercept` | number | `0` |  |  | roles: HU = value x hu_slope + hu_intercept |
 
 ## Tight Cocone
 
