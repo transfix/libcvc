@@ -3118,11 +3118,198 @@ TEST(Moves, FX28_PublishedRowsKeepAProcessAcrossItsMove) {
   EXPECT_EQ(int(rows_have(*w.a)) + int(rows_have(*w.b)), 1);
 }
 
-// R3b-3: on_end's contract (process.h, scheduler_base.h, the guide) lets the hook call into its
-// scheduler, as on_complete may reap its own process. A kill applied outside a step (a posted kill
-// in a drain, as here; a host's kill between pumps; kill_owner; process_threw's kill; an adopt
-// killed at a closing gate too, though adopt's own hold keeps that one alive) calls on_end with
-// the process still in the table and then goes on with it (kill_process:
-// release_if_idle(*p) after run_on_end): an on_end that reaps frees the process there. Expected:
-// the process outlives its on_end. The child exits from inside on_end, before kill_process touches
-// the process again: 42 when the process was already freed (its keep_alive gone), 0 when not.
+// --- S3a fix5 (lead): skeptic round 3's checks (skeptic1-notes.md, "Round 3") ---
+//
+// FX29 checks R3b-1's uncount on every end path of a queued adopt (it fails without
+// kill_unadopted's uncount on the routed-out and destructor paths); FX30 and FX31 check F3's
+// post_to_directory (a refused command left whole; done once or never under a flipping directory).
+
+namespace {
+
+// A move of `pid` from `from` to `to` whose on_adopt reads `reader` when the adopt is refused.
+struct sk3_move {
+  std::optional<bool> done;
+  std::vector<std::pair<int, bool>> adopted;
+  std::size_t live_at_refusal = ~std::size_t{0};
+};
+
+std::shared_ptr<sk3_move> sk3_post_move(se::exec_group &from, int pid, se::exec_group &to,
+                                        se::async_scheduler *reader) {
+  auto log = std::make_shared<sk3_move>();
+  se::control_cmd cmd;
+  cmd.what = se::control_cmd::kind::move;
+  cmd.move = std::make_shared<se::move_order>();
+  cmd.move->to = &to;
+  cmd.move->to_handle = to.route();
+  cmd.move->on_adopt = [log, reader](int p, bool adopted) {
+    log->adopted.emplace_back(p, adopted);
+    if (!adopted && reader)
+      log->live_at_refusal = reader->live_processes();
+  };
+  cmd.done = [log](bool ok) { log->done = ok; };
+  EXPECT_TRUE(from.sched().post_control(pid, std::move(cmd)));
+  return log;
+}
+
+std::size_t sk3_live(mv_world &w) {
+  return w.a->sched().live_processes() + w.b->sched().live_processes();
+}
+
+} // namespace
+
+// FX29 (skeptic3's SK10, R3b-1, a check): an adopt counted at its target from the post is uncounted
+// once on each way it ends unapplied or killed: at a closing gate (killed in the table), a rebind
+// that throws (process_threw, in the table), a routed-out apply (kill_unadopted), the target's
+// destructor (kill_unadopted; read in on_adopt, inside the destructor). Each time a + b ends at 0.
+TEST(Moves, FX29_AnAdoptIsUncountedOnceOnEachEndPath) {
+  const mv_tweak owned = [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) {
+    o.owner = "doc.sk10";
+  };
+  { // a closing gate
+    mv_world w;
+    const mv_proc p = mv_submit(w, *w.a, kMvLoop, owned);
+    mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+    const auto log = sk3_post_move(*w.a, p.pid, *w.b, nullptr);
+    w.a->sched().drain_ingress();
+    ASSERT_EQ(log->done, std::optional<bool>(true));
+    EXPECT_EQ(sk3_live(w), 1u);
+    const std::shared_ptr<se::detail::owner_gate> gate = w.app.exec_router().owner_gate("doc.sk10");
+    gate->close();
+    w.b->sched().drain_ingress();
+    gate->reopen();
+    EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, false}}));
+    EXPECT_EQ(p.end->calls, 1);
+    EXPECT_EQ(sk3_live(w), 0u) << "a closing gate's kill";
+  }
+  { // a rebind that throws: killed in the table by process_threw
+    mv_world w;
+    const mv_proc p = mv_submit(
+        w, *w.a, kMvLoop, [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) {
+          o.rebind = [](se::exec_group &) { throw std::runtime_error("rebind failed"); };
+        });
+    mv_pump(*w.a, 20);
+    const auto log = sk3_post_move(*w.a, p.pid, *w.b, nullptr);
+    w.a->sched().drain_ingress();
+    ASSERT_EQ(log->done, std::optional<bool>(true));
+    EXPECT_EQ(sk3_live(w), 1u);
+    EXPECT_THROW(w.b->sched().drain_ingress(), std::runtime_error); // the throw rule
+    EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, false}}));
+    EXPECT_EQ(p.end->calls, 1);
+    EXPECT_EQ(sk3_live(w), 0u) << "process_threw's kill";
+  }
+  { // a routed-out apply: kill_unadopted
+    mv_world w;
+    const mv_proc p = mv_submit(w, *w.a, kMvLoop, owned);
+    mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+    const auto log = sk3_post_move(*w.a, p.pid, *w.b, &w.b->sched());
+    w.a->sched().drain_ingress();
+    ASSERT_EQ(log->done, std::optional<bool>(true));
+    w.b->sched().leave_router(); // step 2d keeps the adopt; the next drain refuses it
+    w.b->sched().drain_ingress();
+    EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, false}}));
+    EXPECT_EQ(log->live_at_refusal, 0u);
+    EXPECT_EQ(p.end->calls, 1);
+    EXPECT_EQ(sk3_live(w), 0u) << "a routed-out apply";
+    EXPECT_FALSE(w.dir().find(p.pid));
+  }
+  { // the target destroyed with the adopt queued: kill_unadopted in its destructor
+    mv_world w;
+    const mv_proc p = mv_submit(w, *w.a, kMvLoop, owned);
+    mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+    const auto log = sk3_post_move(*w.a, p.pid, *w.b, &w.b->sched());
+    w.a->sched().drain_ingress();
+    ASSERT_EQ(log->done, std::optional<bool>(true));
+    EXPECT_EQ(sk3_live(w), 1u);
+    w.b.reset();
+    EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, false}}));
+    EXPECT_EQ(log->live_at_refusal, 0u) << "b's count as its destructor refused the adopt";
+    EXPECT_EQ(p.end->calls, 1);
+    EXPECT_EQ(w.a->sched().live_processes(), 0u);
+  }
+}
+
+// FX30 (skeptic3's SK11, R3a F3, a check): post_control_ref refused by a closed handle leaves the
+// command whole (its done not called, not consumed), so it can go where the directory names now,
+// and is done once there; a pid in no directory is refused with its done never called.
+TEST(Moves, FX30_ARefusedCommandIsLeftWholeAndDoneOnceWhereItGoes) {
+  mv_world w;
+  const mv_proc p = mv_submit(w, *w.a, kMvLoop);
+  mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  w.a->sched().drain_ingress(); // the directory names b, the adopt queued there
+  ASSERT_EQ(log->done, std::optional<bool>(true));
+  const se::group_ref ha = w.a->route();
+  ha.close(); // a leaves the router: its moved-to map is out of reach
+  int calls = 0;
+  std::optional<bool> got;
+  se::control_cmd k;
+  k.what = se::control_cmd::kind::kill;
+  k.done = [&](bool r) {
+    ++calls;
+    got = r;
+  };
+  bool taken = true;
+  EXPECT_FALSE(ha.post_control_ref(p.pid, k, &taken));
+  EXPECT_FALSE(taken);
+  EXPECT_TRUE(bool(k.done)) << "the refused command was consumed";
+  EXPECT_EQ(calls, 0);
+  EXPECT_TRUE(w.app.exec_router().post_control(p.pid, std::move(k)));
+  w.b->sched().drain_ingress(); // the adopt, then the kill
+  EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, true}}));
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(got, std::optional<bool>(true));
+  int calls2 = 0;
+  se::control_cmd k2;
+  k2.what = se::control_cmd::kind::kill;
+  k2.done = [&](bool) { ++calls2; };
+  EXPECT_FALSE(w.app.exec_router().post_control(987654, std::move(k2)));
+  EXPECT_EQ(calls2, 0);
+}
+
+// FX31 (skeptic3's SK12, R3a F3, a concurrent check): the directory entry of a process in b flips
+// between b and a group whose handle is closed (as when a source moves a pid on and then leaves the
+// router) while the host posts commands through the router. Each post either is taken (true: done
+// once, applied at b) or refused (false: done never); post_to_directory's re-reads take the flips
+// both ways.
+TEST(Moves, FX31_PostsThroughAFlippingDirectoryAreDoneOnceOrNever) {
+  mv_world w;
+  std::unique_ptr<se::exec_group> x = w.group("x");
+  const se::group_ref hx = x->route();
+  hx.close();
+  const mv_proc p = mv_submit(w, *w.b, kMvLoop);
+  mv_pump_until(*w.b, [&] { return p.self() != nullptr; });
+  se::exec_directory &dir = w.dir();
+  const se::group_ref hb = w.b->route();
+  std::atomic<bool> stop{false};
+  std::thread flipper([&] {
+    for (int n = 0; !stop.load(); ++n)
+      dir.move(p.pid, n % 2 ? hb : hx);
+    dir.move(p.pid, hb);
+  });
+  constexpr int kPosts = 4000;
+  auto dones = std::make_shared<std::atomic<int>>(0);
+  auto dones_true = std::make_shared<std::atomic<int>>(0);
+  int taken = 0;
+  for (int i = 0; i < kPosts; ++i) {
+    se::control_cmd c;
+    c.what = se::control_cmd::kind::set_priority;
+    c.value = i % 7;
+    c.done = [dones, dones_true](bool ok) {
+      ++*dones;
+      if (ok)
+        ++*dones_true;
+    };
+    if (w.app.exec_router().post_control(p.pid, std::move(c)))
+      ++taken;
+    if (i % 64 == 0)
+      w.b->sched().drain_ingress();
+  }
+  stop = true;
+  flipper.join();
+  w.b->sched().drain_ingress();
+  EXPECT_GT(taken, 0);
+  EXPECT_EQ(dones->load(), taken) << "a done for a refused post, or none for a taken one";
+  EXPECT_EQ(dones_true->load(), taken);
+  EXPECT_FALSE(w.b->sched().has_pending_control());
+  std::printf("FX31: %d of %d posts taken\n", taken, kPosts);
+}

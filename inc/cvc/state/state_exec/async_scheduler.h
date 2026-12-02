@@ -920,6 +920,10 @@ private:
   /// split put back for its drain to take again (that drain takes only those: what was posted since
   /// waits for the next one). Under ingress_mutex_; a detach that carries some of them lowers it.
   std::size_t requeued_ = 0, requeued_calls_ = 0;
+  /// Stage 3 (skeptic round 3, R3-N1): false while the drain applies a move whose split could not
+  /// put the rest of its batch back (no memory); its detach then carries no queued command.
+  /// Scheduler thread only.
+  bool carry_commands_ = true;
   std::vector<std::shared_ptr<async_call>> completions_; // settled calls, guarded likewise
   /// Set (under ingress_mutex_) while ingress_ or completions_ holds something, so a drain finds
   /// an empty ingress without the lock.

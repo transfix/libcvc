@@ -3379,6 +3379,9 @@ jobs:
         state_exec_moves_test: OK ] Moves.FX26_MovesBetweenPoolAttachedGroups
         state_exec_moves_test: OK ] Moves.FX27_AProcessInFlightCountsInOneGroup
         state_exec_moves_test: OK ] Moves.FX28_PublishedRowsKeepAProcessAcrossItsMove
+        state_exec_moves_test: OK ] Moves.FX29_AnAdoptIsUncountedOnceOnEachEndPath
+        state_exec_moves_test: OK ] Moves.FX30_ARefusedCommandIsLeftWholeAndDoneOnceWhereItGoes
+        state_exec_moves_test: OK ] Moves.FX31_PostsThroughAFlippingDirectoryAreDoneOnceOrNever
         state_exec_router_test: OK ] MovesT.SpawnEntriesPostedFromAnotherThreadWhileItPumps
         state_exec_router_test: OK ] MovesT.ASpawnEntryQueuedAtADestroyedGroupIsRefused
         state_exec_router_test: OK ] MovesT.AnAdoptQueuedAtADestroyedGroupIsKilled

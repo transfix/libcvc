@@ -933,6 +933,7 @@ void async_scheduler::drain(bool in_step) {
     try {
       while (m < batch.size()) {
         counted_out = false;
+        carry_commands_ = true;
         // Stage 3 (R3-mid C-2): before a move control, what follows it goes back to the front of
         // the queue (still counted as waiting), so the detach carries the moved pid's commands
         // behind its adopt, in order; this drain then takes back what is left of it (N-1).
@@ -942,7 +943,12 @@ void async_scheduler::drain(bool in_step) {
             batch.erase(batch.begin() + static_cast<std::ptrdiff_t>(m) + 1, batch.end());
             finished.clear();
             take = retake = true;
-          } // with no memory to put them back, the batch is applied whole, as before Stage 3
+          } else {
+            // No memory to put them back: the batch is applied whole, and the detach carries no
+            // queued command, so the pid's commands behind the move here, forwarded as they come,
+            // are not overtaken by later ones carried with the adopt (skeptic round 3, R3-N1).
+            carry_commands_ = false;
+          }
         }
         apply_entry(batch[m++], counted_out);
       }
@@ -3735,10 +3741,11 @@ bool async_scheduler::post_adopt(async_scheduler &t, posted_process_box &box,
   // poster's commands for one pid keep it across the move. What can fail comes first (room for
   // them there, the moved-to entry, the target's row), so nothing fails once the push began.
   std::size_t taken = 0;
-  for (const ingress_entry &e : ingress_)
-    if (const posted_control *c = std::get_if<posted_control>(&e);
-        c && c->pid == pid && follows_pid(c->cmd.what))
-      ++taken;
+  if (carry_commands_) // not after a split that could not put its batch back (R3-N1)
+    for (const ingress_entry &e : ingress_)
+      if (const posted_control *c = std::get_if<posted_control>(&e);
+          c && c->pid == pid && follows_pid(c->cmd.what))
+        ++taken;
   if (t.ingress_.capacity() - t.ingress_.size() < taken + 1)
     t.ingress_.reserve(std::max(t.ingress_.size() + taken + 1, 2 * t.ingress_.capacity()));
   try {
@@ -3764,7 +3771,7 @@ bool async_scheduler::post_adopt(async_scheduler &t, posted_process_box &box,
   std::size_t index = 0, from_split = 0; // from the front a move's split put back (requeued_)
   for (auto it = ingress_.begin(); it != ingress_.end(); ++it, ++index) {
     const posted_control *c = std::get_if<posted_control>(&*it);
-    if (c && c->pid == pid && follows_pid(c->cmd.what)) {
+    if (taken != 0 && c && c->pid == pid && follows_pid(c->cmd.what)) {
       t.ingress_.push_back(std::move(*it));
       from_split += index < requeued_ ? 1 : 0;
     } else {
