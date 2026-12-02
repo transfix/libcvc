@@ -1039,6 +1039,58 @@ TEST(AriadneHostVerbs, DataPutPutsADataObjectAsADatasetsOutput) {
   EXPECT_EQ(val(app, node + ".rev"), std::to_string(rev + 1));
 }
 
+// The (data-*) verbs act on data.<name> in the calling program's scope (§7.3, §11.7): a mounted
+// document's are its mount's, so it sees none of the document's datasets, a dataset it loads is
+// bound at its mount, and its (data-save) names no key outside its mount with a leading '/'. The
+// document's own programs keep their datasets and their leading '/'.
+TEST(AriadneHostVerbs, AMountsDataVerbsStayInItsScope) {
+  REQUIRE_YAML();
+  const fs::path dir = test_dir("data_mount");
+  cvc::app app;
+  cvc::volume ones(app, cvc::dimension(3, 3, 3), cvc::Float);
+  ones.fill(1.0);
+  cvc::writeVolumeFile(app, ones, (dir / "v.rawiv").string());
+  write(dir, "mod.ari",
+        "init: |\n"
+        "  (state-set \"saw\" (data-status \"vol\"))\n"
+        "  (state-set \"files\" (str (length (data-files \"vol\"))))\n"
+        "  (data-load \"own\" \"v.rawiv\")\n"
+        "  (state-set \"save\" (try (begin (data-save \"/ui.docs.dm.work.points\" \"m.vgr\")"
+        " \"saved\") (catch (PermissionError e) \"refused\")))\n"
+        "root: [ { text: m } ]\n");
+  const fs::path doc = write(dir, "p.ari",
+                             "meta: {min_libcvc: 3.4.0}\ndata:\n  vol: v.rawiv\n"
+                             "root:\n  - load: mod.ari\n    as: m\n");
+  cvc::point_classes pc;
+  pc.add("seeds", 1, 2, 3);
+  cvc::state::instance(app)("ui.docs.dm.work.points")
+      .data(boost::any(std::make_shared<const cvc::point_classes>(pc)));
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.dm");
+  art.set_backend(be);
+  art.load(doc.string());
+  const std::shared_ptr<cvc::ariadne::DataStore> store = cvc::ariadne::DataStore::of(app);
+  ASSERT_TRUE(store->wait("ui.docs.dm.data.vol", 30.0))
+      << cvc::ariadne::data_status(app, "ui.docs.dm.data.vol");
+  art.runtime().render(); // mounts the module: its init: runs, in its scope
+  EXPECT_EQ(val(app, "ui.docs.dm.includes.m.saw"), ""); // the document's vol is not its
+  EXPECT_EQ(val(app, "ui.docs.dm.includes.m.files"), "0");
+  EXPECT_FALSE(store->resolve("ui.docs.dm.includes.m.data.own").empty());
+  EXPECT_TRUE(store->resolve("ui.docs.dm.data.own").empty());
+  EXPECT_EQ(val(app, "ui.docs.dm.includes.m.save"), "refused");
+  EXPECT_FALSE(fs::exists(dir / "m.vgr"));
+  // The document's own programs: its dataset, and a key from the root.
+  std::string how = "running";
+  art.run_program(R"((begin (state-set "saw" (data-status "vol"))
+                            (data-save "/ui.docs.dm.work.points" "d.vgr")))",
+                  [&](const std::string &h) { how = h; });
+  EXPECT_TRUE(drain_until(art, [&] { return how != "running"; }));
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(val(app, "ui.docs.dm.saw"), cvc::ariadne::data_status(app, "ui.docs.dm.data.vol"));
+  EXPECT_NE(val(app, "ui.docs.dm.saw"), "");
+  EXPECT_TRUE(fs::exists(dir / "d.vgr"));
+}
+
 // The volume_filters component (components/volume/volume_filters.ari,
 // VOLROVER-TEXMOL-APPS-ROADMAP.md V0) on a document's dataset, with no GL: its Run starts
 // volume.filter-start on the dataset's volume with the window's keys, the job's result lands at

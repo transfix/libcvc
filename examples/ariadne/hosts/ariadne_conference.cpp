@@ -230,12 +230,12 @@ int main(int argc, char **argv) {
     media_endpoint = media_tp->listen_address();
     // SFU when --media-server is set (push/pull media through the relay); mesh otherwise.
     ari::conference::register_room_media_intrinsics(app, *bridge, media_endpoint, mediaServer);
-    // Tell the demo .ari who it is (scoped to this document's prefix = nodeId).
-    std::vector<std::string> ce;
-    ari::run_init(app, sg.getStatePrefix(),
-                  "(state-set \"conf.room\" \"" + roomId + "\") (state-set \"conf.self\" \"" +
-                      nodeId + "\")" + (useMic ? " (state-set \"mic_live\" \"1\")" : ""),
-                  &ce);
+    // Tell the demo .ari who it is (scoped to this document's prefix = nodeId), as values: the
+    // room and the node come from the command line, never pasted into a program.
+    ari::StateSeeds who = {{"conf.room", roomId}, {"conf.self", nodeId}};
+    if (useMic)
+      who.emplace_back("mic_live", "1");
+    ari::seed_state(app, sg.getStatePrefix(), who);
     std::printf(
         "[ariadne_conference] clustered: node='%s' room='%s' | state=%s dial=%s | media=%s\n",
         nodeId.c_str(), roomId.c_str(), state_tp->listen_address().c_str(),
@@ -303,13 +303,8 @@ int main(int argc, char **argv) {
         auto enc = std::make_unique<cvc::gl::capture::jpeg_encode_source>(std::move(gated),
                                                                           camo.width, camo.height);
         live_cam->start_producer(std::move(enc), camo.fps > 0 ? camo.fps : 30.0);
-        std::vector<std::string> ce;
-        ari::run_init(app, sg.getStatePrefix(),
-                      "(state-set \"cam_live\" \"1\") (state-set \"cam_token\" \"" +
-                          live_cam->token() + "\")",
-                      &ce);
-        for (const std::string &e : ce)
-          std::printf("[ariadne_conference] camera init: %s\n", e.c_str());
+        ari::seed_state(app, sg.getStatePrefix(),
+                        {{"cam_live", "1"}, {"cam_token", live_cam->token()}});
         std::printf("[ariadne_conference] live camera: %s %dx%d -> %s\n", camo.name.c_str(),
                     camo.width, camo.height, live_cam->token().c_str());
       } else {

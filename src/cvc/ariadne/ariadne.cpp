@@ -2712,6 +2712,10 @@ struct Runtime::Impl {
   std::uint64_t notify_window_rev = ~std::uint64_t(0);
   void emit_notify_window();
   bool builtin_event(const QueuedAction &a);
+  // Whether bare-name action `a` may reach what its name names (§7.5, §11.8): the Runtime's own
+  // events, or a host handler (Runtime::on). Refused, it is named in a warning and, for a
+  // sandboxed scope, on the feed.
+  bool bare_event_allowed(const QueuedAction &a);
   void bind_notify_verbs(const std::shared_ptr<cvc::state_exec::environment> &env,
                          const NotifyScope &ns) const;
   bool windows_forgotten = false;
@@ -10695,6 +10699,32 @@ void Runtime::Impl::emit_notify_window() {
   emit(notify_window);
 }
 
+bool Runtime::Impl::bare_event_allowed(const QueuedAction &a) {
+  // The Runtime's own events (kAppEvent's and kNotifyEvent's: an ask's Allow, a Permissions tick,
+  // the sheet's answers, an application's Quit) are queued in the document's own scope, by its own
+  // windows, menus and notices. From a mount's scope one is text a document wrote, not the user's
+  // answer.
+  if (!a.event.empty() && a.event.front() == '\x1F') {
+    if (a.prefix == prefix)
+      return true;
+    warn_once("ari: a bare-name action at '" + a.prefix +
+              "' names one of the Runtime's own events; it was refused");
+    return false;
+  }
+  // A host handler (Runtime::on): a sandboxed scope reaches one as it would the verb of that name,
+  // when it is safe or granted by name (ARIADNE_SHELL.md 4.12, SH12). A name with no handler does
+  // nothing either way.
+  if (!handlers.count(a.event))
+    return true;
+  const ScopePrincipal who = scope_principal(app, a.prefix);
+  if (sandbox_verb_allowed(who, a.event))
+    return true;
+  const std::string why = sandbox_verb_refusal(who.principal, a.event);
+  warn_once("ari: a bare-name action at '" + a.prefix + "': " + why);
+  sandbox_notify(app, a.prefix, "Refused " + why);
+  return false;
+}
+
 // §5.24 the bell's and the Notifications window's own events.
 bool Runtime::Impl::builtin_event(const QueuedAction &a) {
   const std::string_view app_tag = kAppEvent; // §5.25 an application's Quit, Restart, reopen
@@ -13775,6 +13805,8 @@ void Runtime::drain_begin() {
       m.submit_action(a);
       continue;
     }
+    if (!m.bare_event_allowed(a)) // a mount's text names no host handler it was not granted
+      continue;
     if (m.builtin_event(a)) // §5.24 the bell's own
       continue;
     auto it = m.handlers.find(a.event); // a bare event name -> the host C++ handler seam
