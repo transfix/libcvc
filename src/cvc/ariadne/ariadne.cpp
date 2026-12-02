@@ -7553,11 +7553,17 @@ void Runtime::Impl::quit_app(const std::string &scope) {
           for (const int child : ac->children)
             where.kill(child);
         }
+      // Every process under it, in the document's group and in its action groups (S3d), where an
+      // action placed there spawned its children.
       const std::string rel = cvc::state_exec::process_scope(scope, prefix);
-      for (const cvc::state_exec::process_info &p : sched.list_processes())
-        if (p.owner == owner_ && !cvc::state_exec::is_finished(p.status) &&
-            path_under(p.scope, rel))
-          sched.kill(p.pid);
+      std::vector<cvc::state_exec::async_scheduler *> scheds{&sched};
+      for (const auto &ag : action_groups_)
+        scheds.push_back(&ag->group->sched());
+      for (cvc::state_exec::async_scheduler *s : scheds)
+        for (const cvc::state_exec::process_info &p : s->list_processes())
+          if (p.owner == owner_ && !cvc::state_exec::is_finished(p.status) &&
+              path_under(p.scope, rel))
+            s->kill(p.pid);
     } catch (const std::exception &) {
     }
   }
