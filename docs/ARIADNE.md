@@ -10685,8 +10685,12 @@ Measured in CI (2026-10-20):
   ulp apart on the arm64 runner (`-26.27533721923828` against llvmpipe's `-26.275339126586914`).
 - scene_windows (2026-11-27) had 759 pixels beyond 40, at the edges of the shapes and of the
   volren in its two windows.
-- So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight and `scene_windows`
-  have `<name>.macos.png` goldens, and macOS compares them against its own renderer.
+- molecule (M0b's scene nodes on 1GRL) and molecule_view (4HVP, 2026-12-01) had 7,849 and 1,090
+  pixels beyond 40, the release and debug jobs the same to the byte: the cartoon ribbons' and the
+  impostor spheres' edges.
+- So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
+  `molecule` and `molecule_view` have `<name>.macos.png` goldens, and macOS compares them against
+  its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.
