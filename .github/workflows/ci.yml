@@ -1219,7 +1219,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: texmol-goldens
-          path: ${{ runner.temp }}/texmol-goldens/check
+          path: |
+            ${{ runner.temp }}/texmol-goldens/check
+            ${{ runner.temp }}/texmol-goldens/check-parser
+            ${{ runner.temp }}/texmol-goldens/check-ses
+            ${{ runner.temp }}/texmol-goldens/check-f2d
           if-no-files-found: ignore
 
   # ari in the browser (roadmap §16.4): the FTXUI terminal backend built for single-threaded wasm,
@@ -2942,11 +2946,11 @@ jobs:
         net_engine_test ariadne_host_test param_table_test result_job_test job_intrinsics_test tet_complex_test
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test
-        tiler_test molecule_view_test
+        tiler_test molecule_view_test molecule_groups_test ses_test f2d_test
         tiler_legacy_test tiler_intrinsics_test segmentation_test segmentation_intrinsics_test
         gradient_vector_diffusion_test critical_points_test seed_generators_test
         volume_grid_test class_surfaces_test volume_grid_segment_test volume_grid_contours_test
-        volume_grid_contour_intrinsics_test
+        volume_grid_contour_intrinsics_test volume_filter_test
       # pycvc test scripts (bindings/pycvc/<name>).
       SAN_PY_TESTS: >-
         test_pycvc_exec.py test_pycvc_exec_async.py test_pycvc_exec_coro.py

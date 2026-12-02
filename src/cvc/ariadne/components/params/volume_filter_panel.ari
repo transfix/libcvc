@@ -8,6 +8,9 @@
 # Units:
 #   volume_filter_panel   a window: args keys, title, id; slots before and after the widgets
 #   volume_filter_params  the widgets alone, to include in a window of your own: args keys
+#   volume_filter_contrast_params  the contrast.* fields' widgets alone: args keys
+#   volume_filter_anisotropic_params  the anisotropic.* fields' widgets alone: args keys
+#   volume_filter_gdtv_params  the gdtv.* fields' widgets alone: args keys
 #
 # Args (every one has a default, so a bare include works):
 #   keys   the key root the fields sit under (default volume_filter)
@@ -31,10 +34,10 @@ units:
     children:
       - combo: "Filter"
         bind: "{keys}.filter"
-        options: ["Bilateral"]
-        values: ["bilateral"]
+        options: ["Bilateral", "Contrast", "Anisotropic", "Gdtv"]
+        values: ["bilateral", "contrast", "anisotropic", "gdtv"]
         def: "bilateral"
-        tooltip: "filter: the filter: bilateral"
+        tooltip: "filter: the filter: bilateral, contrast, anisotropic or gdtv"
       - slider_float: "Radiometric sigma"
         bind: "{keys}.radiometric_sigma"
         lo: 1e-09
@@ -58,6 +61,109 @@ units:
         range: key
         def: 2
         tooltip: "radius: bilateral: the neighbourhood's half-width (radius 2 is 5 x 5 x 5 voxels) (voxel; 0 .. 16)"
+      - slider_float: "Contrast resistor"
+        bind: "{keys}.contrast.resistor"
+        lo: 0
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 0.95
+        tooltip: "contrast.resistor: contrast: how much of a neighbour's local minimum, maximum and mean carries over (near 1 spreads them far) (0 .. 1)"
+      - slider_int: "Anisotropic iterations"
+        bind: "{keys}.anisotropic.iterations"
+        lo: 1
+        hi: 1000
+        range: key
+        def: 20
+        tooltip: "anisotropic.iterations: anisotropic: how many diffusion steps (more smooths further) (1 .. 1000)"
+      - slider_float: "Gdtv exponent"
+        bind: "{keys}.gdtv.exponent"
+        lo: 0
+        hi: 2
+        range: key
+        fmt: "%g"
+        def: 1
+        tooltip: "gdtv.exponent: gdtv: the power of the gradient's magnitude the flow lowers (1 total variation, 2 linear diffusion) (0 .. 2)"
+      - slider_float: "Gdtv lambda"
+        bind: "{keys}.gdtv.lambda"
+        lo: 1e-09
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 0.0001
+        tooltip: "gdtv.lambda: gdtv: the penalty factor pulling each voxel back toward the input (1e-09 .. ); the table sets no other end, so the slider's is a guess"
+      - slider_int: "Gdtv iterations"
+        bind: "{keys}.gdtv.iterations"
+        lo: 1
+        hi: 1000
+        range: key
+        def: 1
+        tooltip: "gdtv.iterations: gdtv: how many Jacobi passes (1 .. 1000)"
+      - combo: "Gdtv neighbours"
+        bind: "{keys}.gdtv.neighbours"
+        options: ["Six", "Twenty six"]
+        values: ["six", "twenty_six"]
+        def: "six"
+        tooltip: "gdtv.neighbours: gdtv: the neighbourhood, six (faces) or twenty_six (faces, edges, corners)"
+
+  volume_filter_contrast_params:
+    args: { keys: "volume_filter" }
+    type: group
+    children:
+      - slider_float: "Contrast resistor"
+        bind: "{keys}.contrast.resistor"
+        lo: 0
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 0.95
+        tooltip: "contrast.resistor: contrast: how much of a neighbour's local minimum, maximum and mean carries over (near 1 spreads them far) (0 .. 1)"
+
+  volume_filter_anisotropic_params:
+    args: { keys: "volume_filter" }
+    type: group
+    children:
+      - slider_int: "Anisotropic iterations"
+        bind: "{keys}.anisotropic.iterations"
+        lo: 1
+        hi: 1000
+        range: key
+        def: 20
+        tooltip: "anisotropic.iterations: anisotropic: how many diffusion steps (more smooths further) (1 .. 1000)"
+
+  volume_filter_gdtv_params:
+    args: { keys: "volume_filter" }
+    type: group
+    children:
+      - slider_float: "Gdtv exponent"
+        bind: "{keys}.gdtv.exponent"
+        lo: 0
+        hi: 2
+        range: key
+        fmt: "%g"
+        def: 1
+        tooltip: "gdtv.exponent: gdtv: the power of the gradient's magnitude the flow lowers (1 total variation, 2 linear diffusion) (0 .. 2)"
+      - slider_float: "Gdtv lambda"
+        bind: "{keys}.gdtv.lambda"
+        lo: 1e-09
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 0.0001
+        tooltip: "gdtv.lambda: gdtv: the penalty factor pulling each voxel back toward the input (1e-09 .. ); the table sets no other end, so the slider's is a guess"
+      - slider_int: "Gdtv iterations"
+        bind: "{keys}.gdtv.iterations"
+        lo: 1
+        hi: 1000
+        range: key
+        def: 1
+        tooltip: "gdtv.iterations: gdtv: how many Jacobi passes (1 .. 1000)"
+      - combo: "Gdtv neighbours"
+        bind: "{keys}.gdtv.neighbours"
+        options: ["Six", "Twenty six"]
+        values: ["six", "twenty_six"]
+        def: "six"
+        tooltip: "gdtv.neighbours: gdtv: the neighbourhood, six (faces) or twenty_six (faces, edges, corners)"
 
   volume_filter_panel:
     args: { keys: "volume_filter", title: "Volume filter", id: volume_filter_panel }

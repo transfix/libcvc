@@ -3715,6 +3715,24 @@ scene:
   `atom`, `serial`, `name`, `element`, `residue`, `residue_seq`, `chain`, `model`, `b_factor`,
   `hetero` and `structure`; a pick on its sticks or cartoon names the atom nearest the point
   (`cvcgl_molecule_pick`).
+- **Programs** ([`molecule_intrinsics.h`](../inc/cvc/mol/molecule_intrinsics.h), installed by
+  `register_cvcgl_extensions`): `(mol.info m)` a dict of what the molecule holds (`id`, `title`,
+  `atoms`, `models`, `chains`, `residues`, `helices`, `sheets`, `turns`, `hetero`, `bounds`);
+  `(mol.torsions m)` a dict a residue (`chain`, `seq`, `insertion`, `residue`, `kind`, and its
+  angles in radians, nil where undefined); `(mol.blur m [params])` its density, a volume to
+  `data-put` (`function`: `electron_density`, `atom_hydrophobicity`, `residue_hydrophobicity` or
+  `charge`; `box`); `(mol.colored-blur m params)` the density with `red`, `green` and `blue`
+  volumes, each point the colour of the atom giving it the most (`color_by`: a colour scheme);
+  `(mol.ses m [params])` the solvent-excluded surface's distance field, a volume whose isosurface
+  at `probe_radius` is the SES (TexMol's SkinRegion2); `(mol.f2d m points [params])` F2Dock's
+  input for the molecule and its points, in memory: a dict of `f2d` (the records and their kinds,
+  which `data-save` writes as `.f2d`), `molecule` (the records, which it writes as a PQR) and the
+  counts `records`, `interior`, `exterior` and `skin`. The points are a data object (a `data:`
+  entry `as: f2d_points`, TexMol's `.xyz`) or a list of `("I" x y z)` and `("E" x y z)`
+  (`role`: `receptor` or `ligand`; `skin_radius`); `(mol.view m [params])` the view's meshes
+  (`spheres`, `sticks`, `cartoon`) and its counts. The last five are jobs with the `-async` and
+  `-start` forms. `m` is a data object or the
+  state path of one: `data.grl.molecule`, or a molecule node's `molecule`.
 
 The `molecule` golden draws 1GRL's cartoon in the main view and its ball-and-stick in a viewport,
 from one copy of the molecule.
@@ -5054,7 +5072,9 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 | `point_classes` | `classes`: a `cvc::point_classes` from a `.vgr` (VolumeGridRover's point classes; the default for `.vgr`), its point count as the value |
 | `volume_grid_session` | `session`: a `cvc::volume_grid_session` from a session's JSON (`as:` names it: `.json` alone is `json`) |
 | `contours` | `contours`: a `cvc::contour_stack` from any contour format the app reads (the default for `.ser`, `.contour` and `.cvcc`), its polygon count as the value; a Reconstruct series' section files come from its archive or the page's preload |
-| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read, with the readers' defaults; its atom count as the value. A file with no atoms fails the load |
+| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A file with no atoms fails the load |
+| `f2d` | `f2d`: a `cvc::mol::f2d_molecule` ([`f2d_io.h`](../inc/cvc/mol/f2d_io.h)), F2Dock's input records and their kinds, from a `.f2d` (the default for it) or any format the app's F2D handlers read; its record count as the value. A file with no records fails the load |
+| `f2d_points` | `points`: a `cvc::mol::f2d_points` from TexMol's points file (SkinGenerator's `.xyz`; `as:` names it, since `.xyz` alone is `bytes`), its point count as the value |
 
 A host adds its own with `register_data_decoder`.
 
@@ -5080,6 +5100,9 @@ when it registers their schema (§14.5).
 | `point_classes` | `cvc::point_classes` as a `.vgr` |
 | `volume_grid_session` | a `cvc::volume_grid_session` as its JSON |
 | `contours` | a `cvc::contour_stack` in a one-file format, by FILE's extension: `.cvcc`, `.contour` or `.pcd` (a `.ser` or `.config` writes files beside it, and is refused) |
+| `molecule` | a `cvc::mol::molecule` by FILE's extension: `.pdb` (or `.ent`, `.pdb1`), `.pqr`, `.xyzr` or TexMol's `.pts` |
+| `f2d` | a `cvc::mol::f2d_molecule` as F2Dock's `.f2d`, as TexMol's F2DGenerator wrote it |
+| `f2d_points` | a `cvc::mol::f2d_points` as TexMol's points file |
 
 A relative FILE is the document's directory's. A document whose directory is a URL (an `https://`
 one) writes no file. In a browser the file downloads under its name instead. A host adds encoders
@@ -5120,6 +5143,9 @@ transfer function is seeded once its first volume arrives, since its `isosurface
 that volume's range.
 [`volume_shared.ari`](../examples/ariadne/documents/volume_shared.ari) shows the bunny in a volren
 and a grid, and smooths it with `volume.filter`.
+[`volume_filters.ari`](../examples/ariadne/documents/volume_filters.ari) runs VolumeRover2's four
+filters (bilateral, contrast enhancement, anisotropic diffusion, GDTV: `volume.filter`'s `filter`)
+on a CT through the `volume_filters` component (§6.5), and puts each result back with `data-put`.
 
 **Region and water (`region:`, `water_level:`).** On a data node with `body:` (and on a
 `generated_world` node, for `region:`), two props shape the world the physics and the navigator
@@ -5634,13 +5660,17 @@ mounted scene are named after the mount, so two documents' views of one name nev
 does).
 
 Only cvcGL's windowed host draws a mounted document's scene. `ari` on FTXUI or tvision has no scene
-adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene, unless the
-document lists `{name: gl.scene, optional: true}` in its `requires:` (it works without its scene,
-and `(has? "gl.scene")` tells it), and then opens it without the scene, as a `load:` runs
-without its scene, with a warning. So an application that travels as a link opens in the
-terminal too (ARIADNE_SHELL.md 4.12, SH15). arigl's terminal scene (TerminalScene) draws only the document's
-own scene, and ignores a mounted one with a warning. Either way the mount's scene window stays
-hidden (`<sub>.ariadne.scene` stays 0), and the Windows menu does not list it.
+adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene, and a `load:`'s
+scene is not drawn, with a warning. arigl's terminal scene (TerminalScene, `arigl --terminal`) has
+`gl.scene` but draws only the document's own scene (`SceneAdapter::draws_mounts` is false): a
+`mounts:` slot there refuses a document with a scene too, naming that, a `load:`'s scene is not
+drawn, with a warning, and the main view shows no application's scene. On either host a document
+that lists `{name: gl.scene, optional: true}` in its `requires:` (it works without its scene) is
+not refused: it opens without the scene, as a `load:` runs. So an application that travels as a
+link opens in the terminal too (ARIADNE_SHELL.md 4.12, SH15). Either way the mount's scene
+window stays hidden (`<sub>.ariadne.scene` stays 0), and the Windows menu does not list it. Its
+world still runs (ARIADNE_WORLDS.md section 14, "Headless first"), as the document's own does on
+such a host: on a clock of its own at its sub-prefix, held while it holds in the background.
 
 **Groups in one scene.** Where the "scenes" should share the lights and the shadows, make them
 tagged groups of one scene. `main_view: { show: [...], hide: [...] }` in `scene:` picks the groups
@@ -7137,8 +7167,10 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
   (`tree.ariadne_scene`, titled by its name), shown once the scene is realized
   (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so, the default; `view: main`
   puts it in the document's main view once, as its front application (§6.8, *The main view*), and
-  then `<sub>.ariadne.scene` is `main`. A host with no scene warns that it ignores it. A repeated `load:`'s scene is not drawn (each
-  instance would need a scene of its own), with a warning.
+  then `<sub>.ariadne.scene` is `main`. A host that draws no mounted scene warns that it is not
+  drawn (its world still runs). A `load:` under `repeat:` has a scene per instance, each at its
+  instance's sub-prefix (`includes.<as>.<i>`, or the one its `as:` tokens make), realized as the
+  instance appears and taken down as it goes; the main view does not show one.
 - **Its world** steps on a world clock of its own, at its `clock: hz`, else at the rate of the
   clock above it (the document's). The clock is the app's, kept by the sub-prefix
   ([`scene_clocks.h`](../inc/cvc/core/scene_clocks.h): `cvc::scene_clock(app, prefix)` is the
@@ -7211,6 +7243,7 @@ copy (a libcvc checkout's `src/cvc/ariadne`). Each binds state keys a C++ object
 | `transfer_function`, `transfer_function_editor` | any node's `transfer_function` model (args `node`, `id`): the ColorTable2 editor with histogram / contour spectrum / contour tree layers — see [`TRANSFER_FUNCTIONS.md`](TRANSFER_FUNCTIONS.md) |
 | `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
+| `volume_filters` (`volume/volume_filters.ari`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) and VolumeRover2's four filters on it as a `volume.filter-start` job (§5.17): bilateral, contrast enhancement, anisotropic diffusion and GDTV, each with only its own parameters shown (`volume_filter_params`' keys under arg `keys`, default `volume_filters`), Run, Stop, Apply (the result put back with `data-put`, so every view of the dataset redraws), Original (`data-reload`), and a progress bar naming the filter's pass. Its functions come with the import: call `(volume-filters-step KEYS DATA)` from `on_tick` to apply each result once its job ends (`KEYS.apply`, the *Apply when done* box). Demo: `volume_filters.ari` |
 | `chat`, `chat_panel` | a room's chat and direct messages through the chat verbs (args `id`, `title`, `room`); its functions come with the import: call `(chat-ui-step ID ROOM)` from `on_tick` (§5.16) |
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
 | `processes` | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10): the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, steps, what it waits on, memory, and a Kill button (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5) |
@@ -10584,12 +10617,14 @@ below (G17–G21 in the internal gap report) are tracked for reconciliation.
   every frame, so a remote session is better off with half-blocks (`--graphics color`).
 - **`load:` `prefix:` / `reload:` are not yet parsed** at the loader
   ([`loader.cpp`](../src/cvc/ariadne/loader.cpp)). A loaded document keeps its scene, datasets and
-  keys (§6.3), but its `keys:` are not bound (SH7), its `world:` block (vehicles) is not read,
-  and its scene is drawn only by a host with a scene adapter (arigl and the other cvcGL hosts); a
-  host without one runs no world for it. A node type that reads `app.world_clock()` itself rather
-  than `cvc::scene_clock(app, its prefix)` times a mounted scene by the document's clock: cvcGL's
-  water, weather, L-system, world, swarm and vehicle nodes look theirs up, while a `nav_swarm`
-  node's own navigator (`scene_swarm.cpp`) still steps on the app's clock.
+  keys (§6.3) and its `world:` block (its vehicles, at its sub-prefix), but its `keys:` are bound
+  only where the mount holds `delegate.keys` (SH7), and its scene is drawn only by a host whose
+  scene adapter draws mounted scenes (arigl's window and the other cvcGL windowed hosts);
+  elsewhere its world runs undrawn. A repeated `load:`'s instances' scene windows are not listed in
+  the Windows menu, and none of them can be in the main view. A node type that reads `app.world_clock()` itself rather than
+  `cvc::scene_clock(app, its prefix)` times a mounted scene by the document's clock: cvcGL's
+  water, weather, L-system, world, swarm and vehicle nodes look theirs up, and so does a
+  `nav_swarm` node's own navigator (`scene_swarm.cpp`).
 - **No DSL-visible future from the pycvc async layer.** Both `register_async_fn` and
   `register_async_coro` self-park; there is no gather/join to launch *N* Python async
   calls concurrently from one process (the net verbs' `-async` futures do offer this).
@@ -10628,6 +10663,10 @@ A capture is made repeatable by:
   document's own program started (`(<op>-start ...)`, a sliced task with no node to probe) is
   work in flight too, while `cvc::sliced_jobs_running` counts it: the material_classes golden
   waits for its classifier so;
+- where the document has work no node knows of (a DSL job it started with a `-start` form, a
+  dataset it waits on first), the same, for as long as its own `golden.wait` key is `1`: it sets
+  the key in `init:` and clears it in `on_tick:` once the result is shown. The volume_filters
+  golden waits for its filter job this way;
 - where the scene has `volren` nodes, more frames until each shows a finished raycast.
 
 The test then renders one more frame and requires it to be identical, so a UI that is still

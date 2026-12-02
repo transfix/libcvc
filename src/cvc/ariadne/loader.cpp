@@ -4313,6 +4313,12 @@ CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const Y
   auto ms = std::make_shared<MountScene>();
   if (frag.IsMap())
     parse_scene_blocks(sub, frag, ms->scene, ms->scenes, ms->data);
+  // Its world: block, as a document's own is kept (register_world_block): for its scene's vehicles.
+  if (frag.IsMap() && frag["world"] && ctx.app && find_ari_block(*ctx.app, "world")) {
+    ms->world = to_value(frag["world"]);
+    ms->has_world = true;
+  }
+  ms->dir = sub.base_dir;
   // Only the outermost document takes arguments (doc_args.h), so a dataset whose URI is one has
   // nothing to load in a mount.
   for (auto d = ms->data.begin(); d != ms->data.end();) {

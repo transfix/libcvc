@@ -1,0 +1,55 @@
+# mol_f2d_panel.ari — GENERATED from cvc::param_table<cvc::mol::f2d_params> (inc/cvc/mol/f2d.h)
+# by cvc::param_panel_ari (inc/cvc/core/param_panel.h). Do not edit: src/cvc/tests/param_panel_test.cpp
+# fails when it is not current, and writes it again when run with CVC_WRITE_PARAM_PANELS=1.
+#
+# One widget per field, in table order, bound to <keys>.<field>: the keys the table's
+# params_to_state and params_from_state read and seed (docs/PORT_PARAMETERS.md).
+#
+# Units:
+#   mol_f2d_panel   a window: args keys, title, id; slots before and after the widgets
+#   mol_f2d_params  the widgets alone, to include in a window of your own: args keys
+#
+# Args (every one has a default, so a bare include works):
+#   keys   the key root the fields sit under (default mol_f2d)
+#   title  the window's title (default F2Dock input)
+#   id     the instance id: the window's geometry persists under tree.<id> (default mol_f2d_panel)
+#
+# Use it:
+#     import: cvc://components/params/mol_f2d_panel.ari
+#     windows:
+#       - include: mol_f2d_panel
+#         args: { keys: mol_f2d }
+#         slots:
+#           after:
+#             - button: Run
+#               on: ...
+
+units:
+  mol_f2d_params:
+    args: { keys: "mol_f2d" }
+    type: group
+    children:
+      - combo: "Role"
+        bind: "{keys}.role"
+        options: ["Receptor", "Ligand"]
+        values: ["receptor", "ligand"]
+        def: "receptor"
+        tooltip: "role: receptor (the skin's points become skin atoms) or ligand (the atoms off the points are flagged E)"
+      - slider_float: "Skin radius"
+        bind: "{keys}.skin_radius"
+        lo: 0
+        hi: 11
+        range: key
+        fmt: "%g"
+        def: 1.1
+        tooltip: "skin_radius: a skin atom's radius (Å; 0 .. ); the table sets no other end, so the slider's is a guess"
+
+  mol_f2d_panel:
+    args: { keys: "mol_f2d", title: "F2Dock input", id: mol_f2d_panel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - slot: before
+      - include: mol_f2d_params
+        args: { keys: "{keys}" }
+      - slot: after

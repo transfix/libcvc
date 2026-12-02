@@ -1,0 +1,18 @@
+{
+  "library": "TexMol PDBParser + Blurmaps SkinRegion2 + SphericalPatch (the SES field, van der Waals radii)",
+  "texmol": "ed20eae784283a6c1f2730d0d249dc801d0c38f8",
+  "case": "1grl_ses48",
+  "input": "examples/data/molecules/1grl.pdb",
+  "input_sha256": "73e5b13d9a7a5875e855254c7e4098e983bf4cf37d4a48222ec7a1ec0a0ffc0e",
+  "dims": [
+    48,
+    48,
+    48
+  ],
+  "probe_radius": 1.4,
+  "depth": 3,
+  "field_sha256": "2a126ecd02c4fa49db3b2d925729ee656944fbf081183470cb7c2cb929a8b204",
+  "grid_sha256": "b6dbfeca602d286fc76c1ccc3c7d55c842fc692f712055558020238cd1b9984b",
+  "made_by": "tools/texmol-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-10, Python 3.11.13"
+}

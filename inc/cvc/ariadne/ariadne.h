@@ -436,8 +436,14 @@ public:
   // not included.
   std::vector<std::string> program_names() const;
   // Whether a scene adapter realizes this document's scene: (the gl.scene capability). AppRuntime
-  // sets it from its SceneAdapter.
+  // sets it from its SceneAdapter. It sets set_mount_scenes() to the same.
   void set_scene_capable(bool on);
+  // Whether that adapter also draws a mounted document's scene (SceneAdapter::draws_mounts):
+  // without it a mounts: entry with a scene is refused and the main view shows no application's
+  // scene (ARIADNE_SHELL.md 4.3, 4.4). AppRuntime sets it after set_scene_capable(), false for an
+  // adapter that draws only its own document's scene (arigl --terminal).
+  void set_mount_scenes(bool on);
+  bool mount_scenes() const;
   // docs/roadmap/ARIADNE_SHELL.md 4.14: whether the main window shows the host's main view (the
   // document's scene) now: true without a main_window: block, or while it says `show: scene`, and
   // false while an application's scene is in front (front_scene). Read from the state tree when

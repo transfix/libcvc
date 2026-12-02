@@ -54,3 +54,79 @@ if(MSVC)
 else()
   target_compile_options(blur_legacy PRIVATE -w -ffp-contract=off)
 endif()
+
+# parser_legacy: TexMol's PDBParser alone, its group tree and torsions written out
+# (parser_driver.cpp) for cvc::mol's group tree and torsion parity test.
+add_executable(parser_legacy parser_driver.cpp
+  ${_pdbparser}
+  ${_usefulmath}
+  ${TEXMOL_DIR}/src/Utility/utility.cpp
+  ${TEXMOL_DIR}/src/ByteOrder/ByteSwapping.cpp
+  ${TEXMOL_DIR}/src/ColorManager/Color.cpp
+  ${TEXMOL_DIR}/src/ColorManager/ColorGenerator.cpp
+  ${TEXMOL_DIR}/src/ColorManager/PastelColorGenerator.cpp
+  ${TEXMOL_DIR}/src/SimpleVolumeData/SimpleVolumeData.cpp)
+target_include_directories(parser_legacy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shim ${TEXMOL_DIR}/inc)
+if(WIN32)
+  target_compile_definitions(parser_legacy PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+endif()
+if(MSVC)
+  target_compile_options(parser_legacy PRIVATE /w /fp:precise)
+else()
+  target_compile_options(parser_legacy PRIVATE -w -ffp-contract=off)
+endif()
+
+# ses_legacy: SkinRegion2 and SphericalPatch, the solvent-excluded surface's field (cvc::mol::ses's
+# A/B). GOABlur.cpp is there for getTime, which SkinRegion2 calls.
+add_executable(ses_legacy ses_driver.cpp
+  ${_pdbparser}
+  ${_usefulmath}
+  ${TEXMOL_DIR}/src/Utility/utility.cpp
+  ${TEXMOL_DIR}/src/ByteOrder/ByteSwapping.cpp
+  ${TEXMOL_DIR}/src/ColorManager/Color.cpp
+  ${TEXMOL_DIR}/src/ColorManager/ColorGenerator.cpp
+  ${TEXMOL_DIR}/src/ColorManager/PastelColorGenerator.cpp
+  ${TEXMOL_DIR}/src/SimpleVolumeData/SimpleVolumeData.cpp
+  ${TEXMOL_DIR}/src/Blurmaps/GOABlur.cpp
+  ${TEXMOL_DIR}/src/Blurmaps/SkinRegion2.cpp
+  ${TEXMOL_DIR}/src/SphericalPatchIntersections/SphericalPatch.cpp
+  ${CMAKE_CURRENT_BINARY_DIR}/get_bounding_box.cpp)
+target_include_directories(ses_legacy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shim ${TEXMOL_DIR}/inc)
+if(WIN32)
+  target_compile_definitions(ses_legacy PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+endif()
+if(MSVC)
+  target_compile_options(ses_legacy PRIVATE /w /fp:precise)
+else()
+  target_compile_options(ses_legacy PRIVATE -w -ffp-contract=off)
+endif()
+
+# f2d_legacy: GOAFileTypes' PQR reader and F2DGenerator with DPG's point grid, F2Dock's input file
+# (cvc::mol::f2d's A/B).
+file(GLOB _goafiletypes "${TEXMOL_DIR}/src/GOAFileTypes/*.cpp")
+add_executable(f2d_legacy f2d_driver.cpp
+  ${_pdbparser}
+  ${_usefulmath}
+  ${_goafiletypes}
+  ${TEXMOL_DIR}/src/Utility/utility.cpp
+  ${TEXMOL_DIR}/src/ByteOrder/ByteSwapping.cpp
+  ${TEXMOL_DIR}/src/ColorManager/Color.cpp
+  ${TEXMOL_DIR}/src/ColorManager/ColorGenerator.cpp
+  ${TEXMOL_DIR}/src/ColorManager/PastelColorGenerator.cpp
+  ${TEXMOL_DIR}/src/SimpleVolumeData/SimpleVolumeData.cpp
+  ${TEXMOL_DIR}/src/Blurmaps/F2dGenerator.cpp
+  ${TEXMOL_DIR}/src/DPG/PG.cpp
+  ${TEXMOL_DIR}/src/DPG/cuckoo.cc)
+target_include_directories(f2d_legacy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shim ${TEXMOL_DIR}/inc)
+if(WIN32)
+  target_compile_definitions(f2d_legacy PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+endif()
+if(MSVC)
+  target_compile_options(f2d_legacy PRIVATE /w /fp:precise)
+  # DPG's cuckoo hashing draws its multipliers from rand(): 15 bits with MSVC, 31 with glibc.
+  # msvc_rand31.h gives 31 bits (see it).
+  set_source_files_properties(${TEXMOL_DIR}/src/DPG/cuckoo.cc PROPERTIES COMPILE_OPTIONS
+                              "/FI${CMAKE_CURRENT_SOURCE_DIR}/msvc_rand31.h")
+else()
+  target_compile_options(f2d_legacy PRIVATE -w -ffp-contract=off)
+endif()
