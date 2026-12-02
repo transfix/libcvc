@@ -19,6 +19,7 @@
 #include <cvc/state/state_exec/state_value_codec.h>
 #include <cvc/state/state_list.h>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -130,14 +131,37 @@ std::string b64_decode(const std::string &in) {
 // refers back to an entry already written instead of writing itself forever, and closures that
 // share a scope share its entry, and the environment it decodes to.
 //
+// A list or dict the walk reaches a second time is not written again. The place it is reached
+// holds a reference, __type__ "shared_ref", value an id, and the node it was first written at
+// (its spill entry, if it was spilled) holds that id as __shared__. It decodes as the object its
+// first place decoded to. The reader follows the writer's order, so a shared_ref always comes
+// after the object it names; one that does not is refused. A list or dict reached again while
+// it is still being written contains itself, and is refused as before.
+//
+// A snapshot is one walk (encode_evaluator_state, encode_process; Stage M's codec part, MC.2).
+// Every value and scope it writes shares one __envs__ table and one __spill__ table under the
+// node it was called on: for a process, each frame's expression, scopes (env, extra_env) and
+// values (results, extra_vals, extra_lists), the root expression, the result, the global scope,
+// the macros' bodies, the signal handlers and the exit values. That node says so with
+// __one_walk__ "1". So a scope that a function's frame and its caller's frame both reach, or
+// that a signal handler's closure captures, decodes as one environment, and a list two frames
+// hold as one list.
+//
 // Snapshots from before wrote each closure's scope chain inside it (__type__ "env_chain", the
 // scopes listed innermost first), and every closure body expression and scope binding value as a
 // walk of its own, with its own __spill__ table. Those still decode: a closure whose __env__ is
 // missing or an env_chain is one of them. (A closure written now always has an __env__: an
-// env_ref, or nil.)
+// env_ref, or nil.) A snapshot without __one_walk__ wrote each of its parts as a walk of its own,
+// with its tables under the part's node. Those still decode too, as they did: what their parts
+// shared decodes as separate copies.
 constexpr std::size_t kSpillDepth = 8;
 const char *SPILL_KEY = "__spill__";
 const char *ENVS_KEY = "__envs__";
+const char *SHARED_KEY = "__shared__";
+const char *ONE_WALK_KEY = "__one_walk__";
+
+// Any whole number is a valid __shared__ id.
+constexpr std::size_t kAnyId = std::numeric_limits<std::size_t>::max();
 
 // The non-null list or dict a value holds, or null.
 const void *container_of(const value_t &v) {
@@ -184,7 +208,9 @@ void relink_builtin_class(value_t &v) {
       v = value_t(std::move(cls));
 }
 
-// One encode walk, from the node encode_value or encode_environment was called on.
+// One encode walk, from the node encode_value, encode_environment, encode_evaluator_state or
+// encode_process was called on. Each write() and write_env() adds to the same walk: a scope, list
+// or dict an earlier one wrote is referred to, not written again.
 class value_writer {
 public:
   explicit value_writer(cvc::state &root) : root_(root) {}
@@ -203,6 +229,15 @@ public:
 
 private:
   enum class kind { list, dict, body, scope };
+
+  // A list or dict the walk has written: the node it was written at, the value (held, so that
+  // its address names it alone while the walk runs), and its __shared__ id once something
+  // refers to it.
+  struct written {
+    cvc::state *node = nullptr;
+    value_t keep;
+    std::optional<std::size_t> id;
+  };
 
   // Something whose elements are being written under `items`.
   struct frame {
@@ -227,8 +262,13 @@ private:
       encode_leaf(node, v);
       return;
     }
-    if (!open_.insert(c).second)
+    if (open_.count(c))
       throw std::runtime_error("encode_value: the value contains itself");
+    if (const auto it = written_.find(c); it != written_.end()) {
+      shared_ref(node, it->second);
+      return;
+    }
+    open_.insert(c);
     cvc::state *target = &node;
     if (nest >= kSpillDepth) {
       if (!spill_)
@@ -238,6 +278,7 @@ private:
       target = &spill_->push_back();
       nest = 0;
     }
+    written_.emplace(c, written{target, v, std::nullopt});
     const bool is_list = std::holds_alternative<list_ptr>(v.v);
     set_type(*target, is_list ? "list" : "dict");
     cvc::state &items = (*target)(is_list ? "__elems__" : "__entries__");
@@ -269,6 +310,16 @@ private:
     f.size = cls.body.size();
     f.nest = nest;
     stack_.push_back(std::move(f));
+  }
+
+  // Write a reference to the list or dict `w` at `node`, giving it a __shared__ id the first time.
+  void shared_ref(cvc::state &node, written &w) {
+    if (!w.id) {
+      w.id = shared_ids_++;
+      (*w.node)(SHARED_KEY).value(std::to_string(*w.id));
+    }
+    set_type(node, "shared_ref");
+    node.value(std::to_string(*w.id));
   }
 
   // Write a reference to `env`'s entry in the __envs__ table at `node`, giving it an entry
@@ -356,6 +407,8 @@ private:
   cvc::state &root_;
   std::vector<frame> stack_;
   std::unordered_set<const void *> open_; // the lists and dicts on stack_
+  std::unordered_map<const void *, written> written_; // every list and dict written
+  std::size_t shared_ids_ = 0;
   std::optional<state_list> spill_;
   std::optional<state_list> envs_;
   std::unordered_map<const environment *, std::size_t> env_index_;
@@ -363,20 +416,24 @@ private:
   std::size_t scopes_written_ = 0;
 };
 
-// One decode walk, from the node decode_value or decode_environment was called on.
+// Decode walks: each read() and read_env() names the node its walk started at (where its
+// __spill__, __envs__ and shared objects are), so one reader reads a snapshot's one walk, part by
+// part in the order they were written, or an older snapshot's walk per part.
 class value_reader {
 public:
-  value_reader(cvc::state &root, exec_context *ctx) : root_(root), ctx_(ctx) {}
+  explicit value_reader(exec_context *ctx) : ctx_(ctx) {}
 
-  value_t read(cvc::state &node) {
+  // The value at `node`, of the walk that started at `root`.
+  value_t read(cvc::state &node, cvc::state &root) {
     value_t out;
-    begin(node, out, &root_);
+    begin(node, out, &root);
     drain();
     return out;
   }
 
-  environment_ptr read_env(cvc::state &node) {
-    environment_ptr env = env_at(node, &root_);
+  // The environment the reference at `node` names, of the walk that started at `root`.
+  environment_ptr read_env(cvc::state &node, cvc::state &root) {
+    environment_ptr env = env_at(node, &root);
     drain();
     return env;
   }
@@ -398,6 +455,7 @@ private:
     cvc::state *root;
     bool own_roots;
     value_t *out = nullptr; // dict: the value holding it, relinked when it is done
+    std::optional<std::size_t> shared = std::nullopt; // dict: its __shared__ id, if any
   };
 
   struct spill_table {
@@ -414,13 +472,38 @@ private:
 
   // Every element slot is reserved up front, so a slot (a frame's `out`) stays where it is.
   void push(kind what, cvc::state &items, std::vector<value_t> *list, ordered_map *dict,
-            environment *env, cvc::state *root, bool own_roots, value_t *out = nullptr) {
+            environment *env, cvc::state *root, bool own_roots, value_t *out = nullptr,
+            std::optional<std::size_t> shared = std::nullopt) {
     const std::size_t n = state_list(items).size();
     if (list)
       list->reserve(n);
     else if (dict)
       dict->reserve(n);
-    stack_.push_back({what, &items, 0, n, list, dict, env, root, own_roots, out});
+    stack_.push_back({what, &items, 0, n, list, dict, env, root, own_roots, out, shared});
+  }
+
+  // The __shared__ id of the list or dict written at `node`, if something later in the walk
+  // refers to it.
+  std::optional<std::size_t> shared_id(cvc::state &node, cvc::state *root) {
+    cvc::state *id_node = node.findDescendant(SHARED_KEY);
+    if (!id_node)
+      return std::nullopt;
+    const std::string id = id_node->value();
+    const std::optional<std::size_t> i = ref_index(id, kAnyId);
+    if (!i || shared_[root].count(*i))
+      throw std::runtime_error("decode_value: bad __shared__ id: " + id);
+    return i;
+  }
+
+  // What the shared_ref at `node` names: a list or dict already read in its walk.
+  value_t shared_at(cvc::state &node, cvc::state *root) {
+    const std::string ref = node.value();
+    const std::optional<std::size_t> i = ref_index(ref, kAnyId);
+    const auto &objects = shared_[root];
+    const auto it = i ? objects.find(*i) : objects.end();
+    if (it == objects.end())
+      throw std::runtime_error("decode_value: bad shared_ref: " + ref);
+    return it->second;
   }
 
   // Read the value at `node` into `out`: a leaf now, anything with elements as an empty value
@@ -428,6 +511,10 @@ private:
   void begin(cvc::state &node, value_t &out, cvc::state *root) {
     cvc::state *src = &node;
     std::string type = get_type(node);
+    if (type == "shared_ref") {
+      out = shared_at(node, root);
+      return;
+    }
     if (type == "spill_ref") {
       spill_table &t = spills_[root];
       if (!t.entries) {
@@ -449,13 +536,19 @@ private:
     if (type == "list") {
       auto elems = std::make_shared<std::vector<value_t>>();
       out = value_t(elems);
+      if (const std::optional<std::size_t> id = shared_id(*src, root))
+        shared_[root][*id] = out;
       if (has_child(*src, "__elems__"))
         push(kind::list, (*src)("__elems__"), elems.get(), nullptr, nullptr, root, false);
     } else if (type == "dict") {
       auto entries = std::make_shared<ordered_map>();
       out = value_t(entries);
+      const std::optional<std::size_t> id = shared_id(*src, root);
+      if (id)
+        shared_[root][*id] = out; // replaced by the relinked class, if it is one, once read
       if (has_child(*src, "__entries__"))
-        push(kind::dict, (*src)("__entries__"), nullptr, entries.get(), nullptr, root, false, &out);
+        push(kind::dict, (*src)("__entries__"), nullptr, entries.get(), nullptr, root, false, &out,
+             id);
     } else if (type == "closure") {
       begin_closure(*src, out, root);
     } else {
@@ -535,8 +628,11 @@ private:
       while (!stack_.empty()) {
         frame &f = stack_.back();
         if (f.next == f.size) {
-          if (f.out)
+          if (f.out) {
             relink_builtin_class(*f.out);
+            if (f.shared)
+              shared_[f.root][*f.shared] = *f.out;
+          }
           stack_.pop_back();
           continue;
         }
@@ -579,37 +675,37 @@ private:
   }
 
   // An __outer__ reference may only lead outward: a scope chain that comes back to itself would
-  // make every lookup through it loop forever.
+  // make every lookup through it loop forever. Each drain checks the scopes filled since the
+  // last one; a chain that reaches a scope checked before stops there.
   void check_chains() {
-    std::unordered_map<const environment *, bool> done; // false: on the chain being walked
-    for (const auto &[root, table] : envs_)
-      for (const environment_ptr &start : table) {
-        std::vector<const environment *> path;
-        for (const environment *e = start.get(); e; e = e->outer.get()) {
-          const auto [it, fresh] = done.try_emplace(e, false);
-          if (!fresh) {
-            if (it->second)
-              break;
-            for (auto &[r, t] : envs_) // unlink them all, or the loop would never be freed
-              for (const environment_ptr &env : t)
-                if (env)
-                  env->outer.reset();
-            throw std::runtime_error("decode_value: an __outer__ chain loops back on itself");
-          }
-          path.push_back(e);
+    for (; checked_ < pending_.size(); ++checked_) {
+      std::vector<const environment *> path;
+      for (const environment *e = pending_[checked_].env.get(); e; e = e->outer.get()) {
+        const auto [it, fresh] = chain_done_.try_emplace(e, false);
+        if (!fresh) {
+          if (it->second)
+            break;
+          // Unlink them all, or the loop would never be freed.
+          for (const pending_scope &p : pending_)
+            p.env->outer.reset();
+          throw std::runtime_error("decode_value: an __outer__ chain loops back on itself");
         }
-        for (const environment *e : path)
-          done[e] = true;
+        path.push_back(e);
       }
+      for (const environment *e : path)
+        chain_done_[e] = true;
+    }
   }
 
-  cvc::state &root_;
   exec_context *ctx_; // where the closures it decodes are tracked (null: nowhere)
   std::vector<frame> stack_;
   std::unordered_map<cvc::state *, spill_table> spills_;                // by walk root
   std::unordered_map<cvc::state *, std::vector<environment_ptr>> envs_; // by walk root
-  std::vector<pending_scope> pending_;
-  std::size_t filled_ = 0; // pending_ scopes filled
+  std::unordered_map<cvc::state *, std::unordered_map<std::size_t, value_t>> shared_; // by root
+  std::vector<pending_scope> pending_; // every __envs__ entry referred to, in that order
+  std::size_t filled_ = 0;             // pending_ scopes filled
+  std::size_t checked_ = 0;            // pending_ scopes whose chains were checked
+  std::unordered_map<const environment *, bool> chain_done_; // false: on the chain being walked
 };
 
 } // namespace
@@ -621,7 +717,7 @@ private:
 void encode_value(cvc::state &root, const value_t &val) { value_writer(root).write(root, val); }
 
 value_t decode_value(cvc::state &root, exec_context *ctx) {
-  return value_reader(root, ctx).read(root);
+  return value_reader(ctx).read(root, root);
 }
 
 namespace {
@@ -738,7 +834,7 @@ void encode_environment(cvc::state &node, const environment_ptr &env) {
 }
 
 environment_ptr decode_environment(cvc::state &node, exec_context *ctx) {
-  return value_reader(node, ctx).read_env(node);
+  return value_reader(ctx).read_env(node, node);
 }
 
 // ---------------------------------------------------------------------------
@@ -862,34 +958,51 @@ eval_phase string_to_phase(const std::string &s) {
   return eval_phase::init;
 }
 
-void encode_value_list(cvc::state &node, const std::vector<value_t> &vals) {
-  state_list sl(node);
-  for (auto &v : vals)
-    encode_value(sl.push_back(), v);
+// Where a snapshot's parts are read from: the walk that started at `root`, which holds
+// __one_walk__, or (an older snapshot, `root` null) a walk per part, started at the part's node.
+// The parts are read in the order they were written, as a shared_ref needs.
+struct part_reader {
+  value_reader &r;
+  cvc::state *root;
+
+  value_t value(cvc::state &node) { return r.read(node, root ? *root : node); }
+  environment_ptr env(cvc::state &node) { return r.read_env(node, root ? *root : node); }
+};
+
+// Where the snapshot at `node` was written from as one walk: `node`, if it says so; null for an
+// older snapshot.
+cvc::state *one_walk_root(cvc::state &node) {
+  return has_child(node, ONE_WALK_KEY) ? &node : nullptr;
 }
 
-std::vector<value_t> decode_value_list(cvc::state &node, exec_context *ctx) {
+void encode_value_list(value_writer &w, cvc::state &node, const std::vector<value_t> &vals) {
+  state_list sl(node);
+  for (auto &v : vals)
+    w.write(sl.push_back(), v);
+}
+
+std::vector<value_t> decode_value_list(part_reader &p, cvc::state &node) {
   state_list sl(node);
   std::vector<value_t> result;
   result.reserve(sl.size());
   for (size_t i = 0; i < sl.size(); ++i)
-    result.push_back(decode_value(sl.at(i), ctx));
+    result.push_back(p.value(sl.at(i)));
   return result;
 }
 
-void encode_frame(cvc::state &node, const eval_frame &f) {
-  encode_value(node("expr"), f.expr);
-  encode_environment(node("env"), f.env);
+void encode_frame(value_writer &w, cvc::state &node, const eval_frame &f) {
+  w.write(node("expr"), f.expr);
+  w.write_env(node("env"), f.env);
   node("phase").value(phase_to_string(f.phase));
   node("index").value(std::to_string(f.index));
 
   // results
   if (!f.results.empty())
-    encode_value_list(node("results"), f.results);
+    encode_value_list(w, node("results"), f.results);
 
   // extra_vals
   if (!f.extra_vals.empty())
-    encode_value_list(node("extra_vals"), f.extra_vals);
+    encode_value_list(w, node("extra_vals"), f.extra_vals);
 
   // extra_strs
   if (!f.extra_strs.empty()) {
@@ -902,29 +1015,29 @@ void encode_frame(cvc::state &node, const eval_frame &f) {
   if (!f.extra_lists.empty()) {
     state_list sl(node("extra_lists"));
     for (auto &inner : f.extra_lists)
-      encode_value_list(sl.push_back(), inner);
+      encode_value_list(w, sl.push_back(), inner);
   }
 
   // extra_env
   if (f.extra_env)
-    encode_environment(node("extra_env"), f.extra_env);
+    w.write_env(node("extra_env"), f.extra_env);
 
   if (f.function_body)
     node("function_body").value("1");
 }
 
-eval_frame decode_frame(cvc::state &node, exec_context *ctx) {
+eval_frame decode_frame(part_reader &p, cvc::state &node) {
   eval_frame f;
-  f.expr = decode_value(node("expr"), ctx);
-  f.env = decode_environment(node("env"), ctx);
+  f.expr = p.value(node("expr"));
+  f.env = p.env(node("env"));
   f.phase = string_to_phase(node("phase").value());
   f.index = std::stoll(node("index").value());
 
   if (has_child(node, "results"))
-    f.results = decode_value_list(node("results"), ctx);
+    f.results = decode_value_list(p, node("results"));
 
   if (has_child(node, "extra_vals"))
-    f.extra_vals = decode_value_list(node("extra_vals"), ctx);
+    f.extra_vals = decode_value_list(p, node("extra_vals"));
 
   if (has_child(node, "extra_strs")) {
     state_list sl(node("extra_strs"));
@@ -935,11 +1048,11 @@ eval_frame decode_frame(cvc::state &node, exec_context *ctx) {
   if (has_child(node, "extra_lists")) {
     state_list sl(node("extra_lists"));
     for (size_t i = 0; i < sl.size(); ++i)
-      f.extra_lists.push_back(decode_value_list(sl.at(i), ctx));
+      f.extra_lists.push_back(decode_value_list(p, sl.at(i)));
   }
 
   if (has_child(node, "extra_env"))
-    f.extra_env = decode_environment(node("extra_env"), ctx);
+    f.extra_env = p.env(node("extra_env"));
 
   f.function_body = has_child(node, "function_body");
 
@@ -960,24 +1073,30 @@ struct frame_patch {
   value_t timeout;
 };
 
-void encode_state_impl(cvc::state &node, const evaluator_state &es,
+// Write `es` at `node`, every value and scope as part of `w`'s walk.
+void encode_state_impl(value_writer &w, cvc::state &node, const evaluator_state &es,
                        const std::optional<frame_patch> &patch);
+
+// Read the state encode_state_impl wrote at `node`, in the same order.
+evaluator_state decode_state_impl(part_reader &p, cvc::state &node);
 } // namespace
 
 void encode_evaluator_state(cvc::state &node, const evaluator_state &es) {
-  encode_state_impl(node, es, std::nullopt);
+  node(ONE_WALK_KEY).value(std::string("1"));
+  value_writer w(node);
+  encode_state_impl(w, node, es, std::nullopt);
 }
 
 namespace {
-void encode_state_impl(cvc::state &node, const evaluator_state &es,
+void encode_state_impl(value_writer &w, cvc::state &node, const evaluator_state &es,
                        const std::optional<frame_patch> &patch) {
   set_type(node, "evaluator_state");
 
   // Root expression
-  encode_value(node("root_expr"), es.root_expr);
+  w.write(node("root_expr"), es.root_expr);
 
   // Result
-  encode_value(node("result"), es.result);
+  w.write(node("result"), es.result);
 
   // Done flag
   node("done").value(std::string(es.done ? "1" : "0"));
@@ -1002,20 +1121,20 @@ void encode_state_impl(cvc::state &node, const evaluator_state &es,
       if (i + 1 == keep && trims && es.stack[i].results.size() > frame_args) {
         eval_frame waiting = es.stack[i];
         waiting.results.resize(frame_args);
-        encode_frame(sl.push_back(), waiting);
+        encode_frame(w, sl.push_back(), waiting);
       } else if (patch && patch->frame == i) {
         eval_frame waiting = es.stack[i];
         waiting.extra_lists[0][2] = patch->timeout;
-        encode_frame(sl.push_back(), waiting);
+        encode_frame(w, sl.push_back(), waiting);
       } else {
-        encode_frame(sl.push_back(), es.stack[i]);
+        encode_frame(w, sl.push_back(), es.stack[i]);
       }
     }
   }
 
   // Global environment
   if (es.global_env)
-    encode_environment(node("global_env"), es.global_env);
+    w.write_env(node("global_env"), es.global_env);
 
   // User macros — store as state_list entries with explicit names
   if (!es.user_macros.empty()) {
@@ -1028,7 +1147,7 @@ void encode_state_impl(cvc::state &node, const evaluator_state &es,
       for (auto &p : macro.first)
         pl.push_back().value(p.name);
       // Body
-      encode_value(entry("body"), macro.second);
+      w.write(entry("body"), macro.second);
     }
   }
 
@@ -1056,13 +1175,20 @@ void encode_state_impl(cvc::state &node, const evaluator_state &es,
 // ---------------------------------------------------------------------------
 
 evaluator_state decode_evaluator_state(cvc::state &node, exec_context *ctx) {
+  value_reader r(ctx);
+  part_reader p{r, one_walk_root(node)};
+  return decode_state_impl(p, node);
+}
+
+namespace {
+evaluator_state decode_state_impl(part_reader &p, cvc::state &node) {
   evaluator_state es;
 
   // Root expression
-  es.root_expr = decode_value(node("root_expr"), ctx);
+  es.root_expr = p.value(node("root_expr"));
 
   // Result
-  es.result = decode_value(node("result"), ctx);
+  es.result = p.value(node("result"));
 
   // Done
   es.done = has_child(node, "done") && node("done").value() == "1";
@@ -1071,12 +1197,12 @@ evaluator_state decode_evaluator_state(cvc::state &node, exec_context *ctx) {
   if (has_child(node, "stack")) {
     state_list sl(node("stack"));
     for (size_t i = 0; i < sl.size(); ++i)
-      es.stack.push_back(decode_frame(sl.at(i), ctx));
+      es.stack.push_back(decode_frame(p, sl.at(i)));
   }
 
   // Global environment
   if (has_child(node, "global_env"))
-    es.global_env = decode_environment(node("global_env"), ctx);
+    es.global_env = p.env(node("global_env"));
 
   // User macros
   if (has_child(node, "user_macros")) {
@@ -1090,7 +1216,7 @@ evaluator_state decode_evaluator_state(cvc::state &node, exec_context *ctx) {
         for (size_t j = 0; j < pl.size(); ++j)
           params.push_back(symbol{pl.at(j).value()});
       }
-      value_t body = decode_value(entry("body"), ctx);
+      value_t body = p.value(entry("body"));
       es.user_macros[name] = {std::move(params), std::move(body)};
     }
   }
@@ -1122,6 +1248,7 @@ evaluator_state decode_evaluator_state(cvc::state &node, exec_context *ctx) {
 
   return es;
 }
+} // namespace
 
 // ---------------------------------------------------------------------------
 // encode_process / decode_process
@@ -1166,8 +1293,10 @@ void rebind_natives(evaluator_state &st, const environment_ptr &natives) {
     return;
   std::unordered_set<const environment *> done;
   const auto rebind = [&](const environment_ptr &env) {
+    // A chain that reaches a scope already rebound (its frames share the global scope, say) stops
+    // there: past it is `natives`' own outer scope, which must not be rebound onto itself.
     environment *outermost = env.get();
-    while (outermost && outermost->outer)
+    while (outermost && outermost->outer && !done.count(outermost))
       outermost = outermost->outer.get();
     if (!outermost || outermost == natives.get() || !done.insert(outermost).second)
       return;
@@ -1200,6 +1329,10 @@ void encode_process(cvc::state &node, const process &proc) {
     throw std::runtime_error("snapshot: process " + std::to_string(proc.pid) +
                              " holds locks: " + detail::lock_home::describe_holds(proc));
   set_type(node, "process");
+  // One walk for the whole process: its state, signal handlers and exit values share the tables
+  // under `node`, so what they share stays shared.
+  node(ONE_WALK_KEY).value(std::string("1"));
+  value_writer w(node);
   // A parked lock waiter's wait child keeps TIMEOUT as given; the snapshot writes what is left
   // of it, so a restore doesn't start the wait's time over (protocol 5.11).
   std::optional<frame_patch> patch;
@@ -1212,7 +1345,7 @@ void encode_process(cvc::state &node, const process &proc) {
             .count();
     patch = frame_patch{stack.size() - 1, value_t(left > 0.0 ? left : 0.0)};
   }
-  encode_state_impl(node("state"), proc.state, patch);
+  encode_state_impl(w, node("state"), proc.state, patch);
   node("name").value(proc.name);
   node("status").value(std::string(to_string(proc.status)));
   node("priority").value(std::to_string(proc.priority));
@@ -1261,20 +1394,24 @@ void encode_process(cvc::state &node, const process &proc) {
   if (!proc.signal_handlers.empty()) {
     std::vector<std::pair<std::string, value_t>> handlers(proc.signal_handlers.begin(),
                                                           proc.signal_handlers.end());
-    encode_value(node("signal_handlers"), make_dict(std::move(handlers)));
+    w.write(node("signal_handlers"), make_dict(std::move(handlers)));
   }
   if (is_finished(proc.status)) {
-    encode_value(node("exit_code"), proc.exit_code);
+    w.write(node("exit_code"), proc.exit_code);
     if (proc.exit_error)
       node("exit_error").value(*proc.exit_error);
     if (proc.exit_exception)
-      encode_value(node("exit_exception"), *proc.exit_exception);
+      w.write(node("exit_exception"), *proc.exit_exception);
   }
 }
 
 process_ptr decode_process(cvc::state &node, exec_context *ctx) {
+  // The state, the signal handlers and the exit values are read in the order encode_process
+  // wrote them, as one walk (or a walk each, from an older snapshot).
+  value_reader r(ctx);
+  part_reader p{r, one_walk_root(node)};
   process_ptr proc = make_process();
-  proc->state = decode_evaluator_state(node("state"), ctx);
+  proc->state = decode_state_impl(p, node("state"));
   proc->name = child_text(node, "name");
   proc->status = parse_process_status(child_text(node, "status"));
   proc->priority = static_cast<int>(std::strtol(child_text(node, "priority").c_str(), nullptr, 10));
@@ -1331,17 +1468,17 @@ process_ptr decode_process(cvc::state &node, exec_context *ctx) {
   }
 
   if (has_child(node, "signal_handlers")) {
-    const value_t handlers = decode_value(node("signal_handlers"), ctx);
+    const value_t handlers = p.value(node("signal_handlers"));
     if (const auto *dp = std::get_if<dict_ptr>(&handlers.v); dp && *dp)
       for (const auto &[sig, handler] : **dp)
         proc->signal_handlers[sig] = handler;
   }
   if (has_child(node, "exit_code"))
-    proc->exit_code = decode_value(node("exit_code"), ctx);
+    proc->exit_code = p.value(node("exit_code"));
   if (has_child(node, "exit_error"))
     proc->exit_error = node("exit_error").value();
   if (has_child(node, "exit_exception"))
-    proc->exit_exception = decode_value(node("exit_exception"), ctx);
+    proc->exit_exception = p.value(node("exit_exception"));
   proc->create_time = std::chrono::steady_clock::now();
   return proc;
 }

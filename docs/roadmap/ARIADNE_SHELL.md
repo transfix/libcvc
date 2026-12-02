@@ -1,7 +1,8 @@
 # Ariadne shell: one document that hosts other documents
 
-*Draft design, 2026-11-22, with the decisions of 2026-11-23 in section 6. Nothing in it is
-built. The section numbers in [ARIADNE.md](../ARIADNE.md) are cited as §N.*
+*Draft design, 2026-11-22, with the decisions of 2026-11-23 in section 6. SH0, SH1, SH2, SH4, SH8
+and SH11 are built (their "As built" notes below); the rest is not. The section numbers in
+[ARIADNE.md](../ARIADNE.md) are cited as §N.*
 
 ## 1. Goal
 
@@ -126,7 +127,7 @@ windows:
   - window: Launcher                             # the catalog as a table, Open buttons
     children: [...]
 root:
-  - load: cvc://components/processes.ari         # 4.7
+  - load: cvc://components/dev/processes.ari         # 4.7
     as: processes
   - mounts: shell.apps                           # 4.2: one isolated mount per entry
     allow: { bind: shell.allow }                 # empty: any file or link (4.2, 4.13)
@@ -238,10 +239,15 @@ the §11 caveat.
   `<sub>.scenes.<id>`). `SceneViews` resolves a viewport's scene by the scope it is drawn in: a
   mounted document's viewports find their mount's scene, `scene: { mount: <as> }` the scene at
   `includes.<as>`, and the scene window's view is the scene's own viewport drawn into the
-  window's texture (no mirror). Not built: a mounted scene's `world:` block (vehicles), its keys
-  (SH7), the main view (SH6, 4.4), a repeated `load:`'s scene, and a world for a mounted scene on a
-  host without a scene adapter (`ari`: a `mounts:` entry with a scene is refused there, naming
-  `gl.scene`, and a `load:`'s is warned about).
+  window's texture (no mirror). On a host whose adapter draws no mounted scene (`ari`, with none;
+  `arigl --terminal`, whose `TerminalScene` draws only its document's own) a `mounts:` entry with a
+  scene is refused, named, and a `load:`'s is not drawn, with a warning; its world runs there
+  undrawn, on its own clock, as the document's own does. A fragment's `world:` block is kept on
+  its mount (`MountScene::world`) and applied to its scene as a document's own is, so its vehicles
+  spawn at its sub-prefix. A `load:` under `repeat:` has a scene per instance, each a mount of its
+  own at its instance's scope (`ScenePlan::repeat`, counted each frame in `Runtime::scene_mounts`);
+  their scene windows are not in the Windows menu and the main view shows none. Its keys came with
+  SH7 and the main view with SH6 (4.4).
 
 ### 4.4 Where an application's scene is drawn: its window or the main view
 
@@ -367,8 +373,8 @@ nothing else: the SceneGraph, its world and its bodies stay as they are.
   (`RealizedScene::scene_world_clock`, a `SceneClockDriver` and `SceneWorld::build` given that
   clock), so its physics, animations and `<sub>.sim.*` keys are its own; its `scenes:` read it and
   do not drive it. Node types look the clock up by their bind prefix (cvcGL's water, weather,
-  L-system, world, swarm and vehicle nodes do); a `nav_swarm` node's navigator
-  (`scene_swarm.cpp`) still reads `app.world_clock()`. The shell's setting is the slot's
+  L-system, world, swarm and vehicle nodes do, and a `nav_swarm` node's navigator,
+  `scene_swarm.cpp`, by its keys). The shell's setting is the slot's
   `in_background:` (`shell.ari` binds it to `shell.settings.hold_background`, with no page for it
   until SH14); an entry's `background` wins over it, and a `load:` takes `in_background:` (its
   `background:` is the backdrop every widget takes). Drawn nowhere means no view of the scene was
@@ -910,7 +916,7 @@ meta:
   `includes.fe` for a mount's. Runtime-started processes already carry their scope
   (`live_actions_`, the mounts' ticks). `process_info` gets it from the process's context. The
   threaded plan's published rows (state-exec-perf S2-Q9) carry it too.
-- **`components/processes.ari`** is a window with a table: application (its `scope` looked up in
+- **`components/dev/processes.ari`** is a window with a table: application (its `scope` looked up in
   `ariadne.apps`), pid, name, status, steps, what it waits on, memory, and a Kill button. Its
   `on_tick:` polls `(ps)` twice a second into its own state, with a cap on the rows. The outermost
   document's rows are named by its `meta.name`.
@@ -1095,7 +1101,8 @@ mounts or loads in turn):
   and the principal. The safe list: `has?`, `notify`, `notify-clear-all`, `raster-*`, the mount
   verbs (which refuse for a mounted document; `app-request-view` is answered by its
   `request.main_view` token and the override, 4.14), and the network verbs SH11 binds to its
-  principal (`http-get`, `http-request`, `fetch`, `ws-*`, `net-allowed?`, `net-auth-*`).
+  principal (`http-get`, `http-request`, `fetch`, `ws-*`, `net-allowed?`, `net-auth-*`). An
+  async verb's `-async` form is safe, or granted, as its plain form is.
   `(has? NAME)` is false for a denied one. **The list per principal** is `ScopePrincipal::host_verbs`, from the
   entry's `shell.apps.<as>.verbs`, which only the shell's document writes; a required `requires:`
   entry naming a denied verb refuses the mount, an optional one does not. A mount inside a
@@ -1856,7 +1863,7 @@ ship drawn under the UI.
 
 | Phase | Content | Tests |
 |---|---|---|
-| SH0 | `scope` on `(ps)` and `(inspect)` rows; the `ariadne.apps.*` mirror; `components/processes.ari` | runtime: a mount's resident is listed with its scope; Kill from the view; `ari test` on the component |
+| SH0 | `scope` on `(ps)` and `(inspect)` rows; the `ariadne.apps.*` mirror; `components/dev/processes.ari` | runtime: a mount's resident is listed with its scope; Kill from the view; `ari test` on the component |
 | SH1 | `mounts:` and the verbs, `allow:`, the `requires:` check at mount; a `data:` entry's `uri: { arg }`; a budget per mount with defaults by principal and the shell's notice (4.11); `shell.ari` with a catalog of the example documents without scenes (`tray_demo`, `json_feed`, `apps/counter`) | runtime and loader: open, close (its memory freed), reopen with state kept, hot reload, refused URI, unmet `requires:`; a busy mount held to its budget while the others run; a tmux run on FTXUI |
 | SH2 | Views drawn into textures (4.4): every `viewport` renders into a texture of its own and draws it as an image in its window; no background hole. A cvcGL change every view gains from | goldens of a window over a view and a view's window over another window, each stacking right; a scrolled and a clipped view; the first frame drawn; picks still land |
 | SH3 | Scenes of mounted documents, for `load:` and `mounts:`: `realize_mount`, `clear_mount`, `viewport scene: { mount }`; the scene window (`view: window`), its scene's own renderer into a texture; a world clock per scene, at its `clock: hz` or the shell's rate; background worlds running, held by the setting or per application | loader: a fragment's scene is parsed; AriRuntime: two mounts' scenes realized apart, binds resolve under the sub-prefix; two worlds side by side step at their own rates, and one without a rate at the shell's; a held world is not stepped while its window is closed; a golden of two applications' scene windows overlapping, one with a `volren` node |
@@ -1957,6 +1964,7 @@ The closed `.ari` schema (transfix/libcvc#1464, open) learns the new keys (`moun
 - Relay and conference documents as applications. They need a `relay:` block and the host verbs
   of an `AppRuntime` of their own.
 - Scenes in the terminal hosts. `ari`'s backends draw no scene, so there the shell runs documents
-  without scenes; `arigl --terminal` draws scenes (§9.2).
+  without scenes; `arigl --terminal` draws its document's own scene (§9.2) but no mounted one, so
+  it refuses a `mounts:` entry with a scene as `ari` does (`SceneAdapter::draws_mounts`).
 - Out-of-process principals in the first version. They are on the roadmap as SH17, with a design
   of their own; the in-process sandbox and the format list come first.

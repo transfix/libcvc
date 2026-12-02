@@ -210,11 +210,13 @@ public:
   // for a terrain; each generated_world node run here (its world made now, its world.* keys under
   // `bind_prefix`), its colliders a body: on it; each data node's dataset watched (under
   // `bind_prefix`). `stats_key` is the absolute state path the telemetry goes under ("" = none).
-  // Null when the scene has no world or its world could not be made (it warns).
+  // Null when the scene has no world or its world could not be made (it warns). `clock` is the
+  // clock it steps on, as build()'s: null, the app's; a mounted scene's own otherwise.
   static std::unique_ptr<SceneWorld> from_scene(cvc::app &app, const Scene &scene,
                                                 const std::string &bind_prefix,
                                                 const std::string &stats_key,
-                                                std::vector<std::string> *warnings);
+                                                std::vector<std::string> *warnings,
+                                                cvc::world_clock *clock = nullptr);
 
   // The world from bodies a renderer already holds: their nodes, world matrices and meshes, and
   // the heightfields by node id for terrain bodies. Problems warn, naming the node, and leave that

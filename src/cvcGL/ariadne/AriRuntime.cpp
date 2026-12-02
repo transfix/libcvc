@@ -318,6 +318,7 @@ public:
 
   // A VTK renderer: a node's shader: block compiles here (gl.scene.shaders).
   bool runs_shaders() const override { return true; }
+  bool draws_mounts() const override { return true; } // each in its scene window (SH3)
 
   // The document's read lane, for a node's repeat: (expr). The scenes count through count(), so a
   // runtime that has gone (an empty count_) is never called.

@@ -24,7 +24,9 @@
 #include <cvc/ariadne/value.h>
 #include <cvc/core/app.h>
 #include <cvc/core/clock_follower.h>
+#include <cvc/core/scene_clocks.h> // a mounted scene's own clock (ARIADNE_SHELL.md 4.4)
 #include <cvc/core/sim_tick.h>
+#include <cvc/core/thread_support.h>
 #include <cvc/core/world_clock.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/nav/coef_mlp.h>
@@ -45,7 +47,7 @@
 
 // A worker thread for the navigator wherever there are threads: natively, and in a browser built
 // with them (a cross-origin-isolated page). A browser without them steps it on the frame's thread.
-#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+#if !defined(CVC_NO_THREADS)
 #define CVC_SWARM_WORKER 1
 #else
 #define CVC_SWARM_WORKER 0
@@ -558,10 +560,15 @@ struct SceneSwarm::impl {
     load_policy();
     // The navigator's step is 7 quanta of the suite quantum on the scene's clock (cvc/core/
     // sim_tick.h), as the world's vehicles have it; a clock that has already ticked keeps its own,
-    // and sim_thread refuses a step that is not a whole number of its quanta.
-    cvc::adopt_sim_clock(app.world_clock());
+    // and sim_thread refuses a step that is not a whole number of its quanta. The scene's clock is
+    // the one at or above its keys: a mounted scene's own in the shell, else the app's.
+    cvc::adopt_sim_clock(clock());
     seed_keys();
   }
+
+  // The clock of the scene its keys are under (cvc/core/scene_clocks.h): a mounted scene's own,
+  // else the app's world clock.
+  cvc::world_clock &clock() { return cvc::scene_clock(app, keys); }
 
   ~impl() {
 #if CVC_SWARM_WORKER
@@ -811,7 +818,7 @@ struct SceneSwarm::impl {
     // The world's first frame, read here before a worker owns it: a view has every agent at its
     // start from the frame the world is in, not only once the worker has published.
     read_frame(true);
-    cvc::world_clock &clock = app.world_clock();
+    cvc::world_clock &clock = this->clock();
 #if CVC_SWARM_WORKER
     if (spec.worker) {
       try {
@@ -1352,7 +1359,7 @@ struct SceneSwarm::impl {
     if (!built)
       return false;
     if (!thread) {
-      for (std::uint64_t s = follower.take(app.world_clock()); s > 0; --s)
+      for (std::uint64_t s = follower.take(clock()); s > 0; --s)
         world->step(0);
     } else if (wait) {
       thread->wait_caught_up(10.0);

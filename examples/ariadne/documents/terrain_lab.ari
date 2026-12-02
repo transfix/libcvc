@@ -218,7 +218,7 @@ scene:
     # bodies in it make waves.
     - node: water
       type: water
-      world: world         # the generated_world whose ground it fills below `level`
+      ground: world        # the generated_world whose ground it fills below `level`
       level: 0             # as the world's water_level
       wind_speed: 9        # m/s: its own wind, used only if the scene's wind.speed is cleared
       wind_dir: 30         # degrees: the way the waves travel, from +x toward +y (likewise)
