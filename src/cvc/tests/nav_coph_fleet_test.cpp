@@ -406,6 +406,13 @@ TEST(CophFleet, ResumesOnlyAnAgentAtItsGoal) {
 
 TEST(CophFleet, TheEnergyAccountStaysAtRoundOffOverALongRun) {
   // The crossing until both agents are done (at most 2,000 ticks), with the fleet's own draws.
+  // Each agent's update shaping jumps, added in turn, are torch's over the same run
+  // (staggered_demo.execute with the fleet's draws, as GRL-SNAM's tests/coph/test_native_parity.py
+  // runs it; GRL-SNAM main f258ac8), within that test's tolerance: 1e-9 of the potentials the
+  // jumps are taken from, summed over the updates. Learner.shaping_energy takes them at the
+  // navigation target; at the goal they would be -0.3192 and -0.2124.
+  const double torch_jumps[2] = {-0.22392598785682039, -0.15587904897917979};
+  const double potentials[2] = {4465.6, 4587.8};
   const coph_config cfg = profile(2000);
   coph_fleet_config fc;
   fc.cfg = cfg;
@@ -425,6 +432,7 @@ TEST(CophFleet, TheEnergyAccountStaysAtRoundOffOverALongRun) {
     EXPECT_GT(e.work, 1.0);
     EXPECT_LE(std::fabs(e.residual), 1e-9 * (e.work + e.heat)) << "agent " << i;
     EXPECT_FALSE(f.hit(i)) << "agent " << i;
+    EXPECT_NEAR(e.shaping_jumps, torch_jumps[i], 1e-9 * potentials[i]) << "agent " << i;
   }
 }
 

@@ -158,7 +158,7 @@ form and `if` dropped forms after its else branch, silently; scripts that wrappe
 **JSON:** `json-parse`, `json-encode` ([below](#json))
 **List:** `list`, `car`, `cdr`, `cons`, `nth`, `set-nth`, `length`, `append`, `slice`, `del-nth`
 **Dict:** `dict`, `get-attr`, `set-attr`, `del-attr`
-**Type:** `null?`, `list?`, `type-of`, `generator?`, `is-int`, `is-float`, `is-string`
+**Type:** `is-null`, `is-list`, `type-of`, `generator?`, `is-int`, `is-float`, `is-string`
 **Conversion:** `int` (to integer), `float` (to float)
 **I/O:** `print`
 **Generator:** `generator`, `next`, `range`, `collect`, `gen-done?`
@@ -506,10 +506,10 @@ arguments, a malformed special form, calling a non-function), `ValueError`, `Key
 limit), `ParseError`. A program can't catch a kill: a step, time or memory limit, `kill`, or an
 evaluator's timeout or `interrupt()` ends it with no handler or `finally` run.
 
-**The built-in classes are read-only.** There are 17 (`Exception`, `RuntimeError`, `TypeError`,
+**The built-in classes are read-only.** There are 19 (`Exception`, `RuntimeError`, `TypeError`,
 `ValueError`, `NameError`, `KeyError`, `IndexError`, `ArithmeticError`, `MemoryError`,
-`ParseError`, `TimeoutError`, `NativeError`, `PythonError`, `LockError`, `DeadlockError`,
-`PermissionError`, `AssertionError`), and each class dict is one per OS process, shared by every
+`ParseError`, `TimeoutError`, `NativeError`, `PythonError`, `WasmError`, `LockError`,
+`DeadlockError`, `PermissionError`, `AssertionError`, `RecursionError`), and each class dict is one per OS process, shared by every
 program in it. So no program may change one:
 
 - `set-attr` and `del-attr` on one raise `TypeError`: `set-attr: built-in class is read-only:
@@ -1637,8 +1637,8 @@ are `""` and a loaded document's are `includes.<as>` (`includes.<as>.<i>` for a 
 a Processes view names each row's application from it (docs/roadmap/ARIADNE_SHELL.md 4.10,
 `components/processes.ari`). A spawned or forked child keeps its parent's owner root and
 chroot, so it has its parent's scope. The cluster's process rows (`exec_coordinator`'s
-`serialize_process_info`) carry it, and a migrated process keeps its owner root
-(`state_value_codec`).
+`serialize_process_info`) carry it, and a snapshot keeps its owner root (`encode_process`).
+Coordinator migration does not carry it yet (section 9).
 
 **A frame budget several processes share: `frame_account`.** `execute_options::account` gives a
 process a `frame_account` (process.h): the steps and seconds of evaluation it and the others given
@@ -3168,8 +3168,11 @@ short-circuits this by directly injecting an `election-victory` message.
 
 ## 9. Process Migration
 
-Processes can be migrated from one node to another.  The migration
-protocol is: pause → serialize → send → resume on target → kill on source.
+A process can be migrated from one node to another: pause → serialize → send → start on the
+target → kill on the source. Today only the process's metadata travels. The target starts a new
+process that runs `nil` under that metadata, so the program does not go on there from where it
+was (see "What Migrates" below). Carrying the program itself is Stage M of
+[`docs/STATE_EXEC_THREADED.md`](STATE_EXEC_THREADED.md) 4.20.
 
 ### Initiating Migration (C++)
 
@@ -3216,17 +3219,34 @@ state tree that an external coordinator monitors:
 
 ### What Migrates
 
-- Process name, priority, UID, GID
-- Evaluator state (stack, variables, program counter)
-- Resource limits (max_steps, max_time, max_memory, max_messages)
-- Accumulated statistics (step_count, elapsed_time)
+Metadata only. `serialize_process_for_migration` (`exec_coordinator.cpp`) writes a small JSON
+record, and `ingest_migrated_process` on the target submits `nil` with what the record gives:
+
+- the name (`"migrated"` if it has none);
+- the base priority and its floor, with whether a host gave the floor; the target then applies
+  its own policy's floor over them;
+- the UID and GID;
+- `max_memory`, `max_time` and `max_messages`.
+
+The record also carries `parent_pid`, `step_count` and `elapsed_time`, which the target does not
+apply.
 
 ### What Does Not Migrate
 
+- The evaluator state: the stack, the variables and where the program was. The new process on the
+  target runs `nil` and finishes. The source writes no snapshot: `encode_process`, which a
+  scheduler's `snapshot()` uses, is not called.
+- `max_steps`, `max_step_time`, `max_message_bytes` and the other limits not listed above.
+- The owner, the owner root, the chroot and the account.
+- What the process has used (steps, time, messages, async charges).
+- Signal handlers, pending signals, watches and messages waiting on its channels.
 - Open file handles or OS resources
-- In-flight signals
 - The `on_complete` callback
 - Memory tracker ownership (re-registered on target)
+
+A scheduler's own `snapshot()` and `restore()` carry far more: the evaluator state, the limits,
+what the process has used and its signal handlers. The header comment of `state_value_codec.h`
+says what a snapshot keeps and what it leaves out.
 
 ---
 
@@ -3511,7 +3531,7 @@ text and bytes.
 (math.random)        ;; => a float in [0, 1)
 ```
 
-### Module: `collections` (12 functions)
+### Module: `collections` (13 functions)
 
 `collections.map`, `filter` and `reduce` take the list first, then a function. It can be a
 builtin, a stdlib function, a host function (pycvc's `register_fn`) or a DSL function
@@ -3765,7 +3785,7 @@ unique socket paths (incorporating PID or a UUID) and
 ├─────────────────────────────────────────────────────────────────┤
 │  exec_coordinator.h → leader election, submit, migrate, admin  │
 ├─────────────────────────────────────────────────────────────────┤
-│  state_value_codec.h   → value_t ↔ JSON serialization         │
+│  state_value_codec.h   → value_t ↔ cvc::state snapshots       │
 │  task.h                → C++20 coroutine support               │
 ├─────────────────────────────────────────────────────────────────┤
 │  cvc::state            → hierarchical state tree               │
@@ -3783,7 +3803,9 @@ unique socket paths (incorporating PID or a UUID) and
 - **Intrinsics** bridge DSL code to C++ APIs (state tree, scheduler, etc.)
 - **exec_coordinator** sits above the scheduler and provides distributed
   services via `state_message_bus`
-- **state_value_codec** enables migration by serializing evaluator state
+- **state_value_codec** writes values, evaluator states and processes into `cvc::state`
+  subtrees and reads them back: a scheduler's `snapshot()` and `restore()`. Coordinator
+  migration does not use it yet (section 9)
 
 ### Header Dependency Graph
 

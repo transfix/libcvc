@@ -303,6 +303,7 @@ root:
 // A host with gl.scene that realizes an application's scene and draws nothing: only an application
 // with a scene this host draws can be in front (ARIADNE_SHELL.md 4.4, SH6).
 struct DrawsScenes : SceneAdapter {
+  bool draws_mounts() const override { return true; }
   void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
   bool realize_mount(const std::string &, const Scene &, const std::vector<Scene> &,
                      const std::string &, std::vector<std::string> *) override {

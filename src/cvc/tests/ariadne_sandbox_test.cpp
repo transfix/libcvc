@@ -11,10 +11,12 @@
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/data.h> // register_data_generator: a made dataset
 #include <cvc/ariadne/media.h>
+#include <cvc/ariadne/net_host.h> // enable_net: the network verbs, sandboxed
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
+#include <cvc/net/http_client.h> // have_http_backend
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h> // list_processes: a box's live processes
 #include <filesystem>
@@ -222,6 +224,43 @@ TEST(AriadneSandbox, TheSafeVerbsAreSortedAndNamed) {
   EXPECT_TRUE(sandbox_verb_allowed(as("local"), "quit"));
   EXPECT_FALSE(sandbox_verb_allowed(as("file:/x"), "quit"));
   EXPECT_TRUE(sandbox_verb_allowed(as("file:/x", {"quit"}), "quit"));
+  // An async verb's -async form goes as its plain form does (ARIADNE_SPEC.md 11.7): safe when it
+  // is, granted with it, refused without it.
+  for (const char *async : {"http-get-async", "http-request-async", "fetch-async", "ws-open-async",
+                            "app-open-async", "app-info-async"})
+    EXPECT_TRUE(sandbox_safe_verb(async)) << async;
+  EXPECT_FALSE(sandbox_safe_verb("file-pick-async"));
+  EXPECT_FALSE(sandbox_safe_verb("-async"));
+  EXPECT_FALSE(sandbox_verb_allowed(as("file:/x"), "file-pick-async"));
+  EXPECT_TRUE(sandbox_verb_allowed(as("file:/x", {"file-pick"}), "file-pick-async"));
+}
+
+// In a sandboxed program the network verbs' -async forms are there as their plain forms are:
+// bound as they are, so has? says so, not the stub that raises a PermissionError.
+TEST(AriadneSandbox, TheNetworkVerbsAsyncFormsGoAsTheirPlainForms) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "libcvc built without an HTTP backend";
+  cvc::app app;
+  NetHostConfig net;
+  net.enabled = true;
+  net.allow = {"http://api.test"};
+  ASSERT_EQ(enable_net(app, net), "");
+  {
+    Loaded doc(app, "shell", "async_net");
+    const std::string box = "shell.includes.box";
+    ASSERT_EQ(set_scope_principal(app, box, as("file:/tmp/apps")), "");
+    ASSERT_EQ(run_in(doc.art, box,
+                     "(begin (state-set \"plain\" (has? \"http-get\"))"
+                     " (state-set \"async\" (has? \"http-get-async\"))"
+                     " (state-set \"fetch\" (has? \"fetch-async\"))"
+                     " (state-set \"pick\" (has? \"file-pick-async\")))"),
+              "");
+    EXPECT_EQ(val(app, box + ".plain"), "true");
+    EXPECT_EQ(val(app, box + ".async"), "true");
+    EXPECT_EQ(val(app, box + ".fetch"), "true");
+    EXPECT_EQ(val(app, box + ".pick"), "false") << "file-pick needs a grant, in either form";
+  }
+  disable_net(app);
 }
 
 TEST(AriadneSandbox, ADocumentReadsItsOwnFilesAndNothingElse) {

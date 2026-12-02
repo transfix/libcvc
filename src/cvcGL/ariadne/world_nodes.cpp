@@ -100,6 +100,16 @@ constexpr cvc::lod::quality_preset kLodPreset = cvc::lod::quality_preset::balanc
 #endif
 const char *const kColorNames[] = {"material", "risk", "occupancy", "height", "water"};
 
+// A world look key that turns a part on or off (`water:`, `underside:`): a flag (ARIADNE_SPEC.md
+// 2.2), or a number, 0 for off, as generated_world's schema has it. `dflt` when it is neither.
+bool look_flag(const ari::Value &props, const char *key, bool dflt) {
+  const ari::Value *v = props.find(key);
+  if (!v)
+    return dflt;
+  const double d = v->as_double(std::nan(""));
+  return std::isnan(d) ? v->as_bool(dflt) : d != 0.0;
+}
+
 int color_from(const std::string &s, int def) {
   for (int i = 0; i < 5; ++i)
     if (s == kColorNames[i])
@@ -1450,8 +1460,8 @@ std::shared_ptr<GraphicsNode> realize_generated_world(SceneGraph &sg, const ari:
   rt->color = color_from(n.props.str("color", "material"), 0);
   rt->texture_size = std::max(256, std::min(4096, int(n.props.num("texture", 2048.0))));
   rt->soft = n.props.str("look", "soft") != "classic";
-  rt->show_water = n.props.num("water", 1.0) != 0.0;
-  rt->show_underside = n.props.num("underside", 1.0) != 0.0;
+  rt->show_water = look_flag(n.props, "water", true);
+  rt->show_underside = look_flag(n.props, "underside", true);
   rt->library = &ari::generated_world_library(app, n, warnings);
 
   // world.*, or under the node's `keys:` prop (node_key) so two worlds keep separate panels.
@@ -1831,8 +1841,8 @@ std::shared_ptr<DataWorldView> make_data_world_view(SceneGraph &sg, const ari::S
   rt->root = group;
   rt->publishes = false;
   rt->soft = n.props.str("look", "soft") != "classic";
-  rt->show_water = n.props.num("water", 1.0) != 0.0;
-  rt->show_underside = n.props.num("underside", 0.0) != 0.0;
+  rt->show_water = look_flag(n.props, "water", true); // `water: false` too, not only 0
+  rt->show_underside = look_flag(n.props, "underside", false);
   rt->texture_size = std::max(256, std::min(4096, int(n.props.num("texture", 2048.0))));
   // Its progress, under <id>.draw.* (busy, progress, phase, status), and the trees' sway.
   auto key = [&bind_prefix, &n](const char *leaf) {

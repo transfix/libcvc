@@ -244,14 +244,17 @@ TEST_F(RecursiveGapsTest, DefclassSkipsMalformedMethodEntries) {
 }
 
 TEST_F(RecursiveGapsTest, DefclassClosureParentWithoutClassDict) {
-  // A closure parent has no __cls_dict__ in its captured env; class is
-  // still created, just without a super chain.
-  EXPECT_EQ(eval_int("(begin (set Q (lambda (x) x)) "
-                     "(defclass CQ Q (n (self) 4)) (send (CQ) \"n\"))"),
-            4);
-  EXPECT_EQ(eval_int("(begin (set Q2 (lambda (x) x)) "
-                     "(defclass CR (Q2) (n (self) 5)) (send (CR) \"n\"))"),
-            5);
+  // A closure that is not a class (no __cls_dict__ in its captured env) is no parent: a NameError,
+  // not a class made without one (ARIADNE_SPEC.md 11.3), as the stackless evaluator has it.
+  EXPECT_THROW(eval("(begin (set Q (lambda (x) x)) (defclass CQ Q (n (self) 4)))"),
+               std::runtime_error);
+  EXPECT_THROW(eval("(begin (set Q2 (lambda (x) x)) (defclass CR (Q2) (n (self) 5)))"),
+               std::runtime_error);
+  EXPECT_EQ(eval_string("(begin (set Q3 (lambda (x) x))"
+                        " (try (defclass CS Q3) (catch (NameError e) \"name\")))"),
+            "name");
+  // A class defclass made is one, through the closure its name is bound to.
+  EXPECT_EQ(eval_int("(begin (defclass P (n (self) 6)) (defclass CP P) (send (CP) \"n\"))"), 6);
 }
 
 TEST_F(RecursiveGapsTest, DirectEvaluateListEdgeValues) {

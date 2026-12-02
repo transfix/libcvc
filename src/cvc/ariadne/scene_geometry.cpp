@@ -24,6 +24,7 @@
 #include <cvc/model/model_file_io.h>
 #include <cvc/world/generated_world.h> // source.heightfield.generator: a cvc::world terrain
 #include <exception>
+#include <filesystem>
 #include <stdexcept>
 
 namespace cvc {
@@ -37,17 +38,31 @@ void warn(std::vector<std::string> *w, const std::string &m) {
 }
 
 // §13.4: resolve a node's source: URI to a local path a reader (read_geometry / cvc::volume) can
-// open — file:// in place, any other scheme spilled to an owned temp file. On failure, warn with
-// the node id and return an unset ResolvedFile (ok=false); the caller returns early. The returned
-// object must stay alive for the whole read (it owns any temp file).
+// open — file:// in place, any other scheme spilled to an owned temp file. A relative path is the
+// declaring document's (resolve_node_file). On failure, warn with the node id and return an unset
+// ResolvedFile (ok=false); the caller returns early. The returned object must stay alive for the
+// whole read (it owns any temp file).
 ResolvedFile resolve_source(cvc::app &app, const SceneNode &n, std::vector<std::string> *warnings) {
-  ResolvedFile rf = resolve_to_file(app, n.source_file);
+  ResolvedFile rf = resolve_node_file(app, n.source_file, n.base_dir);
   if (!rf.ok)
     warn(warnings, "ari: scene node '" + n.id + "': " + rf.error);
   return rf;
 }
 
 } // namespace
+
+ResolvedFile resolve_node_file(cvc::app &app, const std::string &uri, const std::string &base_dir) {
+  ResolvedFile rf = resolve_to_file(app, uri, base_dir);
+  if (rf.ok && !base_dir.empty()) {
+    std::error_code ec;
+    if (!std::filesystem::exists(rf.path, ec)) { // not beside the document: the working directory's
+      ResolvedFile cwd = resolve_to_file(app, uri);
+      if (cwd.ok && std::filesystem::exists(cwd.path, ec))
+        rf = std::move(cwd);
+    }
+  }
+  return rf;
+}
 
 // A flat quad with UP normals spanning [-size/2, +size/2]² at z=0 — the built-in `plane` primitive
 // (source: { plane: { size } }): a ground / shadow receiver that needs no asset. Colour comes from

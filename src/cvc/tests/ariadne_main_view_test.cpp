@@ -107,8 +107,11 @@ struct RecordingBackend : Backend {
 };
 
 // A host with gl.scene that records what it is told: the mounts it realized, the one in the main
-// view, and whether the document's own main view is drawn.
+// view, and whether the document's own main view is drawn. `own_only`: it draws only the
+// document's own scene, as arigl --terminal's TerminalScene does.
 struct FrontScene : SceneAdapter {
+  bool own_only = false;
+  bool draws_mounts() const override { return !own_only; }
   std::set<std::string> mounts;
   std::string front;
   std::vector<std::string> fronts; // each show_front
@@ -116,6 +119,8 @@ struct FrontScene : SceneAdapter {
   void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
   bool realize_mount(const std::string &id, const Scene &, const std::vector<Scene> &,
                      const std::string &, std::vector<std::string> *) override {
+    if (own_only)
+      return false;
     mounts.insert(id);
     return true;
   }
@@ -195,10 +200,13 @@ struct Shell {
   std::unique_ptr<AppRuntime> art;
   RecordingBackend be;
   std::string scene_uri, plain_uri;
-  // `gl`: a host with a scene adapter (arigl), else none (ari).
-  Shell(const std::string &name, bool gl = true, const std::string &doc = kShellDoc)
+  // `gl`: a host with a scene adapter (arigl), else none (ari). `own_only`: that adapter draws
+  // only the document's own scene (arigl --terminal).
+  Shell(const std::string &name, bool gl = true, const std::string &doc = kShellDoc,
+        bool own_only = false)
       : dir(fs::temp_directory_path() / name) {
     fs::remove_all(dir);
+    scene.own_only = own_only;
     scene_uri = write_doc(dir, "scene.ari", kSceneApp).generic_string();
     plain_uri = write_doc(dir, "plain.ari", kPlainApp).generic_string();
     const fs::path shell = write_doc(dir, "shell.ari", doc);
@@ -489,6 +497,26 @@ TEST(AriadneMainView, WithoutGlTheMainViewIsRefusedByName) {
   s.frame();
   EXPECT_EQ(s.be.drawn.size(), 1u) << "the shell runs on, its main window drawn";
   EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "color");
+  EXPECT_FALSE(s.be.has_item("Show in the main view"));
+}
+
+// A host whose adapter draws only its document's own scene (arigl --terminal: TerminalScene) has
+// gl.scene, but draws no application's scene: one with a scene is refused at mount, named, and a
+// load:'s, which runs without its scene, cannot take the main view, said why.
+TEST(AriadneMainView, AHostThatDrawsOnlyItsOwnSceneShowsNoApplicationInFront) {
+  const std::string doc = std::string(kShellDoc) + "  - load: scene.ari\n    as: side\n";
+  Shell s("ariadne_main_view_own_scene", /*gl=*/true, doc, /*own_only=*/true);
+  put(s.app, "ui.shell.shell.apps.a.uri", s.scene_uri);
+  ASSERT_TRUE(s.until([&] { return peek(s.app, "ui.shell.shell.apps.a.status") == "refused"; }));
+  const std::string why = peek(s.app, "ui.shell.shell.apps.a.error");
+  EXPECT_NE(why.find("a mounted scene"), std::string::npos) << why;
+  ASSERT_TRUE(s.open("p", s.plain_uri));
+  s.frame();
+  EXPECT_NE(s.scene_of("side"), "1") << "the load:'s scene is not drawn";
+  const std::string err = s.run("(app-view \"side\" \"main\")");
+  EXPECT_NE(err.find("draws no application's scene"), std::string::npos) << err;
+  EXPECT_EQ(s.front(), "");
+  EXPECT_TRUE(s.scene.mounts.empty());
   EXPECT_FALSE(s.be.has_item("Show in the main view"));
 }
 

@@ -647,47 +647,33 @@ value_t evaluator::do_defclass(const std::vector<value_t> &args, const environme
   size_t methods_start = 1;
   dict_ptr super_cls_dict;
 
+  // The parent's class dict: the one its constructor closes over (a class defclass made), else
+  // the one bound beside its name (a built-in class's). A name no class has is a NameError, not a
+  // class with no parent.
+  const auto parent_dict = [&env](const std::string &parent) -> dict_ptr {
+    if (const value_t *pv = env->lookup(parent))
+      if (const auto *pc = std::get_if<closure_ptr>(&pv->v))
+        if (const value_t *cd = (*pc)->env_snapshot->lookup("__cls_dict__"))
+          if (const auto *d = std::get_if<dict_ptr>(&cd->v))
+            return *d;
+    if (const value_t *cd = env->lookup(parent + ".__cls_dict__"))
+      if (const auto *d = std::get_if<dict_ptr>(&cd->v))
+        return *d;
+    throw dsl_error("NameError", "defclass: no class named " + parent);
+  };
+
   // Check for optional parent class
   if (args.size() > 1) {
     if (auto *parent_sym = std::get_if<symbol>(&args[1].v)) {
       // (defclass Name Parent (...methods...))
-      auto *parent_val = env->lookup(parent_sym->name);
-      if (parent_val && std::holds_alternative<native_fn>(parent_val->v)) {
-        // Constructor is a native_fn — we need the class dict
-        // For now, call it to see if it builds class dicts
-      }
-      // Try looking for _cls_dict in the closure's env or attached data
-      // We store cls_dict in the constructor closure's env under "__cls_dict__"
-      if (parent_val) {
-        if (auto *parent_cls = std::get_if<closure_ptr>(&parent_val->v)) {
-          auto *cd = (*parent_cls)->env_snapshot->lookup("__cls_dict__");
-          if (cd)
-            super_cls_dict = std::get<dict_ptr>(cd->v);
-        }
-        // Could also be a native_fn with an attached env
-        if (!super_cls_dict) {
-          if (auto *nf = std::get_if<native_fn>(&parent_val->v)) {
-            // Try the env
-            auto *cd = env->lookup(parent_sym->name + ".__cls_dict__");
-            if (cd)
-              super_cls_dict = std::get<dict_ptr>(cd->v);
-          }
-        }
-      }
+      super_cls_dict = parent_dict(parent_sym->name);
       methods_start = 2;
     } else if (auto *parent_list = std::get_if<list_ptr>(&args[1].v)) {
       // (defclass Name (Parent) (...methods...))
       auto &pl = **parent_list;
       if (pl.size() == 1) {
         if (auto *ps = std::get_if<symbol>(&pl[0].v)) {
-          auto *parent_val = env->lookup(ps->name);
-          if (parent_val) {
-            if (auto *parent_cls = std::get_if<closure_ptr>(&parent_val->v)) {
-              auto *cd = (*parent_cls)->env_snapshot->lookup("__cls_dict__");
-              if (cd)
-                super_cls_dict = std::get<dict_ptr>(cd->v);
-            }
-          }
+          super_cls_dict = parent_dict(ps->name);
           methods_start = 2;
         }
       }

@@ -163,6 +163,12 @@ struct audio_player_table {
 
 } // namespace
 
+double camera_capture_hz(double asked, double device_fps) {
+  if (asked > 0.0)
+    return asked;
+  return device_fps > 0.0 ? device_fps : 30.0;
+}
+
 void register_media_intrinsics(cvc::app &app) {
   // A STATELESS provider under a key (see stream_verbs.cpp): it captures only each lane's
   // ictx.document and routes to that document's own stream table.
@@ -189,13 +195,13 @@ void register_media_intrinsics(cvc::app &app) {
           // w/h, cadence hz, an explicit synthetic:#t override (used by headless tests), and the
           // JPEG quality (1-100, default 70) when jpeg:#t.
           long device = -1, w = 640, h = 480, quality = 70;
-          double hz = 30.0;
+          double hz = 0.0; // none asked: a camera's own rate, else 30 (camera_capture_hz)
           bool synthetic = false, jpeg = false;
           if (args.size() >= 2) {
             device = as_int(dict_get(args[1], "device"), -1);
             w = as_int(dict_get(args[1], "w"), 640);
             h = as_int(dict_get(args[1], "h"), 480);
-            hz = as_num(dict_get(args[1], "hz"), 30.0);
+            hz = as_num(dict_get(args[1], "hz"), 0.0);
             synthetic = as_bool(dict_get(args[1], "synthetic"), false);
             jpeg =
                 as_bool(dict_get(args[1], "jpeg"), false); // encode to JPEG (stream codec "mjpeg")
@@ -205,7 +211,7 @@ void register_media_intrinsics(cvc::app &app) {
             return err("stream-capture-camera: 'quality' must be 1 to 100");
           if (w <= 0 || h <= 0)
             return err("stream-capture-camera: 'w' and 'h' must be positive");
-          double used_hz = hz > 0.0 ? hz : 30.0;
+          double used_hz = camera_capture_hz(hz, 0.0);
 
           std::unique_ptr<sx::frame_source> source;
           bool is_synth = true;
@@ -228,8 +234,7 @@ void register_media_intrinsics(cvc::app &app) {
               return err("stream-capture-camera: could not open camera device " +
                          std::to_string(device) + " (no such device, or permission not granted)");
             source = std::move(cam.source);
-            if (hz <= 0.0 && cam.fps > 0.0)
-              used_hz = cam.fps;
+            used_hz = camera_capture_hz(hz, cam.fps);
             is_synth = false;
 #else
             return err("stream-capture-camera: device capture needs CVC_ENABLE_SDL in this build — "

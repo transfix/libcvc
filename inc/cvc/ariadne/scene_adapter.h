@@ -68,6 +68,12 @@ public:
       warns->push_back("ari: this host draws one scene: the document's scenes: are ignored");
   }
 
+  // Whether realize_mount draws a mounted document's scene. cvcGL's window adapter does; the
+  // default and cvcGL's terminal adapter (arigl --terminal) draw only the document's own. On a host
+  // whose adapter draws none, AppRuntime refuses a mounts: entry with a scene, as it does on a host
+  // with no adapter, and the main view offers no mounted scene (ARIADNE_SHELL.md 4.3, 4.4).
+  virtual bool draws_mounts() const { return false; }
+
   // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): a mounted document's scene. Realize `scene` (its
   // `scene:`) and `scenes` (its `scenes:`) as a scene of their own, `id`, whose state is under
   // `sub_prefix` (the mount's): its nodes at <sub_prefix>.graphics.root.children.<node>, its

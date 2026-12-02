@@ -532,6 +532,75 @@ void test_external_write_supersedes_a_queued_pose() {
   CHECK(parseMatrix(stateMatrix(app, n)) == cur);
 }
 
+// A `matrix` write that is not 16 numbers is ignored (ARIADNE_SPEC.md 9.2): fewer (the rest
+// would be left unset), more, or one that is not a number leaves the pose as it was.
+void test_matrix_of_not_sixteen_numbers_is_ignored() {
+  std::printf("test_matrix_of_not_sixteen_numbers_is_ignored\n");
+  cvc::app app;
+  SceneGraph sg(app);
+  auto n = sg.addGraphics("v", tri());
+  sg.processEvents();
+  const std::string path = n->getState("matrix").fullName();
+  const auto write = [&](const std::string &v) {
+    offOwnerThread([&] { cvc::state::instance(app)(path).value(v); });
+    sg.processEvents();
+  };
+  write("2,0,0,7,0,2,0,8,0,0,2,9,0,0,0,1");
+  Mat placed;
+  std::copy(n->getTransform()->GetData(), n->getTransform()->GetData() + 16, placed.begin());
+  CHECK(placed[3] == 7.0 && placed[0] == 2.0 && placed[15] == 1.0);
+  for (const char *bad :
+       {"1,0,0,1,0,1,0,2,0,0,1,3", "1,0,0,1,0,1,0,2,0,0,1,3,0,0,0,1,5",
+        "1,0,0,1,0,1,0,2,0,0,1,3,0,0,0,x", "1,0,0,1,0,1,0,2,0,0,1,3,0,0,0,1px", ""}) {
+    write(bad);
+    Mat now;
+    std::copy(n->getTransform()->GetData(), n->getTransform()->GetData() + 16, now.begin());
+    CHECK(now == placed);
+    if (now != placed)
+      std::printf("  after '%s'\n", bad);
+  }
+  write("1, 0, 0, 4, 0, 1, 0, 5, 0, 0, 1, 6, 0, 0, 0, 1"); // spaces around the numbers are fine
+  CHECK(n->getTransform()->GetElement(0, 3) == 4.0 && n->getTransform()->GetElement(0, 0) == 1.0);
+}
+
+// A `position`, `rotation` or `scale` write that is not three numbers joined by commas is ignored
+// (ARIADNE_SPEC.md 9.2): more (once, the first three were applied), fewer, another separator, an
+// empty item or a non-number leaves the pose as it was.
+void test_pose_keys_of_not_three_numbers_are_ignored() {
+  std::printf("test_pose_keys_of_not_three_numbers_are_ignored\n");
+  cvc::app app;
+  SceneGraph sg(app);
+  auto n = sg.addGraphics("v", tri());
+  sg.processEvents();
+  const auto write = [&](const char *key, const std::string &v) {
+    const std::string path = n->getState(key).fullName();
+    offOwnerThread([&] { cvc::state::instance(app)(path).value(v); });
+    sg.processEvents();
+  };
+  const auto pose = [&] {
+    Mat m;
+    std::copy(n->getTransform()->GetData(), n->getTransform()->GetData() + 16, m.begin());
+    return m;
+  };
+  write("position", "7,8,9");
+  write("rotation", "0,0,90");
+  write("scale", "2,2,2");
+  const Mat placed = pose();
+  CHECK(placed[3] == 7.0 && placed[7] == 8.0 && placed[11] == 9.0);
+  for (const char *key : {"position", "rotation", "scale"})
+    for (const char *bad : {"1,2,3,4", "1,2", "1;2;3", "1 2 3", "1,2,3,", ",1,2,3", "1,,3", "1,2,x",
+                            "1,2,3px", "inf,0,0"}) {
+      write(key, bad);
+      const Mat now = pose();
+      CHECK(now == placed);
+      if (now != placed)
+        std::printf("  %s after '%s'\n", key, bad);
+    }
+  write("position", " 4 , 5 , 6 "); // blanks around the numbers are fine
+  CHECK(n->getTransform()->GetElement(0, 3) == 4.0 && n->getTransform()->GetElement(1, 3) == 5.0 &&
+        n->getTransform()->GetElement(2, 3) == 6.0);
+}
+
 // The publisher sheds values past its path cap, which is safe only because a
 // moving node republishes next frame. A parked node re-sends an unchanged pose,
 // which change detection skips. So once the publisher has shed anything since a
@@ -816,6 +885,8 @@ int main() {
   test_set_transform_supersedes_a_queued_pose();
   test_pose_being_flushed_is_superseded();
   test_external_write_supersedes_a_queued_pose();
+  test_matrix_of_not_sixteen_numbers_is_ignored();
+  test_pose_keys_of_not_three_numbers_are_ignored();
   test_shed_pose_is_published_again_when_parked();
   test_mirror_scene_follows_published_poses();
   test_off_thread_pose_out_of_the_grid_needs_one_pump();
