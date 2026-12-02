@@ -10,6 +10,8 @@
 #include <cvc/ariadne/scene_swarm.h>
 #include <cvc/ariadne/value.h>
 #include <cvc/core/app.h>
+#include <cvc/core/scene_clocks.h>
+#include <cvc/core/sim_tick.h>
 #include <cvc/core/world_clock.h>
 #include <gtest/gtest.h>
 #include <string>
@@ -156,6 +158,26 @@ TEST(AriadneSceneSwarm, StepsOnTheFramesThreadWithoutAWorker) {
   for (int i = 0; i < f.n; ++i)
     moved += std::hypot(f.pos[2 * i] - start.pos[2 * i], f.pos[2 * i + 1] - start.pos[2 * i + 1]);
   EXPECT_GT(moved, 0.0);
+}
+
+// In a mounted scene (docs/roadmap/ARIADNE_SHELL.md 4.4, SH3) the navigator steps on that scene's
+// clock, the one at or above its keys (cvc/core/scene_clocks.h), not the app's: a held or slower
+// application holds or slows its swarm too.
+TEST(AriadneSceneSwarm, StepsOnItsMountedScenesClock) {
+  cvc::app app;
+  cvc::add_scene_clock(app, "ui.includes.m", cvc::kSimQuantum);
+  ari::swarm_spec spec = small_spec();
+  spec.worker = false;
+  ari::SceneSwarm s(app, "ui.includes.m.swarm", spec);
+  s.set_city(ari::synthetic_swarm_city(48));
+  ASSERT_TRUE(run_until(app, s, 0, [&] { return s.running(); }));
+  const long start = s.now().tick;
+  app.world_clock().advance_ticks(70);
+  s.update(/*wait=*/true);
+  EXPECT_EQ(s.now().tick, start) << "the app's clock is not its scene's";
+  cvc::scene_clock(app, "ui.includes.m").advance_ticks(70);
+  s.update(/*wait=*/true);
+  EXPECT_EQ(s.now().tick, start + 10) << "its scene's clock steps it: 70 quanta, 10 steps";
 }
 
 TEST(AriadneSceneSwarm, KeysMoveATargetAndFollowAVehicle) {

@@ -5660,10 +5660,14 @@ mounted scene are named after the mount, so two documents' views of one name nev
 does).
 
 Only cvcGL's windowed host draws a mounted document's scene. `ari` on FTXUI or tvision has no scene
-adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene, and a `load:` runs
-without its scene, with a warning. arigl's terminal scene (TerminalScene) draws only the document's
-own scene, and ignores a mounted one with a warning. Either way the mount's scene window stays
-hidden (`<sub>.ariadne.scene` stays 0), and the Windows menu does not list it.
+adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene, and a `load:`'s
+scene is not drawn, with a warning. arigl's terminal scene (TerminalScene, `arigl --terminal`) has
+`gl.scene` but draws only the document's own scene (`SceneAdapter::draws_mounts` is false): a
+`mounts:` slot there refuses a document with a scene too, naming that, a `load:`'s scene is not
+drawn, with a warning, and the main view shows no application's scene. Either way the mount's scene
+window stays hidden (`<sub>.ariadne.scene` stays 0), and the Windows menu does not list it. Its
+world still runs (ARIADNE_WORLDS.md section 14, "Headless first"), as the document's own does on
+such a host: on a clock of its own at its sub-prefix, held while it holds in the background.
 
 **Groups in one scene.** Where the "scenes" should share the lights and the shadows, make them
 tagged groups of one scene. `main_view: { show: [...], hide: [...] }` in `scene:` picks the groups
@@ -7160,8 +7164,10 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
   (`tree.ariadne_scene`, titled by its name), shown once the scene is realized
   (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so, the default; `view: main`
   puts it in the document's main view once, as its front application (§6.8, *The main view*), and
-  then `<sub>.ariadne.scene` is `main`. A host with no scene warns that it ignores it. A repeated `load:`'s scene is not drawn (each
-  instance would need a scene of its own), with a warning.
+  then `<sub>.ariadne.scene` is `main`. A host that draws no mounted scene warns that it is not
+  drawn (its world still runs). A `load:` under `repeat:` has a scene per instance, each at its
+  instance's sub-prefix (`includes.<as>.<i>`, or the one its `as:` tokens make), realized as the
+  instance appears and taken down as it goes; the main view does not show one.
 - **Its world** steps on a world clock of its own, at its `clock: hz`, else at the rate of the
   clock above it (the document's). The clock is the app's, kept by the sub-prefix
   ([`scene_clocks.h`](../inc/cvc/core/scene_clocks.h): `cvc::scene_clock(app, prefix)` is the
@@ -10585,12 +10591,14 @@ below (G17–G21 in the internal gap report) are tracked for reconciliation.
   every frame, so a remote session is better off with half-blocks (`--graphics color`).
 - **`load:` `prefix:` / `reload:` are not yet parsed** at the loader
   ([`loader.cpp`](../src/cvc/ariadne/loader.cpp)). A loaded document keeps its scene, datasets and
-  keys (§6.3), but its `keys:` are not bound (SH7), its `world:` block (vehicles) is not read,
-  and its scene is drawn only by a host with a scene adapter (arigl and the other cvcGL hosts); a
-  host without one runs no world for it. A node type that reads `app.world_clock()` itself rather
-  than `cvc::scene_clock(app, its prefix)` times a mounted scene by the document's clock: cvcGL's
-  water, weather, L-system, world, swarm and vehicle nodes look theirs up, while a `nav_swarm`
-  node's own navigator (`scene_swarm.cpp`) still steps on the app's clock.
+  keys (§6.3) and its `world:` block (its vehicles, at its sub-prefix), but its `keys:` are bound
+  only where the mount holds `delegate.keys` (SH7), and its scene is drawn only by a host whose
+  scene adapter draws mounted scenes (arigl's window and the other cvcGL windowed hosts);
+  elsewhere its world runs undrawn. A repeated `load:`'s instances' scene windows are not listed in
+  the Windows menu, and none of them can be in the main view. A node type that reads `app.world_clock()` itself rather than
+  `cvc::scene_clock(app, its prefix)` times a mounted scene by the document's clock: cvcGL's
+  water, weather, L-system, world, swarm and vehicle nodes look theirs up, and so does a
+  `nav_swarm` node's own navigator (`scene_swarm.cpp`).
 - **No DSL-visible future from the pycvc async layer.** Both `register_async_fn` and
   `register_async_coro` self-park; there is no gather/join to launch *N* Python async
   calls concurrently from one process (the net verbs' `-async` futures do offer this).

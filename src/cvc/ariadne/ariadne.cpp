@@ -2042,6 +2042,7 @@ struct Runtime::Impl {
   // registered (the registry's generation moves), add_program_intrinsics adds one, or
   // refresh_program_names() drops it.
   bool scene_capable = false;
+  bool mount_scenes = false; // set_mount_scenes: a mounted document's scene drawn
   bool scene_shaders = false;
   bool relay_document = false;
   mutable std::mutex names_mutex;
@@ -3165,13 +3166,16 @@ struct Runtime::Impl {
   };
   std::map<std::string, MountSlot> mount_slots_;
   // ARIADNE_SHELL.md 4.3 (SH3): the mounts that carry a scene or datasets, as
-  // plan_windows_menu last walked the tree: each load: (not one under repeat:) and each open
-  // mounts: entry, with what its world does in the background (Runtime::scene_mounts).
+  // plan_windows_menu last walked the tree: each load: and each open mounts: entry, with what its
+  // world does in the background (Runtime::scene_mounts).
   struct ScenePlan {
     std::string scope, name, parent_scope;
     std::shared_ptr<const MountScene> scene;
     std::string entry;                      // a mounts: entry's key (<slot key>.<as>); "" a load:
     std::shared_ptr<const MountsSpec> spec; // ... and its slot's
+    // A load: under repeat:: its instances, counted each frame in parent_scope, are each a mount
+    // of their own at their instance's scope (scope is ""). Not an application the main view shows.
+    const Widget *repeat = nullptr;
   };
   std::vector<ScenePlan> scene_plan_;
   // The load: mounts of this tree whose datasets are bound (emit_container binds each once).
@@ -6792,11 +6796,13 @@ void Runtime::Impl::plan_windows_menu() {
           p.repeated.emplace_back(&w, scope);
           p.any_closable = p.any_closable || w.closable;
         }
-        // ARIADNE_SHELL.md 4.3 its scene would need a SceneGraph per instance: not drawn.
-        if (!w.scope.empty() && w.mount_scene && w.mount_scene->has_scene())
-          warn_once("ari: a repeated load:'s scene is not drawn (" + resolve_bind(scope, w.scope) +
-                    "): its instances share one sub-prefix pattern, and each would need a scene "
-                    "of its own");
+        // ARIADNE_SHELL.md 4.3 a repeated load:'s scene: a scene per instance, each at its
+        // instance's scope (Runtime::scene_mounts counts them each frame).
+        if (!w.scope.empty() && w.mount_scene)
+          scene_plan.push_back(
+              {std::string(),
+               !w.app_name.empty() ? w.app_name : w.scope.substr(w.scope.rfind('.') + 1), scope,
+               w.mount_scene, std::string(), nullptr, &w});
         // §5.25 a repeated mount with a menubar of its own: an application per instance.
         if (!w.scope.empty()) {
           if (const Widget *bar = first_bar(w)) {
@@ -10082,12 +10088,13 @@ void Runtime::Impl::settle_front(ViewGate &g) {
     return outer_app_scope(prefix, scope) == scope;
   };
   for (const ScenePlan &p : scene_plan_) {
-    if (!p.scene || !p.scene->has_scene() || !top(p.scope) || !app_running(p.scope))
+    if (p.repeat || !p.scene || !p.scene->has_scene() || !top(p.scope) || !app_running(p.scope))
       continue;
-    if (scene_capable)
+    if (scene_capable && mount_scenes)
       g.showable[app_id_of(p.scope)] = p.scope;
     else
-      g.unshowable[app_id_of(p.scope)] = no_gl;
+      g.unshowable[app_id_of(p.scope)] =
+          scene_capable ? "this host draws no application's scene (only its own)" : no_gl;
   }
   for (const WindowsMenuPlan::App &a : windows_menu.apps)
     if (top(a.scope))
@@ -10113,7 +10120,7 @@ void Runtime::Impl::settle_front(ViewGate &g) {
   };
   std::set<std::string> planned;
   for (const ScenePlan &p : scene_plan_) {
-    if (!top(p.scope) || !app_running(p.scope))
+    if (p.repeat || !top(p.scope) || !app_running(p.scope))
       continue;
     planned.insert(p.scope);
     if (p.entry.empty()) {
@@ -13182,7 +13189,9 @@ std::vector<std::string> Runtime::program_names() const {
   return {m_->names.begin(), m_->names.end()};
 }
 
-void Runtime::set_scene_capable(bool on) { m_->scene_capable = on; }
+void Runtime::set_scene_capable(bool on) { m_->scene_capable = m_->mount_scenes = on; }
+void Runtime::set_mount_scenes(bool on) { m_->mount_scenes = on; }
+bool Runtime::mount_scenes() const { return m_->mount_scenes; }
 bool Runtime::main_window_shows_scene() {
   if (!m_->front_scene().empty())
     return false; // ARIADNE_SHELL.md 4.4 an application's scene is in front: one scene, never two
@@ -13897,6 +13906,26 @@ bool Runtime::scene_mounts(std::vector<SceneMount> &out) const {
     return false; // the plan is the old tree's until the next frame swaps the new one in
   out.clear();
   for (const Impl::ScenePlan &p : m_->scene_plan_) {
+    if (p.repeat && p.scene) {
+      // A repeated load:'s instances, as many as this frame has, each at its instance's scope.
+      Impl::RepeatInstances live;
+      {
+        const Impl::ScopedTo in(*m_, p.parent_scope, nullptr);
+        live = m_->eval_repeat(*p.repeat);
+      }
+      for (int i = 0; i < live.count; ++i) {
+        const InstanceTokens tok = live.tokens(i);
+        SceneMount s;
+        s.scope = resolve_bind(p.parent_scope, instance_scope(p.repeat->scope, tok));
+        if (!m_->app_running(s.scope))
+          continue;
+        s.name = p.name + " " + (live.keyed ? tok.key : std::to_string(i + 1));
+        s.scene = p.scene;
+        s.hold = p.scene->background == "hold";
+        out.push_back(std::move(s));
+      }
+      continue;
+    }
     if (!p.scene || !m_->app_running(p.scope))
       continue; // §5.25 an application the user quit: its scene comes down until Restart
     SceneMount s;

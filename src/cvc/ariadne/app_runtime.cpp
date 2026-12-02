@@ -23,6 +23,8 @@
 #include <cvc/ariadne/world_vehicles.h> // resolve_vehicle_looks
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>              // §5.24 its own warnings to the app's feed
+#include <cvc/core/scene_clocks.h>        // a mounted scene's world clock (ARIADNE_SHELL.md 4.4)
+#include <cvc/core/sim_tick.h>            // sim_quantum (a scene's clock: hz)
 #include <cvc/core/world_clock_binding.h> // world_clock_keys (the scene clock's step key)
 #include <cvc/net/http_client.h>
 #include <cvc/state/state.h>
@@ -80,6 +82,7 @@ AppRuntime::AppRuntime(cvc::app &app, std::string prefix, SceneAdapter *scene)
   register_world_block(app_); // a document's world: block is kept, for its vehicles (world_rules.h)
   rt_.set_scene_capable(scene_ != nullptr); // the gl.scene capability (requires:, has?)
   rt_.set_scene_shaders(scene_ && scene_->runs_shaders()); // gl.scene.shaders
+  rt_.set_mount_scenes(scene_ && scene_->draws_mounts());  // a mounted document's scene drawn
   if (scene_) // a scene node's repeat: (expr), counted on this document's read lane
     scene_->set_count_fn([this](const std::string &expr) { return rt_.eval_count(expr); });
   std::lock_guard<std::mutex> lock(verbs_->mutex);
@@ -137,6 +140,8 @@ AppRuntime::~AppRuntime() {
   }
   if (scene_) // the adapter outlives us: it must not count on a runtime that has gone
     scene_->set_count_fn({});
+  for (auto &[sub, rm] : mountScenes_) // the clocks are the app's, which outlives us
+    stop_mount_world(sub, rm);
   // The tap reaches the lanes: no event goes to them now.
   rt_.set_event_tap(0, nullptr);
   for (EngineUse &e : engines_) // the document goes: what its blocks made goes with it
@@ -1485,12 +1490,16 @@ MountResult AppRuntime::load_mount_checked(const MountRequest &rq) {
     return r;
   std::string needs = mount_needs(rt_, r.wrapper, r.warnings);
   // Its scene (ARIADNE_SHELL.md 4.3): a host that draws no scene refuses a document with one,
-  // naming gl.scene, as a static load of it would warn that the scene is ignored.
-  if (r.has_scene && !rt_.has("gl.scene")) {
+  // naming gl.scene, as a static load of it would warn that the scene is ignored. So does a host
+  // whose adapter draws only its document's own scene (arigl --terminal: SceneAdapter::
+  // draws_mounts).
+  if (r.has_scene && !(rt_.has("gl.scene") && rt_.mount_scenes())) {
     const std::string prefix = "this host does not provide what it requires: ";
-    needs = needs.rfind(prefix, 0) == 0
-                ? prefix + "gl.scene (its scene:), " + needs.substr(prefix.size())
-                : prefix + "gl.scene (its scene:)" + (needs.empty() ? "" : "; and " + needs);
+    const std::string what = rt_.has("gl.scene")
+                                 ? "a mounted scene (its scene:; this host draws only its own)"
+                                 : "gl.scene (its scene:)";
+    needs = needs.rfind(prefix, 0) == 0 ? prefix + what + ", " + needs.substr(prefix.size())
+                                        : prefix + what + (needs.empty() ? "" : "; and " + needs);
   }
   if (!needs.empty()) {
     r.ok = false;
@@ -1790,6 +1799,7 @@ void AppRuntime::drain_end() {
       world_.reset();
     }
   }
+  drive_mount_worlds();
   collect_warnings();
   for (EngineUse &e : engines_) // the engines' frame and watch hooks
     e.lane->frame();
@@ -2031,6 +2041,7 @@ void AppRuntime::sync_mount_scenes() {
     }
     if (scene_ && it->second.drawn)
       scene_->clear_mount(it->first); // the main view lets go of it too, when it is in front
+    stop_mount_world(it->first, it->second);
     if (it->first == frontShown_)
       frontShown_.clear(); // sync_front shows it again once it is realized again
     write<std::string>(app_, resolve_bind(it->first, "ariadne.scene"), "0");
@@ -2041,16 +2052,19 @@ void AppRuntime::sync_mount_scenes() {
       continue; // datasets alone
     auto it = mountScenes_.find(m.scope);
     if (it == mountScenes_.end()) {
-      RealizedMount rm;
+      it = mountScenes_.emplace(m.scope, RealizedMount{}).first; // its scene stays where it is
+      RealizedMount &rm = it->second;
       rm.scene = m.scene;
       std::vector<std::string> warns;
+      rm.realized = std::make_shared<const Scene>(mount_world_scene(*m.scene, &warns));
       if (scene_)
-        rm.drawn = scene_->realize_mount(m.scope, m.scene->scene, m.scene->scenes, m.scope, &warns);
+        rm.drawn = scene_->realize_mount(m.scope, *rm.realized, m.scene->scenes, m.scope, &warns);
       else
         warns.push_back("ari: this host draws no scene: the scene of " + m.name + " (mounted at '" +
-                        m.scope + "') is ignored");
-      rm.hold = !m.hold; // so the adapter hears the first answer below
-      it = mountScenes_.emplace(m.scope, std::move(rm)).first;
+                        m.scope + "') is not drawn");
+      if (!rm.drawn)
+        start_mount_world(m.scope, rm, &warns); // drawn or not, its world runs
+      rm.hold = !m.hold;                        // so the adapter hears the first answer below
       write<std::string>(app_, resolve_bind(m.scope, "ariadne.scene"),
                          it->second.drawn ? "1" : "0");
       for (std::string &w : warns) {
@@ -2066,9 +2080,91 @@ void AppRuntime::sync_mount_scenes() {
   }
 }
 
+// ARIADNE_WORLDS.md section 14, "Headless first": a mounted scene that no adapter draws still runs
+// its world here, as the document's own does without an adapter, on a clock of its own at its
+// sub-prefix (ARIADNE_SHELL.md 4.4): at its `clock: hz`, else at the rate of the clock above it.
+void AppRuntime::start_mount_world(const std::string &sub, RealizedMount &rm,
+                                   std::vector<std::string> *warns) {
+  const Scene &scene = *rm.realized;
+  const double quantum = scene.clock.hz > 0.0 ? cvc::sim_quantum(scene.clock.hz)
+                                              : cvc::scene_clock(app_, sub).fixed_dt();
+  rm.clocked = !cvc::has_scene_clock(app_, sub);
+  cvc::world_clock &clock = cvc::add_scene_clock(app_, sub, quantum);
+  rm.world = SceneWorld::from_scene(app_, scene, sub, resolve_bind(sub, "physics"), warns, &clock);
+  if (!rm.world && !scene.clock.present) { // nothing runs on a clock
+    stop_mount_world(sub, rm);
+    return;
+  }
+  // A physics world runs on the scene's clock, as if it declared `clock: {}`.
+  SceneClock c = scene.clock;
+  c.speed_key = resolve_bind(sub, c.speed_key);
+  c.paused_key = resolve_bind(sub, c.paused_key);
+  c.time_key = resolve_bind(sub, c.time_key);
+  c.tick_key = resolve_bind(sub, c.tick_key);
+  rm.clock = std::make_unique<SceneClockDriver>(app_, c, &clock);
+}
+
+Scene AppRuntime::mount_world_scene(const MountScene &ms, std::vector<std::string> *warns) const {
+  Scene sc = ms.scene;
+  if (!ms.has_world)
+    return sc;
+  world_rules rules = default_world_rules();
+  std::vector<std::string> w;
+  if (std::string e = parse_world_block(ms.world, rules, &w); !e.empty()) {
+    warns->push_back("ari: " + e);
+  } else {
+    // A look as a path the view can read wherever it draws, beside the mounted document.
+    resolve_vehicle_looks(rules.vehicles, ms.dir, sc.assets, &w, sc.data);
+    sc.vehicles = rules.vehicles;
+    sc.spawns = rules.spawns;
+    sc.vehicle_intents = rules.vehicle_intents;
+    sc.vehicle_poses = rules.vehicle_poses;
+    sc.vehicle_starts = rules.vehicle_starts;
+  }
+  for (std::string &x : w)
+    warns->push_back("ari: " + x);
+  return sc;
+}
+
+void AppRuntime::stop_mount_world(const std::string &sub, RealizedMount &rm) {
+  rm.world.reset(); // it steps on the clock: before the clock
+  rm.clock.reset();
+  if (rm.clocked)
+    cvc::remove_scene_clock(app_, sub);
+  rm.clocked = false;
+}
+
+// Each drain, the worlds of the mounted scenes no adapter draws: drawn nowhere, as every scene is
+// on such a host, so one whose application holds in the background stops stepping (4.4).
+void AppRuntime::drive_mount_worlds() {
+  for (auto &[sub, rm] : mountScenes_) {
+    if (!rm.clock)
+      continue;
+    if (rm.hold)
+      rm.clock->hold();
+    else
+      rm.clock->drive(-1.0);
+    if (!rm.world)
+      continue;
+    try {
+      rm.world->follow(cvc::scene_clock(app_, sub));
+      for (std::string &w : rm.world->take_warnings()) {
+        post_warning(w);
+        pendingWarnings_.push_back(std::move(w));
+      }
+    } catch (const std::exception &e) {
+      pendingWarnings_.push_back("ari: physics stopped at '" + sub + "': " + e.what());
+      post_warning(pendingWarnings_.back());
+      rm.world.reset();
+    }
+  }
+}
+
 void AppRuntime::forget_mount_scenes() {
-  for (const auto &[sub, rm] : mountScenes_)
+  for (auto &[sub, rm] : mountScenes_) {
+    stop_mount_world(sub, rm);
     write<std::string>(app_, resolve_bind(sub, "ariadne.scene"), "0");
+  }
   mountScenes_.clear();
   frontShown_.clear(); // the adapter's clear() let it go
 }

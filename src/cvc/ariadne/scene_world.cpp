@@ -1156,7 +1156,8 @@ void SceneWorld::use_vehicle_clock(cvc::world_clock &clock, const Scene &scene,
 std::unique_ptr<SceneWorld> SceneWorld::from_scene(cvc::app &app, const Scene &scene,
                                                    const std::string &bind_prefix,
                                                    const std::string &stats_key,
-                                                   std::vector<std::string> *warnings) {
+                                                   std::vector<std::string> *warnings,
+                                                   cvc::world_clock *clock) {
   seed_scene_wind(app, scene, bind_prefix); // before the water reads its wind (scene_wind.h)
   if (!scene_has_world(scene)) {
     // A data node's bodies need the physics: block (as cvcGL says when it draws the dataset).
@@ -1170,7 +1171,10 @@ std::unique_ptr<SceneWorld> SceneWorld::from_scene(cvc::app &app, const Scene &s
       data(n);
     return nullptr;
   }
-  use_vehicle_clock(app, scene, warnings);
+  if (clock)
+    use_vehicle_clock(*clock, scene, warnings);
+  else
+    use_vehicle_clock(app, scene, warnings);
   std::map<const SceneNode *, std::array<double, 16>> matrices;
   scene_world_matrices(scene, matrices);
 
@@ -1289,7 +1293,8 @@ std::unique_ptr<SceneWorld> SceneWorld::from_scene(cvc::app &app, const Scene &s
   };
   for (const SceneNode &n : scene.nodes)
     visit(n);
-  std::unique_ptr<SceneWorld> out = build(app, scene.physics, inputs, fields, stats_key, warnings);
+  std::unique_ptr<SceneWorld> out =
+      build(app, scene.physics, inputs, fields, stats_key, warnings, clock);
   if (out) {
     out->_impl->generated = std::move(generated);
     out->_impl->waters = std::move(waters);
