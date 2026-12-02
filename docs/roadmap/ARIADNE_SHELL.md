@@ -1100,7 +1100,8 @@ mounts or loads in turn):
   and the principal. The safe list: `has?`, `notify`, `notify-clear-all`, `raster-*`, the mount
   verbs (which refuse for a mounted document; `app-request-view` is answered by its
   `request.main_view` token and the override, 4.14), and the network verbs SH11 binds to its
-  principal (`http-get`, `http-request`, `fetch`, `ws-*`, `net-allowed?`, `net-auth-*`).
+  principal (`http-get`, `http-request`, `fetch`, `ws-*`, `net-allowed?`, `net-auth-*`). An
+  async verb's `-async` form is safe, or granted, as its plain form is.
   `(has? NAME)` is false for a denied one. **The list per principal** is `ScopePrincipal::host_verbs`, from the
   entry's `shell.apps.<as>.verbs`, which only the shell's document writes; a required `requires:`
   entry naming a denied verb refuses the mount, an optional one does not. A mount inside a

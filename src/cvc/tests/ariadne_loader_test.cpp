@@ -2973,6 +2973,25 @@ scene:
   }
 }
 
+// `physics:` as a scalar is a flag (ARIADNE_SPEC.md 2.2, 9.11): every spelling of false declares no
+// world, every spelling of true one with the defaults.
+TEST(AriadneScene, PhysicsScalarIsAFlag) {
+  SKIP_WITHOUT_YAML();
+  const auto doc = [](const char *v) {
+    return std::string("meta: { min_libcvc: \"0.0.0\" }\nscene:\n  physics: ") + v + "\n";
+  };
+  for (const char *v : {"false", "False", "no", "off", "n", "0", "\"0\""}) {
+    LoadResult r = fresh_load(doc(v));
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_FALSE(r.scene.physics.present) << v;
+  }
+  for (const char *v : {"true", "yes", "on", "y", "1", "TRUE"}) {
+    LoadResult r = fresh_load(doc(v));
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_TRUE(r.scene.physics.present) << v;
+  }
+}
+
 // §9 time: a `clock:` block declares the scene's simulation clock. A bare `clock: {}` registers the
 // clock and keeps the sim_transport-wired defaults (bind sim.speed / sim.paused, publish sim.time).
 TEST(AriadneScene, ClockBlockDefaults) {
@@ -7556,6 +7575,32 @@ windows:
   const Widget *g = find_id(r.root, "g1");
   ASSERT_NE(g, nullptr);
   EXPECT_FALSE(g->props.has("id"));
+}
+
+// A custom type's background: is one of its props, for its handler; the loader does not warn that
+// background: is for a window, overlay or group, nor read it as the widget's own (ARIADNE_SPEC.md
+// 10.4).
+TEST(AriadneLoader, ACustomWidgetsBackgroundIsAProp) {
+  SKIP_WITHOUT_YAML();
+  cvc::app app;
+  register_widget_type(app, "tf_test_card", [](const Widget &, const WidgetEmitContext &) {});
+  LoadResult r = load_string(app, R"(
+meta: { min_libcvc: "0.0.0" }
+windows:
+  - window: W
+    children:
+      - type: tf_test_card
+        id: card
+        background: { color: [0.1, 0.2, 0.3] }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    EXPECT_EQ(w.find("background"), std::string::npos) << w;
+  const Widget *card = find_id(r.root, "card");
+  ASSERT_NE(card, nullptr);
+  ASSERT_TRUE(card->props.has("background"));
+  EXPECT_TRUE(card->props.find("background")->is_map());
+  EXPECT_FALSE(card->background.any()) << "the handler's, not the widget's own";
 }
 
 TEST(AriadneModularity, IncludeSiteOverridesTheUnitId) {

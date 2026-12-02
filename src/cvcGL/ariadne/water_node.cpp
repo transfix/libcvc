@@ -23,10 +23,10 @@
 // water_node.cpp — the Ariadne `water` node (docs/roadmap/OCEAN-AND-WEATHER-ROADMAP.md §11.2,
 // O15): a ground's sea, lakes and ponds drawn as the GPU FFT ocean lsystem_coast drew.
 //
-//   - { id: water, type: water, world: world, level: 0 }
+//   - { id: water, type: water, ground: world, level: 0 }
 //
 // What it draws, everything below `level` on the ground (a generated_world's height field, or any
-// height-field node's, `world:` / `ground:`):
+// height-field node's, `ground:`):
 //   - near: a grid `near` metres each way from the camera, displaced by three FFT cascades
 //     (OceanCascades: all three in one set of passes, the wind sea's h0 from
 //     cvc::ocean::build_h0) and the swell's shore layer, the waves fading toward the grid's edge.
@@ -55,7 +55,7 @@
 // this.
 //
 // With a swell, the swash runs up the beach on the ground itself: the node adds it to the fragment
-// shader of every mesh under its ground node (the `world:` / `ground:` node, found by id at the top
+// shader of every mesh under its ground node (the `ground:` node, found by id at the top
 // of the scene), as the cloud deck adds its shade to its receivers. Each wave's front runs up to
 // the shore layer's runup and drains back, a film of water with a lace of foam under it, the sand
 // dark and glossy behind it until it dries. The physics sea carries the same swash. `swash: 0`
@@ -2271,14 +2271,20 @@ std::shared_ptr<GraphicsNode> realize_water(SceneGraph &sg, const ari::SceneNode
                                             std::vector<std::string> *warnings) {
   std::shared_ptr<GraphicsNode> group = parent ? parent->createChild(n.id) : sg.addGraphics(n.id);
   group->setContributesToSceneBounds(false); // the ground frames the view (see the meshes below)
-  const std::string world = n.props.str("world");
-  const std::string groundId = n.props.str("ground").empty() ? world : n.props.str("ground");
+  // Its ground is its ground: node alone; world: makes it one of that scene world's nodes, as on
+  // any node (ARIADNE_SPEC.md 9.6, 9.11).
+  const std::string groundId = n.props.str("ground");
   auto hf = out.height_fields.find(groundId);
   if (groundId.empty() || hf == out.height_fields.end() || !hf->second || hf->second->rows() < 2 ||
       hf->second->cols() < 2) {
     if (warnings)
-      warnings->push_back("ari: water '" + n.id + "': no height field '" + groundId +
-                          "' (world: or ground: names a generated_world or height-field node)");
+      warnings->push_back(
+          "ari: water '" + n.id + "': " +
+          (groundId.empty() ? std::string("no ground:") : "no height field '" + groundId + "'") +
+          " (ground: names a generated_world or height-field node" +
+          (groundId.empty() && !n.props.str("world").empty()
+               ? "; world: names the scene world the water is in, not its ground)"
+               : ")"));
     return group;
   }
   cvc::app &app = sg.appContext();

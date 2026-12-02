@@ -3511,7 +3511,7 @@ text and bytes.
 (math.random)        ;; => a float in [0, 1)
 ```
 
-### Module: `collections` (12 functions)
+### Module: `collections` (13 functions)
 
 `collections.map`, `filter` and `reduce` take the list first, then a function. It can be a
 builtin, a stdlib function, a host function (pycvc's `register_fn`) or a DSL function

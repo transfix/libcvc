@@ -329,6 +329,37 @@ TEST(AriadneRequires, ALoadHookRunsBeforeRequiresIsChecked) {
   }
 }
 
+// (has? ...) in init: answers for what init: can call (ARIADNE_SPEC.md 11.1): the runtime's own
+// verbs (app-open, app-close) are not bound there, so it is false for them, where calling one
+// would be a NameError; a builtin and a host function are true. A program run later still has the
+// runtime's verbs, and has? there says so.
+TEST(AriadneRequires, HasInInitAnswersForWhatInitCanCall) {
+  REQUIRE_YAML();
+  cvc::app app;
+  AppRuntime art(app, "ui.req");
+  art.register_function(
+      "triple", [](std::span<const cvc::state_exec::value_t> args) -> cvc::state_exec::value_t {
+        return cvc::state_exec::value_t(std::get<int64_t>(args[0].v) * 3);
+      });
+  const fs::path doc = write_doc(
+      "init_has", "init: (begin (state-set \"verb\" (if (has? \"app-open\") \"yes\" \"no\"))"
+                  " (state-set \"close\" (if (has? \"app-close\") \"yes\" \"no\"))"
+                  " (state-set \"builtin\" (if (has? \"state-set\") \"yes\" \"no\"))"
+                  " (state-set \"host\" (if (has? \"triple\") \"yes\" \"no\")))\n"
+                  "windows:\n"
+                  "  - window: W\n"
+                  "    children:\n"
+                  "      - text: hi\n");
+  ASSERT_NO_THROW(art.load(doc.string()));
+  EXPECT_EQ(val(app, "ui.req.verb"), "no");
+  EXPECT_EQ(val(app, "ui.req.close"), "no");
+  EXPECT_EQ(val(app, "ui.req.builtin"), "yes");
+  EXPECT_EQ(val(app, "ui.req.host"), "yes");
+  EXPECT_TRUE(art.runtime().has("app-open")) << "an action has the runtime's verbs";
+  EXPECT_FALSE(art.runtime().has_in_init("app-open"));
+  EXPECT_TRUE(art.runtime().has_in_init("if")) << "a special form";
+}
+
 // A frame hook runs at the end of every drain(), after the document's programs.
 TEST(AriadneRequires, AFrameHookRunsAfterEachDrain) {
   REQUIRE_YAML();

@@ -910,6 +910,7 @@ UploadPlan build_upload(std::span<const se::value_t> args, cvc::app &app, const 
     throw std::runtime_error("http-upload: FILE is a handle file-pick returned, and '" + handle +
                              "' is none the app holds");
   std::string method;
+  bool timeout_given = false; // without one: 300 s, since a chunk of megabytes needs longer
   std::vector<std::pair<std::string, se::value_t>> http_opts; // query, headers, auth
   if (args.size() > 2 && !args[2].is_nil()) {
     const se::dict_ptr *dp = std::get_if<se::dict_ptr>(&args[2].v);
@@ -962,6 +963,7 @@ UploadPlan build_upload(std::span<const se::value_t> args, cvc::app &app, const 
         plan.retries = static_cast<int>(upload_number(v, "retries", 0, kMaxRetries));
       } else if (key == "timeout") {
         plan.base.timeout_secs = static_cast<long>(upload_number(v, "timeout", 1, 3600));
+        timeout_given = true;
       } else if (key == "progress") {
         const std::string path = upload_text(v, "progress");
         if (!state_path_ok(path))
@@ -976,7 +978,7 @@ UploadPlan build_upload(std::span<const se::value_t> args, cvc::app &app, const 
       }
     }
   }
-  if (plan.base.timeout_secs == 30) // the transport's default: a chunk of megabytes needs longer
+  if (!timeout_given)
     plan.base.timeout_secs = 300;
   apply_http_options(plan.base, se::make_dict(std::move(http_opts)), plan.auth);
   plan.base.method = !method.empty() ? method : plan.mode == UploadMode::chunks ? "PATCH" : "POST";
@@ -2348,7 +2350,10 @@ void register_net_intrinsics(cvc::app &app, NetAccess base, NetAccessFor for_sco
         access.policy != base.policy ? access.policy : nullptr;
     se::register_async_fn(
         env, *host, "fetch",
-        [&app, host, own_policy](std::span<const se::value_t> args) {
+        [&app, host, own_policy, access](std::span<const se::value_t> args) {
+          // Bound before the host turned the network off, it raises, as the request verbs do.
+          if (!is_live(access))
+            throw std::runtime_error("fetch: the host has turned the network off");
           if (own_policy && !args.empty())
             if (const std::string *u = std::get_if<std::string>(&args[0].v)) {
               const std::string scheme = parse_uri(*u).scheme;
