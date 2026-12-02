@@ -2702,6 +2702,10 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     std::fprintf(stderr, "arigl: %s\n", error.c_str());
     return 2;
   }
+  // ARIADNE_SHELL.md 4.13 a run keeps what the document's saved: names (not a snapshot or a
+  // check): the owner-only file natively, localStorage in the browser.
+  if (o.command == "run" && o.saved_settings)
+    rt.app_runtime().set_settings_store(ari::default_settings_store(o.settings_dir));
   gla::register_gl_basics(app);
   gla::register_streaming(app);
   gla::register_window_widgets(rt.backend(), app);
@@ -3111,6 +3115,9 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
     std::fprintf(stderr, "arigl: %s\n", error.c_str());
     return 2;
   }
+  // ARIADNE_SHELL.md 4.13 a run keeps what the document's saved: names, as in a window.
+  if (o.command == "run" && o.saved_settings)
+    rt.set_settings_store(ari::default_settings_store(o.settings_dir));
   gla::register_gl_basics(app);
   gla::register_streaming(app);
   const auto relay = attach_document_relay(app, rt, o, /*conference=*/false);

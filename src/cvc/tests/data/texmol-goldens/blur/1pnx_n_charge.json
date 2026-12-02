@@ -1,0 +1,17 @@
+{
+  "library": "TexMol PDBParser + Blurmaps GOABlur (charge (ELECTROSTATIC_POTENTIAL), van der Waals radii)",
+  "texmol": "ed20eae784283a6c1f2730d0d249dc801d0c38f8",
+  "case": "1pnx_n_charge",
+  "input": "examples/data/molecules/1pnx_n.pqr",
+  "input_sha256": "fdcebc7908791039025dead9329bd6c221a8a1747e1e3e9b7e833ad2b12cfd5c",
+  "resolution": 1.5,
+  "blobbiness": -2.3442,
+  "arguments": [
+    "charge"
+  ],
+  "density_sha256": "c97f7c00ef64a4211145255569fa794730c861cf2451e10e1d73e14f24979330",
+  "grid_sha256": "4d27f1b91a430d723dc24ac49d9fe9171bc81dd1d5da1075d6050ff8b2300485",
+  "atoms_sha256": "372cb9b84578240bc50c3210b89a0dadcb7d9fdadd9997de254abd861acf1a15",
+  "made_by": "tools/texmol-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-10, Python 3.11.13"
+}

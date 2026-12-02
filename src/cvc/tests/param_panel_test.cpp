@@ -43,7 +43,9 @@
 #include <cvc/geometry/tight_cocone_params.h>
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/mol/ses.h>
 #include <cvc/mol/view.h>
 #include <cvc/state/state.h>
 #include <cvc/volume/class_surfaces.h>
@@ -201,6 +203,9 @@ std::vector<table_panel> shipped_panels() {
             "inc/cvc/volume/contour_tree_params.h", ""),
       PANEL(cvc::mol::blur_params, "mol_blur", "mol_blur", "Molecular blur", "inc/cvc/mol/blur.h",
             ""),
+      PANEL(cvc::mol::ses_params, "mol_ses", "mol_ses", "Solvent-excluded surface",
+            "inc/cvc/mol/ses.h", ""),
+      PANEL(cvc::mol::f2d_params, "mol_f2d", "mol_f2d", "F2Dock input", "inc/cvc/mol/f2d.h", ""),
       PANEL(cvc::mol::molecule_read_params, "molecule_read", "molecule_read", "Molecule reading",
             "inc/cvc/mol/molecule.h", ""),
       PANEL(cvc::mol::view_params, "molecule_view", "graphics.root.children.molecule",

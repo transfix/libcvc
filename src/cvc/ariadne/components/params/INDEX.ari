@@ -287,6 +287,27 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::volume_filter_params's widgets with no window: include it in a window"
     args: { keys: "volume_filter" }
+  - component: volume_filter_contrast_params
+    file: volume_filter_panel.ari
+    unit: volume_filter_contrast_params
+    nodes: []
+    binds: "<prefix>.{keys}.contrast.*"
+    for: "cvc::volume_filter_params's contrast.* widgets alone"
+    args: { keys: "volume_filter" }
+  - component: volume_filter_anisotropic_params
+    file: volume_filter_panel.ari
+    unit: volume_filter_anisotropic_params
+    nodes: []
+    binds: "<prefix>.{keys}.anisotropic.*"
+    for: "cvc::volume_filter_params's anisotropic.* widgets alone"
+    args: { keys: "volume_filter" }
+  - component: volume_filter_gdtv_params
+    file: volume_filter_panel.ari
+    unit: volume_filter_gdtv_params
+    nodes: []
+    binds: "<prefix>.{keys}.gdtv.*"
+    for: "cvc::volume_filter_params's gdtv.* widgets alone"
+    args: { keys: "volume_filter" }
   - component: contour_tree_panel
     file: contour_tree_panel.ari
     unit: contour_tree_panel
@@ -315,6 +336,34 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::mol::blur_params's widgets with no window: include it in a window"
     args: { keys: "mol_blur" }
+  - component: mol_ses_panel
+    file: mol_ses_panel.ari
+    unit: mol_ses_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::ses_params as a window"
+    args: { keys: "mol_ses", title: "Solvent-excluded surface", id: mol_ses_panel }
+  - component: mol_ses_params
+    file: mol_ses_panel.ari
+    unit: mol_ses_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::ses_params's widgets with no window: include it in a window"
+    args: { keys: "mol_ses" }
+  - component: mol_f2d_panel
+    file: mol_f2d_panel.ari
+    unit: mol_f2d_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::f2d_params as a window"
+    args: { keys: "mol_f2d", title: "F2Dock input", id: mol_f2d_panel }
+  - component: mol_f2d_params
+    file: mol_f2d_panel.ari
+    unit: mol_f2d_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::f2d_params's widgets with no window: include it in a window"
+    args: { keys: "mol_f2d" }
   - component: molecule_read_panel
     file: molecule_read_panel.ari
     unit: molecule_read_panel
