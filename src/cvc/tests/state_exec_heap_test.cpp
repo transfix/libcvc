@@ -950,6 +950,10 @@ TEST(IsolationWalkTest, APrivateHeapIsIsolated) {
   EXPECT_EQ(census.size(), r.nodes);
   const isolation_report reach = walk_one(*p, reach_mode());
   EXPECT_TRUE(reach) << reach.message();
+  // The cycles through the scope (the closure, the generator, the class's methods) are broken,
+  // so nothing outlives the case (LeakSanitizer).
+  for (const char *name : {"f", "g", "P", "o", "e", "d", "acc"})
+    p->state.global_env->set(name, value_t{});
 }
 
 TEST(IsolationWalkTest, ASharedListIsNamedByItsPath) {
@@ -1256,6 +1260,7 @@ TEST(IsolationWalkTest, OpaqueStateRefusesBeforeTheWalk) {
   EXPECT_STREQ(r.kind, "data work");
   EXPECT_EQ(r.path, "global_env.g");
   EXPECT_EQ(r.message(), "move: pid 10 has opaque state: data work (global_env.g)");
+  p->state.global_env->set("g", value_t{}); // the scope -> generator -> scope cycle (LeakSanitizer)
 }
 
 TEST(IsolationWalkTest, KeepAliveIsCountedAgainstItsMembers) {

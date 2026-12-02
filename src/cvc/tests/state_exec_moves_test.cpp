@@ -739,7 +739,14 @@ void pt_cycle(se::detail::process_table &t, bool by_priority, int op) {
 // PT-1: 10^4 random inserts at drawn pids among live ones (insert_ordered, mixed with detach):
 // the indexes hold, picks are in pid order, and round robin visits each once a cycle. On the one
 // level table, an insert given the round-robin index leaves the next pick what it would have been.
+// Every operation checks the whole table, so a Debug build (no NDEBUG) runs 2000 inserts, with
+// the thresholds scaled, to stay inside CTest's 300 s.
 TEST(Moves, PT01_InsertOrderedKeepsPidOrder) {
+#ifdef NDEBUG
+  constexpr int kInserts = 10000;
+#else
+  constexpr int kInserts = 2000;
+#endif
   const auto now = mv_clock::now();
   for (const bool by_priority : {false, true}) {
     SCOPED_TRACE(by_priority ? "a level per priority" : "one level");
@@ -754,7 +761,7 @@ TEST(Moves, PT01_InsertOrderedKeepsPidOrder) {
       live.pop_back();
     };
     int rr = 0, inserts = 0, below = 0, detaches = 0, reinserts = 0;
-    for (int op = 0; inserts < 10000; ++op) {
+    for (int op = 0; inserts < kInserts; ++op) {
       const unsigned kind = rng() % 100;
       if (kind < 55 || live.empty()) {
         se::process_ptr p;
@@ -849,9 +856,9 @@ TEST(Moves, PT01_InsertOrderedKeepsPidOrder) {
       if (op % 1000 == 999)
         pt_cycle(table, by_priority, op);
     }
-    EXPECT_GT(below, 1000);
-    EXPECT_GT(detaches, 1000);
-    EXPECT_GT(reinserts, 100);
+    EXPECT_GT(below, kInserts / 10);
+    EXPECT_GT(detaches, kInserts / 10);
+    EXPECT_GT(reinserts, kInserts / 100);
     pt_cycle(table, by_priority, -1);
     // Nothing is detached for an unknown pid or an ended one.
     EXPECT_EQ(table.detach(1000000), nullptr);
@@ -2959,12 +2966,20 @@ TEST(Moves, FX25_ASourceTornDownWhilePostersRedirectThroughIt) {
   poster.join();
   EXPECT_TRUE(r3a_wait_for([&] { return n->dones.load() >= n->posted.load(); }))
       << "dones " << n->dones << "/" << n->posted;
-  std::optional<bool> killed[kProcs];
-  for (int i = 0; i < kProcs; ++i)
-    EXPECT_TRUE(w.app.exec_router().post_control(procs[i].pid, mv_kill(killed[i])));
+  // Each kill's done runs on ta, the pumping thread, and is read here: atomics (0: not yet,
+  // 1: done(false), 2: done(true)).
+  std::atomic<int> killed[kProcs];
+  for (std::atomic<int> &k : killed)
+    k.store(0);
+  for (int i = 0; i < kProcs; ++i) {
+    se::control_cmd k;
+    k.what = se::control_cmd::kind::kill;
+    k.done = [&killed, i](bool r) { killed[i].store(r ? 2 : 1); };
+    EXPECT_TRUE(w.app.exec_router().post_control(procs[i].pid, std::move(k)));
+  }
   EXPECT_TRUE(r3a_wait_for([&] {
-    for (const std::optional<bool> &k : killed)
-      if (!k)
+    for (const std::atomic<int> &k : killed)
+      if (k.load() == 0)
         return false;
     return true;
   }));
@@ -2972,7 +2987,7 @@ TEST(Moves, FX25_ASourceTornDownWhilePostersRedirectThroughIt) {
   ta.join();
   EXPECT_EQ(n->dones.load(), n->posted.load());
   for (int i = 0; i < kProcs; ++i) {
-    EXPECT_EQ(killed[i], std::optional<bool>(true)) << "pid " << procs[i].pid;
+    EXPECT_EQ(killed[i].load(), 2) << "pid " << procs[i].pid; // done(true)
     EXPECT_EQ(procs[i].end->calls, 1) << "pid " << procs[i].pid;
   }
   EXPECT_TRUE(w.a->sched().check_tables());
