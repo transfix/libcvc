@@ -837,11 +837,13 @@ root:
 }
 
 // A sandboxed mount's init: allocates within its memory cap, as its programs do; the init lane had
-// no cap at all (the SH17 design's survey, 2026-11-30).
+// no cap at all (the SH17 design's survey, 2026-11-30). 4000 strings, about 144 KB of text, are
+// past the tight cap and quick within init's 5 s: 20000 took 3.6 s on a Linux Debug (coverage)
+// job and past 5 s on a slower runner, where the roomy init was stopped by the time cap instead.
 TEST_F(MountFixture, ItsInitKeepsToItsMemoryCap) {
   const std::string big = R"(meta: { name: Big, min_libcvc: "0.0.0" }
 init: |
-  (set big (collections.map (collections.range 20000) (lambda (i) (str-concat "0123456789abcdef0123456789abcdef" (str i)))))
+  (set big (collections.map (collections.range 4000) (lambda (i) (str-concat "0123456789abcdef0123456789abcdef" (str i)))))
   (state-set "done" "1")
 root:
   - text: big
