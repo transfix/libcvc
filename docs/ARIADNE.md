@@ -9960,11 +9960,26 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
   source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
   A dataset made by a generator is refused (native code over its parameters). A picture's or a
-  video's fetched bytes must be PNG, JPEG or MP4 by their signature. A dataset or a scene file off
-  the list refuses the mount, named; a picture or a video fails in its widget, and the refusal is
-  posted to the feed once.
+  video's fetched bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's
+  (`isom`, `mp41`, ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A
+  dataset or a scene file off the list refuses the mount, named (a heightfield's DEM among them);
+  a picture or a video fails in its widget (arigl-web's player too), and the refusal is posted to
+  the feed once.
+- **What it fetched**, not only its URI. A dataset's bytes that are an archive or a compressed
+  file (a `.glb` holding a zip) are not unpacked, and each file is checked again by the name it
+  arrived under (a redirect's) before a decoder picks its reader by it. A model is read as a
+  stranger's: no texture file it names is read, beside it or anywhere else on the disk, and an
+  embedded texture is decoded only as PNG or JPEG, by its bytes, whatever its format hint says. A
+  scene node whose state keys name a file at run time (`mesh_lab`'s and `fe_lab`'s `source.file`,
+  which its programs may write) is checked as that file is read.
+- **The app root.** It names nothing at the app root (a key beginning with `/`): a widget bound to
+  `/shell.settings.theme` binds its own `/shell.settings.theme`, the node its programs reach by
+  that key, never the shell's; a `state:` seed or a `load:`'s `link:` target there is left out,
+  named; a scene node's bind there refuses the mount; and a lock key there raises a
+  `PermissionError`, strict mode or not.
 - **`python:`** refuses the mount, on every host. A `wasm:` block is allowed.
-- **Its state** counts against its memory cap, with its processes' heap (below).
+- **Its state** counts against its memory cap, with its processes' heap (below), and its `init:`
+  runs within that cap too.
 
 A policy file holds one directive a line, `#` starting a comment:
 

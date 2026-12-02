@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <cvc/geometry/geometry_file_io.h>
 #include <cvc/image/image.h>
+#include <cvc/image/image_decode.h> // an untrusted model's embedded textures, from memory
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -196,11 +197,29 @@ image decode_embedded_raw(const aiTexture *tex) {
   return out;
 }
 
+// A stranger's embedded, compressed texture (model_read_options::untrusted): decoded from memory,
+// and only when its bytes are a PNG or a JPEG, whatever its format hint says.
+image decode_embedded_untrusted(const aiTexture *tex) {
+  const std::size_t n = tex->mWidth;
+  const std::string fmt = sniff_image_format(tex->pcData, n);
+  if (fmt != "png" && fmt != "jpeg") {
+    std::cerr << "cvc::model assimp: an untrusted model's embedded texture is not a PNG or JPEG ("
+              << (fmt.empty() ? std::string("unknown") : fmt) << ") -- left out" << std::endl;
+    return image();
+  }
+  std::string why;
+  image out = decode_image(tex->pcData, n, &why);
+  if (out.empty())
+    std::cerr << "cvc::model assimp: an embedded texture: " << why << std::endl;
+  return out;
+}
+
 // Resolve + load a base-color texture into a cvc::image. A missing/unreadable
 // texture is non-fatal: return an empty image (the path is still recorded). ctx's image
-// handlers read it.
+// handlers read it. An external one resolves only beside a model read from a file (`model_dir`
+// not empty): one read from memory has no directory to read in.
 image load_texture(app &ctx, const aiScene *scene, const std::string &texpath,
-                   const std::string &model_dir) {
+                   const std::string &model_dir, bool untrusted) {
   if (texpath.empty())
     return image();
   try {
@@ -211,8 +230,12 @@ image load_texture(app &ctx, const aiScene *scene, const std::string &texpath,
       const aiTexture *tex = scene->mTextures[idx];
       if (!tex)
         return image();
-      return tex->mHeight == 0 ? decode_embedded_compressed(ctx, tex) : decode_embedded_raw(tex);
+      if (tex->mHeight != 0)
+        return decode_embedded_raw(tex);
+      return untrusted ? decode_embedded_untrusted(tex) : decode_embedded_compressed(ctx, tex);
     }
+    if (model_dir.empty() || untrusted)
+      return image(); // no directory beside it (read from memory), or a stranger's: none resolves
     std::string resolved = is_absolute_path(texpath) ? texpath : (model_dir + "/" + texpath);
     return read_image(ctx, resolved);
   } catch (const std::exception &e) {
@@ -334,7 +357,7 @@ geometry build_geometry(const aiMesh *mesh) {
 
 // Lower one aiMaterial into a cvc::material (resolving + loading its texture).
 material build_material(app &ctx, const aiScene *scene, const aiMaterial *aim,
-                        const std::string &model_dir) {
+                        const std::string &model_dir, bool untrusted) {
   material mat;
 
   aiString nm;
@@ -380,7 +403,8 @@ material build_material(app &ctx, const aiScene *scene, const aiMaterial *aim,
   if (aim->GetTexture(aiTextureType_BASE_COLOR, 0, &texpath) == AI_SUCCESS ||
       aim->GetTexture(aiTextureType_DIFFUSE, 0, &texpath) == AI_SUCCESS) {
     mat.base_color_texture_path = texpath.C_Str();
-    mat.base_color_texture = load_texture(ctx, scene, mat.base_color_texture_path, model_dir);
+    mat.base_color_texture =
+        load_texture(ctx, scene, mat.base_color_texture_path, model_dir, untrusted);
   }
 
   return mat;
@@ -573,12 +597,14 @@ void read_clips(const aiScene *s, model &m) {
   }
 }
 
-// A read scene as a model; `model_dir` resolves its external textures (empty: none resolve).
-model model_of_scene(app &ctx, const aiScene *s, const std::string &model_dir) {
+// A read scene as a model; `model_dir` resolves its external textures (empty: none resolve), and
+// `untrusted` reads its textures as a stranger's (model_read_options).
+model model_of_scene(app &ctx, const aiScene *s, const std::string &model_dir,
+                     bool untrusted = false) {
   model m;
   m.materials.reserve(s->mNumMaterials);
   for (unsigned int i = 0; i < s->mNumMaterials; ++i)
-    m.materials.push_back(build_material(ctx, s, s->mMaterials[i], model_dir));
+    m.materials.push_back(build_material(ctx, s, s->mMaterials[i], model_dir, untrusted));
 
   m.meshes.reserve(s->mNumMeshes);
   for (unsigned int i = 0; i < s->mNumMeshes; ++i) {
@@ -621,7 +647,7 @@ model read_model_assimp_memory(app &ctx, const void *data, std::size_t size,
   if (!s || (s->mFlags & AI_SCENE_FLAGS_INCOMPLETE) || !s->mRootNode)
     throw std::runtime_error("cvc::model assimp read of " + std::to_string(size) + " bytes of ." +
                              hint + ": " + imp.GetErrorString());
-  return model_of_scene(ctx, s, std::string());
+  return model_of_scene(ctx, s, std::string(), options.untrusted);
 }
 
 // ── Writing ──────────────────────────────────────────────────────────────────────────────────────

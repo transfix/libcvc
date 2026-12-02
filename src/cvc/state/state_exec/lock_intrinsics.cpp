@@ -47,8 +47,15 @@ std::string normalize(std::string_view w, const char *who) {
 }
 
 // A '/' key is app-global: allowed exactly where a '/' channel is (gap G-15). A policy that
-// enforces allows only a declared global or a key under one.
+// enforces allows only a declared global or a key under one; a sandboxed program's names none,
+// strict or not, as it names no '/' channel (docs/roadmap/ARIADNE_SHELL.md 4.12).
 void check_global(const intrinsics_context &ctx, const std::string &key, const char *who) {
+  if (ctx.channels && !ctx.channels->sandbox.empty())
+    throw dsl_error("PermissionError",
+                    std::string(who) + ": the lock key '/" + key +
+                        "' is global to the app, and a sandboxed document (" +
+                        ctx.channels->sandbox + ") locks only its own (ARIADNE_SHELL.md 4.12)",
+                    "dsl", {{"key", value_t("/" + key)}});
   if (!ctx.channels || !ctx.channels->enforce)
     return;
   for (const std::string &g : ctx.channels->global) {

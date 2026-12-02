@@ -136,8 +136,15 @@ bool can_read_model_from_memory(const std::string &extension);
 // stores them, in its order, its lines kept, and nothing generated (no normals or tangents where
 // it has none, no vertices joined): what a writer of the same model reads back (a world bundle's
 // meshes, cvc/world/city_bundle.h). Off (the default), the import is cleaned up for drawing.
+// untrusted: a stranger's bytes (a sandboxed document's dataset, docs/roadmap/ARIADNE_SHELL.md
+// 4.12). Its embedded textures are decoded from memory, and only as PNG or JPEG by their
+// signature, never by the format hint the file gives them (which can name a reader off that list);
+// any other is left out; and it resolves no external texture. No read from memory resolves one,
+// trusted or not: there is no directory beside it, and an absolute path would read any picture on
+// the disk.
 struct model_read_options {
   bool exact = false;
+  bool untrusted = false;
 };
 model read_model_from_memory(app &ctx, const void *data, std::size_t size,
                              const std::string &extension, const model_read_options &options);

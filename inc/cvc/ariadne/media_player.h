@@ -100,6 +100,11 @@ std::unique_ptr<Player> make_player(cvc::app &app, const PlayerSource &src);
 // `app`'s player (media_browser.cpp), the policy and credentials decided in C++ before the element
 // sees a URL, a token or bytes. Returns false, registering nothing, off the browser.
 bool register_browser_player(cvc::app &app);
+// The player register_browser_player registers, for `src`. A sandboxed widget's source (its scope
+// runs as file: or remote:, ARIADNE_SHELL.md 4.12) must be a URI it may read in a format on the
+// list, and its local bytes an MP4's by their signature; else the player fails, saying why. Off the
+// browser it makes the same checks and then fails, "not a browser" (what a test sees).
+std::unique_ptr<Player> make_browser_player(const PlayerSource &src);
 
 // Whether `app`'s players may play here. Auto: yes, except in an SSH session (the sound would play
 // on the remote machine); Always: yes; Never: no. Each app has its own (Auto to start).

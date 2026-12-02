@@ -838,7 +838,7 @@ std::string run_scoped_program(cvc::app &app, const std::string &prefix, const s
 
 bool run_init(cvc::app &app, const std::string &prefix, const std::string &script,
               std::vector<std::string> *errors, const std::function<bool(const std::string &)> &has,
-              const ActionIntrinsicProvider &own) {
+              const ActionIntrinsicProvider &own, std::uint64_t max_bytes) {
   const auto err = [&](const std::string &m) {
     if (errors)
       errors->push_back(m);
@@ -849,7 +849,7 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
   static constexpr uint64_t kInitMaxSteps = 10'000'000;
   static constexpr double kInitMaxSeconds = 5.0;
   const std::string e =
-      run_scoped_program(app, prefix, script, kInitMaxSteps, kInitMaxSeconds, 0, has, own);
+      run_scoped_program(app, prefix, script, kInitMaxSteps, kInitMaxSeconds, max_bytes, has, own);
   if (!e.empty()) {
     err("ari: init: script " + e);
     return false;
@@ -858,8 +858,19 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
 }
 
 void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds) {
-  for (const auto &[path, value] : seeds) // a write through a link hole reaches its target
+  // ARIADNE_SHELL.md 4.12 a sandboxed document seeds nothing at the app root. Its loader leaves
+  // such a seed out, named; this holds wherever the seeds came from. -1: not asked yet.
+  int sandboxed = -1;
+  // A write through a link hole reaches its target.
+  for (const auto &[path, value] : seeds) {
+    if (!path.empty() && path[0] == '/') {
+      if (sandboxed < 0)
+        sandboxed = !prefix.empty() && !scope_principal(app, prefix).local() ? 1 : 0;
+      if (sandboxed)
+        continue;
+    }
     write<std::string>(app, resolve_bind(prefix, path), value);
+  }
 }
 
 // The read lane's builtins (read_lane_builtins, ariadne.h): what a reactive slot's predicate may
@@ -2822,8 +2833,19 @@ struct Runtime::Impl {
   // Resolve a widget bind path to an absolute cvc::state path. Delegates to the
   // shared rule (bind.h) so widget binds and scene `visible:` binds collide on the
   // same key for the same relative path — against the active mount scope (§12).
-  std::string resolve(const std::string &bind) const {
-    return resolve_bind(current_prefix(), bind);
+  std::string resolve(const std::string &bind) const { return resolve_at(current_prefix(), bind); }
+  // A document's bind written at `scope`, as resolve_bind makes it, except that a sandboxed
+  // document's app-root key ('/...') stays in its own scope (ARIADNE_SHELL.md 4.12): it names the
+  // node its programs reach by the same key (their chroot's "/..." child), never the shell's. The
+  // refusal is posted once.
+  std::string resolve_at(const std::string &scope, const std::string &bind) const {
+    if (bind.empty() || bind[0] != '/' || scope.empty())
+      return resolve_bind(scope, bind);
+    const ScopePrincipal who = scope_principal(app, scope);
+    if (who.local())
+      return resolve_bind(scope, bind);
+    sandbox_notify(app, scope, "Refused " + sandbox_root_refusal(who.principal, bind, "bind"));
+    return scope + cvc::state::SEPARATOR + bind;
   }
 
   // Lazily build the read-lane engine (a UI with no reactive fields pays nothing), then point
@@ -4192,7 +4214,16 @@ void Runtime::Impl::emit_children(const Widget &w) {
 void Runtime::Impl::wire_holes(const std::string &parent_prefix, const std::string &sub_prefix,
                                const std::vector<LinkHole> &links) {
   cvc::state &root = cvc::state::instance(app);
+  int sandboxed = -1; // not asked yet
   for (const LinkHole &h : links) {
+    // ARIADNE_SHELL.md 4.12 a sandboxed parent grants nothing at the app root. Its loader skips
+    // such a link, named; this holds wherever the holes came from.
+    if (!h.target.empty() && h.target[0] == '/') {
+      if (sandboxed < 0)
+        sandboxed = !parent_prefix.empty() && !scope_principal(app, parent_prefix).local() ? 1 : 0;
+      if (sandboxed)
+        continue;
+    }
     // The hole node the module sees inside its chroot; the target it grants, resolved against the
     // mount's PARENT scope. A transparent link so a read sees through (bind.h read_effective /
     // state-get read_through_link); setLinkWritable gates the write (rw -> target, ro -> local).
@@ -4223,6 +4254,21 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
   const ScopePrincipal who = scope_principal(app, sub_prefix);
   auto keep =
       std::make_shared<std::vector<std::shared_ptr<const cvc::state_exec::channel_policy>>>();
+  // 4.11/4.12 ... and within its mount's memory cap, as its programs are: the innermost mounts:
+  // entry it is under, else its principal's default.
+  std::uint64_t max_bytes = 0;
+  if (!who.local()) {
+    std::size_t deepest = 0;
+    max_bytes = Runtime::default_mount_budget(who.principal).memory;
+    for (const auto &[sub, slot] : mount_slots_)
+      if (sub.size() >= deepest && slot.budget.memory &&
+          (sub_prefix == sub ||
+           (sub_prefix.size() > sub.size() && sub_prefix.compare(0, sub.size(), sub) == 0 &&
+            sub_prefix[sub.size()] == cvc::state::SEPARATOR[0]))) {
+        deepest = sub.size();
+        max_bytes = slot.budget.memory;
+      }
+  }
   run_init(
       app, sub_prefix, script, &errs,
       [this, held, who](const std::string &n) {
@@ -4242,7 +4288,8 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
         sandbox_env(env, ictx, sub_prefix, policy);
         if (policy)
           keep->push_back(std::move(policy));
-      });
+      },
+      max_bytes);
   for (const std::string &e : errs)
     warn_once("ari: mount init at '" + sub_prefix + "': " + e);
 }
@@ -4453,7 +4500,7 @@ Runtime::Impl::RepeatInstances Runtime::Impl::eval_repeat(const Widget &w,
   // every read is (a module can repeat over a granted key).
   constexpr std::size_t kMaxRepeat = 4096; // as eval_count's cap
   r.keyed = true;
-  const std::string path = scope ? resolve_bind(*scope, w.repeat) : resolve(w.repeat);
+  const std::string path = scope ? resolve_at(*scope, w.repeat) : resolve(w.repeat);
   try {
     if (cvc::state *n = read_node(app, path))
       r.keys = n->childNames(); // in name order, so has() can look one up
@@ -6925,7 +6972,7 @@ void Runtime::Impl::plan_windows_menu() {
         break;
       case Kind::MenuItemToggle:
         if (!w.bind.empty() && !is_expr(w.bind))
-          toggled.insert(resolve_bind(scope, w.bind));
+          toggled.insert(resolve_at(scope, w.bind));
         break;
       case Kind::TrayIcon: // §5.22 the clock, §5.24 the bell: placed in a menubar, else the
                            // document's setting (a loaded document's are its own: ignored)
@@ -6956,7 +7003,7 @@ void Runtime::Impl::plan_windows_menu() {
         mounts.emplace_back(&w, scope);
         if (w.bind.empty())
           break;
-        const std::string key = resolve_bind(scope, w.bind);
+        const std::string key = resolve_at(scope, w.bind);
         std::vector<const std::pair<const std::string, MountSlot> *> open;
         for (const auto &e : mount_slots_)
           if (e.second.slot_key == key && e.second.parent_scope == scope && e.second.wrapper)
@@ -7048,7 +7095,7 @@ std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
       if (!tmpl->bind.empty()) {
         const std::string bind = fill(tmpl->bind);
         const std::string t =
-            is_expr(bind) ? eval_text(bind) : read_string(app, resolve_bind(scope, bind));
+            is_expr(bind) ? eval_text(bind) : read_string(app, resolve_at(scope, bind));
         if (!t.empty())
           r.title = t;
       }
@@ -7485,7 +7532,9 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
 }
 
 // §5.25 Quit: the application's windows, menus and tray icons go, its on_tick: and the programs it
-// started stop. Its state stays, so opening it again (Windows > Applications) resumes it.
+// started stop, and so do the children they spawned or forked, which share its scope (an action
+// that has ended leaves its children running). Its state stays, so opening it again (Windows >
+// Applications) resumes it.
 void Runtime::Impl::quit_app(const std::string &scope) {
   release_front(scope); // ARIADNE_SHELL.md 4.14 the default main window comes back
   for (auto it = mount_ticks_.begin(); it != mount_ticks_.end();) {
@@ -7497,16 +7546,30 @@ void Runtime::Impl::quit_app(const std::string &scope) {
     }
   }
   if (group_ || used_scheduler_) { // where they run: its group's scheduler, else group 0's
-    cvc::state_exec::async_scheduler &sched = current_sched();
-    for (const auto &[pid, ac] : live_actions_)
-      if (ac && !ac->ended && path_under(ac->scope, scope)) {
-        // An action and its forks on its own scheduler: an action group's (S3d), else `sched`.
-        cvc::state_exec::exec_group *const in = group_for(ac->ictx.sched);
-        cvc::state_exec::async_scheduler &where = in ? in->sched() : sched;
-        where.kill(pid);
-        for (const int child : ac->children)
-          where.kill(child);
-      }
+    try {
+      cvc::state_exec::async_scheduler &sched = current_sched();
+      for (const auto &[pid, ac] : live_actions_)
+        if (ac && !ac->ended && path_under(ac->scope, scope)) {
+          // An action and its forks on its own scheduler: an action group's (S3d), else `sched`.
+          cvc::state_exec::exec_group *const in = group_for(ac->ictx.sched);
+          cvc::state_exec::async_scheduler &where = in ? in->sched() : sched;
+          where.kill(pid);
+          for (const int child : ac->children)
+            where.kill(child);
+        }
+      // Every process under it, in the document's group and in its action groups (S3d), where an
+      // action placed there spawned its children.
+      const std::string rel = cvc::state_exec::process_scope(scope, prefix);
+      std::vector<cvc::state_exec::async_scheduler *> scheds{&sched};
+      for (const auto &ag : action_groups_)
+        scheds.push_back(&ag->group->sched());
+      for (cvc::state_exec::async_scheduler *s : scheds)
+        for (const cvc::state_exec::process_info &p : s->list_processes())
+          if (p.owner == owner_ && !cvc::state_exec::is_finished(p.status) &&
+              path_under(p.scope, rel))
+            s->kill(p.pid);
+    } catch (const std::exception &) {
+    }
   }
   quit_apps.insert(scope);
 }
@@ -7665,7 +7728,7 @@ std::vector<std::string> Runtime::Impl::mount_list(const std::vector<std::string
   if (bind.empty())
     return literal;
   std::vector<std::string> out;
-  const std::string key = resolve_bind(scope, bind);
+  const std::string key = resolve_at(scope, bind);
   try {
     if (cvc::state *node = cvc::state::instance(app).findDescendant(key)) {
       for (const std::string &c : node->childNames()) {
@@ -8142,19 +8205,7 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
   const auto it = mount_slots_.find(sub);
   if (it == mount_slots_.end())
     return;
-  quit_app(sub);
-  // What quit_app leaves: the children its programs spawned or forked, which share its scope.
-  if (group_ || used_scheduler_) {
-    try {
-      cvc::state_exec::async_scheduler &sched = current_sched();
-      const std::string rel = cvc::state_exec::process_scope(sub, prefix);
-      for (const cvc::state_exec::process_info &p : sched.list_processes())
-        if (p.owner == owner_ && !cvc::state_exec::is_finished(p.status) &&
-            path_under(p.scope, rel))
-          sched.kill(p.pid);
-    } catch (const std::exception &) {
-    }
-  }
+  quit_app(sub); // its tick, its actions and every process under it, their children too
   // 4.12: its programs and their children are gone (cleared only now, so none is built in between
   // as the scope's parent); the next open records it again.
   clear_scope_principal(app, sub);
@@ -8221,7 +8272,7 @@ bool Runtime::Impl::reconcile_mounts_once() {
   for (const auto &[w, scope] : mounts_widgets_) {
     if (w->bind.empty())
       continue;
-    const std::string key = resolve_bind(scope, w->bind);
+    const std::string key = resolve_at(scope, w->bind);
     if (doc_key.empty() && scope == prefix)
       doc_key = key;
     cvc::state *node = nullptr;
@@ -13989,7 +14040,11 @@ bool Runtime::reload_mounts_if_changed() {
 
 void Runtime::Impl::bind_mount_data(const std::string &sub, const MountScene &ms) {
   const std::shared_ptr<DataStore> store = DataStore::of(app);
-  for (const DataSpec &d : ms.data) {
+  // ARIADNE_SHELL.md 4.12 a sandboxed mount's requests are a stranger's (DataSpec::sandbox).
+  const ScopePrincipal who = scope_principal(app, sub);
+  for (DataSpec d : ms.data) {
+    if (!who.local())
+      d.sandbox = who.principal;
     try {
       store->bind(sub, d);
     } catch (const std::exception &e) {
@@ -14040,7 +14095,7 @@ bool Runtime::scene_mounts(std::vector<SceneMount> &out) const {
           bg = p.spec->background;
         } else if (p.spec && !p.spec->background_bind.empty()) {
           const std::string v =
-              read_string(m_->app, resolve_bind(p.parent_scope, p.spec->background_bind));
+              read_string(m_->app, m_->resolve_at(p.parent_scope, p.spec->background_bind));
           bg = v == "hold" || v == "1" || v == "true" ? "hold" : "run";
         }
       }

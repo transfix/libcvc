@@ -89,6 +89,13 @@ struct DataSpec {
   // <name> (its args: block, doc_args.h), filled in by the host once the command line is parsed;
   // a relative path given there is relative to the working directory. Empty: `uri` as written.
   std::string uri_arg;
+  // A sandboxed document's request (docs/roadmap/ARIADNE_SHELL.md 4.12, sandbox.h): its principal,
+  // which the Runtime fills in as it binds the mount's data; "" for a trusted one. What is fetched
+  // is checked again before a decoder sees it (sandbox_fetched_refusal: no archive is unpacked, and
+  // each file's name, a redirect's included, is on the list for the decoder), and a model is read
+  // as a stranger's (model_read_options::untrusted). It is part of the request, so a sandboxed load
+  // shares no store node with a trusted one.
+  std::string sandbox;
 };
 
 // A file's bytes, as a store node holds them.
