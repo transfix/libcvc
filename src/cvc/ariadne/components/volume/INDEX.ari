@@ -1,5 +1,5 @@
 # volume/INDEX.ari — the volume collection of the Ariadne component library (docs/ARIADNE.md §6.5):
-# VolumeGridRover (volume_grid and its segmentation), the volren and volslice settings, and the transfer function.
+# VolumeGridRover (volume_grid and its segmentation), the volren and volslice settings, the transfer function, and the volume filters.
 #
 # Import a component by its path in the collection and include its unit:
 #
@@ -65,3 +65,12 @@ catalog:
     args: { node: grid, title: Segmentation, id: volume_grid_segmentation }   # defaults
     note: "the grid's point classes of the shown variable and timestep are the seeds; the labels draw on the slices while the fronts advance, each class's surface in the 3D view; saving goes through the app (data-save). volume_grid_segmentation_tab is the controls alone (a group, args node and id), the volume_grid component's Segmentation tab"
     demos: [volume_grid_segment.ari]   # its tab, inside the volume_grid component (no demo opens the window alone)
+  - component: volume_filters
+    file: volume_filters.ari
+    unit: volume_filters
+    nodes: []
+    binds: "<prefix>.data.{data}.volume (read, and put back on Apply) and <prefix>.{keys}.* (the filter, its parameters, apply, and the job under {keys}.job: busy, stoppable, status, progress, phase, pid, result, applied)"
+    for: "VolumeRover2's filters (bilateral, contrast enhancement, anisotropic diffusion, GDTV) on a volume the app holds (data.{data}.volume), run as volume.filter-start beside the frame, with only the chosen filter's parameters, Run, Stop, Apply, Original and a progress bar naming the pass"
+    args: { data: volume, keys: volume_filters, title: Filters, id: volume_filters }   # defaults
+    note: "no node: Apply puts the result back as the dataset's volume (data-put), so every view of it redraws; call (volume-filters-step KEYS DATA) from on_tick to apply each result once its job ends (KEYS.apply); Original remakes the dataset from its source (data-reload)"
+    demos: [volume_filters.ari]   # the Visible Human CT

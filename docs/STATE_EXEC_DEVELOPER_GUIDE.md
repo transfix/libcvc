@@ -158,7 +158,7 @@ form and `if` dropped forms after its else branch, silently; scripts that wrappe
 **JSON:** `json-parse`, `json-encode` ([below](#json))
 **List:** `list`, `car`, `cdr`, `cons`, `nth`, `set-nth`, `length`, `append`, `slice`, `del-nth`
 **Dict:** `dict`, `get-attr`, `set-attr`, `del-attr`
-**Type:** `null?`, `list?`, `type-of`, `generator?`, `is-int`, `is-float`, `is-string`
+**Type:** `is-null`, `is-list`, `type-of`, `generator?`, `is-int`, `is-float`, `is-string`
 **Conversion:** `int` (to integer), `float` (to float)
 **I/O:** `print`
 **Generator:** `generator`, `next`, `range`, `collect`, `gen-done?`
@@ -506,10 +506,10 @@ arguments, a malformed special form, calling a non-function), `ValueError`, `Key
 limit), `ParseError`. A program can't catch a kill: a step, time or memory limit, `kill`, or an
 evaluator's timeout or `interrupt()` ends it with no handler or `finally` run.
 
-**The built-in classes are read-only.** There are 17 (`Exception`, `RuntimeError`, `TypeError`,
+**The built-in classes are read-only.** There are 19 (`Exception`, `RuntimeError`, `TypeError`,
 `ValueError`, `NameError`, `KeyError`, `IndexError`, `ArithmeticError`, `MemoryError`,
-`ParseError`, `TimeoutError`, `NativeError`, `PythonError`, `LockError`, `DeadlockError`,
-`PermissionError`, `AssertionError`), and each class dict is one per OS process, shared by every
+`ParseError`, `TimeoutError`, `NativeError`, `PythonError`, `WasmError`, `LockError`,
+`DeadlockError`, `PermissionError`, `AssertionError`, `RecursionError`), and each class dict is one per OS process, shared by every
 program in it. So no program may change one:
 
 - `set-attr` and `del-attr` on one raise `TypeError`: `set-attr: built-in class is read-only:

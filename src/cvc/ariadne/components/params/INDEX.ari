@@ -287,6 +287,27 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::volume_filter_params's widgets with no window: include it in a window"
     args: { keys: "volume_filter" }
+  - component: volume_filter_contrast_params
+    file: volume_filter_panel.ari
+    unit: volume_filter_contrast_params
+    nodes: []
+    binds: "<prefix>.{keys}.contrast.*"
+    for: "cvc::volume_filter_params's contrast.* widgets alone"
+    args: { keys: "volume_filter" }
+  - component: volume_filter_anisotropic_params
+    file: volume_filter_panel.ari
+    unit: volume_filter_anisotropic_params
+    nodes: []
+    binds: "<prefix>.{keys}.anisotropic.*"
+    for: "cvc::volume_filter_params's anisotropic.* widgets alone"
+    args: { keys: "volume_filter" }
+  - component: volume_filter_gdtv_params
+    file: volume_filter_panel.ari
+    unit: volume_filter_gdtv_params
+    nodes: []
+    binds: "<prefix>.{keys}.gdtv.*"
+    for: "cvc::volume_filter_params's gdtv.* widgets alone"
+    args: { keys: "volume_filter" }
   - component: contour_tree_panel
     file: contour_tree_panel.ari
     unit: contour_tree_panel
