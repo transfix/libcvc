@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/data.h> // source: { data } — a dataset of the document's data: block
+#include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a sandboxed SDF's bunny is no file
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_animation.h>
 #include <cvc/ariadne/scene_geometry.h> // a node's mesh from data (core)
@@ -145,19 +146,11 @@ void warn(std::vector<std::string> *w, const std::string &m) {
 // open — file:// in place, any other scheme spilled to an owned temp file. On failure, warn with
 // the node id and return an unset ResolvedFile (ok=false); the caller returns early. The returned
 // object must stay alive for the whole read (it owns any temp file). A relative path is the
-// declaring document's (n.base_dir), as a custom node type resolves its own, or else the working
-// directory's.
+// declaring document's (n.base_dir), or else the working directory's (resolve_node_file).
 cvc::ariadne::ResolvedFile resolve_source(cvc::app &app, const cvc::ariadne::SceneNode &n,
                                           std::vector<std::string> *warnings) {
-  cvc::ariadne::ResolvedFile rf = cvc::ariadne::resolve_to_file(app, n.source_file, n.base_dir);
-  if (rf.ok && !n.base_dir.empty()) {
-    std::error_code ec;
-    if (!std::filesystem::exists(rf.path, ec)) {
-      cvc::ariadne::ResolvedFile cwd = cvc::ariadne::resolve_to_file(app, n.source_file);
-      if (cwd.ok && std::filesystem::exists(cwd.path, ec))
-        rf = std::move(cwd);
-    }
-  }
+  cvc::ariadne::ResolvedFile rf =
+      cvc::ariadne::resolve_node_file(app, n.source_file, n.base_dir, n.sandbox != nullptr);
   if (!rf.ok)
     warn(warnings, "ari: scene node '" + n.id + "': " + rf.error);
   return rf;
@@ -977,12 +970,13 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
       // them.
       if (g && n.has_heightfield && !n.heightfield.colors.empty())
         g->setUseSingleColor(false);
-      // material: { texture: <uri> } — resolve the URI, read the image, sample it through the
-      // mesh's UVs. Warn (never throw) on an unresolved URI or an unreadable image so the rest of
-      // the scene still realizes; a mesh with no UVs simply shows the texture's (0,0) texel.
+      // material: { texture: <uri> } — resolve the URI (a relative path the document's, else the
+      // working directory's), read the image, sample it through the mesh's UVs. Warn (never
+      // throw) on an unresolved URI or an unreadable image so the rest of the scene still
+      // realizes; a mesh with no UVs simply shows the texture's (0,0) texel.
       if (g && !n.material_texture.empty()) {
-        cvc::ariadne::ResolvedFile tex =
-            cvc::ariadne::resolve_to_file(sg.appContext(), n.material_texture);
+        cvc::ariadne::ResolvedFile tex = cvc::ariadne::resolve_node_file(
+            sg.appContext(), n.material_texture, n.base_dir, n.sandbox != nullptr);
         if (!tex.ok) {
           warn(warnings, "ari: scene node '" + n.id + "': texture " + tex.error);
         } else {
@@ -1232,8 +1226,8 @@ bool parse_triple(const std::string &v, float out[3]) {
   std::istringstream in(v);
   double x, y, z;
   char c1, c2;
-  if (!(in >> x >> c1 >> y >> c2 >> z) || c1 != ',' || c2 != ',')
-    return false;
+  if (!(in >> x >> c1 >> y >> c2 >> z) || c1 != ',' || c2 != ',' || !(in >> std::ws).eof())
+    return false; // three numbers and nothing after them, as the node reads its keys
   if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
     return false;
   out[0] = static_cast<float>(x);
@@ -1698,9 +1692,9 @@ cvc::volume sdf_volume_from_mesh(cvc::app &app, const std::string &mesh_uri, int
 
 cvc::volume sdf_volume_from_mesh(cvc::app &app, const std::string &mesh_uri, int dim,
                                  bool apply_fit, char fit_up, bool fit_flip, float fit_height,
-                                 cvc::sdf_algorithm algorithm) {
+                                 cvc::sdf_algorithm algorithm, bool untrusted) {
 #if CVC_ENABLE_SDF
-  cvc::geometry mesh = cvc::read_geometry(app, mesh_uri);
+  cvc::geometry mesh = cvc::ariadne::read_scene_mesh_file(app, mesh_uri, untrusted);
   if (apply_fit) // stand/centre/scale the mesh before the SDF, so the volume is framed like it
     mesh = fit_to_ground(mesh, fit_up, fit_flip, fit_height);
   return sdf_volume_of_mesh(app, mesh, dim, algorithm);
@@ -1713,6 +1707,7 @@ cvc::volume sdf_volume_from_mesh(cvc::app &app, const std::string &mesh_uri, int
   (void)fit_flip;
   (void)fit_height;
   (void)algorithm;
+  (void)untrusted;
   throw std::runtime_error("source: { sdf } needs a CVC_ENABLE_SDF build");
 #endif
 }
@@ -1833,8 +1828,21 @@ cvc::volume load_node_volume(SceneGraph &sg, const cvc::ariadne::SceneNode &n,
       warn(warnings, "ari: scene node '" + n.id + "': source.sdf.algorithm '" + n.sdf_algorithm +
                          "' is not v1, v2 or igl — using v2");
     }
-    return sdf_volume_from_mesh(sg.appContext(), n.source_sdf_mesh, n.sdf_dim, n.has_fit,
-                                cvc::ariadne::fit_up_axis(n), n.fit_flip, n.fit_height, alg);
+    // The mesh: a relative path the document's, else the working directory's (resolve_node_file);
+    // a name no file has (stanford.bunny) is left to the geometry handlers as it is. A sandboxed
+    // document's (ARIADNE_SHELL.md 4.12) is its own directory's or nothing, but for the built-in
+    // bunny, and is read as a stranger's.
+    const bool sandboxed = n.sandbox != nullptr;
+    std::string mesh = n.source_sdf_mesh;
+    cvc::ariadne::ResolvedFile file = cvc::ariadne::resolve_node_file(
+        sg.appContext(), mesh, n.base_dir, sandboxed); // alive for the read
+    std::error_code ec;
+    if (file.ok && (std::filesystem::exists(file.path, ec) ||
+                    (sandboxed && !cvc::ariadne::sandbox_builtin_mesh(mesh))))
+      mesh = file.path;
+    return sdf_volume_from_mesh(sg.appContext(), mesh, n.sdf_dim, n.has_fit,
+                                cvc::ariadne::fit_up_axis(n), n.fit_flip, n.fit_height, alg,
+                                sandboxed);
   }
   cvc::ariadne::ResolvedFile src = resolve_source(sg.appContext(), n, warnings);
   if (!src.ok)

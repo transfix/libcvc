@@ -491,13 +491,15 @@ void apply_uv_transform(GeometryNode &g, const cvc::ariadne::SceneNode &node);
 
 // A dim³ signed distance field of the mesh at `mesh_uri` (fit applied first when `apply_fit`),
 // framed to the mesh extents padded 10% and cubic. Negative inside. Throws on a build without
-// CVC_ENABLE_SDF or on an unreadable mesh.
+// CVC_ENABLE_SDF or on an unreadable mesh. `untrusted`: a sandboxed document's mesh, read as a
+// stranger's (cvc::ariadne::read_scene_mesh_file).
 cvc::volume sdf_volume_from_mesh(cvc::app &app, const std::string &mesh_uri, int dim,
                                  bool apply_fit, bool fit_up_y, float fit_height,
                                  cvc::sdf_algorithm algorithm = cvc::SDF_V2);
 cvc::volume sdf_volume_from_mesh(cvc::app &app, const std::string &mesh_uri, int dim,
                                  bool apply_fit, char fit_up, bool fit_flip, float fit_height,
-                                 cvc::sdf_algorithm algorithm = cvc::SDF_V2);
+                                 cvc::sdf_algorithm algorithm = cvc::SDF_V2,
+                                 bool untrusted = false);
 // The same for a mesh already in hand (any fit applied by the caller).
 cvc::volume sdf_volume_of_mesh(cvc::app &app, const cvc::geometry &mesh, int dim,
                                cvc::sdf_algorithm algorithm = cvc::SDF_V2);

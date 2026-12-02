@@ -238,10 +238,15 @@ the §11 caveat.
   `<sub>.scenes.<id>`). `SceneViews` resolves a viewport's scene by the scope it is drawn in: a
   mounted document's viewports find their mount's scene, `scene: { mount: <as> }` the scene at
   `includes.<as>`, and the scene window's view is the scene's own viewport drawn into the
-  window's texture (no mirror). Not built: a mounted scene's `world:` block (vehicles), its keys
-  (SH7), the main view (SH6, 4.4), a repeated `load:`'s scene, and a world for a mounted scene on a
-  host without a scene adapter (`ari`: a `mounts:` entry with a scene is refused there, naming
-  `gl.scene`, and a `load:`'s is warned about).
+  window's texture (no mirror). On a host whose adapter draws no mounted scene (`ari`, with none;
+  `arigl --terminal`, whose `TerminalScene` draws only its document's own) a `mounts:` entry with a
+  scene is refused, named, and a `load:`'s is not drawn, with a warning; its world runs there
+  undrawn, on its own clock, as the document's own does. A fragment's `world:` block is kept on
+  its mount (`MountScene::world`) and applied to its scene as a document's own is, so its vehicles
+  spawn at its sub-prefix. A `load:` under `repeat:` has a scene per instance, each a mount of its
+  own at its instance's scope (`ScenePlan::repeat`, counted each frame in `Runtime::scene_mounts`);
+  their scene windows are not in the Windows menu and the main view shows none. Its keys came with
+  SH7 and the main view with SH6 (4.4).
 
 ### 4.4 Where an application's scene is drawn: its window or the main view
 
@@ -367,8 +372,8 @@ nothing else: the SceneGraph, its world and its bodies stay as they are.
   (`RealizedScene::scene_world_clock`, a `SceneClockDriver` and `SceneWorld::build` given that
   clock), so its physics, animations and `<sub>.sim.*` keys are its own; its `scenes:` read it and
   do not drive it. Node types look the clock up by their bind prefix (cvcGL's water, weather,
-  L-system, world, swarm and vehicle nodes do); a `nav_swarm` node's navigator
-  (`scene_swarm.cpp`) still reads `app.world_clock()`. The shell's setting is the slot's
+  L-system, world, swarm and vehicle nodes do, and a `nav_swarm` node's navigator,
+  `scene_swarm.cpp`, by its keys). The shell's setting is the slot's
   `in_background:` (`shell.ari` binds it to `shell.settings.hold_background`, with no page for it
   until SH14); an entry's `background` wins over it, and a `load:` takes `in_background:` (its
   `background:` is the backdrop every widget takes). Drawn nowhere means no view of the scene was
@@ -1095,7 +1100,8 @@ mounts or loads in turn):
   and the principal. The safe list: `has?`, `notify`, `notify-clear-all`, `raster-*`, the mount
   verbs (which refuse for a mounted document; `app-request-view` is answered by its
   `request.main_view` token and the override, 4.14), and the network verbs SH11 binds to its
-  principal (`http-get`, `http-request`, `fetch`, `ws-*`, `net-allowed?`, `net-auth-*`).
+  principal (`http-get`, `http-request`, `fetch`, `ws-*`, `net-allowed?`, `net-auth-*`). An
+  async verb's `-async` form is safe, or granted, as its plain form is.
   `(has? NAME)` is false for a denied one. **The list per principal** is `ScopePrincipal::host_verbs`, from the
   entry's `shell.apps.<as>.verbs`, which only the shell's document writes; a required `requires:`
   entry naming a denied verb refuses the mount, an optional one does not. A mount inside a
@@ -1163,8 +1169,10 @@ in the code, each now with a test in `ariadne_sandbox_test` that failed before i
   (`DataSpec::sandbox`, part of its store key) is checked again once fetched: an archive or a
   compressed file is not unpacked, and each file is checked by the name it arrived under (a
   redirect's, an archive's). A heightfield's DEM is one of the scene's files. `mesh_lab`'s and
-  `fe_lab`'s `source.file`, which the document's programs may write, is checked as it is read
-  (never the working directory's). An MP4 is an ISO base media file of a video brand, so an AVIF or
+  `fe_lab`'s `source.file`, which the document's programs may write, is checked as it is read.
+  A sandboxed node's relative file is its own directory's or nothing: it never falls back to the
+  working directory as a trusted node's does (`resolve_node_file`'s `sandboxed`), and an SDF's
+  mesh is read as a stranger's too. An MP4 is an ISO base media file of a video brand, so an AVIF or
   HEIC picture no longer passes as one, and arigl-web's player checks a sandboxed video's URI and
   format and its local bytes' signature (`make_browser_player`).
 - **Its lifecycle.** Quit stops the children its programs spawned or forked, as Close did; a
@@ -1985,6 +1993,7 @@ The closed `.ari` schema (transfix/libcvc#1464, open) learns the new keys (`moun
 - Relay and conference documents as applications. They need a `relay:` block and the host verbs
   of an `AppRuntime` of their own.
 - Scenes in the terminal hosts. `ari`'s backends draw no scene, so there the shell runs documents
-  without scenes; `arigl --terminal` draws scenes (§9.2).
+  without scenes; `arigl --terminal` draws its document's own scene (§9.2) but no mounted one, so
+  it refuses a `mounts:` entry with a scene as `ari` does (`SceneAdapter::draws_mounts`).
 - Out-of-process principals in the first version. They are on the roadmap as SH17, with a design
   of their own; the in-process sandbox and the format list come first.

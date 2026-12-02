@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_geometry.h> // resolve_node_file
 #include <cvc/ariadne/uri.h>
 #include <cvc/core/app.h>
 #include <cvc/gl/SceneGraph.h>
@@ -228,7 +229,9 @@ std::shared_ptr<GraphicsNode> realize_volume_slice(SceneGraph &sg, const ari::Sc
   std::shared_ptr<cvc::volume> whole;
   try {
     if (!n.source_file.empty() && region != "false") {
-      const ari::ResolvedFile f = ari::resolve_to_file(app, n.source_file);
+      // A relative path is the document's, else the working directory's, as load_node_volume's.
+      const ari::ResolvedFile f =
+          ari::resolve_node_file(app, n.source_file, n.base_dir, n.sandbox != nullptr);
       if (!f.ok) {
         warn(warnings, "ari: scene node '" + n.id + "': " + f.error);
         return nullptr;

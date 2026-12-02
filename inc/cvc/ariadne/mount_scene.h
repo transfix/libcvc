@@ -10,6 +10,7 @@
 
 #include <cvc/ariadne/data.h> // DataSpec
 #include <cvc/ariadne/scene.h> // Scene
+#include <cvc/ariadne/value.h> // Value (its world: block)
 #include <string>
 #include <vector>
 
@@ -27,6 +28,13 @@ struct MountScene {
   // Whether its world keeps stepping while its scene is drawn nowhere: "run", "hold", or "" (run,
   // unless the host holds every background world). A load:'s in_background:.
   std::string background;
+  // Its world: block (its vehicles, spawns and the rest; world_rules.h), kept as written when the
+  // host reads one (register_world_block; `has_world`). The host applies it to its scene as it
+  // does a document's own. `dir` is its document's directory, which a vehicle's look resolves
+  // against.
+  Value world;
+  bool has_world = false;
+  std::string dir;
   bool has_scene() const { return scene.any() || !scenes.empty(); }
 };
 

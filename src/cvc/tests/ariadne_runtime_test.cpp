@@ -35,6 +35,7 @@
 #include <cvc/core/async_task.h>    // launch_pool_task generalization test
 #include <cvc/core/exec_pool.h>     // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
 #include <cvc/core/notify.h>        // §5.24 the notification feed and the tray's bell
+#include <cvc/core/scene_clocks.h>  // SH3: a mounted scene's own clock
 #include <cvc/core/server_clock.h>  // §5.22 the relay's time in the clock's tooltip
 #include <cvc/core/thread_pool.h>   // item 2: full type for app.computePool().parallel_for
 #include <cvc/image/image.h>        // SH10: the icons a menu item draws
@@ -44,6 +45,7 @@
 #include <cvc/net/http_client.h>    // §13.8: swap the transport for a fake in the http-get test
 #include <cvc/net/net_policy.h>     // the ws-* verb tests' policy
 #include <cvc/net/ws_client.h>      // have_ws_backend()
+#include <cvc/physics/backend.h>    // backend_available: the mounted worlds' tests need Jolt
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>      // register_async_fn on app.exec_async_host()
 #include <cvc/state/state_exec/async_scheduler.h> // exec_scheduler().post_message end-to-end test
@@ -389,6 +391,26 @@ TEST(AriadneRuntime, ProgressDrawsTheBoundFraction) {
   EXPECT_TRUE(mb.saw("text_value:Work=[########------------] factoring 40%"));
   EXPECT_TRUE(mb.saw("text_value:Plain=[########------------] 40%"));
   EXPECT_TRUE(mb.saw("text_value:Over=[####################] 100%")) << "clamped to hi";
+}
+
+// A repeated progress bar's overlay: takes its instance's {i}, as its bind: does (ARIADNE_SPEC.md
+// 10.2), so each row shows its own caption.
+TEST(AriadneRuntime, ARepeatedProgressBarsOverlayTakesItsIndex) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state &tree = cvc::state::instance(app);
+  tree("runs.0.p").value("40");
+  tree("runs.0.status").value("meshing");
+  tree("runs.1.p").value("100");
+  tree("runs.1.status").value("done");
+  Widget bar = progress("Run {i}", "runs.{i}.p", 0.0, 100.0, "runs.{i}.status");
+  bar.repeat = "2";
+  rt.set_root(group({window("W", {bar})}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("text_value:Run 0=[########------------] meshing"));
+  EXPECT_TRUE(mb.saw("text_value:Run 1=[####################] done"));
 }
 
 TEST(AriadneRuntime, ColoredTextEmitsTintedLeaf) {
@@ -3171,6 +3193,22 @@ TEST(AriadneTable, RowsCountAndARepeatedTable) {
   EXPECT_EQ(mb.times("text_line:name1"), 1) << "row 1 of the second";
 }
 
+// rows: that is a state key is the key's value, as repeat:'s (ARIADNE_SPEC.md 10.2, 10.3).
+TEST(AriadneTable, RowsOfAStateKeyReadsTheKey) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("procs.count").value(std::string("2"));
+  rt.set_root(group({sample_table("procs.count")}));
+  rt.render();
+  EXPECT_EQ(mb.times("text_line:name0"), 1);
+  EXPECT_EQ(mb.times("text_line:name1"), 1);
+  EXPECT_EQ(mb.times("text_line:name2"), 0);
+  const std::vector<std::string> w = rt.take_reactive_warnings();
+  EXPECT_TRUE(w.empty()) << w.front();
+}
+
 // The default header (FTXUI, tvision, any backend without one): the label and the arrow as a line
 // of text, a click on it the backend's item_clicked.
 TEST(AriadneTable, TheDefaultHeaderIsATextLine) {
@@ -4845,6 +4883,40 @@ TEST(AriadneReactive, RepeatSubstitutesIndexInBindsForDistinctState) {
   rt.render();
   EXPECT_EQ(cvc::state::instance(app)("items.0.on").value(), "1");
   EXPECT_EQ(cvc::state::instance(app)("items.1.on").value(), "1"); // distinct, index-substituted
+}
+
+// A count that is a state key is the key's value (ARIADNE_SPEC.md 10.2), as a scene node's repeat:
+// reads it: resolved as a bind: is, under the document's prefix; a value that is not a number
+// counts 0; a literal number is that many. None of it is a program, so nothing warns.
+TEST(AriadneReactive, RepeatOfAStateKeyReadsTheKey) {
+  cvc::app app;
+  Runtime rt(app, "doc");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("doc.feed.count").value(std::string("3"));
+  Widget t = text("Item {i}");
+  t.repeat = "feed.count";
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("text_line:Item 2"));
+  EXPECT_FALSE(mb.saw("text_line:Item 3"));
+  cvc::state::instance(app)("doc.feed.count").value(std::string("1.9")); // cut to 1
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("text_line:Item 0"));
+  EXPECT_FALSE(mb.saw("text_line:Item 1"));
+  cvc::state::instance(app)("doc.feed.count").value(std::string("many"));
+  mb.log.clear();
+  rt.render();
+  EXPECT_FALSE(mb.saw("text_line:Item 0"));
+  t.repeat = " 2 ";
+  rt.set_root(group({t}));
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("text_line:Item 1"));
+  EXPECT_FALSE(mb.saw("text_line:Item 2"));
+  const std::vector<std::string> w = rt.take_reactive_warnings();
+  EXPECT_TRUE(w.empty()) << w.front();
 }
 
 TEST(AriadneReactive, RepeatBrokenCountEmitsNothing) {
@@ -14717,7 +14789,8 @@ root:
 }
 
 // (app-open URI [AS [ARGS]]) writes the calling document's entry and returns its id; picking one
-// already open returns it; (app-close AS) removes it. A mounted document's programs may not.
+// already open returns it; ARGS that is not a dict is a TypeError that leaves the entry as it was;
+// (app-close AS) removes it. A mounted document's programs may not.
 TEST(AriadneMounts, AppOpenAndAppCloseActOnTheCallingDocument) {
   const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_verbs";
   fs::remove_all(dir);
@@ -14766,6 +14839,12 @@ root:
   ASSERT_TRUE(pump_until(rt, [&] { return be.saw("text_line:for ada"); })) << be.dump();
   EXPECT_EQ(sval(app, "ui.shell.id2"), "ada");
   EXPECT_EQ(sval(app, "ui.shell.apps.ada.args.who"), "ada") << "its args: substituted";
+  rt.run_program("(state-set \"bad\" (try (begin (app-open \"" + w +
+                     "\" \"ada\" \"who\") \"opened\") (catch (TypeError e) \"refused\")))",
+                 {});
+  ASSERT_TRUE(pump_until(rt, [&] { return !sval(app, "ui.shell.bad").empty(); }));
+  EXPECT_EQ(sval(app, "ui.shell.bad"), "refused");
+  EXPECT_EQ(sval(app, "ui.shell.apps.ada.args.who"), "ada") << "a bad call keeps the entry's args";
   click("Meddler");
   ASSERT_TRUE(pump_until(rt, [&] { return !sval(app, "ui.shell.includes.m.tried").empty(); }));
   EXPECT_EQ(sval(app, "ui.shell.includes.m.tried"), "refused")
@@ -15121,6 +15200,7 @@ root:
     std::size_t scenes = 0;
   };
   struct RecordingScene : SceneAdapter {
+    bool draws_mounts() const override { return true; }
     std::vector<Realized> realized;
     std::vector<std::string> cleared;
     std::map<std::string, bool> holds;
@@ -15196,10 +15276,200 @@ root:
   fs::remove_all(dir);
 }
 
+// Whether this build runs under ThreadSanitizer. The mounted worlds' tests step a Jolt world on
+// Jolt's own job threads, in libJolt, which is not built with TSan: TSan cannot see that library's
+// synchronization and reports its temp allocator as racing. The sanitizer lanes leave Jolt's
+// worlds out (ariadne_scene_world_test is not among their suites), and so do these two tests.
+#if defined(__SANITIZE_THREAD__)
+#define CVC_RUNTIME_TEST_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define CVC_RUNTIME_TEST_TSAN 1
+#endif
+#endif
+#if defined(CVC_RUNTIME_TEST_TSAN)
+constexpr bool kUnderTsan = true;
+#else
+constexpr bool kUnderTsan = false;
+#endif
+
+// ARIADNE_WORLDS.md section 14 ("Headless first") for a mounted scene: on a host that draws no
+// scene (ari), a load:'s scene is not drawn but its world runs, on a clock of its own at its
+// sub-prefix (ARIADNE_SHELL.md 4.4), as the document's own world does there. A load: that holds in
+// the background does not step, its scene being drawn nowhere; both clocks go with the document.
+TEST(AriadneMounts, AHostThatDrawsNoSceneRunsAMountedScenesWorld) {
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  if (kUnderTsan)
+    GTEST_SKIP() << "Jolt's job threads are not instrumented for TSan (see kUnderTsan)";
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_headless_world";
+  fs::remove_all(dir);
+  write_doc(dir, "fall.ari", R"(meta: { name: Fall, min_libcvc: "0.0.0" }
+scene:
+  physics: {}
+  nodes:
+    - node: ground
+      source: { box: { size: [10, 1, 10] } }
+      body: static
+    - node: crate
+      source: { box: { size: [1, 1, 1] } }
+      transform: { position: [0, 4, 0] }
+      body: { mass: 10 }
+)");
+  write_doc(dir, "host.ari", R"(meta: { name: Host, min_libcvc: "0.0.0" }
+root:
+  - window: Main
+  - load: fall.ari
+    as: run
+  - load: fall.ari
+    as: held
+    in_background: hold
+)");
+  write_doc(dir, "other.ari", "meta: { name: Other, min_libcvc: \"0.0.0\" }\nroot:\n  - text: x\n");
+  cvc::app app;
+  AppRuntime art(app, "ui"); // no scene adapter
+  TrayBackend be;
+  art.set_backend(be);
+  art.load((dir / "host.ari").string());
+  const auto tick = [&](const char *as) {
+    return sval(app, (std::string("ui.includes.") + as + ".physics.stats.tick").c_str());
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while ((tick("run").empty() || tick("run") == "0") &&
+         std::chrono::steady_clock::now() < deadline) {
+    art.runtime().render();
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_FALSE(tick("run").empty()) << "its world runs";
+  EXPECT_NE(tick("run"), "0");
+  EXPECT_TRUE(tick("held").empty() || tick("held") == "0")
+      << "held, drawn nowhere: " << tick("held");
+  EXPECT_TRUE(cvc::has_scene_clock(app, "ui.includes.run"));
+  EXPECT_TRUE(cvc::has_scene_clock(app, "ui.includes.held"));
+  EXPECT_EQ(sval(app, "ui.includes.run.ariadne.scene"), "0")
+      << "not drawn: its window stays hidden";
+  bool warned = false;
+  for (const cvc::notification_entry &e : cvc::notifications(app))
+    warned = warned || e.text.find("is not drawn") != std::string::npos;
+  EXPECT_TRUE(warned);
+  art.load((dir / "other.ari").string());
+  EXPECT_FALSE(cvc::has_scene_clock(app, "ui.includes.run")) << "the clocks go with the document";
+  EXPECT_FALSE(cvc::has_scene_clock(app, "ui.includes.held"));
+  fs::remove_all(dir);
+}
+
+// A mounted document's world: block (ARIADNE_SHELL.md 4.3): its vehicles go to its scene as a
+// document's own do, spawned by its world at its sub-prefix (<sub>.vehicles, <sub>.entities), here
+// on a host that draws no scene.
+TEST(AriadneMounts, AMountedDocumentsWorldBlockSpawnsItsVehicles) {
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  if (kUnderTsan)
+    GTEST_SKIP() << "Jolt's job threads are not instrumented for TSan (see kUnderTsan)";
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_world_block";
+  fs::remove_all(dir);
+  write_doc(dir, "cars.ari", R"(meta: { name: Cars, min_libcvc: "0.0.0" }
+world:
+  vehicles:
+    archetypes:
+      v: { plant: kinematic, vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { archetype: v, at: [10, -10], heading: 90, controller: none }
+      - { archetype: v, count: 3, name: car }
+scene:
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [120, 120, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)");
+  write_doc(dir, "host.ari", R"(meta: { name: Host, min_libcvc: "0.0.0" }
+root:
+  - window: Main
+  - load: cars.ari
+    as: cars
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui"); // no scene adapter: its world runs undrawn
+  TrayBackend be;
+  art.set_backend(be);
+  art.load((dir / "host.ari").string());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (sval(app, "ui.includes.cars.entities.count") != "4" &&
+         std::chrono::steady_clock::now() < deadline) {
+    art.runtime().render();
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_EQ(sval(app, "ui.includes.cars.entities.count"), "4")
+      << "its start: vehicles, at its sub-prefix; archetypes: "
+      << sval(app, "ui.includes.cars.vehicles.archetypes.count");
+  EXPECT_EQ(sval(app, "ui.entities.count"), "") << "not the document's own";
+  fs::remove_all(dir);
+}
+
+// A load: under repeat: (ARIADNE_SHELL.md 4.3): each instance's scene is a mount of its own at its
+// instance's scope, realized as the instance appears and taken down as it goes; its scene window,
+// in that instance's tree, shows once its scene is drawn.
+TEST(AriadneMounts, ARepeatedLoadsInstancesEachHaveAScene) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_repeated_scene";
+  fs::remove_all(dir);
+  write_doc(dir, "spin.ari", R"(meta: { name: Spinner, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - { node: box, source: { primitive: cube } }
+)");
+  write_doc(dir, "host.ari", R"(meta: { name: Host, min_libcvc: "0.0.0" }
+root:
+  - window: Main
+  - load: spin.ari
+    as: cell
+    repeat: (int (state-get "n"))
+)");
+  struct Live : SceneAdapter {
+    std::set<std::string> live;
+    bool draws_mounts() const override { return true; }
+    void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
+    bool realize_mount(const std::string &id, const Scene &, const std::vector<Scene> &,
+                       const std::string &, std::vector<std::string> *) override {
+      live.insert(id);
+      return true;
+    }
+    void clear_mount(const std::string &id) override { live.erase(id); }
+    void sync_visibility(cvc::app &) override {}
+    void tick() override {}
+  } scene;
+  cvc::app app;
+  cvc::state::instance(app)("ui.n").value("3");
+  AppRuntime art(app, "ui", &scene);
+  TrayBackend be;
+  art.set_backend(be);
+  art.load((dir / "host.ari").string());
+  const auto frames = [&] {
+    for (int i = 0; i < 4; ++i) {
+      art.runtime().render();
+      art.drain();
+    }
+  };
+  frames();
+  EXPECT_EQ(scene.live, (std::set<std::string>{"ui.includes.cell.0", "ui.includes.cell.1",
+                                               "ui.includes.cell.2"}));
+  EXPECT_EQ(sval(app, "ui.includes.cell.1.ariadne.scene"), "1");
+  cvc::state::instance(app)("ui.n").value("1");
+  frames();
+  EXPECT_EQ(scene.live, (std::set<std::string>{"ui.includes.cell.0"}));
+  EXPECT_EQ(sval(app, "ui.includes.cell.2.ariadne.scene"), "0") << "taken down with its instance";
+  fs::remove_all(dir);
+}
+
 // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3) on a host that draws no mounted scene (ari's terminals,
-// with no scene adapter; an adapter whose realize_mount says no): a load:'s scene is ignored with
-// a warning, its scene window stays hidden, and the Windows menu does not offer it. Where the
-// scene is drawn, the menu lists it under the application's name.
+// with no scene adapter; an adapter whose realize_mount says no): a load:'s scene is not drawn,
+// with a warning, its scene window stays hidden, and the Windows menu does not offer it. Where
+// the scene is drawn, the menu lists it under the application's name.
 TEST(AriadneMounts, AHostThatDrawsNoSceneListsNoSceneWindow) {
   const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_no_scene";
   fs::remove_all(dir);
@@ -15216,6 +15486,7 @@ root:
 )");
   struct Drawn : SceneAdapter {
     bool draws = false;
+    bool draws_mounts() const override { return draws; }
     void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
     bool realize_mount(const std::string &, const Scene &, const std::vector<Scene> &,
                        const std::string &, std::vector<std::string> *) override {
@@ -15265,9 +15536,9 @@ root:
 // (docs/roadmap/ARIADNE_SHELL.md 4.11): every example document, mounted in a shell as a catalog
 // application (the local principal), runs 60 frames, and none is held to its budget. Its busiest
 // frame's steps and seconds are printed: the numbers ARIADNE.md §6.8 cites. A stub scene adapter
-// lets the documents with a scene mount (it draws no mounted scene, so theirs is not drawn; their
-// programs run). A document this host refuses (it needs the network, a player, a relay) is listed,
-// and counts as not held.
+// that says it draws mounted scenes lets the documents with a scene mount (it draws none, so
+// theirs is not drawn; their programs run). A document this host refuses (it needs the network, a
+// player, a relay) is listed, and counts as not held.
 //
 // Each entry's budget.time is 0, so a hold is its steps' or its memory's, both held to the
 // defaults in every build. Its seconds are wall-clock time, which a loaded machine stretches
@@ -15298,6 +15569,7 @@ TEST(AriadneMounts, TheShippedExamplesKeepWithinTheLocalBudget) {
   if (!fs::exists(docs))
     GTEST_SKIP() << "examples not found at " << docs.string();
   struct StubScene : SceneAdapter {
+    bool draws_mounts() const override { return true; } // so the documents with a scene mount
     void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
     void sync_visibility(cvc::app &) override {}
     void tick() override {}

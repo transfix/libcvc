@@ -17,6 +17,7 @@
 #include <cvc/ariadne/media.h>
 #include <cvc/ariadne/media_player.h> // make_browser_player: arigl-web's video, its checks
 #include <cvc/ariadne/mount_scene.h>  // a mount's scene, as the realizer reads it
+#include <cvc/ariadne/net_host.h> // enable_net: the network verbs, sandboxed
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/scene_geometry.h> // read_scene_node_geometry: a scene's model, read
@@ -26,7 +27,7 @@
 #include <cvc/image/image_encode.h> // encode_png: a texture's bytes
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h> // read_model_from_memory: a .glb's textures
-#include <cvc/net/http_client.h>     // a redirect, from a fake transport
+#include <cvc/net/http_client.h> // have_http_backend; a redirect, from a fake transport
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h> // list_processes: a box's live processes
 #include <cvc/utility/archive.h>                  // pack_zip: an archive named as a model
@@ -239,6 +240,43 @@ TEST(AriadneSandbox, TheSafeVerbsAreSortedAndNamed) {
   EXPECT_TRUE(sandbox_verb_allowed(as("local"), "quit"));
   EXPECT_FALSE(sandbox_verb_allowed(as("file:/x"), "quit"));
   EXPECT_TRUE(sandbox_verb_allowed(as("file:/x", {"quit"}), "quit"));
+  // An async verb's -async form goes as its plain form does (ARIADNE_SPEC.md 11.7): safe when it
+  // is, granted with it, refused without it.
+  for (const char *async : {"http-get-async", "http-request-async", "fetch-async", "ws-open-async",
+                            "app-open-async", "app-info-async"})
+    EXPECT_TRUE(sandbox_safe_verb(async)) << async;
+  EXPECT_FALSE(sandbox_safe_verb("file-pick-async"));
+  EXPECT_FALSE(sandbox_safe_verb("-async"));
+  EXPECT_FALSE(sandbox_verb_allowed(as("file:/x"), "file-pick-async"));
+  EXPECT_TRUE(sandbox_verb_allowed(as("file:/x", {"file-pick"}), "file-pick-async"));
+}
+
+// In a sandboxed program the network verbs' -async forms are there as their plain forms are:
+// bound as they are, so has? says so, not the stub that raises a PermissionError.
+TEST(AriadneSandbox, TheNetworkVerbsAsyncFormsGoAsTheirPlainForms) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "libcvc built without an HTTP backend";
+  cvc::app app;
+  NetHostConfig net;
+  net.enabled = true;
+  net.allow = {"http://api.test"};
+  ASSERT_EQ(enable_net(app, net), "");
+  {
+    Loaded doc(app, "shell", "async_net");
+    const std::string box = "shell.includes.box";
+    ASSERT_EQ(set_scope_principal(app, box, as("file:/tmp/apps")), "");
+    ASSERT_EQ(run_in(doc.art, box,
+                     "(begin (state-set \"plain\" (has? \"http-get\"))"
+                     " (state-set \"async\" (has? \"http-get-async\"))"
+                     " (state-set \"fetch\" (has? \"fetch-async\"))"
+                     " (state-set \"pick\" (has? \"file-pick-async\")))"),
+              "");
+    EXPECT_EQ(val(app, box + ".plain"), "true");
+    EXPECT_EQ(val(app, box + ".async"), "true");
+    EXPECT_EQ(val(app, box + ".fetch"), "true");
+    EXPECT_EQ(val(app, box + ".pick"), "false") << "file-pick needs a grant, in either form";
+  }
+  disable_net(app);
 }
 
 TEST(AriadneSandbox, ADocumentReadsItsOwnFilesAndNothingElse) {
@@ -1136,6 +1174,47 @@ root:
   EXPECT_TRUE(read_scene_node_model(app, *node, model, &warnings))
       << (warnings.empty() ? std::string() : warnings.back());
   EXPECT_EQ(probe->reads->load(), 0) << "its texture elsewhere on the disk is not read";
+}
+
+// A scene file named by a relative path is the document's own; a trusted document's falls back to
+// the working directory when none is beside it (resolve_node_file), but the sandbox checked the
+// path beside the document, so a sandboxed one's never does.
+TEST_F(MountFixture, ASandboxedSceneFileIsNeverTheWorkingDirectorys) {
+  rt().set_scene_capable(true);
+  const fs::path cwd_file = fs::current_path() / "ariadne_sandbox_cwd_only.off";
+  std::ofstream(cwd_file, std::ios::binary) << "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+  const fs::path doc = write_file(dir, "apps/cwd.ari", R"(meta: { name: Cwd, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - id: model
+      source: { file: ariadne_sandbox_cwd_only.off }
+root:
+  - text: hi
+)");
+  const std::string status = open("cwd", doc);
+  if (contains(error("cwd"), "gl.scene")) {
+    fs::remove(cwd_file);
+    GTEST_SKIP() << "this host build refuses a scene before the sandbox looks: " << error("cwd");
+  }
+  ASSERT_EQ(status, "open") << error("cwd") << " (the path beside it is one it may read)";
+  std::vector<Runtime::SceneMount> scenes;
+  ASSERT_TRUE(pump_until(rt(), [&] { return rt().scene_mounts(scenes) && !scenes.empty(); }));
+  const SceneNode *node = nullptr;
+  for (const Runtime::SceneMount &s : scenes)
+    for (const SceneNode &n : s.scene->scene.nodes)
+      if (n.id == "model")
+        node = &n;
+  ASSERT_NE(node, nullptr);
+  cvc::geometry geom;
+  std::shared_ptr<const cvc::height_field> field;
+  std::vector<std::string> warnings;
+  EXPECT_FALSE(read_scene_node_geometry(app, *node, geom, field, &warnings))
+      << "it read the working directory's " << cwd_file.string();
+  SceneNode trusted = *node;
+  trusted.sandbox.reset();
+  EXPECT_TRUE(read_scene_node_geometry(app, trusted, geom, field, &warnings))
+      << "a trusted node's falls back to it";
+  fs::remove(cwd_file);
 }
 
 // A .glb's embedded texture is decoded by what its bytes are, not by its format hint; a stranger's

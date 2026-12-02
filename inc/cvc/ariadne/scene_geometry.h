@@ -17,6 +17,7 @@
 #ifndef __CVC_ARIADNE_SCENE_GEOMETRY_H__
 #define __CVC_ARIADNE_SCENE_GEOMETRY_H__
 
+#include <cvc/ariadne/uri.h> // ResolvedFile
 #include <cvc/geometry/geometry.h>
 #include <memory>
 #include <string>
@@ -68,6 +69,16 @@ cvc::geometry turn_up(const cvc::geometry &raw, char up, bool flip);
 void turn_up_point(char up, bool flip, const double in[3], double out[3]);
 // A node's `fit: { up }` as one of 'x', 'y', 'z' (SceneNode::fit_up_y wins: it is the `y` case).
 char fit_up_axis(const SceneNode &node);
+
+// A file a node's keys name (its `source:` file, the mesh of an `sdf` source, a `material:`
+// texture) resolved as ARIADNE_SPEC.md 9.3 says: a relative path against `base_dir`, the directory
+// of the document that declared the node (SceneNode::base_dir); when no file is there, against the
+// working directory. Another scheme resolves as resolve_to_file does. Keep the result alive for the
+// whole read (it may own a temp file). `sandboxed` (a sandboxed document's node, SceneNode::sandbox,
+// docs/roadmap/ARIADNE_SHELL.md 4.12): against `base_dir` only, never the working directory, whose
+// files the sandbox never checked.
+ResolvedFile resolve_node_file(cvc::app &app, const std::string &uri, const std::string &base_dir,
+                               bool sandboxed = false);
 
 // The mesh a node's `source:` declares (a heightfield, a primitive, or a file / URI read and
 // fitted), and for a heightfield its grid in `field` (left empty otherwise). A file is read with
