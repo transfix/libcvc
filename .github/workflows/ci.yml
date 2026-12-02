@@ -3369,6 +3369,9 @@ jobs:
         state_exec_moves_test: OK ] Moves.FX16_AKillFromTheTargetOfASpawnInFlightIsNotLost
         state_exec_moves_test: OK ] Moves.FX17_CommandsForAPidMovedBackKeepTheirOrder
         state_exec_moves_test: OK ] Moves.FX18_AMoveWhoseDoneThrowsLosesNothingBehindIt
+        state_exec_moves_test: OK ] Moves.FX19_TheRetakeTakesTheSplitsRemainderLessWhatTheDetachCarried
+        state_exec_moves_test: OK ] Moves.FX20_TheRetakeTakesItsMessagesOffTheCap
+        state_exec_moves_test: OK ] Moves.FX21_ARetakeThatHoldsAMoveSplitsAgainAndTheDrainEnds
         state_exec_router_test: OK ] MovesT.SpawnEntriesPostedFromAnotherThreadWhileItPumps
         state_exec_router_test: OK ] MovesT.ASpawnEntryQueuedAtADestroyedGroupIsRefused
         state_exec_router_test: OK ] MovesT.AnAdoptQueuedAtADestroyedGroupIsKilled

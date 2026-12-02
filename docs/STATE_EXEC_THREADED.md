@@ -1448,8 +1448,9 @@ for it).
   adds a fourth kind, the posted process: a spawn entry (a child to make at a pid its poster drew)
   or an adopt (a process another group detached), boxed so the queue's entries do not grow, never
   capped, never dropped. Before it applies a `move` command with entries behind it, a drain puts
-  those back at the front of the queue and takes the queue again after it, so the detach can carry
-  the moved pid's later commands behind its adopt.
+  those back at the front of the queue and, after it, takes back what the detach left of them (not
+  what was posted since, which waits for the next drain), so the detach can carry the moved pid's
+  later commands behind its adopt.
 - **The throw rule** (S0.7, S2-Q10). A drain that throws puts back what it had not applied, ahead
   of later posts. The entry that threw is not put back (it may have half happened) and is counted
   (`throw_dropped`): a command gets `done(false)` (one whose call had returned, a kill that killed
@@ -3538,9 +3539,9 @@ it with its pid. Nothing in the tree posts a move yet:
 - **Commands keep their order across a move** (R3-mid C-2). One poster's commands for one pid are
   applied in the order it posted them, wherever the process is:
   - a drain that meets a `move` command with entries behind it puts those back at the front of the
-    queue (still counted as waiting) before it applies the move, and takes the queue again after
-    it, in the same drain (4.6), so the pid's later commands are still queued when the detach
-    posts;
+    queue (still counted as waiting) before it applies the move, and takes back what is left of
+    them after it, in the same drain (4.6), so the pid's later commands are still queued when the
+    detach posts;
   - the post carries them behind the adopt (step 7);
   - a command posted to the source after the post finds the pid in the source's moved-to map, the
     last 4096 pids it moved with each target's handle, written and read under its ingress mutex.

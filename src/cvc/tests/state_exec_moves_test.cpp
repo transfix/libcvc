@@ -2604,3 +2604,98 @@ TEST(Moves, FX18_AMoveWhoseDoneThrowsLosesNothingBehindIt) {
   EXPECT_FALSE(w.a->sched().has_pending_control());
   EXPECT_FALSE(w.b->sched().has_pending_control());
 }
+
+// --- S3a fix3 (lead): skeptic round 2's cases (skeptic1-notes.md, "Round 2") ---
+//
+// Checks of N-1's bounded retake: each fails with one part of it undone (FX19 without the detach's
+// lowering of requeued_, FX20 without the retake's cap subtraction).
+
+namespace {
+
+se::control_cmd fx_query_doing(std::function<void()> fn) {
+  se::control_cmd q;
+  q.what = se::control_cmd::kind::query;
+  q.query = [fn = std::move(fn)](se::scheduler_base &) { fn(); };
+  return q;
+}
+
+} // namespace
+
+// FX19 (skeptic2's SK7, N-1, requeued_ against the detach's carry): a's batch is [a query that
+// posts P3 and Q4 while the drain runs, move P, Q1, P2]. The split puts Q1, P2 back (requeued_ 2);
+// the detach carries P2 from that front and P3 from behind it (requeued_ 1); the retake takes Q1
+// alone, and Q4, posted while the drain ran, waits for the next drain. P's commands land at b in
+// order.
+TEST(Moves, FX19_TheRetakeTakesTheSplitsRemainderLessWhatTheDetachCarried) {
+  mv_world w;
+  const mv_proc p = mv_submit(w, *w.a, kMvLoop);
+  const mv_proc q = mv_submit(w, *w.a, kMvLoop);
+  mv_pump_until(*w.a, [&] { return p.self() && q.self(); });
+  se::async_scheduler &a = w.a->sched();
+  std::vector<int> on_p, on_q;
+  EXPECT_TRUE(a.post_control(-1, fx_query_doing([&] {
+    EXPECT_TRUE(a.post_control(p.pid, fx_set_priority(on_p, 3)));
+    EXPECT_TRUE(a.post_control(q.pid, fx_set_priority(on_q, 4)));
+  })));
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  EXPECT_TRUE(a.post_control(q.pid, fx_set_priority(on_q, 1)));
+  EXPECT_TRUE(a.post_control(p.pid, fx_set_priority(on_p, 2)));
+  a.drain_ingress();
+  ASSERT_EQ(log->done, std::optional<bool>(true));
+  EXPECT_EQ(on_q, (std::vector<int>{1})) << "the retake takes Q1 alone";
+  EXPECT_TRUE(a.has_pending_control()); // Q4
+  a.drain_ingress();
+  EXPECT_EQ(on_q, (std::vector<int>{1, 4}));
+  EXPECT_FALSE(a.has_pending_control());
+  w.b->sched().drain_ingress();
+  EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, true}}));
+  EXPECT_EQ(on_p, (std::vector<int>{2, 3}));
+}
+
+// FX20 (skeptic2's SK8, N-1, the cap on retake): with a cap of 2, a move (refused at once) and two
+// messages behind it. The split puts the messages back (on the cap again) and the retake takes them
+// off it, so two posts after the drain are taken and a third is refused.
+TEST(Moves, FX20_TheRetakeTakesItsMessagesOffTheCap) {
+  mv_world w;
+  se::async_scheduler &a = w.a->sched();
+  a.set_ingress_cap(2);
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, 987654, *w.b);
+  EXPECT_TRUE(a.post_message("sk8.k", value_t(std::string("m1"))));
+  EXPECT_TRUE(a.post_message("sk8.k", value_t(std::string("m2"))));
+  a.drain_ingress();
+  EXPECT_EQ(log->done, std::optional<bool>(false));
+  const std::uint64_t refused = a.ingress_counters().ingress_refused;
+  EXPECT_TRUE(a.post_message("sk8.k", value_t(std::string("m3"))));
+  EXPECT_TRUE(a.post_message("sk8.k", value_t(std::string("m4"))));
+  EXPECT_EQ(a.ingress_counters().ingress_refused, refused)
+      << "the retaken messages still counted against the cap";
+  EXPECT_FALSE(a.post_message("sk8.k", value_t(std::string("m5")))); // the cap, reached
+  EXPECT_EQ(a.ingress_counters().ingress_refused, refused + 1);
+}
+
+// FX21 (skeptic2's SK9, N-1, a retake that holds a move with entries behind it): [move 1, move 2,
+// Q1], both moves refused at once, each done posting a query. Two splits and two retakes in one
+// drain apply Q1; the dones' posts wait for the next drain.
+TEST(Moves, FX21_ARetakeThatHoldsAMoveSplitsAgainAndTheDrainEnds) {
+  mv_world w;
+  const mv_proc q = mv_submit(w, *w.a, kMvLoop);
+  mv_pump_until(*w.a, [&] { return q.self() != nullptr; });
+  se::async_scheduler &a = w.a->sched();
+  int late = 0;
+  const auto post_late = [&](bool) {
+    EXPECT_TRUE(a.post_control(-1, fx_query_doing([&] { ++late; })));
+  };
+  const std::shared_ptr<mv_move_log> l1 = mv_move(*w.a, 987654, *w.b, post_late);
+  const std::shared_ptr<mv_move_log> l2 = mv_move(*w.a, 987655, *w.b, post_late);
+  std::vector<int> on_q;
+  EXPECT_TRUE(a.post_control(q.pid, fx_set_priority(on_q, 1)));
+  a.drain_ingress();
+  EXPECT_EQ(l1->done, std::optional<bool>(false));
+  EXPECT_EQ(l2->done, std::optional<bool>(false));
+  EXPECT_EQ(on_q, (std::vector<int>{1}));
+  EXPECT_EQ(late, 0) << "posts made while the drain ran were applied by it";
+  EXPECT_TRUE(a.has_pending_control());
+  a.drain_ingress();
+  EXPECT_EQ(late, 2);
+  EXPECT_FALSE(a.has_pending_control());
+}

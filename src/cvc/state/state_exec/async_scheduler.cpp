@@ -894,14 +894,19 @@ void async_scheduler::drain(bool in_step) {
         // Only what the move's split put back (less what its detach carried away): a post since
         // waits for the next drain, so a done that posts again never keeps this one going
         // (skeptic1 N-1).
-        const auto front = [](auto &from, auto &to, std::size_t k) {
-          k = std::min(k, from.size());
+        // Room for both first, so nothing has moved when an allocation fails (skeptic2 N-6): the
+        // entries then stay queued, and the next drain takes them.
+        const std::size_t k = std::min(requeued_, ingress_.size());
+        const std::size_t kc = std::min(requeued_calls_, completions_.size());
+        batch.reserve(k);
+        finished.reserve(kc);
+        const auto front = [](auto &from, auto &to, std::size_t n) {
           to.assign(std::make_move_iterator(from.begin()),
-                    std::make_move_iterator(from.begin() + static_cast<std::ptrdiff_t>(k)));
-          from.erase(from.begin(), from.begin() + static_cast<std::ptrdiff_t>(k));
+                    std::make_move_iterator(from.begin() + static_cast<std::ptrdiff_t>(n)));
+          from.erase(from.begin(), from.begin() + static_cast<std::ptrdiff_t>(n));
         };
-        front(ingress_, batch, requeued_);
-        front(completions_, finished, requeued_calls_);
+        front(ingress_, batch, k);
+        front(completions_, finished, kc);
         std::size_t capped = 0; // out of the queue again: no longer against the cap
         for (const ingress_entry &e : batch)
           if (std::holds_alternative<posted_message>(e))
@@ -930,7 +935,7 @@ void async_scheduler::drain(bool in_step) {
         counted_out = false;
         // Stage 3 (R3-mid C-2): before a move control, what follows it goes back to the front of
         // the queue (still counted as waiting), so the detach carries the moved pid's commands
-        // behind its adopt, in order; this drain then takes the queue again.
+        // behind its adopt, in order; this drain then takes back what is left of it (N-1).
         if (const posted_control *c = std::get_if<posted_control>(&batch[m]);
             c && c->cmd.what == control_cmd::kind::move && m + 1 < batch.size()) {
           requeue_ingress(batch, m + 1, finished, f, true);

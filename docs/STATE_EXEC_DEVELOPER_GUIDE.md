@@ -1490,8 +1490,8 @@ ready process of the source.
 **Commands follow the process, in order.** One poster's commands for one pid are applied in the
 order it posted them, across a move. Commands still queued at the source for the pid go with the
 adopt, behind it (a drain puts what follows a `move` command back in the queue before applying it,
-then takes the queue again). A command posted to the source after the move finds the pid among the
-last 4096 it moved and is posted on to the target by the posting thread
+then takes back what is left of it). A command posted to the source after the move finds the pid
+among the last 4096 it moved and is posted on to the target by the posting thread
 (`async_scheduler::post_control`; `pool.post_control` walks from group to group the same way), so
 one posted with the directory's answer from before the move still lands. If the target has closed
 meanwhile, the scheduler's `post_control` calls the `done` with false and returns false, and the
