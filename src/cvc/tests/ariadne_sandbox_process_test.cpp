@@ -986,10 +986,17 @@ TEST_F(OwnProcessShell, TheSettingIsOffByDefault) {
 }
 
 TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
-  start();
+  // A slow start (1.5 s before its Hello), so the shell is seen holding it however fast or slow
+  // its frames go: a frame's reconcile passes can outlast a fast child's start on a slow runner.
+  ca::SandboxOptions o = test_options();
+  o.extra_args = {"--test-start-delay", "1500"};
+  start(true, o);
   const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
   EXPECT_EQ(open("boxed", doc), "starting");
   EXPECT_TRUE(key("boxed", "ran").empty()) << "nothing of it runs before its process answers";
+  pump_for(300ms);
+  EXPECT_EQ(status("boxed"), "starting") << "held while its process starts";
+  EXPECT_TRUE(key("boxed", "ran").empty());
   ASSERT_TRUE(process("boxed"));
   ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
   EXPECT_EQ(key("boxed", "ran"), "1");
@@ -1010,7 +1017,7 @@ TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
 // process instead.
 TEST_F(OwnProcessShell, AStartUpCrashStopsItAndNeverOpensItInThisProcess) {
   ca::SandboxOptions o = test_options();
-  o.extra_args = {"--test-crash-at-start"};
+  o.extra_args = {"--test-start-delay", "1500", "--test-crash-at-start"}; // seen starting first
   start(true, o);
   const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
   EXPECT_EQ(open("boxed", doc), "starting");
@@ -1140,8 +1147,13 @@ TEST_F(OwnProcessShell, UnderParallelActionsACrashQuitAndTheTeardownStillEndItsP
 TEST_F(OwnProcessShell, The17thSandboxedApplicationIsRefused) {
   start();
   const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
-  for (int i = 0; i < 16; ++i)
-    EXPECT_EQ(open("app" + std::to_string(i), doc), "starting") << i;
+  // Each of the 16 starts (starting, or already open: with a dozen open, one frame's reconcile
+  // passes can outlast a child's start on a slow runner); the 17th is refused.
+  for (int i = 0; i < 16; ++i) {
+    const std::string s = open("app" + std::to_string(i), doc);
+    EXPECT_TRUE(s == "starting" || s == "open")
+        << i << ": " << s << " " << error("app" + std::to_string(i));
+  }
   EXPECT_EQ(open("app16", doc), "refused");
   EXPECT_EQ(error("app16"), "the shell already runs 16 sandbox processes, its limit (Settings)");
   EXPECT_TRUE(posted(app, "Not opened: " + doc.generic_string() + ": the shell already runs 16"));
@@ -1158,7 +1170,8 @@ TEST_F(OwnProcessShell, The17thSandboxedApplicationIsRefused) {
 TEST_F(OwnProcessShell, TheSettingChangesTheLimit) {
   start(true, test_options(), 1);
   const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
-  EXPECT_EQ(open("one", doc), "starting");
+  const std::string one = open("one", doc);
+  EXPECT_TRUE(one == "starting" || one == "open") << one << " " << error("one");
   EXPECT_EQ(open("two", doc), "refused");
   EXPECT_EQ(error("two"), "the shell already runs 1 sandbox process, its limit (Settings)");
 }

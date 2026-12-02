@@ -25,6 +25,7 @@
 //   --test-build-id ID             send ID as its build id
 //   --test-no-hello                never send Hello
 //   --test-print N                 write N lines to stdout and to stderr before Hello
+//   --test-start-delay MS          wait MS before anything else (a slow start)
 //   {k: test.crash}                crash
 //   {k: test.stop_reading}         stop reading its pipe (and answering)
 //   {k: test.send, body: V}        send a frame whose body is V, whatever V is
@@ -161,7 +162,7 @@ int main(int argc, char **argv) {
   std::string app;
   std::string build = CVC_SANDBOX_BUILD_ID;
   [[maybe_unused]] bool crash_at_start = false, no_hello = false;
-  [[maybe_unused]] long print_lines = 0;
+  [[maybe_unused]] long print_lines = 0, start_delay_ms = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     const bool has = i + 1 < argc;
@@ -188,6 +189,8 @@ int main(int argc, char **argv) {
         no_hello = true;
       else if (a == "--test-print" && has)
         print_lines = std::stol(argv[++i]);
+      else if (a == "--test-start-delay" && has)
+        start_delay_ms = std::stol(argv[++i]);
 #endif
       else {
         usage();
@@ -209,6 +212,8 @@ int main(int argc, char **argv) {
 #endif
   const long long pid_base = slot << ca::kSandboxPidShift;
 #if defined(CVC_SANDBOX_TEST_HOOKS)
+  if (start_delay_ms > 0) // a slow start: the shell sees it starting, however fast its frames go
+    std::this_thread::sleep_for(std::chrono::milliseconds(start_delay_ms));
   for (long i = 0; i < print_lines; ++i) {
     std::printf("ari-sandbox-test stdout line %ld\n", i);
     std::fprintf(stderr, "ari-sandbox-test stderr line %ld\n", i);
