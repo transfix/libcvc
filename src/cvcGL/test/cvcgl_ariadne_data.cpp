@@ -530,6 +530,63 @@ scene:
     CHECK(false);
 }
 
+// A world dataset's `water:` and `underside:` are flags (ARIADNE_SPEC.md 2.2, 9.3), not numbers:
+// `water: false` draws no water, `underside: true` the rock under a walled world.
+void test_a_world_datasets_water_and_underside_are_flags() {
+  std::printf("test_a_world_datasets_water_and_underside_are_flags\n");
+  if (!cvc::ariadne::have_yaml()) {
+    std::printf("  skipped: no YAML in this build\n");
+    return;
+  }
+  cvc::ariadne::LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+data:
+  world:
+    generate: generated_world
+    params: { seed: 5, half_m: 200, trees: 0, rocks: 0, buildings: 0, water_level_m: 2 }
+scene:
+  nodes:
+    - node: city
+      source: { data: world }
+      water: false
+      underside: true
+)");
+  CHECK(r.ok);
+  if (!r.ok)
+    return;
+  cvc::app app;
+  SceneGraph sg(app);
+  const std::string prefix = sg.getStatePrefix();
+  auto store = cvc::ariadne::DataStore::of(app);
+  for (const cvc::ariadne::DataSpec &d : r.data)
+    store->bind(prefix, d);
+  std::vector<std::string> warnings;
+  ari::RealizedScene out = ari::realize_scene(sg, r.scene, prefix, &warnings);
+  std::shared_ptr<cvc::gl::GraphicsNode> city = sg.getGraphics("city");
+  CHECK(city != nullptr && out.data_nodes.size() == 1);
+  if (!city || out.data_nodes.size() != 1)
+    return;
+  CHECK(cvc::ariadne::DataStore::of(app)->wait(prefix + ".data.world", 300.0));
+  CHECK(ari::sync_scene_data(out, &warnings) == 1);
+  CHECK(ari::finish_scene_data(out) == 1);
+  std::shared_ptr<const cvc::world::generated_world> w =
+      ari::data_world_shown(*out.data_nodes[0].world);
+  CHECK(w != nullptr);
+  if (!w)
+    return;
+  std::size_t wet = 0;
+  for (const cvc::world::terrain_chunk &ch : w->terrain_chunks)
+    wet += !ch.water.empty() && !ch.water[0].const_tris().empty();
+  CHECK(wet > 0); // the world has water to leave out
+  CHECK(city->findChildByName("city_water") == nullptr);
+  std::shared_ptr<cvc::gl::GraphicsNode> under = city->findChildByName("city_underside");
+  CHECK(under != nullptr);
+  if (!under)
+    return;
+  auto rock = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(under->findChildByName("rock"));
+  CHECK(rock && rock->getGeometry() && !rock->getGeometry()->const_points().empty());
+}
+
 // material: { uv: ... } turns a texture's UVs: flips, then quarter turns (the image
 // counter-clockwise), then scale and offset.
 void test_a_uv_block_orients_the_texture() {
@@ -572,6 +629,7 @@ int main() {
   test_a_hidden_data_node_draws_nothing();
   test_a_city_ground_that_is_not_square();
   test_a_generated_worlds_dataset_draws_as_its_node_does();
+  test_a_world_datasets_water_and_underside_are_flags();
   test_a_uv_block_orients_the_texture();
   if (g_failures) {
     std::printf("cvcgl_ariadne_data: %d FAILED\n", g_failures);

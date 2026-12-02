@@ -280,7 +280,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(ari_snapshot_click_missing PROPERTIES
                        PASS_REGULAR_EXPRESSION "--click 'nowhere at all': no frame shows it")
-  # The Processes window's DSL (components/processes.ari): its rows by application, from (ps)'s
+  # The Processes window's DSL (components/dev/processes.ari): its rows by application, from (ps)'s
   # scope and the ariadne.apps mirror of the application it loads (tests/processes_app.ari).
   add_test(NAME ari_processes_component
            COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"

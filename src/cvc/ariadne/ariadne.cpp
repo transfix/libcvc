@@ -22,6 +22,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -140,6 +141,18 @@ bool is_expr(const std::string &bind) {
     return c == '(';
   }
   return false;
+}
+
+// A count written as text (a repeat: or a table's rows:, or a state value one names): a whole
+// number, or a finite number cut to one, with blanks around it. False for anything else.
+bool count_text(const std::string &text, int64_t &out) {
+  std::istringstream in(text);
+  in.imbue(std::locale::classic());
+  double d = 0.0;
+  if (!(in >> d) || !(in >> std::ws).eof() || !std::isfinite(d))
+    return false;
+  out = d >= 9.2e18 ? INT64_MAX : d <= -9.2e18 ? INT64_MIN : static_cast<int64_t>(d);
+  return true;
 }
 
 // §G7 colour: parse an "r,g,b" state string into rgb[3] (comma- or space-separated). Returns false
@@ -318,7 +331,8 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
   sub(out.enabled_when);
   sub(out.disabled_when);
   sub(out.tooltip);
-  sub(out.badge); // §5.11 a picture's "+3"
+  sub(out.overlay); // a progress bar's or a plot's caption (overlay: runs.{i}.status)
+  sub(out.badge);   // §5.11 a picture's "+3"
   sub(out.options_expr);
   sub(out.src); // §5.11: a picture per item (src: feed.{i}.png)
   sub(out.media_status);
@@ -2049,6 +2063,9 @@ struct Runtime::Impl {
   mutable bool names_valid = false;
   mutable std::uint64_t names_generation = 0;
   mutable std::set<std::string> names;
+  // The names init: can call: the same, less the runtime's own verbs (install_host_verbs), which
+  // the init lane does not bind (run_scoped_program).
+  mutable std::set<std::string> init_names;
   void load_names() const; // names_mutex held
   bool has_function(const std::string &name) const {
     if (cvc::state_exec::stackless_evaluator::is_special_form(name))
@@ -2056,6 +2073,13 @@ struct Runtime::Impl {
     std::lock_guard<std::mutex> lock(names_mutex);
     load_names();
     return names.count(name) != 0;
+  }
+  bool has_init_function(const std::string &name) const {
+    if (cvc::state_exec::stackless_evaluator::is_special_form(name))
+      return true;
+    std::lock_guard<std::mutex> lock(names_mutex);
+    load_names();
+    return init_names.count(name) != 0;
   }
   HostFacts facts() const {
     HostFacts f;
@@ -2086,6 +2110,15 @@ struct Runtime::Impl {
     if (is_capability_token(name))
       return capability_holds(name, facts());
     return has_function(name) || is_builtin_widget_type(name) || has_widget_type(app, name);
+  }
+  // `name` as (has? ...) answers it in init:, whose env has no runtime verbs
+  // (ARIADNE_SPEC.md 11.1): as has(), but a function only when init: can call it.
+  bool has_in_init(const std::string &name) const {
+    if (is_grant_token(name))
+      return held_alone(name);
+    if (is_capability_token(name))
+      return capability_holds(name, facts());
+    return has_init_function(name) || is_builtin_widget_type(name) || has_widget_type(app, name);
   }
 
   // §12 channel enforcement: the document's channel policy, installed on every action/resident
@@ -3596,8 +3629,9 @@ struct Runtime::Impl {
   bool item_color(const Widget &w, float out[3]);
   // §5.26 the next emit_node draws a cell of a grid: a group's fill covers the cell.
   bool next_is_cell = false;
-  // §3/§4: evaluate a repeat-count expression to a non-negative, capped int. Fail-safe 0.
-  int eval_count(const std::string &expr);
+  // §3/§4: a repeat count to a non-negative, capped int: a number, a state key holding one
+  // (resolved in `scope` when given, else the current one), or a read-lane expression. Fail-safe 0.
+  int eval_count(const std::string &expr, const std::string *scope = nullptr);
   void warn_once(const std::string &msg) {
     if (reactive_warned.insert(msg).second) {
       reactive_warnings.push_back(msg);
@@ -3754,23 +3788,43 @@ bool Runtime::Impl::item_color(const Widget &w, float out[3]) {
   return true;
 }
 
-int Runtime::Impl::eval_count(const std::string &expr) {
+int Runtime::Impl::eval_count(const std::string &expr, const std::string *scope) {
   constexpr int64_t kMaxRepeat = 4096; // a UI with thousands of repeated widgets is pathological
-  const ReactiveEngine::IntOutcome o = ensure_reactive().eval_int(expr, /*dflt=*/0);
-  if (o.skipped)
-    ++reactive_skips; // the budget's, not the document's: no warning
-  else if (!o.error.empty())
-    warn_once(o.error);
-  if (!o.error.empty()) {
-    // The eval fail-safed (budget exhausted / broken). Rather than collapse the repeated list to 0
-    // this frame, reuse the last count this expression yielded successfully (if any) — a transient
-    // skip then leaves the roster/peer-window list unchanged instead of blinking empty. With no
-    // prior success the fallback is still 0, so a genuinely-never-valid expr behaves as before.
-    const auto it = last_good_count.find(expr);
-    if (it != last_good_count.end())
-      return it->second;
+  int64_t n = 0;
+  bool good = true; // whether n is a value this frame worked out, not a fail-safe one
+  if (!is_expr(expr)) {
+    // A number, or a state key holding one (ARIADNE_SPEC.md 10.2), as a scene node's repeat: is
+    // read (scene_repeat_count): the key resolved as a bind: is, through a link: hole; a value
+    // that is not a number counts 0.
+    std::string key = expr; // blanks around it are not part of it
+    while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back())))
+      key.pop_back();
+    std::size_t lead = 0;
+    while (lead < key.size() && std::isspace(static_cast<unsigned char>(key[lead])))
+      ++lead;
+    key.erase(0, lead);
+    if (!count_text(key, n) &&
+        !count_text(read_string(app, scope ? resolve_bind(*scope, key) : resolve(key)), n))
+      n = 0;
+  } else {
+    const ReactiveEngine::IntOutcome o = ensure_reactive().eval_int(expr, /*dflt=*/0);
+    if (o.skipped)
+      ++reactive_skips; // the budget's, not the document's: no warning
+    else if (!o.error.empty())
+      warn_once(o.error);
+    if (!o.error.empty()) {
+      // The eval fail-safed (budget exhausted / broken). Rather than collapse the repeated list to
+      // 0 this frame, reuse the last count this expression yielded successfully (if any) — a
+      // transient skip then leaves the roster/peer-window list unchanged instead of blinking
+      // empty. With no prior success the fallback is still 0, so a genuinely-never-valid expr
+      // behaves as before.
+      const auto it = last_good_count.find(expr);
+      if (it != last_good_count.end())
+        return it->second;
+    }
+    n = o.value;
+    good = o.error.empty();
   }
-  int64_t n = o.value;
   if (n < 0)
     n = 0;
   if (n > kMaxRepeat) {
@@ -3780,7 +3834,7 @@ int Runtime::Impl::eval_count(const std::string &expr) {
   }
   // Remember this frame's good value only when the eval actually succeeded (o.error empty): a
   // fail-safe 0 must never be cached as "last good", or it would pin the list empty.
-  if (o.error.empty())
+  if (good && is_expr(expr))
     last_good_count[expr] = static_cast<int>(n);
   return static_cast<int>(n);
 }
@@ -4180,7 +4234,7 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
           return false;
         if (!who.local() && n == "spawn-isolated") // refused in a sandbox (sandbox_env, S3d.2)
           return false;
-        return has(n);
+        return has_in_init(n); // not the runtime's verbs, which init: lacks
       },
       [this, sub_prefix, keep](const std::shared_ptr<cvc::state_exec::environment> &env,
                                cvc::state_exec::intrinsics_context &ictx) {
@@ -4393,7 +4447,7 @@ Runtime::Impl::RepeatInstances Runtime::Impl::eval_repeat(const Widget &w,
                                                           const std::string *scope) {
   RepeatInstances r;
   if (!w.repeat_children) {
-    r.count = eval_count(w.repeat);
+    r.count = eval_count(w.repeat, scope);
     return r;
   }
   // repeat: {children: key}: a child per instance, in name order, read through a link: hole as
@@ -10297,6 +10351,13 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
         const auto *uri = std::get_if<std::string>(&args[0].v);
         if (!uri || uri->empty())
           throw se::dsl_error("TypeError", "app-open: URI is a string");
+        // ARGS checked before anything is written, so a bad call leaves the slot as it was.
+        const se::dict_ptr *given = nullptr;
+        if (args.size() > 2 && !std::holds_alternative<std::monostate>(args[2].v)) {
+          given = std::get_if<se::dict_ptr>(&args[2].v);
+          if (!given || !*given)
+            throw se::dsl_error("TypeError", "app-open: ARGS is a dict");
+        }
         cvc::state &tree = cvc::state::instance(*on_app);
         const std::string sep = cvc::state::SEPARATOR;
         std::string as;
@@ -10331,17 +10392,13 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
             old->removeChild("args"); // its args are the ones given now
         } catch (const std::exception &) {
         }
-        if (args.size() > 2 && !std::holds_alternative<std::monostate>(args[2].v)) {
-          const auto *d = std::get_if<se::dict_ptr>(&args[2].v);
-          if (!d || !*d)
-            throw se::dsl_error("TypeError", "app-open: ARGS is a dict");
-          for (const auto &[name, v] : **d) {
+        if (given)
+          for (const auto &[name, v] : **given) {
             const se::value_t &value = v;
             const auto *s = std::get_if<std::string>(&value.v);
             write<std::string>(*on_app, entry + sep + "args" + sep + name,
                                s ? *s : se::to_string(value));
           }
-        }
         write<std::string>(*on_app, entry + sep + "uri", *uri); // last: the entry is whole
         return se::value_t(as);
       });
@@ -13172,19 +13229,26 @@ void Runtime::Impl::load_names() const {
   const std::uint64_t generation = action_intrinsics_generation(app);
   if (names_valid && names_generation == generation)
     return;
-  std::set<std::string> found;
+  std::set<std::string> found, init_found;
   const NotifyScope notify = notify_scope(prefix);
-  probe_env([&](const se::environment_ptr &env, se::intrinsics_context &ictx) {
-    // As the document's programs get them: by kind in an `any` group, the host verbs too.
-    install_providers(app, env, ictx, group_.get());
-    bind_own_intrinsics(env, ictx, group_.get());
-    install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path);
+  const auto collect = [](const se::environment_ptr &env, std::set<std::string> &into) {
     for (const se::environment *e = env.get(); e; e = e->outer.get())
       for (const auto &kv : e->bindings)
-        found.insert(kv.first);
+        into.insert(kv.first);
+  };
+  probe_env([&](const se::environment_ptr &env, se::intrinsics_context &ictx) {
+    // As the document's programs get them: by kind in an `any` group, the host verbs too. What
+    // init: gets is what is bound before the host verbs (run_scoped_program binds no more).
+    install_providers(app, env, ictx, group_.get());
+    bind_own_intrinsics(env, ictx, group_.get());
+    collect(env, init_found);
+    install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path);
+    collect(env, found);
   });
   found.insert("has?"); // bound per program (bind_has), not by a provider
+  init_found.insert("has?");
   names = std::move(found);
+  init_names = std::move(init_found);
   names_valid = true;
   names_generation = generation;
 }
@@ -13213,6 +13277,7 @@ void Runtime::set_relay_document(bool on) { m_->relay_document = on; }
 HostFacts Runtime::host_facts() const { return m_->facts(); }
 
 bool Runtime::has(const std::string &name) const { return m_->has(name); }
+bool Runtime::has_in_init(const std::string &name) const { return m_->has_in_init(name); }
 
 void Runtime::refresh_program_names() {
   std::lock_guard<std::mutex> lock(m_->names_mutex);

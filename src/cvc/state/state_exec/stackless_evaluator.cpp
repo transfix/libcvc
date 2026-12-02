@@ -2583,23 +2583,25 @@ void stackless_evaluator::handle_defclass(evaluator_state &state, eval_frame &fr
   size_t methods_start = 1;
   dict_ptr super_cls_dict;
 
+  // The parent's class dict, bound beside its name (defclass binds a class's, and the built-in
+  // classes have theirs). A name no class has is a NameError, not a class with no parent.
+  const auto parent_dict = [&env](const std::string &parent) -> dict_ptr {
+    if (const value_t *cd = env->lookup(parent + ".__cls_dict__"))
+      if (const auto *d = std::get_if<dict_ptr>(&cd->v))
+        return *d;
+    throw dsl_error("NameError", "defclass: no class named " + parent);
+  };
+
   // Check for parent class
   if (args.size() > 1) {
     if (auto *parent_sym = std::get_if<symbol>(&args[1].v)) {
-      auto *parent_val = env->lookup(parent_sym->name);
-      if (parent_val) {
-        auto *cd = env->lookup(parent_sym->name + ".__cls_dict__");
-        if (cd)
-          super_cls_dict = std::get<dict_ptr>(cd->v);
-      }
+      super_cls_dict = parent_dict(parent_sym->name);
       methods_start = 2;
     } else if (auto *plp = std::get_if<list_ptr>(&args[1].v)) {
       auto &pl = **plp;
       if (pl.size() == 1) {
         if (auto *ps = std::get_if<symbol>(&pl[0].v)) {
-          auto *cd = env->lookup(ps->name + ".__cls_dict__");
-          if (cd)
-            super_cls_dict = std::get<dict_ptr>(cd->v);
+          super_cls_dict = parent_dict(ps->name);
           methods_start = 2;
         }
       }

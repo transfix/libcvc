@@ -1,8 +1,10 @@
 # VolumeRover and TexMol as Ariadne Applications — Roadmap (sketch)
 
 **Status:** 2026-11-28. Joe accepted every §9 recommendation, then moved PEDetection from "left
-behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions: PP1 and V1
-have merged; V0 is built (§2.4); CC1 and M0b have PRs open. V11a has started, and Joe added
+behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions: PP1
+(#1620), V1 (#1625), M0b (#1622) and V0 (#1621) have merged; CC1 has its PR open. CC1 is built
+(§4.2, ARIADNE.md §6.5), with §7.6's fixes, and lists PP1's `params/` as a collection, V1's
+`tight_cocone` in `mesh/` and V0's `volume_filters` in `volume/`. V11a has started, and Joe added
 per-case FUMPE data packages to it (§2.4).
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
@@ -747,6 +749,8 @@ windows in §5 and §6 small. The jobs window is `jobs.ari`, planned by the TexM
     on those keys, so their sliders follow the data.
 
 ### 7.6 Documentation fixes found on the way
+
+All three were fixed with CC1.
 
 - ARIADNE_SHELL.md's status line ("Nothing in it is built").
 - ARIADNE.md §6.5 still says most components use a fixed node id, and its table misses seven

@@ -866,7 +866,7 @@ scene:
       body: {}
     - node: sea
       type: water
-      world: isle
+      ground: isle
       level: 0
       swell_height: 0.5
       body: {}

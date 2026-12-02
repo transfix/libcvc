@@ -14,6 +14,7 @@
 // The accessors mirror the loader's own str()/num()/flag() helpers so extension code
 // reads config the same way the built-ins do.
 
+#include <cctype>
 #include <locale>
 #include <sstream>
 #include <string>
@@ -62,10 +63,19 @@ struct Value {
       return out; // the entire scalar was a number
     return dflt;
   }
+  // Mirrors the loader's flag() (ARIADNE_SPEC.md 2.2): true/false, yes/no, on/off or y/n in any
+  // case, or 1/0. Anything else, or a non-scalar, yields dflt.
   bool as_bool(bool dflt = false) const {
     if (!is_scalar())
       return dflt;
-    return scalar == "true" || scalar == "1" || scalar == "yes" || scalar == "on";
+    std::string s = scalar;
+    for (char &c : s)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "true" || s == "1" || s == "yes" || s == "on" || s == "y")
+      return true;
+    if (s == "false" || s == "0" || s == "no" || s == "off" || s == "n")
+      return false;
+    return dflt;
   }
 
   // --- map access (nullptr / default when absent or wrong kind) ----------------
