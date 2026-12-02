@@ -3094,7 +3094,6 @@ void leave_gate(posted_process &pp) noexcept {
   }
 }
 
-
 // The message of the exception being handled, for a spawn entry that threw ("internal error" for
 // one that is no std::exception).
 std::string current_what() noexcept {
