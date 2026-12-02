@@ -1553,8 +1553,13 @@ coph_update_report coph_update(coph_learner_state &s, const coph_state &x) {
   rep.reason =
       rep.accepted ? "accepted" : (!rep.finite ? "nonfinite" : "validation_or_feasibility");
 
-  // Learner.shaping_energy on the newest stage: the goal as the target, the geometry store's
-  // obstacles, the committed weights and policy.
+  // Learner.shaping_energy on the newest stage: the geometry store's obstacles, the committed
+  // weights and policy, and control_target as the target. Under the routed controller that is the
+  // navigation context's target, the last waypoint the router planned, else the goal (no route
+  // yet). CooperativeLearner.update puts the live context back after its diagnostic control, as
+  // coph_agent::update does, so it is the one the last action planned. A new goal (set_goal, as
+  // T4's regoal) leaves it until the next action plans again.
+  const coph_vec2 target = s.navigation_target.value_or(s.goal);
   auto shaping_energy = [&]() {
     const coph_stage &st = s.stages.back();
     coph_field_view f;
@@ -1562,7 +1567,7 @@ coph_update_report coph_update(coph_learner_state &s, const coph_state &x) {
     f.weights = st.weights;
     f.width = cfg.rbf_width;
     f.obstacles = s.geometry;
-    return coph_potential<double>({x[0], x[1]}, s.goal, s.policy, f, coph_shaping_for(f, cfg));
+    return coph_potential<double>({x[0], x[1]}, target, s.policy, f, coph_shaping_for(f, cfg));
   };
   const double old = shaping_energy();
   if (rep.accepted) {

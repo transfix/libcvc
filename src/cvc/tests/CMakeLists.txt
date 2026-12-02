@@ -60,6 +60,9 @@ add_executable(net_oidc_test net_oidc_test.cpp)
 add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
 # Application settings: the main window, taking it over, applications' pages (ARIADNE_SHELL.md 4.14).
 add_executable(ariadne_main_window_test ariadne_main_window_test.cpp)
+# The shell's settings kept across runs: the format, the owner-only file, a restart (ARIADNE_SHELL.md
+# 4.13, SH16). The browser's store is ariadne_saved_settings_web_test (Emscripten, node).
+add_executable(ariadne_saved_settings_test ariadne_saved_settings_test.cpp)
 # An application's scene in the main view, without GL: front:, its menu, Escape held (ARIADNE_SHELL.md
 # 4.4, SH6). cvcGL's side is cvcgl_ariadne_main_view.
 add_executable(ariadne_main_view_test ariadne_main_view_test.cpp)
@@ -521,6 +524,7 @@ set(TEST_TARGETS
   net_oidc_test
   ariadne_net_principal_test
   ariadne_main_window_test
+  ariadne_saved_settings_test
   ariadne_main_view_test
   ariadne_aria_test
   ariadne_doc_link_test
@@ -1246,6 +1250,13 @@ target_link_libraries(ariadne_net_principal_test
 )
 
 target_link_libraries(ariadne_main_window_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_saved_settings_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3531,6 +3542,7 @@ cvc_discover_tests(ariadne_e2ee_test)
 cvc_discover_tests(net_oidc_test)
 cvc_discover_tests(ariadne_net_principal_test)
 cvc_discover_tests(ariadne_main_window_test)
+cvc_discover_tests(ariadne_saved_settings_test)
 cvc_discover_tests(ariadne_main_view_test)
 cvc_discover_tests(ariadne_aria_test)
 cvc_discover_tests(ariadne_doc_link_test)
