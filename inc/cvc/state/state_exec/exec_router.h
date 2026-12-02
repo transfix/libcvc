@@ -22,7 +22,10 @@
  *   an island's waits parked at the dying home are rehomed to group 0 and served there, while its
  *   later waits on those keys are its own (a documented gap). An island homes nothing for another
  *   group, so its teardown forwards none of its own keys' messages: they die with it, counted, as a
- *   Stage 1 group's do.
+ *   Stage 1 group's do. A group with no prefix and exec_group::options::island false (S3d: action
+ *   groups; S3b: spawn groups) is no island: the keys no prefix covers are homed at group 0 for it
+ *   (it registers "", which the router keeps apart from prefixes), it turns the router on, and it
+ *   homes nothing.
  * - **When the router is on** (active()): while a group other than group 0 has a registered
  *   prefix, or a remote-waiter record exists at some home. Off, no scheduler consults it (RT-1):
  *   messaging is today's, one scheduler at a time.
