@@ -9,7 +9,8 @@
 #include <cvc/ariadne/uri.h> // parse_uri, resolve_file_path
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
-#include <cvc/state/state.h> // sandbox_state_bytes: a mount's subtree
+#include <cvc/state/state.h>     // sandbox_state_bytes: a mount's subtree
+#include <cvc/utility/archive.h> // sandbox_fetched_refusal: what an archive holds
 #include <filesystem>
 #include <mutex>
 #include <set>
@@ -64,6 +65,10 @@ constexpr std::string_view kSafeVerbs[] = {
 };
 
 constexpr std::string_view kConfined[] = {"inspect", "kill", "pause", "ps", "resume"};
+
+// The major brands of an MP4 video's ftyp box (ISO/IEC 14496-12 and -14, DASH, Apple's M4V).
+constexpr std::string_view kMp4Brands[] = {"isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso7",
+                                           "iso8", "iso9", "mp41", "mp42", "avc1", "dash", "M4V "};
 
 constexpr SandboxFormat kFormats[] = {
     {".ari", "an Ariadne document", {""}},
@@ -225,6 +230,12 @@ std::string sandbox_uri_refusal(const ScopePrincipal &who, const std::string &ur
   return std::string();
 }
 
+std::string sandbox_root_refusal(const std::string &principal, const std::string &key,
+                                 const std::string &verb) {
+  return "'" + key + "' is at the app root, which a sandboxed document (" + principal +
+         ") may not " + verb + " (ARIADNE_SHELL.md 4.12)";
+}
+
 std::span<const SandboxFormat> sandbox_formats() { return kFormats; }
 
 bool sandbox_builtin_mesh(const std::string &uri) {
@@ -262,10 +273,35 @@ std::string sandbox_media_bytes_refusal(std::string_view b) {
     return std::string();
   if (b.size() >= 3 && b.compare(0, 3, std::string_view("\xFF\xD8\xFF", 3)) == 0)
     return std::string();
+  // An ISO base media file whose major brand is a video's. AVIF and HEIC pictures are ISO base
+  // media files too (avif, avis, heic, heix, mif1, msf1, ...), which ImageMagick decodes.
   if (b.size() >= 12 && b.compare(4, 4, "ftyp") == 0)
-    return std::string(); // an ISO base media file: MP4
+    for (std::string_view brand : kMp4Brands)
+      if (b.compare(8, 4, brand) == 0)
+        return std::string();
   return "its bytes are not a PNG or JPEG picture or an MP4 video, and a sandboxed document shows "
          "only those (ARIADNE_SHELL.md 4.12)";
+}
+
+std::string sandbox_fetched_refusal(const std::string &uri, std::string_view bytes) {
+  if (parse_uri(uri).scheme == "cvcpkg")
+    return std::string(); // a package is an archive, which the registry's SHA-256 checks (§5.17)
+  if (cvc::archive::classify(bytes) == cvc::archive::kind::plain)
+    return std::string();
+  return "'" + uri + "' holds " + cvc::archive::format_name(cvc::archive::sniff(bytes)) +
+         " data, which a sandboxed document's dataset may not unpack; it loads only the formats "
+         "the shipped documents load (ARIADNE_SHELL.md 4.12)";
+}
+
+std::string sandbox_fetched_name_refusal(const std::string &uri, const std::string &name,
+                                         const std::string &decoder) {
+  if (parse_uri(uri).scheme == "cvcpkg")
+    return std::string();
+  // A name is a path inside what was fetched, never a URI: read it as a bare file name.
+  const std::size_t slash = name.find_last_of("/\\");
+  const std::string base = slash == std::string::npos ? name : name.substr(slash + 1);
+  std::string why = sandbox_format_refusal(base.empty() ? name : base, decoder);
+  return why.empty() ? why : "'" + uri + "' arrived as " + why;
 }
 
 std::string sandbox_scene_refusal(const MountScene &ms, const ScopePrincipal &who) {
@@ -284,18 +320,47 @@ std::string sandbox_scene_refusal(const MountScene &ms, const ScopePrincipal &wh
     if (std::string why = sandbox_format_refusal(d.uri, d.as); !why.empty())
       return what + why;
   }
+  // A key at the app root ('/'), which the realizer would resolve outside the mount.
+  const auto root_key = [&](const std::string &key, const std::string &where) {
+    return !key.empty() && key[0] == '/' ? where + sandbox_root_refusal(who.principal, key, "bind")
+                                         : std::string();
+  };
   // Every file a node or an asset reads, with the directory it resolves in.
   std::vector<std::pair<std::string, const SceneNode *>> files;
   std::vector<const SceneNode *> todo;
+  std::string why;
   const auto scene_nodes = [&](const Scene &s) {
     for (const SceneNode &n : s.nodes)
       todo.push_back(&n);
     for (const SceneAsset &a : s.assets)
       todo.push_back(&a.source);
+    for (const std::string *k : {&s.clock.speed_key, &s.clock.paused_key, &s.clock.time_key,
+                                 &s.clock.tick_key, &s.vehicle_intents, &s.vehicle_poses})
+      if (why.empty())
+        why = root_key(*k, "its scene: ");
   };
   scene_nodes(ms.scene);
   for (const Scene &s : ms.scenes)
     scene_nodes(s);
+  if (!why.empty())
+    return why;
+  // Every string a custom node's settings hold.
+  const auto props_root_key = [&](const Value &v, const std::string &where) {
+    std::vector<const Value *> values{&v};
+    while (!values.empty()) {
+      const Value *x = values.back();
+      values.pop_back();
+      if (x->is_scalar()) {
+        if (std::string r = root_key(x->scalar, where); !r.empty())
+          return r;
+      }
+      for (const Value &i : x->items)
+        values.push_back(&i);
+      for (const Value::Entry &e : x->entries)
+        values.push_back(&e.second);
+    }
+    return std::string();
+  };
   while (!todo.empty()) {
     const SceneNode *n = todo.back();
     todo.pop_back();
@@ -304,6 +369,19 @@ std::string sandbox_scene_refusal(const MountScene &ms, const ScopePrincipal &wh
         files.emplace_back(*f, n);
     if (!n->material_texture.empty())
       files.emplace_back(n->material_texture, n);
+    if (n->has_heightfield && !n->heightfield.file.empty())
+      files.emplace_back(n->heightfield.file, n); // a DEM (generator: dem)
+    const std::string where = "its scene's '" + n->id + "': ";
+    std::vector<const std::string *> keys{&n->visible_bind, &n->opacity_bind, &n->source_data};
+    if (scene_repeat_count(n->repeat).kind == SceneRepeatCount::Kind::key)
+      keys.push_back(&n->repeat);
+    for (const SceneClipPlane &p : n->clip.planes)
+      keys.push_back(&p.offset_bind);
+    for (const std::string *k : keys)
+      if (std::string r = root_key(*k, where); !r.empty())
+        return r;
+    if (std::string r = props_root_key(n->props, where); !r.empty())
+      return r;
     for (const SceneNode &c : n->children)
       todo.push_back(&c);
   }

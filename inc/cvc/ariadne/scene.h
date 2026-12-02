@@ -8,10 +8,12 @@
 // it. Every realized node is a cvc::state_object, so a node IS a state subtree and
 // each prop a reactive state key (§9.1) — this struct just says what to create.
 
+#include <cvc/ariadne/principal.h>       // ScopePrincipal: a sandboxed document's node
 #include <cvc/ariadne/scene_animation.h> // SceneAnimation (animations:)
 #include <cvc/ariadne/value.h>
 #include <cvc/ariadne/world_rules.h> // vehicle_archetype
 #include <cvc/tf/model.h>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -382,6 +384,12 @@ struct SceneNode {
   // The directory of the .ari file that declared this node (empty for a document loaded from a
   // string). A custom realizer resolves a relative path in its own state keys against it.
   std::string base_dir;
+  // Who the sandboxed document that declared it runs as (docs/roadmap/ARIADNE_SHELL.md 4.12,
+  // sandbox.h), stamped by the loader with base_dir; null for a trusted one. Its model files are
+  // read as a stranger's (model_read_options::untrusted), and a custom realizer checks a file its
+  // state keys name as the mount's own files were checked (sandbox_uri_refusal,
+  // sandbox_format_refusal).
+  std::shared_ptr<const ScopePrincipal> sandbox;
 
   bool has_transform = false;
   float position[3] = {0.0f, 0.0f, 0.0f};

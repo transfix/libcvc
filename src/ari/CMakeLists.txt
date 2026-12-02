@@ -302,10 +302,15 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   add_test(NAME ari_grants_mounted
            COMMAND ari test --mounted "${CMAKE_CURRENT_SOURCE_DIR}/tests/grants_component.ari"
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  # Mounted from a file, a document is sandboxed (docs/roadmap/ARIADNE_SHELL.md 4.12): it names
+  # nothing at the app root, neither a lock nor a bind (tests/sandbox_component.ari).
+  add_test(NAME ari_sandbox_mounted
+           COMMAND ari test --mounted "${CMAKE_CURRENT_SOURCE_DIR}/tests/sandbox_component.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(ari_docset ari_url_document ari_chat_component ari_processes_component
                        ari_paged_table_component
                        ari_rich_text ari_snapshot_click ari_grants_alone ari_grants_mounted
-                       PROPERTIES
+                       ari_sandbox_mounted PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 endif()
 

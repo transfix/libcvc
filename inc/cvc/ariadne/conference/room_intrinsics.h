@@ -76,6 +76,21 @@ namespace conference {
 
 void register_room_intrinsics(cvc::app &app);
 
+// What a conference client (arigl with CVC_ARIADNE_RELAY) tells its document about itself before
+// the first frame, under the document's PREFIX: conf.room, conf.self (the display name), self.pid
+// (the node id), cam_synthetic ("1" or "0"), peer.count "0" (an integer before the roster's first
+// repeat:), and the device fields cam.want_device, mic.want_device, cam.cur_device and
+// mic.cur_device, each "" (state-get on an unset node is nil, and the document compares them with
+// ""). Each is written as a string value (seed_state), never as program text: the room and the
+// name come from the environment, which a browser page fills from its URL.
+struct client_seed {
+  std::string room;
+  std::string self;
+  std::string pid;
+  bool synthetic_cam = false;
+};
+void seed_client_state(cvc::app &app, const std::string &prefix, const client_seed &seed);
+
 // One present participant as seen in the (replicated) room tree.
 struct room_participant {
   std::string pid;  // the participant id = its cluster node id (trust-all self-insert)

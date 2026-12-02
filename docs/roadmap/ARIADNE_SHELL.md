@@ -1155,6 +1155,36 @@ Not enforced yet:
   and a process parked over its cap keeps what it holds until the user quits it.
 - Everything runs in the shell's process: a reader's memory bug is still the shell's (SH17).
 
+*As built in the SH12 follow-up* (2026-11-30; SH17-Q14; the escapes the SH17 design's survey found
+in the code, each now with a test in `ariadne_sandbox_test` that failed before it):
+
+- **The app root.** A sandboxed document names nothing at the app root (`/`), which holds the
+  shell's keys: a widget's bind there stays in its own scope, as its programs' keys do
+  (`Runtime::Impl::resolve_at`; the refusal posted once); a `state:` seed or a `load:`'s `link:`
+  target there is left out, named, by the loader (`sandbox_root_refusal`), and `seed_state` and
+  `wire_holes` skip one wherever it came from; a scene node's bind there (`visible:`, an opacity,
+  a clip's offset, `source: { data }`, a `repeat:` key, a custom node's settings, the clock's keys)
+  refuses the mount; and a `/` lock key raises for a sandboxed program, strict or not
+  (`check_global` reads `channel_policy::sandbox`).
+- **What a native reader is handed.** A `.glb` read from memory resolves no external texture, and
+  a stranger's model (`model_read_options::untrusted`: a sandboxed dataset's, and a sandboxed
+  scene's models, which `SceneNode::sandbox` marks) reads no texture file at all and decodes an
+  embedded one only as PNG or JPEG by its bytes, never by its format hint. A sandboxed dataset
+  (`DataSpec::sandbox`, part of its store key) is checked again once fetched: an archive or a
+  compressed file is not unpacked, and each file is checked by the name it arrived under (a
+  redirect's, an archive's). A heightfield's DEM is one of the scene's files. `mesh_lab`'s and
+  `fe_lab`'s `source.file`, which the document's programs may write, is checked as it is read.
+  A sandboxed node's relative file is its own directory's or nothing: it never falls back to the
+  working directory as a trusted node's does (`resolve_node_file`'s `sandboxed`), and an SDF's
+  mesh is read as a stranger's too. An MP4 is an ISO base media file of a video brand, so an AVIF or
+  HEIC picture no longer passes as one, and arigl-web's player checks a sandboxed video's URI and
+  format and its local bytes' signature (`make_browser_player`).
+- **Its lifecycle.** Quit stops the children its programs spawned or forked, as Close did; a
+  sandboxed mount's `init:` runs within its memory cap. Still open (the libcvc workstream): a closed
+  mount's datasets stay bound in the shared store, which has no unbind; the init lane runs on the
+  host thread with no owner and no account of its own, so a sandboxed `init:` can still hold the
+  shell's frame for up to its 5 s (SH17c runs it in the child).
+
 **Untrusted bytes in native readers.** A sandboxed document's datasets, scene sources, pictures
 and videos are a stranger's bytes handed to native readers: VTK's, the mesh and image decoders,
 the media player. Those are not memory-safe. So a sandboxed document may load only the formats

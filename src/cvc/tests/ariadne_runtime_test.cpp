@@ -8565,6 +8565,46 @@ TEST(AriadneRuntime, QuitKeepsALoadedDocumentsStateAndRestartResetsIt) {
   EXPECT_TRUE(mb.saw("begin_window:FE(closable)")) << mb.dump();
 }
 
+// §5.25 Quit stops the children the application's programs spawned as well as its actions and its
+// tick: an action that has ended leaves its spawned child running in the application's scope, and
+// that child used to run on until the mount was closed (the SH17 design's survey, 2026-11-30).
+TEST(AriadneRuntime, QuitStopsTheChildrenItsProgramsSpawned) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  Widget frag = group({menubar({menu("Mesh", {menu_action("Spawn", R"S((begin
+                                    (spawn "(while t (sleep 0.01))")
+                                    (state-set "spawned" "1")))S")})}),
+                       window_with_id("FE", "fe", true)});
+  Widget m = group({frag});
+  m.scope = "includes.fe_lab";
+  m.app_name = "FE Lab";
+  rt.set_root(group({menubar({menu("File", {})}), m}));
+  const auto live = [&] {
+    int n = 0;
+    for (const auto &p : app.exec_scheduler().list_processes())
+      n += !cvc::state_exec::is_finished(p.status) &&
+                   (p.scope == "includes.fe_lab" || p.scope.rfind("includes.fe_lab.", 0) == 0)
+               ? 1
+               : 0;
+    return n;
+  };
+  rt.render();
+  rt.drain();
+  mb.pick = "Spawn";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "ui.demo.includes.fe_lab.spawned") == "1"; }));
+  ASSERT_TRUE(pump_until(rt, [&] { return live() == 1; })) << "the action ended; its child runs";
+  mb.pick = "Quit FE Lab";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  EXPECT_TRUE(pump_until(rt, [&] { return live() == 0; })) << "Quit stopped the spawned child";
+}
+
 // §5.25 Quit in an isolated document (S1b): the application's actions run in the document's
 // group, so Quit kills them there (quit_app, on current_sched()), not on group 0, and the sweep
 // reaps them.
@@ -10680,6 +10720,31 @@ TEST(AriadneAppRuntime, KeysWindowListsTheDocumentsAndTheHostsKeys) {
   art.runtime().render();
   EXPECT_TRUE(mb.saw("begin_window:Controls(closable)")) << "still open, and still there";
   EXPECT_TRUE(mb.saw("text_line:No keys to change here."));
+}
+
+// A binding's Change names it in the capture as its id is, whatever the id holds: the button's
+// program quotes it, so a quote or a backslash in it is kept and nothing in it runs.
+TEST(AriadneAppRuntime, KeysWindowChangeKeepsTheIdAsItIs) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  MockBackend mb;
+  AppRuntime art(app, "ui.docs.q");
+  art.set_backend(mb);
+  const std::string id = "say \\\"hi\" (state-set \"ran\" 1)";
+  art.set_host_keys({{id, "Odd", "", {}, "", "/odd.keys"}});
+  art.load(write_doc("keys_window_q.ari", "meta: {min_libcvc: 3.4.0}\n"
+                                          "root:\n"
+                                          "  - text: hi\n"));
+  auto &st = cvc::state::instance(app);
+  st("ui.docs.q.tree.ariadne_keys.open").value(1);
+  art.runtime().render();
+  mb.button_click = true;
+  art.runtime().render();
+  mb.button_click = false;
+  art.drain();
+  EXPECT_EQ(st("ui.docs.q.tree.ariadne_keys.capture").value(), id);
+  EXPECT_EQ(st.findDescendant("ui.docs.q.ran"), nullptr) << "nothing in the id ran";
 }
 
 // A binding the host reads a gamepad for (KeyBinding::pad_path) has a gamepad column beside its
@@ -16881,6 +16946,55 @@ TEST(AriadneIsolatedDocs, PA07_QuitKillsAnActionInAnActionGroup) {
   EXPECT_TRUE(frames_until([&] { return in_action_groups() == 0; }))
       << "Quit left the action running in its action group";
   EXPECT_EQ(isolated_value(app, "ui.pa7.includes.fe_lab.remeshed"), "started");
+}
+
+// PA-7b (the SH12 follow-up, #1669): an action that ran in an action group and has ended leaves
+// the child it spawned running there; Quit of its application stops that child too, as it stops
+// the children in the document's own group.
+TEST(AriadneIsolatedDocs, PA07b_QuitStopsAChildSpawnedInAnActionGroup) {
+  cvc::app app;
+  parallel_actions(app, 0, "2");
+  Runtime rt(app, "ui.pa7b");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, /*strict=*/true, /*quiet=*/true);
+  Widget frag = group({menubar({menu("Mesh", {menu_action("Spawn", R"S((begin
+                                    (spawn "(while t (sleep 0.01))")
+                                    (state-set "spawned" "1")))S")})}),
+                       window_with_id("FE", "fe", true)});
+  Widget m = group({frag});
+  m.scope = "includes.fe_lab";
+  m.app_name = "FE Lab";
+  rt.set_root(group({menubar({menu("File", {})}), m}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.action_groups().size(), 2u);
+  const auto frames_until = [&](auto pred) {
+    for (int frame = 0; frame < 200 && !pred(); ++frame) {
+      rt.render();
+      isolated_frame(app, rt);
+    }
+    return pred();
+  };
+  const auto in_action_groups = [&] {
+    int n = 0;
+    for (cvc::state_exec::exec_group *g : rt.action_groups())
+      n += g->sched().process_count();
+    return n;
+  };
+  mb.pick = "Spawn";
+  rt.render();
+  isolated_frame(app, rt);
+  mb.pick.clear();
+  ASSERT_TRUE(
+      frames_until([&] { return isolated_value(app, "ui.pa7b.includes.fe_lab.spawned") == "1"; }));
+  ASSERT_TRUE(frames_until([&] { return in_action_groups() == 1; }))
+      << "the action ended; its child runs in the action group";
+  mb.pick = "Quit FE Lab";
+  rt.render();
+  isolated_frame(app, rt);
+  mb.pick.clear();
+  EXPECT_TRUE(frames_until([&] { return in_action_groups() == 0; }))
+      << "Quit left the spawned child running in its action group";
 }
 
 // PA-8 (S3d.1; S3d.R3b M5): a sandboxed principal's action stays in the document's group though no

@@ -371,6 +371,18 @@ void AppRuntime::add_host_windows(Widget &root) const {
 
 namespace {
 
+// `s` as a DSL string literal: quoted, with its backslashes and double quotes escaped (the
+// lexer's \\ and \"), so the program writes `s` as it is, whatever it holds.
+std::string dsl_string(const std::string &s) {
+  std::string out = "\"";
+  for (const char c : s) {
+    if (c == '\\' || c == '"')
+      out += '\\';
+    out += c;
+  }
+  return out + '"';
+}
+
 bool any_mouse_rows(const MouseControls &m) {
   return !m.look.empty() || !m.steer.empty() || !m.sensitivity.empty() || !m.invert_y.empty() ||
          !m.invert_x.empty() || !m.distance.empty() || !m.first_person.empty();
@@ -430,13 +442,13 @@ Widget keys_window(const std::vector<KeyBinding> &bindings, const MouseControls 
     // window evaluates nothing per frame.
     std::vector<Widget> cells = {
         text(b.label.empty() ? b.id : b.label), text_bound("", key_shown_path(b)),
-        button("Change", "(state-set \"" + capture + "\" \"" + b.id + "\")")};
+        button("Change", "(state-set " + dsl_string(capture) + " " + dsl_string(b.id) + ")")};
     // Its gamepad's beside, where the host reads one for it: a group of its own (its id scopes
     // its Change, apart from the keys').
     if (!b.pad_path.empty()) {
-      Widget pad = group(
-          {text_bound("", pad_shown_path(b)),
-           button("Change", "(state-set \"" + capture + "\" \"" + kPadCapture + b.id + "\")")});
+      Widget pad = group({text_bound("", pad_shown_path(b)),
+                          button("Change", "(state-set " + dsl_string(capture) + " " +
+                                               dsl_string(kPadCapture + b.id) + ")")});
       pad.id = "pad";
       pad.layout.kind = LayoutKind::Grid;
       pad.layout.col_widths = {Track{Unit::Px, 90.0f}, Track{}};
@@ -806,13 +818,18 @@ void AppRuntime::ensure_intrinsics() {
         // adds a world's files for other software; returns where: data_save_files). The store
         // first: it is reset when this runtime dies, and only then is `app` still ours.
         std::shared_ptr<DataStore> store;
-        std::string prefix, doc_dir;
+        std::string doc_prefix, doc_dir;
         {
           std::lock_guard<std::mutex> lock(verbs->mutex);
           store = verbs->data.lock();
-          prefix = verbs->prefix;
+          doc_prefix = verbs->prefix;
           doc_dir = verbs->doc_dir;
         }
+        // The calling program's scope (§7.3): its chroot, which is the document's prefix for the
+        // document's own programs and a mount's sub-prefix for a mounted document's. The datasets
+        // are data.<name> there (a mount's data: is bound there too), so a mount reaches its own
+        // and none of the document's.
+        const std::string prefix = ictx.root_path;
         const auto own_program = [&] { // the program's chroot (se::apply_chroot) is in our app
           if (!ictx.root)
             return false;
@@ -844,6 +861,16 @@ void AppRuntime::ensure_intrinsics() {
         };
         const auto entry = [prefix](const std::string &n) {
           return resolve_bind(prefix, std::string(kDataRoot) + cvc::state::SEPARATOR + n);
+        };
+        // A state key in that scope. The document's own programs may name one from the root with
+        // a leading '/' (the guide's §5.17); a mounted document's may not, as its state-* verbs
+        // cannot name anything outside its scope.
+        const auto key = [prefix, doc_prefix](const std::string &path, const char *fn) {
+          if (!path.empty() && path.front() == '/' && prefix != doc_prefix)
+            throw se::dsl_error("PermissionError",
+                                std::string(fn) + ": '" + path +
+                                    "' is outside this program's scope (a leading '/')");
+          return resolve_bind(prefix, path);
         };
         const auto live = [weak](const char *fn) {
           std::shared_ptr<DataStore> s = weak.lock();
@@ -908,13 +935,13 @@ void AppRuntime::ensure_intrinsics() {
             });
         se::builtins::register_fn(
             env, "data-save",
-            [app, text, prefix, doc_dir](std::span<const se::value_t> a) -> se::value_t {
+            [app, text, key, doc_dir](std::span<const se::value_t> a) -> se::value_t {
               if (a.size() < 2 || a.size() > 3)
                 throw se::dsl_error("TypeError", "data-save: expected PATH FILE [AS], got " +
                                                      std::to_string(a.size()) + " args");
-              const std::string path = text(a, 0, "data-save");
+              const std::string path = key(text(a, 0, "data-save"), "data-save");
               try {
-                data_save(*app, resolve_bind(prefix, path), text(a, 1, "data-save"),
+                data_save(*app, path, text(a, 1, "data-save"),
                           a.size() > 2 ? text(a, 2, "data-save") : std::string(), doc_dir);
               } catch (const se::dsl_error &) {
                 throw;

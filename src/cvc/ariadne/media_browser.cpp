@@ -39,6 +39,7 @@
 #include <cvc/ariadne/media.h>
 #include <cvc/ariadne/media_player.h>
 #include <cvc/ariadne/net_host.h>
+#include <cvc/ariadne/sandbox.h> // sandbox_media_refusal: a sandboxed widget's video
 #include <cvc/net/credentials.h>
 #include <cvc/net/net_policy.h>
 #include <memory>
@@ -527,13 +528,19 @@ private:
 
 #endif // __EMSCRIPTEN__
 
-namespace {
-
 // The browser player for `src`: the policy and the credential decided here, in C++, where the
 // host keeps them; the element only ever sees an allowed URL, or one request's token, or bytes.
 std::unique_ptr<Player> make_browser_player(const PlayerSource &src) {
   if (!src.app)
     return std::make_unique<FailedPlayer>("no app to fetch it with");
+  // ARIADNE_SHELL.md 4.12 a sandboxed widget's video: a URI it may read, in a format on the list,
+  // as the native player's fetch checks it (media.h fetch_bytes). Its local bytes are checked by
+  // their signature below; an http(s) one the element fetches and decodes inside the browser's
+  // own sandbox.
+  if (std::string why = sandbox_media_refusal(*src.app, src.scope, src.uri, src.base,
+                                              /*notify=*/false);
+      !why.empty())
+    return std::make_unique<FailedPlayer>(why);
   const bool http = src.uri.rfind("http://", 0) == 0 || src.uri.rfind("https://", 0) == 0;
   std::string token, bytes;
   if (http) {
@@ -559,7 +566,8 @@ std::unique_ptr<Player> make_browser_player(const PlayerSource &src) {
   } else {
     if (!src.auth.empty())
       return std::make_unique<FailedPlayer>("auth: is for http(s) URLs only");
-    FetchResult r = fetch_bytes(*src.app, src.uri, std::string(), src.base); // local: page files
+    // Local: page files, as the widget's scope may read them (a sandboxed one's checked).
+    FetchResult r = fetch_bytes(*src.app, src.uri, std::string(), src.base, src.scope);
     if (!r.ok)
       return std::make_unique<FailedPlayer>(r.error);
     bytes = std::move(r.bytes);
@@ -573,8 +581,6 @@ std::unique_ptr<Player> make_browser_player(const PlayerSource &src) {
   return std::make_unique<FailedPlayer>("not a browser");
 #endif
 }
-
-} // namespace
 
 bool register_browser_player(cvc::app &app) {
 #ifdef __EMSCRIPTEN__
