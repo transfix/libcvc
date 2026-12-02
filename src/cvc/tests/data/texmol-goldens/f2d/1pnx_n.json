@@ -1,0 +1,14 @@
+{
+  "library": "TexMol GOAFileTypes (PQR) + Blurmaps F2DGenerator + DPG",
+  "texmol": "ed20eae784283a6c1f2730d0d249dc801d0c38f8",
+  "input": "examples/data/molecules/1pnx_n.pqr",
+  "input_sha256": "fdcebc7908791039025dead9329bd6c221a8a1747e1e3e9b7e833ad2b12cfd5c",
+  "points_sha256": "d2ffc055e7f988733d44909bea4e8f73a629f3b8647650c662a003fedfa72798",
+  "skin_atom_radius": 1.1,
+  "f2d_sha256": {
+    "receptor": "ad0943b7ed29ce3b47d7384bd1aed7c7350ec391c0ef8db652455454b19662da",
+    "ligand": "0658beadf18f93668f612797addf7d6b60656267d8214e0b1a57b4d80fd10367"
+  },
+  "made_by": "tools/texmol-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-10, Python 3.11.13"
+}

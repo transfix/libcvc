@@ -236,6 +236,104 @@ std::vector<spawn_point> water_spawn_points(const nav::world_grid &grid, int n, 
   return out;
 }
 
+std::vector<spawn_point>
+open_ground_spawn_points(const nav::world_grid &grid, double cx, double cy, int n, double spacing,
+                         double clearance, double ford_depth, double max_slope, double reach,
+                         const std::function<bool(double, double, double)> &accept) {
+  std::vector<spawn_point> out;
+  const double h = grid.cell();
+  if (n <= 0 || grid.rows < 3 || grid.cols < 3 || !(h > 0.0) || !(reach > 0.0))
+    return out;
+  int r0c = 0, c0c = 0;
+  grid.sample_of(cx, cy, r0c, c0c);
+  const std::size_t cells = static_cast<std::size_t>(grid.rows) * grid.cols;
+  for (double r = reach;; r *= 4.0) {
+    // The window: the samples within r of (cx, cy)'s sample, cut to the grid. The distance field
+    // runs over the window alone, so a city's whole grid is only searched when the middle has no
+    // room.
+    const int k = static_cast<int>(std::ceil(r / h));
+    const int ra = std::max(0, r0c - k), rb = std::min(grid.rows - 1, r0c + k);
+    const int ca = std::max(0, c0c - k), cb = std::min(grid.cols - 1, c0c + k);
+    const bool whole = ra == 0 && ca == 0 && rb == grid.rows - 1 && cb == grid.cols - 1;
+    nav::world_grid win;
+    win.rows = rb - ra + 1;
+    win.cols = cb - ca + 1;
+    win.min_x = grid.min_x + ca * h;
+    win.min_y = grid.min_y + ra * h;
+    win.max_x = grid.min_x + cb * h;
+    win.max_y = grid.min_y + rb * h;
+    win.water_level = grid.water_level;
+    const std::size_t wn = static_cast<std::size_t>(win.rows) * win.cols;
+    win.occupancy.resize(wn);
+    win.height.resize(wn);
+    if (grid.has_water())
+      win.water_depth.resize(wn);
+    if (!grid.solid.empty())
+      win.solid.resize(wn);
+    for (int rr = ra; rr <= rb; ++rr)
+      for (int cc = ca; cc <= cb; ++cc) {
+        const std::size_t i = static_cast<std::size_t>(rr) * grid.cols + cc;
+        const std::size_t j = static_cast<std::size_t>(rr - ra) * win.cols + (cc - ca);
+        if (i >= cells)
+          continue;
+        win.occupancy[j] = grid.occupancy[i];
+        win.height[j] = i < grid.height.size() ? grid.height[i] : 0.0f;
+        if (grid.has_water())
+          win.water_depth[j] = grid.water_depth[i];
+        if (!grid.solid.empty())
+          win.solid[j] = grid.solid[i];
+      }
+    if (win.rows >= 3 && win.cols >= 3) {
+      const nav::world_grid land = nav::medium_grid(win, nav::plant_medium::land, ford_depth);
+      const std::vector<float> sdf = nav::signed_distance(land);
+      const auto height = [&](int rr, int cc) {
+        rr = std::clamp(rr, 0, win.rows - 1);
+        cc = std::clamp(cc, 0, win.cols - 1);
+        return static_cast<double>(win.height[static_cast<std::size_t>(rr) * win.cols + cc]);
+      };
+      struct cand {
+        double d2, x, y, z;
+      };
+      std::vector<cand> found;
+      for (int rr = 0; rr < win.rows; ++rr)
+        for (int cc = 0; cc < win.cols; ++cc) {
+          const std::size_t j = static_cast<std::size_t>(rr) * win.cols + cc;
+          if (land.occupancy[j] || sdf[j] < clearance)
+            continue;
+          const double z = height(rr, cc);
+          const double rise =
+              std::max({std::abs(height(rr, cc + 1) - z), std::abs(height(rr, cc - 1) - z),
+                        std::abs(height(rr + 1, cc) - z), std::abs(height(rr - 1, cc) - z)});
+          if (rise > max_slope * h)
+            continue;
+          const double x = win.min_x + cc * h, y = win.min_y + rr * h;
+          found.push_back({(x - cx) * (x - cx) + (y - cy) * (y - cy), x, y, z});
+        }
+      // Nearest first; a tie keeps the sample order, so the pick is the same everywhere.
+      std::stable_sort(found.begin(), found.end(),
+                       [](const cand &a, const cand &b) { return a.d2 < b.d2; });
+      out.clear();
+      for (const cand &c : found) {
+        if (static_cast<int>(out.size()) >= n)
+          break;
+        bool apart = true;
+        for (const spawn_point &p : out)
+          if (std::hypot(p.x - c.x, p.y - c.y) < spacing)
+            apart = false;
+        if (!apart || (accept && !accept(c.x, c.y, c.z)))
+          continue;
+        spawn_point s;
+        s.x = c.x;
+        s.y = c.y;
+        s.heading = c.d2 < 1.0 ? 0.0 : std::atan2(cy - c.y, cx - c.x) * 180.0 / kPi;
+        out.push_back(s);
+      }
+    }
+    if (static_cast<int>(out.size()) >= n || whole)
+      return out;
+  }
+}
+
 bool WorldSpawns::start_ground::free_at(double x, double y) const {
   if (!grid)
     return true; // nothing to check against yet

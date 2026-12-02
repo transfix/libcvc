@@ -55,8 +55,9 @@ the fonts the ImGui overlay falls back on, [DejaVu Sans Mono](#dejavu-sans-mono-
 [Twemoji Mozilla](#twemoji-mozilla-070).
 
 Example data, in `examples/data` and preloaded into the browser gallery:
-[the Kuwajima 2019 Reconstruct series](#kuwajima-2019-reconstruct-series) (CC0) and
-[PDB entries 1GRL](#pdb-entry-1grl) and [4HVP](#pdb-entry-4hvp) (CC0).
+[the Kuwajima 2019 Reconstruct series](#kuwajima-2019-reconstruct-series) (CC0),
+[PDB entries 1GRL](#pdb-entry-1grl) and [4HVP](#pdb-entry-4hvp) (CC0), and
+[PDB entry 1PNX, chain N](#pdb-entry-1pnx-chain-n) (CC0).
 
 In the build scripts only: [CMake modules](#cmake-modules-build-scripts-only).
 
@@ -1341,8 +1342,11 @@ https://creativecommons.org/publicdomain/zero/1.0/. The repository asks that the
 
 - `examples/data/molecules/1grl.pdb` -- the Protein Data Bank entry 1GRL, a subunit of the
   bacterial chaperonin GroEL (4,186 atoms), as distributed in 1995. cvc::mol's tests read it.
-- `src/cvc/tests/data/texmol-goldens/blur/` -- TexMol's blur maps of it and the atoms TexMol's
+- `src/cvc/tests/data/texmol-goldens/blur/1grl*` -- TexMol's blur maps of it (the electron
+  density, the hydrophobicities, the table's charges, an explicit box) and the atoms TexMol's
   parser read from it (`tools/texmol-goldens`), for the blur's parity test.
+- `src/cvc/tests/data/texmol-goldens/ses/1grl*` -- TexMol's solvent-excluded surface field of it
+  (SkinRegion2), for `cvc::mol::ses`'s parity test.
 - `tools/volrover-goldens/inputs/secondary/1grl.pts` -- the isosurface of its blur map, and
   `src/cvc/tests/data/volrover-goldens/secondary/1grl.*`, what the legacy SecondaryStructures
   found on it, for the port's parity test.
@@ -1365,6 +1369,25 @@ Source: the Protein Data Bank, https://www.rcsb.org/structure/4HVP. Described in
 Schneider J, Sathyanarayana BK, Toth MV, Marshall GR, Clawson L, Selk L, Kent SBH, Wlodawer A
 (1989), "Structure of complex of synthetic HIV-1 protease with a substrate-based inhibitor at 2.3 Å
 resolution", Science 246: 1149-1152.
+
+License: the PDB archive's files are free of copyright restrictions, under CC0 1.0 Universal
+(public domain dedication), https://creativecommons.org/publicdomain/zero/1.0/. The wwPDB asks
+that users cite the structure's authors.
+
+## PDB entry 1PNX, chain N
+
+- `examples/data/molecules/1pnx_n.pqr` -- chain N of the Protein Data Bank entry 1PNX, a ribosome
+  structure, with hydrogens, partial charges and radii as PDB2PQR 1.0.2 wrote them (AMBER force
+  field). cvc::mol's blur tests read it.
+- `src/cvc/tests/data/texmol-goldens/blur/1pnx_n*` -- TexMol's blur maps of it (its charges, and
+  colours) and its atoms as TexMol held them (`tools/texmol-goldens`).
+- `src/cvc/tests/data/texmol-goldens/f2d/` -- points made from it, and the F2Dock input files
+  TexMol's F2DGenerator wrote from them (`tools/texmol-goldens`).
+
+Source: the Protein Data Bank, https://www.rcsb.org/structure/1PNX, as a PQR file from the CVC
+lab's ribosome data. The file's header asks that PDB2PQR be cited: Dolinsky TJ, Nielsen JE,
+McCammon JA, Baker NA (2004), "PDB2PQR: an automated pipeline for the setup, execution, and
+analysis of Poisson-Boltzmann electrostatics calculations", Nucleic Acids Research 32: W665-W667.
 
 License: the PDB archive's files are free of copyright restrictions, under CC0 1.0 Universal
 (public domain dedication), https://creativecommons.org/publicdomain/zero/1.0/. The wwPDB asks

@@ -577,7 +577,7 @@ jobs:
           if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] \
              && git cat-file -e "${base}^{commit}" 2>/dev/null; then
             if ! git diff --name-only "$base" HEAD -- src/ariadne_wasm \
-                   src/cvc/tests/ariadne_wasm_browser_test.cpp \
+                   src/cvc/tests/ariadne_wasm_browser_test.cpp                    src/cvc/tests/ariadne_saved_settings_web_test.cpp \
                    src/cvc/ariadne inc/cvc/ariadne src/cvc/state inc/cvc/state \
                    CMakeLists.txt src/cvc/CMakeLists.txt CMake cvcpkg/recipes/libcvc \
                    .github/workflows/ci.yml | grep -q .; then
@@ -636,7 +636,7 @@ jobs:
           # Without yaml-cpp no document loads, and every case that runs a guest skips.
           grep -q "Ariadne: .ari YAML loader ENABLED" configure.log \
             || { echo "::error::the wasm configure did not find yaml-cpp (the .ari loader is a stub)"; exit 1; }
-          cmake --build build-wasm --target ariadne_wasm_browser_test -j"$(nproc)"
+          cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test -j"$(nproc)"
 
       - name: Run the guests on the browser backend under node
         if: steps.paths.outputs.run == 'true'
@@ -644,6 +644,20 @@ jobs:
           node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
           "$node" --version
           "$node" build-wasm/bin/ariadne_wasm_browser_test.js --gtest_color=no
+
+      # docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16): the shell's settings in the page's localStorage,
+      # across a reload. A reload is two node processes on one --localstorage-file (node's Web
+      # Storage, 22.4 or later): the first keeps the settings, the second reads them back.
+      - name: The shell's settings across a reload (localStorage, under node)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          kept="$RUNNER_TEMP/saved-settings.localstorage"
+          rm -f "$kept"
+          web=(--experimental-webstorage "--localstorage-file=$kept")
+          test=build-wasm/bin/ariadne_saved_settings_web_test.js
+          "$node" "${web[@]}" "$test" --gtest_color=no             --gtest_filter='SavedSettingsWeb.TheStore*:SavedSettingsWeb.FirstLoad*'
+          "$node" "${web[@]}" "$test" --gtest_color=no --gtest_filter='SavedSettingsWeb.AReload*'
 
   # WebAssembly guests on WAMR (src/ariadne_wasm/wamr_runtime.cpp, ARIADNE_SCRIPTING_HOSTS.md G3):
   # the runtime of arix and ariglx where cvcpkg has no wasmtime (the BSDs and Haiku), forced on
@@ -1205,7 +1219,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: texmol-goldens
-          path: ${{ runner.temp }}/texmol-goldens/check
+          path: |
+            ${{ runner.temp }}/texmol-goldens/check
+            ${{ runner.temp }}/texmol-goldens/check-parser
+            ${{ runner.temp }}/texmol-goldens/check-ses
+            ${{ runner.temp }}/texmol-goldens/check-f2d
           if-no-files-found: ignore
 
   # ari in the browser (roadmap §16.4): the FTXUI terminal backend built for single-threaded wasm,
@@ -2696,6 +2714,11 @@ jobs:
   # cross-group points are required in all three legs: SAN_REQUIRED_S2B, appended as
   # SAN_REQUIRED_S1A is. The router protocol's model runs in CTest (its quick suite) and in
   # locks-deep.yml (its deep suite), under no sanitizer: it is Python.
+  #
+  # Threaded execution's Stage 3, S3d (Ariadne's parallel actions; S3.md section 5) adds no binary:
+  # its cases are in state_exec_router_test (RT-3, groups that are not islands) and
+  # ariadne_runtime_test (AR-5, PA-1..PA-6), which every leg runs already, and they are required in
+  # all three legs: SAN_REQUIRED_S3D, appended as SAN_REQUIRED_S1A is.
   sanitizers:
     name: sanitizers / ${{ matrix.name }}
     runs-on: ubuntu-24.04
@@ -2710,7 +2733,8 @@ jobs:
           # line for a point is its params ("t=8 prog=fib runs=1"). Stage 0's lines, the same in
           # both gcc legs, follow the locks phases'; "(" after a name keeps it from matching a
           # longer one. Stage 1a's are SAN_REQUIRED_S1A's, Stage 1b's SAN_REQUIRED_S1B's,
-          # Stage 2a's SAN_REQUIRED_S2A's and Stage 2b's SAN_REQUIRED_S2B's, in every leg. A leg
+          # Stage 2a's SAN_REQUIRED_S2A's, Stage 2b's SAN_REQUIRED_S2B's and Stage 3's S3d's
+          # SAN_REQUIRED_S3D's, in every leg. A leg
           # may also name its own C and C++ compilers (cc, cxx; the runner's gcc otherwise), C++
           # tests (cxx_tests, for SAN_CXX_TESTS), bench runs (bench, for SAN_BENCH) and how some
           # of its C++ tests run (cxx_runs, run.sh's SAN_CXX_RUNS, with SAN_CXX_RUNS_S2B's lines
@@ -2922,11 +2946,11 @@ jobs:
         net_engine_test ariadne_host_test param_table_test result_job_test job_intrinsics_test tet_complex_test
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test
-        tiler_test molecule_view_test
+        tiler_test molecule_view_test molecule_groups_test ses_test f2d_test
         tiler_legacy_test tiler_intrinsics_test segmentation_test segmentation_intrinsics_test
         gradient_vector_diffusion_test critical_points_test seed_generators_test
         volume_grid_test class_surfaces_test volume_grid_segment_test volume_grid_contours_test
-        volume_grid_contour_intrinsics_test
+        volume_grid_contour_intrinsics_test volume_filter_test
       # pycvc test scripts (bindings/pycvc/<name>).
       SAN_PY_TESTS: >-
         test_pycvc_exec.py test_pycvc_exec_async.py test_pycvc_exec_coro.py
@@ -3293,6 +3317,33 @@ jobs:
         mt.cross_group_msg: pattern=broadcast span=cross t=4 k=4 m=20 pump=fork_join
         mt.cross_group_msg: pattern=broadcast span=cross t=4 k=4 m=20 pump=continuous
       # ^ SAN_REQUIRED_S2B ends here (no comment line inside it).
+      # Stage 3's S3d required lines (the matrix's `required` format), the same in every leg: the
+      # router's non-island groups (RT-3), Ariadne's parallel actions on workers (AR-5), and its
+      # action groups' sandbox, teardown, moves, default and streams (PA-1..PA-6; S3.md section
+      # 4), with the review's cases: Quit, a sandboxed scope, host bodies apart from the
+      # document's steps, streams from two groups, idle(), a placement decided again
+      # (PA-7..PA-12), and the skeptic's: a family's bodies in order and nested on the caller
+      # (PA-13, PA-14), two blocked calls in a row on a worker (GR-11b). A case added to them adds
+      # its line.
+      SAN_REQUIRED_S3D: |
+        state_exec_router_test: OK ] Router.RT03_NonIslandGroups
+        ariadne_runtime_test: OK ] AriadneFrames.AR05_ParallelActions
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA01_ASandboxCannotKillAcrossGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA02_TeardownWithActionGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA03_AMoveRetiresTheActionGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA04_ZeroIsToday
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA05_SandboxRefusesSpawnIsolated
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA06_AStreamOpenedInAnActionGroup
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA07_QuitKillsAnActionInAnActionGroup
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA08_ASandboxedScopesActionStaysInTheDocumentsGroup
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA09_HostBodiesNeverRunBesideTheDocumentsSteps
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA10_StreamInfoAndCloseFromTwoActionGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA11_IdleSeesAMessageBetweenGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA12_ASecondDecisionDoesNotStrandAPlacedAction
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA13_ACallThatCannotParkRunsAfterItsGroupsQueuedBodies
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA14_AProxiedCallInsideACallersBodyRunsInline
+        state_exec_groups_test: OK ] Groups.GR11b_TwoBlockedProxiedCallsInARowOnAWorker
+      # ^ SAN_REQUIRED_S3D ends here (no comment line inside it).
       # The connection engine's (cvc/net/net_engine.h, ARIADNE_NET_ENGINE.md N1, N3) required
       # lines, in every leg: its I/O threads take commands from the test's thread and post events
       # back, so its ordering, group, backpressure, stop and fan-out cases (300 receivers under
@@ -3421,6 +3472,7 @@ jobs:
             ${{ env.SAN_REQUIRED_S1B }}
             ${{ env.SAN_REQUIRED_S2A }}
             ${{ env.SAN_REQUIRED_S2B }}
+            ${{ env.SAN_REQUIRED_S3D }}
             ${{ env.SAN_REQUIRED_NET }}
         run: bash .github/sanitizers/run.sh "${{ matrix.name }}"
 
