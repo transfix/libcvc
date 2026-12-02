@@ -10813,7 +10813,10 @@ the real shell opens a signed archive from a localhost https server when the tes
 in a feed with ImGui's pointer (ARIADNE_SHELL.md 4.12, SH15), and the opened application's
 scene window is compared with `golden/shell_remote.png`, its work area only (its title carries
 the server's port). It writes its `.actual` and `.diff` PNGs beside this test's, and refuses to
-write a reference golden from anything but llvmpipe; `CVC_GOLDEN_VARIANT` works as here.
+write a reference golden from anything but llvmpipe; `CVC_GOLDEN_VARIANT` works as here. macOS
+compares with `golden/shell_remote.macos.png`, the package-macos jobs' own render (Apple Software
+Renderer, 2026-12-02): against the llvmpipe golden it had 139 pixels beyond 40, all on the
+silhouettes of the sun and the planets.
 
 The test skips in a build without ImGui (`CVC_ENABLE_IMGUI`) or the YAML loader, without a GL
 that rasterises, or where ImGui's GL backend cannot start on VTK's context (VTK's EGL fallback

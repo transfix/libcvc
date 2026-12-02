@@ -17,6 +17,8 @@
 //   CVC_UPDATE_GOLDEN=1    write the golden instead of comparing (the reference one only under
 //                          llvmpipe: GALLIUM_DRIVER=llvmpipe, Mesa's opengl32 beside the test)
 //   CVC_GOLDEN_VARIANT=v   compare with (or write) shell_remote.v.png where one exists
+//                          (default "macos" on Apple: shell_remote.macos.png, the package-macos
+//                          jobs' render, whose shapes' edges land a pixel apart from llvmpipe's)
 //
 // On a failed comparison <output dir>/shell_remote.actual.png and .diff.png are written. Skips
 // (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1; and where libcvc has no HTTP
