@@ -1,0 +1,18 @@
+{
+  "library": "TexMol PDBParser + Blurmaps GOABlur (electron density, with colour, van der Waals radii)",
+  "texmol": "ed20eae784283a6c1f2730d0d249dc801d0c38f8",
+  "case": "1pnx_n_colors",
+  "input": "examples/data/molecules/1pnx_n.pqr",
+  "input_sha256": "fdcebc7908791039025dead9329bd6c221a8a1747e1e3e9b7e833ad2b12cfd5c",
+  "resolution": 1.5,
+  "blobbiness": -2.3442,
+  "arguments": [
+    "--colors"
+  ],
+  "density_sha256": "70aa4f9873a1af288af29bf05e3ecccb32940694e85bc92f6ceac24410a9ec94",
+  "grid_sha256": "4d27f1b91a430d723dc24ac49d9fe9171bc81dd1d5da1075d6050ff8b2300485",
+  "atoms_sha256": "372cb9b84578240bc50c3210b89a0dadcb7d9fdadd9997de254abd861acf1a15",
+  "made_by": "tools/texmol-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-10, Python 3.11.13",
+  "colors_sha256": "0f33e0733ae5e50dcdfc9a3ee8f33dbd899944a5e9cf953be18912a14452ab03"
+}

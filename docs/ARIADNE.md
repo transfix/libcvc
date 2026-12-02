@@ -213,7 +213,8 @@ Fire-once handlers (`on:` on a button, a menu item's program, or a bound widget'
 after each committed write: a checkbox or menu tick, a combo or radio pick, a slider's drag end
 or key step, a text field's Enter, a colour edit) and the resident
 handlers (`on_tick` / `on_key` / `on_pointer`) run in the action lane, on the
-**app-wide scheduler** (`app.exec_scheduler()`, or an isolated document's own group, §2.5),
+**app-wide scheduler** (`app.exec_scheduler()`, or an isolated document's own group and, for
+fire-once handlers, its action groups, §2.5),
 **off** the render walk, inside `Runtime::drain()`
 ([`ariadne.cpp`](../src/cvc/ariadne/ariadne.cpp)): its first half, `drain_begin()`, submits
 them, and its second, `drain_end()`, pumps the scheduler a slice and sweeps (§9.1).
@@ -439,7 +440,8 @@ functions; §9.1). Otherwise the pool's workers may pump it.
   resumes only its owner's processes ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.5). A
   `kill`, `pause` or `resume` of one of its own processes in another group (a sliced task in group
   0, for an isolated document) is passed there and returns `#t` for "requested"; another
-  document's pid gives `#f`, as an unknown one does.
+  document's pid gives `#f`, as an unknown one does, and so does a sandboxed program's for any pid
+  its own scheduler does not have (§10.3, "The sandbox").
 - When a worker pumps it, an action that calls a verb the host must run itself (`quit`, the
   `data-*` verbs, `open-url`, the room and chat verbs) parks at the call and resumes at the next
   frame, so it completes a frame later. `(has? ...)` there answers from what the frame's start saw.
@@ -460,6 +462,41 @@ something of it runs, the document stays where it is, at the latest until its ne
 the pool's workers may pump, a host verb that must run on the host thread is unknown to its
 programs (a `NameError`) meanwhile, and the app's log says so once. A host registers before
 `load()`, or before the first frame, to avoid that.
+
+**Parallel actions (`parallel_actions`).** The app tree's `ariadne.exec.parallel_actions: k` gives
+an isolated document whose group is `any` k action groups beside its own, where its fire-once
+programs run (`on:` handlers, key bindings' programs, a host's `Runtime::run_program`;
+[STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.12; threaded Stage 3, S3d). It is read as
+`isolate_documents` is, when the document is placed: a whole number from 1 to 64 (a larger one, of
+any size, counts as 64); 0, the default, unset or anything else gives none, and the document runs as
+above. A document in group 0 or in a `host` group gets none at any setting, so no arigl document
+does. A changed value takes effect at the next placement decision ("When it moves", above) and
+moves the document, as any placement change does. `Runtime::action_groups()` lists them.
+- A fire-once program of the document's own scope or of a `load:`ed include goes to the action
+  group with the fewest live actions (the first on a tie), so with the pool's workers one frame's
+  actions step on several threads, even for a host with one document. Everything else stays in
+  the document's group: a `mounts:` entry's actions, a sandboxed principal's, the residents, the
+  mount ticks and the programs `Runtime::start_process` starts. A child an action spawns or forks
+  runs in the action's group. What "What changes for a document in its own group" says holds in
+  its action groups too. A host verb's body (`host_proxied`) runs on the frame's thread only while
+  none of the document's groups is stepping, so it never runs beside the document's other actions:
+  the document's group and its action groups are one host family (STATE_EXEC_THREADED.md 4.9).
+- They are made and retired with the document's group. A move kills and reaps in each of them,
+  the streams an action opened in one follow the document, and they are set aside with the old
+  group until their async calls end. Teardown kills the Runtime's processes in every group first
+  (the pool's `kill_owner`), then reaps each group, and destroys the action groups before the
+  document's. That `kill_owner` reaches group 0 too: a process of the Runtime's there, such as a
+  sliced job an action started (`(<op>-start ...)`), ends with the document when it has action
+  groups, where without them it runs on.
+- **What it costs.** One frame's state writes from different actions land in no fixed order
+  ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 5 item 15). A message an action sends on one of
+  the document's channels goes to the document's group, its home, and arrives at that group's next
+  drain, possibly a frame later, and one between two actions (or from a fork to its parent) on
+  such a channel takes two hops. `(msg-pending)` of a document channel gives 0 in an action group.
+  `(ps)` and `(inspect)` see only the group they run in, so a resident's `(ps)` (the `processes`
+  component's, §6.5) misses the action groups' processes until `ps` merges groups (threaded Stage
+  2's S2c), and `(set-priority)` and `(get-priority)` of a pid in another of the document's groups
+  give `#f` and nil. Each idle action group costs one check per frame pump.
 
 **Limits.** An `AriApp` (or any Ariadne host) and a pycvc `ExecPool.run_all` on one app run on one
 thread: both drive group 0, and the Runtime submits programs to group 0 and kills them there
@@ -1024,6 +1061,9 @@ than `min_libcvc`, the load **fails with no tree** (major.minor.patch compare, i
 fragment pulled in by `load:` carries its own `meta` and is gated independently
 (`read_fragment`), as a document opened in a `mounts:` slot (§6.8) is: a `load:` fragment too
 new for this build warns and is an empty group, and a `mounts:` entry is refused when it opens.
+`schema` is the `.ari` schema version the document is written to (default 1,
+`kAriSchemaVersion`); one this build does not have is refused at the same point, the same way
+(§14.1).
 
 ```yaml
 meta:
@@ -1388,7 +1428,9 @@ built-ins have no field for, `{ state: <key> }` or `{ stream: <token> }`, as wri
 edits live. A document that cannot run without a custom type says so
 in `customs:` (`- node: mesh_lab` with `required: true`), and a host that checks
 (`verify_scene_customs`, as `ariadne_hello` does) refuses it up front on a build that
-lacks the type.
+lacks the type. Each of these types has its entry in the `.ari` schema, `n_<type>`, which lists
+its own keys, so a misspelt key on a `water` node is found as on a built-in one; a host's own
+type can have one too (§14.5).
 
 **Primitives.** Besides `source: { plane: { size } }` and `source: { heightfield: {...} }`,
 a geometry node can draw `source: { box: { size: [x, y, z] } }` (or `{ box: <edge> }`), a
@@ -3010,8 +3052,14 @@ scene:
     point an avatar's only, and an untagged point serves avatars too; a point tagged with a
     vehicle is never an avatar's. The relay's holon (`holon::set_avatar_spawns`, which arisrv
     calls with the document's spawns: the room itself carries none) starts each joiner at one by
-    the same policies (`nearest_free`: no other avatar within 1.5 m), facing its heading; with
-    none, on the 4 m ring round the origin. Either way its feet go on the first static surface
+    the same policies (`nearest_free`: no other avatar within 1.5 m), facing its heading. A world
+    with none for it (a captured city such as Austin, most generated worlds) gets eight read off
+    its ground (`open_ground_spawn_points` over the world's navigation grid, made again when the
+    ground changes): the open, dry, gentle spots nearest the middle (the origin, or the grid's
+    centre when the origin is off it), 2 m clear of buildings, 4 m apart, each where a ray down
+    lands on a ground body (a terrain, not a roof or a tree), taken first free, nearest first.
+    Only before there is any ground (a city still loading) does the 4 m ring round the origin
+    serve. Either way its feet go on the first static surface
     straight down (`holon::ground_at`: a terrain, a building, a floor, never something that
     moves), so a joiner on a generated world or a city stands on it. One with no ground beneath
     it comes back once `respawn_depth` (10 m) below where it last stood, or below
@@ -3667,6 +3715,24 @@ scene:
   `atom`, `serial`, `name`, `element`, `residue`, `residue_seq`, `chain`, `model`, `b_factor`,
   `hetero` and `structure`; a pick on its sticks or cartoon names the atom nearest the point
   (`cvcgl_molecule_pick`).
+- **Programs** ([`molecule_intrinsics.h`](../inc/cvc/mol/molecule_intrinsics.h), installed by
+  `register_cvcgl_extensions`): `(mol.info m)` a dict of what the molecule holds (`id`, `title`,
+  `atoms`, `models`, `chains`, `residues`, `helices`, `sheets`, `turns`, `hetero`, `bounds`);
+  `(mol.torsions m)` a dict a residue (`chain`, `seq`, `insertion`, `residue`, `kind`, and its
+  angles in radians, nil where undefined); `(mol.blur m [params])` its density, a volume to
+  `data-put` (`function`: `electron_density`, `atom_hydrophobicity`, `residue_hydrophobicity` or
+  `charge`; `box`); `(mol.colored-blur m params)` the density with `red`, `green` and `blue`
+  volumes, each point the colour of the atom giving it the most (`color_by`: a colour scheme);
+  `(mol.ses m [params])` the solvent-excluded surface's distance field, a volume whose isosurface
+  at `probe_radius` is the SES (TexMol's SkinRegion2); `(mol.f2d m points [params])` F2Dock's
+  input for the molecule and its points, in memory: a dict of `f2d` (the records and their kinds,
+  which `data-save` writes as `.f2d`), `molecule` (the records, which it writes as a PQR) and the
+  counts `records`, `interior`, `exterior` and `skin`. The points are a data object (a `data:`
+  entry `as: f2d_points`, TexMol's `.xyz`) or a list of `("I" x y z)` and `("E" x y z)`
+  (`role`: `receptor` or `ligand`; `skin_radius`); `(mol.view m [params])` the view's meshes
+  (`spheres`, `sticks`, `cartoon`) and its counts. The last five are jobs with the `-async` and
+  `-start` forms. `m` is a data object or the
+  state path of one: `data.grl.molecule`, or a molecule node's `molecule`.
 
 The `molecule` golden draws 1GRL's cartoon in the main view and its ball-and-stick in a viewport,
 from one copy of the molecule.
@@ -5006,7 +5072,9 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 | `point_classes` | `classes`: a `cvc::point_classes` from a `.vgr` (VolumeGridRover's point classes; the default for `.vgr`), its point count as the value |
 | `volume_grid_session` | `session`: a `cvc::volume_grid_session` from a session's JSON (`as:` names it: `.json` alone is `json`) |
 | `contours` | `contours`: a `cvc::contour_stack` from any contour format the app reads (the default for `.ser`, `.contour` and `.cvcc`), its polygon count as the value; a Reconstruct series' section files come from its archive or the page's preload |
-| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read, with the readers' defaults; its atom count as the value. A file with no atoms fails the load |
+| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A file with no atoms fails the load |
+| `f2d` | `f2d`: a `cvc::mol::f2d_molecule` ([`f2d_io.h`](../inc/cvc/mol/f2d_io.h)), F2Dock's input records and their kinds, from a `.f2d` (the default for it) or any format the app's F2D handlers read; its record count as the value. A file with no records fails the load |
+| `f2d_points` | `points`: a `cvc::mol::f2d_points` from TexMol's points file (SkinGenerator's `.xyz`; `as:` names it, since `.xyz` alone is `bytes`), its point count as the value |
 
 A host adds its own with `register_data_decoder`.
 
@@ -5018,7 +5086,8 @@ as `geometry`: `params: { mesh: stanford.bunny, triangles: 4000, fit: { height: 
 `triangles` decimating it with `cvc::simplify`, so a document has a mesh, or a point set, on the
 state tree without a file of its own). A generator that writes its outputs itself and makes no files
 runs no decoder. A host adds its own with
-`register_data_generator`.
+`register_data_generator`. The schema checks the bundled generators' `params:`, and a host's
+when it registers their schema (§14.5).
 
 **Saving.** The app saves data as it loads them: `(data-save PATH FILE [AS])` (below), or a host's
 `data_save`, encodes what the state key PATH holds on its data channel and writes it as FILE.
@@ -5031,6 +5100,9 @@ runs no decoder. A host adds its own with
 | `point_classes` | `cvc::point_classes` as a `.vgr` |
 | `volume_grid_session` | a `cvc::volume_grid_session` as its JSON |
 | `contours` | a `cvc::contour_stack` in a one-file format, by FILE's extension: `.cvcc`, `.contour` or `.pcd` (a `.ser` or `.config` writes files beside it, and is refused) |
+| `molecule` | a `cvc::mol::molecule` by FILE's extension: `.pdb` (or `.ent`, `.pdb1`), `.pqr`, `.xyzr` or TexMol's `.pts` |
+| `f2d` | a `cvc::mol::f2d_molecule` as F2Dock's `.f2d`, as TexMol's F2DGenerator wrote it |
+| `f2d_points` | a `cvc::mol::f2d_points` as TexMol's points file |
 
 A relative FILE is the document's directory's. A document whose directory is a URL (an `https://`
 one) writes no file. In a browser the file downloads under its name instead. A host adds encoders
@@ -5071,6 +5143,9 @@ transfer function is seeded once its first volume arrives, since its `isosurface
 that volume's range.
 [`volume_shared.ari`](../examples/ariadne/documents/volume_shared.ari) shows the bunny in a volren
 and a grid, and smooths it with `volume.filter`.
+[`volume_filters.ari`](../examples/ariadne/documents/volume_filters.ari) runs VolumeRover2's four
+filters (bilateral, contrast enhancement, anisotropic diffusion, GDTV: `volume.filter`'s `filter`)
+on a CT through the `volume_filters` component (§6.5), and puts each result back with `data-put`.
 
 **Region and water (`region:`, `water_level:`).** On a data node with `body:` (and on a
 `generated_world` node, for `region:`), two props shape the world the physics and the navigator
@@ -5550,7 +5625,10 @@ scene:
   depth, is not expanded, with a warning, and so is a name no prototype has. Each `use:` is a
   level of the document's nesting, and so is each node (§6.7): a scene nests at most 256 levels.
 - **The schema** (§14) checks a using node as it is written, its `use:` and `args:` with its other
-  keys, and a prototype only for its `args:`: its values may hold tokens its instances fill in.
+  keys. A prototype's values may hold tokens its instances fill in, so where it is declared only
+  its `args:` are checked; each expansion is checked as a node, its args filled in (once for each
+  set of args, its problems placed in the prototype, with the context `use <prototype>`), and
+  `validate_*` checks each prototype with the args it declares.
 
 **Scenes.** `scenes:` declares scenes of their own beside the document's `scene:`. Each entry takes
 the keys `scene:` does: nodes, lights, shadows, background, chrome, cameras. A viewport shows one
@@ -7156,6 +7234,7 @@ copy (a libcvc checkout's `src/cvc/ariadne`). Each binds state keys a C++ object
 | `transfer_function`, `transfer_function_editor` | any node's `transfer_function` model (args `node`, `id`): the ColorTable2 editor with histogram / contour spectrum / contour tree layers — see [`TRANSFER_FUNCTIONS.md`](TRANSFER_FUNCTIONS.md) |
 | `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
+| `volume_filters` (`volume/volume_filters.ari`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) and VolumeRover2's four filters on it as a `volume.filter-start` job (§5.17): bilateral, contrast enhancement, anisotropic diffusion and GDTV, each with only its own parameters shown (`volume_filter_params`' keys under arg `keys`, default `volume_filters`), Run, Stop, Apply (the result put back with `data-put`, so every view of the dataset redraws), Original (`data-reload`), and a progress bar naming the filter's pass. Its functions come with the import: call `(volume-filters-step KEYS DATA)` from `on_tick` to apply each result once its job ends (`KEYS.apply`, the *Apply when done* box). Demo: `volume_filters.ari` |
 | `chat`, `chat_panel` | a room's chat and direct messages through the chat verbs (args `id`, `title`, `room`); its functions come with the import: call `(chat-ui-step ID ROOM)` from `on_tick` (§5.16) |
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
 | `processes` | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10): the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, steps, what it waits on, memory, and a Kill button (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5) |
@@ -9807,8 +9886,12 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   *Opening documents from files and the network*); a mount inside a sandboxed document gets no
   verb that document lacks.
 - **Processes.** `(ps)` and `(inspect)` show only the processes under its own scope; `(kill)`,
-  `(pause)` and `(resume)` of another's raise. At most 64 of its processes may be live at once
-  (`(spawn)` and `(fork)` past it raise).
+  `(pause)` and `(resume)` of another's raise, and of a pid its own scheduler does not have give
+  `#f`, as an unknown pid does, whatever `parallel_actions` says (before threaded Stage 3's S3d,
+  one in another group of the document's owner was passed there, §2.5). At most 64 of its
+  processes may be live at once (`(spawn)` and `(fork)` past it raise). `(spawn-isolated)`, whose
+  child would run in another group, outside that cap, raises a `PermissionError`
+  ("spawn-isolated: not allowed in a sandbox"), and `(has? "spawn-isolated")` is false.
 - **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
   only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
   key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`
@@ -10546,6 +10629,10 @@ A capture is made repeatable by:
   document's own program started (`(<op>-start ...)`, a sliced task with no node to probe) is
   work in flight too, while `cvc::sliced_jobs_running` counts it: the material_classes golden
   waits for its classifier so;
+- where the document has work no node knows of (a DSL job it started with a `-start` form, a
+  dataset it waits on first), the same, for as long as its own `golden.wait` key is `1`: it sets
+  the key in `init:` and clears it in `on_tick:` once the result is shown. The volume_filters
+  golden waits for its filter job this way;
 - where the scene has `volren` nodes, more frames until each shows a finished raycast.
 
 The test then renders one more frame and requires it to be identical, so a UI that is still
@@ -10799,9 +10886,13 @@ What the schema holds a document to:
 - **Every map is closed.** A key it does not list is an error: a misspelt key (`bnd:`), a
   misspelt widget type (`slider_itn:`), a key on the wrong widget (a `commit:` on a button), a
   misspelt block (`widnows:`). Three things stay open: a key that starts with `x-`, anywhere,
-  which is the author's or a tool's own; a custom widget's keys (`type: gauge`) and a custom
-  scene node's (`type: forest_trees`), which are their handler's; and a top-level block an app
-  registered (`register_ari_block`) or the document declares in `customs:`.
+  which is the author's or a tool's own; the own keys of a custom widget or scene node type the
+  schema has no entry for (`type: gauge`), which are its handler's; and a top-level block an app
+  registered (`register_ari_block`) or the document declares in `customs:`. The custom types
+  libcvc bundles have their entries and are closed as the built-in ones are: cvcGL's scene node
+  types (`type: water`, `type: generated_world`, ..., §5.4) as `n_<type>`, and its widget types
+  (`type: viewport`, `type: stream_view`, ...) as `w_<type>`. A host gives its own types and
+  blocks entries with `register_custom_schema` (§14.5).
 - **Every value has its type**: a number where the loader reads one, one of the values an enum
   key takes (`commit: live | release`), a colour in one of the forms §5.26 lists, `[x, y, z]`
   for a position.
@@ -10810,8 +10901,14 @@ What the schema holds a document to:
   keys that are not such a pair are an error: in `{button: Go, text: x}` the text wins, and the
   `button:` is an unknown key.
 - **What it cannot see**: inside a program (`on:`, `init:`, `visible_when:`, ...) it checks
-  only that it is text, and a `bind:` the same; a custom type's own keys not at all. The loader
-  and the runtime check the rest (a program that does not parse, a state key no one writes).
+  only that it is text, and a `bind:` the same; the own keys of a custom type without an entry
+  not at all. The loader and the runtime check the rest (a program that does not parse, a state
+  key no one writes).
+
+The schema is version 1, its file `ari.v1.schema.json`. A document says which version it is
+written to with `meta: { schema: 1 }` (none written is 1); a build refuses to load one written to
+a version it does not have (`kAriSchemaVersion`), as it does a too-new `min_libcvc` (§5.2),
+since it cannot check it.
 
 Flags take every spelling the loader reads (`true`/`false`, `yes`/`no`, `on`/`off`, `1`/`0`).
 A value written in YAML as `1.5` is a number, and `"1.5"` too: the schema types scalars as the
@@ -10828,7 +10925,10 @@ A build with the validator (json-schema-validator over nlohmann-json; `have_json
 - each library it `import:`s, and each fragment it `load:`s (after the mount's `args:`);
 - each `include:` expansion, as a widget, after its args are substituted and its slots filled.
   A problem there is reported in the unit's own file and line, with the context
-  `include <unit>`.
+  `include <unit>`;
+- each `use:` expansion, as a scene node: the prototype with its args filled in (and the using
+  node's `type:`, when it gives one), once for each set of args. A problem there is reported at
+  the prototype's line, with the context `use <prototype>`.
 
 Each of these is checked down to `kMaxSchemaDepth` levels of YAML, 128 (§6.7). One that goes
 deeper is not checked, and its one issue, at its first value past that depth, says so.
@@ -10839,8 +10939,9 @@ lenient, and a host decides how strict to be. `ari test` fails a document that w
 tested document is a valid one.
 
 `validate_string(app, yaml)` and `validate_file(app, path)` check a document without loading
-it: its structure, and each of its own `units:` instantiated with the args it declares (a
-`{name}` token only an include site fills is not checked). They resolve nothing.
+it: its structure, each of its own `units:` instantiated with the args it declares, and each of
+its `prototypes:` likewise, as a node (a `{name}` token only an include site or a `use:` fills is
+not checked). They resolve nothing.
 
 A build without the validator checks nothing: `validate_*` say so (`checked` is false) and
 loads report no schema issues. CI's libcvc lanes fail when their configure did not find it.
@@ -10885,6 +10986,7 @@ In `--json` its place is `load_error_source`, `load_error_line` and `load_error_
 The load is the host's: `ari validate` checks against `ari`'s own registrations (its blocks,
 the `cvc://` component library, `--component-path`). A document for arigl may name widget types
 `ari` does not have (`viewport`); the load warns about them, and the document is still valid.
+Their keys are checked all the same: the schema has the entries of the types libcvc bundles.
 The exit code is 0 when every document is valid, 1 for a schema problem, 2 when a load fails
 (or warns, with `--strict`) or on a usage error, 3 when the YAML does not parse, and 4 when this
 `ari` was built without the validator.
@@ -10905,3 +11007,54 @@ keys and takes the shared ones by the one pattern every type carries
 the loader's order, and its entry in `typed_widget` (`EveryBuiltinWidgetTypeHasItsSchema`).
 A new top-level block also needs its entry in [`ARIADNE_SPEC.md`](ARIADNE_SPEC.md) §8, saying
 what it means and when it acts (`AriSpec.EveryTopLevelBlockHasItsEntry`).
+
+A custom type libcvc bundles has its entry in the same shape. A scene node type cvcGL registers
+(`register_scene_node_type`) is `n_<type>`: its own keys, the shared ones by reference to
+`node_custom` and by the one pattern of their names, and `x-`
+(`EveryCustomTypeEntryIsDispatchedToAndTakesTheSharedKeys`), with its case in `node_typed`. A
+bundled custom widget type is `w_<type>`, with its case in `custom_widget`. A new node type in
+cvcGL without its entry fails `cvcgl_ariadne_schema`, and a new key on one fails
+`EveryShippedDocumentIsValid` once a shipped document uses it, as a built-in's does.
+
+### 14.5 Custom types' schemas
+
+A host that adds a widget type, a scene node type, a top-level block or a data generator can
+describe its keys too, so a mistake on it is found as one on a built-in is:
+
+```cpp
+namespace ari = cvc::ariadne;
+ari::register_widget_type(app, "gauge", emit_gauge);
+ari::register_custom_schema(app, ari::CustomSchemaKind::Widget, "gauge", R"({
+  "description": "type: gauge: a dial that shows a state value.",
+  "properties": {
+    "bind": {"$ref": "#/$defs/string"},
+    "max": {"type": "number", "description": "The value at full scale (default 1)."},
+    "needle": {"$ref": "#/$defs/color"}
+  }
+})");
+```
+
+- **A widget or node type**: `properties` lists the type's own keys. The shared ones (a widget's
+  `id:`, `title:`, `visible_when:`, ...; a node's `transform:`, `source:`, `material:`, ...) and
+  `x-` keys are added, and the map is closed as a built-in type's is, unless the schema says
+  `"additionalProperties": true`. A widget's `bind:`, `on:`, `children:`, `items:` and
+  `context_menu:` are its own keys here: list the ones it takes. The schema may use the `.ari`
+  schema's definitions (`#/$defs/flag`, `#/$defs/vec3`, `#/$defs/program`, ...) and keeps to its
+  subset (§14.4).
+- **A data generator** (`CustomSchemaKind::Generator`, `register_data_generator`): `properties`
+  are the `params:` a `data:` entry with `generate: <name>` takes, with `x-` keys, closed as a
+  type's are. The bundled ones have theirs (`p_generated_world`, `p_sdf`, `p_mesh`, which
+  `data_generate` dispatches to); any other generator's params stay open.
+- **A block**: the schema is the whole block's, used as it is; close its maps yourself.
+- A schema for a type or generator libcvc bundles (`viewport`, `water`, `sdf`, ...) replaces the
+  bundled entry: a host that replaces the handler, realizer or generator describes the keys its
+  own one reads.
+- It is the app's: another app's checks do not see it. The app's schema is compiled at its first
+  check and again after each registration, so register at start-up, beside the type.
+  `ari_schema_json(app)` is the schema the app checks with, its entries merged in: what to give
+  an editor for that host's documents.
+- `register_custom_schema` refuses, and says why, a schema that is not a JSON object, a
+  `properties` that is not one, a name with a character other than a letter, digit, `_`, `-` or
+  `.`, and a built-in type or block. A schema that parses but does not compile makes each of the
+  app's checks report that the `.ari` schema does not compile, with the validator's reason. A
+  build without the validator keeps the schema and checks nothing.

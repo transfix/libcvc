@@ -11,12 +11,13 @@ contain, and what a reader does with it. It has two halves.
 [ARIADNE.md](ARIADNE.md) is the guide. It explains, shows examples and names the code; it is
 informative. Where it and this file disagree, this file is right and the guide has a defect.
 
-**Status: describes libcvc 4.0.10 as of transfix/libcvc#1609.** It covers the document as a whole:
-its text (§2), its version gate (§3), loading (§4), starting (§5), frames (§6), programs and state
-paths (§7), and every top-level block (§8). The scene's node semantics, the widget types and
-the DSL's built-ins are not written here yet (§10); for those the guide is the reference. Where
-libcvc does not do what this file says, §9 lists the difference. `ariadne_schema_test` checks
-that §8 has one entry for each top-level key the schema allows, and none for any other.
+**Status: describes libcvc 4.0.12.** Part 1 covers the document as a whole: its text (§2), its
+version gate (§3), loading (§4), starting (§5), frames (§6), programs and state paths (§7), and
+every top-level block (§8). Part 2 covers what the blocks hold: the scene (§9), the widgets (§10)
+and the built-ins a program calls (§11). Where libcvc does not do what this file says, §12 lists
+the difference; §13 lists what is not specified yet. `ariadne_schema_test` checks that §8 has one
+entry for each top-level key the schema allows, §9 one for each scene node type it has an entry
+for, and §10 one for each widget type it has an entry for, and none for any other.
 
 ## Contents
 
@@ -28,8 +29,11 @@ that §8 has one entry for each top-level key the schema allows, and none for an
 6. [Frames](#6-frames)
 7. [Programs and state paths](#7-programs-and-state-paths)
 8. [Top-level blocks](#8-top-level-blocks)
-9. [Where libcvc 4.0.10 differs](#9-where-libcvc-4010-differs)
-10. [Not yet specified](#10-not-yet-specified)
+9. [The scene](#9-the-scene)
+10. [Widgets](#10-widgets)
+11. [Built-ins](#11-built-ins)
+12. [Where libcvc 4.0.12 differs](#12-where-libcvc-4012-differs)
+13. [Not yet specified](#13-not-yet-specified)
 
 ## 1. Conformance
 
@@ -134,6 +138,12 @@ is an empty group, and a `mounts:` entry is refused when it opens. Libraries are
 In this version of the format `min_libcvc` selects no behaviour. It is only the gate: no key
 means something different because of it.
 
+`meta.schema` is the version of the `.ari` schema the document is written to: 1, this file's,
+when none is written. A reader MUST refuse a document written to a version it does not have, at
+the same point as the `min_libcvc` gate and with the same consequences for a fragment, since it
+cannot check it. This version of the format has only version 1; a later version may give keys a
+new meaning, and the document says which it means by `meta.schema`.
+
 ## 4. Loading
 
 ### 4.1 The order of loading
@@ -141,7 +151,8 @@ means something different because of it.
 A reader loads a document in these steps. A refused step ends the load.
 
 1. **Read and parse** the file (§2.1). A YAML error refuses.
-2. **The version gate** (§3). A document too new refuses.
+2. **The version gate** (§3). A document too new, or written to a schema version the reader
+   does not have, refuses.
 3. **The schema check** of the document (§4.2).
 4. **`customs:`.** A required custom type or block the reader lacks refuses; an optional one warns.
 5. **`channels:`, `lint:` and `args:`.** A malformed `args:` refuses.
@@ -188,8 +199,8 @@ says so when asked to validate.
 A load is refused for:
 
 - a YAML error in the document (§2.1);
-- a `min_libcvc` newer than the reader (§3);
-- a required `customs:` entry the reader lacks;
+- a `min_libcvc` newer than the reader, or a `meta.schema` version it does not have (§3);
+- a required `customs:` widget type or block the reader lacks (a node type: §9.6);
 - a malformed `args:`;
 - a widget tree or scene past the nesting limit (§4.5);
 - a channel violation under `lint: {channels: strict}`;
@@ -232,6 +243,9 @@ text. The guide's §6 explains each with examples.
   `[A-Za-z0-9_]` replaced. A second mount with the same id at the same level gets `_2`, a third
   `_3`, and the reader warns. The mount's scope is `includes.<id>`, under the scope it stands in
   (§7.2).
+- `{i}` and `{key}` in `as:` are kept as written, for a repeated mount's instances to fill in
+  (§7.2). `{key}` without `repeat: {children: ...}`, or `{i}` without any `repeat:`, warns and is
+  taken literally, as `_key_` or `_i_`.
 - A fragment that mounts itself, directly or not, warns and is an empty group. Mounts nest at
   most 32 deep, and a document mounts at most 256 fragments. Past either warns, and the mount is
   an empty group.
@@ -299,8 +313,9 @@ When a host runs a loaded document, it does these steps in order.
    reader warns and the document goes on.
 7. The resident handlers (`on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`) are started, and
    the channel policy (`channels:`) is installed.
-8. The scene is realized, on a host that draws scenes. A host that does not warns that the scene
-   is ignored.
+8. The scene is realized, on a host that draws scenes (§9). A host that does not draws nothing of
+   it but MAY run its physics world on the scene clock (§9.11); it warns that the scene is ignored
+   when it runs neither.
 9. The widget tree is handed to the next frame.
 
 Every step after the first sees the document's `args:`, so a seed, a data entry or `init:` may use
@@ -376,7 +391,16 @@ hole's target) resolves against the scope it is written in:
 - **A mount's scope** is its `includes.<id>` resolved against the scope the mount stands in
   (§4.4). The mount's own keys are evaluated in the outer scope; everything in the fragment, in
   the mount's.
-- **A repeated mount** (`repeat:`) gets `.<i>` after its scope, so each instance has its own.
+- **A repeated mount** (`repeat:`, §10.2) gets its instance's key after its scope, so each
+  instance has its own: `.<i>` under a count, and `.<name>`, the child's name, under
+  `repeat: {children: KEY}`. A character of the name other than a letter, a digit, `_` or `-` is
+  `_` there, so a name is always one segment. An `as:` holding `{i}` or `{key}` gives the scope
+  with them filled in instead: `as: "{key}"` mounts each child at `includes.<name>`.
+- **A mount repeated over a key's children** is its child, not a place. A child added or taken out
+  leaves the other instances' scopes, and so their state, `init:` and residents, as they were. A
+  child taken out has its resident stopped and its instance freed; its state stays under its
+  scope. If the child comes back, the instance is made again over that state, and its `init:` is
+  not run again.
 
 ### 7.3 Confinement and holes
 
@@ -420,16 +444,20 @@ Programs run in one of two lanes.
   `or`, `let`, `while`, `for`, `lambda`, `defun`, `set`, `return`, `quote`, `yield`, `break`.
 - Each expression runs under a budget: by default 100,000 steps and 5 ms, and all of a frame's
   together 30 ms.
-- An expression that fails makes its widget fail safe: a failed `visible_when:` hides, a failed
-  `enabled_when:` disables, and a failed value keeps its last good value. The reader warns once
-  per expression. An expression skipped because the frame's budget ran out keeps its last good
-  value without a warning.
+- An expression that fails makes its widget fail safe, and the reader warns once per expression:
+  a failed `visible_when:` hides, a failed `enabled_when:` disables, a failed text or `options:`
+  is empty, a failed `color:` is the default colour, and a failed `repeat:` count keeps the last
+  count it gave (0 before any). A `tooltip:`, a `badge:`, an action menu item's label, a tray
+  icon's badge or a heatmap's tooltip that fails shows as written, without a warning: such text is
+  more likely meant literally than a broken expression. An expression skipped because the frame's
+  budget ran out keeps its last good value without a warning.
 
 **The action lane** runs everything else: widget handlers (`on:`, `on_click:` and the other
 `on_*` keys), key bindings, `init:`, the resident handlers and `tests:`.
 
-- An action has the full environment. Its writes are confined to its scope (§7.3), and a pointer
-  handler gets an `event` dict.
+- An action has the full environment (§11), but for `init:`, which runs before the runtime starts
+  and so lacks the runtime's own verbs (§11.1). Its writes are confined to its scope (§7.3), and a
+  pointer handler gets an `event` dict.
 - Each action runs under a budget: by default 5,000 steps, 0.1 s and 4 MiB. `init:` gets
   10,000,000 steps and 5 s. A host MAY change these.
 - An action MAY wait (on a message, a timer, a network reply); it then resumes in a later drain.
@@ -466,7 +494,8 @@ Each top-level key the schema allows has an entry here. **Schema** names its str
 Provenance and the version gate. `name` names the document: as an application (the guide's
 §5.25) and in process views, and the host writes it to `ariadne.name`. `author`, `description`
 and `version` are provenance only; a reader MUST NOT change behaviour by them. `min_libcvc` is
-the gate (§3). A fragment's `meta:` gates the fragment. **Guide:** §5.2.
+the gate, and `schema` the schema version the document is written to (§3). A fragment's `meta:`
+gates the fragment. **Guide:** §5.2.
 
 #### `customs:`
 
@@ -476,7 +505,9 @@ The custom types and blocks the document uses: each entry names one `widget:`, `
 `block:`, with `required:`. A required widget or block the reader lacks refuses the load; an
 optional one warns. A declared block is allowed by the schema check (§4.2). A node type is checked
 by the host that draws scenes. A custom widget type the reader cannot draw is drawn as a
-placeholder. **Guide:** §5.1, §5.4.
+placeholder. The schema checks the own keys of the custom types libcvc bundles and of those the
+host registered a schema for (guide §14.5), and leaves any other custom type's open.
+**Guide:** §5.1, §5.4.
 
 #### `requires:`
 
@@ -782,7 +813,7 @@ the key `main_window:` reads `override` from. **Guide:** §6.3.
 ### 8.5 The scene
 
 These blocks are read in load step 9 and realized in start step 8, by a host that draws scenes.
-The semantics of the scene's nodes are not yet written here (§10).
+§9 gives what a scene holds and means.
 
 #### `scene:`
 
@@ -790,7 +821,8 @@ The semantics of the scene's nodes are not yet written here (§10).
 
 The document's main scene: its nodes, lights, cameras, animations, environment, labels, main
 view, shadows, chrome, background, clock, physics, world and wind. A viewport with no `scene:`
-draws it. A fragment's `scene:` is ignored. **Guide:** §5.4, §5.18.
+draws it. A mounted document's `scene:` and `scenes:` are its own, realized in its scope; a host
+that draws no mounted scenes runs the document without them and warns. **Guide:** §5.4, §5.18.
 
 #### `scenes:`
 
@@ -870,21 +902,3343 @@ The relay to join: its URL, or a map with `url:`. A reader that does not join re
 The world's rules (vehicles, spawns, …), read by the world runtime; a bare `world:` sets none.
 **Guide:** §9.7.
 
-## 9. Where libcvc 4.0.10 differs
+## 9. The scene
 
-None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
-libcvc to be fixed in the code, until it is fixed.
+A scene is the value of `scene:` or of one `scenes:` entry (§8.5): a tree of nodes, and the
+lights, cameras, animations and settings that go with it. This section says what each part means.
+It applies to a reader that draws scenes, except where it says otherwise: a reader that does not
+draw scenes MAY still run the scene's physics world (§9.11).
 
-## 10. Not yet specified
+**Schema:** `$defs/scene` (a `scenes:` entry: `$defs/scene_entry`). **When:** parsed in load
+step 9; realized in start step 8; brought up to date each frame.
 
-These are normative only through the schema, for now; the guide describes their behaviour.
+**Realizing.** A reader realizes a scene in this order:
 
-- **The scene:** node types and their keys; transforms (the guide's §5.4: rotation is degrees
-  about x, then y, then z, `R = Rz Ry Rx`); models and their node trees; materials (`material.pbr`)
-  and the environment; picking (`on_pick:`); authored viewpoints; prototypes and their expansion;
-  keyframe and imported animation; physics; the world. These are the scene-format gaps 1 to 8 the
-  libcvc workstream closed in November 2026, and are the next part of this file to write.
-- **The widget types:** each of the 35 built-in types' keys and behaviour, the shared widget
-  keys, `repeat:` and instance keys, and what each backend draws.
-- **The DSL:** the built-ins a program can call and what each does. Its syntax is
-  [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md).
+1. The scene's wind keys are seeded (§9.11).
+2. The nodes, in document order, each before its children (§9.1).
+3. The physics world and its bodies, once every node exists (§9.11).
+4. The lights, so that a rig can frame what the nodes drew (§9.7).
+5. Shadows and chrome (§9.7).
+6. The animations, each set to where it starts, playing or not (§9.10).
+7. The environment (§9.4).
+
+The host then frames the main view's camera on what the scene drew, applies a `cameras:` entry
+named `main`, and sets the scene's background (§9.7).
+
+**Each frame**, before the scene is drawn, a reader brings it up to date with the state tree. It
+counts each repeated node again (§9.9), draws again each data node whose dataset changed (§9.3),
+follows each bound `visible:`, `opacity:` and clip offset, advances the scene clock and steps the
+physics world (§9.10, §9.11), and moves each animation's playhead (§9.10).
+
+**`scenes:` entries.** Each entry is a scene of its own, read as `scene:` is, with these
+differences:
+
+- Its state is under `<scope>.scenes.<name>`: its nodes at
+  `scenes.<name>.graphics.root.children.<id>`, its named cameras at
+  `scenes.<name>.viewers.<id>.camera`, its physics telemetry at `scenes.<name>.physics`.
+- Its nodes' binds, its animations' keys, its clock's keys and its wind's keys resolve in the
+  document's scope, as the main scene's do.
+- It shares the document's `assets:` and `prototypes:`.
+- It is drawn only by the viewports that name it, with its own lights, shadows and background.
+  Without `background:` it takes the main view's. libcvc draws no chrome in it unless it says
+  `chrome: true`.
+- An entry whose name an earlier entry has warns, and the earlier entry is used.
+
+The guide's §5.4 and §5.18 explain the scene with examples.
+
+### 9.1 The node tree
+
+`nodes:` is a list of nodes (`$defs/node`). Each node is a map. Its id is its `node:`, or else its
+`id:`. Its `type:` is a built-in type (§9.5) or a custom type (§9.6); a node with no `type:` is a
+`geometry` node. A node's `children:` are nodes under it.
+
+**State.** A realized node is a state subtree. A top-level node is at
+`<scope>.graphics.root.children.<id>`, and a child at `<parent>.children.<id>`, where `<scope>` is
+the document's scope (§7.2). The subtree holds at least these keys, and a program, a script or a
+host hides or moves the node by writing them:
+
+- `visible`: `1` or `0`.
+- `position`, `rotation` and `scale`: three numbers joined by commas (§9.2).
+- `matrix`: a transform as 16 numbers joined by commas, row by row (§9.2).
+
+A reader MAY keep more keys there; a custom type keeps its own (§9.6). A document SHOULD give
+siblings distinct ids. Of two top-level nodes with one id, libcvc draws the later.
+
+**A node that cannot be realized** (an unreadable source, an unknown type, a realizer that
+declines) warns, naming the node, and is left out. Its children are left out with it.
+
+**`visible:`** is one of:
+
+- `true` or `false`, as written: the node's visibility, written once;
+- any other scalar: a state key, resolved by the bind rule (§7.1);
+- `{bind, default}`: that key, and the visibility while it is unset (`default` is a flag; `true`
+  when left out).
+
+A bound node follows its key each frame. The key is read without being seeded, so the widget that
+owns it seeds it; until then the node takes its default. A value is read as a flag (§2.2), a
+number other than 0 is `true`, and any other value is the default. A hidden node hides its whole
+subtree.
+
+**`tags:`** (a list, or one string) are the node's view tags. A viewport that names tags in its
+`show:` or `hide:` draws a tagged node only where they allow it; an untagged node is in every view.
+Tags hold for the node's subtree, so a child under a tagged parent is drawn only where the parent's
+tags allow it as well as its own. A view leaves a tagged node out when one of its tags is in
+`hide:`, or when `show:` is non-empty and none of its tags is in it. The main view draws every node
+unless the scene's `main_view:` says otherwise (§9.7).
+
+**`casts_shadow: false`** makes the node and everything below it receive shadows but cast none.
+
+**`clip:`** cuts the node and its subtree, on top of any ancestor's clip. Each plane is in the
+node's own coordinates, before its `transform:`, so the clip moves with the node.
+
+- `box:` (`[minx, miny, minz, maxx, maxy, maxz]` or `{min, max}`) keeps its inside. A box with a
+  min past its max on an axis warns and is ignored.
+- `planes:` each keep the side `normal` points into, through `origin`. A plane with a zero normal
+  warns and is ignored. `offset:` slides the plane along its unit normal: a number, a state key,
+  or `{bind, default}`. A bound offset is read without being seeded, and followed each frame.
+- `children: true` also clips everything below the node to the node's own bounds. The node itself
+  is not clipped by it.
+
+A renderer honours a few planes, the node's own first, then its parent's. libcvc's honours 6 on a
+mesh and 8 on a volume, and VTK's low-memory mapper none; a node clipped past what its renderer
+honours warns.
+
+**Nesting.** Each node, and each `use:` of a prototype, is a level toward the scene's limit of 256
+levels (§4.5).
+
+**Guide:** §5.4, §5.18.
+
+### 9.2 Transforms
+
+A node's `transform: {position, rotation, scale}` places it in its parent's frame, or the scene's
+for a top-level node. Each key is optional.
+
+- `position` is `[x, y, z]` in the parent's units. Default `[0, 0, 0]`.
+- `rotation` is `[rx, ry, rz]` in degrees, about the parent's axes, applied x first, then y, then
+  z: as a matrix on column vectors, R = Rz(rz) Ry(ry) Rx(rx). A positive angle turns
+  counter-clockwise seen from the axis's positive end, so `[0, 0, 90]` takes +x to +y. Default
+  `[0, 0, 0]`.
+- `scale` is one number (the same on each axis) or `[sx, sy, sz]`, along the node's own axes,
+  before the rotation. Default 1.
+
+A point p of the node lands at `position + R S p` in its parent's frame, where S is the scale. A
+child's transform composes with its parent's world transform.
+
+**The pose keys.** A program, a script or a host moves a node by writing its keys (§9.1).
+
+- `position`, `rotation` and `scale` take three numbers joined by commas, in the units and order
+  above. A new `rotation` keeps the node's scale, and a new `scale` keeps its rotation. A value
+  that is not three numbers is ignored.
+- `matrix` takes 16 numbers joined by commas, row by row, and sets the pose exactly, so an outside
+  simulation can give any orientation without Euler angles. A `rotation` or `scale` written after
+  it keeps the rest of that matrix: the lengths of its columns are the scale (the last one negative
+  when the matrix mirrors), and what is left is the rotation. A value that is not 16 numbers is
+  ignored.
+
+The keys are inputs. A reader need not rewrite `matrix` when one of the other three changes, nor
+those three when `matrix` changes, so a program SHOULD NOT read a node's pose from `matrix`.
+
+A body in the physics world (§9.11) and an animation track (§9.10) move a node through the same
+pose.
+
+**`fit:`** stands a mesh the node reads from a file on the ground, before its transform:
+
+1. `up:` (`x`, `y` or `z`; default `z`) is the mesh's own up axis, turned to +z. `flip: true` then
+   turns it upside down.
+2. The mesh is centred in x and y, its lowest point is put at z = 0, and it is scaled so that its
+   largest extent is `height` (default 1).
+
+`fit:` applies to a mesh from a file, an asset (§9.3), a mesh an SDF is computed from, and the
+model a clip poses (§9.10). On a primitive or a heightfield it warns and is ignored.
+
+**Guide:** §5.4.
+
+### 9.3 Sources
+
+A node's `source:` (`$defs/source`) says what it draws. A source map SHOULD name one kind of
+source. When it names several, a reader takes the first in this order: `asset`, `plane`, `box`,
+`sphere`, `sdf`, `heightfield` (or `terrain`), `data`, then `uri` (or `file`).
+
+**Files and URIs.** `source: <uri>`, `{uri: <uri>}` or `{file: <uri>}` names a file: a mesh for a
+`geometry` node, a volume for the volume types. It resolves as §4.4 says: a relative path against
+the document's directory. A reader MAY then try the working directory when no file is there. A
+source that cannot be resolved or read warns, and the node is left out.
+
+**Primitives.** A `geometry` node can draw a shape with no file:
+
+- `plane: {size}` (or `plane: <size>`): a flat square of that edge (default 1) at z = 0, centred
+  on the origin, its normals up. UV (0, 0) is its -x, -y corner.
+- `box: {size}` (or `box: <edge>`, or `box: [x, y, z]`): a box centred on the origin, `size` its
+  edge or its three edges (default 1).
+- `sphere: {radius}` (or `sphere: <radius>`): a sphere about the origin (default radius 0.5).
+
+**Heightfields.** `heightfield:` is a grid in x and y, `size` on an edge (default 1) and
+`resolution` vertices along it (default 64), centred on the origin and displaced in z by the sum of
+its `layers:`. A `dome` layer is a Gaussian bump at the centre (`amplitude`, `radius`); a `wave`
+layer a travelling sine (`amplitude`, `wavelength`, `direction`, `phase`). `colors:` are height
+bands, tested in order: a vertex takes the colour of the first band whose `max_height` (or `below`)
+is at or above it, and the node is then drawn in its vertices' colours. With `generator:` the ground
+comes first from a terrain generator (`fbm`, `dem` with `file:`, or one the host registered) with
+its `seed`, `amp`, `water_level` and `preset`, and the layers add on top. `terrain:` is the same
+source with the generator `fbm`, the size 1200 and one vertex per 5 m (at most 2049) by default. A
+heightfield is the ground other nodes stand on (`ground:` in a custom type, §9.6) and the terrain a
+body on it collides with (§9.11).
+
+**Volumes from meshes.** `sdf: {mesh, dim, algorithm}` gives a `volren`, `volslice` or
+`volume_slice` node a volume: the signed distance field of the mesh (negative inside) on a `dim`³
+grid (default 64) framed to the mesh after its `fit:`. `algorithm` is `v2` (the default), `v1` or
+`igl`. A reader that lacks `igl` warns and uses `v2`; another value warns and uses `v2`. A reader
+built without SDF support warns, and the node is left out.
+
+**Assets.** `source: {asset: <id>}` draws the mesh of the document's `assets:` entry `<id>`. An
+asset is read and fitted once, from its own `source:` and `fit:`, the first time a node uses it, and
+every node on it shares the mesh. Each node keeps its own transform, material and tags. An `<id>`
+the `assets:` block does not have warns, and the node is left out.
+
+**Datasets.** `source: {data: <name>, item: <output>}` names the document's `data:` entry `<name>`
+(§8.3), at `<scope>.data.<name>` (a leading `/` names it from the application's root). A node of a
+type that does not read the dataset itself (below) is a **data node**:
+
+- At realize it is an empty group, and its dataset is asked to load (a lazy one too).
+- Once the dataset's `status` is `ready`, the node draws into the group its `item:`, or else the
+  first of the dataset's `world`, `geometry`, `terrain` and `volume` that it holds. A world draws as
+  its terrain and its items; a mesh or a height field as one mesh; a volume as one volume.
+- It draws again each time the dataset's `rev` changes or the document's link names another
+  dataset. What it drew before goes, and so do its bodies.
+- An `item:` the dataset does not hold yet draws nothing, without a warning, until a program puts
+  it there. A dataset that holds nothing it can draw warns.
+- Its terrain is its height field (`ground:`, §9.6) and wears the dataset's `satellite` image,
+  north up, unless the node has a live texture (§9.4). `tint: satellite` colours the vertices of
+  what it drew other than its terrain by that image.
+- Its `material:` applies to what it drew when the node gives one; otherwise a world keeps its
+  surfaces' colours. Its `casts_shadow:` applies to what it drew too. Its terrain is drawn opaque.
+- `frame: true` (or `first`) frames the main view's camera on what it drew the first time it
+  draws; `frame: always` does so each time; `false` (or `none`) leaves the camera alone. Another
+  value warns. `frame:` on a node with no dataset warns.
+- A world dataset takes the world look keys a `generated_world` takes: `look` (`soft`, the default,
+  or `classic`), `water` (a flag; on by default), `underside` (a flag; off by default), `texture`
+  (texels, 256 to 4096; 2048 by default) and `sway` (default 1).
+- `body:`, `region:` and `water_level:` give it bodies in the physics world (§9.11).
+
+`volren` nodes and the custom types registered to read data (`volume_slice`, `volume_grid`,
+`volume_render`, `ribbon`, `draped_link`) are not data nodes: each reads `source: {data}` itself
+(§9.5, §9.6). A `source: {data}` with no name warns.
+
+**Sources custom types read.** `{state: <key>}` (the data on a state key), `{stream: <token>}` (a
+stream's frames, with `replace:` and `depth:`) and `{node: <id>, key: <key>}` (the data another
+node publishes) have no meaning for the built-in `geometry`, `volume`, `volslice` and `group`
+types. A reader hands such a source to the node's realizer as written (§9.6). A `{node}` with a
+`.` in it is a state path; otherwise it names a node realized before this one, and `key:` the key
+under it (each type has its default). A `geometry` node with only such a source has no source, and
+warns.
+
+**Guide:** §5.4, §5.17, §5.18.
+
+### 9.4 Materials
+
+A node's `material:` (`$defs/material`) says how its meshes are drawn. A node with no `material:`
+keeps its renderer's defaults.
+
+**Phong shading.** `color` is the base colour, `[r, g, b]` in 0..1 (default `[0.8, 0.8, 0.9]`).
+`ambient` (default 0.2) and `diffuse` (0.8) are the lighting coefficients. `specular` and
+`specular_power` apply only when the material gives one of them (0.25 and 24 when the other is
+left out). `single_color: false` draws the mesh's own vertex colours in place of `color`.
+
+**`pbr:`** shades the node physically in place of the Phong keys: `pbr: true` takes the defaults,
+or a map gives them.
+
+- `metallic`: 0 (the default) a dielectric, 1 a metal.
+- `roughness`: 0 a mirror, 1 matte; 0.5 by default.
+- `emissive: [r, g, b]`: a colour the node glows with whatever lights it; none by default.
+- `coat`: a clear coat, its strength (0..1), or `{strength, roughness}` (1 and 0 when left out).
+
+Each number is 0..1: a value outside warns and is clamped, and one that is not a number warns and
+the default is used. An `emissive` that is not three numbers warns and is not used. The base colour
+is the node's `color`, texture or vertex colours, read as sRGB. A light lights a `pbr:` node face on
+as brightly as a Phong node with `diffuse: 1`. The Phong keys beside `pbr:` warn and do not apply.
+
+**The environment.** The scene's `environment:` is the light that reaches `pbr:` nodes from all
+round: a gradient about +z from `sky` (straight up) through `horizon` to `ground` (straight down),
+each `[r, g, b]` in 0..1. It lights every side of a `pbr:` node and is what a metal reflects;
+Phong nodes ignore it. A colour that is not three numbers warns and is not used, and a channel
+outside 0..1 warns and is clamped. A scene with a `pbr:` node and no `environment:` (or
+`environment: true`) gets the default: sky `[0.50, 0.53, 0.60]`, horizon `[0.42, 0.42, 0.42]`,
+ground `[0.20, 0.19, 0.18]`. `environment: false` (or `none`) lights `pbr:` nodes with the lights
+alone. Any other value warns and is ignored. The main view and every viewport are lit by it.
+
+**Textures.** `texture: <uri>` (or `{uri}`, `{file}`) drapes an image over the node's mesh through
+its UVs, UV (0, 0) at the image's bottom-left corner. The URI resolves as a node's source does
+(§9.3). A mesh with no UVs shows one texel. An image that cannot be resolved or read warns, and the
+node is drawn without it.
+
+**Live textures.** `texture: {stream: <name>}` is fed by a stream while the scene runs. The name is
+a stream token, or a state path holding a raster mirror; the reader looks for it as written and
+resolved by the bind rule (§7.1), each frame until it is live, so the producer may start before or
+after the scene. A raster stream's frames each carry the rectangles that changed, and a reader
+SHOULD upload only those. Any node that draws a mesh wears it: a `geometry` node, a custom type
+whose realizer returns a mesh, and a data node's terrain (UVs over the terrain's extent). A group
+warns, and so does a mesh with no UVs. A texture with a `stream:` and a file warns, and the stream
+is drawn.
+
+**`uv:`** orients the image in texture space, in this order: `flip_u` and `flip_v` mirror it;
+`rotate` turns it 0, 90, 180 or 270 degrees counter-clockwise on the surface; then
+`uv * scale + offset` (each a number or `[u, v]`). A `rotate` that is not a multiple of 90 warns
+and is not applied. A data node's draped image takes it too.
+
+**`opacity:`** is how opaque the node's meshes are drawn: 1 solid (the default), 0 invisible. It is
+one of:
+
+- a number: a value outside 0..1 warns and is clamped;
+- a state key, or `{bind, default}`: the node follows the key each frame, as a bound `visible:`
+  does. The key is read without being seeded, and clamped to 0..1. `default` (1 when left out)
+  holds while the key is unset or not a number.
+
+Anything else warns. A see-through mesh is drawn in the translucent pass, even with `opaque:
+true`, and casts no shadow. The opacity reaches every mesh the node draws: its own, a data node's
+(each redraw included), and a custom type's. A volume node ignores it.
+
+**`opaque: true`** draws the node opaque whatever its texture or colours hold, so the reader need
+not scan the texture for alpha.
+
+**`shader:`** changes how a node's mesh is shaded: a preset's name, or a map with `preset:`,
+`disable_coord_shift:` and `vertex:` and `fragment:` lists of `{at, code}` GLSL splices, each
+replacing the renderer's marker `at` with `code`. The preset applies first, then the splices in
+order. A preset is a named effect the host registers; libcvc registers `terrain_bump` and `bark`.
+An unknown preset warns. It applies to a node that draws a mesh, a custom type's included; other
+nodes ignore it. A reader whose renderer does not run GLSL MAY ignore it.
+
+**Guide:** §5.4.
+
+### 9.5 The built-in node types
+
+#### `type: geometry`
+
+**Schema:** `$defs/node_builtin`.
+
+A mesh: a file, an asset, a primitive or a heightfield (§9.3), drawn with its material (§9.4). It
+is the default type. `model:` draws a model in place of the node's own geometry, fitted into the
+box that geometry spans: `{data: <name>, file: <file>}` (a file in the package of the document's
+`data:` entry), a file, or the name of an installed model. While the model loads the node draws its
+own geometry, and it keeps it when the model cannot be had, with a warning. A body on the node
+keeps the node's own shape (§9.11). **Guide:** §5.4.
+
+#### `type: volume`
+
+**Schema:** `$defs/node_builtin`.
+
+A volume read from `source: {file}`, drawn by the renderer's GPU volume mapper. A `volume` node
+with no file warns and is left out. `volume: {shaded, transfer_function}` gives its shading and
+its colours and opacities. The material's `ambient`, `diffuse` and `specular` are its lighting
+coefficients; `color` does nothing. A legacy transfer function's point values are data values;
+with none, the node draws a grey ramp over its data range. A volume casts nothing into the scene's
+shadow maps. **Guide:** §5.4.
+
+#### `type: volren`
+
+**Schema:** `$defs/node_builtin`.
+
+A volume drawn by libcvc's raycaster: read from `source: {file}`, computed from `{sdf}`, or, with
+`{data}`, `{state}` or `{node, key}`, the volume the app holds there, followed as it changes. A
+followed volume's key is kept at `<node>.source.volume`, where a program may point it elsewhere,
+and `fit:` beside it warns and is ignored. A `volren` node with none of these sources warns and is
+left out. `volren:` sets the raycast:
+
+- `shaded` (default `true`) and `unshaded` (default `false`) turn its two passes on;
+  `distance_field`, `steps` (512), `ambient` (0) and `resolution_scale` (0.5) tune it; `backend`
+  is `cpu` (the default), `cuda` or `automatic`.
+- `lights:` are the raycaster's own lights, each a `color` and a `direction` toward the light,
+  apart from the scene's `lights:`.
+- `isosurfaces:` are surfaces at data values, each with `opacity` (1), `color` (`[1, 1, 1]`) and
+  `shininess` (10).
+- `shadows: true` (or `{enabled, strength}`) casts the node's lights through the volume onto
+  itself. A volume casts nothing into the scene's shadow maps.
+
+A node with no isosurface and an empty transfer function, or with both passes off, warns that it
+draws nothing. A shaded node with no lights and `ambient: 0` warns. **Guide:** §5.4, §5.17.
+
+#### `type: volslice`
+
+**Schema:** `$defs/node_builtin`.
+
+A volume drawn as planes facing the camera, blended back to front, unlit: read from
+`source: {file}` or computed from `{sdf}`. A `volslice` node with neither warns and is left out.
+`volslice:` sets `quality` (0.5), `max_planes` (1000), `near_plane` (0), `filter` (`linear` or
+`nearest`), `opacity_correction` and the transfer function. An empty transfer function warns that
+the node draws nothing. A volume casts nothing into the scene's shadow maps. **Guide:** §5.4.
+
+#### `type: group`
+
+**Schema:** `$defs/node_builtin`.
+
+A node that draws nothing of its own: its transform, visibility, tags and clip hold for its
+children. **Guide:** §5.4.
+
+**Transfer functions.** The three volume types, and the custom volume types, colour a volume
+through a transfer function (`$defs/transfer_function`). It has two forms.
+
+- **The model form** is any map with `domain`, `opacity_cubed`, `resolution`, `preset`, `vinay`,
+  `color`, `alpha`, `isocontours` or `dims`. `preset` (an unknown one warns, and the default is
+  used) gives the starting point, then the `vinay` file's nodes (a URI resolved against the
+  document's directory; one that cannot be read warns), then each of `color`, `alpha` and
+  `isocontours` given replaces that list. Node positions are 0..1: a colour or alpha node outside
+  warns and is dropped, an isocontour outside warns and is clamped, and a malformed node warns and
+  is skipped. A `color` or `alpha` list left with no node warns and keeps the starting one.
+  `domain` is `auto` or `[min, max]` (or `{min, max}`) with max past min; anything else warns and is
+  `auto`. Without `domain`, a legacy `window:` gives it. `resolution` is 2 to 65536, and `dims`
+  only 1; anything else warns.
+- **The legacy form** is `points:` (`{value, color: [r, g, b, a]}` in data units), with `window:`
+  and `auto_domain:`. Legacy points beside model keys warn and are ignored.
+
+A key of neither form warns. The node keeps its transfer function, as a model, at
+`<node>.transfer_function`, where a `tf_editor` edits it live.
+
+**Guide:** §5.4, §5.18.
+
+### 9.6 Custom node types
+
+A `type:` that is not a built-in names a custom type: a realizer a host registers on its app
+(libcvc: `register_scene_node_type`). A reader realizes a node of a custom type with that realizer.
+
+- **Props.** Every key the built-in parser does not read (anything but `node`, `id`, `type`,
+  `source`, `material`, `transform`, `fit`, `visible`, `volren`, `volslice`, `volume`, `shader`,
+  `clip`, `body`, `children`, `casts_shadow`, `tags`, `repeat`, `on_pick`, `use` and `args`) is
+  handed to the realizer as written, as the node's props. So is a `source:` the built-ins have no
+  meaning for (§9.3). A type's schema entry lists its props.
+- **The shared keys.** `transform:`, `visible:`, `tags:`, `casts_shadow:`, `clip:`, `label:` and
+  `on_pick:` apply to a custom node as to any node. `shader:`, `material: {opacity, opaque}` and a
+  live texture apply when its realizer returns a mesh. The rest of `material:` is the realizer's
+  to apply.
+- **Seeded keys.** Most realizers seed state keys from their props, so a prop is the starting value
+  that a bound panel then edits live. A type whose keys are scene-wide puts them under its `keys:`
+  prop when it has one, in place of their first segment, so a scene can hold two of the type, each
+  with its own panel.
+- **Datasets.** A type registered to read data takes `source: {data}` itself. Any other custom
+  node with `source: {data}` is a data node (§9.3), and its realizer is not called.
+- **Children** of a custom node are realized under the node its realizer returns.
+
+**A type the reader lacks.** A host that draws scenes MUST check the `node:` entries of `customs:`
+(§8.1) before it realizes the document's scenes. For a required type it lacks, it warns, naming
+each, and realizes none of the document's scenes; it MAY refuse the document instead. For an
+optional type it lacks, it warns. A node of a type the reader lacks, declared or not, warns and is
+left out with its subtree (§9.1).
+
+libcvc's cvcGL bundles the types below (`register_cvcgl_extensions`), except `stream`, which a host
+that runs documents registers (`AriRuntime`). `mesh_lab` and `fe_lab` are in a libcvc built with
+libigl only. In the entries, `<node>` is the node's state path (§9.1).
+
+#### `type: boat`
+
+**Schema:** `$defs/n_boat`.
+
+A boat in the scene's physics world, afloat on a `water` node's sea (`water:`, the scene's first by
+default): a hull, a propeller and a rudder or an outboard, from `preset:` (`launch`, `jonboat` or
+`tactical`). It starts at its transform's x, y and heading. `drive: keys` steers it by its
+`throttle` and `rudder` keys; `drive: nav` sends it to its `goal`. Its keys and its telemetry are
+under its id in the document's scope, or under `keys:`. It is drawn as its hull, or as its
+`model:`. It runs without a renderer too. **Guide:** §5.4.
+
+#### `type: cloud_sky`
+
+**Schema:** `$defs/n_cloud_sky`.
+
+A deck of drifting, slowly changing L-system cumulus over its `ground:` node's extent: the nearest
+clouds as volumes, the rest as distance slices. It shades the ground and its `receivers:`. It seeds
+the `sky.*` keys. With a scene wind (§9.11) it drifts with the wind. **Guide:** §5.4.
+
+#### `type: contour_lab`
+
+**Schema:** `$defs/n_contour_lab`.
+
+A stack of planar contours on parallel slices, from a file, another node (`{node, key}`) or a
+state key, drawn as polylines, and the surfaces the contour tiler builds through them, one per
+component. It seeds `<node>.tiler.*`, where `request` loads, tiles and stops. **Guide:** §5.4.
+
+#### `type: draped_link`
+
+**Schema:** `$defs/n_draped_link`.
+
+A strip between two points on a ground that follows the terrain: its ends two nodes (`between:`,
+followed each frame), two points (`from:`, `to:`) or a `source:`. Its colour is fixed, or a value
+through a ramp. It reads `source: {data}` itself. **Guide:** §5.4.
+
+#### `type: entity_layer`
+
+**Schema:** `$defs/n_entity_layer`.
+
+A layer of the world's vehicles (§9.11) drawn at scale: those its `of:` takes, as one mesh per
+archetype and level of detail, and the followed and the nearest (`promote:`) as their own nodes.
+A layer of at most `threshold:` vehicles draws each as its own node. A scene with none has one over
+every vehicle. **Guide:** §5.4.
+
+#### `type: fe_lab`
+
+**Schema:** `$defs/n_fe_lab`.
+
+A volume (`source: {file}` or `{sdf}`) meshed into tetrahedra or hexahedra, with a Poisson, heat or
+eigenmode problem solved on the tetrahedra, drawn on the boundary and on a cut. It seeds
+`<node>.fe.*`. libigl builds only. **Guide:** §5.4.
+
+#### `type: forest_trees`
+
+**Schema:** `$defs/n_forest_trees`.
+
+A forest of L-system pines and branching trees scattered on the dry land of its `ground:` node,
+the pines swaying in the wind. It honours `shader: {preset: bark}`. It seeds the `forest.*` keys.
+**Guide:** §5.4.
+
+#### `type: generated_world`
+
+**Schema:** `$defs/n_generated_world`.
+
+A world made by libcvc's world generator: terrain, roads, buildings, trees, rocks and water. The
+node itself is the terrain, and its height field is the ground for `ground:`. The rest is drawn by
+top-level nodes beside it (`<id>_props`, `<id>_buildings`, `<id>_roads`, `<id>_foliage`,
+`<id>_needles`, `<id>_water`) that follow its visibility. It seeds the `world.*` keys. Each world
+it makes is its dataset `<scope>.data.<id>` (or its `data:` prop), and `body:` makes that world's
+colliders (§9.11). It runs without a renderer too. **Guide:** §5.4, §5.17.
+
+#### `type: mesh_lab`
+
+**Schema:** `$defs/n_mesh_lab`.
+
+A triangle mesh read as a `geometry` node's is, which it smooths, decimates, repairs and orients on
+request, colours by curvature, geodesic distance or an eigenfunction, and skeletonizes. It seeds
+`<node>.mesh_ops.*`. Its surface is tagged `surface` and its skeleton's children `skeleton`, so a
+view can show either. libigl builds only. **Guide:** §5.4.
+
+#### `type: molecule`
+
+**Schema:** `$defs/n_molecule`.
+
+A molecule the app holds, drawn as ball-and-stick, spacefill, sticks or a cartoon. `source:` names
+it: `{data}` a dataset the `molecule` decoder read, `{state}` or `{node}`. A `source: {file}` warns,
+since the node reads no file. Its props seed `<node>.*`, a key per view parameter and `spheres`,
+and it keeps `<node>.chains.<i>.visible` per chain. A parameter out of range or not one of its
+choices is an error in `<node>.status`, and what was drawn stays until it is fixed. It publishes
+the molecule at `<node>.molecule`. A pick on it reports the atom it meets, or on its sticks or
+cartoon the nearest atom. **Guide:** §5.4.
+
+#### `type: nav_swarm`
+
+**Schema:** `$defs/n_nav_swarm`.
+
+A swarm of navigating vehicles crossing the city of its `city:` dataset; or, without one or when
+it does not load, its `arena:` (an open field it draws up), or else a synthetic city. It steps on
+the scene clock. It seeds its keys under `keys:` (default `swarm`) and publishes `stats.*` there.
+Its `swarm_layer` children draw it. **Guide:** §5.4.
+
+#### `type: ribbon`
+
+**Schema:** `$defs/n_ribbon`.
+
+A line strip whose points come from `source:` (a state key, a dataset's output or a stream) or
+from `points:`, drawn again each frame its source changed, writing only the points that changed.
+It may be draped on a `ground:` and coloured by a value through a ramp. It reads
+`source: {data}` itself. **Guide:** §5.4.
+
+#### `type: stream`
+
+**Schema:** `$defs/n_stream`.
+
+A quad in the XY plane, `width` by `height` (1 each by default), textured with an open stream's
+frames (`stream:` or `token:`): a raster a rectangle at a time, other streams a frame at a time.
+It never opens a stream. A node with no token warns and is left out; a token that names no live
+stream warns, and the quad is drawn without a texture. **Guide:** §5.4.
+
+#### `type: swarm_layer`
+
+**Schema:** `$defs/n_swarm_layer`.
+
+One drawn part of the `nav_swarm` node it sits under, by `layer:`: `agents`, `flags`, `goals`,
+`trails`, `path`, `belief`, `dots`, `targets`, `city`, `ghosts`, `plan`, `route`, `sensor` or
+`follow` (an empty node at the followed vehicle, for a track camera). A layer not under a
+`nav_swarm`, or of another name, warns and is left out. **Guide:** §5.4.
+
+#### `type: vehicle_preview`
+
+**Schema:** `$defs/n_vehicle_preview`.
+
+The vehicle archetype `<vehicles>.selected` names (`vehicles:`, default `vehicles`), in the spawn
+keys' colours, standing at the node's position and turning `spin` degrees a second (20).
+**Guide:** §5.4.
+
+#### `type: volume_grid`
+
+**Schema:** `$defs/n_volume_grid`.
+
+Three axis-aligned planes of a volume the app holds (`source: {data}`, `{state}` or
+`{node, key}`; it reads no file), with point classes, contours and a segmentation drawn on them.
+Each prop seeds a `<node>.grid.*` key while that key is empty. It publishes the volume it shows at
+`<node>.grid.volume`. **Guide:** §5.4, §5.17.
+
+#### `type: volume_render`
+
+**Schema:** `$defs/n_volume_render`.
+
+One volume the app holds (`source: {data}`, `{state}` or `{node, key}`; it reads no file), drawn by
+the renderer `<node>.renderer` names (`vtk`, the default, `volren`, `volslice` or `none`), which a
+program may switch while the document runs, through one transfer function. **Guide:** §5.4.
+
+#### `type: volume_slice`
+
+**Schema:** `$defs/n_volume_slice`.
+
+One axis-aligned plane of a volume, a quad coloured through the node's transfer function, its
+children drawn on top as overlays. The volume is a file, an SDF, a volume the app holds, or
+another `volume_slice` node's (`volume_of:`). It seeds `<node>.slice.*`. **Guide:** §5.4.
+
+#### `type: water`
+
+**Schema:** `$defs/n_water`.
+
+The sea over everything below `level` on a ground: wave cascades for the wind, a swell following
+the coast, foam, and the swash on the beach. Its ground is its `ground:` node (a `generated_world`
+or a heightfield), else its `world:`. A document SHOULD name it with `ground:`, since `world:` also
+makes the node one of that scene world's nodes (§9.11). It seeds the `water.*` keys. With `body:`
+it is also one fluid field in the physics world, the same sea, so bodies float on the waves drawn.
+It runs without a renderer too. **Guide:** §5.4.
+
+#### `type: wave_sea`
+
+**Schema:** `$defs/n_wave_sea`.
+
+A water-depth volume of travelling waves over its `ground:` node's terrain, filled again each frame
+so that the sea rolls. It seeds the `sea.*` keys. **Guide:** §5.4.
+
+#### `type: weather`
+
+**Schema:** `$defs/n_weather`.
+
+The scene's weather: storm cells on a schedule hashed from its props and the world clock, and the
+storms its `events` start, so every client with the same keys sees the same storms. It drives the
+`cloud_sky` whose key root `sky:` names (default `sky`), draws rain and lightning, sets the
+physics materials' wet friction, and adds the storms' gust fronts to the scene wind. It seeds the
+`weather.*` keys. **Guide:** §5.4.
+
+### 9.7 Lights, cameras and views
+
+#### `lights:`
+
+**Schema:** `$defs/light`. **When:** start step 8, after the nodes.
+
+Each entry is one light, or a rig of several.
+
+- **A light** has a `kind`: `directional` (the default), `spot` or `fill`; any other is
+  `directional`. A directional light's direction is its `azimuth` (degrees) and `elevation`
+  (degrees above the horizon; 45 by default); `pos` and `target` do not apply. A spot or fill
+  light shines from `pos` toward `target` in a cone of `cone` degrees (45). `intensity` (1) and
+  `color` (`[1, 1, 1]`) apply to each.
+- **A rig** (`rig:` `three_point`, `overhead`, `dramatic` or `flat`; any other is `three_point`) is
+  a whole lighting setup. It is aimed at `stage: {center, radius}`, or else framed on what the
+  nodes drew. Its tuning keys (`sun`, `key`, `fill`, `back`, `warmth`, `environment`, `ambient`,
+  `wash`) each change one part of the preset, and a key left out keeps the preset's. `sun: true`
+  makes the key light a directional sun over the whole scene. `wash: 0` removes the overhead ring.
+
+A light that cannot be created warns. **Guide:** §5.4.
+
+#### `cameras:`
+
+**Schema:** `$defs/camera`. **When:** start step 8; framed the first time a view shows it.
+
+Named cameras that viewports draw from with `camera: <id>`. Each is at
+`<scope>.viewers.<id>.camera`, so every view on it moves when any of them does. An entry with no
+id is skipped. A named camera is framed on the whole scene the first time a view shows it.
+
+- `mode` is `orbit` (the default), `fly`, `track` (following the node `track:` names), `map` (top
+  down) or `slice` (down one axis).
+- `azimuth` and `elevation` (degrees) are where an orbit starts, and `zoom` a factor on the framed
+  distance (2 is twice as close).
+- **Authored viewpoints.** `position` and `target` (world coordinates) are the eye and what it
+  looks at; together they replace `azimuth`, `elevation` and `zoom`. A `target` alone turns the
+  framed view to look at it from the same angle and distance; a `position` alone looks from there
+  at what the view framed. In `fly` mode the eye stands at `position` facing `target`. `up` is the
+  world's up axis the camera turns about (+z by default; not all zero). `fov` is the vertical field
+  of view in degrees, more than 0 and less than 180; otherwise the camera's own (30). `near` and
+  `far` fix the clipping distances when 0 < `near` < `far`; otherwise they are fitted to what the
+  view draws. `orthographic: true` is a parallel projection in `orbit`, `fly` and `track`, and
+  `height` its height at the target at the start. `map` and `slice` take `near` and `far` and frame
+  themselves otherwise.
+
+An entry named `main` is where the main view's camera starts. It is not a named camera:
+`camera: main` on a viewport follows the main view. A document SHOULD NOT give a named camera and
+a viewport's view one name. **Guide:** §5.18.
+
+#### `main_view:`
+
+**Schema:** `$defs/scene/properties/main_view`. **When:** each frame.
+
+The tags the main view shows and hides, as a viewport's `show:` and `hide:` do (§9.1). The main
+camera is framed on the nodes it shows. **Guide:** §5.18.
+
+#### `shadows:`
+
+**Schema:** `$defs/scene/properties/shadows`. **When:** start step 8; the focus each frame.
+
+Shadow maps the lights cast. `enabled` (a flag; off by default) turns them on; a request the
+renderer cannot meet warns. With them on, `resolution` (1024) is each map's size in texels,
+`update_interval` (1) the frames between bakes, and `softness` (2) the edge filter's radius in
+texels. Between bakes the maps hold each caster where it stood at the last one. `focus:` spends the
+maps on a sphere and leaves the scene past it unshadowed:
+
+- `{center, radius}`: a fixed sphere (with a radius above 0).
+- `camera`, or `{follow: camera, min_radius, max_radius, per_distance, lead, lift, ground}`: each
+  frame a sphere of radius `min_radius + per_distance × (the eye's distance to its focal point)`,
+  held to `min_radius` .. `max_radius` (150 .. 600; `per_distance` 3), centred `lead` radii (0.5)
+  ahead of the focal point along the view's heading and `lift` (20) above the `ground` node's
+  height there, or the focal point's.
+
+Volumes and see-through meshes cast nothing into the maps, and a `casts_shadow: false` node
+nothing. **Guide:** §5.4, §5.18.
+
+#### `chrome:`
+
+**Schema:** `$defs/flag`. **When:** start step 8.
+
+Whether the scene draws the renderer's diagnostic grid, axes and bounding box. Left out, the main
+scene keeps the host's setting. **Guide:** §5.4.
+
+#### `background:`
+
+**Schema:** `$defs/scene/properties/background`. **When:** start step 8.
+
+What the view clears to: `[r, g, b]`, or `{top, bottom}`, a vertical gradient. Left out, the main
+view keeps the host's background. **Guide:** §5.4.
+
+#### `label:` and `entity_labels:`
+
+**Schema:** `$defs/node_builtin/properties/label`, `$defs/scene/properties/entity_labels`.
+**When:** each frame.
+
+A node's `label:` is text drawn over it in screen space: a string, or a map of `text` (or `bind`, a
+state key read as it draws), its anchor and offset, its colours, backdrop and edge, its size,
+`scale` and `focus`, and `fade: [near, far]` by the distance from the camera drawing it. A label
+with no text shows the node's id. A label is drawn only where its node is, farthest first. A
+malformed key warns. `entity_labels:` (`true` for the default look, or a map of the same keys,
+`text` `"{name}"` by default with `{name}`, `{id}`, `{archetype}` and `{team}` filled in) gives each
+world vehicle (§9.11) a label. **Guide:** §5.21.
+
+### 9.8 Picking
+
+#### `on_pick:`
+
+**Schema:** `$defs/program`. **When:** on each press, drag and release in an `input: pick` viewport.
+
+A node's `on_pick:` is an action (§7.5), a program or a bare name for a host handler. It runs when a
+press in a viewport with `input: pick` lands on the node, or on a descendant with no `on_pick:` of
+its own: a group's handler covers its children, and a child's own replaces it. A press that hits no
+such node runs none.
+
+- The node the press lands on keeps the press: its `on_pick:` runs again on each drag and on the
+  release, wherever they land.
+- `event` holds the pick's fields, as the viewport writes them under its `pick:` key: `x`, `y`,
+  `z` (the world point, empty for a miss), `hit` (`1` or `0`), `node` (the node under the pointer
+  now), `tags`, `button`, `mods`, `phase` (`down`, `drag` or `up`), `view` and `seq`, and on a
+  `volume_slice` node `i`, `j`, `k`, `value` and `axis`.
+- It runs in the document's scope, wherever the viewport sits.
+- The viewport's own `on_pick:` runs too, in the viewport's scope. The two are separate actions,
+  and a document MUST NOT depend on which runs first.
+
+**Guide:** §5.4, §5.18.
+
+### 9.9 Prototypes and repeated nodes
+
+#### `use:` and `args:`
+
+**Schema:** `$defs/node_builtin/properties/use`. **When:** load step 9.
+
+A node with `use: <name>` stands for the `prototypes:` entry `<name>` (§8.5). The reader expands it
+while it parses the scene:
+
+1. The prototype is copied, without its `args:`.
+2. Each `{name}` token in its values is replaced by the using node's `args:`, else the prototype's
+   own `args:`, as an `include:`'s are (§4.4): in values only, in one pass. A token neither names
+   stays as written, so a `{i}` reaches `repeat:`.
+3. The using node's keys go over the copy. Each key it gives replaces the prototype's, except
+   `material:`, which merges key by key, and `children:`, which come after the prototype's. Its own
+   values are not substituted.
+4. The instance's id is the using node's, else the prototype's own, else `<name>`.
+
+The expansion is parsed as a node. Each instance is its own node, with its own state subtree,
+transform, material and tags. A prototype's nodes may `use:` other prototypes. A name no prototype
+has, or a prototype within itself at any depth, warns and is not expanded: the node is read with
+its other keys. Each `use:` is a level toward the scene's nesting limit (§4.5). The schema checks
+each expansion as a node, once for each set of args.
+
+A part of a prototype that draws a file, a URI or a primitive is read once for all its instances
+and shared, as an asset's mesh is, unless its `source:` or `fit:` holds a `{name}` token, or it has
+a `body:` or a `world:`, or (for the prototype's root) the using node gives a `source:` or `fit:`
+of its own. **Guide:** §5.18.
+
+#### `repeat:`
+
+**Schema:** `$defs/repeat`. **When:** load step 9; counted at realize and each frame.
+
+A node with `repeat:` is a template, drawn as that many copies beside one another, as a widget's
+`repeat:` draws its instances.
+
+- **The count** is a whole number (a negative one is 0), a state key (resolved by the bind rule;
+  its value an integer, or a number cut to one; anything else 0), or a read-lane expression,
+  starting with `(` (§7.5). The most is 4096: a larger count warns and is held to 4096. A reader
+  with no read lane draws no copies of an expression's node, and warns once. A `repeat:` that is
+  not a scalar warns and is ignored.
+- **Each copy** is the template with `{i}`, its 0-based index, filled in: in its id, its `visible:`
+  and `opacity:` keys, its tags, its source's file, asset, dataset and item, its texture and stream,
+  its clip offsets' keys, its `on_pick:`, every string in its props, and the same in its children.
+  An id without `{i}` gets `_{i}`. A child with a `repeat:` of its own numbers its own copies: a
+  nested `repeat:` warns, and `{i}` there is its own index.
+- **The count is live.** Each frame the reader counts again and adds or removes copies to match,
+  the last copies going first. A copy that goes takes with it everything it brought.
+- **Placing copies.** A copy added while the scene runs starts at the pose its keys already hold
+  (§9.2), so a program may write a new copy's count and its position in one step; otherwise at the
+  template's `transform:`.
+- **Not on copies.** `body:` and `world:` on a repeated node or below it warn and are dropped, since
+  the physics world and the worlds are built once.
+
+**Guide:** §5.4.
+
+### 9.10 Animation and the scene clock
+
+#### `animations:`
+
+**Schema:** `$defs/animation`. **When:** start step 8; each frame.
+
+Each entry moves nodes or writes state keys along keyframes over the scene clock. A scene with an
+animation runs on the scene clock, as `clock: {}` would make it.
+
+- **Its id** (`animation:` or `id:`) is a key segment: one that is empty or holds a `.`, `/` or space
+  warns, and the entry is ignored.
+- **Its length** is `duration:` when it is above 0, or else the later of its latest keyframe's
+  time and its longest clip's length. A `duration:` that is not a number of 0 or more warns and is
+  0.
+- **At its end** it stops (`loop: false`, the default), starts over (`true`) or turns back
+  (`pingpong`). Any other value warns and stops.
+- **`speed:`** (1) is seconds of animation a second of the clock; below 0 it plays backwards. A
+  `speed:` that is not a number warns and is 1. `autoplay: false` waits until it is played.
+- **Its keys**, in the document's scope: `animations.<id>.time` (seconds into it), `.playing` (`1`
+  or `0`) and `.speed`. At realize the reader writes `.speed` from the document. Each frame it reads
+  them, then writes `.time` and `.playing`. A `.time` a program wrote is a seek, held to the
+  length; a `.playing` it wrote plays (`1`, `true`, `yes` or `on`) or pauses. An animation that
+  stopped at its end and is played again starts over.
+- **Tracks.** Each moves one thing along `keys:`, a list of `[seconds, value]`, sorted by time.
+  Before its first key a track holds the first value, and after its last the last.
+  - `node: <id>` with `key:` `position`, `rotation` (degrees, §9.2), `scale` or `color` (each three
+    numbers), `opacity` (0..1) or `visible` (shown above 0.5). The id names every node with it, at
+    any depth, so it moves each repeated copy's and each prototype instance's. A path `a/b` names
+    the `b` under each `a`. `color` and `opacity` act on a node that draws a mesh.
+  - `state: <key>`, resolved by the bind rule: the value, one number or numbers joined by commas,
+    is written there.
+  - `interpolation:` is `linear` (the default), `step` (each key's value until the next) or
+    `smooth` (a cubic through every key, its slope 0 at the first and last). Each number
+    interpolates on its own, so `[0, 0, 0]` to `[0, 0, 360]` in `rotation` is a whole turn.
+  - A track that names neither or both of `node:` and `state:` warns and is left out. So does a
+    node track whose `key:` is not one of those above, and a track whose `keys:` are not
+    `[seconds, value]` pairs, the seconds 0 or more and the values of one width (three numbers
+    for `position`, `rotation`, `scale` and `color`; one for `opacity` and `visible`). An
+    `interpolation:` not listed warns and is `linear`.
+  - A track that names a node no node declares warns at realize. An animation with no track left
+    warns.
+- **Clips.** `{node: <id>, clip: <name or number>}` plays a clip of the model the node draws from a
+  glTF, FBX or Collada file: at the animation's time t the node draws the model posed t seconds
+  into the clip (its nodes' keys, its skins and its morph targets), with the node's `fit:` kept. A
+  clip track's `key:`, `keys:` and `state:` warn and are not used. A clip the model does not have,
+  or a node with no model file, warns at realize, naming the clips the model has. A node whose mesh
+  is not its file's (a level-of-detail ladder, or a `model:` in its place) is left as it is.
+- **One writer a key.** A body moves its node every step, and a bound `visible:` writes its node's
+  visibility every frame. A document SHOULD NOT animate the pose of a node with a moving body, or the
+  visibility of a node with a bound `visible:`; the result is not specified.
+
+**Guide:** §5.4.
+
+#### `clock:`
+
+**Schema:** `$defs/scene/properties/clock`. **When:** start step 8; driven each frame.
+
+The scene's simulation clock: the time physics, animations and the custom types read. A scene with
+`clock:`, an animation or a physics world drives the app's world clock each frame; a scene with none
+of them leaves it alone.
+
+- `speed_key` (default `sim.speed`) is read each frame as world seconds a wall second (0 pauses),
+  and `paused_key` (default `sim.paused`) as a flag. `scale` (1) and `paused` (`false`) seed them
+  while they are unset.
+- `time_key` (default `sim.time`) is written each frame with the world seconds, and `tick_key`
+  (none by default) with the tick count.
+- Each key resolves by the bind rule, so the clock and a widget bound to `sim.speed` share one key.
+  A key given as `""` turns that lane off.
+- The clock's other keys (`mode`, `step`, `fixed_dt`, `realized_speed`, `dropped`) are under the
+  prefix the first of those keys has (`sim` by default). Each increment of `step` runs one quantum
+  more, paused or not.
+- `hz` is the world's rate, a whole number of ticks a second from 10 to 240 (120 by default); any
+  other value warns. `max_lag` is how far, in seconds of world time, the world may fall behind its
+  clock before the clock lets the time go, more than 0 and at most 10; any other value warns.
+
+**Guide:** §5.4.
+
+### 9.11 Physics and worlds
+
+#### `physics:`
+
+**Schema:** `$defs/scene/properties/physics`. **When:** start step 8, once every node exists;
+stepped each frame.
+
+The scene's rigid-body world. `physics: {}` or `true` takes the defaults, and `false` declares
+none. A scene has a physics world when it has `physics:` (not `false`), a scene `world:`, or a
+node with `body:` or `world:`; a data node's `body:` alone needs `physics:`. The world runs on the
+scene clock, as `clock: {}` would make it.
+
+- `gravity` is `[x, y, z]` in m/s² (default `[0, 0, -9.80665]`).
+- `fixed_dt` is the seconds a step takes: a whole number of the clock's quanta (1/120 s by
+  default), 0 for one quantum. Another value is rounded to a whole number of quanta, with a warning.
+- `backend` is `auto` (the default: Jolt where the reader has it), `jolt`, or `null` (also `none`,
+  or YAML's null): bodies placed and never moved. A reader without Jolt warns and uses the null
+  backend. Another value warns.
+- `materials:` are named contact materials, each a `friction` (1) and a `restitution` (0). A
+  material that cannot be made warns.
+
+A reader that does not draw scenes MAY still build and step the physics world, from the nodes'
+specs alone. libcvc does: the bodies of `geometry`, data, `generated_world` and `water` nodes, and
+`boat` nodes, run without a renderer, and another custom type's body warns and is skipped. The
+same document reaches the same world state drawn or not. Each step publishes telemetry under
+`<scope>.physics.stats`. `physics.enabled` (seeded `1`) turns stepping off and on: while it is off
+the world holds still and the steps due are dropped. **Guide:** §5.4.
+
+#### `body:`
+
+**Schema:** `$defs/body`. **When:** start step 8, once every node exists.
+
+A node's rigid body in the scene's physics world: the motion alone (`dynamic`, `kinematic` or
+`static`), or a map.
+
+- **Motion.** `dynamic` (the default; `static` for a heightfield), `kinematic` or `static`. A
+  static body never moves. Another value warns and is `dynamic`.
+- **Shape.** `auto` (the default) collides with what the node draws: a heightfield as terrain, a box
+  or sphere primitive as itself, a plane as a thin slab under it, any other mesh as its convex hull
+  (dynamic or kinematic) or itself (static). `box` and `sphere` on another mesh fit its bounds;
+  `hull`, `mesh` and `terrain` name the rest. A `mesh` body that moves warns and is its hull. A
+  `terrain` without a heightfield warns and is skipped. Another value warns and is skipped.
+- **Placement.** The body starts at the node's world pose, its scale baked into the shape. A
+  skewed or mirrored transform warns, and the body takes its rotation and scale alone. A sphere
+  scaled unevenly warns and takes the largest scale. A terrain collides unrotated and unscaled at
+  the node's position: a rotation or scale on it warns.
+- **Mass.** `mass` in kg; 0 (the default) is `density` (1000 kg/m³) times the shape's volume.
+- `material` names a `physics:` material; an unknown one warns and the default is used.
+  `velocity` (m/s) and `angular_velocity` (rad/s) are its start. `linear_damping` and
+  `angular_damping` apply when given.
+
+A moving body poses its node each step, between the last two steps, wherever the node sits in the
+tree; a static body leaves its node as realized. A body on a node that draws no mesh of its own
+warns and is skipped, except where a type makes colliders:
+
+- A data node's body is its dataset's world, terrain or geometry, made once the dataset is ready
+  and again each time it changes. `region: [min_x, min_y, max_x, max_y]` cuts the world the physics
+  sees (a malformed one warns and is ignored), and `water_level:` gives it still water below that
+  level.
+- A `generated_world` node's body is its world's colliders: its terrain and buildings, static, and
+  walls at its edge as its `edge:` says.
+- A `water` node's body is its fluid field.
+
+Colliders a type makes are static, and stay where they were made: a transform on the node, a
+`shape:`, or a motion other than `static` warns. **Guide:** §5.4.
+
+#### `world:` (on a node and in the scene)
+
+**Schema:** `$defs/node_builtin/properties/world`, `$defs/scene/properties/world`. **When:** start
+step 8; switched at the next step after its key changes.
+
+A scene MAY hold several worlds and switch between them. `world: <name>` on a node makes it part of
+the world called `<name>`: a generated world, a data node's world, a terrain or a flat ground. One
+world is on at a time. The nodes of the others are out of the physics world and are not drawn: a
+world node with no `visible:` of its own follows `scene.world.on.<id>`.
+
+- `<scope>.scene.world.source` names the world on. It starts as that key's value when it names a
+  world, else the scene `world:` (`world: <name>`, or `{source: <name>}`), else the first node's
+  world. A scene `world:` that names no node's world warns. Writing another name switches at the
+  next step; a name no world has warns.
+- Under `scene.world` the reader publishes `sources` (the worlds' names), `node` and `kind`, `ready`,
+  `rev`, `status`, and `on.<id>` (`1` for each node of the world on).
+- `cell:` (m) publishes the navigator's grid of the world on under `scene.world.grid`, over a square
+  `half:` m either side of the centre (0: all of it).
+
+The vehicles the document's top-level `world:` block offers (§8.6) are spawned into this physics
+world and drive on the world that is on. **Guide:** §5.4.
+
+#### `wind:`
+
+**Schema:** `$defs/scene/properties/wind`. **When:** start step 8, before any node reads it.
+
+The scene's one wind. It seeds three keys in the document's scope while they are unset: `wind.speed`
+(m/s, the mean wind 10 m up; default 5), `wind.dir` (degrees, the way it blows, from +x toward +y;
+default 0) and `wind.gustiness` (0 for steady; default 0.25). A negative speed or gustiness is 0.
+`base` (m; 0) is the level the wind's height profile is measured from, read once. While
+`wind.speed` holds a number the scene has a wind, and every node that reads one follows it: the
+`water` sea, the `cloud_sky` deck, the trees of `forest_trees` and `generated_world`, and the
+physics world, where every dynamic body and vehicle feels its drag. Clearing `wind.speed` puts each
+node back on its own wind. **Guide:** §5.4.
+
+## 10. Widgets
+
+A widget is one node of the user interface's tree (§8.4). This section gives what a widget is
+(§10.1), the keys every widget takes (§10.2), each built-in type (§10.3), custom types (§10.4),
+and what a reader draws on each backend (§10.5). The schema gives each type's keys, as
+`$defs/w_<type>`; this section gives what they mean.
+
+### 10.1 What a widget is
+
+An item of a widget list (`$defs/widget`) is one of these.
+
+- **A map whose type is its first known type key** (`slider_int: Speed`). A reader looks for the
+  built-in types' keys in the loader's order, which is the order of §10.3
+  (`builtin_widget_types()`), and the first of them the map has is its type, wherever it stands in
+  the map. So `color:` beside `button:` is the button's colour, not a colour picker, and
+  `overlay:` beside `progress:` is the bar's caption, not an overlay window. The type key's value,
+  when it is a scalar, is the widget's label. Otherwise the label is empty.
+- **A map with `type:`.** A `type:` that names a built-in type wins over the key scan, so
+  `{type: tf_editor, color: [...]}` is a transfer-function editor. Its label is the value of its
+  type's key when that is a scalar, else `title:`, else `label:`, else `widget:`. A `type:` that
+  names any other type makes a custom widget (§10.4), but only when the map has no built-in type
+  key: a built-in type key in the map makes it that built-in type.
+- **A map with neither** is a group. A map whose only widget key is `children:` is a group with no
+  label. A map that is not empty and has neither a type key nor `children:` is a mistake: the
+  reader warns that its first key is no widget type, and loads an empty group.
+- **A scalar.** `separator`, `windows_menu`, `clock`, `bell` and `spinner` are those widgets
+  (`clock` and `bell` are the tray's, below `tray_icon:`). Any other scalar is a text showing it
+  as written.
+- An item that is a sequence warns, and is an empty group.
+
+Three keys make an item a site rather than a widget, and a reader looks for them first, in this
+order: `include:` (a unit's expansion), `load:` (a mounted fragment) and `mounts:` (a slot for
+fragments opened at run time). §4.4 and §7 specify them. A map with one of them is that site,
+whatever else it holds. The keys of §10.2 that an `include:` site carries, and its `background:`,
+`color:` and `context_menu:`, apply to the expansion and replace the unit's own. When the
+expansion is a window, the site's `pos:`, `size:`, `layout:`, `frame:`, `closable:`,
+`maximizable:`, `maximized:` and `resizable:` replace the unit's too, each only where the site
+gives it.
+
+Each built-in type's schema entry is a closed map. A key it does not list, other than an `x-` key
+(§2.4), is a schema problem (§4.2), and the reader ignores it.
+
+### 10.2 The keys every widget takes
+
+**Schema:** `$defs/widget_common`.
+
+Every widget, of any type, takes the keys of the entries from `id:` to `hover:`. A reader reads
+them after the keys of the widget's own type. The entries after them are keys that several types
+take with one meaning.
+
+#### `id:`
+
+The widget's stable identity. A reader keys the state a widget keeps between frames on it, under
+`tree.<id>`: a window's open state, geometry, maximize and raise request, a grid's track sizes, a
+tab bar's selection, a table's sort, a settings editor's search and a transfer-function editor's
+view. A type that needs an identity and has no `id:` makes one from its label, its `bind:` or its
+place in the tree, as its entry says; that one changes when the document changes around it. A
+group with an `id:` scopes its children's identities, so two groups may each hold a button with
+the same label.
+
+#### `title:`, `label:`, `widget:`
+
+The label of a widget written with `type:` (§10.1), in that order of preference. A widget written
+in the short form takes its label from its type key alone. A tab bar's child also takes its tab
+title from `label:` or `title:` (`tabs:`).
+
+#### `tab:`
+
+The child's title in a `tabs:` widget. It means nothing elsewhere.
+
+#### `visible_when:`, `enabled_when:`, `disabled_when:`
+
+Predicates on the read lane (§7.5), evaluated each frame the widget would be drawn.
+
+- While `visible_when:` is falsy, the widget and its subtree are not drawn. A widget that is not
+  drawn reads nothing, seeds nothing and fires nothing.
+- While `enabled_when:` is falsy, or `disabled_when:` is truthy, the widget and its subtree are
+  drawn but disabled: greyed where the backend greys, applying no edit and firing no handler. A
+  disabled spinner stands still, and a disabled `text_view:` runs no `on_top:`.
+- A predicate that fails hides (`visible_when:`) or disables (`enabled_when:`,
+  `disabled_when:`) its widget (§7.5).
+
+#### `tooltip:`
+
+Text the backend shows while the pointer rests on the widget, where the backend shows tooltips.
+Text that starts with `(` is an expression on the read lane, computed each frame. An expression
+that fails to evaluate is shown as written, and the reader does not warn: a tooltip that starts
+with `(` is more likely text than a broken expression. An empty tooltip is none. A heatmap's
+tooltip is per cell, and a table's does nothing (§10.3).
+
+#### `autofocus:`
+
+A flag. The widget, or the first widget inside it that can take keyboard focus, takes it when it
+appears: on the first frame it is drawn, and again each time it is drawn after a frame without it.
+It does not hold the focus. With several in one frame, the last one drawn wins. A backend with no
+keyboard focus ignores it.
+
+#### `repeat:`
+
+A count, or `{children: KEY}`, worked out every frame. The widget is a template drawn once per
+instance.
+
+- **A count** is a number, a state key holding one, or a read-lane expression giving one: that
+  many instances. A count below 0 is 0. A count past 4096 is 4096, and the reader warns. A count
+  that fails to evaluate warns once and keeps the last count it gave, or 0 when it never gave one.
+- **`{children: KEY}`** draws an instance per child of the state key `KEY`, in name order. `KEY`
+  is resolved as a `bind:` is, through a `link:` hole too (§7.3). A key that is not there, or has
+  no children, draws no instances. Past 4096 children the rest are left out, and the reader warns.
+  `KEY` MUST be a state key: an expression, or a map without `children`, warns, and the widget is
+  drawn once, not repeated. Another key in the map warns and is ignored.
+- A frame draws at most 16384 instances across all its repeats; past that the rest are skipped,
+  and the reader warns.
+- Each instance is drawn under an identity of its own, so the backend keeps instances' edits
+  apart: a count's instance under its index, a child's under the child's name. A child added or
+  taken out leaves the other children's instances, and what the backend keeps for them, as they
+  were. State a type keeps under `tree.<id>` is shared by the instances unless `id:` holds `{i}`
+  or `{key}`.
+- In each instance, `{i}` is its place this frame, from 0, and `{key}` is its child's name, or
+  under a count its index again. The reader replaces both, in the instance and in its children
+  and its context menu's items, in: `id`, the label, `bind`, `on`, `visible_when`,
+  `enabled_when`, `disabled_when`, `tooltip` and the pointer handlers; a chart's `series:` binds
+  and labels, `cursor:`, `log_y:` and `pick:`; a heatmap's `pick:`; a `text_view:`'s `on_top:`; a
+  `message_input:`'s `hint:`, `send:` and `on_change:`; a list's `current:`, `on_add:` and
+  `on_remove:`; a tab bar's titles; a settings editor's `root:` and `filter:`; computed
+  `options:`; a progress bar's or a plot's `overlay:`; `src:`, `status:`, `poster:`, `badge:` and
+  `emoji:`; `runs:` (a key or an
+  expression, or each written run's `text`, `href`, `on_click` and `tooltip`) and `on_link:`;
+  `icon:` (a button's, or each source of a menu item's icon set) and `selected:`; a `color:` from
+  a key or an expression; a `background:`'s `src`, `bind`, `status` and `color` from a key or an
+  expression; a table's `rows:` and column labels; and a `load:` site's `name:`, `link:` holes and
+  scope (§7.2). A table's cells keep their `{i}`, which is the table's row. Static `options:`,
+  `values:`, `def:`, `default:` and a custom type's props keep `{i}` and `{key}` as written.
+- A `repeat:` inside a repeated widget is not nested: its instances' `{i}` and `{key}` are its
+  own, and the outer instance's do not reach it. The reader warns about such a `repeat:`, except
+  inside a repeated `load:` site, whose fragment's repeats are its own.
+
+#### The pointer handlers
+
+`on_click:`, `on_hover:`, `on_hover_end:`, `on_drag:`, `on_drag_start:` and `on_drag_end:` are
+actions (§7.5) the reader queues when the backend reports the pointer on the widget's item.
+
+- `on_click:` runs once per click; `on_hover:` each frame the pointer is over the item; `on_drag:`
+  each frame the item is dragged; `on_drag_start:` and `on_drag_end:` once each, when a press on
+  the item begins and ends; `on_hover_end:` once, in the frame after the last one the item was
+  hovered or drawn.
+- A program gets an `event` dict: `x` and `y`, the pointer in the item's own pixels from its
+  top-left; `dx` and `dy`, the drag this gesture; `button`, from 1, 0 for none.
+  `on_hover_end:` gets no `event`, and neither does a bare name, which is handed to the host.
+- A disabled widget fires none of them.
+- A click is the innermost taker's. A widget that takes clicks of its own (a button, a field, a
+  picture that opens full screen, a heatmap's cell, a table's header, a link, a widget with an
+  `on_click:` of its own) keeps a click on it, and a group around it does not get that click.
+- On a group with `on_click:`, `on_hover:`, `on_hover_end:` or `hover: highlight`, the item is the
+  whole group, where the backend can make a group one item; elsewhere it is the group's last
+  widget.
+- A heatmap's `on_click:` and `on_hover:` are per cell; a table's do nothing (§10.3).
+
+#### `hover:`
+
+`highlight` draws a group lit while the pointer is over it, and makes the group one item (above).
+`none` is the default. Any other value warns and is ignored. It means nothing on a widget that is
+not a group.
+
+#### `bind:` and the starting value
+
+`bind:` is the state key a widget reads and, for most types, writes. It resolves by the bind rule
+(§7.1) in the scope the widget stands in. On a type that writes its key it is a state path. On a
+type that only reads (a text, a spinner, a progress bar, a plot, a `text_view:`, a picture's name,
+a window's title) it may instead be an expression, text that starts with `(`, computed on the read
+lane each frame. A type that needs a `bind:` and has none warns at load; each entry says whether
+its type does.
+
+A key is **unset** when it holds no value, or holds the empty string. When a widget that writes
+its key is drawn and the key is unset, the reader writes the widget's starting value there: its
+`def:` or `default:`, else the type's own (each entry says which). This is a write the walk makes
+itself (§6). `state:` and `init:` run before the first walk, so their values win (§8.3).
+
+#### Commits and `on:`
+
+A widget writes its key in the walk when its edit commits (§6):
+
+- a checkbox, a menu toggle, a choice, a tab and a list row on the edit;
+- a text field on Enter, and when the focus leaves it;
+- a slider on every change while it is dragged, then once at the end of the drag (or on each key
+  step); with `commit: release`, only at the end;
+- a colour picker and a transfer-function editor as their entries say.
+
+After the write, the reader queues the widget's `on:`, so the program sees the new value. `on:`
+runs once per commit, never once per frame of a drag. On a widget that has no value (a button, an
+action menu item, a tray icon) `on:` runs when it is clicked. An `on:` is a program, or a bare name
+handed to the host (§7.5).
+
+#### `children:`, `items:`
+
+The widgets a container holds. A group, a panel, a window, an overlay and a tab bar take
+`children:`. A menu takes `items:`, else `children:`; a menu bar `children:`, else `items:`; a
+tray icon `items:`; a custom widget `children:`, else `items:`. Where a type takes both and both
+are given, the reader reads the one it prefers and ignores the other.
+
+#### `context_menu:`
+
+**Schema:** `$defs/context_menu`.
+
+The menu a right-click, a long press, the Menu key or Shift+F10 opens over a window, an overlay, a
+group, a panel or a custom widget (a viewport). Its items are a menu's `items:`; written as
+`{id, items}`, its `id` names it for other documents' `contributes: context_menus:` (§8.4). On any
+other type the reader warns and ignores it.
+
+- Of the menus around the widget under the pointer (or with the focus), the innermost opens. Over a
+  widget with entries of its own (a field's Cut, Copy and Paste, a text's Copy, a picture's Save
+  image...), those come first and the items follow under a rule; over any other widget the items
+  are the menu. The document's menu does not reach into a window: a window without a menu of its
+  own adds none over its widgets.
+- Its items' programs and predicates see an `event` dict, taken when the menu opens: `on` (`group`,
+  `window`, `main`, or a custom widget's type), `id`, `menu`, `via` (`pointer`, `touch` or `key`),
+  `px` and `py`, and over a scene view the pick at that point (`node`, `hit`, `x`, `y`, `z`, `i`,
+  `j`, `k`, `value`, `axis`, `view`, `mods` as strings, and `tags` as a list). Every field is
+  always there; over a widget that is no scene view, `hit` is `"0"` and the others empty.
+- In a `repeat:`, `{i}` reaches its items. A menu opens only when it has items, its own or added.
+
+#### `background:`
+
+**Schema:** `$defs/background`.
+
+What a window, an overlay, a group or a panel draws behind its content. On any other type the
+reader warns and ignores it.
+
+- A scalar is a picture: a URI, loaded as an `image:`'s is, or the name of a published image. A
+  list `[r, g, b]` is a fill. A map takes `src:`, or `bind:` (a key or an expression naming one),
+  `auth:`, `status:` and `color:` (a fill, as §10.2 `color:` takes one, under the picture).
+- `fit:` is `cover` (the default), `contain` or `fill`; another value warns and is `cover`.
+  `opacity:` is 0 to 1 (1). Until the picture has loaded, or when it failed, no picture is drawn.
+- A window's background fills its inner area. A group that is a grid's cell fills its cell.
+  Another group's fills the area the group takes, at least its `size:`.
+- `terminal:` says what a terminal draws: `behind` (the default; the picture dimmed under the
+  content), `banner` (the picture as a row `banner_rows:` tall, 1 to 60, default 6, above the
+  content) or `none`. Another value warns.
+- A map with no `src:`, `bind:` or `color:` warns: it draws nothing.
+
+#### `color:`
+
+**Schema:** `$defs/color`, and `$defs/option_colors` on a radio.
+
+The colour of a `text:`'s text, a `button:`'s or `menu_item:`'s label, and a radio's caption,
+options and mark. On the colour picker, a `tf_editor:` and a custom type `color:` is that type's
+own key; on any other type the reader ignores it.
+
+- A colour written in the document is `[r, g, b]` (each 0 to 1), `"#rrggbb"`, `"#rgb"`,
+  `"r,g,b"`, or `c0` to `c7` (the chart's eight colour slots). `none` is the widget's own colour.
+- `{bind: key}` takes the key's value each frame. Text that starts with `(` is an expression on
+  the read lane, computed each frame. A key's or an expression's value is a colour in the same
+  forms; `""`, `none`, `default` or nil is the widget's own colour.
+- On a radio a list, written or from a key or an expression, gives each option its own colour. On
+  the other types a list's first colour is used.
+- A `color:` in none of these forms warns at load, and the widget keeps its own colour. A key or
+  an expression whose value is not a colour draws the widget's own colour, and warns once.
+
+### 10.3 The built-in types
+
+The 37 types the loader builds, one entry each, in the loader's order (`kBuiltinWidgetTypes`,
+`$defs/typed_widget`). Each is parsed in load step 7 and drawn in each frame's walk (§6). What an
+entry says a type draws on a backend that cannot draw it is §10.5's rule applied.
+
+#### `group:`
+
+**Schema:** `$defs/w_group`.
+
+A container: its `children:`, laid out by its `layout:`. It draws nothing of its own. Its label is
+not shown; it titles the group as a tab and names it as a grid.
+
+- `layout:` `kind:` `vertical` (the default) stacks the children. `horizontal` and `grid` put
+  them in cells, a cell per child and per instance of a repeated child. A child that
+  `visible_when:` hides takes no cell, so the cells after it move up.
+- `col_widths:` and `row_heights:` size the tracks. Each is an extent: px; `"N%"`, a share; a
+  number between 0 and 1, a share of that percent; or `0` or `auto`, the content's size.
+  `borders:` draws the seams between cells: `inner`, `outer`, `all` or `none` (the default), in its
+  `color:`.
+- With `layout: {resizable: true}` the user drags the seams. With `row_heights:` the grid is a
+  stack of panes, whose heights persist at `tree.<id>.tracks`; otherwise its column widths persist
+  at `tree.<id>.columns`. Each is comma-separated px, one entry per track, 0 for a track left at
+  its authored size. `<id>` is its `id:`, else its label, else one made from its place in the
+  tree. The reader seeds the grid from the key before it opens, and writes back what the user
+  dragged.
+- `size:` is the least area its `background:` takes. It does not size the children.
+- `background:`, `context_menu:`, `hover:` and the pointer handlers are §10.2's.
+
+**Guide:** §5.3, §5.12, §5.19, §7.1.
+
+#### `menubar:`
+
+**Schema:** `$defs/w_menubar`.
+
+The main menu bar. The document's `menubar:` block is one (§8.4). Its `children:` (else `items:`)
+are its menus, its tray icons (`tray_icon:`, `clock`, `bell`) and, when placed there, the Windows
+menu. It draws, in order: its own menus; the menus its document's `contributes:` names that it has
+not got (§8.4); the menus of the running applications (guide §5.25); the Windows menu, unless the
+document placed it (§8.4); then the tray at its right end. The tray holds its icons in the order
+written, then the icons of the running applications that hold `extend.tray`, then the bell and the
+clock where they are not placed.
+
+- `collapse:` is `auto` (the default: the menus fold into one menu, titled `≡`, when they and the
+  tray do not fit), `never` or `always`. A flag means `auto` (true) or `never` (false). Another
+  value warns and means `auto`.
+- The clock and the bell are the document's first bar's only.
+- A menu bar inside a mounted document is not drawn as a bar: it is that application's menu in the
+  outer document's bar (guide §5.25).
+
+**Guide:** §5.22, §5.23, §5.25.
+
+#### `menu:`
+
+**Schema:** `$defs/w_menu`.
+
+A menu titled by its label: in a menu bar, in another menu (a submenu), or in a context menu. Its
+`items:` (else `children:`) are drawn while it is open: menu items, menus, separators, the Windows
+menu, or any widget.
+
+- A menu straight in the document's bar whose title is the Windows menu's takes the Windows
+  menu's items after its own, under a rule, in place of a second menu of that title.
+- A menu straight in a bar also takes the items the documents it loads add to its title
+  (`contributes: menus:`, §8.4), after its own.
+
+**Guide:** §5.9, §5.30.
+
+#### `menu_item:`
+
+**Schema:** `$defs/w_menu_item`.
+
+One item of a menu, of two kinds.
+
+- **A toggle**, with `bind:`: a tick showing the key as a flag. A click writes `1` or `0`, then
+  queues `on:`. `def:` (a flag, default false) seeds an unset key. A toggle bound to a window's
+  `tree.<id>.open` keeps that window out of the Windows menu (§8.4).
+- **An action**, without `bind:`: a click queues `on:`. One with neither `bind:` nor `on:` warns,
+  and does nothing. Its label may be an expression, text that starts with `(`, computed each frame;
+  one that fails is shown as written.
+- An action's `icon:` is drawn before its label, where the backend draws menu icons: a picture (a
+  URI, fetched as an `image:`'s is, a published image's name, or an expression giving either); a
+  list of `{src, size}`, of which the reader draws the size that fits the line; or `{bind: KEY}`,
+  a set a program wrote at `KEY.<n>.src` and `KEY.<n>.size`. A set with nothing to draw yet shows
+  the label's first letter. Elsewhere the label stands alone. An `icon:` of another shape warns.
+- `color:` tints its label (§10.2).
+
+**Guide:** §5.3, §5.26, §6.8.
+
+#### `window:`
+
+**Schema:** `$defs/w_window`.
+
+A window, titled by its label, its `children:` its body, laid out by `layout:` as a group's is. Its
+identity is its `id:`, else its label. §8.4 (`windows:`) gives where a window opens and its keys
+`tree.<id>.*`.
+
+- **Open.** `tree.<id>.open` `0` means the window is not drawn at all. A window that is `closable:`
+  (the default) has a close button, which writes `0`, and seeds the key with `1`. A window with
+  `closable: false` has no close button, and is closed only when something writes `0`.
+- **Title.** `bind:`, a key or an expression, gives the title shown when its value is not empty.
+  The identity does not change with it.
+- **Place.** `pos:` is `[x, y]` in px from the work area's top-left, below a main menu bar: where
+  the window first opens.
+- **Size.** `size:` is `[w, h]`, or `{hint, min, max}`, each axis an extent; a percent is of the
+  view. A window with no size fits its content each frame, within `min:` and `max:`. Content that
+  does not fit scrolls.
+- **Geometry.** The window's place and size, as the backend reports them, persist at
+  `tree.<id>.geometry`, and seed the window when it is next drawn, so a place the user gives it
+  holds. While it is maximized they are not written.
+- **`resizable:`** (default true): the user resizes the window by an edge or a corner.
+- **`maximizable:`** (default true): a button fills the window to the screen under the menu bar,
+  and back. The state is `tree.<id>.maximized`, `1` or `0`, which a document may write.
+  `maximized:` is the state while that key holds nothing: `true`, `false` (the default), or
+  `phone`, maximized only where the view is a phone's (under 500 logical px on its short side).
+  Another value warns. A window that becomes maximized comes to the front.
+- **Raise.** A `1` written to `tree.<id>.raise` brings the window to the front, once; the reader
+  empties the key.
+- `frame: {border}` is the border's width in px. `background:` and `context_menu:` are §10.2's.
+- A repeated window is listed in the Windows menu once per instance, under the title that
+  instance shows.
+
+**Guide:** §5.8, §5.9, §5.12.
+
+#### `progress:`
+
+**Schema:** `$defs/w_progress`.
+
+A read-only bar: the number at `bind:` (a key or an expression) placed in [`lo`, `hi`], 0 and 1 by
+default, and clamped to its ends. An empty value is `lo`; text that is not a number reads as 0.
+
+- `overlay:` is a key or an expression whose text is drawn over the bar. Without one, the bar shows
+  its percent.
+- A missing `bind:` warns. `lo` >= `hi` warns, and the bar stays empty.
+- Without a bar of its own, the backend shows `label: [########------------] 40%`.
+
+**Guide:** §4.
+
+#### `plot:`
+
+**Schema:** `$defs/w_plot`.
+
+A read-only line graph of the comma-separated numbers at `bind:` (a key or an expression), oldest
+first. An item that is not a finite number is skipped.
+
+- The vertical range is [`lo`, `hi`]. With `lo` >= `hi` (both 0 by default) it is fitted to the
+  numbers.
+- `overlay:` is a key or an expression whose text is the graph's caption. `height:` is its height
+  in px, 60 by default; one not above 0 warns and is 60.
+- A missing `bind:` warns.
+- Without a graph of its own, the backend shows a text sparkline of the last 32 numbers, the newest
+  and the range.
+
+**Guide:** §4.
+
+#### `chart:`
+
+**Schema:** `$defs/w_chart`.
+
+Read-only curves: several series, each with its own x, with bands, gaps, markers, a log y axis
+and a play-head.
+
+- **Series** come from the subtree at `bind:` (`<bind>.s.<i>.{label, x, y, lo, hi, style}`, and
+  markers at `<bind>.m.<j>.{x, label, kind}`) and then from each `series:` entry: a key, or
+  `{bind, label, style}`. A series is a subtree with `y` and any of `x`, `lo` and `hi` (a band),
+  `label` and `style`, or a key holding comma-separated numbers (its y; its x 0, 1, 2, ...). An
+  empty or unreadable item is a gap. An entry's `label` and `style` win over the subtree's own.
+- **`style`** holds a line (`solid`, the default; `dashed`, `dotted`, `points`), a colour slot
+  (`c0` to `c7`) or `#rrggbb`. A series with no colour of its own takes its place in the list.
+- **`log_y:`** is a flag, or a key or an expression read each frame. On a log axis a y at or below
+  0 is a gap.
+- **Markers** are a vertical rule at `x` with its label: `kind` `best`, `elbow`, `plateau` or
+  `note` (the default).
+- `legend:` is `top` (the default), `right` or `none`; another value warns and is `top`.
+  `x_label:` names the x axis. `cursor:` is a key or an expression whose value is the x of a
+  vertical play-head. `height:` is px, 160 by default; one not above 0 warns and is 160.
+- **`pick:`**: a click writes the x nearest it of a shown series to the `pick:` key, then queues
+  `on:`. Without `pick:`, `on:` never runs.
+- A chart with neither `bind:` nor `series:` warns, and draws nothing. A `series:` entry with no
+  bind warns and is skipped. A series whose x and y, or whose band, differ in length, a style
+  word not known, and a marker kind not known each warn once.
+- Without a chart of its own, the backend shows a heading with the x range, a 32-column sparkline
+  per series on the shared axes with its newest value and range, then a line per marker and for
+  the cursor.
+
+**Guide:** §4.
+
+#### `settings:`
+
+**Schema:** `$defs/w_settings`.
+
+An editor for every key under `root:`, a key or a list of them, each drawn from the key's metadata
+(its comment, and the properties `access`, `unit`, `min`, `max`, `scale`, `type`, `choices` and
+`default`). The label, when not empty, is drawn above it.
+
+- **The editor a key gets:** a read-out for a read-only key or `access: telemetry`; a combo for
+  `choices`; for a `type`, a checkbox (`bool`), an integer (`int`), a number (`number`) or a text
+  field (anything else); without a type, a numeric editor, its kind from its unit, for a key with
+  a `unit` or with a `min` and a `max`; otherwise a text field. A number or an integer with a `min` and a `max` is a slider over them,
+  moving by ratio when `scale` is `log` or the range is positive and spans 100 times or more.
+- **Branches** under a root are groups: the keys first, in name order, then the branches.
+  `groups:` lists branches to put first among their siblings, each a key, `{key: title}` or
+  `{key: {title, help, open}}`. A branch with nothing shown under it is left out.
+- `filter:` keeps the keys whose path under the root matches one of its patterns (a glob with
+  `*`, `?` or `[...]`, else a substring) and none of those starting with `-`. `search: true` adds a
+  search box, its text at `tree.<id>.search`. `readouts: false` leaves out read-only keys. `open:
+  true` opens every group at first. `<id>` is its `id:`, else one made from its label and roots.
+- **Writes** go as any bound widget's (§10.2): `commit: release` makes its sliders write once,
+  at the end, and `on:` runs after each committed write and each reset. A key whose value is not
+  its default (its `default` property, else the value the editor first saw) offers a reset. A
+  value the key's kind does not take is not written, and warns once.
+- It lists at most 2000 keys and 32 levels, and warns once where it cuts.
+- No `root:` warns, and it shows nothing. A `groups:` entry naming no key warns and is skipped. A
+  `root:` or `filter:` entry that is not text warns and is skipped.
+- Without an editor of its own, the backend draws a flat list of its own widgets.
+
+**Guide:** §4.
+
+#### `overlay:`
+
+**Schema:** `$defs/w_overlay`.
+
+A window under another name. A reader reads and draws it exactly as a `window:`: its keys, its
+state at `tree.<id>.*` and its place in the Windows menu. Documents put windows over the scene
+under it (§8.4, `overlays:`).
+
+**Guide:** §5.8.
+
+#### `panel:`
+
+**Schema:** `$defs/w_panel`.
+
+A group under another name. A reader reads and draws it exactly as a `group:`.
+
+**Guide:** §5.3.
+
+#### `text:`
+
+**Schema:** `$defs/w_text`.
+
+Text, in one of three forms.
+
+- **A caption:** `text: Hello` shows its label.
+- **A value:** with `bind:` (a key or an expression), it shows `label: value`, or the value alone
+  when the label is empty.
+- **Rich text:** with `runs:`, a paragraph of styled runs and links (below).
+
+`color:` tints it (§10.2). `emoji:` names a key holding a map of shortcode names to picture URIs
+or to text. Each `:name:` the map names, 1 to 64 of `A-Z a-z 0-9 _ + -` between two colons not
+joined to a letter, digit or `_` outside them, is drawn as that picture, one line tall, where the
+backend can put a picture in a line. A name whose value is not a URI is replaced by that text. A
+name the map does not have stays as written, and so does a picture's name where the backend
+cannot draw it in a line. Names are looked up as written, then in lower case.
+
+**`runs:`** is a list written in the document, a key holding such a list, or an expression giving
+one. A run is a string, or `{text, style, href, on_click, tooltip}`.
+
+- `style` holds words among `bold`, `italic` and `code`; a word the reader does not know is
+  skipped. `href` makes the run a link. `on_click` makes it a link that runs that action. `tooltip`
+  is what the link shows while hovered or focused, else its `href`.
+- Runs from a key or an expression are data: their `on_click` never runs, so text that came from
+  elsewhere cannot carry a program.
+- `on_link:` runs when a link with no `on_click` of its own is activated, with `event.href`,
+  `event.text`, `event.index` (the run's place) and `event.link` (the link's, counting links
+  only). A link activated with no handler warns once.
+- A click on a link is the link's, not the text's `on_click:` nor a group's around it.
+- The label, when not empty, comes first, as `label: `. `wrap:` (default true) wraps at the spaces
+  between words; false breaks only at `\n`. `max_lines:` N keeps N lines, the last ending in an
+  ellipsis. `size:` N is the widest in px it wraps at. These four keys apply only with `runs:`.
+- At most 4096 runs and 256 KiB of text are drawn. A run that is neither a string nor a map warns
+  and is skipped, and so does a `runs:` of another shape.
+- Without rich text, the backend shows the runs' text on one line, and its links do nothing.
+
+**Guide:** §5.3, §5.11, §5.20, §5.26.
+
+#### `checkbox:`
+
+**Schema:** `$defs/w_checkbox`.
+
+A tick bound to a key as a flag. It reads the key's value as a flag: the spellings of §2.2, `t`
+and `f`, or any other integer, true when it is not 0. A click writes `1` or `0`, then queues
+`on:`. `def:` (a flag, default false) seeds an unset key. A missing
+`bind:` warns.
+
+**Guide:** §4, §5.3.
+
+#### `slider_int:`
+
+**Schema:** `$defs/w_slider_int`.
+
+An integer slider over [`lo`, `hi`], 0 and 100 by default. It writes as §10.2 says. `def:` (0)
+seeds an unset key.
+
+- `range: key` takes the range from the bound key's `min` and `max` properties, read each frame,
+  each falling back to `lo:` or `hi:` while the key has none. Another `range:` warns, and `lo:` and
+  `hi:` apply.
+- `commit:` is `live` (the default) or `release`; another value warns and is `live`.
+- A missing `bind:` warns. `lo` >= `hi` warns.
+
+**Guide:** §4, §5.3.
+
+#### `slider_float:`
+
+**Schema:** `$defs/w_slider_float`.
+
+A number slider over [`lo`, `hi`], 0 and 1 by default, keyed as `slider_int:` is. `def:` (0)
+seeds an unset key. `fmt:` is the printf format of its value (`%.3f`).
+
+- `log: true` moves the handle by ratio rather than by difference. It needs `lo` > 0: otherwise it
+  warns, and the slider is linear. A backend without one draws the linear slider.
+- `range:`, `commit:` and the warnings are `slider_int:`'s.
+
+**Guide:** §4, §5.3.
+
+#### `combo:`
+
+**Schema:** `$defs/w_combo`.
+
+A drop-down choice of `options:`.
+
+- `options:` is a list, or an expression (a string) giving one, evaluated each frame.
+- `values:` is a list parallel to a written `options:`: the key holds `values[i]` for option
+  `i`. Without it the key holds the option's text.
+- `default:`, else `def:`, seeds an unset key; without either, the first value seeds it.
+- The option shown is the one whose stored value the key holds. A key holding none of them shows
+  the first, and is not written.
+- A pick writes the option's stored value, then queues `on:`.
+- With no options to show it draws nothing.
+- Warnings: no `bind:`; no `options:`; `values:` beside a computed `options:` (the values are
+  ignored); `values:` and `options:` of different lengths (the values are ignored).
+
+**Guide:** §5.3.
+
+#### `radio:`
+
+**Schema:** `$defs/w_radio`.
+
+The same choice as `combo:`, with the same keys and behaviour, its options shown stacked. `color:`
+colours it, or each option with a list (§10.2). A backend with no radio buttons draws it as a
+combo.
+
+**Guide:** §5.3, §5.26.
+
+#### `radio_row:`
+
+**Schema:** `$defs/w_radio_row`.
+
+A `radio:` with its options side by side.
+
+**Guide:** §5.3, §5.26.
+
+#### `input_text:`
+
+**Schema:** `$defs/w_input_text`.
+
+A one-line text field bound to a key. While it is not being edited it shows the key's value. It
+writes on Enter, and when the focus leaves it, then queues `on:`.
+
+- `default:`, else `def:`, seeds an unset key; without either the key is written empty.
+- `password: true` shows a mask in place of each character, never the text itself. It is masking
+  only: the key holds the text as any field's does.
+- A missing `bind:` warns.
+
+**Guide:** §5.10.
+
+#### `input_int:`
+
+**Schema:** `$defs/w_input_int`.
+
+An integer field bound to a key. On a commit the text is read as an integer; text that does not
+start with one keeps the current value. When `lo` and `hi` differ (both 0 by default) the value is
+clamped to [`lo`, `hi`]. It is then written, and `on:` queued. `def:` (0) seeds an unset key. A
+missing `bind:` warns, and so does `lo` > `hi`.
+
+**Guide:** §4.
+
+#### `tf_editor:`
+
+**Schema:** `$defs/w_tf_editor`.
+
+A transfer-function editor bound to a key holding a `cvc::tf::model` as text
+([TRANSFER_FUNCTIONS.md](TRANSFER_FUNCTIONS.md)).
+
+- An unset key is seeded with `default:` (a model, as text or a map), else the preset `preset:`
+  names, else the default model; `color:`, `alpha:`, `isocontours:`, `domain:`, `opacity_cubed:`
+  and `resolution:` then replace those parts. A `default:` or a part that does not parse warns,
+  and the seed is made without it.
+- A key whose model does not parse warns once, and the editor shows the last good model.
+- An edit that changes the model writes the model's text, then queues `on:`. An edit that leaves
+  the model as it is writes nothing. `interactive_updates:` (default true) commits on every frame
+  of a drag; false commits at the release only.
+- It reads the overlays published beside the model (the data range, a histogram, a contour
+  spectrum, a contour tree, an interval), or at the keys `range:`, `histogram:`,
+  `contour_spectrum:`, `contour_tree:` and `interval:` name.
+- Its view (the layers shown, the zoom) persists at `tree.<id>.view.*`, `<id>` its `id:`, else its
+  label, else `tf_editor`. `layers:` (`histogram`, `contour_spectrum`, `contour_tree`),
+  `show_color:`, `show_opacity:`, `show_isocontours:`, `log_histogram:` and `info:` set the first
+  view. `height:` is its height in px.
+- No `bind:` warns, and the widget draws a text saying so. A layer or a preset not known warns.
+- Without an editor of its own, the backend gets one composed of sliders, colour pickers and
+  buttons.
+
+**Guide:** §5.4.
+
+#### `image:`
+
+**Schema:** `$defs/w_image`.
+
+A picture: an image the host published, or a picture by URI. Its name is the value at `bind:` (a
+key, or an expression) when that is not empty, else `src:` (text, or an expression). A name that
+starts with `http://`, `https://`, `file://`, `cvc://` or `state://` is a URI; any other names a
+published image.
+
+- **By URI** the picture loads off the frame, through the host's network and its allowlist, with
+  the credential `auth:` names. Until it loads the widget shows a placeholder of its box; a failure
+  shows a darker one, says why in its tooltip, and is tried again later. `status:` names a key the
+  reader keeps `loading`, `ready` or `failed` in, with the reason at `<key>.error`.
+- **`size:`** is a width in px (the height follows the picture; 256 by default), `"N%"` of the
+  width the widget has on its line, or `[W, H]`, a box (`H` may be `auto`). `fit:` fills a box:
+  `contain` (the default), `cover` or `fill`. `shape:` is `rect` (the default) or `circle`.
+  `max_height:` keeps a picture whose height follows its shape no taller, narrower instead.
+- A URI naming a video (`.mp4`, `.webm`, `.mov`, `.m4v`) plays as a decorative video: silent,
+  looping, by itself (`video:`).
+- `fullscreen: true`: a click on the picture shows it alone, filling the view, until Esc or a click
+  on it. `badge:`, text or an expression, is a label drawn over the picture, dimmed under it.
+  `save: false` leaves Save image... out of its context menu.
+- A `fit:` or `shape:` not known warns, and the default applies. `auth:` beside a `src:` that is
+  neither a URI nor an expression warns.
+- Without a way to draw a published image, the backend shows its name as text.
+
+**Guide:** §5.11, §5.13, §5.29.
+
+#### `button:`
+
+**Schema:** `$defs/w_button`.
+
+A button: a click queues `on:`.
+
+- `icon:` is a picture drawn in place of the label: a URI (fetched as an `image:`'s, with `auth:`),
+  a published image's name, or an expression giving either. It is one line of text tall, or
+  `icon_size:` px. Until it loads, when it fails, when it is empty, and where the backend draws no
+  pictures on buttons, the label shows.
+- `selected:` is `true`, `false` or an expression. While it holds, the button is drawn pressed in;
+  `false` marks a button of such a row that is never the chosen one. It is a look only.
+- `color:` tints the label (§10.2).
+- No `on:` warns. An `icon:` with no label warns. A `selected:` that is none of its forms warns.
+
+**Guide:** §5.27.
+
+#### `separator:`
+
+**Schema:** `$defs/w_separator`.
+
+A rule between the widgets before and after it, in a body or in a menu. Its value means nothing.
+
+**Guide:** §5.3.
+
+#### `windows_menu:`
+
+**Schema:** `$defs/w_windows_menu`.
+
+The built-in Windows menu (§8.4, `windows_menu:`), placed. In a menu bar, or in a menu of one, it
+draws the Windows menu there, as a menu titled by its label (else the menu's own title), and the
+menu is not drawn again at the bar's end. Elsewhere it draws nothing. Its label, when it has one,
+renames the document's Windows menu. A value of `false`, `no` or `off` turns the document's Windows
+menu off. In a mounted document it is ignored: that document's windows are in the outer one's
+menu.
+
+**Guide:** §5.9.
+
+#### `spinner:`
+
+**Schema:** `$defs/w_spinner`.
+
+An activity indicator. The host turns it by its own frame clock, not by state, so it turns while
+the document's programs wait.
+
+- Its text is its label, or the value at `bind:` (a key or an expression) when it has one. A bare
+  `spinner` has none.
+- `glyphs:` is `braille` (the default) or `ascii` (`| / - \`); another value warns and is
+  `braille`. A surface without braille turns the ASCII glyphs.
+- Disabled, it stands still.
+
+**Guide:** §4.
+
+#### `video:`
+
+**Schema:** `$defs/w_video`.
+
+A video player for the URI at `src:` (or an expression giving one).
+
+- `controls:` (default true) draws Play / Pause, a seek slider, Mute and Loop, with the backend's
+  own widgets. With `controls: false` it is a decorative picture, and `autoplay:`, `loop:` and
+  `muted:` default to true; otherwise they default to false.
+- `poster:` is a picture shown until the first frame. `size:` (480 by 270 by default), `fit:`,
+  `shape:` and `max_height:` are `image:`'s, applied to its frames. `auth:` and `status:` are
+  `image:`'s.
+- **Its state** is under `bind:`, else under a key the reader makes at
+  `ariadne.media.players.p<n>`: `state` (`idle`, `loading`, `ready`, `playing`, `paused`,
+  `ended`, `failed`, `remote` or `unsupported`), `playing` (`1`/`0`; a write plays or pauses),
+  `position` and `duration` (seconds), `seek` (a write seeks there; the reader empties it), `muted`
+  and `loop` (`1`/`0`; a write changes them), `error`, and `fullscreen` (`1`/`0`; a write opens or
+  closes the full-screen view).
+- `autoplay: true` starts it once it can, and from then on, until the user presses Play or Pause,
+  it plays while its picture shows.
+- `fullscreen: true` adds a Full screen button. `badge:` is `image:`'s. `save: false` leaves Save
+  video... out of its context menu.
+- A player whose widget a frame did not draw is paused, and closed a few seconds later.
+- A host with no player sets its state to `unsupported` and offers to open the URI elsewhere.
+- No `src:` warns. A `fit:` or `shape:` not known warns, and the default applies.
+
+**Guide:** §5.13.
+
+#### `audio:`
+
+**Schema:** `$defs/w_audio`.
+
+A `video:` with no picture: the same keys, controls and state, 320 px wide by default.
+`fullscreen:` and `badge:` are for a picture: each warns here.
+
+**Guide:** §5.13.
+
+#### `text_view:`
+
+**Schema:** `$defs/w_text_view`.
+
+A read-only, scrollable text buffer: the text at `bind:` (a key or an expression), in lines split
+at `\n`. The backend keeps its scroll position under the bound key, so a view that comes back keeps
+its place.
+
+- `height:` is px; 0 (the default) is the rest of the window. A height below 0 warns and is 0.
+- `follow:` (default true) keeps the view at the bottom while lines arrive, if it is there.
+  `wrap:` (default true) wraps long lines.
+- `on_top:` runs when the view reaches its top, once each time it gets there.
+- A missing `bind:` warns.
+- Without a view of its own, the backend shows the last lines that fit as text.
+
+**Guide:** §5.15.
+
+#### `message_input:`
+
+**Schema:** `$defs/w_message_input`.
+
+A field to post a message from.
+
+- **Enter sends it:** the reader queues `on:` with `event.text` the message, and writes the empty
+  string to `bind:`. A message that is empty or only blanks is not sent. The field keeps the focus.
+- Losing the focus keeps the draft at `bind:`. A draft a program writes there shows while the
+  field is not being edited.
+- `multiline:` (default true) lets the user add a line (Shift+Enter; a terminal may need Alt+Enter
+  or Ctrl+J). `max_lines:` (4) is how tall it grows before it scrolls. `max_length:` caps it in
+  bytes (0, the default: no cap). `hint:` shows while it is empty. `send:` labels a button that
+  sends it, where the backend draws one.
+- `live: true` writes the draft to `bind:` at every change. `on_change:` implies `live`, and runs
+  each time the draft changes with `event.text` the draft; changes between two drains run it once,
+  with the draft as it is then. After a send it runs with `""`.
+- A bare-name `on:` gets no `event`.
+- No `bind:` warns. No `on:` warns. `max_lines:` below 1 warns and is 4; `max_length:` below 0
+  warns and is no cap.
+
+**Guide:** §5.15.
+
+#### `tray_icon:`
+
+**Schema:** `$defs/w_tray_icon`.
+
+An icon at the menu bar's right end. It is drawn only as a child of a `menubar:`; elsewhere it
+draws nothing.
+
+- Its label is a named icon (`warning`, `error`, `info`, `check`, `gear`, `mail`, `sync`,
+  `user`, `network`, `star`, `clock`, `menu`, `bell`) or any text, drawn as written. A surface
+  without the named glyphs draws each name's ASCII stand-in.
+- `badge:`, text or an expression, is drawn over its corner; `""` and `"0"` show none. `tone:`
+  (`info`, the default; `warn`; `error`; or an expression giving one) colours the badge.
+- `icon:` is a picture in place of the glyph: a URI (with `auth:`), a published image's name or an
+  expression giving either. The glyph shows until it loads, if it fails, and in a terminal.
+- A click queues `on:`. An icon with `items:` opens them as a menu instead.
+- When the bar is too narrow, after its menus fold, the icons nearest the menus go into one
+  overflow icon at the tray's left end, which lists them as a menu.
+- The scalar `clock` and `bell` are the tray's clock and its bell for the host's notifications. In
+  a menu bar they are placed there, among the icons; elsewhere they turn the clock or the bell on
+  (§8.4, `clock:` and `notifications:`).
+
+**Guide:** §5.22, §5.24.
+
+#### `tabs:`
+
+**Schema:** `$defs/w_tabs`.
+
+A tab bar bound to a key.
+
+- **Over `children:`**, each child is a tab, titled by its `tab:`, else its `label:`, else its
+  `title:`, else its own label, else `Tab <n>` (from 1). Only the selected child is drawn, under the
+  bar.
+- **Over `options:` alone** (with `values:`, as `combo:` takes them) it is a bar and nothing more.
+- The key, `bind:` or else `tree.<id>.tab` (`<id>` its `id:`, else one made from its label), holds
+  the selected tab's title or value. `default:`, else `def:`, else the first seeds an unset key. A
+  write to the key from anywhere selects that tab. A pick writes the key, then queues `on:`.
+- Neither `children:` nor `options:` warns. `values:` and `options:` of different lengths warn,
+  and the values are ignored.
+- A backend without tabs draws a row of radio buttons.
+
+**Guide:** §5.3.
+
+#### `list:`
+
+**Schema:** `$defs/w_list`.
+
+The rows of a state array, one selected, with Add and Remove. The row count is at `bind:` and row
+`i`'s fields at `<bind>.<i>.<field>`. Each row shows its `field:` (`name` by default).
+
+- The selection is the row's index at `current:` (default `<bind>.current`), `-1` for none. A click
+  on another row writes its index, then queues `on:`.
+- `add: true` adds an Add button. It appends a row with the fields `new_item:` gives (`{n}` in a
+  value is the row's number, from 1; without `new_item:` its `field:` holds the number), writes the
+  count, selects the row, then queues `on_add:`.
+- `remove: true` adds a Remove button. It deletes the selected row, moving each row after it up
+  (its whole subtree), writes the count and the selection, then queues `on_remove:`.
+- `rows:` is how many rows show at once (6, at least 1). A count that is not a number is 0; the
+  count is at most 100000.
+- No `bind:` warns. A `new_item:` that is not a map warns and is ignored.
+- A backend without a list draws its rows as stacked radio buttons with the two buttons under
+  them.
+
+**Guide:** §5.3.
+
+#### `heatmap:`
+
+**Schema:** `$defs/w_heatmap`.
+
+A grid of cells from the subtree at `bind:`, each filled by its value from a colour ramp.
+
+- **The subtree** holds `rows`, `cols`, and `cells.<r>.<c>` with `v` (the value), `text`, `mark`
+  (truthy: a corner triangle in `mark_color:`, white by default) and `tip`. A cell with no children
+  is its value alone. A cell with no value is drawn empty. `row_labels` and `col_labels` are
+  children or comma-separated text. A side past 256 cells draws its first 256, and warns.
+- **`ramp:`** is a list of `[value, colour]` stops, sorted by value. Between two stops the colour
+  is mixed in proportion; past the ends it is the end stop's. With no ramp every value is one grey.
+  The reader colours the cells, so every backend shows the same colours.
+- `cell_size:` (28) and `gap:` (2) are px. `labels:` is a flag, `none`, or `{rows, cols}`
+  (default: both drawn). `legend:` is `none` (the default), `bottom` or `right`; true means
+  `bottom`.
+- **Its `tooltip:`** is the hovered cell's, with `{row}`, `{col}`, `{v}`, `{text}`,
+  `{row_label}`, `{col_label}` and `{mark}` filled in, and computed on the read lane when it is
+  then an expression. Without one, a cell's `tip` is its tooltip.
+- **Its `on_click:` and `on_hover:`** run per cell, with the cell as `event`: `row` and `col`, `v`
+  (nil with no value), `text`, `row_label`, `col_label` and `mark`.
+- **`pick:`**: a click on a cell writes `<pick>.row`, `<pick>.col`, then `"row,col"` to `<pick>`,
+  then queues `on:` with the cell as `event`. The cell `<pick>` names is outlined.
+- No `bind:` warns. `on:` without `pick:` warns: it never runs. A ramp stop that is not
+  `[value, colour]`, a `cell_size:` not above 0, a `gap:` below 0, a `legend:` not known and a bad
+  `mark_color:` each warn, and the default applies.
+- Without a heatmap of its own, the backend shows the label, a line of column labels, then a line
+  per row with each cell's text (else its value), `*` after a marked cell and `.` for no value.
+
+**Guide:** §4.
+
+#### `table:`
+
+**Schema:** `$defs/w_table`.
+
+One grid: a header row of `columns:` over `rows:` rows of `cells:`.
+
+- **Columns:** each is a label, or `{label, width, sort}`. `width:` is an extent, as a
+  `col_widths:` entry takes. `sort:` is the key a click on the header sorts by; a column without
+  one does not sort.
+- **Rows:** `rows:` is a count, as `repeat:` takes one. `cells:` has one widget per column, the
+  template of every row, `{i}` the row from 0; each row is drawn under its own identity. A cell
+  that `visible_when:` hides is drawn empty and keeps its place.
+- **The sort** is text at `bind:`, else at `tree.<id>.sort`: `""` for none, `name` for ascending,
+  `-name` for descending. A click on a sortable header makes it that column descending when it was
+  that column ascending, and ascending otherwise; it writes the key, then queues `on:`. A write
+  from anywhere else changes the header's arrow and runs no `on:`. The reader does not sort rows:
+  the document does, in `on:`.
+- `resizable:` (default true) lets the user drag the column seams; the widths persist at
+  `tree.<id>.columns`, as a resizable grid's (`group:`). `borders:` is a layout's.
+- `<id>` is its `id:`, else its label, else one made from its place in the tree.
+- Its own `on_click:`, `on_hover:` and `tooltip:` do nothing: they belong on its cells.
+- No `columns:` warns, and it draws nothing. No `rows:` warns, and it draws its header alone.
+  Fewer cells than columns warn, and the rest of each row is empty. More warn, and the extra cells
+  are dropped. A cell's `repeat:` warns and is ignored.
+
+**Guide:** §5.3, §7.1.
+
+#### `app_settings:`
+
+**Schema:** `$defs/w_app_settings`.
+
+Where the settings pages that running documents add are drawn (§8.4, `contributes:`). Its label,
+or its `section:`, is `applications` (the default) or `main_window`; another value warns and is
+`applications`.
+
+- It draws each page of its section, under a heading of the application's name and the page's
+  title: the document's own pages, then those of each running mount that holds `extend.settings`,
+  in the order they opened.
+- Each page's widgets are bound and run in the scope, and with the functions, of the document that
+  added it.
+- In the `main_window` section only the application in the main view (`front:`) shows its pages,
+  and the document's own show only while no application is there.
+
+**Guide:** §5.31.
+
+#### `color:`
+
+**Schema:** `$defs/w_color`.
+
+An RGB picker bound to a key holding `"r,g,b"`, each 0 to 1.
+
+- `default:`, else `def:`, seeds an unset key; without either, `1,1,1`. A value that does not
+  parse shows white.
+- `fmt:` is `rgb` (a field per channel, the default) or `hex` (one `#rrggbb` field beside the
+  swatch); another value warns and is `rgb`. A backend without the hex form draws the `rgb` one.
+- A committed edit writes `"r,g,b"`, then queues `on:`.
+- A missing `bind:` warns.
+- Without a picker, the backend shows `label: r,g,b` as text.
+
+**Guide:** §5.26.
+
+### 10.4 Custom widget types
+
+**Schema:** `$defs/custom_widget`, `$defs/w_custom`.
+
+A map with `type:` naming no built-in type, and holding no built-in type key (§10.1), is a widget
+of a custom type. Its handler is the host's.
+
+- **Props.** Every key the loader does not read itself is the widget's props, kept as a tree of
+  values for its handler. The keys a reader reads itself are `type`, `title`, `label`, `widget`,
+  `bind`, `on`, `children`, `items`, `id`, `visible_when`, `enabled_when`, `disabled_when`,
+  `tooltip`, `repeat`, `autofocus`, `hover`, `context_menu` and the pointer handlers, with §10.2's
+  meaning.
+- **`bind:`** resolves as any widget's. A reader reads the key's value as text and hands it to the
+  handler; when the handler reports a committed edit, the reader writes it there. `on:` is the
+  handler's to fire: a reader does not queue it by itself. Events the handler reports are queued
+  with their fields, as `on:` is.
+- **Children** are drawn only where the handler draws them.
+- **Dispatch.** A reader draws the widget with the handler registered for its type: one composed of
+  built-in widgets, which draws on every backend (`register_widget_type`), else one the backend
+  draws itself (`custom_widget`). With neither it draws a placeholder, the text `[<type>?]`, and
+  the load warns that the type has no handler. A document declares the types it needs in
+  `customs:` (§8.1), and a required type the reader lacks refuses the load.
+- **Schema.** The schema checks the keys of the types libcvc bundles, below, and of those a host
+  registered an entry for (`register_custom_schema`, guide §14.5). Any other custom type's keys
+  are open: only the shared keys are checked.
+
+The types below are libcvc's. Each draws only on a host that registers it; elsewhere it is a
+placeholder.
+
+#### `type: viewport`
+
+**Schema:** `$defs/w_viewport`.
+
+A view of a scene inside a window: the document's `scene:`, one of its `scenes:` (`scene: <id>`),
+or a mounted document's (`scene: {mount: <as>}`). cvcGL's GL hosts register it
+(`src/cvcGL/ariadne/scene_views.cpp`).
+
+- Its name is `view:`, else its `id:`, else `view`. Its camera is at
+  `<prefix>.viewers.<view>.camera`, under the scene's own prefix wherever the widget stands. A
+  `camera:` naming one of the scene's cameras, or `main`, draws from that camera instead.
+- It draws the untagged nodes and those with a tag in `show:` (every tag when unset), less those
+  with a tag in `hide:`. `bind:` names a key whose value is the tags to show, read each frame, in
+  place of `show:`. `override:` restyles nodes in this view only, in order.
+- `input:` true (the default) lets a drag turn the camera; `false` ignores the pointer; `pick`
+  makes the left button pick. A pick writes its fields under `pick:` (default
+  `viewers.<view>.pick`), resolved as `bind:` is, then runs `on_pick:` with them in `event`.
+  `pointer:` names a key the view writes a hover pick under.
+- Its right-click menu's `event` carries the pick at the click (§10.2, `context_menu:`).
+- A scene the host has not realized draws a line of text saying so.
+
+**Guide:** §5.18.
+
+#### `type: stream_view`
+
+**Schema:** `$defs/w_stream_view`.
+
+The newest frame of a live video stream, drawn as an image. Its stream is the value at `bind:`
+when not empty, else `stream:`; with neither it draws nothing. The reader publishes each new frame
+as the image of the stream's name and draws that image, so a still image the host published under
+the name shows when the stream is not live. With no image it draws a line of text saying so.
+`size:` is a width in px (the height follows each frame), or `[w, h]`, a box each frame is fitted
+inside with its shape kept; missing, malformed or not positive, it is a 256 px width. cvcGL's
+ImGui hosts register it (arigl), and so do `ari` and `arigl --terminal` for the terminal
+(`src/cvcGL/ariadne/stream_view_widget.cpp`, `src/cvc/ariadne/stream/stream_view.cpp`).
+
+**Guide:** §4.
+
+#### `type: status_dot`
+
+**Schema:** `$defs/w_status_dot`.
+
+A small filled circle whose colour comes from state, a status light beside a name. The value at
+`bind:` is `"COLOUR"` or `"COLOUR TOOLTIP..."`: `green`, `red`, `black`, `amber`, `grey`, or
+`"r,g,b"` in 0 to 1. The words after the colour are its tooltip. An empty value, or one that names
+no colour, draws no dot and keeps its space. `size:` is the diameter in px, above 0 and at most 64;
+otherwise 10. cvcGL's ImGui hosts register it (`src/cvcGL/ariadne/status_dot_widget.cpp`).
+
+**Guide:** §4.
+
+#### `type: labeled`
+
+**Schema:** `$defs/w_labeled`.
+
+A caption (its label: `title:`, else `label:`) and, under it, the value at `bind:`, read-only. It
+is composed of `text:` widgets, so it draws on every backend of a host that registers it (arigl,
+in a window or a terminal; `src/cvcGL/ariadne/bundles.cpp`).
+
+**Guide:** §4.
+
+#### `type: scene_menu`
+
+**Schema:** `$defs/w_scene_menu`.
+
+The Scene menu's items, placed as a child of a `menu:`, into which it draws them: toggles for the
+shadows and the grid, axes and bounds, and ticks that open the `scene_panel` and, when the host
+has a stage lighting rig, the `stage_lighting_panel`. cvcGL's hosts with a scene register it
+(`src/cvcGL/ariadne/scene_panels.cpp`).
+
+**Guide:** §4.
+
+#### `type: scene_settings`
+
+**Schema:** `$defs/w_scene_settings`.
+
+The Scene menu's items without the panel ticks, on the scene the host names as focused, else the
+document's (arigl's Settings menu). Registered with `scene_menu`.
+
+**Guide:** §4.
+
+#### `type: scene_panel`
+
+**Schema:** `$defs/w_scene_panel`.
+
+cvcGL's scene panel, in a window of its own, opened by `scene_menu`'s tick. Registered with
+`scene_menu`.
+
+**Guide:** §4.
+
+#### `type: stage_lighting_panel`
+
+**Schema:** `$defs/w_stage_lighting_panel`.
+
+The stage lighting rig's panel, in a window of its own, opened by `scene_menu`'s lighting tick. On
+a host with no rig it draws nothing. Registered with `scene_menu`.
+
+**Guide:** §4.
+
+### 10.5 Backends
+
+A backend draws the tree and reports the user's edits; the reader owns the tree and the state. A
+backend never writes state: it draws the value it is handed and returns the edit, and the reader
+writes it (§10.2). libcvc's backends are ImGui (`src/cvcGL/ariadne/ImGuiBackend.cpp`), FTXUI
+(`src/cvc/ariadne/ftxui_backend.cpp`) and tvision (`src/cvc/ariadne/tvision_backend.cpp`, whose
+window bodies are FTXUI's). The browser pages run the same backends: arigl-web ImGui, `ari.html`
+FTXUI.
+
+**What a reader MUST do on every backend:**
+
+- Draw every built-in widget: in the backend's own form, or else in the text form its §10.3 entry
+  gives. A backend without a type's own form gets a form made of the widgets it has: a radio as a
+  combo, a tab bar as a row of radio buttons, a list as radio buttons and two buttons, a settings
+  editor as a flat list of fields, a transfer-function editor of sliders, pickers and buttons, a
+  message field as a text field.
+- Keep every widget's state behaviour the same: what it reads, seeds and writes, when it commits,
+  and which handlers it queues. A form made of other widgets writes what the type's own would.
+- Not substitute one widget for another on its own. A document that needs something only some
+  backends draw says so in `requires:` (§8.1), or asks with `(has? ...)` and chooses itself. A
+  capability token that names a feature below holds only where the backend draws it.
+- Show a `password: true` field's mask, never its text.
+- Never apply an edit, nor fire a handler, of a disabled widget.
+
+**What a reader MAY leave out where a backend cannot draw it,** drawing the widget without it:
+
+- pictures: an image, a background, a button's or a tray icon's or a menu item's picture, a
+  picture in a line of text (the label, the glyph, the shortcode or the image's name shows
+  instead), and a picture's badge;
+- colours, and the look of a chosen button;
+- tooltips, and the pointer handlers (a backend that reports no pointer on an item fires none),
+  and a group as one item (a group's `on_click:` is then its last widget's);
+- right-click menus;
+- window chrome: a close button, a maximize button, resizing by an edge, raising a window;
+- columns: a grid may flow its cells as a vertical stack;
+- the tray's own form (each icon is then a menu at the bar's end) and folding the menu bar;
+- a picture's width as a share of its line (the widget's own width is used);
+- rich text's styles and links (the runs' text shows on one line);
+- the full-screen view of a picture, and a player (the media widget says `unsupported`);
+- a scene: a viewport and the other scene widgets are placeholders on a host that draws no scene,
+  which warns that it ignores the scene (§5.1).
+
+A backend without pixels places and sizes in its own units. libcvc's terminal backends convert a
+document's px by a nominal cell of 8 by 16 px, and convert reported geometry back, so geometry
+persisted under one backend holds under another.
+
+A custom type's handler is a backend's or a host's: where neither has one, the widget is a
+placeholder (§10.4).
+
+## 11. Built-ins
+
+This section says what a document's programs (§7) can call: the evaluator's special forms, the
+core built-ins and the standard library every program has, the verbs on the state tree, on
+processes and on messages, and the verbs Ariadne's hosts register. The syntax of a program is
+[STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md); this section does not restate it.
+
+Each family has an entry. **Registered** says where libcvc binds it and which hosts have it;
+**Lanes** says which lanes of §7.5 have it; **Guide** points at the explanation. Where the guide
+is not [ARIADNE.md](ARIADNE.md), the entry names the document.
+
+### 11.1 Values, errors and lanes
+
+**Values.** A program computes with these values. `(type-of x)` returns the name in the first
+column.
+
+| `type-of` | Value |
+|---|---|
+| `"nil"` | nil: the literals `nil`, `false` and `#f` |
+| `"bool"` | true (`true`, `#t`, the symbol `t`), or false, which only a built-in returns, as `(not true)` does |
+| `"int"` | a signed 64-bit integer |
+| `"float"` | a double |
+| `"string"` | UTF-8 text |
+| `"bytes"` | octets |
+| `"symbol"` | a name, as `quote` returns it |
+| `"list"` | a list; `()` is the empty list |
+| `"dict"` | string keys to values, in the order they were added |
+| `"closure"` | a function made by `lambda`, `defun` or `defclass` |
+| `"native_fn"` | a built-in or a host verb |
+| `"generator"` | a lazy sequence (§11.3, *Generators*) |
+| `"data_object"` | a value a host made: a volume, a mesh, a stream |
+
+- Nil and false are falsy. Every other value is truthy, `0`, `""` and `()` included.
+- The symbols `nil` and `t` always evaluate to nil and true. A program cannot rebind them.
+- A list or a dict is held by reference. `append`, `set-nth`, `del-nth`, `set-attr` and
+  `del-attr` change it in place, and every holder sees the change. Every other built-in leaves
+  its arguments as they were.
+
+**The printed form** of a value is what `print` and `str` write, and what `state-set` stores for
+a list or a dict.
+
+- nil is `nil`, the booleans `#t` and `#f`, an int its digits.
+- A float is the shortest text that reads back as the same double: `0.1`, `1e+21`, `inf`, `nan`.
+- A string is its text between double quotes, with nothing escaped.
+- Bytes are `b"…"`: printable ASCII as it is, `"` and `\` escaped, every other octet `\xNN`.
+- A symbol is its name. A list is `(a b c)`, a dict `{"k": v, "k2": w}`.
+- A function is `<closure>` or `<native_fn>`, a generator `<generator>`, a host value
+  `<data_object:TYPE>`.
+- Past 64 KiB the text stops, and ends with `…` (U+2026).
+
+**Errors.** A built-in that fails raises an exception (§11.3, *Errors and exceptions*), which a
+program can catch with `try`.
+
+- Calling a name bound to nothing is a `NameError`. Calling a value that is not a function is a
+  `TypeError`.
+- The head of a call MUST be a symbol. `((lambda (x) x) 1)` is a `TypeError`; `apply` calls a
+  function value.
+- The core built-ins (§11.3) raise `TypeError` for a wrong number of arguments or an argument of
+  the wrong type. For the other built-ins this section says "an error" and does not fix the
+  class, unless it names one.
+- A built-in whose result would be larger than the per-call allocation limit raises
+  `MemoryError` before it builds the result. The limit is the smaller of `limits.max_alloc_bytes`
+  (16 MiB by default) and what is left of the program's memory budget.
+- A budget that runs out (§7.5) is not an exception. It ends the program, and no handler or
+  `finally` runs.
+
+**Lanes.** §7.5 runs programs in two lanes.
+
+- **The read lane** has exactly these names: the special forms §7.5 lists, the read-lane
+  built-ins below, `has?` (§11.9) and a host's read functions (§11.8).
+- **The action lane** has every name in this section that its host registered, with one
+  exception: `init:` (and a fragment's `init:`) lacks the runtime's own verbs, which need a
+  running document (§11.7: *Applications*, *Notifications*, *Window and clipboard*, *Files*). In
+  `init:` an async verb runs in place and blocks until it is done, and `with-lock` never waits: a
+  busy lock is as `:timeout 0`.
+- A host MAY run a document in a sandbox (the shell's principals: a `file:` or `remote:`
+  document). A sandboxed program has the core built-ins, the standard library, the state verbs,
+  the sandbox-safe verbs (§11.7) and the verbs its shell entry grants by name in `verbs:`. Any
+  other host verb raises `PermissionError`, and `has?` answers false for it.
+
+**The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
+`float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
+`or`, `list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
+`state-exists`, `state-children`, `state-data-get`, `state-json`, `state-root-path`,
+`state-has-expiry`, `state-is-expired`, `json-parse`, `json-encode`, `time-now`, and every
+standard-library function (§11.4) except `math.random`.
+
+**Async verbs.** An async verb starts work that may take a while (a network request, a job). A
+call parks the program until the work is done and returns its value; the program resumes in a
+later drain (§6). Each async verb `NAME` also has `NAME-async`, which returns a future at once;
+`await`, `await-all` or `msg-recv` waits for it (§11.6). An async verb is an error on the read
+lane.
+
+**Guide:** §2.1, §2.2;
+[STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §2.
+
+### 11.2 Special forms
+
+**Registered:** the evaluator (`special_forms.h`, `stackless_evaluator.cpp`), in every program.
+**Lanes:** both; the read lane has only the forms §7.5 lists.
+
+A special form's arguments are not evaluated before the form runs; each form says which of them
+it evaluates. A form with the wrong number or shape of arguments is a `TypeError` naming the
+form. A program cannot rebind a special form's name. `with-lock` (§11.6) looks like one, but it
+is a binding the state verbs add, and a program may rebind it.
+
+#### Values and sequence
+
+- `(quote x)`, written `'x`: `x`, not evaluated.
+- `(begin e…)`: evaluates each in order; the last value, or nil for `(begin)`.
+- `(eval e)`: evaluates `e`, then evaluates that value as an expression in the same scope. A
+  string is its own value: `eval` does not parse text.
+- `(root)`: the program's top-level expression, as a value. In a generator's body, the body.
+
+#### Conditions
+
+- `(if c then [else])`: evaluates `c`, then one branch. Without `else`, a falsy `c` gives nil.
+  More than one `else` form is a `TypeError`.
+- `(and e…)`: evaluates left to right and stops at the first falsy value, giving false. Otherwise
+  the last value; `(and)` is true.
+- `(or e…)`: evaluates left to right and stops at the first truthy value, which it gives.
+  Otherwise false; `(or)` is false.
+- Passed as a value (`(apply and lst)`), `and` and `or` are functions of arguments already
+  evaluated, with the same results.
+
+#### Bindings and functions
+
+- `(set name e)`: binds `name` to the value of `e` in the innermost scope (the program's, a
+  function call's, a `let`'s or a handler's), and gives the value. It does not change a binding
+  of `name` in an outer scope.
+- `(let ((name e)…) body…)`: a new scope. Each `e` is evaluated in order, in the new scope, so a
+  binding sees the ones before it. The last body value. A binding that is not `(name e)` is a
+  `TypeError`.
+- `(lambda (param…) body…)`: a closure over the current scope. A call binds each parameter to its
+  argument in a new scope and evaluates the body forms in order. A call with a different number
+  of arguments is a `TypeError`.
+- `&rest` in a parameter list makes the function take any number of arguments, bound as one list
+  to the last parameter. A document SHOULD write it only as `(&rest name)`.
+- `(defun name (param…) body…)`: `lambda`, and binds `name` to the closure in the current scope.
+  It gives the closure.
+- `(return e)`: leaves the innermost function call with the value of `e`.
+- `(defmacro name (param…) body…)`: from then on in this program, a call `(name arg…)` is
+  replaced by the body with each parameter replaced by its argument, not evaluated (nil for a
+  missing one), and the result is evaluated in place.
+
+#### Loops and generators
+
+- `(while c body…)`: evaluates the body forms in order while `c` is truthy. Its value is nil, or
+  what `break` gives.
+- `(for name coll body…)`: `coll` is a list or a generator; anything else is a `TypeError`. For
+  each element in order, binds `name` to it in the current scope and evaluates the body forms.
+  Its value is nil, or what `break` gives.
+- `(break [e])`: leaves the innermost `while` or `for` with the value of `e`, or nil. It passes
+  through `begin`, `let`, `if` and the other forms between.
+- `(yield e)`: in a generator's body, gives the value of `e` to the `next`, `for` or `collect`
+  that advanced it, and waits there.
+
+#### Classes
+
+- `(defclass Name [Parent] (method (self param…) body…)…)`: binds `Name` to a constructor and
+  `Name.__cls_dict__` to the class: a dict with `__name__`, `__super__` (the parent's class dict,
+  when there is a parent), and each method as a closure that takes the instance first.
+  - `Parent` is a symbol or a one-symbol list. A document MUST NOT name a parent that is not a
+    class.
+  - A class without its own `init` or `finalize` has its parent's; with no parent, `init`
+    returns the instance.
+  - `(Name arg…)` makes an instance, a dict whose `__class__` is the class dict, calls `init`
+    with the instance and the arguments, and gives the instance, whatever `init` returns.
+- `(super self method arg…)`: calls `method` (a symbol, not evaluated) of the parent of `self`'s
+  class, or the nearest ancestor that has it, with `self` and the arguments. No `__class__` or
+  no parent is a `TypeError`; no such method is a `KeyError`.
+
+#### Exceptions
+
+- `(try body… (catch (Type var) handler…)… (finally cleanup…))` and `(raise [e])`: §11.3,
+  *Errors and exceptions*.
+
+**Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §2, "Special Forms",
+"Generators and Lazy Sequences", "The `break` Statement".
+
+### 11.3 Core built-ins
+
+**Registered:** `builtins::make_default_environment()` (`builtins.cpp`), in every program of
+every host. **Lanes:** the action lane has all of them; the read lane has those §11.1 lists.
+
+A program may shadow a built-in's name in its own scope with `set` or `defun`. Other programs
+keep the built-in.
+
+#### Arithmetic
+
+| Call | Result |
+|---|---|
+| `(+ x…)` | the sum; 0 with none |
+| `(- x)`, `(- x y…)` | `x` negated; `x` minus the rest; 0 with none |
+| `(* x…)` | the product; 1 with none |
+| `(/ x)`, `(/ x y…)` | `1/x`; `x` divided by each of the rest, in order |
+| `(% x y)` | the remainder, with the sign of `x` |
+
+- Arguments are numbers; anything else is a `TypeError`.
+- `+`, `-`, `*` and `%` give an int when every argument is an int, and otherwise a float. `/`
+  always gives a float: `(/ 7 2)` is 3.5 and `(/ 6 3)` is the float 2.
+- `+` and `*` also take a list of numbers in place of a number, and add or multiply its elements.
+- Division by zero, with `/` or `%`, is an `ArithmeticError`.
+- An int result that does not fit in 64 bits is not specified.
+
+#### Comparison
+
+| Call | Result |
+|---|---|
+| `(< x y)`, `(> x y)`, `(<= x y)`, `(>= x y)` | a bool; `x` and `y` are numbers, an int compared with a float by value |
+| `(= x y)`, `(!= x y)` | whether the two are, or are not, the same value |
+
+- Each takes exactly two arguments.
+- `=` is true when both have the same type and value. An int and a float are never equal:
+  `(= 1 1.0)` is false.
+- Strings, bytes, symbols, booleans and numbers compare by value.
+- Lists compare element by element. Dicts compare entry by entry, in order, keys and values, so
+  two dicts with the same entries in another order are not equal.
+- Closures, generators and host values compare by identity. Two native functions are never
+  equal.
+- A list or dict that holds itself, or shares parts, is compared without looping.
+
+#### Logic
+
+- `(not x)`: true when `x` is falsy, else false.
+- `and`, `or`: special forms (§11.2), and functions when passed as values.
+
+#### Strings
+
+| Call | Result |
+|---|---|
+| `(str x)` | the printed form of `x` (§11.1). A string comes back quoted: `(str "a")` is `"\"a\""` |
+| `(str-concat x…)` | the arguments joined: a string as it is, anything else in its printed form |
+| `(url-encode x)` | `x` percent-encoded: `A-Z a-z 0-9 - _ . ~` kept, every other byte `%XX` in capitals |
+| `(url-decode x)` | each `%XX` decoded and each `+` a space; a `%` not followed by two hex digits stays |
+
+- `url-encode` and `url-decode` take a string; another value is used in its printed form.
+- `length` (*Lists*) counts a string's code points. The `string.*` functions (§11.4) do the rest.
+
+#### JSON
+
+| Call | Result |
+|---|---|
+| `(json-parse text)` | the value JSON `text` (a string or bytes) holds |
+| `(json-encode x [indent])` | `x` as JSON text: compact, or `indent` spaces a level |
+
+- An object is a dict in the document's key order, an array a list, a string a string, `true` and
+  `false` the booleans, `null` nil.
+- A number with no fraction and no exponent is an int when it fits in 64 bits, and otherwise a
+  float. Any other number is a float. A number too large for a double is an error.
+- A repeated key keeps its first place and takes its last value.
+- Text that is not valid UTF-8, and a `\u` escape of a lone surrogate, become U+FFFD.
+- Malformed text is a `ValueError` whose message names the line and column, with `line`, `col`
+  and `offset` fields. A raw control character in a string is malformed.
+- Lists and dicts nest at most 512 levels, both ways; deeper is a `ValueError`.
+- `json-encode` writes a float in its shortest round-trip form, with `.0` added when that has
+  neither a point nor an exponent. Nil is `null`.
+- `json-encode` raises a `TypeError` for a symbol, a function, bytes, a generator or a host
+  value. It raises a `ValueError` for `nan`, an infinity, a list or dict that contains itself, and
+  a string that is not valid UTF-8. A value held twice is written twice.
+- `indent` is `true` (2), nil or 0 (compact), or 1 to 10.
+
+#### Lists
+
+| Call | Result |
+|---|---|
+| `(list x…)` | a new list of the arguments |
+| `(car l)` | the first element; an empty list is an `IndexError` |
+| `(cdr l)` | a new list of all but the first; `()` for an empty list |
+| `(cons x l)` | a new list, `x` and then `l`'s elements |
+| `(nth l i)` | the element at index `i`, from 0; out of range is an `IndexError` |
+| `(set-nth l i x)` | sets element `i` of `l` in place; gives `x`; out of range is an `IndexError` |
+| `(append l x)` | adds `x` to the end of `l` in place, as one element; gives `l` |
+| `(slice l start [end])` | a new list of the elements from `start` up to `end` (the length by default); each index clamped to `0..length` |
+| `(del-nth l i)` | removes element `i` of `l` in place; gives it; out of range is an `IndexError` |
+| `(length x)` | a list's elements, a string's code points, or a dict's entries |
+
+#### Dicts
+
+| Call | Result |
+|---|---|
+| `(dict k v …)` | a new dict of the pairs, in order. A key that is not a string is used in its printed form. An odd number of arguments is a `TypeError` |
+| `(get-attr d k)` | the value of key `k`; a missing key is a `KeyError` |
+| `(set-attr d k v)` | sets `k` to `v` in place, adding the key at the end if it is new; gives `v` |
+| `(del-attr d k)` | removes `k` in place; gives its value; a missing key is a `KeyError` |
+
+- A key given twice to `dict` is kept twice; `get-attr`, `set-attr` and `del-attr` act on the
+  first.
+- A built-in exception class (*Errors and exceptions*) is read-only: `set-attr` or `del-attr` on
+  one is a `TypeError`.
+- `collections.dict-keys`, `dict-values` and `dict-merge` (§11.4) list and merge dicts.
+
+#### Types and conversion
+
+| Call | Result |
+|---|---|
+| `(type-of x)` | the type's name (§11.1) |
+| `(is-null x)` | whether `x` is nil |
+| `(is-int x)`, `(is-float x)`, `(is-string x)`, `(is-bytes x)`, `(is-list x)` | whether `x` has that type |
+| `(int x)` | an int: an int as it is; a float truncated toward zero; a bool 1 or 0; a string, the decimal integer it starts with |
+| `(float x)` | a float: a float as it is; an int widened; a bool 1.0 or 0.0; a string, the number it starts with |
+
+- A string is read after any leading spaces, and text after the number is ignored: `(int "12px")`
+  is 12. A string that does not start with a number is a `ValueError`. Any other type is a
+  `TypeError`.
+- `isinstance`: *Objects*.
+
+#### Generators
+
+| Call | Result |
+|---|---|
+| `(generator f)` | a generator that runs closure `f`'s body; each `yield` gives a value |
+| `(range end)`, `(range start end [step])` | a generator of ints from `start` (0) up to, not including, `end`, by `step` (1) |
+| `(next g)` | the next value, or nil once `g` is exhausted |
+| `(gen-done? g)` | whether `g` is exhausted |
+| `(generator? x)` | whether `x` is a generator |
+| `(collect g)` | a list of every value left in `g` |
+
+- `generator` takes a closure; `next`, `gen-done?` and `collect` take a generator; anything else
+  is a `TypeError`.
+- `range` takes ints; a step of 0 is a `ValueError`. A negative step counts down.
+- A generator is used once: a value it has given is not given again.
+- An exception raised in a generator's body ends the generator and is raised where it was
+  advanced.
+- A generator's body may not use `with-lock`.
+
+#### Objects, apply and send
+
+| Call | Result |
+|---|---|
+| `(apply f l)` | `f` called with the elements of list `l` as its arguments |
+| `(send obj "method" arg…)` | the method of `obj`'s class, or of the nearest ancestor that has it, called with `obj` and the arguments |
+| `(isinstance x Class)` | whether `x` is an instance of `Class` or of a class derived from it |
+
+- `apply`'s `f` is a closure or a native function. Its call runs as the program's own steps.
+- `send`'s `obj` is a dict with `__class__`; without one it is a `TypeError`. A missing method is
+  a `KeyError`; a value that is not a function is a `TypeError`.
+- `isinstance`'s `Class` is a class's constructor (what `Name` is bound to) or its class dict;
+  anything else is a `TypeError`. It works for every class, not only exceptions.
+
+#### Errors and exceptions
+
+An exception is an instance of `Exception` or of a class derived from it. Its fields:
+
+| Field | Meaning |
+|---|---|
+| `message` | a string |
+| `data` | what the raiser attached; nil by default |
+| `cause` | the exception being handled when this one was raised, or nil |
+| `origin` | `"dsl"`, `"builtin"`, `"native"`, `"python"`, `"async"` or `"wasm"` |
+| `traceback` | the expressions being evaluated at the raise, innermost last, at most 64 |
+
+One from a native function also has `function`. A C++ exception of no mapped type is a
+`NativeError` with `native_type`, and a Python one a `PythonError` with `python_type`.
+
+The forms and functions:
+
+- `(raise e)` raises `e`, which MUST be an exception; anything else is a `TypeError`. `(raise)` in
+  a handler raises again the exception it handles; elsewhere it is a `RuntimeError`.
+- `(try body… (catch …)… (finally cleanup…))`:
+  - The body runs as a `begin`. If it finishes, the `try` gives its value.
+  - If it raises, the catch clauses are tried in order. `(catch (Type var) handler…)` matches an
+    instance of `Type` or of a class derived from it. `(catch (Type) …)` binds nothing.
+    `(catch (var) …)` catches every exception. A lone symbol is a class when it names one where
+    the `try` is, and otherwise the variable.
+  - `Type` is looked up when its clause is tried. A name that is not a class is a `NameError`,
+    which replaces the exception being matched.
+  - The first match runs its handler in a scope of its own, with `var` bound, and the `try` gives
+    the handler's value. With no match the exception goes on.
+  - `finally`, the last clause, runs whenever control leaves the `try`: the body or a handler
+    finished, an exception left, or a `return` or `break` passed through. Its value is dropped.
+    An exception, `return` or `break` in it replaces what was leaving.
+  - A `try` needs at least one `catch` or a `finally`.
+- `(error message [data])` is `(raise (RuntimeError message data))`. A message that is not a
+  string is used in its printed form.
+- `(assert c [message [data]])` gives nil when `c` is truthy. Otherwise it raises an
+  `AssertionError` whose message is `assertion failed`, or `assertion failed: <message>`, with
+  `data`. Its traceback ends at the `assert` form.
+- `(Class message [data])` makes an exception of a built-in class, and so does a derived class
+  whose `init` calls its parent's.
+
+The built-in classes:
+
+| Class | Parent | Raised for |
+|---|---|---|
+| `Exception` | | the root |
+| `RuntimeError` | `Exception` | `error`; a native failure with no better class |
+| `TypeError` | `Exception` | a wrong type or argument count; a malformed form; calling a non-function |
+| `ValueError` | `Exception` | a well-typed but invalid value |
+| `NameError` | `Exception` | an undefined name |
+| `KeyError` | `Exception` | a missing key, method or attribute |
+| `IndexError` | `Exception` | an index out of range |
+| `ArithmeticError` | `Exception` | division by zero; an overflow a verb checks |
+| `MemoryError` | `Exception` | the per-call allocation limit |
+| `ParseError` | `Exception` | source that does not parse; adds `line` and `col` |
+| `TimeoutError` | `Exception` | a wait that ran past its timeout |
+| `NativeError` | `RuntimeError` | a C++ exception of no mapped type |
+| `PythonError` | `RuntimeError` | a registered Python function's exception |
+| `WasmError` | `RuntimeError` | a WebAssembly guest's trap |
+| `LockError` | `RuntimeError` | a `with-lock` refused; `reason`, `key`, `mode` |
+| `DeadlockError` | `LockError` | a lock wait that would close a cycle; `cycle` |
+| `PermissionError` | `Exception` | a verb, channel or lock key the program is not allowed |
+| `AssertionError` | `Exception` | `assert` |
+| `RecursionError` | `RuntimeError` | a call back into a script engine from inside one of its calls |
+
+- The built-in classes are read-only. A program that defines a class of the same name binds the
+  name in its own scope and leaves the built-in one alone.
+- An exception no `try` catches ends the program. Ariadne reports it with its class, message and
+  traceback (§7.5: the reader warns).
+- A step, time or memory budget, a kill and an interrupt are not exceptions (§11.1).
+
+#### Hashing and randomness
+
+| Call | Result |
+|---|---|
+| `(sha256 x)` | the SHA-256 digest of `x`, as 32 bytes |
+| `(sha256-hex x)` | the same digest as 64 lowercase hex digits |
+| `(random-token n [encoding])` | `n` bytes (1 to 256) from the operating system's secure random source, as text: unpadded base64url (the default) or `"hex"` |
+
+- `x` is a string (its UTF-8 bytes) or bytes; anything else is a `TypeError`.
+- A count that is not an int is a `TypeError`; one outside 1 to 256, or another encoding, is a
+  `ValueError`.
+- None of the three is on the read lane. `math.random` (§11.4) is not a secure source.
+
+#### Print
+
+- `(print x…)` writes one line to the host's standard output: the arguments' printed forms
+  (§11.1), separated by spaces. A string prints quoted. It gives nil. Lines printed by several
+  programs at once never interleave.
+
+**Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §2,
+"Built-in Functions", "Exceptions";
+[STATE_EXEC_EXCEPTIONS.md](STATE_EXEC_EXCEPTIONS.md) §2.
+
+### 11.4 The standard library
+
+**Registered:** `stdlib.cpp`, a frozen scope behind every default environment, in every program
+of every host. **Lanes:** the action lane has every function; the read lane has every one but
+`math.random`.
+
+Every name carries its module's prefix, so none clashes with a core built-in. A program that
+binds a stdlib name shadows it in its own scope only. A wrong number of arguments or an argument
+of the wrong type is an error. Functions that build a list, a string or bytes do their work in
+slices, under the program's budget, and are held to the per-call allocation limit (§11.1).
+
+#### `string`
+
+Indices and lengths count code points.
+
+| Function | Arguments | Result |
+|---|---|---|
+| `string.length` | s | its code points, an int |
+| `string.byte-length` | s | its bytes, an int |
+| `string.char-at` | s i | code point `i` as a string; `i` out of range is an error |
+| `string.substring` | s start [len] | `len` code points from `start`, or to the end; past the end `""` |
+| `string.upper`, `string.lower` | s | ASCII letters changed; other text as it is |
+| `string.trim` | s | without leading and trailing space, tab, CR and LF |
+| `string.starts-with`, `string.ends-with`, `string.contains` | s t | a bool |
+| `string.split` | s [delim] | a list of the parts between each `delim` (a space by default); `""` splits into code points |
+| `string.join` | list sep | the list's strings joined by `sep`; an element that is not a string is an error |
+| `string.replace` | s from to | every `from` replaced by `to`; an empty `from` gives `s` |
+| `string.encode` | s ["utf-8"] | `s` as bytes; any other encoding is an error |
+
+#### `bytes`
+
+| Function | Arguments | Result |
+|---|---|---|
+| `bytes.length` | b | its octets, an int |
+| `bytes.byte-at` | b i | octet `i`, an int 0 to 255; out of range is an error |
+| `bytes.slice` | b start [len] | `len` octets from `start`, or to the end; past the end empty |
+| `bytes.concat` | b… | the arguments joined |
+| `bytes.decode` | b ["utf-8"] | a string; bytes that are not valid UTF-8, or another encoding, are an error |
+
+#### `math`
+
+| Function | Arguments | Result |
+|---|---|---|
+| `math.sqrt`, `math.log` | x | the square root; the natural logarithm; a float |
+| `math.sin`, `math.cos`, `math.tan` | x (radians) | a float |
+| `math.pow` | x y | `x` to the power `y`, a float |
+| `math.abs` | x | an int for an int, else a float |
+| `math.floor`, `math.ceil`, `math.round` | x | an int; `round` takes a half away from zero |
+| `math.min`, `math.max` | x y… | the least or greatest, a float |
+| `math.clamp` | x lo hi | `x` held to `lo..hi`, a float |
+| `math.pi`, `math.e` | none | the constant, a float |
+| `math.random` | none | a float in [0, 1), not from a secure source |
+
+#### `collections`
+
+| Function | Arguments | Result |
+|---|---|---|
+| `collections.map` | list f | a list of `(f x)` for each element |
+| `collections.filter` | list f | a list of the elements for which `(f x)` is truthy |
+| `collections.reduce` | list f init | `(f acc x)` folded from the left, starting at `init` |
+| `collections.zip` | a b | a list of two-element lists, as long as the shorter |
+| `collections.flatten` | list | its elements, with the elements of each list among them in its place, one level |
+| `collections.sort` | list | a new list, sorted, stable |
+| `collections.sort-by` | list key [desc] | a new list of rows by `key`, stable, descending when `desc` is truthy |
+| `collections.reverse` | list | a new list, reversed |
+| `collections.range` | [start] stop [step] | a list of ints, as `range` gives them; a step of 0 is an error |
+| `collections.unique` | list | the first occurrence of each value, in order, equal as `=` says |
+| `collections.dict-keys`, `collections.dict-values` | d | a list of its keys, or values, in order |
+| `collections.dict-merge` | d1 d2 | a new dict: `d1`'s entries, then `d2`'s; a key both have keeps `d1`'s place and takes `d2`'s value |
+
+- `map`, `filter` and `reduce` take the list first. `f` is a closure or a native function; a
+  closure runs as the program's own steps, under the read lane's rules when called there.
+- `sort` compares numbers by value and strings by their bytes. A list that mixes numbers and
+  strings, or holds other values, sorts in an order this section does not fix.
+- `sort-by`'s `key` is a string, a dict element's field, or an int, a list element's index;
+  anything else is an error. Numbers compare by value and come before strings. Strings compare
+  naturally: a run of digits against a run of digits by its number, so `"1.9"` comes before
+  `"1.10"`; otherwise by bytes. An element without the key, or with a nil one, sorts first
+  ascending and last descending; any other value sorts after the strings.
+
+**Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §11.
+
+### 11.5 State verbs
+
+**Registered:** `register_intrinsics` (`intrinsics.cpp`), in every program of every host.
+**Lanes:** the action lane has all of them; the read lane has the readers §11.1 lists.
+
+**Paths.** Every path a state verb takes is relative to the program's scope (§7.2, §7.3). A path
+is split on `.`; each segment is trimmed and empty ones are dropped. The empty path names the
+scope's own node. A read sees through a hole (§7.3) to its target, and a write through a
+read-write hole writes the target. Each node holds text; a node that was never written is
+absent.
+
+#### Reading
+
+| Call | Result |
+|---|---|
+| `(state-get p)` | the node's text; nil when it is absent |
+| `(state-exists p)` | whether the node exists |
+| `(state-children p)` | a list of every node under `p`, its descendants included, in pre-order, each by its full name from the application's root; `()` when `p` is absent |
+| `(state-root-path)` | the program's scope, as a path from the application's root; `""` for none |
+| `(state-json p)` | the subtree's values as JSON text, keyed by paths relative to `p` (`""` for `p`'s own); nil when absent |
+| `(state-data-get p)` | a copy of what the node's data channel holds; nil when nothing |
+
+- A full name from `state-children` starts with the scope. A program makes it relative by
+  removing `(state-root-path)` and the dot after it.
+- `state-data-get` returns a value the program stored as a deep copy, octets stored there as
+  bytes, and any other host value as a data object.
+
+#### Writing
+
+| Call | Result |
+|---|---|
+| `(state-set p x)` | writes `x` as the node's text, making the node and its parents as needed; nil |
+| `(state-delete p)` | removes the node and its subtree; nil |
+| `(state-data-set p x)` | stores `x` on the node's data channel; nil |
+| `(state-set-tree p x)` | writes a value of dicts, lists and scalars as the subtree at `p`; nil |
+| `(state-from-json p text)` | sets each value of JSON `text` (as `state-json` writes it) under `p`; nil |
+
+- `state-set` writes a string as it is, an int as its digits, a float in its shortest form
+  (§11.1), a bool as `true` or `false`, nil as `""`, and any other value in its printed form.
+- `state-delete` removes the node itself: a hole's node, not its target. An empty or absent path
+  does nothing, so a program cannot remove its scope's node.
+- `state-data-set` stores nil, a bool, a number, a string or a symbol as it is, bytes as their
+  octets, and anything else as a deep copy. A closure, a native function, a generator, a future,
+  a lock form or an instance of a class, at any depth, is a `RuntimeError`, and the node is left
+  as it was. An instance of a built-in exception class is copied.
+- `state-set-tree`: a dict's keys and a list's indices name child nodes; a scalar is written as
+  `state-set` writes it; a list's node holds its length and a dict's `""`. The subtree is
+  replaced: a child the value does not name is removed. A node whose text does not change is not
+  written. The whole value is checked first, so a value that cannot be written changes nothing.
+  A value other than nil, a bool, a number, a string, a list or a dict is a `TypeError`. A key
+  that is empty, holds a `.` or starts or ends with a space, a list or dict that contains itself,
+  nesting deeper than 512, and an empty path are `ValueError`s.
+- `state-from-json` checks the whole document first; a malformed one changes nothing and is an
+  error naming the line.
+
+#### Atomic updates
+
+Each reads and writes one node with no other write between: not another program, not the host.
+
+| Call | Result |
+|---|---|
+| `(state-incr p [delta])` | adds `delta` (1) to the node's number and gives the new one |
+| `(state-cas p expected new)` | when the node's text equals `expected`, writes `new` and gives true; else false |
+| `(state-swap p new)` | writes `new` and gives the text it replaced, nil for absent or `""` |
+
+- Scalars compare and store as `state-set` writes them. Nil as `expected` matches an absent or
+  empty node, and nil as `new` stores `""`. A list or dict is a `TypeError`.
+- `state-incr` reads the node as a number literal; an absent or empty node is 0, and other text is
+  a `ValueError` that leaves the node. An int plus an int stays an int, and an overflow is an
+  `ArithmeticError`; otherwise the sum is a float. A delta that is not a number is a
+  `ValueError`.
+- `state-cas` makes an absent node only when `expected` is nil; `state-swap` and `state-incr`
+  always make it.
+- A path through a read-only hole is an error: these verbs never write the hole's own node.
+- A write whose new text equals the old one succeeds without writing.
+
+#### Watches
+
+| Call | Result |
+|---|---|
+| `(state-watch p f)` | an int id. From then on, while the program runs, each change of the node's text interrupts it to call closure `f` |
+| `(state-unwatch id)` | true when the watch existed, and removes it |
+
+- `f`'s first parameter, if it has one, is bound to `p` as written; a second, to `""`.
+- An exception `f` does not catch is raised in the program where it was interrupted.
+- `state-watch` makes the node when it is absent.
+
+#### Expiry
+
+| Call | Result |
+|---|---|
+| `(state-expire p seconds)` | marks the node to expire `seconds` from now; nil |
+| `(state-expire-at p time)` | marks it to expire at an ISO 8601 time; nil |
+| `(state-has-expiry p)`, `(state-is-expired p)` | a bool; false for an absent node |
+| `(state-clear-expiry p)` | removes the mark; nil |
+| `(state-sweep-expired [p])` | removes every expired node under `p` (the scope by default); how many |
+
+- `state-expire`, `state-expire-at` and `state-clear-expiry` on an absent node are errors.
+- An expired node stays, and `state-is-expired` says so, until a sweep removes it.
+  `state-delete` sweeps nothing.
+
+**Guide:** §7; [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §5.
+
+### 11.6 Processes, messages, time and locks
+
+**Registered:** `register_intrinsics` (`intrinsics.cpp`) and `register_lock_intrinsics`
+(`lock_intrinsics.cpp`), in every program of every host. **Lanes:** the action lane;
+`time-now` is also on the read lane.
+
+#### Messages
+
+| Call | Result |
+|---|---|
+| `(msg-send ch payload [content-type])` | sends `payload` (a string or bytes) on channel `ch`; gives `{status path}` |
+| `(msg-recv ch)` | the next message on `ch`, waiting for one if none is queued |
+| `(msg-pending ch)` | how many messages wait on `ch`, an int |
+
+- A channel name resolves as §8.1's `channels:` says: one starting with `#` is the runtime's; one
+  with a leading `/` is the application's (a declared global); any other is private to the
+  program's scope, unless a mount granted it. An undeclared channel under a `channels:` policy
+  fails (§8.1).
+- A receiver gets `{status path content_type payload}`. The payload is the value sent: a string
+  stays a string and bytes stay bytes. The content type defaults to `text/plain` for a string and
+  `application/octet-stream` for bytes.
+- `status` is `"delivered"`, or `"error"`; a channel whose home refused the message adds
+  `reason`.
+- `msg-recv` of a future waits for it, as `await` does.
+- A program that is a single `msg-recv` call, standing in no other form, is an error: the call
+  needs a form around it to take its value.
+
+#### Waiting
+
+| Call | Result |
+|---|---|
+| `(sleep seconds)` | true, after at least `seconds`; a negative duration is an error |
+| `(await f [seconds])` | an async call's value, or its exception raised; a channel future's message; any other value as it is, after one frame |
+| `(await-all list)` | a list of each element's value, in order, once every future in it is done; the first failure in list order is raised |
+
+- `await` with `seconds` raises `TimeoutError` when the future is not done by then. The work goes
+  on, and the future can be awaited again. A negative timeout is a `ValueError`.
+- A future made by another scheduler's program is a `RuntimeError`.
+- Where a program cannot wait (a generator's body, `init:`), `await` waits in place, blocking.
+
+#### Processes
+
+| Call | Result |
+|---|---|
+| `(spawn source [name [priority]])` | the pid of a new process running program text `source`, in the same scope, with the same verbs |
+| `(fork)` | the child's pid in the parent, 0 in the child |
+| `(self-pid)`, `(self-uid)` | the program's pid; its user id |
+| `(kill pid)`, `(pause pid)`, `(resume pid)` | true when done or requested; false for a pid the program cannot reach |
+| `(ps)` | a list of `{pid name status priority uid steps scope}` |
+| `(inspect pid)` | a dict of the process's status, budgets and use, or nil |
+| `(set-priority [pid] p)` | true when applied, false for a pid the program cannot see |
+| `(get-priority [pid])` | `{base effective floor policy}`, or nil |
+
+- A program sees and controls only its document's processes, its mounts' included.
+- `fork` inside `with-lock` is a `LockError`.
+- A priority is an int from -20 to 19; anything else is a `ValueError`. Raising a process past
+  its floor or the caller's is a `PermissionError`.
+- A sandboxed program sees only its scope's processes, and has at most 64 live ones.
+
+#### Time and budgets
+
+| Call | Result |
+|---|---|
+| `(time-now)` | the wall clock: seconds since the Unix epoch, UTC, a float |
+| `(time-elapsed)`, `(time-limit)` | the seconds the program has run, and its limit |
+| `(step-count)` | the steps it has taken |
+| `(budget-usage)` | `{steps read_steps eval_steps data_steps data_nodes read_time eval_time data_time async_calls async_steps async_time async_cpu_time}` |
+| `(memory-usage)`, `(memory-limit)` | bytes, and the limit |
+| `(message-count)`, `(message-limit)`, `(message-bytes)`, `(message-bytes-limit)` | messages and bytes sent, and the limits |
+| `(cluster-id)`, `(node-id)` | the cluster's and the node's names |
+| `(scheduler-stats)` | `{total running ready paused terminated killed failed steps}` |
+
+A limit of 0 means none.
+
+#### Locks
+
+- `(with-lock key option… body…)`: runs the body while it holds a lock on `key`, and gives the
+  body's value. It releases the lock however the body is left.
+  - `key` is evaluated: a string, or a list of strings for several keys taken together. It is
+    relative to the program's scope; a leading `/` makes it the application's, allowed where a
+    `/` channel is. A key need not name a node.
+  - The options, not evaluated: `:exclusive` (the default) or `:shared`; `:timeout seconds`;
+    `:if-available`, which never waits; `:else e`, the value when `:if-available` did not take the
+    lock; `:as name`, bound to `{key mode generation abandoned}`.
+  - An empty key, a key holding `#`, or a bad option is a `ValueError`. A `/` key the policy does
+    not allow is a `PermissionError`. A timeout is a `TimeoutError`; a wait that would deadlock is
+    a `DeadlockError`; a lock that cannot be taken here is a `LockError`.
+- `(locks-held)`: a list of `{key mode count generation}`, the program's holds, outermost first.
+- `(lock-query [prefix])`: `{held waiting}` for the keys under the program's scope.
+
+**Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §4, §6;
+[STATE_EXEC_LOCKS.md](STATE_EXEC_LOCKS.md) §4.
+
+### 11.7 Ariadne's verbs
+
+These are the verbs libcvc's hosts register for documents' programs. They are action-lane verbs
+(§11.1); none is on the read lane but `has?`. Each family says which hosts have it:
+
+| Hosts | Which |
+|---|---|
+| **every runtime** | every Ariadne runtime: `cvc::ariadne::Runtime` binds it in each action program |
+| **AppRuntime** | `ari`, `arix`, `arigl`, `ariglx` (a window, the browser build, `--terminal`), `arisrv --doc`, the cvcGL `AriRuntime`, pycvc's `ari.Host` |
+| **network** | a host that turned the network on: `ari`, `arix`, `arigl`, `ariglx` given `--net`, `--net-allow`, `--net-policy`, `--credential-store`, `--credential-env`, `--e2ee-store`, `--oidc-issuer` or `--oidc-client`; `AriRuntime::enable_net`; pycvc's `enable_net_allow`. Never `arisrv --doc` |
+| **streaming** | `arigl`, `ariglx` (a window, the browser build, `--terminal`), the `AriRuntime` hosts, `arisrv --doc` |
+| **GL** | `arigl`, `ariglx` (a window, the browser build, `--terminal`), the `AriRuntime` hosts |
+| **relay** | `ari` and `arix` running, snapshotting or testing; `arigl` and `ariglx` outside a conference, except `check` and `info` |
+| **conference** | `arigl` and `ariglx` in a window, with `CVC_ARIADNE_RELAY` set, in a build with WebSockets or gRPC. Never `--terminal` |
+
+A verb's **needs** column names what must hold for a call to succeed: a grant token (§11.9), the
+host's network policy, or a sandbox grant. **sandbox-safe** marks a verb a sandboxed program has
+without a grant (§11.1).
+
+#### `has?`
+
+**Registered:** `bind_has` (`ariadne.cpp`); every runtime. **Lanes:** both, `init:` included.
+
+`(has? name)`, `name` a string or a symbol: whether the program can use `name`, as §11.9 says.
+Anything else is a `TypeError`. Sandbox-safe. **Guide:** §5.7.
+
+#### Applications
+
+**Registered:** `bind_mount_verbs` (`ariadne.cpp`); every runtime. **Lanes:** action, not
+`init:`.
+
+These act on the document's `mounts:` slots (§4.4) and its `front:` (§8.4). Called from a mounted
+document's program, every one but `app-request-view` is a `PermissionError`.
+
+| Verb | Arguments | Result | Errors | Needs |
+|---|---|---|---|---|
+| `app-open` | uri [as [args]] | the mount id | no `mounts:` slot (`RuntimeError`); `as` not an id (`ValueError`); `args` not a dict | sandbox-safe |
+| `app-close` | as | true when the entry existed | no slot | sandbox-safe |
+| `app-info` | uri | `{ok uri name description icons}`, `icons` a list of `{src size}`; `{ok: false, error}` when it cannot be read | | |
+| `app-request-view` | `"main"` or `"window"` | `"granted"`, `"asked"` or `"refused"` | | `request.main_view` for `"main"`, from a mount; sandbox-safe |
+| `app-view` | as, `"main"` or `"window"` | true | no `front:` key; `"main"` for an application with no scene, or on a host without `gl.scene` (`RuntimeError`) | sandbox-safe |
+| `app-focus` | as, `""` for none | true; the focus moves at the next drain | `as` not an id | |
+| `app-signal` | as name | true | empty `name`; `as` not an id | the target's `delegate.signals`; without it the signal is dropped |
+
+- `app-request-view` from the document's own program is `"granted"` and does nothing; `"window"`
+  is always `"granted"`.
+- `app-info` of an `http(s)` URI gives `ok: false`.
+
+**Guide:** §6.8, §5.31.
+
+#### Notifications
+
+**Registered:** `bind_notify_verbs` (`ariadne.cpp`); every runtime. **Lanes:** action, not
+`init:`.
+
+| Verb | Arguments | Result | Needs |
+|---|---|---|---|
+| `notify` | text [level [on]] | the entry's id, an int | sandbox-safe |
+| `notify-read`, `notify-clear` | id | true when there was such an entry, which is marked read or dropped | |
+| `notify-read-all` | none | true; every entry is marked read | |
+| `notify-status` | none | `{count unread worst rev}` | |
+| `notify-list` | [n] | the newest `n` entries (all), newest first, each `{id text level source time read repeat}` | |
+| `notify-clear-all` | none | how many of the scope's own entries, and its mounts', it dropped | sandbox-safe |
+
+- `level` is `info` (the default), `warn` or `error`. `on` is a program run in the poster's scope
+  when the entry is clicked.
+- Text, level and `on` are strings; an id is a number. Anything else is a `TypeError`.
+- The feed is the application's: `notify-read`, `notify-clear`, `notify-read-all`,
+  `notify-status` and `notify-list` reach every document's entries.
+
+**Guide:** §5.24.
+
+#### Window and clipboard
+
+**Registered:** `bind_backend_verbs` (`ariadne.cpp`); every runtime. **Lanes:** action, not
+`init:`.
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `clipboard-set` | text | true when the clipboard took it |
+| `fullscreen` | [on] | whether the window now covers the screen; false where there is no window |
+
+- `clipboard-set` is bound only where the backend has a clipboard.
+
+**Guide:** §10.7.
+
+#### Files
+
+**Registered:** `bind_file_verbs` (`ariadne.cpp`); every runtime with a backend. **Lanes:**
+action, not `init:`.
+
+| Verb | Arguments | Result | Errors |
+|---|---|---|---|
+| `file-pick` (async) | [`{accept multiple title dir}`] | a list of `{handle name size type}`; `()` when the user cancels | a picker already open; 256 handles held; no window |
+| `file-info` | handle | `{handle name size type}`, or nil | |
+| `file-forget` | handle | true when the handle was held, which it drops | |
+| `save-url` (async) | url [`{name mime auth}`] | `{ok cancelled name size error}` | bad arguments; the document gone |
+
+- A handle names one picked file, for the document that picked it. `http-upload` sends one.
+- `save-url` fetches as the calling document, under its network policy. A failed save is
+  reported in the result, not raised.
+
+**Guide:** §10.8, §5.29.
+
+#### Data
+
+**Registered:** `AppRuntime::ensure_intrinsics` (`app_runtime.cpp`, implemented in `data.cpp`);
+AppRuntime. **Lanes:** action and `init:`.
+
+The verbs act on datasets (§8.3, `data:`) at `data.<name>` in the calling program's scope
+(§7.3). `name` is one path segment: empty or holding a `.` is a `ValueError`. After the document
+has stopped a call is a `RuntimeError`.
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `data-load` | name uri [as [path]] | the dataset's path; it loads in the background, and a failure shows in its status |
+| `data-generate` | name generator [params] | the dataset's path; `params` is JSON text, `{}` by default |
+| `data-reload` | name | the dataset's path, or `""` when `name` names none |
+| `data-put` | name item value | the dataset's path; `value` is a data object stored as `item` |
+| `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError` |
+| `data-save-files` | name target [exports] | where it wrote |
+| `data-status` | name | the dataset's status text, `""` when unknown |
+| `data-files` | name | a list of the dataset's file paths |
+| `data-file` | name path | one file's contents as bytes, or nil |
+
+- `data-put`'s `item` is one word and not one of the store's own keys; otherwise a `ValueError`.
+- `data-save-files` from a document that is not local is a `RuntimeError`.
+
+**Guide:** §5.17.
+
+#### `quit`
+
+**Registered:** `AppRuntime::register_quit` (`app_runtime.cpp`); `ari`, `arix`, `arigl`, `ariglx`,
+`arisrv --doc`, pycvc's `ari.Host`, and an `AriRuntime` host that calls it. **Lanes:** action and
+`init:`.
+
+`(quit [code])` asks the host to end, with exit code `code`, 0 to 255 (0 by default), and gives
+nil. A code that is not an int is a `TypeError`; out of range, a `ValueError`. The first request's
+code stands. The same hosts handle the bare name `quit` (§11.8). **Guide:** §13.
+
+#### Network
+
+**Registered:** `register_net_intrinsics` (`net_intrinsics.cpp`), from `enable_net`
+(`net_host.cpp`); network hosts. `http-get`, `http-request` and `http-upload` need a host with an
+HTTP client; the `ws-*` verbs, one with WebSockets; the `net-auth-*` verbs, a credential store,
+which a network host always has. **Lanes:** action, and `init:`, where the async verbs block.
+
+| Verb | Arguments | Result | Needs |
+|---|---|---|---|
+| `http-get` (async) | url [opts] | `{ok status body url headers header_map content_type captured error}`; `body` is bytes | the URL's origin allowed; sandbox-safe |
+| `http-request` (async) | method url [opts] | the same | the same |
+| `fetch` (async) | uri [base] | `{ok body url error}` | for http(s), the origin allowed; sandbox-safe |
+| `http-upload` (async) | url file [opts] | the reply's keys, and `done offset size` | the origin allowed |
+| `ws-open` (async) | url [opts] | `{ok handle url error}` | the URL's `http(s)` twin allowed; sandbox-safe |
+| `ws-recv` (async) | handle [seconds] | `{type data code}`, `type` one of `text`, `binary`, `close`, `error`; nil when none came in `seconds` (30) | the handle's owner; sandbox-safe |
+| `ws-poll` | handle | the next event, or nil; never waits | the same |
+| `ws-send` | handle message | true; a string goes as it is, a list or dict as JSON | the same |
+| `ws-close` | handle [code] | true when it was open | sandbox-safe |
+| `ws-open?` | handle | a bool | sandbox-safe |
+| `net-allowed?` | url | whether the program may reach the URL's origin | sandbox-safe |
+| `net-auth-has?` | name [url] | whether the store holds credential `name`, for `url`'s origin when given | sandbox-safe |
+| `net-auth-forget` | name | true when it dropped the credential | sandbox-safe |
+| `net-auth-clear` | none | true; drops every credential | sandbox-safe |
+| `open-url` | url | true when the user's browser opened it; false where there is none, and the host shows the URL | the origin allowed |
+
+- `opts` for the http verbs: `query` (a dict), `headers` (a dict, or a list of `"Name: value"`),
+  `body` (a string or bytes), `form` (a dict), `auth` (a credential's name), `capture_auth`.
+  `body` and `form` together, an option of the wrong type, or `auth` with an `Authorization`
+  header is an error. Unknown keys are ignored.
+- `http-upload`'s `file` is a `file-pick` handle. Its options: `query`, `headers`, `auth`,
+  `method`, `as` (`multipart`, `body` or `chunks`), `field`, `filename`, `content_type`, `form`,
+  `chunk_size`, `offset`, `offset_header`, `content_range`, `status_url`, `retries` (0 to 10),
+  `timeout` (1 to 3600 s), `progress` (a state path). An unknown option is an error.
+- `ws-open`'s options: `query`, `headers`, `auth`, `timeout` (seconds, 15 by default),
+  `protocols`, `auth_protocol`. A program holds at most 64 sockets open.
+- A request the policy refuses, or that fails to send, is a reply with `ok` false, not an error.
+  `open-url` to an origin not allowed is an error, and so is a second call within a second.
+- A mounted document reaches its own origin, when it has one, and the origins it is granted with
+  `net.origin` (§11.9).
+- With the network turned off, a verb bound earlier is an error.
+
+**Guide:** §10.2, §10.3, §10.4, §10.5 (*WebSockets*), §10.6, §10.8 (*http-upload*).
+
+#### Sign-in
+
+**Registered:** `enable_oidc` (`oidc_host.cpp`), from `enable_net`; network hosts with an HTTP
+client. **Lanes:** action.
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `oidc-sign-in` | opts | `"started"` or `"in_progress"`; progress goes to state (`oidc.<credential>` by default) |
+| `oidc-cancel` | name | whether a sign-in was cancelled |
+| `oidc-sign-out` | name [opts] | `"sent"` or `"no"` |
+| `oidc-status` | name | `{phase signed_in credential flow issuer error error_description user_code verification_uri verification_uri_complete code_expires_at interval browser_url browser_opened expires_at has_refresh claims}` |
+
+- `oidc-sign-in`'s options: `issuer`, `client_id`, `client_secret`, `scopes` or `scope`,
+  `params`, `credential`, `flow` (`auto`, `loopback`, `redirect`, `device`), `interactive`,
+  `status`, `redirect_uri`, `redirect_path`, `port`, `timeout`. A missing `credential`, `issuer`
+  or `client_id`, an unknown option, or an issuer the policy does not allow is an error.
+- `oidc-sign-out`'s options: `revoke` (true), `end_session` (false), `post_logout_redirect_uri`.
+- On success the token is stored as credential `name`, which `http-get`'s `auth` then names.
+
+**Guide:** §10.5 (*Signing in*).
+
+#### End-to-end encryption
+
+**Registered:** `register_e2ee_intrinsics` (`e2ee_intrinsics.cpp`), from `enable_e2ee` or a shell
+application's `e2ee_store`; a host given `--e2ee-store`. `e2ee-status` is there once a store was
+asked for; the rest only when one opened. **Lanes:** action.
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `e2ee-status` | none | `{ok persistent error}` |
+| `e2ee-identity` | handle | `{identity_key_ed25519 identity_key_x25519 registration_id fingerprint one_time_prekeys publish}`, or nil |
+| `e2ee-create` | handle [n] | the same dict, with `n` (20) one-time prekeys; an identity that exists is an error |
+| `e2ee-prekeys` | handle n | `{one_time_prekeys}`, `n` new ones (1 to 1000) |
+| `e2ee-forget` | handle | whether there was an identity, which it drops |
+| `e2ee-session?` | handle conversation | a bool |
+| `e2ee-seal` | handle conversation peer text [bundle] | `{ok need_bundle error body}` |
+| `e2ee-seal-group` | handle conversation text members | `{ok need_bundles error body}` |
+| `e2ee-sent` | handle message-id text | true |
+| `e2ee-open` | handle conversation message | `{ok status text attachments error}` |
+| `e2ee-fingerprint` | key | the key's fingerprint, a string |
+| `e2ee-backup` (async) | handle passphrase | `{ok error body}` |
+| `e2ee-restore` (async) | handle blob passphrase | `{ok error identity}` |
+
+A seal or open that fails is reported in the result; a misused verb is an error.
+**Guide:** §10.8 (*End-to-end encrypted DMs*).
+
+#### Streams and rasters
+
+**Registered:** `register_stream_intrinsics` (`stream_intrinsics.cpp`); streaming hosts.
+**Lanes:** action.
+
+A stream carries frames from a producer to its subscribers, under `<scope>.streams.<id>`. A
+handle is the dict the open gave, or its `token`. Failures come back as `{ok: false, error}`,
+not raised.
+
+| Verb | Arguments | Result | Needs |
+|---|---|---|---|
+| `stream-open` | `{id codec w h bytes rate ch frames_per_chunk subscriber_depth expected_subscribers heartbeat_hz}` | `{ok id token seq_channel evt_channel}` | |
+| `stream-info` | handle | `{ok live id token seq_channel evt_channel published subscribers}` | |
+| `stream-close` | handle | `{ok}` | |
+| `raster-open` | `{id w h [key_every] [subscribers] [mirror]}` | `{ok id token mirror w h}`; one already open is given as it is | sandbox-safe |
+| `raster-fill` | handle [x y w h] [r g b a] | true | sandbox-safe |
+| `raster-grid` | handle [x y w h] values [`{colormap lo hi alpha}`] | true | sandbox-safe |
+| `raster-publish` | handle | the frame's number, 0 when nothing was painted | sandbox-safe |
+| `raster-key` | handle | the key frame's number | sandbox-safe |
+| `raster-close` | handle | `{ok}` | sandbox-safe |
+
+- `codec` is `rgba8` (the default), `rgb8`, `graya8`, `gray8`, `mjpeg`, `jpeg` or `f32`. A pixel
+  codec needs `w` and `h` (1 to 65536); `f32` takes `rate` (48000), `ch` (1) and
+  `frames_per_chunk` (1024). A value out of range or an unknown codec fails the open.
+- A raster's `subscribers` is 1 to 64 (4); a key frame comes every `key_every` frames (30).
+
+**Guide:** [STREAMING.md](STREAMING.md).
+
+#### Media and GL streams
+
+**Registered:** `register_streaming` (`src/cvcGL/ariadne/bundles.cpp`): `media_verbs.cpp` and
+`stream_verbs.cpp`. The media verbs: `arigl` and `ariglx` (a window, `--terminal`), and an
+`AriRuntime` host once it streams. `gl-bind-stream`: GL hosts. **Lanes:** action.
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `stream-capture-camera` | token [`{device w h hz synthetic jpeg quality}`] | `{ok token synthetic hz}` |
+| `stream-capture-audio` | token [`{rate ch frames device}`, or a graph of `tone`, `gain`, `mix`] | `{ok token device rate ch frames}` |
+| `stream-play-audio` | token [`{rate ch device}`] | `{ok token playing}` |
+| `stream-set-muted` | token on | `{ok token muted}` |
+| `gl-bind-stream` | node-id token | `{ok node token}` |
+
+- `token` names a stream this document opened with `stream-open`. Failures come back as
+  `{ok: false, error}`.
+- Without `device` the camera is a synthetic test pattern. `quality` is 1 to 100.
+- `gl-bind-stream` shows the stream on a scene node; it needs the GL renderer's sink, so it fails
+  on `--terminal`.
+
+#### Rooms and chat
+
+**Registered:** `register_room_intrinsics` (`conference/room_intrinsics.cpp`), from
+`register_conference`; conference hosts. **Lanes:** action.
+
+A handle is the dict `room-join` gives, or its `token`, held by this document. The room's state is
+under `conf.rooms.<room>`. Failures come back as `{ok: false, error}`, not raised.
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `room-join` | endpoint room [`{name}`] | `{ok room pid token endpoint}` |
+| `room-leave` | handle | `{ok: true}`; `{ok: false}` for a handle not held |
+| `room-roster` | room [kind [limit]] | a list of `{pid name bridged video_off video rtt_ms in_kbps out_kbps ping down up}`; a bridged user adds `via uid detail` |
+| `room-bridged-count`, `room-bridged-rev` | room | an int |
+| `room-set-intent` | handle mx my mz [yaw [jump]] | `{ok}` |
+| `room-drive` | handle entity (0 gets out) | `{ok seq}` |
+| `room-driving` | handle | `{driving seq ok why}` |
+| `room-archetypes` | room | a list of archetype ids |
+| `room-set-archetype` | handle id (`""` the first) | `{ok}` |
+| `room-archetype` | handle | `{archetype vehicle ok why}` |
+| `room-avatar-options` | room kind (`color` or `accessory`) | a list of labels |
+| `room-avatar` | handle | `{color accessory stamina}` |
+| `room-set-avatar` | handle color accessory | `{ok}` |
+| `chat-post` | handle text [to] | `{ok}`; `to` is a peer, `""` the room |
+| `chat-info` | handle [channel] | `{available rev count oldest newest head first more loading error}` |
+| `chat-messages` | handle [channel [after]] | a list of `{seq from name text t clock mine via}`, oldest first |
+| `chat-rev` | handle | an int |
+| `chat-more` | handle [channel] | `{ok loading more}` |
+| `chat-conversations` | handle | a list of `{peer name head present}` |
+
+- A `room` argument is a handle or a room id. `room-roster`'s `kind` is `participants` (the
+  default), `bridged` or `all`.
+- `chat-post`'s text is UTF-8 and at most 2000 bytes; without a relay it fails.
+
+**Guide:** §5.16.
+
+#### Relay calls
+
+**Registered:** `register_room_call_intrinsics` (`conference/room_calls.cpp`), from
+`attach_relay`; relay hosts and conference hosts. **Lanes:** action, and `init:`, where they
+block.
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `room-call` (async) | "fn" arg… | the relay function's value; one dict argument is keyword arguments |
+| `room-call-opts` (async) | `{key timeout}` "fn" arg… | the same |
+| `room-run` (async) | source arg… | the value of the program's last form; bytes are a WebAssembly module, whose `run` export runs |
+| `room-run-opts` (async) | `{timeout export}` program arg… | the same |
+
+- These raise: no relay joined is a `RuntimeError`, a refusal a `PermissionError`, no reply in
+  time a `TimeoutError`, any other failure a `RuntimeError`. Bad arguments are a `TypeError`.
+- Progress is written at `<scope>.calls.<fn>.progress` and `.message`.
+
+**Guide:** §9.7.1, §9.8.1.
+
+#### Geometry and volume jobs
+
+**Registered:** `register_cvcgl_extensions` (`src/cvcGL/ariadne/extensions.cpp`); GL hosts.
+**Lanes:** action, and `init:`, where the waiting form blocks.
+
+Each job verb `op` has three forms:
+
+- `(op input… [params])` waits for the result (async).
+- `(op-async input… [params])` returns a future.
+- `(op-start input… [params] target)` returns the job's pid at once. It writes the job's progress
+  under `target` (`busy stoppable status progress phase stats.work_ms pid`) and, on success,
+  stores the result on `target.result`'s data channel. A failure goes to `status` and the
+  notification feed.
+
+An input is a data object or a state path holding one. A path with no such data is a
+`ValueError`; params with an unknown key, the wrong kind or a value out of range are a
+`ValueError` listing each problem.
+
+| Verb | Inputs | Result |
+|---|---|---|
+| `cocone.tight` | geometry | `{surface triangles surface_points points duplicates robust_dropped cells inside_cells warnings}` |
+| `segment.seeded` | volume, point classes | `{labels classes border class_names class_voxels automatic_seeds classified_seeds t_low_normalized t_high_normalized warnings}` |
+| `segment.critical-points` | volume | a point-classes object |
+| `segment.surfaces` | labels volume | `{labels surfaces voxels warnings}` |
+| `volume.filter` | volume | a volume |
+| `grid-contours.tile` | curves | `{surfaces warnings}` |
+
+Plain verbs of the same families:
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `grid-contours.info` | curves | `{frame curves points objects}` |
+| `grid-contours.stack` | curves [axis] | a contour stack; `axis` is `x`, `y` or `z` (the default) |
+| `grid-contours.from-stack` | stack frame [axis] | grid contours |
+| `grid-contours.add-curve` | curves-or-nil name axis index points [closed] | new grid contours |
+| `job.cancel` | pid | true when the job was asked to stop; false for no such job |
+| `params.defaults` | table | a dict of the table's defaults |
+| `params.check` | table dict | a list of problems; `()` when there are none |
+
+libcvc also has installers that no shipped host calls: `contours.info`; `skeleton.compute`;
+`tiler.tile`; `point-classes.add`, `.remove`, `.points` and `.info`. A host MAY register them.
+
+**Guide:** §5.4.
+
+### 11.8 What a host may add
+
+A host MAY add verbs to its documents' programs. A verb a host adds is used as a built-in is, and a
+document declares that it needs one with `requires:` (§11.9).
+
+| API | What it adds |
+|---|---|
+| `register_action_intrinsics(app, [key,] provider[, affinity])` | a provider that binds functions into every program of every document on the application, after the state verbs; a provider under the same `key` replaces it |
+| `Runtime::add_program_intrinsics(provider[, affinity])` | a provider for one document's programs, after the application's |
+| `AppRuntime::register_function(name, fn)` | a function of arguments, run in the program's step |
+| `AppRuntime::register_async_function`, `register_async_work_function` | an async verb (§11.1), with its `-async` form |
+| `AppRuntime::register_verb(name, fn)` | a function of no arguments that gives nil |
+| `AppRuntime::register_async_verb(name, fn)` | an async function of no arguments that gives a string |
+| `cvc::state_exec::register_async_fn(env, host, name, …)` | inside a provider: an async verb and its `-async` form |
+| `Runtime::register_read_function` | a function on the read lane only |
+| `Runtime::on(name, fn)`, `AppRuntime::on` | a bare-name action (§7.5) |
+
+- A provider runs each time a program's environment is built, so a verb registered later is
+  there in the next program.
+- A provider's affinity says where its functions may run when a document runs in a scheduler
+  group of its own (§7.4): `any` anywhere; `host_proxied` on the host's thread, through a proxy;
+  `host_only` only in the host's group. A document that would call a `host_only` verb runs in
+  the host's group.
+- A Python host adds functions with pycvc: `pycvc.host_function(name, fn, is_async, with_call,
+  done_channel)` registered on an `AriApp` or `AriRuntime`; `AriRuntime.register_verb` and
+  `register_async_verb`. A scripting host (`arix`, `ariglx`) adds each function a document's
+  `python:` block exports (`@export`, or `export:`), before `requires:` is checked. A Python
+  exception is a `PythonError` in the program.
+- A scripting host's pure exports are read functions, on the read lane, under the names the
+  document gives them.
+- libcvc registers these bare names: `quit`, with `register_quit` (§11.7); `sim.step`,
+  `sim.restart` and `http_cache.clear`, on every AppRuntime.
+
+`script-step`, `script-reply`, `script-callee`, `script-arguments`, `script-awaited`,
+`script-finish` and `script-lock` (`script_engine.cpp`) drive a scripting host's engine, and
+`job-step` and `job-finish` (`sliced_task.cpp`) a sliced job. They are bound only in those
+internal programs; a document cannot call them.
+
+**Guide:** §9.1, §9.3, §9.6, §10.1;
+[STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §6, "Async Functions".
+
+### 11.9 Declaring what a document needs
+
+A document lists what it cannot run without in `requires:` (§8.1), and asks at run time with
+`(has? name)`. Both answer the same question for one name, which is one of:
+
+- **A grant token**, what a mounted document asks of the document that loads it: `delegate.keys`,
+  `delegate.pointer`, `delegate.signals`, `extend.menubar`, `extend.context_menu`,
+  `extend.settings`, `extend.tray`, `access.settings`, `access.settings.read`,
+  `request.main_view`, `request.open`, `net.origin`. A mount holds a token when it asked for it
+  and its slot granted it. The outermost document holds every `delegate.*` and `extend.*` token
+  and `net.origin`, and no `access.*` or `request.*` token.
+- **A capability token**, a fact about the host: `gl.scene`, `gl.scene.shaders`, `scene.physics`,
+  `gl.ui.shaders`, `gl.shaders`, `gl.view`, `ui.windows`, `ui.menubar`, `ui.color`,
+  `ui.group_click`, `ui.fullscreen`, `ui.maximize`, `ui.context_menu`, `input.mouse`,
+  `input.keyboard`, `input.on_change`, `raster.bitmap`, `term`, `term.kitty`, `term.sixel`,
+  `net`, `net.auth`, `net.auth.persist`, `image.url`, `image.background`, `image.animated`,
+  `image.fill`, `image.fullscreen`, `image.badge`, `button.icon`, `button.selected`,
+  `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`, `media.player`, `oidc`,
+  `oidc.loopback`, `oidc.device`, `oidc.redirect`, `browser`, `relay`, `python`,
+  `python.<module>`, `wasm`, `wasm.<module>`. The guide's §5.7 says when each holds.
+- **A function**: a special form, or a name the program's environment binds (§11.2 to §11.8).
+  Names a document defines itself (its `functions:`, a `defun`) do not count.
+- **A widget type**, built in or registered.
+
+A name is tried as a grant token, then as a capability token, then as a function, then as a
+widget type.
+
+At load (§5.1), a required entry the host lacks refuses, and an optional one warns. The reader
+also scans the document's programs for the functions they call, and warns once for each name the
+host lacks that `requires:` does not list. The scan skips special forms, quoted data, names the
+program binds itself and the scope's `functions:`. It cannot see a name built at run time or
+passed to `apply`, so it only warns; `requires:` is the authoritative list. A call behind a
+`(has? …)` guard is still scanned, so a document lists that name as `optional: true`.
+
+**Guide:** §5.7.
+
+## 12. Where libcvc 4.0.12 differs
+
+Each of these is a defect in libcvc, to be fixed in the code; until it is, a document SHOULD avoid
+depending on either behaviour.
+
+- **Relative paths in a scene.** A `geometry` node's file `source:`, a relative
+  `material: {texture}` and the mesh of a `source: {sdf: {mesh}}` are resolved against the working
+  directory, not the document's directory (§4.4, §9.3). The volume types and the `sdf` data
+  generator resolve against the document's directory. (`scene_geometry.cpp` `resolve_source`,
+  `scene_realize.cpp`.)
+- **`physics:` as a scalar.** Only the text `false` declares no physics world; `no`, `off`, `n` and
+  `0` declare one (§9.11). It should be read as a flag. (`loader.cpp` `parse_scene_physics`.)
+- **A data node's `water:` and `underside:`** are read as numbers, so `water: false` still draws the
+  water and `underside: true` draws no rock (§9.3). They should be read as flags.
+  (`world_nodes.cpp`.)
+- **A `matrix` key of fewer than 16 numbers** is applied with the missing elements unset (§9.2). It
+  should be ignored. (`GraphicsNode.cpp`.)
+- **A `water` node's `world:`** is read both as its ground and as the scene world the node belongs
+  to (§9.6, §9.11). A document SHOULD name the ground with `ground:`.
+- **A widget's `repeat:` and a table's `rows:` that are a bare state key** are evaluated as a
+  program, so the key is an undefined name: the reader warns and draws no copies (§10.2). They
+  should read the key, as a scene node's `repeat:` does. (`ariadne.cpp` `eval_count`.)
+- **`{i}` in `overlay:`**, the key behind a repeated progress bar's or plot's caption, is not filled
+  in (§10.2). (`ariadne.cpp` `substitute_index_one`.)
+- **A custom widget's `background:`** is handed to its handler, and the loader also warns that
+  `background:` belongs on a window, overlay or group (§10.4). It should not warn.
+  (`loader.cpp` `parse_background`.)
+- **`(has? ...)` in `init:`** answers true for the runtime's own verbs, which `init:` cannot call
+  (§11.1): calling one there is a NameError. It should answer false. (`ariadne.cpp` `run_init`.)
+- **Under a sandbox**, the `-async` network verbs (`http-get-async`, `fetch-async`,
+  `ws-open-async`, ...) raise PermissionError where their plain forms work (§11.7). They should be
+  allowed alike. (`sandbox.cpp`.)
+- **`http-upload`** with a `timeout` of 30 waits 300 seconds (§11.7). (`net_intrinsics.cpp`.)
+- **`fetch`** still works after the network is turned off; it should raise, as the other network
+  verbs do (§11.7). (`net_intrinsics.cpp`.)
+- **`app-open`** drops an open entry's args before it checks that ARGS is a dict, so a bad call
+  still changes the entry (§11.7). (`ariadne.cpp`.)
+- **`(/ x)`** with one argument 0 gives infinity; it should raise ArithmeticError, as `(/ x 0)`
+  does (§11.3). (`builtins.cpp` `builtin_div`.)
+- **A camera stream's `hz`** defaults to 30, so the camera's own rate is never used when `hz` is
+  left out (§11.7). (`media_verbs.cpp`.)
+- **`defclass` with a parent no class has** makes a class with no parent; it should be a NameError
+  (§11.3). (`stackless_evaluator.cpp`.)
+
+## 13. Not yet specified
+
+These are normative only through the schema, for now; the guide describes them.
+
+- The look of each backend's widgets (glyphs, spacing, layout), beyond §10.5's rules, and the
+  settings editor's table of fields (the guide's §4).
+- The direction a directional light's azimuth measures from (the guide's §5.4 and the code
+  disagree on it).
+- How a `kinematic` body moves between the poses it is given.

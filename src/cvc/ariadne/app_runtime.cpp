@@ -176,6 +176,20 @@ bool AppRuntime::idle() const {
     if (group->host().in_flight() != 0 || group->sched().async_calls_in_flight() != 0 ||
         group->sched().has_runnable())
       return false;
+  // Its action groups too (S3d). Their messages on the document's channels cross groups, so with
+  // them a message still in a group's ingress (or group 0's, for a `/` key) is work to come.
+  const std::vector<cvc::state_exec::exec_group *> actions = rt_.action_groups();
+  for (cvc::state_exec::exec_group *group : actions)
+    if (group->host().in_flight() != 0 || group->sched().async_calls_in_flight() != 0 ||
+        group->sched().has_runnable() || group->sched().has_pending_ingress())
+      return false;
+  if (!actions.empty()) {
+    if (cvc::state_exec::exec_group *group = rt_.current_group();
+        group && group->sched().has_pending_ingress())
+      return false;
+    if (app_.exec_scheduler().has_pending_ingress())
+      return false;
+  }
   if (rt_.retired_calls_in_flight() != 0)
     return false;
   // ARIADNE_SHELL.md 4.12 (SH13) a mounts: entry whose link is being fetched: it opens at a frame
@@ -2123,6 +2137,8 @@ void AppRuntime::declare_thread_affine_prefix(const std::string &prefix) {
 void AppRuntime::wait_idle() {
   app_.exec_async_host().wait_idle();
   if (cvc::state_exec::exec_group *group = rt_.current_group()) // decides nothing (c-m2)
+    group->host().wait_idle();
+  for (cvc::state_exec::exec_group *group : rt_.action_groups()) // its action groups' (S3d)
     group->host().wait_idle();
   rt_.wait_retired_calls();
 }

@@ -212,6 +212,25 @@ public:
     /// teardown: Ariadne gives a document group its document prefix, a pooled Exec its chroot. A
     /// key no group's prefix covers is homed at group 0. Ignored without an app.
     std::vector<std::string> channel_prefixes;
+    /// Stage 3 (S3d.0, S3-Q16): with no channel_prefixes, whether the group is an island
+    /// (exec_router.h, "Islands"): true (the default) keeps every key no other group's prefix
+    /// covers in its own scheduler, as a Stage 1 host's group does. False: such a key is homed at
+    /// group 0, as for a group with a prefix, so a `/`-global key reaches group 0 and its waiters
+    /// there; the group homes no key itself, and it turns the router on while it is registered.
+    /// Ariadne's action groups (and Stage 3's spawn groups) set it false. Ignored with a prefix (a
+    /// group with one is never an island) and without an app.
+    bool island = true;
+    /// Stage 3 (S3d): groups given the same non-null token are one host family. In a threaded
+    /// pump_all (fork-join, with workers, not deterministic), a host_proxied body of one runs only
+    /// while no group of the family is being stepped (its pump over, or its worker blocked on a
+    /// body it queued), and no group of the family starts a pump while one runs: a body never runs
+    /// beside a step of its family, as td 4.9 has it for its own group. A body called from a step
+    /// the pump_all's caller runs is queued too, so its process parks as on a worker; where it
+    /// cannot park, the call waits on the caller for the family to stop stepping, runs the bodies
+    /// its group queued earlier, then itself (a host_proxied call inside those runs inline).
+    /// Ariadne gives one token to a document's group and its action groups, whose programs write
+    /// one subtree. Null (the default): the group's own rule only. Ignored by an attached group.
+    std::shared_ptr<const void> host_family;
     /// Tests: called inside each pump, holding the token (GR-12 throws from it).
     std::function<void(exec_group &)> pump_hook_for_test;
     /// Tests: called in the teardown between closing the lock port and the kills (GL-2).
