@@ -465,10 +465,19 @@ TEST(AriadneDocLinkShell, ALinkOpensFromItsOriginAndReopensFromTheCache) {
   Shell shell("doc_link_shell");
   Runtime &rt = shell.rt();
   const std::string link = server.url("/apps/hello/main.ari") + "#sha256=" + sha(kMain);
-  put(shell.app, "ui.shell.apps.hello.uri", link);
-  rt.render();
-  rt.drain();
-  EXPECT_EQ(shell.entry("hello", "status"), "fetching") << "fetched off the frame";
+  {
+    // Its origin keeps the reply back until the frames have been seen without it: frames go on
+    // while the request is in flight, and the entry shows it fetching.
+    LocalHttpServer::Hold held(server, "/apps/hello/main.ari");
+    put(shell.app, "ui.shell.apps.hello.uri", link);
+    rt.render();
+    rt.drain();
+    EXPECT_EQ(shell.entry("hello", "status"), "fetching") << "fetched off the frame";
+    EXPECT_TRUE(server.wait_for_request("/apps/hello/main.ari")) << "its fetch reached its origin";
+    rt.render();
+    rt.drain();
+    EXPECT_EQ(shell.entry("hello", "status"), "fetching") << "a frame does not wait on the reply";
+  }
   ASSERT_TRUE(pump_until(rt, [&] { return shell.settled("hello"); }));
   ASSERT_EQ(shell.entry("hello", "status"), "open") << shell.entry("hello", "error");
   const std::string principal = "remote:" + server.origin();

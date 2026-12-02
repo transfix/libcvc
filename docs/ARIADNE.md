@@ -1470,7 +1470,8 @@ scale (0, or below 0, included) and a new `scale` keeps the rotation. Writing `m
 pose exactly, so an outside simulation or an importer can give any orientation without Euler
 angles (a vehicle's `pose` takes the same `matrix`). A `rotation` or `scale` written after it
 keeps the rest of that matrix: its columns' lengths as the scale (the last negative when it
-mirrors) and what is left as the rotation.
+mirrors) and what is left as the rotation. A `position`, `rotation` or `scale` that is not three
+numbers joined by commas, or a `matrix` that is not 16, is ignored.
 
 **Repeated nodes.** `repeat:` on a node makes it a template, drawn as copies beside one another,
 as a widget's `repeat:` draws its instances (§6.5). A pool of markers sized by a list in state is
@@ -1978,8 +1979,9 @@ plant reads the one material table, so tires and boxes both feel it, and it drie
 ground. `weather.friction` (`friction:`, default 1; 0 restores the dry friction at the next step)
 turns it off, and `weather.wetness` publishes the wetness it last applied.
 
-**Water.** `water` draws everything below `level` on a ground (`world:` a `generated_world`, or
-`ground:` any height-field node) as the GPU FFT sea of OCEAN-AND-WEATHER-ROADMAP.md (§11.2, O15):
+**Water.** `water` draws everything below `level` on a ground (`ground:` a `generated_world` or
+any height-field node; `world:` is the scene world the water is in, as on any node, not its
+ground) as the GPU FFT sea of OCEAN-AND-WEATHER-ROADMAP.md (§11.2, O15):
 three wave cascades for the wind (`wind_speed`, `wind_dir`, `fetch`), and a swell
 (`swell_height` m, 0 for none; `swell_period`, `swell_dir`) carried by the shore layer, which
 refracts it over the bottom, shoals it, and breaks it on the beaches that face it; a quarter of it
@@ -2070,7 +2072,7 @@ propeller and rudder read the others' waves in the water they turn in, never the
 Bodies outside its window (a group farther away than the window is wide) make and feel none.
 With a
 swell, the swash runs up the beach on the ground itself. The node adds it to the fragment shader
-of every mesh under its ground node (the `world:` / `ground:` node, found by id at the top of the
+of every mesh under its ground node (the `ground:` node, found by id at the top of the
 scene, its LOD rungs and regenerated chunks included), as the cloud deck adds its shade to its
 receivers. Each wave's front runs up to the shore layer's runup and drains back, a film of water
 with a lace of foam under it, the sand dark and glossy behind it until it dries. The physics sea
@@ -3384,8 +3386,8 @@ units, so an SDF scaled to the fit height would refine a small model everywhere.
 
 **Relative paths** in the `source.*` keys of both node types resolve against the directory of
 the document that declared the node (`SceneNode::base_dir`); a path found only relative to the
-working directory is read from there. A built-in node's `source: { file }` still resolves
-against the working directory.
+working directory is read from there. A built-in node's `source: { file }`, `material:` texture
+and `sdf:` mesh resolve the same way.
 
 Both node types run their kernels on one `cvc::async_lane` per node — off the render
 thread, or deferred onto it in a single-threaded wasm build — and apply results in their
@@ -4094,7 +4096,7 @@ windows:
     children:
       - button: Join call
         enabled_when: (has? "room-join")
-        on: (room-join "lobby")
+        on: (room-join "" "lobby")        # endpoint, room
 ```
 
 A host can ask the same thing in C++: `Runtime::has`, `has_function`, `program_names` and
@@ -5660,10 +5662,14 @@ mounted scene are named after the mount, so two documents' views of one name nev
 does).
 
 Only cvcGL's windowed host draws a mounted document's scene. `ari` on FTXUI or tvision has no scene
-adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene, and a `load:` runs
-without its scene, with a warning. arigl's terminal scene (TerminalScene) draws only the document's
-own scene, and ignores a mounted one with a warning. Either way the mount's scene window stays
-hidden (`<sub>.ariadne.scene` stays 0), and the Windows menu does not list it.
+adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene, and a `load:`'s
+scene is not drawn, with a warning. arigl's terminal scene (TerminalScene, `arigl --terminal`) has
+`gl.scene` but draws only the document's own scene (`SceneAdapter::draws_mounts` is false): a
+`mounts:` slot there refuses a document with a scene too, naming that, a `load:`'s scene is not
+drawn, with a warning, and the main view shows no application's scene. Either way the mount's scene
+window stays hidden (`<sub>.ariadne.scene` stays 0), and the Windows menu does not list it. Its
+world still runs (ARIADNE_WORLDS.md section 14, "Headless first"), as the document's own does on
+such a host: on a clock of its own at its sub-prefix, held while it holds in the background.
 
 **Groups in one scene.** Where the "scenes" should share the lights and the shadows, make them
 tagged groups of one scene. `main_view: { show: [...], hide: [...] }` in `scene:` picks the groups
@@ -6229,7 +6235,7 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   document's prefix, so `(ps)` and `(inspect)` give it a `scope` from the document's prefix: `""`
   for the document's own `on_tick:`, actions and tests, `includes.fe_lab` for the application's,
   the children they spawn included (STATE_EXEC_DEVELOPER_GUIDE.md, "Whose a process is").
-  `components/processes.ari` lists them by application (§6.5). With its chroot recorded, an
+  `components/dev/processes.ari` lists them by application (§6.5). With its chroot recorded, an
   action's async calls post their progress under its chroot, as
   [STATE_EXEC_EXCEPTIONS.md](STATE_EXEC_EXCEPTIONS.md) 3.10 says they do.
 - `ariadne_runtime_test`'s `ALoadedDocumentsMenubarIsOneMenuOfTheOuterBar`,
@@ -7160,8 +7166,10 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
   (`tree.ariadne_scene`, titled by its name), shown once the scene is realized
   (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so, the default; `view: main`
   puts it in the document's main view once, as its front application (§6.8, *The main view*), and
-  then `<sub>.ariadne.scene` is `main`. A host with no scene warns that it ignores it. A repeated `load:`'s scene is not drawn (each
-  instance would need a scene of its own), with a warning.
+  then `<sub>.ariadne.scene` is `main`. A host that draws no mounted scene warns that it is not
+  drawn (its world still runs). A `load:` under `repeat:` has a scene per instance, each at its
+  instance's sub-prefix (`includes.<as>.<i>`, or the one its `as:` tokens make), realized as the
+  instance appears and taken down as it goes; the main view does not show one.
 - **Its world** steps on a world clock of its own, at its `clock: hz`, else at the rate of the
   clock above it (the document's). The clock is the app's, kept by the sub-prefix
   ([`scene_clocks.h`](../inc/cvc/core/scene_clocks.h): `cvc::scene_clock(app, prefix)` is the
@@ -7202,12 +7210,50 @@ relative bases in nested composition.
 
 ### 6.5 The shipped component library
 
-`src/cvc/ariadne/components/*.ari` (installed to `<prefix>/share/libcvc/ariadne/components`
-and embedded in the wasm demos) are reusable windows a document imports by `cvc://` and
-includes. The `libcvc` cvcpkg bundles and the release tarballs carry the directory from 3.7.10.
+`src/cvc/ariadne/components/` (installed to `<prefix>/share/libcvc/ariadne/components`
+and embedded in the wasm demos) holds reusable windows a document imports by `cvc://` and
+includes, at the top of the directory and in its collections (below). The `libcvc` cvcpkg bundles
+and the release tarballs carry the directory from 3.7.10.
 Earlier native bundles left it out, so with those a host needs `CVC_ARIADNE_PATH` pointing at a
-copy (a libcvc checkout's `src/cvc/ariadne`). Each binds state keys a C++ object owns, so it needs no host code;
-[`INDEX.ari`](../src/cvc/ariadne/components/INDEX.ari) catalogs them:
+copy (a libcvc checkout's `src/cvc/ariadne`). Each binds state keys a C++ object owns, so it needs no host code.
+
+**Collections.** A domain's components sit in a subdirectory of the library, a collection, and a
+document imports one by its path there: `cvc://components/<collection>/<file>.ari`.
+
+| collection | holds |
+|---|---|
+| `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters` |
+| `mesh/` | `mesh_tools`, `fe_controls`, `contour_tiler`, `tight_cocone` |
+| `mol/` | `molecule_view` (arimol's windows; TexMol's later phases add theirs) |
+| `dev/` | `processes`, `py_console` |
+| `params/` | a generated panel for each parameter table (*Parameter panels*, below) |
+
+- **The indexes.** The top [`INDEX.ari`](../src/cvc/ariadne/components/INDEX.ari) lists the
+  collections (`collections:`) and the components still at the top (`catalog:`). Each collection
+  has an `INDEX.ari` of its own in the same shape, its entries' `file:` relative to the collection.
+- **Node types.** Every catalog entry names the scene node types its component can drive in
+  `nodes:` (`[]` for none). A document that can't run without a registered type names it in
+  `customs:` (`- node: volume_grid` with `required: true`, §5.4), which arigl and the other cvcGL
+  hosts check before they build the scene.
+- **Old paths.** A component that moved into a collection left a forwarder at its old path, a
+  document with one `import:` of the new path. An import brings the imported document's units and
+  functions, the ones it imports included, so `import: cvc://components/volume_grid.ari` gets what
+  it got before. The top index's `moved:` lists the forwarders. They go in a later major release,
+  so a new document names the new path.
+- **Unit names** are one namespace across every import (§6.1). Units keep their names when their
+  file moves, and a new unit in a collection starts with the collection's name where a plain name
+  could clash (`mol_surface`, not `surface`).
+- **Paths stay inside the library.** A `cvc://` path is relative to the search path, and the
+  resolver refuses one that could leave it: a `..` segment (with `/` or `\` between segments), a
+  leading separator, or a `:` (a drive or a stream), on every platform. A component imports
+  another by its `cvc://` path, in a collection as at the top (`volume/volume_grid.ari` imports
+  `cvc://components/volume/transfer_function.ari`).
+- **The check.** `AriadneComponents.ShippedComponentsLoadClean` walks the library, collections
+  included. It fails on a file its directory's `INDEX.ari` doesn't list, an entry without `file:`,
+  `unit:` or `nodes:`, and a subdirectory the top index doesn't list. A new collection is a
+  directory, its `INDEX.ari` and an entry in the top index's `collections:`.
+
+The components, by unit (the collection, where one holds it, in parentheses):
 
 | component | drives |
 |---|---|
@@ -7216,29 +7262,35 @@ copy (a libcvc checkout's `src/cvc/ariadne`). Each binds state keys a C++ object
 | `display_toggles`, `sim_transport`, `raster_view` | `show.*` layer keys, `sim.*` + host verbs, a host-published image (arg `keys`, default `raster`) |
 | `nav_lab_stats`, `nav_lab_ledger` | several navigation policies side by side: their Stats and Ledger from a run log at a tick, written by cvc::nav's `publish_tables` / `publish_charts` (host verbs `arms.retarget`, `arms.seek`; [NAV_LAB.md](NAV_LAB.md)) |
 | `nav_lab_scrub`, `nav_lab_training`, `nav_lab_episode` (`nav_lab_scrub.ari`) | the checkpoint scrubber: checkpoint k beside step 0, the deployed metric, the training curve, the episode's time, written by `cvc::nav::scrub_view` (host verbs `scrub.prev`, `scrub.next`, `scrub.pick_step`) |
-| `volren_controls`, `volslice_controls` | a `volren` / `volslice` node (arg `node`, default `bunny_volume`) |
+| `volren_controls`, `volslice_controls` (`volume/`) | a `volren` / `volslice` node (arg `node`, default `bunny_volume`) |
 | `forest_controls`, `sea_controls`, `sky_controls` | a `forest_trees` / `wave_sea` / `cloud_sky` node (arg `keys`, below) |
 | `world_controls` | a `generated_world` node (§5.4; arg `keys`) |
+| `world_source` (+ `world_source_controls`) | a scene's worlds (`world: <name>` on its nodes): which world is on (generated, a data bundle, a terrain, a flat ground), its settings, Regenerate or load another bundle, and the ready revision other panels wait on (args `world`, `keys`, `data`, `as`, `title`, `id`) |
+| `world_physics` (+ `world_physics_controls`) | a scene's physics world: on / off, pause, speed, step and restart, and its stats (bodies, awake, contacts, step time and its plot, bodies by node, a line per vehicle) (args `physics`, `title`, `id`) |
+| `vehicle_selector` (+ `vehicle_selector_controls`) | a world document's vehicles (`world: vehicles: archetypes:`): pick one on a studio set (a `vehicle_preview` node in a `scenes:` entry), set it within its ranges, its controller and identity, spawn it into the scene's physics world, and remove spawned ones (args `vehicles`, `entities`, `scene`, `view`, `title`, `id`) |
+| `spawn_points` (+ `spawn_points_controls`) | a world's spawn points on a minimap: add, remove or tag points (team, vehicle), the policy a spawn follows, and points suggested along the roads (args `spawns`, `view`, `title`, `id`) |
 | `swarm_controls`, `swarm_minimap` | a `nav_swarm` node (§5.4, "Swarms"; arg `swarm`, its `keys:`): what its next build makes, its layers, the chase camera and the avoidance; and its minimap, a map view where a press drags a rally point or follows a vehicle |
 | `water_controls` | a `water` node (arg `keys`, default `water`) |
 | `boat_controls` | a `boat` node's helm: drive, throttle, rudder, goal, and what it does (arg `keys`, default `boat`: the node's id or `keys:`) |
 | `weather_controls` | a `weather` node: the weather now, a storm started upwind or overhead, the sky cleared, the weather's time scale, the rain's effects, the lightning and the wet friction (arg `keys`, default `weather`) |
 | `wind_controls` | the scene's one wind (`wind.speed`, `wind.dir`, `wind.gustiness`; §5.4 "Wind") |
-| `mesh_tools` | a `mesh_lab` node (§5.4; arg `node`, default `mesh`) |
-| `fe_controls` | an `fe_lab` node (§5.4; arg `node`, default `domain`) |
-| `contour_tiler` | a `contour_lab` node (§5.4; args `node`, default `contours`, `title`, `id` and `slices`, the slice range's slider end): the component picker, the slice range, the tiler's parameters, Tile, Stop and Load, and a progress bar naming the slice pair |
-| `mol/molecule_view` | a `molecule` node (§5.4; `cvc://components/mol/molecule_view.ari`, the `mol` collection; args `node`, default `molecule`, `title`, `id` and `pick`, an `input: pick` viewport's key, default `molecule_pick`): the entry and its counts, the build's progress, style, colouring, which atoms, the sizes the style uses, a row per chain to show or hide it, and the atom a pick landed on. It loads no file; `examples/ariadne/documents/molecule_view.ari` is the demo (1GRL and 4HVP) |
-| `tight_cocone` (`cvc://components/mesh/tight_cocone.ari`) | no node: a point set the app holds, a dataset's geometry (args `source`, default `points`, and `item`, default `geometry`), and Tight Cocone's surface through it ([`tight_cocone.h`](../inc/cvc/geometry/tight_cocone.h), VolumeRover's TightCocone). Run starts `cocone.tight-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `tight_cocone`; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(tight-cocone-step JOB RESULT)` from `on_tick`: it seeds the parameters, and once a run is done puts its surface in the dataset RESULT (arg `result`, default the source) as the output `surface` (`data-put`, §5.17), its counts under `<job>.info.*`; a node with `source: { data: <result>, item: surface }` draws it. `examples/ariadne/documents/tight_cocone_lab.ari` is the demo |
+| `mesh_tools` (`mesh/`) | a `mesh_lab` node (§5.4; arg `node`, default `mesh`) |
+| `fe_controls` (`mesh/`) | an `fe_lab` node (§5.4; arg `node`, default `domain`) |
+| `contour_tiler` (`mesh/`) | a `contour_lab` node (§5.4; args `node`, default `contours`, `title`, `id` and `slices`, the slice range's slider end): the component picker, the slice range, the tiler's parameters, Tile, Stop and Load, and a progress bar naming the slice pair |
+| `tight_cocone` (`mesh/`) | no node: a point set the app holds, a dataset's geometry (args `source`, default `points`, and `item`, default `geometry`), and Tight Cocone's surface through it ([`tight_cocone.h`](../inc/cvc/geometry/tight_cocone.h), VolumeRover's TightCocone). Run starts `cocone.tight-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `tight_cocone`; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(tight-cocone-step JOB RESULT)` from `on_tick`: it seeds the parameters, and once a run is done puts its surface in the dataset RESULT (arg `result`, default the source) as the output `surface` (`data-put`, §5.17), its counts under `<job>.info.*`; a node with `source: { data: <result>, item: surface }` draws it. `examples/ariadne/documents/tight_cocone_lab.ari` is the demo |
+| `molecule_view` (`mol/`) | a `molecule` node (§5.4; args `node`, default `molecule`, `title`, `id` and `pick`, an `input: pick` viewport's key, default `molecule_pick`): the entry and its counts, the build's progress, style, colouring, which atoms, the sizes the style uses, a row per chain to show or hide it, and the atom a pick landed on. It loads no file; `examples/ariadne/documents/molecule_view.ari` is the demo (1GRL and 4HVP) |
 | `scene_view` | a window holding a view of the scene (the `viewport` widget, §5.18), from a camera of its own or a named one (args `view`, `scene`, `show`, `hide`, `mode`, `camera`, `chrome`, `shadows`, `caption`, `width`, `height`, `title`, `id`) |
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
 | `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
-| `transfer_function`, `transfer_function_editor` | any node's `transfer_function` model (args `node`, `id`): the ColorTable2 editor with histogram / contour spectrum / contour tree layers — see [`TRANSFER_FUNCTIONS.md`](TRANSFER_FUNCTIONS.md) |
-| `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
-| `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
-| `volume_filters` (`volume/volume_filters.ari`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) and VolumeRover2's four filters on it as a `volume.filter-start` job (§5.17): bilateral, contrast enhancement, anisotropic diffusion and GDTV, each with only its own parameters shown (`volume_filter_params`' keys under arg `keys`, default `volume_filters`), Run, Stop, Apply (the result put back with `data-put`, so every view of the dataset redraws), Original (`data-reload`), and a progress bar naming the filter's pass. Its functions come with the import: call `(volume-filters-step KEYS DATA)` from `on_tick` to apply each result once its job ends (`KEYS.apply`, the *Apply when done* box). Demo: `volume_filters.ari` |
+| `transfer_function`, `transfer_function_editor` (`volume/`) | any node's `transfer_function` model (args `node`, `id`): the ColorTable2 editor with histogram / contour spectrum / contour tree layers — see [`TRANSFER_FUNCTIONS.md`](TRANSFER_FUNCTIONS.md) |
+| `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) (`volume/`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
+| `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) (`volume/`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
+| `volume_filters` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) and VolumeRover2's four filters on it as a `volume.filter-start` job (§5.17): bilateral, contrast enhancement, anisotropic diffusion and GDTV, each with only its own parameters shown (`volume_filter_params`' keys under arg `keys`, default `volume_filters`), Run, Stop, Apply (the result put back with `data-put`, so every view of the dataset redraws), Original (`data-reload`), and a progress bar naming the filter's pass. Its functions come with the import: call `(volume-filters-step KEYS DATA)` from `on_tick` to apply each result once its job ends (`KEYS.apply`, the *Apply when done* box). Demo: `volume_filters.ari` |
 | `chat`, `chat_panel` | a room's chat and direct messages through the chat verbs (args `id`, `title`, `room`); its functions come with the import: call `(chat-ui-step ID ROOM)` from `on_tick` (§5.16) |
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
-| `processes` | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10): the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, steps, what it waits on, memory, and a Kill button (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5) |
+| `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
+| `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10): the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, steps, what it waits on, memory, and a Kill button (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5) |
+| `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
 | `http_cache` | the app's HTTP cache (§10.3): what it holds of its budget, its hits, misses, revalidations and evictions, the budget and the largest entry in MiB, how long a reply that says nothing stays fresh, on / off, and Clear (the bare action `http_cache.clear`). It binds app-root keys (`/sys.net.http_cache.*`), so it shows the same cache in any document; arigl puts it in every one (*Settings > Network cache...*) |
@@ -7348,9 +7400,9 @@ is empty is not drawn. The avatar is a circle `avatar_size` px across (40),
 loading through `avatar_auth`'s credential where its URL needs one. A one-column grid with an
 outer border frames the card: an ImGui table, a box in a terminal.
 
-Most components that address one node use a fixed node id; copy the file and change the id to
-drive another node. `transfer_function` instead takes the node as an include arg (§6.1). A
-component may also carry `functions:` (§6.6), which the import brings with its units: `chat` and
+A component that drives a node takes the node as an include arg (`node`, or `keys` where the
+realizer keeps its keys under a root of its own; §6.1), so a document drives two nodes of a kind by
+including the component twice. A component may also carry `functions:` (§6.6), which the import brings with its units: `chat` and
 `room_users` keep their windows current that way, from the document's `on_tick`.
 `examples/ariadne/documents/mesh_lab.ari` uses the last two, and so does
 `examples/ariadne/documents/fem_gallery.ari`, which steps one `fe_lab` and one `mesh_lab`
@@ -8688,10 +8740,10 @@ the manifest's publisher lists the key (`AppRuntime::set_publisher_keys`, the ac
 `retired` when they list it as rotated out, and `unbound` when it is valid but no account lists
 it.
 
-A path the document hands a scene source or a data reader (`source: { file: ... }`) is
-relative to the working directory, not to the document. The browser shell runs in the
-document's directory. Natively the working directory is the caller's, so a launcher for
-such a document `cd`s to its directory first.
+A relative path the document hands a scene source (`source: { file: ... }`, a `material:`
+texture, an `sdf:` mesh) resolves against the document's directory, wherever the host was
+started; one found only relative to the working directory is still read from there
+(ARIADNE_SPEC.md §9.3).
 
 ### 9.5 From Python (DSL only, via `pycvc.Exec`)
 
@@ -8768,7 +8820,7 @@ init: (state-set-tree "hist" (histogram (list 1 2 2 3)))
 - **Trust.** Natively the block runs with the user's authority, like any program they start (it
   can `import os`), so run a document with Python only when you would run the program.
 
-**A console.** The shipped component `cvc://components/py_console.ari` is a Python console: a
+**A console.** The shipped component `cvc://components/dev/py_console.ari` is a Python console: a
 scrollback, an input line, and Clear. It is plain widgets (`text_view`, `message_input`, §5.15),
 so `ariglx`, `arix` and `ariglx-web` all draw it. Under ImGui (`ariglx`, `ariglx-web`) the input
 line has a Run button; `arix` runs the cell with Enter. A document turns it on with
@@ -8779,7 +8831,7 @@ requires: [python]
 python:
   console: true
   source: import math
-import: cvc://components/py_console.ari
+import: cvc://components/dev/py_console.ari
 windows:
   - include: py_console
     args: { id: console, title: Python }
@@ -10586,24 +10638,26 @@ below (G17–G21 in the internal gap report) are tracked for reconciliation.
   every frame, so a remote session is better off with half-blocks (`--graphics color`).
 - **`load:` `prefix:` / `reload:` are not yet parsed** at the loader
   ([`loader.cpp`](../src/cvc/ariadne/loader.cpp)). A loaded document keeps its scene, datasets and
-  keys (§6.3), but its `keys:` are not bound (SH7), its `world:` block (vehicles) is not read,
-  and its scene is drawn only by a host with a scene adapter (arigl and the other cvcGL hosts); a
-  host without one runs no world for it. A node type that reads `app.world_clock()` itself rather
-  than `cvc::scene_clock(app, its prefix)` times a mounted scene by the document's clock: cvcGL's
-  water, weather, L-system, world, swarm and vehicle nodes look theirs up, while a `nav_swarm`
-  node's own navigator (`scene_swarm.cpp`) still steps on the app's clock.
+  keys (§6.3) and its `world:` block (its vehicles, at its sub-prefix), but its `keys:` are bound
+  only where the mount holds `delegate.keys` (SH7), and its scene is drawn only by a host whose
+  scene adapter draws mounted scenes (arigl's window and the other cvcGL windowed hosts);
+  elsewhere its world runs undrawn. A repeated `load:`'s instances' scene windows are not listed in
+  the Windows menu, and none of them can be in the main view. A node type that reads `app.world_clock()` itself rather than
+  `cvc::scene_clock(app, its prefix)` times a mounted scene by the document's clock: cvcGL's
+  water, weather, L-system, world, swarm and vehicle nodes look theirs up, and so does a
+  `nav_swarm` node's own navigator (`scene_swarm.cpp`).
 - **No DSL-visible future from the pycvc async layer.** Both `register_async_fn` and
   `register_async_coro` self-park; there is no gather/join to launch *N* Python async
   calls concurrently from one process (the net verbs' `-async` futures do offer this).
 - **Documents in groups of their own gain nothing in the shipped hosts yet** (§2.5). `ari` and
   `arigl` drive one document each with `drain()`, and an arigl document stays on the frame's
   thread: its camera, touch, lighting, HUD and settings subscribers sit under its prefix and assume
-  the render thread ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.8). Two more limits, for a
-  host that makes several documents: every `AppRuntime`'s host verbs and functions are bound into
-  every document's programs (the provider registry is process-global), so one `AppRuntime` with a
-  host verb keeps all its siblings' documents on the frame's thread; and `AppRuntime` has no way
-  to mark a host verb as safe off the host thread, so a host that wants one registers its own
-  provider as `any` (§9.1).
+  the render thread ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.8). One more limit, for a
+  host that makes several documents: `AppRuntime` has no way to mark a host verb as safe off the
+  host thread, so a host that wants one registers its own provider as `any` (§9.1). Each
+  `AppRuntime` binds its host verbs and functions into its own document's programs alone
+  (`Runtime::add_program_intrinsics`), and the providers `register_action_intrinsics` adds are the
+  app's, so a document never reaches another document's verbs.
 
 ---
 

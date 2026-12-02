@@ -317,6 +317,16 @@
           "items": {"type": "object"},
           "description": "Tooling data (the component library's INDEX.ari); not a widget tree."
         },
+        "collections": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "Tooling data (the component library's top INDEX.ari): its collections, each a subdirectory with an INDEX.ari of its own."
+        },
+        "moved": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "Tooling data (the component library's top INDEX.ari): the forwarders left at the old paths of components that moved into a collection."
+        },
         "python": {"type": ["object", "string"], "description": "Python for a scripting host (arix, ariglx)."},
         "wasm": {
           "type": ["object", "string"],
@@ -3073,7 +3083,7 @@
         },
         "fit": {
           "type": "object",
-          "description": "Stand a mesh on the ground at a height.",
+          "description": "Stand a mesh on the ground: its up axis turned to +z, centred, its lowest point at z = 0, scaled so its largest extent is height (default 1).",
           "properties": {
             "height": {"type": "number"},
             "up": {"enum": ["x", "y", "z"]},
@@ -3238,7 +3248,7 @@
         },
         "fit": {
           "type": "object",
-          "description": "Stand a mesh on the ground at a height.",
+          "description": "Stand a mesh on the ground: its up axis turned to +z, centred, its lowest point at z = 0, scaled so its largest extent is height (default 1).",
           "properties": {
             "height": {"type": "number"},
             "up": {"enum": ["x", "y", "z"]},
@@ -5303,12 +5313,12 @@
     },
     "n_water": {
       "type": "object",
-      "description": "type: water: the GPU FFT sea over everything below level on a ground (world: a generated_world, or ground: a height-field node): three wind cascades and a swell following the coast, foam, the swash on the beach and optional spray. With body: it is also one fluid field in the scene's physics world, the same sea on the CPU (cvcGL water_node.cpp; core scene_water.cpp).",
+      "description": "type: water: the GPU FFT sea over everything below level on a ground (ground: a generated_world or a height-field node): three wind cascades and a swell following the coast, foam, the swash on the beach and optional spray. With body: it is also one fluid field in the scene's physics world, the same sea on the CPU (cvcGL water_node.cpp; core scene_water.cpp).",
       "allOf": [{"$ref": "#/$defs/node_custom"}],
       "properties": {
         "ground": {
           "$ref": "#/$defs/scalar",
-          "description": "The id of the generated_world or height-field node whose ground it fills; used in place of world: when given."
+          "description": "The id of the generated_world or height-field node whose ground it fills. world: is the scene world the water is in, not its ground."
         },
         "level": {"type": "number", "description": "m: the still-water level; default 0."},
         "outer": {
@@ -5760,7 +5770,7 @@
           "type": "object",
           "description": "Stand the mesh on the ground first, as a node's fit: does.",
           "properties": {
-            "height": {"type": "number", "description": "Its tallest extent after (default 1)."},
+            "height": {"type": "number", "description": "Its largest extent after, in any direction (default 1)."},
             "up": {"enum": ["x", "y", "z"], "description": "The mesh's own up axis (default z)."},
             "flip": {"$ref": "#/$defs/flag", "description": "A half turn about x first (default false)."}
           },
@@ -5789,7 +5799,7 @@
           "type": "object",
           "description": "Stand the mesh on the ground first, as a node's fit: does.",
           "properties": {
-            "height": {"type": "number", "description": "Its tallest extent after (default 1)."},
+            "height": {"type": "number", "description": "Its largest extent after, in any direction (default 1)."},
             "up": {"enum": ["x", "y", "z"], "description": "The mesh's own up axis (default z)."},
             "flip": {"$ref": "#/$defs/flag", "description": "A half turn about x first (default false)."}
           },

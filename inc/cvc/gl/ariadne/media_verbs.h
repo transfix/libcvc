@@ -65,6 +65,11 @@ namespace ariadne {
 // ictx.document) and needs no teardown.
 void register_media_intrinsics(cvc::app &app);
 
+// The cadence (stream-capture-camera) runs its producer at: `asked`, its `hz` option, when above 0;
+// else the camera's own rate, `device_fps`, when it reports one; else 30. A synthetic source has no
+// rate of its own (`device_fps` 0).
+double camera_capture_hz(double asked, double device_fps);
+
 } // namespace ariadne
 } // namespace gl
 } // namespace cvc

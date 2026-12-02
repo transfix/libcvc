@@ -1082,6 +1082,69 @@ int main() {
     chk(texWarn, "a bad texture URI -> a warning (never a throw)");
   }
 
+  // ── relative paths in a scene are the document's (ARIADNE_SPEC.md 9.3): a geometry node's file
+  // source:, a material: texture and the mesh of an sdf source resolve against the declaring
+  // document's directory (SceneNode::base_dir), not the working directory, where no such file is ──
+  {
+    namespace fs = std::filesystem;
+    printf("== relative paths resolve against the document's directory ==\n");
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ari_relative_paths";
+    fs::create_directories(dir, ec);
+    {
+      cvc::geometry tet; // a closed tetrahedron, so its SDF has an inside
+      tet.points() = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+      tet.tris() = {{0, 2, 1}, {0, 1, 3}, {0, 3, 2}, {1, 2, 3}};
+      cvc::write_geometry(app, tet, (dir / "ari_rel_mesh.off").string());
+      cvc::write_image(app, cvc::image(4, 4), (dir / "ari_rel_tex.png").string());
+    }
+    chk(!fs::exists("ari_rel_mesh.off", ec) && !fs::exists("ari_rel_tex.png", ec),
+        "relative paths: no file of the same name in the working directory");
+    SceneGraph sg(app, "relpaths");
+    SceneRenderer view(sg, 64, 64, /*offscreen=*/true, "main");
+    Scene scene;
+    SceneNode mesh;
+    mesh.id = "mesh";
+    mesh.type = "geometry";
+    mesh.source_file = "ari_rel_mesh.off";
+    mesh.base_dir = dir.string();
+    scene.nodes.push_back(mesh);
+    SceneNode ground;
+    ground.id = "ground";
+    ground.type = "geometry";
+    ground.has_heightfield = true;
+    ground.heightfield.size = 10.0f;
+    ground.heightfield.resolution = 4;
+    ground.has_material = true;
+    ground.material_texture = "ari_rel_tex.png";
+    ground.base_dir = dir.string();
+    scene.nodes.push_back(ground);
+    std::vector<std::string> warnings;
+    cvc::gl::ariadne::realize_scene(sg, scene, "relpaths", &warnings);
+    for (const std::string &w : warnings)
+      printf("     warning: %s\n", w.c_str());
+    auto m = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(sg.getGraphics("mesh"));
+    chk(m && m->getGeometry() && m->getGeometry()->const_points().size() == 4u,
+        "relative paths: a geometry node's source: file is read from the document's directory");
+    auto g = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(sg.getGraphics("ground"));
+    chk(g && g->hasTexture(), "relative paths: a material texture is the document's file");
+    SceneNode sdf;
+    sdf.id = "field";
+    sdf.type = "volren";
+    sdf.source_sdf_mesh = "ari_rel_mesh.off";
+    sdf.sdf_dim = 8;
+    sdf.base_dir = dir.string();
+    try {
+      const cvc::volume v = cvc::gl::ariadne::load_node_volume(sg, sdf, &warnings);
+      chk(v.XDim() == 8u, "relative paths: an sdf source's mesh is the document's file");
+    } catch (const std::exception &e) {
+      const std::string why = e.what();
+      chk(why.find("CVC_ENABLE_SDF") != std::string::npos,
+          "relative paths: an sdf source's mesh is the document's file (" + why + ")");
+    }
+    fs::remove_all(dir, ec);
+  }
+
   // ── §9 shaders: a declarative shader: block applies a preset / warns on an unknown one ──
   {
     cvc::gl::ariadne::register_default_shader_presets(app);
@@ -1899,7 +1962,7 @@ int main() {
                                 {"water", "0"},
                                 {"texture", "256"}}));
     scene.nodes.push_back(
-        node("water", "water", {{"world", "world"}, {"level", lv}, {"wind_speed", "12"}}));
+        node("water", "water", {{"ground", "world"}, {"level", lv}, {"wind_speed", "12"}}));
     std::vector<std::string> warnings;
     auto realized = cvc::gl::ariadne::realize_scene(sg, scene, "wt", &warnings);
     for (const std::string &w : warnings)
@@ -1986,7 +2049,7 @@ int main() {
     // Its spray on (off by default): in its own 9 m/s wind the gusts let it draw, with the native
     // mapper and the sky's shade, so its shader is built here too.
     scene.nodes.push_back(
-        node("water", "water", {{"world", "world"}, {"level", "0"}, {"spray", "1"}}));
+        node("water", "water", {{"ground", "world"}, {"level", "0"}, {"spray", "1"}}));
     ShaderErrorWatch shaders;
     SceneNode sky = node("sky", "cloud_sky",
                          {{"ground", "world"},
@@ -2141,7 +2204,7 @@ int main() {
                                 {"texture", "256"}}));
     const SceneNode waterNode =
         node("water", "water",
-             {{"world", "world"}, {"level", "0"}, {"wind_speed", "3"}, {"wind_dir", "-90"}});
+             {{"ground", "world"}, {"level", "0"}, {"wind_speed", "3"}, {"wind_dir", "-90"}});
     scene.nodes.push_back(waterNode);
     scene.nodes.push_back(node("sky", "cloud_sky",
                                {{"ground", "world"},
@@ -2283,7 +2346,7 @@ int main() {
                                 {"texture", "256"}});
     worldNode.body.present = true;
     scene.nodes.push_back(worldNode);
-    SceneNode waterNode = node("water", "water", {{"world", "world"}, {"level", "0"}});
+    SceneNode waterNode = node("water", "water", {{"ground", "world"}, {"level", "0"}});
     waterNode.body.present = true;
     scene.nodes.push_back(waterNode);
     // In its prime 500 m west of the world's centre, 200 m in radius: its front's edge 300 m ahead
@@ -2443,7 +2506,7 @@ int main() {
     // Its spray on (off by default): a 12 m/s wind throws it, through the tiers below.
     scene.nodes.push_back(
         node("water", "water",
-             {{"world", "world"}, {"level", "0"}, {"wind_speed", "12"}, {"spray", "1"}}));
+             {{"ground", "world"}, {"level", "0"}, {"wind_speed", "12"}, {"spray", "1"}}));
     ShaderErrorWatch shaders;
     scene.clock.present = true; // the world's clock runs with the frames
     std::vector<std::string> warnings;
@@ -2821,7 +2884,7 @@ int main() {
                                   {"texture", "256"}}));
       // A gale on the water (20 m/s): its breaking crests throw spray (§10.5), its own draw.
       scene.nodes.push_back(node("water", "water",
-                                 {{"world", "world"},
+                                 {{"ground", "world"},
                                   {"level", "0"},
                                   {"swell_height", "1"},
                                   {"wind_speed", "20"},

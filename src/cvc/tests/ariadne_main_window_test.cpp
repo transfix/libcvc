@@ -605,6 +605,7 @@ root:
 // (ARIADNE_SHELL.md 4.4, SH6), so the gate's racer has a scene and the shell a scene adapter that
 // realizes it (it draws nothing).
 struct DrawsScenes : SceneAdapter {
+  bool draws_mounts() const override { return true; }
   void realize(const Scene &, const std::string &, std::vector<std::string> *) override {}
   bool realize_mount(const std::string &, const Scene &, const std::vector<Scene> &,
                      const std::string &, std::vector<std::string> *) override {
