@@ -29,6 +29,12 @@ units:
     args: { keys: "mol_blur" }
     type: group
     children:
+      - combo: "Function"
+        bind: "{keys}.function"
+        options: ["Electron density", "Atom hydrophobicity", "Residue hydrophobicity", "Charge"]
+        values: ["electron_density", "atom_hydrophobicity", "residue_hydrophobicity", "charge"]
+        def: "electron_density"
+        tooltip: "function: what each atom's blob carries: electron_density (1), atom_hydrophobicity, residue_hydrophobicity (the residue-atom table's), or charge"
       - slider_float: "Blobbiness"
         bind: "{keys}.blobbiness"
         lo: -23.442
@@ -69,6 +75,14 @@ units:
         bind: "{keys}.snap_centres"
         def: true
         tooltip: "snap_centres: move each atom's centre to its nearest grid point first, as TexMol did"
+      - input_text: "Box"
+        bind: "{keys}.box"
+        def: "[]"
+        tooltip: "box: the grid's box, min x y z then max x y z, instead of the atoms' padded bounds (Å); a list, as [1, 2.5]"
+      - input_text: "Color by"
+        bind: "{keys}.color_by"
+        def: ""
+        tooltip: "color_by: colour the grid by the atom giving each point the most: element, chain, residue, b_factor or structure; empty for no colour"
 
   mol_blur_panel:
     args: { keys: "mol_blur", title: "Molecular blur", id: mol_blur_panel }

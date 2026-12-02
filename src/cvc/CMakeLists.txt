@@ -184,7 +184,10 @@ set(INCLUDE_FILES
   ../../inc/cvc/geometry/contours.h
   ../../inc/cvc/geometry/contour_intrinsics.h
   ../../inc/cvc/mol/blur.h
+  ../../inc/cvc/mol/groups.h
   ../../inc/cvc/mol/molecule.h
+  ../../inc/cvc/mol/molecule_intrinsics.h
+  ../../inc/cvc/mol/torsions.h
   ../../inc/cvc/mol/view.h
   ../../inc/cvc/volume/point_classes.h
   ../../inc/cvc/volume/point_class_intrinsics.h
@@ -377,7 +380,13 @@ set(SOURCE_FILES
   geometry/contour_intrinsics.cpp
   utility/xml_lite.cpp
   mol/blur.cpp
+  mol/f2d.cpp
+  mol/f2d_io.cpp
+  mol/groups.cpp
   mol/molecule.cpp
+  mol/molecule_intrinsics.cpp
+  mol/ses.cpp
+  mol/torsions.cpp
   mol/view.cpp
   volume/point_classes.cpp
   volume/point_class_intrinsics.cpp
@@ -715,7 +724,8 @@ endif()
 # moves densities by up to 5e-5 relative (on MSVC, /fp:contract /arch:AVX2 gives the same misses),
 # so it is built without contraction. MSVC's /fp:strict, libcvc's default there, never contracts.
 if(NOT MSVC)
-  set_source_files_properties(mol/blur.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  set_source_files_properties(mol/blur.cpp mol/ses.cpp PROPERTIES COMPILE_OPTIONS
+                              "-ffp-contract=off")
 endif()
 
 # Architectural rule (roadmap §14.4): the cvc::world generator library is a FILE
