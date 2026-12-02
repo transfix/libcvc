@@ -128,10 +128,10 @@
  *   target's ingress mutexes (taken together, std::scoped_lock: the only place two ingress mutexes
  *   nest), then a directory shard's mutex, still a leaf. A command posted for a pid that moved on
  *   (the moved-to map) is posted on to its target with no group_ref lock held. The router also
- * keeps an owner gate per owner (detail::owner_gate: pool.kill_owner closes it while what is in
- * flight for the owner across groups lands) and the spawn-target registry (a host's spawn set per
- * owner, which spawn-isolated finds by its caller's owner; owner "" is never registered). Their
- * mutex is a leaf too.
+ *   keeps an owner gate per owner (detail::owner_gate: pool.kill_owner closes it while what is in
+ *   flight for the owner across groups lands) and the spawn-target registry (a host's spawn set
+ *   per owner, which spawn-isolated finds by its caller's owner; owner "" is never registered).
+ *   Their mutex is a leaf too.
  */
 #ifndef CVC_STATE_EXEC_EXEC_ROUTER_H
 #define CVC_STATE_EXEC_EXEC_ROUTER_H

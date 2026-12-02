@@ -876,17 +876,44 @@ void async_scheduler::drain(bool in_step) {
     chain_valid_ = false; // the posts are no step's time
   }
   // Cross-thread posts and settled calls, when there are any: the flag spares an empty ingress
-  // the lock. A move control takes the queue again after it (below), in the same drain.
+  // the lock. A move control takes back what followed it (below), in the same drain.
+  bool retake = false;
   for (bool take = ingress_pending_.load(std::memory_order_acquire); take;) {
     take = false;
     std::vector<ingress_entry> batch;
     std::vector<std::shared_ptr<async_call>> finished;
     {
       std::lock_guard<std::mutex> lock(ingress_mutex_);
-      batch.swap(ingress_);
-      finished.swap(completions_);
-      ingress_capped_ = 0; // the batch is out of the queue: the cap counts what is posted next
-      ingress_pending_.store(false, std::memory_order_relaxed);
+      if (!retake) {
+        batch.swap(ingress_);
+        finished.swap(completions_);
+        ingress_capped_ = 0; // the batch is out of the queue: the cap counts what is posted next
+        requeued_ = requeued_calls_ = 0;
+        ingress_pending_.store(false, std::memory_order_relaxed);
+      } else {
+        // Only what the move's split put back (less what its detach carried away): a post since
+        // waits for the next drain, so a done that posts again never keeps this one going
+        // (skeptic1 N-1).
+        const auto front = [](auto &from, auto &to, std::size_t k) {
+          k = std::min(k, from.size());
+          to.assign(std::make_move_iterator(from.begin()),
+                    std::make_move_iterator(from.begin() + static_cast<std::ptrdiff_t>(k)));
+          from.erase(from.begin(), from.begin() + static_cast<std::ptrdiff_t>(k));
+        };
+        front(ingress_, batch, requeued_);
+        front(completions_, finished, requeued_calls_);
+        std::size_t capped = 0; // out of the queue again: no longer against the cap
+        for (const ingress_entry &e : batch)
+          if (std::holds_alternative<posted_message>(e))
+            ++capped;
+          else if (const auto *r = std::get_if<detail::route_entry>(&e))
+            capped += r->what == detail::route_entry::kind::send && !r->uncapped ? 1 : 0;
+        ingress_capped_ -= std::min(ingress_capped_, capped);
+        requeued_ = requeued_calls_ = 0;
+        ingress_pending_.store(!ingress_.empty() || !completions_.empty(),
+                               std::memory_order_relaxed);
+      }
+      retake = false;
       // The batch's commands stay counted as waiting, each until it is applied or refused.
     }
     chain_valid_ = false;
@@ -906,10 +933,10 @@ void async_scheduler::drain(bool in_step) {
         // behind its adopt, in order; this drain then takes the queue again.
         if (const posted_control *c = std::get_if<posted_control>(&batch[m]);
             c && c->cmd.what == control_cmd::kind::move && m + 1 < batch.size()) {
-          requeue_ingress(batch, m + 1, finished, f);
+          requeue_ingress(batch, m + 1, finished, f, true);
           batch.erase(batch.begin() + static_cast<std::ptrdiff_t>(m) + 1, batch.end());
           finished.clear();
-          take = true;
+          take = retake = true;
         }
         apply_entry(batch[m++], counted_out);
       }
@@ -2783,7 +2810,7 @@ void async_scheduler::refuse_entry(ingress_entry &e) noexcept {
 
 void async_scheduler::requeue_ingress(std::vector<ingress_entry> &batch, std::size_t m,
                                       std::vector<std::shared_ptr<async_call>> &finished,
-                                      std::size_t f) noexcept {
+                                      std::size_t f, bool for_move) noexcept {
   // The entry that threw is not put back: a delivery or a finish may have half happened, and the
   // command was refused.
   try {
@@ -2796,6 +2823,7 @@ void async_scheduler::requeue_ingress(std::vector<ingress_entry> &batch, std::si
     }
     std::lock_guard<std::mutex> lock(ingress_mutex_);
     ingress_pending_.store(true, std::memory_order_seq_cst); // the next drain looks again
+    const std::size_t m0 = m;
     // An insert that fails (no memory) leaves its queue as it was.
     ingress_.insert(ingress_.begin(), std::make_move_iterator(batch.begin() + m),
                     std::make_move_iterator(batch.end()));
@@ -2803,6 +2831,10 @@ void async_scheduler::requeue_ingress(std::vector<ingress_entry> &batch, std::si
     ingress_capped_ += capped;
     completions_.insert(completions_.begin(), std::make_move_iterator(finished.begin() + f),
                         std::make_move_iterator(finished.end()));
+    if (for_move) { // what its drain takes again (skeptic1 N-1)
+      requeued_ = batch.size() - m0;
+      requeued_calls_ = finished.size() - f;
+    }
     f = finished.size();
   } catch (...) {
     // No memory to queue them again. A settled call left behind still wakes who waits for it: the
@@ -3614,7 +3646,9 @@ move_refusal async_scheduler::detach(int pid, const move_order &order) {
     } catch (...) {
     }
     if (!in) {
+      const int ended = moving.pid;
       end_untabled(moving, std::move(box->tracking), "internal error");
+      drop_arriving(ended); // a row handed here by its last move (skeptic1 N-3)
       live_count_.fetch_sub(1, std::memory_order_relaxed);
       return;
     }
@@ -3699,10 +3733,12 @@ bool async_scheduler::post_adopt(async_scheduler &t, posted_process_box &box,
   box->under_lock();   // the directory names the target from here on
   t.ingress_.emplace_back(std::in_place_type<posted_process_box>, std::move(box));
   auto kept = ingress_.begin();
-  for (auto it = ingress_.begin(); it != ingress_.end(); ++it) {
+  std::size_t index = 0, from_split = 0; // from the front a move's split put back (requeued_)
+  for (auto it = ingress_.begin(); it != ingress_.end(); ++it, ++index) {
     const posted_control *c = std::get_if<posted_control>(&*it);
     if (c && c->pid == pid && follows_pid(c->cmd.what)) {
       t.ingress_.push_back(std::move(*it));
+      from_split += index < requeued_ ? 1 : 0;
     } else {
       if (kept != it)
         *kept = std::move(*it);
@@ -3710,6 +3746,7 @@ bool async_scheduler::post_adopt(async_scheduler &t, posted_process_box &box,
     }
   }
   ingress_.erase(kept, ingress_.end());
+  requeued_ -= from_split;
   if (taken != 0) { // their waiting counts move with them
     t.controls_waiting_.fetch_add(taken, std::memory_order_release);
     controls_waiting_.fetch_sub(taken, std::memory_order_release);

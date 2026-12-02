@@ -169,21 +169,24 @@ bool group_ref::post_control(int pid, control_cmd cmd) const {
   // A pid that moved on (Stage 3, the moved-to map) is posted on to where it went with this
   // handle's lock released: one group_ref lock at a time (exec_router.h's lock order). A move back
   // erases the map's entry, so the walk along the maps ends.
-  group_ref at = *this;
+  // A handle is copied only on a redirect: a plain post copies nothing (skeptic1 N-4).
+  const group_ref *at = this;
+  group_ref next;
   for (;;) {
-    if (!at.t_)
+    if (!at->t_)
       return false;
     group_ref moved;
     bool queued = false;
     {
-      std::shared_lock<std::shared_mutex> lock(at.t_->mu);
-      if (!at.t_->sched)
+      std::shared_lock<std::shared_mutex> lock(at->t_->mu);
+      if (!at->t_->sched)
         return false;
-      queued = at.t_->sched->post_control_here(pid, cmd, moved);
+      queued = at->t_->sched->post_control_here(pid, cmd, moved);
     }
     if (!moved)
       return queued;
-    at = std::move(moved);
+    next = std::move(moved);
+    at = &next;
   }
 }
 

@@ -265,7 +265,9 @@ struct control_cmd {
   std::string owner;  // kind::kill_owner: the owner whose processes it kills
   /// Optional, not used for a query: called once, on the scheduler's thread, with what the direct
   /// call returned, or with false from the scheduler's destructor when the command was never
-  /// applied. It must not throw, block or take the GIL.
+  /// applied (Stage 3: or with false on the posting thread, inside async_scheduler::post_control,
+  /// for a pid that moved on to a group that has closed since). It must not throw, block or take
+  /// the GIL.
   std::function<void(bool)> done;
   /// kind::move (Stage 3): where to, and what to call at the target; null for the other kinds.
   std::shared_ptr<move_order> move;

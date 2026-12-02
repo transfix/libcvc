@@ -3363,6 +3363,12 @@ jobs:
         state_exec_moves_test: OK ] Moves.FX10_AMoveRefusedAfterItsDetachLeavesThePickOrder
         state_exec_moves_test: OK ] Moves.FX11_AMovesCountsComeWithItsPost
         state_exec_moves_test: OK ] Moves.FX12_MovesBothWaysOnThreadsLoseNothing
+        state_exec_moves_test: OK ] Moves.FX13_ARedirectedCommandHoldsNoHandleLockAtItsTarget
+        state_exec_moves_test: OK ] Moves.FX14_ADrainEndsWhenAMovesDonePostsAgain
+        state_exec_moves_test: OK ] Moves.FX15_InFlightRowsAcrossTwoMovesAndAReap
+        state_exec_moves_test: OK ] Moves.FX16_AKillFromTheTargetOfASpawnInFlightIsNotLost
+        state_exec_moves_test: OK ] Moves.FX17_CommandsForAPidMovedBackKeepTheirOrder
+        state_exec_moves_test: OK ] Moves.FX18_AMoveWhoseDoneThrowsLosesNothingBehindIt
         state_exec_router_test: OK ] MovesT.SpawnEntriesPostedFromAnotherThreadWhileItPumps
         state_exec_router_test: OK ] MovesT.ASpawnEntryQueuedAtADestroyedGroupIsRefused
         state_exec_router_test: OK ] MovesT.AnAdoptQueuedAtADestroyedGroupIsKilled

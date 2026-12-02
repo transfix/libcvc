@@ -352,6 +352,20 @@ const process_ptr &process_table::insert_ordered(process_ptr p, int *rr_index) {
   for (std::size_t s = slots_.size(); s-- > 0 && !last;)
     last = slots_[s];
   if (!last || (*last)->pid < proc.pid) {
+    // What insert allocates, first (skeptic1 N-2), so a failure leaves the table as it was and
+    // insert then allocates nothing past its map node: room for the slot, the trees at the size
+    // a compaction gives them, the map's bucket; the compaction itself (which may drop an empty
+    // level) before the newcomer's level.
+    const std::uint32_t live = static_cast<std::uint32_t>(slots_.size()) - dead_;
+    const std::uint32_t cap = cap_for(live + 1);
+    slots_.reserve(slots_.size() + 1);
+    for (level &l : levels_)
+      l.fen.reserve(static_cast<std::size_t>(cap) + 1);
+    map_.reserve(map_.size() + 1);
+    if (slots_.size() >= cap_)
+      regrow();
+    if (runnable)
+      level_for(key, true);
     if (level *best = rr_index && runnable ? first_nonempty() : nullptr; best && best->key == key) {
       const int n = static_cast<int>(best->count);
       *rr_index = *rr_index >= 0 && *rr_index < n ? *rr_index : *rr_index % n;

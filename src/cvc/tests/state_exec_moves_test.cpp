@@ -2029,17 +2029,20 @@ TEST(Moves, FX06_ACommandPostedToTheSourceAfterTheMoveKeepsItsOrder) {
   std::thread poster([&] {
     EXPECT_TRUE(w.a->sched().post_control(p.pid, fx_set_priority(applied, 3)));
     stage = 1;
-    while (stage.load() != 2) // the move applied (a hang guard is the test's ceiling)
+    const mv_clock::time_point t0 = mv_clock::now();
+    while (stage.load() != 2 && mv_since(t0) < kMvCeiling) // the move applied; a hang guard only
       std::this_thread::yield();
     EXPECT_TRUE(w.a->sched().post_control(p.pid, fx_set_priority(applied, 9)));
     stage = 3;
   });
-  while (stage.load() != 1)
+  const mv_clock::time_point t0 = mv_clock::now();
+  while (stage.load() != 1 && mv_since(t0) < kMvCeiling) // a hang guard only
     std::this_thread::yield();
   mv_pump(*w.a, 0); // the move, and the command queued behind it goes along
-  ASSERT_EQ(log->done, std::optional<bool>(true));
+  const std::optional<bool> done = log->done;
   stage = 2;
-  poster.join();
+  poster.join(); // on every path (skeptic1 N-5)
+  ASSERT_EQ(done, std::optional<bool>(true));
   EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u); // the stale post, redirected
   EXPECT_FALSE(w.a->sched().has_pending_control());
   mv_pump(*w.b, 20);
@@ -2374,4 +2377,230 @@ TEST(Moves, FX12_MovesBothWaysOnThreadsLoseNothing) {
   std::printf("FX12: %d moves posted, %d done true; %d placed true, %d false; %d priorities\n",
               moves_posted, n->moves_true.load(), n->placed_true.load(), n->placed_false.load(),
               prios_posted);
+}
+
+// --- S3a fix2 (lead): skeptic1's cases (skeptic1-notes.md) ---
+//
+// FX13 is the lead's lock fix's test (it fails on T's redirect, which held the source handle's
+// lock); FX14 is N-1's (it fails without the drain's bounded retake); FX15..FX18 are checks.
+
+namespace {
+
+// FX13: b's wake notifier runs inside a post at b, under b's ingress mutex. The first time, it
+// closes a's handle from another thread (close() takes the handle's lock exclusively) and waits
+// for that close: it ends at once unless the posting thread still holds a's handle lock.
+struct fx13_probe {
+  se::group_ref a;
+  int calls = 0;
+  std::atomic<bool> closed{false};
+  bool closed_inside = false;
+  std::thread closer;
+};
+
+void fx13_notify(void *ctx) noexcept {
+  auto *pr = static_cast<fx13_probe *>(ctx);
+  if (pr->calls++ != 0)
+    return;
+  pr->closer = std::thread([pr] {
+    pr->a.close();
+    pr->closed.store(true);
+  });
+  const mv_clock::time_point t0 = mv_clock::now();
+  while (!pr->closed.load() && mv_since(t0) < kMvCeiling) // a hang guard only
+    std::this_thread::yield();
+  pr->closed_inside = pr->closed.load();
+}
+
+se::control_cmd fx_query() {
+  se::control_cmd q;
+  q.what = se::control_cmd::kind::query;
+  q.query = [](se::scheduler_base &) {};
+  return q;
+}
+
+} // namespace
+
+// FX13 (skeptic1's SK1; the lead's lock fix): a command posted through the source's handle for a
+// pid that moved on is posted on to the target with the source's handle lock released
+// (exec_router.h: one group_ref lock at a time). On T's redirect the poster still held a's handle
+// lock inside b's post, so a closer of a waited for it: with a closer of b waiting the other way, a
+// deadlock.
+TEST(Moves, FX13_ARedirectedCommandHoldsNoHandleLockAtItsTarget) {
+  mv_world w;
+  const mv_proc p = mv_submit(w, *w.a, kMvLoop);
+  mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  mv_pump(*w.a, 0); // the detach: a's moved-to map names b
+  ASSERT_EQ(log->done, std::optional<bool>(true));
+  const se::group_ref stale = w.a->route(); // as a stale directory answer gives it
+  fx13_probe pr;
+  pr.a = w.a->route();
+  w.b->sched().set_wake_notifier(&fx13_notify, &pr);
+  std::vector<int> applied;
+  EXPECT_TRUE(stale.post_control(p.pid, fx_set_priority(applied, 7)));
+  w.b->sched().set_wake_notifier(nullptr, nullptr);
+  if (pr.closer.joinable())
+    pr.closer.join();
+  EXPECT_EQ(pr.calls, 1);
+  EXPECT_TRUE(pr.closed_inside) << "a's handle lock was held while the redirect posted at b";
+  EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u);
+  mv_pump(*w.b, 20);
+  EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, true}}));
+  EXPECT_EQ(applied, (std::vector<int>{7}));
+}
+
+// FX14 (skeptic1's SK2, N-1; C-2's split of the drain): after a move control with entries behind
+// it, the drain took the queue again, and so applied what was posted while it ran. Fixed: it takes
+// back only what the split put back. A move's done that posts another
+// move and anything after it (a host trying a refused move again) keeps one drain going: here it
+// stops itself after kMax, and without that the drain would never return. Before the fix round a
+// drain applied one batch, what was queued when it began.
+TEST(Moves, FX14_ADrainEndsWhenAMovesDonePostsAgain) {
+  mv_world w;
+  constexpr int kMax = 50;
+  se::async_scheduler &a = w.a->sched();
+  se::exec_group &b = *w.b;
+  int dones = 0;
+  bool stop = false;
+  std::function<void()> post_pair;
+  post_pair = [&] {
+    se::control_cmd mv;
+    mv.what = se::control_cmd::kind::move;
+    mv.move = std::make_shared<se::move_order>();
+    mv.move->to = &b;
+    mv.move->to_handle = b.route();
+    mv.done = [&](bool) {
+      if (++dones < kMax && !stop)
+        post_pair(); // tried again (a pid no group has: refused at once)
+    };
+    EXPECT_TRUE(a.post_control(987654, std::move(mv)));
+    EXPECT_TRUE(a.post_control(-1, fx_query())); // anything behind it
+  };
+  post_pair();
+  a.drain_ingress(); // one drain
+  EXPECT_EQ(dones, 1) << "one drain applied " << dones << " moves posted while it ran";
+  stop = true;
+  for (int n = 0; n < 2 * kMax && a.has_pending_control(); ++n)
+    a.drain_ingress();
+  EXPECT_FALSE(a.has_pending_control());
+}
+
+// FX15 (skeptic1's SK3, a check of S-3): the in-flight row at each moment of two moves in a row,
+// and no row outliving its process. The process moves a -> b; b adopts it and moves it on to c in
+// one drain without publishing (drain_ingress is no run loop): info answers c's handed row, b keeps
+// none. Then c adopts it, kills it and reaps it before any publish: no row anywhere.
+TEST(Moves, FX15_InFlightRowsAcrossTwoMovesAndAReap) {
+  mv_world w;
+  std::unique_ptr<se::exec_group> c = w.group("c");
+  se::exec_router &router = w.app.exec_router();
+  const mv_proc p = mv_submit(
+      w, *w.a, kMvLoop,
+      [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) { o.owner = "doc.sk3"; });
+  mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+  const std::shared_ptr<mv_move_log> l1 = mv_move(*w.a, p.pid, *w.b);
+  w.a->sched().drain_ingress();
+  ASSERT_EQ(l1->done, std::optional<bool>(true));
+  const std::optional<se::published_process> r1 = router.info(p.pid);
+  ASSERT_TRUE(r1);
+  EXPECT_EQ(r1->owner, "doc.sk3");
+  const std::shared_ptr<mv_move_log> l2 = mv_move(*w.b, p.pid, *c); // behind the adopt at b
+  w.b->sched().drain_ingress();
+  ASSERT_EQ(l1->adopted, (mv_adopts{{p.pid, true}}));
+  ASSERT_EQ(l2->done, std::optional<bool>(true));
+  EXPECT_FALSE(w.b->sched().published_info(p.pid)) << "b kept a row of a process it moved on";
+  ASSERT_TRUE(w.dir().find(p.pid));
+  EXPECT_TRUE(w.dir().find(p.pid)->group == c->route());
+  const std::optional<se::published_process> r2 = router.info(p.pid);
+  ASSERT_TRUE(r2) << "in flight to c";
+  EXPECT_EQ(r2->pid, p.pid);
+  EXPECT_EQ(r2->owner, "doc.sk3");
+  std::optional<bool> killed;
+  ASSERT_TRUE(router.post_control(p.pid, mv_kill(killed))); // behind the adopt at c
+  c->sched().drain_ingress();
+  ASSERT_EQ(l2->adopted, (mv_adopts{{p.pid, true}}));
+  ASSERT_EQ(killed, std::optional<bool>(true));
+  EXPECT_EQ(p.end->calls, 1);
+  {
+    se::async_scheduler::pump_owner_scope token(c->sched());
+    EXPECT_TRUE(c->sched().reap(p.pid));
+  }
+  EXPECT_FALSE(router.info(p.pid));
+  EXPECT_FALSE(c->sched().published_info(p.pid)) << "c kept the row of a reaped process";
+}
+
+// FX16 (skeptic1's SK4, a check of C-3, its other half): control_as from the target for a pid whose
+// spawn entry is queued there (the directory names the target, its table lacks the pid) queues
+// behind the entry.
+TEST(Moves, FX16_AKillFromTheTargetOfASpawnInFlightIsNotLost) {
+  mv_world w;
+  w.b->sched().set_parser_defaults(se::parse_options{});
+  const int pid = w.app.exec_pid_source()->fetch_add(1);
+  w.dir().add(pid, w.b->route(), "doc.o");
+  auto pp = std::make_unique<se::posted_process>();
+  pp->what = se::posted_process::kind::spawn;
+  pp->pid = pid;
+  pp->script = "(begin (set i 0) (while #t (set i (+ i 1))))";
+  pp->opts.owner = "doc.o";
+  pp->opts.max_time = kMvProcessCeiling;
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  EXPECT_TRUE(w.b->sched().control_as("doc.o", pid, se::control_cmd::kind::kill));
+  EXPECT_FALSE(w.b->sched().control_as("doc.x", pid, se::control_cmd::kind::kill));
+  w.b->sched().drain_ingress(); // the child made, then killed
+  ASSERT_TRUE(w.b->sched().get_process_info(pid));
+  EXPECT_EQ(w.b->sched().get_process_info(pid)->status, se::process_status::killed);
+}
+
+// FX17 (skeptic1's SK5, a check of C-2's redirect): a pid moved a -> b -> a. The move back erased
+// a's moved-to entry and wrote b's, so a command posted through either stale handle, or to b's
+// scheduler, lands at a behind the adopt, in the order posted; the walk along the maps ends.
+TEST(Moves, FX17_CommandsForAPidMovedBackKeepTheirOrder) {
+  mv_world w;
+  const mv_proc p = mv_submit(w, *w.a, kMvLoop);
+  mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+  const std::shared_ptr<mv_move_log> l1 = mv_move(*w.a, p.pid, *w.b);
+  w.a->sched().drain_ingress();
+  w.b->sched().drain_ingress();
+  ASSERT_EQ(l1->adopted, (mv_adopts{{p.pid, true}}));
+  const std::shared_ptr<mv_move_log> l2 = mv_move(*w.b, p.pid, *w.a);
+  w.b->sched().drain_ingress();
+  ASSERT_EQ(l2->done, std::optional<bool>(true));
+  const se::group_ref ha = w.a->route(), hb = w.b->route();
+  std::vector<int> applied;
+  EXPECT_TRUE(hb.post_control(p.pid, fx_set_priority(applied, 1)));           // b -> a
+  EXPECT_TRUE(ha.post_control(p.pid, fx_set_priority(applied, 2)));           // a
+  EXPECT_TRUE(w.b->sched().post_control(p.pid, fx_set_priority(applied, 3))); // b -> a
+  EXPECT_FALSE(w.b->sched().has_pending_control());
+  EXPECT_TRUE(w.a->sched().has_pending_control());
+  w.a->sched().drain_ingress(); // the adopt, then 1, 2, 3
+  EXPECT_EQ(l2->adopted, (mv_adopts{{p.pid, true}}));
+  EXPECT_EQ(applied, (std::vector<int>{1, 2, 3}));
+  EXPECT_EQ(w.b->sched().move_counters().forwarded, 2u);
+  EXPECT_EQ(w.a->sched().move_counters().forwarded, 0u);
+  ASSERT_TRUE(w.a->sched().get_process_info(p.pid));
+  EXPECT_EQ(w.a->sched().get_process_info(p.pid)->priority, 3);
+}
+
+// FX18 (skeptic1's SK6, a check of C-2's split): a move control whose done throws (against its
+// contract) with entries behind it: the drain throws, what was behind the move is applied by the
+// next drain, once.
+TEST(Moves, FX18_AMoveWhoseDoneThrowsLosesNothingBehindIt) {
+  mv_world w;
+  const mv_proc p = mv_submit(w, *w.a, kMvLoop);
+  const mv_proc q = mv_submit(w, *w.a, kMvLoop);
+  mv_pump_until(*w.a, [&] { return p.self() && q.self(); });
+  const std::shared_ptr<mv_move_log> log =
+      mv_move(*w.a, p.pid, *w.b, [](bool) { throw std::runtime_error("done threw"); });
+  std::vector<int> applied;
+  EXPECT_TRUE(w.a->sched().post_control(q.pid, fx_set_priority(applied, 4)));
+  EXPECT_TRUE(w.a->sched().post_control(p.pid, fx_set_priority(applied, 5))); // goes with p
+  EXPECT_THROW(w.a->sched().drain_ingress(), std::runtime_error);
+  EXPECT_EQ(log->done, std::optional<bool>(true));
+  EXPECT_TRUE(applied.empty());
+  w.a->sched().drain_ingress();
+  EXPECT_EQ(applied, (std::vector<int>{4}));
+  w.b->sched().drain_ingress();
+  EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, true}}));
+  EXPECT_EQ(applied, (std::vector<int>{4, 5}));
+  EXPECT_FALSE(w.a->sched().has_pending_control());
+  EXPECT_FALSE(w.b->sched().has_pending_control());
 }

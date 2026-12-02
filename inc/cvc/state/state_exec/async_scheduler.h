@@ -67,8 +67,8 @@ struct random_stream; // stdlib.h
 //   spawn whose child can't be made, its script not parsing, is refused there and the drain goes
 //   on: the poster's error); entry_threw (an adopt that threw) kills the process with "internal
 //   error", counted; a spawn that threw (no memory) is refused; requeue_ingress puts it back, and
-//   with no memory refuses it as the
-//   destructor does; leave_router's step 2d keeps it for the destructor, as it keeps commands;
+//   with no memory refuses it as the destructor does; leave_router's step 2d keeps it for the
+//   destructor, as it keeps commands;
 //   the destructor refuses it: a spawn's directory entry erased and placed(pid, false); an adopt's
 //   tracking retracked into this registry, the process marked killed, its lock mirror cleared,
 //   its directory entry erased, its on_end called and adopt_killed counted.
@@ -84,10 +84,10 @@ struct random_stream; // stdlib.h
 //   walk again); end a stale remote wait with its unsubscribe; take it out of the table
 //   (process_table::detach) and its account out of the source's accounts; take_tracking; enter
 //   the gate; the post, under both ingress mutexes: refused unless the target is open; S3c's
-//   holder rekey (a failure refuses it); the moved-to entry (the last 4096 moved pids); the adopt
-//   pushed, then the source's queued commands for the pid behind it, in order (the drain puts
-//   what follows a move control back into the queue before applying it, and takes it again
-//   after); the directory entry moved; the source's counts. So one poster's commands for one pid
+//   holder rekey (a failure refuses it); the moved-to entry (the last 4096 moved pids); the
+//   directory entry moved; the adopt pushed, then the source's queued commands for the pid behind
+//   it, in order (the drain puts what follows a move control back into the queue before applying
+//   it, and takes back only that after); the source's counts. So one poster's commands for one pid
 //   keep their order across the move: a command posted to the source afterwards is posted on to
 //   the target by the posting thread (post_control), and one already in a batch is forwarded.
 //   Refused: retrack into the source, re-insert the process untouched (insert_ordered, at its
@@ -622,8 +622,9 @@ public:
   /// killed its process: true); one that throws otherwise, or is never applied, gets false. A
   /// query runs its function, and must not throw. True once queued. A done that the destructor
   /// calls (with false) may post again: that post returns false, and the destructor refuses it in
-  /// turn, never applying it. Any other post to a scheduler being destroyed is undefined: a host
-  /// must not post to a scheduler it is destroying, except from a done.
+  /// turn, never applying it (one for a pid this scheduler moved on goes on to its target). Any
+  /// other post to a scheduler being destroyed is undefined: a host must not post to a scheduler it
+  /// is destroying, except from a done.
   bool post_control(int pid, control_cmd cmd);
   /// Thread-safe: whether a posted command waits for a drain (a posted message is no command).
   bool has_pending_control() const noexcept {
@@ -911,6 +912,10 @@ private:
   std::vector<ingress_entry> ingress_;
   /// The capped entries in ingress_ (host messages and sends not uncapped), against ingress_cap_.
   std::size_t ingress_capped_ = 0;
+  /// Stage 3 (skeptic1 N-1): how many entries at the front of ingress_ and completions_ a move's
+  /// split put back for its drain to take again (that drain takes only those: what was posted since
+  /// waits for the next one). Under ingress_mutex_; a detach that carries some of them lowers it.
+  std::size_t requeued_ = 0, requeued_calls_ = 0;
   std::vector<std::shared_ptr<async_call>> completions_; // settled calls, guarded likewise
   /// Set (under ingress_mutex_) while ingress_ or completions_ holds something, so a drain finds
   /// an empty ingress without the lock.
@@ -974,9 +979,11 @@ private:
   // requeue.
   void entry_threw(ingress_entry &e, bool counted_out) noexcept;
   // A drain that threw: what it had not applied (batch[m..], finished[f..]) goes back to the front
-  // of the ingress, ahead of what was posted since (S0.7).
+  // of the ingress, ahead of what was posted since (S0.7). `for_move`: a move's split (drain),
+  // which notes what it put back in requeued_ and requeued_calls_.
   void requeue_ingress(std::vector<ingress_entry> &batch, std::size_t m,
-                       std::vector<std::shared_ptr<async_call>> &finished, std::size_t f) noexcept;
+                       std::vector<std::shared_ptr<async_call>> &finished, std::size_t f,
+                       bool for_move = false) noexcept;
   // The destructor's end of an entry never applied: a command refused, a message dropped and
   // counted, a router entry bounced to its home (bounce_route).
   void refuse_entry(ingress_entry &e) noexcept;
