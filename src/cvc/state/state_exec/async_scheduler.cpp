@@ -938,10 +938,11 @@ void async_scheduler::drain(bool in_step) {
         // behind its adopt, in order; this drain then takes back what is left of it (N-1).
         if (const posted_control *c = std::get_if<posted_control>(&batch[m]);
             c && c->cmd.what == control_cmd::kind::move && m + 1 < batch.size()) {
-          requeue_ingress(batch, m + 1, finished, f, true);
-          batch.erase(batch.begin() + static_cast<std::ptrdiff_t>(m) + 1, batch.end());
-          finished.clear();
-          take = retake = true;
+          if (requeue_ingress(batch, m + 1, finished, f, true)) {
+            batch.erase(batch.begin() + static_cast<std::ptrdiff_t>(m) + 1, batch.end());
+            finished.clear();
+            take = retake = true;
+          } // with no memory to put them back, the batch is applied whole, as before Stage 3
         }
         apply_entry(batch[m++], counted_out);
       }
@@ -2326,7 +2327,10 @@ void async_scheduler::terminate_process(process &proc, value_t result) {
     home_->process_ended(proc, false);
   proc.exit_code = std::move(result);
   proc.state.stats.mark_complete();
-  if (proc.on_end) // Stage 3 (S3-Q7): every end, after the lock end
+  // Stage 3 (S3-Q7): every end, after the lock end. The hook may reap the process (or write the
+  // tree, whose slots reap): it is held across what follows (R3a F1).
+  const process_ptr held = proc.on_end ? hold(proc.pid) : nullptr;
+  if (proc.on_end)
     run_on_end(proc);
   if (proc.on_complete) {
     proc.on_complete(proc.exit_code);
@@ -2356,7 +2360,10 @@ void async_scheduler::kill_process(process &proc, const std::string &reason) {
       home_->process_ended(*p, true); // a kill or a budget: the sections it was in are abandoned
     p->exit_error = reason;
     p->state.stats.mark_complete();
-    if (p->on_end) // Stage 3 (S3-Q7): every end, after the lock end
+    // Stage 3 (S3-Q7): every end, after the lock end; held across the hook, which may reap it
+    // (R3a F1: a host's kill, kill_owner, a budget, a teardown).
+    const process_ptr held = p->on_end ? hold(pid) : nullptr;
+    if (p->on_end)
       run_on_end(*p);
     release_if_idle(*p);
   }
@@ -2378,9 +2385,16 @@ void async_scheduler::fail_process(process &proc, value_t exc, std::exception_pt
   proc.exit_exception = std::move(exc);
   proc.exit_original = std::move(original);
   proc.state.stats.mark_complete();
-  if (proc.on_end) // Stage 3 (S3-Q7): every end, after the lock end
+  // Stage 3 (S3-Q7): every end, after the lock end; held across the hook (R3a F1).
+  const process_ptr held = proc.on_end ? hold(proc.pid) : nullptr;
+  if (proc.on_end)
     run_on_end(proc);
   release_if_idle(proc);
+}
+
+process_ptr async_scheduler::hold(int pid) const {
+  const auto it = procs_.all().find(pid);
+  return it == procs_.all().end() ? nullptr : it->second;
 }
 
 void async_scheduler::release_if_idle(process &proc) {
@@ -2813,7 +2827,7 @@ void async_scheduler::refuse_entry(ingress_entry &e) noexcept {
   }
 }
 
-void async_scheduler::requeue_ingress(std::vector<ingress_entry> &batch, std::size_t m,
+bool async_scheduler::requeue_ingress(std::vector<ingress_entry> &batch, std::size_t m,
                                       std::vector<std::shared_ptr<async_call>> &finished,
                                       std::size_t f, bool for_move) noexcept {
   // The entry that threw is not put back: a delivery or a finish may have half happened, and the
@@ -2829,6 +2843,11 @@ void async_scheduler::requeue_ingress(std::vector<ingress_entry> &batch, std::si
     std::lock_guard<std::mutex> lock(ingress_mutex_);
     ingress_pending_.store(true, std::memory_order_seq_cst); // the next drain looks again
     const std::size_t m0 = m;
+    if (for_move) {
+      // A move's split: room first, so nothing has moved if there is none (R3b).
+      ingress_.reserve(ingress_.size() + (batch.size() - m));
+      completions_.reserve(completions_.size() + (finished.size() - f));
+    }
     // An insert that fails (no memory) leaves its queue as it was.
     ingress_.insert(ingress_.begin(), std::make_move_iterator(batch.begin() + m),
                     std::make_move_iterator(batch.end()));
@@ -2841,7 +2860,10 @@ void async_scheduler::requeue_ingress(std::vector<ingress_entry> &batch, std::si
       requeued_calls_ = finished.size() - f;
     }
     f = finished.size();
+    return true;
   } catch (...) {
+    if (for_move)
+      return false; // only the reserves threw: nothing moved, the caller applies them in place
     // No memory to queue them again. A settled call left behind still wakes who waits for it: the
     // waiter's outcome() finishes the call. The commands left are refused rather than lost; the
     // messages and router entries left are counted.
@@ -2863,6 +2885,7 @@ void async_scheduler::requeue_ingress(std::vector<ingress_entry> &batch, std::si
       }
     }
   }
+  return false;
 }
 
 bool async_scheduler::set_max_steps(int pid, uint64_t max_steps) {
@@ -3178,8 +3201,8 @@ bool async_scheduler::push_process(posted_process_box &pp) {
     ingress_.reserve(std::max<std::size_t>(16, 2 * ingress_.capacity()));
   if (pp->under_lock)
     pp->under_lock();
-  if (pp->what == posted_process::kind::spawn) // placement's load from now on (live_processes)
-    live_count_.fetch_add(1, std::memory_order_relaxed);
+  // Placement's load from now on (live_processes), a spawn's or an adopt's (R3b-1).
+  live_count_.fetch_add(1, std::memory_order_relaxed);
   ingress_.emplace_back(std::in_place_type<posted_process_box>, std::move(pp));
   ingress_pending_.store(true, std::memory_order_seq_cst);
   notify_work();
@@ -3433,8 +3456,7 @@ void async_scheduler::adopt(posted_process &pp) {
   proc.inherited_priority = INT_MAX; // before the insert: its level is its own priority's
   procs_.insert_ordered(p, &rr_index_);
   pp.p.reset(); // in the table: a throw from here on kills it there (process_threw)
-  live_count_.fetch_add(1, std::memory_order_relaxed);
-  adopt_account(proc, proc.account);
+  adopt_account(proc, proc.account); // counted live at its post (R3b-1)
   retrack(registry, std::move(pp.tracking));
   if (closing) {
     // Its owner's gate closed meanwhile (pool.kill_owner): killed here as kill kills it (on_end
@@ -3496,6 +3518,7 @@ void async_scheduler::refuse_process(posted_process_box &box) noexcept {
 void async_scheduler::kill_unadopted(posted_process &pp, const char *reason) noexcept {
   const int pid = pp.p->pid;
   end_untabled(*pp.p, std::move(pp.tracking), reason);
+  live_count_.fetch_sub(1, std::memory_order_relaxed); // counted at its post (R3b-1)
   drop_arriving(pid); // its in-flight row (R3-mid S-3)
   move_counts_.adopt_killed.fetch_add(1, std::memory_order_relaxed);
   call_placed(pp, pid, false);
@@ -3701,7 +3724,8 @@ bool async_scheduler::post_adopt(async_scheduler &t, posted_process_box &box,
                                  published_process &row) {
   // The detach's post (S3-Q7 step 7, R3-mid C-2): this scheduler's ingress mutex and the
   // target's, the only place two ingress mutexes nest (std::scoped_lock takes them deadlock-free:
-  // two groups may move processes to each other at once). Then the target's pub_mu_ and a
+  // two groups may move processes to each other at once). Then the target's pub_mu_, the
+  // source's (each alone) and a
   // directory shard, leaves.
   const int pid = box->pid;
   std::scoped_lock lock(ingress_mutex_, t.ingress_mutex_);
@@ -3755,8 +3779,10 @@ bool async_scheduler::post_adopt(async_scheduler &t, posted_process_box &box,
     t.controls_waiting_.fetch_add(taken, std::memory_order_release);
     controls_waiting_.fetch_sub(taken, std::memory_order_release);
   }
-  // The source's counts with the post, so no moment counts the process twice (R3-mid C-5).
+  // The source's counts with the post, and the target's, so the process is counted in exactly
+  // one group at every moment (R3-mid C-5, R3b-1).
   live_count_.fetch_sub(1, std::memory_order_relaxed);
+  t.live_count_.fetch_add(1, std::memory_order_relaxed);
   move_counts_.moves.fetch_add(1, std::memory_order_relaxed);
   t.ingress_pending_.store(true, std::memory_order_seq_cst);
   t.notify_work();

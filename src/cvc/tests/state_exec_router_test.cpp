@@ -4647,7 +4647,7 @@ TEST(MovesT, AnAdoptIsTakenAtItsPid) {
   pp->under_lock = [&] { w.dir().add(pid, w.b->route(), ""); };
   pp->placed = log.on_placed();
   ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
-  EXPECT_EQ(w.b->sched().live_processes(), 1u); // an adopt is counted once it is in
+  EXPECT_EQ(w.b->sched().live_processes(), 2u); // newest, and the adopt from its post (R3b-1)
   t3_world::pump(*w.b);
   EXPECT_EQ(rebound, w.b.get());
   EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, true}}));

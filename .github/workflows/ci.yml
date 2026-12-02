@@ -3372,6 +3372,13 @@ jobs:
         state_exec_moves_test: OK ] Moves.FX19_TheRetakeTakesTheSplitsRemainderLessWhatTheDetachCarried
         state_exec_moves_test: OK ] Moves.FX20_TheRetakeTakesItsMessagesOffTheCap
         state_exec_moves_test: OK ] Moves.FX21_ARetakeThatHoldsAMoveSplitsAgainAndTheDrainEnds
+        state_exec_moves_test: OK ] Moves.FX22_AnEndHookThatReapsItsProcessDuringAKillDoesNotFreeIt
+        state_exec_moves_test: OK ] Moves.FX23_AnEndHookThatReapsAndDropsItsProcess
+        state_exec_moves_test: OK ] Moves.FX24_KillsThroughStaleHandlesWhileProcessesMove
+        state_exec_moves_test: OK ] Moves.FX25_ASourceTornDownWhilePostersRedirectThroughIt
+        state_exec_moves_test: OK ] Moves.FX26_MovesBetweenPoolAttachedGroups
+        state_exec_moves_test: OK ] Moves.FX27_AProcessInFlightCountsInOneGroup
+        state_exec_moves_test: OK ] Moves.FX28_PublishedRowsKeepAProcessAcrossItsMove
         state_exec_router_test: OK ] MovesT.SpawnEntriesPostedFromAnotherThreadWhileItPumps
         state_exec_router_test: OK ] MovesT.ASpawnEntryQueuedAtADestroyedGroupIsRefused
         state_exec_router_test: OK ] MovesT.AnAdoptQueuedAtADestroyedGroupIsKilled

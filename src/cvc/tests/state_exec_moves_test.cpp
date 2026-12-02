@@ -2,6 +2,7 @@
 // WK-1..WK-10, PT-1, AD-1..AD-9, GT-1): the isolation walk, the process table's ordered insert,
 // posted processes, moves between groups and the owner gate.
 #include <cvc/core/app.h>
+#include <cvc/core/exec_pool.h>
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/detail/spawn_targets.h>
 #include <cvc/state/state_exec/exec_group.h>
@@ -122,6 +123,7 @@ TEST(MovesInterfaces, TheSyncSchedulerRefusesAMove) {
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_call.h>
 #include <cvc/state/state_exec/async_host.h>
@@ -1053,7 +1055,11 @@ std::string ad1_text(const se::process &p, se::exec_group &holder, se::exec_grou
     os << s << ";";
   os << "] priority " << p.priority << " max_steps " << p.max_steps << " max_time " << p.max_time
      << " max_messages " << p.max_messages << " max_message_bytes " << p.max_message_bytes
-     << " messages " << p.message_count;
+     << " messages " << p.message_count << " message_bytes " << p.message_bytes << " max_memory "
+     << p.max_memory << " floor "
+     << (p.priority_floor ? std::to_string(*p.priority_floor) : std::string("none"))
+     << " inherited " << p.inherited_priority << " owner " << p.owner << " name " << p.name
+     << " parent " << p.parent_pid;
   if (p.account)
     os << " frames " << p.account->frames.load() << " frame_steps " << p.account->steps.load();
   os << " here " << (holder.sched().get_process_info(p.pid) ? "yes" : "no") << " there "
@@ -2699,3 +2705,424 @@ TEST(Moves, FX21_ARetakeThatHoldsAMoveSplitsAgainAndTheDrainEnds) {
   EXPECT_EQ(late, 2);
   EXPECT_FALSE(a.has_pending_control());
 }
+
+// --- S3a fix4 (lead): the end-of-PR reviews' cases (R3a-notes.md, R3b-notes.md) ---
+//
+// FX22 and FX23 are F1's (an end hook that reaps its process during a kill; FX23 crashed the run
+// before the fix); FX24..FX26 are R3a's threaded checks (4 copies on 2 cores in review); FX27 is
+// R3b-1's (a process in flight counts in exactly one group), FX28 R3b-2's (published_rows has it).
+
+namespace {
+
+se::control_cmd r3a_kill(const std::function<void(bool)> &done) {
+  se::control_cmd k;
+  k.what = se::control_cmd::kind::kill;
+  k.done = done;
+  return k;
+}
+
+// A move of `pid` (-1: each movable ready one) posted through `at` to `to`; `done` and `placed`
+// hear what came of it.
+bool r3a_post_move(const se::group_ref &at, int pid, se::exec_group &to,
+                   std::function<void(bool)> done, std::function<void(int, bool)> placed) {
+  se::control_cmd mv;
+  mv.what = se::control_cmd::kind::move;
+  mv.move = std::make_shared<se::move_order>();
+  mv.move->to = &to;
+  mv.move->to_handle = to.route();
+  mv.move->on_adopt = std::move(placed);
+  mv.done = std::move(done);
+  return at.post_control(pid, std::move(mv));
+}
+
+bool r3a_wait_for(const std::function<bool()> &done) {
+  const mv_clock::time_point t0 = mv_clock::now();
+  while (!done() && mv_since(t0) < kMvCeiling) // a hang guard only
+    std::this_thread::yield();
+  return done();
+}
+
+} // namespace
+
+// FX22 (R3a's P1, finding F1): kill_process finds its process by a raw pointer, runs the end hook
+// (run_on_end, S3a.3), then calls release_if_idle(*p). Nothing in the scheduler owns the process
+// across the hook, so a hook that reaps it (itself, or through a tree write whose slot reaps,
+// KO-1's shape) frees it there, and release_if_idle then reads and writes freed memory. The hook
+// here keeps what its reap released, so this case touches no freed memory: it reads the owners, and
+// 1 means the hook's copy is the only one (a hook that let it go would free it under kill_process).
+TEST(Moves, FX22_AnEndHookThatReapsItsProcessDuringAKillDoesNotFreeIt) {
+  mv_world w;
+  se::async_scheduler &s = w.a->sched();
+  se::process_ptr kept;
+  long owners = -1;
+  bool reaped = false;
+  const mv_proc p = mv_submit(w, *w.a, kMvLoop,
+                              [&](se::execute_options &o, const se::environment_ptr &, mv_ctx &) {
+                                o.on_end = [&s, &kept, &owners, &reaped](const se::process &pr) {
+                                  reaped = s.reap(pr.pid, &kept);
+                                  owners = kept.use_count();
+                                };
+                              });
+  mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+  {
+    se::async_scheduler::pump_owner_scope token(s);
+    ASSERT_TRUE(s.kill(p.pid)); // a host's kill between pumps: not the stepping process
+  }
+  EXPECT_TRUE(reaped) << "the hook's reap";
+  EXPECT_GE(owners, 2) << "only the end hook's reap held the process: kill_process's "
+                          "release_if_idle(*p) runs on it after the hook";
+  EXPECT_FALSE(s.get_process_info(p.pid));
+}
+
+// FX23 (R3a's P1b, F1): the same hook lets the process go. Before the fix kill_process's
+// release_if_idle(*p) ran on the freed process (0xC0000374 here; a heap-use-after-free under
+// ASan); now the end path holds it across the hook.
+TEST(Moves, FX23_AnEndHookThatReapsAndDropsItsProcess) {
+  mv_world w;
+  se::async_scheduler &s = w.a->sched();
+  bool reaped = false;
+  const mv_proc p = mv_submit(
+      w, *w.a, kMvLoop, [&](se::execute_options &o, const se::environment_ptr &, mv_ctx &) {
+        o.on_end = [&s, &reaped](const se::process &pr) { reaped = s.reap(pr.pid); };
+      });
+  mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+  {
+    se::async_scheduler::pump_owner_scope token(s);
+    ASSERT_TRUE(s.kill(p.pid));
+  }
+  EXPECT_TRUE(reaped);
+}
+
+// FX24 (R3a's P2, a check): each process gets one kill, posted through the handle of the group it
+// was submitted in (a stale directory answer once it moved), while the host moves processes between
+// three groups pumped on threads of their own. Every kill is queued (true), redirected along the
+// moved-to maps as far as it must go, and done(true) once; every process ends once, killed by it.
+TEST(Moves, FX24_KillsThroughStaleHandlesWhileProcessesMove) {
+  mv_world w;
+  std::unique_ptr<se::exec_group> c = w.group("c");
+  constexpr int kProcs = 9;
+  constexpr int kMovesBeforeKills = 60;
+  const mv_tweak owned = [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) {
+    o.owner = "doc.r3a";
+  };
+  std::vector<se::exec_group *> groups = {w.a.get(), w.b.get(), c.get()};
+  std::vector<mv_proc> procs;
+  std::vector<se::group_ref> born; // the handle of the group each was submitted in
+  for (int i = 0; i < kProcs; ++i) {
+    se::exec_group &g = *groups[i % 3];
+    procs.push_back(mv_submit(w, g, kMvLoop, owned));
+    born.push_back(g.route());
+  }
+  for (se::exec_group *g : groups)
+    mv_pump(*g, 20);
+  struct counts {
+    std::atomic<int> move_dones{0}, moves_true{0}, placed{0};
+    std::atomic<int> kill_dones{0}, kills_true{0}, kills_queued{0};
+    std::atomic<bool> busy[kProcs] = {};
+  };
+  auto n = std::make_shared<counts>();
+  std::atomic<bool> stop{false}, stop_moves{false};
+  const auto pumper = [](se::exec_group &g, std::atomic<bool> &halt) {
+    while (!halt.load())
+      g.pump({50, kMvInf});
+  };
+  std::thread ta(pumper, std::ref(*w.a), std::ref(stop));
+  std::thread tb(pumper, std::ref(*w.b), std::ref(stop));
+  std::thread tc(pumper, std::ref(*c), std::ref(stop));
+  std::thread killer([&] {
+    std::mt19937 rng(7u);
+    std::vector<int> order(kProcs);
+    for (int i = 0; i < kProcs; ++i)
+      order[i] = i;
+    std::shuffle(order.begin(), order.end(), rng);
+    for (int k = 0; k < kProcs; ++k) {
+      const int i = order[k];
+      // A few moves done between the kills (an event, not a time).
+      while (n->moves_true.load() < kMovesBeforeKills + 4 * k && !stop_moves.load())
+        std::this_thread::yield();
+      if (born[i].post_control(procs[i].pid, r3a_kill([n](bool ok) {
+                                 ++n->kill_dones;
+                                 if (ok)
+                                   ++n->kills_true;
+                               })))
+        ++n->kills_queued;
+    }
+  });
+  std::mt19937 rng(20261201u);
+  const mv_clock::time_point t0 = mv_clock::now();
+  while (n->kills_queued.load() < kProcs && mv_since(t0) < kMvCeiling) { // a hang guard only
+    const int i = static_cast<int>(rng() % kProcs);
+    const std::optional<se::directory_entry> e = w.dir().find(procs[i].pid);
+    if (!e || n->busy[i].exchange(true)) {
+      std::this_thread::yield();
+      continue;
+    }
+    std::size_t k = rng() % groups.size();
+    if (groups[k]->route() == e->group)
+      k = (k + 1) % groups.size();
+    if (!r3a_post_move(
+            e->group, procs[i].pid, *groups[k],
+            [n, i](bool ok) {
+              ++n->move_dones;
+              if (ok)
+                ++n->moves_true;
+              n->busy[i] = false;
+            },
+            [n](int, bool) { ++n->placed; }))
+      n->busy[i] = false;
+  }
+  stop_moves = true;
+  killer.join();
+  EXPECT_EQ(n->kills_queued.load(), kProcs) << "a stale handle refused a kill";
+  EXPECT_TRUE(r3a_wait_for([&] {
+    if (n->kill_dones.load() < kProcs)
+      return false;
+    for (int i = 0; i < kProcs; ++i)
+      if (n->busy[i].load())
+        return false;
+    return n->placed.load() >= n->moves_true.load();
+  })) << "kill dones "
+      << n->kill_dones << "/" << kProcs;
+  stop = true;
+  ta.join();
+  tb.join();
+  tc.join();
+  EXPECT_EQ(n->kill_dones.load(), kProcs);
+  EXPECT_EQ(n->kills_true.load(), kProcs) << "a kill was refused for a live process";
+  EXPECT_EQ(n->placed.load(), n->moves_true.load());
+  EXPECT_EQ(w.app.exec_router().owner_gate("doc.r3a")->in_flight(), 0u);
+  std::size_t live = 0;
+  for (se::exec_group *g : groups) {
+    live += g->sched().live_processes();
+    EXPECT_TRUE(g->sched().check_tables()) << g->opts().name;
+  }
+  EXPECT_EQ(live, 0u);
+  for (const mv_proc &p : procs) {
+    EXPECT_EQ(p.end->calls, 1) << "pid " << p.pid;
+    EXPECT_EQ(p.end->error, "killed_by_user") << "pid " << p.pid;
+    int tables = 0;
+    for (se::exec_group *g : groups)
+      tables += g->sched().get_process_info(p.pid).has_value() ? 1 : 0;
+    EXPECT_EQ(tables, 1) << "pid " << p.pid << " is in " << tables << " tables";
+  }
+  std::printf("FX24: %d moves done true, %d placed\n", n->moves_true.load(), n->placed.load());
+}
+
+// FX25 (R3a's P3, a check): c moved its processes to a, then is torn down while another thread
+// keeps posting commands for them through c's handle (each redirected to a by c's moved-to map,
+// with no handle lock held). Every post that returned true is done once; once c left the router its
+// handle refuses (false, no done). No use after free of c's scheduler (ASan, TSan).
+TEST(Moves, FX25_ASourceTornDownWhilePostersRedirectThroughIt) {
+  mv_world w;
+  std::unique_ptr<se::exec_group> c = w.group("c");
+  constexpr int kProcs = 4;
+  std::vector<mv_proc> procs;
+  for (int i = 0; i < kProcs; ++i)
+    procs.push_back(mv_submit(w, *c, kMvLoop));
+  mv_pump_until(*c, [&] {
+    for (const mv_proc &p : procs)
+      if (!p.self())
+        return false;
+    return true;
+  });
+  const std::shared_ptr<mv_move_log> log = mv_move(*c, -1, *w.a);
+  mv_pump(*c, 0);
+  ASSERT_EQ(log->done, std::optional<bool>(true));
+  mv_pump(*w.a, 20);
+  ASSERT_EQ(log->adopted.size(), static_cast<std::size_t>(kProcs));
+  const se::group_ref hc = c->route();
+  struct counts {
+    std::atomic<int> posted{0}, refused{0}, dones{0};
+  };
+  auto n = std::make_shared<counts>();
+  std::atomic<bool> stop{false}, stop_posts{false};
+  std::thread ta([&] {
+    while (!stop.load())
+      w.a->pump({50, kMvInf});
+  });
+  std::thread poster([&] {
+    for (int round = 0; !stop_posts.load(); ++round) {
+      se::control_cmd sp;
+      sp.what = se::control_cmd::kind::set_priority;
+      sp.value = round % 5;
+      sp.done = [n](bool) { ++n->dones; };
+      if (hc.post_control(procs[round % kProcs].pid, std::move(sp)))
+        ++n->posted;
+      else
+        ++n->refused;
+    }
+  });
+  EXPECT_TRUE(r3a_wait_for([&] { return n->posted.load() >= 200; }));
+  c.reset(); // its teardown, with redirects through its handle in progress
+  EXPECT_TRUE(r3a_wait_for([&] { return n->refused.load() >= 200; }));
+  stop_posts = true;
+  poster.join();
+  EXPECT_TRUE(r3a_wait_for([&] { return n->dones.load() >= n->posted.load(); }))
+      << "dones " << n->dones << "/" << n->posted;
+  std::optional<bool> killed[kProcs];
+  for (int i = 0; i < kProcs; ++i)
+    EXPECT_TRUE(w.app.exec_router().post_control(procs[i].pid, mv_kill(killed[i])));
+  EXPECT_TRUE(r3a_wait_for([&] {
+    for (const std::optional<bool> &k : killed)
+      if (!k)
+        return false;
+    return true;
+  }));
+  stop = true;
+  ta.join();
+  EXPECT_EQ(n->dones.load(), n->posted.load());
+  for (int i = 0; i < kProcs; ++i) {
+    EXPECT_EQ(killed[i], std::optional<bool>(true)) << "pid " << procs[i].pid;
+    EXPECT_EQ(procs[i].end->calls, 1) << "pid " << procs[i].pid;
+  }
+  EXPECT_TRUE(w.a->sched().check_tables());
+}
+
+// FX26 (R3a's P4, a check): FX12's moves with the groups attached to the app's pool (its workers
+// pump them on wakes; a move's post wakes its target through the pool's notifier, under the
+// source's and the target's ingress mutexes): every move's done and placed once, every process ends
+// once, nothing in flight at the gate, each process in one table.
+TEST(Moves, FX26_MovesBetweenPoolAttachedGroups) {
+  mv_world w;
+  cvc::pool_options po;
+  po.threads = 2;
+  po.pump_steps = 200;
+  cvc::exec_pool &pool = w.app.exec_pool(po);
+  constexpr int kProcs = 8;
+  constexpr int kMoves = 200;
+  const mv_tweak owned = [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) {
+    o.owner = "doc.r3a4";
+  };
+  std::vector<mv_proc> procs;
+  for (int i = 0; i < kProcs; ++i)
+    procs.push_back(mv_submit(w, i % 2 == 0 ? *w.a : *w.b, kMvLoop, owned));
+  pool.attach(*w.a);
+  pool.attach(*w.b);
+  struct counts {
+    std::atomic<int> move_dones{0}, moves_true{0}, placed_true{0}, placed_false{0};
+    std::atomic<int> kill_dones{0};
+    std::atomic<bool> busy[kProcs] = {};
+  };
+  auto n = std::make_shared<counts>();
+  std::mt19937 rng(4u);
+  int posted = 0;
+  const mv_clock::time_point t0 = mv_clock::now();
+  while (n->moves_true.load() < kMoves && mv_since(t0) < kMvCeiling) { // a hang guard only
+    if (!pool.pump_host(0.0))
+      std::this_thread::yield();
+    const int i = static_cast<int>(rng() % kProcs);
+    const std::optional<se::directory_entry> e = w.dir().find(procs[i].pid);
+    if (!e || n->busy[i].exchange(true))
+      continue;
+    se::exec_group &to = e->group == w.a->route() ? *w.b : *w.a;
+    if (r3a_post_move(
+            e->group, procs[i].pid, to,
+            [n, i](bool ok) {
+              ++n->move_dones;
+              if (ok)
+                ++n->moves_true;
+              n->busy[i] = false;
+            },
+            [n](int, bool ok) { ++(ok ? n->placed_true : n->placed_false); }))
+      ++posted;
+    else
+      n->busy[i] = false;
+  }
+  EXPECT_GE(n->moves_true.load(), kMoves) << "moves done(true) before the hang guard";
+  EXPECT_TRUE(r3a_wait_for([&] {
+    pool.pump_host(0.0);
+    return n->move_dones.load() >= posted &&
+           n->placed_true.load() + n->placed_false.load() >= n->moves_true.load();
+  })) << "dones "
+      << n->move_dones << "/" << posted;
+  int kills = 0;
+  for (const mv_proc &p : procs)
+    if (w.app.exec_router().post_control(p.pid, r3a_kill([n](bool) { ++n->kill_dones; })))
+      ++kills;
+  EXPECT_TRUE(r3a_wait_for([&] {
+    pool.pump_host(0.0);
+    return n->kill_dones.load() >= kills;
+  }));
+  pool.detach(*w.a);
+  pool.detach(*w.b);
+  EXPECT_EQ(n->move_dones.load(), posted);
+  EXPECT_EQ(n->placed_true.load() + n->placed_false.load(), n->moves_true.load());
+  EXPECT_EQ(n->placed_false.load(), 0);
+  EXPECT_EQ(kills, kProcs);
+  EXPECT_EQ(n->kill_dones.load(), kProcs);
+  EXPECT_EQ(w.app.exec_router().owner_gate("doc.r3a4")->in_flight(), 0u);
+  EXPECT_EQ(w.a->sched().live_processes() + w.b->sched().live_processes(), 0u);
+  EXPECT_TRUE(w.a->sched().check_tables());
+  EXPECT_TRUE(w.b->sched().check_tables());
+  for (const mv_proc &p : procs) {
+    EXPECT_EQ(p.end->calls, 1) << "pid " << p.pid;
+    const bool in_a = w.a->sched().get_process_info(p.pid).has_value();
+    const bool in_b = w.b->sched().get_process_info(p.pid).has_value();
+    EXPECT_NE(in_a, in_b) << "pid " << p.pid << " in a " << in_a << ", in b " << in_b;
+  }
+  std::printf("FX26: %d moves posted, %d done true\n", posted, n->moves_true.load());
+}
+
+// FX27 (R3b's P1, R3b-1): live_processes() (the rules above async_scheduler: "the live processes
+// plus the spawn entries posted and not yet applied", placement's load) counts a process in flight
+// in no group: the source drops it inside the post (C-5), and the target counts it only when it
+// applies the adopt, while a spawn entry counts at its target from its post. Expected: the one live
+// process counted once across the two groups at every moment.
+TEST(Moves, FX27_AProcessInFlightCountsInOneGroup) {
+  mv_world w;
+  const mv_proc p = mv_submit(w, *w.a, kMvLoop);
+  mv_pump_until(*w.a, [&] { return p.self() != nullptr; });
+  ASSERT_EQ(w.a->sched().live_processes() + w.b->sched().live_processes(), 1u);
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  mv_pump(*w.a, 0); // the detach: the adopt is posted, b has not drained
+  ASSERT_EQ(log->done, std::optional<bool>(true));
+  EXPECT_EQ(w.a->sched().live_processes() + w.b->sched().live_processes(), 1u)
+      << "a " << w.a->sched().live_processes() << ", b " << w.b->sched().live_processes()
+      << ": the process in flight is counted nowhere";
+  // A spawn entry posted to b counts there from its post, before b drains (the contrast).
+  const std::size_t b_before = w.b->sched().live_processes();
+  auto pp = fx_movable_spawn(w, *w.b, kMvLoop);
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  EXPECT_EQ(w.b->sched().live_processes(), b_before + 1);
+  mv_pump(*w.b, 0); // b adopts and creates
+  EXPECT_EQ(log->adopted, (mv_adopts{{p.pid, true}}));
+  EXPECT_EQ(w.a->sched().live_processes() + w.b->sched().live_processes(), 2u);
+}
+
+// FX28 (R3b's P2, R3b-2): published_rows() ("every published row", S2c's cross-group ps) has no row
+// for a process in flight: the source's next publish drops it, and the target's arriving row
+// (R3-mid S-3) is read by published_info only. Expected: between the source's publish and the
+// target's, the pid is in one group's rows, as exec_router::info finds it (FX08).
+TEST(Moves, FX28_PublishedRowsKeepAProcessAcrossItsMove) {
+  mv_world w;
+  const mv_proc p = mv_submit(
+      w, *w.a, kMvLoop,
+      [](se::execute_options &o, const se::environment_ptr &, mv_ctx &) { o.owner = "doc.r"; });
+  mv_pump_until(*w.a, [&] { return bool(p.self()); });
+  const auto rows_have = [&](se::exec_group &g) {
+    for (const se::published_process &r : g.sched().published_rows())
+      if (r.pid == p.pid)
+        return true;
+    return false;
+  };
+  ASSERT_TRUE(rows_have(*w.a));
+  const std::shared_ptr<mv_move_log> log = mv_move(*w.a, p.pid, *w.b);
+  mv_pump(*w.a, 20); // the detach in a's drain; a publishes without it
+  ASSERT_EQ(log->done, true);
+  ASSERT_TRUE(w.app.exec_router().info(p.pid)) << "info finds it (S-3)";
+  ASSERT_TRUE(w.b->sched().published_info(p.pid)) << "b answers its arriving row";
+  EXPECT_TRUE(rows_have(*w.b)) << "b's published_info has a row its published_rows lacks";
+  EXPECT_EQ(int(rows_have(*w.a)) + int(rows_have(*w.b)), 1)
+      << "a live process is in no group's published rows while in flight";
+  mv_pump(*w.b, 20); // b adopts and publishes it
+  EXPECT_EQ(int(rows_have(*w.a)) + int(rows_have(*w.b)), 1);
+}
+
+// R3b-3: on_end's contract (process.h, scheduler_base.h, the guide) lets the hook call into its
+// scheduler, as on_complete may reap its own process. A kill applied outside a step (a posted kill
+// in a drain, as here; a host's kill between pumps; kill_owner; process_threw's kill; an adopt
+// killed at a closing gate too, though adopt's own hold keeps that one alive) calls on_end with
+// the process still in the table and then goes on with it (kill_process:
+// release_if_idle(*p) after run_on_end): an on_end that reaps frees the process there. Expected:
+// the process outlives its on_end. The child exits from inside on_end, before kill_process touches
+// the process again: 42 when the process was already freed (its keep_alive gone), 0 when not.

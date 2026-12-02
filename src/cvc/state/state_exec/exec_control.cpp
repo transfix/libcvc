@@ -145,10 +145,33 @@ exec_router::spawn_targets_of(const std::string &owner) const {
 
 // --- The router's control entry points (S2b.5) and info (S2b.3) ---
 
+namespace {
+
+// Post `cmd` to the group the directory names for `pid`. Stage 3 (R3a F3): a group that moved the
+// pid on and then closed its handle refuses it, its moved-to map out of reach; the directory, read
+// again, names where the pid went (it moved inside the target's post). A few rounds at most: each
+// is taken only when the directory changed.
+bool post_to_directory(const exec_directory &dir, int pid, control_cmd &cmd) {
+  std::optional<directory_entry> e = dir.find(pid);
+  for (int round = 0; e && round < 4; ++round) {
+    bool taken = false;
+    if (e->group.post_control_ref(pid, cmd, &taken))
+      return true;
+    if (taken)
+      return false; // queued at a scheduler being destroyed, which refuses it (its done told)
+    std::optional<directory_entry> again = dir.find(pid);
+    if (!again || again->group == e->group)
+      return false;
+    e = std::move(again);
+  }
+  return false;
+}
+
+} // namespace
+
 bool exec_router::post_control(int pid, control_cmd cmd) {
   // The directory's mutex is a leaf: the entry is copied out before anything is posted.
-  const std::optional<directory_entry> e = directory_.find(pid);
-  return e && e->group.post_control(pid, std::move(cmd));
+  return post_to_directory(directory_, pid, cmd);
 }
 
 std::optional<published_process> exec_router::info(int pid) const {
@@ -188,7 +211,7 @@ bool async_scheduler::control_as(const std::string &caller_owner, int pid, contr
   // is on its way in (an adopt or a spawn entry queued here): the command queues behind it.
   if (e->group == route_self_)
     return post_control(pid, std::move(cmd));
-  return e->group.post_control(pid, std::move(cmd));
+  return post_to_directory(router_->directory(), pid, cmd);
 }
 
 // --- async_scheduler: published info (S2b.3; S2-Q9) ---
@@ -363,12 +386,13 @@ async_scheduler::published_summary async_scheduler::published() const noexcept {
 
 std::optional<published_process> async_scheduler::published_info(int pid) const {
   std::lock_guard<std::mutex> lock(pub_mu_);
-  if (const published_process *r = row_of(pub_rows_, pid))
-    return *r;
-  // Stage 3 (R3-mid S-3): a process a move posted here, until this scheduler publishes it.
+  // Stage 3 (R3-mid S-3): a process a move posted here, until this scheduler publishes it. First:
+  // a row left from an earlier stay here (this group idle since it moved away) is older (R3a).
   if (pub_arriving_count_.load(std::memory_order_relaxed) != 0)
     if (const auto it = pub_arriving_.find(pid); it != pub_arriving_.end())
       return it->second;
+  if (const published_process *r = row_of(pub_rows_, pid))
+    return *r;
   return std::nullopt;
 }
 
@@ -382,7 +406,20 @@ void async_scheduler::drop_arriving(int pid) noexcept {
 
 std::vector<published_process> async_scheduler::published_rows() const {
   std::lock_guard<std::mutex> lock(pub_mu_);
-  return pub_rows_;
+  if (pub_arriving_count_.load(std::memory_order_relaxed) == 0)
+    return pub_rows_;
+  // Stage 3 (R3b-2): with the processes a move posted here, as published_info has them, in pid
+  // order (an arriving row in place of one left from an earlier stay).
+  std::vector<published_process> rows = pub_rows_;
+  for (const auto &[pid, row] : pub_arriving_) {
+    const auto at = std::lower_bound(rows.begin(), rows.end(), pid,
+                                     [](const published_process &r, int k) { return r.pid < k; });
+    if (at != rows.end() && at->pid == pid)
+      *at = row;
+    else
+      rows.insert(at, row);
+  }
+  return rows;
 }
 
 } // namespace cvc::state_exec

@@ -62,7 +62,8 @@ struct random_stream; // stdlib.h
 //   the entry's under_lock, and only then pushes. Lock order: the ingress mutex, then a directory
 //   shard's mutex (and in S3c the lock manager's); nothing takes them the other way. A move's post
 //   (below) holds the source's and the target's ingress mutexes together (std::scoped_lock, the
-//   only place two ingress mutexes nest), then the target's pub_mu_ and a directory shard.
+//   only place two ingress mutexes nest), then the target's pub_mu_, the source's (each alone)
+//   and a directory shard.
 // - Never dropped. Every path that meets one has an explicit case: apply_entry applies it (a
 //   spawn whose child can't be made, its script not parsing, is refused there and the drain goes
 //   on: the poster's error); entry_threw (an adopt that threw) kills the process with "internal
@@ -83,18 +84,21 @@ struct random_stream; // stdlib.h
 //   collect the source's registry once, if anything was tracked since its last collection, and
 //   walk again); end a stale remote wait with its unsubscribe; take it out of the table
 //   (process_table::detach) and its account out of the source's accounts; take_tracking; enter
-//   the gate; the post, under both ingress mutexes: refused unless the target is open; S3c's
-//   holder rekey (a failure refuses it); the moved-to entry (the last 4096 moved pids); the
-//   directory entry moved; the adopt pushed, then the source's queued commands for the pid behind
+//   the gate; the post, under both ingress mutexes: refused unless the target is open; the
+//   moved-to entry (the last 4096 moved pids) and the target's in-flight row; S3c's holder rekey
+//   (a failure refuses it, undoing those); the directory entry moved; the adopt pushed, then the
+//   source's queued commands for the pid behind
 //   it, in order (the drain puts what follows a move control back into the queue before applying
 //   it, and takes back only that after); the source's counts. So one poster's commands for one pid
 //   keep their order across the move: a command posted to the source afterwards is posted on to
 //   the target by the posting thread (post_control), and one already in a batch is forwarded.
-//   Refused: retrack into the source, re-insert the process untouched (insert_ordered, at its
-//   place), leave the gate, done(false). Posted: done(true).
+//   Refused: leave the gate, re-insert the process untouched (insert_ordered at its place, the
+//   round-robin index as it was), note its account, retrack into the source; done(false). Posted:
+//   done(true).
 // - Adopt, in the target's drain: the allocating steps first, so a throw leaves nothing half done;
-//   if the owner's gate is closing, kill it (its on_end called); inherited_priority = INT_MAX,
-//   insert_ordered, adopt_account; retrack into this registry; rebind(target group); for a holder
+//   inherited_priority = INT_MAX, insert_ordered, adopt_account; retrack into this registry; if
+//   the owner's gate was closing (read before the insert), kill it there (its on_end called); else
+//   rebind(target group); for a holder
 //   in a priority home, read_inh and update (dead until S3c); the generation moves (the directory
 //   moved at the post). The process keeps its pid, inbox, signals, handlers and budgets, and no
 //   step is charged for the move.
@@ -980,8 +984,10 @@ private:
   void entry_threw(ingress_entry &e, bool counted_out) noexcept;
   // A drain that threw: what it had not applied (batch[m..], finished[f..]) goes back to the front
   // of the ingress, ahead of what was posted since (S0.7). `for_move`: a move's split (drain),
-  // which notes what it put back in requeued_ and requeued_calls_.
-  void requeue_ingress(std::vector<ingress_entry> &batch, std::size_t m,
+  // which notes what it put back in requeued_ and requeued_calls_, and which, with no room to put
+  // them back, moves nothing and returns false (the drain then applies them in place). True once
+  // they are back in the queue.
+  bool requeue_ingress(std::vector<ingress_entry> &batch, std::size_t m,
                        std::vector<std::shared_ptr<async_call>> &finished, std::size_t f,
                        bool for_move = false) noexcept;
   // The destructor's end of an entry never applied: a command refused, a message dropped and
@@ -1016,6 +1022,9 @@ private:
   // handle's lock released, as exec_router.h's lock order requires).
   bool post_control_here(int pid, control_cmd &cmd, group_ref &moved);
   friend class group_ref;
+  // The table's owner of `pid` (null for none): an end path holds it across on_end, which may reap
+  // the process (R3a F1).
+  process_ptr hold(int pid) const;
   // The moved-to map (S3-Q7): pid -> the target it was posted to, the last 4096 moved pids.
   // Written under ingress_mutex_ only (this scheduler's detach, or a detach posting the pid back
   // here), read under it (post_control, apply_control); moved_count_ is its size, for the

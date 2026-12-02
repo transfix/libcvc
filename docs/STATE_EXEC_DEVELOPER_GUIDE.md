@@ -1624,8 +1624,10 @@ sched.post_control(pid, std::move(cmd));
   moved to another group (one of its last 4096 moves, S3a) is posted on to that group at the post,
   by the posting thread, with its `done`, and `post_control` returns what that post returned
   ([Moving a process between groups](#moving-a-process-between-groups)).
-- **`done`** is optional. It is called once, on the scheduler's thread, with what the direct call
-  returned, or with false from the scheduler's destructor for a command never applied. It must
+- **`done`** is optional. It is called once, on the scheduler's thread (the target's, for a
+  command posted on after a move), with what the direct call returned, or with false from the
+  scheduler's destructor for a command never applied, or with false on the posting thread inside
+  `async_scheduler::post_control` when the pid moved to a group that has closed since. It must
   not throw, block or take the GIL; one that throws anyway is not called again (it is taken from
   the command before it is called). The destructor refuses what is queued until nothing is left,
   so a command a `done(false)` posts while the scheduler is being destroyed gets `done(false)`

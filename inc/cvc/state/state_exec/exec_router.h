@@ -113,8 +113,9 @@
  *   #t ("requested"), or #f when that group is being torn down (its handle closed); anything else
  *   gives #f, as an unknown pid does.
  * - **The directory** is written by the scheduler that issues a pid, at execute, fork and restore
- *   (Stage 3: move), and at reap; a pid is in it from its creation until its reap, so a process
- *   made since its group's last publish is found.
+ *   (Stage 3: a move moves it; a spawn entry's poster, which drew the pid, writes it), and at reap;
+ * a pid is in it from its creation until its reap, so a process made since its group's last publish
+ * is found.
  * - **Published info** (S2-Q9): each scheduler with a router publishes at the end of every run
  *   loop, whichever driver ran it; the rows are rebuilt when the process table's generation moved
  *   (create, reap, status, priority, floor) or a process's lock holds differ from its row's
@@ -265,6 +266,10 @@ public:
   /// async_scheduler::post_control through the handle: false once closed, and then `cmd`'s done
   /// is never called (the caller knows from the result).
   bool post_control(int pid, control_cmd cmd) const;
+  /// post_control, taking `cmd` only when a scheduler queued it (`*taken` says so): refused by a
+  /// closed handle, `cmd` is left as it was, so the caller can post it elsewhere (the router does,
+  /// after reading the directory again).
+  bool post_control_ref(int pid, control_cmd &cmd, bool *taken = nullptr) const;
   /// While the handle is open, run `fn` with its scheduler, which stays alive for the call, and
   /// return true; false once closed. For the scheduler's any-thread members only (published_info,
   /// ingress_counters, ...): `fn` must not post through this handle, nor block on the group.

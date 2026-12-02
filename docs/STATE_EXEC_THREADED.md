@@ -220,7 +220,7 @@ B32's citations were taken again for Stage 3, at S3a (`threaded-impl/S3.md` sect
 | B29 | With several documents Ariadne pumps the shared scheduler once per document per frame, so `wake_awaiting` runs D times a frame and "an await crosses exactly one frame" does not hold | `ariadne.cpp:2021-2023`, `1694-1697` | Stage 1. The `wake_awaiting` half is fixed: it now runs once per app frame however many documents pump (`Runtime::Impl::starts_frame`) |
 | B30 | Host posting and async-function sites are bound to the app scheduler and host, not to the scheduler that runs the program | `app_runtime.cpp:96-101`; `net_intrinsics.cpp:268-276`; `stream/stream.cpp:132-148, 238`; `ariadne.cpp:1843, 1967` | Stage 1 |
 | B31 | Envs capture a concrete scheduler and host: `ictx->sched` is a raw pointer (`intrinsics_context::sched`, `intrinsics.h:180`), and `register_async_fn`'s natives capture `&host` (`async_host.cpp:966-985`). A process moved to another scheduler would call the old one from another thread | as listed | Stage 3 (moving a process) |
-| B32 | Pids are per scheduler (`next_pid_`, `async_scheduler.h:789`), so several schedulers reuse pids; `restore(process_ptr)` re-pids a process and clears its receive state | `async_scheduler::restore`, `async_scheduler.cpp:2016-2054` | Stage 1 (pids), Stage 3 (moves) |
+| B32 | Pids are per scheduler (`next_pid_`, `async_scheduler.h:794`), so several schedulers reuse pids; `restore(process_ptr)` re-pids a process and clears its receive state | `async_scheduler::restore`, `async_scheduler.cpp:2049-2087` | Stage 1 (pids), Stage 3 (moves) |
 
 B27 to B29 are not threading bugs, but every model needs them fixed. Without B27, a DSL program
 cannot start useful parallel work in any model, because a spawned child can neither message nor
@@ -883,7 +883,7 @@ Stage M's family snapshot (MC.6) will ask it of a family.
   `signal handler 'x'`, `saved frame 0 ...`, `saved_result`, `watch handler 3`, `exit_exception`,
   `uncaught`, `converted`, `reading[i]`, `extra_roots[1]`), then one step per edge: `.name` for a
   binding or a dict key, `[i]` for a list element, `.(outer)`, a closure's `.(env)`, `.(body)[i]`
-  and `.(body)`, a generator's `.(global_env)` and `.(state) ` followed by a root's name. It is a
+  and `.(body)`, a generator's `.(global_env)` and `.(state)` followed by a root's name. It is a
   shortest route; of equal ones, the first in the roots' order above, so a scope that is both the
   global env and frame 0's is named through `global_env`.
 - **Its cost** is O(nodes + edges reachable), about 40-60 bytes a node, capped by `max_nodes`.
@@ -1719,7 +1719,7 @@ itself gets faster, so placement keeps chatty pairs in one group.
   - On a `shared` verdict, the detach collects the source's registry once, only if something was
     tracked since its last collection (`tracked_since_collection`), and walks again: a leaked
     garbage cycle that points into the process refuses a move until it is collected.
-- **Heap measurement** (`heap_share_job`, `heap.cpp:263-380`) runs as the process's own data steps.
+- **Heap measurement** (`heap_share_job`, `heap.cpp:383-487`) runs as the process's own data steps.
   Under invariant G it reaches only group-owned and frozen nodes. For frozen ones it reads
   `use_count()` racily, but only for an estimate, so it needs no change (B6). A measurement in
   flight refuses a move (`data_work`, S3a.0a): it holds the nodes it found, and dropping it to
