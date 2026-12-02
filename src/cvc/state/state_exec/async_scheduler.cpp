@@ -3525,7 +3525,7 @@ void async_scheduler::kill_unadopted(posted_process &pp, const char *reason) noe
   const int pid = pp.p->pid;
   end_untabled(*pp.p, std::move(pp.tracking), reason);
   live_count_.fetch_sub(1, std::memory_order_relaxed); // counted at its post (R3b-1)
-  drop_arriving(pid); // its in-flight row (R3-mid S-3)
+  drop_arriving(pid);                                  // its in-flight row (R3-mid S-3)
   move_counts_.adopt_killed.fetch_add(1, std::memory_order_relaxed);
   call_placed(pp, pid, false);
   leave_gate(pp);
