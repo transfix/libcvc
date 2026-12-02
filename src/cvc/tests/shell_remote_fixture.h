@@ -24,6 +24,7 @@
 
 #include <cvc/ariadne/aria.h>
 #include <cvc/ariadne/doc_link.h>
+#include <cvc/ariadne/files.h>
 #include <cvc/state/state_blob_store.h>
 #include <filesystem>
 #include <fstream>
@@ -63,7 +64,7 @@ struct TempDir {
 };
 
 inline fs::path write_file(const fs::path &dir, const std::string &name, const std::string &text) {
-  const fs::path p = dir / fs::u8path(name);
+  const fs::path p = dir / cvc::ariadne::utf8_path(name); // fs::u8path is deprecated in C++20
   fs::create_directories(p.parent_path());
   std::ofstream(p, std::ios::binary) << text;
   return p;
