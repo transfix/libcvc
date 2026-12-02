@@ -411,7 +411,9 @@ struct coph_update_report {
   std::int64_t version_after = 0;
   coph_vec2 policy_after{};
   double damping_after = 0;
-  double shaping_jump = 0;           // V(x) after - V(x) before on the newest stage
+  // V(x) after - V(x) before on the newest stage, its target control_target: navigation_target
+  // (the routed controller's last waypoint), else the goal.
+  double shaping_jump = 0;
   std::vector<std::string> messages; // the received packets' identities, after the update
 };
 

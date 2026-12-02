@@ -607,6 +607,18 @@ CoPH ticks a frame.
 - **Next:** a public page, once a libcvc release has the bindings. GRL-SNAM's pages pin a release
   (v4.0.0 today) and build ariglx-web from it.
 
+**Live parity: the shaping jumps.** GRL-SNAM's `tests/coph/test_native_parity.py` runs the crossing
+in torch and on `NavCophFleet` side by side. Every decision, arrival step and packet matched, but
+4.0.10 and 4.0.11 booked each update's shaping jump with the goal as the target. Learner.update
+takes it at `control_target`: under the routed controller, the navigation context's target (the
+router's last waypoint), and the goal only before a route is planned. `coph_update` now uses
+`navigation_target`, else the goal.
+- `CophLearnerGolden.UpdateBooksTheJumpAtTheNavigationTarget` takes each G8 snapshot's routed
+  control first, then the update. The targets and jumps are torch's for the same two calls.
+- `CophFleet.TheEnergyAccountStaysAtRoundOffOverALongRun` checks each agent's summed jumps against
+  torch's over the same crossing: -0.2239 and -0.1559. At the goal they were -0.3192 and -0.2124.
+- G8 is unchanged. Its scripted run never plans a route, so its target is the goal.
+
 ## 5. Golden cases and tiers
 
 FLOAT64 means `|mine − golden| ≤ rtol |golden| + atol`, with `rtol` 1e-12 for closed forms and

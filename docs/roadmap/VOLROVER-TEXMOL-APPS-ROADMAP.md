@@ -1,9 +1,11 @@
 # VolumeRover and TexMol as Ariadne Applications — Roadmap (sketch)
 
-**Status:** 2026-12-01. Joe accepted every §9 recommendation, then moved PEDetection from "left
-behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions: PP1, V0
-(transfix/libcvc#1621), V1 and M0b have merged; CC1 has its PR open. V11a has started, and Joe
-added per-case FUMPE data packages to it (§2.4).
+**Status:** 2026-12-02. Joe accepted every §9 recommendation, then moved PEDetection from "left
+behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions, and all five
+have merged: PP1 (#1620), V1 (#1625), M0b (#1622), V0 (#1621) and CC1 (#1619). CC1 (§4.2, ARIADNE.md
+§6.5) came with §7.6's fixes, and lists PP1's `params/` as a collection, V1's `tight_cocone` in
+`mesh/` and V0's `volume_filters` in `volume/`. V11a has started, and Joe added per-case FUMPE data
+packages to it (§2.4).
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -213,11 +215,11 @@ SecondaryStructures.
 Each one follows the VolumeRover plan's §1 and ends with its component (§1 rule 1). The numbering
 continues from that plan's P11.
 
-- **V0 Filter jobs (S). Merged in transfix/libcvc#1621.** Contrast enhancement, anisotropic diffusion and GDTV are
-  `volume_filter_kind` values with their steppers and parameter tables, as bilateral is. A
-  `volume/volume_filters.ari` component drives all four. VolumeRover2's defaults (anisotropic 20
-  iterations; bilateral 200, 1.5, 2; contrast 0.95; GDTV exponent 1, λ 1e-4, one iteration, six
-  neighbours) are the parameter tables' defaults. What landed:
+- **V0 Filter jobs (S). Merged in transfix/libcvc#1621.** Contrast enhancement, anisotropic
+  diffusion and GDTV are `volume_filter_kind` values with their steppers and parameter tables, as
+  bilateral is. A `volume/volume_filters.ari` component drives all four. VolumeRover2's defaults
+  (anisotropic 20 iterations; bilateral 200, 1.5, 2; contrast 0.95; GDTV exponent 1, λ 1e-4, one
+  iteration, six neighbours) are the parameter tables' defaults. What landed:
   - the three filters are fields of the one `volume_filter_params` table (`contrast.resistor`,
     `anisotropic.iterations`, `gdtv.exponent`, `gdtv.lambda`, `gdtv.iterations`,
     `gdtv.neighbours`), so `volume.filter`, `cvc filter`, `pycvc.filter_volume` and
@@ -439,8 +441,8 @@ The TexMol plan's §8 stands; this table is its status on 2026-11-27.
 | Phase | Status | What is left |
 |---|---|---|
 | T0 decisions | Open | The library list, TexMol#7's relicensing, UT's rulings on `libmol` and `ElementInformation.h` (cyconv's D13) |
-| M0 molecules | Part 1 built (#1427). Part 2 (M0b) started: the molecular scene nodes in review (#1622) | **Part 2:** the group tree, torsions, the writers, CLI, pycvc, intrinsics, the A/B against TexMol's parser, and **the molecular scene nodes** (ball-and-stick, impostor spheres, secondary-structure ribbons; cyconv's SDK-15), then the `mol/molecule_view` component. Molecular surfaces are T1 part 2's geometry, drawn as any mesh. arimol's view needs these first (§6) |
-| T1 surfaces | Part 1 built (#1428, the blur density) | **Part 2:** the hydrophobicity and electrostatic densities, colour, the multilevel blur, the molecular surfaces, SAS, skin regions, F2D generation |
+| M0 molecules | Part 1 built (#1427). Part 2 (M0b) in review: the molecular scene nodes (#1622), the `mol/molecule_view` component (#1624), and the group tree, torsions, writers, CLI, pycvc, intrinsics and the A/B against TexMol's parser (#1626) | **Part 2:** merging #1622, #1624 and #1626. Molecular surfaces are T1 part 2's geometry, drawn as any mesh. arimol's view needs part 2 first (§6) |
+| T1 surfaces | Part 1 built (#1428, the blur density). Part 2 (T1b) started, in review: the hydrophobicity and charge densities, an explicit box and colour; the solvent-excluded surface's field (SkinRegion2); F2D generation | **Part 2:** the molecular surface as a job (its area and enclosed volume come from the contour spectrum), the skin points (SkinGenerator, AtomPopulator). The multilevel blur stays behind: broken in TexMol |
 | T2 SES and pockets | Not started | HLevelSet is V4 here, ported once; Pocket on `cvc::sdf` and `cvc::iso` |
 | T3 docking analysis | Not started | InterfaceStats, MolecularCharacteristics, the shared `cvc::mol` filters (needs T0's rulings) |
 | T4 docking inputs and results | Not started | F2DockClient's parameter structs, `.inp` writers and `.out` parser |
@@ -750,6 +752,8 @@ windows in §5 and §6 small. The jobs window is `jobs.ari`, planned by the TexM
     on those keys, so their sliders follow the data.
 
 ### 7.6 Documentation fixes found on the way
+
+All three were fixed with CC1.
 
 - ARIADNE_SHELL.md's status line ("Nothing in it is built").
 - ARIADNE.md §6.5 still says most components use a fixed node id, and its table misses seven
