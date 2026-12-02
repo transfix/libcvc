@@ -63,6 +63,9 @@ struct Meta {
   std::string description;
   std::string version;    // the .ari document's own version (informational)
   std::string min_libcvc; // minimum libcvc semver required to load this document
+  // §14.1 the .ari schema version the document is written to, as written ("" for the default,
+  // 1). A version this build does not have (kAriSchemaVersion) refuses the load.
+  std::string schema;
   // ARIADNE_SHELL.md 4.9 its icon at several sizes (`icons: [{src, size}]`), each src as written
   // (relative to the document; read_app_info makes it a URI).
   std::vector<AppIcon> icons;
@@ -143,6 +146,11 @@ struct SchemaIssue {
 // native stack, so this keeps a load inside the smallest stack a host loads on (wasm's 2 MiB).
 constexpr std::size_t kMaxNesting = 256;
 
+// §14.1 the .ari schema version this build has (ari.v1.schema.json): a document's meta: schema:
+// selects the version it is written to (default 1), and one this build does not have refuses the
+// load, as a too-new min_libcvc does.
+constexpr int kAriSchemaVersion = 1;
+
 // §6.7 the deepest the schema check (§14.2) goes: levels of YAML, the document (or include:
 // expansion) itself one. The check goes down a level of YAML at a time on the native stack, so a
 // tree deeper than this is not checked: it gets one SchemaIssue, at its first value past the
@@ -213,6 +221,12 @@ struct LoadResult {
   // The `data:` block (data.h): the document's datasets, in document order, each with the
   // document's directory as its base. The host binds and loads them (DataStore::bind).
   std::vector<DataSpec> data;
+  // The `saved:` block (docs/roadmap/ARIADNE_SHELL.md 4.13, saved_settings.h): the state keys,
+  // relative to the document, whose leaves are kept across runs, with its applications' records.
+  // `has_saved_block` records presence (an empty list keeps the applications' records alone).
+  // Only the outermost document's counts; AppRuntime keeps them where its host's store says.
+  std::vector<std::string> saved;
+  bool has_saved_block = false;
   // Custom top-level blocks (register_ari_block), keyed by block name — whatever the
   // registered parser stored. Empty unless a document uses a registered custom block.
   std::vector<std::pair<std::string, Value>> extras;
@@ -349,10 +363,11 @@ bool have_jsonschema();
 std::string ari_schema_json();
 
 // Check a .ari document's structure against the schema, without loading it: the YAML parses,
-// and the document, and each of its own units: instantiated with its declared args, follow
-// the schema. A top-level block `app` registered (register_ari_block) or the document declares
-// in customs: is allowed. It resolves nothing (no import:, load: or include: of an imported
-// unit): a load does that, and checks what it reaches (LoadResult::schema_issues). Never throws.
+// and the document, each of its own units: instantiated with its declared args and each of its
+// prototypes: likewise (as a scene node), follow the schema. A top-level block `app` registered
+// (register_ari_block) or the document declares in customs: is allowed. It resolves nothing (no
+// import:, load: or include: of an imported unit): a load does that, and checks what it reaches
+// (LoadResult::schema_issues). Never throws.
 ValidationResult validate_string(cvc::app &app, const std::string &yaml);
 // The same for a file; each issue's `source` is the file's path as given.
 ValidationResult validate_file(cvc::app &app, const std::string &path);
@@ -368,6 +383,46 @@ std::vector<std::string> builtin_widget_types();
 // Every built-in top-level block (meta, windows, scene, ...): the keys the loader reads itself.
 // Any other top-level key is a custom block's (register_ari_block).
 std::vector<std::string> builtin_ari_blocks();
+
+// Every built-in scene node type (geometry, volume, volren, volslice, group): a node with any
+// other type: is a custom one (cvc::gl::ariadne::register_scene_node_type).
+std::vector<std::string> builtin_scene_node_types();
+
+// --- §14.5 the schema of a custom type's own keys --------------------------------------------
+
+// What a custom schema describes (register_custom_schema).
+enum class CustomSchemaKind {
+  Widget,   // a custom widget type's own keys (register_widget_type, a backend's register_widget)
+  Node,     // a custom scene node type's own keys (register_scene_node_type)
+  Block,    // a custom top-level block (register_ari_block)
+  Generator // a data generator's params: (register_data_generator; data: { generate: <name> })
+};
+
+// Register (or replace) the schema of custom `name`'s keys, for `app`'s checks. `schema_json` is a
+// JSON Schema object in the subset the .ari schema keeps to (docs/ARIADNE.md §14.4), and may use
+// its definitions ("#/$defs/flag", "#/$defs/vec3", ...).
+//   - Widget and Node: its `properties` are the type's own keys. The shared ones (a widget's
+//     id, title, visible_when, ...; a node's id, transform, source, ...) and x- keys are added,
+//     and the map is closed unless it says `"additionalProperties": true`.
+//   - Generator: its `properties` are the params: a data: entry with generate: <name> takes; x-
+//     keys are added, and the map is closed unless it says otherwise.
+//   - Block: the whole block's schema, used as it is.
+// It replaces the schema's own entry for one libcvc bundles (type: viewport, type: water,
+// generate: sdf, ...). Without one, a custom type's own keys are not checked. A check compiles
+// `app`'s schema once and again after a registration. Returns "" when registered, else why not:
+// the JSON does not parse or is not an object, its `properties` is not an object, the name is
+// empty, has a character other than a letter, digit, '_', '-' or '.', or is a built-in type or
+// block. A build without the validator (have_jsonschema()) keeps it unchecked and unused.
+std::string register_custom_schema(cvc::app &app, CustomSchemaKind kind, const std::string &name,
+                                   const std::string &schema_json);
+
+// Whether `app` has a schema registered for `name` of `kind` (test/introspection).
+bool has_custom_schema(cvc::app &app, CustomSchemaKind kind, const std::string &name);
+
+// The schema `app` checks documents with: ari_schema_json() and the custom schemas `app`
+// registered (register_custom_schema), merged; ari_schema_json() itself when it has none or the
+// build has no validator. What `ari schema` prints, for an editor to check against.
+std::string ari_schema_json(cvc::app &app);
 
 // The libcvc version this build reports (CVC_VERSION_STRING) — what the
 // min_libcvc gate compares against. Exposed for tooling / diagnostics.

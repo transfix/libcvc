@@ -185,7 +185,10 @@ set(INCLUDE_FILES
   ../../inc/cvc/geometry/contours.h
   ../../inc/cvc/geometry/contour_intrinsics.h
   ../../inc/cvc/mol/blur.h
+  ../../inc/cvc/mol/groups.h
   ../../inc/cvc/mol/molecule.h
+  ../../inc/cvc/mol/molecule_intrinsics.h
+  ../../inc/cvc/mol/torsions.h
   ../../inc/cvc/mol/view.h
   ../../inc/cvc/volume/point_classes.h
   ../../inc/cvc/volume/point_class_intrinsics.h
@@ -378,7 +381,13 @@ set(SOURCE_FILES
   geometry/contour_intrinsics.cpp
   utility/xml_lite.cpp
   mol/blur.cpp
+  mol/f2d.cpp
+  mol/f2d_io.cpp
+  mol/groups.cpp
   mol/molecule.cpp
+  mol/molecule_intrinsics.cpp
+  mol/ses.cpp
+  mol/torsions.cpp
   mol/view.cpp
   volume/point_classes.cpp
   volume/point_class_intrinsics.cpp
@@ -716,7 +725,8 @@ endif()
 # moves densities by up to 5e-5 relative (on MSVC, /fp:contract /arch:AVX2 gives the same misses),
 # so it is built without contraction. MSVC's /fp:strict, libcvc's default there, never contracts.
 if(NOT MSVC)
-  set_source_files_properties(mol/blur.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  set_source_files_properties(mol/blur.cpp mol/ses.cpp PROPERTIES COMPILE_OPTIONS
+                              "-ffp-contract=off")
 endif()
 
 # Architectural rule (roadmap §14.4): the cvc::world generator library is a FILE
@@ -841,6 +851,21 @@ if(NOT MSVC)
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 else()
   set_source_files_properties(${_cvc_genseg_exact_sources}
+                              PROPERTIES COMPILE_OPTIONS "/fp:precise")
+endif()
+
+# The volume filter jobs (volume/volume_filter.cpp, docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md
+# V0) match VolMagick's one-shot filters voxel for voxel: the same expressions, cut into rows. A
+# compiler that contracts multiply-adds (GCC's default, and Clang's on aarch64) could fuse them
+# differently on the two sides, so both are built without contraction.
+set(_cvc_filter_exact_sources volume/volume_filter.cpp processing/bilateral_filter.cpp
+                              processing/contrast_enhancement.cpp
+                              processing/anisotropic_diffusion.cpp processing/gdtv_filter.cpp)
+if(NOT MSVC)
+  set_source_files_properties(${_cvc_filter_exact_sources}
+                              PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+else()
+  set_source_files_properties(${_cvc_filter_exact_sources}
                               PROPERTIES COMPILE_OPTIONS "/fp:precise")
 endif()
 
@@ -1751,6 +1776,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)
 # What the main window shows (ARIADNE_SHELL.md 4.14, main_window:): its leaves and its geometry.
 list(APPEND SOURCE_FILES ariadne/main_window.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/main_window.h)
+# A document's settings kept across runs (ARIADNE_SHELL.md 4.13, saved:): the format, the
+# owner-only file natively and localStorage in the browser.
+list(APPEND SOURCE_FILES ariadne/saved_settings.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/saved_settings.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)
@@ -3437,6 +3466,14 @@ else()
     target_compile_features(ariadne_wasm_browser_test PRIVATE cxx_std_20)
     # The process exits with main's status. -sFETCH: Ariadne links cvc::net's fetch backend.
     target_link_options(ariadne_wasm_browser_test PRIVATE -sEXIT_RUNTIME=1
+      -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=4mb -sFETCH=1)
+    # ARIADNE_SHELL.md 4.13 (SH16): the shell's settings in the page's localStorage, across a
+    # reload: two node processes on one --localstorage-file (ci.yml's wasm-guests job).
+    add_executable(ariadne_saved_settings_web_test tests/ariadne_saved_settings_web_test.cpp)
+    target_link_libraries(ariadne_saved_settings_web_test PRIVATE cvc GTest::gtest
+      GTest::gtest_main)
+    target_compile_features(ariadne_saved_settings_web_test PRIVATE cxx_std_20)
+    target_link_options(ariadne_saved_settings_web_test PRIVATE -sEXIT_RUNTIME=1
       -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=4mb -sFETCH=1)
   endif()
 endif()

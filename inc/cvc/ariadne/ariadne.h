@@ -407,6 +407,10 @@ public:
   // The group the document's programs run in now, as isolated_group() last decided, without
   // deciding again or moving anything (AppRuntime::idle and wait_idle). Null in group 0.
   cvc::state_exec::exec_group *current_group() const;
+  // The action groups beside current_group() (threaded Stage 3, S3d): ariadne.exec.parallel_actions
+  // of them for an isolated `any` document, made and retired with its group, where its fire-once
+  // actions run (docs/ARIADNE.md); none otherwise. As current_group(), it decides nothing.
+  std::vector<cvc::state_exec::exec_group *> action_groups() const;
   // The kernels still running in the groups a move retired (each goes at a drain once its count
   // is 0), and a wait until they have all ended: AppRuntime::idle and wait_idle count them too,
   // so a host does not let go of what an async function uses while one still runs. Host thread;
@@ -591,6 +595,29 @@ public:
     bool hold = false;
   };
   bool scene_mounts(std::vector<SceneMount> &out) const;
+  // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16): what an application keeps across runs, found again
+  // by who it runs as and what it runs. Every key is absolute.
+  struct KeptApp {
+    std::string principal; // who it runs as (local, file:<dir>, remote:<origin>), as it opens
+    std::string uri;       // its entry's document, made absolute against its slot's base
+    std::string scope;     // its sub-prefix (<slot's scope>.includes.<as>)
+    std::string entry;     // its mounts: entry (<slot key>.<as>), where its budget.* is
+    std::string answers;   // <prefix>.ariadne.grants.<key>: its answers, remember beside them (4.5)
+    // The keys its settings pages bind or edit (4.14: a widget's bind:, a page's root:), under
+    // its scope. Empty before its document is loaded.
+    std::vector<std::string> pages;
+    // Set in the call made after its state: seeds are written, just before its init: runs (the
+    // first time it opens in a run): what it kept goes over the seeds.
+    bool seeded = false;
+  };
+  // The open applications (every mounts: entry that is mounted), in the order they opened. Host
+  // thread, between frames.
+  std::vector<KeptApp> kept_apps() const;
+  // Called on the host thread as each mounts: entry opens (a reopen too), before its answers are
+  // read and its document is loaded; and, the first time it opens in a run, again after its state:
+  // seeds and before its init: (`seeded`). AppRuntime writes what it kept for the application back
+  // here. None by default.
+  void set_app_opening(std::function<void(const KeptApp &)> fn);
 
 private:
   struct Impl;

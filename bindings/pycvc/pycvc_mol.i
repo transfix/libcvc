@@ -1,0 +1,526 @@
+// pycvc_mol.i — molecules (inc/cvc/mol/): the TexMol ports' cvc::mol, read and written, viewed,
+// grouped, measured and blurred, with their parameter tables so each takes keywords:
+//
+//   m = pycvc.read_molecule(app, "1grl.pdb")                # or hydrogens=False, model=0, ...
+//   len(m.atoms), m.atoms[0].name, m.structures[0].type, m.bounds()
+//   pycvc.write_molecule(app, m, "1grl.xyzr")               # .pdb .ent .pdb1 .pqr .xyzr .pts
+//   v = pycvc.build_view(app, m, style="cartoon")           # the meshes cvcGL's molecule node draws
+//   v.cartoon.num_triangles(), v.atoms_drawn, v.radii
+//   t = pycvc.torsions(m)                                   # radians, NaN where undefined
+//   g = pycvc.build_group_tree(m); pycvc.flatten_atoms(g)   # TexMol's PDBParser tree and walk
+//   d = pycvc.blur(app, m, resolution=2.0, blobbiness=-0.5) # a volume
+//   q = pycvc.blur(app, m, function="charge")               # or the hydrophobicities; box=[...]
+//   d, r, g, b = pycvc.blur_with_colors(app, m, color_by="chain")  # or colors=[(r, g, b), ...]
+//   f = pycvc.ses(app, m, probe_radius=1.4, dims=[96, 96, 96])     # the SES at f = probe_radius
+//   pts = pycvc.read_f2d_points(app, "r.xyz")                      # TexMol's points
+//   f = pycvc.make_f2d(m, pts, role="ligand")       # F2Dock's input: f.atoms, f.kinds; or points
+//   pycvc.write_f2d(app, f, "r.f2d"); pycvc.write_molecule(app, f.atoms, "r_f2d.pqr") # as a list
+//
+// An enum keyword takes its name as text (style="cartoon", color_by="chain", radii=
+// "solvent_enlarged"), or the constant (pycvc.view_style_cartoon). The long ones (read and write,
+// build_view, torsions, build_group_tree, blur) release the GIL; pycvc_jobs.i has them as resumable
+// jobs. A file that can't be read or written raises IOError, parameters that aren't valid
+// ValueError. The steppers and the stream readers are not wrapped: a file name, or a molecule
+// built in Python, is how Python passes one.
+%{
+#include <cvc/mol/blur.h>
+#include <cvc/mol/f2d.h>
+#include <cvc/mol/f2d_io.h>
+#include <cvc/mol/groups.h>
+#include <sstream>
+#include <cvc/mol/molecule.h>
+#include <cvc/mol/ses.h>
+#include <cvc/mol/torsions.h>
+#include <cvc/mol/view.h>
+
+namespace pycvc {
+// (r, g, b) triples, flattened, as cvc::mol::rgb8s; ValueError unless whole and in 0..255.
+inline std::vector<cvc::mol::rgb8> rgb8s(const std::vector<int> &flat) {
+  if (flat.size() % 3 != 0)
+    throw std::invalid_argument("colors: (r, g, b) triples, not " + std::to_string(flat.size()) +
+                                " values");
+  std::vector<cvc::mol::rgb8> out(flat.size() / 3);
+  for (std::size_t i = 0; i < flat.size(); ++i) {
+    if (flat[i] < 0 || flat[i] > 255)
+      throw std::invalid_argument("colors: " + std::to_string(flat[i]) + " is not in 0..255");
+    out[i / 3][i % 3] = static_cast<std::uint8_t>(flat[i]);
+  }
+  return out;
+}
+// An F2D record's kind by name, and back (ValueError for another name).
+inline std::string f2d_kind_name(cvc::mol::f2d_kind k) {
+  return k == cvc::mol::f2d_kind::interior ? "interior"
+         : k == cvc::mol::f2d_kind::skin   ? "skin"
+                                           : "exterior";
+}
+inline cvc::mol::f2d_kind f2d_kind_of(const std::string &name) {
+  if (name == "interior")
+    return cvc::mol::f2d_kind::interior;
+  if (name == "exterior")
+    return cvc::mol::f2d_kind::exterior;
+  if (name == "skin")
+    return cvc::mol::f2d_kind::skin;
+  throw std::invalid_argument("'" + name + "' is not interior, exterior or skin");
+}
+} // namespace pycvc
+%}
+
+namespace std {
+  %template(MolAtomVector) vector<cvc::mol::atom>;
+  %template(MolStructureVector) vector<cvc::mol::secondary_structure>;
+  %template(MolBondVector) vector<cvc::mol::bond>;
+  %template(MolTraceVector) vector<cvc::mol::trace_residue>;
+  %template(MolTorsionsVector) vector<cvc::mol::residue_torsions>;
+  %template(MolGroupVector) vector<cvc::mol::group>;
+  %template(MolF2dPointVector) vector<cvc::mol::f2d_point>;
+}
+
+// What Python has no use for or can't hold: the table's rows (string_view), the handler registry,
+// the stream readers and writers, the steppers and jobs, the functions taking an app & (given
+// below with the app pycvc.make_app() makes), and the arrays (given as lists below).
+%ignore cvc::mol::residue_atom_info;
+%ignore cvc::mol::residue_atom_table;
+%ignore cvc::mol::find_residue_atom;
+%ignore cvc::mol::molecule_file_error;
+%ignore cvc::mol::molecule_file_io;
+%ignore cvc::mol::molecule_handlers;
+%ignore cvc::mol::molecule_read_extensions;
+%ignore cvc::mol::molecule_write_extensions;
+%ignore cvc::mol::read_molecule;
+%ignore cvc::mol::write_molecule;
+%ignore cvc::mol::read_pdb;
+%ignore cvc::mol::read_pqr;
+%ignore cvc::mol::read_xyzr;
+%ignore cvc::mol::read_pts;
+%ignore cvc::mol::write_pdb;
+%ignore cvc::mol::write_pqr;
+%ignore cvc::mol::write_xyzr;
+%ignore cvc::mol::write_pts;
+%ignore cvc::mol::blur_stepper;
+%ignore cvc::mol::blur;
+%ignore cvc::mol::blur_job;
+%ignore cvc::mol::blur_weight;
+%ignore cvc::mol::blur_with_colors;
+%ignore cvc::mol::blur_with_colors_job;
+%ignore cvc::mol::make_f2d;
+%ignore cvc::mol::f2d_molecule::atoms;
+%ignore cvc::mol::f2d_molecule::kinds;
+%ignore cvc::mol::f2d_molecule::count;
+%ignore cvc::mol::ses_stepper;
+%ignore cvc::mol::ses;
+%ignore cvc::mol::ses_job;
+%ignore cvc::mol::sphere_patch_distance;
+%ignore cvc::mol::ses_region;
+%ignore cvc::mol::blur_colors;
+%ignore cvc::mol::colored_density::density;
+%ignore cvc::mol::colored_density::colors;
+%nodefaultctor cvc::mol::colored_density;
+// It has no default constructor (a volume needs its app): SWIG holds results in a wrapper.
+%feature("valuewrapper") cvc::mol::colored_density;
+%ignore cvc::mol::build_view_stepper;
+%ignore cvc::mol::build_view;
+%ignore cvc::mol::build_view_job;
+%ignore cvc::mol::group_tree_stepper;
+%ignore cvc::mol::group_tree_job;
+%ignore cvc::mol::torsion_stepper;
+%ignore cvc::mol::torsions_job;
+%ignore cvc::mol::rgb8;
+%ignore cvc::mol::element_color;
+%ignore cvc::mol::chain_color;
+%ignore cvc::mol::residue_color;
+%ignore cvc::mol::structure_color;
+%ignore cvc::mol::b_factor_color;
+%ignore cvc::mol::atom_colors;
+%ignore cvc::mol::dihedral;
+%ignore cvc::mol::pick_sphere;
+%ignore cvc::mol::nearest_drawn_atom;
+%ignore cvc::mol::flatten_atoms;
+%rename(flatten_atoms) pycvc_flatten_atoms;
+%rename(blur_weight) pycvc_blur_weight; // a global flatten_atoms would meet cvc::mol's by ADL
+%ignore cvc::mol::molecule::bounds;
+%ignore cvc::mol::group::children;
+%ignore cvc::mol::group::atoms;
+%ignore cvc::mol::residue_torsions::nu;
+%ignore cvc::mol::molecule_view::centers;
+%ignore cvc::mol::molecule_view::radii;
+%ignore cvc::mol::molecule_view::colors;
+%ignore cvc::mol::molecule_view::spheres;
+%ignore cvc::mol::molecule_view::sticks;
+%ignore cvc::mol::molecule_view::cartoon;
+%ignore cvc::mol::molecule_view::bounds;
+%ignore cvc::mol::molecule_view::warnings;
+// Lists reach Python as tuples, copies (the members' own getters hand out views).
+%naturalvar cvc::mol::molecule::atoms;
+%naturalvar cvc::mol::molecule::structures;
+%naturalvar cvc::mol::molecule_view::sphere_atoms;
+%naturalvar cvc::mol::molecule_view::bonds;
+%naturalvar cvc::mol::molecule_view::cartoon_atoms;
+%naturalvar cvc::mol::group_tree::groups;
+%naturalvar cvc::mol::blur_params::dims;
+%naturalvar cvc::mol::blur_params::box;
+%naturalvar cvc::mol::ses_params::dims;
+%naturalvar cvc::mol::ses_params::box;
+%naturalvar cvc::mol::view_params::b_range;
+%naturalvar cvc::mol::f2d_points::points;
+
+// pycvc.view_params is cvc::lod's.
+%rename(molecule_view_params) cvc::mol::view_params;
+
+%include "cvc/mol/molecule.h"
+%include "cvc/mol/blur.h"
+%include "cvc/mol/view.h"
+%include "cvc/mol/ses.h"
+%include "cvc/mol/f2d.h"
+%include "cvc/mol/groups.h"
+%include "cvc/mol/torsions.h"
+PYCVC_PARAM_TABLE(molecule_read_params, cvc::mol::molecule_read_params)
+PYCVC_PARAM_TABLE(blur_params, cvc::mol::blur_params)
+PYCVC_PARAM_TABLE(ses_params, cvc::mol::ses_params)
+PYCVC_PARAM_TABLE(f2d_params, cvc::mol::f2d_params)
+PYCVC_PARAM_TABLE(molecule_view_params, cvc::mol::view_params)
+
+%extend cvc::mol::molecule {
+  std::vector<double> bounds_list(bool with_radii = false) const {
+    const std::array<double, 6> b = $self->bounds(with_radii);
+    return std::vector<double>(b.begin(), b.end());
+  }
+  %pythoncode %{
+    def bounds(self, with_radii=False):
+        """The atoms' box, xmin ymin zmin xmax ymax zmax: of their centres, or with `with_radii`
+        of their spheres. All zero for no atoms."""
+        return self.bounds_list(with_radii)
+
+    def __repr__(self):
+        return "<molecule %s: %d atoms, %d structures>" % (self.id or "-", len(self.atoms),
+                                                           len(self.structures))
+  %}
+}
+
+%extend cvc::mol::group {
+  std::vector<int> children_list() const {
+    return std::vector<int>($self->children.begin(), $self->children.end());
+  }
+  std::vector<int> atoms_list() const {
+    return std::vector<int>($self->atoms.begin(), $self->atoms.end());
+  }
+  %pythoncode %{
+    children = property(children_list, doc="Indices into the tree's groups, in order.")
+    atoms = property(atoms_list, doc="A residue's atoms: indices into the molecule's, in order.")
+  %}
+}
+
+%extend cvc::mol::residue_torsions {
+  std::vector<double> nu_list() const {
+    return std::vector<double>($self->nu.begin(), $self->nu.end());
+  }
+  %pythoncode %{
+    nu = property(nu_list, doc="A nucleotide's sugar ring torsions nu0 .. nu4 (radians).")
+  %}
+}
+
+// A coloured density's volumes are copies Python owns (a reference into the result would dangle
+// once the result goes).
+%extend cvc::mol::colored_density {
+  cvc::volume density_copy() const { return $self->density; }
+  cvc::volume red_copy() const { return $self->colors.red; }
+  cvc::volume green_copy() const { return $self->colors.green; }
+  cvc::volume blue_copy() const { return $self->colors.blue; }
+  %pythoncode %{
+    density = property(density_copy, doc="The density (float).")
+    red = property(red_copy, doc="Each point's red, 0-255 (UChar), of the atom giving it most.")
+    green = property(green_copy, doc="Each point's green, 0-255 (UChar).")
+    blue = property(blue_copy, doc="Each point's blue, 0-255 (UChar).")
+  %}
+}
+
+// F2D records: the molecule a copy Python owns, the kinds by name.
+%extend cvc::mol::f2d_molecule {
+  cvc::mol::molecule atoms_copy() const { return $self->atoms; }
+  std::vector<std::string> kinds_list() const {
+    std::vector<std::string> out;
+    out.reserve($self->kinds.size());
+    for (cvc::mol::f2d_kind k : $self->kinds)
+      out.push_back(pycvc::f2d_kind_name(k));
+    return out;
+  }
+  int count_of(const std::string &kind) const {
+    return static_cast<int>($self->count(pycvc::f2d_kind_of(kind)));
+  }
+  %pythoncode %{
+    atoms = property(atoms_copy, doc="The records, a molecule (write_molecule writes it).")
+    kinds = property(kinds_list, doc="Each record's kind: interior, exterior or skin.")
+
+    def count(self, kind):
+        """How many records are of kind interior, exterior or skin."""
+        return self.count_of(kind)
+
+    def __len__(self):
+        return self.size()
+
+    def __repr__(self):
+        return "<f2d_molecule: %d records, %d interior, %d skin>" % (
+            self.size(), self.count("interior"), self.count("skin"))
+  %}
+}
+
+%extend cvc::mol::f2d_points {
+  %pythoncode %{
+    def __len__(self):
+        return len(self.points)
+
+    def __repr__(self):
+        return "<f2d_points: %d points>" % len(self.points)
+  %}
+}
+
+// The view's parts are copies Python owns.
+%extend cvc::mol::molecule_view {
+  cvc::geometry spheres_copy() const { return $self->spheres; }
+  cvc::geometry sticks_copy() const { return $self->sticks; }
+  cvc::geometry cartoon_copy() const { return $self->cartoon; }
+  std::vector<double> centers_list() const {
+    return std::vector<double>($self->centers.begin(), $self->centers.end());
+  }
+  std::vector<double> radii_list() const {
+    return std::vector<double>($self->radii.begin(), $self->radii.end());
+  }
+  std::vector<int> colors_list() const {
+    std::vector<int> out;
+    out.reserve(3 * $self->colors.size());
+    for (const cvc::mol::rgb8 &c : $self->colors)
+      out.insert(out.end(), {int(c[0]), int(c[1]), int(c[2])});
+    return out;
+  }
+  std::vector<double> bounds_list() const {
+    return std::vector<double>($self->bounds.begin(), $self->bounds.end());
+  }
+  std::vector<std::string> warnings_list() const { return $self->warnings; }
+  %pythoncode %{
+    spheres = property(spheres_copy, doc="Triangles: the spheres tessellated (with sphere_mesh).")
+    sticks = property(sticks_copy, doc="Triangles: the bonds' cylinders.")
+    cartoon = property(cartoon_copy, doc="Triangles: the cartoon.")
+    centers = property(centers_list, doc="The spheres' centres, a flat [x, y, z, ...] list.")
+    radii = property(radii_list, doc="The spheres' radii.")
+    colors = property(colors_list, doc="The spheres' colours, a flat [r, g, b, ...] list (0-255).")
+    bounds = property(bounds_list, doc="The view's box, xmin ymin zmin xmax ymax zmax.")
+    warnings = property(warnings_list)
+
+    def __repr__(self):
+        return "<molecule_view: %d atoms, %d bonds, %d residues>" % (
+            self.atoms_drawn, len(self.bonds), self.residues)
+  %}
+}
+
+// Files: IOError for one that can't be read or written, ValueError for parameters.
+%define PYCVC_MOL_FILE(FN)
+%exception FN {
+  try {
+    pycvc::gil_release pycvc_nogil;
+    $action
+  } catch (const cvc::mol::molecule_file_error &e) {
+    SWIG_exception(SWIG_IOError, e.what());
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%enddef
+PYCVC_MOL_FILE(_read_molecule)
+PYCVC_MOL_FILE(write_molecule)
+
+// The long ones: the GIL released, bad parameters ValueError.
+%define PYCVC_MOL_LONG(FN)
+%exception FN {
+  try {
+    pycvc::gil_release pycvc_nogil;
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%enddef
+PYCVC_MOL_LONG(_build_view)
+PYCVC_MOL_LONG(_blur)
+PYCVC_MOL_LONG(_blur_with_colors)
+PYCVC_MOL_LONG(_ses)
+PYCVC_MOL_FILE(_make_f2d)
+PYCVC_MOL_FILE(_f2d_points)
+PYCVC_MOL_FILE(read_f2d)
+PYCVC_MOL_FILE(write_f2d)
+PYCVC_MOL_FILE(read_f2d_points)
+PYCVC_MOL_FILE(write_f2d_points)
+PYCVC_MOL_LONG(pycvc_blur_weight)
+PYCVC_MOL_LONG(cvc::mol::torsions)
+PYCVC_MOL_LONG(cvc::mol::build_group_tree)
+PYCVC_MOL_LONG(cvc::mol::find_bonds)
+PYCVC_MOL_LONG(dihedral)
+
+%inline %{
+cvc::mol::molecule _read_molecule(std::shared_ptr<cvc::app> app, const std::string &path,
+                                  const cvc::mol::molecule_read_params &p) {
+  if (!app)
+    throw std::invalid_argument("read_molecule: app is None");
+  return cvc::mol::read_molecule(*app, path, p);
+}
+// pycvc.write_molecule(app, m, path): the format by the path's extension.
+void write_molecule(std::shared_ptr<cvc::app> app, const cvc::mol::molecule &m,
+                    const std::string &path) {
+  if (!app)
+    throw std::invalid_argument("write_molecule: app is None");
+  cvc::mol::write_molecule(*app, m, path);
+}
+std::vector<std::string> molecule_read_extensions(std::shared_ptr<cvc::app> app) {
+  return app ? cvc::mol::molecule_read_extensions(*app) : std::vector<std::string>();
+}
+std::vector<std::string> molecule_write_extensions(std::shared_ptr<cvc::app> app) {
+  return app ? cvc::mol::molecule_write_extensions(*app) : std::vector<std::string>();
+}
+cvc::mol::molecule_view _build_view(std::shared_ptr<cvc::app> app, const cvc::mol::molecule &m,
+                                    const cvc::mol::view_params &p) {
+  if (!app)
+    throw std::invalid_argument("build_view: app is None");
+  return cvc::mol::build_view(*app, m, p);
+}
+cvc::volume _blur(std::shared_ptr<cvc::app> app, const cvc::mol::molecule &m,
+                  const cvc::mol::blur_params &p) {
+  if (!app)
+    throw std::invalid_argument("blur: app is None");
+  return cvc::mol::blur(*app, m, p);
+}
+cvc::mol::colored_density _blur_with_colors(std::shared_ptr<cvc::app> app,
+                                            const cvc::mol::molecule &m,
+                                            const cvc::mol::blur_params &p,
+                                            const std::vector<int> &colors) {
+  if (!app)
+    throw std::invalid_argument("blur_with_colors: app is None");
+  return cvc::mol::blur_with_colors(*app, m, p, pycvc::rgb8s(colors));
+}
+cvc::volume _ses(std::shared_ptr<cvc::app> app, const cvc::mol::molecule &m,
+                 const cvc::mol::ses_params &p) {
+  if (!app)
+    throw std::invalid_argument("ses: app is None");
+  return cvc::mol::ses(*app, m, p);
+}
+cvc::mol::f2d_molecule _make_f2d(const cvc::mol::molecule &m, const cvc::mol::f2d_points &pts,
+                                 const cvc::mol::f2d_params &p) {
+  return cvc::mol::make_f2d(m, pts, p);
+}
+// Points from Python's rows: their kinds ("I" or "E") and their x y z, flattened.
+cvc::mol::f2d_points _f2d_points(const std::vector<std::string> &kinds,
+                                 const std::vector<double> &xyz) {
+  if (xyz.size() != 3 * kinds.size())
+    throw std::invalid_argument("make_f2d: each point is (\"I\" or \"E\", x, y, z)");
+  cvc::mol::f2d_points out;
+  for (std::size_t i = 0; i < kinds.size(); ++i) {
+    if (kinds[i] != "I" && kinds[i] != "E")
+      throw std::invalid_argument("make_f2d: point " + std::to_string(i + 1) + "'s kind is '" +
+                                  kinds[i] + "', not I or E");
+    out.points.push_back({kinds[i] == "I", xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]});
+  }
+  return out;
+}
+// pycvc.read_f2d(app, path) and the rest: the app's F2D handlers (.f2d; points .xyz).
+cvc::mol::f2d_molecule read_f2d(std::shared_ptr<cvc::app> app, const std::string &path) {
+  if (!app)
+    throw std::invalid_argument("read_f2d: app is None");
+  return cvc::mol::read_f2d(*app, path);
+}
+void write_f2d(std::shared_ptr<cvc::app> app, const cvc::mol::f2d_molecule &f,
+               const std::string &path) {
+  if (!app)
+    throw std::invalid_argument("write_f2d: app is None");
+  cvc::mol::write_f2d(*app, f, path);
+}
+cvc::mol::f2d_points read_f2d_points(std::shared_ptr<cvc::app> app, const std::string &path) {
+  if (!app)
+    throw std::invalid_argument("read_f2d_points: app is None");
+  return cvc::mol::read_f2d_points(*app, path);
+}
+void write_f2d_points(std::shared_ptr<cvc::app> app, const cvc::mol::f2d_points &p,
+                      const std::string &path) {
+  if (!app)
+    throw std::invalid_argument("write_f2d_points: app is None");
+  cvc::mol::write_f2d_points(*app, p, path);
+}
+// pycvc.blur_weight(atom, "charge"): the weight the atom's blob carries under that function.
+double pycvc_blur_weight(const cvc::mol::atom &a, const std::string &function) {
+  cvc::mol::blur_function f{};
+  if (!cvc::param_detail::enum_from_name(std::string_view(function), f))
+    throw std::invalid_argument("blur_weight: '" + function +
+                                "' is not electron_density, atom_hydrophobicity, "
+                                "residue_hydrophobicity or charge");
+  return cvc::mol::blur_weight(a, f);
+}
+// pycvc.flatten_atoms(tree): the atoms in TexMol's walk order (indices into the molecule's).
+std::vector<int> pycvc_flatten_atoms(const cvc::mol::group_tree &t) {
+  const std::vector<std::size_t> order = cvc::mol::flatten_atoms(t);
+  return std::vector<int>(order.begin(), order.end());
+}
+// pycvc.dihedral(a, b, c, d): the torsion of four points, each [x, y, z] (radians, IUPAC's sign).
+double dihedral(const std::vector<double> &a, const std::vector<double> &b,
+                const std::vector<double> &c, const std::vector<double> &d) {
+  if (a.size() != 3 || b.size() != 3 || c.size() != 3 || d.size() != 3)
+    throw std::invalid_argument("dihedral: each point is [x, y, z]");
+  return cvc::mol::dihedral({a[0], a[1], a[2]}, {b[0], b[1], b[2]}, {c[0], c[1], c[2]},
+                            {d[0], d[1], d[2]});
+}
+%}
+
+%pythoncode %{
+def read_molecule(app, path, params=None, **keywords):
+    """The molecule in a file (.pdb .ent .pdb1 .pqr .xyzr .pts): read_molecule(app, path,
+    model=0, hydrogens=False, radii="solvent_enlarged", ...) or with a molecule_read_params."""
+    return _read_molecule(app, path, _params_from(molecule_read_params, params, keywords,
+                                                  "read_molecule"))
+
+
+def build_view(app, molecule, params=None, **keywords):
+    """What cvcGL's molecule node draws (cvc::mol::build_view): build_view(app, m,
+    style="cartoon", color_by="structure", sphere_mesh=True, ...) or with a molecule_view_params."""
+    return _build_view(app, molecule,
+                       _params_from(molecule_view_params, params, keywords, "build_view"))
+
+
+def blur(app, molecule, params=None, **keywords):
+    """A molecule's density as a volume (cvc::mol::blur, TexMol's GOABlur): blur(app, m,
+    resolution=2.0, blobbiness=-0.5) or with a blur_params."""
+    return _blur(app, molecule, _params_from(blur_params, params, keywords, "blur"))
+
+
+def ses(app, molecule, params=None, **keywords):
+    """A molecule's solvent-excluded surface as a distance field (cvc::mol::ses, TexMol's
+    SkinRegion2): its isosurface at probe_radius is the SES. ses(app, m, probe_radius=1.4,
+    dims=[96, 96, 96]) or with a ses_params."""
+    return _ses(app, molecule, _params_from(ses_params, params, keywords, "ses"))
+
+
+def make_f2d(molecule, points, params=None, **keywords):
+    """F2Dock's input for a molecule and its points (cvc::mol::make_f2d, TexMol's
+    F2DGenerator): an f2d_molecule, its records (atoms, a molecule) and their kinds (interior,
+    exterior or skin). points is an f2d_points (read_f2d_points) or a list of ("I" or "E", x, y,
+    z); role="receptor" or "ligand", skin_radius=1.1. write_f2d writes it as F2Dock's .f2d,
+    write_molecule its atoms as a PQR."""
+    if not isinstance(points, f2d_points):
+        rows = [tuple(r) for r in points]
+        if any(len(r) != 4 for r in rows):
+            raise ValueError('make_f2d: each point is ("I" or "E", x, y, z)')
+        points = _f2d_points([str(r[0]) for r in rows], [float(v) for r in rows for v in r[1:]])
+    return _make_f2d(molecule, points, _params_from(f2d_params, params, keywords, "make_f2d"))
+
+
+def _flat_colors(colors):
+    return [int(c) for rgb in (colors or []) for c in rgb]
+
+
+def blur_with_colors(app, molecule, params=None, colors=None, **keywords):
+    """The density and its colours: (density, red, green, blue), each point the colour of the atom
+    giving it the most. blur_with_colors(app, m, color_by="chain"), or colors=[(r, g, b), ...] one
+    per atom; the rest as blur's."""
+    d = _blur_with_colors(app, molecule,
+                          _params_from(blur_params, params, keywords, "blur_with_colors"),
+                          _flat_colors(colors))
+    return d.density, d.red, d.green, d.blue
+%}

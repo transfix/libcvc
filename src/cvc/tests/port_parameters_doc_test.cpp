@@ -33,6 +33,7 @@
 #include <cvc/volume/material_classes.h>
 #include <cvc/volume/seed_generators_params.h>
 #include <cvc/volume/segmentation_params.h>
+#include <cvc/volume/volume_filter.h>
 #include <cvc/volume/volume_grid.h>
 #include <cvc/volume/volume_grid_contours.h>
 #include <cvc/volume/volume_grid_segment.h>
@@ -81,6 +82,7 @@ std::vector<generated_table> generated() {
       table<cvc::class_surface_params>("class_surface_params"),
       table<cvc::volume_grid_contour_params>("volume_grid_contour_params"),
       table<cvc::grid_contour_object>("grid_contour_object"),
+      table<cvc::volume_filter_params>("volume_filter_params"),
       table<cvc::pocket_tunnel_params>("pocket_tunnel_params"),
       table<cvc::secondary_params>("secondary_params"),
       table<cvc::material_params>("material_params"),

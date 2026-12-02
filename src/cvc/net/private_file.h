@@ -26,6 +26,15 @@ bool write(const std::filesystem::path &path, const std::string &text, const std
 bool check_owner_only(const std::filesystem::path &path, const std::string &what,
                       std::string *error);
 
+// Before reading `path` (which exists) when what it holds decides what is trusted, not what is
+// secret (the shell's saved settings, ARIADNE_SHELL.md 4.13): it must be the user's own, and
+// nobody else may write it. On POSIX its owner is the user and neither its group nor others may
+// write it. On Windows its owner is the user (or the Administrators group or SYSTEM, which own
+// what an elevated process makes), and its access list lets nobody else write it. Always true in
+// a browser.
+bool check_writable_by_owner_only(const std::filesystem::path &path, const std::string &what,
+                                  std::string *error);
+
 } // namespace private_file
 } // namespace net
 } // namespace cvc

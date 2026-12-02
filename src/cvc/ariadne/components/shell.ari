@@ -83,6 +83,13 @@ main_window:
   override: ask
 front: shell.front
 
+# What the shell keeps across runs (ARIADNE_SHELL.md 4.13): its settings, and with them each
+# application's remembered answers (Remember), its budget and its own pages' values, under its
+# principal and its document. ari run and arigl keep them in the user's config directory
+# (cvc/shell/Shell.settings, owner-only), a browser in the page's localStorage;
+# --no-saved-settings keeps nothing.
+saved: [shell.settings]
+
 functions: |
   ; V as text: "" for nothing, a string as it is, anything else printed ((str) quotes a string).
   (defun shell-text (v)
