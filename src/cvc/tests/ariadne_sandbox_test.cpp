@@ -27,7 +27,7 @@
 #include <cvc/image/image_encode.h> // encode_png: a texture's bytes
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h> // read_model_from_memory: a .glb's textures
-#include <cvc/net/http_client.h> // have_http_backend; a redirect, from a fake transport
+#include <cvc/net/http_client.h>     // have_http_backend; a redirect, from a fake transport
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h> // list_processes: a box's live processes
 #include <cvc/utility/archive.h>                  // pack_zip: an archive named as a model

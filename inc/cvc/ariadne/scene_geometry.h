@@ -74,9 +74,9 @@ char fit_up_axis(const SceneNode &node);
 // texture) resolved as ARIADNE_SPEC.md 9.3 says: a relative path against `base_dir`, the directory
 // of the document that declared the node (SceneNode::base_dir); when no file is there, against the
 // working directory. Another scheme resolves as resolve_to_file does. Keep the result alive for the
-// whole read (it may own a temp file). `sandboxed` (a sandboxed document's node, SceneNode::sandbox,
-// docs/roadmap/ARIADNE_SHELL.md 4.12): against `base_dir` only, never the working directory, whose
-// files the sandbox never checked.
+// whole read (it may own a temp file). `sandboxed` (a sandboxed document's node,
+// SceneNode::sandbox, docs/roadmap/ARIADNE_SHELL.md 4.12): against `base_dir` only, never the
+// working directory, whose files the sandbox never checked.
 ResolvedFile resolve_node_file(cvc::app &app, const std::string &uri, const std::string &base_dir,
                                bool sandboxed = false);
 
