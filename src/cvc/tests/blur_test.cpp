@@ -19,8 +19,12 @@
 //     cancel ends it with no result; the result_job;
 //   - T5: parameters that aren't valid, no atoms;
 //   - T6: two apps blurring at once on two threads get the same volume;
-//   - T1: 1GRL's atoms, grid and density are TexMol's (tools/texmol-goldens): the density to 1e-5
-//     relative, most voxels bit for bit.
+//   - what the blobs carry (blur_function: hydrophobicities, charges), an explicit box, colour;
+//   - T1: 1GRL's atoms, grid and densities are TexMol's (tools/texmol-goldens): the electron
+//     density to 1e-5 relative, most voxels bit for bit; the hydrophobicities, the table's charges
+//     and an explicit box, with the atoms in TexMol's order, and a PQR file's charges and colours,
+//     bit for bit with MSVC (elsewhere within 1e-5 of the largest, nine voxels in ten exact, and
+//     all but 0.1% of the colours).
 
 #include <algorithm>
 #include <array>
@@ -28,6 +32,7 @@
 #include <cstdint>
 #include <cvc/core/app.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/groups.h>
 #include <cvc/mol/molecule.h>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -371,3 +376,329 @@ TEST(MolBlurLegacy, TheAtomsAreTexMols) {
 TEST(MolBlurLegacy, TexMolsDefaultBlobbiness) { expect_texmols("1grl_r1.5", 1.5, -2.3442); }
 
 TEST(MolBlurLegacy, ALowResolutionMap) { expect_texmols("1grl_coarse", 2.0, -0.5); }
+
+// ---- T1 part 2: what the blobs carry, an explicit box, colour ----
+
+namespace {
+
+// 1GRL in TexMol's own atom order (its group tree walked, as FlattenGOA did), so a density's float
+// sums are taken in TexMol's order.
+mol::molecule texmol_1grl_in_texmols_order(cvc::app &app) {
+  const mol::molecule m = texmol_1grl(app);
+  mol::molecule out = m;
+  out.atoms.clear();
+  for (std::size_t i : mol::flatten_atoms(mol::build_group_tree(m)))
+    out.atoms.push_back(m.atoms[i]);
+  return out;
+}
+
+// Atom i's colour in blur_legacy --colors: (67 i + 13, 131 i + 7, 29 i + 101) mod 256.
+std::vector<mol::rgb8> legacy_colors(std::size_t n) {
+  std::vector<mol::rgb8> c(n);
+  for (std::size_t i = 0; i < n; ++i)
+    c[i] = {static_cast<std::uint8_t>((67 * i + 13) & 255),
+            static_cast<std::uint8_t>((131 * i + 7) & 255),
+            static_cast<std::uint8_t>((29 * i + 101) & 255)};
+  return c;
+}
+
+// `v` against the golden `name`: its grid exactly, and its voxels within 1e-5 of the golden's
+// largest magnitude, nine in ten bit for bit. (With MSVC, as the goldens were made, all of them
+// are; another libm's exp() may round a term apart.)
+void expect_golden(const cvc::volume &v, const std::string &name) {
+  const golden_grid g = read_grid(name);
+  ASSERT_EQ(v.XDim(), static_cast<std::uint64_t>(g.dims[0])) << name;
+  ASSERT_EQ(v.YDim(), static_cast<std::uint64_t>(g.dims[1])) << name;
+  ASSERT_EQ(v.ZDim(), static_cast<std::uint64_t>(g.dims[2])) << name;
+  const auto &b = v.boundingBox();
+  EXPECT_FLOAT_EQ(static_cast<float>(b.minx), g.lo[0]) << name;
+  EXPECT_FLOAT_EQ(static_cast<float>(b.miny), g.lo[1]) << name;
+  EXPECT_FLOAT_EQ(static_cast<float>(b.minz), g.lo[2]) << name;
+  EXPECT_FLOAT_EQ(static_cast<float>(b.maxx), g.hi[0]) << name;
+  EXPECT_FLOAT_EQ(static_cast<float>(b.maxy), g.hi[1]) << name;
+  EXPECT_FLOAT_EQ(static_cast<float>(b.maxz), g.hi[2]) << name;
+  const std::size_t n = v.XDim() * v.YDim() * v.ZDim();
+  const std::vector<float> want = read_f32(name, n);
+  double scale = 0;
+  for (float w : want)
+    scale = std::max(scale, std::abs(double(w)));
+  std::size_t inexact = 0, off = 0, i = 0;
+  for (std::uint64_t z = 0; z < v.ZDim(); ++z)
+    for (std::uint64_t y = 0; y < v.YDim(); ++y)
+      for (std::uint64_t x = 0; x < v.XDim(); ++x, ++i) {
+        const float got = static_cast<float>(at(v, x, y, z));
+        if (got == want[i])
+          continue;
+        ++inexact;
+        off += std::abs(double(got) - want[i]) > 1e-5 * scale;
+      }
+  std::printf("  %s: %zu of %zu voxels not bit for bit TexMol's (largest magnitude %.4g)\n",
+              name.c_str(), inexact, n, scale);
+  EXPECT_EQ(off, 0u) << name << ": voxels more than 1e-5 of the largest off TexMol's";
+  EXPECT_LT(inexact, n / 10) << name;
+}
+
+void expect_texmols_function(const std::string &name, mol::blur_function f) {
+  cvc::app app;
+  mol::blur_params p;
+  p.resolution = 2.0;
+  p.function = f;
+  expect_golden(mol::blur(app, texmol_1grl_in_texmols_order(app), p), name);
+}
+
+mol::molecule read_1pnx_n(cvc::app &app) {
+  return mol::read_molecule(app, kRepo + "/examples/data/molecules/1pnx_n.pqr");
+}
+
+} // namespace
+
+TEST(MolBlur, BlurWeightReadsTheTable) {
+  mol::atom ca;
+  ca.name = "CA";
+  ca.residue = "ALA";
+  ca.table_row = mol::find_residue_atom("CA", "ALA");
+  ca.charge = 0.14;
+  ASSERT_GT(ca.table_row, 0);
+  EXPECT_EQ(mol::blur_weight(ca, mol::blur_function::electron_density), 1.0);
+  EXPECT_EQ(mol::blur_weight(ca, mol::blur_function::atom_hydrophobicity), -1.0);
+  EXPECT_EQ(mol::blur_weight(ca, mol::blur_function::residue_hydrophobicity),
+            static_cast<double>(static_cast<float>(-0.232)));
+  EXPECT_EQ(mol::blur_weight(ca, mol::blur_function::charge),
+            static_cast<double>(static_cast<float>(0.14)));
+  mol::atom off_table = ca; // a PQR's atom, or a ligand's
+  off_table.table_row = -1;
+  EXPECT_EQ(mol::blur_weight(off_table, mol::blur_function::atom_hydrophobicity), 0.0);
+  EXPECT_EQ(mol::blur_weight(off_table, mol::blur_function::residue_hydrophobicity), 0.0);
+  EXPECT_EQ(mol::blur_weight(off_table, mol::blur_function::charge),
+            static_cast<double>(static_cast<float>(0.14)));
+}
+
+// A charge's blob is the electron density's kernel times the charge, and it reaches 1 / (80
+// cutoff) Å, past where the kernel has fallen to the cutoff.
+TEST(MolBlur, AChargeScalesTheKernelAndReachesFurther) {
+  cvc::app app;
+  mol::molecule m = atoms({{0, 0, 0, 1.5}});
+  m.atoms[0].charge = -0.5;
+  mol::blur_params e;
+  e.resolution = 0.5;
+  e.padding = 10; // room for the charge's 12.5 Å
+  mol::blur_params q = e;
+  q.function = mol::blur_function::charge;
+  const cvc::volume ve = mol::blur(app, m, e), vq = mol::blur(app, m, q);
+  ASSERT_TRUE(ve.XDim() == vq.XDim() && ve.YDim() == vq.YDim() && ve.ZDim() == vq.ZDim());
+  const double w = static_cast<float>(-0.5);
+  std::size_t reached_further = 0;
+  for (std::uint64_t k = 0; k < ve.ZDim(); ++k)
+    for (std::uint64_t j = 0; j < ve.YDim(); ++j)
+      for (std::uint64_t i = 0; i < ve.XDim(); ++i) {
+        const double a = at(ve, i, j, k), b = at(vq, i, j, k);
+        if (a != 0)
+          EXPECT_FLOAT_EQ(static_cast<float>(b), static_cast<float>(w * a));
+        else if (b != 0)
+          ++reached_further;
+      }
+  EXPECT_GT(reached_further, 0u);
+}
+
+TEST(MolBlur, AWeightOfZeroAddsNothing) {
+  cvc::app app;
+  // Off the residue-atom table: no hydrophobicity.
+  const mol::molecule m = atoms({{0, 0, 0, 1.5}, {3, 0, 0, 1.5}});
+  mol::blur_params p;
+  p.function = mol::blur_function::atom_hydrophobicity;
+  const cvc::volume v = mol::blur(app, m, p);
+  for (std::uint64_t k = 0; k < v.ZDim(); ++k)
+    for (std::uint64_t j = 0; j < v.YDim(); ++j)
+      for (std::uint64_t i = 0; i < v.XDim(); ++i)
+        ASSERT_EQ(at(v, i, j, k), 0.0);
+}
+
+TEST(MolBlur, AnExplicitBoxIsTheGrid) {
+  cvc::app app;
+  const mol::molecule m = atoms({{0, 0, 0, 1.5}, {3, 1, 0, 1.5}});
+  mol::blur_params p;
+  p.resolution = 0.5;
+  p.box = {-4, -3, -2, 5, 3, 2.5};
+  const cvc::volume v = mol::blur(app, m, p);
+  const auto &b = v.boundingBox();
+  EXPECT_FLOAT_EQ(static_cast<float>(b.minx), -4.0f);
+  EXPECT_FLOAT_EQ(static_cast<float>(b.maxz), 2.5f);
+  EXPECT_EQ(v.XDim(), 21u); // extent / resolution + 3
+  EXPECT_EQ(v.YDim(), 15u);
+  EXPECT_EQ(v.ZDim(), 12u);
+  // A box that cuts the molecule clips its blobs.
+  p.box = {1, -3, -2, 5, 3, 2};
+  EXPECT_NO_THROW(mol::blur(app, m, p));
+  mol::blur_params bad;
+  bad.box = {0, 0, 0, 1, 1};
+  EXPECT_THROW(mol::blur(app, m, bad), std::invalid_argument);
+  bad.box = {0, 0, 0, 1, -1, 1};
+  EXPECT_THROW(mol::blur(app, m, bad), std::invalid_argument);
+}
+
+// Each grid point takes the colour of the blob that gives it the most; where none gives anything
+// it stays black.
+TEST(MolBlur, ColoursAreTheLargestBlobs) {
+  cvc::app app;
+  const mol::molecule m = atoms({{0, 0, 0, 1.5}, {4, 0, 0, 1.0}});
+  mol::blur_params p;
+  p.resolution = 0.5;
+  p.padding = 6;
+  const std::vector<mol::rgb8> c = {{{255, 0, 0}}, {{0, 0, 255}}};
+  const mol::colored_density d = mol::blur_with_colors(app, m, p, c);
+  EXPECT_TRUE(same(d.density, mol::blur(app, m, p))); // colour doesn't change the density
+  const auto &b = d.density.boundingBox();
+  const auto index = [&](double x, int axis, double lo) {
+    return static_cast<std::uint64_t>(std::lround((x - lo) / span_of(d.density, axis)));
+  };
+  const std::uint64_t jy = index(0, 1, b.miny), kz = index(0, 2, b.minz);
+  const auto rgb = [&](std::uint64_t i, std::uint64_t j, std::uint64_t k) {
+    return std::array<double, 3>{at(d.colors.red, i, j, k), at(d.colors.green, i, j, k),
+                                 at(d.colors.blue, i, j, k)};
+  };
+  EXPECT_EQ(rgb(index(0, 0, b.minx), jy, kz), (std::array<double, 3>{255, 0, 0}));
+  EXPECT_EQ(rgb(index(4, 0, b.minx), jy, kz), (std::array<double, 3>{0, 0, 255}));
+  EXPECT_EQ(rgb(0, 0, 0), (std::array<double, 3>{0, 0, 0})); // past both reaches
+  EXPECT_EQ(d.colors.red.XDim(), d.density.XDim());
+  EXPECT_EQ(d.colors.blue.ZDim(), d.density.ZDim());
+
+  // By a scheme: an element's colour at its atom.
+  mol::molecule named = m;
+  named.atoms[0].element = "O";
+  named.atoms[1].element = "N";
+  p.color_by = "element";
+  const mol::colored_density e = mol::blur_with_colors(app, named, p);
+  const mol::rgb8 o = mol::element_color("O");
+  const std::uint64_t i0 = index(0, 0, b.minx);
+  EXPECT_EQ(at(e.colors.red, i0, jy, kz), o[0]);
+  EXPECT_EQ(at(e.colors.green, i0, jy, kz), o[1]);
+  EXPECT_EQ(at(e.colors.blue, i0, jy, kz), o[2]);
+
+  // What fails.
+  mol::blur_params none = p;
+  none.color_by.clear();
+  EXPECT_THROW(mol::blur_with_colors(app, m, none), std::invalid_argument);
+  none.color_by = "rainbow";
+  EXPECT_THROW(mol::blur(app, m, none), std::invalid_argument);
+  const std::vector<mol::rgb8> one = {{{1, 2, 3}}};
+  EXPECT_THROW(mol::blur_with_colors(app, m, {}, one), std::invalid_argument); // 1 for 2 atoms
+  mol::blur_stepper s(app, m, {});
+  EXPECT_THROW(s.take_colors(), std::logic_error); // not done
+  s.step(0);
+  EXPECT_THROW(s.take_colors(), std::logic_error); // no colour asked for
+  mol::blur_stepper t(app, m, {}, c);
+  t.step(0);
+  EXPECT_NO_THROW(t.take_colors());
+  EXPECT_THROW(t.take_colors(), std::logic_error); // taken
+}
+
+// T7 with colour and a weight: budgets 1, 97 and 0 give the same density and colours.
+TEST(MolBlur, ColouredBudgetsGiveTheSameResult) {
+  cvc::app app;
+  const mol::molecule m = heavy_1grl(app);
+  mol::blur_params p;
+  p.resolution = 3.0;
+  p.function = mol::blur_function::residue_hydrophobicity;
+  p.color_by = "chain";
+  const auto run = [&](std::size_t budget) {
+    mol::blur_stepper s(app, m, p);
+    double last = 0;
+    while (!s.step(budget)) {
+      EXPECT_GE(s.progress(), last);
+      last = s.progress();
+    }
+    cvc::volume d = s.take();
+    return std::make_pair(std::move(d), s.take_colors());
+  };
+  const auto a = run(0), b = run(1), c = run(97);
+  for (const auto *x : {&b, &c}) {
+    EXPECT_TRUE(same(a.first, x->first));
+    EXPECT_TRUE(same(a.second.red, x->second.red));
+    EXPECT_TRUE(same(a.second.green, x->second.green));
+    EXPECT_TRUE(same(a.second.blue, x->second.blue));
+  }
+  auto job = mol::blur_with_colors_job(app, m, p);
+  while (!job->step(512)) {
+  }
+  const mol::colored_density j = job->take_result();
+  EXPECT_TRUE(same(a.first, j.density));
+  EXPECT_TRUE(same(a.second.green, j.colors.green));
+}
+
+// ---- T1 part 2 against TexMol (tools/texmol-goldens) ----
+
+TEST(MolBlurLegacy, PerAtomHydrophobicity) {
+  expect_texmols_function("1grl_atom_hydro", mol::blur_function::atom_hydrophobicity);
+}
+
+TEST(MolBlurLegacy, PerResidueHydrophobicity) {
+  expect_texmols_function("1grl_residue_hydro", mol::blur_function::residue_hydrophobicity);
+}
+
+TEST(MolBlurLegacy, TheTablesCharges) {
+  expect_texmols_function("1grl_charge", mol::blur_function::charge);
+}
+
+TEST(MolBlurLegacy, AnExplicitBox) {
+  cvc::app app;
+  mol::blur_params p;
+  p.resolution = 2.0;
+  p.box = {-20, -20, -60, 30, 30, 0};
+  expect_golden(mol::blur(app, texmol_1grl_in_texmols_order(app), p), "1grl_box");
+}
+
+// A PQR's atoms as TexMol held them: in file order, each with the file's radius and charge.
+TEST(MolBlurLegacy, APqrFilesAtomsAreTexMols) {
+  cvc::app app;
+  const mol::molecule m = read_1pnx_n(app);
+  std::ifstream in(kGoldens + "1pnx_n.atoms.txt");
+  std::size_t i = 0;
+  for (float x, y, z, r; in >> x >> y >> z >> r; ++i) {
+    ASSERT_LT(i, m.atoms.size());
+    EXPECT_EQ(static_cast<float>(m.atoms[i].x), x);
+    EXPECT_EQ(static_cast<float>(m.atoms[i].y), y);
+    EXPECT_EQ(static_cast<float>(m.atoms[i].z), z);
+    EXPECT_EQ(static_cast<float>(m.atoms[i].radius), r);
+  }
+  EXPECT_EQ(i, m.atoms.size());
+  EXPECT_EQ(i, 1028u);
+}
+
+TEST(MolBlurLegacy, APqrFilesCharges) {
+  cvc::app app;
+  mol::blur_params p;
+  p.resolution = 1.5;
+  p.function = mol::blur_function::charge;
+  expect_golden(mol::blur(app, read_1pnx_n(app), p), "1pnx_n_charge");
+}
+
+TEST(MolBlurLegacy, Colours) {
+  cvc::app app;
+  const mol::molecule m = read_1pnx_n(app);
+  mol::blur_params p;
+  p.resolution = 1.5;
+  const mol::colored_density d = mol::blur_with_colors(app, m, p, legacy_colors(m.atoms.size()));
+  expect_golden(d.density, "1pnx_n_colors");
+  const std::size_t n = d.density.XDim() * d.density.YDim() * d.density.ZDim();
+  std::vector<unsigned char> want(3 * n);
+  std::ifstream in(kGoldens + "1pnx_n_colors.rgb", std::ios::binary);
+  in.read(reinterpret_cast<char *>(want.data()), static_cast<std::streamsize>(want.size()));
+  ASSERT_TRUE(in);
+  std::size_t i = 0, differ = 0, coloured = 0;
+  for (std::uint64_t z = 0; z < d.density.ZDim(); ++z)
+    for (std::uint64_t y = 0; y < d.density.YDim(); ++y)
+      for (std::uint64_t x = 0; x < d.density.XDim(); ++x, ++i) {
+        const double got[3] = {at(d.colors.red, x, y, z), at(d.colors.green, x, y, z),
+                               at(d.colors.blue, x, y, z)};
+        bool same_colour = true;
+        for (std::size_t c = 0; c < 3; ++c)
+          same_colour = same_colour && got[c] == want[3 * i + c];
+        differ += !same_colour;
+        coloured += want[3 * i] || want[3 * i + 1] || want[3 * i + 2];
+      }
+  // Every point's colour is TexMol's with MSVC. Another libm may round two atoms' nearly equal
+  // blobs the other way at a point or two.
+  std::printf("  1pnx_n_colors: %zu of %zu points another colour than TexMol's\n", differ, n);
+  EXPECT_LE(differ, n / 1000);
+  EXPECT_GT(coloured, n / 10); // 22% here: the blobs reach a fifth of the padded box
+}

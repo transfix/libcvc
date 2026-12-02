@@ -1,8 +1,9 @@
 # VolumeRover and TexMol as Ariadne Applications — Roadmap (sketch)
 
 **Status:** 2026-11-28. Joe accepted every §9 recommendation, then moved PEDetection from "left
-behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b have PRs open, from parallel sessions; none
-has merged yet. V11a has started, and Joe added per-case FUMPE data packages to it (§2.4).
+behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions: PP1 and V1
+have merged; V0 is built (§2.4); CC1 and M0b have PRs open. V11a has started, and Joe added
+per-case FUMPE data packages to it (§2.4).
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -53,8 +54,8 @@ as ariadne applications and component collections".
   Everything else in that plan's §8 is not started.
 
 **What is left of VolumeRover** (§2). Every menu item of VolumeRover2 was checked against libcvc.
-- The four volume filters and LBIE's meshing and quality improvement are already in libcvc. Three
-  of the filters still lack the job form that an Ariadne window drives (V0).
+- The four volume filters and LBIE's meshing and quality improvement are already in libcvc. V0
+  gave the three that lacked it the job form an Ariadne window drives, and the window.
 - Not in libcvc, with a port planned (V1–V9): Tight Cocone as a feature, surface curation,
   super-secondary structures, the HLS surface, MMHLS, the level-set segmentations, the virus-map
   segmentations, SecStruct's density-based secondary structure, and SweetMesh's hex meshes. SDF2D
@@ -172,8 +173,8 @@ SecondaryStructures.
 **Already in libcvc,** so not in the table:
 - the four filters: anisotropic diffusion, bilateral, contrast enhancement and GDTV
   (`cvc/volume/voxels.h`, `src/cvc/processing/`, the CLI's `bilateral`, `contrast`, `anisotropic`
-  and `gdtv`). Only bilateral has the job form (`volume_filter_kind`, `volume_filter.h:52`), and
-  its header says the other three "come later";
+  and `gdtv`). Only bilateral had the job form (`volume_filter_kind`, `volume_filter.h:52`), and
+  its header said the other three "come later". V0 gave them theirs;
 - LBIE's quality improvement (`cvc::geometry::quality_improve`, the stepper in `Octree`), which the
   legacy dialog calls with `GEO_FLOW` only;
 - VolMagick, LBIE, FastContouring, libcontour, the contour tree, SDF, libiso, volren, the
@@ -212,11 +213,29 @@ SecondaryStructures.
 Each one follows the VolumeRover plan's §1 and ends with its component (§1 rule 1). The numbering
 continues from that plan's P11.
 
-- **V0 Filter jobs (S).** Contrast enhancement, anisotropic diffusion and GDTV become
-  `volume_filter_kind` values with their steppers and parameter tables, as bilateral did. A
+- **V0 Filter jobs (S). Built.** Contrast enhancement, anisotropic diffusion and GDTV are
+  `volume_filter_kind` values with their steppers and parameter tables, as bilateral is. A
   `volume/volume_filters.ari` component drives all four. VolumeRover2's defaults (anisotropic 20
-  iterations; bilateral 200, 1.5, 2; contrast 0.95; GDTV exponent 2, λ 1e-4, one iteration) are the
-  parameter tables' defaults.
+  iterations; bilateral 200, 1.5, 2; contrast 0.95; GDTV exponent 1, λ 1e-4, one iteration, six
+  neighbours) are the parameter tables' defaults. What landed:
+  - the three filters are fields of the one `volume_filter_params` table (`contrast.resistor`,
+    `anisotropic.iterations`, `gdtv.exponent`, `gdtv.lambda`, `gdtv.iterations`,
+    `gdtv.neighbours`), so `volume.filter`, `cvc filter`, `pycvc.filter_volume` and
+    `pycvc.volume_filter_job` take them as they take bilateral's;
+  - each stepper is VolMagick's one-shot cut into rows. `volume_filter_test` checks each against
+    the one-shot byte for byte, on float, byte, unsigned short and double volumes and on volumes
+    one voxel thin, at step budgets 1, 64, random and 0. Both sides are built without FMA
+    contraction;
+  - the GDTV exponent is the dialog's: it calls `gdtvFilter(2 - exponent, λ, iterations,
+    neighbourhood - 1)`, and its field defaults to 1.0 (`GDTVFilterDialog.cpp:52`). This plan's
+    first draft said 2, which is q = 0;
+  - `volume_filters.ari` views `data.<data>.volume`, runs `volume.filter-start`, and puts the result
+    back with `data-put` (its Apply, or `volume-filters-step` from `on_tick`). Its demo is
+    `examples/ariadne/documents/volume_filters.ari` on the Visible Human CT, with a golden
+    (`src/cvcGL/test/golden/volume_filters.ari`) and an arigl-web case. The golden harness waits on
+    a document's `golden.wait` key, for DSL jobs no node knows of;
+  - the panel is written by hand; it moves to PP1's generated `volume_filter_*_params` units
+    next, now that PP1 has landed.
 - **V1 Tight Cocone (S–M). Built in transfix/libcvc#1625**, apart from the volume path. The core was
   in libcvc; what was missing:
   - a public `cvc::tight_cocone` with a parameter table (robust, big-ball ratio, the two angles,
@@ -417,8 +436,8 @@ The TexMol plan's §8 stands; this table is its status on 2026-11-27.
 | Phase | Status | What is left |
 |---|---|---|
 | T0 decisions | Open | The library list, TexMol#7's relicensing, UT's rulings on `libmol` and `ElementInformation.h` (cyconv's D13) |
-| M0 molecules | Part 1 built (#1427). Part 2 (M0b) started: the molecular scene nodes in review (#1622) | **Part 2:** the group tree, torsions, the writers, CLI, pycvc, intrinsics, the A/B against TexMol's parser, and **the molecular scene nodes** (ball-and-stick, impostor spheres, secondary-structure ribbons; cyconv's SDK-15), then the `mol/molecule_view` component. Molecular surfaces are T1 part 2's geometry, drawn as any mesh. arimol's view needs these first (§6) |
-| T1 surfaces | Part 1 built (#1428, the blur density) | **Part 2:** the hydrophobicity and electrostatic densities, colour, the multilevel blur, the molecular surfaces, SAS, skin regions, F2D generation |
+| M0 molecules | Part 1 built (#1427). Part 2 (M0b) in review: the molecular scene nodes (#1622), the `mol/molecule_view` component (#1624), and the group tree, torsions, writers, CLI, pycvc, intrinsics and the A/B against TexMol's parser (#1626) | **Part 2:** merging #1622, #1624 and #1626. Molecular surfaces are T1 part 2's geometry, drawn as any mesh. arimol's view needs part 2 first (§6) |
+| T1 surfaces | Part 1 built (#1428, the blur density). Part 2 (T1b) started, in review: the hydrophobicity and charge densities, an explicit box and colour; the solvent-excluded surface's field (SkinRegion2); F2D generation | **Part 2:** the molecular surface as a job (its area and enclosed volume come from the contour spectrum), the skin points (SkinGenerator, AtomPopulator). The multilevel blur stays behind: broken in TexMol |
 | T2 SES and pockets | Not started | HLevelSet is V4 here, ported once; Pocket on `cvc::sdf` and `cvc::iso` |
 | T3 docking analysis | Not started | InterfaceStats, MolecularCharacteristics, the shared `cvc::mol` filters (needs T0's rulings) |
 | T4 docking inputs and results | Not started | F2DockClient's parameter structs, `.inp` writers and `.out` parser |
@@ -523,7 +542,7 @@ serves them later; moving them is not part of this plan.
 | View › Select Current Volume | The data browser's current volume | Needs SDK-7 |
 | View › Show Volume Grid Rover | `volume/volume_grid` with its Probe, Segmentation and Contours tabs | Built (P8–P10) |
 | View › background colours, geometry view options, wire cube, clip to bounding box | `viewer_settings` (grid, axis, scene bounds), `mesh_tools` | Grid, axis and bounds built; the background colour, wire cube and clipping to the box are small additions |
-| Tools › the four filters | `volume/volume_filters` | V0 |
+| Tools › the four filters | `volume/volume_filters` | Built (V0) |
 | Tools › Segment Virus Map | `volume/virus_segmentation` | V7 |
 | Tools › Secondary Structure Elucidation | `mesh/secondary_structures`, both methods | T5's component, then V8 |
 | Tools › Show Histogram | `tf_editor`'s histogram layer | Built |
@@ -748,7 +767,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | SDK-4 + open | M | `file_dialog`, `message_box`, modal windows, §7.4's open verb | — |
 | SDK-3, SDK-5 | M | Toolbar, status bar, shortcuts, icons; `input_float`, editable `combo` | — |
 | DT1 Dev tools | M | §7.3's state inspector and exec console in `dev/` | SDK-7, SDK-8, SDK-9 |
-| V0 Filter jobs | S | §2.4 | — |
+| V0 Filter jobs | S | §2.4. Built | — |
 | V1 Tight Cocone | S–M | §2.4; built in #1625 (the volume path follows) | — |
 | V2 Curation | S | §2.4 | V1 |
 | V3 Super-secondary structures | S | §2.4 | V1, §9 item 3 |

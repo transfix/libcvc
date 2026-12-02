@@ -490,6 +490,68 @@ TEST(CophLearnerGolden, Update) {
   acc.report("G8");
 }
 
+// The update books its shaping jump at control_target (Learner.shaping_energy): the routed
+// controller's navigation target once it has planned, else the goal. The golden's scripted run
+// never plans, so G8's jumps are taken at the goal. Here each snapshot first takes the learner's
+// own control, as a live run does before an update (coph_agent::routed_control, Learner.action),
+// which plans the target; then the update. The targets and jumps are torch's for the same two
+// calls on grl_snam.tools.coph_golden_learner.rebuild's learner (CrossingLearner.action, then
+// .update; GRL-SNAM main f258ac8, the vendored CoPH at c1f1ff3). The decisions stay G8's; the two
+// accepted updates' jumps at the target are 0.66 and 0.71 of G8's at the goal.
+TEST(CophLearnerGolden, UpdateBooksTheJumpAtTheNavigationTarget) {
+  struct reference {
+    const char *target[2];
+    const char *jump;
+  };
+  const reference torch[] = {
+      {{"401a000000000000", "4010000000000000"}, "bf969d5d1bd51ca0"}, // near_the_bump: (6.5, 4)
+      {{"401e000000000000", "4010000000000000"}, "0000000000000000"}, // rejected: (7.5, 4)
+      {{"4018000000000000", "4010000000000000"}, "bf0129f2ce0d8000"}, // back west: (6, 4)
+  };
+  tier_account acc = account();
+  const std::vector<snapshot_case> cs = cases();
+  ASSERT_EQ(cs.size(), std::size(torch));
+  for (std::size_t i = 0; i < cs.size(); ++i) {
+    const snapshot_case &c = cs[i];
+    const std::string where = c.name;
+    coph_learner_state s = rebuild(*c.snap);
+    const coph_state x = state4(c.snap->get_child("x"));
+    ASSERT_FALSE(s.navigation_target) << where;
+
+    // coph_agent::routed_control: the committed fields, the live context, the first step.
+    std::vector<std::vector<double>> committed;
+    for (const coph_stage &st : s.stages)
+      committed.push_back(st.weights);
+    const coph_atlas atlas = coph_freeze(s, committed);
+    coph_route_context ctx;
+    ctx.reported_geometry = s.reported_geometry;
+    ctx.terrain_anchors = s.terrain_anchors;
+    coph_control<double>(atlas, x, static_cast<int>(atlas.stages.size()) - 1, s.policy, s.damping,
+                         ctx, 0);
+    ASSERT_TRUE(ctx.target) << where;
+    const coph_vec2 target{from_hex(torch[i].target[0]), from_hex(torch[i].target[1])};
+    EXPECT_EQ(*ctx.target, target) << where;
+    ASSERT_NE(target, s.goal) << where;
+    s.navigation_target = ctx.target;
+
+    const coph_update_report r = coph_update(s, x);
+    const pt::ptree &g = *c.update;
+    EXPECT_EQ(r.accepted, boolean(g.get_child("accepted"))) << where;
+    EXPECT_EQ(r.reason, str(g.get_child("reason"))) << where;
+    EXPECT_EQ(r.version_after, integer(g.get_child("version_after"))) << where;
+    acc.check({r.policy_after[0], r.policy_after[1]}, g.get_child("out.policy_after"),
+              where + " policy after");
+    acc.check(r.shaping_jump, from_hex(torch[i].jump), where + " jump at the navigation target");
+    const double at_goal = num(g.get_child("out.shaping_jump"));
+    if (r.accepted)
+      EXPECT_GT(std::fabs(r.shaping_jump - at_goal), 1e-3 * std::fabs(at_goal))
+          << where << ": the jump at the target equals the one at the goal";
+    else
+      EXPECT_EQ(r.shaping_jump, 0.0) << where << ": a rejected update changes nothing";
+  }
+  acc.report("G8 at the navigation target");
+}
+
 TEST(CophDual, ProductQuotientAndHyperDual) {
   // f(x, y) = x y / (x + y) at (2, 3): df/dx = y^2 / (x + y)^2, df/dy = x^2 / (x + y)^2.
   const coph_dual2 x = coph_dual2::variable(2.0, 0), y = coph_dual2::variable(3.0, 1);
