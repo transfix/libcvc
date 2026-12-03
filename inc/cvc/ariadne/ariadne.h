@@ -39,7 +39,9 @@ namespace cvc {
 class app;
 namespace ariadne {
 class Backend;
-}
+struct SandboxOptions; // sandbox_process.h (Runtime::set_sandbox_options)
+class SandboxProcess;  // sandbox_process.h (Runtime::sandbox_process)
+} // namespace ariadne
 namespace state_exec {
 // Runtime::document_scope() return type; full definition in <cvc/state/state_exec/intrinsics.h>.
 // `class` (not struct) to match the real declaration — a tag mismatch is an LNK2019 on MSVC.
@@ -628,6 +630,11 @@ public:
   // seeds and before its init: (`seeded`). AppRuntime writes what it kept for the application back
   // here. None by default.
   void set_app_opening(std::function<void(const KeptApp &)> fn);
+  // docs/roadmap/ARIADNE_SHELL_SH17.md 4.2 (SH17a): how this shell starts sandbox processes (its
+  // launcher is made at the first, with these: another binary, its timings), and the one an
+  // application runs in (null when it runs in this process, or none is running). Host thread.
+  void set_sandbox_options(const SandboxOptions &options);
+  std::shared_ptr<SandboxProcess> sandbox_process(const std::string &scope) const;
 
 private:
   struct Impl;

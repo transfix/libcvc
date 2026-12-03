@@ -125,7 +125,7 @@ windows:
   - window: 3D
     id: planes3d
     pos: [8, 378]
-    size: [300, 334]
+    size: [300, 300]
     children:
       - type: viewport
         view: planes3d
@@ -135,13 +135,15 @@ windows:
         chrome: false
         clear_color: [0.04, 0.045, 0.06]
         width: 280
-        height: 284
+        height: 250
         caption: "drag: orbit   wheel: zoom"
-  # One coronal plane before and after, looked at from the front, side by side.
+  # One coronal plane before and after, looked at from the front, side by side. The views leave the
+  # window room to spare: a horizontal group wraps an item that does not fit, and the browser's
+  # font is taller, so the window may scroll there and its scrollbar takes width.
   - window: Before and after
     id: compare
     pos: [316, 30]
-    size: [944, 590]
+    size: [944, 600]
     children:
       - type: group
         layout: { kind: horizontal }
@@ -155,8 +157,8 @@ windows:
                 show: [before]
                 chrome: false
                 clear_color: [0.0, 0.0, 0.0]
-                width: 456
-                height: 456
+                width: 440
+                height: 440
                 caption: "Before"
               - text: "Before: the CT as loaded"
           - type: group
@@ -168,8 +170,8 @@ windows:
                 show: [after]
                 chrome: false
                 clear_color: [0.0, 0.0, 0.0]
-                width: 456
-                height: 456
+                width: 440
+                height: 440
                 caption: "After"
               - text: After
                 bind: vf.after

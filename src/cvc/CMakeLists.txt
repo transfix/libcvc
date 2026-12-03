@@ -1755,7 +1755,7 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/net/oidc.h ../../inc/cvc/net/loopback_re
 # the retained Widget tree, the Runtime + reconcile boundary, and direct
 # cvc::state binding, walking a pluggable Backend. It touches NO VTK/ImGui/GL —
 # the ImGui-over-VTK backend lives in cvcGL (src/cvcGL/ariadne). Roadmap §16.1.
-list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp)
+list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp)
 # A document set fetched from a URL, and a runtime's browser page loading one (arigl-web, ari).
 list(APPEND SOURCE_FILES ariadne/doc_fetch.cpp ariadne/web_document.cpp)
 # Documents from links, into the shell: link kinds, pins, the cache per principal and hash, .aria
@@ -1780,6 +1780,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/main_window.h)
 # owner-only file natively and localStorage in the browser.
 list(APPEND SOURCE_FILES ariadne/saved_settings.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/saved_settings.h)
+# A sandboxed application's own process and its launcher (ARIADNE_SHELL_SH17.md 4.2, 4.8, SH17a):
+# the binary is src/ari-sandbox. A browser build has the stubs (it starts no process).
+list(APPEND SOURCE_FILES ariadne/sandbox_process.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_process.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)
@@ -1821,6 +1825,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/net_host.h
   ../../inc/cvc/ariadne/files.h
   ../../inc/cvc/ariadne/data.h
+  ../../inc/cvc/ariadne/world_model_packages.h
   ../../inc/cvc/ariadne/media.h
   ../../inc/cvc/ariadne/media_player.h
   ../../inc/cvc/ariadne/stream_intrinsics.h
@@ -3301,6 +3306,106 @@ install(FILES ${PROJECT_BINARY_DIR}/inc/cvc/core/config.h
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cvc/core
   COMPONENT libcvc
 )
+
+# ARIADNE_SHELL_SH17.md 4.2 (SH17a) the build id a sandbox process's Hello carries: libcvc's
+# version, the commit it was configured at and the compiler. The shell refuses an ari-sandbox from
+# another build. Its own header, so a new commit rebuilds only the two files that read it.
+set(_cvc_sandbox_commit "nogit")
+find_package(Git QUIET)
+if(GIT_FOUND AND EXISTS "${PROJECT_SOURCE_DIR}/.git")
+  execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --short=12 HEAD
+                  WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+                  OUTPUT_VARIABLE _cvc_sandbox_head OUTPUT_STRIP_TRAILING_WHITESPACE
+                  RESULT_VARIABLE _cvc_sandbox_git ERROR_QUIET)
+  if(_cvc_sandbox_git EQUAL 0 AND _cvc_sandbox_head)
+    set(_cvc_sandbox_commit "${_cvc_sandbox_head}")
+  endif()
+endif()
+set(CVC_SANDBOX_BUILD_ID
+    "${PROJECT_VERSION}+${_cvc_sandbox_commit}.${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}")
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/../../inc/cvc/ariadne/sandbox_build.h.cmake
+               ${PROJECT_BINARY_DIR}/inc/cvc/ariadne/sandbox_build.h)
+install(FILES ${PROJECT_BINARY_DIR}/inc/cvc/ariadne/sandbox_build.h
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cvc/ariadne
+  COMPONENT libcvc
+)
+
+# ARIADNE_SHELL_SH17.md 4.2, 4.7 (SH17a) win32k lockdown (SH17e) needs a sandbox process that loads
+# neither user32 nor gdi32. ari-sandbox links libcvc, and libcvc reaches them only through these:
+# user32 itself (the clipboard), shell32 (the save folders, a URL opened), ole32 (the folder's
+# string), and libcurl, libssl and libcrypto (the network: the shell's, in SH17) and ImageMagick
+# (a reader the sandbox's formats do not include), each of which imports them. Each is used only
+# on demand, so each is delay-loaded: loaded at its first call, never as libcvc loads. A delay-load
+# name is the DLL an import library names (lib /LIST). ari_sandbox_imports checks the closure.
+get_target_property(_cvc_kind cvc TYPE)
+if(MSVC AND _cvc_kind STREQUAL "SHARED_LIBRARY")
+  set(_cvc_delay_dlls user32.dll shell32.dll ole32.dll)
+  set(_cvc_delay_libs)
+  # The import libraries behind a target: its own, and those of what it links (aliases and
+  # interface targets followed, a few levels down).
+  function(_cvc_import_libs out)
+    set(_found)
+    set(_todo ${ARGN})
+    set(_seen)
+    set(_depth 0)
+    while(_todo AND _depth LESS 4)
+      set(_next)
+      foreach(_t IN LISTS _todo)
+        if(NOT TARGET "${_t}" OR _t IN_LIST _seen)
+          continue()
+        endif()
+        list(APPEND _seen "${_t}")
+        get_target_property(_alias "${_t}" ALIASED_TARGET)
+        if(_alias)
+          list(APPEND _next "${_alias}")
+          continue()
+        endif()
+        foreach(_p IMPORTED_IMPLIB_RELEASE IMPORTED_IMPLIB_RELWITHDEBINFO IMPORTED_IMPLIB_NOCONFIG
+                   IMPORTED_IMPLIB IMPORTED_LOCATION_RELEASE IMPORTED_LOCATION_NOCONFIG
+                   IMPORTED_LOCATION)
+          get_target_property(_v "${_t}" ${_p})
+          if(_v AND _v MATCHES "\\.[lL][iI][bB]$")
+            list(APPEND _found "${_v}")
+            break()
+          endif()
+        endforeach()
+        get_target_property(_links "${_t}" INTERFACE_LINK_LIBRARIES)
+        if(_links)
+          foreach(_l IN LISTS _links)
+            if(TARGET "${_l}")
+              list(APPEND _next "${_l}")
+            endif()
+          endforeach()
+        endif()
+      endforeach()
+      set(_todo ${_next})
+      math(EXPR _depth "${_depth} + 1")
+    endwhile()
+    set(${out} ${_found} PARENT_SCOPE)
+  endfunction()
+  _cvc_import_libs(_cvc_delay_libs CURL::libcurl OpenSSL::SSL OpenSSL::Crypto
+                   ImageMagick::Magick++ ImageMagick::MagickCore)
+  foreach(_l IN LISTS ImageMagick_LIBRARIES CURL_LIBRARIES)
+    if(_l MATCHES "\\.[lL][iI][bB]$" AND EXISTS "${_l}")
+      list(APPEND _cvc_delay_libs "${_l}")
+    endif()
+  endforeach()
+  list(REMOVE_DUPLICATES _cvc_delay_libs)
+  foreach(_l IN LISTS _cvc_delay_libs)
+    execute_process(COMMAND "${CMAKE_AR}" /NOLOGO /LIST "${_l}"
+                    OUTPUT_VARIABLE _members ERROR_QUIET RESULT_VARIABLE _r)
+    string(REGEX MATCH "[^\r\n\\\\/]+\\.[dD][lL][lL]" _dll "${_members}")
+    if(_r EQUAL 0 AND _dll)
+      list(APPEND _cvc_delay_dlls "${_dll}")
+    endif()
+  endforeach()
+  list(REMOVE_DUPLICATES _cvc_delay_dlls)
+  foreach(_dll IN LISTS _cvc_delay_dlls)
+    target_link_options(cvc PRIVATE "/DELAYLOAD:${_dll}")
+  endforeach()
+  target_link_libraries(cvc PRIVATE delayimp)
+  message(STATUS "cvc: delay-loaded (ari-sandbox loads no user32 or gdi32): ${_cvc_delay_dlls}")
+endif()
 
 # Generate config.h
 # cvc::nav policy data dir, baked into config.h so a default-installed build finds

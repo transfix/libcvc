@@ -1,0 +1,1526 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// Sandbox processes and their launcher (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2, 4.8, 4.10; SH17a):
+// see sandbox_process.h.
+//
+// Threads. The launcher's own thread starts every process (Linux's PR_SET_PDEATHSIG names the
+// thread that forked) and watches them all: their exits, Hello's deadline, pings, close's grace
+// and the kills asked for. Each process has three threads of its own, each blocking on one pipe:
+// a reader (frames from it), a writer (its send queue) and a logger (its stdout and stderr). They
+// end when it dies, and the launcher's thread joins them as it reaps it.
+//
+// Locks: the launcher's mutex, then a process's, never the other way round. A process asks the
+// launcher's thread to act (wake) only after releasing its own.
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cvc/ariadne/sandbox_build.h>
+#include <cvc/ariadne/sandbox_process.h>
+#include <cvc/core/process.h>
+#include <cvc/state/state_exec/value_cbor.h>
+#include <deque>
+#include <fstream>
+#include <functional>
+#include <initializer_list>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+// clang-format off: psapi.h needs windows.h before it
+#include <windows.h>
+#include <psapi.h>
+// clang-format on
+#elif !defined(__EMSCRIPTEN__)
+#include <cerrno>
+#include <csignal>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <sys/resource.h>
+#endif
+#endif
+
+namespace cvc::ariadne {
+
+namespace se = cvc::state_exec;
+using sclock = std::chrono::steady_clock;
+
+// ---- the wire ------------------------------------------------------------------------------
+
+std::string sandbox_build_id() { return CVC_SANDBOX_BUILD_ID; }
+
+std::vector<std::string> sandbox_capabilities() {
+  // SH17a's process runs the evaluator for its warm-up and answers the shell; SH17c adds the
+  // program host and SH17d the readers, each with a capability of its own.
+  return {"state_exec"};
+}
+
+// The body codec (SH17a's CBOR; SH17b's Frame in its place).
+
+std::string encode_sandbox_body(const se::value_t &msg) { return se::encode_cbor(msg); }
+
+se::value_t decode_sandbox_body(std::string_view body) {
+  se::value_t v;
+  try {
+    v = se::decode_cbor(body); // strict: one item, no trailing bytes, at most kMaxCborDepth deep
+  } catch (const std::exception &e) {
+    throw std::runtime_error(std::string("a frame that is not CBOR (") + e.what() + ")");
+  }
+  const auto *d = std::get_if<se::dict_ptr>(&v.v);
+  if (!d || !*d)
+    throw std::runtime_error("a frame that is not a map");
+  if (sandbox_kind(v).empty())
+    throw std::runtime_error("a frame with no kind");
+  return v;
+}
+
+// The framing, whatever the bodies are.
+
+std::string frame_sandbox_body(std::string_view body) {
+  if (body.size() > kSandboxFrameMax)
+    throw std::length_error("a sandbox frame of " + std::to_string(body.size()) +
+                            " bytes is larger than 4 MiB");
+  const auto n = static_cast<std::uint32_t>(body.size());
+  std::string out;
+  out.reserve(4 + body.size());
+  for (int i = 0; i < 4; ++i)
+    out.push_back(static_cast<char>((n >> (8 * i)) & 0xffu));
+  out += body;
+  return out;
+}
+
+void take_sandbox_bodies(std::string &buf, std::vector<std::string> &out) {
+  std::size_t at = 0;
+  while (buf.size() - at >= 4) {
+    std::uint32_t n = 0;
+    for (int i = 0; i < 4; ++i)
+      n |= static_cast<std::uint32_t>(static_cast<unsigned char>(buf[at + i])) << (8 * i);
+    if (n > kSandboxFrameMax)
+      throw std::runtime_error("a frame larger than 4 MiB (" + std::to_string(n) + " bytes)");
+    if (buf.size() - at - 4 < n)
+      break;
+    out.emplace_back(buf, at + 4, n);
+    at += 4 + n;
+  }
+  buf.erase(0, at);
+}
+
+std::string encode_sandbox_frame(const se::value_t &msg) {
+  return frame_sandbox_body(encode_sandbox_body(msg));
+}
+
+void take_sandbox_frames(std::string &buf, std::vector<se::value_t> &out) {
+  std::vector<std::string> bodies;
+  take_sandbox_bodies(buf, bodies);
+  for (const std::string &b : bodies)
+    out.push_back(decode_sandbox_body(b));
+}
+
+bool sandbox_kind_taken(const std::string &kind) {
+  return kind == "hello" || kind == "ping" || kind == "pong" || kind == "close";
+}
+
+se::value_t sandbox_field(const se::value_t &msg, const std::string &key) {
+  if (const auto *d = std::get_if<se::dict_ptr>(&msg.v); d && *d)
+    for (const auto &[k, v] : **d)
+      if (k == key)
+        return v;
+  return se::value_t();
+}
+
+std::string sandbox_kind(const se::value_t &msg) {
+  const se::value_t k = sandbox_field(msg, "k");
+  const auto *s = std::get_if<std::string>(&k.v);
+  return s ? *s : std::string();
+}
+
+namespace {
+long long int_field(const se::value_t &msg, const std::string &key) {
+  const se::value_t v = sandbox_field(msg, key);
+  if (const auto *i = std::get_if<std::int64_t>(&v.v))
+    return *i;
+  return 0;
+}
+
+std::string text_field(const se::value_t &msg, const std::string &key) {
+  const se::value_t v = sandbox_field(msg, key);
+  const auto *s = std::get_if<std::string>(&v.v);
+  return s ? *s : std::string();
+}
+
+std::string seconds_text(double s) {
+  std::ostringstream o;
+  if (s < 1.0)
+    o << static_cast<long long>(s * 1000.0 + 0.5) << " ms";
+  else
+    o << s << " s";
+  return o.str();
+}
+} // namespace
+
+const char *sandbox_state_name(SandboxState s) {
+  switch (s) {
+  case SandboxState::starting:
+    return "starting";
+  case SandboxState::running:
+    return "running";
+  case SandboxState::stopped:
+    return "stopped";
+  }
+  return "stopped";
+}
+
+// ---- where the binary is -------------------------------------------------------------------
+
+std::filesystem::path sandbox_binary() {
+#if defined(__EMSCRIPTEN__)
+  return {};
+#else
+  std::filesystem::path lib;
+#if defined(_WIN32)
+  const wchar_t *name = L"ari-sandbox.exe";
+  HMODULE h = nullptr;
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCWSTR>(&sandbox_binary), &h)) {
+    std::wstring buf(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(h, buf.data(), static_cast<DWORD>(buf.size()));
+    if (n > 0 && n < buf.size())
+      lib = std::filesystem::path(buf.substr(0, n));
+  }
+#else
+  const char *name = "ari-sandbox";
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<void *>(&sandbox_binary), &info) && info.dli_fname) {
+    std::error_code ec;
+    lib = std::filesystem::absolute(info.dli_fname, ec);
+    if (ec || !std::filesystem::exists(lib, ec))
+      lib.clear();
+  }
+#endif
+  if (lib.empty())
+    lib = cvc::process::self_path(); // libcvc linked into the program
+  if (lib.empty())
+    return {};
+  const std::filesystem::path dir = lib.parent_path();
+  for (const std::filesystem::path &c : {dir / name, dir.parent_path() / "bin" / name}) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(c, ec))
+      return std::filesystem::weakly_canonical(c, ec);
+  }
+  return {};
+#endif
+}
+
+// ---- a process ---------------------------------------------------------------------------
+
+namespace {
+// What wakes the launcher's thread, kept by each process so that one outliving its launcher
+// wakes nothing.
+struct Waker {
+  std::mutex m;
+  std::function<void()> fn;
+  void wake() {
+    std::lock_guard<std::mutex> l(m);
+    if (fn)
+      fn();
+  }
+};
+} // namespace
+
+struct SandboxProcess::Impl {
+  std::string app;
+  int slot = 0;
+  SandboxOptions opt;
+  std::shared_ptr<Waker> waker;
+
+  mutable std::mutex mu;
+  mutable std::condition_variable cv; // its state, its pongs
+  SandboxState state = SandboxState::starting;
+  std::string reason;      // once stopped
+  std::string stop_reason; // a kill decided, kept as the reason
+  bool by_shell = false;
+  bool responding = true;
+  SandboxHello hello;
+  long long os_pid = 0;
+  bool spawned = false;
+  sclock::time_point started = sclock::now();
+  // pings
+  std::uint64_t ping_seq = 0, pong_seq = 0;
+  sclock::time_point next_ping{};
+  bool awaiting = false; // a ping sent since the last pong
+  sclock::time_point awaiting_since{};
+  // close and kill
+  bool closing = false;
+  sclock::time_point close_deadline{};
+  bool kill_asked = false; // stop_reason holds why
+  bool killed = false;     // the OS kill was made
+  // its pipe's end
+  bool eof = false;
+  sclock::time_point eof_at{};
+  // the send queue
+  std::deque<std::string> queue;
+  std::size_t queued = 0;
+  bool writer_stop = false;
+  std::condition_variable wcv;
+  // its log
+  std::deque<std::string> log;
+  std::uint64_t dropped = 0;
+  sclock::time_point log_second{};
+  int log_count = 0;
+  // the OS's
+#if defined(_WIN32)
+  HANDLE process = nullptr, job = nullptr, to_child = nullptr, from_child = nullptr,
+         log_pipe = nullptr;
+#elif !defined(__EMSCRIPTEN__)
+  pid_t pid = -1;
+  int sock = -1, log_fd = -1;
+  bool waited = false;
+  int wait_status = 0;
+#endif
+  std::thread reader, writer, logger;
+  std::atomic<bool> reader_done{false}, writer_done{false}, logger_done{false};
+  std::atomic<bool> logger_stop{false};
+  bool reaped = false;
+
+  void wake() {
+    if (waker)
+      waker->wake();
+  }
+  // Under mu: the launcher's thread kills it, `why` kept as its reason (the first one given).
+  void ask_kill(const std::string &why) {
+    if (stop_reason.empty())
+      stop_reason = why;
+    kill_asked = true;
+  }
+  void add_log_line(std::string line) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+      line.pop_back();
+    std::lock_guard<std::mutex> l(mu);
+    const sclock::time_point now = sclock::now();
+    if (now - log_second >= std::chrono::seconds(1)) {
+      log_second = now;
+      log_count = 0;
+    }
+    if (++log_count > opt.log_rate) {
+      ++dropped;
+      return;
+    }
+    log.push_back(std::move(line));
+    while (log.size() > opt.log_lines)
+      log.pop_front();
+  }
+  bool enqueue(std::string frame) {
+    bool over = false;
+    {
+      std::lock_guard<std::mutex> l(mu);
+      if (state == SandboxState::stopped || writer_stop || kill_asked)
+        return false;
+      queued += frame.size();
+      if (queued > opt.send_queue_max) {
+        queued -= frame.size();
+        ask_kill("killed: it stopped reading its pipe (more than " +
+                 std::to_string(opt.send_queue_max >> 20) + " MiB waiting)");
+        over = true;
+      } else {
+        queue.push_back(std::move(frame));
+      }
+    }
+    if (over) {
+      wake();
+      return false;
+    }
+    wcv.notify_one();
+    return true;
+  }
+  void on_message(const se::value_t &msg);
+};
+
+void SandboxProcess::Impl::on_message(const se::value_t &msg) {
+  const std::string k = sandbox_kind(msg);
+  bool wake_it = false, answer = false;
+  se::value_t their_seq;
+  {
+    std::lock_guard<std::mutex> l(mu);
+    if (k == "hello") {
+      if (state != SandboxState::starting) {
+        ask_kill("killed: it sent Hello twice");
+        wake_it = true;
+      } else {
+        SandboxHello h;
+        h.protocol = int_field(msg, "protocol");
+        h.build_id = text_field(msg, "build");
+        h.app = text_field(msg, "app");
+        h.pid_base = int_field(msg, "pid_base");
+        h.warm_pid = int_field(msg, "warm_pid");
+        const se::value_t caps = sandbox_field(msg, "caps");
+        if (const auto *list = std::get_if<se::list_ptr>(&caps.v); list && *list)
+          for (const se::value_t &c : **list)
+            if (const auto *s = std::get_if<std::string>(&c.v))
+              h.capabilities.push_back(*s);
+        hello = h;
+        if (h.protocol != kSandboxProtocol || h.build_id != sandbox_build_id()) {
+          ask_kill("ari-sandbox is from another build");
+          wake_it = true;
+        } else if (h.app != app) {
+          ask_kill("killed: its Hello names another application");
+          wake_it = true;
+        } else {
+          state = SandboxState::running;
+          const sclock::time_point now = sclock::now();
+          next_ping = now + std::chrono::duration_cast<sclock::duration>(
+                                std::chrono::duration<double>(opt.ping_interval));
+          wake_it = true;
+        }
+      }
+    } else if (k == "pong" && state == SandboxState::running) {
+      const auto seq = static_cast<std::uint64_t>(int_field(msg, "seq"));
+      pong_seq = std::max(pong_seq, seq);
+      awaiting = false;
+      responding = true;
+    } else if (k == "ping" && state == SandboxState::running) {
+      answer = true; // its own liveness check: pong, with its seq
+      their_seq = sandbox_field(msg, "seq");
+    } else if (k == "close" && state == SandboxState::running) {
+      // It is ending on its own: its exit, which follows, says why.
+    } else {
+      // 4.10 a kind the wire does not list, or a listed one before Hello, stops it.
+      ask_kill("killed: it sent a frame the shell does not take (" +
+               (sandbox_kind_taken(k) ? k + " before Hello" : k) + ")");
+      wake_it = true;
+    }
+  }
+  cv.notify_all();
+  if (answer)
+    enqueue(encode_sandbox_frame(se::make_dict({{"k", se::value_t("pong")}, {"seq", their_seq}})));
+  if (wake_it)
+    wake();
+}
+
+SandboxProcess::SandboxProcess(std::shared_ptr<Impl> impl) : m_(std::move(impl)) {}
+SandboxProcess::~SandboxProcess() = default;
+
+const std::string &SandboxProcess::app() const { return m_->app; }
+int SandboxProcess::slot() const { return m_->slot; }
+std::int64_t SandboxProcess::pid_base() const {
+  return static_cast<std::int64_t>(m_->slot) << kSandboxPidShift;
+}
+SandboxState SandboxProcess::state() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->state;
+}
+std::string SandboxProcess::reason() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->reason;
+}
+bool SandboxProcess::stopped_by_shell() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->by_shell;
+}
+bool SandboxProcess::responding() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->responding;
+}
+SandboxHello SandboxProcess::hello() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->hello;
+}
+long long SandboxProcess::os_pid() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->os_pid;
+}
+bool SandboxProcess::send(const se::value_t &msg) { return m_->enqueue(encode_sandbox_frame(msg)); }
+std::size_t SandboxProcess::queued_bytes() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->queued;
+}
+
+namespace {
+using Proc = SandboxProcess::Impl;
+
+// close: the message, then a kill once close_grace has passed (the launcher's thread makes it).
+void begin_close(Proc &p) {
+  {
+    std::lock_guard<std::mutex> l(p.mu);
+    if (p.state == SandboxState::stopped || p.closing)
+      return;
+    p.by_shell = true;
+    p.closing = true;
+    p.close_deadline = sclock::now() + std::chrono::duration_cast<sclock::duration>(
+                                           std::chrono::duration<double>(p.opt.close_grace));
+  }
+  p.enqueue(encode_sandbox_frame(se::make_dict({{"k", se::value_t("close")}})));
+  p.wake();
+}
+} // namespace
+
+void SandboxProcess::close() { begin_close(*m_); }
+
+void SandboxProcess::kill(const std::string &why) {
+  {
+    std::lock_guard<std::mutex> l(m_->mu);
+    if (m_->state == SandboxState::stopped)
+      return;
+    m_->by_shell = true;
+    m_->ask_kill(why.empty() ? std::string("killed") : why);
+  }
+  m_->wake();
+}
+
+bool SandboxProcess::wait(SandboxState s, double seconds) const {
+  std::unique_lock<std::mutex> l(m_->mu);
+  m_->cv.wait_for(l, std::chrono::duration<double>(seconds),
+                  [&] { return m_->state == s || m_->state == SandboxState::stopped; });
+  return m_->state == s;
+}
+
+bool SandboxProcess::ping(double seconds) {
+  std::uint64_t seq = 0;
+  {
+    std::lock_guard<std::mutex> l(m_->mu);
+    if (m_->state != SandboxState::running)
+      return false;
+    seq = ++m_->ping_seq;
+  }
+  if (!m_->enqueue(encode_sandbox_frame(se::make_dict(
+          {{"k", se::value_t("ping")}, {"seq", se::value_t(static_cast<std::int64_t>(seq))}}))))
+    return false;
+  std::unique_lock<std::mutex> l(m_->mu);
+  m_->cv.wait_for(l, std::chrono::duration<double>(seconds),
+                  [&] { return m_->pong_seq >= seq || m_->state == SandboxState::stopped; });
+  return m_->pong_seq >= seq;
+}
+
+std::vector<std::string> SandboxProcess::log() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return {m_->log.begin(), m_->log.end()};
+}
+std::uint64_t SandboxProcess::log_dropped() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->dropped;
+}
+
+std::uint64_t SandboxProcess::memory() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  if (m_->reaped || !m_->spawned)
+    return 0;
+#if defined(_WIN32)
+  PROCESS_MEMORY_COUNTERS_EX pmc{};
+  pmc.cb = sizeof(pmc);
+  if (m_->process &&
+      K32GetProcessMemoryInfo(m_->process, reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc),
+                              sizeof(pmc)))
+    return pmc.PrivateUsage;
+  return 0;
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
+  const auto sum_kb = [](const std::string &file, std::initializer_list<const char *> keys) {
+    std::ifstream in(file);
+    std::string line;
+    std::uint64_t kb = 0;
+    bool any = false;
+    while (std::getline(in, line))
+      for (const char *k : keys) {
+        const std::size_t n = std::strlen(k);
+        if (line.compare(0, n, k) == 0) {
+          kb += std::strtoull(line.c_str() + n, nullptr, 10);
+          any = true;
+        }
+      }
+    return any ? kb * 1024 : std::uint64_t{0};
+  };
+  const std::string at = "/proc/" + std::to_string(m_->pid) + "/";
+  if (const std::uint64_t b = sum_kb(at + "smaps_rollup", {"Private_Clean:", "Private_Dirty:"}))
+    return b;
+  return sum_kb(at + "status", {"RssAnon:"});
+#elif defined(__APPLE__)
+  rusage_info_v2 ri{};
+  if (proc_pid_rusage(m_->pid, RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t *>(&ri)) == 0)
+    return ri.ri_phys_footprint;
+  return 0;
+#else
+  return 0;
+#endif
+}
+
+std::vector<std::string> SandboxProcess::modules() const {
+  std::vector<std::string> out;
+#if defined(_WIN32)
+  std::lock_guard<std::mutex> l(m_->mu);
+  if (m_->reaped || !m_->process)
+    return out;
+  std::vector<HMODULE> mods(1024);
+  DWORD needed = 0;
+  if (!K32EnumProcessModulesEx(m_->process, mods.data(),
+                               static_cast<DWORD>(mods.size() * sizeof(HMODULE)), &needed,
+                               LIST_MODULES_ALL))
+    return out;
+  mods.resize(std::min<std::size_t>(mods.size(), needed / sizeof(HMODULE)));
+  for (HMODULE h : mods) {
+    wchar_t name[MAX_PATH];
+    const DWORD n = K32GetModuleBaseNameW(m_->process, h, name, MAX_PATH);
+    std::string s;
+    for (DWORD i = 0; i < n; ++i)
+      s.push_back(name[i] < 128 ? static_cast<char>(std::tolower(static_cast<int>(name[i]))) : '?');
+    out.push_back(std::move(s));
+  }
+#endif
+  return out;
+}
+
+// ---- the platforms -----------------------------------------------------------------------
+
+namespace {
+
+#if defined(_WIN32)
+std::string win_error(DWORD e) {
+  char *msg = nullptr;
+  const DWORD n = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                     FORMAT_MESSAGE_IGNORE_INSERTS,
+                                 nullptr, e, 0, reinterpret_cast<char *>(&msg), 0, nullptr);
+  std::string s = n && msg ? std::string(msg, n) : "error " + std::to_string(e);
+  if (msg)
+    LocalFree(msg);
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == '.'))
+    s.pop_back();
+  return s;
+}
+
+std::wstring widen(const std::string &s) {
+  if (s.empty())
+    return {};
+  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  std::wstring w(static_cast<std::size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+  return w;
+}
+
+// One argument as CommandLineToArgvW reads it back.
+std::wstring quote_arg(const std::wstring &a) {
+  if (!a.empty() && a.find_first_of(L" \t\n\v\"") == std::wstring::npos)
+    return a;
+  std::wstring out = L"\"";
+  for (std::size_t i = 0;; ++i) {
+    std::size_t slashes = 0;
+    while (i < a.size() && a[i] == L'\\') {
+      ++i;
+      ++slashes;
+    }
+    if (i == a.size()) {
+      out.append(slashes * 2, L'\\');
+      break;
+    }
+    if (a[i] == L'"') {
+      out.append(slashes * 2 + 1, L'\\');
+      out.push_back(L'"');
+    } else {
+      out.append(slashes, L'\\');
+      out.push_back(a[i]);
+    }
+  }
+  out.push_back(L'"');
+  return out;
+}
+
+std::wstring env_var(const wchar_t *name) {
+  const DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
+  if (n == 0)
+    return {};
+  std::wstring v(n, L'\0');
+  const DWORD got = GetEnvironmentVariableW(name, v.data(), n);
+  v.resize(got);
+  return v;
+}
+
+void close_handle(HANDLE &h) {
+  if (h && h != INVALID_HANDLE_VALUE)
+    CloseHandle(h);
+  h = nullptr;
+}
+
+bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::path &cwd,
+           std::string &err) {
+  SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
+  HANDLE child_in = nullptr, shell_out = nullptr, shell_in = nullptr, child_out = nullptr,
+         shell_log = nullptr, child_log = nullptr, nul = nullptr, job = nullptr;
+  const auto cleanup = [&] {
+    for (HANDLE *h :
+         {&child_in, &shell_out, &shell_in, &child_out, &shell_log, &child_log, &nul, &job})
+      close_handle(*h);
+  };
+  if (!CreatePipe(&child_in, &shell_out, &sa, 0) || !CreatePipe(&shell_in, &child_out, &sa, 0) ||
+      !CreatePipe(&shell_log, &child_log, &sa, 0)) {
+    err = "ari-sandbox could not be started: its pipes: " + win_error(GetLastError());
+    cleanup();
+    return false;
+  }
+  nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0,
+                    nullptr);
+  if (nul == INVALID_HANDLE_VALUE) {
+    nul = nullptr;
+    err = "ari-sandbox could not be started: NUL: " + win_error(GetLastError());
+    cleanup();
+    return false;
+  }
+  // The job: it dies when the shell's handle closes (the shell exits, whatever way), and an
+  // unhandled exception ends it at once, with no error report to wait on.
+  job = CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+  li.BasicLimitInformation.LimitFlags =
+      JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+  if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li))) {
+    err = "ari-sandbox could not be started: its job object: " + win_error(GetLastError());
+    cleanup();
+    return false;
+  }
+  // Only its own ends are inheritable, and only these are handed to it.
+  HANDLE handles[] = {child_in, child_out, child_log, nul};
+  for (HANDLE h : handles)
+    SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+  SIZE_T attr_size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+  std::vector<unsigned char> attr_buf(attr_size);
+  auto *attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+  if (!InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) ||
+      !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles,
+                                 sizeof(handles), nullptr, nullptr)) {
+    err = "ari-sandbox could not be started: " + win_error(GetLastError());
+    cleanup();
+    return false;
+  }
+  STARTUPINFOEXW si{};
+  si.StartupInfo.cb = sizeof(si);
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdInput = nul;
+  si.StartupInfo.hStdOutput = child_log;
+  si.StartupInfo.hStdError = child_log;
+  si.lpAttributeList = attrs;
+  const auto handle_arg = [](HANDLE h) {
+    return std::to_wstring(static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(h)));
+  };
+  std::wstring cmd = quote_arg(binary.wstring()) + L" --in " + handle_arg(child_in) + L" --out " +
+                     handle_arg(child_out) + L" --slot " + std::to_wstring(p.slot) + L" --app " +
+                     quote_arg(widen(p.app));
+  for (const std::string &a : p.opt.extra_args)
+    cmd += L" " + quote_arg(widen(a));
+  // An empty environment but for what its loader needs: SystemRoot, and PATH, where libcvc's own
+  // DLLs are found when they are not beside it (a build tree, a deps prefix). Sorted, as Windows
+  // keeps a block.
+  std::wstring env;
+  for (const wchar_t *name : {L"PATH", L"SystemRoot"}) {
+    const std::wstring v = env_var(name);
+    if (!v.empty())
+      env += std::wstring(name) + L"=" + v + L'\0';
+  }
+  env += L'\0';
+  PROCESS_INFORMATION pi{};
+  const DWORD flags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW |
+                      EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+  const std::wstring dir = cwd.wstring();
+  const BOOL ok =
+      CreateProcessW(binary.wstring().c_str(), cmd.data(), nullptr, nullptr, TRUE, flags,
+                     env.data(), dir.empty() ? nullptr : dir.c_str(), &si.StartupInfo, &pi);
+  const DWORD create_error = ok ? 0 : GetLastError();
+  DeleteProcThreadAttributeList(attrs);
+  for (HANDLE *h : {&child_in, &child_out, &child_log, &nul})
+    close_handle(*h);
+  if (!ok) {
+    err = "ari-sandbox could not be started: " + win_error(create_error);
+    cleanup();
+    return false;
+  }
+  if (!AssignProcessToJobObject(job, pi.hProcess)) {
+    err = "ari-sandbox could not be started: its job object: " + win_error(GetLastError());
+    TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    cleanup();
+    return false;
+  }
+  ResumeThread(pi.hThread);
+  CloseHandle(pi.hThread);
+  std::lock_guard<std::mutex> l(p.mu);
+  p.process = pi.hProcess;
+  p.job = job;
+  p.to_child = shell_out;
+  p.from_child = shell_in;
+  p.log_pipe = shell_log;
+  p.os_pid = static_cast<long long>(pi.dwProcessId);
+  p.spawned = true;
+  job = shell_out = shell_in = shell_log = nullptr; // now the process's
+  return true;
+}
+
+long read_some(HANDLE h, char *buf, std::size_t n) {
+  DWORD got = 0;
+  if (!ReadFile(h, buf, static_cast<DWORD>(n), &got, nullptr))
+    return -1;
+  return static_cast<long>(got);
+}
+
+bool write_all(HANDLE h, const std::string &s) {
+  std::size_t at = 0;
+  while (at < s.size()) {
+    DWORD put = 0;
+    const DWORD want = static_cast<DWORD>(std::min<std::size_t>(s.size() - at, 1u << 20));
+    if (!WriteFile(h, s.data() + at, want, &put, nullptr))
+      return false;
+    at += put;
+  }
+  return true;
+}
+
+void os_kill(Proc &p) {
+  if (p.job)
+    TerminateJobObject(p.job, 1);
+  if (p.process)
+    TerminateProcess(p.process, 1);
+}
+
+// The reason, once it has exited; "" while it runs.
+bool os_exited(Proc &p, std::string &why) {
+  if (!p.process || WaitForSingleObject(p.process, 0) != WAIT_OBJECT_0)
+    return false;
+  DWORD code = 0;
+  GetExitCodeProcess(p.process, &code);
+  if ((code & 0xF0000000u) == 0xC0000000u) {
+    const char *name = code == 0xC0000005u   ? ", access violation"
+                       : code == 0xC0000409u ? ", fail fast"
+                       : code == 0xC00000FDu ? ", stack overflow"
+                       : code == 0xC0000135u ? ", a DLL was not found"
+                       : code == 0xC0000142u ? ", a DLL failed to initialise"
+                       : code == 0xC000001Du ? ", illegal instruction"
+                       : code == 0xC0000094u ? ", integer division by zero"
+                       : code == 0xC0000017u ? ", out of memory"
+                                             : "";
+    char hex[16];
+    std::snprintf(hex, sizeof(hex), "0x%08lX", static_cast<unsigned long>(code));
+    why = std::string("it crashed (") + hex + name + ")";
+  } else {
+    why = "it exited (code " + std::to_string(code) + ")";
+  }
+  return true;
+}
+
+void unblock_threads(Proc &p) {
+  const std::pair<std::thread *, std::atomic<bool> *> threads[] = {
+      {&p.reader, &p.reader_done}, {&p.writer, &p.writer_done}, {&p.logger, &p.logger_done}};
+  for (int tries = 0; tries < 200; ++tries) {
+    bool all = true;
+    for (const auto &[t, done] : threads)
+      if (t->joinable() && !done->load()) {
+        all = false;
+        if (tries >= 10)
+          CancelSynchronousIo(static_cast<HANDLE>(t->native_handle()));
+      }
+    if (all)
+      return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
+void os_close(Proc &p) {
+  for (HANDLE *h : {&p.to_child, &p.from_child, &p.log_pipe, &p.process, &p.job})
+    close_handle(*h);
+}
+
+#elif !defined(__EMSCRIPTEN__)
+
+// An fd at 10 or above, close-on-exec (the old one closed), so the child's dup2 onto 0-3 always
+// moves it and clears that flag.
+int high_fd(int fd) {
+  if (fd < 0)
+    return fd;
+  const int moved = fcntl(fd, F_DUPFD_CLOEXEC, 10);
+  ::close(fd);
+  return moved;
+}
+
+void set_cloexec(int fd) {
+  if (fd >= 0)
+    fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
+}
+
+const char *signal_name(int s) {
+  switch (s) {
+  case SIGSEGV:
+    return "SIGSEGV";
+  case SIGABRT:
+    return "SIGABRT";
+  case SIGBUS:
+    return "SIGBUS";
+  case SIGILL:
+    return "SIGILL";
+  case SIGFPE:
+    return "SIGFPE";
+  case SIGKILL:
+    return "SIGKILL";
+  case SIGTERM:
+    return "SIGTERM";
+  case SIGTRAP:
+    return "SIGTRAP";
+#ifdef SIGSYS
+  case SIGSYS:
+    return "SIGSYS";
+#endif
+  default:
+    return "";
+  }
+}
+
+bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::path &cwd,
+           std::string &err) {
+  if (access(binary.c_str(), X_OK) != 0) {
+    err = "ari-sandbox could not be started: " + binary.string() + ": " + std::strerror(errno);
+    return false;
+  }
+  int sv[2] = {-1, -1}, lp[2] = {-1, -1};
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+    err = std::string("ari-sandbox could not be started: its pipe: ") + std::strerror(errno);
+    return false;
+  }
+  if (pipe(lp) != 0) {
+    err = std::string("ari-sandbox could not be started: its log pipe: ") + std::strerror(errno);
+    ::close(sv[0]);
+    ::close(sv[1]);
+    return false;
+  }
+  int nul = open("/dev/null", O_RDWR);
+  set_cloexec(sv[0]);
+  set_cloexec(lp[0]);
+  const int child_sock = high_fd(sv[1]), child_log = high_fd(lp[1]);
+  nul = high_fd(nul);
+#if defined(__APPLE__)
+  int one = 1;
+  setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  // Everything the child needs, made before the fork: after it, only async-signal-safe calls.
+  std::vector<std::string> args = {binary.string(),        "--fd",  "3",  "--slot",
+                                   std::to_string(p.slot), "--app", p.app};
+  args.insert(args.end(), p.opt.extra_args.begin(), p.opt.extra_args.end());
+  std::vector<char *> argv;
+  for (std::string &a : args)
+    argv.push_back(a.data());
+  argv.push_back(nullptr);
+  // An empty environment, but for where the loader finds libcvc's libraries when it is told.
+  std::vector<std::string> envs;
+  for (const char *name : {"LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"})
+    if (const char *v = std::getenv(name); v && *v)
+      envs.push_back(std::string(name) + "=" + v);
+  std::vector<char *> envp;
+  for (std::string &e : envs)
+    envp.push_back(e.data());
+  envp.push_back(nullptr);
+  const std::string dir = cwd.string();
+  long max_fd = sysconf(_SC_OPEN_MAX);
+  if (max_fd < 0 || max_fd > 65536)
+    max_fd = 65536;
+  const pid_t parent = getpid();
+  const pid_t pid = fork();
+  if (pid == 0) {
+#if defined(__linux__)
+    // It dies with the thread that forked it, the launcher's own, which lives as long as the shell.
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (getppid() != parent)
+      _exit(127);
+#else
+    (void)parent;
+#endif
+    setsid(); // a session of its own: a Ctrl-C at the terminal reaches the shell alone
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, nullptr);
+    dup2(nul, 0);
+    dup2(child_log, 1);
+    dup2(child_log, 2);
+    dup2(child_sock, 3);
+    bool closed = false;
+#if defined(__linux__) && defined(SYS_close_range)
+    closed = syscall(SYS_close_range, 4u, ~0u, 0u) == 0;
+#endif
+    if (!closed)
+      for (long fd = 4; fd < max_fd; ++fd)
+        ::close(static_cast<int>(fd));
+    if (!dir.empty() && chdir(dir.c_str()) != 0)
+      _exit(127);
+    execve(argv[0], argv.data(), envp.data());
+    _exit(127);
+  }
+  const int fork_errno = errno;
+  ::close(child_sock);
+  ::close(child_log);
+  if (nul >= 0)
+    ::close(nul);
+  if (pid < 0) {
+    err = std::string("ari-sandbox could not be started: ") + std::strerror(fork_errno);
+    ::close(sv[0]);
+    ::close(lp[0]);
+    return false;
+  }
+  std::lock_guard<std::mutex> l(p.mu);
+  p.pid = pid;
+  p.sock = sv[0];
+  p.log_fd = lp[0];
+  p.os_pid = pid;
+  p.spawned = true;
+  return true;
+}
+
+long read_some(int fd, char *buf, std::size_t n) {
+  for (;;) {
+    const ssize_t got = ::read(fd, buf, n);
+    if (got < 0 && errno == EINTR)
+      continue;
+    return static_cast<long>(got);
+  }
+}
+
+bool write_all(int fd, const std::string &s) {
+  std::size_t at = 0;
+  while (at < s.size()) {
+#if defined(MSG_NOSIGNAL)
+    const ssize_t put = ::send(fd, s.data() + at, s.size() - at, MSG_NOSIGNAL);
+#else
+    const ssize_t put = ::send(fd, s.data() + at, s.size() - at, 0);
+#endif
+    if (put < 0) {
+      if (errno == EINTR)
+        continue;
+      return false;
+    }
+    at += static_cast<std::size_t>(put);
+  }
+  return true;
+}
+
+void os_kill(Proc &p) {
+  if (p.pid > 0) {
+    ::kill(-p.pid, SIGKILL); // its process group (setsid made it the leader)...
+    ::kill(p.pid, SIGKILL);  // ... and itself, should it not have got that far
+  }
+}
+
+bool os_exited(Proc &p, std::string &why) {
+  if (p.pid <= 0)
+    return false;
+  if (!p.waited) {
+    int st = 0;
+    const pid_t r = waitpid(p.pid, &st, WNOHANG);
+    if (r != p.pid)
+      return false;
+    p.waited = true;
+    p.wait_status = st;
+  }
+  const int st = p.wait_status;
+  if (WIFEXITED(st)) {
+    why = "it exited (code " + std::to_string(WEXITSTATUS(st)) + ")";
+  } else if (WIFSIGNALED(st)) {
+    const int s = WTERMSIG(st);
+    const std::string name = signal_name(s);
+    const bool killed = s == SIGKILL || s == SIGTERM;
+    why = std::string(killed ? "it was killed (signal " : "it crashed (signal ") +
+          std::to_string(s) + (name.empty() ? "" : ", " + name) + ")";
+  } else {
+    why = "it stopped";
+  }
+  return true;
+}
+
+void unblock_threads(Proc &p) {
+  if (p.sock >= 0)
+    shutdown(p.sock, SHUT_RDWR);
+  p.logger_stop = true;
+}
+
+void os_close(Proc &p) {
+  for (int *fd : {&p.sock, &p.log_fd})
+    if (*fd >= 0) {
+      ::close(*fd);
+      *fd = -1;
+    }
+}
+#endif
+
+#if !defined(__EMSCRIPTEN__)
+void reader_loop(std::shared_ptr<Proc> p) {
+  std::string buf;
+  std::vector<char> tmp(64 * 1024);
+  for (;;) {
+#if defined(_WIN32)
+    const long n = read_some(p->from_child, tmp.data(), tmp.size());
+#else
+    const long n = read_some(p->sock, tmp.data(), tmp.size());
+#endif
+    if (n <= 0)
+      break;
+    buf.append(tmp.data(), static_cast<std::size_t>(n));
+    std::vector<se::value_t> msgs;
+    try {
+      take_sandbox_frames(buf, msgs);
+    } catch (const std::exception &e) {
+      {
+        std::lock_guard<std::mutex> l(p->mu);
+        p->ask_kill(std::string("killed: it sent ") + e.what());
+      }
+      p->wake();
+      break;
+    }
+    for (const se::value_t &m : msgs)
+      p->on_message(m);
+  }
+  {
+    std::lock_guard<std::mutex> l(p->mu);
+    if (!p->eof) {
+      p->eof = true;
+      p->eof_at = sclock::now();
+    }
+  }
+  p->reader_done = true;
+  p->wake();
+}
+
+void writer_loop(std::shared_ptr<Proc> p) {
+  for (;;) {
+    std::string frame;
+    {
+      std::unique_lock<std::mutex> l(p->mu);
+      p->wcv.wait(l, [&] { return p->writer_stop || !p->queue.empty(); });
+      if (p->writer_stop)
+        break;
+      frame = std::move(p->queue.front());
+      p->queue.pop_front();
+    }
+#if defined(_WIN32)
+    const bool ok = write_all(p->to_child, frame);
+#else
+    const bool ok = write_all(p->sock, frame);
+#endif
+    {
+      std::lock_guard<std::mutex> l(p->mu);
+      p->queued -= std::min(p->queued, frame.size());
+    }
+    if (!ok)
+      break; // its pipe is gone; its exit says why
+  }
+  p->writer_done = true;
+}
+
+void logger_loop(std::shared_ptr<Proc> p) {
+  std::string partial;
+  std::vector<char> tmp(4096);
+  constexpr std::size_t kLineMax = 4096;
+  for (;;) {
+#if defined(_WIN32)
+    const long n = read_some(p->log_pipe, tmp.data(), tmp.size());
+#else
+    pollfd pf{p->log_fd, POLLIN, 0};
+    const int r = poll(&pf, 1, 100);
+    if (r == 0) {
+      if (p->logger_stop)
+        break;
+      continue;
+    }
+    if (r < 0 && errno == EINTR)
+      continue;
+    const long n = r < 0 ? -1 : read_some(p->log_fd, tmp.data(), tmp.size());
+#endif
+    if (n <= 0)
+      break;
+    partial.append(tmp.data(), static_cast<std::size_t>(n));
+    std::size_t at = 0;
+    for (std::size_t nl; (nl = partial.find('\n', at)) != std::string::npos; at = nl + 1)
+      p->add_log_line(partial.substr(at, std::min(nl - at, kLineMax)));
+    partial.erase(0, at);
+    if (partial.size() > kLineMax) {
+      p->add_log_line(partial.substr(0, kLineMax));
+      partial.clear();
+    }
+  }
+  if (!partial.empty())
+    p->add_log_line(partial);
+  p->logger_done = true;
+}
+#endif
+} // namespace
+
+// ---- the launcher ------------------------------------------------------------------------
+
+struct SandboxLauncher::Impl {
+  SandboxOptions opt;
+  std::atomic<int> max{kSandboxMaxDefault};
+  std::shared_ptr<Waker> waker = std::make_shared<Waker>();
+
+  mutable std::mutex mu;
+  std::condition_variable cv;
+  bool woken = false;
+  bool quit = false;
+  std::vector<std::shared_ptr<Proc>> live;     // started, not reaped
+  std::vector<std::shared_ptr<Proc>> to_spawn; // for the thread
+  std::vector<bool> slots = std::vector<bool>(kSandboxSlotsMax + 1, false);
+  std::filesystem::path cwd; // an empty directory of its own, made at the first start
+  std::thread thread;
+#if defined(_WIN32)
+  HANDLE event = nullptr;
+#endif
+
+  void wake() {
+#if defined(_WIN32)
+    if (event)
+      SetEvent(event);
+#else
+    {
+      std::lock_guard<std::mutex> l(mu);
+      woken = true;
+    }
+    cv.notify_all();
+#endif
+  }
+  void run();
+  void start_one(const std::shared_ptr<Proc> &p);
+  void reap(const std::shared_ptr<Proc> &p, const std::string &exit_why);
+  // One process's checks; the time of its next deadline lowers `next`.
+  void step(const std::shared_ptr<Proc> &p, sclock::time_point now, sclock::time_point &next);
+  void make_cwd();
+};
+
+void SandboxLauncher::Impl::make_cwd() {
+  if (!cwd.empty())
+    return;
+  std::error_code ec;
+  const std::filesystem::path tmp = std::filesystem::temp_directory_path(ec);
+  if (ec)
+    return;
+  std::random_device rd;
+  for (int i = 0; i < 8; ++i) {
+    std::ostringstream name;
+    name << "cvc-sandbox-" << std::hex << rd() << rd();
+    const std::filesystem::path d = tmp / name.str();
+    if (std::filesystem::create_directory(d, ec) && !ec) {
+      cwd = d;
+      return;
+    }
+  }
+}
+
+void SandboxLauncher::Impl::start_one(const std::shared_ptr<Proc> &p) {
+  std::string err;
+  bool ok = false;
+#if defined(__EMSCRIPTEN__)
+  err = "this host cannot start processes";
+#else
+  const std::filesystem::path binary = opt.binary.empty() ? sandbox_binary() : opt.binary;
+  std::error_code ec;
+  if (binary.empty() || !std::filesystem::is_regular_file(binary, ec)) {
+    err = binary.empty() ? "ari-sandbox was not found next to the libcvc library"
+                         : "ari-sandbox was not found (" + binary.string() + ")";
+  } else {
+    make_cwd();
+    ok = spawn(*p, binary, cwd, err);
+  }
+  if (ok) {
+    p->reader = std::thread(reader_loop, p);
+    p->writer = std::thread(writer_loop, p);
+    p->logger = std::thread(logger_loop, p);
+  }
+#endif
+  if (!ok) {
+    {
+      std::lock_guard<std::mutex> l(p->mu);
+      p->state = SandboxState::stopped;
+      p->reason = err;
+      p->reaped = true;
+    }
+    p->cv.notify_all();
+  }
+}
+
+void SandboxLauncher::Impl::reap(const std::shared_ptr<Proc> &p, const std::string &exit_why) {
+  {
+    std::lock_guard<std::mutex> l(p->mu);
+    p->state = SandboxState::stopped;
+    if (!p->stop_reason.empty())
+      p->reason = p->stop_reason;
+    else if (p->closing)
+      p->reason = "closed";
+    else
+      p->reason = exit_why;
+    p->writer_stop = true;
+    p->responding = false;
+  }
+  p->wcv.notify_all();
+  p->cv.notify_all();
+#if !defined(__EMSCRIPTEN__)
+  unblock_threads(*p);
+  for (std::thread *t : {&p->reader, &p->writer, &p->logger})
+    if (t->joinable())
+      t->join();
+  std::lock_guard<std::mutex> l(p->mu);
+  os_close(*p);
+  p->queue.clear();
+  p->queued = 0;
+  p->reaped = true;
+#endif
+}
+
+void SandboxLauncher::Impl::step(const std::shared_ptr<Proc> &p, sclock::time_point now,
+                                 sclock::time_point &next) {
+#if defined(__EMSCRIPTEN__)
+  (void)p;
+  (void)now;
+  (void)next;
+#else
+  const auto later = [&](sclock::time_point t) { next = std::min(next, t); };
+  const auto secs = [](double s) {
+    return std::chrono::duration_cast<sclock::duration>(std::chrono::duration<double>(s));
+  };
+  std::string exit_why;
+  bool exited = false, kill_now = false, ping_now = false;
+  std::uint64_t seq = 0;
+  {
+    std::lock_guard<std::mutex> l(p->mu);
+    if (p->reaped || !p->spawned)
+      return;
+    exited = os_exited(*p, exit_why);
+    if (!exited) {
+      if (!p->killed) {
+        if (p->closing && now >= p->close_deadline) {
+          p->ask_kill("closed (killed after " + seconds_text(p->opt.close_grace) + ")");
+        } else if (p->state == SandboxState::starting &&
+                   now - p->started >= secs(p->opt.hello_timeout)) {
+          p->ask_kill("killed: it did not start (no Hello in " +
+                      seconds_text(p->opt.hello_timeout) + ")");
+        } else if (p->eof && now - p->eof_at >= std::chrono::seconds(1)) {
+          p->ask_kill("killed: it closed its pipe");
+        }
+        if (p->kill_asked) {
+          p->killed = true;
+          kill_now = true;
+        }
+      }
+      if (p->closing)
+        later(p->close_deadline);
+      if (p->state == SandboxState::starting)
+        later(p->started + secs(p->opt.hello_timeout));
+      if (p->eof || p->killed)
+        later(now + std::chrono::milliseconds(10)); // its exit comes next
+      if (p->state == SandboxState::running && !p->closing && !p->killed) {
+        if (now >= p->next_ping) {
+          seq = ++p->ping_seq;
+          ping_now = true;
+          if (!p->awaiting) {
+            p->awaiting = true;
+            p->awaiting_since = now;
+          }
+          p->next_ping = now + secs(p->opt.ping_interval);
+        }
+        later(p->next_ping);
+        if (p->awaiting) {
+          if (now - p->awaiting_since >= secs(p->opt.hang_after))
+            p->responding = false;
+          else
+            later(p->awaiting_since + secs(p->opt.hang_after));
+        }
+      }
+    }
+  }
+  if (exited) {
+    reap(p, exit_why);
+    return;
+  }
+  if (kill_now)
+    os_kill(*p);
+  if (ping_now)
+    p->enqueue(encode_sandbox_frame(se::make_dict(
+        {{"k", se::value_t("ping")}, {"seq", se::value_t(static_cast<std::int64_t>(seq))}})));
+#endif
+}
+
+void SandboxLauncher::Impl::run() {
+  bool closing_all = false;
+  for (;;) {
+    std::vector<std::shared_ptr<Proc>> spawn_now, all;
+    bool quitting = false;
+    {
+      std::lock_guard<std::mutex> l(mu);
+      spawn_now.swap(to_spawn);
+      quitting = quit;
+      woken = false;
+    }
+    for (const std::shared_ptr<Proc> &p : spawn_now)
+      start_one(p);
+    {
+      std::lock_guard<std::mutex> l(mu);
+      all = live;
+    }
+    if (quitting && !closing_all) { // the shell goes: each is closed, then killed
+      closing_all = true;
+      for (const std::shared_ptr<Proc> &p : all)
+        begin_close(*p);
+    }
+    const sclock::time_point now = sclock::now();
+    sclock::time_point next = now + std::chrono::seconds(1);
+    for (const std::shared_ptr<Proc> &p : all)
+      step(p, now, next);
+    {
+      std::lock_guard<std::mutex> l(mu);
+      for (auto it = live.begin(); it != live.end();) {
+        bool done = false;
+        {
+          std::lock_guard<std::mutex> pl((*it)->mu);
+          done = (*it)->reaped;
+        }
+        if (done) {
+          slots[static_cast<std::size_t>((*it)->slot)] = false;
+          it = live.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      if (quit && live.empty() && to_spawn.empty())
+        break;
+    }
+    const auto wait = std::max(sclock::duration::zero(), next - sclock::now());
+#if defined(_WIN32)
+    std::vector<HANDLE> hs = {event};
+    {
+      std::lock_guard<std::mutex> l(mu);
+      for (const std::shared_ptr<Proc> &p : live) {
+        std::lock_guard<std::mutex> pl(p->mu);
+        if (p->process && !p->reaped && hs.size() < MAXIMUM_WAIT_OBJECTS)
+          hs.push_back(p->process);
+      }
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(wait).count();
+    WaitForMultipleObjects(static_cast<DWORD>(hs.size()), hs.data(), FALSE,
+                           static_cast<DWORD>(std::min<long long>(ms + 1, 1000)));
+#else
+    std::unique_lock<std::mutex> l(mu);
+    cv.wait_for(l, wait, [&] { return woken; });
+#endif
+  }
+}
+
+SandboxLauncher::SandboxLauncher(SandboxOptions options) : m_(std::make_unique<Impl>()) {
+  m_->opt = std::move(options);
+  m_->max = std::clamp(m_->opt.max_processes, 0, kSandboxSlotsMax);
+#if defined(_WIN32)
+  m_->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+#endif
+  Impl *impl = m_.get();
+  {
+    std::lock_guard<std::mutex> l(m_->waker->m);
+    m_->waker->fn = [impl] { impl->wake(); };
+  }
+#if !defined(__EMSCRIPTEN__)
+  m_->thread = std::thread([impl] { impl->run(); });
+#endif
+}
+
+SandboxLauncher::~SandboxLauncher() {
+  {
+    std::lock_guard<std::mutex> l(m_->mu);
+    m_->quit = true;
+  }
+  m_->wake();
+  if (m_->thread.joinable())
+    m_->thread.join();
+  {
+    std::lock_guard<std::mutex> l(m_->waker->m);
+    m_->waker->fn = nullptr;
+  }
+  for (const std::shared_ptr<Proc> &p : m_->to_spawn) { // never started
+    std::lock_guard<std::mutex> l(p->mu);
+    p->state = SandboxState::stopped;
+    p->reason = "the shell closed";
+    p->reaped = true;
+  }
+#if defined(_WIN32)
+  if (m_->event)
+    CloseHandle(m_->event);
+#endif
+  if (!m_->cwd.empty()) {
+    std::error_code ec;
+    std::filesystem::remove_all(m_->cwd, ec);
+  }
+}
+
+std::shared_ptr<SandboxProcess> SandboxLauncher::start(const std::string &app, std::string *why) {
+#if defined(__EMSCRIPTEN__)
+  if (why)
+    *why = "this host cannot start processes";
+  return nullptr;
+#else
+  auto p = std::make_shared<Proc>();
+  p->app = app;
+  p->opt = m_->opt;
+  p->waker = m_->waker;
+  {
+    std::lock_guard<std::mutex> l(m_->mu);
+    const int max = m_->max.load();
+    int slot = 0;
+    if (static_cast<int>(m_->live.size()) < max)
+      for (int s = 1; s <= kSandboxSlotsMax && slot == 0; ++s)
+        if (!m_->slots[static_cast<std::size_t>(s)])
+          slot = s;
+    if (slot == 0 || m_->quit) {
+      if (why)
+        *why = m_->quit ? std::string("the shell is closing")
+                        : "the shell already runs " + std::to_string(max) + " sandbox process" +
+                              (max == 1 ? "" : "es") + ", its limit (Settings)";
+      return nullptr;
+    }
+    m_->slots[static_cast<std::size_t>(slot)] = true;
+    p->slot = slot;
+    p->started = sclock::now();
+    m_->live.push_back(p);
+    m_->to_spawn.push_back(p);
+  }
+  m_->wake();
+  return std::shared_ptr<SandboxProcess>(new SandboxProcess(p));
+#endif
+}
+
+int SandboxLauncher::live() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return static_cast<int>(m_->live.size());
+}
+
+int SandboxLauncher::max_processes() const { return m_->max.load(); }
+
+void SandboxLauncher::set_max_processes(int n) { m_->max = std::clamp(n, 0, kSandboxSlotsMax); }
+
+const SandboxOptions &SandboxLauncher::options() const { return m_->opt; }
+
+} // namespace cvc::ariadne

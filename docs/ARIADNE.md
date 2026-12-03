@@ -2312,20 +2312,29 @@ archetype on a share of its lots, the one that fits the lot (or the lot and its 
 real size, its front on the setback line, and builds the procedural massing elsewhere; the scatter's
 trees become tree archetypes where their biome holds, and stay L-system trees elsewhere. The
 built-ins are `temperate_town` (brick shops, brownstones and offices; oaks inland), `coastal_town`
-(the same streets; palms along the coast, oaks inland) and `tropical` (palms everywhere but steep
-ground); a host adds its own with `register_world_theme`, or reads one from JSON
-(`world_theme_from_json`). Every draw is keyed on its spot, so the same params, theme and installed
-assets make the same world.
+(the same streets; palms along the coast, oaks inland), `tropical` (palms everywhere but steep
+ground) and `port_town` (container yards on the lots within 80 m of the sea or a lake: shipping
+containers in rows, stacked up to three high, on a concrete pad; the coastal town behind); a host
+adds its own with `register_world_theme`, or reads one from JSON (`world_theme_from_json`). A
+building archetype may keep to the water's edge (`max_water_m`, to the sea or a lake, not a pond)
+and fill its lot as a `yard` of its model (`layout`, `max_stack`). `theme: none` (the Terrain Lab panel's first Theme) is no theme. Every draw is keyed
+on its spot, so the same params, theme and available assets make the same world.
 
 An asset is a glb and its coarser LODs beside it, described by `<name>.asset.json` (schema
 `cvc-model-asset/1`, [`model_assets.h`](../inc/cvc/world/model_assets.h)), as the cy-pca
 `building-*`, `tree-*` and `prop-*` cvcpkg packages install them to `share/cvc-scenes/shared/`. The
 app's catalog (`model_catalog_of`) finds them there under the cvcpkg prefix (`CVCPKG_PREFIX`,
-`CVC_PREFIX`), the nav bundle's `shared/`, and `CVC_MODEL_PATH`; a theme whose assets are not
-installed builds as if it named none of them. The renderer draws each placed copy as a LOD ladder
+`CVC_PREFIX`), the nav bundle's `shared/`, and `CVC_MODEL_PATH`. Each archetype also names the
+package its asset ships in (`package`); the GL host fetches a theme's packages that are not
+installed through the data store ([`world_model_packages.h`](../inc/cvc/ariadne/world_model_packages.h)),
+as a `cvcpkg://` data entry is fetched: natively the full package (with the network on,
+`--net-allow https://cvcpkg.org`), in a browser its `-web` edition (the coarser LODs only). The
+first world is made from what is installed while the fetch runs, and the world regenerates once
+when any arrive; an asset that is neither installed nor fetched is left out, as if the theme did
+not name it. The renderer draws each placed copy as a LOD ladder
 of the asset's rungs (their switch distances from each rung's `world_error_m`), all copies sharing
 one set of buffers and textures, so only the copies near the camera draw at full resolution. The
-model buildings collide as boxes; the trees are drawn only. A world's bundle carries its models in
+model buildings and a yard's containers collide as boxes; the trees are drawn only. A world's bundle carries its models in
 `models.json`. An edit to a `world.*` key then waits (`world.pending` is 1) until
 Regenerate (`world.request: regenerate`) or Randomize, so several settings change in one rebuild;
 `world.auto` (the node's `auto_regenerate`) rebuilds after every edit instead. Every rebuild and
@@ -7556,6 +7565,7 @@ root:
     catalog: { bind: shell.catalog_uris }   # the documents that run as the local principal
     in_background: { bind: shell.settings.hold_background }   # run, hold, or a key holding one
     opening: { bind: shell.settings.opening }   # how a document from a file or a link opens (below)
+    processes: { bind: shell.settings.processes }   # ... and whether in a process of its own (below)
 ```
 
 Each child of the key is an entry:
@@ -7747,6 +7757,37 @@ opening.trusted.<i>.publisher, .key, .asks, .name   the publishers the user alwa
   first line of its application menu.
 - A catalog (`local`) document never shows a sheet or a badge, and a slot without `opening:` opens
   every document at once, as before.
+
+**In a process of its own** ([ARIADNE_SHELL_SH17.md](roadmap/ARIADNE_SHELL_SH17.md) 4.2, 4.8,
+SH17a). A slot with `processes:` and `own` on starts an OS process of its own, `ari-sandbox`, for
+each top-level document whose principal is `file:` or `remote:`. The shell finds the binary next to
+the libcvc library it loaded (or in `../bin` beside it), never on `PATH`. As with `opening:`, the
+literal fields are the defaults for the leaves its `bind:` subtree does not hold, read each time one
+opens:
+
+```
+processes.own    1: such a document runs with a process of its own (off by default)
+processes.max    the most such processes at once (16); past it, a document is refused, naming it
+```
+
+- **Opening.** The entry is `starting` until its process has started and answered: nothing of the
+  document runs before then, its `init:` included. A process that fails to start, or stops before
+  it answers, stops the entry (`stopped`, its `error` the reason): it is never opened in the
+  shell's process instead.
+- **Running.** The application runs only while its process does. If the process crashes or exits,
+  the application stops as Quit stops it: its programs, windows, menus and tray icons go and its
+  state stays. Its entry is `stopped`, with the reason (`it crashed (signal 11, SIGSEGV)`,
+  `it exited (code 3)`, `killed: it stopped reading its pipe (more than 4 MiB waiting)`), and the
+  feed says *&lt;name&gt; stopped: &lt;reason&gt;*. Nothing restarts it by itself. Opening it again
+  (Windows > Applications, or that notice's click) starts another process, and it runs once that
+  process answers. A process that answers no ping for 5 s posts *&lt;name&gt; is not responding*.
+- **Quit, Close and the shell's end.** Quit and Close end the process: `close`, then a kill
+  500 ms later. When the shell exits, however it exits, its processes die with it.
+- **Its output.** The process's stdout and stderr go to its own log in the shell, at most 100 lines
+  a second. They never reach the terminal, so `ari`'s screen stays whole.
+- In this phase the process is not yet confined by the OS (SH17e), and the document's programs
+  still run in the shell's process (SH17c moves them). What it gives today is the process's life:
+  start, Hello, ping, close, crash and hang detection, and the limit.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one
