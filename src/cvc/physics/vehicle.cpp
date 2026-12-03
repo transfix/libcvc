@@ -107,10 +107,8 @@ vehicle_desc vehicle_desc::humvee() {
   // 1.92 hubs).
   a.suspension_min = 0.2;
   a.suspension_max = 0.5;
-  a.suspension_frequency = 1.3; // [est]
-  // [est] Well damped: at a 0.5 damping ratio a fleet's Humvees went on pitching and bouncing
-  // after each bump (nav_fleet_swarm).
-  a.suspension_damping = 0.7;
+  a.suspension_frequency = 1.3;    // [est]
+  a.suspension_damping = 0.5;      // [est]
   a.anti_roll_stiffness = 15000.0; // [est]
   axle_desc front = a, rear = a;
   front.x = 1.65; // [AMG] 3.30 m wheelbase
