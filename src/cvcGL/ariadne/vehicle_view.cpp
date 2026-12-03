@@ -17,7 +17,6 @@
 #include <array>
 #include <cctype>
 #include <cmath>
-#include <limits>
 #include <cvc/ariadne/bind.h>   // resolve_bind, read_or
 #include <cvc/ariadne/data.h>   // a data look's package
 #include <cvc/ariadne/loader.h> // parse_value: a parted look's rig file
@@ -43,6 +42,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -920,8 +920,8 @@ parted_wheel_poses(const std::vector<drawn_wheel> &wheels,
     const ari::entity_wheel *s = d.steers ? nearest(d, true) : nullptr;
     // Never above its arch: a suspension that travels further than the model's wheel well
     // leaves room for stops at the arch rather than showing through the body.
-    out.push_back(wheel_matrix(d.x, d.y, std::min(m ? m->z : d.rest_z, d.max_z),
-                               s ? s->steer : 0.0, m ? m->spin : 0.0));
+    out.push_back(wheel_matrix(d.x, d.y, std::min(m ? m->z : d.rest_z, d.max_z), s ? s->steer : 0.0,
+                               m ? m->spin : 0.0));
   }
   return out;
 }

@@ -82,10 +82,9 @@ void press_mesh_under_roads(cvc::height_field &hf, const cvc::geometry &roads, d
     return;
   const auto &pts = roads.const_points();
   const auto &tris = roads.const_tris();
-  static const double kAt[10][3] = {{1, 0, 0},       {0, 1, 0},       {0, 0, 1},
-                                    {1. / 3, 1. / 3, 1. / 3},
-                                    {.5, .5, 0},     {0, .5, .5},     {.5, 0, .5},
-                                    {.7, .15, .15},  {.15, .7, .15},  {.15, .15, .7}};
+  static const double kAt[10][3] = {
+      {1, 0, 0},   {0, 1, 0},   {0, 0, 1},      {1. / 3, 1. / 3, 1. / 3}, {.5, .5, 0},
+      {0, .5, .5}, {.5, 0, .5}, {.7, .15, .15}, {.15, .7, .15},           {.15, .15, .7}};
   for (int pass = 0; pass < 4; ++pass) {
     std::vector<float> h = hf.heights();
     std::vector<float> down(h.size(), 0.0f);
@@ -128,7 +127,6 @@ void press_mesh_under_roads(cvc::height_field &hf, const cvc::geometry &roads, d
     hf.set_heights(std::move(h));
   }
 }
-
 
 namespace lsys = cvc::lsys;
 using idx_t = cvc::geometry::index_t;
@@ -1497,8 +1495,8 @@ heightfield_params fbm_terrain_params(const generated_world_params &gp) {
   hp.lacunarity = 2.1;
   // No relief finer than the terrain mesh holds (two of its cells; its sample count as the
   // builder's mesh stage picks it): finer octaves only alias into a jitter at every sample.
-  const int n = std::max(129, std::min(std::max(129, gp.max_terrain_n),
-                                       int(std::lround(2.0 * half / gp.cell_m)) + 1));
+  const int n = std::max(
+      129, std::min(std::max(129, gp.max_terrain_n), int(std::lround(2.0 * half / gp.cell_m)) + 1));
   hp.min_wavelength_m = 2.0 * (2.0 * half / double(n - 1));
   hp.warp_m = 22.0;
   hp.warp_wavelength_m = half * 0.6;
@@ -2121,9 +2119,9 @@ struct world_builder::impl {
       const double bedMargin = std::max(1.0, 0.75 * dx); // the grade's flat margin past each edge
       // The bed stands kRoadBedRaise above the graded road, just under the road surface the roads
       // stage lifts kRoadLift over it, and eases back to the graded ground over a shoulder at
-      // least 3 m (a mesh cell and a half) wide. The mesh is what physics and the navigator drive on, so a vehicle rides at the
-      // road's surface, not the lift below it; and from the side the pavement's edge meets a bank
-      // of earth rather than standing on the ground like a slab.
+      // least 3 m (a mesh cell and a half) wide. The mesh is what physics and the navigator drive
+      // on, so a vehicle rides at the road's surface, not the lift below it; and from the side the
+      // pavement's edge meets a bank of earth rather than standing on the ground like a slab.
       const double shoulder = std::max(3.0, 1.5 * dx);
       const double reach = bedMargin + shoulder;
       double maxRoadWidth = 0.0;
@@ -2629,8 +2627,8 @@ void paintAprons(const generated_world &w, int T, std::vector<unsigned char> &im
         // A forecourt reaching over a bank into the water paints none of it: the texel keeps the
         // water's colour (paintRows).
         if (std::fabs(lx) <= hxT && std::fabs(ly) <= hyT &&
-            !(w.terrain && w.terrain->height(g.min_x + tx / sx, g.min_y + ty / sy) <
-                               w.params.water_level_m))
+            !(w.terrain &&
+              w.terrain->height(g.min_x + tx / sx, g.min_y + ty / sy) < w.params.water_level_m))
           put(tx, ty, pave);
       }
   }

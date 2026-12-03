@@ -21,19 +21,19 @@
 
 #include <chrono>                    // RealizedScene clock-drive wall-dt timestamp
 #include <cstdint>                   // RealizeOptions::lod_min_tris
-#include <limits>                    // drawn_wheel::max_z
 #include <cvc/ariadne/bind.h>        // SceneVisibilityBinding
 #include <cvc/ariadne/loader.h>      // LoadResult / CustomRequirement (verify_scene_customs)
 #include <cvc/ariadne/scene.h>       // SceneClock (RealizedScene holds the resolved clock by value)
 #include <cvc/ariadne/scene_world.h> // RealizedScene runs the scene's world (core libcvc)
-#include <cvc/ariadne/world_worker.h> // RealizedScene::world_worker (D3)
-#include <cvc/core/types.h>          // cvc::sdf_algorithm (sdf_volume_from_mesh)
-#include <cvc/core/world_clock.h>    // tick_scene returns the frame's world_clock::step_result
+#include <cvc/ariadne/world_worker.h>     // RealizedScene::world_worker (D3)
+#include <cvc/core/types.h>               // cvc::sdf_algorithm (sdf_volume_from_mesh)
+#include <cvc/core/world_clock.h>         // tick_scene returns the frame's world_clock::step_result
 #include <cvc/core/world_clock_binding.h> // RealizedScene drives the clock through a binding
 #include <cvc/gl/StageLighting.h>         // RealizedScene owns any StageLighting rigs
 #include <cvc/gl/physics_scene_binding.h> // RealizedScene draws its bodies through one
 #include <cvc/physics/world.h>            // RealizedScene::physics, the scene's world
 #include <functional>
+#include <limits> // drawn_wheel::max_z
 #include <map>
 #include <memory>
 #include <set>

@@ -89,8 +89,8 @@ vehicle_desc vehicle_desc::humvee() {
   d.cabin_half_extents = {1.56, 0.95, 0.205};
   d.cabin_center = {-0.60, 0.0, 0.655};
   // [model] Under the box (0.45 m below the origin) down to 0.63 m below it: 0.39 m over level
-  // ground at rest (the [AMG] ground clearance is 16 in, 0.41 m), between the bumpers and inside the
-  // wheels.
+  // ground at rest (the [AMG] ground clearance is 16 in, 0.41 m), between the bumpers and inside
+  // the wheels.
   d.underbody_half_extents = {2.30, 0.80, 0.09};
   d.underbody_center = {0.0, 0.0, -0.54};
   d.mass = 2676.0; // [AMG] curb weight; the GVW is 4672 kg (1996 kg payload)

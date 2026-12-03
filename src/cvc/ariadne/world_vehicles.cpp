@@ -621,8 +621,7 @@ double ride_height(const ph::vehicle_desc &d, const std::string &plant) {
   for (const ph::axle_desc &a : d.axles) {
     const double w = kTwoPi * a.suspension_frequency;
     const double sag = w > 0.0 ? kG / (w * w) : 0.0;
-    const double length =
-        std::clamp(a.suspension_max - sag, a.suspension_min, a.suspension_max);
+    const double length = std::clamp(a.suspension_max - sag, a.suspension_min, a.suspension_max);
     h += -a.z + length + a.wheel_radius;
   }
   return h / static_cast<double>(d.axles.size());
