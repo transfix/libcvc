@@ -77,6 +77,11 @@ add_executable(ariadne_sandbox_test ariadne_sandbox_test.cpp)
 if(NOT EMSCRIPTEN)
   add_executable(net_engine_test net_engine_test.cpp)
 endif()
+# docs/roadmap/ARIADNE_SHELL_SH17.md SH17a: a sandboxed application's own process (ari-sandbox and
+# its launcher). It starts processes, so native only.
+if(NOT EMSCRIPTEN)
+  add_executable(ariadne_sandbox_process_test ariadne_sandbox_process_test.cpp)
+endif()
 add_executable(uri_http_cache_test uri_http_cache_test.cpp)
 add_executable(state_test state_test.cpp)
 add_executable(state_lifetime_stress_test state_lifetime_stress_test.cpp)
@@ -820,6 +825,9 @@ endif()
 if(TARGET net_engine_test)
   list(APPEND TEST_TARGETS net_engine_test)
 endif()
+if(TARGET ariadne_sandbox_process_test)
+  list(APPEND TEST_TARGETS ariadne_sandbox_process_test)
+endif()
 if(TARGET state_exec_bench)
   list(APPEND TEST_TARGETS state_exec_bench)
 endif()
@@ -1209,6 +1217,14 @@ target_link_libraries(net_policy_test
     GTest::gtest
     GTest::gtest_main
 )
+
+if(TARGET ariadne_sandbox_process_test)
+  # Its own main (gtest_main left out): run with --sh17-helper it is the tests' stand-in shell.
+  target_link_libraries(ariadne_sandbox_process_test PRIVATE cvc GTest::gtest)
+  target_compile_features(ariadne_sandbox_process_test PRIVATE cxx_std_20)
+  # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it.
+  add_dependencies(ariadne_sandbox_process_test ari-sandbox ari-sandbox-test)
+endif()
 
 if(TARGET net_engine_test)
   target_link_libraries(net_engine_test
@@ -3548,6 +3564,10 @@ cvc_discover_tests(ariadne_aria_test)
 cvc_discover_tests(ariadne_doc_link_test)
 cvc_discover_tests(ariadne_opening_test)
 cvc_discover_tests(ariadne_sandbox_test)
+if(TARGET ariadne_sandbox_process_test)
+  # 16 processes at once in The17thIsRefusedNamingTheLimit, each loading libcvc.
+  cvc_discover_tests(ariadne_sandbox_process_test PROPERTIES TIMEOUT 600)
+endif()
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the
   # limit): seconds in a Release build, longer in Debug or under a sanitizer.
