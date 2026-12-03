@@ -253,6 +253,19 @@ std::string channel_arg(std::span<const se::value_t> args, std::size_t index) {
 
 } // namespace
 
+void seed_client_state(cvc::app &app, const std::string &prefix, const client_seed &seed) {
+  seed_state(app, prefix,
+             {{"conf.room", seed.room},
+              {"conf.self", seed.self},
+              {"cam_synthetic", seed.synthetic_cam ? "1" : "0"},
+              {"self.pid", seed.pid},
+              {"peer.count", "0"},
+              {"cam.want_device", ""},
+              {"mic.want_device", ""},
+              {"cam.cur_device", ""},
+              {"mic.cur_device", ""}});
+}
+
 // -------- the room model (reusable free functions; the verbs wrap these) --------
 
 std::string room_participant_path(const std::string &room_id, const std::string &pid) {

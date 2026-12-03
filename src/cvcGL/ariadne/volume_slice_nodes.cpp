@@ -230,7 +230,8 @@ std::shared_ptr<GraphicsNode> realize_volume_slice(SceneGraph &sg, const ari::Sc
   try {
     if (!n.source_file.empty() && region != "false") {
       // A relative path is the document's, else the working directory's, as load_node_volume's.
-      const ari::ResolvedFile f = ari::resolve_node_file(app, n.source_file, n.base_dir);
+      const ari::ResolvedFile f =
+          ari::resolve_node_file(app, n.source_file, n.base_dir, n.sandbox != nullptr);
       if (!f.ok) {
         warn(warnings, "ari: scene node '" + n.id + "': " + f.error);
         return nullptr;

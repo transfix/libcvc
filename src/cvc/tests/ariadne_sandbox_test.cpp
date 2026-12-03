@@ -4,24 +4,38 @@
 // shell's Runtime records one for each mounts: entry; the mount tests open real entries.
 
 #include <algorithm>
+#include <atomic>
+#include <boost/make_shared.hpp> // an image reader, as image_handlers() holds one
 #include <cctype>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/data.h> // register_data_generator: a made dataset
 #include <cvc/ariadne/media.h>
+#include <cvc/ariadne/media_player.h> // make_browser_player: arigl-web's video, its checks
+#include <cvc/ariadne/mount_scene.h>  // a mount's scene, as the realizer reads it
 #include <cvc/ariadne/net_host.h> // enable_net: the network verbs, sandboxed
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
+#include <cvc/ariadne/scene_geometry.h> // read_scene_node_geometry: a scene's model, read
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
-#include <cvc/net/http_client.h> // have_http_backend
+#include <cvc/image/image.h>
+#include <cvc/image/image_encode.h> // encode_png: a texture's bytes
+#include <cvc/model/model.h>
+#include <cvc/model/model_file_io.h> // read_model_from_memory: a .glb's textures
+#include <cvc/net/http_client.h>     // have_http_backend; a redirect, from a fake transport
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h> // list_processes: a box's live processes
+#include <cvc/utility/archive.h>                  // pack_zip: an archive named as a model
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <list>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,8 +45,10 @@ namespace {
 namespace fs = std::filesystem;
 using namespace cvc::ariadne;
 
-// A backend that draws nothing: the mounts reconcile as the tree is walked.
+// A backend that draws nothing: the mounts reconcile as the tree is walked. It keeps the last value
+// each bound text showed, by its label.
 struct NullBackend : Backend {
+  std::map<std::string, std::string> shown;
   Capabilities capabilities() const override {
     Capabilities c;
     c.windows = true;
@@ -53,7 +69,7 @@ struct NullBackend : Backend {
   void grid_next_cell() override {}
   void end_grid() override {}
   void text_line(const char *) override {}
-  void text_value(const char *, const std::string &) override {}
+  void text_value(const char *label, const std::string &value) override { shown[label] = value; }
   void separator() override {}
   bool button(const char *) override { return false; }
   bool menu_item_action(const char *) override { return false; }
@@ -667,6 +683,62 @@ root:
   EXPECT_EQ(open("req2", req), "open") << error("req2");
 }
 
+// A bare-name action (§7.5) from a sandboxed mount reaches a host handler (Runtime::on) only as the
+// verb of that name would: granted by name (the entry's verbs:). The Runtime's own events (its
+// windows' and the bell's) are not a mount's to name at all. The shell's own reach both.
+TEST_F(MountFixture, ABareNameReachesAHostHandlerOnlyWhenGranted) {
+  int quits = 0;
+  art->on("quit", [&] { ++quits; });
+  const fs::path doc = write_file(dir, "apps/bare.ari", R"(meta: { name: Bare, min_libcvc: "0.0.0" }
+root:
+  - text: hi
+)");
+  ASSERT_EQ(open("bare", doc), "open") << error("bare");
+  const auto frames = [&](int n) {
+    for (int i = 0; i < n; ++i) {
+      rt().render();
+      rt().drain();
+    }
+  };
+  // The bell's Mark all read, from the mount: refused, and nothing is marked read.
+  cvc::notification n;
+  n.text = "kept unread";
+  const std::uint64_t id = cvc::notify(app, std::move(n));
+  const auto is_read = [&] {
+    for (const cvc::notification_entry &e : cvc::notifications(app))
+      if (e.id == id)
+        return e.read;
+    return true;
+  };
+  ASSERT_FALSE(is_read());
+  ASSERT_TRUE(rt().run_program_in_mount("bare", std::string(1, '\x1F') + "notify.read_all", {}));
+  frames(3);
+  EXPECT_FALSE(is_read());
+  const std::vector<std::string> warned = art->take_warnings();
+  EXPECT_TRUE(std::any_of(warned.begin(), warned.end(), [](const std::string &w) {
+    return contains(w, "names one of the Runtime's own events");
+  })) << "the refusal is named";
+  // From the shell's own scope it is the bell's.
+  rt().run_program(std::string(1, '\x1F') + "notify.read_all", {});
+  frames(3);
+  EXPECT_TRUE(is_read());
+  // `quit` from the mount, not granted: refused, named on the feed.
+  ASSERT_TRUE(rt().run_program_in_mount("bare", "quit", {}));
+  frames(3);
+  EXPECT_EQ(quits, 0);
+  EXPECT_TRUE(posted(app, "quit: a sandboxed document"));
+  // From the shell's own scope it runs.
+  rt().run_program("quit", {});
+  frames(3);
+  EXPECT_EQ(quits, 1);
+  // Granted by name (the entry's verbs:), a mount's reaches it too.
+  cvc::state::instance(app)("ui.shell.apps.granted.verbs").value("quit");
+  ASSERT_EQ(open("granted", doc), "open") << error("granted");
+  ASSERT_TRUE(rt().run_program_in_mount("granted", "quit", {}));
+  frames(3);
+  EXPECT_EQ(quits, 2);
+}
+
 TEST_F(MountFixture, AMountInsideASandboxedOneReadsOnlyWhatItMay) {
   write_file(dir, "secret.ari", R"(meta: { name: Secret, min_libcvc: "0.0.0" }
 root:
@@ -856,6 +928,512 @@ root:
     frame();
   EXPECT_LE(std::atoi(val(app, "ui.shell.includes.hog.ticks").c_str()), ticks + 1)
       << "held: its tick no longer runs";
+}
+
+// A sandboxed mount's init: allocates within its memory cap, as its programs do; the init lane had
+// no cap at all (the SH17 design's survey, 2026-11-30). 4000 strings, about 144 KB of text, are
+// past the tight cap and quick within init's 5 s: 20000 took 3.6 s on a Linux Debug (coverage)
+// job and past 5 s on a slower runner, where the roomy init was stopped by the time cap instead.
+TEST_F(MountFixture, ItsInitKeepsToItsMemoryCap) {
+  const std::string big = R"(meta: { name: Big, min_libcvc: "0.0.0" }
+init: |
+  (set big (collections.map (collections.range 4000) (lambda (i) (str-concat "0123456789abcdef0123456789abcdef" (str i)))))
+  (state-set "done" "1")
+root:
+  - text: big
+)";
+  const fs::path tight = write_file(dir, "apps/tight/big.ari", big);
+  const fs::path roomy = write_file(dir, "apps/roomy/big.ari", big);
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.tight.budget.memory").value("65536");
+  ASSERT_EQ(open("tight", tight), "open") << error("tight");
+  EXPECT_EQ(val(app, "ui.shell.includes.tight.done"), "") << "its init: was stopped at its cap";
+  ASSERT_EQ(open("roomy", roomy), "open") << error("roomy");
+  EXPECT_EQ(val(app, "ui.shell.includes.roomy.done"), "1") << "within the default 64 MB it runs";
+}
+
+// ---- the app root ('/') ----------------------------------------------------------------------
+// A sandboxed document names nothing at the app root: not in a widget's bind, a state: seed, a
+// load:'s link:, a scene's bind or a lock (found by the SH17 design's survey of SH12, 2026-11-30).
+
+// A field bound to /shell.settings.theme neither reads nor writes the shell's key: a sandboxed
+// document's '/' stays in its own scope, as its programs' keys do, and the refusal is posted.
+TEST_F(MountFixture, AWidgetBindAtTheAppRootStaysInItsOwnScope) {
+  cvc::state &tree = cvc::state::instance(app);
+  tree("shell.settings.theme").value("light");
+  const fs::path doc = write_file(dir, "apps/peek.ari", R"(meta: { name: Peek, min_libcvc: "0.0.0" }
+root:
+  - text: theme
+    bind: /shell.settings.theme
+  - checkbox: flag
+    bind: /shell.settings.flag
+    def: true
+)");
+  ASSERT_EQ(open("peek", doc), "open") << error("peek");
+  ASSERT_TRUE(pump_until(rt(), [&] { return be.shown.count("theme") != 0; })) << "drawn";
+  EXPECT_NE(be.shown["theme"], "light") << "it does not read the shell's key";
+  EXPECT_EQ(val(app, "shell.settings.flag"), "") << "nor seed one at the app root";
+  EXPECT_EQ(val(app, "shell.settings.theme"), "light");
+  EXPECT_TRUE(posted(app, "'/shell.settings.theme'")) << "the refusal is posted, named";
+}
+
+// A state: seed at the app root is left out, named, and the shell's key is as it was.
+TEST_F(MountFixture, AStateSeedAtTheAppRootIsLeftOut) {
+  cvc::state &tree = cvc::state::instance(app);
+  tree("shell.settings.theme").value("light");
+  const fs::path doc = write_file(dir, "apps/seed.ari", R"(meta: { name: Seed, min_libcvc: "0.0.0" }
+state:
+  /shell.settings.theme: dark
+  own: kept
+root:
+  - text: hi
+)");
+  ASSERT_EQ(open("seed", doc), "open") << error("seed");
+  pump_until(rt(), [&] { return val(app, "ui.shell.includes.seed.own") == "kept"; });
+  EXPECT_EQ(val(app, "ui.shell.includes.seed.own"), "kept") << "its own seed is written";
+  EXPECT_EQ(val(app, "shell.settings.theme"), "light") << "the shell's is not";
+  bool named = false;
+  for (const Runtime::MountState &m : rt().mounts())
+    for (const std::string &w : m.warnings)
+      named = named || (contains(w, "'/shell.settings.theme'") && contains(w, "app root") &&
+                        contains(w, "ARIADNE_SHELL.md 4.12"));
+  EXPECT_TRUE(named) << "left out, named";
+}
+
+// A sandboxed document's own load: cannot link an app-root key into what it loads.
+TEST_F(MountFixture, ALoadInsideASandboxedOneLinksNothingAtTheAppRoot) {
+  cvc::state &tree = cvc::state::instance(app);
+  tree("shell.settings.theme").value("light");
+  write_file(dir, "apps/m.ari", R"(meta: { name: M, min_libcvc: "0.0.0" }
+init: |
+  (state-set "seen" (state-get "s.theme"))
+  (state-set "s.theme" "pwned")
+root:
+  - text: m
+)");
+  const fs::path doc = write_file(dir, "apps/linker.ari",
+                                  R"(meta: { name: Linker, min_libcvc: "0.0.0" }
+root:
+  - load: ./m.ari
+    as: m
+    link: { s: { to: /shell.settings, mode: rw } }
+)");
+  ASSERT_EQ(open("linker", doc), "open") << error("linker");
+  pump_until(rt(), [&] { return val(app, "ui.shell.includes.linker.m.s.theme") == "pwned"; });
+  EXPECT_EQ(val(app, "shell.settings.theme"), "light") << "the shell's settings are not written";
+  EXPECT_NE(val(app, "ui.shell.includes.linker.m.seen"), "light") << "nor read";
+  bool named = false;
+  for (const Runtime::MountState &m : rt().mounts())
+    for (const std::string &w : m.warnings)
+      named = named || (contains(w, "'/shell.settings'") && contains(w, "app root"));
+  EXPECT_TRUE(named) << "the link is skipped, named";
+}
+
+// A scene node's bind at the app root refuses the mount, named, as its files off the list do.
+TEST_F(MountFixture, ASceneBindAtTheAppRootRefusesTheMount) {
+  rt().set_scene_capable(true);
+  const fs::path doc = write_file(dir, "apps/vis.ari", R"(meta: { name: Vis, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - id: box
+      source: { box: 1 }
+      visible: /shell.settings.flag
+root:
+  - text: hi
+)");
+  const std::string status = open("vis", doc);
+  if (contains(error("vis"), "gl.scene"))
+    GTEST_SKIP() << "this host build refuses a scene before the sandbox looks: " << error("vis");
+  EXPECT_EQ(status, "refused");
+  EXPECT_TRUE(contains(error("vis"), "its scene's 'box': ") &&
+              contains(error("vis"), "'/shell.settings.flag'"))
+      << error("vis");
+}
+
+// A sandboxed program locks no app-global key, strict mode or not; the shell's programs still do.
+TEST(AriadneSandbox, ItLocksNoAppGlobalKey) {
+  cvc::app app;
+  Loaded doc(app, "shell", "locks");
+  AppRuntime &art = doc.art;
+  const std::string box = "shell.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("file:/tmp/apps")), "");
+  const std::string how = run_in(art, box, "(with-lock \"/shell.lock\" (state-set \"held\" 1))");
+  EXPECT_TRUE(contains(how, "PermissionError: with-lock: the lock key '/shell.lock'") &&
+              contains(how, "file:/tmp/apps") && contains(how, "ARIADNE_SHELL.md 4.12"))
+      << how;
+  EXPECT_EQ(val(app, box + ".held"), "") << "its body did not run";
+  EXPECT_EQ(run_in(art, box, "(with-lock \"mine\" (state-set \"own\" 1))"), "") << "its own it may";
+  EXPECT_EQ(val(app, box + ".own"), "1");
+  EXPECT_EQ(run_in(art, "shell", "(with-lock \"/shell.lock\" (state-set \"held\" 1))"), "");
+}
+
+// ---- what a native reader is handed ---------------------------------------------------------
+
+// A binary glTF of one triangle whose material's base colour is the glTF image object `image`
+// (JSON:
+// {"uri": ...}, or {"bufferView": 3, "mimeType": ...} for `embedded`, which is buffer view 3).
+std::string glb(const std::string &image, const std::string &embedded = {}) {
+  std::string bin;
+  const float pts[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+  const float uvs[6] = {0, 0, 1, 0, 0, 1};
+  const std::uint16_t idx[4] = {0, 1, 2, 0}; // the last pads the view to four bytes
+  bin.append(reinterpret_cast<const char *>(pts), sizeof pts);
+  bin.append(reinterpret_cast<const char *>(uvs), sizeof uvs);
+  bin.append(reinterpret_cast<const char *>(idx), sizeof idx);
+  bin += embedded;
+  while (bin.size() % 4)
+    bin += '\0';
+  std::string json =
+      R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],)"
+      R"("meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,)"
+      R"("material":0}]}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":)"
+      R"({"index":0}}}],"textures":[{"source":0}],"images":[)" +
+      image +
+      R"(],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3",)"
+      R"("min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":3,)"
+      R"("type":"VEC2"},{"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"}],)"
+      R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},)"
+      R"({"buffer":0,"byteOffset":36,"byteLength":24},{"buffer":0,"byteOffset":60,"byteLength":6},)"
+      R"({"buffer":0,"byteOffset":68,"byteLength":)" +
+      std::to_string(embedded.size()) + R"(}],"buffers":[{"byteLength":)" +
+      std::to_string(bin.size()) + "}]}";
+  while (json.size() % 4)
+    json += ' ';
+  std::string out;
+  const auto u32 = [&out](std::uint32_t v) { out.append(reinterpret_cast<const char *>(&v), 4); };
+  u32(0x46546C67); // "glTF"
+  u32(2);
+  u32(static_cast<std::uint32_t>(12 + 8 + json.size() + 8 + bin.size()));
+  u32(static_cast<std::uint32_t>(json.size()));
+  u32(0x4E4F534A); // JSON
+  out += json;
+  u32(static_cast<std::uint32_t>(bin.size()));
+  u32(0x004E4942); // BIN
+  out += bin;
+  return out;
+}
+
+std::string png_1x1() {
+  const unsigned char px[4] = {200, 100, 50, 255};
+  return cvc::encode_png(
+      cvc::image(1, 1, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8, px));
+}
+
+// The well-known 1x1 GIF: a format a sandboxed document's readers are not handed.
+const std::string kGif1x1("GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01"
+                          "\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02"
+                          "D\x01\x00;",
+                          43);
+
+// The material glb()'s triangle is drawn with (Assimp adds a default one beside it), or null.
+const cvc::material *drawn_with(const cvc::model &m) {
+  if (m.meshes.empty() || m.meshes[0].material < 0 ||
+      static_cast<std::size_t>(m.meshes[0].material) >= m.materials.size())
+    return nullptr;
+  return &m.materials[static_cast<std::size_t>(m.meshes[0].material)];
+}
+
+// A .glb read from memory (a dataset's bytes) resolves no external texture: there is no directory
+// it may read beside it, and an absolute path would read any picture on the disk.
+TEST(AriadneSandbox, AModelReadFromMemoryReadsNoTextureFile) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_texture";
+  fs::remove_all(dir);
+  const fs::path pic = write_file(dir, "private/x.png", png_1x1());
+  cvc::app app;
+  const std::string bytes = glb(R"({"uri":")" + pic.generic_string() + R"("})");
+  const cvc::model m = cvc::read_model_from_memory(app, bytes.data(), bytes.size(), "glb");
+  const cvc::material *mat = drawn_with(m);
+  ASSERT_NE(mat, nullptr);
+  EXPECT_FALSE(mat->base_color_texture_path.empty()) << "the path is still recorded";
+  EXPECT_FALSE(mat->has_base_color_texture()) << "it read " << mat->base_color_texture_path;
+  fs::remove_all(dir);
+}
+
+// An image reader for one made-up extension that counts what it is asked to read, so a test sees
+// a texture file a model names being read (or not).
+struct ProbeReader : cvc::image_file_io {
+  std::shared_ptr<std::atomic<int>> reads = std::make_shared<std::atomic<int>>(0);
+  std::list<std::string> exts{"sh12probe"};
+  std::string id() const override { return "sh12-probe"; }
+  const std::list<std::string> &extensions() const override { return exts; }
+  bool can_read(const std::string &path) const override {
+    return path.size() > 10 && path.compare(path.size() - 10, 10, ".sh12probe") == 0;
+  }
+  cvc::image read(const std::string &) const override {
+    ++*reads;
+    return cvc::image(1, 1);
+  }
+  void write(const cvc::image &, const std::string &, int) const override {
+    throw std::runtime_error("sh12-probe writes nothing");
+  }
+};
+
+// The failing case of the survey: a sandboxed document's dataset m.glb whose material names a
+// picture elsewhere on the disk (an absolute path) made the shell read it.
+TEST_F(MountFixture, ADatasetsModelReadsNoPictureOffTheDisk) {
+  const auto probe = boost::make_shared<ProbeReader>();
+  app.image_handlers().insert(probe);
+  const fs::path pic = write_file(dir, "private/x.sh12probe", "x");
+  write_file(dir, "apps/m.glb", glb(R"({"uri":")" + pic.generic_string() + R"("})"));
+  const fs::path doc = write_file(dir, "apps/tex.ari", R"(meta: { name: Tex, min_libcvc: "0.0.0" }
+data:
+  m: m.glb
+root:
+  - text: hi
+)");
+  ASSERT_EQ(open("tex", doc), "open") << error("tex");
+  const std::string at = "ui.shell.includes.tex.data.m";
+  ASSERT_TRUE(pump_until(rt(), [&] {
+    const std::string s = data_status(app, at);
+    return s == "ready" || s == "error";
+  }));
+  EXPECT_EQ(data_status(app, at), "ready") << "the model itself reads";
+  EXPECT_EQ(probe->reads->load(), 0) << "its texture elsewhere on the disk is not read";
+}
+
+// ... and as its scene's model, read by the scene's readers (the realizer's, cvcGL's).
+TEST_F(MountFixture, ASceneModelReadsNoPictureOffTheDisk) {
+  rt().set_scene_capable(true);
+  const auto probe = boost::make_shared<ProbeReader>();
+  app.image_handlers().insert(probe);
+  const fs::path pic = write_file(dir, "private/x.sh12probe", "x");
+  const fs::path model_file =
+      write_file(dir, "apps/m.glb", glb(R"({"uri":")" + pic.generic_string() + R"("})"));
+  // Named by its whole path (in its own directory, so the sandbox lets it): the scene's readers
+  // resolve a relative one where the host runs, as the realizer hands it to them.
+  const fs::path doc = write_file(dir, "apps/sc.ari", R"(meta: { name: Sc, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - id: model
+      source: { file: ")" + model_file.generic_string() + R"(" }
+root:
+  - text: hi
+)");
+  const std::string status = open("sc", doc);
+  if (contains(error("sc"), "gl.scene"))
+    GTEST_SKIP() << "this host build refuses a scene before the sandbox looks: " << error("sc");
+  ASSERT_EQ(status, "open") << error("sc");
+  std::vector<Runtime::SceneMount> scenes;
+  ASSERT_TRUE(pump_until(rt(), [&] { return rt().scene_mounts(scenes) && !scenes.empty(); }));
+  const SceneNode *node = nullptr;
+  for (const Runtime::SceneMount &s : scenes)
+    for (const SceneNode &n : s.scene->scene.nodes)
+      if (n.id == "model")
+        node = &n;
+  ASSERT_NE(node, nullptr);
+  cvc::geometry geom;
+  std::shared_ptr<const cvc::height_field> field;
+  std::vector<std::string> warnings;
+  EXPECT_TRUE(read_scene_node_geometry(app, *node, geom, field, &warnings))
+      << (warnings.empty() ? std::string() : warnings.back()) << " (" << node->source_file << ")";
+  cvc::model model;
+  EXPECT_TRUE(read_scene_node_model(app, *node, model, &warnings))
+      << (warnings.empty() ? std::string() : warnings.back());
+  EXPECT_EQ(probe->reads->load(), 0) << "its texture elsewhere on the disk is not read";
+}
+
+// A scene file named by a relative path is the document's own; a trusted document's falls back to
+// the working directory when none is beside it (resolve_node_file), but the sandbox checked the
+// path beside the document, so a sandboxed one's never does.
+TEST_F(MountFixture, ASandboxedSceneFileIsNeverTheWorkingDirectorys) {
+  rt().set_scene_capable(true);
+  const fs::path cwd_file = fs::current_path() / "ariadne_sandbox_cwd_only.off";
+  std::ofstream(cwd_file, std::ios::binary) << "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+  const fs::path doc = write_file(dir, "apps/cwd.ari", R"(meta: { name: Cwd, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - id: model
+      source: { file: ariadne_sandbox_cwd_only.off }
+root:
+  - text: hi
+)");
+  const std::string status = open("cwd", doc);
+  if (contains(error("cwd"), "gl.scene")) {
+    fs::remove(cwd_file);
+    GTEST_SKIP() << "this host build refuses a scene before the sandbox looks: " << error("cwd");
+  }
+  ASSERT_EQ(status, "open") << error("cwd") << " (the path beside it is one it may read)";
+  std::vector<Runtime::SceneMount> scenes;
+  ASSERT_TRUE(pump_until(rt(), [&] { return rt().scene_mounts(scenes) && !scenes.empty(); }));
+  const SceneNode *node = nullptr;
+  for (const Runtime::SceneMount &s : scenes)
+    for (const SceneNode &n : s.scene->scene.nodes)
+      if (n.id == "model")
+        node = &n;
+  ASSERT_NE(node, nullptr);
+  cvc::geometry geom;
+  std::shared_ptr<const cvc::height_field> field;
+  std::vector<std::string> warnings;
+  EXPECT_FALSE(read_scene_node_geometry(app, *node, geom, field, &warnings))
+      << "it read the working directory's " << cwd_file.string();
+  SceneNode trusted = *node;
+  trusted.sandbox.reset();
+  EXPECT_TRUE(read_scene_node_geometry(app, trusted, geom, field, &warnings))
+      << "a trusted node's falls back to it";
+  fs::remove(cwd_file);
+}
+
+// A .glb's embedded texture is decoded by what its bytes are, not by its format hint; a stranger's
+// (model_read_options::untrusted, a sandboxed dataset's) only as PNG or JPEG.
+TEST(AriadneSandbox, AnEmbeddedTextureIsReadByItsBytes) {
+  cvc::app app;
+  cvc::model_read_options stranger;
+  stranger.untrusted = true;
+  const auto textured = [&](const std::string &bytes, const cvc::model_read_options &o) {
+    const cvc::model m = cvc::read_model_from_memory(app, bytes.data(), bytes.size(), "glb", o);
+    const cvc::material *mat = drawn_with(m);
+    return mat && mat->has_base_color_texture();
+  };
+  const std::string gif = glb(R"({"bufferView":3,"mimeType":"image/gif"})", kGif1x1);
+  EXPECT_TRUE(textured(gif, {})) << "a trusted model's GIF decodes";
+  EXPECT_FALSE(textured(gif, stranger)) << "a stranger's GIF does not";
+  const std::string png = glb(R"({"bufferView":3,"mimeType":"image/png"})", png_1x1());
+  EXPECT_TRUE(textured(png, stranger)) << "a stranger's PNG does";
+  // A GIF that says it is a PNG is still a GIF.
+  const std::string lying = glb(R"({"bufferView":3,"mimeType":"image/png"})", kGif1x1);
+  EXPECT_FALSE(textured(lying, stranger));
+}
+
+// An AVIF or HEIC picture has an ftyp box as an MP4 does; neither is a video, so neither passes
+// (ImageMagick decodes both).
+TEST(AriadneSandbox, AnAvifOrHeicPictureIsNotAnMp4) {
+  for (const char *brand : {"avif", "avis", "heic", "heix", "mif1", "msf1"}) {
+    const std::string bytes = std::string("\0\0\0\x1c"
+                                          "ftyp",
+                                          8) +
+                              brand + std::string("\0\0\0\0mif1miaf", 12);
+    EXPECT_NE(sandbox_media_bytes_refusal(bytes), "") << brand;
+  }
+  for (const char *brand : {"isom", "iso5", "mp41", "mp42", "avc1", "dash", "M4V "}) {
+    const std::string bytes = std::string("\0\0\0\x18"
+                                          "ftyp",
+                                          8) +
+                              brand + std::string("\0\0\0\0isom", 8);
+    EXPECT_EQ(sandbox_media_bytes_refusal(bytes), "") << brand;
+  }
+  // As a picture with no extension: refused before a decoder sees it.
+  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_avif";
+  fs::remove_all(dir);
+  write_file(dir, "app/avatar",
+             std::string("\0\0\0\x1c"
+                         "ftypavif\0\0\0\0mif1miaf",
+                         28) +
+                 std::string(64, '\0'));
+  cvc::app app;
+  const std::string box = "shell.includes.box";
+  const std::string own = fs::weakly_canonical(dir / "app").generic_string();
+  ASSERT_EQ(set_scope_principal(app, box, as("file:" + own)), "");
+  const media::FetchResult r = media::fetch_bytes(app, "avatar", "", own, box + ".pic");
+  EXPECT_FALSE(r.ok);
+  EXPECT_TRUE(contains(r.error, "not a PNG or JPEG picture")) << r.error;
+  fs::remove_all(dir);
+}
+
+// The browser's video player (arigl-web) checks a sandboxed widget's source as the native player's
+// fetch does: its place, its format, and its local bytes' signature. Off the browser, each check
+// still answers; what passes them fails only as "not a browser".
+TEST(AriadneSandbox, TheBrowsersVideoPlayerChecksASandboxedSource) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_video";
+  fs::remove_all(dir);
+  write_file(dir, "app/ok.mp4",
+             std::string("\0\0\0\x18"
+                         "ftypisom\0\0\0\0isom",
+                         24));
+  write_file(dir, "app/fake.mp4", kGif1x1);
+  write_file(dir, "app/clip.webm", "\x1a\x45\xdf\xa3");
+  write_file(dir, "outside.mp4",
+             std::string("\0\0\0\x18"
+                         "ftypisom\0\0\0\0isom",
+                         24));
+  cvc::app app;
+  const std::string box = "shell.includes.box";
+  const std::string own = fs::weakly_canonical(dir / "app").generic_string();
+  ASSERT_EQ(set_scope_principal(app, box, as("file:" + own)), "");
+  const auto play = [&](const std::string &uri, const std::string &scope) {
+    media::PlayerSource src;
+    src.app = &app;
+    src.uri = uri;
+    src.base = own;
+    src.scope = scope;
+    return media::make_browser_player(src)->error();
+  };
+  EXPECT_EQ(play("ok.mp4", box), "not a browser");
+  EXPECT_TRUE(contains(play("fake.mp4", box), "not a PNG or JPEG picture or an MP4 video"));
+  EXPECT_TRUE(contains(play("clip.webm", box), "is a .webm file")) << play("clip.webm", box);
+  EXPECT_TRUE(contains(play("../outside.mp4", box), "outside its own directory"));
+  EXPECT_EQ(play("fake.mp4", "shell"), "not a browser") << "the shell's own are not checked";
+  fs::remove_all(dir);
+}
+
+// A dataset is read by what it holds, not only by its URI: a zip named as a model is not unpacked
+// for a model reader to read what is inside.
+TEST_F(MountFixture, AnArchiveNamedAsAModelIsNotUnpacked) {
+  write_file(dir, "apps/m.glb",
+             cvc::archive::pack_zip({{"x.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"}}));
+  const fs::path doc = write_file(dir, "apps/zip.ari", R"(meta: { name: Zip, min_libcvc: "0.0.0" }
+data:
+  m: m.glb
+root:
+  - text: hi
+)");
+  ASSERT_EQ(open("zip", doc), "open") << error("zip");
+  const std::string at = "ui.shell.includes.zip.data.m";
+  ASSERT_TRUE(pump_until(rt(), [&] {
+    const std::string s = data_status(app, at);
+    return s == "ready" || s == "error";
+  }));
+  EXPECT_EQ(data_status(app, at), "error") << "an OBJ inside a .glb is not read";
+  const std::string why = val(app, DataStore::of(app)->resolve(at) + ".error");
+  EXPECT_TRUE(contains(why, "m.glb") && contains(why, "ARIADNE_SHELL.md 4.12")) << why;
+}
+
+// A redirect renames what was fetched; a sandboxed load's file is checked by the name it arrives
+// under, as a model reader picks its format by it.
+class Redirecting : public cvc::net::HttpClient {
+public:
+  cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override {
+    cvc::net::HttpResponse r;
+    r.ok = true;
+    r.status = 200;
+    r.body = "ply\nformat ascii 1.0\nend_header\n";
+    r.canonical_url = req.url.substr(0, req.url.rfind('/')) + "/elsewhere.ply";
+    return r;
+  }
+};
+TEST(AriadneSandbox, ARedirectedDatasetIsCheckedByItsNewName) {
+  cvc::app app;
+  cvc::net::set_http_client(app, std::make_unique<Redirecting>());
+  const std::shared_ptr<DataStore> store = DataStore::of(app);
+  store->set_network(nullptr);
+  DataSpec spec;
+  spec.name = "m";
+  spec.uri = "https://apps.example.org/m.glb";
+  spec.sandbox = "remote:https://apps.example.org";
+  const std::string node = store->bind("shell.includes.box", spec);
+  ASSERT_TRUE(store->wait(node, 20.0) || data_status(app, node) == "error");
+  EXPECT_EQ(data_status(app, node), "error");
+  const std::string why = val(app, node + ".error");
+  EXPECT_TRUE(contains(why, "elsewhere.ply") && contains(why, "ARIADNE_SHELL.md 4.12")) << why;
+}
+
+// A heightfield's DEM is a file the scene reads, checked as the others are.
+TEST_F(MountFixture, AHeightfieldsDemIsChecked) {
+  rt().set_scene_capable(true);
+  write_file(dir, "apps/ground.npy", "\x93NUMPY");
+  const fs::path doc = write_file(dir, "apps/dem.ari", R"(meta: { name: Dem, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - id: ground
+      source: { heightfield: { generator: dem, file: ground.npy } }
+root:
+  - text: hi
+)");
+  const std::string status = open("dem", doc);
+  if (contains(error("dem"), "gl.scene"))
+    GTEST_SKIP() << "this host build refuses a scene before the sandbox looks: " << error("dem");
+  EXPECT_EQ(status, "refused");
+  EXPECT_TRUE(contains(error("dem"), "its scene's 'ground': 'ground.npy' is a .npy file"))
+      << error("dem");
 }
 
 } // namespace

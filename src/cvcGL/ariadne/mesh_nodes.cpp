@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cvc/ariadne/bind.h>
+#include <cvc/ariadne/sandbox.h> // a sandboxed document's source file, checked as it is read
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_geometry.h> // fit_up_axis (core)
 #include <cvc/ariadne/uri.h>
@@ -687,6 +688,10 @@ struct SourceSpec {
   bool flip = false;     // then turned upside down
   double height = 0.0;   // > 0: stood on z = 0, centred, its largest extent scaled to this
   std::string base_dir;  // where a relative file resolves
+  // Who a sandboxed document's node runs as (SceneNode::sandbox, ARIADNE_SHELL.md 4.12); null for a
+  // trusted one. Its file, which its source.* keys name and its programs may write, is checked as
+  // it is read (check_source_file), and a model read as a stranger's.
+  std::shared_ptr<const ari::ScopePrincipal> sandbox;
   // mesh_lab, a molecule file (.pdb, .ent, .pqr): its surface is the isosurface at `isovalue` of
   // its blur map (cvc::mol::blur, TexMol's GOABlur) with this blobbiness and grid spacing, of its
   // heavy atoms unless `hydrogens`. The defaults are TexMol's: near the van der Waals surface.
@@ -724,6 +729,28 @@ ari::ResolvedFile resolve_source_path(cvc::app &app, const std::string &uri,
     }
   }
   return rf;
+}
+
+// The file a source names, resolved. A sandboxed document's node (SourceSpec::sandbox, ARIADNE_
+// SHELL.md 4.12) reads only what the mount's own files may be: a file it may read (its own
+// directory, its fetched set), in a format on the list, and a relative one in its own directory
+// only, never the working directory's. Its source.* keys are its programs' and widgets' to write,
+// so the file is checked as it is read, not only as the mount opened. Not ok, saying why, when it
+// may not.
+ari::ResolvedFile resolve_spec_file(cvc::app &app, const SourceSpec &s) {
+  if (!s.sandbox)
+    return resolve_source_path(app, s.file, s.base_dir);
+  if (!ari::sandbox_builtin_mesh(s.file)) {
+    std::string why = ari::sandbox_uri_refusal(*s.sandbox, s.file, s.base_dir);
+    if (why.empty())
+      why = ari::sandbox_format_refusal(s.file);
+    if (!why.empty()) {
+      ari::ResolvedFile refused;
+      refused.error = std::move(why);
+      return refused;
+    }
+  }
+  return ari::resolve_to_file(app, s.file, s.base_dir);
 }
 
 // Whether `path` is a molecule file the app reads (cvc::mol: .pdb, .ent, .pqr, .xyzr).
@@ -775,11 +802,12 @@ cvc::geometry molecule_surface(cvc::app &app, const std::string &path, const Sou
 cvc::geometry load_source_mesh(cvc::app &app, const SourceSpec &s) {
   if (s.file.empty())
     throw std::runtime_error("source.file is empty");
-  const ari::ResolvedFile f = resolve_source_path(app, s.file, s.base_dir);
+  const ari::ResolvedFile f = resolve_spec_file(app, s);
   if (!f.ok)
     throw std::runtime_error(f.error);
-  cvc::geometry g = is_molecule_file(app, f.path) ? molecule_surface(app, f.path, s)
-                                                  : cvc::read_geometry(app, f.path);
+  cvc::geometry g = is_molecule_file(app, f.path)
+                        ? molecule_surface(app, f.path, s)
+                        : ari::read_scene_mesh_file(app, f.path, s.sandbox != nullptr);
   g = s.height > 0.0 ? fit_to_ground(g, s.up, s.flip, static_cast<float>(s.height))
                      : turn_up(g, s.up, s.flip);
   if (g.const_normals().size() != g.const_points().size())
@@ -975,6 +1003,8 @@ struct MeshLabRT {
   std::weak_ptr<GeometryNode> node;
   MeshKeys k;
   std::string base_dir;
+  std::shared_ptr<const ari::ScopePrincipal>
+      sandbox;              // SceneNode::sandbox: its source.file, checked
   bool single_color = true; // the material's use_single_color, restored when no field shows
   std::shared_ptr<const cvc::geometry> source, current; // immutable snapshots
   std::string source_sig;    // the source keys `source` was read from ("" for a primitive)
@@ -1019,6 +1049,7 @@ SourceSpec mesh_source_from_keys(const MeshLabRT &rt) {
   const double h = ari::read_or<double>(a, rt.k.source_height, 0.0);
   s.height = std::isfinite(h) && h > 0.0 ? h : 0.0;
   s.base_dir = rt.base_dir;
+  s.sandbox = rt.sandbox;
   s.blobbiness = ari::read_or<double>(a, rt.k.source_blobbiness, s.blobbiness);
   s.resolution = ari::read_or<double>(a, rt.k.source_resolution, s.resolution);
   s.isovalue = ari::read_or<double>(a, rt.k.source_isovalue, s.isovalue);
@@ -1574,6 +1605,7 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   spec.flip = n.fit_flip;
   spec.height = n.has_fit ? n.fit_height : 0.0;
   spec.base_dir = n.base_dir;
+  spec.sandbox = n.sandbox;
   spec.blobbiness = n.props.num("blobbiness", spec.blobbiness);
   spec.resolution = n.props.num("resolution", spec.resolution);
   spec.isovalue = n.props.num("isovalue", spec.isovalue);
@@ -1607,6 +1639,7 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   rt->app = &sg.appContext();
   rt->node = g;
   rt->base_dir = n.base_dir;
+  rt->sandbox = n.sandbox;
   rt->single_color = g->getUseSingleColor();
 
   cvc::app &a = *rt->app;
@@ -2088,6 +2121,8 @@ struct FeLabRT {
   std::weak_ptr<GeometryNode> node, slice_node, edges_node, ghost_node;
   FeKeys k;
   std::string base_dir;
+  std::shared_ptr<const ari::ScopePrincipal>
+      sandbox; // SceneNode::sandbox: its source.file, checked
   bool single_color = true;
   cvc::volume volume;
   // `volume`'s shared owner, a new one per load: the transfer-function binding follows it.
@@ -2150,7 +2185,7 @@ cvc::sdf_algorithm sdf_algorithm_named(const std::string &name) {
 cvc::volume read_fe_volume(cvc::app &app, const SourceSpec &s) {
   if (s.file.empty())
     throw std::runtime_error("source.file is empty");
-  const ari::ResolvedFile f = resolve_source_path(app, s.file, s.base_dir);
+  const ari::ResolvedFile f = resolve_spec_file(app, s);
   if (!f.ok)
     throw std::runtime_error(f.error);
   return cvc::volume(app, f.path);
@@ -2805,6 +2840,7 @@ SourceSpec fe_source_from_keys(const FeLabRT &rt) {
   const double h = ari::read_or<double>(a, rt.k.source_height, 0.0);
   s.height = std::isfinite(h) && h > 0.0 ? h : 0.0;
   s.base_dir = rt.base_dir;
+  s.sandbox = rt.sandbox;
   return s;
 }
 
@@ -3495,6 +3531,7 @@ SourceSpec fe_source_from_node(const ari::SceneNode &n) {
   s.flip = n.fit_flip;
   s.height = n.has_fit ? n.fit_height : 0.0;
   s.base_dir = n.base_dir;
+  s.sandbox = n.sandbox;
   return s;
 }
 
@@ -3536,6 +3573,7 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
     return nullptr;
   }
   rt->base_dir = n.base_dir;
+  rt->sandbox = n.sandbox;
   std::shared_ptr<GeometryNode> g = make_geometry_node(sg, parent, n.id, rt->placeholder);
   if (!g)
     return nullptr;
