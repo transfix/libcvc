@@ -1,0 +1,54 @@
+# @NAME@: FUMPE patient @CASE@, a CT pulmonary angiogram with its expert PE mask
+
+**Research use only. Not for clinical use.** These are de-identified research images with
+research annotations. Nothing in this package was validated for diagnosis.
+
+## What it holds
+
+| File | What it is |
+|---|---|
+| `ct.rawiv` | the CT: @SLICES@ slices of 512 × 512, the DICOM stored values as unsigned 16-bit (HU = value − 1024) |
+| `mask.rawiv` | the expert pulmonary-embolism mask on the same grid: 1 inside a clot, 0 elsewhere (unsigned 8-bit) |
+| `ct.json` | the rescale (`rescale_slope` 1, `rescale_intercept` −1024) and the file names |
+| `PROVENANCE.md` | this file |
+
+The grid follows DICOM's patient frame, as `cvc import` writes it (libcvc `cvc/volume/dicom.h`):
+- x runs along a row, to the patient's left; y runs down the columns, to the back; z runs to the
+  head;
+- slices are feet first;
+- the bounding box is in millimetres, from the first slice's ImagePositionPatient.
+
+## Where it came from
+
+FUMPE (Ferdowsi University of Mashhad's PE dataset), patient @CASE@ and its ground truth, from
+figshare:
+
+- Masoudi, Mojtaba; Saadatmand-Tarzjan, Mahdi (2018). FUMPE. figshare. Collection.
+  https://doi.org/10.6084/m9.figshare.c.4107803.v1
+- The article: Masoudi M., Pourreza H.-R., Saadatmand-Tarzjan M., Eftekhari N., Zargar F. S.,
+  Rad M. P. A new dataset of computed-tomography angiography images for computer-aided detection
+  of pulmonary embolism. *Scientific Data* 5, 180180 (2018). https://doi.org/10.1038/sdata.2018.180
+
+Source files, as downloaded at pack time and checked against these sha256s (figshare publishes
+MD5s, which matched when the sha256s were taken):
+
+| File | URL | sha256 |
+|---|---|---|
+| `PAT@CASE@.rar` | https://ndownloader.figshare.com/files/@FILE_ID@ | `@SHA256@` |
+| `Ground Truth.rar` | https://ndownloader.figshare.com/files/11450048 | `b31649d0afbd6f7ef5599d062791b31d02af71b468eb8c060f3dbec7322ebae8` |
+
+## Licence
+
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), as FUMPE's figshare articles are
+published. Credit FUMPE and the article above when you use these files.
+
+## What was changed
+
+- The archives were opened with libarchive.
+- The CT series (uncompressed DICOM, explicit VR little endian) became `ct.rawiv` with
+  `cvc import PAT@CASE@/ --voxels stored`. The stored pixel values are kept unchanged and the
+  slices sorted feet first, which for this case is the series' InstanceNumber order.
+- The mask (`label-edited/PAT@CASE@.mat`, the MATLAB array `Mask`) became `mask.rawiv` with
+  `cvc import PAT@CASE@.mat --variable Mask --like PAT@CASE@/`, on the CT's grid, its slices taken
+  in InstanceNumber order.
+- No voxel was edited, resampled or cropped. The DICOM headers are not included.

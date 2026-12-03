@@ -5,7 +5,8 @@ A release bump (transfix/libcvc#1299 for 4.0.1) moves three things together, and
 
 * CMakeLists.txt's project VERSION, the source of truth;
 * every cvcpkg/recipes/*/recipe.yaml's upstream_version, with cvc_revision back to 1 (it counts
-  revisions OF an upstream version), which the recipe-version job checks;
+  revisions OF an upstream version), which the recipe-version job checks. A data package
+  (`kind: data`, the FUMPE cases) keeps its dataset's version and is left alone;
 * every dependency on one of libcvc's own packages, pinned `version: "==<VERSION>"`, which the
   same job checks with recipe-family-pins.py. The pins are why a half-published release cannot
   pair one release's bindings with another's libraries (recipe-family-pins.py says how).
@@ -69,6 +70,8 @@ def main(argv):
     bumped = 0
     for path in sorted((root / RECIPES).glob("*/recipe.yaml")):
         text = _read(path)
+        if re.search(r"^  kind: data(\s|$)", text, flags=re.MULTILINE):
+            continue  # versioned by its dataset, not by libcvc
         m = re.search(r'^  upstream_version: "([^"]+)"', text, flags=re.MULTILINE)
         if not m or m.group(1) == new:
             continue
