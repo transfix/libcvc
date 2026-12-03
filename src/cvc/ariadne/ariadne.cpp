@@ -8312,7 +8312,9 @@ Runtime::Impl::Processes Runtime::Impl::processes_of(const ProcessesSpec &spec,
   Processes p{spec.own, std::clamp(spec.max, 0, kSandboxSlotsMax)};
   if (spec.bind.empty())
     return p;
-  const std::string at = resolve_bind(scope, spec.bind) + cvc::state::SEPARATOR;
+  // As the slot's other keys are read (SH12's rule: a sandboxed document's '/...' stays in its own
+  // scope), though only a top-level slot's setting is ever used (wants_own_process).
+  const std::string at = resolve_at(scope, spec.bind) + cvc::state::SEPARATOR;
   p.own = read_bool_or(app, at + "own", p.own ? 1 : 0) != 0;
   if (const double max = read_number_or(app, at + "max", -1.0); max >= 0.0)
     p.max = static_cast<int>(std::min(max, static_cast<double>(kSandboxSlotsMax)));
