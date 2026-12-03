@@ -4146,6 +4146,13 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
                  "' must not start with '/' (it would escape the mount) — skipped");
         continue;
       }
+      // ARIADNE_SHELL.md 4.12 a sandboxed document grants what it loads only its own keys: a
+      // target at the app root (the shell's) would hand them the shell's.
+      if (h.target[0] == '/' && ctx.sandbox) {
+        ctx.warn("ari: load '" + uri + "': link '" + h.name + "': " +
+                 sandbox_root_refusal(ctx.sandbox->principal, h.target, "link") + " — skipped");
+        continue;
+      }
       // ARIADNE_SHELL.md 4.6 a module with a command line of its own (an args: block, or an argv:
       // passed) has its argv and args published where a hole of that name would go.
       const std::string head = h.name.substr(0, h.name.find('.'));
@@ -5796,12 +5803,19 @@ SceneLight parse_scene_light(const YAML::Node &n) {
   return sl;
 }
 
-// Every node (children included) records the document's directory: SceneNode::base_dir.
-void stamp_base_dir(std::vector<SceneNode> &nodes, const std::string &dir) {
-  for (SceneNode &n : nodes) {
-    n.base_dir = dir;
-    stamp_base_dir(n.children, dir);
-  }
+// Every node (children included) records the document's directory, SceneNode::base_dir, and who a
+// sandboxed document runs as, SceneNode::sandbox (ARIADNE_SHELL.md 4.12).
+void stamp_base_dir(SceneNode &n, const std::string &dir,
+                    const std::shared_ptr<const ScopePrincipal> &sandbox) {
+  n.base_dir = dir;
+  n.sandbox = sandbox;
+  for (SceneNode &c : n.children)
+    stamp_base_dir(c, dir, sandbox);
+}
+void stamp_base_dir(std::vector<SceneNode> &nodes, const std::string &dir,
+                    const std::shared_ptr<const ScopePrincipal> &sandbox) {
+  for (SceneNode &n : nodes)
+    stamp_base_dir(n, dir, sandbox);
 }
 
 // A YAML scalar as a finite number: false (and `out` untouched) otherwise.
@@ -6361,6 +6375,12 @@ void collect_state(Ctx &ctx, const YAML::Node &n, const std::string &at, const s
                "' is not a state path — left out");
       continue;
     }
+    // ARIADNE_SHELL.md 4.12 a sandboxed document writes nothing at the app root (the shell's keys).
+    if (key[0] == '/' && ctx.sandbox) {
+      ctx.warn("ari: " + where + "state: " +
+               sandbox_root_refusal(ctx.sandbox->principal, key, "write") + " — left out");
+      continue;
+    }
     const std::string path = at.empty() ? key : at + "." + key;
     const YAML::Node &v = kv.second;
     std::string text;
@@ -6747,8 +6767,10 @@ void parse_scene_blocks(Ctx &ctx, const YAML::Node &doc, Scene &scene, std::vect
   } else if (ps) {
     ctx.warn("ari: prototypes: must be a map of name -> node — ignored");
   }
-  scene = parse_scene(ctx, doc["scene"]);    // §9: the scene graph, alongside the widgets
-  stamp_base_dir(scene.nodes, ctx.base_dir); // relative paths in a node's keys resolve here
+  // ARIADNE_SHELL.md 4.12 a sandboxed document's nodes are a stranger's (SceneNode::sandbox).
+  const std::shared_ptr<const ScopePrincipal> sandbox = ctx.sandbox;
+  scene = parse_scene(ctx, doc["scene"]);             // §9: the scene graph, alongside the widgets
+  stamp_base_dir(scene.nodes, ctx.base_dir, sandbox); // relative paths in its keys resolve here
   data = parse_data(ctx, doc["data"]);       // the datasets, relative to the document too
   // The scenes' nodes and looks name the entries too (a boat's model, a vehicle's look): their
   // sources made absolute, as the store reads them.
@@ -6774,7 +6796,7 @@ void parse_scene_blocks(Ctx &ctx, const YAML::Node &doc, Scene &scene, std::vect
       a.id = kv.first.Scalar();
       a.source = parse_scene_node(ctx, kv.second);
       a.source.id = a.id;
-      a.source.base_dir = ctx.base_dir;
+      stamp_base_dir(a.source, ctx.base_dir, sandbox);
       assets.push_back(std::move(a));
     }
   } else if (as) {
@@ -6791,7 +6813,7 @@ void parse_scene_blocks(Ctx &ctx, const YAML::Node &doc, Scene &scene, std::vect
         ctx.warn("ari: a scenes: entry has no `scene:` name — ignored");
         continue;
       }
-      stamp_base_dir(sc.nodes, ctx.base_dir);
+      stamp_base_dir(sc.nodes, ctx.base_dir, sandbox);
       sc.assets = assets;
       sc.data = scene_data;
       scenes.push_back(std::move(sc));
@@ -6805,7 +6827,7 @@ void parse_scene_blocks(Ctx &ctx, const YAML::Node &doc, Scene &scene, std::vect
     a.id = id;
     a.source = parse_scene_node(ctx, part);
     a.source.id = id;
-    a.source.base_dir = ctx.base_dir;
+    stamp_base_dir(a.source, ctx.base_dir, sandbox);
     scene.assets.push_back(a);
     for (Scene &sc : scenes)
       sc.assets.push_back(a);

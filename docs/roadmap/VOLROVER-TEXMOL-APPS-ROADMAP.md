@@ -1,11 +1,11 @@
 # VolumeRover and TexMol as Ariadne Applications — Roadmap (sketch)
 
-**Status:** 2026-11-28. Joe accepted every §9 recommendation, then moved PEDetection from "left
-behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions: PP1
-(#1620), V1 (#1625), M0b (#1622) and V0 (#1621) have merged; CC1 has its PR open. CC1 is built
-(§4.2, ARIADNE.md §6.5), with §7.6's fixes, and lists PP1's `params/` as a collection, V1's
-`tight_cocone` in `mesh/` and V0's `volume_filters` in `volume/`. V11a has started, and Joe added
-per-case FUMPE data packages to it (§2.4).
+**Status:** 2026-12-02. Joe accepted every §9 recommendation, then moved PEDetection from "left
+behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions, and all five
+have merged: PP1 (#1620), V1 (#1625), M0b (#1622), V0 (#1621) and CC1 (#1619). CC1 (§4.2, ARIADNE.md
+§6.5) came with §7.6's fixes, and lists PP1's `params/` as a collection, V1's `tight_cocone` in
+`mesh/` and V0's `volume_filters` in `volume/`. V11a has started, and Joe added per-case FUMPE data
+packages to it (§2.4).
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -215,11 +215,11 @@ SecondaryStructures.
 Each one follows the VolumeRover plan's §1 and ends with its component (§1 rule 1). The numbering
 continues from that plan's P11.
 
-- **V0 Filter jobs (S). Built.** Contrast enhancement, anisotropic diffusion and GDTV are
-  `volume_filter_kind` values with their steppers and parameter tables, as bilateral is. A
-  `volume/volume_filters.ari` component drives all four. VolumeRover2's defaults (anisotropic 20
-  iterations; bilateral 200, 1.5, 2; contrast 0.95; GDTV exponent 1, λ 1e-4, one iteration, six
-  neighbours) are the parameter tables' defaults. What landed:
+- **V0 Filter jobs (S). Merged in transfix/libcvc#1621.** Contrast enhancement, anisotropic
+  diffusion and GDTV are `volume_filter_kind` values with their steppers and parameter tables, as
+  bilateral is. A `volume/volume_filters.ari` component drives all four. VolumeRover2's defaults
+  (anisotropic 20 iterations; bilateral 200, 1.5, 2; contrast 0.95; GDTV exponent 1, λ 1e-4, one
+  iteration, six neighbours) are the parameter tables' defaults. What landed:
   - the three filters are fields of the one `volume_filter_params` table (`contrast.resistor`,
     `anisotropic.iterations`, `gdtv.exponent`, `gdtv.lambda`, `gdtv.iterations`,
     `gdtv.neighbours`), so `volume.filter`, `cvc filter`, `pycvc.filter_volume` and
@@ -237,7 +237,10 @@ continues from that plan's P11.
     (`src/cvcGL/test/golden/volume_filters.ari`) and an arigl-web case. The golden harness waits on
     a document's `golden.wait` key, for DSL jobs no node knows of;
   - the panel is written by hand; it moves to PP1's generated `volume_filter_*_params` units
-    next, now that PP1 has landed.
+    next, now that PP1 has landed;
+  - the gallery card, `volume_filters_ari` (transfix/libcvc#1678), shows the CT before and after on
+    one coronal plane: the document puts the CT's volume again as a second item of the dataset,
+    `original`, which no filter replaces.
 - **V1 Tight Cocone (S–M). Built in transfix/libcvc#1625**, apart from the volume path. The core was
   in libcvc; what was missing:
   - a public `cvc::tight_cocone` with a parameter table (robust, big-ball ratio, the two angles,
@@ -438,8 +441,8 @@ The TexMol plan's §8 stands; this table is its status on 2026-11-27.
 | Phase | Status | What is left |
 |---|---|---|
 | T0 decisions | Open | The library list, TexMol#7's relicensing, UT's rulings on `libmol` and `ElementInformation.h` (cyconv's D13) |
-| M0 molecules | Part 1 built (#1427). Part 2 (M0b) in review: the molecular scene nodes (#1622), the `mol/molecule_view` component (#1624), and the group tree, torsions, writers, CLI, pycvc, intrinsics and the A/B against TexMol's parser (#1626) | **Part 2:** merging #1622, #1624 and #1626. Molecular surfaces are T1 part 2's geometry, drawn as any mesh. arimol's view needs part 2 first (§6) |
-| T1 surfaces | Part 1 built (#1428, the blur density). Part 2 (T1b) started, in review: the hydrophobicity and charge densities, an explicit box and colour; the solvent-excluded surface's field (SkinRegion2); F2D generation | **Part 2:** the molecular surface as a job (its area and enclosed volume come from the contour spectrum), the skin points (SkinGenerator, AtomPopulator). The multilevel blur stays behind: broken in TexMol |
+| M0 molecules | Part 1 built (#1427). Part 2 (M0b) built: the molecular scene nodes (#1622), the group tree, torsions, writers, CLI, pycvc, intrinsics and the A/B against TexMol's parser (#1626), and the `mol` collection with its `molecule_view` component (#1624) | Molecular surfaces are T1 part 2's geometry, drawn as any mesh. arimol's view builds on part 2 (§6) |
+| T1 surfaces | Part 1 built (#1428, the blur density). Part 2 (T1b) started, merged with #1626: the hydrophobicity and charge densities, an explicit box and colour (#1636); the solvent-excluded surface's field, SkinRegion2 (#1642); F2D generation (#1643) | **Part 2:** the molecular surface as a job (its area and enclosed volume come from the contour spectrum), the skin points (SkinGenerator, AtomPopulator). The multilevel blur stays behind: broken in TexMol |
 | T2 SES and pockets | Not started | HLevelSet is V4 here, ported once; Pocket on `cvc::sdf` and `cvc::iso` |
 | T3 docking analysis | Not started | InterfaceStats, MolecularCharacteristics, the shared `cvc::mol` filters (needs T0's rulings) |
 | T4 docking inputs and results | Not started | F2DockClient's parameter structs, `.inp` writers and `.out` parser |
@@ -771,7 +774,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | SDK-4 + open | M | `file_dialog`, `message_box`, modal windows, §7.4's open verb | — |
 | SDK-3, SDK-5 | M | Toolbar, status bar, shortcuts, icons; `input_float`, editable `combo` | — |
 | DT1 Dev tools | M | §7.3's state inspector and exec console in `dev/` | SDK-7, SDK-8, SDK-9 |
-| V0 Filter jobs | S | §2.4. Built | — |
+| V0 Filter jobs | S | §2.4; merged in #1621 | — |
 | V1 Tight Cocone | S–M | §2.4; built in #1625 (the volume path follows) | — |
 | V2 Curation | S | §2.4 | V1 |
 | V3 Super-secondary structures | S | §2.4 | V1, §9 item 3 |

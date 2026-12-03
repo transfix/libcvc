@@ -74,8 +74,11 @@ char fit_up_axis(const SceneNode &node);
 // texture) resolved as ARIADNE_SPEC.md 9.3 says: a relative path against `base_dir`, the directory
 // of the document that declared the node (SceneNode::base_dir); when no file is there, against the
 // working directory. Another scheme resolves as resolve_to_file does. Keep the result alive for the
-// whole read (it may own a temp file).
-ResolvedFile resolve_node_file(cvc::app &app, const std::string &uri, const std::string &base_dir);
+// whole read (it may own a temp file). `sandboxed` (a sandboxed document's node,
+// SceneNode::sandbox, docs/roadmap/ARIADNE_SHELL.md 4.12): against `base_dir` only, never the
+// working directory, whose files the sandbox never checked.
+ResolvedFile resolve_node_file(cvc::app &app, const std::string &uri, const std::string &base_dir,
+                               bool sandboxed = false);
 
 // The mesh a node's `source:` declares (a heightfield, a primitive, or a file / URI read and
 // fitted), and for a heightfield its grid in `field` (left empty otherwise). A file is read with
@@ -84,6 +87,14 @@ ResolvedFile resolve_node_file(cvc::app &app, const std::string &uri, const std:
 bool read_scene_node_geometry(cvc::app &ctx, const SceneNode &node, cvc::geometry &geom,
                               std::shared_ptr<const cvc::height_field> &field,
                               std::vector<std::string> *warnings);
+
+// A mesh file as a scene node reads it: with ctx's geometry handlers, or, for a sandboxed
+// document's node (`untrusted`: SceneNode::sandbox, docs/roadmap/ARIADNE_SHELL.md 4.12), as a
+// stranger's model where its format reads from memory (.glb): from its bytes, no texture file read
+// beside it or elsewhere, an embedded one only as PNG or JPEG (model_read_options::untrusted).
+// read_scene_node_geometry and a custom node's sources (cvcGL's mesh_lab) read through it. Throws
+// what the reader throws.
+cvc::geometry read_scene_mesh_file(cvc::app &ctx, const std::string &path, bool untrusted);
 
 // The model a node's `source:` file / URI holds (ctx's model handlers), its node tree, clips, skins
 // and morph targets with it: what read_scene_node_geometry draws as model::merged(), fitted. Warns,
