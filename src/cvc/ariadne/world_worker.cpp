@@ -81,6 +81,36 @@ struct world_worker::impl {
     }
   }
 
+  enum class stepped { none, one, failed };
+  // Toward the host's clock by one move, with the world held (the thread under `mu`, or the
+  // host's own frame): the host may have reset or moved its clock meanwhile (sim.restart goes back
+  // to tick 0). Back, the holon's clock follows it, and the world's follower anchors again at its
+  // next step; ahead by one or more, one quantum runs.
+  stepped step_toward() {
+    const std::uint64_t t = leader.tick(), own = h->tick();
+    if (t < own) {
+      h->clock().seek_tick(t);
+      note_at(t);
+      return stepped::none;
+    }
+    if (t == own) {
+      note_at(own);
+      return stepped::none;
+    }
+    try {
+      h->advance(0.0); // lockstep: exactly one quantum, the world's step in the holon's
+    } catch (const std::exception &e) {
+      stop_with(e.what());
+      return stepped::failed;
+    } catch (...) {
+      stop_with("a step threw");
+      return stepped::failed;
+    }
+    steps.fetch_add(1);
+    note_at(h->tick());
+    return stepped::one;
+  }
+
   void loop() {
     while (run.load()) {
       const std::uint64_t target = leader.tick();
@@ -92,30 +122,8 @@ struct world_worker::impl {
       if (!take())
         return;
       std::lock_guard<std::mutex> held(mu, std::adopt_lock);
-      // Again under the lock: the host may have reset or moved its clock meanwhile (sim.restart
-      // goes back to tick 0). Back, the holon's clock follows it, and the world's follower anchors
-      // again at its next step; ahead by one or more, one quantum runs.
-      const std::uint64_t t = leader.tick(), own = h->tick();
-      if (t < own) {
-        h->clock().seek_tick(t);
-        note_at(t);
-        continue;
-      }
-      if (t == own) {
-        note_at(own);
-        continue;
-      }
-      try {
-        h->advance(0.0); // lockstep: exactly one quantum, the world's step in the holon's
-      } catch (const std::exception &e) {
-        stop_with(e.what());
+      if (step_toward() == stepped::failed)
         return;
-      } catch (...) {
-        stop_with("a step threw");
-        return;
-      }
-      steps.fetch_add(1);
-      note_at(h->tick());
     }
   }
 
@@ -134,10 +142,11 @@ world_worker::world_worker(SceneWorld &world, const cvc::world_clock &leader)
 
 world_worker::world_worker(SceneWorld &world, const cvc::world_clock &leader, options opt)
     : _impl(std::make_shared<impl>(world, leader, std::move(opt))) {
-#if defined(CVC_NO_THREADS)
-  throw std::runtime_error("world_worker: this build has no threads");
-#else
   impl &d = *_impl;
+#if defined(CVC_NO_THREADS)
+  if (d.opt.threaded)
+    throw std::runtime_error("world_worker: this build has no threads");
+#endif
   if (!cvc::sim_catchup_valid(d.opt.max_lag))
     throw std::runtime_error("world_worker: max_lag is " + std::to_string(d.opt.max_lag) +
                              " s; it is more than 0 and at most " +
@@ -174,6 +183,9 @@ world_worker::world_worker(SceneWorld &world, const cvc::world_clock &leader, op
     d.world.follow(d.h->clock());
     d.note_at(t);
   });
+  if (!d.opt.threaded)
+    return; // the host steps it, catch_up() on its frame
+#if !defined(CVC_NO_THREADS)
   try {
     d.thread = std::thread([&d] { d.loop(); });
   } catch (...) {
@@ -246,6 +258,21 @@ std::uint64_t world_worker::max_lag_quanta() const {
 bool world_worker::behind() const { return lag() >= max_lag_quanta(); }
 
 std::uint64_t world_worker::steps() const { return _impl->steps.load(); }
+
+bool world_worker::threaded() const { return _impl->opt.threaded; }
+
+std::uint64_t world_worker::catch_up() {
+  impl &d = *_impl;
+  if (d.opt.threaded || !d.run.load())
+    return 0;
+  std::uint64_t ran = 0;
+  for (;;) {
+    const impl::stepped s = d.step_toward();
+    if (s != impl::stepped::one)
+      return ran;
+    ++ran;
+  }
+}
 
 std::string world_worker::error() const {
   std::lock_guard<std::mutex> g(_impl->at_mu);

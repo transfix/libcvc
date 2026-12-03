@@ -446,25 +446,35 @@ public:
   const RealizedScene *realized() const { return haveScene_ ? &realized_ : nullptr; }
   void set_tick_dt(double dt) { tick_dt_ = dt; } // < 0: the scene clock measures wall time
 
-  // D3 (AriRuntime::set_world_thread): the main scene's world on a world_worker.
+  // D3 (AriRuntime::set_world_thread): the main scene's world on a world_worker's thread; off, on
+  // one stepped on the frame's thread (OW7e). Either way a holon, made again in the new mode at the
+  // next frame.
   void set_world_thread(bool on) {
-    world_thread_ = on;
-    if (!on)
+    if (on != world_thread_)
       stop_world_thread();
+    world_thread_ = on;
   }
   // At a frame's start, before its lock: a worker whose step threw goes (tick_scene stopped the
-  // physics when it saw it), and a scene with a world gets one, once, when `live` (no fixed clock).
+  // physics when it saw it), and a scene with a world gets one, once (OW7e: the host's world is
+  // always a local holon's): on a thread of its own when asked and `live` (no fixed clock), else on
+  // the frame's thread, stepped where follow() would be (tick_scene).
   void start_world_thread(bool live) {
     if (world_worker_ && !world_worker_->error().empty()) {
       realized_.world_worker = nullptr;
       world_worker_.reset();
     }
-    if (!world_thread_ || !live || world_thread_tried_ || !haveScene_ || !realized_.world ||
-        !realized_.physics_binding || !realized_.app)
+    // A thread asked for in a build without threads (single-thread wasm): the frame's thread.
+    const bool threaded = world_thread_ && live && ari::world_worker::available();
+    if (world_worker_ && world_worker_->threaded() != threaded) {
+      stop_world_thread(); // the clock went fixed (or live): the other mode, from this frame
+    }
+    if (world_thread_tried_ || !haveScene_ || !realized_.world || !realized_.physics_binding ||
+        !realized_.app)
       return;
     world_thread_tried_ = true;
     RealizedScene *r = &realized_; // the adapter's: it doesn't move while the worker runs
     ari::world_worker::options o;
+    o.threaded = threaded;
     if (realized_.clock.max_lag > 0.0) // the scene's clock: { max_lag }, else kSimCatchup
       o.max_lag = realized_.clock.max_lag;
     o.capture = [r] { // on the worker, under the lock: the binding may be a restart's new one
@@ -475,11 +485,17 @@ public:
       world_worker_ =
           std::make_unique<ari::world_worker>(*realized_.world, realized_.app->world_clock(), o);
       realized_.world_worker = world_worker_.get();
-      realized_.app->log(1,
-                         "ari: the scene's world steps on a thread of its own, in a local holon\n");
+      realized_.app->log(threaded ? 1 : 2,
+                         threaded ? "ari: the scene's world steps on a thread of its own, in a "
+                                    "local holon\n"
+                                  : "ari: the scene's world steps in a local holon, on the "
+                                    "frame's thread\n");
     } catch (const std::exception &e) {
-      realized_.app->log(1, std::string("ari: the scene's world steps on the frame's thread: ") +
-                                e.what() + "\n");
+      // No holon for it (no Jolt, a quantum no holon runs at): the frame follows the world itself.
+      realized_.app->log(threaded ? 1 : 2,
+                         std::string("ari: the scene's world steps on the frame's thread, in no "
+                                     "holon: ") +
+                             e.what() + "\n");
     }
   }
   void stop_world_thread() {
