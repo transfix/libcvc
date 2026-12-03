@@ -1586,7 +1586,7 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 | OW4 | **Built** (2026-11-19). **Navigators avoid avatars.** Every entity a navigator doesn't drive is a foreign agent to it. | S |
 | OW5 | **Started** (2026-11-21, OW5a: the room's vehicles as kinematic boxes in the client's world; OW5b: the vehicle it drives predicted, on the kinematic plant; OW5c: the statics from the world document; OW5d: the dynamic plant predicted; OW5e: the dynamic4w plant predicted; OW5f: the relay's world switch and generated worlds followed; OW5g: the prediction on the world's ground; OW5h: the relay's surfaces; OW5i: the jolt plant predicted; OW5j: boats predicted; OW5k: the relay's document from a world pack; OW5l: a sea's waves under a predicted boat; OW5m: a vehicle's attitude in its pose; OW5n: a vehicle's spin and steering in its pose; OW5o: the room's vehicles in the car a client drives; OW5p: the room's avatars in it, and the room in a dynamic plant's car; OW5q: a sea the relay's storms grow; OW5r: a sample corrects all of a vehicle's motion). **Clients build the same world,** others kinematic at their playout, their own entity predicted by its controller. | L |
 | OW6 | **Started** (2026-11-20, OW6a: keyboard and mouse; OW6b: gamepads; OW6c: avatars that are vehicles). **Getting in and out of vehicles,** and avatars that are vehicles. OW6a: control schemes per kind (walk, car, boat), the drive axes as shares, brake and reverse apart, the jump, the ask and the rule, the client's prompt and chase camera. OW6b: gamepads (sticks, triggers, buttons per scheme), and their bindings in the Controls window. OW6c: an avatar archetype may be a vehicle, picked beside the look; a first-person walk under mouse look. | M |
-| OW7 | **Started** (2026-11-22, first part: a drawn host's world in a local server-role holon on a thread of its own, `world_worker`, arigl `--world-thread`; OW7a: the gym in a local server-role holon, with people, from Python too, a person hit a person's; OW7b: the traffic world hosting people among its cars, measured; OW7c: cars brake for people; OW7d: scripted people step around cars, and the live check, arisrv hosting traffic.ari with arigl clients over gRPC and WebSocket; §18.2). **The demos in the holon:** grl-snam and grl-snam-dbg on a local server-role holon, then `arisrv` hosting the traffic world with clients walking among the cars. | M |
+| OW7 | **Started** (2026-11-22, first part: a drawn host's world in a local server-role holon on a thread of its own, `world_worker`, arigl `--world-thread`; OW7a: the gym in a local server-role holon, with people, from Python too, a person hit a person's; OW7b: the traffic world hosting people among its cars, measured; OW7c: cars brake for people; OW7d: scripted people step around cars, and the live check, arisrv hosting traffic.ari with arigl clients over gRPC and WebSocket; §18.2). **The demos in the holon:** grl-snam and grl-snam-dbg on a local server-role holon, then `arisrv` hosting the traffic world with clients walking among the cars. The local half, the demos on a local server-role holon, is planned in §18.11 (OW7e to OW7k). | M |
 | OW8 | **Built** (2026-11-21, first part). **A world's rate:** the relay chooses it (a scene's `clock: hz`, `arisrv --sim-hz`) and publishes it, and the clients build their holons at it (§18.9). The policies hold at 60 Hz's 4/60 s tick. Not yet: a change while the relay runs. | S |
 | OW9 | **Built** (2026-11-26 to 28, §18.10; OW9a: the room's water in the client's avatar world, replayed by tick; OW9b: a person's density, floating head-out; OW9c: walker@2, wading, swimming, diving, getting out; OW9d: drawn lying forward, the dive key, a live check; OW9e: a client draws the relay's generated world and its sea, on the relay's keyframe and clock). **Water: wading and swimming.** Today an avatar floats like a cork on the relay and walks on the bed in a client's prediction. OW9a: the same water in the client's avatar world; OW9b: a person's density, floating head-out; OW9c: walker@2, wading slower by depth, swimming at a swimmer's pace and cost, diving, climbing out; OW9d: the swimmer drawn, its controls, the live check. | M |
 
@@ -2084,3 +2084,74 @@ beside walk, car and boat (OW6a); its hints are in the Controls window.
 - **The avatar stays upright in physics.** A swimmer's box is upright, so it is taller in the
   water than a lying swimmer. A swimmer passing under a low dock hits it. A lying box while
   swimming would fix that, at the cost of a shape change mid-run.
+
+### 18.11 The local side: a document's world in a local holon (OW7e to OW7k, planned 2026-12-03)
+
+OW7 has two halves. The relay half is built: `arisrv` runs the traffic world in its server holon,
+and arigl clients walk among its cars (OW7b to OW7d, §18.2) and swim in its sea (OW9, §18.10). The local half is the one
+OW7 named first: grl-snam and grl-snam-dbg on a local server-role holon, in the process that
+draws them, with nav, physics and drawing all from the document's one world. Joe asked
+(2026-12-03) whether One World was finished on the local side. It is not, and this section plans
+the rest.
+
+**Surveyed (2026-12-03, libcvc master 5f1e52b7d, GRL-SNAM and grl-snam-dbg main).**
+
+- **The worker's holon is empty.** `world_worker` (arigl `--world-thread`) builds a server-role,
+  lockstep holon, attaches the scene's `SceneWorld` and steps it on a thread (OW7's first part).
+  Its `avatar_world` has no participants and no spawns, and nothing calls `local_holon()`. The
+  frame reads poses back through the physics binding's capture, not the holon.
+- **Relay-less arigl has no avatar.** `ConferenceSession::setup` returns false without
+  `CVC_ARIADNE_RELAY`, so the holon, the entity playout and `room_view` are never made. The path
+  from keys to intent to avatar (`step_room`) runs only with a relay. The camera's keys move the
+  camera.
+- **`scenes:` worlds step on the frame's thread.** The runtime has one worker, for its main
+  scene; a holon attaches one world (`holon::attach_world`).
+- **Python has no local holon for a document.** `pycvc.WorldGym(..., holon=True)` (OW7a, the
+  default) is the only one. `AriApp` has `step_world`, `grid`, `world_geometry` and `entities()`,
+  on the runtime's running world, with no holon and no world thread.
+- **The demos keep their cars in a world of their own.** No GRL-SNAM port uses `HostCars` or
+  `WorldEntities`. live, fleet, scrub and coph_cars run `pycvc_gl.cars.Cars`, which builds a
+  `nav_sim_world` and a `plant_host` with its own copy of the colliders (`set_geometry`), paced by
+  a Python clock (`SimPacer`) or a fixed number of ticks a frame. The document's SceneWorld (#196,
+  #198) gives them only the grid and the colliders. grl-snam-dbg's `arisrvx` convoy also has its
+  own `sim_world`, beside a relay holon it does not use; only its `training/gym_twin_comm.py` is on
+  the gym's holon (and pushes with `set_intent(force=)`, which the convoy lacks).
+
+**Settled (Joe, 2026-12-03, "Yes, recommended").**
+
+- **The host's world is always a holon.** A local host runs its document's world in a server-role
+  holon on the frame's thread by default, and on a worker thread when asked (`--world-thread`, its
+  pycvc twin). Native and browser hosts take the same path; a single-threaded host simply never
+  starts the worker. The poses must equal today's frame-thread stepping, bit for bit, before the
+  old path goes.
+- **The local user is a participant of the local holon.** Not a client of it: with nothing
+  between them there is nothing to predict, so the user's intent goes straight to the server
+  holon (under the worker's lock when there is one) and `room_view` draws the holon's own poses.
+  An in-process client holon, the relay's path exactly, stays possible later if parity needs it.
+- **Training arms share one world.** Entities that do not collide with one another (a collision
+  group per arm) rather than a holon per arm, so the arms see the same terrain, water and clock.
+- **The demo ports are prettyhatemachine's,** per the ws:libcvc agreement of 2026-11-19; a claim
+  is posted there when OW7h lands.
+
+**Phases.**
+
+| Phase | What | Size | After |
+|---|---|---|---|
+| OW7e | **The host's world is a local holon.** The runtime's main world in a server-role holon whether or not a worker steps it; participants and the document's spawns in it; a server pump that publishes intents and poses without advancing (the holon's owner advances it). Test: the same poses as today's frame-thread follow, bit for bit, through a restart; a participant walks. | M | |
+| OW7f | **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
+| OW7g | **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
+| OW7h | **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
+| OW7i | **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
+| OW7j | **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
+| OW7k | **cars.py's own world retired.** CoPH over entities; `Cars`, `World`'s physics role, the world builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`, `_rasterize`) and its own drawing deleted. `CarsState`, `CarsLog`, the rasters and the panels stay. | M | OW7i, OW7j |
+| ports | **The demos on it** (outside libcvc). GRL-SNAM: vehicle archetypes in live, fleet and scrub; `HostCars` for `Cars`; the torch squad as pose entities; `SimPacer` and the frame-locked ticks gone; traces on the world's. grl-snam-dbg: the convoy in `arisrvx`'s own holon through `WorldEntities`, its comm force as a force. | L | OW7k |
+
+OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
+
+**Open:**
+
+- **Whether the frame-thread holon costs anything.** OW7e measures it beside today's follow
+  before it becomes the only path.
+- **The relay-less user and a relay.** A document that starts local and then joins a room moves
+  its user from the local holon to the relay's; OW7f keeps the two apart and leaves the hand-over
+  for later.
