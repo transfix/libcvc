@@ -46,6 +46,7 @@
 #include <cvc/ariadne/requires.h>     // free_heads: the isolation rules' oidc check
 #include <cvc/ariadne/rich_text.h>    // §5.20 parse_text_style
 #include <cvc/ariadne/sandbox.h>      // SH12: a document from a file or the network, default deny
+#include <cvc/ariadne/sandbox_process.h>   // SH17a: ... in a process of its own
 #include <cvc/ariadne/stream_intrinsics.h> // retarget_document_streams: a move takes its streams
 #include <cvc/ariadne/uri.h>               // parse_uri: a mount's principal (ARIADNE_SHELL.md 4.12)
 #include <cvc/core/app.h>
@@ -3222,8 +3223,36 @@ struct Runtime::Impl {
       std::string trust_key;  // where the slot's opening: keeps trusted publishers
       std::string publisher, signer, signature;
     } sheet;
+    // ARIADNE_SHELL_SH17.md 4.2, 4.8 (SH17a) a top-level application from a file or the network
+    // whose slot's processes: setting runs it in a process of its own: that sandbox process (null
+    // while it runs none), the slot's processes: (its limit, read as each process starts), and
+    // why its process stopped it (status stopped) until it is opened again. `holding`: opened
+    // again after Quit or Restart, it stays quit until its new process answers. `responding` and
+    // `hang_notice`: the last reading, and the notice it posted when it stopped answering.
+    bool own_process = false;
+    bool awaiting_hello = false; // its first process is starting: it opens once that answers
+    std::shared_ptr<SandboxProcess> process;
+    std::shared_ptr<const ProcessesSpec> processes;
+    std::string stopped;
+    bool holding = false;
+    bool responding = true;
+    std::uint64_t hang_notice = 0;
   };
   std::map<std::string, MountSlot> mount_slots_;
+  // ARIADNE_SHELL_SH17.md 4.2 (SH17a) the sandbox processes' launcher, made at the first one with
+  // set_sandbox_options's options; its destructor closes every process it started.
+  SandboxOptions sandbox_options_;
+  std::unique_ptr<SandboxLauncher> sandboxes_;
+  struct Processes {
+    bool own = false;
+    int max = kSandboxMaxDefault;
+  };
+  Processes processes_of(const ProcessesSpec &spec, const std::string &scope) const;
+  bool wants_own_process(const MountSlot &slot, const Widget &w) const;
+  std::string start_sandbox(MountSlot &slot); // "" started, else why not
+  void open_or_start(MountSlot &slot, const Widget &w);
+  void stop_sandboxed(const std::string &sub, MountSlot &slot, const std::string &why);
+  void watch_sandboxes();
   // ARIADNE_SHELL.md 4.3 (SH3): the mounts that carry a scene or datasets, as
   // plan_windows_menu last walked the tree: each load: and each open mounts: entry, with what its
   // world does in the background (Runtime::scene_mounts).
@@ -7541,6 +7570,12 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
 // that has ended leaves its children running). Its state stays, so opening it again (Windows >
 // Applications) resumes it.
 void Runtime::Impl::quit_app(const std::string &scope) {
+  // ARIADNE_SHELL_SH17.md 4.2 (SH17a) Quit ends its sandbox process: close, then a kill 500 ms on.
+  for (auto &[sub, slot] : mount_slots_)
+    if (slot.process && path_under(sub, scope)) {
+      slot.process->close();
+      slot.holding = false;
+    }
   release_front(scope); // ARIADNE_SHELL.md 4.14 the default main window comes back
   for (auto it = mount_ticks_.begin(); it != mount_ticks_.end();) {
     if (path_under(it->first, scope)) {
@@ -7850,8 +7885,15 @@ void Runtime::Impl::publish_mount_status(const MountSlot &slot) {
     // ARIADNE_SHELL.md 4.12 (SH13) a link still being fetched, and 4.5 asking: held back until
     // the user answers what it requires.
     // 4.12 (SH14) and held back by the sheet, until the user answers it.
+    // ARIADNE_SHELL_SH17.md 4.2 (SH17a) and in a process of its own: starting until it answers,
+    // stopped (with the reason, in error) once it stopped on its own.
+    const bool starting =
+        slot.process &&
+        (slot.holding || (!slot.wrapper && slot.process->state() == SandboxState::starting));
     write<std::string>(app, at + "status",
-                       slot.wrapper                                       ? "open"
+                       !slot.stopped.empty()                              ? "stopped"
+                       : starting                                         ? "starting"
+                       : slot.wrapper                                     ? "open"
                        : slot.pending                                     ? "fetching"
                        : !slot.waiting.empty() || !slot.sheet.uri.empty() ? "asking"
                                                                           : "refused");
@@ -7867,7 +7909,7 @@ void Runtime::Impl::publish_mount_status(const MountSlot &slot) {
     write<std::string>(app, src + "signer", slot.source.signer);
     write<std::string>(app, src + "publisher", slot.source.publisher);
     write<long long>(app, src + "from_cache", slot.source.from_cache ? 1 : 0);
-    write<std::string>(app, at + "error", slot.refused);
+    write<std::string>(app, at + "error", slot.stopped.empty() ? slot.refused : slot.stopped);
     write<std::string>(app, at + "principal", slot.principal);
     write<std::string>(app, at + "name", slot.name);
     // ARIADNE_SHELL.md 4.5 the grant tokens it holds (less what the user withdrew), what it asks
@@ -8258,6 +8300,163 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
   }
 }
 
+// ── sandbox processes (docs/roadmap/ARIADNE_SHELL_SH17.md 4.1, 4.2, 4.8; SH17a) ──────────────────
+// A top-level application from a file or the network, in a slot whose processes: setting says so,
+// runs with a process of its own: it opens only once that process has started and answered, and
+// it runs only while the process does. SH17a builds the process and its life; the application's
+// programs still run in this one until SH17c moves them.
+
+Runtime::Impl::Processes Runtime::Impl::processes_of(const ProcessesSpec &spec,
+                                                     const std::string &scope) const {
+  Processes p{spec.own, std::clamp(spec.max, 0, kSandboxSlotsMax)};
+  if (spec.bind.empty())
+    return p;
+  const std::string at = resolve_bind(scope, spec.bind) + cvc::state::SEPARATOR;
+  p.own = read_bool_or(app, at + "own", p.own ? 1 : 0) != 0;
+  if (const double max = read_number_or(app, at + "max", -1.0); max >= 0.0)
+    p.max = static_cast<int>(std::min(max, static_cast<double>(kSandboxSlotsMax)));
+  return p;
+}
+
+bool Runtime::Impl::wants_own_process(const MountSlot &slot, const Widget &w) const {
+  if (!w.mounts || !w.mounts->processes ||
+      !processes_of(*w.mounts->processes, slot.parent_scope).own)
+    return false;
+  // SH17-Q2 one per top-level application: what a sandboxed document mounts runs where it does.
+  if (!scope_principal(app, slot.parent_scope).local())
+    return false;
+  return sandboxed_principal(
+      mount_principal(w, slot.parent_scope, slot.uri, std::string(), slot.catalog));
+}
+
+std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
+  if (!sandboxes_)
+    sandboxes_ = std::make_unique<SandboxLauncher>(sandbox_options_);
+  sandboxes_->set_max_processes(
+      slot.processes ? processes_of(*slot.processes, slot.parent_scope).max : kSandboxMaxDefault);
+  std::string why;
+  slot.process = sandboxes_->start(slot.as, &why);
+  slot.responding = true;
+  return slot.process ? std::string() : why;
+}
+
+// 4.1 the first open: its process starts (refused past the limit, naming it), and the application
+// waits for it as starting. A process that fails to start, or stops before its Hello, stops the
+// application with the reason: it never opens in this process instead (SH17-Q9).
+void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
+  if (!slot.stopped.empty())
+    return; // stopped before it opened: until its entry is opened again
+  const std::string sub = resolve_bind(slot.parent_scope, "includes." + slot.as);
+  if (!slot.process && !slot.wrapper && wants_own_process(slot, w)) {
+    slot.own_process = true;
+    slot.processes = w.mounts->processes;
+    if (const std::string why = start_sandbox(slot); !why.empty())
+      return refuse_mount(slot, why);
+    slot.awaiting_hello = true;
+    publish_mount_status(slot); // starting
+  }
+  if (slot.awaiting_hello) {
+    const SandboxState st = slot.process ? slot.process->state() : SandboxState::stopped;
+    if (st == SandboxState::starting)
+      return;
+    slot.awaiting_hello = false;
+    if (st == SandboxState::stopped)
+      return stop_sandboxed(sub, slot,
+                            slot.process ? slot.process->reason() : std::string("it stopped"));
+  }
+  open_mount(slot, w);
+  // Refused after all (not fetching, not asking): no application, so no process.
+  if (slot.process && !slot.wrapper && !slot.pending && slot.waiting.empty() &&
+      slot.sheet.uri.empty()) {
+    slot.process->close();
+    slot.process.reset();
+  }
+}
+
+// 4.8 its process stopped on its own (it crashed, exited, or was killed for not reading): the
+// application stops with the reason, as Quit stops it (its programs, windows, menus and tray icons
+// go; its state stays), and the feed says so. Nothing restarts it by itself (SH17-Q11): opening it
+// again (Windows > Applications, or the notice's click) starts another process. Before it opened,
+// it is not opened.
+void Runtime::Impl::stop_sandboxed(const std::string &sub, MountSlot &slot,
+                                   const std::string &why) {
+  slot.process.reset();
+  slot.holding = false;
+  slot.stopped = why.empty() ? std::string("it stopped") : why;
+  if (slot.hang_notice != 0)
+    cvc::notify_clear(app, slot.hang_notice);
+  slot.hang_notice = 0;
+  if (slot.wrapper)
+    quit_app(sub);
+  publish_mount_status(slot);
+  cvc::notification n;
+  n.level = 1;
+  n.path = slot.parent_scope;
+  n.source = notify_source(slot.parent_scope);
+  if (slot.wrapper) {
+    n.text = slot.name + " stopped: " + slot.stopped + ". Click to open it again.";
+    n.on = kAppEvent + std::string("open:") + sub;
+  } else {
+    n.text = "Not opened: " + slot.uri + ": " + slot.stopped;
+  }
+  cvc::notify(app, std::move(n));
+}
+
+// Each frame, before the slots are read: what each open application's process did since.
+void Runtime::Impl::watch_sandboxes() {
+  for (auto &[sub, slot] : mount_slots_) {
+    if (!slot.own_process || !slot.wrapper)
+      continue;
+    SandboxProcess *p = slot.process.get();
+    const SandboxState st = p ? p->state() : SandboxState::stopped;
+    if (p && st == SandboxState::stopped && !p->stopped_by_shell()) {
+      stop_sandboxed(sub, slot, p->reason());
+      continue;
+    }
+    if (slot.holding) { // opened again: it runs once its new process answers
+      if (st == SandboxState::running) {
+        slot.holding = false;
+        quit_apps.erase(sub);
+        publish_mount_status(slot);
+        mirror_apps();
+      }
+      continue;
+    }
+    if (st == SandboxState::stopped) {
+      if (!app_running(sub))
+        continue; // quit (or stopped): until it is opened again
+      // Opened again after Quit or a stop, or restarted: another process, the application held
+      // quit until it answers.
+      slot.stopped.clear();
+      if (const std::string why = start_sandbox(slot); !why.empty()) {
+        stop_sandboxed(sub, slot, why);
+        continue;
+      }
+      quit_apps.insert(sub);
+      slot.holding = true;
+      publish_mount_status(slot);
+      continue;
+    }
+    if (st != SandboxState::running)
+      continue;
+    // 4.8 not answering for 5 s: the feed says so, once, until it answers again.
+    if (const bool responding = p->responding(); responding != slot.responding) {
+      slot.responding = responding;
+      if (!responding) {
+        cvc::notification n;
+        n.text = slot.name + " is not responding";
+        n.level = 1;
+        n.path = sub;
+        n.source = notify_source(slot.parent_scope);
+        slot.hang_notice = cvc::notify(app, std::move(n));
+      } else if (slot.hang_notice != 0) {
+        cvc::notify_clear(app, slot.hang_notice);
+        slot.hang_notice = 0;
+      }
+    }
+  }
+}
+
 // One pass: read every slot's entries, close what went or changed (and return), else open what is
 // new and parse again what changed on disk. True when anything changed: the caller plans the
 // windows menu again, which finds the slots of the mounts just opened, and calls again.
@@ -8368,14 +8567,20 @@ bool Runtime::Impl::reconcile_mounts_once() {
       slot.has_argv = x.has_argv;
       slot.argv = x.argv;
       MountSlot &s = mount_slots_.emplace(x.sub, std::move(slot)).first->second;
-      open_mount(s, *x.w);
+      open_or_start(s, *x.w); // ARIADNE_SHELL_SH17.md 4.2 (SH17a) its own process first
       changed = true;
       continue;
     }
     MountSlot &s = it->second;
     if (s.pending && !s.wrapper) { // 4.12 (SH13) a link being fetched: has it landed?
-      open_mount(s, *x.w);
+      open_or_start(s, *x.w);
       changed = changed || !s.pending;
+      continue;
+    }
+    // ARIADNE_SHELL_SH17.md 4.2 (SH17a) its sandbox process starting: has it answered?
+    if (s.awaiting_hello) {
+      open_or_start(s, *x.w);
+      changed = changed || s.wrapper || !s.stopped.empty();
       continue;
     }
     if (s.stale && s.wrapper) {
@@ -8449,6 +8654,7 @@ bool Runtime::Impl::reconcile_mounts_once() {
 void Runtime::Impl::reconcile_mounts() {
   if (mounts_widgets_.empty() && mount_slots_.empty())
     return;
+  watch_sandboxes(); // ARIADNE_SHELL_SH17.md 4.8 (SH17a) what their processes did since
   // A pass per level of nesting: a mount opened in one pass has its own slots found by the plan
   // made after it. Bounded; what is left waits for the next frame.
   for (int pass = 0; pass < 8; ++pass) {
@@ -11368,6 +11574,13 @@ Runtime::Impl::~Impl() {
   } catch (const std::exception &e) {
     teardown_note("tearing down", "closing its resources", e.what());
   }
+  // ARIADNE_SHELL_SH17.md 4.8 (SH17a) each sandbox process closed (close, then a kill 500 ms on),
+  // waited for, and its threads joined.
+  try {
+    sandboxes_.reset();
+  } catch (const std::exception &e) {
+    teardown_note("tearing down", "closing its sandbox processes", e.what());
+  }
   // Then reap the document's whole process group, so a parked (await/sleep/msg-recv) action never
   // lingers after its Runtime is gone (kill_and_reap). Group 0 is touched only if this document
   // used it (exec_scheduler() builds it lazily).
@@ -13990,6 +14203,13 @@ std::vector<Runtime::KeptApp> Runtime::kept_apps() const {
 
 void Runtime::set_app_opening(std::function<void(const KeptApp &)> fn) {
   m_->app_opening_ = std::move(fn);
+}
+
+void Runtime::set_sandbox_options(const SandboxOptions &options) { m_->sandbox_options_ = options; }
+
+std::shared_ptr<SandboxProcess> Runtime::sandbox_process(const std::string &scope) const {
+  const auto s = m_->mount_slots_.find(scope);
+  return s == m_->mount_slots_.end() ? nullptr : s->second.process;
 }
 
 std::vector<Runtime::MountState> Runtime::mounts() const {

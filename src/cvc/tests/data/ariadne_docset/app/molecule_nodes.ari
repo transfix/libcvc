@@ -1,15 +1,19 @@
 # The browser smoke test's molecule nodes (src/arigl/web/test/arigl_web_smoke.mjs): the `molecule`
 # node type on PDB entry 1GRL (examples/data/molecules, loaded as app data: the page follows the
 # data: entry, and the page config at /apps/mol/ preloads the same file) as a cartoon and as
-# ball-and-stick, each built as a sliced job on the page's scheduler. The page has no impostor
-# spheres (WebGL 2 has no geometry shaders), so ball-and-stick's spheres are tessellated from the
-# first build. A document of its own, apart from molecule.ari's skeleton, so a failing case says
-# which of the two stopped. Once both are drawn it prints one line the test waits for. Every 300
-# ticks until then it prints each node's status and phase, which a failing case's report shows.
+# ball-and-stick, each built as a sliced job on the page's scheduler, the ball-and-stick set up in
+# the molecule_view component's window (components/mol, embedded in the page). The page has no
+# impostor spheres (WebGL 2 has no geometry shaders), so ball-and-stick's spheres are tessellated
+# from the first build. A document of its own, apart from molecule.ari's skeleton, so a failing
+# case says which of the two stopped. Once both are drawn it prints one line the test waits for.
+# Every 300 ticks until then it prints each node's status and phase, which a failing case's report
+# shows.
 meta: {min_libcvc: 4.0.0}
 customs:
   - node: molecule
     required: true
+import:
+  - cvc://components/mol/molecule_view.ari
 data:
   grl: ../data/molecules/1grl.pdb
 init: (state-set "mol.ticks" 0)
@@ -54,6 +58,8 @@ windows:
         chrome: false
         width: 320
         height: 240
+  - include: molecule_view
+    args: { node: atoms, title: Atoms, id: atoms_view }
 scene:
   chrome: false
   main_view: { hide: [atoms] }

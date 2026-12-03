@@ -1,0 +1,205 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// sandbox_process.h — a sandboxed application's own OS process (its sandbox process) and the
+// launcher that starts and watches it (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2, 4.8, 4.10; SH17a).
+//
+// The shell starts `ari-sandbox` (src/ari-sandbox) for an application whose principal is file:
+// or remote:, when its slot's processes: setting says so. What SH17a builds:
+//   - the binary, found next to the libcvc library the shell loaded (or in ../bin beside it), never
+//     on PATH;
+//   - a session of its own: setsid on POSIX; CREATE_NEW_PROCESS_GROUP and CREATE_NO_WINDOW on
+//     Windows. A Ctrl-C at the terminal reaches the shell alone;
+//   - only its pipe inherited: a socketpair as fd 3 on POSIX, two anonymous pipes through
+//     PROC_THREAD_ATTRIBUTE_HANDLE_LIST on Windows. Its stdout and stderr are a log pipe that the
+//     launcher reads, rate-limited, into the process's own log (log()), never the terminal. Its
+//     environment is empty except what its loader needs (SystemRoot and PATH on Windows, a
+//     LD_LIBRARY_PATH or DYLD_LIBRARY_PATH the shell has elsewhere), and its working directory is
+//     an empty one of the launcher's;
+//   - its warm-up (the evaluator run once, its pid drawn from its range), then Hello: the protocol,
+//     the build id and its capabilities. Another build is refused ("ari-sandbox is from another
+//     build");
+//   - ping and pong; close, then a kill 500 ms later; kill;
+//   - exit and hang detection: an exit or a closed pipe stops it with the reason; no pong for 5 s
+//     marks it not responding; more than 4 MiB waiting to be sent (it stopped reading) kills it;
+//   - its death with the shell: a job object that kills on close (Windows), PR_SET_PDEATHSIG set
+//     from the launcher's own long-lived thread (Linux), its pipe's end of file (macOS, the BSDs);
+//   - its pid range: its slot times 2^24, slots numbered from 1 and freed when it is reaped;
+//   - at most max_processes at once (16, SH17-Q19); the next is refused, naming the limit.
+// No OS confinement yet (SH17e), and nothing of a document runs in it yet (SH17c).
+//
+// The wire (4.10), in two layers. The framing: each frame is a 4-byte little-endian length, then
+// its body, at most 4 MiB; a longer one stops the process. The body codec, apart from it: in SH17a
+// one CBOR map (value_cbor.h, decoded strictly, with its depth limit) whose "k" names its kind. The
+// shell takes hello, ping, pong and close from the child; any other kind, or a body that is not
+// such a map, stops it, as 4.10 does for an unlisted Frame kind. SH17b replaces the body codec
+// with the state transport's protobuf Frame (Joe, 2026-12-01: "Keep Frame, need protobuf") and
+// keeps the framing.
+//
+// No state is static: a launcher is an object its owner keeps (Runtime::Impl, one per shell).
+#ifndef CVC_ARIADNE_SANDBOX_PROCESS_H
+#define CVC_ARIADNE_SANDBOX_PROCESS_H
+
+#include <cstddef>
+#include <cstdint>
+#include <cvc/state/state_exec/types.h>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace cvc::ariadne {
+
+constexpr std::size_t kSandboxFrameMax = std::size_t{4} << 20;     // 4.10
+constexpr std::size_t kSandboxSendQueueMax = std::size_t{4} << 20; // 4.8 it stopped reading
+constexpr int kSandboxProtocol = 1;
+constexpr int kSandboxPidShift = 24;   // 4.4 a slot's pids: slot << 24 and up
+constexpr int kSandboxMaxDefault = 16; // SH17-Q19
+// The highest slot whose range fits a pid (an int): 127 << 24 is the last below 2^31.
+constexpr int kSandboxSlotsMax = 127;
+
+// This build's id (version, commit, compiler and configuration). ari-sandbox sends its own, built
+// into it; one that differs is refused.
+std::string sandbox_build_id();
+// What this build of libcvc gives a sandbox process (its Hello's capabilities, with the binary's
+// own added).
+std::vector<std::string> sandbox_capabilities();
+
+// The body codec, the seam SH17b replaces: a message's body, and the message a body holds. The
+// decode throws std::runtime_error, naming it, for a body that is not CBOR (decode_cbor's own
+// checks, kMaxCborDepth among them), not a map, or a map with no string "k".
+std::string encode_sandbox_body(const cvc::state_exec::value_t &msg);
+cvc::state_exec::value_t decode_sandbox_body(std::string_view body);
+// The framing: a body with its length before it (std::length_error past kSandboxFrameMax), and
+// every whole frame's body taken off the front of `buf` (std::runtime_error, naming it, for a
+// length past kSandboxFrameMax, read before the rest of the frame arrives).
+std::string frame_sandbox_body(std::string_view body);
+void take_sandbox_bodies(std::string &buf, std::vector<std::string> &out);
+// Both layers: one message framed, and every whole frame's message taken off `buf` (the errors of
+// both).
+std::string encode_sandbox_frame(const cvc::state_exec::value_t &msg);
+void take_sandbox_frames(std::string &buf, std::vector<cvc::state_exec::value_t> &out);
+// The kinds the shell takes from a sandbox process.
+bool sandbox_kind_taken(const std::string &kind);
+// A message's field (nil when absent or `msg` is not a dict), and its kind ("" for none).
+cvc::state_exec::value_t sandbox_field(const cvc::state_exec::value_t &msg, const std::string &key);
+std::string sandbox_kind(const cvc::state_exec::value_t &msg);
+
+// ari-sandbox where the shell looks for it: next to the libcvc library that holds this code (or the
+// program, when libcvc is linked in), else in ../bin beside it. Empty when neither exists.
+std::filesystem::path sandbox_binary();
+
+enum class SandboxState { starting, running, stopped };
+const char *sandbox_state_name(SandboxState s);
+
+struct SandboxHello {
+  long long protocol = 0;
+  std::string build_id;
+  std::vector<std::string> capabilities;
+  std::string app;
+  long long pid_base = 0;
+  long long warm_pid = 0; // the pid its warm-up drew, in its range
+};
+
+struct SandboxOptions {
+  std::filesystem::path binary;        // empty: sandbox_binary()
+  std::vector<std::string> extra_args; // after its own (a test build's hooks)
+  double hello_timeout = 15.0;         // seconds from its start to its Hello
+  double ping_interval = 1.0;
+  double hang_after = 5.0; // no pong for this long while pings were sent: not responding
+  double close_grace = 0.5;
+  std::size_t send_queue_max = kSandboxSendQueueMax;
+  std::size_t log_lines = 200; // its log keeps the last lines
+  int log_rate = 100;          // lines a second it keeps; the rest are counted (log_dropped)
+  int max_processes = kSandboxMaxDefault;
+};
+
+class SandboxLauncher;
+
+// One sandbox process. Its launcher starts, watches and reaps it; every member may be called from
+// any thread.
+class SandboxProcess {
+public:
+  ~SandboxProcess();
+  SandboxProcess(const SandboxProcess &) = delete;
+  SandboxProcess &operator=(const SandboxProcess &) = delete;
+
+  const std::string &app() const;
+  int slot() const;
+  std::int64_t pid_base() const; // slot << kSandboxPidShift
+  SandboxState state() const;
+  // Why it stopped ("" while it runs): "it exited (code 3)", "it crashed (signal 11, SIGSEGV)",
+  // "ari-sandbox is from another build", "killed: it stopped reading its pipe", "closed", ...
+  std::string reason() const;
+  // Whether it stopped because the shell asked it to (close() or kill()), not on its own.
+  bool stopped_by_shell() const;
+  // False once no pong came for hang_after while pings were sent; true again at the next pong.
+  bool responding() const;
+  SandboxHello hello() const; // once running
+  long long os_pid() const;   // 0 until it is started
+  // Queues `msg` for it; false once it is stopping. Past send_queue_max waiting, it is killed.
+  bool send(const cvc::state_exec::value_t &msg);
+  std::size_t queued_bytes() const;
+  // close, then kill after close_grace; kill at once. Neither waits.
+  void close();
+  void kill(const std::string &why);
+  // Waits up to `seconds` for it to reach `s` (stopped also ends a wait for running); true when it
+  // is in `s`.
+  bool wait(SandboxState s, double seconds) const;
+  // Sends a ping and waits up to `seconds` for its pong.
+  bool ping(double seconds);
+  // Its private memory now in bytes: Windows' private usage, Linux's private resident pages
+  // (smaps_rollup), macOS's physical footprint; 0 when the platform cannot say or it is gone.
+  std::uint64_t memory() const;
+  // The lines it wrote to stdout and stderr (the last log_lines), and how many past log_rate.
+  std::vector<std::string> log() const;
+  std::uint64_t log_dropped() const;
+  // Windows: the file names of the modules loaded in it now (lower case). Elsewhere empty.
+  std::vector<std::string> modules() const;
+
+  struct Impl;
+
+private:
+  friend class SandboxLauncher;
+  explicit SandboxProcess(std::shared_ptr<Impl> impl);
+  std::shared_ptr<Impl> m_;
+};
+
+// Starts sandbox processes and watches them, from a thread of its own (the one that starts them:
+// Linux's PR_SET_PDEATHSIG fires when the thread that started a child ends). Destroying it closes
+// every process it started (close, close_grace, kill) and waits for them.
+class SandboxLauncher {
+public:
+  explicit SandboxLauncher(SandboxOptions options = {});
+  ~SandboxLauncher();
+  SandboxLauncher(const SandboxLauncher &) = delete;
+  SandboxLauncher &operator=(const SandboxLauncher &) = delete;
+
+  // Starts one for application `app` (an id the child is told). Null, with `why` set, when the
+  // launcher already runs max_processes or this host cannot start processes. A process that fails
+  // to start is returned anyway, and stops with the reason.
+  std::shared_ptr<SandboxProcess> start(const std::string &app, std::string *why = nullptr);
+  // How many it runs now: started and not yet reaped.
+  int live() const;
+  int max_processes() const;
+  // 0 to kSandboxSlotsMax; a lower limit stops none of those running.
+  void set_max_processes(int n);
+  const SandboxOptions &options() const;
+
+  struct Impl;
+
+private:
+  std::unique_ptr<Impl> m_;
+};
+
+} // namespace cvc::ariadne
+
+#endif // CVC_ARIADNE_SANDBOX_PROCESS_H

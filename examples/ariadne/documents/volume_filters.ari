@@ -1,15 +1,21 @@
 # volume_filters.ari — VolumeRover2's Tools > filters as an Ariadne document: VolRover's own Visible
-# Human CT (examples/data/fem/vh4.rawiv, a torso, 128^3 bytes) on three volume_slice planes and in
-# a slice view, filtered by the volume_filters component (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md
+# Human CT (examples/data/fem/vh4.rawiv, head and torso, 128^3 bytes) before and after a filter,
+# side by side, through the volume_filters component (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md
 # V0): bilateral filtering, contrast enhancement, anisotropic diffusion or GDTV, each a job beside
 # the frame (volume.filter-start, cvc::volume_filter_job).
 #
-# The app holds the CT (data: ct). The planes and the slice view show it, and the Filters window
-# views it too: none of them reads the file or keeps a copy. Pick a filter, set its parameters
-# (VolumeRover2's defaults to start) and press Run; the progress bar names the pass the filter is
-# on, and Stop ends it, leaving the CT as it was. When the job is done, on_tick's
-# (volume-filters-step ...) puts the result back as the CT's volume (data-put): the planes and the
-# slice view redraw on it, and the next Run filters the filtered CT. Original reads the CT again.
+# The app holds the CT (data: ct). Once it is in, on_tick puts the CT's volume again as a second
+# output of the same dataset, original (data-put): the Before plane views that one, which no filter
+# replaces. The Filters window views the CT's volume and, on open, runs a bilateral filter that
+# smooths the scan's noise and keeps its edges; the progress bar names the pass. When the job is
+# done, on_tick's (volume-filters-step ...) puts the result back as the CT's volume, so the After
+# plane and the 3D planes redraw on it while Before keeps the scan as it was. Pick another filter,
+# set its parameters and press Run: each filter works on the last result, so filters chain;
+# Original reads the CT again. None of the views reads the file or keeps a copy.
+#
+# The Before and After views look at one coronal plane (the scan seen from the front) and move
+# together: drag either to pan, the wheel zooms about the pointer, and the slider moves both
+# planes. The 3D view shows that plane and two more of the filtered CT, see-through.
 #
 #   ariadne_hello examples/ariadne/documents/volume_filters.ari --component-path src/cvc/ariadne
 #   arigl run --component-path src/cvc/ariadne examples/ariadne/documents/volume_filters.ari
@@ -25,17 +31,74 @@ requires:
 import:
   - cvc://components/volume/volume_filters.ari
 
-# The app holds the data. The planes, the slice view and the filters show it.
+# The app holds the data. The planes, the views and the filters show it.
 data:
   ct: ../../data/fem/vh4.rawiv
 
-# The main view opens on the CT from a little further out than the scene's own bounds; each tick
-# puts a finished job's result back as the CT's volume.
+# A bilateral filter to start, with a radiometric sigma (15) below the steps between air, lung, soft
+# tissue and bone, so it smooths the scan's noise and keeps those edges (VolumeRover2's 200 spans
+# the scan's whole range: a plain blur). Each result is put back once its job ends.
+init: |
+  (state-set "volume_filters.filter" "bilateral")
+  (state-set "volume_filters.radiometric_sigma" "15")
+  (state-set "volume_filters.apply" "1")
+
+functions: |
+  ; The Before and After views' poses (a slice view's camera keeps its pan and zoom under
+  ; <prefix>.viewers.<view>.camera.slice.*, and takes a value written there), kept together: the
+  ; one that moved away from the pose last kept is copied to the other.
+  (defun vf-pose (key)
+    (list (state-get (str-concat key ".center.x")) (state-get (str-concat key ".center.z"))
+          (state-get (str-concat key ".scale"))))
+  (defun vf-put-pose (key p)
+    (state-set (str-concat key ".center.x") (nth p 0))
+    (state-set (str-concat key ".center.z") (nth p 1))
+    (state-set (str-concat key ".scale") (nth p 2)))
+  (defun vf-near (a b)
+    (if (or (is-null a) (is-null b) (= a "") (= b ""))
+        (= a b)
+        (and (< (- (float a) (float b)) 0.0001) (> (- (float a) (float b)) -0.0001))))
+  (defun vf-same (p q)
+    (and (vf-near (nth p 0) (nth q 0)) (vf-near (nth p 1) (nth q 1)) (vf-near (nth p 2) (nth q 2))))
+  (defun vf-sync-views ()
+    (set a (vf-pose "viewers.after.camera.slice"))
+    (set b (vf-pose "viewers.before.camera.slice"))
+    (set k (vf-pose "vf.kept"))
+    (if (or (is-null (nth a 2)) (= (nth a 2) "") (is-null (nth b 2)) (= (nth b 2) ""))
+        #f
+        (if (not (vf-same a k))
+            (begin (vf-put-pose "viewers.before.camera.slice" a) (vf-put-pose "vf.kept" a))
+            (if (not (vf-same b k))
+                (begin (vf-put-pose "viewers.after.camera.slice" b) (vf-put-pose "vf.kept" b))
+                #f))))
+
+# Each tick: the CT's volume is kept as original once it is in; the first filter starts; a finished
+# job's result is put back; the After caption names what was put back (or says the CT was read
+# again); the Before plane and the 3D view's follow the slider; and the two views move together.
 on_tick: |
-  (if (!= (state-get "vf.opened") "1")
-      (begin (state-set "viewers.main.camera.frame" "-40 -40 -40 168 168 168")
-             (state-set "vf.opened" "1")))
+  (if (and (= (state-get "data.ct.status") "ready") (is-null (state-data-get "data.ct.original")))
+      (data-put "ct" "original" (state-data-get "data.ct.volume"))
+      #f)
+  (if (and (!= (state-get "vf.started") "1") (not (is-null (state-data-get "data.ct.original"))))
+      (begin (volume-filters-run "volume_filters" "ct")
+             (state-set "vf.started" "1"))
+      #f)
   (volume-filters-step "volume_filters" "ct")
+  (set applied (or (state-get "volume_filters.job.applied") ""))
+  (if (!= applied (or (state-get "vf.applied") ""))
+      (begin (state-set "vf.applied" applied)
+             (state-set "vf.after" (or (state-get "volume_filters.job.status") ""))
+             (state-set "vf.rev" (state-get "data.ct.rev")))
+      (if (!= (state-get "data.ct.rev") (or (state-get "vf.rev") ""))
+          (begin (state-set "vf.after" "the CT as loaded")
+                 (state-set "vf.rev" (state-get "data.ct.rev")))
+          #f))
+  (set y (state-get "graphics.root.children.after_c.slice.index"))
+  (if (!= y (state-get "graphics.root.children.before_c.slice.index"))
+      (begin (state-set "graphics.root.children.before_c.slice.index" y)
+             (state-set "graphics.root.children.after_c3d.slice.index" y))
+      #f)
+  (vf-sync-views)
 
 menubar:
   - menu: Sim
@@ -57,52 +120,129 @@ windows:
   - include: volume_filters
     args: { data: ct, title: Filters }
     pos: [8, 30]
-    size: [330, 330]
-  # The z plane, looked at straight down: the slice the filters change most visibly.
-  - window: Slice
-    id: slice
-    pos: [8, 370]
-    size: [330, 380]
+    size: [300, 340]
+  # The filtered CT in 3D: the coronal plane and two more, see-through.
+  - window: 3D
+    id: planes3d
+    pos: [8, 378]
+    size: [300, 300]
     children:
       - type: viewport
-        view: slice
-        mode: slice
-        axis: z
+        view: planes3d
+        show: [planes]
+        azimuth: 30
+        elevation: 15
         chrome: false
         clear_color: [0.04, 0.045, 0.06]
-        width: 310
-        height: 310
-        caption: "drag: pan   wheel: zoom"
-      - slider_int: Z plane
-        bind: graphics.root.children.slice_z.slice.index
+        width: 280
+        height: 250
+        caption: "drag: orbit   wheel: zoom"
+  # One coronal plane before and after, looked at from the front, side by side. The views leave the
+  # window room to spare: a horizontal group wraps an item that does not fit, and the browser's
+  # font is taller, so the window may scroll there and its scrollbar takes width.
+  - window: Before and after
+    id: compare
+    pos: [316, 30]
+    size: [944, 600]
+    children:
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - type: group
+            children:
+              - type: viewport
+                view: before
+                mode: slice
+                axis: y
+                show: [before]
+                chrome: false
+                clear_color: [0.0, 0.0, 0.0]
+                width: 440
+                height: 440
+                caption: "Before"
+              - text: "Before: the CT as loaded"
+          - type: group
+            children:
+              - type: viewport
+                view: after
+                mode: slice
+                axis: y
+                show: [after]
+                chrome: false
+                clear_color: [0.0, 0.0, 0.0]
+                width: 440
+                height: 440
+                caption: "After"
+              - text: After
+                bind: vf.after
+      - slider_int: Coronal plane
+        bind: graphics.root.children.after_c.slice.index
         lo: 0
         hi: 127
+      - text: "drag: pan   wheel: zoom   double-click: frame   (the two views move together)"
 
+# Behind the windows, a gradient in the scene's background colours, in place of the main view: the
+# planes are drawn in the three views, and the main view's camera would show them between the
+# windows.
+main_window:
+  show: gradient
+  gradient: { colors: ["#1a1f29", "#050508"] }
+
+# Every plane is mirrored in z (scale -1): the scan's first plane is the top of the head, so with
+# z up, as a view down y draws it, the head would be at the bottom.
 scene:
   chrome: false
   background: { top: [0.10, 0.12, 0.16], bottom: [0.02, 0.02, 0.03] }
   nodes:
-    # Three planes of the CT, grey from air to bone. Each follows the dataset itself (its voxels
-    # shared), so each redraws when a filter's result is put back.
-    - node: slice_z
+    # The CT as loaded: the dataset's original output, which no filter replaces.
+    - node: before_c
+      type: volume_slice
+      source: { data: ct, item: original }
+      axis: y
+      index: 94
+      transform: { scale: [1, 1, -1] }
+      tags: [before]
+      transfer_function: &ct_tf
+        domain: [0, 160]
+        color: [[0, 0, 0, 0], [0.4, 0.45, 0.42, 0.4], [1, 1, 0.98, 0.94]]
+    # The CT's volume, which each filter's result replaces: the After plane, drawn as Before is,
+    # and three planes for the 3D view. Each follows the dataset (its voxels shared), so each
+    # redraws when a result is put back. The 3D planes draw air clear and the rest through the
+    # transfer function's alpha (opaque: 0), so the 3D view sees through them.
+    - node: after_c
+      type: volume_slice
+      source: { data: ct }
+      axis: y
+      index: 94
+      transform: { scale: [1, 1, -1] }
+      tags: [after]
+      transfer_function: *ct_tf
+    - node: after_c3d
+      type: volume_slice
+      source: { data: ct }
+      axis: y
+      index: 94
+      transform: { scale: [1, 1, -1] }
+      opaque: 0
+      tags: [planes]
+      transfer_function: *ct_tf
+    - node: after_z
       type: volume_slice
       source: { data: ct }
       axis: z
       index: 70
-      transfer_function: &ct_tf
-        domain: [0, 160]
-        color: [[0, 0, 0, 0], [0.4, 0.45, 0.42, 0.4], [1, 1, 0.98, 0.94]]
-    - node: slice_y
-      type: volume_slice
-      source: { data: ct }
-      axis: y
-      index: 64
+      transform: { scale: [1, 1, -1] }
+      opaque: 0
+      tags: [planes]
       transfer_function: *ct_tf
-    - node: slice_x
+    - node: after_x
       type: volume_slice
       source: { data: ct }
       axis: x
       index: 64
+      transform: { scale: [1, 1, -1] }
+      opaque: 0
+      tags: [planes]
       transfer_function: *ct_tf
   lights:
     - rig: three_point
