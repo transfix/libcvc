@@ -1376,6 +1376,13 @@ if(NOT EMSCRIPTEN)
   add_test(NAME cvcgl_ari_golden
            COMMAND cvcgl_ari_golden ${CMAKE_CURRENT_SOURCE_DIR}/test/golden
                    ${CMAKE_CURRENT_BINARY_DIR}/ari_golden)
+  # Every golden document rendered and compared in one process: 142-150 s in a Linux Debug job
+  # (Xvfb, llvmpipe) on 2026-12-02, and more as goldens are added. On a runner about twice as
+  # slow (cvcgl_ariadne_views 65 s instead of 30-34 s, cvcgl_volren_node 1028 s instead of
+  # 346-362 s) it ran past ctest's 300 s on all three tries (#1623's and #1501's package-linux /
+  # libcvc-debug jobs, 2026-12-02). Its own budget, as cvcgl_ariadne_volume_restyle's, so only a
+  # real hang fails.
+  set_tests_properties(cvcgl_ari_golden PROPERTIES TIMEOUT 1200)
 endif()
 
 # Ariadne `viewport` widgets and node `tags:` (scene_views.h): each widget's mirror viewport, the
