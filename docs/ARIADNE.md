@@ -5148,6 +5148,9 @@ and a grid, and smooths it with `volume.filter`.
 [`volume_filters.ari`](../examples/ariadne/documents/volume_filters.ari) runs VolumeRover2's four
 filters (bilateral, contrast enhancement, anisotropic diffusion, GDTV: `volume.filter`'s `filter`)
 on a CT through the `volume_filters` component (§6.5), and puts each result back with `data-put`.
+It first puts the CT's volume again under a second item of the same dataset (`original`, no copy),
+which a `volume_slice` node with `source: { data: ct, item: original }` draws: the scan before any
+filter, beside the filtered one.
 
 **Region and water (`region:`, `water_level:`).** On a data node with `body:` (and on a
 `generated_world` node, for `region:`), two props shape the world the physics and the navigator

@@ -14,6 +14,7 @@
     "volume_grid_ari",
     "volume_grid_segment_ari",
     "volume_grid_contours_ari",
+    "volume_filters_ari",
     "material_classes_ari",
     "skeleton_lab_ari",
     "molecule_view_ari",
@@ -250,6 +251,15 @@
       "blurb":
           "The volume_grid component's Contours tab over the bunny's signed distance field: the document traces the field's zero level on every third plane into the object bunny and the contour tiler tiles those curves into a surface in the 3D view, a slice at a time while the views stay live. Pick the object drawn and click in the slice view to draw its curve on any plane, click the first point to close it, Shift+click to start another, drag a point to move it; each object draws linear or as a spline. Tile tiles every object's closed curves; Save writes them as .cvcc, .contour or .pcd.",
       "thumb": "img/volume_grid_contours_ari.jpg"
+    },
+    "volume_filters_ari": {
+      "app": "arigl",
+      "doc": "volume_filters",
+      "title": "volume filters",
+      "desc": "VolumeRover2's four volume filters on a CT, before and after side by side",
+      "blurb":
+          "VolumeRover2's Tools › filters, ported to libcvc, as a component over data the app holds: bilateral filtering, contrast enhancement, anisotropic diffusion and GDTV, on VolRover's own Visible Human CT of a head and torso. On open a bilateral filter smooths the scan's noise and keeps its edges, a slice at a time on the page's scheduler, so the page keeps drawing while the progress bar names the pass; the result goes back into the dataset, and the After view and the 3D planes redraw on it while Before keeps the scan as it was. Pick a filter, set its parameters and press Run: each works on the last result, so filters chain, and Original reads the CT again. Before and After look at one coronal plane and move together: drag to pan, the wheel zooms, the slider moves the plane.",
+      "thumb": "img/volume_filters_ari.jpg"
     },
     "material_classes_ari": {
       "app": "arigl",
