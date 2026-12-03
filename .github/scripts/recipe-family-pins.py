@@ -17,6 +17,11 @@ them provides (libcvc-cuda provides libcvc) must carry `version: "==<X.Y.Z>"`, w
 CMakeLists.txt's project VERSION (which every recipe's upstream_version already equals: the
 recipe-version CI job checks that).
 
+A data package (`kind: data`, the FUMPE cases) is not part of the release: it holds no libcvc
+code, carries its dataset's version, and needs a tool like cvc-cli only to build its files, so
+its own dependencies keep the range it states (a floor: the first release with the command it
+runs), and it is not a family name that others must pin.
+
 cvcpkg reads `==X.Y.Z` with no `+cvc.N` as "this upstream version, any revision"
 (cvcpkg/semver.py), so a `+cvc.N` rebuild of either side still satisfies it. Its resolver
 backtracks, so while a release is half-published a consumer gets the newest release whose
@@ -49,11 +54,19 @@ def project_version(root):
     return None
 
 
+def is_data(recipe):
+    """A data package (recipe.kind: data): versioned by its dataset, outside the release."""
+    return ((recipe or {}).get("recipe") or {}).get("kind") == "data"
+
+
 def load_recipes(root):
+    """The release's recipes by directory name: every recipe but the data packages."""
     recipes = {}
     for path in sorted((root / RECIPES).glob("*/recipe.yaml")):
         with open(path, encoding="utf-8") as f:
-            recipes[path.parent.name] = yaml.safe_load(f)
+            recipe = yaml.safe_load(f)
+        if not is_data(recipe):
+            recipes[path.parent.name] = recipe
     return recipes
 
 
@@ -159,9 +172,12 @@ def main(argv):
     want = f"=={version}"
 
     if write:
-        ours = family_names(load_recipes(root))
+        recipes = load_recipes(root)
+        ours = family_names(recipes)
         total = 0
         for path in sorted((root / RECIPES).glob("*/recipe.yaml")):
+            if path.parent.name not in recipes:
+                continue  # a data package keeps its own ranges
             n = write_pins(path, ours, want)
             if n:
                 print(f"{path.relative_to(root).as_posix()}: {n} pin(s) -> {want}")

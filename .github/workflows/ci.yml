@@ -80,6 +80,8 @@ jobs:
   # carrying the NEW code — which is exactly what happened between
   # 3.2.4 and 3.3.0: the source moved and all 15 recipes stayed put.
   # Nothing errored, so it went unnoticed until release time.
+  # A data package (`kind: data`, the FUMPE cases) holds no libcvc code
+  # and carries its dataset's version, so both steps skip it.
   recipe-version:
     name: recipes match CMakeLists version
     runs-on: ubuntu-24.04
@@ -100,6 +102,8 @@ jobs:
           echo "CMakeLists.txt version: $want"
           bad=0
           for r in cvcpkg/recipes/*/recipe.yaml; do
+            # A data package is versioned by its dataset, not by libcvc.
+            if grep -qE '^  kind: data([[:space:]]|$)' "$r"; then continue; fi
             got=$(grep -oE '^  upstream_version: "[^"]+"' "$r" | head -1 | cut -d'"' -f2 || true)
             [ -n "$got" ] || continue
             if [ "$got" != "$want" ]; then
