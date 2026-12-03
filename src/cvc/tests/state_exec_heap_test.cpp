@@ -932,8 +932,13 @@ TEST(IsolationWalkTest, APrivateHeapIsIsolated) {
   // outside the process holds any of it, in either mode, and the census keeps what was walked.
   const environment_ptr base = frozen_base();
   auto env = environment::extend(base);
+  // What the script captures is tracked in a registry that outlives the evaluator (gone before
+  // the walk, so it holds nothing the walk would count), and that collects the script's cycles
+  // once the process is gone, so nothing outlives the case (LeakSanitizer).
+  cycle_registry_ptr registry = make_cycle_registry();
   {
     stackless_evaluator ev(env);
+    ev.set_cycle_registry(registry.get());
     ev.evaluate_script("(begin (set acc (list 1 2 (list 3))) (defun f (x) (+ x 1)) (set d (dict)) "
                        "(set-attr d \"k\" acc) (set g (generator (lambda () (yield acc)))) "
                        "(set e (ValueError \"no\")) (defclass P (init (self) self)) (set o (P)))",
@@ -950,10 +955,10 @@ TEST(IsolationWalkTest, APrivateHeapIsIsolated) {
   EXPECT_EQ(census.size(), r.nodes);
   const isolation_report reach = walk_one(*p, reach_mode());
   EXPECT_TRUE(reach) << reach.message();
-  // The cycles through the scope (the closure, the generator, the class's methods) are broken,
-  // so nothing outlives the case (LeakSanitizer).
-  for (const char *name : {"f", "g", "P", "o", "e", "d", "acc"})
-    p->state.global_env->set(name, value_t{});
+  const std::weak_ptr<environment> scope = p->state.global_env;
+  p.reset(); // the scope's only holder: what is left is the script's cycles
+  EXPECT_GT(collect_cycles(*registry).freed, 0u);
+  EXPECT_TRUE(scope.expired()) << "the script's scope outlived its cycles' collection";
 }
 
 TEST(IsolationWalkTest, ASharedListIsNamedByItsPath) {
