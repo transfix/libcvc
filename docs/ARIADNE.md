@@ -2606,7 +2606,7 @@ scene:
 
     | `plant:` | The vehicle | Its body in the world |
     |---|---|---|
-    | `jolt` (the default) | a Jolt vehicle: wheels, suspension, engine and gearbox | the vehicle's chassis: its body box, and a Humvee's cabin up to its roof (1.88 m), so it rests on its roof or side at its outline |
+    | `jolt` (the default) | a Jolt vehicle: wheels, suspension, engine and gearbox | the vehicle's chassis: its body box, a Humvee's cabin up to its roof (1.88 m), so it rests on its roof or side at its outline, and its underbody down to its 0.43 m ground clearance, so another's bumper meets it rather than running in under the box; swept (Jolt's linear cast), so two closing fast stop on each other |
     | `dynamic` (`dynamic:<preset>`) | the dynamic single-track model: tires, load transfer, actuator lag, with its energy books | its chassis box, which the world's contacts push back into the model |
     | `dynamic4w` (`dynamic4w:<preset>`) | the four-wheel model with suspension: each wheel on the ground under it | as `dynamic`'s |
     | `kinematic` | nav's bicycle | a kinematic box: it pushes what it meets, and nothing stops it (the navigator keeps it off the buildings) |

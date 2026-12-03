@@ -60,6 +60,76 @@ namespace cvc {
 namespace world {
 namespace {
 
+// The road surface stands kRoadLift over the graded ground (the roads stage), clear of the
+// terrain mesh, whose cells are coarser than the road's samples; the bed under it is raised
+// kRoadBedRaise (the grade stage), so the mesh physics and the navigator drive on is just under the
+// road's surface, and eases back to the ground beside it over a shoulder.
+constexpr double kRoadLift = 0.35;
+constexpr double kRoadBedRaise = 0.30;
+constexpr double kRoadClear = 0.04; // the least the road's surface keeps over the mesh
+
+// The mesh pressed down wherever it would show through the road's surface: the mesh's cells are
+// coarser than the road's samples, so over a crest or a junction its plane can rise past the
+// ribbon between the samples. Each top face of `roads` (its walls aside) is sampled at its corners,
+// its middle and along its edges; where the mesh there is within `clear` of the face, the four
+// corners of that cell come down by the difference, a few passes, as a sample's cell meets others'.
+// A dry sample is never pressed under `water_level` (a cell's corner off the road, by a shore).
+void press_mesh_under_roads(cvc::height_field &hf, const cvc::geometry &roads, double clear,
+                            double water_level) {
+  const int rows = hf.rows(), cols = hf.cols();
+  const double x0 = hf.x0(), y0 = hf.y0(), dx = hf.dx(), dy = hf.dy();
+  if (rows < 2 || cols < 2 || !(dx > 0.0) || !(dy > 0.0))
+    return;
+  const auto &pts = roads.const_points();
+  const auto &tris = roads.const_tris();
+  static const double kAt[10][3] = {{1, 0, 0},       {0, 1, 0},       {0, 0, 1},
+                                    {1. / 3, 1. / 3, 1. / 3},
+                                    {.5, .5, 0},     {0, .5, .5},     {.5, 0, .5},
+                                    {.7, .15, .15},  {.15, .7, .15},  {.15, .15, .7}};
+  for (int pass = 0; pass < 4; ++pass) {
+    std::vector<float> h = hf.heights();
+    std::vector<float> down(h.size(), 0.0f);
+    bool any = false;
+    for (const auto &t : tris) {
+      std::array<std::array<double, 3>, 3> v;
+      for (int k = 0; k < 3; ++k)
+        for (int c = 0; c < 3; ++c)
+          v[std::size_t(k)][std::size_t(c)] = pts[static_cast<std::size_t>(t[k])][c];
+      const double ux = v[1][0] - v[0][0], uy = v[1][1] - v[0][1], uz = v[1][2] - v[0][2];
+      const double wx = v[2][0] - v[0][0], wy = v[2][1] - v[0][1], wz = v[2][2] - v[0][2];
+      const double nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+      const double nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+      if (!(nl > 0.0) || std::abs(nz) < 0.9 * nl)
+        continue; // a skirt's wall
+      for (const auto &b : kAt) {
+        const double x = b[0] * v[0][0] + b[1] * v[1][0] + b[2] * v[2][0];
+        const double y = b[0] * v[0][1] + b[1] * v[1][1] + b[2] * v[2][1];
+        const double z = b[0] * v[0][2] + b[1] * v[1][2] + b[2] * v[2][2];
+        const double m = hf.height(x, y);
+        const double over = m - (z - clear);
+        if (!std::isfinite(m) || over <= 0.0)
+          continue;
+        const int c = std::clamp(int(std::floor((x - x0) / dx)), 0, cols - 2);
+        const int r = std::clamp(int(std::floor((y - y0) / dy)), 0, rows - 2);
+        for (int rr = r; rr <= r + 1; ++rr)
+          for (int cc = c; cc <= c + 1; ++cc) {
+            float &d = down[std::size_t(rr) * cols + cc];
+            d = std::max(d, float(over));
+          }
+        any = true;
+      }
+    }
+    if (!any)
+      return;
+    for (std::size_t i = 0; i < h.size(); ++i)
+      if (down[i] > 0.0f)
+        h[i] = h[i] >= water_level ? float(std::max(double(h[i] - down[i]), water_level + 0.05))
+                                   : h[i] - down[i];
+    hf.set_heights(std::move(h));
+  }
+}
+
+
 namespace lsys = cvc::lsys;
 using idx_t = cvc::geometry::index_t;
 
@@ -1425,6 +1495,11 @@ heightfield_params fbm_terrain_params(const generated_world_params &gp) {
   hp.octaves = 8;
   hp.gain = 0.55;
   hp.lacunarity = 2.1;
+  // No relief finer than the terrain mesh holds (two of its cells; its sample count as the
+  // builder's mesh stage picks it): finer octaves only alias into a jitter at every sample.
+  const int n = std::max(129, std::min(std::max(129, gp.max_terrain_n),
+                                       int(std::lround(2.0 * half / gp.cell_m)) + 1));
+  hp.min_wavelength_m = 2.0 * (2.0 * half / double(n - 1));
   hp.warp_m = 22.0;
   hp.warp_wavelength_m = half * 0.6;
   // The island preset shapes the relief (a central dome dropping below the water line at the rim);
@@ -2044,6 +2119,16 @@ struct world_builder::impl {
       const double x0 = w.terrain->x0(), y0 = w.terrain->y0(), dx = w.terrain->dx(),
                    dy = w.terrain->dy();
       const double bedMargin = std::max(1.0, 0.75 * dx); // the grade's flat margin past each edge
+      // The bed stands kRoadBedRaise above the graded road, just under the road surface the roads
+      // stage lifts kRoadLift over it, and eases back to the graded ground over a shoulder at
+      // least 3 m (a mesh cell and a half) wide. The mesh is what physics and the navigator drive on, so a vehicle rides at the
+      // road's surface, not the lift below it; and from the side the pavement's edge meets a bank
+      // of earth rather than standing on the ground like a slab.
+      const double shoulder = std::max(3.0, 1.5 * dx);
+      const double reach = bedMargin + shoulder;
+      double maxRoadWidth = 0.0;
+      for (const road_segment &s : streets.roads.segments)
+        maxRoadWidth = std::max(maxRoadWidth, s.width);
       const graded_terrain &g = *graded;
 #ifdef CVC_USING_OPENMP
 #pragma omp parallel for schedule(dynamic, 4)
@@ -2053,8 +2138,19 @@ struct world_builder::impl {
           const double x = x0 + c * dx, y = y0 + r * dy;
           if (g.graded_at(x, y)) {
             const std::size_t i = std::size_t(r) * N + c;
-            heights[i] = float(g.sample(x, y));
+            double z = g.sample(x, y);
             roadBed[i] = streets.roads.on_or_near_road(x, y, bedMargin) ? 1 : 0;
+            // How far past the nearest road's edge (negative on it), within the bed and shoulder.
+            int seg = -1;
+            const double d = streets.roads.distance_within(x, y, 0.5 * maxRoadWidth + reach, &seg);
+            if (seg >= 0) {
+              const double past = d - 0.5 * streets.roads.segments[std::size_t(seg)].width;
+              // Level over the bed, then down to the ground in an S (smoothstep): no crease where
+              // the bank leaves the road, nor where it meets the ground.
+              const double u = std::clamp((past - bedMargin) / shoulder, 0.0, 1.0);
+              z += kRoadBedRaise * (1.0 - u * u * (3.0 - 2.0 * u));
+            }
+            heights[i] = float(z);
           }
         }
       next = r1;
@@ -2127,7 +2223,8 @@ struct world_builder::impl {
       rasterize_roads(net, w.grid, reg, w.raster, 1.0);
       stampBuildings(fps, w.grid, reg, w.raster); // after the asphalt: a building always wins
       road_mesh_params rmp;
-      rmp.lift = 0.35; // clearly above the terrain mesh, so the ribbons don't z-fight it
+      rmp.lift = kRoadLift; // clearly above the graded ground, so the ribbons don't z-fight the
+                            // mesh (whose cells are coarser than the road's samples)
       // ... and its edges drop in walls to half a metre below the ground, so from the side a road
       // is a layer of pavement set into the terrain, never a ribbon floating over it.
       rmp.skirt_depth = 0.5;
@@ -2137,6 +2234,8 @@ struct world_builder::impl {
         rmp.local_rgb[k] = rmp.arterial_rgb[k] = 0.27;
       rmp.pad_segments = 24;
       w.roads = extrude_roads(net, rmp, [&hf](double x, double y) { return hf.sample(x, y); });
+      // The bed (raised in the grade stage) kept under the road's surface everywhere.
+      press_mesh_under_roads(*w.terrain, w.roads, kRoadClear, p.water_level_m);
       w.streets = net;
       advance(build_stage::props);
       return;
@@ -2527,7 +2626,11 @@ void paintAprons(const generated_world &w, int T, std::vector<unsigned char> &im
       for (int tx = x0; tx <= x1; ++tx) {
         double dx = tx - cx, dy = ty - cy;
         double lx = dx * c + dy * s, ly = -dx * s + dy * c;
-        if (std::fabs(lx) <= hxT && std::fabs(ly) <= hyT)
+        // A forecourt reaching over a bank into the water paints none of it: the texel keeps the
+        // water's colour (paintRows).
+        if (std::fabs(lx) <= hxT && std::fabs(ly) <= hyT &&
+            !(w.terrain && w.terrain->height(g.min_x + tx / sx, g.min_y + ty / sy) <
+                               w.params.water_level_m))
           put(tx, ty, pave);
       }
   }
@@ -2684,6 +2787,10 @@ void paintStreets(const generated_world &w, int T, std::vector<unsigned char> &i
         continue;
       unsigned char *p = &img[i * 3];
       const double wx = g.min_x + tx * tx_m, wy = g.min_y + ty * ty_m;
+      // Under the water the texel keeps the water's colour (paintRows): a road's verge or edge
+      // reaching over a bank into the water paints none of its dust there.
+      if (w.terrain && w.terrain->height(wx, wy) < w.params.water_level_m)
+        continue;
       // Dust mottled light and darker, so the verge is not one flat tone. Under no verge the soil
       // adds nothing (c moves by (soil - c) * 0), so its noise is not made.
       const double mott = verge[i] > 0.0f ? gfbm2(wx * 0.35 + 41.0, wy * 0.35 + 3.0) : 0.0;

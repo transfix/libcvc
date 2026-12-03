@@ -227,9 +227,10 @@ TEST(Dyn4wPlant, ClimbsTheGround) {
 }
 
 // The driver on four wheels (dyn_driver.h): parked on a 10% ramp with nothing asked it holds on
-// its brakes where the raw model rolls back down, and up the ramp it comes within 8% of the speed
+// its brakes where the raw model rolls back down, and up the ramp it comes within 15% of the speed
 // nav's acceleration (1 m/s^2) makes: the dampers' share of a climb (ClimbsTheGround) is not in the
-// feed-forward, and the trim learns it over a few seconds.
+// feed-forward, and the trim learns it over a few seconds (at the Humvee's 0.7 damping ratio, 89%
+// of the way in these 6 s; within 8% at the 0.5 it had).
 TEST(Dyn4wPlant, TheDriverHoldsAndClimbs) {
   const double slope = 0.1, s = slope / std::sqrt(1.0 + slope * slope);
   dyn_4w_plant_options held, raw;
@@ -254,7 +255,7 @@ TEST(Dyn4wPlant, TheDriverHoldsAndClimbs) {
               parked.body(0).x, rolls.body(0).x, climbs.body(0).vx, 1.0 * t);
   EXPECT_LT(std::fabs(parked.body(0).x), 0.05);
   EXPECT_LT(rolls.body(0).x, -0.4 * kG * s * t * t / 2.0);
-  EXPECT_NEAR(climbs.body(0).vx, 1.0 * t, 0.08 * 1.0 * t);
+  EXPECT_NEAR(climbs.body(0).vx, 1.0 * t, 0.15 * 1.0 * t);
   EXPECT_NEAR(identity_gap(climbs, 0), 0.0, 1e-9 * climbs.books(0).flow());
 }
 
