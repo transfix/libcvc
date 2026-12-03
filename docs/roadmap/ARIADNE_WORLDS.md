@@ -2088,7 +2088,7 @@ beside walk, car and boat (OW6a); its hints are in the Controls window.
 ### 18.11 The local side: a document's world in a local holon (OW7e to OW7k, planned 2026-12-03)
 
 OW7 has two halves. The relay half is built: `arisrv` runs the traffic world in its server holon,
-and arigl clients walk and swim among its cars (OW7b to OW7d, §18.10). The local half is the one
+and arigl clients walk among its cars (OW7b to OW7d, §18.2) and swim in its sea (OW9, §18.10). The local half is the one
 OW7 named first: grl-snam and grl-snam-dbg on a local server-role holon, in the process that
 draws them, with nav, physics and drawing all from the document's one world. Joe asked
 (2026-12-03) whether One World was finished on the local side. It is not, and this section plans
