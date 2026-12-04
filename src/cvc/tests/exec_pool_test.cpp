@@ -4282,3 +4282,679 @@ TEST(ExecPool, PL10_DestroyingABusyPool) {
   if (handles_before >= 0 && handles_after >= 0)
     EXPECT_LE(handles_after, handles_before + 64) << "handles leaked";
 }
+
+// --- S3b (S) ---
+//
+// S3b.1's spawn sets (S3.md S3-Q3, S3-Q4; spawn_set.h's rules): the groups a set makes, placement
+// through its detail::spawn_targets with a fake spawn_request (as spawn-isolated calls it), the
+// refusals, the ended ring, the three drives at threads 0 and 4, retire and the teardown. K's
+// IS/SI/SS cases test the set through the intrinsic. Counts and outcomes; times are hang guards.
+
+// clang-format off
+#include <cvc/core/spawn_set.h>
+#include <cvc/state/state_exec/detail/spawn_targets.h>
+#include <cvc/state/state_exec/exceptions.h>
+#include <cvc/state/state_exec/exec_router.h>
+#include <unordered_map>
+// clang-format on
+
+namespace {
+
+using ss_drive = cvc::spawn_set::drive;
+
+constexpr const char *kSsCount = "(begin (set i 0) (while (< i 200) (set i (+ i 1))) i)";
+constexpr const char *kSsLoop = "(while #t nil)";
+
+// A parent's context for a fake spawn_request, which the set makes the child's view from: the
+// app's root and a placeholder process.
+struct ss_parent {
+  intrinsics_context ictx;
+  explicit ss_parent(cvc::app &app) {
+    ictx.root = &app.root();
+    ictx.proc = make_process();
+    ictx.proc->pid = 0;
+  }
+};
+
+detail::spawn_request ss_request(std::string script, const intrinsics_context *parent,
+                                 std::function<void(const process &)> on_end = {}) {
+  detail::spawn_request r;
+  r.script = std::move(script);
+  r.parent = parent;
+  r.opts.on_end = std::move(on_end);
+  return r;
+}
+
+// The children's ends a case watches (the request's on_end, which the set calls after writing its
+// ring), from any thread. Declared before the set: a queued entry's end runs in ~spawn_set.
+struct ss_ends {
+  std::mutex m;
+  std::unordered_map<int, process_status> status;
+  std::unordered_map<int, int> calls;
+  std::vector<int> order; // pids in the order they ended
+  std::function<void(const process &)> hook() {
+    return [this](const process &p) {
+      std::lock_guard<std::mutex> lock(m);
+      status[p.pid] = p.status;
+      ++calls[p.pid];
+      order.push_back(p.pid);
+    };
+  }
+  // ready: not ended (ready is no end status).
+  process_status status_of(int pid) {
+    std::lock_guard<std::mutex> lock(m);
+    const auto it = status.find(pid);
+    return it == status.end() ? process_status::ready : it->second;
+  }
+  int calls_of(int pid) {
+    std::lock_guard<std::mutex> lock(m);
+    const auto it = calls.find(pid);
+    return it == calls.end() ? 0 : it->second;
+  }
+  std::size_t count() {
+    std::lock_guard<std::mutex> lock(m);
+    return status.size();
+  }
+  std::vector<int> ended_order() {
+    std::lock_guard<std::mutex> lock(m);
+    return order;
+  }
+};
+
+// The pids the spawn context's spawned heard of, and the threads it ran on.
+struct ss_spawned {
+  std::mutex m;
+  std::vector<int> pids;
+  std::set<std::thread::id> threads;
+  // An options::context: make_spawn_context's default, with this spawned.
+  std::function<spawn_setup(const intrinsics_context &)> context() {
+    return [this, base = make_spawn_context()](const intrinsics_context &view) {
+      spawn_setup s = base(view);
+      s.spawned = [this](int pid) {
+        std::lock_guard<std::mutex> lock(m);
+        pids.push_back(pid);
+        threads.insert(std::this_thread::get_id());
+      };
+      return s;
+    };
+  }
+  bool has(int pid) {
+    std::lock_guard<std::mutex> lock(m);
+    return std::find(pids.begin(), pids.end(), pid) != pids.end();
+  }
+  std::size_t count() {
+    std::lock_guard<std::mutex> lock(m);
+    return pids.size();
+  }
+  std::set<std::thread::id> thread_ids() {
+    std::lock_guard<std::mutex> lock(m);
+    return threads;
+  }
+};
+
+// The group the app's directory has `pid` in, or null.
+exec_group *ss_group_of(cvc::app &app, int pid) {
+  const auto e = app.exec_router().directory().find(pid);
+  return e ? e->group.group() : nullptr;
+}
+
+// The dsl_error class `fn` raises: "none" when it returns, "C++: <what>" for another exception.
+std::string ss_raises(const std::function<void()> &fn, std::string *message = nullptr) {
+  try {
+    fn();
+  } catch (const dsl_error &e) {
+    if (message)
+      *message = e.what();
+    return e.class_name();
+  } catch (const std::exception &e) {
+    if (message)
+      *message = e.what();
+    return std::string("C++: ") + e.what();
+  }
+  return "none";
+}
+
+cvc::spawn_set::options ss_opts(int groups, ss_drive how) {
+  cvc::spawn_set::options o;
+  o.groups = groups;
+  o.how = how;
+  return o;
+}
+
+// The app's pool, with `threads` workers (and a shared lock manager when there are any).
+void ss_pool(cvc::app &app, unsigned threads) {
+  if (threads)
+    share_locks(app);
+  cvc::pool_options po;
+  po.threads = threads;
+  app.exec_pool(po);
+}
+
+// The host's loop, once, as `how` drives the set's groups.
+void ss_drive_once(cvc::app &app, cvc::spawn_set &set, ss_drive how) {
+  switch (how) {
+  case ss_drive::frame:
+    app.exec_pump_frame();
+    break;
+  case ss_drive::listed: {
+    const std::vector<exec_group *> gs = set.groups();
+    app.exec_pool().pump_all(gs, kSteps, far_deadline());
+    break;
+  }
+  case ss_drive::attached:
+    set.service();
+    app.exec_pool().wait_for_work(0.005);
+    break;
+  }
+}
+
+// The host's loop until done(), with a 30 s hang guard; true when done() held.
+bool ss_drive_until(cvc::app &app, cvc::spawn_set &set, ss_drive how,
+                    const std::function<bool()> &done) {
+  const auto t0 = clock_type::now();
+  while (!done()) {
+    if (clock_type::now() - t0 > std::chrono::seconds(30)) {
+      ADD_FAILURE() << "the host loop's hang guard (30 s) passed";
+      return false;
+    }
+    ss_drive_once(app, set, how);
+  }
+  return true;
+}
+
+const char *ss_name(ss_drive how) {
+  return how == ss_drive::frame ? "frame" : how == ss_drive::listed ? "listed" : "attached";
+}
+
+} // namespace
+
+// The groups: `groups` of them, named <owner>.spawn.<i>, with the set's owner, affinity any, no
+// prefix, not islands (so the router is on), the set's host family, and one peers vector naming
+// every group's handle in creation order; the set registered under its owner; all gone with it.
+// groups = 0 is the pool's threads, at least 1.
+TEST(SpawnSet, ConstructionMakesTheGroupsWithTheirPeers) {
+  cvc::app app;
+  ss_pool(app, 0);
+  const std::size_t before = detail::live_groups(app);
+  const auto family = std::make_shared<int>(7);
+  cvc::spawn_set::options so = ss_opts(3, ss_drive::listed);
+  so.host_family = family;
+  {
+    cvc::spawn_set set(app, "doc", so);
+    EXPECT_EQ(set.owner(), "doc");
+    EXPECT_FALSE(set.closed());
+    const std::vector<exec_group *> gs = set.groups();
+    ASSERT_EQ(gs.size(), 3u);
+    EXPECT_EQ(detail::live_groups(app), before + 3);
+    for (std::size_t i = 0; i < gs.size(); ++i) {
+      const exec_group::options &o = gs[i]->opts();
+      EXPECT_EQ(o.name, "doc.spawn." + std::to_string(i));
+      EXPECT_EQ(o.owner, "doc");
+      EXPECT_TRUE(o.affinity == group_affinity::any);
+      EXPECT_FALSE(o.island);
+      EXPECT_TRUE(o.channel_prefixes.empty());
+      EXPECT_EQ(o.host_family.get(), static_cast<const void *>(family.get()));
+      ASSERT_TRUE(o.spawn_peers);
+      EXPECT_EQ(o.spawn_peers.get(), gs[0]->opts().spawn_peers.get()) << "one vector per set";
+      ASSERT_EQ(o.spawn_peers->size(), gs.size());
+      for (std::size_t j = 0; j < gs.size(); ++j)
+        EXPECT_TRUE((*o.spawn_peers)[j] == gs[j]->route()) << "peer " << j << " of group " << i;
+    }
+    const auto targets = app.exec_router().spawn_targets_of("doc");
+    ASSERT_TRUE(targets);
+    EXPECT_EQ(targets->owner(), "doc");
+    EXPECT_TRUE(app.exec_router().active()) << "groups that are not islands turn the router on";
+  }
+  EXPECT_FALSE(app.exec_router().spawn_targets_of("doc"));
+  EXPECT_EQ(detail::live_groups(app), before);
+  {
+    cvc::spawn_set set(app, "auto", cvc::spawn_set::options{});
+    EXPECT_EQ(set.groups().size(), std::max<std::size_t>(1, app.exec_pool().threads()));
+  }
+  {
+    cvc::spawn_set set(app, "plain", ss_opts(1, ss_drive::listed));
+    EXPECT_FALSE(set.groups()[0]->opts().host_family) << "no family given: none";
+  }
+}
+
+// One set per owner: a second one throws std::logic_error and leaves nothing alive, owner ""
+// std::invalid_argument; the first goes on placing and running children.
+TEST(SpawnSet, ASecondSetForTheOwnerThrowsAndTheFirstWorksOn) {
+  cvc::app app;
+  ss_pool(app, 0);
+  ss_parent parent(app);
+  ss_ends ends;
+  cvc::spawn_set first(app, "doc", ss_opts(2, ss_drive::listed));
+  const std::size_t live = detail::live_groups(app);
+  EXPECT_THROW(cvc::spawn_set(app, "doc", ss_opts(2, ss_drive::frame)), std::logic_error);
+  EXPECT_THROW(cvc::spawn_set(app, "", ss_opts(2, ss_drive::listed)), std::invalid_argument);
+  EXPECT_EQ(detail::live_groups(app), live);
+  const auto targets = app.exec_router().spawn_targets_of("doc");
+  ASSERT_TRUE(targets);
+  const int pid = targets->place(ss_request("(+ 1 2)", &parent.ictx, ends.hook()));
+  ASSERT_TRUE(ss_drive_until(app, first, ss_drive::listed, [&] { return ends.count() == 1; }));
+  EXPECT_TRUE(ends.status_of(pid) == process_status::terminated);
+  const auto row = first.ended(pid);
+  ASSERT_TRUE(row);
+  EXPECT_TRUE(row->status == process_status::terminated);
+}
+
+// Two sets made at once for one owner (the registration is a set's last step): one is made, and
+// the other throws std::logic_error, from the first look or from the registration, which undoes
+// its groups first: nothing of the loser is left alive.
+TEST(SpawnSet, TwoSetsMadeAtOnceForOneOwnerLeaveOne) {
+  cvc::app app;
+  share_locks(app);
+  ss_pool(app, 0);
+  const std::size_t base = detail::live_groups(app);
+  int at_registration = 0;
+  for (int round = 0; round < 10; ++round) {
+    std::atomic<int> ready{0};
+    std::unique_ptr<cvc::spawn_set> made[2];
+    std::string error[2];
+    const auto make = [&](int k) {
+      ready.fetch_add(1);
+      while (ready.load() < 2)
+        std::this_thread::yield();
+      try {
+        made[k] = std::make_unique<cvc::spawn_set>(app, "doc", ss_opts(3, ss_drive::listed));
+      } catch (const std::logic_error &e) {
+        error[k] = e.what();
+      }
+    };
+    std::thread a(make, 0), b(make, 1);
+    a.join();
+    b.join();
+    ASSERT_EQ((made[0] ? 1 : 0) + (made[1] ? 1 : 0), 1) << error[0] << " / " << error[1];
+    const std::string &lost = made[0] ? error[1] : error[0];
+    if (lost.rfind("spawn_set:", 0) != 0)
+      ++at_registration;
+    EXPECT_EQ(detail::live_groups(app), base + 3) << "round " << round << ": " << lost;
+    made[0].reset();
+    made[1].reset();
+    EXPECT_EQ(detail::live_groups(app), base);
+    EXPECT_FALSE(app.exec_router().spawn_targets_of("doc"));
+  }
+  std::printf("SpawnSet: %d of 10 losers lost at the registration\n", at_registration);
+}
+
+// Placement (S3-Q4 step 1): the group with the fewest live processes (a posted entry counts at
+// once), ties by creation order; each child is created in the group the directory names.
+TEST(SpawnSet, PlacementGoesToTheFewestLiveProcesses) {
+  cvc::app app;
+  ss_pool(app, 0);
+  ss_parent parent(app);
+  ss_ends ends;
+  cvc::spawn_set set(app, "doc", ss_opts(3, ss_drive::listed));
+  const std::vector<exec_group *> gs = set.groups();
+  gs[1]->execute(std::string(kSsLoop));
+  gs[1]->execute(std::string(kSsLoop));
+  ASSERT_EQ(gs[1]->sched().live_processes(), 2u);
+  const auto targets = app.exec_router().spawn_targets_of("doc");
+  std::vector<int> pids;
+  std::vector<exec_group *> where;
+  for (int i = 0; i < 5; ++i) {
+    pids.push_back(targets->place(ss_request("(+ 1 2)", &parent.ictx, ends.hook())));
+    where.push_back(ss_group_of(app, pids.back()));
+  }
+  const std::vector<exec_group *> expected{gs[0], gs[2], gs[0], gs[2], gs[0]};
+  EXPECT_EQ(where, expected);
+  EXPECT_EQ(gs[0]->sched().live_processes(), 3u);
+  EXPECT_EQ(gs[1]->sched().live_processes(), 2u);
+  EXPECT_EQ(gs[2]->sched().live_processes(), 2u);
+  ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed, [&] { return ends.count() == 5; }));
+  for (std::size_t i = 0; i < pids.size(); ++i) {
+    const auto info = where[i]->sched().get_process_info(pids[i]);
+    ASSERT_TRUE(info) << "child " << pids[i] << " is not in the group the directory names";
+    EXPECT_TRUE(info->status == process_status::terminated);
+  }
+  // Ended children count no more: the next goes to the first group again.
+  const int next = targets->place(ss_request("(+ 1 2)", &parent.ictx, ends.hook()));
+  EXPECT_EQ(ss_group_of(app, next), gs[0]);
+}
+
+// Refusals leave nothing written: a target routed out (leave_router) is skipped and the next group
+// takes the child; with every group routed out, RuntimeError, no directory entry, the gate left
+// and no end; the owner's gate closing, RuntimeError; a retired (closed) set, RuntimeError from
+// place and from spawn, and it is out of the registry.
+TEST(SpawnSet, RefusalsLeaveNothingWritten) {
+  cvc::app app;
+  ss_pool(app, 0);
+  cvc::exec_pool &pool = app.exec_pool();
+  ss_parent parent(app);
+  ss_ends ends;
+  {
+    cvc::spawn_set set(app, "doc", ss_opts(2, ss_drive::listed));
+    const std::vector<exec_group *> gs = set.groups();
+    const auto targets = app.exec_router().spawn_targets_of("doc");
+    const auto gate = app.exec_router().owner_gate("doc");
+    pool.with_group(*gs[0], [&] { gs[0]->sched().leave_router(); });
+    const int pid = targets->place(ss_request("(+ 1 2)", &parent.ictx, ends.hook()));
+    EXPECT_EQ(ss_group_of(app, pid), gs[1]) << "the routed-out group is skipped";
+    EXPECT_EQ(gs[0]->sched().live_processes(), 0u);
+    ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed, [&] { return ends.count() == 1; }));
+    EXPECT_TRUE(ends.status_of(pid) == process_status::terminated);
+    pool.with_group(*gs[1], [&] { gs[1]->sched().leave_router(); });
+    const int next = app.exec_pid_source()->load();
+    std::string message;
+    EXPECT_EQ(ss_raises([&] { targets->place(ss_request("(+ 1 2)", &parent.ictx, ends.hook())); },
+                        &message),
+              "RuntimeError");
+    EXPECT_NE(message.find("no group"), std::string::npos) << message;
+    EXPECT_FALSE(app.exec_router().directory().find(next));
+    EXPECT_EQ(gate->in_flight(), 0u);
+    EXPECT_EQ(gs[0]->sched().live_processes() + gs[1]->sched().live_processes(), 0u);
+    EXPECT_EQ(ends.count(), 1u) << "a child never posted has no end";
+  }
+  {
+    cvc::spawn_set set(app, "gated", ss_opts(1, ss_drive::listed));
+    const auto targets = app.exec_router().spawn_targets_of("gated");
+    const auto gate = app.exec_router().owner_gate("gated");
+    gate->close();
+    const int next = app.exec_pid_source()->load();
+    std::string message;
+    EXPECT_EQ(ss_raises([&] { targets->place(ss_request("(+ 1 2)", &parent.ictx)); }, &message),
+              "RuntimeError");
+    EXPECT_NE(message.find("torn down"), std::string::npos) << message;
+    EXPECT_FALSE(app.exec_router().directory().find(next));
+    EXPECT_EQ(gate->in_flight(), 0u);
+    EXPECT_EQ(set.groups()[0]->sched().live_processes(), 0u);
+    gate->reopen();
+    EXPECT_GE(targets->place(ss_request("(+ 1 2)", &parent.ictx)), 0) << "reopened: placed";
+    set.retire();
+    EXPECT_TRUE(set.closed());
+    EXPECT_FALSE(app.exec_router().spawn_targets_of("gated"));
+    EXPECT_EQ(ss_raises([&] { targets->place(ss_request("(+ 1 2)", &parent.ictx)); }, &message),
+              "RuntimeError");
+    EXPECT_NE(message.find("closed"), std::string::npos) << message;
+    EXPECT_EQ(ss_raises([&] { set.spawn("(+ 1 2)", execute_options{}, nil_value()); }),
+              "RuntimeError");
+  }
+}
+
+// The ended ring: the last 1024 ended children's rows, whatever ended them. 1100 children run to
+// their end leave the last 1024 to end (status, owner, steps); a child killed and a spawn entry refused at
+// its apply (the owner's gate closed after the post) are rows ended killed, the refused one with
+// no directory entry left and the gate left. spawned runs once per child created, never for the
+// refused entry; the request's own on_end runs once per child, after the ring.
+TEST(SpawnSet, TheEndedRingKeepsTheLast1024) {
+  cvc::app app;
+  ss_pool(app, 0);
+  ss_spawned spawned;
+  ss_parent parent(app);
+  ss_ends ends;
+  cvc::spawn_set::options so = ss_opts(1, ss_drive::listed);
+  so.context = spawned.context();
+  cvc::spawn_set set(app, "doc", so);
+  const auto targets = app.exec_router().spawn_targets_of("doc");
+  constexpr int kChildren = 1100;
+  std::vector<int> pids;
+  for (int i = 0; i < kChildren; ++i)
+    pids.push_back(targets->place(ss_request("(+ 1 2)", &parent.ictx, ends.hook())));
+  ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed,
+                             [&] { return ends.count() == static_cast<std::size_t>(kChildren); }));
+  // The ring keeps the last 1024 to end (round robin ends them in its own order).
+  const std::vector<int> order = ends.ended_order();
+  ASSERT_EQ(order.size(), static_cast<std::size_t>(kChildren));
+  int kept = 0;
+  for (int i = 0; i < kChildren; ++i) {
+    const auto row = set.ended(order[i]);
+    EXPECT_EQ(ends.calls_of(order[i]), 1);
+    if (i < kChildren - 1024) {
+      EXPECT_FALSE(row) << "the " << i << "th to end should have left the ring";
+      continue;
+    }
+    ASSERT_TRUE(row) << "the " << i << "th to end";
+    ++kept;
+    EXPECT_EQ(row->pid, order[i]);
+    EXPECT_TRUE(row->status == process_status::terminated);
+    EXPECT_EQ(row->owner, "doc");
+    EXPECT_GT(row->steps, 0u);
+  }
+  EXPECT_EQ(kept, 1024);
+  EXPECT_EQ(spawned.count(), static_cast<std::size_t>(kChildren));
+  // Killed.
+  const int looper = targets->place(ss_request(kSsLoop, &parent.ictx, ends.hook()));
+  ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed, [&] { return spawned.has(looper); }));
+  set.groups()[0]->sched().kill(looper);
+  ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed,
+                             [&] { return ends.status_of(looper) != process_status::ready; }));
+  const auto killed = set.ended(looper);
+  ASSERT_TRUE(killed);
+  EXPECT_TRUE(killed->status == process_status::killed);
+  // Refused at its apply.
+  const auto gate = app.exec_router().owner_gate("doc");
+  const int refused = targets->place(ss_request("(+ 1 2)", &parent.ictx, ends.hook()));
+  gate->close();
+  ss_drive_once(app, set, ss_drive::listed);
+  gate->reopen();
+  const auto row = set.ended(refused);
+  ASSERT_TRUE(row);
+  EXPECT_TRUE(row->status == process_status::killed);
+  EXPECT_EQ(row->owner, "doc");
+  EXPECT_TRUE(ends.status_of(refused) == process_status::killed);
+  EXPECT_FALSE(spawned.has(refused)) << "spawned runs only for a child created";
+  EXPECT_FALSE(app.exec_router().directory().find(refused));
+  EXPECT_EQ(gate->in_flight(), 0u);
+}
+
+// Each drive runs children to their end, at threads 0 (the groups pumped on the host thread) and
+// at threads 4: frame through app.exec_pump_frame(), listed through the host's pump_all of
+// groups(), attached through service() and wait_for_work. Four children placed from a parent, one
+// from the host's spawn() with args bound (it ends terminated), one with none (`args` unbound: it
+// fails). spawned runs on the thread that pumped the child's group: the host's at threads 0, a
+// worker's for attached groups at threads 4.
+TEST(SpawnSet, EachDriveRunsChildrenToTheirEnd) {
+  for (const unsigned threads : {0u, 4u}) {
+    for (const ss_drive how : {ss_drive::frame, ss_drive::listed, ss_drive::attached}) {
+      if (threads && !threads_compiled_in)
+        continue;
+      SCOPED_TRACE(std::string("threads ") + std::to_string(threads) + ", " + ss_name(how));
+      cvc::app app;
+      ss_pool(app, threads);
+      ss_spawned spawned;
+      ss_ends ends;
+      ss_parent parent(app);
+      cvc::spawn_set::options so = ss_opts(2, how);
+      so.context = spawned.context();
+      cvc::spawn_set set(app, "doc", so);
+      const auto targets = app.exec_router().spawn_targets_of("doc");
+      std::vector<int> pids;
+      for (int i = 0; i < 4; ++i)
+        pids.push_back(targets->place(ss_request(kSsCount, &parent.ictx, ends.hook())));
+      execute_options eo;
+      eo.on_end = ends.hook();
+      const int with_args =
+          set.spawn("(length args)", eo,
+                    make_list({value_t(int64_t(1)), value_t(int64_t(2)), value_t(int64_t(3))}));
+      const int without = set.spawn("args", eo, nil_value());
+      ASSERT_TRUE(ss_drive_until(app, set, how, [&] { return ends.count() == pids.size() + 2; }));
+      for (const int pid : pids) {
+        const auto row = set.ended(pid);
+        ASSERT_TRUE(row) << pid;
+        EXPECT_TRUE(row->status == process_status::terminated) << pid;
+        EXPECT_EQ(row->owner, "doc");
+      }
+      EXPECT_TRUE(ends.status_of(with_args) == process_status::terminated);
+      EXPECT_TRUE(ends.status_of(without) == process_status::failed);
+      EXPECT_EQ(spawned.count(), pids.size() + 2);
+      const std::set<std::thread::id> ran_on = spawned.thread_ids();
+      if (threads == 0)
+        EXPECT_EQ(ran_on, std::set<std::thread::id>{std::this_thread::get_id()});
+      else if (how == ss_drive::attached && app.exec_pool().threads() > 0)
+        EXPECT_EQ(ran_on.count(std::this_thread::get_id()), 0u)
+            << "attached groups are pumped by the workers";
+    }
+  }
+}
+
+// retire() (S3b.0d): closed, out of the registry and no longer driven at once, its groups kept
+// (groups() lists them) until ~spawn_set destroys them; a new set registers for the owner
+// meanwhile, and the old set's teardown leaves its registration. Frame: exec_pump_frame no longer
+// pumps the retired set's groups. Attached: they are detached.
+TEST(SpawnSet, ARetiredSetMakesWayForANewOne) {
+  cvc::app app;
+  ss_pool(app, 0);
+  ss_spawned spawned;
+  ss_ends ends;
+  ss_parent parent(app);
+  cvc::spawn_set::options so = ss_opts(2, ss_drive::frame);
+  so.context = spawned.context();
+  auto old = std::make_unique<cvc::spawn_set>(app, "doc", so);
+  const std::vector<exec_group *> old_groups = old->groups();
+  const int looper = app.exec_router().spawn_targets_of("doc")->place(
+      ss_request(kSsLoop, &parent.ictx, ends.hook()));
+  exec_group *const home = ss_group_of(app, looper);
+  ASSERT_TRUE(home);
+  ASSERT_TRUE(ss_drive_until(app, *old, ss_drive::frame, [&] { return spawned.has(looper); }));
+  old->retire();
+  old->retire(); // idempotent
+  EXPECT_TRUE(old->closed());
+  EXPECT_EQ(old->groups(), old_groups);
+  EXPECT_FALSE(app.exec_router().spawn_targets_of("doc"));
+  cvc::spawn_set fresh(app, "doc", ss_opts(1, ss_drive::frame));
+  const auto targets = app.exec_router().spawn_targets_of("doc");
+  ASSERT_TRUE(targets);
+  const int child = targets->place(ss_request("(+ 1 2)", &parent.ictx, ends.hook()));
+  EXPECT_EQ(ss_group_of(app, child), fresh.groups()[0]);
+  const std::uint64_t steps = home->sched().get_process_info(looper)->step_count;
+  for (int f = 0; f < 3; ++f)
+    app.exec_pump_frame();
+  EXPECT_TRUE(ends.status_of(child) == process_status::terminated) << "the new set's group runs";
+  EXPECT_EQ(home->sched().get_process_info(looper)->step_count, steps)
+      << "a retired set's groups are not pumped";
+  const std::size_t live = detail::live_groups(app);
+  old.reset();
+  EXPECT_EQ(detail::live_groups(app), live - 2);
+  EXPECT_TRUE(ends.status_of(looper) == process_status::killed);
+  EXPECT_TRUE(app.exec_router().spawn_targets_of("doc")) << "the new set is still registered";
+  cvc::spawn_set att(app, "att", ss_opts(2, ss_drive::attached));
+  for (exec_group *g : att.groups())
+    EXPECT_TRUE(app.exec_pool().attached(*g));
+  att.retire();
+  for (exec_group *g : att.groups())
+    EXPECT_FALSE(app.exec_pool().attached(*g));
+  EXPECT_EQ(att.groups().size(), 2u);
+}
+
+// The teardown (spawn_set.h, S3b.0b), drive frame, at threads 0 and 4: the children in the set's
+// groups are ended killed when ~spawn_set returns; a spawn entry still queued is refused (its end
+// hook hears it killed, spawned never runs, its directory entry goes, the gate is left); the set
+// leaves the registry and its groups are gone. A process of the same owner in a group outside the
+// set runs on: the teardown kills nothing outside its groups.
+TEST(SpawnSet, TheTeardownEndsOnlyItsOwnGroupsChildren) {
+  for (const unsigned threads : {0u, 4u}) {
+    if (threads && !threads_compiled_in)
+      continue;
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    cvc::app app;
+    ss_pool(app, threads);
+    exec_group::options oo = opts_for(app, "outside");
+    oo.owner = "doc";
+    exec_group outside(oo);
+    const int survivor = outside.execute(std::string(kSsLoop));
+    const std::size_t before = detail::live_groups(app);
+    ss_spawned spawned;
+    ss_ends ends;
+    ss_parent parent(app);
+    cvc::spawn_set::options so = ss_opts(2, ss_drive::frame);
+    so.context = spawned.context();
+    auto set = std::make_unique<cvc::spawn_set>(app, "doc", so);
+    auto targets = app.exec_router().spawn_targets_of("doc");
+    const int a = targets->place(ss_request(kSsLoop, &parent.ictx, ends.hook()));
+    const int b = targets->place(ss_request(kSsLoop, &parent.ictx, ends.hook()));
+    EXPECT_NE(ss_group_of(app, a), ss_group_of(app, b)) << "one child per group";
+    ASSERT_TRUE(ss_drive_until(app, *set, ss_drive::frame,
+                               [&] { return spawned.has(a) && spawned.has(b); }));
+    const int queued = targets->place(ss_request("(+ 1 2)", &parent.ictx, ends.hook()));
+    const auto gate = app.exec_router().owner_gate("doc");
+    EXPECT_EQ(gate->in_flight(), 1u) << "the queued entry";
+    targets.reset();
+    set.reset();
+    EXPECT_TRUE(ends.status_of(a) == process_status::killed);
+    EXPECT_TRUE(ends.status_of(b) == process_status::killed);
+    EXPECT_TRUE(ends.status_of(queued) == process_status::killed);
+    EXPECT_FALSE(spawned.has(queued));
+    for (const int pid : {a, b, queued})
+      EXPECT_FALSE(app.exec_router().directory().find(pid)) << pid;
+    EXPECT_EQ(gate->in_flight(), 0u);
+    EXPECT_EQ(detail::live_groups(app), before);
+    EXPECT_FALSE(app.exec_router().spawn_targets_of("doc"));
+    const auto info = outside.sched().get_process_info(survivor);
+    ASSERT_TRUE(info);
+    EXPECT_FALSE(is_finished(info->status));
+    const std::vector<exec_group *> og{&outside};
+    app.exec_pool().pump_all(og, pump_budget{50, kInf}, far_deadline());
+    const auto later = outside.sched().get_process_info(survivor);
+    ASSERT_TRUE(later);
+    EXPECT_FALSE(is_finished(later->status));
+    EXPECT_GT(later->step_count, info->step_count);
+    outside.sched().kill(survivor);
+  }
+}
+
+// A first form of SS-1 (K writes the full one): four threads place children, each from a parent
+// context of its own, while the host drives the set (frame) and then destroys it. Each place
+// either returned a pid, whose child has ended (run, or killed by its group's teardown) when
+// ~spawn_set returns, with no directory entry left, or raised RuntimeError, after which its thread
+// stops; the gate is left. At threads 4, and at threads 0 (the groups pumped on the host thread).
+TEST(SpawnSet, APlaceRacingTheTeardownIsPlacedAndEndedOrRefused) {
+  for (const unsigned threads : {0u, 4u}) {
+    if (threads && !threads_compiled_in)
+      continue;
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    cvc::app app;
+    ss_pool(app, threads);
+    ss_ends ends;
+    constexpr int kPlacers = 4;
+    std::vector<std::unique_ptr<ss_parent>> parents;
+    for (int k = 0; k < kPlacers; ++k)
+      parents.push_back(std::make_unique<ss_parent>(app));
+    auto set = std::make_unique<cvc::spawn_set>(app, "doc", ss_opts(2, ss_drive::frame));
+    std::shared_ptr<detail::spawn_targets> targets = app.exec_router().spawn_targets_of("doc");
+    std::atomic<int> placed{0};
+    std::vector<std::vector<int>> pids(kPlacers);
+    std::vector<std::string> refusal(kPlacers);
+    std::vector<std::thread> placers;
+    for (int k = 0; k < kPlacers; ++k)
+      placers.emplace_back([&, k] {
+        for (;;) {
+          try {
+            pids[k].push_back(
+                targets->place(ss_request("(+ 1 2)", &parents[k]->ictx, ends.hook())));
+            placed.fetch_add(1);
+          } catch (const dsl_error &e) {
+            refusal[k] = e.class_name();
+            return;
+          } catch (const std::exception &e) {
+            refusal[k] = std::string("C++: ") + e.what();
+            return;
+          }
+          std::this_thread::yield();
+        }
+      });
+    const bool drove =
+        ss_drive_until(app, *set, ss_drive::frame, [&] { return placed.load() >= 200; });
+    set.reset();
+    for (std::thread &t : placers)
+      t.join();
+    targets.reset();
+    EXPECT_TRUE(drove);
+    std::size_t total = 0, killed = 0;
+    for (int k = 0; k < kPlacers; ++k) {
+      EXPECT_EQ(refusal[k], "RuntimeError") << "placer " << k;
+      for (const int pid : pids[k]) {
+        ++total;
+        const process_status s = ends.status_of(pid);
+        EXPECT_TRUE(s == process_status::terminated || s == process_status::killed)
+            << "child " << pid << " has not ended";
+        killed += s == process_status::killed ? 1 : 0;
+        EXPECT_FALSE(app.exec_router().directory().find(pid)) << pid;
+      }
+    }
+    EXPECT_EQ(ends.count(), total) << "every end is a placed child's";
+    EXPECT_EQ(app.exec_router().owner_gate("doc")->in_flight(), 0u);
+    std::printf("SpawnSet SS-1 (threads %u): %zu children placed, %zu killed by the teardown\n",
+                threads, total, killed);
+  }
+}
