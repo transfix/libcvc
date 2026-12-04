@@ -95,6 +95,10 @@ public:
     // when set, else the parent's spawn_context on the view, else make_spawn_context()'s default.
     // pycvc sets it; Ariadne leaves it empty. Called on the parent's thread inside place().
     std::function<state_exec::spawn_setup(const state_exec::intrinsics_context &view)> context;
+    // Given to each group as exec_group::options::host_family (S3d): Ariadne passes its
+    // document's token, so a host_proxied body of the document never runs beside a step of a
+    // spawn group, whose children write the same subtree. Null: the groups' own rule.
+    std::shared_ptr<const void> host_family;
   };
 
   // The host thread: make the groups now and register the set under `owner` in the app's router
