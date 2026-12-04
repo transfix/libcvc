@@ -262,6 +262,9 @@ struct process {
     std::chrono::steady_clock::time_point timer_at{};
     bool lock_waiting = false; // counted among the lock waiters (waiting with lock_waiting)
     bool lock_expired = false; // counted among the flagged lock expiries (lock_expired_pending)
+    /// Stage M (MC.3a): frozen (async_scheduler::freeze): out of the run queue while it is, its
+    /// waits and their wakes as they were, so it runs only once thawed.
+    bool frozen = false;
   };
   table_entry table;
 

@@ -82,9 +82,14 @@ if(NOT EMSCRIPTEN)
   add_executable(net_engine_test net_engine_test.cpp)
 endif()
 # docs/roadmap/ARIADNE_SHELL_SH17.md SH17a: a sandboxed application's own process (ari-sandbox and
-# its launcher). It starts processes, so native only.
-if(NOT EMSCRIPTEN)
+# its launcher); SH17b: its pipe (state_transport_pipe) and the mount's state on it (the replica,
+# the write gate, the latency test and the sh17.roundtrip bench). They start processes, so native
+# only, and only where libcvc has sandbox processes (protobuf, src/cvc/CMakeLists.txt): without
+# them ariadne_sandbox_test checks that a sandboxed document runs in process, "not isolated".
+if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_executable(ariadne_sandbox_process_test ariadne_sandbox_process_test.cpp)
+  add_executable(ariadne_sandbox_replica_test ariadne_sandbox_replica_test.cpp)
+  add_executable(state_transport_pipe_test state_transport_pipe_test.cpp)
 endif()
 add_executable(uri_http_cache_test uri_http_cache_test.cpp)
 add_executable(state_test state_test.cpp)
@@ -833,7 +838,8 @@ if(TARGET net_engine_test)
   list(APPEND TEST_TARGETS net_engine_test)
 endif()
 if(TARGET ariadne_sandbox_process_test)
-  list(APPEND TEST_TARGETS ariadne_sandbox_process_test)
+  list(APPEND TEST_TARGETS ariadne_sandbox_process_test ariadne_sandbox_replica_test
+       state_transport_pipe_test)
 endif()
 if(TARGET state_exec_bench)
   list(APPEND TEST_TARGETS state_exec_bench)
@@ -1231,6 +1237,11 @@ if(TARGET ariadne_sandbox_process_test)
   target_compile_features(ariadne_sandbox_process_test PRIVATE cxx_std_20)
   # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it.
   add_dependencies(ariadne_sandbox_process_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(ariadne_sandbox_replica_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_replica_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_replica_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(state_transport_pipe_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(state_transport_pipe_test PRIVATE cxx_std_20)
 endif()
 
 if(TARGET net_engine_test)
@@ -3598,6 +3609,8 @@ cvc_discover_tests(ariadne_sandbox_test)
 if(TARGET ariadne_sandbox_process_test)
   # 16 processes at once in The17thIsRefusedNamingTheLimit, each loading libcvc.
   cvc_discover_tests(ariadne_sandbox_process_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(ariadne_sandbox_replica_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(state_transport_pipe_test)
 endif()
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the

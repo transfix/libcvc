@@ -632,6 +632,12 @@ public:
   // its edges or corners (a maximize still fills it). Called before every begin_window. Default:
   // ignored (a backend whose windows the user can't resize).
   virtual void next_window_resizable(bool resizable) { (void)resizable; }
+  // §5.32 the NEXT begin_window is a modal window (a `modal:` window, a message box, a file
+  // dialog): while it is open the core draws every other window and the menu bar disabled, so they
+  // take no input, and raises it when it opens. A backend may also centre it when it first appears
+  // with no place of its own, keep it over the other windows, and shade what is behind it. Called
+  // before each begin_window of one. Default: nothing more.
+  virtual void next_window_modal() {}
   virtual void end_window() = 0;
 
   // §11.4 window-geometry persistence (the two-way edge). seed_window_geometry() is called right

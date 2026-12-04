@@ -336,6 +336,8 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_jobs:test_pycvc_jobs.py
              pycvc_skeleton:test_pycvc_skeleton.py
              pycvc_tight_cocone:test_pycvc_tight_cocone.py
+             pycvc_pocket_tunnel:test_pycvc_pocket_tunnel.py
+             pycvc_secondary_structures:test_pycvc_secondary_structures.py
              pycvc_contours:test_pycvc_contours.py
              pycvc_point_classes:test_pycvc_point_classes.py
              pycvc_segmentation:test_pycvc_segmentation.py

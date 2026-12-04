@@ -13,9 +13,13 @@
 # Skeleton computes the skeleton of the mesh's vertices (cvc::skeletonize: strands and sheets
 # inside the surface, drawn in the node's <node>_strands / <node>_sheets children) from the
 # mesh_ops.skeleton.* parameters, a slice at a time on the app's scheduler: its bar shows the
-# stage, and Stop ends it.
+# stage, and Stop ends it. Find pockets (cvc::pocket_tunnel) and Find structures
+# (cvc::find_secondary_structures) run the same way on the mesh's vertices, into the node's
+# <node>_pockets and <node>_helices / <node>_beta_sheets children (mesh_ops.pocket_tunnel.* and
+# mesh_ops.secondary_structures.*).
 # Needs a libcvc built with CVC_ENABLE_LIBIGL (the mesh_lab node type is registered only there);
-# the skeleton also needs Shewchuk's predicates (CVC_WITH_SHEWCHUK), else its status says so.
+# the skeleton, pockets and structures also need Shewchuk's predicates (CVC_WITH_SHEWCHUK), else
+# their status says so.
 #
 # Args (every one has a default, so a bare include works):
 #   node   the mesh_lab node's id (default mesh)
@@ -226,3 +230,80 @@ units:
         bind: graphics.root.children.{node}.mesh_ops.skeleton.view.strands
       - checkbox: Show sheets
         bind: graphics.root.children.{node}.mesh_ops.skeleton.view.sheets
+      - separator
+      # PocketTunnel (cvc::pocket_tunnel): the largest features' boundary facets in the node's
+      # <node>_pockets child; every parameter is under mesh_ops.pocket_tunnel.* (PP1's
+      # cvc://components/params/pocket_tunnel_panel.ari shows them all).
+      - text: "Pockets and tunnels"
+      - slider_int: Tunnels shown
+        bind: graphics.root.children.{node}.mesh_ops.pocket_tunnel.tunnels
+        lo: 0
+        hi: 20
+        tooltip: "how many of the largest tunnels (two or more mouths) and voids (none) show"
+      - slider_int: Pockets shown
+        bind: graphics.root.children.{node}.mesh_ops.pocket_tunnel.pockets
+        lo: 0
+        hi: 20
+        tooltip: "how many of the largest pockets (one mouth) show; every feature is counted either way"
+      - button: Find pockets
+        on: (state-set "graphics.root.children.{node}.mesh_ops.request" "pocket_tunnel")
+        disabled_when: (= (state-get "graphics.root.children.{node}.mesh_ops.busy") "1")
+        tooltip: "the pockets, tunnels and voids of the mesh's vertices: tunnels yellow with red mouths, pockets green with purple mouths"
+      - button: Stop pockets
+        on: (state-set "graphics.root.children.{node}.mesh_ops.request" "stop")
+        enabled_when: (= (state-get "graphics.root.children.{node}.mesh_ops.pocket_tunnel.stoppable") "1")
+        tooltip: "ends the run at its next step; the last features stay"
+      - progress: progress
+        bind: graphics.root.children.{node}.mesh_ops.pocket_tunnel.progress
+        hi: 100
+        overlay: graphics.root.children.{node}.mesh_ops.pocket_tunnel.phase
+      - text: "pockets"
+        bind: graphics.root.children.{node}.mesh_ops.pocket_tunnel.status
+      - text: "tunnels"
+        bind: graphics.root.children.{node}.mesh_ops.pocket_tunnel.info.tunnels
+      - text: "pockets"
+        bind: graphics.root.children.{node}.mesh_ops.pocket_tunnel.info.pockets
+      - text: "voids"
+        bind: graphics.root.children.{node}.mesh_ops.pocket_tunnel.info.voids
+      - checkbox: Show pockets
+        bind: graphics.root.children.{node}.mesh_ops.pocket_tunnel.view.show
+      - separator
+      # SecondaryStructures (cvc::find_secondary_structures): the helices' cylinders and the
+      # sheets' polygons in the node's <node>_helices and <node>_beta_sheets children, lengths in
+      # the mesh's units (Å for a molecule's map); every parameter is under
+      # mesh_ops.secondary_structures.* (PP1's secondary_structures_panel.ari shows them all).
+      - text: "Secondary structures"
+      - slider_int: Helix count
+        bind: graphics.root.children.{node}.mesh_ops.secondary_structures.helix_count
+        lo: 0
+        hi: 60
+        tooltip: "how many of the longest helix axes are the helices"
+      - slider_int: Sheet count
+        bind: graphics.root.children.{node}.mesh_ops.secondary_structures.sheet_count
+        lo: 0
+        hi: 20
+        tooltip: "how many of the largest components of polygons are the sheets"
+      - button: Find structures
+        on: (state-set "graphics.root.children.{node}.mesh_ops.request" "secondary_structures")
+        disabled_when: (= (state-get "graphics.root.children.{node}.mesh_ops.busy") "1")
+        tooltip: "helices (magenta cylinders) and sheets from the surface's medial axis, as SecondaryStructures finds them in a protein's map"
+      - button: Stop structures
+        on: (state-set "graphics.root.children.{node}.mesh_ops.request" "stop")
+        enabled_when: (= (state-get "graphics.root.children.{node}.mesh_ops.secondary_structures.stoppable") "1")
+        tooltip: "ends the run at its next step; the last helices and sheets stay"
+      - progress: progress
+        bind: graphics.root.children.{node}.mesh_ops.secondary_structures.progress
+        hi: 100
+        overlay: graphics.root.children.{node}.mesh_ops.secondary_structures.phase
+      - text: "structures"
+        bind: graphics.root.children.{node}.mesh_ops.secondary_structures.status
+      - text: "helices"
+        bind: graphics.root.children.{node}.mesh_ops.secondary_structures.info.helices
+      - text: "lengths"
+        bind: graphics.root.children.{node}.mesh_ops.secondary_structures.info.helix_lengths
+      - text: "sheets"
+        bind: graphics.root.children.{node}.mesh_ops.secondary_structures.info.sheets
+      - checkbox: Show helix cylinders
+        bind: graphics.root.children.{node}.mesh_ops.secondary_structures.view.helices
+      - checkbox: Show sheet polygons
+        bind: graphics.root.children.{node}.mesh_ops.secondary_structures.view.sheets

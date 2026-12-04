@@ -8484,6 +8484,32 @@ TEST(AriadneComponents, MoleculeViewDemoLoadsClean) {
   EXPECT_NE(find(r.root, Kind::Window, "Pick"), nullptr);
 }
 
+// The protein_features_lab demo (VOLROVER-TEXMOL-APPS-ROADMAP.md T5b): the pocket_tunnel and
+// secondary_structures components over one data: entry (1GRL's surface, cvcGL's mesh generator),
+// each window from its args, and four scene nodes drawing the dataset's outputs.
+TEST(AriadneComponents, ProteinFeaturesDemoLoadsClean) {
+  SKIP_WITHOUT_YAML();
+  namespace fs = std::filesystem;
+  const fs::path doc = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path() /
+                       "examples" / "ariadne" / "documents" / "protein_features_lab.ari";
+  if (!fs::exists(doc))
+    GTEST_SKIP() << "demo not found at " << doc.string();
+  cvc::app app;
+  if (!register_source_components(app))
+    GTEST_SKIP() << "component sources not found";
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.schema_issues.empty()) << r.schema_issues.front().text();
+  // The mesh generator is cvcGL's: this core-only loader has none, and says so.
+  for (const std::string &w : r.warnings)
+    EXPECT_NE(w.find("generate: mesh is not a generator this build has"), std::string::npos) << w;
+  ASSERT_EQ(r.scene.nodes.size(), 4u);
+  for (const auto &n : r.scene.nodes)
+    EXPECT_EQ(n.source_data, "grl") << n.id;
+  EXPECT_NE(find(r.root, Kind::Window, "Pockets and tunnels"), nullptr);
+  EXPECT_NE(find(r.root, Kind::Window, "Secondary structures"), nullptr);
+}
+
 // The volume_filters component (components/volume/volume_filters.ari,
 // VOLROVER-TEXMOL-APPS-ROADMAP.md V0) resolves from its collection's path and loads clean: one
 // window, its args substituted into every key, the four filters' widgets bound under its keys, and

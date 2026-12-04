@@ -348,6 +348,7 @@ jobs:
       cvcgl: ${{ steps.rev.outputs.cvcgl }}
       libcvc_examples: ${{ steps.rev.outputs.libcvc_examples }}
       ari: ${{ steps.rev.outputs.ari }}
+      cvc_cli: ${{ steps.rev.outputs.cvc_cli }}
       ari_media: ${{ steps.rev.outputs.ari_media }}
       arigl: ${{ steps.rev.outputs.arigl }}
       arix: ${{ steps.rev.outputs.arix }}
@@ -395,6 +396,7 @@ jobs:
           emit cvcgl          cvcgl
           emit libcvc-examples libcvc_examples
           emit ari            ari
+          emit cvc-cli        cvc_cli
           emit ari-media      ari_media
           emit arigl          arigl
           emit arix           arix
@@ -1221,6 +1223,55 @@ jobs:
             echo "dry-run: skipping ari publish"
           fi
 
+      - name: Build, pack & publish cvc-cli [Linux]
+        # The `cvc` command-line tool (src/cvc-cli), packaged apart from the libcvc SDK so it
+        # lands in a PATH deliberately (cvcpkg/recipes/cvc-cli/recipe.yaml). No workflow built it
+        # before this step, so cvcpkg.org had the recipe (push-recipes) and no bundle. The data
+        # recipes need it: the fumpe-pat* builds run `cvc import` (#1639) from the cvc-cli the
+        # builder installs from the catalog. Like ari, it runs the recipe's own build.sh against
+        # the libcvc just installed into $STAGE. The macOS and Windows twins are at the end of
+        # this job.
+        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'linux' && matrix.pyver == '311' }}
+        shell: bash
+        env:
+          CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
+          DO_PUBLISH: ${{ (github.event_name == 'push' || github.event.inputs.dry_run == 'false') && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          STAGE="$GITHUB_WORKSPACE/stage"
+          DEPS="${{ steps.libcvc-deps.outputs.path }}"
+          if [ -z "$DEPS" ]; then DEPS="${LIBCVC_DEPS_PREFIX:-$HOME/libcvc-deps}"; fi
+          export CVC_SOURCE_DIR="$GITHUB_WORKSPACE"
+          export CVC_BUILD_DIR="$GITHUB_WORKSPACE/build-cvc-cli"
+          export CVC_INSTALL_DIR="$GITHUB_WORKSPACE/stage-cvc-cli"
+          export CVC_DEPS_PREFIX="$STAGE;$DEPS"
+          export CVC_BUILD_TYPE="${{ matrix.config }}"
+          export CVC_JOBS="$(nproc)"
+          bash cvcpkg/recipes/cvc-cli/build.sh
+          test -x stage-cvc-cli/bin/cvc
+          # The binary that ships must have `cvc import` and its --voxels choice (the data recipes').
+          LD_LIBRARY_PATH="$STAGE/lib:$DEPS/lib" stage-cvc-cli/bin/cvc import --help | tee cvc-import-help.txt
+          grep -qF -- "--voxels" cvc-import-help.txt
+          mkdir -p dist
+          cvcpkg pack cvcpkg/recipes/cvc-cli \
+            --from-prefix stage-cvc-cli \
+            --platform "${{ matrix.target.platform }}" \
+            --config "${{ matrix.config }}" --link shared --local \
+            --cvc-revision ${{ needs.compute-revisions.outputs.cvc_cli }} \
+            --output-dir dist
+          if [ "$DO_PUBLISH" = "1" ]; then
+            if [ -z "${CVCPKG_TOKEN:-}" ]; then
+              echo "CVCPKG_TOKEN secret is required to publish"; exit 1
+            fi
+            cvcpkg publish cvc-cli \
+              --server "$CVCPKG_SERVER" --org "$CVCPKG_ORG" \
+              --platform "${{ matrix.target.platform }}" \
+              --config "${{ matrix.config }}" --link shared --output-dir dist \
+              --token "$CVCPKG_TOKEN"
+          else
+            echo "dry-run: skipping cvc-cli publish"
+          fi
+
       - name: Build, pack & publish ari-media [Linux]
         # `ari-media`: ari with cvcMedia linked in (its video: and audio: players, and sound through
         # SDL3's audio subsystem alone, no window), packaged apart so the lean ari links libcvc
@@ -2045,6 +2096,56 @@ jobs:
             echo "dry-run: skipping ari publish"
           fi
 
+      - name: Build, pack & publish cvc-cli [macOS]
+        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'macos' && matrix.pyver == '311' }}
+        shell: bash
+        env:
+          CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
+          DO_PUBLISH: ${{ (github.event_name == 'push' || github.event.inputs.dry_run == 'false') && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          STAGE="$GITHUB_WORKSPACE/stage"
+          DEPS="${{ steps.libcvc-deps.outputs.path }}"
+          if [ -z "$DEPS" ]; then DEPS="${LIBCVC_DEPS_PREFIX:-$HOME/libcvc-deps}"; fi
+          export CVC_SOURCE_DIR="$GITHUB_WORKSPACE"
+          export CVC_BUILD_DIR="$GITHUB_WORKSPACE/build-cvc-cli"
+          export CVC_INSTALL_DIR="$GITHUB_WORKSPACE/stage-cvc-cli"
+          export CVC_DEPS_PREFIX="$STAGE;$DEPS"
+          export CVC_BUILD_TYPE="${{ matrix.config }}"
+          export CVC_JOBS="$(sysctl -n hw.ncpu)"
+          bash cvcpkg/recipes/cvc-cli/build.sh
+          test -x stage-cvc-cli/bin/cvc
+          # A row with a pinned floor (macos_min) ships binaries that say it: LC_BUILD_VERSION's minos.
+          if [ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
+            minos="$(otool -l stage-cvc-cli/bin/cvc | awk '/LC_BUILD_VERSION/ {f = 1} f && $1 == "minos" {print $2; exit}')"
+            echo "stage-cvc-cli/bin/cvc: minos $minos"
+            [ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ] \
+              || { echo "::error::cvc says minos $minos, not the row's $MACOSX_DEPLOYMENT_TARGET"; exit 1; }
+          fi
+          # The binary that ships must have `cvc import` and its --voxels choice. Its rpath is
+          # @loader_path/../lib, so point dyld at the two prefixes it is split across here.
+          DYLD_LIBRARY_PATH="$STAGE/lib:$DEPS/lib" stage-cvc-cli/bin/cvc import --help | tee cvc-import-help.txt
+          grep -qF -- "--voxels" cvc-import-help.txt
+          mkdir -p dist
+          cvcpkg pack cvcpkg/recipes/cvc-cli \
+            --from-prefix stage-cvc-cli \
+            --platform macos \
+            --config "${{ matrix.config }}" --link shared --local \
+            --cvc-revision ${{ needs.compute-revisions.outputs.cvc_cli }} \
+            --output-dir dist
+          if [ "$DO_PUBLISH" = "1" ]; then
+            if [ -z "${CVCPKG_TOKEN:-}" ]; then
+              echo "CVCPKG_TOKEN secret is required to publish"; exit 1
+            fi
+            cvcpkg publish cvc-cli \
+              --server "$CVCPKG_SERVER" --org "$CVCPKG_ORG" \
+              --platform macos \
+              --config "${{ matrix.config }}" --link shared --output-dir dist \
+              --token "$CVCPKG_TOKEN"
+          else
+            echo "dry-run: skipping cvc-cli publish"
+          fi
+
       - name: Build, pack & publish ari-media [macOS]
         # The twin of "... ari-media [Linux]", with otool in place of readelf.
         if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'macos' && matrix.pyver == '311' }}
@@ -2783,6 +2884,56 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "ari publish failed ($LASTEXITCODE)" }
           } else {
             Write-Host 'dry-run: skipping ari publish'
+          }
+
+      - name: Build, pack & publish cvc-cli [Windows]
+        # build.ps1 builds with cl and Ninja through _common/env-windows.ps1, as ari's does.
+        if: ${{ !cancelled() && steps.build-libcvc.outcome == 'success' && matrix.target.platform == 'windows' && matrix.config == 'release' && matrix.pyver == '311' }}
+        shell: pwsh
+        env:
+          CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $depsPath = '${{ steps.libcvc-deps.outputs.path }}'
+          if (-not $depsPath) {
+            $depsPath = if ($env:LIBCVC_DEPS_PREFIX) { $env:LIBCVC_DEPS_PREFIX } else { 'D:\libcvc-deps' }
+          }
+          $stage = "$env:GITHUB_WORKSPACE/stage"
+          $env:CVC_SOURCE_DIR = "$env:GITHUB_WORKSPACE"
+          $env:CVC_BUILD_DIR = "$env:GITHUB_WORKSPACE/build-cvc-cli"
+          $env:CVC_INSTALL_DIR = "$env:GITHUB_WORKSPACE/stage-cvc-cli"
+          $env:CVC_DEPS_PREFIX = "$stage;$depsPath"
+          $env:CVC_BUILD_TYPE = 'Release'
+          $env:CVC_LINK = 'shared'
+          & ./cvcpkg/recipes/cvc-cli/build.ps1
+          if (-not (Test-Path 'stage-cvc-cli/bin/cvc.exe')) { throw 'cvc-cli build installed no bin/cvc.exe' }
+          # The binary that ships must have `cvc import` and its --voxels choice. cvc.dll and every
+          # dependency DLL sit in the two prefixes' bin/ directories.
+          $savedPath = $env:PATH
+          $env:PATH = "$stage\bin;$depsPath\bin;$env:PATH"
+          & ./stage-cvc-cli/bin/cvc.exe import --help | Tee-Object -FilePath cvc-import-help.txt
+          if ($LASTEXITCODE -ne 0) { throw "cvc import --help failed ($LASTEXITCODE)" }
+          $env:PATH = $savedPath
+          if (-not (Select-String -Path cvc-import-help.txt -SimpleMatch -Pattern '--voxels' -Quiet)) {
+            throw 'cvc import --help does not list --voxels'
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          cvcpkg pack cvcpkg/recipes/cvc-cli `
+            --from-prefix stage-cvc-cli `
+            --platform windows --config release --link shared --local `
+            --cvc-revision ${{ needs.compute-revisions.outputs.cvc_cli }} `
+            --output-dir dist
+          if ($LASTEXITCODE -ne 0) { throw "cvc-cli pack failed ($LASTEXITCODE)" }
+          $doPublish = ($env:GITHUB_EVENT_NAME -eq 'push') -or ('${{ github.event.inputs.dry_run }}' -eq 'false')
+          if ($doPublish) {
+            if (-not $env:CVCPKG_TOKEN) { throw 'CVCPKG_TOKEN secret is required to publish' }
+            cvcpkg publish cvc-cli `
+              --server "$env:CVCPKG_SERVER" --org "$env:CVCPKG_ORG" `
+              --platform windows --config release --link shared --output-dir dist `
+              --token "$env:CVCPKG_TOKEN"
+            if ($LASTEXITCODE -ne 0) { throw "cvc-cli publish failed ($LASTEXITCODE)" }
+          } else {
+            Write-Host 'dry-run: skipping cvc-cli publish'
           }
 
       - name: Build, pack & publish ari-media [Windows]

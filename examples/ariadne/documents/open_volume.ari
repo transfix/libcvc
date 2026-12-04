@@ -1,0 +1,86 @@
+# open_volume.ari — File > Open a volume into a dataset, and show it (docs/ARIADNE.md §5.32, §5.17).
+#
+# The document reads no file itself. File > Open shows the Runtime's file dialog (file_dialog:):
+# natively a listing of the disk, in a browser page the page's own files and its picker. The pick
+# gives the program a handle, never a path. (data-open "vol" HANDLE) reads that file through the
+# app's decoders onto the state tree as data.vol, and the scene's volume_grid node and the Volume
+# window follow it: open another file and both show it. A file the app cannot read says why, in a
+# message box.
+#
+#   arigl run --component-path src/cvc/ariadne examples/ariadne/documents/open_volume.ari
+#   ariadne_hello examples/ariadne/documents/open_volume.ari --component-path src/cvc/ariadne
+
+meta:
+  name: Open a volume (Ariadne)
+  author: cvc
+  min_libcvc: 4.0.0
+
+requires:
+  - gl.scene                       # a scene renderer realizes the scene: block (arigl; not ari)
+
+state:
+  ui:
+    open: 0                        # the file dialog shows while this is true
+    file: ""                       # the picked file's handle
+    alert: 0                       # the message box shows while this is true
+    alerted: 0                     # this load's failure has been shown
+
+# A load that failed says so, once, in the message box.
+on_tick: |
+  (if (and (= (data-status "vol") "error") (= (state-get "ui.alerted") "0"))
+      (begin (state-set "ui.alerted" "1")
+             (state-set "ui.alert" #t)))
+
+menubar:
+  - menu: File
+    items:
+      - menu_item: Open...
+        on: (state-set "ui.open" #t)
+      - menu_item: Reload
+        on: (begin (state-set "ui.alerted" "0") (data-reload "vol"))
+      - separator
+      - menu_item: Quit
+        on: quit
+
+windows:
+  # The Runtime's file dialog, modal: the handle goes to ui.file, then the file is opened.
+  - file_dialog: Open a volume
+    accept: [.rawiv, .rawv, .mrc, .map, .vtk]
+    show: ui.open
+    bind: ui.file
+    on: |
+      (if (!= (state-get "ui.file") "")
+          (begin (state-set "ui.alerted" "0")
+                 (data-open "vol" (state-get "ui.file"))))
+  - message_box: '(str-concat "The volume could not be opened: " (state-get "data.vol.error"))'
+    kind: error
+    show: ui.alert
+  - window: Volume
+    id: volume
+    pos: [12, 30]
+    size: [360, 150]
+    children:
+      - text: "File > Open... reads a volume into data.vol"
+      - text: "status"
+        bind: data.vol.status
+      - text: "file"
+        bind: data.vol.uri
+        tooltip: "the handle and the file's name: never its path"
+      - text: "rev"
+        bind: data.vol.rev
+        tooltip: "up one each time the volume is opened or reloaded"
+      - button: Open...
+        on: (state-set "ui.open" #t)
+
+scene:
+  chrome: false
+  background: { top: [0.10, 0.12, 0.16], bottom: [0.02, 0.02, 0.03] }
+  nodes:
+    # The opened volume's three slice planes, which follow data.vol whenever a file is opened.
+    - node: grid
+      type: volume_grid
+      source: { data: vol }
+      view: xy
+  lights:
+    - rig: three_point
+      key: { intensity: 1.6, azimuth: -38, elevation: 52 }

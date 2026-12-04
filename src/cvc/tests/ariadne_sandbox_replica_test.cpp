@@ -1,0 +1,789 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// docs/roadmap/ARIADNE_SHELL_SH17.md SH17b: a sandboxed application's state across its sandbox
+// process's pipe. Against a real ari-sandbox-test (its hooks write its replica, send frames of the
+// test's making, and dump what it holds):
+//   - writes under the mount cross both ways;
+//   - each is refused and counted: a write outside the mount, one through a link to outside, one to
+//     a shell-owned key, a delegation, an unlisted type_name, an oversize frame, an oversize value,
+//     a write past the memory cap; a refused write outside the mount gets no value back, one
+//     under it gets the key's value;
+//   - a far-future HLC is restamped;
+//   - a write through a granted read-write hole lands, one through a read-only hole does not; a
+//     hole's target change reaches the child;
+//   - through the shell (a Runtime): the backlog limit stops the application; a reopened mount's
+//     state arrives, with no key from outside the mount; a click's write is in the shell's copy by
+//     the next frame (N+2 allowed, and recorded); the terminal hosts (FTXUI, tvision) draw what the
+//     process wrote;
+//   - the bench point sh17.roundtrip (CVC_SH17_BENCH=1): a call's round trip and a click's trivial
+//     write, each at p50 and p99.
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/ariadne.h>
+#include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/ftxui_backend.h>
+#include <cvc/ariadne/mount_write_gate.h>
+#include <cvc/ariadne/sandbox.h>
+#include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/sandbox_replica.h>
+#include <cvc/ariadne/tvision_backend.h>
+#include <cvc/core/app.h>
+#include <cvc/core/notify.h>
+#include <cvc/core/process.h>
+#include <cvc/state/state.h>
+#include <cvc/state/state_cluster_shard.h>
+#include <cvc/state/state_exec/value_cbor.h>
+#include <cvc/state/state_hybrid_time.h>
+#include <cvc/state/state_transport_pipe.h>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace ca = cvc::ariadne;
+namespace se = cvc::state_exec;
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+namespace {
+
+std::filesystem::path test_binary() {
+  std::filesystem::path p = cvc::process::self_path().parent_path() / "ari-sandbox-test";
+#if defined(_WIN32)
+  p += ".exe";
+#endif
+  return p;
+}
+
+ca::SandboxOptions test_options() {
+  ca::SandboxOptions o;
+  o.binary = test_binary();
+  return o;
+}
+
+bool contains(const std::string &s, const std::string &part) {
+  return s.find(part) != std::string::npos;
+}
+
+std::string val(cvc::app &app, const std::string &path) {
+  cvc::state *n = cvc::state::instance(app).findDescendant(path);
+  return n ? n->value() : std::string();
+}
+
+se::value_t dict(std::vector<std::pair<std::string, se::value_t>> f) {
+  return se::make_dict(std::move(f));
+}
+
+// Every key the child's app tree holds, and its value (test.dump).
+std::optional<std::map<std::string, std::string>> child_tree(ca::SandboxProcess &p) {
+  const std::optional<se::value_t> r = p.request(dict({{"k", se::value_t("test.dump")}}), 30.0);
+  if (!r)
+    return std::nullopt;
+  std::map<std::string, std::string> out;
+  const se::value_t rows = ca::sandbox_field(*r, "rows");
+  if (const auto *l = std::get_if<se::list_ptr>(&rows.v); l && *l)
+    for (const se::value_t &row : **l)
+      if (const auto *pair = std::get_if<se::list_ptr>(&row.v);
+          pair && *pair && (*pair)->size() == 2)
+        out[std::get<std::string>((**pair)[0].v)] = std::get<std::string>((**pair)[1].v);
+  return out;
+}
+
+bool child_write(ca::SandboxProcess &p, const std::string &path, const std::string &value) {
+  return p.send(dict({{"k", se::value_t("test.write")},
+                      {"path", se::value_t(path)},
+                      {"value", se::value_t(value)}}));
+}
+
+// Has the child send frame `f` as its own (its length `length` when given).
+bool child_sends(ca::SandboxProcess &p, const cvc::state_pipe_frame &f, long long length = -1) {
+  std::vector<std::pair<std::string, se::value_t>> fields = {
+      {"k", se::value_t("test.send")}, {"body", se::make_bytes(cvc::encode_state_pipe_frame(f))}};
+  if (length >= 0)
+    fields.emplace_back("length", se::value_t(static_cast<std::int64_t>(length)));
+  return p.send(dict(std::move(fields)));
+}
+
+// ── Against the replica directly: a launcher, a process and the shell's side of its state ──
+
+struct Replicated : ::testing::Test {
+  cvc::app app;
+  std::unique_ptr<ca::SandboxLauncher> launcher;
+  std::shared_ptr<ca::SandboxProcess> p;
+  std::unique_ptr<ca::SandboxReplica> r;
+  const std::string root = "apps.x";
+  std::uint64_t seq = 1000;
+
+  void SetUp() override {
+    launcher = std::make_unique<ca::SandboxLauncher>(test_options());
+    p = launcher->start("x");
+    ASSERT_TRUE(p);
+    ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  }
+  void TearDown() override {
+    r.reset();
+    p.reset();
+    launcher.reset();
+  }
+  cvc::state &tree() { return cvc::state::instance(app); }
+  void open() {
+    r = std::make_unique<ca::SandboxReplica>(app, p, root);
+    ASSERT_TRUE(r->open());
+    step();
+  }
+  // A frame's worth: the child's writes applied, the shell's sent.
+  void step() {
+    r->apply();
+    r->pump();
+  }
+  template <class Pred> bool until(Pred pred, int ms = 30000) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      step();
+      if (pred())
+        return true;
+      std::this_thread::sleep_for(2ms);
+    }
+    step();
+    return pred();
+  }
+  std::string child(const std::string &path) {
+    const auto t = child_tree(*p);
+    if (!t)
+      return "<no answer>";
+    const auto it = t->find(path);
+    return it == t->end() ? std::string("<none>") : it->second;
+  }
+  // A mutation as the child would send it, under its own node id.
+  cvc::state_pipe_frame from_child(const std::string &path, const std::string &value,
+                                   cvc::state_mutation_op op = cvc::state_mutation_op::set_value) {
+    cvc::state_pipe_frame f;
+    f.kind = 2;
+    f.mutation.cluster_id = ca::kSandboxCluster;
+    f.mutation.origin_node_id = p->node_id();
+    f.mutation.sequence = ++seq;
+    f.mutation.path = path;
+    f.mutation.op = op;
+    f.mutation.string_value = value;
+    return f;
+  }
+  std::uint64_t refused(const std::string &why) {
+    const ca::SandboxReplicaStats s = r->stats();
+    const auto it = s.refused_by.find(why);
+    return it == s.refused_by.end() ? 0 : it->second;
+  }
+  std::string refusals() {
+    std::string out;
+    for (const auto &[why, n] : r->stats().refused_by)
+      out += "\n  " + why + ": " + std::to_string(n);
+    return out;
+  }
+};
+
+} // namespace
+
+TEST_F(Replicated, WritesUnderTheMountCrossBothWays) {
+  tree()("apps.x.before").value("at open");
+  open();
+  EXPECT_EQ(child("apps.x.before"), "at open") << "the snapshot at open";
+  tree()("apps.x.live").value("from the shell");
+  step();
+  ASSERT_TRUE(until([&] { return child("apps.x.live") == "from the shell"; }));
+  ASSERT_TRUE(child_write(*p, "apps.x.reply", "from the child"));
+  ASSERT_TRUE(until([&] { return val(app, "apps.x.reply") == "from the child"; }));
+  EXPECT_EQ(r->stats().applied, 1u);
+  EXPECT_EQ(r->stats().refused, 0u) << refusals();
+}
+
+TEST_F(Replicated, AWriteOutsideTheMountIsRefusedAndGetsNoValueBack) {
+  tree()("secret.key").value("s3cret");
+  open();
+  ASSERT_TRUE(child_sends(*p, from_child("secret.key", "pwned")));
+  ASSERT_TRUE(until([&] { return refused("a write outside its mount") == 1; })) << refusals();
+  EXPECT_EQ(val(app, "secret.key"), "s3cret");
+  EXPECT_EQ(r->stats().answered, 0u) << "nothing comes back for a key outside the mount";
+  const auto t = child_tree(*p);
+  ASSERT_TRUE(t);
+  for (const auto &[path, value] : *t)
+    EXPECT_FALSE(contains(value, "s3cret")) << path;
+  EXPECT_FALSE(t->count("secret.key"));
+}
+
+TEST_F(Replicated, AWriteThroughALinkToOutsideIsRefused) {
+  tree()("secret.key").value("s3cret");
+  cvc::state &door = tree()("apps.x.door");
+  door.linkTo("secret.key", cvc::state::link_mode::transparent);
+  door.setLinkWritable(true);
+  open();
+  ASSERT_TRUE(child_sends(*p, from_child("apps.x.door", "pwned")));
+  ASSERT_TRUE(until([&] { return r->stats().refused == 1; })) << refusals();
+  EXPECT_EQ(refused("a write through a link to outside its mount (apps.x.door -> secret.key)"), 1u)
+      << refusals();
+  ASSERT_TRUE(child_sends(*p, from_child("apps.x.door.below", "pwned")));
+  ASSERT_TRUE(until([&] { return refused("a write below a link (apps.x.door)") == 1; }))
+      << refusals();
+  EXPECT_EQ(val(app, "secret.key"), "s3cret");
+  const auto t = child_tree(*p);
+  ASSERT_TRUE(t);
+  for (const auto &[path, value] : *t)
+    EXPECT_FALSE(contains(value, "s3cret")) << path << ": the link is never followed for it";
+}
+
+// A shell-owned key is refused, and the child's replica gets the shell's value back.
+TEST_F(Replicated, AShellOwnedKeyIsRefusedAndAnsweredWithItsValue) {
+  tree()("apps.x.args").value("a b");
+  tree()("apps.x.tree.main.visible").value("1");
+  open();
+  ASSERT_EQ(child("apps.x.args"), "a b");
+  ASSERT_TRUE(child_write(*p, "apps.x.args", "evil"));
+  ASSERT_TRUE(until([&] { return refused("a key the shell owns (args)") == 1; })) << refusals();
+  ASSERT_TRUE(until([&] { return child("apps.x.args") == "a b"; })) << "answered: no drift";
+  EXPECT_EQ(val(app, "apps.x.args"), "a b");
+  EXPECT_GE(r->stats().answered, 1u);
+  for (const char *key : {"apps.x.tree.main.visible", "apps.x.ariadne.focus", "apps.x.argv"})
+    ASSERT_TRUE(child_sends(*p, from_child(key, "0")));
+  ASSERT_TRUE(until([&] { return r->stats().refused == 4; })) << refusals();
+  EXPECT_EQ(refused("a key the shell owns (tree)"), 1u) << refusals();
+  EXPECT_EQ(refused("a key the shell owns (ariadne)"), 1u) << refusals();
+  EXPECT_EQ(refused("a key the shell owns (argv)"), 1u) << refusals();
+  EXPECT_EQ(val(app, "apps.x.tree.main.visible"), "1");
+  // The world's keys, while a world runs; the camera is both sides'.
+  r->set_world_running(true);
+  ASSERT_TRUE(child_sends(*p, from_child("apps.x.physics.gravity", "0")));
+  ASSERT_TRUE(child_sends(*p, from_child("apps.x.viewers.main.camera.position", "1 2 3")));
+  ASSERT_TRUE(until([&] { return refused("a key its world owns (physics)") == 1; })) << refusals();
+  ASSERT_TRUE(until([&] { return val(app, "apps.x.viewers.main.camera.position") == "1 2 3"; }));
+}
+
+TEST_F(Replicated, ADelegationIsRefused) {
+  open();
+  ASSERT_TRUE(
+      child_sends(*p, from_child("apps.x.sub", "other", cvc::state_mutation_op::delegate_subtree)));
+  ASSERT_TRUE(
+      child_sends(*p, from_child("apps.x.sub", "", cvc::state_mutation_op::revoke_delegation)));
+  ASSERT_TRUE(until([&] { return r->stats().refused == 2; })) << refusals();
+  EXPECT_EQ(refused("a delegation"), 1u) << refusals();
+  EXPECT_EQ(refused("a revocation"), 1u) << refusals();
+  EXPECT_FALSE(r->shard().delegation().route("apps.x.sub").kind ==
+               cvc::state_delegation_manager::route_kind::remote);
+}
+
+TEST_F(Replicated, AnUnlistedTypeNameIsRefused) {
+  open();
+  cvc::state_pipe_frame typed = from_child("apps.x.mesh", "x");
+  typed.mutation.type_name = "cvc::geometry";
+  ASSERT_TRUE(child_sends(*p, typed));
+  cvc::state_pipe_frame data = from_child("apps.x.volume", "", cvc::state_mutation_op::set_data);
+  data.mutation.type_name = "cvc.volume.v1";
+  data.mutation.payload = cvc::state_payload::inline_data(std::vector<unsigned char>(64, 1));
+  ASSERT_TRUE(child_sends(*p, data));
+  cvc::state_pipe_frame plain = from_child("apps.x.count", "3");
+  plain.mutation.type_name = "int";
+  ASSERT_TRUE(child_sends(*p, plain));
+  ASSERT_TRUE(until([&] { return val(app, "apps.x.count") == "3"; })) << refusals();
+  ASSERT_TRUE(until([&] { return r->stats().refused == 2; })) << refusals();
+  EXPECT_EQ(refused("a value of type 'cvc::geometry'"), 1u) << refusals();
+  EXPECT_EQ(refused("data of type 'cvc.volume.v1'"), 1u) << refusals();
+  EXPECT_EQ(val(app, "apps.x.mesh"), "");
+}
+
+TEST_F(Replicated, AnOversizeValueIsRefused) {
+  open();
+  ASSERT_TRUE(child_sends(*p, from_child("apps.x.big", std::string((1u << 20) + 1, 'b'))));
+  ASSERT_TRUE(until([&] { return r->stats().refused == 1; })) << refusals();
+  EXPECT_EQ(refused("a value larger than 1 MiB (1048577 bytes)"), 1u) << refusals();
+  EXPECT_EQ(val(app, "apps.x.big"), "");
+  EXPECT_EQ(p->state(), ca::SandboxState::running) << "a value is refused, not the process";
+}
+
+TEST_F(Replicated, AnOversizeFrameStopsItsProcess) {
+  open();
+  ASSERT_TRUE(child_sends(*p, from_child("apps.x.k", "v"), (4 << 20) + 1));
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_EQ(p->reason(), "killed: it sent a frame larger than 4 MiB (4194305 bytes)");
+}
+
+TEST_F(Replicated, AWritePastTheMemoryCapIsRefused) {
+  open();
+  constexpr std::uint64_t kCap = 16 * 1024;
+  r->set_memory_cap(kCap);
+  for (int i = 0; i < 10; ++i)
+    ASSERT_TRUE(child_write(*p, "apps.x.blob" + std::to_string(i), std::string(4096, 'm')));
+  ASSERT_TRUE(until([&] { return refused("a write past its memory cap (16 KiB)") >= 1; }))
+      << refusals();
+  EXPECT_LE(ca::sandbox_state_bytes(app, root, 0), kCap);
+  EXPECT_GE(r->stats().applied, 1u);
+}
+
+TEST_F(Replicated, AFarFutureHlcIsRestamped) {
+  open();
+  const std::uint64_t now_ms =
+      static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count());
+  cvc::state_pipe_frame f = from_child("apps.x.when", "now");
+  f.mutation.hlc_time = cvc::hybrid_time{now_ms + 1000ull * 3600 * 24 * 365 * 500, 7}.packed();
+  ASSERT_TRUE(child_sends(*p, f));
+  ASSERT_TRUE(until([&] { return val(app, "apps.x.when") == "now"; })) << refusals();
+  EXPECT_LT(r->shard().clock().current().wall_ms, now_ms + 1000ull * 3600 * 24)
+      << "the shell's clock was not pushed forward";
+}
+
+// The settings holes (SH9): a granted read-write hole takes the write through to its target, a
+// read-only one refuses it (and the child gets the hole's value back); the holes' values cross
+// under their own paths, at open and each time a target changes.
+TEST_F(Replicated, HolesTakeWhatTheirGrantAllowsAndTheirTargetsReachTheChild) {
+  tree()("shared.theme").value("light");
+  tree()("shared.font").value("serif");
+  cvc::state &theme = tree()("apps.x.host.settings.theme");
+  theme.linkTo("shared.theme", cvc::state::link_mode::transparent);
+  theme.setLinkWritable(true);
+  cvc::state &font = tree()("apps.x.host.settings.font");
+  font.linkTo("shared.font", cvc::state::link_mode::transparent);
+  font.setLinkWritable(false);
+  r = std::make_unique<ca::SandboxReplica>(app, p, root);
+  r->set_holes({{"apps.x.host.settings.theme", "shared.theme", true},
+                {"apps.x.host.settings.font", "shared.font", false}});
+  ASSERT_TRUE(r->open());
+  step();
+  EXPECT_EQ(child("apps.x.host.settings.theme"), "light") << "a hole's value, at open";
+  EXPECT_EQ(child("apps.x.host.settings.font"), "serif");
+  ASSERT_TRUE(child_write(*p, "apps.x.host.settings.theme", "dark"));
+  ASSERT_TRUE(until([&] { return val(app, "shared.theme") == "dark"; })) << refusals();
+  ASSERT_TRUE(child_write(*p, "apps.x.host.settings.font", "comic"));
+  ASSERT_TRUE(until([&] { return refused("a write through a read-only settings hole") == 1; }))
+      << refusals();
+  EXPECT_EQ(val(app, "shared.font"), "serif");
+  ASSERT_TRUE(until([&] { return child("apps.x.host.settings.font") == "serif"; }))
+      << "answered with the hole's value";
+  tree()("shared.theme").value("blue"); // the target changes in the shell
+  ASSERT_TRUE(until([&] { return child("apps.x.host.settings.theme") == "blue"; }));
+  ASSERT_TRUE(child_sends(*p, from_child("apps.x.host.settings.theme.under", "x")));
+  ASSERT_TRUE(
+      child_sends(*p, from_child("apps.x.host", "", cvc::state_mutation_op::delete_subtree)));
+  ASSERT_TRUE(until([&] { return r->stats().refused == 3; })) << refusals();
+  EXPECT_EQ(refused("a key below a settings hole"), 1u) << refusals();
+  EXPECT_EQ(refused("a delete that takes a settings hole with it"), 1u) << refusals();
+}
+
+// ── Through the shell: a Runtime with the shell's own document and an application in a process ──
+
+namespace {
+
+struct ShellBackend : ca::Backend {
+  std::string pick, toggle;
+  std::map<std::string, bool> toggles;
+  ca::Capabilities capabilities() const override {
+    ca::Capabilities c;
+    c.windows = true;
+    c.menubar = true;
+    return c;
+  }
+  bool begin_main_menu_bar() override { return true; }
+  void end_main_menu_bar() override {}
+  bool begin_menu(const char *) override { return true; }
+  void end_menu() override {}
+  bool begin_window(const char *, const char *, const ca::Size &, float, bool *) override {
+    return false;
+  }
+  void end_window() override {}
+  void push_id(const char *) override {}
+  void pop_id() override {}
+  bool begin_grid(const ca::Layout &, const char *) override { return false; }
+  void grid_next_cell() override {}
+  void end_grid() override {}
+  void text_line(const char *) override {}
+  void text_value(const char *, const std::string &) override {}
+  void separator() override {}
+  bool button(const char *) override { return false; }
+  bool menu_item_action(const char *label) override { return pick == label; }
+  ca::BoolEdit menu_item_toggle(const char *label, bool current) override {
+    toggles[label] = current;
+    if (toggle == label)
+      return {true, true, !current};
+    return {false, false, current};
+  }
+  ca::BoolEdit checkbox(const char *, bool current) override { return {false, false, current}; }
+  ca::IntEdit slider_int(const char *, const char *, int current, int, int) override {
+    return {false, false, current};
+  }
+  ca::DoubleEdit slider_double(const char *, const char *, double current, double, double,
+                               const char *) override {
+    return {false, false, current};
+  }
+  ca::IndexEdit combo(const char *, int current, const std::vector<std::string> &) override {
+    return {false, false, current};
+  }
+  ca::StringEdit input_text(const char *, const char *, const std::string &current, bool) override {
+    ca::StringEdit e;
+    e.value = current;
+    return e;
+  }
+};
+
+const char *const kOwnShell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+menubar:
+  - menu: File
+    items:
+      - menu_item: Nothing
+        on: (+ 1 1)
+root:
+  - mounts: apps
+    processes: { bind: settings.processes }
+)";
+
+std::string boxed_doc(const std::string &name) {
+  return "meta: { name: " + name + R"(, min_libcvc: "0.0.0" }
+state: { ticks: 0, seeded: yes }
+init: |
+  (state-set "ran" 1)
+on_tick: |
+  (state-set "ticks" (+ (int (state-get "ticks")) 1))
+root:
+  - window: )" +
+         name +
+         R"(
+    id: main
+    children:
+      - text: "from its process"
+        bind: from_child
+)";
+}
+
+fs::path write_doc(const fs::path &dir, const std::string &name, const std::string &text) {
+  fs::create_directories((dir / name).parent_path());
+  std::ofstream(dir / name, std::ios::binary) << text;
+  return dir / name;
+}
+
+struct Shell : ::testing::Test {
+  fs::path dir;
+  cvc::app app;
+  ShellBackend be;
+  std::unique_ptr<ca::AppRuntime> art;
+  const std::string sub = "ui.shell.includes.boxed";
+  void SetUp() override {
+    dir = fs::temp_directory_path() /
+          ("ari_sandbox_replica_" +
+           std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+  }
+  void TearDown() override {
+    art.reset();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+  void start(ca::SandboxOptions o = test_options()) {
+    const fs::path shell = write_doc(dir, "shell.ari", kOwnShell);
+    art = std::make_unique<ca::AppRuntime>(app, "ui.shell");
+    art->set_backend(be);
+    art->runtime().set_sandbox_options(o);
+    cvc::state::instance(app)("ui.shell.settings.processes.own").value("1");
+    art->load(shell.string());
+  }
+  ca::Runtime &rt() { return art->runtime(); }
+  void frame() {
+    rt().render();
+    art->drain();
+  }
+  template <class Pred> bool pump_until(Pred pred, int ms = 60000) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      frame();
+      if (pred())
+        return true;
+      std::this_thread::sleep_for(2ms);
+    }
+    return pred();
+  }
+  std::string status() { return val(app, "ui.shell.apps.boxed.status"); }
+  std::string error() { return val(app, "ui.shell.apps.boxed.error"); }
+  std::shared_ptr<ca::SandboxProcess> process() { return rt().sandbox_process(sub); }
+  // Opens boxed.ari in its own process, and waits until its state crosses.
+  void open_boxed() {
+    const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+    cvc::state::instance(app)("ui.shell.apps.boxed.uri").value(doc.generic_string());
+    ASSERT_TRUE(pump_until([&] { return status() == "open" && rt().sandbox_replica(sub); }))
+        << status() << ": " << error();
+  }
+  void click_menu(const std::string &label) {
+    be.pick = label;
+    frame();
+    be.pick.clear();
+  }
+  void tick(const std::string &label) {
+    be.toggle = label;
+    frame();
+    be.toggle.clear();
+  }
+};
+
+} // namespace
+
+// Its state crosses both ways through the shell: its programs' writes (here, still in the shell's
+// process until SH17c) reach its replica, and its replica's reach the shell's copy, drawn there.
+TEST_F(Shell, ItsStateCrossesBothWays) {
+  start();
+  open_boxed();
+  const auto p = process();
+  ASSERT_TRUE(p);
+  ASSERT_TRUE(pump_until([&] {
+    const auto t = child_tree(*p);
+    return t && t->count(sub + ".ran") && t->at(sub + ".ran") == "1" && t->count(sub + ".ticks") &&
+           t->at(sub + ".ticks") != "0";
+  })) << "its init: and on_tick: writes reached the replica";
+  ASSERT_TRUE(child_write(*p, sub + ".from_child", "hello"));
+  ASSERT_TRUE(pump_until([&] { return val(app, sub + ".from_child") == "hello"; }));
+  EXPECT_EQ(rt().sandbox_replica(sub)->stats().refused, 0u);
+}
+
+// 4.5: past a backlog of 10,000 writes the shell has not applied, the pipe closes and the
+// application stops, with the reason.
+TEST_F(Shell, TheBacklogLimitStopsTheApplication) {
+  start();
+  open_boxed();
+  const auto p = process();
+  ASSERT_TRUE(p);
+  // No frame runs while it floods: nothing drains its writes.
+  ASSERT_TRUE(p->send(dict({{"k", se::value_t("test.flood")},
+                            {"path", se::value_t(sub + ".flood")},
+                            {"n", se::value_t(std::int64_t{12000})}})));
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 60.0)) << "the pipe closed past the backlog";
+  EXPECT_EQ(p->reason(), "killed: it sent more than 10000 changes the shell had not applied yet");
+  ASSERT_TRUE(pump_until([&] { return status() == "stopped"; })) << status();
+  EXPECT_TRUE(contains(error(), "more than 10000 changes")) << error();
+  EXPECT_EQ(rt().sandbox_replica(sub), nullptr);
+}
+
+// A reopened mount (Quit, then opened again: another process) gets its state as the shell kept
+// it, and no key from outside the mount.
+TEST_F(Shell, AReopenedMountsStateArrivesWithNoKeyFromOutsideTheMount) {
+  start();
+  cvc::state::instance(app)("ui.shell.secret").value("s3cret");
+  cvc::state::instance(app)("elsewhere.key").value("s3cret");
+  open_boxed();
+  const auto first = process();
+  ASSERT_TRUE(child_write(*first, sub + ".note", "kept across runs"));
+  ASSERT_TRUE(pump_until([&] { return val(app, sub + ".note") == "kept across runs"; }));
+  click_menu("Quit Boxed");
+  ASSERT_TRUE(first->wait(ca::SandboxState::stopped, 30.0));
+  ASSERT_TRUE(pump_until([&] { return rt().sandbox_replica(sub) == nullptr; }));
+  tick("Boxed");
+  ASSERT_TRUE(pump_until([&] {
+    return process() && process() != first && rt().sandbox_replica(sub) &&
+           rt().sandbox_replica(sub)->process() == process();
+  }));
+  const auto t = child_tree(*process());
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->count(sub + ".note") ? t->at(sub + ".note") : "", "kept across runs");
+  EXPECT_EQ(t->count(sub + ".seeded") ? t->at(sub + ".seeded") : "", "yes");
+  // What any app holds of its own (the root, __system.*), the child's included: not the shell's.
+  std::set<std::string> own;
+  {
+    cvc::app fresh;
+    cvc::state &top = cvc::state::instance(fresh);
+    own.insert(std::string());
+    top.traverse([&](std::string path) { own.insert(path); });
+  }
+  for (const auto &[path, value] : *t) {
+    if (own.count(path))
+      continue;
+    const bool inside = path == sub || path.rfind(sub + ".", 0) == 0;
+    const bool above = sub.rfind(path + ".", 0) == 0; // an ancestor of its root, made empty
+    EXPECT_TRUE(inside || (above && value.empty())) << path << " = " << value;
+    EXPECT_FALSE(contains(value, "s3cret")) << path;
+  }
+}
+
+// 4.10: with frames paced at 60 Hz, a click delivered in frame N (the shell writes a key under the
+// mount, as a widget's edit does) has the application's write in the shell's copy by frame N+1;
+// a loaded runner is allowed N+2, and the test records which.
+TEST_F(Shell, AClicksWriteIsInTheShellsCopyByTheNextFrame) {
+  start();
+  open_boxed();
+  const auto p = process();
+  ASSERT_TRUE(p->send(dict({{"k", se::value_t("test.react")},
+                            {"from", se::value_t(sub + ".input.click")},
+                            {"to", se::value_t(sub + ".clicked")}})));
+  ASSERT_TRUE(p->request(dict({{"k", se::value_t("test.echo")}}), 30.0)) << "react is in";
+  constexpr int kClicks = 20;
+  constexpr auto kFrame = std::chrono::microseconds(16667);
+  int next1 = 0, next2 = 0, later = 0;
+  std::vector<int> lags;
+  for (int c = 0; c < kClicks; ++c) {
+    const std::string mark = "click " + std::to_string(c);
+    int lag = -1;
+    for (int k = 0; k < 10 && lag < 0; ++k) {
+      const auto begin = std::chrono::steady_clock::now();
+      if (k == 0)
+        cvc::state::instance(app)(sub + ".input.click").value(mark); // frame N
+      frame();
+      if (k > 0 && val(app, sub + ".clicked") == mark)
+        lag = k;
+      std::this_thread::sleep_until(begin + kFrame);
+    }
+    lags.push_back(lag);
+    if (lag == 1)
+      ++next1;
+    else if (lag == 2)
+      ++next2;
+    else
+      ++later;
+    for (int k = 0; k < 3; ++k) // a few quiet frames between clicks
+      frame();
+  }
+  std::string seen;
+  for (int lag : lags)
+    seen += " N+" + std::to_string(lag);
+  std::printf("[ sh17 latency ] %d clicks: %d by N+1, %d at N+2, %d later:%s\n", kClicks, next1,
+              next2, later, seen.c_str());
+  RecordProperty("by_n_plus_1", next1);
+  RecordProperty("at_n_plus_2", next2);
+  EXPECT_EQ(later, 0) << "every click's write by N+2:" << seen;
+}
+
+// Rule 4: it works without GL. The terminal hosts draw what its process wrote.
+TEST_F(Shell, TheTerminalHostsDrawWhatItsProcessWrote) {
+  if (!ca::FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  for (const bool tvision : {false, true}) {
+    if (tvision && !ca::TvisionBackend::available())
+      continue;
+    SCOPED_TRACE(tvision ? "tvision" : "FTXUI");
+    cvc::app term_app;
+    std::unique_ptr<ca::FtxuiBackend> fb;
+    if (tvision)
+      fb = std::make_unique<ca::TvisionBackend>();
+    else
+      fb = std::make_unique<ca::FtxuiBackend>();
+    const fs::path shell = write_doc(dir, "shell.ari", kOwnShell);
+    const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+    auto term = std::make_unique<ca::AppRuntime>(term_app, "ui.shell");
+    term->set_backend(*fb);
+    term->runtime().set_sandbox_options(test_options());
+    cvc::state &t = cvc::state::instance(term_app);
+    t("ui.shell.settings.processes.own").value("1");
+    term->load(shell.string());
+    t("ui.shell.apps.boxed.uri").value(doc.generic_string());
+    const auto draw = [&] {
+      std::string s = fb->render_to_string(term->runtime(), 100, 30);
+      if (tvision)
+        for (const ca::FtxuiBackend::HostedWindow &w : fb->hosted_windows())
+          for (const auto &row : fb->render_window(w.id, 60, 10)) {
+            for (const ca::TermCell &cell : row)
+              s += cell.ch;
+            s += '\n';
+          }
+      return s;
+    };
+    const auto pump = [&](auto pred) {
+      const auto end = std::chrono::steady_clock::now() + 60s;
+      while (std::chrono::steady_clock::now() < end && !pred()) {
+        draw();
+        term->drain();
+        std::this_thread::sleep_for(5ms);
+      }
+      return pred();
+    };
+    ASSERT_TRUE(pump([&] {
+      return val(term_app, "ui.shell.apps.boxed.status") == "open" &&
+             term->runtime().sandbox_replica(sub);
+    }));
+    const auto p = term->runtime().sandbox_process(sub);
+    ASSERT_TRUE(p);
+    ASSERT_TRUE(child_write(*p, sub + ".from_child", "drawn-from-its-process"));
+    std::string screen;
+    EXPECT_TRUE(pump([&] {
+      screen = draw();
+      return contains(screen, "drawn-from-its-process");
+    })) << screen;
+    term.reset();
+  }
+}
+
+// ── The bench point sh17.roundtrip (CVC_SH17_BENCH=1): run locally, recorded in the PR ──
+
+namespace {
+bool bench_enabled() {
+  const char *v = std::getenv("CVC_SH17_BENCH");
+  return v && std::string(v) == "1";
+}
+struct Quantiles {
+  double p50 = 0, p99 = 0, max = 0;
+};
+Quantiles quantiles(std::vector<double> us) {
+  std::sort(us.begin(), us.end());
+  Quantiles q;
+  if (us.empty())
+    return q;
+  q.p50 = us[us.size() / 2];
+  q.p99 = us[std::min(us.size() - 1, (us.size() * 99) / 100)];
+  q.max = us.back();
+  return q;
+}
+} // namespace
+
+TEST_F(Replicated, Sh17RoundtripBench) {
+  if (!bench_enabled())
+    GTEST_SKIP() << "set CVC_SH17_BENCH=1 to run the bench point sh17.roundtrip";
+  open();
+  constexpr int kWarm = 50, kN = 2000;
+  // A call's round trip: a control message to the child and its reply, as SH17c's calls will go
+  // (CBOR in a Message frame each way).
+  std::vector<double> call;
+  for (int i = 0; i < kWarm + kN; ++i) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(p->request(dict({{"k", se::value_t("test.echo")}}), 10.0));
+    const double us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    if (i >= kWarm)
+      call.push_back(us);
+  }
+  // A click's trivial write: the shell writes a key under the mount, the child's reaction writes
+  // another, and it is applied in the shell's copy (pump, the child, the gate, apply).
+  ASSERT_TRUE(p->send(dict({{"k", se::value_t("test.react")},
+                            {"from", se::value_t("apps.x.input.click")},
+                            {"to", se::value_t("apps.x.clicked")}})));
+  ASSERT_TRUE(p->request(dict({{"k", se::value_t("test.echo")}}), 10.0));
+  std::vector<double> click;
+  for (int i = 0; i < kWarm + kN; ++i) {
+    const std::string mark = std::to_string(i);
+    const auto t0 = std::chrono::steady_clock::now();
+    tree()("apps.x.input.click").value(mark);
+    r->pump();
+    while (val(app, "apps.x.clicked") != mark)
+      r->apply();
+    const double us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    if (i >= kWarm)
+      click.push_back(us);
+  }
+  const Quantiles c = quantiles(call), w = quantiles(click);
+  std::printf("BENCH sh17.roundtrip kind=call n=%d p50_us=%.1f p99_us=%.1f max_us=%.1f\n", kN,
+              c.p50, c.p99, c.max);
+  std::printf("BENCH sh17.roundtrip kind=click_write n=%d p50_us=%.1f p99_us=%.1f max_us=%.1f\n",
+              kN, w.p50, w.p99, w.max);
+  RecordProperty("call_p50_us", std::to_string(c.p50));
+  RecordProperty("call_p99_us", std::to_string(c.p99));
+  RecordProperty("click_write_p50_us", std::to_string(w.p50));
+  RecordProperty("click_write_p99_us", std::to_string(w.p99));
+  EXPECT_LT(w.p99, 2000.0) << "4.10's budget: the transport's round trip at most 2 ms at p99";
+}

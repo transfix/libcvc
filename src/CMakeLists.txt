@@ -5,8 +5,10 @@ option(CVC_USING_XMLRPC "Enable cvc::state network sharing with XMLRPC" OFF)
 
 add_subdirectory(cvc)
 # ari-sandbox: a sandboxed application's own process, beside libcvc wherever a shell can start one
-# (docs/roadmap/ARIADNE_SHELL_SH17.md, SH17a). A browser build starts no process.
-if(NOT EMSCRIPTEN)
+# (docs/roadmap/ARIADNE_SHELL_SH17.md, SH17a). A browser build starts no process, and a build
+# without protobuf has no pipe to talk to one over (SH17b: src/cvc/CMakeLists.txt's
+# CVC_SANDBOX_PROCESSES), so its shell runs sandboxed documents in process, "not isolated".
+if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_subdirectory(ari-sandbox)
 endif()
 if(CVC_BUILD_CLI)

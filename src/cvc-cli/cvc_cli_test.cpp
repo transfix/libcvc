@@ -3180,6 +3180,153 @@ TEST_F(CvcCliTest, CoconeOfAPlaneFails) {
 }
 
 // ===========================================================================
+// cvc pockets and cvc secondary (the PocketTunnel and SecondaryStructures ports, T5b; ports plan
+// T12)
+// ===========================================================================
+
+#ifndef CVC_REPO_DIR
+#define CVC_REPO_DIR "."
+#endif
+
+// A committed input of tools/volrover-goldens (a .pts file, a point a line) as an OFF file of
+// points; false when the source tree is not there.
+static bool write_golden_input_off(const std::string &pts, const std::string &file) {
+  std::ifstream in(std::string(CVC_REPO_DIR) + "/tools/volrover-goldens/inputs/" + pts);
+  std::vector<std::array<double, 3>> p;
+  double x, y, z;
+  while (in >> x >> y >> z)
+    p.push_back({x, y, z});
+  if (p.empty())
+    return false;
+  std::ofstream f(file);
+  f << "OFF\n" << p.size() << " 0 0\n";
+  f.precision(17);
+  for (const auto &q : p)
+    f << q[0] << " " << q[1] << " " << q[2] << "\n";
+  return true;
+}
+
+static void write_plane_off(const std::string &file) {
+  std::ofstream f(file);
+  f << "OFF\n30 0 0\n";
+  for (int i = 0; i < 30; ++i)
+    f << (i % 6) << " " << (i / 6) << " 1\n";
+}
+
+TEST_F(CvcCliTest, PocketsHelp) {
+  auto r = cvc("pockets --help");
+  EXPECT_EQ(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("--pockets"));
+  EXPECT_NE(std::string::npos, r.output.find("--tunnels"));
+  EXPECT_NE(std::string::npos, r.output.find("--cocone-phi"));
+  EXPECT_NE(std::string::npos, r.output.find("--features"));
+}
+
+TEST_F(CvcCliTest, PocketsOfABallWithATunnel) {
+  // tunnel.pts: a ball with a chamber and two necks cut out; the chamber is the largest feature, a
+  // tunnel with two mouths.
+  const std::string in = path("tunnel.off"), out = path("pockets.rawc");
+  if (!write_golden_input_off("pockettunnel/tunnel.pts", in))
+    GTEST_SKIP() << "tools/volrover-goldens/inputs not found";
+  auto r = cvc("pockets \"" + in + "\" -o \"" + out + "\" --features \"" + path("f.txt") + "\"");
+  SKIP_WITHOUT_SKELETON(r);
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("0 tunnel mouths 2 volume ")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find(" shown 0\n")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("Wrote ")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find(" tunnels, ")) << r.output;
+  // The facets read back, coloured, over every input point.
+  cvc::app app;
+  cvc::geometry g(app, out);
+  EXPECT_GT(g.num_tris(), 0u);
+  EXPECT_EQ(g.num_points(), 2074u);
+  EXPECT_EQ(g.const_colors().size(), g.num_points());
+  // --features: a header, then the lines the command printed.
+  const std::string list = slurp(path("f.txt"));
+  EXPECT_EQ(0u, list.rfind("# cvc pockets ", 0)) << list;
+  EXPECT_NE(std::string::npos, list.find("\n0 tunnel mouths 2 volume ")) << list;
+  // None shown: no facets, the same features listed.
+  auto none =
+      cvc("pockets \"" + in + "\" -o \"" + path("none.rawc") + "\" --pockets 0 --tunnels 0");
+  ASSERT_EQ(0, none.exit_code) << none.output;
+  EXPECT_NE(std::string::npos, none.output.find("Wrote 0 of ")) << none.output;
+  EXPECT_NE(std::string::npos, none.output.find("0 tunnel mouths 2 volume ")) << none.output;
+}
+
+TEST_F(CvcCliTest, PocketsOfAPlaneFails) {
+  const std::string in = path("plane.off");
+  write_plane_off(in);
+  auto r = cvc("pockets \"" + in + "\" -o \"" + path("p.rawc") + "\"");
+  SKIP_WITHOUT_SKELETON(r);
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("one plane")) << r.output;
+  auto bad = cvc("pockets \"" + in + "\" -o \"" + path("p.rawc") + "\" --cocone-phi 5");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("cocone_phi")) << bad.output;
+}
+
+TEST_F(CvcCliTest, SecondaryHelp) {
+  auto r = cvc("secondary --help");
+  EXPECT_EQ(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("--helix-count"));
+  EXPECT_NE(std::string::npos, r.output.find("--sheet-min-area"));
+  EXPECT_NE(std::string::npos, r.output.find("--skeleton"));
+  EXPECT_NE(std::string::npos, r.output.find("-medr"));
+}
+
+TEST_F(CvcCliTest, SecondaryOfThreeHelicesAndASheet) {
+  // helices_and_sheet.pts: three capsules of a helix's radius and a slab of a sheet's thickness.
+  const std::string in = path("hs.off"), out = path("helices.rawc");
+  if (!write_golden_input_off("secondary/helices_and_sheet.pts", in))
+    GTEST_SKIP() << "tools/volrover-goldens/inputs not found";
+  auto r =
+      cvc("secondary \"" + in + "\" -o \"" + out + "\" --skeleton \"" + path("skel.rawc") + "\"");
+  SKIP_WITHOUT_SKELETON(r);
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("helix 2 length ")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("sheet 0 area ")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("Wrote 3 helices")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find(" and 1 sheets ")) << r.output;
+  // The parts read back: three closed cylinders (400 triangles each), the sheet beside the output.
+  cvc::app app;
+  cvc::geometry h(app, out);
+  EXPECT_EQ(h.num_tris(), 1200u);
+  ASSERT_TRUE(fs::exists(path("helices_sheets.rawc")));
+  cvc::geometry s(app, path("helices_sheets.rawc"));
+  EXPECT_GT(s.num_tris(), 0u);
+  EXPECT_TRUE(fs::exists(path("skel.rawc")));
+  EXPECT_GT(fs::file_size(path("skel.rawc")), 0u);
+}
+
+TEST_F(CvcCliTest, SecondaryTakesTheLegacyFlags) {
+  const std::string in = path("hs.off");
+  if (!write_golden_input_off("secondary/helices_and_sheet.pts", in))
+    GTEST_SKIP() << "tools/volrover-goldens/inputs not found";
+  auto r = cvc("secondary \"" + in + "\" -o \"" + path("h.rawc") + "\" --sheets \"" +
+               path("s.rawc") + "\" -r -bbr 0.25 -thif 5 -thff 10 -medr 8 -medth 22.5 -hc 1 -bc 0");
+  SKIP_WITHOUT_SKELETON(r);
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("-r is accepted and ignored")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("-bbr is accepted and ignored")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("Wrote 1 helices")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find(" and 0 sheets ")) << r.output;
+  EXPECT_TRUE(fs::exists(path("s.rawc")));
+}
+
+TEST_F(CvcCliTest, SecondaryOfAPlaneFails) {
+  const std::string in = path("plane.off");
+  write_plane_off(in);
+  auto r = cvc("secondary \"" + in + "\" -o \"" + path("p.rawc") + "\"");
+  SKIP_WITHOUT_SKELETON(r);
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("one plane")) << r.output;
+  auto bad = cvc("secondary \"" + in + "\" -o \"" + path("p.rawc") +
+                 "\" --helix-min-width 4 --helix-max-width 3");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("helix_min_width")) << bad.output;
+}
+
+// ===========================================================================
 // cvc tile (the VolumeRover ContourTiler port; ports plan T12)
 // ===========================================================================
 

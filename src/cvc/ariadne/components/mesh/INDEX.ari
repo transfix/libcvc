@@ -1,5 +1,6 @@
 # mesh/INDEX.ari — the mesh collection of the Ariadne component library (docs/ARIADNE.md §6.5):
-# mesh_lab's tools and the skeleton, LBIE finite elements (fe_lab), the contour tiler (contour_lab), and Tight Cocone.
+# mesh_lab's tools and the skeleton, LBIE finite elements (fe_lab), the contour tiler (contour_lab), Tight
+# Cocone, and PocketTunnel's and SecondaryStructures' features of a surface.
 #
 # Import a component by its path in the collection and include its unit:
 #
@@ -22,7 +23,7 @@ catalog:
     unit: mesh_tools
     nodes: [mesh_lab]
     binds: "<prefix>.graphics.root.children.{node}.mesh_ops.*"   # the cvcGL mesh_lab realizer
-    for: "a `type: mesh_lab` node (load a mesh; smooth / decimate / repair / orient; colour by curvature, geodesic distance or a Laplace-Beltrami eigenfunction; the skeleton of its vertices, with a progress bar and Stop)"
+    for: "a `type: mesh_lab` node (load a mesh; smooth / decimate / repair / orient; colour by curvature, geodesic distance or a Laplace-Beltrami eigenfunction; the skeleton of its vertices, its pockets and tunnels, and its helices and sheets, each with a progress bar and Stop)"
     args: { node: mesh, title: Mesh tools, id: mesh_tools }   # defaults
     note: "needs a CVC_ENABLE_LIBIGL build; commands are written to mesh_ops.request and run off the render thread"
     demos: [mesh_lab.ari, skeleton_lab.ari]   # skeleton_lab: the skeleton of 1GRL's blurred surface
@@ -52,3 +53,21 @@ catalog:
     args: { source: points, item: geometry, result: points, job: tight_cocone, title: Tight Cocone, id: tight_cocone }   # defaults
     note: "no node: call (tight-cocone-step JOB RESULT) from on_tick, which puts each run's surface in the dataset RESULT as its output `surface` (data-put), where a scene node draws it (source: { data: points, item: surface })"
     demos: [tight_cocone_lab.ari]
+  - component: pocket_tunnel
+    file: pocket_tunnel.ari
+    unit: pocket_tunnel
+    nodes: []
+    binds: "<prefix>.{job}.* (busy, status, progress, phase, pid, result, params.*, info.*) and the dataset data.{result}'s output pockets"
+    for: "PocketTunnel (VolumeRover's and TexMol's): the pockets, tunnels and voids of a surface the app holds (data.{source}.{item}, only its points read), run as pocket-tunnel.compute-start beside the frame, with PP1's parameter panel, Run, Stop, Defaults, the counts and the shown features' mouths and volumes"
+    args: { source: surface, item: geometry, result: surface, job: pocket_tunnel, title: Pockets and tunnels, id: pocket_tunnel }   # defaults
+    note: "no node: call (pocket-tunnel-step JOB RESULT) from on_tick, which puts each run's coloured boundary facets in the dataset RESULT as its output `pockets` (data-put), where a scene node draws them (source: { data: surface, item: pockets })"
+    demos: [protein_features_lab.ari]   # PDB 1GRL's blurred surface
+  - component: secondary_structures
+    file: secondary_structures.ari
+    unit: secondary_structures
+    nodes: []
+    binds: "<prefix>.{job}.* (busy, status, progress, phase, pid, result, params.*, info.*), <prefix>.{job}.select.* and the dataset data.{result}'s outputs helices, sheets and skeleton"
+    for: "SecondaryStructures (VolumeRover's and TexMol's): a protein's helices and sheets from its map's isosurface the app holds (data.{source}.{item}), run as secondary-structures.compute-start beside the frame, Select again from the kept skeleton (secondary-structures.select-start), with PP1's parameter panel, Run, Select, Stop, Defaults and the helices' lengths and sheets' areas"
+    args: { source: surface, item: geometry, result: surface, job: secondary_structures, title: Secondary structures, id: secondary_structures }   # defaults
+    note: "no node: call (secondary-structures-step JOB RESULT) from on_tick, which puts each run's or Select's helices (cylinders), sheets (polygons) and skeleton (lines) in the dataset RESULT as its outputs `helices`, `sheets` and `skeleton` (data-put), where scene nodes draw them"
+    demos: [protein_features_lab.ari]   # PDB 1GRL's blurred surface
