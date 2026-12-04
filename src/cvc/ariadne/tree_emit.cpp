@@ -148,7 +148,7 @@ void emit_tree(TreeContext &ctx, const Widget &w) {
   const std::unordered_set<std::string> selected(sel.begin(), sel.end());
 
   TreeView view;
-  view.select = mode != SelectMode::None;
+  view.select = mode != SelectMode::Off;
   view.multi = mode == SelectMode::Multi;
   view.rows = spec.rows;
   view.empty = spec.empty;

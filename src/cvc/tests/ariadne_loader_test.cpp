@@ -854,7 +854,7 @@ windows:
   ASSERT_EQ(t.context_items.size(), 1u);
   EXPECT_EQ(win->children[1].table->select.mode, SelectMode::Single) << "selection: alone: single";
   EXPECT_EQ(win->children[2].table->select.mode, SelectMode::Single) << "a flag: single";
-  EXPECT_EQ(win->children[3].table->select.mode, SelectMode::None) << "the default";
+  EXPECT_EQ(win->children[3].table->select.mode, SelectMode::Off) << "the default";
 }
 
 TEST(AriadneLoader, TableSelectionWarnings) {
@@ -963,7 +963,7 @@ windows:
   const Widget *w = find(r.root, Kind::Window);
   ASSERT_NE(w, nullptr);
   EXPECT_EQ(w->children[1].tree->depth, 0) << "ignored";
-  EXPECT_EQ(w->children[1].tree->select.mode, SelectMode::None);
+  EXPECT_EQ(w->children[1].tree->select.mode, SelectMode::Off);
 }
 
 TEST(AriadneLoader, InputTextAndInputInt) {

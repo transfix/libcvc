@@ -93,7 +93,7 @@ std::string selection_text(const std::vector<std::string> &keys) {
 
 bool selection_click(SelectMode mode, const std::vector<std::string> &order, int at, bool ctrl,
                      bool shift, std::vector<std::string> &keys, std::string &anchor) {
-  if (mode == SelectMode::None || at < 0 || at >= static_cast<int>(order.size()))
+  if (mode == SelectMode::Off || at < 0 || at >= static_cast<int>(order.size()))
     return false;
   const std::string &item = order[static_cast<std::size_t>(at)];
   const std::vector<std::string> before = keys;

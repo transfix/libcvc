@@ -17635,7 +17635,7 @@ TEST(AriadneTableSelect, ADoubleClickRunsOnActivate) {
   Runtime rt(app, "ui");
   SelectBackend be;
   rt.set_backend(&be);
-  Widget t = select_table(SelectMode::None);
+  Widget t = select_table(SelectMode::Off);
   select_of(t).on_activate = keep_row("act");
   rt.set_root(group({t}));
   rt.render();

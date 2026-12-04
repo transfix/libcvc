@@ -294,24 +294,25 @@ struct TableColumn {
   Track width;
   std::string sort;
 };
-// Kind::Table's slot (Widget::table): its columns, and `rows`, how many rows of cells it has (a
-// count in repeat:'s grammar, worked out each frame). The cells are the widget's children, one per
-// column, `{i}` the row; `bind` holds the sort ("name", "-name" descending, "" none; default
-// tree.<id>.sort) and `on` runs after the user changes it; `layout` is the grid its columns make.
-// How a table's rows or a tree's nodes are selected (`select:`): not at all, one at a time, or
-// several (Ctrl toggles one, Shift takes a range).
-enum class SelectMode { None, Single, Multi };
+// How a table's rows or a tree's nodes are selected (`select:`): not at all (Off, for `none`, as
+// BorderShow says why: X11 defines None), one at a time, or several (Ctrl toggles one, Shift takes
+// a range).
+enum class SelectMode { Off, Single, Multi };
 // A table's rows' or a tree's nodes' selection and actions (TableSpec::select, TreeSpec::select).
 // `selection` is the state key the selection is kept at ("" : tree.<id>.selected): the selected
 // item's key, or with Multi each selected key on a line of its own ("" none). `on_select` runs
 // after the user changes it, `on_activate` after a double-click (or Enter) on an item; both get
 // the item as `event`.
 struct RowSelect {
-  SelectMode mode = SelectMode::None;
+  SelectMode mode = SelectMode::Off;
   std::string selection;
   std::string on_select;
   std::string on_activate;
 };
+// Kind::Table's slot (Widget::table): its columns, and `rows`, how many rows of cells it has (a
+// count in repeat:'s grammar, worked out each frame). The cells are the widget's children, one per
+// column, `{i}` the row; `bind` holds the sort ("name", "-name" descending, "" none; default
+// tree.<id>.sort) and `on` runs after the user changes it; `layout` is the grid its columns make.
 struct TableSpec {
   std::vector<TableColumn> columns;
   std::string rows;

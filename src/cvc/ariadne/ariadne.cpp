@@ -4563,7 +4563,7 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   // Rows that select, activate or have a menu: each row's key (row_key: with {i} the row, else
   // its index) and the selection, for the rows' begin_table_row.
   std::shared_ptr<TableRowsLive> live;
-  if (spec.select.mode != SelectMode::None || !spec.select.on_activate.empty() || menu) {
+  if (spec.select.mode != SelectMode::Off || !spec.select.on_activate.empty() || menu) {
     live = std::make_shared<TableRowsLive>();
     live->menu = menu;
     live->keys.reserve(static_cast<std::size_t>(std::max(0, count)));
@@ -4615,7 +4615,7 @@ void Runtime::Impl::table_row(TableRowsLive &live, const Widget &w, int row) {
     return;
   TableRowOptions o;
   o.selected = live.selected_set.count(live.keys[static_cast<std::size_t>(row)]) != 0;
-  o.select = sel.mode != SelectMode::None;
+  o.select = sel.mode != SelectMode::Off;
   o.multi = sel.mode == SelectMode::Multi;
   o.rows = count;
   const std::string rid = "##row" + std::to_string(row);

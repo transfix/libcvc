@@ -2548,21 +2548,21 @@ CVC_ARI_NOINLINE void parse_row_select(Ctx &ctx, const YAML::Node &n, const std:
   out.selection = str(n, "selection");
   out.on_select = str(n, "on_select");
   out.on_activate = str(n, "on_activate");
-  out.mode = !out.selection.empty() && dflt == SelectMode::None ? SelectMode::Single : dflt;
+  out.mode = !out.selection.empty() && dflt == SelectMode::Off ? SelectMode::Single : dflt;
   if (const YAML::Node s = n["select"]; s) {
     const std::string v = s.IsScalar() ? s.Scalar() : std::string();
     if (v == "none")
-      out.mode = SelectMode::None;
+      out.mode = SelectMode::Off;
     else if (v == "single")
       out.mode = SelectMode::Single;
     else if (v == "multi" || v == "multiple")
       out.mode = SelectMode::Multi;
     else if (s.IsScalar() && (flag_scalar(s, false) || !flag_scalar(s, true)))
-      out.mode = flag_scalar(s, false) ? SelectMode::Single : SelectMode::None;
+      out.mode = flag_scalar(s, false) ? SelectMode::Single : SelectMode::Off;
     else
       ctx.warn(name + ": select: '" + v + "' is not none, single or multi — ignored");
   }
-  if (out.mode == SelectMode::None && !out.on_select.empty())
+  if (out.mode == SelectMode::Off && !out.on_select.empty())
     ctx.warn(name + ": on_select: with select: none never runs");
 }
 
@@ -2601,9 +2601,9 @@ CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::strin
   if (has(n, "select") || has(n, "selection") || has(n, "on_select") || has(n, "on_activate") ||
       has(n, "row_key")) {
     auto spec = std::make_shared<TableSpec>(*w.table);
-    parse_row_select(ctx, n, name, SelectMode::None, spec->select);
+    parse_row_select(ctx, n, name, SelectMode::Off, spec->select);
     spec->row_key = str(n, "row_key");
-    if (!spec->row_key.empty() && spec->select.mode == SelectMode::None)
+    if (!spec->row_key.empty() && spec->select.mode == SelectMode::Off)
       ctx.warn(name + ": row_key: names rows for a selection, and it has no select: — unused");
     w.table = std::move(spec);
   }
