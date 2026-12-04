@@ -62,7 +62,7 @@ struct spawn_targets {
   /// the post (closing) is skipped for the next. Any thread, from a parent's step in any group;
   /// it never blocks on another group. Throws dsl_error RuntimeError when the set is closed (its
   /// teardown began), the owner's gate is closing (pool.kill_owner) or no group took the child;
-  /// nothing is then left drawn, written or posted.
+  /// nothing is then left written or posted (a pid drawn for a child no group took is skipped).
   virtual int place(spawn_request &&req) = 0;
   /// `inspect` of a child that has ended: its row (status, name, owner, parent, steps), from the
   /// set's ring of its last 1024 ended children; nullopt for a pid it does not hold. Any thread.
