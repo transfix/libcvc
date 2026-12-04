@@ -247,7 +247,8 @@ private:
   // (a fresh extend of its natives with `fresh_env`). It pumps their groups on `pool` in fork-join
   // rounds until every program has ended or passed its idle limit, then waits for their kernels.
   // A pooled Exec's spawn set's groups are pumped with its group while it runs a program, carry
-  // the batch's notifier, and their busy children count as its program's pending work (S3-Q13).
+  // the batch's notifier, and their busy children count as its program's pending work (S3-Q13);
+  // their ended children are reaped between rounds and as the batch ends (R3a F4).
   // With nothing to pump between rounds it waits once for the batch, on `control`'s wakeup, which
   // its groups' posts notify for the batch (S2-Q6). Once `control.closing` is set, what runs is
   // killed and what has not started is not started. `app`'s group 0 (its exec scheduler), the home
