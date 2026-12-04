@@ -923,7 +923,7 @@ console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(
   // the scene draws them; the document prints one line once both are in (or an error, which fails
   // the case). Two runs on one thread take a while, so the case allows them 90 s.
   cases.push({
-    name: 'the pocket_tunnel and secondary_structures components run on a PDB molecule's surface',
+    name: "the pocket_tunnel and secondary_structures components run on a PDB molecule's surface",
     url: `${ORIGIN}/apps/mol/?src=protein_features.ari`,
     inject: LOGGED,
     graceMs: 90000,
