@@ -18004,6 +18004,111 @@ TEST(AriadneIsolatedDocs, S3bA_ClosingAMountStopsItsChildInASpawnGroup) {
   })) << "closing the mount left its spawn-isolated child running in a spawn group";
 }
 
+namespace {
+
+// A program that spawn-isolates A and C, and C spawn-isolates G, which writes `g` and runs on: at
+// threads 0 a frame pumps the document's group (A to spawn group 0, a tie; C to group 1, one live
+// counted at its post), then group 0 (A made), then group 1 (C made, which posts G: one live in
+// each group, a tie, so group 0, pumped already). So after that frame G's spawn entry waits in
+// spawn group 0's ingress, to be made at the next frame's pump (R3b F1).
+std::string spawn_a_queued_grandchild() {
+  const std::string g = "(begin (state-set \"g\" \"1\") (while t (sleep 0.01)))";
+  const std::string c = "(begin (spawn-isolated " + dsl_str(g) + ") (while t (sleep 0.01)))";
+  return "(begin (spawn-isolated \"(while t (sleep 0.01))\") (spawn-isolated " + dsl_str(c) +
+         ") (state-set \"spawned\" \"1\"))";
+}
+
+} // namespace
+
+// Quit while a spawn entry of the quit application's scope still waits in a spawn group's ingress
+// (R3b F1): quit_app applies the spawn groups' queued entries before it kills by scope, so the
+// grandchild G is made and killed with A and C, and never runs (nor writes the app's state, which
+// a Restart would have reset).
+TEST(AriadneIsolatedDocs, S3bA_QuitKillsAChildStillQueuedAtItsSpawnGroup) {
+  cvc::app app;
+  spawn_groups(app, 0, "2");
+  Runtime rt(app, "ui.sa11");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, /*strict=*/true, /*quiet=*/true);
+  Widget frag = group({menubar({menu("Mesh", {menu_action("Spawn", spawn_a_queued_grandchild())})}),
+                       window_with_id("FE", "fe", true)});
+  Widget m = group({frag});
+  m.scope = "includes.fe_lab";
+  m.app_name = "FE Lab";
+  rt.set_root(group({menubar({menu("File", {})}), m}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.spawn_groups().size(), 2u);
+  const auto live = [&] {
+    std::size_t n = 0;
+    for (cvc::state_exec::exec_group *sg : rt.spawn_groups())
+      n += live_in(*sg, "includes.fe_lab");
+    return n;
+  };
+  mb.pick = "Spawn";
+  rt.render();
+  isolated_frame(app, rt);
+  mb.pick.clear();
+  // The window: A and C live, G's entry queued at spawn group 0, G not made yet.
+  ASSERT_EQ(isolated_value(app, "ui.sa11.includes.fe_lab.spawned"), "1");
+  ASSERT_EQ(live(), 2u);
+  ASSERT_TRUE(rt.spawn_groups()[0]->sched().has_pending_ingress())
+      << "G's entry was applied in the frame it was posted (no window)";
+  mb.pick = "Quit FE Lab";
+  rt.render();
+  isolated_frame(app, rt);
+  mb.pick.clear();
+  for (int f = 0; f < 20; ++f) {
+    rt.render();
+    isolated_frame(app, rt);
+  }
+  EXPECT_EQ(live(), 0u) << "Quit left a spawn-isolated child (G) running in the quit app's scope";
+  EXPECT_TRUE(isolated_value(app, "ui.sa11.includes.fe_lab.g").empty())
+      << "G ran after Quit and wrote the quit app's state";
+}
+
+// Closing a local mount while its program's grandchild still waits in a spawn group's ingress:
+// close_mount quits the scope (quit_app above), so G is made and killed, and never runs.
+TEST(AriadneIsolatedDocs, S3bA_ClosingAMountKillsAChildStillQueuedAtItsSpawnGroup) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  spawn_groups(app, 0, "2");
+  S3dShell shell(app, "docs.sa12", "sa12");
+  Runtime &rt = shell.rt();
+  ASSERT_TRUE(shell.opened());
+  ASSERT_EQ(rt.spawn_groups().size(), 2u);
+  const auto live = [&] {
+    std::size_t n = 0;
+    for (cvc::state_exec::exec_group *g : rt.spawn_groups())
+      n += live_in(*g, "includes.loc");
+    return n;
+  };
+  for (int f = 0; f < 3; ++f) { // nothing of the shell left to settle in the spawn groups
+    rt.render();
+    isolated_frame(app, rt);
+  }
+  ASSERT_EQ(in_spawn_groups(rt), 0u);
+  std::string how = "pending";
+  ASSERT_TRUE(rt.run_program_in_mount("loc", spawn_a_queued_grandchild(),
+                                      [&](const std::string &h) { how = h; }));
+  rt.render();
+  isolated_frame(app, rt);
+  ASSERT_EQ(how, "");
+  ASSERT_EQ(live(), 2u);
+  ASSERT_TRUE(rt.spawn_groups()[0]->sched().has_pending_ingress())
+      << "G's entry was applied in the frame it was posted (no window)";
+  cvc::state::instance(app)("docs.sa12.apps").removeChild("loc");
+  rt.render(); // reconcile_mounts closes it
+  for (int f = 0; f < 20; ++f) {
+    rt.render();
+    isolated_frame(app, rt);
+  }
+  const std::vector<Runtime::MountState> all = rt.mounts();
+  EXPECT_EQ(mount_named(all, "loc"), nullptr);
+  EXPECT_EQ(live(), 0u) << "closing the mount left a spawn-isolated child (G) running";
+}
+
 // --- S3b: isolated spawns (S3.md 4) ---
 //
 // K's second round (S3b.7: IS-10), against S3b.6's document spawn set (ariadne.exec.spawn_groups,

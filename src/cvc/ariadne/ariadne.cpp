@@ -2648,6 +2648,16 @@ struct Runtime::Impl {
   // Reap the finished children of `children` on `on`, reporting a killed or failed one as
   // sweep_actions does a spawned program, and keep the rest (S3b: a spawn group's).
   void reap_spawned(cvc::state_exec::async_scheduler &on, std::vector<int> &children);
+  // S3b (R3b F1): quit_app's first step for the spawn groups. A child is made when its spawn group
+  // applies its entry, at that group's next drain, and frame groups are pumped once a frame, so an
+  // entry posted after its group's pump waits for the next frame; a Quit between frames would miss
+  // the child, and the owner gate cannot help (every mount shares the Runtime's owner). So each
+  // spawn group's ingress is applied here, on the host thread under the group's token, and the
+  // queued children exist when quit_app kills by scope. Between frames nothing pumps the frame
+  // groups, and a drain steps no process: it applies what the group's next pump would apply
+  // first, in the order posted. A group a pump holds is left to that pump (logged: a child queued
+  // there is made there and runs on). Host thread, outside a pump; `scope` names the app.
+  void apply_queued_spawns(const std::string &scope) noexcept;
 
   // §7.1 resident on:tick handler. tick_script_ is the author's per-frame body (empty = none).
   // ensure_tick_resident() submits ONE long-lived process (idempotent) that loops
@@ -7638,7 +7648,8 @@ void Runtime::Impl::quit_app(const std::string &scope) {
         }
       // Every process under it, in the document's group, its action groups (S3d), where an action
       // placed there spawned its children, and its spawn groups (S3b), where a spawn-isolated child
-      // keeps its parent's scope.
+      // keeps its parent's scope: the children still queued there made first (R3b F1).
+      apply_queued_spawns(scope);
       const std::string rel = cvc::state_exec::process_scope(scope, prefix);
       std::vector<cvc::state_exec::async_scheduler *> scheds{&sched};
       for (const auto &ag : action_groups_)
@@ -13285,6 +13296,46 @@ void Runtime::Impl::reap_spawned(cvc::state_exec::async_scheduler &on, std::vect
     on.reap(pid);
     return true;
   });
+}
+
+void Runtime::Impl::apply_queued_spawns(const std::string &scope) noexcept {
+  namespace se = cvc::state_exec;
+  const auto note = [&](const std::string &what) noexcept {
+    try {
+      app.log(1, "ari: quitting the application at '" + scope + "': " + what);
+    } catch (...) {
+    }
+  };
+  const char *const left = "a child still queued there is made there and runs on";
+  for (const auto &sg : spawn_groups_) {
+    se::exec_group &g = *sg->group;
+    se::async_scheduler &s = g.sched();
+    if (!s.has_pending_ingress())
+      continue;
+    // Held by a pump (a pump_all's claim, or this thread's own): its entries are that pump's.
+    if (g.pumping_here() || g.pool_link().call.load(std::memory_order_acquire) != nullptr) {
+      note(std::string("its spawn group '") + g.opts().name + "' is being pumped: " + left);
+      continue;
+    }
+    try {
+      se::async_scheduler::pump_owner_scope token(s); // throws while another thread pumps it
+      // A drain that throws drops the entry that threw and puts the rest back (exec_router.h's
+      // throw rule), so the next round gets further; what posts meanwhile may need a round more.
+      constexpr int kRounds = 4;
+      for (int round = 0; round < kRounds && s.has_pending_ingress(); ++round) {
+        try {
+          s.drain_ingress();
+        } catch (const std::exception &e) {
+          note(std::string("applying its spawn group's queued entries: ") + e.what());
+        }
+      }
+    } catch (const std::exception &e) { // kPumpedElsewhereError
+      note(std::string("its spawn group '") + g.opts().name + "' is pumped elsewhere (" + e.what() +
+           "): " + left);
+    } catch (...) {
+      note(std::string("its spawn group '") + g.opts().name + "': an unknown exception");
+    }
+  }
 }
 
 bool Runtime::Impl::starts_frame() {
