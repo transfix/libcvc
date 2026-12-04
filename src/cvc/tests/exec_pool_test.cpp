@@ -4967,3 +4967,36 @@ TEST(SpawnSet, APlaceRacingTheTeardownIsPlacedAndEndedOrRefused) {
                 threads, total, killed);
   }
 }
+
+// R3a F1: once place() has posted the child, its env is the only owner of its `args` (the caller's
+// request, which outlives the call, keeps none), so a target that drains before place() returns
+// finds them isolated (apply_spawn's walk of a movable child, under CVC_EXEC_VERIFY). A refused
+// post takes the args back for the next group, whose child is given them, never a moved-from value.
+TEST(SpawnSet, ThePostLeavesTheChildTheOnlyOwnerOfItsArgs) {
+  cvc::app app;
+  ss_pool(app, 0);
+  ss_parent parent(app);
+  ss_ends ends;
+  cvc::spawn_set set(app, "doc", ss_opts(2, ss_drive::listed));
+  const std::vector<exec_group *> gs = set.groups();
+  const auto targets = app.exec_router().spawn_targets_of("doc");
+  const auto place_kept = [&](exec_group *expected) {
+    detail::spawn_request req = ss_request("(length args)", &parent.ictx, ends.hook());
+    req.args = make_list({value_t(int64_t(1)), value_t(int64_t(2))});
+    const std::weak_ptr<std::vector<value_t>> args = std::get<list_ptr>(req.args->v);
+    const int pid = targets->place(std::move(req)); // `req` lives on, as the intrinsic's does
+    EXPECT_EQ(args.use_count(), 1) << "the request still owns the child's args after the post";
+    EXPECT_EQ(ss_group_of(app, pid), expected);
+    return pid;
+  };
+  const int first = place_kept(gs[0]);
+  ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed, [&] { return ends.count() == 1; }));
+  EXPECT_TRUE(ends.status_of(first) == process_status::terminated);
+  EXPECT_EQ(result_of(*gs[0], first), "2");
+  // The first group routed out: its post is refused, and the second group's child gets the args.
+  app.exec_pool().with_group(*gs[0], [&] { gs[0]->sched().leave_router(); });
+  const int second = place_kept(gs[1]);
+  ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed, [&] { return ends.count() == 2; }));
+  EXPECT_TRUE(ends.status_of(second) == process_status::terminated);
+  EXPECT_EQ(result_of(*gs[1], second), "2");
+}
