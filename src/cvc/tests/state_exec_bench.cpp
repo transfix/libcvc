@@ -8199,7 +8199,12 @@ std::vector<scenario> make_scenarios() {
               "frame over the three calls (no backend, no render), extra.helper_wakes, "
               "extra.worker_pumps, extra.isolated and extra.any_groups (the documents in a group "
               "of their own, and in an `any` one) and extra.wakeable, the most helpers a frame "
-              "could wake (S1b's gate: small frames wake no helper; td 6.3)";
+              "could wake (S1b's gate: small frames wake no helper; td 6.3). "
+              "CVC_BENCH_PARALLEL_ACTIONS and CVC_BENCH_SPAWN_GROUPS, when set, give every "
+              "isolated `any` document that many action groups (ariadne.exec.parallel_actions, "
+              "S3d) or spawn groups (ariadne.exec.spawn_groups, S3b), idle and pumped every frame "
+              "beside its own: extra.action_groups and extra.spawn_groups count them across the "
+              "documents (recorded, never gated; S3.md section 6)";
     sc.executors = {"async"};
     sc.sizes = {{"t", {"0", "1", "2", "4", "8"}},
                 {"docs", {"1", "2", "4", "8"}},
@@ -8242,6 +8247,12 @@ std::vector<scenario> make_scenarios() {
       // size would change (S3.md section 6: recorded, not gated). Unset: not written, as before.
       if (const char *k = std::getenv("CVC_BENCH_PARALLEL_ACTIONS"); k && *k)
         root("ariadne.exec.parallel_actions").value(std::string(k));
+      // Threaded Stage 3, S3b: ariadne.exec.spawn_groups from CVC_BENCH_SPAWN_GROUPS, the same way:
+      // each isolated `any` document gets a spawn set of that many groups, pumped every frame and
+      // idle here (the documents spawn nothing), so a run records what idle spawn groups cost a
+      // frame (S3.md sections 6 and 8: recorded, not gated). Unset: not written, as before.
+      if (const char *k = std::getenv("CVC_BENCH_SPAWN_GROUPS"); k && *k)
+        root("ariadne.exec.spawn_groups").value(std::string(k));
       // Eligible (S1-Q6): a prefix of its own, a channels: block (strict lint is the default), no
       // global channel, no oidc, no link: hole. Each tick counts itself under the prefix.
       // A Debug build's heavy loop is 50 rounds, still far over inline_below there. 500 took about
@@ -8380,8 +8391,11 @@ std::vector<scenario> make_scenarios() {
           host_in_call = true;
         const auto any_groups = static_cast<int64_t>(any.size());
         int64_t action_groups = 0; // S3d: frame groups beside the documents' own, pumped idle
-        for (const auto &d : docs)
+        int64_t spawn_groups = 0;  // S3b: the documents' spawn sets' groups, pumped idle too
+        for (const auto &d : docs) {
           action_groups += static_cast<int64_t>(d->runtime().action_groups().size());
+          spawn_groups += static_cast<int64_t>(d->runtime().spawn_groups().size());
+        }
         const int64_t workers_now = int64_t(s1.effective_threads);
         const int64_t wakeable =
             any_groups == 0 ? 0 : std::min(any_groups - (host_in_call ? 0 : 1), workers_now);
@@ -8402,6 +8416,7 @@ std::vector<scenario> make_scenarios() {
             .i("isolated", static_cast<int64_t>(own.size()))
             .i("any_groups", any_groups)
             .i("action_groups", action_groups)
+            .i("spawn_groups", spawn_groups)
             .i("wakeable", std::max<int64_t>(0, wakeable))
             .i("pumps", int64_t(s1.pumps - s0.pumps))
             .i("skipped", int64_t(s1.skipped - s0.skipped))
