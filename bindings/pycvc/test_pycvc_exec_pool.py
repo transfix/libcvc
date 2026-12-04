@@ -868,6 +868,7 @@ def test_ar06_isolated_children():
         finally:
             pool.close()
 
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
