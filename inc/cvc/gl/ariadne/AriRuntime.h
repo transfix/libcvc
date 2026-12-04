@@ -27,12 +27,15 @@ namespace cvc {
 class app;
 namespace ariadne {
 class AdaptiveQuality; // scene_quality.h
+struct world_rules;    // world_rules.h
 }
 namespace gl {
 class SceneRenderer;
 class CameraController;
 class ImGuiOverlay;
+class SdlGamepad;
 namespace ariadne {
+class local_user; // local_user.h
 
 struct RealizedScene; // scene_realize.h
 class SceneViews;     // scene_views.h
@@ -140,6 +143,18 @@ public:
   // frames stay synchronous). A world no holon can take (no Jolt) is followed by the frame itself;
   // a thread asked for in a build without threads leaves it on the frame's, saying why once.
   void set_world_thread(bool on);
+  // OW7f (ARIADNE_WORLDS.md §18.11): the user walking in the scene's world, a participant of its
+  // local holon (local_user.h): the movement keys walk them in Orbit, the camera follows them, and
+  // they wade and swim where the world has water. `document` (the default): when the document's
+  // world: block has avatars: (AppRuntime::avatar_rules); `always`: in any world in a holon, under
+  // the default rules where the document gives none; `never`: no user. From the next frame.
+  enum class local_walk { document, always, never };
+  void set_local_walk(local_walk walk);
+  // The user walking now, or null (none asked for, no world in a holon yet, or a relay's room).
+  const local_user *local_walker() const;
+  // The first gamepad plugged in (null: none, or the Controls window waits for a button): the
+  // walking user's too.
+  void set_gamepad(SdlGamepad *pad);
 
   // --- the parts a host composes with ---
   cvc::ariadne::AppRuntime &app_runtime(); // e.g. set_document_args before load()
@@ -172,6 +187,10 @@ private:
   std::unique_ptr<cvc::ariadne::SceneAdapter> scene_; // the GL scene seam; before app_rt_
   cvc::ariadne::AppRuntime app_rt_; // owns the neutral bundling; holds scene_.get()
   std::function<void()> inputPump_;
+  // OW7f: who walks (set_local_walk), and the default rules `always` walks under.
+  const cvc::ariadne::world_rules *walk_rules() const;
+  local_walk localWalk_ = local_walk::document;
+  mutable std::shared_ptr<const cvc::ariadne::world_rules> defaultRules_;
   bool inFrame_ = false; // inside frame() or render(): neither may be entered again
   bool fixedClock_ = false;
   double fixedSeconds_ = 0.0; // the fixed clock's reading for the next frame

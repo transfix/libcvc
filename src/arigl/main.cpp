@@ -192,6 +192,7 @@ EM_ASYNC_JS(void, arigl_wait_frame, (), {
 #include <cvc/gl/StageLighting.h>
 #include <cvc/gl/TouchGestures.h>
 #include <cvc/gl/ariadne/AriRuntime.h>
+#include <cvc/gl/ariadne/walk_controls.h> // keys -> intent, the camera on the user (OW7f)
 #ifdef CVC_ARIADNE_PYTHON
 #include "python_engine.h" // ariglx: the embedded Python (src/ariadne_python)
 #ifdef CVC_ARIADNE_WASM
@@ -318,6 +319,9 @@ int usage(int code) {
                "  --terminal             run in the terminal, the scene drawn behind the widgets\n"
                "  --world-thread         run: step the scene's world on a thread of its own, in a\n"
                "                         local holon (not in a browser, or with --terminal)\n"
+               "  --walk                 walk in the scene's world (its local holon), even one\n"
+               "                         whose world: has no avatars:\n"
+               "  --no-walk              no walking, even in a world with avatars:\n"
                "%s"
                "\n"
                "A window by default (ImGui over the VTK scene). snapshot renders offscreen: write\n"
@@ -578,22 +582,11 @@ std::vector<ari::KeyBinding> camera_keys(const cvc::gl::CameraController &cam) {
 
 // What we control in a room has a scheme of its own (cvc/ariadne/controls.h; ARIADNE_WORLDS.md
 // section 18.6): walking, a car, a boat, each with its own keys. They live beside the camera's,
-// under the viewer that walks the avatar, each action one key or more: walking's at
-// <viewer>.avatar.keys.<action> (where they always were), the vehicles' at
-// <viewer>.controls.<scheme>.<action>.
-std::string controls_path(const cvc::gl::SceneRenderer &view, const std::string &scheme) {
-  const std::string viewer = view.scene().getStatePrefix() + ".viewers." + view.name();
-  return scheme == "walk" ? viewer + ".avatar.keys." : viewer + ".controls." + scheme + ".";
-}
-// A scheme's gamepad bindings, where they differ from its defaults (controls.h):
-// <viewer>.pad.<scheme>.<action>, each one input or more.
-std::string pad_path(const cvc::gl::SceneRenderer &view, const std::string &scheme) {
-  return view.scene().getStatePrefix() + ".viewers." + view.name() + ".pad." + scheme + ".";
-}
+// under the viewer that walks the avatar (walk_controls.h: controls_path, pad_path).
 std::vector<ari::KeyBinding> avatar_keys(const cvc::gl::SceneRenderer &view) {
   std::vector<ari::KeyBinding> keys;
   for (const cvc::ariadne::control_scheme &s : cvc::ariadne::default_control_schemes()) {
-    const std::string at = "/" + controls_path(view, s.id);
+    const std::string at = "/" + gla::controls_path(view, s.id);
     const std::string group = s.id == "walk"  ? "Avatar (mouse look: walk where you aim)"
                               : s.id == "car" ? "Driving a car"
                                               : "Driving a boat";
@@ -601,7 +594,7 @@ std::vector<ari::KeyBinding> avatar_keys(const cvc::gl::SceneRenderer &view) {
     const std::string id = s.id == "walk" ? std::string("avatar_") : s.id + "_";
     for (const cvc::ariadne::control_action &a : s.actions)
       keys.push_back({id + a.id, a.label, group, a.binding.keys, "", at + a.id, a.binding.pad,
-                      "/" + pad_path(view, s.id) + a.id});
+                      "/" + gla::pad_path(view, s.id) + a.id});
   }
   return keys;
 }
@@ -737,63 +730,23 @@ struct ConferenceSession {
   std::size_t logged_lod_builds_ = 0;       // LOD pyramid builds at the last log
   std::vector<int> logged_lod_rungs_;       // the LOD rung histogram at the last log
   double next_lod_log_s_ = 0.0;             // steady_s() before which the histogram is not logged
-  bool framed_ = false;                     // camera framed on our avatar once
-  double orbit_center_[3] = {0.0, 0.0, 0.0};
-  // Our facing (radians about +Z from +X): WASD walk/strafe relative to it, a click on the scene
-  // turns it toward the clicked ground point. Until the first click it follows the camera's heading
-  // while no movement key is held (and holds still while one is), so W walks "into" the screen.
-  double facing_yaw_ = 0.0;
-  bool facing_chosen_ = false; // the user clicked to face (the facing is theirs from then on)
-  // Our walk keys ask for the controller's walk_speed (the room's rules: walker@1's params), this
-  // until the room says.
-  static constexpr double kWalkSpeed = 2.0; // m/s
-  static constexpr double kEyeHeight = 1.2; // orbit centre above the avatar's feet (m)
-  // Mouse look (the Controls window; CameraController::setMouseLookEnabled): the camera aims, we
-  // face where it does and walk that way. Turning proposes at most kTurnHz intents a second (a
-  // key still proposes at once; our own avatar turns every frame), and the camera looks past our
-  // right shoulder at a point ahead of us.
-  // What we control (section 18.6): walking, or the vehicle the relay says we drive, each by its
-  // own scheme; its keys as the Controls window has them (controls_path), held only in Orbit.
-  cvc::ariadne::control_resolver controls_{cvc::ariadne::default_control_scheme("walk")};
-  const cvc::gl::SceneRenderer *view_ = nullptr;
-  // The first gamepad plugged in (OW6b): the same actions, on its sticks, triggers and buttons.
-  // Played with, we face where the camera looks (as under mouse look) and the right stick turns
-  // the camera, kPadLookDegS at a full push.
-  cvc::gl::SdlGamepad *pad_ = nullptr; // the run loop's (gamepad()): none while the Controls
-                                       // window waits for a button, so it moves nothing
-  std::string pad_name_;               // the one logged as connected (log on change)
-  static constexpr double kPadLookDegS = 150.0;
+  // Keys, the mouse and a gamepad -> our intent, and the camera on our avatar (walk_controls.h,
+  // shared with a relay-less arigl's local_user): our facing (WASD walk and strafe relative to it;
+  // a click or a drag on the floor turns it, mouse look aims it, and until the first it follows
+  // the camera's heading), what we control (section 18.6: walking, or the vehicle the relay says
+  // we drive, each by its own scheme, its keys as the Controls window has them), mouse look over
+  // the shoulder or first person, the gamepad (OW6b), and the camera's floor and chase.
+  gla::walk_controls walk_;
   std::uint64_t drive_answered_ = 0; // the relay's answer to our last ask that we have shown
   std::string drive_note_;           // a refusal, shown over us for a moment
   double drive_note_until_s_ = 0.0;
-  static constexpr double kChaseS = 0.6;      // the chase camera's swing behind a moving vehicle
-  static constexpr double kChaseSpeed = 1.0;  // m/s: slower, the camera orbits as you leave it
   static constexpr double kPromptAbove = 0.8; // the get-in prompt over a vehicle's roof (m)
+  // Under mouse look (or a drag that steers, or the gamepad) our facing moves every frame: a turn
+  // alone proposes at most kTurnHz intents a second (a key still proposes at once; our own avatar
+  // turns every frame).
   unsigned last_keys_ = 0;   // the scheme's keys held at the last proposal (a bit each)
   double next_turn_s_ = 0.0; // steady_s() before which a turn alone proposes nothing
   static constexpr double kTurnHz = 20.0;
-  static constexpr double kShoulder = 0.45; // the pivot's offset to the right (m)
-  static constexpr double kAimAhead = 4.0;  // and ahead of us: the crosshair's point (m)
-  static constexpr double kAimEaseS = 0.2;  // the pivot's easing as mouse look turns on and off
-  double aim_blend_ = 0.0;                  // 0 = the pivot on us, 1 = over the shoulder, ahead
-  // First person under mouse look: the eyes a share of the body's height up, the camera this far
-  // behind them (m); whether it is on, and the orbit's distance to go back to.
-  static constexpr double kEyeShare = 0.92;
-  static constexpr double kEyeBehind = 0.05;
-  bool first_person_ = false;
-  double third_distance_ = 0.0;
-  // Drag to look: a drag on the floor steers us (CameraController::setPrimaryDragSteers). We face
-  // the point under the pointer each time it moves; not nearer our feet than kSteerDeadZone, where
-  // the direction swings wildly.
-  bool steer_held_ = false;                     // a steering drag was held last frame
-  int steer_x_ = 0, steer_y_ = 0;               // and where its pointer was
-  static constexpr double kSteerDeadZone = 0.3; // m
-  // Either look: the ground under us is the camera's floor (an eye that would go under it, looking
-  // up, slides in instead), and an eye inside our own avatar hides it.
-  double floor_z_ = -1e300;                       // the floor last given to the camera
-  static constexpr double kFloorClearance = 0.25; // the eye's least height above the ground (m)
-  static constexpr double kInsideRadius = 0.6;    // around our feet, and up to
-  static constexpr double kInsideTop = 1.9;       // this high, the eye is inside our avatar (m)
 
   // Publish: forward the local camera (latest) and mic (ring) streams. The .ari puts their tokens
   // in "cam_token" / "mic_token". We re-stamp each outgoing frame with a COMMON host clock (one
@@ -1385,7 +1338,7 @@ struct ConferenceSession {
   // along its facing and A/D strafe, a click on the scene turns it to face the clicked point, and
   // `cam` (Orbit) keeps orbiting it. A no-op for a document with no relay.
   // The gamepad the room's controls read this frame (the run loop's; null: none).
-  void gamepad(cvc::gl::SdlGamepad *pad) { pad_ = pad; }
+  void gamepad(cvc::gl::SdlGamepad *pad) { walk_.set_gamepad(pad); }
 
   void attach_view(cvc::gl::SceneRenderer &view, cvc::gl::CameraController &cam,
                    cvc::gl::ImGuiOverlay &ui) {
@@ -1409,12 +1362,7 @@ struct ConferenceSession {
       std::fprintf(stderr, "arigl: room: LOD off (CVC_ARIGL_LOD=0): meshes at full detail\n");
     }
     cam_ = &cam;
-    cam.setPrimaryDragSteers(true); // the right button, or two fingers, turns the view
-    cam.setOrbitKeys(false);        // in Orbit the movement keys walk our avatar (controls_)
-    cam.setMouseLookOrbits(true);   // mouse look turns the camera about us (or our eyes)
-    // Mouse look is first person until the Controls window says otherwise (section 18.6).
-    cvc::ariadne::read_or_seed<int>(*app_, cam.stateName("settings.first_person"), 1);
-    view_ = &view;
+    walk_.attach(*app_, cam, view); // in Orbit the movement keys walk our avatar
     // Peers' names over their markers: a scene annotation, so it shows with the panels hidden too
     // and sits under the document's windows.
     ui.setSceneDrawCallback([this] {
@@ -1449,121 +1397,19 @@ struct ConferenceSession {
     if (!holon_ || !room_view_ || !cam_)
       return;
     follow_room_clock();
-    const bool look =
-        cam_->mouseLookEnabled() && cam_->mode() == cvc::gl::CameraController::Mode::Orbit;
-    // A click on the scene (not one the UI took) turns us to face the ground point under it, and
-    // so does a drag (in drag to look): we face the point under the pointer as it moves, until the
-    // button comes up. Only once we are in the room: the pick needs our position. (Under mouse look
-    // the camera takes the clicks: one captures the pointer.)
-    int cx = 0, cy = 0;
-    double self[3];
-    const bool placed = room_view_->self_position(self);
-    const auto face = [&](int x, int y, double dead_zone) {
-      double g[3];
-      if (room_view_->pick_ground(x, y, self[2], g) &&
-          std::hypot(g[0] - self[0], g[1] - self[1]) > dead_zone) { // on our own feet: no turn
-        facing_yaw_ = std::atan2(g[1] - self[1], g[0] - self[0]);
-        facing_chosen_ = true;
-      }
-    };
-    if (cam_->takeClick(cx, cy) && placed)
-      face(cx, cy, 0.05);
-    // Only as the pointer moves: two fingers turning the view (the press's finger held) leave us
-    // as we were.
-    const bool steering = cam_->steerPoint(cx, cy);
-    if (steering && placed && (!steer_held_ || cx != steer_x_ || cy != steer_y_))
-      face(cx, cy, kSteerDeadZone);
-    steer_held_ = steering;
-    steer_x_ = cx;
-    steer_y_ = cy;
     // What we control (section 18.6): walking, or the vehicle the relay says we drive, by its
-    // scheme (a car's or a boat's); getting in or out switches it.
+    // scheme (a car's or a boat's); getting in or out switches it. The keys, the mouse and the
+    // gamepad make what we ask for (walk_controls.h).
     const std::uint64_t driving = cvc::ariadne::read_driving(*app_, room_, pid_);
     const cvc::ariadne::conference::room_entity *ride =
         driving != 0 && entities_ ? entities_->find(driving) : nullptr;
-    const std::string scheme =
-        driving == 0 ? "walk" : (ride && !ride->controls.empty() ? ride->controls : "car");
-    if (scheme != controls_.scheme().id)
-      controls_.set_scheme(cvc::ariadne::default_control_scheme(scheme));
-    // Keys -> intent, only in Orbit: in Fly the same keys move the camera instead. The camera's
-    // held set is dropped while the UI has the keyboard, so typing a name never walks. The
-    // scheme's keys as the Controls window has them (their defaults until the document's load
-    // seeds them): any of an action's keys held.
-    const std::string keys_at = controls_path(*view_, scheme);
-    const std::string pad_at = pad_path(*view_, scheme);
-    for (const cvc::ariadne::control_action &a :
-         cvc::ariadne::default_control_scheme(scheme).actions) {
-      const std::string stored =
-          cvc::ariadne::read_or<std::string>(*app_, keys_at + a.id, std::string());
-      controls_.set_keys(a.id, stored.empty() ? a.binding.keys : cvc::ariadne::split_keys(stored));
-      const std::string pad =
-          cvc::ariadne::read_or<std::string>(*app_, pad_at + a.id, std::string());
-      controls_.set_pad(a.id, pad.empty() ? a.binding.pad : cvc::ariadne::split_keys(pad));
-    }
-    const bool orbit_mode = cam_->mode() == cvc::gl::CameraController::Mode::Orbit;
-    const bool pad_on = pad_ && pad_->connected();
-    if (pad_ && pad_->name() != pad_name_) {
-      pad_name_ = pad_->name();
-      std::fprintf(stderr, "arigl: room: gamepad %s%s\n", pad_on ? "connected: " : "gone",
-                   pad_name_.c_str());
-    }
-    controls_.update(
-        [&](const std::string &k) { return orbit_mode && cam_->keyHeld(k); }, f.wall_dt,
-        orbit_mode && pad_on ? cvc::ariadne::control_resolver::pad_fn(
-                                   [&](const std::string &n) { return pad_->input(n); })
-                             : cvc::ariadne::control_resolver::pad_fn());
-    // The right stick turns the camera about us (look_*): right turns the view right, up looks up.
-    double look_x = 0.0, look_y = 0.0;
-    controls_.look_axes(look_x, look_y);
-    const bool pad_looking = orbit_mode && (look_x != 0.0 || look_y != 0.0);
-    if (pad_looking) {
-      const double turn = kPadLookDegS * std::max(0.0, f.wall_dt);
-      const auto deg = [&](const char *leaf, double fallback) {
-        return cvc::ariadne::read_or<double>(*app_, cam_->stateName(leaf), fallback);
-      };
-      cvc::state &az = app_->root()(cam_->stateName("orbit.azimuth"));
-      az.value(deg("orbit.azimuth", 0.0) - look_x * turn);
-      cvc::state &el = app_->root()(cam_->stateName("orbit.elevation"));
-      el.value(std::clamp(deg("orbit.elevation", 0.0) - look_y * turn,
-                          deg("orbit.min_elevation", -89.0), deg("orbit.max_elevation", 89.0)));
-    }
-    // Played on the gamepad, we face where the camera looks, as under mouse look.
-    const bool pad_aims = orbit_mode && driving == 0 && controls_.from_pad();
-    unsigned keys = 0, bit = 1;
-    for (const cvc::ariadne::control_action &a : controls_.scheme().actions) {
-      keys |= controls_.held(a.id) ? bit : 0u;
-      bit <<= 1;
-    }
-    if (controls_.pressed("mouse_look"))
-      cam_->setMouseLookEnabled(!cam_->mouseLookEnabled());
-    double walk_f = 0.0, walk_r = 0.0;
-    controls_.walk_axes(walk_f, walk_r);
-    const bool walking = driving == 0 && (walk_f != 0.0 || walk_r != 0.0);
-    cvc::ariadne::avatar_intent in;
-    if (look || pad_aims) {
-      // We face where the camera looks, standing or walking: the mouse aims.
-      double eye[3], focal[3], up[3];
-      cam_->getPose(eye, focal, up);
-      facing_yaw_ = gla::heading_yaw(eye, focal);
-      facing_chosen_ = true; // back in drag to look, we keep facing where we last aimed
-    } else if (!facing_chosen_ && !walking) {
-      // No facing of the user's own yet: track where the camera looks, so the first W walks into
-      // the screen. A default, not an ask: mirrored into last_user_ so it proposes nothing.
-      double eye[3], focal[3], up[3];
-      cam_->getPose(eye, focal, up);
-      facing_yaw_ = gla::heading_yaw(eye, focal);
-      last_user_.yaw = facing_yaw_;
-    }
-    in.yaw = facing_yaw_;
-    if (orbit_mode && driving == 0) {
-      // As fast as the stick is pushed; a key is a full push.
-      in = gla::intent_from_axes(walk_f, walk_r, facing_yaw_,
-                                 holon_->controller().param("walk_speed", kWalkSpeed));
-      in.jump = controls_.held("jump");
-      in.move.z = controls_.held("dive") ? -1.0 : 0.0; // a swimmer's dive (walker@2)
-    } else if (driving != 0) {
-      controls_.drive_axes(in); // the vehicle's: steer, throttle, brake
-    }
+    const gla::walk_controls::input wi = walk_.read(
+        *room_view_, *holon_, pid_, driving, ride ? ride->controls : std::string(), f.wall_dt);
+    const cvc::ariadne::avatar_intent &in = wi.intent;
+    if (wi.facing_default)
+      last_user_.yaw = walk_.facing_yaw(); // a default, not an ask: it proposes nothing
+    double self[3];
+    const bool placed = room_view_->self_position(self);
     step_drive(driving, ride, placed ? self : nullptr);
     // Propose when the USER changed what they ask for (a key, a click to face) -- a replicated
     // write, so only on change. Otherwise run on whatever intent the tree holds for us: the
@@ -1582,18 +1428,18 @@ struct ConferenceSession {
     // An intent in the tree stamped before our last proposal is an echo of an earlier one (the
     // relay's re-broadcast can carry it back after the newer write left): not ours any more.
     // Under mouse look, or while a drag steers, the facing moves every frame, the walk's direction
-    // with it: what only turned waits until kTurnHz allows, a key at once.
+    // with it: what only turned waits until kTurnHz allows, a key at once. Driving, the steering
+    // ramps every frame while a key is held: as often as a turn.
     const double now = steady_s();
-    // Driving, the steering ramps every frame while a key is held: as often as a turn.
-    const bool turning = look || pad_aims || pad_looking || steering || driving != 0;
+    const bool turning = wi.turning();
     bool ask = differs(in, last_user_);
-    if (ask && turning && keys == last_keys_ && now < next_turn_s_)
+    if (ask && turning && wi.keys == last_keys_ && now < next_turn_s_)
       ask = false;
     if (ask) {
       proposed_tick_ = cvc::ariadne::propose_intent(*holon_, *app_, room_, pid_, in);
       last_intent_ = in;
       last_user_ = in;
-      last_keys_ = keys;
+      last_keys_ = wi.keys;
       next_turn_s_ = now + 1.0 / kTurnHz;
     } else if (cvc::ariadne::avatar_intent tree;
                cvc::ariadne::read_current_intent(*app_, room_, pid_, proposed_tick_, tree) &&
@@ -1607,7 +1453,7 @@ struct ConferenceSession {
     // the document drives us: the tree's intent is not the one we last proposed then.)
     cvc::ariadne::avatar_intent local = last_intent_;
     if (turning && !differs(last_intent_, last_user_))
-      local.yaw = facing_yaw_;
+      local.yaw = walk_.facing_yaw();
     holon_->set_intent(pid_, local);
     // The relay's pose snapshots since the last frame, in order, then the tree (roster, statics)
     // and the frame itself.
@@ -1669,79 +1515,8 @@ struct ConferenceSession {
     }
     for (const std::string &w : room_view_->take_warnings())
       std::fprintf(stderr, "arigl: room: %s\n", w.c_str());
-    // Third person: frame our avatar once, then keep the orbit centre on it.
-    double p[3];
-    if (room_view_->self_position(p)) {
-      if (!framed_) {
-        // Frame the room around you, not just you: arriving at a party, you want to see who's here.
-        cam_->frameBounds(p[0] - 8.0, p[1] - 8.0, p[2], p[0] + 8.0, p[1] + 8.0, p[2] + 2.0);
-        framed_ = true;
-      }
-      // Under mouse look the camera looks past us: at a point over our right shoulder and
-      // kAimAhead down the way we face, so the crosshair marks where we aim, ahead of us, and
-      // clears our own head. We face where the camera looks, so that point turns with us and the
-      // camera still turns about us. Never more than a third of the orbit's distance ahead, so the
-      // camera stays behind us; eased in and out as mouse look turns on and off.
-      aim_blend_ += ((look ? 1.0 : 0.0) - aim_blend_) *
-                    (1.0 - std::exp(-std::max(0.0, f.wall_dt) / kAimEaseS));
-      if (std::fabs(aim_blend_ - (look ? 1.0 : 0.0)) < 1e-3)
-        aim_blend_ = look ? 1.0 : 0.0;
-      // First person (the Controls window's, on by default): walking under mouse look, the camera
-      // is at our eyes, a hair behind them, and we are hidden. The orbit's distance comes back as
-      // it was when it ends.
-      const bool first_person =
-          look && driving == 0 &&
-          cvc::ariadne::read_or<int>(*app_, cam_->stateName("settings.first_person"), 1) != 0;
-      if (first_person != first_person_) {
-        first_person_ = first_person;
-        cvc::state &dist = app_->root()(cam_->stateName("orbit.distance"));
-        if (first_person) {
-          third_distance_ = cam_->orbitDistance();
-          dist.value(kEyeBehind);
-        } else if (third_distance_ > kEyeBehind) {
-          dist.value(third_distance_);
-        }
-      }
-      const double over = first_person ? 0.0 : aim_blend_;
-      const double ahead = over * std::min(kAimAhead, cam_->orbitDistance() / 3.0);
-      const double side = over * kShoulder;
-      const double fx = std::cos(facing_yaw_), fy = std::sin(facing_yaw_); // right is (fy, -fx)
-      const double rise = first_person ? kEyeShare * holon_->body().height : kEyeHeight;
-      double c[3] = {p[0] + ahead * fx + side * fy, p[1] + ahead * fy - side * fx, p[2] + rise};
-      if (std::fabs(c[0] - orbit_center_[0]) + std::fabs(c[1] - orbit_center_[1]) +
-              std::fabs(c[2] - orbit_center_[2]) >
-          1e-4) {
-        cam_->setOrbitCenter(c[0], c[1], c[2]);
-        orbit_center_[0] = c[0], orbit_center_[1] = c[1], orbit_center_[2] = c[2];
-      }
-      if (std::fabs(p[2] - floor_z_) > 1e-3) { // we stand on the ground: the camera's floor
-        cam_->setOrbitFloor(p[2], kFloorClearance);
-        floor_z_ = p[2];
-      }
-      // Looking straight up from just above the floor, the eye comes inside our own avatar: hide
-      // it then, rather than show its inside.
-      double eye[3], focal[3], up[3];
-      cam_->getPose(eye, focal, up);
-      // Driving: the camera swings round behind the vehicle as it moves (a chase camera), unless
-      // the mouse or a drag is turning it; parked, it orbits as you leave it.
-      if (driving != 0 && !look && !steering && !pad_looking) {
-        const cvc::physics::body_state car = holon_->state(pid_);
-        const cvc::physics::quat &q = car.rotation;
-        const double heading =
-            std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
-        const double speed = std::hypot(car.linear_velocity.x, car.linear_velocity.y);
-        if (speed > kChaseSpeed) {
-          constexpr double kPi = 3.14159265358979323846;
-          const double off = std::remainder(heading - gla::heading_yaw(eye, focal), 2.0 * kPi);
-          const double k = 1.0 - std::exp(-std::max(0.0, f.wall_dt) / kChaseS);
-          cvc::state &az = app_->root()(cam_->stateName("orbit.azimuth"));
-          az.value(std::strtod(az.value().c_str(), nullptr) + off * k * 180.0 / kPi);
-        }
-      }
-      room_view_->set_self_visible(!first_person &&
-                                   (std::hypot(eye[0] - p[0], eye[1] - p[1]) >= kInsideRadius ||
-                                    eye[2] >= p[2] + kInsideTop));
-    }
+    // Third person: the camera on our avatar (walk_controls::follow).
+    walk_.follow(*room_view_, *holon_, pid_, wi, f.wall_dt);
   }
 
   // Getting in and out (section 18.6), once a frame from step_room: the scheme's interact held
@@ -1756,10 +1531,11 @@ struct ConferenceSession {
     std::uint64_t target = 0;
     if (driving == 0 && self && entities_)
       target = cvc::ariadne::drive_target(*entities_, cvc::physics::vec3{self[0], self[1], self[2]},
-                                          facing_yaw_);
+                                          walk_.facing_yaw());
     // A vehicle that is our body (our archetype's, section 18.6): there is no getting out of it.
     const bool embodied = ride && ride->avatar == pid_;
-    if (controls_.fired("interact") && !embodied) {
+    const cvc::ariadne::control_resolver &controls = walk_.controls();
+    if (controls.fired("interact") && !embodied) {
       if (driving != 0)
         cvc::ariadne::request_drive(*app_, room_, pid_, 0);
       else if (target != 0)
@@ -1778,13 +1554,13 @@ struct ConferenceSession {
     }
     // The prompt: the interact's first key (its first gamepad button, played on the gamepad),
     // and what it does.
-    const cvc::ariadne::control_action *interact = controls_.scheme().find("interact");
+    const cvc::ariadne::control_action *interact = controls.scheme().find("interact");
     std::string key = "E";
-    if (interact && controls_.from_pad() && !interact->binding.pad.empty())
+    if (interact && controls.from_pad() && !interact->binding.pad.empty())
       key = interact->binding.pad.front();
     else if (interact && !interact->binding.keys.empty())
       key = interact->binding.keys.front();
-    const double progress = controls_.progress("interact");
+    const double progress = controls.progress("interact");
     cvc::physics::pose at;
     if (driving == 0 && target != 0 && entities_->pose(target, at)) {
       const conf::room_entity *e = entities_->find(target);
@@ -2796,13 +2572,25 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   }
   rt.app_runtime().runtime().set_clock(o.command == "run"); // the tray's clock (§5.22)
   rt.app_runtime().set_host_menus(host_menus(o.doc));
+  // Walking without a relay (OW7f): the user in the scene's world, a participant of its local
+  // holon, where the document's world: has avatars: (--walk: any world; --no-walk: none). A room's
+  // relay holds the user instead.
+  const gla::AriRuntime::local_walk walk =
+      conf.active || has_flag(o, "--no-walk") ? gla::AriRuntime::local_walk::never
+      : has_flag(o, "--walk")                 ? gla::AriRuntime::local_walk::always
+                                              : gla::AriRuntime::local_walk::document;
+  rt.set_local_walk(walk);
+  const bool walks = conf.active || walk == gla::AriRuntime::local_walk::always;
   std::vector<ari::KeyBinding> host_keys = camera_keys(cam);
-  if (conf.active) // walking our avatar in the room
+  if (walks) // walking our avatar in the room, or in the world
     for (ari::KeyBinding &k : avatar_keys(view))
       host_keys.push_back(std::move(k));
   rt.app_runtime().set_host_keys(std::move(host_keys));
   rt.app_runtime().set_host_mouse(
-      camera_mouse(cam, ui.touchMode(), conf.active, rt.app_runtime().prefix()));
+      camera_mouse(cam, ui.touchMode(), walks, rt.app_runtime().prefix()));
+  if (walk == gla::AriRuntime::local_walk::document) // in a world with avatars:, its controls
+    rt.app_runtime().set_host_walk_controls(
+        avatar_keys(view), camera_mouse(cam, ui.touchMode(), true, rt.app_runtime().prefix()));
   // $CVC_ARIGL_LOOK=mouse starts in mouse look (the browser page's ?look=mouse), =drag in drag to
   // look; otherwise the camera's own setting stands.
   if (const char *look = std::getenv("CVC_ARIGL_LOOK"); look && !ui.touchMode()) {
@@ -2953,8 +2741,10 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       pad.update();
       for (const std::string &input : pad.pressed())
         rt.app_runtime().runtime().post_pad_press(input);
-      conf.gamepad(pad.connected() && !rt.app_runtime().runtime().key_capture_pending() ? &pad
-                                                                                        : nullptr);
+      cvc::gl::SdlGamepad *active_pad =
+          pad.connected() && !rt.app_runtime().runtime().key_capture_pending() ? &pad : nullptr;
+      conf.gamepad(active_pad);
+      rt.set_gamepad(active_pad); // the user walking in the world (OW7f)
       for (std::string sig = osSignals.take_trapped(); !sig.empty(); sig = osSignals.take_trapped())
         if (!rt.post_signal(sig, "os")) { // no on_signal: the host's default is to stop
           exit_signal = sig;
@@ -3365,9 +3155,9 @@ int arigl_main(int argc, char **argv) {
   std::vector<const char *> args(argv, argv + argc);
   if (argc >= 2 && std::string(argv[1]) == "--shell")
     args.insert(args.begin() + 1, "run");
-  ari::HostOptions o =
-      ari::parse_host_args(static_cast<int>(args.size()), args.data(),
-                           {"--terminal", "--json", "--functions", "--world-thread", "--shell"});
+  ari::HostOptions o = ari::parse_host_args(
+      static_cast<int>(args.size()), args.data(),
+      {"--terminal", "--json", "--functions", "--world-thread", "--shell", "--walk", "--no-walk"});
   if (has_flag(o, "--shell") && o.doc.empty() && o.error == "no document given")
     o.error.clear();
   if (o.help)

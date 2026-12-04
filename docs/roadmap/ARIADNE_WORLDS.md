@@ -2138,7 +2138,7 @@ the rest.
 | Phase | What | Size | After |
 |---|---|---|---|
 | OW7e | **Built** (2026-12-03). **The host's world is a local holon.** The runtime's main world in a server-role holon whether or not a worker steps it; participants and the document's spawns in it; a server pump that publishes intents and poses without advancing (the holon's owner advances it). Test: the same poses as today's frame-thread follow, bit for bit, through a restart; a participant walks. | M | |
-| OW7f | **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
+| OW7f | **Built** (2026-12-04). **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
 | OW7g | **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
 | OW7h | **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
 | OW7i | **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
@@ -2175,6 +2175,41 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
 
   Not yet: the local user (OW7f); a document's spawns as participants of their own (the holon
   places a participant at the world's avatar spawns, `holon::spawn_for`, when it joins).
+
+- **As built (OW7f, walking without a relay; 2026-12-04).**
+  - **`walk_controls` (cvcGL).** What `ConferenceSession::step_room` did with the keys and the
+    camera, in two halves around the host's pump: `read()` (the facing from a click, a drag that
+    steers, mouse look or the gamepad; the scheme, walking or the vehicle driven, its keys and pad
+    as the Controls window has them; the intent asked for) and `follow()` (the camera framed once,
+    its orbit centre on the avatar, over the shoulder or at the eyes, its floor, the chase behind a
+    vehicle, the avatar hidden with the eye inside it). `controls_path`/`pad_path` moved with it.
+    The relay client keeps its proposals (rate-limited turns, echoes), getting in and out and its
+    prediction, and calls the two halves.
+  - **`local_user` (cvcGL).** The user a participant of the world's local holon, served through a
+    room (`local`) on the host's own app as a relay serves its clients: the rules published there
+    and the holon's spawns set from them, the user joined, then each frame, after the frame stepped
+    the holon and under its lock, the intent written when it changes (untimed), `server_pump`
+    without advancing, `room_view` drawing the avatars from the holon, and `walk_controls`
+    following them. No room scene is published, so `room_view` realizes none: the document's scene
+    is the world they walk in, and its vehicles are drawn by it.
+  - **Who walks.** `AppRuntime::avatar_rules()`: a document whose world: block has avatars: (as
+    arisrv's stock worlds have) is a world to walk in, under the rules a relay serving it would
+    publish (`world_rules_from`). `AriRuntime::set_local_walk(document | always | never)` (arigl
+    `--walk`, `--no-walk`; a relay's room is `never`), made at a frame once the worker exists and
+    stepped at its end; the Controls window lists the avatar's keys and mouse settings for such a
+    world (`AppRuntime::set_host_walk_controls`, applied at load).
+  - **Tests.** `cvcgl_local_user`, offscreen through AriRuntime on the frame's thread: a world with
+    avatars: gets a user; W walks them 3.8 m in 2 s at the 2 m/s walk speed, the room tree has
+    their pose at the holon's tick, the marker and the camera follow, and they stand when W comes
+    up; `never` takes them away and a world without avatars: has none until `always`. In a lake,
+    spawned out of their depth, they swim, and W swims them 1.8 m in 2 s. The relay client runs the
+    moved code unchanged in what it does.
+
+  Not yet: getting in and out of the world's vehicles locally (the scheme switches when the room
+  says the user drives, but nothing asks yet: drive_target reads a relay's entity playout); the
+  user's name over them; a worker made again (`set_world_thread` switched, rare) starts the user
+  at a spawn again. Two AriRuntimes framing in turn in one process crash, with or without a world
+  (seen while testing this; not from it).
 
 **Open:**
 

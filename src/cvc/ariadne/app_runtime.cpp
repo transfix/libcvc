@@ -351,6 +351,12 @@ void AppRuntime::set_host_mouse(MouseControls mouse) {
   keysWindow_ = true;
 }
 
+void AppRuntime::set_host_walk_controls(std::vector<KeyBinding> keys, MouseControls mouse) {
+  hostWalkKeys_ = std::move(keys);
+  hostWalkMouse_ = std::move(mouse);
+  hostWalk_ = true;
+}
+
 void AppRuntime::set_host_windows(std::vector<Widget> windows) {
   hostWindows_ = std::move(windows);
 }
@@ -490,6 +496,17 @@ void AppRuntime::seed_keys(const std::vector<KeyBinding> &own, bool new_document
 
 void AppRuntime::add_keys(Widget &root, std::vector<KeyBinding> keys) {
   keys.insert(keys.end(), hostKeys_.begin(), hostKeys_.end());
+  // A world to walk in: the avatar's keys after the host's, seeded as the host's are.
+  const bool walk = hostWalk_ && avatarRules_;
+  if (walk)
+    for (const KeyBinding &b : hostWalkKeys_) {
+      if (!b.keys.empty())
+        read_or_seed<std::string>(app_, resolve_bind(prefix_, key_binding_path(b)),
+                                  join_keys(b.keys));
+      if (!b.pad_path.empty() && !b.pad.empty())
+        read_or_seed<std::string>(app_, resolve_bind(prefix_, b.pad_path), join_keys(b.pad));
+      keys.push_back(b);
+    }
   write<std::string>(app_, resolve_bind(prefix_, kKeyCapture), ""); // no Change waiting
   for (const KeyBinding &b : keys) { // shown from the first frame; the runtime keeps it after
     write<std::string>(app_, resolve_bind(prefix_, key_shown_path(b)),
@@ -500,7 +517,7 @@ void AppRuntime::add_keys(Widget &root, std::vector<KeyBinding> keys) {
   }
   if (keysWindow_ || !keys.empty()) {
     read_or_seed<int>(app_, resolve_bind(prefix_, kKeysWindowOpen), 0); // closed until asked for
-    root.children.push_back(keys_window(keys, hostMouse_));
+    root.children.push_back(keys_window(keys, walk ? hostWalkMouse_ : hostMouse_));
   }
   rt_.set_key_bindings(std::move(keys));
   add_ui_size(root);
@@ -1682,8 +1699,21 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
   restartsKey_.clear();
   pausedKey_.clear();
   // The world: block's vehicles go to the scene, whose world runtime spawns them (a relay reads
-  // the rest of the block itself).
+  // the rest of the block itself). A block with avatars: is a world to walk in: its rules are kept
+  // for a host that walks its user there (avatar_rules).
+  avatarRules_.reset();
   if (const Value *world = find_world_block(lr)) {
+    const bool avatars =
+        world->is_map() && std::any_of(world->entries.begin(), world->entries.end(),
+                                       [](const auto &e) { return e.first == "avatars"; });
+    if (avatars) {
+      world_rules rules;
+      std::vector<std::string> warns;
+      if (std::string e = world_rules_from(lr.scene, world, rules, &warns); !e.empty())
+        lr.warnings.push_back("ari: the world's avatars: " + e);
+      else
+        avatarRules_ = std::make_shared<const world_rules>(std::move(rules));
+    }
     world_rules rules = default_world_rules();
     std::vector<std::string> warns;
     if (std::string e = parse_world_block(*world, rules, &warns); !e.empty()) {
