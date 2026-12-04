@@ -3245,7 +3245,7 @@ down), centres it in x and y, sits it on z = 0 and scales its largest extent to 
 
 | key | meaning | seeded from prop |
 |---|---|---|
-| `request` | `smooth`, `decimate`, `repair`, `orient`, `curvature`, `reset`, `load`, `reload`, `skeleton`, `stop` (§5.5); several separated by spaces run in order, as in `load smooth` or `decimate skeleton` | — |
+| `request` | `smooth`, `decimate`, `repair`, `orient`, `curvature`, `reset`, `load`, `reload`, `skeleton`, `pocket_tunnel`, `secondary_structures`, `stop` (§5.5); several separated by spaces run in order, as in `load smooth` or `decimate skeleton` | — |
 | `busy`, `status`, `stats.vertices`, `stats.faces` | published | — |
 | `stats.work_ms` | published: the wall time of the last run of commands, from the first to idle | — |
 | `source.file` | the mesh `load` reads: a path or URI, a relative path resolved against the document's directory (`stanford.bunny` is built in). A molecule file (`.pdb`, `.ent`, `.pqr`, `.xyzr`; `cvc::mol`) is read as atoms, and its surface is the isosurface of its blur map, as the next row says | `source: { file }` |
@@ -3264,6 +3264,12 @@ down), centres it in x and y, sits it on z = 0 and scales its largest extent to 
 | `skeleton.busy`, `.stoppable`, `.status`, `.progress`, `.phase`, `.stats.work_ms`, `.pid` | published by the run, as fe_lab's job keys | — |
 | `skeleton.info.points`, `.info.strands`, `.info.sheets`, `.info.clusters`, `.info.lines`, `.info.triangles`, `skeleton.warnings` | published: the input's vertices; the strands (polylines), the sheets, the planar clusters found, the strands' segments and the sheets' triangles; the warnings, one per line. The `info.*` keys are `-` before a skeleton, and `warnings` is empty | — |
 | `skeleton.view.strands`, `skeleton.view.sheets` | 1 shows that part of the skeleton — followed live | — |
+| `pocket_tunnel.<field>` | `cvc::pocket_tunnel_params`' table ([`pocket_tunnel_params.h`](../inc/cvc/geometry/pocket_tunnel_params.h)): `pockets`, `tunnels`, `cocone_phi`, `sharp_phi`, `flat_phi`, `flatness_ratio`, with their properties. Read when a `pocket_tunnel` run starts | `pocket_tunnel: { <field>: <value>, ... }` |
+| `pocket_tunnel.busy`, `.stoppable`, `.status`, `.progress`, `.phase`, `.pid`; `pocket_tunnel.info.points`, `.tunnels`, `.pockets`, `.voids`, `.shown`, `.triangles`, `pocket_tunnel.warnings` | published by the run, as the skeleton's | — |
+| `pocket_tunnel.view.show` | 1 shows the features' facets — followed live | — |
+| `secondary_structures.<field>` | `cvc::secondary_params`' table ([`secondary_structures_params.h`](../inc/cvc/geometry/secondary_structures_params.h)): the Tight Cocone and medial-axis fields, then `helix_*` and `sheet_*`, with their properties. Read when a `secondary_structures` run starts | `secondary_structures: { <field>: <value>, ... }` |
+| `secondary_structures.busy`, `.stoppable`, `.status`, `.progress`, `.phase`, `.pid`; `secondary_structures.info.points`, `.helices`, `.sheets`, `.helix_candidates`, `.sheet_candidates`, `.helix_lengths` (longest first), `.sheet_areas`, `secondary_structures.warnings` | published by the run, as the skeleton's | — |
+| `secondary_structures.view.helices`, `.view.sheets` | 1 shows that part — followed live | — |
 
 **Field colours (both node types).** The values a node shows are coloured through a transfer
 function at `<node>.field_colors` (a `cvc::tf::model` string, outside `mesh_ops.*` / `fe.*`), so
@@ -3311,6 +3317,23 @@ of a protein's surface, PDB entry 1GRL (a GroEL subunit) read and blurred into a
 map (`source.blobbiness` -0.2, 2 Å, isovalue 10), whose strands run along its helices
 (`cvcgl_mesh_skeleton`, `cvcgl_ariadne_views`, the `skeleton` golden on a bunny and the
 `molecule_skeleton` golden on 1GRL).
+
+**Pockets, tunnels, helices and sheets.** `pocket_tunnel` runs `cvc::pocket_tunnel`
+([`pocket_tunnel.h`](../inc/cvc/geometry/pocket_tunnel.h), the PocketTunnel port) and
+`secondary_structures` runs `cvc::find_secondary_structures`
+([`secondary_structures.h`](../inc/cvc/geometry/secondary_structures.h), the SecondaryStructures
+port) on the shown mesh, each as the skeleton runs: a sliced task, its parameters read when it
+starts, one request at a time (a skeleton included; the others wait in the key), `stop` keeping the
+last result, a new mesh clearing it. PocketTunnel's result is the boundary facets of the largest
+features (`pockets` and `tunnels` say how many), in the legacy colours (a tunnel's facets on the
+surface yellow and its mouths red, a pocket's green and its mouth purple, a void's purple and blue),
+drawn in the child `<id>_pockets` (tagged `pockets`) and put on the data channel at
+`<node>.pocket_tunnel.surface`. SecondaryStructures' helices (magenta cylinders) and sheets (a
+colour per sheet) are drawn in `<id>_helices` and `<id>_beta_sheets` (tagged `secondary`) and put at
+`<node>.secondary_structures.helices`, `.sheets` and `.skeleton` (the skeleton graph's edges as
+lines). Lengths are the mesh's: Å for a molecule's surface. mesh_tools has a section for each
+(`cvcgl_mesh_features`). The same cores run over a dataset the app holds through the
+`pocket_tunnel` and `secondary_structures` components (§6.5).
 
 **`type: fe_lab`** reads a volume like a `volren` node (`source: { file }` or `{ sdf }`) and
 meshes it with the in-tree LBIE mesher (`CVC_ENABLE_MESHER`): tetrahedra
@@ -5112,7 +5135,9 @@ signed distance field, as `volume`: `params: { mesh: stanford.bunny, dim: 64, al
 fit: { height: 100, up: y } }`, `mesh` a mesh URI or a file beside the document) and `mesh` (a mesh
 as `geometry`: `params: { mesh: stanford.bunny, triangles: 4000, fit: { height: 100, up: y } }`,
 `triangles` decimating it with `cvc::simplify`, so a document has a mesh, or a point set, on the
-state tree without a file of its own). A generator that writes its outputs itself and makes no files
+state tree without a file of its own; a molecule file is its surface, the isosurface at `isovalue`
+of its heavy atoms' blur map with `blobbiness` on a grid of `resolution` Å, as mesh_lab makes one:
+`params: { mesh: 1grl.pdb, blobbiness: -0.3, resolution: 2, isovalue: 12 }`). A generator that writes its outputs itself and makes no files
 runs no decoder. A host adds its own with
 `register_data_generator`. The schema checks the bundled generators' `params:`, and a host's
 when it registers their schema (§14.5).
@@ -7308,6 +7333,8 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `contour_tiler` (`mesh/`) | a `contour_lab` node (§5.4; args `node`, default `contours`, `title`, `id` and `slices`, the slice range's slider end): the component picker, the slice range, the tiler's parameters, Tile, Stop and Load, and a progress bar naming the slice pair |
 | `tight_cocone` (`mesh/`) | no node: a point set the app holds, a dataset's geometry (args `source`, default `points`, and `item`, default `geometry`), and Tight Cocone's surface through it ([`tight_cocone.h`](../inc/cvc/geometry/tight_cocone.h), VolumeRover's TightCocone). Run starts `cocone.tight-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `tight_cocone`; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(tight-cocone-step JOB RESULT)` from `on_tick`: it seeds the parameters, and once a run is done puts its surface in the dataset RESULT (arg `result`, default the source) as the output `surface` (`data-put`, §5.17), its counts under `<job>.info.*`; a node with `source: { data: <result>, item: surface }` draws it. `examples/ariadne/documents/tight_cocone_lab.ari` is the demo |
 | `molecule_view` (`mol/`) | a `molecule` node (§5.4; args `node`, default `molecule`, `title`, `id` and `pick`, an `input: pick` viewport's key, default `molecule_pick`): the entry and its counts, the build's progress, style, colouring, which atoms, the sizes the style uses, a row per chain to show or hide it, and the atom a pick landed on. It loads no file; `examples/ariadne/documents/molecule_view.ari` is the demo (1GRL and 4HVP) |
+| `pocket_tunnel` (`cvc://components/mesh/pocket_tunnel.ari`) | no node: a surface the app holds, a dataset's geometry (args `source`, default `surface`, and `item`, default `geometry`; only its points are read), and its pockets, tunnels and voids ([`pocket_tunnel.h`](../inc/cvc/geometry/pocket_tunnel.h), VolumeRover's and TexMol's PocketTunnel). Run starts `pocket-tunnel.compute-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `pocket_tunnel`), shown in PP1's generated panel (§7.5 of the apps roadmap; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(pocket-tunnel-step JOB RESULT)` from `on_tick`: once a run is done it puts the shown features' facets, in the legacy colours, in the dataset RESULT (arg `result`, default the source) as the output `pockets`, and the counts and each shown feature's mouths and volume under `<job>.info.*`. `examples/ariadne/documents/protein_features_lab.ari` is the demo |
+| `secondary_structures` (`cvc://components/mesh/secondary_structures.ari`) | no node: a surface the app holds (a map's isosurface, in Å for a molecule; args `source`, default `surface`, and `item`, default `geometry`), and its helices and sheets ([`secondary_structures.h`](../inc/cvc/geometry/secondary_structures.h), VolumeRover's and TexMol's SecondaryStructures). Run starts `secondary-structures.compute-start` on it; Select runs `secondary-structures.select-start` on the skeleton the last run kept, with the helix and sheet parameters as they are now (keys under `<job>.select`). The parameters are at `<job>.params.*` (arg `job`, default `secondary_structures`) in PP1's generated panel. Call `(secondary-structures-step JOB RESULT)` from `on_tick`: it puts a finished run's or Select's helices (cylinders), sheets (polygons) and skeleton (lines) in the dataset RESULT as the outputs `helices`, `sheets` and `skeleton`, and the counts, the helices' lengths and the sheets' areas under `<job>.info.*`. `examples/ariadne/documents/protein_features_lab.ari` is the demo |
 | `scene_view` | a window holding a view of the scene (the `viewport` widget, §5.18), from a camera of its own or a named one (args `view`, `scene`, `show`, `hide`, `mode`, `camera`, `chrome`, `shadows`, `caption`, `width`, `height`, `title`, `id`) |
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
 | `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |

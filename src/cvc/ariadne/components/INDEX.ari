@@ -37,7 +37,7 @@ collections:
     for: "volumes: VolumeGridRover (volume_grid and its segmentation), the raycaster's and the slicer's settings, the transfer function, and VolumeRover2's filters on a volume the app holds"
   - collection: mesh
     index: mesh/INDEX.ari
-    for: "meshes: mesh_lab's tools and the skeleton, LBIE finite elements, the contour tiler, and Tight Cocone's surface through a point set"
+    for: "meshes: mesh_lab's tools and the skeleton, LBIE finite elements, the contour tiler, Tight Cocone's surface through a point set, and a surface's pockets, tunnels, helices and sheets (PocketTunnel, SecondaryStructures)"
   - collection: mol
     index: mol/INDEX.ari
     for: "molecules: arimol's windows, starting with the molecule view of a `type: molecule` node (style, colouring, chains, the atom a pick landed on)"

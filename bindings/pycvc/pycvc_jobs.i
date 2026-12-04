@@ -286,6 +286,28 @@ def tight_cocone_job(geom, params=None, **keywords):
         raise TypeError("tight_cocone_job: pass a tight_cocone_params or keywords, not both")
     return _tight_cocone_job(geom, params)
 %}
+// The PocketTunnel job (cvc/geometry/pocket_tunnel.h; pycvc_pocket_tunnel.i wraps the result and its
+// parameters): pycvc.pocket_tunnel_job(g, pockets=5, ...) or (g, pycvc.pocket_tunnel_params(...)).
+PYCVC_RESULT_JOB(result_job_pocket_tunnels, cvc::pocket_tunnels)
+%exception _pocket_tunnel_job {
+  try {
+    $action
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%inline %{
+std::unique_ptr<cvc::result_job<cvc::pocket_tunnels>>
+_pocket_tunnel_job(const cvc::geometry &g, const cvc::pocket_tunnel_params &p) {
+  return cvc::pocket_tunnel_job(g, p);
+}
+%}
+%pythoncode %{
+def pocket_tunnel_job(geom, params=None, **keywords):
+    """pocket_tunnel as a resumable job: step(budget), progress(), phase(), cancel(), result()."""
+    return _pocket_tunnel_job(geom, _params_from(pocket_tunnel_params, params, keywords,
+                                                 "pocket_tunnel_job"))
+%}
 // The tiler job (cvc/geometry/tiler.h; pycvc_tiler.i wraps the result and its parameters):
 // pycvc.tile_contours_job(stack, curation_delta=0.01, ...) or (stack, pycvc.tile_params(...)).
 PYCVC_RESULT_JOB(result_job_tile_result, cvc::tile_result)
@@ -537,4 +559,35 @@ def blur_with_colors_job(app, molecule, params=None, colors=None, **keywords):
                                  _params_from(blur_params, params, keywords,
                                               "blur_with_colors_job"),
                                  _flat_colors(colors))
+%}
+// The SecondaryStructures job (cvc/geometry/secondary_structures.h; pycvc_secondary_structures.i
+// wraps the result and its parameters): pycvc.find_secondary_structures_job(app, g, helix_count=10)
+// or (app, g, pycvc.secondary_params(...)). The stepper holds the app beside it (app_stepper).
+PYCVC_RESULT_JOB(result_job_secondary_structures, cvc::secondary_structures)
+%exception _find_secondary_structures_job {
+  try {
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%inline %{
+std::unique_ptr<cvc::result_job<cvc::secondary_structures>>
+_find_secondary_structures_job(std::shared_ptr<cvc::app> app, const cvc::geometry &g,
+                               const cvc::secondary_params &p) {
+  if (!app)
+    throw std::invalid_argument("find_secondary_structures_job: app is None");
+  return cvc::make_result_job(
+      std::make_unique<pycvc::app_stepper<cvc::secondary_stepper>>(std::move(app), g, p));
+}
+%}
+%pythoncode %{
+def find_secondary_structures_job(app, surface, params=None, **keywords):
+    """find_secondary_structures as a resumable job: step(budget), progress(), phase(), cancel(),
+    result()."""
+    return _find_secondary_structures_job(app, surface,
+                                          _params_from(secondary_params, params, keywords,
+                                                       "find_secondary_structures_job"))
 %}

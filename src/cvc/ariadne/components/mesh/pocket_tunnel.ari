@@ -1,0 +1,167 @@
+# pocket_tunnel.ari — a REUSABLE Ariadne component: the pockets, tunnels and voids of a surface
+# (cvc::pocket_tunnel, the VolumeRover and TexMol PocketTunnel port; docs/roadmap/
+# VOLROVER-TEXMOL-APPS-ROADMAP.md §3, T5b). VolumeRover2's Tools > Pocket/Tunnel Detection.
+#
+# It views a surface the app put on the state tree, a dataset's geometry (only its points are read,
+# as the legacy library read them: a molecule's surface, or any closed mesh's vertices), and never
+# loads a file: opening one is the app's job (a `data:` entry). Run starts
+# pocket-tunnel.compute-start on it, a sliced job beside the frame (on single-threaded wasm too),
+# its progress in the window; Stop ends it at its next step. When the job is done,
+# (pocket-tunnel-step) puts the shown features' boundary facets on the same tree as a new geometry,
+# the output `pockets` of the result dataset (data-put), where a scene node draws it:
+#     - node: pockets
+#       source: { data: surface, item: pockets }   # drawn once the first run is done
+# Each run replaces it (the dataset's rev goes up, so every node viewing it redraws). Its colours are
+# the legacy library's: a tunnel's facets on the surface yellow and its mouths red, a pocket's green
+# and its mouth purple, a void's purple and blue.
+#
+# The parameters are pocket_tunnel_params' (cvc/geometry/pocket_tunnel_params.h), under
+# <job>.params.*, in PP1's generated panel (cvc://components/params/pocket_tunnel_panel.ari), seeded
+# from the op's table (params.defaults "pocket-tunnel.compute") the first time. Pockets and Tunnels
+# choose how many of the largest features the surface shows; every feature is listed either way.
+#
+# Import the file for its unit and its functions:
+#   pocket_tunnel   the window
+#       args: source (surface)   the dataset holding the surface (data.<source>)
+#             item (geometry)    its output with the surface
+#             result (surface)   the dataset the features go in, as its output `pockets`
+#             job (pocket_tunnel)  the state prefix of the job's keys: busy, status, progress,
+#                                phase, pid, result (cvc/core/job_keys.h), params.*, info.*
+#             title (Pockets and tunnels), id (pocket_tunnel)
+#   (pocket-tunnel-step JOB RESULT)   call from on_tick: seeds JOB.params once, and once a run is
+#                                done puts its facets in the dataset RESULT and its counts under
+#                                JOB.info.{pockets, tunnels, voids, shown, triangles, points,
+#                                features, warnings}
+#   (pocket-tunnel-run JOB SOURCE ITEM)   the Run button: starts a run on data.SOURCE.ITEM with
+#                                JOB.params; returns the task's pid
+#   (pocket-tunnel-defaults JOB)  the Defaults button: the table's defaults back in JOB.params
+#
+# Use it:
+#     import: cvc://components/mesh/pocket_tunnel.ari
+#     data:
+#       surface: { uri: molecule.off, as: mesh }
+#     on_tick: (pocket-tunnel-step "pocket_tunnel" "surface")
+#     windows:
+#       - include: pocket_tunnel
+#     scene:
+#       nodes:
+#         - { node: pockets, source: { data: surface, item: pockets } }
+
+import: cvc://components/params/pocket_tunnel_panel.ari
+
+functions: |
+  ; The table's fields, in its order (pocket_tunnel_params).
+  (defun pocket-tunnel-fields ()
+    (list "pockets" "tunnels" "cocone_phi" "sharp_phi" "flat_phi" "flatness_ratio"))
+  ; The table's defaults in JOB.params.*, each as its shortest text.
+  (defun pocket-tunnel-defaults (job)
+    (set d (params.defaults "pocket-tunnel.compute"))
+    (for k (pocket-tunnel-fields)
+      (state-set (str-concat job ".params." k) (str (get-attr d k)))))
+  ; JOB.params.* seeded from the table the first time.
+  (defun pocket-tunnel-seed (job)
+    (set v (state-get (str-concat job ".params.cocone_phi")))
+    (if (or (is-null v) (= v "")) (pocket-tunnel-defaults job) #f))
+  ; Start a run on data.SOURCE.ITEM with JOB.params: its keys under JOB, its pid returned.
+  (defun pocket-tunnel-run (job source item)
+    (pocket-tunnel-seed job)
+    (set p (dict))
+    (for k (pocket-tunnel-fields)
+      (set-attr p k (state-get (str-concat job ".params." k))))
+    (pocket-tunnel.compute-start (str-concat "data." source "." item) p job))
+  ; One feature as a line: "1. tunnel, 2 mouths, volume 312.25".
+  (defun pocket-tunnel-feature (f)
+    (set m (get-attr f "mouths"))
+    (str-concat (str (+ 1 (get-attr f "shown"))) ". " (get-attr f "kind") ", " (str m)
+                (if (= m 1) " mouth" " mouths") ", volume "
+                (str (/ (math.round (* 100 (get-attr f "volume"))) 100.0))))
+  ; From on_tick: once the run JOB last started is done, its facets as RESULT's output `pockets`
+  ; and its counts under JOB.info.* (info.features: the shown features, a line each, in the order
+  ; the surface shows them). JOB.stored names the last run taken in.
+  (defun pocket-tunnel-step (job result)
+    (pocket-tunnel-seed job)
+    (set pid (state-get (str-concat job ".pid")))
+    (if (and (not (is-null pid)) (!= pid "")
+             (= (state-get (str-concat job ".busy")) "0")
+             (!= pid (state-get (str-concat job ".stored"))))
+      (begin
+        (state-set (str-concat job ".stored") pid)
+        (set r (state-data-get (str-concat job ".result")))
+        (if r
+          (begin
+            (data-put result "pockets" (get-attr r "surface"))
+            (for k (list "pockets" "tunnels" "voids" "shown" "triangles" "points")
+              (state-set (str-concat job ".info." k) (str (get-attr r k))))
+            (set shown (list))
+            (for f (get-attr r "features")
+              (if (>= (get-attr f "shown") 0) (append shown f) #f))
+            (set lines "")
+            (for rank (range (length shown))
+              (for f shown
+                (if (= (get-attr f "shown") rank)
+                  (set lines (if (= lines "") (pocket-tunnel-feature f)
+                                 (str-concat lines "\n" (pocket-tunnel-feature f))))
+                  #f)))
+            (state-set (str-concat job ".info.features") lines)
+            (set w "")
+            (for line (get-attr r "warnings")
+              (set w (if (= w "") line (str-concat w "; " line))))
+            (state-set (str-concat job ".info.warnings") w))
+          #f))
+      #f))
+
+units:
+  pocket_tunnel:
+    args: { source: surface, item: geometry, result: surface, job: pocket_tunnel, title: Pockets and tunnels, id: pocket_tunnel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - text: "surface"
+        bind: data.{source}.status
+        tooltip: "the dataset the surface comes from (data.{source}.{item}): ready once the app has it"
+      - text: "status"
+        bind: "{job}.status"
+      - progress: progress
+        bind: "{job}.progress"
+        hi: 100
+        overlay: "{job}.phase"
+      - text: "tunnels"
+        bind: "{job}.info.tunnels"
+        tooltip: "clusters outside the surface with two or more mouths"
+      - text: "pockets"
+        bind: "{job}.info.pockets"
+        tooltip: "clusters outside the surface with one mouth"
+      - text: "voids"
+        bind: "{job}.info.voids"
+        tooltip: "clusters outside the surface with no mouth: cavities the outside cannot reach"
+      - text: "shown"
+        bind: "{job}.info.shown"
+        tooltip: "the features the surface shows: the largest Tunnels tunnels and voids, then the largest Pockets pockets"
+      - text: "features"
+        bind: "{job}.info.features"
+        tooltip: "the shown features, in the order shown, with their mouths and volumes"
+      - text: "triangles"
+        bind: "{job}.info.triangles"
+      - text: "points"
+        bind: "{job}.info.points"
+        tooltip: "the distinct points of the surface read"
+      - text: "warnings"
+        bind: "{job}.info.warnings"
+      - separator
+      - include: pocket_tunnel_params
+        args: { keys: "{job}.params" }
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Run
+            on: (pocket-tunnel-run "{job}" "{source}" "{item}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the pockets, tunnels and voids of the surface, with these parameters, as a job beside the frame"
+          - button: Stop
+            on: (job.cancel (int (state-get "{job}.pid")))
+            enabled_when: (= (state-get "{job}.stoppable") "1")
+            tooltip: "end the run at its next step; the features from the last run stay"
+          - button: Defaults
+            on: (pocket-tunnel-defaults "{job}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the parameters' defaults (VolumeRover2's dialog's and the legacy library's)"

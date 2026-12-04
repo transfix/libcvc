@@ -31,8 +31,10 @@ set(INCLUDE_FILES
   ../../inc/cvc/geometry/skeleton_intrinsics.h
   ../../inc/cvc/geometry/pocket_tunnel.h
   ../../inc/cvc/geometry/pocket_tunnel_params.h
+  ../../inc/cvc/geometry/pocket_tunnel_intrinsics.h
   ../../inc/cvc/geometry/secondary_structures.h
   ../../inc/cvc/geometry/secondary_structures_params.h
+  ../../inc/cvc/geometry/secondary_structures_intrinsics.h
   ../../inc/cvc/geometry/tight_cocone.h
   ../../inc/cvc/geometry/tight_cocone_params.h
   ../../inc/cvc/geometry/tight_cocone_intrinsics.h
@@ -367,9 +369,11 @@ set(SOURCE_FILES
   geometry/skeleton/skeleton.cpp
   geometry/skeleton/skeleton_intrinsics.cpp
   geometry/pocket_tunnel/pocket_tunnel.cpp
+  geometry/pocket_tunnel/pocket_tunnel_intrinsics.cpp
   geometry/secondary/secondary_axis.cpp
   geometry/secondary/secondary_select.cpp
   geometry/secondary/secondary_structures.cpp
+  geometry/secondary/secondary_structures_intrinsics.cpp
   geometry/tight_cocone/tight_cocone.cpp
   geometry/tight_cocone/tight_cocone_intrinsics.cpp
   geometry/tiler/tile_contours.cpp

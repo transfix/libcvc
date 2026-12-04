@@ -1,0 +1,22 @@
+# component_run.ari — secondary_structures_intrinsics_test's document: the secondary_structures
+# component (cvc://components/mesh/secondary_structures.ari) over a dataset the app makes (the
+# test's generator, the committed `helices_and_sheet` input of tools/volrover-goldens), its job
+# under `ss`. The test clicks Run once the surface is ready, then Select after changing the helix
+# count; on_tick puts the parts in the dataset as its outputs `helices`, `sheets` and `skeleton`.
+
+meta:
+  name: secondary structures component test
+  min_libcvc: 4.0.0
+
+import:
+  - cvc://components/mesh/secondary_structures.ari
+
+data:
+  surface:
+    generate: secondary_structures_test_case
+
+on_tick: (secondary-structures-step "ss" "surface")
+
+windows:
+  - include: secondary_structures
+    args: { job: ss, title: Structures }
