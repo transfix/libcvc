@@ -2740,11 +2740,11 @@ jobs:
   # state_exec_router_test (a group-0 parent and its spawn-group child, pool.kill_owner during
   # spawns: RT-2, KO-4; pool.kill_owner's owner gate), exec_pool_test (spawn sets: placement, the
   # three drives, the ended ring, retire, a place racing the teardown, a posted child the only
-  # owner of its args), ariadne_runtime_test (a teardown with children in four spawn groups: IS-10; a
-  # document's spawn set, its moves, Quit and teardown) and test_pycvc_exec_pool.py (a pooled
-  # Exec's spawn set: AR-6), which every leg runs already. SAN_BENCH runs mt.isolated_spawn at t=4
-  # k=8: a parent's spawn-isolated children in a set of four groups, pumped by up to three workers
-  # and the caller, reporting to it by message through the router. Its cases and
+  # owner of its args), ariadne_runtime_test (a teardown with children in four spawn groups:
+  # IS-10; a document's spawn set, its moves, Quit and teardown) and test_pycvc_exec_pool.py (a
+  # pooled Exec's spawn set: AR-6), which every leg runs already. SAN_BENCH runs mt.isolated_spawn
+  # at t=4 k=8: a parent's spawn-isolated children in a set of four groups, pumped by up to three
+  # workers and the caller, reporting to it by message through the router. Its cases and
   # mt.isolated_spawn's point are required in all three legs: SAN_REQUIRED_S3B, appended as
   # SAN_REQUIRED_S1A is.
   sanitizers:
