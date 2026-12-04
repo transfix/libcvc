@@ -308,11 +308,13 @@ if(CVC_ENABLE_COVERAGE)
     # Plain counter updates, not atomic ones. GCC's driver makes them atomic (a lock add per block)
     # whenever -pthread is on a compile line, and -fopenmp brings -pthread to nearly every source
     # here. Atomic counters stall when threads write the same cache lines, and how much depends on
-    # where the link puts each object's counters: the same machine code ran the debug tests 1.0x
-    # to 3x slower from one tree to the next, enough to fail ctest's 300 s limit (SH15,
-    # transfix/libcvc#1677; with this flag that tree ran at master's speed). Plain updates can only
-    # undercount code several threads run at once, and lcov's capture already ignores the negative
-    # counts that can leave. GCC only: it is GCC's driver that picks atomic updates for -pthread.
+    # where the link puts each object's counters, so the same machine code ran the debug tests at
+    # different speeds from one tree to the next: SH15 (transfix/libcvc#1677) took 13,400-15,600 s
+    # of ctest against master's 5,128 (median test 3x slower), and cvcgl_ari_golden failed its
+    # 300 s limit; with this flag the same tree took 4,901 s. A plain update can lose an increment
+    # when threads run the same block at once, so counts can only come out low: a rare line may
+    # read 0, and lcov's capture already ignores the negative counts that can leave.
+    # GCC only: it is GCC's driver that picks atomic updates for -pthread.
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       string(APPEND COVERAGE_COMPILE_FLAGS " -fprofile-update=single")
     endif()
