@@ -2739,8 +2739,8 @@ jobs:
   # process's calls served by the group holding it, and the movable rule: IS-8, MV-1),
   # state_exec_router_test (a group-0 parent and its spawn-group child, pool.kill_owner during
   # spawns: RT-2, KO-4; pool.kill_owner's owner gate), exec_pool_test (spawn sets: placement, the
-  # three drives, the ended ring, retire, a place racing the teardown, an attached group's
-  # teardown), ariadne_runtime_test (a teardown with children in four spawn groups: IS-10; a
+  # three drives, the ended ring, retire, a place racing the teardown, a posted child the only
+  # owner of its args), ariadne_runtime_test (a teardown with children in four spawn groups: IS-10; a
   # document's spawn set, its moves, Quit and teardown) and test_pycvc_exec_pool.py (a pooled
   # Exec's spawn set: AR-6), which every leg runs already. SAN_BENCH runs mt.isolated_spawn at t=4
   # k=8: a parent's spawn-isolated children in a set of four groups, pumped by up to three workers
@@ -3465,6 +3465,7 @@ jobs:
         state_exec_groups_test: OK ] Groups.S3bI_InspectOfAPidPublishedElsewhere
         state_exec_groups_test: OK ] Groups.S3bI_AHostProxiedWrapperFollowsThePumpingGroup
         state_exec_groups_test: OK ] Groups.S3bI_TheVerifyHookWalksMovableProcesses
+        state_exec_groups_test: OK ] Groups.S3bI_AFallbackChildOfANoEnvContextGetsItsArgs
         state_exec_moves_test: OK ] Moves.IS08_MovedCallsAreServedByTheTarget
         state_exec_moves_test: OK ] Moves.MV01_MovableOnlyWithoutAHook
         state_exec_router_test: OK ] Router.RT02_AGroupZeroParentMeetsItsChild
@@ -3485,7 +3486,7 @@ jobs:
         exec_pool_test: OK ] SpawnSet.TwoSetsMadeAtOnceForOneOwnerLeaveOne
         exec_pool_test: OK ] SpawnSet.APlaceRacingTheTeardownIsPlacedAndEndedOrRefused
         exec_pool_test: OK ] SpawnSet.RefusalsLeaveNothingWritten
-        exec_pool_test: OK ] ExecGroupTeardown.AnAttachedGroupLeavesItsPoolBeforeTheKills
+        exec_pool_test: OK ] SpawnSet.ThePostLeavesTheChildTheOnlyOwnerOfItsArgs
         ariadne_runtime_test: OK ] SpawnContext.IS10_TeardownWithChildrenInFourSpawnGroups
         ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_NoSpawnSetRunsTheChildInTheDocumentsGroup
         ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_ASpawnSetRunsTheChildrenAndTheSweepReapsThem
@@ -3497,10 +3498,13 @@ jobs:
         ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_IdleCountsTheSpawnGroups
         ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_QuitStopsAChildInASpawnGroup
         ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_ClosingAMountStopsItsChildInASpawnGroup
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_QuitKillsAChildStillQueuedAtItsSpawnGroup
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_ClosingAMountKillsAChildStillQueuedAtItsSpawnGroup
         test_pycvc_exec_pool.py: ok: test_s3by_isolated_children_run_in_the_spawn_groups
         test_pycvc_exec_pool.py: ok: test_s3by_busy_children_keep_their_parent_alive
         test_pycvc_exec_pool.py: ok: test_s3by_registered_functions_in_an_isolated_child
         test_pycvc_exec_pool.py: ok: test_s3by_close_from_an_isolated_child_raises
+        test_pycvc_exec_pool.py: ok: test_s3by_ended_children_are_reaped
         test_pycvc_exec_pool.py: ok: test_ar06_isolated_children
         mt.isolated_spawn: t=4 k=8 fib=14 spawn=isolated
       # ^ SAN_REQUIRED_S3B ends here (no comment line inside it).
