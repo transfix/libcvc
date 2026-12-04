@@ -1251,8 +1251,12 @@ same results, and the first such spawn of each scheduler is logged.
   reach the parent only when the parent's group is the home of that chroot (a channel prefix
   covering it) or the parent runs in group 0.
 - `spawn(script, opts, args)`: the host's own child, placed the same way, chrooted at
-  `opts.root_path`, with `args` (nil: none) copied. `ended(pid)`: the row of one of its last 1024
-  ended children (`inspect` reads it too). `owner()`, `closed()`.
+  `opts.root_path`, with `args` (nil: none) copied. A group's drain applies every spawn entry
+  queued at it, uncapped and outside the pump's budget, so a host that calls `spawn` from threads
+  of its own while the groups are driven paces itself. `ended(pid)`: the row of one of its last
+  1024 ended children (`inspect` reads it too). `owner()`, `closed()`.
+- The set reaps nothing: an ended child stays in its group's table, with its env, until the host
+  reaps it between pumps (Ariadne's sweep and pycvc's batch do) or the set goes.
 - `~spawn_set()`, on the host thread, outside a pump of its groups: closes the set (a spawn then
   raises `RuntimeError`), waits for the placements in flight, unregisters it, stops driving its
   groups, and destroys them, each killing and reaping its children. It kills nothing of the owner

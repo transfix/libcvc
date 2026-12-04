@@ -3712,9 +3712,10 @@ Each reads and writes one node with no other write between: not another program,
 | `(get-priority [pid])` | `{base effective floor policy}`, or nil |
 
 - A program sees and controls only its document's processes, its mounts' included.
-- `spawn-isolated`'s `args` is copied as `state-data-set` copies a value: a closure, a native, a
-  generator or a future anywhere in it is a `RuntimeError`, and no process starts. Without `args`
-  the child has no `args` binding. Its frame budget is its own, outside its mount's. Where the
+- `spawn-isolated`'s `args` is copied as `state-data-set` copies a value: a closure, a native
+  function, a generator, a future, a lock form or an instance of a class (other than a built-in
+  exception class), at any depth, is a `RuntimeError`, and no process starts. Without `args` the
+  child has no `args` binding. Its frame budget is its own, outside its mount's. Where the
   host gives the document spawn groups ([ARIADNE.md](ARIADNE.md) 2.5) it runs in one of them,
   possibly on another thread, and has no document resources there (its `stream-open` and
   `raster-open` fail); elsewhere it runs beside its parent. The parent and the child exchange

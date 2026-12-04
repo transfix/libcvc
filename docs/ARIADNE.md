@@ -522,8 +522,10 @@ and moves the document. `Runtime::spawn_groups()` lists them.
 - **Not a mount's budget.** A child has a frame account of its own: a `mounts:` entry's budget does
   not extend to the isolated children its programs spawn, and `measure_mounts` does not count
   them. A mount's other processes stay in the document's group, as before.
-- **Quit and closing a mount.** An application's Quit (`quit_app`), and closing its mount
-  (`close_mount`, which quits it), kill its spawn-isolated children in the spawn groups too.
+- **Quit, Restart and closing a mount.** An application's Quit (`quit_app`), its Restart, and
+  closing its mount (`close_mount`, which quits it), kill its spawn-isolated children in the spawn
+  groups too, a child the spawn groups have not made yet included: Quit first has each spawn group
+  make the children queued for it, then kills by scope.
 - **No streams.** A child in a spawn group has no document scope, so its `(stream-open)` and
   `(raster-open)` are refused ("no document scope"); a spawn group owns no stream, and a move has
   none of them to re-point. Open streams from an action or a resident.

@@ -3165,10 +3165,15 @@ and 9.1).
     spawn-group child runs in that spawn group. The sweep (`sweep_document`) reaps finished
     children on each spawn group's scheduler (`reap_spawned`), and `pump_frame`'s fallback lists
     the spawn groups, so a host that calls `drain()` alone pumps them too.
-  - **Quit and close_mount.** `quit_app`'s kill by scope walks the spawn groups too, so an
-    application's Quit, or closing its mount (`close_mount` quits it), kills its spawn-isolated
-    children there. `measure_mounts` does not count them: a mount's budget does not extend to its
-    isolated children, which have accounts of their own (S3-Q4).
+  - **Quit, close_mount and Restart.** `quit_app` (which `close_mount` and `restart_app` call)
+    first applies each spawn group's queued spawn entries, on the host thread under the group's
+    token, between frames, so a child whose entry was still queued exists; then its kill by scope
+    walks the spawn groups too. So an application's Quit, Restart, or closing its mount kills its
+    spawn-isolated children there, a child still queued at Quit included (R3b F1: frame groups are
+    pumped once a frame, so an entry posted after its group's pump waits for the next frame, and
+    the gate cannot help, since every mount shares the Runtime's owner). `measure_mounts` does not
+    count them: a mount's budget does not extend to its isolated children, which have accounts of
+    their own (S3-Q4).
   - **A move** (`move_out`, a placement change): `pool.kill_owner(owner)` first (a
     `std::logic_error` inside a pump is logged, and the per-group kills do it), then kills and
     reaps on every scheduler, the spawn groups' included; the set is retired at once
@@ -3353,7 +3358,9 @@ and 9.1).
   - **Spawn groups are pumped only while their `Exec` runs a program** in the batch, as its own
     group is: a child still running when its parent's program ends waits, unpumped, until that
     `Exec` runs another program, or `close()` kills it, as a plain child left in the pooled group
-    does. Ended children stay in their groups' tables until `close()`.
+    does. `run_batch` reaps the spawn groups' ended children between rounds, on the batch's
+    thread, so a long-lived `ExecPool` keeps no ended child's env (R3a F4; the set reaps nothing
+    itself, 4.15); `inspect` of one still reads the set's ring.
   - `close()`, from a function or async function a spawn group's child calls, raises, as from the
     batch's own functions (a child on a worker would otherwise wait for its own batch).
   - **A plain `Exec`** falls back (S3-Q4): its scheduler is outside the app's routing and its owner
@@ -3622,6 +3629,15 @@ arguments raise, and `script`, `name` and `priority` are read as `spawn`'s.
   left, the next group tried with the same entry. With no group left, or the set closed (its
   teardown began), `RuntimeError`, and no directory entry or entry is left behind. `place` runs on
   the parent's thread, from a step in any group, and never blocks on another group.
+
+  `place` enters the owner's gate (step 2) before the host's spawn context runs (step 3), so a
+  context slower than `pool.kill_owner`'s 10 s bound (4.5) makes its child after that call has
+  returned. One drain applies every spawn entry queued at a group, uncapped and not charged to the
+  pump's budget, so a host that places from threads of its own (`spawn_set::spawn`, or `place`
+  through the registry) while the set's groups are driven paces itself: a DSL parent is paced by
+  its own step budget, and Ariadne and pycvc place only from their programs. Backpressure for
+  spawn entries (a cap, which would let `spawn-isolated` raise under load) is an open item, for
+  S3c or Stage 4.
 - **The child's context:** the set's `context` when it has one (pycvc's); else the parent's
   `spawn_context` on the view (Ariadne's `spawn_child`, which so keeps the child's notify scope and
   grants with no edit to the six functions); else `make_spawn_context()`'s default, made once per
@@ -3661,12 +3677,15 @@ arguments raise, and `script`, `name` and `priority` are read as `spawn`'s.
 - **`inspect`** of a pid the caller's table lacks, for an owned caller: a live process of its owner
   in another group, as that group last published it (`exec_router::info`); else an ended child of
   its owner's set, from the set's ring (status only); else nil, as for an unowned caller (SI-3).
-- **The set's other rules** (4.12): the ended ring keeps the last 1024 ended children; the set's
-  teardown kills only its own groups' processes (S3b.0b), so a host that needs every process of
-  its owner gone calls `pool.kill_owner` first (4.5); `options::host_family` puts the set's groups
-  in the host's family (S3b.0c, 4.9); `retire()` unregisters and undrives a set now and destroys
-  its groups later (S3b.0d). The verify pump hook walks each movable child every 1000th pump of
-  its group (4.3).
+- **The set's other rules** (4.12): the ended ring keeps the last 1024 ended children. The set
+  reaps nothing: an ended child stays in its group's table, with its context and env, until the
+  host reaps it between pumps (Ariadne's sweep, `reap_spawned`, each frame; pycvc's `run_batch`
+  between rounds) or the set's teardown destroys its groups; `inspect` of a reaped child still
+  reads the ring. The set's teardown kills only its own groups' processes (S3b.0b), so a host
+  that needs every process of its owner gone calls `pool.kill_owner` first (4.5);
+  `options::host_family` puts the set's groups in the host's family (S3b.0c, 4.9); `retire()`
+  unregisters and undrives a set now and destroys its groups later (S3b.0d). The verify pump hook
+  walks each movable child every 1000th pump of its group (4.3).
 
 **Moving a process between groups** (Stage 3; the move core is built in S3a, transfix/libcvc#1679,
 S3-Q6, S3-Q7, S3-Q10; its rules are the comment above `class async_scheduler` in
@@ -4580,9 +4599,14 @@ same results and step counts as with one (SI-1), and with no spawn set, no actio
 prefix registered the router is never consulted (RT-1). Plain `spawn`, `fork` and every existing
 path keep their behaviour, with these changes:
 - **`make_spawn_context`'s default base is frozen** (S3-Q4): the one default environment a
-  callback made without a base shares among its children. A child that `set`s a name the base
-  binds (a builtin's) now shadows it in its own env, where it used to rebind it in the base its
-  siblings share. Callers that pass a base of their own are unchanged.
+  callback made without a base shares among its children. Nothing changes for a DSL program: its
+  `set` and `defun` bind in its own scope, before S3b and after (`step_set_value` binds in the
+  frame's env), so a child's `(set + -)` never reached its siblings. What the freeze changes: the
+  isolation walk skips the frozen base (`env_edge`, 4.3), which is what lets those children be
+  movable (WK-1, WK-2, MV-1); a C++ or pycvc `environment::set_existing` on a child's env of a
+  name the base binds now shadows it in the child's env instead of writing it into the base; and
+  a write into the base itself (`set`, `set_existing`) now throws `std::logic_error`. Callers
+  that pass a base of their own are unchanged.
 - **A pooled `Exec`'s programs carry its owner tag** (S3-Q13): `run_all`'s have since S2b
   (S2-Q7), and the new `ExecPool.run` goes through the same batch. S3.md counted "a pooled
   `Exec.run`" here, but a pooled `Exec`'s own `run()` has no caller, so nothing that ran before
