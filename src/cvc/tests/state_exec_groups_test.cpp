@@ -22,6 +22,7 @@
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/exec_group.h>
 #include <cvc/state/state_exec/exec_router.h>
+#include <cvc/state/state_exec/group_scheduler_ref.h>
 #include <cvc/state/state_exec/heap.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/parser.h>
@@ -2964,6 +2965,74 @@ TEST(Groups, S3bI_InspectOfAPidPublishedElsewhere) {
   EXPECT_NE(ended.find("\"steps\": 12"), std::string::npos) << ended;
   EXPECT_EQ(other, "nil");
   EXPECT_EQ(s3bi_run(a, "(inspect 777777)"), "nil") << "the set is gone";
+}
+
+// A TSan build, where the verify pump hook walks whatever CVC_EXEC_VERIFY says (S3-Q15).
+#if defined(__SANITIZE_THREAD__)
+constexpr bool kS3bITsan = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+constexpr bool kS3bITsan = true;
+#else
+constexpr bool kS3bITsan = false;
+#endif
+#else
+constexpr bool kS3bITsan = false;
+#endif
+
+// The verify pump hook (S3-Q15): with CVC_EXEC_VERIFY set when the group is made, every 1000th
+// pump walks each movable process on its own. 2000 pumps of two movable processes (made movable by
+// make_movable) are four walks; the one whose env a host gave a list another process also holds
+// is refused at each (counted, not asserted), the other is isolated. A group made with the
+// variable unset walks nothing, unless the build walks anyway (debug: its schedulers verify; TSan).
+TEST(Groups, S3bI_TheVerifyHookWalksMovableProcesses) {
+  s2a_app w(0, 1000);
+  struct outcome {
+    detail::verify_walk_counts_result counts;
+    bool verifies = false;
+  };
+  const auto run = [&w](const char *name, const char *verify) {
+    outcome o;
+    scoped_env_var v("CVC_EXEC_VERIFY", verify);
+    s2a_group gw(w.app, w.tree, name);
+    o.verifies = gw.sched().verifies_pump_owner();
+    const value_t list = make_list({value_t(int64_t(1))});
+    const auto movable = [&](bool share) {
+      spawn_setup setup = make_spawn_context()(gw.ictx);
+      if (share)
+        setup.env->set("shared", list);
+      execute_options opts; // goes before the pumps: the process alone holds its env and context
+      opts.rebind = make_movable(setup, gw.g());
+      opts.env = std::move(setup.env);
+      opts.keep_alive = std::move(setup.context);
+      opts.max_time = kProcessCeiling;
+      gw.g().execute(std::string("(begin (msg-recv \"never\") 1)"), opts);
+    };
+    movable(false);
+    movable(true);
+    {
+      execute_options other; // not movable, holding the same list
+      other.env = environment::extend(gw.env);
+      other.env->set("held", list);
+      other.max_time = kProcessCeiling;
+      gw.g().execute(std::string("(begin (msg-recv \"never\") held)"), other);
+    }
+    for (int i = 0; i < 2000; ++i)
+      gw.g().pump(steps_only(100));
+    o.counts = detail::verify_walk_counts(gw.g());
+    return o;
+  };
+  const outcome on = run("s3bi-verify", "1");
+  EXPECT_TRUE(on.verifies);
+  EXPECT_EQ(on.counts.walks, 4u);
+  EXPECT_EQ(on.counts.refusals, 2u);
+  const outcome off = run("s3bi-noverify", nullptr);
+  if (off.verifies || kS3bITsan) {
+    EXPECT_EQ(off.counts.walks, 4u) << "this build walks with the variable unset";
+  } else {
+    EXPECT_EQ(off.counts.walks, 0u) << "the hook walked with CVC_EXEC_VERIFY unset";
+    EXPECT_EQ(off.counts.refusals, 0u);
+  }
 }
 
 // --- S3b: isolated spawns (S3.md 4) ---

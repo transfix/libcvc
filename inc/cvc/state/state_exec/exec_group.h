@@ -138,6 +138,15 @@ struct group_pool_link {
 /// The groups alive that were built with `app` (~app asserts in debug builds that none is): a
 /// count the app keeps, as it does each group's creation order.
 std::size_t live_groups(cvc::app &app) noexcept;
+
+/// For tests only (S3-Q15): what the verify pump hook did on a group so far: the movable
+/// processes it walked (every 1000th pump, while its scheduler verifies or in a TSan build), and
+/// the walks that found one not isolated. Read where nothing pumps the group.
+struct verify_walk_counts_result {
+  std::uint64_t walks = 0;
+  std::uint64_t refusals = 0;
+};
+verify_walk_counts_result verify_walk_counts(const exec_group &group) noexcept;
 } // namespace detail
 
 /// Where a group may be pumped: `any` thread of the pool, or only the `host` thread (the caller
@@ -326,6 +335,7 @@ public:
 private:
   struct impl;
   std::unique_ptr<impl> impl_;
+  friend detail::verify_walk_counts_result detail::verify_walk_counts(const exec_group &) noexcept;
 
 public:
   /// The pools' record of this group (exec_pool.cpp); not for hosts.
