@@ -305,6 +305,17 @@ if(CVC_ENABLE_COVERAGE)
     
     # Add coverage flags to all targets
     set(COVERAGE_COMPILE_FLAGS "--coverage -fprofile-arcs -ftest-coverage")
+    # Plain counter updates, not atomic ones. GCC's driver makes them atomic (a lock add per block)
+    # whenever -pthread is on a compile line, and -fopenmp brings -pthread to nearly every source
+    # here. Atomic counters stall when threads write the same cache lines, and how much depends on
+    # where the link puts each object's counters: the same machine code ran the debug tests 1.0x
+    # to 3x slower from one tree to the next, enough to fail ctest's 300 s limit (SH15,
+    # transfix/libcvc#1677; with this flag that tree ran at master's speed). Plain updates can only
+    # undercount code several threads run at once, and lcov's capture already ignores the negative
+    # counts that can leave. GCC only: it is GCC's driver that picks atomic updates for -pthread.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      string(APPEND COVERAGE_COMPILE_FLAGS " -fprofile-update=single")
+    endif()
     set(COVERAGE_LINK_FLAGS "--coverage")
     
     # Apply to C and C++ compilation
