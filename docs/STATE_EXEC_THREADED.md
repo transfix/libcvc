@@ -7,9 +7,9 @@ pump per frame, isolated documents, providers and posts on the caller's group, t
 own host, the teardown reap, the subscriber audit). Stage S, runs of several steps a pick, is built
 (`perf/threaded-ss`). Stage 2 ships in three parts (`threaded-impl/S2.md`, S2-Q1): S2a, the
 continuous pool (attached groups pumped whenever they have work, the split kernel pools and the
-long-step monitor), is built in `perf/threaded-s2a`; S2b, the router and process control across
-groups (channel homes, one ordered ingress, the pid directory, published info, the owner rule and
-`pool.kill_owner`), is built in `perf/threaded-s2b`; S2c (priority across groups, merged `ps` and
+long-step monitor), is on master (transfix/libcvc#1404); S2b, the router and process control
+across groups (channel homes, one ordered ingress, the pid directory, published info, the owner
+rule and `pool.kill_owner`), is on master (#1524); S2c (priority across groups, merged `ps` and
 `inspect`, the weights, the coordinator) is not. Section 9.2 records the S2 decisions. Stage 3
 ships in four parts (`threaded-impl/S3.md`, S3-Q1, which records its decisions S3-Q1 to S3-Q16):
 S3a, the move core (the isolation walk, a live process's detach and its insert at its pid's place,
@@ -4592,8 +4592,10 @@ path keep their behaviour, with these changes:
   priority, uid, scope, steps, parent pid, locks held, effective priority, floor and what it waits
   on), and an ended child of its owner's spawn set the set's row; it gave nil. This reaches any
   process of the owner, a document's in group 0 or an action group included, not only isolated
-  children. Unowned callers, and a sandboxed program (whose wrapper answers nil for a pid its own
-  scheduler lacks), are unchanged.
+  children, whether or not any spawn set exists. Unowned callers, and a sandboxed program (whose
+  wrapper answers nil for a pid its own scheduler lacks), are unchanged. S3.md section 8's list of
+  always-on changes does not name this one; S3-Q4 asks for it for isolated children
+  (`Groups.S3bI_InspectOfAPidPublishedElsewhere`, `Groups.SI03_InspectOfAnIsolatedChild`).
 - **Costs, not behaviour:** the foreign-future check reads `resolved()`, a virtual call; the
   verify pump hook (4.3) counts pumps and lists the movable processes every 1000th pump in a debug
   build, under `CVC_EXEC_VERIFY` and in TSan builds, and costs one test of a bool otherwise. The
