@@ -384,7 +384,11 @@ A program's top-level definitions persist from one `run()` to the next. A child 
 spawns (`(spawn "...")`) sees the intrinsics and every function registered with
 `register_fn`, `register_async_fn` or `register_async_coro`, but not the parent's
 definitions. Registered functions live in a scope under the programs' own, so a
-program that rebinds a registered name shadows it.
+program that rebinds a registered name shadows it. A plain `Exec` has no spawn set, so a
+`(spawn-isolated script [name] [priority] [args])` child runs in its own scheduler, with a copy
+of `args` bound as `args` and the same scope a spawned child gets, and the first one prints a line
+on stderr ("spawn-isolated: no spawn set for ..."); an `ExecPool` gives them groups of their own
+(`spawn_groups`, below).
 
 ### Scheduling policy, priorities and threads
 
@@ -549,7 +553,7 @@ Contract tests: `test_pycvc_exec.py`, `test_pycvc_state_exec.py`,
 ### Many programs at once: `ExecPool`
 
 `pycvc.ExecPool(app, threads=None, size=None, prefix="exec_pool", fresh_env=False,
-idle_timeout=60.0)` runs batches of programs on the app's pool of execution groups
+idle_timeout=60.0, spawn_groups=0)` runs batches of programs on the app's pool of execution groups
 (`docs/STATE_EXEC_THREADED.md` 4.1, 4.12). The app has one pool, sized by whoever builds it
 first: `threads` (workers besides the calling thread), else the tree's `state_exec.threads`; a
 later different request keeps the built size and logs a warning, and `pool.threads` is the real
@@ -569,6 +573,8 @@ pool.run_all([f"(score {i})" for i in range(64)])   # ['...', ...], in program o
 pool.close()
 ```
 
+- `run(program)` runs one program on pooled `Exec` 0, as `run_all([program])` runs it, and
+  returns its result; its errors read as `run_all`'s (`"pycvc.ExecPool.run_all: ..."`).
 - `run_all(programs)` takes a list of `str` and returns their results in program order, rendered
   as `Exec.run` renders them. Program `i` runs on pooled `Exec` `i % size`, each pooled `Exec`'s
   programs one at a time and in order; the groups are pumped together in fork-join rounds, on the
@@ -588,12 +594,12 @@ pool.close()
   lost).
 - `run_all` releases the GIL for the whole batch: pure-DSL programs run in parallel, and a
   registered Python function takes the GIL for its call, so such calls serialize on it.
-- One call at a time: `run_all`, `register_fn` or `register_async_fn` while another is in progress
-  (on another thread, or from a function the batch calls) raises `RuntimeError`.
+- One call at a time: `run`, `run_all`, `register_fn` or `register_async_fn` while another is in
+  progress (on another thread, or from a function the batch calls) raises `RuntimeError`.
 - `close()` kills what a batch on another thread still runs (that `run_all` raises `the pool was
   closed`), waits for it with the GIL released, and destroys the pooled `Exec`s. It is idempotent;
   afterwards the calls raise `RuntimeError("... the pool is closed")`. From a function its own batch
-  calls it raises instead.
+  calls (a spawn group's child's function or async function included) it raises instead.
 - Without threads (the Emscripten pycvc), or at `threads=0`, every group is pumped on the calling
   thread, in creation order.
 - **Owners.** Pooled `Exec` `i`'s programs run with the owner tag `"pycvc:<prefix>.<i>"`, which
@@ -622,6 +628,42 @@ pool.close()
   (a `pycvc.process_status`), `base_priority`, `effective_priority`, `floor`, `locks_held` (the
   absolute keys), `waits_on`, `steps`, `run_seconds` and `memory` (the last three may lag up to
   100 ms). `None` for a pid in no group of the app, or one not published since it was made.
+- **Isolated children: `spawn_groups`** (`None` or an int, 0 or more; `None` is 0; anything else
+  raises `ValueError`; `docs/STATE_EXEC_THREADED.md` 4.12, 4.15). With `spawn_groups=k` above 0
+  each pooled `Exec` gets a spawn set of k execution groups of its own, so `size` pooled `Exec`s
+  make `size` x k groups, made with the pool and destroyed by `close()`. A pooled program's
+  `(spawn-isolated script [name] [priority] [args])` children run in its own `Exec`'s spawn
+  groups, the one with the fewest live processes first, pumped with that `Exec`'s group while it
+  runs a program, on the pool's workers and the calling thread:
+  - Each child gets a fresh scope over the frozen builtins: the intrinsics and the functions
+    registered on the pool (sync and async, one registered after the pool was made included), not
+    its parent's top-level definitions. `args` is copied in (a closure in it raises before
+    anything starts) and bound as `args`. Children are not moved between groups.
+  - Its channels resolve under its `Exec`'s chroot, whose group is their home, so parent and child
+    talk with `msg-send` and `msg-recv` on relative channels (payloads are strings, as always).
+  - `info(pid)` shows a live child's row (owner the `Exec`'s tag, `parent_pid` its parent);
+    `(inspect pid)` from the parent reads that row too, and once the child has ended, its status
+    from the set's record of its last 1024 ended children.
+  - A program waiting while its children are busy (runnable, a kernel in flight, a message or
+    result posted to them) is not killed at `idle_timeout`; a child parked with nothing pending (a
+    `msg-recv` nobody answers, a long `sleep`) does not keep its parent alive.
+  - Children still running when their parent's program ends wait, unpumped, until that pooled
+    `Exec` runs a program again; `close()` kills them. Ended children stay in their groups until
+    `close()`.
+  - With `spawn_groups=0` (the default), as in a plain `Exec`, a `spawn-isolated` child runs in the
+    caller's own scheduler with the same results, and the first one per scheduler is noted (the
+    app's log here, stderr in a plain `Exec`).
+
+```python
+pool = pycvc.ExecPool(app, threads=4, spawn_groups=4)
+pool.run("""(begin
+  (for i (range 8) (spawn-isolated "(msg-send \\"done\\" (str (* 2 (nth args 0))))" "kid" 0
+                                   (list i)))
+  (set total 0)
+  (for i (range 8) (set total (+ total (int (get-attr (msg-recv "done") "payload")))))
+  total)""")                                   # '56'
+pool.close()
+```
 
 **The GIL and `state_observer`.** A `pycvc.state_observer`'s slot takes the GIL on the thread that
 writes, which can be a pool worker. `run_all` and `AriApp.frame` release the GIL while workers
