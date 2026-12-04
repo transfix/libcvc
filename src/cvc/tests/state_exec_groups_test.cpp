@@ -2750,3 +2750,803 @@ TEST(Groups, ST03_GroupChurnWithKernelsInFlight) {
   if (handles0 >= 0 && handles1 >= 0)
     EXPECT_LE(handles1, handles0 + 64 + total / 50) << "handles grew with the groups";
 }
+
+// --- S3b: isolated spawns (S3.md 4) ---
+//
+// K's cases (S3b.7: IS-3, IS-4, IS-5, SI-1..SI-5, SS-1), written against S3b.0's declarations
+// (spawn_set.h's rules, detail/spawn_targets.h, intrinsics.h's Stage 3 parts) before S3b.1-S3b.4.
+// A parent runs in an exec_group whose channel prefix is its chroot (a document group's shape),
+// owned by its name; its owner's spawn set places its spawn-isolated children in the set's groups,
+// and they report by message on keys under the parent's chroot, which reach the parent's group.
+// Oracles are steps-only (pump_seconds infinite, async calls charged no CPU time). Cells that count
+// threads (IS-3, IS-5, SS-1) need workers (skipped without) and set
+// state_exec.locks.threading=shared; nothing asserts time.
+
+#include <cvc/core/spawn_set.h>
+#include <map>
+#include <numeric>
+
+namespace {
+
+// The ceiling on any wait of these cases (rule 7: a hang guard only).
+constexpr double kIsCeiling = 60.0;
+
+// An app whose exec_pool is built first: `threads` workers, deterministic or not, continuous pumps
+// of `pump_steps` steps and no time budget; an async call charged no CPU time; a shared lock
+// manager when it has workers.
+struct is_app {
+  cvc::app app;
+  cvc::exec_pool &pool;
+
+  explicit is_app(unsigned threads, bool deterministic = false, std::uint64_t pump_steps = 200)
+      : pool(build(app, threads, deterministic, pump_steps)) {}
+
+  static cvc::exec_pool &build(cvc::app &a, unsigned threads, bool deterministic,
+                               std::uint64_t pump_steps) {
+    a.root()("state_exec.defaults.limits.async_steps_per_cpu_ms").value(std::string("0"));
+    if (threads > 0)
+      a.root()("state_exec.locks.threading").value(std::string("shared"));
+    cvc::pool_options po;
+    po.threads = threads;
+    po.deterministic = deterministic;
+    po.pump_steps = pump_steps;
+    po.pump_seconds = kNoTimeLimit;
+    return a.exec_pool(po);
+  }
+};
+
+// `s` as a DSL string literal: a child's script inside its parent's program.
+std::string is_lit(const std::string &s) {
+  std::string out = "\"";
+  for (const char c : s) {
+    if (c == '\\' || c == '"')
+      out += '\\';
+    out += c;
+  }
+  return out + "\"";
+}
+
+// Where (where [label]) ran: the calling process, its thread, the group whose pump ran it
+// (exec_group::current), and the scheduler its context's sched resolves to.
+struct is_where {
+  struct call {
+    std::string label;
+    int pid = -1;
+    std::thread::id thread;
+    exec_group *group = nullptr;
+    const scheduler_base *resolved = nullptr;
+  };
+  std::mutex m;
+  std::vector<call> calls;
+
+  void note(call c) {
+    std::lock_guard<std::mutex> lock(m);
+    calls.push_back(std::move(c));
+  }
+  std::vector<call> get() {
+    std::lock_guard<std::mutex> lock(m);
+    return calls;
+  }
+};
+
+// Bind (where [label]) in `env` for the context `c` (a child's: a spawn context's after_register).
+// It captures the context by address and the recorder, nothing the registry tracks.
+void is_bind_where(const environment_ptr &env, const intrinsics_context *c,
+                   std::shared_ptr<is_where> rec) {
+  builtins::register_fn(env, "where", [c, rec](call_args a) -> value_t {
+    is_where::call w;
+    if (a.size() == 1)
+      if (const auto *s = std::get_if<std::string>(&a.span()[0].v))
+        w.label = *s;
+    w.thread = std::this_thread::get_id();
+    w.group = exec_group::current(a.context());
+    if (c->sched) {
+      w.pid = c->sched->current_pid();
+      w.resolved = &c->sched->resolved();
+    }
+    rec->note(std::move(w));
+    return nil_value();
+  });
+}
+
+// An after_register that binds (where) in each child's env. A child with it is not movable
+// (S3-Q5), which these cases don't need.
+std::function<void(const environment_ptr &, intrinsics_context &)>
+is_where_hook(std::shared_ptr<is_where> rec) {
+  return [rec](const environment_ptr &env, intrinsics_context &ictx) {
+    is_bind_where(env, &ictx, rec);
+  };
+}
+
+// A parent's group: an exec_group named `name`, owned by `owner`, chrooted at `name` and the home
+// of the keys under it (channel prefix `name`), so its isolated children's messages reach it; its
+// environment has the intrinsics (spawn_context `spawn_context`), (note-child pid), which records
+// the pid and returns it, and (note-refused message). The environment goes before the group, as
+// group_world's does.
+class is_parent {
+  std::mutex m_;
+  std::vector<int> children_;
+  std::vector<std::string> refused_;
+
+public:
+  intrinsics_context ictx;
+  environment_ptr env = builtins::make_default_environment();
+  std::unique_ptr<exec_group> group;
+
+  is_parent(
+      cvc::app &app, const std::string &name, const std::string &owner,
+      std::function<spawn_setup(const intrinsics_context &)> spawn_context = make_spawn_context()) {
+    exec_group::options o;
+    o.name = name;
+    o.owner = owner;
+    o.app = &app;
+    o.watch_root = &app.root();
+    o.channel_prefixes = {name};
+    group = std::make_unique<exec_group>(std::move(o));
+    ictx.sched = &group->sched();
+    ictx.proc = make_process();
+    ictx.proc->pid = 0;
+    apply_chroot(ictx, app.root(), name);
+    ictx.host = &group->host();
+    ictx.spawn_context = std::move(spawn_context);
+    register_intrinsics(env, &ictx);
+    builtins::register_fn(env, "note-child", [this](std::span<const value_t> a) -> value_t {
+      if (a.size() != 1)
+        return nil_value();
+      if (const auto *pid = std::get_if<int64_t>(&a[0].v)) {
+        std::lock_guard<std::mutex> lock(m_);
+        children_.push_back(static_cast<int>(*pid));
+      }
+      return a[0];
+    });
+    builtins::register_fn(env, "note-refused", [this](std::span<const value_t> a) -> value_t {
+      const auto *s = a.size() == 1 ? std::get_if<std::string>(&a[0].v) : nullptr;
+      std::lock_guard<std::mutex> lock(m_);
+      refused_.push_back(s ? *s : std::string());
+      return nil_value();
+    });
+  }
+  is_parent(const is_parent &) = delete;
+  is_parent &operator=(const is_parent &) = delete;
+  ~is_parent() { env.reset(); }
+
+  async_scheduler &sched() { return group->sched(); }
+  // Before the group is attached, or under its token.
+  int submit(const std::string &script) {
+    execute_options o;
+    o.env = environment::extend(env);
+    o.max_time = kProcessCeiling;
+    return group->execute(script, o);
+  }
+  std::vector<int> children() {
+    std::lock_guard<std::mutex> lock(m_);
+    return children_;
+  }
+  std::vector<std::string> refused() {
+    std::lock_guard<std::mutex> lock(m_);
+    return refused_;
+  }
+};
+
+// The host's spawn set for `owner`, or null (the case fails) when the constructor throws, as
+// S3b.0's stub does.
+std::unique_ptr<cvc::spawn_set> is_make_set(cvc::app &app, const std::string &owner,
+                                            cvc::spawn_set::options opts) {
+  try {
+    return std::make_unique<cvc::spawn_set>(app, owner, std::move(opts));
+  } catch (const std::exception &e) {
+    ADD_FAILURE() << "spawn_set(\"" << owner << "\") threw: " << e.what();
+    return nullptr;
+  }
+}
+
+// `g`'s index in `gs`, or -1.
+int is_index_of(const std::vector<exec_group *> &gs, const exec_group *g) {
+  const auto it = std::find(gs.begin(), gs.end(), g);
+  return it == gs.end() ? -1 : static_cast<int>(it - gs.begin());
+}
+
+// The group of `gs` the app's directory has `pid` in, or null.
+exec_group *is_holder(cvc::app &app, const std::vector<exec_group *> &gs, int pid) {
+  const std::optional<directory_entry> e = app.exec_router().directory().find(pid);
+  if (!e)
+    return nullptr;
+  for (exec_group *g : gs)
+    if (e->group == g->route())
+      return g;
+  return nullptr;
+}
+
+// Whether every process of `gs` has ended and no spawn entry waits in them (between pumps).
+bool is_quiet(const std::vector<exec_group *> &gs) {
+  for (exec_group *g : gs) {
+    if (g->sched().live_processes() != 0)
+      return false;
+    for (const process_info &i : g->sched().list_processes())
+      if (!is_finished(i.status))
+        return false;
+  }
+  return true;
+}
+
+// Pump `gs` (a listed host's groups) with one pump_all a frame, `steps` steps each and no
+// deadline, until `done()` holds or the hang guard passes. Whether done() held.
+bool is_pump_listed(cvc::exec_pool &pool, const std::vector<exec_group *> &gs, std::uint64_t steps,
+                    const std::function<bool()> &done) {
+  const auto t0 = clock_type::now();
+  while (!done()) {
+    if (seconds_since(t0) > kIsCeiling)
+      return false;
+    pool.pump_all(gs, steps_only(steps), kNoDeadline);
+  }
+  return true;
+}
+
+// Run `step()` until `done()` holds or the hang guard passes. Whether done() held.
+bool is_until(const std::function<void()> &step, const std::function<bool()> &done) {
+  const auto t0 = clock_type::now();
+  while (!done()) {
+    if (seconds_since(t0) > kIsCeiling)
+      return false;
+    step();
+  }
+  return true;
+}
+
+// A child's steps: its row in whichever of `gs` holds it, else the set's ring (an ended child no
+// longer in a table), else 0.
+std::uint64_t is_child_steps(const std::vector<exec_group *> &gs, const cvc::spawn_set *set,
+                             int pid) {
+  for (exec_group *g : gs)
+    if (const std::optional<process_info> i = g->sched().get_process_info(pid))
+      return i->step_count;
+  if (set)
+    if (const std::optional<published_process> r = set->ended(pid))
+      return r->steps;
+  return 0;
+}
+
+// --- SI-1, SI-2, SI-4: one program, run with and without a set, or twice ---
+
+struct si_config {
+  unsigned threads = 4;
+  bool deterministic = false;
+  bool with_set = true;
+  int groups = 3;
+};
+
+// What a run came to: the parent's outcome and steps; each child, in spawn order, with its pid,
+// steps, placement (its index in the set's groups, -1 the parent's group, -2 no (where) record)
+// and the thread its (where) ran on.
+struct si_record {
+  bool ran = false;
+  std::string parent;
+  std::uint64_t parent_steps = 0;
+  std::vector<int> pids;
+  std::vector<std::uint64_t> steps;
+  std::vector<int> placed;
+  std::vector<std::thread::id> threads;
+  std::thread::id host;
+  bool fallback_unlogged = false; // first_isolated_fallback() on the parent's scheduler, after
+  std::uint64_t worker_pumps = 0;
+};
+
+// `program` in a parent `name` whose children have (where), with a listed spawn set of
+// cf.groups groups for its owner (or none), pumped 97 steps at a time until everything ended.
+si_record si_run(const si_config &cf, const std::string &name, const std::string &program) {
+  si_record out;
+  out.host = std::this_thread::get_id();
+  is_app w(cf.threads, cf.deterministic);
+  auto where = std::make_shared<is_where>();
+  is_parent p(w.app, name, name, make_spawn_context(nullptr, is_where_hook(where)));
+  std::unique_ptr<cvc::spawn_set> set;
+  if (cf.with_set) {
+    set = is_make_set(w.app, name, {.groups = cf.groups, .how = cvc::spawn_set::drive::listed});
+    if (!set)
+      return out;
+  }
+  const std::vector<exec_group *> spawn_groups = set ? set->groups() : std::vector<exec_group *>{};
+  if (set)
+    EXPECT_EQ(spawn_groups.size(), static_cast<std::size_t>(cf.groups));
+  std::vector<exec_group *> all{p.group.get()};
+  all.insert(all.end(), spawn_groups.begin(), spawn_groups.end());
+  const int pid = p.submit(program);
+  out.ran = is_pump_listed(w.pool, all, 97, [&] { return is_quiet(all); });
+  EXPECT_TRUE(out.ran) << name << ": the processes never ended";
+  out.parent = outcome_of(p.sched(), pid);
+  if (const std::optional<process_info> i = p.sched().get_process_info(pid))
+    out.parent_steps = i->step_count;
+  out.pids = p.children();
+  const std::vector<is_where::call> calls = where->get();
+  for (const int c : out.pids) {
+    out.steps.push_back(is_child_steps(all, set.get(), c));
+    int placed = -2;
+    std::thread::id thread;
+    for (const is_where::call &k : calls)
+      if (k.pid == c) {
+        placed = k.group == p.group.get() ? -1 : is_index_of(spawn_groups, k.group);
+        thread = k.thread;
+        break;
+      }
+    out.placed.push_back(placed);
+    out.threads.push_back(thread);
+  }
+  out.fallback_unlogged = p.sched().first_isolated_fallback();
+  out.worker_pumps = w.pool.stats().worker_pumps;
+  return out;
+}
+
+// SI-1's program: three children, two given `args` (a copy at the call: the append after the
+// first is unseen by it, seen by the second), each reporting on a key of its own.
+std::string si1_program() {
+  const std::string k0 = R"((begin (where "k0") (msg-send "si1.k0" (str (* 2 21)))))";
+  const std::string k1 =
+      R"((begin (where "k1") (defun f (n) (if (< n 2) n (+ (f (- n 1)) (f (- n 2)))))
+                (msg-send "si1.k1" (str-concat (str (f 12)) " " (str (length args))))))";
+  const std::string k2 =
+      R"((begin (where "k2") (set s 0) (for x args (set s (+ s x))) (msg-send "si1.k2" (str s))))";
+  return "(begin (set a (list 3 4 5)) (note-child (spawn-isolated " + is_lit(k0) +
+         " \"k0\")) (note-child (spawn-isolated " + is_lit(k1) +
+         " \"k1\" 0 a)) (append a 6) (note-child (spawn-isolated " + is_lit(k2) +
+         " \"k2\" 0 a)) (str-concat (get-attr (msg-recv \"si1.k0\") \"payload\") \"|\" "
+         "(get-attr (msg-recv \"si1.k1\") \"payload\") \"|\" (get-attr (msg-recv \"si1.k2\") "
+         "\"payload\")))";
+}
+
+// SI-2's and SI-4's: ten children of different lengths, spawned with work between them, so the
+// fewest-live placement sees some ended and others not; each reports on a key of its own.
+std::string si2_program() {
+  const std::string w = R"((begin (where "w") (set n (nth args 0)) (set i 0)
+      (while (< i (* n 40)) (set i (+ i 1)))
+      (msg-send (str-concat "si2.k" (str n)) (str-concat (str n) ":" (str i)))))";
+  return "(begin (for i (range 10) (begin (for j (range 25) nil) (note-child (spawn-isolated " +
+         is_lit(w) +
+         " (str-concat \"w\" (str i)) 0 (list i))))) (set acc \"\") (for i (range 10) (set acc "
+         "(str-concat acc (get-attr (msg-recv (str-concat \"si2.k\" (str i))) \"payload\") "
+         "\";\"))) acc)";
+}
+
+} // namespace
+
+// IS-3 (td 8.5): (spawn-isolated "fib" ... (list 1 2)) from a parent its host pumps by hand: the
+// child runs in one of the set's groups (attached: the pool's workers pump them), so on another
+// thread than the parent's (thread ids); `args` is a copy (the parent's later append and set-nth
+// are unseen, though the child reads it only once the parent has made them, at its go message);
+// it reports by message, and its row is in the set's ring once it has ended.
+TEST(Groups, IS03_SpawnIsolated) {
+  if (!threads_compiled_in)
+    GTEST_SKIP() << "no threads in this build";
+  is_app w(2);
+  if (w.pool.threads() == 0)
+    GTEST_SKIP() << "the pool has no worker";
+  auto where = std::make_shared<is_where>();
+  is_parent p(w.app, "is03p", "is03p", make_spawn_context(nullptr, is_where_hook(where)));
+  std::unique_ptr<cvc::spawn_set> set =
+      is_make_set(w.app, "is03p", {.groups = 2, .how = cvc::spawn_set::drive::attached});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 2u);
+  const std::string child = R"((begin (where "child")
+      (defun fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+      (set got (get-attr (msg-recv "is03.go") "payload"))
+      (msg-send "is03.out" (str-concat (str (fib 15)) " " (str (length args)) " "
+                                       (str (nth args 1)) " " got))
+      "child done"))";
+  const int pid =
+      p.submit("(begin (set a (list 1 2)) (note-child (spawn-isolated " + is_lit(child) +
+               " \"fib\" 0 a)) (append a 3) (set-nth a 1 99) (msg-send \"is03.go\" "
+               "\"go\") (get-attr (msg-recv \"is03.out\") \"payload\"))");
+  const auto host = std::this_thread::get_id();
+  const auto drive = [&] {
+    p.group->pump(steps_only(200));
+    set->service();
+    w.pool.wait_for_work(0.0005);
+  };
+  ASSERT_TRUE(is_until(drive, [&] { return finished(p.sched(), pid); }))
+      << "the parent never ended: " << outcome_of(p.sched(), pid);
+  EXPECT_EQ(outcome_of(p.sched(), pid), "610 2 2 go");
+  const std::vector<int> kids = p.children();
+  ASSERT_EQ(kids.size(), 1u);
+  const std::vector<is_where::call> calls = where->get();
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_EQ(calls[0].pid, kids[0]);
+  EXPECT_NE(calls[0].thread, host) << "the child ran on its parent's thread";
+  EXPECT_GE(is_index_of(gs, calls[0].group), 0) << "the child ran outside the set's groups";
+  EXPECT_TRUE(is_until(drive, [&] { return set->ended(kids[0]).has_value(); }))
+      << "the child's row never reached the set's ring";
+  if (const std::optional<published_process> row = set->ended(kids[0])) {
+    EXPECT_EQ(row->status, process_status::terminated);
+    EXPECT_EQ(row->name, "fib");
+    EXPECT_EQ(row->owner, "is03p");
+    EXPECT_EQ(row->parent_pid, pid);
+  }
+}
+
+// IS-4 (td 8.5, S3-Q4): a closure in `args`, nested in a list and (deeper) in a dict, refuses the
+// call with RuntimeError naming the closure and where it was found (the isolating copy's text),
+// before anything is drawn or posted: no child, no pid drawn from the app's source, no directory
+// entry, no spawn entry in the set's groups.
+TEST(Groups, IS04_AClosureInArgs) {
+  is_app w(2);
+  is_parent p(w.app, "is04p", "is04p");
+  std::unique_ptr<cvc::spawn_set> set =
+      is_make_set(w.app, "is04p", {.groups = 2, .how = cvc::spawn_set::drive::listed});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  const int pid = p.submit(R"dsl((begin
+      (set r1 (try (begin (spawn-isolated "(+ 1 2)" "is04a" 0 (list 1 (lambda (x) x))) "spawned")
+                   (catch (RuntimeError e) (get-attr e "message"))))
+      (set r2 (try (begin (spawn-isolated "(+ 1 2)" "is04b" 0
+                                          (list (list 2 (dict "f" (lambda () 1)))))
+                          "spawned")
+                   (catch (RuntimeError e) (get-attr e "message"))))
+      (str-concat r1 "|" r2)))dsl");
+  const int drawn = w.app.exec_pid_source()->load();
+  const std::size_t entries = w.app.exec_router().directory().size();
+  std::vector<exec_group *> all{p.group.get()};
+  all.insert(all.end(), gs.begin(), gs.end());
+  ASSERT_TRUE(is_pump_listed(w.pool, all, 97, [&] { return is_quiet(all); }));
+  EXPECT_EQ(outcome_of(p.sched(), pid),
+            "spawn-isolated: cannot store a closure (nested in a list)|"
+            "spawn-isolated: cannot store a closure (nested in a dict)");
+  EXPECT_EQ(w.app.exec_pid_source()->load(), drawn) << "a pid was drawn";
+  EXPECT_EQ(w.app.exec_router().directory().size(), entries) << "a directory entry was written";
+  EXPECT_TRUE(p.children().empty());
+  for (exec_group *g : gs) {
+    EXPECT_EQ(g->sched().live_processes(), 0u);
+    EXPECT_TRUE(g->sched().list_processes().empty());
+    EXPECT_EQ(g->sched().move_counters().spawned, 0u);
+    EXPECT_EQ(g->sched().move_counters().spawn_refused, 0u);
+  }
+}
+
+// IS-5 (td 8.5; counts, not time): 32 children of one owner at threads 8 (clamped to the machine)
+// in a set of 8 groups, every child alive until the last is placed (each waits for a go the
+// parent sends after its 32 spawns): 8 groups, and at most 4 children ran in any (the fewest-live
+// placement), as each child's (where) records.
+TEST(Groups, IS05_ThirtyTwoChildren) {
+  if (!threads_compiled_in)
+    GTEST_SKIP() << "no threads in this build";
+  is_app w(8);
+  if (w.pool.threads() == 0)
+    GTEST_SKIP() << "the pool has no worker";
+  auto where = std::make_shared<is_where>();
+  is_parent p(w.app, "is05p", "is05p", make_spawn_context(nullptr, is_where_hook(where)));
+  std::unique_ptr<cvc::spawn_set> set =
+      is_make_set(w.app, "is05p", {.groups = 8, .how = cvc::spawn_set::drive::listed});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 8u);
+  const std::string child =
+      R"((begin (where "c") (msg-recv "is05.go") (msg-send "is05.done" "x")))";
+  const int pid = p.submit(
+      "(begin (for i (range 32) (note-child (spawn-isolated " + is_lit(child) +
+      "))) (for i (range 32) (msg-send \"is05.go\" \"go\")) (set n 0) (for i (range 32) (begin "
+      "(msg-recv \"is05.done\") (set n (+ n 1)))) n)");
+  std::vector<exec_group *> all{p.group.get()};
+  all.insert(all.end(), gs.begin(), gs.end());
+  ASSERT_TRUE(is_pump_listed(w.pool, all, 97, [&] { return is_quiet(all); }));
+  EXPECT_EQ(outcome_of(p.sched(), pid), "32");
+  const std::vector<int> kids = p.children();
+  EXPECT_EQ(kids.size(), 32u);
+  std::vector<int> per_group(gs.size(), 0);
+  int outside = 0;
+  std::set<int> seen;
+  for (const is_where::call &c : where->get()) {
+    seen.insert(c.pid);
+    const int k = is_index_of(gs, c.group);
+    if (k < 0)
+      ++outside;
+    else
+      ++per_group[k];
+  }
+  std::printf("IS-5: children per group:");
+  for (const int n : per_group)
+    std::printf(" %d", n);
+  std::printf(" (threads %u)\n", w.pool.threads());
+  EXPECT_EQ(seen.size(), 32u);
+  EXPECT_EQ(outside, 0) << "a child ran outside the set's groups";
+  EXPECT_EQ(std::count_if(per_group.begin(), per_group.end(), [](int n) { return n > 0; }), 8);
+  EXPECT_LE(*std::max_element(per_group.begin(), per_group.end()), 4);
+}
+
+// SI-1 (S3.md's S3b exit): the same program with and without a spawn set for its owner (without:
+// the fallback, the children in the parent's own scheduler): equal results and step counts, the
+// parent's and each child's; the fallback ran (its children in the parent's group) and was logged
+// (first_isolated_fallback() is false after); with the set no child fell back.
+TEST(Groups, SI01_NoSpawnSetSameResults) {
+  const si_record with = si_run({.with_set = true}, "si01p", si1_program());
+  const si_record without = si_run({.with_set = false}, "si01p", si1_program());
+  EXPECT_EQ(with.parent, "42|144 3|18");
+  EXPECT_EQ(without.parent, with.parent);
+  EXPECT_EQ(without.parent_steps, with.parent_steps);
+  ASSERT_EQ(with.pids.size(), 3u);
+  ASSERT_EQ(without.pids.size(), 3u);
+  EXPECT_EQ(without.steps, with.steps) << "the children's steps";
+  for (std::size_t k = 0; k < 3; ++k) {
+    EXPECT_GE(with.placed[k], 0) << "child " << k << " was not in a spawn group";
+    EXPECT_EQ(without.placed[k], -1) << "child " << k << " was not in its parent's group";
+    EXPECT_GT(with.steps[k], 0u) << "child " << k;
+  }
+  EXPECT_TRUE(with.fallback_unlogged) << "a child fell back although a set was registered";
+  EXPECT_FALSE(without.fallback_unlogged) << "the fallback was never logged";
+}
+
+// SI-2 (td 4.14): deterministic mode, one program run twice (children of different lengths, so
+// placement sees some ended): identical placement (pid -> group), results and step counts; the
+// placement used more than one group.
+TEST(Groups, SI02_DeterministicPlacement) {
+  const si_record first = si_run({.deterministic = true}, "si02p", si2_program());
+  const si_record second = si_run({.deterministic = true}, "si02p", si2_program());
+  ASSERT_EQ(first.pids.size(), 10u);
+  EXPECT_EQ(first.parent, "0:0;1:40;2:80;3:120;4:160;5:200;6:240;7:280;8:320;9:360;");
+  EXPECT_EQ(second.parent, first.parent);
+  EXPECT_EQ(second.parent_steps, first.parent_steps);
+  EXPECT_EQ(second.pids, first.pids);
+  EXPECT_EQ(second.placed, first.placed);
+  EXPECT_EQ(second.steps, first.steps);
+  EXPECT_GE(std::set<int>(first.placed.begin(), first.placed.end()).size(), 2u);
+  for (const int k : first.placed)
+    EXPECT_GE(k, 0) << "a child was not in a spawn group";
+}
+
+// SI-3 (S3-Q4's inspect): the parent's (inspect c) of its isolated child, which its own table
+// lacks: while the child lives, the published row (its pid, name and status, "waiting" at its
+// receive); once it has ended, "terminated"; and the set's ring holds the ended child's row
+// (status, name, owner, parent).
+TEST(Groups, SI03_InspectOfAnIsolatedChild) {
+  is_app w(2);
+  is_parent p(w.app, "si03p", "si03p");
+  std::unique_ptr<cvc::spawn_set> set =
+      is_make_set(w.app, "si03p", {.groups = 2, .how = cvc::spawn_set::drive::listed});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  const std::string child = R"((begin (msg-recv "si03.go") "child done"))";
+  const int pid = p.submit(
+      "(begin (defun st (q) (let ((i (inspect q))) (if (is-null i) \"none\" (get-attr i "
+      "\"status\")))) (set c (note-child (spawn-isolated " +
+      is_lit(child) +
+      " \"si03c\"))) (while (not (= (st c) \"waiting\")) nil) (set live (inspect c)) (set a "
+      "(str-concat (if (= (get-attr live \"pid\") c) \"pid\" \"another pid\") \" \" (get-attr "
+      "live \"name\") \" \" (get-attr live \"status\"))) (msg-send \"si03.go\" \"go\") (while (not "
+      "(= (st c) \"terminated\")) nil) (str-concat a \" | \" (st c)))");
+  std::vector<exec_group *> all{p.group.get()};
+  all.insert(all.end(), gs.begin(), gs.end());
+  ASSERT_TRUE(is_pump_listed(w.pool, all, 97, [&] { return is_quiet(all); }))
+      << outcome_of(p.sched(), pid);
+  EXPECT_EQ(outcome_of(p.sched(), pid), "pid si03c waiting | terminated");
+  const std::vector<int> kids = p.children();
+  ASSERT_EQ(kids.size(), 1u);
+  const std::optional<published_process> row = set->ended(kids[0]);
+  ASSERT_TRUE(row) << "the ended child is not in the set's ring";
+  EXPECT_EQ(row->pid, kids[0]);
+  EXPECT_EQ(row->status, process_status::terminated);
+  EXPECT_EQ(row->name, "si03c");
+  EXPECT_EQ(row->owner, "si03p");
+  EXPECT_EQ(row->parent_pid, pid);
+  EXPECT_FALSE(set->ended(pid)) << "the ring holds a pid that is not the set's child";
+}
+
+// SI-4 (td 4.14; S3-Q3: threads 0): SI-2's program with a set at threads 0 runs every child on the
+// host thread (no pump on a worker), and its results and step counts (the parent's and each
+// child's) equal threads 4's.
+TEST(Groups, SI04_AtThreadsZero) {
+  const si_record zero = si_run({.threads = 0}, "si04p", si2_program());
+  const si_record four = si_run({.threads = 4}, "si04p", si2_program());
+  ASSERT_EQ(zero.pids.size(), 10u);
+  ASSERT_EQ(four.pids.size(), 10u);
+  EXPECT_EQ(zero.worker_pumps, 0u);
+  for (std::size_t k = 0; k < zero.pids.size(); ++k) {
+    EXPECT_GE(zero.placed[k], 0) << "child " << k << " was not in a spawn group";
+    EXPECT_EQ(zero.threads[k], zero.host) << "child " << k << " ran off the host thread";
+  }
+  EXPECT_EQ(zero.parent, four.parent);
+  EXPECT_EQ(zero.parent_steps, four.parent_steps);
+  EXPECT_EQ(zero.steps, four.steps);
+}
+
+// SI-5 (S3-Q5): a movable parent P (an isolated child of R, placed in a set by make_spawn_context's
+// default) spawns a plain child C, is moved to the set's other group (S3a's move control), then
+// ends and is reaped. C runs on in the old group and is served there: its receive, made after P's
+// move, parks it in the old group (it would fail in the new one were its context's sched P's
+// forwarder), and after P's reap the message reaches it there, its reply reaches R, and it ends
+// there (a dangling forwarder would be a use after free: ASan in CI). All pumped by hand.
+TEST(Groups, SI05_PlainSpawnFromAMovableParent) {
+  is_app w(2);
+  is_parent r(w.app, "si05r", "si05r");
+  std::unique_ptr<cvc::spawn_set> set =
+      is_make_set(w.app, "si05r", {.groups = 2, .how = cvc::spawn_set::drive::listed});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 2u);
+  const std::string c_script = R"((begin (while (is-null (state-get "si05.c")) nil)
+      (set m (get-attr (msg-recv "si05.go") "payload"))
+      (msg-send "si05.out" (str-concat "c got " m)) "c done"))";
+  const std::string p_script =
+      "(begin (spawn " + is_lit(c_script) +
+      " \"si05c\") (while (is-null (state-get \"si05.p\")) nil) \"p done\")";
+  const int rp = r.submit("(begin (note-child (spawn-isolated " + is_lit(p_script) +
+                          " \"si05p\")) (get-attr (msg-recv \"si05.out\") \"payload\"))");
+  const auto pump = [](exec_group &g, std::uint64_t steps = 50) { g.pump(steps_only(steps)); };
+  ASSERT_TRUE(is_until([&] { pump(*r.group); }, [&] { return r.children().size() == 1; }));
+  const int pp = r.children()[0];
+  exec_group *const src = is_holder(w.app, gs, pp);
+  ASSERT_TRUE(src) << "P is in none of the set's groups";
+  exec_group *const dst = src == gs[0] ? gs[1] : gs[0];
+
+  // P spawns C in its group, and both run on to their waits on the tree.
+  int cp = -1;
+  const auto steps = [](exec_group &g, int pid) -> std::uint64_t {
+    const std::optional<process_info> i = g.sched().get_process_info(pid);
+    return i ? i->step_count : 0;
+  };
+  ASSERT_TRUE(is_until([&] { pump(*src); },
+                       [&] {
+                         for (const process_info &i : src->sched().list_processes())
+                           if (i.parent_pid == pp)
+                             cp = i.pid;
+                         return cp >= 0 && steps(*src, cp) >= 10 && steps(*src, pp) >= 10;
+                       }));
+
+  // P moves.
+  std::optional<bool> moved;
+  std::vector<std::pair<int, bool>> adopted;
+  control_cmd mv;
+  mv.what = control_cmd::kind::move;
+  mv.move = std::make_shared<move_order>();
+  mv.move->to = dst;
+  mv.move->to_handle = dst->route();
+  mv.move->on_adopt = [&adopted](int p, bool ok) { adopted.emplace_back(p, ok); };
+  mv.done = [&moved](bool ok) { moved = ok; };
+  ASSERT_TRUE(src->sched().post_control(pp, std::move(mv)));
+  pump(*src, 0);
+  ASSERT_EQ(moved, std::optional<bool>(true));
+  pump(*dst, 0);
+  EXPECT_EQ(adopted, (std::vector<std::pair<int, bool>>{{pp, true}}));
+  EXPECT_TRUE(dst->sched().get_process_info(pp));
+  EXPECT_FALSE(src->sched().get_process_info(pp));
+  ASSERT_TRUE(src->sched().get_process_info(cp)) << "C left its group with P";
+  EXPECT_EQ(is_holder(w.app, gs, cp), src);
+
+  // C's receive, after P's move, parks it in the old group.
+  w.app.root()("si05r.si05.c").value(std::string("1"));
+  ASSERT_TRUE(is_until(
+      [&] {
+        pump(*src);
+        pump(*r.group);
+      },
+      [&] {
+        return status_of(src->sched(), cp) != process_status::ready &&
+               status_of(src->sched(), cp) != process_status::running;
+      }));
+  EXPECT_EQ(status_of(src->sched(), cp), process_status::waiting) << outcome_of(src->sched(), cp);
+
+  // P ends in its new group and is reaped there (if the set did not reap it).
+  w.app.root()("si05r.si05.p").value(std::string("1"));
+  ASSERT_TRUE(is_until([&] { pump(*dst); },
+                       [&] {
+                         const auto s = status_of(dst->sched(), pp);
+                         return !s || is_finished(*s);
+                       }));
+  EXPECT_EQ(outcome_of(dst->sched(), pp), "p done");
+  dst->sched().reap(pp);
+  EXPECT_FALSE(dst->sched().get_process_info(pp));
+
+  // The message reaches C in the old group; its reply reaches R.
+  ASSERT_TRUE(w.pool.post_message(resolve_channel_key("si05r", "si05.go"),
+                                  make_dict({{"payload", value_t(std::string("go"))}})));
+  ASSERT_TRUE(is_until(
+      [&] {
+        pump(*r.group);
+        pump(*src);
+        pump(*dst);
+      },
+      [&] { return finished(r.sched(), rp) && finished(src->sched(), cp); }));
+  EXPECT_EQ(outcome_of(r.sched(), rp), "c got go");
+  EXPECT_EQ(outcome_of(src->sched(), cp), "c done");
+  EXPECT_FALSE(dst->sched().get_process_info(cp)) << "C reached P's new group";
+}
+
+// SS-1 (S3-Q3's teardown, as S3b.0b has it; ASan, TSan in CI): four parents in four groups
+// attached to the pool (its workers pump them) spawn without pause, each spawn caught, while the
+// host destroys the set (attached too). When ~spawn_set returns the set has left the router and
+// its gate has nothing in flight, its groups are gone with their children (each group's teardown
+// killed and reaped them, and refused what was queued), and the parents run on, a spawn now
+// falling back into its parent's group. The host then kills the owner (pool.kill_owner, as
+// Ariadne's ~Impl does). Each spawn either returned a pid or raised RuntimeError: no parent
+// failed (each was killed); every child is gone (a set group's) or killed in its parent's group
+// (a fallback's).
+TEST(Groups, SS01_ASetDestroyedDuringASpawnBurst) {
+  if (!threads_compiled_in)
+    GTEST_SKIP() << "no threads in this build";
+  is_app w(4, false, 50);
+  if (w.pool.threads() == 0)
+    GTEST_SKIP() << "the pool has no worker";
+  constexpr int kParents = 4;
+  std::vector<std::unique_ptr<is_parent>> parents;
+  for (int k = 0; k < kParents; ++k)
+    parents.push_back(std::make_unique<is_parent>(w.app, "ss01p" + std::to_string(k), "ss01"));
+  std::unique_ptr<cvc::spawn_set> set =
+      is_make_set(w.app, "ss01", {.groups = 4, .how = cvc::spawn_set::drive::attached});
+  ASSERT_TRUE(set);
+  const std::string burst =
+      "(begin (set i 0) (while (< i 1000000) (begin (try (note-child (spawn-isolated " +
+      is_lit(R"((begin (msg-recv "ss01.never") "never"))") +
+      ")) (catch (RuntimeError e) (note-refused (get-attr e \"message\")))) (set i (+ i 1)))) "
+      "\"never\")";
+  std::vector<int> pids;
+  for (auto &p : parents)
+    pids.push_back(p->submit(burst));
+  for (auto &p : parents)
+    w.pool.attach(*p->group);
+  const auto each_placed = [&](std::size_t n) {
+    return std::all_of(parents.begin(), parents.end(),
+                       [n](const auto &p) { return p->children().size() >= n; });
+  };
+  ASSERT_TRUE(is_until(
+      [&] {
+        set->service();
+        w.pool.wait_for_work(0.001);
+      },
+      [&] { return each_placed(8); }))
+      << "the parents never spawned";
+  set.reset(); // the parents spawning on the workers meanwhile
+
+  EXPECT_EQ(w.app.exec_router().spawn_targets_of("ss01"), nullptr);
+  EXPECT_EQ(w.app.exec_router().owner_gate("ss01")->in_flight(), 0u);
+  EXPECT_EQ(detail::live_groups(w.app), static_cast<std::size_t>(kParents));
+  const std::size_t at_teardown =
+      std::accumulate(parents.begin(), parents.end(), std::size_t{0},
+                      [](std::size_t n, const auto &p) { return n + p->children().size(); });
+  // The parents run on, falling back: the host kills the owner.
+  EXPECT_TRUE(is_until(
+      [&] {
+        w.pool.pump_host(0.0);
+        w.pool.wait_for_work(0.001);
+      },
+      [&] {
+        return std::accumulate(parents.begin(), parents.end(), std::size_t{0},
+                               [](std::size_t n, const auto &p) {
+                                 return n + p->children().size();
+                               }) > at_teardown;
+      }))
+      << "no parent spawned after the set went";
+  try {
+    w.pool.kill_owner("ss01");
+  } catch (const std::exception &e) {
+    ADD_FAILURE() << "kill_owner threw: " << e.what();
+  }
+  std::size_t placed = 0, refused = 0, fell_back = 0;
+  for (int k = 0; k < kParents; ++k) {
+    is_parent &p = *parents[k];
+    refused += p.refused().size();
+    std::vector<int> kids = p.children();
+    placed += kids.size();
+    w.pool.with_group(*p.group, [&] {
+      EXPECT_EQ(status_of(p.sched(), pids[k]), process_status::killed)
+          << "parent " << k << ": " << outcome_of(p.sched(), pids[k]);
+    });
+    for (const int c : kids) {
+      const std::optional<directory_entry> e = w.app.exec_router().directory().find(c);
+      if (!e)
+        continue;
+      const auto it = std::find_if(parents.begin(), parents.end(),
+                                   [&](const auto &q) { return e->group == q->group->route(); });
+      if (it == parents.end()) {
+        ADD_FAILURE() << "child " << c << " is in a group that is not a parent's";
+        continue;
+      }
+      ++fell_back;
+      w.pool.with_group(*(*it)->group, [&] {
+        EXPECT_EQ(status_of((*it)->sched(), c), process_status::killed) << "child " << c;
+      });
+    }
+  }
+  for (auto &p : parents)
+    EXPECT_EQ(p->sched().live_processes(), 0u);
+  std::printf("SS-1: %zu spawns returned a pid (%zu fell back into a parent's group), %zu "
+              "refused\n",
+              placed, fell_back, refused);
+  EXPECT_GE(placed, static_cast<std::size_t>(8 * kParents));
+  EXPECT_GT(fell_back, 0u) << "no spawn fell back once the set had gone";
+}
