@@ -778,6 +778,31 @@ def test_s3by_spawn_groups_argument():
             pool.close()
 
 
+def test_s3by_ended_children_are_reaped():
+    # A long-lived pool keeps no ended spawn-isolated child (R3a F4): ExecPool(spawn_groups=2).run of
+    # a program whose 100 children each send a message and end, then a second run (whose round
+    # pumps a child that had not quite ended), leaves none of them in the spawn groups: every one's
+    # ExecPool.info is None (its directory entry goes with its reap), and a child placed afterwards
+    # finds only itself in its group's (ps). Kept, each would hold its env (the intrinsics and the
+    # pool's functions), its context, a directory entry and a published row until close().
+    child = _lit('(msg-send "y7.done" (str (self-pid)))')
+    prog = (f'(begin (set acc "") (for i (range 100) (set acc (str-concat acc (str (spawn-isolated '
+            f'{child})) " "))) (for i (range 100) (msg-recv "y7.done")) acc)')
+    reporter = _lit('(msg-send "y7.n" (str (length (ps))))')
+    app = pycvc.make_app()
+    pool = pycvc.ExecPool(app, threads=2, size=1, spawn_groups=2, prefix="y7pool")
+    try:
+        pids = [int(p) for p in pool.run(prog).split()]
+        assert len(pids) == 100, pids
+        assert pool.run("(+ 1 1)") == "2"
+        kept = [p for p in pids if pool.info(p) is not None]
+        assert not kept, f"{len(kept)} of the 100 ended children are still in the spawn groups"
+        assert pool.run(f'(begin (spawn-isolated {reporter}) '
+                        '(get-attr (msg-recv "y7.n") "payload"))') == "1"
+    finally:
+        pool.close()
+
+
 # --- S3b: isolated spawns (S3.md 4) ---
 # K's AR-6 (S3b.7), against S3b.5's spawn sets for pooled Execs: ExecPool.run is S3.md's "pooled
 # Exec.run" (row 20; Y's ExecPool.run(program), pooled Exec 0 through run_all's batch).

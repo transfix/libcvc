@@ -1503,6 +1503,22 @@ std::vector<Exec::batch_outcome> Exec::run_batch(cvc::exec_pool &pool, std::span
         return true;
     return false;
   };
+  // The spawn sets' ended children (R3a F4), reaped here between rounds, where this thread is
+  // their groups' only driver, and once more as the batch ends: a long-lived pool keeps none, each
+  // with its env, context, directory entry and published row (ExecPool.info has nothing for it
+  // then; inspect reads its status from the set's ring). A group is listed only when its table
+  // holds more processes than it has live ones, so a round with nothing ended costs two counts.
+  const auto reap_spawns = [&slots] {
+    for (const slot &s : slots)
+      for (exec_group *g : s.spawn_groups) {
+        async_scheduler &sched = g->sched();
+        if (static_cast<std::size_t>(sched.process_count()) <= sched.live_processes())
+          continue;
+        for (const process_info &info : sched.list_processes())
+          if (is_finished(info.status))
+            sched.reap(info.pid); // freed here, the GIL taken for what it holds of Python
+      }
+  };
   // After a round, run()'s tests on slot `s`'s program: ended (its outcome set, its process
   // reaped), runnable (true), or parked, killed past its idle limit.
   const auto settle = [&](slot &s) -> bool {
@@ -1678,6 +1694,7 @@ std::vector<Exec::batch_outcome> Exec::run_batch(cvc::exec_pool &pool, std::span
         }
       }
       drain_group0();
+      reap_spawns();
       groups.clear();
       for (slot &s : slots)
         if (s.pid >= 0) {
@@ -1807,10 +1824,12 @@ std::vector<Exec::batch_outcome> Exec::run_batch(cvc::exec_pool &pool, std::span
         }
     throw;
   }
-  // No kernel of the batch outlives it, its spawn sets' children's included.
+  // No kernel of the batch outlives it, its spawn sets' children's included. Then the children
+  // that ended in the last round go too.
   for (Exec *e : execs)
     e->impl_->host->wait_idle();
   wait_spawns_idle();
+  reap_spawns();
   return out;
 }
 
