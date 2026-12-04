@@ -16,6 +16,8 @@
 #include <cvc/state/state_exec/detail/lock_home.h> // HZ-4: a lock wait's type name
 #include <cvc/state/state_exec/evaluator.h>
 #include <cvc/state/state_exec/exceptions.h>
+#include <cvc/state/state_exec/exec_group.h>          // S3b (I): the forwarder's groups
+#include <cvc/state/state_exec/group_scheduler_ref.h> // S3b (I)
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/process.h>
@@ -2280,4 +2282,220 @@ TEST_F(StateTreeIntrinsicsTest, HZ04_StateDataSetRefusesNestedCallables) {
   const value_t again = call("state-data-get", {std::string("again")});
   EXPECT_EQ(class_of_instance(again).get(), exception_class("ValueError").get());
   EXPECT_EQ(exception_message(again), "v");
+}
+
+// --- S3b (I) ---
+
+// spawn-isolated's fallback, make_spawn_context's Stage 3 rules, and check_future_owner through a
+// forwarder (threaded-impl/S3.md S3-Q4, S3-Q5; td 4.15).
+
+// The SpawnContext world (a synchronous scheduler: no router, so spawn-isolated always falls
+// back), counting the fallback's note on stderr.
+class IsolatedSpawn : public SpawnContext {
+protected:
+  // The parent's pid, as run() gives it, with what the scheduler wrote to stderr meanwhile.
+  int run_noting(const std::string &script, std::string &noted, execute_options opts = {}) {
+    testing::internal::CaptureStderr();
+    const int pid = run(script, std::move(opts));
+    noted = testing::internal::GetCapturedStderr();
+    return pid;
+  }
+  static std::size_t notes_in(const std::string &text) {
+    std::size_t n = 0;
+    for (std::size_t at = text.find("spawn-isolated: no spawn set"); at != std::string::npos;
+         at = text.find("spawn-isolated: no spawn set", at + 1))
+      ++n;
+    return n;
+  }
+  std::string result_of(int pid) {
+    const std::optional<value_t> r = sched.get_result(pid);
+    return r ? to_string(*r) : "<" + sched.get_exit_error(pid).value_or("no result") + ">";
+  }
+};
+
+// With no spawn set (no router at all), the child runs in the caller's scheduler, with `args` a
+// copy bound in its env: the parent's change to its list after the spawn is unseen. The fallback
+// is noted once per scheduler, not once per spawn.
+TEST_F(IsolatedSpawn, FallbackRunsHereWithACopyOfArgs) {
+  ictx.spawn_context = make_spawn_context();
+  std::string noted;
+  const int parent = run_noting("(begin (set l (list 1 (list 2 3))) "
+                                "(set c (spawn-isolated \"args\" \"kid\" 0 l)) "
+                                "(set-nth l 0 9) (set-nth (nth l 1) 0 8) c)",
+                                noted);
+  const int child = child_of(parent);
+  ASSERT_GT(child, parent);
+  EXPECT_EQ(result_of(child), "(1 (2 3))");
+  const std::optional<process_info> info = sched.get_process_info(child);
+  ASSERT_TRUE(info.has_value());
+  EXPECT_EQ(info->name, "kid");
+  EXPECT_EQ(info->parent_pid, parent);
+  EXPECT_EQ(notes_in(noted), 1u) << noted;
+  // A second parent spawning twice: the scheduler noted its fallback already.
+  const int again =
+      run_noting("(begin (spawn-isolated \"1\") (spawn-isolated \"args\" \"b\" 0 5))", noted);
+  EXPECT_EQ(result_of(child_of(again)), "5");
+  EXPECT_EQ(notes_in(noted), 0u) << noted;
+  EXPECT_FALSE(sched.first_isolated_fallback());
+}
+
+// Without args the pid comes back at once and `args` is unbound. Without a spawn context the
+// child still gets a fresh env with the intrinsics (make_spawn_context()'s default, as a set's
+// child does), and the parent's chroot.
+TEST_F(IsolatedSpawn, NoArgsAndNoSpawnContext) {
+  const int unbound = child_of(run("(spawn-isolated \"args\")"));
+  EXPECT_NE(result_of(unbound).find("NameError"), std::string::npos) << result_of(unbound);
+  const int child = child_of(run("(spawn-isolated \"(begin (state-set \\\"y\\\" \\\"2\\\") 7)\")"));
+  EXPECT_EQ(result_of(child), "7");
+  EXPECT_EQ(tree("doc.y").value(), "2");
+}
+
+// IS-4 at unit level: a closure in args, at any depth, raises before anything is drawn or posted:
+// no child, and no fallback (its note not consumed).
+TEST_F(IsolatedSpawn, AClosureInArgsRaisesAndMakesNoChild) {
+  ictx.spawn_context = make_spawn_context();
+  const std::pair<const char *, const char *> cases[] = {
+      {"(spawn-isolated \"1\" \"k\" 0 (list 1 (lambda (x) x)))",
+       "spawn-isolated: cannot store a closure (nested in a list)"},
+      {"(spawn-isolated \"1\" \"k\" 0 (dict \"f\" (lambda (x) x)))",
+       "spawn-isolated: cannot store a closure (nested in a dict)"},
+      {"(spawn-isolated \"1\" \"k\" 0 (lambda (x) x))", "spawn-isolated: cannot store a closure"},
+  };
+  for (const auto &[script, expected] : cases) {
+    SCOPED_TRACE(script);
+    const std::size_t before = sched.list_processes().size();
+    const int parent = run(script);
+    EXPECT_EQ(sched.list_processes().size(), before + 1) << "a child was made";
+    const std::string err = sched.get_exit_error(parent).value_or("");
+    EXPECT_NE(err.find(expected), std::string::npos) << err;
+  }
+  EXPECT_TRUE(sched.first_isolated_fallback()) << "the fallback ran";
+}
+
+// More than four arguments is an error; spawn's own checks apply to the name and priority.
+TEST_F(IsolatedSpawn, ArgumentChecks) {
+  const int five = run("(spawn-isolated \"1\" \"k\" 0 nil 5)");
+  EXPECT_NE(sched.get_exit_error(five).value_or("").find("at most 4"), std::string::npos);
+  const int name = run("(spawn-isolated \"1\" 5)");
+  EXPECT_NE(sched.get_exit_error(name).value_or("").find("spawn-isolated: expected string"),
+            std::string::npos);
+}
+
+// Each isolated child has an account of its own (S3-Q4): a plain spawn's child shares its
+// parent's frame account, a spawn-isolated child's has none. On the async scheduler, which keeps
+// accounts.
+TEST_F(IsolatedSpawn, AChildsAccountIsItsOwn) {
+  async_scheduler async;
+  ictx.sched = &async;
+  ictx.spawn_context =
+      make_spawn_context(nullptr, [](const environment_ptr &e, intrinsics_context &c) {
+        intrinsics_context *const cp = &c; // the child's, which its process keeps alive
+        builtins::register_fn(e, "has-account", [cp](std::span<const value_t>) {
+          const process_ptr &p = cp->sched->current_process();
+          return value_t(p && p->account != nullptr);
+        });
+      });
+  env = builtins::make_default_environment();
+  register_intrinsics(env, &ictx);
+  execute_options opts;
+  opts.env = env;
+  opts.account = std::make_shared<frame_account>();
+  const int parent = async.execute(
+      std::string("(list (spawn \"(has-account)\") (spawn-isolated \"(has-account)\"))"), opts);
+  async.sync_run(std::nullopt, 10.0);
+  const std::optional<value_t> r = async.get_result(parent);
+  ASSERT_TRUE(r.has_value()) << async.get_exit_error(parent).value_or("");
+  const auto &kids = *std::get<list_ptr>(r->v);
+  ASSERT_EQ(kids.size(), 2u);
+  const auto result = [&](const value_t &pid) {
+    const std::optional<value_t> v = async.get_result(static_cast<int>(std::get<int64_t>(pid.v)));
+    return v ? to_string(*v) : std::string("<none>");
+  };
+  EXPECT_EQ(result(kids[0]), "#t");
+  EXPECT_EQ(result(kids[1]), "#f");
+}
+
+// make_spawn_context's own default base is frozen and shared by its children, which are movable
+// only with no after_register (MV-1); a host's base is left as it is and its children are not
+// movable; spawn_flags{movable} is the host's promise, whatever the base and hook.
+TEST_F(SpawnContext, S3b_DefaultBaseFrozenAndMovableOnlyWithoutAHook) {
+  const auto hook = [](const environment_ptr &, intrinsics_context &) {};
+  const spawn_setup a = make_spawn_context()(ictx);
+  const auto sc = make_spawn_context();
+  const spawn_setup b1 = sc(ictx), b2 = sc(ictx);
+  ASSERT_TRUE(a.env && a.env->outer);
+  EXPECT_TRUE(a.env->outer->frozen);
+  EXPECT_FALSE(a.env->frozen);
+  EXPECT_EQ(b1.env->outer, b2.env->outer) << "one base for the callback's children";
+  EXPECT_TRUE(a.movable);
+  EXPECT_TRUE(b1.movable);
+  const spawn_setup hooked = make_spawn_context(nullptr, hook)(ictx);
+  EXPECT_TRUE(hooked.env->outer->frozen);
+  EXPECT_FALSE(hooked.movable);
+  const environment_ptr base = builtins::make_default_environment();
+  const spawn_setup given = make_spawn_context(base)(ictx);
+  EXPECT_FALSE(base->frozen);
+  EXPECT_EQ(given.env->outer, base);
+  EXPECT_FALSE(given.movable);
+  EXPECT_TRUE(make_spawn_context(nullptr, hook, spawn_flags{true})(ictx).movable);
+  EXPECT_TRUE(make_spawn_context(base, nullptr, spawn_flags{true})(ictx).movable);
+  EXPECT_FALSE(make_spawn_context(base, hook, spawn_flags{})(ictx).movable);
+}
+
+namespace {
+// Two exec_groups with no app, for the forwarder's cases: built from a frozen default base each.
+struct two_groups {
+  exec_group a{opts("s3b-i-a")};
+  exec_group b{opts("s3b-i-b")};
+  static exec_group::options opts(const std::string &name) {
+    exec_group::options o;
+    o.name = name;
+    return o;
+  }
+};
+} // namespace
+
+// A plain spawn from a context whose sched is a movable process's forwarder copies the concrete
+// scheduler (resolved()), never the forwarder (SI-5).
+TEST_F(SpawnContext, S3b_APlainChildOfAForwarderGetsTheGroupsScheduler) {
+  two_groups w;
+  group_scheduler_ref fwd(w.a);
+  ictx.sched = &fwd;
+  const spawn_setup s = make_spawn_context()(ictx);
+  const auto child = std::static_pointer_cast<intrinsics_context>(s.context);
+  EXPECT_EQ(child->sched, &w.a.sched());
+  EXPECT_EQ(&fwd.resolved(), &w.a.sched());
+}
+
+// check_future_owner through a forwarder (section 0 row 2): a future made by the bound group's
+// scheduler is the process's own (here it times out at once, as an unfinished call does where
+// nothing can park); another scheduler's raises ForeignFuture. After a rebind, the other way.
+TEST_F(SpawnContext, S3b_CheckFutureOwnerSeesTheBoundScheduler) {
+  two_groups w;
+  group_scheduler_ref fwd(w.b);
+  ictx.sched = &fwd; // the context's natives read it per call
+  env = builtins::make_default_environment();
+  register_intrinsics(env, &ictx);
+  const auto call_a = std::make_shared<async_call>("fa", 1);
+  const auto call_b = std::make_shared<async_call>("fb", 1);
+  w.a.sched().track_async_call(call_a);
+  w.b.sched().track_async_call(call_b);
+  const auto awaited = [&](const std::shared_ptr<async_call> &call) -> std::string {
+    const environment_ptr e = environment::extend(env);
+    e->set("f", make_async_future(call));
+    stackless_evaluator ev(e);
+    try {
+      ev.evaluate_script("(await f 0)");
+      return "returned";
+    } catch (const std::exception &x) {
+      return x.what();
+    }
+  };
+  EXPECT_NE(awaited(call_b).find("no result within"), std::string::npos) << awaited(call_b);
+  EXPECT_NE(awaited(call_a).find(kForeignFutureError), std::string::npos) << awaited(call_a);
+  fwd.bind(w.a); // as a rebind does in an adopt
+  EXPECT_NE(awaited(call_a).find("no result within"), std::string::npos) << awaited(call_a);
+  EXPECT_NE(awaited(call_b).find(kForeignFutureError), std::string::npos) << awaited(call_b);
+  call_a->cancel();
+  call_b->cancel();
 }
