@@ -17,8 +17,10 @@
 #include <cvc/state/state_exec/async_host.h>
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/detail/spawn_targets.h> // S3b (I)
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/exec_group.h>
+#include <cvc/state/state_exec/exec_router.h> // S3b (I)
 #include <cvc/state/state_exec/heap.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/parser.h>
@@ -2749,4 +2751,214 @@ TEST(Groups, ST03_GroupChurnWithKernelsInFlight) {
     EXPECT_LE(threads1, threads0 + 4) << "threads grew with the groups";
   if (handles0 >= 0 && handles1 >= 0)
     EXPECT_LE(handles1, handles0 + 64 + total / 50) << "handles grew with the groups";
+}
+
+// --- S3b (I) ---
+
+// The host-proxied wrapper's group per call, spawn-isolated's placement through a registered set
+// and its fallback in a routed group, and inspect of a pid published elsewhere (threaded-impl/
+// S3.md S3-Q4, S3-Q5, SI-3).
+
+namespace {
+
+// A stand-in spawn set for one owner (detail::spawn_targets): place() records each request, and
+// the owners of its args' lists as it gets them, and hands out pids from 900000; ended() answers
+// from rows a case gives it.
+struct s3bi_targets final : detail::spawn_targets {
+  explicit s3bi_targets(std::string owner) : owner_(std::move(owner)) {}
+  const std::string &owner() const noexcept override { return owner_; }
+  int place(detail::spawn_request &&req) override {
+    std::lock_guard<std::mutex> lock(m);
+    if (req.args)
+      if (const auto *l = std::get_if<list_ptr>(&req.args->v)) {
+        arg_owners.push_back(l->use_count());
+        for (const value_t &e : **l)
+          if (const auto *inner = std::get_if<list_ptr>(&e.v))
+            arg_owners.push_back(inner->use_count());
+      }
+    requests.push_back(std::move(req));
+    return next++;
+  }
+  std::optional<published_process> ended(int pid) const override {
+    std::lock_guard<std::mutex> lock(m);
+    for (const published_process &row : rows)
+      if (row.pid == pid)
+        return row;
+    return std::nullopt;
+  }
+  std::string owner_;
+  mutable std::mutex m;
+  std::vector<detail::spawn_request> requests;
+  std::vector<long> arg_owners;
+  std::vector<published_process> rows;
+  int next = 900000;
+};
+
+// Run `script` in `gw`'s group, pumping the group on this thread until it ends.
+std::string s3bi_run(s2a_group &gw, const std::string &script, int *pid_out = nullptr) {
+  execute_options opts;
+  opts.env = environment::extend(gw.env);
+  opts.max_time = kProcessCeiling;
+  const int pid = gw.g().execute(script, opts);
+  for (int i = 0; i < 100000 && !finished(gw.sched(), pid); ++i)
+    gw.g().pump(steps_only(1000));
+  if (pid_out)
+    *pid_out = pid;
+  return outcome_of(gw.sched(), pid);
+}
+
+} // namespace
+
+// exec_group::install's wrapper resolves its group per call (S3-Q5): a process whose env holds a
+// wrapper another group installed (a movable child's, after a move) proxies its body through the
+// group pumping it. Here group b is attached, its process calls a's wrapper on a worker, and the
+// body runs on b's attaching thread; with the installing group's pool (a's, which nothing pumps)
+// it ran inline on the worker.
+TEST(Groups, S3bI_AHostProxiedWrapperFollowsThePumpingGroup) {
+  s2a_app w(2, 200);
+  if (w.pool.threads() == 0)
+    GTEST_SKIP() << "no worker on this machine";
+  s2a_group a(w.app, w.tree, "s3bi-a"), b(w.app, w.tree, "s3bi-b");
+  const auto caller = std::this_thread::get_id();
+  std::atomic<bool> ran{false};
+  std::thread::id body_on;
+  bool body_in_pump = true;
+  a.g().install(
+      b.env, "where",
+      [&](std::span<const value_t>) -> value_t {
+        body_on = std::this_thread::get_id();
+        body_in_pump = b.g().pumping_here();
+        ran.store(true);
+        return value_t(int64_t(1));
+      },
+      provider_affinity::host_proxied);
+  const int pid = b.submit("(begin (for i (range 20) nil) (+ (where) 1))");
+  {
+    s2a_attached att(w.pool);
+    att.attach(b.g());
+    ASSERT_TRUE(s2a_drive(w.pool, [&] { return ran.load(); }, kCeiling));
+  }
+  for (int i = 0; i < 100000 && !finished(b.sched(), pid); ++i)
+    b.g().pump(steps_only(1000));
+  EXPECT_EQ(b.outcome(pid), "2");
+  EXPECT_EQ(body_on, caller) << "the body ran off b's attaching thread";
+  EXPECT_FALSE(body_in_pump);
+}
+
+// spawn-isolated with a set registered for the caller's owner hands the set a request (S3-Q4's
+// split): the script, a plain spawn's options with no account, the copied args (a later change
+// to the parent's list unseen) or none, and the parent's context; the pid is the set's. The copy
+// is the request's alone when the set gets it: the copy job, still alive then, keeps no owner of
+// it (a movable child's walk at its target would see one).
+TEST(Groups, S3bI_SpawnIsolatedPlacesThroughTheOwnersSet) {
+  s2a_app w(0, 1000);
+  s2a_group gw(w.app, w.tree, "s3bi-o");
+  auto set = std::make_shared<s3bi_targets>("s3bi-o");
+  exec_router &router = w.app.exec_router();
+  router.register_spawn_targets("s3bi-o", set);
+  int parent = -1;
+  const std::string got =
+      s3bi_run(gw,
+               "(begin (set l (list 1 (list 2))) (set p (spawn-isolated \"(+ 1 2)\" \"k\" 3 l)) "
+               "(set-nth (nth l 1) 0 9) (list p (spawn-isolated \"x\")))",
+               &parent);
+  router.unregister_spawn_targets("s3bi-o");
+  EXPECT_EQ(got, "(900000 900001)");
+  ASSERT_EQ(set->requests.size(), 2u);
+  const detail::spawn_request &r = set->requests[0];
+  EXPECT_EQ(r.script, "(+ 1 2)");
+  EXPECT_EQ(r.opts.name, "k");
+  EXPECT_EQ(r.opts.priority, 3);
+  EXPECT_EQ(r.opts.owner, "s3bi-o");
+  EXPECT_EQ(r.opts.parent_pid, parent);
+  EXPECT_EQ(r.opts.account, nullptr);
+  EXPECT_EQ(r.opts.env, nullptr) << "the set makes the child's env";
+  EXPECT_EQ(r.parent, &gw.ictx);
+  ASSERT_TRUE(r.args.has_value());
+  EXPECT_EQ(to_string(*r.args), "(1 (2))");
+  EXPECT_EQ(set->arg_owners, (std::vector<long>{1, 1})) << "another owner of the copied args";
+  EXPECT_FALSE(set->requests[1].args.has_value());
+  EXPECT_TRUE(gw.sched().first_isolated_fallback()) << "it fell back";
+  EXPECT_EQ(gw.sched().list_processes().size(), 1u) << "a child was made here";
+}
+
+// Without a set for its owner, an owned caller in a routed group falls back (S3-Q4): the child
+// runs in the caller's group, written to the directory as any child there; the note consumed. A
+// closure in args raises first: no child, no directory entry.
+TEST(Groups, S3bI_AnOwnedCallerWithNoSetFallsBack) {
+  s2a_app w(0, 1000);
+  s2a_group gw(w.app, w.tree, "s3bi-x");
+  exec_directory &dir = w.app.exec_router().directory();
+  const std::size_t entries = dir.size();
+  int parent = -1;
+  const std::string refused =
+      s3bi_run(gw, "(spawn-isolated \"1\" \"k\" 0 (list 1 (lambda () 1)))", &parent);
+  EXPECT_NE(refused.find("spawn-isolated: cannot store a closure (nested in a list)"),
+            std::string::npos)
+      << refused;
+  EXPECT_EQ(gw.sched().list_processes().size(), 1u);
+  EXPECT_EQ(dir.size(), entries + 1) << "only the parent is in the directory";
+  EXPECT_TRUE(gw.sched().first_isolated_fallback()) << "the refused spawn fell back";
+  const std::string got = s3bi_run(gw, "(spawn-isolated \"(+ 1 2)\" \"k\")", &parent);
+  const int child = std::stoi(got);
+  for (int i = 0; i < 100000 && !finished(gw.sched(), child); ++i)
+    gw.g().pump(steps_only(1000));
+  EXPECT_EQ(gw.outcome(child), "3");
+  const std::optional<directory_entry> e = dir.find(child);
+  ASSERT_TRUE(e.has_value());
+  EXPECT_TRUE(e->group == gw.g().route());
+  EXPECT_EQ(e->owner, "s3bi-x");
+}
+
+// inspect of a pid the caller's scheduler lacks (S3-Q4, SI-3): an owned caller sees its owner's
+// process in another group as that group published it, then an ended child from its owner's set's
+// ring, with a published row's fields; another owner, and an unowned caller, see nil.
+TEST(Groups, S3bI_InspectOfAPidPublishedElsewhere) {
+  s2a_app w(0, 1000);
+  const auto owned_by = [](const char *owner) {
+    return [owner](exec_group::options &o) { o.owner = owner; };
+  };
+  s2a_group a(w.app, w.tree, "s3bi-a", group_affinity::any, owned_by("o"));
+  s2a_group b(w.app, w.tree, "s3bi-b", group_affinity::any, owned_by("o"));
+  s2a_group x(w.app, w.tree, "s3bi-x", group_affinity::any, owned_by("x"));
+  s2a_group u(w.app, w.tree, "s3bi-u", group_affinity::any, owned_by(""));
+  execute_options opts;
+  opts.env = environment::extend(b.env);
+  opts.name = "kid";
+  opts.priority = 2;
+  opts.max_time = kProcessCeiling;
+  const int kid = b.g().execute(std::string("(begin (msg-recv \"never\") 1)"), opts);
+  b.g().pump(steps_only(100)); // it waits, and b publishes its row
+  const std::optional<published_process> row = w.app.exec_router().info(kid);
+  ASSERT_TRUE(row.has_value());
+  ASSERT_EQ(row->status, process_status::waiting) << outcome_of(b.sched(), kid);
+  const std::string inspect = "(inspect " + std::to_string(kid) + ")";
+  const std::string seen = s3bi_run(a, inspect);
+  EXPECT_NE(seen.find("\"name\": \"kid\""), std::string::npos) << seen;
+  EXPECT_NE(seen.find("\"status\": \"" + std::string(to_string(row->status)) + "\""),
+            std::string::npos)
+      << seen;
+  EXPECT_NE(seen.find("\"priority\": 2"), std::string::npos) << seen;
+  EXPECT_NE(seen.find("\"pid\": " + std::to_string(kid)), std::string::npos) << seen;
+  EXPECT_NE(seen.find("\"waiting_on\""), std::string::npos) << seen;
+  EXPECT_EQ(s3bi_run(x, inspect), "nil");
+  EXPECT_EQ(s3bi_run(u, inspect), "nil");
+
+  auto set = std::make_shared<s3bi_targets>("o");
+  published_process gone;
+  gone.pid = 777777;
+  gone.name = "gone";
+  gone.owner = "o";
+  gone.status = process_status::terminated;
+  gone.steps = 12;
+  set->rows.push_back(gone);
+  w.app.exec_router().register_spawn_targets("o", set);
+  const std::string ended = s3bi_run(a, "(inspect 777777)");
+  const std::string other = s3bi_run(x, "(inspect 777777)");
+  w.app.exec_router().unregister_spawn_targets("o");
+  EXPECT_NE(ended.find("\"name\": \"gone\""), std::string::npos) << ended;
+  EXPECT_NE(ended.find("\"status\": \"terminated\""), std::string::npos) << ended;
+  EXPECT_NE(ended.find("\"steps\": 12"), std::string::npos) << ended;
+  EXPECT_EQ(other, "nil");
+  EXPECT_EQ(s3bi_run(a, "(inspect 777777)"), "nil") << "the set is gone";
 }

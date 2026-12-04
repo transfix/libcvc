@@ -1,10 +1,13 @@
 // group_scheduler_ref: a movable process's scheduler, forwarding to the group holding it (Stage 3,
-// S3-Q5; group_scheduler_ref.h has the rules). S3b.0 writes the forwarding; S3b.3 (I) owns this
-// file and builds make_movable.
+// S3-Q5; group_scheduler_ref.h has the rules), and make_movable, which makes a spawn context's
+// child movable in a spawn set's group (S3b.3).
+#include <cvc/state/state_exec/async_host.h>
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/exec_group.h>
 #include <cvc/state/state_exec/group_scheduler_ref.h>
 #include <cvc/state/state_exec/intrinsics.h>
+#include <cvc/state/state_exec/memory_tracker.h>
+#include <memory>
 #include <stdexcept>
 
 namespace cvc::state_exec {
@@ -14,7 +17,10 @@ scheduler_base &bound(exec_group *g) { return g->sched(); }
 const scheduler_base &bound_const(exec_group *g) { return g->sched(); }
 } // namespace
 
-scheduler_base &group_scheduler_ref::resolved() noexcept { return bound(group_); }
+// Unbound (never so once make_movable made it): itself, so an identity check sees no group's.
+scheduler_base &group_scheduler_ref::resolved() noexcept {
+  return group_ ? bound(group_) : static_cast<scheduler_base &>(*this);
+}
 
 int group_scheduler_ref::execute(const std::string &script, const execute_options &opts) {
   return bound(group_).execute(script, opts);
@@ -103,8 +109,55 @@ exec_router *group_scheduler_ref::app_router() const noexcept {
   return group_ ? bound_const(group_).app_router() : nullptr;
 }
 
-std::function<void(exec_group &)> make_movable(spawn_setup &, exec_group &) {
-  throw std::logic_error("make_movable: not built yet (S3b.3)");
+namespace {
+
+// What a movable child's process keeps alive (execute_options::keep_alive): its spawn context's
+// context, which holds its intrinsics_context, and the forwarder that context's sched points at.
+// Only the process owns it (the walk's check_keep_alive); the rebind holds raw pointers into it.
+struct movable_context {
+  group_scheduler_ref sched;     // declared first, so it goes after the context that points at it
+  std::shared_ptr<void> context; // the spawn_setup's: an intrinsics_context (spawn_setup::movable)
+};
+
+memory_tracker *tracker_of(exec_group &g) {
+  // Intrinsics only read it (memory-usage), on the group's thread.
+  return const_cast<memory_tracker *>(&g.sched().mem_tracker());
+}
+
+// The group's async host: made at its first use (exec_group::host, under its once flag),
+// which can only fail for want of memory; then none, and the per-call async functions raise
+// RuntimeError (register_async_fn's per-call form) rather than the rebind throwing.
+async_host *host_of(exec_group &g) noexcept {
+  try {
+    return &g.host();
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+} // namespace
+
+std::function<void(exec_group &)> make_movable(spawn_setup &setup, exec_group &group) {
+  if (!setup.movable || !setup.context)
+    throw std::logic_error("make_movable: the spawn context's result is not movable");
+  // What can throw comes first, so a throw leaves `setup` as it was.
+  async_host &host = group.host();
+  auto holder = std::make_shared<movable_context>();
+  holder->context = std::move(setup.context);
+  auto *const ctx = static_cast<intrinsics_context *>(holder->context.get());
+  group_scheduler_ref *const fwd = &holder->sched;
+  fwd->bind(group);
+  ctx->sched = fwd;
+  ctx->host = &host;
+  ctx->tracker = tracker_of(group);
+  setup.context = std::move(holder);
+  // Called by the adopt, on the adopting group's thread under its token (async_scheduler.h's
+  // rules), after the source's last use of the child: it follows the group from then on.
+  return [fwd, ctx](exec_group &to) noexcept {
+    fwd->bind(to);
+    ctx->host = host_of(to);
+    ctx->tracker = tracker_of(to);
+  };
 }
 
 } // namespace cvc::state_exec
