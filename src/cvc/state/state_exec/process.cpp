@@ -420,7 +420,7 @@ void process_table::update(process &p) {
     if (e.slot != none)
       release_slot(p);
   } else {
-    const bool want = runnable_status(p.status);
+    const bool want = runnable_status(p.status) && !e.frozen; // a frozen one waits for its thaw
     const int key = level_key(p);
     if (&p == runner_ && want && key != run_level_) {
       // A run's process re-levelled (Stage S): at a worse level another process may be better
@@ -851,7 +851,7 @@ bool process_table::check() const {
     if (!finished &&
         (e.slot >= slots_.size() || slots_[e.slot] == nullptr || slots_[e.slot]->get() != &p))
       return false;
-    const bool want_q = !finished && runnable_status(p.status);
+    const bool want_q = !finished && runnable_status(p.status) && !e.frozen;
     if (e.queued != want_q || (want_q && e.level != level_key(p)))
       return false;
     queued += e.queued;

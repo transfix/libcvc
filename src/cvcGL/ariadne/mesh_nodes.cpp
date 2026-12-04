@@ -50,6 +50,10 @@
 #include <cvc/geometry/geometry.h>
 #include <cvc/geometry/geometry_file_io.h>
 #include <cvc/geometry/mesh_ops.h>
+#include <cvc/geometry/pocket_tunnel.h>               // mesh_lab's pocket_tunnel request
+#include <cvc/geometry/pocket_tunnel_params.h>        // ... its parameters as keys
+#include <cvc/geometry/secondary_structures.h>        // mesh_lab's secondary_structures request
+#include <cvc/geometry/secondary_structures_params.h> // ... its parameters as keys
 #include <cvc/geometry/simplify.h>
 #include <cvc/geometry/skeleton.h>        // mesh_lab's skeleton request
 #include <cvc/geometry/skeleton_params.h> // ... its parameters as keys
@@ -71,6 +75,7 @@
 #include <cvc/volume/volume.h>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -234,6 +239,49 @@ cvc::geometry tetrahedralize_interval(const cvc::volume &vol, double a, double b
   (void)improve;
   (void)improve_iterations;
   throw std::runtime_error("mesher unavailable");
+#endif
+}
+
+bool is_molecule_path(cvc::app &app, const std::string &path) {
+  std::string ext = std::filesystem::path(path).extension().string();
+  for (char &c : ext)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const std::vector<std::string> exts = cvc::mol::molecule_read_extensions(app);
+  return !ext.empty() && std::find(exts.begin(), exts.end(), ext) != exts.end();
+}
+
+cvc::geometry molecule_mesh(cvc::app &app, const std::string &path,
+                            const molecule_surface_spec &spec) {
+#ifdef CVC_ENABLE_MESHER
+  cvc::mol::molecule_read_params rp;
+  rp.hydrogens = spec.hydrogens;
+  const cvc::mol::molecule m = cvc::mol::read_molecule(app, path, rp);
+  cvc::mol::blur_params bp;
+  bp.blobbiness = spec.blobbiness;
+  bp.resolution = spec.resolution;
+  const cvc::volume v = cvc::mol::blur(app, m, bp);
+  cvc::geometry g = cvc::iso(v, spec.isovalue);
+  if (g.const_tris().empty()) {
+    double peak = 0.0;
+    for (std::uint64_t z = 0; z < v.ZDim(); ++z)
+      for (std::uint64_t y = 0; y < v.YDim(); ++y)
+        for (std::uint64_t x = 0; x < v.XDim(); ++x)
+          peak = std::max(peak, v(x, y, z));
+    const auto text = [](double x) {
+      char b[32];
+      std::snprintf(b, sizeof b, "%.6g", x);
+      return std::string(b);
+    };
+    throw std::runtime_error("the molecule's surface at isovalue " + text(spec.isovalue) +
+                             " is empty: its density peaks at " + text(peak));
+  }
+  return g;
+#else
+  (void)app;
+  (void)path;
+  (void)spec;
+  throw std::runtime_error("this build has no isosurfacing (CVC_ENABLE_MESHER), so it can't make "
+                           "a molecule's surface");
 #endif
 }
 
@@ -755,46 +803,17 @@ ari::ResolvedFile resolve_spec_file(cvc::app &app, const SourceSpec &s) {
 
 // Whether `path` is a molecule file the app reads (cvc::mol: .pdb, .ent, .pqr, .xyzr).
 bool is_molecule_file(cvc::app &app, const std::string &path) {
-  std::string ext = std::filesystem::path(path).extension().string();
-  for (char &c : ext)
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  const std::vector<std::string> exts = cvc::mol::molecule_read_extensions(app);
-  return !ext.empty() && std::find(exts.begin(), exts.end(), ext) != exts.end();
+  return is_molecule_path(app, path);
 }
 
 // A molecule's surface: the isosurface of its blur map (SourceSpec says which).
 cvc::geometry molecule_surface(cvc::app &app, const std::string &path, const SourceSpec &s) {
-#ifdef CVC_ENABLE_MESHER
-  cvc::mol::molecule_read_params rp;
-  rp.hydrogens = s.hydrogens;
-  const cvc::mol::molecule m = cvc::mol::read_molecule(app, path, rp);
-  cvc::mol::blur_params bp;
-  bp.blobbiness = s.blobbiness;
-  bp.resolution = s.resolution;
-  const cvc::volume v = cvc::mol::blur(app, m, bp);
-  cvc::geometry g = cvc::iso(v, s.isovalue);
-  if (g.const_tris().empty()) {
-    double peak = 0.0;
-    for (std::uint64_t z = 0; z < v.ZDim(); ++z)
-      for (std::uint64_t y = 0; y < v.YDim(); ++y)
-        for (std::uint64_t x = 0; x < v.XDim(); ++x)
-          peak = std::max(peak, v(x, y, z));
-    const auto text = [](double x) {
-      char b[32];
-      std::snprintf(b, sizeof b, "%.6g", x);
-      return std::string(b);
-    };
-    throw std::runtime_error("the molecule's surface at isovalue " + text(s.isovalue) +
-                             " is empty: its density peaks at " + text(peak));
-  }
-  return g;
-#else
-  (void)app;
-  (void)path;
-  (void)s;
-  throw std::runtime_error("this build has no isosurfacing (CVC_ENABLE_MESHER), so it can't make "
-                           "a molecule's surface");
-#endif
+  molecule_surface_spec m;
+  m.blobbiness = s.blobbiness;
+  m.resolution = s.resolution;
+  m.isovalue = s.isovalue;
+  m.hydrogens = s.hydrogens;
+  return molecule_mesh(app, path, m);
 }
 
 // A source's mesh, read with app's geometry handlers (or, for a molecule file, its blur map's
@@ -989,6 +1008,58 @@ struct SkeletonKeys {
   std::string points, strands, sheets, clusters, lines, triangles, warnings; // info.*, published
 };
 
+// --- mesh_lab: PocketTunnel and SecondaryStructures ----------------------------------------------
+//
+// `pocket_tunnel` (cvc::pocket_tunnel, docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §3, T5b) and
+// `secondary_structures` (cvc::find_secondary_structures) are requests like `skeleton`, run the
+// same way on the shown mesh: a sliced task on the app's scheduler; parameters (their tables) under
+// <node>.mesh_ops.<request>, read when it starts (a missing key seeded from the node's prop of that
+// name, else the default; a bad value reported in status and nothing run); job_keys' busy,
+// stoppable, status, progress, phase under the same base; the result drawn in the node's children,
+// counted under info.*, its warnings in warnings, and its parts on the data channel at
+// <node>.<request>.<part>; `stop` ends a run and keeps the last result; a new mesh clears it. One
+// request runs at a time, a skeleton included: the others wait in the key.
+//   pocket_tunnel: the shown features' boundary facets, coloured as the legacy library coloured
+//     them, in the child <id>_pockets (tag `pockets`, view.show); info.{points, tunnels, pockets,
+//     voids, shown, triangles}; data <node>.pocket_tunnel.surface.
+//   secondary_structures: the helices' cylinders in <id>_helices and the sheets' polygons in
+//     <id>_beta_sheets (tag `secondary`, view.helices and view.sheets); info.{points, helices,
+//     sheets, helix_candidates, sheet_candidates, helix_lengths, sheet_areas}; data
+//     <node>.secondary_structures.{helices, sheets, skeleton}.
+template <class R> struct ToolRun {
+  std::shared_ptr<cvc::result_job<R>> job;
+  int pid = -1;           // its sliced task
+  std::size_t points = 0; // the vertices of the mesh it reads
+  std::string params;     // the parameters it started with (params_signature)
+  // Written by the hooks before `done`, read by the tick after it.
+  std::atomic<bool> done{false};
+  bool ok = false; // a result in `result`; else `status` says why there is none
+  R result;
+  std::string status;
+};
+
+template <class P, class R> struct LabTool {
+  using params_type = P;
+  using result_type = R;
+  std::string request; // the request that starts it, and its keys' name
+  std::string base;    // <node>.mesh_ops.<request>: parameters and job keys
+  std::string data;    // <node>.<request>: the data channel
+  std::unique_ptr<cvc::job_keys> keys;
+  P seed;                          // the node's prop of the request's name, over the defaults
+  std::shared_ptr<ToolRun<R>> run; // in flight
+  bool have = false;               // the children show a result
+};
+
+struct PocketTool : LabTool<cvc::pocket_tunnel_params, cvc::pocket_tunnels> {
+  std::weak_ptr<GeometryNode> child;
+  std::string show;
+};
+
+struct SecondaryTool : LabTool<cvc::secondary_params, cvc::secondary_structures> {
+  std::weak_ptr<GeometryNode> helices, sheets;
+  std::string show_helices, show_sheets;
+};
+
 struct MeshKeys {
   std::string request, busy, status, nv, nf;
   std::string smooth_method, smooth_iterations, smooth_lambda, smooth_fix_boundary;
@@ -1029,15 +1100,27 @@ struct MeshLabRT {
   cvc::skeleton_params sk_seed;
   std::shared_ptr<SkeletonRun> skel;
   bool have_skeleton = false;
+  // PocketTunnel and SecondaryStructures, run as the skeleton is.
+  PocketTool pt;
+  SecondaryTool ss;
   std::unique_ptr<cvc::async_lane> lane; // last: destroyed (drained, joined) before the rest
 
   ~MeshLabRT() {
     if (job)
       job->cancel = true;
-    if (skel && skel->pid >= 0 && app)
+    if (!app)
+      return;
+    if (skel && skel->pid >= 0)
       cvc::cancel_sliced_job(*app, skel->pid);
+    if (pt.run && pt.run->pid >= 0)
+      cvc::cancel_sliced_job(*app, pt.run->pid);
+    if (ss.run && ss.run->pid >= 0)
+      cvc::cancel_sliced_job(*app, ss.run->pid);
   }
 };
+
+// Whether a skeleton, pockets or secondary structures run: the mesh they read stays the one shown.
+bool tool_running(const MeshLabRT &rt) { return rt.skel || rt.pt.run || rt.ss.run; }
 
 SourceSpec mesh_source_from_keys(const MeshLabRT &rt) {
   cvc::app &a = *rt.app;
@@ -1204,9 +1287,10 @@ void launch_mesh_job(MeshLabRT &rt, const std::string &op) {
   }
 }
 
-// mesh_ops.busy: 1 while a lane job or a skeleton runs (the components grey their commands out).
+// mesh_ops.busy: 1 while a lane job or a skeleton, pockets or secondary structures run (the
+// components grey their commands out).
 void publish_mesh_busy(MeshLabRT &rt) {
-  ari::write<int>(*rt.app, rt.k.busy, rt.job || rt.skel ? 1 : 0);
+  ari::write<int>(*rt.app, rt.k.busy, rt.job || tool_running(rt) ? 1 : 0);
 }
 
 // The parameters as one line ("robust=0 big_ball_ratio=0.0625 ..."): what a run started with, so
@@ -1406,6 +1490,353 @@ bool follow_skeleton(MeshLabRT &rt) {
   return false;
 }
 
+// --- mesh_lab: PocketTunnel and SecondaryStructures, the run -------------------------------------
+
+// The parameters as one line ("pockets=3 tunnels=3 ..."): what a run started with, so its end can
+// tell whether the keys changed while it ran.
+template <class P> std::string params_signature(const P &p) {
+  std::string sig, v;
+  for (const std::string &name : cvc::param_names<P>())
+    if (cvc::param_get_text(p, name, v))
+      sig += name + "=" + v + " ";
+  return sig;
+}
+
+// The parameters under the tool's base (a missing key seeded from the prop, else the default; the
+// keys' properties written), with what is wrong with them.
+template <class Tool>
+cvc::param_result<typename Tool::params_type> read_tool_params(MeshLabRT &rt, Tool &t) {
+  using P = typename Tool::params_type;
+  try {
+    return cvc::params_from_state<P>(ari::write_node(*rt.app, t.base), t.seed);
+  } catch (const std::exception &e) {
+    cvc::param_result<P> r;
+    r.value = t.seed;
+    r.errors.push_back(e.what());
+    return r;
+  }
+}
+
+// Start the tool's run of the job `make` makes from its parameters, on the shown mesh. False when
+// it did not start (its status says why).
+template <class Tool>
+bool launch_tool(MeshLabRT &rt, Tool &t,
+                 const std::function<std::unique_ptr<cvc::result_job<typename Tool::result_type>>(
+                     const typename Tool::params_type &)> &make,
+                 const std::string &what) {
+  using R = typename Tool::result_type;
+  cvc::app &a = *rt.app;
+  const auto p = read_tool_params(rt, t);
+  if (!p.ok()) {
+    t.keys->finished("error: " + p.message());
+    return false;
+  }
+  auto run = std::make_shared<ToolRun<R>>();
+  run->points = rt.current->const_points().size();
+  run->params = params_signature(p.value);
+  try {
+    run->job = make(p.value); // stores its input; no work yet
+  } catch (const std::exception &e) {
+    t.keys->finished(std::string("error: ") + e.what());
+    return false;
+  }
+  t.run = run;
+  t.keys->started(what + " of " + std::to_string(run->points) + " points...");
+  publish_mesh_busy(rt);
+  cvc::sliced_task_options o;
+  o.kind = "mesh_lab";
+  o.subject = t.request + " " + t.base;
+  o.owner = "mesh_lab:" + t.base;
+  // The hooks run on the scheduler thread and touch only the run (never the node or state).
+  o.on_done = [run](cvc::sliced_job &) {
+    cvc::result_job<R> &j = *run->job;
+    if (j.failed()) {
+      run->status = "error: " + j.error();
+    } else {
+      try {
+        run->result = j.take_result();
+        run->ok = true;
+      } catch (const std::exception &e) {
+        run->status = std::string("error: ") + e.what();
+      }
+    }
+    run->done.store(true, std::memory_order_release);
+  };
+  o.on_cancelled = [run](cvc::sliced_job &) {
+    run->status = "stopped";
+    run->done.store(true, std::memory_order_release);
+  };
+  std::string why;
+  run->pid = cvc::schedule_sliced_job(a, run->job, o, &why);
+  if (run->pid < 0) {
+    run->status = "error: the job could not start: " + why;
+    run->done.store(true, std::memory_order_release);
+  } else {
+    t.keys->pid(run->pid);
+  }
+  return true;
+}
+
+// The tool's run in flight: a `stop` at the head of the request key ends it, and its progress is
+// published. Once its hooks have handed the result over, the run, taken off the tool; else null.
+template <class Tool>
+std::shared_ptr<ToolRun<typename Tool::result_type>> follow_tool(MeshLabRT &rt, Tool &t) {
+  if (!t.run)
+    return nullptr;
+  cvc::app &a = *rt.app;
+  auto &run = *t.run;
+  if (!run.done.load(std::memory_order_acquire)) {
+    std::string rest;
+    if (first_word(ari::read_or<std::string>(a, rt.k.request, ""), &rest) == "stop") {
+      ari::write<std::string>(a, rt.k.request, rest); // what follows the stop waits for the end
+      run.job->cancel(); // thread-safe: the step running (or the next) ends it, then on_cancelled
+      t.keys->stopping();
+    }
+    // A task ended with no hook (cancel_sliced_job, kill_owner, the scheduler's teardown).
+    if (!cvc::sliced_job_running(a, run.pid) && !run.done.load(std::memory_order_acquire)) {
+      run.status = "stopped";
+      run.done.store(true, std::memory_order_release);
+    }
+  }
+  if (!run.done.load(std::memory_order_acquire)) {
+    t.keys->progress(*run.job); // its progress and phase are safe to read while a step runs
+    return nullptr;
+  }
+  return std::move(t.run);
+}
+
+// A count under info.*, or "-" with no result.
+void publish_count(cvc::app &a, const std::string &base, const char *key, bool have, double n) {
+  const std::string path = ari::resolve_bind(base, key);
+  if (have)
+    ari::write<double>(a, path, n);
+  else
+    ari::write<std::string>(a, path, "-");
+}
+
+void publish_warnings(cvc::app &a, const std::string &base, const std::vector<std::string> *w) {
+  std::string text;
+  if (w)
+    for (const std::string &line : *w)
+      text += (text.empty() ? "" : "\n") + line;
+  ari::write<std::string>(a, ari::resolve_bind(base, "warnings"), text);
+}
+
+// Parts on the data channel at <data>.<name> (copies share their data), or nothing.
+void publish_parts(cvc::app &a, const std::string &data,
+                   std::initializer_list<std::pair<const char *, const cvc::geometry *>> parts) {
+  for (const auto &p : parts) {
+    try {
+      ari::write_node(a, data + "." + p.first)
+          .data(p.second ? boost::any(*p.second) : boost::any());
+    } catch (const std::exception &) {
+    }
+  }
+}
+
+// The status of a finished run: `done`, its warnings counted, and a note when a parameter changed
+// while it ran (it applies to the next run, §1.5).
+template <class Tool>
+std::string finished_status(MeshLabRT &rt, Tool &t, std::string done, std::size_t warnings,
+                            const std::string &started_with) {
+  if (warnings)
+    done += ", " + std::to_string(warnings) + " warning" + (warnings == 1 ? "" : "s");
+  if (params_signature(read_tool_params(rt, t).value) != started_with)
+    done += "; the parameters changed while it ran: run it again to use them";
+  return done;
+}
+
+// Reads `prop` (a map of the table's fields) into the tool's seed; a bad one is a realize warning.
+template <class Tool>
+void seed_tool(Tool &t, const ari::Value &props, const char *prop,
+               const std::function<void(const std::string &)> &warn) {
+  using P = typename Tool::params_type;
+  const ari::Value *sp = props.find(prop);
+  if (!sp)
+    return;
+  std::vector<std::pair<std::string, std::string>> given;
+  if (sp->is_map())
+    for (const ari::Value::Entry &e : sp->entries)
+      given.emplace_back(e.first, e.second.is_scalar() ? e.second.scalar : std::string("?"));
+  const cvc::param_result<P> r = cvc::params_from_strings(given, t.seed);
+  if (!sp->is_map())
+    warn(std::string(prop) + ": wants a map of its parameters; ignored");
+  else if (!r.ok())
+    warn(std::string(prop) + ": " + r.message() + " (the defaults stand for those)");
+  else
+    t.seed = r.value;
+}
+
+// ... pocket_tunnel ...
+
+void publish_pocket_info(MeshLabRT &rt, const cvc::pocket_tunnels *r, std::size_t points) {
+  cvc::app &a = *rt.app;
+  const std::string &b = rt.pt.base;
+  int shown = 0;
+  if (r)
+    for (const cvc::pocket_feature &f : r->features)
+      shown += f.shown >= 0;
+  publish_count(a, b, "info.points", r != nullptr, double(points));
+  publish_count(a, b, "info.tunnels", r != nullptr, r ? r->tunnels : 0);
+  publish_count(a, b, "info.pockets", r != nullptr, r ? r->pockets : 0);
+  publish_count(a, b, "info.voids", r != nullptr, r ? r->voids : 0);
+  publish_count(a, b, "info.shown", r != nullptr, shown);
+  publish_count(a, b, "info.triangles", r != nullptr,
+                r ? double(r->surface.const_tris().size()) : 0.0);
+  publish_warnings(a, b, r ? &r->warnings : nullptr);
+  publish_parts(a, rt.pt.data, {{"surface", r ? &r->surface : nullptr}});
+}
+
+void follow_pocket_view(MeshLabRT &rt) {
+  cvc::app &a = *rt.app;
+  show_child(a, rt.pt.child.lock().get(), rt.pt.have && ari::read_bool_or(a, rt.pt.show, 1) != 0);
+}
+
+// The mesh changed under the features: they are not this mesh's any more.
+void clear_pockets(MeshLabRT &rt) {
+  if (!rt.pt.have)
+    return;
+  rt.pt.have = false;
+  if (std::shared_ptr<GeometryNode> c = rt.pt.child.lock())
+    swap_geometry(*c, cvc::geometry());
+  follow_pocket_view(rt);
+  publish_pocket_info(rt, nullptr, 0);
+  ari::write<std::string>(*rt.app, rt.pt.keys->path("status"),
+                          "cleared: the mesh changed (run it again)");
+}
+
+bool launch_pockets(MeshLabRT &rt) {
+  const std::shared_ptr<const cvc::geometry> mesh = rt.current;
+  return launch_tool(
+      rt, rt.pt,
+      [mesh](const cvc::pocket_tunnel_params &p) { return cvc::pocket_tunnel_job(*mesh, p); },
+      "pockets and tunnels");
+}
+
+void apply_pockets(MeshLabRT &rt, ToolRun<cvc::pocket_tunnels> &run) {
+  if (!run.ok) {
+    rt.pt.keys->finished(run.status.empty() ? std::string("stopped") : run.status);
+    return;
+  }
+  const cvc::pocket_tunnels &r = run.result;
+  if (std::shared_ptr<GeometryNode> c = rt.pt.child.lock())
+    swap_geometry(*c, r.surface);
+  rt.pt.have = true;
+  follow_pocket_view(rt);
+  publish_pocket_info(rt, &r, run.points);
+  int shown = 0;
+  for (const cvc::pocket_feature &f : r.features)
+    shown += f.shown >= 0;
+  rt.pt.keys->finished(finished_status(
+      rt, rt.pt,
+      "done: " + std::to_string(r.tunnels) + " tunnels, " + std::to_string(r.pockets) +
+          " pockets, " + std::to_string(r.voids) + " voids (" + std::to_string(shown) +
+          " shown) from " + std::to_string(run.points) + " points",
+      r.warnings.size(), run.params));
+}
+
+void follow_pockets(MeshLabRT &rt) {
+  if (const auto done = follow_tool(rt, rt.pt)) {
+    apply_pockets(rt, *done);
+    publish_mesh_busy(rt);
+  }
+}
+
+// ... secondary_structures ...
+
+// Numbers as text, a space between: "21.4 18.2 9.75".
+std::string number_list(const std::vector<double> &v) {
+  std::string out;
+  for (double x : v)
+    out += (out.empty() ? "" : " ") + fmt_value(x);
+  return out;
+}
+
+void publish_secondary_info(MeshLabRT &rt, const cvc::secondary_structures *s, std::size_t points) {
+  cvc::app &a = *rt.app;
+  const std::string &b = rt.ss.base;
+  publish_count(a, b, "info.points", s != nullptr, double(points));
+  publish_count(a, b, "info.helices", s != nullptr, s ? double(s->helices.size()) : 0.0);
+  publish_count(a, b, "info.sheets", s != nullptr, s ? double(s->sheets.size()) : 0.0);
+  publish_count(a, b, "info.helix_candidates", s != nullptr, s ? s->helix_candidates : 0);
+  publish_count(a, b, "info.sheet_candidates", s != nullptr, s ? s->sheet_candidates : 0);
+  std::vector<double> lengths, areas;
+  if (s) {
+    for (const cvc::secondary_helix &h : s->helices)
+      lengths.push_back(h.length);
+    for (const cvc::secondary_sheet &sh : s->sheets)
+      areas.push_back(sh.area);
+  }
+  ari::write<std::string>(a, ari::resolve_bind(b, "info.helix_lengths"),
+                          s ? number_list(lengths) : std::string("-"));
+  ari::write<std::string>(a, ari::resolve_bind(b, "info.sheet_areas"),
+                          s ? number_list(areas) : std::string("-"));
+  publish_warnings(a, b, s ? &s->warnings : nullptr);
+  publish_parts(a, rt.ss.data,
+                {{"helices", s ? &s->helix_geometry : nullptr},
+                 {"sheets", s ? &s->sheet_geometry : nullptr},
+                 {"skeleton", s ? &s->skeleton_geometry : nullptr}});
+}
+
+void follow_secondary_view(MeshLabRT &rt) {
+  cvc::app &a = *rt.app;
+  show_child(a, rt.ss.helices.lock().get(),
+             rt.ss.have && ari::read_bool_or(a, rt.ss.show_helices, 1) != 0);
+  show_child(a, rt.ss.sheets.lock().get(),
+             rt.ss.have && ari::read_bool_or(a, rt.ss.show_sheets, 1) != 0);
+}
+
+void clear_secondary(MeshLabRT &rt) {
+  if (!rt.ss.have)
+    return;
+  rt.ss.have = false;
+  for (const std::weak_ptr<GeometryNode> &w : {rt.ss.helices, rt.ss.sheets})
+    if (std::shared_ptr<GeometryNode> c = w.lock())
+      swap_geometry(*c, cvc::geometry());
+  follow_secondary_view(rt);
+  publish_secondary_info(rt, nullptr, 0);
+  ari::write<std::string>(*rt.app, rt.ss.keys->path("status"),
+                          "cleared: the mesh changed (run it again)");
+}
+
+bool launch_secondary(MeshLabRT &rt) {
+  cvc::app *const a = rt.app;
+  const std::shared_ptr<const cvc::geometry> mesh = rt.current;
+  return launch_tool(
+      rt, rt.ss,
+      [a, mesh](const cvc::secondary_params &p) {
+        return cvc::find_secondary_structures_job(*a, *mesh, p);
+      },
+      "secondary structures");
+}
+
+void apply_secondary(MeshLabRT &rt, ToolRun<cvc::secondary_structures> &run) {
+  if (!run.ok) {
+    rt.ss.keys->finished(run.status.empty() ? std::string("stopped") : run.status);
+    return;
+  }
+  const cvc::secondary_structures &s = run.result;
+  if (std::shared_ptr<GeometryNode> c = rt.ss.helices.lock())
+    swap_geometry(*c, s.helix_geometry);
+  if (std::shared_ptr<GeometryNode> c = rt.ss.sheets.lock())
+    swap_geometry(*c, s.sheet_geometry);
+  rt.ss.have = true;
+  follow_secondary_view(rt);
+  publish_secondary_info(rt, &s, run.points);
+  rt.ss.keys->finished(finished_status(rt, rt.ss,
+                                       "done: " + std::to_string(s.helices.size()) + " helices, " +
+                                           std::to_string(s.sheets.size()) + " sheets from " +
+                                           std::to_string(run.points) + " points",
+                                       s.warnings.size(), run.params));
+}
+
+void follow_secondary(MeshLabRT &rt) {
+  if (const auto done = follow_tool(rt, rt.ss)) {
+    apply_secondary(rt, *done);
+    publish_mesh_busy(rt);
+  }
+}
+
 void publish_mesh_stats(MeshLabRT &rt) {
   ari::write<double>(*rt.app, rt.k.nv, static_cast<double>(rt.current->const_points().size()));
   ari::write<double>(*rt.app, rt.k.nf, static_cast<double>(tri_count(*rt.current)));
@@ -1428,6 +1859,8 @@ void set_mesh(MeshLabRT &rt, GeometryNode &node, std::shared_ptr<const cvc::geom
   hide_field(node, rt.single_color); // the colour follower recomputes it for the new mesh
   swap_geometry(node, *rt.current);
   clear_skeleton(rt);
+  clear_pockets(rt);
+  clear_secondary(rt);
 }
 
 void apply_mesh_job(MeshLabRT &rt, GeometryNode &node, MeshJob &j) {
@@ -1543,6 +1976,10 @@ bool run_mesh_request(MeshLabRT &rt, GeometryNode &node, const std::string &req)
       ari::write<std::string>(a, rt.k.color_mode, "mean");
   } else if (req == "skeleton") {
     return launch_skeleton(rt);
+  } else if (req == "pocket_tunnel") {
+    return launch_pockets(rt);
+  } else if (req == "secondary_structures") {
+    return launch_secondary(rt);
   } else if (req == "stop") {
     ari::write<std::string>(a, rt.k.status, "nothing to stop");
   } else {
@@ -1557,9 +1994,14 @@ void tick_mesh_lab(MeshLabRT &rt) {
     return;
   cvc::app &a = *rt.app;
   pump(*rt.lane);
-  // The skeleton first, so its stop and progress go through while a colour job runs too.
+  // The skeleton, pockets and secondary structures first, so a stop and their progress go through
+  // while a colour job runs too.
   follow_skeleton(rt);
   follow_skeleton_view(rt);
+  follow_pockets(rt);
+  follow_pocket_view(rt);
+  follow_secondary(rt);
+  follow_secondary_view(rt);
   if (rt.job) {
     if (!rt.job->done.load(std::memory_order_acquire))
       return; // one job at a time; a request waits in its key
@@ -1567,8 +2009,8 @@ void tick_mesh_lab(MeshLabRT &rt) {
     apply_mesh_job(rt, *node, *j);
   }
   // Instant commands run back to back; one that starts a job leaves the rest waiting, and so does
-  // a skeleton running (it reads the mesh shown).
-  for (int i = 0; i < 16 && !rt.skel; ++i) {
+  // a skeleton, pockets or secondary structures running (each reads the mesh shown).
+  for (int i = 0; i < 16 && !tool_running(rt); ++i) {
     const std::string req = take_request(a, rt.k.request);
     if (req.empty())
       break;
@@ -1577,13 +2019,15 @@ void tick_mesh_lab(MeshLabRT &rt) {
       return;
   }
   follow_mesh_color(rt, *node);
-  rt.work.settle(a, !rt.job && !rt.skel, rt.k.work_ms);
+  rt.work.settle(a, !rt.job && !tool_running(rt), rt.k.work_ms);
 }
 
 // Whether the node still has work that will change what it draws (RealizedScene::pending_work): a
-// request waiting, a job or a skeleton running, a colour not made for the mesh and mode shown yet.
+// request waiting, a job, a skeleton, pockets or secondary structures running, a colour not made
+// for the mesh and mode shown yet.
 bool mesh_lab_settling(MeshLabRT &rt) {
-  return rt.job || rt.skel || !ari::read_or<std::string>(*rt.app, rt.k.request, "").empty() ||
+  return rt.job || tool_running(rt) ||
+         !ari::read_or<std::string>(*rt.app, rt.k.request, "").empty() ||
          mesh_color_signature(rt) != rt.field_sig;
 }
 
@@ -1733,6 +2177,52 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   rt->strands = strands;
   rt->sheets = sheets;
 
+  // PocketTunnel and SecondaryStructures: `pocket_tunnel: { <field>: <value>, ... }` and
+  // `secondary_structures: { ... }` seed their parameter keys (their tables' names), and their view
+  // keys and info.* sit beside them. Their children hide until a result is drawn.
+  const std::function<void(const std::string &)> warn_fn = warn;
+  PocketTool &pt = rt->pt;
+  pt.request = "pocket_tunnel";
+  pt.base = ari::resolve_bind(base, pt.request);
+  pt.data = g->stateName(pt.request);
+  seed_tool(pt, pr, "pocket_tunnel", warn_fn);
+  pt.keys = std::make_unique<cvc::job_keys>(cvc::state::instance(a), pt.base);
+  pt.show = seed_bool(a, pt.base, "view.show", true);
+  // The features' facets in the legacy library's colours (a colour per vertex), lit enough to read
+  // them inside a see-through surface.
+  std::shared_ptr<GeometryNode> pockets =
+      g->createChild<GeometryNode>(n.id + "_pockets", cvc::geometry());
+  if (pockets) {
+    pockets->setUseSingleColor(false);
+    pockets->setAmbient(0.35);
+    pockets->setDiffuse(0.75);
+    pockets->setVisible(false);
+  }
+  pt.child = pockets;
+  SecondaryTool &ss = rt->ss;
+  ss.request = "secondary_structures";
+  ss.base = ari::resolve_bind(base, ss.request);
+  ss.data = g->stateName(ss.request);
+  seed_tool(ss, pr, "secondary_structures", warn_fn);
+  ss.keys = std::make_unique<cvc::job_keys>(cvc::state::instance(a), ss.base);
+  ss.show_helices = seed_bool(a, ss.base, "view.helices", true);
+  ss.show_sheets = seed_bool(a, ss.base, "view.sheets", true);
+  // The helices' cylinders (magenta) and the sheets' polygons (a colour per sheet), in their own
+  // colours.
+  std::shared_ptr<GeometryNode> helices =
+      g->createChild<GeometryNode>(n.id + "_helices", cvc::geometry());
+  std::shared_ptr<GeometryNode> beta =
+      g->createChild<GeometryNode>(n.id + "_beta_sheets", cvc::geometry());
+  for (const std::shared_ptr<GeometryNode> &c : {helices, beta})
+    if (c) {
+      c->setUseSingleColor(false);
+      c->setAmbient(0.35);
+      c->setDiffuse(0.75);
+      c->setVisible(false);
+    }
+  ss.helices = helices;
+  ss.sheets = beta;
+
   auto snapshot = std::make_shared<cvc::geometry>();
   snapshot->copy(geom, true);
   rt->source = snapshot;
@@ -1751,6 +2241,14 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   // The parameter keys now, with their properties (a component labels and bounds its widgets by
   // them), not at the first run. A value that does not parse is reported then.
   read_skeleton_params(*rt);
+  for (cvc::job_keys *keys : {pt.keys.get(), ss.keys.get()}) {
+    keys->idle();
+    ari::write<std::string>(a, keys->path("status"), "idle");
+  }
+  publish_pocket_info(*rt, nullptr, 0);
+  publish_secondary_info(*rt, nullptr, 0);
+  read_tool_params(*rt, pt);
+  read_tool_params(*rt, ss);
   // Keys written before the scene was realized (an init: program) name another source: read it
   // first; a request waiting (an init:'s "skeleton") runs after it.
   if (from_file && mesh_source_from_keys(*rt).sig() != rt->source_sig) {
@@ -1774,6 +2272,16 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
     out.nodes.push_back({n.id + "_strands", skeleton_tags, strands});
   if (sheets)
     out.nodes.push_back({n.id + "_sheets", skeleton_tags, sheets});
+  // ... the pockets' facets `pockets`, the helices and sheets `secondary`.
+  std::vector<std::string> pocket_tags = n.tags, secondary_tags = n.tags;
+  pocket_tags.push_back("pockets");
+  secondary_tags.push_back("secondary");
+  if (pockets)
+    out.nodes.push_back({n.id + "_pockets", pocket_tags, pockets});
+  if (helices)
+    out.nodes.push_back({n.id + "_helices", secondary_tags, helices});
+  if (beta)
+    out.nodes.push_back({n.id + "_beta_sheets", secondary_tags, beta});
 
   out.custom_ticks.push_back([rt](vtkRenderer *) { tick_mesh_lab(*rt); });
   const std::weak_ptr<MeshLabRT> wrt = rt;

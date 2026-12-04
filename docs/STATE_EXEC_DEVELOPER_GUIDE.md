@@ -3390,6 +3390,56 @@ A scheduler's own `snapshot()` and `restore()` carry far more: the evaluator sta
 what the process has used and its signal handlers. The header comment of `state_value_codec.h`
 says what a snapshot keeps and what it leaves out.
 
+### Snapshots, restores and freezing (Stage M's codec part)
+
+Since MC.3-MC.5 (`docs/roadmap/ARIADNE_SHELL_SH17.md` section 6), a snapshot also keeps:
+
+- **The park.** A process parked in `msg-recv`, a channel `(await f [seconds])`, a `sleep` or an
+  `(await v)` is restored parked, on both schedulers, with what was left of its time. A restored
+  receiver takes a message already waiting on its key, or subscribes at the key's home in another
+  group. The async scheduler's frame waits wait for its next `wake_awaiting()`; the sync scheduler
+  has no frames, so there the wait is over at once. An await on an async call is not parked again:
+  the call can't resume after a restore, and the await raises `RuntimeError` when the process
+  runs. A process parked inside a call that runs as deep-data work (a method `send` calls,
+  `apply`, `map`) is not parked again either: its stack is cut back to that call, which runs
+  again and parks again. Like any deep-data work in flight, what the call took (a message it had
+  received included) and did before the snapshot is lost or done again. The channel is the key the process's own context resolved (its chroot's),
+  whichever context restores it.
+- **A running handler.** A snapshot taken inside a signal or watch handler keeps the program it
+  interrupted, so the restored process finishes the handler and goes on with that program.
+- **Watches and pending signals.** Each watch's handler, path and last value seen, the next watch
+  id, the watch events and the signals waiting. The restoring scheduler pins each watch at the
+  process's root (a chrooted process's node at its `root_path`, under the watch root the host sets
+  before it restores: a chrooted process restored with none is refused, `std::invalid_argument`;
+  else the watch root), and a change made since the snapshot is delivered after the restore.
+  Until MC.7's restore environments, the restoring context's `state-unwatch` does not know a
+  restored watch.
+- **User classes.** A class's methods are closures in its dict. Its constructor and an `init` or
+  `finalize` it inherits hold only class dicts, and are written as those dicts and made again, so
+  `(Name ...)` constructs and an instance's methods work after a restore.
+- **Ranges.** A `range` generator is written as where it is and where it ends, so a
+  `(for x (range n) ...)` goes on from where it was; one held twice (the loop's and a binding's)
+  is still one. Any other generator refuses the snapshot,
+  with a `runtime_error` naming where it is ("bound to 'g'").
+
+An older snapshot still decodes: one written before MC.3 restores ready and without watches.
+
+`async_scheduler::freeze(pid)` and `thaw(pid)` hold a process out of the run queue:
+
+```cpp
+sched.freeze(pid);   // ready, paused or parked; not running, not ended
+// ... a message to its key, its timer, a frame boundary: applied as they come ...
+sched.thaw(pid);     // it runs from its next pick, with what came while it was frozen
+```
+
+- A parked process stays parked, and a wake that falls due while it is frozen is applied as it
+  comes (its frame takes the message, its status is ready), so the first one wins, in order. It
+  runs only once thawed. A frozen lock waiter may be granted its lock meanwhile, and holds it until
+  it runs.
+- `pause` and `resume` keep their meaning: a frozen paused process is still paused once thawed.
+- A move refuses a frozen process (not ready), and the codec writes it as its status says (ready,
+  paused or parked), not as frozen.
+
 ---
 
 ## 10. Access Control Model

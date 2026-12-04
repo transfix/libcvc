@@ -19,6 +19,11 @@
 //
 // Locks: the launcher's mutex, then a process's, never the other way round. A process asks the
 // launcher's thread to act (wake) only after releasing its own.
+//
+// The wire (SH17b): each process holds the shell's end of its pipe, a state_transport_pipe. Its
+// reader feeds it what the pipe brings; it writes through the process's send queue. Its hooks are
+// the process's Hello, pongs and control messages; the mount's state on it is SandboxReplica's.
+// A build without protobuf has no such transport, and starts no process (SH17-Q9).
 
 #include <algorithm>
 #include <atomic>
@@ -36,11 +41,18 @@
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+
+// A build that starts sandbox processes: it has the pipe (protobuf) and is not a browser.
+#if defined(CVC_SANDBOX_PROCESSES) && !defined(__EMSCRIPTEN__)
+#define CVC_SANDBOX_SPAWNS 1
+#include <cvc/state/state_transport_pipe.h>
+#endif
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -88,24 +100,25 @@ std::vector<std::string> sandbox_capabilities() {
   return {"state_exec"};
 }
 
-// The body codec (SH17a's CBOR; SH17b's Frame in its place).
-
-std::string encode_sandbox_body(const se::value_t &msg) { return se::encode_cbor(msg); }
-
-se::value_t decode_sandbox_body(std::string_view body) {
-  se::value_t v;
-  try {
-    v = se::decode_cbor(body); // strict: one item, no trailing bytes, at most kMaxCborDepth deep
-  } catch (const std::exception &e) {
-    throw std::runtime_error(std::string("a frame that is not CBOR (") + e.what() + ")");
-  }
-  const auto *d = std::get_if<se::dict_ptr>(&v.v);
-  if (!d || !*d)
-    throw std::runtime_error("a frame that is not a map");
-  if (sandbox_kind(v).empty())
-    throw std::runtime_error("a frame with no kind");
-  return v;
+bool sandbox_processes_available() {
+#if defined(CVC_SANDBOX_SPAWNS)
+  return true;
+#else
+  return false;
+#endif
 }
+
+std::string sandbox_node_id(int slot) { return "sandbox_" + std::to_string(slot); }
+
+namespace {
+[[maybe_unused]] std::string sandbox_unavailable_reason() {
+#if defined(__EMSCRIPTEN__)
+  return "this host cannot start processes";
+#else
+  return "this build runs no sandbox processes (built without protobuf)";
+#endif
+}
+} // namespace
 
 // The framing, whatever the bodies are.
 
@@ -138,20 +151,30 @@ void take_sandbox_bodies(std::string &buf, std::vector<std::string> &out) {
   buf.erase(0, at);
 }
 
-std::string encode_sandbox_frame(const se::value_t &msg) {
-  return frame_sandbox_body(encode_sandbox_body(msg));
+// A control message's payload: one CBOR map, decoded strictly, whose "k" names it.
+std::vector<unsigned char> encode_sandbox_control(const se::value_t &msg) {
+  const std::string b = se::encode_cbor(msg);
+  return std::vector<unsigned char>(b.begin(), b.end());
 }
 
-void take_sandbox_frames(std::string &buf, std::vector<se::value_t> &out) {
-  std::vector<std::string> bodies;
-  take_sandbox_bodies(buf, bodies);
-  for (const std::string &b : bodies)
-    out.push_back(decode_sandbox_body(b));
+se::value_t decode_sandbox_control(const std::vector<unsigned char> &bytes) {
+  se::value_t v;
+  try {
+    // strict: one item, no trailing bytes, at most kMaxCborDepth deep
+    v = se::decode_cbor(
+        std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
+  } catch (const std::exception &e) {
+    throw std::runtime_error(std::string("a control message that is not CBOR (") + e.what() + ")");
+  }
+  const auto *d = std::get_if<se::dict_ptr>(&v.v);
+  if (!d || !*d)
+    throw std::runtime_error("a control message that is not a map");
+  if (sandbox_kind(v).empty())
+    throw std::runtime_error("a control message with no kind");
+  return v;
 }
 
-bool sandbox_kind_taken(const std::string &kind) {
-  return kind == "hello" || kind == "ping" || kind == "pong" || kind == "close";
-}
+bool sandbox_control_taken(const std::string &kind) { return kind == "close" || kind == "reply"; }
 
 se::value_t sandbox_field(const se::value_t &msg, const std::string &key) {
   if (const auto *d = std::get_if<se::dict_ptr>(&msg.v); d && *d)
@@ -315,6 +338,13 @@ struct SandboxProcess::Impl {
   std::atomic<bool> reader_done{false}, writer_done{false}, logger_done{false};
   std::atomic<bool> logger_stop{false};
   bool reaped = false;
+  // request(): the next id, and the replies come for the ids waited on
+  std::int64_t next_request = 0;
+  std::map<std::int64_t, se::value_t> replies;
+#if defined(CVC_SANDBOX_SPAWNS)
+  // The shell's end of its pipe (SH17b), made with it, before it starts.
+  std::shared_ptr<cvc::state_transport_pipe> transport;
+#endif
 
   void wake() {
     if (waker)
@@ -366,69 +396,80 @@ struct SandboxProcess::Impl {
     wcv.notify_one();
     return true;
   }
-  void on_message(const se::value_t &msg);
+  // Its control message `kind` (sandbox_kind(msg)), queued; false once it is stopping.
+  bool send_control(const se::value_t &msg);
+  bool send_ping(std::uint64_t seq);
+  // Its pipe's hooks (the transport's thread: its reader).
+  bool on_hello(const SandboxHello &h, std::string &why);
+  void on_pong(std::uint64_t seq);
+  bool on_control(const std::string &kind, const se::value_t &msg, std::string &why);
 };
 
-void SandboxProcess::Impl::on_message(const se::value_t &msg) {
-  const std::string k = sandbox_kind(msg);
-  bool wake_it = false, answer = false;
-  se::value_t their_seq;
+bool SandboxProcess::Impl::on_hello(const SandboxHello &h, std::string &why) {
+  bool ok = false;
   {
     std::lock_guard<std::mutex> l(mu);
-    if (k == "hello") {
-      if (state != SandboxState::starting) {
-        ask_kill("killed: it sent Hello twice");
-        wake_it = true;
-      } else {
-        SandboxHello h;
-        h.protocol = int_field(msg, "protocol");
-        h.build_id = text_field(msg, "build");
-        h.app = text_field(msg, "app");
-        h.pid_base = int_field(msg, "pid_base");
-        h.warm_pid = int_field(msg, "warm_pid");
-        const se::value_t caps = sandbox_field(msg, "caps");
-        if (const auto *list = std::get_if<se::list_ptr>(&caps.v); list && *list)
-          for (const se::value_t &c : **list)
-            if (const auto *s = std::get_if<std::string>(&c.v))
-              h.capabilities.push_back(*s);
-        hello = h;
-        if (h.protocol != kSandboxProtocol || h.build_id != sandbox_build_id()) {
-          ask_kill("ari-sandbox is from another build");
-          wake_it = true;
-        } else if (h.app != app) {
-          ask_kill("killed: its Hello names another application");
-          wake_it = true;
-        } else {
-          state = SandboxState::running;
-          const sclock::time_point now = sclock::now();
-          next_ping = now + std::chrono::duration_cast<sclock::duration>(
-                                std::chrono::duration<double>(opt.ping_interval));
-          wake_it = true;
-        }
-      }
-    } else if (k == "pong" && state == SandboxState::running) {
-      const auto seq = static_cast<std::uint64_t>(int_field(msg, "seq"));
-      pong_seq = std::max(pong_seq, seq);
-      awaiting = false;
-      responding = true;
-    } else if (k == "ping" && state == SandboxState::running) {
-      answer = true; // its own liveness check: pong, with its seq
-      their_seq = sandbox_field(msg, "seq");
-    } else if (k == "close" && state == SandboxState::running) {
-      // It is ending on its own: its exit, which follows, says why.
+    hello = h;
+    if (h.protocol != kSandboxProtocol || h.build_id != sandbox_build_id()) {
+      ask_kill("ari-sandbox is from another build");
+    } else if (h.app != app) {
+      ask_kill("killed: its Hello names another application");
     } else {
-      // 4.10 a kind the wire does not list, or a listed one before Hello, stops it.
-      ask_kill("killed: it sent a frame the shell does not take (" +
-               (sandbox_kind_taken(k) ? k + " before Hello" : k) + ")");
-      wake_it = true;
+      state = SandboxState::running;
+      next_ping = sclock::now() + std::chrono::duration_cast<sclock::duration>(
+                                      std::chrono::duration<double>(opt.ping_interval));
+      ok = true;
     }
   }
   cv.notify_all();
-  if (answer)
-    enqueue(encode_sandbox_frame(se::make_dict({{"k", se::value_t("pong")}, {"seq", their_seq}})));
-  if (wake_it)
-    wake();
+  wake();
+  why = "a Hello the shell refuses";
+  return ok;
 }
+
+void SandboxProcess::Impl::on_pong(std::uint64_t seq) {
+  {
+    std::lock_guard<std::mutex> l(mu);
+    if (state != SandboxState::running)
+      return;
+    pong_seq = std::max(pong_seq, seq);
+    awaiting = false;
+    responding = true;
+  }
+  cv.notify_all();
+}
+
+bool SandboxProcess::Impl::on_control(const std::string &kind, const se::value_t &msg,
+                                      std::string &why) {
+  if (kind == "close")
+    return true; // it is ending on its own: its exit, which follows, says why
+  if (kind == "reply") {
+    const se::value_t id = sandbox_field(msg, "id");
+    const auto *n = std::get_if<std::int64_t>(&id.v);
+    {
+      std::lock_guard<std::mutex> l(mu);
+      if (n && replies.count(*n)) // asked for: one it was not asked for is dropped
+        replies[*n] = msg;
+    }
+    cv.notify_all();
+    return true;
+  }
+  why = "a control message the shell does not take (" + kind + ")";
+  return false;
+}
+
+#if defined(CVC_SANDBOX_SPAWNS)
+bool SandboxProcess::Impl::send_control(const se::value_t &msg) {
+  return transport && transport->send_control(sandbox_kind(msg), encode_sandbox_control(msg));
+}
+
+bool SandboxProcess::Impl::send_ping(std::uint64_t seq) {
+  return transport && transport->send_ping(seq);
+}
+#else
+bool SandboxProcess::Impl::send_control(const se::value_t &) { return false; }
+bool SandboxProcess::Impl::send_ping(std::uint64_t) { return false; }
+#endif
 
 SandboxProcess::SandboxProcess(std::shared_ptr<Impl> impl) : m_(std::move(impl)) {}
 SandboxProcess::~SandboxProcess() = default;
@@ -462,7 +503,49 @@ long long SandboxProcess::os_pid() const {
   std::lock_guard<std::mutex> l(m_->mu);
   return m_->os_pid;
 }
-bool SandboxProcess::send(const se::value_t &msg) { return m_->enqueue(encode_sandbox_frame(msg)); }
+std::string SandboxProcess::node_id() const { return sandbox_node_id(m_->slot); }
+bool SandboxProcess::send(const se::value_t &msg) {
+  return !sandbox_kind(msg).empty() && m_->send_control(msg);
+}
+
+std::optional<se::value_t> SandboxProcess::request(const se::value_t &msg, double seconds) {
+  std::int64_t id = 0;
+  {
+    std::lock_guard<std::mutex> l(m_->mu);
+    if (m_->state != SandboxState::running)
+      return std::nullopt;
+    id = ++m_->next_request;
+    m_->replies[id] = se::value_t();
+  }
+  std::vector<std::pair<std::string, se::value_t>> fields;
+  if (const auto *d = std::get_if<se::dict_ptr>(&msg.v); d && *d)
+    for (const auto &[k, v] : **d)
+      if (k != "id")
+        fields.emplace_back(k, v);
+  fields.emplace_back("id", se::value_t(id));
+  const se::value_t with = se::make_dict(std::move(fields));
+  std::optional<se::value_t> out;
+  if (send(with)) {
+    std::unique_lock<std::mutex> l(m_->mu);
+    m_->cv.wait_for(l, std::chrono::duration<double>(seconds), [&] {
+      return !std::holds_alternative<std::monostate>(m_->replies[id].v) ||
+             m_->state == SandboxState::stopped;
+    });
+    if (!std::holds_alternative<std::monostate>(m_->replies[id].v))
+      out = m_->replies[id];
+  }
+  std::lock_guard<std::mutex> l(m_->mu);
+  m_->replies.erase(id);
+  return out;
+}
+
+std::shared_ptr<cvc::state_transport_pipe> SandboxProcess::transport() const {
+#if defined(CVC_SANDBOX_SPAWNS)
+  return m_->transport;
+#else
+  return nullptr;
+#endif
+}
 std::size_t SandboxProcess::queued_bytes() const {
   std::lock_guard<std::mutex> l(m_->mu);
   return m_->queued;
@@ -482,7 +565,7 @@ void begin_close(Proc &p) {
     p.close_deadline = sclock::now() + std::chrono::duration_cast<sclock::duration>(
                                            std::chrono::duration<double>(p.opt.close_grace));
   }
-  p.enqueue(encode_sandbox_frame(se::make_dict({{"k", se::value_t("close")}})));
+  p.send_control(se::make_dict({{"k", se::value_t("close")}}));
   p.wake();
 }
 } // namespace
@@ -515,8 +598,7 @@ bool SandboxProcess::ping(double seconds) {
       return false;
     seq = ++m_->ping_seq;
   }
-  if (!m_->enqueue(encode_sandbox_frame(se::make_dict(
-          {{"k", se::value_t("ping")}, {"seq", se::value_t(static_cast<std::int64_t>(seq))}}))))
+  if (!m_->send_ping(seq))
     return false;
   std::unique_lock<std::mutex> l(m_->mu);
   m_->cv.wait_for(l, std::chrono::duration<double>(seconds),
@@ -604,7 +686,7 @@ std::vector<std::string> SandboxProcess::modules() const {
 
 namespace {
 
-#if defined(_WIN32)
+#if defined(CVC_SANDBOX_SPAWNS) && defined(_WIN32)
 std::string win_error(DWORD e) {
   char *msg = nullptr;
   const DWORD n = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
@@ -856,7 +938,7 @@ void os_close(Proc &p) {
     close_handle(*h);
 }
 
-#elif !defined(__EMSCRIPTEN__)
+#elif defined(CVC_SANDBOX_SPAWNS)
 
 // An fd at 10 or above, close-on-exec (the old one closed), so the child's dup2 onto 0-3 always
 // moves it and clears that flag.
@@ -1073,9 +1155,8 @@ void os_close(Proc &p) {
 }
 #endif
 
-#if !defined(__EMSCRIPTEN__)
+#if defined(CVC_SANDBOX_SPAWNS)
 void reader_loop(std::shared_ptr<Proc> p) {
-  std::string buf;
   std::vector<char> tmp(64 * 1024);
   for (;;) {
 #if defined(_WIN32)
@@ -1085,20 +1166,9 @@ void reader_loop(std::shared_ptr<Proc> p) {
 #endif
     if (n <= 0)
       break;
-    buf.append(tmp.data(), static_cast<std::size_t>(n));
-    std::vector<se::value_t> msgs;
-    try {
-      take_sandbox_frames(buf, msgs);
-    } catch (const std::exception &e) {
-      {
-        std::lock_guard<std::mutex> l(p->mu);
-        p->ask_kill(std::string("killed: it sent ") + e.what());
-      }
-      p->wake();
+    // Its frames, through its pipe's transport: one that closes the pipe asks for the kill.
+    if (!p->transport->feed(tmp.data(), static_cast<std::size_t>(n)))
       break;
-    }
-    for (const se::value_t &m : msgs)
-      p->on_message(m);
   }
   {
     std::lock_guard<std::mutex> l(p->mu);
@@ -1237,8 +1307,8 @@ void SandboxLauncher::Impl::make_cwd() {
 void SandboxLauncher::Impl::start_one(const std::shared_ptr<Proc> &p) {
   std::string err;
   bool ok = false;
-#if defined(__EMSCRIPTEN__)
-  err = "this host cannot start processes";
+#if !defined(CVC_SANDBOX_SPAWNS)
+  err = sandbox_unavailable_reason();
 #else
   const std::filesystem::path binary = opt.binary.empty() ? sandbox_binary() : opt.binary;
   std::error_code ec;
@@ -1281,7 +1351,7 @@ void SandboxLauncher::Impl::reap(const std::shared_ptr<Proc> &p, const std::stri
   }
   p->wcv.notify_all();
   p->cv.notify_all();
-#if !defined(__EMSCRIPTEN__)
+#if defined(CVC_SANDBOX_SPAWNS)
   unblock_threads(*p);
   for (std::thread *t : {&p->reader, &p->writer, &p->logger})
     if (t->joinable())
@@ -1296,7 +1366,7 @@ void SandboxLauncher::Impl::reap(const std::shared_ptr<Proc> &p, const std::stri
 
 void SandboxLauncher::Impl::step(const std::shared_ptr<Proc> &p, sclock::time_point now,
                                  sclock::time_point &next) {
-#if defined(__EMSCRIPTEN__)
+#if !defined(CVC_SANDBOX_SPAWNS)
   (void)p;
   (void)now;
   (void)next;
@@ -1362,8 +1432,7 @@ void SandboxLauncher::Impl::step(const std::shared_ptr<Proc> &p, sclock::time_po
   if (kill_now)
     os_kill(*p);
   if (ping_now)
-    p->enqueue(encode_sandbox_frame(se::make_dict(
-        {{"k", se::value_t("ping")}, {"seq", se::value_t(static_cast<std::int64_t>(seq))}})));
+    p->send_ping(seq);
 #endif
 }
 
@@ -1443,7 +1512,7 @@ SandboxLauncher::SandboxLauncher(SandboxOptions options) : m_(std::make_unique<I
     std::lock_guard<std::mutex> l(m_->waker->m);
     m_->waker->fn = [impl] { impl->wake(); };
   }
-#if !defined(__EMSCRIPTEN__)
+#if defined(CVC_SANDBOX_SPAWNS)
   m_->thread = std::thread([impl] { impl->run(); });
 #endif
 }
@@ -1476,12 +1545,99 @@ SandboxLauncher::~SandboxLauncher() {
   }
 }
 
+#if defined(CVC_SANDBOX_SPAWNS)
+namespace {
+// The shell's end of a process's pipe: it writes through the process's send queue, and a frame it
+// refuses kills the process, named. The process owns it; it holds the process weakly.
+void make_transport(const std::shared_ptr<Proc> &p) {
+  const std::weak_ptr<Proc> weak = p;
+  p->transport = std::make_shared<cvc::state_transport_pipe>(
+      kSandboxShellNode, kSandboxCluster,
+      [weak](std::string framed) {
+        const std::shared_ptr<Proc> q = weak.lock();
+        return q && q->enqueue(std::move(framed));
+      },
+      [weak](const std::string &why) {
+        const std::shared_ptr<Proc> q = weak.lock();
+        if (!q)
+          return;
+        {
+          std::lock_guard<std::mutex> l(q->mu);
+          q->ask_kill("killed: it sent " + why);
+        }
+        q->wake();
+      });
+  const std::string node = sandbox_node_id(p->slot);
+  p->transport->set_on_hello([weak, node](const cvc::state_pipe_hello &h, std::string &why) {
+    const std::shared_ptr<Proc> q = weak.lock();
+    if (!q)
+      return false;
+    if (!h.sandbox || h.node_id != node || h.cluster_id != kSandboxCluster) {
+      {
+        std::lock_guard<std::mutex> l(q->mu);
+        q->ask_kill("killed: its Hello is not a sandbox process's (node '" + h.node_id + "')");
+      }
+      q->wake();
+      why = "a Hello the shell refuses";
+      return false;
+    }
+    SandboxHello sh;
+    sh.protocol = h.protocol;
+    sh.build_id = h.build_id;
+    sh.capabilities = h.capabilities;
+    sh.app = h.app;
+    sh.pid_base = h.pid_base;
+    sh.warm_pid = h.warm_pid;
+    return q->on_hello(sh, why);
+  });
+  p->transport->set_on_pong([weak](std::uint64_t seq, std::int64_t) {
+    if (const std::shared_ptr<Proc> q = weak.lock())
+      q->on_pong(seq);
+  });
+  p->transport->set_on_control(
+      [weak](const std::string &kind, const cvc::state_message &m, std::string &why) {
+        const std::shared_ptr<Proc> q = weak.lock();
+        if (!q)
+          return false;
+        if (!sandbox_control_taken(kind)) {
+          why = "a control message the shell does not take (" + kind + ")";
+          return false;
+        }
+        se::value_t msg;
+        try {
+          msg = decode_sandbox_control(m.bytes);
+        } catch (const std::exception &e) {
+          why = e.what();
+          return false;
+        }
+        return q->on_control(kind, msg, why);
+      });
+  // The shell speaks first: its Hello is the first frame the child reads.
+  cvc::state_pipe_hello h;
+  h.node_id = kSandboxShellNode;
+  h.cluster_id = kSandboxCluster;
+  h.sandbox = true;
+  h.protocol = static_cast<std::uint32_t>(kSandboxProtocol);
+  h.build_id = sandbox_build_id();
+  h.capabilities = sandbox_capabilities();
+  h.app = p->app;
+  h.pid_base = static_cast<std::int64_t>(p->slot) << kSandboxPidShift;
+  p->transport->send_hello(h);
+}
+} // namespace
+#endif
+
 std::shared_ptr<SandboxProcess> SandboxLauncher::start(const std::string &app, std::string *why) {
-#if defined(__EMSCRIPTEN__)
+#if !defined(CVC_SANDBOX_SPAWNS)
   if (why)
-    *why = "this host cannot start processes";
+    *why = sandbox_unavailable_reason();
   return nullptr;
 #else
+  if (!m_->opt.available) {
+    if (why)
+      *why = "this shell runs no sandbox processes";
+    return nullptr;
+  }
   auto p = std::make_shared<Proc>();
   p->app = app;
   p->opt = m_->opt;
@@ -1504,6 +1660,7 @@ std::shared_ptr<SandboxProcess> SandboxLauncher::start(const std::string &app, s
     m_->slots[static_cast<std::size_t>(slot)] = true;
     p->slot = slot;
     p->started = sclock::now();
+    make_transport(p); // before its threads start: they feed it and write its frames
     m_->live.push_back(p);
     m_->to_spawn.push_back(p);
   }

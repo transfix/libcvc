@@ -22,6 +22,8 @@
 
 // extensions.cpp — the cvcGL → Ariadne extension bundle (see extensions.h).
 
+#include <cvc/geometry/pocket_tunnel_intrinsics.h>        // install_pocket_tunnel_intrinsics
+#include <cvc/geometry/secondary_structures_intrinsics.h> // install_secondary_structures_intrinsics
 #include <cvc/geometry/tight_cocone_intrinsics.h> // install_tight_cocone_intrinsics
 #include <cvc/gl/ariadne/contour_lab_nodes.h>
 #include <cvc/gl/ariadne/entity_view.h> // register_entity_node_types
@@ -68,6 +70,8 @@ void register_cvcgl_extensions(cvc::app &app) {
   cvc::install_material_classes_intrinsics(app); // (volume.materials vol): EM material classes
   register_contour_lab_node_type(app);  // "contour_lab"
   cvc::install_tight_cocone_intrinsics(app); // (cocone.tight g) in its documents' programs
+  cvc::install_pocket_tunnel_intrinsics(app);        // (pocket-tunnel.compute g) likewise
+  cvc::install_secondary_structures_intrinsics(app); // (secondary-structures.compute g) likewise
   register_swarm_node_types(app);       // "nav_swarm", "swarm_layer"
   register_entity_node_types(app);      // "entity_layer"
   register_molecule_node_type(app);     // "molecule" (cvc::mol views: spheres, sticks, cartoon)

@@ -43,6 +43,7 @@ class Backend;
 struct LoadResult;  // the loaded document (loader.h)
 class ScriptEngine; // a scripting host's language engine (script_engine.h)
 class ScriptLane;
+struct world_rules; // what a world's avatars move under (world_rules.h)
 
 class AppRuntime {
 public:
@@ -103,6 +104,12 @@ public:
   // window: the look (drag or mouse look), its sensitivity and the inverted axes. A host that
   // calls this gets the window too. Applied by the next load() or set_root().
   void set_host_mouse(MouseControls mouse);
+  // What the Controls window shows instead when the loaded document is a world to walk in (its
+  // world: block has avatars:, avatar_rules): the host's keys and these KEYS after them (the
+  // avatar's), and MOUSE for the pointer settings (with what walking adds: first person, a drag
+  // that steers). A host that walks its user there (arigl, OW7f) sets it; applied by the next
+  // load().
+  void set_host_walk_controls(std::vector<KeyBinding> keys, MouseControls mouse);
 
   // Windows the host puts in every document it mounts, after the document's own: arigl's
   // Network cache window (components/http_cache.ari). Each is closed until its tree.<id>.open is
@@ -348,6 +355,11 @@ public:
   // runs it (holon::attach_world). This runtime then neither drives the scene's clock nor steps
   // its world in drain(); it still passes on the world's warnings. False again, it does both.
   void set_world_external(bool external) { worldExternal_ = external; }
+  // The rules the last load()'s avatars move under, when its world: block has avatars: (a world
+  // made for walking in, as arisrv's are): world_rules_from over its scene and that block, as a
+  // relay serving it would publish them. Null for a document with none, or whose rules do not
+  // hold (a warning said why). A host walks its user in the document's world with them (OW7f).
+  const world_rules *avatar_rules() const { return avatarRules_.get(); }
   bool world_external() const { return worldExternal_; }
 
   // The built-in sim.step and sim.restart (sim_transport.ari's Step and Restart buttons, and any
@@ -382,7 +394,12 @@ private:
   // With no adapter: the scene's world, and the clock it runs on (scene_world()).
   std::unique_ptr<SceneWorld> world_;
   std::unique_ptr<SceneClockDriver> worldClock_;
-  bool worldExternal_ = false; // set_world_external
+  bool worldExternal_ = false;                     // set_world_external
+  std::shared_ptr<const world_rules> avatarRules_; // avatar_rules
+  // set_host_walk_controls: the keys added, and the pointer settings, for a world to walk in.
+  bool hostWalk_ = false;
+  std::vector<KeyBinding> hostWalkKeys_;
+  MouseControls hostWalkMouse_;
   // ARIADNE_SHELL.md 4.14 whether the scene adapter was last told to draw the main view.
   bool mainViewShown_ = true;
   // The scene clock's step key and the restart counter beside it (step_world, restart_world);

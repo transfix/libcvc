@@ -1400,6 +1400,7 @@ struct FtxuiBackend::Impl {
   bool *pending_max = nullptr; // the next window's tree.<id>.maximized (next_window_maximize)
   bool raise_next = false;     // the next window comes to the front (focus_next_window)
   bool next_resizable = true;  // the next window's `resizable:` (next_window_resizable)
+  bool next_modal = false;     // §5.32 the next window is a modal one (next_window_modal)
   int combo_pick = -1;
   bool moved = false;
   int ptr_x = 0, ptr_y = 0, press_x = 0, press_y = 0;
@@ -3325,6 +3326,17 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
     }
   }
   m.have_geom = false;
+  // §5.32 a modal window: placed near the middle the first time (its own size, else a dialog's),
+  // and kept at the front, with the keyboard, while it is open.
+  const bool modal = m.next_modal;
+  m.next_modal = false;
+  if (modal && !w.placed) {
+    const int ow = size.w.is_set() ? m.extent_cols(size.w) : std::min(60, m.term_w);
+    const int oh = size.h.is_set() ? m.extent_rows(size.h) : std::min(12, m.term_h);
+    w.x = std::max(0, (m.term_w - ow) / 2);
+    w.y = std::max(m.top_row(), m.top_row() + (m.term_h - m.top_row() - oh) / 2);
+    w.placed = true;
+  }
   if (!w.placed) { // cascade new windows so they don't stack exactly
     const int k = static_cast<int>(m.walk.windows.size());
     w.x = 2 + 3 * k;
@@ -3338,7 +3350,7 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
   if (fresh)
     w.z = ++m.z_top;
   // Raised (focus_next_window): to the top of the stack, or, hosted, the host is told to.
-  const bool raise = m.raise_next;
+  const bool raise = m.raise_next || modal;
   m.raise_next = false;
   if (raise && !m.opt.hosted) {
     m.raise(wid);
@@ -3861,6 +3873,7 @@ void FtxuiBackend::end_disabled() {
 
 void FtxuiBackend::focus_next_window() { m_->raise_next = true; }
 void FtxuiBackend::next_window_resizable(bool resizable) { m_->next_resizable = resizable; }
+void FtxuiBackend::next_window_modal() { m_->next_modal = true; }
 
 bool FtxuiBackend::next_window_maximize(bool *maximized) {
   if (m_->opt.hosted)
@@ -6133,6 +6146,7 @@ void FtxuiBackend::end_disabled() {}
 void FtxuiBackend::set_tooltip(const char *) {}
 void FtxuiBackend::focus_next_window() {}
 void FtxuiBackend::next_window_resizable(bool) {}
+void FtxuiBackend::next_window_modal() {}
 bool FtxuiBackend::next_window_maximize(bool *) { return false; }
 void FtxuiBackend::item_badge(const char *) {}
 void FtxuiBackend::text_line(const char *) {}

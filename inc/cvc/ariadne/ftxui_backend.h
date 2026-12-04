@@ -172,6 +172,9 @@ public:
   bool window_hovered() const override;
   bool item_has_keyboard() const override;
   void next_window_resizable(bool resizable) override; // hosted: the host's frame resizes it
+  // §5.32 a modal window opens near the middle of the screen and stays at the front, with the
+  // keyboard (hosted: the host raises it each frame).
+  void next_window_modal() override;
   void push_id(const char *id) override;
   void pop_id() override;
 

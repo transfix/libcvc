@@ -1,0 +1,801 @@
+// Tests for the Runtime's dialogs and modal windows (docs/ARIADNE.md §5.32) and for opening a file
+// the user picked into a dataset (§5.17's (data-open)): (message-box) and `message_box:`, `modal:`
+// windows, (file-dialog) and `file_dialog:` within the document's file access, and (data-open) of
+// a picked volume, read natively and from a source that answers later. A port test, so it runs
+// natively and as wasm-mt under node (port_tests.cmake), where the file dialog lists node's disk.
+
+#include <algorithm>
+#include <boost/any.hpp>
+#include <chrono>
+#include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/ariadne.h>
+#include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/data.h>
+#include <cvc/ariadne/files.h>
+#include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/principal.h>
+#include <cvc/ariadne/widget.h>
+#include <cvc/core/app.h>
+#include <cvc/state/state.h>
+#include <cvc/volume/volume.h>
+#include <cvc/volume/volume_file_io.h>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <gtest/gtest.h>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace cvc::ariadne;
+namespace fs = std::filesystem;
+
+namespace {
+
+// A backend that draws nothing and records what the core drew: each window's title, whether it
+// was drawn disabled, whether the menu bar was, and the order of the modal and raise calls; with
+// programmable answers (a button clicked, a field's edit, a radio pick, a window's close box).
+struct DialogMock : Backend {
+  std::vector<std::string> windows, disabled_windows, texts, listed, log;
+  bool bar_disabled = false;
+  int disabled = 0;
+  std::string click, close_title;
+  MessageEdit message_ret{};
+  StringEdit input_ret{};
+  IndexEdit radio_ret{};
+  bool own_picker = false; // a picker of its own, which a file dialog never asks
+  int picker_asked = 0;
+
+  Capabilities capabilities() const override {
+    Capabilities c;
+    c.windows = true;
+    c.keyboard = true;
+    return c;
+  }
+  void begin_frame() override {
+    windows.clear();
+    disabled_windows.clear();
+    texts.clear();
+    log.clear();
+    bar_disabled = false;
+  }
+  bool begin_main_menu_bar() override {
+    if (disabled > 0)
+      bar_disabled = true;
+    return false;
+  }
+  void end_main_menu_bar() override {}
+  bool begin_menu(const char *) override { return false; }
+  void end_menu() override {}
+  void begin_disabled() override { ++disabled; }
+  void end_disabled() override { --disabled; }
+  void next_window_modal() override { log.push_back("modal"); }
+  void focus_next_window() override { log.push_back("raise"); }
+  bool begin_window(const char *t, const char *, const Size &, float, bool *p_open) override {
+    windows.emplace_back(t);
+    log.push_back(std::string("window:") + t);
+    if (disabled > 0)
+      disabled_windows.emplace_back(t);
+    if (p_open && close_title == t)
+      *p_open = false;
+    return true;
+  }
+  void end_window() override {}
+  void push_id(const char *) override {}
+  void pop_id() override {}
+  bool begin_grid(const Layout &, const char *) override { return true; }
+  void grid_next_cell() override {}
+  void end_grid() override {}
+  void text_line(const char *t) override { texts.emplace_back(t); }
+  void text_line_colored(const char *t, const float *) override { texts.emplace_back(t); }
+  void text_value(const char *l, const std::string &v) override {
+    texts.push_back(std::string(l) + ": " + v);
+  }
+  void separator() override {}
+  bool button(const char *l) override { return click == l; }
+  bool menu_item_action(const char *) override { return false; }
+  BoolEdit menu_item_toggle(const char *, bool) override { return {}; }
+  BoolEdit checkbox(const char *, bool) override { return {}; }
+  IntEdit slider_int(const char *, const char *, int, int, int) override { return {}; }
+  DoubleEdit slider_double(const char *, const char *, double, double, double,
+                           const char *) override {
+    return {};
+  }
+  IndexEdit combo(const char *, int, const std::vector<std::string> &) override { return {}; }
+  IndexEdit radio(const char *, int, const std::vector<std::string> &options, bool) override {
+    listed = options;
+    return std::exchange(radio_ret, IndexEdit{});
+  }
+  StringEdit input_text(const char *, const char *, const std::string &, bool) override {
+    return std::exchange(input_ret, StringEdit{});
+  }
+  MessageEdit message_input(const char *, const char *, const std::string &,
+                            const MessageInputOptions &) override {
+    return std::exchange(message_ret, MessageEdit{});
+  }
+  bool pick_files(const FilePickRequest &, FilePickDone) override {
+    ++picker_asked;
+    return false;
+  }
+  bool shows(const std::string &title) const {
+    return std::find(windows.begin(), windows.end(), title) != windows.end();
+  }
+  bool shown_disabled(const std::string &title) const {
+    return std::find(disabled_windows.begin(), disabled_windows.end(), title) !=
+           disabled_windows.end();
+  }
+  bool said(const std::string &text) const {
+    for (const std::string &t : texts)
+      if (t.find(text) != std::string::npos)
+        return true;
+    return false;
+  }
+  // Where `entry` is in this frame's log (log.size() when it is not).
+  std::size_t at(const std::string &entry) const {
+    return static_cast<std::size_t>(std::find(log.begin(), log.end(), entry) - log.begin());
+  }
+};
+
+// A key's value, read through links (a document's data.<name> is a link to the store's node).
+std::string sval(cvc::app &app, const std::string &path) {
+  cvc::state *n = cvc::state::instance(app).findThroughLinks(path);
+  return n ? n->value() : std::string();
+}
+
+// Every value under `n`, and its children's, as text: what a program could read.
+std::string all_values(cvc::state &n) {
+  std::string all = n.fullName() + "=" + n.value() + "\n";
+  for (const std::string &c : n.children())
+    all += all_values(n(c));
+  return all;
+}
+
+void frames(Runtime &rt, int n) {
+  for (int i = 0; i < n; ++i) {
+    rt.render();
+    rt.drain();
+  }
+}
+
+template <class Pred> bool pump_until(Runtime &rt, Pred pred, int budget_ms = 10000) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    rt.render();
+    rt.drain();
+    if (pred())
+      return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return pred();
+}
+
+template <class Pred> bool drain_until(AppRuntime &art, Pred pred, int budget_ms = 30000) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+  while (std::chrono::steady_clock::now() < deadline && !pred()) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return pred();
+}
+
+// Run `program` as a button's action, beside `others`: one frame with the button clicked.
+void run(Runtime &rt, DialogMock &mb, const std::string &program, std::vector<Widget> others = {}) {
+  others.push_back(button("Go", program));
+  rt.set_root(group(std::move(others)));
+  mb.click = "Go";
+  rt.render();
+  rt.drain();
+  mb.click.clear();
+}
+
+// A folder of files, removed at the end.
+struct TempDir {
+  fs::path path;
+  explicit TempDir(const std::string &tag) {
+    path = fs::temp_directory_path() /
+           ("cvc_dialogs_test_" + tag + "_" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(path);
+    path = fs::weakly_canonical(path);
+  }
+  ~TempDir() {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+  }
+  void write(const std::string &name, const std::string &bytes) const {
+    fs::create_directories((path / name).parent_path());
+    std::ofstream(path / name, std::ios::binary) << bytes;
+  }
+  std::string str() const { return path_utf8(path); }
+};
+
+// A DSL string literal holding `s`.
+std::string lit(const std::string &s) {
+  std::string out = "\"";
+  for (const char c : s) {
+    if (c == '\\' || c == '"')
+      out.push_back('\\');
+    out.push_back(c);
+  }
+  return out + "\"";
+}
+
+Widget modal_window(const std::string &title, const std::string &id) {
+  Widget w = window(title, {text("Sure?")});
+  w.id = id;
+  w.modal = true;
+  return w;
+}
+
+} // namespace
+
+// ---- (message-box) ---------------------------------------------------------------------------
+
+TEST(AriadneMessageBox, AProgramGetsTheLabelOfTheButtonPressed) {
+  cvc::app app;
+  Runtime rt(app, "");
+  DialogMock mb;
+  rt.set_backend(&mb);
+  run(rt, mb,
+      "(state-set \"a\" (message-box \"Ban this user?\" (dict \"kind\" \"question\" \"buttons\" "
+      "(list \"Ban\" \"Cancel\"))))");
+  frames(rt, 2);
+  ASSERT_TRUE(mb.shows("Question")) << "the kind names it";
+  EXPECT_TRUE(mb.said("Ban this user?"));
+  EXPECT_EQ(sval(app, "a"), "") << "the program waits for the user";
+  mb.click = "Cancel";
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "a") == "Cancel"; }));
+  mb.click.clear();
+  frames(rt, 1);
+  EXPECT_FALSE(mb.shows("Question")) << "it closes with the answer";
+}
+
+TEST(AriadneMessageBox, ItsFieldEditsTheKeyEnterPressesTheFirstButtonAndItsCloseBoxIsNoAnswer) {
+  cvc::app app;
+  Runtime rt(app, "");
+  DialogMock mb;
+  rt.set_backend(&mb);
+  run(rt, mb,
+      "(state-set \"a\" (message-box \"Why?\" (dict \"title\" \"Ban\" \"input\" \"reason\" "
+      "\"buttons\" \"Ban, Cancel\")))");
+  frames(rt, 2);
+  ASSERT_TRUE(mb.shows("Ban"));
+  mb.message_ret.changed = true;
+  mb.message_ret.value = "spam";
+  frames(rt, 1);
+  EXPECT_EQ(sval(app, "reason"), "spam") << "the field writes its key as the user types";
+  mb.message_ret.submitted = true;
+  mb.message_ret.value = "spam links";
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "a") == "Ban"; }));
+  EXPECT_EQ(sval(app, "reason"), "spam links");
+
+  // A password field, and the close box: "".
+  run(rt, mb,
+      "(begin (state-set \"b\" \"waiting\") (state-set \"b\" (message-box \"Sure?\" (dict "
+      "\"input\" \"pin\" \"password\" #t))))");
+  frames(rt, 2);
+  ASSERT_TRUE(mb.shows("Message"));
+  mb.input_ret.changed = true;
+  mb.input_ret.value = "1234";
+  frames(rt, 1);
+  EXPECT_EQ(sval(app, "pin"), "1234");
+  mb.close_title = "Message";
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "b").empty(); }));
+}
+
+TEST(AriadneMessageBox, MisusedOptionsAreErrorsAtTheCall) {
+  cvc::app app;
+  Runtime rt(app, "");
+  DialogMock mb;
+  rt.set_backend(&mb);
+  run(rt, mb,
+      "(begin (state-set \"kind\" (try (message-box \"x\" (dict \"kind\" \"loud\")) (catch (e) "
+      "(get-attr e \"message\"))))"
+      " (state-set \"opt\" (try (message-box \"x\" (dict \"colour\" \"red\")) (catch (e) "
+      "(get-attr e \"message\"))))"
+      " (state-set \"text\" (try (message-box 3) (catch (e) (get-attr e \"message\")))))");
+  ASSERT_TRUE(pump_until(rt, [&] { return !sval(app, "text").empty(); }));
+  EXPECT_NE(sval(app, "kind").find("info, warning, error or question"), std::string::npos)
+      << sval(app, "kind");
+  EXPECT_NE(sval(app, "opt").find("no option 'colour'"), std::string::npos) << sval(app, "opt");
+  EXPECT_NE(sval(app, "text").find("is a string"), std::string::npos) << sval(app, "text");
+  frames(rt, 1);
+  EXPECT_FALSE(mb.shows("Message")) << "no box opened for a misused call";
+}
+
+// ---- modal windows -------------------------------------------------------------------------
+
+TEST(AriadneModal, AModalWindowTakesTheInputFromTheOthersAndTheMenuBar) {
+  cvc::app app;
+  Runtime rt(app, "");
+  DialogMock mb;
+  rt.set_backend(&mb);
+  rt.set_root(
+      group({menubar({}), window("Main", {text("x")}), modal_window("Confirm", "confirm")}));
+  rt.render();
+  // Its first frame: the backend is told it is modal, then it is raised, then begun.
+  ASSERT_TRUE(mb.shows("Confirm"));
+  EXPECT_LT(mb.at("modal"), mb.at("raise"));
+  EXPECT_LT(mb.at("raise"), mb.at("window:Confirm"));
+  rt.render();
+  EXPECT_TRUE(mb.shown_disabled("Main")) << "a window under the modal one takes no input";
+  EXPECT_FALSE(mb.shown_disabled("Confirm"));
+  EXPECT_TRUE(mb.bar_disabled) << "nor does the menu bar";
+  EXPECT_EQ(mb.at("raise"), mb.log.size()) << "raised only as it opens";
+
+  // Closed (its close box writes tree.confirm.open), the others take input again.
+  cvc::state::instance(app)("tree.confirm.open").value(0);
+  frames(rt, 2);
+  EXPECT_FALSE(mb.shows("Confirm"));
+  EXPECT_FALSE(mb.shown_disabled("Main"));
+  EXPECT_FALSE(mb.bar_disabled);
+}
+
+TEST(AriadneModal, TheModalWindowOpenedLastIsOnTop) {
+  cvc::app app;
+  Runtime rt(app, "");
+  DialogMock mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("tree.second.open").value(0);
+  rt.set_root(group({window("Main", {text("x")}), modal_window("First", "first"),
+                     modal_window("Second", "second")}));
+  frames(rt, 2);
+  EXPECT_FALSE(mb.shown_disabled("First"));
+  EXPECT_TRUE(mb.shown_disabled("Main"));
+  cvc::state::instance(app)("tree.second.open").value(1); // a modal opened from the first
+  frames(rt, 2);
+  EXPECT_FALSE(mb.shown_disabled("Second"));
+  EXPECT_TRUE(mb.shown_disabled("First")) << "under the one opened after it";
+  EXPECT_TRUE(mb.shown_disabled("Main"));
+  cvc::state::instance(app)("tree.second.open").value(0);
+  frames(rt, 2);
+  EXPECT_FALSE(mb.shown_disabled("First")) << "on top again once the second closes";
+}
+
+TEST(AriadneModal, ADialogIsOverEveryWindowOfTheDocumentAndTheDialogsUnderIt) {
+  TempDir dir("stack");
+  dir.write("a.txt", "a");
+  cvc::app app;
+  Runtime rt(app, "");
+  DialogMock mb;
+  rt.set_backend(&mb);
+  const std::vector<Widget> doc{window("Main", {text("x")}), modal_window("Confirm", "confirm")};
+  run(rt, mb, "(state-set \"f\" (length (file-dialog (dict \"dir\" " + lit(dir.str()) + "))))",
+      doc);
+  frames(rt, 2);
+  ASSERT_TRUE(mb.shows("Open file"));
+  EXPECT_TRUE(mb.shown_disabled("Main"));
+  EXPECT_TRUE(mb.shown_disabled("Confirm")) << "a modal window of the document's too";
+  EXPECT_FALSE(mb.shown_disabled("Open file"));
+  // A message box over the file dialog: the file dialog is under it, disabled.
+  run(rt, mb, "(state-set \"m\" (message-box \"Wait\"))", doc);
+  frames(rt, 2);
+  ASSERT_TRUE(mb.shows("Message"));
+  EXPECT_TRUE(mb.shown_disabled("Open file"));
+  EXPECT_FALSE(mb.shown_disabled("Message"));
+  mb.click = "OK";
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "m") == "OK"; }));
+  mb.click.clear();
+  frames(rt, 1);
+  EXPECT_FALSE(mb.shown_disabled("Open file")) << "on top again";
+  mb.close_title = "Open file";
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "f") == "0"; }));
+}
+
+// ---- (file-dialog) ---------------------------------------------------------------------------
+
+TEST(AriadneFileDialog, ALocalDocumentPicksAFileAsAHandleNeverThroughTheSystemDialog) {
+  TempDir dir("local");
+  dir.write("head.rawiv", "not really a volume");
+  dir.write("notes.txt", "x");
+  cvc::app app;
+  Runtime rt(app, "");
+  DialogMock mb;
+  mb.own_picker = true;
+  rt.set_backend(&mb);
+  run(rt, mb,
+      "(begin (set r (file-dialog (dict \"title\" \"Open volume\" \"accept\" (list \".rawiv\") "
+      "\"dir\" " +
+          lit(dir.str()) +
+          "))) (state-set \"n\" (length r)) (state-set \"h\" (get-attr (nth r 0) \"handle\")) "
+          "(state-set \"name\" (get-attr (nth r 0) \"name\")))");
+  frames(rt, 2);
+  ASSERT_TRUE(mb.shows("Open volume"));
+  EXPECT_EQ(mb.picker_asked, 0) << "the file dialog is the Runtime's own, everywhere";
+  EXPECT_TRUE(mb.said("Folder: " + dir.str()));
+  ASSERT_EQ(mb.listed.size(), 2u); // "..", head.rawiv
+  EXPECT_EQ(mb.listed[1], "head.rawiv  (19 B)");
+  mb.click = "Open"; // the file chosen in the list
+  ASSERT_TRUE(pump_until(rt, [&] { return !sval(app, "h").empty(); }));
+  mb.click.clear();
+  EXPECT_EQ(sval(app, "n"), "1");
+  EXPECT_EQ(sval(app, "name"), "head.rawiv");
+  EXPECT_TRUE(picked_files(app).find(sval(app, "h")));
+  EXPECT_EQ(all_values(cvc::state::instance(app)).find(dir.str()), std::string::npos)
+      << "no host path reaches the program";
+}
+
+TEST(AriadneFileDialog, ASandboxedDocumentListsOnlyItsOwnFiles) {
+  TempDir dir("sandbox");
+  dir.write("doc/data/inner.txt", "inside");
+  dir.write("outside.txt", "outside");
+  cvc::app app;
+  ScopePrincipal p;
+  p.principal = "file:" + path_utf8(dir.path / "doc");
+  p.host_verbs = {"file-dialog"}; // granted by name (the shell entry's verbs:)
+  ASSERT_EQ(set_scope_principal(app, "ui.doc", p), "");
+  Runtime rt(app, "ui.doc");
+  DialogMock mb;
+  rt.set_backend(&mb);
+  run(rt, mb,
+      "(begin (set r (file-dialog)) (state-set \"n\" (length r)) (if (> (length r) 0) "
+      "(state-set \"name\" (get-attr (nth r 0) \"name\"))))");
+  frames(rt, 2);
+  ASSERT_TRUE(mb.shows("Open file"));
+  EXPECT_TRUE(mb.said("Folder: " + path_utf8(dir.path / "doc")));
+  ASSERT_FALSE(mb.listed.empty());
+  EXPECT_EQ(mb.listed[0], "data/") << "no .. at the top of its files";
+  // Out of its files by "..", or by a path, is refused.
+  for (const std::string &out :
+       {std::string("../outside.txt"), path_utf8(dir.path / "outside.txt")}) {
+    mb.message_ret.submitted = true;
+    mb.message_ret.value = out;
+    frames(rt, 2);
+    EXPECT_TRUE(mb.said("That is outside this document's files")) << out;
+    EXPECT_EQ(sval(app, "ui.doc.n"), "");
+  }
+  mb.message_ret.submitted = true;
+  mb.message_ret.value = "data/inner.txt";
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "ui.doc.n") == "1"; }));
+  EXPECT_EQ(sval(app, "ui.doc.name"), "inner.txt");
+}
+
+TEST(AriadneFileDialog, TheFileDialogWidgetWritesTheHandleAndRunsItsAction) {
+  TempDir dir("widget");
+  dir.write("a.txt", "abc");
+  cvc::app app;
+  const LoadResult lr = load_string(app, "meta: {min_libcvc: 4.0.0}\n"
+                                         "root:\n"
+                                         "  - file_dialog: Pick a note\n"
+                                         "    accept: .txt\n"
+                                         "    dir: " +
+                                             dir.str() +
+                                             "\n"
+                                             "    show: ui.open\n"
+                                             "    bind: ui.file\n"
+                                             "    on: (state-set \"opened\" (get-attr (file-info "
+                                             "(state-get \"ui.file\")) \"name\"))\n");
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  ASSERT_TRUE(lr.ok) << lr.error;
+  Runtime rt(app, "");
+  DialogMock mb;
+  rt.set_backend(&mb);
+  rt.set_root(lr.root);
+  frames(rt, 2);
+  EXPECT_FALSE(mb.shows("Pick a note")) << "closed until its key is true";
+  cvc::state::instance(app)("ui.open").value(1);
+  frames(rt, 2);
+  ASSERT_TRUE(mb.shows("Pick a note"));
+  mb.message_ret.submitted = true;
+  mb.message_ret.value = "a.txt";
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "opened") == "a.txt"; }));
+  EXPECT_EQ(sval(app, "ui.file").rfind("file:", 0), 0u) << sval(app, "ui.file");
+  EXPECT_EQ(sval(app, "ui.open"), "0") << "the answer closes it";
+  frames(rt, 1);
+  EXPECT_FALSE(mb.shows("Pick a note"));
+
+  // Opened again and cancelled: "" and its action runs again.
+  cvc::state::instance(app)("opened").value("");
+  cvc::state::instance(app)("ui.open").value(1);
+  frames(rt, 2);
+  mb.click = "Cancel";
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "ui.open") == "0"; }));
+  mb.click.clear();
+  EXPECT_EQ(sval(app, "ui.file"), "");
+}
+
+TEST(AriadneMessageBox, TheMessageBoxWidgetOpensWithItsKeyAndClosesWhenTheKeyDoes) {
+  cvc::app app;
+  const LoadResult lr =
+      load_string(app, "meta: {min_libcvc: 4.0.0}\n"
+                       "root:\n"
+                       "  - window: Main\n"
+                       "    children: [ { text: x } ]\n"
+                       "  - message_box: Ban this user?\n"
+                       "    title: Ban\n"
+                       "    kind: warning\n"
+                       "    buttons: [Ban, Cancel]\n"
+                       "    input: ban.reason\n"
+                       "    show: ban.ask\n"
+                       "    bind: ban.answer\n"
+                       "    on: (state-set \"ban.done\" (state-get \"ban.answer\"))\n"
+                       "  - window: Edit\n"
+                       "    id: edit\n"
+                       "    modal: true\n"
+                       "    children: [ { text: y } ]\n");
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  ASSERT_TRUE(lr.ok) << lr.error;
+  for (const std::string &w : lr.warnings)
+    EXPECT_EQ(w.find("schema"), std::string::npos) << w; // the schema knows the new keys
+  cvc::state::instance(app)("tree.edit.open").value(0);
+  Runtime rt(app, "");
+  DialogMock mb;
+  rt.set_backend(&mb);
+  rt.set_root(lr.root);
+  frames(rt, 2);
+  EXPECT_FALSE(mb.shows("Ban"));
+  cvc::state::instance(app)("ban.ask").value("true");
+  frames(rt, 2);
+  ASSERT_TRUE(mb.shows("Ban"));
+  EXPECT_TRUE(mb.said("Ban this user?"));
+  EXPECT_TRUE(mb.shown_disabled("Main"));
+  // Its key turned false first: closed with no answer, no action.
+  cvc::state::instance(app)("ban.ask").value("false");
+  frames(rt, 2);
+  EXPECT_FALSE(mb.shows("Ban"));
+  EXPECT_FALSE(mb.shown_disabled("Main"));
+  EXPECT_EQ(sval(app, "ban.done"), "");
+  // Again, typed into and answered.
+  cvc::state::instance(app)("ban.ask").value("true");
+  frames(rt, 2);
+  mb.message_ret.changed = true;
+  mb.message_ret.value = "spam";
+  frames(rt, 1);
+  mb.click = "Ban";
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "ban.done") == "Ban"; }));
+  mb.click.clear();
+  EXPECT_EQ(sval(app, "ban.reason"), "spam");
+  EXPECT_EQ(sval(app, "ban.ask"), "0");
+  // The window loaded with modal: true is modal.
+  cvc::state::instance(app)("tree.edit.open").value(1);
+  frames(rt, 2);
+  EXPECT_TRUE(mb.shown_disabled("Main"));
+  EXPECT_FALSE(mb.shown_disabled("Edit"));
+}
+
+TEST(AriadneDialogs, TwoAppsDoNotShareTheirDialogs) {
+  cvc::app a, b;
+  Runtime ra(a, ""), rb(b, "");
+  DialogMock ma, mbk;
+  ra.set_backend(&ma);
+  rb.set_backend(&mbk);
+  run(ra, ma, "(state-set \"x\" (message-box \"In a\"))");
+  frames(ra, 2);
+  frames(rb, 2);
+  EXPECT_TRUE(ma.shows("Message"));
+  EXPECT_FALSE(mbk.shows("Message"));
+  EXPECT_TRUE(mbk.disabled_windows.empty());
+}
+
+// ---- (data-open) -----------------------------------------------------------------------------
+
+namespace {
+
+// A document with no widgets of note, run by an AppRuntime under ui.doc, for the data verbs.
+struct DataDoc {
+  TempDir dir;
+  cvc::app app;
+  DialogMock mb;
+  std::unique_ptr<AppRuntime> art;
+  explicit DataDoc(const std::string &tag) : dir(tag) {}
+  bool start() {
+    if (!AppRuntime::have_yaml())
+      return false;
+    dir.write("doc.ari", "meta: {min_libcvc: 4.0.0}\nroot: [ { text: x } ]\n");
+    art = std::make_unique<AppRuntime>(app, "ui.doc");
+    art->set_backend(mb);
+    art->load(path_utf8(dir.path / "doc.ari"));
+    return true;
+  }
+  // Run `program`; "" when it ended well, else how it failed.
+  std::string run(const std::string &program) {
+    std::string how = "running";
+    art->run_program(program, [&](const std::string &h) { how = h; });
+    drain_until(*art, [&] { return how != "running"; });
+    return how;
+  }
+  std::string volume_file(const std::string &name, int x, int y, int z) {
+    cvc::volume v(app, cvc::dimension(x, y, z), cvc::Float);
+    v.fill(2.0);
+    const std::string p = path_utf8(dir.path / name);
+    std::error_code ec;
+    fs::remove(dir.path / name, ec); // a new file: the writer writes into one already there
+    cvc::writeVolumeFile(app, v, p);
+    return p;
+  }
+};
+
+std::shared_ptr<const cvc::volume> volume_at(cvc::app &app, const std::string &path) {
+  cvc::state *n = cvc::state::instance(app).findThroughLinks(path);
+  if (!n)
+    return nullptr;
+  const boost::any d = n->data();
+  const auto *v = boost::any_cast<std::shared_ptr<const cvc::volume>>(&d);
+  return v ? *v : nullptr;
+}
+
+// A file whose reads answer later, each from a thread of its own, and in pieces of at most
+// `piece` bytes: as a page's File read for a worker does, slower.
+class LaterFile : public FileSource {
+public:
+  LaterFile(std::string name, std::string bytes, std::size_t piece)
+      : name_(std::move(name)), bytes_(std::move(bytes)), piece_(piece) {}
+  ~LaterFile() override {
+    std::lock_guard<std::mutex> lock(m_);
+    for (std::thread &t : threads_)
+      t.join();
+  }
+  std::string name() const override { return name_; }
+  std::uint64_t size() const override { return bytes_.size(); }
+  std::string type() const override { return "application/octet-stream"; }
+  bool reads_async() const override { return true; }
+  void read(std::uint64_t offset, std::size_t length, ReadDone done) override {
+    std::lock_guard<std::mutex> lock(m_);
+    ++reads;
+    threads_.emplace_back([this, offset, length, done = std::move(done)] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      const std::size_t at =
+          static_cast<std::size_t>(std::min<std::uint64_t>(offset, bytes_.size()));
+      done(bytes_.substr(at, std::min(length, piece_)), std::string());
+    });
+  }
+  int reads = 0;
+
+private:
+  std::string name_, bytes_;
+  std::size_t piece_;
+  std::mutex m_;
+  std::vector<std::thread> threads_;
+};
+
+std::string read_all(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+} // namespace
+
+TEST(AriadneDataOpen, APickedVolumeBecomesADatasetOnTheStateTree) {
+  DataDoc d("open");
+  if (!d.start())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const std::string path = d.volume_file("head.rawiv", 4, 3, 2);
+  const std::string h = picked_files(d.app).add(local_file_source(path));
+  ASSERT_EQ(h, "file:1");
+  EXPECT_EQ(d.run("(state-set \"store\" (data-open \"vol\" " + lit(h) + "))"), "");
+  const std::shared_ptr<DataStore> store = DataStore::of(d.app);
+  ASSERT_TRUE(store->wait("ui.doc.data.vol", 30.0))
+      << data_status(d.app, "ui.doc.data.vol") << sval(d.app, "ui.doc.data.vol.error");
+  EXPECT_EQ(sval(d.app, "ui.doc.data.vol.uri"), "picked:1/head.rawiv");
+  EXPECT_EQ(sval(d.app, "ui.doc.data.vol.as"), "volume") << "by its name";
+  EXPECT_EQ(sval(d.app, "ui.doc.data.vol.rev"), "1");
+  EXPECT_FALSE(sval(d.app, "ui.doc.store").empty());
+  const std::shared_ptr<const cvc::volume> v = volume_at(d.app, "ui.doc.data.vol.volume");
+  ASSERT_TRUE(v);
+  EXPECT_EQ(v->XDim(), 4u);
+  EXPECT_EQ(v->YDim(), 3u);
+  EXPECT_EQ(v->ZDim(), 2u);
+  EXPECT_EQ(all_values(cvc::state::instance(d.app)).find(d.dir.str()), std::string::npos)
+      << "no host path on the state tree";
+
+  // The dict file-dialog returns names it too, and the same file is one dataset.
+  EXPECT_EQ(d.run("(data-open \"again\" (file-info " + lit(h) + "))"), "");
+  EXPECT_EQ(store->resolve("ui.doc.data.again"), store->resolve("ui.doc.data.vol"));
+}
+
+TEST(AriadneDataOpen, AFileWhoseReadsAnswerLaterIsReadASliceAtATime) {
+  DataDoc d("later");
+  if (!d.start())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const std::string bytes = read_all(d.volume_file("ct.rawiv", 8, 8, 8));
+  ASSERT_GT(bytes.size(), 2048u);
+  auto later = std::make_shared<LaterFile>("ct.rawiv", bytes, 1000);
+  const std::string h = picked_files(d.app).add(later);
+  EXPECT_EQ(d.run("(data-open \"ct\" " + lit(h) + " \"volume\")"), "");
+  ASSERT_TRUE(DataStore::of(d.app)->wait("ui.doc.data.ct", 30.0))
+      << sval(d.app, "ui.doc.data.ct.error");
+  EXPECT_GE(later->reads, 3) << "a piece at a time";
+  const std::shared_ptr<const cvc::volume> v = volume_at(d.app, "ui.doc.data.ct.volume");
+  ASSERT_TRUE(v);
+  EXPECT_EQ(v->ZDim(), 8u);
+}
+
+TEST(AriadneDataOpen, AReloadReadsTheFileAgainAndOneThatChangedSizeFails) {
+  DataDoc d("reload");
+  if (!d.start())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const std::string path = d.volume_file("v.rawiv", 3, 3, 3);
+  const std::string h = picked_files(d.app).add(local_file_source(path));
+  EXPECT_EQ(d.run("(data-open \"v\" " + lit(h) + ")"), "");
+  const std::shared_ptr<DataStore> store = DataStore::of(d.app);
+  ASSERT_TRUE(store->wait("ui.doc.data.v", 30.0));
+  EXPECT_EQ(d.run("(data-reload \"v\")"), "");
+  ASSERT_TRUE(drain_until(*d.art, [&] { return sval(d.app, "ui.doc.data.v.rev") == "2"; }));
+  d.volume_file("v.rawiv", 5, 5, 5); // another size since it was picked
+  EXPECT_EQ(d.run("(data-reload \"v\")"), "");
+  EXPECT_FALSE(store->wait("ui.doc.data.v", 30.0));
+  EXPECT_EQ(sval(d.app, "ui.doc.data.v.status"), "error");
+  EXPECT_NE(sval(d.app, "ui.doc.data.v.error").find("changed"), std::string::npos)
+      << sval(d.app, "ui.doc.data.v.error");
+}
+
+TEST(AriadneDataOpen, MisuseIsAnErrorAndASandboxedCallerOpensOnlyListedFormats) {
+  DataDoc d("misuse");
+  if (!d.start())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const std::string unknown = d.run("(data-open \"v\" \"file:99\")");
+  EXPECT_NE(unknown.find("no file this app holds"), std::string::npos) << unknown;
+  const std::string number = d.run("(data-open \"v\" 3)");
+  EXPECT_NE(number.find("FILE is a handle"), std::string::npos) << number;
+  const std::string name = d.run("(data-open \"a.b\" \"file:1\")");
+  EXPECT_NE(name.find("not a dataset name"), std::string::npos) << name;
+
+  // A sandboxed mount granted the verb: only the sandbox's formats.
+  d.dir.write("mod/mod.ari", "meta: {min_libcvc: 4.0.0}\nroot: [ { text: m } ]\n");
+  ScopePrincipal p;
+  p.principal = "file:" + path_utf8(d.dir.path / "mod");
+  p.host_verbs = {"data-open"};
+  ASSERT_EQ(set_scope_principal(d.app, "ui.doc", p), "");
+  const std::string stl = picked_files(d.app).add(memory_file_source("shape.stl", "solid x"));
+  const std::string refused = d.run("(data-open \"s\" " + lit(stl) + ")");
+  EXPECT_NE(refused.find("data-open:"), std::string::npos) << refused;
+  EXPECT_TRUE(DataStore::of(d.app)->resolve("ui.doc.data.s").empty());
+  const std::string ok =
+      picked_files(d.app).add(local_file_source(d.volume_file("ok.rawiv", 2, 2, 2)));
+  EXPECT_EQ(d.run("(data-open \"ok\" " + lit(ok) + ")"), "");
+  ASSERT_TRUE(DataStore::of(d.app)->wait("ui.doc.data.ok", 30.0))
+      << sval(d.app, "ui.doc.data.ok.error");
+}
+
+// File > Open as a document writes it (examples/ariadne/documents/open_volume.ari, without its
+// scene): a menu sets the file dialog's key, the pick's handle goes to its bind:, and its on: opens
+// the file into data.vol.
+TEST(AriadneDataOpen, ADocumentsFileDialogOpensTheVolumeThePersonPicks) {
+  DataDoc d("document");
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  d.volume_file("ct.rawiv", 6, 5, 4);
+  d.dir.write("doc.ari", "meta: {min_libcvc: 4.0.0}\n"
+                         "windows:\n"
+                         "  - file_dialog: Open a volume\n"
+                         "    accept: [.rawiv, .mrc]\n"
+                         "    dir: " +
+                             d.dir.str() +
+                             "\n"
+                             "    show: ui.open\n"
+                             "    bind: ui.file\n"
+                             "    on: (if (!= (state-get \"ui.file\") \"\") (data-open \"vol\" "
+                             "(state-get \"ui.file\")))\n"
+                             "  - window: Volume\n"
+                             "    children:\n"
+                             "      - text: status\n"
+                             "        bind: data.vol.status\n");
+  d.art = std::make_unique<AppRuntime>(d.app, "ui.doc");
+  d.art->set_backend(d.mb);
+  d.art->load(path_utf8(d.dir.path / "doc.ari"));
+  EXPECT_EQ(d.run("(state-set \"ui.open\" #t)"), ""); // File > Open...
+  for (int i = 0; i < 3; ++i) {
+    d.art->runtime().render();
+    d.art->drain();
+  }
+  ASSERT_TRUE(d.mb.shows("Open a volume"));
+  EXPECT_TRUE(d.mb.shown_disabled("Volume")) << "the dialog is modal";
+  d.mb.click = "Open"; // ct.rawiv, the file chosen in the list
+  ASSERT_TRUE(drain_until(*d.art, [&] {
+    d.art->runtime().render();
+    return !sval(d.app, "ui.doc.ui.file").empty();
+  }));
+  d.mb.click.clear();
+  ASSERT_TRUE(
+      drain_until(*d.art, [&] { return DataStore::of(d.app)->wait("ui.doc.data.vol", 0.01); }))
+      << sval(d.app, "ui.doc.data.vol.status") << " " << sval(d.app, "ui.doc.data.vol.error");
+  const std::shared_ptr<const cvc::volume> v = volume_at(d.app, "ui.doc.data.vol.volume");
+  ASSERT_TRUE(v);
+  EXPECT_EQ(v->XDim(), 6u);
+  EXPECT_EQ(sval(d.app, "ui.doc.data.vol.uri"), "picked:1/ct.rawiv");
+}

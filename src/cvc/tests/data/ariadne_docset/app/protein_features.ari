@@ -1,0 +1,59 @@
+# The browser smoke test's PocketTunnel and SecondaryStructures (src/arigl/web/test/arigl_web_smoke.mjs):
+# the examples/ariadne/documents/protein_features_lab.ari scene, smaller. The app makes PDB entry
+# 1GRL's surface (cvcGL's `mesh` generator on examples/data/molecules/1grl.pdb, which the page config
+# at /apps/mol/ preloads: its heavy atoms' blur map on a 3 Å grid and its isosurface); the
+# pocket_tunnel and secondary_structures components run on it, a slice at a time on the page's
+# scheduler (the single-threaded page has no other thread), and put their results back in the
+# dataset, where the scene draws them. Once both are in it prints one line the test waits for; a
+# failed run prints why.
+meta: {min_libcvc: 4.0.0}
+import:
+  - cvc://components/mesh/pocket_tunnel.ari
+  - cvc://components/mesh/secondary_structures.ari
+data:
+  grl:
+    generate: mesh
+    params: { mesh: ../data/molecules/1grl.pdb, blobbiness: -0.3, resolution: 3, isovalue: 10 }
+on_tick: |
+  (if (and (= (state-get "data.grl.status") "ready") (!= (state-get "pf.started") "1"))
+      (begin (state-set "pf.started" "1")
+             (pocket-tunnel-run "pt" "grl" "geometry")
+             (secondary-structures-run "ss" "grl" "geometry"))
+      #f)
+  (pocket-tunnel-step "pt" "grl")
+  (secondary-structures-step "ss" "grl")
+  (if (and (!= (state-get "pf.reported") "1")
+           (or (and (!= (or (state-get "pt.info.triangles") "") "")
+                    (!= (or (state-get "ss.info.helices") "") ""))
+               (string.starts-with (or (state-get "pt.status") "") "failed")
+               (string.starts-with (or (state-get "ss.status") "") "failed")
+               (string.starts-with (or (state-get "data.grl.status") "") "error")))
+      (begin
+        (print (str-concat "protein features: " (or (state-get "pt.info.tunnels") "0")
+                           " tunnels, " (or (state-get "pt.info.pockets") "0") " pockets ("
+                           (state-get "pt.status") "); " (or (state-get "ss.info.helices") "0")
+                           " helices, " (or (state-get "ss.info.sheets") "0") " sheets ("
+                           (state-get "ss.status") ")"))
+        (state-set "pf.reported" "1"))
+      #f)
+windows:
+  - include: pocket_tunnel
+    args: { source: grl, result: grl, job: pt }
+    pos: [16, 16]
+    size: [340, 300]
+  - include: secondary_structures
+    args: { source: grl, result: grl, job: ss }
+    pos: [16, 330]
+    size: [340, 300]
+scene:
+  chrome: false
+  nodes:
+    - node: surface
+      source: { data: grl, item: geometry }
+      material: { color: [0.80, 0.86, 0.92], opacity: 0.25 }
+    - node: pockets
+      source: { data: grl, item: pockets }
+      material: { single_color: false }
+    - node: helices
+      source: { data: grl, item: helices }
+      material: { single_color: false }

@@ -2150,7 +2150,7 @@ own key; on any other type the reader ignores it.
 
 ### 10.3 The built-in types
 
-The 37 types the loader builds, one entry each, in the loader's order (`kBuiltinWidgetTypes`,
+The 39 types the loader builds, one entry each, in the loader's order (`kBuiltinWidgetTypes`,
 `$defs/typed_widget`). Each is parsed in load step 7 and drawn in each frame's walk (§6). What an
 entry says a type draws on a backend that cannot draw it is §10.5's rule applied.
 
@@ -2265,11 +2265,15 @@ identity is its `id:`, else its label. §8.4 (`windows:`) gives where a window o
   Another value warns. A window that becomes maximized comes to the front.
 - **Raise.** A `1` written to `tree.<id>.raise` brings the window to the front, once; the reader
   empties the key.
+- **`modal:`** (default false): while the window is open, every other window of the document, its
+  menu bar and its main view are drawn disabled, and the window comes to the front the frame it
+  opens. Of several open, the one opened last takes the input. One of the Runtime's dialogs
+  (`message_box:`, `file_dialog:`) is over it.
 - `frame: {border}` is the border's width in px. `background:` and `context_menu:` are §10.2's.
 - A repeated window is listed in the Windows menu once per instance, under the title that
   instance shows.
 
-**Guide:** §5.8, §5.9, §5.12.
+**Guide:** §5.8, §5.9, §5.12, §5.32.
 
 #### `progress:`
 
@@ -2908,6 +2912,49 @@ or its `section:`, is `applications` (the default) or `main_window`; another val
   and the document's own show only while no application is there.
 
 **Guide:** §5.31.
+
+#### `message_box:`
+
+**Schema:** `$defs/w_message_box`.
+
+A message box the Runtime shows over the document, modal, while the key `show:` is true. Its
+label is the message (an expression is read when the box opens). It draws nothing of its own.
+
+- `title:` is its title; without one, its `kind:` names it (`Message`, `Warning`, `Error`,
+  `Question`). `kind:` is `info` (the default), `warning`, `error` or `question`; another value
+  warns and is `info`.
+- `buttons:` are its buttons, left to right, a list or one comma-separated text; without them, OK.
+- `input:` is a key a text field under the message edits as the user types; Enter in it presses the
+  first button. `password: true` masks it.
+- An answer writes the button's label, or `""` for the box's close button, to `bind:`, writes `0`
+  to `show:`, then queues `on:` in the widget's scope. `show:` turning false first closes the box
+  with no answer and runs nothing.
+- One box per instance; a box opened over another dialog is over it, which is drawn disabled until
+  it is answered.
+- A missing `show:` warns: the box never opens.
+
+**Guide:** §5.32.
+
+#### `file_dialog:`
+
+**Schema:** `$defs/w_file_dialog`.
+
+The Runtime's file dialog, shown over the document, modal, while the key `show:` is true. Its label
+is its title. It draws nothing of its own.
+
+- It lists the files within the document's file access: for a local document the disk, from
+  `dir:`; for a sandboxed one its own files, which it cannot leave. In a browser page it lists the
+  page's private files (OPFS), with a button for the page's file picker, whose file is kept among
+  them. `accept:` is what it takes: `.ext`, `type/subtype` and `type/*`, a list or one
+  comma-separated text.
+- A pick writes the file's handle (`file:N`, never a path) to `bind:`, or `""` when cancelled,
+  writes `0` to `show:`, then queues `on:` in the widget's scope. `(file-info H)` reads the file's
+  name and size, and `(data-open NAME H)` reads it into a dataset.
+- `show:` turning false first closes it with no answer and runs nothing. A sandboxed document with
+  no files of its own gets a warning and the answer `""`.
+- A missing `show:` warns: the dialog never opens.
+
+**Guide:** §5.32, §10.8.
 
 #### `color:`
 
@@ -3907,15 +3954,21 @@ action, not `init:`.
 | Verb | Arguments | Result | Errors |
 |---|---|---|---|
 | `file-pick` (async) | [`{accept multiple title dir}`] | a list of `{handle name size type}`; `()` when the user cancels | a picker already open; 256 handles held; no window |
+| `file-dialog` (async) | [`{accept multiple title dir}`] | as `file-pick`'s, from the Runtime's own file dialog within the document's file access | bad options; 256 handles held; no window; a sandboxed document with no files of its own |
+| `message-box` (async) | text [`{title kind buttons input password}`] | the label of the button pressed; `""` for the box's close button | bad arguments; no window |
 | `file-info` | handle | `{handle name size type}`, or nil | |
 | `file-forget` | handle | true when the handle was held, which it drops | |
 | `save-url` (async) | url [`{name mime auth}`] | `{ok cancelled name size error}` | bad arguments; the document gone |
 
-- A handle names one picked file, for the document that picked it. `http-upload` sends one.
+- A handle names one picked file, for the document that picked it. `http-upload` sends one, and
+  `data-open` reads one into a dataset.
+- `file-dialog` and `message-box` open one of the Runtime's dialogs (§5.32 of the guide): modal,
+  stacked over any open before, closed unanswered when the program is killed. `message-box`'s
+  `input` is a key in the program's scope, which its text field edits as the user types.
 - `save-url` fetches as the calling document, under its network policy. A failed save is
   reported in the result, not raised.
 
-**Guide:** §10.8, §5.29.
+**Guide:** §10.8, §5.29, §5.32.
 
 #### Data
 
@@ -3930,6 +3983,7 @@ has stopped a call is a `RuntimeError`.
 |---|---|---|
 | `data-load` | name uri [as [path]] | the dataset's path; it loads in the background, and a failure shows in its status |
 | `data-generate` | name generator [params] | the dataset's path; `params` is JSON text, `{}` by default |
+| `data-open` | name file [as] | the dataset's path; `file` is a `file-dialog` or `file-pick` handle, or the dict they return; it is read in the background, its `uri` `picked:N/<name>`. A handle the app does not hold is a `ValueError`; a format off the sandbox's list, for a sandboxed caller, a `PermissionError` |
 | `data-reload` | name | the dataset's path, or `""` when `name` names none |
 | `data-put` | name item value | the dataset's path; `value` is a data object stored as `item` |
 | `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError` |

@@ -1,7 +1,8 @@
 # Fuzz harnesses for the native readers a sandboxed document's bytes reach (docs/roadmap/
 # ARIADNE_SHELL.md 4.12, SH12; fuzz_harness.h), in the order of their exposure: the media player
 # (FFmpeg, where it is found), the image decoders, the glTF and mesh readers, the volume readers,
-# the YAML parser with the .ari loader, and the archive reader.
+# the YAML parser with the .ari loader, and the archive reader; then what the shell parses from a
+# sandbox process (ARIADNE_SHELL_SH17.md 4.13: its pipe's frames and the write gate).
 #
 # Without libFuzzer each harness links the standalone driver (fuzz_driver.cpp) and ctest runs a
 # short smoke pass of it, fuzz_<name>_smoke (label `fuzz`): its own seeds, then
@@ -79,6 +80,13 @@ cvc_add_fuzzer(fuzz_data_model)
 cvc_add_fuzzer(fuzz_data_volume)
 cvc_add_fuzzer(fuzz_ari_yaml)
 cvc_add_fuzzer(fuzz_archive)
+
+# 7. What the shell parses from a sandbox process (docs/roadmap/ARIADNE_SHELL_SH17.md 4.13, SH17b):
+# its pipe's frames through the transport and the write gate. Only where libcvc has sandbox
+# processes (protobuf).
+if(CVC_SANDBOX_PROCESSES_ENABLED)
+  cvc_add_fuzzer(fuzz_sh17_pipe)
+endif()
 
 # A deep document parses on the hosts' stack (CMake/CvcHostStack.cmake), and so it does here.
 include("${CMAKE_CURRENT_LIST_DIR}/../../../../CMake/CvcHostStack.cmake")

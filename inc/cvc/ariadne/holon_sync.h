@@ -217,8 +217,11 @@ std::vector<avatar_static> room_statics(cvc::app &app, const std::string &room);
 // client_pump's 10 s leftover window: a returning peer's leftover pose is told from a new one by
 // its tick being at most that far below the newest one seen before it left.
 // Each participant's reserve (room_avatar.h) is written either way: no snapshot carries it.
+// ADVANCE false leaves the stepping to the holon's owner (OW7e: a drawn host's local holon, which
+// its world_worker steps, on a thread or on the frame): the pump then only reads the roster and the
+// intents in and writes what the holon holds now out.
 void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_dt = -1.0,
-                 bool write_poses = true, double pose_heartbeat_s = 1.0);
+                 bool write_poses = true, double pose_heartbeat_s = 1.0, bool advance = true);
 
 // Drive one frame of a CLIENT holon against the replicated room tree (H1 slice 6), the mirror of
 // server_pump: register every present participant (room_roster) -- SELF_PID as the local,

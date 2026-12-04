@@ -402,6 +402,130 @@ EM_JS(int, cvc_files_read, (int id, double offset, int length, unsigned char *ds
   });
   return op;
 });
+
+// The page's private files (OPFS, docs/ARIADNE.md §5.32): a folder's entries, a file in them
+// (registered as a picked one is, by id), and a picked file kept among them. Each is an operation
+// settled as the others are. No async function or for-await, which the build's JS minifier may not
+// read: promise chains, and a folder's entries one next() at a time.
+EM_JS(int, cvc_opfs_available, (), {
+  return (typeof navigator !== 'undefined' && navigator.storage &&
+          typeof navigator.storage.getDirectory === 'function') ? 1 : 0;
+});
+
+EM_JS(int, cvc_opfs_list, (const char *dir, void *ctx), {
+  var reg = Module.cvcFiles = Module.cvcFiles || {next: 1, op: 1, files: {}, ops: {}};
+  var op = reg.op++;
+  var st = reg.ops[op] = {done: false, ids: [], entries: []};
+  var parts = UTF8ToString(dir).split('/').filter(function(p) { return p.length > 0; });
+  var walk = function(d, i) {
+    return i >= parts.length ? d : d.getDirectoryHandle(parts[i]).then(function(n) {
+      return walk(n, i + 1);
+    });
+  };
+  navigator.storage.getDirectory().then(function(root) { return walk(root, 0); }).then(function(d) {
+    var it = d.values();
+    var next = function() {
+      return it.next().then(function(r) {
+        if (r.done) return null;
+        var h = r.value;
+        var e = {name: h.name, dir: h.kind === 'directory', size: 0};
+        st.entries.push(e);
+        if (e.dir) return next();
+        return h.getFile().then(function(f) { e.size = f.size; }, function() {}).then(next);
+      });
+    };
+    return next();
+  }).catch(function(e) {
+    st.error = String((e && e.message) || e) || 'the folder could not be read';
+  }).then(function() {
+    st.done = true;
+    _cvc_files_settled(ctx, op);
+  });
+  return op;
+});
+
+EM_JS(int, cvc_opfs_entry_count, (int op), {
+  var st = Module.cvcFiles.ops[op];
+  return st && st.entries ? st.entries.length : 0;
+});
+
+EM_JS(char *, cvc_opfs_entry_name, (int op, int i), {
+  var s = Module.cvcFiles.ops[op].entries[i].name || '';
+  var n = lengthBytesUTF8(s) + 1;
+  var p = _malloc(n);
+  stringToUTF8(s, p, n);
+  return p;
+});
+
+EM_JS(int, cvc_opfs_entry_dir, (int op, int i), {
+  return Module.cvcFiles.ops[op].entries[i].dir ? 1 : 0;
+});
+
+EM_JS(double, cvc_opfs_entry_size, (int op, int i), {
+  return Module.cvcFiles.ops[op].entries[i].size || 0;
+});
+
+EM_JS(int, cvc_opfs_open, (const char *path, void *ctx), {
+  var reg = Module.cvcFiles = Module.cvcFiles || {next: 1, op: 1, files: {}, ops: {}};
+  var op = reg.op++;
+  var st = reg.ops[op] = {done: false, ids: []};
+  var parts = UTF8ToString(path).split('/').filter(function(p) { return p.length > 0; });
+  var name = parts.pop();
+  var walk = function(d, i) {
+    return i >= parts.length ? d : d.getDirectoryHandle(parts[i]).then(function(n) {
+      return walk(n, i + 1);
+    });
+  };
+  navigator.storage.getDirectory().then(function(root) { return walk(root, 0); }).then(function(d) {
+    return d.getFileHandle(name);
+  }).then(function(h) { return h.getFile(); }).then(function(f) {
+    var id = reg.next++;
+    reg.files[id] = f;
+    st.ids.push(id);
+  }).catch(function(e) {
+    st.error = String((e && e.message) || e) || 'the file could not be opened';
+  }).then(function() {
+    st.done = true;
+    _cvc_files_settled(ctx, op);
+  });
+  return op;
+});
+
+EM_JS(int, cvc_opfs_keep, (int id, const char *dir, void *ctx), {
+  var reg = Module.cvcFiles;
+  var op = reg.op++;
+  var st = reg.ops[op] = {done: false, ids: []};
+  var f = reg.files[id];
+  var parts = UTF8ToString(dir).split('/').filter(function(p) { return p.length > 0; });
+  var walk = function(d, i) {
+    return i >= parts.length ? d : d.getDirectoryHandle(parts[i], {create: true}).then(function(n) {
+      return walk(n, i + 1);
+    });
+  };
+  var handle = null;
+  Promise.resolve().then(function() {
+    if (!f) throw new Error('the file is gone');
+    return navigator.storage.getDirectory();
+  }).then(function(root) { return walk(root, 0); }).then(function(d) {
+    return d.getFileHandle(f.name, {create: true});
+  }).then(function(h) {
+    handle = h;
+    if (typeof h.createWritable !== 'function') throw new Error('this browser cannot write them');
+    return h.createWritable();
+  }).then(function(w) {
+    return w.write(f).then(function() { return w.close(); });
+  }).then(function() { return handle.getFile(); }).then(function(kept) {
+    var nid = reg.next++;
+    reg.files[nid] = kept;
+    st.ids.push(nid);
+  }).catch(function(e) {
+    st.error = String((e && e.message) || e) || 'the file could not be kept';
+  }).then(function() {
+    st.done = true;
+    _cvc_files_settled(ctx, op);
+  });
+  return op;
+});
 // clang-format on
 
 namespace {
@@ -462,6 +586,7 @@ public:
   std::string name() const override { return name_; }
   std::uint64_t size() const override { return size_; }
   std::string type() const override { return type_; }
+  int id() const { return id_; } // the page's File, in Module.cvcFiles
   // From the page's thread, a read answers later, from its event loop; from a pool thread (a
   // build with threads) it waits for the page and answers before it returns.
   bool reads_async() const override { return true; }
@@ -546,7 +671,60 @@ struct PendingPick : PendingOp {
   }
 };
 
+// A listing out: the page calls back with the folder's entries.
+struct PendingList : PendingOp {
+  BrowserListDone done;
+  void settled(int op) override {
+    const std::string error = take_js_string(cvc_files_op_error(op));
+    std::vector<BrowserEntry> entries;
+    const int n = error.empty() ? cvc_opfs_entry_count(op) : 0;
+    for (int i = 0; i < n; ++i) {
+      BrowserEntry e;
+      e.name = take_js_string(cvc_opfs_entry_name(op, i));
+      e.dir = cvc_opfs_entry_dir(op, i) != 0;
+      e.size = static_cast<std::uint64_t>(std::max(0.0, cvc_opfs_entry_size(op, i)));
+      entries.push_back(std::move(e));
+    }
+    cvc_files_op_free(op);
+    done(std::move(entries), error);
+  }
+};
+
 } // namespace
+
+bool browser_files_available() { return on_page_thread() && cvc_opfs_available() != 0; }
+
+bool browser_list_files(const std::string &dir, BrowserListDone done) {
+  if (!browser_files_available())
+    return false;
+  auto list = std::make_unique<PendingList>();
+  list->done = std::move(done);
+  cvc_opfs_list(dir.c_str(), list.get());
+  list.release(); // the page's until it settles (cvc_files_settled)
+  return true;
+}
+
+bool browser_open_file(const std::string &path, FilePickDone done) {
+  if (!browser_files_available())
+    return false;
+  auto open = std::make_unique<PendingPick>();
+  open->done = std::move(done);
+  cvc_opfs_open(path.c_str(), open.get());
+  open.release();
+  return true;
+}
+
+bool browser_keep_file(const std::shared_ptr<FileSource> &file, const std::string &dir,
+                       FilePickDone done) {
+  const auto *picked = dynamic_cast<const BrowserFile *>(file.get());
+  if (!picked || !browser_files_available())
+    return false;
+  auto keep = std::make_unique<PendingPick>();
+  keep->done = std::move(done);
+  cvc_opfs_keep(picked->id(), dir.c_str(), keep.get());
+  keep.release();
+  return true;
+}
 
 bool browser_pick_files(const FilePickRequest &req, FilePickDone done) {
   std::string accept;
@@ -564,6 +742,12 @@ bool browser_pick_files(const FilePickRequest &req, FilePickDone done) {
 #else
 
 bool browser_pick_files(const FilePickRequest &, FilePickDone) { return false; }
+bool browser_files_available() { return false; }
+bool browser_list_files(const std::string &, BrowserListDone) { return false; }
+bool browser_open_file(const std::string &, FilePickDone) { return false; }
+bool browser_keep_file(const std::shared_ptr<FileSource> &, const std::string &, FilePickDone) {
+  return false;
+}
 
 #endif
 

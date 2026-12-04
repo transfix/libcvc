@@ -175,6 +175,22 @@ std::string response_header(const std::vector<std::string> &lines, const std::st
 // client is not touched.
 void set_http_client(cvc::app &app, std::unique_ptr<HttpClient> client);
 
+// How a client make_http_client makes is set up, beyond the compiled backend's defaults.
+struct HttpClientOptions {
+  // PEM certificates that https servers are verified against, in place of the system's: a test's
+  // own certificate authority, or a closed deployment's. Empty: the system's, as the default
+  // client verifies.
+  std::string ca_pem;
+};
+
+// A client of the compiled backend set up as `options` says, for set_http_client: a test that
+// serves https with a certificate it made, or a host told to trust a certificate authority of its
+// own. Null, with `error` (when given) saying why, when this build's backend cannot do what is
+// asked: the browser's fetch decides what it trusts itself, and a libcurl older than 7.77 takes no
+// certificate from memory. A build with no backend gives its null client.
+std::unique_ptr<HttpClient> make_http_client(const HttpClientOptions &options,
+                                             std::string *error = nullptr);
+
 // Whether a REAL HTTP backend is compiled into this build (curl or fetch) — i.e. whether the
 // default client can actually make requests. Independent of any injected client. Ariadne's
 // have_http_uri_handler() forwards to this.

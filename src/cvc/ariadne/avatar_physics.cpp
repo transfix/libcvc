@@ -78,7 +78,9 @@ avatar_world::avatar_world(ph::world &shared, const avatar_body &body,
                            const avatar_energy_policy &energy)
     : _body(body), _energy(energy), _dt(shared.config().fixed_dt), _world(&shared) {
   _gravity = shared.config().gravity;
-  add_avatar_material();
+  // The avatars' material goes into a shared world with its first avatar (create_avatar): until
+  // someone stands in it, the world is its owner's alone, its state (and state_hash) as without
+  // this.
 }
 
 avatar_world::~avatar_world() = default;
@@ -91,6 +93,7 @@ void avatar_world::add_avatar_material() {
   m.friction = 0.0f;
   m.restitution = 0.0f;
   _avatar_material = _world->add_material(m);
+  _has_material = true;
 }
 
 void avatar_world::release() {
@@ -110,7 +113,7 @@ void avatar_world::move_to(ph::world &shared, const std::map<std::string, ph::bo
   _world = &shared;
   _dt = shared.config().fixed_dt;
   _gravity = shared.config().gravity;
-  add_avatar_material();
+  _has_material = false; // added to the new world with the first avatar created in it
   for (auto &kv : _avatars) {
     const auto it = feet.find(kv.first);
     kv.second.id = create_avatar(it != feet.end() ? it->second : ph::body_state{},
@@ -129,6 +132,8 @@ double avatar_displacement(const avatar_body &body, double mass) {
 }
 
 std::uint32_t avatar_world::create_avatar(const ph::body_state &feet, bool dynamic, double mass) {
+  if (!_has_material)
+    add_avatar_material();
   ph::body_desc d;
   d.shape = ph::box{ph::vec3{0.5 * _body.width, 0.5 * _body.width, 0.5 * _body.height}};
   d.motion = dynamic ? ph::motion_type::dynamic : ph::motion_type::kinematic;

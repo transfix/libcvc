@@ -1,8 +1,9 @@
 # nav_fleet_swarm.ari — a swarm of Humvees over a small world, seen from above: one fleet of the
 # world's vehicles (docs/ARIADNE.md, "Fleets"), 240 of them in six teams, each in its team's colour,
 # crossing the world with no global plan, each team to its rally point, on the cvc::nav runtime.
-# Every 15 s of world time the rally points swap across a ring, so the teams cross the middle
-# through each other and back.
+# Every minute of world time the rally points swap across a ring, so the teams cross the middle
+# through each other and back; the panel's goals swap sets how often (10 s to 5 min, --swap at
+# the start).
 #
 # Two worlds, the panel's terrain and blocks switching them (the fleet is laid out again on the
 # new one):
@@ -51,6 +52,7 @@ args:
   speed: {type: float, default: 1.0, help: "world seconds per wall second"}
   ui: {type: bool, default: true, help: "--no-ui: no panel (a capture)"}
   bench: {type: bool, help: "print the frame time every 120 frames"}
+  swap: {type: float, default: 60.0, help: "world seconds between rally point swaps (10 to 300)"}
 
 data:
   humvee:                          # the Humvee model (cvcpkg.org), fetched when the fleet is drawn
@@ -144,6 +146,9 @@ init: |
     (state-set "ui.frames" "0")
     (state-set "ui.fps" "")
     (state-set "ui.rally_k" "")
+    (state-set "ui.rally_at" "0")
+    (state-set "ui.rally_period"
+               (str (math.min 300.0 (math.max 10.0 (if (= (sv "args.swap") "") 60.0 (num "args.swap"))))))
     (state-set "ui.world_was" "")
     (state-set "ui.beacons" "1")
     (if (not (arg-on "ui")) (state-set "tree.fleet_panel.open" "0")))
@@ -162,11 +167,21 @@ on_tick: |
                  (overhead)))
       (if (= (% n 30) 0) (state-set "ui.drives" (drives)))
       (if (= (% n 10) 0) (place-beacons))
-      ; Every 15 s of world time the rally points swap across the ring (and at once after a
-      ; restart lays the fleet out again).
-      (let ((k (str (int (/ (num "sim.time") 15.0)))))
-        (if (and (!= (sv "vehicles.fleets.swarm.placed") "") (!= k (sv "ui.rally_k")))
-            (begin (state-set "ui.rally_k" k) (move-rallies (int k)))))
+      ; Every ui.rally_period seconds of world time (goals swap, 10 s to 5 min) the rally points
+      ; swap across the ring, counted from the last swap so a new period doesn't swap at once;
+      ; and at once after a restart lays the fleet out again, or if the world's clock went back.
+      (let ((now (num "sim.time"))
+            (at (num "ui.rally_at"))
+            (k (sv "ui.rally_k"))
+            (per (math.min 300.0 (math.max 10.0 (num "ui.rally_period")))))
+        (if (!= (sv "vehicles.fleets.swarm.placed") "")
+            (if (= k "")
+                (begin (state-set "ui.rally_k" "0") (state-set "ui.rally_at" (str now))
+                       (move-rallies 0))
+                (if (or (< now at) (>= now (+ at per)))
+                    (let ((k2 (+ 1 (int k))))
+                      (begin (state-set "ui.rally_k" (str k2)) (state-set "ui.rally_at" (str now))
+                             (move-rallies k2)))))))
       ; The frame rate, from the runtime's frame time (a window's mean).
       (if (and (= (% n 15) 0) (!= ms ""))
           (state-set "ui.fps" (str (int (+ 0.5 (/ 1000.0 (math.max 0.1 (float ms))))))))
@@ -235,6 +250,14 @@ windows:
         log: true
         fmt: "%.2fx"
         tooltip: "world seconds per wall second"
+      - slider_float: goals swap
+        bind: ui.rally_period
+        lo: 10.0
+        hi: 300.0
+        log: true
+        fmt: "every %.0f s"
+        tooltip: "world seconds between the rally points' swaps across the ring (10 s to 5 min),
+          counted from the last swap"
       - combo: plant
         bind: vehicles.fleets.swarm.plant
         options: ["kinematic", "kinematic, 0: jolt", "jolt"]

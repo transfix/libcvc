@@ -6,10 +6,11 @@
  * until it is reaped, so its result stays readable), the table keeps what a step needs without
  * scanning every process:
  *
- * - a run queue: the ready and running processes, in pid order within a level (one level, or one
- *   per priority for the priority policies), with order statistics (a Fenwick tree over the
- *   processes' slots), so the k-th of them is found in O(log n). That is what the round-robin
- *   pick needs to stay exactly what it was: the pid-sorted runnable list indexed by rr_index;
+ * - a run queue: the ready and running processes that are not frozen (set_frozen), in pid order
+ *   within a level (one level, or one per priority for the priority policies), with order
+ *   statistics (a Fenwick tree over the processes' slots), so the k-th of them is found in
+ *   O(log n). That is what the round-robin pick needs to stay exactly what it was: the pid-sorted
+ *   runnable list indexed by rr_index;
  * - a timer heap of the sleepers' wake_time and the timed waits' recv_deadline;
  * - the processes waiting for a message, by channel (recv_path);
  * - the processes parked until the next frame (awaiting_frame), and those with state watches;
@@ -102,6 +103,13 @@ public:
     p.status = s;
     if (!was || (s != process_status::ready && s != process_status::running))
       update(p);
+  }
+  /// Stage M (MC.3a): freeze `p` (out of the run queue whatever its status, until it is thawed) or
+  /// thaw it. Its waits stay indexed, so a wake that falls due while it is frozen readies it as
+  /// usual, and it runs once thawed.
+  void set_frozen(process &p, bool frozen) {
+    p.table.frozen = frozen;
+    update(p);
   }
 
   // --- The run queue: the ready and running processes ---

@@ -2120,7 +2120,8 @@ scene:
 // D3: the drawn world on a world_worker (a local holon on a thread of its own), as arigl
 // --world-thread runs it: each frame's tick_scene, under the frame's lock, drives the clock and
 // publishes what the worker ran, and draws from the poses the worker captured. The bodies end where
-// the frame's own follow() leaves them, bit for bit, and are drawn there.
+// the frame's own follow() leaves them, bit for bit, and are drawn there. OW7e: so they do with the
+// holon on the frame's thread, as every arigl now runs a world, tick_scene stepping it.
 // F4: the storms' steering is the scene's wind, and a change of it made live goes into the
 // weather's events in the scene's world, on the clock, whether the scene is drawn or not: so a
 // headless run (SceneWorld on its clock) and a drawn one (realize_scene + tick_scene, the weather
@@ -2257,16 +2258,16 @@ void test_world_worker_drawn() {
     std::printf("  skipped: no YAML or no Jolt in this build\n");
     return;
   }
-  if (!cvc::ariadne::world_worker::available()) {
-    std::printf("  skipped: no threads (the world steps on the frame's thread)\n");
-    return;
-  }
   struct result {
     cvc::physics::vec3 crate, ball;
     double drawn_z = 0.0;
     std::uint64_t steps = 0, ticks = 0;
   };
-  const auto go = [](bool threaded) {
+  // plain: the frame follows the world; frame: the same holon a worker has, stepped by tick_scene
+  // on the frame's thread (OW7e); threaded: on the worker's thread.
+  enum class mode { plain, frame, threaded };
+  const auto go = [](mode m) {
+    const bool threaded = m == mode::threaded;
     result res;
     cvc::ariadne::LoadResult r = fresh_load(kScene);
     CHECK(r.ok);
@@ -2282,8 +2283,9 @@ void test_world_worker_drawn() {
     ari::tick_scene(out, nullptr, 1.0 / 60.0); // anchors the world on the clock
     const std::uint64_t t0 = app.world_clock().tick();
     std::unique_ptr<cvc::ariadne::world_worker> ww;
-    if (threaded) {
+    if (m != mode::plain) {
       cvc::ariadne::world_worker::options o;
+      o.threaded = threaded;
       ari::RealizedScene *rs = &out;
       o.capture = [rs] {
         if (rs->physics_binding)
@@ -2302,7 +2304,8 @@ void test_world_worker_drawn() {
         const cvc::ariadne::world_worker::frame_lock held = ww->lock();
         ari::tick_scene(out, nullptr, dt);
       }
-      CHECK(ww->wait_caught_up(30.0));
+      if (threaded)
+        CHECK(ww->wait_caught_up(30.0));
     };
     for (int i = 0; i < 180; ++i)
       frame(1.0 / 60.0);
@@ -2321,14 +2324,22 @@ void test_world_worker_drawn() {
     }
     return res;
   };
-  const result plain = go(false), threaded = go(true);
-  CHECK(threaded.ticks > 0 && threaded.steps == threaded.ticks);
-  CHECK(plain.ticks == threaded.ticks);
-  CHECK(threaded.crate.x == plain.crate.x && threaded.crate.y == plain.crate.y &&
-        threaded.crate.z == plain.crate.z);
-  CHECK(threaded.ball.x == plain.ball.x && threaded.ball.z == plain.ball.z);
+  const result plain = go(mode::plain);
   CHECK(plain.crate.z < 3.9); // it fell
-  CHECK(near(threaded.drawn_z, plain.drawn_z, 1e-9));
+  std::vector<mode> holons = {mode::frame};
+  if (cvc::ariadne::world_worker::available())
+    holons.push_back(mode::threaded);
+  else
+    std::printf("  no threads: the frame's thread only\n");
+  for (const mode m : holons) {
+    const result got = go(m);
+    CHECK(got.ticks > 0 && got.steps == got.ticks);
+    CHECK(plain.ticks == got.ticks);
+    CHECK(got.crate.x == plain.crate.x && got.crate.y == plain.crate.y &&
+          got.crate.z == plain.crate.z);
+    CHECK(got.ball.x == plain.ball.x && got.ball.z == plain.ball.z);
+    CHECK(near(got.drawn_z, plain.drawn_z, 1e-9));
+  }
 }
 
 int main() {

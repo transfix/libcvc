@@ -100,6 +100,28 @@ using FilePickDone =
 // there is no page to ask (a native build, or node).
 bool browser_pick_files(const FilePickRequest &req, FilePickDone done);
 
+// The page's private files, in a browser build: the origin private file system (OPFS), which a
+// file dialog lists there in place of a disk (docs/ARIADNE.md §5.32), and where it keeps a file
+// the page's picker gave, so the file is still there after a reload. Each call asks the page and
+// answers later, on the main thread, from the browser's event loop; each is false (and never
+// answers) where there are none: a native build, node, a browser without them.
+struct BrowserEntry {
+  std::string name;
+  bool dir = false;
+  std::uint64_t size = 0;
+};
+using BrowserListDone = std::function<void(std::vector<BrowserEntry> entries, std::string error)>;
+// Whether this page has private files.
+bool browser_files_available();
+// The entries of folder `dir` ("" the top, "a/b" below it), or `error`.
+bool browser_list_files(const std::string &dir, BrowserListDone done);
+// The file at `path` ("a/b.rawiv"), read as a picked one is: one file, or none and `error`.
+bool browser_open_file(const std::string &path, FilePickDone done);
+// Keep a copy of `file`, a file the page's picker gave (browser_pick_files), in folder `dir` under
+// its own name, replacing one there: the copy, or none and `error`. False for any other file.
+bool browser_keep_file(const std::shared_ptr<FileSource> &file, const std::string &dir,
+                       FilePickDone done);
+
 // The files an app's programs hold handles to (app.slot<PickedFiles>(), picked_files(app)).
 class PickedFiles {
 public:

@@ -144,7 +144,8 @@ struct secondary_skeleton {
 struct secondary_helix {
   // The axis: the line fitted to the helix's points, from where their projections end (`start`
   // the larger projection, along the principal direction with its largest component positive).
-  std::array<double, 3> start{}, end{};
+  std::array<double, 3> start{}; // one declarator each: SWIG reads no `a{}, b{}`
+  std::array<double, 3> end{};
   double length = 0;                         // |end - start|
   double radius = 0;                         // the cylinder's, helix_radius
   std::vector<std::array<double, 3>> points; // the skeleton points it was fitted to

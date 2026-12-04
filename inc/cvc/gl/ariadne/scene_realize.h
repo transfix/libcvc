@@ -535,7 +535,14 @@ void register_sdf_data_generator(cvc::app &app);
 //       params: { mesh: stanford.bunny, triangles: 4000, fit: { height: 100, up: y } }
 // mesh (a mesh URI such as the embedded stanford.bunny, or a file relative to the document),
 // triangles (decimated to about this many with cvc::simplify; 0 or absent: as read) and fit (as
-// sdf's). The mesh is the dataset's `geometry`. register_cvcgl_extensions calls it.
+// sdf's). A molecule file (.pdb, .pqr, ...) is its surface, as mesh_lab makes one (molecule_mesh,
+// mesh_nodes.h): the isosurface at `isovalue` of its blur map with `blobbiness` and `resolution`
+// (the grid in Å), heavy atoms unless `hydrogens` is true; TexMol's defaults where absent:
+//   data:
+//     grl:
+//       generate: mesh
+//       params: { mesh: 1grl.pdb, blobbiness: -0.2, resolution: 2, isovalue: 10 }
+// The mesh is the dataset's `geometry`. register_cvcgl_extensions calls it.
 void register_mesh_data_generator(cvc::app &app);
 
 // The volume a node's `source:` declares: `{ file }`, or `{ sdf: { mesh, dim, algorithm } }`

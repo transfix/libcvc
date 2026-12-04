@@ -1,0 +1,200 @@
+# secondary_structures.ari — a REUSABLE Ariadne component: a protein's helices and sheets from its
+# density map's isosurface, through the surface's medial axis (cvc::find_secondary_structures, the
+# VolumeRover and TexMol SecondaryStructures port; docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §3,
+# T5b). VolumeRover2's Tools > Secondary Structure Elucidation (its surface-based method; V8 adds
+# the density-based one beside it).
+#
+# It views a surface the app put on the state tree, a dataset's geometry (the vertices its triangles
+# use, or all of its points when it has none), and never loads a file: opening one is the app's job
+# (a `data:` entry). Lengths are in the surface's units, Å for a molecule's map. Run starts
+# secondary-structures.compute-start on it, a sliced job beside the frame (on single-threaded wasm
+# too), its progress in the window; Stop ends it at its next step. Select chooses the helices and
+# sheets again from the skeleton the last run kept, with the helix and sheet parameters as they are
+# now (what the legacy GUI did when a slider moved): quick, no triangulation again. When either is
+# done, (secondary-structures-step) puts the parts on the same tree as new geometries, outputs of
+# the result dataset (data-put), where scene nodes draw them:
+#     - node: helices                                # the helices' cylinders, magenta
+#       source: { data: surface, item: helices }
+#     - node: sheets                                 # the sheets' polygons, a colour per sheet
+#       source: { data: surface, item: sheets }
+# and the skeleton graph's edges as the output `skeleton` (lines). Each run replaces them.
+#
+# The parameters are secondary_params' (cvc/geometry/secondary_structures_params.h), under
+# <job>.params.*, in PP1's generated panel (cvc://components/params/secondary_structures_panel.ari),
+# seeded from the op's table (params.defaults "secondary-structures.compute") the first time. The
+# Tight Cocone and medial-axis fields make the skeleton (Run); the helix_* and sheet_* fields choose
+# from it (Run or Select).
+#
+# Import the file for its unit and its functions:
+#   secondary_structures   the window
+#       args: source (surface)   the dataset holding the surface (data.<source>)
+#             item (geometry)    its output with the surface
+#             result (surface)   the dataset the parts go in, as its outputs `helices`, `sheets`
+#                                and `skeleton`
+#             job (secondary_structures)  the state prefix of the job's keys: busy, status,
+#                                progress, phase, pid, result (cvc/core/job_keys.h), params.*,
+#                                info.*; a Select's job keys are under <job>.select
+#             title (Secondary structures), id (secondary_structures)
+#   (secondary-structures-step JOB RESULT)   call from on_tick: seeds JOB.params once, and once a
+#                                run or a Select is done puts its parts in the dataset RESULT and
+#                                its counts under JOB.info.{helices, sheets, helix_candidates,
+#                                sheet_candidates, helix_lengths, sheet_areas, points, warnings}
+#   (secondary-structures-run JOB SOURCE ITEM)   the Run button: starts a run on data.SOURCE.ITEM
+#                                with JOB.params; returns the task's pid
+#   (secondary-structures-select JOB)   the Select button: the helices and sheets again from the
+#                                last run's skeleton with JOB.params; returns the task's pid
+#   (secondary-structures-defaults JOB)  the Defaults button: the table's defaults back in
+#                                JOB.params
+#
+# Use it:
+#     import: cvc://components/mesh/secondary_structures.ari
+#     data:
+#       surface: { uri: map_isosurface.off, as: mesh }
+#     on_tick: (secondary-structures-step "secondary_structures" "surface")
+#     windows:
+#       - include: secondary_structures
+#     scene:
+#       nodes:
+#         - { node: helices, source: { data: surface, item: helices } }
+#         - { node: sheets, source: { data: surface, item: sheets } }
+
+import: cvc://components/params/secondary_structures_panel.ari
+
+functions: |
+  ; The table's fields, in its order (secondary_params).
+  (defun secondary-structures-fields ()
+    (list "cocone_phi" "sharp_phi" "flat_phi" "flatness_ratio" "medial_theta" "medial_ratio"
+          "helix_min_width" "helix_max_width" "helix_join_distance" "helix_min_length"
+          "helix_count" "helix_radius" "sheet_min_width" "sheet_max_width" "sheet_min_area"
+          "sheet_count"))
+  ; The table's defaults in JOB.params.*, each as its shortest text.
+  (defun secondary-structures-defaults (job)
+    (set d (params.defaults "secondary-structures.compute"))
+    (for k (secondary-structures-fields)
+      (state-set (str-concat job ".params." k) (str (get-attr d k)))))
+  ; JOB.params.* seeded from the table the first time.
+  (defun secondary-structures-seed (job)
+    (set v (state-get (str-concat job ".params.cocone_phi")))
+    (if (or (is-null v) (= v "")) (secondary-structures-defaults job) #f))
+  ; JOB.params.* as the ops' dict.
+  (defun secondary-structures-params (job)
+    (secondary-structures-seed job)
+    (set p (dict))
+    (for k (secondary-structures-fields)
+      (set-attr p k (state-get (str-concat job ".params." k))))
+    p)
+  ; Start a run on data.SOURCE.ITEM with JOB.params: its keys under JOB, its pid returned.
+  (defun secondary-structures-run (job source item)
+    (secondary-structures.compute-start (str-concat "data." source "." item)
+                                        (secondary-structures-params job) job))
+  ; Choose again from the last run's skeleton with JOB.params: its keys under JOB.select.
+  (defun secondary-structures-select (job)
+    (set r (state-data-get (str-concat job ".result")))
+    (if r
+      (secondary-structures.select-start (get-attr r "skeleton") (secondary-structures-params job)
+                                         (str-concat job ".select"))
+      #f))
+  ; A number to two decimals, as text.
+  (defun secondary-structures-num (v)
+    (str (/ (math.round (* 100 v)) 100.0)))
+  ; Once the job whose keys are under KEYS is done (and not yet taken in), its parts as RESULT's
+  ; outputs and its counts under JOB.info.*. KEYS.stored names the last run taken in. True when
+  ; this call took a result in.
+  (defun secondary-structures-take (job keys result)
+    (set pid (state-get (str-concat keys ".pid")))
+    (if (and (not (is-null pid)) (!= pid "")
+             (= (state-get (str-concat keys ".busy")) "0")
+             (!= pid (state-get (str-concat keys ".stored"))))
+      (begin
+        (state-set (str-concat keys ".stored") pid)
+        (set r (state-data-get (str-concat keys ".result")))
+        (if r
+          (begin
+            (data-put result "helices" (get-attr r "helix_geometry"))
+            (data-put result "sheets" (get-attr r "sheet_geometry"))
+            (data-put result "skeleton" (get-attr r "skeleton_geometry"))
+            (state-set (str-concat job ".info.helices") (str (get-attr r "helix_count")))
+            (state-set (str-concat job ".info.sheets") (str (get-attr r "sheet_count")))
+            (for k (list "helix_candidates" "sheet_candidates")
+              (state-set (str-concat job ".info." k) (str (get-attr r k))))
+            (set lengths "")
+            (for h (get-attr r "helices")
+              (set lengths (if (= lengths "") (secondary-structures-num (get-attr h "length"))
+                               (str-concat lengths " " (secondary-structures-num (get-attr h "length"))))))
+            (state-set (str-concat job ".info.helix_lengths") lengths)
+            (set areas "")
+            (for s (get-attr r "sheets")
+              (set areas (if (= areas "") (secondary-structures-num (get-attr s "area"))
+                             (str-concat areas " " (secondary-structures-num (get-attr s "area"))))))
+            (state-set (str-concat job ".info.sheet_areas") areas)
+            (set w "")
+            (for line (get-attr r "warnings")
+              (set w (if (= w "") line (str-concat w "; " line))))
+            (state-set (str-concat job ".info.warnings") w)
+            #t)
+          #f))
+      #f))
+  ; From on_tick: a finished run's parts, then a finished Select's (JOB.ready is 1 once a run has
+  ; put a skeleton to select from).
+  (defun secondary-structures-step (job result)
+    (secondary-structures-seed job)
+    (if (secondary-structures-take job job result)
+      (state-set (str-concat job ".ready")
+                 (if (is-null (state-data-get (str-concat job ".result"))) "0" "1"))
+      #f)
+    (secondary-structures-take job (str-concat job ".select") result))
+
+units:
+  secondary_structures:
+    args: { source: surface, item: geometry, result: surface, job: secondary_structures, title: Secondary structures, id: secondary_structures }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - text: "surface"
+        bind: data.{source}.status
+        tooltip: "the dataset the surface comes from (data.{source}.{item}): ready once the app has it"
+      - text: "status"
+        bind: "{job}.status"
+      - progress: progress
+        bind: "{job}.progress"
+        hi: 100
+        overlay: "{job}.phase"
+      - text: "helices"
+        bind: "{job}.info.helices"
+        tooltip: "the longest Helix count axes of at least Helix min length, of {job}.info.helix_candidates"
+      - text: "lengths"
+        bind: "{job}.info.helix_lengths"
+        tooltip: "the helices' axes, longest first"
+      - text: "sheets"
+        bind: "{job}.info.sheets"
+        tooltip: "the largest Sheet count components of at least Sheet min area, of {job}.info.sheet_candidates"
+      - text: "areas"
+        bind: "{job}.info.sheet_areas"
+        tooltip: "the sheets' areas, largest first"
+      - text: "select"
+        bind: "{job}.select.status"
+        tooltip: "the last Select: the helices and sheets again from the last run's skeleton"
+      - text: "warnings"
+        bind: "{job}.info.warnings"
+      - separator
+      - include: secondary_structures_params
+        args: { keys: "{job}.params" }
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Run
+            on: (secondary-structures-run "{job}" "{source}" "{item}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the skeleton of the surface and its helices and sheets, with these parameters, as a job beside the frame"
+          - button: Select
+            on: (secondary-structures-select "{job}")
+            disabled_when: (or (= (state-get "{job}.busy") "1") (= (state-get "{job}.select.busy") "1") (!= (state-get "{job}.ready") "1"))
+            tooltip: "the helices and sheets again from the last run's skeleton, with the helix and sheet parameters as they are now"
+          - button: Stop
+            on: (job.cancel (int (state-get "{job}.pid")))
+            enabled_when: (= (state-get "{job}.stoppable") "1")
+            tooltip: "end the run at its next step; the parts from the last run stay"
+          - button: Defaults
+            on: (secondary-structures-defaults "{job}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the parameters' defaults (the legacy library's and its GUIs')"

@@ -12,19 +12,21 @@
 #include <cvc/ariadne/stream/stream_channel.h>  // subscribe / deliver_mode
 #include <cvc/ariadne/stream/stream_registry.h> // stream_registry::for_app / lookup
 #include <cvc/ariadne/stream_intrinsics.h>      // register_stream_intrinsics: streams by default
+#include <cvc/ariadne/world_rules.h>            // default_world_rules (local_walk::always)
 #include <cvc/core/app.h>                       // cvc::app
-#include <cvc/core/scene_clocks.h> // a mounted scene's own world clock (ARIADNE_SHELL.md 4.4)
-#include <cvc/core/sim_tick.h>     // sim_quantum: a mounted scene's clock: hz
-#include <cvc/gl/CameraController.h>            // cam.update / frameBounds
-#include <cvc/gl/GeometryNode.h>                // GeometryNode (gl-bind-stream target)
-#include <cvc/gl/ImGuiOverlay.h>                // overlay draw callback
-#include <cvc/gl/SceneGraph.h>      // scene().computeGraphicsBounds()/appContext()/prefix
-#include <cvc/gl/SceneRenderer.h>   // view.render()/processUIEvents()/renderer()/windowClosed()
-#include <cvc/gl/Viewport.h>        // a scenes: entry's own viewport
-#include <cvc/gl/ViewportManager.h> // ... added beside the main one
+#include <cvc/core/scene_clocks.h>   // a mounted scene's own world clock (ARIADNE_SHELL.md 4.4)
+#include <cvc/core/sim_tick.h>       // sim_quantum: a mounted scene's clock: hz
+#include <cvc/gl/CameraController.h> // cam.update / frameBounds
+#include <cvc/gl/GeometryNode.h>     // GeometryNode (gl-bind-stream target)
+#include <cvc/gl/ImGuiOverlay.h>     // overlay draw callback
+#include <cvc/gl/SceneGraph.h>       // scene().computeGraphicsBounds()/appContext()/prefix
+#include <cvc/gl/SceneRenderer.h>    // view.render()/processUIEvents()/renderer()/windowClosed()
+#include <cvc/gl/Viewport.h>         // a scenes: entry's own viewport
+#include <cvc/gl/ViewportManager.h>  // ... added beside the main one
 #include <cvc/gl/ariadne/AriRuntime.h>
 #include <cvc/gl/ariadne/bundles.h>                // register_streaming / register_window_widgets
 #include <cvc/gl/ariadne/extensions.h>             // register_cvcgl_extensions
+#include <cvc/gl/ariadne/local_user.h>             // the user walking in the world (OW7f)
 #include <cvc/gl/ariadne/scene_realize.h>          // realize_scene / RealizedScene / tick_scene
 #include <cvc/gl/ariadne/scene_views.h>            // the viewport widget
 #include <cvc/gl/ariadne/stream_node.h>            // register_stream_node_type: type: stream
@@ -446,25 +448,36 @@ public:
   const RealizedScene *realized() const { return haveScene_ ? &realized_ : nullptr; }
   void set_tick_dt(double dt) { tick_dt_ = dt; } // < 0: the scene clock measures wall time
 
-  // D3 (AriRuntime::set_world_thread): the main scene's world on a world_worker.
+  // D3 (AriRuntime::set_world_thread): the main scene's world on a world_worker's thread; off, on
+  // one stepped on the frame's thread (OW7e). Either way a holon, made again in the new mode at the
+  // next frame.
   void set_world_thread(bool on) {
-    world_thread_ = on;
-    if (!on)
+    if (on != world_thread_)
       stop_world_thread();
+    world_thread_ = on;
   }
   // At a frame's start, before its lock: a worker whose step threw goes (tick_scene stopped the
-  // physics when it saw it), and a scene with a world gets one, once, when `live` (no fixed clock).
+  // physics when it saw it), and a scene with a world gets one, once (OW7e: the host's world is
+  // always a local holon's): on a thread of its own when asked and `live` (no fixed clock), else on
+  // the frame's thread, stepped where follow() would be (tick_scene).
   void start_world_thread(bool live) {
     if (world_worker_ && !world_worker_->error().empty()) {
+      local_user_.reset(); // before its worker
       realized_.world_worker = nullptr;
       world_worker_.reset();
     }
-    if (!world_thread_ || !live || world_thread_tried_ || !haveScene_ || !realized_.world ||
-        !realized_.physics_binding || !realized_.app)
+    // A thread asked for in a build without threads (single-thread wasm): the frame's thread.
+    const bool threaded = world_thread_ && live && ari::world_worker::available();
+    if (world_worker_ && world_worker_->threaded() != threaded) {
+      stop_world_thread(); // the clock went fixed (or live): the other mode, from this frame
+    }
+    if (world_thread_tried_ || !haveScene_ || !realized_.world || !realized_.physics_binding ||
+        !realized_.app)
       return;
     world_thread_tried_ = true;
     RealizedScene *r = &realized_; // the adapter's: it doesn't move while the worker runs
     ari::world_worker::options o;
+    o.threaded = threaded;
     if (realized_.clock.max_lag > 0.0) // the scene's clock: { max_lag }, else kSimCatchup
       o.max_lag = realized_.clock.max_lag;
     o.capture = [r] { // on the worker, under the lock: the binding may be a restart's new one
@@ -475,17 +488,55 @@ public:
       world_worker_ =
           std::make_unique<ari::world_worker>(*realized_.world, realized_.app->world_clock(), o);
       realized_.world_worker = world_worker_.get();
-      realized_.app->log(1,
-                         "ari: the scene's world steps on a thread of its own, in a local holon\n");
+      realized_.app->log(threaded ? 1 : 2,
+                         threaded ? "ari: the scene's world steps on a thread of its own, in a "
+                                    "local holon\n"
+                                  : "ari: the scene's world steps in a local holon, on the "
+                                    "frame's thread\n");
     } catch (const std::exception &e) {
-      realized_.app->log(1, std::string("ari: the scene's world steps on the frame's thread: ") +
-                                e.what() + "\n");
+      // No holon for it (no Jolt, a quantum no holon runs at): the frame follows the world itself.
+      realized_.app->log(threaded ? 1 : 2,
+                         std::string("ari: the scene's world steps on the frame's thread, in no "
+                                     "holon: ") +
+                             e.what() + "\n");
     }
   }
   void stop_world_thread() {
+    stop_local_user(); // before its worker
     realized_.world_worker = nullptr;
     world_worker_.reset();
     world_thread_tried_ = false;
+  }
+  // OW7f: the user walking in the world's holon (local_user.h), made once the worker is there and
+  // RULES say how they move (null: no user). Under the frame's lock, after start_world_thread.
+  void start_local_user(const ari::world_rules *rules) {
+    if (local_user_ || local_user_tried_ || !world_worker_ || !rules || !realized_.app)
+      return;
+    local_user_tried_ = true;
+    try {
+      local_user_ =
+          std::make_unique<local_user>(*realized_.app, *view_, *cam_, *world_worker_, *rules);
+      local_user_->set_gamepad(pad_);
+      realized_.app->log(1, "ari: you walk in the scene's world, a participant of its local "
+                            "holon\n");
+    } catch (const std::exception &e) {
+      realized_.app->log(1,
+                         std::string("ari: no walking in the scene's world: ") + e.what() + "\n");
+    }
+  }
+  void step_local_user(double wall_dt) {
+    if (local_user_)
+      local_user_->step(wall_dt);
+  }
+  void stop_local_user() {
+    local_user_.reset();
+    local_user_tried_ = false;
+  }
+  const local_user *local_walker() const { return local_user_.get(); }
+  void set_gamepad(SdlGamepad *pad) {
+    pad_ = pad;
+    if (local_user_)
+      local_user_->set_gamepad(pad);
   }
   ari::world_worker::frame_lock lock_world() {
     return world_worker_ ? world_worker_->lock() : ari::world_worker::frame_lock{};
@@ -646,6 +697,10 @@ private:
   // first; realize() and clear() stop it before they replace the scene.
   bool world_thread_ = false, world_thread_tried_ = false;
   std::unique_ptr<ari::world_worker> world_worker_;
+  // OW7f: the user walking in that worker's holon, declared after it so it goes first.
+  std::unique_ptr<local_user> local_user_;
+  bool local_user_tried_ = false;
+  SdlGamepad *pad_ = nullptr; // set_gamepad
   // The view before the first realize(): what clear() restores.
   bool viewSaved_ = false;
   double background_[3] = {0.0, 0.0, 0.0};
@@ -954,6 +1009,7 @@ void AriRuntime::frame(double dt_seconds) {
   auto *adapter = static_cast<GlSceneAdapter *>(scene_.get());
   adapter->start_world_thread(!fixedClock_);
   const ari::world_worker::frame_lock world = adapter->lock_world();
+  adapter->start_local_user(walk_rules());
   const bool timed = !fixedClock_ && lastFrameAt_ >= 0.0; // a wall time since the last frame
   const double moveDt = frameDt(dt_seconds); // the camera's and the views' time step
   if (timed)
@@ -968,7 +1024,35 @@ void AriRuntime::frame(double dt_seconds) {
     fixedSeconds_ += dt_seconds;
   }
   app_rt_.drain(); // queued Ariadne actions + scheduler slice + (via the adapter) scene sync/tick
+  adapter->step_local_user(moveDt); // the user in the world it stepped: their keys, the camera
   views_->update(moveDt); // what each viewport widget's view leaves out, and its camera
+}
+
+const ari::world_rules *AriRuntime::walk_rules() const {
+  if (localWalk_ == local_walk::never)
+    return nullptr;
+  if (const ari::world_rules *r = app_rt_.avatar_rules())
+    return r;
+  if (localWalk_ != local_walk::always)
+    return nullptr;
+  if (!defaultRules_)
+    defaultRules_ = std::make_shared<const ari::world_rules>(ari::default_world_rules());
+  return defaultRules_.get();
+}
+
+void AriRuntime::set_local_walk(local_walk walk) {
+  if (walk == localWalk_)
+    return;
+  localWalk_ = walk;
+  static_cast<GlSceneAdapter *>(scene_.get())->stop_local_user(); // made again at the next frame
+}
+
+const local_user *AriRuntime::local_walker() const {
+  return static_cast<const GlSceneAdapter *>(scene_.get())->local_walker();
+}
+
+void AriRuntime::set_gamepad(SdlGamepad *pad) {
+  static_cast<GlSceneAdapter *>(scene_.get())->set_gamepad(pad);
 }
 
 void AriRuntime::render() {
