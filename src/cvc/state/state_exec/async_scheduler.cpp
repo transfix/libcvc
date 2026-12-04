@@ -2484,6 +2484,30 @@ bool async_scheduler::resume(int pid) {
   return true;
 }
 
+bool async_scheduler::freeze(int pid) {
+  verify_pump_owner(*this, "async_scheduler::freeze");
+  process *const p = procs_.find(pid);
+  if (!p || p->table.frozen || is_finished(p->status) || p->status == process_status::running ||
+      check_not_current(*p) != move_refusal::none)
+    return false;
+  procs_.set_frozen(*p, true); // out of the run queue; its waits stay indexed
+  return true;
+}
+
+bool async_scheduler::thaw(int pid) {
+  verify_pump_owner(*this, "async_scheduler::thaw");
+  process *const p = procs_.find(pid);
+  if (!p || !p->table.frozen)
+    return false;
+  procs_.set_frozen(*p, false); // back in the run queue if a wake readied it meanwhile
+  return true;
+}
+
+bool async_scheduler::is_frozen(int pid) const {
+  const process *const p = procs_.find(pid);
+  return p && p->table.frozen;
+}
+
 bool async_scheduler::kill(int pid) { return kill(pid, "killed_by_user"); }
 
 bool async_scheduler::kill(int pid, const std::string &reason) {
@@ -3295,7 +3319,9 @@ move_refusal async_scheduler::can_move(int pid) const {
 }
 
 move_refusal async_scheduler::check_status(const process &p) const noexcept {
-  return p.status == process_status::ready ? move_refusal::none : move_refusal::not_ready;
+  // A frozen process (MC.3a) waits for its thaw where it is.
+  return p.status == process_status::ready && !p.table.frozen ? move_refusal::none
+                                                              : move_refusal::not_ready;
 }
 
 move_refusal async_scheduler::check_not_current(const process &p) const noexcept {

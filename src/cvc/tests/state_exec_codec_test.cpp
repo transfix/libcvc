@@ -2406,6 +2406,226 @@ TEST(ParkedRestore, AReceiverAndASleeperTogether) {
 }
 
 // ===========================================================================
+// Freezing (MC.3a): a frozen process is never picked; its waits and their wakes go on as they
+// would, and it runs once thawed.
+// ===========================================================================
+
+namespace {
+std::uint64_t steps_of(const async_world &w, int pid) {
+  const auto i = w.sched.get_process_info(pid);
+  return i ? i->step_count : 0;
+}
+} // namespace
+
+// FZ-1: a frozen receiver takes the message sent to its key (its wait is still indexed), but does
+// not run until it is thawed.
+TEST(Freeze, AFrozenReceiverTakesItsMessageAndRunsAtTheThaw) {
+  cvc::app app;
+  async_world w(app);
+  const int pid = w.submit(kReceiver);
+  ASSERT_TRUE(w.pump_until([&] { return w.waiting(pid); })) << w.describe(pid);
+  ASSERT_TRUE(w.sched.freeze(pid));
+  EXPECT_TRUE(w.sched.is_frozen(pid));
+  EXPECT_TRUE(w.waiting(pid)); // parked, as it was
+  const std::uint64_t steps = steps_of(w, pid);
+  EXPECT_EQ(w.sched.deliver_to_receivers("k.box", value_t(std::string("hello"))), 1);
+  EXPECT_EQ(w.sched.pending_message_count("k.box"), 0u);
+  w.pump();
+  EXPECT_EQ(w.status(pid), process_status::ready);
+  EXPECT_FALSE(w.sched.has_runnable());
+  EXPECT_EQ(steps_of(w, pid), steps);
+  EXPECT_FALSE(w.sched.get_result(pid));
+  EXPECT_TRUE(w.sched.check_tables());
+
+  ASSERT_TRUE(w.sched.thaw(pid));
+  EXPECT_FALSE(w.sched.is_frozen(pid));
+  ASSERT_TRUE(w.pump_until([&] { return w.ended(pid); })) << w.describe(pid);
+  const std::vector<value_t> &got = items_of(*w.sched.get_result(pid));
+  ASSERT_EQ(got.size(), 2u);
+  EXPECT_EQ(to_string(got[1]), "\"hello\"");
+  EXPECT_TRUE(w.sched.check_tables());
+}
+
+// FZ-2: a frozen sleeper whose time comes is readied by its timer, and runs at the thaw.
+TEST(Freeze, AFrozenSleeperRunsAtTheThaw) {
+  cvc::app app;
+  async_world w(app);
+  const int pid = w.submit("(begin (sleep 0.02) \"woke\")");
+  ASSERT_TRUE(w.pump_until([&] { return w.waiting(pid); })) << w.describe(pid);
+  ASSERT_TRUE(w.sched.freeze(pid));
+  const std::uint64_t steps = steps_of(w, pid);
+  ASSERT_TRUE(w.pump_until([&] { return w.status(pid) == process_status::ready; }))
+      << w.describe(pid);
+  w.pump();
+  EXPECT_EQ(steps_of(w, pid), steps);
+  EXPECT_FALSE(w.sched.get_result(pid));
+  ASSERT_TRUE(w.sched.thaw(pid));
+  ASSERT_TRUE(w.pump_until([&] { return w.ended(pid); })) << w.describe(pid);
+  EXPECT_EQ(to_string(*w.sched.get_result(pid)), "\"woke\"");
+}
+
+// FZ-3: a frozen ready process is not picked, and runs once thawed.
+TEST(Freeze, AFrozenReadyProcessIsNotPicked) {
+  cvc::app app;
+  async_world w(app);
+  const int pid = w.submit("(begin (set i 0) (while (< i 500) (set i (+ i 1))) i)");
+  ASSERT_TRUE(w.sched.freeze(pid));
+  EXPECT_EQ(w.status(pid), process_status::ready);
+  EXPECT_FALSE(w.sched.has_runnable());
+  w.pump();
+  EXPECT_EQ(steps_of(w, pid), 0u);
+  ASSERT_TRUE(w.sched.thaw(pid));
+  EXPECT_TRUE(w.sched.has_runnable());
+  ASSERT_TRUE(w.pump_until([&] { return w.ended(pid); })) << w.describe(pid);
+  EXPECT_EQ(to_string(*w.sched.get_result(pid)), "500");
+}
+
+// FZ-4: pause and resume keep their meaning on a frozen process: it runs only once it is both
+// resumed and thawed, in either order.
+TEST(Freeze, PauseAndResumeKeepTheirMeaning) {
+  cvc::app app;
+  async_world w(app);
+  const char *script = "(begin (set i 0) (while (< i 100) (set i (+ i 1))) i)";
+  // Paused, frozen, resumed (still frozen), thawed.
+  const int a = w.submit(script);
+  ASSERT_TRUE(w.sched.pause(a));
+  ASSERT_TRUE(w.sched.freeze(a));
+  ASSERT_TRUE(w.sched.resume(a));
+  EXPECT_FALSE(w.sched.has_runnable());
+  w.pump();
+  EXPECT_EQ(steps_of(w, a), 0u);
+  ASSERT_TRUE(w.sched.thaw(a));
+  ASSERT_TRUE(w.pump_until([&] { return w.ended(a); })) << w.describe(a);
+  // Frozen, paused, thawed (still paused), resumed.
+  const int b = w.submit(script);
+  ASSERT_TRUE(w.sched.freeze(b));
+  ASSERT_TRUE(w.sched.pause(b));
+  ASSERT_TRUE(w.sched.thaw(b));
+  EXPECT_EQ(w.status(b), process_status::paused);
+  EXPECT_FALSE(w.sched.has_runnable());
+  w.pump();
+  EXPECT_EQ(steps_of(w, b), 0u);
+  ASSERT_TRUE(w.sched.resume(b));
+  ASSERT_TRUE(w.pump_until([&] { return w.ended(b); })) << w.describe(b);
+  EXPECT_EQ(to_string(*w.sched.get_result(b)), "100");
+  EXPECT_TRUE(w.sched.check_tables());
+}
+
+// FZ-5: freeze and thaw refuse what they can't do, and change nothing.
+TEST(Freeze, RefusalsChangeNothing) {
+  cvc::app app;
+  async_world w(app);
+  EXPECT_FALSE(w.sched.freeze(999));
+  EXPECT_FALSE(w.sched.thaw(999));
+  EXPECT_FALSE(w.sched.is_frozen(999));
+  const int done = w.submit("1");
+  ASSERT_TRUE(w.pump_until([&] { return w.ended(done); }));
+  EXPECT_FALSE(w.sched.freeze(done));
+  const int live = w.submit("(begin (sleep 1000) 1)");
+  EXPECT_FALSE(w.sched.thaw(live));
+  ASSERT_TRUE(w.sched.freeze(live));
+  EXPECT_FALSE(w.sched.freeze(live)); // already frozen
+  EXPECT_TRUE(w.sched.is_frozen(live));
+  EXPECT_TRUE(w.sched.check_tables());
+}
+
+// FZ-6: a frozen process can be killed, and leaves every index.
+TEST(Freeze, AFrozenProcessCanBeKilled) {
+  cvc::app app;
+  async_world w(app);
+  const int parked = w.submit(kReceiver);
+  const int ready = w.submit("(begin (set i 0) (while (< i 100) (set i (+ i 1))) i)");
+  ASSERT_TRUE(w.pump_until([&] { return w.waiting(parked); })) << w.describe(parked);
+  ASSERT_TRUE(w.sched.freeze(parked));
+  ASSERT_TRUE(w.sched.freeze(ready));
+  EXPECT_TRUE(w.sched.kill(parked));
+  EXPECT_TRUE(w.sched.kill(ready));
+  EXPECT_EQ(w.status(parked), process_status::killed);
+  EXPECT_EQ(w.status(ready), process_status::killed);
+  EXPECT_EQ(w.sched.deliver_to_receivers("k.box", value_t(std::string("x"))), 0);
+  EXPECT_TRUE(w.sched.check_tables());
+}
+
+// FZ-7: the codec writes a frozen parked process as parked, not frozen: restored, it waits again
+// and runs when its message comes.
+TEST(Freeze, AFrozenProcessIsWrittenAsItsStatusSays) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit(kReceiver);
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  ASSERT_TRUE(from.sched.freeze(pid));
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+
+  async_world to(app);
+  const int back = to.restore(node);
+  EXPECT_FALSE(to.sched.is_frozen(back));
+  EXPECT_TRUE(to.waiting(back));
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.box", value_t(std::string("hello"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+}
+
+// FZ-8: a move refuses a frozen process, as not ready.
+TEST(Freeze, AMoveRefusesAFrozenProcess) {
+  cvc::app app;
+  async_world w(app);
+  const int pid = w.submit("(begin (set i 0) (while (< i 100) (set i (+ i 1))) i)");
+  ASSERT_TRUE(w.sched.freeze(pid));
+  EXPECT_EQ(w.sched.can_move(pid), move_refusal::not_ready);
+}
+
+// FM-9: a family frozen while parked; a message delivered and a timer due during the freeze. Both
+// take effect at the thaw, in order, and nothing runs while frozen. In order: a timed receive
+// frozen with a message delivered before its deadline takes the message; one whose deadline
+// passed before the message came raises TimeoutError, and the message waits on its key.
+TEST(Freeze, WakesDuringAFreezeTakeEffectAtTheThawInOrder) {
+  cvc::app app;
+  async_world w(app);
+  const int receiver = w.submit(kReceiver);
+  const int sleeper = w.submit("(begin (sleep 0.02) \"woke\")");
+  const int early = w.submit("(begin (set f (dict)) (set-attr f \"__future__\" \"k.early\") "
+                             "(await f 1000))");
+  const int late = w.submit("(begin (set f (dict)) (set-attr f \"__future__\" \"k.late\") "
+                            "(await f 0.02))");
+  const std::vector<int> family{receiver, sleeper, early, late};
+  ASSERT_TRUE(w.pump_until([&] {
+    return std::all_of(family.begin(), family.end(), [&](int p) { return w.waiting(p); });
+  }));
+  std::vector<std::uint64_t> steps;
+  for (int p : family) {
+    ASSERT_TRUE(w.sched.freeze(p));
+    steps.push_back(steps_of(w, p));
+  }
+  // `early`'s message comes before its deadline, `late`'s after.
+  EXPECT_EQ(w.sched.deliver_to_receivers("k.box", value_t(std::string("hello"))), 1);
+  EXPECT_EQ(w.sched.deliver_to_receivers("k.early", value_t(std::string("first"))), 1);
+  ASSERT_TRUE(w.pump_until([&] {
+    return w.status(sleeper) == process_status::ready && w.status(late) == process_status::ready;
+  }));
+  EXPECT_EQ(w.sched.deliver_to_receivers("k.late", value_t(std::string("too late"))), 0);
+  w.pump();
+  for (std::size_t i = 0; i < family.size(); ++i) {
+    EXPECT_EQ(steps_of(w, family[i]), steps[i]) << "pid " << family[i] << " ran while frozen";
+    EXPECT_FALSE(w.sched.get_result(family[i]));
+  }
+  EXPECT_FALSE(w.sched.has_runnable());
+
+  for (int p : family)
+    ASSERT_TRUE(w.sched.thaw(p));
+  ASSERT_TRUE(w.pump_until([&] {
+    return std::all_of(family.begin(), family.end(), [&](int p) { return w.ended(p); });
+  }));
+  EXPECT_EQ(to_string(items_of(*w.sched.get_result(receiver))[1]), "\"hello\"");
+  EXPECT_EQ(to_string(*w.sched.get_result(sleeper)), "\"woke\"");
+  ASSERT_TRUE(w.sched.get_result(early)) << w.describe(early);
+  EXPECT_EQ(to_string(*w.sched.get_result(early)), "\"first\"");
+  EXPECT_EQ(w.status(late), process_status::failed);
+  EXPECT_NE(w.sched.get_exit_error(late).value_or("").find("TimeoutError"), std::string::npos);
+  EXPECT_EQ(w.sched.pending_message_count("k.late"), 1u);
+  EXPECT_TRUE(w.sched.check_tables());
+}
+
+// ===========================================================================
 // Watches and pending signals (MC.4).
 // ===========================================================================
 

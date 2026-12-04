@@ -108,7 +108,7 @@ struct random_stream; // stdlib.h
 enum class move_refusal : std::uint8_t {
   none,
   unknown,        ///< no such pid here
-  not_ready,      ///< parked, paused, running or ended
+  not_ready,      ///< parked, paused, frozen (MC.3a), running or ended
   current,        ///< being stepped, or inside a run
   reap_marked,    ///< to be reaped after its step
   data_work,      ///< deep-data work or a heap measurement in flight
@@ -489,6 +489,21 @@ public:
   /// kill(pid) with `reason` as the process's exit error (get_exit_error): a pool failing a group
   /// kills its processes with "internal error" (S1.6). False for an unknown or finished pid.
   bool kill(int pid, const std::string &reason);
+
+  /// Stage M (MC.3a; docs/roadmap/ARIADNE_SHELL_SH17.md 4.14): freeze process `pid`, so it is not
+  /// picked to run until thaw(pid), whatever its status. A parked process stays parked in its wait,
+  /// and a wake that falls due while it is frozen (a delivery, its timer or timeout, a frame
+  /// boundary) is applied as it comes, so the first one wins, in order; the process runs only once
+  /// thawed. A ready one keeps its place. pause and resume keep their meaning: a frozen paused
+  /// process is still paused once thawed, and one resumed while frozen runs once thawed. A kill
+  /// ends a frozen process as any other. A move refuses it (not ready), and the codec writes it as
+  /// what its status says (ready, paused or parked), not as frozen. False, with nothing done, for
+  /// an unknown, ended, running or already frozen pid, or the one being stepped. Scheduler thread.
+  bool freeze(int pid);
+  /// Let a frozen process run again: false for a pid that is not frozen. Scheduler thread.
+  bool thaw(int pid);
+  /// Whether `pid` is frozen.
+  bool is_frozen(int pid) const;
 
   /// Cooperative sleep: put a process into `waiting`; woken by the pump
   /// (wake_sleeping_processes, called at the top of step()) once the deadline
@@ -1101,6 +1116,11 @@ private:
   void handle_signal(process &proc);
   void handle_watch_event(process &proc);
   void restore_from_signal(process &proc);
+  // restore()'s receiver (MC.3), parked again and in the table: it takes a message already waiting
+  // on its key, or subscribes at the key's home in another group.
+  void park_restored_receiver(process &p);
+  // restore()'s watches (MC.4): each pinned at the process's root, as state-watch pins it.
+  void pin_restored_watches(process &p);
   void poll_watches();
   void check_limits(process &proc);
   void check_limits(process &proc, clock::time_point now);
@@ -1116,11 +1136,6 @@ private:
   /// Stage 1: the registry and stream the owner set (null: the thread's own), the pid source
   /// (null: next_pid_), and the pump owner, the thread driving this scheduler (none:
   /// std::thread::id()).
-  // restore()'s receiver (MC.3), parked again and in the table: it takes a message already waiting
-  // on its key, or subscribes at the key's home in another group.
-  void park_restored_receiver(process &p);
-  // restore()'s watches (MC.4): each pinned at the process's root, as state-watch pins it.
-  void pin_restored_watches(process &p);
   cycle_registry *registry_ = nullptr;
   random_stream *random_ = nullptr;
   std::shared_ptr<std::atomic<int>> pid_source_;
