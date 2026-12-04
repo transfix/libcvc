@@ -710,6 +710,56 @@ class Gate(unittest.TestCase):
                               "--min", "1")
         self.assertEqual(code, 0, out)
 
+    # mt.isolated_spawn: extra.of_groups at least 0.8 at t=8 (S3b), judged on spawn=isolated where
+    # the children ran on at least two threads (extra.threads_seen).
+    @staticmethod
+    def isolated_point(values, t=8, spawn="isolated", threads_seen=8):
+        out = []
+        for i, v in enumerate(values):
+            r = rec("mt.isolated_spawn", {"t": t, "k": 32, "fib": 18, "spawn": spawn}, rep=i,
+                    wall_ns=1)
+            r["extra"] = {"of_groups": v, "speedup": 6 * v, "baseline_speedup": 6.0}
+            if threads_seen is not None:
+                r["extra"]["threads_seen"] = threads_seen
+            out.append(r)
+        return out
+
+    ISOLATED_GATE = ["--scenario", "mt.isolated_spawn", "--where", "t=8", "--metric",
+                     "extra.of_groups", "--min", "0.8"]
+
+    def test_isolated_spawn_gate_needs_two_threads(self):
+        p = self.isolated_point
+        run = p([0.95, 0.97, 0.96])
+        code, out = self.gate(run, *self.ISOLATED_GATE)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("PASS"), 1, out)
+        self.assertEqual(self.gate(p([0.6, 0.62, 0.61]), *self.ISOLATED_GATE)[0], 1)
+        # Children on one thread: no parallelism to compare, so the point fails as vacuous, even
+        # with a ratio that would pass.
+        code, out = self.gate(p([1.0, 1.0, 1.0], threads_seen=1), *self.ISOLATED_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("vacuous: extra.threads_seen 1 below 2", out)
+        code, out = self.gate(p([1.0, 1.0], threads_seen=None), *self.ISOLATED_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("vacuous: no extra.threads_seen", out)
+        # spawn=plain, the pin's twin, is recorded, not gated, whatever its ratio.
+        plain = p([0.1, 0.1, 0.1], spawn="plain", threads_seen=1)
+        code, out = self.gate(run + plain, *self.ISOLATED_GATE)
+        self.assertEqual(code, 0, out)
+        self.assertIn("n/a (spawn=plain: recorded, not gated)", out)
+        # A gate on plain points alone judged nothing: it fails.
+        code, out = self.gate(plain, *self.ISOLATED_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("every point is n/a", out)
+        # A point whose rep failed (the set refused, say) fails the gate.
+        bad = p([0.9, 0.9])
+        bad[0]["ok"] = False
+        self.assertEqual(self.gate(run + bad, *self.ISOLATED_GATE)[0], 1)
+        # The scenario's other metrics take no guard.
+        code, out = self.gate(p([0.5, 0.5], threads_seen=1), "--scenario", "mt.isolated_spawn",
+                              "--metric", "extra.baseline_speedup", "--min", "1")
+        self.assertEqual(code, 0, out)
+
     # mt.cross_group_msg: wake latency p50 under 50 us across groups (S2b), judged on one pair's
     # pingpong across two groups; a point that timed no receipt is vacuous.
     @staticmethod
