@@ -806,20 +806,21 @@ def _ar06_call(fn, *args):
 def test_ar06_isolated_children():
     # AR-6 (td 8.6; S3-Q13): an ExecPool of two pooled Execs with spawn_groups=4 and idle_timeout
     # 0.2. A program spawn-isolates 8 children (args: its index k), each working on the wall clock
-    # for 0.05 * (k + 1) s (most outlast the idle limit) between two calls of a registered function
-    # that notes the thread it runs on, then reporting "<k>:<k*k>" by message on a relative
-    # channel. The parent takes the 8 reports one msg-recv at a time, counting those that found
-    # nothing pending (it parked, and a child's message from a spawn group woke it), notes each
-    # report, and returns "8 <parks>". Through ExecPool.run and through run_all (one program on
-    # each pooled Exec): the results are right, every report arrived, the parent parked and was
+    # for 0.05 * (k + 1) s (most outlast the idle limit), calling a registered function that notes
+    # the thread it runs on at every turn of its loop, then reporting "<k>:<k*k>" by message on a
+    # relative channel. The parent takes the 8 reports one msg-recv at a time, counting those that
+    # found nothing pending (it parked, and a child's message from a spawn group woke it), notes
+    # each report, and returns "8 <parks>". Through ExecPool.run and through run_all (one program
+    # on each pooled Exec): the results are right, every report arrived, the parent parked and was
     # woken at least once, no idle-timeout kill (the idle rule counts busy children), and no batch
     # wait ran out with work posted (batch_wait_timeouts 0). At threads 2, in each batch, the
-    # children's calls ran on at least two threads: the batch's own and a worker (thread idents
-    # counted per batch; the cell is skipped at threads 0, and the app's lock manager is shared, as
-    # S3.md's thread-counting cells set it).
-    child = ('(begin (ar06where) (set k (nth args 0)) (set t0 (now)) (set n 0) '
-             "(while (< (- (now) t0) (* 0.05 (+ k 1))) (for j (range 200) (set n (+ n 1)))) "
-             '(ar06where) (msg-send "ar06.out" (str-concat (str k) ":" (str (* k k)))))')
+    # children ran on at least two threads: the batch's own and a worker (thread idents counted per
+    # batch; the cell is skipped at threads 0, and the app's lock manager is shared, as S3.md's
+    # thread-counting cells set it).
+    child = ("(begin (set k (nth args 0)) (set t0 (now)) (set n 0) "
+             "(while (< (- (now) t0) (* 0.05 (+ k 1))) "
+             "(begin (ar06where) (for j (range 200) (set n (+ n 1))))) "
+             '(msg-send "ar06.out" (str-concat (str k) ":" (str (* k k)))))')
     prog = (f"(begin (for i (range 8) (spawn-isolated {_lit(child)} "
             '(str-concat "ar06c" (str i)) 0 (list i))) (set parks 0) (for i (range 8) (begin '
             '(if (= (msg-pending "ar06.out") 0) (set parks (+ parks 1)) nil) '
@@ -856,7 +857,7 @@ def test_ar06_isolated_children():
                 res = res if isinstance(res, list) else [res]
                 print(f"  threads {threads} (pool {pool.threads}), {how}: results {res}; the "
                       f"children ran on {len(idents)} thread(s)")
-                assert len(res) == len(programs) if how == "run_all" else len(res) == 1, res
+                assert len(res) == (len(programs) if how == "run_all" else 1), res
                 assert all(parks_of(r) >= 1 for r in res), res
                 assert sorted(got) == sorted(reports * len(res)), got
                 if threads:
@@ -866,7 +867,6 @@ def test_ar06_isolated_children():
             assert stats["batch_wait_timeouts"] == 0, stats
         finally:
             pool.close()
-
 
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
