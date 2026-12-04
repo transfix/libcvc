@@ -1,3 +1,5 @@
+#include "../state/state_exec/closure_natives.h" // detail::class_constructor (MC.5)
+
 #include <algorithm>
 #include <chrono>
 #include <cvc/core/app.h>
@@ -1767,7 +1769,8 @@ TEST(LockCodec, NoLockOpsPayload) {
     EXPECT_TRUE(n->data().empty()) << n->fullName();
   const int r = w.sched.restore(node, w.natives("r2"));
   w.sched.kill(pid);
-  w.send(resolve_channel_key("r2", "go"));
+  // MC.3: it waits again on the key it was parked on, the original context's.
+  w.send("go");
   ASSERT_TRUE(w.step_until([&] { return w.inside(r); }));
   EXPECT_EQ(w.held_keys(), (std::vector<std::string>{"r2.k"}));
   w.send(resolve_channel_key("r2", "go2"));
@@ -2006,9 +2009,11 @@ struct async_world {
     ictx.tracker = &tracker;
     register_intrinsics(env, &ictx);
   }
+  // Each process gets a global scope of its own over the natives (a process's global scope is the
+  // environment it runs with: shared, the processes would share their globals).
   int submit(const std::string &script) {
     execute_options opts;
-    opts.env = env;
+    opts.env = environment::extend(env);
     return sched.execute(script, opts);
   }
   int restore(cvc::state &node) { return sched.restore(node, env); }
@@ -2087,7 +2092,7 @@ TEST(ParkedRestore, AReceiverWaitsAgainAndGetsItsMessage) {
   const std::optional<value_t> result = to.sched.get_result(back);
   ASSERT_TRUE(result) << to.describe(back);
   ASSERT_EQ(items_of(*result).size(), 2u) << to_string(*result);
-  EXPECT_EQ(to_string(items_of(*result)[1]), "hello");
+  EXPECT_EQ(to_string(items_of(*result)[1]), "\"hello\"");
   EXPECT_EQ(to.sched.pending_message_count("k.box"), 0u);
   EXPECT_TRUE(to.sched.check_tables());
 }
@@ -2125,7 +2130,7 @@ TEST(ParkedRestore, AReceiverWaitsAgainOnTheSyncScheduler) {
   const std::optional<value_t> result = to.get_result(back);
   ASSERT_TRUE(result);
   ASSERT_EQ(items_of(*result).size(), 2u) << to_string(*result);
-  EXPECT_EQ(to_string(items_of(*result)[1]), "hello");
+  EXPECT_EQ(to_string(items_of(*result)[1]), "\"hello\"");
 }
 
 // PK-2: a sleep keeps the time it had left. A long one is still asleep after the restore, with at
@@ -2154,7 +2159,7 @@ TEST(ParkedRestore, ASleepKeepsItsTimeLeft) {
   const int woke = to.restore(short_node);
   ASSERT_TRUE(to.pump_until([&] { return to.ended(woke); })) << to.describe(woke);
   ASSERT_TRUE(to.sched.get_result(woke));
-  EXPECT_EQ(to_string(*to.sched.get_result(woke)), "woke");
+  EXPECT_EQ(to_string(*to.sched.get_result(woke)), "\"woke\"");
 }
 
 // PK-3: a channel await with a time limit keeps the time it had left, and still takes the value
@@ -2182,7 +2187,7 @@ TEST(ParkedRestore, ATimedChannelAwaitKeepsItsDeadline) {
   ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
   const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
   ASSERT_EQ(got.size(), 2u);
-  EXPECT_EQ(to_string(got[1]), "x");
+  EXPECT_EQ(to_string(got[1]), "\"x\"");
 
   // A short limit, restored: it runs out, and the await raises TimeoutError.
   const int quick = from.submit("(begin (set f (dict)) (set-attr f \"__future__\" \"k.g\") "
@@ -2238,7 +2243,7 @@ TEST(ParkedRestore, AReceiverTakesAMessageAlreadyWaitingOnItsKey) {
   ASSERT_TRUE(to.sched.get_result(back));
   const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
   ASSERT_EQ(got.size(), 2u);
-  EXPECT_EQ(to_string(got[1]), "early");
+  EXPECT_EQ(to_string(got[1]), "\"early\"");
   EXPECT_EQ(to.sched.pending_message_count("k.box"), 0u);
 }
 
@@ -2329,7 +2334,7 @@ TEST(ParkedRestore, ASnapshotInsideAWatchHandlerResumesTheProgram) {
   ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
   const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
   ASSERT_EQ(got.size(), 2u) << to_string(*to.sched.get_result(back));
-  EXPECT_EQ(to_string(got[0]), "done");
+  EXPECT_EQ(to_string(got[0]), "\"done\"");
   EXPECT_EQ(to_string(got[1]), "1");
 }
 
@@ -2368,7 +2373,7 @@ TEST(ParkedRestore, ASnapshotInsideASignalHandlerResumesTheProgram) {
   // The program's value, not the handler's.
   const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
   ASSERT_EQ(got.size(), 2u) << to_string(*to.sched.get_result(back));
-  EXPECT_EQ(to_string(got[0]), "after");
+  EXPECT_EQ(to_string(got[0]), "\"after\"");
   EXPECT_EQ(to_string(got[1]), "1");
 }
 
@@ -2398,4 +2403,247 @@ TEST(ParkedRestore, AReceiverAndASleeperTogether) {
   EXPECT_GT(left, 0.0);
   EXPECT_LE(left, 1000.0);
   EXPECT_TRUE(to.sched.check_tables());
+}
+
+// ===========================================================================
+// Watches and pending signals (MC.4).
+// ===========================================================================
+
+namespace {
+// A program that watches w.y and has a signal handler set it a flag, parks on k.go, then waits for
+// both flags and returns them, with the id of a second watch it registers after the wake.
+const char *const kWatcher =
+    "(begin (set flags (dict)) (set-attr flags \"watch\" 0) (set-attr flags \"sig\" 0) "
+    "(state-watch \"w.y\" (lambda (p v) (set-attr flags \"watch\" 1))) "
+    "(msg-recv \"k.go\") "
+    "(while (or (= (get-attr flags \"watch\") 0) (= (get-attr flags \"sig\") 0)) (set n 0)) "
+    "(list (get-attr flags \"watch\") (get-attr flags \"sig\") (state-watch \"w.z\" "
+    "(lambda (p v) 0))))";
+
+// `pid` from `from`, parked, written at `node` with a SIGUSR1 handler that sets the "sig" flag, the
+// signal pending, and (with `event`) its first watch's event pending. No program can register a
+// signal handler, so the snapshot is decoded, given one and written again.
+void watcher_snapshot(async_world &from, int pid, cvc::state &node, bool event) {
+  cvc::state &first = from.tree("snap_first");
+  ASSERT_TRUE(from.sched.snapshot(pid, first));
+  const process_ptr p = decode_process(first);
+  ASSERT_EQ(p->watch_handlers.size(), 1u);
+  p->signal_handlers["SIGUSR1"] = parse("(set-attr flags \"sig\" 1)");
+  p->pending_signals.push_back("SIGUSR1");
+  if (event)
+    p->pending_watch_events.push_back({p->watch_handlers.begin()->first});
+  encode_process(node, *p);
+}
+} // namespace
+
+// WS-1, WS-2, FM-4: watches, a pending signal and a pending watch event are kept, and delivered
+// after the restore once the process runs.
+TEST(WatchRestore, WatchesAndPendingSignalsAreDeliveredAfterTheRestore) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit(kWatcher);
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  watcher_snapshot(from, pid, node, /*event=*/true);
+
+  async_world to(app);
+  const int back = to.restore(node);
+  to.pump();
+  EXPECT_TRUE(to.waiting(back)) << to.describe(back);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
+  const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
+  ASSERT_EQ(got.size(), 3u) << to_string(*to.sched.get_result(back));
+  EXPECT_EQ(to_string(got[0]), "1"); // the pending event's handler ran
+  EXPECT_EQ(to_string(got[1]), "1"); // the pending signal's handler ran
+}
+
+// WS-1: a restored watch fires on a change made after the restore.
+TEST(WatchRestore, ARestoredWatchSeesALaterChange) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit(kWatcher);
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  watcher_snapshot(from, pid, node, /*event=*/false);
+
+  async_world to(app);
+  const int back = to.restore(node);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  to.pump(); // the signal's handler runs; the program waits for the watch
+  EXPECT_FALSE(to.ended(back)) << to.describe(back);
+  to.tree("w.y").value(std::string("changed"));
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
+  ASSERT_EQ(got.size(), 3u);
+  EXPECT_EQ(to_string(got[0]), "1");
+}
+
+// WS-3: next_watch_id is kept: a watch registered after the restore gets the next id, not one a
+// restored watch has.
+TEST(WatchRestore, TheNextWatchIdIsKept) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit(kWatcher);
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  watcher_snapshot(from, pid, node, /*event=*/true);
+
+  async_world to(app);
+  const int back = to.restore(node);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
+  ASSERT_EQ(got.size(), 3u);
+  EXPECT_EQ(to_string(got[2]), "2");
+}
+
+// WS-4: a chrooted process's watch resolves under the restoring tree's node at its root_path.
+TEST(WatchRestore, AChrootedWatchResolvesUnderItsRoot) {
+  cvc::app app;
+  async_world from(app);
+  const int pid =
+      from.submit("(begin (set flags (dict)) (set-attr flags \"watch\" 0) "
+                  "(state-watch \"x\" (lambda (p v) (set-attr flags \"watch\" 1))) "
+                  "(msg-recv \"k.go\") (while (= (get-attr flags \"watch\") 0) (set n 0)) "
+                  "(get-attr flags \"watch\"))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &first = from.tree("snap_first");
+  ASSERT_TRUE(from.sched.snapshot(pid, first));
+  const process_ptr p = decode_process(first);
+  p->root_path = "docs.a"; // as a chrooted context's process has it
+  cvc::state &node = from.tree("snap");
+  encode_process(node, *p);
+
+  async_world to(app);
+  const int back = to.restore(node);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  to.pump();
+  to.tree("x").value(std::string("outside the root")); // not its node
+  to.pump();
+  EXPECT_FALSE(to.ended(back)) << to.describe(back);
+  to.tree("docs.a.x").value(std::string("inside"));
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  EXPECT_EQ(to_string(*to.sched.get_result(back)), "1");
+}
+
+// WS-5: a snapshot written before MC.4 has no watches, and restores without them, as before.
+TEST(WatchRestore, ASnapshotWithoutWatchesRestoresWithNone) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit(kWatcher);
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  node.removeChild("watches");
+  node.removeChild("next_watch_id");
+  const process_ptr p = decode_process(node);
+  EXPECT_TRUE(p->watch_handlers.empty());
+  EXPECT_EQ(p->next_watch_id, 1);
+}
+
+// ===========================================================================
+// Classes and generators (MC.5).
+// ===========================================================================
+
+namespace {
+const char *const kClasses = "(defclass Point (init (self x y) (begin (set-attr self \"x\" x) "
+                             "(set-attr self \"y\" y) self)) "
+                             "  (sum (self) (+ (get-attr self \"x\") (get-attr self \"y\")))) "
+                             "(defclass Point3 Point (z (self) 7)) "
+                             "(set p (Point 1 2)) (set q (Point3 3 4)) ";
+} // namespace
+
+// UC-1, UC-2, UC-3, FM-6: classes and their instances, restored: the methods work, (Name ...)
+// constructs, and a subclass that defines no init inherits its parent's.
+TEST(ClassRestore, InstancesAndClassesWorkAfterTheRestore) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit(std::string(kClasses) +
+                              "(msg-recv \"k.go\") "
+                              "(list (send p \"sum\") (send q \"sum\") (send q \"z\") "
+                              "  (send (Point 10 20) \"sum\") (send (Point3 5 6) \"sum\"))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+
+  async_world to(app);
+  const int back = to.restore(node);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
+  const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
+  ASSERT_EQ(got.size(), 5u) << to_string(*to.sched.get_result(back));
+  EXPECT_EQ(to_string(got[0]), "3");
+  EXPECT_EQ(to_string(got[1]), "7");
+  EXPECT_EQ(to_string(got[2]), "7");
+  EXPECT_EQ(to_string(got[3]), "30");
+  EXPECT_EQ(to_string(got[4]), "11");
+}
+
+// UC-6: the class a restored instance holds, the class its constructor makes instances of and the
+// one Name.__cls_dict__ names are one dict.
+TEST(ClassRestore, TheClassIsOneDict) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit(std::string(kClasses) + "(msg-recv \"k.go\")");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  decode_context dc;
+  const process_ptr p = decode_process(node, &dc.ctx);
+  const value_t *point = p->state.global_env->lookup("Point");
+  const value_t *cls = p->state.global_env->lookup("Point.__cls_dict__");
+  const value_t *inst = p->state.global_env->lookup("p");
+  ASSERT_TRUE(point && cls && inst);
+  const auto *fn = std::get_if<native_fn>(&point->v);
+  ASSERT_NE(fn, nullptr);
+  const auto *ctor = fn->target<detail::class_constructor>();
+  ASSERT_NE(ctor, nullptr);
+  EXPECT_EQ(ctor->cls_dict, std::get<dict_ptr>(cls->v));
+  const ordered_map &fields = *std::get<dict_ptr>(inst->v);
+  ASSERT_FALSE(fields.empty());
+  ASSERT_EQ(fields.front().first, "__class__");
+  EXPECT_EQ(std::get<dict_ptr>(fields.front().second.v), std::get<dict_ptr>(cls->v));
+}
+
+// UC-4, FM-6: a closure generator refuses the snapshot, naming where it is.
+TEST(ClassRestore, AGeneratorRefusesTheSnapshotByName) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit("(begin (set g (generator (lambda () (begin (yield 1) (yield 2))))) "
+                              "(msg-recv \"k.go\") (next g))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  try {
+    from.sched.snapshot(pid, node);
+    ADD_FAILURE() << "the snapshot was taken";
+  } catch (const std::runtime_error &e) {
+    const std::string what = e.what();
+    EXPECT_NE(what.find("generator"), std::string::npos) << what;
+    EXPECT_NE(what.find("'g'"), std::string::npos) << what;
+    EXPECT_NE(what.find("process " + std::to_string(pid)), std::string::npos) << what;
+  }
+}
+
+// UC-5: a process inside (for x (range n) ...) restores, and its loop goes on from where it was:
+// each of 0..5 is added once (a loop started over adds 0..2 again, one that ended stops at 3).
+TEST(ClassRestore, ARangeLoopGoesOnFromWhereItWas) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit("(begin (set acc (dict)) (set-attr acc \"s\" 0) "
+                              "(for i (range 0 6) (begin (if (= i 3) (msg-recv \"k.go\") nil) "
+                              "  (set-attr acc \"s\" (+ (get-attr acc \"s\") i)))) "
+                              "(get-attr acc \"s\"))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+
+  async_world to(app);
+  const int back = to.restore(node);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
+  EXPECT_EQ(to_string(*to.sched.get_result(back)), "15");
 }

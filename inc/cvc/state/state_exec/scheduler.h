@@ -417,9 +417,13 @@ public:
   /// The sync scheduler runs a call's kernel inline, in the step that makes it.
   double async_steps_per_cpu_ms(const process &proc) override;
 
-  /// Adopt a process decoded from a snapshot (decode_process): it gets a new pid and is ready,
-  /// unless it had ended. Its counters and budget so far are kept. A call it was waiting for
-  /// can't resume: the call raises RuntimeError when the process runs. Returns the pid.
+  /// Adopt a process decoded from a snapshot (decode_process): it gets a new pid. A process that
+  /// was parked waits again (MC.3, detail::keep_park): on its channel (taking a message already
+  /// waiting there) or in its sleep, with what was left of its time; a wait for the next frame is
+  /// over at once, as (await v) is here. Any other live process is ready; an ended one stays ended.
+  /// Its counters and budget so far are kept, and a handler it was running finishes and goes back
+  /// to the program it interrupted. A call it was waiting for can't resume: the call raises
+  /// RuntimeError when the process runs. Returns the pid.
   int restore(process_ptr proc);
   /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid.
   bool snapshot(int pid, cvc::state &node) const;

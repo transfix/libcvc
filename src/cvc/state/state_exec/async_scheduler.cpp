@@ -2057,23 +2057,27 @@ int async_scheduler::restore(process_ptr proc) {
   // A stack that holds a lock (a lock_body with its hold, or a lock_enter woken with a grant)
   // can't be restored: no snapshot makes one, and its hold is no restored process's (protocol
   // 5.11; LW-12).
-  for (const eval_frame &f : proc->state.stack) {
-    const bool body = f.phase == eval_phase::lock_body;
-    const bool enter = f.phase == eval_phase::lock_enter;
-    if (!(body || enter) || f.extra_vals.size() < 7)
-      continue;
-    const std::size_t slot = body ? 6 : 3; // lock_frame_slot::hold / wait_or_outcome
-    if (std::holds_alternative<int64_t>(f.extra_vals[slot].v))
-      throw std::invalid_argument("restore: the process's stack holds a lock");
-  }
+  // The program a running handler interrupted (saved_stack, MC.3) is checked too.
+  for (const std::vector<eval_frame> *stack : {&proc->state.stack, &proc->saved_stack})
+    for (const eval_frame &f : *stack) {
+      const bool body = f.phase == eval_phase::lock_body;
+      const bool enter = f.phase == eval_phase::lock_enter;
+      if (!(body || enter) || f.extra_vals.size() < 7)
+        continue;
+      const std::size_t slot = body ? 6 : 3; // lock_frame_slot::hold / wait_or_outcome
+      if (std::holds_alternative<int64_t>(f.extra_vals[slot].v))
+        throw std::invalid_argument("restore: the process's stack holds a lock");
+    }
   const int pid = draw_pid(pid_source_, next_pid_);
   proc->pid = pid;
+  // Parked again in the wait it was snapshotted in (MC.3), else ready. A receiver's wait gets a
+  // count from this scheduler, as every park does: a delivery from another group names its wait by
+  // it.
+  const bool parked = !is_finished(proc->status) && detail::keep_park(*proc, true);
   if (!is_finished(proc->status))
-    proc->status = process_status::ready;
-  proc->wake_time.reset();
-  proc->recv_path.reset();
-  proc->recv_deadline.reset();
-  proc->awaiting_frame = false;
+    proc->status = parked ? process_status::waiting : process_status::ready;
+  if (parked && proc->recv_path)
+    proc->recv_seq = ++recv_clock_;
   // A restored process is a new one: no lock of the one it was made from comes with it.
   proc->locks.reset();
   proc->lock_waiting = false;
@@ -2089,7 +2093,47 @@ int async_scheduler::restore(process_ptr proc) {
   const process_ptr &added = procs_.insert(std::move(proc));
   if (router_) // the app's directory, from its creation until its reap (exec_router.h)
     router_->directory().add(pid, route_self_, added->owner);
+  if (!added->watch_handlers.empty())
+    pin_restored_watches(*added);
+  if (parked && added->recv_path)
+    park_restored_receiver(*added);
   return pid;
+}
+
+void async_scheduler::pin_restored_watches(process &p) {
+  // A watch resolves under its context's root (td 4.8): a chrooted process's root is the node at
+  // its root_path under the tree, pinned as state-watch pins it; an unchrooted one's is the watch
+  // root itself (null: resolved there).
+  boost::shared_ptr<cvc::state> pin;
+  if (!p.root_path.empty() && watch_root_) {
+    const boost::shared_ptr<cvc::state> under = host_held(watch_root_);
+    pin = under->findDescendantShared(under, p.root_path);
+    if (!pin) {
+      (*watch_root_)(p.root_path); // made, as the context's chroot makes it
+      pin = under->findDescendantShared(under, p.root_path);
+    }
+  }
+  for (auto &[id, entry] : p.watch_handlers)
+    entry.root = pin;
+  watch_roots_.invalidate();
+}
+
+void async_scheduler::park_restored_receiver(process &p) {
+  // A message already waiting on its key is the one its receive would have taken (pop_pending_
+  // message is empty for a key homed in another group); else it waits, at the key's home if that
+  // is another group's.
+  const std::string key = *p.recv_path;
+  if (std::optional<value_t> msg = pop_pending_message(key)) {
+    p.recv_path.reset();
+    p.recv_deadline.reset();
+    p.state.result = *msg;
+    if (!deliver_await(p.state, *msg) && !p.state.stack.empty() &&
+        !p.state.stack.back().results.empty())
+      p.state.stack.back().results.back() = *msg;
+    procs_.set_status(p, process_status::ready);
+  } else if (routing_on()) {
+    subscribe_if_remote(p, key);
+  }
 }
 
 void async_scheduler::queue_watch_event(int pid, process::watch_event evt) {
@@ -2497,7 +2541,7 @@ int async_scheduler::restore(cvc::state &node, environment_ptr natives) {
   verify_pump_owner(*this, "async_scheduler::restore");
   // The decode tracks class scopes in its evaluation context's registry.
   process_ptr proc = decode_process(node, &evaluator_.context());
-  rebind_natives(proc->state, natives);
+  rebind_natives(*proc, natives);
   return restore(std::move(proc));
 }
 

@@ -5,6 +5,8 @@
                       cvc::state subtrees.
 */
 
+#include "closure_natives.h" // detail::class_constructor, class_inherited_method (MC.5)
+
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -13,11 +15,14 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/exceptions.h>
-#include <cvc/state/state_exec/heap.h> // track_captured_env
+#include <cvc/state/state_exec/generator.h> // detail::range_step (MC.5)
+#include <cvc/state/state_exec/heap.h>      // track_captured_env
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/process.h>
+#include <cvc/state/state_exec/process_table.h> // detail::time_after
 #include <cvc/state/state_exec/state_value_codec.h>
 #include <cvc/state/state_list.h>
+#include <deque>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -213,7 +218,9 @@ void relink_builtin_class(value_t &v) {
 // or dict an earlier one wrote is referred to, not written again.
 class value_writer {
 public:
-  explicit value_writer(cvc::state &root) : root_(root) {}
+  // `subject` starts the message of a refusal: "encode_value", "snapshot: process 12".
+  explicit value_writer(cvc::state &root, std::string subject = "encode_value")
+      : root_(root), subject_(std::move(subject)) {}
 
   // Write `v` at `node`, and everything it reaches.
   void write(cvc::state &node, const value_t &v) {
@@ -256,6 +263,37 @@ private:
     if (const auto *cls = std::get_if<closure_ptr>(&v.v); cls && *cls) {
       begin_closure(node, **cls, nest);
       return;
+    }
+    // A user class's natives (MC.5): its constructor and the init or finalize it inherits hold
+    // only class dicts, so they are written as those dicts (part of the walk, so they share them
+    // with the class's other holders) and made again when read.
+    if (const auto *fn = std::get_if<native_fn>(&v.v)) {
+      if (const auto *ctor = fn->target<detail::class_constructor>()) {
+        set_type(node, "class_ctor");
+        begin(node("__class__"), held(value_t(ctor->cls_dict)), nest + 1);
+        return;
+      }
+      if (const auto *inherited = fn->target<detail::class_inherited_method>()) {
+        set_type(node, "class_inherited");
+        node("__name__").value(inherited->name);
+        begin(node("__super__"),
+              held(inherited->super_cls ? value_t(inherited->super_cls) : nil_value()), nest + 1);
+        return;
+      }
+    }
+    // A generator (MC.5): a range is three numbers; any other holds an evaluator and its state,
+    // which are not written, so the snapshot is refused, saying where the generator is.
+    if (const auto *gen = std::get_if<generator_ptr>(&v.v); gen && *gen) {
+      if (const auto *range = (*gen)->native_step.target<detail::range_step>()) {
+        set_type(node, "range");
+        node("next").value(std::to_string(range->next));
+        node("end").value(std::to_string(range->end));
+        node("step").value(std::to_string(range->step));
+        if ((*gen)->exhausted)
+          node("exhausted").value(std::string("1"));
+        return;
+      }
+      throw std::runtime_error(subject_ + ": a generator can't be written" + where());
     }
     const void *c = container_of(v);
     if (!c) {
@@ -348,11 +386,20 @@ private:
     if (env->outer)
       env_ref(entry("__outer__"), env->outer);
     frame f{kind::scope};
-    for (const auto &[name, val] : env->bindings)
+    for (const auto &[name, val] : env->bindings) {
       // Native functions can't be serialized; a restore registers the builtins again. Nor can the
       // lock form (a lock_ops: its context is the scheduler's), which rebind_natives binds again.
-      if (!std::holds_alternative<native_fn>(val.v) && !detail::lock_ops_of(val))
-        f.bindings.emplace_back(name, &val);
+      // A user class's constructor is written (MC.5): it holds nothing but its class. A built-in
+      // exception class's is the environment's, which rebind_natives binds again.
+      if (detail::lock_ops_of(val))
+        continue;
+      if (const auto *fn = std::get_if<native_fn>(&val.v)) {
+        const auto *ctor = fn->target<detail::class_constructor>();
+        if (!ctor || !ctor->cls_dict || is_builtin_class_dict(ctor->cls_dict.get()))
+          continue;
+      }
+      f.bindings.emplace_back(name, &val);
+    }
     std::sort(f.bindings.begin(), f.bindings.end(),
               [](const auto &a, const auto &b) { return a.first < b.first; });
     cvc::state &items = entry("__bindings__");
@@ -404,7 +451,36 @@ private:
     }
   }
 
+public:
+  // What a refusal names when no binding or key encloses the value: the part being written
+  // ("frame 2"), set by the writer of a snapshot's parts.
+  void set_part(std::string part) { part_ = std::move(part); }
+
+private:
+  // A value the walk made (a class native's dict), kept where a frame may point at it.
+  const value_t &held(value_t v) {
+    held_.push_back(std::move(v));
+    return held_.back();
+  }
+
+  // Where the value being written is, for a refusal's message: the innermost binding or dict key
+  // enclosing it, else the part being written.
+  std::string where() const {
+    for (auto it = stack_.rbegin(); it != stack_.rend(); ++it) {
+      if (it->next == 0)
+        continue;
+      if (it->what == kind::scope)
+        return " (bound to '" + it->bindings[it->next - 1].first + "')";
+      if (it->what == kind::dict)
+        return " (at key '" + (*std::get<dict_ptr>(it->val->v))[it->next - 1].first + "')";
+    }
+    return part_.empty() ? std::string() : " (" + part_ + ")";
+  }
+
   cvc::state &root_;
+  std::string subject_;
+  std::string part_;
+  std::deque<value_t> held_;
   std::vector<frame> stack_;
   std::unordered_set<const void *> open_; // the lists and dicts on stack_
   std::unordered_map<const void *, written> written_; // every list and dict written
@@ -551,8 +627,40 @@ private:
              id);
     } else if (type == "closure") {
       begin_closure(*src, out, root);
+    } else if (type == "class_ctor" || type == "class_inherited") {
+      begin_class_native(*src, out, root, type == "class_ctor");
     } else {
       out = decode_leaf(*src, type);
+    }
+  }
+
+  // A user class's constructor or inherited init/finalize (MC.5): its dict is read as part of the
+  // walk, and the native is made from it once the drain has read the dict whole (relinked to a
+  // built-in class, if it is one).
+  void begin_class_native(cvc::state &node, value_t &out, cvc::state *root, bool ctor) {
+    pending_native &n = natives_.emplace_back();
+    n.out = &out;
+    n.ctor = ctor;
+    if (!ctor)
+      n.name = has_child(node, "__name__") ? node("__name__").value() : std::string();
+    const char *dict = ctor ? "__class__" : "__super__";
+    if (has_child(node, dict))
+      begin(node(dict), n.child, root);
+  }
+
+  void make_natives() {
+    for (; natives_made_ < natives_.size(); ++natives_made_) {
+      const pending_native &n = natives_[natives_made_];
+      const auto *d = std::get_if<dict_ptr>(&n.child.v);
+      if (n.ctor) {
+        if (!d || !*d)
+          throw std::runtime_error("decode_value: a class constructor without its class");
+        *n.out = value_t(native_fn{detail::class_constructor{*d}});
+      } else {
+        if (n.name != "init" && n.name != "finalize")
+          throw std::runtime_error("decode_value: bad inherited method: " + n.name);
+        *n.out = value_t(native_fn{detail::class_inherited_method{d ? *d : nullptr, n.name}});
+      }
     }
   }
 
@@ -671,6 +779,7 @@ private:
       if (has_child(*p.entry, "__bindings__"))
         push(kind::scope, (*p.entry)("__bindings__"), nullptr, nullptr, p.env.get(), p.root, false);
     }
+    make_natives();
     check_chains();
   }
 
@@ -702,6 +811,15 @@ private:
   std::unordered_map<cvc::state *, spill_table> spills_;                // by walk root
   std::unordered_map<cvc::state *, std::vector<environment_ptr>> envs_; // by walk root
   std::unordered_map<cvc::state *, std::unordered_map<std::size_t, value_t>> shared_; // by root
+  // A class native waiting for its dict: the slot it goes in, the dict's slot, and which it is.
+  struct pending_native {
+    value_t *out = nullptr;
+    value_t child;
+    std::string name; // class_inherited: "init" or "finalize"
+    bool ctor = false;
+  };
+  std::deque<pending_native> natives_; // a deque: a frame points at `child`
+  std::size_t natives_made_ = 0;
   std::vector<pending_scope> pending_; // every __envs__ entry referred to, in that order
   std::size_t filled_ = 0;             // pending_ scopes filled
   std::size_t checked_ = 0;            // pending_ scopes whose chains were checked
@@ -808,6 +926,21 @@ value_t decode_leaf(cvc::state &node, const std::string &type) {
   if (type == "native_fn") {
     // Can't restore native functions — return nil
     return nil_value();
+  }
+
+  if (type == "range") { // MC.5: a range generator, from where it was
+    const auto number = [&](const char *key) -> int64_t {
+      cvc::state *n = node.findDescendant(key);
+      return n ? static_cast<int64_t>(std::stoll(n->value())) : 0;
+    };
+    const int64_t step = number("step");
+    if (step == 0)
+      throw std::runtime_error("decode_value: a range with no step");
+    auto gen = std::make_shared<generator>(std::make_shared<environment>());
+    gen->native_step = detail::range_step{number("next"), number("end"), step};
+    cvc::state *exhausted = node.findDescendant("exhausted");
+    gen->exhausted = exhausted && exhausted->value() == "1";
+    return value_t(std::move(gen));
   }
 
   if (type == "data_object") {
@@ -1118,6 +1251,7 @@ void encode_state_impl(value_writer &w, cvc::state &node, const evaluator_state 
     }
     state_list sl(node("stack"));
     for (std::size_t i = 0; i < keep; ++i) {
+      w.set_part("frame " + std::to_string(i));
       if (i + 1 == keep && trims && es.stack[i].results.size() > frame_args) {
         eval_frame waiting = es.stack[i];
         waiting.results.resize(frame_args);
@@ -1130,6 +1264,7 @@ void encode_state_impl(value_writer &w, cvc::state &node, const evaluator_state 
         encode_frame(w, sl.push_back(), es.stack[i]);
       }
     }
+    w.set_part(std::string());
   }
 
   // Global environment
@@ -1288,19 +1423,21 @@ constexpr step_kind kStepKinds[] = {step_kind::eval, step_kind::read, step_kind:
 constexpr const char *kStepKindKeys[] = {"eval", "read", "data", "async"};
 } // namespace
 
-void rebind_natives(evaluator_state &st, const environment_ptr &natives) {
-  if (!natives)
-    return;
-  std::unordered_set<const environment *> done;
-  const auto rebind = [&](const environment_ptr &env) {
+namespace {
+// rebind_natives' walk: each scope chain's outermost scope gets the natives once.
+class natives_rebinder {
+public:
+  explicit natives_rebinder(const environment_ptr &natives) : natives_(natives) {}
+
+  void operator()(const environment_ptr &env) {
     // A chain that reaches a scope already rebound (its frames share the global scope, say) stops
     // there: past it is `natives`' own outer scope, which must not be rebound onto itself.
     environment *outermost = env.get();
-    while (outermost && outermost->outer && !done.count(outermost))
+    while (outermost && outermost->outer && !done_.count(outermost))
       outermost = outermost->outer.get();
-    if (!outermost || outermost == natives.get() || !done.insert(outermost).second)
+    if (!outermost || outermost == natives_.get() || !done_.insert(outermost).second)
       return;
-    for (const auto &[name, v] : natives->bindings) {
+    for (const auto &[name, v] : natives_->bindings) {
       if (std::holds_alternative<native_fn>(v.v) && !outermost->bindings.count(name)) {
         outermost->bindings.emplace(name, v);
       } else if (detail::lock_ops_of(v)) {
@@ -1313,13 +1450,61 @@ void rebind_natives(evaluator_state &st, const environment_ptr &natives) {
           it->second = v;
       }
     }
-    outermost->outer = natives->outer;
-  };
-  rebind(st.global_env);
-  for (const eval_frame &f : st.stack) {
-    rebind(f.env);
-    rebind(f.extra_env);
+    outermost->outer = natives_->outer;
   }
+
+  void frames(const std::vector<eval_frame> &stack) {
+    for (const eval_frame &f : stack) {
+      (*this)(f.env);
+      (*this)(f.extra_env);
+    }
+  }
+
+private:
+  const environment_ptr &natives_;
+  std::unordered_set<const environment *> done_;
+};
+} // namespace
+
+void rebind_natives(evaluator_state &st, const environment_ptr &natives) {
+  if (!natives)
+    return;
+  natives_rebinder rebind(natives);
+  rebind(st.global_env);
+  rebind.frames(st.stack);
+}
+
+void rebind_natives(process &proc, const environment_ptr &natives) {
+  if (!natives)
+    return;
+  natives_rebinder rebind(natives);
+  rebind(proc.state.global_env);
+  rebind.frames(proc.state.stack);
+  rebind.frames(proc.saved_stack); // a running handler's interrupted program (MC.3)
+}
+
+bool detail::keep_park(process &p, bool frame_waits) {
+  // An await on an async call holds the call's handle (await_call's extra_vals[0]); a channel
+  // await holds nil there. The call can't resume after a restore: step_await_call raises.
+  const auto awaits_call = [&] {
+    if (p.state.stack.empty())
+      return false;
+    const eval_frame &f = p.state.stack.back();
+    return f.phase == eval_phase::await_call && !f.extra_vals.empty() && !f.extra_vals[0].is_nil();
+  };
+  if (!frame_waits)
+    p.awaiting_frame = false; // no frame boundary to wait for: (await v) is identity there
+  if (!p.recv_path)
+    p.recv_deadline.reset();
+  const bool parks = p.status == process_status::waiting && !awaits_call() &&
+                     (p.recv_path || p.wake_time || p.awaiting_frame);
+  if (!parks) {
+    p.wake_time.reset();
+    p.recv_path.reset();
+    p.recv_deadline.reset();
+    p.awaiting_frame = false;
+  }
+  return parks;
 }
 
 void encode_process(cvc::state &node, const process &proc) {
@@ -1332,7 +1517,7 @@ void encode_process(cvc::state &node, const process &proc) {
   // One walk for the whole process: its state, signal handlers and exit values share the tables
   // under `node`, so what they share stays shared.
   node(ONE_WALK_KEY).value(std::string("1"));
-  value_writer w(node);
+  value_writer w(node, "snapshot: process " + std::to_string(proc.pid));
   // A parked lock waiter's wait child keeps TIMEOUT as given; the snapshot writes what is left
   // of it, so a restore doesn't start the wait's time over (protocol 5.11).
   std::optional<frame_patch> patch;
@@ -1396,12 +1581,81 @@ void encode_process(cvc::state &node, const process &proc) {
                                                           proc.signal_handlers.end());
     w.write(node("signal_handlers"), make_dict(std::move(handlers)));
   }
+  // A signal or watch handler that is running (MC.3): the program it interrupted, which
+  // restore_from_signal puts back once the handler is done. Part of the walk, so the handler's
+  // frames and the program's share their scopes and values.
+  if (proc.in_signal_handler || proc.in_watch_handler) {
+    auto &handler = node("handler");
+    handler("kind").value(std::string(proc.in_signal_handler ? "signal" : "watch"));
+    state_list frames(handler("saved_stack"));
+    for (std::size_t i = 0; i < proc.saved_stack.size(); ++i) {
+      w.set_part("interrupted frame " + std::to_string(i));
+      encode_frame(w, frames.push_back(), proc.saved_stack[i]);
+    }
+    w.set_part(std::string());
+    w.write(handler("saved_result"), proc.saved_result);
+  }
+  // Watches and the signals and watch events waiting for it (MC.4). A watch is its handler (part
+  // of the walk), its path, the value it last saw (a change made since is delivered after the
+  // restore) and whether it had a root of its own, which the restoring scheduler pins again.
+  if (!proc.watch_handlers.empty()) {
+    std::vector<int> ids;
+    ids.reserve(proc.watch_handlers.size());
+    for (const auto &[id, entry] : proc.watch_handlers)
+      ids.push_back(id);
+    std::sort(ids.begin(), ids.end());
+    state_list watches(node("watches"));
+    for (const int id : ids) {
+      const process::watch_handler_entry &entry = proc.watch_handlers.at(id);
+      auto &out = watches.push_back();
+      out("id").value(std::to_string(id));
+      out("path").value(entry.path);
+      out("last_value").value(entry.last_value);
+      if (entry.root)
+        out("own_root").value(std::string("1"));
+      w.write(out("handler"), entry.handler);
+    }
+  }
+  if (proc.next_watch_id != 1)
+    node("next_watch_id").value(std::to_string(proc.next_watch_id));
+  if (!proc.pending_watch_events.empty()) {
+    state_list events(node("watch_events"));
+    for (const process::watch_event &e : proc.pending_watch_events)
+      events.push_back().value(std::to_string(e.watch_id));
+  }
+  if (!proc.pending_signals.empty()) {
+    state_list signals(node("pending_signals"));
+    for (const std::string &sig : proc.pending_signals)
+      signals.push_back().value(sig);
+  }
   if (is_finished(proc.status)) {
     w.write(node("exit_code"), proc.exit_code);
     if (proc.exit_error)
       node("exit_error").value(*proc.exit_error);
     if (proc.exit_exception)
       w.write(node("exit_exception"), *proc.exit_exception);
+  }
+  // The wait it is parked in (MC.3), which a scheduler's restore parks it in again
+  // (detail::keep_park): the channel and its wait's count, the time left of a timed wait and of a
+  // sleep, and a wait for the next frame. A lock wait has none: restored, it queues afresh.
+  if (proc.status == process_status::waiting &&
+      (proc.recv_path || proc.recv_deadline || proc.wake_time || proc.awaiting_frame)) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto left = [&](std::chrono::steady_clock::time_point t) {
+      const double s = std::chrono::duration<double>(t - now).count();
+      return number_text(s > 0.0 ? s : 0.0);
+    };
+    auto &park = node("park");
+    if (proc.recv_path) {
+      park("recv_path").value(*proc.recv_path);
+      park("recv_seq").value(std::to_string(proc.recv_seq));
+    }
+    if (proc.recv_deadline)
+      park("recv_left").value(left(*proc.recv_deadline));
+    if (proc.wake_time)
+      park("wake_left").value(left(*proc.wake_time));
+    if (proc.awaiting_frame)
+      park("awaiting_frame").value(std::string("1"));
   }
 }
 
@@ -1473,13 +1727,70 @@ process_ptr decode_process(cvc::state &node, exec_context *ctx) {
       for (const auto &[sig, handler] : **dp)
         proc->signal_handlers[sig] = handler;
   }
+  if (has_child(node, "handler")) {
+    auto &handler = node("handler");
+    const std::string kind = child_text(handler, "kind");
+    proc->in_signal_handler = kind == "signal";
+    proc->in_watch_handler = kind == "watch";
+    if (has_child(handler, "saved_stack")) {
+      state_list frames(handler("saved_stack"));
+      for (std::size_t i = 0; i < frames.size(); ++i)
+        proc->saved_stack.push_back(decode_frame(p, frames.at(i)));
+    }
+    if (has_child(handler, "saved_result"))
+      proc->saved_result = p.value(handler("saved_result"));
+  }
+  // Watches (MC.4): their roots are the restoring scheduler's to pin (restore()). The next watch id
+  // stays above every restored one.
+  const auto int_text = [](const std::string &s) {
+    return static_cast<int>(std::strtol(s.c_str(), nullptr, 10));
+  };
+  if (has_child(node, "watches")) {
+    state_list watches(node("watches"));
+    for (std::size_t i = 0; i < watches.size(); ++i) {
+      cvc::state &in = watches.at(i);
+      const int id = int_text(child_text(in, "id"));
+      process::watch_handler_entry entry;
+      entry.path = child_text(in, "path");
+      entry.last_value = child_text(in, "last_value");
+      entry.handler = p.value(in("handler"));
+      proc->watch_handlers[id] = std::move(entry);
+      proc->next_watch_id = std::max(proc->next_watch_id, id + 1);
+    }
+  }
+  if (has_child(node, "next_watch_id"))
+    proc->next_watch_id =
+        std::max(proc->next_watch_id, int_text(child_text(node, "next_watch_id")));
+  if (has_child(node, "watch_events")) {
+    state_list events(node("watch_events"));
+    for (std::size_t i = 0; i < events.size(); ++i)
+      proc->pending_watch_events.push_back({int_text(events.at(i).value())});
+  }
+  if (has_child(node, "pending_signals")) {
+    state_list signals(node("pending_signals"));
+    for (std::size_t i = 0; i < signals.size(); ++i)
+      proc->pending_signals.push_back(signals.at(i).value());
+  }
   if (has_child(node, "exit_code"))
     proc->exit_code = p.value(node("exit_code"));
   if (has_child(node, "exit_error"))
     proc->exit_error = node("exit_error").value();
   if (has_child(node, "exit_exception"))
     proc->exit_exception = p.value(node("exit_exception"));
-  proc->create_time = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  proc->create_time = now;
+  if (has_child(node, "park")) {
+    auto &park = node("park");
+    if (has_child(park, "recv_path")) {
+      proc->recv_path = child_text(park, "recv_path");
+      proc->recv_seq = child_u64(park, "recv_seq");
+    }
+    if (has_child(park, "recv_left"))
+      proc->recv_deadline = detail::time_after(now, child_double(park, "recv_left"));
+    if (has_child(park, "wake_left"))
+      proc->wake_time = detail::time_after(now, child_double(park, "wake_left"));
+    proc->awaiting_frame = child_text(park, "awaiting_frame") == "1";
+  }
   return proc;
 }
 

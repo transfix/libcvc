@@ -999,13 +999,8 @@ value_t builtin_range(std::span<const value_t> args) {
   }
 
   auto gen = std::make_shared<generator>(std::make_shared<environment>());
-  gen->native_step = [current = start, end, step]() mutable -> std::optional<value_t> {
-    if ((step > 0 && current >= end) || (step < 0 && current <= end))
-      return std::nullopt;
-    auto val = value_t(current);
-    current += step;
-    return val;
-  };
+  // A named step, which the snapshot codec reads and rebuilds (detail::range_step, MC.5).
+  gen->native_step = detail::range_step{start, end, step};
 
   return value_t{std::move(gen)};
 }

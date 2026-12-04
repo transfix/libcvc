@@ -594,9 +594,13 @@ public:
   }
   const std::string &id() const { return id_; }
 
-  /// Adopt a process decoded from a snapshot (decode_process): it gets a new pid and is ready,
-  /// unless it had ended. Its counters and budget so far are kept. A call it was waiting for
-  /// can't resume: the call raises RuntimeError when the process runs. Returns the pid.
+  /// Adopt a process decoded from a snapshot (decode_process): it gets a new pid. A process that
+  /// was parked waits again (MC.3, detail::keep_park): on its channel (taking a message already
+  /// waiting there, or subscribing at the key's home in another group), in its sleep or for the
+  /// next frame, with what was left of its time. Any other live process is ready; an ended one
+  /// stays ended. Its counters and budget so far are kept, and a handler it was running finishes
+  /// and goes back to the program it interrupted. A call it was waiting for can't resume: the call
+  /// raises RuntimeError when the process runs. Returns the pid.
   int restore(process_ptr proc);
   /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid.
   bool snapshot(int pid, cvc::state &node) const;
@@ -1112,6 +1116,11 @@ private:
   /// Stage 1: the registry and stream the owner set (null: the thread's own), the pid source
   /// (null: next_pid_), and the pump owner, the thread driving this scheduler (none:
   /// std::thread::id()).
+  // restore()'s receiver (MC.3), parked again and in the table: it takes a message already waiting
+  // on its key, or subscribes at the key's home in another group.
+  void park_restored_receiver(process &p);
+  // restore()'s watches (MC.4): each pinned at the process's root, as state-watch pins it.
+  void pin_restored_watches(process &p);
   cycle_registry *registry_ = nullptr;
   random_stream *random_ = nullptr;
   std::shared_ptr<std::atomic<int>> pid_source_;

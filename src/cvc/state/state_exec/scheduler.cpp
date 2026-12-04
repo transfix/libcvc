@@ -1497,23 +1497,24 @@ int scheduler::restore(process_ptr proc) {
   // A stack that holds a lock (a lock_body with its hold, or a lock_enter woken with a grant)
   // can't be restored: no snapshot makes one, and its hold is no restored process's (protocol
   // 5.11; LW-12).
-  for (const eval_frame &f : proc->state.stack) {
-    const bool body = f.phase == eval_phase::lock_body;
-    const bool enter = f.phase == eval_phase::lock_enter;
-    if (!(body || enter) || f.extra_vals.size() < 7)
-      continue;
-    const std::size_t slot = body ? 6 : 3; // lock_frame_slot::hold / wait_or_outcome
-    if (std::holds_alternative<int64_t>(f.extra_vals[slot].v))
-      throw std::invalid_argument("restore: the process's stack holds a lock");
-  }
+  // The program a running handler interrupted (saved_stack, MC.3) is checked too.
+  for (const std::vector<eval_frame> *stack : {&proc->state.stack, &proc->saved_stack})
+    for (const eval_frame &f : *stack) {
+      const bool body = f.phase == eval_phase::lock_body;
+      const bool enter = f.phase == eval_phase::lock_enter;
+      if (!(body || enter) || f.extra_vals.size() < 7)
+        continue;
+      const std::size_t slot = body ? 6 : 3; // lock_frame_slot::hold / wait_or_outcome
+      if (std::holds_alternative<int64_t>(f.extra_vals[slot].v))
+        throw std::invalid_argument("restore: the process's stack holds a lock");
+    }
   const int pid = next_pid_++;
   proc->pid = pid;
+  // Parked again in the wait it was snapshotted in (MC.3), else ready. This scheduler has no frame
+  // boundaries, so a wait for the next frame is over at once, as (await v) is here.
+  const bool parked = !is_finished(proc->status) && detail::keep_park(*proc, false);
   if (!is_finished(proc->status))
-    proc->status = process_status::ready;
-  proc->wake_time.reset();
-  proc->recv_path.reset();
-  proc->recv_deadline.reset();
-  proc->awaiting_frame = false;
+    proc->status = parked ? process_status::waiting : process_status::ready;
   // A restored process is a new one: no lock of the one it was made from comes with it.
   proc->locks.reset();
   proc->lock_waiting = false;
@@ -1521,7 +1522,35 @@ int scheduler::restore(process_ptr proc) {
   proc->lock_expired_pending = false;
   proc->inherited_priority = INT_MAX;
   proc->create_time = std::chrono::steady_clock::now();
-  procs_.insert(std::move(proc));
+  process &added = *procs_.insert(std::move(proc));
+  // Its watches (MC.4), each pinned at its root as state-watch pins it: a chrooted process's is the
+  // node at its root_path under the tree, an unchrooted one's the watch root (null: resolved
+  // there).
+  if (!added.watch_handlers.empty()) {
+    boost::shared_ptr<cvc::state> pin;
+    if (!added.root_path.empty() && watch_root_) {
+      const boost::shared_ptr<cvc::state> under = host_held(watch_root_);
+      pin = under->findDescendantShared(under, added.root_path);
+      if (!pin) {
+        (*watch_root_)(added.root_path); // made, as the context's chroot makes it
+        pin = under->findDescendantShared(under, added.root_path);
+      }
+    }
+    for (auto &[id, entry] : added.watch_handlers)
+      entry.root = pin;
+    watch_roots_.invalidate();
+  }
+  // A message already waiting on its key is the one its receive would have taken.
+  if (parked && added.recv_path)
+    if (std::optional<value_t> msg = pop_pending_message(*added.recv_path)) {
+      added.recv_path.reset();
+      added.recv_deadline.reset();
+      added.state.result = *msg;
+      if (!deliver_await(added.state, *msg) && !added.state.stack.empty() &&
+          !added.state.stack.back().results.empty())
+        added.state.stack.back().results.back() = *msg;
+      procs_.set_status(added, process_status::ready);
+    }
   return pid;
 }
 
@@ -1537,7 +1566,7 @@ int scheduler::restore(cvc::state &node, environment_ptr natives) {
   verify_pump_owner(*this, "scheduler::restore");
   // The decode tracks class scopes in its evaluation context's registry.
   process_ptr proc = decode_process(node, &evaluator_.context());
-  rebind_natives(proc->state, natives);
+  rebind_natives(*proc, natives);
   return restore(std::move(proc));
 }
 
