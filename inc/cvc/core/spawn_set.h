@@ -107,6 +107,14 @@ public:
   spawn_set(cvc::app &app, std::string owner, options opts);
   // The host thread, outside a pump of its groups: the teardown above.
   ~spawn_set();
+  // The host thread, outside a pump of its groups: the teardown's steps (1)-(4) now (closed, its
+  // place() calls waited for, unregistered from the router, its groups no longer driven: frame
+  // handles reset, attached groups detached), leaving the groups and what is left in them until
+  // ~spawn_set does (5). So a host that moves its owner elsewhere (Ariadne's move_out, S3-Q12)
+  // can make a new set for the owner at once and destroy this one later, once its groups' hosts
+  // have no kernel in flight, without waiting for them now. Idempotent; ~spawn_set skips what it
+  // did.
+  void retire();
   spawn_set(const spawn_set &) = delete;
   spawn_set &operator=(const spawn_set &) = delete;
 
