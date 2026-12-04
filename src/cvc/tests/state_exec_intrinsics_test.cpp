@@ -2286,8 +2286,9 @@ TEST_F(StateTreeIntrinsicsTest, HZ04_StateDataSetRefusesNestedCallables) {
 
 // --- S3b (I) ---
 
-// spawn-isolated's fallback, make_spawn_context's Stage 3 rules, and check_future_owner through a
-// forwarder (threaded-impl/S3.md S3-Q4, S3-Q5; td 4.15).
+// spawn-isolated's fallback, make_spawn_context's Stage 3 rules, make_movable and the forwarder,
+// check_future_owner through it, and the per-call register_async_fn (threaded-impl/S3.md S3-Q4,
+// S3-Q5; td 4.15).
 
 // The SpawnContext world (a synchronous scheduler: no router, so spawn-isolated always falls
 // back), counting the fallback's note on stderr.
@@ -2467,6 +2468,46 @@ TEST_F(SpawnContext, S3b_APlainChildOfAForwarderGetsTheGroupsScheduler) {
   EXPECT_EQ(&fwd.resolved(), &w.a.sched());
 }
 
+// make_movable (S3-Q5): the setup's context goes into a holder the setup alone owns, whose
+// forwarder the child's context uses as its sched, with the group's host and tracker; the rebind
+// follows another group (sched, host, tracker) and holds nothing that owns the holder. A setup
+// that is not movable is refused and left as it was.
+TEST_F(SpawnContext, S3b_MakeMovableWrapsTheContextAndRebinds) {
+  two_groups w;
+  ictx.sched = &w.a.sched();
+  spawn_setup s = make_spawn_context()(ictx);
+  const std::weak_ptr<void> inner = s.context;
+  auto *const child = static_cast<intrinsics_context *>(s.context.get());
+  const std::function<void(exec_group &)> rebind = make_movable(s, w.a);
+  ASSERT_TRUE(static_cast<bool>(rebind));
+  EXPECT_NE(s.context.get(), static_cast<void *>(child)) << "not wrapped";
+  EXPECT_EQ(s.context.use_count(), 1) << "the rebind or the forwarder owns the holder";
+  EXPECT_EQ(inner.use_count(), 1) << "only the holder owns the child's context";
+  scheduler_base *const fwd = child->sched;
+  ASSERT_NE(fwd, &w.a.sched()) << "the child's sched is not a forwarder";
+  EXPECT_EQ(static_cast<group_scheduler_ref *>(fwd)->group(), &w.a);
+  EXPECT_EQ(&child->sched->resolved(), &w.a.sched());
+  EXPECT_EQ(child->host, &w.a.host());
+  EXPECT_EQ(child->tracker, &w.a.sched().mem_tracker());
+  EXPECT_EQ(child->sched->app_router(), nullptr); // groups with no app route nothing
+  rebind(w.b);
+  EXPECT_EQ(child->sched, fwd);
+  EXPECT_EQ(&child->sched->resolved(), &w.b.sched());
+  EXPECT_EQ(child->host, &w.b.host());
+  EXPECT_EQ(child->tracker, &w.b.sched().mem_tracker());
+  EXPECT_EQ(s.context.use_count(), 1);
+  s.context.reset();
+  EXPECT_TRUE(inner.expired()) << "the holder kept the context alive";
+
+  spawn_setup hooked =
+      make_spawn_context(nullptr, [](const environment_ptr &, intrinsics_context &) {})(ictx);
+  const void *const was = hooked.context.get();
+  EXPECT_THROW(make_movable(hooked, w.a), std::logic_error);
+  EXPECT_EQ(hooked.context.get(), was);
+  group_scheduler_ref unbound; // resolves to itself, never to a group
+  EXPECT_EQ(&unbound.resolved(), static_cast<scheduler_base *>(&unbound));
+}
+
 // check_future_owner through a forwarder (section 0 row 2): a future made by the bound group's
 // scheduler is the process's own (here it times out at once, as an unfinished call does where
 // nothing can park); another scheduler's raises ForeignFuture. After a rebind, the other way.
@@ -2498,4 +2539,43 @@ TEST_F(SpawnContext, S3b_CheckFutureOwnerSeesTheBoundScheduler) {
   EXPECT_NE(awaited(call_b).find(kForeignFutureError), std::string::npos) << awaited(call_b);
   call_a->cancel();
   call_b->cancel();
+}
+
+// The per-call register_async_fn (S3-Q5): the context's host is read at each call, so a call
+// follows a change of host (a shut host refuses; a null one raises RuntimeError naming the
+// function), and its async_options are kept (no -async variant here).
+TEST_F(SpawnContext, S3b_PerCallAsyncFnFollowsTheHost) {
+  async_host open(&sched), shut(&sched);
+  shut.shutdown();
+  env = builtins::make_default_environment();
+  register_intrinsics(env, &ictx);
+  async_options opts;
+  opts.where = executor::inline_call();
+  opts.future_variant = false;
+  register_async_fn(
+      env, &ictx, "triple",
+      [](std::span<const value_t> a) -> async_kernel {
+        const int64_t n = std::get<int64_t>(a[0].v);
+        return [n](async_call &) { return value_t(n * 3); };
+      },
+      opts);
+  EXPECT_EQ(env->lookup("triple-async"), nullptr);
+  const auto ran = [&]() -> std::string {
+    execute_options o;
+    o.env = environment::extend(env);
+    const int pid = sched.execute(std::string("(triple 5)"), o);
+    sched.run(std::nullopt, 10.0);
+    const std::optional<value_t> r = sched.get_result(pid);
+    return r ? to_string(*r) : sched.get_exit_error(pid).value_or("<none>");
+  };
+  ictx.host = &open;
+  EXPECT_EQ(ran(), "15");
+  ictx.host = &shut;
+  EXPECT_NE(ran().find("triple: its host has shut down"), std::string::npos) << ran();
+  ictx.host = nullptr;
+  const std::string none = ran();
+  EXPECT_NE(none.find("RuntimeError"), std::string::npos) << none;
+  EXPECT_NE(none.find("triple: no async host"), std::string::npos) << none;
+  ictx.host = &open;
+  EXPECT_EQ(ran(), "15");
 }

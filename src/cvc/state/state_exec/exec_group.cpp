@@ -549,6 +549,14 @@ value_t proxy_on_worker(exec_context *ctx, cvc::exec_pool &pool, exec_group &gro
   return std::move(meet->value);
 }
 
+// The group a host_proxied wrapper's call belongs to: the one whose pump runs it (current), else
+// the group that installed it. Hosts install into the envs of their own group's processes, so
+// the two differ only for a movable child that moved on (S3-Q5).
+exec_group *holding_group(const exec_context *cx, exec_group *installed) noexcept {
+  exec_group *const pumping = exec_group::current(cx);
+  return pumping ? pumping : installed;
+}
+
 } // namespace
 
 void exec_group::install(const environment_ptr &env, const std::string &name, native_fn fn,
@@ -563,15 +571,18 @@ void exec_group::install(const environment_ptr &env, const std::string &name, na
   // host_proxied: inline where the caller of the pump_all (or no pump_all) runs the step, as
   // today, at threads 0 included; through the host-call queue on a worker.
   auto shared_fn = std::make_shared<const native_fn>(std::move(fn));
-  exec_group *const group = this;
-  builtins::register_fn(env, name, [group, name, shared_fn](call_args args) -> value_t {
+  exec_group *const installed = this;
+  builtins::register_fn(env, name, [installed, name, shared_fn](call_args args) -> value_t {
+    // The group whose pump runs the call (S3-Q5): a movable child keeps the env its first group
+    // installed this in, and may have moved on since. Outside a pump, the installing group.
+    exec_context *const cx = args.context();
+    exec_group *const group = holding_group(cx, installed);
     cvc::exec_pool *pool = cvc::detail::worker_pool(*group);
     if (!pool)
       return (*shared_fn)(args);
     // The body reads its arguments on the host thread while this worker steps the group's
     // other processes: it gets copies, made as deep-data work, as an async function's do.
     // (The copy finishes in a step of the same scheduler: its context.)
-    exec_context *const cx = args.context();
     auto start = [cx, group, name, shared_fn](value_t copied) -> value_t {
       const std::vector<value_t> &argv = *std::get<list_ptr>(copied.v);
       cvc::exec_pool *pool = cvc::detail::worker_pool(*group); // may end on the caller

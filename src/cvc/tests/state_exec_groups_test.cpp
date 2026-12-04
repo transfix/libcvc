@@ -2755,8 +2755,9 @@ TEST(Groups, ST03_GroupChurnWithKernelsInFlight) {
 
 // --- S3b (I) ---
 
-// spawn-isolated's placement through a registered set and its fallback in a routed group, and
-// inspect of a pid published elsewhere (threaded-impl/S3.md S3-Q4, SI-3).
+// The host-proxied wrapper's group per call, spawn-isolated's placement through a registered set
+// and its fallback in a routed group, and inspect of a pid published elsewhere (threaded-impl/
+// S3.md S3-Q4, S3-Q5, SI-3).
 
 namespace {
 
@@ -2807,6 +2808,42 @@ std::string s3bi_run(s2a_group &gw, const std::string &script, int *pid_out = nu
 }
 
 } // namespace
+
+// exec_group::install's wrapper resolves its group per call (S3-Q5): a process whose env holds a
+// wrapper another group installed (a movable child's, after a move) proxies its body through the
+// group pumping it. Here group b is attached, its process calls a's wrapper on a worker, and the
+// body runs on b's attaching thread; with the installing group's pool (a's, which nothing pumps)
+// it ran inline on the worker.
+TEST(Groups, S3bI_AHostProxiedWrapperFollowsThePumpingGroup) {
+  s2a_app w(2, 200);
+  if (w.pool.threads() == 0)
+    GTEST_SKIP() << "no worker on this machine";
+  s2a_group a(w.app, w.tree, "s3bi-a"), b(w.app, w.tree, "s3bi-b");
+  const auto caller = std::this_thread::get_id();
+  std::atomic<bool> ran{false};
+  std::thread::id body_on;
+  bool body_in_pump = true;
+  a.g().install(
+      b.env, "where",
+      [&](std::span<const value_t>) -> value_t {
+        body_on = std::this_thread::get_id();
+        body_in_pump = b.g().pumping_here();
+        ran.store(true);
+        return value_t(int64_t(1));
+      },
+      provider_affinity::host_proxied);
+  const int pid = b.submit("(begin (for i (range 20) nil) (+ (where) 1))");
+  {
+    s2a_attached att(w.pool);
+    att.attach(b.g());
+    ASSERT_TRUE(s2a_drive(w.pool, [&] { return ran.load(); }, kCeiling));
+  }
+  for (int i = 0; i < 100000 && !finished(b.sched(), pid); ++i)
+    b.g().pump(steps_only(1000));
+  EXPECT_EQ(b.outcome(pid), "2");
+  EXPECT_EQ(body_on, caller) << "the body ran off b's attaching thread";
+  EXPECT_FALSE(body_in_pump);
+}
 
 // spawn-isolated with a set registered for the caller's owner hands the set a request (S3-Q4's
 // split): the script, a plain spawn's options with no account, the copied args (a later change
