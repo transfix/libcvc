@@ -57,6 +57,9 @@ namespace {
 // never collide with one of ImGui's own storage keys. Mirrors cvc::gl::ui.
 constexpr ImGuiID kCacheSalt = 0x63766367; // 'cvcg'
 
+// §5.32 the window under a modal one that dims the rest of the view (next_window_modal).
+constexpr const char *kModalShade = "##ariadne.modal_shade";
+
 constexpr float kFlowGap = 10.0f;   // between flowing windows, and from the viewport's edges
 constexpr float kFitFloor = 120.0f; // a fitting window's smallest limit, however near the edge
 
@@ -1055,6 +1058,31 @@ bool ImGuiBackend::next_window_maximize(bool *maximized) {
 
 void ImGuiBackend::next_window_resizable(bool resizable) { m_resizable = resizable; }
 
+// §5.32 a modal window comes next. The shade is drawn now, before the core sets anything for the
+// modal window's Begin (a raise's SetNextWindowFocus): a window over the whole view, over every
+// window drawn so far, that dims them and takes the pointer they would get. begin_window then puts
+// the modal window over the shade. A second modal window this frame draws the shade again, over the
+// first: only the top one is clear.
+void ImGuiBackend::next_window_modal() {
+  m_modal = true;
+#ifdef CVC_ENABLE_IMGUI
+  const ImGuiViewport *vp = ImGui::GetMainViewport();
+  ImGui::SetNextWindowPos(vp->Pos, ImGuiCond_Always);
+  ImGui::SetNextWindowSize(vp->Size, ImGuiCond_Always);
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.35f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+  ImGui::Begin(kModalShade, nullptr,
+               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus);
+  ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+  ImGui::End();
+  ImGui::PopStyleVar(2);
+  ImGui::PopStyleColor();
+#endif
+}
+
 #ifdef CVC_ENABLE_IMGUI
 namespace {
 // §5.9 where the maximize button goes in a window's title bar: left of its close button (and of a
@@ -1191,6 +1219,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   m_maximize = nullptr;
   const bool resizable = m_resizable; // §5.9 `resizable: false`: no edge or corner drag
   m_resizable = true;
+  const bool modal = m_modal; // §5.32 over the shade next_window_modal drew
+  m_modal = false;
   // Stable ImGui identity via the "Visible title###stable.id" trick (roadmap §3.3).
   std::string name = title;
   name += "###";
@@ -1319,7 +1349,7 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
     }
   }
   auto spot = m_flow.find(id);
-  if (!existing && !seededPos)
+  if (!existing && !seededPos && !modal) // §5.32 a modal one opens in the middle instead (below)
     spot = m_flow.emplace(id, FlowSpot{}).first;
   else if (spot != m_flow.end() && existing &&
            (existing->Pos.x != spot->second.x || existing->Pos.y != spot->second.y)) {
@@ -1523,10 +1553,18 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   const ImGuiWindowFlags flags = ImGuiWindowFlags_HorizontalScrollbar |
                                  (!maximized && fits ? ImGuiWindowFlags_AlwaysAutoResize : 0) |
                                  (resizable ? 0 : ImGuiWindowFlags_NoResize);
+  // §5.32 a new modal window with no place of its own opens in the middle of the view, and one
+  // whose shade took the keyboard (a click on it) gets it back.
+  if (modal && !existing && !seededPos && !maximized)
+    ImGui::SetNextWindowPos(work.GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  if (modal && g.NavWindow && std::strcmp(g.NavWindow->Name, kModalShade) == 0)
+    ImGui::SetNextWindowFocus();
   // With a maximize button the title is drawn after Begin, short of that button (title_text): the
   // window is begun as "###<id>", which is the same ImGui window (its id hashes from the "###").
   const bool own_title = maximize != nullptr && *title;
   vis = ImGui::Begin(own_title ? (std::string("###") + id).c_str() : name.c_str(), p_open, flags);
+  if (modal) // over the shade, and over every window drawn before it
+    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
   if (maximized) {
     // Begin put it at the work area's place and size, and then applied the user's drag of an edge
     // or a corner: one that leaves it elsewhere is no longer maximized, at the size it was given.

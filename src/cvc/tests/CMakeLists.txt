@@ -71,6 +71,10 @@ add_executable(ariadne_aria_test ariadne_aria_test.cpp)
 add_executable(ariadne_doc_link_test ariadne_doc_link_test.cpp)
 # ... and opening them (4.12, 4.13, SH14): the sheet, the badge, the settings, request.open.
 add_executable(ariadne_opening_test ariadne_opening_test.cpp)
+# ... and the golden (4.12, SH15): the real shell opens signed archives a fixture feed links to,
+# fetched over https from a localhost server with a certificate the test makes, GL-free and on
+# FTXUI (cvcGL's cvcgl_shell_remote_golden draws the opened scene window).
+add_executable(shell_remote_golden shell_remote_golden_test.cpp)
 # docs/roadmap/ARIADNE_SHELL.md SH12: the sandbox around a document from a file or the network.
 add_executable(ariadne_sandbox_test ariadne_sandbox_test.cpp)
 # The connection engine (cvc/net/net_engine.h): it listens, so native only.
@@ -78,9 +82,14 @@ if(NOT EMSCRIPTEN)
   add_executable(net_engine_test net_engine_test.cpp)
 endif()
 # docs/roadmap/ARIADNE_SHELL_SH17.md SH17a: a sandboxed application's own process (ari-sandbox and
-# its launcher). It starts processes, so native only.
-if(NOT EMSCRIPTEN)
+# its launcher); SH17b: its pipe (state_transport_pipe) and the mount's state on it (the replica,
+# the write gate, the latency test and the sh17.roundtrip bench). They start processes, so native
+# only, and only where libcvc has sandbox processes (protobuf, src/cvc/CMakeLists.txt): without
+# them ariadne_sandbox_test checks that a sandboxed document runs in process, "not isolated".
+if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_executable(ariadne_sandbox_process_test ariadne_sandbox_process_test.cpp)
+  add_executable(ariadne_sandbox_replica_test ariadne_sandbox_replica_test.cpp)
+  add_executable(state_transport_pipe_test state_transport_pipe_test.cpp)
 endif()
 add_executable(uri_http_cache_test uri_http_cache_test.cpp)
 add_executable(state_test state_test.cpp)
@@ -535,6 +544,7 @@ set(TEST_TARGETS
   ariadne_aria_test
   ariadne_doc_link_test
   ariadne_opening_test
+  shell_remote_golden
   ariadne_sandbox_test
   uri_http_cache_test
   state_test
@@ -828,7 +838,8 @@ if(TARGET net_engine_test)
   list(APPEND TEST_TARGETS net_engine_test)
 endif()
 if(TARGET ariadne_sandbox_process_test)
-  list(APPEND TEST_TARGETS ariadne_sandbox_process_test)
+  list(APPEND TEST_TARGETS ariadne_sandbox_process_test ariadne_sandbox_replica_test
+       state_transport_pipe_test)
 endif()
 if(TARGET state_exec_bench)
   list(APPEND TEST_TARGETS state_exec_bench)
@@ -1226,6 +1237,11 @@ if(TARGET ariadne_sandbox_process_test)
   target_compile_features(ariadne_sandbox_process_test PRIVATE cxx_std_20)
   # It starts ari-sandbox-test (test hooks) and ari-sandbox, both built beside it.
   add_dependencies(ariadne_sandbox_process_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(ariadne_sandbox_replica_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_replica_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_replica_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(state_transport_pipe_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(state_transport_pipe_test PRIVATE cxx_std_20)
 endif()
 
 if(TARGET net_engine_test)
@@ -1311,6 +1327,21 @@ target_link_libraries(ariadne_opening_test
     GTest::gtest_main
 )
 target_compile_features(ariadne_opening_test PRIVATE cxx_std_20)
+
+target_link_libraries(shell_remote_golden
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(shell_remote_golden PRIVATE cxx_std_20)
+# Its https server and the certificate it makes as it runs are OpenSSL's (local_https_server.h);
+# without libssl the golden skips.
+find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+  target_link_libraries(shell_remote_golden PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  target_compile_definitions(shell_remote_golden PRIVATE CVC_SH15_HAVE_TLS=1)
+endif()
 
 target_link_libraries(ariadne_sandbox_test
   PRIVATE
@@ -3573,10 +3604,13 @@ cvc_discover_tests(ariadne_main_view_test)
 cvc_discover_tests(ariadne_aria_test)
 cvc_discover_tests(ariadne_doc_link_test)
 cvc_discover_tests(ariadne_opening_test)
+cvc_discover_tests(shell_remote_golden)
 cvc_discover_tests(ariadne_sandbox_test)
 if(TARGET ariadne_sandbox_process_test)
   # 16 processes at once in The17thIsRefusedNamingTheLimit, each loading libcvc.
   cvc_discover_tests(ariadne_sandbox_process_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(ariadne_sandbox_replica_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(state_transport_pipe_test)
 endif()
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the

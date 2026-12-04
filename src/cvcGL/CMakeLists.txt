@@ -1147,6 +1147,12 @@ add_executable(cvcgl_room_view test/cvcgl_room_view.cpp)
 target_link_libraries(cvcgl_room_view PRIVATE cvcGL)
 add_test(NAME cvcgl_room_view COMMAND cvcgl_room_view)
 
+# OW7f: walking without a relay -- the user a participant of the world's local holon, through
+# AriRuntime (local_user.h): walks on W, followed by the camera, swims out of their depth.
+add_executable(cvcgl_local_user test/cvcgl_local_user.cpp)
+target_link_libraries(cvcgl_local_user PRIVATE cvcGL)
+add_test(NAME cvcgl_local_user COMMAND cvcgl_local_user)
+
 # AriRuntime switching documents (arigl's gallery): each load clears the last one's scene.
 add_executable(cvcgl_ari_switch test/cvcgl_ari_switch.cpp)
 target_link_libraries(cvcgl_ari_switch PRIVATE cvcGL)
@@ -1325,6 +1331,13 @@ add_test(NAME cvcgl_mesh_skeleton COMMAND cvcgl_mesh_skeleton)
 add_test(NAME cvcgl_mesh_skeleton_cooperative COMMAND cvcgl_mesh_skeleton)
 set_tests_properties(cvcgl_mesh_skeleton_cooperative PROPERTIES
                      ENVIRONMENT CVC_SLICED_THREADING=cooperative RUN_SERIAL TRUE)
+# mesh_lab's pocket_tunnel and secondary_structures requests (VOLROVER-TEXMOL-APPS-ROADMAP.md T5b):
+# their keys, children, view tags, data channel, one request at a time, stop, bad values, a new mesh
+# and two apps; headless. The meshes come from tools/volrover-goldens' committed inputs.
+add_executable(cvcgl_mesh_features test/cvcgl_mesh_features.cpp)
+target_link_libraries(cvcgl_mesh_features PRIVATE cvcGL)
+target_compile_definitions(cvcgl_mesh_features PRIVATE CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../..")
+add_test(NAME cvcgl_mesh_features COMMAND cvcgl_mesh_features)
 # The `molecule` node type (cvc/gl/ariadne/molecule_nodes.h): 1GRL from the source tree followed on
 # the state tree, its view built as a sliced job (and again cooperatively, as single-threaded wasm
 # runs it), picks, two apps; then impostor and tessellated spheres drawn offscreen (skipped where
@@ -1383,6 +1396,28 @@ if(NOT EMSCRIPTEN)
   # libcvc-debug jobs, 2026-12-02). Its own budget, as cvcgl_ariadne_volume_restyle's, so only a
   # real hang fails.
   set_tests_properties(cvcgl_ari_golden PROPERTIES TIMEOUT 1200)
+endif()
+
+# The nicotina golden's picture (docs/roadmap/ARIADNE_SHELL.md 4.12, SH15): the real shell, offscreen
+# with ImGui, opens the signed archive a fixture feed links to when the test clicks the link; the
+# archive comes over https from a localhost server with a certificate the test makes, and the opened
+# application's scene window is compared with test/golden/shell_remote.png (a mismatch leaves its
+# .actual and .diff PNGs in ari_golden/ beside cvcgl_ari_golden's). The fixtures are
+# shell_remote_golden's (src/cvc/tests/shell_remote_fixture.h), which checks the rest of the list
+# GL-free. The server is OpenSSL's; without libssl it skips.
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_shell_remote_golden test/cvcgl_shell_remote_golden.cpp)
+  target_link_libraries(cvcgl_shell_remote_golden PRIVATE cvcGL)
+  target_include_directories(cvcgl_shell_remote_golden
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cvc/tests)
+  find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+  if(TARGET OpenSSL::SSL)
+    target_link_libraries(cvcgl_shell_remote_golden PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(cvcgl_shell_remote_golden PRIVATE CVC_SH15_HAVE_TLS=1)
+  endif()
+  add_test(NAME cvcgl_shell_remote_golden
+           COMMAND cvcgl_shell_remote_golden ${CMAKE_CURRENT_SOURCE_DIR}/test/golden
+                   ${CMAKE_CURRENT_BINARY_DIR}/ari_golden)
 endif()
 
 # Ariadne `viewport` widgets and node `tags:` (scene_views.h): each widget's mirror viewport, the
@@ -1966,6 +2001,7 @@ list(REMOVE_ITEM _cvcgl_gl_tests
   cvcgl_tf_binding # scene nodes + state only, never renders
   cvcgl_fe_interval # LBIE + cvc::fem + an fe_lab node's state, never renders
   cvcgl_mesh_skeleton cvcgl_mesh_skeleton_cooperative # a mesh_lab node's state, never renders
+  cvcgl_mesh_features # a mesh_lab node's state, never renders
   cvcgl_smoke cvcgl_metadata_mirror cvcgl_volume_range cvcgl_traversal cvcgl_x11_macros
   cvcgl_grid_bounds cvcgl_bounds_walk cvcgl_scene_chrome cvcgl_remove
   cvcgl_teardown cvcgl_light_state_thread cvcgl_unattached_node_thread cvcgl_pose_echo
@@ -2030,6 +2066,8 @@ endif()
 # (CMake/CvcHostStack.cmake). Names not built here are skipped.
 include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden cvcgl_ariadne_views
+                        cvcgl_local_user
+                        cvcgl_shell_remote_golden
                         cvcgl_ariadne_volume_restyle
                         cvcgl_ariadne_view_stacking cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench
                         cvcgl_ariadne_shell_apps

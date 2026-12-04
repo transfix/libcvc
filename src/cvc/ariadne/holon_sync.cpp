@@ -541,7 +541,7 @@ void write_reserve(holon &h, cvc::app &app, const std::string &room, const std::
 } // namespace
 
 void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_dt, bool write_poses,
-                 double pose_heartbeat_s) {
+                 double pose_heartbeat_s, bool advance) {
   sync_statics(h, app, room);
   sync_rules(h, app, room);
   // The present participants, straight from the replicated room tree.
@@ -575,8 +575,9 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
     serve_archetype(h, app, room, p.pid);
     serve_drive(h, app, room, p.pid);
   }
-  // One authoritative frame.
-  h.advance(wall_dt);
+  // One authoritative frame, unless the holon's owner steps it.
+  if (advance)
+    h.advance(wall_dt);
   // Publish each participant's authoritative pose (these are local writes on the
   // relay's shard; the caller fans them to the clients): what changed, and a
   // heartbeat of POSE_HEARTBEAT_S for an avatar standing still -- unless the caller

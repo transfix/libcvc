@@ -3245,7 +3245,7 @@ down), centres it in x and y, sits it on z = 0 and scales its largest extent to 
 
 | key | meaning | seeded from prop |
 |---|---|---|
-| `request` | `smooth`, `decimate`, `repair`, `orient`, `curvature`, `reset`, `load`, `reload`, `skeleton`, `stop` (§5.5); several separated by spaces run in order, as in `load smooth` or `decimate skeleton` | — |
+| `request` | `smooth`, `decimate`, `repair`, `orient`, `curvature`, `reset`, `load`, `reload`, `skeleton`, `pocket_tunnel`, `secondary_structures`, `stop` (§5.5); several separated by spaces run in order, as in `load smooth` or `decimate skeleton` | — |
 | `busy`, `status`, `stats.vertices`, `stats.faces` | published | — |
 | `stats.work_ms` | published: the wall time of the last run of commands, from the first to idle | — |
 | `source.file` | the mesh `load` reads: a path or URI, a relative path resolved against the document's directory (`stanford.bunny` is built in). A molecule file (`.pdb`, `.ent`, `.pqr`, `.xyzr`; `cvc::mol`) is read as atoms, and its surface is the isosurface of its blur map, as the next row says | `source: { file }` |
@@ -3264,6 +3264,12 @@ down), centres it in x and y, sits it on z = 0 and scales its largest extent to 
 | `skeleton.busy`, `.stoppable`, `.status`, `.progress`, `.phase`, `.stats.work_ms`, `.pid` | published by the run, as fe_lab's job keys | — |
 | `skeleton.info.points`, `.info.strands`, `.info.sheets`, `.info.clusters`, `.info.lines`, `.info.triangles`, `skeleton.warnings` | published: the input's vertices; the strands (polylines), the sheets, the planar clusters found, the strands' segments and the sheets' triangles; the warnings, one per line. The `info.*` keys are `-` before a skeleton, and `warnings` is empty | — |
 | `skeleton.view.strands`, `skeleton.view.sheets` | 1 shows that part of the skeleton — followed live | — |
+| `pocket_tunnel.<field>` | `cvc::pocket_tunnel_params`' table ([`pocket_tunnel_params.h`](../inc/cvc/geometry/pocket_tunnel_params.h)): `pockets`, `tunnels`, `cocone_phi`, `sharp_phi`, `flat_phi`, `flatness_ratio`, with their properties. Read when a `pocket_tunnel` run starts | `pocket_tunnel: { <field>: <value>, ... }` |
+| `pocket_tunnel.busy`, `.stoppable`, `.status`, `.progress`, `.phase`, `.pid`; `pocket_tunnel.info.points`, `.tunnels`, `.pockets`, `.voids`, `.shown`, `.triangles`, `pocket_tunnel.warnings` | published by the run, as the skeleton's | — |
+| `pocket_tunnel.view.show` | 1 shows the features' facets — followed live | — |
+| `secondary_structures.<field>` | `cvc::secondary_params`' table ([`secondary_structures_params.h`](../inc/cvc/geometry/secondary_structures_params.h)): the Tight Cocone and medial-axis fields, then `helix_*` and `sheet_*`, with their properties. Read when a `secondary_structures` run starts | `secondary_structures: { <field>: <value>, ... }` |
+| `secondary_structures.busy`, `.stoppable`, `.status`, `.progress`, `.phase`, `.pid`; `secondary_structures.info.points`, `.helices`, `.sheets`, `.helix_candidates`, `.sheet_candidates`, `.helix_lengths` (longest first), `.sheet_areas`, `secondary_structures.warnings` | published by the run, as the skeleton's | — |
+| `secondary_structures.view.helices`, `.view.sheets` | 1 shows that part — followed live | — |
 
 **Field colours (both node types).** The values a node shows are coloured through a transfer
 function at `<node>.field_colors` (a `cvc::tf::model` string, outside `mesh_ops.*` / `fe.*`), so
@@ -3311,6 +3317,23 @@ of a protein's surface, PDB entry 1GRL (a GroEL subunit) read and blurred into a
 map (`source.blobbiness` -0.2, 2 Å, isovalue 10), whose strands run along its helices
 (`cvcgl_mesh_skeleton`, `cvcgl_ariadne_views`, the `skeleton` golden on a bunny and the
 `molecule_skeleton` golden on 1GRL).
+
+**Pockets, tunnels, helices and sheets.** `pocket_tunnel` runs `cvc::pocket_tunnel`
+([`pocket_tunnel.h`](../inc/cvc/geometry/pocket_tunnel.h), the PocketTunnel port) and
+`secondary_structures` runs `cvc::find_secondary_structures`
+([`secondary_structures.h`](../inc/cvc/geometry/secondary_structures.h), the SecondaryStructures
+port) on the shown mesh, each as the skeleton runs: a sliced task, its parameters read when it
+starts, one request at a time (a skeleton included; the others wait in the key), `stop` keeping the
+last result, a new mesh clearing it. PocketTunnel's result is the boundary facets of the largest
+features (`pockets` and `tunnels` say how many), in the legacy colours (a tunnel's facets on the
+surface yellow and its mouths red, a pocket's green and its mouth purple, a void's purple and blue),
+drawn in the child `<id>_pockets` (tagged `pockets`) and put on the data channel at
+`<node>.pocket_tunnel.surface`. SecondaryStructures' helices (magenta cylinders) and sheets (a
+colour per sheet) are drawn in `<id>_helices` and `<id>_beta_sheets` (tagged `secondary`) and put at
+`<node>.secondary_structures.helices`, `.sheets` and `.skeleton` (the skeleton graph's edges as
+lines). Lengths are the mesh's: Å for a molecule's surface. mesh_tools has a section for each
+(`cvcgl_mesh_features`). The same cores run over a dataset the app holds through the
+`pocket_tunnel` and `secondary_structures` components (§6.5).
 
 **`type: fe_lab`** reads a volume like a `volren` node (`source: { file }` or `{ sdf }`) and
 meshes it with the in-tree LBIE mesher (`CVC_ENABLE_MESHER`): tetrahedra
@@ -4259,7 +4282,8 @@ windows:
 
 All three default to `true`. They are the window's own keys: a `resizable:` inside its `layout:`
 is the layout's (a split's panes, a table's columns, §5.8). An `include:` may set any of them for
-that use of the unit.
+that use of the unit. `modal: true` (default `false`) makes the window a dialog: while it is
+open, the other windows and the menu bar take no input (§5.32).
 
 **Resizing.**
 - A window with a `size:` resizes by its edges and corners, and the size the user leaves it at is
@@ -5112,7 +5136,9 @@ signed distance field, as `volume`: `params: { mesh: stanford.bunny, dim: 64, al
 fit: { height: 100, up: y } }`, `mesh` a mesh URI or a file beside the document) and `mesh` (a mesh
 as `geometry`: `params: { mesh: stanford.bunny, triangles: 4000, fit: { height: 100, up: y } }`,
 `triangles` decimating it with `cvc::simplify`, so a document has a mesh, or a point set, on the
-state tree without a file of its own). A generator that writes its outputs itself and makes no files
+state tree without a file of its own; a molecule file is its surface, the isosurface at `isovalue`
+of its heavy atoms' blur map with `blobbiness` on a grid of `resolution` Å, as mesh_lab makes one:
+`params: { mesh: 1grl.pdb, blobbiness: -0.3, resolution: 2, isovalue: 12 }`). A generator that writes its outputs itself and makes no files
 runs no decoder. A host adds its own with
 `register_data_generator`. The schema checks the bundled generators' `params:`, and a host's
 when it registers their schema (§14.5).
@@ -5206,6 +5232,20 @@ or host can write as well.
   nodes bound to `NAME` keep drawing the old dataset until the new one is ready.
 - `(data-generate NAME GENERATOR [PARAMS])` points `data.NAME` at a made dataset, PARAMS a JSON
   object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`.
+- `(data-open NAME FILE [AS])` points `data.NAME` at a file the user picked and starts reading it.
+  FILE is a handle that `file-dialog` or `file-pick` returned (§5.32, §10.8), or the dict they
+  return. The file goes through the same decoders as a fetched one (AS, else by its name: a
+  `.rawiv` is `volume`, an `.off` is `mesh`, a `.pdb` is `molecule`, a `.ser` is `contours`,
+  ...), so it lands on the state tree as a dataset that the scene's nodes and a data browser
+  read. Its `uri` is `picked:N/<name>`, the handle's number and the file's name, never its path.
+  The same handle opened twice is one dataset. The file is read a slice at a time. Natively, and
+  on a worker thread in a browser build with threads, each slice is waited for off the frame. In
+  a browser build without threads, the page's File answers each slice from its event loop, and
+  the frames go on meanwhile. `(data-reload NAME)` reads the file again; a file on disk whose size
+  changed since it was picked fails (`the file changed since it was picked`). A misused call is an
+  error at the call: a handle the app does not hold, or a FILE that is not a handle. A sandboxed
+  document granted the verb opens only the formats on the sandbox's list (ARIADNE_SHELL.md
+  4.12). It returns the store path.
 - `(data-reload NAME)` loads it again (a made dataset is made again from its params).
 - `(data-put NAME ITEM VALUE)` puts VALUE, a data object (a `volume.filter` result), as the
   dataset's output ITEM and raises its rev, so every node viewing `NAME` follows it; it returns
@@ -5695,7 +5735,10 @@ adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene,
 scene is not drawn, with a warning. arigl's terminal scene (TerminalScene, `arigl --terminal`) has
 `gl.scene` but draws only the document's own scene (`SceneAdapter::draws_mounts` is false): a
 `mounts:` slot there refuses a document with a scene too, naming that, a `load:`'s scene is not
-drawn, with a warning, and the main view shows no application's scene. Either way the mount's scene
+drawn, with a warning, and the main view shows no application's scene. On either host a document
+that lists `{name: gl.scene, optional: true}` in its `requires:` (it works without its scene) is
+not refused: it opens without the scene, as a `load:` runs. So an application that travels as a
+link opens in the terminal too (ARIADNE_SHELL.md 4.12, SH15). Either way the mount's scene
 window stays hidden (`<sub>.ariadne.scene` stays 0), and the Windows menu does not list it. Its
 world still runs (ARIADNE_WORLDS.md section 14, "Headless first"), as the document's own does on
 such a host: on a clock of its own at its sub-prefix, held while it holds in the background.
@@ -6960,6 +7003,130 @@ document at the same id, two apps keeping apart, the real `shell.ari`, and the f
 `ariadne_saved_settings_web_test` (Emscripten, under node) checks `localStorage` across a reload:
 two node processes on one `--localstorage-file`.
 
+### 5.32 Dialogs: `modal:` windows, message boxes and file dialogs
+
+A dialog asks the user something and waits. Three kinds come with the Runtime: a document's own
+window made **modal**, a **message box**, and a **file dialog**. Each works in every backend:
+ImGui (`arigl`, cvcGL apps, arigl-web), FTXUI and tvision (`ari`), and a test's mock. The message
+box and the file dialog are drawn by the Runtime with the backend's own widgets, as `file-pick`'s
+composed window is (§10.8).
+
+```yaml
+menubar:
+  - menu: File
+    items:
+      - menu_item: Open...
+        on: (state-set "ui.open" #t)
+      - menu_item: Close
+        on: (state-set "ui.ask_close" #t)
+root:
+  - file_dialog: Open a volume
+    accept: [.rawiv, .mrc]
+    show: ui.open                       # opens while this key is true
+    bind: ui.file                       # the picked file's handle ("" cancelled)
+    on: (if (!= (state-get "ui.file") "") (data-open "vol" (state-get "ui.file")))
+  - message_box: Close the volume? It has changes.
+    kind: question
+    buttons: [Close, Cancel]
+    show: ui.ask_close
+    bind: ui.answer
+    on: (if (= (state-get "ui.answer") "Close") (data-load "vol" ""))
+  - window: Rename
+    id: rename
+    modal: true                         # the other windows wait for it
+    closable: true
+    children:
+      - input_text: Name
+        bind: ui.new_name
+```
+
+**Modal windows (`modal: true`).** While a modal window is open, every other window of the
+document, its menu bar and its main view are drawn disabled, so they take no input. It comes to
+the front the frame it opens. When several are open, the one opened last takes the input. It
+closes as any window does (its close box, `tree.<id>.open`, §5.9). An `include:` site may set
+`modal:` on a component's window. The backends draw it this way:
+- ImGui: a shade over the view under it, which dims the other windows and takes the pointer they
+  would get. A new modal window with no place of its own opens in the middle of the view.
+- FTXUI: near the middle of the screen the first time, and kept at the front with the keyboard.
+- tvision: its desktop raises the window each frame.
+
+The Runtime's own windows (an application's ask, the opening sheet, the notifications) are never
+blocked by a modal window.
+
+**Message boxes.** `(message-box TEXT [OPTS])` (and `message-box-async`) shows a message box over
+the document. The program waits, as `file-pick`'s does, until the user presses a button (it
+returns the button's label) or closes the box (it returns `""`). The wait is one step, however
+long the user takes. Its options (an unknown one is an error):
+
+| option | what |
+|---|---|
+| `title` | its title; default by its kind: `Message`, `Warning`, `Error`, `Question` |
+| `kind` | `info` (default), `warning`, `error` or `question`; a warning's and an error's text is drawn in their colour |
+| `buttons` | its buttons, left to right: a list, or one comma-separated string (at most 8); default `OK` |
+| `input` | a state key, in the program's scope, that a text field under the message edits as the user types. Enter in the field presses the first button. A mounted document's key cannot start with `/` |
+| `password` | `#t`: the field shows a mask |
+
+```lisp
+(set why "")
+(if (= (message-box "Ban this user?" (dict "kind" "warning" "buttons" (list "Ban" "Cancel")
+                                            "input" "ban.reason"))
+       "Ban")
+    (ban user (state-get "ban.reason")))
+```
+
+A `message_box:` widget is the same box, declared. Its label is the text (an expression is read
+when it opens), and `title:`, `kind:`, `buttons:`, `input:` and `password:` are the options. It
+draws nothing of its own. It opens when its `show:` key turns true, and it closes with no answer
+if the key turns false first. An answer writes the button's label (`""` for the close box) to
+`bind:`, sets `show:` to 0, and then runs `on:` in the widget's scope.
+
+**File dialogs.** `(file-dialog [OPTS])` (and `file-dialog-async`) is the Runtime's own file
+dialog: a listing within the document's file access. It takes `file-pick`'s options (`accept`,
+`title`, `dir`, `multiple`) and gives `file-pick`'s answer: a list of `{handle name size type}`,
+empty when the user cancelled. The program gets a handle, never a path (§10.8). It differs from
+`file-pick` in where it looks:
+- **A local document** lists the disk, from `dir` (default: the working folder). Unlike
+  `file-pick`, it never shows the system's dialog, so it looks and behaves the same in every
+  backend.
+- **A sandboxed document** (a `file:` or `remote:` principal granted the verb, ARIADNE_SHELL.md
+  4.12) lists only its own files (`sandbox_files_root`): no `..` above them, and a name or path
+  typed that lands outside is refused (`That is outside this document's files`). One with no
+  files of its own gets an error.
+- **In a browser page** (arigl-web, `ari.html`): the page's private files, the browser's origin
+  private file system (OPFS), in place of a disk. These are the files the user brought in before.
+  A **From this computer...** button opens the page's file picker, and the file chosen there is
+  kept among the private files, so it is still listed after a reload, and is the answer. A
+  browser that cannot write them (no `createWritable`) answers with the picked file itself.
+  Without private files (node, an old browser) the listing is the build's file system, as
+  natively.
+
+The window shows the folder, a name field (type a name or a relative path, then Enter), the
+folders, then the files `accept` takes, and Open and Cancel. A `file_dialog:` widget is the same
+dialog, declared: its label is the title, with `accept:` and `dir:`. It opens while `show:` is
+true, as a message box does, and writes the picked file's handle (`""` when cancelled) to
+`bind:` before `on:` runs. `(file-info H)` gives the file's name and size.
+
+**Stacking.** A dialog opened while another is open goes over it: the one under it is drawn
+disabled until the top one is answered. A dialog is over every window of the document, a modal
+one included. A killed program closes its dialog, unanswered.
+
+`(has? "message-box")` and `(has? "file-dialog")` are true wherever the document has a backend.
+Neither verb is on the sandbox's safe list: a sandboxed document calls them only when granted by
+name. Each app keeps its own dialogs.
+
+`ariadne_dialogs_test` checks these, natively and as wasm-mt under node (where the file dialog
+lists node's disk). It covers the verbs' answers, a field editing its key, Enter and the close
+box, misused options, and a modal window blocking the others and the menu bar. It also covers the
+modal window opened last being on top, a dialog over a modal window and over another dialog, a
+sandboxed document kept to its files, and the widgets opening and closing with their keys. The
+data side is (data-open) (§5.17): the same test opens a picked volume, one whose reads answer
+later from another thread, a reload, and a document's File > Open end to end.
+`arigl_web_smoke.mjs`'s *a picked volume opens into a dataset* opens a RawIV the page's picker
+gives, on the single-threaded and the threaded pages. The browser's private files are not driven
+by a test yet: listing them and keeping a picked file there need a person at the page.
+[`open_volume.ari`](../examples/ariadne/documents/open_volume.ari) opens a volume through
+File > Open and shows it.
+
 ## 6. Composition: include / import / load
 
 Three mechanisms compose documents. They differ in **isolation**, not in how they
@@ -7308,6 +7475,8 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `contour_tiler` (`mesh/`) | a `contour_lab` node (§5.4; args `node`, default `contours`, `title`, `id` and `slices`, the slice range's slider end): the component picker, the slice range, the tiler's parameters, Tile, Stop and Load, and a progress bar naming the slice pair |
 | `tight_cocone` (`mesh/`) | no node: a point set the app holds, a dataset's geometry (args `source`, default `points`, and `item`, default `geometry`), and Tight Cocone's surface through it ([`tight_cocone.h`](../inc/cvc/geometry/tight_cocone.h), VolumeRover's TightCocone). Run starts `cocone.tight-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `tight_cocone`; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(tight-cocone-step JOB RESULT)` from `on_tick`: it seeds the parameters, and once a run is done puts its surface in the dataset RESULT (arg `result`, default the source) as the output `surface` (`data-put`, §5.17), its counts under `<job>.info.*`; a node with `source: { data: <result>, item: surface }` draws it. `examples/ariadne/documents/tight_cocone_lab.ari` is the demo |
 | `molecule_view` (`mol/`) | a `molecule` node (§5.4; args `node`, default `molecule`, `title`, `id` and `pick`, an `input: pick` viewport's key, default `molecule_pick`): the entry and its counts, the build's progress, style, colouring, which atoms, the sizes the style uses, a row per chain to show or hide it, and the atom a pick landed on. It loads no file; `examples/ariadne/documents/molecule_view.ari` is the demo (1GRL and 4HVP) |
+| `pocket_tunnel` (`cvc://components/mesh/pocket_tunnel.ari`) | no node: a surface the app holds, a dataset's geometry (args `source`, default `surface`, and `item`, default `geometry`; only its points are read), and its pockets, tunnels and voids ([`pocket_tunnel.h`](../inc/cvc/geometry/pocket_tunnel.h), VolumeRover's and TexMol's PocketTunnel). Run starts `pocket-tunnel.compute-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `pocket_tunnel`), shown in PP1's generated panel (§7.5 of the apps roadmap; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(pocket-tunnel-step JOB RESULT)` from `on_tick`: once a run is done it puts the shown features' facets, in the legacy colours, in the dataset RESULT (arg `result`, default the source) as the output `pockets`, and the counts and each shown feature's mouths and volume under `<job>.info.*`. `examples/ariadne/documents/protein_features_lab.ari` is the demo |
+| `secondary_structures` (`cvc://components/mesh/secondary_structures.ari`) | no node: a surface the app holds (a map's isosurface, in Å for a molecule; args `source`, default `surface`, and `item`, default `geometry`), and its helices and sheets ([`secondary_structures.h`](../inc/cvc/geometry/secondary_structures.h), VolumeRover's and TexMol's SecondaryStructures). Run starts `secondary-structures.compute-start` on it; Select runs `secondary-structures.select-start` on the skeleton the last run kept, with the helix and sheet parameters as they are now (keys under `<job>.select`). The parameters are at `<job>.params.*` (arg `job`, default `secondary_structures`) in PP1's generated panel. Call `(secondary-structures-step JOB RESULT)` from `on_tick`: it puts a finished run's or Select's helices (cylinders), sheets (polygons) and skeleton (lines) in the dataset RESULT as the outputs `helices`, `sheets` and `skeleton`, and the counts, the helices' lengths and the sheets' areas under `<job>.info.*`. `examples/ariadne/documents/protein_features_lab.ari` is the demo |
 | `scene_view` | a window holding a view of the scene (the `viewport` widget, §5.18), from a camera of its own or a named one (args `view`, `scene`, `show`, `hide`, `mode`, `camera`, `chrome`, `shadows`, `caption`, `width`, `height`, `title`, `id`) |
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
 | `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
@@ -7728,7 +7897,10 @@ value split at spaces (and, for
 A mounted document's `(app-close)`, `(app-focus)` and `(app-signal)` raise a `PermissionError`.
 Its `(app-open)` and `(app-info)` ask its shell, under `request.open` (without it, a
 `PermissionError` naming the token), and park the program until the shell knows what the URI
-names:
+names. The token holds only where there is a `mounts:` slot around the document to open one in:
+a part an application loads and grants it to (nicotina's `nicotina.ari`, from `main.ari`) holds it
+in a shell, and not when the application runs on its own, where `(has? "request.open")` is
+false:
 
 ```
 (app-open URI [OPTS])  open URI as the shell's own application, beside this one: an entry in the
@@ -7802,9 +7974,24 @@ processes.max    the most such processes at once (16); past it, a document is re
   500 ms later. When the shell exits, however it exits, its processes die with it.
 - **Its output.** The process's stdout and stderr go to its own log in the shell, at most 100 lines
   a second. They never reach the terminal, so `ari`'s screen stays whole.
+- **Its state** (SH17b). The process holds a replica of the application's state, rooted where the
+  shell's is (`<slot's scope>.includes.<as>`): the shell sends it the subtree as it opens, then
+  each write the shell makes there. What the process writes comes back through the shell's write
+  gate, which takes a write only under the application's own subtree, never to a key the shell
+  owns there (`tree.*`, `ariadne.*`, `args`, `argv`, and while a world runs `scene.world`,
+  `physics`, `vehicles`, `entities` and `spawns`), never a delegation, a flag or a comment, a value
+  of at most 1 MiB of a plain type, within the application's memory cap, and through a settings
+  hole only when `access.settings` grants the setting read-write. A refused write is counted and
+  posted once (*&lt;name&gt;: it was refused &lt;why&gt; (&lt;key&gt;)*); one under its subtree is
+  answered with the key's value as the shell has it, and one outside it with nothing. Past 10,000
+  writes the shell has not yet applied, the application stops, with the reason.
+- **Without sandbox processes.** A libcvc built without protobuf has no `ari-sandbox`
+  (`CVC_SANDBOX_PROCESSES`): its shell runs such a document in its own process, under the sandbox
+  above, and the entry's `badge` says *not isolated*.
 - In this phase the process is not yet confined by the OS (SH17e), and the document's programs
-  still run in the shell's process (SH17c moves them). What it gives today is the process's life:
-  start, Hello, ping, close, crash and hang detection, and the limit.
+  still run in the shell's process (SH17c moves them). What it gives today is the process's life
+  (start, Hello, ping, close, crash and hang detection, the limit) and the application's state
+  across its pipe.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one
@@ -8412,6 +8599,14 @@ general flags every runtime shares, parsed by
 [`host_cli.h`](../inc/cvc/ariadne/host_cli.h). Whatever follows the document is the
 document's (§5.6): `ari run doc.ari --help` prints the document's own usage. A general
 flag written after the document goes to the document, and `ari` points that out.
+
+`ari snapshot --click TEXT` (repeatable) clicks, after the frames, where each TEXT is drawn, in
+order: the left button pressed and released on its second cell, as a terminal reports a click, so
+the document takes it as the user's own input (a link's `on_link:`, a button's `on:`, and so a
+`request.open`, §6.8). It then draws a few frames and, with the network on, waits as `snapshot`
+does, before the next. A TEXT that no frame shows within `--settle` seconds fails the snapshot
+(exit 1, after the last frame). The column is counted in characters, so a wide glyph before TEXT
+on its row moves the click.
 
 Three of the general flags are for pictures. `--graphics auto|kitty|sixel|iterm|color|mono` sets
 how images draw (see *Pixel graphics* in §4), and `--image NAME=FILE` publishes a picture
@@ -9863,9 +10058,12 @@ arigl run --net-allow https://tx.wtf --credential-store nicotina share/nicotina/
 
 The flags hold for `run`, `snapshot`, `check` and `info` alike. With the network on, `ari
 snapshot` and `arigl snapshot` (in a window or with `--terminal`) keep running after their
-frames until the document is idle, no request in flight and no program step waiting (a program
-parsing one reply before it sends the next is not idle), for three steps running, at most 10 s
-(`--settle S` sets another limit, for a slow server or a slow build).
+frames until the document is idle, no request in flight, no program step waiting (a program
+parsing one reply before it sends the next is not idle) and no dataset loading (`data:`, its own
+or a mounted document's: `DataStore::loading`), for three steps running, at most 10 s
+(`--settle S` sets another limit, for a slow server or a slow build). A frame can start work of
+its own (a `mounts:` entry opens, a request to open a document is answered, and what opens loads
+its datasets and runs its `init:`), so the wait goes on after a frame that left work behind.
 So one frame shows what a document that signs in and fetches brought back, and CI can render it
 against a local test server. `ari snapshot` prints the programs' warnings after the frame, as
 `arigl snapshot` does.
@@ -10114,6 +10312,15 @@ A host of its own turns the network on with `AppRuntime::enable_net(NetHostConfi
 `AriRuntime::enable_net`, before `load()`; the runtime turns it off again when it is
 destroyed. `register_net_intrinsics(app)` alone still registers unchecked verbs with no
 credentials, for an embedding program that vouches for its documents.
+
+**Which certificates https trusts.** Natively, the system's: the CA bundle libcurl was built with,
+and on Windows the system's certificate store. A host or a test whose servers have a certificate
+of their own gives the app a client that trusts its authority instead, with
+`cvc::net::set_http_client(app, cvc::net::make_http_client({ca_pem}))`
+([`http_client.h`](../inc/cvc/net/http_client.h), `HttpClientOptions`): those PEM certificates
+alone, for that app alone; another app's client is not touched. `shell_remote_golden` serves
+https this way from a localhost server whose certificate the test makes as it runs. In a
+browser the browser decides, and `make_http_client` with certificates returns null.
 
 ### 10.4 JSON replies
 
@@ -10514,6 +10721,11 @@ pick and send a file in tmux.
 The other way, `(save-url URL)` saves what a URL names to a file the user keeps, as a picture's
 context menu does (§5.29).
 
+`(file-dialog [OPTS])` takes the same options and gives the same answer, from the Runtime's own
+file dialog in every backend (never the system's): a listing within the document's file access,
+and in a browser page the page's private files with its picker (§5.32). `(data-open NAME H)`
+reads the file a handle names into a dataset (§5.17).
+
 ---
 
 ### 10.5 WebSockets
@@ -10862,6 +11074,17 @@ that directory as the `ari-golden-<OS>-<lane>` artifact.
    lines, a volume) checked so far has needed one. The eight documents added from 2026-11-20 to
    11-24 merged without one, so master's macOS package lanes, and those of the v4.0.3 to v4.0.8
    tags, failed on them.
+
+`cvcgl_shell_remote_golden` ([`cvcgl_shell_remote_golden.cpp`](../src/cvcGL/test/cvcgl_shell_remote_golden.cpp))
+is one more golden with the same setup and tolerance, for a picture no `.ari` alone can make:
+the real shell opens a signed archive from a localhost https server when the test clicks a link
+in a feed with ImGui's pointer (ARIADNE_SHELL.md 4.12, SH15), and the opened application's
+scene window is compared with `golden/shell_remote.png`, its work area only (its title carries
+the server's port). It writes its `.actual` and `.diff` PNGs beside this test's, and refuses to
+write a reference golden from anything but llvmpipe; `CVC_GOLDEN_VARIANT` works as here. macOS
+compares with `golden/shell_remote.macos.png`, the package-macos jobs' own render (Apple Software
+Renderer, 2026-12-02): against the llvmpipe golden it had 139 pixels beyond 40, all on the
+silhouettes of the sun and the planets.
 
 The test skips in a build without ImGui (`CVC_ENABLE_IMGUI`) or the YAML loader, without a GL
 that rasterises, or where ImGui's GL backend cannot start on VTK's context (VTK's EGL fallback

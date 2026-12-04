@@ -52,7 +52,9 @@ as ariadne applications and component collections".
   - P11's docs are transfix/libcvc#1604. Its last item, retiring the legacy libraries from
     volrover, moves here (§5.4).
 - TexMol: M0 part 1 (`cvc::mol`, #1427), T1 part 1 (`cvc::mol::blur`, #1428) and T5 (PocketTunnel
-  and SecondaryStructures, #1439 and #1440) are on master. So is the skeleton of PDB 1GRL (#1430).
+  and SecondaryStructures, #1439 and #1440) are on master, and T5b gives them their CLI, pycvc,
+  intrinsics, `mesh_lab` requests and components (#1691). So is the skeleton of PDB 1GRL
+  (#1430).
   Everything else in that plan's §8 is not started.
 
 **What is left of VolumeRover** (§2). Every menu item of VolumeRover2 was checked against libcvc.
@@ -70,7 +72,7 @@ as ariadne applications and component collections".
 - Left behind: ContourFilter, SweetLBIE, the multi-tile server, the ray tracer and SegServ (§2.3).
 
 **What is left of TexMol** (§3): M0 part 2 with the molecular scene nodes, T1 part 2, T2 (whose
-HLevelSet is the same port as VolumeRover's HLS surface), T3, T4, T5's CLI, pycvc and intrinsics,
+HLevelSet is the same port as VolumeRover's HLS surface), T3, T4,
 T6, J0, R1–R3, F0–F4 and C1, as that plan has them.
 
 **The apps** (§4–§6).
@@ -446,7 +448,7 @@ The TexMol plan's §8 stands; this table is its status on 2026-11-27.
 | T2 SES and pockets | Not started | HLevelSet is V4 here, ported once; Pocket on `cvc::sdf` and `cvc::iso` |
 | T3 docking analysis | Not started | InterfaceStats, MolecularCharacteristics, the shared `cvc::mol` filters (needs T0's rulings) |
 | T4 docking inputs and results | Not started | F2DockClient's parameter structs, `.inp` writers and `.out` parser |
-| T5 tunnels and secondary structure | Cores built (#1439, #1440) | The CLI, pycvc, DSL intrinsics and a `mesh_lab` request for both, and their components (`mesh/pocket_tunnel.ari`, `mesh/secondary_structures.ari`) |
+| T5 tunnels and secondary structure | Cores built (#1439, #1440). T5b built (#1691): `cvc pockets` and `cvc secondary`, `pycvc.pocket_tunnel` and `find_secondary_structures` / `select_secondary_structures`, `pocket-tunnel.compute` and `secondary-structures.compute` / `.select`, mesh_lab's `pocket_tunnel` and `secondary_structures` requests, the components `mesh/pocket_tunnel.ari` and `mesh/secondary_structures.ari`, and the 1GRL demo `protein_features_lab.ari` with its golden | The golden's PNG from CI's first run |
 | T6 small pieces | Not started | Curvatures, ColorSurfaceByFunction, the DX volume reader |
 | J0, J1 jobs | Not started | `cvc::jobs`, then the server fronts and `jobs.ari` (the job panel, §7.5) |
 | R1–R3, C1 rooms | Not started | Many rooms, room features, science scenes, cyprty's rooms |
@@ -670,7 +672,9 @@ also need, using cyconv's SDK numbers:
 - **SDK-7:** `tree` and `table`, with selection bound to state. The data browser and the dev tools
   are built on them.
 - **SDK-4:** `file_dialog` (a native listing within the document's access; the browser's file picker
-  and OPFS), `message_box` and modal windows.
+  and OPFS), `message_box` and modal windows. *Built* with §7.4's verb: `window: modal:`,
+  `message_box:` and `(message-box)`, `file_dialog:` and `(file-dialog)`, in every backend
+  (ARIADNE.md §5.32).
 - **SDK-3:** a toolbar, a status bar, menu shortcuts and icons.
 - **SDK-5:** `input_float` with step, decimals and suffix, and an editable `combo`.
 - **SDK-8, SDK-9:** state and exec introspection for the dev tools.
@@ -689,6 +693,12 @@ file through the app's handlers (volume, geometry, contour, molecule), and puts 
 state tree as a dataset, where the data browser lists it. `data-put` (#1446) does the state-tree
 half today. What is new is a verb that reads a path the user picked into a dataset, natively and
 in the browser (OPFS or an upload), within the document's file access.
+
+*Built:* `(data-open NAME FILE [AS])` (ARIADNE.md §5.17) reads a file `(file-dialog)` or
+`(file-pick)` handed the program as a handle, through the app's decoders, into `data.NAME`; its
+`uri` names the handle, never a path.
+[`open_volume.ari`](../../examples/ariadne/documents/open_volume.ari) is File > Open for a volume. Left: Save through a dialog (a handle to write to), and U6's folder
+picker.
 
 ### 7.5 Parameter panels from parameter tables
 
@@ -771,7 +781,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | CC1 Collections | S–M | §4.2: `volume/`, `mesh/` and `dev/` with forwarders at the old paths, per-collection `INDEX.ari`, the recursive test and globs, the resolver's containment check | — |
 | PP1 Parameter panels | S–M | §7.5's generator, with a test that every port's table yields a panel that loads clean. *Built:* transfix/libcvc#1620, 24 panels in `cvc://components/params/` | — |
 | SDK-7 | L | `tree`, `table`, selection bound to state, in ImGui, FTXUI and tvision | — |
-| SDK-4 + open | M | `file_dialog`, `message_box`, modal windows, §7.4's open verb | — |
+| SDK-4 + open | M | `file_dialog`, `message_box`, modal windows, §7.4's open verb. *Built* (ARIADNE.md §5.32, §5.17) | — |
 | SDK-3, SDK-5 | M | Toolbar, status bar, shortcuts, icons; `input_float`, editable `combo` | — |
 | DT1 Dev tools | M | §7.3's state inspector and exec console in `dev/` | SDK-7, SDK-8, SDK-9 |
 | V0 Filter jobs | S | §2.4; merged in #1621 | — |
@@ -788,7 +798,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | V11a PEDetection feasibility | M | §2.4: the legacy build, runs on five FUMPE cases, a report (done: [PEDETECTION-FEASIBILITY.md](PEDETECTION-FEASIBILITY.md)); the DICOM and `.mat` readers and the per-case FUMPE data packages | — |
 | V11b EM material classification | M | §2.4: a data-driven EM classifier job (Joe 2026-11-28: "Stop, but do V11b") | V11a |
 | V11c–V11d PEDetection | — | stopped (Joe 2026-11-28) | — |
-| T5b | S | T5's CLI, pycvc, intrinsics, `mesh_lab` request and components | CC1 |
+| T5b | S | T5's CLI, pycvc, intrinsics, `mesh_lab` request and components; built in #1691 | CC1 |
 | M0b | L | M0 part 2 with the molecular scene nodes | — |
 | T1b | M–L | T1 part 2 | — |
 | T2–T4, T6, J0, R, F, C | | As the TexMol plan's §8, each ending in its `mol/` component | As there |

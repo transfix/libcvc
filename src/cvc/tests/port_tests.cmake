@@ -19,7 +19,9 @@ set(CVC_PORT_TESTS
   skeleton_test
   skeleton_intrinsics_test
   pocket_tunnel_test
+  pocket_tunnel_intrinsics_test
   secondary_structures_test
+  secondary_structures_intrinsics_test
   tight_cocone_test
   tight_cocone_intrinsics_test
   contour_stack_test
@@ -49,6 +51,7 @@ set(CVC_PORT_TESTS
   volume_material_classes_test
   volume_grid_contours_test
   volume_grid_contour_intrinsics_test
+  ariadne_dialogs_test
 )
 
 # One port test: cvc and googletest, and under Emscripten what node needs to run it (as
@@ -79,13 +82,20 @@ target_link_libraries(tet_complex_test PRIVATE cvc_permissive_geometry)
 target_compile_definitions(skeleton_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 
-# pocket_tunnel_test compares the PocketTunnel port with the legacy library's goldens the same way.
+# pocket_tunnel_test compares the PocketTunnel port with the legacy library's goldens the same way,
+# and pocket_tunnel_intrinsics_test reads their inputs and loads the pocket_tunnel component from the
+# source tree.
 target_compile_definitions(pocket_tunnel_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(pocket_tunnel_intrinsics_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 
 # secondary_structures_test compares the SecondaryStructures port with the legacy library's goldens
-# the same way.
+# the same way, and secondary_structures_intrinsics_test reads their inputs and loads the
+# secondary_structures component from the source tree.
 target_compile_definitions(secondary_structures_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(secondary_structures_intrinsics_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 
 # tight_cocone_test compares the TightCocone port with the legacy library's goldens the same way, and

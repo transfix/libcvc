@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cvc/ariadne/bind.h>
-#include <cvc/ariadne/data.h> // source: { data } — a dataset of the document's data: block
+#include <cvc/ariadne/data.h>    // source: { data } — a dataset of the document's data: block
 #include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a sandboxed SDF's bunny is no file
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_animation.h>
@@ -37,6 +37,7 @@
 #include <cvc/gl/VolSliceNode.h>
 #include <cvc/gl/VolumeNode.h>
 #include <cvc/gl/ariadne/entity_view.h> // the world's vehicles at scale (FL2)
+#include <cvc/gl/ariadne/mesh_nodes.h>  // molecule_mesh: a molecule file's surface (mesh generator)
 #include <cvc/gl/ariadne/node_data.h>   // a node's data on the state tree, followed
 #include <cvc/gl/ariadne/scene_labels.h>
 #include <cvc/gl/ariadne/scene_realize.h>
@@ -1782,7 +1783,21 @@ void register_mesh_data_generator(cvc::app &app) {
     if (triangles < 0)
       throw std::runtime_error("generate: mesh: triangles " + std::to_string(triangles) +
                                " is negative");
-    cvc::geometry g = cvc::read_geometry(d.app, mesh);
+    // A molecule file: its blur map's isosurface, as mesh_lab makes it (TexMol's defaults).
+    cvc::geometry g;
+    if (is_molecule_path(d.app, mesh)) {
+      molecule_surface_spec ms;
+      ms.blobbiness = j.get<double>("blobbiness", ms.blobbiness);
+      ms.resolution = j.get<double>("resolution", ms.resolution);
+      ms.isovalue = j.get<double>("isovalue", ms.isovalue);
+      ms.hydrogens = j.get<std::string>("hydrogens", "false") == "true" ||
+                     j.get<std::string>("hydrogens", "0") == "1";
+      if (!(ms.resolution > 0.0))
+        throw std::runtime_error("generate: mesh: resolution must be positive");
+      g = molecule_mesh(d.app, mesh, ms);
+    } else {
+      g = cvc::read_geometry(d.app, mesh);
+    }
     if (triangles > 0 && g.const_tris().size() > std::size_t(triangles)) {
       cvc::simplify_params sp;
       sp.target_tris = std::uint64_t(triangles);
@@ -2805,7 +2820,10 @@ cvc::world_clock::step_result tick_scene(RealizedScene &realized, vtkRenderer *r
       cvc::gl::physics_scene_binding &view = *realized.physics_binding;
       if (realized.world_worker) {
         // D3: the worker steps it (and captures its poses); this thread publishes what it ran,
-        // under the frame's lock (AriRuntime::frame), with the world's syncs.
+        // under the frame's lock (AriRuntime::frame), with the world's syncs. On the frame's thread
+        // (OW7e) the holon takes here the steps follow() would.
+        if (!realized.world_worker->threaded())
+          realized.world_worker->catch_up();
         if (const std::string failed = realized.world_worker->error(); !failed.empty())
           throw std::runtime_error(failed);
         realized.world->publish_due();

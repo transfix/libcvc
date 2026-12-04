@@ -11,11 +11,14 @@
 #include <cvc/ariadne/backend.h>  // cvc::ariadne::Backend (set_backend)
 #include <cvc/ariadne/bind.h>     // resolve_bind / read_or_seed / write
 #include <cvc/ariadne/doc_args.h> // the document's command line
+#include <cvc/ariadne/files.h>    // (data-open): the files the app's programs picked
 #include <cvc/ariadne/grants.h>   // ARIADNE_SHELL.md 4.5 grant tokens in requires:
 #include <cvc/ariadne/loader.h>   // load_file / LoadResult / ChannelDecl / sources_changed
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene, realized here
 #include <cvc/ariadne/oidc_host.h>
+#include <cvc/ariadne/principal.h> // (data-open): a sandboxed caller's principal
 #include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
+#include <cvc/ariadne/sandbox.h>  // (data-open): the formats a sandboxed caller may open
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
@@ -202,6 +205,10 @@ bool AppRuntime::idle() const {
   for (const Runtime::MountState &m : rt_.mounts())
     if (m.fetching)
       return false;
+  // A dataset loading (data:, its own or a mounted document's): its status changes when it lands,
+  // as a reply's would (SH15: a snapshot shows an opened archive's dataset loaded).
+  if (data_ && data_->loading())
+    return false;
   return app_.exec_async_host().in_flight() == 0 &&
          app_.exec_scheduler().async_calls_in_flight() == 0 &&
          !app_.exec_scheduler().has_runnable() && !rt_.media_busy() && !oidc_busy(app_);
@@ -227,10 +234,13 @@ void AppRuntime::settle_and_render(const std::function<void()> &step,
                                    const std::function<void()> &render, double max_seconds) {
   using clock = std::chrono::steady_clock;
   const auto deadline = clock::now() + std::chrono::duration<double>(max_seconds);
+  // A frame can start work of its own: the mounts open, and the requests to open a document are
+  // answered, as it is drawn (ARIADNE_SHELL.md 4.12), and what opens then loads its datasets and
+  // runs its init:. So it goes on while the frame it drew left work behind, not only pictures.
   do {
     settle(step, std::max(0.0, std::chrono::duration<double>(deadline - clock::now()).count()));
     render();
-  } while (rt_.media_stale() && clock::now() < deadline);
+  } while ((rt_.media_stale() || !idle()) && clock::now() < deadline);
 }
 
 std::string AppRuntime::enable_net(const NetHostConfig &config) {
@@ -342,6 +352,12 @@ void AppRuntime::set_host_keys(std::vector<KeyBinding> keys) {
 void AppRuntime::set_host_mouse(MouseControls mouse) {
   hostMouse_ = std::move(mouse);
   keysWindow_ = true;
+}
+
+void AppRuntime::set_host_walk_controls(std::vector<KeyBinding> keys, MouseControls mouse) {
+  hostWalkKeys_ = std::move(keys);
+  hostWalkMouse_ = std::move(mouse);
+  hostWalk_ = true;
 }
 
 void AppRuntime::set_host_windows(std::vector<Widget> windows) {
@@ -483,6 +499,17 @@ void AppRuntime::seed_keys(const std::vector<KeyBinding> &own, bool new_document
 
 void AppRuntime::add_keys(Widget &root, std::vector<KeyBinding> keys) {
   keys.insert(keys.end(), hostKeys_.begin(), hostKeys_.end());
+  // A world to walk in: the avatar's keys after the host's, seeded as the host's are.
+  const bool walk = hostWalk_ && avatarRules_;
+  if (walk)
+    for (const KeyBinding &b : hostWalkKeys_) {
+      if (!b.keys.empty())
+        read_or_seed<std::string>(app_, resolve_bind(prefix_, key_binding_path(b)),
+                                  join_keys(b.keys));
+      if (!b.pad_path.empty() && !b.pad.empty())
+        read_or_seed<std::string>(app_, resolve_bind(prefix_, b.pad_path), join_keys(b.pad));
+      keys.push_back(b);
+    }
   write<std::string>(app_, resolve_bind(prefix_, kKeyCapture), ""); // no Change waiting
   for (const KeyBinding &b : keys) { // shown from the first frame; the runtime keeps it after
     write<std::string>(app_, resolve_bind(prefix_, key_shown_path(b)),
@@ -493,7 +520,7 @@ void AppRuntime::add_keys(Widget &root, std::vector<KeyBinding> keys) {
   }
   if (keysWindow_ || !keys.empty()) {
     read_or_seed<int>(app_, resolve_bind(prefix_, kKeysWindowOpen), 0); // closed until asked for
-    root.children.push_back(keys_window(keys, hostMouse_));
+    root.children.push_back(keys_window(keys, walk ? hostWalkMouse_ : hostMouse_));
   }
   rt_.set_key_bindings(std::move(keys));
   add_ui_size(root);
@@ -886,6 +913,53 @@ void AppRuntime::ensure_intrinsics() {
                 spec.path = text(a, 3, "data-load");
               spec.base = doc_dir;
               return se::value_t(live("data-load")->bind(prefix, spec));
+            });
+        // (data-open NAME FILE [AS]): data.NAME points at a request for a file the user picked
+        // ((file-dialog) or (file-pick): its handle, or the dict they return), which is read and
+        // decoded as a fetched file is (AS, else by its name), so a volume, a mesh, contours or a
+        // molecule lands on the state tree as a dataset. Its uri names the handle and the file's
+        // name, never a path. A sandboxed caller (one granted the verb) opens only the formats on
+        // the sandbox's list, checked again once the file is read. Returns the store path.
+        se::builtins::register_fn(
+            env, "data-open",
+            [app, live, text, name, prefix](std::span<const se::value_t> a) -> se::value_t {
+              if (a.size() < 2 || a.size() > 3)
+                throw se::dsl_error("TypeError", "data-open: expected NAME FILE [AS], got " +
+                                                     std::to_string(a.size()) + " args");
+              DataSpec spec;
+              spec.name = name(a, "data-open");
+              std::string handle;
+              if (const auto *h = std::get_if<std::string>(&a[1].v)) {
+                handle = *h;
+              } else if (const auto *d = std::get_if<se::dict_ptr>(&a[1].v)) {
+                for (const auto &[k, v] : **d)
+                  if (k == "handle")
+                    if (const auto *h2 = std::get_if<std::string>(&v.v))
+                      handle = *h2;
+              } else {
+                throw se::dsl_error("TypeError",
+                                    "data-open: FILE is a handle or the dict file-dialog returns, "
+                                    "not " +
+                                        a[1].type_name());
+              }
+              const std::shared_ptr<FileSource> file = picked_files(*app).find(handle);
+              if (!file)
+                throw se::dsl_error("ValueError",
+                                    "data-open: '" + handle +
+                                        "' is no file this app holds (a handle file-dialog or "
+                                        "file-pick returned, not forgotten since)");
+              const std::string number = handle.rfind("file:", 0) == 0 ? handle.substr(5) : handle;
+              spec.uri = "picked:" + number + "/" + file->name();
+              spec.file = file;
+              if (a.size() > 2)
+                spec.as = text(a, 2, "data-open");
+              const ScopePrincipal who = scope_principal(*app, prefix);
+              if (!who.local()) {
+                spec.sandbox = who.principal;
+                if (std::string why = sandbox_format_refusal(file->name(), spec.as); !why.empty())
+                  throw se::dsl_error("PermissionError", "data-open: " + why);
+              }
+              return se::value_t(live("data-open")->bind(prefix, spec));
             });
         se::builtins::register_fn(
             env, "data-generate",
@@ -1519,8 +1593,16 @@ MountResult AppRuntime::load_mount_checked(const MountRequest &rq) {
   // Its scene (ARIADNE_SHELL.md 4.3): a host that draws no scene refuses a document with one,
   // naming gl.scene, as a static load of it would warn that the scene is ignored. So does a host
   // whose adapter draws only its document's own scene (arigl --terminal: SceneAdapter::
-  // draws_mounts).
-  if (r.has_scene && !(rt_.has("gl.scene") && rt_.mount_scenes())) {
+  // draws_mounts). Unless it lists gl.scene as optional (4.12, SH15): it said it works without its
+  // scene, so it opens without it, its scene window hidden, as a load: with a scene runs on such a
+  // host (sync_mount_scenes warns).
+  const auto scene_optional = [&] {
+    for (const HostRequirement &req : r.wrapper.requirements)
+      if (req.name == "gl.scene" && req.optional)
+        return true;
+    return false;
+  };
+  if (r.has_scene && !(rt_.has("gl.scene") && rt_.mount_scenes()) && !scene_optional()) {
     const std::string prefix = "this host does not provide what it requires: ";
     const std::string what = rt_.has("gl.scene")
                                  ? "a mounted scene (its scene:; this host draws only its own)"
@@ -1667,8 +1749,21 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
   restartsKey_.clear();
   pausedKey_.clear();
   // The world: block's vehicles go to the scene, whose world runtime spawns them (a relay reads
-  // the rest of the block itself).
+  // the rest of the block itself). A block with avatars: is a world to walk in: its rules are kept
+  // for a host that walks its user there (avatar_rules).
+  avatarRules_.reset();
   if (const Value *world = find_world_block(lr)) {
+    const bool avatars =
+        world->is_map() && std::any_of(world->entries.begin(), world->entries.end(),
+                                       [](const auto &e) { return e.first == "avatars"; });
+    if (avatars) {
+      world_rules rules;
+      std::vector<std::string> warns;
+      if (std::string e = world_rules_from(lr.scene, world, rules, &warns); !e.empty())
+        lr.warnings.push_back("ari: the world's avatars: " + e);
+      else
+        avatarRules_ = std::make_shared<const world_rules>(std::move(rules));
+    }
     world_rules rules = default_world_rules();
     std::vector<std::string> warns;
     if (std::string e = parse_world_block(*world, rules, &warns); !e.empty()) {

@@ -37,6 +37,7 @@
 #include <cvc/core/process.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/value_cbor.h>
+#include <cvc/state/state_transport_pipe.h>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <map>
@@ -288,41 +289,52 @@ std::map<std::string, std::string> static_closure(const std::filesystem::path &e
 // ---- the wire ----------------------------------------------------------------------------
 
 TEST(AriSandboxWire, FramesCrossWholeAndInPieces) {
-  const se::value_t hello = se::make_dict({{"k", se::value_t("hello")},
-                                           {"protocol", se::value_t(std::int64_t{1})},
-                                           {"x", se::value_t("y")}});
-  const std::string one = ca::encode_sandbox_frame(hello);
-  const std::string two = ca::encode_sandbox_frame(msg("ping"));
+  cvc::state_pipe_frame hello;
+  hello.kind = 1;
+  hello.hello.node_id = "sandbox_1";
+  hello.hello.sandbox = true;
+  hello.hello.protocol = 1;
+  hello.hello.app = "x";
+  cvc::state_pipe_frame ping;
+  ping.kind = 10;
+  ping.seq = 7;
+  const std::string one = ca::frame_sandbox_body(cvc::encode_state_pipe_frame(hello));
+  const std::string two = ca::frame_sandbox_body(cvc::encode_state_pipe_frame(ping));
   ASSERT_GE(one.size(), 4u);
   std::string buf;
-  std::vector<se::value_t> out;
+  std::vector<std::string> out;
   const std::string both = one + two;
   for (char c : both) { // a byte at a time: nothing until a frame is whole
     buf.push_back(c);
-    ca::take_sandbox_frames(buf, out);
+    ca::take_sandbox_bodies(buf, out);
   }
   ASSERT_EQ(out.size(), 2u);
   EXPECT_TRUE(buf.empty());
-  EXPECT_EQ(ca::sandbox_kind(out[0]), "hello");
-  EXPECT_EQ(ca::sandbox_kind(out[1]), "ping");
-  EXPECT_EQ(std::get<std::string>(ca::sandbox_field(out[0], "x").v), "y");
+  cvc::state_pipe_frame a, b;
+  ASSERT_TRUE(cvc::decode_state_pipe_frame(out[0], a, nullptr));
+  ASSERT_TRUE(cvc::decode_state_pipe_frame(out[1], b, nullptr));
+  EXPECT_EQ(a.kind, 1);
+  EXPECT_TRUE(a.hello.sandbox);
+  EXPECT_EQ(a.hello.app, "x");
+  EXPECT_EQ(a.hello.node_id, "sandbox_1");
+  EXPECT_EQ(b.kind, 10);
+  EXPECT_EQ(b.seq, 7u);
 }
 
-TEST(AriSandboxWire, AFrameLargerThan4MiBOrWithNoKindIsRefused) {
+TEST(AriSandboxWire, AFrameLargerThan4MiBOrAControlMessageWithNoKindIsRefused) {
   std::string big = {'\x01', '\x00', '\x40', '\x00'}; // 4 MiB + 1, refused from its length alone
-  std::vector<se::value_t> out;
-  EXPECT_THROW(ca::take_sandbox_frames(big, out), std::runtime_error);
-  std::string kindless = ca::encode_sandbox_frame(se::make_dict({{"x", se::value_t("y")}}));
-  EXPECT_THROW(ca::take_sandbox_frames(kindless, out), std::runtime_error);
-  std::string text = ca::encode_sandbox_frame(se::value_t("hello"));
-  EXPECT_THROW(ca::take_sandbox_frames(text, out), std::runtime_error);
-  EXPECT_THROW(ca::encode_sandbox_frame(se::make_dict(
-                   {{"k", se::value_t("x")}, {"pad", se::make_bytes(std::string(4u << 20, 'p'))}})),
-               std::length_error);
+  std::vector<std::string> out;
+  EXPECT_THROW(ca::take_sandbox_bodies(big, out), std::runtime_error);
+  EXPECT_THROW(ca::decode_sandbox_control(
+                   ca::encode_sandbox_control(se::make_dict({{"x", se::value_t("y")}}))),
+               std::runtime_error);
+  EXPECT_THROW(ca::decode_sandbox_control(ca::encode_sandbox_control(se::value_t("hello"))),
+               std::runtime_error);
+  EXPECT_THROW(ca::frame_sandbox_body(std::string((4u << 20) + 1, 'p')), std::length_error);
 }
 
-// 4.10's framing is apart from the body codec, so SH17b can put Frame bodies in the same framing;
-// the codec decodes strictly, naming what it refuses.
+// 4.10's framing is apart from the Frame inside it; a control message's CBOR decodes strictly,
+// naming what it refuses.
 TEST(AriSandboxWire, TheFramingIsApartFromTheBodyCodec) {
   const std::string framed = ca::frame_sandbox_body("abc");
   ASSERT_EQ(framed.size(), 7u);
@@ -334,70 +346,132 @@ TEST(AriSandboxWire, TheFramingIsApartFromTheBodyCodec) {
   EXPECT_EQ(bodies[0], "abc");
   EXPECT_EQ(bodies[1], std::string("\x00\xff", 2));
   EXPECT_TRUE(buf.empty());
-  EXPECT_EQ(ca::sandbox_kind(ca::decode_sandbox_body(ca::encode_sandbox_body(msg("pong")))),
-            "pong");
-  const auto refusal = [](const std::string &body) {
+  EXPECT_EQ(ca::sandbox_kind(ca::decode_sandbox_control(ca::encode_sandbox_control(msg("close")))),
+            "close");
+  const auto refusal = [](const std::vector<unsigned char> &body) {
     try {
-      ca::decode_sandbox_body(body);
+      ca::decode_sandbox_control(body);
     } catch (const std::runtime_error &e) {
       return std::string(e.what());
     }
     return std::string();
   };
-  EXPECT_EQ(refusal(ca::encode_sandbox_body(se::value_t("hello"))), "a frame that is not a map");
-  EXPECT_EQ(refusal(ca::encode_sandbox_body(se::make_list({msg("hello")}))),
-            "a frame that is not a map");
-  EXPECT_EQ(refusal(ca::encode_sandbox_body(se::make_dict({{"x", se::value_t("y")}}))),
-            "a frame with no kind");
-  EXPECT_TRUE(contains(refusal("abc"), "a frame that is not CBOR")) << "trailing bytes";
+  const auto bytes = [](const std::string &s) {
+    return std::vector<unsigned char>(s.begin(), s.end());
+  };
+  EXPECT_EQ(refusal(ca::encode_sandbox_control(se::value_t("hello"))),
+            "a control message that is not a map");
+  EXPECT_EQ(refusal(ca::encode_sandbox_control(se::make_list({msg("hello")}))),
+            "a control message that is not a map");
+  EXPECT_EQ(refusal(ca::encode_sandbox_control(se::make_dict({{"x", se::value_t("y")}}))),
+            "a control message with no kind");
+  EXPECT_TRUE(contains(refusal(bytes("abc")), "a control message that is not CBOR"))
+      << "trailing bytes";
   std::string deep(se::kMaxCborDepth + 6, '\x81'); // arrays of one, nested past the limit
   deep += '\xf6';
-  EXPECT_TRUE(contains(refusal(deep), "a frame that is not CBOR")) << refusal(deep);
-  for (const char *k : {"hello", "ping", "pong", "close"})
-    EXPECT_TRUE(ca::sandbox_kind_taken(k)) << k;
-  EXPECT_FALSE(ca::sandbox_kind_taken("teleport"));
-  EXPECT_FALSE(ca::sandbox_kind_taken("test.crash"));
+  EXPECT_TRUE(contains(refusal(bytes(deep)), "a control message that is not CBOR"))
+      << refusal(bytes(deep));
+  for (const char *k : {"close", "reply"})
+    EXPECT_TRUE(ca::sandbox_control_taken(k)) << k;
+  for (const char *k : {"hello", "ping", "teleport", "test.crash", "open"})
+    EXPECT_FALSE(ca::sandbox_control_taken(k)) << k;
+  // A body that is not a Frame is named.
+  cvc::state_pipe_frame f;
+  std::string why;
+  EXPECT_FALSE(cvc::decode_state_pipe_frame(std::string("\xff\xff\xff", 3), f, &why));
+  EXPECT_EQ(why, "a frame that is not a Frame");
 }
 
 // ---- the process -------------------------------------------------------------------------
 
-// 4.10: the shell takes hello, ping, pong and close from it, and answers its ping. Any other kind,
-// a body that is not a map, or a map with no kind closes the pipe: it is killed, the frame named.
-TEST(AriSandbox, AnUnlistedKindOrABodyThatIsNotAMapClosesThePipe) {
+namespace {
+// Has the child send `f` as a frame of its own making (its length `length` when given).
+bool child_sends(ca::SandboxProcess &p, const cvc::state_pipe_frame &f, long long length = -1) {
+  std::vector<std::pair<std::string, se::value_t>> fields = {
+      {"k", se::value_t("test.send")}, {"body", se::make_bytes(cvc::encode_state_pipe_frame(f))}};
+  if (length >= 0)
+    fields.emplace_back("length", se::value_t(static_cast<std::int64_t>(length)));
+  return p.send(se::make_dict(std::move(fields)));
+}
+bool child_sends_bytes(ca::SandboxProcess &p, const std::string &body) {
+  return p.send(se::make_dict({{"k", se::value_t("test.send")}, {"body", se::make_bytes(body)}}));
+}
+cvc::state_pipe_frame frame_of(int kind) {
+  cvc::state_pipe_frame f;
+  f.kind = kind;
+  return f;
+}
+cvc::state_pipe_frame control_frame(const std::string &kind, const se::value_t &payload) {
+  cvc::state_pipe_frame f;
+  f.kind = 3;
+  f.message.path = std::string(cvc::state_transport_pipe::kControlPrefix) + kind;
+  const std::vector<unsigned char> b = ca::encode_sandbox_control(payload);
+  f.message.bytes = b;
+  return f;
+}
+} // namespace
+
+// 4.10: the shell takes Hello, Ping, Pong, Mutation, Message, the snapshots and the chunks, and of
+// the control messages close and reply; it answers the child's ping. Every other Frame kind, a
+// control kind it does not take, or a body that is not a Frame closes the pipe: the child is
+// killed, the frame named.
+TEST(AriSandbox, EveryUnlistedFrameKindClosesThePipe) {
   ca::SandboxLauncher launcher(test_options());
-  const auto send = [](ca::SandboxProcess &p, se::value_t body) {
-    return p.send(se::make_dict({{"k", se::value_t("test.send")}, {"body", std::move(body)}}));
-  };
   {
     const auto p = launcher.start("listed");
     ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
-    ASSERT_TRUE(send(
-        *p, se::make_dict({{"k", se::value_t("ping")}, {"seq", se::value_t(std::int64_t{7})}})));
-    ASSERT_TRUE(send(*p, msg("close")));
+    cvc::state_pipe_frame ping = frame_of(10);
+    ping.seq = 7;
+    ASSERT_TRUE(child_sends(*p, ping));
+    ASSERT_TRUE(child_sends(*p, frame_of(11)));
+    ASSERT_TRUE(child_sends(*p, control_frame("close", msg("close"))));
     std::this_thread::sleep_for(300ms);
-    EXPECT_TRUE(p->ping(10.0)) << "its ping and its close are taken";
+    EXPECT_TRUE(p->ping(10.0)) << "its ping, its pong and its close are taken";
     EXPECT_EQ(p->state(), ca::SandboxState::running) << p->reason();
   }
   struct Case {
-    const char *app;
-    se::value_t body;
-    const char *reason;
+    std::string app;
+    std::string body;
+    std::string reason;
   };
-  const std::vector<Case> cases = {
-      {"unlisted", msg("teleport"), "killed: it sent a frame the shell does not take (teleport)"},
-      {"text", se::value_t("hello"), "killed: it sent a frame that is not a map"},
-      {"list", se::make_list({msg("hello")}), "killed: it sent a frame that is not a map"},
-      {"kindless", se::make_dict({{"x", se::value_t("y")}}),
-       "killed: it sent a frame with no kind"},
-  };
+  std::vector<Case> cases;
+  for (const auto &[kind, name] : std::vector<std::pair<int, std::string>>{
+           {8, "heartbeat"},
+           {9, "media"},
+           {12, "device proof"},
+           {13, "pose snapshot"},
+           {0, "none"},
+           {20, "none"}}) // a kind this build does not know reads as none
+    cases.push_back({"kind" + std::to_string(kind), cvc::encode_state_pipe_frame(frame_of(kind)),
+                     "killed: it sent a frame the pipe does not take (" + name + ")"});
+  cases.push_back({"garbage", std::string("\xff\xff\xff\xff", 4),
+                   "killed: it sent a frame that is not a Frame"});
+  cases.push_back({"teleport",
+                   cvc::encode_state_pipe_frame(control_frame("teleport", msg("teleport"))),
+                   "killed: it sent a control message the shell does not take (teleport)"});
+  cases.push_back({"notamap",
+                   cvc::encode_state_pipe_frame(control_frame("close", se::value_t("x"))),
+                   "killed: it sent a control message that is not a map"});
+  cases.push_back({"hello2", cvc::encode_state_pipe_frame([] {
+                     cvc::state_pipe_frame f = frame_of(1);
+                     f.hello.sandbox = true;
+                     return f;
+                   }()),
+                   "killed: it sent a second Hello"});
   for (const Case &c : cases) {
     const auto p = launcher.start(c.app);
     ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << c.app << ": " << p->reason();
-    ASSERT_TRUE(send(*p, c.body)) << c.app;
+    ASSERT_TRUE(child_sends_bytes(*p, c.body)) << c.app;
     ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0)) << c.app;
     EXPECT_EQ(p->reason(), c.reason) << c.app;
     EXPECT_FALSE(p->stopped_by_shell()) << c.app;
   }
+  // A frame longer than 4 MiB: refused from its length alone.
+  const auto p = launcher.start("long");
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  ASSERT_TRUE(child_sends(*p, frame_of(10), (4 << 20) + 1));
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_EQ(p->reason(), "killed: it sent a frame larger than 4 MiB (4194305 bytes)");
 }
 
 // It starts and answers, and at close it leaves on its own: the graceful path, strictly. Its close

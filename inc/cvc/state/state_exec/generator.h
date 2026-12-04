@@ -18,6 +18,24 @@
 
 namespace cvc::state_exec {
 
+namespace detail {
+/// `range`'s native step: the next value, the end and the step, where the snapshot codec can read
+/// them (Stage M, MC.5), so a process inside a (for x (range n) ...) can be snapshotted and goes on
+/// from where it was once restored.
+struct range_step {
+  int64_t next = 0;
+  int64_t end = 0;
+  int64_t step = 1;
+  std::optional<value_t> operator()() {
+    if ((step > 0 && next >= end) || (step < 0 && next <= end))
+      return std::nullopt;
+    value_t v(next);
+    next += step;
+    return v;
+  }
+};
+} // namespace detail
+
 /// A lazy sequence that produces values on demand.
 ///
 /// Two flavours:

@@ -27,12 +27,15 @@ namespace cvc {
 class app;
 namespace ariadne {
 class AdaptiveQuality; // scene_quality.h
+struct world_rules;    // world_rules.h
 }
 namespace gl {
 class SceneRenderer;
 class CameraController;
 class ImGuiOverlay;
+class SdlGamepad;
 namespace ariadne {
+class local_user; // local_user.h
 
 struct RealizedScene; // scene_realize.h
 class SceneViews;     // scene_views.h
@@ -132,12 +135,26 @@ public:
   // not by frame()'s dt: a host steps at a nominal rate (arigl's 1 / 120 s) that a heavy scene, or
   // a browser at 15 fps, does not keep, and the camera's speeds are per second.
   void set_fixed_clock(bool fixed);
-  // D3 (FLEETS_AND_NIGHT_ROADMAP.md): step the scene's world off the frame's thread, in a local
-  // server-role holon (cvc::ariadne::world_worker), from the next frame. frame() holds the world's
-  // lock from its start to its end, so the worker steps while the frame renders and waits. Off by
-  // default, and with the fixed clock (a capture's frames stay synchronous). A world the holon
-  // can't take (no Jolt, no threads) stays on the frame's thread, saying why once.
+  // D3 (FLEETS_AND_NIGHT_ROADMAP.md): step the scene's world off the frame's thread, from the next
+  // frame. The world is in a local server-role holon either way (cvc::ariadne::world_worker; OW7e,
+  // ARIADNE_WORLDS.md §18.11): off, the frame steps that holon where it would follow the world;
+  // on, a thread does, and frame() holds the world's lock from its start to its end, so the worker
+  // steps while the frame renders and waits. Off by default, and with the fixed clock (a capture's
+  // frames stay synchronous). A world no holon can take (no Jolt) is followed by the frame itself;
+  // a thread asked for in a build without threads leaves it on the frame's, saying why once.
   void set_world_thread(bool on);
+  // OW7f (ARIADNE_WORLDS.md §18.11): the user walking in the scene's world, a participant of its
+  // local holon (local_user.h): the movement keys walk them in Orbit, the camera follows them, and
+  // they wade and swim where the world has water. `document` (the default): when the document's
+  // world: block has avatars: (AppRuntime::avatar_rules); `always`: in any world in a holon, under
+  // the default rules where the document gives none; `never`: no user. From the next frame.
+  enum class local_walk { document, always, never };
+  void set_local_walk(local_walk walk);
+  // The user walking now, or null (none asked for, no world in a holon yet, or a relay's room).
+  const local_user *local_walker() const;
+  // The first gamepad plugged in (null: none, or the Controls window waits for a button): the
+  // walking user's too.
+  void set_gamepad(SdlGamepad *pad);
 
   // --- the parts a host composes with ---
   cvc::ariadne::AppRuntime &app_runtime(); // e.g. set_document_args before load()
@@ -170,6 +187,10 @@ private:
   std::unique_ptr<cvc::ariadne::SceneAdapter> scene_; // the GL scene seam; before app_rt_
   cvc::ariadne::AppRuntime app_rt_; // owns the neutral bundling; holds scene_.get()
   std::function<void()> inputPump_;
+  // OW7f: who walks (set_local_walk), and the default rules `always` walks under.
+  const cvc::ariadne::world_rules *walk_rules() const;
+  local_walk localWalk_ = local_walk::document;
+  mutable std::shared_ptr<const cvc::ariadne::world_rules> defaultRules_;
   bool inFrame_ = false; // inside frame() or render(): neither may be entered again
   bool fixedClock_ = false;
   double fixedSeconds_ = 0.0; // the fixed clock's reading for the next frame

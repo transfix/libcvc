@@ -41,6 +41,7 @@ namespace ariadne {
 class Backend;
 struct SandboxOptions; // sandbox_process.h (Runtime::set_sandbox_options)
 class SandboxProcess;  // sandbox_process.h (Runtime::sandbox_process)
+class SandboxReplica;  // sandbox_replica.h (Runtime::sandbox_replica)
 } // namespace ariadne
 namespace state_exec {
 // Runtime::document_scope() return type; full definition in <cvc/state/state_exec/intrinsics.h>.
@@ -635,6 +636,10 @@ public:
   // application runs in (null when it runs in this process, or none is running). Host thread.
   void set_sandbox_options(const SandboxOptions &options);
   std::shared_ptr<SandboxProcess> sandbox_process(const std::string &scope) const;
+  // SH17b: the application's state across its process's pipe (null while none crosses: it runs in
+  // this process, its process is not running, or it is quit). Host thread; valid until the next
+  // frame.
+  SandboxReplica *sandbox_replica(const std::string &scope) const;
 
 private:
   struct Impl;

@@ -71,6 +71,8 @@ class NetPolicy;
 }
 namespace ariadne {
 
+class FileSource; // files.h: a file the user picked
+
 // One entry of a data: block, or one (data-load ...) call.
 struct DataSpec {
   std::string name;  // the document's name for it: <prefix>.data.<name>
@@ -96,6 +98,13 @@ struct DataSpec {
   // as a stranger's (model_read_options::untrusted). It is part of the request, so a sandboxed load
   // shares no store node with a trusted one.
   std::string sandbox;
+  // A file the user picked ((data-open NAME FILE), docs/ARIADNE.md §5.17): read in place of `uri`,
+  // which only names it ("picked:N/<name>", never its path), a slice at a time. Natively, and on a
+  // build's worker thread, each slice is waited for; in a browser build without threads the page's
+  // File answers each later, and the next is asked from there. Its name picks the decoder, as a
+  // fetched file's does. A reload reads it again (a file on disk that changed size since it was
+  // picked fails, as http-upload's does).
+  std::shared_ptr<FileSource> file;
 };
 
 // A file's bytes, as a store node holds them.
@@ -271,6 +280,10 @@ public:
   // Wait until the node at `path` (a store path or a link to one) is ready or failed, at most
   // `timeout_seconds` (negative: as long as it takes). True when it is ready.
   bool wait(const std::string &path, double timeout_seconds = -1.0);
+
+  // Whether a load is running now (a worker that has not finished): what a host's settle waits
+  // for besides its requests (AppRuntime::idle), so a snapshot shows a dataset that was loading.
+  bool loading() const;
 
   // The network for https:// and cvcpkg:// sources. By default the host's (enable_net); a host
   // that vouches for its documents, or a test, sets one here (null: every origin).

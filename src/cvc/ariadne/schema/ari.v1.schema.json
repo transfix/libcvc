@@ -807,6 +807,10 @@
         "maximizable": {"$ref": "#/$defs/flag"},
         "resizable": {"$ref": "#/$defs/flag"},
         "maximized": {"$ref": "#/$defs/maximized"},
+        "modal": {
+          "$ref": "#/$defs/flag",
+          "description": "While it is open, every other window and the menu bar take no input, and it comes to the front (§5.32)."
+        },
         "background": {"$ref": "#/$defs/background"},
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
@@ -835,6 +839,10 @@
         "maximizable": {"$ref": "#/$defs/flag"},
         "resizable": {"$ref": "#/$defs/flag"},
         "maximized": {"$ref": "#/$defs/maximized"},
+        "modal": {
+          "$ref": "#/$defs/flag",
+          "description": "While it is open, every other window and the menu bar take no input, and it comes to the front (§5.32)."
+        },
         "background": {"$ref": "#/$defs/background"},
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
@@ -861,6 +869,50 @@
         "wrap": {"$ref": "#/$defs/flag"},
         "size": {"anyOf": [{"$ref": "#/$defs/extent"}, {"$ref": "#/$defs/size_box"}]},
         "color": {"$ref": "#/$defs/color"}
+      },
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_message_box": {
+      "type": "object",
+      "description": "A message box the Runtime shows, modal, while show: is true (§5.32): its label is the message; the label of the button pressed (\"\" for its close box) goes to bind:, show: is cleared and on: runs.",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {
+        "message_box": {"$ref": "#/$defs/label", "description": "The message (an expression is read when it opens)."},
+        "kind": {"enum": ["info", "warning", "error", "question"]},
+        "buttons": {
+          "anyOf": [{"$ref": "#/$defs/string"}, {"type": "array", "items": {"$ref": "#/$defs/string"}}],
+          "description": "Its buttons, left to right (a list, or one comma-separated text); default OK."
+        },
+        "input": {"$ref": "#/$defs/string", "description": "A state key a text field under the message edits."},
+        "password": {"$ref": "#/$defs/flag"},
+        "show": {"$ref": "#/$defs/string", "description": "The state key that opens it while true."},
+        "bind": {"$ref": "#/$defs/string", "description": "The state key the answer is written to."},
+        "on": {"$ref": "#/$defs/program", "description": "A state_exec program run after the answer is written."}
+      },
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_file_dialog": {
+      "type": "object",
+      "description": "A file dialog the Runtime shows, modal, while show: is true (§5.32): a listing within the document's file access (a browser page's private files and its picker); the picked file's handle (\"\" when cancelled) goes to bind:, show: is cleared and on: runs.",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {
+        "file_dialog": {"$ref": "#/$defs/label", "description": "Its title."},
+        "accept": {
+          "anyOf": [{"$ref": "#/$defs/string"}, {"type": "array", "items": {"$ref": "#/$defs/string"}}],
+          "description": "What it takes: .ext, type/subtype and type/* (a list, or one comma-separated text); default any file."
+        },
+        "dir": {"$ref": "#/$defs/string", "description": "The folder it starts in."},
+        "show": {"$ref": "#/$defs/string", "description": "The state key that opens it while true."},
+        "bind": {"$ref": "#/$defs/string", "description": "The state key the handle is written to."},
+        "on": {"$ref": "#/$defs/program", "description": "A state_exec program run after the handle is written."}
       },
       "patternProperties": {
         "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
@@ -2195,6 +2247,10 @@
         "maximizable": {"$ref": "#/$defs/flag"},
         "resizable": {"$ref": "#/$defs/flag"},
         "maximized": {"$ref": "#/$defs/maximized"},
+        "modal": {
+          "$ref": "#/$defs/flag",
+          "description": "While it is open, every other window and the menu bar take no input, and it comes to the front (§5.32)."
+        },
         "background": {"$ref": "#/$defs/background"},
         "color": {"$ref": "#/$defs/color"}
       },
@@ -2500,6 +2556,14 @@
           "if": {"properties": {"type": {"const": "spinner"}}},
           "then": {"$ref": "#/$defs/w_spinner"}
         },
+        {
+          "if": {"properties": {"type": {"const": "message_box"}}},
+          "then": {"$ref": "#/$defs/w_message_box"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "file_dialog"}}},
+          "then": {"$ref": "#/$defs/w_file_dialog"}
+        },
         {"if": {"properties": {"type": {"const": "video"}}}, "then": {"$ref": "#/$defs/w_video"}},
         {"if": {"properties": {"type": {"const": "audio"}}}, "then": {"$ref": "#/$defs/w_audio"}},
         {
@@ -2565,9 +2629,11 @@
       "if": {"required": ["heatmap"]}, "then": {"$ref": "#/$defs/w_heatmap"}, "else": {
       "if": {"required": ["table"]}, "then": {"$ref": "#/$defs/w_table"}, "else": {
       "if": {"required": ["app_settings"]}, "then": {"$ref": "#/$defs/w_app_settings"}, "else": {
+      "if": {"required": ["message_box"]}, "then": {"$ref": "#/$defs/w_message_box"}, "else": {
+      "if": {"required": ["file_dialog"]}, "then": {"$ref": "#/$defs/w_file_dialog"}, "else": {
       "if": {"required": ["color"]}, "then": {"$ref": "#/$defs/w_color"}, "else": {
       "if": {"required": ["type"]}, "then": {"$ref": "#/$defs/custom_widget"}, "else": {"$ref": "#/$defs/w_group"}
-    }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
+    }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
     "widget_map": {
       "if": {"required": ["include"]},
       "then": {"$ref": "#/$defs/include_site"},
@@ -2619,6 +2685,8 @@
                   "heatmap",
                   "table",
                   "app_settings",
+                  "message_box",
+                  "file_dialog",
                   "color"
                 ]
               }
@@ -5795,16 +5863,33 @@
     },
     "p_mesh": {
       "type": "object",
-      "description": "generate: mesh's params (cvcGL hosts): a mesh, as geometry, decimated or not (scene_realize.cpp).",
+      "description": "generate: mesh's params (cvcGL hosts): a mesh, as geometry, decimated or not; a molecule file's surface (scene_realize.cpp).",
       "properties": {
         "mesh": {
           "$ref": "#/$defs/string",
-          "description": "The mesh: a mesh URI (stanford.bunny) or a file beside the document. Required."
+          "description": "The mesh: a mesh URI (stanford.bunny) or a file beside the document; a molecule file (.pdb, .pqr, ...) is its surface. Required."
         },
         "triangles": {
           "type": "integer",
           "minimum": 0,
           "description": "Decimate it to at most this many triangles with cvc::simplify (default 0: as it is)."
+        },
+        "blobbiness": {
+          "type": "number",
+          "description": "A molecule's surface: B in each atom's exp(B (r^2/R^2 - 1)) blur, negative; nearer 0 blurs more (default -2.3442, TexMol's)."
+        },
+        "resolution": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "A molecule's surface: the blur map's grid spacing in Å (default 1)."
+        },
+        "isovalue": {
+          "type": "number",
+          "description": "A molecule's surface: the blur map's level the surface is at (default 1)."
+        },
+        "hydrogens": {
+          "$ref": "#/$defs/flag",
+          "description": "A molecule's surface: blur its hydrogens too (default false: heavy atoms only)."
         },
         "fit": {
           "type": "object",

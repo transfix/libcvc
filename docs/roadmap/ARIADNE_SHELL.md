@@ -42,7 +42,8 @@ it is 4.12's golden: applications that travel as links in posts.
 - **The shell runs in every host:** arigl, `ari`'s terminal backends (FTXUI and tvision) and the
   browser. A feature that needs GL degrades there, or is refused by name, and never stops the shell
   from starting: an application with a scene is refused on a host without `gl.scene`, naming it
-  (4.2), and the main window shows what the host can draw (4.14). The hosts' capabilities are the
+  (4.2), unless it lists `gl.scene` as optional and opens without its scene (SH15), and the main
+  window shows what the host can draw (4.14). The hosts' capabilities are the
   `requires:` tokens `(has? ...)` answers and `ari info` lists (§5.7); the shell checks them, not
   the host's name.
 
@@ -242,7 +243,9 @@ the §11 caveat.
   window's texture (no mirror). On a host whose adapter draws no mounted scene (`ari`, with none;
   `arigl --terminal`, whose `TerminalScene` draws only its document's own) a `mounts:` entry with a
   scene is refused, named, and a `load:`'s is not drawn, with a warning; its world runs there
-  undrawn, on its own clock, as the document's own does. A fragment's `world:` block is kept on
+  undrawn, on its own clock, as the document's own does. Since SH15 an entry whose document lists
+  `gl.scene` as optional is not refused there: it opens without its scene, as a `load:` runs. A
+  fragment's `world:` block is kept on
   its mount (`MountScene::world`) and applied to its scene as a document's own is, so its vehicles
   spawn at its sub-prefix. A `load:` under `repeat:` has a scene per instance, each a mount of its
   own at its instance's scope (`ScenePlan::repeat`, counted each frame in `Runtime::scene_mounts`);
@@ -1438,9 +1441,10 @@ document itself: a mount of nicotina's would be its child, inside its scope. It 
   opens only what the page's own fetched set holds (its document set in MEMFS), since the browser
   fetches no link for a `mounts:` entry yet (SH13's *Not yet*). So `request.open` there opens a
   document of that set, and a link is not opened until the browser's mounts of a link are built.
-- **Differences from the design above.** `(has? "request.open")` answers from the grants alone: a
-  document that holds the token through a `load:` with no `mounts:` slot around it gets an error
-  from `app-open` ("there is no mounts: slot around it"), not a false `has?`. *Always trust this
+- **Differences from the design above.** `(has? "request.open")` answered from the grants alone: a
+  document that held the token through a `load:` with no `mounts:` slot around it got an error
+  from `app-open` ("there is no mounts: slot around it"), not a false `has?` (SH15 made it the
+  design's: *As built in SH15*). *Always trust this
   publisher* is kept with the shell's settings for the run; the sheet has no *Remember* (SH16 saves
   the trusted list and the answers). SH18's *ask* answer to `(app-request-view "main")` is still a
   notification, not the sheet. The Launcher's cache page (`DocCache::list`) is not built.
@@ -1498,6 +1502,71 @@ document itself: a mount of nicotina's would be its child, inside its scope. It 
 - **nicotina**, `tests/shell.sh`: nicotina runs inside `shell.ari` against `stub_txwtf.py`, with
   a post linking to the same pack, and the test checks the same opening and the same credential
   isolation through nicotina's own card.
+
+*As built in SH15* (the libcvc part; nicotina's is in cy-pca/nicotina, below):
+
+- **`shell_remote_golden`** ([`shell_remote_golden_test.cpp`](../../src/cvc/tests/shell_remote_golden_test.cpp)),
+  one test per item of the list above, each on two hosts: `runtime`, the Runtime with a backend
+  that draws nothing and logs what it would (a host that draws scenes, as arigl does), and
+  `terminal`, FTXUI as `ari` draws it, clicked where its screen shows the text. Both run the real
+  `components/shell.ari`, whose catalog opens the feed as a `local` application with a network
+  policy and a credential store of its own, as `bin/nicotina` runs nicotina; the feed signs in
+  (`capture_auth`) and its posts' links call nicotina's `open-link` from `on_link:`. Two more:
+  two apps open the same link each from its own fetch and cache, and only a client that trusts the
+  test's authority reaches the site.
+- **The fixtures** ([`shell_remote_fixture.h`](../../src/cvc/tests/shell_remote_fixture.h)): the
+  applications (`main.ari` with a scene, `lib/panel.ari` imported, `data/sun.off` a dataset its
+  scene draws), packed and signed with SH13's `pack_aria` and a key made in the test, and
+  alice's account listing it and a key she retired (`set_publisher_keys`); the hostile archives
+  built byte by byte with SH13's raw zip writer, now shared (`aria_test_zip.h`); the site; the
+  feed; the catalog.
+- **https** ([`local_https_server.h`](../../src/cvc/tests/local_https_server.h)): the
+  localhost server's certificate is made as the test runs, an authority of its own and a server
+  certificate it signed for `localhost`, 127.0.0.1 and ::1, held in memory. The app's client
+  trusts that authority through `cvc::net::make_http_client({ca_pem})` (new: `HttpClientOptions`,
+  libcurl's `CURLOPT_CAINFO_BLOB`; ARIADNE.md §10.3), so the principal is
+  `remote:https://localhost:<port>`. A build without libssl skips the golden.
+- **`request.open` with no slot around.** It now holds only where there is a `mounts:` slot
+  around the holder to open a document in (`grant_holds`, `held_at`), as designed above.
+  nicotina's `main.ari` loads `nicotina.ari` and grants it the token; on its own `main.ari` is the
+  outermost document, which grants any token, so `nicotina.ari`'s `(has? "request.open")` was
+  true there, and a click would fetch the link only to be told there was no slot. Now it is false,
+  `app-open` raises naming the token, and nicotina copies the link as before; in the shell the part
+  holds it and its request opens beside the application
+  (`AriadneOpeningRequest.ALoadedPartHoldsRequestOpenOnlyWithASlotAroundToOpenIn`).
+- **`ari snapshot --click TEXT`** (repeatable; `host_cli.h`): after its frames, a click where each
+  TEXT is drawn, the left button pressed and released as a terminal reports it, then the wait for
+  what it started; a TEXT no frame shows fails the snapshot. A document that answers only the
+  user's own input (`request.open`) can be tested without a terminal: nicotina's `tests/shell.sh`
+  uses it (`ari_snapshot_click`).
+- **What `snapshot` waits for** (`AppRuntime::idle`, `settle_and_render`): a dataset loading
+  too (`DataStore::loading`), and after the frame it draws, any work that frame started (a mount
+  opening, an open request answered, the opened document's datasets and `init:`). Before, a
+  snapshot of the shell could end before its catalog (a `data:` entry) had loaded, or before an
+  opened archive's dataset had (`AriadneData.AHostIsNotIdleWhileALoadRuns`).
+- **Without GL.** A `mounts:` entry whose document lists `{name: gl.scene, optional: true}` now
+  opens on a host that draws no scene (`ari`), without its scene, as a `load:` runs there (4.3);
+  one that does not say so is refused as before (`AriadneMounts.AnOptionalSceneOpensWithoutIt...`).
+  The golden's applications list it, so every non-image check holds on the terminal too.
+  `ari_run_shell_remote_ftxui` and `_tvision` (`src/ari/tests/shell_remote_tmux_test.sh`, Linux,
+  where tmux is) run `ari run --net shell.ari` in tmux against an archive `ari pack` signed,
+  served over http from localhost: a click opens it at once with its badge in its title, its
+  dataset loaded; a page comes back as `other` and the feed copies it.
+- **The image** (`cvcgl_shell_remote_golden`, cvcGL): the real shell in arigl's runtime,
+  offscreen; the test clicks the feed's link with ImGui's own pointer, and the opened
+  application's scene window is compared with `src/cvcGL/test/golden/shell_remote.png` (made
+  under Mesa llvmpipe), within `cvcgl_ari_golden`'s tolerance. Only the window's work area is
+  compared: its title carries the badge, whose origin has the server's port.
+- **What the list became in the code.** An archive the strict reader refuses (a tampered file
+  under a pin, a `..` path, a duplicate entry, a stream that inflates past the manifest's size)
+  is refused when the shell looks at the link, so `app-open` answers the feed `{opened #f, kind
+  aria, error}` and writes no entry; a document refused once its archive is open (a `python:`
+  block, a format off the list, unsigned while *Refuse unsigned documents* is on) gets a
+  `refused` entry and the shell's *Not opened* notification, which names the format. The busy
+  loop is the application's own `on_tick:`; the notice is 4.11's ("... is using all the time it
+  is allowed"). Close is the application menu's *Close <name>*.
+- **Not done:** the attachment chip (it waits for TX.WTF's attachment, section 6); a refusal of
+  the first kind is told to the requester only, not posted by the shell.
 
 ### 4.13 The shell's settings, and where they are kept
 
@@ -1908,9 +1977,9 @@ ship drawn under the UI.
 | SH12 | The sandbox for `file:` and `remote:` principals (4.12): host verbs default-deny, with a list per principal; `python:` and local files outside its own refused; the formats the shipped documents load and no others; tighter budget defaults and a memory cap (4.11); the readers' fuzzing started in the order of 4.12 | runtime: each refusal, named; a busy sandboxed mount keeps to its budget and the shell's frame holds |
 | SH13 | Fetching into the shell (4.12): recognising a link by media type, then extension; `doc_fetch` natively into a cache per principal and hash; `#sha256=` pins; `.aria` archives (`aria.manifest` with the world-pack index's fields, the strict zip reader, `ari pack`); `aria.sig` signatures with a signing key of the publisher's own | a pinned set verifies and a tampered file is refused; each zip rule refuses its case; a signature verifies, or is reported missing, wrong or by a retired key; a second open comes from the cache |
 | SH14 | Opening (4.12): a slot's `opening:`; at once in the sandbox, the sheet (the Runtime's window: tokens the slot asks, host verbs, origins) only for asks beyond it or when the setting asks; the badge in its windows' titles and its menu; trusted publishers; `request.open`'s async `app-open` (`{opened kind error}`) and `app-info`, taken only within a second of the requester's own input; the shell's settings page (4.13), kept for the run. Built (*As built in SH14*, 4.12) | a document that asks for nothing opens with no sheet; one that asks shows it before any program runs; Cancel runs nothing; *Refuse unsigned* and *only catalog applications* refuse; a request with no input before it is dropped; the opened application is the requester's sibling (`ariadne_opening_test`, with FTXUI and tvision) |
-| SH15 | The golden (4.12): `shell_remote_golden` in libcvc; `open-link` and `tests/shell.sh` in cy-pca/nicotina | the checks 4.12 lists, in both repositories |
+| SH15 | The golden (4.12): `shell_remote_golden` in libcvc; `open-link` and `tests/shell.sh` in cy-pca/nicotina. Built (*As built in SH15*, 4.12) | the checks 4.12 lists, in both repositories |
 | SH16 | The shell's settings saved across runs (4.13): a document's top-level `saved:` (`shell.ari`: `saved: [shell.settings]`); the owner-only file natively (the credential store's writer, refused when another user owns it or others can write it, on POSIX and Windows), the page's `localStorage` in the browser; with them each application's record under its principal and document: remembered answers (*Remember* in the asking dialog and *Permissions...*), its budget, its settings pages' values; `ari run` and `arigl` keep them (`--no-saved-settings`, `--settings-dir`) | settings survive a restart, back before `init:`; a file another user can write is refused and not written over; an application's record comes back as it opens, and not for another document at its id; two apps keep apart; the browser keeps them across a reload (two node processes on one `--localstorage-file`) |
-| SH17 | Sandboxed applications out of the process: each application of a `remote:` (or `file:`) principal, that is each top-level mount, in a process of its own, talking to the shell over a state transport. Its DSL processes start there when the mount opens; they are not moved there (decision 13 as amended, SH17-Q1). state_exec's migration (pause, serialize, send, resume; STATE_EXEC_DEVELOPER_GUIDE.md section 9) is used only to move an application already running in the shell out (SH17f). Design: [ARIADNE_SHELL_SH17.md](ARIADNE_SHELL_SH17.md) (phases SH17a-SH17g; its decisions approved by Joe 2026-11-30). SH17a (`ari-sandbox`, its launcher and its life; the slot's `processes:`) is built (that doc's 5.1) | set by its design (that doc's section 5) |
+| SH17 | Sandboxed applications out of the process: each application of a `remote:` (or `file:`) principal, that is each top-level mount, in a process of its own, talking to the shell over a state transport. Its DSL processes start there when the mount opens; they are not moved there (decision 13 as amended, SH17-Q1). state_exec's migration (pause, serialize, send, resume; STATE_EXEC_DEVELOPER_GUIDE.md section 9) is used only to move an application already running in the shell out (SH17f). Design: [ARIADNE_SHELL_SH17.md](ARIADNE_SHELL_SH17.md) (phases SH17a-SH17g; its decisions approved by Joe 2026-11-30). SH17a (`ari-sandbox`, its launcher and its life; the slot's `processes:`) is built (that doc's 5.1), and SH17b (the pipe's `Frame` wire, `state_transport_pipe`, the application's state across it through the `mount_write_gate`; without protobuf, in process and *not isolated*) (5.2) | set by its design (that doc's section 5) |
 | SH18 | Application settings (4.14): `main_window:` and `MainWindow` (scene, image, video, colour, gradient; cover, contain, fill, tile, centre), `Backend::draw_main_window` (ImGui, the terminals), `SceneAdapter::show_main_view`; `front:`, `(app-request-view)` and the `override` gate (never, ask, always); `contributes: settings:` and `app_settings:`; `shell.ari`'s *Main window* page and its own scene | runtime: the settings round-trip through the state tree (written, read back, copied leaf by leaf to a fresh app, read the same), the literal block's defaults under a bound subtree, a mounted document's block ignored; each kind handed to the backend as written, the picture once loaded, the video's frame; the gate: no token refused, `never` refused, `always` granted, `ask` posts once and Allow grants, `never` sends a requested front application back and leaves one the user put there; an application's page listed while it runs, in its scope, in `main_window` only while it is in front, and gone after Close, Quit and a withdrawn `extend.settings`, its values kept for reopening; cvcGL: each kind's pixels in the main window (a colour, a gradient at 0, 90 and 135 degrees, a picture in each fit, a video frame), the main view not drawn under them; without GL: each kind's fallback on a terminal and none without colour, FTXUI's cells and tvision's desktop for each kind it draws, the real `shell.ari` in FTXUI with its Settings window and an application's page |
 
 SH11 comes before SH12 to SH15, and before the shell hosts nicotina beside any other

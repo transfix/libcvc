@@ -71,6 +71,9 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       GTest::gtest_main
   )
   target_compile_features(cvc_cli_test PRIVATE cxx_std_17)
+  # cvc pockets' and cvc secondary's tests read tools/volrover-goldens' committed inputs.
+  target_compile_definitions(cvc_cli_test PRIVATE
+    CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
   # Make sure cvc-cli is built before the test runs
   add_dependencies(cvc_cli_test cvc-cli)

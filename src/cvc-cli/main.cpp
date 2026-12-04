@@ -46,6 +46,10 @@
 #include <cvc/geometry/contours.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/geometry/geometry_file_io.h>
+#include <cvc/geometry/pocket_tunnel.h>
+#include <cvc/geometry/pocket_tunnel_params.h>
+#include <cvc/geometry/secondary_structures.h>
+#include <cvc/geometry/secondary_structures_params.h>
 #include <cvc/geometry/skeleton.h>
 #include <cvc/geometry/skeleton_params.h>
 #include <cvc/geometry/tight_cocone.h>
@@ -926,6 +930,229 @@ static int cmd_cocone(cvc::app &app, int argc, char **argv) {
   std::cout << "Wrote " << r.surface.num_tris() << " triangles over " << r.surface.num_points()
             << " of " << r.points << " points to " << output << " (" << r.inside_cells << " of "
             << r.cells << " Delaunay cells inside)\n";
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// cvc pockets: cvc::pocket_tunnel (cvc/geometry/pocket_tunnel.h), the PocketTunnel port
+// ---------------------------------------------------------------------------
+
+// The path beside `output` with `suffix` before its extension: out.rawc -> out_sheets.rawc.
+static std::string beside_output(const std::string &output, const std::string &suffix) {
+  const std::size_t dot = output.find_last_of('.');
+  const std::size_t sep = output.find_last_of("/\\");
+  const bool has_ext = dot != std::string::npos && (sep == std::string::npos || dot > sep);
+  return has_ext ? output.substr(0, dot) + suffix + output.substr(dot) : output + suffix;
+}
+
+// The legacy library had no command line (PocketTunnel's main.cpp was never built), so there are
+// no legacy flags to take.
+static int cmd_pockets(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc pockets - the pockets, tunnels and voids of a surface (the VolumeRover and TexMol "
+      "PocketTunnel port)\n\n"
+      "Reads the input's points (a molecule's surface, or any closed mesh's vertices) and writes "
+      "the boundary facets of the largest features to the output over every input point, "
+      "coloured as the legacy library coloured them: a tunnel's facets on the surface yellow and "
+      "its mouths red, a pocket's green and its mouth purple, a void's purple and blue (.rawc "
+      "keeps the colours). Prints every feature, the largest first: its kind (a void has no "
+      "mouth, a pocket one, a tunnel more), mouths, volume, cells and rank among those shown; "
+      "--features writes the same lines to a file.\n\n"
+      "Example:\n"
+      "  cvc pockets surface.off -o pockets.rawc --pockets 5 --tunnels 2\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input geometry (only its points are read)")(
+      "output,o", po::value<std::string>()->required(), "output geometry for the features' facets")(
+      "features", po::value<std::string>(), "a text file listing every feature, a line each")(
+      "seconds", po::value<double>()->default_value(0.0),
+      "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::pocket_tunnel_params>(desc);
+
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::pocket_tunnel_params> pr =
+      cvc::params_from_options<cvc::pocket_tunnel_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc pockets: " + pr.message());
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  cvc::geometry in(app, input);
+  if (in.num_points() == 0)
+    throw std::runtime_error("cvc pockets: " + input + " has no points");
+
+  // The stepper, so a long run can report its progress.
+  cvc::pocket_tunnel_stepper stepper(in, pr.value);
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper.step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc pockets: " << stepper.status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  const cvc::pocket_tunnels r = stepper.take();
+  cvc::write_geometry(app, r.surface, output);
+
+  std::ostringstream list;
+  list.precision(10);
+  for (std::size_t k = 0; k < r.features.size(); ++k) {
+    const cvc::pocket_feature &f = r.features[k];
+    list << k << " " << cvc::to_string(f.kind) << " mouths " << f.mouths << " volume " << f.volume
+         << " cells " << f.cells << " maxima " << f.maxima << " shown " << f.shown << "\n";
+  }
+  if (vm.count("features")) {
+    const std::string path = vm["features"].as<std::string>();
+    std::ofstream f(path);
+    if (!f)
+      throw std::runtime_error("cvc pockets: cannot write " + path);
+    f << "# cvc pockets " << input << ": index kind mouths volume cells maxima shown\n"
+      << list.str();
+  }
+  for (const std::string &w : r.warnings)
+    std::cerr << "cvc pockets: warning: " << w << "\n";
+  std::cout << list.str();
+  int shown = 0;
+  for (const cvc::pocket_feature &f : r.features)
+    shown += f.shown >= 0;
+  std::cout << "Wrote " << shown << " of " << r.features.size() << " features (" << r.tunnels
+            << " tunnels, " << r.pockets << " pockets, " << r.voids << " voids; "
+            << r.surface.num_tris() << " triangles) over " << r.points << " points to " << output
+            << "\n";
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// cvc secondary: cvc::find_secondary_structures (cvc/geometry/secondary_structures.h), the
+// SecondaryStructures port
+// ---------------------------------------------------------------------------
+
+// The legacy library's argument parser (skel.cpp, compute_secondary_structures) read a fixed argv,
+// so no command line ever reached it; its flags are accepted here, rewritten to this command's:
+// -medr r (--medial-ratio r^2), -medth degrees (--medial-theta in radians), -hc n (--helix-count),
+// -bc n (--sheet-count). -r, -bbr, -thif and -thff set its Robust Cocone, which the port leaves
+// out (its filtered points never reached the second triangulation); they are accepted and ignored.
+static std::vector<std::string> secondary_legacy_flags(int argc, char **argv,
+                                                       std::vector<std::string> &notes) {
+  std::vector<std::string> out;
+  const double deg = 3.14159265358979323846 / 180.0;
+  auto value = [&](int &i, const std::string &flag) -> std::string {
+    if (i + 1 >= argc)
+      throw std::runtime_error("cvc secondary: " + flag + " needs a value");
+    return argv[++i];
+  };
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "-medr") {
+      const double r = std::stod(value(i, a));
+      out.push_back("--medial-ratio=" + boost::lexical_cast<std::string>(r * r));
+    } else if (a == "-medth") {
+      out.push_back("--medial-theta=" +
+                    boost::lexical_cast<std::string>(std::stod(value(i, a)) * deg));
+    } else if (a == "-hc") {
+      out.push_back("--helix-count=" + value(i, a));
+    } else if (a == "-bc") {
+      out.push_back("--sheet-count=" + value(i, a));
+    } else if (a == "-r") {
+      notes.push_back(a + " is accepted and ignored: the port has no Robust Cocone");
+    } else if (a == "-bbr" || a == "-thif" || a == "-thff") {
+      value(i, a);
+      notes.push_back(a + " is accepted and ignored: the port has no Robust Cocone");
+    } else {
+      out.push_back(a);
+    }
+  }
+  return out;
+}
+
+static int cmd_secondary(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc secondary - a protein's helices and sheets from its density map's isosurface, "
+      "through the surface's medial axis (the VolumeRover and TexMol SecondaryStructures port)\n\n"
+      "Reads the vertices the input's triangles and quads use (all of its points when it has "
+      "neither): an isosurface of the map (cvc iso), in its units, Å for a molecule. Writes the "
+      "helices' cylinders (triangles, magenta) to the output, the sheets' polygons (a colour per "
+      "sheet) beside it as <stem>_sheets<ext> unless --sheets says where, and with --skeleton the "
+      "skeleton graph's edges (lines); .rawc keeps the colours. Prints each helix's axis and "
+      "length and each sheet's area. The legacy flags -medr -medth -hc -bc (and the ignored -r "
+      "-bbr -thif -thff) are accepted.\n\n"
+      "Example:\n"
+      "  cvc iso map.rawiv -v 12 -o surface.off\n"
+      "  cvc secondary surface.off -o helices.rawc --helix-count 10\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input surface")(
+      "output,o", po::value<std::string>()->required(), "output geometry for the helices")(
+      "sheets", po::value<std::string>(), "output geometry for the sheets")(
+      "skeleton", po::value<std::string>(), "output geometry for the skeleton graph's edges")(
+      "seconds", po::value<double>()->default_value(0.0),
+      "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::secondary_params>(desc);
+
+  std::vector<std::string> notes;
+  const std::vector<std::string> args = secondary_legacy_flags(argc, argv, notes);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(args).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  for (const std::string &n : notes)
+    std::cerr << "cvc secondary: " << n << "\n";
+  const cvc::param_result<cvc::secondary_params> pr =
+      cvc::params_from_options<cvc::secondary_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc secondary: " + pr.message());
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  cvc::geometry in(app, input);
+  if (in.num_points() == 0)
+    throw std::runtime_error("cvc secondary: " + input + " has no points");
+
+  // The stepper, so a long run can report its progress.
+  cvc::secondary_stepper stepper(app, in, pr.value);
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper.step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc secondary: " << stepper.status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  const cvc::secondary_structures s = stepper.take();
+  const std::string sheets =
+      vm.count("sheets") ? vm["sheets"].as<std::string>() : beside_output(output, "_sheets");
+  cvc::write_geometry(app, s.helix_geometry, output);
+  cvc::write_geometry(app, s.sheet_geometry, sheets);
+  if (vm.count("skeleton"))
+    cvc::write_geometry(app, s.skeleton_geometry, vm["skeleton"].as<std::string>());
+  for (const std::string &w : s.warnings)
+    std::cerr << "cvc secondary: warning: " << w << "\n";
+  std::ostringstream o;
+  o.precision(6);
+  for (std::size_t k = 0; k < s.helices.size(); ++k) {
+    const cvc::secondary_helix &h = s.helices[k];
+    o << "helix " << k << " length " << h.length << " from " << h.start[0] << " " << h.start[1]
+      << " " << h.start[2] << " to " << h.end[0] << " " << h.end[1] << " " << h.end[2] << "\n";
+  }
+  for (std::size_t k = 0; k < s.sheets.size(); ++k)
+    o << "sheet " << k << " area " << s.sheets[k].area << " polygons " << s.sheets[k].polygons
+      << "\n";
+  std::cout << o.str() << "Wrote " << s.helices.size() << " helices (of " << s.helix_candidates
+            << " candidates) to " << output << " and " << s.sheets.size() << " sheets (of "
+            << s.sheet_candidates << ") to " << sheets << "\n";
   return 0;
 }
 
@@ -4322,6 +4549,8 @@ static const command_entry commands[] = {
 #endif
   {"tile",           "Geometry",        "surfaces between a contour stack's slices",      cmd_tile},
   {"cocone",         "Geometry",        "watertight surface through a point cloud",       cmd_cocone},
+  {"pockets",        "Geometry",        "pockets, tunnels and voids of a surface",        cmd_pockets},
+  {"secondary",      "Geometry",        "helices and sheets of a map's isosurface",       cmd_secondary},
 
   // ── Molecules ──
   {"mol-info",       "Molecules",       "what a molecule file holds (tree, torsions)",    cmd_mol_info},

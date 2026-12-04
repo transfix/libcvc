@@ -2137,8 +2137,8 @@ the rest.
 
 | Phase | What | Size | After |
 |---|---|---|---|
-| OW7e | **The host's world is a local holon.** The runtime's main world in a server-role holon whether or not a worker steps it; participants and the document's spawns in it; a server pump that publishes intents and poses without advancing (the holon's owner advances it). Test: the same poses as today's frame-thread follow, bit for bit, through a restart; a participant walks. | M | |
-| OW7f | **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
+| OW7e | **Built** (2026-12-03). **The host's world is a local holon.** The runtime's main world in a server-role holon whether or not a worker steps it; participants and the document's spawns in it; a server pump that publishes intents and poses without advancing (the holon's owner advances it). Test: the same poses as today's frame-thread follow, bit for bit, through a restart; a participant walks. | M | |
+| OW7f | **Built** (2026-12-04). **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
 | OW7g | **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
 | OW7h | **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
 | OW7i | **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
@@ -2148,10 +2148,71 @@ the rest.
 
 OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
 
+- **As built (OW7e, the host's world is a local holon; 2026-12-03).**
+  - **`world_worker` on the frame's thread.** `options::threaded` false makes the same holon
+    (server role, physics, lockstep at the world's rate, the world deferred) with no thread: the
+    host calls `catch_up()` where it called `follow()`, which runs the holon one quantum at a time
+    to the host's tick (back to it after a restart, as the thread does), then `publish_due()` as
+    the threaded path does. It needs no threads, so single-thread wasm has it.
+  - **arigl's world is always in it.** `AriRuntime` makes a worker for the main scene's world at
+    its first frame, threaded under `--world-thread` (and a live clock), else on the frame's
+    thread; `tick_scene` steps it there. A world no holon takes (no Jolt, a quantum no holon runs
+    at) is followed by the frame as before. A thread asked for without threads gets the frame's.
+    The headless runtime (`AppRuntime`, pycvc's `AriApp`) is OW7h's.
+  - **Participants.** The holon is `local_holon()`; a host adds participants and sets intents under
+    `lock()`. `server_pump(..., advance=false)` serves a room tree on the host's own app with it:
+    the roster and intents in, poses, reserves and motion out, the stepping left to the worker.
+  - **Tests.** `AriadneWorldWorker.StepsTheWorldAsTheHostsFollowWould` runs 28 vehicles (24
+    kinematic, 4 Jolt) through a restart three ways, followed, in the holon on the frame's thread
+    and on its own, the same poses bit for bit and the same keys.
+    `AParticipantWalksInTheHostsLocalHolon`: a participant joins a local room, its walk goes in
+    through `server_pump` without advancing, and it walks at about 1 m/s across the scene's
+    terrain with the room tree's pose at the holon's tick, both ways. cvcGL's `test_world_worker_drawn`: the drawn bodies where `follow()` leaves
+    them, bit for bit, both ways.
+  - **Measured** (`TheFrameThreadHolonCostsWhatFollowDoes`, `CVC_FLEET_BENCH=1`, alternating runs,
+    300 frames): 200 kinematic vehicles 1.82 ms a frame followed, 1.86 ms in the holon on the
+    frame's thread (+2%); 24 vehicles 0.505 and 0.502 ms. The holon costs nothing measurable.
+
+  Not yet: the local user (OW7f); a document's spawns as participants of their own (the holon
+  places a participant at the world's avatar spawns, `holon::spawn_for`, when it joins).
+
+- **As built (OW7f, walking without a relay; 2026-12-04).**
+  - **`walk_controls` (cvcGL).** What `ConferenceSession::step_room` did with the keys and the
+    camera, in two halves around the host's pump: `read()` (the facing from a click, a drag that
+    steers, mouse look or the gamepad; the scheme, walking or the vehicle driven, its keys and pad
+    as the Controls window has them; the intent asked for) and `follow()` (the camera framed once,
+    its orbit centre on the avatar, over the shoulder or at the eyes, its floor, the chase behind a
+    vehicle, the avatar hidden with the eye inside it). `controls_path`/`pad_path` moved with it.
+    The relay client keeps its proposals (rate-limited turns, echoes), getting in and out and its
+    prediction, and calls the two halves.
+  - **`local_user` (cvcGL).** The user a participant of the world's local holon, served through a
+    room (`local`) on the host's own app as a relay serves its clients: the rules published there
+    and the holon's spawns set from them, the user joined, then each frame, after the frame stepped
+    the holon and under its lock, the intent written when it changes (untimed), `server_pump`
+    without advancing, `room_view` drawing the avatars from the holon, and `walk_controls`
+    following them. No room scene is published, so `room_view` realizes none: the document's scene
+    is the world they walk in, and its vehicles are drawn by it.
+  - **Who walks.** `AppRuntime::avatar_rules()`: a document whose world: block has avatars: (as
+    arisrv's stock worlds have) is a world to walk in, under the rules a relay serving it would
+    publish (`world_rules_from`). `AriRuntime::set_local_walk(document | always | never)` (arigl
+    `--walk`, `--no-walk`; a relay's room is `never`), made at a frame once the worker exists and
+    stepped at its end; the Controls window lists the avatar's keys and mouse settings for such a
+    world (`AppRuntime::set_host_walk_controls`, applied at load).
+  - **Tests.** `cvcgl_local_user`, offscreen through AriRuntime on the frame's thread: a world with
+    avatars: gets a user; W walks them 3.8 m in 2 s at the 2 m/s walk speed, the room tree has
+    their pose at the holon's tick, the marker and the camera follow, and they stand when W comes
+    up; `never` takes them away and a world without avatars: has none until `always`. In a lake,
+    spawned out of their depth, they swim, and W swims them 1.8 m in 2 s. The relay client runs the
+    moved code unchanged in what it does.
+
+  Not yet: getting in and out of the world's vehicles locally (the scheme switches when the room
+  says the user drives, but nothing asks yet: drive_target reads a relay's entity playout); the
+  user's name over them; a worker made again (`set_world_thread` switched, rare) starts the user
+  at a spawn again. Two AriRuntimes framing in turn in one process crash, with or without a world
+  (seen while testing this; not from it).
+
 **Open:**
 
-- **Whether the frame-thread holon costs anything.** OW7e measures it beside today's follow
-  before it becomes the only path.
 - **The relay-less user and a relay.** A document that starts local and then joins a room moves
   its user from the local holon to the relay's; OW7f keeps the two apart and leaves the hand-over
   for later.

@@ -1,0 +1,21 @@
+# component_run.ari — pocket_tunnel_intrinsics_test's document: the pocket_tunnel component
+# (cvc://components/mesh/pocket_tunnel.ari) over a dataset the app makes (the test's generator, the
+# committed `tunnel` input of tools/volrover-goldens), its job under `pt`. The test clicks Run once
+# the surface is ready; on_tick puts the features' facets in the dataset as its output `pockets`.
+
+meta:
+  name: pocket tunnel component test
+  min_libcvc: 4.0.0
+
+import:
+  - cvc://components/mesh/pocket_tunnel.ari
+
+data:
+  surface:
+    generate: pocket_tunnel_test_case
+
+on_tick: (pocket-tunnel-step "pt" "surface")
+
+windows:
+  - include: pocket_tunnel
+    args: { job: pt, title: Features }

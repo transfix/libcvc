@@ -45,6 +45,8 @@
 // (2>file, a pipe, the browser page's console). At exit run lists them all on stderr, or counts
 // them when they already went there.
 // snapshot drains N frames (default 1) and prints the last one as text — for CI, logs, and docs.
+// With --click TEXT (repeatable) it then clicks where each TEXT is drawn, as the mouse does, and
+// waits for what the click started, so a test can follow a link or press a button.
 // check loads the document and prints its warnings; it exits non-zero when the load fails.
 // test runs each document headless, with no terminal, until it calls (quit code), its tests:
 // block has run, --frames N frames, or --timeout (docs/ARIADNE.md "Testing a document"). A
@@ -66,6 +68,7 @@
 // done (AppRuntime::settle, at most --settle seconds, 10 by default).
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
@@ -117,6 +120,32 @@
 #include <vector>
 
 namespace {
+
+// --click TEXT: the cell where TEXT is first drawn on a plain frame (row by row), counted in
+// characters, as a terminal's mouse reports name a cell. False when it is not drawn.
+bool find_drawn(const std::string &frame, const std::string &text, int &x, int &y) {
+  int row = 0;
+  std::size_t start = 0;
+  while (start <= frame.size()) {
+    const std::size_t nl = frame.find('\n', start);
+    const std::string line =
+        frame.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+    if (const std::size_t at = line.find(text); at != std::string::npos) {
+      int col = 0;
+      for (std::size_t i = 0; i < at; ++i)
+        if ((static_cast<unsigned char>(line[i]) & 0xC0) != 0x80)
+          ++col;
+      x = col;
+      y = row;
+      return true;
+    }
+    if (nl == std::string::npos)
+      break;
+    start = nl + 1;
+    ++row;
+  }
+  return false;
+}
 
 // What `ari info` and the like call this runtime: ari-media is ari with cvcMedia's sound.
 #ifdef ARI_MEDIA
@@ -1148,11 +1177,57 @@ int main(int argc, char **argv) {
           break;
       }
       // The frame shows what the requests brought back, and the pictures it draws.
-      if ((o.net.enabled || rt.runtime().media_stale()) && !rt.should_close())
-        rt.settle_and_render(
-            [&] { rt.drain(); },
-            [&] { frame = backend->render_to_string(rt.runtime(), width, o.height, o.ansi); },
-            o.settle > 0 ? o.settle : ari::kDefaultSettleSeconds);
+      const double settle = o.settle > 0 ? o.settle : ari::kDefaultSettleSeconds;
+      const auto settle_frame = [&] {
+        if ((o.net.enabled || rt.runtime().media_stale()) && !rt.should_close())
+          rt.settle_and_render(
+              [&] { rt.drain(); },
+              [&] { frame = backend->render_to_string(rt.runtime(), width, o.height, o.ansi); },
+              settle);
+      };
+      settle_frame();
+      // --click TEXT, each in turn: once a frame shows TEXT, the left button pressed and released
+      // on it (its second cell, inside a link or a button's label), as a terminal reports a
+      // click, so the document takes it as the user's own input; then a few frames and the wait
+      // for what it started. A TEXT no frame shows within --settle seconds fails the snapshot,
+      // after printing the last frame.
+      int next_frame = std::max(1, o.frames);
+      for (const std::string &text : o.clicks) {
+        if (rt.should_close())
+          break;
+        int x = -1, y = -1;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(settle);
+        for (;;) {
+          rt.runtime().set_frame_clock(next_frame++ / fps);
+          rt.drain();
+          const std::string plain = backend->render_to_string(rt.runtime(), width, o.height, false);
+          if (find_drawn(plain, text, x, y) || std::chrono::steady_clock::now() >= until) {
+            if (x < 0)
+              frame =
+                  o.ansi ? backend->render_to_string(rt.runtime(), width, o.height, true) : plain;
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (x < 0) {
+          std::fputs(frame.c_str(), stdout);
+          std::fflush(stdout);
+          std::fprintf(stderr, "ari snapshot: --click '%s': no frame shows it\n", text.c_str());
+          live.summarize(rt.take_warnings());
+          return 1;
+        }
+        const int at = x + (text.size() > 1 ? 1 : 0);
+        backend->feed(rt.runtime(),
+                      ari::TermEvent::mouse_event(ari::TermEvent::Mouse::Press, at, y));
+        backend->feed(rt.runtime(),
+                      ari::TermEvent::mouse_event(ari::TermEvent::Mouse::Release, at, y));
+        for (int i = 0; i < 3 && !rt.should_close(); ++i) {
+          rt.runtime().set_frame_clock(next_frame++ / fps);
+          rt.drain();
+          frame = backend->render_to_string(rt.runtime(), width, o.height, o.ansi);
+        }
+        settle_frame();
+      }
       if (pixels) { // Sixel draws at screen positions, so the frame starts at the top-left
         const int rows = static_cast<int>(std::count(frame.begin(), frame.end(), '\n')) + 1;
         frame = "\x1b[H\x1b[2J" + frame + backend->take_graphics() + "\x1b[" +

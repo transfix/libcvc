@@ -266,6 +266,20 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
                    "-DEXPECT6=opened: nothing"
                    "-DREJECT1=last words here"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+  # snapshot --click TEXT (host_cli.h): a link followed, then a button pressed, each where it is
+  # drawn, as the mouse does (tests/snapshot_click.ari); a TEXT no frame shows fails the snapshot.
+  add_test(NAME ari_snapshot_click
+           COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
+                   "-DARGS=snapshot@@--width@@60@@--height@@12@@--click@@the link@@--click@@Press me@@${CMAKE_CURRENT_SOURCE_DIR}/tests/snapshot_click.ari"
+                   "-DEXPECT1=Followed: https://example.org/notes"
+                   "-DEXPECT2=Pressed: after the link"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+  add_test(NAME ari_snapshot_click_missing
+           COMMAND ari snapshot --width 60 --height 12 --settle 1 --click "nowhere at all"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/snapshot_click.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(ari_snapshot_click_missing PROPERTIES
+                       PASS_REGULAR_EXPRESSION "--click 'nowhere at all': no frame shows it")
   # The Processes window's DSL (components/dev/processes.ari): its rows by application, from (ps)'s
   # scope and the ariadne.apps mirror of the application it loads (tests/processes_app.ari).
   add_test(NAME ari_processes_component
@@ -295,7 +309,8 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(ari_docset ari_url_document ari_chat_component ari_processes_component
                        ari_paged_table_component
-                       ari_rich_text ari_grants_alone ari_grants_mounted ari_sandbox_mounted PROPERTIES
+                       ari_rich_text ari_snapshot_click ari_grants_alone ari_grants_mounted
+                       ari_sandbox_mounted PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 endif()
 
@@ -430,6 +445,15 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
                 "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/shell_apps.json"
                 "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne" ${_backend})
       set_tests_properties(ari_run_shell_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # The nicotina golden on a real terminal (ARIADNE_SHELL.md 4.12, SH15): a click on a fixture
+      # feed's link opens the signed archive `ari pack` made, served from localhost, at once, with
+      # its badge; a page comes back as kind other. shell_remote_golden checks the rest GL-free.
+      add_test(NAME ari_run_shell_remote_${_backend}
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/shell_remote_tmux_test.sh" $<TARGET_FILE:ari>
+                "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components/shell.ari"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne" ${_backend})
+      set_tests_properties(ari_run_shell_remote_${_backend} PROPERTIES SKIP_RETURN_CODE 77
+        TIMEOUT 90)
       # A file picked in the Runtime's own Open file window (a tvision window on the desktop) and
       # sent in chunks to a probe server (tests/file_pick_upload.ari, docs/ARIADNE.md §10.8).
       add_test(NAME ari_run_file_pick_upload_${_backend}

@@ -795,6 +795,41 @@ cases.push({
   check: v => v.state === 'running' && v.out.some(sent) && uploadedAll(),
 });
 
+// (data-open) of a picked file (docs/ARIADNE.md §5.17): the page's picker is handed a 2x2x2 RawIV
+// of bytes, which open.ari opens into a dataset. The page reads the File a slice at a time: from
+// its event loop in the single-threaded page, from a worker that waits for the page in the
+// threaded one.
+const OPEN = `(() => {
+window.__out = [];
+const log = console.log;
+console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(this, a); };
+const n = 8, buf = new ArrayBuffer(68 + n), v = new DataView(buf);
+let o = 0;
+const f = x => { v.setFloat32(o, x, false); o += 4; };
+const u = x => { v.setUint32(o, x, false); o += 4; };
+f(0); f(0); f(0); f(1); f(1); f(1);  // the extent
+u(n); u(1);                          // vertices, cells
+u(2); u(2); u(2);                    // the dimensions
+f(0); f(0); f(0); f(1); f(1); f(1);  // the origin, the span
+new Uint8Array(buf, 68).set([0, 30, 60, 90, 120, 150, 180, 210]);
+HTMLInputElement.prototype.click = function() {
+  if (this.type !== 'file') return;
+  const dt = new DataTransfer();
+  dt.items.add(new File([buf], 'ct.rawiv', {type: 'application/octet-stream'}));
+  this.files = dt.files;
+  setTimeout(() => this.dispatchEvent(new Event('change')), 50);
+};
+})();`;
+cases.push({
+  name: 'a picked volume opens into a dataset (data-open)',
+  url: `${ORIGIN}/apps/app/?src=open.ari`,
+  inject: OPEN,
+  // The page's print quotes a string (`"open: ..."`), so the line is matched within, as the upload
+  // case's is.
+  check: v => v.state === 'running' &&
+              v.out.some(l => /open: picked:1\/ct\.rawiv ready as volume/.test(l)),
+});
+
 // The orthoslicer (arigl only, not ariglx-web's lean tier): volume_slice planes over a signed
 // distance field and a slice view down the axis a key names, whose document prints one line once
 // its planes are up and the view's camera looks down y. What the page prints is captured as the
@@ -916,6 +951,19 @@ console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(
     inject: LOGGED,
     check: v => v.state === 'running' && v.warnings.length === 0 &&
                 v.out.some(l => /tight_cocone: [1-9]\d* triangles over [1-9]\d* points \(done: /.test(l)),
+  });
+  // The pocket_tunnel and secondary_structures components (T5b): the app makes PDB entry 1GRL's
+  // surface (cvcGL's mesh generator on the PDB file /apps/mol/ preloads); both components run on it
+  // a slice at a time on the single-threaded page and put their results back in the dataset, where
+  // the scene draws them; the document prints one line once both are in (or an error, which fails
+  // the case). Two runs on one thread take a while, so the case allows them 90 s.
+  cases.push({
+    name: "the pocket_tunnel and secondary_structures components run on a PDB molecule's surface",
+    url: `${ORIGIN}/apps/mol/?src=protein_features.ari`,
+    inject: LOGGED,
+    graceMs: 90000,
+    check: v => v.state === 'running' && v.warnings.length === 0 &&
+                v.out.some(l => /protein features: \d+ tunnels, \d+ pockets \(done: .*\); \d+ helices, \d+ sheets \(done: /.test(l)),
   });
   // The contour tiler (arigl only, as the orthoslicer): a contour_lab node reads a Reconstruct
   // series the page config preloads and tiles it as a sliced task on the page's scheduler; the
