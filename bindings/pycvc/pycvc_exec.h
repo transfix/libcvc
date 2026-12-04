@@ -228,11 +228,15 @@ private:
   // random stream are an exec_group's (the app pool's pid source, the app's lock manager), its
   // natives extend the frozen builtins (td 4.2), and its context is chrooted at `name`. Its
   // programs run with owner "pycvc:<name>" (S2-Q7), and its group is the home of the channels
-  // under `name` (its channel_prefixes, S2b).
+  // under `name` (its channel_prefixes, S2b). With `spawn_groups` above 0 it owns a spawn set of
+  // that many groups for its owner (S3-Q13; drive listed: run_batch pumps them), made here and
+  // destroyed before its group, where its programs' spawn-isolated children run.
   Exec(pooled_tag, const std::shared_ptr<cvc::app> &app, const std::string &name,
-       double idle_timeout);
+       double idle_timeout, unsigned spawn_groups = 0);
   // A pooled Exec's group.
   cvc::state_exec::exec_group &group() const;
+  // A pooled Exec's spawn set's groups, in creation order; none without a set.
+  std::vector<cvc::state_exec::exec_group *> spawn_groups() const;
   // A program's outcome in a batch: its result as run() renders it, or what run() would raise.
   struct batch_outcome {
     std::string result;
@@ -242,6 +246,8 @@ private:
   // execs[i % execs.size()], each pooled Exec's programs one at a time and in order, in its env
   // (a fresh extend of its natives with `fresh_env`). It pumps their groups on `pool` in fork-join
   // rounds until every program has ended or passed its idle limit, then waits for their kernels.
+  // A pooled Exec's spawn set's groups are pumped with its group while it runs a program, carry
+  // the batch's notifier, and their busy children count as its program's pending work (S3-Q13).
   // With nothing to pump between rounds it waits once for the batch, on `control`'s wakeup, which
   // its groups' posts notify for the batch (S2-Q6). Once `control.closing` is set, what runs is
   // killed and what has not started is not started. `app`'s group 0 (its exec scheduler), the home

@@ -562,6 +562,222 @@ def test_s2b7_one_prefix_per_pool():
         again.close()
 
 
+# --- S3b (Y) ---
+# S3b.5 (S3.md S3-Q13): ExecPool(..., spawn_groups=k) gives each pooled Exec a spawn set of k groups
+# for its owner tag, in which its programs' spawn-isolated children run; ExecPool.run runs one
+# program on pooled Exec 0 as run_all does. A plain Exec, and a pool with spawn_groups=0, keep the
+# fallback (S3-Q4): the children run in the caller's own scheduler.
+
+
+def _lit(src):
+    """`src` as a DSL string literal."""
+    return '"' + src.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _ps_has(pid):
+    """DSL: 1 when the caller's own scheduler's (ps) lists the pid `pid` evaluates to, else 0."""
+    return (f'(begin (set seen 0) (for r (ps) (if (= (get-attr r "pid") {pid}) (set seen 1) nil)) '
+            "seen)")
+
+
+def _y_parent(key, where=None):
+    """A program that spawn-isolates one child with args (list <its pid> 21) and returns
+    "<same|diff>|<parent lists child>|<child's report>|<where>|<child pid>|<parent pid>". The child
+    reports its ready (its pid) on "<key>.ready", waits for "<key>.go", then sends "<pid> <it lists
+    its parent> go 42" on "<key>.out". `where`, a registered function, is called with the child's
+    pid once it is ready."""
+    child = (f'(begin (msg-send "{key}.ready" (str (self-pid))) '
+             f'(set go (get-attr (msg-recv "{key}.go") "payload")) '
+             f'(msg-send "{key}.out" (str-concat (str (self-pid)) " " '
+             f'(str {_ps_has("(nth args 0)")}) " " go " " (str (* 2 (nth args 1))))) "child")')
+    w = f"({where} c)" if where else '""'
+    return (f"(begin (set me (self-pid)) (set c (spawn-isolated {_lit(child)} \"{key}c\" 0 "
+            f'(list me 21))) (set ready (get-attr (msg-recv "{key}.ready") "payload")) '
+            f'(set w {w}) (set mine {_ps_has("c")}) (msg-send "{key}.go" "go") '
+            f'(set out (get-attr (msg-recv "{key}.out") "payload")) '
+            '(str-concat (if (= ready (str c)) "same" "diff") "|" (str mine) "|" out "|" w "|" '
+            '(str c) "|" (str me)))')
+
+
+def _y_check(res, isolated, owner=None):
+    """_y_parent's result: the child's pid is the one spawn-isolated returned and it got its args
+    and the go; isolated, neither scheduler's (ps) lists the other (the child ran in a spawn group),
+    else both do (it ran in the caller's); `owner`: the child's published row has that owner and the
+    parent as its parent."""
+    ready, mine, out, w, c, me = res.split("|")
+    child, child_sees_parent, go, v = out.split(" ")
+    assert ready == "same" and child == c and go == "go" and v == "42", res
+    seen = "0" if isolated else "1"
+    assert mine == seen and child_sees_parent == seen, res
+    if owner is not None:
+        assert w == f"{owner} {me}", res
+
+
+def _y_where(pool, pid):
+    """ExecPool.info(pid)'s owner and parent_pid, once its group has published the row."""
+    end = time.monotonic() + WAIT
+    row = pool.info(pid)
+    while row is None and time.monotonic() < end:
+        time.sleep(0.001)
+        row = pool.info(pid)
+    return "none" if row is None else f'{row["owner"]} {row["parent_pid"]}'
+
+
+def test_s3by_isolated_children_run_in_the_spawn_groups():
+    # ExecPool(app, threads=t, size=1, spawn_groups=2), t 0 and 2: a program's spawn-isolated child
+    # runs in one of its pooled Exec's spawn groups, not in the Exec's own group (neither's (ps)
+    # lists the other; ExecPool.info has its row, owned by the Exec's tag, parented by the
+    # program), reports by message, and ExecPool.run returns the parent's result; run_all too. An
+    # ExecPool of two, each pooled Exec with its own set (2 x 2 groups), runs one such program on
+    # each in one run_all.
+    for threads in (0, 2):
+        app = pycvc.make_app()
+        pool = pycvc.ExecPool(app, threads=threads, size=1, spawn_groups=2, prefix="y1pool")
+        try:
+            pool.register_fn("y1where", lambda pid: _y_where(pool, pid))
+            _y_check(pool.run(_y_parent("y1", "y1where")), True, "pycvc:y1pool.0")
+            [res] = pool.run_all([_y_parent("y1", "y1where")])
+            _y_check(res, True, "pycvc:y1pool.0")
+        finally:
+            pool.close()
+        two = pycvc.ExecPool(app, size=2, spawn_groups=2, prefix="y1two")
+        try:
+            two.register_fn("y1where", lambda pid: _y_where(two, pid))
+            res = two.run_all([_y_parent("y1", "y1where")] * 2)
+            for i, r in enumerate(res):
+                _y_check(r, True, f"pycvc:y1two.{i}")
+        finally:
+            two.close()
+
+
+def test_s3by_without_a_spawn_set_the_child_runs_here():
+    # The fallback (S3-Q4): a plain Exec's spawn-isolated child, and a pooled one's with
+    # spawn_groups=0 (the default), runs in the caller's own scheduler, with the same results (its
+    # args, its report by message) as a set's child.
+    app = pycvc.make_app()
+    _y_check(pycvc.Exec(app).run(_y_parent("y2")), False)
+    pool = pycvc.ExecPool(app, threads=2, size=1, prefix="y2pool")
+    try:
+        _y_check(pool.run(_y_parent("y2")), False)
+        [res] = pool.run_all([_y_parent("y2")])
+        _y_check(res, False)
+    finally:
+        pool.close()
+
+
+def test_s3by_registered_functions_in_an_isolated_child():
+    # A spawn-isolated child in a spawn group calls the pool's registered functions: a sync one
+    # (pyadd, which takes the GIL on the child's thread), an async one called and awaited through
+    # its future (pytwice, whose kernel posts to the child's group), and one registered after the
+    # pool's first run (late). The kernel takes 50 ms, so the batch waits for it: its result, a post
+    # to the child's group, ends the wait (the group carries the batch's notifier), and no batch
+    # wait runs out with it posted (batch_wait_timeouts 0). A plain Exec's child (the fallback)
+    # gets the same results.
+    child = ('(msg-send "y3.out" (str-concat (str (pyadd 1 2)) " " (str (pytwice 21)) " " '
+             '(str (await (pytwice-async 4))) " " (str (late 5))))')
+    prog = f'(begin (spawn-isolated {_lit(child)}) (get-attr (msg-recv "y3.out") "payload"))'
+    app = pycvc.make_app()
+    pool = pycvc.ExecPool(app, threads=2, size=1, spawn_groups=2, prefix="y3pool")
+    try:
+        pool.register_fn("pyadd", lambda a, b: a + b)
+        pool.register_async_fn("pytwice", lambda x: time.sleep(0.05) or 2 * x)
+        assert pool.run("(pyadd 0 0)") == "0"
+        pool.register_fn("late", lambda x: x + 1)
+        assert pool.run(prog) == "3 42 8 6"
+        assert pool.run_all([prog]) == ["3 42 8 6"]
+        stats = pool.stats()
+        print(f"  ExecPool.stats(): {stats}")
+        assert stats["batch_wait_timeouts"] == 0, stats
+    finally:
+        pool.close()
+    ex = pycvc.Exec(app)
+    ex.register_fn("pyadd", lambda a, b: a + b)
+    ex.register_async_fn("pytwice", lambda x: 2 * x)
+    ex.register_fn("late", lambda x: x + 1)
+    assert ex.run(prog) == "3 42 8 6"
+
+
+def test_s3by_busy_children_keep_their_parent_alive():
+    # idle_timeout 0.2: a program waits in msg-recv for two spawn-isolated children that each work
+    # for 1 s (a loop on the wall clock, so they outlast its idle limit however fast the steps go).
+    # Its own group has nothing pending meanwhile, but its idle rule counts its spawn set's busy
+    # children: it is not killed, through run and through run_all. A child parked with nothing
+    # pending does not keep it alive: waiting on a channel nobody sends to, it is killed at its
+    # idle limit (and the pool goes on working).
+    child = ('(begin (set t0 (now)) (set n 0) '
+             "(while (< (- (now) t0) 1.0) (for i (range 200) (set n (+ n 1)))) "
+             '(msg-send "y4.done" (if (> n 0) "ok" "no")))')
+    prog = (f"(begin (spawn-isolated {_lit(child)}) (spawn-isolated {_lit(child)}) "
+            '(str-concat (get-attr (msg-recv "y4.done") "payload") '
+            '(get-attr (msg-recv "y4.done") "payload")))')
+    app = pycvc.make_app()
+    pool = pycvc.ExecPool(app, threads=2, size=1, spawn_groups=2, prefix="y4pool",
+                          idle_timeout=0.2)
+    try:
+        pool.register_fn("now", time.monotonic)
+        assert pool.run(prog) == "okok"
+        assert pool.run_all([prog]) == ["okok"]
+        idle = _lit('(msg-recv "y4.nobody")')
+        stuck = f'(begin (spawn-isolated {idle}) (msg-recv "y4.never"))'
+        msg = _error(pool.run, stuck)
+        assert msg is not None and "parked with no pending work" in msg, msg
+        assert pool.run("(+ 1 2)") == "3"
+    finally:
+        pool.close()
+
+
+def test_s3by_close_from_an_isolated_child_raises():
+    # ExecPool.close() from inside the batch, through spawn-isolated children in spawn groups,
+    # raises "called from inside its run_all" each time instead of waiting for the batch that waits
+    # for it: from a function four children call on the threads pumping their groups (a worker's or
+    # the batch's own, after some work so the round spreads), and from an async function's kernel
+    # (a pool thread's, which always waits otherwise: the child's call keeps its parent busy and
+    # the batch alive). The batch ends and the pool goes on working.
+    app = pycvc.make_app()
+    pool = pycvc.ExecPool(app, threads=2, size=1, spawn_groups=2, prefix="y5pool")
+    errors = []
+
+    def close_me():
+        errors.append(_error(pool.close))
+        return "tried"
+
+    child = _lit('(begin (set i 0) (while (< i 20000) (set i (+ i 1))) '
+                 '(msg-send "y5.r" (close-me)))')
+    kernel_child = _lit('(msg-send "y5.r" (close-async))')
+    prog = (f"(begin (for i (range 4) (spawn-isolated {child})) (spawn-isolated {kernel_child}) "
+            '(for i (range 5) (msg-recv "y5.r")) "done")')
+    try:
+        pool.register_fn("close-me", close_me)
+        pool.register_async_fn("close-async", close_me)
+        t, out = _in_thread("y5-batch", pool.run, prog)
+        _join(t)
+        assert out.get("value") == "done", out
+        assert len(errors) == 5, errors
+        for e in errors:
+            assert e is not None and "from inside its run_all" in e, errors
+        assert pool.run("(+ 1 1)") == "2"
+    finally:
+        pool.close()
+
+
+def test_s3by_spawn_groups_argument():
+    # spawn_groups is None or an int, 0 or more; anything else raises ValueError.
+    app = pycvc.make_app()
+    for bad in (-1, 1.5, True, "2"):
+        try:
+            pycvc.ExecPool(app, size=1, prefix="y6pool", spawn_groups=bad)
+        except ValueError as e:
+            assert "spawn_groups" in str(e), e
+        else:
+            raise AssertionError(f"spawn_groups={bad!r} was taken")
+    for ok in (None, 0, 1):
+        pool = pycvc.ExecPool(app, size=1, prefix="y6pool", spawn_groups=ok)
+        try:
+            assert pool.run("(+ 2 2)") == "4"
+        finally:
+            pool.close()
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
