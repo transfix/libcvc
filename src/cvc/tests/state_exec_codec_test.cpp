@@ -3107,11 +3107,11 @@ TEST(ClassRestore, AnInheritedMethodWhoseClassIsNotADictIsRefused) {
   node("__type__").value(std::string("list"));
   cvc::state &items = node("__elems__");
   items("__len__").value(std::string("2"));
-  cvc::state &shared = state_list(items).at(0);
+  cvc::state &shared = cvc::state_list(items).at(0);
   shared("__type__").value(std::string("list"));
   shared("__shared__").value(std::string("0"));
-  (void)state_list(shared("__elems__"));
-  cvc::state &inherited = state_list(items).at(1);
+  (void)cvc::state_list(shared("__elems__"));
+  cvc::state &inherited = cvc::state_list(items).at(1);
   inherited("__type__").value(std::string("class_inherited"));
   inherited("__name__").value(std::string("init"));
   inherited("__super__")("__type__").value(std::string("shared_ref"));
