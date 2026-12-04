@@ -1,0 +1,310 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// What a sandbox process may write into the shell's tree (docs/roadmap/ARIADNE_SHELL_SH17.md 4.5,
+// SH17b): see mount_write_gate.h.
+
+#include <algorithm>
+#include <cctype>
+#include <cvc/ariadne/mount_write_gate.h>
+#include <cvc/ariadne/sandbox.h> // kSandboxStateNodeBytes, kSandboxStateNodes
+#include <cvc/core/app.h>
+#include <cvc/state/state.h>
+#include <cvc/state/state_message.h>
+#include <utility>
+
+namespace cvc::ariadne {
+
+namespace {
+
+bool padded(const std::string &s) {
+  return std::isspace(static_cast<unsigned char>(s.front())) ||
+         std::isspace(static_cast<unsigned char>(s.back()));
+}
+
+// PATH's segments, or none when one is empty or padded (the tree would trim or skip it onto
+// another key).
+std::vector<std::string> canonical_segments(const std::string &path) {
+  std::vector<std::string> out;
+  if (path.empty())
+    return out;
+  std::size_t start = 0;
+  for (;;) {
+    const std::size_t dot = path.find(cvc::state::SEPARATOR[0], start);
+    std::string seg =
+        path.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+    if (seg.empty() || padded(seg))
+      return {};
+    out.push_back(std::move(seg));
+    if (dot == std::string::npos)
+      return out;
+    start = dot + 1;
+  }
+}
+
+bool at_or_below(const std::string &path, const std::string &prefix) {
+  return path == prefix ||
+         (path.size() > prefix.size() && path.compare(0, prefix.size(), prefix) == 0 &&
+          path[prefix.size()] == cvc::state::SEPARATOR[0]);
+}
+
+bool subtree_op(cvc::state_mutation_op op) {
+  return op == cvc::state_mutation_op::delete_subtree || op == cvc::state_mutation_op::reset_node;
+}
+
+const char *op_words(cvc::state_mutation_op op) {
+  switch (op) {
+  case cvc::state_mutation_op::set_value:
+    return "a value";
+  case cvc::state_mutation_op::set_data:
+    return "data";
+  case cvc::state_mutation_op::set_comment:
+    return "a comment";
+  case cvc::state_mutation_op::set_hidden:
+    return "a hidden flag";
+  case cvc::state_mutation_op::set_read_only:
+    return "a read-only flag";
+  case cvc::state_mutation_op::touch:
+    return "a touch";
+  case cvc::state_mutation_op::reset_node:
+    return "a reset";
+  case cvc::state_mutation_op::delete_subtree:
+    return "a delete";
+  case cvc::state_mutation_op::delegate_subtree:
+    return "a delegation";
+  case cvc::state_mutation_op::revoke_delegation:
+    return "a revocation";
+  case cvc::state_mutation_op::set_property:
+    return "a property";
+  }
+  return "an operation";
+}
+
+std::string join(const std::vector<std::string> &segs, std::size_t n) {
+  std::string out;
+  for (std::size_t i = 0; i < n && i < segs.size(); ++i)
+    out += (i ? std::string(cvc::state::SEPARATOR) : std::string()) + segs[i];
+  return out;
+}
+
+} // namespace
+
+MountWriteGate::MountWriteGate(std::string root)
+    : _root(std::move(root)), _root_segments(canonical_segments(_root)) {}
+
+void MountWriteGate::set_holes(std::vector<Hole> holes) {
+  std::lock_guard<std::mutex> l(_mu);
+  _holes = std::move(holes);
+}
+
+std::vector<MountWriteGate::Hole> MountWriteGate::holes() const {
+  std::lock_guard<std::mutex> l(_mu);
+  return _holes;
+}
+
+void MountWriteGate::set_codecs(std::set<std::string> codecs) {
+  std::lock_guard<std::mutex> l(_mu);
+  _codecs = std::move(codecs);
+}
+
+bool MountWriteGate::plain_type(const std::string &t) {
+  // The names cvc::app registers for the plain values a state value holds (app.cpp's
+  // registerDefaultTypes), and none: what a value written from text carries.
+  static constexpr const char *kPlain[] = {
+      "",      "std::string",   "bool",           "char",
+      "int",   "unsigned char", "unsigned short", "unsigned int",
+      "float", "double",        "int64",          "uint64"};
+  return std::any_of(std::begin(kPlain), std::end(kPlain), [&](const char *p) { return t == p; });
+}
+
+bool MountWriteGate::below_root(const std::string &path, std::vector<std::string> &rest) const {
+  if (_root_segments.empty() || !at_or_below(path, _root))
+    return false;
+  // Bounded before it is split: what lies below the root is at most kMountWritePathMax bytes.
+  if (path.size() > _root.size() && path.size() - _root.size() - 1 > kMountWritePathMax)
+    return false;
+  const std::vector<std::string> segs = canonical_segments(path);
+  if (segs.size() < _root_segments.size() ||
+      segs.size() - _root_segments.size() > kMountWriteDepthMax)
+    return false;
+  for (std::size_t i = 0; i < _root_segments.size(); ++i)
+    if (segs[i] != _root_segments[i])
+      return false;
+  rest.assign(segs.begin() + static_cast<std::ptrdiff_t>(_root_segments.size()), segs.end());
+  return true;
+}
+
+std::string MountWriteGate::refusal(const cvc::state_mutation &m) const {
+  std::vector<std::string> rest;
+  if (!below_root(m.path, rest))
+    return at_or_below(m.path, _root)
+               ? "a path that is not canonical, or deeper than 16 segments or longer than 512 "
+                 "bytes below its mount"
+               : std::string("a write outside its mount");
+  // Operation. Delegations skip every shard gate, and flags and comments are no program's.
+  switch (m.op) {
+  case cvc::state_mutation_op::set_value:
+  case cvc::state_mutation_op::set_data:
+  case cvc::state_mutation_op::touch:
+  case cvc::state_mutation_op::reset_node:
+  case cvc::state_mutation_op::delete_subtree:
+    break;
+  case cvc::state_mutation_op::delegate_subtree:
+  case cvc::state_mutation_op::revoke_delegation:
+    return std::string(op_words(m.op));
+  default:
+    return std::string(op_words(m.op)) + ", which no program writes";
+  }
+  // Size.
+  const std::size_t bytes =
+      m.string_value.size() + m.type_name.size() +
+      (m.payload.kind == cvc::state_payload_kind::inline_bytes ? m.payload.inline_bytes.size() : 0);
+  if (bytes > kMountWriteValueMax)
+    return "a value larger than 1 MiB (" + std::to_string(bytes) + " bytes)";
+  // Type: a plain value, or data in a listed buffer codec, so that no other decoder runs on the
+  // child's bytes.
+  if (m.op == cvc::state_mutation_op::set_data) {
+    std::lock_guard<std::mutex> l(_mu);
+    if (!_codecs.count(m.type_name))
+      return "data of type '" + m.type_name.substr(0, 64) + "'";
+  } else {
+    if (m.payload.kind != cvc::state_payload_kind::none)
+      return std::string(op_words(m.op)) + " with a payload";
+    if (m.op == cvc::state_mutation_op::set_value && !plain_type(m.type_name))
+      return "a value of type '" + m.type_name.substr(0, 64) + "'";
+  }
+  // Owner.
+  const bool subtree = subtree_op(m.op);
+  if (rest.empty() && subtree)
+    return std::string(op_words(m.op)) + " of its mount's root";
+  if (!rest.empty()) {
+    const std::string &top = rest[0];
+    if (top == "tree" || top == "ariadne" || top == "args" || top == "argv")
+      return "a key the shell owns (" + top + ")";
+    if (world_running()) {
+      if (top == "physics" || top == "vehicles" || top == "entities" || top == "spawns")
+        return "a key its world owns (" + top + ")";
+      if (top == "scene" && (rest.size() == 1 ? subtree : rest[1] == "world"))
+        return "a key its world owns (scene.world)";
+    }
+  }
+  std::lock_guard<std::mutex> l(_mu);
+  for (const Hole &h : _holes) {
+    if (m.path == h.path) {
+      if (m.op != cvc::state_mutation_op::set_value)
+        return std::string(op_words(m.op)) + " on a settings hole";
+      if (!h.writable)
+        return "a write through a read-only settings hole";
+      continue; // through the hole, to its target (check_apply sees where it leads)
+    }
+    if (at_or_below(m.path, h.path))
+      return "a key below a settings hole";
+    if (subtree && at_or_below(h.path, m.path))
+      return std::string(op_words(m.op)) + " that takes a settings hole with it";
+  }
+  return std::string();
+}
+
+std::string MountWriteGate::check_apply(cvc::app &app, const cvc::state_mutation &m) const {
+  std::vector<std::string> rest;
+  if (!below_root(m.path, rest))
+    return "a write outside its mount";
+  cvc::state *cur = cvc::state::instance(app).findDescendant(_root);
+  // Through the tree as the apply walks it (physical children): a link node on the way is the
+  // shell's.
+  for (std::size_t i = 0; cur && i < rest.size(); ++i) {
+    cvc::state *child = cur->findDescendant(rest[i]);
+    if (!child)
+      break; // the rest is made by the write: no link below
+    if (child->isLink()) {
+      const std::string at = _root + cvc::state::SEPARATOR + join(rest, i + 1);
+      if (i + 1 < rest.size())
+        return "a write below a link (" + at + ")";
+      if (m.op != cvc::state_mutation_op::set_value)
+        return std::string(op_words(m.op)) + " on a link (" + at + ")";
+      // A value lands where a writable transparent link leads, and on the link node otherwise.
+      if (child->linkMode() != cvc::state::link_mode::transparent || !child->linkWritable())
+        return "a write on a link it may not write through (" + at + ")";
+      const cvc::state::link_resolution r = child->resolveLink();
+      if (r.kind != cvc::state::link_resolution_kind::resolved || !r.target)
+        return "a write through a link that leads nowhere (" + at + ")";
+      const std::string target = r.target->fullName();
+      if (at_or_below(target, _root))
+        return std::string();
+      std::lock_guard<std::mutex> l(_mu);
+      for (const Hole &h : _holes)
+        if (h.path == at && h.writable)
+          return std::string(); // a settings hole planted read-write: as in process
+      return "a write through a link to outside its mount (" + at + " -> " + target + ")";
+    }
+    cur = child;
+  }
+  // A reset or a delete over a link to outside the mount would take what the shell planted.
+  if (subtree_op(m.op) && cur && rest.size() > 0) {
+    if (cvc::state *top = cvc::state::instance(app).findDescendant(m.path)) {
+      std::vector<cvc::state *> todo{top};
+      std::size_t seen = 0;
+      while (!todo.empty() && ++seen <= kSandboxStateNodes) {
+        cvc::state *n = todo.back();
+        todo.pop_back();
+        if (n->isLink()) {
+          const std::string target = n->linkTarget();
+          if (!at_or_below(target, _root))
+            return std::string(op_words(m.op)) + " that takes a link to outside its mount (" +
+                   n->fullName() + ")";
+          continue;
+        }
+        for (const std::string &c : n->childNames())
+          if (cvc::state *child = n->findDescendant(c))
+            todo.push_back(child);
+      }
+    }
+  }
+  return std::string();
+}
+
+std::uint64_t MountWriteGate::added_bytes(cvc::app &app, const cvc::state_mutation &m) const {
+  if (m.op != cvc::state_mutation_op::set_value && m.op != cvc::state_mutation_op::set_data &&
+      m.op != cvc::state_mutation_op::touch)
+    return 0; // a delete or reset frees
+  std::vector<std::string> rest;
+  if (!below_root(m.path, rest))
+    return 0;
+  cvc::state *cur = cvc::state::instance(app).findDescendant(_root);
+  std::uint64_t made = 0;
+  std::size_t i = 0;
+  if (!cur) // the root itself is made too
+    made += kSandboxStateNodeBytes + (_root_segments.empty() ? 0 : _root_segments.back().size());
+  for (; cur && i < rest.size(); ++i) {
+    cvc::state *child = cur->findDescendant(rest[i]);
+    if (!child)
+      break;
+    cur = child;
+  }
+  for (std::size_t j = (cur ? i : 0); j < rest.size(); ++j)
+    made += kSandboxStateNodeBytes + rest[j].size();
+  const std::uint64_t old = (cur && i == rest.size()) ? cur->value().size() : 0;
+  const std::uint64_t now = m.op == cvc::state_mutation_op::set_value ? m.string_value.size()
+                            : m.op == cvc::state_mutation_op::set_data
+                                ? m.payload.inline_bytes.size()
+                                : old;
+  return made + (now > old ? now - old : 0);
+}
+
+bool MountWriteGate::admit(const std::string &, const cvc::state_mutation &m) const {
+  return refusal(m).empty();
+}
+
+bool MountWriteGate::admit(const std::string &, const cvc::state_message &m) const {
+  std::vector<std::string> rest;
+  return below_root(m.path, rest) && m.bytes.size() + m.string_value.size() <= kMountWriteValueMax;
+}
+
+} // namespace cvc::ariadne

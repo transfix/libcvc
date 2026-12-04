@@ -1,10 +1,10 @@
 # Ariadne shell SH17: sandboxed applications in processes of their own
 
 *Design and plan, 2026-11-30, at master b02b33470. Joe approved its decisions (section 7) on
-2026-11-30, as recommended. SH17a is built (5.1); the rest is not. It is the "design
-of its own" that phase SH17 of [ARIADNE_SHELL.md](ARIADNE_SHELL.md) asks for ("the shell doc"
-below). Other short names: td = [STATE_EXEC_THREADED.md](../STATE_EXEC_THREADED.md), the guide =
-[STATE_EXEC_DEVELOPER_GUIDE.md](../STATE_EXEC_DEVELOPER_GUIDE.md), locks =
+2026-11-30, as recommended. SH17a and SH17b are built (5.1, 5.2); the rest is not. It is the
+"design of its own" that phase SH17 of [ARIADNE_SHELL.md](ARIADNE_SHELL.md) asks for ("the shell
+doc" below). Other short names: td = [STATE_EXEC_THREADED.md](../STATE_EXEC_THREADED.md), the
+guide = [STATE_EXEC_DEVELOPER_GUIDE.md](../STATE_EXEC_DEVELOPER_GUIDE.md), locks =
 [STATE_EXEC_LOCKS.md](../STATE_EXEC_LOCKS.md). Citations are `path:line` at b02b33470; implementers
 re-check each one before editing. Section 10 says how the facts were gathered and checked. The
 decisions are section 7. SH17-Q1 amended the premise of the shell doc's decision 13: read it
@@ -1345,6 +1345,166 @@ process has three threads of its own: its reader, its writer and its log.
 
 The DLLs' and shared libraries' shared pages are not counted. An application's worst case is
 therefore twice its cap plus this base.
+
+### 5.2 As built in SH17b
+
+**Where it is.**
+
+- The transport is `cvc::state_transport_pipe` (`inc/cvc/state/state_transport_pipe.h`,
+  `src/cvc/state/state_transport_pipe.cpp`). It does not own the pipe: its owner feeds it what the
+  pipe's reader reads and gives it a function that queues framed bytes for the writer. On the
+  shell's side that is SandboxProcess's reader and send queue; in ari-sandbox, its read loop.
+- The write gate is `cvc::ariadne::MountWriteGate` (`inc/cvc/ariadne/mount_write_gate.h`), a
+  `state_inbound_gate` as `room_write_gate` is.
+- The shell's side of an application's state is `cvc::ariadne::SandboxReplica`
+  (`inc/cvc/ariadne/sandbox_replica.h`): the shard, the gate, the held queue, the snapshot, the
+  holes and the answers. The Runtime keeps one per running out-of-process application
+  (`MountSlot::replica`; `sync_replica`, `apply_sandboxes`, `pump_sandboxes`;
+  `Runtime::sandbox_replica(scope)`).
+- In ari-sandbox, `open {root}` makes the replica: a `cvc::app` of its own and an ordinary shard
+  rooted at the same path.
+- The fuzz target is `fuzz_sh17_pipe`, with its ctest smoke pass. The tests are
+  `state_transport_pipe_test` and `ariadne_sandbox_replica_test`, beside SH17a's
+  `ariadne_sandbox_process_test`; the fallback's is in `ariadne_sandbox_test`.
+
+**The build gate** (Joe, 2026-12-01: "Keep Frame, need protobuf"). `CVC_SANDBOX_PROCESSES` (on by
+default) generates the `Frame` messages whenever protobuf is found, not only with `CVC_ENABLE_GRPC`
+or `CVC_ENABLE_WS`, and then builds `state_transport_pipe`, ari-sandbox, their tests and the fuzz
+target (`CVC_SANDBOX_PROCESSES_ENABLED`). Why this gate:
+
+- One proto and one codec serve all three transports, and the gRPC and WebSocket options keep
+  requiring protobuf as before. A separate option to turn the messages on would only add a way to
+  build the shell without isolation by mistake.
+- Found is not enough. A protobuf built by a newer compiler than the one building libcvc is found
+  and then fails to link libcvc: this box's `.deps\libcvc` holds protobuf 28.3 built by a newer
+  MSVC (`__std_rotate`, `memswap<16>` unresolved). So the gate links a small program against it
+  first (`CVC_PROTOBUF_LINKS`: RepeatedField's swap and the text format, as the generated messages
+  use them), in the build's own configuration (try_compile's default, Debug, never links a
+  Release protobuf on MSVC). A protobuf that fails it leaves sandbox processes off and says why.
+- A build without them (no protobuf, a protobuf that does not link, or the option off) runs a
+  sandboxed document whose slot asks for its own process in the shell's process, under SH12, its
+  entry's `badge` *not isolated* (SH17-Q9's fallback). `SandboxOptions::available` is that
+  build's answer; a test sets it off to take the same path
+  (`AriadneSandbox.WithoutSandboxProcessesItRunsHereBadgedNotIsolated`).
+
+**The wire.** SH17a's framing (a 4-byte little-endian length, at most 4 MiB) with a protobuf
+`Frame` in it.
+
+- `Hello` gains `SandboxHello sandbox = 6`: the protocol, the build id, the capabilities, the
+  application, the pid range and the warm-up's pid, SH17a's fields one for one. Absent on gRPC and
+  WS, where it is an unknown field to an older peer.
+- The shell speaks first: its Hello is queued before the process starts, so it is the first frame
+  the child reads. The child's Hello must name `sandbox_<slot>` in cluster `sandbox`; the shell's
+  is `shell`.
+- `Ping` and `Pong` both ways, as gRPC and WS use them (a round trip, the answerer's wall clock).
+- **Control messages** (a deviation in the detail, not the decision). 4.10 puts control on
+  "reserved paths under the mount". The link's own control (close, `open {root}`, the replies,
+  the tests' hooks) comes before any mount is open and outlives one (Quit, Restart), so it rides
+  `Message` frames on the pipe's own paths, `@sandbox.<kind>`, each with one CBOR map whose `"k"`
+  names it, decoded strictly. The shell takes `close` and `reply`; any other kind, or a payload
+  that is not such a map, closes the pipe. SH17c's calls, replies and ticks can go under the mount
+  or there; SH17c decides.
+- **The frames taken**: Hello (once, first), Ping, Pong, Mutation, Message, SnapshotRequest,
+  SnapshotResponse, ChunkRequest, ChunkResponse. Heartbeat, MediaFrame, DeviceProof,
+  PoseSnapshot, a Frame with no kind or one this build does not know (it parses as none), a body
+  that is not a Frame, a frame before Hello and a second Hello each close the pipe, named:
+  "killed: it sent a frame the pipe does not take (heartbeat)".
+
+**The transport.** Beside what gRPC and WS offer (publish, messages, push and requested snapshots,
+chunks by digest, link reports, the read scope, the inbound gate), it has what the shell needs:
+
+- `set_hold_inbound(n)`: what the gate admits waits instead of being applied on the reader's
+  thread; `take_inbound(max)` hands it to the shell's thread. One past `n` closes the pipe.
+- `set_on_refused`: each refused mutation or message, with why, for the shell to count and answer.
+- The gate and the read scope may be set after the peer's Hello (the shell installs them as the
+  mount opens): the peer's id is bound, and its scope asked for, at once.
+- `encode_state_pipe_frame` / `decode_state_pipe_frame`: frames without protobuf in the caller,
+  for the tests and the fuzz target.
+
+**The replica** (4.5 part 1).
+
+- One `state_cluster_shard` per process, rooted at the mount's subtree. Its adapter is attached
+  directly, so it never becomes the app's default shard (`cvc::state::sendMessage` keeps its own).
+- **On open**: `open {root}`, then the subtree as one pushed snapshot. It follows no link: a
+  settings hole crosses as its value under its own path, nothing under a hole crosses, and a link
+  that is not a hole crosses as the node's own value.
+- **Out of the shell**, at the drain's end (`Runtime::drain_end`, after the frame's pump): the
+  shard's journal (the shell's writes under the mount, but none under a hole), then each hole's
+  value whenever its target's revision moved.
+- **Into the shell**, at the drain's start (`Runtime::drain_begin`): at most 2000 admitted writes,
+  each checked again against the tree (links, memory), then stamped with the shell's own HLC time
+  and sequence and applied through the shard. A child's own SnapshotRequest is answered with
+  nothing (the tree is read on the shell's thread only), and a snapshot it pushes is never applied.
+- **Refusals**: counted by reason, the first posted once (*&lt;name&gt;: it was refused &lt;why&gt;
+  (&lt;key&gt;)*). One under the mount is answered on the shell's thread: a value with the key's
+  value as the shell has it (a hole's: its target's), a reset or delete with the subtree as a
+  snapshot, a key the shell lacks with an untimed delete. One outside the mount, or on a path that
+  is not canonical, gets nothing.
+- **Holes**: the Runtime gives the replica `settings_holes_` each frame, as
+  `<sub>.host.settings.<name>` with its target and whether it is planted read-write.
+
+**The gate as built** (4.5's list, with what the code asked for).
+
+- **Path**: at or below the mount's root, canonical, at most 16 segments and 512 bytes below the
+  root (counted below it, so a deeply nested mount's keys are bounded alike).
+- **Operation**: a value, data, a touch, a reset or a delete. Refused: delegations and revocations,
+  read-only and hidden flags, and also comments and properties. No program writes those (the DSL
+  has no verb for either), and SH12's weight (`sandbox_state_bytes`) counts neither, so admitting
+  them would let a child grow the shell's copy past its memory cap. A reset or delete of the root
+  itself is refused.
+- **Size**: the value, its type name and an inline payload together at most 1 MiB.
+- **Type**: a value's `type_name` one of the plain types `cvc::app` registers ("", `std::string`,
+  `bool`, `int`, `double`, `int64`, ...). Data only in a listed buffer codec, and the list is
+  empty in SH17b: 4.6 says the geometry codec sizes its arrays from the header before checking the
+  bytes, so admitting `cvc.geometry.v1` or `cvc.volume.v1` before SH17d's validators would let a
+  forged header allocate in the shell. SH17d adds each codec with its validator
+  (`MountWriteGate::set_codecs`).
+- **Owner**: `tree`, `ariadne`, `args`, `argv`; while a world runs (in SH17b: the mount carries a
+  scene or a world block) `scene.world`, `physics`, `vehicles`, `entities`, `spawns`; a reset or
+  delete that would take one of these with it. `viewers.main.camera.*` is admitted.
+- **Holes**: a value on a hole planted read-write goes through it to its target, as in process; on
+  a read-only hole it is refused; anything else on a hole, anything below one, and a reset or
+  delete over one is refused.
+- **Links**, against the tree as the write is applied: a write below a link node is refused; a
+  value on one is taken only when the link is writable and transparent and leads inside the mount,
+  or it is a hole planted read-write; a reset or delete over a link to outside the mount is
+  refused. With SH17-Q14's fixes (#1669) no sandboxed document plants a `/` link, seed or bind, and
+  the gate refuses the same out of process.
+- **Memory**: the mount's weight (SH12's) once a batch, plus each write's share (`added_bytes`);
+  a write that would pass the cap is refused.
+- **Origin**: the transport binds the child's Hello id; a mutation or message naming another
+  origin is refused.
+
+**Measured** (Windows 11, MSVC Release, on 2026-12-04; `CVC_SH17_BENCH=1
+ariadne_sandbox_replica_test --gtest_filter=*Sh17RoundtripBench`, three runs, 2000 each after 50
+to warm up). The machine was not quiet: another session was compiling, with the CPU at 100%. Each
+cell gives the three runs' range:
+
+| `sh17.roundtrip` | p50 | p99 | max |
+|---|---|---|---|
+| a call's round trip (a control message and its reply) | 64-72 µs | 142-188 µs | 0.26-1.21 ms |
+| a click's trivial write (pump, the child's reaction, the gate, apply) | 84-90 µs | 212-235 µs | 0.91-1.24 ms |
+
+So the transport's share is about a tenth of 4.10's budget of 2 ms at p99, under load. The bench
+fails if a click's write passes 2 ms at p99.
+
+The frame-count test (`Shell.AClicksWriteIsInTheShellsCopyByTheNextFrame`, frames paced at 60 Hz,
+20 clicks) had every click's write in the shell's copy by frame N+1 locally; CI allows N+2 and the
+test prints and records which. 4.5's numbers stay as proposed: 2000 writes a frame and a backlog of
+10,000 (`Shell.TheBacklogLimitStopsTheApplication`).
+
+**Left for later, found here.**
+
+- Protobuf logs a line to stderr for a string field with invalid UTF-8 as it parses one; the frame
+  then closes the pipe. On a terminal host that line reaches the screen, once per such frame. gRPC
+  and WS have the same. Carrying the pipe's strings as `bytes`, or routing absl's log to the
+  shell's, would end it.
+- A value under the mount larger than a frame (4 MiB) is not sent, and counted
+  (`frames_unsent`): the replica lacks it. SH17d's chunks carry large buffers.
+- Links inside the mount (a nested `load:`'s holes) cross as their nodes' own values. SH17c, whose
+  programs read through them, reproduces them in the child.
+- The `Frame` codec is now in three files (gRPC, WS, the pipe), byte for byte. Extracting it is
+  the WS plan's step 1.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 

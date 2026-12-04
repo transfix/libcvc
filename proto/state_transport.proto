@@ -67,6 +67,21 @@ message Hello {
   // local_address_toward): an address, without a port. A relay logs it (client_registry.h). Empty
   // from a relay, and from a browser, which can't see it.
   string local_address = 5;
+  // A sandbox process's own (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2, 4.10): set only on the pipe
+  // between the Ariadne shell and one of its sandbox processes (state_transport_pipe). Absent
+  // everywhere else.
+  SandboxHello sandbox = 6;
+}
+
+// What a sandbox process says of itself in its Hello, and the shell in its answer
+// (ARIADNE_SHELL_SH17.md 4.3: the capabilities both processes have).
+message SandboxHello {
+  uint32 protocol = 1;              // the pipe's version (kSandboxProtocol)
+  string build_id = 2;              // the build it is from; the shell refuses another one
+  repeated string capabilities = 3; // what it can run (state_exec, ...)
+  string app = 4;                   // the application it was started for
+  int64 pid_base = 5;               // its pid range's first pid (its slot << 24)
+  int64 warm_pid = 6;               // the pid its warm-up drew, in that range
 }
 
 // A device's answer to its relay's Hello.nonce: its Ed25519 public key for this relay (32 bytes)

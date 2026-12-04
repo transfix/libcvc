@@ -47,6 +47,7 @@
 #include <cvc/ariadne/rich_text.h>    // §5.20 parse_text_style
 #include <cvc/ariadne/sandbox.h>      // SH12: a document from a file or the network, default deny
 #include <cvc/ariadne/sandbox_process.h>   // SH17a: ... in a process of its own
+#include <cvc/ariadne/sandbox_replica.h>   // SH17b: ... its state across the pipe
 #include <cvc/ariadne/stream_intrinsics.h> // retarget_document_streams: a move takes its streams
 #include <cvc/ariadne/uri.h>               // parse_uri: a mount's principal (ARIADNE_SHELL.md 4.12)
 #include <cvc/core/app.h>
@@ -3233,6 +3234,11 @@ struct Runtime::Impl {
     bool own_process = false;
     bool awaiting_hello = false; // its first process is starting: it opens once that answers
     std::shared_ptr<SandboxProcess> process;
+    // SH17b its state across that process's pipe, while the process runs and it is open; and
+    // whether it asked for a process this shell cannot start (SH17-Q9: it runs here, "not
+    // isolated").
+    std::unique_ptr<SandboxReplica> replica;
+    bool not_isolated = false;
     std::shared_ptr<const ProcessesSpec> processes;
     std::string stopped;
     bool holding = false;
@@ -3254,6 +3260,13 @@ struct Runtime::Impl {
   void open_or_start(MountSlot &slot, const Widget &w);
   void stop_sandboxed(const std::string &sub, MountSlot &slot, const std::string &why);
   void watch_sandboxes();
+  // SH17b the replica of each running out-of-process application: made and opened once its process
+  // runs and it is open, gone once either ends; what its gate holds it to; the child's writes
+  // applied at the drain's start, the shell's sent at its end.
+  void sync_replica(const std::string &sub, MountSlot &slot);
+  void feed_replica(const std::string &sub, MountSlot &slot);
+  void apply_sandboxes();
+  void pump_sandboxes();
   // ARIADNE_SHELL.md 4.3 (SH3): the mounts that carry a scene or datasets, as
   // plan_windows_menu last walked the tree: each load: and each open mounts: entry, with what its
   // world does in the background (Runtime::scene_mounts).
@@ -8204,6 +8217,8 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   // 4.12 (SH14) the badge its windows and its menu carry: where it comes from, how far it is
   // trusted, and who asked to open it.
   slot.badge = slot.opening ? sheet_badge(slot) : std::string();
+  if (slot.not_isolated) // ARIADNE_SHELL_SH17.md SH17-Q9 it asked for a process of its own
+    slot.badge += (slot.badge.empty() ? "" : ", ") + std::string("not isolated");
   if (slot.badge.empty())
     badges_.erase(sub);
   else
@@ -8350,7 +8365,11 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
   if (!slot.stopped.empty())
     return; // stopped before it opened: until its entry is opened again
   const std::string sub = resolve_bind(slot.parent_scope, "includes." + slot.as);
-  if (!slot.process && !slot.wrapper && wants_own_process(slot, w)) {
+  if (!slot.process && !slot.wrapper && wants_own_process(slot, w) && !sandbox_options_.available) {
+    // SH17-Q9: a shell that starts no sandbox process (a build without protobuf) runs it here,
+    // under SH12's sandbox, and its badge says so.
+    slot.not_isolated = true;
+  } else if (!slot.process && !slot.wrapper && wants_own_process(slot, w)) {
     slot.own_process = true;
     slot.processes = w.mounts->processes;
     if (const std::string why = start_sandbox(slot); !why.empty())
@@ -8374,6 +8393,7 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
     slot.process->close();
     slot.process.reset();
   }
+  sync_replica(sub, slot); // SH17b its state crosses from now, beginning with a snapshot
 }
 
 // 4.8 its process stopped on its own (it crashed, exited, or was killed for not reading): the
@@ -8383,6 +8403,7 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
 // it is not opened.
 void Runtime::Impl::stop_sandboxed(const std::string &sub, MountSlot &slot,
                                    const std::string &why) {
+  slot.replica.reset();
   slot.process.reset();
   slot.holding = false;
   slot.stopped = why.empty() ? std::string("it stopped") : why;
@@ -8457,6 +8478,72 @@ void Runtime::Impl::watch_sandboxes() {
         slot.hang_notice = 0;
       }
     }
+  }
+  for (auto &[sub, slot] : mount_slots_) // SH17b each one's state, while its process runs
+    if (slot.own_process || slot.replica)
+      sync_replica(sub, slot);
+}
+
+// ── an out-of-process application's state (docs/roadmap/ARIADNE_SHELL_SH17.md 4.5; SH17b) ────────
+// The shell's tree stays the tree of record for its subtree; its process holds a replica at the
+// same path (sandbox_replica.h). Its programs still run here until SH17c, so in SH17b the shell's
+// own writes (and theirs) cross to the replica, and the replica's (ari-sandbox-test's hooks) cross
+// back through the write gate.
+
+void Runtime::Impl::sync_replica(const std::string &sub, MountSlot &slot) {
+  const bool want = slot.own_process && slot.process && slot.wrapper && !slot.holding &&
+                    slot.process->state() == SandboxState::running && app_running(sub);
+  if (!want) {
+    slot.replica.reset();
+    return;
+  }
+  if (slot.replica && slot.replica->process() == slot.process)
+    return;
+  slot.replica = std::make_unique<SandboxReplica>(app, slot.process, sub);
+  feed_replica(sub, slot); // its holes before its snapshot
+  if (!slot.replica->open())
+    slot.replica.reset(); // its process went meanwhile: watch_sandboxes says why next frame
+}
+
+void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
+  std::vector<MountWriteGate::Hole> holes;
+  if (const auto h = settings_holes_.find(sub); h != settings_holes_.end())
+    for (const SettingsHole &one : h->second)
+      holes.push_back({resolve_bind(sub, "host.settings." + one.name), one.target, one.writable});
+  slot.replica->set_holes(std::move(holes));
+  // 4.5 the world's keys, while a world runs: the mount carries a scene or a world block.
+  const std::shared_ptr<const MountScene> &scene = slot.wrapper->mount_scene;
+  slot.replica->set_world_running(scene && (scene->has_world || scene->has_scene()));
+  slot.replica->set_memory_cap(slot.budget.memory);
+}
+
+// At the drain's start: what each process wrote since, at most 2000 each, applied where the
+// tree's other writes are applied (this thread), so a write that came before the frame is drawn
+// in it. The first refusal is posted once.
+void Runtime::Impl::apply_sandboxes() {
+  for (auto &[sub, slot] : mount_slots_) {
+    if (!slot.replica)
+      continue;
+    slot.replica->apply();
+    if (const std::string why = slot.replica->take_notice(); !why.empty()) {
+      cvc::notification n;
+      n.text = slot.name + ": " + why;
+      n.level = 1;
+      n.path = sub;
+      n.source = notify_source(slot.parent_scope);
+      cvc::notify(app, std::move(n));
+    }
+  }
+}
+
+// At the drain's end, once this frame's programs and widgets have written: what the shell wrote
+// under each mount since, and its holes' new values, to its process.
+void Runtime::Impl::pump_sandboxes() {
+  for (auto &[sub, slot] : mount_slots_) {
+    if (!slot.replica)
+      continue;
+    feed_replica(sub, slot);
+    slot.replica->pump();
   }
 }
 
@@ -14052,6 +14139,8 @@ void Runtime::drain_begin() {
   // A sign-in in progress (oidc_host.h) takes its step first: a reply, a browser's redirect, a
   // device poll that is due. It writes its status to the state tree on this thread.
   pump_oidc(m_->app);
+  // ARIADNE_SHELL_SH17.md 4.5 (SH17b) what the sandbox processes wrote since, through their gates.
+  m.apply_sandboxes();
   // Run the queued action events on the host thread, then clear. Never called
   // from inside render() (the deferred intent-buffer discipline, §7.2/§4.7). The keys pressed since
   // the last drain queue theirs first.
@@ -14116,6 +14205,9 @@ void Runtime::drain_end() {
     m.pump_frame();
   // Then sweep the finished ones, where the document's processes run.
   m.sweep_document();
+  // ARIADNE_SHELL_SH17.md 4.5 (SH17b) what this frame wrote under each out-of-process mount, to
+  // its process, now: its reaction can come back before the next frame's drain.
+  m.pump_sandboxes();
 }
 
 cvc::state_exec::exec_group *Runtime::isolated_group() const {
@@ -14214,6 +14306,11 @@ void Runtime::set_sandbox_options(const SandboxOptions &options) { m_->sandbox_o
 std::shared_ptr<SandboxProcess> Runtime::sandbox_process(const std::string &scope) const {
   const auto s = m_->mount_slots_.find(scope);
   return s == m_->mount_slots_.end() ? nullptr : s->second.process;
+}
+
+SandboxReplica *Runtime::sandbox_replica(const std::string &scope) const {
+  const auto s = m_->mount_slots_.find(scope);
+  return s == m_->mount_slots_.end() ? nullptr : s->second.replica.get();
 }
 
 std::vector<Runtime::MountState> Runtime::mounts() const {

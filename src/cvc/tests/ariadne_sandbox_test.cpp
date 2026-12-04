@@ -20,6 +20,7 @@
 #include <cvc/ariadne/net_host.h> // enable_net: the network verbs, sandboxed
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
+#include <cvc/ariadne/sandbox_process.h> // SH17-Q9: no sandbox process, "not isolated"
 #include <cvc/ariadne/scene_geometry.h> // read_scene_node_geometry: a scene's model, read
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
@@ -1434,6 +1435,56 @@ root:
   EXPECT_EQ(status, "refused");
   EXPECT_TRUE(contains(error("dem"), "its scene's 'ground': 'ground.npy' is a .npy file"))
       << error("dem");
+}
+
+// docs/roadmap/ARIADNE_SHELL_SH17.md SH17-Q9 (SH17b): a shell that starts no sandbox process (a
+// build without protobuf, where sandbox_processes_available() is false) runs a sandboxed document
+// whose slot asks for a process of its own here, under SH12's sandbox, badged "not isolated". A
+// build with sandbox processes takes the same path with SandboxOptions::available off. Its slot
+// left at in process (the setting off), no badge.
+TEST(AriadneSandbox, WithoutSandboxProcessesItRunsHereBadgedNotIsolated) {
+  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_not_isolated";
+  fs::remove_all(dir);
+  const fs::path shell = write_file(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    processes: { bind: settings.processes }
+)");
+  const fs::path doc =
+      write_file(dir, "apps/boxed.ari", R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+init: |
+  (state-set "ran" 1)
+  (state-set "copied" (if (has? "clipboard-set") "yes" "no"))
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: hello
+)");
+  for (const bool own : {true, false}) {
+    SCOPED_TRACE(own ? "processes: own" : "in process");
+    cvc::app app;
+    NullBackend be;
+    AppRuntime art(app, "ui.shell");
+    art.set_backend(be);
+    SandboxOptions o;
+    if (sandbox_processes_available())
+      o.available = false; // as a build without protobuf is
+    EXPECT_FALSE(o.available);
+    art.runtime().set_sandbox_options(o);
+    cvc::state &tree = cvc::state::instance(app);
+    tree("ui.shell.settings.processes.own").value(own ? "1" : "0");
+    art.load(shell.string());
+    tree("ui.shell.apps.boxed.uri").value(doc.generic_string());
+    ASSERT_TRUE(
+        pump_until(art.runtime(), [&] { return val(app, "ui.shell.apps.boxed.status") == "open"; }))
+        << val(app, "ui.shell.apps.boxed.status") << ": " << val(app, "ui.shell.apps.boxed.error");
+    EXPECT_EQ(val(app, "ui.shell.includes.boxed.ran"), "1") << "its init: ran in this process";
+    EXPECT_EQ(val(app, "ui.shell.includes.boxed.copied"), "no") << "under SH12's sandbox";
+    EXPECT_EQ(art.runtime().sandbox_process("ui.shell.includes.boxed"), nullptr);
+    EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), own ? "not isolated" : "");
+  }
+  fs::remove_all(dir);
 }
 
 } // namespace

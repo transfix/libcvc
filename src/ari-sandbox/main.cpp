@@ -9,16 +9,22 @@
 */
 
 // ari-sandbox — a sandboxed application's own process (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2,
-// SH17a). The Ariadne shell starts it (cvc/ariadne/sandbox_process.h) with its pipe:
+// 4.5, 4.10; SH17a and SH17b). The Ariadne shell starts it (cvc/ariadne/sandbox_process.h) with
+// its pipe:
 //
 //   ari-sandbox --fd 3 --slot N --app ID                  (POSIX: a socketpair end as fd 3)
 //   ari-sandbox --in H --out H --slot N --app ID          (Windows: two inherited pipe handles)
 //
-// It warms up (the evaluator runs once, its pid drawn from its range, slot << 24), sends Hello
-// with the protocol, the build id built into it and its capabilities, then answers ping with
-// pong and ends at close, or when its pipe ends (the shell is gone: how it dies with the shell on
-// macOS and the BSDs). Its stdout and stderr are the shell's log pipe. Nothing of a document runs
-// here yet (SH17c), and it is not confined yet (SH17e).
+// The pipe carries the state transport's protobuf Frame (state_transport_pipe). It warms up (the
+// evaluator runs once, its pid drawn from its range, slot << 24) and sends Hello with the
+// protocol, the build id built into it and its capabilities. It answers ping with pong, and ends
+// at close, or when its pipe ends (the shell is gone: how it dies with the shell on macOS and the
+// BSDs). Its stdout and stderr are the shell's log pipe.
+//
+// SH17b: at open {root} it holds a replica of the mount's state, rooted at the same path as the
+// shell's subtree, in a cvc::app of its own: the shell's snapshot, then the shell's writes there,
+// come in on the pipe, and its own writes there go back (the shell's mount_write_gate judges each).
+// Nothing of a document runs here yet (SH17c), and it is not confined yet (SH17e).
 //
 // Built with CVC_SANDBOX_TEST_HOOKS (ari-sandbox-test), it also takes the tests' hooks:
 //   --test-crash-at-start          crash before Hello
@@ -26,10 +32,18 @@
 //   --test-no-hello                never send Hello
 //   --test-print N                 write N lines to stdout and to stderr before Hello
 //   --test-start-delay MS          wait MS before anything else (a slow start)
+// and these control messages:
 //   {k: test.crash}                crash
 //   {k: test.stop_reading}         stop reading its pipe (and answering)
-//   {k: test.send, body: V}        send a frame whose body is V, whatever V is
 //   {k: test.exit, code: N}        exit with N
+//   {k: test.send, body: B, length: N}  write the bytes B as one frame, its length N when given
+//                                  (a frame of the test's making, whatever it is)
+//   {k: test.write, path: P, value: V}  write V at P in its replica (sent to the shell as its own)
+//   {k: test.flood, path: P, n: N} write N keys P.0 .. P.N-1 in its replica at once
+//   {k: test.react, from: F, to: T}     from now on, write each new value of F at T: an
+//                                  application's trivial reaction to the shell's write
+//   {k: test.dump, id: I}          reply with every key of its app tree and its value
+//   {k: test.echo, id: I}          reply at once (a call's round trip, the bench)
 
 #include <atomic>
 #include <chrono>
@@ -39,7 +53,12 @@
 #include <ctime>
 #include <cvc/ariadne/sandbox_build.h>
 #include <cvc/ariadne/sandbox_process.h>
+#include <cvc/core/app.h>
+#include <cvc/state/state.h>
+#include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/value_cbor.h>
+#include <cvc/state/state_transport_pipe.h>
 #include <iostream>
 #include <locale>
 #include <memory>
@@ -147,6 +166,28 @@ void usage() {
                "(docs/roadmap/ARIADNE_SHELL_SH17.md). It is not run by hand.\n";
 }
 
+std::string text_of(const se::value_t &v) {
+  if (const auto *s = std::get_if<std::string>(&v.v))
+    return *s;
+  if (const auto *i = std::get_if<std::int64_t>(&v.v))
+    return std::to_string(*i);
+  return std::string();
+}
+
+// The mount's replica (SH17b): the shell's subtree, at the same path, in an app of its own.
+struct Replica {
+  cvc::app app;
+  std::unique_ptr<cvc::state_cluster_shard> shard;
+  std::string root;
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+  struct Reaction {
+    std::string from, to;
+    std::uint64_t seen = 0;
+  };
+  std::vector<Reaction> reactions;
+#endif
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -229,63 +270,167 @@ int main(int argc, char **argv) {
     for (;;)
       std::this_thread::sleep_for(std::chrono::hours(1));
 #endif
-  std::vector<se::value_t> caps;
-  for (const std::string &c : ca::sandbox_capabilities())
-    caps.emplace_back(c);
+
+  // Its end of the pipe. A frame from the shell it cannot read ends it: the shell sees the exit.
+  bool done = false;
+  int exit_code = 0;
+  cvc::state_transport_pipe transport(
+      ca::sandbox_node_id(static_cast<int>(slot)), ca::kSandboxCluster,
+      [&pipe](std::string framed) { return pipe.write(framed); },
+      [&](const std::string &why) {
+        std::cerr << "ari-sandbox: the shell sent " << why << "\n";
+        done = true;
+        exit_code = 1;
+      });
+  transport.set_on_hello([](const cvc::state_pipe_hello &h, std::string &why) {
+    if (h.sandbox && h.node_id == ca::kSandboxShellNode && h.cluster_id == ca::kSandboxCluster)
+      return true;
+    why = "a Hello that is not the shell's";
+    return false;
+  });
+  std::unique_ptr<Replica> replica;
+  const auto reply = [&](se::value_t id, std::vector<std::pair<std::string, se::value_t>> fields) {
+    fields.emplace_back("k", se::value_t("reply"));
+    fields.emplace_back("id", std::move(id));
+    transport.send_control("reply", ca::encode_sandbox_control(se::make_dict(std::move(fields))));
+  };
+  transport.set_on_control([&](const std::string &kind, const cvc::state_message &m,
+                               std::string &why) {
+    se::value_t msg;
+    try {
+      msg = ca::decode_sandbox_control(m.bytes);
+    } catch (const std::exception &e) {
+      why = e.what();
+      return false;
+    }
+    if (kind == "close") {
+      done = true;
+      return true;
+    }
+    if (kind == "open") { // the mount's replica, rooted where the shell's subtree is
+      const std::string root = text_of(ca::sandbox_field(msg, "root"));
+      if (root.empty()) {
+        why = "an open with no root";
+        return false;
+      }
+      transport.unregister_shard(replica ? replica->shard.get() : nullptr);
+      replica = std::make_unique<Replica>();
+      replica->root = root;
+      replica->shard = std::make_unique<cvc::state_cluster_shard>(replica->app, ca::kSandboxCluster,
+                                                                  transport.node_id(), root);
+      replica->shard->set_transport(&transport);
+      replica->shard->attach();
+      transport.register_shard(replica->shard.get());
+      return true;
+    }
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+    if (kind == "test.crash")
+      crash();
+    if (kind == "test.stop_reading")
+      for (;;)
+        std::this_thread::sleep_for(std::chrono::hours(1));
+    if (kind == "test.exit") {
+      const se::value_t code = ca::sandbox_field(msg, "code");
+      const auto *c = std::get_if<std::int64_t>(&code.v);
+      std::exit(c ? static_cast<int>(*c) : 0);
+    }
+    if (kind == "test.send") { // a frame of its own making, whatever it is
+      const se::value_t body = ca::sandbox_field(msg, "body");
+      std::string b;
+      if (const auto *bytes = std::get_if<se::bytes_value>(&body.v))
+        b = bytes->data;
+      const se::value_t len = ca::sandbox_field(msg, "length");
+      const auto *n = std::get_if<std::int64_t>(&len.v);
+      const auto size = static_cast<std::uint32_t>(n ? *n : static_cast<std::int64_t>(b.size()));
+      std::string out;
+      for (int i = 0; i < 4; ++i)
+        out.push_back(static_cast<char>((size >> (8 * i)) & 0xffu));
+      return pipe.write(out + b);
+    }
+    if (kind == "test.echo") {
+      reply(ca::sandbox_field(msg, "id"), {});
+      return true;
+    }
+    if (kind == "test.dump") {
+      std::vector<se::value_t> rows;
+      if (replica) {
+        cvc::state &top = cvc::state::instance(replica->app);
+        top.traverse([&](std::string path) {
+          rows.push_back(se::make_list(
+              {se::value_t(path), se::value_t(cvc::state::instance(replica->app)(path).value())}));
+        });
+      }
+      reply(ca::sandbox_field(msg, "id"), {{"rows", se::make_list(std::move(rows))}});
+      return true;
+    }
+    if (!replica) {
+      why = "a " + kind + " before open";
+      return false;
+    }
+    if (kind == "test.write") {
+      cvc::state::instance(replica->app)(text_of(ca::sandbox_field(msg, "path")))
+          .value(text_of(ca::sandbox_field(msg, "value")));
+      return true;
+    }
+    if (kind == "test.flood") {
+      const std::string path = text_of(ca::sandbox_field(msg, "path"));
+      const se::value_t nv = ca::sandbox_field(msg, "n");
+      const auto *n = std::get_if<std::int64_t>(&nv.v);
+      for (std::int64_t i = 0; n && i < *n; ++i)
+        cvc::state::instance(replica->app)(path + "." + std::to_string(i)).value(std::to_string(i));
+      return true;
+    }
+    if (kind == "test.react") {
+      Replica::Reaction r;
+      r.from = text_of(ca::sandbox_field(msg, "from"));
+      r.to = text_of(ca::sandbox_field(msg, "to"));
+      if (cvc::state *n = cvc::state::instance(replica->app).findDescendant(r.from))
+        r.seen = n->revision();
+      replica->reactions.push_back(std::move(r));
+      return true;
+    }
+#endif
+    return true; // a control message of a later protocol: nothing to do
+  });
+
+  std::vector<std::string> caps = ca::sandbox_capabilities();
 #if defined(CVC_SANDBOX_TEST_HOOKS)
   caps.emplace_back("test");
 #endif
-  const se::value_t hello = se::make_dict({
-      {"k", se::value_t("hello")},
-      {"protocol", se::value_t(static_cast<std::int64_t>(ca::kSandboxProtocol))},
-      {"build", se::value_t(build)},
-      {"caps", se::make_list(std::move(caps))},
-      {"app", se::value_t(app)},
-      {"pid_base", se::value_t(static_cast<std::int64_t>(pid_base))},
-      {"warm_pid", se::value_t(static_cast<std::int64_t>(warm_pid))},
-  });
-  if (!pipe.write(ca::encode_sandbox_frame(hello)))
+  cvc::state_pipe_hello hello;
+  hello.node_id = transport.node_id();
+  hello.cluster_id = ca::kSandboxCluster;
+  hello.sandbox = true;
+  hello.protocol = static_cast<std::uint32_t>(ca::kSandboxProtocol);
+  hello.build_id = build;
+  hello.capabilities = caps;
+  hello.app = app;
+  hello.pid_base = pid_base;
+  hello.warm_pid = warm_pid;
+  if (!transport.send_hello(hello))
     return 1;
-  std::string buf;
   std::vector<char> tmp(64 * 1024);
-  for (;;) {
+  while (!done) {
     const long n = pipe.read(tmp.data(), tmp.size());
     if (n <= 0)
       return 0; // the shell is gone
-    buf.append(tmp.data(), static_cast<std::size_t>(n));
-    std::vector<se::value_t> msgs;
-    try {
-      ca::take_sandbox_frames(buf, msgs);
-    } catch (const std::exception &e) {
-      std::cerr << "ari-sandbox: " << e.what() << "\n";
-      return 1;
-    }
-    for (const se::value_t &m : msgs) {
-      const std::string k = ca::sandbox_kind(m);
-      if (k == "ping") {
-        const se::value_t pong =
-            se::make_dict({{"k", se::value_t("pong")}, {"seq", ca::sandbox_field(m, "seq")}});
-        if (!pipe.write(ca::encode_sandbox_frame(pong)))
-          return 1;
-      } else if (k == "close") {
-        return 0;
-      }
+    transport.feed(tmp.data(), static_cast<std::size_t>(n));
+    if (done)
+      break;
 #if defined(CVC_SANDBOX_TEST_HOOKS)
-      else if (k == "test.crash") {
-        crash();
-      } else if (k == "test.stop_reading") {
-        for (;;)
-          std::this_thread::sleep_for(std::chrono::hours(1));
-      } else if (k == "test.send") { // a frame of its own making, whatever its body
-        if (!pipe.write(
-                ca::frame_sandbox_body(ca::encode_sandbox_body(ca::sandbox_field(m, "body")))))
-          return 1;
-      } else if (k == "test.exit") {
-        const se::value_t code = ca::sandbox_field(m, "code");
-        const auto *c = std::get_if<std::int64_t>(&code.v);
-        std::exit(c ? static_cast<int>(*c) : 0);
-      }
+    // The tests' reactions: each new value of a key the shell wrote, written back elsewhere, as
+    // an application's action would.
+    if (replica)
+      for (Replica::Reaction &r : replica->reactions)
+        if (cvc::state *from = cvc::state::instance(replica->app).findDescendant(r.from);
+            from && from->revision() != r.seen) {
+          r.seen = from->revision();
+          cvc::state::instance(replica->app)(r.to).value(from->value());
+        }
 #endif
-    }
+    // Its own writes since, to the shell.
+    if (replica)
+      transport.pump_shard(*replica->shard);
   }
+  return exit_code;
 }

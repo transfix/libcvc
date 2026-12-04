@@ -928,6 +928,13 @@ option(CVC_ENABLE_GRPC "Enable gRPC-based state_transport (Phase 3e)" OFF)
 # (protobuf) + Boost.Beast (native) — independent of CVC_ENABLE_GRPC. OFF by default so a build with
 # no protobuf in its deps is unaffected; the wasm/conference builds turn it ON.
 option(CVC_ENABLE_WS "Enable WebSocket-based state_transport (wasm interop)" OFF)
+# A sandboxed Ariadne document (a file: or remote: one) in an OS process of its own, ari-sandbox,
+# which talks to the shell over a private pipe carrying the state transport's protobuf Frame
+# (state_transport_pipe; docs/roadmap/ARIADNE_SHELL_SH17.md 4.10, SH17b; Joe, 2026-12-01: "Keep
+# Frame, need protobuf"). Built whenever protobuf is found: the Frame messages are then generated
+# even with the gRPC and WebSocket transports off. Without protobuf, or with this OFF, a shell runs
+# sandboxed documents in its own process under SH12's sandbox, badged "not isolated" (SH17-Q9).
+option(CVC_SANDBOX_PROCESSES "Sandboxed Ariadne documents in processes of their own (ari-sandbox; needs protobuf)" ON)
 # The conference's unreliable lane over WebRTC data channels (cvc/net/fast_lane_rtc.h):
 # libdatachannel natively, datachannel-wasm under Emscripten (both cvcpkg packages). OFF: the lane's
 # classes are inert stubs and every client stays on its reliable connection.
@@ -1621,17 +1628,90 @@ if(CVC_ENABLE_FFTW AND NOT _cvc_fft_provider STREQUAL "fftw")
                   "CVC_FFT_PROVIDER=${_cvc_fft_provider}.")
 endif()
 
-# State-transport protobuf wire. Two transports share the generated Frame MESSAGES from
+# State-transport protobuf wire. Three transports share the generated Frame MESSAGES from
 # libcvc/proto/state_transport.proto: the gRPC transport (CVC_ENABLE_GRPC) also needs the SERVICE
-# stubs; the WebSocket transport (CVC_ENABLE_WS, wasm interop) needs only the messages. Generate the
-# messages once — the gRPC path emits them alongside the service in one protoc call, the WS-only path
-# emits just the messages — so enabling both does not double-generate.
+# stubs; the WebSocket transport (CVC_ENABLE_WS, wasm interop) and the sandbox pipe
+# (CVC_SANDBOX_PROCESSES, state_transport_pipe) need only the messages. Generate the messages once —
+# the gRPC path emits them alongside the service in one protoc call, the others emit just the
+# messages — so enabling several does not double-generate.
+#
+# The gRPC and WebSocket transports require protobuf. The sandbox pipe only looks for it: a build
+# without it leaves ari-sandbox out (a shell then runs sandboxed documents in its own process).
+set(_cvc_frame_messages OFF)
 if(CVC_ENABLE_GRPC OR CVC_ENABLE_WS)
   find_package(Protobuf CONFIG QUIET)
   if(NOT Protobuf_FOUND)
     find_package(Protobuf REQUIRED)
   endif()
+  set(_cvc_frame_messages ON)
+elseif(CVC_SANDBOX_PROCESSES AND NOT EMSCRIPTEN)
+  find_package(Protobuf CONFIG QUIET)
+  if(NOT Protobuf_FOUND)
+    find_package(Protobuf QUIET)
+  endif()
+  if(Protobuf_FOUND AND TARGET protobuf::libprotobuf)
+    # Found is not enough: a protobuf built by another compiler (a deps prefix built by a newer
+    # MSVC than this one) is found and then fails to link libcvc. Link a program against it the
+    # way the generated messages use it (RepeatedField's swap, the text format) before using it.
+    include(CheckCXXSourceCompiles)
+    unset(CVC_PROTOBUF_LINKS CACHE)
+    set(CMAKE_REQUIRED_LIBRARIES protobuf::libprotobuf)
+    set(CMAKE_REQUIRED_QUIET ON)
+    # In this build's own configuration (try_compile's default is Debug, whose runtime a Release
+    # protobuf never links with on MSVC).
+    set(_cvc_try_config "${CMAKE_TRY_COMPILE_CONFIGURATION}")
+    if(CMAKE_BUILD_TYPE)
+      set(CMAKE_TRY_COMPILE_CONFIGURATION "${CMAKE_BUILD_TYPE}")
+    else()
+      set(CMAKE_TRY_COMPILE_CONFIGURATION Release)
+    endif()
+    check_cxx_source_compiles([[
+#include <google/protobuf/descriptor.pb.h>
+#include <google/protobuf/repeated_field.h>
+#include <google/protobuf/text_format.h>
+#include <string>
+int main() {
+  google::protobuf::RepeatedField<unsigned> a, b;
+  a.Add(1);
+  a.Swap(&b);
+  google::protobuf::FileDescriptorProto d;
+  d.set_name("x");
+  std::string s;
+  google::protobuf::TextFormat::PrintToString(d, &s);
+  return static_cast<int>(s.size() + b.size()) == 0;
+}
+]] CVC_PROTOBUF_LINKS)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    unset(CMAKE_REQUIRED_QUIET)
+    set(CMAKE_TRY_COMPILE_CONFIGURATION "${_cvc_try_config}")
+    if(NOT CVC_PROTOBUF_LINKS)
+      message(STATUS "cvc::ariadne: protobuf ${Protobuf_VERSION} was found (${Protobuf_DIR}) but a "
+                     "program does not link against it (another compiler's build?)")
+    elseif(TARGET protobuf::protoc)
+      set(_cvc_frame_messages ON)
+    else()
+      find_program(_protoc_path protoc)
+      if(_protoc_path)
+        set(_cvc_frame_messages ON)
+      endif()
+    endif()
+  endif()
+endif()
+# ARIADNE_SHELL_SH17.md (SH17b) sandbox processes: the pipe transport is built here, ari-sandbox in
+# src/ari-sandbox and their tests in tests/, each only when this is ON. A browser build starts no
+# process.
+if(_cvc_frame_messages AND CVC_SANDBOX_PROCESSES AND NOT EMSCRIPTEN)
+  set(CVC_SANDBOX_PROCESSES_ENABLED ON CACHE INTERNAL "libcvc runs sandboxed documents in processes")
+  message(STATUS "cvc::ariadne: sandbox processes ENABLED (ari-sandbox, state_transport_pipe)")
+else()
+  set(CVC_SANDBOX_PROCESSES_ENABLED OFF CACHE INTERNAL "libcvc runs sandboxed documents in processes")
+  if(NOT EMSCRIPTEN)
+    message(STATUS "cvc::ariadne: sandbox processes OFF (no protobuf, or CVC_SANDBOX_PROCESSES=OFF): "
+                   "sandboxed documents run in the shell's process, badged \"not isolated\"")
+  endif()
+endif()
 
+if(_cvc_frame_messages)
   # Locate protoc.
   if(TARGET protobuf::protoc)
     set(_protoc_target protobuf::protoc)
@@ -1704,7 +1784,8 @@ if(CVC_ENABLE_GRPC OR CVC_ENABLE_WS)
       ${_proto_grpc_cc}
     )
   else()
-    # WebSocket-only: generate just the message classes (no gRPC plugin).
+    # The WebSocket transport or the sandbox pipe alone: generate just the message classes (no gRPC
+    # plugin).
     add_custom_command(
       OUTPUT ${_proto_pb_cc} ${_proto_pb_h}
       COMMAND ${_protoc_cmd}
@@ -1712,7 +1793,7 @@ if(CVC_ENABLE_GRPC OR CVC_ENABLE_WS)
         --cpp_out=${_proto_out_dir}
         ${_proto_src}
       DEPENDS ${_proto_src}
-      COMMENT "Generating protobuf C++ message classes for state_transport.proto (WS transport)"
+      COMMENT "Generating protobuf C++ message classes for state_transport.proto"
       VERBATIM
     )
     list(APPEND SOURCE_FILES ${_proto_pb_cc})
@@ -1720,6 +1801,10 @@ if(CVC_ENABLE_GRPC OR CVC_ENABLE_WS)
 
   if(CVC_ENABLE_WS)
     list(APPEND SOURCE_FILES state/state_transport_ws.cpp)
+  endif()
+  if(CVC_SANDBOX_PROCESSES_ENABLED)
+    list(APPEND SOURCE_FILES state/state_transport_pipe.cpp)
+    list(APPEND INCLUDE_FILES ../../inc/cvc/state/state_transport_pipe.h)
   endif()
 endif()
 
@@ -1784,6 +1869,11 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/saved_settings.h)
 # the binary is src/ari-sandbox. A browser build has the stubs (it starts no process).
 list(APPEND SOURCE_FILES ariadne/sandbox_process.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_process.h)
+# SH17b: the mount's state across the pipe (the replica, which needs the pipe, and the write gate,
+# which does not). Without sandbox processes the replica opens nothing.
+list(APPEND SOURCE_FILES ariadne/sandbox_replica.cpp ariadne/mount_write_gate.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_replica.h
+     ../../inc/cvc/ariadne/mount_write_gate.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)
@@ -2493,13 +2583,17 @@ endif()
 if(CVC_ENABLE_SDF)
   target_compile_definitions(cvc PUBLIC CVC_ENABLE_SDF)
 endif()
-if(CVC_ENABLE_GRPC OR CVC_ENABLE_WS)
-  # Both transports compile the generated Frame messages: share the generated-header include dir and
+if(_cvc_frame_messages)
+  # The transports compile the generated Frame messages: share the generated-header include dir and
   # the protobuf runtime link. Boost.Beast (the native WS) is header-only and rides SetupBoost's
   # Boost::system/Boost::thread, already linked PUBLIC on cvc.
   target_include_directories(cvc PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
   target_link_libraries(cvc PRIVATE protobuf::libprotobuf)
   list(APPEND CVC_PRIVATE_LINK_PACKAGES Protobuf)
+endif()
+if(CVC_SANDBOX_PROCESSES_ENABLED)
+  # sandbox_process.cpp and sandbox_replica.cpp use the pipe transport only when it is built.
+  target_compile_definitions(cvc PRIVATE CVC_SANDBOX_PROCESSES=1)
 endif()
 if(CVC_ENABLE_GRPC)
   # Printed so a release can assert it (publish-cvcpkg.yml): with this OFF, arigl and arisrv built
