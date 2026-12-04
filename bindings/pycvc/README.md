@@ -648,8 +648,8 @@ pool.close()
     result posted to them) is not killed at `idle_timeout`; a child parked with nothing pending (a
     `msg-recv` nobody answers, a long `sleep`) does not keep its parent alive.
   - Children still running when their parent's program ends wait, unpumped, until that pooled
-    `Exec` runs a program again; `close()` kills them. Ended children stay in their groups until
-    `close()`.
+    `Exec` runs a program again; `close()` kills them. Ended children are reaped between the
+    batch's rounds; `(inspect pid)` still gives an ended child's status from the set's record.
   - With `spawn_groups=0` (the default), as in a plain `Exec`, a `spawn-isolated` child runs in the
     caller's own scheduler with the same results, and the first one per scheduler is noted (the
     app's log here, stderr in a plain `Exec`).

@@ -1600,7 +1600,9 @@ cvc::spawn_set kids(app, "sim", std::move(so)); // owner "sim": its programs' ch
 - **Gotchas.** A host that keeps the parent in a plain island group with no prefix never sees the
   children's messages. A mount's or account's frame budget does not cover isolated children. One
   set per owner, and owner `""` has none, so unowned programs (a plain pycvc `Exec`'s) always fall
-  back.
+  back. The set reaps nothing: reap its groups' ended children between pumps, as Ariadne's sweep
+  and pycvc's batch do. A drain applies every spawn entry queued at a group, uncapped, so a host
+  that calls `spawn()` from threads of its own while the groups are driven paces itself.
 
 #### `ExecPool` or several `Exec`s
 
@@ -1880,10 +1882,13 @@ Each child then gets a context copying the parent's:
 
 The child's environment is `environment::extend(base)` with the intrinsics registered in it,
 then `after_register(env, ctx)`, the host's own bindings. A null `base` is one default
-environment, shared by the callback's children and frozen once built (since S3b), so a child that
-`set`s a name it binds shadows it in its own env instead of rebinding it for its siblings. The
-child's scheduler is the parent's `sched->resolved()`: the group's own scheduler, never a movable
-parent's forwarder. Without an `after_register`, over its own base, the callback's children are
+environment, shared by the callback's children and frozen once built (since S3b). A program's
+`set` binds in its own scope either way, so nothing changes for DSL code. The freeze lets the
+isolation walk skip the base, which is what makes those children movable; a host's
+`environment::set_existing` on a child's env now shadows a name the base binds instead of writing
+it into the base; and a write into the base itself throws `std::logic_error`. The child's
+scheduler is the parent's `sched->resolved()`: the group's own scheduler, never a movable parent's
+forwarder. Without an `after_register`, over its own base, the callback's children are
 movable when a spawn set places them ([Isolated spawns](#isolated-spawns-spawn-isolated));
 `make_spawn_context(base, after_register, spawn_flags{true})` makes them movable whatever the base
 and hook, as the host's promise that its bindings capture no scheduler, host or group.
