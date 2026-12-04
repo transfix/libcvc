@@ -2522,6 +2522,7 @@ CVC_ARI_NOINLINE void window_keys(Ctx &ctx, const YAML::Node &n, const std::stri
   w.start_maximized = start_maximized(ctx, n, label); // §5.9 maximized: true | phone
   w.resizable = flag(n, "resizable", true);           // §5.9 the user resizes it by an edge
   w.modal = flag(n, "modal", false);                  // §5.32 the others take no input meanwhile
+  w.drag_anywhere = flag(n, "drag_anywhere", false);  // §5.9 its body moves it too
 }
 
 // A window or an overlay: its title (the label) and its children.
@@ -3709,6 +3710,8 @@ CVC_ARI_NOINLINE void include_site_keys(Ctx &ctx, const YAML::Node &n, Widget &w
       w.resizable = flag(n, "resizable", true);
     if (n["modal"]) // §5.32 a component's window opened as a dialog
       w.modal = flag(n, "modal", false);
+    if (n["drag_anywhere"]) // §5.9
+      w.drag_anywhere = flag(n, "drag_anywhere", false);
   }
 }
 

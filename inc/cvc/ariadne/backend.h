@@ -632,6 +632,11 @@ public:
   // its edges or corners (a maximize still fills it). Called before every begin_window. Default:
   // ignored (a backend whose windows the user can't resize).
   virtual void next_window_resizable(bool resizable) { (void)resizable; }
+  // §5.9 `drag_anywhere:`, for the NEXT begin_window: true, and the window moves when dragged from
+  // anywhere in it, not only by its title bar (the default), and a drag over its body is the
+  // window's rather than a text selection's (§5.28). Called before every begin_window. Default:
+  // ignored (a backend whose windows move by their title bar or frame only: FTXUI, tvision).
+  virtual void next_window_drag_anywhere(bool anywhere) { (void)anywhere; }
   // §5.32 the NEXT begin_window is a modal window (a `modal:` window, a message box, a file
   // dialog): while it is open the core draws every other window and the menu bar disabled, so they
   // take no input, and raises it when it opens. A backend may also centre it when it first appears

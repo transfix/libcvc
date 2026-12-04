@@ -131,6 +131,10 @@ struct MockBackend : Backend {
     if (!r)
       rec("not_resizable"); // only when off: the default leaves the log as it was
   }
+  void next_window_drag_anywhere(bool a) override {
+    if (a)
+      rec("drag_anywhere"); // only when on: the default leaves the log as it was
+  }
   std::vector<std::string> grid_ids; // the id the core gave each begin_grid, in walk order
   bool begin_grid(const Layout &L, const char *id) override {
     rec(std::string("begin_grid:cols=") + std::to_string(L.col_widths.size()));
@@ -7687,6 +7691,24 @@ TEST(AriadneRuntime, ANonResizableWindowTellsTheBackend) {
   ASSERT_GE(at, 1);
   EXPECT_EQ(mb.log[static_cast<std::size_t>(at - 1)], "not_resizable");
   EXPECT_EQ(std::count(mb.log.begin(), mb.log.end(), "not_resizable"), 1) << "Free is resizable";
+}
+
+// §5.9 `drag_anywhere: true` reaches the backend right before that window's begin_window, and only
+// that window's: the others move by their title bar.
+TEST(AriadneRuntime, ADragAnywhereWindowTellsTheBackend) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  Widget loose = window_with_id("Loose", "l", false);
+  loose.drag_anywhere = true;
+  rt.set_root(group({window_with_id("Titled", "t", false), loose}));
+  rt.render();
+  const std::ptrdiff_t at = log_index(mb, "begin_window:Loose");
+  ASSERT_GE(at, 1);
+  EXPECT_EQ(mb.log[static_cast<std::size_t>(at - 1)], "drag_anywhere");
+  EXPECT_EQ(std::count(mb.log.begin(), mb.log.end(), "drag_anywhere"), 1)
+      << "Titled moves by its title bar";
 }
 
 // §5.9: a window that becomes maximized, by its button or by a document writing its

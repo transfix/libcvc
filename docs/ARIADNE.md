@@ -4285,10 +4285,34 @@ is the layout's (a split's panes, a table's columns, §5.8). An `include:` may s
 that use of the unit. `modal: true` (default `false`) makes the window a dialog: while it is
 open, the other windows and the menu bar take no input (§5.32).
 
+**Moving** (libcvc 4.0.13). The user moves a window by dragging its title bar, in every host, with
+a mouse, a pen or a finger. A drag over the window's body belongs to what is under it: over a text
+it selects (§5.28), over a slider it slides, and over nothing it does nothing.
+- `drag_anywhere: true` (default `false`) lets a window that wants it move from anywhere in it,
+  as a small floating badge or palette might. A drag over its texts then moves it too, so they
+  can't be selected by a drag; their context menu (Copy, Select text...) still works. An
+  `include:` may set it for that use of the unit.
+
+  ```yaml
+  windows:
+    - window: Clock
+      drag_anywhere: true # dragged from anywhere in it, not only its title bar
+      children: [ { text: "12:00" } ]
+  ```
+- ImGui (`arigl`, the arigl-web page, a phone, cvcGL apps): title bar only, as ImGui's
+  `io.ConfigWindowsMoveFromTitleBarOnly`, which `ImGuiOverlay` sets. Before 4.0.13 a desktop's
+  windows moved from anywhere and only touch mode kept them to the title bar. A cvcGL app's own
+  ImGui window opts in with `cvc::gl::ui::DragWindowAnywhere()` right after `Begin` (pycvc:
+  `imgui_drag_window_anywhere()`). A window with no title bar, which only an app's own can be,
+  still moves from anywhere, as ImGui has it.
+- FTXUI: its title bar row; tvision: its frame. Neither has `drag_anywhere:`, which they ignore.
+- `cvcgl_imgui_text_select` drags each, in the overlay and through the ImGui backend.
+
 **Resizing.**
 - A window with a `size:` resizes by its edges and corners, and the size the user leaves it at is
   the one persisted (§11.4). `resizable: false` keeps it at its `size:` (or a persisted size):
-  - ImGui: no edge or corner drags it; a drag there moves the window, as a drag in its body does.
+  - ImGui: no edge or corner drags it; a drag there does nothing (moves the window, in a
+    `drag_anywhere:` window).
   - tvision: its frame has no resize corner, and Ctrl-F5 only moves it.
   - FTXUI (libcvc 4.0.10): a press on a window's left, right or bottom edge, or a bottom corner,
     and a drag resize it; the title bar moves it. The other edges stay put, and the window keeps
@@ -4308,8 +4332,8 @@ open, the other windows and the menu bar take no input (§5.32).
   button).
 - **Moving or resizing it by hand** ends the maximize, and the button is the plain maximize button
   again:
-  - Dragged by its title bar, the window comes back to the size it had, under the pointer, held
-    where along the title bar it was grabbed.
+  - Dragged by its title bar (or, in a `drag_anywhere:` window, by its body), the window comes
+    back to the size it had, under the pointer, held where along the title bar it was grabbed.
   - Resized by an edge or a corner (ImGui, FTXUI), it keeps the size it was given, where it was
     drawn. That size is now the window's own, so a later maximize goes back to it.
 - **The state** is `tree.<id>.maximized`, `1` or `0`. A document may write it to maximize a window
@@ -4803,8 +4827,8 @@ this for every one.
   reaches (the CSS variable `--cvcgl-toggle-clear`). A window collapses to its title bar with the arrow at the title's left (or a double
   tap on the title, which on a phone collapses rather than maximizes), closes with its X unless
   it is `closable: false`, and comes back from the View or
-  Windows menu (§5.9). On a touch screen a window moves by its title bar only, so a finger that
-  slips off a widget does not carry its window away.
+  Windows menu (§5.9). A window moves by its title bar only (on a desktop too, since 4.0.13), so
+  a finger that slips off a widget does not carry its window away.
 - **A list of windows.** A document laid out for a wider screen would have its windows moved
   into the phone's view all onto the same spot, one over another. So on a phone (a view under
   500 CSS pixels on its short side, either way up) a window whose `pos:` or `size:` does not fit
@@ -6479,7 +6503,7 @@ pointer:
 |---|---|
 | A field: `input_text:`, `message_input:` | Cut, Copy, Paste, Select all |
 | A text: `text:`, a bound value, a rich text (§5.20) | Copy, Select text... |
-| A `text_view:` (a chat log, a console) | Copy line, Copy all, Select text... |
+| A `text_view:` (a chat log, a console) | Copy (with a part selected), Copy line, Copy all, Select text... |
 | A notification: the bell's entry, a Notifications window line (§5.24) | Copy |
 | A picture by URL or file (`image:`), a `video:` | Save image..., Save video... (§5.29) |
 
@@ -6491,26 +6515,46 @@ anything without entries of its own they are the menu.
   field has neither.
 - **Paste** puts the clipboard's text at the cursor, over the selection. A one-line field drops
   the text's line breaks. A multi-line `message_input:` keeps them, as LF.
+- **Copy on a text with a part selected in it** (below) copies that part, and shows Ctrl+C beside
+  it. A text view's menu then starts with that Copy.
 - **Copy on a value** (a bound `text:` with a label) copies the value, not "label: value".
 - **Copy line** copies the line under the pointer: in a chat log, the message it is on.
 - **Copy on a notification** copies the whole message, every line of it, not the one line its
   entry shows.
 - **Select text...** shows the text in a read-only field in a window of its own. Select a part
   of it there (drag, Shift with the arrows, Ctrl+A or its Select all), then copy it with its
-  Copy, its context menu or Ctrl+C. This is how to copy part of a long message.
+  Copy, its context menu or Ctrl+C. On a touch screen, and in a terminal, this is how to copy
+  part of a long message.
 
 On a touch screen the menu opens under the finger. It takes no tap until the finger has lifted,
 so the lift that ends the long press picks nothing.
+
+**Selecting in place** (ImGui, libcvc 4.0.13: `arigl`, the arigl-web page, cvcGL apps). With a
+mouse or a pen, a part of a text is selected where it is drawn, as on a web page:
+- A drag over a `text:`, a bound value, a rich text or a `text_view:` selects from where it was
+  pressed to the pointer, highlighted under the text (ImGui's `TextSelectedBg`). In a text view
+  the selection runs across lines, and a drag past its top or bottom scrolls it.
+- A double click selects a word, a triple click all of the text, and Shift with a click moves the
+  selection's end. Ctrl+A after a click in a text selects all of it.
+- Ctrl+C copies the selection (Cmd+C on a Mac, and on the arigl-web page on a Mac), as does Copy
+  in the text's menu. A press anywhere else clears it. One text has a selection at a time.
+- A press that something else takes is not a selection: a link in a rich text, a button, a
+  clickable group (`on_click:`) around the text, a field. A text in a `drag_anywhere:` window
+  (§5.9) moves the window instead.
+- A finger doesn't select: its drag scrolls (§5.14) and its long press opens the menu, whose
+  Select text... copies a part.
+- The text draws as before: a frame with nothing selected draws what it always drew.
 
 How each host does it:
 
 - **ImGui, natively** (`arigl`, cvcGL apps): the system clipboard. That is SDL's under cvcGL's
   window, Wayland included. Under VTK's own window it is the platform's: Win32 through ImGui,
   NSPasteboard, or an X11 selection. Ctrl+X, Ctrl+C, Ctrl+V and Ctrl+A work in a field as they
-  always did (Cmd on a Mac). The menu edits through the field's own callback, so ImGui's undo
-  (Ctrl+Z) takes back a Cut or a Paste.
+  always did (Cmd on a Mac), and Ctrl+C and Ctrl+A on a text selected in place. The menu edits
+  through the field's own callback, so ImGui's undo (Ctrl+Z) takes back a Cut or a Paste.
 - **The arigl-web page**: the browser's own menu stays off the canvas.
-  - Copy is `navigator.clipboard.writeText`.
+  - Copy is `navigator.clipboard.writeText`, from the menu and from Ctrl+C on a field or on a text
+    selected in place.
   - Ctrl+V is the browser's own paste: its `paste` event carries the text, which the field takes.
     SDL cancels the keydown of every Ctrl chord, and a cancelled Ctrl+V pastes nothing, so the
     page keeps SDL from cancelling Ctrl+V's (`src/cvcGL/Clipboard.cpp`).
@@ -6554,6 +6598,8 @@ a test.
 The tests:
 
 - `cvcgl_imgui_context_menu`: ImGui on a bare context, driven by the mouse and the keys.
+- `cvcgl_imgui_text_select`: selecting in place, its Ctrl+C and Copy, in a text, a rich text and
+  a text view, and the windows that move by their title bar.
 - `ariadne_ftxui_test`'s `ARightClickOnATextOffersCopy`, `AFieldsMenuCutsCopiesAndPastes`,
   `ATextViewsMenuCopiesALineOrAll`, `ANotificationsEntryCopiesItsWholeMessage` and
   `APasteWithNoTerminalToAskSaysHowToPaste`.
@@ -7172,8 +7218,8 @@ Any widget may carry an `id:` (not only windows): it names the instance a backen
 per-instance state on and that the core persists view state under (`tree.<id>.*`). An include
 site may override the unit's `id:`, so two instances of one unit stay distinct. When the unit is a
 window, the include site may also give it its own `pos:`, `size:`, `layout:`, `frame:`,
-`closable:`, `maximizable:` and `resizable:` (§5.8, §5.9). Each replaces the unit's only where it
-is given, so a document arranges shared panels without forking them.
+`closable:`, `maximizable:`, `resizable:` and `drag_anywhere:` (§5.8, §5.9). Each replaces the
+unit's only where it is given, so a document arranges shared panels without forking them.
 
 Args are strings. A unit takes whole widget lists through **slots**: a `- slot: NAME` item in
 any of its widget lists marks where they go. The include site's `slots: {NAME: [...]}` puts its

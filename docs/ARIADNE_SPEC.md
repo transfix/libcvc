@@ -1925,8 +1925,8 @@ fragments opened at run time). §4.4 and §7 specify them. A map with one of the
 whatever else it holds. The keys of §10.2 that an `include:` site carries, and its `background:`,
 `color:` and `context_menu:`, apply to the expansion and replace the unit's own. When the
 expansion is a window, the site's `pos:`, `size:`, `layout:`, `frame:`, `closable:`,
-`maximizable:`, `maximized:` and `resizable:` replace the unit's too, each only where the site
-gives it.
+`maximizable:`, `maximized:`, `resizable:` and `drag_anywhere:` replace the unit's too, each only
+where the site gives it.
 
 Each built-in type's schema entry is a closed map. A key it does not list, other than an `x-` key
 (§2.4), is a schema problem (§4.2), and the reader ignores it.
@@ -2256,6 +2256,11 @@ identity is its `id:`, else its label. §8.4 (`windows:`) gives where a window o
   `tree.<id>.geometry`, and seed the window when it is next drawn, so a place the user gives it
   holds. While it is maximized they are not written.
 - **`resizable:`** (default true): the user resizes the window by an edge or a corner.
+- **Moving.** The user moves the window by its title bar (a terminal's: its title row or frame). A
+  drag over its body is the body's: over a text, a selection (guide §5.28). **`drag_anywhere:`**
+  (default false): the window also moves when dragged from anywhere in its body, and a drag over
+  its texts moves it rather than selecting. A backend whose windows move only by their chrome
+  ignores it.
 - **`maximizable:`** (default true): a button fills the window to the screen under the menu bar,
   and back. The state is `tree.<id>.maximized`, `1` or `0`, which a document may write.
   `maximized:` is the state while that key holds nothing: `true`, `false` (the default), or
