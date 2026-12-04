@@ -801,6 +801,52 @@ TEST(AriadneData, AHostIsNotIdleWhileALoadRuns) {
   EXPECT_TRUE(art.idle());
 }
 
+// A slot that says when it goes. Two of them, the first and the last by key, so one goes before
+// the data store's whatever order the app's map destroys its slots in.
+template <int N> struct teardown_canary {
+  static constexpr const char *app_slot =
+      N == 0 ? "aaa.test.teardown-canary" : "zzz.test.teardown-canary";
+  std::shared_ptr<std::atomic<bool>> gone;
+  ~teardown_canary() {
+    if (gone)
+      gone->store(true);
+  }
+};
+
+// An app that goes while a dataset loads (a shell closed in the middle of one) stops its store
+// first, while all of it is whole: a decode in progress finishes before anything of the app goes,
+// and a load that is not decoding then writes nothing more. Its slots used to go one by one
+// around a running decode, which then read the app as it came apart (MountFixture's datasets
+// test crashed so on macOS).
+TEST(AriadneData, AnAppStopsItsLoadsBeforeAnythingOfItGoes) {
+  auto gone = std::make_shared<std::atomic<bool>>(false);
+  auto started = std::make_shared<std::atomic<bool>>(false);
+  auto ended = std::make_shared<std::atomic<bool>>(false);
+  auto saw_gone = std::make_shared<std::atomic<bool>>(false);
+  {
+    cvc::app app;
+    app.slot<teardown_canary<0>>().gone = gone;
+    app.slot<teardown_canary<1>>().gone = gone;
+    cvc::ariadne::register_data_generator(app, "slow", [=](cvc::ariadne::DataDecode &) {
+      started->store(true);
+      std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the app goes meanwhile
+      saw_gone->store(gone->load());
+      ended->store(true);
+      return std::vector<cvc::archive::file>();
+    });
+    DataSpec spec;
+    spec.name = "m";
+    spec.generate = "slow";
+    DataStore::of(app)->bind("", spec);
+    for (int i = 0; i < 5000 && !started->load(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    ASSERT_TRUE(started->load());
+  }
+  EXPECT_TRUE(ended->load()) << "the app waited for the decode in progress";
+  EXPECT_FALSE(saw_gone->load()) << "a slot of the app went while a decode used the app";
+  EXPECT_TRUE(gone->load());
+}
+
 TEST(AriadneData, AFailedLoadSaysWhy) {
   cvc::app app;
   auto store = DataStore::of(app);
