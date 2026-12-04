@@ -100,6 +100,14 @@ windows:
       - progress: loading
         bind: data.ct.progress
         overlay: data.ct.status
+      # Why a load failed, in the loader's words (data.NAME.error, cleared when a load starts):
+      # "error" alone says nothing about a package that is not published or a path not in it.
+      - text: ""
+        bind: data.ct.error
+        visible_when: (= (state-get "data.ct.status") "error")
+      - text: Clot mask
+        bind: data.clot.error
+        visible_when: (= (state-get "data.clot.status") "error")
       - separator: {}
       - text: Classifier
         bind: mc.job.status
