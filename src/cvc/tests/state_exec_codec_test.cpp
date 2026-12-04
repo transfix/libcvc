@@ -2,6 +2,8 @@
 #include <chrono>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
+#include <cvc/state/state_exec/async_host.h>
+#include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/evaluator.h>
@@ -1978,4 +1980,418 @@ TEST(ValueCbor, WhatDoesNotCrossIsRefused) {
       << "bytes after the item";
   EXPECT_THROW(se::decode_cbor(std::string("\xa1\x01\x02", 3)), std::invalid_argument)
       << "a map key that is not text";
+}
+
+// ===========================================================================
+// Stage M's codec part, MC.3-MC.5 (docs/roadmap/ARIADNE_SHELL_SH17.md section 6;
+// state-exec-perf's threaded-impl/SM.md): a parked process restores parked, a process
+// snapshotted inside a handler resumes its program, and the rest of what a restore brings back.
+// ===========================================================================
+
+namespace {
+
+// An async scheduler on `app`'s tree with the intrinsics bound to a context of its own: the host
+// a snapshot is taken from, or restored into.
+struct async_world {
+  cvc::state &tree;
+  async_scheduler sched;
+  memory_tracker tracker;
+  intrinsics_context ictx;
+  environment_ptr env = builtins::make_default_environment();
+
+  explicit async_world(cvc::app &app) : tree(cvc::state::instance(app)) {
+    sched.set_watch_root(&tree);
+    ictx.sched = &sched;
+    ictx.root = &tree;
+    ictx.tracker = &tracker;
+    register_intrinsics(env, &ictx);
+  }
+  int submit(const std::string &script) {
+    execute_options opts;
+    opts.env = env;
+    return sched.execute(script, opts);
+  }
+  int restore(cvc::state &node) { return sched.restore(node, env); }
+  std::optional<process_status> status(int pid) const {
+    const auto i = sched.get_process_info(pid);
+    return i ? std::optional<process_status>(i->status) : std::nullopt;
+  }
+  bool waiting(int pid) const { return status(pid) == process_status::waiting; }
+  bool ended(int pid) const {
+    const auto s = status(pid);
+    return !s || is_finished(*s);
+  }
+  // Apply what is posted and run what is runnable, `rounds` times: a parked process stays parked.
+  void pump(int rounds = 20) {
+    for (int i = 0; i < rounds; ++i) {
+      sched.drain_ingress();
+      sched.sync_run_steps(1000);
+    }
+  }
+  // Pump until `done()`, waiting for timers between runs; false if it never held (a hang guard of
+  // 30 s, not a timing check).
+  template <class Done> bool pump_until(Done done) {
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!done()) {
+      if (std::chrono::steady_clock::now() > give_up)
+        return false;
+      sched.drain_ingress();
+      if (sched.has_runnable())
+        sched.sync_run_steps(1000);
+      else
+        sched.wait_for_work(0.01);
+    }
+    return true;
+  }
+  std::string describe(int pid) const {
+    const auto s = status(pid);
+    return "pid " + std::to_string(pid) + ": " + (s ? to_string(*s) : "gone") + " " +
+           sched.get_exit_error(pid).value_or("");
+  }
+};
+
+// The list `v` holds, or a failure.
+const std::vector<value_t> &items_of(const value_t &v) {
+  static const std::vector<value_t> none;
+  const auto *l = std::get_if<list_ptr>(&v.v);
+  return l && *l ? **l : none;
+}
+
+// A number a snapshot node holds, or -1 when it has none.
+double number_at(cvc::state &node, const std::string &path) {
+  cvc::state *n = node.findDescendant(path);
+  return n && !n->value().empty() ? std::stod(n->value()) : -1.0;
+}
+
+const char *const kReceiver = "(begin (set m (msg-recv \"k.box\")) (list \"got\" m))";
+
+} // namespace
+
+// PK-1: a process parked in msg-recv, snapshotted and restored, waits again, and the message sent
+// afterwards is what msg-recv returns. Before MC.3 restore made it ready, and msg-recv returned
+// its nil placeholder.
+TEST(ParkedRestore, AReceiverWaitsAgainAndGetsItsMessage) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit(kReceiver);
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+
+  async_world to(app);
+  const int back = to.restore(node);
+  to.pump();
+  EXPECT_TRUE(to.waiting(back)) << to.describe(back);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.box", value_t(std::string("hello"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  const std::optional<value_t> result = to.sched.get_result(back);
+  ASSERT_TRUE(result) << to.describe(back);
+  ASSERT_EQ(items_of(*result).size(), 2u) << to_string(*result);
+  EXPECT_EQ(to_string(items_of(*result)[1]), "hello");
+  EXPECT_EQ(to.sched.pending_message_count("k.box"), 0u);
+  EXPECT_TRUE(to.sched.check_tables());
+}
+
+// PK-1 on the synchronous scheduler.
+TEST(ParkedRestore, AReceiverWaitsAgainOnTheSyncScheduler) {
+  cvc::app app;
+  cvc::state &tree = cvc::state::instance(app);
+  const auto host = [&](scheduler &s, intrinsics_context &ictx) {
+    ictx.sched = &s;
+    ictx.root = &tree;
+    environment_ptr env = builtins::make_default_environment();
+    register_intrinsics(env, &ictx);
+    return env;
+  };
+  scheduler from;
+  intrinsics_context from_ctx;
+  execute_options opts;
+  opts.env = host(from, from_ctx);
+  const int pid = from.execute(std::string(kReceiver), opts);
+  from.run();
+  ASSERT_EQ(from.get_process_info(pid)->status, process_status::waiting);
+  cvc::state &node = tree("snap");
+  ASSERT_TRUE(from.snapshot(pid, node));
+
+  scheduler to;
+  intrinsics_context to_ctx;
+  const environment_ptr env = host(to, to_ctx);
+  const int back = to.restore(node, env);
+  to.run();
+  ASSERT_TRUE(to.get_process_info(back));
+  EXPECT_EQ(to.get_process_info(back)->status, process_status::waiting);
+  EXPECT_EQ(to.deliver_to_receivers("k.box", value_t(std::string("hello"))), 1);
+  to.run();
+  const std::optional<value_t> result = to.get_result(back);
+  ASSERT_TRUE(result);
+  ASSERT_EQ(items_of(*result).size(), 2u) << to_string(*result);
+  EXPECT_EQ(to_string(items_of(*result)[1]), "hello");
+}
+
+// PK-2: a sleep keeps the time it had left. A long one is still asleep after the restore, with at
+// most the time it was given left; a short one restored finishes once its time is up.
+TEST(ParkedRestore, ASleepKeepsItsTimeLeft) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit("(begin (sleep 1000) \"woke\")");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  const double left = number_at(node, "park.wake_left");
+  EXPECT_GT(left, 0.0);
+  EXPECT_LE(left, 1000.0);
+
+  async_world to(app);
+  const int back = to.restore(node);
+  to.pump();
+  EXPECT_TRUE(to.waiting(back)) << to.describe(back);
+  EXPECT_FALSE(to.sched.has_runnable());
+
+  const int nap = from.submit("(begin (sleep 0.05) \"woke\")");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(nap); })) << from.describe(nap);
+  cvc::state &short_node = from.tree("snap_short");
+  ASSERT_TRUE(from.sched.snapshot(nap, short_node));
+  const int woke = to.restore(short_node);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(woke); })) << to.describe(woke);
+  ASSERT_TRUE(to.sched.get_result(woke));
+  EXPECT_EQ(to_string(*to.sched.get_result(woke)), "woke");
+}
+
+// PK-3: a channel await with a time limit keeps the time it had left, and still takes the value
+// delivered after the restore.
+TEST(ParkedRestore, ATimedChannelAwaitKeepsItsDeadline) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit("(begin (set f (dict)) (set-attr f \"__future__\" \"k.f\") "
+                              "(set v (await f 1000)) (list \"v\" v))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  const double left = number_at(node, "park.recv_left");
+  EXPECT_GT(left, 0.0);
+  EXPECT_LE(left, 1000.0);
+  ASSERT_NE(node.findDescendant("park.recv_path"), nullptr);
+  EXPECT_EQ(node("park")("recv_path").value(), "k.f");
+
+  async_world to(app);
+  const int back = to.restore(node);
+  to.pump();
+  EXPECT_TRUE(to.waiting(back)) << to.describe(back);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.f", value_t(std::string("x"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
+  const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
+  ASSERT_EQ(got.size(), 2u);
+  EXPECT_EQ(to_string(got[1]), "x");
+
+  // A short limit, restored: it runs out, and the await raises TimeoutError.
+  const int quick = from.submit("(begin (set f (dict)) (set-attr f \"__future__\" \"k.g\") "
+                                "(await f 0.05))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(quick); })) << from.describe(quick);
+  cvc::state &quick_node = from.tree("snap_quick");
+  ASSERT_TRUE(from.sched.snapshot(quick, quick_node));
+  const int timed = to.restore(quick_node);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(timed); })) << to.describe(timed);
+  EXPECT_EQ(to.status(timed), process_status::failed);
+  EXPECT_NE(to.sched.get_exit_error(timed).value_or("").find("TimeoutError"), std::string::npos)
+      << to.describe(timed);
+}
+
+// PK-4: a process parked by (await v) until the next frame waits for the restoring scheduler's
+// frame boundary (wake_awaiting), then goes on with the value.
+TEST(ParkedRestore, AFrameAwaitWaitsForTheNextFrame) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit("(begin (set r (await 42)) (list \"r\" r))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+
+  async_world to(app);
+  const int back = to.restore(node);
+  to.pump();
+  EXPECT_TRUE(to.waiting(back)) << to.describe(back);
+  EXPECT_EQ(to.sched.awaiting_frame_count(), 1u);
+  EXPECT_EQ(to.sched.wake_awaiting(), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back));
+  const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
+  ASSERT_EQ(got.size(), 2u);
+  EXPECT_EQ(to_string(got[1]), "42");
+}
+
+// PK-5: a receiver restored where a message already waits on its key takes it at the restore, as
+// its msg-recv would have, and the key's queue is empty after.
+TEST(ParkedRestore, AReceiverTakesAMessageAlreadyWaitingOnItsKey) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit(kReceiver);
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+
+  async_world to(app);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.box", value_t(std::string("early"))), 0);
+  ASSERT_EQ(to.sched.pending_message_count("k.box"), 1u);
+  const int back = to.restore(node);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back));
+  const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
+  ASSERT_EQ(got.size(), 2u);
+  EXPECT_EQ(to_string(got[1]), "early");
+  EXPECT_EQ(to.sched.pending_message_count("k.box"), 0u);
+}
+
+// PK-6: an await on an async call is not parked again: its call is gone, so the restored process
+// raises when it runs, as before.
+TEST(ParkedRestore, AnAwaitOnAnAsyncCallIsNotParkedAgain) {
+  cvc::app app;
+  async_world from(app);
+  async_host host(from.sched, &app);
+  register_async_fn(from.env, host, "hold", [](std::span<const value_t>) -> async_kernel {
+    return [](async_call &call) -> value_t {
+      while (!call.cancelled())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      throw std::runtime_error("hold: cancelled");
+    };
+  });
+  const int pid = from.submit("(begin (set v (await (hold))) v)");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  EXPECT_TRUE(from.sched.kill(pid)); // cancels the call
+  host.shutdown();
+
+  async_world to(app);
+  const int back = to.restore(node);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  EXPECT_EQ(to.status(back), process_status::failed);
+  EXPECT_NE(to.sched.get_exit_error(back).value_or("").find("can't resume"), std::string::npos)
+      << to.describe(back);
+}
+
+// PK-7: a snapshot written before MC.3 has no park; a parked process restores ready from it, as it
+// did, and its msg-recv returns nil.
+TEST(ParkedRestore, ASnapshotWithoutAParkRestoresReady) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit(kReceiver);
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  node.removeChild("park");
+  ASSERT_EQ(node.findDescendant("park"), nullptr);
+
+  async_world to(app);
+  const int back = to.restore(node);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back));
+  const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
+  ASSERT_EQ(got.size(), 2u);
+  EXPECT_TRUE(got[1].is_nil());
+}
+
+namespace {
+// Whether the bottom frame of the process `node` holds runs in a scope binding `name`: a handler
+// binds __signal__ (a signal's) or its first parameter (a watch's) there.
+bool handler_frame_binds(cvc::state &node, const std::string &name) {
+  const process_ptr p = decode_process(node);
+  return !p->state.stack.empty() && p->state.stack.front().env &&
+         p->state.stack.front().env->bindings.count(name) > 0;
+}
+} // namespace
+
+// PK-8: a snapshot taken inside a watch handler, restored: the handler finishes and the program it
+// interrupted goes on. Before MC.3 the snapshot held the handler's stack alone, so the restored
+// process ended with the handler.
+TEST(ParkedRestore, ASnapshotInsideAWatchHandlerResumesTheProgram) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit(
+      "(begin (set flags (dict)) (set-attr flags \"hit\" 0) "
+      "(state-watch \"w.x\" (lambda (p v) (begin (set i 0) (while (< i 3000) (set i (+ i 1))) "
+      "  (set-attr flags \"hit\" 1)))) "
+      "(set n 0) (while (= (get-attr flags \"hit\") 0) (set n (+ n 1))) "
+      "(list \"done\" (get-attr flags \"hit\")))");
+  for (int i = 0; i < 50; ++i)
+    from.sched.sync_step(); // the watch is registered, and the loop runs
+  ASSERT_FALSE(from.ended(pid)) << from.describe(pid);
+  from.tree("w.x").value(std::string("1"));
+  for (int i = 0; i < 3; ++i)
+    from.sched.sync_step(); // the change is seen, and the handler runs
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  ASSERT_TRUE(handler_frame_binds(node, "p")) << "not inside the handler";
+
+  async_world to(app);
+  const int back = to.restore(node);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
+  const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
+  ASSERT_EQ(got.size(), 2u) << to_string(*to.sched.get_result(back));
+  EXPECT_EQ(to_string(got[0]), "done");
+  EXPECT_EQ(to_string(got[1]), "1");
+}
+
+// FM-5: a snapshot inside a signal handler, restored: the interrupted program resumes after the
+// handler.
+TEST(ParkedRestore, ASnapshotInsideASignalHandlerResumesTheProgram) {
+  cvc::app app;
+  stackless_evaluator ev(builtins::make_default_environment());
+  evaluator_state st = stepped_until(ev,
+                                     "(set flags (dict)) (set-attr flags \"hit\" 0) (set n 0) "
+                                     "(while (= (get-attr flags \"hit\") 0) (set n (+ n 1))) "
+                                     "(get-attr flags \"hit\")",
+                                     inside_a_loop);
+  ASSERT_FALSE(st.done);
+  const value_t on_signal =
+      ev.evaluate(parse("(lambda () (begin (set i 0) (while (< i 3000) (set i (+ i 1))) "
+                        "(set-attr flags \"hit\" 1)))"),
+                  st.global_env);
+  const value_t call =
+      make_list({value_t{symbol{"apply"}}, on_signal, make_list({value_t{symbol{"list"}}})});
+  async_world from(app);
+  cvc::state &first = from.tree("snap0");
+  snapshot_of(first, std::move(st), {{"SIGUSR1", call}});
+  const int pid = from.restore(first);
+  ASSERT_TRUE(from.sched.send_signal(pid, "SIGUSR1"));
+  for (int i = 0; i < 3; ++i)
+    from.sched.sync_step(); // the handler runs
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  ASSERT_TRUE(handler_frame_binds(node, "__signal__")) << "not inside the handler";
+
+  async_world to(app);
+  const int back = to.restore(node);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
+  EXPECT_EQ(to_string(*to.sched.get_result(back)), "1");
+}
+
+// FM-3: a parked receiver and a sleeper, taken from one scheduler and restored into another: the
+// receiver gets its message, and the sleeper still sleeps, with no more time left than it had.
+TEST(ParkedRestore, AReceiverAndASleeperTogether) {
+  cvc::app app;
+  async_world from(app);
+  const int receiver = from.submit(kReceiver);
+  const int sleeper = from.submit("(begin (sleep 1000) \"woke\")");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(receiver) && from.waiting(sleeper); }));
+  cvc::state &rnode = from.tree("snap_r");
+  cvc::state &snode = from.tree("snap_s");
+  ASSERT_TRUE(from.sched.snapshot(receiver, rnode));
+  ASSERT_TRUE(from.sched.snapshot(sleeper, snode));
+
+  async_world to(app);
+  const int r = to.restore(rnode);
+  const int s = to.restore(snode);
+  to.pump();
+  EXPECT_TRUE(to.waiting(r)) << to.describe(r);
+  EXPECT_TRUE(to.waiting(s)) << to.describe(s);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.box", value_t(std::string("hello"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(r); })) << to.describe(r);
+  EXPECT_TRUE(to.waiting(s)) << to.describe(s);
+  const double left = number_at(snode, "park.wake_left");
+  EXPECT_GT(left, 0.0);
+  EXPECT_LE(left, 1000.0);
+  EXPECT_TRUE(to.sched.check_tables());
 }
