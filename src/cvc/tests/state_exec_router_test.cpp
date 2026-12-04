@@ -5793,6 +5793,9 @@ TEST(PoolKillOwnerGate, AnUndrivenTargetEndsTheWaitAtItsBound) {
   EXPECT_EQ(s.log.placed, (p_placed{{s.pid, true}})); // b drained with the gate open
   EXPECT_EQ(s.gate->in_flight(), 0u);
   EXPECT_EQ(c_tests::status_of(a.sched(), older), se::process_status::killed);
+  // The child b made is still there: its group's teardown kills it, and its end hook writes s.log,
+  // so the groups go now, before s (declared after w) does.
+  w.groups.clear();
 }
 
 // A kill_owner refused from inside a target's pump (C-m5) leaves the owner's gate alone: it is
