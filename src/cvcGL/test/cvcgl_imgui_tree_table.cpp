@@ -1,8 +1,9 @@
 // ImGuiBackend's selectable table rows and its tree (SDK-7) on a bare ImGui context (no GL),
 // through ImGui's own mouse input:
 //   - a click on a row's text selects the row (one Selectable spanning every column under its
-//     cells), Ctrl+click toggles one in a multi table, a double-click activates it, and a button in
-//     a cell keeps its own click;
+//     cells), Ctrl+click toggles one in a multi table (Cmd+click with a Mac's conventions, where
+//     Ctrl+click is a right-click), a double-click activates it, and a button in a cell keeps its
+//     own click;
 //   - a right-click on a row opens the table's menu with that row in `event`, selecting it;
 //   - a row is as tall as its tallest cell, from the frame after it first draws;
 //   - the tree's nodes: a click on a branch's arrow opens it (its children listed under it), on a
@@ -125,10 +126,15 @@ struct Session {
   cvc::app app;
   ari::Runtime rt{app, "ui"};
   RecordingBackend be;
-  bool ctrl = false;
-  Session() {
+  // The physical modifier keys held, as a backend reports them: Ctrl (ImGuiMod_Ctrl) and Cmd /
+  // Super (ImGuiMod_Super). With `mac` (ImGui's ConfigMacOSXBehaviors, its default on Apple) ImGui
+  // swaps them, so Cmd is what reads as io.KeyCtrl, and a Ctrl+click is a right-click; without it
+  // Ctrl is io.KeyCtrl. Each session says which, so it runs the same on every platform.
+  bool ctrl = false, cmd = false;
+  explicit Session(bool mac) {
     cvc::gl::ImGuiBackend::setImGuiContext(ctx);
     ImGuiIO &io = ImGui::GetIO();
+    io.ConfigMacOSXBehaviors = mac;
     io.DisplaySize = ImVec2(1000.0f, 700.0f);
     io.IniFilename = nullptr;
     unsigned char *px = nullptr;
@@ -152,6 +158,7 @@ struct Session {
     be.menu_items.clear();
     ImGuiIO &io = ImGui::GetIO();
     io.AddKeyEvent(ImGuiMod_Ctrl, ctrl);
+    io.AddKeyEvent(ImGuiMod_Super, cmd);
     io.AddMousePosEvent(mouse.x, mouse.y);
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, left);
     io.AddMouseButtonEvent(ImGuiMouseButton_Right, right);
@@ -208,17 +215,10 @@ struct Session {
     return -1;
   }
 };
-#endif
 
-} // namespace
-
-int main() {
-#ifndef CVC_ENABLE_IMGUI
-  std::printf("skip: cvcGL built without ImGui\n");
-  return 0;
-#else
-  std::setvbuf(stdout, nullptr, _IONBF, 0); // each line out before anything that might crash
-  Session s;
+// The conventions off a Mac (Windows, Linux, the web on them): Ctrl toggles a row.
+void desktop_conventions() {
+  Session s(false);
   chk(s.be.rows.size() == 4, "a Selectable a row (" + std::to_string(s.be.rows.size()) + ")");
   chk(s.be.rows[0].max.y <= s.be.rows[1].min.y + 1.0f, "row 0 above row 1");
   chk(s.be.rows[1].max.x - s.be.rows[1].min.x > 300.0f,
@@ -286,7 +286,40 @@ int main() {
   chk(shown, "a right-click on a node opens the tree's menu");
   chk(s.val("tree.browser.selected") == "volumes.head",
       "for that node, selected (" + s.val("tree.browser.selected") + ")");
+}
 
+// A Mac's conventions (ConfigMacOSXBehaviors, on Apple by default; any platform here): Cmd+click
+// toggles a row, and Ctrl+click is a right-click, so it opens the row's menu.
+void mac_conventions() {
+  Session m(true);
+  m.click(m.be.texts["n1"].centre());
+  m.cmd = true;
+  m.click(m.be.texts["n3"].centre());
+  m.cmd = false;
+  chk(m.val("tree.t.selected") == "b.raw\nd.raw",
+      "mac: Cmd+click adds the row (" + m.val("tree.t.selected") + ")");
+  m.ctrl = true;
+  m.click(m.be.texts["n0"].centre());
+  m.ctrl = false;
+  bool menu = false;
+  for (const std::string &item : m.be.menu_items)
+    menu = menu || item == "Remove";
+  chk(menu, "mac: Ctrl+click opens the row's menu");
+  chk(m.val("tree.t.selected") == "a.raw",
+      "mac: for that row, selected alone (" + m.val("tree.t.selected") + ")");
+}
+#endif
+
+} // namespace
+
+int main() {
+#ifndef CVC_ENABLE_IMGUI
+  std::printf("skip: cvcGL built without ImGui\n");
+  return 0;
+#else
+  std::setvbuf(stdout, nullptr, _IONBF, 0); // each line out before anything that might crash
+  desktop_conventions();
+  mac_conventions();
   std::printf("%s\n", failures ? "FAILED" : "PASSED");
   return failures ? 1 : 0;
 #endif
