@@ -328,11 +328,20 @@ struct route_entry {
 };
 } // namespace detail
 
-/// One pid's directory entry: its group and owner (td 4.5).
+/// Stage M (MC.8): where a process that left the app went: the host's name for the place (SH17f's
+/// sandbox process) and its pid there.
+struct moved_away_to {
+  std::string place;
+  int pid = -1;
+};
+
+/// One pid's directory entry: its group and owner (td 4.5). Stage M (MC.8): or, for a process
+/// whose family moved to another host, where it went (`moved`, with no group).
 struct directory_entry {
   int pid = -1;
   group_ref group;
   std::string owner;
+  std::optional<moved_away_to> moved;
 };
 
 /// The pid directory (td 4.5, S2-Q8): the group each process of the app is in, from its creation
@@ -347,12 +356,20 @@ public:
   /// The scheduler that issued `pid` (execute, fork, restore; Stage 3: move). Replaces an entry
   /// for the same pid (a debug build asserts there is none).
   void add(int pid, const group_ref &group, const std::string &owner);
-  /// At reap. Nothing for an unknown pid.
+  /// At reap. Nothing for an unknown pid, nor for one that moved away (forget_moved_away).
   void remove(int pid) noexcept;
   /// Stage 3 (S3-Q7): a moved process's entry now names `to`, its owner kept. Called inside the
   /// target's post_process (under its ingress mutex); the entry must exist and name the source (a
   /// debug build asserts it exists).
   void move(int pid, const group_ref &to);
+  /// Stage M (MC.8): `pid`'s process left the app with its family for `place`, where it is
+  /// `new_pid` (td 4.20: "moved to <place>, pid <n>"). Its entry keeps its owner, names no group
+  /// from now on, and stays, its reap here included, until forget_moved_away. False (nothing done)
+  /// when the directory has no entry for `pid`: call it before the copy here is reaped.
+  bool move_away(int pid, const std::string &place, int new_pid);
+  /// Stage M (MC.8): drop a moved-away entry, once the host knows its family ended there. Nothing
+  /// for an entry that did not move away.
+  void forget_moved_away(int pid) noexcept;
   std::optional<directory_entry> find(int pid) const;
   /// The groups with a process of `owner` (each once, by group id): pool.kill_owner's targets.
   std::vector<group_ref> groups_of(const std::string &owner) const;
@@ -416,6 +433,20 @@ public:
   /// any exists.
   void note_remote_waiters(int delta) noexcept;
 
+  /// Stage M (MC.8): what a control for a moved-away pid (exec_directory::move_away) is handed to:
+  /// the host's way to the place it went (SH17 4.4: the shell's pipe to the sandbox process). It
+  /// returns whether it took the command. Called on the thread that applies the control (a
+  /// program's (kill pid) through control_as, a posted command, exec_router::post_control), with no
+  /// lock held; it must not block for long or post to the calling scheduler. Unset: refused.
+  using moved_away_forwarder = std::function<bool(const directory_entry &, const control_cmd &)>;
+  void set_moved_away_forwarder(moved_away_forwarder f);
+  /// The forwarder's answer for `entry` (which moved away), or false with none set.
+  bool forward_moved_away(const directory_entry &entry, const control_cmd &cmd) const;
+  /// Stage M (MC.8): where `pid`'s process went, if its family moved away
+  /// (exec_directory::move_away): the place and its pid there, for a host's (ps) and (inspect)
+  /// rows. nullopt for any other pid.
+  std::optional<moved_away_to> moved_away(int pid) const;
+
   exec_directory &directory() noexcept { return directory_; }
   const exec_directory &directory() const noexcept { return directory_; }
   cvc::app *app() const noexcept { return app_; }
@@ -457,6 +488,8 @@ private:
   // Stage 3 (exec_control.cpp): owner gates (weak, pruned as they expire) and spawn sets by owner,
   // under stage3_mu_, a leaf.
   mutable std::mutex stage3_mu_;
+  // Stage M (MC.8): set_moved_away_forwarder's, under stage3_mu_ (copied out before it is called).
+  std::shared_ptr<const moved_away_forwarder> moved_away_;
   std::unordered_map<std::string, std::weak_ptr<detail::owner_gate>> gates_;
   std::unordered_map<std::string, std::shared_ptr<detail::spawn_targets>> spawn_targets_;
 };

@@ -6,6 +6,7 @@
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/detail/priority.h>
 #include <cvc/state/state_exec/exceptions.h>
+#include <cvc/state/state_exec/intrinsics.h> // intrinsics_context (MC.7)
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/state_value_codec.h> // snapshot / restore
 #include <cvc/state/state_exec/stdlib.h>
@@ -1494,6 +1495,10 @@ bool scheduler::kill(int pid) {
 
 int scheduler::restore(process_ptr proc) {
   verify_pump_owner(*this, "scheduler::restore");
+  return restore_with(std::move(proc), nullptr);
+}
+
+int scheduler::restore_with(process_ptr proc, intrinsics_context *ctx) {
   // A stack that holds a lock (a lock_body with its hold, or a lock_enter woken with a grant)
   // can't be restored: no snapshot makes one, and its hold is no restored process's (protocol
   // 5.11; LW-12).
@@ -1523,20 +1528,24 @@ int scheduler::restore(process_ptr proc) {
   proc->inherited_priority = INT_MAX;
   proc->create_time = std::chrono::steady_clock::now();
   // Its watches (MC.4), before it goes in the table (the tree's lookups may throw), each pinned at
-  // its root as state-watch pins it: a chrooted process's is the node at its root_path under the
+  // its root as state-watch pins it: the root of `ctx`, the context its host built (MC.7), whose
+  // registry records them too; else a chrooted process's is the node at its root_path under the
   // tree, made if missing (one create-or-get), an unchrooted one's the watch root (null: resolved
   // there). A change made since the snapshot is queued, as a poll would see it.
   if (!proc->watch_handlers.empty() && !is_finished(proc->status)) {
     boost::shared_ptr<cvc::state> pin;
     const boost::shared_ptr<cvc::state> under = host_held(watch_root_);
-    // With no tree to find a chrooted process's root in, its watches would resolve under whatever
-    // root is set later, outside its chroot: refused, before anything here changes.
-    if (!proc->root_path.empty() && !under)
-      throw std::invalid_argument("restore: process " + std::to_string(pid) +
-                                  " watches under its root " + proc->root_path +
-                                  ", and this scheduler has no watch root (set_watch_root)");
-    if (!proc->root_path.empty())
+    if (ctx && !ctx->root_pins.empty()) {
+      pin = ctx->root_pins.back();
+    } else if (!proc->root_path.empty()) {
+      // With no tree to find a chrooted process's root in, its watches would resolve under
+      // whatever root is set later, outside its chroot: refused, before anything here changes.
+      if (!under)
+        throw std::invalid_argument("restore: process " + std::to_string(pid) +
+                                    " watches under its root " + proc->root_path +
+                                    ", and this scheduler has no watch root (set_watch_root)");
       pin = under->sharedChild(under, proc->root_path);
+    }
     for (auto &[id, entry] : proc->watch_handlers) {
       entry.root = pin;
       const boost::shared_ptr<cvc::state> &start = pin ? pin : under;
@@ -1548,6 +1557,9 @@ int scheduler::restore(process_ptr proc) {
           proc->pending_watch_events.push_back({id});
         }
     }
+    if (ctx)
+      for (const auto &[id, entry] : proc->watch_handlers)
+        ctx->watches[id] = {entry.path, entry.handler, [] {}};
   }
   process &added = *procs_.insert(std::move(proc));
   if (!added.watch_handlers.empty())
@@ -1581,11 +1593,21 @@ bool scheduler::snapshot(int pid, cvc::state &node) const {
 }
 
 int scheduler::restore(cvc::state &node, environment_ptr natives) {
+  return restore(node,
+                 [&natives](const process &) { return restore_env{natives, nullptr, nullptr}; });
+}
+
+int scheduler::restore(cvc::state &node, const restore_env_fn &env_for) {
   verify_pump_owner(*this, "scheduler::restore");
   // The decode tracks class scopes in its evaluation context's registry.
-  process_ptr proc = decode_process(node, &evaluator_.context());
-  rebind_natives(*proc, natives);
-  return restore(std::move(proc));
+  std::vector<decoded_scope> scopes;
+  process_ptr proc = decode_process(node, &evaluator_.context(), &scopes);
+  restore_env env = env_for ? env_for(*proc) : restore_env{};
+  rebind_natives(std::span<const process_ptr>(&proc, 1),
+                 std::span<const environment_ptr>(&env.env, 1), scopes);
+  if (env.keep_alive)
+    proc->keep_alive = std::move(env.keep_alive);
+  return restore_with(std::move(proc), env.context);
 }
 
 int scheduler::fork(int pid) {

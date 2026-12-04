@@ -9,16 +9,23 @@
 #ifndef CVC_STATE_EXEC_STATE_VALUE_CODEC_H
 #define CVC_STATE_EXEC_STATE_VALUE_CODEC_H
 
+#include <cstddef>
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/stackless_evaluator.h>
 #include <cvc/state/state_exec/types.h>
+#include <functional>
+#include <memory>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace cvc {
 class state;
 } // namespace cvc
 
 namespace cvc::state_exec {
+
+struct intrinsics_context; // intrinsics.h
 
 // ---------------------------------------------------------------------------
 // Value codec — round-trip value_t through cvc::state subtrees
@@ -136,6 +143,44 @@ void encode_process(cvc::state &node, const process &proc);
 /// (decode_value): a scheduler passes its evaluation context.
 process_ptr decode_process(cvc::state &node, exec_context *ctx = nullptr);
 
+/// A scope a decode made (MC.7): every entry of the walk's __envs__ table, with the member (a
+/// family's process, by its place in the snapshot; 0 for one process) whose part first reached it.
+struct decoded_scope {
+  environment_ptr env;
+  std::size_t member = 0;
+};
+
+/// decode_process, and every scope its walk made (`scopes`, when given): what rebind_natives needs
+/// to bind natives again for every closure decoded, not only the frames'.
+process_ptr decode_process(cvc::state &node, exec_context *ctx, std::vector<decoded_scope> *scopes);
+
+/// The messages waiting on one channel key, oldest first (a family's snapshot, MC.6).
+struct family_messages {
+  std::string key;
+  std::vector<value_t> messages;
+};
+
+/// Encode several processes as one walk (Stage M's family unit, MC.6): their parts and `pending`,
+/// the messages waiting on their channel keys, share one __envs__ and one __spill__ table under
+/// `node`, so a scope, list or dict that members share (a fork family's, a list one sent another)
+/// or that a pending message shares with a member decodes as one object. Each member is written
+/// as encode_process writes one, with its pid. A holder or a generator refuses it, as for one
+/// process. The caller checks that nothing outside the members holds what they hold
+/// (async_scheduler::snapshot_family does).
+void encode_family(cvc::state &node, std::span<const process *const> members,
+                   std::span<const family_messages> pending);
+
+/// What decode_family read: the members in the order they were written, each with the pid it
+/// was written with; the pending messages; and every scope the walk made (rebind_natives).
+struct decoded_family {
+  std::vector<process_ptr> members;
+  std::vector<family_messages> pending;
+  std::vector<decoded_scope> scopes;
+};
+
+/// Decode a family encode_family wrote. Throws std::runtime_error for a node that is not one.
+decoded_family decode_family(cvc::state &node, exec_context *ctx = nullptr);
+
 /// Native functions aren't serialized: bind `natives`' own native functions again in the
 /// outermost scope of a decoded state's global scope and of each frame's scope, and have those
 /// scopes extend what `natives` extends (the shared stdlib scope). Pass the environment the
@@ -144,6 +189,26 @@ void rebind_natives(evaluator_state &st, const environment_ptr &natives);
 /// The same for a decoded process: its state, and the program a running handler interrupted
 /// (saved_stack).
 void rebind_natives(process &proc, const environment_ptr &natives);
+/// The same for what a decode made (MC.7): member i's natives are natives[i] (the environment it
+/// ran with, rebuilt by its host). Each member's global scope gets its own natives, where it binds
+/// none of their names (the environment a process ran with is its global scope); then each scope
+/// chain the walk made (`scopes`: the frames', the handlers', those of closures held in values) is
+/// reconnected once, its outermost scope getting the natives of the member whose part first
+/// reached it and extending what they extend. A chain members share keeps the first member's.
+void rebind_natives(std::span<const process_ptr> members, std::span<const environment_ptr> natives,
+                    std::span<const decoded_scope> scopes);
+
+/// What a host builds for a process restore() brings back (MC.7): its natives, as built for the
+/// process (its own intrinsics context, a host's providers); what they need kept alive
+/// (process::keep_alive); and the intrinsics context they are bound to, if any, whose root each
+/// restored watch is pinned at, and whose watch registry records it so that state-unwatch finds it.
+struct restore_env {
+  environment_ptr env;
+  std::shared_ptr<void> keep_alive;
+  intrinsics_context *context = nullptr;
+};
+/// Called once per decoded process, before it is restored, with the process as decoded.
+using restore_env_fn = std::function<restore_env(const process &decoded)>;
 
 namespace detail {
 /// A scheduler's restore (MC.3): whether the decoded process `p` parks again, with its park kept;

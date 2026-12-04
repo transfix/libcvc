@@ -470,6 +470,8 @@ public:
   // What a refusal names when no binding or key encloses the value: the part being written
   // ("frame 2"), set by the writer of a snapshot's parts.
   void set_part(std::string part) { part_ = std::move(part); }
+  // What a refusal starts with from here on (a family names each member, MC.6).
+  void set_subject(std::string subject) { subject_ = std::move(subject); }
 
 private:
   // A value the walk made (a class native's dict), kept where a frame may point at it.
@@ -525,6 +527,20 @@ class value_reader {
 public:
   explicit value_reader(exec_context *ctx) : ctx_(ctx) {}
 
+  // The part read from here on: a family's member (MC.6), so each scope records which member
+  // first reached it.
+  void set_member(std::size_t member) { member_ = member; }
+
+  // Every scope the walk's __envs__ table made, in the order they were referred to, with the
+  // member that first referred to each (MC.7).
+  std::vector<decoded_scope> scopes() const {
+    std::vector<decoded_scope> out;
+    out.reserve(pending_.size());
+    for (const pending_scope &s : pending_)
+      out.push_back({s.env, s.member});
+    return out;
+  }
+
   // The value at `node`, of the walk that started at `root`.
   value_t read(cvc::state &node, cvc::state &root) {
     value_t out;
@@ -573,6 +589,7 @@ private:
     environment_ptr env;
     cvc::state *entry;
     cvc::state *root;
+    std::size_t member; // the part (a family's member) that first referred to it (MC.7)
   };
 
   // Every element slot is reserved up front, so a slot (a frame's `out`) stays where it is.
@@ -756,7 +773,7 @@ private:
         throw std::runtime_error("decode_value: bad env_ref: " + ref);
       if (!table[*i]) {
         table[*i] = std::make_shared<environment>();
-        pending_.push_back({table[*i], &state_list(*envs).at(*i), root});
+        pending_.push_back({table[*i], &state_list(*envs).at(*i), root, member_});
       }
       return table[*i];
     }
@@ -855,6 +872,7 @@ private:
   }
 
   exec_context *ctx_; // where the closures it decodes are tracked (null: nowhere)
+  std::size_t member_ = 0; // the part being read (set_member)
   std::vector<frame> stack_;
   std::unordered_map<cvc::state *, spill_table> spills_;                // by walk root
   std::unordered_map<cvc::state *, std::vector<environment_ptr>> envs_; // by walk root
@@ -1474,44 +1492,53 @@ constexpr const char *kStepKindKeys[] = {"eval", "read", "data", "async"};
 } // namespace
 
 namespace {
-// rebind_natives' walk: each scope chain's outermost scope gets the natives once.
+// `natives`' native functions bound in `scope` where it binds none of that name, and its lock form
+// where the name is unbound, nil or another lock form (a decoded or stale one): a program's own
+// with-lock stays.
+void bind_natives_in(environment &scope, const environment &natives) {
+  for (const auto &[name, v] : natives.bindings) {
+    if (std::holds_alternative<native_fn>(v.v) && !scope.bindings.count(name)) {
+      scope.bindings.emplace(name, v);
+    } else if (detail::lock_ops_of(v)) {
+      const auto it = scope.bindings.find(name);
+      if (it == scope.bindings.end())
+        scope.bindings.emplace(name, v);
+      else if (it->second.is_nil() || detail::lock_ops_of(it->second))
+        it->second = v;
+    }
+  }
+}
+
+// rebind_natives' walk: each scope chain's outermost scope gets natives once, and extends what
+// they extend (the shared stdlib scope).
 class natives_rebinder {
 public:
-  explicit natives_rebinder(const environment_ptr &natives) : natives_(natives) {}
-
-  void operator()(const environment_ptr &env) {
+  void chain(const environment_ptr &env, const environment_ptr &natives) {
     // A chain that reaches a scope already rebound (its frames share the global scope, say) stops
-    // there: past it is `natives`' own outer scope, which must not be rebound onto itself.
+    // there: past it is the natives' own outer scope, which must not be rebound onto itself.
     environment *outermost = env.get();
     while (outermost && outermost->outer && !done_.count(outermost))
       outermost = outermost->outer.get();
-    if (!outermost || outermost == natives_.get() || !done_.insert(outermost).second)
+    if (!natives || !outermost || outermost == natives.get() || !done_.insert(outermost).second)
       return;
-    for (const auto &[name, v] : natives_->bindings) {
-      if (std::holds_alternative<native_fn>(v.v) && !outermost->bindings.count(name)) {
-        outermost->bindings.emplace(name, v);
-      } else if (detail::lock_ops_of(v)) {
-        // The lock form: bound where the name is unbound, or bound to nil or to another lock
-        // form (a decoded or stale one), as the natives are; a program's own with-lock stays.
-        const auto it = outermost->bindings.find(name);
-        if (it == outermost->bindings.end())
-          outermost->bindings.emplace(name, v);
-        else if (it->second.is_nil() || detail::lock_ops_of(it->second))
-          it->second = v;
-      }
-    }
-    outermost->outer = natives_->outer;
+    bind_natives_in(*outermost, *natives);
+    outermost->outer = natives->outer;
   }
 
-  void frames(const std::vector<eval_frame> &stack) {
+  void frames(const std::vector<eval_frame> &stack, const environment_ptr &natives) {
     for (const eval_frame &f : stack) {
-      (*this)(f.env);
-      (*this)(f.extra_env);
+      chain(f.env, natives);
+      chain(f.extra_env, natives);
     }
+  }
+
+  void member(const process &proc, const environment_ptr &natives) {
+    chain(proc.state.global_env, natives);
+    frames(proc.state.stack, natives);
+    frames(proc.saved_stack, natives); // a running handler's interrupted program (MC.3)
   }
 
 private:
-  const environment_ptr &natives_;
   std::unordered_set<const environment *> done_;
 };
 } // namespace
@@ -1519,18 +1546,38 @@ private:
 void rebind_natives(evaluator_state &st, const environment_ptr &natives) {
   if (!natives)
     return;
-  natives_rebinder rebind(natives);
-  rebind(st.global_env);
-  rebind.frames(st.stack);
+  natives_rebinder rebind;
+  rebind.chain(st.global_env, natives);
+  rebind.frames(st.stack, natives);
 }
 
 void rebind_natives(process &proc, const environment_ptr &natives) {
   if (!natives)
     return;
-  natives_rebinder rebind(natives);
-  rebind(proc.state.global_env);
-  rebind.frames(proc.state.stack);
-  rebind.frames(proc.saved_stack); // a running handler's interrupted program (MC.3)
+  natives_rebinder rebind;
+  rebind.member(proc, natives);
+}
+
+void rebind_natives(std::span<const process_ptr> members, std::span<const environment_ptr> natives,
+                    std::span<const decoded_scope> scopes) {
+  const environment_ptr none;
+  const auto natives_of = [&](std::size_t i) -> const environment_ptr & {
+    return i < natives.size() ? natives[i] : none;
+  };
+  // Each member's own global scope first: the environment a process ran with is its global scope
+  // (create_state), so its natives were bound there, and a member whose natives are its own (an
+  // intrinsics context of its own) gets them back there, not from a scope it shares with others.
+  for (std::size_t i = 0; i < members.size(); ++i)
+    if (const environment_ptr &n = natives_of(i); n && members[i] && members[i]->state.global_env)
+      bind_natives_in(*members[i]->state.global_env, *n);
+  natives_rebinder rebind;
+  for (std::size_t i = 0; i < members.size(); ++i)
+    if (members[i])
+      rebind.member(*members[i], natives_of(i));
+  // Then every other scope the walk made (a closure in a value, a handler's, one another member
+  // sent): its chain extends the natives of the member that first reached it.
+  for (const decoded_scope &s : scopes)
+    rebind.chain(s.env, natives_of(s.member));
 }
 
 bool detail::keep_park(process &p, bool frame_waits) {
@@ -1557,17 +1604,91 @@ bool detail::keep_park(process &p, bool frame_waits) {
   return parks;
 }
 
-void encode_process(cvc::state &node, const process &proc) {
-  // A holder is refused (design 5.8; gap G-16): its sections can't be carried to a restore. A
-  // waiter holds nothing; restored, it queues afresh.
+namespace {
+// A holder is refused (design 5.8; gap G-16): its sections can't be carried to a restore. A
+// waiter holds nothing; restored, it queues afresh.
+void refuse_holder(const process &proc) {
   if (detail::lock_home::holds_locks(proc))
     throw std::runtime_error("snapshot: process " + std::to_string(proc.pid) +
                              " holds locks: " + detail::lock_home::describe_holds(proc));
-  set_type(node, "process");
+}
+
+// encode_process's body: `proc` at `node`, every value and scope as part of `w`'s walk.
+void encode_process_impl(value_writer &w, cvc::state &node, const process &proc);
+// decode_process's body: the process encode_process_impl wrote at `node`, read in the same order.
+process_ptr decode_process_impl(part_reader &p, cvc::state &node);
+} // namespace
+
+void encode_process(cvc::state &node, const process &proc) {
+  refuse_holder(proc);
   // One walk for the whole process: its state, signal handlers and exit values share the tables
   // under `node`, so what they share stays shared.
   node(ONE_WALK_KEY).value(std::string("1"));
   value_writer w(node, "snapshot: process " + std::to_string(proc.pid));
+  encode_process_impl(w, node, proc);
+}
+
+void encode_family(cvc::state &node, std::span<const process *const> members,
+                   std::span<const family_messages> pending) {
+  for (const process *p : members)
+    refuse_holder(*p);
+  set_type(node, "family");
+  // One walk for the whole family: what members share (a fork family's scopes and values, a list
+  // one sent another) stays shared, and so does what a pending message shares with a member.
+  node(ONE_WALK_KEY).value(std::string("1"));
+  value_writer w(node, "snapshot");
+  state_list processes(node("processes"));
+  for (const process *p : members) {
+    w.set_subject("snapshot: process " + std::to_string(p->pid));
+    cvc::state &entry = processes.push_back();
+    entry("pid").value(std::to_string(p->pid));
+    encode_process_impl(w, entry, *p);
+  }
+  w.set_subject("snapshot: a pending message");
+  state_list keys(node("pending"));
+  for (const family_messages &m : pending) {
+    cvc::state &entry = keys.push_back();
+    entry("key").value(m.key);
+    w.set_part("on " + m.key);
+    encode_value_list(w, entry("messages"), m.messages);
+  }
+}
+
+decoded_family decode_family(cvc::state &node, exec_context *ctx) {
+  if (get_type(node) != "family" || !one_walk_root(node))
+    throw std::runtime_error("decode_family: not a family snapshot");
+  value_reader r(ctx);
+  part_reader p{r, &node};
+  decoded_family out;
+  if (has_child(node, "processes")) {
+    state_list processes(node("processes"));
+    for (std::size_t i = 0; i < processes.size(); ++i) {
+      cvc::state &entry = processes.at(i);
+      r.set_member(i);
+      process_ptr proc = decode_process_impl(p, entry);
+      const std::string pid = child_text(entry, "pid");
+      proc->pid = pid.empty() ? -1 : static_cast<int>(std::strtol(pid.c_str(), nullptr, 10));
+      out.members.push_back(std::move(proc));
+    }
+  }
+  if (has_child(node, "pending")) {
+    state_list keys(node("pending"));
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      cvc::state &entry = keys.at(i);
+      family_messages m;
+      m.key = child_text(entry, "key");
+      if (has_child(entry, "messages"))
+        m.messages = decode_value_list(p, entry("messages"));
+      out.pending.push_back(std::move(m));
+    }
+  }
+  out.scopes = r.scopes();
+  return out;
+}
+
+namespace {
+void encode_process_impl(value_writer &w, cvc::state &node, const process &proc) {
+  set_type(node, "process");
   // A parked lock waiter's wait child keeps TIMEOUT as given; the snapshot writes what is left
   // of it, so a restore doesn't start the wait's time over (protocol 5.11).
   std::optional<frame_patch> patch;
@@ -1714,12 +1835,26 @@ void encode_process(cvc::state &node, const process &proc) {
       park("awaiting_frame").value(std::string("1"));
   }
 }
+} // namespace
 
 process_ptr decode_process(cvc::state &node, exec_context *ctx) {
+  return decode_process(node, ctx, nullptr);
+}
+
+process_ptr decode_process(cvc::state &node, exec_context *ctx,
+                           std::vector<decoded_scope> *scopes) {
   // The state, the signal handlers and the exit values are read in the order encode_process
   // wrote them, as one walk (or a walk each, from an older snapshot).
   value_reader r(ctx);
   part_reader p{r, one_walk_root(node)};
+  process_ptr proc = decode_process_impl(p, node);
+  if (scopes)
+    *scopes = r.scopes();
+  return proc;
+}
+
+namespace {
+process_ptr decode_process_impl(part_reader &p, cvc::state &node) {
   process_ptr proc = make_process();
   proc->state = decode_state_impl(p, node("state"));
   proc->name = child_text(node, "name");
@@ -1849,5 +1984,6 @@ process_ptr decode_process(cvc::state &node, exec_context *ctx) {
   }
   return proc;
 }
+} // namespace
 
 } // namespace cvc::state_exec

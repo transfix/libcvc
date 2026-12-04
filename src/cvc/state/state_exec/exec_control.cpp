@@ -44,7 +44,30 @@ void exec_directory::add(int pid, const group_ref &group, const std::string &own
 void exec_directory::remove(int pid) noexcept {
   shard &s = shards_[shard_of(pid)];
   std::lock_guard<std::mutex> lock(s.mu);
-  s.entries.erase(pid);
+  // A moved-away entry (MC.8) outlives the copy here: its reap leaves it to forget_moved_away.
+  if (const auto it = s.entries.find(pid); it != s.entries.end() && !it->second.moved)
+    s.entries.erase(it);
+}
+
+bool exec_directory::move_away(int pid, const std::string &place, int new_pid) {
+  group_ref old; // the group the entry held, let go after the lock (the shard's mutex is a leaf)
+  {
+    shard &s = shards_[shard_of(pid)];
+    std::lock_guard<std::mutex> lock(s.mu);
+    const auto it = s.entries.find(pid);
+    if (it == s.entries.end())
+      return false;
+    old = std::exchange(it->second.group, group_ref());
+    it->second.moved = moved_away_to{place, new_pid};
+  }
+  return true;
+}
+
+void exec_directory::forget_moved_away(int pid) noexcept {
+  shard &s = shards_[shard_of(pid)];
+  std::lock_guard<std::mutex> lock(s.mu);
+  if (const auto it = s.entries.find(pid); it != s.entries.end() && it->second.moved)
+    s.entries.erase(it);
 }
 
 std::optional<directory_entry> exec_directory::find(int pid) const {
@@ -171,7 +194,34 @@ bool post_to_directory(const exec_directory &dir, int pid, control_cmd &cmd) {
 
 bool exec_router::post_control(int pid, control_cmd cmd) {
   // The directory's mutex is a leaf: the entry is copied out before anything is posted.
+  if (const std::optional<directory_entry> e = directory_.find(pid); e && e->moved) {
+    // Stage M (MC.8): a pid that moved away is the forwarder's, its done with the answer.
+    const bool taken = forward_moved_away(*e, cmd);
+    if (cmd.done && cmd.what != control_cmd::kind::query)
+      cmd.done(taken);
+    return taken;
+  }
   return post_to_directory(directory_, pid, cmd);
+}
+
+void exec_router::set_moved_away_forwarder(moved_away_forwarder f) {
+  auto held = f ? std::make_shared<const moved_away_forwarder>(std::move(f)) : nullptr;
+  std::lock_guard<std::mutex> lock(stage3_mu_);
+  moved_away_.swap(held);
+}
+
+std::optional<moved_away_to> exec_router::moved_away(int pid) const {
+  const std::optional<directory_entry> e = directory_.find(pid);
+  return e ? e->moved : std::nullopt;
+}
+
+bool exec_router::forward_moved_away(const directory_entry &entry, const control_cmd &cmd) const {
+  std::shared_ptr<const moved_away_forwarder> f;
+  {
+    std::lock_guard<std::mutex> lock(stage3_mu_);
+    f = moved_away_;
+  }
+  return f && entry.moved && (*f)(entry, cmd); // called with no lock held
 }
 
 std::optional<published_process> exec_router::info(int pid) const {
@@ -207,6 +257,10 @@ bool async_scheduler::control_as(const std::string &caller_owner, int pid, contr
     return false;
   control_cmd cmd;
   cmd.what = what;
+  // Stage M (MC.8): a pid whose family moved to another host goes to the host's forwarder, and
+  // "requested" is what it answers (#f with none set).
+  if (e->moved)
+    return router_->forward_moved_away(*e, cmd);
   // Stage 3 (R3-mid C-3): the directory names this group for a pid its table lacks while the pid
   // is on its way in (an adopt or a spawn entry queued here): the command queues behind it.
   if (e->group == route_self_)

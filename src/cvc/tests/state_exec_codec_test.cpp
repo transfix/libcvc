@@ -10,6 +10,7 @@
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/evaluator.h>
 #include <cvc/state/state_exec/exceptions.h>
+#include <cvc/state/state_exec/exec_group.h>
 #include <cvc/state/state_exec/heap.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/lock_manager.h>
@@ -3122,4 +3123,358 @@ TEST(ClassRestore, AnInheritedMethodWhoseClassIsNotADictIsRefused) {
   } catch (const std::runtime_error &e) {
     EXPECT_NE(std::string(e.what()).find("whose class is a list"), std::string::npos) << e.what();
   }
+}
+
+// ===========================================================================
+// Families (MC.6): several processes snapshotted as one walk, with the messages waiting on their
+// keys, checked against the processes outside them, and restored frozen.
+// ===========================================================================
+
+namespace {
+// A world's processes `pids`, waiting.
+bool all_waiting(const async_world &w, const std::vector<int> &pids) {
+  return std::all_of(pids.begin(), pids.end(), [&](int p) { return w.waiting(p); });
+}
+bool all_ended(const async_world &w, const std::vector<int> &pids) {
+  return std::all_of(pids.begin(), pids.end(), [&](int p) { return w.ended(p); });
+}
+// An environment builder for `to`: its own natives, for every member.
+restore_env_fn natives_of(async_world &to) {
+  return [&to](const process &) { return restore_env{to.env, nullptr, nullptr}; };
+}
+std::vector<std::string> items_text(const value_t &v) {
+  std::vector<std::string> out;
+  for (const value_t &x : items_of(v))
+    out.push_back(to_string(x));
+  return out;
+}
+} // namespace
+
+// FM-2: a fork family snapshotted together. Parent and child still share the list and the
+// closure-captured scope they shared, and each keeps its own global scope.
+TEST(Family, AForkFamilyKeepsWhatItShared) {
+  cvc::app app;
+  async_world from(app);
+  const int parent = from.submit(
+      "(begin (set shared (list 0)) (set box (let ((n 0)) (lambda (v) (set n v) n))) "
+      "(set mine \"parent\") (set child (fork)) "
+      "(if (= child 0) "
+      "  (begin (msg-recv \"fam.c\") (set-nth shared 0 1) (box 7) (set mine \"child\") mine) "
+      "  (begin (msg-recv \"fam.p\") (list (car shared) (box 0) mine))))");
+  ASSERT_TRUE(from.pump_until([&] { return from.sched.process_count() == 2; }));
+  std::vector<int> family;
+  for (const process_info &i : from.sched.list_processes())
+    family.push_back(i.pid);
+  ASSERT_EQ(family.size(), 2u);
+  ASSERT_TRUE(from.pump_until([&] { return all_waiting(from, family); }));
+  cvc::state &node = from.tree("snap");
+  const family_check check = from.sched.snapshot_family(family, node, {{"fam"}});
+  ASSERT_TRUE(check.ok()) << check.message;
+
+  async_world to(app);
+  const family_restored back = to.sched.restore_family(node, natives_of(to));
+  ASSERT_TRUE(back.ok()) << back.refused;
+  ASSERT_EQ(back.pids, family); // kept
+  for (int p : back.pids)
+    ASSERT_TRUE(to.sched.thaw(p));
+  EXPECT_EQ(to.sched.deliver_to_receivers("fam.c", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back.pids[1]); })) << to.describe(back.pids[1]);
+  EXPECT_EQ(to.sched.deliver_to_receivers("fam.p", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(parent); })) << to.describe(parent);
+  // The child's change to the shared list and to the shared closure's scope, and the parent's own
+  // global.
+  EXPECT_EQ(items_text(*to.sched.get_result(parent)),
+            (std::vector<std::string>{"1", "0", "\"parent\""}));
+  EXPECT_TRUE(to.sched.check_tables());
+}
+
+// FM-3 (the family form), FA-3: a parked receiver and a sleeper, restored together and frozen:
+// nothing runs until they are thawed, then the receiver gets its message and the sleeper wakes.
+TEST(Family, ARestoredFamilyIsFrozenUntilThawed) {
+  cvc::app app;
+  async_world from(app);
+  const int receiver = from.submit("(begin (set m (msg-recv \"fam.box\")) (list \"got\" m))");
+  const int sleeper = from.submit("(begin (sleep 0.02) \"woke\")");
+  const std::vector<int> family{receiver, sleeper};
+  ASSERT_TRUE(from.pump_until([&] { return all_waiting(from, family); }));
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot_family(family, node, {{"fam"}}).ok());
+
+  async_world to(app);
+  const family_restored back = to.sched.restore_family(node, natives_of(to));
+  ASSERT_TRUE(back.ok()) << back.refused;
+  for (int p : back.pids)
+    EXPECT_TRUE(to.sched.is_frozen(p));
+  EXPECT_EQ(to.sched.deliver_to_receivers("fam.box", value_t(std::string("hello"))), 1);
+  to.pump();
+  EXPECT_FALSE(to.sched.get_result(receiver));
+  EXPECT_FALSE(to.sched.has_runnable());
+  for (int p : back.pids)
+    ASSERT_TRUE(to.sched.thaw(p));
+  ASSERT_TRUE(to.pump_until([&] { return all_ended(to, back.pids); }));
+  EXPECT_EQ(items_text(*to.sched.get_result(receiver))[1], "\"hello\"");
+  EXPECT_EQ(to_string(*to.sched.get_result(sleeper)), "\"woke\"");
+}
+
+// FM-7: pids kept in a fresh scheduler, and new pids come after them; refused when one is taken,
+// with nothing restored; remapped, the map is returned.
+TEST(Family, PidsAreKeptOrRemapped) {
+  cvc::app app;
+  async_world from(app);
+  for (int i = 0; i < 4; ++i)
+    from.submit("1"); // pids 1-4, ended
+  const int a = from.submit(kReceiver);
+  const int b = from.submit(kReceiver);
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(a) && from.waiting(b); }));
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot_family(std::vector<int>{a, b}, node, {}).ok());
+
+  async_world kept(app);
+  const family_restored k = kept.sched.restore_family(node, natives_of(kept));
+  ASSERT_TRUE(k.ok()) << k.refused;
+  EXPECT_EQ(k.pids, (std::vector<int>{a, b}));
+  EXPECT_EQ(k.pid_map.at(a), a);
+  EXPECT_GT(kept.submit("1"), b); // the pid source drew past them
+  EXPECT_TRUE(kept.sched.check_tables());
+
+  const std::size_t before = kept.sched.process_count();
+  const family_restored taken = kept.sched.restore_family(node, natives_of(kept));
+  EXPECT_FALSE(taken.ok());
+  EXPECT_NE(taken.refused.find("taken"), std::string::npos) << taken.refused;
+  EXPECT_EQ(kept.sched.process_count(), before);
+
+  const family_restored r = kept.sched.restore_family(node, natives_of(kept), family_pids::remap);
+  ASSERT_TRUE(r.ok()) << r.refused;
+  ASSERT_EQ(r.pids.size(), 2u);
+  EXPECT_EQ(r.pid_map.at(a), r.pids[0]);
+  EXPECT_EQ(r.pid_map.at(b), r.pids[1]);
+  EXPECT_NE(r.pids[0], a);
+  EXPECT_TRUE(kept.sched.check_tables());
+}
+
+// FM-8: a member with an async call in flight, or holding a lock: the family is refused, naming
+// it, and every member is unchanged.
+TEST(Family, AMemberThatCantMoveRefusesTheFamily) {
+  cvc::app app;
+  async_world w(app);
+  async_host host(w.sched, &app);
+  register_async_fn(w.env, host, "hold", [](std::span<const value_t>) -> async_kernel {
+    return [](async_call &call) -> value_t {
+      while (!call.cancelled())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      throw std::runtime_error("hold: cancelled");
+    };
+  });
+  const int calm = w.submit(kReceiver);
+  const int calling = w.submit("(begin (set v (await (hold))) v)");
+  const int holding = w.submit("(with-lock \"fam.lock\" (msg-recv \"fam.go\"))");
+  ASSERT_TRUE(w.pump_until([&] { return all_waiting(w, {calm, calling, holding}); }));
+  cvc::state &node = w.tree("snap");
+  const family_check call = w.sched.snapshot_family(std::vector<int>{calm, calling}, node, {});
+  EXPECT_EQ(call.what, move_refusal::async_call);
+  EXPECT_EQ(call.pid, calling);
+  EXPECT_NE(call.message.find("async call"), std::string::npos) << call.message;
+  const family_check lock = w.sched.can_snapshot(std::vector<int>{calm, holding});
+  EXPECT_EQ(lock.what, move_refusal::holder);
+  EXPECT_EQ(lock.pid, holding);
+  EXPECT_EQ(node.findDescendant("processes"), nullptr); // nothing written
+  EXPECT_TRUE(all_waiting(w, {calm, calling, holding}));
+  EXPECT_EQ(w.sched.can_snapshot(std::vector<int>{999}).what, move_refusal::unknown);
+  EXPECT_TRUE(w.sched.kill(calling));
+  host.shutdown();
+}
+
+// FA-1: a member holding a list a process outside the family holds is refused, naming the list's
+// path and the outsider. With both in the family, it is taken.
+TEST(Family, SharingWithAnOutsiderRefusesTheFamily) {
+  cvc::app app;
+  async_world w(app);
+  // Both wait on one key, so one delivery hands both the same list (msg-send carries text only).
+  const int keeper = w.submit("(begin (set kept (msg-recv \"fam.in\")) (msg-recv \"fam.wait\"))");
+  const int sender = w.submit("(begin (set xs (msg-recv \"fam.in\")) (msg-recv \"fam.wait2\"))");
+  ASSERT_TRUE(w.pump_until([&] { return w.waiting(sender) && w.waiting(keeper); }));
+  EXPECT_EQ(
+      w.sched.deliver_to_receivers("fam.in", make_list({value_t(int64_t(1)), value_t(int64_t(2))})),
+      2);
+  w.pump();
+  ASSERT_TRUE(w.pump_until([&] { return w.waiting(sender) && w.waiting(keeper); }));
+  const family_check alone = w.sched.can_snapshot(std::vector<int>{keeper});
+  EXPECT_EQ(alone.what, move_refusal::shared) << alone.message;
+  EXPECT_EQ(alone.pid, keeper);
+  EXPECT_EQ(alone.outsider, sender);
+  EXPECT_NE(alone.message.find("list"), std::string::npos) << alone.message;
+  EXPECT_NE(alone.message.find("snapshot:"), std::string::npos) << alone.message;
+  EXPECT_TRUE(w.sched.can_snapshot(std::vector<int>{keeper, sender}).ok());
+}
+
+// FA-2: the messages waiting on the family's keys travel with it, and a restored receiver takes
+// them in order; those on other keys stay behind.
+TEST(Family, PendingMessagesOnTheFamilysKeysTravel) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit("(begin (msg-recv \"fam.go\") "
+                              "(list (msg-recv \"fam.box\") (msg-recv \"fam.box\")))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); }));
+  EXPECT_EQ(from.sched.deliver_to_receivers("fam.box", value_t(std::string("one"))), 0);
+  EXPECT_EQ(from.sched.deliver_to_receivers("fam.box", value_t(std::string("two"))), 0);
+  EXPECT_EQ(from.sched.deliver_to_receivers("other.box", value_t(std::string("x"))), 0);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot_family(std::vector<int>{pid}, node, {{"fam"}}).ok());
+  EXPECT_EQ(from.sched.drop_pending_messages(std::vector<std::string>{"fam"}), 2u);
+  EXPECT_EQ(from.sched.pending_message_count("other.box"), 1u);
+
+  async_world to(app);
+  const family_restored back = to.sched.restore_family(node, natives_of(to));
+  ASSERT_TRUE(back.ok()) << back.refused;
+  EXPECT_EQ(to.sched.pending_message_count("fam.box"), 2u);
+  EXPECT_EQ(to.sched.pending_message_count("other.box"), 0u);
+  ASSERT_TRUE(to.sched.thaw(pid));
+  EXPECT_EQ(to.sched.deliver_to_receivers("fam.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(pid); })) << to.describe(pid);
+  EXPECT_EQ(items_text(*to.sched.get_result(pid)),
+            (std::vector<std::string>{"\"one\"", "\"two\""}));
+}
+
+// FA-4: parent links are kept, and follow a remap inside the family.
+TEST(Family, ParentLinksFollowTheRemap) {
+  cvc::app app;
+  async_world from(app);
+  from.submit("(begin (set child (fork)) (msg-recv \"fam.w\"))");
+  ASSERT_TRUE(from.pump_until([&] { return from.sched.process_count() == 2; }));
+  std::vector<int> family;
+  for (const process_info &i : from.sched.list_processes())
+    family.push_back(i.pid);
+  ASSERT_TRUE(from.pump_until([&] { return all_waiting(from, family); }));
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot_family(family, node, {}).ok());
+  async_world to(app);
+  to.submit("1"); // pid 1 taken: a remap gives new pids
+  const family_restored back = to.sched.restore_family(node, natives_of(to), family_pids::remap);
+  ASSERT_TRUE(back.ok()) << back.refused;
+  const std::optional<process_info> child = to.sched.get_process_info(back.pids[1]);
+  ASSERT_TRUE(child);
+  EXPECT_EQ(child->parent_pid, back.pids[0]);
+}
+
+// ===========================================================================
+// Restore environments (MC.7): natives for every closure decoded, and the host's environment.
+// ===========================================================================
+
+// RB-1: a closure whose scope chain no frame reaches (a host made it, in a scope of its own) gets
+// its natives too. Before MC.7 only the frames' and the global scope's chains did.
+TEST(RestoreEnv, AClosureInAScopeOfItsOwnGetsItsNatives) {
+  cvc::app app;
+  stackless_evaluator ev(builtins::make_default_environment());
+  evaluator_state st =
+      stepped_until(ev, "(set i 0) (while (< i 20) (set i (+ i 1))) (f)", inside_a_loop);
+  ASSERT_FALSE(st.done);
+  auto own = std::make_shared<environment>(); // no outer: no frame's chain reaches it
+  own->set("x", value_t(static_cast<int64_t>(41)));
+  auto f = std::make_shared<closure>();
+  f->env_snapshot = own;
+  f->body = {parse("(+ x 1)")};
+  st.global_env->set("f", value_t(f));
+  cvc::state &node = cvc::state::instance(app)("snap");
+  snapshot_of(node, std::move(st));
+  async_world to(app);
+  const int pid = to.restore(node);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(pid); })) << to.describe(pid);
+  ASSERT_TRUE(to.sched.get_result(pid)) << to.describe(pid);
+  EXPECT_EQ(to_string(*to.sched.get_result(pid)), "42");
+}
+
+// RB-3, RB-4: restore with an environment builder: called once, with the decoded process; its
+// keep_alive is the process's; with its context, a restored watch is pinned at the context's root
+// and state-unwatch finds it.
+TEST(RestoreEnv, TheHostBuildsTheEnvironment) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit("(begin (state-watch \"w.q\" (lambda (p v) 0)) (msg-recv \"k.go\") "
+                              "(state-unwatch 1))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); }));
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+
+  async_world to(app);
+  int calls = 0;
+  auto alive = std::make_shared<int>(7);
+  const std::weak_ptr<int> watch_alive = alive;
+  to.ictx.root_pins.push_back(cvc::state::instance(app).shared_from_this());
+  const int back = to.sched.restore(node, [&](const process &decoded) {
+    ++calls;
+    EXPECT_EQ(decoded.watch_handlers.size(), 1u);
+    return restore_env{to.env, alive, &to.ictx};
+  });
+  alive.reset();
+  EXPECT_EQ(calls, 1);
+  EXPECT_FALSE(watch_alive.expired()); // the process keeps it
+  EXPECT_EQ(to.ictx.watches.count(1), 1u);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  EXPECT_EQ(to_string(*to.sched.get_result(back)), "#t"); // state-unwatch found it
+}
+
+// ===========================================================================
+// Moved-away pids (MC.8).
+// ===========================================================================
+
+// MV-1..MV-5: once a family moved away, its old pids' directory entries say where; a control from
+// the same owner goes to the router's forwarder, and its answer is the program's; another owner's
+// gets #f; the entry outlives the copy's reap, until the host forgets it.
+TEST(MovedAway, ControlsForAMovedPidGoToTheForwarder) {
+  cvc::app app;
+  exec_group::options o;
+  o.name = "src";
+  o.app = &app;
+  exec_group g(o);
+  async_scheduler &s = g.sched();
+  memory_tracker tracker;
+  intrinsics_context ictx;
+  ictx.sched = &s;
+  ictx.root = &cvc::state::instance(app);
+  ictx.tracker = &tracker;
+  environment_ptr env = builtins::make_default_environment();
+  register_intrinsics(env, &ictx);
+  execute_options opts;
+  opts.env = env;
+  opts.owner = "doc";
+  const int moved = s.execute(std::string("(msg-recv \"k.never\")"), opts);
+  ASSERT_TRUE(s.kill(moved)); // the host killed its copy once the family was restored there
+  const std::size_t written =
+      s.moved_away(std::vector<int>{moved}, "sandbox:3", {{moved, moved + 100}});
+  EXPECT_EQ(written, 1u);
+  const std::optional<directory_entry> e = app.exec_router().directory().find(moved);
+  ASSERT_TRUE(e && e->moved);
+  EXPECT_EQ(e->moved->place, "sandbox:3");
+  EXPECT_EQ(e->moved->pid, moved + 100);
+  ASSERT_TRUE(app.exec_router().moved_away(moved));
+  EXPECT_EQ(app.exec_router().moved_away(moved)->place, "sandbox:3");
+  EXPECT_TRUE(s.reap(moved));
+  EXPECT_TRUE(app.exec_router().directory().find(moved)); // the reap left it
+
+  // No forwarder: refused.
+  EXPECT_FALSE(s.control_as("doc", moved, control_cmd::kind::kill));
+  std::vector<std::pair<int, control_cmd::kind>> forwarded;
+  app.exec_router().set_moved_away_forwarder(
+      [&](const directory_entry &entry, const control_cmd &cmd) {
+        forwarded.emplace_back(entry.moved->pid, cmd.what);
+        return true;
+      });
+  EXPECT_TRUE(s.control_as("doc", moved, control_cmd::kind::kill));
+  EXPECT_FALSE(s.control_as("other", moved, control_cmd::kind::kill)); // the owner rule
+  // A posted command: its done hears the forwarder's answer.
+  std::optional<bool> done;
+  control_cmd pause;
+  pause.what = control_cmd::kind::pause;
+  pause.done = [&](bool r) { done = r; };
+  ASSERT_TRUE(s.post_control(moved, std::move(pause)));
+  s.drain_ingress();
+  EXPECT_EQ(done, std::optional<bool>(true));
+  ASSERT_EQ(forwarded.size(), 2u);
+  EXPECT_EQ(forwarded[0], std::make_pair(moved + 100, control_cmd::kind::kill));
+  EXPECT_EQ(forwarded[1], std::make_pair(moved + 100, control_cmd::kind::pause));
+
+  app.exec_router().directory().forget_moved_away(moved);
+  EXPECT_FALSE(app.exec_router().directory().find(moved));
+  app.exec_router().set_moved_away_forwarder(nullptr);
 }

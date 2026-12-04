@@ -22,6 +22,7 @@
 #include <cvc/state/state_exec/process_table.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/scheduler_base.h>
+#include <cvc/state/state_exec/state_value_codec.h> // restore_env_fn (MC.7)
 #include <cvc/state/state_exec/task.h>
 #include <cvc/state/state_exec/types.h>
 #include <deque>
@@ -32,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -142,6 +144,41 @@ struct move_order {
   std::function<void(int pid, bool adopted)> on_adopt;
   /// The walk's cap (isolation_options::max_nodes): forced moves pass 1 << 16.
   std::size_t max_nodes = std::size_t{1} << 20;
+};
+
+/// Stage M's family unit (MC.6; docs/roadmap/ARIADNE_SHELL_SH17.md 4.14): what snapshot_family
+/// carries besides the processes, and how it checks them.
+struct family_options {
+  /// The channel keys whose waiting messages travel with the family: each key equal to one of
+  /// these, or under it (the root, a '.', then more). A mount's are under its chroot (SH17 4.4).
+  std::vector<std::string> key_roots;
+  /// The isolation walk's cap (isolation_options::max_nodes).
+  std::size_t max_nodes = std::size_t{1} << 20;
+};
+
+/// Whether a family can be snapshotted (async_scheduler::can_snapshot). A refusal names the
+/// member, and for one the isolation walk found shared with a process outside the family, that
+/// process and the object's path.
+struct family_check {
+  /// none; unknown, current, reap_marked, data_work, async_call, lock_wait, holder (S3a's single
+  /// checks); shared (the isolation walk: any verdict but isolated).
+  move_refusal what = move_refusal::none;
+  int pid = -1;        ///< the member refused
+  int outsider = -1;   ///< shared: the process outside the family that reaches it, if one does
+  std::string message; ///< "snapshot: pid 12 has an async call in flight"; "" when none
+  bool ok() const noexcept { return what == move_refusal::none; }
+};
+
+/// restore_family's pids: each member keeps its pid (refused if one is taken here), or gets a new
+/// one (the map is returned; pids inside values are not rewritten).
+enum class family_pids : std::uint8_t { keep, remap };
+
+/// What restore_family did.
+struct family_restored {
+  std::vector<int> pids;                ///< the members' pids here, in the snapshot's order
+  std::unordered_map<int, int> pid_map; ///< each member's pid in the snapshot -> its pid here
+  std::string refused;                  ///< why nothing was restored; "" when the family was
+  bool ok() const noexcept { return refused.empty(); }
 };
 
 /// A process posted to a group's ordered ingress (S3-Q4, S3-Q7): a spawn or an adopt. Boxed in the
@@ -634,6 +671,49 @@ public:
   /// restore(process_ptr)). Pass the environment the process ran with (execute_options::env) or
   /// null for none. Returns the new pid.
   int restore(cvc::state &node, environment_ptr natives = nullptr);
+  /// Stage M (MC.7): restore() with the process's environment built by its host. `env_for` is
+  /// called once, with the process as decoded; its natives are bound again for every closure the
+  /// snapshot held (rebind_natives over the decoded scopes), its keep_alive becomes the process's,
+  /// and with a context each restored watch is pinned at the context's root and recorded in its
+  /// watch registry, as state-watch does. Returns the new pid.
+  int restore(cvc::state &node, const restore_env_fn &env_for);
+
+  // --- Families (Stage M, MC.6-MC.8; docs/roadmap/ARIADNE_SHELL_SH17.md 4.14) ---
+
+  /// Whether the processes `pids` can be snapshotted together: each must be here, not being
+  /// stepped or marked to be reaped, with no deep-data work, no async call in flight, and no lock
+  /// held or waited for (S3a's single checks); a frozen, paused or parked member, a fork family,
+  /// watches and a running handler are members like any other. Then the isolation walk, in reach
+  /// mode: the members are the set, every other process here an outsider, the messages waiting on
+  /// the family's keys (opts.key_roots) count as the members' own, and those on other keys as
+  /// outsiders' values. Anything a member holds that an outsider reaches refuses it, naming both.
+  /// Between steps, on the scheduler's thread.
+  family_check can_snapshot(std::span<const int> pids, const family_options &opts = {}) const;
+  /// can_snapshot, then encode_family at `node`: the members, in `pids`' order, and the messages
+  /// waiting on their keys. `node` is untouched when the check refuses.
+  family_check snapshot_family(std::span<const int> pids, cvc::state &node,
+                               const family_options &opts = {}) const;
+  /// Restore a family snapshot_family wrote, frozen (freeze): thaw each member to let it run.
+  /// `env_for` builds each member's environment, as restore(node, env_for) does. With
+  /// family_pids::keep each keeps its pid: refused, with nothing restored, if a process here (or,
+  /// with a router, anywhere in the app) has one of them; the pid source then draws past them.
+  /// With remap each gets a new pid, and parent links inside the family follow. The messages that
+  /// waited on the family's keys wait here again (a receiver here takes them as a send would)
+  /// before the members are restored, so a restored receiver takes the first.
+  family_restored restore_family(cvc::state &node, const restore_env_fn &env_for,
+                                 family_pids pids = family_pids::keep);
+  /// Drop the messages waiting on every key under `key_roots`, as a family's host does once the
+  /// family moved on with them. Returns how many were dropped.
+  std::size_t drop_pending_messages(std::span<const std::string> key_roots);
+  /// Stage M (MC.8): the family `pids` moved to `place` (the host's name for where they went:
+  /// SH17f's sandbox process), and the host killed its copies here. Each pid's directory entry
+  /// says "moved to <place>, pid <n>" (n from `pid_map`, else the pid itself) until the host
+  /// forgets it (exec_directory::forget_moved_away, once the family ended there); the reap of the
+  /// copy here leaves it. A control for such a pid goes to the router's forwarder
+  /// (exec_router::set_moved_away_forwarder). Needs the app's router (set_router): returns how
+  /// many entries were written, 0 without one.
+  std::size_t moved_away(std::span<const int> pids, const std::string &place,
+                         const std::unordered_map<int, int> &pid_map = {});
 
   /// S2b (S2-Q8): the local half as scheduler_base's, plus the directory's: a pid in another group
   /// of the caller's (non-empty) owner is posted there.
@@ -1131,8 +1211,12 @@ private:
   // on its key, or subscribes at the key's home in another group.
   void park_restored_receiver(process &p);
   // restore()'s watches (MC.4), before the process is in the table: each pinned at the process's
-  // root, as state-watch pins it, and a change made since the snapshot queued as an event.
-  void pin_restored_watches(process &p);
+  // root, as state-watch pins it (the root of `ctx`, the context its host built, MC.7, which
+  // records them too; else its root_path's node), and a change made since the snapshot queued.
+  void pin_restored_watches(process &p, intrinsics_context *ctx);
+  // restore()'s body for one decoded process at `pid` (drawn, or kept by restore_family, which
+  // inserts it at its place: `ordered`), parked again or ready, with its watches pinned.
+  process &restore_at(process_ptr proc, int pid, bool ordered, intrinsics_context *ctx);
   void poll_watches();
   void check_limits(process &proc);
   void check_limits(process &proc, clock::time_point now);

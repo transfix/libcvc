@@ -20,6 +20,7 @@
 #include <cvc/state/state_exec/process_table.h>
 #include <cvc/state/state_exec/scheduler_base.h>
 #include <cvc/state/state_exec/stackless_evaluator.h>
+#include <cvc/state/state_exec/state_value_codec.h> // restore_env_fn (MC.7)
 #include <cvc/state/state_exec/types.h>
 #include <functional>
 #include <memory>
@@ -432,6 +433,11 @@ public:
   /// restore(process_ptr)). Pass the environment the process ran with (execute_options::env) or
   /// null for none. Returns the new pid.
   int restore(cvc::state &node, environment_ptr natives = nullptr);
+  /// Stage M (MC.7): restore() with the process's environment built by its host, as
+  /// async_scheduler::restore(node, env_for) does: its natives bound again for every closure the
+  /// snapshot held, its keep_alive, and its watches pinned at the given context's root and recorded
+  /// in its registry. Returns the new pid.
+  int restore(cvc::state &node, const restore_env_fn &env_for);
 
 private:
   std::string id_;
@@ -520,6 +526,8 @@ private:
 
   /// Restore process state after signal/watch handler completes.
   void restore_from_signal(process &proc);
+  // restore()'s body, with the context a host built for the process (MC.7), or null.
+  int restore_with(process_ptr proc, intrinsics_context *ctx);
 
   /// Poll all watch_handlers entries for value changes, queuing events.
   void poll_watches();
