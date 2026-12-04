@@ -2137,7 +2137,7 @@ the rest.
 
 | Phase | What | Size | After |
 |---|---|---|---|
-| OW7e | **The host's world is a local holon.** The runtime's main world in a server-role holon whether or not a worker steps it; participants and the document's spawns in it; a server pump that publishes intents and poses without advancing (the holon's owner advances it). Test: the same poses as today's frame-thread follow, bit for bit, through a restart; a participant walks. | M | |
+| OW7e | **Built** (2026-12-03). **The host's world is a local holon.** The runtime's main world in a server-role holon whether or not a worker steps it; participants and the document's spawns in it; a server pump that publishes intents and poses without advancing (the holon's owner advances it). Test: the same poses as today's frame-thread follow, bit for bit, through a restart; a participant walks. | M | |
 | OW7f | **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
 | OW7g | **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
 | OW7h | **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
@@ -2148,10 +2148,36 @@ the rest.
 
 OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
 
+- **As built (OW7e, the host's world is a local holon; 2026-12-03).**
+  - **`world_worker` on the frame's thread.** `options::threaded` false makes the same holon
+    (server role, physics, lockstep at the world's rate, the world deferred) with no thread: the
+    host calls `catch_up()` where it called `follow()`, which runs the holon one quantum at a time
+    to the host's tick (back to it after a restart, as the thread does), then `publish_due()` as
+    the threaded path does. It needs no threads, so single-thread wasm has it.
+  - **arigl's world is always in it.** `AriRuntime` makes a worker for the main scene's world at
+    its first frame, threaded under `--world-thread` (and a live clock), else on the frame's
+    thread; `tick_scene` steps it there. A world no holon takes (no Jolt, a quantum no holon runs
+    at) is followed by the frame as before. A thread asked for without threads gets the frame's.
+    The headless runtime (`AppRuntime`, pycvc's `AriApp`) is OW7h's.
+  - **Participants.** The holon is `local_holon()`; a host adds participants and sets intents under
+    `lock()`. `server_pump(..., advance=false)` serves a room tree on the host's own app with it:
+    the roster and intents in, poses, reserves and motion out, the stepping left to the worker.
+  - **Tests.** `AriadneWorldWorker.StepsTheWorldAsTheHostsFollowWould` runs 28 vehicles (24
+    kinematic, 4 Jolt) through a restart three ways, followed, in the holon on the frame's thread
+    and on its own, the same poses bit for bit and the same keys.
+    `AParticipantWalksInTheHostsLocalHolon`: a participant joins a local room, its walk goes in
+    through `server_pump` without advancing, and it walks at about 1 m/s across the scene's
+    terrain with the room tree's pose at the holon's tick, both ways. cvcGL's `test_world_worker_drawn`: the drawn bodies where `follow()` leaves
+    them, bit for bit, both ways.
+  - **Measured** (`TheFrameThreadHolonCostsWhatFollowDoes`, `CVC_FLEET_BENCH=1`, alternating runs,
+    300 frames): 200 kinematic vehicles 1.82 ms a frame followed, 1.86 ms in the holon on the
+    frame's thread (+2%); 24 vehicles 0.505 and 0.502 ms. The holon costs nothing measurable.
+
+  Not yet: the local user (OW7f); a document's spawns as participants of their own (the holon
+  places a participant at the world's avatar spawns, `holon::spawn_for`, when it joins).
+
 **Open:**
 
-- **Whether the frame-thread holon costs anything.** OW7e measures it beside today's follow
-  before it becomes the only path.
 - **The relay-less user and a relay.** A document that starts local and then joins a room moves
   its user from the local holon to the relay's; OW7f keeps the two apart and leaves the hand-over
   for later.

@@ -45,7 +45,14 @@ class holon;
 // them, a restart) runs under lock(). The worker takes the same lock for each step and lets a
 // host that is waiting for it go first, so the host waits at most one step.
 //
-// Headless hosts, the gym and the relay don't use it: they step synchronously, bit for bit.
+// On the frame's thread (options::threaded false; OW7e, ARIADNE_WORLDS.md §18.11) it is the same
+// holon with no thread: the host calls catch_up() each frame where it would call follow(), and the
+// world takes the same steps, bit for bit. A drawn host's world is always in a holon this way, so
+// its participants and the document's spawns have one (holon::add_participant, under lock()),
+// whether or not a thread steps it; every build has it, single-thread wasm included.
+//
+// Headless hosts, the gym and the relay don't use it: the relay and the gym have holons of their
+// own, and a headless runtime steps its world synchronously.
 // Caller-owned; destroy it before the world (and before what `capture` reads).
 class world_worker {
 public:
@@ -58,15 +65,20 @@ public:
     // drifting further behind. A scene's `clock: { max_lag }` (SceneClock::max_lag), which on the
     // frame's thread is the catch-up a frame may run; cvc::kSimCatchup, 0.25 s, by default.
     double max_lag = cvc::kSimCatchup;
+    // A thread of its own (D3, arigl --world-thread), or none: the host steps the holon on its
+    // frame with catch_up(). The world is deferred either way, so the host's thread publishes it
+    // (SceneWorld::publish_due) the same way in both.
+    bool threaded = true;
   };
 
-  // Throws std::runtime_error (saying why) when the holon cannot take the world: a build without
-  // threads (single-thread wasm) or without Jolt, a world whose quantum is no holon rate, or a
-  // max_lag that is no catch-up (cvc::sim_catchup_valid). Without one the host steps the world on
-  // its frame's thread, as every single-threaded host (native or browser) does.
+  // Throws std::runtime_error (saying why) when the holon cannot take the world: threaded in a
+  // build without threads (single-thread wasm), a build without Jolt, a world whose quantum is no
+  // holon rate or not its host's, or a max_lag that is no catch-up (cvc::sim_catchup_valid).
+  // Without one the host steps the world itself with follow(), as before OW7e.
   world_worker(SceneWorld &world, const cvc::world_clock &leader, options opt);
   world_worker(SceneWorld &world, const cvc::world_clock &leader);
-  // Stops and joins the thread, then hands the world back synchronous (and published).
+  // Stops and joins the thread (when it has one), then hands the world back synchronous (and
+  // published).
   ~world_worker();
   world_worker(const world_worker &) = delete;
   world_worker &operator=(const world_worker &) = delete;
@@ -90,9 +102,17 @@ public:
   };
   frame_lock lock() { return frame_lock(*this); }
 
-  // Whether this build can step a world on a thread: false in single-thread wasm, where the
-  // constructor throws and the world stays on its host's frame.
+  // Whether this build can step a world on a thread: false in single-thread wasm, where a
+  // threaded worker throws. One on the frame's thread (options::threaded false) needs none.
   static bool available();
+  // Whether a thread steps the world (options::threaded).
+  bool threaded() const;
+
+  // On the frame's thread: run the holon, one quantum at a time, to `leader`'s tick (back to it
+  // when the host's clock went back, as the thread does), on the host's thread, where follow()
+  // would run. The capture runs after each step. Returns the steps run; 0 on a threaded worker,
+  // whose thread does this, and once a step has thrown (error()). Call it holding lock() or not:
+  // it takes no lock, since nothing else steps the holon.
 
   // Quanta the world has still to run to reach `leader`'s tick.
   std::uint64_t lag() const;
@@ -103,6 +123,7 @@ public:
   bool behind() const;
   // Steps the worker has run.
   std::uint64_t steps() const;
+  std::uint64_t catch_up();
   // Why the worker stopped: a step (or the capture) threw. Empty while it runs. The world steps no
   // more; the host stops its physics, as when its own follow() throws.
   std::string error() const;
