@@ -125,7 +125,6 @@
 #include <cvc/core/world_clock.h>         // app.world_clock().t() — the common media timestamp
 #include <cvc/gl/LodGraphicsNode.h>       // lod_stats — the room's LOD selection, logged
 #include <cvc/gl/ariadne/room_view.h>     // the room scene + avatar markers in the 3D view
-#include <cvc/gl/ariadne/walk_controls.h> // keys -> intent, the camera on our avatar
 #include <cvc/gl/capture/audio_source.h>  // list_audio_capture_devices — mic picker
 #include <cvc/gl/capture/camera_source.h> // list_cameras — camera picker
 #include <cvc/gl/playback/audio_output.h> // open_audio_output — play each peer's mic
@@ -193,6 +192,7 @@ EM_ASYNC_JS(void, arigl_wait_frame, (), {
 #include <cvc/gl/StageLighting.h>
 #include <cvc/gl/TouchGestures.h>
 #include <cvc/gl/ariadne/AriRuntime.h>
+#include <cvc/gl/ariadne/walk_controls.h> // keys -> intent, the camera on the user (OW7f)
 #ifdef CVC_ARIADNE_PYTHON
 #include "python_engine.h" // ariglx: the embedded Python (src/ariadne_python)
 #ifdef CVC_ARIADNE_WASM
