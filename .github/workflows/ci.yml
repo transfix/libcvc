@@ -345,6 +345,10 @@ jobs:
              && git cat-file -e "${base}^{commit}" 2>/dev/null; then
             if ! git diff --name-only "$base" HEAD -- src/cvc/physics inc/cvc/physics \
                    src/cvc/tests/physics_replay.cpp src/cvc/tests/data/physics_replay_trace.json \
+                   src/cvc/tests/plant_gate.cpp src/cvc/tests/data/plant_gate_trace.json \
+                   src/cvc/ariadne/vehicle_kinematics.cpp src/cvc/ariadne/vehicle_dynamics.cpp \
+                   inc/cvc/ariadne/vehicle_kinematics.h inc/cvc/ariadne/vehicle_dynamics.h \
+                   inc/cvc/ariadne/vehicle_drive.h inc/cvc/nav/detail src/cvc/algo inc/cvc/algo \
                    src/cvc/geometry/height_field.cpp inc/cvc/geometry/height_field.h \
                    src/cvc/volume inc/cvc/volume CMakeLists.txt src/cvc/CMakeLists.txt CMake \
                    cvcpkg/recipes/libcvc .github/workflows/ci.yml | grep -q .; then
@@ -400,7 +404,7 @@ jobs:
             | tee configure.log
           grep -q "cvc::physics Jolt backend ENABLED" configure.log \
             || { echo "::error::the $FLAVOR configure did not find Jolt"; exit 1; }
-          cmake --build build-wasm --target physics_replay_test -j"$(nproc)"
+          cmake --build build-wasm --target physics_replay_test plant_gate_test -j"$(nproc)"
 
       - name: Replay the native trace under node
         if: steps.paths.outputs.run == 'true'
@@ -412,6 +416,15 @@ jobs:
           "$node" --version
           # 77 (no cross-platform-deterministic Jolt) fails here too: the job exists to compare.
           "$node" build-wasm/bin/physics_replay_test.js src/cvc/tests/data/physics_replay_trace.json
+
+      - name: Each vehicle plant against its gate under node
+        if: steps.paths.outputs.run == 'true'
+        # ARIADNE_WORLDS.md sections 5 and 18.7: the plants a client predicts with, against the
+        # native trace; the [plant-gate] lines record each kernel's drift on this platform.
+        timeout-minutes: 10
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          "$node" build-wasm/bin/plant_gate_test.js src/cvc/tests/data/plant_gate_trace.json
 
   # ─────────────── The VolumeRover ports' tests under node (wasm-mt) ───────────────
   #

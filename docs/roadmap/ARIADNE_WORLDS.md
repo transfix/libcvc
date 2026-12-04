@@ -296,7 +296,9 @@ A controller is a pure step:
 
 - **A determinism gate per kernel.** The physics world already has one: a golden state hash on every
   target, wasm included. Each controller kernel gets the same gate: a scripted run whose state hash
-  is pinned and must never be re-baselined per platform.
+  is pinned and must never be re-baselined per platform. The vehicle plants a client predicts with
+  have theirs in `plant_gate_test` (section 18.7): `exact` (every step's hash) or `bounded` (within
+  1 um and 1 urad of the trace over 9 s), with each kernel's drift printed on every platform.
 - **Guests are metered the same on both sides.** That means the install-time gas transform (scripting
   §8.5, G2), not wasmtime's fuel, which exists only natively.
   Guests are built without relaxed SIMD, and NaNs are canonicalized. Guests run as scheduler citizens
@@ -1592,9 +1594,25 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 
 **Open:**
 
-- The dynamic plants are libcvc's own C++, not Jolt, so their cross-platform determinism is not
-  pinned; a client's prediction of a vehicle may drift and be corrected. A gate per kernel (§5)
-  says how much.
+- **Built (2026-12-04, first part): a determinism gate per vehicle plant.** `plant_gate_test`
+  (src/cvc/tests/plant_gate.cpp, a plain main like `physics_replay_test`) drives each kernel a
+  client predicts with as the holon drives it: kinematic (`kinematic_vehicle_step`), dynamic and
+  dynamic4w (`dynamic_vehicle_model`, flat ground), and jolt (in a world of its own, on a flat
+  ground). 1080 steps of 1/120 s, the navigator every 7, a scripted driver's axes through
+  `holon::drive_command` after each step, a correction through `at()` at step 540; the state hashed
+  after every step, and the position and heading every 12. The trace
+  (tests/data/plant_gate_trace.json) was recorded once, on x86_64 MSVC; ctest runs it natively on
+  every platform and CI's physics-wasm job under node. Every kernel's gate is `bounded` for now (1 um
+  and 1 urad over the 9 s, open loop), and each prints a `[plant-gate]` line with its first
+  differing step and its drift, so CI records how far each plant goes apart per platform. Each run
+  also checks in-process that a copy from step 540 steps on to the same hashes (a restore). The
+  boat plant keeps its native golden hash (`DynBoatPlant.CrossPlatformGoldenHash`); it is not in
+  this gate yet (it needs water). Next, once CI has measured the drift: the client models' libm
+  calls through `det::` (vehicle_kinematics.cpp, vehicle_dynamics.cpp, the holon's speed for the
+  command) and their TUs without FMA contraction, making kinematic and jolt `exact`; dynamic and
+  dynamic4w exact needs nav's shared model (nav/detail/dyn_bike.h, dyn_4w.h) through `det::` too,
+  which moves the relay's trajectories at the last bit and wants the nav and GRL-SNAM parity
+  owners' OK.
 - The cost of 120 Hz with many vehicles, measured on the relay before the stock worlds grow. A
   world that does not need 120 Hz can run at 60 or less (§18.9).
 - An area of interest for entities: today every client gets every one.
