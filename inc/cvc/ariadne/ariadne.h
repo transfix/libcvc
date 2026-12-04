@@ -226,6 +226,12 @@ public:
   // it), like post_input; the program runs in the next drain(). A host that catches an OS signal on
   // another thread hands it over.
   bool post_signal(const std::string &signal, const std::string &source = "host");
+  // docs/roadmap/ARIADNE_SHELL_SH17.md 4.8 (SH17c) before the host ends on a signal the document
+  // did not take (a SIGTERM): an application in a process of its own runs the handler the signal
+  // reached in that process, so this drains until each such handler has ended, at most `seconds`,
+  // then closes those processes, killing at once the ones whose handlers had not ended. True when
+  // every handler ended in time. Host thread, outside a pump.
+  bool finish_signals(double seconds = 2.0);
 
   // §12 channel enforcement (runtime backstop): install the document's channel policy so a program
   // `on:`/resident that sends or receives on an UNDECLARED channel is refused at run time — the

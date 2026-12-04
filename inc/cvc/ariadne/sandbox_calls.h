@@ -20,7 +20,11 @@
 //   - the quantities, per application: at most 32 calls in flight, 100 calls a second and 8 open
 //     WebSockets. A call past one is refused with resource_exhausted, as a RuntimeError naming it.
 // The scope and the verb's being one the shell offered it are the Runtime's to check (it knows
-// the mount and the names). The gate holds no state but its counts; one per application's process.
+// the mount and the names), and so are the files (SH17c-3): a picked file is a capability, a handle
+// (file:N) the shell gave this process, never a path; a call naming one it was not given is
+// refused, at most 1024 are held at once, and they are let go when the process stops. A name the
+// application gives a file the user saves is cleaned (sandbox_clean_file_name). The gate holds no
+// state but its counts; one per application's process.
 
 #ifndef CVC_ARIADNE_SANDBOX_CALLS_H
 #define CVC_ARIADNE_SANDBOX_CALLS_H
@@ -30,10 +34,24 @@
 #include <deque>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace cvc::ariadne {
 
 struct ScopePrincipal;
+
+// The most files (picked-file handles) one application's process may hold (4.5).
+constexpr std::size_t kSandboxHandlesMax = 1024;
+
+// Whether `s` is a picked file's handle, as PickedFiles makes them ("file:" and digits).
+bool sandbox_file_handle(std::string_view s);
+
+// A name an application gives a file the user saves (save-url's name, data-save's FILE), made safe
+// for any file system (4.5): no separators or characters a file system reserves, no control
+// characters, no reserved device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, with or without an
+// extension), no leading or trailing dots and spaces, at most 255 bytes (cut at a whole UTF-8
+// character). "" when nothing is left; the user's own save dialog decides where it goes.
+std::string sandbox_clean_file_name(std::string_view name);
 
 class SandboxCallGate {
 public:

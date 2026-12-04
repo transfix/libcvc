@@ -28,6 +28,7 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/files.h> // picked_files: a picked file's handle
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_calls.h>
@@ -196,7 +197,9 @@ struct Shell {
   }
   ~Shell() { art.reset(); }
   ca::Runtime &rt() { return art->runtime(); }
-  void load() { art->load(write_doc(dir, "shell.ari", kShell).string()); }
+  void load(const std::string &shell = kShell) {
+    art->load(write_doc(dir, "shell.ari", shell).string());
+  }
   void frame() {
     rt().render();
     art->drain();
@@ -607,4 +610,207 @@ TEST_F(Programs, ARestartRunsItAgainInANewProcessAndNeverHere) {
   EXPECT_EQ(here, 0u) << "nothing of it ran in the shell's process";
   EXPECT_EQ(first->state(), ca::SandboxState::stopped);
   EXPECT_EQ(val(s.app, s.sub + ".note"), "") << "its state went with the restart";
+}
+
+// ── SH17c-3: files, SH14's one-second rule, signals and shutdown, hot reload ──────────────────
+
+// 4.5 a name an application gives a file the user saves is made safe for any file system.
+TEST(SandboxCallGate, ANameForASavedFileIsCleaned) {
+  EXPECT_EQ(ca::sandbox_clean_file_name("photo.png"), "photo.png");
+  EXPECT_EQ(ca::sandbox_clean_file_name("../../etc/passwd"), "_.._etc_passwd");
+  EXPECT_EQ(ca::sandbox_clean_file_name("C:\\Windows\\x.dll"), "C__Windows_x.dll");
+  EXPECT_EQ(ca::sandbox_clean_file_name("a\x01"
+                                        "b"),
+            "a_b");
+  EXPECT_EQ(ca::sandbox_clean_file_name("con"), "_con");
+  EXPECT_EQ(ca::sandbox_clean_file_name("NUL.txt"), "_NUL.txt");
+  EXPECT_EQ(ca::sandbox_clean_file_name("com7.log"), "_com7.log");
+  EXPECT_EQ(ca::sandbox_clean_file_name("console.txt"), "console.txt");
+  EXPECT_EQ(ca::sandbox_clean_file_name(" .hidden. "), "hidden");
+  const std::string longer = std::string(300, 'a');
+  EXPECT_EQ(ca::sandbox_clean_file_name(longer).size(), 255u);
+  std::string accents;
+  for (int i = 0; i < 200; ++i)
+    accents += "\xC3\xA9"; // é, two bytes each
+  const std::string cut = ca::sandbox_clean_file_name(accents);
+  EXPECT_LE(cut.size(), 255u);
+  EXPECT_EQ(cut.size() % 2, 0u) << "cut at a whole character";
+  EXPECT_TRUE(ca::sandbox_file_handle("file:12"));
+  EXPECT_FALSE(ca::sandbox_file_handle("file:"));
+  EXPECT_FALSE(ca::sandbox_file_handle("file:1x"));
+}
+
+// 4.5 a picked file is a capability: its calls may name only the files the shell gave it, and
+// they are let go when its process stops.
+TEST_F(Programs, APickedFileIsACapability) {
+  Shell s(dir, true, {"give-file", "file-info"});
+  std::string given;
+  s.art->register_function("give-file", [&](se::call_args) -> se::value_t {
+    given = ca::picked_files(s.app).add(ca::memory_file_source("notes.txt", "hello"));
+    return se::value_t(given);
+  });
+  const std::string other = ca::picked_files(s.app).add(ca::memory_file_source("x.txt", "secret"));
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  EXPECT_TRUE(contains(s.run("(file-info \"" + other + "\")"),
+                       "PermissionError: file-info: the file '" + other +
+                           "' is not one this application was given"));
+  EXPECT_EQ(s.run("(begin (set h (give-file)) (state-set \"name\" (get-attr (file-info h) "
+                  "\"name\")))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return !val(s.app, s.sub + ".name").empty(); }));
+  EXPECT_EQ(val(s.app, s.sub + ".name"), "notes.txt");
+  ASSERT_TRUE(ca::picked_files(s.app).find(given));
+  const auto p = s.process();
+  s.click_menu("Quit Boxed");
+  ASSERT_TRUE(s.pump_until([&] { return p->state() == ca::SandboxState::stopped; }));
+  EXPECT_TRUE(s.pump_until([&] { return !ca::picked_files(s.app).find(given); }))
+      << "let go with its process";
+  EXPECT_TRUE(ca::picked_files(s.app).find(other)) << "another's stays";
+}
+
+// SH14's one-second rule is the shell's: a request.open with no input of the user's before it is
+// dropped, out of process as in process.
+TEST_F(Programs, ARequestOpenWithNoInputBeforeItIsDropped) {
+  const char *const shell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+menubar:
+  - menu: File
+    items:
+      - menu_item: Nothing
+        on: (+ 1 1)
+root:
+  - mounts: apps
+    grants:
+      grant: [request.open]
+    processes: { bind: settings.processes }
+)";
+  const char *const doc = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires: [{name: request.open, optional: true}]
+root:
+  - text: boxed
+)";
+  write_doc(dir, "apps/other.ari", "meta: { name: Other, min_libcvc: \"0.0.0\" }\nroot: []\n");
+  std::string why[2];
+  for (const bool own : {false, true}) {
+    Shell s(dir, own);
+    s.load(shell);
+    ASSERT_TRUE(s.open(doc)) << s.status() << ": " << s.error();
+    EXPECT_EQ(bool(s.process()), own);
+    EXPECT_EQ(s.run("(begin (set r (app-open \"other.ari\")) (state-set \"why\" (get-attr r "
+                    "\"error\")))"),
+              "");
+    ASSERT_TRUE(s.pump_until([&] { return !val(s.app, s.sub + ".why").empty(); }));
+    why[own] = val(s.app, s.sub + ".why");
+  }
+  EXPECT_TRUE(contains(why[1], "dropped: the shell takes a request to open a document only within "
+                               "a second of the requester's own input"))
+      << why[1];
+  EXPECT_EQ(why[0], why[1]);
+}
+
+const char *const kSignalShell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    grants:
+      grant: [delegate.signals]
+    processes: { bind: settings.processes }
+)";
+
+// 4.8 a SIGTERM to the shell reaches a granted application's handler in its process, which the
+// shell waits for (up to 2 s), then its process goes.
+TEST_F(Programs, ASigtermReachesItsHandlerThenItsProcessGoes) {
+  Shell s(dir, true);
+  s.load(kSignalShell);
+  ASSERT_TRUE(s.open(R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires: [delegate.signals]
+on_signal: |
+  (set i 0)
+  (while (< i 50) (set i (+ i 1)))
+  (state-set "saved" (get-attr event "signal"))
+root:
+  - text: boxed
+)")) << s.status()
+     << ": " << s.error();
+  const auto p = s.process();
+  ASSERT_TRUE(p);
+  EXPECT_FALSE(s.rt().post_signal("SIGTERM", "os")) << "the host's default still ends the shell";
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_TRUE(s.rt().finish_signals(2.0)) << "its handler ended in time";
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 2s);
+  EXPECT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".saved") == "SIGTERM"; }, 5000))
+      << "what it saved reached the shell's copy";
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 10.0));
+  EXPECT_TRUE(contains(p->reason(), "closed")) << p->reason();
+}
+
+// ... and one whose handler does not end within the 2 s is killed.
+TEST_F(Programs, AHandlerThatRunsPastTwoSecondsIsKilled) {
+  Shell s(dir, true);
+  s.load(kSignalShell);
+  ASSERT_TRUE(s.open(R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires: [delegate.signals]
+on_signal: |
+  (while t (await #f))
+root:
+  - text: boxed
+)")) << s.status()
+     << ": " << s.error();
+  const auto p = s.process();
+  ASSERT_TRUE(p);
+  s.rt().post_signal("SIGTERM", "os");
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_FALSE(s.rt().finish_signals(2.0));
+  const double waited =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_GE(waited, 1.9);
+  EXPECT_LT(waited, 4.0);
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 10.0));
+  EXPECT_TRUE(contains(p->reason(), "ran past 2")) << p->reason();
+}
+
+// Hot reload: its document changed on disk is parsed again (the host's watch). A change that leaves
+// its on_tick: and functions: as they were keeps its resident running, the same process; a changed
+// functions: reaches its process as a new define (and restarts the resident, as in process: it is
+// keyed by its functions and its body).
+TEST_F(Programs, HotReloadSendsANewDefineAndKeepsAnUnchangedResident) {
+  const auto doc = [](int answer, const std::string &label) {
+    return std::string(R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+functions: |
+  (defun answer () )") +
+           std::to_string(answer) + R"()
+on_tick: |
+  (state-set "rpid" (self-pid))
+  (state-incr "ticks" 1)
+root:
+  - text: )" +
+           label + "\n";
+  };
+  Shell s(dir, true);
+  s.load();
+  ASSERT_TRUE(s.open(doc(1, "one"))) << s.status() << ": " << s.error();
+  ASSERT_TRUE(s.pump_until([&] { return !val(s.app, s.sub + ".rpid").empty(); }));
+  const std::string rpid = val(s.app, s.sub + ".rpid");
+  const auto p = s.process();
+  const fs::path file = dir / "apps" / "boxed.ari";
+  const auto rewrite = [&](const std::string &text) {
+    const auto was = fs::last_write_time(file);
+    std::ofstream(file, std::ios::binary) << text;
+    fs::last_write_time(file, was + 5s); // seen as changed
+    return s.rt().reload_mounts_if_changed();
+  };
+  // Its widgets changed, its programs did not: its resident runs on.
+  ASSERT_TRUE(rewrite(doc(1, "two"))) << "the host's watch saw it change";
+  int ticks = std::atoi(val(s.app, s.sub + ".ticks").c_str());
+  ASSERT_TRUE(
+      s.pump_until([&] { return std::atoi(val(s.app, s.sub + ".ticks").c_str()) > ticks + 3; }));
+  EXPECT_EQ(val(s.app, s.sub + ".rpid"), rpid) << "its resident runs on";
+  // Its functions: changed: the new one reaches its process.
+  EXPECT_EQ(s.run("(state-set \"a\" (answer))"), "");
+  ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".a") == "1"; }));
+  ASSERT_TRUE(rewrite(doc(2, "two")));
+  ASSERT_TRUE(s.pump_until([&] {
+    s.run("(state-set \"a\" (answer))", 5000);
+    return val(s.app, s.sub + ".a") == "2";
+  })) << "the new functions: reached its process";
+  EXPECT_EQ(s.process(), p) << "in the same process";
 }

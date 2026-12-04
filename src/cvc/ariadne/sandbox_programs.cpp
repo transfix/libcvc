@@ -128,6 +128,7 @@ struct SandboxPrograms::Impl {
   const std::int64_t range; // its pids' range: its slot (4.4)
   std::mutex waker_m;
   std::function<void()> waker;
+  std::function<void()> flush; // the replica's writes, to the shell
   // What a local program's context is given; a sandboxed one gets a copy of the policy (confine).
   se::channel_policy channels;
   se::document_scope document;
@@ -772,6 +773,8 @@ std::chrono::steady_clock::time_point SandboxPrograms::run() {
   m.sched.drain_ingress();
   if (m.sched.has_runnable())
     m.sched.sync_run_steps(kSliceSteps, kSliceSeconds);
+  if (m.flush) // what they wrote goes before what ended
+    m.flush();
   m.sweep();
   if (m.ack_frame) {
     m.send(se::make_dict({{"k", se::value_t("ack")},
@@ -799,6 +802,8 @@ std::chrono::steady_clock::time_point SandboxPrograms::run() {
     next = std::min(next, rows_due);
   return next;
 }
+
+void SandboxPrograms::set_flush(std::function<void()> flush) { m_->flush = std::move(flush); }
 
 void SandboxPrograms::set_waker(std::function<void()> wake) {
   std::lock_guard<std::mutex> l(m_->waker_m);
