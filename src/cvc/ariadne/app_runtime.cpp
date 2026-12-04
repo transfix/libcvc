@@ -117,6 +117,8 @@ void AppRuntime::pause_world(bool paused) {
 }
 
 bool AppRuntime::restart_world() {
+  // Under the world's lock: a holon's thread steps it otherwise (a host's call between frames).
+  const world_worker::frame_lock held = lock_world();
   app_.world_clock().reset();
   std::vector<std::string> warns;
   bool rebuilt = false;
@@ -134,6 +136,8 @@ bool AppRuntime::restart_world() {
 }
 
 AppRuntime::~AppRuntime() {
+  drainLock_ = {};
+  stop_world_holon(); // its thread stops before anything else goes
   if (kept_) { // ARIADNE_SHELL.md 4.13 what changed since the last write, while rt_ is whole
     try {
       keep_settings(true);
@@ -1743,8 +1747,10 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
   if (scene_)
     scene_->clear(); // the mounts' scenes too
   forget_mount_scenes();
+  stop_world_holon(); // the world's holon goes before the world does
   worldClock_.reset();
   world_.reset();
+  worldMaxLag_ = 0.0;
   stepKey_.clear();
   restartsKey_.clear();
   pausedKey_.clear();
@@ -1811,6 +1817,7 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
       std::vector<std::string> warns;
       world_ =
           SceneWorld::from_scene(app_, lr.scene, prefix_, resolve_bind(prefix_, "physics"), &warns);
+      worldMaxLag_ = lr.scene.clock.max_lag; // a holon's (set_world_holon), else kSimCatchup
       if (world_ || lr.scene.clock.present) {
         // A physics world runs on the scene's clock, as if it declared `clock: {}`.
         SceneClock c = lr.scene.clock;
@@ -1884,7 +1891,53 @@ void AppRuntime::drain() {
 
 // The document's half before the app's frame pump: run queued Ariadne actions on this thread,
 // submit them and the residents, and post the frame's ticks (Runtime::drain_begin).
-void AppRuntime::drain_begin() { rt_.drain_begin(); }
+void AppRuntime::drain_begin() {
+  // OW7h: the drain's hold on the world until drain_end() is done: a holon's thread
+  // (set_world_holon) steps it between drains.
+  drainLock_ = lock_world();
+  rt_.drain_begin();
+}
+
+void AppRuntime::set_world_external(bool external) {
+  if (external)
+    stop_world_holon(); // the other clock's holon takes the world
+  worldExternal_ = external;
+}
+
+void AppRuntime::set_world_holon(world_holon h) {
+  if (h != worldHolon_)
+    stop_world_holon(); // made again in the new mode at the next drain
+  worldHolon_ = h;
+}
+
+void AppRuntime::start_world_holon() {
+  if (worker_ && !worker_->error().empty())
+    return; // drain_end stops the world with the step's error
+  const bool threaded = worldHolon_ == world_holon::thread && world_worker::available();
+  if (worker_ && worker_->threaded() != threaded)
+    stop_world_holon();
+  if (worker_ || workerTried_ || worldHolon_ == world_holon::none || !world_ || worldExternal_)
+    return;
+  workerTried_ = true;
+  world_worker::options o;
+  o.threaded = threaded;
+  if (worldMaxLag_ > 0.0) // the scene's clock: { max_lag }
+    o.max_lag = worldMaxLag_;
+  try {
+    worker_ = std::make_unique<world_worker>(*world_, app_.world_clock(), o);
+    app_.log(2, threaded
+                    ? "ari: the scene's world steps on a thread of its own, in a local holon\n"
+                    : "ari: the scene's world steps in a local holon, on the drain's thread\n");
+  } catch (const std::exception &e) {
+    // No holon for it (no Jolt, a quantum no holon runs at): drain() follows the world itself.
+    app_.log(2, std::string("ari: the scene's world steps in no holon: ") + e.what() + "\n");
+  }
+}
+
+void AppRuntime::stop_world_holon() {
+  worker_.reset(); // a lock it handed out only lets go now
+  workerTried_ = false;
+}
 
 void AppRuntime::drain_end() {
   rt_.drain_end(); // pump a slice (unless app.exec_pump_frame() did) and sweep
@@ -1903,12 +1956,35 @@ void AppRuntime::drain_end() {
   }
   // No adapter: the scene's clock and world run here, on real time (a paused clock with step
   // requests, or lockstep, makes it deterministic).
-  if (worldClock_ && !worldExternal_)
-    worldClock_->drive(-1.0);
+  // A world whose holon's thread has fallen behind holds the clock: it runs slower than its speed,
+  // as a world too heavy for this thread would, rather than further behind (as a drawn host's).
+  if (worldClock_ && !worldExternal_) {
+    if (worker_ && worker_->threaded() && worker_->behind())
+      worldClock_->hold();
+    else
+      worldClock_->drive(-1.0);
+  }
   if (world_) {
     try {
-      if (!worldExternal_) // a holon steps it on its own clock (set_world_external)
+      if (worker_) {
+        // OW7h: its holon takes the steps follow() would (here, or on its thread between drains),
+        // and this thread publishes what it ran.
+        if (!worker_->threaded())
+          worker_->catch_up();
+        if (const std::string failed = worker_->error(); !failed.empty())
+          throw std::runtime_error(failed);
+        world_->publish_due();
+      } else if (!worldExternal_) { // a holon steps it on its own clock (set_world_external)
         world_->follow(app_.world_clock());
+      }
+      // The world's holon, made (or made again in another mode) once the world has been followed
+      // here: anchored on the clock, so the holon takes the steps follow() would from its first.
+      if (!worker_ || worker_->threaded() !=
+                          (worldHolon_ == world_holon::thread && world_worker::available())) {
+        start_world_holon();
+        if (worker_)
+          drainLock_ = lock_world(); // held to the drain's end, as a later drain holds it
+      }
       for (std::string &w : world_->take_warnings()) { // a regenerated world's, a dataset's bodies
         post_warning(w);
         pendingWarnings_.push_back(std::move(w));
@@ -1918,6 +1994,7 @@ void AppRuntime::drain_end() {
       // every frame.
       pendingWarnings_.push_back(std::string("ari: physics stopped: ") + e.what());
       post_warning(pendingWarnings_.back());
+      stop_world_holon();
       world_.reset();
     }
   }
@@ -1930,6 +2007,7 @@ void AppRuntime::drain_end() {
     hook();
   }
   keep_settings(false); // ARIADNE_SHELL.md 4.13 what changed, at most four times a second
+  drainLock_ = {};      // the world's holon may step it now, until the next drain
 }
 
 // ── settings kept across runs (docs/roadmap/ARIADNE_SHELL.md 4.13, SH16) ─────────────────────────

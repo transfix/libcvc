@@ -45,6 +45,11 @@ struct world_worker::impl {
   std::mutex gate_mu;
   std::condition_variable gate;
   std::atomic<int> want{0};
+  // The host thread holding `mu` through its frame_locks, and how many it holds (OW7h): a host
+  // that takes the lock again while it holds it (a Python call inside a frame that holds it)
+  // goes on at once. The worker never sets it: it takes `mu` without a frame_lock.
+  std::atomic<std::thread::id> owner{};
+  int depth = 0; // under `mu`, by the owner
 
   std::atomic<bool> run{true};
   std::atomic<std::uint64_t> steps{0};
@@ -216,10 +221,19 @@ world_worker::~world_worker() {
 struct world_worker::frame_lock::impl {
   std::shared_ptr<world_worker::impl> w;
   explicit impl(std::shared_ptr<world_worker::impl> p) : w(std::move(p)) {
+    if (w->owner.load() == std::this_thread::get_id()) {
+      ++w->depth; // this thread holds it already
+      return;
+    }
     w->want.fetch_add(1);
     w->mu.lock();
+    w->owner.store(std::this_thread::get_id());
+    w->depth = 1;
   }
   ~impl() {
+    if (--w->depth > 0)
+      return; // an outer frame_lock of this thread still holds it
+    w->owner.store(std::thread::id{});
     w->mu.unlock();
     {
       std::lock_guard<std::mutex> g(w->gate_mu);
