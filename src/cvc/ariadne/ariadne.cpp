@@ -43,6 +43,7 @@
 #include <cvc/ariadne/net_host.h>     // net_host_status (the net capability tokens)
 #include <cvc/ariadne/oidc_host.h>    // pump_oidc
 #include <cvc/ariadne/principal.h>    // set_scope_principal: what a mount runs as (SH11)
+#include <cvc/ariadne/program_host.h> // ARIADNE_SHELL_SH17.md 4.3: programs' contexts (SH17c)
 #include <cvc/ariadne/requires.h>     // free_heads: the isolation rules' oidc check
 #include <cvc/ariadne/rich_text.h>    // §5.20 parse_text_style
 #include <cvc/ariadne/sandbox.h>      // SH12: a document from a file or the network, default deny
@@ -561,25 +562,8 @@ void install_providers(cvc::app &app, const se_reg::environment_ptr &env,
                        se_reg::intrinsics_context &ictx, se_reg::exec_group *group) {
   install_providers(action_intrinsics_snapshot(app), env, ictx, group);
 }
-
-// Bind (has? "name") into a program or predicate env. It answers from `has` (Runtime::has), so a
-// document can ask what its host provides, e.g. hide a GL panel in a terminal. A string or a
-// quoted symbol names the thing.
-void bind_has(const std::shared_ptr<cvc::state_exec::environment> &env,
-              const std::function<bool(const std::string &)> &has) {
-  namespace se = cvc::state_exec;
-  if (!has)
-    return;
-  se::builtins::register_fn(env, "has?", [has](std::span<const se::value_t> args) -> se::value_t {
-    if (args.size() != 1)
-      throw se::dsl_error("TypeError", "has?: expected one argument, a name");
-    if (const auto *s = std::get_if<std::string>(&args[0].v))
-      return se::value_t(has(*s));
-    if (const auto *sym = std::get_if<se::symbol>(&args[0].v))
-      return se::value_t(has(sym->name));
-    throw se::dsl_error("TypeError", "has?: the name must be a string or a symbol");
-  });
-}
+// (has? "name") in a program or predicate env answers from Runtime::has (bind_has, program_host.h),
+// so a document can ask what its host provides, e.g. hide a GL panel in a terminal.
 } // namespace
 
 void register_action_intrinsics(cvc::app &app, ActionIntrinsicProvider provider) {
@@ -1919,12 +1903,8 @@ struct Runtime::Impl {
   // runs in, the source the feed names for it and a copy of the mounts' names. Taken on the host
   // thread, where mount_names is written, when its context is made (notify_scope); a spawned
   // child, made on the thread that pumps its group (a worker in an `any` group), binds from its
-  // parent's.
-  struct NotifyScope {
-    std::string scope;
-    std::string source;
-    std::map<std::string, std::string> mounts;
-  };
+  // parent's (program_host.h).
+  using NotifyScope = cvc::ariadne::NotifyScope;
   // bind_backend_verbs and bind_notify_verbs (for `notify`) by the kind of `group`
   // (finish_context, the name probe): host_proxied in an `any` group, as they are elsewhere
   // (null: group 0, the init lane). `host` is the program's async host (ictx.host), which
@@ -2409,33 +2389,16 @@ struct Runtime::Impl {
   Impl(cvc::app &a, std::string p) : app(a), prefix(std::move(p)) {}
   ~Impl();
 
-  // A submitted `on:` program's persistent context. The intrinsics capture &ictx by
-  // pointer, so — unlike the load-time init: lane's one-scope run — an action that
-  // suspends (await/sleep/msg-recv) needs its context kept alive across frames until the
-  // process terminates or is reaped. Field order matters for teardown: ictx (which points
-  // into tracker/proc) is declared last so it destructs first. Shared, so one type serves its
-  // three owners: live_actions_ (an action's), the resident slots (a resident's) and a spawned
-  // child's process (process::keep_alive, the child's own).
-  struct ActionContext {
-    cvc::state_exec::memory_tracker tracker;
-    cvc::state_exec::process_ptr proc;
-    cvc::state_exec::environment_ptr env;
-    cvc::state_exec::intrinsics_context ictx;
-    bool ended = false;        // the action's own process has ended and been reaped
-    std::vector<int> children; // pids it forked that may still be running (they share ictx)
-    std::function<void(const std::string &)> done; // run_program: how its own process ended
-    std::string script;                            // the program's text, to say which one failed
-    std::string scope; // the prefix it runs at: a quit application's are stopped (§5.25)
-    std::shared_ptr<const NotifyScope> notify; // its notify verbs', which its children bind too
-    // The frame budget of the mounts: entry its scope is under (ARIADNE_SHELL.md 4.11), or null.
-    std::shared_ptr<cvc::state_exec::frame_account> account;
-    // The grant tokens the mount its scope is under holds (ARIADNE_SHELL.md 4.5), which its has?
-    // answers from, taken on the host thread; null: the document's own scope. Its children's too.
-    std::shared_ptr<const std::set<std::string>> held;
-    // ARIADNE_SHELL.md 4.12 a sandboxed program's channel policy (ictx.channels points at it), kept
-    // as long as the context; null for a local one, which uses the document's.
-    std::shared_ptr<const cvc::state_exec::channel_policy> sandbox_channels;
-  };
+  // A submitted `on:` program's persistent context (program_host.h), kept alive across frames
+  // until its process ends or is reaped. Its three owners: live_actions_ (an action's), the
+  // resident slots (a resident's) and a spawned child's process (process::keep_alive). Its `held`
+  // is taken on the host thread.
+  using ActionContext = ProgramContext;
+  // ARIADNE_SHELL_SH17.md 4.3 (SH17c) the program host: what builds every program's context and
+  // environment here, as ari-sandbox's builds them in a sandboxed application's own process. Its
+  // hooks bind the Runtime's providers, the document's own intrinsics, its host verbs and has?.
+  ProgramHost programs_{app, prefix, owner_, &channel_policy_, &doc_scope_, program_hooks()};
+  ProgramHost::Hooks program_hooks();
   std::unordered_map<int, std::shared_ptr<ActionContext>> live_actions_;
   // A program's process carries its context's chroot, as a spawned child's does, and this
   // document's prefix as its owner's root: `(ps)` names whose it is from the two ("" for the
@@ -2584,23 +2547,19 @@ struct Runtime::Impl {
   std::shared_ptr<ActionContext> make_action_context(const std::string &scope_prefix,
                                                      std::optional<double> lock_default_timeout,
                                                      cvc::state_exec::exec_group *in = nullptr);
-  // A context's env: the intrinsics, the providers by kind for `group` (null: group 0) and has?.
+  // A context's env: the intrinsics, the providers by kind for `group` (null: group 0) and has?
+  // (ProgramHost::finish).
   void finish_context(ActionContext &ac, cvc::state_exec::exec_group *group);
   // ARIADNE_SHELL.md 4.12 (SH12, sandbox.h): when `scope` runs as a sandboxed principal, close
-  // `env`, which the host's providers have filled, around it: the intrinsics bound again over any
-  // provider's, every host verb it may not call bound to one that raises naming it, the process
-  // intrinsics confined to its own processes, and `ictx` given the sandbox's channel policy,
-  // which `keep` holds. Returns the verbs it may not call (has? is false for them); nothing for a
-  // local scope, whose env is left as it is.
+  // `env`, which the host's providers have filled, around it (ProgramHost::confine). Returns the
+  // verbs it may not call (has? is false for them); nothing for a local scope, whose env is left
+  // as it is.
   std::set<std::string> sandbox_env(const cvc::state_exec::environment_ptr &env,
                                     cvc::state_exec::intrinsics_context &ictx,
                                     const std::string &scope,
                                     std::shared_ptr<const cvc::state_exec::channel_policy> &keep);
-  // The names the intrinsics bind (make_default_environment's own scope and register_intrinsics),
-  // which sandbox_env leaves to the DSL: worked out once.
-  const std::set<std::string> &core_names();
-  std::once_flag core_names_once_;
-  std::set<std::string> core_names_;
+  // The names the intrinsics bind, which sandbox_env leaves to the DSL (ProgramHost::core_names).
+  const std::set<std::string> &core_names() { return programs_.core_names(); }
   // Why a mount whose document is `wrapper`, about to run as `who` (or, for a local `who`, as the
   // sandboxed document holding its slot at `parent_scope`), is refused before anything of it runs:
   // a host verb it may not call that its requires: says it needs, a data: entry or a scene file
@@ -12308,43 +12267,32 @@ Runtime::Impl::make_action_context(const std::string &scope_prefix,
   se::async_scheduler &sched = group ? group->sched() : app.exec_scheduler();
   if (!group)
     used_scheduler_ = true;
-  auto ac = std::make_shared<ActionContext>();
-  ac->proc = se::make_process(); // placeholder for ictx.proc; the RUNNING process is the
-  ac->proc->status = se::process_status::ready; // scheduler's own, reached via current_process()
-  ac->ictx.sched = &sched;
-  ac->ictx.host = group ? &group->host() : &app.exec_async_host(); // its group's (S1.9, S1.10)
-  ac->ictx.tracker = &ac->tracker;
-  ac->ictx.proc = ac->proc;
-  // Confine writes to the document/mount subtree.
-  se::apply_chroot(ac->ictx, cvc::state::instance(app), scope_prefix);
-  ac->ictx.channels = &channel_policy_; // §12 channel enforcement (no-op unless strict)
-  ac->ictx.document = &doc_scope_;      // per-document owner for (stream-open) & friends
-  ac->ictx.lock_default_timeout = lock_default_timeout; // with-lock with no :timeout
-  ac->scope = scope_prefix;
-  ac->notify = std::make_shared<const NotifyScope>(notify_scope(scope_prefix));
-  ac->account = account_for(scope_prefix); // under a mounts: entry: its frame budget
-  ac->held = held_at(scope_prefix);        // ... and what its mount holds (ARIADNE_SHELL.md 4.5)
-  finish_context(*ac, group);
-  return ac;
+  // Its group's host (S1.9, S1.10), its notify scope, under a mounts: entry its frame budget, and
+  // what its mount holds (ARIADNE_SHELL.md 4.5), each taken here on the host thread.
+  return programs_.make_context(scope_prefix, sched, group ? group->host() : app.exec_async_host(),
+                                lock_default_timeout,
+                                std::make_shared<const NotifyScope>(notify_scope(scope_prefix)),
+                                account_for(scope_prefix), held_at(scope_prefix), group);
 }
 
 void Runtime::Impl::finish_context(ActionContext &ac, cvc::state_exec::exec_group *group) {
-  namespace se = cvc::state_exec;
-  ac.env = se::builtins::make_default_environment();
-  se::register_intrinsics(ac.env, &ac.ictx);
+  programs_.finish(ac, group);
+}
+
+ProgramHost::Hooks Runtime::Impl::program_hooks() {
+  ProgramHost::Hooks hooks;
   // Host program-lane intrinsics (nav verbs, …), AFTER the standard ones (add or override): the
-  // app's, then this document's own, each by its kind.
-  install_providers(app, ac.env, ac.ictx, group);
-  bind_own_intrinsics(ac.env, ac.ictx, group);
-  install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
-  // ARIADNE_SHELL.md 4.12 a document from a file or the network: default deny (SH12).
-  std::function<bool(const std::string &)> has = program_has(group, ac.held);
-  if (std::set<std::string> denied = sandbox_env(ac.env, ac.ictx, ac.scope, ac.sandbox_channels);
-      !denied.empty())
-    has = [has, denied = std::move(denied)](const std::string &n) {
-      return !denied.count(n) && has(n);
-    };
-  bind_has(ac.env, std::move(has));
+  // app's, then this document's own, each by its kind; then the host verbs.
+  hooks.fill = [this](ProgramContext &ac, cvc::state_exec::exec_group *group) {
+    install_providers(app, ac.env, ac.ictx, group);
+    bind_own_intrinsics(ac.env, ac.ictx, group);
+    install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
+  };
+  hooks.has = [this](cvc::state_exec::exec_group *group,
+                     std::shared_ptr<const std::set<std::string>> held) {
+    return program_has(group, std::move(held));
+  };
+  return hooks;
 }
 
 std::string Runtime::Impl::sandbox_mount_refusal(const Widget &wrapper, const ScopePrincipal &own,
@@ -12378,152 +12326,11 @@ std::string Runtime::Impl::sandbox_mount_refusal(const Widget &wrapper, const Sc
   return std::string();
 }
 
-const std::set<std::string> &Runtime::Impl::core_names() {
-  std::call_once(core_names_once_, [this] {
-    namespace se = cvc::state_exec;
-    se::intrinsics_context probe;
-    const se::environment_ptr env = se::builtins::make_default_environment();
-    se::register_intrinsics(env, &probe);
-    for (const auto &kv : env->bindings)
-      core_names_.insert(kv.first);
-  });
-  return core_names_;
-}
-
 std::set<std::string>
 Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
                            cvc::state_exec::intrinsics_context &ictx, const std::string &scope,
                            std::shared_ptr<const cvc::state_exec::channel_policy> &keep) {
-  namespace se = cvc::state_exec;
-  std::set<std::string> denied;
-  const ScopePrincipal who = scope_principal(app, scope);
-  if (who.local())
-    return denied;
-  // The intrinsics again, over any provider that bound one of their names: what a sandboxed
-  // program keeps of the host is decided by name below, never by a provider's override.
-  se::register_intrinsics(env, &ictx);
-  const std::set<std::string> &core = core_names();
-  for (auto &[name, value] : env->bindings) {
-    if (core.count(name) || !std::holds_alternative<se::native_fn>(value.v) ||
-        sandbox_verb_allowed(who, name))
-      continue;
-    denied.insert(name);
-  }
-  for (const std::string &name : denied)
-    se::builtins::register_fn(
-        env, name, [why = sandbox_verb_refusal(who.principal, name)](se::call_args) -> se::value_t {
-          throw se::dsl_error("PermissionError", why);
-        });
-  // Its processes: the ones under its scope, the Runtime's owner's (every mount's programs share
-  // the owner, so the owner rule alone would let one see and stop another's).
-  const std::string owner = owner_, root = prefix;
-  const auto mine = [owner, root, scope](const se::process_info &p) {
-    if (p.owner != owner)
-      return false;
-    const std::string at = p.scope.empty()          ? root
-                           : p.scope.front() == '/' ? p.scope.substr(1)
-                                                    : root + cvc::state::SEPARATOR + p.scope;
-    return path_under(at, scope);
-  };
-  const auto core_fn = [&env](const char *name) {
-    const se::value_t *v = env->lookup(name);
-    return v && std::holds_alternative<se::native_fn>(v->v) ? std::get<se::native_fn>(v->v)
-                                                            : se::native_fn();
-  };
-  const std::string principal = who.principal;
-  const auto not_mine = [principal](const char *verb, std::int64_t pid) {
-    return se::dsl_error("PermissionError", std::string(verb) + ": process " + std::to_string(pid) +
-                                                " is not this sandboxed document's (" + principal +
-                                                "; ARIADNE_SHELL.md 4.12)");
-  };
-  se::intrinsics_context *const c = &ictx;
-  if (se::native_fn ps = core_fn("ps"))
-    se::builtins::register_fn(env, "ps", [ps, c, mine](se::call_args args) {
-      const se::value_t all = ps(args);
-      const se::list_ptr *rows = std::get_if<se::list_ptr>(&all.v);
-      if (!rows || !*rows || !c->sched)
-        return all;
-      std::vector<se::value_t> out;
-      for (const se::value_t &row : **rows) {
-        const se::dict_ptr *d = std::get_if<se::dict_ptr>(&row.v);
-        if (!d || !*d)
-          continue;
-        for (const auto &[key, v] : **d) {
-          const std::int64_t *n = key == "pid" ? std::get_if<std::int64_t>(&v.v) : nullptr;
-          if (!n)
-            continue;
-          if (const std::optional<se::process_info> p =
-                  c->sched->get_process_info(static_cast<int>(*n));
-              p && mine(*p))
-            out.push_back(row);
-          break;
-        }
-      }
-      return se::make_list(std::move(out));
-    });
-  if (se::native_fn inspect = core_fn("inspect"))
-    se::builtins::register_fn(env, "inspect", [inspect, c, mine](se::call_args args) {
-      const std::int64_t *n = args.size() == 1 ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
-      if (n && c->sched) {
-        const std::optional<se::process_info> p = c->sched->get_process_info(static_cast<int>(*n));
-        if (!p || !mine(*p))
-          return se::value_t(); // unknown to it, as another owner's is
-      }
-      return inspect(args);
-    });
-  // A pid its own scheduler does not have answers #f, as an unknown pid does (S3d, S3-Q11): the
-  // core verb would post it to whatever group the directory has it in for the Runtime's owner,
-  // which every action group shares.
-  for (const char *verb : {"kill", "pause", "resume"})
-    if (se::native_fn fn = core_fn(verb))
-      se::builtins::register_fn(env, verb, [fn, c, mine, not_mine, verb](se::call_args args) {
-        const std::int64_t *n = args.size() == 1 ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
-        if (n && c->sched) {
-          const std::optional<se::process_info> p =
-              c->sched->get_process_info(static_cast<int>(*n));
-          if (!p)
-            return se::value_t(false);
-          if (!mine(*p))
-            throw not_mine(verb, *n);
-        }
-        return fn(args);
-      });
-  // ... and at most kSandboxMaxProcesses of them live at once.
-  for (const char *verb : {"spawn", "fork"})
-    if (se::native_fn fn = core_fn(verb))
-      se::builtins::register_fn(env, verb, [fn, c, mine, principal, verb](se::call_args args) {
-        if (c->sched) {
-          std::size_t live = 0;
-          for (const se::process_info &p : c->sched->list_processes())
-            live += mine(p) && !se::is_finished(p.status) ? 1 : 0;
-          if (live >= kSandboxMaxProcesses)
-            throw se::dsl_error("PermissionError",
-                                std::string(verb) + ": a sandboxed document (" + principal +
-                                    ") may run at most " + std::to_string(kSandboxMaxProcesses) +
-                                    " processes at once (ARIADNE_SHELL.md 4.12)");
-        }
-        return fn(args);
-      });
-  // No spawn-isolated (threaded Stage 3, S3-Q11): its child would run in another group, outside
-  // the cap above and the process verbs' own scheduler. Bound before the intrinsic exists, so a
-  // core name of that name never reaches a sandboxed program.
-  se::builtins::register_fn(env, "spawn-isolated", [principal](se::call_args) -> se::value_t {
-    throw se::dsl_error("PermissionError", "spawn-isolated: not allowed in a sandbox (" +
-                                               principal + "; ARIADNE_SHELL.md 4.12)");
-  });
-  denied.insert("spawn-isolated");
-  // Its channels: its own tick and its own calls' replies of the runtime's '#' ones, and no
-  // '/'-global (state_exec channel_policy::sandbox).
-  auto policy = std::make_shared<se::channel_policy>(channel_policy_);
-  policy->sandbox = principal;
-  policy->own_hash = [tick = owner_ + "#tick@", scope](const std::string &ch) {
-    if (ch.find(".async#") != std::string::npos || ch.find(".external#") != std::string::npos)
-      return true; // an async call's reply, which only the call's future names (async_host.cpp)
-    return ch.compare(0, tick.size(), tick) == 0 && path_under(ch.substr(tick.size()), scope);
-  };
-  ictx.channels = policy.get();
-  keep = std::move(policy);
-  return denied;
+  return programs_.confine(env, ictx, scope, keep);
 }
 
 void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &env,
@@ -13522,39 +13329,12 @@ Runtime::Impl::spawn_child(const cvc::state_exec::intrinsics_context &parent,
                            std::shared_ptr<const NotifyScope> notify,
                            std::shared_ptr<const std::set<std::string>> held) {
   namespace se = cvc::state_exec;
-  // Everything from the parent's context (td 4.15), nothing by path: no tree walk, so it is safe on
-  // the pumping thread, and a child of a deleted chroot keeps writing its parent's detached node,
-  // as the library's default context does.
-  auto ac = std::make_shared<ActionContext>();
-  ac->proc = se::make_process();
-  ac->proc->status = se::process_status::ready;
-  ac->ictx.sched = parent.sched;
-  ac->ictx.host = parent.host;
-  ac->ictx.tracker = &ac->tracker;
-  ac->ictx.proc = ac->proc;
-  ac->ictx.root = parent.root;
-  ac->ictx.root_pins = parent.root_pins;
-  ac->ictx.root_path = parent.root_path;
-  ac->ictx.uid = parent.uid;
-  ac->ictx.cluster_id = parent.cluster_id;
-  ac->ictx.node_id = parent.node_id;
-  ac->ictx.channels = parent.channels;
-  ac->ictx.document = parent.document;
-  ac->ictx.lock_default_timeout = parent.lock_default_timeout;
-  ac->ictx.lock_wait_allowed = parent.lock_wait_allowed;
-  ac->ictx.spawn_context = parent.spawn_context; // grandchildren get one too
-  ac->scope = parent.root_path;
-  ac->notify = std::move(notify); // its parent's: mount_names is the host thread's
-  ac->held = std::move(held);     // ... and its grants, for the same reason
-  // The document's group its parent runs in, an action group included (S3d); null: group 0.
+  // The document's group its parent runs in, an action group included (S3d); null: group 0. The
+  // child is recorded where it runs (S3d: two groups' steps run at once, each writes its own list),
+  // so the drain reaps it once it finishes.
   se::exec_group *const group = group_for(parent.sched);
-  finish_context(*ac, group);
-  // Recorded where it runs (S3d: two groups' steps run at once, each writes its own list), so the
-  // drain reaps it once it finishes: its process keeps `ac` alive. A child it forks shares `ac`,
-  // which the fork's process keeps alive too (process::keep_alive).
-  std::vector<int> *const record = &children_in(group);
-  ac->ictx.on_child = [record](int pid) { record->push_back(pid); };
-  return se::spawn_setup{ac->env, ac, [record](int pid) { record->push_back(pid); }};
+  return programs_.spawn_child(parent, std::move(notify), std::move(held), group,
+                               &children_in(group));
 }
 
 void Runtime::Impl::submit_action(const QueuedAction &action) {
