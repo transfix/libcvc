@@ -1,0 +1,70 @@
+# tree_table.ari — golden: a table's selected rows and a tree (docs/ARIADNE.md §5.3, Selecting
+# rows and Trees). The Files table selects many: two of its rows are selected (init:), each lit
+# across every column under its cells, a button in a cell drawn over its row. The Library tree has
+# two branches, Volumes open onto its two volumes (tree.library.expanded) and Meshes closed, a leaf
+# between them, and one volume selected.
+#
+# There is no menubar:, but a window with a close button gets one holding the built-in Windows
+# menu (§5.9), and every pos: is measured from below it.
+
+meta:
+  name: golden tree and table
+  min_libcvc: 4.0.12
+
+init: |
+  (state-set "files.selected" "head.rawiv\nskull.off")
+  (state-set "tree.library.expanded" "volumes")
+  (state-set "tree.library.selected" "volumes.bunny")
+
+state:
+  files:
+    count: 4
+    "0": { name: head.rawiv, kind: volume }
+    "1": { name: bunny.rawiv, kind: volume }
+    "2": { name: skull.off, kind: mesh }
+    "3": { name: 1grl.pdb, kind: molecule }
+  library:
+    volumes:
+      name: Volumes
+      head: { name: Head CT }
+      bunny: { name: Bunny }
+    notes: { name: Notes }
+    meshes:
+      name: Meshes
+      skull: { name: Skull surface }
+
+windows:
+  - window: Files
+    id: files_win
+    pos: [24, 24]
+    size: [420, 170]
+    children:
+      - type: table
+        id: files
+        rows: files.count
+        select: multi
+        selection: files.selected
+        row_key: files.{i}.name
+        borders: { show: inner }
+        columns:
+          - { label: name, width: 150 }
+          - { label: kind, width: 100 }
+          - { label: "", width: 70 }
+        cells:
+          - text: ""
+            bind: files.{i}.name
+          - text: ""
+            bind: files.{i}.kind
+          - type: button
+            label: Open
+            on: (state-set "opened" "{i}")
+
+  - window: Library
+    id: library_win
+    pos: [470, 24]
+    size: [240, 170]
+    children:
+      - type: tree
+        id: library
+        bind: library
+        field: name

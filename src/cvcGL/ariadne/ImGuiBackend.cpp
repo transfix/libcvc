@@ -2345,6 +2345,177 @@ bool ImGuiBackend::table_header(const std::string &label, int dir, bool sortable
 #endif
 }
 
+#ifdef CVC_ENABLE_IMGUI
+namespace {
+// This frame's request for a context menu on the item just drawn: a right-click released over it
+// where it went down (a right-drag opens nothing), or the Menu key or Shift+F10 while it has the
+// keyboard's focus. Hovered with AllowWhenOverlappedByItem: a row's Selectable is under its cells'
+// widgets.
+bool item_menu_asked() {
+  const ImGuiIO &io = ImGui::GetIO();
+  const float slop2 = io.MouseDragThreshold * io.MouseDragThreshold;
+  if (io.MouseReleased[ImGuiMouseButton_Right] &&
+      io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Right] <= slop2 &&
+      ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenOverlappedByItem |
+                           ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
+    return true;
+  return ImGui::IsItemFocused() && (ImGui::IsKeyPressed(ImGuiKey_Menu, false) ||
+                                    (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false)));
+}
+bool item_enter_pressed() {
+  return ImGui::IsItemFocused() && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+                                    ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
+}
+} // namespace
+#endif
+
+// A selectable row: a Selectable spanning every column (SpanAllColumns: its highlight is drawn on
+// the row's background, under every cell), as tall as the row's cells were last frame, under them
+// (AllowOverlap: a button drawn over it takes its own clicks). The cursor goes back to the cell's
+// top for its widgets, and the row's own height is measured without the Selectable, so a row that
+// shrinks shrinks.
+cvc::ariadne::TableRowEvent ImGuiBackend::begin_table_row(const char *id, int row,
+                                                          const cvc::ariadne::TableRowOptions &o) {
+#ifdef CVC_ENABLE_IMGUI
+  if (!ImGui::GetCurrentTable()) {
+    m_tableRows.push_back(TableRowFrame{}); // no height to keep; end_table_row pairs with it
+    return Backend::begin_table_row(id, row, o);
+  }
+  cvc::ariadne::TableRowEvent e;
+  ImGuiWindow *win = ImGui::GetCurrentWindow();
+  ImGui::PushID(id);
+  TableRowFrame f;
+  f.height_key = ImGui::GetID("##h");
+  const float h = ImGui::GetStateStorage()->GetFloat(f.height_key, 0.0f);
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const ImVec2 max_before = win->DC.CursorMaxPos;
+  f.top = at.y;
+  const ImGuiSelectableFlags flags = ImGuiSelectableFlags_SpanAllColumns |
+                                     ImGuiSelectableFlags_AllowOverlap |
+                                     ImGuiSelectableFlags_AllowDoubleClick;
+  const bool pressed = ImGui::Selectable("##row", o.select && o.selected, flags, ImVec2(0.0f, h));
+  const ImGuiIO &io = ImGui::GetIO();
+  if (pressed && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+    e.activated = true;
+  } else if (pressed && o.select) {
+    e.clicked = true;
+    e.ctrl = io.KeyCtrl;
+    e.shift = io.KeyShift;
+  }
+  if (item_enter_pressed())
+    e.activated = true;
+  e.context = item_menu_asked();
+  ImGui::PopID();
+  ImGui::SetCursorScreenPos(at);
+  win->DC.CursorMaxPos = ImVec2(std::max(max_before.x, at.x), std::max(max_before.y, at.y));
+  m_tableRows.push_back(f);
+  return e;
+#else
+  return Backend::begin_table_row(id, row, o);
+#endif
+}
+
+void ImGuiBackend::end_table_row() {
+#ifdef CVC_ENABLE_IMGUI
+  if (m_tableRows.empty())
+    return;
+  const TableRowFrame f = m_tableRows.back();
+  m_tableRows.pop_back();
+  const ImGuiTable *t = ImGui::GetCurrentTable();
+  if (!t || f.height_key == 0)
+    return;
+  // The lowest its cells reached: the cells ended so far (RowPosY2, less its padding) and the one
+  // still open (the window's cursor max, which the row began at its top).
+  const float bottom =
+      std::max(t->RowPosY2 - t->RowCellPaddingY, ImGui::GetCurrentWindow()->DC.CursorMaxPos.y);
+  ImGui::GetStateStorage()->SetFloat(f.height_key, std::max(0.0f, bottom - f.top));
+#endif
+}
+
+// A tree: one line a node, each a tree node indented by its depth (NoTreePushOnOpen: the core
+// lists the children, so nothing nests here), its open state the core's (SetNextItemOpen each
+// frame), opened by its arrow (OpenOnArrow) or the keyboard. A tap on its text selects it, the
+// keyboard's focus moving onto it too; a double-click or Enter activates it.
+cvc::ariadne::TreeEvent ImGuiBackend::tree(const char *label, const char *id,
+                                           const cvc::ariadne::TreeView &view) {
+  cvc::ariadne::TreeEvent e;
+#ifdef CVC_ENABLE_IMGUI
+  const char *hash = std::strstr(label, "##");
+  const std::string caption = hash ? std::string(label, hash) : std::string(label);
+  ImGui::PushID(id);
+  ImGui::BeginGroup(); // one item: the widget's tooltip and on_click are over all of it
+  if (!caption.empty())
+    ImGui::TextUnformatted(caption.c_str());
+  const ImGuiStyle &style = ImGui::GetStyle();
+  bool shown = true;
+  if (view.rows > 0) {
+    const float height = ImGui::GetTextLineHeightWithSpacing() * static_cast<float>(view.rows) +
+                         style.FramePadding.y * 2.0f;
+    shown = ImGui::BeginChild("##tree", ImVec2(-FLT_MIN, height), ImGuiChildFlags_FrameStyle);
+  }
+  if (shown) {
+    const ImGuiIO &io = ImGui::GetIO();
+    const ImGuiContext &g = *ImGui::GetCurrentContext();
+    for (std::size_t i = 0; i < view.nodes.size(); ++i) {
+      const cvc::ariadne::TreeNodeView &n = view.nodes[i];
+      const int at = static_cast<int>(i);
+      ImGui::PushID(n.id.c_str());
+      ImGuiTreeNodeFlags f = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow |
+                             ImGuiTreeNodeFlags_NoTreePushOnOpen;
+      if (!n.branch)
+        f |= ImGuiTreeNodeFlags_Leaf;
+      if (n.selected && view.select)
+        f |= ImGuiTreeNodeFlags_Selected;
+      const float dx = style.IndentSpacing * static_cast<float>(std::max(0, n.depth));
+      if (dx > 0.0f)
+        ImGui::Indent(dx);
+      ImGui::SetNextItemOpen(n.open, ImGuiCond_Always);
+      const bool open =
+          ImGui::TreeNodeEx("##node", f, "%s", n.label.empty() ? "(unnamed)" : n.label.c_str());
+      const bool toggled = n.branch && open != n.open;
+      if (toggled)
+        e.toggled = at;
+      // A press that went down on a branch's arrow opened or closed it: its release selects
+      // nothing (the arrow's hit area is the room before the label, OpenOnArrow's).
+      const bool on_arrow =
+          n.branch && io.MouseClickedPos[ImGuiMouseButton_Left].x <
+                          ImGui::GetItemRectMin().x + ImGui::GetTreeNodeToLabelSpacing();
+      if (!toggled && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+        e.activated = at;
+      else if (!toggled && !on_arrow && view.select && item_clicked()) {
+        e.clicked = at;
+        e.ctrl = io.KeyCtrl;
+        e.shift = io.KeyShift;
+      } else if (view.select && g.NavCursorVisible && g.NavJustMovedToId != 0 &&
+                 g.NavJustMovedToId == ImGui::GetItemID()) {
+        // The arrow keys moved onto it (the nav cursor shows only after a keyboard move: a click
+        // that focuses the window, whose nav lands on its first item, selects nothing).
+        e.clicked = at;
+        e.shift = io.KeyShift;
+      }
+      if (item_enter_pressed())
+        e.activated = at;
+      if (item_menu_asked())
+        e.context = at;
+      if (dx > 0.0f)
+        ImGui::Unindent(dx);
+      ImGui::PopID();
+    }
+    if (view.nodes.empty() && !view.empty.empty())
+      ImGui::TextDisabled("%s", view.empty.c_str());
+  }
+  if (view.rows > 0)
+    ImGui::EndChild();
+  ImGui::EndGroup();
+  ImGui::PopID();
+#else
+  (void)label;
+  (void)id;
+  (void)view;
+#endif
+  return e;
+}
+
 bool ImGuiBackend::view_is_phone() const {
 #ifdef CVC_ENABLE_IMGUI
   return ImGui::GetCurrentContext() != nullptr && phone_view();

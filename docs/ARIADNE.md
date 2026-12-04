@@ -1402,6 +1402,98 @@ row, and a drag resizes one of them.
   Any other backend draws each header as a line of text (`Backend::table_header`'s default).
   (`ariadne_runtime_test` `AriadneTable.*`, `ariadne_ftxui_test` `*Table*`.)
 
+**Selecting rows.** A table's rows select when it has a `select:`, and take a double-click and a
+menu of their own (the data browser's datasets, a process table's processes):
+
+```yaml
+      - type: table
+        id: datasets
+        rows: (state-get "app.data.count")
+        select: multi                     # none (the default), single or multi
+        selection: app.current            # where it is kept; default tree.<id>.selected
+        row_key: app.data.{i}.name        # what names row {i} there; default its index
+        on_select: (show-dataset (get-attr event "key"))
+        on_activate: (open-dataset (get-attr event "key"))   # a double-click, or Enter
+        context_menu:
+          - { menu_item: Close, on: (close-dataset (get-attr event "key")) }
+        columns: [name, kind]
+        cells:
+          - text: ""
+            bind: app.data.{i}.name
+          - text: ""
+            bind: app.data.{i}.kind
+```
+
+- **The selection** is text at `selection:`: the selected row's key, or with `multi` each
+  selected row's key on a line of its own (`""` for none), so `(state-get "app.current")` is the
+  dataset's name with one row selected, and `(string.split (state-get "app.current") "\n")` the
+  list. A row's key is its `row_key:`, read as a cell's `bind:` is with `{i}` the row; give one,
+  or a re-sort leaves the selection on the row that moved into the old index. A `selection:`
+  alone makes the table `single`. A write to the key from anywhere is what the rows show, and
+  runs no `on_select:`.
+- **A click** on a row, anywhere a cell's widget does not take the click itself (its text, its
+  empty space, not a button), selects that row alone. With `multi`, Ctrl+click toggles one row and
+  Shift+click takes the rows from the last one clicked (Ctrl+Shift adds them); with `single`,
+  Ctrl+click on the selected row clears the selection. A change writes the key, then queues
+  `on_select:`. A double-click, or Enter on the row with the focus, queues `on_activate:`, which a
+  table may have with `select: none` too.
+- **Its menu**, a `context_menu:` (§5.30), is over the whole table. Asked for on a row that is not
+  selected, it selects that row alone first, so its items act on what is selected.
+- **`event`**: `on_select:`, `on_activate:` and the menu's items get the row: `row` (its index;
+  `-1` for none) and `key`. The menu's row is the one it was asked for on, else the first
+  selected one shown.
+- **Backends.** ImGui draws a selected row lit across every column (one `Selectable` spanning the
+  columns, under the row's cells, as tall as its tallest cell). FTXUI and tvision draw it
+  inverted; each row is a stop in Tab order, marked in a gutter column while it has the focus, and
+  Up and Down move the focus and the selection a row (Shift extends it), Space selects, and a
+  second click within half a second is a double-click. Any other backend draws a checkbox ahead of
+  each row's first cell (`Backend::begin_table_row`'s default). (`ariadne_runtime_test`
+  `AriadneTableSelect.*`, `ariadne_ftxui_test` `*Row*`, `cvcgl_imgui_tree_table`.)
+
+**Trees.** A `type: tree` shows the children of a state key as nodes, each opening onto its own
+children: the data browser's datasets and their items, the dev tools' state inspector.
+
+```yaml
+      - type: tree
+        id: browser
+        bind: app.data                    # the root: its children are the top nodes
+        field: name                       # what a node shows: its child `name`, else its name
+        depth: 2                          # datasets and their items, no deeper (0: all)
+        rows: 12                          # a scrolling box 12 lines tall (0: as tall as it is)
+        empty: No datasets
+        selection: app.current            # default tree.<id>.selected; select: single by default
+        on_select: (show-dataset (get-attr event "path"))
+        on_activate: (open-dataset (get-attr event "path"))
+        on_expand: (list-items (get-attr event "path"))   # a node opened: fill it in
+        context_menu:
+          - { menu_item: Close, on: (close-dataset (get-attr event "path")) }
+```
+
+- **Nodes.** The root's children, and each node's, in name order, as `repeat: {children: key}`
+  enumerates them. A node's key is its path under the root (`volumes.head`); `field:`'s child is
+  no node of the tree. `bind: /` is the app's root, the whole state.
+- **Lazy.** Only an open node's children are listed; a closed node's are counted, to know whether
+  it opens, and never read. The open nodes' keys are at `tree.<id>.expanded`, one a line (a
+  document may seed it to open some). Opening a node writes it there and then runs
+  `on_expand:`, before the next frame lists the node's children, so a document can fill a node in
+  when it opens (a directory's listing): give the node a placeholder child (`loading: 1`) so that
+  it shows as one that opens, and replace it.
+- **Selection** is a table's: `select:` (`single` by default, `multi`, `none`), the keys one a
+  line at `selection:`, else `tree.<id>.selected`; Shift's range is the nodes shown between. A
+  click on a branch's mark opens or closes it, a click on its text selects it.
+- **`event`**: `on_expand:`, `on_select:`, `on_activate:` and the menu's items get the node:
+  `key`, `path` (its state path as the document names it, the bind and the key: `state-get`
+  takes it), `name` and `depth` (0 for a child of the root; `-1` for none).
+- **Backends.** ImGui draws its tree nodes (an arrow opening a branch, the selected nodes lit, its
+  keyboard navigation moving the selection). FTXUI and tvision draw a line a node, a branch marked
+  ▸ or ▾ (`+` / `-` without the glyphs), the selected nodes inverted: Up and Down move the focus
+  and the selection, Right opens a node or goes to its first child, Left closes it or goes to its
+  parent, Space selects (Ctrl toggles), Enter activates. Any other backend draws a button a node
+  (`Backend::tree`'s default): a click selects it, and on a branch already selected opens or
+  closes it. At most 10000 nodes show. (`ariadne_runtime_test` `AriadneTree.*`,
+  `ariadne_ftxui_test` `*Tree*`, `cvcgl_imgui_tree_table`;
+  [`examples/ariadne/documents/data_browser.ari`](../examples/ariadne/documents/data_browser.ari).)
+
 ### 5.4 `scene:` sources and custom node types
 
 A `scene:` node's `type:` is a built-in (`geometry`, `volume`, `volren`, `volslice`,
@@ -6688,9 +6780,10 @@ windows:
 ```
 
 - **Where it goes:** on a `window:` (and an `overlay:`), a `group:` (and a `panel:`), a
-  `viewport` (any custom widget is one item; a viewport adds its pick), or the document's top
-  level, where it is the main view's. Elsewhere the loader warns and ignores it. A loaded
-  document's top-level one is ignored with a warning (the main view is the outermost
+  `viewport` (any custom widget is one item; a viewport adds its pick), a `table` or a `tree`
+  (over all of it; its `event` adds the row or the node it was asked for on, §5.3), or the
+  document's top level, where it is the main view's. Elsewhere the loader warns and ignores it. A
+  loaded document's top-level one is ignored with a warning (the main view is the outermost
   document's); its windows and groups keep theirs.
 - **One menu.** A request to open a context menu (a right-click, a long press, the Menu key or
   Shift+F10) opens one menu. Over a widget that has entries of its own (a field's Cut, Copy,
@@ -6717,7 +6810,9 @@ windows:
 
   | Field | Value |
   |---|---|
-  | `on` | what the `context_menu:` is on: `group`, `window`, `main`, or a custom widget's type (`viewport`) |
+  | `on` | what the `context_menu:` is on: `group`, `window`, `main`, `table`, `tree`, or a custom widget's type (`viewport`) |
+  | `row`, `key` | over a `table`, the row it was asked for on (else the first selected; `-1` and `""` for none), its index and its key (§5.3) |
+  | `key`, `path`, `name`, `depth` | over a `tree`, the node it was asked for on (else the first selected; `depth` `-1` for none, §5.3) |
   | `id` | that widget's `id:` (a window without one: its title; `""` over the main view) |
   | `menu` | the menu's `id:` (`""` without one) |
   | `via` | `pointer` (a right-click), `touch` (a long press) or `key` |

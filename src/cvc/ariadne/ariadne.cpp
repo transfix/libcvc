@@ -13,6 +13,7 @@
 #include "settings_emit.h"  // Kind::Settings (the key walk, its write watch, the edits)
 #include "table_emit.h"     // Kind::Table (the sort format, the header row)
 #include "tf_editor_emit.h" // Kind::TfEditor (model / overlay / view state edges)
+#include "tree_emit.h"      // Kind::Tree (the visible nodes, the open set, the selection)
 
 #include <algorithm>
 #include <atomic>
@@ -81,6 +82,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility> // exchange
 #include <vector>
 
@@ -384,7 +386,10 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
     const auto has_tok = [](const std::string &s) {
       return s.find(kIndexToken) != std::string::npos || s.find(kKeyToken) != std::string::npos;
     };
-    bool any = has_tok(out.table->rows);
+    // Its selection's key and handlers too; row_key: is a row's template, its {i} the row.
+    const RowSelect &s = out.table->select;
+    bool any = has_tok(out.table->rows) || has_tok(s.selection) || has_tok(s.on_select) ||
+               has_tok(s.on_activate);
     for (const TableColumn &c : out.table->columns)
       any = any || has_tok(c.label);
     if (any) {
@@ -392,7 +397,29 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
       sub(tbl->rows);
       for (TableColumn &c : tbl->columns)
         sub(c.label);
+      sub(tbl->select.selection);
+      sub(tbl->select.on_select);
+      sub(tbl->select.on_activate);
       out.table = std::move(tbl);
+    }
+  }
+  // A tree's selection key, label field and handlers (rows.{i}.files).
+  if (out.tree) {
+    const auto has_tok = [](const std::string &s) {
+      return s.find(kIndexToken) != std::string::npos || s.find(kKeyToken) != std::string::npos;
+    };
+    const TreeSpec &t0 = *out.tree;
+    if (has_tok(t0.select.selection) || has_tok(t0.select.on_select) ||
+        has_tok(t0.select.on_activate) || has_tok(t0.on_expand) || has_tok(t0.field) ||
+        has_tok(t0.empty)) {
+      auto tr = std::make_shared<TreeSpec>(t0);
+      sub(tr->select.selection);
+      sub(tr->select.on_select);
+      sub(tr->select.on_activate);
+      sub(tr->on_expand);
+      sub(tr->field);
+      sub(tr->empty);
+      out.tree = std::move(tr);
     }
   }
   // §12: and its parent-scope holes are {i}-substituted too, so an instance can grant a
@@ -2890,10 +2917,48 @@ struct Runtime::Impl {
   const MenuEvent *menu_event = nullptr;
   std::uint64_t walk_no = 0;
   Runtime::ContextPick main_view_pick;
+  // `extra`: fields of the menu's own after the standard ones (a table's row, a tree's node).
   MenuEvent context_event(const Widget &w, ContextMenuOver over, const ContextMenuOpen &o,
-                          const Runtime::ContextPick &pick) const;
-  void emit_context_menu(const Widget &w, ContextMenuOver over, const Runtime::ContextPick &pick);
+                          const Runtime::ContextPick &pick, const EventValues &extra = {}) const;
+  void emit_context_menu(const Widget &w, ContextMenuOver over, const Runtime::ContextPick &pick,
+                         const EventValues &extra = {});
   std::string context_id(const Widget &w) const { return "ctx:" + item_id(w); }
+  // Enqueue a handler whose program gets an `event` dict of these values (a table's row, a tree's
+  // node).
+  void enqueue_values(const std::string &event, EventValues values) {
+    if (!event.empty()) {
+      queued_events.push_back({event, current_prefix()});
+      queued_events.back().functions = current_functions();
+      queued_events.back().event_values = std::move(values);
+    }
+  }
+  // Kind::Table / Kind::Tree: where each instance's Shift range starts (selection_click's anchor),
+  // by its instance key.
+  std::unordered_map<std::string, std::string> select_anchors;
+  // A table's rows this frame, when they select, activate or have a menu (begin_table): each row's
+  // key, the selection, and the row a menu was asked for on (-1 none).
+  struct TableRowsLive {
+    std::vector<std::string> keys;
+    std::vector<std::string> selected;
+    std::unordered_set<std::string> selected_set;
+    std::string selection_path;
+    std::string anchor_key; // select_anchors' key
+    bool menu = false;      // the table has a context menu (an area around its grid)
+    int menu_row = -1;
+  };
+  // One row of such a table (Op::TableRows): begin_table_row, and what the user did to it.
+  void table_row(TableRowsLive &live, const Widget &w, int row);
+  // A table row's `event` fields: `row` (its index, -1 none) and `key` (what names it).
+  static EventValues table_row_fields(const TableRowsLive &live, int row) {
+    namespace se = cvc::state_exec;
+    const bool ok = row >= 0 && row < static_cast<int>(live.keys.size());
+    EventValues f;
+    f.emplace_back("row", se::value_t(static_cast<int64_t>(ok ? row : -1)));
+    f.emplace_back("key", se::value_t(ok ? live.keys[static_cast<std::size_t>(row)] : ""));
+    return f;
+  }
+  // Kind::Tree: drawn (emit_tree), and its context menu after it.
+  bool emit_tree_widget(const Widget &w, bool dis); // true: its menu is on the walk
   // §4.6: enqueue a widget POINTER handler carrying its event data (a program gets an `event`
   // dict).
   void enqueue_event(const std::string &event, float x, float y, float dx, float dy, int button) {
@@ -2991,6 +3056,9 @@ struct Runtime::Impl {
     // Children: these in place of w's children (what a contributes: adds, ARIADNE_SHELL.md 4.7)
     const std::vector<Widget> *list = nullptr;
     std::function<void()> then;
+    // TableRows, and Node(Table): its rows' selection this frame (null when they do not select,
+    // activate or have a menu).
+    std::shared_ptr<TableRowsLive> rows;
   };
   std::vector<WalkFrame> walk_;
   void push_then(std::function<void()> then);
@@ -4154,6 +4222,8 @@ void Runtime::Impl::step_walk() {
     }
     if (f.open_item && (f.next % cols == 0 || f.next >= total)) { // the row before is done
       f.open_item = false;
+      if (f.rows)
+        backend->end_table_row();
       instance_path.pop_back();
       backend->pop_id();
     }
@@ -4163,7 +4233,8 @@ void Runtime::Impl::step_walk() {
     }
     const std::size_t k = f.next % cols;
     // The row: its index is its key too, as a counted repeat's instance's is.
-    const std::string row = std::to_string(f.next / cols);
+    const int row_index = static_cast<int>(f.next / cols);
+    const std::string row = std::to_string(row_index);
     ++f.next;
     if (k == 0) {
       backend->push_id(row.c_str());
@@ -4172,6 +4243,8 @@ void Runtime::Impl::step_walk() {
     }
     emit_path.push_back(k);
     backend->grid_next_cell();
+    if (k == 0 && f.rows) // a row that selects: drawn so, before its first cell's widgets
+      table_row(*f.rows, *f.w, row_index);
     if (k >= f.w->children.size())
       return; // fewer cells than columns: this one is empty
     ++frame_instances;
@@ -4461,8 +4534,13 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   if (!w.table || w.table->columns.empty())
     return false;
   Backend &b = *backend;
+  const TableSpec &spec = *w.table;
   const std::string id = grid_id(w);
   b.push_id(id.c_str());
+  // §5.30 its context menu is over the whole table (a row's is the table's, the row in `event`).
+  const bool menu = context_menu_shown(w, ContextMenuOver::Item);
+  if (menu)
+    b.begin_context_area(context_id(w).c_str(), ContextMenuOver::Item);
   std::string columns_path;
   if (w.layout.resizable) {
     columns_path = resolve("tree." + id + ".columns");
@@ -4471,6 +4549,8 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
       b.seed_grid_columns(seed);
   }
   if (!b.begin_grid(w.layout, id.c_str())) {
+    if (menu)
+      b.end_context_area();
     b.pop_id();
     return false;
   }
@@ -4479,10 +4559,35 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
                             [this](const std::string &event) { enqueue(event); }};
   if (emit_table_header(header, w)) // a header's click is the table's, not a card's around it
     ++clicks_fired;
-  WalkFrame leave; // last: pop_id and the table's tail (leave_node)
+  const int count = spec.rows.empty() ? 0 : eval_count(spec.rows);
+  // Rows that select, activate or have a menu: each row's key (row_key: with {i} the row, else
+  // its index) and the selection, for the rows' begin_table_row.
+  std::shared_ptr<TableRowsLive> live;
+  if (spec.select.mode != SelectMode::None || !spec.select.on_activate.empty() || menu) {
+    live = std::make_shared<TableRowsLive>();
+    live->menu = menu;
+    live->keys.reserve(static_cast<std::size_t>(std::max(0, count)));
+    for (int r = 0; r < count; ++r) {
+      const std::string idx = std::to_string(r);
+      if (spec.row_key.empty()) {
+        live->keys.push_back(idx);
+        continue;
+      }
+      const std::string k =
+          replace_all(replace_all(spec.row_key, kIndexToken, idx), kKeyToken, idx);
+      live->keys.push_back(is_expr(k) ? eval_text(k) : read_string(app, resolve(k)));
+    }
+    live->selection_path = resolve(!spec.select.selection.empty() ? spec.select.selection
+                                                                  : "tree." + id + ".selected");
+    live->selected = selection_keys(read_string(app, live->selection_path));
+    live->selected_set.insert(live->selected.begin(), live->selected.end());
+    live->anchor_key = instance_key();
+  }
+  WalkFrame leave; // last: its menu, pop_id and the table's tail (leave_node)
   leave.op = WalkFrame::Op::Node;
   leave.w = &w;
   leave.dis = dis;
+  leave.rows = live;
   walk_.push_back(std::move(leave));
   WalkFrame after; // then end_grid and the widths written back
   after.op = WalkFrame::Op::Container;
@@ -4493,8 +4598,97 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   WalkFrame rows; // first: the rows
   rows.op = WalkFrame::Op::TableRows;
   rows.w = &w;
-  rows.count = w.table->rows.empty() ? 0 : eval_count(w.table->rows);
+  rows.count = count;
+  rows.rows = std::move(live);
   walk_.push_back(std::move(rows));
+  return true;
+}
+
+// A table row that selects, activates or has a menu: the backend draws it (selected or not) and
+// says what the user did. A click selects it as selection_click says (writing the key, then
+// queueing on_select: with the row); a step of the arrow keys selects the row it went to; a menu
+// asked for on a row not selected selects it alone first; a double-click queues on_activate:.
+void Runtime::Impl::table_row(TableRowsLive &live, const Widget &w, int row) {
+  const RowSelect &sel = w.table->select;
+  const int count = static_cast<int>(live.keys.size());
+  if (row < 0 || row >= count)
+    return;
+  TableRowOptions o;
+  o.selected = live.selected_set.count(live.keys[static_cast<std::size_t>(row)]) != 0;
+  o.select = sel.mode != SelectMode::None;
+  o.multi = sel.mode == SelectMode::Multi;
+  o.rows = count;
+  const std::string rid = "##row" + std::to_string(row);
+  const TableRowEvent e = backend->begin_table_row(rid.c_str(), row, o);
+  std::string &anchor = select_anchors[live.anchor_key];
+  int acted = -1;
+  bool changed = false;
+  if (e.clicked) {
+    changed = selection_click(sel.mode, live.keys, row, e.ctrl, e.shift, live.selected, anchor);
+    acted = row;
+  } else if (e.step != 0) {
+    const int to = std::clamp(row + e.step, 0, count - 1);
+    changed = selection_click(sel.mode, live.keys, to, false, e.shift, live.selected, anchor);
+    acted = to;
+  }
+  if (e.context) {
+    if (!o.selected && !changed) {
+      changed = selection_click(sel.mode, live.keys, row, false, false, live.selected, anchor);
+      acted = row;
+    }
+    live.menu_row = row;
+  }
+  if (changed) {
+    live.selected_set.clear();
+    live.selected_set.insert(live.selected.begin(), live.selected.end());
+    write<std::string>(app, live.selection_path, selection_text(live.selected));
+    enqueue_values(sel.on_select, table_row_fields(live, acted));
+    ++clicks_fired; // a row's click is the table's, not a card's around it
+  }
+  if (e.activated) {
+    enqueue_values(sel.on_activate, table_row_fields(live, row));
+    ++clicks_fired;
+  }
+}
+
+// Kind::Tree: its nodes (emit_tree: the open set at tree.<id>.expanded, the selection at its key,
+// else tree.<id>.selected), and with a context_menu: one area around it whose menu gets the node
+// it was asked for on (else the first selected) in `event`, after it on the walk. The root is the
+// widget's bind; "/" is the app's root.
+bool Runtime::Impl::emit_tree_widget(const Widget &w, bool dis) {
+  if (!w.tree || w.bind.empty()) // no root: nothing to show (the loader warns)
+    return false;
+  Backend &b = *backend;
+  const TreeSpec &spec = *w.tree;
+  const std::string id = grid_id(w);
+  const bool menu = context_menu_shown(w, ContextMenuOver::Item);
+  if (menu)
+    b.begin_context_area(context_id(w).c_str(), ContextMenuOver::Item);
+  std::string &anchor = select_anchors[instance_key()];
+  TreeContext ctx{
+      app,
+      b,
+      resolve(w.bind), // "/": "", the app's root
+      w.bind,
+      resolve(!spec.select.selection.empty() ? spec.select.selection : "tree." + id + ".selected"),
+      resolve("tree." + id + ".expanded"),
+      id,
+      anchor,
+      [this](const std::string &event, EventValues values) {
+        enqueue_values(event, std::move(values));
+      },
+      [this](const std::string &msg) { warn_once(msg); },
+      {}};
+  emit_tree(ctx, w);
+  if (!menu)
+    return false;
+  b.end_context_area();
+  WalkFrame after; // the rest of the widget after its menu (leave_node)
+  after.op = WalkFrame::Op::Node;
+  after.w = &w;
+  after.dis = dis;
+  walk_.push_back(std::move(after));
+  emit_context_menu(w, ContextMenuOver::Item, {}, ctx.menu_node);
   return true;
 }
 
@@ -4591,14 +4785,16 @@ void Runtime::Impl::begin_emit(const Widget &w) {
 }
 
 // §5.30 a right-click menu's `event`: what it was opened over (`on`: group, viewport, window or
-// main; a custom widget other than a viewport by its type) and that widget's `id`, the menu's
-// `id`, how (`via`) and where (`px`, `py`) it was opened, and the pick at that point over a scene
-// view. The pick's fields are always there, empty (hit "0") over a widget that is no scene view, so
-// a visible_when: can read them anywhere; they are strings, as a viewport's pick: key holds them,
-// but `tags` is a list.
+// main, table or tree; a custom widget other than a viewport by its type) and that widget's `id`,
+// the menu's `id`, how (`via`) and where (`px`, `py`) it was opened, and the pick at that point
+// over a scene view. The pick's fields are always there, empty (hit "0") over a widget that is no
+// scene view, so a visible_when: can read them anywhere; they are strings, as a viewport's pick:
+// key holds them, but `tags` is a list. Then `extra`: a table's row (`row`, `key`), a tree's node
+// (`key`, `path`, `name`, `depth`).
 Runtime::Impl::MenuEvent Runtime::Impl::context_event(const Widget &w, ContextMenuOver over,
                                                       const ContextMenuOpen &o,
-                                                      const Runtime::ContextPick &pick) const {
+                                                      const Runtime::ContextPick &pick,
+                                                      const EventValues &extra) const {
   namespace se = cvc::state_exec;
   MenuEvent e;
   auto &f = e.fields;
@@ -4609,6 +4805,10 @@ Runtime::Impl::MenuEvent Runtime::Impl::context_event(const Widget &w, ContextMe
     on = "window";
   else if (w.kind == Kind::Custom)
     on = w.custom_type;
+  else if (w.kind == Kind::Table)
+    on = "table";
+  else if (w.kind == Kind::Tree)
+    on = "tree";
   f.emplace_back("on", se::value_t(on));
   f.emplace_back("id", se::value_t(over == ContextMenuOver::Main                     ? std::string()
                                    : over == ContextMenuOver::Window && w.id.empty() ? w.label
@@ -4636,12 +4836,13 @@ Runtime::Impl::MenuEvent Runtime::Impl::context_event(const Widget &w, ContextMe
       tags.emplace_back(t);
   }
   f.emplace_back("tags", se::make_list(std::move(tags)));
+  f.insert(f.end(), extra.begin(), extra.end());
   e.dict = se::make_dict(f);
   return e;
 }
 
 void Runtime::Impl::emit_context_menu(const Widget &w, ContextMenuOver over,
-                                      const Runtime::ContextPick &pick) {
+                                      const Runtime::ContextPick &pick, const EventValues &extra) {
   // Its instance (a repeated group's menus are apart), and the id the backend keys the popup on.
   const std::string key = instance_key() + (over == ContextMenuOver::Main ? "|main" : "|menu");
   const std::string id = over == ContextMenuOver::Main ? std::string("ctx:main") : context_id(w);
@@ -4652,7 +4853,7 @@ void Runtime::Impl::emit_context_menu(const Widget &w, ContextMenuOver over,
   }
   auto it = menu_events.find(key);
   if (opened.now || it == menu_events.end())
-    it = menu_events.insert_or_assign(key, context_event(w, over, opened, pick)).first;
+    it = menu_events.insert_or_assign(key, context_event(w, over, opened, pick, extra)).first;
   it->second.walk = walk_no;
   // After its items: the menu event it took the place of back, and end_context_menu
   // (step_walk, Op::ContextMenu).
@@ -5073,6 +5274,11 @@ void Runtime::Impl::emit_node(const Widget &w) {
 
   case Kind::Table: // the header row, then its rows on the walk; its end is leave_node's
     if (begin_table(w, dis))
+      return;
+    break;
+
+  case Kind::Tree: // with a menu, its end is leave_node's
+    if (emit_tree_widget(w, dis))
       return;
     break;
 
@@ -5692,9 +5898,27 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
     if (!w.id.empty())
       b.pop_id();
     break;
-  case Kind::Tabs:
-  case Kind::Table: // its rows and its grid are done
+  case Kind::Table: // its rows and its grid are done; then its menu, its row in `event`
+    if (f.stage == 0 && f.rows && f.rows->menu) {
+      b.end_context_area();
+      const TableRowsLive &live = *f.rows;
+      // The row it was asked for on, else the first selected row shown, else none.
+      int row = live.menu_row;
+      for (std::size_t r = 0; row < 0 && r < live.keys.size(); ++r)
+        if (live.selected_set.count(live.keys[r]))
+          row = static_cast<int>(r);
+      const EventValues extra = table_row_fields(live, row);
+      f.stage = 1;
+      walk_.push_back(std::move(f));
+      emit_context_menu(w, ContextMenuOver::Item, {}, extra);
+      return;
+    }
     b.pop_id();
+    break;
+  case Kind::Tabs:
+    b.pop_id();
+    break;
+  case Kind::Tree: // after its menu
     break;
   default: // Kind::Custom, after its menu
     break;

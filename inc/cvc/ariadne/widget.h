@@ -73,6 +73,8 @@ enum class Kind {
                   // the section in `bind` (applications | main_window), each in its own scope
   Table,          // a header row of columns (a click on a sortable one sorts by it) over rows of
                   // cells, one per column from its `children` with {i} the row, all in one grid
+  Tree,           // the children of a state key as nodes, each opening onto its own children
+                  // (read only while open), selected into a key, with a menu and an activation
 };
 
 // How a Kind::Image fills its box (`fit:`) and the box's shape (`shape:`); media.h fits a picture
@@ -296,9 +298,45 @@ struct TableColumn {
 // count in repeat:'s grammar, worked out each frame). The cells are the widget's children, one per
 // column, `{i}` the row; `bind` holds the sort ("name", "-name" descending, "" none; default
 // tree.<id>.sort) and `on` runs after the user changes it; `layout` is the grid its columns make.
+// How a table's rows or a tree's nodes are selected (`select:`): not at all, one at a time, or
+// several (Ctrl toggles one, Shift takes a range).
+enum class SelectMode { None, Single, Multi };
+// A table's rows' or a tree's nodes' selection and actions (TableSpec::select, TreeSpec::select).
+// `selection` is the state key the selection is kept at ("" : tree.<id>.selected): the selected
+// item's key, or with Multi each selected key on a line of its own ("" none). `on_select` runs
+// after the user changes it, `on_activate` after a double-click (or Enter) on an item; both get
+// the item as `event`.
+struct RowSelect {
+  SelectMode mode = SelectMode::None;
+  std::string selection;
+  std::string on_select;
+  std::string on_activate;
+};
 struct TableSpec {
   std::vector<TableColumn> columns;
   std::string rows;
+  // The rows' selection (`select:`, `selection:`, `on_select:`, `on_activate:`), and `row_key`,
+  // what names row {i} in it: a state path or an expression, `{i}` the row, as a cell's bind is
+  // ("" : the row's index).
+  RowSelect select;
+  std::string row_key;
+};
+
+// Kind::Tree's slot (Widget::tree): the widget's `bind` is the root, whose children are the top
+// nodes, in name order (as repeat: {children: key} enumerates them); a node's key is its path
+// under the root ("volumes.head"). `field` names the child whose value a node shows ("" : its
+// name; that child is no node), `depth` how many levels show (0: all), `rows` how many lines the
+// tree is tall where the backend scrolls (0: as many as it shows), `on_expand` runs when the user
+// opens a node (before its children are read again: a document may fill them in), and `empty` is
+// shown while the root has no children. The open nodes' keys are kept at tree.<id>.expanded, one a
+// line.
+struct TreeSpec {
+  RowSelect select;
+  std::string field;
+  int depth = 0;
+  int rows = 0;
+  std::string on_expand;
+  std::string empty;
 };
 
 // §5.3 a `state:` block's seeds, in document order: each a path (relative to the prefix it is
@@ -709,6 +747,9 @@ struct WidgetNode {
   // Kind::Table: its columns and its row count (TableSpec, above), out of line as `mounts` is. Null
   // for every other kind.
   std::shared_ptr<const TableSpec> table;
+  // Kind::Tree: its selection, label field, depth and handlers (TreeSpec, above). Null for every
+  // other kind.
+  std::shared_ptr<const TreeSpec> tree;
 
   // ARIADNE_SHELL.md 4.9 Kind::MenuItemAction's `icon:` as an icon set (MenuIcons, above), out of
   // line as `mounts` is. A picture `icon:` (a URI, a published name, an expression) is in
@@ -1095,6 +1136,19 @@ inline Widget table(std::string id, std::vector<TableColumn> columns, std::strin
   spec->rows = std::move(rows);
   w.table = std::move(spec);
   w.children = std::move(cells);
+  return w;
+}
+
+// A tree (Kind::Tree) named `id` over the children of the state key `bind`, selecting one node at a
+// time into tree.<id>.selected. Set the rest on a copy of the result's TreeSpec.
+inline Widget tree(std::string id, std::string bind, SelectMode select = SelectMode::Single) {
+  Widget w;
+  w.kind = Kind::Tree;
+  w.id = std::move(id);
+  w.bind = std::move(bind);
+  auto spec = std::make_shared<TreeSpec>();
+  spec->select.mode = select;
+  w.tree = std::move(spec);
   return w;
 }
 

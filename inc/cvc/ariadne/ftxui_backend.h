@@ -208,6 +208,19 @@ public:
   // Kind::Table: a header in bold. A sortable one is a stop in Tab order: a click, or Enter or
   // Space while it has focus (it is inverted then), sorts by it.
   bool table_header(const std::string &label, int dir, bool sortable) override;
+  // Kind::Table's selectable rows: a selected row is drawn inverted, and each row is a stop in Tab
+  // order, marked in a gutter column ahead of its first cell while it has the focus. A click on
+  // its text (or the gutter) or Space selects it (Ctrl / Shift held: toggle / range), Up / Down
+  // move the focus and the selection a row, Enter or a double-click activates it, and the Menu
+  // key, Shift+F10 or a right-click on it opens the table's menu for it.
+  TableRowEvent begin_table_row(const char *id, int row, const TableRowOptions &o) override;
+  void end_table_row() override;
+  // Kind::Tree: a line a node, its depth an indent, a branch marked open or closed (a click on the
+  // mark opens or closes it), the selected ones inverted; each a stop in Tab order. Up / Down move
+  // the focus and the selection, Right opens a node (or goes to its first child), Left closes it
+  // (or goes to its parent), Space selects (Ctrl: toggle), Enter or a double-click activates, the
+  // Menu key, Shift+F10 or a right-click asks for its menu. `rows` makes it a scrolling box.
+  TreeEvent tree(const char *label, const char *id, const TreeView &view) override;
   // §5.20 a paragraph laid out at its box's width; each link a stop in Tab order (Enter / Space or
   // a click activates it), underlined, inverted while it has focus.
   RichTextEvent rich_text(const std::vector<TextRun> &runs, const RichTextOptions &opts) override;
