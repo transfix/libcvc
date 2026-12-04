@@ -216,6 +216,10 @@ bool AppRuntime::idle() const {
   for (const Runtime::MountState &m : rt_.mounts())
     if (m.fetching)
       return false;
+  // A dataset loading (data:, its own or a mounted document's): its status changes when it lands,
+  // as a reply's would (SH15: a snapshot shows an opened archive's dataset loaded).
+  if (data_ && data_->loading())
+    return false;
   return app_.exec_async_host().in_flight() == 0 &&
          app_.exec_scheduler().async_calls_in_flight() == 0 &&
          !app_.exec_scheduler().has_runnable() && !rt_.media_busy() && !oidc_busy(app_);
@@ -241,10 +245,13 @@ void AppRuntime::settle_and_render(const std::function<void()> &step,
                                    const std::function<void()> &render, double max_seconds) {
   using clock = std::chrono::steady_clock;
   const auto deadline = clock::now() + std::chrono::duration<double>(max_seconds);
+  // A frame can start work of its own: the mounts open, and the requests to open a document are
+  // answered, as it is drawn (ARIADNE_SHELL.md 4.12), and what opens then loads its datasets and
+  // runs its init:. So it goes on while the frame it drew left work behind, not only pictures.
   do {
     settle(step, std::max(0.0, std::chrono::duration<double>(deadline - clock::now()).count()));
     render();
-  } while (rt_.media_stale() && clock::now() < deadline);
+  } while ((rt_.media_stale() || !idle()) && clock::now() < deadline);
 }
 
 std::string AppRuntime::enable_net(const NetHostConfig &config) {
@@ -1533,8 +1540,16 @@ MountResult AppRuntime::load_mount_checked(const MountRequest &rq) {
   // Its scene (ARIADNE_SHELL.md 4.3): a host that draws no scene refuses a document with one,
   // naming gl.scene, as a static load of it would warn that the scene is ignored. So does a host
   // whose adapter draws only its document's own scene (arigl --terminal: SceneAdapter::
-  // draws_mounts).
-  if (r.has_scene && !(rt_.has("gl.scene") && rt_.mount_scenes())) {
+  // draws_mounts). Unless it lists gl.scene as optional (4.12, SH15): it said it works without its
+  // scene, so it opens without it, its scene window hidden, as a load: with a scene runs on such a
+  // host (sync_mount_scenes warns).
+  const auto scene_optional = [&] {
+    for (const HostRequirement &req : r.wrapper.requirements)
+      if (req.name == "gl.scene" && req.optional)
+        return true;
+    return false;
+  };
+  if (r.has_scene && !(rt_.has("gl.scene") && rt_.mount_scenes()) && !scene_optional()) {
     const std::string prefix = "this host does not provide what it requires: ";
     const std::string what = rt_.has("gl.scene")
                                  ? "a mounted scene (its scene:; this host draws only its own)"

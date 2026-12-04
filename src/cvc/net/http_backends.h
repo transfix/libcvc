@@ -19,6 +19,10 @@ namespace detail {
 
 std::unique_ptr<HttpClient> make_default_backend();
 
+// The same backend set up as `options` says (make_http_client), or null with `error` set when it
+// cannot be. Defined beside make_default_backend in the same three translation units.
+std::unique_ptr<HttpClient> make_backend(const HttpClientOptions &options, std::string *error);
+
 // libcurl's global init, done once for the process before any easy handle, by the HTTP client and
 // the WebSocket client (ws_client.cpp) alike. Defined in http_client_curl.cpp, so only under
 // CVC_NET_HAVE_CURL, which the WebSocket client's libcurl backend also needs.

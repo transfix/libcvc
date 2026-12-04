@@ -1385,6 +1385,28 @@ if(NOT EMSCRIPTEN)
   set_tests_properties(cvcgl_ari_golden PROPERTIES TIMEOUT 1200)
 endif()
 
+# The nicotina golden's picture (docs/roadmap/ARIADNE_SHELL.md 4.12, SH15): the real shell, offscreen
+# with ImGui, opens the signed archive a fixture feed links to when the test clicks the link; the
+# archive comes over https from a localhost server with a certificate the test makes, and the opened
+# application's scene window is compared with test/golden/shell_remote.png (a mismatch leaves its
+# .actual and .diff PNGs in ari_golden/ beside cvcgl_ari_golden's). The fixtures are
+# shell_remote_golden's (src/cvc/tests/shell_remote_fixture.h), which checks the rest of the list
+# GL-free. The server is OpenSSL's; without libssl it skips.
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_shell_remote_golden test/cvcgl_shell_remote_golden.cpp)
+  target_link_libraries(cvcgl_shell_remote_golden PRIVATE cvcGL)
+  target_include_directories(cvcgl_shell_remote_golden
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cvc/tests)
+  find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+  if(TARGET OpenSSL::SSL)
+    target_link_libraries(cvcgl_shell_remote_golden PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(cvcgl_shell_remote_golden PRIVATE CVC_SH15_HAVE_TLS=1)
+  endif()
+  add_test(NAME cvcgl_shell_remote_golden
+           COMMAND cvcgl_shell_remote_golden ${CMAKE_CURRENT_SOURCE_DIR}/test/golden
+                   ${CMAKE_CURRENT_BINARY_DIR}/ari_golden)
+endif()
+
 # Ariadne `viewport` widgets and node `tags:` (scene_views.h): each widget's mirror viewport, the
 # props a view's show: / hide: leave out, its pixels, and its hiding with its window. Offscreen;
 # skips where nothing rasterises unless CVC_REQUIRE_RENDER=1.
@@ -2030,6 +2052,7 @@ endif()
 # (CMake/CvcHostStack.cmake). Names not built here are skipped.
 include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden cvcgl_ariadne_views
+                        cvcgl_shell_remote_golden
                         cvcgl_ariadne_volume_restyle
                         cvcgl_ariadne_view_stacking cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench
                         cvcgl_ariadne_shell_apps

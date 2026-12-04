@@ -1,0 +1,24 @@
+# snapshot_click.ari — `ari snapshot --click TEXT` (host_cli.h): after its frames, the snapshot
+# clicks where each TEXT is drawn, in order, as the mouse does. A rich text's link and a button
+# each record their click; the ctest ari_snapshot_click follows the link, then presses the button,
+# and checks the frame shows both answered, in that order.
+
+meta: { name: Click probe, min_libcvc: "0.0.0" }
+
+requires:
+  - {name: text.runs, optional: true}
+
+init: (begin (state-set "pressed" "no") (state-set "followed" "no"))
+
+windows:
+  - window: Clicks
+    children:
+      - text: ""
+        runs: ["Then follow ", {text: "the link", href: "https://example.org/notes"}]
+        on_link: (state-set "followed" (get-attr event "href"))
+      - button: Press me
+        on: (state-set "pressed" (if (= (state-get "followed") "no") "before the link" "after the link"))
+      - text: Followed
+        bind: followed
+      - text: Pressed
+        bind: pressed
