@@ -4898,6 +4898,11 @@ TEST(SpawnSet, TheTeardownEndsOnlyItsOwnGroupsChildren) {
 // either returned a pid, whose child has ended (run, or killed by its group's teardown) when
 // ~spawn_set returns, with no directory entry left, or raised RuntimeError, after which its thread
 // stops; the gate is left. At threads 4, and at threads 0 (the groups pumped on the host thread).
+// Each placer places kBurst children as fast as it can (the drive's 200 come from the bursts),
+// then one a millisecond until it is refused, so places still race the teardown but never outrun
+// the host: at threads 0 the host alone makes the children, a drain's whole batch a frame, and
+// four unbounded placers could keep each batch bigger than the last, so the drive never saw its
+// 200 and the set was never torn down (the placers then ran until memory ran out).
 TEST(SpawnSet, APlaceRacingTheTeardownIsPlacedAndEndedOrRefused) {
   for (const unsigned threads : {0u, 4u}) {
     if (threads && !threads_compiled_in)
@@ -4915,10 +4920,11 @@ TEST(SpawnSet, APlaceRacingTheTeardownIsPlacedAndEndedOrRefused) {
     std::atomic<int> placed{0};
     std::vector<std::vector<int>> pids(kPlacers);
     std::vector<std::string> refusal(kPlacers);
+    constexpr int kBurst = 64; // kPlacers x kBurst is past the drive's 200
     std::vector<std::thread> placers;
     for (int k = 0; k < kPlacers; ++k)
       placers.emplace_back([&, k] {
-        for (;;) {
+        for (int n = 1;; ++n) {
           try {
             pids[k].push_back(
                 targets->place(ss_request("(+ 1 2)", &parents[k]->ictx, ends.hook())));
@@ -4930,7 +4936,10 @@ TEST(SpawnSet, APlaceRacingTheTeardownIsPlacedAndEndedOrRefused) {
             refusal[k] = std::string("C++: ") + e.what();
             return;
           }
-          std::this_thread::yield();
+          if (n < kBurst)
+            std::this_thread::yield();
+          else
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
       });
     const bool drove =
