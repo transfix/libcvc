@@ -5795,4 +5795,59 @@ TEST(PoolKillOwnerGate, AnUndrivenTargetEndsTheWaitAtItsBound) {
   EXPECT_EQ(c_tests::status_of(a.sched(), older), se::process_status::killed);
 }
 
+// A kill_owner refused from inside a target's pump (C-m5) leaves the owner's gate alone: it is
+// refused on a directory read taken before the close, so a spawn or move of the owner entering
+// the gate meanwhile is never refused because of it. Another thread enters and leaves the gate
+// without pause across the refused call; every enter succeeds, and the gate is open after. (The
+// directory holds 100000 entries of another owner, so the read that came after the close, and
+// before the refusal, used to keep the gate closed long enough for that thread to see it.)
+TEST(PoolKillOwnerGate, ARefusedCallNeverClosesTheGate) {
+  p_world w;
+  const std::shared_ptr<se::detail::owner_gate> gate = w.gate("x");
+  se::exec_group &f = w.make("f");
+  constexpr int kFiller = 100000;
+  const int first = w.app.exec_pid_source()->fetch_add(kFiller);
+  for (int i = 0; i < kFiller; ++i)
+    w.dir().add(first + i, f.route(), "y");
+  std::atomic<bool> entering{false}, stop{false};
+  std::atomic<std::uint64_t> enters{0}, refused_enters{0};
+  std::thread enterer([&] {
+    while (!stop.load()) {
+      if (gate->enter())
+        gate->leave();
+      else
+        refused_enters.fetch_add(1);
+      enters.fetch_add(1);
+      entering = true;
+    }
+  });
+  bool refused = false;
+  std::uint64_t enters_during = 0;
+  se::exec_group &g = w.make("g", [&](se::exec_group::options &o) {
+    o.pump_hook_for_test = [&](se::exec_group &) {
+      const std::uint64_t before = enters.load();
+      try {
+        w.pool().kill_owner("x");
+      } catch (const std::logic_error &) {
+        refused = true;
+      }
+      enters_during = enters.load() - before;
+    };
+  });
+  const int own = w.process_of(g, "x");
+  const bool started = p_until([&] { return entering.load(); });
+  g.pump(se::pump_budget{10, kT3Inf});
+  stop = true;
+  enterer.join();
+  for (int i = 0; i < kFiller; ++i)
+    w.dir().remove(first + i);
+  EXPECT_TRUE(started);
+  EXPECT_TRUE(refused);
+  EXPECT_EQ(refused_enters.load(), 0u)
+      << "the refused call closed the gate (" << enters_during << " enters during it)";
+  EXPECT_FALSE(gate->closing());
+  EXPECT_EQ(gate->in_flight(), 0u);
+  EXPECT_NE(c_tests::status_of(g.sched(), own), se::process_status::killed);
+}
+
 } // namespace
