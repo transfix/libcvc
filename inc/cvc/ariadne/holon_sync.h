@@ -187,6 +187,21 @@ holon_config room_holon_config(double hz);
 // 120 Hz while there is none. A client builds its holon from this.
 holon_config room_holon_config(cvc::app &app, const std::string &room);
 
+// SERVER: what a server holon's participants carry into one built again at another rate (a world's
+// rate changed while the relay runs; ARIADNE_WORLDS.md section 18.9): each one's person where it
+// stands (a driver's, beside its vehicle, where it got in), its archetype, and its reserve.
+struct carried_participant {
+  std::string pid;
+  cvc::physics::body_state feet;
+  std::string archetype;
+  bool has_reserve = false;
+  double reserve = 0.0;
+};
+std::vector<carried_participant> carry_participants(const holon &h);
+// ... into H (with its world attached first, for an archetype that is a vehicle): each added where
+// it stood, at rest, under its archetype and with its reserve. Drivers come back on foot.
+void restore_participants(holon &h, const std::vector<carried_participant> &carried);
+
 // Whether H runs at ROOM's rate (120 Hz while the room has no clock section). A host whose holon
 // does not -- built before the room's tree arrived, or the relay restarted at another rate --
 // builds it again from room_holon_config(app, room): a rate changes what every tick means, so a

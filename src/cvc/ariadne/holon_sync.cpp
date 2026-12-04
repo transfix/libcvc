@@ -412,6 +412,37 @@ holon_config room_holon_config(cvc::app &app, const std::string &room) {
   return room_holon_config(conference::read_room_clock(app, room));
 }
 
+std::vector<carried_participant> carry_participants(const holon &h) {
+  std::vector<carried_participant> out;
+  for (const holon::entity &e : h.entities()) {
+    if (e.id.rfind("p:", 0) != 0)
+      continue;
+    carried_participant c;
+    c.pid = e.id.substr(2);
+    c.feet = e.state;
+    c.feet.linear_velocity = {0.0, 0.0, 0.0};
+    c.feet.angular_velocity = {0.0, 0.0, 0.0};
+    c.archetype = h.archetype_of(c.pid);
+    avatar_energy en;
+    if (h.energy(c.pid, en)) {
+      c.has_reserve = true;
+      c.reserve = en.reserve;
+    }
+    out.push_back(std::move(c));
+  }
+  return out;
+}
+
+void restore_participants(holon &h, const std::vector<carried_participant> &carried) {
+  for (const carried_participant &c : carried) {
+    h.add_participant(c.pid, /*local=*/false, c.feet);
+    if (!c.archetype.empty())
+      h.set_archetype(c.pid, c.archetype);
+    if (c.has_reserve)
+      h.set_reserve(c.pid, c.reserve);
+  }
+}
+
 bool on_room_clock(const holon &h, cvc::app &app, const std::string &room) {
   const double hz = conference::read_room_clock(app, room);
   const double quantum = cvc::sim_quantum(hz > 0.0 ? hz : cvc::kSimRateDefault);

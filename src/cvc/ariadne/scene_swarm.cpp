@@ -41,6 +41,7 @@
 #include <future>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -502,7 +503,9 @@ struct SceneSwarm::impl {
   cvc::nav::coef_mlp model;
   std::string policy; // what drives: "trained (<path>)" or "built-in"
 
-  cvc::physics::plant_host plant;
+  // On the clock's quantum (plant_options): built again in install() when the scene's rate moved.
+  std::unique_ptr<cvc::physics::plant_host> plant;
+  double plant_quantum = 0.0;
   std::unique_ptr<cvc::nav::sim_world> world; // one object for the run: rebuilds move into it
   std::unique_ptr<cvc::nav::sim_thread> thread;
   cvc::clock_follower follower; // without a worker
@@ -554,16 +557,26 @@ struct SceneSwarm::impl {
   long frames = 0;
 
   impl(cvc::app &a, std::string k, swarm_spec s)
-      : app(a), keys(std::move(k)), spec(std::move(s)), ts(cvc::nav::city_scene(spec.grid)),
-        plant(plant_options()) {
+      : app(a), keys(std::move(k)), spec(std::move(s)), ts(cvc::nav::city_scene(spec.grid)) {
     routing = spec.route == "belief";
     load_policy();
-    // The navigator's step is 7 quanta of the suite quantum on the scene's clock (cvc/core/
-    // sim_tick.h), as the world's vehicles have it; a clock that has already ticked keeps its own,
-    // and sim_thread refuses a step that is not a whole number of its quanta. The scene's clock is
-    // the one at or above its keys: a mounted scene's own in the shell, else the app's.
-    cvc::adopt_sim_clock(clock());
+    // The navigator's step is whole quanta of the scene's clock nearest the policies' 0.06 s (cvc/
+    // core/sim_tick.h: 7 at 120 Hz, 4 at 60), as the world's vehicles have it. A clock on a world's
+    // rate keeps it (a scene's clock: hz, ARIADNE_WORLDS.md section 18.9), one that has ticked
+    // keeps its own, and any other is put on the suite's 1/120 s. The scene's clock is the one at
+    // or above its keys: a mounted scene's own in the shell, else the app's.
+    cvc::adopt_sim_clock(clock(), rate_quantum(clock().fixed_dt()));
+    plant_quantum = clock().fixed_dt();
+    plant = std::make_unique<cvc::physics::plant_host>(plant_options(plant_quantum));
     seed_keys();
+  }
+
+  // QUANTUM when it is a world's rate's (sim_rate_valid), else the suite's.
+  static double rate_quantum(double quantum) {
+    const double hz = quantum > 0.0 ? std::round(1.0 / quantum) : 0.0;
+    return cvc::sim_rate_valid(hz) && std::fabs(cvc::sim_quantum(hz) - quantum) < 1e-12
+               ? quantum
+               : cvc::kSimQuantum;
   }
 
   // The clock of the scene its keys are under (cvc/core/scene_clocks.h): a mounted scene's own,
@@ -580,9 +593,9 @@ struct SceneSwarm::impl {
     thread.reset();
   }
 
-  static cvc::physics::plant_host_options plant_options() {
+  static cvc::physics::plant_host_options plant_options(double quantum) {
     cvc::physics::plant_host_options o;
-    o.world.fixed_dt = cvc::kSimQuantum; // the navigator's tick (cvc::kSimTick) is whole steps
+    o.world.fixed_dt = quantum; // the navigator's tick (cvc::sim_tick) is whole steps
 #if !defined(__EMSCRIPTEN__)
     const unsigned hw = std::thread::hardware_concurrency();
     o.world.threads = hw > 2 ? static_cast<int>(std::min(3u, hw - 2)) : 0;
@@ -661,7 +674,9 @@ struct SceneSwarm::impl {
     // The trainer's vehicle: the coef_mlp's normalized constants stay physical at its metric.
     cfg.veh.rr = ts.rr;
     cfg.veh.d_hat = ts.d_hat;
-    cfg.veh.dt = static_cast<float>(cvc::kSimTick); // the hosts' one tick, not the trainer's 0.06 s
+    // The hosts' one tick at the scene's rate (7/120 s at 120 Hz, 4/60 at 60), not the trainer's
+    // 0.06 s.
+    cfg.veh.dt = static_cast<float>(cvc::sim_tick(cvc::scene_clock(app, keys).fixed_dt()));
     cfg.veh.vmax = ts.vmax;
     cfg.freeze_sense = !r.fog;
     cfg.reach_tol = static_cast<float>(spec.reach);
@@ -780,7 +795,7 @@ struct SceneSwarm::impl {
     }
     if (world) {
       try {
-        plant.use(*world, "kinematic"); // off the old plant before its world goes
+        plant->use(*world, "kinematic"); // off the old plant before its world goes
       } catch (const std::exception &) {
       }
       *world = std::move(*nw);
@@ -788,13 +803,19 @@ struct SceneSwarm::impl {
       world = std::move(nw);
     }
     world->set_thread_pool(&app.computePool()); // a move clears it
+    // The plant's world on the clock's quantum now (the scene's rate may have moved).
+    const double q = clock().fixed_dt();
+    if (std::fabs(q - plant_quantum) > 1e-15) {
+      plant_quantum = q;
+      plant = std::make_unique<cvc::physics::plant_host>(plant_options(q));
+    }
     try {
-      plant.use(*world, building_req.plant);
+      plant->use(*world, building_req.plant);
     } catch (const std::exception &e) {
       std::fprintf(stderr, "nav_swarm: plant %s: %s; on the kinematic bicycle\n",
                    building_req.plant.c_str(), e.what());
       try {
-        plant.use(*world, "kinematic");
+        plant->use(*world, "kinematic");
       } catch (const std::exception &) {
       }
     }
@@ -997,7 +1018,7 @@ struct SceneSwarm::impl {
   void publish_build() {
     write(app, key("stats.agents"), world ? world->size() : 0);
     write(app, key("stats.planes"), world ? world->planes() : 0);
-    write(app, key("stats.driving"), plant.driving());
+    write(app, key("stats.driving"), plant->driving());
     write(app, key("stats.city"), city.name);
     write(app, key("stats.ready"), built ? 1 : 0);
     write(app, key("stats.building"), 0);
@@ -1021,7 +1042,7 @@ struct SceneSwarm::impl {
 
   void publish_status() {
     const int n = world ? world->size() : 0;
-    const std::string driving = plant.driving();
+    const std::string driving = plant->driving();
     char st[256];
     // "800 agents", or "60 vehicles · 6 convoys" with groups: (the drive's line).
     std::string noun = spec.noun;
