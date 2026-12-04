@@ -3513,6 +3513,53 @@ sched.thaw(pid);     // it runs from its next pick, with what came while it was 
 - A move refuses a frozen process (not ready), and the codec writes it as its status says (ready,
   paused or parked), not as frozen.
 
+### Families: snapshot, restore and moved-away pids (MC.6-MC.8)
+
+A running application's processes (SH17f) move together, so what they share stays shared:
+
+```cpp
+family_options opts;
+opts.key_roots = {mount_root + ".channels"}; // the messages waiting there travel with the family
+family_check check = sched.snapshot_family(pids, node, opts); // freeze them first
+if (!check.ok())
+  log(check.message); // "snapshot: pid 12 shares a list with pid 7 (global_env.acc[3])"
+
+// In the process it moves to: each member's environment built by the host, pids kept.
+family_restored back = target.restore_family(
+    node, [&](const process &p) { return restore_env{env_for(p), keep_for(p), context_for(p)}; },
+    family_pids::keep);
+for (int pid : back.pids)
+  target.thaw(pid); // restored frozen
+
+// Back in the source, once its copies are killed:
+sched.moved_away(pids, "sandbox:3", back.pid_map);
+app.exec_router().set_moved_away_forwarder([&](const directory_entry &e, const control_cmd &c) {
+  return forward_over_the_pipe(e.moved->place, e.moved->pid, c.what);
+});
+```
+
+**`can_snapshot`**
+- It refuses an unknown member, one being stepped, deep-data work, an async call in flight, and a
+  lock wait or hold.
+- It also refuses anything the isolation walk finds reached by a process outside the family, or by
+  a message waiting on another key.
+- A refusal names the member, the object's path and the outsider. Nothing is written.
+
+**`restore_family`**
+- `family_pids::keep` is refused, with nothing restored, if a pid is taken; otherwise the pid
+  source draws past the kept pids. `remap` returns the map, and parent links inside the family
+  follow.
+- The family's messages wait on their keys again before the members come back.
+- Each member's natives are bound in its own global scope. Every scope the walk made is
+  reconnected to its first member's natives.
+- With a context, watches pin at its root and are recorded in its registry.
+
+**Moved-away entries**
+- A moved-away directory entry stays until `exec_directory::forget_moved_away`, the copy's reap
+  included.
+- A program's `(kill pid)`, `(pause pid)` or `(resume pid)` for that pid from the same owner, and a
+  posted control, go to the forwarder: `#t` if it took the control, `#f` with none set.
+
 ---
 
 ## 10. Access Control Model
