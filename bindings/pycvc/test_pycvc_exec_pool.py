@@ -803,6 +803,24 @@ def test_s3by_ended_children_are_reaped():
         pool.close()
 
 
+def test_s3by_ended_children_are_reaped_as_the_batch_ends():
+    # The batch's last reap takes every ended child, whatever spawn entry is still queued beside it
+    # (the R3 skeptic's Y-1). At threads 0 each group is pumped once a round, in creation order: the
+    # program's first child A goes to spawn group 0 and ends there; its second, C, goes to group 1
+    # and places a grandchild in group 0, which was pumped already, so that entry is still queued
+    # (and counted live) there when the program, and the batch, end. A is reaped all the same: its
+    # ExecPool.info is None once run returns.
+    c = _lit('(spawn-isolated "(+ 2 2)")')
+    prog = f'(begin (set a (spawn-isolated {_lit("(+ 1 1)")})) (spawn-isolated {c}) (str a))'
+    app = pycvc.make_app()
+    pool = pycvc.ExecPool(app, threads=0, size=1, spawn_groups=2, prefix="y8pool")
+    try:
+        a = int(pool.run(prog))
+        assert pool.info(a) is None, pool.info(a)
+    finally:
+        pool.close()
+
+
 # --- S3b: isolated spawns (S3.md 4) ---
 # K's AR-6 (S3b.7), against S3b.5's spawn sets for pooled Execs: ExecPool.run is S3.md's "pooled
 # Exec.run" (row 20; Y's ExecPool.run(program), pooled Exec 0 through run_all's batch).
