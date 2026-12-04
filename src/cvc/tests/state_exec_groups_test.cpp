@@ -2914,6 +2914,19 @@ TEST(Groups, S3bI_AnOwnedCallerWithNoSetFallsBack) {
   EXPECT_EQ(e->owner, "s3bi-x");
 }
 
+// The same fallback in a routed group with a spawn context that gives no env: `args` is bound in
+// an env over the app's frozen builtins, as a spawn set's place() binds it (R3a F2).
+TEST(Groups, S3bI_AFallbackChildOfANoEnvContextGetsItsArgs) {
+  s2a_app w(0, 1000);
+  s2a_group gw(w.app, w.tree, "s3bi-n");
+  gw.ictx.spawn_context = [](const intrinsics_context &) { return spawn_setup{}; };
+  const std::string got = s3bi_run(gw, "(spawn-isolated \"args\" \"k\" 0 (list 1 2))");
+  const int child = std::stoi(got);
+  for (int i = 0; i < 100000 && !finished(gw.sched(), child); ++i)
+    gw.g().pump(steps_only(1000));
+  EXPECT_EQ(gw.outcome(child), "(1 2)");
+}
+
 // inspect of a pid the caller's scheduler lacks (S3-Q4, SI-3): an owned caller sees its owner's
 // process in another group as that group published it, then an ended child from its owner's set's
 // ring, with a published row's fields; another owner, and an unowned caller, see nil.
