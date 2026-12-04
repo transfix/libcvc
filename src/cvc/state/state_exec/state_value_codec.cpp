@@ -1494,12 +1494,25 @@ constexpr const char *kStepKindKeys[] = {"eval", "read", "data", "async"};
 namespace {
 // `natives`' native functions bound in `scope` where it binds none of that name, and its lock form
 // where the name is unbound, nil or another lock form (a decoded or stale one): a program's own
-// with-lock stays.
-void bind_natives_in(environment &scope, const environment &natives) {
+// with-lock stays. With `others` (the natives of the other members that reach `scope`), only the
+// names each of them binds alike (a native, a lock form): one member's natives (a provider the
+// others lack) don't reach another through a scope they share.
+void bind_natives_in(environment &scope, const environment &natives,
+                     std::span<const environment *const> others = {}) {
+  const auto everyone_has = [&](const auto &name, bool lock) {
+    for (const environment *o : others) {
+      const auto it = o->bindings.find(name);
+      if (it == o->bindings.end() || (lock ? !detail::lock_ops_of(it->second)
+                                           : !std::holds_alternative<native_fn>(it->second.v)))
+        return false;
+    }
+    return true;
+  };
   for (const auto &[name, v] : natives.bindings) {
     if (std::holds_alternative<native_fn>(v.v) && !scope.bindings.count(name)) {
-      scope.bindings.emplace(name, v);
-    } else if (detail::lock_ops_of(v)) {
+      if (everyone_has(name, false))
+        scope.bindings.emplace(name, v);
+    } else if (detail::lock_ops_of(v) && everyone_has(name, true)) {
       const auto it = scope.bindings.find(name);
       if (it == scope.bindings.end())
         scope.bindings.emplace(name, v);
@@ -1509,20 +1522,49 @@ void bind_natives_in(environment &scope, const environment &natives) {
   }
 }
 
-// rebind_natives' walk: each scope chain's outermost scope gets natives once, and extends what
-// they extend (the shared stdlib scope).
+// The natives of each member that reaches a scope, each once, in the order they reached it.
+using natives_list = std::vector<const environment *>;
+
+void add_natives(natives_list &list, const environment &natives) {
+  if (std::find(list.begin(), list.end(), &natives) == list.end())
+    list.push_back(&natives);
+}
+
+// Bind what every natives in `list` has (all of the first's, when it is alone).
+void bind_common_natives(environment &scope, const natives_list &list) {
+  if (!list.empty())
+    bind_natives_in(scope, *list.front(), std::span<const environment *const>(list).subspan(1));
+}
+
+// rebind_natives' walk: each scope chain's outermost scope is found once (chain), and then (apply)
+// gets the natives every member that reached it has, and extends what the first's extend (the
+// shared stdlib scope). A decoded copy of a frozen scope (the stdlib's, the builtins') is one
+// scope every member's chain ends at.
 class natives_rebinder {
 public:
   void chain(const environment_ptr &env, const environment_ptr &natives) {
-    // A chain that reaches a scope already rebound (its frames share the global scope, say) stops
-    // there: past it is the natives' own outer scope, which must not be rebound onto itself.
+    // A chain that reaches a scope already found (its frames share the global scope, say) stops
+    // there: past it, once applied, is the natives' own outer scope, which must not be rebound
+    // onto itself.
     environment *outermost = env.get();
-    while (outermost && outermost->outer && !done_.count(outermost))
+    while (outermost && outermost->outer && !found_.count(outermost))
       outermost = outermost->outer.get();
-    if (!natives || !outermost || outermost == natives.get() || !done_.insert(outermost).second)
+    if (!natives || !outermost || outermost == natives.get())
       return;
-    bind_natives_in(*outermost, *natives);
-    outermost->outer = natives->outer;
+    const auto [it, fresh] = found_.try_emplace(outermost);
+    if (fresh)
+      order_.push_back(outermost);
+    add_natives(it->second, *natives);
+  }
+
+  void apply() {
+    for (environment *scope : order_) {
+      const natives_list &list = found_.at(scope);
+      bind_common_natives(*scope, list);
+      scope->outer = list.front()->outer;
+    }
+    order_.clear();
+    found_.clear();
   }
 
   void frames(const std::vector<eval_frame> &stack, const environment_ptr &natives) {
@@ -1539,7 +1581,8 @@ public:
   }
 
 private:
-  std::unordered_set<const environment *> done_;
+  std::unordered_map<environment *, natives_list> found_;
+  std::vector<environment *> order_;
 };
 } // namespace
 
@@ -1549,6 +1592,7 @@ void rebind_natives(evaluator_state &st, const environment_ptr &natives) {
   natives_rebinder rebind;
   rebind.chain(st.global_env, natives);
   rebind.frames(st.stack, natives);
+  rebind.apply();
 }
 
 void rebind_natives(process &proc, const environment_ptr &natives) {
@@ -1556,6 +1600,7 @@ void rebind_natives(process &proc, const environment_ptr &natives) {
     return;
   natives_rebinder rebind;
   rebind.member(proc, natives);
+  rebind.apply();
 }
 
 void rebind_natives(std::span<const process_ptr> members, std::span<const environment_ptr> natives,
@@ -1567,9 +1612,20 @@ void rebind_natives(std::span<const process_ptr> members, std::span<const enviro
   // Each member's own global scope first: the environment a process ran with is its global scope
   // (create_state), so its natives were bound there, and a member whose natives are its own (an
   // intrinsics context of its own) gets them back there, not from a scope it shares with others.
-  for (std::size_t i = 0; i < members.size(); ++i)
-    if (const environment_ptr &n = natives_of(i); n && members[i] && members[i]->state.global_env)
-      bind_natives_in(*members[i]->state.global_env, *n);
+  // A global scope members share (they ran with one environment) gets what all their natives have.
+  std::unordered_map<environment *, natives_list> globals;
+  std::vector<environment *> global_order;
+  for (std::size_t i = 0; i < members.size(); ++i) {
+    const environment_ptr &n = natives_of(i);
+    if (!n || !members[i] || !members[i]->state.global_env)
+      continue;
+    const auto [it, fresh] = globals.try_emplace(members[i]->state.global_env.get());
+    if (fresh)
+      global_order.push_back(it->first);
+    add_natives(it->second, *n);
+  }
+  for (environment *g : global_order)
+    bind_common_natives(*g, globals.at(g));
   natives_rebinder rebind;
   for (std::size_t i = 0; i < members.size(); ++i)
     if (members[i])
@@ -1578,6 +1634,7 @@ void rebind_natives(std::span<const process_ptr> members, std::span<const enviro
   // sent): its chain extends the natives of the member that first reached it.
   for (const decoded_scope &s : scopes)
     rebind.chain(s.env, natives_of(s.member));
+  rebind.apply();
 }
 
 bool detail::keep_park(process &p, bool frame_waits) {
@@ -1629,9 +1686,14 @@ void encode_process(cvc::state &node, const process &proc) {
 }
 
 void encode_family(cvc::state &node, std::span<const process *const> members,
-                   std::span<const family_messages> pending) {
+                   std::span<const family_messages> pending,
+                   std::span<const std::size_t> contexts) {
   for (const process *p : members)
     refuse_holder(*p);
+  // Written into a node that holds an earlier snapshot, the tables would mix (a retry's members
+  // after the first try's, new scope references into old entries).
+  if (node.numChildren() > 0)
+    throw std::invalid_argument("encode_family: the node is not empty");
   set_type(node, "family");
   // One walk for the whole family: what members share (a fork family's scopes and values, a list
   // one sent another) stays shared, and so does what a pending message shares with a member.
@@ -1642,6 +1704,8 @@ void encode_family(cvc::state &node, std::span<const process *const> members,
     w.set_subject("snapshot: process " + std::to_string(p->pid));
     cvc::state &entry = processes.push_back();
     entry("pid").value(std::to_string(p->pid));
+    if (const std::size_t i = processes.size() - 1; i < contexts.size())
+      entry("context").value(std::to_string(contexts[i]));
     encode_process_impl(w, entry, *p);
   }
   w.set_subject("snapshot: a pending message");
@@ -1669,9 +1733,13 @@ decoded_family decode_family(cvc::state &node, exec_context *ctx) {
       const std::string pid = child_text(entry, "pid");
       proc->pid = pid.empty() ? -1 : static_cast<int>(std::strtol(pid.c_str(), nullptr, 10));
       out.members.push_back(std::move(proc));
+      const std::string group = child_text(entry, "context");
+      const std::size_t g = group.empty() ? i : std::strtoul(group.c_str(), nullptr, 10);
+      out.contexts.push_back(g < processes.size() ? g : i);
     }
   }
   if (has_child(node, "pending")) {
+    r.set_member(0); // a scope only a pending message reaches takes the first member's natives
     state_list keys(node("pending"));
     for (std::size_t i = 0; i < keys.size(); ++i) {
       cvc::state &entry = keys.at(i);

@@ -345,7 +345,8 @@ struct directory_entry {
 };
 
 /// The pid directory (td 4.5, S2-Q8): the group each process of the app is in, from its creation
-/// until its reap, with its owner. 64 shards, each a mutex and a map. Any thread.
+/// until its reap, with its owner; Stage M (MC.8): or where a process that left the app went, until
+/// the host forgets it. 64 shards, each a mutex and a map. Any thread.
 class exec_directory {
 public:
   exec_directory();
@@ -370,6 +371,9 @@ public:
   /// Stage M (MC.8): drop a moved-away entry, once the host knows its family ended there. Nothing
   /// for an entry that did not move away.
   void forget_moved_away(int pid) noexcept;
+  /// Stage M (MC.8): drop every entry that moved away to `place` (its family ended there, or the
+  /// place itself did: a sandbox process that crashed). Returns how many.
+  std::size_t forget_moved_away_to(const std::string &place) noexcept;
   std::optional<directory_entry> find(int pid) const;
   /// The groups with a process of `owner` (each once, by group id): pool.kill_owner's targets.
   std::vector<group_ref> groups_of(const std::string &owner) const;
@@ -437,7 +441,11 @@ public:
   /// the host's way to the place it went (SH17 4.4: the shell's pipe to the sandbox process). It
   /// returns whether it took the command. Called on the thread that applies the control (a
   /// program's (kill pid) through control_as, a posted command, exec_router::post_control), with no
-  /// lock held; it must not block for long or post to the calling scheduler. Unset: refused.
+  /// lock held, on several threads at once, and possibly once more on another thread after
+  /// set_moved_away_forwarder(nullptr) returns there; it must not block for long, post to the
+  /// calling scheduler, or call the command's done (its caller does). Only a kill, pause, resume,
+  /// signal or set_priority reaches it: a query (its function runs here), a move or a kill_owner
+  /// for a moved-away pid is refused. Unset: refused.
   using moved_away_forwarder = std::function<bool(const directory_entry &, const control_cmd &)>;
   void set_moved_away_forwarder(moved_away_forwarder f);
   /// The forwarder's answer for `entry` (which moved away), or false with none set.

@@ -162,10 +162,13 @@ struct family_options {
 struct family_check {
   /// none; unknown, current, reap_marked, data_work, async_call, lock_wait, holder (S3a's single
   /// checks); shared (the isolation walk: any verdict but isolated).
+  /// not_movable: the codec refused a value as snapshot_family wrote it (a closure generator).
   move_refusal what = move_refusal::none;
   int pid = -1;        ///< the member refused
   int outsider = -1;   ///< shared: the process outside the family that reaches it, if one does
   std::string message; ///< "snapshot: pid 12 has an async call in flight"; "" when none
+  /// snapshot_family: how many waiting messages it wrote, by key (take_pending_messages).
+  std::unordered_map<std::string, std::size_t> carried;
   bool ok() const noexcept { return what == move_refusal::none; }
 };
 
@@ -667,16 +670,16 @@ public:
   int restore(process_ptr proc);
   /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid.
   bool snapshot(int pid, cvc::state &node) const;
-  /// Restore a snapshot() (decode_process, rebind_natives with `natives`, then
-  /// restore(process_ptr)). Pass the environment the process ran with (execute_options::env) or
-  /// null for none. Returns the new pid.
+  /// Restore a snapshot(): restore_with(node, env_for) with an env_for that returns `natives`
+  /// alone (rebind_natives over every decoded scope, not only the frames'). Pass the environment
+  /// the process ran with (execute_options::env) or null for none. Returns the new pid.
   int restore(cvc::state &node, environment_ptr natives = nullptr);
   /// Stage M (MC.7): restore() with the process's environment built by its host. `env_for` is
   /// called once, with the process as decoded; its natives are bound again for every closure the
   /// snapshot held (rebind_natives over the decoded scopes), its keep_alive becomes the process's,
   /// and with a context each restored watch is pinned at the context's root and recorded in its
   /// watch registry, as state-watch does. Returns the new pid.
-  int restore(cvc::state &node, const restore_env_fn &env_for);
+  int restore_with(cvc::state &node, const restore_env_fn &env_for);
 
   // --- Families (Stage M, MC.6-MC.8; docs/roadmap/ARIADNE_SHELL_SH17.md 4.14) ---
 
@@ -689,27 +692,46 @@ public:
   /// outsiders' values. Anything a member holds that an outsider reaches refuses it, naming both.
   /// Between steps, on the scheduler's thread.
   family_check can_snapshot(std::span<const int> pids, const family_options &opts = {}) const;
-  /// can_snapshot, then encode_family at `node`: the members, in `pids`' order, and the messages
-  /// waiting on their keys. `node` is untouched when the check refuses.
+  /// can_snapshot, then encode_family at `node`, which must be empty (std::invalid_argument
+  /// otherwise, once the check passed): the members, in `pids`'
+  /// order; which of them shared a context (one keep_alive, a fork family, or one global scope:
+  /// restore_family builds one environment for each such group); and the messages waiting on
+  /// their keys (counted in `carried`). `node` is untouched when the check refuses; when the codec
+  /// refuses a value (not_movable: a closure generator), it holds what was written before it.
   family_check snapshot_family(std::span<const int> pids, cvc::state &node,
                                const family_options &opts = {}) const;
   /// Restore a family snapshot_family wrote, frozen (freeze): thaw each member to let it run.
-  /// `env_for` builds each member's environment, as restore(node, env_for) does. With
-  /// family_pids::keep each keeps its pid: refused, with nothing restored, if a process here (or,
-  /// with a router, anywhere in the app) has one of them; the pid source then draws past them.
-  /// With remap each gets a new pid, and parent links inside the family follow. The messages that
-  /// waited on the family's keys wait here again (a receiver here takes them as a send would)
-  /// before the members are restored, so a restored receiver takes the first.
+  /// `env_for` builds the environment of each group of members that shared a context, called once
+  /// per group with its first member as decoded, its pid already the one it gets here; the group's
+  /// members share it (its natives, keep_alive and context), as restore_with(node, env_for) uses
+  /// one. With family_pids::keep each keeps its pid: refused, with nothing restored, if a pid is 0
+  /// or less, or a process here (or, with a router, anywhere in the app) has one of them; the pid
+  /// source then draws past them. With remap each gets a new pid: a parent link inside the family
+  /// follows, one outside it becomes -1. The messages that waited on the family's keys wait here
+  /// again (a receiver here takes them as a send would; a key homed in another group gets them
+  /// there) before the members are restored, so a restored receiver takes the first. A chrooted
+  /// member with watches and no watch root to pin them under refuses the family, with nothing
+  /// restored.
   family_restored restore_family(cvc::state &node, const restore_env_fn &env_for,
                                  family_pids pids = family_pids::keep);
-  /// Drop the messages waiting on every key under `key_roots`, as a family's host does once the
-  /// family moved on with them. Returns how many were dropped.
-  std::size_t drop_pending_messages(std::span<const std::string> key_roots);
+  /// Once the family moved on: take the messages waiting on every key under `key_roots` out of
+  /// their queues. The first `carried[key]` of each (snapshot_family wrote them: its
+  /// family_check::carried) are dropped; the rest, sent since the snapshot, are returned, oldest
+  /// first per key, for the host to send on to where the family went. A message that a frozen
+  /// copy here took since the snapshot (frozen receivers still take deliveries) is in no queue:
+  /// the host holds or forwards sends under the family's keys from the snapshot until it switches
+  /// their route (SH17 4.14). Scheduler thread.
+  std::vector<family_messages>
+  take_pending_messages(std::span<const std::string> key_roots,
+                        const std::unordered_map<std::string, std::size_t> &carried);
   /// Stage M (MC.8): the family `pids` moved to `place` (the host's name for where they went:
-  /// SH17f's sandbox process), and the host killed its copies here. Each pid's directory entry
-  /// says "moved to <place>, pid <n>" (n from `pid_map`, else the pid itself) until the host
-  /// forgets it (exec_directory::forget_moved_away, once the family ended there); the reap of the
-  /// copy here leaves it. A control for such a pid goes to the router's forwarder
+  /// SH17f's sandbox process), and the host killed its copies here (call it before they are
+  /// reaped). Each pid's directory entry says "moved to <place>, pid <n>" (n from `pid_map`, else
+  /// the pid itself) until the host forgets it (exec_directory::forget_moved_away, or
+  /// forget_moved_away_to(place) once the family ended there); the reap of the copy here leaves
+  /// it. Only an entry that names this scheduler's group is written: a pid that is not this
+  /// scheduler's, already moved, or reaped is skipped. A kill, pause, resume, signal or
+  /// set_priority for such a pid goes to the router's forwarder
   /// (exec_router::set_moved_away_forwarder). Needs the app's router (set_router): returns how
   /// many entries were written, 0 without one.
   std::size_t moved_away(std::span<const int> pids, const std::string &place,
@@ -1217,6 +1239,9 @@ private:
   // restore()'s body for one decoded process at `pid` (drawn, or kept by restore_family, which
   // inserts it at its place: `ordered`), parked again or ready, with its watches pinned.
   process &restore_at(process_ptr proc, int pid, bool ordered, intrinsics_context *ctx);
+  // restore_family's waiting message on a key homed in another group: sent there as a copy
+  // (exec_router.cpp, beside copy_envelope).
+  void send_routed_copy(group_ref home, const std::string &key, const value_t &msg);
   void poll_watches();
   void check_limits(process &proc);
   void check_limits(process &proc, clock::time_point now);

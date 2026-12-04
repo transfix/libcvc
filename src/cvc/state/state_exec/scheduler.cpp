@@ -1495,10 +1495,10 @@ bool scheduler::kill(int pid) {
 
 int scheduler::restore(process_ptr proc) {
   verify_pump_owner(*this, "scheduler::restore");
-  return restore_with(std::move(proc), nullptr);
+  return restore_in(std::move(proc), nullptr);
 }
 
-int scheduler::restore_with(process_ptr proc, intrinsics_context *ctx) {
+int scheduler::restore_in(process_ptr proc, intrinsics_context *ctx) {
   // A stack that holds a lock (a lock_body with its hold, or a lock_enter woken with a grant)
   // can't be restored: no snapshot makes one, and its hold is no restored process's (protocol
   // 5.11; LW-12).
@@ -1593,21 +1593,22 @@ bool scheduler::snapshot(int pid, cvc::state &node) const {
 }
 
 int scheduler::restore(cvc::state &node, environment_ptr natives) {
-  return restore(node,
-                 [&natives](const process &) { return restore_env{natives, nullptr, nullptr}; });
+  return restore_with(
+      node, [&natives](const process &) { return restore_env{natives, nullptr, nullptr}; });
 }
 
-int scheduler::restore(cvc::state &node, const restore_env_fn &env_for) {
+int scheduler::restore_with(cvc::state &node, const restore_env_fn &env_for) {
   verify_pump_owner(*this, "scheduler::restore");
   // The decode tracks class scopes in its evaluation context's registry.
   std::vector<decoded_scope> scopes;
   process_ptr proc = decode_process(node, &evaluator_.context(), &scopes);
+  proc->pid = next_pid_; // what env_for sees is the process as it will be (restore_in draws it)
   restore_env env = env_for ? env_for(*proc) : restore_env{};
   rebind_natives(std::span<const process_ptr>(&proc, 1),
                  std::span<const environment_ptr>(&env.env, 1), scopes);
   if (env.keep_alive)
     proc->keep_alive = std::move(env.keep_alive);
-  return restore_with(std::move(proc), env.context);
+  return restore_in(std::move(proc), env.context);
 }
 
 int scheduler::fork(int pid) {

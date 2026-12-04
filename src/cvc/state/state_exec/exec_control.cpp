@@ -63,6 +63,17 @@ bool exec_directory::move_away(int pid, const std::string &place, int new_pid) {
   return true;
 }
 
+std::size_t exec_directory::forget_moved_away_to(const std::string &place) noexcept {
+  std::size_t forgotten = 0;
+  for (std::size_t i = 0; i < kDirectoryShards; ++i) {
+    shard &s = shards_[i];
+    std::lock_guard<std::mutex> lock(s.mu);
+    forgotten += std::erase_if(
+        s.entries, [&](const auto &e) { return e.second.moved && e.second.moved->place == place; });
+  }
+  return forgotten;
+}
+
 void exec_directory::forget_moved_away(int pid) noexcept {
   shard &s = shards_[shard_of(pid)];
   std::lock_guard<std::mutex> lock(s.mu);
@@ -196,9 +207,11 @@ bool exec_router::post_control(int pid, control_cmd cmd) {
   // The directory's mutex is a leaf: the entry is copied out before anything is posted.
   if (const std::optional<directory_entry> e = directory_.find(pid); e && e->moved) {
     // Stage M (MC.8): a pid that moved away is the forwarder's, its done with the answer.
+    // Its done is called once when the forwarder took it (on this thread, now), never when not:
+    // post_control's contract.
     const bool taken = forward_moved_away(*e, cmd);
-    if (cmd.done && cmd.what != control_cmd::kind::query)
-      cmd.done(taken);
+    if (taken && cmd.done && cmd.what != control_cmd::kind::query)
+      cmd.done(true);
     return taken;
   }
   return post_to_directory(directory_, pid, cmd);
@@ -221,7 +234,13 @@ bool exec_router::forward_moved_away(const directory_entry &entry, const control
     std::lock_guard<std::mutex> lock(stage3_mu_);
     f = moved_away_;
   }
-  return f && entry.moved && (*f)(entry, cmd); // called with no lock held
+  // Only what means something to a process elsewhere: not a query (its function must run here),
+  // a move or a kill_owner.
+  using kind = control_cmd::kind;
+  const bool forwardable = cmd.what == kind::kill || cmd.what == kind::pause ||
+                           cmd.what == kind::resume || cmd.what == kind::signal ||
+                           cmd.what == kind::set_priority;
+  return forwardable && f && entry.moved && (*f)(entry, cmd); // called with no lock held
 }
 
 std::optional<published_process> exec_router::info(int pid) const {
@@ -242,6 +261,15 @@ bool async_scheduler::control_as(const std::string &caller_owner, int pid, contr
   // The local half (scheduler_base's default, read from the table rather than a process_info): a
   // caller with an owner reaches only its owner's processes; one without, every process.
   if (const process *p = procs_.find(pid)) {
+    // Stage M (MC.8): the copy left here of a family that moved away (killed, not yet reaped) is
+    // not the process: a control from its owner goes where it went.
+    if (is_finished(p->status) && router_ && !caller_owner.empty())
+      if (const std::optional<directory_entry> e = router_->directory().find(pid);
+          e && e->moved && e->owner == caller_owner) {
+        control_cmd cmd;
+        cmd.what = what;
+        return router_->forward_moved_away(*e, cmd);
+      }
     if (!caller_owner.empty() && p->owner != caller_owner)
       return false;
     if (what == control_cmd::kind::kill)
