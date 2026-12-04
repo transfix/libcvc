@@ -14,6 +14,13 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   project(cvc-cli LANGUAGES CXX)
   set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  if(MSVC)
+    # The libcvc tree's top-level CMakeLists.txt sets these for every target; built alone (the
+    # cvc-cli recipe's build.ps1), this project must too. Without _USE_MATH_DEFINES, <cmath> has no
+    # M_PI and main.cpp does not compile (publish-cvcpkg's first Windows cvc-cli build, C2065).
+    add_compile_definitions(_USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS
+                            _CRT_NONSTDC_NO_DEPRECATE _WIN32_WINNT=0x0601)
+  endif()
   find_package(cvc CONFIG REQUIRED)
 else()
   # In-tree: re-import the Boost targets cvc links PUBLIC so its transitive link
