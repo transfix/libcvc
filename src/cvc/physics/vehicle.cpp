@@ -88,6 +88,11 @@ vehicle_desc vehicle_desc::humvee() {
   // 0.86 m over it.
   d.cabin_half_extents = {1.56, 0.95, 0.205};
   d.cabin_center = {-0.60, 0.0, 0.655};
+  // [model] Under the box (0.45 m below the origin) down to 0.63 m below it: 0.39 m over level
+  // ground at rest (the [AMG] ground clearance is 16 in, 0.41 m), between the bumpers and inside
+  // the wheels.
+  d.underbody_half_extents = {2.30, 0.80, 0.09};
+  d.underbody_center = {0.0, 0.0, -0.54};
   d.mass = 2676.0; // [AMG] curb weight; the GVW is 4672 kg (1996 kg payload)
   axle_desc a;
   a.half_track = 0.91; // [AMG] 1.82 m track
@@ -303,6 +308,11 @@ void validate(const vehicle_desc &d, const char *op = "add_vehicle") {
   need(finite(d.cabin_center) && ((cab.x == 0.0 && cab.y == 0.0 && cab.z == 0.0) ||
                                   (positive(cab.x) && positive(cab.y) && positive(cab.z))),
        "the cabin's half extents must be all 0 (none) or finite and > 0, its centre finite");
+  const vec3 &under = d.underbody_half_extents;
+  need(finite(d.underbody_center) &&
+           ((under.x == 0.0 && under.y == 0.0 && under.z == 0.0) ||
+            (positive(under.x) && positive(under.y) && positive(under.z))),
+       "the underbody's half extents must be all 0 (none) or finite and > 0, its centre finite");
   need(positive(d.mass), "mass must be finite and > 0");
   need(!d.axles.empty(), "a vehicle needs at least one axle");
   bool steered = false, driven = false;
@@ -408,6 +418,10 @@ std::string fixed_change(const vehicle_desc &a, const vehicle_desc &b) {
     return "cabin_half_extents";
   if (!same(a.cabin_center, b.cabin_center))
     return "cabin_center";
+  if (!same(a.underbody_half_extents, b.underbody_half_extents))
+    return "underbody_half_extents";
+  if (!same(a.underbody_center, b.underbody_center))
+    return "underbody_center";
   if (a.mass != b.mass)
     return "mass";
   if (a.axles.size() != b.axles.size())

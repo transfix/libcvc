@@ -1072,8 +1072,10 @@ public:
     // CalculateInertia gives the box alone): it changes what the chassis collides with, not how
     // the vehicle handles.
     JPH::RefConst<JPH::Shape> chassis_shape = shape.Get();
-    const vec3 &cab = d.cabin_half_extents;
-    const bool cabin = cab.x > 0.0 && cab.y > 0.0 && cab.z > 0.0;
+    const vec3 &cab = d.cabin_half_extents, &under = d.underbody_half_extents;
+    const bool has_cabin = cab.x > 0.0 && cab.y > 0.0 && cab.z > 0.0;
+    const bool has_under = under.x > 0.0 && under.y > 0.0 && under.z > 0.0;
+    const bool cabin = has_cabin || has_under; // an outline beyond the box: a compound
     JPH::MassProperties mass;
     if (cabin) {
       mass = shape.Get()->GetMassProperties();
@@ -1082,10 +1084,18 @@ public:
       const JPH::Vec3 ch = to_jolt(cab);
       JPH::Ref<JPH::StaticCompoundShapeSettings> outline = new JPH::StaticCompoundShapeSettings;
       outline->AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), box);
-      outline->AddShape(
-          to_jolt(d.cabin_center), JPH::Quat::sIdentity(),
-          new JPH::BoxShapeSettings(ch, std::min(JPH::cDefaultConvexRadius, 0.5f * ch.ReduceMin()),
-                                    _mats.at(0).GetPtr()));
+      if (has_cabin)
+        outline->AddShape(to_jolt(d.cabin_center), JPH::Quat::sIdentity(),
+                          new JPH::BoxShapeSettings(
+                              ch, std::min(JPH::cDefaultConvexRadius, 0.5f * ch.ReduceMin()),
+                              _mats.at(0).GetPtr()));
+      if (has_under) { // the underbody (vehicle_desc::underbody_half_extents), as the cabin
+        const JPH::Vec3 uh = to_jolt(under);
+        outline->AddShape(to_jolt(d.underbody_center), JPH::Quat::sIdentity(),
+                          new JPH::BoxShapeSettings(
+                              uh, std::min(JPH::cDefaultConvexRadius, 0.5f * uh.ReduceMin()),
+                              _mats.at(0).GetPtr()));
+      }
       const JPH::ShapeSettings::ShapeResult compound = outline->Create();
       if (compound.HasError())
         throw std::invalid_argument(jolt_error(compound, "vehicle chassis and cabin"));
@@ -1107,6 +1117,9 @@ public:
     }
     bcs.mLinearDamping = 0.0f; // its resistance is the vehicle model's
     bcs.mAngularDamping = 0.05f;
+    // Swept against what it meets, so two vehicles closing fast stop on each other's outlines
+    // rather than a step carrying one deep into (or through) the other.
+    bcs.mMotionQuality = JPH::EMotionQuality::LinearCast;
     JPH::BodyInterface &bi = _ps->GetBodyInterface();
     const JPH::BodyID id = bi.CreateAndAddBody(bcs, JPH::EActivation::Activate);
     if (id.IsInvalid())

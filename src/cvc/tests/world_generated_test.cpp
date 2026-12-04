@@ -75,13 +75,16 @@ TEST(WorldGenerated, DeterministicAndTerrainIsTheRelief) {
   EXPECT_EQ(a.building_count, b.building_count);
   for (std::size_t i = 0; i < a.terrain->const_points().size(); i += 97)
     EXPECT_EQ(a.terrain->const_points()[i][2], b.terrain->const_points()[i][2]);
-  // The mesh samples are the model's relief, and height() is the mesh.
+  // The mesh samples are the model's relief, and height() is the mesh; away from the roads, whose
+  // beds stand raised under their surface and ease back to it over a shoulder.
   const terrain_source &hf = a.model->terrain();
   for (double x : {-150.0, -37.5, 0.0, 62.5, 150.0})
     for (double y : {-125.0, 0.0, 100.0}) {
       const double step = 400.0 / 128.0;
       const double sx = std::round((x + 200.0) / step) * step - 200.0;
       const double sy = std::round((y + 200.0) / step) * step - 200.0;
+      if (a.streets.on_or_near_road(sx, sy, 3.0 * step))
+        continue;
       EXPECT_NEAR(a.height(sx, sy), hf.sample(sx, sy), 1e-3) << sx << "," << sy;
     }
 }
@@ -133,7 +136,7 @@ TEST(WorldGenerated, BuildingsAreBuildingSized) {
     if (above > 1.0)
       tops.push_back(above);
   }
-  EXPECT_LE(tallest, 95.0);
+  EXPECT_LE(tallest, 100.0); // a tower, measured from the ground falling away under its corners
   EXPECT_GT(tallest, 6.0);
   EXPECT_GE(lowest, p.water_level_m + 0.5 - 1e-6); // the base, half a metre into dry ground
   // Most roofs are low: the median top over the ground is a few storeys.
@@ -1482,9 +1485,6 @@ TEST(WorldGenerated, NoWaterlineSliversOnTheTerrainMesh) {
   const int N = t.rows();
   ASSERT_EQ(t.dx(), 5.0);
   auto h = [&](int r, int c) { return double(t.height_at(r, c)); };
-  auto at = [&](double x, double y) {
-    return h(int(std::lround((y - t.y0()) / t.dy())), int(std::lround((x - t.x0()) / t.dx())));
-  };
   const double level = p.water_level_m;
   int thin = 0;
   for (int r = 1; r < N - 1; ++r)
@@ -1496,18 +1496,33 @@ TEST(WorldGenerated, NoWaterlineSliversOnTheTerrainMesh) {
           (h(r - 1, c) < level && h(r + 1, c) < level))
         ++thin;
     }
-  std::printf("[world] %zu waterline slivers lowered; (565, 555) at %.2f, (565, 560) at %.2f\n",
-              w.waterline_slivers, at(565.0, 555.0), at(565.0, 560.0));
+  std::printf("[world] %zu waterline slivers lowered\n", w.waterline_slivers);
   EXPECT_EQ(thin, 0);
   EXPECT_GT(w.waterline_slivers, 0u);
-  EXPECT_LT(at(565.0, 555.0), level);
-  EXPECT_LT(at(565.0, 560.0), level);
-  EXPECT_LT(w.water.sample(w.water.ground, 565.0, 557.5), level) << "the shore grid is the mesh's";
 
+  // With waterline_sliver_m 0 they are kept: the same world's thin dry samples, each lowered under
+  // the water in the world above, and its shore grid (the mesh's) under the water there too.
+  const double sliver = p.waterline_sliver_m;
   p.waterline_sliver_m = 0.0;
   const generated_world kept = generate_world(app, p);
   EXPECT_EQ(kept.waterline_slivers, 0u);
-  EXPECT_GT(kept.terrain->height_at(int(std::lround((555.0 - t.y0()) / t.dy())),
-                                    int(std::lround((565.0 - t.x0()) / t.dx()))),
-            level);
+  const cvc::height_field &k = *kept.terrain;
+  auto hk = [&](int r, int c) { return double(k.height_at(r, c)); };
+  int kept_thin = 0;
+  for (int r = 1; r < N - 1; ++r)
+    for (int c = 1; c < N - 1; ++c) {
+      const double z = hk(r, c);
+      if (z < level || z >= level + sliver)
+        continue;
+      if (!((hk(r, c - 1) < level && hk(r, c + 1) < level) ||
+            (hk(r - 1, c) < level && hk(r + 1, c) < level)))
+        continue;
+      ++kept_thin;
+      const double x = t.x0() + c * t.dx(), y = t.y0() + r * t.dy();
+      EXPECT_LT(h(r, c), level) << x << "," << y << " lowered";
+      EXPECT_LT(w.water.sample(w.water.ground, x, y), level)
+          << x << "," << y << ": the shore grid is the mesh's";
+    }
+  std::printf("[world] %d slivers kept with waterline_sliver_m 0\n", kept_thin);
+  EXPECT_GT(kept_thin, 0);
 }

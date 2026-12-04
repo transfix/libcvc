@@ -828,7 +828,8 @@ std::vector<entity_draw_info> world_entities(const ari::WorldVehicles &v,
     } else {
       const ph::vehicle_desc desc = ari::vehicle_desc_of(*a, e.spec.mass, e.spec.max_speed);
       d.shape = vehicle_shape_of(desc);
-      d.base_z = -ari::stand_height(desc);
+      // As its own node's (vehicle_view): fixed where its wheels put the ground at rest.
+      d.base_z = e.posed ? -ari::stand_height(desc) : -ari::ride_height(desc, e.plant);
     }
     d.position = {e.x, e.y, e.z};
     d.has_position = true;

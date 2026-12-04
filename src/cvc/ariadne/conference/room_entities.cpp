@@ -277,8 +277,10 @@ std::vector<room_entity> room_entities_of(const WorldVehicles &vehicles) {
         const physics::vehicle_desc d = vehicle_desc_of(a, info.spec.mass, info.spec.max_speed);
         e.size = {2.0 * d.half_extents.x, 2.0 * d.half_extents.y, 2.0 * d.half_extents.z};
         e.wheels = {d.wheelbase(), d.track(), d.axles.empty() ? 0.0 : d.axles.front().wheel_radius};
-        if (info.posed) // placed by an outside simulation: its model hangs its stand height below
-          e.base_z = -stand_height(d);
+        // Its model's base fixed under its chassis where its wheels put the ground at rest, not
+        // the ground under it now (a crest, a bounce); one placed by an outside simulation hangs
+        // its stand height below.
+        e.base_z = info.posed ? -stand_height(d) : -ride_height(d, info.plant);
         if (vehicle_plant_floats(info.plant)) {
           // A boat's model spans its overall length, its keel on its hull's bottom (hull-body z),
           // as the boat node and a scene's own entity view fit it: not the ground (the bed) under

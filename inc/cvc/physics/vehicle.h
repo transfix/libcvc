@@ -203,6 +203,11 @@ struct vehicle_desc {
   // wading and the navigator's footprint see the box alone.
   vec3 cabin_half_extents{0.0, 0.0, 0.0};
   vec3 cabin_center{0.0, 0.0, 0.0};
+  // An underbody under the chassis box, down to the vehicle's ground clearance: a third box it
+  // collides with, as the cabin is (zero half extents: none), so another vehicle's bumper meets it
+  // rather than running in under the box and rolling it. Only the collision shape, as the cabin's.
+  vec3 underbody_half_extents{0.0, 0.0, 0.0};
+  vec3 underbody_center{0.0, 0.0, 0.0};
   double mass = 2000.0; // kg, the whole vehicle
   std::vector<axle_desc> axles;
 

@@ -612,6 +612,22 @@ double stand_height(const ph::vehicle_desc &d) {
   return d.half_extents.z + (d.axles.empty() ? 0.4 : d.axles.front().wheel_radius);
 }
 
+double ride_height(const ph::vehicle_desc &d, const std::string &plant) {
+  if (plant != "jolt" || d.axles.empty())
+    return stand_height(d);
+  // Each wheel's spring settles its static deflection g / (2 pi f)^2 from full droop (the
+  // suspension's natural frequency is its rate over the mass it carries), within its travel.
+  constexpr double kG = 9.81, kTwoPi = 6.283185307179586;
+  double h = 0.0;
+  for (const ph::axle_desc &a : d.axles) {
+    const double w = kTwoPi * a.suspension_frequency;
+    const double sag = w > 0.0 ? kG / (w * w) : 0.0;
+    const double length = std::clamp(a.suspension_max - sag, a.suspension_min, a.suspension_max);
+    h += -a.z + length + a.wheel_radius;
+  }
+  return h / static_cast<double>(d.axles.size());
+}
+
 ph::vehicle_desc vehicle_desc_of(const vehicle_archetype &a, double mass, double max_speed) {
   if (vehicle_plant_floats(a.plant))
     return boat_stand_in(boat_desc_of(a, mass, max_speed));
@@ -3354,15 +3370,10 @@ struct WorldVehicles::impl {
           w.steer = js.steer;
           w.spin = std::remainder(js.rotation, 2.0 * kPi); // its own, slip and all
           w.down = js.contact;
-          if (js.contact) {
-            const ph::vec3 l = local(
-                {js.contact_point.x, js.contact_point.y, js.contact_point.z + ax.wheel_radius});
-            w.x = l.x;
-            w.y = l.y;
-            w.z = l.z;
-          } else {
-            w.z = ax.z - ax.suspension_max;
-          }
+          // At its hub, where its suspension holds it (straight down from its attachment, as
+          // Jolt places it): not its contact plus its radius straight up, which on a slope or a
+          // tilted chassis is neither under nor over the hub.
+          w.z = ax.z - (js.suspension_length > 0.0 ? js.suspension_length : ax.suspension_max);
         } else {
           w.z = local({at.x, at.y, ground_height(at.x, at.y) + ax.wheel_radius}).z;
         }

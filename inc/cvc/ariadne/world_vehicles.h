@@ -108,6 +108,11 @@ physics::vehicle_desc vehicle_desc_of(const vehicle_archetype &a, double mass = 
 // whose pose gives no z stand, and how far below a `pose` entity's chassis its drawn model's base
 // hangs.
 double stand_height(const physics::vehicle_desc &d);
+// How far its chassis's centre rides over level ground at rest on `plant`: on Jolt, each wheel's
+// spring settled under its share of the weight (the suspension's max length less g / (2 pi f)^2,
+// within its travel, below the attachment, plus the wheel's radius; the axles' mean); on any other
+// plant, stand_height. Where a fitted model's base goes under its chassis.
+double ride_height(const physics::vehicle_desc &d, const std::string &plant);
 // A boat archetype's boat (dynamicboat): its preset (launch, jonboat) with the archetype's mass and
 // max_speed overrides, then a spawn's, held to its ranges. Throws std::invalid_argument for a
 // preset that is not a boat's.
