@@ -4673,10 +4673,10 @@ TEST(SpawnSet, RefusalsLeaveNothingWritten) {
 }
 
 // The ended ring: the last 1024 ended children's rows, whatever ended them. 1100 children run to
-// their end leave the last 1024 to end (status, owner, steps); a child killed and a spawn entry refused at
-// its apply (the owner's gate closed after the post) are rows ended killed, the refused one with
-// no directory entry left and the gate left. spawned runs once per child created, never for the
-// refused entry; the request's own on_end runs once per child, after the ring.
+// their end leave the last 1024 to end (status, owner, steps); a child killed and a spawn entry
+// refused at its apply (the owner's gate closed after the post) are rows ended killed, the refused
+// one with no directory entry left and the gate left. spawned runs once per child created, never
+// for the refused entry; the request's own on_end runs once per child, after the ring.
 TEST(SpawnSet, TheEndedRingKeepsTheLast1024) {
   cvc::app app;
   ss_pool(app, 0);
