@@ -2108,7 +2108,7 @@ TEST(ParkedRestore, AReceiverWaitsAgainOnTheSyncScheduler) {
   execute_options opts;
   opts.env = host(from, from_ctx);
   const int pid = from.execute(std::string(kReceiver), opts);
-  from.run();
+  from.run(100000); // bounded: unbounded, a run waits for a receiver nothing can wake
   ASSERT_EQ(from.get_process_info(pid)->status, process_status::waiting);
   cvc::state &node = tree("snap");
   ASSERT_TRUE(from.snapshot(pid, node));
@@ -2117,11 +2117,11 @@ TEST(ParkedRestore, AReceiverWaitsAgainOnTheSyncScheduler) {
   intrinsics_context to_ctx;
   const environment_ptr env = host(to, to_ctx);
   const int back = to.restore(node, env);
-  to.run();
+  to.run(100000);
   ASSERT_TRUE(to.get_process_info(back));
   EXPECT_EQ(to.get_process_info(back)->status, process_status::waiting);
   EXPECT_EQ(to.deliver_to_receivers("k.box", value_t(std::string("hello"))), 1);
-  to.run();
+  to.run(100000);
   const std::optional<value_t> result = to.get_result(back);
   ASSERT_TRUE(result);
   ASSERT_EQ(items_of(*result).size(), 2u) << to_string(*result);
@@ -2341,7 +2341,7 @@ TEST(ParkedRestore, ASnapshotInsideASignalHandlerResumesTheProgram) {
   evaluator_state st = stepped_until(ev,
                                      "(set flags (dict)) (set-attr flags \"hit\" 0) (set n 0) "
                                      "(while (= (get-attr flags \"hit\") 0) (set n (+ n 1))) "
-                                     "(get-attr flags \"hit\")",
+                                     "(list \"after\" (get-attr flags \"hit\"))",
                                      inside_a_loop);
   ASSERT_FALSE(st.done);
   const value_t on_signal =
@@ -2365,7 +2365,11 @@ TEST(ParkedRestore, ASnapshotInsideASignalHandlerResumesTheProgram) {
   const int back = to.restore(node);
   ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
   ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
-  EXPECT_EQ(to_string(*to.sched.get_result(back)), "1");
+  // The program's value, not the handler's.
+  const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
+  ASSERT_EQ(got.size(), 2u) << to_string(*to.sched.get_result(back));
+  EXPECT_EQ(to_string(got[0]), "after");
+  EXPECT_EQ(to_string(got[1]), "1");
 }
 
 // FM-3: a parked receiver and a sleeper, taken from one scheduler and restored into another: the
