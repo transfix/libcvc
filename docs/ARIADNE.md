@@ -2562,6 +2562,11 @@ scene:
       - { node: square, source: { box: { size: [200, 200, 1] } }, world: flat, body: static }
   ```
 
+  - **Its own thread.** `world: { thread: true }` steps the world on a thread of its own where the
+    host can: arigl in a window, natively or in a browser built with threads, runs its local holon
+    on a worker (`world_worker.h`), as `--world-thread` asks for any document. Elsewhere (a
+    browser without threads, a snapshot's fixed clock, a headless host) the world steps on the
+    frame's thread as always. A navigator for hundreds of vehicles at a fast clock wants it.
   - **Switching.** `<prefix>.scene.world.source` names the world on. It starts as the block's
     `source:`, else the first node's world. Writing another name switches at the next step,
     headless or drawn (`SceneWorld::bind_worlds` / `set_world`).
@@ -2896,6 +2901,11 @@ scene:
       seed. `size` (the entry's `count:` to start) is how many it has: writing it adds vehicles
       or takes its last ones off (1 to 256), and the fleet is laid out again from its seed.
       `vehicles.fleets.names` lists the fleets.
+    - **A pick.** Writing `vehicles.pick.at` (`"x,y"`, world metres; anything after a second
+      comma is ignored, so the same point picks again) answers in `vehicles.pick.id` with the
+      placed vehicle nearest it (of `vehicles.pick.fleet`'s fleet when that names one; `""` none),
+      and `vehicles.pick.rev` counts the answers. A map view's click follows a vehicle with it:
+      the camera's `track.target` set to `vehicle_<id>`.
     - `keys: summary` (a fleet's default) writes no per-entity keys for its vehicles but for those
       `vehicles.watch` names (entity ids joined by `,`: the one a camera follows, the one a panel
       shows) and those with an intent; `entities.ids` lists the entities with keys, and
@@ -2988,11 +2998,38 @@ scene:
     - node: city_bodies
       type: entity_layer
       of: { fleet: city }                     # or { archetype: humvee } | { team: 3 } | all
-      layer: bodies                           # the bodies (flags, goals, trails, ... are to come)
+      layer: bodies                           # bodies (the default), or one of the marks below
       lod: { near_cap: 10, px: [24, 8, 3] }   # or lod: false
       promote: 8                              # their own nodes: the followed, then the nearest
       threshold: 32                           # a layer of at most this many: each its own node
+    - { node: city_flags, type: entity_layer, layer: flags, of: { fleet: city } }
+    - { node: city_trails, type: entity_layer, layer: trails, visible: show.trails,
+        width: { bind: view.path_width, default: 1.5 } }
+    - { node: city_dots, type: entity_layer, layer: dots, tags: [minimap] }
+    - { node: city_goals, type: entity_layer, layer: goals }
     ```
+
+    - **The marks.** The other layers draw over the entities the bodies layers take (their
+      `of:` picks among those), each as one mesh posed from where its entities are, each frame:
+      - `flags`: a pole and a flag in each entity's colour on its top, so a fleet reads from far
+        above (`size:` the pole's height; 1.5 times the vehicle's length).
+      - `trails`: each entity's last `segments:` (12) moves, sampled every `every:` (3) frames,
+        dimmed in its colour; a move of over three lengths is a jump, and the trail starts again.
+        `width:` (px, 1.5) is a number or `{ bind: KEY, default: N }`, read each frame.
+      - `path`: the followed entity's trail (the camera's track target, else the first
+        `vehicles.watch` names), yellow (`width:` 3, `segments:` 1024).
+      - `dots`: a pentagon in each entity's colour `lift:` (200 m) over it, for a map view
+        (`size:` its radius; 6 lengths).
+      - `goals`: a beacon on each rally point of the scene's fleets, in its team's colour, its
+        apex on the ground there (`size:` its half-width, 2 lengths; `height:`, 20). A rally point
+        moved (dragged, its keys written) moves its beacon at once.
+      - `targets`: a disc on a dark ring over each rally point, `lift:` (200 m) up, for a map
+        view (`size:` its radius, 7 lengths).
+
+      An overlay casts no shadow unless its node says `casts_shadow: true`, takes a material's
+      `opacity`, and `visible:` and `tags:` as any node does (a minimap's marks are `tags:
+      [minimap]`, which the main view hides). A document that declares only marks still gets
+      the implicit bodies layer.
 
     - A fitted model look (a file with `fit`, a data look) has four rungs: the model, textured,
       and three quadric-decimated copies in each entity's colour. An entity on screen takes the

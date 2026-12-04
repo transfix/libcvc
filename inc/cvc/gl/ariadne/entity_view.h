@@ -19,10 +19,25 @@
 //   - node: city_bodies
 //     type: entity_layer
 //     of: { fleet: city }        # or { archetype: humvee } | { team: 3 } | all (the default)
-//     layer: bodies              # the entities' bodies (the one layer yet)
+//     layer: bodies              # bodies (the default), flags, goals, trails, path, dots, targets
 //     lod: { near_cap: 10, px: [24, 8, 3] }   # or lod: false: every entity on the finest rung
 //     promote: 8                 # drawn as their own nodes: the followed, then the nearest
 //     threshold: 32              # a layer of at most this many draws each as its own node
+//
+// The other layers draw over the entities a bodies layer takes (their `of:` picks among those),
+// each as one mesh posed from where those entities are, frame by frame:
+//   flags    a pole and a flag in each entity's colour over it (a fleet seen from far above);
+//            `size:` the pole's height (m; 1.5 x the vehicle's length)
+//   trails   the last `segments:` (12) moves of each entity, sampled every `every:` (3) frames,
+//            dim in its colour; a move of over three lengths is a jump, and its trail starts again;
+//            `width:` (px; 1.5) a number or { bind: KEY, default: N }
+//   path     the followed entity's trail (the camera's track target, else the first watched),
+//            yellow and wider (`width:` 3, `segments:` 1024)
+//   dots     a marker in each entity's colour `lift:` (200 m) over it, for a map view (tags:)
+//            `size:` its radius (m; 6 x the vehicle's length)
+//   goals    a beacon over each rally point the view is given (set_goals: a scene's fleets'),
+//            in its team's colour, its point on the ground; `size:` its half-width, `height:`
+//   targets  a disc over each rally point, `lift:` (200 m) up, for a map view
 //
 // A bodies layer draws the entities it takes as one mesh per archetype and LOD rung: a fitted
 // model's rungs are quadric-decimated copies of it (the finest textured, the others in each
@@ -103,6 +118,16 @@ struct entity_draw_info {
   bool has_position = false;
 };
 
+// A rally point a goals or targets layer draws: whose (its fleet and team, for a layer's of:),
+// where (its point on the ground, m) and its team's colour.
+struct entity_goal {
+  std::string fleet;
+  int team = 0;
+  double x = 0.0, y = 0.0, z = 0.0;
+  std::array<float, 3> color{0.85f, 0.70f, 0.20f};
+  bool operator==(const entity_goal &) const = default;
+};
+
 // What a view draws now, for a test or a readout.
 struct entity_view_stats {
   std::size_t layers = 0;    // bodies layers, the implicit one too
@@ -112,6 +137,8 @@ struct entity_view_stats {
   std::size_t meshes = 0;    // the rungs' mesh nodes
   std::size_t sent = 0;      // rungs packed and sent in the last draw (not one of still copies)
   std::size_t rebuilds = 0;  // times the layers were made (set_entities)
+  std::size_t overlays = 0;  // the other layers (flags, goals, trails, path, dots, targets)
+  std::size_t marked = 0;    // entities and rally points they drew in the last draw
 };
 
 // The view of a set of entities: its bodies layers, who they promote, and their rungs. On the
@@ -126,10 +153,11 @@ public:
   entity_view(const entity_view &) = delete;
   entity_view &operator=(const entity_view &) = delete;
 
-  // A bodies layer as an entity_layer node declares it (its props, its material:), drawn under
-  // `group`. False (a warning says why) for a layer it does not draw.
+  // A layer as an entity_layer node declares it (its props, its material:), drawn under `group`;
+  // `prefix` the document's, which a `width: { bind: KEY }` is under. False (a warning says why)
+  // for a layer it does not draw.
   bool add_layer(const cvc::ariadne::SceneNode &node, const std::shared_ptr<GraphicsNode> &group,
-                 std::vector<std::string> *warnings = nullptr);
+                 std::vector<std::string> *warnings = nullptr, const std::string &prefix = "");
   // Whether a document declared its layers (else set_entities makes the implicit one, under the
   // scene's root as the node implicit_id()).
   bool declared() const;
@@ -139,7 +167,8 @@ public:
   // `models` the view's fitted models (vehicle_view.h).
   void set_entities(SceneGraph &sg, vehicle_model_cache &models,
                     const std::vector<entity_draw_info> &entities);
-  // The entities the rungs draw, in the order pose() takes them.
+  // The entities the bodies layers take (each drawn by a rung or as its own node; the marks
+  // need where each is), in the order pose() takes them.
   const std::vector<std::uint64_t> &posed_ids() const;
   // Whether a look's model was loading at set_entities and has come in (or failed) since: call
   // set_entities again. Checked every 30th call.
@@ -156,6 +185,8 @@ public:
   // Entity posed_ids()[k]'s pose this frame (row-major 4x4, its chassis's centre), then draw().
   void pose(std::size_t k, const double m[16]);
   void draw();
+  // The rally points the goals and targets layers draw, when they change.
+  void set_goals(const std::vector<entity_goal> &goals);
 
   entity_view_stats stats() const;
 

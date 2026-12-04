@@ -2278,6 +2278,7 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
   out.sg = &sg;
   out.bind_prefix = bind_prefix;
   out.clock = scene.clock;
+  out.world_thread = scene.world.thread;
   out.cameras = scene.cameras; // what viewport widgets bind by id (scene_views.cpp)
   out.has_main_view = scene.has_main_view;
   out.main_show = scene.main_show;
