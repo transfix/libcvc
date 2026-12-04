@@ -584,3 +584,27 @@ TEST_F(Programs, QuitKillsItsSpawnedChildren) {
     s.frame();
   EXPECT_EQ(val(s.app, s.sub + ".beats"), beats) << "its child went with its process";
 }
+
+// Restart (the shell's Apps menu): its state goes, another process starts, and its init: and
+// on_tick: run again there. While its process is starting again, nothing of it runs in the shell's
+// process, on any frame (its programs wait for the new one).
+TEST_F(Programs, ARestartRunsItAgainInANewProcessAndNeverHere) {
+  Shell s(dir, true);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  ASSERT_TRUE(s.pump_until([&] { return std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3; }));
+  const auto first = s.process();
+  ASSERT_TRUE(first);
+  cvc::state::instance(s.app)(s.sub + ".note").value("before");
+  s.click_menu("Restart Boxed");
+  std::size_t here = 0;
+  ASSERT_TRUE(s.pump_until([&] {
+    here = std::max(here, s.shell_processes_in_app());
+    return s.process() && s.process() != first && val(s.app, s.sub + ".ran") == "1" &&
+           std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3;
+  })) << s.status()
+      << ": " << s.error();
+  EXPECT_EQ(here, 0u) << "nothing of it ran in the shell's process";
+  EXPECT_EQ(first->state(), ca::SandboxState::stopped);
+  EXPECT_EQ(val(s.app, s.sub + ".note"), "") << "its state went with the restart";
+}

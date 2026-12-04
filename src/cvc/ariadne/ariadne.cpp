@@ -3318,8 +3318,10 @@ struct Runtime::Impl {
   // description and its functions; each frame a tick, and its budget when it changes; what its
   // programs send comes back each frame (take_programs): its calls go through the call gate and
   // run here (run_call), answered once they end (answer_calls); its ends, acks and ps rows.
-  // The link of the out-of-process application `scope` is under, and its scope (`sub`).
-  ProgramLink *link_for(const std::string &scope, std::string *sub = nullptr);
+  // The link of the out-of-process application `scope` is under, and its scope (`sub`). Null
+  // with `held` set when `scope` is under one whose process is not running now (starting again,
+  // closing, quit): its programs wait or are dropped, and never run in this process.
+  ProgramLink *link_for(const std::string &scope, std::string *sub = nullptr, bool *held = nullptr);
   void link_send(ProgramLink &l, cvc::state_exec::value_t msg);
   void sync_link(const std::string &sub, MountSlot &slot);
   void describe_scope(ProgramLink &l, const std::string &scope);
@@ -4399,7 +4401,14 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
   }
   // ARIADNE_SHELL_SH17.md 4.3 (SH17c) an out-of-process application's init: runs in its process,
   // with the same caps; its windows wait as starting until it ends, or 5 s.
-  if (std::string sub; ProgramLink *l = link_for(sub_prefix, &sub)) {
+  std::string sub;
+  bool waits = false;
+  ProgramLink *const l = link_for(sub_prefix, &sub, &waits);
+  if (waits) { // its process is not running now: it runs there once one is, never here
+    ran_inits.erase(sub_prefix);
+    return;
+  }
+  if (l) {
     const std::int64_t id = start_remote(
         *l, "init", sub_prefix, std::string(), script,
         {{"max_memory", cvc::state_exec::value_t(static_cast<std::int64_t>(max_bytes))}},
@@ -8754,17 +8763,25 @@ cvc::state_exec::cbor_options cbor_symbols() {
 }
 } // namespace
 
-Runtime::Impl::ProgramLink *Runtime::Impl::link_for(const std::string &scope, std::string *sub) {
-  const std::string *best = nullptr;
-  ProgramLink *link = nullptr;
+Runtime::Impl::ProgramLink *Runtime::Impl::link_for(const std::string &scope, std::string *sub,
+                                                    bool *held) {
+  // SH17-Q2 one process per top-level application: what it mounts runs in its process too.
   for (auto &[s, slot] : mount_slots_)
-    if (slot.link && path_under(scope, s) && (!best || s.size() > best->size())) {
-      best = &s;
-      link = slot.link.get();
+    if (slot.own_process && path_under(scope, s)) {
+      ProgramLink *l = slot.link.get();
+      const bool usable =
+          l && l->process && l->process->state() == SandboxState::running && slot.wrapper;
+      if (sub)
+        *sub = s;
+      if (held)
+        *held = !usable;
+      return usable ? l : nullptr;
     }
   if (sub)
-    *sub = best ? *best : std::string();
-  return link;
+    sub->clear();
+  if (held)
+    *held = false;
+  return nullptr;
 }
 
 void Runtime::Impl::link_send(ProgramLink &l, cvc::state_exec::value_t msg) {
@@ -8788,9 +8805,15 @@ void Runtime::Impl::sync_link(const std::string &sub, MountSlot &slot) {
         current_sched().reap(pid);
       } catch (const std::exception &) {
       }
-    for (auto &[id, p] : gone->pending)
+    for (auto &[id, p] : gone->pending) {
+      if (p.kind == "init") // it never finished there: it runs again in the next process
+        ran_inits.erase(p.scope);
       if (p.done)
         p.done("did not complete: its application's process stopped");
+    }
+    for (auto &[s, t] : mount_ticks_) // its residents start again in the next process
+      if (path_under(s, sub) && t.resident.remote)
+        t.resident = Resident{};
     std::lock_guard<std::mutex> lock(remote_->m);
     remote_->apps.erase(sub);
   }
@@ -14003,7 +14026,14 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   // ARIADNE_SHELL_SH17.md 4.3 (SH17c) under an out-of-process application, every program the shell
   // starts goes to its process: a widget's or a menu's handler, a delegated key, pointer event or
   // signal, a notification's click, a host's run_program_in_mount.
-  if (ProgramLink *l = link_for(action_prefix)) {
+  bool held = false;
+  ProgramLink *const l = link_for(action_prefix, nullptr, &held);
+  if (held) { // its process is not running now (starting again, closing): never here
+    if (action.done)
+      action.done("did not complete: its application's process is not running");
+    return;
+  }
+  if (l) {
     cvc::state &root = cvc::state::instance(app);
     std::vector<std::pair<std::string, se::value_t>> fields{
         {"max_steps", se::value_t(static_cast<std::int64_t>(action_max_steps(root)))},
@@ -14295,7 +14325,11 @@ void Runtime::Impl::ensure_resident(const std::string &channel, const std::strin
   namespace se = cvc::state_exec;
   // ARIADNE_SHELL_SH17.md 4.3 (SH17c) under an out-of-process application: its process runs it
   // (and restarts it as this would), woken by the frame's tick.
-  if (ProgramLink *l = link_for(chroot)) {
+  bool held = false;
+  ProgramLink *const l = link_for(chroot, nullptr, &held);
+  if (held)
+    return; // its process is not running now: started there once one is, never here
+  if (l) {
     start_remote(
         *l, "tick", chroot, functions, body,
         {{"channel", se::value_t(channel)},
@@ -14945,7 +14979,14 @@ int Runtime::start_process(LaneProcess p) {
   // ARIADNE_SHELL_SH17.md 4.3 (SH17c) under an out-of-process application it runs in that
   // application's process, with its lane's caps; its done is told how it ended. It has no pid of
   // the shell's: -1.
-  if (Impl::ProgramLink *l = m_->link_for(p.scope.empty() ? m_->prefix : p.scope)) {
+  bool held = false;
+  Impl::ProgramLink *const l = m_->link_for(p.scope.empty() ? m_->prefix : p.scope, nullptr, &held);
+  if (held) { // its process is not running now: never here
+    if (p.done)
+      p.done("did not complete: its application's process is not running");
+    return -1;
+  }
+  if (l) {
     if (p.extend || !p.allow.empty())
       throw std::runtime_error("Runtime::start_process: '" + p.name +
                                "' runs in its "
