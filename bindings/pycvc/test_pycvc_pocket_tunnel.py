@@ -55,11 +55,12 @@ def test_a_ball_with_a_tunnel():
     assert r.tunnels + r.pockets + r.voids == len(f)
     assert r.points == len(xyz) // 3
     s = r.surface
-    assert s.num_points() == r.points and s.num_triangles() > 0
+    assert s.num_vertices() == r.points and s.num_triangles() > 0
     assert len(r.feature_of_tri) == s.num_triangles() == len(r.tri_on_surface)
     assert set(r.feature_of_tri) <= {i for i, x in enumerate(f) if x.shown >= 0}
     assert set(r.tri_on_surface) <= {0, 1} and 1 in r.tri_on_surface and 0 in r.tri_on_surface
-    assert list(r.warnings) == [], list(r.warnings)
+    # One tunnel and no void: fewer than the 3 shown by default, which the core says.
+    assert len(r.warnings) == 1 and "fewer than the 3 asked for" in r.warnings[0], list(r.warnings)
     assert "tunnels" in repr(r) and "tunnel" in repr(f[0])
 
 
