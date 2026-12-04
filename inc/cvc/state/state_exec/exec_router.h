@@ -115,7 +115,8 @@
  * - **The directory** is written by the scheduler that issues a pid, at execute, fork and restore
  *   (Stage 3: a move moves it; a spawn entry's poster, which drew the pid, writes it), and at reap;
  * a pid is in it from its creation until its reap, so a process made since its group's last publish
- * is found.
+ * is found (Stage M, MC.8: a pid whose family moved away stays, marked, until the host forgets
+ * it).
  * - **Published info** (S2-Q9): each scheduler with a router publishes at the end of every run
  *   loop, whichever driver ran it; the rows are rebuilt when the process table's generation moved
  *   (create, reap, status, priority, floor) or a process's lock holds differ from its row's
@@ -448,7 +449,8 @@ public:
   /// for a moved-away pid is refused. Unset: refused.
   using moved_away_forwarder = std::function<bool(const directory_entry &, const control_cmd &)>;
   void set_moved_away_forwarder(moved_away_forwarder f);
-  /// The forwarder's answer for `entry` (which moved away), or false with none set.
+  /// The forwarder's answer for `entry` (which moved away), or false with none set or for a kind
+  /// it doesn't take (a query, a move, a kill_owner).
   bool forward_moved_away(const directory_entry &entry, const control_cmd &cmd) const;
   /// Stage M (MC.8): where `pid`'s process went, if its family moved away
   /// (exec_directory::move_away): the place and its pid there, for a host's (ps) and (inspect)
@@ -465,7 +467,9 @@ public:
   /// group 0's post_message while the router is off. False when the home refused it (its cap).
   bool post_message(const std::string &key, const value_t &value);
   /// Post `cmd` to the group the directory has `pid` in: true when it took it (its done is then
-  /// called once, there); false for a pid not in the directory or a closed group (done not called).
+  /// called once, there; for a pid that moved away, by the forwarder's taking it, here on the
+  /// calling thread, before this returns); false for a pid not in the directory, a closed group or
+  /// a moved-away pid the forwarder didn't take (done not called).
   bool post_control(int pid, control_cmd cmd);
   /// `pid`'s row as its group last published it; nullopt for a pid not in the directory or not
   /// published since its creation.

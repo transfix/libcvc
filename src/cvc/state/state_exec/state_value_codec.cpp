@@ -1522,18 +1522,27 @@ void bind_natives_in(environment &scope, const environment &natives,
   }
 }
 
-// The natives of each member that reaches a scope, each once, in the order they reached it.
+// The natives of each member that reaches a scope, each once, in the order they reached it; null
+// for a member with none.
 using natives_list = std::vector<const environment *>;
 
-void add_natives(natives_list &list, const environment &natives) {
-  if (std::find(list.begin(), list.end(), &natives) == list.end())
-    list.push_back(&natives);
+void add_natives(natives_list &list, const environment *natives) {
+  if (std::find(list.begin(), list.end(), natives) == list.end())
+    list.push_back(natives);
 }
 
-// Bind what every natives in `list` has (all of the first's, when it is alone).
+// The first natives in `list`, or null when no member that reached the scope has any.
+const environment *first_natives(const natives_list &list) {
+  const auto it = std::find_if(list.begin(), list.end(), [](const environment *n) { return n; });
+  return it == list.end() ? nullptr : *it;
+}
+
+// Bind what every natives in `list` has (all of the first's, when it is alone); nothing when a
+// member that reached the scope has none.
 void bind_common_natives(environment &scope, const natives_list &list) {
-  if (!list.empty())
-    bind_natives_in(scope, *list.front(), std::span<const environment *const>(list).subspan(1));
+  if (list.empty() || std::find(list.begin(), list.end(), nullptr) != list.end())
+    return;
+  bind_natives_in(scope, *list.front(), std::span<const environment *const>(list).subspan(1));
 }
 
 // rebind_natives' walk: each scope chain's outermost scope is found once (chain), and then (apply)
@@ -1549,19 +1558,22 @@ public:
     environment *outermost = env.get();
     while (outermost && outermost->outer && !found_.count(outermost))
       outermost = outermost->outer.get();
-    if (!natives || !outermost || outermost == natives.get())
+    if (!outermost || (natives && outermost == natives.get()))
       return;
     const auto [it, fresh] = found_.try_emplace(outermost);
     if (fresh)
       order_.push_back(outermost);
-    add_natives(it->second, *natives);
+    add_natives(it->second, natives.get()); // null: a member with none, which gets none of others'
   }
 
   void apply() {
     for (environment *scope : order_) {
       const natives_list &list = found_.at(scope);
+      const environment *first = first_natives(list);
+      if (!first)
+        continue; // only members with no natives reached it: left as decoded
       bind_common_natives(*scope, list);
-      scope->outer = list.front()->outer;
+      scope->outer = first->outer;
     }
     order_.clear();
     found_.clear();
@@ -1616,13 +1628,12 @@ void rebind_natives(std::span<const process_ptr> members, std::span<const enviro
   std::unordered_map<environment *, natives_list> globals;
   std::vector<environment *> global_order;
   for (std::size_t i = 0; i < members.size(); ++i) {
-    const environment_ptr &n = natives_of(i);
-    if (!n || !members[i] || !members[i]->state.global_env)
+    if (!members[i] || !members[i]->state.global_env)
       continue;
     const auto [it, fresh] = globals.try_emplace(members[i]->state.global_env.get());
     if (fresh)
       global_order.push_back(it->first);
-    add_natives(it->second, *n);
+    add_natives(it->second, natives_of(i).get());
   }
   for (environment *g : global_order)
     bind_common_natives(*g, globals.at(g));

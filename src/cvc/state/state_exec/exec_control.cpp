@@ -185,7 +185,10 @@ namespace {
 // pid on and then closed its handle refuses it, its moved-to map out of reach; the directory, read
 // again, names where the pid went (it moved inside the target's post). A few rounds at most: each
 // is taken only when the directory changed.
-bool post_to_directory(const exec_directory &dir, int pid, control_cmd &cmd) {
+// Stage M (MC.8): an entry that moved away between the reads is handed back in `moved` (false
+// returned, `cmd` untouched), for the caller's forwarder.
+bool post_to_directory(const exec_directory &dir, int pid, control_cmd &cmd,
+                       std::optional<directory_entry> *moved = nullptr) {
   std::optional<directory_entry> e = dir.find(pid);
   for (int round = 0; e && round < 4; ++round) {
     bool taken = false;
@@ -194,6 +197,11 @@ bool post_to_directory(const exec_directory &dir, int pid, control_cmd &cmd) {
     if (taken)
       return false; // queued at a scheduler being destroyed, which refuses it (its done told)
     std::optional<directory_entry> again = dir.find(pid);
+    if (again && again->moved) {
+      if (moved)
+        *moved = std::move(again);
+      return false;
+    }
     if (!again || again->group == e->group)
       return false;
     e = std::move(again);
@@ -214,7 +222,15 @@ bool exec_router::post_control(int pid, control_cmd cmd) {
       cmd.done(true);
     return taken;
   }
-  return post_to_directory(directory_, pid, cmd);
+  std::optional<directory_entry> moved; // the family moved away between the directory's reads
+  if (post_to_directory(directory_, pid, cmd, &moved))
+    return true;
+  if (!moved)
+    return false;
+  const bool taken = forward_moved_away(*moved, cmd);
+  if (taken && cmd.done && cmd.what != control_cmd::kind::query)
+    cmd.done(true);
+  return taken;
 }
 
 void exec_router::set_moved_away_forwarder(moved_away_forwarder f) {
@@ -293,7 +309,10 @@ bool async_scheduler::control_as(const std::string &caller_owner, int pid, contr
   // is on its way in (an adopt or a spawn entry queued here): the command queues behind it.
   if (e->group == route_self_)
     return post_control(pid, std::move(cmd));
-  return post_to_directory(router_->directory(), pid, cmd);
+  std::optional<directory_entry> moved; // the family moved away between the directory's reads
+  if (post_to_directory(router_->directory(), pid, cmd, &moved))
+    return true;
+  return moved && moved->owner == caller_owner && router_->forward_moved_away(*moved, cmd);
 }
 
 // --- async_scheduler: published info (S2b.3; S2-Q9) ---

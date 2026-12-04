@@ -1498,7 +1498,7 @@ int scheduler::restore(process_ptr proc) {
   return restore_in(std::move(proc), nullptr);
 }
 
-int scheduler::restore_in(process_ptr proc, intrinsics_context *ctx) {
+int scheduler::restore_in(process_ptr proc, intrinsics_context *ctx, int at) {
   // A stack that holds a lock (a lock_body with its hold, or a lock_enter woken with a grant)
   // can't be restored: no snapshot makes one, and its hold is no restored process's (protocol
   // 5.11; LW-12).
@@ -1513,7 +1513,7 @@ int scheduler::restore_in(process_ptr proc, intrinsics_context *ctx) {
       if (std::holds_alternative<int64_t>(f.extra_vals[slot].v))
         throw std::invalid_argument("restore: the process's stack holds a lock");
     }
-  const int pid = next_pid_++;
+  const int pid = at >= 0 ? at : next_pid_++;
   proc->pid = pid;
   // Parked again in the wait it was snapshotted in (MC.3), else ready. This scheduler has no frame
   // boundaries, so a wait for the next frame is over at once, as (await v) is here.
@@ -1602,13 +1602,14 @@ int scheduler::restore_with(cvc::state &node, const restore_env_fn &env_for) {
   // The decode tracks class scopes in its evaluation context's registry.
   std::vector<decoded_scope> scopes;
   process_ptr proc = decode_process(node, &evaluator_.context(), &scopes);
-  proc->pid = next_pid_; // what env_for sees is the process as it will be (restore_in draws it)
+  proc->pid = next_pid_++; // drawn before env_for, which sees the process as it will be
   restore_env env = env_for ? env_for(*proc) : restore_env{};
   rebind_natives(std::span<const process_ptr>(&proc, 1),
                  std::span<const environment_ptr>(&env.env, 1), scopes);
   if (env.keep_alive)
     proc->keep_alive = std::move(env.keep_alive);
-  return restore_in(std::move(proc), env.context);
+  const int pid = proc->pid;
+  return restore_in(std::move(proc), env.context, pid);
 }
 
 int scheduler::fork(int pid) {

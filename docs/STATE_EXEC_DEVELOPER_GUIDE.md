@@ -3533,20 +3533,23 @@ family_restored back = target.restore_family(
 for (int pid : back.pids)
   target.thaw(pid); // restored frozen
 
-// Back in the source: the forwarder first, then the copies killed and marked before their reap.
+// Back in the source: the forwarder first, then the entries marked, then the copies killed.
 app.exec_router().set_moved_away_forwarder([&](const directory_entry &e, const control_cmd &c) {
   return pipe.try_post(e.moved->place, e.moved->pid, c); // any thread, quick, never c.done
 });
+sched.moved_away(pids, "sandbox:3", back.pid_map); // before the copies' reap
 for (int pid : pids)
   sched.kill(pid);
-sched.moved_away(pids, "sandbox:3", back.pid_map);
 // What was sent on the family's keys since the snapshot goes on after it.
 for (family_messages &m : sched.take_pending_messages(opts.key_roots, check.carried))
   pipe.forward(m);
 ```
 
 The host holds or forwards sends under the family's keys from the snapshot until it switches their
-route: a frozen copy here still takes a delivery, which `take_pending_messages` can't return.
+route: a frozen copy here still takes a delivery, which `take_pending_messages` can't return. Nothing
+else may take from those keys meanwhile, since the take counts the carried messages from the front.
+A snapshot taken mid-step is refused (`current`), and a value the codec can't write (a closure
+generator) is refused as `unwritable`.
 
 **`can_snapshot`**
 - It refuses an unknown member, one being stepped, deep-data work, an async call in flight, and a
@@ -3561,14 +3564,16 @@ route: a frozen copy here still takes a delivery, which `take_pending_messages` 
   and one outside it becomes -1.
 - The family's messages wait on their keys again before the members come back.
 - `env_for` is called once per context group: members that shared a keep_alive, a fork family, or
-  a global scope. The group's members share what it returns.
+  a global scope. The group's members share what it returns. A spawned child is not its parent's
+  fork family: it gets its own environment.
 - Each member's natives are bound in its own global scope. Every scope the walk made is
   reconnected to its first member's natives; a scope several members' natives reach gets only the
   names all of them bind.
 - With a context, watches pin at its root and are recorded in its registry.
 
 **Moved-away entries**
-- `moved_away` writes only entries of the scheduler's own group, before the copies' reap.
+- `moved_away` writes only entries of the scheduler's own group, before the copies' reap (a live
+  copy still takes its own controls, so it can come before the kills).
 - A moved-away directory entry stays until `exec_directory::forget_moved_away` (one pid) or
   `forget_moved_away_to(place)`, the copy's reap included.
 - A program's `(kill pid)`, `(pause pid)` or `(resume pid)` for that pid from the same owner, and a

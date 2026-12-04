@@ -126,7 +126,8 @@ enum class move_refusal : std::uint8_t {
   other_manager,  ///< the target attaches another lock manager
   owner_closing,  ///< its owner's gate is closing (pool.kill_owner)
   shared,         ///< the isolation walk refused it (any verdict but isolated)
-  target_closed   ///< the target refused the post (routed out, destroying, or not a group)
+  target_closed,  ///< the target refused the post (routed out, destroying, or not a group)
+  unwritable      ///< Stage M: the codec refused to write it (a closure generator)
 };
 /// "none", "unknown", "not ready", ..., "shared", "target closed".
 std::string to_string(move_refusal r);
@@ -162,9 +163,10 @@ struct family_options {
 struct family_check {
   /// none; unknown, current, reap_marked, data_work, async_call, lock_wait, holder (S3a's single
   /// checks); shared (the isolation walk: any verdict but isolated).
-  /// not_movable: the codec refused a value as snapshot_family wrote it (a closure generator).
+  /// unwritable: the codec refused to write the family (snapshot_family: a closure generator;
+  /// the message says where).
   move_refusal what = move_refusal::none;
-  int pid = -1;        ///< the member refused
+  int pid = -1;        ///< the member refused (current: the process being stepped)
   int outsider = -1;   ///< shared: the process outside the family that reaches it, if one does
   std::string message; ///< "snapshot: pid 12 has an async call in flight"; "" when none
   /// snapshot_family: how many waiting messages it wrote, by key (take_pending_messages).
@@ -696,8 +698,9 @@ public:
   /// otherwise, once the check passed): the members, in `pids`'
   /// order; which of them shared a context (one keep_alive, a fork family, or one global scope:
   /// restore_family builds one environment for each such group); and the messages waiting on
-  /// their keys (counted in `carried`). `node` is untouched when the check refuses; when the codec
-  /// refuses a value (not_movable: a closure generator), it holds what was written before it.
+  /// their keys (counted in `carried`). A fork child is told from a spawned one by the program it
+  /// shares with its parent. `node` is untouched when the check refuses; when the codec refuses a
+  /// value (unwritable: a closure generator), it holds what was written before it.
   family_check snapshot_family(std::span<const int> pids, cvc::state &node,
                                const family_options &opts = {}) const;
   /// Restore a family snapshot_family wrote, frozen (freeze): thaw each member to let it run.
@@ -705,35 +708,40 @@ public:
   /// per group with its first member as decoded, its pid already the one it gets here; the group's
   /// members share it (its natives, keep_alive and context), as restore_with(node, env_for) uses
   /// one. With family_pids::keep each keeps its pid: refused, with nothing restored, if a pid is 0
-  /// or less, or a process here (or, with a router, anywhere in the app) has one of them; the pid
-  /// source then draws past them. With remap each gets a new pid: a parent link inside the family
+  /// or less or INT_MAX, or a process here (or, with a router, anywhere in the app) has one of
+  /// them. The pid source draws past the kept pids first, even when the restore is then refused;
+  /// two restores keeping one pid at once, in two groups, are the host's to avoid (SH17 4.4 gives
+  /// each sandbox its own range). With remap each gets a new pid: a parent link inside the family
   /// follows, one outside it becomes -1. The messages that waited on the family's keys wait here
   /// again (a receiver here takes them as a send would; a key homed in another group gets them
   /// there) before the members are restored, so a restored receiver takes the first. A chrooted
-  /// member with watches and no watch root to pin them under refuses the family, with nothing
-  /// restored.
+  /// member with watches and no root to pin them under (neither its context's nor a watch root)
+  /// refuses the family, with nothing restored, but after env_for ran. What restore(process_ptr)
+  /// can throw after its insert (an allocation, the tree) can leave the members before it here.
   family_restored restore_family(cvc::state &node, const restore_env_fn &env_for,
                                  family_pids pids = family_pids::keep);
   /// Once the family moved on: take the messages waiting on every key under `key_roots` out of
   /// their queues. The first `carried[key]` of each (snapshot_family wrote them: its
   /// family_check::carried) are dropped; the rest, sent since the snapshot, are returned, oldest
-  /// first per key, for the host to send on to where the family went. A message that a frozen
-  /// copy here took since the snapshot (frozen receivers still take deliveries) is in no queue:
-  /// the host holds or forwards sends under the family's keys from the snapshot until it switches
-  /// their route (SH17 4.14). Scheduler thread.
+  /// first per key, for the host to send on to where the family went. The count is from the front
+  /// of each queue: from the snapshot to the take, nothing but the family may take from its keys
+  /// (no outsider's receive, no waiter in another group, whose stale delivery would come back to
+  /// the front). A message that a frozen copy here took since the snapshot (frozen receivers still
+  /// take deliveries) is in no queue: the host holds or forwards sends under the family's keys from
+  /// the snapshot until it switches their route (SH17 4.14). Scheduler thread.
   std::vector<family_messages>
   take_pending_messages(std::span<const std::string> key_roots,
                         const std::unordered_map<std::string, std::size_t> &carried);
   /// Stage M (MC.8): the family `pids` moved to `place` (the host's name for where they went:
-  /// SH17f's sandbox process), and the host killed its copies here (call it before they are
-  /// reaped). Each pid's directory entry says "moved to <place>, pid <n>" (n from `pid_map`, else
-  /// the pid itself) until the host forgets it (exec_directory::forget_moved_away, or
-  /// forget_moved_away_to(place) once the family ended there); the reap of the copy here leaves
-  /// it. Only an entry that names this scheduler's group is written: a pid that is not this
-  /// scheduler's, already moved, or reaped is skipped. A kill, pause, resume, signal or
-  /// set_priority for such a pid goes to the router's forwarder
-  /// (exec_router::set_moved_away_forwarder). Needs the app's router (set_router): returns how
-  /// many entries were written, 0 without one.
+  /// SH17f's sandbox process), and the host kills its copies here (call it before they are reaped:
+  /// before the kills, or right after; a live copy still takes its own controls). Each pid's
+  /// directory entry says "moved to <place>, pid <n>" (n from `pid_map`, else the pid itself) until
+  /// the host forgets it (exec_directory::forget_moved_away, or forget_moved_away_to(place) once
+  /// the family ended there); the reap of the copy here leaves it. Only an entry that names this
+  /// scheduler's group is written: a pid that is not this scheduler's, already moved, or reaped is
+  /// skipped. A kill, pause, resume, signal or set_priority for such a pid goes to the router's
+  /// forwarder (exec_router::set_moved_away_forwarder). Needs the app's router (set_router):
+  /// returns how many entries were written, 0 without one.
   std::size_t moved_away(std::span<const int> pids, const std::string &place,
                          const std::unordered_map<int, int> &pid_map = {});
 

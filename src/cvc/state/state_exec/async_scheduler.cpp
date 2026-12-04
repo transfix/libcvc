@@ -2722,9 +2722,17 @@ family_check async_scheduler::snapshot_family(std::span<const int> pids, cvc::st
       members.push_back(procs_.find(pid));
   // Which members shared one context (their natives are bound to it): those with one keep_alive;
   // a fork family, which keeps its parent's keep_alive (null for a host's) and has its natives in
-  // its global scope's copy, as check_fork_family reads it; and those that ran with one
-  // environment (one global scope, so one set of natives). Each group is named by its first
-  // member's index, so a restore builds its context once, for all of them.
+  // its global scope's copy; and those that ran with one environment (one global scope, so one set
+  // of natives). Both a fork and a spawn set parent_pid, and a spawn with no spawn context leaves
+  // keep_alive null: a fork child is the one that shares its parent's program (fork copies
+  // root_expr's list; a spawn parses its script), so a spawned child gets its own environment,
+  // not its parent's natives. Each group is named by its first member's index, so a restore
+  // builds its context once, for all of them.
+  const auto same_program = [](const process &a, const process &b) {
+    const auto *x = std::get_if<list_ptr>(&a.state.root_expr.v);
+    const auto *y = std::get_if<list_ptr>(&b.state.root_expr.v);
+    return x && y && *x && *x == *y;
+  };
   std::vector<std::size_t> contexts(members.size());
   for (std::size_t i = 0; i < members.size(); ++i)
     contexts[i] = i;
@@ -2736,7 +2744,7 @@ family_check async_scheduler::snapshot_family(std::span<const int> pids, cvc::st
   for (std::size_t i = 0; i < members.size(); ++i) {
     for (std::size_t j = 0; j < i; ++j) {
       const process &a = *members[i], &b = *members[j];
-      const bool forked = a.parent_pid == b.pid || b.parent_pid == a.pid;
+      const bool forked = (a.parent_pid == b.pid || b.parent_pid == a.pid) && same_program(a, b);
       const bool shared = (a.keep_alive == b.keep_alive && (a.keep_alive || forked)) ||
                           (a.state.global_env && a.state.global_env == b.state.global_env);
       if (!shared)
@@ -2759,7 +2767,7 @@ family_check async_scheduler::snapshot_family(std::span<const int> pids, cvc::st
   try {
     encode_family(node, members, pending, contexts);
   } catch (const std::runtime_error &e) { // a value the codec refuses (a closure generator)
-    out.what = move_refusal::not_movable;
+    out.what = move_refusal::unwritable;
     out.message = e.what();
     return out;
   }
@@ -2774,6 +2782,8 @@ family_restored async_scheduler::restore_family(cvc::state &node, const restore_
   family_restored out;
   const auto refuse = [&out](std::string why) {
     out.refused = "restore_family: " + std::move(why);
+    out.pid_map.clear(); // nothing restored: no map
+    out.pids.clear();
     return out;
   };
   decoded_family family = decode_family(node, &evaluator_.context());
@@ -3596,6 +3606,8 @@ std::string to_string(move_refusal r) {
     return "shared";
   case move_refusal::target_closed:
     return "target closed";
+  case move_refusal::unwritable:
+    return "unwritable";
   }
   return "unknown refusal";
 }

@@ -3501,7 +3501,7 @@ TEST(Family, AGeneratorRefusesTheFamilyWithoutAThrow) {
   ASSERT_TRUE(w.pump_until([&] { return w.waiting(pid); })) << w.describe(pid);
   cvc::state &node = w.tree("snap");
   const family_check check = w.sched.snapshot_family(std::vector<int>{pid}, node, {});
-  EXPECT_EQ(check.what, move_refusal::not_movable);
+  EXPECT_EQ(check.what, move_refusal::unwritable);
   EXPECT_NE(check.message.find("generator"), std::string::npos) << check.message;
 }
 
@@ -3622,16 +3622,120 @@ TEST(RestoreEnv, OneEnvironmentPerContextGroup) {
   async_world to(app);
   to.submit("1"); // pid 1 taken: the remap's pids differ from the snapshot's
   std::vector<int> called;
+  std::map<int, std::weak_ptr<int>> kept; // each group's keep_alive, by the pid env_for saw
   const family_restored back = to.sched.restore_family(
       node,
       [&](const process &p) {
         called.push_back(p.pid);
-        return restore_env{to.env, nullptr, nullptr};
+        auto alive = std::make_shared<int>(p.pid);
+        kept[p.pid] = alive;
+        return restore_env{to.env, alive, nullptr};
       },
       family_pids::remap);
   ASSERT_TRUE(back.ok()) << back.refused;
   EXPECT_EQ(called,
             (std::vector<int>{back.pid_map.at(parent), back.pid_map.at(a), back.pid_map.at(lone)}));
+  // The fork child holds its group's keep_alive too: the parent's reap doesn't free it.
+  const int new_parent = back.pid_map.at(parent);
+  ASSERT_TRUE(to.sched.kill(new_parent));
+  ASSERT_TRUE(to.sched.reap(new_parent));
+  EXPECT_FALSE(kept.at(new_parent).expired());
+}
+
+// A spawned child (its parent link set, and no context of its own, as a spawn without the host's
+// spawn context leaves it) is not its parent's fork family: env_for builds its environment, and it
+// gets none of its parent's intrinsics.
+TEST(RestoreEnv, ASpawnedChildIsNotGroupedWithItsParent) {
+  cvc::app app;
+  async_world from(app);
+  const int parent = from.submit("(begin (msg-recv \"fam.p\") 0)");
+  execute_options bare;
+  bare.env = builtins::make_default_environment(); // the bare builtins, as such a spawn gets
+  bare.parent_pid = parent;
+  const int child = from.sched.execute(
+      std::string("(begin (set r (try (state-get \"x\") (catch (NameError e) \"unbound\"))) r)"),
+      bare);
+  ASSERT_TRUE(from.sched.pause(child)); // held until after the restore
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(parent); }));
+  cvc::state &node = from.tree("snap");
+  const family_check check = from.sched.snapshot_family(std::vector<int>{parent, child}, node, {});
+  ASSERT_TRUE(check.ok()) << check.message;
+
+  async_world to(app);
+  std::vector<int> called;
+  const family_restored back = to.sched.restore_family(node, [&](const process &p) {
+    called.push_back(p.pid);
+    return restore_env{p.pid == child ? builtins::make_default_environment() : to.env, nullptr,
+                       nullptr};
+  });
+  ASSERT_TRUE(back.ok()) << back.refused;
+  EXPECT_EQ(called, (std::vector<int>{parent, child}));
+  for (int p : back.pids)
+    ASSERT_TRUE(to.sched.thaw(p)); // the child comes back ready: a restore keeps no pause
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(child); })) << to.describe(child);
+  ASSERT_TRUE(to.sched.get_result(child)) << to.describe(child);
+  EXPECT_EQ(to_string(*to.sched.get_result(child)), "\"unbound\"");
+}
+
+// env_for sees the pid the process gets, even when it starts a process on the restoring scheduler
+// (which takes the next pid, not this one), on both schedulers.
+TEST(RestoreEnv, EnvForSeesThePidTheProcessGets) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit(kReceiver);
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); }));
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  async_world to(app);
+  int seen = -1;
+  const int back = to.sched.restore_with(node, [&](const process &p) {
+    seen = p.pid;
+    to.submit("1");
+    return restore_env{to.env, nullptr, nullptr};
+  });
+  EXPECT_EQ(seen, back);
+  scheduler s;
+  int sync_seen = -1;
+  const int sync_back = s.restore_with(node, [&](const process &p) {
+    sync_seen = p.pid;
+    s.execute(std::string("1"));
+    return restore_env{};
+  });
+  EXPECT_EQ(sync_seen, sync_back);
+}
+
+// A member whose environment has no natives gets none of another member's through the scope their
+// chains share.
+TEST(RestoreEnv, AMemberWithNoNativesGetsNoneOfAnothers) {
+  cvc::app app;
+  async_world from(app);
+  const native_fn provider = [](std::span<const value_t>) -> value_t {
+    return value_t(static_cast<int64_t>(7));
+  };
+  execute_options with_provider;
+  with_provider.env = environment::extend(from.env);
+  with_provider.env->set("only-zero", value_t{provider});
+  const int zero =
+      from.sched.execute(std::string("(begin (msg-recv \"fam.go0\") (only-zero))"), with_provider);
+  const int none = from.submit(
+      "(begin (msg-recv \"fam.go1\") (try (only-zero) (catch (NameError e) \"unbound\")))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(zero) && from.waiting(none); }));
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot_family(std::vector<int>{zero, none}, node, {}).ok());
+
+  async_world to(app);
+  const environment_ptr zero_env = environment::extend(to.env);
+  zero_env->set("only-zero", value_t{provider});
+  const family_restored back = to.sched.restore_family(node, [&](const process &p) {
+    return p.pid == zero ? restore_env{zero_env, nullptr, nullptr} : restore_env{};
+  });
+  ASSERT_TRUE(back.ok()) << back.refused;
+  for (int p : back.pids)
+    ASSERT_TRUE(to.sched.thaw(p));
+  EXPECT_EQ(to.sched.deliver_to_receivers("fam.go1", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(none); })) << to.describe(none);
+  ASSERT_TRUE(to.sched.get_result(none)) << to.describe(none);
+  EXPECT_EQ(to_string(*to.sched.get_result(none)), "\"unbound\"");
 }
 
 // The review's leak: member 0 ran with a provider native member 1 lacks, and both scope chains end
@@ -3797,6 +3901,12 @@ TEST(MovedAway, OnlyOwnEntriesAndForwardableControls) {
   ASSERT_TRUE(s.post_control(p, std::move(resume)));
   s.drain_ingress();
   EXPECT_EQ(posted, std::optional<bool>(true));
+  EXPECT_EQ(calls, 4);
+  EXPECT_FALSE(s.control_as("other", p, control_cmd::kind::kill)); // the owner rule still holds
+  control_cmd kill_owner; // means nothing across processes: not forwarded
+  kill_owner.what = control_cmd::kind::kill_owner;
+  kill_owner.owner = "doc";
+  EXPECT_FALSE(app.exec_router().post_control(p, kill_owner));
   EXPECT_EQ(calls, 4);
   control_cmd query; // its function must run where the process is: not forwarded
   query.what = control_cmd::kind::query;

@@ -1269,7 +1269,8 @@ shards by pid, each a mutex and a map, every read copied out, nothing posted und
   lookup after the move finds the target, and a command posted there queues behind the adopt;
   `pool.info` meanwhile reads the row the detach handed the target (4.15). An entry is erased at
   its reap (a process that reaps itself in its own step, once the step is over; a scheduler's
-  destructor erases what was never reaped). So a pid is found from its
+  destructor erases what was never reaped), except one whose family moved away (Stage M, MC.8),
+  which stays until the host forgets it. So a pid is found from its
   creation until its reap, before its group's first publish too, and an ended process not yet
   reaped is still in it. Only a scheduler in an app's routing writes it: group 0 and every
   `exec_group` built with an app (`async_scheduler::set_router`). A plain pycvc `Exec`, a bare
@@ -4180,7 +4181,9 @@ hardened: nothing here uses groups, and a cross-host restore is not an in-proces
     - Then the isolation walk runs in `reach` mode (S3-Q2), with the scheduler's other processes
       as outsiders, the messages on the family's keys as the members' own, and the rest as
       outsiders' values.
-    - A refusal names the member, and for a shared object its path and the outsider's pid.
+    - A refusal names the member, and for a shared object its path and the outsider's pid. A call
+      made mid-step is refused (`current`). A value the codec refuses (a closure generator) comes
+      back as `unwritable`, not a throw. The node must be empty (`std::invalid_argument`).
     - Frozen, paused and parked members, fork families, watches and handlers are members, not
       refusals.
   - **`restore_family(node, env_for, pids)`**
@@ -4192,10 +4195,13 @@ hardened: nothing here uses groups, and a cross-host restore is not an in-proces
       follow and one outside it becomes -1, but pids inside values are not rewritten.
     - Afterwards the source's `take_pending_messages(key_roots, check.carried)` drops what the
       snapshot carried and returns what was sent since, for the host to forward. The host holds or
-      forwards sends under the family's keys from the snapshot until it switches their route.
+      forwards sends under the family's keys from the snapshot until it switches their route, and
+      nothing else takes from those keys meanwhile (the count is from the front).
   - **`env_for` (MC.7)**
     - It builds the environment of each context group (members that shared a keep_alive, a fork
       family, or a global scope): `restore_env{env, keep_alive, context}`, called once per group.
+      A fork child is told from a spawned one by the program it shares with its parent, so a
+      spawned child gets its own environment.
     - `rebind_natives` binds each member's natives in its own global scope, and reconnects every
       scope chain the walk made, a closure held in a value included. A scope several members'
       natives reach gets only the names all of them bind.

@@ -200,10 +200,13 @@ void rebind_natives(process &proc, const environment_ptr &natives);
 /// ran with, rebuilt by its host). Each member's global scope gets its own natives, where it binds
 /// none of their names (the environment a process ran with is its global scope); then each scope
 /// chain the walk made (`scopes`: the frames', the handlers', those of closures held in values) is
-/// reconnected once, its outermost scope extending what the natives of the member whose part
-/// first reached it extend. A scope several members' natives reach (a global scope they share; the
+/// reconnected once, its outermost scope extending what the natives of the first member that
+/// reached it extend. A scope several members' natives reach (a global scope they share; the
 /// decoded copy of the stdlib scope every chain ends at) gets only the names all of those natives
-/// bind, so one member's natives (a provider another lacks) don't reach another through it.
+/// bind, and none when one of those members has no natives, so one member's natives (a provider
+/// another lacks) don't reach another through it. What the first's natives extend does: hosts
+/// whose natives differ only in their own scope, over one shared base, keep each to its member.
+/// A scope that only a pending message reaches counts as the first member's.
 void rebind_natives(std::span<const process_ptr> members, std::span<const environment_ptr> natives,
                     std::span<const decoded_scope> scopes);
 
