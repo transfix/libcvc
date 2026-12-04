@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cvc {
@@ -155,6 +156,11 @@ HttpResponse cancelled_response(const HttpRequest &req) {
 
 class CurlHttpClient : public HttpClient {
 public:
+  CurlHttpClient() = default;
+  // `ca_pem`: the certificates https servers are verified against, in place of the system's
+  // (HttpClientOptions::ca_pem); empty, the system's.
+  explicit CurlHttpClient(std::string ca_pem) : ca_pem_(std::move(ca_pem)) {}
+
   HttpResponse send(const HttpRequest &req) override {
     if (req.cancelled && req.cancelled())
       return cancelled_response(req);
@@ -191,7 +197,17 @@ public:
 #if defined(_WIN32) && LIBCURL_VERSION_NUM >= 0x074700
     // Windows has no CA bundle file for OpenSSL to find: verify against the system's certificate
     // store, as a browser there does (7.71.0+; Schannel builds use it already).
-    curl_easy_setopt(h.get(), CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+    if (ca_pem_.empty())
+      curl_easy_setopt(h.get(), CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+#endif
+#if LIBCURL_VERSION_NUM >= 0x074D00
+    // Certificates of the client's own (make_http_client): they alone, the bundle file and
+    // directory and the system store left out. CURL_BLOB_COPY: curl keeps its own copy.
+    if (!ca_pem_.empty()) {
+      curl_blob blob{const_cast<char *>(ca_pem_.data()), ca_pem_.size(), CURL_BLOB_COPY};
+      curl_easy_setopt(h.get(), CURLOPT_CAINFO_BLOB, &blob);
+      curl_easy_setopt(h.get(), CURLOPT_CAPATH, static_cast<char *>(nullptr));
+    }
 #endif
     // NO CURLOPT_FAILONERROR: the facade reports a >= 400 (and a 304) with the status set, and the
     // CALLER decides what is an error — a cache must be able to see a 304.
@@ -269,12 +285,27 @@ public:
     resp.ok = true;
     return resp;
   }
+
+private:
+  std::string ca_pem_;
 };
 
 } // namespace
 
 namespace detail {
 std::unique_ptr<HttpClient> make_default_backend() { return std::make_unique<CurlHttpClient>(); }
+std::unique_ptr<HttpClient> make_backend(const HttpClientOptions &options, std::string *error) {
+#if LIBCURL_VERSION_NUM < 0x074D00
+  if (!options.ca_pem.empty()) {
+    if (error)
+      *error = "cvc::net: this libcurl (older than 7.77.0) takes no certificate from memory";
+    return nullptr;
+  }
+#else
+  (void)error;
+#endif
+  return std::make_unique<CurlHttpClient>(options.ca_pem);
+}
 void curl_global_init_once() { ensure_curl_global(); }
 } // namespace detail
 

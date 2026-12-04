@@ -635,6 +635,57 @@ TEST(AriadneOpeningRequest, ADocumentOutsideTheRequestersReachIsRefused) {
       << s.entry("near", "error");
 }
 
+// nicotina's shape (SH15): an application whose document loads the part that asks to open links
+// (main.ari loading nicotina.ari, granting it request.open). On its own its document is the
+// outermost and grants any token, but there is no mounts: slot around to open a document in, so
+// the part does not hold request.open: (has? "request.open") is false and app-open raises naming
+// the token, and it copies its links. Mounted in a shell that grants the token, the part holds it,
+// and its request opens the document in the shell's slot, beside the application.
+TEST(AriadneOpeningRequest, ALoadedPartHoldsRequestOpenOnlyWithASlotAroundToOpenIn) {
+  const char *const app = R"(meta: { name: App, min_libcvc: "0.0.0" }
+requires: [{name: request.open, optional: true}]
+root:
+  - load: feed.ari
+    as: feed
+    grants: [extend.tray, extend.settings, request.open]
+)";
+  {
+    TempDir dir("sh15_part_alone");
+    write_doc(dir.path, "feed.ari", kFeed);
+    write_doc(dir.path, "plain.ari", kPlain);
+    cvc::app a;
+    AppRuntime art(a, "ui.app");
+    LogBackend be;
+    art.set_backend(be);
+    art.load(write_doc(dir.path, "app.ari", app).string());
+    pump(art.runtime(), 3);
+    EXPECT_EQ(peek(a, "ui.app.includes.feed.holds"), "no") << "no slot around: no request.open";
+    put(a, "ui.app.includes.feed.link", (dir.path / "plain.ari").generic_string());
+    be.click = "Open the link";
+    pump(art.runtime(), 5);
+    EXPECT_EQ(peek(a, "ui.app.includes.feed.opened"), "") << "app-open raised, naming the token";
+    EXPECT_EQ(art.runtime().mounts().size(), 0u) << "nothing opened";
+  }
+  Opening s("sh15_part_in_shell");
+  write_doc(s.dir.path, "app.ari", app);
+  ASSERT_EQ(s.open("app", s.uri("app.ari"), true), "open") << s.entry("app", "error");
+  EXPECT_TRUE(contains(s.entry("app", "holds"), "request.open")) << s.entry("app", "holds");
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.app.includes.feed.holds"), "yes");
+  put(s.app, "ui.shell.includes.app.includes.feed.link", s.uri("plain.ari"));
+  s.click("Open the link");
+  ASSERT_TRUE(pump_until(
+      s.rt(), [&] { return !peek(s.app, "ui.shell.includes.app.includes.feed.opened").empty(); }));
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.app.includes.feed.opened"), "yes")
+      << peek(s.app, "ui.shell.includes.app.includes.feed.why");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.entry("plain", "status") == "open"; }))
+      << s.entry("plain", "error");
+  EXPECT_EQ(s.entry("plain", "requested_by"), "Feed") << "the part that asked";
+  bool beside = false;
+  for (const Runtime::MountState &m : s.rt().mounts())
+    beside = beside || m.scope == "ui.shell.includes.plain";
+  EXPECT_TRUE(beside) << "in the shell's slot, beside the application, not inside it";
+}
+
 // ── links: the badge, trusted publishers ────────────────────────────────────────────────────────
 
 #define NEEDS_HTTP()                                                                               \

@@ -342,6 +342,14 @@ void set_http_client(cvc::app &app, std::unique_ptr<HttpClient> client) {
   s.client.swap(next); // the one replaced goes once the lock is released, and its sends are done
 }
 
+std::unique_ptr<HttpClient> make_http_client(const HttpClientOptions &options, std::string *error) {
+  std::string why;
+  std::unique_ptr<HttpClient> client = detail::make_backend(options, &why);
+  if (error)
+    *error = client ? std::string() : why;
+  return client;
+}
+
 bool have_http_backend() {
   // Reflects the COMPILED capability, independent of any injected client: ask a fresh default
   // backend (the backend ctors are trivial). Null → false; curl/fetch → true.
@@ -388,6 +396,9 @@ public:
 
 namespace detail {
 std::unique_ptr<HttpClient> make_default_backend() { return std::make_unique<NullHttpClient>(); }
+std::unique_ptr<HttpClient> make_backend(const HttpClientOptions &, std::string *) {
+  return std::make_unique<NullHttpClient>(); // it makes no request, so it trusts no certificate
+}
 } // namespace detail
 
 #endif // no backend
