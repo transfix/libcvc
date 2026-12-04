@@ -116,6 +116,21 @@ std::size_t detail::live_groups(cvc::app &app) noexcept {
   return app.slot<app_groups>().live.load(std::memory_order_acquire);
 }
 
+namespace {
+// A TSan build, whose legs run the verify pump hook too (S3-Q15).
+#if defined(__SANITIZE_THREAD__)
+constexpr bool kThreadSanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+constexpr bool kThreadSanitizer = true;
+#else
+constexpr bool kThreadSanitizer = false;
+#endif
+#else
+constexpr bool kThreadSanitizer = false;
+#endif
+} // namespace
+
 struct exec_group::impl {
   // Declared first, so it goes last: collected and freed after the host, the scheduler and its
   // environments are gone (S1.5).
@@ -136,6 +151,12 @@ struct exec_group::impl {
   // An inline on_complete threw in this pump (as today, it ends the pump): pump() rethrows it
   // rather than failing the group.
   bool callback_threw = false;
+  // The verify pump hook (S3-Q15), under the token: whether it walks (the scheduler verifies, or
+  // a TSan build), the pumps it counted, what it walked and refused, and its scratch.
+  bool walks_movable = false;
+  std::uint64_t pumps = 0;
+  detail::verify_walk_counts_result walked;
+  std::vector<const process *> movable;
 };
 
 exec_group::exec_group(options o) : impl_(std::make_unique<impl>()) {
@@ -171,6 +192,7 @@ exec_group::exec_group(options o) : impl_(std::make_unique<impl>()) {
     base->frozen = true;
   }
   m.sched = std::make_unique<async_scheduler>(policy, std::move(base));
+  m.walks_movable = m.sched->verifies_pump_owner() || kThreadSanitizer;
   if (cvc::state *root = m.opts.watch_root ? m.opts.watch_root : tree)
     m.sched->set_watch_root(root);
   m.sched->set_parser_defaults(async_scheduler::host_parser_defaults());
@@ -390,6 +412,22 @@ pump_result exec_group::pump(const pump_budget &budget) {
     r.deadline_precise = left.precise;
     r.best_runnable = left.best_runnable;
     r.awaiting_frame = left.awaiting_frame;
+    // The verify pump hook (S3-Q15): every 1000th pump, each movable process walked on its own
+    // (counts mode, no census), between steps under the token. The walk itself stops an enforced
+    // build on an impossible count (fewer owners than references). Any other refusal is counted,
+    // its first logged, never asserted: two processes of one group may share a value (a broadcast's
+    // envelope, a host's value, a fork's frames). Off: one test of a bool.
+    if (m.walks_movable && ++m.pumps % 1000 == 0) {
+      s.movable_processes(m.movable);
+      for (const process *p : m.movable) {
+        const process *const members[] = {p};
+        const isolation_report v = check_isolated(members);
+        ++m.walked.walks;
+        if (!v && m.walked.refusals++ == 0)
+          note(m.opts.app, 2, "exec_group '" + m.opts.name + "': verify walk: " + v.message());
+      }
+      m.movable.clear();
+    }
   } catch (...) {
     if (m.callback_threw) {
       // An on_complete callback run inline threw: the host's exception, as today.
@@ -601,6 +639,10 @@ void exec_group::install(const environment_ptr &env, const std::string &name, na
 bool exec_group::failed() const { return impl_->failed.load(std::memory_order_acquire); }
 
 cycle_registry *exec_group::registry() const { return impl_->registry.get(); }
+
+detail::verify_walk_counts_result detail::verify_walk_counts(const exec_group &group) noexcept {
+  return group.impl_->walked;
+}
 
 exec_group *exec_group::current(const exec_context *ctx) { return ctx ? ctx->group : nullptr; }
 
