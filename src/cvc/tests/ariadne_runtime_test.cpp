@@ -8703,6 +8703,42 @@ TEST(AriadneRuntime, ARepeatedLoadedDocumentIsAnApplicationPerInstance) {
   EXPECT_FALSE(mb.toggle_shown["Camera 2"]);
 }
 
+// §5.25, transfix/libcvc#1683's comment: a repeated mount's windows are in the Windows menu, each
+// after its instance's application name, so one behind a maximized window can be brought back
+// (nicotina's client per site, mounted by sublevels' hub). Picking one opens it and raises it in
+// its instance's scope; a quit instance's windows are not listed.
+TEST(AriadneRuntime, WindowsMenuListsARepeatedMountsWindowsPerInstance) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  Widget m = fe_lab_mount();
+  m.repeat = "(int 2)";
+  m.scope = "includes.cam";
+  m.app_name = "Camera";
+  rt.set_root(group({menubar({menu("File", {})}), m}));
+  rt.render();
+  ASSERT_TRUE(mb.saw("toggle:Camera 1: FE")) << mb.dump();
+  ASSERT_TRUE(mb.saw("toggle:Camera 2: FE")) << mb.dump();
+  cvc::state &st = cvc::state::instance(app);
+  st("ui.demo.includes.cam.1.tree.fe.open").value(std::string("0"));
+  mb.click_toggle = "Camera 2: FE";
+  mb.log.clear();
+  rt.render();
+  mb.click_toggle.clear();
+  EXPECT_EQ(sval(app, "ui.demo.includes.cam.1.tree.fe.open"), "1");
+  EXPECT_EQ(sval(app, "ui.demo.includes.cam.0.tree.fe.raise"), "") << "only the one picked";
+  mb.pick = "Quit Camera 2";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("toggle:Camera 1: FE")) << mb.dump();
+  EXPECT_FALSE(mb.saw("toggle:Camera 2: FE")) << "a quit instance's windows go with it\n"
+                                              << mb.dump();
+}
+
 // §5.25 a mount's name: names its application, worked out each frame in the loader's scope: one
 // instance each with {i} filled in, and a name given twice told apart by a number. An instance
 // with no name keeps "<name> N".

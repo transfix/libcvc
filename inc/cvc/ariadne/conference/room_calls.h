@@ -214,6 +214,14 @@ public:
   // The app holds it until another (or null) is installed, or the app goes.
   static void install(cvc::app &app, std::shared_ptr<room_call_client> client);
   static std::shared_ptr<room_call_client> for_app(cvc::app &app);
+  // A mounted application with a relay of its own (transfix/libcvc#1683; relay_session.h's pool):
+  // its programs, those under `scope`, call through `client`, and get `unavailable` while it is
+  // null (its relay not joined yet, or lost), never the host's. for_scope finds the innermost such
+  // application `scope` is in, else the app's client.
+  static void install_scope(cvc::app &app, const std::string &scope,
+                            std::shared_ptr<room_call_client> client);
+  static void uninstall_scope(cvc::app &app, const std::string &scope);
+  static std::shared_ptr<room_call_client> for_scope(cvc::app &app, const std::string &scope);
 
 private:
   // Keep `done` and `progress` under `id`, and send `wire` (the request's CBOR); returns `id`.
@@ -224,7 +232,8 @@ private:
 };
 
 // (room-call ...), (room-call-async ...), (room-call-opts ...) and the room-run forms for every
-// document of `app`, against the client room_call_client::for_app(app) finds at each call.
+// document of `app`, against the client room_call_client::for_scope(app, <the program's scope>)
+// finds at each call.
 // Idempotent; register_room_intrinsics calls it.
 void register_room_call_intrinsics(cvc::app &app);
 

@@ -197,6 +197,12 @@ public:
   // program's per-frame work here (pycvc.ari.Host's events, on_frame hooks and watches), so
   // it runs whichever loop drives the frames. Hooks run in the order added.
   void add_frame_hook(std::function<void()> hook);
+  // A host extension's part in each mounts: entry's life (Runtime::MountEvent): `hook` runs as an
+  // application opens, before its state: and init:, and as it closes, on the host thread. The
+  // relay's (relay_session.h) joins a mounted application's relay: block. Throw from an open to
+  // refuse the mount. Hooks run in the order added.
+  using MountHook = std::function<void(const Runtime::MountEvent &)>;
+  void add_mount_hook(MountHook hook);
 
   // Run `script` as one of the document's action programs (Runtime::run_program): submitted in the
   // next drain(), and `done` (may be null) is called from a later drain() with "" when it finished,
@@ -529,6 +535,7 @@ private:
   std::vector<std::pair<std::string, std::string>> tests_; // the document's tests: block
   std::vector<LoadHook> loadHooks_;                        // add_load_hook, in order
   std::vector<std::function<void()>> frameHooks_;          // add_frame_hook, in order
+  std::vector<MountHook> mountHooks_;                      // add_mount_hook, in order
   // load()'s part for them: unload what the last document loaded, then hand each its block.
   void run_script_blocks(LoadResult &lr, const std::string &path);
   // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16) what this runtime keeps across runs

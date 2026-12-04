@@ -108,6 +108,24 @@ public:
   // Link the subscribed namespaces under `prefix` (the document's root), read-only.
   void link_subscriptions(const std::string &prefix);
 
+  // Mounted applications (transfix/libcvc#1683; attach_relay's pool). With `app_wide` false, the
+  // session's room-call client is not the app's, only its applications' (a session of its own for
+  // one of them). Before begin() or join().
+  void set_app_wide(bool app_wide);
+  // The application at `scope` uses this session: its relay.status and relay.joins go to
+  // <scope>.relay, its programs' room-call goes through it (unavailable while it is not joined),
+  // and `subscribe` is linked read-only under `scope`. A namespace the session does not mirror yet
+  // is added to it, and a joined session dials again for it (its calls in flight end unavailable).
+  void add_scope(const std::string &scope, const std::vector<std::string> &subscribe);
+  void remove_scope(const std::string &scope); // ... no longer (it closed)
+  std::size_t scopes() const;
+  // Send only this host's participant subtree (the client invariant a relay's bound writes keep):
+  // for an app with more than one session, whose shards all watch conf. After begin() or join().
+  void own_writes_only();
+  // A credential's token from the credential store of the principal `scope` runs as (an
+  // application's own: principal.h), in place of the host's.
+  void set_scope_token_source(const std::string &scope);
+
   bool joined() const;
   bool started() const; // join() succeeded or begin() was called
   // What the session is doing: "joined", "waiting for credential relaytok", "dialing",
@@ -132,6 +150,8 @@ public:
 
 private:
   void step(); // pump() without the status
+  std::string status_shown() const; // status(), with no countdown (it changes less often)
+  void write_status(const std::string &path, const std::string &shown);
   struct link;
   struct impl;
   std::shared_ptr<impl> _impl;
@@ -147,6 +167,20 @@ void register_relay_block(cvc::app &app);
 // with a credential, the join is begun and happens when the credential holds a token. Each frame
 // pumps the session, which dials a lost connection again. What happens is told to `note`. Returns
 // the session (not joined until a document loads).
+//
+// Mounted applications (transfix/libcvc#1683, ARIADNE.md §9.8.3): a mount hook on `rt` joins each
+// mounts: entry's relay: block as it opens, before its init:, and leaves it as it closes. Who it
+// joins as is its principal's (principal.h, ARIADNE_SHELL.md 4.12):
+//   - a `local` application's block is read as the document's is, `cli` over it. It shares a
+//     connection (the document's, or another application's) whose URL, room, CA, token and
+//     credential are its own and whose principal's network (net_policy, credential_store) is the
+//     same; else it gets one of its own.
+//   - a sandboxed one (file:, remote:) gets a connection of its own, never the host's flags: its
+//     URL's origin must be one its principal's network allows, and its token is a credential of
+//     its own principal's (credential:NAME, oidc:NAME) or none; env:, file: and password: refuse
+//     the mount.
+// Its subscriptions are linked under its scope, relay.status and relay.joins written there, and
+// its programs' room-call goes through its connection (room_call_client::for_scope).
 std::shared_ptr<relay_session> attach_relay(cvc::app &app, AppRuntime &rt, relay_join cli,
                                             std::function<void(const std::string &)> note = {});
 

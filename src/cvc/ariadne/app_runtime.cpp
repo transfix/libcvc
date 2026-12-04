@@ -102,6 +102,11 @@ AppRuntime::AppRuntime(cvc::app &app, std::string prefix, SceneAdapter *scene)
   rt_.set_mount_loader([this](const MountRequest &rq) { return load_mount_checked(rq); });
   // 4.12 (SH14) what a link names, for a mounted document's request.open (app-open) and app-info.
   rt_.set_link_prober([this](const std::string &uri) { return probe_link(uri); });
+  // transfix/libcvc#1683 each application's life, for the host's extensions (its relay).
+  rt_.set_mount_hook([this](const Runtime::MountEvent &e) {
+    for (const MountHook &h : mountHooks_)
+      h(e);
+  });
 }
 
 void AppRuntime::step_world(std::uint64_t n) {
@@ -134,6 +139,7 @@ bool AppRuntime::restart_world() {
 }
 
 AppRuntime::~AppRuntime() {
+  rt_.set_mount_hook(nullptr); // #1683 the hooks are ours, and go before rt_ closes its mounts
   if (kept_) { // ARIADNE_SHELL.md 4.13 what changed since the last write, while rt_ is whole
     try {
       keep_settings(true);
@@ -627,6 +633,11 @@ void AppRuntime::add_load_hook(LoadHook hook) {
 void AppRuntime::add_frame_hook(std::function<void()> hook) {
   if (hook)
     frameHooks_.push_back(std::move(hook));
+}
+
+void AppRuntime::add_mount_hook(MountHook hook) {
+  if (hook)
+    mountHooks_.push_back(std::move(hook));
 }
 
 ScriptLane &AppRuntime::use_script_engine(std::shared_ptr<ScriptEngine> engine) {

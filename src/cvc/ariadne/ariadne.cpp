@@ -3078,6 +3078,15 @@ struct Runtime::Impl {
     // `root` and the scope it resolves in. How many there are changes, so each frame's menu lists
     // that frame's instances, each under its own title.
     std::vector<std::pair<const Widget *, std::string>> repeated;
+    // The windows in a repeated mount (`repeat:` on a load:, nicotina's client per site; #1683's
+    // comment): the mount's template, the scope it sits in, and its windows, each with the scope
+    // inside an instance it resolves in ("" the instance's own, includes.<as> a static load:'s).
+    struct MountWindows {
+      const Widget *mount = nullptr;
+      std::string scope;
+      std::vector<std::pair<const Widget *, std::string>> windows;
+    };
+    std::vector<MountWindows> repeated_mounts;
     std::set<std::string> toggled; // the open-state paths a menu item of the document toggles
     // §5.22 the tray's clock: the document's `clock:` (-1 none, 0 off, 1 on), and whether a
     // `- clock` entry in a menubar places it (else it goes last, at the bar's right end).
@@ -3192,6 +3201,7 @@ struct Runtime::Impl {
   Runtime::MountLoader mount_loader_;
   // ARIADNE_SHELL.md 4.13 (SH16) told as each entry opens, so what it kept goes back first.
   std::function<void(const Runtime::KeptApp &)> app_opening_;
+  std::function<void(const Runtime::MountEvent &)> mount_hook_; // #1683 the host's relay pool
   // One child of a mounts: slot's key, by its sub-prefix (<the slot's scope>.includes.<as>).
   struct MountSlot {
     std::string slot_key;     // the slot's state key, resolved: the entry is <slot_key>.<as>
@@ -7039,6 +7049,28 @@ void Runtime::Impl::plan_windows_menu() {
             a.name_bind = w.app_name_bind;
             p.apps.push_back(std::move(a));
           }
+          // ... and its windows, listed per instance (repeated_windows): the walk does not go into
+          // a repeated widget, whose instances are made as it is drawn.
+          WindowsMenuPlan::MountWindows mw{&w, scope, {}};
+          std::vector<std::pair<const Widget *, std::string>> in;
+          for (auto c = w.children.rbegin(); c != w.children.rend(); ++c)
+            in.emplace_back(&*c, std::string());
+          while (!in.empty()) {
+            auto [c, at] = in.back();
+            in.pop_back();
+            if (!c->repeat.empty())
+              continue; // a repeat within an instance: drawn, not listed
+            if (c->kind == Kind::Window && (c->id.empty() ? c->label : c->id) != kSceneWindowId) {
+              mw.windows.emplace_back(c, at);
+              p.any_closable = p.any_closable || c->closable;
+            }
+            const std::string inner =
+                c->scope.empty() ? at : (at.empty() ? c->scope : at + "." + c->scope);
+            for (auto g = c->children.rbegin(); g != c->children.rend(); ++g)
+              in.emplace_back(&*g, inner);
+          }
+          if (!mw.windows.empty())
+            p.repeated_mounts.push_back(std::move(mw));
         }
         continue;
       }
@@ -7220,6 +7252,44 @@ std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
       out.push_back(std::move(r));
     }
   }
+  // #1683's comment: the windows of each instance of a repeated mount, after its application's
+  // name ("tx.wtf: Sign in"), so a window behind a maximized one can be brought back.
+  for (const WindowsMenuPlan::MountWindows &m : windows_menu.repeated_mounts) {
+    RepeatInstances live;
+    {
+      const ScopedTo in(*this, m.scope, nullptr);
+      live = eval_repeat(*m.mount);
+    }
+    for (int i = 0; i < live.count; ++i) {
+      const InstanceTokens tok = live.tokens(i);
+      const auto fill = [&tok](std::string s) {
+        replace_in(s, kIndexToken, tok.idx);
+        replace_in(s, kKeyToken, tok.key);
+        return s;
+      };
+      const std::string inst = resolve_bind(m.scope, instance_scope(m.mount->scope, tok));
+      if (!quit_apps.empty() && !app_running(inst))
+        continue; // a quit application's windows come back with it
+      std::string app_name;
+      for (const WindowsMenuPlan::App &a : frame_apps)
+        if (a.scope == inst)
+          app_name = a.name;
+      for (const auto &[w, at] : m.windows) {
+        RepeatedWindow r;
+        const std::string id = fill(w->id.empty() ? w->label : w->id);
+        const std::string scope = at.empty() ? inst : resolve_bind(inst, fill(at));
+        r.id = scope + "/" + id;
+        r.open_path = resolve_bind(scope, "tree." + id + ".open");
+        r.raise_path = resolve_bind(scope, "tree." + id + ".raise");
+        if (windows_menu.toggled.count(r.open_path))
+          continue;
+        r.title = fill(w->label.empty() ? id : w->label);
+        if (!app_name.empty())
+          r.title = app_name + ": " + r.title;
+        out.push_back(std::move(r));
+      }
+    }
+  }
   return out;
 }
 
@@ -7230,7 +7300,9 @@ bool Runtime::Impl::windows_menu_listed(const WindowsMenuPlan::Item &it) {
 bool Runtime::Impl::windows_menu_has_items() {
   return std::any_of(windows_menu.items.begin(), windows_menu.items.end(),
                      [&](const WindowsMenuPlan::Item &it) { return windows_menu_listed(it); }) ||
-         !frame_apps.empty() || (!windows_menu.repeated.empty() && !repeated_windows().empty());
+         !frame_apps.empty() ||
+         ((!windows_menu.repeated.empty() || !windows_menu.repeated_mounts.empty()) &&
+          !repeated_windows().empty());
 }
 
 void Runtime::Impl::emit_windows_menu(const std::string &title) {
@@ -8280,6 +8352,18 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
       return refuse_mount(slot, why);
     slot.principal = scope_principal(app, sub).principal; // as the store keys it
   }
+  // transfix/libcvc#1683 the host joins its relay: block for it, or shares a connection, as its
+  // principal allows (recorded above), before its init: runs, as a document's is joined before
+  // its own. A block it cannot join (a wrong key, a sandboxed one's env: token) refuses it.
+  if (mount_hook_) {
+    try {
+      mount_hook_({true, sub, r.wrapper.app_name.empty() ? slot.name : r.wrapper.app_name,
+                   slot.canonical, r.wrapper.relay});
+    } catch (const std::exception &e) {
+      clear_scope_principal(app, sub);
+      return refuse_mount(slot, e.what());
+    }
+  }
   slot.wrapper = std::make_unique<Widget>(std::move(r.wrapper));
   if (!slot.wrapper->app_name.empty())
     slot.name = slot.wrapper->app_name;
@@ -8338,6 +8422,13 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
   const auto it = mount_slots_.find(sub);
   if (it == mount_slots_.end())
     return;
+  if (mount_hook_ && it->second.wrapper) { // #1683 its relay goes with it (or its share of one)
+    try {
+      mount_hook_({false, sub, it->second.name, it->second.canonical, it->second.wrapper->relay});
+    } catch (const std::exception &e) {
+      warn_once(std::string("ari: closing '") + it->second.as + "': " + e.what());
+    }
+  }
   quit_app(sub); // its tick, its actions and every process under it, their children too
   // 4.12: its programs and their children are gone (cleared only now, so none is built in between
   // as the scope's parent); the next open records it again.
@@ -14712,6 +14803,10 @@ std::vector<Runtime::KeptApp> Runtime::kept_apps() const {
 
 void Runtime::set_app_opening(std::function<void(const KeptApp &)> fn) {
   m_->app_opening_ = std::move(fn);
+}
+
+void Runtime::set_mount_hook(std::function<void(const MountEvent &)> fn) {
+  m_->mount_hook_ = std::move(fn);
 }
 
 void Runtime::set_sandbox_options(const SandboxOptions &options) { m_->sandbox_options_ = options; }

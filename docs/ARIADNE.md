@@ -6252,7 +6252,9 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   state keys (`tree.<id>.*`) are the mount's own, as before.
 - **A repeated mount** (`repeat:`) is an application per instance, named "<name> 1", "<name> 2"
   and so on, each in its instance's scope (`includes.<as>.<i>`). Each can be quit and restarted on
-  its own. How many there are is worked out each frame, as the repeat's count is. An instance is
+  its own. Its instances' windows are listed in the Windows menu too, each after its
+  instance's name ("tx.wtf: Sign in"), so one behind a maximized window can be brought back
+  (libcvc 4.0.13; before, only a non-repeated mount's windows were). How many there are is worked out each frame, as the repeat's count is. An instance is
   made once from its template, not copied each frame: it is a whole loaded document.
 - **A name of the loader's** (`name:` on the `load:`, libcvc 4.0.7) names the application instead,
   worked out each frame in the loader's scope: a state key, or an expression on the read lane
@@ -9721,6 +9723,33 @@ relay:
   reconnect, …) under the document's root, for a status line or a test to wait on.
 - A subscribed namespace lands at its own path and is linked read-only under the document's root,
   so `cyprov.projects.acme` binds as any of the document's state.
+- **Mounted applications** (a `mounts:` entry, a shell's catalog; libcvc 4.0.13,
+  transfix/libcvc#1683). An application's own `relay:` block is joined as it opens, before its
+  `state:` and `init:`, and left as it closes. Where the connection comes from follows its
+  principal (ARIADNE_SHELL.md 4.12, SH11: credentials are per principal):
+  - A `local` application (the shell's catalog) reads its block as the document does, the host's
+    `--relay` flags over it. It **shares** a connection whose relay, room, CA and token or
+    credential are the same and whose principal's network is the same (no `net_policy` or
+    `credential_store` of its own): the document's, or another application's. So a shell's
+    catalog applications signed in with one credential (`txwtf.<host>`) are one participant.
+    Otherwise it gets a connection of its own, with a participant id of its own.
+  - A sandboxed one (`file:`, `remote:`) always gets its own. It never takes the host's flags or
+    a secret from the host: its token is a credential of its own principal's (`credential:NAME`,
+    `oidc:NAME`) or none, and `env:`, `file:` or `password:` refuses the mount, as does a relay
+    whose origin its principal's network does not reach (a `net.origin` grant names it).
+  - Its subscriptions are linked read-only under its scope (`includes.<as>.svc`), and no other
+    application's are; its `relay.status` and `relay.joins` are at `includes.<as>.relay` (`not
+    joined` once it closes); its programs' `room-call` goes through its connection, with progress
+    in its own `calls.<fn>`, and answers `unavailable` while that is not joined, never through the
+    host's. An application with no `relay:` block calls through the document's relay, as before.
+  - A shared connection that is joined and does not mirror a namespace an application asks for
+    dials again (once), since the relay's snapshot comes as a link opens: calls in flight on it
+    then end `unavailable`.
+  - With more than one connection in an app, each sends only its own participant's subtree (what
+    a relay's bound writes accept anyway). Two relays with a room of the same name meet at
+    `conf.rooms.<room>` in the app's tree.
+  - A `load:` module's `relay:` block is not joined (it is part of its document, which holds the
+    relay): the load warns.
 - **TLS for native clients.** `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over
   TLS, and clients dial `grpcs://`. The WebSocket listener stays plain: a reverse proxy terminates
   TLS for browsers, and the native client has no `wss://` yet.

@@ -906,8 +906,10 @@ nothing. A reader that is not a relay warns. **Guide:** §9.7.
 **Schema:** `$defs/document/properties/relay`. **When:** load step 12, by a host that joins a
 relay.
 
-The relay to join: its URL, or a map with `url:`. A reader that does not join relays warns.
-**Guide:** §9.8.3.
+The relay to join: its URL, or a map with `url:`. A reader that does not join relays warns. A
+document mounted as an application (a `mounts:` entry) has its own joined as it opens, before its
+`init:`, through a connection its principal may share, and left as it closes; a `load:` module's
+is not joined, and the reader warns. **Guide:** §9.8.3.
 
 #### `world:`
 
