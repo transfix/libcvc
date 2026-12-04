@@ -54,6 +54,9 @@ TEST(MovesInterfaces, TheRouterHandsOutOneGatePerOwner) {
 struct test_targets final : se::detail::spawn_targets {
   explicit test_targets(std::string o) : owner_(std::move(o)) {}
   const std::string &owner() const noexcept override { return owner_; }
+  // S3b.0's entry points: the registry never calls them.
+  int place(se::detail::spawn_request &&) override { return -1; }
+  std::optional<se::published_process> ended(int) const override { return std::nullopt; }
   std::string owner_;
 };
 
