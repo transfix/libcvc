@@ -17926,3 +17926,133 @@ TEST(AriadneIsolatedDocs, S3bA_IdleCountsTheSpawnGroups) {
   EXPECT_FALSE(art.idle()) << "idle() missed a running child in a spawn group";
   art.wait_idle(); // no kernel in flight: returns at once
 }
+
+// --- S3b: isolated spawns (S3.md 4) ---
+//
+// K's second round (S3b.7: IS-10), against S3b.6's document spawn set (ariadne.exec.spawn_groups,
+// S3-Q12) and S3b.4's kill_owner gate (S3-Q10). Oracles are outcomes and counts; nothing asserts
+// time.
+
+namespace {
+
+// IS-10's view of its children's async calls: each child parks in (is10-park), whose kernel runs
+// until its call is cancelled (its process killed), and the cancel hook records, on the thread that
+// kills, whether the document's spawn set was still registered under its owner then.
+struct is10_watch {
+  cvc::app *app = nullptr;
+  std::string owner; // set before any child is spawned, read only after
+  std::thread::id host;
+  std::atomic<int> started{0}, cancelled{0}, while_registered{0}, on_host{0}, ended{0};
+};
+
+} // namespace
+
+// IS-10 (td 8.5; S3-Q12's ~Impl, S3-Q10): a Runtime torn down with eight children parked in the
+// four spawn groups of its isolated `any` document (ariadne.exec.spawn_groups 4, no action group),
+// each child in an async call whose kernel runs until the call is cancelled, at least one child in
+// every spawn group (Runtime::spawn_groups). The oracle for "pool.kill_owner acknowledged": every
+// child's call is cancelled (so the child killed) while the document's spawn set is still
+// registered in the router, and on the host thread: so by the pool's kill_owner, which ~Impl calls
+// before the set's teardown (which unregisters the set before it destroys its groups) and which
+// drains each spawn group inline (nothing pumps them during ~Impl) and returns only when every
+// group has applied it. The children are gone before the contexts are freed (ASan in CI): every
+// kernel ended, no group is left, no child's pid is in the directory, no set is registered.
+TEST(SpawnContext, IS10_TeardownWithChildrenInFourSpawnGroups) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  spawn_groups(app, 2, "4");
+  app.setThreadPoolSize(16); // each child's io kernel holds a background thread until cancelled
+  auto w = std::make_shared<is10_watch>();
+  w->app = &app;
+  w->host = std::this_thread::get_id();
+  se::async_options io;
+  io.io = true;
+  register_action_intrinsics(
+      app,
+      [w, io](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
+        if (!ictx.host)
+          return;
+        se::register_async_fn(
+            env, *ictx.host, "is10-park",
+            [w](std::span<const se::value_t>) -> se::async_kernel {
+              return [w](se::async_call &call) -> se::value_t {
+                struct gate {
+                  std::mutex m;
+                  std::condition_variable cv;
+                  bool cancelled = false;
+                };
+                auto g = std::make_shared<gate>();
+                call.on_cancel([w, g] {
+                  if (w->app->exec_router().spawn_targets_of(w->owner) != nullptr)
+                    ++w->while_registered;
+                  if (std::this_thread::get_id() == w->host)
+                    ++w->on_host;
+                  ++w->cancelled;
+                  std::lock_guard<std::mutex> lock(g->m);
+                  g->cancelled = true;
+                  g->cv.notify_all();
+                });
+                ++w->started;
+                {
+                  std::unique_lock<std::mutex> lock(g->m);
+                  g->cv.wait_for(lock, std::chrono::seconds(60), [&] { return g->cancelled; });
+                }
+                ++w->ended;
+                return se::value_t(int64_t(0));
+              };
+            },
+            io);
+      },
+      se::provider_affinity::any);
+  std::vector<int> pids;
+  {
+    Runtime rt(app, "docs.is10");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({}, {}, true, true);
+    rt.set_root(group({text("is10")}));
+    se::exec_group *const g = rt.isolated_group();
+    ASSERT_NE(g, nullptr) << rt.isolation_reason();
+    EXPECT_TRUE(rt.action_groups().empty());
+    const std::vector<se::exec_group *> spawns = rt.spawn_groups();
+    ASSERT_EQ(spawns.size(), 4u);
+    EXPECT_EQ(se::detail::live_groups(app), 5u);
+    w->owner = g->opts().owner;
+    ASSERT_TRUE(app.exec_router().spawn_targets_of(w->owner) != nullptr);
+    std::string how = "pending";
+    rt.run_program("(for i (range 8) (spawn-isolated " + dsl_str("(begin (is10-park) \"never\")") +
+                       "))",
+                   [&how](const std::string &h) { how = h; });
+    const auto t0 = std::chrono::steady_clock::now();
+    while ((w->started.load() < 8 || how == "pending") &&
+           std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60)) // a hang guard only
+      isolated_frame(app, rt);
+    ASSERT_EQ(w->started.load(), 8) << "not every child parked in its call";
+    EXPECT_EQ(how, "");
+    std::vector<int> per_group(spawns.size(), 0);
+    for (std::size_t k = 0; k < spawns.size(); ++k)
+      for (const se::process_info &p : spawns[k]->sched().list_processes())
+        if (!se::is_finished(p.status)) {
+          ++per_group[k];
+          pids.push_back(p.pid);
+        }
+    std::printf("IS-10: children per spawn group: %d %d %d %d\n", per_group[0], per_group[1],
+                per_group[2], per_group[3]);
+    for (std::size_t k = 0; k < spawns.size(); ++k)
+      EXPECT_GE(per_group[k], 1) << "spawn group " << k << " holds no live child";
+    EXPECT_EQ(pids.size(), 8u);
+    EXPECT_EQ(w->cancelled.load(), 0);
+  } // ~Runtime: pool.kill_owner, then the set's teardown, then the document's
+  EXPECT_EQ(w->cancelled.load(), 8) << "a child's call was not cancelled: the child was not killed";
+  EXPECT_EQ(w->while_registered.load(), 8)
+      << "a child was killed once its set's teardown had begun: not by the pool's kill_owner";
+  EXPECT_EQ(w->on_host.load(), 8) << "a child was killed off the host thread";
+  EXPECT_EQ(w->ended.load(), 8) << "a kernel outlived its group";
+  EXPECT_EQ(se::detail::live_groups(app), 0u) << "a group of the document was left";
+  EXPECT_TRUE(app.exec_router().spawn_targets_of(w->owner) == nullptr);
+  ASSERT_EQ(pids.size(), 8u);
+  for (const int pid : pids)
+    EXPECT_FALSE(app.exec_router().directory().find(pid).has_value())
+        << "pid " << pid << " is still in the directory";
+  clear_action_intrinsics(app);
+}
