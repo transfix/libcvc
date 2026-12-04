@@ -5695,7 +5695,10 @@ adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene,
 scene is not drawn, with a warning. arigl's terminal scene (TerminalScene, `arigl --terminal`) has
 `gl.scene` but draws only the document's own scene (`SceneAdapter::draws_mounts` is false): a
 `mounts:` slot there refuses a document with a scene too, naming that, a `load:`'s scene is not
-drawn, with a warning, and the main view shows no application's scene. Either way the mount's scene
+drawn, with a warning, and the main view shows no application's scene. On either host a document
+that lists `{name: gl.scene, optional: true}` in its `requires:` (it works without its scene) is
+not refused: it opens without the scene, as a `load:` runs. So an application that travels as a
+link opens in the terminal too (ARIADNE_SHELL.md 4.12, SH15). Either way the mount's scene
 window stays hidden (`<sub>.ariadne.scene` stays 0), and the Windows menu does not list it. Its
 world still runs (ARIADNE_WORLDS.md section 14, "Headless first"), as the document's own does on
 such a host: on a clock of its own at its sub-prefix, held while it holds in the background.
@@ -7728,7 +7731,10 @@ value split at spaces (and, for
 A mounted document's `(app-close)`, `(app-focus)` and `(app-signal)` raise a `PermissionError`.
 Its `(app-open)` and `(app-info)` ask its shell, under `request.open` (without it, a
 `PermissionError` naming the token), and park the program until the shell knows what the URI
-names:
+names. The token holds only where there is a `mounts:` slot around the document to open one in:
+a part an application loads and grants it to (nicotina's `nicotina.ari`, from `main.ari`) holds it
+in a shell, and not when the application runs on its own, where `(has? "request.open")` is
+false:
 
 ```
 (app-open URI [OPTS])  open URI as the shell's own application, beside this one: an entry in the
@@ -8412,6 +8418,14 @@ general flags every runtime shares, parsed by
 [`host_cli.h`](../inc/cvc/ariadne/host_cli.h). Whatever follows the document is the
 document's (§5.6): `ari run doc.ari --help` prints the document's own usage. A general
 flag written after the document goes to the document, and `ari` points that out.
+
+`ari snapshot --click TEXT` (repeatable) clicks, after the frames, where each TEXT is drawn, in
+order: the left button pressed and released on its second cell, as a terminal reports a click, so
+the document takes it as the user's own input (a link's `on_link:`, a button's `on:`, and so a
+`request.open`, §6.8). It then draws a few frames and, with the network on, waits as `snapshot`
+does, before the next. A TEXT that no frame shows within `--settle` seconds fails the snapshot
+(exit 1, after the last frame). The column is counted in characters, so a wide glyph before TEXT
+on its row moves the click.
 
 Three of the general flags are for pictures. `--graphics auto|kitty|sixel|iterm|color|mono` sets
 how images draw (see *Pixel graphics* in §4), and `--image NAME=FILE` publishes a picture
@@ -9863,9 +9877,12 @@ arigl run --net-allow https://tx.wtf --credential-store nicotina share/nicotina/
 
 The flags hold for `run`, `snapshot`, `check` and `info` alike. With the network on, `ari
 snapshot` and `arigl snapshot` (in a window or with `--terminal`) keep running after their
-frames until the document is idle, no request in flight and no program step waiting (a program
-parsing one reply before it sends the next is not idle), for three steps running, at most 10 s
-(`--settle S` sets another limit, for a slow server or a slow build).
+frames until the document is idle, no request in flight, no program step waiting (a program
+parsing one reply before it sends the next is not idle) and no dataset loading (`data:`, its own
+or a mounted document's: `DataStore::loading`), for three steps running, at most 10 s
+(`--settle S` sets another limit, for a slow server or a slow build). A frame can start work of
+its own (a `mounts:` entry opens, a request to open a document is answered, and what opens loads
+its datasets and runs its `init:`), so the wait goes on after a frame that left work behind.
 So one frame shows what a document that signs in and fetches brought back, and CI can render it
 against a local test server. `ari snapshot` prints the programs' warnings after the frame, as
 `arigl snapshot` does.
@@ -10114,6 +10131,15 @@ A host of its own turns the network on with `AppRuntime::enable_net(NetHostConfi
 `AriRuntime::enable_net`, before `load()`; the runtime turns it off again when it is
 destroyed. `register_net_intrinsics(app)` alone still registers unchecked verbs with no
 credentials, for an embedding program that vouches for its documents.
+
+**Which certificates https trusts.** Natively, the system's: the CA bundle libcurl was built with,
+and on Windows the system's certificate store. A host or a test whose servers have a certificate
+of their own gives the app a client that trusts its authority instead, with
+`cvc::net::set_http_client(app, cvc::net::make_http_client({ca_pem}))`
+([`http_client.h`](../inc/cvc/net/http_client.h), `HttpClientOptions`): those PEM certificates
+alone, for that app alone; another app's client is not touched. `shell_remote_golden` serves
+https this way from a localhost server whose certificate the test makes as it runs. In a
+browser the browser decides, and `make_http_client` with certificates returns null.
 
 ### 10.4 JSON replies
 
@@ -10862,6 +10888,17 @@ that directory as the `ari-golden-<OS>-<lane>` artifact.
    lines, a volume) checked so far has needed one. The eight documents added from 2026-11-20 to
    11-24 merged without one, so master's macOS package lanes, and those of the v4.0.3 to v4.0.8
    tags, failed on them.
+
+`cvcgl_shell_remote_golden` ([`cvcgl_shell_remote_golden.cpp`](../src/cvcGL/test/cvcgl_shell_remote_golden.cpp))
+is one more golden with the same setup and tolerance, for a picture no `.ari` alone can make:
+the real shell opens a signed archive from a localhost https server when the test clicks a link
+in a feed with ImGui's pointer (ARIADNE_SHELL.md 4.12, SH15), and the opened application's
+scene window is compared with `golden/shell_remote.png`, its work area only (its title carries
+the server's port). It writes its `.actual` and `.diff` PNGs beside this test's, and refuses to
+write a reference golden from anything but llvmpipe; `CVC_GOLDEN_VARIANT` works as here. macOS
+compares with `golden/shell_remote.macos.png`, the package-macos jobs' own render (Apple Software
+Renderer, 2026-12-02): against the llvmpipe golden it had 139 pixels beyond 40, all on the
+silhouettes of the sun and the planets.
 
 The test skips in a build without ImGui (`CVC_ENABLE_IMGUI`) or the YAML loader, without a GL
 that rasterises, or where ImGui's GL backend cannot start on VTK's context (VTK's EGL fallback

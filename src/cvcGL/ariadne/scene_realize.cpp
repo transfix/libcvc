@@ -2805,7 +2805,10 @@ cvc::world_clock::step_result tick_scene(RealizedScene &realized, vtkRenderer *r
       cvc::gl::physics_scene_binding &view = *realized.physics_binding;
       if (realized.world_worker) {
         // D3: the worker steps it (and captures its poses); this thread publishes what it ran,
-        // under the frame's lock (AriRuntime::frame), with the world's syncs.
+        // under the frame's lock (AriRuntime::frame), with the world's syncs. On the frame's thread
+        // (OW7e) the holon takes here the steps follow() would.
+        if (!realized.world_worker->threaded())
+          realized.world_worker->catch_up();
         if (const std::string failed = realized.world_worker->error(); !failed.empty())
           throw std::runtime_error(failed);
         realized.world->publish_due();

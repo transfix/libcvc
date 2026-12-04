@@ -272,6 +272,10 @@ public:
   // `timeout_seconds` (negative: as long as it takes). True when it is ready.
   bool wait(const std::string &path, double timeout_seconds = -1.0);
 
+  // Whether a load is running now (a worker that has not finished): what a host's settle waits
+  // for besides its requests (AppRuntime::idle), so a snapshot shows a dataset that was loading.
+  bool loading() const;
+
   // The network for https:// and cvcpkg:// sources. By default the host's (enable_net); a host
   // that vouches for its documents, or a test, sets one here (null: every origin).
   void set_network(std::shared_ptr<const cvc::net::NetPolicy> policy);

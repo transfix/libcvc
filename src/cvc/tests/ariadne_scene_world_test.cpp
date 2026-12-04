@@ -4764,6 +4764,59 @@ TEST(AriadneWorldVehicles, APoseDocumentsHashIsPinned) {
     EXPECT_EQ(hash, 0xcbe4b2596cd56330ull) << "state hash " << hex;
 }
 
+// The same document's world in the host's local holon on the frame's thread, as arigl runs it
+// (OW7e): the host's clock a frame of ticks at a time, the holon caught up to it and what ran
+// published, each frame. The world reads the table where its host's follow() would, so the hash at
+// tick 60 is the one pinned above.
+TEST(AriadneWorldVehicles, APoseDocumentInTheHostsHolonHashesAsFollowed) {
+  REQUIRE_YAML();
+  const fs::path path = fs::path(__FILE__).parent_path() / "data" / "ariadne_pose_entities.ari";
+  if (!fs::exists(path))
+    GTEST_SKIP() << "no source tree beside this test: " << path.string();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const auto run = [&](bool holon, std::uint64_t per_frame) {
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    art.drain();
+    SceneWorld *w = art.scene_world();
+    if (!w || !w->vehicles())
+      return std::string("no world");
+    art.set_world_external(true);
+    cvc::world_clock &wc = app.world_clock();
+    std::unique_ptr<world_worker> ww;
+    if (holon) {
+      world_worker::options o;
+      o.threaded = false;
+      ww = std::make_unique<world_worker>(*w, wc, o);
+    } else {
+      w->follow(wc);
+    }
+    for (int i = 0; i < 400 && w->world().tick() < 60; ++i) {
+      wc.advance_ticks(per_frame);
+      if (ww) {
+        ww->catch_up();
+        w->publish_due();
+      } else {
+        w->follow(wc);
+      }
+      art.drain();
+    }
+    char hex[24];
+    std::snprintf(hex, sizeof(hex), "%016llx",
+                  static_cast<unsigned long long>(w->world().state_hash()));
+    return std::to_string(w->world().tick()) + " " + hex + " " +
+           std::to_string(w->vehicles()->size());
+  };
+  for (const std::uint64_t per_frame : {std::uint64_t{1}, std::uint64_t{4}}) {
+    const std::string followed = run(false, per_frame), in_holon = run(true, per_frame);
+    EXPECT_EQ(in_holon, followed) << per_frame << " ticks a frame";
+    std::printf("[pose-document] %llu ticks a frame: followed %s, in the holon %s\n",
+                static_cast<unsigned long long>(per_frame), followed.c_str(), in_holon.c_str());
+  }
+}
+
 // A server document places entities through its published namespace: its program writes the
 // table (an entry and its pose each tick); the world here reads it, as a relay client's does once
 // the relay replicates it.
@@ -9964,12 +10017,12 @@ TEST(AriadneWorldGym, FleetBench) {
 // local server-role holon on a thread of its own, its clock tick for tick behind the host's. It
 // runs the steps the host's own follow() would: the same vehicles at the same poses, bit for bit,
 // through a restart (the clock back to tick 0); what they publish, the host's thread writes.
+// OW7e: the same holon on the frame's thread (options::threaded false, catch_up where follow()
+// would be) runs them too, bit for bit, in every build.
 TEST(AriadneWorldWorker, StepsTheWorldAsTheHostsFollowWould) {
   REQUIRE_YAML();
   if (!jolt())
     GTEST_SKIP() << "a holon's world needs Jolt";
-  if (!world_worker::available())
-    GTEST_SKIP() << "no threads: the world steps on its host's frame";
   std::string doc = fleet_bench_doc("");
   const std::string arch = "      humvee: { vehicle: humvee, controllers: [nav@1, none] }\n";
   doc.insert(
@@ -9987,7 +10040,9 @@ TEST(AriadneWorldWorker, StepsTheWorldAsTheHostsFollowWould) {
     std::uint64_t steps = 0;
     int captures = 0;
   };
-  const auto go = [&](bool threaded) {
+  enum class mode { plain, frame, thread };
+  const auto go = [&](mode m) {
+    const bool threaded = m == mode::thread;
     result r;
     cvc::app app;
     AppRuntime art(app, "");
@@ -10002,18 +10057,23 @@ TEST(AriadneWorldWorker, StepsTheWorldAsTheHostsFollowWould) {
     cvc::world_clock &wc = app.world_clock();
     std::atomic<int> captures{0};
     std::unique_ptr<world_worker> ww;
-    if (threaded) {
+    if (m != mode::plain) {
       world_worker::options o;
       o.capture = [&captures] { ++captures; };
+      o.threaded = threaded;
       ww = std::make_unique<world_worker>(*w, wc, o);
+      EXPECT_EQ(ww->threaded(), threaded);
       EXPECT_TRUE(w->deferred());
       EXPECT_EQ(ww->local_holon().tick(), wc.tick());
     }
     const auto tick = [&] {
       wc.advance_ticks(cvc::kSimTickQuanta);
       if (ww) {
-        EXPECT_TRUE(ww->wait_caught_up(60.0)) << ww->error();
+        if (threaded)
+          EXPECT_TRUE(ww->wait_caught_up(60.0)) << ww->error();
         world_worker::frame_lock held = ww->lock();
+        if (!threaded)
+          EXPECT_EQ(ww->catch_up(), static_cast<std::uint64_t>(cvc::kSimTickQuanta));
         w->publish_due();
         art.drain();
       } else {
@@ -10045,23 +10105,162 @@ TEST(AriadneWorldWorker, StepsTheWorldAsTheHostsFollowWould) {
     }
     return r;
   };
-  const result plain = go(false), threaded = go(true);
+  const result plain = go(mode::plain);
   ASSERT_EQ(plain.ents.size(), 28u);
-  ASSERT_EQ(threaded.ents.size(), plain.ents.size());
-  for (std::size_t i = 0; i < plain.ents.size(); ++i) {
-    const entity_info &a = plain.ents[i], &b = threaded.ents[i];
-    EXPECT_EQ(a.id, b.id);
-    EXPECT_TRUE(a.placed && b.placed) << a.id;
-    EXPECT_EQ(a.x, b.x) << a.id; // bit for bit
-    EXPECT_EQ(a.y, b.y) << a.id;
-    EXPECT_EQ(a.yaw, b.yaw) << a.id;
-    EXPECT_EQ(a.speed, b.speed) << a.id;
-  }
   EXPECT_NE(plain.x0, "");
-  EXPECT_EQ(threaded.x0, plain.x0); // keys: all, written on this thread by publish_due
-  EXPECT_EQ(threaded.stats, plain.stats);
-  EXPECT_EQ(threaded.steps, 40u * cvc::kSimTickQuanta);
-  EXPECT_GE(threaded.captures, static_cast<int>(threaded.steps));
+  std::vector<std::pair<const char *, mode>> holons = {{"frame", mode::frame}};
+  if (world_worker::available())
+    holons.push_back({"thread", mode::thread});
+  for (const auto &[name, m] : holons) {
+    const result got = go(m);
+    ASSERT_EQ(got.ents.size(), plain.ents.size()) << name;
+    for (std::size_t i = 0; i < plain.ents.size(); ++i) {
+      const entity_info &a = plain.ents[i], &b = got.ents[i];
+      EXPECT_EQ(a.id, b.id) << name;
+      EXPECT_TRUE(a.placed && b.placed) << name << " " << a.id;
+      EXPECT_EQ(a.x, b.x) << name << " " << a.id; // bit for bit
+      EXPECT_EQ(a.y, b.y) << name << " " << a.id;
+      EXPECT_EQ(a.yaw, b.yaw) << name << " " << a.id;
+      EXPECT_EQ(a.speed, b.speed) << name << " " << a.id;
+    }
+    EXPECT_EQ(got.x0, plain.x0) << name; // keys: all, written on this thread by publish_due
+    EXPECT_EQ(got.stats, plain.stats) << name;
+    EXPECT_EQ(got.steps, 40u * cvc::kSimTickQuanta) << name;
+    EXPECT_GE(got.captures, static_cast<int>(got.steps)) << name;
+  }
+}
+
+// OW7e (ARIADNE_WORLDS.md §18.11): the host's local holon has participants. One joins a local room
+// (no relay: the room tree on the host's own app) and proposes a walk; server_pump with advance
+// false takes it into the holon and writes its pose back each frame, while the worker alone steps
+// the holon, on the frame's thread or its own. The participant walks across the scene's terrain at
+// its pace, and the room tree has its pose at the holon's tick.
+TEST(AriadneWorldWorker, AParticipantWalksInTheHostsLocalHolon) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "a holon's world needs Jolt";
+  LoadResult loaded = fresh_load(kScene);
+  ASSERT_TRUE(loaded.ok) << loaded.error;
+  std::vector<bool> modes = {false};
+  if (world_worker::available())
+    modes.push_back(true);
+  for (const bool threaded : modes) {
+    SCOPED_TRACE(threaded ? "on its own thread" : "on the frame's thread");
+    cvc::app app;
+    std::unique_ptr<SceneWorld> w =
+        SceneWorld::from_scene(app, loaded.scene, "", "physics", nullptr);
+    ASSERT_NE(w, nullptr);
+    cvc::world_clock &wc = app.world_clock();
+    world_worker::options o;
+    o.threaded = threaded;
+    world_worker ww(*w, wc, o);
+    holon &h = ww.local_holon();
+    const std::string room = "local";
+    conference::room_join(app, room, "me");
+    avatar_intent walk;
+    walk.move = cvc::physics::vec3{1.0, 0.0, 0.0};
+    write_intent(app, room, "me", walk);
+    cvc::physics::vec3 first{};
+    bool placed = false;
+    for (int frame = 0; frame < 40; ++frame) { // 2.3 s, a navigator's tick a frame
+      wc.advance_ticks(cvc::kSimTickQuanta);
+      if (threaded)
+        ASSERT_TRUE(ww.wait_caught_up(60.0)) << ww.error();
+      world_worker::frame_lock held = ww.lock();
+      if (!threaded)
+        ww.catch_up();
+      const std::uint64_t before = h.tick();
+      server_pump(h, app, room, -1.0, true, 1.0, /*advance=*/false);
+      ASSERT_EQ(h.tick(), before) << "the pump steps nothing: the worker does";
+      ASSERT_EQ(h.tick(), wc.tick());
+      w->publish_due();
+      if (!placed && h.has_participant("me")) {
+        first = h.state("me").position;
+        placed = true;
+      }
+    }
+    ASSERT_TRUE(placed);
+    world_worker::frame_lock held = ww.lock();
+    const cvc::physics::body_state now = h.state("me");
+    const double walked = now.position.x - first.x;
+    const double seconds = 39.0 * cvc::kSimTickQuanta * wc.fixed_dt(); // placed after frame 1
+    EXPECT_GT(walked, 0.6 * seconds) << "it walks +x at about 1 m/s";
+    EXPECT_LT(walked, 1.2 * seconds);
+    EXPECT_LT(std::fabs(now.position.y - first.y), 0.2);
+    cvc::physics::body_state tree;
+    std::uint64_t at = 0;
+    ASSERT_TRUE(read_pose(app, room, "me", tree, at));
+    EXPECT_EQ(at, h.tick()) << "the room tree has the holon's pose, at its tick";
+    EXPECT_NEAR(tree.position.x, now.position.x, 1e-6);
+    EXPECT_EQ(ww.error(), "");
+  }
+}
+
+// OW7e's cost: a fleet's world followed by its host, against the same world in a holon on the
+// frame's thread (catch_up and publish_due where follow() was), alternating runs. Prints the mean
+// per frame of each; runs only with CVC_FLEET_BENCH=1 (CVC_FLEET_BENCH_N: the fleet, 200).
+TEST(AriadneWorldWorker, TheFrameThreadHolonCostsWhatFollowDoes) {
+  REQUIRE_YAML();
+  if (!std::getenv("CVC_FLEET_BENCH"))
+    GTEST_SKIP() << "a benchmark: set CVC_FLEET_BENCH=1";
+  if (!jolt())
+    GTEST_SKIP() << "a holon's world needs Jolt";
+  const char *nenv = std::getenv("CVC_FLEET_BENCH_N");
+  const int n = nenv ? std::atoi(nenv) : 200;
+  std::string doc = fleet_bench_doc("");
+  const std::string arch = "      humvee: { vehicle: humvee, controllers: [nav@1, none] }\n";
+  doc.insert(doc.find(arch) + arch.size(),
+             "    start:\n      - { fleet: city, archetype: humvee, plant: kinematic, count: " +
+                 std::to_string(n) +
+                 ", spawn: opposed, seed: 7, rally: { count: 16 }, policy: builtin, keys: "
+                 "summary }\n");
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  const fs::path path = write_doc("frame_holon_bench", doc);
+  using clk = std::chrono::steady_clock;
+  const auto run = [&](bool holon_on_frame) {
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    art.drain();
+    SceneWorld *w = art.scene_world();
+    if (!w || !w->vehicles())
+      return -1.0;
+    art.set_world_external(true);
+    cvc::world_clock &wc = app.world_clock();
+    std::unique_ptr<world_worker> ww;
+    if (holon_on_frame) {
+      world_worker::options o;
+      o.threaded = false;
+      ww = std::make_unique<world_worker>(*w, wc, o);
+    }
+    const auto frame = [&] {
+      wc.advance_ticks(cvc::kSimTickQuanta);
+      if (ww) {
+        ww->catch_up();
+        w->publish_due();
+      } else {
+        w->follow(wc);
+      }
+      art.drain();
+    };
+    for (int i = 0; i < 20; ++i)
+      frame();
+    const int frames = 300;
+    const auto t0 = clk::now();
+    for (int i = 0; i < frames; ++i)
+      frame();
+    return std::chrono::duration<double, std::milli>(clk::now() - t0).count() / frames;
+  };
+  double plain = 0.0, holon = 0.0;
+  for (int pass = 0; pass < 2; ++pass) {
+    plain += run(false) / 2.0;
+    holon += run(true) / 2.0;
+  }
+  std::printf("[frame holon] kinematic n=%d: follow %.3f ms a frame, the holon on the frame's "
+              "thread %.3f ms (%+.1f%%)\n",
+              n, plain, holon, plain > 0.0 ? 100.0 * (holon - plain) / plain : 0.0);
+  EXPECT_GT(plain, 0.0);
+  EXPECT_GT(holon, 0.0);
 }
 
 // A scene's clock: { max_lag } on the frame's thread (every single-threaded host, native or

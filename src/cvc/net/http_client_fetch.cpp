@@ -286,6 +286,14 @@ public:
 
 namespace detail {
 std::unique_ptr<HttpClient> make_default_backend() { return std::make_unique<FetchHttpClient>(); }
+std::unique_ptr<HttpClient> make_backend(const HttpClientOptions &options, std::string *error) {
+  if (!options.ca_pem.empty()) {
+    if (error)
+      *error = "cvc::net: in a browser, the browser decides which certificates it trusts";
+    return nullptr;
+  }
+  return std::make_unique<FetchHttpClient>();
+}
 } // namespace detail
 
 } // namespace net
