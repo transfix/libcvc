@@ -11030,9 +11030,14 @@ Measured in CI (2026-10-20):
 - molecule (M0b's scene nodes on 1GRL) and molecule_view (4HVP, 2026-12-01) had 7,849 and 1,090
   pixels beyond 40, the release and debug jobs the same to the byte: the cartoon ribbons' and the
   impostor spheres' edges.
+- material_classes (V11b, 2026-11-30) and volume_filters (V0, 2026-12-01) had 185 and 245 pixels
+  beyond 40: the axial slice's texel edges, and the edges where the three slice planes cross.
+  They merged without macOS goldens, so master's package-macos jobs failed on them until
+  2026-12-04. Their goldens are the release jobs' frame. The debug job's material_classes is 19
+  pixels apart, none beyond 23.
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
-  `molecule` and `molecule_view` have `<name>.macos.png` goldens, and macOS compares them against
-  its own renderer.
+  `molecule`, `molecule_view`, `material_classes` and `volume_filters` have `<name>.macos.png`
+  goldens, and macOS compares them against its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.
