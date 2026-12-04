@@ -3060,6 +3060,12 @@ void exec_pool::kill_owner(const std::string &owner) {
   if (!p.app)
     return;
   se::exec_router &router = p.app->exec_router();
+  // Refused inside a target's own pump before anything is posted or drained (C-m5), and before the
+  // gate is closed: a refused call never closes it, so no spawn or move of the owner is refused
+  // because of it.
+  for (const se::group_ref &g : router.directory().groups_of(owner))
+    if (inside_its_pump(*p.app, g))
+      refuse();
   // Stage 3 (S3-Q10): the owner's gate closed for the whole call, so no spawn entry or adopt of
   // the owner enters it from now on, and one in flight is refused (a spawn) or killed (an adopt)
   // where it lands. Reopened on every way out, a throw included; two kill_owners of one owner nest.
@@ -3072,7 +3078,7 @@ void exec_pool::kill_owner(const std::string &owner) {
   // Read once the gate is closed: a child a spawn entry made before that is listed, since its
   // poster wrote the directory before it posted.
   const std::vector<se::group_ref> groups = router.directory().groups_of(owner);
-  // Refused inside a target's own pump before anything is posted or drained (C-m5).
+  // Again for a group listed since (a spawn's target), the guard reopening the gate.
   for (const se::group_ref &g : groups)
     if (inside_its_pump(*p.app, g))
       refuse();
