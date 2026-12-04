@@ -588,15 +588,15 @@ def _y_parent(key, where=None):
     pid once it is ready."""
     child = (f'(begin (msg-send "{key}.ready" (str (self-pid))) '
              f'(set go (get-attr (msg-recv "{key}.go") "payload")) '
-             f'(msg-send "{key}.out" (str-concat (str (self-pid)) " " (str {_ps_has("(nth args 0)")})'
-             f' " " go " " (str (* 2 (nth args 1))))) "child")')
+             f'(msg-send "{key}.out" (str-concat (str (self-pid)) " " '
+             f'(str {_ps_has("(nth args 0)")}) " " go " " (str (* 2 (nth args 1))))) "child")')
     w = f"({where} c)" if where else '""'
     return (f"(begin (set me (self-pid)) (set c (spawn-isolated {_lit(child)} \"{key}c\" 0 "
             f'(list me 21))) (set ready (get-attr (msg-recv "{key}.ready") "payload")) '
             f'(set w {w}) (set mine {_ps_has("c")}) (msg-send "{key}.go" "go") '
             f'(set out (get-attr (msg-recv "{key}.out") "payload")) '
-            '(str-concat (if (= ready (str c)) "same" "diff") "|" (str mine) "|" out "|" w "|" (str c) '
-            '"|" (str me)))')
+            '(str-concat (if (= ready (str c)) "same" "diff") "|" (str mine) "|" out "|" w "|" '
+            '(str c) "|" (str me)))')
 
 
 def _y_check(res, isolated, owner=None):
@@ -727,10 +727,12 @@ def test_s3by_busy_children_keep_their_parent_alive():
 
 
 def test_s3by_close_from_an_isolated_child_raises():
-    # ExecPool.close() from a function spawn-isolated children call, on the threads pumping their
-    # spawn groups (a worker's or the batch's own), raises "called from inside its run_all" each
-    # time instead of waiting for the batch that waits for it; the batch ends and the pool goes on
-    # working.
+    # ExecPool.close() from inside the batch, through spawn-isolated children in spawn groups,
+    # raises "called from inside its run_all" each time instead of waiting for the batch that waits
+    # for it: from a function four children call on the threads pumping their groups (a worker's or
+    # the batch's own, after some work so the round spreads), and from an async function's kernel
+    # (a pool thread's, which always waits otherwise: the child's call keeps its parent busy and
+    # the batch alive). The batch ends and the pool goes on working.
     app = pycvc.make_app()
     pool = pycvc.ExecPool(app, threads=2, size=1, spawn_groups=2, prefix="y5pool")
     errors = []
@@ -739,15 +741,18 @@ def test_s3by_close_from_an_isolated_child_raises():
         errors.append(_error(pool.close))
         return "tried"
 
-    child = _lit('(msg-send "y5.r" (close-me))')
-    prog = (f"(begin (for i (range 4) (spawn-isolated {child})) "
-            '(for i (range 4) (msg-recv "y5.r")) "done")')
+    child = _lit('(begin (set i 0) (while (< i 20000) (set i (+ i 1))) '
+                 '(msg-send "y5.r" (close-me)))')
+    kernel_child = _lit('(msg-send "y5.r" (close-async))')
+    prog = (f"(begin (for i (range 4) (spawn-isolated {child})) (spawn-isolated {kernel_child}) "
+            '(for i (range 5) (msg-recv "y5.r")) "done")')
     try:
         pool.register_fn("close-me", close_me)
+        pool.register_async_fn("close-async", close_me)
         t, out = _in_thread("y5-batch", pool.run, prog)
         _join(t)
         assert out.get("value") == "done", out
-        assert len(errors) == 4, errors
+        assert len(errors) == 5, errors
         for e in errors:
             assert e is not None and "from inside its run_all" in e, errors
         assert pool.run("(+ 1 1)") == "2"
