@@ -1008,6 +1008,18 @@ void note_isolated_fallback(scheduler_base &sched, const std::string &owner) {
   }
 }
 
+// The base of the env spawn-isolated's fallback makes when the spawn context gives none (R3a F2):
+// in a scheduler of an app's routing, the app's frozen builtins, which its groups extend and a
+// spawn set's place() binds `args` over; else a frozen default environment of its own, as a bare
+// scheduler's base is.
+environment_ptr isolated_args_base(scheduler_base &sched) {
+  if (exec_router *router = sched.app_router(); router && router->app())
+    return frozen_builtins(*router->app());
+  environment_ptr base = builtins::make_default_environment();
+  base->frozen = true;
+  return base;
+}
+
 // spawn-isolated without a spawn set for the caller's owner (S3-Q4): the child runs in the
 // caller's own scheduler, with the same copy of `args` and a fresh env as a set's child: its
 // context from the caller's spawn context, else make_spawn_context()'s default (a set's children
@@ -1020,8 +1032,13 @@ int spawn_isolated_here(intrinsics_context *ctx, const std::string &script, exec
   opts.env = std::move(s.env);
   opts.keep_alive = std::move(s.context);
   opts.root_path = ctx->root_path;
-  if (args)
+  if (args) {
+    // A spawn context may give no env (a plain spawn's child then runs over its scheduler's
+    // base): `args` needs one, over the builtins plain spawn would give.
+    if (!opts.env)
+      opts.env = environment::extend(isolated_args_base(ctx->sched->resolved()));
     opts.env->set("args", std::move(*args));
+  }
   const int pid = ctx->sched->execute(script, opts);
   if (s.spawned && pid >= 0)
     s.spawned(pid);

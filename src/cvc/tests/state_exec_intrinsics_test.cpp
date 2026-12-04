@@ -2382,6 +2382,16 @@ TEST_F(IsolatedSpawn, ArgumentChecks) {
             std::string::npos);
 }
 
+// A spawn context may give no env (spawn_setup::env is optional: a plain spawn's child then runs
+// over its scheduler's base). The fallback still binds `args`, in an env over the builtins (R3a F2,
+// R3b F2: it crashed); with no args it leaves the env to the scheduler, as plain spawn does.
+TEST_F(IsolatedSpawn, FallbackWithAContextThatGivesNoEnvBindsArgs) {
+  ictx.spawn_context = [](const intrinsics_context &) { return spawn_setup{nullptr, nullptr}; };
+  EXPECT_EQ(result_of(child_of(run("(spawn \"(+ 1 2)\")"))), "3");
+  EXPECT_EQ(result_of(child_of(run("(spawn-isolated \"args\" \"kid\" 0 (list 1 2))"))), "(1 2)");
+  EXPECT_EQ(result_of(child_of(run("(spawn-isolated \"(+ 2 3)\")"))), "5");
+}
+
 // Each isolated child has an account of its own (S3-Q4): a plain spawn's child shares its
 // parent's frame account, a spawn-isolated child's has none. On the async scheduler, which keeps
 // accounts.
