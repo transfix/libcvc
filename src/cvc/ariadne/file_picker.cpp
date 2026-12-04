@@ -145,12 +145,18 @@ void ComposedFilePicker::open(const FilePickRequest &req, FilePickDone done,
     list();
     return;
   }
+  // The folder shows as given (absolute, without "." and ".."), not resolved: a short name or a
+  // link in it stays as the user knows it. Only the root checks compare canonical paths.
   std::error_code ec;
   root_.clear();
-  if (!opts_.root.empty())
-    root_ = canonical_of(fs::absolute(utf8_path(opts_.root), ec));
-  const fs::path base = root_.empty() ? fs::current_path(ec) : root_;
-  dir_ = req.dir.empty() ? base : canonical_of(fs::absolute(base / utf8_path(req.dir), ec));
+  fs::path base;
+  if (opts_.root.empty()) {
+    base = fs::current_path(ec);
+  } else {
+    base = fs::absolute(utf8_path(opts_.root), ec).lexically_normal();
+    root_ = canonical_of(base);
+  }
+  dir_ = req.dir.empty() ? base : fs::absolute(base / utf8_path(req.dir), ec).lexically_normal();
   if (ec || !fs::is_directory(dir_, ec) || !inside_root(dir_))
     dir_ = base;
   list();
@@ -282,7 +288,7 @@ void ComposedFilePicker::go(const std::string &text) {
   }
   std::error_code ec;
   if (fs::is_directory(p, ec)) {
-    dir_ = canonical_of(p);
+    dir_ = p;
     field_.clear();
     list();
     return;

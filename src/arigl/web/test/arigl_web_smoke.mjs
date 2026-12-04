@@ -824,8 +824,10 @@ cases.push({
   name: 'a picked volume opens into a dataset (data-open)',
   url: `${ORIGIN}/apps/app/?src=open.ari`,
   inject: OPEN,
+  // The page's print quotes a string (`"open: ..."`), so the line is matched within, as the upload
+  // case's is.
   check: v => v.state === 'running' &&
-              v.out.some(l => /^open: picked:1\/ct\.rawiv ready as volume$/.test(l)),
+              v.out.some(l => /open: picked:1\/ct\.rawiv ready as volume/.test(l)),
 });
 
 // The orthoslicer (arigl only, not ariglx-web's lean tier): volume_slice planes over a signed
