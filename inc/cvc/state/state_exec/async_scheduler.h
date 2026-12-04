@@ -498,11 +498,15 @@ public:
   /// process is still paused once thawed, and one resumed while frozen runs once thawed. A kill
   /// ends a frozen process as any other. A move refuses it (not ready), and the codec writes it as
   /// what its status says (ready, paused or parked), not as frozen. False, with nothing done, for
-  /// an unknown, ended, running or already frozen pid, or the one being stepped. Scheduler thread.
+  /// an unknown, ended, running or already frozen pid, or the one being stepped. A lock waiter
+  /// frozen may be granted its lock meanwhile, and holds it until it is thawed and runs; SH17f's
+  /// eligibility refuses lock waiters, and thaws the family when it refuses. Scheduler thread.
   bool freeze(int pid);
-  /// Let a frozen process run again: false for a pid that is not frozen. Scheduler thread.
+  /// Let a frozen process run again: false for a pid that is not frozen (one killed while frozen
+  /// included). Scheduler thread.
   bool thaw(int pid);
-  /// Whether `pid` is frozen.
+  /// Whether `pid` is frozen: a live process freeze() took and thaw() has not let go. Scheduler
+  /// thread.
   bool is_frozen(int pid) const;
 
   /// Cooperative sleep: put a process into `waiting`; woken by the pump
@@ -1119,7 +1123,8 @@ private:
   // restore()'s receiver (MC.3), parked again and in the table: it takes a message already waiting
   // on its key, or subscribes at the key's home in another group.
   void park_restored_receiver(process &p);
-  // restore()'s watches (MC.4): each pinned at the process's root, as state-watch pins it.
+  // restore()'s watches (MC.4), before the process is in the table: each pinned at the process's
+  // root, as state-watch pins it, and a change made since the snapshot queued as an event.
   void pin_restored_watches(process &p);
   void poll_watches();
   void check_limits(process &proc);

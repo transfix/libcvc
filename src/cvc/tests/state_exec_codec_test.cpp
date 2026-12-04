@@ -2191,7 +2191,7 @@ TEST(ParkedRestore, ATimedChannelAwaitKeepsItsDeadline) {
 
   // A short limit, restored: it runs out, and the await raises TimeoutError.
   const int quick = from.submit("(begin (set f (dict)) (set-attr f \"__future__\" \"k.g\") "
-                                "(await f 0.05))");
+                                "(await f 0.5))");
   ASSERT_TRUE(from.pump_until([&] { return from.waiting(quick); })) << from.describe(quick);
   cvc::state &quick_node = from.tree("snap_quick");
   ASSERT_TRUE(from.sched.snapshot(quick, quick_node));
@@ -2450,7 +2450,7 @@ TEST(Freeze, AFrozenReceiverTakesItsMessageAndRunsAtTheThaw) {
 TEST(Freeze, AFrozenSleeperRunsAtTheThaw) {
   cvc::app app;
   async_world w(app);
-  const int pid = w.submit("(begin (sleep 0.02) \"woke\")");
+  const int pid = w.submit("(begin (sleep 0.3) \"woke\")");
   ASSERT_TRUE(w.pump_until([&] { return w.waiting(pid); })) << w.describe(pid);
   ASSERT_TRUE(w.sched.freeze(pid));
   const std::uint64_t steps = steps_of(w, pid);
@@ -2542,6 +2542,9 @@ TEST(Freeze, AFrozenProcessCanBeKilled) {
   EXPECT_TRUE(w.sched.kill(ready));
   EXPECT_EQ(w.status(parked), process_status::killed);
   EXPECT_EQ(w.status(ready), process_status::killed);
+  // Ended, it is no longer frozen: nothing to thaw.
+  EXPECT_FALSE(w.sched.is_frozen(parked));
+  EXPECT_FALSE(w.sched.thaw(parked));
   EXPECT_EQ(w.sched.deliver_to_receivers("k.box", value_t(std::string("x"))), 0);
   EXPECT_TRUE(w.sched.check_tables());
 }
@@ -2581,21 +2584,23 @@ TEST(Freeze, AMoveRefusesAFrozenProcess) {
 TEST(Freeze, WakesDuringAFreezeTakeEffectAtTheThawInOrder) {
   cvc::app app;
   async_world w(app);
-  const int receiver = w.submit(kReceiver);
-  const int sleeper = w.submit("(begin (sleep 0.02) \"woke\")");
-  const int early = w.submit("(begin (set f (dict)) (set-attr f \"__future__\" \"k.early\") "
-                             "(await f 1000))");
-  const int late = w.submit("(begin (set f (dict)) (set-attr f \"__future__\" \"k.late\") "
-                            "(await f 0.02))");
-  const std::vector<int> family{receiver, sleeper, early, late};
-  ASSERT_TRUE(w.pump_until([&] {
-    return std::all_of(family.begin(), family.end(), [&](int p) { return w.waiting(p); });
-  }));
+  // Each is frozen as soon as it parks, before its timer can fall due (0.3 s).
+  std::vector<int> family;
   std::vector<std::uint64_t> steps;
-  for (int p : family) {
-    ASSERT_TRUE(w.sched.freeze(p));
+  const auto parked_and_frozen = [&](const std::string &script) {
+    const int p = w.submit(script);
+    EXPECT_TRUE(w.pump_until([&] { return w.waiting(p); })) << w.describe(p);
+    EXPECT_TRUE(w.sched.freeze(p));
+    family.push_back(p);
     steps.push_back(steps_of(w, p));
-  }
+    return p;
+  };
+  const int receiver = parked_and_frozen(kReceiver);
+  const int sleeper = parked_and_frozen("(begin (sleep 0.3) \"woke\")");
+  const int early = parked_and_frozen("(begin (set f (dict)) (set-attr f \"__future__\" "
+                                      "\"k.early\") (await f 1000))");
+  const int late = parked_and_frozen("(begin (set f (dict)) (set-attr f \"__future__\" "
+                                     "\"k.late\") (await f 0.3))");
   // `early`'s message comes before its deadline, `late`'s after.
   EXPECT_EQ(w.sched.deliver_to_receivers("k.box", value_t(std::string("hello"))), 1);
   EXPECT_EQ(w.sched.deliver_to_receivers("k.early", value_t(std::string("first"))), 1);
@@ -2866,4 +2871,167 @@ TEST(ClassRestore, ARangeLoopGoesOnFromWhereItWas) {
   ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
   ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
   EXPECT_EQ(to_string(*to.sched.get_result(back)), "15");
+}
+
+// ===========================================================================
+// Review fixes (PR A's reviews).
+// ===========================================================================
+
+// A process parked inside a call that runs as deep-data work (a method send calls, apply) is
+// written cut back to that call, which runs again: it carries no park. With one, the restore
+// parked it, and the message delivered went into the call's arguments ((send w "hello")).
+TEST(ParkedRestore, AReceiverInsideACallRunAsDataWorkRunsTheCallAgain) {
+  cvc::app app;
+  const char *const scripts[] = {
+      "(begin (defclass W (run (self) (msg-recv \"k.box\"))) (list \"got\" (send (W) \"run\")))",
+      "(list \"got\" (apply (lambda () (msg-recv \"k.box\")) (list)))"};
+  for (std::size_t i = 0; i < std::size(scripts); ++i) {
+    const char *script = scripts[i];
+    async_world from(app);
+    const int pid = from.submit(script);
+    ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+    cvc::state &node = from.tree("snap_data_work_" + std::to_string(i));
+    ASSERT_TRUE(from.sched.snapshot(pid, node));
+    EXPECT_EQ(node.findDescendant("park"), nullptr) << script;
+
+    async_world to(app);
+    const int back = to.restore(node);
+    ASSERT_TRUE(to.pump_until([&] { return to.waiting(back); })) << to.describe(back);
+    EXPECT_EQ(to.sched.deliver_to_receivers("k.box", value_t(std::string("hello"))), 1);
+    ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+    ASSERT_TRUE(to.sched.get_result(back)) << script << ": " << to.describe(back);
+    const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
+    ASSERT_EQ(got.size(), 2u) << script;
+    EXPECT_EQ(to_string(got[1]), "\"hello\"") << script;
+  }
+}
+
+// A class dict that has exactly a built-in exception class's shape while its inherited init is
+// still to be made is the program's own class, not the built-in. The reader relinked it to the
+// built-in before (freeing the copy the inherited init was then written into), so the restored
+// program's class was the read-only built-in.
+TEST(ClassRestore, AClassShapedLikeABuiltinStaysTheProgramsOwn) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit("(begin (defclass ValueError Exception) "
+                              "(del-attr ValueError.__cls_dict__ \"finalize\") "
+                              "(msg-recv \"k.go\") "
+                              "(set-attr ValueError.__cls_dict__ \"x\" 1) "
+                              "(get-attr ValueError.__cls_dict__ \"x\"))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  async_world to(app);
+  const int back = to.restore(node);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
+  EXPECT_EQ(to_string(*to.sched.get_result(back)), "1");
+}
+
+// A class dict holding its own constructor is written (the native refers back to it), not
+// refused as a dict that contains itself.
+TEST(ClassRestore, AClassDictHoldingItsOwnConstructor) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit("(begin (defclass P (m (self) 7)) "
+                              "(set-attr P.__cls_dict__ \"make\" P) (msg-recv \"k.go\") "
+                              "(send (apply (get-attr P.__cls_dict__ \"make\") (list)) \"m\"))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_NO_THROW(from.sched.snapshot(pid, node));
+  async_world to(app);
+  const int back = to.restore(node);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
+  EXPECT_EQ(to_string(*to.sched.get_result(back)), "7");
+}
+
+// A class native whose class is not a dict (here another class native, which would recurse once
+// per level) is refused as corrupt.
+TEST(ClassRestore, AClassNativeWithoutADictIsRefused) {
+  cvc::app app;
+  cvc::state &node = cvc::state::instance(app)("bad");
+  node("__type__").value(std::string("class_ctor"));
+  node("__class__")("__type__").value(std::string("class_ctor"));
+  node("__class__")("__class__")("__type__").value(std::string("dict"));
+  try {
+    decode_value(node);
+    ADD_FAILURE() << "decoded";
+  } catch (const std::runtime_error &e) {
+    // Refused at the inner native, before reading it (and its own, and so on, a native stack frame
+    // a level): not at the end, as a constructor whose class is a native.
+    EXPECT_NE(std::string(e.what()).find("a class native's class is a class_ctor"),
+              std::string::npos)
+        << e.what();
+  }
+}
+
+// A built-in class's constructor bound to another name is written (and comes back); bound to
+// its own name it is the environment's.
+TEST(ClassRestore, ABuiltinClassBoundToAnotherName) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit("(begin (set E ValueError) (msg-recv \"k.go\") "
+                              "(try (raise (E \"boom\")) (catch (ValueError e) \"caught\")))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  async_world to(app);
+  const int back = to.restore(node);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
+  EXPECT_EQ(to_string(*to.sched.get_result(back)), "\"caught\"");
+}
+
+// A range held by a for loop and by a binding is one generator after the restore: the binding
+// sees what the loop took.
+TEST(ClassRestore, ARangeHeldTwiceIsOneGenerator) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit("(begin (set g (range 0 6)) (set acc (dict)) (set-attr acc \"s\" 0) "
+                              "(for i g (begin (if (= i 3) (msg-recv \"k.go\") nil) "
+                              "  (set-attr acc \"s\" (+ (get-attr acc \"s\") i)))) "
+                              "(list (get-attr acc \"s\") (next g)))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  async_world to(app);
+  const int back = to.restore(node);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
+  const std::vector<value_t> &got = items_of(*to.sched.get_result(back));
+  ASSERT_EQ(got.size(), 2u) << to_string(*to.sched.get_result(back));
+  EXPECT_EQ(to_string(got[0]), "15");
+  EXPECT_TRUE(got[1].is_nil()) << to_string(got[1]);
+}
+
+// A watch whose node changed between the snapshot and the restore sees the change, even where the
+// restoring scheduler's poll would not read it again until another write (it already polls that
+// root for another watcher).
+TEST(WatchRestore, AChangeBeforeTheRestoreIsDelivered) {
+  cvc::app app;
+  async_world from(app);
+  const int pid =
+      from.submit("(begin (set flags (dict)) (set-attr flags \"watch\" 0) "
+                  "(state-watch \"w.before\" (lambda (p v) (set-attr flags \"watch\" 1))) "
+                  "(msg-recv \"k.go\") (while (= (get-attr flags \"watch\") 0) (set n 0)) "
+                  "(get-attr flags \"watch\"))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+  from.tree("w.before").value(std::string("changed after the snapshot"));
+
+  async_world to(app);
+  const int other = to.submit("(begin (state-watch \"w.other\" (lambda (p v) 0)) "
+                              "(msg-recv \"k.never\"))");
+  ASSERT_TRUE(to.pump_until([&] { return to.waiting(other); }));
+  to.pump(); // its root's changes are counted and seen
+  const int back = to.restore(node);
+  EXPECT_EQ(to.sched.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  EXPECT_EQ(to_string(*to.sched.get_result(back)), "1");
 }

@@ -92,21 +92,28 @@ evaluator_state decode_evaluator_state(cvc::state &node, exec_context *ctx = nul
 ///   count (recv_seq), the time left of a timed wait (recv_deadline) and of a sleep (wake_time),
 ///   written as seconds, and a wait for the next frame (awaiting_frame). A scheduler's restore()
 ///   parks the process again (detail::keep_park), so a (msg-recv ...), a channel (await f), a sleep
-///   or an (await v) waits again, for no longer than it had left. A snapshot without a park (older,
-///   or of a process that was not parked) restores ready;
+///   or an (await v) waits again, for no longer than it had left. The channel is the key as the
+///   process's own context resolved it (its chroot's), whatever context restores it. A process
+///   parked inside a call that runs as deep-data work (a method send calls, apply, map) is written
+///   without a park: its stack is cut back to that call, which runs again and parks again. A
+///   snapshot without a park (older, or of a process that was not parked) restores ready;
 /// - a signal or watch handler that is running: which kind, and the program it interrupted
 ///   (saved_stack, saved_result), so the restored process finishes the handler and then goes on
 ///   with that program;
 /// - watches (MC.4): each watch's handler, path and last value seen, next_watch_id, the watch
 ///   events and the signals waiting to be handled. The restoring scheduler pins each watch at the
-///   process's root (a chrooted one's node at its root_path, else the watch root), and a change
-///   made since the snapshot is delivered after the restore;
+///   process's root (a chrooted one's node at its root_path, else the watch root; with no watch
+///   root set yet, every watch resolves under the one set later), and a change made since the
+///   snapshot is delivered after the restore. The restoring context's state-unwatch knows a
+///   restored watch only from MC.7's restore environments on;
 /// - user classes (MC.5): a class's methods are closures in its dict; its constructor (Name) and
 ///   the init or finalize it inherits hold only class dicts, and are written as those dicts and
 ///   made again, so a restored instance's methods work and (Name ...) constructs. A built-in
-///   exception class's constructor is the environment's, which rebind_natives binds again;
+///   exception class's constructor bound to its own name is the environment's, which
+///   rebind_natives binds again; bound to another name it is written. A class dict may hold its
+///   own constructor;
 /// - a range generator (MC.5): where it is and where it ends, so a (for x (range n) ...) goes on
-///   from where it was.
+///   from where it was. A range held twice (the loop's and a binding's) stays one generator.
 ///
 /// Refused: any other generator (it holds an evaluator and its state): a runtime_error names where
 /// it is ("bound to 'g'", "frame 2"), and the node holds what was written before it.

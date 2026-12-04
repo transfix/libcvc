@@ -270,14 +270,13 @@ private:
     if (const auto *fn = std::get_if<native_fn>(&v.v)) {
       if (const auto *ctor = fn->target<detail::class_constructor>()) {
         set_type(node, "class_ctor");
-        begin(node("__class__"), held(value_t(ctor->cls_dict)), nest + 1);
+        class_dict(node("__class__"), ctor->cls_dict, nest + 1);
         return;
       }
       if (const auto *inherited = fn->target<detail::class_inherited_method>()) {
         set_type(node, "class_inherited");
         node("__name__").value(inherited->name);
-        begin(node("__super__"),
-              held(inherited->super_cls ? value_t(inherited->super_cls) : nil_value()), nest + 1);
+        class_dict(node("__super__"), inherited->super_cls, nest + 1);
         return;
       }
     }
@@ -285,6 +284,13 @@ private:
     // which are not written, so the snapshot is refused, saying where the generator is.
     if (const auto *gen = std::get_if<generator_ptr>(&v.v); gen && *gen) {
       if (const auto *range = (*gen)->native_step.target<detail::range_step>()) {
+        // Held twice (a for loop's and a binding's), it is one generator: written once, as a list
+        // or dict reached twice is.
+        if (const auto it = written_.find(gen->get()); it != written_.end()) {
+          shared_ref(node, it->second);
+          return;
+        }
+        written_.emplace(gen->get(), written{&node, v, std::nullopt});
         set_type(node, "range");
         node("next").value(std::to_string(range->next));
         node("end").value(std::to_string(range->end));
@@ -389,14 +395,23 @@ private:
     for (const auto &[name, val] : env->bindings) {
       // Native functions can't be serialized; a restore registers the builtins again. Nor can the
       // lock form (a lock_ops: its context is the scheduler's), which rebind_natives binds again.
-      // A user class's constructor is written (MC.5): it holds nothing but its class. A built-in
-      // exception class's is the environment's, which rebind_natives binds again.
+      // A class's natives are written (MC.5): its constructor and an inherited init or finalize
+      // hold nothing but class dicts. A built-in exception class's constructor bound to its own
+      // name is the environment's, which rebind_natives binds again.
       if (detail::lock_ops_of(val))
         continue;
       if (const auto *fn = std::get_if<native_fn>(&val.v)) {
         const auto *ctor = fn->target<detail::class_constructor>();
-        if (!ctor || !ctor->cls_dict || is_builtin_class_dict(ctor->cls_dict.get()))
+        if (ctor && ctor->cls_dict) {
+          const ordered_map &cls = *ctor->cls_dict;
+          const auto *own = !cls.empty() && cls.front().first == "__name__"
+                                ? std::get_if<std::string>(&cls.front().second.v)
+                                : nullptr;
+          if (is_builtin_class_dict(ctor->cls_dict.get()) && own && *own == name)
+            continue;
+        } else if (!fn->target<detail::class_inherited_method>()) {
           continue;
+        }
       }
       f.bindings.emplace_back(name, &val);
     }
@@ -461,6 +476,17 @@ private:
   const value_t &held(value_t v) {
     held_.push_back(std::move(v));
     return held_.back();
+  }
+
+  // A class native's dict (null: nil) at `node`. A dict still being written (its own entry, as a
+  // class dict holding its own constructor) is referred to: the native holds it, so it is no list
+  // or dict containing itself, and the reader has made it (and noted its id) by then.
+  void class_dict(cvc::state &node, const dict_ptr &dict, std::size_t nest) {
+    if (dict && open_.count(dict.get())) {
+      shared_ref(node, written_.at(dict.get()));
+      return;
+    }
+    begin(node, held(dict ? value_t(dict) : nil_value()), nest);
   }
 
   // Where the value being written is, for a refusal's message: the innermost binding or dict key
@@ -532,6 +558,9 @@ private:
     bool own_roots;
     value_t *out = nullptr; // dict: the value holding it, relinked when it is done
     std::optional<std::size_t> shared = std::nullopt; // dict: its __shared__ id, if any
+    // dict: an entry is a class native not made yet (MC.5), so the dict is no built-in class (whose
+    // init is exception_init) and is not relinked: the native goes in its slot once made.
+    bool no_relink = false;
   };
 
   struct spill_table {
@@ -629,6 +658,10 @@ private:
       begin_closure(*src, out, root);
     } else if (type == "class_ctor" || type == "class_inherited") {
       begin_class_native(*src, out, root, type == "class_ctor");
+    } else if (type == "range") {
+      out = decode_leaf(*src, type);
+      if (const std::optional<std::size_t> id = shared_id(*src, root))
+        shared_[root][*id] = out; // held twice: one generator (MC.5)
     } else {
       out = decode_leaf(*src, type);
     }
@@ -638,14 +671,25 @@ private:
   // walk, and the native is made from it once the drain has read the dict whole (relinked to a
   // built-in class, if it is one).
   void begin_class_native(cvc::state &node, value_t &out, cvc::state *root, bool ctor) {
+    // The dict whose entry this is (if it is one's) must not be relinked to a built-in class when
+    // it is done: the native's slot is in it until make_natives fills it.
+    if (!stack_.empty() && stack_.back().what == kind::dict)
+      stack_.back().no_relink = true;
     pending_native &n = natives_.emplace_back();
     n.out = &out;
     n.ctor = ctor;
     if (!ctor)
       n.name = has_child(node, "__name__") ? node("__name__").value() : std::string();
     const char *dict = ctor ? "__class__" : "__super__";
-    if (has_child(node, dict))
-      begin(node(dict), n.child, root);
+    if (!has_child(node, dict))
+      return;
+    // A class dict, by itself or by reference, or nil: anything else (another class native, which
+    // would recurse) is corrupt.
+    const std::string type = get_type(node(dict));
+    if (type != "dict" && type != "shared_ref" && type != "spill_ref" && type != "nil" &&
+        !type.empty())
+      throw std::runtime_error("decode_value: a class native's class is a " + type);
+    begin(node(dict), n.child, root);
   }
 
   void make_natives() {
@@ -737,7 +781,8 @@ private:
         frame &f = stack_.back();
         if (f.next == f.size) {
           if (f.out) {
-            relink_builtin_class(*f.out);
+            if (!f.no_relink)
+              relink_builtin_class(*f.out);
             if (f.shared)
               shared_[f.root][*f.shared] = *f.out;
           }
@@ -1229,7 +1274,9 @@ void encode_state_impl(value_writer &w, cvc::state &node, const evaluator_state 
   w.write(node("root_expr"), es.root_expr);
 
   // Result
+  w.set_part("the result");
   w.write(node("result"), es.result);
+  w.set_part(std::string());
 
   // Done flag
   node("done").value(std::string(es.done ? "1" : "0"));
@@ -1593,11 +1640,13 @@ void encode_process(cvc::state &node, const process &proc) {
       encode_frame(w, frames.push_back(), proc.saved_stack[i]);
     }
     w.set_part(std::string());
+    w.set_part("the interrupted result");
     w.write(handler("saved_result"), proc.saved_result);
+    w.set_part(std::string());
   }
   // Watches and the signals and watch events waiting for it (MC.4). A watch is its handler (part
-  // of the walk), its path, the value it last saw (a change made since is delivered after the
-  // restore) and whether it had a root of its own, which the restoring scheduler pins again.
+  // of the walk), its path and the value it last saw (a change made since is delivered after the
+  // restore). Its root is the restoring scheduler's to pin again: the process's root there.
   if (!proc.watch_handlers.empty()) {
     std::vector<int> ids;
     ids.reserve(proc.watch_handlers.size());
@@ -1611,8 +1660,6 @@ void encode_process(cvc::state &node, const process &proc) {
       out("id").value(std::to_string(id));
       out("path").value(entry.path);
       out("last_value").value(entry.last_value);
-      if (entry.root)
-        out("own_root").value(std::string("1"));
       w.write(out("handler"), entry.handler);
     }
   }
@@ -1629,16 +1676,25 @@ void encode_process(cvc::state &node, const process &proc) {
       signals.push_back().value(sig);
   }
   if (is_finished(proc.status)) {
+    w.set_part("the exit value");
     w.write(node("exit_code"), proc.exit_code);
     if (proc.exit_error)
       node("exit_error").value(*proc.exit_error);
     if (proc.exit_exception)
       w.write(node("exit_exception"), *proc.exit_exception);
+    w.set_part(std::string());
   }
   // The wait it is parked in (MC.3), which a scheduler's restore parks it in again
   // (detail::keep_park): the channel and its wait's count, the time left of a timed wait and of a
-  // sleep, and a wait for the next frame. A lock wait has none: restored, it queues afresh.
-  if (proc.status == process_status::waiting &&
+  // sleep, and a wait for the next frame. A lock wait has none: restored, it queues afresh. Nor
+  // has a process parked inside a call that runs as deep-data work (a method send calls, apply,
+  // map): its stack is written cut back to that call (encode_state_impl), which runs again after
+  // the restore and parks again; a park kept for it would hand the message to the call's
+  // arguments.
+  bool rerun = false;
+  for (const pending_data_work *d = proc.state.data_work.get(); d && !rerun; d = d->outer.get())
+    rerun = d->what != pending_data_work::kind::heap_measure;
+  if (proc.status == process_status::waiting && !rerun &&
       (proc.recv_path || proc.recv_deadline || proc.wake_time || proc.awaiting_frame)) {
     const auto now = std::chrono::steady_clock::now();
     const auto left = [&](std::chrono::steady_clock::time_point t) {

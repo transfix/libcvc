@@ -3801,16 +3801,22 @@ hardened: nothing here uses groups, and a cross-host restore is not an in-proces
     `awaiting_frame`). `restore` parks the process again in both schedulers, so a parked
     `msg-recv` gets the message sent after the restore (or one already waiting on its key), a
     sleep keeps its time left, and an `(await v)` waits for the restoring scheduler's next frame.
-    An await on an async call is not parked again: its call can't resume, and the await raises;
+    The channel is the key the process's own context resolved, whichever context restores it. An
+    await on an async call is not parked again: its call can't resume, and the await raises. Nor is
+    a process parked inside a call that runs as deep-data work (a method `send` calls, `apply`,
+    `map`): its stack is written cut back to that call, which runs again and parks again;
   - a running signal or watch handler's interrupted program (`saved_stack`, `saved_result`), so
     the restored process finishes the handler and goes on with it;
   - watches (handler, path, last value seen), `next_watch_id`, pending watch events and pending
     signals. The restoring scheduler pins each watch at the process's root: a chrooted one's node
-    at its `root_path`, else its watch root;
+    at its `root_path`, else its watch root (set before the restore: with none yet, a watch
+    resolves under the one set later). A change made since the snapshot is delivered. The
+    restoring context's `state-unwatch` knows a restored watch only once MC.7 hands restore that
+    context;
   - user classes: methods are closures already; the constructor and an inherited `init` or
     `finalize` hold only class dicts, and are written as those dicts and made again;
-  - a `range` generator (where it is, where it ends). Any other generator refuses the snapshot,
-    naming where it is.
+  - a `range` generator (where it is, where it ends; held twice, still one). Any other generator
+    refuses the snapshot, naming where it is.
 
   It leaves out:
   - `on_complete`;

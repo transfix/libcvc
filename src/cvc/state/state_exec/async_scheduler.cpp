@@ -2088,13 +2088,17 @@ int async_scheduler::restore(process_ptr proc) {
   // Nor its hooks (Stage 3): a restored process is not movable, and no end hook follows it.
   proc->rebind = nullptr;
   proc->on_end = nullptr;
+  // Its watches (MC.4) before it goes in the table: what may throw (the tree's lookups) comes
+  // before anything is changed here.
+  if (!proc->watch_handlers.empty())
+    pin_restored_watches(*proc);
   if (!is_finished(proc->status))
     live_count_.fetch_add(1, std::memory_order_relaxed); // live_processes()
   const process_ptr &added = procs_.insert(std::move(proc));
   if (router_) // the app's directory, from its creation until its reap (exec_router.h)
     router_->directory().add(pid, route_self_, added->owner);
   if (!added->watch_handlers.empty())
-    pin_restored_watches(*added);
+    watch_roots_.invalidate();
   if (parked && added->recv_path)
     park_restored_receiver(*added);
   return pid;
@@ -2102,35 +2106,48 @@ int async_scheduler::restore(process_ptr proc) {
 
 void async_scheduler::pin_restored_watches(process &p) {
   // A watch resolves under its context's root (td 4.8): a chrooted process's root is the node at
-  // its root_path under the tree, pinned as state-watch pins it; an unchrooted one's is the watch
-  // root itself (null: resolved there).
+  // its root_path under the tree, made if it is missing and pinned, as the context's chroot does
+  // (one create-or-get: a concurrent delete can't leave it unpinned); an unchrooted one's is the
+  // watch root itself (null: resolved there). With no watch root yet, every watch resolves under
+  // the one set later.
   boost::shared_ptr<cvc::state> pin;
-  if (!p.root_path.empty() && watch_root_) {
-    const boost::shared_ptr<cvc::state> under = host_held(watch_root_);
-    pin = under->findDescendantShared(under, p.root_path);
-    if (!pin) {
-      (*watch_root_)(p.root_path); // made, as the context's chroot makes it
-      pin = under->findDescendantShared(under, p.root_path);
-    }
-  }
-  for (auto &[id, entry] : p.watch_handlers)
+  const boost::shared_ptr<cvc::state> under = host_held(watch_root_);
+  if (!p.root_path.empty() && under)
+    pin = under->sharedChild(under, p.root_path);
+  for (auto &[id, entry] : p.watch_handlers) {
     entry.root = pin;
-  watch_roots_.invalidate();
+    // A change made since the snapshot is delivered: the poll reads a watch only after a write
+    // under its root, so a value that changed before the restore is compared here, as a poll would.
+    const boost::shared_ptr<cvc::state> &start = pin ? pin : under;
+    if (!start)
+      continue;
+    if (const boost::shared_ptr<cvc::state> node = start->findDescendantShared(start, entry.path))
+      if (std::string now = node->value(); now != entry.last_value) {
+        entry.last_value = std::move(now);
+        p.pending_watch_events.push_back({id});
+      }
+  }
 }
 
 void async_scheduler::park_restored_receiver(process &p) {
-  // A message already waiting on its key is the one its receive would have taken (pop_pending_
-  // message is empty for a key homed in another group); else it waits, at the key's home if that
-  // is another group's.
+  // A message already waiting on its key is the one its receive would have taken (a key homed in
+  // another group has its queue at its home); else it waits, at the key's home if that is another
+  // group's. The message leaves the queue only once the frame took it, so a throw loses nothing.
   const std::string key = *p.recv_path;
-  if (std::optional<value_t> msg = pop_pending_message(key)) {
+  const auto queue =
+      homed_elsewhere(key, nullptr) ? pending_messages_.end() : pending_messages_.find(key);
+  if (queue != pending_messages_.end() && !queue->second.empty()) {
+    const value_t msg = queue->second.front();
+    p.state.result = msg;
+    if (!deliver_await(p.state, msg) && !p.state.stack.empty() &&
+        !p.state.stack.back().results.empty())
+      p.state.stack.back().results.back() = msg;
     p.recv_path.reset();
     p.recv_deadline.reset();
-    p.state.result = *msg;
-    if (!deliver_await(p.state, *msg) && !p.state.stack.empty() &&
-        !p.state.stack.back().results.empty())
-      p.state.stack.back().results.back() = *msg;
     procs_.set_status(p, process_status::ready);
+    queue->second.pop_front();
+    if (queue->second.empty())
+      pending_messages_.erase(queue);
   } else if (routing_on()) {
     subscribe_if_remote(p, key);
   }
@@ -2497,15 +2514,15 @@ bool async_scheduler::freeze(int pid) {
 bool async_scheduler::thaw(int pid) {
   verify_pump_owner(*this, "async_scheduler::thaw");
   process *const p = procs_.find(pid);
-  if (!p || !p->table.frozen)
-    return false;
+  if (!p || !p->table.frozen || is_finished(p->status))
+    return false;               // an ended one (killed while frozen) is no longer frozen
   procs_.set_frozen(*p, false); // back in the run queue if a wake readied it meanwhile
   return true;
 }
 
 bool async_scheduler::is_frozen(int pid) const {
   const process *const p = procs_.find(pid);
-  return p && p->table.frozen;
+  return p && p->table.frozen && !is_finished(p->status);
 }
 
 bool async_scheduler::kill(int pid) { return kill(pid, "killed_by_user"); }

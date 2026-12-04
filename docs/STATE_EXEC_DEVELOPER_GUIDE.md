@@ -3400,18 +3400,24 @@ Since MC.3-MC.5 (`docs/roadmap/ARIADNE_SHELL_SH17.md` section 6), a snapshot als
   group. The async scheduler's frame waits wait for its next `wake_awaiting()`; the sync scheduler
   has no frames, so there the wait is over at once. An await on an async call is not parked again:
   the call can't resume after a restore, and the await raises `RuntimeError` when the process
-  runs.
+  runs. A process parked inside a call that runs as deep-data work (a method `send` calls,
+  `apply`, `map`) is not parked again either: its stack is cut back to that call, which runs
+  again and parks again. The channel is the key the process's own context resolved (its chroot's),
+  whichever context restores it.
 - **A running handler.** A snapshot taken inside a signal or watch handler keeps the program it
   interrupted, so the restored process finishes the handler and goes on with that program.
 - **Watches and pending signals.** Each watch's handler, path and last value seen, the next watch
   id, the watch events and the signals waiting. The restoring scheduler pins each watch at the
-  process's root (a chrooted process's node at its `root_path`, else the watch root), so a change
-  made since the snapshot is delivered after the restore.
+  process's root (a chrooted process's node at its `root_path`, else the watch root, which the host
+  sets before it restores), and a change made since the snapshot is delivered after the restore.
+  Until MC.7's restore environments, the restoring context's `state-unwatch` does not know a
+  restored watch.
 - **User classes.** A class's methods are closures in its dict. Its constructor and an `init` or
   `finalize` it inherits hold only class dicts, and are written as those dicts and made again, so
   `(Name ...)` constructs and an instance's methods work after a restore.
 - **Ranges.** A `range` generator is written as where it is and where it ends, so a
-  `(for x (range n) ...)` goes on from where it was. Any other generator refuses the snapshot,
+  `(for x (range n) ...)` goes on from where it was; one held twice (the loop's and a binding's)
+  is still one. Any other generator refuses the snapshot,
   with a `runtime_error` naming where it is ("bound to 'g'").
 
 An older snapshot still decodes: one written before MC.3 restores ready and without watches.
@@ -3425,7 +3431,9 @@ sched.thaw(pid);     // it runs from its next pick, with what came while it was 
 ```
 
 - A parked process stays parked, and a wake that falls due while it is frozen is applied as it
-  comes, so the first one wins, in order. It runs only once thawed.
+  comes (its frame takes the message, its status is ready), so the first one wins, in order. It
+  runs only once thawed. A frozen lock waiter may be granted its lock meanwhile, and holds it until
+  it runs.
 - `pause` and `resume` keep their meaning: a frozen paused process is still paused once thawed.
 - A move refuses a frozen process (not ready), and the codec writes it as its status says (ready,
   paused or parked), not as frozen.

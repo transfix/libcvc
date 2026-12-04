@@ -1522,34 +1522,46 @@ int scheduler::restore(process_ptr proc) {
   proc->lock_expired_pending = false;
   proc->inherited_priority = INT_MAX;
   proc->create_time = std::chrono::steady_clock::now();
-  process &added = *procs_.insert(std::move(proc));
-  // Its watches (MC.4), each pinned at its root as state-watch pins it: a chrooted process's is the
-  // node at its root_path under the tree, an unchrooted one's the watch root (null: resolved
-  // there).
-  if (!added.watch_handlers.empty()) {
+  // Its watches (MC.4), before it goes in the table (the tree's lookups may throw), each pinned at
+  // its root as state-watch pins it: a chrooted process's is the node at its root_path under the
+  // tree, made if missing (one create-or-get), an unchrooted one's the watch root (null: resolved
+  // there). A change made since the snapshot is queued, as a poll would see it.
+  if (!proc->watch_handlers.empty()) {
     boost::shared_ptr<cvc::state> pin;
-    if (!added.root_path.empty() && watch_root_) {
-      const boost::shared_ptr<cvc::state> under = host_held(watch_root_);
-      pin = under->findDescendantShared(under, added.root_path);
-      if (!pin) {
-        (*watch_root_)(added.root_path); // made, as the context's chroot makes it
-        pin = under->findDescendantShared(under, added.root_path);
-      }
-    }
-    for (auto &[id, entry] : added.watch_handlers)
+    const boost::shared_ptr<cvc::state> under = host_held(watch_root_);
+    if (!proc->root_path.empty() && under)
+      pin = under->sharedChild(under, proc->root_path);
+    for (auto &[id, entry] : proc->watch_handlers) {
       entry.root = pin;
-    watch_roots_.invalidate();
+      const boost::shared_ptr<cvc::state> &start = pin ? pin : under;
+      if (!start)
+        continue;
+      if (const boost::shared_ptr<cvc::state> node = start->findDescendantShared(start, entry.path))
+        if (std::string now = node->value(); now != entry.last_value) {
+          entry.last_value = std::move(now);
+          proc->pending_watch_events.push_back({id});
+        }
+    }
   }
-  // A message already waiting on its key is the one its receive would have taken.
+  process &added = *procs_.insert(std::move(proc));
+  if (!added.watch_handlers.empty())
+    watch_roots_.invalidate();
+  // A message already waiting on its key is the one its receive would have taken; it leaves the
+  // queue once the frame took it.
   if (parked && added.recv_path)
-    if (std::optional<value_t> msg = pop_pending_message(*added.recv_path)) {
+    if (const auto queue = pending_messages_.find(*added.recv_path);
+        queue != pending_messages_.end() && !queue->second.empty()) {
+      const value_t msg = queue->second.front();
+      added.state.result = msg;
+      if (!deliver_await(added.state, msg) && !added.state.stack.empty() &&
+          !added.state.stack.back().results.empty())
+        added.state.stack.back().results.back() = msg;
       added.recv_path.reset();
       added.recv_deadline.reset();
-      added.state.result = *msg;
-      if (!deliver_await(added.state, *msg) && !added.state.stack.empty() &&
-          !added.state.stack.back().results.empty())
-        added.state.stack.back().results.back() = *msg;
       procs_.set_status(added, process_status::ready);
+      queue->second.pop();
+      if (queue->second.empty())
+        pending_messages_.erase(queue);
     }
   return pid;
 }
