@@ -2994,6 +2994,55 @@ void wait_for_dones(pool_state &p, owner_kill &w, std::exception_ptr &err,
   }
 }
 
+// How long the owner's gate is waited for with its count not falling before kill_owner gives up:
+// a target some thread drives applies its ingress at each of its pumps, so this is reached only
+// when nobody drives one (S3-Q10: the call returns).
+constexpr auto kGateStall = std::chrono::seconds(10);
+
+// Stage 3 (S3-Q10): wait until nothing `gate` counts is in flight. The gate is closed, so each
+// entry still in flight (a spawn entry or an adopt) is refused or killed where it lands, once its
+// target applies it. `drain` drains the targets this thread may drain; the others are waited for,
+// servicing this thread's host queue on wait_for_dones' backoff. False once the count has not
+// fallen for kGateStall: a target no thread drives (attached to a thread that does not pump it, a
+// failed group, a token held for good), or a poster that entered the gate and never posted.
+bool wait_for_gate(pool_state &p, const se::detail::owner_gate &gate, std::exception_ptr &err,
+                   const std::function<void()> &drain) {
+  std::optional<se::detail::wakeup> own;
+  auto backoff = std::chrono::milliseconds(1);
+  std::uint64_t least = std::numeric_limits<std::uint64_t>::max();
+  clock_type::time_point fell = clock_type::now();
+  while (gate.in_flight() != 0) {
+    drain();
+    const std::uint64_t left = gate.in_flight();
+    if (left == 0)
+      break;
+    const clock_type::time_point now = clock_type::now();
+    if (left < least) {
+      least = left;
+      fell = now;
+    } else if (now - fell >= kGateStall) {
+      return false;
+    }
+    const clock_type::time_point next_try = now + backoff;
+    {
+      std::unique_lock<std::mutex> lk(p.m);
+      const idle_release after{p};
+      while (clock_type::now() < next_try) {
+        // Looked up each time: a drain's with_group may free an idle record of this thread.
+        host_thread *h = host_of(p, std::this_thread::get_id());
+        if (h && service_once(p, *h, lk, err))
+          continue;
+        se::detail::wakeup &wk = h ? h->wake : own.has_value() ? *own : own.emplace();
+        lk.unlock();
+        wk.wait_until(next_try); // an entry for this thread, or the next try
+        lk.lock();
+      }
+    }
+    backoff = std::min(backoff * 2, std::chrono::milliseconds(50));
+  }
+  return true;
+}
+
 } // namespace
 
 void exec_pool::kill_owner(const std::string &owner) {
@@ -3010,37 +3059,35 @@ void exec_pool::kill_owner(const std::string &owner) {
   }
   if (!p.app)
     return;
-  const std::vector<se::group_ref> groups = p.app->exec_router().directory().groups_of(owner);
-  if (groups.empty())
-    return;
+  se::exec_router &router = p.app->exec_router();
+  // Stage 3 (S3-Q10): the owner's gate closed for the whole call, so no spawn entry or adopt of
+  // the owner enters it from now on, and one in flight is refused (a spawn) or killed (an adopt)
+  // where it lands. Reopened on every way out, a throw included; two kill_owners of one owner nest.
+  const std::shared_ptr<se::detail::owner_gate> gate = router.owner_gate(owner);
+  gate->close();
+  struct reopen_gate {
+    se::detail::owner_gate &gate;
+    ~reopen_gate() { gate.reopen(); }
+  } reopened{*gate};
+  // Read once the gate is closed: a child a spawn entry made before that is listed, since its
+  // poster wrote the directory before it posted.
+  const std::vector<se::group_ref> groups = router.directory().groups_of(owner);
   // Refused inside a target's own pump before anything is posted or drained (C-m5).
   for (const se::group_ref &g : groups)
     if (inside_its_pump(*p.app, g))
       refuse();
-  // The commands first, one a group, each acknowledged by its done.
-  auto w = std::make_shared<owner_kill>();
-  w->done.assign(groups.size(), 0);
-  w->left = groups.size();
-  for (std::size_t i = 0; i < groups.size(); ++i) {
-    se::control_cmd cmd;
-    cmd.what = se::control_cmd::kind::kill_owner;
-    cmd.owner = owner;
-    cmd.done = [w, i](bool) { w->finish(i); };
-    if (!groups[i].post_control(-1, std::move(cmd)))
-      w->finish(i); // being torn down (its handle closed): its own kills come next
-  }
-  // Then each group this thread may pump drained here: group 0 when its token is free, a group of
-  // the fork-join side that nothing holds, and a group attached to this thread (or held by it),
-  // under with_group. A failed attached group's processes are killed already. The rest are waited
-  // for; one whose try failed is tried again while its command is not done (wait_for_dones).
+  // Each group this thread may pump drained here: group 0 when its token is free, a group of the
+  // fork-join side that nothing holds, and a group attached to this thread (or held by it), under
+  // with_group. A failed attached group's processes are killed already; the rest are left to their
+  // threads.
   std::exception_ptr err;
-  const auto attempt = [&](std::size_t i) {
-    const se::group_ref &g = groups[i];
+  enum class where { unattached, failed, here, elsewhere };
+  const auto drain_here = [&](const se::group_ref &g) {
     if (g.is_group0()) {
       drain_group0(*p.app, err);
-      return;
+      return where::unattached;
     }
-    enum class where { unattached, failed, here, elsewhere } at = where::unattached;
+    where at = where::unattached;
     {
       // The record's group is compared, never followed: one attached to (or held by) this thread
       // is alive, since only that thread detaches or destroys it.
@@ -3056,24 +3103,58 @@ void exec_pool::kill_owner(const std::string &owner) {
           break;
         }
     }
-    switch (at) {
-    case where::failed:
-      w->finish(i);
-      break;
-    case where::here:
+    if (at == where::here)
       with_group(*g.group(), [&] { drain_all(g.group()->sched(), err); });
-      break;
-    case where::unattached:
+    else if (at == where::unattached)
       drain_unattached(g, err);
-      break;
-    case where::elsewhere:
-      break;
-    }
+    return at;
   };
-  for (std::size_t i = 0; i < groups.size(); ++i)
-    if (!w->is_done(i))
-      attempt(i);
-  wait_for_dones(p, *w, err, attempt);
+  if (!groups.empty()) {
+    // The commands first, one a group, each acknowledged by its done.
+    auto w = std::make_shared<owner_kill>();
+    w->done.assign(groups.size(), 0);
+    w->left = groups.size();
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+      se::control_cmd cmd;
+      cmd.what = se::control_cmd::kind::kill_owner;
+      cmd.owner = owner;
+      cmd.done = [w, i](bool) { w->finish(i); };
+      if (!groups[i].post_control(-1, std::move(cmd)))
+        w->finish(i); // being torn down (its handle closed): its own kills come next
+    }
+    // Then the drains; the groups left are waited for, and one whose try failed is tried again
+    // while its command is not done (wait_for_dones).
+    const auto attempt = [&](std::size_t i) {
+      if (drain_here(groups[i]) == where::failed)
+        w->finish(i);
+    };
+    for (std::size_t i = 0; i < groups.size(); ++i)
+      if (!w->is_done(i))
+        attempt(i);
+    wait_for_dones(p, *w, err, attempt);
+  }
+  // Then what is still in flight for the owner (S3-Q10), even with no group listed (a spawn in
+  // flight may be its only process): each refused or killed where it lands. Its targets are read
+  // again each round, since a spawn's poster enters the gate before it writes the directory, and
+  // drained here where this thread may.
+  const bool settled = wait_for_gate(p, *gate, err, [&] {
+    for (const se::group_ref &g : router.directory().groups_of(owner))
+      if (!inside_its_pump(*p.app, g))
+        drain_here(g);
+  });
+  if (!settled) {
+    try {
+      boost::this_thread::disable_interruption hold;
+      p.app->log(
+          1, "exec_pool: kill_owner('" + owner +
+                 "') stopped waiting for its owner's gate: " + std::to_string(kGateStall.count()) +
+                 " s with none landing, spawn or move entries still in flight: " +
+                 std::to_string(gate->in_flight()) +
+                 " (a target no thread drives). It returned with the gate open again, so "
+                 "they may still make or adopt a process (S3-Q10)");
+    } catch (...) {
+    }
+  }
   if (err)
     std::rethrow_exception(err);
 }
