@@ -1506,13 +1506,16 @@ std::vector<Exec::batch_outcome> Exec::run_batch(cvc::exec_pool &pool, std::span
   // The spawn sets' ended children (R3a F4), reaped here between rounds, where this thread is
   // their groups' only driver, and once more as the batch ends: a long-lived pool keeps none, each
   // with its env, context, directory entry and published row (ExecPool.info has nothing for it
-  // then; inspect reads its status from the set's ring). A group is listed only when its table
-  // holds more processes than it has live ones, so a round with nothing ended costs two counts.
-  const auto reap_spawns = [&slots] {
+  // then; inspect reads its status from the set's ring). Between rounds a group is listed only
+  // when its table holds more processes than it has live ones, so a round with nothing ended
+  // costs two counts; a spawn entry still queued counts as live there and only puts a reap off to
+  // the next round. The last pass (`every`) lists each group, since nothing drains a queued entry
+  // after the last round (the R3 skeptic's Y-1).
+  const auto reap_spawns = [&slots](bool every) {
     for (const slot &s : slots)
       for (exec_group *g : s.spawn_groups) {
         async_scheduler &sched = g->sched();
-        if (static_cast<std::size_t>(sched.process_count()) <= sched.live_processes())
+        if (!every && static_cast<std::size_t>(sched.process_count()) <= sched.live_processes())
           continue;
         for (const process_info &info : sched.list_processes())
           if (is_finished(info.status))
@@ -1694,7 +1697,7 @@ std::vector<Exec::batch_outcome> Exec::run_batch(cvc::exec_pool &pool, std::span
         }
       }
       drain_group0();
-      reap_spawns();
+      reap_spawns(false);
       groups.clear();
       for (slot &s : slots)
         if (s.pid >= 0) {
@@ -1824,12 +1827,27 @@ std::vector<Exec::batch_outcome> Exec::run_batch(cvc::exec_pool &pool, std::span
         }
     throw;
   }
-  // No kernel of the batch outlives it, its spawn sets' children's included. Then the children
-  // that ended in the last round go too.
+  // No kernel of the batch outlives it, its spawn sets' children's included. Then every ended
+  // child goes too. The programs' outcomes are in already: a throw there (a tree slot the reaps'
+  // cancels run) is logged and leaves what it did not reap to the next batch, never the outcomes.
   for (Exec *e : execs)
     e->impl_->host->wait_idle();
   wait_spawns_idle();
-  reap_spawns();
+  try {
+    reap_spawns(true);
+  } catch (...) {
+    std::string what = "an unknown error";
+    try {
+      throw;
+    } catch (const std::exception &e) {
+      what = e.what();
+    } catch (...) {
+    }
+    try {
+      app.log(1, "pycvc.ExecPool: reaping its spawn groups' ended children: " + what);
+    } catch (...) {
+    }
+  }
   return out;
 }
 
