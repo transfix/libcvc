@@ -308,6 +308,14 @@ public:
   // them between pumps without their token, so a drain from another thread would race it (S2b R2a
   // C-M1). Not from inside a pump, a host body or a callback of this pool (std::logic_error,
   // refused before anything is posted).
+  // Stage 3 (S3-Q10): the call closes `owner`'s gate (exec_router::owner_gate) before it reads the
+  // directory and reopens it on every way out, a throw included (two calls for one owner nest).
+  // After the commands it waits until nothing the gate counts is in flight, even with no group
+  // listed: each spawn entry or adopt of the owner posted across groups is refused or killed where
+  // it lands, its target read from the directory again each round and drained as above where this
+  // thread may. So no child is made, and no process adopted, after it returns, unless that wait
+  // gave up: once the count has not fallen for 10 s (a target no thread drives), the call logs it
+  // through the app and returns.
   void kill_owner(const std::string &owner);
   // `pid`'s published row (S2-Q9), as its group last published it; nullopt for a pid not in the
   // directory, or not published since its creation (its group publishes at its next run loop's
