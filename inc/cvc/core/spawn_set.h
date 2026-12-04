@@ -31,6 +31,12 @@
 //   entry posted (async_scheduler::post_process). The target creates the child at its next drain,
 //   at that pid. A target that refuses the post (closing) is skipped: its directory entry erased,
 //   the gate left, the next group tried with the same entry; with none left, RuntimeError.
+//   The gate is entered before the host's spawn context runs, so a context slower than
+//   pool.kill_owner's bound on its wait for the gate (10 s) makes its child after kill_owner has
+//   returned. Spawn entries are not capped, and a drain applies every queued one outside the
+//   pump's budget: a host that places from its own threads (spawn(), place()) while the drive runs
+//   paces itself, or a busy group's pump may never end (R3a F3; backpressure for spawn entries is
+//   an open item). DSL parents need nothing: each runs under its own budget.
 // - The child's context: options::context when set; else the parent's spawn_context on a view of
 //   the parent's context; else make_spawn_context()'s default. The view is the parent's context
 //   with sched, host and tracker set to the target group's, its document null unless
@@ -47,6 +53,10 @@
 //   ended child). on_end and the entry's placed run on the thread that ends or refuses the child,
 //   possibly from a group's destructor after the group's host is gone: they hold only the set's
 //   shared state (never a group), and touch nothing of the group.
+// - Reaping: the set reaps nothing. Ended children stay in their groups' tables and the directory
+//   (each with its env and context) until the host reaps them, between pumps or under the group's
+//   token (exec_pool::with_group for an attached group), as Ariadne's sweep does (R3a F4); the ring
+//   keeps their rows for `inspect` once they are gone.
 // - Teardown (~spawn_set, on the host thread, outside a pump of its groups): (1) close the set, so
 //   new spawns raise RuntimeError; (2) wait for the place() calls in flight (counted under the
 //   set's mutex); (3) unregister it from the router; (4) unregister the frame groups (frame) or

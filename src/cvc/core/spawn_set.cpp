@@ -24,7 +24,9 @@
 #include <exception>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace cvc {
@@ -241,6 +243,10 @@ int spawn_set::impl::place(se::detail::spawn_request &&req) {
     order.emplace_back(groups_[i]->sched().live_processes(), i);
   std::sort(order.begin(), order.end());
 
+  // The args are the child's alone once it is posted (R3a F1): taken from the request, which
+  // outlives this call, moved into each group's env as it is tried, and taken back when refused.
+  std::optional<se::value_t> args = std::exchange(req.args, std::nullopt);
+  const bool has_args = args.has_value();
   int pid = -1;
   for (const auto &candidate : order) {
     se::exec_group &target = *groups_[candidate.second];
@@ -253,10 +259,11 @@ int spawn_set::impl::place(se::detail::spawn_request &&req) {
     // context, so it goes first.
     pp->opts.rebind = setup.movable ? se::make_movable(setup, target) : nullptr;
     se::environment_ptr env = std::move(setup.env);
-    if (req.args) {
+    if (has_args) {
       if (!env)
         env = se::environment::extend(args_base_);
-      env->set("args", *req.args);
+      env->set("args", std::move(*args));
+      args.reset();
     }
     pp->opts.env = std::move(env);
     pp->opts.keep_alive = std::move(setup.context);
@@ -280,8 +287,15 @@ int spawn_set::impl::place(se::detail::spawn_request &&req) {
       attempt.entered = attempt.written = false;
       return pid;
     }
-    // Refused (the target is closing): the entry is still ours, for the next group.
+    // Refused (the target is closing): the entry is still ours, for the next group, and so are the
+    // args, taken back from the env it bound them in.
     pp->gate.reset();
+    if (has_args) {
+      std::unordered_map<std::string, se::value_t> &bound = pp->opts.env->bindings;
+      const auto it = bound.find("args");
+      args = std::move(it->second);
+      bound.erase(it);
+    }
   }
   throw refusal(owner_, "has no group that took the child");
 }
