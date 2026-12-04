@@ -778,6 +778,96 @@ def test_s3by_spawn_groups_argument():
             pool.close()
 
 
+# --- S3b: isolated spawns (S3.md 4) ---
+# K's AR-6 (S3b.7), against S3b.5's spawn sets for pooled Execs: ExecPool.run is S3.md's "pooled
+# Exec.run" (row 20; Y's ExecPool.run(program), pooled Exec 0 through run_all's batch).
+
+
+def _ar06_call(fn, *args):
+    """fn(*args) on a daemon thread, joined with a hang guard (a hang fails the case, and leaves no
+    thread that keeps the interpreter from exiting): its value, or what it raised, re-raised."""
+    out = {}
+
+    def body():
+        try:
+            out["value"] = fn(*args)
+        except BaseException as e:  # noqa: BLE001 - re-raised below
+            out["error"] = e
+
+    t = threading.Thread(target=body, name="ar06-batch", daemon=True)
+    t.start()
+    t.join(6 * WAIT)
+    assert not t.is_alive(), f"the batch did not end within {6 * WAIT} s"
+    if "error" in out:
+        raise out["error"]
+    return out["value"]
+
+
+def test_ar06_isolated_children():
+    # AR-6 (td 8.6; S3-Q13): an ExecPool of two pooled Execs with spawn_groups=4 and idle_timeout
+    # 0.2. A program spawn-isolates 8 children (args: its index k), each working on the wall clock
+    # for 0.05 * (k + 1) s (most outlast the idle limit), calling a registered function that notes
+    # the thread it runs on at every turn of its loop, then reporting "<k>:<k*k>" by message on a
+    # relative channel. The parent takes the 8 reports one msg-recv at a time, counting those that
+    # found nothing pending (it parked, and a child's message from a spawn group woke it), notes
+    # each report, and returns "8 <parks>". Through ExecPool.run and through run_all (one program
+    # on each pooled Exec): the results are right, every report arrived, the parent parked and was
+    # woken at least once, no idle-timeout kill (the idle rule counts busy children), and no batch
+    # wait ran out with work posted (batch_wait_timeouts 0). At threads 2, in each batch, the
+    # children ran on at least two threads: the batch's own and a worker (thread idents counted per
+    # batch; the cell is skipped at threads 0, and the app's lock manager is shared, as S3.md's
+    # thread-counting cells set it).
+    child = ("(begin (set k (nth args 0)) (set t0 (now)) (set n 0) "
+             "(while (< (- (now) t0) (* 0.05 (+ k 1))) "
+             "(begin (ar06where) (for j (range 200) (set n (+ n 1))))) "
+             '(msg-send "ar06.out" (str-concat (str k) ":" (str (* k k)))))')
+    prog = (f"(begin (for i (range 8) (spawn-isolated {_lit(child)} "
+            '(str-concat "ar06c" (str i)) 0 (list i))) (set parks 0) (for i (range 8) (begin '
+            '(if (= (msg-pending "ar06.out") 0) (set parks (+ parks 1)) nil) '
+            '(ar06got (get-attr (msg-recv "ar06.out") "payload")))) (str-concat "8 " (str parks)))')
+    reports = sorted(f"{k}:{k * k}" for k in range(8))
+
+    def parks_of(res):
+        n, parks = res.split(" ")
+        assert n == "8", res
+        return int(parks)
+
+    for threads in (0, 2):
+        app = pycvc.make_app()
+        if threads:
+            pycvc.state_set(app, "state_exec.locks.threading", "shared")
+        pool = pycvc.ExecPool(app, threads=threads, size=2, spawn_groups=4, prefix="ar06pool",
+                              idle_timeout=0.2)
+        idents = set()
+        got = []
+
+        def where():
+            idents.add(threading.get_ident())
+            return True
+
+        try:
+            pool.register_fn("now", time.monotonic)
+            pool.register_fn("ar06where", where)
+            pool.register_fn("ar06got", lambda m: got.append(m) or True)
+            for how, call, programs in (("run", pool.run, prog), ("run_all", pool.run_all,
+                                                                   [prog, prog])):
+                idents.clear()  # counted per batch: each batch runs on a thread of its own
+                del got[:]
+                res = _ar06_call(call, programs)
+                res = res if isinstance(res, list) else [res]
+                print(f"  threads {threads} (pool {pool.threads}), {how}: results {res}; the "
+                      f"children ran on {len(idents)} thread(s)")
+                assert len(res) == (len(programs) if how == "run_all" else 1), res
+                assert all(parks_of(r) >= 1 for r in res), res
+                assert sorted(got) == sorted(reports * len(res)), got
+                if threads:
+                    assert len(idents) >= 2, f"{how}: the children ran on {len(idents)} thread(s)"
+            stats = pool.stats()
+            print(f"  ExecPool.stats(): {stats}")
+            assert stats["batch_wait_timeouts"] == 0, stats
+        finally:
+            pool.close()
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:
