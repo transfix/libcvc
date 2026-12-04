@@ -3583,6 +3583,9 @@ endif()
 # (`node physics_replay_test.js <trace>`, ci.yml's physics-wasm job).
 option(CVC_BUILD_PHYSICS_REPLAY "Build physics_replay_test even with CVC_BUILD_TESTS off (the wasm replay gate)" OFF)
 set(CVC_PHYSICS_REPLAY_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/physics_replay_trace.json")
+# plant_gate_test, the determinism gate per vehicle plant as a client runs it (ARIADNE_WORLDS.md
+# sections 5 and 18.7), built and run beside it: its trace, recorded once.
+set(CVC_PLANT_GATE_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/plant_gate_trace.json")
 function(cvc_setup_physics_replay target)
   target_link_libraries(${target} PRIVATE cvc)
   target_compile_features(${target} PRIVATE cxx_std_17)
@@ -3644,6 +3647,8 @@ else()
   if(CVC_BUILD_PHYSICS_REPLAY)
     add_executable(physics_replay_test tests/physics_replay.cpp)
     cvc_setup_physics_replay(physics_replay_test)
+    add_executable(plant_gate_test tests/plant_gate.cpp)
+    cvc_setup_physics_replay(plant_gate_test)
   endif()
   if(CVC_BUILD_PERMISSIVE_SMOKE)
     add_executable(permissive_libs_test tests/permissive_libs_test.cpp)
