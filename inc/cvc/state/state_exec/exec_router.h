@@ -22,7 +22,10 @@
  *   an island's waits parked at the dying home are rehomed to group 0 and served there, while its
  *   later waits on those keys are its own (a documented gap). An island homes nothing for another
  *   group, so its teardown forwards none of its own keys' messages: they die with it, counted, as a
- *   Stage 1 group's do.
+ *   Stage 1 group's do. A group with no prefix and exec_group::options::island false (S3d: action
+ *   groups; S3b: spawn groups) is no island: the keys no prefix covers are homed at group 0 for it
+ *   (it registers "", which the router keeps apart from prefixes), it turns the router on, and it
+ *   homes nothing.
  * - **When the router is on** (active()): while a group other than group 0 has a registered
  *   prefix, or a remote-waiter record exists at some home. Off, no scheduler consults it (RT-1):
  *   messaging is today's, one scheduler at a time.
@@ -110,8 +113,9 @@
  *   #t ("requested"), or #f when that group is being torn down (its handle closed); anything else
  *   gives #f, as an unknown pid does.
  * - **The directory** is written by the scheduler that issues a pid, at execute, fork and restore
- *   (Stage 3: move), and at reap; a pid is in it from its creation until its reap, so a process
- *   made since its group's last publish is found.
+ *   (Stage 3: a move moves it; a spawn entry's poster, which drew the pid, writes it), and at reap;
+ * a pid is in it from its creation until its reap, so a process made since its group's last publish
+ * is found.
  * - **Published info** (S2-Q9): each scheduler with a router publishes at the end of every run
  *   loop, whichever driver ran it; the rows are rebuilt when the process table's generation moved
  *   (create, reap, status, priority, floor) or a process's lock holds differ from its row's
@@ -122,6 +126,16 @@
  *   teardown's step (3) unregisters under its own handle's lock. The router's and the directory's
  *   own mutexes are leaves: nothing is posted, no group_ref lock is taken, and no scheduler is
  *   built, while either is held.
+ * - **Stage 3** (S3a; S3-Q3, S3-Q7, S3-Q10; async_scheduler.h's rules for posted processes). A
+ *   move's directory entry moves (exec_directory::move) inside the detach's post of the adopt,
+ *   before the adopt is pushed: the order is the target's group_ref lock, the source's and the
+ *   target's ingress mutexes (taken together, std::scoped_lock: the only place two ingress mutexes
+ *   nest), then a directory shard's mutex, still a leaf. A command posted for a pid that moved on
+ *   (the moved-to map) is posted on to its target with no group_ref lock held. The router also
+ *   keeps an owner gate per owner (detail::owner_gate: pool.kill_owner closes it while what is in
+ *   flight for the owner across groups lands) and the spawn-target registry (a host's spawn set
+ *   per owner, which spawn-isolated finds by its caller's owner; owner "" is never registered).
+ *   Their mutex is a leaf too.
  */
 #ifndef CVC_STATE_EXEC_EXEC_ROUTER_H
 #define CVC_STATE_EXEC_EXEC_ROUTER_H
@@ -133,6 +147,7 @@
 #include <cvc/state/state_exec/types.h>          // value_t
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -149,8 +164,39 @@ class async_scheduler;
 class exec_group;
 
 namespace detail {
-struct route_target; // exec_router.cpp: the scheduler a group_ref posts to, under its lock
-struct route_entry;  // below
+struct route_target;  // exec_router.cpp: the scheduler a group_ref posts to, under its lock
+struct route_entry;   // below
+struct spawn_targets; // detail/spawn_targets.h (Stage 3): a host's spawn set for one owner
+
+/// An owner's gate (Stage 3, S3-Q10): pool.kill_owner closes it for its rounds and waits until
+/// nothing is in flight. A spawn entry or an adopt posted across groups for the owner counts in
+/// it from its post until its target applies or refuses it; an entry applied while the gate is
+/// closing is refused (a spawn) or killed (an adopt). Any thread. The router hands out one per
+/// owner while anything holds it (exec_router::owner_gate).
+struct owner_gate {
+  /// Count one entry in flight, unless the gate is closing: then nothing is counted, and false.
+  /// Sequentially consistent against close(): a poster either sees it closing, or the closer's wait
+  /// sees the count.
+  bool enter() noexcept {
+    in_flight_.fetch_add(1, std::memory_order_seq_cst);
+    if (closing_.load(std::memory_order_seq_cst) == 0)
+      return true;
+    leave();
+    return false;
+  }
+  /// One entry entered is applied or refused at its target (or its post was refused).
+  void leave() noexcept { in_flight_.fetch_sub(1, std::memory_order_seq_cst); }
+  /// pool.kill_owner, before its rounds; reopen() after the wait. Two closers nest.
+  void close() noexcept { closing_.fetch_add(1, std::memory_order_seq_cst); }
+  void reopen() noexcept { closing_.fetch_sub(1, std::memory_order_seq_cst); }
+  bool closing() const noexcept { return closing_.load(std::memory_order_seq_cst) != 0; }
+  /// Entries entered and not yet applied or refused.
+  std::uint64_t in_flight() const noexcept { return in_flight_.load(std::memory_order_seq_cst); }
+
+private:
+  std::atomic<int> closing_{0};
+  std::atomic<std::uint64_t> in_flight_{0};
+};
 } // namespace detail
 
 /// A group as the router and the directory name it: the app's group 0 (app::exec_scheduler()) or
@@ -220,6 +266,10 @@ public:
   /// async_scheduler::post_control through the handle: false once closed, and then `cmd`'s done
   /// is never called (the caller knows from the result).
   bool post_control(int pid, control_cmd cmd) const;
+  /// post_control, taking `cmd` only when a scheduler queued it (`*taken` says so): refused by a
+  /// closed handle, `cmd` is left as it was, so the caller can post it elsewhere (the router does,
+  /// after reading the directory again).
+  bool post_control_ref(int pid, control_cmd &cmd, bool *taken = nullptr) const;
   /// While the handle is open, run `fn` with its scheduler, which stays alive for the call, and
   /// return true; false once closed. For the scheduler's any-thread members only (published_info,
   /// ingress_counters, ...): `fn` must not post through this handle, nor block on the group.
@@ -299,6 +349,10 @@ public:
   void add(int pid, const group_ref &group, const std::string &owner);
   /// At reap. Nothing for an unknown pid.
   void remove(int pid) noexcept;
+  /// Stage 3 (S3-Q7): a moved process's entry now names `to`, its owner kept. Called inside the
+  /// target's post_process (under its ingress mutex); the entry must exist and name the source (a
+  /// debug build asserts it exists).
+  void move(int pid, const group_ref &to);
   std::optional<directory_entry> find(int pid) const;
   /// The groups with a process of `owner` (each once, by group id): pool.kill_owner's targets.
   std::vector<group_ref> groups_of(const std::string &owner) const;
@@ -378,6 +432,21 @@ public:
   /// published since its creation.
   std::optional<published_process> info(int pid) const;
 
+  // --- Stage 3 (S3a; S3-Q3, S3-Q10): owner gates and the spawn-target registry ---
+
+  /// `owner`'s gate, made now if nothing holds one: every caller gets the same gate while any
+  /// holds it. Any thread.
+  std::shared_ptr<detail::owner_gate> owner_gate(const std::string &owner);
+  /// Register `targets` as `owner`'s spawn set (its host's thread). Throws std::invalid_argument
+  /// for owner "" or a null `targets`, and std::logic_error when `owner` has one already.
+  void register_spawn_targets(const std::string &owner,
+                              std::shared_ptr<detail::spawn_targets> targets);
+  /// Drop `owner`'s registration (nothing when it has none). A caller holding the set from
+  /// spawn_targets_of keeps it alive.
+  void unregister_spawn_targets(const std::string &owner);
+  /// `owner`'s spawn set, shared, or null (owner "" included). Any thread.
+  std::shared_ptr<detail::spawn_targets> spawn_targets_of(const std::string &owner) const;
+
 private:
   struct impl;
   cvc::app *const app_;
@@ -385,6 +454,11 @@ private:
   std::unique_ptr<impl> impl_;
   std::atomic<int> others_{0};          // registrations of groups other than group 0 (active())
   std::atomic<long> remote_waiters_{0}; // note_remote_waiters (active())
+  // Stage 3 (exec_control.cpp): owner gates (weak, pruned as they expire) and spawn sets by owner,
+  // under stage3_mu_, a leaf.
+  mutable std::mutex stage3_mu_;
+  std::unordered_map<std::string, std::weak_ptr<detail::owner_gate>> gates_;
+  std::unordered_map<std::string, std::shared_ptr<detail::spawn_targets>> spawn_targets_;
 };
 
 } // namespace cvc::state_exec

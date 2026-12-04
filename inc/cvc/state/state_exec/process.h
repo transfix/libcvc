@@ -289,6 +289,16 @@ struct process {
   /// The frame budget it shares with others (an Ariadne mount's), or null: see frame_account.
   /// A host's, not the process's state: not snapshotted.
   std::shared_ptr<frame_account> account;
+  /// Stage 3 (S3-Q5): non-null when the process was created movable (a spawn-isolated child whose
+  /// spawn context says so; tests set it by hand). A move's adopt calls it on the target's thread,
+  /// under its token, with the target group, so the process's context follows it (its scheduler
+  /// forwarder, host and tracker). Never snapshotted; fork never copies it.
+  std::function<void(exec_group &)> rebind;
+  /// Stage 3 (S3-Q7): called once when the process ends (it finished, failed or was killed), and
+  /// when a scheduler refuses it (a spawn entry or an adopt it could not take), on the thread that
+  /// ends it. Not on_complete: a move does not refuse a process for it. A spawn set's ring of
+  /// ended children uses it. Never snapshotted; fork never copies it.
+  std::function<void(const process &)> on_end;
   /// Whether its heap share is measured (heap.h): it has a memory limit of its own, or shares an
   /// account with one, whose host sums its processes' shares. Only its own limit kills it.
   bool measures_heap() const {

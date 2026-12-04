@@ -4300,3 +4300,915 @@ TEST(RouterR3, AKillOwnerRetriesAfterAOneShotHolderOfGroupZero) {
 }
 
 } // namespace
+
+// --- S3a (T) ---
+
+// Stage 3's posted processes (S3.md S3a.3; async_scheduler.h's rules above the class): a spawn
+// entry made at the pid its poster drew, an adopt taken at its own pid, each never dropped (a
+// closing owner gate, a throw, a destroyed or routed-out target), the end hook on every end, and
+// live_processes(). The adopts here are posted by hand (a process made apart, as a move's detach
+// would hand one over), so they need neither the walk nor the move control.
+
+#include <cvc/state/state_exec/stackless_evaluator.h>
+#include <functional>
+#include <map>
+#include <tuple>
+#include <utility>
+
+namespace {
+
+constexpr double kT3Inf = std::numeric_limits<double>::infinity();
+
+// Two groups of one app (they share its router, directory and pid source), pumped by hand on the
+// test thread with steps-only budgets.
+struct t3_world {
+  cvc::app app;
+  std::unique_ptr<se::exec_group> a, b;
+  t3_world() : a(make("a")), b(make("b")) {}
+  std::unique_ptr<se::exec_group> make(const char *name) {
+    se::exec_group::options o;
+    o.name = name;
+    o.app = &app;
+    auto g = std::make_unique<se::exec_group>(std::move(o));
+    g->sched().set_parser_defaults(se::parse_options{}); // read at submit: ready to move at once
+    return g;
+  }
+  static void pump(se::exec_group &g) { g.pump(se::pump_budget{100000, kT3Inf}); }
+  int draw() { return app.exec_pid_source()->fetch_add(1); }
+  se::exec_directory &dir() { return app.exec_router().directory(); }
+};
+
+// What placed and on_end heard.
+struct t3_log {
+  std::vector<std::pair<int, bool>> placed;
+  std::vector<std::tuple<int, se::process_status, std::string>> ended;
+  std::function<void(int, bool)> on_placed() {
+    return [this](int pid, bool created) { placed.emplace_back(pid, created); };
+  }
+  std::function<void(const se::process &)> on_end() {
+    return [this](const se::process &p) {
+      ended.emplace_back(p.pid, p.status, p.exit_error.value_or(""));
+    };
+  }
+};
+
+std::unique_ptr<se::posted_process> t3_spawn(int pid, std::string script,
+                                             se::execute_options opts = {}) {
+  auto pp = std::make_unique<se::posted_process>();
+  pp->what = se::posted_process::kind::spawn;
+  pp->pid = pid;
+  pp->script = std::move(script);
+  pp->opts = std::move(opts);
+  return pp;
+}
+
+// A process made apart, ready, its env private over `base`: what a detach hands over.
+se::process_ptr t3_loose(int pid, const se::environment_ptr &base, const std::string &script) {
+  se::stackless_evaluator ev(base);
+  se::process_ptr p = se::make_process();
+  p->pid = pid;
+  p->name = "loose-" + std::to_string(pid);
+  p->status = se::process_status::ready;
+  p->state = ev.create_state(script, se::environment::extend(base));
+  p->state.stats.start();
+  return p;
+}
+
+std::unique_ptr<se::posted_process> t3_adopt(se::process_ptr p, se::exec_group *to) {
+  auto pp = std::make_unique<se::posted_process>();
+  pp->what = se::posted_process::kind::adopt;
+  pp->p = std::move(p);
+  pp->to = to;
+  return pp;
+}
+
+int64_t t3_int(se::async_scheduler &s, int pid) {
+  const std::optional<se::value_t> r = s.get_result(pid);
+  return r && std::holds_alternative<int64_t>(r->v) ? std::get<int64_t>(r->v) : -1;
+}
+
+// A spawn entry posted with a pid drawn before the target's newest is made at that pid, in order:
+// the table holds, it runs to the same result in the same steps as the same script executed there,
+// its directory entry is its poster's, and placed hears it once, on the target's thread.
+TEST(MovesT, ASpawnEntryIsMadeAtItsDrawnPidInOrder) {
+  t3_world w;
+  t3_log log;
+  const int drawn = w.draw();
+  const char *const script = "(begin (set s 0) (set i 0) (while (< i 50) (set s (+ s i)) "
+                             "(set i (+ i 1))) s)";
+  const int newer = w.b->execute(std::string(script));
+  const int newest = w.b->execute(std::string("(+ 1 2)"));
+  ASSERT_LT(drawn, newer);
+  w.dir().add(drawn, w.b->route(), "doc.t");
+  se::execute_options o;
+  o.owner = "doc.t";
+  auto pp = t3_spawn(drawn, script, o);
+  const std::thread::id here = std::this_thread::get_id();
+  std::thread::id placed_on{};
+  pp->placed = [&](int pid, bool created) {
+    log.placed.emplace_back(pid, created);
+    placed_on = std::this_thread::get_id();
+  };
+  bool posted = false;
+  std::thread poster([&] { posted = w.b->sched().post_process(std::move(pp)); });
+  poster.join();
+  ASSERT_TRUE(posted);
+  EXPECT_EQ(w.b->sched().live_processes(), 3u); // two live, one posted
+  EXPECT_TRUE(w.b->sched().has_pending_ingress());
+  EXPECT_FALSE(w.b->sched().has_pending_control()); // a posted process is no command
+  t3_world::pump(*w.b);
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{drawn, true}}));
+  EXPECT_EQ(placed_on, here);
+  EXPECT_TRUE(w.b->sched().check_tables());
+  const std::vector<se::process_info> ps = w.b->sched().list_processes();
+  ASSERT_EQ(ps.size(), 3u);
+  EXPECT_EQ(ps[0].pid, drawn);
+  EXPECT_EQ(ps[1].pid, newer);
+  EXPECT_EQ(ps[2].pid, newest);
+  EXPECT_EQ(t3_int(w.b->sched(), drawn), 1225);
+  EXPECT_EQ(t3_int(w.b->sched(), newer), 1225);
+  EXPECT_EQ(w.b->sched().get_process_info(drawn)->step_count,
+            w.b->sched().get_process_info(newer)->step_count);
+  EXPECT_EQ(w.b->sched().get_process_info(drawn)->owner, "doc.t");
+  const std::optional<se::directory_entry> e = w.dir().find(drawn);
+  ASSERT_TRUE(e);
+  EXPECT_EQ(e->group, w.b->route());
+  EXPECT_EQ(w.b->sched().move_counters().spawned, 1u);
+  EXPECT_EQ(w.b->sched().live_processes(), 0u);
+  EXPECT_TRUE(w.b->sched().reap(drawn));
+  EXPECT_FALSE(w.dir().find(drawn)); // its reap erased it, as any other's
+}
+
+// Spawn entries posted from another thread while the target pumps: each made, in pid order, none
+// lost (TSan: every handoff through the ingress mutex).
+TEST(MovesT, SpawnEntriesPostedFromAnotherThreadWhileItPumps) {
+  t3_world w;
+  std::atomic<int> placed{0};
+  std::vector<int> pids;
+  std::thread poster([&] {
+    for (int i = 0; i < 40; ++i) {
+      const int pid = w.draw();
+      pids.push_back(pid);
+      w.dir().add(pid, w.b->route(), "");
+      auto pp = t3_spawn(pid, "(* " + std::to_string(i) + " 2)");
+      pp->placed = [&](int, bool created) { placed.fetch_add(created ? 1 : 1000); };
+      EXPECT_TRUE(w.b->sched().post_process(std::move(pp)));
+    }
+  });
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(60); // a hang guard
+  while (placed.load() < 40 && std::chrono::steady_clock::now() < give_up)
+    t3_world::pump(*w.b);
+  poster.join();
+  t3_world::pump(*w.b);
+  EXPECT_EQ(placed.load(), 40);
+  EXPECT_TRUE(w.b->sched().check_tables());
+  for (int i = 0; i < 40; ++i)
+    EXPECT_EQ(t3_int(w.b->sched(), pids[i]), 2 * i) << pids[i];
+}
+
+// post_process refuses (false, nothing run, placed never called, the entry left with its poster)
+// once the target is routed out or being destroyed; a refused entry leaves no directory change of
+// its own.
+TEST(MovesT, PostProcessRefusesUnlessOpen) {
+  t3_world w;
+  w.b->sched().leave_router(); // a teardown's first step: routed out
+  bool ran = false;
+  t3_log log;
+  auto pp = t3_spawn(w.draw(), "1");
+  pp->under_lock = [&] { ran = true; };
+  pp->placed = log.on_placed();
+  const se::posted_process *const entry = pp.get();
+  EXPECT_FALSE(w.b->sched().post_process(std::move(pp)));
+  EXPECT_EQ(pp.get(), entry); // not taken: the poster keeps it
+  EXPECT_FALSE(ran);
+  EXPECT_TRUE(log.placed.empty());
+  EXPECT_EQ(w.b->sched().live_processes(), 0u);
+
+  // Being destroyed: a done the destructor calls posts one, refused.
+  auto s = std::make_unique<se::async_scheduler>();
+  se::async_scheduler *raw = s.get();
+  bool refused_in_destroy = false;
+  se::control_cmd kill;
+  kill.what = se::control_cmd::kind::kill;
+  kill.done = [&](bool) {
+    auto late = t3_spawn(77777, "1");
+    late->under_lock = [&] { ran = true; };
+    refused_in_destroy = !raw->post_process(std::move(late));
+  };
+  ASSERT_TRUE(s->post_control(12345, std::move(kill)));
+  s.reset();
+  EXPECT_TRUE(refused_in_destroy);
+  EXPECT_FALSE(ran);
+}
+
+// A spawn entry applied while its owner's gate is closing is refused (S3-Q10): its directory entry
+// erased, its end hook told (a stand-in, killed owner_reaped), placed(pid, false), counted, and the
+// gate left once.
+TEST(MovesT, ASpawnEntryAtAClosingGateIsRefused) {
+  t3_world w;
+  t3_log log;
+  const std::shared_ptr<se::detail::owner_gate> gate = w.app.exec_router().owner_gate("doc.g");
+  const int pid = w.draw();
+  w.dir().add(pid, w.b->route(), "doc.g");
+  ASSERT_TRUE(gate->enter());
+  se::execute_options o;
+  o.owner = "doc.g";
+  o.on_end = log.on_end();
+  auto pp = t3_spawn(pid, "(+ 1 2)", o);
+  pp->gate = gate;
+  pp->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  gate->close();
+  t3_world::pump(*w.b);
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, false}}));
+  ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_EQ(std::get<0>(log.ended[0]), pid);
+  EXPECT_EQ(std::get<1>(log.ended[0]), se::process_status::killed);
+  EXPECT_EQ(std::get<2>(log.ended[0]), "owner_reaped");
+  EXPECT_FALSE(w.dir().find(pid));
+  EXPECT_FALSE(w.b->sched().get_process_info(pid));
+  EXPECT_EQ(gate->in_flight(), 0u);
+  EXPECT_EQ(w.b->sched().move_counters().spawn_refused, 1u);
+  EXPECT_EQ(w.b->sched().live_processes(), 0u);
+  gate->reopen();
+}
+
+// A spawn entry queued at a group destroyed before it drains is refused by the destructor: no
+// directory entry left, placed(pid, false), its end hook told.
+TEST(MovesT, ASpawnEntryQueuedAtADestroyedGroupIsRefused) {
+  t3_world w;
+  t3_log log;
+  const int pid = w.draw();
+  w.dir().add(pid, w.b->route(), "");
+  se::execute_options o;
+  o.on_end = log.on_end();
+  auto pp = t3_spawn(pid, "(+ 1 2)", o);
+  pp->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  w.b.reset();
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, false}}));
+  ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_EQ(std::get<2>(log.ended[0]), "killed_by_user");
+  EXPECT_FALSE(w.dir().find(pid));
+}
+
+// A spawn entry whose child can't be made (a script read at submit, with a syntax error) is
+// refused, never dropped, and the drain goes on (R3-mid D-1: the error is the poster's, not the
+// group's): placed and on_end hear it with the parser's message, and the entry behind it is made
+// in the same drain. One behind an entry that throws (the throw rule) is put back, and the next
+// drain makes it.
+TEST(MovesT, ASpawnEntryThatCannotBeMadeIsRefusedAndOneBehindAThrowIsKept) {
+  se::async_scheduler sched; // parse_options{}: a script is read at submit
+  t3_log log;
+  se::execute_options o;
+  o.on_end = log.on_end();
+  auto bad = t3_spawn(5001, "(+ 1", o);
+  bad->placed = log.on_placed();
+  ASSERT_TRUE(sched.post_process(std::move(bad)));
+  auto next = t3_spawn(5003, "(+ 2 3)");
+  next->placed = log.on_placed();
+  ASSERT_TRUE(sched.post_process(std::move(next)));
+  EXPECT_NO_THROW(sched.drain_ingress());
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{5001, false}, {5003, true}}));
+  ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_EQ(std::get<0>(log.ended[0]), 5001);
+  EXPECT_EQ(std::get<1>(log.ended[0]), se::process_status::killed);
+  EXPECT_NE(std::get<2>(log.ended[0]), "");
+  EXPECT_NE(std::get<2>(log.ended[0]), "internal error"); // the parser's message
+  EXPECT_EQ(sched.move_counters().spawn_refused, 1u);
+  EXPECT_EQ(sched.move_counters().spawned, 1u);
+  EXPECT_EQ(sched.ingress_counters().throw_dropped, 0u);
+  EXPECT_EQ(sched.live_processes(), 1u);
+  sched.sync_run();
+  EXPECT_EQ(t3_int(sched, 5003), 5);
+
+  ASSERT_TRUE(sched.post_control(
+      -1, query([](se::scheduler_base &) { throw std::runtime_error("the query threw"); })));
+  auto kept = t3_spawn(5002, "(+ 40 2)");
+  kept->placed = log.on_placed();
+  ASSERT_TRUE(sched.post_process(std::move(kept)));
+  EXPECT_THROW(sched.drain_ingress(), std::runtime_error);
+  EXPECT_EQ(log.placed.size(), 2u); // not yet: put back
+  EXPECT_TRUE(sched.has_pending_ingress());
+  sched.drain_ingress();
+  EXPECT_EQ(log.placed.back(), std::make_pair(5002, true));
+  sched.sync_run();
+  EXPECT_EQ(t3_int(sched, 5002), 42);
+}
+
+// A spawn entry whose script doesn't parse, posted to a group a pool pumps, costs the group
+// nothing (R3-mid D-1): its pump does not fail, and the process already running there runs on to
+// its result. (Before the fix the drain rethrew the parse error, the pump failed, and the pool
+// killed every process in the group with "internal error", GR-12.)
+TEST(MovesT, ABadSpawnEntryLeavesAPoolPumpedGroupRunning) {
+  t3_world w;
+  t3_log log;
+  const int running = w.b->execute(std::string(
+      "(begin (set s 0) (set i 0) (while (< i 2000) (set s (+ s i)) (set i (+ i 1))) s)"));
+  const int drawn = w.draw();
+  w.dir().add(drawn, w.b->route(), "");
+  auto bad = t3_spawn(drawn, "(+ 1");
+  bad->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(bad)));
+  se::exec_group *const g = w.b.get();
+  const auto pump = [&] {
+    return w.app.exec_pool().pump_all(std::span<se::exec_group *const>(&g, 1),
+                                      se::pump_budget{200, kT3Inf},
+                                      std::chrono::steady_clock::time_point::max());
+  };
+  EXPECT_TRUE(pump().empty()); // no group failed
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{drawn, false}}));
+  EXPECT_FALSE(w.dir().find(drawn)); // the refusal erased the poster's entry
+  std::optional<se::process_info> p = w.b->sched().get_process_info(running);
+  ASSERT_TRUE(p);
+  EXPECT_FALSE(se::is_finished(p->status)) << "the first pump ran it to its end: raise the loop";
+  for (int i = 0; i < 10000 && !se::is_finished(p->status); ++i) {
+    EXPECT_TRUE(pump().empty());
+    p = w.b->sched().get_process_info(running);
+    ASSERT_TRUE(p);
+  }
+  EXPECT_EQ(p->status, se::process_status::terminated);
+  EXPECT_EQ(t3_int(w.b->sched(), running), 1999000);
+}
+
+// An adopt is taken at its own pid, below the target's newest, in order; its rebind hears the
+// target group; it runs to its result there; placed(pid, true); counted; its directory entry (the
+// post's under_lock wrote it, as a move's moves it) names the target.
+TEST(MovesT, AnAdoptIsTakenAtItsPid) {
+  t3_world w;
+  t3_log log;
+  const int pid = w.draw();
+  const int newest = w.b->execute(std::string("(+ 1 2)"));
+  se::process_ptr p = t3_loose(pid, se::frozen_builtins(w.app), "(* 6 7)");
+  se::exec_group *rebound = nullptr;
+  p->rebind = [&](se::exec_group &g) { rebound = &g; };
+  p->inherited_priority = 3; // reset by the adopt
+  auto pp = t3_adopt(std::move(p), w.b.get());
+  pp->under_lock = [&] { w.dir().add(pid, w.b->route(), ""); };
+  pp->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  EXPECT_EQ(w.b->sched().live_processes(), 2u); // newest, and the adopt from its post (R3b-1)
+  t3_world::pump(*w.b);
+  EXPECT_EQ(rebound, w.b.get());
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, true}}));
+  EXPECT_TRUE(w.b->sched().check_tables());
+  const std::vector<se::process_info> ps = w.b->sched().list_processes();
+  ASSERT_EQ(ps.size(), 2u);
+  EXPECT_EQ(ps[0].pid, pid);
+  EXPECT_EQ(ps[1].pid, newest);
+  EXPECT_EQ(t3_int(w.b->sched(), pid), 42);
+  EXPECT_EQ(w.b->sched().move_counters().adopted, 1u);
+  ASSERT_TRUE(w.dir().find(pid));
+  EXPECT_EQ(w.dir().find(pid)->group, w.b->route());
+  EXPECT_TRUE(w.b->sched().reap(pid));
+  EXPECT_FALSE(w.dir().find(pid));
+}
+
+// An adopt applied while its owner's gate is closing is killed there as kill kills it (S3-Q10):
+// its end hook runs, placed(pid, false), counted, the gate left; its directory entry goes at its
+// reap.
+TEST(MovesT, AnAdoptAtAClosingGateIsKilled) {
+  t3_world w;
+  t3_log log;
+  const std::shared_ptr<se::detail::owner_gate> gate = w.app.exec_router().owner_gate("doc.g");
+  const int pid = w.draw();
+  se::process_ptr p = t3_loose(pid, se::frozen_builtins(w.app), "(* 6 7)");
+  p->owner = "doc.g";
+  bool rebound = false;
+  p->rebind = [&](se::exec_group &) { rebound = true; };
+  p->on_end = log.on_end();
+  ASSERT_TRUE(gate->enter());
+  auto pp = t3_adopt(std::move(p), w.b.get());
+  pp->gate = gate;
+  pp->under_lock = [&] { w.dir().add(pid, w.b->route(), "doc.g"); };
+  pp->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  gate->close();
+  t3_world::pump(*w.b);
+  EXPECT_FALSE(rebound);
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, false}}));
+  ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_EQ(std::get<1>(log.ended[0]), se::process_status::killed);
+  EXPECT_EQ(std::get<2>(log.ended[0]), "owner_reaped");
+  EXPECT_EQ(w.b->sched().get_process_info(pid)->status, se::process_status::killed);
+  EXPECT_EQ(w.b->sched().move_counters().adopt_killed, 1u);
+  EXPECT_EQ(gate->in_flight(), 0u);
+  EXPECT_EQ(w.b->sched().live_processes(), 0u);
+  EXPECT_TRUE(w.dir().find(pid));
+  EXPECT_TRUE(w.b->sched().reap(pid));
+  EXPECT_FALSE(w.dir().find(pid));
+  gate->reopen();
+}
+
+// An adopt that throws (its rebind, a natural fault) is killed with "internal error", never
+// dropped (the throw rule's drain throws): its end hook runs, placed(pid, false), counted.
+TEST(MovesT, AnAdoptWhoseRebindThrowsIsKilledNotDropped) {
+  t3_world w;
+  t3_log log;
+  const int pid = w.draw();
+  se::process_ptr p = t3_loose(pid, se::frozen_builtins(w.app), "(* 6 7)");
+  p->rebind = [](se::exec_group &) { throw std::runtime_error("rebind failed"); };
+  p->on_end = log.on_end();
+  auto pp = t3_adopt(std::move(p), w.b.get());
+  pp->under_lock = [&] { w.dir().add(pid, w.b->route(), ""); };
+  pp->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  EXPECT_THROW(w.b->sched().drain_ingress(), std::runtime_error);
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, false}}));
+  ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_EQ(std::get<2>(log.ended[0]), "internal error");
+  EXPECT_EQ(w.b->sched().get_exit_error(pid).value_or(""), "internal error");
+  EXPECT_EQ(w.b->sched().move_counters().adopt_killed, 1u);
+  EXPECT_EQ(w.b->sched().ingress_counters().throw_dropped, 0u);
+  EXPECT_EQ(w.b->sched().live_processes(), 0u);
+  EXPECT_TRUE(w.b->sched().check_tables());
+}
+
+// An adopt queued at a group destroyed before it drains is killed by the destructor, as the
+// group's own processes are: its end hook runs, placed(pid, false), and its directory entry
+// (which named the destroyed group) is gone.
+TEST(MovesT, AnAdoptQueuedAtADestroyedGroupIsKilled) {
+  t3_world w;
+  t3_log log;
+  const int pid = w.draw();
+  se::process_ptr p = t3_loose(pid, se::frozen_builtins(w.app), "(* 6 7)");
+  p->rebind = [](se::exec_group &) {};
+  p->on_end = log.on_end();
+  std::weak_ptr<se::process> watch = p;
+  auto pp = t3_adopt(std::move(p), w.b.get());
+  pp->under_lock = [&] { w.dir().add(pid, w.b->route(), ""); };
+  pp->placed = log.on_placed();
+  ASSERT_TRUE(w.b->sched().post_process(std::move(pp)));
+  w.b.reset();
+  EXPECT_EQ(log.placed, (std::vector<std::pair<int, bool>>{{pid, false}}));
+  ASSERT_EQ(log.ended.size(), 1u);
+  EXPECT_EQ(std::get<1>(log.ended[0]), se::process_status::killed);
+  EXPECT_EQ(std::get<2>(log.ended[0]), "killed_by_user");
+  EXPECT_FALSE(w.dir().find(pid));
+  EXPECT_TRUE(watch.expired()); // freed with the entry (ASan: nothing leaked)
+}
+
+// The end hook (S3-Q7) runs once on every end, on the ending thread: a finish, a failure, a kill.
+// A fork child gets none of its parent's; a restored process keeps none.
+TEST(MovesT, TheEndHookRunsOnceOnEveryEnd) {
+  se::async_scheduler sched;
+  t3_log log;
+  se::execute_options o;
+  o.on_end = log.on_end();
+  const int done = sched.execute(std::string("(+ 1 2)"), o);
+  const int failed = sched.execute(std::string("zz-unbound"), o);
+  const int killed = sched.execute(std::string("(begin (set i 0) (while #t (set i (+ i 1))))"), o);
+  const int forked = sched.fork(killed);
+  ASSERT_GT(forked, 0);
+  EXPECT_EQ(sched.live_processes(), 4u);
+  for (int i = 0; i < 20; ++i)
+    sched.sync_step();
+  ASSERT_TRUE(sched.kill(killed));
+  ASSERT_TRUE(sched.kill(forked));
+  EXPECT_FALSE(sched.kill(killed));
+  EXPECT_EQ(sched.live_processes(), 0u);
+  std::map<int, std::pair<se::process_status, int>> seen; // pid -> (status, calls)
+  for (const auto &[pid, st, why] : log.ended) {
+    seen[pid].first = st;
+    ++seen[pid].second;
+  }
+  EXPECT_EQ(seen.size(), 3u); // not the fork child
+  EXPECT_EQ(seen[done], std::make_pair(se::process_status::terminated, 1));
+  EXPECT_EQ(seen[failed], std::make_pair(se::process_status::failed, 1));
+  EXPECT_EQ(seen[killed], std::make_pair(se::process_status::killed, 1));
+  EXPECT_EQ(seen.count(forked), 0u);
+
+  se::process_ptr p = t3_loose(0, se::builtins::make_default_environment(), "(+ 1 2)");
+  p->on_end = log.on_end();
+  p->rebind = [](se::exec_group &) {};
+  const int restored = sched.restore(std::move(p));
+  EXPECT_EQ(sched.live_processes(), 1u);
+  sched.sync_run();
+  EXPECT_EQ(t3_int(sched, restored), 3);
+  EXPECT_EQ(log.ended.size(), 3u);
+  EXPECT_EQ(sched.live_processes(), 0u);
+}
+
+} // namespace
+
+// --- S3a.4: can_move's checks, the move control, detach and adopt, forwarding ---
+//
+// The cases marked "(the walk)" need S3a.1's isolation walk to find a process isolated: on
+// S3a.0's stub every move is refused as shared, and they fail until the walk is merged.
+
+namespace {
+
+// A movable process of `g`, its env private over the app's frozen builtins (isolated, by the
+// walk), its rebind set by hand.
+int t4_movable(t3_world &w, se::exec_group &g, const std::string &script,
+               se::execute_options o = {}) {
+  o.env = se::environment::extend(se::frozen_builtins(w.app));
+  if (!o.rebind)
+    o.rebind = [](se::exec_group &) {};
+  return g.execute(script, o);
+}
+
+// What a move control's done and on_adopt heard.
+struct t4_move {
+  std::optional<bool> done;
+  std::vector<std::pair<int, bool>> adopted;
+};
+
+se::control_cmd t4_move_cmd(se::exec_group *to, const se::group_ref &handle, t4_move &m) {
+  se::control_cmd cmd;
+  cmd.what = se::control_cmd::kind::move;
+  cmd.move = std::make_shared<se::move_order>();
+  cmd.move->to = to;
+  cmd.move->to_handle = handle;
+  cmd.move->on_adopt = [&m](int pid, bool adopted) { m.adopted.emplace_back(pid, adopted); };
+  cmd.done = [&m](bool r) { m.done = r; };
+  return cmd;
+}
+
+bool t4_post_move(se::exec_group &from, int pid, se::exec_group &to, t4_move &m) {
+  return from.sched().post_control(pid, t4_move_cmd(&to, to.route(), m));
+}
+
+se::control_cmd t4_kill(std::optional<bool> &done) {
+  se::control_cmd k;
+  k.what = se::control_cmd::kind::kill;
+  k.done = [&done](bool r) { done = r; };
+  return k;
+}
+
+const char *const kT4Loop = "(begin (set s 0) (set i 0) (while (< i 300) (set s (+ s i)) "
+                            "(set i (+ i 1))) s)";
+
+} // namespace
+
+// Each single check names its refusal (S3-Q7), and can_move composes them in move_refusal's order.
+TEST(MovesT, EachSingleCheckNamesItsRefusal) {
+  t3_world w;
+  se::async_scheduler &a = w.a->sched();
+  const int ended = t4_movable(w, *w.a, "1");
+  t3_world::pump(*w.a);
+  EXPECT_EQ(a.can_move(99999), se::move_refusal::unknown);
+  EXPECT_EQ(a.can_move(ended), se::move_refusal::not_ready);
+  const int paused = t4_movable(w, *w.a, "1");
+  ASSERT_TRUE(a.pause(paused));
+  EXPECT_EQ(a.can_move(paused), se::move_refusal::not_ready);
+  const int sleeping = t4_movable(w, *w.a, "1");
+  ASSERT_TRUE(a.sleep(sleeping, 1000.0));
+  EXPECT_EQ(a.can_move(sleeping), se::move_refusal::not_ready);
+  const int plain = w.a->execute(std::string("1"));
+  EXPECT_EQ(a.can_move(plain), se::move_refusal::not_movable);
+  se::execute_options completes;
+  completes.on_complete = [](se::value_t) {};
+  EXPECT_EQ(a.can_move(t4_movable(w, *w.a, "1", completes)), se::move_refusal::on_complete);
+  const int calling = t4_movable(w, *w.a, "1");
+  a.track_async_call(std::make_shared<se::async_call>("probe", calling));
+  EXPECT_EQ(a.can_move(calling), se::move_refusal::async_call);
+  const int parent = t4_movable(w, *w.a, "1");
+  const int child = a.fork(parent);
+  ASSERT_GT(child, 0);
+  EXPECT_EQ(a.can_move(parent), se::move_refusal::fork_family);
+  EXPECT_EQ(a.can_move(child), se::move_refusal::fork_family);
+  se::execute_options charged;
+  charged.account = std::make_shared<se::frame_account>();
+  const int sharer = t4_movable(w, *w.a, "1", charged);
+  EXPECT_EQ(a.can_move(sharer), se::move_refusal::none);
+  t4_movable(w, *w.a, "1", charged);
+  EXPECT_EQ(a.can_move(sharer), se::move_refusal::shared_account);
+  se::execute_options owned;
+  owned.owner = "doc.c";
+  const int owner = t4_movable(w, *w.a, "1", owned);
+  const std::shared_ptr<se::detail::owner_gate> gate = w.app.exec_router().owner_gate("doc.c");
+  gate->close();
+  EXPECT_EQ(a.can_move(owner), se::move_refusal::owner_closing);
+  gate->reopen();
+  EXPECT_EQ(a.can_move(owner), se::move_refusal::none); // the walk is the detach's, not can_move's
+
+  // The single checks on a process made apart, its fields set by hand.
+  se::process_ptr p = t3_loose(0, se::frozen_builtins(w.app), "1");
+  p->watch_handlers[1] = {};
+  EXPECT_EQ(a.check_watches(*p), se::move_refusal::watches);
+  p->watch_handlers.clear();
+  p->pending_watch_events.push_back({1});
+  EXPECT_EQ(a.check_watches(*p), se::move_refusal::watches);
+  p->pending_watch_events.clear();
+  p->in_watch_handler = true;
+  EXPECT_EQ(a.check_watches(*p), se::move_refusal::watches);
+  p->in_watch_handler = false;
+  EXPECT_EQ(a.check_watches(*p), se::move_refusal::none);
+  p->lock_waiting = true;
+  EXPECT_EQ(a.check_locks(*p), se::move_refusal::lock_wait);
+  p->lock_waiting = false;
+  p->locks = std::make_shared<se::detail::process_locks>();
+  p->locks->ticket = 7;
+  EXPECT_EQ(a.check_locks(*p), se::move_refusal::lock_wait);
+  p->locks->ticket.reset();
+  p->locks->holds.emplace_back();
+  EXPECT_EQ(a.check_locks(*p), se::move_refusal::holder); // until S3c
+  p->locks->holds.clear();
+  EXPECT_EQ(a.check_locks(*p), se::move_refusal::none);
+  p->state.data_work = std::make_shared<se::pending_data_work>();
+  EXPECT_EQ(a.check_data_work(*p), se::move_refusal::data_work);
+  p->state.data_work->what = se::pending_data_work::kind::heap_measure;
+  EXPECT_EQ(a.check_data_work(*p), se::move_refusal::data_work); // a lone measurement too (S3a.0a)
+  p->state.data_work.reset();
+  EXPECT_EQ(a.check_data_work(*p), se::move_refusal::none);
+  se::parse_options slices;
+  slices.step_tokens = 16;
+  p->state = se::stackless_evaluator(se::frozen_builtins(w.app))
+                 .create_state(std::string("(+ 1 2)"), nullptr, slices);
+  EXPECT_EQ(a.check_data_work(*p), se::move_refusal::reading);
+  EXPECT_EQ(a.check_not_current(*p), se::move_refusal::none);
+
+  // From inside its own step the process is current (it is running too: current is named first).
+  se::async_scheduler s;
+  const se::environment_ptr own = se::environment::extend(se::builtins::make_default_environment());
+  std::string seen;
+  se::builtins::register_fn(own, "check-self", [&](se::call_args) -> se::value_t {
+    seen = se::to_string(s.can_move(s.current_pid()));
+    return se::nil_value();
+  });
+  se::execute_options self;
+  self.env = own;
+  self.rebind = [](se::exec_group &) {};
+  s.execute(std::string("(check-self)"), self);
+  s.sync_run();
+  EXPECT_EQ(seen, "current");
+
+  // The target's check: the same lock manager, compared without building one.
+  std::unique_ptr<se::exec_group> c = w.make("c");
+  EXPECT_EQ(a.check_target(c->sched()), se::move_refusal::none);
+  se::async_scheduler bare; // no home yet: a private manager to come
+  EXPECT_EQ(a.check_target(bare), se::move_refusal::other_manager);
+  EXPECT_FALSE(bare.has_lock_home());
+  c->sched().set_lock_manager(std::make_shared<se::lock_manager>());
+  EXPECT_EQ(a.check_target(c->sched()), se::move_refusal::other_manager);
+
+  ASSERT_TRUE(a.kill(calling)); // its call cancelled
+}
+
+// The move control refuses a bad order whole (no target, a target not its handle's group, this
+// group itself) and a pid it can't move, done(false), the process unaffected; pid -1 with
+// nothing movable is no refusal.
+TEST(MovesT, TheMoveControlRefusesABadOrder) {
+  t3_world w;
+  const int pid = t4_movable(w, *w.a, "(+ 1 2)");
+  t4_move none, wrong, self, unknown, all;
+  ASSERT_TRUE(w.a->sched().post_control(pid, t4_move_cmd(nullptr, w.b->route(), none)));
+  ASSERT_TRUE(w.a->sched().post_control(pid, t4_move_cmd(w.a.get(), w.b->route(), wrong)));
+  ASSERT_TRUE(w.a->sched().post_control(pid, t4_move_cmd(w.a.get(), w.a->route(), self)));
+  ASSERT_TRUE(t4_post_move(*w.a, 99999, *w.b, unknown));
+  w.a->sched().drain_ingress();
+  for (const t4_move *m : {&none, &wrong, &self, &unknown}) {
+    EXPECT_EQ(m->done, std::optional<bool>(false));
+    EXPECT_TRUE(m->adopted.empty());
+  }
+  EXPECT_EQ(w.a->sched().move_counters().moves_refused, 4u);
+  ASSERT_TRUE(w.a->sched().pause(pid));
+  ASSERT_TRUE(t4_post_move(*w.a, -1, *w.b, all)); // nothing ready and movable
+  w.a->sched().drain_ingress();
+  EXPECT_EQ(all.done, std::optional<bool>(false));
+  EXPECT_EQ(w.a->sched().move_counters().moves_refused, 4u);
+  ASSERT_TRUE(w.a->sched().resume(pid));
+  t3_world::pump(*w.a);
+  EXPECT_EQ(t3_int(w.a->sched(), pid), 3);
+  EXPECT_EQ(w.a->sched().move_counters().moves, 0u);
+}
+
+// A process the walk finds shared (its env extends the scheduler's own global env, which the
+// scheduler holds) is refused as shared, and runs on where it was, its directory entry untouched.
+TEST(MovesT, AMoveTheWalkRefusesLeavesItWhereItWas) {
+  t3_world w;
+  se::execute_options o;
+  o.rebind = [](se::exec_group &) {};
+  const int pid = w.a->execute(std::string(kT4Loop), o);
+  t4_move m;
+  ASSERT_TRUE(t4_post_move(*w.a, pid, *w.b, m));
+  w.a->sched().drain_ingress();
+  EXPECT_EQ(m.done, std::optional<bool>(false));
+  EXPECT_EQ(w.a->sched().move_counters().moves_refused, 1u);
+  EXPECT_EQ(w.dir().find(pid)->group, w.a->route());
+  EXPECT_TRUE(w.a->sched().check_tables());
+  t3_world::pump(*w.a);
+  EXPECT_EQ(t3_int(w.a->sched(), pid), 44850);
+}
+
+// (the walk) A ready process moved mid-run: detached in the source's drain (done(true), the
+// directory naming the target at once, the gate counting it), adopted in the target's (on_adopt,
+// rebind with the target), where it finishes with the same result and steps as an unmoved twin,
+// keeping its pid and owner. No step is charged for the move.
+TEST(MovesT, AMoveBetweenTwoGroupsKeepsItsPidResultAndSteps) {
+  t3_world w;
+  se::exec_group *rebound = nullptr;
+  se::execute_options o;
+  o.owner = "doc.m";
+  const int twin = t4_movable(w, *w.a, kT4Loop, o);
+  o.rebind = [&](se::exec_group &g) { rebound = &g; };
+  const int moved = t4_movable(w, *w.a, kT4Loop, o);
+  w.a->pump(se::pump_budget{40, kT3Inf}); // both part way, ready
+  ASSERT_EQ(w.a->sched().get_process_info(moved)->status, se::process_status::ready);
+  const std::shared_ptr<se::detail::owner_gate> gate = w.app.exec_router().owner_gate("doc.m");
+  t4_move m;
+  ASSERT_TRUE(t4_post_move(*w.a, moved, *w.b, m));
+  w.a->sched().drain_ingress();
+  ASSERT_EQ(m.done, std::optional<bool>(true));
+  EXPECT_TRUE(m.adopted.empty());
+  EXPECT_FALSE(w.a->sched().get_process_info(moved));
+  EXPECT_TRUE(w.a->sched().check_tables());
+  ASSERT_TRUE(w.dir().find(moved));
+  EXPECT_EQ(w.dir().find(moved)->group, w.b->route());
+  EXPECT_EQ(w.dir().find(moved)->owner, "doc.m");
+  EXPECT_EQ(gate->in_flight(), 1u);
+  EXPECT_EQ(w.a->sched().live_processes(), 1u);
+  EXPECT_EQ(w.a->sched().move_counters().moves, 1u);
+  t3_world::pump(*w.b);
+  EXPECT_EQ(m.adopted, (std::vector<std::pair<int, bool>>{{moved, true}}));
+  EXPECT_EQ(rebound, w.b.get());
+  EXPECT_EQ(gate->in_flight(), 0u);
+  EXPECT_EQ(w.b->sched().move_counters().adopted, 1u);
+  t3_world::pump(*w.a);
+  EXPECT_EQ(t3_int(w.b->sched(), moved), 44850);
+  EXPECT_EQ(t3_int(w.a->sched(), twin), 44850);
+  EXPECT_EQ(w.b->sched().get_process_info(moved)->step_count,
+            w.a->sched().get_process_info(twin)->step_count);
+  EXPECT_EQ(w.b->sched().get_process_info(moved)->owner, "doc.m");
+  EXPECT_TRUE(w.b->sched().check_tables());
+}
+
+// (the walk) The moved-to map: a control posted to the source after the detach (its poster looked
+// the pid up before the directory moved) is posted on at once (R3-mid C-2) and lands at the
+// target, behind the adopt; one posted to the target after the move queues behind the adopt too.
+// One for a target that is gone is refused at the source, done(false).
+TEST(MovesT, AControlForAMovedPidIsForwarded) {
+  t3_world w;
+  const int pid = t4_movable(w, *w.a, kT4Loop);
+  const int pid2 = t4_movable(w, *w.a, kT4Loop);
+  t4_move m, m2;
+  ASSERT_TRUE(t4_post_move(*w.a, pid, *w.b, m));
+  w.a->sched().drain_ingress();
+  ASSERT_EQ(m.done, std::optional<bool>(true));
+  std::optional<bool> killed;
+  ASSERT_TRUE(w.a->sched().post_control(pid, t4_kill(killed)));
+  EXPECT_FALSE(w.a->sched().has_pending_control()); // b's now
+  EXPECT_TRUE(w.b->sched().has_pending_control());
+  w.a->sched().drain_ingress();
+  EXPECT_FALSE(killed.has_value()); // its done went with it
+  EXPECT_EQ(w.a->sched().move_counters().forwarded, 1u);
+  t3_world::pump(*w.b);
+  EXPECT_EQ(m.adopted, (std::vector<std::pair<int, bool>>{{pid, true}}));
+  EXPECT_EQ(killed, std::optional<bool>(true));
+  EXPECT_EQ(w.b->sched().get_process_info(pid)->status, se::process_status::killed);
+
+  // Through the router after the move: the directory names the target, behind the adopt.
+  std::unique_ptr<se::exec_group> c = w.make("c");
+  ASSERT_TRUE(t4_post_move(*w.a, pid2, *c, m2));
+  w.a->sched().drain_ingress();
+  ASSERT_EQ(m2.done, std::optional<bool>(true));
+  std::optional<bool> routed;
+  ASSERT_TRUE(w.app.exec_router().post_control(pid2, t4_kill(routed)));
+  t3_world::pump(*c);
+  EXPECT_EQ(m2.adopted, (std::vector<std::pair<int, bool>>{{pid2, true}}));
+  EXPECT_EQ(routed, std::optional<bool>(true));
+
+  // The target gone: refused here, its done told at once.
+  c.reset();
+  std::optional<bool> late;
+  EXPECT_FALSE(w.a->sched().post_control(pid2, t4_kill(late)));
+  EXPECT_EQ(late, std::optional<bool>(false));
+  EXPECT_FALSE(w.a->sched().has_pending_control());
+  EXPECT_EQ(w.a->sched().move_counters().forwarded, 2u); // sent on, then refused there
+}
+
+// (the walk) A move of pid -1 detaches each movable ready process, in pid order; the others stay.
+TEST(MovesT, AMoveOfEveryProcessTakesEachMovableReadyOne) {
+  t3_world w;
+  const int p1 = t4_movable(w, *w.a, "(+ 1 1)");
+  const int plain = w.a->execute(std::string("(+ 2 2)"));
+  const int p2 = t4_movable(w, *w.a, "(+ 3 3)");
+  const int held = t4_movable(w, *w.a, "(+ 4 4)");
+  ASSERT_TRUE(w.a->sched().pause(held));
+  const int p3 = t4_movable(w, *w.a, "(+ 5 5)");
+  t4_move m;
+  ASSERT_TRUE(t4_post_move(*w.a, -1, *w.b, m));
+  w.a->sched().drain_ingress();
+  EXPECT_EQ(m.done, std::optional<bool>(true));
+  EXPECT_EQ(w.a->sched().move_counters().moves, 3u);
+  EXPECT_EQ(w.a->sched().move_counters().moves_refused, 0u);
+  t3_world::pump(*w.b);
+  EXPECT_EQ(m.adopted, (std::vector<std::pair<int, bool>>{{p1, true}, {p2, true}, {p3, true}}));
+  EXPECT_EQ(t3_int(w.b->sched(), p3), 10);
+  EXPECT_TRUE(w.a->sched().get_process_info(plain));
+  EXPECT_TRUE(w.a->sched().get_process_info(held));
+}
+
+// (the walk) A message delivered in the drain that applies the move holds no owner there once
+// applied: the waiting process's frame alone holds it, so the walk finds it isolated and the move
+// goes through (it was refused as sharing a dict, its frame's result, while the drain's batch
+// still held the message).
+TEST(MovesT, AMoveInTheDrainThatDeliversItsMessage) {
+  t3_world w;
+  // Its intrinsics bound to a context of its own, which only it keeps alive; its base frozen.
+  auto ctx = std::make_shared<se::intrinsics_context>();
+  se::intrinsics_context *const raw = ctx.get();
+  raw->sched = &w.a->sched();
+  raw->proc = se::make_process();
+  raw->proc->pid = 0;
+  se::apply_chroot(*raw, cvc::state::instance(w.app), "");
+  const se::environment_ptr base = se::builtins::make_default_environment();
+  se::register_intrinsics(base, raw);
+  base->frozen = true;
+  se::execute_options o;
+  o.env = se::environment::extend(base);
+  o.keep_alive = std::move(ctx);
+  o.rebind = [raw](se::exec_group &g) { raw->sched = &g.sched(); };
+  const int pid = w.a->execute(std::string(R"((get-attr (msg-recv "t4.k") "payload"))"), o);
+  o = se::execute_options{};
+  t3_world::pump(*w.a);
+  ASSERT_EQ(w.a->sched().get_process_info(pid)->status, se::process_status::waiting);
+  ASSERT_TRUE(w.a->sched().post_message("t4.k", envelope("hi")));
+  t4_move m;
+  ASSERT_TRUE(t4_post_move(*w.a, pid, *w.b, m));
+  w.a->sched().drain_ingress(); // the message, then the move, in one batch
+  ASSERT_EQ(m.done, std::optional<bool>(true));
+  t3_world::pump(*w.b);
+  EXPECT_EQ(m.adopted, (std::vector<std::pair<int, bool>>{{pid, true}}));
+  const std::optional<se::value_t> r = w.b->sched().get_result(pid);
+  ASSERT_TRUE(r && std::holds_alternative<std::string>(r->v));
+  EXPECT_EQ(std::get<std::string>(r->v), "hi");
+}
+
+// (the walk) AD-9's shape: the moved process's frame account leaves the source, whose frame reset
+// no longer touches it; the target's does.
+TEST(MovesT, TheMovedAccountLeavesTheSource) {
+  t3_world w;
+  se::execute_options o;
+  o.account = std::make_shared<se::frame_account>();
+  const int pid = t4_movable(w, *w.a, kT4Loop, o);
+  EXPECT_EQ(w.a->sched().accounts_seen(), 1u);
+  t4_move m;
+  ASSERT_TRUE(t4_post_move(*w.a, pid, *w.b, m));
+  w.a->sched().drain_ingress();
+  ASSERT_EQ(m.done, std::optional<bool>(true));
+  EXPECT_EQ(w.a->sched().accounts_seen(), 0u);
+  const std::uint64_t frames = o.account->frames.load();
+  w.a->sched().wake_awaiting();
+  EXPECT_EQ(o.account->frames.load(), frames);
+  w.b->sched().drain_ingress();
+  EXPECT_EQ(w.b->sched().accounts_seen(), 1u);
+  w.b->sched().wake_awaiting();
+  EXPECT_EQ(o.account->frames.load(), frames + 1);
+}
+
+// (the walk) Never dropped across a target torn down on another thread: each move either is
+// refused (done(false); the process back in the source, which runs it to its end) or posted
+// (done(true)), and then the dying target kills it (on_adopt(pid, false), its directory entry
+// gone). Run with 4 copies on 2 cores too.
+TEST(MovesT, AMoveRacingTheTargetsTeardownLosesNothing) {
+  t3_world w;
+  int refused = 0, posted = 0;
+  for (int round = 0; round < 40; ++round) {
+    std::unique_ptr<se::exec_group> c = w.make("c");
+    // A heap of its own big enough that the walk takes a while: the teardown may land before the
+    // detach looks at the target, during the walk (between its two looks), or after the post.
+    se::execute_options o;
+    o.env = se::environment::extend(se::frozen_builtins(w.app));
+    o.rebind = [](se::exec_group &) {};
+    std::vector<se::value_t> rows;
+    for (int i = 0; i < 4000; ++i)
+      rows.push_back(se::make_list({se::value_t(static_cast<int64_t>(i))}));
+    o.env->set("rows", se::make_list(std::move(rows)));
+    const int pid = w.a->execute(std::string(kT4Loop), o);
+    o = se::execute_options{};
+    t4_move m;
+    ASSERT_TRUE(t4_post_move(*w.a, pid, *c, m));
+    std::atomic<bool> go{false};
+    std::thread killer([&] {
+      while (!go.load())
+        std::this_thread::yield();
+      for (int s = 0; s < round % 8; ++s) // a start that varies by round
+        std::this_thread::yield();
+      c.reset();
+    });
+    go = true;
+    w.a->sched().drain_ingress();
+    killer.join();
+    ASSERT_TRUE(m.done.has_value());
+    if (!*m.done) {
+      ++refused;
+      EXPECT_TRUE(m.adopted.empty());
+      ASSERT_TRUE(w.a->sched().get_process_info(pid));
+      EXPECT_EQ(w.dir().find(pid)->group, w.a->route());
+    } else {
+      ++posted;
+      EXPECT_EQ(m.adopted, (std::vector<std::pair<int, bool>>{{pid, false}}));
+      EXPECT_FALSE(w.a->sched().get_process_info(pid));
+      EXPECT_FALSE(w.dir().find(pid));
+    }
+    EXPECT_TRUE(w.a->sched().check_tables());
+  }
+  for (int n = 0; n < 100 && w.a->sched().has_runnable(); ++n) // a hang guard only
+    t3_world::pump(*w.a);
+  for (const se::process_info &p : w.a->sched().list_processes())
+    EXPECT_EQ(p.status, se::process_status::terminated) << p.pid;
+  EXPECT_EQ(refused + posted, 40);
+  std::printf("a move racing its target's teardown: %d refused, %d posted\n", refused, posted);
+}

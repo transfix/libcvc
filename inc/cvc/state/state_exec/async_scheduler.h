@@ -48,6 +48,127 @@ namespace cvc::state_exec {
 class async_call;
 struct random_stream; // stdlib.h
 
+// ---------------------------------------------------------------------------
+// Stage 3: posted processes and moves between groups (S3-Q4, S3-Q6, S3-Q7, S3-Q10)
+// ---------------------------------------------------------------------------
+//
+// The rules (frozen by S3a.0; docs/STATE_EXEC_THREADED.md 4.15):
+//
+// - A posted process (posted_process) is the ordered ingress's fourth kind of entry: a spawn (a
+//   child to create, its pid already drawn and its directory entry written by the poster) or an
+//   adopt (a live process another group detached). post_process pushes it, never capped, and
+//   refuses it (false) unless the scheduler is open: not routed out (leave_router's step 2d) and
+//   not being destroyed; a refused entry stays with the poster. Under the ingress mutex it runs
+//   the entry's under_lock, and only then pushes. Lock order: the ingress mutex, then a directory
+//   shard's mutex (and in S3c the lock manager's); nothing takes them the other way. A move's post
+//   (below) holds the source's and the target's ingress mutexes together (std::scoped_lock, the
+//   only place two ingress mutexes nest), then the target's pub_mu_, the source's (each alone)
+//   and a directory shard.
+// - Never dropped. Every path that meets one has an explicit case: apply_entry applies it (a
+//   spawn whose child can't be made, its script not parsing, is refused there and the drain goes
+//   on: the poster's error); entry_threw (an adopt that threw) kills the process with "internal
+//   error", counted; a spawn that threw (no memory) is refused; requeue_ingress puts it back, and
+//   with no memory refuses it as the destructor does; leave_router's step 2d keeps it for the
+//   destructor, as it keeps commands;
+//   the destructor refuses it: a spawn's directory entry erased and placed(pid, false); an adopt's
+//   tracking retracked into this registry, the process marked killed, its lock mirror cleared,
+//   its directory entry erased, its on_end called and adopt_killed counted.
+// - The owner gate (detail::owner_gate, exec_router.h): the poster entered the process's owner's
+//   gate before posting; the target leaves it once it applied or refused the entry. A spawn
+//   applied while the gate is closing is refused (placed(pid, false)); an adopt applied then is
+//   killed, its on_end called.
+// - A move (control_cmd::kind::move, applied in the source's drain: no process current, no run
+//   open, its token held). Detach, on the source, in order: can_move and check_target (a heap
+//   measurement in flight refuses, as other data work does: dropping and redoing it would add
+//   steps to the moved process); check_isolated({p}) in counts mode with a census (on `shared`,
+//   collect the source's registry once, if anything was tracked since its last collection, and
+//   walk again); end a stale remote wait with its unsubscribe; take it out of the table
+//   (process_table::detach) and its account out of the source's accounts; take_tracking; enter
+//   the gate; the post, under both ingress mutexes: refused unless the target is open; the
+//   moved-to entry (the last 4096 moved pids) and the target's in-flight row; S3c's holder rekey
+//   (a failure refuses it, undoing those); the directory entry moved; the adopt pushed, then the
+//   source's queued commands for the pid behind
+//   it, in order (the drain puts what follows a move control back into the queue before applying
+//   it, and takes back only that after); the source's counts. So one poster's commands for one pid
+//   keep their order across the move: a command posted to the source afterwards is posted on to
+//   the target by the posting thread (post_control), and one already in a batch is forwarded.
+//   Refused: leave the gate, re-insert the process untouched (insert_ordered at its place, the
+//   round-robin index as it was), note its account, retrack into the source; done(false). Posted:
+//   done(true).
+// - Adopt, in the target's drain: the allocating steps first, so a throw leaves nothing half done;
+//   inherited_priority = INT_MAX, insert_ordered, adopt_account; retrack into this registry; if
+//   the owner's gate was closing (read before the insert), kill it there (its on_end called); else
+//   rebind(target group); for a holder
+//   in a priority home, read_inh and update (dead until S3c); the generation moves (the directory
+//   moved at the post). The process keeps its pid, inbox, signals, handlers and budgets, and no
+//   step is charged for the move.
+
+/// Why can_move refuses a process (S3-Q7), or none. Each single check is public
+/// (async_scheduler::check_*), so can_move and Stage M's can_snapshot compose them differently.
+enum class move_refusal : std::uint8_t {
+  none,
+  unknown,        ///< no such pid here
+  not_ready,      ///< parked, paused, running or ended
+  current,        ///< being stepped, or inside a run
+  reap_marked,    ///< to be reaped after its step
+  data_work,      ///< deep-data work or a heap measurement in flight
+  reading,        ///< its script is still being read
+  async_call,     ///< an async call in flight (async_calls_ scanned)
+  watches,        ///< state watches, or watch events pending, or in a watch handler
+  fork_family,    ///< it forked, or was forked from, a live process here (shared frames)
+  lock_wait,      ///< a lock waiter, or a ticket, or a lock expiry pending
+  holder,         ///< it holds a lock (until S3c: lock_home::moves_holders())
+  on_complete,    ///< an on_complete callback, which may capture its group
+  not_movable,    ///< not created movable (process::rebind is null)
+  shared_account, ///< another live process shares its frame account
+  other_manager,  ///< the target attaches another lock manager
+  owner_closing,  ///< its owner's gate is closing (pool.kill_owner)
+  shared,         ///< the isolation walk refused it (any verdict but isolated)
+  target_closed   ///< the target refused the post (routed out, destroying, or not a group)
+};
+/// "none", "unknown", "not ready", ..., "shared", "target closed".
+std::string to_string(move_refusal r);
+
+/// A move control's order (control_cmd::move; S3-Q7, S3-Q9): where to, posted with the control
+/// by pool.move, a forced move or a test.
+struct move_order {
+  /// The target group: a process's rebind is called with it. Must be the group to_handle names.
+  exec_group *to = nullptr;
+  /// The target's handle, taken while the target was known alive: the post goes through it, so a
+  /// target torn down meanwhile refuses it.
+  group_ref to_handle;
+  /// Called on the target's thread once per moved process: true once adopted, false when the
+  /// target killed it (its owner's gate closing, an adopt that threw, the target destroyed).
+  std::function<void(int pid, bool adopted)> on_adopt;
+  /// The walk's cap (isolation_options::max_nodes): forced moves pass 1 << 16.
+  std::size_t max_nodes = std::size_t{1} << 20;
+};
+
+/// A process posted to a group's ordered ingress (S3-Q4, S3-Q7): a spawn or an adopt. Boxed in the
+/// ingress (a unique_ptr), so the variant does not grow.
+struct posted_process {
+  enum class kind : std::uint8_t { spawn, adopt };
+  kind what = kind::spawn;
+  // spawn: the child to create, with `pid` (drawn by the poster from the app's pid source, its
+  // directory entry already written), from `script` with `opts` (its env, keep_alive, rebind and
+  // on_end set), at the target's next drain, in pid order (insert_ordered).
+  int pid = -1;
+  std::string script;
+  execute_options opts;
+  // adopt: the detached process, the registry entries its walk took, and the target group.
+  process_ptr p;
+  moved_tracking tracking;
+  exec_group *to = nullptr;
+  /// The owner's gate the poster entered (null: none); the target leaves it.
+  std::shared_ptr<detail::owner_gate> gate;
+  /// Run by post_process under the target's ingress mutex, once it is known open, before the
+  /// push: a move's directory move (and S3c's holder rekey). It must not throw, block or post.
+  std::function<void()> under_lock;
+  /// On the target's thread: a spawn created (true) or refused (false); an adopt applied (true)
+  /// or killed (false). Never called when post_process returned false.
+  std::function<void(int pid, bool created)> placed;
+};
+
 /// Async process scheduler using C++20 coroutines.
 ///
 /// Same semantics as the sync scheduler. step() and run() are coroutines for a coroutine
@@ -251,6 +372,48 @@ public:
   std::optional<published_process> published_info(int pid) const;
   /// Every published row, in pid order, any thread (S2c's cross-group ps filters them by owner).
   std::vector<published_process> published_rows() const;
+
+  // --- Stage 3: posted processes and moves (S3a; the rules above the class) ---
+
+  /// Any thread: push `pp` (a spawn or an adopt) into the ordered ingress, never capped, after
+  /// running its under_lock under the ingress mutex. False (nothing run, `pp` not taken, its placed
+  /// never called) unless the scheduler is open: not routed out and not being destroyed.
+  bool post_process(std::unique_ptr<posted_process> &&pp);
+  /// Any thread (relaxed): the live processes plus the spawn entries posted and not yet applied,
+  /// for spawn-isolated's placement (the fewest wins).
+  std::size_t live_processes() const noexcept;
+  /// Scheduler thread: why `pid` cannot move now, or none. Composed of the single checks below
+  /// (the target's check_target is the detach's).
+  move_refusal can_move(int pid) const;
+  /// The single checks (S3-Q7), each the refusal it finds in `p` (a process of this scheduler),
+  /// or none. Scheduler thread.
+  move_refusal check_status(const process &p) const noexcept;      ///< not_ready
+  move_refusal check_not_current(const process &p) const noexcept; ///< current, reap_marked
+  move_refusal check_data_work(const process &p) const noexcept;   ///< data_work, reading
+  move_refusal check_async_calls(const process &p) const noexcept; ///< async_call
+  move_refusal check_watches(const process &p) const noexcept;     ///< watches
+  move_refusal check_fork_family(const process &p) const noexcept; ///< fork_family
+  move_refusal check_locks(const process &p) const noexcept;       ///< lock_wait, holder
+  move_refusal check_on_complete(const process &p) const noexcept; ///< on_complete
+  move_refusal check_movable(const process &p) const noexcept;     ///< not_movable
+  move_refusal check_account(const process &p) const noexcept;     ///< shared_account
+  move_refusal check_owner_gate(const process &p) const;           ///< owner_closing
+  /// other_manager: `to`'s lock manager is not this one's.
+  move_refusal check_target(const async_scheduler &to) const noexcept;
+  /// What moves did here (S3-Q16's counters), any thread.
+  struct move_stats {
+    std::uint64_t moves = 0;         ///< processes detached and posted to a target
+    std::uint64_t moves_refused = 0; ///< moves refused (a check, the walk, or the target's post)
+    std::uint64_t adopted = 0;       ///< adopts applied here
+    std::uint64_t adopt_killed = 0;  ///< adopts killed here (gate, a throw, the destructor)
+    std::uint64_t spawned = 0;       ///< spawn entries created here
+    std::uint64_t spawn_refused = 0; ///< spawn entries refused here (gate, destructor, a throw)
+    std::uint64_t forwarded = 0;     ///< commands the moved-to map sent on (one a target since
+                                     ///< closed refuses included)
+  };
+  move_stats move_counters() const noexcept;
+  /// The router set_router gave (scheduler_base::app_router), or null.
+  exec_router *app_router() const noexcept override { return router_; }
 
   // --- Process submission ---
 
@@ -463,8 +626,9 @@ public:
   /// killed its process: true); one that throws otherwise, or is never applied, gets false. A
   /// query runs its function, and must not throw. True once queued. A done that the destructor
   /// calls (with false) may post again: that post returns false, and the destructor refuses it in
-  /// turn, never applying it. Any other post to a scheduler being destroyed is undefined: a host
-  /// must not post to a scheduler it is destroying, except from a done.
+  /// turn, never applying it (one for a pid this scheduler moved on goes on to its target). Any
+  /// other post to a scheduler being destroyed is undefined: a host must not post to a scheduler it
+  /// is destroying, except from a done.
   bool post_control(int pid, control_cmd cmd);
   /// Thread-safe: whether a posted command waits for a drain (a posted message is no command).
   bool has_pending_control() const noexcept {
@@ -744,11 +908,22 @@ private:
     int pid;
     control_cmd cmd;
   };
-  using ingress_entry = std::variant<posted_message, posted_control, detail::route_entry>;
+  /// Stage 3: a posted process, boxed (post_process). Never dropped (the rules above the class).
+  using posted_process_box = std::unique_ptr<posted_process>;
+  using ingress_entry =
+      std::variant<posted_message, posted_control, detail::route_entry, posted_process_box>;
   std::mutex ingress_mutex_;
   std::vector<ingress_entry> ingress_;
   /// The capped entries in ingress_ (host messages and sends not uncapped), against ingress_cap_.
   std::size_t ingress_capped_ = 0;
+  /// Stage 3 (skeptic1 N-1): how many entries at the front of ingress_ and completions_ a move's
+  /// split put back for its drain to take again (that drain takes only those: what was posted since
+  /// waits for the next one). Under ingress_mutex_; a detach that carries some of them lowers it.
+  std::size_t requeued_ = 0, requeued_calls_ = 0;
+  /// Stage 3 (skeptic round 3, R3-N1): false while the drain applies a move whose split could not
+  /// put the rest of its batch back (no memory); its detach then carries no queued command.
+  /// Scheduler thread only.
+  bool carry_commands_ = true;
   std::vector<std::shared_ptr<async_call>> completions_; // settled calls, guarded likewise
   /// Set (under ingress_mutex_) while ingress_ or completions_ holds something, so a drain finds
   /// an empty ingress without the lock.
@@ -812,15 +987,93 @@ private:
   // requeue.
   void entry_threw(ingress_entry &e, bool counted_out) noexcept;
   // A drain that threw: what it had not applied (batch[m..], finished[f..]) goes back to the front
-  // of the ingress, ahead of what was posted since (S0.7).
-  void requeue_ingress(std::vector<ingress_entry> &batch, std::size_t m,
-                       std::vector<std::shared_ptr<async_call>> &finished, std::size_t f) noexcept;
+  // of the ingress, ahead of what was posted since (S0.7). `for_move`: a move's split (drain),
+  // which notes what it put back in requeued_ and requeued_calls_, and which, with no room to put
+  // them back, moves nothing and returns false (the drain then applies them in place). True once
+  // they are back in the queue.
+  bool requeue_ingress(std::vector<ingress_entry> &batch, std::size_t m,
+                       std::vector<std::shared_ptr<async_call>> &finished, std::size_t f,
+                       bool for_move = false) noexcept;
   // The destructor's end of an entry never applied: a command refused, a message dropped and
   // counted, a router entry bounced to its home (bounce_route).
   void refuse_entry(ingress_entry &e) noexcept;
   // Push a message or router entry into the ingress under ingress_mutex_: false when it is being
   // destroyed, or `capped` and the cap is reached (counted).
   int push_capped(ingress_entry &&e, bool capped);
+
+  // --- Stage 3 (S3a.3, S3a.4): posted processes and moves. T owns these, and may add private
+  // members and helpers here; the public declarations and the rules above the class are frozen.
+  // Apply a posted process (drain): a spawn created at its pid, an adopt adopted.
+  void apply_process(posted_process_box &pp);
+  // A posted process that threw while applied (the throw rule): an adopt killed with "internal
+  // error", a spawn refused; counted, never dropped.
+  void process_threw(posted_process_box &pp) noexcept;
+  // The destructor's end of a posted process never applied (and requeue_ingress's, with no
+  // memory): a spawn refused, an adopt killed (the rules above the class).
+  void refuse_process(posted_process_box &pp) noexcept;
+  // The move control (apply_control): detach `pid` (-1: each movable ready process) to the order's
+  // target; true when an adopt was posted.
+  bool apply_move(int pid, const move_order &order);
+  // A move's detach of one process, in the order the rules give: none once its adopt is posted,
+  // else the refusal (the process here, untouched).
+  move_refusal detach(int pid, const move_order &order);
+  // A move's adopt (apply_process's adopt case), in the order the rules give.
+  void adopt(posted_process &pp);
+  // post_control's first half, any thread, under ingress_mutex_: queue `cmd` here (true; false
+  // when this scheduler is being destroyed, whose destructor then refuses it), or, for a pid in
+  // the moved-to map, leave `cmd` as it is, set `moved` to where the pid went and count it
+  // forwarded, for the caller to post it on with no lock held (group_ref::post_control: with its
+  // handle's lock released, as exec_router.h's lock order requires).
+  bool post_control_here(int pid, control_cmd &cmd, group_ref &moved);
+  friend class group_ref;
+  // The table's owner of `pid` (null for none): an end path holds it across on_end, which may reap
+  // the process (R3a F1).
+  process_ptr hold(int pid) const;
+  // The moved-to map (S3-Q7): pid -> the target it was posted to, the last 4096 moved pids.
+  // Written under ingress_mutex_ only (this scheduler's detach, or a detach posting the pid back
+  // here), read under it (post_control, apply_control); moved_count_ is its size, for the
+  // unlocked test that it is empty.
+  std::unordered_map<int, group_ref> moved_to_;
+  std::deque<int> moved_order_;
+  std::atomic<std::size_t> moved_count_{0};
+  // move_counters()'s counts, and live_processes()'s.
+  struct move_counter_set {
+    std::atomic<std::uint64_t> moves{0}, moves_refused{0}, adopted{0}, adopt_killed{0}, spawned{0},
+        spawn_refused{0}, forwarded{0};
+  };
+  move_counter_set move_counts_;
+  std::atomic<std::size_t> live_count_{0};
+  // post_process's body, which takes `pp` only when it returns true.
+  bool push_process(posted_process_box &pp);
+  // The process execute() submits with `pid`: every field from `opts`, its state not made yet;
+  // `set` gets the submit settings it was made with.
+  process_ptr make_submitted(int pid, const execute_options &opts, const submit_settings *&set);
+  // A spawn entry's apply, and its refusal: its directory entry erased, its on_end given a
+  // stand-in ended `reason`, placed(pid, false), counted, the gate left.
+  void apply_spawn(posted_process &pp);
+  void refuse_spawn(posted_process &pp, const std::string &reason) noexcept;
+  // An adopt not in the table killed (`reason`): retracked here, marked killed, its lock mirror
+  // cleared, its directory entry erased, on_end, placed(pid, false), counted, the gate left.
+  void kill_unadopted(posted_process &pp, const char *reason) noexcept;
+  // apply_control's case for a pid in moved_to_: posted on to where it went, its done with it.
+  void forward_control(int pid, control_cmd &cmd, group_ref to, bool &counted_out);
+  // moved_to_'s bookkeeping, under ingress_mutex_: a pid posted away (the last 4096 kept), or
+  // posted back here.
+  void note_moved(int pid, const group_ref &to);
+  void forget_moved(int pid) noexcept;
+  // moved_to_'s entry for `pid` (ingress_mutex_ taken here), or an empty handle.
+  group_ref moved_to(int pid);
+  // The detach's post (R3-mid C-2, C-5, S-3), under both ingress mutexes: the adopt pushed to `t`,
+  // this scheduler's queued controls for the pid behind it, the moved-to entry, the source's
+  // counts, `row` as the pid's published row at `t` until `t` publishes one. False (nothing done)
+  // when `t` is not open or the rekey refuses.
+  bool post_adopt(async_scheduler &t, posted_process_box &box, detail::lock_home *rekey_from,
+                  const group_ref &to, published_process &row);
+  // A row of `p` as publish_info builds one.
+  published_process make_row(const process &p, clock::time_point now) const;
+  // End a process that is in no table (a put-back that found no room; kill_unadopted's core):
+  // retracked here, lock mirror cleared, killed with `reason`, directory entry erased, on_end.
+  void end_untabled(process &p, moved_tracking &&tracking, const char *reason) noexcept;
   uint64_t run_loop(std::optional<uint64_t> max_steps, std::optional<double> max_time);
   // The run loop's report (run_report_), at its end, while a wake notifier is installed.
   void fill_run_report();
@@ -1004,6 +1257,14 @@ private:
   std::atomic<std::uint64_t> pub_count_{0};
   mutable std::mutex pub_mu_;
   std::vector<published_process> pub_rows_; // in pid order, under pub_mu_
+  /// Stage 3 (R3-mid S-3): the rows of processes posted here by a move and not yet in pub_rows_
+  /// (a detach writes one under its post), under pub_mu_; pub_arriving_count_ is its size, read
+  /// without the lock. published_info falls back to them; publish_info drops each once its rows
+  /// have the pid.
+  std::unordered_map<int, published_process> pub_arriving_;
+  std::atomic<std::size_t> pub_arriving_count_{0};
+  /// Drop `pid`'s arriving row, if any (the adopt killed, the process reaped or moved on).
+  void drop_arriving(int pid) noexcept;
   std::uint64_t pub_generation_ = ~std::uint64_t{0};
   clock::time_point pub_refreshed_{};
   /// Publish at the run loop's end (S2-Q9): the summary always; the rows when the table's
