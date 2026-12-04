@@ -13300,9 +13300,13 @@ void Runtime::Impl::reap_spawned(cvc::state_exec::async_scheduler &on, std::vect
 
 void Runtime::Impl::apply_queued_spawns(const std::string &scope) noexcept {
   namespace se = cvc::state_exec;
-  const auto note = [&](const std::string &what) noexcept {
+  // The log line from its pieces, put together inside the try: nothing here may throw.
+  const auto note = [&](std::initializer_list<std::string_view> parts) noexcept {
     try {
-      app.log(1, "ari: quitting the application at '" + scope + "': " + what);
+      std::string text = "ari: quitting the application at '" + scope + "': ";
+      for (const std::string_view part : parts)
+        text += part;
+      app.log(1, text);
     } catch (...) {
     }
   };
@@ -13314,7 +13318,7 @@ void Runtime::Impl::apply_queued_spawns(const std::string &scope) noexcept {
       continue;
     // Held by a pump (a pump_all's claim, or this thread's own): its entries are that pump's.
     if (g.pumping_here() || g.pool_link().call.load(std::memory_order_acquire) != nullptr) {
-      note(std::string("its spawn group '") + g.opts().name + "' is being pumped: " + left);
+      note({"its spawn group '", g.opts().name, "' is being pumped: ", left});
       continue;
     }
     try {
@@ -13326,14 +13330,13 @@ void Runtime::Impl::apply_queued_spawns(const std::string &scope) noexcept {
         try {
           s.drain_ingress();
         } catch (const std::exception &e) {
-          note(std::string("applying its spawn group's queued entries: ") + e.what());
+          note({"applying its spawn group's queued entries: ", e.what()});
         }
       }
     } catch (const std::exception &e) { // kPumpedElsewhereError
-      note(std::string("its spawn group '") + g.opts().name + "' is pumped elsewhere (" + e.what() +
-           "): " + left);
+      note({"its spawn group '", g.opts().name, "' is pumped elsewhere (", e.what(), "): ", left});
     } catch (...) {
-      note(std::string("its spawn group '") + g.opts().name + "': an unknown exception");
+      note({"its spawn group '", g.opts().name, "': an unknown exception"});
     }
   }
 }
