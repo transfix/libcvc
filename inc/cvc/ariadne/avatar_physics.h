@@ -217,7 +217,8 @@ public:
                const avatar_energy_policy &energy = avatar_energy_policy{});
   // The avatars in `shared`, a world the caller owns and steps (see ONE WORLD above): its fixed_dt
   // is the walker's step and its gravity prices the walk. `shared` must outlive this, or this must
-  // be released (release()) first.
+  // be released (release()) first. The avatars' material goes into `shared` with the first avatar,
+  // so a world no one stands in is as its owner made it (its state_hash too).
   avatar_world(cvc::physics::world &shared, const avatar_body &body,
                const avatar_energy_policy &energy = avatar_energy_policy{});
   // A shared world's avatars stay in it (the world may be gone already); release() takes them out.
@@ -381,6 +382,7 @@ private:
   std::unique_ptr<cvc::physics::world> _own; // the world, when this owns it
   cvc::physics::world *_world = nullptr;     // the world the avatars are in (_own's or shared)
   std::uint32_t _avatar_material = 0;
+  bool _has_material = false; // _avatar_material is in _world (a shared one's: at its first avatar)
   std::vector<std::uint32_t> _statics;
   std::vector<cvc::physics::body_id> _ground; // the statics that are ground (OW5p)
   // The statics' materials added to the world, each once (set_statics): the material and its id.

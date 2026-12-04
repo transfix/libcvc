@@ -4764,6 +4764,59 @@ TEST(AriadneWorldVehicles, APoseDocumentsHashIsPinned) {
     EXPECT_EQ(hash, 0xcbe4b2596cd56330ull) << "state hash " << hex;
 }
 
+// The same document's world in the host's local holon on the frame's thread, as arigl runs it
+// (OW7e): the host's clock a frame of ticks at a time, the holon caught up to it and what ran
+// published, each frame. The world reads the table where its host's follow() would, so the hash at
+// tick 60 is the one pinned above.
+TEST(AriadneWorldVehicles, APoseDocumentInTheHostsHolonHashesAsFollowed) {
+  REQUIRE_YAML();
+  const fs::path path = fs::path(__FILE__).parent_path() / "data" / "ariadne_pose_entities.ari";
+  if (!fs::exists(path))
+    GTEST_SKIP() << "no source tree beside this test: " << path.string();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const auto run = [&](bool holon, std::uint64_t per_frame) {
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    art.drain();
+    SceneWorld *w = art.scene_world();
+    if (!w || !w->vehicles())
+      return std::string("no world");
+    art.set_world_external(true);
+    cvc::world_clock &wc = app.world_clock();
+    std::unique_ptr<world_worker> ww;
+    if (holon) {
+      world_worker::options o;
+      o.threaded = false;
+      ww = std::make_unique<world_worker>(*w, wc, o);
+    } else {
+      w->follow(wc);
+    }
+    for (int i = 0; i < 400 && w->world().tick() < 60; ++i) {
+      wc.advance_ticks(per_frame);
+      if (ww) {
+        ww->catch_up();
+        w->publish_due();
+      } else {
+        w->follow(wc);
+      }
+      art.drain();
+    }
+    char hex[24];
+    std::snprintf(hex, sizeof(hex), "%016llx",
+                  static_cast<unsigned long long>(w->world().state_hash()));
+    return std::to_string(w->world().tick()) + " " + hex + " " +
+           std::to_string(w->vehicles()->size());
+  };
+  for (const std::uint64_t per_frame : {std::uint64_t{1}, std::uint64_t{4}}) {
+    const std::string followed = run(false, per_frame), in_holon = run(true, per_frame);
+    EXPECT_EQ(in_holon, followed) << per_frame << " ticks a frame";
+    std::printf("[pose-document] %llu ticks a frame: followed %s, in the holon %s\n",
+                static_cast<unsigned long long>(per_frame), followed.c_str(), in_holon.c_str());
+  }
+}
+
 // A server document places entities through its published namespace: its program writes the
 // table (an entry and its pose each tick); the world here reads it, as a relay client's does once
 // the relay replicates it.
