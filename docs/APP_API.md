@@ -33,6 +33,7 @@ threads, and named-mutex hub used throughout libcvc.*
 - [Program Execution (state_exec)](#program-execution-state_exec)
   - [Continuous mode](#continuous-mode)
   - [Messaging and control across groups](#messaging-and-control-across-groups)
+  - [Spawn sets](#spawn-sets)
   - [The kernel pools](#the-kernel-pools)
   - [Ariadne hosts and the frame pump](#ariadne-hosts-and-the-frame-pump)
 - [Type Registration](#type-registration)
@@ -1181,7 +1182,12 @@ The pool's calls (`app.exec_pool()`, which is built with the app; any thread):
 - `pool.kill_owner(owner)`: kill every process of `owner` in every group of the app, group 0
   included, and return once every group has done it. The groups this thread may pump are drained
   here; the others are waited for, this thread servicing its host queue meanwhile. Not from inside
-  a pump, a host body or a callback of the pool (`std::logic_error`).
+  a pump, a host body or a callback of the pool (`std::logic_error`, before anything is posted).
+  Since S3b it closes `owner`'s gate for the call, so a `spawn-isolated` child or a moved process
+  of `owner` still on its way to a group is refused or killed where it lands, and it returns only
+  once none is in flight: no child is made after it returns. A target no thread drives would stall
+  that wait; after 10 s with nothing landing the call logs it and returns, with the gate open
+  again ([below](#spawn-sets)).
 - `pool.info(pid)`: the process's row as its group last published it (`published_process`: pid,
   name, owner, uid, scope, parent pid, status, priorities, floor, locks held, what it waits on,
   steps, run seconds and memory, the last three up to 100 ms old), or `nullopt` for a pid the app
@@ -1206,6 +1212,76 @@ pool.post_control(pid, std::move(cmd));       // to whichever group runs pid
 pool.kill_owner("ari#3:docs.d1");             // before freeing what its contexts point at
 if (auto row = pool.info(pid))
   std::cout << row->name << ' ' << row->steps << '\n';
+```
+
+### Spawn sets
+
+A program's `(spawn-isolated script [name] [priority] [args])` runs its child in a group of its
+own, with a copy of `args` and a fresh env, when the program's owner has a **spawn set**
+(`cvc::spawn_set`, `<cvc/core/spawn_set.h>`; threaded execution's S3b;
+[STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.12, 4.15). A host makes one for an owner when
+it opts in, and owns it: Ariadne for an isolated document at `ariadne.exec.spawn_groups`
+([ARIADNE.md](ARIADNE.md) 2.5), pycvc for each pooled `Exec` at `ExecPool(spawn_groups=k)`, and a
+C++ host by constructing one. Without a set the child runs in the caller's own scheduler, with the
+same results, and the first such spawn of each scheduler is logged.
+
+- `spawn_set(app, owner, options)`, on the host thread: makes `options.groups` execution groups at
+  once (0: the pool's threads, at least 1), each named `<owner>.spawn.<i>`, with `owner` as its
+  owner tag, `any` affinity, no channel prefix and `island` false, so a key no prefix covers goes
+  to group 0; and registers the set under `owner` in `exec_router()`. One set per owner (a second
+  throws `std::logic_error`); owner `""` throws `std::invalid_argument`. The pool still owns no
+  group: destroy the set before the app.
+- `options.how`, how the host drives the groups, so `host_proxied` bodies and deferred callbacks
+  run on its thread: `drive::frame` registers each as a frame group (`exec_pump_frame()` pumps
+  them); `drive::listed` leaves them to the host's own `pump_all` (`groups()` lists them in
+  creation order); `drive::attached` attaches them to the pool on the constructing thread, which
+  services them (`service()`, or its own `pump_host` and `wait_for_work`). At 0 threads every
+  group is pumped on the host thread: the same semantics, no parallelism.
+- `options.context`: how a child's context is made, on a view of its parent's (the target group's
+  `sched`, `host` and `tracker`; no `document` unless the scope says
+  `document_scope::shared_across_threads()`). Unset, the parent's own `spawn_context` is used on the
+  view, else `make_spawn_context()`'s default. A child is created movable only when that context
+  says so (`spawn_setup::movable`: `make_spawn_context()` over its own base with no
+  `after_register`, or with `spawn_flags{true}`, the host's promise that its bindings capture no
+  scheduler, host or group). `options.host_family` puts the groups in a host family
+  ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.9).
+- Placement: the group with the fewest live processes, ties by creation order; the child's pid is
+  drawn from `exec_pid_source()` by the caller, and the child is created at the target's next
+  drain. Its frame account is its own. Its channel keys resolve under its parent's chroot, so they
+  reach the parent only when the parent's group is the home of that chroot (a channel prefix
+  covering it) or the parent runs in group 0.
+- `spawn(script, opts, args)`: the host's own child, placed the same way, chrooted at
+  `opts.root_path`, with `args` (nil: none) copied. `ended(pid)`: the row of one of its last 1024
+  ended children (`inspect` reads it too). `owner()`, `closed()`.
+- `~spawn_set()`, on the host thread, outside a pump of its groups: closes the set (a spawn then
+  raises `RuntimeError`), waits for the placements in flight, unregisters it, stops driving its
+  groups, and destroys them, each killing and reaping its children. It kills nothing of the owner
+  outside its own groups: call `pool.kill_owner(owner)` first when every process of the owner must
+  go. `retire()` does all but the last step now, so a host can make a new set for the owner at
+  once and destroy the old one later.
+
+```cpp
+cvc::app app;
+cvc::pool_options po;
+po.threads = 4;
+cvc::exec_pool &pool = app.exec_pool(po);       // first: the lock manager is shared
+
+cvc::state_exec::exec_group::options o;         // the parent's group, the home of its chroot
+o.name = o.owner = "sim";
+o.app = &app;
+o.channel_prefixes = {"sim"};
+cvc::state_exec::exec_group sim(std::move(o));
+// ... sim's programs run over an env whose intrinsics are registered against a context chrooted
+// at "sim" (apply_chroot), with sched = &sim.sched() and spawn_context = make_spawn_context()
+cvc::spawn_set::options so;
+so.groups = 4;
+so.how = cvc::spawn_set::drive::listed;
+cvc::spawn_set kids(app, "sim", std::move(so)); // after sim: goes first
+std::vector<cvc::state_exec::exec_group *> all{&sim};
+for (cvc::state_exec::exec_group *g : kids.groups())
+  all.push_back(g);
+// ... submit the parent to sim (owner "sim"); each round:
+pool.pump_all(all, budget, deadline);           // the parent and its spawn-isolated children
 ```
 
 ### The kernel pools
@@ -1277,6 +1353,16 @@ document's own when the app tree's `ariadne.exec.isolate_documents` isolates it
   is false while one runs and `wait_idle()` waits for it, so a host that waits before letting go
   of what its async functions use waits for those too; a later `drain_begin` destroys the retired
   group once they end. Host thread, outside a frame.
+- **Groups beside the document's** (threaded Stage 3; [ARIADNE.md](ARIADNE.md) 2.5): an isolated
+  `any` document gets `ariadne.exec.parallel_actions` action groups (S3d), listed by
+  `Runtime::action_groups()`, and a spawn set of `ariadne.exec.spawn_groups` groups for its
+  `spawn-isolated` children (S3b, [above](#spawn-sets)), listed by `Runtime::spawn_groups()`. Both
+  read the groups as they are, as `current_group()` does, and decide nothing. They are frame groups
+  of the app, so `exec_pump_frame()` pumps them, and `drain()`'s own pump lists them too.
+  `AppRuntime::idle()` counts their calls in flight, runnable processes and pending messages, and,
+  with either kind, a message still pending at the document's group or group 0; `wait_idle()`
+  waits for their hosts' kernels. The document's teardown calls the pool's `kill_owner` of the
+  Runtime's owner when it has either kind, and a move does when it has a spawn set.
 - Every one of these, like `load()`, `set_root()`, the `set_*_program` calls, `post_input`,
   `post_signal` and the destructors, is a host-thread call made outside a pump: never from a
   native, a callback or a host verb that the app's pool runs (`run_program` only queues, so it may
