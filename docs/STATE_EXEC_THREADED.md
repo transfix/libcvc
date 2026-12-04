@@ -3809,8 +3809,8 @@ hardened: nothing here uses groups, and a cross-host restore is not an in-proces
     the restored process finishes the handler and goes on with it;
   - watches (handler, path, last value seen), `next_watch_id`, pending watch events and pending
     signals. The restoring scheduler pins each watch at the process's root: a chrooted one's node
-    at its `root_path`, else its watch root (set before the restore: with none yet, a watch
-    resolves under the one set later). A change made since the snapshot is delivered. The
+    at its `root_path` (under the watch root: a chrooted process restored with none is refused),
+    else its watch root. A change made since the snapshot is delivered. The
     restoring context's `state-unwatch` knows a restored watch only once MC.7 hands restore that
     context;
   - user classes: methods are closures already; the constructor and an inherited `init` or

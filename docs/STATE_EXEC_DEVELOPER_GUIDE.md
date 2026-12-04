@@ -3402,14 +3402,16 @@ Since MC.3-MC.5 (`docs/roadmap/ARIADNE_SHELL_SH17.md` section 6), a snapshot als
   the call can't resume after a restore, and the await raises `RuntimeError` when the process
   runs. A process parked inside a call that runs as deep-data work (a method `send` calls,
   `apply`, `map`) is not parked again either: its stack is cut back to that call, which runs
-  again and parks again. The channel is the key the process's own context resolved (its chroot's),
+  again and parks again. Like any deep-data work in flight, what the call took (a message it had
+  received included) and did before the snapshot is lost or done again. The channel is the key the process's own context resolved (its chroot's),
   whichever context restores it.
 - **A running handler.** A snapshot taken inside a signal or watch handler keeps the program it
   interrupted, so the restored process finishes the handler and goes on with that program.
 - **Watches and pending signals.** Each watch's handler, path and last value seen, the next watch
   id, the watch events and the signals waiting. The restoring scheduler pins each watch at the
-  process's root (a chrooted process's node at its `root_path`, else the watch root, which the host
-  sets before it restores), and a change made since the snapshot is delivered after the restore.
+  process's root (a chrooted process's node at its `root_path`, under the watch root the host sets
+  before it restores: a chrooted process restored with none is refused, `std::invalid_argument`;
+  else the watch root), and a change made since the snapshot is delivered after the restore.
   Until MC.7's restore environments, the restoring context's `state-unwatch` does not know a
   restored watch.
 - **User classes.** A class's methods are closures in its dict. Its constructor and an `init` or

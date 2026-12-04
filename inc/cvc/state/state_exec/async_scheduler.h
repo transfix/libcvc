@@ -618,8 +618,11 @@ public:
   /// waiting there, or subscribing at the key's home in another group), in its sleep or for the
   /// next frame, with what was left of its time. Any other live process is ready; an ended one
   /// stays ended. Its counters and budget so far are kept, and a handler it was running finishes
-  /// and goes back to the program it interrupted. A call it was waiting for can't resume: the call
-  /// raises RuntimeError when the process runs. Returns the pid.
+  /// and goes back to the program it interrupted. Its watches are pinned at its root (MC.4): a
+  /// chrooted process's node at its root_path under the watch root (std::invalid_argument, with
+  /// nothing done, when there is no watch root), else the watch root; a watched value that changed
+  /// since the snapshot is delivered as a watch event. A call it was waiting for can't resume: the
+  /// call raises RuntimeError when the process runs. Returns the pid.
   int restore(process_ptr proc);
   /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid.
   bool snapshot(int pid, cvc::state &node) const;

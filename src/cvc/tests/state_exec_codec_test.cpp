@@ -3035,3 +3035,91 @@ TEST(WatchRestore, AChangeBeforeTheRestoreIsDelivered) {
   ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
   EXPECT_EQ(to_string(*to.sched.get_result(back)), "1");
 }
+
+// A chrooted process's watches need the restoring scheduler's watch root to find its root in:
+// restored with none, they would resolve under whatever root is set later, outside the chroot.
+// Refused, on both schedulers, with nothing restored.
+TEST(WatchRestore, AChrootedWatchNeedsAWatchRoot) {
+  cvc::app app;
+  async_world from(app);
+  const int pid = from.submit("(begin (state-watch \"x\" (lambda (p v) 0)) (msg-recv \"k.go\"))");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); })) << from.describe(pid);
+  cvc::state &first = from.tree("snap_first");
+  ASSERT_TRUE(from.sched.snapshot(pid, first));
+  const process_ptr p = decode_process(first);
+  p->root_path = "docs.a";
+  cvc::state &node = from.tree("snap");
+  encode_process(node, *p);
+
+  async_scheduler bare; // no watch root
+  EXPECT_THROW(bare.restore(node, builtins::make_default_environment()), std::invalid_argument);
+  EXPECT_EQ(bare.process_count(), 0);
+  scheduler bare_sync;
+  EXPECT_THROW(bare_sync.restore(node, builtins::make_default_environment()),
+               std::invalid_argument);
+  EXPECT_EQ(bare_sync.process_count(), 0);
+}
+
+// The sync scheduler's restore delivers a watched value that changed since the snapshot too.
+TEST(WatchRestore, AChangeBeforeTheRestoreIsDeliveredOnTheSyncScheduler) {
+  cvc::app app;
+  cvc::state &tree = cvc::state::instance(app);
+  const auto host = [&](scheduler &s, intrinsics_context &ictx) {
+    s.set_watch_root(&tree);
+    ictx.sched = &s;
+    ictx.root = &tree;
+    environment_ptr env = builtins::make_default_environment();
+    register_intrinsics(env, &ictx);
+    return env;
+  };
+  scheduler from;
+  intrinsics_context from_ctx;
+  execute_options opts;
+  opts.env = host(from, from_ctx);
+  const int pid = from.execute(
+      std::string("(begin (set flags (dict)) (set-attr flags \"watch\" 0) "
+                  "(state-watch \"w.sbefore\" (lambda (p v) (set-attr flags \"watch\" 1))) "
+                  "(msg-recv \"k.go\") (while (= (get-attr flags \"watch\") 0) (set n 0)) "
+                  "(get-attr flags \"watch\"))"),
+      opts);
+  from.run(100000);
+  ASSERT_EQ(from.get_process_info(pid)->status, process_status::waiting);
+  cvc::state &node = tree("snap");
+  ASSERT_TRUE(from.snapshot(pid, node));
+  tree("w.sbefore").value(std::string("changed after the snapshot"));
+
+  scheduler to;
+  intrinsics_context to_ctx;
+  const environment_ptr env = host(to, to_ctx);
+  const int back = to.restore(node, env);
+  EXPECT_EQ(to.deliver_to_receivers("k.go", value_t(std::string("go"))), 1);
+  to.run(100000); // bounded: without the event, the loop would not end
+  const std::optional<value_t> result = to.get_result(back);
+  ASSERT_TRUE(result) << to_string(to.get_process_info(back)->status);
+  EXPECT_EQ(to_string(*result), "1");
+}
+
+// An inherited init or finalize whose class reference names something that is not a dict (a
+// list, here) is corrupt: refused, not made with no class.
+TEST(ClassRestore, AnInheritedMethodWhoseClassIsNotADictIsRefused) {
+  cvc::app app;
+  cvc::state &node = cvc::state::instance(app)("bad");
+  node("__type__").value(std::string("list"));
+  cvc::state &items = node("__elems__");
+  items("__len__").value(std::string("2"));
+  cvc::state &shared = state_list(items).at(0);
+  shared("__type__").value(std::string("list"));
+  shared("__shared__").value(std::string("0"));
+  (void)state_list(shared("__elems__"));
+  cvc::state &inherited = state_list(items).at(1);
+  inherited("__type__").value(std::string("class_inherited"));
+  inherited("__name__").value(std::string("init"));
+  inherited("__super__")("__type__").value(std::string("shared_ref"));
+  inherited("__super__").value(std::string("0"));
+  try {
+    decode_value(node);
+    ADD_FAILURE() << "decoded";
+  } catch (const std::runtime_error &e) {
+    EXPECT_NE(std::string(e.what()).find("whose class is a list"), std::string::npos) << e.what();
+  }
+}

@@ -422,8 +422,9 @@ public:
   /// waiting there) or in its sleep, with what was left of its time; a wait for the next frame is
   /// over at once, as (await v) is here. Any other live process is ready; an ended one stays ended.
   /// Its counters and budget so far are kept, and a handler it was running finishes and goes back
-  /// to the program it interrupted. A call it was waiting for can't resume: the call raises
-  /// RuntimeError when the process runs. Returns the pid.
+  /// to the program it interrupted. Its watches are pinned as async_scheduler::restore pins them (a
+  /// chrooted process needs a watch root: std::invalid_argument without one). A call it was waiting
+  /// for can't resume: the call raises RuntimeError when the process runs. Returns the pid.
   int restore(process_ptr proc);
   /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid.
   bool snapshot(int pid, cvc::state &node) const;

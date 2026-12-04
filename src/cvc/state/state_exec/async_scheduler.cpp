@@ -2090,7 +2090,7 @@ int async_scheduler::restore(process_ptr proc) {
   proc->on_end = nullptr;
   // Its watches (MC.4) before it goes in the table: what may throw (the tree's lookups) comes
   // before anything is changed here.
-  if (!proc->watch_handlers.empty())
+  if (!proc->watch_handlers.empty() && !is_finished(proc->status))
     pin_restored_watches(*proc);
   if (!is_finished(proc->status))
     live_count_.fetch_add(1, std::memory_order_relaxed); // live_processes()
@@ -2108,11 +2108,16 @@ void async_scheduler::pin_restored_watches(process &p) {
   // A watch resolves under its context's root (td 4.8): a chrooted process's root is the node at
   // its root_path under the tree, made if it is missing and pinned, as the context's chroot does
   // (one create-or-get: a concurrent delete can't leave it unpinned); an unchrooted one's is the
-  // watch root itself (null: resolved there). With no watch root yet, every watch resolves under
-  // the one set later.
+  // watch root itself (null: resolved there; with no watch root yet, under the one set later).
   boost::shared_ptr<cvc::state> pin;
   const boost::shared_ptr<cvc::state> under = host_held(watch_root_);
-  if (!p.root_path.empty() && under)
+  // A chrooted process's watches with no tree to find its root in would resolve under whatever
+  // root is set later, outside its chroot: refused, before anything here changes.
+  if (!p.root_path.empty() && !under)
+    throw std::invalid_argument("restore: process " + std::to_string(p.pid) +
+                                " watches under its root " + p.root_path +
+                                ", and this scheduler has no watch root (set_watch_root)");
+  if (!p.root_path.empty())
     pin = under->sharedChild(under, p.root_path);
   for (auto &[id, entry] : p.watch_handlers) {
     entry.root = pin;

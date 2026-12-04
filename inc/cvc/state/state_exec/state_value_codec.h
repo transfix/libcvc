@@ -95,15 +95,17 @@ evaluator_state decode_evaluator_state(cvc::state &node, exec_context *ctx = nul
 ///   or an (await v) waits again, for no longer than it had left. The channel is the key as the
 ///   process's own context resolved it (its chroot's), whatever context restores it. A process
 ///   parked inside a call that runs as deep-data work (a method send calls, apply, map) is written
-///   without a park: its stack is cut back to that call, which runs again and parks again. A
+///   without a park: its stack is cut back to that call, which runs again and parks again (as any
+///   deep-data work in flight runs again: what the call took, a message included, and did before
+///   the snapshot is taken and done again, or lost). A
 ///   snapshot without a park (older, or of a process that was not parked) restores ready;
 /// - a signal or watch handler that is running: which kind, and the program it interrupted
 ///   (saved_stack, saved_result), so the restored process finishes the handler and then goes on
 ///   with that program;
 /// - watches (MC.4): each watch's handler, path and last value seen, next_watch_id, the watch
 ///   events and the signals waiting to be handled. The restoring scheduler pins each watch at the
-///   process's root (a chrooted one's node at its root_path, else the watch root; with no watch
-///   root set yet, every watch resolves under the one set later), and a change made since the
+///   process's root (a chrooted one's node at its root_path, which needs a watch root: refused
+///   without one; else the watch root, or the one set later), and a change made since the
 ///   snapshot is delivered after the restore. The restoring context's state-unwatch knows a
 ///   restored watch only from MC.7's restore environments on;
 /// - user classes (MC.5): a class's methods are closures in its dict; its constructor (Name) and

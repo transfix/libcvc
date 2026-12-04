@@ -1526,10 +1526,16 @@ int scheduler::restore(process_ptr proc) {
   // its root as state-watch pins it: a chrooted process's is the node at its root_path under the
   // tree, made if missing (one create-or-get), an unchrooted one's the watch root (null: resolved
   // there). A change made since the snapshot is queued, as a poll would see it.
-  if (!proc->watch_handlers.empty()) {
+  if (!proc->watch_handlers.empty() && !is_finished(proc->status)) {
     boost::shared_ptr<cvc::state> pin;
     const boost::shared_ptr<cvc::state> under = host_held(watch_root_);
-    if (!proc->root_path.empty() && under)
+    // With no tree to find a chrooted process's root in, its watches would resolve under whatever
+    // root is set later, outside its chroot: refused, before anything here changes.
+    if (!proc->root_path.empty() && !under)
+      throw std::invalid_argument("restore: process " + std::to_string(pid) +
+                                  " watches under its root " + proc->root_path +
+                                  ", and this scheduler has no watch root (set_watch_root)");
+    if (!proc->root_path.empty())
       pin = under->sharedChild(under, proc->root_path);
     for (auto &[id, entry] : proc->watch_handlers) {
       entry.root = pin;

@@ -703,6 +703,9 @@ private:
       } else {
         if (n.name != "init" && n.name != "finalize")
           throw std::runtime_error("decode_value: bad inherited method: " + n.name);
+        if (!n.child.is_nil() && (!d || !*d)) // a reference that named a list or a range
+          throw std::runtime_error("decode_value: an inherited " + n.name + " whose class is a " +
+                                   n.child.type_name());
         *n.out = value_t(native_fn{detail::class_inherited_method{d ? *d : nullptr, n.name}});
       }
     }
@@ -1691,10 +1694,7 @@ void encode_process(cvc::state &node, const process &proc) {
   // map): its stack is written cut back to that call (encode_state_impl), which runs again after
   // the restore and parks again; a park kept for it would hand the message to the call's
   // arguments.
-  bool rerun = false;
-  for (const pending_data_work *d = proc.state.data_work.get(); d && !rerun; d = d->outer.get())
-    rerun = d->what != pending_data_work::kind::heap_measure;
-  if (proc.status == process_status::waiting && !rerun &&
+  if (proc.status == process_status::waiting && !waits_on_data_work(proc.state) &&
       (proc.recv_path || proc.recv_deadline || proc.wake_time || proc.awaiting_frame)) {
     const auto now = std::chrono::steady_clock::now();
     const auto left = [&](std::chrono::steady_clock::time_point t) {
