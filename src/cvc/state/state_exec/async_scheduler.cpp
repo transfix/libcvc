@@ -3355,6 +3355,13 @@ async_scheduler::move_stats async_scheduler::move_counters() const noexcept {
   return m;
 }
 
+void async_scheduler::movable_processes(std::vector<const process *> &out) const {
+  out.clear();
+  for (const auto &entry : procs_.all())
+    if (const process *p = entry.second.get(); p && p->rebind && !is_finished(p->status))
+      out.push_back(p);
+}
+
 void async_scheduler::apply_process(posted_process_box &pp) {
   // Routed out (leave_router's step 2d kept it for the destructor): a teardown's kills may have
   // run already, so it is refused now as the destructor would refuse it.

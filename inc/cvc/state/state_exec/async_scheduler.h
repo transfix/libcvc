@@ -412,6 +412,10 @@ public:
                                      ///< closed refuses included)
   };
   move_stats move_counters() const noexcept;
+  /// Pump owner, between steps: `out` cleared, then each live process of this scheduler created
+  /// movable (process::rebind set), in no particular order (S3-Q15: exec_group::pump's verify
+  /// hook walks each on its own).
+  void movable_processes(std::vector<const process *> &out) const;
   /// The router set_router gave (scheduler_base::app_router), or null.
   exec_router *app_router() const noexcept override { return router_; }
 
