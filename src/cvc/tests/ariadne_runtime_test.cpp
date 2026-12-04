@@ -17376,3 +17376,502 @@ TEST(AriadneIsolatedDocs, PA14_AProxiedCallInsideACallersBodyRunsInline) {
   }
   EXPECT_EQ(on_caller, 1) << "the frame's caller never pumped the action group";
 }
+
+// --- S3b (A) ---
+//
+// Threaded Stage 3, S3b.6: a document's spawn set (ariadne.exec.spawn_groups, S3-Q12). An isolated
+// `any` document gets a spawn set of k groups beside its own (and its action groups), where its
+// spawn-isolated children run; a group-0 or `host` document gets none, and its children run in the
+// caller's group (the intrinsic's fallback). Oracles are outcomes and counts; nothing asserts time.
+
+namespace {
+
+// An app whose isolated documents get `spawns` spawn groups and `actions` action groups each, as
+// parallel_actions (above) sets it up.
+unsigned spawn_groups(cvc::app &app, unsigned threads, const std::string &spawns,
+                      const std::string &actions = "0") {
+  const unsigned got = parallel_actions(app, threads, actions);
+  cvc::state::instance(app)("ariadne.exec.spawn_groups").value(spawns);
+  return got;
+}
+
+// `text` as a DSL string literal.
+std::string dsl_str(const std::string &text) {
+  std::string out = "\"";
+  for (const char c : text) {
+    if (c == '"' || c == '\\')
+      out += '\\';
+    out += c;
+  }
+  return out + "\"";
+}
+
+// The spawn group (by index) whose scheduler has `pid`, or -1.
+int spawn_group_of(Runtime &rt, int pid) {
+  const std::vector<cvc::state_exec::exec_group *> groups = rt.spawn_groups();
+  for (std::size_t i = 0; i < groups.size(); ++i)
+    if (groups[i]->sched().get_process_info(pid))
+      return static_cast<int>(i);
+  return -1;
+}
+
+// The processes, live or not yet reaped, in the document's spawn groups.
+std::size_t in_spawn_groups(Runtime &rt) {
+  std::size_t n = 0;
+  for (cvc::state_exec::exec_group *g : rt.spawn_groups())
+    n += g->sched().list_processes().size();
+  return n;
+}
+
+// A program that writes the pid of a spawn-isolated child of `child` at `key`, then waits on
+// `channel` (strict policies declare it) for good.
+std::string spawn_and_park(const std::string &child, const std::string &key,
+                           const std::string &channel) {
+  return "(begin (state-set " + dsl_str(key) + " (spawn-isolated " + dsl_str(child) +
+         ")) (msg-recv " + dsl_str(channel) + "))";
+}
+
+} // namespace
+
+// spawn_groups unset, 0 or not a whole number: an isolated document has no spawn set (none is
+// registered for its owner), and an action's spawn-isolated child runs in the caller's group, the
+// document's (the intrinsic's fallback, S3-Q4).
+TEST(AriadneIsolatedDocs, S3bA_NoSpawnSetRunsTheChildInTheDocumentsGroup) {
+  namespace se = cvc::state_exec;
+  for (const char *setting : {"", "0", "two"}) {
+    SCOPED_TRACE(std::string("spawn_groups: ") + setting);
+    cvc::app app;
+    if (*setting)
+      spawn_groups(app, 0, setting);
+    else
+      isolate_documents(app, 0);
+    Runtime rt(app, "docs.sa1");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({"sa1.never"}, {}, true, true);
+    rt.set_root(group({text("sa1")}));
+    se::exec_group *g = rt.isolated_group();
+    ASSERT_NE(g, nullptr) << rt.isolation_reason();
+    EXPECT_TRUE(rt.spawn_groups().empty());
+    EXPECT_EQ(se::detail::live_groups(app), 1u);
+    EXPECT_TRUE(app.exec_router().spawn_targets_of(g->opts().owner) == nullptr)
+        << "a spawn set is registered";
+    rt.run_program(spawn_and_park("(begin (msg-recv \"sa1.never\"))", "cpid", "sa1.never"),
+                   [](const std::string &) {});
+    for (int f = 0; f < 50 && isolated_value(app, "docs.sa1.cpid").empty(); ++f)
+      isolated_frame(app, rt);
+    ASSERT_FALSE(isolated_value(app, "docs.sa1.cpid").empty()) << "the action never spawned";
+    const int cpid = std::stoi(isolated_value(app, "docs.sa1.cpid"));
+    const std::optional<se::process_info> info = g->sched().get_process_info(cpid);
+    ASSERT_TRUE(info.has_value()) << "the child did not run in the document's group";
+    EXPECT_FALSE(se::is_finished(info->status)) << se::to_string(info->status);
+  }
+}
+
+// spawn_groups 2 on an isolated `any` document: two spawn groups of its owner (`any`, no prefix,
+// not islands, in the document's host family). Two actions each spawn-isolate a child, one after
+// the other: each child runs in a spawn group, the second in the one the first left empty (the
+// fewest live), and reports to its parent by message on a document channel; let go, each ends and
+// the sweep reaps it from its group. A child's fork and plain spawn run in its spawn group too, and
+// are reaped there (that group's own record). Driven by drain() alone: pump_frame's fallback pumps
+// the spawn groups. CVC_EXEC_FORCE_MOVE pumps each group on another thread than last time (TSan).
+TEST(AriadneIsolatedDocs, S3bA_ASpawnSetRunsTheChildrenAndTheSweepReapsThem) {
+  namespace se = cvc::state_exec;
+  isolated_env_var force("CVC_EXEC_FORCE_MOVE", "1"); // read when the pool is built, below
+  cvc::app app;
+  spawn_groups(app, 2, "2");
+  Runtime rt(app, "docs.sa2");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({"sa2.up", "sa2.go0", "sa2.go1"}, {}, true, true);
+  rt.set_root(group({text("sa2")}));
+  se::exec_group *g = rt.isolated_group();
+  ASSERT_NE(g, nullptr) << rt.isolation_reason();
+  EXPECT_TRUE(rt.action_groups().empty());
+  const std::vector<se::exec_group *> spawns = rt.spawn_groups();
+  ASSERT_EQ(spawns.size(), 2u);
+  for (se::exec_group *s : spawns) {
+    EXPECT_STREQ(affinity_name(s->opts().affinity), "any");
+    EXPECT_FALSE(s->opts().island) << s->opts().name;
+    EXPECT_TRUE(s->opts().channel_prefixes.empty()) << s->opts().name;
+    EXPECT_EQ(s->opts().owner, g->opts().owner);
+    EXPECT_TRUE(s->opts().host_family != nullptr && s->opts().host_family == g->opts().host_family)
+        << s->opts().name << " is not in the document's host family";
+  }
+  EXPECT_EQ(se::detail::live_groups(app), 3u);
+  constexpr int kBudgetMs = 30000; // a hang guard only
+  int at[2] = {-1, -1};
+  int cpid[2] = {-1, -1};
+  for (int k = 0; k < 2; ++k) {
+    const std::string n = std::to_string(k);
+    const std::string child = "(begin (msg-send \"sa2.up\" \"hello " + n +
+                              "\") (msg-recv \"sa2.go" + n + "\") (state-set \"end" + n + "\" 1))";
+    std::string how = "pending";
+    rt.run_program("(begin (state-set \"c" + n + "\" (spawn-isolated " + dsl_str(child) +
+                       ")) (state-set \"got" + n +
+                       "\" (get-attr (msg-recv \"sa2.up\") \"payload\")))",
+                   [&how](const std::string &h) { how = h; });
+    ASSERT_TRUE(pump_until(rt, [&] { return how != "pending"; }, kBudgetMs)) << "child " << n;
+    EXPECT_EQ(how, "") << "child " << n;
+    EXPECT_EQ(isolated_value(app, "docs.sa2.got" + n), "hello " + n);
+    cpid[k] = std::stoi(isolated_value(app, "docs.sa2.c" + n));
+    at[k] = spawn_group_of(rt, cpid[k]);
+    EXPECT_GE(at[k], 0) << "child " << n << " did not run in a spawn group";
+    EXPECT_FALSE(g->sched().get_process_info(cpid[k]).has_value())
+        << "child " << n << " ran in the document's group";
+  }
+  EXPECT_NE(at[0], at[1]) << "the second child was not placed in the group with the fewest live";
+  std::string how = "pending";
+  rt.run_program("(begin (msg-send \"sa2.go0\" \"x\") (msg-send \"sa2.go1\" \"x\"))",
+                 [&how](const std::string &h) { how = h; });
+  const auto reaped = [&] {
+    for (int k = 0; k < 2; ++k)
+      if (at[k] >= 0 && spawns[static_cast<std::size_t>(at[k])]->sched().get_process_info(cpid[k]))
+        return false;
+    return true;
+  };
+  EXPECT_TRUE(pump_until(
+      rt,
+      [&] {
+        return isolated_value(app, "docs.sa2.end0") == "1" &&
+               isolated_value(app, "docs.sa2.end1") == "1" && reaped();
+      },
+      kBudgetMs))
+      << "a child did not end, or the sweep did not reap it from its spawn group";
+  EXPECT_EQ(how, "");
+
+  // A child that spawns and forks: all three in spawn groups, all reaped there once they end.
+  const std::string child = "(begin (spawn \"(state-set \\\"g\\\" 1)\") (set c (fork)) "
+                            "(state-set (if (= c 0) \"f\" \"c\") 1))";
+  how = "pending";
+  rt.run_program("(spawn-isolated " + dsl_str(child) + ")",
+                 [&how](const std::string &h) { how = h; });
+  EXPECT_TRUE(pump_until(
+      rt,
+      [&] {
+        return isolated_value(app, "docs.sa2.g") == "1" &&
+               isolated_value(app, "docs.sa2.f") == "1" &&
+               isolated_value(app, "docs.sa2.c") == "1" && in_spawn_groups(rt) == 0;
+      },
+      kBudgetMs))
+      << in_spawn_groups(rt) << " process(es) left in the spawn groups";
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(g->sched().list_processes().size(), 0u);
+}
+
+// A group-0 document and a `host` one get no spawn set at any setting: their spawn-isolated child
+// runs in their own group (S3-Q12).
+TEST(AriadneIsolatedDocs, S3bA_AGroupZeroOrHostDocumentHasNoSpawnSet) {
+  namespace se = cvc::state_exec;
+  { // a host-affinity document
+    cvc::app app;
+    spawn_groups(app, 0, "2");
+    Runtime rt(app, "scene.sa3");
+    rt.declare_thread_affine_prefix("scene");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({"sa3.never"}, {}, true, true);
+    rt.set_root(group({text("host")}));
+    se::exec_group *g = rt.isolated_group();
+    ASSERT_NE(g, nullptr) << rt.isolation_reason();
+    EXPECT_EQ(g->opts().affinity, se::group_affinity::host);
+    EXPECT_TRUE(rt.spawn_groups().empty());
+    EXPECT_EQ(se::detail::live_groups(app), 1u);
+    EXPECT_TRUE(g->opts().host_family == nullptr)
+        << "a host family with no group beside the document's";
+    rt.run_program(spawn_and_park("(begin (msg-recv \"sa3.never\"))", "cpid", "sa3.never"),
+                   [](const std::string &) {});
+    for (int f = 0; f < 50 && isolated_value(app, "scene.sa3.cpid").empty(); ++f)
+      isolated_frame(app, rt);
+    ASSERT_FALSE(isolated_value(app, "scene.sa3.cpid").empty()) << "the action never spawned";
+    EXPECT_TRUE(g->sched().get_process_info(std::stoi(isolated_value(app, "scene.sa3.cpid"))))
+        << "the child did not run in the document's group";
+  }
+  { // group 0 (isolation off)
+    cvc::app app;
+    spawn_groups(app, 0, "2");
+    cvc::state::instance(app)("ariadne.exec.isolate_documents").value(std::string("false"));
+    Runtime rt(app, "docs.sa3z");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({"sa3.never"}, {}, true, true);
+    rt.set_root(group({text("zero")}));
+    EXPECT_EQ(rt.isolated_group(), nullptr);
+    EXPECT_TRUE(rt.spawn_groups().empty());
+    EXPECT_EQ(se::detail::live_groups(app), 0u);
+    rt.run_program(spawn_and_park("(begin (msg-recv \"sa3.never\"))", "cpid", "sa3.never"),
+                   [](const std::string &) {});
+    for (int f = 0; f < 50 && isolated_value(app, "docs.sa3z.cpid").empty(); ++f)
+      isolated_frame(app, rt);
+    ASSERT_FALSE(isolated_value(app, "docs.sa3z.cpid").empty()) << "the action never spawned";
+    EXPECT_TRUE(
+        app.exec_scheduler().get_process_info(std::stoi(isolated_value(app, "docs.sa3z.cpid"))))
+        << "the child did not run in group 0";
+    EXPECT_EQ(se::detail::live_groups(app), 0u);
+  }
+}
+
+// A placement change retires the spawn set with the document's group (S3-Q12): its child is
+// killed (the pool's kill_owner) and gone from the directory, its parked parent is told it did not
+// complete, a new set is made at once with the groups the setting now asks for (no "has a spawn
+// set already"), and the retired groups go at the next drain. The new set takes the next child. A
+// document that turns ineligible moves to group 0 with no set: none is registered, its groups have
+// left the router, and its spawn-isolated runs in group 0.
+TEST(AriadneIsolatedDocs, S3bA_AMoveRetiresTheSpawnSetAndMakesANewOne) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  spawn_groups(app, 0, "2");
+  {
+    Runtime rt(app, "docs.sa4");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({"sa4.never"}, {}, true, true);
+    rt.set_root(group({text("first")}));
+    ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+    const std::string owner = rt.isolated_group()->opts().owner;
+    ASSERT_EQ(rt.spawn_groups().size(), 2u);
+    EXPECT_EQ(se::detail::live_groups(app), 3u);
+    const std::string parked =
+        spawn_and_park("(begin (msg-recv \"sa4.never\"))", "cpid", "sa4.never");
+    // Frames until the action wrote its child's pid and the child is in a spawn group (made at
+    // that group's next drain): the pid, or -1.
+    const auto spawned_child = [&] {
+      for (int f = 0; f < 50; ++f) {
+        const std::string v = isolated_value(app, "docs.sa4.cpid");
+        if (!v.empty() && spawn_group_of(rt, std::stoi(v)) >= 0)
+          return std::stoi(v);
+        isolated_frame(app, rt);
+      }
+      return -1;
+    };
+    std::string how = "pending";
+    rt.run_program(parked, [&](const std::string &h) { how = h; });
+    int cpid = spawned_child();
+    ASSERT_GE(cpid, 0) << "the child did not run in a spawn group";
+    ASSERT_TRUE(app.exec_router().directory().find(cpid).has_value());
+
+    // Read again at the next placement: three spawn groups, in a new set.
+    cvc::state &tree = cvc::state::instance(app);
+    tree("ariadne.exec.spawn_groups").value(std::string("3"));
+    rt.set_root(group({text("second")}));
+    rt.render();
+    ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+    EXPECT_EQ(rt.isolation_reason(), "");
+    EXPECT_EQ(rt.spawn_groups().size(), 3u);
+    EXPECT_TRUE(app.exec_router().spawn_targets_of(owner) != nullptr)
+        << "the new set is not registered";
+    EXPECT_EQ(how, "did not complete: the document moved to another group");
+    EXPECT_FALSE(app.exec_router().directory().find(cpid).has_value()) << "the child was left";
+    EXPECT_EQ(se::detail::live_groups(app), 7u)
+        << "the new groups, and the retired ones until a drain";
+    isolated_frame(app, rt);
+    EXPECT_EQ(se::detail::live_groups(app), 4u) << "the retired groups did not go";
+
+    // The new set takes the next child.
+    tree("docs.sa4.cpid").value(std::string(""));
+    how = "pending";
+    rt.run_program(parked, [&](const std::string &h) { how = h; });
+    cpid = spawned_child();
+    ASSERT_GE(cpid, 0) << "the child did not run in the new set";
+
+    // Ineligible: a writable link: hole out of the prefix.
+    tree("outside.v").value(std::string("seed"));
+    Widget mount = group({text("module")});
+    mount.scope = "mod";
+    mount.links = {LinkHole{"out", "/outside.v", true}};
+    rt.set_root(group({mount}));
+    rt.render();
+    EXPECT_EQ(rt.isolated_group(), nullptr);
+    EXPECT_TRUE(rt.spawn_groups().empty());
+    EXPECT_EQ(how, "did not complete: the document moved to another group");
+    EXPECT_TRUE(app.exec_router().spawn_targets_of(owner) == nullptr)
+        << "the retired set is registered";
+    EXPECT_FALSE(app.exec_router().directory().find(cpid).has_value()) << "the child was left";
+    EXPECT_FALSE(app.exec_router().active()) << "a retired group is still registered";
+    isolated_frame(app, rt);
+    EXPECT_EQ(se::detail::live_groups(app), 0u) << "a retired group did not go";
+    // In group 0, its spawn-isolated child runs there.
+    tree("docs.sa4.cpid").value(std::string(""));
+    rt.run_program(parked, [](const std::string &) {});
+    for (int f = 0; f < 50 && isolated_value(app, "docs.sa4.cpid").empty(); ++f)
+      isolated_frame(app, rt);
+    ASSERT_FALSE(isolated_value(app, "docs.sa4.cpid").empty()) << "the action never spawned";
+    EXPECT_TRUE(
+        app.exec_scheduler().get_process_info(std::stoi(isolated_value(app, "docs.sa4.cpid"))))
+        << "the child did not run in group 0";
+  }
+  EXPECT_EQ(se::detail::live_groups(app), 0u);
+}
+
+// A Runtime torn down with children alive in its spawn groups, each with a fork and a plain spawn
+// of its own there, beside its actions parked in its action groups (S3-Q12's ~Impl): the pool's
+// kill_owner, the set's teardown and each group's kills end every one before the contexts go
+// (ASan), the directory names none after, and no group of the document is left. CVC_EXEC_FORCE_MOVE
+// puts the groups on the workers, so the spawns (spawn_child on the parent's thread, the records on
+// the spawn groups' threads) run on several threads at once (TSan).
+TEST(AriadneIsolatedDocs, S3bA_TeardownWithChildrenInTheSpawnGroups) {
+  namespace se = cvc::state_exec;
+  isolated_env_var force("CVC_EXEC_FORCE_MOVE", "1"); // read when the pool is built, below
+  cvc::app app;
+  spawn_groups(app, 2, "2", "2");
+  std::vector<int> pids;
+  {
+    Runtime rt(app, "docs.sa5");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({"sa5.never"}, {}, true, true);
+    rt.set_root(group({text("sa5")}));
+    ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+    ASSERT_EQ(rt.action_groups().size(), 2u);
+    ASSERT_EQ(rt.spawn_groups().size(), 2u);
+    EXPECT_EQ(se::detail::live_groups(app), 5u);
+    // Each action's child, its fork and its own child mark their key, then park: 16 keys.
+    for (int i = 0; i < 4; ++i) {
+      const std::string n = std::to_string(i);
+      const std::string grand = "(begin (state-set \"g" + n + "\" 1) (msg-recv \"sa5.never\"))";
+      const std::string child = "(begin (spawn " + dsl_str(grand) +
+                                ") (set c (fork)) (state-set (if (= c 0) \"f" + n + "\" \"c" + n +
+                                "\") 1) (msg-recv \"sa5.never\"))";
+      rt.run_program("(begin (spawn-isolated " + dsl_str(child) + ") (state-set \"a" + n +
+                         "\" 1) (msg-recv \"sa5.never\"))",
+                     [](const std::string &) {});
+    }
+    const auto parked = [&] {
+      for (int i = 0; i < 4; ++i)
+        for (const char *k : {"a", "c", "f", "g"})
+          if (isolated_value(app, "docs.sa5." + std::string(k) + std::to_string(i)) != "1")
+            return false;
+      return true;
+    };
+    for (int f = 0; f < 200 && !parked(); ++f)
+      isolated_frame(app, rt);
+    ASSERT_TRUE(parked()) << "not every action, child, fork and grandchild parked";
+    EXPECT_EQ(in_spawn_groups(rt), 12u);
+    for (se::exec_group *g : rt.spawn_groups())
+      for (const se::process_info &p : g->sched().list_processes())
+        pids.push_back(p.pid);
+    std::size_t actions = 0;
+    for (se::exec_group *g : rt.action_groups())
+      actions += g->sched().list_processes().size();
+    EXPECT_EQ(actions, 4u);
+    EXPECT_EQ(rt.isolated_group()->sched().list_processes().size(), 0u);
+  }
+  EXPECT_EQ(se::detail::live_groups(app), 0u);
+  ASSERT_EQ(pids.size(), 12u);
+  for (const int pid : pids)
+    EXPECT_FALSE(app.exec_router().directory().find(pid).has_value())
+        << "pid " << pid << " is still in the directory";
+  app.exec_pump_frame(); // its groups are no frame groups any more
+}
+
+// A sandboxed principal's spawn-isolated still raises PermissionError with a spawn set (S3d's
+// refusal, unchanged), and has? does not see it; a local mount's and the document's own children
+// run (in the spawn groups) and write their scopes.
+TEST(AriadneIsolatedDocs, S3bA_ASandboxStillRefusesSpawnIsolated) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  spawn_groups(app, 0, "2", "2");
+  // Its files under a name of its own: the threads_auto CTest entry runs the binary beside this
+  // case's own entry.
+  S3dShell shell(app, "docs.sa6", "sa6_" + cvc::net::oidc::random_token(6));
+  Runtime &rt = shell.rt();
+  ASSERT_TRUE(shell.opened());
+  ASSERT_EQ(rt.spawn_groups().size(), 2u);
+  std::string sbx = "pending", loc = "pending", doc = "pending";
+  const std::string program = "(begin (state-set \"has\" (if (has? \"spawn-isolated\") \"yes\" "
+                              "\"no\")) (spawn-isolated \"(state-set \\\"ran\\\" 1)\"))";
+  ASSERT_TRUE(rt.run_program_in_mount("sbx", program, [&](const std::string &h) { sbx = h; }));
+  ASSERT_TRUE(rt.run_program_in_mount("loc", program, [&](const std::string &h) { loc = h; }));
+  rt.run_program(program, [&](const std::string &h) { doc = h; });
+  ASSERT_TRUE(pump_until(rt, [&] {
+    return sbx != "pending" && loc != "pending" && doc != "pending" &&
+           peek(app, "docs.sa6.ran") == "1" && peek(app, "docs.sa6.includes.loc.ran") == "1";
+  }));
+  EXPECT_NE(sbx.find("PermissionError"), std::string::npos) << sbx;
+  EXPECT_NE(sbx.find("not allowed in a sandbox"), std::string::npos) << sbx;
+  EXPECT_EQ(peek(app, "docs.sa6.includes.sbx.has"), "no");
+  EXPECT_TRUE(peek(app, "docs.sa6.includes.sbx.ran").empty());
+  EXPECT_EQ(loc, "");
+  EXPECT_EQ(doc, "");
+  EXPECT_EQ(peek(app, "docs.sa6.includes.loc.has"), "yes");
+}
+
+// A spawn-isolated child opens no stream (S3-Q4's view: the Runtime's document scope is not shared
+// across threads, so the child's context has none), so the spawn groups own no stream that a move
+// would have to re-point; the document's own action opens one, as before.
+TEST(AriadneIsolatedDocs, S3bA_ASpawnChildHasNoDocumentScope) {
+  cvc::app app;
+  spawn_groups(app, 0, "1");
+  register_stream_intrinsics(app);
+  Runtime rt(app, "docs.sa7");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, true, true);
+  rt.set_root(group({text("sa7")}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.spawn_groups().size(), 1u);
+  EXPECT_FALSE(rt.document_scope().shared_across_threads());
+  const std::string open =
+      "(stream-open (dict \"id\" \"sa7cam\" \"w\" 4 \"h\" 2 \"heartbeat_hz\" 0))";
+  rt.run_program("(spawn-isolated " +
+                     dsl_str("(state-set \"err\" (get-attr " + open + " \"error\"))") + ")",
+                 [](const std::string &) {});
+  for (int f = 0; f < 50 && found_value(app, "docs.sa7.err").empty(); ++f)
+    isolated_frame(app, rt);
+  EXPECT_NE(found_value(app, "docs.sa7.err").find("no document scope"), std::string::npos)
+      << found_value(app, "docs.sa7.err");
+  std::string how = "pending";
+  rt.run_program("(state-set \"tok\" (get-attr " + open + " \"token\"))",
+                 [&](const std::string &h) { how = h; });
+  for (int f = 0; f < 50 && how == "pending"; ++f)
+    isolated_frame(app, rt);
+  EXPECT_EQ(how, "");
+  EXPECT_FALSE(found_value(app, "docs.sa7.tok").empty());
+}
+
+// AppRuntime::idle() counts the spawn groups (S3-Q12): a child's message on a document channel
+// still in the document group's ingress (at threads 0 the groups are pumped in creation order, the
+// spawn group after the document's), then a child still running between frames in its spawn group.
+TEST(AriadneIsolatedDocs, S3bA_IdleCountsTheSpawnGroups) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  spawn_groups(app, 0, "1");
+  TempDocs paths;
+  const std::string path = paths.write(
+      "sa8", std::string(kS1bMeta) + "channels:\n"
+                                     "  - box\n"
+                                     "on_tick: |\n"
+                                     "  (state-set \"got\" (get-attr (msg-recv \"box\") "
+                                     "\"payload\"))\n"
+                                     "root:\n"
+                                     "  - text: sa8\n");
+  MockBackend mb;
+  AppRuntime art(app, "docs.sa8");
+  art.set_backend(mb);
+  art.load(path);
+  ASSERT_NE(art.runtime().isolated_group(), nullptr) << art.runtime().isolation_reason();
+  ASSERT_TRUE(art.runtime().action_groups().empty());
+  ASSERT_EQ(art.runtime().spawn_groups().size(), 1u);
+  for (int f = 0; f < 3; ++f)
+    s3d_frame(app, art); // the resident starts and waits on box
+  std::string sent = "pending";
+  art.run_program("(spawn-isolated \"(msg-send \\\"box\\\" \\\"x\\\")\")",
+                  [&](const std::string &h) { sent = h; });
+  s3d_frame(app, art);
+  ASSERT_EQ(sent, "");
+  ASSERT_TRUE(found_value(app, "docs.sa8.got").empty())
+      << "delivered in the frame it was sent: the groups were not pumped in creation order";
+  EXPECT_FALSE(art.idle()) << "idle() missed the child's message in the document group's ingress";
+  EXPECT_TRUE(frames_until([&] { s3d_frame(app, art); },
+                           [&] { return found_value(app, "docs.sa8.got") == "x"; }));
+  // A child that never ends on its own: between frames it is runnable in its spawn group.
+  art.run_program("(spawn-isolated \"(begin (set i 0) (while t (set i (+ i 1))))\")",
+                  [](const std::string &) {});
+  for (int f = 0; f < 2; ++f)
+    s3d_frame(app, art);
+  EXPECT_EQ(art.runtime().spawn_groups()[0]->sched().process_count(), 1);
+  EXPECT_FALSE(art.idle()) << "idle() missed a running child in a spawn group";
+  art.wait_idle(); // no kernel in flight: returns at once
+}
