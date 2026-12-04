@@ -5212,3 +5212,269 @@ TEST(MovesT, AMoveRacingTheTargetsTeardownLosesNothing) {
   EXPECT_EQ(refused + posted, 40);
   std::printf("a move racing its target's teardown: %d refused, %d posted\n", refused, posted);
 }
+
+// --- S3b: isolated spawns (S3.md 4) ---
+//
+// K's cases (S3b.7: RT-2, KO-4), written against S3b.0's declarations (spawn_set.h's rules) before
+// S3b.1-S3b.4. The parents are rt_nodes (group 0, or groups attached to the pool); their owner's
+// spawn set places their spawn-isolated children.
+
+#include <cvc/core/spawn_set.h>
+
+namespace {
+
+std::unique_ptr<cvc::spawn_set> s3b_make_set(cvc::app &app, const std::string &owner,
+                                             cvc::spawn_set::options opts) {
+  try {
+    return std::make_unique<cvc::spawn_set>(app, owner, std::move(opts));
+  } catch (const std::exception &e) {
+    ADD_FAILURE() << "spawn_set(\"" << owner << "\") threw: " << e.what();
+    return nullptr;
+  }
+}
+
+// `s` as a DSL string literal.
+std::string s3b_lit(const std::string &s) {
+  std::string out = "\"";
+  for (const char c : s) {
+    if (c == '\\' || c == '"')
+      out += '\\';
+    out += c;
+  }
+  return out + "\"";
+}
+
+// What (note-child pid) and (note-refused) recorded, from any thread.
+struct s3b_noted {
+  std::mutex m;
+  std::vector<int> pids;
+  int refused = 0;
+
+  void bind(const environment_ptr &env) {
+    builtins::register_fn(env, "note-child", [this](std::span<const value_t> a) -> value_t {
+      if (a.size() != 1)
+        return nil_value();
+      if (const auto *pid = std::get_if<int64_t>(&a[0].v)) {
+        std::lock_guard<std::mutex> lock(m);
+        pids.push_back(static_cast<int>(*pid));
+      }
+      return a[0];
+    });
+    builtins::register_fn(env, "note-refused", [this](std::span<const value_t>) -> value_t {
+      std::lock_guard<std::mutex> lock(m);
+      ++refused;
+      return nil_value();
+    });
+  }
+  std::vector<int> get() {
+    std::lock_guard<std::mutex> lock(m);
+    return pids;
+  }
+  int refused_count() {
+    std::lock_guard<std::mutex> lock(m);
+    return refused;
+  }
+};
+
+} // namespace
+
+// RT-2 (td 4.15 step 5; S3-Q4's messaging): a parent in group 0, which registers no prefix, and its
+// child in a spawn group (a frame set: app::exec_pump_frame pumps group 0 and the set's groups)
+// exchange messages both ways: the child's send reaches the parent (a key no prefix covers is
+// homed at group 0, the spawn groups being no islands), the parent's answer reaches the child's
+// wait there, and the child's report on that answer reaches the parent. The router is on while
+// the set lives, and off once it has gone.
+TEST(Router, RT02_AGroupZeroParentMeetsItsChild) {
+  rt_app a(rt_pool(2));
+  rt_node g0(a.app);
+  s3b_noted noted; // before the set, whose teardown kills what calls into it
+  noted.bind(g0.env());
+  {
+    std::unique_ptr<cvc::spawn_set> set =
+        s3b_make_set(a.app, "rt02", {.groups = 2, .how = cvc::spawn_set::drive::frame});
+    ASSERT_TRUE(set);
+    EXPECT_TRUE(a.router().active()) << "a spawn set left the router off";
+    const std::string child = R"((begin (msg-send "rt2.up" "hello")
+        (set m (get-attr (msg-recv "rt2.down") "payload"))
+        (msg-send "rt2.back" (str-concat "child got " m)) "child done"))";
+    const int pid = g0.submit("(begin (note-child (spawn-isolated " + s3b_lit(child) +
+                                  ")) (set up (get-attr (msg-recv \"rt2.up\") \"payload\")) "
+                                  "(msg-send \"rt2.down\" (str-concat up \" back\")) (str-concat "
+                                  "up \"|\" (get-attr (msg-recv \"rt2.back\") \"payload\")))",
+                              "", "rt02");
+    const auto t0 = rt_clock::now();
+    while (!g0.finished(pid) && rt_since(t0) < kRtCeiling)
+      a.app.exec_pump_frame();
+    ASSERT_TRUE(g0.finished(pid)) << "the parent never ended: " << g0.outcome(pid);
+    EXPECT_EQ(g0.outcome(pid), "hello|child got hello back");
+    const std::vector<int> kids = noted.get();
+    ASSERT_EQ(kids.size(), 1u);
+    EXPECT_FALSE(g0.sched().get_process_info(kids[0])) << "the child ran in group 0";
+    const auto t1 = rt_clock::now();
+    while (!set->ended(kids[0]) && rt_since(t1) < kRtCeiling)
+      a.app.exec_pump_frame();
+    const std::optional<published_process> row = set->ended(kids[0]);
+    ASSERT_TRUE(row) << "the child's row never reached the set's ring";
+    EXPECT_EQ(row->status, process_status::terminated);
+    EXPECT_EQ(row->owner, "rt02");
+    EXPECT_EQ(row->parent_pid, pid);
+  }
+  EXPECT_FALSE(a.router().active()) << "the router stayed on after the set went";
+}
+
+// KO-4 (S3-Q10): pool.kill_owner on the host thread during a spawn burst (two parents in groups
+// attached to the pool, a set of four attached groups, the children busy and movable) and during
+// moves (S3a's move control posted by hand from another thread, between the set's groups): the
+// call returns; when it does, no process of the owner is live in any group and no spawn entry
+// waits (the gate's in-flight count is 0); every child the parents were given a pid for is killed
+// or was never created (refused at the gate); none is created after; every move posted was done.
+TEST(Router, KO04_KillOwnerDuringSpawnsAndMoves) {
+  if (!threads_compiled_in)
+    GTEST_SKIP() << "no threads in this build";
+  cvc::pool_options po = rt_pool(4);
+  po.pump_steps = 64;
+  po.pump_seconds = kRtInf;
+  rt_app a(po);
+  if (a.pool().threads() == 0)
+    GTEST_SKIP() << "the pool has no worker";
+  cvc::exec_pool &pool = a.pool();
+  s3b_noted noted;
+  rt_node pa(a.app, "ko04a", {}, "ko04"), pb(a.app, "ko04b", {}, "ko04");
+  noted.bind(pa.env());
+  noted.bind(pb.env());
+  std::unique_ptr<cvc::spawn_set> set =
+      s3b_make_set(a.app, "ko04", {.groups = 4, .how = cvc::spawn_set::drive::attached});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 4u);
+  const std::string burst =
+      "(begin (for i (range 400) (begin (for j (range 10) nil) (try (note-child (spawn-isolated "
+      "\"(while #t nil)\")) (catch (RuntimeError e) (note-refused))))) \"burst done\")";
+  const int p1 = pa.submit(burst, "", "ko04"), p2 = pb.submit(burst, "", "ko04");
+  pool.attach(*pa.group());
+  pool.attach(*pb.group());
+  const auto service = [&] {
+    set->service();
+    pool.wait_for_work(0.0005);
+  };
+  const auto serve_until = [&](const std::function<bool()> &done) {
+    const auto t0 = rt_clock::now();
+    while (!done() && rt_since(t0) < kRtCeiling)
+      service();
+    return done();
+  };
+  ASSERT_TRUE(serve_until([&] { return noted.get().size() >= 24; })) << "the burst never began";
+
+  // The mover: one move at a time, each of a child (round robin) to the next of the set's groups.
+  struct move_counts {
+    std::atomic<int> posted{0}, done{0}, adopted{0}, killed{0};
+  };
+  auto mc = std::make_shared<move_counts>();
+  std::atomic<bool> stop_moves{false}, ko_returned{false};
+  std::thread mover([&] {
+    for (std::size_t next = 0; !stop_moves.load();) {
+      if (mc->done.load() < mc->posted.load()) {
+        std::this_thread::yield(); // the last move's done first
+        continue;
+      }
+      const std::vector<int> pids = noted.get();
+      const int pid = pids[next++ % pids.size()];
+      const std::optional<directory_entry> e = a.router().directory().find(pid);
+      int k = -1;
+      for (std::size_t i = 0; e && i < gs.size(); ++i)
+        if (e->group == gs[i]->route())
+          k = static_cast<int>(i);
+      if (k < 0)
+        continue;
+      exec_group *const to = gs[(k + 1) % gs.size()];
+      control_cmd mv;
+      mv.what = control_cmd::kind::move;
+      mv.move = std::make_shared<move_order>();
+      mv.move->to = to;
+      mv.move->to_handle = to->route();
+      mv.move->on_adopt = [mc](int, bool ok) { ++(ok ? mc->adopted : mc->killed); };
+      mv.done = [mc](bool) { ++mc->done; };
+      ++mc->posted;
+      if (!e->group.post_control(pid, std::move(mv)))
+        --mc->posted;
+    }
+  });
+  std::thread watchdog([&] {
+    if (!rt_wait_for([&] { return ko_returned.load() || stop_moves.load(); }, 2 * kRtCeiling)) {
+      std::fprintf(stderr, "KO-4: pool.kill_owner never returned (hung)\n");
+      std::abort();
+    }
+  });
+  struct joiner {
+    std::atomic<bool> &stop;
+    std::thread &a, &b;
+    ~joiner() {
+      stop.store(true);
+      if (a.joinable())
+        a.join();
+      if (b.joinable())
+        b.join();
+    }
+  } join_both{stop_moves, mover, watchdog};
+  const bool moving = serve_until([&] { return mc->posted.load() >= 8; });
+  EXPECT_TRUE(moving) << "the mover posted no move";
+
+  std::size_t placed_at_kill = noted.get().size();
+  bool returned = false;
+  try {
+    pool.kill_owner("ko04");
+    returned = true;
+  } catch (const std::exception &e) {
+    ADD_FAILURE() << "kill_owner threw: " << e.what();
+  }
+  ko_returned.store(true);
+  ASSERT_TRUE(returned);
+  // At its return: nothing of the owner live, no spawn entry waiting, nothing in flight.
+  std::size_t live = pa.sched().live_processes() + pb.sched().live_processes();
+  std::uint64_t spawned = 0;
+  for (exec_group *g : gs) {
+    live += g->sched().live_processes();
+    spawned += g->sched().move_counters().spawned;
+  }
+  EXPECT_EQ(live, 0u) << "a process of the owner was live, or a spawn entry waited";
+  EXPECT_EQ(a.router().owner_gate("ko04")->in_flight(), 0u);
+  stop_moves.store(true);
+  mover.join();
+  watchdog.join();
+
+  // Later: still none live, none created since; each child killed or never created.
+  EXPECT_TRUE(serve_until([&] { return mc->done.load() >= mc->posted.load(); }))
+      << "a move's done never came: " << mc->done.load() << " of " << mc->posted.load();
+  std::uint64_t spawned_after = 0;
+  std::size_t live_after = 0;
+  for (exec_group *g : gs) {
+    live_after += g->sched().live_processes();
+    spawned_after += g->sched().move_counters().spawned;
+  }
+  EXPECT_EQ(live_after, 0u);
+  EXPECT_EQ(spawned_after, spawned) << "a child was created after kill_owner returned";
+  const std::vector<int> kids = noted.get();
+  int killed = 0, never = 0;
+  for (const int c : kids) {
+    std::optional<process_status> status;
+    for (exec_group *g : gs)
+      pool.with_group(*g, [&] {
+        if (const std::optional<process_info> i = g->sched().get_process_info(c))
+          status = i->status;
+      });
+    if (!status)
+      ++never;
+    else if (*status == process_status::killed)
+      ++killed;
+    else
+      ADD_FAILURE() << "child " << c << " is " << to_string(*status) << " after kill_owner";
+  }
+  pool.with_group(*pa.group(), [&] { EXPECT_TRUE(rt_finished(pa.sched(), p1)); });
+  pool.with_group(*pb.group(), [&] { EXPECT_TRUE(rt_finished(pb.sched(), p2)); });
+  std::printf("KO-4: %zu children when kill_owner began, %zu in all (%d killed, %d never created, "
+              "%d refused); moves: %d posted, %d adopted, %d killed at their target\n",
+              placed_at_kill, kids.size(), killed, never, noted.refused_count(), mc->posted.load(),
+              mc->adopted.load(), mc->killed.load());
+  set.reset();
+  EXPECT_EQ(mc->done.load(), mc->posted.load()) << "a move was dropped";
+}
