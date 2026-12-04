@@ -231,6 +231,11 @@ public:
     /// Ariadne gives one token to a document's group and its action groups, whose programs write
     /// one subtree. Null (the default): the group's own rule only. Ignored by an attached group.
     std::shared_ptr<const void> host_family;
+    /// Stage 3 (S3b.0, S3-Q3): a spawn group's set, every group of it in creation order, this one
+    /// included, as their handles (route()). The spawn set fills the vector once all its groups
+    /// are made, before any is pumped, and never changes it after, so S3c's forced-move trigger
+    /// reads it on any thread without the set. Null: not a spawn group.
+    std::shared_ptr<const std::vector<group_ref>> spawn_peers;
     /// Tests: called inside each pump, holding the token (GR-12 throws from it).
     std::function<void(exec_group &)> pump_hook_for_test;
     /// Tests: called in the teardown between closing the lock port and the kills (GL-2).

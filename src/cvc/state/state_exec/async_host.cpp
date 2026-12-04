@@ -985,6 +985,18 @@ void register_async_fn(environment_ptr env, async_host &host, const std::string 
   register_async_natives(env, name, std::move(call), opts.future_variant);
 }
 
+// Stage 3 (S3-Q5): the host read from the context at each call. S3b.0's stubs refuse; S3b.3 (I)
+// builds them.
+void register_async_fn(environment_ptr, intrinsics_context *, std::string, async_marshal,
+                       async_options) {
+  throw std::logic_error("register_async_fn: the per-call form is not built yet (S3b.3)");
+}
+
+void register_async_fn(environment_ptr, intrinsics_context *, std::string, async_work_marshal,
+                       async_options) {
+  throw std::logic_error("register_async_fn: the per-call form is not built yet (S3b.3)");
+}
+
 value_t make_async_future(const std::shared_ptr<async_call> &call) {
   return make_dict(
       {{kFutureKey, value_t(call->channel())}, {kCallKey, detail::make_awaitable_handle(call)}});

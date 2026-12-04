@@ -150,6 +150,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_exec/async_host.h
   ../../inc/cvc/state/state_exec/async_scheduler.h
   ../../inc/cvc/state/state_exec/exec_group.h
+  ../../inc/cvc/state/state_exec/group_scheduler_ref.h
+  ../../inc/cvc/state/state_exec/detail/spawn_targets.h
   ../../inc/cvc/state/state_exec/intrinsics.h
   ../../inc/cvc/state/state_exec/resource_policy.h
   ../../inc/cvc/state/state_exec/stdlib.h
@@ -179,6 +181,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/core/thread_class.h
   ../../inc/cvc/core/thread_support.h
   ../../inc/cvc/core/exec_pool.h
+  ../../inc/cvc/core/spawn_set.h
   ../../inc/cvc/core/cpu_placement.h
   ../../inc/cvc/volume/volmagick.h
   ../../inc/cvc/geometry/geometry_file_io.h
@@ -342,6 +345,7 @@ set(SOURCE_FILES
   core/thread_pool.cpp
   core/thread_class.cpp
   core/exec_pool.cpp
+  core/spawn_set.cpp
   core/cpu_placement.cpp
   processing/bilateral_filter.cpp
   processing/contrast_enhancement.cpp
@@ -444,6 +448,7 @@ set(SOURCE_FILES
   state/state_exec/async_host.cpp
   state/state_exec/async_scheduler.cpp
   state/state_exec/exec_group.cpp
+  state/state_exec/group_scheduler_ref.cpp
   state/state_exec/exec_router.cpp
   state/state_exec/exec_control.cpp
   state/state_exec/intrinsics.cpp

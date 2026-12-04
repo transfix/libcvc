@@ -1753,6 +1753,15 @@ std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
   };
 }
 
+std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
+    environment_ptr base,
+    std::function<void(const environment_ptr &, intrinsics_context &)> after_register,
+    spawn_flags flags) {
+  // S3b.0's stub: as the two-argument form; S3b.2 (I) builds the flags (S3-Q5).
+  (void)flags;
+  return make_spawn_context(std::move(base), std::move(after_register));
+}
+
 namespace detail {
 
 namespace {
