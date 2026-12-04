@@ -49,11 +49,16 @@
 //   shared state (never a group), and touch nothing of the group.
 // - Teardown (~spawn_set, on the host thread, outside a pump of its groups): (1) close the set, so
 //   new spawns raise RuntimeError; (2) wait for the place() calls in flight (counted under the
-//   set's mutex); (3) unregister it from the router; (4) pool.kill_owner(owner), catching and
-//   logging std::logic_error (inside a pump: then the groups' own teardowns kill the children);
-//   (5) unregister the frame groups (frame) or detach them (attached); (6) destroy the groups.
-//   So `~app`'s assertion that no group is alive holds as long as the host destroys its set
-//   before the app.
+//   set's mutex); (3) unregister it from the router; (4) unregister the frame groups (frame) or
+//   detach them (attached); (5) destroy the groups, last made first: each group's teardown kills
+//   and reaps its processes and refuses the spawn entries still queued (placed(pid, false), the
+//   gate left), and no new entry can reach it after (2). So every child of the set is gone when
+//   ~spawn_set returns, and `~app`'s assertion that no group is alive holds as long as the host
+//   destroys its set before the app. The set never kills its owner's processes outside its own
+//   groups (S3b.0b, the lead's: S3-Q3's pool.kill_owner here would kill a moved Ariadne document's
+//   processes in its new placement when its retired set goes at a later drain, S3-Q12): a host
+//   that needs every process of its owner gone calls pool.kill_owner itself first, as Ariadne's
+//   ~Impl does (S3-Q12 step 4).
 // - One set per owner: a second one for the same owner throws std::logic_error (the router's
 //   registration), and owner "" std::invalid_argument.
 
