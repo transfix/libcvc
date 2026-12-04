@@ -3795,25 +3795,47 @@ hardened: nothing here uses groups, and a cross-host restore is not an in-proces
   the target restores it. Today it ships metadata and the target starts `nil` (4.12).
 - **What the codec keeps today.** `encode_process` (the comment on it in `state_value_codec.h`
   has the full list) keeps the evaluator state, the name, identity, chroot, owner, priority,
-  limits, signal handlers, exit values and what the process has used. It leaves out:
+  limits, signal handlers, exit values and what the process has used. Since MC.3-MC.5 it also
+  keeps:
+  - the park (`recv_path`, `recv_seq`, the time left of `recv_deadline` and `wake_time`,
+    `awaiting_frame`). `restore` parks the process again in both schedulers, so a parked
+    `msg-recv` gets the message sent after the restore (or one already waiting on its key), a
+    sleep keeps its time left, and an `(await v)` waits for the restoring scheduler's next frame.
+    The channel is the key the process's own context resolved, whichever context restores it. An
+    await on an async call is not parked again: its call can't resume, and the await raises. Nor is
+    a process parked inside a call that runs as deep-data work (a method `send` calls, `apply`,
+    `map`): its stack is written cut back to that call, which runs again and parks again;
+  - a running signal or watch handler's interrupted program (`saved_stack`, `saved_result`), so
+    the restored process finishes the handler and goes on with it;
+  - watches (handler, path, last value seen), `next_watch_id`, pending watch events and pending
+    signals. The restoring scheduler pins each watch at the process's root: a chrooted one's node
+    at its `root_path` (under the watch root: a chrooted process restored with none is refused),
+    else its watch root. A change made since the snapshot is delivered. The
+    restoring context's `state-unwatch` knows a restored watch only once MC.7 hands restore that
+    context;
+  - user classes: methods are closures already; the constructor and an inherited `init` or
+    `finalize` hold only class dicts, and are written as those dicts and made again;
+  - a `range` generator (where it is, where it ends; held twice, still one). Any other generator
+    refuses the snapshot, naming where it is.
+
+  It leaves out:
   - `on_complete`;
   - the inbox: `process::inbox` is unused, and the messages waiting for the process are the
-    scheduler's `pending_messages_`, keyed by channel;
-  - watches and pending signals;
-  - the park state (`recv_path`, `recv_seq`, `recv_deadline`, `wake_time`, `awaiting_frame`):
-    `restore` makes the process ready, so a parked `msg-recv`, sleep or `(await)` does not wait
-    again;
-  - a running signal or watch handler's saved stack;
-  - generators, which decode as nil;
-  - user classes, whose constructor, methods and default `init` and `finalize` are natives and
-    decode as nil.
+    scheduler's `pending_messages_`, keyed by channel (MC.6 carries a family's).
 
-  A snapshot is one walk (MC.2): the frames, the global scope, the macros, the signal handlers
-  and the exit values share one `__envs__` and one `__spill__` table, so a scope, list or dict
-  they share decodes as one object. A snapshot written before that, with a walk per part, still
-  decodes, with what its parts shared as copies.
-- **The codec gaps close here.** The messages waiting on the process's channels, its watches,
-  pending signals and park state travel with it.
+  A snapshot is one walk (MC.2): the frames, the global scope, the macros, the signal handlers,
+  a handler's interrupted frames, the watches and the exit values share one `__envs__` and one
+  `__spill__` table, so a scope, list or dict they share decodes as one object. A snapshot
+  written before that, with a walk per part, still decodes, with what its parts shared as copies;
+  one written before MC.3 restores ready, with no watches.
+- **Freezing (MC.3a).** `async_scheduler::freeze(pid)` keeps a ready, paused or parked process
+  out of the run queue until `thaw(pid)`. A parked one stays parked, and a wake that falls due
+  meanwhile (a delivery, its timer or timeout, a frame boundary) is applied as it comes, so the
+  first one wins, in order; the process runs only once thawed. `pause` and `resume` keep their
+  meaning, a move refuses a frozen process, and the codec writes it as its status says.
+- **The codec gaps close here.** Its watches, pending signals and park state travel with it
+  (MC.3-MC.5, above), and so do the messages waiting on its channels (a family's in MC.6, a
+  migrated process's in MC.9).
 - **Eligibility:** ready, no async call in flight, no fork family (a subset of Stage 3's rules:
   watches travel, and a codec copy needs no isolation walk). A lock waiter is never moved, since
   `pause` fails on a waiting process.
