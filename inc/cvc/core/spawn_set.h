@@ -39,6 +39,9 @@
 //   spawn_setup says movable (spawn_setup::movable), the child is made movable in its group
 //   (make_movable, group_scheduler_ref.h): its context's sched becomes a forwarder that follows
 //   it, and execute_options::rebind repoints it, its host and its tracker at an adopting group.
+//   The setup's `spawned(pid)` is called on the target group's thread once the child exists (the
+//   entry's placed(pid, true)), never for a refused entry: a host that records children where
+//   they run (Ariadne's spawn_child) then writes that group's record from its own thread only.
 // - The ended ring: each child's execute_options::on_end records its row (status, name, owner,
 //   parent, steps) in a ring of the last 1024 ended children, read by ended() (`inspect` of an
 //   ended child). on_end and the entry's placed run on the thread that ends or refuses the child,
