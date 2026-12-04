@@ -8,6 +8,7 @@
 #include <cvc/state/state_exec/exec_router.h>
 #include <iterator>
 #include <mutex>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -80,12 +81,97 @@ std::size_t exec_directory::size() const {
   return n;
 }
 
+void exec_directory::move(int pid, const group_ref &to) {
+  // Stage 3 (S3-Q7): inside the target's post_process, under its ingress mutex; the shard's mutex
+  // is still a leaf. The source's handle the entry held is let go after the lock.
+  group_ref old;
+  {
+    shard &s = shards_[shard_of(pid)];
+    std::lock_guard<std::mutex> lock(s.mu);
+    const auto it = s.entries.find(pid);
+    assert(it != s.entries.end() && "exec_directory: move of a pid not in the directory");
+    if (it == s.entries.end())
+      return;
+    old = std::exchange(it->second.group, to);
+  }
+}
+
+// --- Stage 3 (S3a.0; S3-Q3, S3-Q10): owner gates and the spawn-target registry ---
+
+std::shared_ptr<detail::owner_gate> exec_router::owner_gate(const std::string &owner) {
+  std::lock_guard<std::mutex> lock(stage3_mu_);
+  std::weak_ptr<detail::owner_gate> &slot = gates_[owner];
+  if (std::shared_ptr<detail::owner_gate> g = slot.lock())
+    return g;
+  auto g = std::make_shared<detail::owner_gate>();
+  slot = g;
+  // Gates nothing holds any more go each time the map reaches a power of two (from 64 on), so
+  // pruning costs O(1) a gate made.
+  if (const std::size_t n = gates_.size(); n >= 64 && (n & (n - 1)) == 0)
+    for (auto it = gates_.begin(); it != gates_.end();)
+      it = it->second.expired() ? gates_.erase(it) : std::next(it);
+  return g;
+}
+
+void exec_router::register_spawn_targets(const std::string &owner,
+                                         std::shared_ptr<detail::spawn_targets> targets) {
+  if (owner.empty())
+    throw std::invalid_argument("register_spawn_targets: owner \"\" has no spawn set");
+  if (!targets)
+    throw std::invalid_argument("register_spawn_targets: no spawn set");
+  std::lock_guard<std::mutex> lock(stage3_mu_);
+  if (!spawn_targets_.emplace(owner, std::move(targets)).second)
+    throw std::logic_error("register_spawn_targets: owner \"" + owner +
+                           "\" already has a spawn set");
+}
+
+void exec_router::unregister_spawn_targets(const std::string &owner) {
+  std::shared_ptr<detail::spawn_targets> gone; // released after the lock
+  std::lock_guard<std::mutex> lock(stage3_mu_);
+  if (const auto it = spawn_targets_.find(owner); it != spawn_targets_.end()) {
+    gone = std::move(it->second);
+    spawn_targets_.erase(it);
+  }
+}
+
+std::shared_ptr<detail::spawn_targets>
+exec_router::spawn_targets_of(const std::string &owner) const {
+  if (owner.empty())
+    return nullptr;
+  std::lock_guard<std::mutex> lock(stage3_mu_);
+  const auto it = spawn_targets_.find(owner);
+  return it == spawn_targets_.end() ? nullptr : it->second;
+}
+
 // --- The router's control entry points (S2b.5) and info (S2b.3) ---
+
+namespace {
+
+// Post `cmd` to the group the directory names for `pid`. Stage 3 (R3a F3): a group that moved the
+// pid on and then closed its handle refuses it, its moved-to map out of reach; the directory, read
+// again, names where the pid went (it moved inside the target's post). A few rounds at most: each
+// is taken only when the directory changed.
+bool post_to_directory(const exec_directory &dir, int pid, control_cmd &cmd) {
+  std::optional<directory_entry> e = dir.find(pid);
+  for (int round = 0; e && round < 4; ++round) {
+    bool taken = false;
+    if (e->group.post_control_ref(pid, cmd, &taken))
+      return true;
+    if (taken)
+      return false; // queued at a scheduler being destroyed, which refuses it (its done told)
+    std::optional<directory_entry> again = dir.find(pid);
+    if (!again || again->group == e->group)
+      return false;
+    e = std::move(again);
+  }
+  return false;
+}
+
+} // namespace
 
 bool exec_router::post_control(int pid, control_cmd cmd) {
   // The directory's mutex is a leaf: the entry is copied out before anything is posted.
-  const std::optional<directory_entry> e = directory_.find(pid);
-  return e && e->group.post_control(pid, std::move(cmd));
+  return post_to_directory(directory_, pid, cmd);
 }
 
 std::optional<published_process> exec_router::info(int pid) const {
@@ -117,11 +203,15 @@ bool async_scheduler::control_as(const std::string &caller_owner, int pid, contr
   if (caller_owner.empty() || !router_)
     return false;
   const std::optional<directory_entry> e = router_->directory().find(pid);
-  if (!e || e->owner != caller_owner || e->group == route_self_)
+  if (!e || e->owner != caller_owner)
     return false;
   control_cmd cmd;
   cmd.what = what;
-  return e->group.post_control(pid, std::move(cmd));
+  // Stage 3 (R3-mid C-3): the directory names this group for a pid its table lacks while the pid
+  // is on its way in (an adopt or a spawn entry queued here): the command queues behind it.
+  if (e->group == route_self_)
+    return post_control(pid, std::move(cmd));
+  return post_to_directory(router_->directory(), pid, cmd);
 }
 
 // --- async_scheduler: published info (S2b.3; S2-Q9) ---
@@ -173,6 +263,41 @@ bool holds_moved(const detail::process_table &procs, const std::vector<published
 }
 } // namespace
 
+published_process async_scheduler::make_row(const process &p, clock::time_point now) const {
+  published_process r;
+  r.pid = p.pid;
+  r.name = p.name;
+  r.owner = p.owner;
+  r.uid = p.uid;
+  r.scope = process_scope(p.root_path, p.owner_root);
+  r.parent_pid = p.parent_pid;
+  r.status = p.status;
+  r.base_priority = p.priority;
+  // As get-priority and inspect report it: under round_robin the base (design 7.1).
+  r.effective_priority =
+      policy_ == scheduling_policy::round_robin ? p.priority : p.effective_priority();
+  r.floor = detail::floor_of(p);
+  if (holds_locks(p))
+    for (const detail::mhold &h : p.locks->holds)
+      for (const detail::lock_node *n : h.keys)
+        r.locks_held.push_back("/" + n->key);
+  // process_info::waiting_on, as make_info reads it.
+  if (p.status == process_status::waiting) {
+    if (p.lock_waiting)
+      r.waits_on = "lock /" + detail::lock_home::waiting_key(p);
+    else if (p.recv_path)
+      r.waits_on = "msg " + *p.recv_path;
+    else if (p.wake_time)
+      r.waits_on = "sleep";
+    else if (p.awaiting_frame)
+      r.waits_on = "frame";
+  }
+  r.steps = p.step_count();
+  r.run_seconds = p.elapsed_time(now);
+  r.memory = mem_tracker_.current_bytes(p.pid);
+  return r;
+}
+
 void async_scheduler::publish_info() {
   if (!router_)
     return;
@@ -203,40 +328,9 @@ void async_scheduler::publish_info() {
       rows.reserve(procs_.size());
       int live = 0;
       for (const auto &[pid, pp] : procs_.all()) {
-        const process &p = *pp;
-        if (!is_finished(p.status))
+        if (!is_finished(pp->status))
           ++live;
-        published_process &r = rows.emplace_back();
-        r.pid = p.pid;
-        r.name = p.name;
-        r.owner = p.owner;
-        r.uid = p.uid;
-        r.scope = process_scope(p.root_path, p.owner_root);
-        r.parent_pid = p.parent_pid;
-        r.status = p.status;
-        r.base_priority = p.priority;
-        // As get-priority and inspect report it: under round_robin the base (design 7.1).
-        r.effective_priority =
-            policy_ == scheduling_policy::round_robin ? p.priority : p.effective_priority();
-        r.floor = detail::floor_of(p);
-        if (holds_locks(p))
-          for (const detail::mhold &h : p.locks->holds)
-            for (const detail::lock_node *n : h.keys)
-              r.locks_held.push_back("/" + n->key);
-        // process_info::waiting_on, as make_info reads it.
-        if (p.status == process_status::waiting) {
-          if (p.lock_waiting)
-            r.waits_on = "lock /" + detail::lock_home::waiting_key(p);
-          else if (p.recv_path)
-            r.waits_on = "msg " + *p.recv_path;
-          else if (p.wake_time)
-            r.waits_on = "sleep";
-          else if (p.awaiting_frame)
-            r.waits_on = "frame";
-        }
-        r.steps = p.step_count();
-        r.run_seconds = p.elapsed_time(now);
-        r.memory = mem_tracker_.current_bytes(p.pid);
+        rows.push_back(make_row(*pp, now));
       }
       std::sort(
           rows.begin(), rows.end(),
@@ -244,6 +338,12 @@ void async_scheduler::publish_info() {
       {
         std::lock_guard<std::mutex> lock(pub_mu_);
         pub_rows_.swap(rows); // the old rows go outside the lock
+        // Stage 3 (R3-mid S-3): an arriving process's row goes once these rows have it.
+        if (pub_arriving_count_.load(std::memory_order_relaxed) != 0) {
+          for (auto it = pub_arriving_.begin(); it != pub_arriving_.end();)
+            it = row_of(pub_rows_, it->first) ? pub_arriving_.erase(it) : std::next(it);
+          pub_arriving_count_.store(pub_arriving_.size(), std::memory_order_relaxed);
+        }
       }
       pub_generation_ = generation;
       pub_refreshed_ = now;
@@ -286,14 +386,40 @@ async_scheduler::published_summary async_scheduler::published() const noexcept {
 
 std::optional<published_process> async_scheduler::published_info(int pid) const {
   std::lock_guard<std::mutex> lock(pub_mu_);
+  // Stage 3 (R3-mid S-3): a process a move posted here, until this scheduler publishes it. First:
+  // a row left from an earlier stay here (this group idle since it moved away) is older (R3a).
+  if (pub_arriving_count_.load(std::memory_order_relaxed) != 0)
+    if (const auto it = pub_arriving_.find(pid); it != pub_arriving_.end())
+      return it->second;
   if (const published_process *r = row_of(pub_rows_, pid))
     return *r;
   return std::nullopt;
 }
 
+void async_scheduler::drop_arriving(int pid) noexcept {
+  if (pub_arriving_count_.load(std::memory_order_relaxed) == 0)
+    return;
+  std::lock_guard<std::mutex> lock(pub_mu_);
+  pub_arriving_.erase(pid);
+  pub_arriving_count_.store(pub_arriving_.size(), std::memory_order_relaxed);
+}
+
 std::vector<published_process> async_scheduler::published_rows() const {
   std::lock_guard<std::mutex> lock(pub_mu_);
-  return pub_rows_;
+  if (pub_arriving_count_.load(std::memory_order_relaxed) == 0)
+    return pub_rows_;
+  // Stage 3 (R3b-2): with the processes a move posted here, as published_info has them, in pid
+  // order (an arriving row in place of one left from an earlier stay).
+  std::vector<published_process> rows = pub_rows_;
+  for (const auto &[pid, row] : pub_arriving_) {
+    const auto at = std::lower_bound(rows.begin(), rows.end(), pid,
+                                     [](const published_process &r, int k) { return r.pid < k; });
+    if (at != rows.end() && at->pid == pid)
+      *at = row;
+    else
+      rows.insert(at, row);
+  }
+  return rows;
 }
 
 } // namespace cvc::state_exec

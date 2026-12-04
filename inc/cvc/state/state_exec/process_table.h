@@ -81,6 +81,17 @@ public:
   const process_ptr &insert(process_ptr p);
   /// Drop an ended process. False (nothing done) for an unknown pid or a live one.
   bool erase(int pid);
+  /// Stage 3 (S3-Q6): take a live process out of every index and the map, its slot released, as
+  /// a move's detach does: null for an unknown pid or an ended one. The generation moves. The
+  /// caller made sure it is in no wait (ready or paused, not running, current or in a run).
+  process_ptr detach(int pid);
+  /// Stage 3 (S3-Q6): add `p`, a pid no live process here has, at its pid's place among the live
+  /// slots (binary search), renumbering the later slots and the last-picked slot and rebuilding the
+  /// Fenwick trees, so the run queue stays in pid order whatever pid it brings (a spawn entry's
+  /// drawn pid, an adopted process). O(n). With `rr_index` given (the scheduler's round-robin
+  /// index), it moves past the insert point, so the next pick is the one it would have been.
+  /// Its table entry starts afresh, as insert's does.
+  const process_ptr &insert_ordered(process_ptr p, int *rr_index = nullptr);
 
   /// Bring the indexes in line with `p`'s status, priority, wake_time, recv_path,
   /// recv_deadline, awaiting_frame and watch_handlers. Call it after changing any of them.
@@ -110,6 +121,8 @@ public:
     run_level_ = no_run;
   }
   bool preempted() const noexcept { return preempted_; }
+  /// Stage 3: the process a run is running (begin_run), or null (a move refuses it, S3-Q7).
+  const process *runner() const noexcept { return runner_; }
 
   std::size_t runnable_count() const { return queued_; }
   /// Stage 2 (S2a, S2-Q4, S2-Q13): the best (lowest) effective priority among the ready and
@@ -191,10 +204,15 @@ private:
   level *level_for(int key, bool create);
   level *first_nonempty();
   std::uint32_t kth(const level &l, std::uint32_t k) const;
+  // The queued processes of `l` in the slots before `slot` (Stage 3: insert_ordered's rr shift).
+  std::uint32_t rank(const level &l, std::uint32_t slot) const;
   void fen_add(level &l, std::uint32_t slot, std::int32_t delta);
   void assign_slot(process &p, const process_ptr *pp);
   void release_slot(process &p);
-  void regrow();
+  // With `add` (insert_ordered's newcomer), it goes in at its pid's place, and no level goes.
+  void regrow(const process_ptr *add = nullptr);
+  // The tree size regrow gives `live` slots.
+  static std::uint32_t cap_for(std::uint32_t live);
   void enqueue(process &p, int key);
   void dequeue(process &p);
   void add_receiver(process &p);

@@ -20,6 +20,7 @@
   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
+#include <algorithm>
 #include <cmath>
 #include <cvc/lsys/rng.h>
 #include <cvc/world/heightfield.h>
@@ -52,11 +53,22 @@ double vnoise(std::uint64_t seed, double x, double y) {
   return a + (b - a) * ty;
 }
 
-double fbm(std::uint64_t seed, double x, double y, int octaves, double lac, double gain) {
-  double sum = 0, amp = 1, norm = 0, fx = x, fy = y;
+// `min_cycles`: the octaves under this many cycles per unit of x and y (the base wavelength over
+// the shortest kept) are left out, those up to twice it faded in (smoothstep); the norm keeps
+// every octave's weight. 0: every octave.
+double fbm(std::uint64_t seed, double x, double y, int octaves, double lac, double gain,
+           double max_freq = 0.0) {
+  double sum = 0, amp = 1, norm = 0, fx = x, fy = y, freq = 1.0;
   for (int o = 0; o < octaves; ++o) {
-    sum += amp * vnoise(seed + 0x9E37u * (unsigned)o, fx, fy);
+    double keep = 1.0;
+    if (max_freq > 0.0) { // 1 at or under max_freq / 2, 0 at or over max_freq
+      const double u = std::clamp(2.0 - 2.0 * freq / max_freq, 0.0, 1.0);
+      keep = u * u * (3.0 - 2.0 * u);
+    }
+    if (keep > 0.0)
+      sum += keep * amp * vnoise(seed + 0x9E37u * (unsigned)o, fx, fy);
     norm += amp;
+    freq *= lac;
     amp *= gain;
     fx *= lac;
     fy *= lac;
@@ -74,7 +86,12 @@ double heightfield::sample(double x, double y) const {
     wy += p_.warp_m * vnoise(p_.seed ^ 0x2222u, sxx + 5.2, syy + 1.3);
   }
   const double s = p_.base_wavelength_m > 0 ? 1.0 / p_.base_wavelength_m : 1.0;
-  const double f = fbm(p_.seed, wx * s, wy * s, p_.octaves, p_.lacunarity, p_.gain); // [-1,1]
+  // The shortest kept relief as a frequency in units of the base wavelength (0: every octave).
+  const double max_freq = p_.min_wavelength_m > 0.0 && p_.base_wavelength_m > 0.0
+                              ? p_.base_wavelength_m / p_.min_wavelength_m
+                              : 0.0;
+  const double f =
+      fbm(p_.seed, wx * s, wy * s, p_.octaves, p_.lacunarity, p_.gain, max_freq); // [-1,1]
 
   if (p_.island) {
     double r2 = x * x + y * y;

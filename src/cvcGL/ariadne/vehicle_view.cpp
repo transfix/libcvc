@@ -42,6 +42,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -143,6 +144,9 @@ struct parted_model {
   cvc::geometry chassis, wheel, wheel_reflected;
   cvc::image chassis_texture, wheel_texture;
   ari::vehicle_rig rig;
+  // How far each hub (in the rig's order) may rise from its rest before its tyre meets the chassis
+  // over it (its arch), in the model's units; infinite with nothing over it.
+  std::vector<double> room;
 };
 
 } // namespace
@@ -608,6 +612,21 @@ std::shared_ptr<const parted_model> parted(cvc::app &app, vehicle_model_cache &c
       rig.radius = 0.5 * std::max(hi[0] - lo[0], hi[2] - lo[2]);
     if (!(rig.radius > 0.0))
       throw std::runtime_error("its wheel has no size");
+    // Each wheel's room under its arch: the least rise that puts a chassis vertex over its tyre
+    // (within its width, ahead or behind its hub by less than its radius) on the tyre, a vertex
+    // nearer the hub than 0.8 of the radius taken for the hub's own parts left in the chassis.
+    const double half_width = 0.5 * (hi[1] - lo[1]), r = rig.radius;
+    for (const std::array<double, 3> &h : rig.hubs) {
+      double room = std::numeric_limits<double>::infinity();
+      for (const auto &v : out->chassis.const_points()) {
+        const double dx = v[0] - h[0], dz = v[2] - h[2];
+        if (dz <= 0.0 || std::abs(dx) >= r || std::abs(v[1] - h[1]) > half_width ||
+            std::hypot(dx, dz) < 0.8 * r)
+          continue;
+        room = std::min(room, dz - std::sqrt(r * r - dx * dx));
+      }
+      out->room.push_back(std::max(0.0, room));
+    }
     if (rig.mirror == "reflect") { // mirrored across its xz plane, its triangles wound again
       cvc::geometry r = out->wheel;
       for (auto &v : r.points())
@@ -718,6 +737,8 @@ bool attach_parts(cvc::app &app, vehicle_model_cache &cache, GraphicsNode &group
     d.x = h[0];
     d.y = h[1];
     d.rest_z = h[2];
+    if (k < m->room.size()) // its arch, at the chassis's scale
+      d.max_z = h[2] + m->room[k] * f.scale[2];
     d.steers = k < m->rig.steers.size() && m->rig.steers[k];
     const std::array<double, 16> rest = wheel_matrix(d.x, d.y, d.rest_z, 0.0, 0.0);
     hub->setPoseMatrix(rest.data());
@@ -897,8 +918,10 @@ parted_wheel_poses(const std::vector<drawn_wheel> &wheels,
   for (const drawn_wheel &d : wheels) {
     const ari::entity_wheel *m = nearest(d, false);
     const ari::entity_wheel *s = d.steers ? nearest(d, true) : nullptr;
-    out.push_back(
-        wheel_matrix(d.x, d.y, m ? m->z : d.rest_z, s ? s->steer : 0.0, m ? m->spin : 0.0));
+    // Never above its arch: a suspension that travels further than the model's wheel well
+    // leaves room for stops at the arch rather than showing through the body.
+    out.push_back(wheel_matrix(d.x, d.y, std::min(m ? m->z : d.rest_z, d.max_z), s ? s->steer : 0.0,
+                               m ? m->spin : 0.0));
   }
   return out;
 }
@@ -1367,12 +1390,13 @@ void sync_vehicle_markers(RealizedScene &r, std::vector<std::string> *warnings) 
     }
     const cvc::physics::vehicle_desc desc = ari::vehicle_desc_of(*a, e.spec.mass, e.spec.max_speed);
     const vehicle_shape shape = shape_of(desc);
-    // A fitted model's base, below its chassis. A plant's chassis rides on the grid's ground, so
-    // the base is that ground's depth under it. A `pose` entity's is wherever its poses put it, on
-    // the terrain of whatever placed it, which the grid may not match (flat, or coarser), and the
-    // view is rebuilt whenever an entity comes or goes: its model hangs its stand height below its
+    // A fitted model's base, below its chassis: fixed to the chassis, as a body is to its frame,
+    // where the vehicle's wheels put the ground at rest (ride_height: on Jolt, its springs settled
+    // under its weight). Not the ground under it when the view is made: a view made on a crest or
+    // mid-bounce would hang the body too low or high on its wheels for as long as it lasts. A
+    // `pose` entity's is wherever its poses put it: its model hangs its stand height below its
     // chassis, where it stands when a pose gives no z.
-    const double base_z = e.posed ? -ari::stand_height(desc) : e.ground_z - e.z;
+    const double base_z = e.posed ? -ari::stand_height(desc) : -ari::ride_height(desc, e.plant);
     ari::Scene one;
     one.nodes.push_back(
         vehicle_scene_node(id, a->look, shape, e.spec.color.data(), e.spec.color2.data()));

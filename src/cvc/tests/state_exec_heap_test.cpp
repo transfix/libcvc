@@ -847,3 +847,743 @@ TEST(HeapBudgetTest, ACallChainThatNeverEndsRunsOutOfMemory) {
     }
   }
 }
+
+// --- S3a (H): the isolation walk ---------------------------------------------------------------
+// The walk's mechanics (S3-Q2), on processes built by hand and one a scheduler parked: each
+// verdict and kind, the path text, reach mode's outsider, the census and take/retrack, the cap.
+// The plan's WK-1..WK-10 are in state_exec_moves_test.cpp.
+
+#include "../state/state_exec/closure_natives.h"
+
+#include <cvc/state/state_exec/detail/lock_home.h>
+#include <cvc/state/state_exec/generator.h>
+#include <functional>
+
+namespace {
+
+using verdict = isolation_report::verdict;
+
+// A frozen base, as a group's: the default environment, frozen.
+environment_ptr frozen_base() {
+  auto base = builtins::make_default_environment();
+  base->frozen = true;
+  return base;
+}
+
+// A process `pid` whose global env, over `base`, has `bindings`, and only it holds that env.
+process_ptr walk_proc(int pid, const environment_ptr &base,
+                      std::vector<std::pair<std::string, value_t>> bindings = {}) {
+  auto p = make_process();
+  p->pid = pid;
+  auto env = environment::extend(base);
+  for (auto &[name, v] : bindings)
+    env->set(name, std::move(v));
+  p->state.global_env = std::move(env);
+  return p;
+}
+
+isolation_report walk_one(const process &p, const isolation_options &opts = {},
+                          isolation_census *out = nullptr) {
+  const process *members[] = {&p};
+  return check_isolated(members, opts, out);
+}
+
+isolation_options reach_mode(std::span<const process *const> outsiders = {},
+                             std::span<const value_t> outsider_values = {}) {
+  isolation_options o;
+  o.how = isolation_options::mode::reach;
+  o.outsiders = outsiders;
+  o.outsider_values = outsider_values;
+  return o;
+}
+
+// A settled call whose owner is `owner` (a threaded call's), or none (an inline one's). As an
+// async_call does, it keeps its outcome and gives every await that same value.
+class owned_awaitable final : public detail::awaitable {
+public:
+  explicit owned_awaitable(const async_scheduler *owner, value_t outcome = {})
+      : owner_(owner), outcome_(std::move(outcome)) {}
+  const std::string &function_name() const override { return name_; }
+  const async_scheduler *owner() const noexcept override { return owner_; }
+  bool finished() const override { return true; }
+  bool wait(std::optional<double>) override { return true; }
+  value_t outcome() override { return outcome_; }
+
+private:
+  const async_scheduler *owner_;
+  value_t outcome_;
+  std::string name_ = "call";
+};
+
+// A future (as make_async_future makes one) of the call `handle` holds.
+value_t future_dict(value_t handle) {
+  return make_dict({{"__future__", value_t(std::string("c"))}, {"__call__", std::move(handle)}});
+}
+
+value_t future_of(const async_scheduler *owner) {
+  return future_dict(detail::make_awaitable_handle(std::make_shared<owned_awaitable>(owner)));
+}
+
+} // namespace
+
+TEST(IsolationWalkTest, APrivateHeapIsIsolated) {
+  // A program's own heap over a frozen base: lists, a dict, a closure bound in the scope it
+  // captured (a cycle), a generator, an exception instance (its built-in class skipped). Nothing
+  // outside the process holds any of it, in either mode, and the census keeps what was walked.
+  const environment_ptr base = frozen_base();
+  auto env = environment::extend(base);
+  // What the script captures is tracked in a registry that outlives the evaluator (gone before
+  // the walk, so it holds nothing the walk would count), and that collects the script's cycles
+  // once the process is gone, so nothing outlives the case (LeakSanitizer).
+  cycle_registry_ptr registry = make_cycle_registry();
+  {
+    stackless_evaluator ev(env);
+    ev.set_cycle_registry(registry.get());
+    ev.evaluate_script("(begin (set acc (list 1 2 (list 3))) (defun f (x) (+ x 1)) (set d (dict)) "
+                       "(set-attr d \"k\" acc) (set g (generator (lambda () (yield acc)))) "
+                       "(set e (ValueError \"no\")) (defclass P (init (self) self)) (set o (P)))",
+                       env);
+  }
+  auto p = make_process();
+  p->pid = 12;
+  p->state.global_env = std::move(env);
+  isolation_census census;
+  const isolation_report r = walk_one(*p, {}, &census);
+  EXPECT_TRUE(r) << r.message();
+  EXPECT_EQ(r.message(), "");
+  EXPECT_GT(r.nodes, 8u);
+  EXPECT_EQ(census.size(), r.nodes);
+  const isolation_report reach = walk_one(*p, reach_mode());
+  EXPECT_TRUE(reach) << reach.message();
+  const std::weak_ptr<environment> scope = p->state.global_env;
+  p.reset(); // the scope's only holder: what is left is the script's cycles
+  EXPECT_GT(collect_cycles(*registry).freed, 0u);
+  EXPECT_TRUE(scope.expired()) << "the script's scope outlived its cycles' collection";
+}
+
+TEST(IsolationWalkTest, ASharedListIsNamedByItsPath) {
+  // Another process holds a list this one keeps at acc[3]: counts refuses it as shared, naming
+  // where the member holds it; reach names the outsider too. No census is kept from a refusal.
+  const environment_ptr base = frozen_base();
+  list_ptr shared = int_list(4);
+  auto p = walk_proc(12, base, {{"acc", make_list({1, 2, 3, value_t{shared}})}});
+  auto q = walk_proc(7, base, {{"mine", value_t{shared}}});
+  shared.reset();
+  isolation_census census;
+  const isolation_report r = walk_one(*p, {}, &census);
+  EXPECT_EQ(r.what, verdict::shared);
+  EXPECT_STREQ(r.kind, "list");
+  EXPECT_EQ(r.pid, 12);
+  EXPECT_EQ(r.outsider, -1);
+  EXPECT_EQ(r.path, "global_env.acc[3]");
+  EXPECT_EQ(r.message(), "move: pid 12 shares a list (global_env.acc[3])");
+  EXPECT_EQ(census.size(), 0u);
+  const process *outsiders[] = {q.get()};
+  const isolation_report reach = walk_one(*p, reach_mode(outsiders));
+  EXPECT_EQ(reach.what, verdict::shared);
+  EXPECT_STREQ(reach.kind, "list");
+  EXPECT_EQ(reach.pid, 12);
+  EXPECT_EQ(reach.outsider, 7);
+  EXPECT_EQ(reach.path, "global_env.acc[3]");
+  EXPECT_EQ(reach.message(), "move: pid 12 shares a list with pid 7 (global_env.acc[3])");
+}
+
+TEST(IsolationWalkTest, EachRootIsWalkedAndNamed) {
+  // A list the test holds too, put in one root at a time: shared, and the path names that root,
+  // the ones process_edges leaves out (exit_exception, uncaught, converted, a script's forms)
+  // included. Given as an extra root (the test's hold counted as the member's), it is isolated.
+  const environment_ptr base = frozen_base();
+  const value_t v{int_list(2)};
+  struct root_case {
+    std::string path;
+    std::function<void(process &)> put;
+  };
+  const auto frame_with = [&](const char *field) {
+    eval_frame fr;
+    if (std::string(field) == "env") {
+      fr.env = environment::extend(base);
+      fr.env->set("x", v);
+    } else if (std::string(field) == "results") {
+      fr.results = {value_t(1), v};
+    } else {
+      fr.extra_lists = {{value_t(1)}, {value_t(2), v}};
+    }
+    return fr;
+  };
+  const std::vector<root_case> cases = {
+      {"global_env.d.k", [&](process &p) { p.state.global_env->set("d", make_dict({{"k", v}})); }},
+      {"frame 0 env.x", [&](process &p) { p.state.stack.push_back(frame_with("env")); }},
+      {"frame 1 results[1]",
+       [&](process &p) {
+         p.state.stack.emplace_back();
+         p.state.stack.push_back(frame_with("results"));
+       }},
+      {"frame 0 extra_lists[1][1]",
+       [&](process &p) { p.state.stack.push_back(frame_with("extra_lists")); }},
+      {"result", [&](process &p) { p.state.result = v; }},
+      {"root_expr[1]", [&](process &p) { p.state.root_expr = make_list({value_t(1), v}); }},
+      {"macro 'm'", [&](process &p) { p.state.user_macros["m"] = {{}, v}; }},
+      {"inbox[1].payload",
+       [&](process &p) {
+         p.inbox.push(make_dict({{"payload", value_t(1)}}));
+         p.inbox.push(make_dict({{"payload", v}}));
+       }},
+      {"exit_code", [&](process &p) { p.exit_code = v; }},
+      {"signal handler 'usr1'", [&](process &p) { p.signal_handlers["usr1"] = v; }},
+      {"saved frame 0 env.x", [&](process &p) { p.saved_stack.push_back(frame_with("env")); }},
+      {"saved_result", [&](process &p) { p.saved_result = v; }},
+      {"watch handler 3", [&](process &p) { p.watch_handlers[3].handler = v; }},
+      {"exit_exception", [&](process &p) { p.exit_exception = v; }},
+      {"uncaught", [&](process &p) { p.state.uncaught = v; }},
+      {"converted", [&](process &p) { p.state.converted = v; }},
+      {"reading[0]",
+       [&](process &p) {
+         p.state.reading = std::make_shared<script_reader>("(1 2)", parse_options{});
+         p.state.reading->forms().push_back(v);
+       }},
+      {"global_env.f.(env).x",
+       [&](process &p) {
+         auto scope = environment::extend(p.state.global_env);
+         scope->set("x", v);
+         auto c = std::make_shared<closure>();
+         c->env_snapshot = std::move(scope);
+         p.state.global_env->set("f", value_t{c});
+       }},
+      {"global_env.f.(body)[0][1]",
+       [&](process &p) {
+         auto c = std::make_shared<closure>();
+         c->body = {make_list({value_t(symbol{"car"}), v})};
+         p.state.global_env->set("f", value_t{c});
+       }},
+      {"global_env.g.(state) converted",
+       [&](process &p) {
+         auto g = std::make_shared<generator>(p.state.global_env);
+         g->state.converted = v;
+         p.state.global_env->set("g", value_t{g});
+       }},
+      {"global_env.g.(state) frame 0 env.x",
+       [&](process &p) {
+         auto g = std::make_shared<generator>(p.state.global_env);
+         g->state.stack.push_back(frame_with("env"));
+         p.state.global_env->set("g", value_t{g});
+       }},
+  };
+  for (const root_case &c : cases) {
+    SCOPED_TRACE(c.path);
+    auto p = walk_proc(5, base);
+    c.put(*p);
+    const isolation_report r = walk_one(*p);
+    EXPECT_EQ(r.what, verdict::shared) << r.message();
+    EXPECT_STREQ(r.kind, "list");
+    EXPECT_EQ(r.pid, 5);
+    EXPECT_EQ(r.path, c.path);
+    isolation_options counted;
+    counted.extra_roots = std::span<const value_t>(&v, 1);
+    const isolation_report as_root = walk_one(*p, counted);
+    EXPECT_TRUE(as_root) << as_root.message();
+    // The closure and generator cases close a cycle through the global env, which would outlive
+    // the process and hold `v` for the next case (a leaked cycle: the walk refuses, rightly).
+    p->state.global_env->bindings.clear();
+  }
+}
+
+TEST(IsolationWalkTest, AScopeAboveTheGlobalOne) {
+  // Two processes over one unfrozen scope (an unfrozen spawn base): the scope is shared, named as
+  // the global env's outer. Frozen, the walk never enters it. A value only an extra root reaches
+  // is named by it, with no member's pid.
+  auto mid = environment::extend(frozen_base());
+  mid->set("lib", make_list({1}));
+  auto p = walk_proc(3, mid);
+  auto q = walk_proc(4, mid);
+  const isolation_report r = walk_one(*p);
+  EXPECT_EQ(r.what, verdict::shared);
+  EXPECT_STREQ(r.kind, "env");
+  EXPECT_EQ(r.pid, 3);
+  EXPECT_EQ(r.path, "global_env.(outer)");
+  EXPECT_EQ(r.message(), "move: pid 3 shares an env (global_env.(outer))");
+  mid->frozen = true;
+  EXPECT_TRUE(walk_one(*p));
+
+  const list_ptr keep = int_list(2);
+  const value_t extra[] = {value_t(1), make_dict({{"payload", value_t{keep}}})};
+  isolation_options o;
+  o.extra_roots = extra;
+  const isolation_report by_extra = walk_one(*q, o);
+  EXPECT_EQ(by_extra.what, verdict::shared);
+  EXPECT_EQ(by_extra.pid, -1);
+  EXPECT_EQ(by_extra.path, "extra_roots[1].payload");
+  EXPECT_EQ(by_extra.message(), "move: the members share a list (extra_roots[1].payload)");
+}
+
+TEST(IsolationWalkTest, ReachNamesTheOutsiderAndNotOtherHolders) {
+  // reach asks whether another process reaches what the members reach: a host's hold doesn't
+  // refuse (counts does), an outsider process does and is named, a value held for another key
+  // (outsider_values) does with no pid, and a member listed among the outsiders is not one.
+  const environment_ptr base = frozen_base();
+  list_ptr shared = int_list(3);
+  auto p = walk_proc(12, base, {{"a", value_t{shared}}});
+  auto q = walk_proc(7, base, {{"b", make_list({value_t{shared}})}});
+  auto other = walk_proc(8, base, {{"c", make_list({1})}});
+  const process *bystander[] = {other.get()};
+  EXPECT_EQ(walk_one(*p).what, verdict::shared); // the test holds it: counts refuses
+  EXPECT_TRUE(walk_one(*p, reach_mode(bystander)));
+  const process *both[] = {other.get(), q.get()};
+  const isolation_report r = walk_one(*p, reach_mode(both));
+  EXPECT_EQ(r.what, verdict::shared);
+  EXPECT_STREQ(r.kind, "list");
+  EXPECT_EQ(r.pid, 12);
+  EXPECT_EQ(r.outsider, 7);
+  EXPECT_EQ(r.path, "global_env.a");
+  const value_t pending[] = {make_dict({{"payload", value_t{shared}}})};
+  const isolation_report by_value = walk_one(*p, reach_mode(bystander, pending));
+  EXPECT_EQ(by_value.what, verdict::shared);
+  EXPECT_EQ(by_value.outsider, -1);
+  EXPECT_EQ(by_value.pid, 12);
+  const process *self[] = {p.get()};
+  EXPECT_TRUE(walk_one(*p, reach_mode(self)));
+}
+
+TEST(IsolationWalkTest, MembersAreTakenTogether) {
+  // Two processes sharing a list nothing else holds: isolated as a set, in both modes; either one
+  // alone shares it. A member given twice is counted once.
+  const environment_ptr base = frozen_base();
+  list_ptr shared = int_list(3);
+  auto p = walk_proc(1, base, {{"a", value_t{shared}}});
+  auto q = walk_proc(2, base, {{"b", value_t{shared}}});
+  shared.reset();
+  const process *family[] = {p.get(), q.get()};
+  EXPECT_TRUE(check_isolated(family));
+  EXPECT_TRUE(check_isolated(family, reach_mode(family)));
+  const process *twice[] = {p.get(), p.get(), q.get()};
+  EXPECT_TRUE(check_isolated(twice));
+  EXPECT_EQ(walk_one(*p).what, verdict::shared);
+  const isolation_report r = walk_one(*q);
+  EXPECT_EQ(r.pid, 2);
+  EXPECT_EQ(r.path, "global_env.b");
+  const process *one[] = {q.get()};
+  EXPECT_EQ(walk_one(*p, reach_mode(one)).outsider, 2);
+}
+
+TEST(IsolationWalkTest, RefusedKindsAreNamed) {
+  // What never changes group, in either mode: a future whose call has an owner, a lock wait, an
+  // evaluator_method native, a lock form held outside the members. A lock form only the members
+  // hold, and an ordinary data_object others hold too, are walked by. (An inline call's future:
+  // AnInlineFuturesOutcomeIsOpaque.)
+  const environment_ptr base = frozen_base();
+  async_scheduler owner; // a threaded call's scheduler
+  const auto refused = [](const process &p, const char *kind, const std::string &path) {
+    for (const isolation_options &o : {isolation_options{}, reach_mode()}) {
+      const isolation_report r = walk_one(p, o);
+      EXPECT_EQ(r.what, verdict::refused_kind) << r.message();
+      EXPECT_STREQ(r.kind, kind);
+      EXPECT_EQ(r.pid, p.pid);
+      EXPECT_EQ(r.path, path);
+    }
+  };
+  {
+    // Each process in a statement of its own: a braced list's elements are owners until the end
+    // of the full-expression.
+    auto p = walk_proc(1, base, {{"f", future_of(&owner)}});
+    refused(*p, "future", "global_env.f.__call__");
+    EXPECT_EQ(walk_one(*p).message(), "move: pid 1 holds a future (global_env.f.__call__)");
+  }
+  {
+    auto w = std::make_shared<data_object>();
+    w->type_name = detail::kLockWaitType;
+    auto p = walk_proc(2, base, {{"w", make_list({value_t{w}})}});
+    refused(*p, "lock wait", "global_env.w[0]");
+  }
+  {
+    auto method = std::make_shared<closure>();
+    native_fn fn = detail::evaluator_method{
+        +[](void *, const closure_ptr &, std::span<const value_t>) { return nil_value(); }, nullptr,
+        method};
+    method.reset();
+    auto p = walk_proc(3, base, {{"cls", make_dict({{"m", value_t{std::move(fn)}}})}});
+    refused(*p, "evaluator method", "global_env.cls.m");
+    EXPECT_EQ(walk_one(*p).message(), "move: pid 3 holds an evaluator method (global_env.cls.m)");
+  }
+  {
+    value_t form = detail::make_lock_ops(nullptr);
+    auto p = walk_proc(4, base, {{"with-lock", form}});
+    refused(*p, "lock form", "global_env.with-lock"); // the test holds it too
+    form = nil_value();
+    EXPECT_TRUE(walk_one(*p));
+    EXPECT_TRUE(walk_one(*p, reach_mode()));
+  }
+  {
+    auto image = std::make_shared<data_object>();
+    image->type_name = "image";
+    auto p = walk_proc(5, base, {{"img", value_t{image}}});
+    EXPECT_TRUE(walk_one(*p)); // read-only by contract: its count is never compared
+  }
+}
+
+TEST(IsolationWalkTest, OpaqueStateRefusesBeforeTheWalk) {
+  // State the walk can't see into refuses at once, by name, in either mode: data work (a heap
+  // measurement too), last owners a release backlog keeps, an on_complete; and a generator's own
+  // data work, named by where the member holds the generator. An empty backlog is nothing.
+  const environment_ptr base = frozen_base();
+  struct opaque_case {
+    const char *kind;
+    std::function<void(process &)> put;
+  };
+  const std::vector<opaque_case> cases = {
+      {"data work", [](process &p) { p.state.data_work = std::make_shared<pending_data_work>(); }},
+      {"release backlog",
+       [](process &p) {
+         auto backlog = std::make_shared<detail::release_backlog>();
+         backlog->add(value_t{int_list(3)});
+         p.state.backlog = std::move(backlog);
+       }},
+      {"on_complete", [](process &p) { p.on_complete = [](value_t) {}; }},
+  };
+  for (const opaque_case &c : cases) {
+    SCOPED_TRACE(c.kind);
+    auto p = walk_proc(9, base);
+    c.put(*p);
+    for (const isolation_options &o : {isolation_options{}, reach_mode()}) {
+      const isolation_report r = walk_one(*p, o);
+      EXPECT_EQ(r.what, verdict::opaque);
+      EXPECT_STREQ(r.kind, c.kind);
+      EXPECT_EQ(r.pid, 9);
+      EXPECT_EQ(r.nodes, 0u);
+      EXPECT_EQ(r.message(), std::string("move: pid 9 has opaque state: ") + c.kind);
+    }
+  }
+  auto empty = walk_proc(9, base);
+  empty->state.backlog = std::make_shared<detail::release_backlog>();
+  EXPECT_TRUE(walk_one(*empty));
+
+  auto p = walk_proc(10, base);
+  auto g = std::make_shared<generator>(p->state.global_env);
+  g->state.data_work = std::make_shared<pending_data_work>();
+  p->state.global_env->set("g", value_t{g});
+  g.reset();
+  const isolation_report r = walk_one(*p);
+  EXPECT_EQ(r.what, verdict::opaque);
+  EXPECT_STREQ(r.kind, "data work");
+  EXPECT_EQ(r.path, "global_env.g");
+  EXPECT_EQ(r.message(), "move: pid 10 has opaque state: data work (global_env.g)");
+  p->state.global_env->set("g", value_t{}); // the scope -> generator -> scope cycle (LeakSanitizer)
+}
+
+TEST(IsolationWalkTest, KeepAliveIsCountedAgainstItsMembers) {
+  // counts with check_keep_alive: a keep_alive (a child's context, opaque to the walk) held by
+  // anything but the members holding it refuses. Not checked without the option, nor in reach.
+  const environment_ptr base = frozen_base();
+  auto context = std::make_shared<int>(1);
+  auto p = walk_proc(1, base);
+  p->keep_alive = context;
+  const isolation_report r = walk_one(*p);
+  EXPECT_EQ(r.what, verdict::opaque);
+  EXPECT_STREQ(r.kind, "keep_alive");
+  EXPECT_EQ(r.pid, 1);
+  isolation_options unchecked;
+  unchecked.check_keep_alive = false;
+  EXPECT_TRUE(walk_one(*p, unchecked));
+  EXPECT_TRUE(walk_one(*p, reach_mode()));
+  auto q = walk_proc(2, base);
+  q->keep_alive = context;
+  context.reset();
+  const process *family[] = {p.get(), q.get()};
+  EXPECT_TRUE(check_isolated(family));
+  EXPECT_EQ(walk_one(*q).what, verdict::opaque); // alone: the other member holds it
+  p->keep_alive.reset();
+  EXPECT_TRUE(walk_one(*q));
+}
+
+TEST(IsolationWalkTest, TheCapRefusesAndKeepsNothing) {
+  // Past max_nodes the walk stops: too_large, with no census, so nothing is taken. A cap of the
+  // heap's exact size passes, and 0 is no cap.
+  const environment_ptr base = frozen_base();
+  std::vector<value_t> lists;
+  for (int i = 0; i < 100; ++i)
+    lists.push_back(make_list({i}));
+  auto p = walk_proc(1, base, {{"many", make_list(std::move(lists))}});
+  const std::size_t whole = walk_one(*p).nodes;
+  EXPECT_GE(whole, 102u);
+  isolation_options cap;
+  cap.max_nodes = 10;
+  isolation_census census;
+  const isolation_report r = walk_one(*p, cap, &census);
+  EXPECT_EQ(r.what, verdict::too_large);
+  EXPECT_EQ(r.pid, 1);
+  EXPECT_EQ(r.nodes, 11u);
+  EXPECT_EQ(r.path, "");
+  EXPECT_EQ(r.message(), "move: pid 1 reaches more than 10 nodes");
+  EXPECT_EQ(census.size(), 0u);
+  cycle_registry_ptr reg = make_cycle_registry();
+  exec_context ctx;
+  ctx.registry = reg.get();
+  track_mutated(&ctx, std::get<list_ptr>(p->state.global_env->lookup("many")->v)); // no owner kept
+  EXPECT_EQ(take_tracking(*reg, census).size(), 0u);
+  EXPECT_EQ(tracked_objects(*reg), 1u);
+  ctx.registry = nullptr;
+  cap.max_nodes = whole;
+  EXPECT_TRUE(walk_one(*p, cap));
+  cap.max_nodes = 0;
+  EXPECT_TRUE(walk_one(*p, cap));
+}
+
+TEST(IsolationWalkDeathTest, FewerOwnersThanReferencesIsAChangedHeap) {
+  // A non-owning alias (no owner: use_count 0) stands in for a heap that changed under the walk:
+  // fewer owners than references. Refused as shared; an enforcing build (debug, or
+  // CVC_EXEC_VERIFY) stops there.
+  const environment_ptr base = frozen_base();
+  const list_ptr real = int_list(2);
+  const list_ptr alias(list_ptr(), real.get());
+  auto p = walk_proc(1, base, {{"a", value_t{alias}}});
+  if (detail::pump_owner_verification()) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(walk_one(*p), "the heap changed under the walk");
+  } else {
+    const isolation_report r = walk_one(*p);
+    EXPECT_EQ(r.what, verdict::shared);
+    EXPECT_STREQ(r.kind, "list");
+    EXPECT_EQ(r.path, "global_env.a");
+  }
+}
+
+TEST(IsolationWalkTest, TakeAndRetrackMoveTheEntries) {
+  // A program left two cycles tracked in `from` (a defun in its scope, a list appended to itself),
+  // beside a cycle of another holder's. take_tracking takes exactly the process's entries, and
+  // `from` stays consistent: it tracks and collects on, and its collection no longer reaches the
+  // moved cycle once the process drops it. retrack hands the entries to `to`, which frees it.
+  const environment_ptr base = frozen_base();
+  cycle_registry_ptr from = make_cycle_registry();
+  cycle_registry_ptr to = make_cycle_registry();
+  auto env = environment::extend(base);
+  auto other = environment::extend(base);
+  {
+    stackless_evaluator ev(env);
+    ev.set_cycle_registry(from.get());
+    ev.evaluate_script("(begin (set big (collections.range 100)) (defun f (x) x) (set l (list 1)) "
+                       "(append l l))",
+                       env);
+    ev.evaluate_script("(defun h (x) x)", other);
+  }
+  const std::size_t before = tracked_objects(*from);
+  ASSERT_GE(before, 3u);
+  const std::weak_ptr<environment> moved_env = env;
+  const std::weak_ptr<environment> other_env = other;
+  auto p = make_process();
+  p->pid = 4;
+  p->state.global_env = std::move(env);
+  isolation_census census;
+  ASSERT_TRUE(walk_one(*p, {}, &census));
+  EXPECT_GT(census.size(), 0u);
+  moved_tracking moved = take_tracking(*from, census);
+  EXPECT_GE(moved.size(), 2u); // its scope and its list
+  EXPECT_EQ(tracked_objects(*from), before - moved.size());
+  // `from`'s index after the take: tracking an object twice still makes one entry.
+  exec_context ctx;
+  ctx.registry = from.get();
+  auto fresh = environment::extend(base);
+  track_captured_env(&ctx, fresh);
+  track_captured_env(&ctx, fresh);
+  EXPECT_EQ(tracked_objects(*from), before - moved.size() + 1);
+  ctx.registry = nullptr;
+  // The process drops its heap, and the other holder its cycle: `from` frees the other's only.
+  p->release_state();
+  other.reset();
+  EXPECT_GT(collect_cycles(*from).freed, 0u);
+  EXPECT_TRUE(other_env.expired());
+  EXPECT_FALSE(moved_env.expired()) << "collected by the registry it left";
+  retrack(*to, std::move(moved));
+  EXPECT_EQ(moved.size(), 0u);
+  EXPECT_GE(tracked_objects(*to), 2u);
+  EXPECT_GT(collect_cycles(*to).freed, 0u);
+  EXPECT_TRUE(moved_env.expired());
+}
+
+TEST(IsolationWalkTest, RetrackDropsTheDeadAndTracksOnce) {
+  // retrack into the registry the entries came from, as a refused move does: they are tracked
+  // there once again, deduplicated with what is tracked there already, and an entry whose object
+  // went meanwhile is dropped.
+  const environment_ptr base = frozen_base();
+  cycle_registry_ptr reg = make_cycle_registry();
+  exec_context ctx;
+  ctx.registry = reg.get();
+  list_ptr kept = int_list(2);
+  list_ptr dies = int_list(2);
+  track_mutated(&ctx, kept);
+  track_mutated(&ctx, dies);
+  auto p = walk_proc(2, base, {{"kept", value_t{kept}}, {"dies", value_t{dies}}});
+  kept.reset();
+  dies.reset();
+  isolation_census census;
+  ASSERT_TRUE(walk_one(*p, {}, &census));
+  moved_tracking moved = take_tracking(*reg, census);
+  EXPECT_EQ(moved.size(), 2u);
+  EXPECT_EQ(tracked_objects(*reg), 0u);
+  const list_ptr kept_again = std::get<list_ptr>(p->state.global_env->lookup("kept")->v);
+  track_mutated(&ctx, kept_again); // tracked again before the retrack
+  p->state.global_env->bindings.erase("dies");
+  retrack(*reg, std::move(moved));
+  EXPECT_EQ(tracked_objects(*reg), 1u);
+  ctx.registry = nullptr;
+}
+
+TEST(IsolationWalkTest, TakeClearsTheBodySlotsOfMovedLists) {
+  // The closures one lambda form makes share their (begin ...) list through their registry's
+  // slot (closure_body.h). Once one moves, the source must not hand its list to the next closure
+  // it makes, or two groups would share it.
+  const value_t form = parse("(lambda () 1 2)");
+  const environment_ptr base = frozen_base();
+  cycle_registry_ptr from = make_cycle_registry();
+  auto env = environment::extend(base);
+  stackless_evaluator ev(env);
+  ev.set_cycle_registry(from.get());
+  const auto make = [&] {
+    auto scope = environment::extend(base);
+    return std::get<closure_ptr>(ev.evaluate(form, scope).v);
+  };
+  closure_ptr mover = make();
+  closure_ptr probe = make();
+  ASSERT_TRUE(mover->body_expr);
+  ASSERT_EQ(mover->body_expr, probe->body_expr);
+  probe.reset();
+  const void *moved_body = mover->body_expr.get();
+  auto p = walk_proc(6, base, {{"f", value_t{mover}}});
+  mover.reset();
+  isolation_census census;
+  ASSERT_TRUE(walk_one(*p, {}, &census)) << walk_one(*p).message();
+  const moved_tracking moved = take_tracking(*from, census);
+  const closure_ptr after = make();
+  ASSERT_TRUE(after->body_expr);
+  EXPECT_NE(after->body_expr.get(), moved_body);
+  ev.set_cycle_registry(nullptr);
+}
+
+TEST(IsolationWalkTest, AParkedProcessOfAScheduler) {
+  // A scheduler's process, parked on a receive between steps, over a frozen base: its own scope
+  // holds a list, a dict, a closure, a class and an instance, a generator. The walk finds it
+  // isolated; its census takes its entries out of the scheduler's registry, and retracking them
+  // there (a refused move) puts back as many.
+  cvc::app app;
+  cvc::state &tree = cvc::state::instance(app);
+  async_scheduler sched;
+  sched.set_watch_root(&tree);
+  intrinsics_context ictx;
+  ictx.sched = &sched;
+  ictx.root = &tree;
+  ictx.proc = make_process();
+  environment_ptr base = builtins::make_default_environment();
+  register_intrinsics(base, &ictx);
+  process_ptr grabbed;
+  builtins::register_fn(base, "grab", [&](std::span<const value_t>) -> value_t {
+    grabbed = sched.current_process();
+    return nil_value();
+  });
+  base->frozen = true;
+  execute_options opts;
+  opts.env = environment::extend(base);
+  const int pid = sched.execute(
+      std::string("(begin (set acc (list 1 2 (list 3))) (defun f (x) (+ x 1)) (set d (dict)) "
+                  "(set-attr d \"k\" acc) (defclass P (init (self) self)) (set o (P)) "
+                  "(set g (generator (lambda () (yield acc)))) (grab) (msg-recv \"walk.in\") 1)"),
+      opts);
+  opts.env.reset();
+  for (int i = 0; i < 1000 && !(grabbed && grabbed->status == process_status::waiting); ++i)
+    sched.sync_run_steps(100);
+  ASSERT_TRUE(grabbed);
+  ASSERT_EQ(grabbed->status, process_status::waiting);
+  ASSERT_EQ(grabbed->pid, pid);
+  isolation_census census;
+  const isolation_report r = walk_one(*grabbed, {}, &census);
+  ASSERT_TRUE(r) << r.message();
+  cycle_registry &reg = *sched.evaluation_context().registry;
+  const std::size_t before = tracked_objects(reg);
+  moved_tracking moved = take_tracking(reg, census);
+  EXPECT_GT(moved.size(), 0u);
+  EXPECT_EQ(tracked_objects(reg), before - moved.size());
+  retrack(reg, std::move(moved));
+  EXPECT_EQ(tracked_objects(reg), before);
+  grabbed.reset();
+}
+
+TEST(IsolationWalkTest, MessagesNameEachVerdict) {
+  isolation_report r;
+  EXPECT_EQ(r.message(), "");
+  r.what = verdict::shared;
+  r.kind = "env";
+  r.pid = 3;
+  r.path = "global_env.(outer)";
+  EXPECT_EQ(r.message(), "move: pid 3 shares an env (global_env.(outer))");
+  r.outsider = 7;
+  EXPECT_EQ(r.message(), "move: pid 3 shares an env with pid 7 (global_env.(outer))");
+  r = isolation_report{};
+  r.what = verdict::refused_kind;
+  r.kind = "lock wait";
+  r.pid = 2;
+  r.path = "frame 0 results[0]";
+  EXPECT_EQ(r.message(), "move: pid 2 holds a lock wait (frame 0 results[0])");
+  r = isolation_report{};
+  r.what = verdict::opaque;
+  r.kind = "on_complete";
+  r.pid = 9;
+  EXPECT_EQ(r.message(), "move: pid 9 has opaque state: on_complete");
+  r = isolation_report{};
+  r.what = verdict::too_large;
+  r.kind = "heap";
+  r.nodes = 1001;
+  EXPECT_EQ(r.message(), "move: the members reach more than 1000 nodes");
+}
+
+TEST(IsolationWalkTest, TiesGoToTheRootsInTheirOrder) {
+  // A node reached by routes of one length is named through the root that comes first in the
+  // path pass's order. A scheduler's process runs frame 0 in its global env, so an unfrozen base
+  // is named "global_env.(outer)", not through the frame; a list that is both the result and a
+  // frame's value is named "result".
+  auto mid = environment::extend(frozen_base());
+  auto p = walk_proc(3, mid);
+  auto q = walk_proc(4, mid);
+  eval_frame fr;
+  fr.env = p->state.global_env;
+  p->state.stack.push_back(std::move(fr));
+  isolation_report r = walk_one(*p);
+  EXPECT_EQ(r.what, verdict::shared);
+  EXPECT_STREQ(r.kind, "env");
+  EXPECT_EQ(r.path, "global_env.(outer)");
+  mid->frozen = true;
+  const value_t v{int_list(2)};
+  p->state.result = v;
+  p->state.stack[0].results = {v};
+  r = walk_one(*p);
+  EXPECT_EQ(r.what, verdict::shared);
+  EXPECT_EQ(r.path, "result");
+}
+
+TEST(IsolationWalkTest, AnInlineFuturesOutcomeIsOpaque) {
+  // An inline call's future (no owner: settled before it returned) keeps its outcome, and every
+  // await of a handle to the call is given that same value, which the walk can't see. Two
+  // processes holding one such future whose kernel returned a list would both reach the list from
+  // two threads after a move: the walk refuses a member holding one, as opaque, in either mode.
+  // The other way round, a member that kept the outcome while the call is held elsewhere, is
+  // shared: the call is an owner the member's references don't account for.
+  const environment_ptr base = frozen_base();
+  value_t handle =
+      detail::make_awaitable_handle(std::make_shared<owned_awaitable>(nullptr, make_list({1, 2})));
+  auto p1 = walk_proc(1, base, {{"f", future_dict(handle)}});
+  auto p2 = walk_proc(2, base, {{"g", future_dict(handle)}});
+  const std::shared_ptr<detail::awaitable> call = detail::awaitable_of(handle);
+  handle = nil_value();
+  ASSERT_EQ(call->owner(), nullptr);
+  ASSERT_EQ(std::get<list_ptr>(call->outcome().v), std::get<list_ptr>(call->outcome().v));
+  for (const isolation_options &o : {isolation_options{}, reach_mode()}) {
+    const isolation_report r = walk_one(*p1, o);
+    EXPECT_EQ(r.what, verdict::opaque) << r.message();
+    EXPECT_STREQ(r.kind, "inline future");
+    EXPECT_EQ(r.pid, 1);
+    EXPECT_EQ(r.path, "global_env.f.__call__");
+  }
+  EXPECT_EQ(walk_one(*p1).message(),
+            "move: pid 1 has opaque state: inline future (global_env.f.__call__)");
+  // p2 awaits the call and keeps its outcome, then lets its future go; p1 still holds the call.
+  p2->state.global_env->set("g", call->outcome());
+  const isolation_report kept = walk_one(*p2);
+  EXPECT_EQ(kept.what, verdict::shared) << kept.message();
+  EXPECT_STREQ(kept.kind, "list");
+  EXPECT_EQ(kept.path, "global_env.g");
+}

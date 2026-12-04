@@ -298,6 +298,115 @@ bool process_table::erase(int pid) {
   return true;
 }
 
+// Stage 3 (S3-Q6): a move's detach, and an insert at a pid's place (a spawn entry's drawn pid, an
+// adopted process).
+process_ptr process_table::detach(int pid) {
+  const auto it = map_.find(pid);
+  if (it == map_.end() || is_finished(it->second->status))
+    return nullptr;
+  process &p = *it->second;
+  assert(&p != runner_ && "process_table: detach of a run's process");
+  // Out of every index, whatever its fields say (the caller made sure it waits for nothing). Its
+  // timer entries go stale: timer_live finds no such pid.
+  process::table_entry &e = p.table;
+  if (e.slot != none)
+    release_slot(p); // dequeued too
+  if (e.sleeping)
+    --sleeping_;
+  if (e.lock_waiting)
+    --lock_waiting_;
+  if (e.lock_expired)
+    --lock_expired_;
+  if (e.recv_bucket != none)
+    remove_receiver(p);
+  if (e.await_pos != none) {
+    process *last = awaiting_.back();
+    awaiting_[e.await_pos] = last;
+    last->table.await_pos = e.await_pos;
+    awaiting_.pop_back();
+  }
+  if (e.timer)
+    --timed_;
+  if (e.watch_pos != none) {
+    process *last = watchers_.back();
+    watchers_[e.watch_pos] = last;
+    last->table.watch_pos = e.watch_pos;
+    watchers_.pop_back();
+  }
+  process_ptr out = std::move(it->second);
+  map_.erase(it);
+  out->table = process::table_entry{};
+  ++generation_;
+  return out;
+}
+
+const process_ptr &process_table::insert_ordered(process_ptr p, int *rr_index) {
+  process &proc = *p;
+  if (is_finished(proc.status))
+    return insert(std::move(p)); // no slot: its order is nobody's
+  const bool runnable = runnable_status(proc.status);
+  const int key = level_key(proc);
+  // Above every live pid (insert's rule): appended as insert appends. The index, read as a pick
+  // reads it (mod the count, which may have shrunk under it), then names the same next pick.
+  const process_ptr *last = nullptr;
+  for (std::size_t s = slots_.size(); s-- > 0 && !last;)
+    last = slots_[s];
+  if (!last || (*last)->pid < proc.pid) {
+    // What insert allocates, first (skeptic1 N-2), so a failure leaves the table as it was and
+    // insert then allocates nothing past its map node: room for the slot, the trees at the size
+    // a compaction gives them, the map's bucket; the compaction itself (which may drop an empty
+    // level) before the newcomer's level.
+    const std::uint32_t live = static_cast<std::uint32_t>(slots_.size()) - dead_;
+    const std::uint32_t cap = cap_for(live + 1);
+    slots_.reserve(slots_.size() + 1);
+    for (level &l : levels_)
+      l.fen.reserve(static_cast<std::size_t>(cap) + 1);
+    map_.reserve(map_.size() + 1);
+    if (slots_.size() >= cap_)
+      regrow();
+    if (runnable)
+      level_for(key, true);
+    if (level *best = rr_index && runnable ? first_nonempty() : nullptr; best && best->key == key) {
+      const int n = static_cast<int>(best->count);
+      *rr_index = *rr_index >= 0 && *rr_index < n ? *rr_index : *rr_index % n;
+    }
+    return insert(std::move(p));
+  }
+  proc.table = process::table_entry{};
+#ifndef NDEBUG
+  if (const auto old = map_.find(proc.pid); old != map_.end())
+    assert(is_finished(old->second->status) && "process_table: insert_ordered replaces a live pid");
+#endif
+  // What can fail to allocate first, so a failure leaves the table as it was: the newcomer's level,
+  // room for its slot, the trees at their new size, the map's node.
+  if (runnable)
+    level_for(key, true);
+  const std::uint32_t live = static_cast<std::uint32_t>(slots_.size()) - dead_;
+  const std::uint32_t cap = cap_for(live + 1);
+  slots_.reserve(slots_.size() + 1);
+  for (level &l : levels_)
+    l.fen.reserve(static_cast<std::size_t>(cap) + 1);
+  map_.reserve(map_.size() + 1);
+  const auto [it, inserted] = map_.insert_or_assign(proc.pid, std::move(p));
+  (void)inserted;
+  // A regrow with an insertion: the slots compacted, the newcomer's at its pid's place, every
+  // later slot renumbered, the trees rebuilt.
+  regrow(&it->second);
+  if (rr_index && runnable) {
+    // The scheduler's round-robin index counts the best level's runnable processes in pid order:
+    // one placed before the next pick moves it past, so the next pick is the one it would have
+    // been. A newcomer at another level leaves it be (a better one is picked next anyway).
+    if (level *best = first_nonempty(); best && best->key == key) {
+      const int n = static_cast<int>(best->count);
+      const int k = *rr_index >= 0 && *rr_index < n ? *rr_index : *rr_index % n; // pick's k
+      const int r = static_cast<int>(rank(*best, proc.table.slot));
+      *rr_index = r <= k ? k + 1 : k;
+    }
+  }
+  update(proc); // queued at its slot; moves the generation
+  return it->second;
+}
+
 void process_table::update(process &p) {
   // S2-Q9: every status change but ready <-> running (set_status), and every priority change (a
   // set-priority, a relevel), comes through here, so a publisher rebuilds its rows only when this
@@ -440,6 +549,14 @@ std::uint32_t process_table::kth(const level &l, std::uint32_t k) const {
   return pos; // 1-based pos + 1, so 0-based pos
 }
 
+std::uint32_t process_table::rank(const level &l, std::uint32_t slot) const {
+  // The prefix sum over slots [0, slot): the 1-based tree's entries up to `slot`.
+  std::int32_t n = 0;
+  for (std::uint32_t i = slot; i != 0; i -= i & (~i + 1))
+    n += l.fen[i];
+  return static_cast<std::uint32_t>(n);
+}
+
 void process_table::fen_add(level &l, std::uint32_t slot, std::int32_t delta) {
   for (std::uint32_t i = slot + 1; i <= cap_; i += i & (~i + 1))
     l.fen[i] += delta;
@@ -460,9 +577,20 @@ void process_table::release_slot(process &p) {
   p.table.slot = none;
 }
 
-void process_table::regrow() {
+std::uint32_t process_table::cap_for(std::uint32_t live) {
+  std::uint32_t cap = 16;
+  while (cap < 2 * (live + 1))
+    cap <<= 1;
+  return cap;
+}
+
+void process_table::regrow(const process_ptr *add) {
   // Drop the ended processes' slots, keeping the order, and size the trees for twice what is
   // left, so a regrow comes after at least as many slots as it moves (amortized O(1) a slot).
+  // Stage 3: `add`, insert_ordered's newcomer, goes in at its pid's place (its caller made room for
+  // it), and the last pick follows its process to its new slot.
+  const process *picked =
+      last_pick_ < slots_.size() && slots_[last_pick_] ? slots_[last_pick_]->get() : nullptr;
   std::uint32_t live = 0;
   for (const process_ptr *pp : slots_)
     if (pp) {
@@ -470,13 +598,20 @@ void process_table::regrow() {
       slots_[live++] = pp;
     }
   slots_.resize(live);
+  if (add) {
+    const int pid = (*add)->pid;
+    const auto at = std::lower_bound(slots_.begin(), slots_.end(), pid,
+                                     [](const process_ptr *pp, int k) { return (*pp)->pid < k; });
+    for (auto later = slots_.insert(at, add); later != slots_.end(); ++later)
+      (**later)->table.slot = static_cast<std::uint32_t>(later - slots_.begin());
+    ++live;
+  }
+  last_pick_ = picked ? picked->table.slot : none;
   dead_ = 0;
-  std::uint32_t cap = 16;
-  while (cap < 2 * (live + 1))
-    cap <<= 1;
-  cap_ = cap;
-  // Empty levels go (the priorities nothing runs at now); the one level of round robin stays.
-  if (by_priority_)
+  cap_ = cap_for(live);
+  // Empty levels go (the priorities nothing runs at now); the one level of round robin stays, and
+  // so does every level at an insertion (the newcomer's may be empty yet).
+  if (by_priority_ && !add)
     levels_.erase(
         std::remove_if(levels_.begin(), levels_.end(), [](const level &l) { return l.count == 0; }),
         levels_.end());

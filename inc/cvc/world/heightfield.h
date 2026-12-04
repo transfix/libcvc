@@ -47,6 +47,12 @@ struct heightfield_params {
   int octaves = 5;
   double lacunarity = 2.0;
   double gain = 0.5;
+  // The shortest relief kept (metres; 0 = every octave): octaves shorter than this are left out,
+  // and those up to twice it fade in, while the sum keeps every octave's share of the amplitude (so
+  // the hills keep their shape and height). A mesh sampled every d metres cannot hold relief under
+  // 2d: such octaves only alias into a jitter at every sample, a washboard no vehicle drives over
+  // (a generated world sets it to two of its mesh's cells).
+  double min_wavelength_m = 0.0;
   double warp_m = 6.0; // domain-warp distance (0 = off)
   double warp_wavelength_m = 130.0;
   // Where the rolling land starts, from sea_level_m: it spans [base_m, base_m + amp_m] (without

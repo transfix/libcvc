@@ -311,7 +311,10 @@ TEST(NavPlant, ReportsWhichVehicleItTouched) {
   }
   std::printf("  rear-ended at tick %d (%.2f s), penetration %.3f m\n", first, first * 0.06, depth);
   ASSERT_GE(first, 0) << "the vehicles should touch";
-  EXPECT_GE(depth, 0.0);
+  // A vehicle's chassis is swept (Jolt's linear cast), so the contact comes as the outlines meet:
+  // within a couple of centimetres of touching, either side, and never deep in.
+  EXPECT_GT(depth, -0.02);
+  EXPECT_LT(depth, 0.1);
 }
 
 // The ledger tick by tick (nav_plant::ledger_step): a Humvee accelerating, cornering and braking.

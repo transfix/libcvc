@@ -165,11 +165,36 @@ bool group_ref::post_message(const std::string &key, const value_t &value) const
   return t_->sched && t_->sched->post_route(std::move(e));
 }
 
-bool group_ref::post_control(int pid, control_cmd cmd) const {
-  if (!t_)
-    return false;
-  std::shared_lock<std::shared_mutex> lock(t_->mu);
-  return t_->sched && t_->sched->post_control(pid, std::move(cmd));
+bool group_ref::post_control(int pid, control_cmd cmd) const { return post_control_ref(pid, cmd); }
+
+bool group_ref::post_control_ref(int pid, control_cmd &cmd, bool *taken) const {
+  if (taken)
+    *taken = false;
+  // A pid that moved on (Stage 3, the moved-to map) is posted on to where it went with this
+  // handle's lock released: one group_ref lock at a time (exec_router.h's lock order). A move back
+  // erases the map's entry, so the walk along the maps ends.
+  // A handle is copied only on a redirect: a plain post copies nothing (skeptic1 N-4).
+  const group_ref *at = this;
+  group_ref next;
+  for (;;) {
+    if (!at->t_)
+      return false;
+    group_ref moved;
+    bool queued = false;
+    {
+      std::shared_lock<std::shared_mutex> lock(at->t_->mu);
+      if (!at->t_->sched)
+        return false;
+      queued = at->t_->sched->post_control_here(pid, cmd, moved);
+    }
+    if (!moved) {
+      if (taken)
+        *taken = true; // queued there (a scheduler being destroyed refuses it itself)
+      return queued;
+    }
+    next = std::move(moved);
+    at = &next;
+  }
 }
 
 bool group_ref::visit(const std::function<void(async_scheduler &)> &fn) const {
@@ -1095,13 +1120,21 @@ void async_scheduler::leave_router() {
   // (2d) Its queued messages and router entries, in queue order (taken out under the lock, sent on
   // outside it): a host post of a key it homed as an uncapped send, the router entries as
   // forward_on sends them on; a message of a key it did not home ('#' keys among them) dies with
-  // it, counted. Its commands stay for the destructor to refuse.
+  // it, counted. Its commands, and its posted processes (Stage 3), stay for the destructor to
+  // refuse.
   std::vector<ingress_entry> taken;
   {
     std::lock_guard<std::mutex> lock(ingress_mutex_);
     std::vector<ingress_entry> kept;
+    // Room first, so a failed allocation leaves the queue whole for the destructor (R3a F2).
+    kept.reserve(ingress_.size());
+    taken.reserve(ingress_.size());
     for (ingress_entry &entry : ingress_)
-      (std::holds_alternative<posted_control>(entry) ? kept : taken).push_back(std::move(entry));
+      (std::holds_alternative<posted_control>(entry) ||
+               std::holds_alternative<posted_process_box>(entry)
+           ? kept
+           : taken)
+          .push_back(std::move(entry));
     ingress_.swap(kept);
     ingress_capped_ = 0; // what is left counts against no cap: nothing capped stays
   }

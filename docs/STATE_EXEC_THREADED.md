@@ -10,9 +10,14 @@ continuous pool (attached groups pumped whenever they have work, the split kerne
 long-step monitor), is built in `perf/threaded-s2a`; S2b, the router and process control across
 groups (channel homes, one ordered ingress, the pid directory, published info, the owner rule and
 `pool.kill_owner`), is built in `perf/threaded-s2b`; S2c (priority across groups, merged `ps` and
-`inspect`, the weights, the coordinator) is not. Of Stage 3 (`threaded-impl/S3.md`), S3d, Ariadne's
-parallel actions, is built in `perf/threaded-s3d`; S3a, S3b and S3c are not, nor are Stages 4 and
-M. Section 9.2 records the S2 decisions. Tracked in the
+`inspect`, the weights, the coordinator) is not. Section 9.2 records the S2 decisions. Stage 3
+ships in four parts (`threaded-impl/S3.md`, S3-Q1, which records its decisions S3-Q1 to S3-Q16):
+S3a, the move core (the isolation walk, a live process's detach and its insert at its pid's place,
+posted processes, the `move` control and the owner gate), is built in `perf/threaded-s3a`, and
+4.3's debug enforcement, 4.7's moves, 4.15's move and 4.17's Stage 3 rows describe it as built,
+naming functions; S3d, Ariadne's parallel actions, is built in `perf/threaded-s3d`; S3b (isolated
+spawns) and S3c (the pool's moves and lock holders' moves) are not, nor are Stages 4 and M.
+Tracked in the
 `state-exec-perf` workstream, as its third track. The first two are the benchmark suite
 (transfix/libcvc#834) and the single-thread optimizations (branches `perf/sched`, `perf/async` and
 `perf/eval`).
@@ -179,7 +184,8 @@ These come from the thread-safety audit of the code map, plus three the judges f
 Each has an ID; section 4.18 says where the design resolves each one. The last column says when the
 chosen design needs the fix. "Stage 4 only" means a group is stepped by one thread at a time, so the
 blocker cannot occur until several threads step one group. Stage 0 has fixed B7, B10, B13, B14,
-B17, B18 and B26's `print` half (section 7); their rows describe the code before it.
+B17, B18 and B26's `print` half (section 7); their rows describe the code before it. B31's and
+B32's citations were taken again for Stage 3, at S3a (`threaded-impl/S3.md` section 0, row 23).
 
 | ID | Blocker | Where | Needed at |
 |---|---|---|---|
@@ -213,8 +219,8 @@ B17, B18 and B26's `print` half (section 7); their rows describe the code before
 | B28 | `(fork)` forks `ctx->pid`, which hosts leave at -1 or 0, not the running process; a forked child does not inherit `owner` | `intrinsics.cpp:437`; `ariadne.cpp:1645-1660`; `pycvc_exec.cpp:416`; `async_scheduler.cpp:957-976` | Stage 0, or the locks track's L1 if that lands first (a bug today) |
 | B29 | With several documents Ariadne pumps the shared scheduler once per document per frame, so `wake_awaiting` runs D times a frame and "an await crosses exactly one frame" does not hold | `ariadne.cpp:2021-2023`, `1694-1697` | Stage 1. The `wake_awaiting` half is fixed: it now runs once per app frame however many documents pump (`Runtime::Impl::starts_frame`) |
 | B30 | Host posting and async-function sites are bound to the app scheduler and host, not to the scheduler that runs the program | `app_runtime.cpp:96-101`; `net_intrinsics.cpp:268-276`; `stream/stream.cpp:132-148, 238`; `ariadne.cpp:1843, 1967` | Stage 1 |
-| B31 | Envs capture a concrete scheduler and host: `ictx->sched` is a raw pointer (`intrinsics.h:140`), and `register_async_fn`'s natives capture `&host` (`async_host.cpp:589-591`). A process moved to another scheduler would call the old one from another thread | as listed | Stage 3 (moving a process) |
-| B32 | Pids are per scheduler (`next_pid_`, `async_scheduler.h:257`), so several schedulers reuse pids; `restore(process_ptr)` re-pids a process and clears its receive state | `async_scheduler.cpp:652-664` | Stage 1 (pids), Stage 3 (moves) |
+| B31 | Envs capture a concrete scheduler and host: `ictx->sched` is a raw pointer (`intrinsics_context::sched`, `intrinsics.h:180`), and `register_async_fn`'s natives capture `&host` (`async_host.cpp:966-985`). A process moved to another scheduler would call the old one from another thread | as listed | Stage 3 (moving a process) |
+| B32 | Pids are per scheduler (`next_pid_`, `async_scheduler.h:794`), so several schedulers reuse pids; `restore(process_ptr)` re-pids a process and clears its receive state | `async_scheduler::restore`, `async_scheduler.cpp:2049-2087` | Stage 1 (pids), Stage 3 (moves) |
 
 B27 to B29 are not threading bugs, but every model needs them fixed. Without B27, a DSL program
 cannot start useful parallel work in any model, because a spawned child can neither message nor
@@ -796,7 +802,7 @@ clone:
 | `ExecPool.run_all` inputs and results | strings in; results rendered as strings, as `Exec.run` renders them | 1a (built) |
 | `spawn-isolated` arguments | isolating copy | 3 |
 | Async arguments and results | already copied (3.7) | today |
-| A process moved between groups | allowed only when an isolation walk proves it shares nothing (4.15) | 3 |
+| A process moved between groups | allowed only when the isolation walk (below) proves it shares nothing; the process itself is moved, not copied (4.15) | 3 (the walk and the move built in S3a; movable processes come with S3b's `spawn-isolated`) |
 
 **Locks are not values.** A lock is named by a path string, and its holds live in the app's lock
 manager, so no lock object crosses a boundary and invariant G is unaffected. The grant a
@@ -818,13 +824,81 @@ with the natives inside, which capture an `intrinsics_context` (B11, B31).
   classes are (5 item 1); a user class is neither. Rebuilding an instance by its class's name on
   read is a roadmap item (`docs/roadmap/STATE_EXEC_ROADMAP.md`, "Planned").
 
-**Debug enforcement** (`CVC_EXEC_VERIFY=1`; Stage 1 builds only the pump owner's check, 4.1):
-- every compound value posted across a boundary is tagged with its source group, and a second
-  posting of the same object asserts;
-- a move (Stage 3) runs an isolation walk first: the collector's census restricted to the process's
-  roots, where every non-frozen node's `use_count()` must equal its references from inside the
-  process plus its roots;
-- in TSan CI, the walk runs for every group every 1000th pump.
+**The isolation walk** (Stage 3, built in S3a, S3-Q2; `check_isolated`, under "The isolation
+walk" in `heap.h`, whose comment is its contract). It asks whether a set of processes, taken
+together, holds anything something outside them holds too. A move asks it of one process (4.15);
+Stage M's family snapshot (MC.6) will ask it of a family.
+- **Members** share one scheduler. The walk reads use counts without holding anything, so it runs
+  synchronously, on the thread holding that scheduler's token, between steps, with no member
+  stepping (asserted): under invariant G nothing else touches the counts. A member given twice
+  counts once.
+- **The roots** of a member are what `process_edges` walks (its evaluator state, inbox, exit code,
+  signal handlers, saved stack and result, watch handlers), plus `exit_exception`,
+  `state.uncaught`, `state.converted`, the forms of a script still being read, and the options'
+  `extra_roots` (values counted as the members' own: pending messages on their keys, host holders a
+  restore rebuilds). It follows the collector's edges (`node_edges`): bindings and outer scopes,
+  closures' scopes and bodies, list elements, dict values, a generator's scope and state (with the
+  same extra fields), and the class dicts the `defclass` natives capture.
+- **Skipped:** frozen environments (`env_edge`), so a mutable value bound in a frozen scope goes
+  unchecked (`Walk.WK10_FrozenScopesHoldNoMutables` checks that `make_default_environment()`'s and
+  `frozen_builtins(app)`'s bindings hold no list or dict); the built-in class dicts, known by
+  address (read-only, 5 item 1); and ordinary `data_object`s, read-only by contract, whose counts
+  race across threads, so they are never compared.
+- **`counts` mode** (a move's): every non-frozen env, list, dict, closure and generator the members
+  reach must have a `use_count()` equal to its references from the members' roots, the extra roots
+  and each other. More owners: `shared`, held outside (by another process, the host, a pending
+  message, a garbage cycle not yet collected). Fewer: the heap changed under the walk, which its
+  caller rules out; refused as `shared`, and with verification on (below) it prints the counts and
+  aborts.
+- **`reach` mode** (MC.6's): it marks what the members reach, then walks the `outsiders` (other
+  processes) and `outsider_values`, and reports the first node both reach, naming the outsider's
+  pid. Holders that are not processes (a host's env, an Ariadne `ActionContext`) don't refuse,
+  since the codec copies values. The outsiders' walk is not capped: its cost is their heap.
+- **Refused whatever the mode:** a future whose call has an owner, a lock wait, an
+  `evaluator_method` native (it applies its method on the evaluator that made it), and a lock form
+  something outside the members holds (counted like a node in both modes), as `refused_kind`; data
+  work, a non-empty release backlog and an `on_complete`, as `opaque`, before anything is walked
+  (a generator's own data work or backlog likewise, where it is met); an inline call's future,
+  where it is met, as `opaque` "inline future": the call keeps its outcome and hands that same
+  value to every await of any handle to it, so another process may hold the outcome with no handle
+  the walk could count (a member that kept an outcome the call still holds is `shared` already);
+  in `counts` with `check_keep_alive` (the default), a `keep_alive` with more owners than the
+  members holding it, as `opaque` "keep_alive".
+- **What it cannot see:** a native's captures (other than `defclass`'s), what an
+  `exception_ptr` holds (`exit_original`, `converted_original`; an exception whose fields hold a
+  value also reachable elsewhere over-counts it, a false refusal), and what `keep_alive` holds,
+  which is checked by its count only. A false accept is possible only through these, which is why
+  movability is a flag set when the process is made (`process::rebind`, 4.15) and checked before
+  the walk.
+- **The verdicts:** `isolated`, `shared`, `refused_kind`, `opaque`, and `too_large` when the members
+  reach more than `max_nodes` (2^20 by default, 0 for no cap; kind "heap"). The report names the
+  kind ("env", "list", "dict", "closure", "generator", "lock form", "future", "inline future",
+  "lock wait", "evaluator method", "data work", ...), the member whose roots reach it (-1 when
+  only the extra roots do), the outsider in `reach`, the nodes walked, and a path; `message()`
+  reads "move: pid 12 shares a list (global_env.acc[3])". With a census asked for and an
+  `isolated` verdict, the census keeps the nodes walked, holding no owner of them, for
+  `take_tracking` (4.7); a refusal leaves it empty.
+- **The path** is rebuilt by a second, breadth-first pass, only on a refusal: a root's name
+  (`global_env`, `result`, `root_expr`, `frame 2 env`, `macro 'm'`, `inbox[0]`, `exit_code`,
+  `signal handler 'x'`, `saved frame 0 ...`, `saved_result`, `watch handler 3`, `exit_exception`,
+  `uncaught`, `converted`, `reading[i]`, `extra_roots[1]`), then one step per edge: `.name` for a
+  binding or a dict key, `[i]` for a list element, `.(outer)`, a closure's `.(env)`, `.(body)[i]`
+  and `.(body)`, a generator's `.(global_env)` and `.(state)` followed by a root's name. It is a
+  shortest route; of equal ones, the first in the roots' order above, so a scope that is both the
+  global env and frame 0's is named through `global_env`.
+- **Its cost** is O(nodes + edges reachable), about 40-60 bytes a node, capped by `max_nodes`.
+
+**Debug enforcement** (`CVC_EXEC_VERIFY=1`, and always in a debug build; Stage 1 builds the pump
+owner's check, 4.1, and S3a the walk's):
+- every move's detach walks the process first (4.15), with verification on or not; a walk that
+  finds fewer owners than references aborts under verification;
+- a spawn entry's movable child is walked as the target creates it (S3-Q15), and one that is not
+  isolated prints the walk's message and aborts. Nothing posts a spawn entry until S3b; a process
+  a host makes movable through `execute` is not walked there;
+- deferred (S3-Q15): tagging every compound value posted across a boundary with its source group,
+  so that a second posting of the same object asserts. The TSan legs' walk of each movable process
+  on its own every 1000th pump of its group comes with S3b's pump hook. A whole group is never
+  walked: it is `shared` by design (host holders, `keep_alive`, broadcast envelopes).
 
 ### 4.4 Scheduling and balancing
 
@@ -1175,9 +1249,14 @@ exists.
 `inc/cvc/state/state_exec/exec_router.h`, the app's at `app::exec_router().directory()`). It maps
 each pid of the app to its group (a `group_ref`, the handle 4.6 posts through) and its owner: 64
 shards by pid, each a mutex and a map, every read copied out, nothing posted under a shard's lock.
-- **Written by the scheduler that issues the pid**, at `execute`, `fork` and `restore` (Stage 3:
-  a move), and erased at its reap (a process that reaps itself in its own step, once the step is
-  over; a scheduler's destructor erases what was never reaped). So a pid is found from its
+- **Written by the scheduler that issues the pid**, at `execute`, `fork` and `restore`. In Stage 3
+  (S3a, 4.15) a spawn entry's is written by its poster, which draws the pid before it posts (a
+  refused entry's is erased), and a moved process's is moved to the target
+  (`exec_directory::move`, its owner kept) inside the detach's post, before the adopt is pushed: a
+  lookup after the move finds the target, and a command posted there queues behind the adopt;
+  `pool.info` meanwhile reads the row the detach handed the target (4.15). An entry is erased at
+  its reap (a process that reaps itself in its own step, once the step is over; a scheduler's
+  destructor erases what was never reaped). So a pid is found from its
   creation until its reap, before its group's first publish too, and an ended process not yet
   reaped is still in it. Only a scheduler in an app's routing writes it: group 0 and every
   `exec_group` built with an app (`async_scheduler::set_router`). A plain pycvc `Exec`, a bare
@@ -1365,7 +1444,13 @@ for it).
   In a drain the lock port's posts come before it and the settled async calls after it, so
   messages still come before completions, and commands moved from after the completions to their
   post place (before S2b each kind was its own FIFO, all messages applied before all commands).
-  The drain's own deliveries take the local path, so routing never recurses.
+  The drain's own deliveries take the local path, so routing never recurses. Stage 3 (S3a, 4.15)
+  adds a fourth kind, the posted process: a spawn entry (a child to make at a pid its poster drew)
+  or an adopt (a process another group detached), boxed so the queue's entries do not grow, never
+  capped, never dropped. Before it applies a `move` command with entries behind it, a drain puts
+  those back at the front of the queue and, after it, takes back what the detach left of them (not
+  what was posted since, which waits for the next drain), so the detach can carry the moved pid's
+  later commands behind its adopt.
 - **The throw rule** (S0.7, S2-Q10). A drain that throws puts back what it had not applied, ahead
   of later posts. The entry that threw is not put back (it may have half happened) and is counted
   (`throw_dropped`): a command gets `done(false)` (one whose call had returned, a kill that killed
@@ -1615,11 +1700,31 @@ itself gets faster, so placement keeps chatty pairs in one group.
   with nothing collected, unless the thread opted in to a collection then. There is none any more:
   a bare scheduler's or evaluator's registry is its own, collected as it goes on whichever thread
   (RX-1).
-- **Moves** (Stage 3). The isolation walk that admits a move also re-tracks the process's tracked
-  objects into the target group's registry.
-- **Heap measurement** (`heap_share_job`, `heap.cpp:263-380`) runs as the process's own data steps.
+- **Moves** (Stage 3, built in S3a; S3-Q2; 4.15). A registry is a plain vector and map with no
+  lock, and the target may be pumping on another thread, so each side touches only its own:
+  - The source's detach, on its thread, takes the moved process's entries out of its registry
+    right after the walk (`take_tracking`, with the walk's census): the entries of the live objects
+    the walk reached, so the source's next collection never reaches the moved nodes. It also clears
+    the closure-body cache's slots that hold a moved `(begin ...)` list, which a closure the source
+    makes next would otherwise share (the cache is the registry's own, above); the target makes
+    its own. The survivors count drops by what was taken; what was tracked since the last
+    collection stays counted.
+  - The entries travel with the adopt, and the target re-tracks them into its registry on its own
+    thread (`retrack`), deduplicated as any tracking is, dropping those whose object has gone.
+  - Both allocate everything first: a `bad_alloc` leaves the registry as it was, and the entries
+    with the caller (`take_tracking` takes nothing; `retrack` leaves them in `moved`).
+  - A post the target refused retracks them into the source. An adopt killed before it reached the
+    target's table (its target destroyed with it queued, 4.17) retracks them into the target's
+    registry, whose deleter collects them.
+  - On a `shared` verdict, the detach collects the source's registry once, only if something was
+    tracked since its last collection (`tracked_since_collection`), and walks again: a leaked
+    garbage cycle that points into the process refuses a move until it is collected.
+- **Heap measurement** (`heap_share_job`, `heap.cpp:383-487`) runs as the process's own data steps.
   Under invariant G it reaches only group-owned and frozen nodes. For frozen ones it reads
-  `use_count()` racily, but only for an estimate, so it needs no change (B6).
+  `use_count()` racily, but only for an estimate, so it needs no change (B6). A measurement in
+  flight refuses a move (`data_work`, S3a.0a): it holds the nodes it found, and dropping it to
+  measure again at the target would add data steps to the moved process, which a move never does.
+  Its census code is now shared with the walk; the shares it gives are unchanged.
 
 ### 4.8 State tree
 
@@ -3255,7 +3360,10 @@ no groups. Stage 1 then only extends it to groups and adds what follows from the
 (pycvc, `pycvc_exec.cpp:416`). The child copies `owner` (`async_scheduler.cpp:957-976` copies
 everything else), so `kill_owner` reaches it.
 
-**`spawn-isolated`** (Stage 3):
+**`spawn-isolated`** (Stage 3; S3b builds it, and revises steps 1 and 2: by S3-Q3 and S3-Q4 the
+host makes a spawn set for its owner, and the parent draws the child's pid, writes the directory and
+posts a spawn entry, a posted process (below), which the set's group with the fewest
+`live_processes()` creates at its next drain):
 1. The pool picks a spawn group of the caller's owner: the least-loaded one, or a new one while the
    owner has fewer than `threads`.
 2. It runs the owner's spawn context against that group, with `sched` and `host` set to the target
@@ -3266,43 +3374,228 @@ everything else), so `kill_owner` reaches it.
 5. The child talks to its parent by channel through the router (4.6), since both resolve channels
    under the same chroot.
 
-**Moving a process between groups** (Stage 3b; for balancing, by `pool.move(pid, group)` or the
-pool's rebalancer).
-- **Eligibility.** The process must be:
-  - `ready`, not parked: a parked process's waiter registration and timers live in its group;
-  - not in a data job (`waits_on_data_work`, `async_scheduler.cpp:955`);
-  - free of async calls in flight, state watches and fork family;
-  - free of any object shared with another process, which the isolation walk proves: no shared
-    env, generator or compound value.
+**Moving a process between groups** (Stage 3; the move core is built in S3a, `perf/threaded-s3a`,
+S3-Q6, S3-Q7, S3-Q10; its rules are the comment above `class async_scheduler` in
+`async_scheduler.h`). The source detaches a live process and posts it to the target, which adopts
+it with its pid. Nothing in the tree posts a move yet:
+- `exec_pool::move(pid, group)`, its `post_move` and forced process moves (`CVC_EXEC_FORCE_MOVE`)
+  come in S3c, with the target in the process's spawn set (S3-Q9).
+- No rebalancer is built, though this section named one (S3-Q9): spawn placement balances at birth,
+  and a rebalancer waits for evidence (`mt.isolated_spawn` with uneven children, recorded).
+- S3b's `spawn-isolated` makes movable processes; until then only a host that sets
+  `execute_options::rebind` itself makes one, as the tests do.
+- Lock holders move in S3c (below).
 
-  Isolated spawns usually qualify; a process that does not is simply not moved. A lock holder is
-  eligible: its holds name its pid and travel with it (4.19); a lock waiter is parked, so it is not.
-- **Group-relative resolution** (B31; B's graft). Processes made by `spawn-isolated` are created
-  movable:
-  - their context's `sched` points at a forwarder (`group_scheduler_ref : scheduler_base`), which
-    forwards every call to `exec_group::current(ctx)->sched()`;
-  - their async natives resolve their host through `exec_group::current(ctx)->host()`;
-  - their context's `tracker` is resolved the same way.
+- **The trigger: the `move` control** (`control_cmd::kind::move`, S3-Q7). Its `move` field, a
+  `move_order`, holds the target group `to`, its handle `to_handle` (the post goes through it, so a
+  target torn down meanwhile refuses it), `on_adopt(pid, adopted)` (called on the target's thread
+  once per moved process: true once adopted, false when the target killed it) and the walk's cap
+  `max_nodes` (2^20; forced moves will pass 2^16). It is posted to the source (`post_control`) and
+  applied in the source's drain (`apply_move`), where no process is current, no run is open and
+  the source's token is held.
+  - Pid -1 moves each movable ready process, in pid order.
+  - `done(true)` comes once an adopt is posted (the target may have applied it already), and
+    `done(false)` when nothing moved; `on_adopt` says how each adopt ended.
+  - An order whose `to` is not the group `to_handle` names, or whose handle is the source's own, is
+    refused whole. The target is an `exec_group` of the source's routing (the same app's router),
+    never group 0, which has no `exec_group`; a scheduler outside the routing moves nothing.
+  - The sync scheduler refuses the control (`done(false)`).
+- **Eligibility** (`can_move(pid)`, on the scheduler's thread). It composes single const checks,
+  each public (`check_status`, `check_not_current`, `check_data_work`, `check_async_calls`,
+  `check_watches`, `check_fork_family`, `check_locks`, `check_on_complete`, `check_movable`,
+  `check_account`, `check_owner_gate`), so that Stage M's `can_snapshot` (MC.6) can compose them its
+  own way. The first refusal wins, and `to_string(move_refusal)` names it. In `can_move`'s order:
+  - `unknown`: no such pid here;
+  - `reap_marked`: to be reaped after its step (its own `on_complete` reaped it), tested first,
+    since only the process being stepped is ever marked; `current`: being stepped, or inside a
+    run. Both come before `not_ready`, since a process being stepped is `running`;
+  - `not_ready`: parked, paused, running or ended (a parked process's wait and timers live in its
+    group);
+  - `data_work`: deep-data work, a heap measurement included (4.7); `reading`: its script is still
+    being read;
+  - `async_call`: an async call in flight, found by scanning the scheduler's calls
+    (`process::async_calls` counts calls made, not calls in flight);
+  - `watches`: state watches, watch events pending, or inside a watch handler;
+  - `fork_family`: another live process here shares its context (`keep_alive`), or, neither having
+    one, it forked that process or was forked from it: they share frames (a `spawn` child has a
+    context of its own, so it is no family);
+  - `lock_wait`: a lock waiter, a ticket, or a lock expiry pending; `holder`: it holds a lock,
+    while `lock_home::moves_holders()` is false (until S3c);
+  - `on_complete`: an `on_complete` callback, which may capture its group;
+  - `not_movable`: `process::rebind` is null;
+  - `shared_account`: another live process here charges its frame account (a plain `spawn` copies
+    its parent's), which two threads would then charge;
+  - `owner_closing`: its owner's gate is closing (below).
 
-  A moved process's intrinsics therefore follow it, and nothing calls the old group from a new
-  thread. The cost is one thread-local load and a virtual call per intrinsic call, only for movable
-  processes.
-- **The move:**
-  1. The source group, holding its token, removes the process from its table and run queue.
-  2. It re-tracks the process's objects into the target's registry, during the isolation walk.
-  3. It posts `adopt{process_ptr}` to the target's ingress.
-  4. The target inserts the process with its pid (`adopt`, B32), and the directory is updated.
-  5. Every moved process arrives with no inherited priority: `adopt` resets it, so a boost is never
-     carried to a round-robin group, nor kept stale. For a lock holder, `adopt`, on the target's
-     thread, also renames its record in the app's lock manager from the source group's lock home to
-     the target's, under the manager's mutex (the manager's `move`, which the target calls), and the
-     target re-reads its inherited priority at once when its group uses a priority policy. A moved
-     process has no waiting request, so a wake or relevel posted to the source for its pid finds
-     nothing to do. The lock protocol does not cover moves yet; the locks track's L4 adds this
-     operation (`move`, [`docs/STATE_EXEC_LOCKS_PROTOCOL.md`](STATE_EXEC_LOCKS_PROTOCOL.md) 9), with
-     its proof and model check, before Stage 3's moves of holders merge.
-- **It is a pointer move, not a codec round trip,** so the inbox, signal handlers and pending
-  signals move with it. D's transfer through `encode_process` loses them.
+  The detach adds `other_manager` (the target's lock manager is not the source's, or one of them has
+  no lock home yet; an app's groups and group 0 attach the app's as they are made), `shared` (the
+  walk gave any verdict but `isolated`, 4.3) and `target_closed` (the target is the source, outside
+  its routing, or refused the post). A refused move counts `moves_refused`, and the process stays
+  where it was (4.17).
+- **The detach**, on the source, in its drain, in this order (`detach`):
+  1. `can_move`; then the target, read through its handle while it is open (`check_target`).
+  2. The isolation walk: `check_isolated({p})` in `counts` mode, with a census and the order's cap
+     (4.3). On `shared`, it collects the source's registry once, if anything was tracked since its
+     last collection, and walks again (4.7). Until here a refusal leaves the process as it was.
+     What the post needs is made now, before the process leaves the table: its owner's gate looked
+     up, the adopt entry, and the process's published row (`make_row`, as `publish_info` builds
+     one).
+  3. A stale remote wait ends with its unsubscribe (a ready process may still have one, 4.6).
+  4. `process_table::detach` takes the process out of every index and the table (S3-Q6), and its
+     frame account leaves the source's list, so the source's frame reset no longer touches it.
+  5. `take_tracking` (4.7).
+  6. It enters its owner's gate (owner `""` has none); a gate closing by now refuses,
+     `owner_closing`.
+  7. The post (`post_adopt`), through the target's handle, holding the source's and the target's
+     ingress mutexes together (`std::scoped_lock`, since two groups may move processes to each
+     other at once: the only place two ingress mutexes nest), then the target's `pub_mu_` and a
+     directory shard's mutex, leaves. The lock order is the target's handle lock, the two ingress
+     mutexes, then those leaves (and in S3c the lock manager's); nothing takes them the other way.
+     In order:
+     - refused unless the target is open, neither routed out (`leave_router`'s step 2d) nor being
+       destroyed;
+     - what can fail, first: room in the target's queue for the adopt and for the source's queued
+       commands for the pid, the pid's moved-to entry (below), and the process's row among the
+       target's arriving rows, which `published_info` and so `exec_router::info` return until the
+       target publishes its own;
+     - a holder's lock record rekeyed to the target's home (S3c; a refusal undoes the two entries
+       above and refuses the post);
+     - then nothing can fail: the target drops the pid from its own moved-to map (a process coming
+       back), the source drops its own arriving row for it (a process moving on before the source
+       published it), the entry's `under_lock` moves the pid's directory entry to the target
+       (`exec_directory::move`, which keeps its owner), the adopt is pushed, the source's queued
+       commands for the pid (not a `query` or `kill_owner`) follow it in their order, with their
+       waiting counts, the source's counts change (`live_processes()` down, `moves` up, so no
+       moment counts the process twice), and the target is woken.
+  8. Refused (the target closed between the detach's two looks, or a throw): the gate is left and
+     the process is put back at its pid's place (`insert_ordered`), the round-robin index left as
+     the detach left it, so the next pick is the one it would have been; then its account is noted
+     again and its tracking retracked into the source; the directory never changed.
+     `target_closed`, or the exception goes on. With no memory even for that insert, the process
+     ends where it is, as an adopt killed out of a table does (below): retracked, killed with
+     "internal error", its directory entry erased, its `on_end` called. Never dropped.
+  9. Posted: nothing is left to do; the control's `done(true)` follows (above).
+- **The adopt**, in the target's drain (`adopt`), charging no step:
+  1. The allocating steps first (room for its account's note), so a throw leaves nothing half
+     done.
+  2. Whether its owner's gate is closing is read. Then `inherited_priority = INT_MAX`, so no boost
+     is carried; `insert_ordered` at its pid's place, the round-robin index moved past it;
+     `adopt_account`; `retrack` into the target's registry.
+  3. If the gate was closing, the process is killed there, "owner_reaped", as a kill kills it (its
+     `on_end` called), and reaped by the host like any killed process; its directory entry, which
+     names the target since the post, goes then. `on_adopt(pid, false)`; `adopt_killed`.
+  4. Otherwise `rebind(target group)`, so its context follows it (below); a holder in a priority
+     home re-reads its inherited priority (a `relevel`, dead until S3c); `on_adopt(pid, true)`;
+     `adopted`.
+  5. The counter first, then `on_adopt`, then the gate is left, so a closer that sees nothing in
+     flight has every outcome reported.
+
+  The insert moves the table's generation; the directory moved at the post.
+- **What it keeps** (B32's Stage 3 half). A moved process keeps its pid, its evaluator state, its
+  inbox, signal handlers, pending signals, budgets and what it has used, and the move charges it
+  no step: a moved run and an unmoved one take the same steps (`Moves.AD01_DetachAndAdopt`). It is
+  a pointer move, not a codec round trip; D's transfer through `encode_process` loses the inbox,
+  the handlers and the signals. What is not the process's stays: a message pending on one of its
+  keys waits at the key's home (4.6).
+- **Never dropped** (S3-Q7). A posted process, a spawn entry or an adopt, is the ordered ingress's
+  fourth kind of entry, after messages, commands and router entries (4.6): boxed, so the variant
+  does not grow, and never capped. S3b posts spawn entries; S3a creates them, at the drawn pid
+  through `insert_ordered`. Every path that meets one has its case:
+  - a drain applies it (`apply_process`): a spawn is created (its directory entry is the
+    poster's), an adopt adopted. A spawn whose child can't be made (its script doesn't parse, with
+    `parser.step_tokens` 0, the default) is the poster's error, not the group's: refused with the
+    parser's message, and the drain goes on. Once the child is made, the entry keeps only what a
+    refusal reads (the child's name, owner and parent, and its `on_end` until the child is in the
+    table), so neither the verification walk nor a move later in the drain counts the entry as an
+    owner of what the child holds;
+  - one that throws as it is applied (the throw rule, 4.6): an adopt already in the table (its
+    `rebind` threw) is killed there with "internal error", and one not yet in it is killed out of
+    the table, as the destructor kills it; a spawn that throws (no memory) is refused; then the
+    drain's exception goes on, as any entry's does;
+  - behind an entry that threw, it goes back in order (`requeue_ingress`); with no memory to put
+    it back, it is refused as the destructor refuses it, with "internal error";
+  - `leave_router`'s step 2d keeps it for the destructor, as it keeps commands; a drain that meets
+    it after that refuses it, "killed_by_user";
+  - the destructor (`~async_scheduler`; for a group, after `~exec_group`'s kills, the host's
+    shutdown and the lock home's reset) refuses it, "killed_by_user", as the group's own
+    processes were killed.
+
+  A spawn refused anywhere has its directory entry erased, its `on_end` given a stand-in ended
+  `killed` with the reason, `placed(pid, false)` and `spawn_refused`. An adopt killed out of the
+  table has its tracking retracked into the target's registry (whose deleter collects it), its lock
+  mirror cleared (a record rekeyed to the target ended in its `detach_home`, S3c), its status
+  `killed` with the reason, its directory entry erased, its `on_end` called, an exit noted,
+  `placed(pid, false)` and `adopt_killed`. Each leaves the owner's gate. `post_process` itself (any
+  thread) returns false for a target that is not open, and the entry then stays with its poster,
+  its `placed` never called (S3b's `spawn-isolated` tries the next group with it).
+- **The owner gate** (S3-Q10; `detail::owner_gate` in `exec_router.h`). `exec_router::owner_gate`
+  hands out one gate per owner while anything holds it: a closing count and an in-flight count,
+  sequentially consistent, so a poster either sees the gate closing or the closer's wait sees its
+  count. A move's detach enters it before the post, and the target leaves it once it has applied,
+  killed or refused the entry; S3b's `spawn-isolated` enters it for a spawn entry. A spawn entry
+  applied while the gate is closing is refused ("owner_reaped"), and an adopt is killed. S3b's
+  `pool.kill_owner` closes it for its rounds and waits until nothing is in flight, so a child in a
+  spawn entry or an adopt is never missed; two closers nest. Nothing closes one in S3a.
+- **Commands keep their order across a move** (R3-mid C-2). One poster's commands for one pid are
+  applied in the order it posted them, wherever the process is:
+  - a drain that meets a `move` command with entries behind it puts those back at the front of the
+    queue (still counted as waiting) before it applies the move, and takes back what is left of
+    them after it, in the same drain (4.6), so the pid's later commands are still queued when the
+    detach posts;
+  - the post carries them behind the adopt (step 7);
+  - a command posted to the source after the post finds the pid in the source's moved-to map, the
+    last 4096 pids it moved with each target's handle, written and read under its ingress mutex.
+    It is posted on to the target by the posting thread, after the source's mutex is released:
+    `async_scheduler::post_control` posts it on itself, and `group_ref::post_control`
+    (`pool.post_control` and the router's) walks from handle to handle, holding one handle's lock
+    at a time (exec_router.h's lock order). A chain of moves redirects again, and a move back erases
+    the pid from the map of the group it returns to, so the walk ends. `forwarded` counts each
+    command the map sends on, at the source, a refused one included. A target whose handle has
+    closed refuses it: `async_scheduler::post_control` calls its `done(false)` and returns false;
+    `group_ref::post_control` returns false and never calls the `done`, as for any closed handle;
+  - a command for a moved pid that a drain meets anyway is still forwarded from `apply_control`
+    (a safety net no deterministic path reaches): its `done` goes with it, called once at whichever
+    end settles or refuses it, and a refusal there counts in `control_refused` too.
+
+  So a command posted with the directory's answer from before the move lands at the target, and
+  one looked up after the move queues behind the adopt. Once 4096 later moves have pushed a pid out
+  of the map, a command for it is applied as an unknown pid's, `done(false)`. A program's `kill`,
+  `pause` or `resume` of an owned pid that the directory places in its own group while its table
+  lacks it (an adopt or a spawn entry on its way in, `control_as`) queues behind that entry.
+- **Info during a move** (R3-mid S-3). Between the post and the target's first publish of the
+  process, `exec_router::info(pid)` (`pool.info`) finds it: the directory names the target, and the
+  target's `published_info` falls back to the row the detach built. The row goes once the target's
+  rows have the pid, or when the adopt is killed out of the table, the process is reaped, or it
+  moves on.
+- **Counters** (`move_counters()`, any thread): `moves` (processes detached and posted),
+  `moves_refused` (each pid a move refused, and each order refused whole), `adopted`,
+  `adopt_killed` (the gate, a throw, a destroyed or routed-out target), `spawned`, `spawn_refused`
+  (the gate, a child that can't be made, no memory, a destroyed or routed-out target) and
+  `forwarded` (each command the moved-to map sent on, a refused one included).
+  `live_processes()` (any thread, relaxed) counts the live processes and the spawn entries posted
+  and not yet applied; S3b's placement picks the group with the fewest. A move changes the
+  source's counts inside its post, so no moment counts the process in both groups.
+- **Group-relative resolution** (B31; S3-Q5). A moved process's natives must call the
+  group it is in. `process::rebind` (`execute_options::rebind`) is the hook: the adopt calls it on
+  the target's thread, under the target's token, with the target group. S3b builds what it
+  rebinds: a `group_scheduler_ref` per movable process, owned by its context, which holds the
+  process's group and forwards every scheduler call (`locks()` and the priority calls included) to
+  that group's scheduler; the context's `host` and `tracker`, rewritten; a form of
+  `register_async_fn` that reads the context's host per call; and `scheduler_base::resolved()`
+  for the foreign-future check. There is no thread-local: `exec_group::current(ctx)` reads the
+  evaluation context, which scheduler calls do not carry (S3.md section 0, row 1). Only
+  `spawn-isolated` children whose spawn context sets `spawn_setup::movable` will be created
+  movable; `fork` never copies `rebind`, and `restore` clears it.
+- **Lock holders** (S3c; S3-Q8). Holders move last, once the protocol's `move` is specified and
+  model-checked ([`docs/STATE_EXEC_LOCKS_PROTOCOL.md`](STATE_EXEC_LOCKS_PROTOCOL.md) 9): the
+  holder's record is rekeyed from the source's lock home to the target's inside the detach's post
+  (`post_adopt`), under both ingress mutexes and then the manager's mutex, while the target is
+  open, so the record is either adopted or ended by the target's `detach_home`; a rekey refused
+  (the target's home no longer attached) refuses the post. A moved process has no waiting
+  request, so a wake or relevel posted to the source for its pid finds nothing to do, and `adopt`
+  re-reads its inherited priority when its group uses a priority policy. S3a writes both calls
+  (`lock_home::rekey_for_move`, a stub, from `post_adopt`, and the relevel in `adopt`), dead while
+  `lock_home::moves_holders()` is false: until S3c, `can_move` refuses a holder.
 
 ### 4.16 Stage 4 in reserve: several threads inside one group
 
@@ -3362,6 +3655,14 @@ the judges' corrections. It is recorded here so the earlier stages do not close 
 | A drain throws on a router entry or message (S2b) | The throw rule (4.6): what it had not applied goes back, ahead of later posts; the entry that threw is counted (`throw_dropped`), a command refused (`control_refused`, `done(false)`), and a `deliver` that had not patched its frame sent back as a stale one, with a `subscribe` for its wait |
 | A home torn down holding messages, waits or broadcasts (S2b) | Forwarded to the keys' new homes before its prefixes go, posters waiting (4.6, "Teardown and rehoming"); the messages of keys it did not home die with it, counted (`destroy_dropped`); its commands are refused (`control_refused`) |
 | A group torn down while `pool.kill_owner` waits for it (S2b) | Its destructor refuses the command (`done(false)`), which ends the wait for that group; its own kills have killed the processes (KO-3) |
+| A move refused (S3a) | The `move` control's `done(false)` when nothing moved (with pid -1, `done(true)` once any process did), and `moves_refused` counts each refused pid. A refusal by `can_move`, the target's check or the isolation walk leaves the process untouched; one after the process left the source's table (its owner's gate closed meanwhile, or the target refused the post) puts it back at its pid's place, the round-robin index left alone so the next pick is as it was, its account noted again and its tracking retracked into the source, with its stale remote wait, if it had one, ended and the directory never changed (4.15). With no memory for that insert, it ends in the source as an adopt killed out of a table does, "internal error" (never dropped) |
+| A target that closes between the detach's two looks (S3a) | The detach reads the target through its handle before the walk, and posts through it after the process left the table. A target routed out, being destroyed or with its handle closed by then refuses the post with nothing run there: the process goes back to the source as above, `target_closed` (`MovesT.AMoveRacingTheTargetsTeardownLosesNothing`) |
+| An adopt applied while its owner's gate is closing (S3a; S3-Q10) | Inserted, then killed there with "owner_reaped", its `on_end` called, never rebound; `on_adopt(pid, false)` and `adopt_killed`. It stays in the target's table, killed, until its reap, which erases its directory entry (it named the target since the post) |
+| An adopt that throws (S3a) | Never dropped: in the target's table (its `rebind` threw), it is killed there with "internal error"; not yet in it (the insert threw), it is killed out of the table the same way, as the destructor kills one. `on_adopt(pid, false)`, `adopt_killed`, and the drain's exception goes on (the throw rule, 4.6), failing the group in a pool's pump as above. An adopt that a drain's throw left behind, with no memory to queue it again, is killed out of the table with "internal error" too |
+| A target destroyed, or routed out, with an adopt queued (S3a) | Killed with "killed_by_user", as the target's own processes are: in `~async_scheduler`, after `~exec_group`'s kills, the host's shutdown and the lock home's reset, or at a drain after `leave_router`'s step 2d kept it for the destructor. Its tracking is retracked into the target's registry, whose deleter collects it; its lock mirror is cleared; its directory entry is erased; its `on_end` is called; `on_adopt(pid, false)` and `adopt_killed` (`Moves.AD03_ATargetDestroyedWithAnAdoptQueued`) |
+| A spawn entry refused (S3a builds the entry; S3b posts it) | Its owner's gate closing ("owner_reaped"), its target destroyed or routed out ("killed_by_user"), no memory to queue it again ("internal error"), a child that can't be made (the poster's error: its script's `parse_error` when `parser.step_tokens` is 0, the default, refused with the parser's message, and the drain goes on, so the target group runs on, `MovesT.ABadSpawnEntryLeavesAPoolPumpedGroupRunning`), or no memory to make it (its message; the drain's exception then goes on, the throw rule, 4.6): its directory entry, which the poster wrote, is erased, its `on_end` is given a stand-in process ended `killed` with that reason, `placed(pid, false)`, `spawn_refused`. A spawn entry posted to a target that is not open is refused at the post: `post_process` returns false and the entry stays with its poster |
+| A command for a process that moved (S3a) | Queued at the source before the post, it goes with the adopt, behind it, in order. Posted to the source after the post (with the directory's answer from before it), it finds the pid in the source's moved-to map and the posting thread posts it on to the target, holding no handle's lock (`forwarded`); a target whose handle has closed refuses it: `async_scheduler::post_control` calls its `done(false)` and returns false, `group_ref::post_control` returns false without calling it. Looked up after the move, it queues behind the adopt at the target. One poster's commands for one pid keep their order (4.15). A pid pushed out of the map by 4096 later moves is an unknown pid at the source, `done(false)` |
+| A program's control of an owned process on its way into the caller's own group (S3a) | The directory names the caller's group while its table lacks the pid (an adopt or a spawn entry queued there): `control_as` queues the command behind the entry, `#t`, where it used to answer `#f` and leave the process running |
 | A lock holder killed or failed, alone or with its group | Its locks are released when the kill is applied, before `release_if_idle`; an X holder whose section had started is marked abandoned for the next exclusive holder ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 5.6) |
 | A lock waiter killed while its grant's wake is in flight | The grant is already a hold of the waiter in the lock manager, so the kill releases it and the next waiter is granted; the late wake is ignored. A waiter whose timeout fires after the grant takes the grant |
 | A lock deadlock across groups | `DeadlockError` in the request that closes the cycle, when it blocks: the check runs under the lock manager's mutex over every group's holds and waiters, so it is exact |
@@ -3391,6 +3692,11 @@ thread, since the scheduler was made). Each is counted by the group where it hap
 - `destroy_dropped`: messages and router entries no home took: the destructor's plain messages, a
   teardown's messages of keys it did not home, and a forward, bounce or stale copy whose key had no
   home left (group 0 closed, as the app goes).
+
+A posted process (S3a, 4.15) is in none of these counts: each one ends in `move_counters()`, as
+`spawned`, `spawn_refused`, `adopted` or `adopt_killed`. A command the moved-to map sends on
+counts in `forwarded`, refused or not; one a drain forwards (`apply_control`'s safety net) and a
+closed target refuses counts in `control_refused` too.
 
 The bench's `mt.cross_group_msg` records the groups' sums (`docs/STATE_EXEC_BENCH.md`).
 

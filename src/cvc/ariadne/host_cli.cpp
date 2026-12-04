@@ -47,6 +47,7 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--e2ee-store",
                                        "--settings-dir",
                                        "--settle",
+                                       "--click",
                                        "--timeout",
                                        "--action-time",
                                        "--log",
@@ -138,6 +139,12 @@ bool apply(const po::option &opt, HostOptions &o) {
       return false;
     }
     (a == "--fps" ? o.fps : a == "--width" ? o.width : a == "--height" ? o.height : o.frames) = n;
+  } else if (a == "--click") {
+    if (value.empty()) {
+      o.error = "--click needs the text to click";
+      return false;
+    }
+    o.clicks.push_back(value);
   } else if (a == "--settle") {
     char *end = nullptr;
     const double t = std::strtod(value.c_str(), &end);
@@ -395,6 +402,9 @@ std::string host_flags_help() {
          "                         ARIADNE_LOG=FILE)\n"
          "  --settle S             snapshot: with the network on, wait at most S seconds\n"
          "                         for the document to go idle (default 10)\n"
+         "  --click TEXT           ari snapshot: after the frames, click where TEXT is drawn,\n"
+         "                         as the mouse does, and wait for what it starts (repeatable,\n"
+         "                         in order); a TEXT never drawn fails the snapshot\n"
          "  --graphics MODE        images in a terminal: auto, kitty, sixel, iterm, color or mono\n"
          "  --image NAME=FILE      publish FILE's picture as NAME, for image: widgets\n"
          "  --set KEY=VALUE        set the state key KEY (under the document's root) before the\n"
