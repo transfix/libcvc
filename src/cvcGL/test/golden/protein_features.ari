@@ -1,0 +1,72 @@
+# protein_features.ari — golden: the pocket_tunnel and secondary_structures components
+# (cvc://components/mesh/pocket_tunnel.ari, secondary_structures.ari; the demo is
+# examples/ariadne/documents/protein_features_lab.ari) at a fixed size. The app holds the surface of
+# PDB entry 1GRL (a GroEL subunit, examples/data/molecules): cvcGL's `mesh` generator blurs its heavy
+# atoms (cvc::mol::blur, blobbiness -0.3 on a 2 Å grid, as the demo does) and takes the isosurface
+# at 12, the surface secondary_structures_test finds 1GRL's helices on. Once the dataset is ready,
+# on_tick starts both components' runs as their Run buttons do, and their steps put the features,
+# helices and sheets in the dataset, which the scene draws inside the see-through surface. The
+# document keeps golden.wait at 1 until both are in, so the harness (cvcgl_ari_golden.cpp) steps on
+# until they are shown. Local runs find 20 helices, 2 sheets, 2 tunnels and 29 pockets.
+
+meta:
+  name: golden protein features
+  min_libcvc: 4.0.0
+
+import:
+  - cvc://components/mesh/pocket_tunnel.ari
+  - cvc://components/mesh/secondary_structures.ari
+
+data:
+  grl:
+    generate: mesh
+    params: { mesh: ../../../../examples/data/molecules/1grl.pdb, blobbiness: -0.3, resolution: 2, isovalue: 12 }
+
+init: |
+  (state-set "golden.wait" "1")
+
+on_tick: |
+  (if (and (= (state-get "data.grl.status") "ready") (!= (state-get "pf.started") "1"))
+      (begin (state-set "pf.started" "1")
+             (pocket-tunnel-run "pt" "grl" "geometry")
+             (secondary-structures-run "ss" "grl" "geometry"))
+      #f)
+  (pocket-tunnel-step "pt" "grl")
+  (secondary-structures-step "ss" "grl")
+  (if (and (!= (state-get "pf.framed") "1")
+           (!= (or (state-get "pt.info.triangles") "") "")
+           (!= (or (state-get "ss.info.helices") "") ""))
+      (begin (state-set "viewers.main.camera.frame" "-95 -40 -75 35 45 5")
+             (state-set "pf.framed" "1")
+             (state-set "golden.wait" "0"))
+      #f)
+
+windows:
+  - include: pocket_tunnel
+    args: { source: grl, result: grl, job: pt, title: Pockets and tunnels }
+    pos: [16, 16]
+    size: [330, 330]
+  - include: secondary_structures
+    args: { source: grl, result: grl, job: ss, title: Secondary structures }
+    pos: [16, 356]
+    size: [330, 350]
+
+scene:
+  chrome: false
+  background: { top: [0.10, 0.12, 0.16], bottom: [0.02, 0.02, 0.03] }
+  nodes:
+    - node: surface
+      source: { data: grl, item: geometry }
+      material: { color: [0.80, 0.86, 0.92], ambient: 0.22, diffuse: 0.9, opacity: 0.25 }
+    - node: pockets
+      source: { data: grl, item: pockets }
+      material: { single_color: false, ambient: 0.35, diffuse: 0.75 }
+    - node: helices
+      source: { data: grl, item: helices }
+      material: { single_color: false, ambient: 0.35, diffuse: 0.75 }
+    - node: sheets
+      source: { data: grl, item: sheets }
+      material: { single_color: false, ambient: 0.35, diffuse: 0.75 }
+  lights:
+    - rig: three_point
+      key: { intensity: 1.6, azimuth: -38, elevation: 52 }

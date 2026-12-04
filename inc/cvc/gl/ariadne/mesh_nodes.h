@@ -164,6 +164,26 @@ cvc::geometry tetrahedralize_interval(const cvc::volume &vol, double a, double b
 // the transfer-function binding drops a debounced remesh some other request already did.
 std::string fe_mesh_signature(cvc::app &app, const std::string &fe_base);
 
+// A molecule file's surface, as mesh_lab makes one from a molecule source and cvcGL's `mesh` data
+// generator from a molecule file: the isosurface at `isovalue` of the blur map (cvc::mol::blur,
+// TexMol's GOABlur) of its heavy atoms (and its hydrogens when `hydrogens`), with this blobbiness
+// and grid spacing in Å, in the molecule's own coordinates. The defaults are TexMol's: near the van
+// der Waals surface; a low-resolution map's surface is blurrier (blobbiness -0.2 on a 2 Å grid at
+// 10, as the skeleton demo's). Throws std::runtime_error when the file does not read or the surface
+// is empty (saying where the density peaks), and on a build without CVC_ENABLE_MESHER. Available
+// without CVC_ENABLE_LIBIGL.
+struct molecule_surface_spec {
+  double blobbiness = -2.3442;
+  double resolution = 1.0;
+  double isovalue = 1.0;
+  bool hydrogens = false;
+};
+cvc::geometry molecule_mesh(cvc::app &app, const std::string &path,
+                            const molecule_surface_spec &spec = {});
+
+// Whether `path` names a molecule file `app` reads (cvc::mol's extensions: .pdb, .ent, .pqr, ...).
+bool is_molecule_path(cvc::app &app, const std::string &path);
+
 } // namespace ariadne
 } // namespace gl
 } // namespace cvc

@@ -917,6 +917,19 @@ console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(
     check: v => v.state === 'running' && v.warnings.length === 0 &&
                 v.out.some(l => /tight_cocone: [1-9]\d* triangles over [1-9]\d* points \(done: /.test(l)),
   });
+  // The pocket_tunnel and secondary_structures components (T5b): the app makes PDB entry 1GRL's
+  // surface (cvcGL's mesh generator on the PDB file /apps/mol/ preloads); both components run on it
+  // a slice at a time on the single-threaded page and put their results back in the dataset, where
+  // the scene draws them; the document prints one line once both are in (or an error, which fails
+  // the case). Two runs on one thread take a while, so the case allows them 90 s.
+  cases.push({
+    name: "the pocket_tunnel and secondary_structures components run on a PDB molecule's surface",
+    url: `${ORIGIN}/apps/mol/?src=protein_features.ari`,
+    inject: LOGGED,
+    graceMs: 90000,
+    check: v => v.state === 'running' && v.warnings.length === 0 &&
+                v.out.some(l => /protein features: \d+ tunnels, \d+ pockets \(done: .*\); \d+ helices, \d+ sheets \(done: /.test(l)),
+  });
   // The contour tiler (arigl only, as the orthoslicer): a contour_lab node reads a Reconstruct
   // series the page config preloads and tiles it as a sliced task on the page's scheduler; the
   // document prints one line once its three surfaces are up.

@@ -5795,16 +5795,33 @@
     },
     "p_mesh": {
       "type": "object",
-      "description": "generate: mesh's params (cvcGL hosts): a mesh, as geometry, decimated or not (scene_realize.cpp).",
+      "description": "generate: mesh's params (cvcGL hosts): a mesh, as geometry, decimated or not; a molecule file's surface (scene_realize.cpp).",
       "properties": {
         "mesh": {
           "$ref": "#/$defs/string",
-          "description": "The mesh: a mesh URI (stanford.bunny) or a file beside the document. Required."
+          "description": "The mesh: a mesh URI (stanford.bunny) or a file beside the document; a molecule file (.pdb, .pqr, ...) is its surface. Required."
         },
         "triangles": {
           "type": "integer",
           "minimum": 0,
           "description": "Decimate it to at most this many triangles with cvc::simplify (default 0: as it is)."
+        },
+        "blobbiness": {
+          "type": "number",
+          "description": "A molecule's surface: B in each atom's exp(B (r^2/R^2 - 1)) blur, negative; nearer 0 blurs more (default -2.3442, TexMol's)."
+        },
+        "resolution": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "A molecule's surface: the blur map's grid spacing in Å (default 1)."
+        },
+        "isovalue": {
+          "type": "number",
+          "description": "A molecule's surface: the blur map's level the surface is at (default 1)."
+        },
+        "hydrogens": {
+          "$ref": "#/$defs/flag",
+          "description": "A molecule's surface: blur its hydrogens too (default false: heavy atoms only)."
         },
         "fit": {
           "type": "object",

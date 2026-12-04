@@ -1331,6 +1331,13 @@ add_test(NAME cvcgl_mesh_skeleton COMMAND cvcgl_mesh_skeleton)
 add_test(NAME cvcgl_mesh_skeleton_cooperative COMMAND cvcgl_mesh_skeleton)
 set_tests_properties(cvcgl_mesh_skeleton_cooperative PROPERTIES
                      ENVIRONMENT CVC_SLICED_THREADING=cooperative RUN_SERIAL TRUE)
+# mesh_lab's pocket_tunnel and secondary_structures requests (VOLROVER-TEXMOL-APPS-ROADMAP.md T5b):
+# their keys, children, view tags, data channel, one request at a time, stop, bad values, a new mesh
+# and two apps; headless. The meshes come from tools/volrover-goldens' committed inputs.
+add_executable(cvcgl_mesh_features test/cvcgl_mesh_features.cpp)
+target_link_libraries(cvcgl_mesh_features PRIVATE cvcGL)
+target_compile_definitions(cvcgl_mesh_features PRIVATE CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../..")
+add_test(NAME cvcgl_mesh_features COMMAND cvcgl_mesh_features)
 # The `molecule` node type (cvc/gl/ariadne/molecule_nodes.h): 1GRL from the source tree followed on
 # the state tree, its view built as a sliced job (and again cooperatively, as single-threaded wasm
 # runs it), picks, two apps; then impostor and tessellated spheres drawn offscreen (skipped where
@@ -1994,6 +2001,7 @@ list(REMOVE_ITEM _cvcgl_gl_tests
   cvcgl_tf_binding # scene nodes + state only, never renders
   cvcgl_fe_interval # LBIE + cvc::fem + an fe_lab node's state, never renders
   cvcgl_mesh_skeleton cvcgl_mesh_skeleton_cooperative # a mesh_lab node's state, never renders
+  cvcgl_mesh_features # a mesh_lab node's state, never renders
   cvcgl_smoke cvcgl_metadata_mirror cvcgl_volume_range cvcgl_traversal cvcgl_x11_macros
   cvcgl_grid_bounds cvcgl_bounds_walk cvcgl_scene_chrome cvcgl_remove
   cvcgl_teardown cvcgl_light_state_thread cvcgl_unattached_node_thread cvcgl_pose_echo
