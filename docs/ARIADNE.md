@@ -7974,9 +7974,24 @@ processes.max    the most such processes at once (16); past it, a document is re
   500 ms later. When the shell exits, however it exits, its processes die with it.
 - **Its output.** The process's stdout and stderr go to its own log in the shell, at most 100 lines
   a second. They never reach the terminal, so `ari`'s screen stays whole.
+- **Its state** (SH17b). The process holds a replica of the application's state, rooted where the
+  shell's is (`<slot's scope>.includes.<as>`): the shell sends it the subtree as it opens, then
+  each write the shell makes there. What the process writes comes back through the shell's write
+  gate, which takes a write only under the application's own subtree, never to a key the shell
+  owns there (`tree.*`, `ariadne.*`, `args`, `argv`, and while a world runs `scene.world`,
+  `physics`, `vehicles`, `entities` and `spawns`), never a delegation, a flag or a comment, a value
+  of at most 1 MiB of a plain type, within the application's memory cap, and through a settings
+  hole only when `access.settings` grants the setting read-write. A refused write is counted and
+  posted once (*&lt;name&gt;: it was refused &lt;why&gt; (&lt;key&gt;)*); one under its subtree is
+  answered with the key's value as the shell has it, and one outside it with nothing. Past 10,000
+  writes the shell has not yet applied, the application stops, with the reason.
+- **Without sandbox processes.** A libcvc built without protobuf has no `ari-sandbox`
+  (`CVC_SANDBOX_PROCESSES`): its shell runs such a document in its own process, under the sandbox
+  above, and the entry's `badge` says *not isolated*.
 - In this phase the process is not yet confined by the OS (SH17e), and the document's programs
-  still run in the shell's process (SH17c moves them). What it gives today is the process's life:
-  start, Hello, ping, close, crash and hang detection, and the limit.
+  still run in the shell's process (SH17c moves them). What it gives today is the process's life
+  (start, Hello, ping, close, crash and hang detection, the limit) and the application's state
+  across its pipe.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one

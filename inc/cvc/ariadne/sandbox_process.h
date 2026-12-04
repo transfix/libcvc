@@ -33,15 +33,27 @@
 //     from the launcher's own long-lived thread (Linux), its pipe's end of file (macOS, the BSDs);
 //   - its pid range: its slot times 2^24, slots numbered from 1 and freed when it is reaped;
 //   - at most max_processes at once (16, SH17-Q19); the next is refused, naming the limit.
-// No OS confinement yet (SH17e), and nothing of a document runs in it yet (SH17c).
+// No OS confinement yet (SH17e), and nothing of a document runs in it yet (SH17c): SH17b gives it a
+// replica of its mount's state (sandbox_replica.h).
 //
-// The wire (4.10), in two layers. The framing: each frame is a 4-byte little-endian length, then
-// its body, at most 4 MiB; a longer one stops the process. The body codec, apart from it: in SH17a
-// one CBOR map (value_cbor.h, decoded strictly, with its depth limit) whose "k" names its kind. The
-// shell takes hello, ping, pong and close from the child; any other kind, or a body that is not
-// such a map, stops it, as 4.10 does for an unlisted Frame kind. SH17b replaces the body codec
-// with the state transport's protobuf Frame (Joe, 2026-12-01: "Keep Frame, need protobuf") and
-// keeps the framing.
+// The wire (4.10, SH17b), in two layers. The framing: each frame is a 4-byte little-endian length,
+// then its body, at most 4 MiB; a longer one stops the process. The body is the state transport's
+// protobuf Frame (Joe, 2026-12-01: "Keep Frame, need protobuf"), read and written by a
+// state_transport_pipe (cvc/state/state_transport_pipe.h) that each process holds:
+//   - Hello: the shell's first, then the child's, with SandboxHello's fields (the protocol, the
+//     build id, the capabilities, the application, its pid range); another build is refused;
+//   - Ping and Pong, both ways;
+//   - control messages, on the pipe's "@sandbox." paths, each with one CBOR map (value_cbor.h)
+//   whose
+//     "k" names it: the shell sends close and, to ari-sandbox-test, the tests' hooks; it takes
+//     close (the child leaving) and reply (an answer to request()) from the child;
+//   - the mount's state (SandboxReplica, sandbox_replica.h): Mutation, Message, Snapshot*, Chunk*.
+// Any other Frame kind, a control kind the shell does not take, or a body that is not a Frame stops
+// the process, named ("killed: it sent a frame the pipe does not take (heartbeat)").
+//
+// A build without protobuf has no pipe, so no sandbox process: sandbox_processes_available() is
+// false, the launcher starts none, and the shell runs sandboxed documents in its own process,
+// badged "not isolated" (SH17-Q9).
 //
 // No state is static: a launcher is an object its owner keeps (Runtime::Impl, one per shell).
 #ifndef CVC_ARIADNE_SANDBOX_PROCESS_H
@@ -52,9 +64,14 @@
 #include <cvc/state/state_exec/types.h>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace cvc {
+class state_transport_pipe;
+}
 
 namespace cvc::ariadne {
 
@@ -72,23 +89,27 @@ std::string sandbox_build_id();
 // What this build of libcvc gives a sandbox process (its Hello's capabilities, with the binary's
 // own added).
 std::vector<std::string> sandbox_capabilities();
+// Whether this build can run sandbox processes: it has the pipe (protobuf) and can start processes
+// (not a browser).
+bool sandbox_processes_available();
 
-// The body codec, the seam SH17b replaces: a message's body, and the message a body holds. The
-// decode throws std::runtime_error, naming it, for a body that is not CBOR (decode_cbor's own
-// checks, kMaxCborDepth among them), not a map, or a map with no string "k".
-std::string encode_sandbox_body(const cvc::state_exec::value_t &msg);
-cvc::state_exec::value_t decode_sandbox_body(std::string_view body);
+// The pipe's cluster, the shell's node id on it, and a child's (sandbox_<slot>).
+constexpr const char *kSandboxCluster = "sandbox";
+constexpr const char *kSandboxShellNode = "shell";
+std::string sandbox_node_id(int slot);
+
 // The framing: a body with its length before it (std::length_error past kSandboxFrameMax), and
 // every whole frame's body taken off the front of `buf` (std::runtime_error, naming it, for a
 // length past kSandboxFrameMax, read before the rest of the frame arrives).
 std::string frame_sandbox_body(std::string_view body);
 void take_sandbox_bodies(std::string &buf, std::vector<std::string> &out);
-// Both layers: one message framed, and every whole frame's message taken off `buf` (the errors of
-// both).
-std::string encode_sandbox_frame(const cvc::state_exec::value_t &msg);
-void take_sandbox_frames(std::string &buf, std::vector<cvc::state_exec::value_t> &out);
-// The kinds the shell takes from a sandbox process.
-bool sandbox_kind_taken(const std::string &kind);
+// A control message's payload: one CBOR map with a string "k", and the map such a payload holds
+// (std::runtime_error, naming it, for one that is not CBOR, by decode_cbor's strict checks, not a
+// map, or a map with no string "k").
+std::vector<unsigned char> encode_sandbox_control(const cvc::state_exec::value_t &msg);
+cvc::state_exec::value_t decode_sandbox_control(const std::vector<unsigned char> &bytes);
+// The control kinds the shell takes from a sandbox process: close and reply.
+bool sandbox_control_taken(const std::string &kind);
 // A message's field (nil when absent or `msg` is not a dict), and its kind ("" for none).
 cvc::state_exec::value_t sandbox_field(const cvc::state_exec::value_t &msg, const std::string &key);
 std::string sandbox_kind(const cvc::state_exec::value_t &msg);
@@ -120,6 +141,9 @@ struct SandboxOptions {
   std::size_t log_lines = 200; // its log keeps the last lines
   int log_rate = 100;          // lines a second it keeps; the rest are counted (log_dropped)
   int max_processes = kSandboxMaxDefault;
+  // false: this shell starts no sandbox process, and runs sandboxed documents in its own process,
+  // "not isolated" (SH17-Q9). A build without protobuf has it false; a test sets it to see that.
+  bool available = sandbox_processes_available();
 };
 
 class SandboxLauncher;
@@ -145,8 +169,18 @@ public:
   bool responding() const;
   SandboxHello hello() const; // once running
   long long os_pid() const;   // 0 until it is started
-  // Queues `msg` for it; false once it is stopping. Past send_queue_max waiting, it is killed.
+  // Its node id on the pipe (sandbox_<slot>), which its Hello must name.
+  std::string node_id() const;
+  // Queues the control message `msg` (a map whose "k" names it) for it; false once it is stopping.
+  // Past send_queue_max waiting, it is killed.
   bool send(const cvc::state_exec::value_t &msg);
+  // Sends `msg` with an "id" of its own and waits up to `seconds` for its reply (a reply control
+  // message with that id), which it returns; none when none came, or it stopped.
+  std::optional<cvc::state_exec::value_t> request(const cvc::state_exec::value_t &msg,
+                                                  double seconds);
+  // The shell's end of its pipe (null in a build without sandbox processes): the mount's state
+  // crosses on it (SandboxReplica, sandbox_replica.h).
+  std::shared_ptr<cvc::state_transport_pipe> transport() const;
   std::size_t queued_bytes() const;
   // close, then kill after close_grace; kill at once. Neither waits.
   void close();

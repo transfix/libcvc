@@ -1,0 +1,125 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// mount_write_gate.h — what a sandbox process may write into the shell's tree
+// (docs/roadmap/ARIADNE_SHELL_SH17.md 4.5, SH17b). The shell installs one on its end of the
+// process's pipe (state_transport_pipe::set_inbound_gate), as a relay installs room_write_gate on
+// its transports. The sandbox process is untrusted (rule 2): every Mutation it sends is checked as
+// if it came from the network, in two steps.
+//
+// On the pipe's reader thread, from the mutation alone (admit):
+//   - path: at or below the mount's root (includes.<as>, resolved), canonical (no empty or
+//     whitespace-padded segment, which the tree would trim or skip onto another key), at most 16
+//     segments and 512 bytes below the root;
+//   - operation: a value, data, a comment, a property, a touch, a reset or a delete. Never a
+//     delegation or a revocation (which skip every shard gate, state_cluster_shard.cpp), nor a
+//     read-only or hidden flag; a reset or a delete never of the root itself;
+//   - size: its value (and payload) at most 1 MiB;
+//   - type: a value's type_name is a plain value's ("", std::string, int, double, bool, ...), and
+//     a data payload's one of the buffer codecs listed (set_codecs; none until SH17d writes their
+//     validators, so no codec's decoder runs on the child's bytes);
+//   - owner: not a key the shell owns under the mount. The shell's alone: tree.*, ariadne.*,
+//     args and argv, and the settings holes (a hole node takes only a value, and only when it is
+//     planted read-write; nothing below it). The world's while a world runs (set_world_running):
+//     scene.world, physics, vehicles, entities and spawns. viewers.main.camera.* is written by
+//     both, and the last write the shell applies wins. A reset or a delete that would take one of
+//     these with it is refused too.
+// On the shell's thread, against its tree, just before the mutation is applied (check_apply):
+//   - links: the path is walked through the tree. A write below a link node is refused. A write
+//     on one lands where the link leads, as a value through a writable transparent link does: it
+//     is taken only when that is inside the mount, or the link is a settings hole planted
+//     read-write (the write then goes through the hole, as in process). A reset or a delete over a
+//     hole is refused;
+//   - memory: what it would add to the shell's copy of the mount, against the mount's memory cap
+//     (weighed as SH12's sandbox_state_bytes weighs it).
+// A refusal names its reason; SandboxReplica counts it and answers it (sandbox_replica.h).
+#ifndef CVC_ARIADNE_MOUNT_WRITE_GATE_H
+#define CVC_ARIADNE_MOUNT_WRITE_GATE_H
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cvc/state/state_change_journal.h>
+#include <cvc/state/state_inbound_gate.h>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace cvc {
+class app;
+}
+
+namespace cvc::ariadne {
+
+constexpr std::size_t kMountWriteDepthMax = 16;                   // segments below the mount's root
+constexpr std::size_t kMountWritePathMax = 512;                   // bytes below the mount's root
+constexpr std::size_t kMountWriteValueMax = std::size_t{1} << 20; // 1 MiB
+
+class MountWriteGate final : public cvc::state_inbound_gate {
+public:
+  // A settings hole planted in the mount: its node (absolute) and whether a write goes through it.
+  struct Hole {
+    std::string path, target;
+    bool writable = false;
+    bool operator==(const Hole &) const = default;
+  };
+
+  explicit MountWriteGate(std::string root);
+
+  const std::string &root() const noexcept { return _root; }
+
+  // The holes planted now (the shell's thread; the reader's thread reads a copy).
+  void set_holes(std::vector<Hole> holes);
+  std::vector<Hole> holes() const;
+  // Whether a world runs for the mount now: its keys are then the world's.
+  void set_world_running(bool running) noexcept { _world.store(running); }
+  bool world_running() const noexcept { return _world.load(); }
+  // The buffer codecs a data payload may carry (none by default).
+  void set_codecs(std::set<std::string> codecs);
+
+  // The mutation alone (any thread): "" when admitted, else why not.
+  std::string refusal(const cvc::state_mutation &m) const;
+  // Against `app`'s tree, just before it is applied (the shell's thread): "" when it may be
+  // applied, else why not.
+  std::string check_apply(cvc::app &app, const cvc::state_mutation &m) const;
+  // What applying `m` adds to the weight of the shell's copy of the mount (a value's bytes, and a
+  // node's own weight when it makes one; 0 for what frees). As sandbox_state_bytes weighs a node.
+  std::uint64_t added_bytes(cvc::app &app, const cvc::state_mutation &m) const;
+
+  // Whether `path` is at or below the root, canonical, and within the depth and length below it.
+  bool inside(const std::string &path) const {
+    std::vector<std::string> rest;
+    return below_root(path, rest);
+  }
+  // Whether a type_name is a plain value's.
+  static bool plain_type(const std::string &type_name);
+
+  // state_inbound_gate: the peer may write `m` when refusal(m) is "". A message is admitted on a
+  // canonical path at or below the root (SH17c's calls come there).
+  bool admit(const std::string &node_id, const cvc::state_mutation &m) const override;
+  bool admit(const std::string &node_id, const cvc::state_message &m) const override;
+
+private:
+  // PATH's segments below the root (none for the root itself), or false when it is not at or below
+  // the root, or is not canonical, or is too deep or long below it.
+  bool below_root(const std::string &path, std::vector<std::string> &rest) const;
+
+  std::string _root;
+  std::vector<std::string> _root_segments;
+  std::atomic<bool> _world{false};
+  mutable std::mutex _mu;
+  std::vector<Hole> _holes;
+  std::set<std::string> _codecs;
+};
+
+} // namespace cvc::ariadne
+
+#endif // CVC_ARIADNE_MOUNT_WRITE_GATE_H
