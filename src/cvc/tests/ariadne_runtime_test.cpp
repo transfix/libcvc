@@ -16273,14 +16273,17 @@ root:
 )";
 
 // The S3d shell at `prefix`, with a local entry `loc` (its catalog flag) and a sandboxed one `sbx`
-// (a file of the test's directory: file:<dir>) open.
+// (a file of the test's directory: file:<dir>) open. Its directory is named for the case and for
+// this run: the threads_auto CTest entry runs the binary beside each case's own entry.
 struct S3dShell {
   fs::path dir;
   cvc::app &app;
   MockBackend be;
   AppRuntime art;
   S3dShell(cvc::app &a, const std::string &prefix, const std::string &name)
-      : dir(fs::temp_directory_path() / ("ariadne_s3d_" + name)), app(a), art(a, prefix) {
+      : dir(fs::temp_directory_path() /
+            ("ariadne_s3d_" + name + "_" + cvc::net::oidc::random_token(6))),
+        app(a), art(a, prefix) {
     fs::remove_all(dir);
     const fs::path shell = write_doc(dir, "shell.ari", kS3dShell);
     const fs::path quiet = write_doc(dir, "quiet.ari", kS3dQuiet);
@@ -17772,9 +17775,7 @@ TEST(AriadneIsolatedDocs, S3bA_ASandboxStillRefusesSpawnIsolated) {
     GTEST_SKIP() << "libcvc built without yaml-cpp";
   cvc::app app;
   spawn_groups(app, 0, "2", "2");
-  // Its files under a name of its own: the threads_auto CTest entry runs the binary beside this
-  // case's own entry.
-  S3dShell shell(app, "docs.sa6", "sa6_" + cvc::net::oidc::random_token(6));
+  S3dShell shell(app, "docs.sa6", "sa6");
   Runtime &rt = shell.rt();
   ASSERT_TRUE(shell.opened());
   ASSERT_EQ(rt.spawn_groups().size(), 2u);
@@ -17874,4 +17875,80 @@ TEST(AriadneIsolatedDocs, S3bA_IdleCountsTheSpawnGroups) {
   EXPECT_EQ(art.runtime().spawn_groups()[0]->sched().process_count(), 1);
   EXPECT_FALSE(art.idle()) << "idle() missed a running child in a spawn group";
   art.wait_idle(); // no kernel in flight: returns at once
+}
+
+// Quit of a load:ed document's application stops the child its action spawn-isolated into a spawn
+// group: quit_app kills every process under its scope there too, as PA-07b's in an action group.
+TEST(AriadneIsolatedDocs, S3bA_QuitStopsAChildInASpawnGroup) {
+  cvc::app app;
+  spawn_groups(app, 0, "2");
+  Runtime rt(app, "ui.sa9");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, /*strict=*/true, /*quiet=*/true);
+  Widget frag = group({menubar({menu("Mesh", {menu_action("Spawn", R"S((begin
+                                    (spawn-isolated "(while t (sleep 0.01))")
+                                    (state-set "spawned" "1")))S")})}),
+                       window_with_id("FE", "fe", true)});
+  Widget m = group({frag});
+  m.scope = "includes.fe_lab";
+  m.app_name = "FE Lab";
+  rt.set_root(group({menubar({menu("File", {})}), m}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.spawn_groups().size(), 2u);
+  const auto until = [&](auto pred) {
+    for (int frame = 0; frame < 200 && !pred(); ++frame) {
+      rt.render();
+      isolated_frame(app, rt);
+    }
+    return pred();
+  };
+  const auto live = [&] {
+    std::size_t n = 0;
+    for (cvc::state_exec::exec_group *g : rt.spawn_groups())
+      n += live_in(*g, "includes.fe_lab");
+    return n;
+  };
+  mb.pick = "Spawn";
+  rt.render();
+  isolated_frame(app, rt);
+  mb.pick.clear();
+  ASSERT_TRUE(until([&] { return isolated_value(app, "ui.sa9.includes.fe_lab.spawned") == "1"; }));
+  ASSERT_TRUE(until([&] { return live() == 1; })) << "the child does not run in a spawn group";
+  mb.pick = "Quit FE Lab";
+  rt.render();
+  isolated_frame(app, rt);
+  mb.pick.clear();
+  EXPECT_TRUE(until([&] { return live() == 0; }))
+      << "Quit left the spawn-isolated child running in its spawn group";
+}
+
+// Closing a local mount stops the child its program spawn-isolated into a spawn group (close_mount
+// quits its scope, quit_app above).
+TEST(AriadneIsolatedDocs, S3bA_ClosingAMountStopsItsChildInASpawnGroup) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  spawn_groups(app, 0, "2");
+  S3dShell shell(app, "docs.sa10", "sa10");
+  Runtime &rt = shell.rt();
+  ASSERT_TRUE(shell.opened());
+  ASSERT_EQ(rt.spawn_groups().size(), 2u);
+  const auto live = [&] {
+    std::size_t n = 0;
+    for (cvc::state_exec::exec_group *g : rt.spawn_groups())
+      n += live_in(*g, "includes.loc");
+    return n;
+  };
+  std::string how = "pending";
+  ASSERT_TRUE(rt.run_program_in_mount("loc", "(spawn-isolated \"(while t (sleep 0.01))\")",
+                                      [&](const std::string &h) { how = h; }));
+  ASSERT_TRUE(pump_until(rt, [&] { return how != "pending" && live() == 1; }))
+      << how << "; " << live() << " child(ren) in the spawn groups";
+  EXPECT_EQ(how, "");
+  cvc::state::instance(app)("docs.sa10.apps").removeChild("loc");
+  EXPECT_TRUE(pump_until(rt, [&] {
+    const std::vector<Runtime::MountState> all = rt.mounts();
+    return mount_named(all, "loc") == nullptr && live() == 0;
+  })) << "closing the mount left its spawn-isolated child running in a spawn group";
 }

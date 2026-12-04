@@ -2556,7 +2556,10 @@ struct Runtime::Impl {
   // store, and every scheduler resets the accounts it knows each frame), or it runs as a sandboxed
   // principal (the spawn cap, ps and the process verbs count its own scheduler). So a mount's
   // processes, its children included, are all in the document's group, where quit_app, close_mount
-  // and measure_mounts look for them. Host thread, after ensure_placement.
+  // and measure_mounts look for them. Its spawn-isolated children (S3b) are the exception: they run
+  // in the spawn groups, where quit_app (and close_mount, through it) kills them, and
+  // measure_mounts does not count them, since a mount's budget does not extend to isolated
+  // children (S3-Q4). Host thread, after ensure_placement.
   cvc::state_exec::exec_group *place_action(const std::string &scope);
   // has? in an `any` group, which a worker may pump: the facts and names drain_begin snapshotted
   // on the host thread (S1-Q7), read under names_mutex.
@@ -7628,12 +7631,15 @@ void Runtime::Impl::quit_app(const std::string &scope) {
           for (const int child : ac->children)
             where.kill(child);
         }
-      // Every process under it, in the document's group and in its action groups (S3d), where an
-      // action placed there spawned its children.
+      // Every process under it, in the document's group, its action groups (S3d), where an action
+      // placed there spawned its children, and its spawn groups (S3b), where a spawn-isolated child
+      // keeps its parent's scope.
       const std::string rel = cvc::state_exec::process_scope(scope, prefix);
       std::vector<cvc::state_exec::async_scheduler *> scheds{&sched};
       for (const auto &ag : action_groups_)
         scheds.push_back(&ag->group->sched());
+      for (const auto &sg : spawn_groups_)
+        scheds.push_back(&sg->group->sched());
       for (cvc::state_exec::async_scheduler *s : scheds)
         for (const cvc::state_exec::process_info &p : s->list_processes())
           if (p.owner == owner_ && !cvc::state_exec::is_finished(p.status) &&
