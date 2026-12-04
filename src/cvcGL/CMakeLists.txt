@@ -1147,6 +1147,12 @@ add_executable(cvcgl_room_view test/cvcgl_room_view.cpp)
 target_link_libraries(cvcgl_room_view PRIVATE cvcGL)
 add_test(NAME cvcgl_room_view COMMAND cvcgl_room_view)
 
+# OW7f: walking without a relay -- the user a participant of the world's local holon, through
+# AriRuntime (local_user.h): walks on W, followed by the camera, swims out of their depth.
+add_executable(cvcgl_local_user test/cvcgl_local_user.cpp)
+target_link_libraries(cvcgl_local_user PRIVATE cvcGL)
+add_test(NAME cvcgl_local_user COMMAND cvcgl_local_user)
+
 # AriRuntime switching documents (arigl's gallery): each load clears the last one's scene.
 add_executable(cvcgl_ari_switch test/cvcgl_ari_switch.cpp)
 target_link_libraries(cvcgl_ari_switch PRIVATE cvcGL)
@@ -2030,6 +2036,7 @@ endif()
 # (CMake/CvcHostStack.cmake). Names not built here are skipped.
 include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden cvcgl_ariadne_views
+                        cvcgl_local_user
                         cvcgl_ariadne_volume_restyle
                         cvcgl_ariadne_view_stacking cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench
                         cvcgl_ariadne_shell_apps
