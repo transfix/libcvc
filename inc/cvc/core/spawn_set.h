@@ -33,10 +33,10 @@
 //   the gate left, the next group tried with the same entry; with none left, RuntimeError.
 //   The gate is entered before the host's spawn context runs, so a context slower than
 //   pool.kill_owner's bound on its wait for the gate (10 s) makes its child after kill_owner has
-//   returned. Spawn entries are not capped, and a drain applies every queued one outside the
-//   pump's budget: a host that places from its own threads (spawn(), place()) while the drive runs
-//   paces itself, or a busy group's pump may never end (R3a F3; backpressure for spawn entries is
-//   an open item). DSL parents need nothing: each runs under its own budget.
+//   returned. Spawn entries are not capped, and a drain applies every queued one, not bounded by
+//   the pump's budget: a host that places from its own threads (spawn(), place()) while the drive
+//   runs paces itself, or a busy group's pump may never end (R3a F3; backpressure for spawn
+//   entries is an open item). DSL parents need nothing: each runs under its own budget.
 // - The child's context: options::context when set; else the parent's spawn_context on a view of
 //   the parent's context; else make_spawn_context()'s default. The view is the parent's context
 //   with sched, host and tracker set to the target group's, its document null unless

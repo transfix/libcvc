@@ -3166,8 +3166,9 @@ and 9.1).
     children on each spawn group's scheduler (`reap_spawned`), and `pump_frame`'s fallback lists
     the spawn groups, so a host that calls `drain()` alone pumps them too.
   - **Quit, close_mount and Restart.** `quit_app` (which `close_mount` and `restart_app` call)
-    first applies each spawn group's queued spawn entries, on the host thread under the group's
-    token, between frames, so a child whose entry was still queued exists; then its kill by scope
+    first applies each spawn group's queued ingress (its spawn entries among it), on the host
+    thread under the group's token, between frames, so a child whose entry was still queued
+    exists; then its kill by scope
     walks the spawn groups too. So an application's Quit, Restart, or closing its mount kills its
     spawn-isolated children there, a child still queued at Quit included (R3b F1: frame groups are
     pumped once a frame, so an entry posted after its group's pump waits for the next frame, and
@@ -3632,7 +3633,7 @@ arguments raise, and `script`, `name` and `priority` are read as `spawn`'s.
 
   `place` enters the owner's gate (step 2) before the host's spawn context runs (step 3), so a
   context slower than `pool.kill_owner`'s 10 s bound (4.5) makes its child after that call has
-  returned. One drain applies every spawn entry queued at a group, uncapped and not charged to the
+  returned. One drain applies every spawn entry queued at a group, uncapped and not bounded by the
   pump's budget, so a host that places from threads of its own (`spawn_set::spawn`, or `place`
   through the registry) while the set's groups are driven paces itself: a DSL parent is paced by
   its own step budget, and Ariadne and pycvc place only from their programs. Backpressure for
