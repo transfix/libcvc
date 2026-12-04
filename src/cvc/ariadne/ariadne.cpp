@@ -1943,6 +1943,34 @@ struct Runtime::Impl {
     ComposedFilePicker composed;
   };
   std::shared_ptr<FilePickHub> file_pick = std::make_shared<FilePickHub>();
+  // §5.32 the Runtime's own dialogs: (message-box), (file-dialog), and the message_box: and
+  // file_dialog: widgets. A stack drawn after the document (emit_dialogs), the top one taking the
+  // input and every other window drawn disabled. Only the host thread opens, draws and answers
+  // them; a program's cancel reaches its dialog through `cancelled`.
+  struct DialogHub {
+    struct Open {
+      std::unique_ptr<ComposedDialog> dialog;
+      std::shared_ptr<std::atomic<bool>> cancelled; // its program is gone: close it unanswered
+      std::string owner; // the instance key of the widget that opened it ("" a program's)
+    };
+    std::vector<Open> stack;
+    unsigned serial = 0;
+  };
+  std::shared_ptr<DialogHub> dialogs = std::make_shared<DialogHub>();
+  void emit_dialogs();
+  void emit_dialog_widget(const Widget &w);
+  // §5.32 modal windows. At each frame's start: whether one of the Runtime's dialogs is open (then
+  // every window of the document's is blocked), and which of the document's `modal:` windows drawn
+  // last frame is on top (the one opened last; every other window is blocked). A blocked window,
+  // the menu bar and the main view are drawn disabled. The Runtime's own windows (the sheet, an
+  // ask, the notifications) never are.
+  bool modal_runtime_ = false;
+  std::string modal_top_;                                        // a backend id
+  std::map<std::string, std::uint64_t> modal_since_, modal_now_; // backend id -> its opening
+  std::uint64_t modal_seq_ = 0;
+  bool runtime_windows_ = false; // drawing the Runtime's own windows
+  bool modal_active() const { return modal_runtime_ || !modal_top_.empty(); }
+  bool modal_blocked(const Widget &w);
   // (file-pick), (file-info) and (file-forget), bound into the program's env as they are in every
   // group (install_host_verbs): file-info and file-forget lock the app's PickedFiles, and
   // file-pick parks its program on `host` and opens the picker on the host thread: through the
@@ -4684,7 +4712,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
   const bool cell = std::exchange(next_is_cell, false); // a grid's cell (§5.26)
   // §4 read-lane: wrap the widget (and its subtree, emitted within the cases) in the
   // backend's disabled scope when a reactive enabled_when/disabled_when says so.
-  const bool dis = disabled(w);
+  // §5.32 and a window under a modal one, and the menu bar while one is open.
+  const bool dis = disabled(w) || modal_blocked(w);
   // §5.26 the colour scope around one leaf (a button's, a menu item's): drawn in the widget's
   // colour this frame, when it has one.
   const auto tinted = [&](auto &&draw) {
@@ -4881,6 +4910,16 @@ void Runtime::Impl::emit_node(const Widget &w) {
     // click, or a document writing the key) comes to the front, as it covers the others.
     if (maximized && !maximized_shown.count(max_path))
       raise = true;
+    // §5.32 a modal window: the backend's modal chrome (before the raise, which its Begin takes),
+    // and to the front the frame it opens.
+    if (w.modal) {
+      const std::string mid = scope_stack.empty() ? id : id + "@" + current_prefix();
+      const auto since = modal_since_.find(mid);
+      if (since == modal_since_.end())
+        raise = true;
+      modal_now_[mid] = since == modal_since_.end() ? ++modal_seq_ : since->second;
+      b.next_window_modal();
+    }
     if (raise)
       b.focus_next_window();
     b.next_window_resizable(w.resizable);
@@ -4999,6 +5038,11 @@ void Runtime::Impl::emit_node(const Widget &w) {
 
   case Kind::Separator:
     b.separator();
+    break;
+
+  case Kind::MessageDialog: // §5.32 nothing of its own: the Runtime's dialog, while its key is true
+  case Kind::FileDialog:
+    emit_dialog_widget(w);
     break;
 
   case Kind::Spinner: {
@@ -6781,11 +6825,25 @@ void Runtime::Impl::render() {
   mirror_apps();
   refresh_view_grants(); // 4.14 who may ask for the main window, as their grants now stand
   refresh_open_gate();   // 4.12 (SH14) who may ask to open a document, and where it would open
+  // §5.32 who is modal this frame: a Runtime dialog, else the document's modal window opened last.
+  modal_runtime_ = !dialogs->stack.empty() || file_pick->composed.active();
+  modal_top_.clear();
+  {
+    std::uint64_t latest = 0;
+    for (const auto &[mid, seq] : modal_since_)
+      if (seq > latest) {
+        latest = seq;
+        modal_top_ = mid;
+      }
+  }
   backend->begin_frame();
   clicks_fired = 0;
   instance_path.clear();
   // §5.13 the fullscreen view, when one is open, in place of the whole tree.
   if (!fullscreen.active || !emit_fullscreen()) {
+    const bool blocked = modal_active(); // §5.32 the main view and a bar of the Runtime's own
+    if (blocked)
+      backend->begin_disabled();
     emit_main_window(); // ARIADNE_SHELL.md 4.14 behind every window, before the menu bar
     // §5.9: a document with no menubar but a closable window gets a menubar holding just the
     // Windows menu, so a window closed with its X can be opened again.
@@ -6812,21 +6870,33 @@ void Runtime::Impl::render() {
         emit_app_menus();
       });
     }
+    if (blocked)
+      backend->end_disabled();
     emit(root);
     // §5.30 the document's own right-click menu, over the main view: after every window, so a
     // window's or a group's menu under the pointer opens instead.
     if (root.repeat.empty() && visible(root) && context_menu_shown(root, ContextMenuOver::Main))
       run_walk([&] { emit_context_menu(root, ContextMenuOver::Main, main_view_pick); });
+    runtime_windows_ = true;   // §5.32 none of these is blocked by a modal window
     emit_notify_window();      // §5.24, while Show all... has it open
     emit_budget_window();      // ARIADNE_SHELL.md 4.11, while a notice's click has it open
     emit_ask_window();         // 4.5 while an application asks the user
     emit_permissions_window(); // 4.5 while an application's Permissions... has it open
     emit_sheet_window();       // 4.12 (SH14) while a document waits for the user to open it
+    runtime_windows_ = false;
     // §10.8 the Runtime's own "Open file" window, over the document, while a (file-pick) waits
-    // on it.
+    // on it; under a dialog of §5.32 that opened since, disabled.
     if (file_pick->cancel.exchange(false))
       file_pick->composed.close();
+    const bool under = file_pick->composed.active() && !dialogs->stack.empty();
+    if (under)
+      backend->begin_disabled();
     file_pick->composed.emit(*backend);
+    if (under)
+      backend->end_disabled();
+    emit_dialogs();                // §5.32 the message boxes and file dialogs, over everything
+    modal_since_.swap(modal_now_); // the document's modal windows drawn this frame
+    modal_now_.clear();
   }
   players_end_walk(); // §5.13: a player whose widget this walk did not draw stops
   // §5.30 a menu this walk did not draw (its widget hidden, its window closed) is closed.
@@ -12459,21 +12529,21 @@ std::string trimmed(const std::string &s) {
 
 // (file-pick [OPTS])'s options: accept (a list of ".ext" / "type/sub" / "type/*", or one string of
 // them joined by commas, as an <input accept> is), multiple, title, dir.
-FilePickRequest file_pick_request(std::span<const cvc::state_exec::value_t> args) {
+FilePickRequest file_pick_request(std::span<const cvc::state_exec::value_t> args,
+                                  const std::string &verb = "file-pick") {
   namespace se = cvc::state_exec;
   FilePickRequest req;
   if (args.size() > 1)
-    throw se::dsl_error("TypeError", "file-pick: expected at most one argument, an options dict");
+    throw se::dsl_error("TypeError", verb + ": expected at most one argument, an options dict");
   if (args.empty() || args[0].is_nil())
     return req;
   const se::dict_ptr *d = std::get_if<se::dict_ptr>(&args[0].v);
   if (!d)
-    throw se::dsl_error("TypeError",
-                        "file-pick: the options are a dict, not " + args[0].type_name());
-  const auto text = [](const se::value_t &v, const char *key) {
+    throw se::dsl_error("TypeError", verb + ": the options are a dict, not " + args[0].type_name());
+  const auto text = [&verb](const se::value_t &v, const char *key) {
     const std::string *s = std::get_if<std::string>(&v.v);
     if (!s)
-      throw se::dsl_error("TypeError", std::string("file-pick: '") + key + "' is a string");
+      throw se::dsl_error("TypeError", verb + ": '" + key + "' is a string");
     return *s;
   };
   for (const auto &[key, v] : **d) {
@@ -12495,8 +12565,9 @@ FilePickRequest file_pick_request(std::span<const cvc::state_exec::value_t> args
         if (p.empty())
           continue;
         if (p[0] != '.' && p.find('/') == std::string::npos)
-          throw se::dsl_error("ValueError", "file-pick: an 'accept' entry is \".ext\", "
-                                            "\"type/subtype\" or \"type/*\", not \"" +
+          throw se::dsl_error("ValueError", verb +
+                                                ": an 'accept' entry is \".ext\", "
+                                                "\"type/subtype\" or \"type/*\", not \"" +
                                                 p + "\"");
         req.accept.push_back(p);
       }
@@ -12508,7 +12579,7 @@ FilePickRequest file_pick_request(std::span<const cvc::state_exec::value_t> args
       req.dir = text(v, "dir");
     } else {
       throw se::dsl_error("ValueError",
-                          "file-pick: no option '" + key + "' (accept, multiple, title, dir)");
+                          verb + ": no option '" + key + "' (accept, multiple, title, dir)");
     }
   }
   return req;
@@ -12543,6 +12614,107 @@ MediaSave save_url_request(std::span<const cvc::state_exec::value_t> args) {
     (key == "name" ? m.name : key == "mime" ? m.mime : m.auth) = *s;
   }
   return m;
+}
+
+// §5.32 (message-box TEXT [OPTS])'s arguments: its text, and the options title, kind (info,
+// warning, error, question), buttons (a list, or one comma-separated text), input (a state key the
+// text field edits: `input_key`, as written) and password.
+MessageBoxRequest message_box_request(std::span<const cvc::state_exec::value_t> args,
+                                      std::string &input_key) {
+  namespace se = cvc::state_exec;
+  if (args.empty() || args.size() > 2)
+    throw se::dsl_error("TypeError", "message-box: (message-box TEXT [OPTS])");
+  const std::string *text = std::get_if<std::string>(&args[0].v);
+  if (!text)
+    throw se::dsl_error("TypeError",
+                        "message-box: the text is a string, not " + args[0].type_name());
+  MessageBoxRequest req;
+  req.text = *text;
+  if (args.size() < 2 || args[1].is_nil())
+    return req;
+  const se::dict_ptr *d = std::get_if<se::dict_ptr>(&args[1].v);
+  if (!d)
+    throw se::dsl_error("TypeError",
+                        "message-box: the options are a dict, not " + args[1].type_name());
+  const auto str = [](const se::value_t &v, const char *key) {
+    const std::string *s = std::get_if<std::string>(&v.v);
+    if (!s)
+      throw se::dsl_error("TypeError", std::string("message-box: '") + key + "' is a string");
+    return *s;
+  };
+  for (const auto &[key, v] : **d) {
+    if (key == "title") {
+      req.title = str(v, "title");
+    } else if (key == "kind") {
+      req.kind = str(v, "kind");
+      if (req.kind != "info" && req.kind != "warning" && req.kind != "error" &&
+          req.kind != "question")
+        throw se::dsl_error("ValueError", "message-box: 'kind' is info, warning, error or "
+                                          "question, not \"" +
+                                              req.kind + "\"");
+    } else if (key == "buttons") {
+      std::vector<std::string> parts;
+      if (const se::list_ptr *l = std::get_if<se::list_ptr>(&v.v)) {
+        for (const se::value_t &e : **l)
+          parts.push_back(str(e, "buttons"));
+      } else {
+        const std::string all = str(v, "buttons");
+        for (std::size_t at = 0; at <= all.size();) {
+          const std::size_t comma = std::min(all.find(',', at), all.size());
+          parts.push_back(trimmed(all.substr(at, comma - at)));
+          at = comma + 1;
+        }
+      }
+      for (std::string &b : parts)
+        if (!b.empty())
+          req.buttons.push_back(std::move(b));
+      if (req.buttons.size() > 8)
+        throw se::dsl_error("ValueError", "message-box: at most 8 buttons");
+    } else if (key == "input") {
+      input_key = str(v, "input");
+      req.input = !input_key.empty();
+    } else if (key == "password") {
+      req.password = v.is_truthy();
+    } else {
+      throw se::dsl_error("ValueError", "message-box: no option '" + key +
+                                            "' (title, kind, buttons, input, password)");
+    }
+  }
+  return req;
+}
+
+// What (file-pick) and (file-dialog) return for the files picked: a dict for each, each held by
+// the app under a new handle.
+cvc::state_exec::value_t picked_list(cvc::app &app,
+                                     const std::vector<std::shared_ptr<FileSource>> &files,
+                                     const std::string &verb) {
+  namespace se = cvc::state_exec;
+  PickedFiles &table = picked_files(app);
+  if (table.size() + files.size() > PickedFiles::kMaxFiles)
+    throw std::runtime_error(verb + ": the app holds " + std::to_string(PickedFiles::kMaxFiles) +
+                             " files already; (file-forget H) some first");
+  std::vector<se::value_t> out;
+  for (const std::shared_ptr<FileSource> &f : files)
+    if (f)
+      out.push_back(file_dict(table.add(f), *f));
+  return se::make_list(std::move(out));
+}
+
+// §5.32 where a file dialog for programs in `scope` lists: within the document's file access. A
+// local document's is anywhere (opts.root ""), and in a browser page its private files; a
+// sandboxed one's is its own files (sandbox_files_root), and "" with `why` set when it has none.
+FilePickerOptions file_dialog_options(cvc::app &app, const std::string &scope, std::string *why) {
+  FilePickerOptions opts;
+  opts.id_prefix = "ariadne.file_dialog";
+  const ScopePrincipal who = scope_principal(app, scope);
+  if (who.local()) {
+    opts.browser = true; // falls back to the disk where the page has no private files
+    return opts;
+  }
+  opts.root = sandbox_files_root(who);
+  if (opts.root.empty() && why)
+    *why = "a document from " + who.principal + " has no files it may read";
+  return opts;
 }
 
 std::string handle_arg(const char *verb, std::span<const cvc::state_exec::value_t> args) {
@@ -12615,16 +12787,7 @@ void Runtime::Impl::bind_file_verbs(const std::shared_ptr<cvc::state_exec::envir
               try {
                 if (!error.empty())
                   throw std::runtime_error("file-pick: " + error);
-                PickedFiles &table = picked_files(*app_ptr);
-                if (table.size() + files.size() > PickedFiles::kMaxFiles)
-                  throw std::runtime_error("file-pick: the app holds " +
-                                           std::to_string(PickedFiles::kMaxFiles) +
-                                           " files already; (file-forget H) some first");
-                std::vector<se::value_t> out;
-                for (const std::shared_ptr<FileSource> &f : files)
-                  if (f)
-                    out.push_back(file_dict(table.add(f), *f));
-                value = se::make_list(std::move(out));
+                value = picked_list(*app_ptr, files, "file-pick");
               } catch (...) {
                 failure = std::current_exception();
               }
@@ -12675,6 +12838,139 @@ void Runtime::Impl::bind_file_verbs(const std::shared_ptr<cvc::state_exec::envir
                               const std::shared_ptr<FileSource> f = picked_files(*app_ptr).find(h);
                               return f ? file_dict(h, *f) : se::value_t();
                             });
+  // §5.32 (message-box TEXT [OPTS]) / (message-box-async ...): a message box over the document,
+  // modal (every other window takes no input meanwhile). The program parks until the user presses
+  // a button, and gets its label, or closes the box, and gets "". With `input` its text field
+  // edits that key of the program's scope as the user types. Bound where there is a backend:
+  // (has? "message-box"). Opened, drawn and answered on the host thread, as file-pick's window is.
+  const std::weak_ptr<DialogHub> weak_dialogs = dialogs;
+  const std::string doc_prefix = prefix;
+  if (backend)
+    se::register_async_fn(
+        env, host, "message-box",
+        [app_ptr, weak_dialogs, ref, group, &host, scope,
+         doc_prefix](std::span<const se::value_t> args) -> se::async_work {
+          std::string input;
+          const MessageBoxRequest req = message_box_request(args, input);
+          // The field's key, in the program's scope; a mounted document's names nothing above it.
+          if (!input.empty() && input.front() == '/' && scope != doc_prefix)
+            throw se::dsl_error("PermissionError", "message-box: '" + input +
+                                                       "' is outside this program's scope "
+                                                       "(a leading '/')");
+          const std::string key = input.empty() ? std::string() : resolve_bind(scope, input);
+          se::async_work work;
+          work.start = [app_ptr, weak_dialogs, ref, group, req, key,
+                        fin = host.make_finisher()](const std::shared_ptr<se::async_call> &call) {
+            if (!weak_dialogs.lock() || !ref.lock())
+              throw std::runtime_error("message-box: the document is gone");
+            auto cancelled = std::make_shared<std::atomic<bool>>(false);
+            auto settled = std::make_shared<std::atomic<bool>>(false);
+            const auto answer = [fin, call, settled](std::string button, std::string error) {
+              if (settled->exchange(true) || call->cancel_requested())
+                return; // its host may be gone
+              std::exception_ptr failure;
+              if (!error.empty())
+                failure = std::make_exception_ptr(std::runtime_error("message-box: " + error));
+              if (call->settle(error.empty() ? se::value_t(std::move(button)) : se::value_t(),
+                               failure))
+                fin.finish(call);
+            };
+            call->on_cancel([cancelled] { cancelled->store(true); }); // emit_dialogs closes it
+            std::function<void()> open = [app_ptr, weak_dialogs, ref, req, key, cancelled, answer] {
+              if (cancelled->load())
+                return;
+              const std::shared_ptr<DialogHub> hub = weak_dialogs.lock();
+              const std::shared_ptr<Backend *> drawing = ref.lock();
+              if (!hub || !drawing || !*drawing) {
+                answer(std::string(), "there is no window here to show it in");
+                return;
+              }
+              MessageBoxField field;
+              MessageBoxStore store;
+              if (!key.empty()) {
+                field = [app_ptr, key] { return read_string(*app_ptr, key); };
+                store = [app_ptr, key](const std::string &t) {
+                  write<std::string>(*app_ptr, key, t);
+                };
+              }
+              hub->stack.push_back(
+                  {std::make_unique<ComposedMessageBox>(
+                       req, [answer](std::string b) { answer(std::move(b), std::string()); },
+                       ++hub->serial, std::move(field), std::move(store)),
+                   cancelled, std::string()});
+            };
+            if (group)
+              app_ptr->exec_pool().run_on_host(*group, std::move(open));
+            else
+              open();
+          };
+          return work;
+        },
+        io);
+  // §5.32 (file-dialog [OPTS]) / (file-dialog-async ...): the Runtime's own file dialog, modal,
+  // listing within the document's file access (file_dialog_options): a local document's disk, or
+  // in a browser page its private files and the page's picker; a sandboxed one's own files. It
+  // never shows the system's dialog (that is file-pick's). file-pick's options and answer: a list
+  // of {handle name size type}, empty when the user cancelled. Bound where there is a backend:
+  // (has? "file-dialog").
+  if (backend)
+    se::register_async_fn(
+        env, host, "file-dialog",
+        [app_ptr, weak_dialogs, ref, group, &host,
+         scope](std::span<const se::value_t> args) -> se::async_work {
+          const FilePickRequest req = file_pick_request(args, "file-dialog");
+          se::async_work work;
+          work.start = [app_ptr, weak_dialogs, ref, group, req, scope,
+                        fin = host.make_finisher()](const std::shared_ptr<se::async_call> &call) {
+            if (!weak_dialogs.lock() || !ref.lock())
+              throw std::runtime_error("file-dialog: the document is gone");
+            auto cancelled = std::make_shared<std::atomic<bool>>(false);
+            auto settled = std::make_shared<std::atomic<bool>>(false);
+            FilePickDone done = [app_ptr, fin, call,
+                                 settled](std::vector<std::shared_ptr<FileSource>> files,
+                                          std::string error) {
+              if (settled->exchange(true) || call->cancel_requested())
+                return;
+              se::value_t value;
+              std::exception_ptr failure;
+              try {
+                if (!error.empty())
+                  throw std::runtime_error("file-dialog: " + error);
+                value = picked_list(*app_ptr, files, "file-dialog");
+              } catch (...) {
+                failure = std::current_exception();
+              }
+              if (call->settle(std::move(value), failure))
+                fin.finish(call);
+            };
+            call->on_cancel([cancelled] { cancelled->store(true); });
+            std::function<void()> open = [app_ptr, weak_dialogs, ref, req, scope, cancelled, done] {
+              if (cancelled->load())
+                return;
+              const std::shared_ptr<DialogHub> hub = weak_dialogs.lock();
+              const std::shared_ptr<Backend *> drawing = ref.lock();
+              if (!hub || !drawing || !*drawing) {
+                done({}, "there is no window here to show it in");
+                return;
+              }
+              std::string why;
+              const FilePickerOptions opts = file_dialog_options(*app_ptr, scope, &why);
+              if (!why.empty()) {
+                done({}, why);
+                return;
+              }
+              auto picker = std::make_unique<ComposedFilePicker>();
+              picker->open(req, done, opts);
+              hub->stack.push_back({std::move(picker), cancelled, std::string()});
+            };
+            if (group)
+              app_ptr->exec_pool().run_on_host(*group, std::move(open));
+            else
+              open();
+          };
+          return work;
+        },
+        io);
   // (file-forget H): let go of a picked file; #t when the app held it.
   se::builtins::register_fn(
       env, "file-forget", [app_ptr](std::span<const se::value_t> args) -> se::value_t {
@@ -12720,6 +13016,123 @@ void Runtime::Impl::bind_file_verbs(const std::shared_ptr<cvc::state_exec::envir
           return work;
         },
         io);
+}
+
+// ---- §5.32 dialogs and modal windows ------------------------------------------------------------
+
+bool Runtime::Impl::modal_blocked(const Widget &w) {
+  if (runtime_windows_ || !modal_active())
+    return false;
+  if (w.kind == Kind::Menubar)
+    return true;
+  if (w.kind != Kind::Window)
+    return false;
+  if (modal_runtime_)
+    return true; // a dialog of the Runtime's is over every window of the document's
+  const std::string &id = w.id.empty() ? w.label : w.id;
+  return (scope_stack.empty() ? id : id + "@" + current_prefix()) != modal_top_;
+}
+
+void Runtime::Impl::emit_dialogs() {
+  DialogHub &h = *dialogs;
+  // A program gone since closes its dialog unanswered; one answered last frame goes.
+  for (DialogHub::Open &o : h.stack)
+    if (o.cancelled && o.cancelled->load() && o.dialog->active())
+      o.dialog->close();
+  std::erase_if(h.stack, [](const DialogHub::Open &o) { return !o.dialog->active(); });
+  // Bottom to top, each under the next disabled. An answer may open another (a widget's on: runs
+  // at the next drain, a program's next pump), so the count is taken now.
+  const std::size_t n = h.stack.size();
+  for (std::size_t i = 0; i < n; ++i) {
+    ComposedDialog *d = h.stack[i].dialog.get();
+    const bool under = i + 1 < n;
+    if (under)
+      backend->begin_disabled();
+    d->emit(*backend);
+    if (under)
+      backend->end_disabled();
+  }
+  std::erase_if(h.stack, [](const DialogHub::Open &o) { return !o.dialog->active(); });
+}
+
+void Runtime::Impl::emit_dialog_widget(const Widget &w) {
+  // One dialog per instance: opened when its show: key turns true, closed unanswered when the key
+  // turns false first. An answer writes bind:, clears show: and runs on: in the widget's scope.
+  const std::string owner = instance_key();
+  DialogHub &h = *dialogs;
+  const auto open_one = std::find_if(h.stack.begin(), h.stack.end(), [&](const DialogHub::Open &o) {
+    return o.owner == owner && o.dialog->active();
+  });
+  const std::string show_path = w.dialog.show.empty() ? std::string() : resolve(w.dialog.show);
+  const bool show = !show_path.empty() && read_bool_or(app, show_path, 0) != 0;
+  if (!show) {
+    if (open_one != h.stack.end())
+      open_one->dialog->close(); // emit_dialogs drops it
+    return;
+  }
+  if (open_one != h.stack.end())
+    return;
+  const std::string scope = current_prefix();
+  const std::string bind = w.bind.empty() ? std::string() : resolve(w.bind);
+  const std::string on = w.on, functions = current_functions();
+  // Its answer, on the host thread from emit_dialogs: this Runtime's, which outlives its stack.
+  const auto answer = [this, show_path, bind, on, scope, functions](const std::string &value) {
+    if (!bind.empty())
+      write<std::string>(app, bind, value);
+    write<int>(app, show_path, 0);
+    if (!on.empty()) {
+      queued_events.push_back({on, scope});
+      queued_events.back().functions = functions;
+    }
+  };
+  if (w.kind == Kind::MessageDialog) {
+    MessageBoxRequest req;
+    req.text = is_expr(w.label) ? eval_text_or_literal(w.label) : w.label;
+    req.title = w.dialog.title;
+    req.kind = w.dialog.kind;
+    req.buttons = w.options;
+    req.input = !w.dialog.input.empty();
+    req.password = w.password;
+    MessageBoxField field;
+    MessageBoxStore store;
+    if (req.input) {
+      const std::string key = resolve(w.dialog.input);
+      field = [this, key] { return read_string(app, key); };
+      store = [this, key](const std::string &t) { write<std::string>(app, key, t); };
+    }
+    h.stack.push_back({std::make_unique<ComposedMessageBox>(
+                           req, [answer](std::string b) { answer(b); }, ++h.serial,
+                           std::move(field), std::move(store)),
+                       nullptr, owner});
+    return;
+  }
+  FilePickRequest req;
+  req.accept = w.options;
+  req.title = w.label;
+  req.dir = w.dialog.dir;
+  std::string why;
+  const FilePickerOptions opts = file_dialog_options(app, scope, &why);
+  if (!why.empty()) {
+    warn_once("ari: file_dialog '" + w.label + "': " + why);
+    answer(std::string());
+    return;
+  }
+  auto picker = std::make_unique<ComposedFilePicker>();
+  picker->open(
+      req,
+      [this, answer](std::vector<std::shared_ptr<FileSource>> files, const std::string &error) {
+        std::string handle;
+        if (error.empty() && !files.empty() && files.front()) {
+          handle = picked_files(app).add(files.front());
+          if (handle.empty())
+            warn_once("ari: a file_dialog's file was not kept: the app holds " +
+                      std::to_string(PickedFiles::kMaxFiles) +
+                      " files already; (file-forget H) some first");
+        }
+        answer(handle);
+      },
+      opts);
+  h.stack.push_back({std::move(picker), nullptr, owner});
 }
 
 // ---- §5.29 saving a picture or a video ----------------------------------------------------------

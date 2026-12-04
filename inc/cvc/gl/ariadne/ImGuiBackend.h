@@ -63,6 +63,7 @@ public:
   bool item_has_keyboard() const override { return m_fieldKeyboard; }
   bool next_window_maximize(bool *maximized) override;       // §5.9 a title-bar square button
   void next_window_resizable(bool resizable) override;       // §5.9 `resizable: false`: NoResize
+  void next_window_modal() override; // §5.32 the shade under it, centred, kept in front
   void reset_layout() override; // a new document: each window is laid out afresh when next drawn
   bool begin_grid(const cvc::ariadne::Layout &layout, const char *id) override;
   void grid_next_cell() override;
@@ -385,6 +386,7 @@ private:
   // and, unless it fits its content, its size.
   bool *m_maximize = nullptr;
   bool m_resizable = true; // §5.9 the next window's `resizable:`
+  bool m_modal = false;    // §5.32 the next window is a modal one (next_window_modal)
   struct Unmaximized {
     float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
     bool sized = false;

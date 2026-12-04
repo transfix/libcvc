@@ -672,7 +672,9 @@ also need, using cyconv's SDK numbers:
 - **SDK-7:** `tree` and `table`, with selection bound to state. The data browser and the dev tools
   are built on them.
 - **SDK-4:** `file_dialog` (a native listing within the document's access; the browser's file picker
-  and OPFS), `message_box` and modal windows.
+  and OPFS), `message_box` and modal windows. *Built* with §7.4's verb: `window: modal:`,
+  `message_box:` and `(message-box)`, `file_dialog:` and `(file-dialog)`, in every backend
+  (ARIADNE.md §5.32).
 - **SDK-3:** a toolbar, a status bar, menu shortcuts and icons.
 - **SDK-5:** `input_float` with step, decimals and suffix, and an editable `combo`.
 - **SDK-8, SDK-9:** state and exec introspection for the dev tools.
@@ -691,6 +693,12 @@ file through the app's handlers (volume, geometry, contour, molecule), and puts 
 state tree as a dataset, where the data browser lists it. `data-put` (#1446) does the state-tree
 half today. What is new is a verb that reads a path the user picked into a dataset, natively and
 in the browser (OPFS or an upload), within the document's file access.
+
+*Built:* `(data-open NAME FILE [AS])` (ARIADNE.md §5.17) reads a file `(file-dialog)` or
+`(file-pick)` handed the program as a handle, through the app's decoders, into `data.NAME`; its
+`uri` names the handle, never a path.
+[`open_volume.ari`](../../examples/ariadne/documents/open_volume.ari) is File > Open for a volume. Left: Save through a dialog (a handle to write to), and U6's folder
+picker.
 
 ### 7.5 Parameter panels from parameter tables
 
@@ -773,7 +781,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | CC1 Collections | S–M | §4.2: `volume/`, `mesh/` and `dev/` with forwarders at the old paths, per-collection `INDEX.ari`, the recursive test and globs, the resolver's containment check | — |
 | PP1 Parameter panels | S–M | §7.5's generator, with a test that every port's table yields a panel that loads clean. *Built:* transfix/libcvc#1620, 24 panels in `cvc://components/params/` | — |
 | SDK-7 | L | `tree`, `table`, selection bound to state, in ImGui, FTXUI and tvision | — |
-| SDK-4 + open | M | `file_dialog`, `message_box`, modal windows, §7.4's open verb | — |
+| SDK-4 + open | M | `file_dialog`, `message_box`, modal windows, §7.4's open verb. *Built* (ARIADNE.md §5.32, §5.17) | — |
 | SDK-3, SDK-5 | M | Toolbar, status bar, shortcuts, icons; `input_float`, editable `combo` | — |
 | DT1 Dev tools | M | §7.3's state inspector and exec console in `dev/` | SDK-7, SDK-8, SDK-9 |
 | V0 Filter jobs | S | §2.4; merged in #1621 | — |

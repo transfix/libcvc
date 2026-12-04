@@ -1,15 +1,22 @@
 #ifndef CVC_ARIADNE_FILE_PICKER_H
 #define CVC_ARIADNE_FILE_PICKER_H
 
-// The "Open file" window the Runtime draws for (file-pick) where the host has no picker of its own
-// (docs/ARIADNE.md §10.8): ari's FTXUI and tvision backends, a GL window without SDL, a test's
-// mock. It is made of the backend's own widgets (a window, a message field, a radio list, buttons),
-// so it takes the keys and the pointer as the document's widgets do there, and tvision shows it as
-// one of its windows. Internal to the Runtime (ariadne.cpp); not installed.
+// The "Open file" window the Runtime draws (docs/ARIADNE.md §10.8, §5.32), made of the backend's
+// own widgets (a window, a message field, a radio list, buttons), so it takes the keys and the
+// pointer as the document's widgets do there, and tvision shows it as one of its windows. Two uses:
+//   - (file-pick)'s window where the host has no picker of its own (ari's FTXUI and tvision
+//     backends, a GL window without SDL, a test's mock): the disk, from the working folder;
+//   - (file-dialog) and `file_dialog:` (§5.32) everywhere: a listing within the document's file
+//     access (FilePickerOptions::root), and in a browser page the origin's private files (OPFS)
+//     with a button for the page's own picker, whose file is kept there.
+// Internal to the Runtime (ariadne.cpp); not installed.
+
+#include "dialogs.h"
 
 #include <cstdint>
 #include <cvc/ariadne/files.h>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -18,21 +25,38 @@ namespace ariadne {
 
 class Backend;
 
-class ComposedFilePicker {
+// How a picker lists.
+struct FilePickerOptions {
+  // The folder it may not leave, absolute ("" = anywhere): its listing has no ".." there, and a
+  // name or a path typed that lands outside it is refused. "~" is the home folder only without one.
+  std::string root;
+  // A browser page's private files (browser_files_available) in place of the disk, and a button
+  // for the page's own picker (browser_pick_files) whose file is kept among them.
+  bool browser = false;
+  // Its windows' ids: "<id_prefix>.N", N counting this picker's openings.
+  std::string id_prefix = "ariadne.file_pick";
+};
+
+class ComposedFilePicker : public ComposedDialog {
 public:
   // Show it for `req`. `done` gets one file, or none when the user cancels (the window's close
-  // button, Cancel). A picker shown already is answered as cancelled first.
-  void open(const FilePickRequest &req, FilePickDone done);
-  bool active() const { return active_; }
+  // button, Cancel). A picker shown already is answered as cancelled first. `req.dir` is where it
+  // starts: absolute, or relative to the working folder (to the root's folder, with a root, and in
+  // a browser to its private files' top).
+  void open(const FilePickRequest &req, FilePickDone done, FilePickerOptions opts = {});
+  bool active() const override { return active_; }
   // Close it without answering (the program that asked is gone).
-  void close();
+  void close() override;
+  void cancel() override { finish({}); }
   // Draw it, after the document's tree, and act on what the user did in it last frame.
-  void emit(Backend &b);
+  void emit(Backend &b) override;
 
-  // The window's id while it is open: "ariadne.file_pick.N", N counting this picker's openings.
-  // Each opening is a new window, so a backend places it afresh, over the document's windows,
-  // rather than where (and as far back as) the last one was.
+  // The window's id while it is open: "<id_prefix>.N". Each opening is a new window, so a backend
+  // places it afresh, over the document's windows, rather than where (and as far back as) the last
+  // one was.
   const std::string &window_id() const { return window_id_; }
+  // The folder it shows: a path on disk, or in a browser the private files' folder ("" their top).
+  std::string folder() const;
 
 private:
   struct Entry {
@@ -40,9 +64,13 @@ private:
     bool dir = false;
     std::uint64_t size = 0;
   };
-  void list();                      // read dir_ into entries_
+  void list();                      // read the folder into entries_
   void go(const std::string &text); // Open: a folder enters it, a file picks it
+  void go_browser(const std::string &text);
+  void upload(); // the page's own picker: its file, kept among the private files
   void finish(std::vector<std::shared_ptr<FileSource>> picked);
+  void fill(std::vector<Entry> dirs, std::vector<Entry> files, bool at_top);
+  bool inside_root(const std::filesystem::path &p) const;
 
   bool active_ = false;
   unsigned openings_ = 0;
@@ -50,12 +78,19 @@ private:
   bool fresh_ = false; // its first frame: raise the window and focus the name field
   FilePickRequest req_;
   FilePickDone done_;
-  std::filesystem::path dir_;
+  FilePickerOptions opts_;
+  std::filesystem::path dir_;  // on disk
+  std::filesystem::path root_; // on disk: opts_.root, canonical
+  std::string browser_dir_;    // in a browser: "" the top, "a/b" below
   std::vector<Entry> entries_; // "..", then folders, then the files `accept` takes, by name
   std::size_t hidden_ = 0;     // entries past the cap, not listed
   std::string field_;          // the name field's text
   int selected_ = -1;          // the entry chosen in the list
   std::string error_;          // why the last Open did nothing
+  bool waiting_ = false;       // in a browser: a listing, an open or a copy is out
+  // A browser's answers come later, from its event loop: each holds this opening's token, and one
+  // whose opening is over (closed, answered, opened again) does nothing.
+  std::shared_ptr<unsigned> token_;
 };
 
 } // namespace ariadne

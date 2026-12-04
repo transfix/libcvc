@@ -4282,7 +4282,8 @@ windows:
 
 All three default to `true`. They are the window's own keys: a `resizable:` inside its `layout:`
 is the layout's (a split's panes, a table's columns, §5.8). An `include:` may set any of them for
-that use of the unit.
+that use of the unit. `modal: true` (default `false`) makes the window a dialog: while it is
+open, the other windows and the menu bar take no input (§5.32).
 
 **Resizing.**
 - A window with a `size:` resizes by its edges and corners, and the size the user leaves it at is
@@ -5231,6 +5232,20 @@ or host can write as well.
   nodes bound to `NAME` keep drawing the old dataset until the new one is ready.
 - `(data-generate NAME GENERATOR [PARAMS])` points `data.NAME` at a made dataset, PARAMS a JSON
   object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`.
+- `(data-open NAME FILE [AS])` points `data.NAME` at a file the user picked and starts reading it.
+  FILE is a handle that `file-dialog` or `file-pick` returned (§5.32, §10.8), or the dict they
+  return. The file goes through the same decoders as a fetched one (AS, else by its name: a
+  `.rawiv` is `volume`, an `.off` is `mesh`, a `.pdb` is `molecule`, a `.ser` is `contours`,
+  ...), so it lands on the state tree as a dataset that the scene's nodes and a data browser
+  read. Its `uri` is `picked:N/<name>`, the handle's number and the file's name, never its path.
+  The same handle opened twice is one dataset. The file is read a slice at a time. Natively, and
+  on a worker thread in a browser build with threads, each slice is waited for off the frame. In
+  a browser build without threads, the page's File answers each slice from its event loop, and
+  the frames go on meanwhile. `(data-reload NAME)` reads the file again; a file on disk whose size
+  changed since it was picked fails (`the file changed since it was picked`). A misused call is an
+  error at the call: a handle the app does not hold, or a FILE that is not a handle. A sandboxed
+  document granted the verb opens only the formats on the sandbox's list (ARIADNE_SHELL.md
+  4.12). It returns the store path.
 - `(data-reload NAME)` loads it again (a made dataset is made again from its params).
 - `(data-put NAME ITEM VALUE)` puts VALUE, a data object (a `volume.filter` result), as the
   dataset's output ITEM and raises its rev, so every node viewing `NAME` follows it; it returns
@@ -6987,6 +7002,130 @@ application's record (answers, budget, values) coming back as it opens and not f
 document at the same id, two apps keeping apart, the real `shell.ari`, and the flags.
 `ariadne_saved_settings_web_test` (Emscripten, under node) checks `localStorage` across a reload:
 two node processes on one `--localstorage-file`.
+
+### 5.32 Dialogs: `modal:` windows, message boxes and file dialogs
+
+A dialog asks the user something and waits. Three kinds come with the Runtime: a document's own
+window made **modal**, a **message box**, and a **file dialog**. Each works in every backend:
+ImGui (`arigl`, cvcGL apps, arigl-web), FTXUI and tvision (`ari`), and a test's mock. The message
+box and the file dialog are drawn by the Runtime with the backend's own widgets, as `file-pick`'s
+composed window is (§10.8).
+
+```yaml
+menubar:
+  - menu: File
+    items:
+      - menu_item: Open...
+        on: (state-set "ui.open" #t)
+      - menu_item: Close
+        on: (state-set "ui.ask_close" #t)
+root:
+  - file_dialog: Open a volume
+    accept: [.rawiv, .mrc]
+    show: ui.open                       # opens while this key is true
+    bind: ui.file                       # the picked file's handle ("" cancelled)
+    on: (if (!= (state-get "ui.file") "") (data-open "vol" (state-get "ui.file")))
+  - message_box: Close the volume? It has changes.
+    kind: question
+    buttons: [Close, Cancel]
+    show: ui.ask_close
+    bind: ui.answer
+    on: (if (= (state-get "ui.answer") "Close") (data-load "vol" ""))
+  - window: Rename
+    id: rename
+    modal: true                         # the other windows wait for it
+    closable: true
+    children:
+      - input_text: Name
+        bind: ui.new_name
+```
+
+**Modal windows (`modal: true`).** While a modal window is open, every other window of the
+document, its menu bar and its main view are drawn disabled, so they take no input. It comes to
+the front the frame it opens. When several are open, the one opened last takes the input. It
+closes as any window does (its close box, `tree.<id>.open`, §5.9). An `include:` site may set
+`modal:` on a component's window. The backends draw it this way:
+- ImGui: a shade over the view under it, which dims the other windows and takes the pointer they
+  would get. A new modal window with no place of its own opens in the middle of the view.
+- FTXUI: near the middle of the screen the first time, and kept at the front with the keyboard.
+- tvision: its desktop raises the window each frame.
+
+The Runtime's own windows (an application's ask, the opening sheet, the notifications) are never
+blocked by a modal window.
+
+**Message boxes.** `(message-box TEXT [OPTS])` (and `message-box-async`) shows a message box over
+the document. The program waits, as `file-pick`'s does, until the user presses a button (it
+returns the button's label) or closes the box (it returns `""`). The wait is one step, however
+long the user takes. Its options (an unknown one is an error):
+
+| option | what |
+|---|---|
+| `title` | its title; default by its kind: `Message`, `Warning`, `Error`, `Question` |
+| `kind` | `info` (default), `warning`, `error` or `question`; a warning's and an error's text is drawn in their colour |
+| `buttons` | its buttons, left to right: a list, or one comma-separated string (at most 8); default `OK` |
+| `input` | a state key, in the program's scope, that a text field under the message edits as the user types. Enter in the field presses the first button. A mounted document's key cannot start with `/` |
+| `password` | `#t`: the field shows a mask |
+
+```lisp
+(set why "")
+(if (= (message-box "Ban this user?" (dict "kind" "warning" "buttons" (list "Ban" "Cancel")
+                                            "input" "ban.reason"))
+       "Ban")
+    (ban user (state-get "ban.reason")))
+```
+
+A `message_box:` widget is the same box, declared. Its label is the text (an expression is read
+when it opens), and `title:`, `kind:`, `buttons:`, `input:` and `password:` are the options. It
+draws nothing of its own. It opens when its `show:` key turns true, and it closes with no answer
+if the key turns false first. An answer writes the button's label (`""` for the close box) to
+`bind:`, sets `show:` to 0, and then runs `on:` in the widget's scope.
+
+**File dialogs.** `(file-dialog [OPTS])` (and `file-dialog-async`) is the Runtime's own file
+dialog: a listing within the document's file access. It takes `file-pick`'s options (`accept`,
+`title`, `dir`, `multiple`) and gives `file-pick`'s answer: a list of `{handle name size type}`,
+empty when the user cancelled. The program gets a handle, never a path (§10.8). It differs from
+`file-pick` in where it looks:
+- **A local document** lists the disk, from `dir` (default: the working folder). Unlike
+  `file-pick`, it never shows the system's dialog, so it looks and behaves the same in every
+  backend.
+- **A sandboxed document** (a `file:` or `remote:` principal granted the verb, ARIADNE_SHELL.md
+  4.12) lists only its own files (`sandbox_files_root`): no `..` above them, and a name or path
+  typed that lands outside is refused (`That is outside this document's files`). One with no
+  files of its own gets an error.
+- **In a browser page** (arigl-web, `ari.html`): the page's private files, the browser's origin
+  private file system (OPFS), in place of a disk. These are the files the user brought in before.
+  A **From this computer...** button opens the page's file picker, and the file chosen there is
+  kept among the private files, so it is still listed after a reload, and is the answer. A
+  browser that cannot write them (no `createWritable`) answers with the picked file itself.
+  Without private files (node, an old browser) the listing is the build's file system, as
+  natively.
+
+The window shows the folder, a name field (type a name or a relative path, then Enter), the
+folders, then the files `accept` takes, and Open and Cancel. A `file_dialog:` widget is the same
+dialog, declared: its label is the title, with `accept:` and `dir:`. It opens while `show:` is
+true, as a message box does, and writes the picked file's handle (`""` when cancelled) to
+`bind:` before `on:` runs. `(file-info H)` gives the file's name and size.
+
+**Stacking.** A dialog opened while another is open goes over it: the one under it is drawn
+disabled until the top one is answered. A dialog is over every window of the document, a modal
+one included. A killed program closes its dialog, unanswered.
+
+`(has? "message-box")` and `(has? "file-dialog")` are true wherever the document has a backend.
+Neither verb is on the sandbox's safe list: a sandboxed document calls them only when granted by
+name. Each app keeps its own dialogs.
+
+`ariadne_dialogs_test` checks these, natively and as wasm-mt under node (where the file dialog
+lists node's disk). It covers the verbs' answers, a field editing its key, Enter and the close
+box, misused options, and a modal window blocking the others and the menu bar. It also covers the
+modal window opened last being on top, a dialog over a modal window and over another dialog, a
+sandboxed document kept to its files, and the widgets opening and closing with their keys. The
+data side is (data-open) (§5.17): the same test opens a picked volume, one whose reads answer
+later from another thread, a reload, and a document's File > Open end to end.
+`arigl_web_smoke.mjs`'s *a picked volume opens into a dataset* opens a RawIV the page's picker
+gives, on the single-threaded and the threaded pages. The browser's private files are not driven
+by a test yet: listing them and keeping a picked file there need a person at the page.
+[`open_volume.ari`](../examples/ariadne/documents/open_volume.ari) opens a volume through
+File > Open and shows it.
 
 ## 6. Composition: include / import / load
 
@@ -10566,6 +10705,11 @@ pick and send a file in tmux.
 
 The other way, `(save-url URL)` saves what a URL names to a file the user keeps, as a picture's
 context menu does (§5.29).
+
+`(file-dialog [OPTS])` takes the same options and gives the same answer, from the Runtime's own
+file dialog in every backend (never the system's): a listing within the document's file access,
+and in a browser page the page's private files with its picker (§5.32). `(data-open NAME H)`
+reads the file a handle names into a dataset (§5.17).
 
 ---
 
