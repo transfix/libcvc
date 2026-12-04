@@ -402,13 +402,13 @@ namespace {
 // caption. A chart's keys name no widget type, nor do a heatmap's, a settings editor's or a
 // table's.
 constexpr const char *kBuiltinWidgetTypes[] = {
-    "group",        "menubar",    "menu",         "menu_item", "window",    "progress",
-    "plot",         "chart",      "settings",     "overlay",   "panel",     "text",
-    "checkbox",     "slider_int", "slider_float", "combo",     "radio",     "radio_row",
-    "input_text",   "input_int",  "tf_editor",    "image",     "button",    "separator",
-    "windows_menu", "spinner",    "video",        "audio",     "text_view", "message_input",
-    "tray_icon",    "tabs",       "list",         "heatmap",   "table",     "app_settings",
-    "color"};
+    "group",        "menubar",     "menu",         "menu_item", "window",    "progress",
+    "plot",         "chart",       "settings",     "overlay",   "panel",     "text",
+    "checkbox",     "slider_int",  "slider_float", "combo",     "radio",     "radio_row",
+    "input_text",   "input_int",   "tf_editor",    "image",     "button",    "separator",
+    "windows_menu", "spinner",     "video",        "audio",     "text_view", "message_input",
+    "tray_icon",    "tabs",        "list",         "heatmap",   "table",     "app_settings",
+    "message_box",  "file_dialog", "color"};
 } // namespace
 
 bool is_builtin_widget_type(const std::string &type) {
@@ -2353,6 +2353,60 @@ CVC_ARI_NOINLINE void parse_scalar_widget(const YAML::Node &n, Widget &w) {
     w = text(s);
 }
 
+// §5.32 a message box or a file dialog: the Runtime shows it, modal, while its `show:` key is true,
+// writes the answer to `bind:` and runs `on:`. A message box's label is its text (an expression is
+// read when it opens), and its buttons are `buttons:` (default OK); a file dialog's label is its
+// title, and `accept:` what it takes (a list, or one comma-separated text).
+CVC_ARI_NOINLINE void parse_dialog(Ctx &ctx, const YAML::Node &n, const std::string &type,
+                                   const std::string &label, Widget &w) {
+  const bool box = type == "message_box";
+  w.kind = box ? Kind::MessageDialog : Kind::FileDialog;
+  w.label = label;
+  w.id = str(n, "id");
+  w.bind = str(n, "bind");
+  w.on = action(n);
+  w.dialog.show = str(n, "show");
+  if (w.dialog.show.empty())
+    ctx.warn("ari: " + type + " '" + label + "' has no show: key, so it never opens");
+  const auto words = [](const YAML::Node &v) {
+    std::vector<std::string> out;
+    if (v && v.IsSequence()) {
+      for (const YAML::Node &e : v)
+        if (e.IsScalar() && !e.Scalar().empty())
+          out.push_back(e.Scalar());
+    } else if (v && v.IsScalar()) {
+      std::string item;
+      for (const char c : v.Scalar() + ",") {
+        if (c != ',') {
+          item += c;
+          continue;
+        }
+        const std::size_t a = item.find_first_not_of(" 	"), b = item.find_last_not_of(" 	");
+        if (a != std::string::npos)
+          out.push_back(item.substr(a, b - a + 1));
+        item.clear();
+      }
+    }
+    return out;
+  };
+  if (box) {
+    w.dialog.title = str(n, "title");
+    w.dialog.kind = str(n, "kind");
+    if (!w.dialog.kind.empty() && w.dialog.kind != "info" && w.dialog.kind != "warning" &&
+        w.dialog.kind != "error" && w.dialog.kind != "question") {
+      ctx.warn("ari: message_box '" + label + "' kind: '" + w.dialog.kind +
+               "' is not info, warning, error or question — info");
+      w.dialog.kind.clear();
+    }
+    w.dialog.input = str(n, "input");
+    w.password = flag(n, "password", false);
+    w.options = words(n["buttons"]);
+  } else {
+    w.dialog.dir = str(n, "dir");
+    w.options = words(n["accept"]);
+  }
+}
+
 // A widget of a kind that holds no widgets, by `type`, into `w`: false when `type` is not one.
 // Never on the way down, so its frame may be as large as its branches make it.
 CVC_ARI_NOINLINE bool parse_leaf(Ctx &ctx, const YAML::Node &n, const std::string &type,
@@ -2407,6 +2461,8 @@ CVC_ARI_NOINLINE bool parse_leaf(Ctx &ctx, const YAML::Node &n, const std::strin
     parse_media(ctx, n, type, label, w);
   else if (type == "button")
     parse_button(ctx, n, label, w);
+  else if (type == "message_box" || type == "file_dialog")
+    parse_dialog(ctx, n, type, label, w);
   else
     return false;
   return true;
@@ -2465,6 +2521,7 @@ CVC_ARI_NOINLINE void window_keys(Ctx &ctx, const YAML::Node &n, const std::stri
   w.maximizable = flag(n, "maximizable", true);       // §5.9 a maximize button + .maximized
   w.start_maximized = start_maximized(ctx, n, label); // §5.9 maximized: true | phone
   w.resizable = flag(n, "resizable", true);           // §5.9 the user resizes it by an edge
+  w.modal = flag(n, "modal", false);                  // §5.32 the others take no input meanwhile
 }
 
 // A window or an overlay: its title (the label) and its children.
@@ -3650,6 +3707,8 @@ CVC_ARI_NOINLINE void include_site_keys(Ctx &ctx, const YAML::Node &n, Widget &w
       w.start_maximized = start_maximized(ctx, n, w.label);
     if (n["resizable"])
       w.resizable = flag(n, "resizable", true);
+    if (n["modal"]) // §5.32 a component's window opened as a dialog
+      w.modal = flag(n, "modal", false);
   }
 }
 

@@ -49,6 +49,7 @@ set(CVC_PORT_TESTS
   volume_material_classes_test
   volume_grid_contours_test
   volume_grid_contour_intrinsics_test
+  ariadne_dialogs_test
 )
 
 # One port test: cvc and googletest, and under Emscripten what node needs to run it (as

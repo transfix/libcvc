@@ -73,6 +73,22 @@ enum class Kind {
                   // the section in `bind` (applications | main_window), each in its own scope
   Table,          // a header row of columns (a click on a sortable one sorts by it) over rows of
                   // cells, one per column from its `children` with {i} the row, all in one grid
+  MessageDialog,  // §5.32 a message box the Runtime shows, modal, while `dialog.show` is true: the
+                  // label's text, `options` its buttons; the answer goes to `bind`, then `on` runs
+  FileDialog,     // §5.32 a file dialog the Runtime shows, modal, while `dialog.show` is true: a
+                  // listing within the document's file access (`options` what it takes); the
+                  // picked file's handle goes to `bind`, then `on` runs
+};
+
+// §5.32 what a Kind::MessageDialog or Kind::FileDialog shows, beside its label (a message box's
+// text, a file dialog's title), `options` (a message box's buttons, a file dialog's accept list),
+// `bind` (where the answer goes) and `on` (what runs after).
+struct DialogSpec {
+  std::string show;  // the state key that opens it: true opens it, and an answer clears it
+  std::string title; // a message box's title ("" = by its kind)
+  std::string kind;  // a message box's kind: info, warning, error or question ("" = info)
+  std::string input; // a message box's text field: the state key it edits ("" = none)
+  std::string dir;   // a file dialog's starting folder, relative to the document's directory
 };
 
 // How a Kind::Image fills its box (`fit:`) and the box's shape (`shape:`); media.h fits a picture
@@ -479,6 +495,11 @@ struct WidgetNode {
   // Window `resizable:` (default true): the user may resize it by an edge or a corner. A window
   // that fits its content (no `size:`) follows its content either way (§5.8, §5.9).
   bool resizable = true;
+  // Window `modal:` (§5.32): while it is open, every other window and the menu bar take no input,
+  // and it comes to the front.
+  bool modal = false;
+  // Kind::MessageDialog, Kind::FileDialog (§5.32): what the dialog shows beside label and options.
+  DialogSpec dialog;
 
   bool literal_text = false; // Text: `label` is a literal caption, not a path
   // Text: what Copy in its context menu puts on the clipboard (§5.28), when not what it shows. The

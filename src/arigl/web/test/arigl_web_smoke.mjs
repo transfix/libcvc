@@ -795,6 +795,39 @@ cases.push({
   check: v => v.state === 'running' && v.out.some(sent) && uploadedAll(),
 });
 
+// (data-open) of a picked file (docs/ARIADNE.md §5.17): the page's picker is handed a 2x2x2 RawIV
+// of bytes, which open.ari opens into a dataset. The page reads the File a slice at a time: from
+// its event loop in the single-threaded page, from a worker that waits for the page in the
+// threaded one.
+const OPEN = `(() => {
+window.__out = [];
+const log = console.log;
+console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(this, a); };
+const n = 8, buf = new ArrayBuffer(68 + n), v = new DataView(buf);
+let o = 0;
+const f = x => { v.setFloat32(o, x, false); o += 4; };
+const u = x => { v.setUint32(o, x, false); o += 4; };
+f(0); f(0); f(0); f(1); f(1); f(1);  // the extent
+u(n); u(1);                          // vertices, cells
+u(2); u(2); u(2);                    // the dimensions
+f(0); f(0); f(0); f(1); f(1); f(1);  // the origin, the span
+new Uint8Array(buf, 68).set([0, 30, 60, 90, 120, 150, 180, 210]);
+HTMLInputElement.prototype.click = function() {
+  if (this.type !== 'file') return;
+  const dt = new DataTransfer();
+  dt.items.add(new File([buf], 'ct.rawiv', {type: 'application/octet-stream'}));
+  this.files = dt.files;
+  setTimeout(() => this.dispatchEvent(new Event('change')), 50);
+};
+})();`;
+cases.push({
+  name: 'a picked volume opens into a dataset (data-open)',
+  url: `${ORIGIN}/apps/app/?src=open.ari`,
+  inject: OPEN,
+  check: v => v.state === 'running' &&
+              v.out.some(l => /^open: picked:1\/ct\.rawiv ready as volume$/.test(l)),
+});
+
 // The orthoslicer (arigl only, not ariglx-web's lean tier): volume_slice planes over a signed
 // distance field and a slice view down the axis a key names, whose document prints one line once
 // its planes are up and the view's camera looks down y. What the page prints is captured as the

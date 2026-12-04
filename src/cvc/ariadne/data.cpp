@@ -14,10 +14,12 @@
 #include <boost/any.hpp>
 #include <cctype>
 #include <chrono>
+#include <condition_variable> // a picked file's slices, waited for (fetch_picked)
 #include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/bind.h> // read_or
 #include <cvc/ariadne/data.h>
+#include <cvc/ariadne/files.h> // a picked file (DataSpec::file)
 #include <cvc/ariadne/net_host.h>
 #include <cvc/ariadne/sandbox.h> // a sandboxed request: what it fetched, checked again
 #include <cvc/ariadne/scene_generated_world.h> // the generated_world generator
@@ -46,6 +48,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -873,8 +876,72 @@ bool keep_under(const std::string &root, const std::string &p) {
 // the app's resolver, or an error. run_load passes one that holds the app while it resolves.
 using AppResolve = std::function<UriResult(const std::string &uri, const std::string &base)>;
 
+// The slice a picked file is read by.
+constexpr std::size_t kPickedSlice = std::size_t(8) << 20;
+
+// A picked file's size, checked against the limit before any of it is read.
+void check_picked_size(const FileSource &f, const Limits &lim) {
+  if (f.size() > lim.max_bytes)
+    fail(f.name() + " is " + std::to_string(f.size()) + " bytes, more than " +
+         std::to_string(lim.max_bytes) + " (sys.data.max_bytes)");
+}
+
+// One slice of a picked file read, appended to `out`: false when the file ended early.
+bool append_slice(const FileSource &f, Fetched &out, std::string bytes, const std::string &error) {
+  if (!error.empty())
+    fail(f.name() + ": " + error);
+  if (bytes.empty())
+    return false;
+  out.bytes += bytes;
+  return true;
+}
+
+// A picked file (DataSpec::file), read a slice at a time, each waited for: a file on disk or in
+// memory answers before its read returns; a page's File read for a worker thread, or any source
+// that answers from another thread, later. Without threads only the first kind can be waited for
+// (DataStore::load reads the other kind from the page's event loop instead).
+Fetched fetch_picked(const DataSpec &spec, const Limits &lim) {
+  FileSource &f = *spec.file;
+  check_picked_size(f, lim);
+  Fetched out;
+  out.name = f.name();
+  out.canonical = spec.uri;
+  const std::uint64_t size = f.size();
+  out.bytes.reserve(static_cast<std::size_t>(size));
+  while (out.bytes.size() < size) {
+    bool got = false;
+    std::string bytes, error;
+#if defined(CVC_DATA_INLINE)
+    f.read(out.bytes.size(), kPickedSlice, [&](std::string b, std::string e) {
+      bytes = std::move(b);
+      error = std::move(e);
+      got = true;
+    });
+    if (!got)
+      fail(f.name() + ": its reads answer later, and this build cannot wait for them here");
+#else
+    std::mutex m;
+    std::condition_variable cv;
+    f.read(out.bytes.size(), kPickedSlice, [&](std::string b, std::string e) {
+      std::lock_guard<std::mutex> lock(m);
+      bytes = std::move(b);
+      error = std::move(e);
+      got = true;
+      cv.notify_all();
+    });
+    std::unique_lock<std::mutex> lock(m);
+    cv.wait(lock, [&] { return got; });
+#endif
+    if (!append_slice(f, out, std::move(bytes), error))
+      fail(f.name() + ": the file ended early (it changed since it was picked)");
+  }
+  return out;
+}
+
 Fetched fetch(const DataSpec &spec, const std::string &registry, const Network &net,
               const Limits &lim, const std::string &keep_root, const AppResolve &resolve_uri) {
+  if (spec.file)
+    return fetch_picked(spec, lim);
   const Uri u = parse_uri(spec.uri);
   if (u.scheme == "file") {
     const fs::path p = resolve_file_path(u.path, spec.base);
@@ -1382,6 +1449,66 @@ void finish_decode(cvc::app &a, const DataSpec &decoded, const std::string &node
   set_status(a, node, "ready", 1.0);
 }
 
+// What a request's source gave, unpacked: its files and what names them.
+struct Loaded {
+  std::vector<cvc::archive::file> files;
+  bool many = true;
+  std::string canonical, sha256;
+  std::uint64_t size = 0;
+};
+
+// A fetched source unpacked (a sandboxed document's checked first): its files.
+Loaded unpack_fetched(const std::shared_ptr<DataStoreLife> &life, const DataSpec &spec,
+                      const std::string &node, const Limits &lim, Fetched f) {
+  Loaded l;
+  l.size = f.directory ? 0 : f.bytes.size();
+  l.canonical = f.canonical;
+  l.sha256 = f.sha256;
+  // ARIADNE_SHELL.md 4.12 a sandboxed document's URI was checked; what came is checked too.
+  if (!spec.sandbox.empty() && !f.directory)
+    if (std::string why = sandbox_fetched_refusal(spec.uri, f.bytes); !why.empty())
+      fail(why);
+  with_app(life, [&](cvc::app &a) { set_status(a, node, "unpacking", 0.5); });
+  l.files = files_of(f, cvc::archive::safe_path(spec.path), lim, &l.many);
+  return l;
+}
+
+// A request's files decoded: its outputs written, its rev up.
+void decode_loaded(const std::shared_ptr<DataStoreLife> &life, const DataSpec &spec,
+                   const std::string &node, const Loaded &l) {
+  DataSpec decoded = spec;
+  // A generator that made no files, with no as:, wrote its outputs itself: nothing to decode.
+  const bool made_outputs = !spec.generate.empty() && l.files.empty() && spec.as.empty();
+  decoded.as = made_outputs ? std::string() : decoder_name(spec, l.many, l.files);
+  // ... and each file by the name it arrived under (a redirect's, a directory's), which the
+  // decoders pick their readers by.
+  if (!spec.sandbox.empty())
+    for (const cvc::archive::file &file : l.files)
+      if (std::string why = sandbox_fetched_name_refusal(spec.uri, file.path, decoded.as);
+          !why.empty())
+        fail(why);
+  with_app(life, [&](cvc::app &a) {
+    publish_files(a, node, l.files);
+    set_status(a, node, "decoding", 0.8);
+  });
+  with_app(life, [&](cvc::app &a) {
+    const DataDecoder decoder = made_outputs ? DataDecoder() : need_decoder(a, decoded.as);
+    finish_decode(a, decoded, node, l.files, nullptr, decoder, l.canonical, l.sha256, l.size);
+  });
+}
+
+// A load that failed: why, and its status, unless the store has stopped.
+void fail_load(const std::shared_ptr<DataStoreLife> &life, const std::string &node,
+               const std::string &why) {
+  try {
+    with_app(life, [&](cvc::app &a) {
+      cvc::state::instance(a)(join(node, "error")).value(why);
+      set_status(a, node, "error", 1.0);
+    });
+  } catch (const stopped_error &) {
+  }
+}
+
 void run_load(std::shared_ptr<DataStoreLife> life, DataSpec spec, std::string node,
               std::string registry, Network net, Limits lim) {
   try {
@@ -1394,10 +1521,7 @@ void run_load(std::shared_ptr<DataStoreLife> life, DataSpec spec, std::string no
       with_app(life, [&](cvc::app &a) { r = resolve(a, uri, base); });
       return r;
     };
-    std::vector<cvc::archive::file> files;
-    bool many = true;
-    std::string canonical, sha256;
-    std::uint64_t size = 0;
+    Loaded l;
     if (!spec.generate.empty()) {
       // Made, not fetched: the generator makes the files, holding the app as a decoder does.
       with_app(life, [&](cvc::app &a) {
@@ -1407,51 +1531,95 @@ void run_load(std::shared_ptr<DataStoreLife> life, DataSpec spec, std::string no
           fail("no generator '" + spec.generate + "' (known: " + generator_names(a) + ")");
         const std::vector<cvc::archive::file> none;
         DataDecode d{a, spec, node, none};
-        files = generator(d);
+        l.files = generator(d);
       });
-      canonical = spec.uri.empty() ? "generate:" + spec.generate : spec.uri;
+      l.canonical = spec.uri.empty() ? "generate:" + spec.generate : spec.uri;
     } else {
-      Fetched f = fetch(spec, registry, net, lim, root, with_app_resolve);
-      size = f.directory ? 0 : f.bytes.size();
-      canonical = f.canonical;
-      sha256 = f.sha256;
-      // ARIADNE_SHELL.md 4.12 a sandboxed document's URI was checked; what came is checked too.
-      if (!spec.sandbox.empty() && !f.directory)
-        if (std::string why = sandbox_fetched_refusal(spec.uri, f.bytes); !why.empty())
-          fail(why);
-      with_app(life, [&](cvc::app &a) { set_status(a, node, "unpacking", 0.5); });
-      files = files_of(f, root, lim, &many);
+      l = unpack_fetched(life, spec, node, lim,
+                         fetch(spec, registry, net, lim, root, with_app_resolve));
     }
-    DataSpec decoded = spec;
-    // A generator that made no files, with no as:, wrote its outputs itself: nothing to decode.
-    const bool made_outputs = !spec.generate.empty() && files.empty() && spec.as.empty();
-    decoded.as = made_outputs ? std::string() : decoder_name(spec, many, files);
-    // ... and each file by the name it arrived under (a redirect's, a directory's), which the
-    // decoders pick their readers by.
-    if (!spec.sandbox.empty())
-      for (const cvc::archive::file &file : files)
-        if (std::string why = sandbox_fetched_name_refusal(spec.uri, file.path, decoded.as);
-            !why.empty())
-          fail(why);
-    with_app(life, [&](cvc::app &a) {
-      publish_files(a, node, files);
-      set_status(a, node, "decoding", 0.8);
-    });
-    with_app(life, [&](cvc::app &a) {
-      const DataDecoder decoder = made_outputs ? DataDecoder() : need_decoder(a, decoded.as);
-      finish_decode(a, decoded, node, files, nullptr, decoder, canonical, sha256, size);
-    });
+    decode_loaded(life, spec, node, l);
   } catch (const stopped_error &) {
   } catch (const std::exception &e) {
-    try {
-      with_app(life, [&](cvc::app &a) {
-        cvc::state::instance(a)(join(node, "error")).value(std::string(e.what()));
-        set_status(a, node, "error", 1.0);
-      });
-    } catch (const stopped_error &) {
-    }
+    fail_load(life, node, e.what());
   }
 }
+
+#if defined(CVC_DATA_INLINE)
+// A picked file whose reads answer later (a page's File, in a build without threads): each slice
+// is asked for where the last one answered, from the page's event loop, and the file is unpacked
+// and decoded once the last is in. The frames go on meanwhile; the status says "fetching", its
+// progress the fraction read. A read that answers at once goes round the loop, not deeper.
+struct PickedRead : std::enable_shared_from_this<PickedRead> {
+  std::shared_ptr<DataStoreLife> life;
+  DataSpec spec;
+  std::string node;
+  Limits lim;
+  Fetched out;
+  bool reading = false; // inside next()'s loop: an answer that comes at once is taken there
+  bool answered = false;
+  std::string bytes, error;
+
+  void start() {
+    try {
+      check_picked_size(*spec.file, lim);
+      out.name = spec.file->name();
+      out.canonical = spec.uri;
+      out.bytes.reserve(static_cast<std::size_t>(spec.file->size()));
+    } catch (const std::exception &e) {
+      fail_load(life, node, e.what());
+      return;
+    }
+    next();
+  }
+
+  void next() {
+    const std::shared_ptr<PickedRead> self = shared_from_this();
+    try {
+      while (out.bytes.size() < spec.file->size()) {
+        answered = false;
+        reading = true;
+        spec.file->read(out.bytes.size(), kPickedSlice, [self](std::string b, std::string e) {
+          self->bytes = std::move(b);
+          self->error = std::move(e);
+          self->answered = true;
+          if (!self->reading)
+            self->took(); // later, from the page's event loop
+        });
+        reading = false;
+        if (!answered)
+          return; // took() goes on
+        if (!append_slice(*spec.file, out, std::move(bytes), error))
+          fail(out.name + ": the file ended early (it changed since it was picked)");
+      }
+      with_app(life,
+               [&](cvc::app &a) { cvc::state::instance(a)(join(node, "progress")).value(0.5); });
+      decode_loaded(life, spec, node, unpack_fetched(life, spec, node, lim, std::move(out)));
+    } catch (const stopped_error &) {
+    } catch (const std::exception &e) {
+      fail_load(life, node, e.what());
+    }
+  }
+
+  void took() {
+    try {
+      if (!append_slice(*spec.file, out, std::move(bytes), error))
+        fail(out.name + ": the file ended early (it changed since it was picked)");
+      with_app(life, [&](cvc::app &a) {
+        const double size = static_cast<double>(std::max<std::uint64_t>(1, spec.file->size()));
+        cvc::state::instance(a)(join(node, "progress"))
+            .value(0.5 * static_cast<double>(out.bytes.size()) / size);
+      });
+    } catch (const stopped_error &) {
+      return;
+    } catch (const std::exception &e) {
+      fail_load(life, node, e.what());
+      return;
+    }
+    next();
+  }
+};
+#endif
 
 // An app's one store, made on first use and held by the app: it goes with the app's slots (once
 // the app's pools have stopped), and stops writing as soon as the app's state tree goes, so its
@@ -1511,6 +1679,15 @@ std::string DataStore::load(const DataSpec &spec, bool reload) {
   const Network net = im.network();
 #if defined(CVC_DATA_INLINE)
   lock.unlock();
+  if (spec.file && spec.file->reads_async()) { // a page's File: read from its event loop
+    auto read = std::make_shared<PickedRead>();
+    read->life = im.life;
+    read->spec = spec;
+    read->node = node;
+    read->lim = lim;
+    read->start();
+    return node;
+  }
   run_load(im.life, spec, node, registry, net, lim);
 #else
   auto done = std::make_shared<std::atomic<bool>>(false);

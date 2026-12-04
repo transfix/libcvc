@@ -1,0 +1,26 @@
+# The browser smoke test's open (src/arigl/web/test/arigl_web_smoke.mjs): its first tick picks a
+# volume with the page's <input type=file> (the test hands it a 2x2x2 RawIV) and opens it into a
+# dataset with (data-open), which reads the page's File a slice at a time (docs/ARIADNE.md §5.17).
+# It prints one line once the dataset is ready, or why it failed.
+meta: {min_libcvc: 4.0.0}
+init: |
+  (state-set "op.started" "")
+  (state-set "op.done" "")
+on_tick: |
+  (if (= (state-get "op.started") "")
+      (begin
+        (state-set "op.started" "1")
+        (set f (nth (file-pick (dict "accept" (list ".rawiv"))) 0))
+        (data-open "vol" (get-attr f "handle"))))
+  (if (and (= (state-get "op.done") "") (= (data-status "vol") "ready"))
+      (begin
+        (state-set "op.done" "1")
+        (print (str-concat "open: " (state-get "data.vol.uri") " " (data-status "vol") " as "
+                           (state-get "data.vol.as")))))
+  (if (and (= (state-get "op.done") "") (= (data-status "vol") "error"))
+      (begin
+        (state-set "op.done" "1")
+        (print (str-concat "open: error " (state-get "data.vol.error")))))
+root:
+  - text: ""
+    bind: data.vol.status

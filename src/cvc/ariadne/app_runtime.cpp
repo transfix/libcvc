@@ -11,11 +11,14 @@
 #include <cvc/ariadne/backend.h>  // cvc::ariadne::Backend (set_backend)
 #include <cvc/ariadne/bind.h>     // resolve_bind / read_or_seed / write
 #include <cvc/ariadne/doc_args.h> // the document's command line
+#include <cvc/ariadne/files.h>    // (data-open): the files the app's programs picked
 #include <cvc/ariadne/grants.h>   // ARIADNE_SHELL.md 4.5 grant tokens in requires:
 #include <cvc/ariadne/loader.h>   // load_file / LoadResult / ChannelDecl / sources_changed
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene, realized here
 #include <cvc/ariadne/oidc_host.h>
+#include <cvc/ariadne/principal.h> // (data-open): a sandboxed caller's principal
 #include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
+#include <cvc/ariadne/sandbox.h>  // (data-open): the formats a sandboxed caller may open
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
@@ -886,6 +889,53 @@ void AppRuntime::ensure_intrinsics() {
                 spec.path = text(a, 3, "data-load");
               spec.base = doc_dir;
               return se::value_t(live("data-load")->bind(prefix, spec));
+            });
+        // (data-open NAME FILE [AS]): data.NAME points at a request for a file the user picked
+        // ((file-dialog) or (file-pick): its handle, or the dict they return), which is read and
+        // decoded as a fetched file is (AS, else by its name), so a volume, a mesh, contours or a
+        // molecule lands on the state tree as a dataset. Its uri names the handle and the file's
+        // name, never a path. A sandboxed caller (one granted the verb) opens only the formats on
+        // the sandbox's list, checked again once the file is read. Returns the store path.
+        se::builtins::register_fn(
+            env, "data-open",
+            [app, live, text, name, prefix](std::span<const se::value_t> a) -> se::value_t {
+              if (a.size() < 2 || a.size() > 3)
+                throw se::dsl_error("TypeError", "data-open: expected NAME FILE [AS], got " +
+                                                     std::to_string(a.size()) + " args");
+              DataSpec spec;
+              spec.name = name(a, "data-open");
+              std::string handle;
+              if (const auto *h = std::get_if<std::string>(&a[1].v)) {
+                handle = *h;
+              } else if (const auto *d = std::get_if<se::dict_ptr>(&a[1].v)) {
+                for (const auto &[k, v] : **d)
+                  if (k == "handle")
+                    if (const auto *h2 = std::get_if<std::string>(&v.v))
+                      handle = *h2;
+              } else {
+                throw se::dsl_error("TypeError",
+                                    "data-open: FILE is a handle or the dict file-dialog returns, "
+                                    "not " +
+                                        a[1].type_name());
+              }
+              const std::shared_ptr<FileSource> file = picked_files(*app).find(handle);
+              if (!file)
+                throw se::dsl_error("ValueError",
+                                    "data-open: '" + handle +
+                                        "' is no file this app holds (a handle file-dialog or "
+                                        "file-pick returned, not forgotten since)");
+              const std::string number = handle.rfind("file:", 0) == 0 ? handle.substr(5) : handle;
+              spec.uri = "picked:" + number + "/" + file->name();
+              spec.file = file;
+              if (a.size() > 2)
+                spec.as = text(a, 2, "data-open");
+              const ScopePrincipal who = scope_principal(*app, prefix);
+              if (!who.local()) {
+                spec.sandbox = who.principal;
+                if (std::string why = sandbox_format_refusal(file->name(), spec.as); !why.empty())
+                  throw se::dsl_error("PermissionError", "data-open: " + why);
+              }
+              return se::value_t(live("data-open")->bind(prefix, spec));
             });
         se::builtins::register_fn(
             env, "data-generate",
