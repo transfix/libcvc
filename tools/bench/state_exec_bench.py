@@ -50,7 +50,8 @@ points must show a worker pumping (the control); mt.groups' speedup gates judge 
 (shape=uneven is n/a), and mt.groups.move's points where force_move added no move fail as vacuous;
 mt.cross_group_msg's wake gate judges one pair's pingpong across groups only (other points are n/a),
 and its points that timed no receipt fail as vacuous; mt.isolated_spawn's gate judges spawn=isolated
-only, and its points whose children ran on fewer than two threads fail as vacuous.
+only, and its points whose children ran on fewer than two threads, or did under 1 ms of work each,
+fail as vacuous.
 
 Standard library only.
 """
@@ -435,7 +436,9 @@ def parse_pair(text):
 # mt.isolated_spawn's speedup against its in-rep baseline (S3b: extra.of_groups at least 0.8 at
 # t=8; S3.md section 6): judged on spawn=isolated (spawn=plain, the CTest pin's twin, is recorded,
 # not gated). A point whose children ran on fewer than two threads (extra.threads_seen: no pool
-# threads, or every child in one group) showed no parallelism to compare, and fails as vacuous.
+# threads, or every child in one group) showed no parallelism to compare, and fails as vacuous; so
+# does one whose children did under 1 ms of work each on one thread (extra.child_ns below 10^6 ns:
+# the gate is stated for children of at least 1 ms, whose spawn costs little beside their work).
 GATE_GUARDS = {
     "mt.ariadne_docs": {
         "metrics": ("extra.helper_wakes", "extra.wakes_per_frame", "extra.worker_pumps"),
@@ -459,7 +462,7 @@ GATE_GUARDS = {
     "mt.isolated_spawn": {
         "metrics": ("extra.of_groups",),
         "applies": {"spawn": "isolated"},
-        "vacuous": (("extra.threads_seen", 2),),
+        "vacuous": (("extra.threads_seen", 2), ("extra.child_ns", 1000000)),
     },
 }
 

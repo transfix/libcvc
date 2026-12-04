@@ -711,9 +711,10 @@ class Gate(unittest.TestCase):
         self.assertEqual(code, 0, out)
 
     # mt.isolated_spawn: extra.of_groups at least 0.8 at t=8 (S3b), judged on spawn=isolated where
-    # the children ran on at least two threads (extra.threads_seen).
+    # the children ran on at least two threads (extra.threads_seen) and did at least 1 ms of work
+    # each (extra.child_ns).
     @staticmethod
-    def isolated_point(values, t=8, spawn="isolated", threads_seen=8):
+    def isolated_point(values, t=8, spawn="isolated", threads_seen=8, child_ns=12e6):
         out = []
         for i, v in enumerate(values):
             r = rec("mt.isolated_spawn", {"t": t, "k": 32, "fib": 18, "spawn": spawn}, rep=i,
@@ -721,6 +722,8 @@ class Gate(unittest.TestCase):
             r["extra"] = {"of_groups": v, "speedup": 6 * v, "baseline_speedup": 6.0}
             if threads_seen is not None:
                 r["extra"]["threads_seen"] = threads_seen
+            if child_ns is not None:
+                r["extra"]["child_ns"] = child_ns
             out.append(r)
         return out
 
@@ -759,6 +762,31 @@ class Gate(unittest.TestCase):
         code, out = self.gate(p([0.5, 0.5], threads_seen=1), "--scenario", "mt.isolated_spawn",
                               "--metric", "extra.baseline_speedup", "--min", "1")
         self.assertEqual(code, 0, out)
+
+    def test_isolated_spawn_gate_needs_children_of_a_millisecond(self):
+        p = self.isolated_point
+        # Children of 1 ms of one-thread work each, or more, are what the gate is stated for.
+        for ns in (1e6, 2.5e6):
+            code, out = self.gate(p([0.95, 0.97, 0.96], child_ns=ns), *self.ISOLATED_GATE)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out.count("PASS"), 1, out)
+        # Under 1 ms each: the point fails as vacuous, even with a ratio that would pass.
+        code, out = self.gate(p([1.0, 1.0, 1.0], child_ns=500000), *self.ISOLATED_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("vacuous: extra.child_ns 500000 below 1e+06", out)
+        code, out = self.gate(p([1.0, 1.0], child_ns=None), *self.ISOLATED_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("vacuous: no extra.child_ns", out)
+        # One short rep among long ones is enough: every rep must hold.
+        mixed = p([0.95, 0.95], child_ns=12e6) + p([0.95], child_ns=900000)
+        code, out = self.gate(mixed, *self.ISOLATED_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("vacuous: extra.child_ns 900000 below 1e+06", out)
+        # spawn=plain stays n/a, whatever its children's work.
+        code, out = self.gate(p([0.95] * 3) + p([0.1] * 3, spawn="plain", child_ns=1000),
+                              *self.ISOLATED_GATE)
+        self.assertEqual(code, 0, out)
+        self.assertIn("n/a (spawn=plain: recorded, not gated)", out)
 
     # mt.cross_group_msg: wake latency p50 under 50 us across groups (S2b), judged on one pair's
     # pingpong across two groups; a point that timed no receipt is vacuous.
