@@ -6770,6 +6770,35 @@ windows:
 }
 
 // §5.25 a loaded document's name as an application: its meta.name, else its mount id.
+// transfix/libcvc#1683: a fragment's relay: block. A load: module's is not joined (its document
+// holds the relay), and says so, where it was dropped without a word.
+TEST(AriadneMount, ALoadModulesRelayBlockWarns) {
+  SKIP_WITHOUT_YAML();
+  write_temp_ari("relay_module.ari", R"(
+relay:
+  subscribe: [svc]
+root:
+  - text: module
+)");
+  const std::string main = write_temp_ari("main_relay_module.ari", R"(
+root:
+  - load: relay_module.ari
+    as: m
+)");
+  LoadResult r = fresh_load_file(main);
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *scoped = find_scope(r.root, "includes.m");
+  ASSERT_NE(scoped, nullptr);
+  EXPECT_EQ(scoped->relay, nullptr);
+  EXPECT_TRUE(
+      std::any_of(r.warnings.begin(), r.warnings.end(),
+                  [](const std::string &w) {
+                    return w.find("relay: block is joined only when it opens as an application") !=
+                           std::string::npos;
+                  }))
+      << "warnings: " << r.warnings.size();
+}
+
 TEST(AriadneMount, ALoadedDocumentIsNamedByItsMeta) {
   SKIP_WITHOUT_YAML();
   write_temp_ari("named_app.ari", "meta: { name: FE Lab, min_libcvc: \"3.4.0\" }\n"
@@ -9071,6 +9100,7 @@ TEST(AriadneLoader, LoadMountParsesAnEntrysDocument) {
 requires: [json-parse]
 init: (state-set "seeded" "1")
 on_tick: (state-set "t" "{who}")
+relay: { room: ops, subscribe: [svc] }
 windows:
   - window: "For {who}"
 )");
@@ -9089,6 +9119,11 @@ windows:
   EXPECT_NE(m.wrapper.tick_script.find("ada"), std::string::npos) << "its args substituted";
   ASSERT_EQ(m.wrapper.requirements.size(), 1u);
   EXPECT_NE(find(m.wrapper, Kind::Window, "For ada"), nullptr);
+  // transfix/libcvc#1683 its relay: block, for the host to join as the application opens.
+  ASSERT_NE(m.wrapper.relay, nullptr);
+  ASSERT_NE(m.wrapper.relay->find("room"), nullptr);
+  EXPECT_EQ(m.wrapper.relay->find("room")->as_string(), "ops");
+  EXPECT_TRUE(m.warnings.empty()) << m.warnings.front();
   EXPECT_FALSE(m.has_scene);
   ASSERT_FALSE(m.sources.empty());
   EXPECT_TRUE(std::filesystem::equivalent(m.sources.front(), frag));

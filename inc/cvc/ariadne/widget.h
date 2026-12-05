@@ -706,6 +706,10 @@ struct WidgetNode {
   // a mount wrapper; empty otherwise.
   std::string tick_script;
 
+  // ARIADNE.md §9.8.3 (transfix/libcvc#1683): a mounts: entry's fragment's relay: block, which the
+  // host's relay pool joins as the application opens (Runtime::set_mount_hook). Null otherwise.
+  std::shared_ptr<const Value> relay;
+
   // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): the mounted fragment's scene:, scenes:, data:,
   // assets: and keys:, and the load:'s view: and background: (mount_scene.h). The Runtime binds its
   // datasets at the sub-prefix as it opens, and a host with a scene realizes its scene there. Only
