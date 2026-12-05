@@ -32,8 +32,16 @@ depends:
     # release that publishes cvc-cli at all.
     - name: cvc-cli
       version: ">=4.0.12"
+    # `cmake -E tar` opens figshare's RAR archives: CMake's bundled libarchive reads RAR4 and RAR5,
+    # so no libarchive package is needed (cvcpkg has none).
+    - name: cmake
+  # A data package needs nothing at run time. Without this, pack records the build tools as
+  # runtime dependencies, and every install of the data would pull in cvc-cli, libcvc and boost
+  # (cvcpkg validate requires it next to depends.build).
+  runtime: []
   host_tools:
     - cvc-cli
+    - cmake
 
 build:
   matrix:

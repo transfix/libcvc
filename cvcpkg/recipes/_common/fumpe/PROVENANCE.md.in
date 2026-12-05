@@ -44,7 +44,7 @@ published. Credit FUMPE and the article above when you use these files.
 
 ## What was changed
 
-- The archives were opened with libarchive.
+- The archives were opened with libarchive (CMake's bundled copy, `cmake -E tar`).
 - The CT series (uncompressed DICOM, explicit VR little endian) became `ct.rawiv` with
   `cvc import PAT@CASE@/ --voxels stored`. The stored pixel values are kept unchanged and the
   slices sorted feet first, which for this case is the series' InstanceNumber order.
