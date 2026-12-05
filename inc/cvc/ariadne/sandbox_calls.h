@@ -53,13 +53,18 @@ bool sandbox_file_handle(std::string_view s);
 // character). "" when nothing is left; the user's own save dialog decides where it goes.
 std::string sandbox_clean_file_name(std::string_view name);
 
+// The gate's quantities per application (4.5). At namespace scope, not nested in the gate: a
+// nested struct's member initializers are not usable in the gate's own default argument until the
+// gate is complete (GCC 11 refuses `Limits limits = {}` there).
+struct SandboxCallLimits {
+  int in_flight = 32;
+  int per_second = 100;
+  int websockets = 8;
+};
+
 class SandboxCallGate {
 public:
-  struct Limits {
-    int in_flight = 32;
-    int per_second = 100;
-    int websockets = 8;
-  };
+  using Limits = SandboxCallLimits;
   // Why a call is refused: the exception's class and message its program gets.
   struct Refusal {
     std::string cls, message;
