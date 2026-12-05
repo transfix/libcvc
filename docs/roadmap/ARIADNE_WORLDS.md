@@ -911,6 +911,8 @@ world sections in mind:
 - [`ARIADNE_SCRIPTING_HOSTS.md`](ARIADNE_SCRIPTING_HOSTS.md): §6 (`arisrvx`, S0–S7), §6.5.3
   (server-published subtrees), §8 (wasm guests, G1–G5).
 - [`GENERATED-WORLD-ROADMAP.md`](GENERATED-WORLD-ROADMAP.md): G5 (the conference's world).
+- [`WORLD_IDENTITY.md`](WORLD_IDENTITY.md): a world's spec, id and digest, the same world on every client
+  and platform (WI1–WI7).
 - [`WORLD-GEOMETRY-ROADMAP.md`](WORLD-GEOMETRY-ROADMAP.md): one world representation for rendering,
   physics and navigation.
 - [`NAV-VEHICLE-PHYSICS-ROADMAP.md`](NAV-VEHICLE-PHYSICS-ROADMAP.md): the vehicle a second kernel
@@ -1720,7 +1722,7 @@ differ or it has no generator; a regenerated world going in at a tick (`SceneCol
 | GB2 | **One path in:** `data-generate`; a generated world as a dataset; `SceneWorld` reads only data nodes; `generated_world` as shorthand; the region and the water level on the data node. | L |
 | GB3 | **One renderer** for any world dataset. Part 1: everything the renderer draws is in the bundle (the props' rungs and cells, `streets.json`, `ground.png`), and `world_from_bundle` makes the drawn world from any bundle, version 1 included, rebuilding the terrain chunks and the water. Part 2: a data node whose dataset is a world (Austin, a saved or made world) draws with the generated-world renderer: the terrain's LOD chunks on the bundle's ground (a non-square aerial image included), the props' cells, the buildings, roads and water, made in a sliced job and put in a piece at a time. | L |
 | GB4 | **Save in the terrain lab:** a directory or zip natively, a zip download in the browser, the terrain mesh and height map for other software. Done: `world.request: save`, `data_save_files`, `archive::pack_zip`, `city_bundle_exports` (`export/`, outside the hash), 16-bit grey `encode_png`. | M |
-| GB5 | **Clients:** a world's bytes by content address, cached; a seed and a hash compare as the shortcut. After OW2 and with WD5, AD1. Part 1 done: a joined lab follows the relay's world, and an rcon admin's Regenerate makes it (`server.regenerate`, `GeneratedWorldRelay`). | M |
+| GB5 | **Clients:** a world's bytes by content address, cached; a seed and a hash compare as the shortcut. After OW2 and with WD5, AD1. Part 1 done: a joined lab follows the relay's world, and an rcon admin's Regenerate makes it (`server.regenerate`, `GeneratedWorldRelay`). Part 2's hash and check are [`WORLD_IDENTITY.md`](WORLD_IDENTITY.md)'s WI3: the spec, its id and the relay's digest in `world_on`, compared by every client. | M |
 
 ### 18.9 A world's rate: the server chooses, the clients follow
 
