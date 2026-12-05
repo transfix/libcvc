@@ -77,6 +77,10 @@ units:
       - text: "digest"
         bind: (string.substring (state-get "{keys}.digest") 0 12)
         tooltip: "what was built, short: two hosts that make the same world have the same digest"
+      - text: "check"
+        bind: "{keys}.verify"
+        visible_when: (!= (state-get "{keys}.verify") "")
+        tooltip: "joined to a server: this world against the server's. same; differs: the layers that are not the server's (and the input that is not, when one is not); pending while either is being made"
       - input_text: Seed
         bind: "{keys}.seed"
         tooltip: "the world's random seed, a whole number from 0 to 18446744073709551615: the same seed and settings make the same world (Randomize picks a new one)"

@@ -275,6 +275,8 @@ GeneratedWorldKeys generated_world_keys(cvc::app &app, const SceneNode &n,
   k.spec = key("world.spec");
   k.id = key("world.id");
   k.digest = key("world.digest");
+  k.verify = key("world.verify");
+  write<std::string>(app, k.verify, std::string());
   write<std::string>(app, k.spec, std::string());
   write<std::string>(app, k.id, std::string());
   write<std::string>(app, k.digest, std::string());
@@ -353,6 +355,7 @@ struct GeneratedWorldIdentity::impl {
   world::world_spec spec;
   std::string id;
   world::world_digest_result digest;
+  std::string note; // made_from's: which input was not the relay's here
 };
 
 GeneratedWorldIdentity::GeneratedWorldIdentity() : _impl(std::make_unique<impl>()) {}
@@ -461,6 +464,27 @@ GeneratedWorldIdentity::params_of(const world::world_spec &s, ResolvedFile &file
   }
   return p;
 }
+
+world::generated_world_params
+GeneratedWorldIdentity::made_from(const GeneratedWorldPoll &poll, world::world_spec &spec,
+                                  ResolvedFile &file, const world::building_library **library) {
+  spec = poll.spec;
+  try {
+    world::generated_world_params p = params_of(spec, file, library);
+    _impl->note.clear();
+    return p;
+  } catch (const std::invalid_argument &e) {
+    if (!poll.follow)
+      throw;
+    // The relay's world, which this host cannot make exactly (Q5): its params with this host's
+    // inputs, and world.verify says how it differs.
+    _impl->note = std::string("not the relay's here: ") + e.what();
+  }
+  spec = spec_of(poll.params);
+  return params_of(spec, file, library);
+}
+
+const std::string &GeneratedWorldIdentity::note() const { return _impl->note; }
 
 void GeneratedWorldIdentity::follow(const world::world_spec &s) { _impl->follow = s; }
 
@@ -702,6 +726,10 @@ void write_generated_world_keys(cvc::app &app, const GeneratedWorldKeys &k,
 struct GeneratedWorldRelay::impl {
   section_stamp on_stamp; // the world_on last looked at
   std::string room;       // ... in this room
+  // The relay's world for the node as world_on last had it (check()'s), when it runs the node.
+  std::optional<conference::room_generated_world> relays;
+  std::string asked;    // the id of the relay's spec last followed
+  std::string verified; // world.verify as check() last wrote it
   // The relay's reply to the last ask, from a reader thread; follow() writes it.
   std::mutex mu;
   std::string reply;
@@ -755,16 +783,73 @@ bool GeneratedWorldRelay::follow(cvc::app &app, const GeneratedWorldKeys &k,
   d.room = c->room();
   d.on_stamp = s;
   conference::room_generated_world g;
-  if (!relay_runs(app, node, nullptr, &g) || id.request_of(g.params) == sig)
+  d.relays.reset();
+  if (!relay_runs(app, node, nullptr, &g))
     return false;
-  // The preset first, moved along with the poll's, so it does not quick-set the counts over these.
-  write<double>(app, k.preset, double(g.params.preset));
-  preset = g.params.preset;
-  write_generated_world_keys(app, k, g.params);
+  d.relays = g;
+  // By its spec when the relay sends one (GB5 part 2): that spec's world exactly.
+  std::optional<world::world_spec> spec;
+  if (!g.spec.empty())
+    try {
+      spec = world::world_spec_from_json(g.spec);
+    } catch (const std::exception &) { // not one this build reads: by its params, as before
+    }
+  if (spec) {
+    // The world shown, or one followed already (made, or made from this host's inputs where the
+    // spec's are not here: Q5).
+    const std::string its = world::world_id(*spec);
+    if (its == id.id() || its == d.asked)
+      return false;
+    d.asked = its;
+    write_generated_world_spec_keys(app, k, *spec);
+    preset = spec->params.preset; // moved along with the keys', so it quick-sets nothing
+    id.follow(*spec);
+  } else {
+    if (id.request_of(g.params) == sig)
+      return false;
+    // The preset first, moved along with the poll's, so it does not quick-set the counts.
+    write<double>(app, k.preset, double(g.params.preset));
+    preset = g.params.preset;
+    write_generated_world_keys(app, k, g.params);
+  }
   write<std::string>(app, k.request, "follow");
   write<std::string>(app, k.server_status,
-                     "the server's world (seed " + std::to_string(g.params.seed) + ")");
+                     "the server's world " +
+                         (g.id.empty() ? std::string() : world::world_short_id(g.id) + " ") +
+                         "(seed " + std::to_string(g.params.seed) + ")");
   return true;
+}
+
+void GeneratedWorldRelay::check(cvc::app &app, const GeneratedWorldKeys &k, const std::string &node,
+                                const GeneratedWorldIdentity &id, bool making) {
+  impl &d = *_impl;
+  std::string now;
+  if (d.relays && d.relays->node == node && conference::room_call_client::for_app(app))
+    now = verify_generated_world(*d.relays, id, making);
+  if (now == d.verified)
+    return;
+  d.verified = now;
+  write<std::string>(app, k.verify, now);
+}
+
+std::string verify_generated_world(const conference::room_generated_world &relay,
+                                   const GeneratedWorldIdentity &mine, bool making) {
+  if (relay.digest.empty())
+    return "unchecked: the relay sends no digest";
+  if (making || mine.id().empty())
+    return "pending";
+  const world::world_digest_result &d = mine.digest();
+  if (d.digest == relay.digest)
+    return "same";
+  std::string layers;
+  for (const auto &[name, digest] : relay.layers) {
+    const auto it = std::find_if(d.layers.begin(), d.layers.end(),
+                                 [&](const auto &l) { return l.first == name; });
+    if (it == d.layers.end() || it->second != digest)
+      layers += (layers.empty() ? "" : ", ") + name;
+  }
+  return "differs" + (layers.empty() ? std::string() : ": " + layers) +
+         (mine.note().empty() ? std::string() : " (" + mine.note() + ")");
 }
 
 bool GeneratedWorldRelay::ask(cvc::app &app, const GeneratedWorldKeys &k, const std::string &node,
@@ -961,6 +1046,43 @@ struct GeneratedWorldRuntime::impl {
   int preset = 0;
   GeneratedWorldRelay relay; // GB5: the relay's world, while joined to one that runs this node
 
+  // Read the keys and requests; make a new world when asked (GeneratedWorldRuntime::tick).
+  bool make(std::vector<std::string> *warnings) {
+    cvc::app &a = *app;
+    relay.follow(a, keys, node, preset, sig, identity);
+    const std::string shown = sig;
+    const GeneratedWorldPoll poll = poll_generated_world(a, keys, base, preset, sig, identity);
+    if (poll.save)
+      save_generated_world(a, keys, data_path, base_dir);
+    if (poll.rcon)
+      relay.login(a, keys);
+    if (!poll.rebuild)
+      return false;
+    if (poll.asked && relay.ask(a, keys, node, poll.params)) {
+      sig = shown; // the relay makes it, and world_on brings it back
+      return false;
+    }
+    try {
+      if (!poll.error.empty())
+        throw std::runtime_error(poll.error);
+      ResolvedFile f;
+      const world::building_library *library = nullptr;
+      world::world_spec made;
+      const world::generated_world_params p = identity.made_from(poll, made, f, &library);
+      auto w = std::make_shared<world::generated_world>(world::generate_world(a, p, library));
+      identity.shown(a, keys, made, world::world_digest(*w));
+      take(w, warnings);
+      publish_generated_world_stats(a, keys, *w);
+      write<int>(a, keys.progress, 100);
+      return true;
+    } catch (const std::exception &e) {
+      const std::string why = std::string("error: ") + e.what();
+      write<std::string>(a, keys.status, why);
+      warn(warnings, "ari: generated_world '" + node + "': " + why);
+      return false;
+    }
+  }
+
   // A new world: its dataset, and the colliders its world.
   void take(std::shared_ptr<const world::generated_world> w, std::vector<std::string> *warnings) {
     world = w;
@@ -1020,39 +1142,10 @@ const GeneratedWorldIdentity &GeneratedWorldRuntime::identity() const { return _
 
 bool GeneratedWorldRuntime::tick(std::vector<std::string> *warnings) {
   impl &d = *_impl;
-  cvc::app &app = *d.app;
-  d.relay.follow(app, d.keys, d.node, d.preset, d.sig, d.identity);
-  const std::string shown = d.sig;
-  const GeneratedWorldPoll poll =
-      poll_generated_world(app, d.keys, d.base, d.preset, d.sig, d.identity);
-  if (poll.save)
-    save_generated_world(app, d.keys, d.data_path, d.base_dir);
-  if (poll.rcon)
-    d.relay.login(app, d.keys);
-  if (!poll.rebuild)
-    return false;
-  if (poll.asked && d.relay.ask(app, d.keys, d.node, poll.params)) {
-    d.sig = shown; // the relay makes it, and world_on brings it back
-    return false;
-  }
-  try {
-    if (!poll.error.empty())
-      throw std::runtime_error(poll.error);
-    ResolvedFile f;
-    const world::building_library *library = nullptr;
-    const world::generated_world_params made = d.identity.params_of(poll.spec, f, &library);
-    auto w = std::make_shared<world::generated_world>(world::generate_world(app, made, library));
-    d.identity.shown(app, d.keys, poll.spec, world::world_digest(*w));
-    d.take(w, warnings);
-    publish_generated_world_stats(app, d.keys, *w);
-    write<int>(app, d.keys.progress, 100);
-    return true;
-  } catch (const std::exception &e) {
-    const std::string why = std::string("error: ") + e.what();
-    write<std::string>(app, d.keys.status, why);
-    warn(warnings, "ari: generated_world '" + d.node + "': " + why);
-    return false;
-  }
+  const bool made = d.make(warnings);
+  // world.verify: the world shown against the relay's, while joined to one (GB5 part 2).
+  d.relay.check(*d.app, d.keys, d.node, d.identity, false);
+  return made;
 }
 
 } // namespace ariadne

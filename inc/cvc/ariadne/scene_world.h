@@ -113,6 +113,7 @@ class world_geometry;
 
 namespace ariadne {
 
+class GeneratedWorldIdentity;
 struct Scene;
 struct SceneClock;
 struct SceneNode;
@@ -383,6 +384,9 @@ public:
   // had).
   std::string world_id_of(const std::string &node,
                           const cvc::world::generated_world_params &params) const;
+  // A generated_world node this world runs (from_scene): its identity (its inputs, and the world
+  // shown's spec, id, digest and note). Null for any other node.
+  const GeneratedWorldIdentity *generated_identity(const std::string &node) const;
 
   // Take on the scene's vehicles (Scene::vehicles, the document's world: vehicles:): a
   // WorldVehicles under `vehicles_key` and `entities_key` (absolute state paths, <prefix>.vehicles
