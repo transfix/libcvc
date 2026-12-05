@@ -1269,7 +1269,8 @@ shards by pid, each a mutex and a map, every read copied out, nothing posted und
   lookup after the move finds the target, and a command posted there queues behind the adopt;
   `pool.info` meanwhile reads the row the detach handed the target (4.15). An entry is erased at
   its reap (a process that reaps itself in its own step, once the step is over; a scheduler's
-  destructor erases what was never reaped). So a pid is found from its
+  destructor erases what was never reaped), except one whose family moved away (Stage M, MC.8),
+  which stays until the host forgets it. So a pid is found from its
   creation until its reap, before its group's first publish too, and an ended process not yet
   reaped is still in it. Only a scheduler in an app's routing writes it: group 0 and every
   `exec_group` built with an app (`async_scheduler::set_router`). A plain pycvc `Exec`, a bare
@@ -4146,10 +4147,10 @@ hardened: nothing here uses groups, and a cross-host restore is not an in-proces
     the restored process finishes the handler and goes on with it;
   - watches (handler, path, last value seen), `next_watch_id`, pending watch events and pending
     signals. The restoring scheduler pins each watch at the process's root: a chrooted one's node
-    at its `root_path` (under the watch root: a chrooted process restored with none is refused),
-    else its watch root. A change made since the snapshot is delivered. The
-    restoring context's `state-unwatch` knows a restored watch only once MC.7 hands restore that
-    context;
+    at its `root_path`, under the restore context's root (MC.7) or else the watch root (with
+    neither, the restore is refused); an unchrooted one at the context's root or the watch root. A
+    change made since the snapshot is delivered. With a restore context (MC.7), its
+    `state-unwatch` knows a restored watch;
   - user classes: methods are closures already; the constructor and an inherited `init` or
     `finalize` hold only class dicts, and are written as those dicts and made again;
   - a `range` generator (where it is, where it ends; held twice, still one). Any other generator
@@ -4170,6 +4171,52 @@ hardened: nothing here uses groups, and a cross-host restore is not an in-proces
   meanwhile (a delivery, its timer or timeout, a frame boundary) is applied as it comes, so the
   first one wins, in order; the process runs only once thawed. `pause` and `resume` keep their
   meaning, a move refuses a frozen process, and the codec writes it as its status says.
+- **Families (MC.6-MC.8; SH17 4.14).** SH17f moves a running application, a family of processes
+  that share scopes and values, to a process of its own.
+  - **`async_scheduler::snapshot_family(pids, node, opts)`**
+    - It writes the members as one walk (`encode_family`, one `__envs__`/`__spill__` table), with
+      the messages waiting on the family's keys (`opts.key_roots`) and the members' pids.
+    - `can_snapshot` checks first. It composes Stage 3's single checks: unknown, being stepped,
+      deep-data work, an async call in flight, a lock wait or hold.
+    - Then the isolation walk runs in `reach` mode (S3-Q2), with the scheduler's other processes
+      as outsiders, the messages on the family's keys as the members' own, and the rest as
+      outsiders' values.
+    - A refusal names the member, and for a shared object its path and the outsider's pid. A call
+      made mid-step is refused (`current`). A value the codec refuses (a closure generator) comes
+      back as `unwritable`, not a throw. The node must be empty (`std::invalid_argument`).
+    - Frozen, paused and parked members, fork families, watches and handlers are members, not
+      refusals.
+  - **`restore_family(node, env_for, pids)`**
+    - It restores the family frozen. The family's waiting messages are queued again before the
+      members, so a restored receiver takes the first.
+    - `family_pids::keep` keeps each pid. It is refused, with nothing restored, if a process here
+      or in the app has one, and the pid source then draws past them.
+    - `family_pids::remap` draws new pids and returns the map. Parent links inside the family
+      follow and one outside it becomes -1, but pids inside values are not rewritten.
+    - Afterwards the source's `take_pending_messages(key_roots, check.carried)` drops what the
+      snapshot carried and returns what was sent since, for the host to forward. The host holds or
+      forwards sends under the family's keys from the snapshot until it switches their route, and
+      nothing else takes from those keys meanwhile (the count is from the front).
+  - **`env_for` (MC.7)**
+    - It builds the environment of each context group (members that shared a keep_alive, a fork
+      family, or a global scope): `restore_env{env, keep_alive, context}`, called once per group.
+      A fork child is told from a spawned one by the program it shares with its parent, so a
+      spawned child gets its own environment.
+    - `rebind_natives` binds each member's natives in its own global scope, and reconnects every
+      scope chain the walk made, a closure held in a value included. A scope several members'
+      natives reach gets only the names all of them bind.
+    - With a context, a restored watch pins at the context's root and is recorded in its registry,
+      so `state-unwatch` finds it.
+    - `restore_with(node, env_for)` does the same for one process.
+  - **Moved-away pids (MC.8).** Once the host killed its copies, `async_scheduler::moved_away(pids,
+    place, pid_map)` makes each old pid's directory entry say "moved to <place>, pid <n>".
+    - Only the scheduler's own entries are written. The entry outlives the copy's reap, until
+      `exec_directory::forget_moved_away` or `forget_moved_away_to(place)`.
+    - `exec_router::moved_away(pid)` gives `{place, pid}`.
+    - A `kill`, `pause` or `resume` from the same owner, and a posted kill, pause, resume, signal
+      or set_priority, go to the forwarder
+      the host sets (`exec_router::set_moved_away_forwarder`). It answers `#t` ("requested"), or
+      `#f` with none set (Joe, 2026-12-04, SM.md Q2).
 - **The codec gaps close here.** Its watches, pending signals and park state travel with it
   (MC.3-MC.5, above), and so do the messages waiting on its channels (a family's in MC.6, a
   migrated process's in MC.9).
