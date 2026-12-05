@@ -13614,3 +13614,217 @@ TEST(AriadneWorldGym, EachEpisodeNamesItsWorldById) {
   EXPECT_EQ(header.substr(header.rfind(',') + 1), "world");
   EXPECT_EQ(row.substr(row.rfind(',') + 1), a);
 }
+
+// ── The relay's world by its identity (WORLD_IDENTITY.md section 6, GB5 part 2) ─────────────────
+
+TEST(AriadneWorldIdentity, WorldOnCarriesEachWorldsIdentity) {
+  cvc::app app;
+  const std::string room = "ids";
+  conference::room_world_on on;
+  conference::room_generated_world g;
+  g.node = "land";
+  g.params.seed = 9;
+  g.spec = cvc::world::world_spec_json(cvc::world::world_spec_of(g.params));
+  g.id = cvc::world::world_id(cvc::world::world_spec_of(g.params));
+  g.digest = std::string(64, 'a');
+  g.layers = {{"terrain", std::string(64, 'b')}, {"raster", std::string(64, 'c')}};
+  on.generated.push_back(g);
+  conference::write_room_world_on(app, room, on);
+  conference::room_world_on back;
+  ASSERT_TRUE(conference::read_room_world_on(app, room, back));
+  ASSERT_EQ(back.generated.size(), 1u);
+  EXPECT_EQ(back.generated[0].spec, g.spec);
+  EXPECT_EQ(back.generated[0].id, g.id);
+  EXPECT_EQ(back.generated[0].digest, g.digest);
+  EXPECT_EQ(back.generated[0].layers, g.layers);
+  EXPECT_TRUE(back == on);
+  conference::room_world_on other = on;
+  other.generated[0].digest = std::string(64, 'd');
+  EXPECT_FALSE(other == on) << "a new digest is news";
+  // A relay from before identities writes none of these leaves: all empty, the params as before.
+  section_writer w(app, conference::room_world_on_path(room));
+  for (const char *leaf : {"spec", "id", "digest", "layers"})
+    ASSERT_TRUE(w.remove({"g0", leaf}));
+  w.commit();
+  conference::room_world_on old;
+  ASSERT_TRUE(conference::read_room_world_on(app, room, old));
+  ASSERT_EQ(old.generated.size(), 1u);
+  EXPECT_TRUE(old.generated[0].spec.empty() && old.generated[0].id.empty() &&
+              old.generated[0].digest.empty() && old.generated[0].layers.empty());
+  EXPECT_EQ(old.generated[0].params.seed, 9u);
+}
+
+namespace {
+
+// A world document with a generated world over a DEM beside it (dem.npy, `heights`), written to a
+// directory of its own, for the relay and a client's replica to build.
+fs::path write_dem_world(const std::string &name, const std::vector<float> &heights) {
+  const fs::path dir = fs::temp_directory_path() / ("cvc_world_identity_" + name);
+  fs::create_directories(dir);
+  cvc::world::write_npy((dir / "dem.npy").string(), heights, 3, 3);
+  const fs::path doc = dir / "land.ari";
+  std::ofstream(doc, std::ios::binary) << R"(meta: { name: land, min_libcvc: "0.0.0" }
+scene:
+  physics: {}
+  nodes:
+    - node: land
+      type: generated_world
+      seed: 5
+      half: 120
+      trees: 6
+      rocks: 3
+      buildings: 6
+      terrain: dem
+      terrain_file: dem.npy
+      body: {}
+)";
+  return doc;
+}
+
+} // namespace
+
+// One world (GB5 part 2): the relay sends its world by its spec, id and digest; a client's replica
+// makes the spec's world, and its digest is the relay's. A Regenerate on the relay: the same again.
+// A relay from before identities: the client makes the params' world and cannot check it.
+TEST(AriadneOneWorld, AClientsWorldIsTheRelaysByItsDigest) {
+  REQUIRE_YAML();
+  const fs::path doc = write_dem_world("same", {0.f, 2.f, 4.f, 1.f, 3.f, 5.f, 2.f, 4.f, 9.f});
+  cvc::app app;
+  register_world_block(app);
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  const std::string room = "land";
+  conference::write_room_world(app, room, conference::room_world_from_scene(r.scene));
+  conference::write_room_world_source(app, room,
+                                      {doc.string(), conference::file_sha256(doc.string())});
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> relay = SceneWorld::from_scene(app, r.scene, "relay", "", &warnings);
+  ASSERT_NE(relay, nullptr);
+  relay->sync(&warnings);
+  ASSERT_TRUE(publish_world_on(app, room, *relay));
+  conference::room_world_on on;
+  ASSERT_TRUE(conference::read_room_world_on(app, room, on));
+  ASSERT_EQ(on.generated.size(), 1u);
+  EXPECT_EQ(on.generated[0].id, relay->world_id("land"));
+  EXPECT_EQ(on.generated[0].digest, relay->world_digest("land").digest);
+  EXPECT_EQ(on.generated[0].layers.size(), 8u);
+
+  world_replica world;
+  for (int i = 0; i < 3; ++i)
+    world.pump(app, room);
+  ASSERT_TRUE(world.ready()) << world.status();
+  EXPECT_EQ(world.world()->world_id("land"), relay->world_id("land"));
+  EXPECT_EQ(world.world()->world_digest("land").digest, relay->world_digest("land").digest);
+  ASSERT_EQ(world.verify().count("land"), 1u);
+  EXPECT_EQ(world.verify().at("land"), "same");
+  EXPECT_EQ(val(app, "world_replica.world.verify"), "same");
+
+  // A Regenerate on the relay: the reply's id (server.regenerate's) is the world it makes.
+  cvc::world::generated_world_params want;
+  ASSERT_TRUE(relay->generated_params("land", want));
+  want.seed = 9;
+  const std::string nine = relay->world_id_of("land", want);
+  ASSERT_EQ(nine.size(), 64u);
+  ASSERT_TRUE(relay->follow_generated("land", want, &warnings));
+  relay->sync(&warnings);
+  EXPECT_EQ(relay->world_id("land"), nine);
+  EXPECT_TRUE(publish_world_on(app, room, *relay));
+  for (int i = 0; i < 3; ++i)
+    world.pump(app, room);
+  EXPECT_EQ(world.world()->world_id("land"), nine);
+  EXPECT_EQ(world.verify().at("land"), "same");
+
+  // A relay from before identities: the params alone. The client makes their world, unchecked.
+  ASSERT_TRUE(conference::read_room_world_on(app, room, on));
+  for (conference::room_generated_world &g : on.generated) {
+    g.params.seed = 11;
+    g.spec.clear();
+    g.id.clear();
+    g.digest.clear();
+    g.layers.clear();
+  }
+  conference::write_room_world_on(app, room, on);
+  for (int i = 0; i < 3; ++i)
+    world.pump(app, room);
+  EXPECT_EQ(world.world()->generated_world("land")->params.seed, 11u);
+  EXPECT_EQ(world.verify().at("land"), "unchecked: the relay sends no digest");
+}
+
+// A client whose input is not the relay's (its DEM's bytes differ) cannot make the relay's world
+// exactly: it makes the nearest one, from the relay's params with its own DEM, keeps running, and
+// says which layers differ and why (WORLD_IDENTITY.md Q5).
+TEST(AriadneOneWorld, AClientsChangedInputIsReportedAsDiffers) {
+  REQUIRE_YAML();
+  const fs::path doc = write_dem_world("differs", {0.f, 2.f, 4.f, 1.f, 3.f, 5.f, 2.f, 4.f, 9.f});
+  cvc::app app;
+  register_world_block(app);
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  const std::string room = "land";
+  conference::write_room_world(app, room, conference::room_world_from_scene(r.scene));
+  conference::write_room_world_source(app, room,
+                                      {doc.string(), conference::file_sha256(doc.string())});
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> relay = SceneWorld::from_scene(app, r.scene, "relay", "", &warnings);
+  ASSERT_NE(relay, nullptr);
+  relay->sync(&warnings);
+  ASSERT_TRUE(publish_world_on(app, room, *relay));
+  // The client's DEM: other heights (and another size, so its bytes are new).
+  cvc::world::write_npy(
+      (doc.parent_path() / "dem.npy").string(),
+      std::vector<float>{9.f, 7.f, 5.f, 3.f, 1.f, 0.f, 2.f, 4.f, 6.f, 8.f, 1.f, 1.f}, 3, 4);
+  world_replica world;
+  for (int i = 0; i < 3; ++i)
+    world.pump(app, room);
+  ASSERT_TRUE(world.ready()) << world.status();
+  ASSERT_NE(world.world()->generated_world("land"), nullptr) << "it keeps running";
+  EXPECT_NE(world.world()->world_id("land"), relay->world_id("land"));
+  const std::string verify = world.verify().at("land");
+  std::printf("  the client's world.verify: %s\n", verify.c_str());
+  EXPECT_EQ(verify.rfind("differs: terrain", 0), 0u) << verify;
+  EXPECT_NE(verify.find("raster"), std::string::npos) << verify;
+  EXPECT_EQ(verify.find("models"), std::string::npos) << "only the layers that differ: " << verify;
+  EXPECT_NE(verify.find("input 'terrain_file'"), std::string::npos) << "and why: " << verify;
+  EXPECT_EQ(val(app, "world_replica.world.verify"), verify);
+}
+
+// A joined lab (GeneratedWorldRelay) makes the relay's world by its spec and says it is the same.
+TEST(AriadneOneWorld, AJoinedLabChecksItsWorldAgainstTheRelays) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  // The relay: another app, whose world is seed 21's.
+  cvc::app relay_app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> relay = SceneWorld::from_scene(relay_app, r.scene, "", "", &warnings);
+  ASSERT_NE(relay, nullptr);
+  cvc::world::generated_world_params p;
+  ASSERT_TRUE(relay->generated_params("world", p));
+  p.seed = 21;
+  ASSERT_TRUE(relay->follow_generated("world", p, &warnings));
+  relay->sync(&warnings);
+  const conference::room_world_on on = world_on_of(*relay);
+  ASSERT_EQ(on.generated.size(), 1u);
+  ASSERT_FALSE(on.generated[0].digest.empty());
+
+  cvc::app app;
+  std::unique_ptr<SceneWorld> lab = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(lab, nullptr);
+  EXPECT_EQ(val(app, "world.verify"), "") << "joined to none";
+  const std::string room = "lab";
+  conference::write_room_world_on(app, room, on);
+  cvc::app host;
+  cvc::state_cluster_shard shard(host, "conf", "node");
+  const auto calls = std::make_shared<conference::room_call_client>(shard, room, "ann");
+  conference::room_call_client::install(app, calls);
+  lab->sync(&warnings);
+  lab->sync(&warnings);
+  EXPECT_EQ(lab->world_id("world"), relay->world_id("world"));
+  EXPECT_EQ(val(app, "world.verify"), "same");
+  EXPECT_NE(val(app, "world.server.status").find(cvc::world::world_short_id(on.generated[0].id)),
+            std::string::npos)
+      << val(app, "world.server.status");
+  conference::room_call_client::install(app, nullptr);
+  lab->sync(&warnings);
+  EXPECT_EQ(val(app, "world.verify"), "") << "no longer joined";
+}

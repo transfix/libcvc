@@ -21,6 +21,7 @@
 #include <cvc/ariadne/section.h> // section_stamp
 #include <cvc/world/generated_world.h> // generated_world_params
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cvc {
@@ -240,14 +241,25 @@ std::string file_sha256(const std::string &path);
 // live key on the relay) and its storm-wind peak with the tick it went in after, from which a
 // client's replica makes the same air (the storms' gust fronts) and so the same sea.
 //
+// Each generated world goes with its identity (WORLD_IDENTITY.md section 6, GB5 part 2): its spec
+// (its params, and its inputs by content), its id, and the relay's digest of the world it made,
+// layer by layer. A client makes the world from the spec, compares its digest with the relay's and
+// says so (world.verify). The params' leaves stay for a client from before; a relay from before
+// writes no spec, id or digest, and its clients make the world from the params as they did.
+//
 //   conf.rooms.<room>.world_on.{world, generated, g<i>.{node, seed, half, trees, rocks, buildings,
 //     tree_gen, amp, water_level, preset, ontology, cell, max_terrain_n, raster_n, sliver,
-//     terrain, city, terrain_file, edge}, seas, s<i>.{node, keyframe, from_tick, from_speed,
-//     from_dir, from_fetch, to_speed, to_dir, to_fetch, t0, t1}, weathers, w<i>.{node, events,
-//     gust, gust_from}}, stamped {epoch, at, rev} (section.h)
+//     terrain, city, terrain_file, edge, spec, id, digest, layers}, seas, s<i>.{node, keyframe,
+//     from_tick, from_speed, from_dir, from_fetch, to_speed, to_dir, to_fetch, t0, t1}, weathers,
+//     w<i>.{node, events, gust, gust_from}}, stamped {epoch, at, rev} (section.h)
 struct room_generated_world {
   std::string node;
   cvc::world::generated_world_params params;
+  // Its identity: the spec as JSON (world::world_spec_json, each input's URI a hint), its id, the
+  // relay's digest and each layer's (name, digest), in world::world_digest's order. Empty from a
+  // relay that writes none.
+  std::string spec, id, digest;
+  std::vector<std::pair<std::string, std::string>> layers;
 };
 struct room_water_sea {
   std::string node;
