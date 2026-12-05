@@ -11517,6 +11517,50 @@ TEST(AriadneOneWorld, AJoinedLabShowsTheRelaysWorldAndSendsItsRegenerate) {
   EXPECT_EQ(seed_shown(), 14u);
 }
 
+// A themed generated world crosses world_on with its theme (WORLD_IDENTITY.md F1): the relay's
+// params come back with it, a theme alone is a change, and a joined lab makes the relay's world
+// with the theme, not the plain world of the same params.
+TEST(AriadneOneWorld, TheRelaysThemeComesWithItsWorld) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> lab = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(lab, nullptr);
+  ASSERT_NE(lab->generated_world("world"), nullptr);
+  ASSERT_TRUE(lab->generated_world("world")->params.theme.empty());
+
+  const std::string room = "lab";
+  cvc::world::generated_world_params relay_params;
+  ASSERT_TRUE(lab->generated_params("world", relay_params));
+  relay_params.seed = 9;
+  relay_params.theme = "coastal_town";
+  conference::room_world_on on;
+  on.generated.push_back({"world", relay_params});
+  conference::write_room_world_on(app, room, on);
+  conference::room_world_on back;
+  ASSERT_TRUE(conference::read_room_world_on(app, room, back));
+  ASSERT_EQ(back.generated.size(), 1u);
+  EXPECT_EQ(back.generated[0].params.theme, "coastal_town");
+  EXPECT_TRUE(back == on) << "the params come back, theme and all";
+  conference::room_world_on plain = on;
+  plain.generated[0].params.theme.clear();
+  EXPECT_FALSE(plain == on) << "a theme alone is another world";
+
+  // Joined: the lab makes the relay's world, its theme included.
+  cvc::app host;
+  cvc::state_cluster_shard shard(host, "conf", "node");
+  const auto calls = std::make_shared<conference::room_call_client>(shard, room, "ann");
+  conference::room_call_client::install(app, calls);
+  lab->sync(&warnings);
+  ASSERT_NE(lab->generated_world("world"), nullptr);
+  EXPECT_EQ(lab->generated_world("world")->params.seed, 9u);
+  EXPECT_EQ(lab->generated_world("world")->params.theme, "coastal_town") << "the relay's theme";
+  EXPECT_EQ(val(app, "world.theme"), "coastal_town") << "the panel shows it";
+  conference::room_call_client::install(app, nullptr);
+}
+
 // A Regenerate on the relay (OW5f): the params each generated world of the world on was made from
 // go with what it has on, and the client's replica makes the same world from them, a new preset
 // included, so its ground is the relay's new ground to the millimetre where the old one was not.
