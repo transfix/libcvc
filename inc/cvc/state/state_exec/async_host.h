@@ -46,6 +46,7 @@ namespace cvc::state_exec {
 
 class async_scheduler;
 class scheduler_base;
+struct intrinsics_context; // intrinsics.h (Stage 3's per-call register_async_fn)
 
 /// The executors, scheduler and in-flight calls of a host's async functions.
 class async_host {
@@ -180,6 +181,16 @@ void register_async_fn(environment_ptr env, async_host &host, const std::string 
 /// 3.12): its marshal step returns the work's start and its blocking kernel, and the call is made
 /// with async_host::call(name, work, ...).
 void register_async_fn(environment_ptr env, async_host &host, const std::string &name,
+                       async_work_marshal marshal, async_options opts = {});
+
+/// Stage 3 (S3-Q5): the same, with the host read from `ctx` (its `host`) at each call rather than
+/// bound now, so a movable child's async functions are served by the group holding it after a move
+/// (execute_options::rebind repoints ctx->host). `ctx` must outlive every call of the functions (a
+/// child's context, which its process keeps alive); a call while ctx->host is null raises
+/// RuntimeError. Its async_options are kept as given.
+void register_async_fn(environment_ptr env, intrinsics_context *ctx, std::string name,
+                       async_marshal marshal, async_options opts = {});
+void register_async_fn(environment_ptr env, intrinsics_context *ctx, std::string name,
                        async_work_marshal marshal, async_options opts = {});
 
 /// A future of `call`: {"__future__": its channel, "__async_call__": a handle to it}, which

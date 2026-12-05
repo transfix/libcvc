@@ -19,6 +19,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -101,7 +102,8 @@ struct ExecPool::ExecPoolImpl {
 };
 
 ExecPool::ExecPool(const std::shared_ptr<cvc::app> &app, PyObject *threads, PyObject *size,
-                   const std::string &prefix, bool fresh_env, double idle_timeout) {
+                   const std::string &prefix, bool fresh_env, double idle_timeout,
+                   PyObject *spawn_groups) {
   if (!app)
     throw std::runtime_error("pycvc.ExecPool: null app handle");
   if (!(idle_timeout >= 0.0)) // NaN too
@@ -128,6 +130,11 @@ ExecPool::ExecPool(const std::shared_ptr<cvc::app> &app, PyObject *threads, PyOb
   impl->app = app;
   const std::optional<unsigned> want_threads = optional_count(threads, 0, "threads");
   const std::optional<unsigned> want_size = optional_count(size, 1, "size");
+  // Each pooled Exec's spawn set (S3-Q13): 0 (None) makes none. spawn_set counts its groups in an
+  // int.
+  const unsigned want_spawns = optional_count(spawn_groups, 0, "spawn_groups").value_or(0);
+  if (want_spawns > static_cast<unsigned>(std::numeric_limits<int>::max()))
+    throw std::invalid_argument("pycvc.ExecPool: spawn_groups must be None or an int, 0 or more");
   impl->fresh_env = fresh_env;
   // The app's one pool (S1-Q5): the first caller that builds it sets its size.
   if (want_threads) {
@@ -142,8 +149,8 @@ ExecPool::ExecPool(const std::shared_ptr<cvc::app> &app, PyObject *threads, PyOb
   const unsigned n = want_size ? *want_size : std::max(1u, impl->pool->threads());
   impl->execs.reserve(n);
   for (unsigned i = 0; i < n; ++i)
-    impl->execs.push_back(std::unique_ptr<Exec>(
-        new Exec(Exec::pooled_tag{}, app, chosen + "." + std::to_string(i), idle_timeout)));
+    impl->execs.push_back(std::unique_ptr<Exec>(new Exec(
+        Exec::pooled_tag{}, app, chosen + "." + std::to_string(i), idle_timeout, want_spawns)));
   impl->prefix = std::move(chosen);
   impl_ = std::move(impl);
 }
@@ -208,6 +215,27 @@ PyObject *ExecPool::run_all(PyObject *programs) {
   return list;
 }
 
+std::string ExecPool::run(const std::string &program) {
+  ExecPoolImpl &p = *impl_;
+  p.claim("run");
+  std::vector<Exec::batch_outcome> out;
+  {
+    ExecPoolImpl::claim_guard claimed{&p};
+    // Pooled Exec 0's batch of one, the GIL released for it, as run_all's.
+    Exec *const first = p.execs.front().get();
+    PyThreadState *ts = PyEval_SaveThread();
+    struct gil_back {
+      PyThreadState *ts;
+      ~gil_back() { PyEval_RestoreThread(ts); }
+    } restore{ts};
+    out = Exec::run_batch(*p.pool, std::span<Exec *const>(&first, 1),
+                          std::span<const std::string>(&program, 1), p.fresh_env, p.batch, *p.app);
+  }
+  if (out.front().error)
+    std::rethrow_exception(out.front().error);
+  return std::move(out.front().result);
+}
+
 void ExecPool::register_fn(const std::string &name, PyObject *callable) {
   ExecPoolImpl &p = *impl_;
   p.claim("register_fn");
@@ -260,10 +288,14 @@ void ExecPool::close() {
       return;
     if (p.busy) {
       // Not from inside the batch, which could not end while close() waits for it: run_all's
-      // caller, a worker pumping one of its groups (a registered function), or a kernel of one.
+      // caller, a worker pumping one of its groups (a registered function), or a kernel of one;
+      // its spawn sets' groups (S3-Q13) are its groups too.
       bool inside = p.user == std::this_thread::get_id();
-      for (const std::unique_ptr<Exec> &e : p.execs)
+      for (const std::unique_ptr<Exec> &e : p.execs) {
         inside = inside || e->group().pumping_here() || e->group().sched().kernel_runs_here();
+        for (cvc::state_exec::exec_group *g : e->spawn_groups())
+          inside = inside || g->pumping_here() || g->sched().kernel_runs_here();
+      }
       if (inside)
         throw std::runtime_error("pycvc.ExecPool.close: called from inside its run_all");
       // A batch on another thread: what it runs is killed (a batch waiting between rounds is woken
