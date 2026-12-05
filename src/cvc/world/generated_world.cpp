@@ -28,7 +28,9 @@
 #define _USE_MATH_DEFINES
 #endif
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
+#include <cvc/algo/det_math.h>
 #include <cvc/algo/distance_transform.h>
 #include <cvc/core/app.h>
 #include <cvc/lsys/derive.h>
@@ -56,8 +58,19 @@
 #include <stdexcept>
 #include <utility>
 
+// A world is the same bits on every platform (WORLD_IDENTITY.md section 4): its arithmetic is IEEE
+// 754 binary32 and binary64, each operation rounded once to its own type (no x87 extended
+// precision, no contraction: src/cvc/CMakeLists.txt), and no libm (cvc::algo::det).
+static_assert(std::numeric_limits<double>::is_iec559 && std::numeric_limits<float>::is_iec559,
+              "a generated world needs IEEE 754 floating point");
+#if defined(FLT_EVAL_METHOD)
+static_assert(FLT_EVAL_METHOD == 0, "a generated world needs each operation rounded to its type");
+#endif
+
 namespace cvc {
 namespace world {
+
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
 namespace {
 
 // The road surface stands kRoadLift over the graded ground (the roads stage), clear of the
@@ -195,7 +208,7 @@ void appendCylinder(cvc::geometry &g, Vec3d a, Vec3d b, double r0, double r1,
     double rr = ring == 0 ? r0 : r1;
     for (int s = 0; s < sides; ++s) {
       double th = s * 2.0 * M_PI / sides;
-      Vec3d p = ctr + (u * (std::cos(th) * rr)) + (v * (std::sin(th) * rr));
+      Vec3d p = ctr + (u * (det::cos(th) * rr)) + (v * (det::sin(th) * rr));
       P.push_back({p.x, p.y, p.z});
       C.push_back(col);
     }
@@ -392,7 +405,7 @@ void appendCrown(cvc::geometry &g, const double lo[3], const double hi[3], doubl
   g.points().push_back({cx, cy, hi[2]});
   for (int s = 0; s < 6; ++s) {
     const double th = s * M_PI / 3.0;
-    g.points().push_back({cx + rx * std::cos(th), cy + ry * std::sin(th), zw});
+    g.points().push_back({cx + rx * det::cos(th), cy + ry * det::sin(th), zw});
   }
   for (int k = 0; k < 8; ++k)
     g.colors().push_back(col);
@@ -565,8 +578,8 @@ void buildProps(const world_model &wm, const surface_registry &reg, PropLib &lib
       return false;
     generated_world::model_instance m;
     m.asset = modelAssetIndex(w, a);
-    m.x = pp.x - (a.centre_x * std::cos(tp.yaw) - a.centre_y * std::sin(tp.yaw)) * tp.scale;
-    m.y = pp.y - (a.centre_x * std::sin(tp.yaw) + a.centre_y * std::cos(tp.yaw)) * tp.scale;
+    m.x = pp.x - (a.centre_x * det::cos(tp.yaw) - a.centre_y * det::sin(tp.yaw)) * tp.scale;
+    m.y = pp.y - (a.centre_x * det::sin(tp.yaw) + a.centre_y * det::cos(tp.yaw)) * tp.scale;
     m.z = pp.z - a.base_z * tp.scale - 0.05; // the trunk a little into the ground
     m.yaw = tp.yaw;
     m.scale = tp.scale;
@@ -655,7 +668,7 @@ void buildProps(const world_model &wm, const surface_registry &reg, PropLib &lib
     if (vs.empty())
       return;
     const lsys::structure &st = vs[i % vs.size()];
-    double yaw = pp.yaw_deg * M_PI / 180.0, yc = std::cos(yaw), ys = std::sin(yaw);
+    double yaw = pp.yaw_deg * M_PI / 180.0, yc = det::cos(yaw), ys = det::sin(yaw);
     double sc = pp.scale;
     Vec3d org{pp.x, pp.y, pp.z};
     auto place = [&](const lsys::vec3 &p) { return rotZ(fromLsys(p) * sc, yc, ys) + org; };
@@ -730,7 +743,7 @@ struct Districts {
     for (const District &k : d) {
       const double dx = x - k.x, dy = y - k.y;
       const double a = (dx * k.c + dy * k.s) / k.r_major, b = (-dx * k.s + dy * k.c) / k.r_minor;
-      keep *= 1.0 - k.strength * std::exp(-0.5 * (a * a + b * b));
+      keep *= 1.0 - k.strength * det::exp(-0.5 * (a * a + b * b));
     }
     return 1.0 - keep;
   }
@@ -740,7 +753,7 @@ double slopeDeg(const terrain_source &hf, double x, double y) {
   const double e = 4.0;
   const double gx = (hf.sample(x + e, y) - hf.sample(x - e, y)) / (2.0 * e);
   const double gy = (hf.sample(x, y + e) - hf.sample(x, y - e)) / (2.0 * e);
-  return std::atan(std::hypot(gx, gy)) * 180.0 / M_PI;
+  return det::atan(det::hypot(gx, gy)) * 180.0 / M_PI;
 }
 
 // About one district per 600 m of world side. Each centre is the best of a few dozen hashed
@@ -770,8 +783,8 @@ Districts pickDistricts(const terrain_source &hf, double half, double water, std
         for (double rr : {0.0, 0.5, 1.0}) {
           if (rr == 0.0 && a > 0)
             continue;
-          const double qx = x + rr * ring * std::cos(a * M_PI / 4.0);
-          const double qy = y + rr * ring * std::sin(a * M_PI / 4.0);
+          const double qx = x + rr * ring * det::cos(a * M_PI / 4.0);
+          const double qy = y + rr * ring * det::sin(a * M_PI / 4.0);
           ++total;
           usable += hf.sample(qx, qy) > water + 2.0 && slopeDeg(hf, qx, qy) < 16.0 &&
                             !(blocked && blocked(qx, qy))
@@ -781,11 +794,11 @@ Districts pickDistricts(const terrain_source &hf, double half, double water, std
       const double slope = slopeDeg(hf, x, y);
       double sep = 1.0;
       for (const District &o : out.d) {
-        const double f = std::min(1.0, std::hypot(x - o.x, y - o.y) / apart);
+        const double f = std::min(1.0, det::hypot(x - o.x, y - o.y) / apart);
         sep *= f * f;
       }
-      const double score = std::exp(-(slope / 9.0) * (slope / 9.0)) * (double(usable) / total) *
-                           sep * (1.0 - 0.3 * std::hypot(x, y) / half);
+      const double score = det::exp(-(slope / 9.0) * (slope / 9.0)) * (double(usable) / total) *
+                           sep * (1.0 - 0.3 * det::hypot(x, y) / half);
       if (score > best) {
         best = score;
         bx = x;
@@ -801,8 +814,8 @@ Districts pickDistricts(const terrain_source &hf, double half, double water, std
     D.r_major = half * uni(seed, stream::terrain, el, 0, 0.28, 0.42);
     D.r_minor = D.r_major * uni(seed, stream::terrain, el, 1, 0.55, 0.95);
     const double ang = uni(seed, stream::terrain, el, 2, 0.0, M_PI);
-    D.c = std::cos(ang);
-    D.s = std::sin(ang);
+    D.c = det::cos(ang);
+    D.s = det::sin(ang);
     D.strength = k == 0 ? 1.0 : uni(seed, stream::terrain, el, 3, 0.7, 1.0);
     out.d.push_back(D);
   }
@@ -870,7 +883,7 @@ struct FootprintIndex {
   std::vector<Footprint> all; // in the order added
   void add(const Footprint &f) {
     all.push_back(f);
-    const double r = std::hypot(f.hx, f.hy);
+    const double r = det::hypot(f.hx, f.hy);
     for (int i = int(std::floor((f.x - r) / cell)); i <= int(std::floor((f.x + r) / cell)); ++i)
       for (int j = int(std::floor((f.y - r) / cell)); j <= int(std::floor((f.y + r) / cell)); ++j)
         cells[{i, j}].push_back(f);
@@ -907,7 +920,7 @@ void stampBuildings(const FootprintIndex &fps, const grid_spec &g, const surface
   };
   for (const Footprint &f : fps.all) {
     const double hx = std::max(0.0, f.hx - 1.0), hy = std::max(0.0, f.hy - 1.0);
-    const double rad = std::hypot(hx, hy);
+    const double rad = det::hypot(hx, hy);
     const int c0 = std::max(0, int(std::floor((f.x - rad - g.min_x) / cw)));
     const int c1 = std::min(g.cols - 1, int(std::ceil((f.x + rad - g.min_x) / cw)));
     const int r0 = std::max(0, int(std::floor((f.y - rad - g.min_y) / ch)));
@@ -979,10 +992,10 @@ Footprint massLot(const lot &L, std::uint64_t seed, const surface_registry &reg,
   double w = std::max(5.0, L.frontage - 2.0 * side_gap);
   if (u < 0.6)
     w *= 0.72 + 0.28 * U(0);
-  const double ratio = std::exp(std::log(0.6) + std::log(1.6 / 0.6) * U(1));
+  const double ratio = det::exp(det::log(0.6) + det::log(1.6 / 0.6) * U(1));
   const double d = std::max(5.0, std::min(L.depth - 2.0 - 5.0 * (1.0 - u), w * ratio));
   const double area = w * d;
-  double h = (4.5 + 8.0 * u) * std::exp(0.15 * std::log(area / 150.0) +
+  double h = (4.5 + 8.0 * u) * det::exp(0.15 * det::log(area / 150.0) +
                                         lsys::nrand(seed, stream::floorplan, el, 3, 0.0, 0.28));
   const bool tall = U(8) < 0.08 * u * u && area > 200.0;
   if (tall)
@@ -1000,7 +1013,7 @@ Footprint massLot(const lot &L, std::uint64_t seed, const surface_registry &reg,
     ch = std::min(1.0, ch * tint);
   const cvc::geometry::color_t roofFlat = {0.36, 0.36, 0.37}, roofTile = {0.46, 0.24, 0.18};
 
-  const double yc = std::cos(L.yaw), ys = std::sin(L.yaw);
+  const double yc = det::cos(L.yaw), ys = det::sin(L.yaw);
   auto to = [&](double lx, double ly, double z) {
     return Vec3d{L.x + lx * yc - ly * ys, L.y + lx * ys + ly * yc, z};
   };
@@ -1053,7 +1066,7 @@ bool placeYard(const building_archetype_rule &rule, const model_asset &a, double
     y -= len + ((rows.size() % 2) ? gapRow : aisle);
   }
   const double usedX = cols * wid + (cols - 1) * gapCol;
-  const double yc = std::cos(site.yaw), ys = std::sin(site.yaw);
+  const double yc = det::cos(site.yaw), ys = det::sin(site.yaw);
   const double base = site.has_ground ? site.ground_max : 0.0;
   const int asset = modelAssetIndex(w, a);
   const double kHalfPi = 1.5707963267948966;
@@ -1073,7 +1086,7 @@ bool placeYard(const building_archetype_rule &rule, const model_asset &a, double
       // The model's long side (its x) along the lot's local y: a quarter turn, or three.
       const double yaw =
           site.yaw + (lsys::uni(seed, stream::theme, el, 22) < 0.5 ? kHalfPi : -kHalfPi);
-      const double mc = std::cos(yaw), ms = std::sin(yaw);
+      const double mc = det::cos(yaw), ms = det::sin(yaw);
       for (int k = 0; k < high; ++k) {
         generated_world::model_instance m;
         m.asset = asset;
@@ -1129,7 +1142,7 @@ bool placeModelBuilding(const world_theme &theme, const model_catalog &catalog,
   for (const building_archetype_rule &r : theme.buildings)
     maxSpan = std::max(maxSpan, r.span);
   if (maxSpan >= 2) {
-    const double c = std::cos(L.yaw), s = std::sin(L.yaw);
+    const double c = det::cos(L.yaw), s = det::sin(L.yaw);
     double best = std::numeric_limits<double>::infinity();
     for (std::size_t j = 0; j < ordered.size(); ++j) {
       const lot &M = ordered[j];
@@ -1191,7 +1204,7 @@ bool placeModelBuilding(const world_theme &theme, const model_catalog &catalog,
   }
   if (spans)
     used[partner] = 1;
-  const double sc = pick.scale, yc = std::cos(site.yaw), ys = std::sin(site.yaw);
+  const double sc = pick.scale, yc = det::cos(site.yaw), ys = det::sin(site.yaw);
   // The footprint's centre in the lot's frame: the front wall on the setback line (local +Y is
   // toward the road; the lot's centre is half its depth behind it, as massLot has it).
   const double fy = 0.5 * site.depth - a.half_y * sc;
@@ -1267,7 +1280,7 @@ std::size_t buildCity(const building_library *lib, const road_network &net,
         lots.end());
 
   auto gumbel = [&](std::uint64_t el, std::uint32_t d) {
-    return -std::log(-std::log(std::max(1e-12, lsys::uni(seed, stream::floorplan, el, d))));
+    return -det::log(-det::log(std::max(1e-12, lsys::uni(seed, stream::floorplan, el, d))));
   };
   std::vector<std::pair<double, std::size_t>> order;
   order.reserve(lots.size());
@@ -1290,7 +1303,7 @@ std::size_t buildCity(const building_library *lib, const road_network &net,
   auto forecourt = [&](const lot &L) {
     if (L.urbanity < 0.55)
       return;
-    const double sb = setbackOf(L), yc = std::cos(L.yaw), ys = std::sin(L.yaw);
+    const double sb = setbackOf(L), yc = det::cos(L.yaw), ys = det::sin(L.yaw);
     const double ly = 0.5 * sb; // reach the kerb: the lot shifted toward the road by half a setback
     aprons.push_back({L.x - ly * ys, L.y + ly * yc, L.ground_min, 0.5 * L.frontage,
                       0.5 * L.depth + 0.5 * sb, L.yaw});
@@ -1314,7 +1327,7 @@ std::size_t buildCity(const building_library *lib, const road_network &net,
     out.merge(b);
     for (const building_instance &bi : inst) {
       const building_archetype &a = lib->archetypes[bi.archetype];
-      fps.add(Footprint{bi.x, bi.y, std::cos(bi.yaw), std::sin(bi.yaw),
+      fps.add(Footprint{bi.x, bi.y, det::cos(bi.yaw), det::sin(bi.yaw),
                         a.footprint_x * bi.scale + 1.0, a.footprint_y * bi.scale + 1.0});
     }
     // fit_buildings keeps the lots' order, skipping a lot nothing fits: match them up by position.
@@ -1366,8 +1379,8 @@ std::size_t buildCity(const building_library *lib, const road_network &net,
 
 // A cheap self-contained 2-D value-noise fBm (the ground's dirt / dry-grass breakup).
 double gnoise2(double x, double y) {
-  auto hsh = [](int a, int b) {
-    unsigned u = unsigned(a * 374761393 + b * 668265263);
+  auto hsh = [](int a, int b) { // in unsigned arithmetic: a signed product overflows (undefined)
+    unsigned u = unsigned(a) * 374761393u + unsigned(b) * 668265263u;
     u = (u ^ (u >> 13)) * 1274126177u;
     return ((u ^ (u >> 16)) & 0xffffffu) / double(0x1000000);
   };
@@ -1401,8 +1414,8 @@ double seaSurface(double half, double level, double x, double y, double t) {
   double h = 0.0, peak = 0.0;
   for (const Wave &w : W) {
     double k = 2.0 * M_PI / w.len;
-    double s = 0.5 + 0.5 * std::sin(k * (w.hx * x + w.hy * y) - w.omega * t);
-    h += w.amp * std::pow(s, 2.2);
+    double s = 0.5 + 0.5 * std::sin(k * (w.hx * x + w.hy * y) - w.omega * t); // libm: render only
+    h += w.amp * std::pow(s, 2.2);                                            // libm: render only
     peak = std::max(peak, w.amp);
   }
   double crest = std::min(1.0, h / (peak > 1e-9 ? peak : 1.0));
@@ -1651,9 +1664,13 @@ private:
   double backshore_end() const { return std::max(0.45 * _band + face_width(), 0.7 * _band); }
   // In from the rounded edge: half less the world_shore_roundness-norm of (x, y), which is the
   // square's own distance along the edges and less towards the corners. At most the square's.
+  // The 4-norm by squares and two square roots, each correctly rounded: the same bits everywhere,
+  // and cheaper than pow on every terrain sample.
   double from_edge(double x, double y) const {
-    const double p = world_shore_roundness, ax = std::fabs(x) / _half, ay = std::fabs(y) / _half;
-    return _half * (1.0 - std::pow(std::pow(ax, p) + std::pow(ay, p), 1.0 / p));
+    static_assert(world_shore_roundness == 4.0, "from_edge takes the 4-norm");
+    const double ax = std::fabs(x) / _half, ay = std::fabs(y) / _half;
+    const double a2 = ax * ax, b2 = ay * ay;
+    return _half * (1.0 - std::sqrt(std::sqrt(a2 * a2 + b2 * b2)));
   }
   // d less the wobble: a smooth field in [0, 1] (waves 2.5 and 0.8 bands long, at angles), times
   // 35 % of the band, fading to nothing by the band's end. Never more than d, so the edge itself
@@ -1661,8 +1678,8 @@ private:
   double coast_distance(double x, double y, double d) const {
     const double l1 = 2.5 * _band, l2 = 0.8 * _band;
     const double wob =
-        0.5 + 0.3 * std::sin(x / l1 + _phase[0]) * std::cos(y / l1 + _phase[1]) +
-        0.2 * std::sin((x + y) / l2 + _phase[2]) * std::cos((x - y) / l2 + _phase[3]);
+        0.5 + 0.3 * det::sin(x / l1 + _phase[0]) * det::cos(y / l1 + _phase[1]) +
+        0.2 * det::sin((x + y) / l2 + _phase[2]) * det::cos((x - y) / l2 + _phase[3]);
     return d - 0.35 * _band * std::clamp(wob, 0.0, 1.0) * (1.0 - smooth(d / _band));
   }
   std::shared_ptr<const terrain_source> _inner;
@@ -1824,7 +1841,7 @@ world_geometry generated_world::geometry() const {
         model_assets[m.asset].kind == model_kind::tree)
       continue;
     const model_asset &a = model_assets[m.asset];
-    const double c = std::cos(m.yaw), s = std::sin(m.yaw), k = m.scale;
+    const double c = det::cos(m.yaw), s = det::sin(m.yaw), k = m.scale;
     const double cx = a.centre_x * k, cy = a.centre_y * k;
     const double z0 = m.z + a.base_z * k, z1 = z0 + a.height * k;
     const idx_t base = idx_t(boxes.const_points().size());
@@ -2209,7 +2226,7 @@ struct world_builder::impl {
       w.road_length = 0.0;
       for (const road_segment &s : net.segments)
         w.road_length +=
-            std::hypot(net.nodes[s.b].x - net.nodes[s.a].x, net.nodes[s.b].y - net.nodes[s.a].y);
+            det::hypot(net.nodes[s.b].x - net.nodes[s.a].x, net.nodes[s.b].y - net.nodes[s.a].y);
       w.districts = streets.districts;
       advance(build_stage::roads);
       return;
@@ -2328,6 +2345,19 @@ world_builder::world_builder(cvc::app &app, const generated_world_params &p,
   // Both generators are looked up first, from the app's, so an unknown name fails before any
   // work: at the first step, and every later one.
   try {
+    // Every real param finite and the mesh's cell positive, so what the stages compute from them
+    // is finite: a NaN or an infinity converted to an integer (a cell, a sample count) gives a
+    // different one on each CPU.
+    const std::pair<const char *, double> reals[] = {{"half_m", p.half_m},
+                                                     {"amp_m", p.amp_m},
+                                                     {"water_level_m", p.water_level_m},
+                                                     {"cell_m", p.cell_m},
+                                                     {"waterline_sliver_m", p.waterline_sliver_m}};
+    for (const auto &[name, v] : reals)
+      if (!std::isfinite(v))
+        throw std::invalid_argument(std::string("generate_world: ") + name + " is not finite");
+    if (!(p.cell_m > 0.0))
+      throw std::invalid_argument("generate_world: cell_m must be positive");
     world_generators &g = generators(app);
     d_->city = g.city.get(p.city, "city");
     d_->terrain = g.terrain.get(p.terrain, "terrain");
@@ -2617,7 +2647,7 @@ void paintAprons(const generated_world &w, int T, std::vector<unsigned char> &im
   for (const generated_world::apron &a : w.aprons) {
     double cx = W2Tx(a.x), cy = W2Ty(a.y);
     double hxT = a.hx * sx, hyT = a.hy * sy, R = std::sqrt(hxT * hxT + hyT * hyT);
-    double c = std::cos(a.yaw), s = std::sin(a.yaw);
+    double c = det::cos(a.yaw), s = det::sin(a.yaw);
     int x0 = std::max(0, int(std::floor(cx - R))), x1 = std::min(T - 1, int(std::ceil(cx + R)));
     int y0 = std::max(0, int(std::floor(cy - R))), y1 = std::min(T - 1, int(std::ceil(cy + R)));
     for (int ty = y0; ty <= y1; ++ty)
@@ -2758,7 +2788,7 @@ void paintStreets(const generated_world &w, int T, std::vector<unsigned char> &i
               r.len2 > 1e-12
                   ? std::clamp(((wx - r.ax) * r.dx + (wy - r.ay) * r.dy) / r.len2, 0.0, 1.0)
                   : 0.0;
-          const double d = std::hypot(wx - (r.ax + t * r.dx), wy - (r.ay + t * r.dy));
+          const double d = det::hypot(wx - (r.ax + t * r.dx), wy - (r.ay + t * r.dy));
           if (d > r.reach)
             continue;
           const std::size_t i = std::size_t(ty) * T + tx;
@@ -2931,7 +2961,7 @@ cvc::geometry world_underside(const generated_world &w) {
     constexpr double a[4] = {1.0, 0.6, 0.35, 0.2};
     double s = 0.0;
     for (int i = 0; i < 4; ++i)
-      s += a[i] * std::sin(m[i] * th + phase[4 * set + i] + (2.0 + i) * u);
+      s += a[i] * det::sin(m[i] * th + phase[4 * set + i] + (2.0 + i) * u);
     return s / 2.15;
   };
 
@@ -2942,7 +2972,7 @@ cvc::geometry world_underside(const generated_world &w) {
   std::vector<double> theta(N), cliff(N);
   double base = std::numeric_limits<double>::infinity();
   for (std::size_t j = 0; j < N; ++j) {
-    theta[j] = std::atan2(rim[j][1] - cy, rim[j][0] - cx);
+    theta[j] = det::atan2(rim[j][1] - cy, rim[j][0] - cx);
     cliff[j] = half * (0.045 + 0.02 * wave(theta[j], 0.0, 0));
     base = std::min(base, rim[j][2] - cliff[j]);
   }
@@ -2954,22 +2984,22 @@ cvc::geometry world_underside(const generated_world &w) {
     P.push_back({rim[j][0], rim[j][1], rim[j][2] - cliff[j]});
   std::vector<double> ringU(kRings, 0.0), prev(N);
   for (std::size_t j = 0; j < N; ++j)
-    prev[j] = std::hypot(rim[j][0] - cx, rim[j][1] - cy);
+    prev[j] = det::hypot(rim[j][0] - cx, rim[j][1] - cy);
   for (int k = 1; k <= kTaper; ++k) {
     const double u = double(k) / (kTaper + 1); // 0.1 .. 0.9 of the way down
     ringU[std::size_t(1 + k)] = u;
-    const double shrink = std::pow(1.0 - u, 0.6);  // wide near the top, a point below
+    const double shrink = det::pow(1.0 - u, 0.6);  // wide near the top, a point below
     const double toRound = std::min(1.0, 1.7 * u); // the square's corners go first
     const double rough = 0.08 + 0.1 * u;           // more ragged further down
     for (std::size_t j = 0; j < N; ++j) {
       const double sx = rim[j][0] - cx, sy = rim[j][1] - cy;
-      const double sr = std::max(1e-9, std::hypot(sx, sy));
+      const double sr = std::max(1e-9, det::hypot(sx, sy));
       // Never out past the ring above, so no ledge stands out beyond the ground's edge.
       const double rr =
           std::min((sr + (round_r - sr) * toRound) * shrink * (1.0 + rough * wave(theta[j], u, 1)),
                    0.97 * prev[j]);
       prev[j] = rr;
-      const double z = base - depth * std::pow(u, 1.1) + 0.03 * depth * wave(theta[j], u, 2) * u;
+      const double z = base - depth * det::pow(u, 1.1) + 0.03 * depth * wave(theta[j], u, 2) * u;
       P.push_back({cx + sx / sr * rr, cy + sy / sr * rr, z});
     }
   }
@@ -3027,7 +3057,7 @@ cvc::geometry world_underside(const generated_world &w) {
     }
     const double u = k >= std::size_t(kRings) ? 1.0 : ringU[k];
     const double strata =
-        0.5 + 0.5 * std::sin(6.283185307179586 * P[v][2] / 9.0 + 2.0 * wave(th, 0.0, 2));
+        0.5 + 0.5 * det::sin(6.283185307179586 * P[v][2] / 9.0 + 2.0 * wave(th, 0.0, 2));
     const double f = std::clamp(0.3 * strata + 0.6 * u, 0.0, 1.0);
     Cl.push_back({light[0] + (dark[0] - light[0]) * f, light[1] + (dark[1] - light[1]) * f,
                   light[2] + (dark[2] - light[2]) * f});
@@ -3103,7 +3133,7 @@ std::vector<float> water_field(const generated_world &w, double t, int n, int nz
 }
 
 void water_transfer(double t, std::vector<double> &color, std::vector<double> &opacity) {
-  double k = 0.0110 + 0.0016 * std::sin(t * 0.9);
+  double k = 0.0110 + 0.0016 * std::sin(t * 0.9); // libm: render only (a transfer function)
   color = {0.00, 0.40, 0.74, 0.72, 0.25, 0.13, 0.52, 0.64,
            0.60, 0.05, 0.24, 0.44, 1.00, 0.02, 0.10, 0.24};
   opacity = {0.00, 0.0, 0.14, k * 0.5, 0.55, k, 1.00, k * 2.2};

@@ -341,14 +341,18 @@ struct layer {
     h.update(b, 8);
   }
   void i32(std::int32_t v) { u32(static_cast<std::uint32_t>(v)); }
+  // A NaN as one bit pattern: its sign and payload are the CPU's (x86 makes a negative one where
+  // ARM and wasm make a positive one), not the world's.
   void f32(float v) {
-    std::uint32_t bits;
-    std::memcpy(&bits, &v, 4);
+    std::uint32_t bits = 0x7fc00000u;
+    if (v == v)
+      std::memcpy(&bits, &v, 4);
     u32(bits);
   }
   void f64(double v) {
-    std::uint64_t bits;
-    std::memcpy(&bits, &v, 8);
+    std::uint64_t bits = 0x7ff8000000000000ull;
+    if (v == v)
+      std::memcpy(&bits, &v, 8);
     u64(bits);
   }
   void str(const std::string &s) {
@@ -735,10 +739,15 @@ generated_world generate_world(cvc::app &app, const world_spec &s,
     if (here.sha256 != in.sha256)
       bad("input '" + name + "' at '" + path + "' is " + here.sha256.substr(0, 12) +
           ", not the spec's " + in.sha256.substr(0, 12));
-    if (name == world_input_terrain_file)
+    if (name == world_input_terrain_file) {
       p.terrain_file = path;
-    else
+    } else {
       library = load_building_library(app, path);
+      // A library this build cannot read (no model loader, or no buildings in it) would make the
+      // procedural city instead: another world under the same spec.
+      if (library.empty())
+        bad("input '" + name + "' at '" + path + "' has no buildings this build can read");
+    }
   }
   {
     registry_slot &slot = app.slot<registry_slot>();

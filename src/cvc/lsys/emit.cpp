@@ -23,12 +23,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cvc/algo/det_math.h>
 #include <cvc/lsys/emit.h>
 #include <cvc/lsys/symbol.h>
 #include <sstream>
 
 namespace cvc {
 namespace lsys {
+
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
 
 stats compute_stats(const ruleset &rs, const word &w, const structure &s) {
   stats st;
@@ -244,7 +247,7 @@ std::string emit_off(const structure &s, int sides) {
     int base = static_cast<int>(V.size());
     for (int i = 0; i < sides; ++i) {
       double ang = 2.0 * 3.14159265358979323846 * i / sides;
-      double cx = std::cos(ang), cy = std::sin(ang);
+      double cx = det::cos(ang), cy = det::sin(ang);
       V.push_back({sg.a.x + sg.r0 * (cx * e0.x + cy * e1.x),
                    sg.a.y + sg.r0 * (cx * e0.y + cy * e1.y),
                    sg.a.z + sg.r0 * (cx * e0.z + cy * e1.z)});
