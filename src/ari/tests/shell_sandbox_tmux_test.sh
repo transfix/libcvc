@@ -43,12 +43,19 @@ root:
       - text: "mark"
         bind: mark
 EOF
+printf '{"demos": []}\n' >"$dir/apps.json" # the shell's --catalog is required; none listed
+mkdir -p "$dir/cache"
+# ari's flags (--set among them) go before the document; what follows it is the shell's own
+# arguments. Its caches, its saved settings and its warnings (--log) in the test's own directory;
+# its stderr stays the terminal's, so step 2 sees anything that reaches the screen.
 tmux -L "$sock" -f /dev/null new-session -d -s ari -x 160 -y 40 \
-  "TERM=xterm-256color '$ari' run --backend $backend --component-path '$components' '$shell' \
-     --set shell.settings.processes.own=1 --set 'shell.apps.$as.uri=$dir/boxed.ari'; \
+  "TERM=xterm-256color XDG_CACHE_HOME='$dir/cache' '$ari' run --no-saved-settings \
+     --backend $backend --component-path '$components' --log '$dir/ari.log' \
+     --set shell.settings.processes.own=1 --set 'shell.apps.$as.uri=$dir/boxed.ari' \
+     '$shell' --catalog '$dir/apps.json'; \
    echo ari-exited; sleep 30"
 
-screen() { tmux -L "$sock" capture-pane -p -t ari; }
+screen() { tmux -L "$sock" capture-pane -p -t ari 2>&1; }
 # Wait (up to 30 s) until the screen shows TEXT.
 wait_for() {
   for _ in $(seq 1 300); do
@@ -64,6 +71,8 @@ fail() {
   echo "FAIL: $1"
   echo "--- the $backend screen:"
   screen
+  echo "--- ari's warnings (--log):"
+  cat "$dir/ari.log" 2>/dev/null || true
   exit 1
 }
 
