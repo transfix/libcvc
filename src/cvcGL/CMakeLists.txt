@@ -1198,6 +1198,12 @@ add_test(NAME cvcgl_imgui_tabs_list COMMAND cvcgl_imgui_tabs_list)
 add_executable(cvcgl_imgui_table test/cvcgl_imgui_table.cpp)
 target_link_libraries(cvcgl_imgui_table PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_table COMMAND cvcgl_imgui_table)
+# SDK-7: a table's selectable rows (a click, Ctrl, a double-click, a row's button keeping its
+# click, a row's menu) and the tree (its arrow, a click, a double-click, a node's menu), through
+# ImGui's own mouse input on a bare context (no GL).
+add_executable(cvcgl_imgui_tree_table test/cvcgl_imgui_tree_table.cpp)
+target_link_libraries(cvcgl_imgui_tree_table PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_tree_table COMMAND cvcgl_imgui_tree_table)
 add_executable(cvcgl_imgui_radio test/cvcgl_imgui_radio.cpp)
 target_link_libraries(cvcgl_imgui_radio PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_radio COMMAND cvcgl_imgui_radio)

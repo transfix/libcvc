@@ -794,6 +794,178 @@ windows:
   EXPECT_TRUE(w->children[1].children[0].repeat.empty());
 }
 
+// A table's rows' selection (SDK-7): select: (none by default; single, multi, a flag),
+// selection:, row_key:, on_select:, on_activate: and a context_menu:, all valid to the schema.
+TEST(AriadneLoader, TableSelection) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: 4.0.0 }
+windows:
+  - window: W
+    children:
+      - type: table
+        id: data
+        rows: (state-get "app.data.count")
+        select: multi
+        selection: app.current
+        row_key: app.data.{i}.name
+        on_select: (state-set "picked" "1")
+        on_activate: (open-dataset (get-attr event "key"))
+        columns: [name, kind]
+        cells:
+          - text: ""
+            bind: app.data.{i}.name
+          - text: ""
+            bind: app.data.{i}.kind
+        context_menu:
+          - { menu_item: Close, on: (close-dataset (get-attr event "key")) }
+      - type: table
+        id: keyed
+        rows: 1
+        selection: sel
+        columns: [a]
+        cells: [{ text: a }]
+      - type: table
+        id: flag
+        rows: 1
+        select: true
+        columns: [a]
+        cells: [{ text: a }]
+      - type: table
+        id: plain
+        rows: 1
+        columns: [a]
+        cells: [{ text: a }]
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.schema_issues.empty()) << ::testing::PrintToString(r.warnings);
+  EXPECT_TRUE(r.warnings.empty()) << ::testing::PrintToString(r.warnings);
+  const Widget *win = find(r.root, Kind::Window);
+  ASSERT_NE(win, nullptr);
+  ASSERT_EQ(win->children.size(), 4u);
+  const Widget &t = win->children[0];
+  ASSERT_TRUE(t.table);
+  EXPECT_EQ(t.table->select.mode, SelectMode::Multi);
+  EXPECT_EQ(t.table->select.selection, "app.current");
+  EXPECT_EQ(t.table->row_key, "app.data.{i}.name") << "its {i} is the row's";
+  EXPECT_EQ(t.table->select.on_select, "(state-set \"picked\" \"1\")");
+  EXPECT_EQ(t.table->select.on_activate, "(open-dataset (get-attr event \"key\"))");
+  EXPECT_TRUE(t.context_menu);
+  ASSERT_EQ(t.context_items.size(), 1u);
+  EXPECT_EQ(win->children[1].table->select.mode, SelectMode::Single) << "selection: alone: single";
+  EXPECT_EQ(win->children[2].table->select.mode, SelectMode::Single) << "a flag: single";
+  EXPECT_EQ(win->children[3].table->select.mode, SelectMode::Off) << "the default";
+}
+
+TEST(AriadneLoader, TableSelectionWarnings) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: 4.0.0 }
+windows:
+  - window: W
+    children:
+      - type: table
+        id: odd
+        rows: 1
+        select: several
+        columns: [a]
+        cells: [{ text: a }]
+      - type: table
+        id: idle
+        rows: 1
+        on_select: (state-set "x" "1")
+        row_key: k.{i}
+        columns: [a]
+        cells: [{ text: a }]
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(has_warning(r, "table 'odd': select: 'several' is not none, single or multi"));
+  EXPECT_TRUE(has_warning(r, "table 'idle': on_select: with select: none never runs"));
+  EXPECT_TRUE(has_warning(r, "table 'idle': row_key: names rows for a selection"));
+  EXPECT_FALSE(r.schema_issues.empty()) << "select: several is not a value the schema takes";
+}
+
+// type: tree (SDK-7): its root (bind:), selection (single by default), field:, depth:, rows:,
+// empty:, its handlers and its context_menu:; tree: <label> is its short form.
+TEST(AriadneLoader, TreeWidget) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: 4.0.0 }
+windows:
+  - window: W
+    children:
+      - type: tree
+        id: browser
+        bind: app.data
+        select: multi
+        selection: app.picked
+        field: name
+        depth: 2
+        rows: 12
+        empty: No datasets
+        on_expand: (list-dir (get-attr event "path"))
+        on_select: (state-set "picked" "1")
+        on_activate: (open-dataset (get-attr event "key"))
+        context_menu:
+          id: browser
+          items:
+            - { menu_item: Close, on: (close-dataset (get-attr event "key")) }
+      - tree: State
+        bind: /
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.schema_issues.empty()) << ::testing::PrintToString(r.warnings);
+  EXPECT_TRUE(r.warnings.empty()) << ::testing::PrintToString(r.warnings);
+  const Widget *t = find(r.root, Kind::Tree);
+  ASSERT_NE(t, nullptr);
+  ASSERT_TRUE(t->tree);
+  EXPECT_EQ(t->id, "browser");
+  EXPECT_EQ(t->bind, "app.data");
+  EXPECT_EQ(t->tree->select.mode, SelectMode::Multi);
+  EXPECT_EQ(t->tree->select.selection, "app.picked");
+  EXPECT_EQ(t->tree->field, "name");
+  EXPECT_EQ(t->tree->depth, 2);
+  EXPECT_EQ(t->tree->rows, 12);
+  EXPECT_EQ(t->tree->empty, "No datasets");
+  EXPECT_EQ(t->tree->on_expand, "(list-dir (get-attr event \"path\"))");
+  EXPECT_EQ(t->tree->select.on_select, "(state-set \"picked\" \"1\")");
+  EXPECT_EQ(t->tree->select.on_activate, "(open-dataset (get-attr event \"key\"))");
+  EXPECT_TRUE(t->context_menu);
+  EXPECT_EQ(t->context_menu_id, "browser");
+  const Widget *state = find(r.root, Kind::Tree, "State");
+  ASSERT_NE(state, nullptr) << "tree: <label> is its short form";
+  EXPECT_EQ(state->bind, "/");
+  EXPECT_EQ(state->tree->select.mode, SelectMode::Single) << "a tree selects one by default";
+  EXPECT_EQ(state->tree->depth, 0);
+  EXPECT_TRUE(is_builtin_widget_type("tree")) << "so requires: and (has? \"tree\") see it";
+}
+
+TEST(AriadneLoader, TreeWidgetWarnings) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: 4.0.0 }
+windows:
+  - window: W
+    children:
+      - type: tree
+        id: rootless
+      - type: tree
+        id: neg
+        bind: a
+        depth: -1
+        select: none
+        on_select: (state-set "x" "1")
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(has_warning(r, "tree 'rootless' has no bind:"));
+  EXPECT_TRUE(has_warning(r, "tree 'neg': depth: is a count, 0 or more"));
+  EXPECT_TRUE(has_warning(r, "tree 'neg': on_select: with select: none never runs"));
+  const Widget *w = find(r.root, Kind::Window);
+  ASSERT_NE(w, nullptr);
+  EXPECT_EQ(w->children[1].tree->depth, 0) << "ignored";
+  EXPECT_EQ(w->children[1].tree->select.mode, SelectMode::Off);
+}
+
 TEST(AriadneLoader, InputTextAndInputInt) {
   SKIP_WITHOUT_YAML();
   const char *doc = R"(
@@ -8997,7 +9169,7 @@ TEST(AriadneLoader, AContextMenuInTheWrongPlaceOrShapeWarns) {
         return true;
     return false;
   };
-  // On a button: menus go on a window, a group, a viewport or the document.
+  // On a button: menus go on a window, a group, a viewport, a table, a tree or the document.
   LoadResult r = fresh_load(R"(
 meta: { min_libcvc: "0.0.0" }
 windows:
@@ -9008,7 +9180,8 @@ windows:
         context_menu: [{ menu_item: X, on: x }]
 )");
   ASSERT_TRUE(r.ok) << r.error;
-  EXPECT_TRUE(warned(r, "context_menu: goes on a window, a group, a viewport or the document"));
+  EXPECT_TRUE(warned(r, "context_menu: goes on a window, a group, a viewport, a table, a tree or "
+                        "the document"));
   EXPECT_FALSE(find(r.root, Kind::Button, "Go")->context_menu);
   // A map with a key it does not take, a scalar, an id that is not a name.
   r = fresh_load(R"(
