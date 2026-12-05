@@ -112,6 +112,7 @@ details on any command.
 | **State Exec** | `exec` | Run state_exec script |
 | | `ps` | List state_exec processes |
 | **State** | `state` | Get/set/list state tree values |
+| **Worlds** | `terrain` | A generated world's identity: hash a spec, resolve an id, verify a digest; families, splits and sealed sets |
 
 ---
 
@@ -695,6 +696,71 @@ replays the trace headlessly (a kinematic `cvc.nav.sim_world/v1` world) and comp
 state hash it holds. It exits 1 when the replay departs, naming the first tick that differs.
 `--policy INDEX=FILE` replays it on another build of a policy, and `--threads N` sets the
 threads a step runs on.
+
+---
+
+## World Identity
+
+`cvc terrain` works with a generated world's identity ([roadmap/WORLD_IDENTITY.md](roadmap/WORLD_IDENTITY.md)): a
+spec (`cvc.world_spec/1`: the generator and its output version, every parameter, the seed, and the files it reads by
+SHA-256), its id (the SHA-256 of the spec's canonical bytes) and the digest of the world it makes.
+
+```bash
+cvc terrain hash world.json                      # the id
+cvc terrain hash --params params.json --input building_library=buildings.glb
+cvc terrain resolve ad2ab8577294 --registry worlds.jsonl
+cvc terrain verify world.json                    # make it; print the digest and each layer's
+cvc terrain verify ad2ab8577294 --registry worlds.jsonl --digest <64 hex>
+```
+
+`hash --canonical` also prints the canonical bytes. `resolve` takes an id or a prefix of at least 8 characters from
+the `--registry` files (one spec a line). `verify` exits 1 when `--digest` is given and the world's differs; an input
+whose bytes are not the spec's, or that is not on this host, is an error, never a different world.
+
+### Families, splits and sealed sets
+
+A **family** (`cvc.world_family/1`) names many worlds: a generator and its version, a `base` (every parameter not
+ranged), `ranges` per parameter, a seed range and inputs. A range is `{"step": [lo, hi, s]}` (decimals of at most six
+fractional digits; `hi - lo` a whole number of steps), `{"int": [lo, hi]}` or `{"choice": [...]}` (values as a spec
+writes them, enums by name). Member `i` is a world spec with seed `i` and each ranged parameter drawn from a hashed
+integer generator keyed on (the family's id, `i`, the parameter's name), so a family and an index give the same world
+id on every platform; `inc/cvc/world/world_family.h` documents the canonical bytes and the draw.
+
+```json
+{"format": "cvc.world_family/1",
+ "generator": {"name": "generated_world", "version": 1},
+ "base": {"half_m": 300, "trees": 120},
+ "ranges": {"amp_m": {"step": [10, 60, 2.5]}, "buildings": {"int": [30, 300]},
+            "preset": {"choice": ["standard", "urban"]}},
+ "seeds": [1, 99999]}
+```
+
+A **split** (`cvc.world_split/1`) names which worlds play which role: index ranges of the family's members, full
+world ids, or a sealed manifest by its SHA-256. Roles never share a world.
+
+```json
+{"format": "cvc.world_split/1", "family": "<family id>",
+ "roles": {"train": [[1, 89999]], "validation": [[90000, 94999]], "test": "sealed:<sha256>"}}
+```
+
+A **manifest** (`cvc.world_manifest/1`) is what a sealed role holds: `{"worlds": [{"id": ..., "spec": ...,
+"payload": ...}, ...]}`, each world's spec optional (it must hash to the id) and its payload any JSON, kept as given.
+
+```bash
+cvc terrain family family.json --id                # the family's id (--canonical: its bytes too)
+cvc terrain family family.json --range 1..20       # "<index> <world id>" a line
+cvc terrain family family.json --range 1..20 --specs > worlds.jsonl   # a registry file
+cvc terrain split split.json                       # the split's id and each role's size
+cvc terrain split split.json --family family.json --role train        # the role's world ids
+cvc terrain seal test.json --store /campaigns/sealed                  # prints the digest
+cvc terrain open <digest> --store /campaigns/sealed --campaign spring-run
+```
+
+`split --family` also checks the split against its family (the ids match, every range is inside the seeds, no listed
+world id is a member some range holds). `seal` writes the manifest's bytes, as given, into the store and prints their
+SHA-256; `open` prints them and appends a line (time, campaign, digest, user, host, outcome) to the store's
+`open.log`. A campaign's second open of a manifest is refused (and logged as `refused`) unless `--again` is given
+(logged as `again`). Keep the store outside any repository that trains on it; libcvc gives the tool, not the store.
 
 ---
 

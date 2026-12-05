@@ -98,11 +98,16 @@
 #include <cvc/volume/volume_file_io.h>
 #include <cvc/volume/volume_filter.h>
 #include <cvc/volume/volume_ops.h>
+#include <cvc/world/world_family.h>
+#include <cvc/world/world_spec.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -3448,6 +3453,213 @@ static int cmd_trace(cvc::app &app, int argc, char **argv) {
   return r.matched ? 0 : 1;
 }
 
+// ── terrain: a generated world's identity (docs/roadmap/WORLD_IDENTITY.md) ──
+
+static int cmd_terrain(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc terrain - a generated world's identity: its spec, its id and its digest; families,\n"
+      "splits and sealed sets of worlds (docs/roadmap/WORLD_IDENTITY.md)\n\n"
+      "Operations:\n"
+      "  hash <spec.json>     the spec's id (the SHA-256 of its canonical bytes); --params reads "
+      "a\n"
+      "                       generated_world params JSON (a bundle's generator params) instead\n"
+      "  resolve <id>         the spec of an id or an id prefix (at least 8 characters), from the\n"
+      "                       --registry files\n"
+      "  verify <id|spec>     make the world and print its digest and each layer's; exit 1 when\n"
+      "                       --digest is given and differs\n"
+      "  family <family.json> its members, \"<index> <world id>\" a line (--range A..B for some;\n"
+      "                       --specs for one spec a line, a registry file); --id prints the\n"
+      "                       family's id\n"
+      "  split <split.json>   the split's id and each role's size, or --role R's world ids;\n"
+      "                       --family F.json checks it against its family (needed to list a\n"
+      "                       role of index ranges)\n"
+      "  seal <manifest.json> write a cvc.world_manifest/1 into --store DIR; prints its digest\n"
+      "  open <digest>        print a sealed manifest for --campaign NAME, logged in the store's\n"
+      "                       open.log; a campaign's second open is refused unless --again\n\n"
+      "  cvc terrain hash world.json\n"
+      "  cvc terrain hash --params params.json --input building_library=buildings.glb\n"
+      "  cvc terrain resolve ad2ab8577294 --registry worlds.jsonl\n"
+      "  cvc terrain verify ad2ab8577294 --registry worlds.jsonl --digest <64 hex>\n"
+      "  cvc terrain family family.json --range 1..100 --specs > worlds.jsonl\n"
+      "  cvc terrain split split.json --family family.json --role train\n"
+      "  cvc terrain seal test.json --store /campaigns/sealed\n"
+      "  cvc terrain open <64 hex> --store /campaigns/sealed --campaign spring-run\n");
+  std::string op, what, expect, range, role, family_file, store, campaign;
+  std::vector<std::string> registries, inputs;
+  bool params = false, canonical = false, specs = false, family_id = false, again = false;
+  desc.add_options()("help,h", "show help")("op", po::value<std::string>(&op)->required(),
+                                            "hash, resolve, verify, family, split, seal or open")(
+      "what", po::value<std::string>(&what)->required(),
+      "a spec, family, split or manifest file, an id or an id prefix, or a sealed digest")(
+      "params", po::bool_switch(&params), "hash/verify: the file is generated_world params JSON")(
+      "input", po::value<std::vector<std::string>>(&inputs)->composing(),
+      "NAME=PATH: an input file (building_library, terrain_file); repeatable")(
+      "registry", po::value<std::vector<std::string>>(&registries)->composing(),
+      "a JSON-lines file of specs (repeatable)")("digest", po::value<std::string>(&expect),
+                                                 "verify: the digest the world must have")(
+      "canonical", po::bool_switch(&canonical),
+      "hash, family --id, split: also print the canonical bytes")(
+      "range", po::value<std::string>(&range), "family: A..B, the members to list")(
+      "specs", po::bool_switch(&specs), "family: print each member's spec, one a line")(
+      "id", po::bool_switch(&family_id), "family: print the family's id")(
+      "role", po::value<std::string>(&role), "split: list this role's world ids")(
+      "family", po::value<std::string>(&family_file), "split: the split's family file")(
+      "store", po::value<std::string>(&store), "seal/open: the sealed store's directory")(
+      "campaign", po::value<std::string>(&campaign), "open: the campaign opening it")(
+      "again", po::bool_switch(&again), "open: open it though the campaign has (logged)");
+  po::positional_options_description pos;
+  pos.add("op", 1).add("what", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+
+  namespace w = cvc::world;
+  std::map<std::string, std::string> paths; // name -> path
+  for (const std::string &i : inputs) {
+    const std::size_t eq = i.find('=');
+    if (eq == std::string::npos || eq == 0 || eq + 1 == i.size())
+      throw std::invalid_argument("--input is NAME=PATH, not " + i);
+    paths[i.substr(0, eq)] = i.substr(eq + 1);
+  }
+  w::world_registry &reg = w::world_registry_of(app);
+  for (const std::string &r : registries)
+    reg.load_jsonl(r);
+
+  const auto read_text = [](const std::string &file) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f)
+      throw std::runtime_error("cannot read " + file);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  // A spec from a file (a spec, or params plus --input files), else an id from the registry.
+  const auto spec_of_file = [&](const std::string &file) {
+    const std::string text = read_text(file);
+    if (!params)
+      return w::world_spec_from_json(text);
+    std::map<std::string, w::world_input> in;
+    for (const auto &[name, path] : paths)
+      in[name] = w::file_input(path);
+    return w::world_spec_of(w::generated_world_params_from_json(text), in);
+  };
+  const auto looks_like_id = [](const std::string &s) {
+    return s.size() >= 8 && s.size() <= 64 &&
+           s.find_first_not_of("0123456789abcdef") == std::string::npos;
+  };
+
+  if (op == "hash") {
+    const w::world_spec s = spec_of_file(what);
+    std::cout << w::world_id(s) << "\n";
+    if (canonical)
+      std::cout << w::world_spec_canonical(s) << "\n";
+    return 0;
+  }
+  if (op == "resolve") {
+    std::cout << w::world_spec_json(w::resolve_world(app, what)) << "\n";
+    return 0;
+  }
+  if (op == "family") {
+    const w::world_family f = w::world_family::from_json(read_text(what));
+    if (family_id) {
+      std::cout << f.id() << "\n";
+      if (canonical)
+        std::cout << f.canonical() << "\n";
+      return 0;
+    }
+    std::uint64_t first = f.first(), last = f.last();
+    if (!range.empty()) {
+      const auto index = [&](const std::string &t) {
+        if (t.empty() || t.size() > 20 || t.find_first_not_of("0123456789") != std::string::npos)
+          throw std::invalid_argument("--range is A..B, not " + range);
+        return std::uint64_t(std::stoull(t));
+      };
+      const std::size_t dots = range.find("..");
+      first = index(range.substr(0, dots));
+      last = dots == std::string::npos ? first : index(range.substr(dots + 2));
+      if (first > last || !f.contains(first) || !f.contains(last))
+        throw std::invalid_argument("--range " + range + " is not inside the family's seeds [" +
+                                    std::to_string(f.first()) + ", " + std::to_string(f.last()) +
+                                    "]");
+    }
+    for (std::uint64_t i = first;; ++i) {
+      const w::world_spec s = f.member(i);
+      if (specs)
+        std::cout << w::world_spec_json(s) << "\n";
+      else
+        std::cout << i << " " << w::world_id(s) << "\n";
+      if (i == last)
+        break;
+    }
+    return 0;
+  }
+  if (op == "split") {
+    const w::world_split sp = w::world_split_from_json(read_text(what));
+    std::optional<w::world_family> fam;
+    if (!family_file.empty()) {
+      fam = w::world_family::from_json(read_text(family_file));
+      w::world_split_check(sp, *fam);
+    }
+    if (!role.empty()) {
+      for (const std::string &id : w::world_split_members(sp, role, fam ? &*fam : nullptr))
+        std::cout << id << "\n";
+      return 0;
+    }
+    std::cout << "split   " << w::world_split_id(sp) << "\n";
+    if (!sp.family.empty())
+      std::cout << "family  " << sp.family << (fam ? " (checked)" : "") << "\n";
+    for (const auto &[name, r] : sp.roles) {
+      std::cout << "  " << name << std::string(name.size() < 12 ? 12 - name.size() : 1, ' ');
+      if (!r.sealed.empty())
+        std::cout << "sealed " << r.sealed << "\n";
+      else
+        std::cout << w::world_split_count(sp, name) << " worlds\n";
+    }
+    if (canonical)
+      std::cout << w::world_split_canonical(sp) << "\n";
+    return 0;
+  }
+  if (op == "seal" || op == "open") {
+    if (store.empty())
+      throw std::invalid_argument(op + " needs --store DIR");
+    w::sealed_store sealed(store);
+    if (op == "seal") {
+      std::cout << sealed.seal(read_text(what)) << "\n";
+      return 0;
+    }
+    if (campaign.empty())
+      throw std::invalid_argument("open needs --campaign NAME");
+    try {
+      std::cout << sealed.open(what, campaign, again);
+    } catch (const w::sealed_open_refused &e) {
+      throw std::runtime_error(std::string(e.what()) + "; --again opens it again");
+    }
+    return 0;
+  }
+  if (op != "verify")
+    throw std::runtime_error("Unknown terrain operation: " + op +
+                             " (use hash, resolve, verify, family, split, seal or open)");
+  const w::world_spec s = looks_like_id(what) && !std::ifstream(what) ? w::resolve_world(app, what)
+                                                                      : spec_of_file(what);
+  const w::world_input_resolver here = [&](const std::string &name, const w::world_input &in) {
+    const auto it = paths.find(name);
+    return it != paths.end() ? it->second : in.uri;
+  };
+  const w::world_digest_result d = w::world_digest(w::generate_world(app, s, here));
+  std::cout << "id      " << w::world_id(s) << "\n";
+  std::cout << "digest  " << d.digest << "\n";
+  for (const auto &[name, digest] : d.layers)
+    std::cout << "  " << name << std::string(name.size() < 10 ? 10 - name.size() : 1, ' ') << digest
+              << "\n";
+  if (!expect.empty() && expect != d.digest) {
+    std::cout << "differs from " << expect << "\n";
+    return 1;
+  }
+  return 0;
+}
+
 // ── mujoco: a MuJoCo robot (cvc::physics::mujoco_robot) on libcvc terrain ──
 
 static int cmd_mujoco(cvc::app &, int argc, char **argv) {
@@ -4623,6 +4835,9 @@ static const command_entry commands[] = {
   // ── Replay ──
   {"trace",          "Replay",          "an input trace: info, or verify by replaying it", cmd_trace},
   {"nav",            "Replay",          "cvc::nav's lab: a run log's Stats, or scrub a training run's checkpoints", cmd_nav},
+
+  // ── Worlds ──
+  {"terrain",        "Worlds",          "a generated world's identity: hash, resolve, verify; families, splits, sealed sets", cmd_terrain},
 
   // ── Network (legacy XMLRPC) ──
 #ifdef USING_XMLRPC
