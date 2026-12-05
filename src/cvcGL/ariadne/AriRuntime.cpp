@@ -466,8 +466,10 @@ public:
       realized_.world_worker = nullptr;
       world_worker_.reset();
     }
-    // A thread asked for in a build without threads (single-thread wasm): the frame's thread.
-    const bool threaded = world_thread_ && live && ari::world_worker::available();
+    // A thread asked for (the host's --world-thread, or the scene's world: { thread: true }); in a
+    // build without threads (single-thread wasm), the frame's thread.
+    const bool asked = world_thread_ || realized_.world_thread;
+    const bool threaded = asked && live && ari::world_worker::available();
     if (world_worker_ && world_worker_->threaded() != threaded) {
       stop_world_thread(); // the clock went fixed (or live): the other mode, from this frame
     }

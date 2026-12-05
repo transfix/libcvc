@@ -4789,6 +4789,7 @@ SceneWorldSpec parse_scene_world(const YAML::Node &w) {
   spec.source = str(w, "source");
   spec.cell = num(w, "cell", spec.cell);
   spec.half = num(w, "half", spec.half);
+  spec.thread = flag(w, "thread", spec.thread);
   return spec;
 }
 
