@@ -906,6 +906,134 @@ generated_world *generate_world_from_spec(const std::string &spec, PyObject *inp
 } // namespace pycvc
 %}
 
+// ── families, splits and sealed sets (docs/roadmap/WORLD_IDENTITY.md section 7) ──
+// A family, a split and a manifest are their JSON text (cvc.world_family/1, cvc.world_split/1,
+// cvc.world_manifest/1); a sealed store is the directory that holds it.
+%{
+#include <cvc/world/world_family.h>
+#include <optional>
+
+namespace pycvc {
+namespace world_family_detail {
+inline PyObject *string_list(const std::vector<std::string> &v) {
+  PyObject *out = PyList_New(Py_ssize_t(v.size()));
+  for (std::size_t i = 0; i < v.size(); ++i)
+    PyList_SET_ITEM(out, Py_ssize_t(i), PyUnicode_FromString(v[i].c_str()));
+  return out;
+}
+} // namespace world_family_detail
+} // namespace pycvc
+%}
+
+%feature("kwargs") pycvc::world_split_members;
+%feature("kwargs") pycvc::sealed_store_open;
+
+%inline %{
+namespace pycvc {
+
+// A family's id (the SHA-256 of its canonical bytes) and its canonical bytes.
+std::string world_family_id(const std::string &family) {
+  return cvc::world::world_family::from_json(family).id();
+}
+std::string world_family_canonical(const std::string &family) {
+  return cvc::world::world_family::from_json(family).canonical();
+}
+// Its seed range: (first, last), inclusive.
+PyObject *world_family_seeds(const std::string &family) {
+  const cvc::world::world_family f = cvc::world::world_family::from_json(family);
+  return Py_BuildValue("(KK)", (unsigned long long)f.first(), (unsigned long long)f.last());
+}
+// Member i's spec (cvc.world_spec/1 JSON, with the inputs' URI hints): seed i, ranged params drawn.
+std::string world_family_member(const std::string &family, unsigned long long i) {
+  return cvc::world::world_spec_json(cvc::world::world_family::from_json(family).member(i));
+}
+// The world ids of members first..last (inclusive), in order. Runs without the GIL.
+PyObject *world_family_member_ids(const std::string &family, unsigned long long first,
+                                  unsigned long long last) {
+  const cvc::world::world_family f = cvc::world::world_family::from_json(family);
+  if (first > last || !f.contains(first) || !f.contains(last))
+    throw std::out_of_range("world_family_member_ids: " + std::to_string(first) + ".." +
+                            std::to_string(last) + " is not inside the family's seeds");
+  std::vector<std::string> ids;
+  {
+    pycvc::gil_release nogil;
+    for (unsigned long long i = first;; ++i) {
+      ids.push_back(f.member_id(i));
+      if (i == last)
+        break;
+    }
+  }
+  return world_family_detail::string_list(ids);
+}
+
+// A split's id and canonical bytes.
+std::string world_split_id(const std::string &split) {
+  return cvc::world::world_split_id(cvc::world::world_split_from_json(split));
+}
+std::string world_split_canonical(const std::string &split) {
+  return cvc::world::world_split_canonical(cvc::world::world_split_from_json(split));
+}
+// A role's world ids (its index ranges' members, then its ids); `family` is the split's family's
+// text, needed when the role lists index ranges. A sealed role raises: open its manifest from its
+// sealed store. Runs without the GIL.
+PyObject *world_split_members(const std::string &split, const std::string &role,
+                              const std::string &family = "") {
+  const cvc::world::world_split s = cvc::world::world_split_from_json(split);
+  std::optional<cvc::world::world_family> f;
+  if (!family.empty())
+    f = cvc::world::world_family::from_json(family);
+  std::vector<std::string> ids;
+  {
+    pycvc::gil_release nogil;
+    ids = cvc::world::world_split_members(s, role, f ? &*f : nullptr);
+  }
+  return world_family_detail::string_list(ids);
+}
+// Checks a split against its family's text: the ids match, every range is inside the seeds, and
+// no listed world id is also a member some role's range holds. Raises otherwise.
+void world_split_check(const std::string &split, const std::string &family) {
+  const cvc::world::world_split s = cvc::world::world_split_from_json(split);
+  const cvc::world::world_family f = cvc::world::world_family::from_json(family);
+  pycvc::gil_release nogil;
+  cvc::world::world_split_check(s, f);
+}
+
+// A manifest's world ids, in order (each embedded spec checked against its id).
+PyObject *world_manifest_ids(const std::string &manifest) {
+  std::vector<std::string> ids;
+  for (const auto &e : cvc::world::world_manifest_read(manifest))
+    ids.push_back(e.id);
+  return world_family_detail::string_list(ids);
+}
+
+// The sealed store in directory `store`: seal a manifest's text (returns its digest, the SHA-256
+// of its bytes); open one for a campaign (returns its text, after logging the open; a campaign's
+// second open raises unless again=True); the open log as a list of dicts (time, campaign, digest,
+// user, host, outcome: "opened", "again" or "refused").
+std::string sealed_store_seal(const std::string &store, const std::string &manifest) {
+  return cvc::world::sealed_store(store).seal(manifest);
+}
+std::string sealed_store_open(const std::string &store, const std::string &digest,
+                              const std::string &campaign, bool again = false) {
+  return cvc::world::sealed_store(store).open(digest, campaign, again);
+}
+PyObject *sealed_store_log(const std::string &store) {
+  const std::vector<cvc::world::sealed_open_entry> log = cvc::world::sealed_store(store).log();
+  PyObject *out = PyList_New(Py_ssize_t(log.size()));
+  for (std::size_t i = 0; i < log.size(); ++i) {
+    const cvc::world::sealed_open_entry &e = log[i];
+    PyList_SET_ITEM(out, Py_ssize_t(i),
+                    Py_BuildValue("{s:s,s:s,s:s,s:s,s:s,s:s}", "time", e.time.c_str(), "campaign",
+                                  e.campaign.c_str(), "digest", e.digest.c_str(), "user",
+                                  e.user.c_str(), "host", e.host.c_str(), "outcome",
+                                  e.outcome.c_str()));
+  }
+  return out;
+}
+
+} // namespace pycvc
+%}
+
 // ── the navigator's grid of a world (cvc::nav::world_grid) ───────────────────────
 // A world as the navigator sees it: its occupancy walled at the edge, the terrain's height, the
 // signed distance to anything blocked, and free points drawn the same way on every platform.
