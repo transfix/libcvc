@@ -629,11 +629,17 @@ cvc::geometry data_geometry(const std::shared_ptr<cvc::app> &app, const std::str
 %{
 #include <cvc/world/building_archetypes.h>
 #include <cvc/world/generated_world.h>
+#include <cvc/world/world_spec.h>
+#include <map>
 #include <sys/stat.h>
 %}
 
 %feature("kwargs") pycvc::generate_world;
 %newobject pycvc::generate_world;
+%newobject pycvc::generate_world_from_spec;
+%feature("kwargs") pycvc::world_spec;
+%feature("kwargs") pycvc::generate_world_from_spec;
+%feature("compactdefaultargs") pycvc::generate_world_from_spec;
 
 %inline %{
 namespace pycvc {
@@ -680,15 +686,34 @@ public:
     return out;
   }
 
+  // Its digest (docs/roadmap/WORLD_IDENTITY.md 2.3): {"digest": hex, "layers": [(name, hex), ...]},
+  // for comparing with another client's world.
+  PyObject *digest() const {
+    PyObject *layers = PyList_New(0);
+    for (const auto &[name, hex] : digest_.layers) {
+      PyObject *t = Py_BuildValue("(ss)", name.c_str(), hex.c_str());
+      PyList_Append(layers, t);
+      Py_DECREF(t);
+    }
+    PyObject *d = Py_BuildValue("{s:s,s:O}", "digest", digest_.digest.c_str(), "layers", layers);
+    Py_DECREF(layers);
+    return d;
+  }
+  // The id of the spec it was made from (generate_world_from_spec), else "".
+  std::string world_id() const { return world_id_; }
+
   // Only generate_world makes one.
-  generated_world(const cvc::world::generated_world &w)
-      : geometry_(w.geometry()), terrain_(w.terrain ? *w.terrain : cvc::height_field()),
+  generated_world(const cvc::world::generated_world &w, std::string world_id = "")
+      : world_id_(std::move(world_id)), digest_(cvc::world::world_digest(w)),
+        geometry_(w.geometry()), terrain_(w.terrain ? *w.terrain : cvc::height_field()),
         params_(w.params), model_assets_(w.model_assets), models_(w.models),
         building_count_(w.building_count), archetypes_(w.archetypes),
         road_length_(w.road_length), districts_(w.districts), height_min_(w.height_min),
         height_max_(w.height_max) {}
 
 private:
+  std::string world_id_;
+  cvc::world::world_digest_result digest_;
   cvc::world::world_geometry geometry_;
   cvc::height_field terrain_;
   cvc::world::generated_world_params params_;
@@ -701,40 +726,29 @@ private:
   double height_min_ = 0.0, height_max_ = 0.0;
 };
 
-// Generate a world. `params` is a dict of generated_world_params' fields, by their names or the
-// generated_world node's world.* keys (seed, half or half_m, trees, rocks, buildings, tree_gen,
-// amp or amp_m, water_level or water_level_m, preset, ontology, cell_m, max_terrain_n, raster_n,
-// terrain, city, terrain_file, edge: "wall", "shore" or "none", theme: a world theme by name, its
-// models from app's catalog); a missing one keeps its default,
-// an unknown one is an error.
-// `building_library` is a buildings.glb (or a directory holding one) of archetypes for the city,
-// read with `app`'s model handlers (so app is then required); "" builds procedural massing. The
-// generators are `app`'s; without an app, the built-ins. Runs without the GIL; a big world takes
-// seconds.
-generated_world *generate_world(PyObject *params = nullptr,
-                                const std::string &building_library = "",
-                                std::shared_ptr<cvc::app> app = nullptr) {
+// generated_world_params from a dict of its fields (generate_world's `params`).
+cvc::world::generated_world_params params_from_dict(PyObject *params) {
   cvc::world::generated_world_params p;
   if (params && params != Py_None) {
     if (!PyDict_Check(params))
-      throw std::invalid_argument("generate_world: params is a dict");
+      throw std::invalid_argument("world params: params is a dict");
     PyObject *key = nullptr, *value = nullptr;
     Py_ssize_t pos = 0;
     while (PyDict_Next(params, &pos, &key, &value)) {
       if (!PyUnicode_Check(key))
-        throw std::invalid_argument("generate_world: a param's name is a string");
+        throw std::invalid_argument("world params: a param's name is a string");
       const std::string k = PyUnicode_AsUTF8(key);
       const auto num = [&]() {
         const double v = PyFloat_AsDouble(value);
         if (PyErr_Occurred()) {
           PyErr_Clear();
-          throw std::invalid_argument("generate_world: " + k + " is a number");
+          throw std::invalid_argument("world params: " + k + " is a number");
         }
         return v;
       };
       const auto str = [&]() {
         if (!PyUnicode_Check(value))
-          throw std::invalid_argument("generate_world: " + k + " is a string");
+          throw std::invalid_argument("world params: " + k + " is a string");
         return std::string(PyUnicode_AsUTF8(value));
       };
       if (k == "seed")
@@ -774,11 +788,28 @@ generated_world *generate_world(PyObject *params = nullptr,
       else if (k == "edge") {
         p.edge = cvc::world::world_edge_from_name(str());
         if (p.edge < 0)
-          throw std::invalid_argument("generate_world: edge is wall, shore or none");
+          throw std::invalid_argument("world params: edge is wall, shore or none");
       } else
-        throw std::invalid_argument("generate_world: no param " + k);
+        throw std::invalid_argument("world params: no param " + k);
     }
   }
+  return p;
+}
+
+// Generate a world. `params` is a dict of generated_world_params' fields, by their names or the
+// generated_world node's world.* keys (seed, half or half_m, trees, rocks, buildings, tree_gen,
+// amp or amp_m, water_level or water_level_m, preset, ontology, cell_m, max_terrain_n, raster_n,
+// terrain, city, terrain_file, edge: "wall", "shore" or "none", theme: a world theme by name, its
+// models from app's catalog); a missing one keeps its default,
+// an unknown one is an error.
+// `building_library` is a buildings.glb (or a directory holding one) of archetypes for the city,
+// read with `app`'s model handlers (so app is then required); "" builds procedural massing. The
+// generators are `app`'s; without an app, the built-ins. Runs without the GIL; a big world takes
+// seconds.
+generated_world *generate_world(PyObject *params = nullptr,
+                                const std::string &building_library = "",
+                                std::shared_ptr<cvc::app> app = nullptr) {
+  const cvc::world::generated_world_params p = params_from_dict(params);
   std::shared_ptr<const cvc::world::building_library> library;
   if (!building_library.empty()) {
     if (!app)
@@ -805,6 +836,71 @@ generated_world *generate_world(PyObject *params = nullptr,
   if (!w)
     throw std::invalid_argument("generate_world: " + error);
   return new generated_world(*w);
+}
+
+// ── a world's identity (docs/roadmap/WORLD_IDENTITY.md) ──
+
+// The spec (cvc.world_spec/1 JSON, with each input's path as its hint) of the world `params` (a
+// dict as generate_world takes) makes; `inputs` maps an input's name (building_library,
+// terrain_file) to its file, hashed here.
+std::string world_spec(PyObject *params = nullptr, PyObject *inputs = nullptr) {
+  std::map<std::string, cvc::world::world_input> in;
+  if (inputs && inputs != Py_None) {
+    if (!PyDict_Check(inputs))
+      throw std::invalid_argument("world_spec: inputs is a dict of name: path");
+    PyObject *key = nullptr, *value = nullptr;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(inputs, &pos, &key, &value)) {
+      if (!PyUnicode_Check(key) || !PyUnicode_Check(value))
+        throw std::invalid_argument("world_spec: inputs is a dict of name: path");
+      in[PyUnicode_AsUTF8(key)] = cvc::world::file_input(PyUnicode_AsUTF8(value));
+    }
+  }
+  return cvc::world::world_spec_json(cvc::world::world_spec_of(params_from_dict(params), in));
+}
+
+// A spec's id (the SHA-256 of its canonical bytes) and its canonical bytes.
+std::string world_id(const std::string &spec) {
+  return cvc::world::world_id(cvc::world::world_spec_from_json(spec));
+}
+std::string world_spec_canonical(const std::string &spec) {
+  return cvc::world::world_spec_canonical(cvc::world::world_spec_from_json(spec));
+}
+
+// The world of a spec: every input found (in `inputs`, a dict of name: path, else at its URI) and
+// checked against its SHA-256. world_id() and digest() on the result. Runs without the GIL.
+generated_world *generate_world_from_spec(const std::string &spec, PyObject *inputs = nullptr,
+                                          std::shared_ptr<cvc::app> app = nullptr) {
+  const cvc::world::world_spec s = cvc::world::world_spec_from_json(spec);
+  std::map<std::string, std::string> paths;
+  if (inputs && inputs != Py_None) {
+    if (!PyDict_Check(inputs))
+      throw std::invalid_argument("generate_world_from_spec: inputs is a dict of name: path");
+    PyObject *key = nullptr, *value = nullptr;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(inputs, &pos, &key, &value)) {
+      if (!PyUnicode_Check(key) || !PyUnicode_Check(value))
+        throw std::invalid_argument("generate_world_from_spec: inputs is a dict of name: path");
+      paths[PyUnicode_AsUTF8(key)] = PyUnicode_AsUTF8(value);
+    }
+  }
+  const std::shared_ptr<cvc::app> gen = app ? app : std::make_shared<cvc::app>();
+  std::unique_ptr<cvc::world::generated_world> w;
+  std::string error;
+  Py_BEGIN_ALLOW_THREADS;
+  try {
+    w = std::make_unique<cvc::world::generated_world>(cvc::world::generate_world(
+        *gen, s, [&](const std::string &name, const cvc::world::world_input &in) {
+          const auto it = paths.find(name);
+          return it != paths.end() ? it->second : in.uri;
+        }));
+  } catch (const std::exception &e) {
+    error = e.what();
+  }
+  Py_END_ALLOW_THREADS;
+  if (!w)
+    throw std::invalid_argument("generate_world_from_spec: " + error);
+  return new generated_world(*w, cvc::world::world_id(s));
 }
 
 } // namespace pycvc

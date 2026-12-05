@@ -15,6 +15,7 @@
 #include <cvc/state/state_blob_store.h>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 
 namespace cvc {
 
@@ -128,6 +129,65 @@ std::string sha256_hex(const unsigned char *data, std::size_t len) {
 
 std::string sha256_hex(const std::vector<unsigned char> &bytes) {
   return sha256_hex_impl(bytes.data(), bytes.size());
+}
+
+sha256_hasher::sha256_hasher()
+    : _state{0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+             0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u},
+      _block{} {}
+
+void sha256_hasher::update(const void *data, std::size_t len) {
+  if (_done)
+    throw std::logic_error("sha256_hasher: update after hex()");
+  const unsigned char *p = static_cast<const unsigned char *>(data);
+  _total += static_cast<std::uint64_t>(len);
+  if (_fill > 0) {
+    const std::size_t take = std::min<std::size_t>(len, 64 - _fill);
+    std::memcpy(_block + _fill, p, take);
+    _fill += take;
+    p += take;
+    len -= take;
+    if (_fill < 64)
+      return;
+    sha256_compress(_state, _block);
+    _fill = 0;
+  }
+  while (len >= 64) {
+    sha256_compress(_state, p);
+    p += 64;
+    len -= 64;
+  }
+  if (len > 0) {
+    std::memcpy(_block, p, len);
+    _fill = len;
+  }
+}
+
+std::string sha256_hasher::hex() {
+  if (_done)
+    throw std::logic_error("sha256_hasher: hex() twice");
+  _done = true;
+  std::uint64_t total_bits = _total * 8u;
+  unsigned char buf[128] = {0};
+  std::memcpy(buf, _block, _fill);
+  buf[_fill] = 0x80;
+  const std::size_t pad_end = (_fill < 56) ? 56 : 120;
+  for (int b = 7; b >= 0; --b) {
+    buf[pad_end + b] = static_cast<unsigned char>(total_bits & 0xffu);
+    total_bits >>= 8;
+  }
+  sha256_compress(_state, buf);
+  if (pad_end == 120)
+    sha256_compress(_state, buf + 64);
+  static const char hexd[] = "0123456789abcdef";
+  std::string out(64, '0');
+  for (int w = 0; w < 8; ++w)
+    for (int b = 0; b < 4; ++b) {
+      const unsigned char byte = static_cast<unsigned char>((_state[w] >> (24 - b * 8)) & 0xffu);
+      out[w * 8 + b * 2] = hexd[byte >> 4];
+      out[w * 8 + b * 2 + 1] = hexd[byte & 0xf];
+    }
+  return out;
 }
 
 // ---------------- memory_state_blob_store ----------------

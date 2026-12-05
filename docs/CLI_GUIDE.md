@@ -112,6 +112,7 @@ details on any command.
 | **State Exec** | `exec` | Run state_exec script |
 | | `ps` | List state_exec processes |
 | **State** | `state` | Get/set/list state tree values |
+| **Worlds** | `terrain` | A generated world's identity: hash a spec, resolve an id, verify a digest |
 
 ---
 
@@ -695,6 +696,26 @@ replays the trace headlessly (a kinematic `cvc.nav.sim_world/v1` world) and comp
 state hash it holds. It exits 1 when the replay departs, naming the first tick that differs.
 `--policy INDEX=FILE` replays it on another build of a policy, and `--threads N` sets the
 threads a step runs on.
+
+---
+
+## World Identity
+
+`cvc terrain` works with a generated world's identity ([roadmap/WORLD_IDENTITY.md](roadmap/WORLD_IDENTITY.md)): a
+spec (`cvc.world_spec/1`: the generator and its output version, every parameter, the seed, and the files it reads by
+SHA-256), its id (the SHA-256 of the spec's canonical bytes) and the digest of the world it makes.
+
+```bash
+cvc terrain hash world.json                      # the id
+cvc terrain hash --params params.json --input building_library=buildings.glb
+cvc terrain resolve ad2ab8577294 --registry worlds.jsonl
+cvc terrain verify world.json                    # make it; print the digest and each layer's
+cvc terrain verify ad2ab8577294 --registry worlds.jsonl --digest <64 hex>
+```
+
+`hash --canonical` also prints the canonical bytes. `resolve` takes an id or a prefix of at least 8 characters from
+the `--registry` files (one spec a line). `verify` exits 1 when `--digest` is given and the world's differs; an input
+whose bytes are not the spec's, or that is not on this host, is an error, never a different world.
 
 ---
 
