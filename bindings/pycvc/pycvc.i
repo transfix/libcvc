@@ -4881,11 +4881,12 @@ def register_intrinsics(env, ctx):
 %include "pycvc_exec.h"
 
 // pycvc.ExecPool(app, threads=None, size=None, prefix="exec_pool", fresh_env=False,
-// idle_timeout=60.0) (docs/STATE_EXEC_THREADED.md 4.12; S1-Q5): many programs at once on the app's
-// exec_pool. Keywords, as Exec's: the constructor is one declaration. An argument it can't take
-// raises ValueError. run_all, register_fn, register_async_fn, stats() (a dict of run_all's batch
-// wait counters, S2a.8), info(pid) (a process's published row, S2b) and close() are methods;
-// threads and prefix (the one its pooled Execs use: the default's pick) are read-only properties.
+// idle_timeout=60.0, spawn_groups=0) (docs/STATE_EXEC_THREADED.md 4.12; S1-Q5; spawn sets, S3-Q13):
+// many programs at once on the app's exec_pool. Keywords, as Exec's: the constructor is one
+// declaration. An argument it can't take raises ValueError. run_all, run (one program on pooled
+// Exec 0), register_fn, register_async_fn, stats() (a dict of run_all's batch wait counters,
+// S2a.8), info(pid) (a process's published row, S2b) and close() are methods; threads and prefix
+// (the one its pooled Execs use: the default's pick) are read-only properties.
 %feature("kwargs") pycvc::ExecPool::ExecPool;
 %feature("kwargs") pycvc::ExecPool::register_async_fn;
 %exception pycvc::ExecPool::ExecPool {

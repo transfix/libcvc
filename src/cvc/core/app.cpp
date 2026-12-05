@@ -251,16 +251,35 @@ file_handler_registry<geometry_file_io> &app::geometry_handlers() { return _file
 file_handler_registry<model_file_io> &app::model_handlers() { return _fileIO->models; }
 file_handler_registry<image_file_io> &app::image_handlers() { return _fileIO->images; }
 
-std::shared_ptr<void> app::slot_or_make(const char *key, std::shared_ptr<void> (*make)()) {
+std::shared_ptr<void> app::slot_or_make(const char *key, std::shared_ptr<void> (*make)(),
+                                        slot_stop_fn stop) {
   {
     std::lock_guard<std::mutex> lock(_slotsMutex);
     auto it = _slots.find(key);
     if (it != _slots.end())
-      return it->second;
+      return it->second.object;
   }
   std::shared_ptr<void> made = make(); // outside the lock: it may ask for another slot
   std::lock_guard<std::mutex> lock(_slotsMutex);
-  return _slots.emplace(key, std::move(made)).first->second; // a racing first one wins
+  // a racing first one wins
+  return _slots.emplace(key, slot_entry{std::move(made), stop}).first->second.object;
+}
+
+void app::stopSlots() {
+  // Taken under the lock and stopped outside it: a slot's app_stop may wait for its threads, and
+  // they may ask for a slot meanwhile.
+  std::vector<slot_entry> stopping;
+  {
+    std::lock_guard<std::mutex> lock(_slotsMutex);
+    for (const auto &[key, entry] : _slots)
+      if (entry.stop)
+        stopping.push_back(entry);
+  }
+  for (const slot_entry &e : stopping)
+    try {
+      e.stop(e.object.get());
+    } catch (...) {
+    }
 }
 
 void app::registerDefaultTypes() {
@@ -344,6 +363,12 @@ app::~app() {
   // The hold is a member destroyed last (app.h), so the interrupt is still pending for the caller
   // once the app is gone.
   _teardownHold.emplace();
+
+  // The slots whose threads use the app (slot<T>, T::app_stop) stop before anything else, while
+  // all of the app is whole: a data store's load decoding waits until it is done, and the rest
+  // write nothing more. Their slots are destroyed one by one with the members, which otherwise a
+  // load still running would read as they went.
+  stopSlots();
 
   // The exec pool first (S1.7, td 4.17): every group's owner has destroyed its groups by now, so no
   // pump_all runs, and its workers stop before the async host shuts down and the background pool,

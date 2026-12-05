@@ -906,8 +906,10 @@ nothing. A reader that is not a relay warns. **Guide:** §9.7.
 **Schema:** `$defs/document/properties/relay`. **When:** load step 12, by a host that joins a
 relay.
 
-The relay to join: its URL, or a map with `url:`. A reader that does not join relays warns.
-**Guide:** §9.8.3.
+The relay to join: its URL, or a map with `url:`. A reader that does not join relays warns. A
+document mounted as an application (a `mounts:` entry) has its own joined as it opens, before its
+`init:`, through a connection its principal may share, and left as it closes; a `load:` module's
+is not joined, and the reader warns. **Guide:** §9.8.3.
 
 #### `world:`
 
@@ -3749,6 +3751,7 @@ Each reads and writes one node with no other write between: not another program,
 | Call | Result |
 |---|---|
 | `(spawn source [name [priority]])` | the pid of a new process running program text `source`, in the same scope, with the same verbs |
+| `(spawn-isolated source [name [priority [args]]])` | the pid of a new process running `source` in the same scope, with the same verbs, its own copy of `args` bound as `args`, and nothing else of its parent's |
 | `(fork)` | the child's pid in the parent, 0 in the child |
 | `(self-pid)`, `(self-uid)` | the program's pid; its user id |
 | `(kill pid)`, `(pause pid)`, `(resume pid)` | true when done or requested; false for a pid the program cannot reach |
@@ -3758,10 +3761,19 @@ Each reads and writes one node with no other write between: not another program,
 | `(get-priority [pid])` | `{base effective floor policy}`, or nil |
 
 - A program sees and controls only its document's processes, its mounts' included.
+- `spawn-isolated`'s `args` is copied as `state-data-set` copies a value: a closure, a native
+  function, a generator, a future, a lock form or an instance of a class (other than a built-in
+  exception class), at any depth, is a `RuntimeError`, and no process starts. Without `args` the
+  child has no `args` binding. Its frame budget is its own, outside its mount's. Where the
+  host gives the document spawn groups ([ARIADNE.md](ARIADNE.md) 2.5) it runs in one of them,
+  possibly on another thread, and has no document resources there (its `stream-open` and
+  `raster-open` fail); elsewhere it runs beside its parent. The parent and the child exchange
+  values only by messages and through the state tree.
 - `fork` inside `with-lock` is a `LockError`.
 - A priority is an int from -20 to 19; anything else is a `ValueError`. Raising a process past
   its floor or the caller's is a `PermissionError`.
-- A sandboxed program sees only its scope's processes, and has at most 64 live ones.
+- A sandboxed program sees only its scope's processes, and has at most 64 live ones. Its
+  `spawn-isolated` is a `PermissionError`, and `(has? "spawn-isolated")` is false.
 
 #### Time and budgets
 

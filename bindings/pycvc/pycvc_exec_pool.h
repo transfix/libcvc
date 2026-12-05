@@ -25,7 +25,7 @@ namespace pycvc {
 class ExecPool {
 public:
   // Python takes keywords: ExecPool(app, threads=None, size=None, prefix="exec_pool",
-  // fresh_env=False, idle_timeout=60.0).
+  // fresh_env=False, idle_timeout=60.0, spawn_groups=0).
   //
   // The app has one pool (app::exec_pool()): the first caller that builds it sets its size, from
   // `threads` (an int, 0 or more), else the tree's state_exec.threads. A later different request
@@ -47,10 +47,22 @@ public:
   // so they stay local; a key outside it ("/k") is homed at the app's exec scheduler (group 0),
   // which run_all drains while it has posts (the first such key builds it).
   //
+  // `spawn_groups` (None or an int, 0 or more; None is 0) gives each pooled Exec a spawn set of
+  // that many groups for its owner tag (docs/STATE_EXEC_THREADED.md 4.15; S3-Q13), so n pooled
+  // Execs make n x spawn_groups groups, made now and destroyed by close(). A program's
+  // (spawn-isolated script ...) children run in its pooled Exec's spawn groups (the one with the
+  // fewest live processes first), each with a fresh context and env over the frozen builtins: the
+  // intrinsics and the functions registered on the pool, not its parent's definitions. They are
+  // pumped with their pooled Exec's group while it runs a program, and reach their parent by
+  // message (their channels resolve under its chroot, homed at its group). A program waiting while
+  // they are busy is not idle. With 0, and in a plain Exec, spawn-isolated's children run in the
+  // caller's own scheduler (S3-Q4's fallback).
+  //
   // The pooled Execs are not exposed: no Python thread reaches a pooled scheduler.
   explicit ExecPool(const std::shared_ptr<cvc::app> &app, PyObject *threads = nullptr,
                     PyObject *size = nullptr, const std::string &prefix = "exec_pool",
-                    bool fresh_env = false, double idle_timeout = 60.0);
+                    bool fresh_env = false, double idle_timeout = 60.0,
+                    PyObject *spawn_groups = nullptr);
   ~ExecPool();
 
   // Run each program of `programs` (a list of str) on a pooled Exec, all at once, fork-join on
@@ -60,10 +72,15 @@ public:
   // once every program has ended (the first failing program's, in program order).
   //
   // Program i runs on pooled Exec i % size; each pooled Exec runs its programs one at a time, in
-  // order, so the programs sharing its top-level definitions never interleave. A run_all or
+  // order, so the programs sharing its top-level definitions never interleave. A run_all, run or
   // register_* call while another is in progress (on another thread, or from a function the
   // batch calls) raises RuntimeError.
   PyObject *run_all(PyObject *programs);
+
+  // Run `program` on pooled Exec 0, as run_all([program]) runs it (the GIL released, its spawn
+  // set's groups pumped with its group), and return its result, or raise what run_all would
+  // (S3-Q13: a pooled Exec's run, with its owner tag).
+  std::string run(const std::string &program);
 
   // Register a Python callable as a DSL function in every pooled Exec, as Exec.register_fn does.
   // It takes the GIL for each call, so the calls serialize on it.

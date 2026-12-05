@@ -21,7 +21,13 @@
 #     programs exchanging messages through the router (pingpong, fan-out and broadcast between
 #     groups with channel prefixes) take the steps they take in one group with the router off, in
 #     both pump modes. Until the router routes (S2b.0's stubs) its cross-group points fail their
-#     routing probe, and so does this gate.
+#     routing probe, and so does this gate;
+#   - mt.isolated_spawn at its smoke sizes, isolated against plain children (Stage 3's S3b): a
+#     parent's spawn-isolated children, placed in a spawn set's groups and reporting by message
+#     through the router, take the steps the same children take spawned with `spawn` in the
+#     parent's group (a spawn entry adds no step to a child; S3.md section 6), at threads 0 (t=1),
+#     where every group is pumped on the caller, and with a worker (t=2), where the children run
+#     on two threads: which thread steps a child, and when, changes no program's steps.
 #
 # Run by CTest as
 #   cmake -DBENCH=<state_exec_bench> -DPYTHON=<python3> -DRUNNER=<tools/bench/state_exec_bench.py>
@@ -43,8 +49,10 @@ set(SCHED_RUN "${WORK_DIR}/sched_single.jsonl")
 set(SLICE_RUN "${WORK_DIR}/sched_single_slice.jsonl")
 set(GROUPS_RUN "${WORK_DIR}/mt_groups.jsonl")
 set(CROSS_RUN "${WORK_DIR}/mt_cross_group_msg.jsonl")
+set(ISOLATED_RUN "${WORK_DIR}/mt_isolated_spawn.jsonl")
 # --json appends.
-file(REMOVE "${LOCKS_RUN}" "${SCHED_RUN}" "${SLICE_RUN}" "${GROUPS_RUN}" "${CROSS_RUN}")
+file(REMOVE "${LOCKS_RUN}" "${SCHED_RUN}" "${SLICE_RUN}" "${GROUPS_RUN}" "${CROSS_RUN}"
+  "${ISOLATED_RUN}")
 
 set(failed "")
 
@@ -80,6 +88,11 @@ gate_step("state_exec_bench mt.groups pump=fork_join,continuous"
 gate_step("state_exec_bench mt.cross_group_msg span=one,cross"
   "${BENCH}" --scenario mt.cross_group_msg --smoke --size span=one,cross --size t=1,2
   --size pump=fork_join,continuous --reps 1 --warmup 0 --json "${CROSS_RUN}")
+# Stage 3's S3b: mt.isolated_spawn's children spawned isolated and plain, at its smoke sizes, at
+# threads 0 and with a worker.
+gate_step("state_exec_bench mt.isolated_spawn spawn=plain,isolated"
+  "${BENCH}" --scenario mt.isolated_spawn --smoke --size t=1,2 --size spawn=plain,isolated
+  --reps 1 --warmup 0 --json "${ISOLATED_RUN}")
 
 # 0 steps and 0 allocations per uncontended lock, for a one-form body (design 8.8, 11.2).
 foreach(metric extra.steps_per_lock extra.allocs_per_lock)
@@ -124,6 +137,14 @@ gate_step("compare mt.groups pump=fork_join:continuous steps_total unchanged"
 gate_step("compare mt.cross_group_msg span=one:cross steps_total unchanged"
   "${PYTHON}" -I "${RUNNER}" compare "${CROSS_RUN}" "${CROSS_RUN}"
   --pair span=one:cross --metric steps_total --threshold 0 --fail-on-change)
+
+# Isolated children take the steps plain ones do, point by point, at t=1 and t=2 (paired on
+# spawn: an isolated point that failed its checks, a set that refused or a spawn-isolated that fell
+# back to the parent's group included, fails the pin): neither a spawn entry nor a routed message
+# adds a step.
+gate_step("compare mt.isolated_spawn spawn=plain:isolated steps_total unchanged"
+  "${PYTHON}" -I "${RUNNER}" compare "${ISOLATED_RUN}" "${ISOLATED_RUN}"
+  --pair spawn=plain:isolated --metric steps_total --threshold 0 --fail-on-change)
 
 if(failed)
   message(FATAL_ERROR "state_exec_bench_gates failed:${failed}")

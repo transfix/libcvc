@@ -102,6 +102,11 @@ AppRuntime::AppRuntime(cvc::app &app, std::string prefix, SceneAdapter *scene)
   rt_.set_mount_loader([this](const MountRequest &rq) { return load_mount_checked(rq); });
   // 4.12 (SH14) what a link names, for a mounted document's request.open (app-open) and app-info.
   rt_.set_link_prober([this](const std::string &uri) { return probe_link(uri); });
+  // transfix/libcvc#1683 each application's life, for the host's extensions (its relay).
+  rt_.set_mount_hook([this](const Runtime::MountEvent &e) {
+    for (const MountHook &h : mountHooks_)
+      h(e);
+  });
 }
 
 void AppRuntime::step_world(std::uint64_t n) {
@@ -138,6 +143,7 @@ bool AppRuntime::restart_world() {
 AppRuntime::~AppRuntime() {
   drainLock_ = {};
   stop_world_holon(); // its thread stops before anything else goes
+  rt_.set_mount_hook(nullptr); // #1683 the hooks are ours, and go before rt_ closes its mounts
   if (kept_) { // ARIADNE_SHELL.md 4.13 what changed since the last write, while rt_ is whole
     try {
       keep_settings(true);
@@ -196,6 +202,20 @@ bool AppRuntime::idle() const {
         group->sched().has_runnable() || group->sched().has_pending_ingress())
       return false;
   if (!actions.empty()) {
+    if (cvc::state_exec::exec_group *group = rt_.current_group();
+        group && group->sched().has_pending_ingress())
+      return false;
+    if (app_.exec_scheduler().has_pending_ingress())
+      return false;
+  }
+  // Its spawn groups as well (S3b, S3-Q12): their children's messages to the document's channels
+  // (or a `/` key's) cross groups as the action groups' do.
+  if (const std::vector<cvc::state_exec::exec_group *> spawns = rt_.spawn_groups();
+      !spawns.empty()) {
+    for (cvc::state_exec::exec_group *group : spawns)
+      if (group->host().in_flight() != 0 || group->sched().async_calls_in_flight() != 0 ||
+          group->sched().has_runnable() || group->sched().has_pending_ingress())
+        return false;
     if (cvc::state_exec::exec_group *group = rt_.current_group();
         group && group->sched().has_pending_ingress())
       return false;
@@ -631,6 +651,11 @@ void AppRuntime::add_load_hook(LoadHook hook) {
 void AppRuntime::add_frame_hook(std::function<void()> hook) {
   if (hook)
     frameHooks_.push_back(std::move(hook));
+}
+
+void AppRuntime::add_mount_hook(MountHook hook) {
+  if (hook)
+    mountHooks_.push_back(std::move(hook));
 }
 
 ScriptLane &AppRuntime::use_script_engine(std::shared_ptr<ScriptEngine> engine) {
@@ -2408,6 +2433,8 @@ void AppRuntime::wait_idle() {
   if (cvc::state_exec::exec_group *group = rt_.current_group()) // decides nothing (c-m2)
     group->host().wait_idle();
   for (cvc::state_exec::exec_group *group : rt_.action_groups()) // its action groups' (S3d)
+    group->host().wait_idle();
+  for (cvc::state_exec::exec_group *group : rt_.spawn_groups()) // its spawn groups' (S3b)
     group->host().wait_idle();
   rt_.wait_retired_calls();
 }

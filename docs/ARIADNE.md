@@ -154,10 +154,12 @@ parent's lock default, so an action's child gives up after `ariadne.exec.lock_ti
 context is made from its parent's (`Runtime::Impl::spawn_child`), not looked up again by path: it
 runs on its parent's scheduler (an isolated document's group, §2.5), and a child of a chroot that
 was deleted meanwhile writes into the detached node its parent still holds, never a new node at the
-old path. It keeps the document's owner, so it is reaped with the document. A child an `init:`
-script spawns runs under the script's prefix with the same intrinsics and never waits for a lock
-either: it is stepped on the host thread with the script, so a busy request is as `:timeout 0`
-there too.
+old path. It keeps the document's owner, so it is reaped with the document. A
+`(spawn-isolated ...)` child is made the same way, with its own copy of its arguments and no value
+of its parent's, and for a spawn group when the document has them (§2.5, "Spawn groups"), where
+it has no document resources (no streams). A child an `init:` script spawns runs under the
+script's prefix with the same intrinsics and never waits for a lock either: it is stepped on the
+host thread with the script, so a busy request is as `:timeout 0` there too.
 
 **The read lane never parks.** It is bounded three ways (`ReactiveEngine`'s constants,
 [`ariadne.cpp`](../src/cvc/ariadne/ariadne.cpp)):
@@ -493,10 +495,53 @@ moves the document, as any placement change does. `Runtime::action_groups()` lis
   the document's channels goes to the document's group, its home, and arrives at that group's next
   drain, possibly a frame later, and one between two actions (or from a fork to its parent) on
   such a channel takes two hops. `(msg-pending)` of a document channel gives 0 in an action group.
-  `(ps)` and `(inspect)` see only the group they run in, so a resident's `(ps)` (the `processes`
-  component's, §6.5) misses the action groups' processes until `ps` merges groups (threaded Stage
-  2's S2c), and `(set-priority)` and `(get-priority)` of a pid in another of the document's groups
-  give `#f` and nil. Each idle action group costs one check per frame pump.
+  `(ps)` sees only the group it runs in, so a resident's `(ps)` (the `processes` component's,
+  §6.5) misses the action groups' processes until `ps` merges groups (threaded Stage 2's S2c), and
+  `(set-priority)` and `(get-priority)` of a pid in another of the document's groups give `#f` and
+  nil. `(inspect pid)` of one of the document's processes in another group gives the row that group
+  last published, with fewer fields than a local one (since S3b; a sandboxed program's gives nil).
+  Each idle action group costs one check per frame pump.
+
+**Spawn groups (`spawn_groups`).** The app tree's `ariadne.exec.spawn_groups: k` gives an isolated
+document whose group is `any` a spawn set of k groups beside its own, where its programs'
+`(spawn-isolated script [name] [priority] [args])` children run
+([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.12, 4.15; threaded Stage 3, S3b). It is read
+as `parallel_actions` is: a whole number from 1 to 64 (a larger one counts as 64); 0, the default,
+unset or anything else gives none. A document in group 0 or in a `host` group gets none at any
+setting, so no arigl document does. A changed value takes effect at the next placement decision
+and moves the document. `Runtime::spawn_groups()` lists them.
+- **Where the children run.** A child of an action or a resident goes to the spawn group with the
+  fewest live processes (the first on a tie), chrooted where its parent is, with a copy of its
+  `args` (a closure in it raises before anything starts) and an env of its own: its parent's
+  context made again for the spawn group (the intrinsics, the providers, the host verbs, `has?`),
+  so it shares no value with its parent and talks to it by messages on the document's channels and
+  through the tree. A plain `(spawn)` or `(fork)` in such a child runs in that spawn group. Without
+  spawn groups, `(spawn-isolated)` runs its child in the caller's own group, with the same copy and
+  its own frame budget but beside its parent, the document's resources included, and the app's log
+  notes once per group that it fell back.
+- **Not a mount's budget.** A child has a frame account of its own: a `mounts:` entry's budget does
+  not extend to the isolated children its programs spawn, and `measure_mounts` does not count
+  them. A mount's other processes stay in the document's group, as before.
+- **Quit, Restart and closing a mount.** An application's Quit (`quit_app`), its Restart, and
+  closing its mount (`close_mount`, which quits it), kill its spawn-isolated children in the spawn
+  groups too, a child the spawn groups have not made yet included: Quit first has each spawn group
+  make the children queued for it, then kills by scope.
+- **No streams.** A child in a spawn group has no document scope, so its `(stream-open)` and
+  `(raster-open)` are refused ("no document scope"); a spawn group owns no stream, and a move has
+  none of them to re-point. Open streams from an action or a resident.
+- **Made, moved and torn down with the document.** The spawn groups are made with the document's
+  group (after its action groups) and are one host family with them, so a host verb's body never
+  runs beside a child's step. Each frame pumps them, idle or not, and `drain()`'s own pump lists
+  them. A move kills the document's processes in every group (the pool's `kill_owner` first), and
+  the spawn set is retired with the old group and destroyed once its async calls end; a new set is
+  made if the new place is isolated and `any`. Teardown runs the pool's `kill_owner` first, then
+  destroys the set, whose groups each kill and reap what is left, before the document's own
+  groups. The sweep reaps finished children in each spawn group. `AppRuntime::idle()` counts their
+  calls, runnable children and pending messages, and `wait_idle()` waits for their async calls.
+- **What it costs.** Each idle spawn group costs one check per frame pump. A child's message to a
+  document channel arrives at the document group's next drain, possibly a frame later, and `(ps)`
+  misses the spawn groups' processes until `ps` merges groups (S2c). A sandboxed program's
+  `(spawn-isolated)` still raises (§10.3, "The sandbox"), whatever the setting.
 
 **Limits.** An `AriApp` (or any Ariadne host) and a pycvc `ExecPool.run_all` on one app run on one
 thread: both drive group 0, and the Runtime submits programs to group 0 and kills them there
@@ -6252,7 +6297,9 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   state keys (`tree.<id>.*`) are the mount's own, as before.
 - **A repeated mount** (`repeat:`) is an application per instance, named "<name> 1", "<name> 2"
   and so on, each in its instance's scope (`includes.<as>.<i>`). Each can be quit and restarted on
-  its own. How many there are is worked out each frame, as the repeat's count is. An instance is
+  its own. Its instances' windows are listed in the Windows menu too, each after its
+  instance's name ("tx.wtf: Sign in"), so one behind a maximized window can be brought back
+  (libcvc 4.0.13; before, only a non-repeated mount's windows were). How many there are is worked out each frame, as the repeat's count is. An instance is
   made once from its template, not copied each frame: it is a whole loaded document.
 - **A name of the loader's** (`name:` on the `load:`, libcvc 4.0.7) names the application instead,
   worked out each frame in the loader's scope: a state key, or an expression on the read lane
@@ -9721,6 +9768,33 @@ relay:
   reconnect, …) under the document's root, for a status line or a test to wait on.
 - A subscribed namespace lands at its own path and is linked read-only under the document's root,
   so `cyprov.projects.acme` binds as any of the document's state.
+- **Mounted applications** (a `mounts:` entry, a shell's catalog; libcvc 4.0.13,
+  transfix/libcvc#1683). An application's own `relay:` block is joined as it opens, before its
+  `state:` and `init:`, and left as it closes. Where the connection comes from follows its
+  principal (ARIADNE_SHELL.md 4.12, SH11: credentials are per principal):
+  - A `local` application (the shell's catalog) reads its block as the document does, the host's
+    `--relay` flags over it. It **shares** a connection whose relay, room, CA and token or
+    credential are the same and whose principal's network is the same (no `net_policy` or
+    `credential_store` of its own): the document's, or another application's. So a shell's
+    catalog applications signed in with one credential (`txwtf.<host>`) are one participant.
+    Otherwise it gets a connection of its own, with a participant id of its own.
+  - A sandboxed one (`file:`, `remote:`) always gets its own. It never takes the host's flags or
+    a secret from the host: its token is a credential of its own principal's (`credential:NAME`,
+    `oidc:NAME`) or none, and `env:`, `file:` or `password:` refuses the mount, as does a relay
+    whose origin its principal's network does not reach (a `net.origin` grant names it).
+  - Its subscriptions are linked read-only under its scope (`includes.<as>.svc`), and no other
+    application's are; its `relay.status` and `relay.joins` are at `includes.<as>.relay` (`not
+    joined` once it closes); its programs' `room-call` goes through its connection, with progress
+    in its own `calls.<fn>`, and answers `unavailable` while that is not joined, never through the
+    host's. An application with no `relay:` block calls through the document's relay, as before.
+  - A shared connection that is joined and does not mirror a namespace an application asks for
+    dials again (once), since the relay's snapshot comes as a link opens: calls in flight on it
+    then end `unavailable`.
+  - With more than one connection in an app, each sends only its own participant's subtree (what
+    a relay's bound writes accept anyway). Two relays with a room of the same name meet at
+    `conf.rooms.<room>` in the app's tree.
+  - A `load:` module's `relay:` block is not joined (it is part of its document, which holds the
+    relay): the load warns.
 - **TLS for native clients.** `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over
   TLS, and clients dial `grpcs://`. The WebSocket listener stays plain: a reverse proxy terminates
   TLS for browsers, and the native client has no `wss://` yet.
@@ -10203,7 +10277,8 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   one in another group of the document's owner was passed there, §2.5). At most 64 of its
   processes may be live at once (`(spawn)` and `(fork)` past it raise). `(spawn-isolated)`, whose
   child would run in another group, outside that cap, raises a `PermissionError`
-  ("spawn-isolated: not allowed in a sandbox"), and `(has? "spawn-isolated")` is false.
+  ("spawn-isolated: not allowed in a sandbox"), whatever `spawn_groups` says, and
+  `(has? "spawn-isolated")` is false.
 - **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
   only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
   key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`
