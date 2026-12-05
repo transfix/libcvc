@@ -142,7 +142,7 @@ bool AppRuntime::restart_world() {
 
 AppRuntime::~AppRuntime() {
   drainLock_ = {};
-  stop_world_holon(); // its thread stops before anything else goes
+  stop_world_holon();          // its thread stops before anything else goes
   rt_.set_mount_hook(nullptr); // #1683 the hooks are ours, and go before rt_ closes its mounts
   if (kept_) { // ARIADNE_SHELL.md 4.13 what changed since the last write, while rt_ is whole
     try {
