@@ -54,6 +54,9 @@ TEST(MovesInterfaces, TheRouterHandsOutOneGatePerOwner) {
 struct test_targets final : se::detail::spawn_targets {
   explicit test_targets(std::string o) : owner_(std::move(o)) {}
   const std::string &owner() const noexcept override { return owner_; }
+  // S3b.0's entry points: the registry never calls them.
+  int place(se::detail::spawn_request &&) override { return -1; }
+  std::optional<se::published_process> ended(int) const override { return std::nullopt; }
   std::string owner_;
 };
 
@@ -3327,4 +3330,409 @@ TEST(Moves, FX31_PostsThroughAFlippingDirectoryAreDoneOnceOrNever) {
   EXPECT_EQ(dones_true->load(), taken);
   EXPECT_FALSE(w.b->sched().has_pending_control());
   std::printf("FX31: %d of %d posts taken\n", taken, kPosts);
+}
+
+// --- S3b: isolated spawns (S3.md 4) ---
+//
+// K's cases (S3b.7: IS-8, MV-1), written against S3b.0's declarations (spawn_set.h,
+// group_scheduler_ref.h, intrinsics.h's Stage 3 parts, async_host.h's per-call
+// register_async_fn) before S3b.1-S3b.3. A parent in an exec_group whose channel prefix is its
+// chroot spawns with spawn-isolated; its owner's spawn set (listed) places the child in one of the
+// set's groups, which the case pumps itself; S3a's move control moves it.
+
+#include <cvc/core/spawn_set.h>
+#include <mutex>
+
+namespace {
+
+constexpr double kK3Ceiling = 60.0; // a hang guard only (rule 7)
+
+// An app whose pool is built first with `threads` workers and a shared lock manager; an async call
+// charged no CPU time.
+struct k3_app {
+  cvc::app app;
+  explicit k3_app(unsigned threads) {
+    app.root()("state_exec.defaults.limits.async_steps_per_cpu_ms").value(std::string("0"));
+    app.root()("state_exec.locks.threading").value(std::string("shared"));
+    cvc::pool_options po;
+    po.threads = threads;
+    app.exec_pool(po);
+  }
+};
+
+// `s` as a DSL string literal.
+std::string k3_lit(const std::string &s) {
+  std::string out = "\"";
+  for (const char c : s) {
+    if (c == '\\' || c == '"')
+      out += '\\';
+    out += c;
+  }
+  return out + "\"";
+}
+
+// A parent's group: named and owned `name`, chrooted at `name`, the home of the keys under it; its
+// environment has the intrinsics (spawn_context given) and (note-child pid).
+class k3_parent {
+  std::mutex m_;
+  std::vector<int> children_;
+
+public:
+  se::intrinsics_context ictx;
+  se::environment_ptr env = se::builtins::make_default_environment();
+  std::unique_ptr<se::exec_group> group;
+
+  k3_parent(cvc::app &app, const std::string &name,
+            std::function<se::spawn_setup(const se::intrinsics_context &)> spawn_context) {
+    se::exec_group::options o;
+    o.name = name;
+    o.owner = name;
+    o.app = &app;
+    o.watch_root = &app.root();
+    o.channel_prefixes = {name};
+    group = std::make_unique<se::exec_group>(std::move(o));
+    ictx.sched = &group->sched();
+    ictx.proc = se::make_process();
+    ictx.proc->pid = 0;
+    se::apply_chroot(ictx, app.root(), name);
+    ictx.host = &group->host();
+    ictx.spawn_context = std::move(spawn_context);
+    se::register_intrinsics(env, &ictx);
+    se::builtins::register_fn(env, "note-child", [this](std::span<const value_t> a) -> value_t {
+      if (a.size() != 1)
+        return se::nil_value();
+      if (const auto *pid = std::get_if<int64_t>(&a[0].v)) {
+        std::lock_guard<std::mutex> lock(m_);
+        children_.push_back(static_cast<int>(*pid));
+      }
+      return a[0];
+    });
+  }
+  k3_parent(const k3_parent &) = delete;
+  k3_parent &operator=(const k3_parent &) = delete;
+  ~k3_parent() { env.reset(); }
+
+  se::async_scheduler &sched() { return group->sched(); }
+  int submit(const std::string &script) {
+    se::execute_options o;
+    o.env = se::environment::extend(env);
+    o.max_time = kMvProcessCeiling;
+    return group->execute(script, o);
+  }
+  std::vector<int> children() {
+    std::lock_guard<std::mutex> lock(m_);
+    return children_;
+  }
+};
+
+std::unique_ptr<cvc::spawn_set> k3_make_set(cvc::app &app, const std::string &owner,
+                                            cvc::spawn_set::options opts) {
+  try {
+    return std::make_unique<cvc::spawn_set>(app, owner, std::move(opts));
+  } catch (const std::exception &e) {
+    ADD_FAILURE() << "spawn_set(\"" << owner << "\") threw: " << e.what();
+    return nullptr;
+  }
+}
+
+// The group of `gs` the app's directory has `pid` in, or null.
+se::exec_group *k3_holder(cvc::app &app, const std::vector<se::exec_group *> &gs, int pid) {
+  const std::optional<se::directory_entry> e = app.exec_router().directory().find(pid);
+  if (e)
+    for (se::exec_group *g : gs)
+      if (e->group == g->route())
+        return g;
+  return nullptr;
+}
+
+// Run `step()` until `done()` holds or the hang guard passes. Whether done() held.
+bool k3_until(const std::function<void()> &step, const std::function<bool()> &done) {
+  const mv_clock::time_point t0 = mv_clock::now();
+  while (!done()) {
+    if (mv_since(t0) > kK3Ceiling)
+      return false;
+    step();
+  }
+  return true;
+}
+
+// (grab) for a hooked child: the process that calls it, weakly.
+struct k3_grabbed {
+  std::mutex m;
+  std::weak_ptr<se::process> self;
+  std::shared_ptr<se::process> get() {
+    std::lock_guard<std::mutex> lock(m);
+    return self.lock();
+  }
+};
+
+// IS-8's records: where each (where label) ran (the calling pid, its thread, the group whose pump
+// ran it, the scheduler its context's sched resolves to), and each kernel's call's owner.
+struct k3_trace {
+  struct call {
+    std::string label;
+    int pid = -1;
+    std::thread::id thread;
+    se::exec_group *group = nullptr;
+    const se::scheduler_base *resolved = nullptr;
+  };
+  std::mutex m;
+  std::vector<call> calls;
+  std::vector<const se::async_scheduler *> kernel_owners;
+  std::atomic<bool> ready{false}, moved{false};
+
+  std::vector<call> get() {
+    std::lock_guard<std::mutex> lock(m);
+    return calls;
+  }
+  std::vector<const se::async_scheduler *> owners() {
+    std::lock_guard<std::mutex> lock(m);
+    return kernel_owners;
+  }
+};
+
+// A thread that pumps one group by hand until it is stopped, joined on every path.
+class k3_pumper {
+public:
+  explicit k3_pumper(se::exec_group &g)
+      : t_([this, &g] {
+          while (!stop_.load()) {
+            if (g.pump({200, kMvInf}).steps == 0)
+              std::this_thread::yield();
+          }
+        }) {}
+  ~k3_pumper() { join(); }
+  k3_pumper(const k3_pumper &) = delete;
+  k3_pumper &operator=(const k3_pumper &) = delete;
+  std::thread::id id() const { return id_; }
+  void join() {
+    stop_.store(true);
+    if (t_.joinable())
+      t_.join();
+  }
+
+private:
+  std::atomic<bool> stop_{false};
+  std::thread t_;
+  std::thread::id id_ = t_.get_id();
+};
+
+} // namespace
+
+// MV-1 (S3-Q5): make_spawn_context's setup is movable only over its own default base (frozen) with
+// no after_register, or with the host's promise (spawn_flags{movable}); a host's base or a hook
+// without it is not. Placed by a set: a child of a context with a hook is not movable (its
+// process::rebind is null, can_move says not_movable, a move is refused and leaves it where it
+// was); one with none is (can_move says none, and the move control moves it).
+TEST(Moves, MV01_MovableOnlyWithoutAHook) {
+  {
+    SCOPED_TRACE("the spawn setups");
+    se::async_scheduler sched;
+    se::intrinsics_context parent;
+    parent.sched = &sched;
+    parent.proc = se::make_process();
+    const auto hook = [](const se::environment_ptr &, se::intrinsics_context &) {};
+    const se::spawn_setup own = se::make_spawn_context()(parent);
+    EXPECT_TRUE(own.movable) << "its own default base and no after_register";
+    ASSERT_TRUE(own.env && own.env->outer);
+    EXPECT_TRUE(own.env->outer->frozen) << "its own default base is not frozen (S3-Q4)";
+    EXPECT_FALSE(se::make_spawn_context(nullptr, hook)(parent).movable) << "an after_register";
+    EXPECT_FALSE(se::make_spawn_context(se::builtins::make_default_environment())(parent).movable)
+        << "a host's base";
+    EXPECT_TRUE(se::make_spawn_context(nullptr, hook, se::spawn_flags{true})(parent).movable)
+        << "the host's promise";
+    EXPECT_FALSE(se::make_spawn_context(nullptr, hook, se::spawn_flags{})(parent).movable);
+  }
+  for (const bool hooked : {false, true}) {
+    SCOPED_TRACE(hooked ? "a child with an after_register" : "a child with none");
+    k3_app w(2);
+    auto grabbed = std::make_shared<k3_grabbed>();
+    const auto grab_hook = [grabbed](const se::environment_ptr &env, se::intrinsics_context &c) {
+      se::intrinsics_context *ctx = &c;
+      se::builtins::register_fn(env, "grab", [grabbed, ctx](se::call_args) -> value_t {
+        std::lock_guard<std::mutex> lock(grabbed->m);
+        grabbed->self = ctx->sched->current_process();
+        return se::nil_value();
+      });
+    };
+    k3_parent p(w.app, "mv01p",
+                hooked ? se::make_spawn_context(nullptr, grab_hook) : se::make_spawn_context());
+    std::unique_ptr<cvc::spawn_set> set =
+        k3_make_set(w.app, "mv01p", {.groups = 2, .how = cvc::spawn_set::drive::listed});
+    ASSERT_TRUE(set);
+    const std::vector<se::exec_group *> gs = set->groups();
+    ASSERT_EQ(gs.size(), 2u);
+    const std::string child = hooked ? "(begin (grab) (while #t nil))" : "(while #t nil)";
+    p.submit("(begin (note-child (spawn-isolated " + k3_lit(child) + " \"mv01c\")) \"placed\")");
+    ASSERT_TRUE(k3_until([&] { mv_pump(*p.group); }, [&] { return p.children().size() == 1; }));
+    const int pid = p.children()[0];
+    se::exec_group *const src = k3_holder(w.app, gs, pid);
+    ASSERT_TRUE(src) << "the child is in none of the set's groups";
+    se::exec_group *const dst = src == gs[0] ? gs[1] : gs[0];
+    ASSERT_TRUE(k3_until([&] { mv_pump(*src, 20); },
+                         [&] {
+                           const std::optional<se::process_info> i =
+                               src->sched().get_process_info(pid);
+                           return i && i->step_count >= 10 && (!hooked || grabbed->get());
+                         }));
+    se::move_refusal why;
+    {
+      se::async_scheduler::pump_owner_scope token(src->sched());
+      why = src->sched().can_move(pid);
+    }
+    EXPECT_EQ(why, hooked ? se::move_refusal::not_movable : se::move_refusal::none)
+        << se::to_string(why);
+    if (hooked) {
+      const std::shared_ptr<se::process> self = grabbed->get();
+      ASSERT_TRUE(self);
+      EXPECT_FALSE(self->rebind) << "a child with an after_register has a rebind";
+    }
+    const std::shared_ptr<mv_move_log> log = mv_move(*src, pid, *dst);
+    mv_pump(*src, 0);
+    mv_pump(*dst, 0);
+    ASSERT_TRUE(log->done.has_value());
+    EXPECT_EQ(*log->done, !hooked);
+    EXPECT_EQ(log->adopted, hooked ? mv_adopts{} : (mv_adopts{{pid, true}}));
+    EXPECT_EQ(dst->sched().get_process_info(pid).has_value(), !hooked);
+    EXPECT_EQ(src->sched().get_process_info(pid).has_value(), hooked);
+  }
+}
+
+// IS-8 (td 8.5; B31, L4's forwarded locks and priorities): a movable child (spawn_flags{movable};
+// its after_register binds an async function through the per-call register_async_fn and natives
+// that read its context per call), each of the set's two groups pumped by a thread of its own, is
+// moved by S3a's move control while it loops. After the move, its intrinsic calls ((where),
+// self-pid, inspect), an async call (the per-call host form: the kernel's call is owned by the
+// target), the await of a future made after the move (check_future_owner through resolved()),
+// with-lock (the target's lock home holds it), set-priority and get-priority are served by the
+// target group only: on its pumping thread, in its pump, the context resolving to its scheduler.
+TEST(Moves, IS08_MovedCallsAreServedByTheTarget) {
+  if (!se::threads_compiled_in)
+    GTEST_SKIP() << "no threads in this build";
+  k3_app w(2);
+  auto trace = std::make_shared<k3_trace>();
+  const auto hook = [trace](const se::environment_ptr &env, se::intrinsics_context &c) {
+    se::intrinsics_context *ctx = &c;
+    se::builtins::register_fn(env, "where", [trace, ctx](se::call_args a) -> value_t {
+      k3_trace::call k;
+      if (a.size() == 1)
+        if (const auto *s = std::get_if<std::string>(&a.span()[0].v))
+          k.label = *s;
+      k.pid = ctx->sched->current_pid();
+      k.thread = std::this_thread::get_id();
+      k.group = se::exec_group::current(a.context());
+      k.resolved = &ctx->sched->resolved();
+      std::lock_guard<std::mutex> lock(trace->m);
+      trace->calls.push_back(std::move(k));
+      return se::nil_value();
+    });
+    se::builtins::register_fn(env, "ready-to-move", [trace](se::call_args) -> value_t {
+      trace->ready.store(true);
+      return se::nil_value();
+    });
+    se::builtins::register_fn(
+        env, "moved?", [trace](se::call_args) -> value_t { return value_t(trace->moved.load()); });
+    se::register_async_fn(env, ctx, "twice",
+                          [trace](std::span<const value_t> a) -> se::async_kernel {
+                            const int64_t x = a.empty() ? 0 : std::get<int64_t>(a[0].v);
+                            return [trace, x](se::async_call &call) -> value_t {
+                              std::lock_guard<std::mutex> lock(trace->m);
+                              trace->kernel_owners.push_back(call.owner());
+                              return value_t(2 * x);
+                            };
+                          });
+  };
+  k3_parent p(w.app, "is08p", se::make_spawn_context(nullptr, hook, se::spawn_flags{true}));
+  std::unique_ptr<cvc::spawn_set> set =
+      k3_make_set(w.app, "is08p", {.groups = 2, .how = cvc::spawn_set::drive::listed});
+  ASSERT_TRUE(set);
+  const std::vector<se::exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 2u);
+  const std::string child = R"((begin
+      (where "start")
+      (ready-to-move)
+      (while (not (moved?)) nil)
+      (where "after")
+      (set f (twice-async 21))
+      (where "future")
+      (set v (await f))
+      (set u (twice 5))
+      (set lk (with-lock "is8.k" (begin (where "lock")
+          (= (nth (get-attr (nth (get-attr (lock-query "is8.k") "held") 0) "pids") 0) (self-pid)))))
+      (set sp (set-priority 5))
+      (set gp (get-priority))
+      (set st (get-attr (inspect (self-pid)) "status"))
+      (where "end")
+      (msg-send "is8.out" (str-concat "v=" (str v) " u=" (str u) " sp=" (if sp "yes" "no")
+                                      " base=" (str (get-attr gp "base"))
+                                      " lock=" (if lk "mine" "other") " status=" st))
+      "child done"))";
+  const int rp = p.submit("(begin (note-child (spawn-isolated " + k3_lit(child) +
+                          " \"is08c\")) (get-attr (msg-recv \"is8.out\") \"payload\"))");
+  std::vector<int> kids;
+  int src_k = -1;
+  {
+    k3_pumper t0(*gs[0]), t1(*gs[1]);
+    const std::thread::id ids[2] = {t0.id(), t1.id()};
+    const auto pump_parent = [&] { mv_pump(*p.group, 50); };
+    ASSERT_TRUE(k3_until(pump_parent, [&] { return trace->ready.load(); }))
+        << "the child never reached its loop";
+    kids = p.children();
+    ASSERT_EQ(kids.size(), 1u);
+    const int pid = kids[0];
+    se::exec_group *const src = k3_holder(w.app, gs, pid);
+    ASSERT_TRUE(src);
+    src_k = src == gs[0] ? 0 : 1;
+    se::exec_group *const dst = gs[1 - src_k];
+
+    struct move_state {
+      std::atomic<int> done{-1}; // -1: not yet; 0: refused; 1: posted
+      std::atomic<int> adopted{-1};
+    };
+    auto ms = std::make_shared<move_state>();
+    se::control_cmd mv;
+    mv.what = se::control_cmd::kind::move;
+    mv.move = std::make_shared<se::move_order>();
+    mv.move->to = dst;
+    mv.move->to_handle = dst->route();
+    mv.move->on_adopt = [ms](int, bool ok) { ms->adopted.store(ok ? 1 : 0); };
+    mv.done = [ms](bool ok) { ms->done.store(ok ? 1 : 0); };
+    ASSERT_TRUE(src->sched().post_control(pid, std::move(mv)));
+    ASSERT_TRUE(k3_until(pump_parent, [&] {
+      return ms->done.load() == 0 || (ms->done.load() == 1 && ms->adopted.load() >= 0);
+    }));
+    ASSERT_EQ(ms->done.load(), 1) << "the move was refused";
+    ASSERT_EQ(ms->adopted.load(), 1) << "the target killed the moved child";
+    trace->moved.store(true);
+    ASSERT_TRUE(k3_until(pump_parent, [&] { return mv_finished(*p.group, rp); }))
+        << "the parent never ended";
+    t0.join();
+    t1.join();
+
+    EXPECT_EQ(mv_result(*p.group, rp), "\"v=42 u=10 sp=yes base=5 lock=mine status=running\"");
+    const std::vector<k3_trace::call> calls = trace->get();
+    ASSERT_EQ(calls.size(), 5u);
+    EXPECT_EQ(calls[0].label, "start");
+    for (const k3_trace::call &c : calls) {
+      const bool before = c.label == "start";
+      se::exec_group *const want = before ? src : dst;
+      SCOPED_TRACE(c.label);
+      EXPECT_EQ(c.pid, pid);
+      EXPECT_EQ(c.group, want) << "pumped by the wrong group";
+      EXPECT_EQ(c.resolved, &want->sched()) << "its context resolved to the wrong scheduler";
+      EXPECT_EQ(c.thread, ids[before ? src_k : 1 - src_k]) << "on the wrong group's thread";
+    }
+    const std::vector<const se::async_scheduler *> owners = trace->owners();
+    EXPECT_EQ(owners.size(), 2u);
+    for (const se::async_scheduler *o : owners)
+      EXPECT_EQ(o, &dst->sched()) << "a call after the move was not the target's";
+    EXPECT_EQ(dst->sched().move_counters().adopted, 1u);
+    EXPECT_FALSE(src->sched().get_process_info(pid));
+    if (const std::optional<se::process_info> i = dst->sched().get_process_info(pid))
+      EXPECT_EQ(mv_result(*dst, pid), "\"child done\"");
+    else if (const std::optional<se::published_process> row = set->ended(pid))
+      EXPECT_EQ(row->status, se::process_status::terminated);
+    else
+      ADD_FAILURE() << "the child is in neither its group nor the set's ring";
+  }
 }

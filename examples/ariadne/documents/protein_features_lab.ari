@@ -36,8 +36,6 @@ requires:
 import:
   - cvc://components/mesh/pocket_tunnel.ari
   - cvc://components/mesh/secondary_structures.ari
-  - cvc://components/stage_lighting.ari
-  - cvc://components/camera_controls.ari
 
 data:
   grl:
@@ -62,7 +60,7 @@ on_tick: |
   (pocket-tunnel-step "pocket_tunnel" "grl")
   (secondary-structures-step "secondary_structures" "grl")
   (if (and (!= (state-get "lab.framed") "1") (= (state-get "data.grl.status") "ready"))
-      (begin (state-set "viewers.main.camera.frame" "-75 -45 -80 80 60 10")
+      (begin (state-set "viewers.main.camera.frame" "-55 -38 -76 60 50 4")
              (state-set "lab.framed" "1"))
       #f)
 
@@ -82,21 +80,16 @@ menubar:
       - menu_item: Sheets
         bind: view.sheets
 
+# The two panels at the sides, the molecule between them.
 windows:
   - include: pocket_tunnel
     args: { source: grl, result: grl }
-    pos: [12, 30]
-    size: [360, 640]
+    pos: [8, 30]
+    size: [300, 530]
   - include: secondary_structures
     args: { source: grl, result: grl }
-    pos: [1000, 30]
-    size: [360, 640]
-  - include: stage_lighting
-    pos: [384, 610]
-    size: [300, 160]
-  - include: camera_controls
-    pos: [696, 610]
-    size: [292, 120]
+    pos: [716, 30]
+    size: [300, 530]
 
 scene:
   shadows: { enabled: true, resolution: 2048 }   # soft shadows (softness 2), on in every demo
@@ -108,11 +101,12 @@ scene:
       source: { data: grl, item: geometry }
       visible: view.surface
       material: { color: [0.80, 0.86, 0.92], ambient: 0.22, diffuse: 0.9, opacity: 0.25 }
-    # PocketTunnel's features, in the legacy library's colours.
+    # PocketTunnel's features, in the legacy library's colours, a little see-through so the helices
+    # inside the largest tunnel show.
     - node: pockets
       source: { data: grl, item: pockets }
       visible: view.pockets
-      material: { single_color: false, ambient: 0.35, diffuse: 0.75 }
+      material: { single_color: false, ambient: 0.35, diffuse: 0.75, opacity: 0.6 }
     # SecondaryStructures' helices (magenta cylinders) and sheets (a colour per sheet).
     - node: helices
       source: { data: grl, item: helices }
