@@ -748,6 +748,10 @@ root:
 // ... and one whose handler does not end within the 2 s is killed.
 TEST_F(Programs, AHandlerThatRunsPastTwoSecondsIsKilled) {
   Shell s(dir, true);
+  // Its handler waits a frame at a time and never ends on its own: no step cap. The default 5000
+  // steps are about 1000 turns, which finish_signals' 2 ms ticks reach in 1.5 s on Linux, where the
+  // cap, not the 2 s, would end it.
+  cvc::state::instance(s.app)("ariadne.limits.action_max_steps").value(std::string("0"));
   s.load(kSignalShell);
   ASSERT_TRUE(s.open(R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
 requires: [delegate.signals]
