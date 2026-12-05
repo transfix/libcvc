@@ -62,6 +62,7 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h> // GB5: a joined lab's room_call_client
 #include <cvc/world/city_bundle.h>         // SC1: Austin's joiners, on a real bundle
+#include <cvc/world/npy.h>                 // a DEM for a world identity test
 #include <cvc/world/surface.h>
 #include <cvc/world/weather.h>
 #include <cvc/world/world_geometry.h>
@@ -13335,4 +13336,281 @@ TEST(AriadneOneWorld, AClientJoinsAFourWheelVehicleMidTurn) {
   const cvc::ariadne::dynamic_vehicle fresh = model.at(s, 0);
   EXPECT_EQ(body_of(fresh).delta, 0.0) << "none known: straight";
   EXPECT_EQ(body_of(fresh).r, 0.0);
+}
+
+// ── A generated world's identity on its hosts (WORLD_IDENTITY.md section 6, WI3) ────────────────
+
+namespace {
+
+// The spec any host makes of kGenerated's settings with `seed` (no building library, no DEM): the
+// preset's counts and relief first, then the document's, as pycvc and the terrain lab now make it.
+cvc::world::world_spec generated_doc_spec(std::uint64_t seed) {
+  cvc::world::generated_world_params p;
+  p.preset = 0;
+  cvc::world::apply_world_preset(p);
+  p.seed = seed;
+  p.half_m = 150.0;
+  p.trees = 6;
+  p.rocks = 3;
+  p.buildings = 6;
+  return cvc::world::world_spec_of(p);
+}
+
+} // namespace
+
+TEST(AriadneWorldIdentity, TheNodePublishesItsWorldsSpecIdAndDigest) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  ASSERT_NE(w->generated_world("world"), nullptr);
+  const cvc::world::world_spec want = generated_doc_spec(5);
+  const std::string id = cvc::world::world_id(want);
+  EXPECT_EQ(val(app, "world.id"), id) << "the spec every host makes of the same settings";
+  EXPECT_EQ(w->world_id("world"), id);
+  EXPECT_EQ(cvc::world::world_id(cvc::world::world_spec_from_json(val(app, "world.spec"))), id);
+  EXPECT_EQ(cvc::world::world_id(w->world_spec("world")), id);
+  // The digest is the world's: made again from its spec (elsewhere), the same, layer by layer.
+  cvc::app elsewhere;
+  const cvc::world::world_digest_result again =
+      cvc::world::world_digest(cvc::world::generate_world(elsewhere, want));
+  EXPECT_EQ(val(app, "world.digest"), again.digest);
+  EXPECT_EQ(w->world_digest("world").digest, again.digest);
+  EXPECT_EQ(w->world_digest("world").layers, again.layers);
+  ASSERT_EQ(again.layers.size(), 8u);
+  // The app knows it by its id, and its dataset records it.
+  EXPECT_EQ(cvc::world::world_id(cvc::world::resolve_world(app, id.substr(0, 12))), id);
+  std::string recorded;
+  EXPECT_TRUE(dataset_world_identity(app, resolve_bind("", std::string(kDataRoot) + ".world"),
+                                     nullptr, &recorded, nullptr));
+  EXPECT_EQ(recorded, id);
+  // An unknown node has none.
+  EXPECT_EQ(w->world_id("ball"), "");
+  EXPECT_TRUE(w->world_digest("ball").digest.empty());
+}
+
+TEST(AriadneWorldIdentity, TheSeedIsExactAndRandomizeIsTheOneStep) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  // A seed past 2^53, which a double does not hold (F2), as the panel's field writes it.
+  const std::uint64_t big = (std::uint64_t(1) << 63) + 12345;
+  cvc::state::instance(app)("world.seed").value(std::string("9223372036854788153"));
+  cvc::state::instance(app)("world.request").value("regenerate");
+  w->sync(&warnings);
+  EXPECT_EQ(w->generated_world("world")->params.seed, big);
+  EXPECT_EQ(val(app, "world.seed"), "9223372036854788153");
+  EXPECT_EQ(w->world_id("world"), cvc::world::world_id(generated_doc_spec(big)));
+  // Randomize: the one rule, the full 64-bit step (F6).
+  cvc::state::instance(app)("world.request").value("randomize");
+  w->sync(&warnings);
+  EXPECT_EQ(w->generated_world("world")->params.seed, cvc::world::next_world_seed(big));
+  EXPECT_EQ(w->world_id("world"),
+            cvc::world::world_id(generated_doc_spec(cvc::world::next_world_seed(big))));
+}
+
+TEST(AriadneWorldIdentity, AWorldLoadsByItsId) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  const std::string five = w->world_id("world");
+  cvc::state::instance(app)("world.seed").value(std::string("9"));
+  cvc::state::instance(app)("world.request").value("regenerate");
+  w->sync(&warnings);
+  const std::string nine = w->world_id("world");
+  ASSERT_NE(nine, five);
+  EXPECT_EQ(val(app, "world.id"), nine);
+  // Writing an id (here its first 12 characters, as the panel shows it) loads that world.
+  cvc::state::instance(app)("world.id").value(five.substr(0, 12));
+  w->sync(&warnings);
+  EXPECT_EQ(w->world_id("world"), five);
+  EXPECT_EQ(val(app, "world.id"), five);
+  EXPECT_EQ(val(app, "world.seed"), "5") << "its params in the keys";
+  EXPECT_EQ(w->generated_world("world")->params.seed, 5u);
+  EXPECT_EQ(val(app, "world.pending"), "0");
+  // One the app does not know: it says so, and the world stays.
+  cvc::state::instance(app)("world.id").value("feedfacefeed");
+  w->sync(&warnings);
+  EXPECT_EQ(w->world_id("world"), five);
+  EXPECT_EQ(val(app, "world.id"), five);
+  EXPECT_NE(val(app, "world.status").find("no world 'feedfacefeed'"), std::string::npos)
+      << val(app, "world.status");
+}
+
+TEST(AriadneWorldIdentity, TheRebuildCheckComparesIds) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  cvc::state::instance(app)("world.auto").value("1");
+  const auto shown = w->generated_world("world");
+  const double amp = std::stod(val(app, "world.amp"));
+  // Below a millionth of a metre: the same spec, so the same world (F7).
+  cvc::state::instance(app)("world.amp").value(amp + 1e-8);
+  w->sync(&warnings);
+  EXPECT_EQ(w->generated_world("world"), shown) << "no new world for the same id";
+  EXPECT_EQ(val(app, "world.pending"), "0");
+  cvc::state::instance(app)("world.amp").value(amp + 1.0);
+  w->sync(&warnings);
+  EXPECT_NE(w->generated_world("world"), shown);
+  EXPECT_EQ(w->generated_world("world")->params.amp_m, amp + 1.0);
+}
+
+TEST(AriadneWorldIdentity, ADocumentNamesItsWorldByItsId) {
+  REQUIRE_YAML();
+  // A registry beside the document, holding a world of seed 23 that the document names by id.
+  cvc::world::world_registry reg;
+  const cvc::world::world_spec s23 = generated_doc_spec(23);
+  const std::string id = reg.add(s23);
+  const fs::path dir = write_doc("world_by_id", "").parent_path();
+  reg.save_jsonl((dir / "worlds.jsonl").string());
+  std::ofstream(dir / "world23.json") << cvc::world::world_spec_json(s23);
+  for (const std::string &named : {"{ id: " + id.substr(0, 12) + ", registry: worlds.jsonl }",
+                                   std::string("{ spec: world23.json }")}) {
+    const fs::path doc = write_doc("world_by_id", R"(scene:
+  physics: {}
+  nodes:
+    - node: world
+      type: generated_world
+      seed: 5
+      world: )" + named + "\n");
+    cvc::app app;
+    LoadResult r = load_file(app, doc.string());
+    ASSERT_TRUE(r.ok) << r.error;
+    std::vector<std::string> warnings;
+    std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+    ASSERT_NE(w, nullptr);
+    EXPECT_TRUE(warnings.empty()) << named << ": " << warnings.front();
+    EXPECT_EQ(w->world_id("world"), id) << named;
+    EXPECT_EQ(w->generated_world("world")->params.seed, 23u) << "the named world, not seed: 5";
+    EXPECT_EQ(val(app, "world.seed"), "23");
+    EXPECT_EQ(val(app, "world.trees"), "6");
+  }
+  // One it cannot resolve warns, and the node makes its settings' world.
+  const fs::path doc = write_doc("world_by_id", R"(scene:
+  physics: {}
+  nodes:
+    - node: world
+      type: generated_world
+      seed: 5
+      half: 150
+      trees: 6
+      rocks: 3
+      buildings: 6
+      world: { id: feedfacefeed }
+)");
+  cvc::app app;
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  EXPECT_TRUE(any_contains(warnings, "no world 'feedfacefeed'"));
+  EXPECT_EQ(w->world_id("world"), cvc::world::world_id(generated_doc_spec(5)));
+}
+
+TEST(AriadneWorldIdentity, ATerrainFileIsAnInputByItsBytesNotItsPath) {
+  REQUIRE_YAML();
+  // The same DEM in two directories: one world, whichever host's path it is read from (F3).
+  const fs::path base = fs::temp_directory_path() / "ariadne_world_identity_dem";
+  std::string ids[2];
+  for (int i = 0; i < 2; ++i) {
+    const fs::path dir = base / std::to_string(i);
+    fs::create_directories(dir);
+    cvc::world::write_npy((dir / "dem.npy").string(),
+                          std::vector<float>{0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f}, 3, 3);
+    const fs::path doc = dir / "dem.ari";
+    std::ofstream(doc) << R"(scene:
+  physics: {}
+  nodes:
+    - node: world
+      type: generated_world
+      seed: 3
+      half: 100
+      trees: 2
+      rocks: 1
+      buildings: 0
+      terrain: dem
+      terrain_file: dem.npy
+)";
+    cvc::app app;
+    LoadResult r = load_file(app, doc.string());
+    ASSERT_TRUE(r.ok) << r.error;
+    std::vector<std::string> warnings;
+    std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+    ASSERT_NE(w, nullptr);
+    EXPECT_EQ(w->generated_world("world")->params.terrain, "dem");
+    const cvc::world::world_spec s = w->world_spec("world");
+    ASSERT_EQ(s.inputs.count(cvc::world::world_input_terrain_file), 1u) << val(app, "world.status");
+    EXPECT_EQ(s.inputs.at(cvc::world::world_input_terrain_file).uri, "dem.npy")
+        << "the name the document gives it, not this host's path";
+    EXPECT_TRUE(s.params.terrain_file.empty());
+    EXPECT_EQ(val(app, "world.spec").find(dir.string()), std::string::npos);
+    ids[i] = w->world_id("world");
+  }
+  EXPECT_EQ(ids[0], ids[1]);
+  fs::remove_all(base);
+}
+
+TEST(AriadneWorldGym, EachEpisodeNamesItsWorldById) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles +
+                          R"(scene:
+  physics: {}
+  world: { source: land, cell: 4 }
+  nodes:
+    - node: land
+      type: generated_world
+      world: land
+      seed: 5
+      half: 100
+      trees: 6
+      rocks: 3
+      buildings: 8
+      body: {}
+)";
+  gym_options o;
+  o.regenerate = true;
+  const fs::path path = write_doc("gym_world_ids", doc);
+  WorldGym gym(path.string(), o);
+  const std::uint64_t big = (std::uint64_t(1) << 62) + 7;
+  const std::string a = gym.reset(11).world;
+  EXPECT_EQ(a.size(), 64u);
+  EXPECT_EQ(a, gym.world().world_id("land"));
+  EXPECT_EQ(val(gym.app(), "gym.world"), a);
+  EXPECT_EQ(val(gym.app(), "scene.world.id"), a) << "the world on's, as a document reads it";
+  gym.step({kNaN}, {kNaN});
+  EXPECT_EQ(gym.observe().world, a);
+  const std::string b = gym.reset(big).world;
+  EXPECT_NE(b, a);
+  EXPECT_EQ(gym.world().generated_world("land")->params.seed, big) << "the seed, exactly";
+  EXPECT_EQ(gym.reset(11).world, a) << "the same seed, the same world";
+  const gym_log &log = gym.log();
+  ASSERT_EQ(log.worlds.size(), 3u);
+  EXPECT_EQ(log.worlds.at(1), a);
+  EXPECT_EQ(log.worlds.at(2), b);
+  const fs::path csv = path.parent_path() / "gym_world_ids.csv";
+  ASSERT_TRUE(gym.save_log(csv.string()));
+  std::ifstream in(csv);
+  std::string header, row;
+  std::getline(in, header);
+  std::getline(in, row);
+  EXPECT_EQ(header.substr(header.rfind(',') + 1), "world");
+  EXPECT_EQ(row.substr(row.rfind(',') + 1), a);
 }

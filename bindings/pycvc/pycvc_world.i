@@ -635,6 +635,7 @@ cvc::geometry data_geometry(const std::shared_ptr<cvc::app> &app, const std::str
 %}
 
 %feature("kwargs") pycvc::generate_world;
+%feature("kwargs") pycvc::find_building_library;
 %newobject pycvc::generate_world;
 %newobject pycvc::generate_world_from_spec;
 %feature("kwargs") pycvc::world_spec;
@@ -699,7 +700,7 @@ public:
     Py_DECREF(layers);
     return d;
   }
-  // The id of the spec it was made from (generate_world_from_spec), else "".
+  // The id of the spec it was made from (generate_world, generate_world_from_spec).
   std::string world_id() const { return world_id_; }
 
   // Only generate_world makes one.
@@ -726,12 +727,56 @@ private:
   double height_min_ = 0.0, height_max_ = 0.0;
 };
 
-// generated_world_params from a dict of its fields (generate_world's `params`).
+// A seed from Python, exactly (docs/roadmap/WORLD_IDENTITY.md F2): an int from 0 to 2^64 - 1, a
+// float that is a whole number there, or its text.
+std::uint64_t seed_from_py(PyObject *value) {
+  if (PyLong_Check(value)) {
+    const unsigned long long v = PyLong_AsUnsignedLongLong(value);
+    if (PyErr_Occurred()) {
+      PyErr_Clear();
+      throw std::invalid_argument("world params: seed is from 0 to 18446744073709551615");
+    }
+    return v;
+  }
+  if (PyUnicode_Check(value))
+    return cvc::world::world_seed_from_text(PyUnicode_AsUTF8(value));
+  const double v = PyFloat_AsDouble(value);
+  if (PyErr_Occurred()) {
+    PyErr_Clear();
+    throw std::invalid_argument("world params: seed is a number");
+  }
+  char text[64];
+  std::snprintf(text, sizeof text, "%.17g", v);
+  return cvc::world::world_seed_from_text(text);
+}
+
+// generated_world_params from a dict of its fields (generate_world's `params`), as a
+// generated_world node takes its document's (WORLD_IDENTITY.md F5): a `preset` (its index or name)
+// first quick-sets the counts, relief and water level, then the fields given win.
 cvc::world::generated_world_params params_from_dict(PyObject *params) {
   cvc::world::generated_world_params p;
   if (params && params != Py_None) {
     if (!PyDict_Check(params))
       throw std::invalid_argument("world params: params is a dict");
+    if (PyObject *preset = PyDict_GetItemString(params, "preset")) {
+      if (PyUnicode_Check(preset)) {
+        const std::string name = PyUnicode_AsUTF8(preset);
+        p.preset = -1;
+        for (int i = 0; i < 5; ++i)
+          if (name == cvc::world::world_preset_name(i))
+            p.preset = i;
+        if (p.preset < 0)
+          throw std::invalid_argument("world params: no preset " + name);
+      } else {
+        const double v = PyFloat_AsDouble(preset);
+        if (PyErr_Occurred()) {
+          PyErr_Clear();
+          throw std::invalid_argument("world params: preset is a number or a name");
+        }
+        p.preset = static_cast<int>(v);
+      }
+      cvc::world::apply_world_preset(p);
+    }
     PyObject *key = nullptr, *value = nullptr;
     Py_ssize_t pos = 0;
     while (PyDict_Next(params, &pos, &key, &value)) {
@@ -751,8 +796,10 @@ cvc::world::generated_world_params params_from_dict(PyObject *params) {
           throw std::invalid_argument("world params: " + k + " is a string");
         return std::string(PyUnicode_AsUTF8(value));
       };
+      if (k == "preset")
+        continue; // first, above
       if (k == "seed")
-        p.seed = static_cast<std::uint64_t>(num());
+        p.seed = seed_from_py(value);
       else if (k == "half" || k == "half_m")
         p.half_m = num();
       else if (k == "trees")
@@ -767,8 +814,6 @@ cvc::world::generated_world_params params_from_dict(PyObject *params) {
         p.amp_m = num();
       else if (k == "water_level" || k == "water_level_m")
         p.water_level_m = num();
-      else if (k == "preset")
-        p.preset = static_cast<int>(num());
       else if (k == "ontology")
         p.ontology = static_cast<int>(num());
       else if (k == "cell_m")
@@ -798,18 +843,21 @@ cvc::world::generated_world_params params_from_dict(PyObject *params) {
 
 // Generate a world. `params` is a dict of generated_world_params' fields, by their names or the
 // generated_world node's world.* keys (seed, half or half_m, trees, rocks, buildings, tree_gen,
-// amp or amp_m, water_level or water_level_m, preset, ontology, cell_m, max_terrain_n, raster_n,
-// terrain, city, terrain_file, edge: "wall", "shore" or "none", theme: a world theme by name, its
-// models from app's catalog); a missing one keeps its default,
-// an unknown one is an error.
+// amp or amp_m, water_level or water_level_m, preset: its index or name, quick-setting the counts
+// and relief first as the node does, ontology, cell_m, max_terrain_n, raster_n, terrain, city,
+// terrain_file, edge: "wall", "shore" or "none", theme: a world theme by name, its models from
+// app's catalog); a missing one keeps its default (the preset's), an unknown one is an error.
 // `building_library` is a buildings.glb (or a directory holding one) of archetypes for the city,
-// read with `app`'s model handlers (so app is then required); "" builds procedural massing. The
-// generators are `app`'s; without an app, the built-ins. Runs without the GIL; a big world takes
-// seconds.
+// read with `app`'s model handlers (so app is then required); "" builds procedural massing
+// (find_building_library gives the one every host finds). The world is its spec's (the params and
+// the library and terrain_file by content): world_id() names it, as the node and the terrain lab
+// would. The generators are `app`'s; without an app, the built-ins. Runs without the GIL; a big
+// world takes seconds.
 generated_world *generate_world(PyObject *params = nullptr,
                                 const std::string &building_library = "",
                                 std::shared_ptr<cvc::app> app = nullptr) {
   const cvc::world::generated_world_params p = params_from_dict(params);
+  std::map<std::string, cvc::world::world_input> inputs;
   std::shared_ptr<const cvc::world::building_library> library;
   if (!building_library.empty()) {
     if (!app)
@@ -819,23 +867,40 @@ generated_world *generate_world(PyObject *params = nullptr,
     struct stat st {};
     if (stat(path.c_str(), &st) == 0 && (st.st_mode & S_IFDIR))
       path += "/buildings.glb";
-    library = std::make_shared<const cvc::world::building_library>(
-        cvc::world::load_building_library(*app, path));
+    const cvc::world::building_library_file L = cvc::world::building_library_at(*app, path);
+    library = L.library;
+    if (!L.empty())
+      inputs[cvc::world::world_input_building_library] = L.input;
   }
   const std::shared_ptr<cvc::app> gen = app ? app : std::make_shared<cvc::app>();
+  // The params as a spec has them (reals at millionths, half_m clamped), its terrain_file by
+  // content: the same world the node makes of the same fields.
+  const cvc::world::world_spec spec = cvc::world::world_spec_of(p, inputs);
+  cvc::world::generated_world_params made = cvc::world::world_params_of(spec);
+  made.terrain_file = p.terrain_file;
   std::unique_ptr<cvc::world::generated_world> w;
   std::string error;
   Py_BEGIN_ALLOW_THREADS;
   try {
     w = std::make_unique<cvc::world::generated_world>(
-        cvc::world::generate_world(*gen, p, library.get()));
+        cvc::world::generate_world(*gen, made, library && !library->empty() ? library.get()
+                                                                              : nullptr));
   } catch (const std::exception &e) {
     error = e.what();
   }
   Py_END_ALLOW_THREADS;
   if (!w)
     throw std::invalid_argument("generate_world: " + error);
-  return new generated_world(*w);
+  return new generated_world(*w, cvc::world::world_id(spec));
+}
+
+// The building library every host finds (WORLD_IDENTITY.md F4, world::building_library_search):
+// `given` (a path) when it holds buildings, else $CVC_NAV_BUNDLE's, else the wasm mount's; read
+// with `app`'s model handlers. "" when none holds any (procedural buildings).
+std::string find_building_library(std::shared_ptr<cvc::app> app, const std::string &given = "") {
+  if (!app)
+    throw std::invalid_argument("find_building_library: pass app= (its model handlers read it)");
+  return cvc::world::find_building_library(*app, given).path;
 }
 
 // ── a world's identity (docs/roadmap/WORLD_IDENTITY.md) ──
