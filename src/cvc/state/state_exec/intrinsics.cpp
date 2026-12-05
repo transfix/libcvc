@@ -10,19 +10,24 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cvc/core/app.h> // spawn-isolated's fallback note (app::log)
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h> // async calls' futures, for await/await-all
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/data_job.h>
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/detail/priority.h>
+#include <cvc/state/state_exec/detail/spawn_targets.h>
+#include <cvc/state/state_exec/exec_router.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/parser.h> // detail::read_number_text, for state-incr
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_json.h>
+#include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -867,36 +872,39 @@ value_t intrinsic_state_unwatch(intrinsics_context *ctx, std::span<const value_t
 // Scheduler intrinsics
 // ---------------------------------------------------------------------------
 
-value_t intrinsic_spawn(intrinsics_context *ctx, std::span<const value_t> args) {
-  expect_min(args, 1, "spawn");
-  require_sched(ctx, "spawn");
-  auto &script = as_string(args[0], "spawn");
+// A spawned child's options from its parent's call (`who` names the intrinsic): its name and
+// priority (args[1], args[2]), and as the parent gives them, its uid, owner, owner root, parent,
+// clamped priority and floor (design 7.2). `share_account`: the parent's frame account too (spawn);
+// a spawn-isolated child has its own (S3-Q4). `clamped` says whether the priority was clamped,
+// which the caller counts (note_priority_clamped) once the spawn goes ahead.
+execute_options child_options(intrinsics_context *ctx, std::span<const value_t> args,
+                              const char *who, bool share_account, bool &clamped) {
   execute_options opts;
   if (args.size() > 1)
-    opts.name = as_string(args[1], "spawn");
+    opts.name = as_string(args[1], who);
   if (args.size() > 2)
-    opts.priority = static_cast<int>(as_int(args[2], "spawn"));
+    opts.priority = static_cast<int>(as_int(args[2], who));
   opts.uid = ctx->uid;
   // A child keeps its parent's owner (design 7.2; td 5 item 6), so a host's kill_owner reaps it.
   const process_ptr &running = ctx->sched->current_process();
   if (running) {
     opts.owner = running->owner;
     opts.owner_root = running->owner_root;
-    opts.account = running->account; // and its frame budget (an Ariadne mount's)
+    if (share_account)
+      opts.account = running->account; // and its frame budget (an Ariadne mount's)
   } else if (ctx->proc) {
     opts.owner = ctx->proc->owner;
     opts.owner_root = ctx->proc->owner_root;
-    opts.account = ctx->proc->account;
+    if (share_account)
+      opts.account = ctx->proc->account;
   }
   // Its parent, and its priority and floor (design 7.2). A host's spawn, with no process
   // stepping, is unchecked, as a host's calls are.
   opts.parent_pid = ctx->sched->current_pid();
+  clamped = false;
   if (running) {
     const scheduling_policy policy = ctx->sched->policy();
-    bool clamped = false;
     opts.priority = detail::clamp_spawn_priority(*running, opts.priority, policy, &clamped);
-    if (clamped)
-      ctx->sched->note_priority_clamped();
     // The child's floor is the parent's, or its granted priority when better, and a host's only
     // when the parent's is (a host's floor binds the child too). It is given when the parent's is
     // a host's, and else only where it differs from the granted priority under a priority policy,
@@ -909,6 +917,17 @@ value_t intrinsic_spawn(intrinsics_context *ctx, std::span<const value_t> args) 
       opts.priority_floor_explicit = running->priority_floor_explicit;
     }
   }
+  return opts;
+}
+
+value_t intrinsic_spawn(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_min(args, 1, "spawn");
+  require_sched(ctx, "spawn");
+  auto &script = as_string(args[0], "spawn");
+  bool clamped = false;
+  execute_options opts = child_options(ctx, args, "spawn", /*share_account=*/true, clamped);
+  if (clamped)
+    ctx->sched->note_priority_clamped();
   // The host's spawn context (td 4.15) gives the child an environment and a context of its own,
   // which the child's process keeps alive. Without one the child gets the bare builtins.
   std::function<void(int)> spawned;
@@ -923,6 +942,143 @@ value_t intrinsic_spawn(intrinsics_context *ctx, std::span<const value_t> args) 
   if (spawned && pid >= 0)
     spawned(pid);
   return value_t(static_cast<int64_t>(pid));
+}
+
+namespace {
+
+// spawn-isolated's copy of `args` (S3-Q4): make_copy_job's isolating copy, which drops the inner
+// job as its result is taken. The copy job keeps every node it made in its memo until it goes,
+// and the child is posted from `then`, while the job that ran it is still alive: a movable
+// child's walk at its target (S3-Q15) would count the memo as an owner outside the child.
+class isolated_args_job final : public data_job {
+public:
+  explicit isolated_args_job(value_t v)
+      : inner_(make_copy_job(std::move(v), copy_mode::isolate, "spawn-isolated")) {}
+
+  bool step(std::size_t budget) override {
+    inner_->bind(ctx_);
+    const bool done = inner_->step(budget);
+    nodes_ = inner_->nodes();
+    return done;
+  }
+  value_t result() override {
+    value_t copy = inner_->result();
+    inner_.reset(); // its memo's owners of the copy go now, before `then` posts it
+    return copy;
+  }
+  void own_inputs() override {
+    if (inner_)
+      inner_->own_inputs();
+  }
+  void release_inputs(detail::release_backlog &backlog) noexcept override {
+    if (inner_)
+      inner_->release_inputs(backlog);
+  }
+  void held_values(const std::function<void(const value_t &)> &visit) const override {
+    if (inner_)
+      inner_->held_values(visit);
+  }
+  std::size_t held_bytes() const override {
+    return sizeof(*this) + (inner_ ? inner_->held_bytes() : 0);
+  }
+
+private:
+  std::unique_ptr<data_job> inner_;
+};
+
+// Log once per scheduler that spawn-isolated's children run in it (S3-Q4), as exec_group's notes
+// are logged: through the app (level 2, interruption held off), else stderr.
+void note_isolated_fallback(scheduler_base &sched, const std::string &owner) {
+  if (!sched.first_isolated_fallback())
+    return;
+  const std::string text =
+      "spawn-isolated: no spawn set for " +
+      (owner.empty() ? std::string("an unowned caller") : "owner '" + owner + "'") +
+      (sched.app_router() ? std::string() : std::string(" (a scheduler outside the routing)")) +
+      ": its children run in the caller's scheduler, isolated but never moved (logged once per "
+      "scheduler)";
+  try {
+    if (exec_router *router = sched.app_router(); router && router->app()) {
+      boost::this_thread::disable_interruption hold;
+      router->app()->log(2, text);
+    } else {
+      std::cerr << text << '\n';
+    }
+  } catch (...) {
+  }
+}
+
+// The base of the env spawn-isolated's fallback makes when the spawn context gives none (R3a F2):
+// in a scheduler of an app's routing, the app's frozen builtins, which its groups extend and a
+// spawn set's place() binds `args` over; else a frozen default environment of its own, as a bare
+// scheduler's base is.
+environment_ptr isolated_args_base(scheduler_base &sched) {
+  if (exec_router *router = sched.app_router(); router && router->app())
+    return frozen_builtins(*router->app());
+  environment_ptr base = builtins::make_default_environment();
+  base->frozen = true;
+  return base;
+}
+
+// spawn-isolated without a spawn set for the caller's owner (S3-Q4): the child runs in the
+// caller's own scheduler, with the same copy of `args` and a fresh env as a set's child: its
+// context from the caller's spawn context, else make_spawn_context()'s default (a set's children
+// get that too, so the two give the same results, SI-1). Its account is its own, and it never
+// moves (no rebind, whatever spawn_setup::movable says).
+int spawn_isolated_here(intrinsics_context *ctx, const std::string &script, execute_options opts,
+                        std::optional<value_t> args) {
+  note_isolated_fallback(ctx->sched->resolved(), opts.owner);
+  spawn_setup s = ctx->spawn_context ? ctx->spawn_context(*ctx) : make_spawn_context()(*ctx);
+  opts.env = std::move(s.env);
+  opts.keep_alive = std::move(s.context);
+  opts.root_path = ctx->root_path;
+  if (args) {
+    // A spawn context may give no env (a plain spawn's child then runs over its scheduler's
+    // base): `args` needs one, over the builtins plain spawn would give.
+    if (!opts.env)
+      opts.env = environment::extend(isolated_args_base(ctx->sched->resolved()));
+    opts.env->set("args", std::move(*args));
+  }
+  const int pid = ctx->sched->execute(script, opts);
+  if (s.spawned && pid >= 0)
+    s.spawned(pid);
+  return pid;
+}
+
+} // namespace
+
+// (spawn-isolated script [name] [priority] [args]) (td 4.13, 4.15; S3-Q4): a child as spawn makes
+// one, with an account of its own and `args` (when given) bound as `args` in a fresh env, copied
+// as state-data-set copies (the caller's data work: a closure at any depth raises before anything
+// is drawn or posted, IS-4). With a spawn set for the caller's owner the set places it in one of
+// its groups; without one it runs here. The pid comes back at once, or when the copy ends.
+value_t intrinsic_spawn_isolated(intrinsics_context *ctx, call_args args) {
+  expect_min(args, 1, "spawn-isolated");
+  if (args.size() > 4)
+    throw std::runtime_error("spawn-isolated: expected at most 4 argument(s), got " +
+                             std::to_string(args.size()));
+  require_sched(ctx, "spawn-isolated");
+  const std::string &script = as_string(args[0], "spawn-isolated");
+  bool clamped = false;
+  execute_options opts =
+      child_options(ctx, args, "spawn-isolated", /*share_account=*/false, clamped);
+  auto place = [ctx, script = script, opts = std::move(opts),
+                clamped](std::optional<value_t> copied) mutable -> value_t {
+    if (clamped)
+      ctx->sched->note_priority_clamped();
+    exec_router *const router = ctx->sched->app_router();
+    if (router && !opts.owner.empty())
+      if (const std::shared_ptr<detail::spawn_targets> set = router->spawn_targets_of(opts.owner))
+        return value_t(static_cast<int64_t>(set->place(
+            detail::spawn_request{std::move(script), std::move(opts), std::move(copied), ctx})));
+    return value_t(
+        static_cast<int64_t>(spawn_isolated_here(ctx, script, std::move(opts), std::move(copied))));
+  };
+  if (args.size() < 4)
+    return place(std::nullopt);
+  return run_data_job(
+      args.context(), std::make_unique<isolated_args_job>(args[3]),
+      [place = std::move(place)](value_t copy) mutable { return place(std::move(copy)); });
 }
 
 value_t intrinsic_fork(intrinsics_context *ctx, std::span<const value_t> args) {
@@ -1015,10 +1171,12 @@ void park_await(intrinsics_context *ctx, exec_context *ectx, int pid, const std:
 // awaiting it from another one raises, before anything reads, parks on or waits for the call. An
 // inline future (no owner) was settled before it returned: a plain value any scheduler may read.
 // Owners are compared by serial, not address: a host can keep a future after its scheduler is
-// gone, and a later scheduler can sit at the freed address (R1-mid C-m13).
+// gone, and a later scheduler can sit at the freed address (R1-mid C-m13). A movable process's
+// sched is its forwarder, whose serial is its own: the group's scheduler holding it now is
+// resolved()'s (S3-Q5).
 void check_future_owner(const intrinsics_context *ctx, const detail::awaitable &call) {
   const std::uint64_t owner = call.owner_serial();
-  if (owner != 0 && owner != ctx->sched->serial())
+  if (owner != 0 && owner != ctx->sched->resolved().serial())
     throw dsl_error("RuntimeError", kForeignFutureError, "async");
 }
 
@@ -1209,13 +1367,59 @@ static void append_budget_usage(std::vector<std::pair<std::string, value_t>> &en
   entries.emplace_back("async_cpu_time", value_t(info.async_cpu_time));
 }
 
+namespace {
+// A waiting_on text as the program reads it: a lock key as it would write it (gap G-17).
+std::string shown_waiting_on(const intrinsics_context *ctx, std::string on) {
+  const std::string_view lock_prefix = "lock /";
+  if (on.rfind(lock_prefix, 0) == 0)
+    on = "lock " + detail::lock_home::show(on.substr(lock_prefix.size()), ctx->root_path);
+  return on;
+}
+
+// inspect of a pid the caller's scheduler lacks (S3-Q4, SI-3): for an owned caller, a process of
+// its owner in another group as that group last published it (exec_router::info; a spawn-isolated
+// child placed in a spawn group), else an ended child of its owner's spawn set (the set's ring,
+// status only); with the fields a published row has. Nil otherwise, and for an unowned caller, as
+// before.
+value_t inspect_elsewhere(const intrinsics_context *ctx, int pid) {
+  const std::string owner = acting_owner(ctx);
+  exec_router *const router = owner.empty() ? nullptr : ctx->sched->app_router();
+  if (!router)
+    return nil_value();
+  std::optional<published_process> row = router->info(pid);
+  if (!row || row->owner != owner) {
+    row.reset();
+    if (const std::shared_ptr<detail::spawn_targets> set = router->spawn_targets_of(owner))
+      row = set->ended(pid);
+    if (!row || row->owner != owner)
+      return nil_value();
+  }
+  std::vector<std::pair<std::string, value_t>> entries;
+  entries.emplace_back("pid", value_t(static_cast<int64_t>(row->pid)));
+  entries.emplace_back("name", value_t(row->name));
+  entries.emplace_back("status", value_t(std::string(to_string(row->status))));
+  entries.emplace_back("priority", value_t(static_cast<int64_t>(row->base_priority)));
+  entries.emplace_back("uid", value_t(row->uid));
+  entries.emplace_back("scope", value_t(row->scope));
+  entries.emplace_back("steps", value_t(static_cast<int64_t>(row->steps)));
+  entries.emplace_back("parent_pid", value_t(static_cast<int64_t>(row->parent_pid)));
+  entries.emplace_back("locks_held", value_t(static_cast<int64_t>(row->locks_held.size())));
+  entries.emplace_back("effective_priority",
+                       value_t(static_cast<int64_t>(row->effective_priority)));
+  entries.emplace_back("priority_floor", value_t(static_cast<int64_t>(row->floor)));
+  if (!row->waits_on.empty())
+    entries.emplace_back("waiting_on", value_t(shown_waiting_on(ctx, std::move(row->waits_on))));
+  return make_dict(std::move(entries));
+}
+} // namespace
+
 value_t intrinsic_inspect(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 1, "inspect");
   require_sched(ctx, "inspect");
   int pid = static_cast<int>(as_int(args[0], "inspect"));
   auto info = ctx->sched->get_process_info(pid);
   if (!info)
-    return nil_value();
+    return inspect_elsewhere(ctx, pid);
   // The owner rule (S2-Q8): another owner's process is unknown to an owned caller.
   if (const std::string owner = acting_owner(ctx); !owner.empty() && info->owner != owner)
     return nil_value();
@@ -1250,14 +1454,8 @@ value_t intrinsic_inspect(intrinsics_context *ctx, std::span<const value_t> args
   entries.emplace_back("effective_priority",
                        value_t(static_cast<int64_t>(info->effective_priority)));
   entries.emplace_back("priority_floor", value_t(static_cast<int64_t>(info->priority_floor)));
-  if (info->waiting_on) {
-    // A lock key as this program would write it (gap G-17).
-    const std::string_view lock_prefix = "lock /";
-    std::string on = *info->waiting_on;
-    if (on.rfind(lock_prefix, 0) == 0)
-      on = "lock " + detail::lock_home::show(on.substr(lock_prefix.size()), ctx->root_path);
-    entries.emplace_back("waiting_on", value_t(std::move(on)));
-  }
+  if (info->waiting_on)
+    entries.emplace_back("waiting_on", value_t(shown_waiting_on(ctx, *info->waiting_on)));
   return make_dict(std::move(entries));
 }
 
@@ -1670,6 +1868,7 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
 
   // Scheduler
   reg("spawn", intrinsic_spawn);
+  reg("spawn-isolated", intrinsic_spawn_isolated);
   reg("fork", intrinsic_fork);
   reg("self-pid", intrinsic_self_pid);
   reg("self-uid", intrinsic_self_uid);
@@ -1723,12 +1922,27 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
 std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
     environment_ptr base,
     std::function<void(const environment_ptr &, intrinsics_context &)> after_register) {
-  if (!base)
+  return make_spawn_context(std::move(base), std::move(after_register), spawn_flags{});
+}
+
+std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
+    environment_ptr base,
+    std::function<void(const environment_ptr &, intrinsics_context &)> after_register,
+    spawn_flags flags) {
+  // Its own default base is frozen once built (S3-Q4): only its construction writes it, and
+  // freezing changes set and set_existing, not lookups. Its children are movable over that base
+  // with no hook (MV-1), or when the host promises it (S3-Q5).
+  const bool movable = flags.movable || (!base && !after_register);
+  if (!base) {
     base = builtins::make_default_environment();
-  return [base = std::move(base),
-          after_register = std::move(after_register)](const intrinsics_context &parent) {
+    base->frozen = true;
+  }
+  return [base = std::move(base), after_register = std::move(after_register),
+          movable](const intrinsics_context &parent) {
     auto child = std::make_shared<intrinsics_context>();
-    child->sched = parent.sched;
+    // The scheduler running the parent, never a movable parent's forwarder (SI-5): a plain spawn's
+    // child stays in the parent's group when the parent moves on or is reaped.
+    child->sched = parent.sched ? &parent.sched->resolved() : nullptr;
     child->host = parent.host; // the same group's async host (td 4.15)
     child->root = parent.root;
     child->root_pins = parent.root_pins;
@@ -1749,7 +1963,7 @@ std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
     register_intrinsics(env, child.get());
     if (after_register)
       after_register(env, *child);
-    return spawn_setup{env, child};
+    return spawn_setup{env, child, {}, movable};
   };
 }
 

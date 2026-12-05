@@ -7,16 +7,19 @@ pump per frame, isolated documents, providers and posts on the caller's group, t
 own host, the teardown reap, the subscriber audit). Stage S, runs of several steps a pick, is built
 (`perf/threaded-ss`). Stage 2 ships in three parts (`threaded-impl/S2.md`, S2-Q1): S2a, the
 continuous pool (attached groups pumped whenever they have work, the split kernel pools and the
-long-step monitor), is built in `perf/threaded-s2a`; S2b, the router and process control across
-groups (channel homes, one ordered ingress, the pid directory, published info, the owner rule and
-`pool.kill_owner`), is built in `perf/threaded-s2b`; S2c (priority across groups, merged `ps` and
+long-step monitor), is on master (transfix/libcvc#1404); S2b, the router and process control
+across groups (channel homes, one ordered ingress, the pid directory, published info, the owner
+rule and `pool.kill_owner`), is on master (#1524); S2c (priority across groups, merged `ps` and
 `inspect`, the weights, the coordinator) is not. Section 9.2 records the S2 decisions. Stage 3
 ships in four parts (`threaded-impl/S3.md`, S3-Q1, which records its decisions S3-Q1 to S3-Q16):
 S3a, the move core (the isolation walk, a live process's detach and its insert at its pid's place,
-posted processes, the `move` control and the owner gate), is built in `perf/threaded-s3a`, and
+posted processes, the `move` control and the owner gate), is on master (transfix/libcvc#1679), and
 4.3's debug enforcement, 4.7's moves, 4.15's move and 4.17's Stage 3 rows describe it as built,
-naming functions; S3d, Ariadne's parallel actions, is built in `perf/threaded-s3d`; S3b (isolated
-spawns) and S3c (the pool's moves and lock holders' moves) are not, nor are Stages 4 and M.
+naming functions; S3d, Ariadne's parallel actions, is on master (#1671); S3b, isolated spawns
+(spawn sets, `spawn-isolated`, movable processes, `pool.kill_owner`'s owner gate, Ariadne's and
+pycvc's spawn sets), is built in `perf/threaded-s3b`, and 4.2's spawn-group row, 4.5's
+`kill_owner`, 4.12's spawn sets and 4.15's `spawn-isolated` describe it as built; S3c (the pool's
+moves and lock holders' moves) is not, nor are Stages 4 and M.
 Tracked in the
 `state-exec-perf` workstream, as its third track. The first two are the benchmark suite
 (transfix/libcvc#834) and the single-thread optimizations (branches `perf/sched`, `perf/async` and
@@ -693,7 +696,7 @@ like `exec_scheduler()`, 4.12):
 | An `ExecPool` group | `pycvc.ExecPool` (Stage 1a): one per pooled `Exec`, owned by it | `any` |
 | A document group | an Ariadne `Runtime` whose document `ariadne.exec.isolate_documents` isolates (Stage 1b, 4.12), registered as a frame group | `host` when the document's env holds a `host_only` native or its host declared a thread-affine prefix at, above or under its prefix (4.8); else `any` |
 | A job group | `exec_coordinator::submit_local` with a pool attached (Stage 2, S2c) | `any` |
-| A spawn group | the pool, for `spawn-isolated` children (Stage 3); up to `threads` per owner, made lazily | `any` |
+| A spawn group | a host's spawn set (`cvc::spawn_set`, `inc/cvc/core/spawn_set.h`; Stage 3, built in S3b, S3-Q3; 4.12), where its owner's `spawn-isolated` children run: all its groups made at once when the host opts in (Ariadne's `ariadne.exec.spawn_groups: k` for an isolated `any` document, pycvc's `ExecPool(spawn_groups=k)` per pooled `Exec`, a C++ embedder's own set; `groups` 0 is the pool's threads, at least 1), each named `<owner>.spawn.<i>`, with the owner's tag, no prefix and `island` false (4.6), driven as the host drives its own groups (`frame`, `listed` or `attached`), and destroyed by the set; the pool owns none | `any` |
 | An action group | an Ariadne `Runtime` whose isolated `any` document has `ariadne.exec.parallel_actions: k` (Stage 3, built in S3d; 4.12): k of them, made beside the document group in `ensure_placement` and retired with it, each with the Runtime's owner, no prefix and `island` false (4.6), registered as a frame group | `any` |
 
 **What a group shares with other groups.** Only frozen or immutable data:
@@ -893,12 +896,22 @@ owner's check, 4.1, and S3a the walk's):
 - every move's detach walks the process first (4.15), with verification on or not; a walk that
   finds fewer owners than references aborts under verification;
 - a spawn entry's movable child is walked as the target creates it (S3-Q15), and one that is not
-  isolated prints the walk's message and aborts. Nothing posts a spawn entry until S3b; a process
-  a host makes movable through `execute` is not walked there;
+  isolated prints the walk's message and aborts. S3b's spawn sets post the spawn entries (4.15); a
+  process a host makes movable through `execute` is not walked there;
+- the verify pump hook (built in S3b, S3b.3; S3-Q15; `exec_group::pump`): while the group's
+  scheduler verifies (`verifies_pump_owner()`: a debug build, or `CVC_EXEC_VERIFY`) or in a TSan
+  build, every 1000th pump walks each movable process of the group on its own (`counts` mode, no
+  census), between steps under the token (`async_scheduler::movable_processes`, S3b's one edit to
+  `async_scheduler.*`). The walk itself aborts on an impossible count under verification (fewer
+  owners than references, above). Any other refusal is counted and the first one logged through
+  the app, never asserted: two processes of one group may share a value legitimately (a
+  broadcast's envelope, a value a host gave both, a fork's frames). In a TSan build the hook's use
+  is TSan itself, whose reads race any thread that touches a movable process's values from
+  another group. Off, it costs one test of a bool per pump. `detail::verify_walk_counts(group)`
+  reads its counts, for tests (`Groups.S3bI_TheVerifyHookWalksMovableProcesses`);
 - deferred (S3-Q15): tagging every compound value posted across a boundary with its source group,
-  so that a second posting of the same object asserts. The TSan legs' walk of each movable process
-  on its own every 1000th pump of its group comes with S3b's pump hook. A whole group is never
-  walked: it is `shared` by design (host holders, `keep_alive`, broadcast envelopes).
+  so that a second posting of the same object asserts. A whole group is never walked: it is
+  `shared` by design (host holders, `keep_alive`, broadcast envelopes).
 
 ### 4.4 Scheduling and balancing
 
@@ -1305,9 +1318,11 @@ context).
 - **Not in S2b:** `set-priority` and `get-priority` across groups (checked against the published
   row on the caller's side and again at the target, with a caller-identity control kind:
   [`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 7.5), and `ps` and `inspect` merging the
-  owner's rows from other groups' published rows, are S2c's. Until then a program's `ps` and
-  `inspect` see its own group only. `send-signal` gets no intrinsic (S2-Q8): hosts keep
-  `post_control`'s `signal`.
+  owner's rows from other groups' published rows, are S2c's. Until then a program's `ps` sees its
+  own group only, and so did `inspect` until S3b: since S3b (S3-Q4) an owned caller's `inspect` of
+  a pid its table lacks gives the row another group published for a process of its owner, or an
+  ended child's row from its owner's spawn set (4.15). `send-signal` gets no intrinsic (S2-Q8):
+  hosts keep `post_control`'s `signal`.
 - So documents stop seeing and killing each other's processes, in group 0 as in groups of their
   own. Within one document nothing is lost (Q5).
 
@@ -1369,11 +1384,38 @@ the exit error (the pool's "internal error", 4.17). S2b built the pool's half,
 - It had no in-tree caller before Stage 3 (S2.md section 0, row 29). Ariadne calls it before
   freeing the action contexts that intrinsics point at (`ictx.document`, `ictx.channels`, which
   `Runtime::Impl::make_action_context` points at the Runtime's document scope and channel policy),
-  when action groups (S3d, 4.12) or, from S3b, spawn groups hold the document's processes: without
-  the acknowledgement, a process in another group could still run against a freed context.
-  Without them a document's processes all run in its own group or in group 0, and its own group
-  is simply destroyed (section 4.2), after the Runtime's own kills and reaps (4.17, "Teardown of an
-  Ariadne Runtime").
+  when action groups (S3d, 4.12) or a spawn set (S3b, 4.12) hold the document's processes: in
+  `~Impl`, and with a spawn set in `move_out` too. Without the acknowledgement, a process in
+  another group could still run against a freed context. Without them a document's processes all
+  run in its own group or in group 0, and its own group is simply destroyed (section 4.2), after
+  the Runtime's own kills and reaps (4.17, "Teardown of an Ariadne Runtime").
+- **The owner's gate** (built in S3b, S3b.4, `core: kill_owner closes the owner's gate`; S3-Q10).
+  A spawn entry or an adopt of the owner in flight between groups is in no group's table, so the
+  rounds alone could miss it. The call closes `owner`'s gate (`exec_router::owner_gate`, 4.15)
+  for its whole length and reopens it on every way out, a throw included; two calls for one owner
+  nest (the gate reopens with the last). In order:
+  1. **Refused before the close** (C-m5): the check inside a target's own pump runs on a
+     `groups_of(owner)` read before the gate is closed, so a refused call never closes the gate
+     and refuses no spawn or move of the owner meanwhile; it runs again on the read after the
+     close, for a group listed since (a spawn's target).
+  2. The gate closed, then `groups_of(owner)` read: a child that a spawn entry made before the
+     close is listed, since its poster wrote the directory before it posted.
+  3. The commands and the wait, as above.
+  4. **The drain**: until nothing the gate counts is in flight, even with no group listed (a spawn
+     in flight may be the owner's only process). Each round reads `groups_of(owner)` again, since
+     a spawn's poster enters the gate before it writes the directory, and drains here each group
+     this thread may drain (as above); every entry applied meanwhile is refused (a spawn) or
+     killed (an adopt) where it lands. The wait backs off from 1 ms to 50 ms, servicing this
+     thread's host queue, and never spins.
+  5. **The bound**: once the in-flight count has not fallen for 10 s (a target no thread drives, a
+     poster that entered the gate and never posted) the call logs it through the app at level 1,
+     naming the count, and returns normally, with the gate open again: what is still in flight
+     may then make or adopt a process. Otherwise no child is made, and no process adopted, after
+     it returns (KO-4). A fallback spawn runs in its caller's own scheduler, inside its step, so it
+     has no window.
+
+  Ariadne calls it with its action groups or its spawn set (above); a spawn set's own teardown does
+  not (S3b.0b, 4.12), so a host that needs every process of its owner gone calls it first.
 
 ### 4.6 Messaging between groups
 
@@ -1429,8 +1471,8 @@ for it).
   (`has_prefix` true) but never makes a home (`home_of` never names it). So it homes no key itself,
   a key no prefix covers is homed at group 0 (a `/`-global key reaches group 0 and its waiters
   there), it turns the router on while it is registered, and its teardown forwards what it holds
-  to the keys' homes, as a group with a prefix does. Ariadne's action groups set it (4.12), and
-  Stage 3's spawn groups will. With a prefix the option is ignored (RT-3).
+  to the keys' homes, as a group with a prefix does. Ariadne's action groups set it (4.12), and so
+  do S3b's spawn groups (4.15). With a prefix the option is ignored (RT-3).
 - **When the router is on** (`exec_router::active()`, two atomic loads): while a group other than
   group 0 has a registered prefix (a group that is not an island counts), or a remote-waiter record
   (below) exists at some home. Group 0's `""` alone never turns it on. Off, no scheduler consults it
@@ -2522,8 +2564,8 @@ class exec_pool {
   bool post_control(int pid, control_cmd cmd); // to its group; false: no such pid, a closed group
   void kill_owner(const std::string &owner); // returns once every group applied it
   std::optional<published_process> info(int pid); // its group's last published row
-  // Stage 3
-  int spawn_isolated(const std::string &script, execute_options, value_t args);
+  // Stage 3 (S3c, not built; S3b closes kill_owner's owner gate, 4.5). This text's
+  // spawn_isolated is spawn_set::spawn (S3-Q3, below): the pool still owns no group.
   bool move(int pid, exec_group &to);       // false when the process is not movable
 };
 // (A pool's worker pumps are its stats().worker_pumps; no process-wide total is kept.)
@@ -2555,10 +2597,79 @@ thread, unless said:
 - `kill_owner(owner)`: every process of `owner` in every group of the app, group 0 included,
   killed, returning once each group has applied it: the groups this thread may pump drained inline,
   the rest waited for while this thread services its host queue (4.5). Not from inside a pump, a
-  host body or a callback of the pool (`std::logic_error`).
+  host body or a callback of the pool (`std::logic_error`). Since S3b it closes the owner's gate
+  for its length and waits until no spawn entry or adopt of the owner is in flight, at most 10 s
+  without progress (4.5).
 - `info(pid)`: the row its group last published (`published_process`, S2-Q9; td said
   `std::optional<process_info>`, which carries a `value_t`), `nullopt` for a pid not in the
   directory or not published since its creation (its group publishes at its next run loop's end).
+
+**Spawn sets** (`inc/cvc/core/spawn_set.h`, `src/cvc/core/spawn_set.cpp`; built in S3b, S3b.1
+`core: spawn sets`, with S3b.0a-S3b.0d; S3-Q3). The groups an owner's `spawn-isolated` children
+run in (4.15) belong to a host, not to the pool:
+
+```cpp
+class spawn_set {                           // namespace cvc
+ public:
+  enum class drive { frame, listed, attached };
+  struct options {
+    int groups = 0;                         // made now; 0: the pool's threads, at least 1
+    drive how = drive::frame;
+    // The child's context, made on the view (the target group's sched, host and tracker): when
+    // set; else the parent's spawn_context on the view; else make_spawn_context()'s default.
+    std::function<spawn_setup(const intrinsics_context &view)> context;
+    std::shared_ptr<const void> host_family; // S3b.0c: each group's options::host_family (4.9)
+  };
+  spawn_set(cvc::app &, std::string owner, options); // the host thread; registers under owner
+  ~spawn_set();                             // the host thread, outside a pump of its groups
+  void retire();                            // S3b.0d: the teardown's steps 1-4 now
+  int spawn(const std::string &script, execute_options, value_t args); // the host's own child
+  std::vector<exec_group *> groups() const; // creation order, for a listed host's pump_all
+  void service();                           // an attached host's thread: one pass
+  std::optional<published_process> ended(int pid) const; // the last 1024 ended children
+  const std::string &owner() const noexcept;
+  bool closed() const noexcept;             // its teardown began
+};
+```
+
+- **Made when the host opts in,** with all its groups at once (S3-Q3: a group can't be made inside
+  a step, and lazy growth would pack a burst of spawns onto the first group): `groups` `exec_group`s
+  named `<owner>.spawn.<i>`, with the owner's tag, `any` affinity, no channel prefix, `island`
+  false (4.6) and `options::spawn_peers`, every group's handle, immutable once all are made (for
+  S3c's forced moves). The set registers under its owner in the app's router
+  (`exec_router::register_spawn_targets`, as a `detail::spawn_targets`, so `exec_router.h` names no
+  core class), which is how the intrinsic finds it. A second set for one owner throws
+  `std::logic_error`, and owner `""` `std::invalid_argument`. The set keeps its owner's gate (4.5).
+  The hosts: Ariadne's `ariadne.exec.spawn_groups: k` (below), pycvc's `ExecPool(spawn_groups=k)`
+  (below), and a C++ embedder that constructs one ([`docs/APP_API.md`](APP_API.md)).
+- **Driven as the host drives its own groups,** so `host_proxied` bodies and deferred callbacks run
+  on the host's thread (4.9): `frame` registers each group as a frame group (`exec_pump_frame`
+  pumps it); `listed` leaves them to the host's own `pump_all` list (`groups()`); `attached`
+  attaches them on the constructing thread, which services them (`service()`, or its own
+  `pump_host` and `wait_for_work`). At threads 0 and in builds without threads every group is
+  pumped on the host thread: `spawn-isolated` keeps its semantics (a copy of `args`, a fresh env,
+  its own group) with no parallelism (SI-4). An idle group costs one check per pump.
+- **`spawn(script, opts, args)`**, the design's host call: a child of the set's owner placed as
+  the intrinsic places one (4.15), on a fresh context over the app's root chrooted at
+  `opts.root_path`, with `args` (nil: none) copied as the intrinsic copies them.
+- **The ended ring.** Each child's `on_end` records its row (pid, status, name, owner, uid, scope,
+  parent, priority and floor, steps, run seconds) in a ring of the last 1024 ended children, which
+  `ended(pid)` reads (`inspect` of an ended child, 4.15). The hooks hold only the ring, never the
+  set or a group: they run on the thread that ends or refuses the child, possibly in a group's
+  destructor after its host is gone, or after the set is gone.
+- **Teardown** (`~spawn_set`, on the host thread, outside a pump of its groups): (1) close the set,
+  so new spawns raise `RuntimeError`; (2) wait for the placements in flight, counted under the
+  set's mutex; (3) unregister it from the router; (4) reset its frame handles or detach its
+  attached groups; (5) destroy its groups, last made first, each teardown killing and reaping its
+  processes and refusing its queued spawn entries (`placed(pid, false)`, the gate left). So every
+  child of the set is gone when it returns, and `~app`'s assertion holds as long as the host
+  destroys its set first. It kills only its own groups' processes, never `pool.kill_owner` (S3b.0b,
+  the lead's departure from S3-Q3's step 4: a moved Ariadne document's retired set, destroyed at a
+  later drain, would otherwise kill the document's processes in its new placement); a host that
+  needs every process of its owner gone calls `pool.kill_owner` itself first, as Ariadne's `~Impl`
+  does. `retire()` (S3b.0d) runs steps (1)-(4) now and leaves (5) to the destructor, so a host
+  that moves its owner (Ariadne's `move_out`) makes a new set for the owner at once and destroys
+  the old one once its groups' kernels have ended; it is idempotent.
 
 **Continuous mode** (S2a; 4.4, 4.9; S2-Q4, S2-Q5). A C++ host attaches its groups and drives them
 from its own thread:
@@ -2668,8 +2779,11 @@ from its own thread:
   `post_message` returning `bool`; and `control_as`, the owner rule (4.5), which `scheduler_base`
   declares with the local half as its default, and the async scheduler extends with the
   directory's;
-- (Stage 3) `adopt(process_ptr)`: like `restore`, keeping the pid and the process's state, its lock
-  holds included;
+- (Stage 3, S3a) `post_process` (a spawn entry or an adopt, the ingress's fourth kind of entry),
+  `live_processes()`, `can_move` and its single checks, the `move` control and `move_counters()`;
+  the adopt is private, applied in the target's drain, keeping the pid and the process's state
+  (4.15; this text's `adopt(process_ptr)`, like `restore`, was the design's). (S3b)
+  `movable_processes(out)`, for the verify pump hook (4.3);
 - a lock port for `wake` and `relevel` posts, with its own mutex, queue and pending flag and
   sharing the scheduler's wakeup, applied in `drain` (4.19; built by the locks track's L3).
 
@@ -2961,8 +3075,8 @@ and 9.1).
   `exec_pump_frame`; several isolated documents spread over the workers. `CVC_EXEC_FORCE_MOVE`
   puts even a lone group on a worker (IS-1b, AR-3b).
 - **Teardown** destroys the group after the Runtime's own kills and reaps, then any group a move
-  retired (4.17). With action groups (S3d, below) one `pool.kill_owner` of the Runtime's owner
-  comes first; S3b adds it when spawn groups hold the document's children.
+  retired (4.17). With action groups (S3d) or a spawn set (S3b, below) one `pool.kill_owner` of
+  the Runtime's owner comes first.
 - **The reactive lane** runs its own evaluator on the render thread under `park_forbidden_scope`
   (`ReactiveEngine`). It never touches a group and is unchanged.
 - **Parallel actions** (Stage 3, built in S3d; `ariadne.exec.parallel_actions: k`; S3-Q11).
@@ -2993,7 +3107,8 @@ and 9.1).
     A child an action spawns or forks runs in the action's group (`spawn_child` finds it with
     `group_for`), and each group keeps its own record of spawned children, since two groups' steps
     run at once. A mount's processes never leave the document's group, so `close_mount` and
-    `measure_mounts` are unchanged; `quit_app` kills each action where it runs.
+    `measure_mounts` are unchanged; `quit_app` kills each action where it runs. (S3b's
+    `spawn-isolated` children are the exception: they run in the spawn set's groups, below.)
   - **Host verbs.** Stream verbs are `any` already, and a stream posts to the group it was opened
     in, so nothing is reclassified: a `host_proxied` verb an action calls in an action group runs on
     the host thread (AR-5), and a `host_only` one makes the document `host`, without action groups.
@@ -3025,6 +3140,66 @@ and 9.1).
     principal's `spawn-isolated` is bound to a refusal (`PermissionError` "spawn-isolated: not
     allowed in a sandbox"), which `has?` does not see, before the intrinsic exists (S3b).
   - This is the first speedup for a single document.
+- **A document's spawn set** (Stage 3, built in S3b, S3b.6 `ariadne: a document's spawn set`;
+  `ariadne.exec.spawn_groups: k`; S3-Q12).
+  - **The setting** is read as `parallel_actions` is: a whole number from 1 to 64 (a larger one
+    counts as 64); 0, the default, unset or anything else gives none. A changed value takes effect
+    at the next placement decision and moves the document.
+  - **Who gets one.** Only an isolated `any` document: `ensure_placement` makes a
+    `cvc::spawn_set` of k groups for the Runtime's owner after the action groups, in the same try
+    (a failure fails the isolation as a whole, and the document runs in group 0), with drive
+    `frame`, no `context` (a child's context is its parent's spawn context on the set's view,
+    `spawn_child`), and the document's host family (4.9: its children write the document's
+    subtree, so a `host_proxied` body of the document never runs beside their steps). A group-0 or
+    `host` document gets none, and its `spawn-isolated` children run in its own group (the
+    fallback, 4.15): 4.17 allows a group-0 document's teardown inside a pump, where
+    `pool.kill_owner` is refused and destroying frame groups the pump holds aborts.
+  - **Where children run.** A `spawn-isolated` child of the document's actions and residents (an
+    action's in an action group, and a local mount's in the document's group, included) runs in
+    the spawn group with the fewest live processes, chrooted where its parent is. Its context is
+    `spawn_child`'s on the view, with a null `document` (the document scope is not shared across
+    threads), so its `stream-open` and `raster-open` answer "no document scope" and a spawn group
+    owns no stream (`S3bA_ASpawnChildHasNoDocumentScope`). The set calls the child's `spawned` on
+    the spawn group's thread (S3b.0a), and `group_for` and `children_in` give each spawn group its
+    own record of children, which only that group's thread writes. A plain `spawn` or `fork` in a
+    spawn-group child runs in that spawn group. The sweep (`sweep_document`) reaps finished
+    children on each spawn group's scheduler (`reap_spawned`), and `pump_frame`'s fallback lists
+    the spawn groups, so a host that calls `drain()` alone pumps them too.
+  - **Quit, close_mount and Restart.** `quit_app` (which `close_mount` and `restart_app` call)
+    first applies each spawn group's queued ingress (its spawn entries among it), on the host
+    thread under the group's token, between frames, so a child whose entry was still queued
+    exists; then its kill by scope
+    walks the spawn groups too. So an application's Quit, Restart, or closing its mount kills its
+    spawn-isolated children there, a child still queued at Quit included (R3b F1: frame groups are
+    pumped once a frame, so an entry posted after its group's pump waits for the next frame, and
+    the gate cannot help, since every mount shares the Runtime's owner). `measure_mounts` does not
+    count them: a mount's budget does not extend to its isolated children, which have accounts of
+    their own (S3-Q4).
+  - **A move** (`move_out`, a placement change): `pool.kill_owner(owner)` first (a
+    `std::logic_error` inside a pump is logged, and the per-group kills do it), then kills and
+    reaps on every scheduler, the spawn groups' included; the set is retired at once
+    (`spawn_set::retire`), its groups leave the router and go with the retired document group at a
+    later `drain_begin` once their kernels end, and a new set is made if the new placement is
+    isolated `any`.
+  - **Teardown** (`~Impl`), in order: `refuse_if_held` for the document's, action and spawn groups;
+    `doc_scope_.clear()`; the sandboxes; with action groups or a spawn set, `pool.kill_owner(owner)`
+    once; the set destroyed (closed, its placements waited for, unregistered, its frame handles
+    reset, its groups destroyed, each killing and reaping what is left), then its records; kills
+    and reaps on the document's and action groups' schedulers; the frame handles; the action
+    groups; the document's group; retired groups. S3-Q12 closes the set before `kill_owner`; the
+    code closes it after, with the same effect: `kill_owner` holds the owner's gate closed for its
+    call and waits for every entry in flight, and nothing of the document steps during `~Impl`.
+    The children go before their parents' groups: they point at the parents' shared parts (the
+    channel policy, the records), never the other way.
+  - `AppRuntime::idle()` counts the spawn groups' calls in flight, runnable processes and pending
+    ingress, and with a spawn set the document group's and group 0's pending ingress (a child's
+    message on its way to its parent); `wait_idle()` waits for the spawn groups' hosts; and
+    `Runtime::spawn_groups()`, beside `action_groups()`, lists them (it decides nothing).
+  - **Costs:** as action groups' (a message from a child to a document channel arrives at the
+    document group's next drain; `(ps)` misses the spawn groups' processes until S2c); k idle
+    spawn groups are pumped every frame, one check each (`mt.ariadne_docs` with
+    `CVC_BENCH_SPAWN_GROUPS`, recorded). A sandboxed principal's `spawn-isolated` still raises
+    (S3d.2), whatever the setting.
 
 **pycvc.**
 - **`Exec`** keeps its private scheduler, which is its group 0.
@@ -3081,7 +3256,8 @@ and 9.1).
     key. The rule is per `Exec`: a holder parked for ever on another `Exec` that keeps stepping
     keeps the waiter alive, as a busy sibling does today.
 - **`pycvc.ExecPool(app, threads=None, size=None, prefix="exec_pool", fresh_env=False,
-  idle_timeout=60.0)`** (S1-Q5; built in Stage 1a; `bindings/pycvc/README.md`):
+  idle_timeout=60.0, spawn_groups=0)`** (S1-Q5; built in Stage 1a; `spawn_groups` and
+  `ExecPool.run` in S3b, below; `bindings/pycvc/README.md`):
   - The app has one pool (`app::exec_pool()`). The first caller that builds it sets its size:
     `threads`, else the tree's `state_exec.threads`. A later different request keeps the built size
     and logs a warning, and `ExecPool.threads` reports the real count.
@@ -3147,8 +3323,51 @@ and 9.1).
   writing thread, which can be a pool worker. A Python host releases the GIL across
   `exec_pump_frame` and `run_all` (`run_all` does, and so does `AriApp.frame`), or the first worker
   write under an observer deadlocks.
-- **Stage 3.** An `Exec` program's `spawn-isolated` children run in the app pool's spawn groups.
-  `Exec.run` keeps pumping its own group and wakes on their messages.
+- **Spawn sets for pooled `Exec`s** (Stage 3, built in S3b, S3b.5 `pycvc: spawn sets for pooled
+  Execs`; S3-Q13).
+  - `ExecPool(..., spawn_groups=k)` (`None` or an int, 0 or more; `None` is 0; anything else
+    raises `ValueError`) gives each pooled `Exec` a spawn set of k groups for its owner tag
+    `pycvc:<prefix>.<i>`, drive `listed`, made with the pool and destroyed by `close()`, so an
+    `ExecPool` of n pooled `Exec`s makes n x k groups. A pooled program's `spawn-isolated`
+    children run in its own `Exec`'s spawn groups.
+  - **The child's context** (the set's `context`): a fresh `intrinsics_context` per child, with the
+    target group's `sched`, `host` and `tracker` and the parent's root, chroot, identity, channels
+    and lock fields; an env over `frozen_builtins(app)` with the intrinsics registered against it,
+    then the functions registered on the pool in registration order (one registered after the pool
+    was made reaches later children too): a sync one as its native (it takes the GIL per call and
+    captures no scheduler), an async one through the per-call `register_async_fn`, so its kernel
+    posts to the child's group's host. Not the parent's top-level definitions. Its own
+    `spawn_context` is the same callback, so a plain `spawn` in a child gets a fresh context in
+    the child's group. Never movable in Stage 3 (S3-Q5).
+  - **`ExecPool.run(program)`** (new in S3b): one program on pooled `Exec` 0, through the batch
+    machinery `run_all` uses, returning its result or raising what `run_all` would. S3-Q13 asks
+    for "a pooled `Exec.run`", but a pooled `Exec`'s `run()` was never reachable from Python (the
+    pooled `Exec`s are not exposed), so this is that call. Both it and `run_all` submit with the
+    pooled `Exec`'s owner tag (`run_all` has since S2b); one `pump_all` a round covers the pooled
+    groups and the sets' groups of the `Exec`s running a program, with the batch notifier
+    installed on all of them, and the round drains and wakes each such spawn group first, as it
+    does the pooled group.
+  - **The idle rule counts busy children, not live ones:** a program parked with nothing pending
+    is still killed at `idle_timeout`, but a child of its `Exec`'s set that is runnable (after the
+    round's drain and wake), whose group has a post not yet applied (a spawn entry, a message, a
+    result), or whose group's host has a kernel in flight, counts as pending work, the rule
+    `run()` applies to siblings in one scheduler. S3-Q13 says "live": a child merely alive (parked
+    on a `msg-recv` nobody answers, or sleeping) would keep its parent alive for ever, and a
+    leftover child of an earlier program would turn the idle limit off for every later program of
+    that `Exec`. A child sleeping longer than `idle_timeout` lets its parent be killed, as a
+    sleeping sibling does in a plain `Exec`.
+  - **Spawn groups are pumped only while their `Exec` runs a program** in the batch, as its own
+    group is: a child still running when its parent's program ends waits, unpumped, until that
+    `Exec` runs another program, or `close()` kills it, as a plain child left in the pooled group
+    does. `run_batch` reaps the spawn groups' ended children between rounds, on the batch's
+    thread, so a long-lived `ExecPool` keeps no ended child's env (R3a F4; the set reaps nothing
+    itself, 4.15); `inspect` of one still reads the set's ring.
+  - `close()`, from a function or async function a spawn group's child calls, raises, as from the
+    batch's own functions (a child on a worker would otherwise wait for its own batch).
+  - **A plain `Exec`** falls back (S3-Q4): its scheduler is outside the app's routing and its owner
+    is `""`, so a `spawn-isolated` child runs in its own scheduler, with the same copy and a fresh
+    env, and the fallback is noted once per scheduler on stderr; so does a pooled `Exec` at
+    `spawn_groups=0`, noted once through the app's log.
 
 **exec_coordinator.** Its `sched_` is the sync `scheduler` (`exec_coordinator.h:236`).
 - **Stage 0 (built).** Every path by which a bus thread reached the scheduler posts instead
@@ -3247,14 +3466,16 @@ whichever pool pumps it.
 |---|---|---|
 | C++ embedder | make `exec_group`s; `app.exec_pool(opts).pump_all(...)`, or `register_frame_group` and `exec_pump_frame`; or `attach` them and drive them with `pump_host`, `wait_for_work`, `with_group` and `take_failed` (continuous mode, 4.12) | 1a, 2a |
 | Ariadne, several documents | `state_exec.threads: auto` (or `app.exec_pool(opts)` first), `ariadne.exec.isolate_documents: true`, and each frame `drain_begin` / `app.exec_pump_frame()` / `drain_end` (4.12) | 1b |
-| Ariadne, one document | as several documents, plus `ariadne.exec.parallel_actions: k`, for an isolated `any` document only (4.12); programs use `spawn-isolated` | 3 |
-| pycvc | `pycvc.ExecPool(app, threads=8).run_all(...)`; several `Exec`s on several threads | 1a (0) |
+| Ariadne, one document | as several documents, plus `ariadne.exec.parallel_actions: k` and `ariadne.exec.spawn_groups: k`, for an isolated `any` document only (4.12); its programs use `spawn-isolated` | 3 |
+| pycvc | `pycvc.ExecPool(app, threads=8).run_all(...)`; several `Exec`s on several threads; `ExecPool(..., spawn_groups=k)` for `spawn-isolated` children (S3b) | 1a (0), 3 |
+| C++ embedder, isolated children | a `cvc::spawn_set` for the programs' owner (4.12), driven as the host's own groups; its programs use `spawn-isolated` | 3 |
 | `exec_coordinator` | `attach_pool` | 2c |
 | CLI | none (sync scheduler) | - |
 
-**A program opts in** with `(spawn-isolated script [name] [priority] [args])` (Stage 3), which
-returns the child's pid. Plain `spawn` stays in the caller's group, and is never placed on a spawn
-group automatically (D's `auto_spawn` is not taken; Q4).
+**A program opts in** with `(spawn-isolated script [name] [priority] [args])` (Stage 3, built in
+S3b; 4.15), which returns the child's pid. Without a spawn set for its owner the child runs in the
+caller's own scheduler, with the same results. Plain `spawn` stays in the caller's group, and is
+never placed on a spawn group automatically (D's `auto_spawn` is not taken; Q4).
 
 **Debug knobs** (environment variables):
 - `CVC_EXEC_THREADS`: overrides the tree's `state_exec.threads`, for the pool's size and for the
@@ -3266,8 +3487,9 @@ group automatically (D's `auto_spawn` is not taken; Q4).
   the same for one pool); in Stage 3, every movable process moves every K pumps. Read when a pool
   is built, so a test sets it for the pool it builds.
 - `CVC_EXEC_VERIFY=1`: in Stage 1, the pump owner's check in the schedulers' public mutators in a
-  release build (4.1; debug builds always check). Read as each scheduler is made. Boundary
-  tagging and isolation walks (4.3) are not built yet.
+  release build (4.1; debug builds always check). Read as each scheduler is made. In Stage 3 the
+  isolation walk of a movable child at its creation (S3a) and the verify pump hook's walks (S3b),
+  4.3. Boundary tagging is deferred (S3-Q15).
 - `CVC_EXEC_FUZZ=<seed>`: yields and short pauses (0-50 us) at the protocol points, read as each
   lock manager is made (the seed is the manager's). The locks track's L3 built it for the lock manager's operations and the lock
   ports' posts, drains and close (`lock_fuzz_point`, LT-4). S2a added (S2-Q15) the pool's points,
@@ -3333,7 +3555,16 @@ no groups. Stage 1 then only extends it to groups and adds what follows from the
     the parent's chroot. The default also copies the parent context's `lock_default_timeout`
     and `lock_wait_allowed`, so a child an Ariadne init script spawns, stepped on the host
     thread, never waits for a lock either. The child records the parent's pid and inherits its
-    priority floor ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 5.5, 5.8, 7.2).
+    priority floor ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 5.5, 5.8, 7.2);
+  - (Stage 3, built in S3b, S3b.2; S3-Q4, S3-Q5) the default base it makes when given none, one
+    `make_default_environment()` shared by its children, is frozen once built: only its
+    construction writes it, and freezing changes only `set` and `set_existing`, not lookups. Its
+    children are movable (`spawn_setup::movable`) when it makes its own base and is given no
+    `after_register`, or when the host promises it through the overload taking
+    `spawn_flags{movable}`; a host's base without the flag is not movable (MV-1). The child's
+    `sched` is the parent's `sched->resolved()` (`scheduler_base::resolved`), never a movable
+    parent's forwarder, so a plain `spawn` from a movable parent stays in the parent's group when
+    the parent moves on or is reaped (SI-5).
 - **Ariadne's callback** (`Runtime::Impl::spawn_child`; as built in Stage 1b, S1.10) builds the
   child's context from its parent's, by value and nothing by path: its `sched` and `host` (so the
   child runs in its parent's group, and its async calls go to that group's host), its `root`,
@@ -3352,29 +3583,112 @@ no groups. Stage 1 then only extends it to groups and adds what follows from the
   - `impl_->env` becomes `extend(natives)`, so the REPL's top-level definitions still persist
     across runs.
 - **With no callback** a child keeps today's bare env.
-- **The child's result.** A spawned child reports by message. The pool also records each
-  `spawn-isolated` child's exit status for `inspect`.
+- **The child's result.** A spawned child reports by message. A spawn set also records each of
+  its `spawn-isolated` children's ended rows, status only, for `inspect` (4.12, the ended ring).
 
 **`(fork)`** (B28, landed with the locks track's L1, #862) forks the running process,
 `current_pid()`, not `ctx->pid`, which hosts leave at -1 (Ariadne's `make_action_context`) or 0
 (pycvc, `pycvc_exec.cpp:416`). The child copies `owner` (`async_scheduler.cpp:957-976` copies
 everything else), so `kill_owner` reaches it.
 
-**`spawn-isolated`** (Stage 3; S3b builds it, and revises steps 1 and 2: by S3-Q3 and S3-Q4 the
-host makes a spawn set for its owner, and the parent draws the child's pid, writes the directory and
-posts a spawn entry, a posted process (below), which the set's group with the fewest
-`live_processes()` creates at its next drain):
-1. The pool picks a spawn group of the caller's owner: the least-loaded one, or a new one while the
-   owner has fewer than `threads`.
-2. It runs the owner's spawn context against that group, with `sched` and `host` set to the target
-   group's.
-3. The context's `document` is null unless the host declares its `document_scope` thread-safe.
-   Verbs that need it are `host_proxied`.
-4. Optional `args` cross by isolating copy and are bound as `args` in the child's env.
-5. The child talks to its parent by channel through the router (4.6), since both resolve channels
-   under the same chroot.
+**`spawn-isolated`** (Stage 3, built in S3b: S3b.1 `core: spawn sets`, S3b.2 `state_exec:
+spawn-isolated`, S3b.3 `state_exec: movable processes`; S3-Q3, S3-Q4, S3-Q5). The design had the
+pool pick a spawn group of the caller's owner, making one lazily while the owner had fewer than
+`threads`, and run the owner's spawn context against it. As built, the host owns a spawn set for
+its owner (4.12), and the parent draws the child's pid, writes the directory and posts a spawn
+entry (a posted process, below), which the target creates at its next drain.
+`(spawn-isolated script [name] [priority] [args])` returns the child's pid; more than four
+arguments raise, and `script`, `name` and `priority` are read as `spawn`'s.
+- **The child's options** are a plain spawn's (`child_options`): its name and priority (clamped as
+  `spawn`'s, the clamp counted only once the spawn goes ahead), and the caller's uid, owner, owner
+  root, pid as its parent, and floor. Its frame account is its own (none): no account is charged
+  from two threads (`frame_account::charge` is a plain load and store), and a mount's budget does
+  not extend to an isolated child.
+- **`args`.** Given (a fourth argument, nil included), it goes through the isolating copy
+  (`make_copy_job(v, copy_mode::isolate, "spawn-isolated")`, wrapped so that the copy job's memo
+  drops its owners of the copy before the child is posted) as the caller's data work
+  (`run_data_job`): budgeted and sliced, charged as `state-data-set`'s copy is. Anything the copy
+  refuses (a closure, native, generator, future, lock form or user-class instance) at any depth
+  raises `RuntimeError` (`"spawn-isolated: cannot store a closure (nested in a list)"`) before
+  any pid is drawn, directory entry written or entry posted (IS-4); otherwise the call parks for
+  the copy and its pid comes back when the copy ends, with the copy bound as `args` in the child's
+  env. Without it the pid comes back at once, and `args` is unbound in the child.
+- **Placement**, when the caller's owner has a spawn set (found through `ctx->sched->app_router()`
+  and `exec_router::spawn_targets_of(owner)`; owner `""` has none), by the set
+  (`detail::spawn_targets::place`):
+  1. the group with the fewest `live_processes()` (its live processes and the spawn entries posted
+     to it and not yet applied), ties by creation order, so deterministic mode repeats (SI-2);
+  2. the owner's gate entered (4.5): while it is closing, `RuntimeError` "... can't place a child:
+     its owner is being torn down";
+  3. the child's context made on a view of the parent's (below);
+  4. the pid drawn from the app's pid source (once, kept across the groups tried), the directory
+     written for the target, the spawn entry posted (`post_process`);
+  5. the target creates the child at its next drain, at that pid (`insert_ordered`, S3a): a spawn
+     entry adds no step to the child.
 
-**Moving a process between groups** (Stage 3; the move core is built in S3a, `perf/threaded-s3a`,
+  A target that refuses the post (it is closing) is skipped: its directory entry erased, the gate
+  left, the next group tried with the same entry. With no group left, or the set closed (its
+  teardown began), `RuntimeError`, and no directory entry or entry is left behind. `place` runs on
+  the parent's thread, from a step in any group, and never blocks on another group.
+
+  `place` enters the owner's gate (step 2) before the host's spawn context runs (step 3), so a
+  context slower than `pool.kill_owner`'s 10 s bound (4.5) makes its child after that call has
+  returned. One drain applies every spawn entry queued at a group, uncapped and not bounded by the
+  pump's budget, so a host that places from threads of its own (`spawn_set::spawn`, or `place`
+  through the registry) while the set's groups are driven paces itself: a DSL parent is paced by
+  its own step budget, and Ariadne and pycvc place only from their programs. Backpressure for
+  spawn entries (a cap, which would let `spawn-isolated` raise under load) is an open item, for
+  S3c or Stage 4.
+- **The child's context:** the set's `context` when it has one (pycvc's); else the parent's
+  `spawn_context` on the view (Ariadne's `spawn_child`, which so keeps the child's notify scope and
+  grants with no edit to the six functions); else `make_spawn_context()`'s default, made once per
+  set, so its frozen base is shared by the set's children. The view is the parent's context with
+  `sched`, `host` and `tracker` set to the target group's, its `document` null unless
+  `document_scope::shared_across_threads()` (false by default; a host sets it, before any spawn,
+  when its document scope may be used from another thread), and no watches or pins of the call in
+  progress. The child's `root_path` is the parent's; `args` is bound in its env (in an env over
+  the app's frozen builtins when the context gives none); and the setup's `spawned(pid)` is called
+  on the target group's thread once the child exists (its entry's `placed(pid, true)`; S3b.0a),
+  never for a refused entry, so a host that records children where they run writes each group's
+  record from that group's thread only.
+- **Movable** only when the setup says so (`spawn_setup::movable`): the set wraps the child's
+  context with `make_movable` (`group_scheduler_ref.h`), whose forwarder follows the child from
+  the target group, and passes the rebind as `execute_options::rebind` (below, "Group-relative
+  resolution"). The library default's children over its own base are movable. Ariadne's and
+  pycvc's spawn contexts never set it in Stage 3 (S3-Q5): their providers and natives capture a
+  host, a group or the `Exec`, so their children run isolated in spawn groups but are not movable
+  there. Nothing in the tree moves a process yet (the pool's moves are S3c's).
+- **Messaging.** Spawn groups register no prefix and are not islands (4.6), so a child's key that
+  no prefix covers goes to group 0. A child resolves its channels under its parent's chroot, and
+  **its keys reach its parent only when the parent's group homes the parent's chroot** (a prefix
+  covering it: an isolated document's group, a pooled `Exec`'s group) **or the parent runs in
+  group 0**, the home of every key no prefix covers (a `/` key among them; RT-2). A parent in a
+  plain island group with no prefix never receives its children's messages: they go to group 0.
+- **Without a spawn set** (no set for the owner, owner `""`, or a scheduler outside the app's
+  routing: a plain pycvc `Exec`, a bare scheduler, the sync scheduler): the child runs in the
+  caller's own scheduler, inside its step (`spawn_isolated_here`), with the same copy of `args`, a
+  fresh env (the caller's spawn context, else `make_spawn_context()`'s default) and an account of
+  its own: isolated in semantics, not in placement, and never movable (no `rebind`, whatever the
+  setup says). The first fallback of each scheduler is noted
+  (`scheduler_base::first_isolated_fallback()`, on `resolved()`): through the app's log at level 2
+  when the scheduler is in an app's routing, else on stderr ("spawn-isolated: no spawn set for
+  owner '...': its children run in the caller's scheduler, isolated but never moved (logged once
+  per scheduler)"). With and without a set a program gives the same results and step counts
+  (SI-1).
+- **`inspect`** of a pid the caller's table lacks, for an owned caller: a live process of its owner
+  in another group, as that group last published it (`exec_router::info`); else an ended child of
+  its owner's set, from the set's ring (status only); else nil, as for an unowned caller (SI-3).
+- **The set's other rules** (4.12): the ended ring keeps the last 1024 ended children. The set
+  reaps nothing: an ended child stays in its group's table, with its context and env, until the
+  host reaps it between pumps (Ariadne's sweep, `reap_spawned`, each frame; pycvc's `run_batch`
+  between rounds) or the set's teardown destroys its groups; `inspect` of a reaped child still
+  reads the ring. The set's teardown kills only its own groups' processes (S3b.0b), so a host
+  that needs every process of its owner gone calls `pool.kill_owner` first (4.5);
+  `options::host_family` puts the set's groups in the host's family (S3b.0c, 4.9); `retire()`
+  unregisters and undrives a set now and destroys its groups later (S3b.0d). The verify pump hook
+  walks each movable child every 1000th pump of its group (4.3).
+
+**Moving a process between groups** (Stage 3; the move core is built in S3a, transfix/libcvc#1679,
 S3-Q6, S3-Q7, S3-Q10; its rules are the comment above `class async_scheduler` in
 `async_scheduler.h`). The source detaches a live process and posts it to the target, which adopts
 it with its pid. Nothing in the tree posts a move yet:
@@ -3382,8 +3696,9 @@ it with its pid. Nothing in the tree posts a move yet:
   come in S3c, with the target in the process's spawn set (S3-Q9).
 - No rebalancer is built, though this section named one (S3-Q9): spawn placement balances at birth,
   and a rebalancer waits for evidence (`mt.isolated_spawn` with uneven children, recorded).
-- S3b's `spawn-isolated` makes movable processes; until then only a host that sets
-  `execute_options::rebind` itself makes one, as the tests do.
+- S3b's `spawn-isolated` makes movable processes (the children of a spawn set whose spawn context
+  says `spawn_setup::movable`, above); a host that sets `execute_options::rebind` itself makes one
+  too, as the tests do. The tests move them with S3a's `move` control (IS-8, MV-1, SI-5).
 - Lock holders move in S3c (below).
 
 - **The trigger: the `move` control** (`control_cmd::kind::move`, S3-Q7). Its `move` field, a
@@ -3532,10 +3847,10 @@ it with its pid. Nothing in the tree posts a move yet:
   hands out one gate per owner while anything holds it: a closing count and an in-flight count,
   sequentially consistent, so a poster either sees the gate closing or the closer's wait sees its
   count. A move's detach enters it before the post, and the target leaves it once it has applied,
-  killed or refused the entry; S3b's `spawn-isolated` enters it for a spawn entry. A spawn entry
-  applied while the gate is closing is refused ("owner_reaped"), and an adopt is killed. S3b's
-  `pool.kill_owner` closes it for its rounds and waits until nothing is in flight, so a child in a
-  spawn entry or an adopt is never missed; two closers nest. Nothing closes one in S3a.
+  killed or refused the entry; S3b's spawn set enters it for each spawn entry it posts. A spawn
+  entry applied while the gate is closing is refused ("owner_reaped"), and an adopt is killed.
+  `pool.kill_owner` closes it for its whole call and waits until nothing is in flight (built in
+  S3b, S3b.4; 4.5), so a child in a spawn entry or an adopt is never missed; two closers nest.
 - **Commands keep their order across a move** (R3-mid C-2). One poster's commands for one pid are
   applied in the order it posted them, wherever the process is:
   - a drain that meets a `move` command with entries behind it puts those back at the front of the
@@ -3575,17 +3890,37 @@ it with its pid. Nothing in the tree posts a move yet:
   `live_processes()` (any thread, relaxed) counts the live processes and the spawn entries posted
   and not yet applied; S3b's placement picks the group with the fewest. A move changes the
   source's counts inside its post, so no moment counts the process in both groups.
-- **Group-relative resolution** (B31; S3-Q5). A moved process's natives must call the
-  group it is in. `process::rebind` (`execute_options::rebind`) is the hook: the adopt calls it on
-  the target's thread, under the target's token, with the target group. S3b builds what it
-  rebinds: a `group_scheduler_ref` per movable process, owned by its context, which holds the
-  process's group and forwards every scheduler call (`locks()` and the priority calls included) to
-  that group's scheduler; the context's `host` and `tracker`, rewritten; a form of
-  `register_async_fn` that reads the context's host per call; and `scheduler_base::resolved()`
-  for the foreign-future check. There is no thread-local: `exec_group::current(ctx)` reads the
-  evaluation context, which scheduler calls do not carry (S3.md section 0, row 1). Only
-  `spawn-isolated` children whose spawn context sets `spawn_setup::movable` will be created
-  movable; `fork` never copies `rebind`, and `restore` clears it.
+- **Group-relative resolution** (B31; S3-Q5; built in S3b, S3b.3 `state_exec: movable
+  processes`). A moved process's natives must call the group it is in. `process::rebind`
+  (`execute_options::rebind`) is the hook: the adopt calls it on the target's thread, under the
+  target's token, with the target group. What it rebinds:
+  - a `group_scheduler_ref` (`group_scheduler_ref.h`) per movable process, the `sched` of its
+    context, which the process keeps alive (`keep_alive`). It holds the process's `exec_group` and
+    forwards every virtual of `scheduler_base` to that group's scheduler: execution, control,
+    messaging, watches, `locks()`, `control_as`, the priority virtuals (L4) and `app_router()`.
+    Its own non-virtual members (`serial()`, `verifies_pump_owner()`, `kernel_runs_here()`, ...)
+    are the forwarder's: a caller that needs the group's goes through `resolved()`;
+  - `scheduler_base::resolved()` (virtual, `*this` by default; the bound scheduler in the
+    forwarder), which `check_future_owner` compares a future's owner with, so a movable process
+    awaits its group's threaded futures, and which `make_spawn_context` copies (above);
+  - the context's `host` and `tracker`, which `make_movable`'s rebind repoints with the
+    forwarder. The rebind holds no owning reference (the walk counts the context's owners: only
+    the process may hold it) and never throws;
+  - `register_async_fn(env, ctx, name, marshal, opts)`, a form that reads the context's `host` per
+    call, keeping its `async_options` (a null host raises `RuntimeError` naming the function);
+  - `exec_group::install`'s `host_proxied` wrapper, which finds its group per call
+    (`exec_group::current(ctx)`, else the installing group), so a moved child's body runs on its
+    new group's host thread (`Groups.S3bI_AHostProxiedWrapperFollowsThePumpingGroup`).
+
+  There is no thread-local: `exec_group::current(ctx)` reads the evaluation context, which
+  scheduler calls do not carry (S3.md section 0, row 1). Only `spawn-isolated` children of a spawn
+  set whose spawn context sets `spawn_setup::movable` are created movable (a host may also set
+  `rebind` itself); `fork` never copies `rebind`, and `restore` clears it. IS-8 moves one and
+  finds its intrinsic and async calls, an `await` of a future made after the move, `with-lock`,
+  `set-priority` and `get-priority` served by the target group only. Ariadne's `spawn_child`
+  copies `parent.sched` unresolved and `group_for` compares scheduler pointers: right while
+  Ariadne's children are not movable, and a later stage that makes them movable must copy
+  `parent.sched->resolved()` there.
 - **Lock holders** (S3c; S3-Q8). Holders move last, once the protocol's `move` is specified and
   model-checked ([`docs/STATE_EXEC_LOCKS_PROTOCOL.md`](STATE_EXEC_LOCKS_PROTOCOL.md) 9): the
   holder's record is rekeyed from the source's lock home to the target's inside the detach's post
@@ -3655,6 +3990,8 @@ the judges' corrections. It is recorded here so the earlier stages do not close 
 | A drain throws on a router entry or message (S2b) | The throw rule (4.6): what it had not applied goes back, ahead of later posts; the entry that threw is counted (`throw_dropped`), a command refused (`control_refused`, `done(false)`), and a `deliver` that had not patched its frame sent back as a stale one, with a `subscribe` for its wait |
 | A home torn down holding messages, waits or broadcasts (S2b) | Forwarded to the keys' new homes before its prefixes go, posters waiting (4.6, "Teardown and rehoming"); the messages of keys it did not home die with it, counted (`destroy_dropped`); its commands are refused (`control_refused`) |
 | A group torn down while `pool.kill_owner` waits for it (S2b) | Its destructor refuses the command (`done(false)`), which ends the wait for that group; its own kills have killed the processes (KO-3) |
+| `pool.kill_owner`'s owner gate never settles (S3b; S3-Q10) | A spawn entry or adopt of the owner queued at a target no thread drives, or a poster that entered the gate and never posted: once the in-flight count has not fallen for 10 s the call logs it through the app at level 1, with the count, reopens the gate and returns normally (4.5); what is still in flight may then make or adopt a process (`PoolKillOwnerGate.AnUndrivenTargetEndsTheWaitAtItsBound`). A call refused inside a target's pump never closes the gate (`PoolKillOwnerGate.ARefusedCallNeverClosesTheGate`) |
+| `spawn-isolated` while its owner's spawn set closes or `pool.kill_owner` runs (S3b) | `RuntimeError` "spawn-isolated: the spawn set of '<owner>' is closed" (its teardown or `retire()` began; then the intrinsic no longer finds it and falls back once it is unregistered) or "... can't place a child: its owner is being torn down" (the gate closing); a target that refuses the post is skipped for the next group, and with none left "... has no group that took the child". No directory entry or posted entry is left behind. A spawn entry already posted when the set's groups go is refused by the group's teardown (`placed(pid, false)`, the gate left), so each spawn of a burst is either placed and later killed or refused (`Groups.SS01_ASetDestroyedDuringASpawnBurst`, `SpawnSet.APlaceRacingTheTeardownIsPlacedAndEndedOrRefused`) |
 | A move refused (S3a) | The `move` control's `done(false)` when nothing moved (with pid -1, `done(true)` once any process did), and `moves_refused` counts each refused pid. A refusal by `can_move`, the target's check or the isolation walk leaves the process untouched; one after the process left the source's table (its owner's gate closed meanwhile, or the target refused the post) puts it back at its pid's place, the round-robin index left alone so the next pick is as it was, its account noted again and its tracking retracked into the source, with its stale remote wait, if it had one, ended and the directory never changed (4.15). With no memory for that insert, it ends in the source as an adopt killed out of a table does, "internal error" (never dropped) |
 | A target that closes between the detach's two looks (S3a) | The detach reads the target through its handle before the walk, and posts through it after the process left the table. A target routed out, being destroyed or with its handle closed by then refuses the post with nothing run there: the process goes back to the source as above, `target_closed` (`MovesT.AMoveRacingTheTargetsTeardownLosesNothing`) |
 | An adopt applied while its owner's gate is closing (S3a; S3-Q10) | Inserted, then killed there with "owner_reaped", its `on_end` called, never rebound; `on_adopt(pid, false)` and `adopt_killed`. It stays in the target's table, killed, until its reap, which erases its directory entry (it named the target since the post) |
@@ -3669,7 +4006,7 @@ the judges' corrections. It is recorded here so the earlier stages do not close 
 | A group destroyed while pumping | Destruction takes the token, waiting for the pump; kernels in flight are waited for. Each teardown step catches and logs what it throws, so a kill or a lock release that throws (a Stage 0 follow-up) never terminates the process (4.2). Destroying a group inside a `pump_all` that holds it, or from a body or callback the pool runs, is a debug assertion; from inside its own pump (a native or inline callback of its own process) it aborts in every build. An attached group's teardown (S2a, S2-Q4) first leaves its pool: `detaching` set, its pump waited for while the host queue is serviced, the token, the lock port closed, then off the pool's queues with its notifier cleared, and only then the kills (4.4), so no worker or wake touches it after; destroyed inside its own `with_group`, host body or waiting body (`detail::host_held_here`) it aborts in every build too |
 | A worker that fails to start | The pool runs with the workers that started, and notes each failure for its owner to log (`take_notes`; `app::exec_pool` logs them); the caller always pumps |
 | Under `CVC_EXEC_FORCE_MOVE`, no worker reaches a call's groups before its deadline | The caller, which may not take a group it pumped last, waits for the workers no longer than the deadline, then skips those groups itself, and a worker that skips them tells it (4.4): the frame ends on time, and the skipped groups go first next frame |
-| Teardown of an Ariadne Runtime (`~Runtime`; built in Stage 1b, S1.10, S1-Q8) | On the host thread, outside a pump: while a `pump_all` of the app's pool holds the document's group it is refused in every build, from any thread, printed and logged and then aborted before anything is touched (`refuse_if_held`, 4.12); a group-0 document's, or one whose group no pump holds, goes ahead. In this order, each step catching and logging what it throws: (1) the document's resources close (`doc_scope_.clear()`: a stream marks its descriptor closed and posts its last seq and "closed" to the scheduler it names); (2) on the scheduler its processes run on (its group's, else group 0's if it ever used it), `kill_owner` of the Runtime's owner tag, then a reap of every process the Runtime knows of, its actions' own processes included: the actions and the children they forked, the spawned children, the residents and the mount ticks (S1-Q8: a killed record left in group 0 was a leak whose context was already gone; HZ-8); (3) its frame registration, then its group, whose own teardown (4.2) kills, shuts its host down and reaps whatever is left, and then any group a move retired, each waiting for its kernels (a cancelled http request ends its transfer within about a second, 4.9). The group goes first of the Runtime's members, before the channel policy and the document scope its processes' contexts point at. Why this order: an open stream holds the group's scheduler and posts to it, from its producer thread too, so the streams close while the group lives; a started net call holds the group's host's finisher, and the host's shutdown, after the kills, cancels it before the scheduler goes (4.9). A resident a reload or a mount reconcile stops is killed and reaped then (`stop_resident`), so nothing of the Runtime's owner is left in group 0 (`AriadneHazards.AResidentAReloadStopsIsReaped`). With action groups (S3d, 4.12) each is refused as the document's group is, one `pool.kill_owner` of the owner precedes (2), (2) runs on each action group's scheduler too, and in (3) the action groups go before the document's group (`AriadneIsolatedDocs.PA02_TeardownWithActionGroups`) |
+| Teardown of an Ariadne Runtime (`~Runtime`; built in Stage 1b, S1.10, S1-Q8) | On the host thread, outside a pump: while a `pump_all` of the app's pool holds the document's group it is refused in every build, from any thread, printed and logged and then aborted before anything is touched (`refuse_if_held`, 4.12); a group-0 document's, or one whose group no pump holds, goes ahead. In this order, each step catching and logging what it throws: (1) the document's resources close (`doc_scope_.clear()`: a stream marks its descriptor closed and posts its last seq and "closed" to the scheduler it names); (2) on the scheduler its processes run on (its group's, else group 0's if it ever used it), `kill_owner` of the Runtime's owner tag, then a reap of every process the Runtime knows of, its actions' own processes included: the actions and the children they forked, the spawned children, the residents and the mount ticks (S1-Q8: a killed record left in group 0 was a leak whose context was already gone; HZ-8); (3) its frame registration, then its group, whose own teardown (4.2) kills, shuts its host down and reaps whatever is left, and then any group a move retired, each waiting for its kernels (a cancelled http request ends its transfer within about a second, 4.9). The group goes first of the Runtime's members, before the channel policy and the document scope its processes' contexts point at. Why this order: an open stream holds the group's scheduler and posts to it, from its producer thread too, so the streams close while the group lives; a started net call holds the group's host's finisher, and the host's shutdown, after the kills, cancels it before the scheduler goes (4.9). A resident a reload or a mount reconcile stops is killed and reaped then (`stop_resident`), so nothing of the Runtime's owner is left in group 0 (`AriadneHazards.AResidentAReloadStopsIsReaped`). With action groups (S3d, 4.12) each is refused as the document's group is, one `pool.kill_owner` of the owner precedes (2), (2) runs on each action group's scheduler too, and in (3) the action groups go before the document's group (`AriadneIsolatedDocs.PA02_TeardownWithActionGroups`). With a spawn set (S3b, 4.12) its groups are refused the same way, the one `pool.kill_owner` precedes (2) too, and the set is destroyed right after it, before (2): closed, its placements waited for, unregistered, its groups destroyed, each killing and reaping its children (`SpawnContext.IS10_TeardownWithChildrenInFourSpawnGroups`, `AriadneIsolatedDocs.S3bA_TeardownWithChildrenInTheSpawnGroups`) |
 | A document moved (its placement changed) while its programs run | Its processes are killed and reaped where they ran, a `run_program` caller whose program had not ended is told "did not complete: the document moved to another group", its residents start again in the new place, the streams it owns are re-pointed there (closed if that fails), and the old group is retired: unpumped at once, destroyed at a later `drain_begin` once its kernels have ended, so the move does not wait for them (4.12) |
 | Teardown of the app | The groups' owners destroy them first (an attached group's teardown detaches it); the pool owns none, and `~app` asserts in debug builds that none is left. Then `~app` destroys the pool, whose workers stop after their current pumps, before the app's async host shuts down and its kernel pools, which ran the groups' kernels, close (`background_cpu` with the background pool, its queued tasks destroyed unrun). Group 0's scheduler closes its handle first (S2b), then drops what is still posted to it, counted, and refuses its commands; the router and directory go after it, with group 0's state |
 
@@ -3734,7 +4071,7 @@ The bench's `mt.cross_group_msg` records the groups' sums (`docs/STATE_EXEC_BENC
 | B28 | `(fork)` forks `current_pid()`; the child keeps `owner` | 4.15; landed with the locks track's L1 |
 | B29 | `drain_begin` / `exec_pump_frame` / `drain_end` | 4.12; Stage 1b |
 | B30 | `ictx.host` and `ictx.sched` in every Ariadne context and at every posting and async-function site; posts to `ictx.host->parking_scheduler()`, else group 0 | 4.9; Stage 1a (the field), Stage 1b (Ariadne) |
-| B31 | Movable processes resolve their scheduler, host and tracker through `exec_group::current(ctx)` | 4.15; Stage 3 |
+| B31 | A movable process's context holds a `group_scheduler_ref`, which forwards every scheduler call to the group holding the process; `rebind` repoints it, the context's `host` and its `tracker` at the adopting group; async functions read the context's host per call, `host_proxied` wrappers find their group per call, and the foreign-future check reads `resolved()`. No thread-local (`exec_group::current(ctx)` reads the evaluation context, which scheduler calls do not carry) | 4.15; Stage 3 (built in S3b) |
 | B32 | One pid source per app, for group 0 and every group; `adopt` keeps the pid | 4.5, 4.15; Stage 1a, 3 |
 
 ### 4.19 Locks and process priority across groups
@@ -4003,8 +4340,14 @@ Each item says when it applies. "Always" items land whether or not a host enable
     "requested", and land at its next drain; any other pid in another group gives `#f`. Not built
     (S2c): `set-priority` and `get-priority` across groups, and `ps` and `inspect` merging other
     groups' published rows (at most one slice old). `send-signal` is dropped: no intrinsic.
-14. **Opt-in (Stage 3): `spawn-isolated`.** The child runs in another group with copied arguments.
-    It cannot share values with its parent, only messages and the tree.
+14. **Opt-in (Stage 3, built in S3b): `spawn-isolated`.** With a spawn set for the caller's owner
+    (a host's opt-in: `ariadne.exec.spawn_groups`, `ExecPool(spawn_groups=)`, a C++ host's
+    `spawn_set`), the child runs in one of the set's groups, on another thread when the pool has
+    workers, with a copy of its arguments and a fresh env. It cannot share values with its parent,
+    only messages and the tree, and its keys reach the parent only through a home both reach
+    (4.15). Its frame account is its own, so a mount's budget does not cover it. Without a set the
+    child runs in the caller's scheduler with the same results and step counts (SI-1), and the
+    first such spawn of each scheduler is logged.
 15. **Opt-in (Stage 3, built in S3d): `parallel_actions`.** An isolated `any` document's fire-once
     actions from one frame may run at the same time, in its action groups (4.12), so their state
     writes within a frame are in no fixed order. With the setting at 0, the default, nothing
@@ -4274,6 +4617,64 @@ the same programs' in one group, point by point (6.3).
 - Owner `""` relied on by pooled `Exec`s: `Exec.lock_query`, whose viewer follows the tag.
 - `post_message`'s callers (now `bool`): source-compatible.
 
+**Always (S3b, built)** (S3.md sections 1 and 8). With no spawn set, `spawn-isolated` gives the
+same results and step counts as with one (SI-1), and with no spawn set, no action group and no
+prefix registered the router is never consulted (RT-1). Plain `spawn`, `fork` and every existing
+path keep their behaviour, with these changes:
+- **`make_spawn_context`'s default base is frozen** (S3-Q4): the one default environment a
+  callback made without a base shares among its children. Nothing changes for a DSL program: its
+  `set` and `defun` bind in its own scope, before S3b and after (`step_set_value` binds in the
+  frame's env), so a child's `(set + -)` never reached its siblings. What the freeze changes: the
+  isolation walk skips the frozen base (`env_edge`, 4.3), which is what lets those children be
+  movable (WK-1, WK-2, MV-1); a C++ or pycvc `environment::set_existing` on a child's env of a
+  name the base binds now shadows it in the child's env instead of writing it into the base; and
+  a write into the base itself (`set`, `set_existing`) now throws `std::logic_error`. Callers
+  that pass a base of their own are unchanged.
+- **A pooled `Exec`'s programs carry its owner tag** (S3-Q13): `run_all`'s have since S2b
+  (S2-Q7), and the new `ExecPool.run` goes through the same batch. S3.md counted "a pooled
+  `Exec.run`" here, but a pooled `Exec`'s own `run()` has no caller, so nothing that ran before
+  changes.
+- **`inspect` of a pid the caller's table lacks** (S3-Q4): for an owned caller, a live process of
+  its owner in another group of the app gives that group's last published row (pid, name, status,
+  priority, uid, scope, steps, parent pid, locks held, effective priority, floor and what it waits
+  on), and an ended child of its owner's spawn set the set's row; it gave nil. This reaches any
+  process of the owner, a document's in group 0 or an action group included, not only isolated
+  children, whether or not any spawn set exists. Unowned callers, and a sandboxed program (whose
+  wrapper answers nil for a pid its own scheduler lacks), are unchanged. S3.md section 8's list of
+  always-on changes does not name this one; S3-Q4 asks for it for isolated children
+  (`Groups.S3bI_InspectOfAPidPublishedElsewhere`, `Groups.SI03_InspectOfAnIsolatedChild`).
+- **Costs, not behaviour:** the foreign-future check reads `resolved()`, a virtual call; the
+  verify pump hook (4.3) counts pumps and lists the movable processes every 1000th pump in a debug
+  build, under `CVC_EXEC_VERIFY` and in TSan builds, and costs one test of a bool otherwise. The
+  headers stay source-compatible (new members appended, new virtuals non-pure); the ABI grows
+  (`spawn_setup::movable`, `exec_group::options::spawn_peers`, `scheduler_base`'s virtuals).
+
+**Hosts (S3b, built), opted in:** a spawn set (4.12), made by a C++ host, by Ariadne for an
+isolated `any` document at `ariadne.exec.spawn_groups: k`, or by pycvc for each pooled `Exec` at
+`ExecPool(spawn_groups=k)`; `ExecPool.run` (a pycvc API addition); `pool.kill_owner`'s owner gate
+(4.5), which closes the windows a spawn entry or adopt in flight left, and adds the 10 s
+no-progress bound.
+
+**Step counts (S3b).** Every existing program takes the steps it took before, at `slice_steps` 1
+and at `CVC_EXEC_SLICE_STEPS=256`. A spawn entry adds no step to the child, and `spawn-isolated`'s
+copy of `args` is the caller's data work, charged as `state-data-set`'s copy is.
+`state_exec_bench_gates` pins `mt.isolated_spawn`'s isolated children's `steps_total` to the same
+children's spawned with `spawn` in the parent's group, point by point, at t=1 and t=2 (6.3).
+
+**Compatibility scan (S3b)**, at the lead's head fdc6acf65 (S3.md section 8):
+- A document, test or binding defining `spawn-isolated`: the intrinsic, and Ariadne's sandbox
+  refusal for non-local principals (S3d.2), which `has?` hides. No `.ari` document or component
+  calls it.
+- Callers of `make_spawn_context` (its default base frozen; `movable` only without a hook):
+  Ariadne's init lane (with a hook, so its children are not movable), the spawn set's default
+  (`spawn_set.cpp`), the bench (`mt.isolated_spawn`'s parent over a frozen base of its own with
+  `spawn_flags{movable}`; another world over a host env), and tests in the intrinsics, groups,
+  moves, locks, priority and pool binaries. None writes the default base after construction.
+- A pooled `Exec.run` relying on owner `""`: none (above). The owner `""` readers left are plain
+  `Exec`s': OW-1 and `test_pycvc_state_exec_locks.py`'s `kill_owner("")`.
+- `(inspect pid)` relied on to give nil for a pid of the caller's owner in another group: none.
+  The Ariadne shell's `processes` component inspects the pids its own `(ps)` lists.
+
 ## 6. Expected performance
 
 ### 6.1 The data points
@@ -4338,7 +4739,7 @@ or refute it.
 | `mt.state_tree` | 1a | `state-get`/`state-set` loops from G (1, 2, 4, 8) groups, a pumping thread each, on disjoint and on shared subtrees, chrooted and not, at depths 1 and 4 | ns per op against G (`extra.ns_per_op`, `extra.group_ns_per_op`) |
 | `mt.groups.async` | 2a | G (8) groups, each one program of `calls` (200) async calls in turn, the kernel spinning 20 us (`kernel=spin`, `background_cpu` once split) or blocking 1 ms (`kernel=sleep`, an I/O call); `pump=fork_join` (`pump_all` rounds and a batch wait, as `ExecPool.run_all`'s) or `continuous` (`pump_host` and `wait_for_work`); as built | `extra.lat_p50_ns` and `lat_p99_ns` (a kernel's end to its process running on), `extra.calls_per_s`, the pool's counters |
 | `mt.groups.move` | 2a, 3 | G (16) groups attached in turn to two pools of `t` workers that differ only in `pool_options::force_move`, in pumps of `steps` (2000) steps, both pools in each rep, twice each, ABBA; as built. Stage 3 adds process moves | `extra.ns_per_move` (the time `force_move` added over the moves it added, `pool_stats::moves`), `extra.moves`, each pool's time, moves and pumps |
-| `mt.isolated_spawn` | 3 | one parent spawning k `spawn-isolated` fib children that report by message | speedup against `mt.groups` |
+| `mt.isolated_spawn` | 3 | one parent in a group of its own spawning k (32) `spawn-isolated` fib children into a spawn set of t groups (drive `listed`), each reporting by message to a key the parent's group homes; `spawn=plain` runs the same parent with `spawn`, for the CTest pin; each rep also runs the children's work in one group and over t groups (an `mt.groups`-shaped baseline); as built in S3b | `extra.of_groups` (the speedup over the one-thread run, divided by the baseline's), `extra.threads_seen`, `extra.child_ns`, the children per group, the pool's counters |
 | `sched.single.*` `slice_steps` (built for `sched.slice`) | S | the `sched.single` workloads at `slice_steps` 1, 16, 64, 256, 1024, paired in one binary | ns/step; fairness in the bench's Stage S points |
 | `mt.groups.locks` | 2 | G groups (one per document or `ExecPool` `Exec`) whose processes take `with-lock` on keys under their own prefix, then on one shared `/` key; the same workload without `with-lock` alternated in the same rep | throughput, cross-group handoff latency |
 | `mt.groups.locks.isolated` | 3 | `spawn-isolated` children locking their parent document's keys; disjoint keys, then one hot key | throughput, handoff latency |
@@ -4400,7 +4801,14 @@ binary's records match the candidate's default points (`driver=spin`, `base=own`
     (about 9.3 between a 0 and a 10 group), or the weights ship off. Weights matter only while
     runnable groups outnumber workers, so the scenario fixes the thread count.
 - **Stage 3:** `mt.isolated_spawn` with children of at least 1 ms of work reaches at least 0.8x
-  `mt.groups` at 8; `mt.groups.locks.isolated` recorded.
+  `mt.groups` at 8; `mt.groups.locks.isolated` recorded. As S3.md section 6 states S3b's gate:
+  at t=8, `extra.of_groups` at least 0.8, the in-rep ratio of its speedup to the `mt.groups`-shaped
+  baseline's (`gate --scenario mt.isolated_spawn --where t=8 --metric extra.of_groups --min 0.8
+  --max-noise 10`), judged on `spawn=isolated` only, a point whose children ran on fewer than two
+  threads or did under 1 ms of work each failing as vacuous (`GATE_GUARDS`); isolated children's
+  `steps_total` equal to plain spawn's (the CTest pin, every build); `msg.*` with no spawn set
+  within 3% (RT-1); `mt.ariadne_docs` with spawn groups on, recorded
+  ([`docs/STATE_EXEC_BENCH.md`](STATE_EXEC_BENCH.md), "Threaded execution's Stage 3b gates").
 - **Stage S** (`threaded-impl/S2.md` section 6). `sched.slice` is built as a `slice_steps` key on
   `sched.single.*` (1 by default), so both sides of the pair run in one binary:
   - `slice_steps = 1` identical: SL-1, and `steps_total` unchanged against master;
@@ -4775,9 +5183,12 @@ S2b.0-S2b.9, with S2b.0a's amendments).
 **Stage 3: isolated spawns and moves** (3 weeks, plus 1-2 for parallel actions).
 - **Files:**
   - `intrinsics.cpp`: `spawn-isolated`;
-  - `exec_pool.cpp`: spawn groups, `move`, the rebalancer;
+  - `exec_pool.cpp`: spawn groups, `move`, the rebalancer (as built: the spawn groups are a host's
+    `spawn_set`, S3-Q3; `exec_pool.cpp` gets `kill_owner`'s gate in S3b and `move` in S3c; no
+    rebalancer, S3-Q9);
   - new `group_scheduler_ref`;
-  - `async_host.cpp`: host resolution through the current group for movable processes;
+  - `async_host.cpp`: host resolution through the current group for movable processes (as built:
+    a per-call `register_async_fn` reading the context's host);
   - `async_scheduler.cpp`: `adopt`, detach;
   - `heap.cpp`: the isolation walk and re-tracking;
   - `ariadne.cpp`: `parallel_actions`.
@@ -4786,6 +5197,54 @@ S2b.0-S2b.9, with S2b.0a's amendments).
   unchanged.
 - **Risk:** medium. The isolation walk must refuse whenever it is unsure. Parallel actions make
   write order within a frame nondeterministic (opt-in only).
+
+It ships in four PRs (S3-Q1): S3a, the move core (#1679), and S3d, Ariadne's parallel actions
+(#1671), are on master; S3b follows; S3c, the pool's moves and lock holders' moves, is not built.
+
+**S3b: isolated spawns** (built in `perf/threaded-s3b`; S3.md section 2's S3b.0-S3b.9, with the
+lead's S3b.0a-S3b.0e).
+- **Files:**
+  - new `inc/cvc/core/spawn_set.h` (the frozen rules in its header comment) and
+    `src/cvc/core/spawn_set.cpp`: spawn sets, their drives, placement, the ended ring, `retire`
+    and the teardown (S3b.1);
+  - `detail/spawn_targets.h`: `spawn_request`, `place`, `ended`; `intrinsics.h`:
+    `spawn_setup::movable`, `spawn_flags`, `make_spawn_context`'s overload,
+    `document_scope::shared_across_threads`; `scheduler_base.h`: `resolved()` and
+    `first_isolated_fallback()`; `exec_group.h`: `options::spawn_peers` and
+    `detail::verify_walk_counts` (S3b.0);
+  - `intrinsics.cpp`: `spawn-isolated`, its isolating copy of `args` and its fallback;
+    `make_spawn_context`'s frozen base, `movable` and `resolved()` copy; `inspect` of a published
+    row and of the ring; `check_future_owner` through `resolved()` (S3b.2);
+  - new `group_scheduler_ref.h` and `group_scheduler_ref.cpp` (the forwarder, `make_movable`);
+    `async_host.h`/`.cpp`: the per-call `register_async_fn`; `exec_group.cpp`: `install`'s wrapper
+    per call and the verify pump hook; `async_scheduler.h`/`.cpp`: `movable_processes`, S3b's one
+    edit to `async_scheduler.*`, agreed with the coordinator (S3b.3);
+  - `exec_pool.h`/`.cpp`: `kill_owner`'s owner gate (S3b.4);
+  - `bindings/pycvc`: `pycvc_exec.cpp`/`.h`, `pycvc_exec_pool.cpp`/`.h` and `pycvc.i`: pooled
+    `Exec`s' spawn sets, the children's context, `run_batch`'s spawn groups and idle rule,
+    `ExecPool.run`, `close()` from a child (S3b.5);
+  - `ariadne.cpp`: `ensure_placement`, `move_out`, `group_for`, `children_in`, `pump_frame`,
+    `~Impl`, the sweep, `quit_app`, `destroy_idle_retired_groups`, the retired groups' calls;
+    `ariadne.h`: `Runtime::spawn_groups()`; `app_runtime.cpp`: `idle()` and `wait_idle()` (S3b.6;
+    none of SH17c's six functions);
+  - tests (S3b.7, and each implementer's own): `state_exec_groups_test.cpp`,
+    `state_exec_moves_test.cpp`, `state_exec_router_test.cpp`, `state_exec_intrinsics_test.cpp`,
+    `exec_pool_test.cpp`, `ariadne_runtime_test.cpp`, `test_pycvc_exec_pool.py`;
+  - the bench: `mt.isolated_spawn`, `mt.ariadne_docs`' `CVC_BENCH_SPAWN_GROUPS`, its
+    `GATE_GUARDS` entry and its test, the gates CTest's pin (`state_exec_bench_gates.cmake`);
+    CI: `SAN_REQUIRED_S3B` in every sanitizer leg and `mt.isolated_spawn` in `SAN_BENCH` (S3b.8);
+  - docs (S3b.9): this document, [`ARIADNE.md`](ARIADNE.md), [`ARIADNE_SPEC.md`](ARIADNE_SPEC.md)
+    (11.6, the DSL's `spawn-isolated`), [`APP_API.md`](APP_API.md),
+    [`STATE_EXEC_DEVELOPER_GUIDE.md`](STATE_EXEC_DEVELOPER_GUIDE.md),
+    [`STATE_EXEC_BENCH.md`](STATE_EXEC_BENCH.md), [`TESTING.md`](TESTING.md) and
+    `bindings/pycvc/README.md`.
+- **Tests:** IS-3, IS-4, IS-5, IS-8, IS-10, AR-6, SI-1 to SI-5, SS-1, RT-2, KO-4 and MV-1 (S3.md
+  section 4; 8.5, 8.6), and the implementers' own beside them (8.5).
+- **Exit:** these pass; with no spawn set, `spawn-isolated` gives the same results and step counts
+  as with one (SI-1), and with no spawn set, no action group and no prefix the router is never
+  consulted (RT-1); step counts are those before S3b (section 5), at the default and at
+  `CVC_EXEC_SLICE_STEPS=256`; the sanitizer legs are clean with `SAN_REQUIRED_S3B` found; the S3b
+  gates (6.3) pass or are recorded as no verdict with the owner's agreement.
 
 **Locks across Stages 1-3** ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) L4, about 1 week per
 stage).
@@ -5006,14 +5465,52 @@ its quick suite in CTest (`state_exec_router_model_test`) and its deep one in `l
 |---|---|---|
 | IS-1 | an Ariadne action `spawn`s a child that `msg-send`s on a document channel and `state-set`s (Stage 1); Stage 1b's IS-1b, the same in an isolated document's group under `CVC_EXEC_FORCE_MOVE`, so workers pump it (`SpawnContext.IS01b_InAnIsolatedDocument`) | the message reaches a resident; the write lands under the document's prefix; `kill_owner` reaps the child. In IS-1b also: a worker pumped the group, the child is in the group and not in group 0, nothing is written outside the prefix, and the group goes with the document |
 | IS-2 | a pycvc program `spawn`s a child that calls a registered Python function (Stage 1; Stage 1a re-runs it in a pooled `Exec`, `test_is02_in_a_pooled_exec`) | the child calls it; the parent's top-level definitions persist across `run()`, and in a pooled `Exec` across its programs |
-| IS-3 | `(spawn-isolated "fib" ... (list 1 2))` | runs in a spawn group on another thread; `args` is a copy; it reports by message |
-| IS-4 | `spawn-isolated` with an argument holding a closure | `runtime_error` naming the closure; no child |
-| IS-5 | 32 isolated children of one owner, threads 8 | at most 8 spawn groups for that owner; children spread across them |
+| IS-3 | `(spawn-isolated "fib" ... (list 1 2))` from a parent whose owner has an attached spawn set (S3b: `Groups.IS03_SpawnIsolated`) | runs in a spawn group on another thread than the test's (thread ids); `args` is a copy (the parent's later append and `set-nth` unseen); it reports by message; its ring row says terminated, with its name, owner and parent |
+| IS-4 | `spawn-isolated` with an argument holding a closure, nested in a list and in a dict (`Groups.IS04_AClosureInArgs`) | `RuntimeError` naming the closure and where it is nested; no child; no pid drawn; no directory entry; the set's groups spawned and refused nothing |
+| IS-5 | 32 isolated children of one owner, threads 8, a set of 8, all alive until the last is placed (`Groups.IS05_ThirtyTwoChildren`) | all 8 groups used; at most 4 children per group (counts); every child in a set group |
 | IS-6 | moving a ready isolated process every 10 pumps (`CVC_EXEC_FORCE_MOVE`) | its results, step count, pid, inbox, signal handlers and budgets equal an unmoved run |
 | IS-7 | a move of a parked process, one with a call in flight, one with a watch, one sharing an env | refused (`move` returns false); the process is unaffected |
-| IS-8 | a moved process's intrinsic and async calls (thread ids, TSan) | served by the target group only |
+| IS-8 | a movable `spawn-isolated` child (`spawn_flags{movable}`) moved between two set groups, each pumped by a thread of its own, through S3a's `move` control (`Moves.IS08_MovedCallsAreServedByTheTarget`, S3b) | its intrinsic calls, an async call (the per-call host form), `await` of a future made after the move, `with-lock`, `set-priority` and `get-priority` are served by the target group only (thread ids, the resolved scheduler, the kernel calls' owner; TSan) |
 | IS-9 | the isolation walk on a process holding a list another process also holds | refused |
-| IS-10 | the owner's document is torn down with children in 4 spawn groups | `kill_owner` acknowledged; children gone before the contexts are freed |
+| IS-10 | the owner's document is torn down with children in 4 spawn groups (`SpawnContext.IS10_TeardownWithChildrenInFourSpawnGroups`, S3b) | `pool.kill_owner` acknowledged; the children gone before the contexts are freed (ASan) |
+
+As built in S3b (`threaded-impl/S3.md` section 4: counts and outcomes, no wall-clock assertion;
+the cells that count threads are skipped with no workers and set
+`state_exec.locks.threading=shared`). A parent there is a process in a group whose channel prefix
+is its own name and chroot (a document group's shape), so its children's messages reach it (4.15,
+"Messaging"). Besides IS-3, IS-4, IS-5, IS-8 and IS-10 above, in S3.md section 4's names:
+- `state_exec_groups_test`: `Groups.SI01_NoSpawnSetSameResults` (one program with a set of 3 and
+  with none: equal results and steps, parent's and each child's; with none, the children in the
+  parent's group and the fallback noted), `SI02_DeterministicPlacement` (two deterministic runs:
+  equal pids, placement, steps and result), `SI03_InspectOfAnIsolatedChild` (`inspect` of a live
+  child gives its published row, of an ended one the set's), `SI04_AtThreadsZero` (a set at
+  threads 0: every child on the host thread; results and steps equal threads 4's),
+  `SI05_PlainSpawnFromAMovableParent` (a movable parent `spawn`s, is moved, then reaped: the plain
+  child runs on and is served in the old group; ASan, TSan) and
+  `SS01_ASetDestroyedDuringASpawnBurst` (each spawn of 4 parents' burst placed and later killed,
+  or refused with `RuntimeError`; the gate's count back to 0; ASan, TSan);
+- `state_exec_moves_test`: `Moves.MV01_MovableOnlyWithoutAHook` (`make_spawn_context` with an
+  `after_register`: children not movable and the move refused; with none, or with
+  `spawn_flags{movable}`: movable and adopted);
+- `state_exec_router_test`: `Router.RT02_AGroupZeroParentMeetsItsChild` (a group-0 parent with no
+  prefix and its spawn-group child exchange messages both ways; the router on while the set
+  lives) and `Router.KO04_KillOwnerDuringSpawnsAndMoves` (`pool.kill_owner` during a spawn burst
+  and moves between set groups: it returns, and no child is live, queued or made after it).
+
+The implementers' own, beside them: `IsolatedSpawn.*` and `SpawnContext.S3b_*`
+(`state_exec_intrinsics_test`: the fallback and its copy, `args` unbound without it, the closure
+refusal, the argument checks, a child's own account, the frozen default base and the movable rule,
+a plain child of a forwarder, the foreign-future check through `resolved()`, `make_movable`'s
+rebind, the per-call async function); `Groups.S3bI_*` (the set's request, the owned fallback,
+`inspect` of a row published elsewhere, a `host_proxied` wrapper following the pumping group, the
+verify pump hook); `SpawnSet.*` (`exec_pool_test`: construction and peers, one set per owner,
+placement, refusals, the ended ring's last 1024, each drive, `retire`, a teardown that ends only
+its own groups' children, a placement racing the teardown); `PoolKillOwnerGate.*`
+(`state_exec_router_test`: a spawn entry at an undriven group or listed after the read refused, a
+throw reopening the gate, two calls nesting, the 10 s bound, a refused call never closing it);
+`AriadneIsolatedDocs.S3bA_*` (`ariadne_runtime_test`, 4.12's spawn set); pycvc's `test_s3by_*`
+(`test_pycvc_exec_pool.py`, 4.12's spawn sets for pooled `Exec`s). The cases in `SAN_REQUIRED_S3B`
+are required lines in every sanitizer leg, with `mt.isolated_spawn`'s point.
 
 ### 8.6 Hosts (AR)
 
@@ -5025,7 +5522,7 @@ its quick suite in CTest (`state_exec_router_model_test`) and its deep one in `l
 | AR-3b | 1b | an isolated `any` document at threads 4 under `CVC_EXEC_FORCE_MOVE`: an AppRuntime async verb with a done channel, a stream opened, posted to from a producer thread and closed, and a request to the suite's local HTTP server, each call held at a gate (`AriadneFrames.AR03b_ProvidersPostToTheirGroup`; required in both TSan legs) | each call is tracked by the document's group, never group 0; the done message, the stream's `live` and `closed` and the producer's seq reach a resident in the group; group 0's ingress count does not move across the action (`ingress_posts_for_test`), and it holds no message; a worker pumped the group, and an `any` probe in the action ran off the frame thread |
 | AR-4 | 1a | `pycvc.ExecPool(app, threads=8).run_all` of 64 fib programs; the same with a Python native; `fresh_env=True` (`test_ar04_run_all`) | correct results; with the native, at most one Python call at a time (a counter in the native); a fresh env per program. Scaling is recorded by the bench (`mt.groups`), not asserted |
 | AR-5 | 3 | an isolated `any` document with `parallel_actions: 4`, 8 actions in one frame, beside a local mount's action and a sandboxed mount's (`AriadneFrames.AR05_ParallelActions`, S3d) | ran on at least two threads (skipped with no workers); each completed in its drain; host-proxied verbs ran on the frame's thread; mount-scoped and sandboxed actions ran in the document's group |
-| AR-6 | 3 | a pycvc `Exec` program spawning 8 isolated children that report by message | correct; children on several threads; `Exec.run` wakes on their messages |
+| AR-6 | 3 | a pooled pycvc `Exec`'s program (`ExecPool(spawn_groups=k)`) spawning 8 isolated children that report by message, through `ExecPool.run` and through `run_all` (`test_pycvc_exec_pool.py::test_ar06_isolated_children`, S3b; S3-Q13: a plain `Exec` falls back) | correct; children on at least two threads; the parent wakes on each message; no idle-timeout kill (TSan leg) |
 | AR-7 | 2 | `exec_coordinator` with a pool attached: 16 local jobs | each in a job group; results correct; control from a bus thread is TSan-clean |
 
 As built in Stage 1b: the Ariadne cases are in `ariadne_runtime_test.cpp` (the section's own at its

@@ -171,7 +171,7 @@ A scenario whose gate could pass without judging anything has an entry in the ru
 `GATE_GUARDS`, for the metrics it names (`mt.ariadne_docs`' `extra.helper_wakes`,
 `extra.wakes_per_frame` and `extra.worker_pumps`; `mt.groups`' `extra.of_ceiling` and
 `extra.speedup`; `mt.groups.move`'s `extra.ns_per_move`; `mt.cross_group_msg`'s
-`extra.wake_p50_ns`):
+`extra.wake_p50_ns`; `mt.isolated_spawn`'s `extra.of_groups`):
 
 - **vacuous**: metrics each row must hold at least at one of its params, else the point prints
   `FAIL (vacuous: ...)`. For `mt.ariadne_docs`, `extra.isolated` and `extra.any_groups` at `docs`:
@@ -191,6 +191,12 @@ vacuous (`force_move` added no move: no other worker to move to, or `CVC_EXEC_FO
 both pools). `mt.cross_group_msg`'s `extra.wake_p50_ns` judges `pattern=pingpong span=cross k=1`
 only (other points are n/a: one group, fan-out, broadcast, and several pairs, which at t=1 queue
 behind each other) and needs `extra.receipts` at least 1, else the point fails as vacuous.
+`mt.isolated_spawn`'s `extra.of_groups` judges `spawn=isolated` only (`spawn=plain`, the CTest
+pin's twin, is n/a: recorded, not gated) and needs two bounds, else the point fails as vacuous:
+`extra.threads_seen` at least 2 (its children ran on fewer than two threads: no pool threads, or
+every child in one group, so there was no parallelism to compare) and `extra.child_ns` at least
+10^6 (its children did under 1 ms of work each on one thread, where the gate is stated for
+children of at least 1 ms, whose spawn costs little beside their work).
 
 It exits 1 when a point fails, a matching point has a failed rep or leaves the gate vacuous,
 nothing matches, every point is n/a, or a control fails. Otherwise it exits 2 when a point is
@@ -242,7 +248,15 @@ as `state_exec_bench_gates` (`src/cvc/tests/state_exec_bench_gates.cmake`, a `cm
   pump=fork_join,continuous`, then `compare RUN RUN --pair span=one:cross --metric steps_total
   --threshold 0 --fail-on-change`: the same programs take the same steps across groups, through
   the router, as in one group with it off (threaded execution's Stage 2b), 12 pairs. A
-  cross-group point that failed its checks (routing off included) fails it.
+  cross-group point that failed its checks (routing off included) fails it;
+- `mt.isolated_spawn --smoke` at `--size t=1,2 --size spawn=plain,isolated`, then `compare RUN RUN
+  --pair spawn=plain:isolated --metric steps_total --threshold 0 --fail-on-change`: a parent's
+  `spawn-isolated` children, placed in a spawn set's groups and reporting by message through the
+  router, take the steps the same children take spawned with `spawn` in the parent's group, at
+  threads 0 (t=1, every group pumped on the caller) and with a worker (t=2, the children on two
+  threads), point by point (threaded execution's Stage 3b: a spawn entry adds no step to a child).
+  An isolated point that failed its checks (a set that refused, or a child that fell back to the
+  parent's group) fails it.
 
 Every command must exit 0. The test is registered where the tool test is (a working Python 3),
 and only for Release and RelWithDebInfo: MSVC's Debug STL allocates for its iterator debugging,
@@ -276,8 +290,8 @@ so the allocation count is a Release number. With a single-config generator it e
   thread) would still inherit the pin, so on Linux the scenarios that start threads
   (`async.*`, `msg.ingress`, `mt.*`; `spawns_threads` in `--list-json`) run with the driver
   unpinned, and their records say `pin_cpu: -1`. The pool scenarios (`mt.groups`,
-  `mt.groups.async`, `mt.groups.move`, `mt.groups.flood`, `mt.state_tree`, `mt.ariadne_docs`) are
-  the exception: their `exec_pool`
+  `mt.groups.async`, `mt.groups.move`, `mt.groups.flood`, `mt.state_tree`, `mt.ariadne_docs`,
+  `mt.isolated_spawn`) are the exception: their `exec_pool`
   places its workers, the region leaves them placed, and a pinned driver moves for the point to
   the CPU the pool keeps for its caller (mt.groups, "Placement").
 - **Keep the pinned core's SMT sibling idle.** The header and the records (`pin_sibling`) name the
@@ -1194,6 +1208,43 @@ pool's (`pumps`, `worker_pumps`, `helper_wakes`, `effective_threads`, and contin
 send time, and the router is on exactly when `span=cross`. A cross-group point first checks that a
 send reaches its key's home (it fails at once while the router does not route).
 
+### mt.isolated_spawn (async)
+
+Threaded execution's Stage 3b (td 4.15, 6.3; S3.md section 6): one parent's `spawn-isolated`
+children in a spawn set's groups, against an `mt.groups`-shaped baseline doing their work in the
+same rep. The parent runs in an exec_group of its own whose channel prefix is its name, under the
+owner `bench.is`, on the app's `exec_pool` with `t - 1` workers and the caller (`t` 1, 2, 4, 8). It
+spawns `k` (32) children, each running fib `fib` (18: over 1 ms of CPU) and sending the result as
+text to a key the parent's group homes, then takes the `k` messages and sums them:
+
+- `spawn=isolated` spawns them with `spawn-isolated` into a spawn set (`cvc::spawn_set`) of `t`
+  groups for the owner, drive `listed`, pumped with the parent's group by `pump_all` rounds; each
+  child goes to the group with the fewest live processes. The children's spawn context is
+  `make_spawn_context` over a frozen base with `(bench-tid)`, which notes the calling thread, and
+  `spawn_flags{movable}` (the host's promise: the native captures no scheduler, host or group);
+- `spawn=plain` runs the same parent with `spawn`, its children in its own group: the CTest pin's
+  twin ("Gates in CTest"), recorded and never gated.
+
+Each rep also runs the children's work as `k` plain processes in one group (the one-thread run)
+and spread over `t` groups (the baseline: group j runs it `k / t` times, once more for j below
+`k % t`). The app's lock manager is shared (`state_exec.locks.threading=shared`) at every `t`.
+Smoke: t 1 and 2, k 4, fib 10.
+
+Records `extra.speedup` (the one-thread run's time over the parent's, from its submit to its end)
+and `extra.baseline_speedup` (the one-thread run's over the baseline's), and `extra.of_groups`, the
+first over the second: the ratio the gate below judges, taken in one rep so the machine's state
+falls on both alike. Also `extra.threads_seen` (the distinct threads the children ran on, from
+`(bench-tid)`), `extra.children_per_group` (the set's groups' child counts, or the parent's group's
+for `plain`) with `children_min` and `children_max`, `extra.child_ns` (a child's work on one
+thread: the one-thread run over `k`), `one_thread_ns`, `baseline_ns`, `set_groups`, `pool_threads`,
+the pool's `pumps`, `worker_pumps`, `helper_wakes` and `effective_threads`, `rounds`,
+`router_active`, `caller_cpu` and, for `isolated`, `children_with_parent` (0). A rep fails unless
+the parent returns `k` times fib(`fib`), all `k` children ran in the groups the mode names, and for
+`isolated` none fell back to the parent's group (no spawn set for the owner). `steps_total` is
+every group's steps over the parent's run and its children's last steps. With no pool threads
+(`t=1`, or a build without threads) every group is pumped on the caller: no parallelism, and the
+point prints a `note:` line. The sanitizer jobs run its point at `t=4 k=8 fib=14`.
+
 ### mt.groups.flood (async)
 
 `n` (2000) tiny programs, flood.small's (`(+ 1 2)` and a 10-iteration loop, alternating, as
@@ -1282,7 +1333,9 @@ while a document is in it). Extras:
 - `effective_threads`, `ticks_per_frame` (1 when every document took every frame's tick) and
   `caller_cpu`;
 - `action_groups`: the action groups beside the documents' own (threaded Stage 3, S3d), 0 unless
-  `CVC_BENCH_PARALLEL_ACTIONS` is set.
+  `CVC_BENCH_PARALLEL_ACTIONS` is set;
+- `spawn_groups`: the groups of the documents' spawn sets (threaded Stage 3, S3b;
+  `Runtime::spawn_groups()`), 0 unless `CVC_BENCH_SPAWN_GROUPS` is set.
 
 Where libcvc was built without yaml-cpp (no `.ari` loader) every point is skipped.
 
@@ -1294,6 +1347,13 @@ parameters master's binary records and `compare` matches the two: keep such runs
 own, and tell them apart by `extra.action_groups`. `any_groups` and `wakeable` leave the action
 groups out (the small-frames gate reads them as without the knob). Unset: nothing is written, as
 before S3d.
+
+**`CVC_BENCH_SPAWN_GROUPS=k`** (S3b; S3.md sections 6 and 8) sets `ariadne.exec.spawn_groups: k`
+the same way, so each isolated `any` document gets a spawn set of k groups, pumped every frame
+beside its own. The documents spawn nothing, so the groups stay idle and the point records what
+idle spawn groups cost a frame; recorded, never gated. Tell such runs apart by
+`extra.spawn_groups`, and keep them in a file of their own. `any_groups` and `wakeable` leave the
+spawn groups out too. Unset: nothing is written, as before S3b.
 
 ### Threaded execution's Stage 1 gates
 
@@ -1512,6 +1572,31 @@ The method is Stage 2a's.
   CTest"); the sanitizer legs run `mt.cross_group_msg --size t=4 --size k=4 --size m=20` in both
   pump modes (12 points) and require its six cross-group points (`SAN_REQUIRED_S2B`;
   docs/TESTING.md, "The Sanitizer Jobs").
+
+### Threaded execution's Stage 3b gates
+
+S3b is isolated spawns (td 4.12, 4.15; threaded-impl/S3.md section 6). The method is Stage 2a's.
+
+- **Regression**: `steps_total` unchanged on the regression family against master (`compare
+  --metric steps_total --threshold 0 --fail-on-change`), and `msg.*` with no spawn set within 3 %
+  (as Stage 2b's): RT-1's fast path, the router never consulted without a spawn set, an action
+  group or a prefix.
+- **Isolated spawns' speedup**: `mt.isolated_spawn` at `t=8`, children of at least 1 ms of work,
+  `extra.of_groups` at least 0.8 (`GATE_GUARDS` judges `spawn=isolated` only, and fails as
+  vacuous a point whose children ran on fewer than two threads or did under 1 ms of work each):
+
+  ```sh
+  python3 $B run --scenario mt.isolated_spawn --size t=8 --reps 5 --out s3b_isolated.jsonl
+  python3 $B gate s3b_isolated.jsonl --scenario mt.isolated_spawn --where t=8 \
+      --metric extra.of_groups --min 0.8 --max-noise 10
+  ```
+
+- **Recorded**: `mt.isolated_spawn` at the other `t`; `mt.ariadne_docs` with spawn groups on
+  (`CVC_BENCH_SPAWN_GROUPS`, above: what idle spawn groups cost a frame).
+- **In CTest and CI**: `state_exec_bench_gates` pins isolated children's `steps_total` to plain
+  spawn's, point by point at t=1 and t=2 ("Gates in CTest"); the sanitizer legs run
+  `mt.isolated_spawn --size t=4 --size k=8 --size fib=14` and require its isolated point
+  (`SAN_REQUIRED_S3B`; docs/TESTING.md, "The Sanitizer Jobs").
 
 ### mt.pycvc_threads (pycvc)
 
