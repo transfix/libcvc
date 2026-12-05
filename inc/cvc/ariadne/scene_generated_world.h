@@ -44,8 +44,10 @@
 #include <cstdint>
 #include <cvc/ariadne/data.h>
 #include <cvc/world/generated_world.h>
+#include <cvc/world/world_spec.h> // a node's world identity: its spec, id and digest
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -62,6 +64,7 @@ class flow_velocity;
 
 namespace ariadne {
 
+struct GeneratedWorldKeys;
 struct ResolvedFile;
 struct SceneNode;
 
@@ -96,14 +99,15 @@ struct SceneColliders {
 };
 
 // The params a generated_world node states: its preset's counts and relief, then the counts,
-// relief, water level, ontology and generators it gives.
+// relief, water level, ontology and generators it gives. Its seed is read exactly
+// (world::world_seed_from_text).
 cvc::world::generated_world_params generated_world_params_from(const SceneNode &n);
 
 // The building archetypes for node n: its `building_library` (a URI or a path relative to the
-// document), else $CVC_NAV_BUNDLE (a buildings.glb, or a directory holding one), else the wasm
-// mount /bundle/buildings.glb. The first that loads wins, each loaded once per process (with the
-// model handlers of the app that first asks); empty when none does (the city's buildings are then
-// procedural).
+// document), then where every host looks (world::building_library_search: $CVC_NAV_BUNDLE, the
+// wasm mount /bundle/buildings.glb). The first that loads wins, each loaded once per app (with its
+// model handlers); empty when none does (the city's buildings are then procedural, and the world's
+// spec names no library).
 const cvc::world::building_library &generated_world_library(cvc::app &app, const SceneNode &n,
                                                             std::vector<std::string> *warnings);
 // The same from a building_library URI (empty: none) relative to `base_dir`; `owner` names who
@@ -112,6 +116,71 @@ const cvc::world::building_library &generated_world_library(cvc::app &app, const
                                                             const std::string &base_dir,
                                                             const std::string &owner,
                                                             std::vector<std::string> *warnings);
+// The same with its file: its path and its bytes as the spec's building_library input.
+cvc::world::building_library_file
+generated_world_library_file(cvc::app &app, const std::string &uri, const std::string &base_dir,
+                             const std::string &owner, std::vector<std::string> *warnings);
+
+// A document's world by its id (WORLD_IDENTITY.md section 6): a generated_world node with
+//   world: { id: <id or a prefix of 8 or more>, registry: worlds.jsonl }   or
+//   world: { spec: world.json }
+// (each file a URI or a path relative to the document; the registry's specs and the spec are
+// added to the app's registry) starts with that world, its params in its keys. Empty when the
+// node names none; a world it names that cannot be resolved warns and is empty.
+std::optional<cvc::world::world_spec> document_world_spec(cvc::app &app, const SceneNode &n,
+                                                          std::vector<std::string> *warnings);
+
+// A generated_world node's identity (WORLD_IDENTITY.md section 6, WI3): what it makes its worlds
+// from beyond its keys, its building library and its terrain_file, both by content, and the spec,
+// id and digest of the world it shows, which it publishes as world.spec, world.id and
+// world.digest. Each host's node holds one (GeneratedWorldRuntime, cvcGL's realizer).
+class GeneratedWorldIdentity {
+public:
+  GeneratedWorldIdentity();
+  // Node n's: its building library found (generated_world_library_file) and its document's
+  // directory, for a relative terrain_file.
+  GeneratedWorldIdentity(cvc::app &app, const SceneNode &n, std::vector<std::string> *warnings);
+  ~GeneratedWorldIdentity();
+  GeneratedWorldIdentity(GeneratedWorldIdentity &&) noexcept;
+  GeneratedWorldIdentity &operator=(GeneratedWorldIdentity &&) noexcept;
+
+  // The node's building library (empty: the city's buildings are procedural).
+  const cvc::world::building_library &library() const;
+
+  // The spec of the world params `p` make here (p as the keys hold them: its terrain_file a URI or
+  // a path relative to the document): the building library and the terrain_file as inputs, by
+  // content, the terrain_file resolved and hashed once per name. Throws std::runtime_error when the
+  // terrain_file cannot be had, std::invalid_argument for params no spec holds.
+  cvc::world::world_spec spec_of(const cvc::world::generated_world_params &p);
+  // What the rebuild check compares (poll_generated_world, F7): spec_of(p)'s id, or, when it cannot
+  // be made, a text that says why (never an id).
+  std::string request_of(const cvc::world::generated_world_params &p);
+  // What a spec's world is made from here: its params with its terrain_file's local path (`file`
+  // keeps a fetched one alive until the world is made) and its building library, every input found
+  // here and checked against its SHA-256. Throws std::invalid_argument naming an input that is
+  // not here or differs.
+  cvc::world::generated_world_params params_of(const cvc::world::world_spec &s, ResolvedFile &file,
+                                               const cvc::world::building_library **library);
+
+  // A spec to make at the next "follow" request (SceneWorld::follow_generated,
+  // GeneratedWorldRelay): the relay's, exactly, rather than what the keys make here. Taken by
+  // poll_generated_world.
+  void follow(const cvc::world::world_spec &s);
+  std::optional<cvc::world::world_spec> take_follow();
+
+  // The world shown: made from `s` (registered in the app's world_registry), with digest `d`.
+  // world.spec, world.id and world.digest say so.
+  void shown(cvc::app &app, const GeneratedWorldKeys &k, const cvc::world::world_spec &s,
+             const cvc::world::world_digest_result &d);
+  // Its spec, id ("" before the first world) and digest.
+  const cvc::world::world_spec &spec() const;
+  const std::string &id() const;
+  const cvc::world::world_digest_result &digest() const;
+
+private:
+  struct impl;
+  std::unique_ptr<impl> _impl;
+};
 
 // ── A generated world as a dataset (data.h; ARIADNE_WORLDS section 18.8) ──
 
@@ -129,12 +198,19 @@ std::string generated_world_data_name(const SceneNode &n);
 // `generated` the world as made. `bundle` is w's bundle when it was written already (off the
 // frame thread: cvc::world::generated_world_bundle), else it is written here. Where no glb can be
 // written (Assimp off), `bundle` is empty, or the bundle fails (it warns), the dataset is the
-// world as made. Returns the store path.
+// world as made. With `identity` (the world shown's), the dataset records its spec, id and digest
+// (world_spec, world_id and world_digest beside `generated`: dataset_world_identity). Returns the
+// store path.
 std::string publish_generated_world(cvc::app &app, const std::string &bind_prefix,
                                     const SceneNode &n,
                                     std::shared_ptr<const cvc::world::generated_world> w,
                                     std::vector<std::string> *warnings,
-                                    const cvc::world::city_bundle_files *bundle = nullptr);
+                                    const cvc::world::city_bundle_files *bundle = nullptr,
+                                    const GeneratedWorldIdentity *identity = nullptr);
+// The identity a generated world's dataset records (publish_generated_world): its spec's JSON,
+// its id and its digest, each where asked. False when it records none.
+bool dataset_world_identity(cvc::app &app, const std::string &path, std::string *spec,
+                            std::string *id, std::string *digest);
 
 // A dataset's world (its `world`, the colliders a body on it gets) and the generated world that
 // made it (its `generated`), from its store path or a link to it; null when it has none.
@@ -156,6 +232,10 @@ struct GeneratedWorldKeys {
   // (GeneratedWorldRelay): world.server.status; and the rcon password an "rcon" request sends,
   // world.server.password (cleared as it is sent).
   std::string server_status, server_password;
+  // The world shown, by its identity (WORLD_IDENTITY.md section 6): world.spec (its spec's JSON),
+  // world.id (its id; writing another id, or a prefix of 8 or more, loads that world from the
+  // app's registry) and world.digest (its digest).
+  std::string spec, id, digest;
 };
 
 // The keys for node n under `bind_prefix`, each seeded from `base` (and `color`, a
@@ -171,7 +251,9 @@ cvc::world::generated_world_params
 read_generated_world_params(cvc::app &app, const GeneratedWorldKeys &k,
                             const cvc::world::generated_world_params &base);
 
-// The params as one string: two worlds from the same signature are the same world.
+// The params as one string, for a person to read. It leaves out the cell, the terrain's and the
+// raster's caps and the waterline slivers, and prints reals to six places, so it does not tell two
+// worlds apart: the rebuild check compares world ids (GeneratedWorldIdentity::request_of).
 std::string generated_world_signature(const cvc::world::generated_world_params &p);
 
 // Set the keys to p's params: the seed, the size, the counts, the relief, the water level, the
@@ -180,6 +262,10 @@ std::string generated_world_signature(const cvc::world::generated_world_params &
 // `preset` along with it).
 void write_generated_world_keys(cvc::app &app, const GeneratedWorldKeys &k,
                                 const cvc::world::generated_world_params &p);
+// Set the keys to spec s's: its preset first, then its params (write_generated_world_keys), its
+// terrain_file the name its input was given. The caller moves the poll's `preset` along with it.
+void write_generated_world_spec_keys(cvc::app &app, const GeneratedWorldKeys &k,
+                                     const cvc::world::world_spec &s);
 
 // p with its terrain_file a local path (a URI, or a path relative to `base_dir`); `f` keeps a
 // fetched file alive until the world is made. Throws std::runtime_error when it cannot be had.
@@ -187,38 +273,50 @@ cvc::world::generated_world_params
 resolve_generated_world_file(cvc::app &app, cvc::world::generated_world_params p,
                              const std::string &base_dir, ResolvedFile &f);
 
-// The world for p, at once. On a failure (an unknown generator, a missing DEM) world.status says
-// why, a warning names node n, and the world is made from the default generators instead, which
-// the keys then name; `p` is left as the params of the world made.
+// The world for p, at once: `exact`'s world when given (a document's world by its id,
+// document_world_spec), else the world p makes with the node's inputs. On a failure (an unknown
+// generator, a missing DEM, an input not here) world.status says why, a warning names node n, and
+// the world is made from the default generators instead, which the keys then name; `p` is left as
+// the params of the world made. `id` shows it (GeneratedWorldIdentity::shown).
 std::shared_ptr<cvc::world::generated_world>
 first_generated_world(cvc::app &app, const GeneratedWorldKeys &k, const SceneNode &n,
-                      cvc::world::generated_world_params &p,
-                      const cvc::world::building_library *library,
-                      std::vector<std::string> *warnings);
+                      cvc::world::generated_world_params &p, GeneratedWorldIdentity &id,
+                      std::vector<std::string> *warnings,
+                      const cvc::world::world_spec *exact = nullptr);
 
 // world.stats.{props, buildings, occupied, terrain} and world.status for w.
 void publish_generated_world_stats(cvc::app &app, const GeneratedWorldKeys &k,
                                    const cvc::world::generated_world &w);
 
-// What the keys ask for this frame. Regenerate (or Randomize, which steps world.seed first) asks
-// for a new world from the keys as they are; so does any changed key while world.auto is on.
-// Otherwise an edit only marks the world pending (world.pending). A new preset quick-sets the
-// counts, relief and water level. Stop ends a job under way. `preset` is the preset the counts last
-// came from and `sig` the signature of the world shown or being made; both are updated, and the
-// request key is cleared. A "follow" request (SceneWorld::follow_generated, GeneratedWorldRelay)
-// makes a new world as Regenerate does, but it is not the panel's: `asked` stays false.
+// What the keys ask for this frame. Regenerate (or Randomize, which steps world.seed with
+// world::next_world_seed first) asks for a new world from the keys as they are; so does any changed
+// key while world.auto is on. Otherwise an edit only marks the world pending (world.pending). A new
+// preset quick-sets the counts, relief and water level. Writing world.id another world's id (or a
+// prefix of 8 or more) loads that world: its spec from the app's registry, its params into the
+// keys; one the registry does not have says so in world.status, and world.id goes back to the
+// world shown. Stop ends a job under way. `preset` is the preset the counts last came from and
+// `sig` the request (GeneratedWorldIdentity::request_of, the id) of the world shown or being made;
+// both are updated, and the request key is cleared. A "follow" request (SceneWorld::
+// follow_generated, GeneratedWorldRelay) makes a new world as Regenerate does, the spec it was
+// given (GeneratedWorldIdentity::follow) when there is one, but it is not the panel's: `asked`
+// stays false.
 struct GeneratedWorldPoll {
   bool stop = false;    // a "stop" request
   bool save = false;    // a "save" request: save_generated_world
   bool rcon = false;    // an "rcon" request: GeneratedWorldRelay::login
-  bool rebuild = false; // make a new world from `params`
+  bool rebuild = false; // make a new world from `spec` (its params are `params`)
   bool asked = false;   // the rebuild is the panel's (Regenerate, Randomize, an edit with
-                        // world.auto on), not a follow
+                        // world.auto on, a world loaded by id), not a follow
+  bool follow = false;  // the rebuild is a follow's
   cvc::world::generated_world_params params;
+  // The world to make. When it cannot be made here (its terrain_file is not to be had), `error`
+  // says why and the spec is empty: the host says so in world.status and makes nothing.
+  cvc::world::world_spec spec;
+  std::string error;
 };
 GeneratedWorldPoll poll_generated_world(cvc::app &app, const GeneratedWorldKeys &k,
                                         const cvc::world::generated_world_params &base, int &preset,
-                                        std::string &sig);
+                                        std::string &sig, GeneratedWorldIdentity &id);
 
 // A "save" request (world_controls' Save, ARIADNE_WORLDS section 18.8, GB4): the node's dataset at
 // `data_path`, the world shown, saved as world.save.file (data_save_files: a directory beside the
@@ -253,10 +351,11 @@ public:
   GeneratedWorldRelay &operator=(const GeneratedWorldRelay &) = delete;
 
   // The relay's world for `node` into the keys, when it is new and not `sig`'s (the world shown or
-  // being made); `preset` moves with it (poll_generated_world's). Also writes the relay's reply to
-  // the last ask() into world.server.status, once it has come. True when it asked for a follow.
+  // being made, as GeneratedWorldIdentity::request_of names it); `preset` moves with it
+  // (poll_generated_world's). Also writes the relay's reply to the last ask() into
+  // world.server.status, once it has come. True when it asked for a follow.
   bool follow(cvc::app &app, const GeneratedWorldKeys &k, const std::string &node, int &preset,
-              const std::string &sig);
+              const std::string &sig, GeneratedWorldIdentity &id);
   // Send the panel's rebuild to the relay, when this host is joined to one that runs `node`.
   // True when it went: the caller makes nothing, and puts the poll's `sig` back as it was.
   bool ask(cvc::app &app, const GeneratedWorldKeys &k, const std::string &node,
@@ -292,6 +391,9 @@ public:
   const GeneratedWorldKeys &keys() const;
   // The world's dataset (publish_generated_world): its store path. The colliders are its world.
   const std::string &data_path() const;
+  // The world's identity: its spec, id and digest, and the node's inputs.
+  GeneratedWorldIdentity &identity();
+  const GeneratedWorldIdentity &identity() const;
 
   // Read the keys and requests; make a new world when asked. True when one was made. A failure
   // keeps the world and says why in world.status (and in `warnings`).

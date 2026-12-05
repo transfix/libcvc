@@ -70,6 +70,9 @@
 //   status                a line saying so
 //   on.<node>             1 for each node of the world on, 0 for the others' (their visible:)
 //   grid.{rows,cols,cell,occupied,summary}   with the block's cell: the world on's grid (grid())
+//   id, digest            the world on's generated worlds by their identity (world_id,
+//                         world_digest; WORLD_IDENTITY.md section 6), comma-separated in its
+//                         nodes' order; empty for a world with none
 
 #ifndef __CVC_ARIADNE_SCENE_WORLD_H__
 #define __CVC_ARIADNE_SCENE_WORLD_H__
@@ -80,6 +83,7 @@
 #include <cvc/core/world_clock.h>
 #include <cvc/physics/field.h>
 #include <cvc/physics/types.h>
+#include <cvc/world/world_spec.h> // a generated world's identity: world_spec, world_id, world_digest
 #include <functional>
 #include <map>
 #include <memory>
@@ -346,10 +350,10 @@ public:
   void vehicle_ground(std::shared_ptr<const cvc::nav::world_grid> &grid,
                       std::shared_ptr<const cvc::height_field> &terrain);
   // The world on made again with `seed`, when it is a generated world this world runs (from_scene)
-  // and that is not its seed now: each of its generated_world nodes' seed key is set and its
-  // request key asks for a new world, which the next sync() makes. False when there is nothing to
-  // make (no such node, or the seed is already its).
-  bool regenerate_world(double seed);
+  // and that is not its seed now: each of its generated_world nodes' seed key is set (exactly:
+  // world::world_seed_text) and its request key asks for a new world, which the next sync() makes.
+  // False when there is nothing to make (no such node, or the seed is already its).
+  bool regenerate_world(std::uint64_t seed);
   // A generated_world node this world runs (from_scene): the params its world was made from, its
   // terrain_file as its key names it (the made world's is the path it resolved to). False for any
   // other node, or before it has a world.
@@ -361,6 +365,24 @@ public:
   // and the raster's caps, the waterline slivers) stay the document's.
   bool follow_generated(const std::string &node, const cvc::world::generated_world_params &params,
                         std::vector<std::string> *warnings = nullptr);
+  // The same from a spec (the relay's, WORLD_IDENTITY.md section 6): when its id is not the world
+  // the node has, its keys take its params and the next sync() makes that spec's world exactly
+  // (GeneratedWorldIdentity::follow). True when it asked.
+  bool follow_generated(const std::string &node, const cvc::world::world_spec &spec,
+                        std::vector<std::string> *warnings = nullptr);
+  // A generated_world node's world by its identity (WORLD_IDENTITY.md section 6): its spec, its id
+  // and its digest, layer by layer. A node this world runs (from_scene) has all three; one a
+  // renderer runs has what its dataset says (publish_generated_world): its spec and id, and its
+  // digest without the layers. Empty (an id "") for any other node, or before it has a world.
+  cvc::world::world_spec world_spec(const std::string &node) const;
+  std::string world_id(const std::string &node) const;
+  cvc::world::world_digest_result world_digest(const std::string &node) const;
+  // The id a generated_world node's world would have from `params` on this host (its inputs: the
+  // node's building library, the terrain_file by content): what follow_generated(params) makes.
+  // "" for any other node, or when the params cannot make a world here (a terrain_file not to be
+  // had).
+  std::string world_id_of(const std::string &node,
+                          const cvc::world::generated_world_params &params) const;
 
   // Take on the scene's vehicles (Scene::vehicles, the document's world: vehicles:): a
   // WorldVehicles under `vehicles_key` and `entities_key` (absolute state paths, <prefix>.vehicles

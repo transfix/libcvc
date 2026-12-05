@@ -16,14 +16,18 @@
 #include <algorithm>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cvc/core/app.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex, sha256_hasher
 #include <cvc/world/building_archetypes.h>
 #include <cvc/world/world_spec.h>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <locale>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -715,15 +719,14 @@ world_digest_result world_digest(const generated_world &w) {
 
 // ── a world from its spec ──
 
-generated_world generate_world(cvc::app &app, const world_spec &s,
-                               const world_input_resolver &resolve) {
+std::map<std::string, std::string> world_input_paths(cvc::app &app, const world_spec &s,
+                                                     const world_input_resolver &resolve) {
   if (s.generator != "generated_world")
     bad("generator '" + s.generator + "' is not one this build makes");
   if (s.version != generated_world_version)
     bad("generated_world version " + std::to_string(s.version) + "; this build makes version " +
         std::to_string(generated_world_version));
-  generated_world_params p = world_params_of(s);
-  building_library library;
+  std::map<std::string, std::string> out;
   for (const auto &[name, in] : s.inputs) {
     if (name != world_input_building_library && name != world_input_terrain_file)
       bad("input '" + name + "' is not one generated_world reads");
@@ -732,33 +735,173 @@ generated_world generate_world(cvc::app &app, const world_spec &s,
       bad("input '" + name + "' (" + in.sha256.substr(0, 12) + ") is not on this host");
     world_input here;
     try {
-      here = file_input(path);
+      here = file_input(app, path);
     } catch (const std::runtime_error &) {
       bad("input '" + name + "' is not at '" + path + "'");
     }
     if (here.sha256 != in.sha256)
       bad("input '" + name + "' at '" + path + "' is " + here.sha256.substr(0, 12) +
           ", not the spec's " + in.sha256.substr(0, 12));
-    if (name == world_input_terrain_file) {
-      p.terrain_file = path;
-    } else {
-      library = load_building_library(app, path);
-      // A library this build cannot read (no model loader, or no buildings in it) would make the
-      // procedural city instead: another world under the same spec.
-      if (library.empty())
-        bad("input '" + name + "' at '" + path + "' has no buildings this build can read");
-    }
+    out[name] = path;
+  }
+  return out;
+}
+
+generated_world generate_world(cvc::app &app, const world_spec &s,
+                               const world_input_resolver &resolve) {
+  const std::map<std::string, std::string> paths = world_input_paths(app, s, resolve);
+  generated_world_params p = world_params_of(s);
+  std::shared_ptr<const building_library> library;
+  if (const auto it = paths.find(world_input_terrain_file); it != paths.end())
+    p.terrain_file = it->second;
+  if (const auto it = paths.find(world_input_building_library); it != paths.end()) {
+    library = building_library_at(app, it->second).library;
+    // A library this build cannot read (no model loader, or no buildings in it) would make the
+    // procedural city instead: another world under the same spec.
+    if (library->empty())
+      bad("input 'building_library' at '" + it->second +
+          "' has no buildings this build can read");
   }
   {
     registry_slot &slot = app.slot<registry_slot>();
     std::lock_guard<std::mutex> lock(slot.m);
     slot.r.add(s);
   }
-  return generate_world(app, p, library.empty() ? nullptr : &library);
+  return generate_world(app, p, library ? library.get() : nullptr);
 }
 
 std::uint64_t next_world_seed(std::uint64_t seed) {
   return seed * 6364136223846793005ull + 1442695040888963407ull;
+}
+
+// ── what a host gives a spec ──
+
+std::uint64_t world_seed_from_text(const std::string &text) {
+  std::size_t a = 0, b = text.size();
+  while (a < b && std::isspace(static_cast<unsigned char>(text[a])))
+    ++a;
+  while (b > a && std::isspace(static_cast<unsigned char>(text[b - 1])))
+    --b;
+  const std::string t = text.substr(a, b - a);
+  if (!t.empty() && std::all_of(t.begin(), t.end(), [](char c) { return c >= '0' && c <= '9'; }))
+    return parse_seed(t);
+  // A real's text, from before seeds were exact: whole and in range, read without a locale.
+  try {
+    const std::int64_t q = parse_millionths(t, "seed");
+    if (q < 0 || q % 1000000 != 0)
+      bad("seed: '" + t + "' is not a whole number from 0");
+    return std::uint64_t(q / 1000000);
+  } catch (const std::invalid_argument &) {
+  }
+  // Past 9.2e12 (a double's 17-digit text of a big seed): whole by then, below 2^64.
+  double v = 0.0;
+  std::istringstream in(t);
+  in.imbue(std::locale::classic());
+  if (!(in >> v) || !(in >> std::ws).eof() || !std::isfinite(v) || v < 0.0 ||
+      v >= 18446744073709551616.0 || v != std::floor(v))
+    bad("seed: '" + t + "' is not an unsigned 64-bit integer");
+  return static_cast<std::uint64_t>(v);
+}
+
+std::string world_seed_text(std::uint64_t seed) { return std::to_string(seed); }
+
+generated_world_params effective_world_params(const std::string &json) {
+  ptree j;
+  try {
+    std::istringstream in(json.empty() ? std::string("{}") : json);
+    boost::property_tree::read_json(in, j);
+  } catch (const std::exception &e) {
+    throw std::runtime_error(std::string("world params are not a JSON object: ") + e.what());
+  }
+  generated_world_params base;
+  if (const auto preset = j.get_optional<int>("preset")) {
+    base.preset = *preset;
+    apply_world_preset(base);
+  }
+  return generated_world_params_from_json(json.empty() ? std::string("{}") : json, base);
+}
+
+std::vector<std::string> building_library_search(const std::string &given) {
+  std::vector<std::string> paths;
+  if (!given.empty())
+    paths.push_back(given);
+  if (const char *env = std::getenv("CVC_NAV_BUNDLE"); env && *env) {
+    const std::string e(env);
+    paths.insert(paths.end(), {e, e + "/buildings.glb", e + "/austin_south/buildings.glb"});
+  }
+  paths.push_back("/bundle/buildings.glb");
+  return paths;
+}
+
+namespace {
+// Each app's building libraries and file hashes, once per path (the Austin bundle is thousands of
+// meshes, and a big file takes a while to hash).
+struct input_files {
+  static constexpr const char *app_slot = "cvc.world.input-files";
+  std::mutex m;
+  std::map<std::string, building_library_file> libraries;
+  struct hashed {
+    std::uintmax_t size = 0;
+    std::filesystem::file_time_type time;
+    world_input input;
+  };
+  std::map<std::string, hashed> hashes;
+};
+} // namespace
+
+world_input file_input(cvc::app &app, const std::string &path) {
+  std::error_code ec;
+  const std::uintmax_t size = std::filesystem::file_size(path, ec);
+  const std::filesystem::file_time_type time =
+      ec ? std::filesystem::file_time_type() : std::filesystem::last_write_time(path, ec);
+  if (ec)
+    return file_input(path); // not a plain file here: read (and refused) as it is
+  input_files &f = app.slot<input_files>();
+  {
+    std::lock_guard<std::mutex> lock(f.m);
+    const auto it = f.hashes.find(path);
+    if (it != f.hashes.end() && it->second.size == size && it->second.time == time)
+      return it->second.input;
+  }
+  const world_input in = file_input(path);
+  std::lock_guard<std::mutex> lock(f.m);
+  f.hashes[path] = {size, time, in};
+  return in;
+}
+
+building_library_file building_library_at(cvc::app &app, const std::string &path) {
+  input_files &f = app.slot<input_files>();
+  {
+    std::lock_guard<std::mutex> lock(f.m);
+    const auto it = f.libraries.find(path);
+    if (it != f.libraries.end())
+      return it->second;
+  }
+  building_library_file out;
+  out.path = path;
+  out.library = std::make_shared<const building_library>(
+      path.empty() ? building_library() : load_building_library(app, path));
+  if (!out.library->empty()) {
+    try {
+      out.input = file_input(app, path);
+    } catch (const std::runtime_error &) {
+      out.library = std::make_shared<const building_library>();
+    }
+  }
+  std::lock_guard<std::mutex> lock(f.m);
+  return f.libraries.emplace(path, out).first->second;
+}
+
+building_library_file find_building_library(cvc::app &app, const std::string &given,
+                                            std::string *why) {
+  for (const std::string &p : building_library_search(given)) {
+    building_library_file L = building_library_at(app, p);
+    if (!L.empty())
+      return L;
+    if (why && p == given && !given.empty())
+      *why = "'" + given + "' holds no buildings";
+  }
+  return building_library_at(app, "");
 }
 
 } // namespace world
