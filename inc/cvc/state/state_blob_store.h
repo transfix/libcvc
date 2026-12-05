@@ -81,6 +81,25 @@ public:
 std::string sha256_hex(const std::vector<unsigned char> &bytes);
 std::string sha256_hex(const unsigned char *data, std::size_t len);
 
+// SHA-256 over bytes given a piece at a time: update() as often as needed, then hex() once (the
+// lowercase digest sha256_hex gives for the same bytes in one piece). For large inputs that should
+// not be copied into one buffer (a generated world's layers, world_spec.h's world_digest).
+class sha256_hasher {
+public:
+  sha256_hasher();
+  void update(const void *data, std::size_t len);
+  void update(const std::string &bytes) { update(bytes.data(), bytes.size()); }
+  // The digest. The hasher is spent: a later update() or hex() throws std::logic_error.
+  std::string hex();
+
+private:
+  std::uint32_t _state[8];
+  unsigned char _block[64];
+  std::size_t _fill = 0;
+  std::uint64_t _total = 0;
+  bool _done = false;
+};
+
 // ----------------
 // cvc::memory_state_blob_store
 // ----------------
