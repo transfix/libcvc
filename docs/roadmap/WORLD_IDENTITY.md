@@ -1,6 +1,8 @@
 # World identity: one hash, the same world everywhere (WI1–WI7)
 
-Status: design, revision 1 (2026-12-04). Nothing here is built. It extends
+Status: design, revision 1 (2026-12-04). **WI1 approved by the owner 2026-12-05 and in progress; the F1 fix
+(`theme` in the relay's `world_on`) started as its own small PR.** §10's questions are still open; WI1 uses the
+defaults proposed there. Nothing else here is built. It extends
 [`GENERATED-WORLD-ROADMAP.md`](GENERATED-WORLD-ROADMAP.md) G5 (the replicated world descriptor: "clients generate
 locally; only the descriptor crosses the wire") and [`ARIADNE_WORLDS.md`](ARIADNE_WORLDS.md) §18.8 (GB1's bundle
 content hash; GB5's still-open "the dataset's hash and revision in `world_on`, so a client checks the world it made
