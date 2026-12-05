@@ -3175,11 +3175,16 @@ TEST(Family, AForkFamilyKeepsWhatItShared) {
   cvc::state &node = from.tree("snap");
   const family_check check = from.sched.snapshot_family(family, node, {{"fam"}});
   ASSERT_TRUE(check.ok()) << check.message;
+  std::vector<std::weak_ptr<environment>> decoded_globals;
   {
     // The decode makes one scope of the let scope both members' box closes over, and gives each
-    // member a global scope of its own.
-    const decoded_family d = decode_family(node);
+    // member a global scope of its own. Decoded in a context whose registry frees the cycle a
+    // global scope and its box close (global -> box -> let scope -> global) once both are gone.
+    decode_context dc;
+    const decoded_family d = decode_family(node, &dc.ctx);
     ASSERT_EQ(d.members.size(), 2u);
+    for (const process_ptr &m : d.members)
+      decoded_globals.push_back(m->state.global_env);
     EXPECT_NE(d.members[0]->state.global_env, d.members[1]->state.global_env);
     const auto scope_of = [](const process &p) -> const environment * {
       const value_t *b = p.state.global_env ? p.state.global_env->lookup("box") : nullptr;
@@ -3189,6 +3194,8 @@ TEST(Family, AForkFamilyKeepsWhatItShared) {
     ASSERT_NE(scope_of(*d.members[0]), nullptr);
     EXPECT_EQ(scope_of(*d.members[0]), scope_of(*d.members[1]));
   }
+  for (const std::weak_ptr<environment> &g : decoded_globals)
+    EXPECT_TRUE(g.expired()); // not leaked in a cycle
 
   async_world to(app);
   const family_restored back = to.sched.restore_family(node, natives_of(to));
