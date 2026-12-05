@@ -154,10 +154,12 @@ parent's lock default, so an action's child gives up after `ariadne.exec.lock_ti
 context is made from its parent's (`Runtime::Impl::spawn_child`), not looked up again by path: it
 runs on its parent's scheduler (an isolated document's group, §2.5), and a child of a chroot that
 was deleted meanwhile writes into the detached node its parent still holds, never a new node at the
-old path. It keeps the document's owner, so it is reaped with the document. A child an `init:`
-script spawns runs under the script's prefix with the same intrinsics and never waits for a lock
-either: it is stepped on the host thread with the script, so a busy request is as `:timeout 0`
-there too.
+old path. It keeps the document's owner, so it is reaped with the document. A
+`(spawn-isolated ...)` child is made the same way, with its own copy of its arguments and no value
+of its parent's, and for a spawn group when the document has them (§2.5, "Spawn groups"), where
+it has no document resources (no streams). A child an `init:` script spawns runs under the
+script's prefix with the same intrinsics and never waits for a lock either: it is stepped on the
+host thread with the script, so a busy request is as `:timeout 0` there too.
 
 **The read lane never parks.** It is bounded three ways (`ReactiveEngine`'s constants,
 [`ariadne.cpp`](../src/cvc/ariadne/ariadne.cpp)):
@@ -493,10 +495,53 @@ moves the document, as any placement change does. `Runtime::action_groups()` lis
   the document's channels goes to the document's group, its home, and arrives at that group's next
   drain, possibly a frame later, and one between two actions (or from a fork to its parent) on
   such a channel takes two hops. `(msg-pending)` of a document channel gives 0 in an action group.
-  `(ps)` and `(inspect)` see only the group they run in, so a resident's `(ps)` (the `processes`
-  component's, §6.5) misses the action groups' processes until `ps` merges groups (threaded Stage
-  2's S2c), and `(set-priority)` and `(get-priority)` of a pid in another of the document's groups
-  give `#f` and nil. Each idle action group costs one check per frame pump.
+  `(ps)` sees only the group it runs in, so a resident's `(ps)` (the `processes` component's,
+  §6.5) misses the action groups' processes until `ps` merges groups (threaded Stage 2's S2c), and
+  `(set-priority)` and `(get-priority)` of a pid in another of the document's groups give `#f` and
+  nil. `(inspect pid)` of one of the document's processes in another group gives the row that group
+  last published, with fewer fields than a local one (since S3b; a sandboxed program's gives nil).
+  Each idle action group costs one check per frame pump.
+
+**Spawn groups (`spawn_groups`).** The app tree's `ariadne.exec.spawn_groups: k` gives an isolated
+document whose group is `any` a spawn set of k groups beside its own, where its programs'
+`(spawn-isolated script [name] [priority] [args])` children run
+([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.12, 4.15; threaded Stage 3, S3b). It is read
+as `parallel_actions` is: a whole number from 1 to 64 (a larger one counts as 64); 0, the default,
+unset or anything else gives none. A document in group 0 or in a `host` group gets none at any
+setting, so no arigl document does. A changed value takes effect at the next placement decision
+and moves the document. `Runtime::spawn_groups()` lists them.
+- **Where the children run.** A child of an action or a resident goes to the spawn group with the
+  fewest live processes (the first on a tie), chrooted where its parent is, with a copy of its
+  `args` (a closure in it raises before anything starts) and an env of its own: its parent's
+  context made again for the spawn group (the intrinsics, the providers, the host verbs, `has?`),
+  so it shares no value with its parent and talks to it by messages on the document's channels and
+  through the tree. A plain `(spawn)` or `(fork)` in such a child runs in that spawn group. Without
+  spawn groups, `(spawn-isolated)` runs its child in the caller's own group, with the same copy and
+  its own frame budget but beside its parent, the document's resources included, and the app's log
+  notes once per group that it fell back.
+- **Not a mount's budget.** A child has a frame account of its own: a `mounts:` entry's budget does
+  not extend to the isolated children its programs spawn, and `measure_mounts` does not count
+  them. A mount's other processes stay in the document's group, as before.
+- **Quit, Restart and closing a mount.** An application's Quit (`quit_app`), its Restart, and
+  closing its mount (`close_mount`, which quits it), kill its spawn-isolated children in the spawn
+  groups too, a child the spawn groups have not made yet included: Quit first has each spawn group
+  make the children queued for it, then kills by scope.
+- **No streams.** A child in a spawn group has no document scope, so its `(stream-open)` and
+  `(raster-open)` are refused ("no document scope"); a spawn group owns no stream, and a move has
+  none of them to re-point. Open streams from an action or a resident.
+- **Made, moved and torn down with the document.** The spawn groups are made with the document's
+  group (after its action groups) and are one host family with them, so a host verb's body never
+  runs beside a child's step. Each frame pumps them, idle or not, and `drain()`'s own pump lists
+  them. A move kills the document's processes in every group (the pool's `kill_owner` first), and
+  the spawn set is retired with the old group and destroyed once its async calls end; a new set is
+  made if the new place is isolated and `any`. Teardown runs the pool's `kill_owner` first, then
+  destroys the set, whose groups each kill and reap what is left, before the document's own
+  groups. The sweep reaps finished children in each spawn group. `AppRuntime::idle()` counts their
+  calls, runnable children and pending messages, and `wait_idle()` waits for their async calls.
+- **What it costs.** Each idle spawn group costs one check per frame pump. A child's message to a
+  document channel arrives at the document group's next drain, possibly a frame later, and `(ps)`
+  misses the spawn groups' processes until `ps` merges groups (S2c). A sandboxed program's
+  `(spawn-isolated)` still raises (§10.3, "The sandbox"), whatever the setting.
 
 **Limits.** An `AriApp` (or any Ariadne host) and a pycvc `ExecPool.run_all` on one app run on one
 thread: both drive group 0, and the Runtime submits programs to group 0 and kills them there
@@ -4285,10 +4330,34 @@ is the layout's (a split's panes, a table's columns, §5.8). An `include:` may s
 that use of the unit. `modal: true` (default `false`) makes the window a dialog: while it is
 open, the other windows and the menu bar take no input (§5.32).
 
+**Moving** (libcvc 4.0.13). The user moves a window by dragging its title bar, in every host, with
+a mouse, a pen or a finger. A drag over the window's body belongs to what is under it: over a text
+it selects (§5.28), over a slider it slides, and over nothing it does nothing.
+- `drag_anywhere: true` (default `false`) lets a window that wants it move from anywhere in it,
+  as a small floating badge or palette might. A drag over its texts then moves it too, so they
+  can't be selected by a drag; their context menu (Copy, Select text...) still works. An
+  `include:` may set it for that use of the unit.
+
+  ```yaml
+  windows:
+    - window: Clock
+      drag_anywhere: true # dragged from anywhere in it, not only its title bar
+      children: [ { text: "12:00" } ]
+  ```
+- ImGui (`arigl`, the arigl-web page, a phone, cvcGL apps): title bar only, as ImGui's
+  `io.ConfigWindowsMoveFromTitleBarOnly`, which `ImGuiOverlay` sets. Before 4.0.13 a desktop's
+  windows moved from anywhere and only touch mode kept them to the title bar. A cvcGL app's own
+  ImGui window opts in with `cvc::gl::ui::DragWindowAnywhere()` right after `Begin` (pycvc:
+  `imgui_drag_window_anywhere()`). A window with no title bar, which only an app's own can be,
+  still moves from anywhere, as ImGui has it.
+- FTXUI: its title bar row; tvision: its frame. Neither has `drag_anywhere:`, which they ignore.
+- `cvcgl_imgui_text_select` drags each, in the overlay and through the ImGui backend.
+
 **Resizing.**
 - A window with a `size:` resizes by its edges and corners, and the size the user leaves it at is
   the one persisted (§11.4). `resizable: false` keeps it at its `size:` (or a persisted size):
-  - ImGui: no edge or corner drags it; a drag there moves the window, as a drag in its body does.
+  - ImGui: no edge or corner drags it; a drag there does nothing (moves the window, in a
+    `drag_anywhere:` window).
   - tvision: its frame has no resize corner, and Ctrl-F5 only moves it.
   - FTXUI (libcvc 4.0.10): a press on a window's left, right or bottom edge, or a bottom corner,
     and a drag resize it; the title bar moves it. The other edges stay put, and the window keeps
@@ -4308,8 +4377,8 @@ open, the other windows and the menu bar take no input (§5.32).
   button).
 - **Moving or resizing it by hand** ends the maximize, and the button is the plain maximize button
   again:
-  - Dragged by its title bar, the window comes back to the size it had, under the pointer, held
-    where along the title bar it was grabbed.
+  - Dragged by its title bar (or, in a `drag_anywhere:` window, by its body), the window comes
+    back to the size it had, under the pointer, held where along the title bar it was grabbed.
   - Resized by an edge or a corner (ImGui, FTXUI), it keeps the size it was given, where it was
     drawn. That size is now the window's own, so a later maximize goes back to it.
 - **The state** is `tree.<id>.maximized`, `1` or `0`. A document may write it to maximize a window
@@ -4803,8 +4872,8 @@ this for every one.
   reaches (the CSS variable `--cvcgl-toggle-clear`). A window collapses to its title bar with the arrow at the title's left (or a double
   tap on the title, which on a phone collapses rather than maximizes), closes with its X unless
   it is `closable: false`, and comes back from the View or
-  Windows menu (§5.9). On a touch screen a window moves by its title bar only, so a finger that
-  slips off a widget does not carry its window away.
+  Windows menu (§5.9). A window moves by its title bar only (on a desktop too, since 4.0.13), so
+  a finger that slips off a widget does not carry its window away.
 - **A list of windows.** A document laid out for a wider screen would have its windows moved
   into the phone's view all onto the same spot, one over another. So on a phone (a view under
   500 CSS pixels on its short side, either way up) a window whose `pos:` or `size:` does not fit
@@ -6252,7 +6321,9 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   state keys (`tree.<id>.*`) are the mount's own, as before.
 - **A repeated mount** (`repeat:`) is an application per instance, named "<name> 1", "<name> 2"
   and so on, each in its instance's scope (`includes.<as>.<i>`). Each can be quit and restarted on
-  its own. How many there are is worked out each frame, as the repeat's count is. An instance is
+  its own. Its instances' windows are listed in the Windows menu too, each after its
+  instance's name ("tx.wtf: Sign in"), so one behind a maximized window can be brought back
+  (libcvc 4.0.13; before, only a non-repeated mount's windows were). How many there are is worked out each frame, as the repeat's count is. An instance is
   made once from its template, not copied each frame: it is a whole loaded document.
 - **A name of the loader's** (`name:` on the `load:`, libcvc 4.0.7) names the application instead,
   worked out each frame in the loader's scope: a state key, or an expression on the read lane
@@ -6479,7 +6550,7 @@ pointer:
 |---|---|
 | A field: `input_text:`, `message_input:` | Cut, Copy, Paste, Select all |
 | A text: `text:`, a bound value, a rich text (§5.20) | Copy, Select text... |
-| A `text_view:` (a chat log, a console) | Copy line, Copy all, Select text... |
+| A `text_view:` (a chat log, a console) | Copy (with a part selected), Copy line, Copy all, Select text... |
 | A notification: the bell's entry, a Notifications window line (§5.24) | Copy |
 | A picture by URL or file (`image:`), a `video:` | Save image..., Save video... (§5.29) |
 
@@ -6491,26 +6562,46 @@ anything without entries of its own they are the menu.
   field has neither.
 - **Paste** puts the clipboard's text at the cursor, over the selection. A one-line field drops
   the text's line breaks. A multi-line `message_input:` keeps them, as LF.
+- **Copy on a text with a part selected in it** (below) copies that part, and shows Ctrl+C beside
+  it. A text view's menu then starts with that Copy.
 - **Copy on a value** (a bound `text:` with a label) copies the value, not "label: value".
 - **Copy line** copies the line under the pointer: in a chat log, the message it is on.
 - **Copy on a notification** copies the whole message, every line of it, not the one line its
   entry shows.
 - **Select text...** shows the text in a read-only field in a window of its own. Select a part
   of it there (drag, Shift with the arrows, Ctrl+A or its Select all), then copy it with its
-  Copy, its context menu or Ctrl+C. This is how to copy part of a long message.
+  Copy, its context menu or Ctrl+C. On a touch screen, and in a terminal, this is how to copy
+  part of a long message.
 
 On a touch screen the menu opens under the finger. It takes no tap until the finger has lifted,
 so the lift that ends the long press picks nothing.
+
+**Selecting in place** (ImGui, libcvc 4.0.13: `arigl`, the arigl-web page, cvcGL apps). With a
+mouse or a pen, a part of a text is selected where it is drawn, as on a web page:
+- A drag over a `text:`, a bound value, a rich text or a `text_view:` selects from where it was
+  pressed to the pointer, highlighted under the text (ImGui's `TextSelectedBg`). In a text view
+  the selection runs across lines, and a drag past its top or bottom scrolls it.
+- A double click selects a word, a triple click all of the text, and Shift with a click moves the
+  selection's end. Ctrl+A after a click in a text selects all of it.
+- Ctrl+C copies the selection (Cmd+C on a Mac, and on the arigl-web page on a Mac), as does Copy
+  in the text's menu. A press anywhere else clears it. One text has a selection at a time.
+- A press that something else takes is not a selection: a link in a rich text, a button, a
+  clickable group (`on_click:`) around the text, a field. A text in a `drag_anywhere:` window
+  (§5.9) moves the window instead.
+- A finger doesn't select: its drag scrolls (§5.14) and its long press opens the menu, whose
+  Select text... copies a part.
+- The text draws as before: a frame with nothing selected draws what it always drew.
 
 How each host does it:
 
 - **ImGui, natively** (`arigl`, cvcGL apps): the system clipboard. That is SDL's under cvcGL's
   window, Wayland included. Under VTK's own window it is the platform's: Win32 through ImGui,
   NSPasteboard, or an X11 selection. Ctrl+X, Ctrl+C, Ctrl+V and Ctrl+A work in a field as they
-  always did (Cmd on a Mac). The menu edits through the field's own callback, so ImGui's undo
-  (Ctrl+Z) takes back a Cut or a Paste.
+  always did (Cmd on a Mac), and Ctrl+C and Ctrl+A on a text selected in place. The menu edits
+  through the field's own callback, so ImGui's undo (Ctrl+Z) takes back a Cut or a Paste.
 - **The arigl-web page**: the browser's own menu stays off the canvas.
-  - Copy is `navigator.clipboard.writeText`.
+  - Copy is `navigator.clipboard.writeText`, from the menu and from Ctrl+C on a field or on a text
+    selected in place.
   - Ctrl+V is the browser's own paste: its `paste` event carries the text, which the field takes.
     SDL cancels the keydown of every Ctrl chord, and a cancelled Ctrl+V pastes nothing, so the
     page keeps SDL from cancelling Ctrl+V's (`src/cvcGL/Clipboard.cpp`).
@@ -6554,6 +6645,8 @@ a test.
 The tests:
 
 - `cvcgl_imgui_context_menu`: ImGui on a bare context, driven by the mouse and the keys.
+- `cvcgl_imgui_text_select`: selecting in place, its Ctrl+C and Copy, in a text, a rich text and
+  a text view, and the windows that move by their title bar.
 - `ariadne_ftxui_test`'s `ARightClickOnATextOffersCopy`, `AFieldsMenuCutsCopiesAndPastes`,
   `ATextViewsMenuCopiesALineOrAll`, `ANotificationsEntryCopiesItsWholeMessage` and
   `APasteWithNoTerminalToAskSaysHowToPaste`.
@@ -7172,8 +7265,8 @@ Any widget may carry an `id:` (not only windows): it names the instance a backen
 per-instance state on and that the core persists view state under (`tree.<id>.*`). An include
 site may override the unit's `id:`, so two instances of one unit stay distinct. When the unit is a
 window, the include site may also give it its own `pos:`, `size:`, `layout:`, `frame:`,
-`closable:`, `maximizable:` and `resizable:` (§5.8, §5.9). Each replaces the unit's only where it
-is given, so a document arranges shared panels without forking them.
+`closable:`, `maximizable:`, `resizable:` and `drag_anywhere:` (§5.8, §5.9). Each replaces the
+unit's only where it is given, so a document arranges shared panels without forking them.
 
 Args are strings. A unit takes whole widget lists through **slots**: a `- slot: NAME` item in
 any of its widget lists marks where they go. The include site's `slots: {NAME: [...]}` puts its
@@ -9721,6 +9814,33 @@ relay:
   reconnect, …) under the document's root, for a status line or a test to wait on.
 - A subscribed namespace lands at its own path and is linked read-only under the document's root,
   so `cyprov.projects.acme` binds as any of the document's state.
+- **Mounted applications** (a `mounts:` entry, a shell's catalog; libcvc 4.0.13,
+  transfix/libcvc#1683). An application's own `relay:` block is joined as it opens, before its
+  `state:` and `init:`, and left as it closes. Where the connection comes from follows its
+  principal (ARIADNE_SHELL.md 4.12, SH11: credentials are per principal):
+  - A `local` application (the shell's catalog) reads its block as the document does, the host's
+    `--relay` flags over it. It **shares** a connection whose relay, room, CA and token or
+    credential are the same and whose principal's network is the same (no `net_policy` or
+    `credential_store` of its own): the document's, or another application's. So a shell's
+    catalog applications signed in with one credential (`txwtf.<host>`) are one participant.
+    Otherwise it gets a connection of its own, with a participant id of its own.
+  - A sandboxed one (`file:`, `remote:`) always gets its own. It never takes the host's flags or
+    a secret from the host: its token is a credential of its own principal's (`credential:NAME`,
+    `oidc:NAME`) or none, and `env:`, `file:` or `password:` refuses the mount, as does a relay
+    whose origin its principal's network does not reach (a `net.origin` grant names it).
+  - Its subscriptions are linked read-only under its scope (`includes.<as>.svc`), and no other
+    application's are; its `relay.status` and `relay.joins` are at `includes.<as>.relay` (`not
+    joined` once it closes); its programs' `room-call` goes through its connection, with progress
+    in its own `calls.<fn>`, and answers `unavailable` while that is not joined, never through the
+    host's. An application with no `relay:` block calls through the document's relay, as before.
+  - A shared connection that is joined and does not mirror a namespace an application asks for
+    dials again (once), since the relay's snapshot comes as a link opens: calls in flight on it
+    then end `unavailable`.
+  - With more than one connection in an app, each sends only its own participant's subtree (what
+    a relay's bound writes accept anyway). Two relays with a room of the same name meet at
+    `conf.rooms.<room>` in the app's tree.
+  - A `load:` module's `relay:` block is not joined (it is part of its document, which holds the
+    relay): the load warns.
 - **TLS for native clients.** `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over
   TLS, and clients dial `grpcs://`. The WebSocket listener stays plain: a reverse proxy terminates
   TLS for browsers, and the native client has no `wss://` yet.
@@ -10203,7 +10323,8 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   one in another group of the document's owner was passed there, §2.5). At most 64 of its
   processes may be live at once (`(spawn)` and `(fork)` past it raise). `(spawn-isolated)`, whose
   child would run in another group, outside that cap, raises a `PermissionError`
-  ("spawn-isolated: not allowed in a sandbox"), and `(has? "spawn-isolated")` is false.
+  ("spawn-isolated: not allowed in a sandbox"), whatever `spawn_groups` says, and
+  `(has? "spawn-isolated")` is false.
 - **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
   only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
   key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`
@@ -11035,9 +11156,13 @@ Measured in CI (2026-10-20):
   They merged without macOS goldens, so master's package-macos jobs failed on them until
   2026-12-04. Their goldens are the release jobs' frame. The debug job's material_classes is 19
   pixels apart, none beyond 23.
+- protein_features (T5b on 1GRL, 2026-12-04) had 4,969 pixels beyond 40, the release-grpc and
+  release-grpc-static jobs the same to the byte. Not only edges: on the arm64 runner the blurred
+  surface has 7,192 triangles to llvmpipe's 7,188, so PocketTunnel finds 30 pockets to 29 and the
+  largest tunnel 14 mouths to 13 (the 20 helices and 2 sheets are the same).
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
-  `molecule`, `molecule_view`, `material_classes` and `volume_filters` have `<name>.macos.png`
-  goldens, and macOS compares them against its own renderer.
+  `molecule`, `molecule_view`, `material_classes`, `volume_filters` and `protein_features` have
+  `<name>.macos.png` goldens, and macOS compares them against its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.

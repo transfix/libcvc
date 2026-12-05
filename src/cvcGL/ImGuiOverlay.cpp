@@ -847,7 +847,6 @@ struct ImGuiOverlay::Impl {
     // Fingers wobble; the 6px default drag threshold turns a tap into a drag.
     // Logical pixels, as the rest of the scale.
     io.MouseDragThreshold = (touchMode ? 10.0f : 6.0f) * pixelRatio;
-    io.ConfigWindowsMoveFromTitleBarOnly = touchMode;
   }
 
   // The UI's scale changed under its open windows: carry them along, place and
@@ -1077,6 +1076,11 @@ ImGuiOverlay::ImGuiOverlay(SceneRenderer &viewer) : m_impl(new Impl) {
   m_impl->ctx = ImGui::CreateContext();
   ImGuiIO &io = ImGui::GetIO();
   io.IniFilename = nullptr; // don't litter imgui.ini next to the binary
+  // A window moves by its title bar only, with a mouse as with a finger: a drag over a window's
+  // body is the body's (an Ariadne text selects, docs/ARIADNE.md §5.28). A window with no title
+  // bar still moves from anywhere, as ImGui has it, and so does one that asks to
+  // (cvc::gl::ui::DragWindowAnywhere, an Ariadne window's `drag_anywhere:`).
+  io.ConfigWindowsMoveFromTitleBarOnly = true;
   ImGui::StyleColorsDark();
 #ifdef __EMSCRIPTEN__
   // A browser on a Mac: Cmd is the shortcut key there too (Cmd+Z, C, V, X and A in a field, and

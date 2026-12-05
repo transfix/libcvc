@@ -906,8 +906,10 @@ nothing. A reader that is not a relay warns. **Guide:** §9.7.
 **Schema:** `$defs/document/properties/relay`. **When:** load step 12, by a host that joins a
 relay.
 
-The relay to join: its URL, or a map with `url:`. A reader that does not join relays warns.
-**Guide:** §9.8.3.
+The relay to join: its URL, or a map with `url:`. A reader that does not join relays warns. A
+document mounted as an application (a `mounts:` entry) has its own joined as it opens, before its
+`init:`, through a connection its principal may share, and left as it closes; a `load:` module's
+is not joined, and the reader warns. **Guide:** §9.8.3.
 
 #### `world:`
 
@@ -1925,8 +1927,8 @@ fragments opened at run time). §4.4 and §7 specify them. A map with one of the
 whatever else it holds. The keys of §10.2 that an `include:` site carries, and its `background:`,
 `color:` and `context_menu:`, apply to the expansion and replace the unit's own. When the
 expansion is a window, the site's `pos:`, `size:`, `layout:`, `frame:`, `closable:`,
-`maximizable:`, `maximized:` and `resizable:` replace the unit's too, each only where the site
-gives it.
+`maximizable:`, `maximized:`, `resizable:` and `drag_anywhere:` replace the unit's too, each only
+where the site gives it.
 
 Each built-in type's schema entry is a closed map. A key it does not list, other than an `x-` key
 (§2.4), is a schema problem (§4.2), and the reader ignores it.
@@ -2256,6 +2258,11 @@ identity is its `id:`, else its label. §8.4 (`windows:`) gives where a window o
   `tree.<id>.geometry`, and seed the window when it is next drawn, so a place the user gives it
   holds. While it is maximized they are not written.
 - **`resizable:`** (default true): the user resizes the window by an edge or a corner.
+- **Moving.** The user moves the window by its title bar (a terminal's: its title row or frame). A
+  drag over its body is the body's: over a text, a selection (guide §5.28). **`drag_anywhere:`**
+  (default false): the window also moves when dragged from anywhere in its body, and a drag over
+  its texts moves it rather than selecting. A backend whose windows move only by their chrome
+  ignores it.
 - **`maximizable:`** (default true): a button fills the window to the screen under the menu bar,
   and back. The state is `tree.<id>.maximized`, `1` or `0`, which a document may write.
   `maximized:` is the state while that key holds nothing: `true`, `false` (the default), or
@@ -3749,6 +3756,7 @@ Each reads and writes one node with no other write between: not another program,
 | Call | Result |
 |---|---|
 | `(spawn source [name [priority]])` | the pid of a new process running program text `source`, in the same scope, with the same verbs |
+| `(spawn-isolated source [name [priority [args]]])` | the pid of a new process running `source` in the same scope, with the same verbs, its own copy of `args` bound as `args`, and nothing else of its parent's |
 | `(fork)` | the child's pid in the parent, 0 in the child |
 | `(self-pid)`, `(self-uid)` | the program's pid; its user id |
 | `(kill pid)`, `(pause pid)`, `(resume pid)` | true when done or requested; false for a pid the program cannot reach |
@@ -3758,10 +3766,19 @@ Each reads and writes one node with no other write between: not another program,
 | `(get-priority [pid])` | `{base effective floor policy}`, or nil |
 
 - A program sees and controls only its document's processes, its mounts' included.
+- `spawn-isolated`'s `args` is copied as `state-data-set` copies a value: a closure, a native
+  function, a generator, a future, a lock form or an instance of a class (other than a built-in
+  exception class), at any depth, is a `RuntimeError`, and no process starts. Without `args` the
+  child has no `args` binding. Its frame budget is its own, outside its mount's. Where the
+  host gives the document spawn groups ([ARIADNE.md](ARIADNE.md) 2.5) it runs in one of them,
+  possibly on another thread, and has no document resources there (its `stream-open` and
+  `raster-open` fail); elsewhere it runs beside its parent. The parent and the child exchange
+  values only by messages and through the state tree.
 - `fork` inside `with-lock` is a `LockError`.
 - A priority is an int from -20 to 19; anything else is a `ValueError`. Raising a process past
   its floor or the caller's is a `PermissionError`.
-- A sandboxed program sees only its scope's processes, and has at most 64 live ones.
+- A sandboxed program sees only its scope's processes, and has at most 64 live ones. Its
+  `spawn-isolated` is a `PermissionError`, and `(has? "spawn-isolated")` is false.
 
 #### Time and budgets
 

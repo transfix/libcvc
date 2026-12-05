@@ -24,6 +24,7 @@
 #include <cvc/ariadne/saved_settings.h> // SettingsStore (settings kept across runs)
 #include <cvc/ariadne/scene_adapter.h> // cvc::ariadne::SceneAdapter (optional)
 #include <cvc/ariadne/scene_world.h>   // SceneWorld: a scene's world with no adapter
+#include <cvc/ariadne/world_worker.h>  // world_worker: the local holon the world steps in
 #include <cvc/state/state_exec/async_call.h> // async_marshal (register_async_function)
 #include <cvc/state/state_exec/types.h>      // native_fn (register_function)
 #include <functional>
@@ -197,6 +198,12 @@ public:
   // program's per-frame work here (pycvc.ari.Host's events, on_frame hooks and watches), so
   // it runs whichever loop drives the frames. Hooks run in the order added.
   void add_frame_hook(std::function<void()> hook);
+  // A host extension's part in each mounts: entry's life (Runtime::MountEvent): `hook` runs as an
+  // application opens, before its state: and init:, and as it closes, on the host thread. The
+  // relay's (relay_session.h) joins a mounted application's relay: block. Throw from an open to
+  // refuse the mount. Hooks run in the order added.
+  using MountHook = std::function<void(const Runtime::MountEvent &)>;
+  void add_mount_hook(MountHook hook);
 
   // Run `script` as one of the document's action programs (Runtime::run_program): submitted in the
   // next drain(), and `done` (may be null) is called from a later drain() with "" when it finished,
@@ -354,7 +361,34 @@ public:
   // ONE WORLD (ARIADNE_WORLDS.md section 18.2): another clock steps scene_world(), a holon that
   // runs it (holon::attach_world). This runtime then neither drives the scene's clock nor steps
   // its world in drain(); it still passes on the world's warnings. False again, it does both.
-  void set_world_external(bool external) { worldExternal_ = external; }
+  // True again, a local holon of this runtime's own (set_world_holon) lets the world go first.
+  void set_world_external(bool external);
+  // OW7h (ARIADNE_WORLDS.md §18.11): scene_world() in a local server-role holon of this runtime's
+  // own (world_worker), as a drawn host's always is (OW7e): `frame` steps it in drain() where
+  // follow() would, the same steps bit for bit; `thread` on a thread of its own, which steps it
+  // between drains (drain() holds the world from drain_begin() to the end of drain_end()), so a
+  // host works while its world runs. `none` (the default) follows the world in drain() as before:
+  // the hosts with holons of their own (the gym, arisrv's server document) and the terminal hosts.
+  // pycvc's AriApp asks for `frame`. Made at the end of a drain that followed the world (its first
+  // after load, or after the mode changed); a world no holon takes (no Jolt, a quantum no holon
+  // runs at) is followed as before, and `thread` in a build without threads is `frame`. One
+  // difference from following: a restart anchors the world in its holon at once, so the restart's
+  // first frame runs its quanta, where a followed world spends that frame anchoring.
+  enum class world_holon { none, frame, thread };
+  void set_world_holon(world_holon h);
+  world_holon world_holon_mode() const { return worldHolon_; }
+  // The holon the scene's world steps in, wherever it runs: this runtime's (set_world_holon), else
+  // its adapter's (SceneAdapter::scene_worker). Null when none steps it.
+  world_worker *running_worker() const {
+    return worker_ ? worker_.get() : scene_ ? scene_->scene_worker() : nullptr;
+  }
+  // The world held, for a host that reaches into it (its vehicles, its holon) between frames, until
+  // the lock goes; an empty lock when no holon steps it (nothing else does then). A thread that
+  // holds it (a host function inside the frame) takes it again at once.
+  world_worker::frame_lock lock_world() {
+    world_worker *w = running_worker();
+    return w ? w->lock() : world_worker::frame_lock{};
+  }
   // The rules the last load()'s avatars move under, when its world: block has avatars: (a world
   // made for walking in, as arisrv's are): world_rules_from over its scene and that block, as a
   // relay serving it would publish them. Null for a document with none, or whose rules do not
@@ -395,6 +429,15 @@ private:
   std::unique_ptr<SceneWorld> world_;
   std::unique_ptr<SceneClockDriver> worldClock_;
   bool worldExternal_ = false;                     // set_world_external
+  // set_world_holon: the mode, the holon (after world_, so it goes first), whether this world has
+  // been tried in one, the scene clock's max_lag, and drain()'s hold on the world.
+  world_holon worldHolon_ = world_holon::none;
+  std::unique_ptr<world_worker> worker_;
+  bool workerTried_ = false;
+  double worldMaxLag_ = 0.0;
+  world_worker::frame_lock drainLock_;
+  void start_world_holon(); // drain_end: the holon, once the world has been followed once
+  void stop_world_holon();  // before the world goes
   std::shared_ptr<const world_rules> avatarRules_; // avatar_rules
   // set_host_walk_controls: the keys added, and the pointer settings, for a world to walk in.
   bool hostWalk_ = false;
@@ -529,6 +572,7 @@ private:
   std::vector<std::pair<std::string, std::string>> tests_; // the document's tests: block
   std::vector<LoadHook> loadHooks_;                        // add_load_hook, in order
   std::vector<std::function<void()>> frameHooks_;          // add_frame_hook, in order
+  std::vector<MountHook> mountHooks_;                      // add_mount_hook, in order
   // load()'s part for them: unload what the last document loaded, then hand each its block.
   void run_script_blocks(LoadResult &lr, const std::string &path);
   // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16) what this runtime keeps across runs

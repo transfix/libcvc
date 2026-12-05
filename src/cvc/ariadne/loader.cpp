@@ -527,6 +527,9 @@ struct Ctx {
   // grants:/deny: and argv: keys. Read for the top site alone; a sub-Ctx never has them.
   const GrantSet *site_grants = nullptr;
   const std::vector<std::string> *site_argv = nullptr;
+  // load_mount's: the fragment opens as a mounts: entry, an application, so its relay: block is
+  // carried for the host to join (transfix/libcvc#1683). Read for the top site alone.
+  bool site_is_app = false;
   // ARIADNE_SHELL.md 4.12 (SH12) who a mounts: entry's document runs as, when that is sandboxed:
   // every document, import and colour table it reads must be one sandbox_uri_refusal allows, and
   // a python: block in any of its fragments refuses it. Null: trusted, as before. A sub-Ctx keeps
@@ -2522,6 +2525,7 @@ CVC_ARI_NOINLINE void window_keys(Ctx &ctx, const YAML::Node &n, const std::stri
   w.start_maximized = start_maximized(ctx, n, label); // §5.9 maximized: true | phone
   w.resizable = flag(n, "resizable", true);           // §5.9 the user resizes it by an edge
   w.modal = flag(n, "modal", false);                  // §5.32 the others take no input meanwhile
+  w.drag_anywhere = flag(n, "drag_anywhere", false);  // §5.9 its body moves it too
 }
 
 // A window or an overlay: its title (the label) and its children.
@@ -3709,6 +3713,8 @@ CVC_ARI_NOINLINE void include_site_keys(Ctx &ctx, const YAML::Node &n, Widget &w
       w.resizable = flag(n, "resizable", true);
     if (n["modal"]) // §5.32 a component's window opened as a dialog
       w.modal = flag(n, "modal", false);
+    if (n["drag_anywhere"]) // §5.9
+      w.drag_anywhere = flag(n, "drag_anywhere", false);
   }
 }
 
@@ -4108,6 +4114,17 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
     else
       ctx.warn("ari: load '" + uri +
                "': the fragment's on_tick: must be a scalar state_exec script string — ignored");
+  }
+  // ARIADNE.md §9.8.3 its relay: block (transfix/libcvc#1683): a mounts: entry's is carried for the
+  // host, which joins it as the application opens (relay_session.h's pool). A load: module is part
+  // of its document, which holds the relay: block.
+  if (frag.IsMap() && frag["relay"]) {
+    if (ctx.site_is_app)
+      w.relay = std::make_shared<const Value>(to_value(frag["relay"]));
+    else
+      ctx.warn("ari: load '" + uri +
+               "': the fragment's relay: block is joined only when it opens as an application (a "
+               "mounts: entry); as a load: module it is ignored");
   }
   // §7.6 and its requires: (parsed as it opened, open_mount), which AppRuntime checks against the
   // host like the document's, its grant tokens against what it was granted.
@@ -7183,6 +7200,7 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     ctx.held = req.held_by;
     ctx.site_grants = req.grants.get(); // null: the site has no grants:, so the defaults
     ctx.site_argv = req.has_argv ? &req.argv : nullptr;
+    ctx.site_is_app = true;
     // ARIADNE_SHELL.md 4.12 who it runs as: a sandboxed one reads only what the sandbox lets it.
     if (!req.principal.empty() && sandboxed_principal(req.principal)) {
       auto who = std::make_shared<ScopePrincipal>();

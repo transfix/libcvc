@@ -498,6 +498,10 @@ struct WidgetNode {
   // Window `modal:` (§5.32): while it is open, every other window and the menu bar take no input,
   // and it comes to the front.
   bool modal = false;
+  // Window `drag_anywhere:` (§5.9, default false): the window moves when dragged from anywhere in
+  // it, not only by its title bar. A drag over its body is then the window's, so its texts don't
+  // select by a drag (§5.28).
+  bool drag_anywhere = false;
   // Kind::MessageDialog, Kind::FileDialog (§5.32): what the dialog shows beside label and options.
   DialogSpec dialog;
 
@@ -705,6 +709,10 @@ struct WidgetNode {
   // document's: from the mount's first frame (after its init:) until a reconcile drops it. Only on
   // a mount wrapper; empty otherwise.
   std::string tick_script;
+
+  // ARIADNE.md §9.8.3 (transfix/libcvc#1683): a mounts: entry's fragment's relay: block, which the
+  // host's relay pool joins as the application opens (Runtime::set_mount_hook). Null otherwise.
+  std::shared_ptr<const Value> relay;
 
   // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): the mounted fragment's scene:, scenes:, data:,
   // assets: and keys:, and the load:'s view: and background: (mount_scene.h). The Runtime binds its

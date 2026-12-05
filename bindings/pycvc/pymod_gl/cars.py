@@ -1101,7 +1101,12 @@ class HostCars:
     :meth:`step` hands each car's ``steer`` and ``accel`` to the world as its intent (a replace
     command, kept until the next call; a NaN leaves that car to nav@1), and
     :meth:`step_navigator` clears them. ``vehicle`` names the archetype (None: the document's
-    first that allows nav@1). The rays are cast on the world's grid (:func:`ranges`)."""
+    first that allows nav@1). The rays are cast on the world's grid (:func:`ranges`).
+
+    The world runs in the host's local holon (OW7h, ARIADNE_WORLDS.md §18.11): each frame there,
+    or between frames on a thread of its own (``Host(world_thread=True)``). Each call waits for it
+    to reach the host's tick first, so a command lands at the tick the host has reached and a state
+    is one tick's, whichever runs it."""
 
     def __init__(self, host, n=6, vehicle=None, *, seed=0, navigator=False, rays=16,
                  range_m=60.0):  # fmt: skip
@@ -1127,7 +1132,14 @@ class HostCars:
         self.ids = []
         self._spawn()
 
+    def _sync(self):
+        """The world at the host's tick: a holon's thread steps it after each frame."""
+        wait = getattr(self.host, "wait_world", None)
+        if wait is not None and not wait():
+            raise RuntimeError("the host's world did not reach the host's tick in 10 s")
+
     def _spawn(self):
+        self._sync()
         for i in self.ids:
             self.ents.despawn(int(i))
         self.ids = []
@@ -1193,6 +1205,7 @@ class HostCars:
     def step(self, steer, accel) -> CarsState:
         """Each car's ``steer`` (rad, + left) and ``accel`` (m/s^2), held to its lock and envelope,
         as its intent from the world's next tick; a NaN leaves that car to nav@1."""
+        self._sync()
         steer = np.asarray(steer, float).reshape(self.n)
         accel = np.asarray(accel, float).reshape(self.n)
         steer = np.where(np.isnan(steer), np.nan, np.clip(steer, -self.max_steer, self.max_steer))
@@ -1208,6 +1221,7 @@ class HostCars:
 
     def step_navigator(self) -> CarsState:
         """nav@1 drives every car to its goal (their intents cleared)."""
+        self._sync()
         for i in self.ids:
             self.ents.clear_intent(i)
         nan = np.full(self.n, np.nan)
@@ -1221,6 +1235,7 @@ class HostCars:
         return s
 
     def state(self) -> CarsState:
+        self._sync()
         e = self._entries()
         th = np.array([d["yaw"] for d in e], float)
         wb = self.wheelbase

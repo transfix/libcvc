@@ -20,6 +20,7 @@
 #include <cvc/state/state_exec/value_cbor.h> // the wire: DSL values as typed CBOR
 #include <cvc/state/state_message.h>
 #include <cvc/state/state_transport.h>
+#include <map>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -516,12 +517,22 @@ void room_call_client::fail_all(const std::string &why) {
 }
 
 namespace {
-// The client a host installed: the app's own, so it goes with the app.
+// The client a host installed: the app's own, so it goes with the app; and each mounted
+// application's (transfix/libcvc#1683), by its scope, null while its relay is not joined.
 struct installed_client {
   static constexpr const char *app_slot = "cvc.ariadne.room-call.client";
   std::mutex mu;
   std::shared_ptr<room_call_client> client;
+  std::map<std::string, std::shared_ptr<room_call_client>> scoped;
 };
+
+// `path` is `scope` or below it, by whole segments.
+bool under_scope(const std::string &path, const std::string &scope) {
+  if (path.size() < scope.size() || path.compare(0, scope.size(), scope) != 0)
+    return false;
+  return path.size() == scope.size() ||
+         path.compare(scope.size(), std::strlen(cvc::state::SEPARATOR), cvc::state::SEPARATOR) == 0;
+}
 } // namespace
 
 void room_call_client::install(cvc::app &app, std::shared_ptr<room_call_client> client) {
@@ -534,6 +545,32 @@ std::shared_ptr<room_call_client> room_call_client::for_app(cvc::app &app) {
   installed_client &s = app.slot<installed_client>();
   std::lock_guard<std::mutex> lk(s.mu);
   return s.client;
+}
+
+void room_call_client::install_scope(cvc::app &app, const std::string &scope,
+                                     std::shared_ptr<room_call_client> client) {
+  installed_client &s = app.slot<installed_client>();
+  std::lock_guard<std::mutex> lk(s.mu);
+  s.scoped[scope] = std::move(client);
+}
+
+void room_call_client::uninstall_scope(cvc::app &app, const std::string &scope) {
+  installed_client &s = app.slot<installed_client>();
+  std::lock_guard<std::mutex> lk(s.mu);
+  s.scoped.erase(scope);
+}
+
+std::shared_ptr<room_call_client> room_call_client::for_scope(cvc::app &app,
+                                                              const std::string &scope) {
+  installed_client &s = app.slot<installed_client>();
+  std::lock_guard<std::mutex> lk(s.mu);
+  // The innermost application with a relay of its own that `scope` is in; else the host's.
+  const std::pair<const std::string, std::shared_ptr<room_call_client>> *best = nullptr;
+  for (const auto &e : s.scoped)
+    if (!e.first.empty() && under_scope(scope, e.first) &&
+        (!best || e.first.size() > best->first.size()))
+      best = &e;
+  return best ? best->second : s.client;
 }
 
 // ── the DSL ────────────────────────────────────────────────────────────────────────────────────
@@ -630,8 +667,9 @@ se::async_work call_work(cvc::app &app, se::async_host &host, std::string prefix
     root(base + ".message").value(message);
   };
   se::async_work work;
-  work.start = [&app, &host, a, key, timeout, progress](const std::shared_ptr<se::async_call> &c) {
-    const std::shared_ptr<room_call_client> client = room_call_client::for_app(app);
+  work.start = [&app, &host, prefix, a, key, timeout,
+                progress](const std::shared_ptr<se::async_call> &c) {
+    const std::shared_ptr<room_call_client> client = room_call_client::for_scope(app, prefix);
     if (!client)
       throw se::dsl_error("RuntimeError",
                           std::string(a.verb()) +
@@ -662,8 +700,8 @@ se::async_work call_work(cvc::app &app, se::async_host &host, std::string prefix
         });
     c->on_cancel([client, id] { client->forget(id); });
   };
-  work.kernel = [&app, a, key, timeout, progress](se::async_call &) -> se::value_t {
-    const std::shared_ptr<room_call_client> client = room_call_client::for_app(app);
+  work.kernel = [&app, prefix, a, key, timeout, progress](se::async_call &) -> se::value_t {
+    const std::shared_ptr<room_call_client> client = room_call_client::for_scope(app, prefix);
     if (!client)
       throw se::dsl_error("RuntimeError",
                           std::string(a.verb()) +

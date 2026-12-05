@@ -1286,6 +1286,12 @@ add_test(NAME cvcgl_imgui_chat_widgets COMMAND cvcgl_imgui_chat_widgets)
 add_executable(cvcgl_imgui_context_menu test/cvcgl_imgui_context_menu.cpp)
 target_link_libraries(cvcgl_imgui_context_menu PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_context_menu COMMAND cvcgl_imgui_context_menu)
+# Windows move by their title bar (ImGuiOverlay, cvc::gl::ui::DragWindowAnywhere, `drag_anywhere:`),
+# and a drag over an Ariadne text, rich text or text view selects a part of it for Ctrl+C and the
+# context menu's Copy (docs/ARIADNE.md §5.9, §5.28).
+add_executable(cvcgl_imgui_text_select test/cvcgl_imgui_text_select.cpp)
+target_link_libraries(cvcgl_imgui_text_select PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_text_select COMMAND cvcgl_imgui_text_select)
 # The keys ImGuiOverlay hands ImGui under both of VTK's names for them: X11's (its own windows)
 # and a browser's (KeyboardEvent.key: Enter, Backspace, ArrowLeft). No window, no GL.
 add_executable(cvcgl_imgui_key_names test/cvcgl_imgui_key_names.cpp)
