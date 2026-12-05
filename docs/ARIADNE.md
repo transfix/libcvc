@@ -11035,9 +11035,17 @@ Measured in CI (2026-10-20):
   They merged without macOS goldens, so master's package-macos jobs failed on them until
   2026-12-04. Their goldens are the release jobs' frame. The debug job's material_classes is 19
   pixels apart, none beyond 23.
+- protein_features (T5b, 2026-12-04) had 4,969 pixels beyond 40, the release and debug jobs the
+  same to the byte. Its computed features differ on the arm64 runner: 30 pockets and a 14-mouth
+  first tunnel (9993.97 Å^3, 7,192 facets shown) against 29, 13 mouths, 9993.55 and 7,188 on x86
+  Linux and Windows. The secondary structures and the surface's point count are the same. The
+  mesher is not built with -ffp-contract=off (pocket_tunnel_test notes the 1GRL surface moving on
+  FMA targets), and PocketTunnel's facet clustering follows the surface's last bits. Contracting
+  the mesher, or PocketTunnel and the cocone core, under MSVC moves those bits but not the counts,
+  so Clang's contraction on arm64 is not reproduced off the runner.
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
-  `molecule`, `molecule_view`, `material_classes` and `volume_filters` have `<name>.macos.png`
-  goldens, and macOS compares them against its own renderer.
+  `molecule`, `molecule_view`, `material_classes`, `volume_filters` and `protein_features` have
+  `<name>.macos.png` goldens, and macOS compares them against its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.
