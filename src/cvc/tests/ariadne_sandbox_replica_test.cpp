@@ -538,8 +538,8 @@ struct Shell : ::testing::Test {
 
 } // namespace
 
-// Its state crosses both ways through the shell: its programs' writes (here, still in the shell's
-// process until SH17c) reach its replica, and its replica's reach the shell's copy, drawn there.
+// Its state crosses both ways through the shell: its programs' writes (in its own process since
+// SH17c) reach the shell's copy, and the shell's and its replica's cross too.
 TEST_F(Shell, ItsStateCrossesBothWays) {
   start();
   open_boxed();

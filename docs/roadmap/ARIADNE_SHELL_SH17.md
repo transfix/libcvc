@@ -1,7 +1,9 @@
 # Ariadne shell SH17: sandboxed applications in processes of their own
 
 *Design and plan, 2026-11-30, at master b02b33470. Joe approved its decisions (section 7) on
-2026-11-30, as recommended. SH17a and SH17b are built (5.1, 5.2); the rest is not. It is the
+2026-11-30, as recommended. SH17a and SH17b are built (5.1, 5.2). SH17c is under way: its first two
+PRs of three, the program host and the programs in the sandbox process, are built (5.3). The rest is
+not. It is the
 "design of its own" that phase SH17 of [ARIADNE_SHELL.md](ARIADNE_SHELL.md) asks for ("the shell
 doc" below). Other short names: td = [STATE_EXEC_THREADED.md](../STATE_EXEC_THREADED.md), the
 guide = [STATE_EXEC_DEVELOPER_GUIDE.md](../STATE_EXEC_DEVELOPER_GUIDE.md), locks =
@@ -1509,6 +1511,146 @@ test prints and records which. 4.5's numbers stay as proposed: 2000 writes a fra
   programs read through them, reproduces them in the child.
 - The `Frame` codec is now in three files (gRPC, WS, the pipe), byte for byte. Extracting it is
   the WS plan's step 1.
+
+### 5.3 As built in SH17c
+
+SH17c is three PRs, each reviewable alone and each leaving the shell working:
+
+1. **SH17c-1, the program host.** No behaviour changes. 4.3's program host is factored out of
+   `Runtime::Impl`, so that ari-sandbox can build programs the way the Runtime does.
+2. **SH17c-2, programs in the sandbox process.** `define` and `start` (init with the windows held
+   as *starting*, the resident, actions and every other started program, by 4.3's rule), ticks
+   and the accounts, host verbs as calls through the call gate with its quantities, the `has?`
+   table, notifications, pushed `ps` rows and `kill`.
+3. **SH17c-3, the rest of the row.** Handles and file capabilities (SDK-4's file dialogs and
+   `data-open` among them), SH14's one-second rule, signals and shutdown, Quit killing spawned
+   children, hot reload and Restart, the tmux runs on FTXUI and tvision, and SH17b's leftover:
+   links inside the mount reproduced in the child.
+
+**SH17c-1: the program host.**
+
+- It is `cvc::ariadne::ProgramHost` (`inc/cvc/ariadne/program_host.h`,
+  `src/cvc/ariadne/program_host.cpp`). It needs an app, the prefix its owner's programs run at, the
+  owner tag, a channel policy and a resource scope (`document_scope`), and two hooks:
+  - `fill` binds what the host gives a program after the intrinsics. The Runtime binds its
+    providers, the document's own intrinsics and its host verbs; ari-sandbox will bind its calls
+    to the shell;
+  - `has` answers `has?`.
+- What moved into it, unchanged:
+  - `make_context`, from `make_action_context`'s body: the context, its chroot, channel policy,
+    resource scope, lock default, notify scope, frame account and grant tokens;
+  - `finish`, from `finish_context`: the intrinsics, the hook, the sandbox, `has?`;
+  - `confine`, from `sandbox_env`: SH12's whole sandbox (verbs, process verbs, the spawn cap, no
+    `spawn-isolated`, the channel policy), with `core_names`;
+  - `spawn_child`'s body: a child's context made from its parent's;
+  - `ProgramContext` (the Runtime's `ActionContext`), `NotifyScope` and `bind_has`.
+- `Runtime::Impl` keeps its four functions with the same signatures, as wrappers. They still
+  choose the group and record children where they always did (`ensure_placement`, `group_for`,
+  `children_in`). So the threaded Stage 3 work on those functions (S3b) is not touched.
+- **Tested** by `AriadneSandbox.AProgramHostConfinesAProgramWithoutARuntime`: a `ProgramHost` on
+  a bare `cvc::app`, with no Runtime, loader, widgets or backend. A host verb is refused with SH12's
+  text and a granted one runs. `has?` says false for the refused verb. `spawn-isolated` and a `/`
+  channel are refused, a spawned child gets the same sandbox, and a local scope keeps every verb.
+  Every existing suite runs unchanged on the wrappers.
+
+**SH17c-2: programs in the sandbox process.**
+
+- **Where it is.**
+  - The process's side is `cvc::ariadne::SandboxPrograms` (`inc/cvc/ariadne/sandbox_programs.h`),
+    made at `open {root}` over the replica's app. ari-sandbox now has a reader thread. Its main
+    thread feeds what was read to the transport, runs the programs a slice at a time, and sleeps
+    until input arrives or its scheduler's next timer (a wake notifier on its scheduler, so
+    nothing polls).
+  - The shell's side is `Runtime::Impl::ProgramLink`, one per running out-of-process
+    application (`MountSlot::link`). It is made as the application opens, so its init: is routed
+    there. It opens once the replica is open, so the subtree's snapshot comes first.
+  - The call gate is `cvc::ariadne::SandboxCallGate` (`inc/cvc/ariadne/sandbox_calls.h`).
+  - `SandboxProcess::take_messages` hands what the programs sent to the shell's thread. More than
+    4096 messages waiting closes the pipe.
+- **The protocol** (sandbox_programs.h has it field by field). It rides the pipe's own
+  `@sandbox.<kind>` control paths, one CBOR map each. That settles 5.2's open point: calls,
+  answers and ticks are the link's traffic, not the mount's state, and the write gate never sees
+  them.
+  - The shell sends `scope`, `define`, `start`, `tick`, `kill`, `budget` and `answer`.
+  - The process sends `call`, `ended`, `ack`, `ps` and `warn`. The shell takes these besides
+    SH17b's `close` and `reply`.
+- **The rule of 4.3.** Every program the shell would start under the application goes there:
+  - `run_mount_init`, `ensure_resident` (the mount's on_tick:), `submit_action` (every handler, a
+    delegated key, pointer event or signal, a notification's click, `run_program_in_mount`);
+  - `Runtime::start_process` at a scope under it. One with natives of its own (`extend`) or an
+    `allow:` list is refused there, since neither can cross.
+- **init:** runs with its caps (10,000,000 steps and 5 s) and waits for no lock, as the init lane
+  does. Programs started under its scope wait for it. The application's windows are held as
+  *starting* until it ends, or for 5 s (`emit_mounts`, `publish_mount_status`). A nested mount's
+  init: holds nothing.
+  - **Deviation in the detail:** it runs on the process's scheduler, not a private synchronous
+    one, so a call from init: parks as any call does.
+- **Residents** are restarted in the process, by the shell's rule and constants (at once, then
+  1, 2, 4 … up to 64 ticks, given up after 8 quick stops). What the shell would warn of comes back
+  as `warn`.
+- **Host verbs as calls** (4.5 part 2).
+  - **What is offered.** The verbs are the names an action's env binds beyond the DSL's own
+    (`ProgramHost::dsl_names`: its builtins, the stdlib's modules and the intrinsics), and for
+    init: those bound before the host verbs. The process binds each to a call, and the sandbox
+    (`confine`) then binds the ones it may not call to SH12's refusal, exactly as in process.
+  - **The `-async` forms.** An `-async` form is its plain verb's call, returning a future.
+  - **Values.** A value that does not cross (a closure, a native, a generator, a host object)
+    fails the call in the process with a `TypeError`.
+  - **Running a call.** The shell runs an admitted call as `(verb args…)`, as a process of its
+    own at the caller's scope (`make_action_context`). So it is bound to the principal as in
+    process, with the action lane's caps. It is not charged to the mount's frame budget: the
+    gate's quantities bound it. Its value, or its exception's class and message, is the answer.
+  - **The gate checks:**
+    - the scope is under the application;
+    - the verb is one it was offered;
+    - the verb against `sandbox_safe_verbs()` and the top-level mount's grants as they are now,
+      refused with SH12's own text;
+    - 64 KiB of arguments;
+    - 32 calls in flight;
+    - 100 calls a second;
+    - 8 open WebSockets.
+
+    A quantity's excess is a `RuntimeError` naming `resource_exhausted`. The other two
+    quantities, 1024 live handles and 4 MiB of proxied stream data, come with the handles in
+    SH17c-3.
+- **`has?`** answers from the table the scope's `scope` message carries. The shell works the
+  table out as a program there would have it. It sends it again when the principal, the grants,
+  the tokens the mount holds or the names bound change (checked each frame), and at least once a
+  second for the host's capabilities. Hooks gain `has` over the context and `has_knows_denied`,
+  so the table is not narrowed again by what was refused when a context was made.
+- **Ticks and the accounts** (4.8).
+  - Each frame the shell sends `tick`. The process takes the latest one per run: its accounts
+    start a new frame, `(await)` crosses it, and each tick resident is woken (coalesced).
+  - The mounts' budgets go first, before their first program, and again when they change.
+  - Each tick's `ack` carries each account's readings and its processes' memory. They land in the
+    shell's accounts, where `measure_mounts`, the Budgets window and the notice read them as in
+    process.
+- **`ps` and `kill`** (4.4).
+  - The process pushes its rows when they change, at most twice a second.
+  - The shell's own programs get `(ps)`, `(inspect)` and `(kill)` that merge them
+    (`bind_remote_processes`). A sandboxed program's env is closed over the intrinsics again, so it
+    never sees another's. The shell's `(kill PID)` on a pid in a process's range sends `kill {pid}`.
+  - In the process, a pid outside its range is refused by `kill`, `pause` and `resume` as not its
+    own (Hooks' `foreign_pid`), as a pid the shell's scheduler has is refused in process.
+- **Quit** ends the process, so its spawned children end with it (4.3). A nested mount's Quit is
+  `kill {scope}`.
+- **Tested** by `ariadne_sandbox_programs_test`, against a real ari-sandbox-test through an
+  `AppRuntime`:
+  - `ItsProgramsRunInItsProcess`: init: and on_tick: run there, the shell's scheduler runs nothing
+    of it, a started program's pid is in its range, and a failure is reported as in process;
+  - `EverySH12RefusalHoldsWithTheSameText`: 18 refusals run in the same document in process and
+    out, compared text for text. They cover the host verbs, `spawn-isolated`, the channels, an
+    app-global lock, `has?`, the 64-process cap, and kill, pause and resume of the shell's pid;
+  - `AGrantedVerbWorksAndAWithdrawnOneRefusesAtItsNextCall`: also `notify` posted by the shell,
+    and `has?` following the withdrawal;
+  - `SandboxCallGate.EachQuantityRefusesItsExcess` and `CallsPastThe32InFlightAreRefused`;
+  - `PsIsConfinedAndMergedAndTheShellsKillStopsOne`;
+  - `ABusyLoopLeavesTheShellsFrameAndPostsTheNotice`;
+  - `InitsWindowsAreHeldThenShown`;
+  - `ACallWhereItCannotParkSaysItNeedsTheShell` and `QuitKillsItsSpawnedChildren` (4.3's
+    differences).
+
+  SH17a's and SH17b's suites run unchanged, their init: and on_tick: now in the process.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 
