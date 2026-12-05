@@ -2309,6 +2309,11 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
   for (const auto &kv : sg.getAllGraphics())
     present.insert(kv.first);
   std::vector<pending_body> bodies;
+  // The scene's rate before its nodes are made (ARIADNE_WORLDS.md section 18.9): a custom node
+  // that steps on the clock (a swarm) takes its quantum as it is made, physics or not.
+  // realize_physics' own call then finds the clock on it already.
+  if (scene.clock.hz > 0.0)
+    cvc::ariadne::SceneWorld::use_vehicle_clock(out.scene_world_clock(), scene, warnings);
   for (const auto &n : scene.nodes) {
     realize_node(sg, n, bind_prefix, out, /*parent=*/nullptr, bodies, opts, warnings, scene.assets);
     if (n.repeat.empty()) // a repeat: template's copies are created as they are made

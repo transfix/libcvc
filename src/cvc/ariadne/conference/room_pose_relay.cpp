@@ -67,6 +67,14 @@ room_pose_relay::room_pose_relay(config c) : _impl(std::make_unique<impl>()) { _
 room_pose_relay::room_pose_relay() : room_pose_relay(config{}) {}
 room_pose_relay::~room_pose_relay() = default;
 
+void room_pose_relay::restart(config c) {
+  _impl->cfg = c;
+  for (auto &[pid, v] : _impl->viewers) {
+    v.enc.reset();
+    v.key_tick = 0;
+  }
+}
+
 void room_pose_relay::add_transport(cvc::state_transport *tp) {
   if (tp &&
       std::find(_impl->transports.begin(), _impl->transports.end(), tp) == _impl->transports.end())

@@ -420,6 +420,9 @@ public:
   // With physics: PID's energy now (on a client, the local avatar's is its prediction). False
   // without physics or for a pid with no body.
   bool energy(const std::string &pid, avatar_energy &out) const;
+  // SERVER: PID's reserve set to JOULES (a holon built again carries its avatars' reserves on:
+  // restart_server_holon). False for a pid with no avatar in the world (none, or driving).
+  bool set_reserve(const std::string &pid, double joules);
   // With physics: PID's motion as of its last drive (walker@2: walking, wading or swimming; always
   // walking under walker@1). False without physics or for a pid with no body.
   bool motion(const std::string &pid, avatar_motion &out) const;

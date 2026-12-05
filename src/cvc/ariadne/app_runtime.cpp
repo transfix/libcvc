@@ -121,6 +121,25 @@ void AppRuntime::pause_world(bool paused) {
     write<long long>(app_, pausedKey_, paused ? 1 : 0);
 }
 
+bool AppRuntime::restart_world_at(double hz) {
+  if (!cvc::sim_rate_valid(hz))
+    return false;
+  const double quantum = cvc::sim_quantum(hz);
+  cvc::world_clock &clock = app_.world_clock();
+  clock.configure(cvc::sim_clock_config(clock.current_config().scale, quantum));
+  std::vector<std::string> warns;
+  bool rebuilt = false;
+  if (world_) {
+    world_->restart(&warns, quantum);
+    rebuilt = true;
+  }
+  for (std::string &w : warns)
+    pendingWarnings_.push_back(std::move(w));
+  if (!restartsKey_.empty())
+    write<long long>(app_, restartsKey_, read_or<long long>(app_, restartsKey_, 0) + 1);
+  return rebuilt;
+}
+
 bool AppRuntime::restart_world() {
   app_.world_clock().reset();
   std::vector<std::string> warns;
