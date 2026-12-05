@@ -22,7 +22,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cvc/core/app.h>
+#include <cvc/model/model_file_io.h> // can_write_model_to_memory
 #include <cvc/state/state_blob_store.h>
+#include <cvc/world/model_assets.h>
 #include <cvc/world/world_spec.h>
 #include <filesystem>
 #include <fstream>
@@ -374,4 +376,125 @@ TEST(WorldSpec, ASpecsInputsAreFoundHereByTheirBytes) {
       << "the same bytes anywhere";
   fs::remove(dem);
   fs::remove(copy);
+}
+
+TEST(WorldSpec, ABundlesManifestNamesItsWorldByItsIdentity) {
+  if (!cvc::can_write_model_to_memory(".glb"))
+    GTEST_SKIP() << "no glb writer in this build";
+  cvc::app app;
+  generated_world_params p = small_params();
+  p.half_m = 80.0;
+  p.trees = 4;
+  p.rocks = 2;
+  p.buildings = 4;
+  const world_spec s = world_spec_of(p);
+  const generated_world w = generate_world(app, s);
+  const world_digest_result d = world_digest(w);
+  const city_bundle_files named = generated_world_bundle(app, w, s, d);
+  const city_bundle_files plain = generated_world_bundle(app, w, "4.0.13");
+  EXPECT_EQ(city_bundle_hash(named), city_bundle_hash(plain)) << "the content hash is unchanged";
+  const std::string manifest = *named.at("world.json");
+  EXPECT_NE(manifest.find("\"version\": " + std::to_string(generated_world_version) + ","),
+            std::string::npos)
+      << "the output version, an integer: " << manifest.substr(0, 400);
+  EXPECT_NE(plain.at("world.json")->find("\"version\": \"4.0.13\""), std::string::npos)
+      << "an older bundle's text stays text";
+  // Read back: the spec (its id the manifest's), the id and the digest.
+  const city_bundle b = load_city_bundle(app, city_bundle_memory_reader(named), "named");
+  EXPECT_EQ(b.generator.version, std::to_string(generated_world_version));
+  EXPECT_EQ(b.generator.id, world_id(s));
+  EXPECT_EQ(b.generator.digest, d.digest);
+  ASSERT_FALSE(b.generator.spec.empty());
+  EXPECT_EQ(world_id(world_spec_from_json(b.generator.spec)), world_id(s));
+  const city_bundle old = load_city_bundle(app, city_bundle_memory_reader(plain), "plain");
+  EXPECT_TRUE(old.generator.spec.empty() && old.generator.id.empty() &&
+              old.generator.digest.empty());
+}
+
+namespace {
+
+// The coastal town's assets as catalog entries without files (placement reads their extents).
+void add_coastal_assets(cvc::app &app) {
+  struct model {
+    const char *name;
+    model_kind kind;
+    double half_x, half_y, height;
+  };
+  for (const model &m : {model{"BrickCornerShop", model_kind::building, 4.5, 6.4, 8.0},
+                         model{"Brownstone", model_kind::building, 6.1, 7.8, 16.0},
+                         model{"ModernOffice", model_kind::building, 14.5, 8.3, 18.0},
+                         model{"OakTree", model_kind::tree, 5.2, 4.4, 10.0},
+                         model{"YoungOakTree", model_kind::tree, 4.6, 2.9, 10.0}}) {
+    model_asset a;
+    a.name = m.name;
+    a.kind = m.kind;
+    a.half_x = m.half_x;
+    a.half_y = m.half_y;
+    a.height = m.height;
+    a.lods.push_back({std::string(m.name) + ".glb", 1000, 0.0, 0});
+    model_catalog_of(app).add(a);
+  }
+}
+
+} // namespace
+
+TEST(WorldSpec, AThemesCatalogAssetsAreInputs) {
+  cvc::app app;
+  model_catalog_of(app).clear(); // what a scan found stays out of it: these five alone
+  add_coastal_assets(app);
+  const std::map<std::string, world_input> in = theme_asset_inputs(app, "coastal_town");
+  ASSERT_EQ(in.size(), 5u);
+  ASSERT_EQ(in.count("theme_asset:OakTree"), 1u);
+  model_asset oak;
+  ASSERT_TRUE(model_catalog_of(app).find("OakTree", oak));
+  EXPECT_EQ(theme_asset_bytes(oak),
+            "{\"base_z\":0,\"centre_x\":0,\"centre_y\":0,\"half_x\":5.2,\"half_y\":4.4,"
+            "\"height\":10,\"kind\":\"tree\",\"name\":\"OakTree\"}");
+  EXPECT_TRUE(theme_asset_inputs(app, "").empty());
+  EXPECT_TRUE(theme_asset_inputs(app, "no_such_theme").empty());
+
+  generated_world_params p = small_params();
+  p.half_m = 120.0;
+  p.buildings = 20;
+  p.theme = "coastal_town";
+  const world_spec s = world_spec_of(p, in);
+  EXPECT_NO_THROW(world_input_paths(app, s)) << "this host has the spec's assets";
+  // Another host whose oak is another size: refused by name.
+  {
+    cvc::app other;
+    model_catalog_of(other).clear();
+    add_coastal_assets(other);
+    oak.half_x = 6.0;
+    model_catalog_of(other).add(oak);
+    try {
+      world_input_paths(other, s);
+      ADD_FAILURE() << "another oak made the world";
+    } catch (const std::invalid_argument &e) {
+      EXPECT_NE(std::string(e.what()).find("'theme_asset:OakTree'"), std::string::npos) << e.what();
+    }
+  }
+  // One that has no oak: refused by name.
+  {
+    cvc::app other;
+    model_catalog_of(other).clear();
+    add_coastal_assets(other);
+    world_spec t = s;
+    t.inputs["theme_asset:PalmTree"] = in.at("theme_asset:OakTree");
+    EXPECT_THROW(world_input_paths(other, t), std::invalid_argument) << "no palm here";
+  }
+  // One that has an asset the spec's world was made without: refused, never another world.
+  {
+    cvc::app other;
+    model_catalog_of(other).clear();
+    add_coastal_assets(other);
+    model_asset palm = oak;
+    palm.name = "PalmTree";
+    model_catalog_of(other).add(palm);
+    try {
+      world_input_paths(other, s);
+      ADD_FAILURE() << "an extra palm made the world";
+    } catch (const std::invalid_argument &e) {
+      EXPECT_NE(std::string(e.what()).find("made without it"), std::string::npos) << e.what();
+    }
+  }
 }
