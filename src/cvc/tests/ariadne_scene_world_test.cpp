@@ -62,6 +62,7 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h> // GB5: a joined lab's room_call_client
 #include <cvc/world/city_bundle.h>         // SC1: Austin's joiners, on a real bundle
+#include <cvc/world/model_assets.h>        // a theme's models as catalog entries
 #include <cvc/world/surface.h>
 #include <cvc/world/weather.h>
 #include <cvc/world/world_geometry.h>
@@ -11518,13 +11519,36 @@ TEST(AriadneOneWorld, AJoinedLabShowsTheRelaysWorldAndSendsItsRegenerate) {
 }
 
 // A themed generated world crosses world_on with its theme (WORLD_IDENTITY.md F1): the relay's
-// params come back with it, a theme alone is a change, and a joined lab makes the relay's world
-// with the theme, not the plain world of the same params.
+// params come back with it, a theme alone is a change, a relay that writes no theme reads as none,
+// and a joined lab makes the relay's world with the theme, its model buildings and trees included,
+// not the plain world of the same params.
 TEST(AriadneOneWorld, TheRelaysThemeComesWithItsWorld) {
   REQUIRE_YAML();
   LoadResult r = fresh_load(kGenerated);
   ASSERT_TRUE(r.ok) << r.error;
   cvc::app app;
+  // The theme's models as catalog entries without files (placement reads only their extents), so
+  // the theme places some wherever the test runs.
+  struct model {
+    const char *name;
+    cvc::world::model_kind kind;
+    double half_x, half_y, height;
+  };
+  for (const model &m : {model{"BrickCornerShop", cvc::world::model_kind::building, 4.5, 6.4, 8.0},
+                         model{"Brownstone", cvc::world::model_kind::building, 6.1, 7.8, 16.0},
+                         model{"ModernOffice", cvc::world::model_kind::building, 14.5, 8.3, 18.0},
+                         model{"OakTree", cvc::world::model_kind::tree, 5.2, 4.4, 10.0},
+                         model{"YoungOakTree", cvc::world::model_kind::tree, 4.6, 2.9, 10.0},
+                         model{"PalmTree", cvc::world::model_kind::tree, 3.0, 3.0, 8.0}}) {
+    cvc::world::model_asset a;
+    a.name = m.name;
+    a.kind = m.kind;
+    a.half_x = m.half_x;
+    a.half_y = m.half_y;
+    a.height = m.height;
+    a.lods.push_back({std::string(m.name) + ".glb", 1000, 0.0, 0});
+    cvc::world::model_catalog_of(app).add(a);
+  }
   std::vector<std::string> warnings;
   std::unique_ptr<SceneWorld> lab = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
   ASSERT_NE(lab, nullptr);
@@ -11534,7 +11558,16 @@ TEST(AriadneOneWorld, TheRelaysThemeComesWithItsWorld) {
   const std::string room = "lab";
   cvc::world::generated_world_params relay_params;
   ASSERT_TRUE(lab->generated_params("world", relay_params));
-  relay_params.seed = 9;
+  // A town by the sea, where the theme has lots for its model buildings and a coast for its palms.
+  relay_params.seed = 11;
+  relay_params.half_m = 300.0;
+  relay_params.trees = 220;
+  relay_params.rocks = 0;
+  relay_params.buildings = 60;
+  relay_params.tree_gen = 3;
+  relay_params.amp_m = 30.0;
+  relay_params.preset = int(cvc::world::world_preset::urban);
+  relay_params.edge = int(cvc::world::world_edge::shore);
   relay_params.theme = "coastal_town";
   conference::room_world_on on;
   on.generated.push_back({"world", relay_params});
@@ -11548,16 +11581,41 @@ TEST(AriadneOneWorld, TheRelaysThemeComesWithItsWorld) {
   plain.generated[0].params.theme.clear();
   EXPECT_FALSE(plain == on) << "a theme alone is another world";
 
+  // A relay from before the theme was carried writes no theme leaf: it reads as no theme.
+  {
+    const std::string old_room = "old";
+    conference::write_room_world_on(app, old_room, on);
+    section_writer w(app, conference::room_world_on_path(old_room));
+    ASSERT_TRUE(w.remove({"g0", "theme"}));
+    w.commit();
+    conference::room_world_on old;
+    ASSERT_TRUE(conference::read_room_world_on(app, old_room, old));
+    ASSERT_EQ(old.generated.size(), 1u);
+    EXPECT_TRUE(old.generated[0].params.theme.empty());
+    EXPECT_TRUE(old == plain) << "the plain world of the same params";
+  }
+
+  // The relay's world, made from its params: what a joined lab must make.
+  const cvc::world::generated_world relay = cvc::world::generate_world(app, relay_params);
+  ASSERT_GT(relay.model_buildings, 0u) << "the theme placed model buildings";
+  ASSERT_GT(relay.model_trees, 0u) << "and trees";
+
   // Joined: the lab makes the relay's world, its theme included.
   cvc::app host;
   cvc::state_cluster_shard shard(host, "conf", "node");
   const auto calls = std::make_shared<conference::room_call_client>(shard, room, "ann");
   conference::room_call_client::install(app, calls);
   lab->sync(&warnings);
-  ASSERT_NE(lab->generated_world("world"), nullptr);
-  EXPECT_EQ(lab->generated_world("world")->params.seed, 9u);
-  EXPECT_EQ(lab->generated_world("world")->params.theme, "coastal_town") << "the relay's theme";
+  const auto mine = lab->generated_world("world");
+  ASSERT_NE(mine, nullptr);
+  EXPECT_EQ(mine->params.seed, 11u);
+  EXPECT_EQ(mine->params.theme, "coastal_town") << "the relay's theme";
   EXPECT_EQ(val(app, "world.theme"), "coastal_town") << "the panel shows it";
+  EXPECT_EQ(mine->model_buildings, relay.model_buildings) << "the relay's model buildings";
+  EXPECT_EQ(mine->model_trees, relay.model_trees);
+  EXPECT_EQ(mine->model_props, relay.model_props);
+  EXPECT_EQ(mine->building_count, relay.building_count);
+  EXPECT_EQ(collide_items(*mine), collide_items(relay)) << "the themed buildings collide here too";
   conference::room_call_client::install(app, nullptr);
 }
 
