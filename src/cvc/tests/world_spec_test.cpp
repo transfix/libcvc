@@ -57,6 +57,18 @@ const char *const kSmallCanonical =
 // sha256 of kSmallCanonical, computed outside libcvc.
 const char *const kSmallId = "5af27285e3dce1c251a367e059e5633914edfbcc42e6e82d22c462299400f175";
 
+// Set (value) or unset (null) an environment variable, on every platform.
+void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+  _putenv_s(name, value ? value : ""); // "" removes it on Windows
+#else
+  if (value)
+    setenv(name, value, 1);
+  else
+    unsetenv(name);
+#endif
+}
+
 fs::path temp_file(const std::string &name, const std::string &bytes) {
   const fs::path p = fs::temp_directory_path() / ("world_spec_test_" + name);
   std::ofstream(p, std::ios::binary) << bytes;
@@ -313,12 +325,12 @@ TEST(WorldSpec, AHostsParamsTakeThePresetFirst) {
 TEST(WorldSpec, EveryHostLooksForTheBuildingLibraryInOneOrder) {
   const char *had = std::getenv("CVC_NAV_BUNDLE");
   const std::string kept = had ? had : "";
-  setenv("CVC_NAV_BUNDLE", "/scenes/x", 1);
+  set_env("CVC_NAV_BUNDLE", "/scenes/x");
   EXPECT_EQ(
       building_library_search("lib.glb"),
       (std::vector<std::string>{"lib.glb", "/scenes/x", "/scenes/x/buildings.glb",
                                 "/scenes/x/austin_south/buildings.glb", "/bundle/buildings.glb"}));
-  unsetenv("CVC_NAV_BUNDLE");
+  set_env("CVC_NAV_BUNDLE", nullptr);
   EXPECT_EQ(building_library_search(""), std::vector<std::string>{"/bundle/buildings.glb"});
   cvc::app app;
   std::string why;
@@ -328,7 +340,7 @@ TEST(WorldSpec, EveryHostLooksForTheBuildingLibraryInOneOrder) {
   EXPECT_TRUE(none.path.empty()) << "none found: no library, procedural buildings";
   EXPECT_NE(why.find("holds no buildings"), std::string::npos) << "a given one is said: " << why;
   if (had)
-    setenv("CVC_NAV_BUNDLE", kept.c_str(), 1);
+    set_env("CVC_NAV_BUNDLE", kept.c_str());
 }
 
 TEST(WorldSpec, AFilesHashIsKeptUntilTheFileChanges) {
