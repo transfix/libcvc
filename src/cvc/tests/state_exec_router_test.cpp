@@ -3744,8 +3744,15 @@ TEST(GroupZeroDriver, AFrameSkipsGroupZeroWhileAnotherThreadHoldsIt) {
 // S2b R2a C-M2 (the review's probe): two kill_owners at once with group 0 undriven. The first holds
 // group 0's token and has taken its ingress (it is applying its command) when the second posts; the
 // second's try of the token fails, but nothing else will drain group 0: the first drains until the
-// ingress is empty, and the second tries again on a backoff, so both return.
+// ingress is empty, so it applies the second's command too, and the second tries again on a
+// backoff, so both return. The overlap is made, not waited for: b's on_end runs on tb's thread
+// inside that drain (group 0's token held, its ingress taken) and holds tb there until the second
+// command is queued. Watching for the window from this thread instead missed it on loaded macOS
+// runners, where the first drain could end before this thread looked.
 TEST(PoolKillOwner, TwoAtOnceBothReturn) {
+  // What the hooks touch, made before the app, so an on_end still due when it goes finds it.
+  std::atomic<bool> armed{true}, in_drain{false}, posted{false}, b_back{false}, a_back{false};
+  std::atomic<std::thread::id> a_killer{};
   cvc::app app;
   quiet_rates(app);
   app.root()("state_exec.locks.threading").value(std::string("shared"));
@@ -3753,31 +3760,45 @@ TEST(PoolKillOwner, TwoAtOnceBothReturn) {
   po.threads = 1;
   cvc::exec_pool &pool = app.exec_pool(po);
   group0_world zero(app); // nothing drives group 0 but kill_owner
-  constexpr int kMany = 20000;
-  for (int i = 0; i < kMany; ++i)
-    zero.submit("(+ 1 2)", "b");
-  const int a = zero.submit("(+ 1 2)", "a");
   se::async_scheduler &g0 = zero.sched();
-  std::atomic<bool> b_back{false}, a_back{false};
+  // b's kill (tb's command, applied by tb's drain) holds tb inside the drain until the second
+  // command is queued. The 30 s is a hang guard only.
+  se::execute_options ob = zero.opts("b");
+  ob.on_end = [&](const se::process &) {
+    if (!armed.load())
+      return;
+    in_drain = true;
+    const auto t0 = clock_type::now();
+    while (!g0.has_pending_ingress() && clock_type::now() - t0 < std::chrono::seconds(30))
+      std::this_thread::yield();
+    posted = g0.has_pending_ingress();
+  };
+  g0.execute(std::string("(+ 1 2)"), ob);
+  se::execute_options oa = zero.opts("a");
+  oa.on_end = [&](const se::process &) { a_killer = std::this_thread::get_id(); };
+  const int a = g0.execute(std::string("(+ 1 2)"), oa);
   std::thread tb([&] {
     pool.kill_owner("b");
     b_back = true;
   });
-  // tb holds group 0's token and has swapped its ingress out (its command is being applied).
-  while (!(g0.pumped_elsewhere() && !g0.has_pending_ingress()) && !b_back.load())
+  const std::thread::id tb_id = tb.get_id();
+  // tb holds group 0's token, has taken its ingress, and waits at b's on_end.
+  while (!in_drain.load() && !b_back.load())
     std::this_thread::yield();
-  const bool overlapped = !b_back.load();
+  const bool overlapped = in_drain.load() && !b_back.load();
   std::thread ta([&] {
     pool.kill_owner("a");
     a_back = true;
   });
   tb.join();
+  armed = false;
   // A hang guard only (30 s): the wait is for a_back.
   const auto t0 = clock_type::now();
   while (!a_back.load() && clock_type::now() - t0 < std::chrono::seconds(30))
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   const bool returned = a_back.load();
-  EXPECT_TRUE(overlapped) << "the case missed its window (raise kMany)";
+  EXPECT_TRUE(overlapped) << "b's kill did not hold tb inside its drain of group 0";
+  EXPECT_TRUE(posted) << "kill_owner(\"a\")'s command was not queued while tb held group 0";
   EXPECT_TRUE(returned) << "kill_owner(\"a\") hung: its command sits in group 0's ingress";
   if (!returned) { // unblock it: drain group 0 here
     se::async_scheduler::pump_owner_scope token(g0);
@@ -3785,6 +3806,7 @@ TEST(PoolKillOwner, TwoAtOnceBothReturn) {
   }
   ta.join();
   EXPECT_EQ(status_of(g0, a), se::process_status::killed);
+  EXPECT_EQ(a_killer.load(), tb_id) << "the first drain left the command queued during it";
 }
 
 // S2b R2a C-m5 (the review's probe): kill_owner from inside a group's own pump is refused before it
