@@ -58,7 +58,14 @@ fi
 # OFF; nothing in libcvc's CMake finds GSL, levmar, OpenBLAS or libyaml).
 # Together they are about half the prefix. cmake and ninja are build tools that
 # the Windows closure carries along; an SDK has no use for them.
-unused=" abseil c-ares grpc protobuf re2 openblas gsl levmar log4cplus yaml cmake ninja "
+#
+# protobuf and abseil ship although gRPC is off: CVC_SANDBOX_PROCESSES (default
+# ON) links protobuf for the sandbox pipe's Frame messages
+# (src/cvc/CMakeLists.txt), and protobuf links abseil. A shared libcvc loads them
+# on Linux and macOS, where cvcpkg builds them shared; on Windows they are static
+# libraries inside cvc.dll. A static libcvc's consumer links them on every
+# platform, through cvcConfig.cmake's find_dependency(Protobuf).
+unused=" c-ares grpc re2 openblas gsl levmar log4cplus yaml cmake ninja "
 
 # "name version" per bundle, and one header field, from a cvcpkg lockfile.
 bundles() {
