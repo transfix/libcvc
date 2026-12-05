@@ -20,6 +20,8 @@
   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
+#include "voxel_map.h"
+
 #include <boost/current_function.hpp>
 #include <cvc/core/app.h>
 #include <cvc/utility/composite_function.h>
@@ -510,6 +512,11 @@ voxels &voxels::fillsub(uint64 off_x, uint64 off_y, uint64 off_z, const dimensio
   return *this;
 }
 
+// voxels::map's arithmetic, shared with volume_filter.cpp's contrast engine (voxel_map.h).
+double voxel_map::mapped(double v, double from_min, double to_min, double scale) {
+  return to_min + (v - from_min) * scale;
+}
+
 voxels &voxels::map(double min_, double max_) {
   thread_info ti(_ctx, BOOST_CURRENT_FUNCTION);
 
@@ -545,7 +552,7 @@ voxels &voxels::map(double min_, double max_) {
     for (uint64 j = 0; j < ydim; j++)
       for (uint64 i = 0; i < xdim; i++) {
         uint64 idx = k * xdim * ydim + j * xdim + i;
-        double new_val = min_ + ((*this)(idx)-current_min) * scale;
+        double new_val = voxel_map::mapped((*this)(idx), current_min, min_, scale);
 
         // Direct write bypassing operator() to avoid preWrite() calls, encoded for every voxel
         // type (an integer volume other than UChar must not be written as bytes)

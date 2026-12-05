@@ -868,7 +868,9 @@ endif()
 # The volume filter jobs (volume/volume_filter.cpp, docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md
 # V0) match VolMagick's one-shot filters voxel for voxel: the same expressions, cut into rows. A
 # compiler that contracts multiply-adds (GCC's default, and Clang's on aarch64) could fuse them
-# differently on the two sides, so both are built without contraction.
+# differently on the two sides, so both are built without contraction. The legacy contrast filter's
+# voxels::map stays in voxels.cpp with the default flags; the contrast engine calls that file's own
+# map step (volume/voxel_map.h) instead of a copy.
 set(_cvc_filter_exact_sources volume/volume_filter.cpp processing/bilateral_filter.cpp
                               processing/contrast_enhancement.cpp
                               processing/anisotropic_diffusion.cpp processing/gdtv_filter.cpp)
