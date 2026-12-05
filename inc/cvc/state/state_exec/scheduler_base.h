@@ -487,7 +487,22 @@ public:
   /// children run in it.
   virtual exec_router *app_router() const noexcept { return nullptr; }
 
+  // --- Stage 3 (S3b; S3-Q4, S3-Q5) ---
+
+  /// The scheduler that runs the calling context's process: this one, except for a movable
+  /// process's forwarder (group_scheduler_ref), which gives the group's scheduler holding it now.
+  /// A check that compares a scheduler's identity or reads its non-virtual members (serial(),
+  /// kernel_runs_here(); check_future_owner) reads them here, and a context copied for a plain
+  /// spawn copies it (make_spawn_context).
+  virtual scheduler_base &resolved() noexcept { return *this; }
+  /// spawn-isolated's fallback (S3-Q4: no spawn set for the caller's owner, so the child runs in
+  /// this scheduler) is logged once per scheduler: true on the first call only. Any thread.
+  bool first_isolated_fallback() noexcept {
+    return !isolated_fallback_logged_.exchange(true, std::memory_order_relaxed);
+  }
+
 private:
+  std::atomic<bool> isolated_fallback_logged_{false}; // first_isolated_fallback
   const std::uint64_t serial_ = detail::new_scheduler_serial();
   const bool verify_pump_owner_ = detail::pump_owner_verification();
   // The threads running a kernel of it now, and those whose marks are lifted

@@ -138,6 +138,15 @@ struct group_pool_link {
 /// The groups alive that were built with `app` (~app asserts in debug builds that none is): a
 /// count the app keeps, as it does each group's creation order.
 std::size_t live_groups(cvc::app &app) noexcept;
+
+/// For tests only (S3-Q15): what the verify pump hook did on a group so far: the movable
+/// processes it walked (every 1000th pump, while its scheduler verifies or in a TSan build), and
+/// the walks that found one not isolated. Read where nothing pumps the group.
+struct verify_walk_counts_result {
+  std::uint64_t walks = 0;
+  std::uint64_t refusals = 0;
+};
+verify_walk_counts_result verify_walk_counts(const exec_group &group) noexcept;
 } // namespace detail
 
 /// Where a group may be pumped: `any` thread of the pool, or only the `host` thread (the caller
@@ -231,6 +240,11 @@ public:
     /// Ariadne gives one token to a document's group and its action groups, whose programs write
     /// one subtree. Null (the default): the group's own rule only. Ignored by an attached group.
     std::shared_ptr<const void> host_family;
+    /// Stage 3 (S3b.0, S3-Q3): a spawn group's set, every group of it in creation order, this one
+    /// included, as their handles (route()). The spawn set fills the vector once all its groups
+    /// are made, before any is pumped, and never changes it after, so S3c's forced-move trigger
+    /// reads it on any thread without the set. Null: not a spawn group.
+    std::shared_ptr<const std::vector<group_ref>> spawn_peers;
     /// Tests: called inside each pump, holding the token (GR-12 throws from it).
     std::function<void(exec_group &)> pump_hook_for_test;
     /// Tests: called in the teardown between closing the lock port and the kills (GL-2).
@@ -321,6 +335,7 @@ public:
 private:
   struct impl;
   std::unique_ptr<impl> impl_;
+  friend detail::verify_walk_counts_result detail::verify_walk_counts(const exec_group &) noexcept;
 
 public:
   /// The pools' record of this group (exec_pool.cpp); not for hosts.
