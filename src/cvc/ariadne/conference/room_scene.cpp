@@ -25,6 +25,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -321,7 +322,10 @@ bool room_world_on::operator==(const room_world_on &o) const {
     return false;
   for (std::size_t i = 0; i < generated.size(); ++i)
     if (generated[i].node != o.generated[i].node ||
-        !same_params(generated[i].params, o.generated[i].params))
+        !same_params(generated[i].params, o.generated[i].params) ||
+        generated[i].spec != o.generated[i].spec || generated[i].id != o.generated[i].id ||
+        generated[i].digest != o.generated[i].digest ||
+        generated[i].layers != o.generated[i].layers)
       return false;
   return true;
 }
@@ -357,6 +361,14 @@ section_stamp write_room_world_on(cvc::app &app, const std::string &room_id,
     w.set({g, "city"}, p.city);
     w.set({g, "terrain_file"}, p.terrain_file);
     w.set({g, "edge"}, std::to_string(p.edge));
+    // Its identity (WORLD_IDENTITY.md section 6): the layers as "name:digest" lines.
+    w.set({g, "spec"}, on.generated[i].spec);
+    w.set({g, "id"}, on.generated[i].id);
+    w.set({g, "digest"}, on.generated[i].digest);
+    std::string layers;
+    for (const auto &[name, digest] : on.generated[i].layers)
+      layers += (layers.empty() ? "" : "\n") + name + ":" + digest;
+    w.set({g, "layers"}, layers);
   }
   w.set({"seas"}, std::to_string(on.seas.size()));
   for (std::size_t i = 0; i < on.seas.size(); ++i) {
@@ -418,6 +430,14 @@ bool read_room_world_on(cvc::app &app, const std::string &room_id, room_world_on
     p.city = r.text({g, "city"}, d.city);
     p.terrain_file = r.text({g, "terrain_file"});
     p.edge = static_cast<int>(r.number({g, "edge"}, d.edge));
+    // A relay from before identities writes none: all empty.
+    x.spec = r.text({g, "spec"});
+    x.id = r.text({g, "id"});
+    x.digest = r.text({g, "digest"});
+    std::istringstream layers(r.text({g, "layers"}));
+    for (std::string line; std::getline(layers, line);)
+      if (const std::size_t colon = line.find(':'); colon != std::string::npos)
+        x.layers.emplace_back(line.substr(0, colon), line.substr(colon + 1));
     if (!x.node.empty())
       on.generated.push_back(std::move(x));
   }
