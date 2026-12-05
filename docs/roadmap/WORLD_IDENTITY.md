@@ -117,25 +117,28 @@ registry for ambiguity.
 
 ### 2.3 The digest
 
-`world_digest(world)` hashes, in this order, each layer's raw little-endian bytes and then the layer hashes:
+`world_digest(world)` hashes each layer's bytes in a fixed little-endian form, then the layers' names and digests
+(as WI1 builds it, `inc/cvc/world/world_spec.h`):
 
 | Layer | Bytes |
 |---|---|
-| terrain | the height field's samples (float32), its rows, cols and extent |
-| surfaces | the per-cell surface class (uint16) and the ontology's class names |
-| raster | the material raster's planes (class, risk, hard, occupancy, height) |
-| roads | the street network's nodes and segments (positions as float64, widths, kinds) |
-| buildings | each building's archetype id (or its procedural massing), transform, footprint |
-| props | each tree's and rock's recipe, transform and generation count |
-| water | the water level, the water bodies, the edge walls |
+| terrain | the height field's rows, cols, origin and spacing, its samples (float32) and its cell surfaces (uint16) |
+| raster | the material raster's rows, cols and extent; class, risk, hard, occupancy, height and layer owner |
+| streets | the street network: each node (x, y as float64, degree) and segment (ends, width, arterial, class) |
+| buildings | the buildings' mesh (points as float64, triangles), how many, archetypes or massing |
+| roads | the roads' surface mesh |
+| props | the trees' and rocks' meshes at full detail: props, foliage, needles |
+| models | a theme's assets by name and each placed copy (asset, position, yaw, scale) |
+| water | the water level, the edge, the waterline slivers |
 
 An application may add its own layers on top (a navigation grid at a stated cell size, as GRL-SNAM#209
 fingerprints it); they are reported beside the world's digest, never folded into it, so the identity stays the
 terrain lab's and not any one consumer's.
 
 - The per-layer digests are kept, so a mismatch says which layer differs (as #209's check did, field by field).
-- Meshes are not hashed: they are a deterministic function of these layers, and hashing them would make every
-  renderer change a world change.
+- Colours, the props' and the terrain's render LOD, and the painted ground are not hashed: they are what a renderer
+  draws, and a renderer's change is not a world change. The full-detail meshes are hashed, because physics and
+  navigation read them (`geometry()`).
 - `world_digest` runs on the generated world in memory, in milliseconds; it does not write a bundle. A written
   bundle records the spec, the id and the digest in `world.json` beside its own content hash, so a bundle and a
   regenerated world can be compared without re-reading the bundle's meshes.
