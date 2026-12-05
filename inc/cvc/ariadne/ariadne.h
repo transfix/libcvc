@@ -414,6 +414,11 @@ public:
   // of them for an isolated `any` document, made and retired with its group, where its fire-once
   // actions run (docs/ARIADNE.md); none otherwise. As current_group(), it decides nothing.
   std::vector<cvc::state_exec::exec_group *> action_groups() const;
+  // The groups of the document's spawn set (threaded Stage 3, S3b): ariadne.exec.spawn_groups of
+  // them for an isolated `any` document, made and retired with its group, where its
+  // spawn-isolated children run (docs/ARIADNE.md); none otherwise, and those children run in the
+  // caller's group. As current_group(), it decides nothing.
+  std::vector<cvc::state_exec::exec_group *> spawn_groups() const;
   // The kernels still running in the groups a move retired (each goes at a drain once its count
   // is 0), and a wait until they have all ended: AppRuntime::idle and wait_idle count them too,
   // so a host does not let go of what an async function uses while one still runs. Host thread;
