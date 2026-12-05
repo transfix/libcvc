@@ -2095,9 +2095,9 @@ are given, the reader reads the one it prefers and ignores the other.
 **Schema:** `$defs/context_menu`.
 
 The menu a right-click, a long press, the Menu key or Shift+F10 opens over a window, an overlay, a
-group, a panel or a custom widget (a viewport). Its items are a menu's `items:`; written as
-`{id, items}`, its `id` names it for other documents' `contributes: context_menus:` (§8.4). On any
-other type the reader warns and ignores it.
+group, a panel, a table, a tree or a custom widget (a viewport). Its items are a menu's `items:`;
+written as `{id, items}`, its `id` names it for other documents' `contributes: context_menus:`
+(§8.4). On any other type the reader warns and ignores it.
 
 - Of the menus around the widget under the pointer (or with the focus), the innermost opens. Over a
   widget with entries of its own (a field's Cut, Copy and Paste, a text's Copy, a picture's Save
@@ -2105,10 +2105,12 @@ other type the reader warns and ignores it.
   are the menu. The document's menu does not reach into a window: a window without a menu of its
   own adds none over its widgets.
 - Its items' programs and predicates see an `event` dict, taken when the menu opens: `on` (`group`,
-  `window`, `main`, or a custom widget's type), `id`, `menu`, `via` (`pointer`, `touch` or `key`),
-  `px` and `py`, and over a scene view the pick at that point (`node`, `hit`, `x`, `y`, `z`, `i`,
-  `j`, `k`, `value`, `axis`, `view`, `mods` as strings, and `tags` as a list). Every field is
-  always there; over a widget that is no scene view, `hit` is `"0"` and the others empty.
+  `window`, `main`, `table`, `tree`, or a custom widget's type), `id`, `menu`, `via` (`pointer`,
+  `touch` or `key`), `px` and `py`, and over a scene view the pick at that point (`node`, `hit`,
+  `x`, `y`, `z`, `i`, `j`, `k`, `value`, `axis`, `view`, `mods` as strings, and `tags` as a list).
+  Every field is always there; over a widget that is no scene view, `hit` is `"0"` and the others
+  empty. A table's adds its row (`row`, `key`), a tree's its node (`key`, `path`, `name`,
+  `depth`).
 - In a `repeat:`, `{i}` reaches its items. A menu opens only when it has items, its own or added.
 
 #### `background:`
@@ -2834,11 +2836,71 @@ One grid: a header row of `columns:` over `rows:` rows of `cells:`.
   `tree.<id>.columns`, as a resizable grid's (`group:`). `borders:` is a layout's.
 - `<id>` is its `id:`, else its label, else one made from its place in the tree.
 - Its own `on_click:`, `on_hover:` and `tooltip:` do nothing: they belong on its cells.
+- **Selection:** `select:` is `none` (the default), `single` or `multi` (`multiple` the same; a
+  flag is `single` or `none`); a `selection:` key alone makes it `single`. The selection is text
+  at `selection:`, else at `tree.<id>.selected`: the selected row's key, or with `multi` each
+  selected row's key on a line of its own, `""` for none. A row's key is its `row_key:` (a state
+  path or an expression, `{i}` the row, read as a cell's `bind:` is), else its index. A click on
+  a row (not on a widget in a cell that takes clicks) selects it alone; with `multi`, Ctrl toggles
+  it and Shift takes the rows from the last row clicked to it (Ctrl and Shift: added); with
+  `single`, Ctrl on the selected row clears it. A change writes the key, then queues `on_select:`.
+  A write from anywhere else changes which rows are drawn selected and runs no `on_select:`.
+- **Activation:** a double-click on a row, or Enter while it has the focus, queues `on_activate:`.
+- **Its menu:** a `context_menu:` (§5.30) is over the whole table, and asked for on a row it first
+  selects that row when it is not selected. Its `event` has `on: table`.
+- `on_select:`, `on_activate:` and the menu's items get the row as `event`: `row` (its index, an
+  integer; `-1` for none) and `key`. The menu's is the row it was asked for on, else the first
+  selected row, else none.
+- A terminal draws a selected row inverted and the row with the focus marked; Up and Down move
+  the focus and the selection a row (Shift extends it).
+- The outer `{i}` of a `repeat:` reaches `selection:`, `on_select:` and `on_activate:`, not
+  `row_key:`, whose `{i}` is the row.
 - No `columns:` warns, and it draws nothing. No `rows:` warns, and it draws its header alone.
   Fewer cells than columns warn, and the rest of each row is empty. More warn, and the extra cells
-  are dropped. A cell's `repeat:` warns and is ignored.
+  are dropped. A cell's `repeat:` warns and is ignored. A `select:` that is not one of its values
+  warns and is ignored; `on_select:` with `select: none` warns (it never runs), and so does a
+  `row_key:` with no selection.
 
 **Guide:** §5.3, §7.1.
+
+#### `tree:`
+
+**Schema:** `$defs/w_tree`.
+
+The children of a state key as nodes, each opening onto its own children.
+
+- **The root** is `bind:`, a state key (`/` is the app's root). Its children are the top nodes,
+  and each node's children are its own, in name order, as `repeat: {children: key}` enumerates
+  them. A node's key is its path under the root (`volumes.head`). `field:` names a child whose
+  value a node shows (that child is no node of the tree), else the node shows its name.
+- **Lazy:** only an open node's children are listed; a closed one's are only counted, to know
+  whether it opens. The open nodes' keys are kept at `tree.<id>.expanded`, one a line. Opening a
+  node writes it there, then queues `on_expand:`, before the next frame lists its children, so a
+  document may fill them in (a node waiting to be filled shows a child, say `loading`, until it
+  is). `depth:` limits how many levels show (0, the default: all).
+- **Selection:** `select:` is `single` (the default), `multi` or `none`, as a table's; the
+  selection is at `selection:`, else `tree.<id>.selected`, the selected nodes' keys one a line. A
+  click on a node's text selects it as a table's click selects a row (Shift's range is the nodes
+  shown between); a click on a branch's mark opens or closes it. A change writes the key, then
+  queues `on_select:`.
+- **Activation:** a double-click on a node, or Enter while it has the focus, queues
+  `on_activate:`.
+- **Its menu:** a `context_menu:` is over the whole tree, and asked for on a node it first
+  selects that node when it is not selected. Its `event` has `on: tree`.
+- `on_expand:`, `on_select:`, `on_activate:` and the menu's items get the node as `event`: `key`,
+  `path` (its state path as the document names it, the bind and the key, which `state-get`
+  takes), `name` (the key's last part) and `depth` (0 for a child of the root, an integer; `-1`
+  for none). The menu's is the node it was asked for on, else the first selected node, else none.
+- `rows:` makes it a scrolling box that many lines tall where the backend scrolls (0, the
+  default: as tall as it is). `empty:` is shown while the root has no children.
+- A terminal: Up and Down move the focus and the selection, Right opens a node or goes to its
+  first child, Left closes it or goes to its parent, Space selects (Ctrl: toggles), Enter
+  activates. A backend without a tree draws each node as a button, a click selecting it and on a
+  branch already selected opening or closing it.
+- At most 10000 nodes show; past that a warning says so.
+- No `bind:` warns, and it shows nothing. A `depth:` or `rows:` below 0 warns and is ignored.
+
+**Guide:** §5.3.
 
 #### `app_settings:`
 

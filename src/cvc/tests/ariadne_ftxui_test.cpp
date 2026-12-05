@@ -4647,3 +4647,263 @@ TEST(AriadneFtxuiHosted, AContributedItemAndPermissionsAreInTheHostsModel) {
   EXPECT_NE(body.find("[x] add items to the shell's menus (extend.menubar)"), std::string::npos)
       << body;
 }
+
+// ---- Kind::Table's selection, Kind::Tree (SDK-7) ------------------------------------------------
+
+namespace {
+// type: table "files": two columns over three rows ("file<i>", "<i>0 kB"), its rows selected as
+// `mode`; on_select: notes that it ran, on_activate: the row's key at `opened`.
+Widget file_table(SelectMode mode) {
+  Widget t = table("files",
+                   {TableColumn{"name", Track{Unit::Px, 80.0f}, ""},
+                    TableColumn{"size", Track{Unit::Px, 64.0f}, ""}},
+                   "3", {text("file{i}"), text("{i}0 kB")});
+  auto spec = std::make_shared<TableSpec>(*t.table);
+  spec->select.mode = mode;
+  spec->select.on_select = "(state-set \"sel_ran\" \"1\")";
+  spec->select.on_activate = "(state-set \"opened\" (get-attr event \"key\"))";
+  t.table = std::move(spec);
+  return t;
+}
+// The line of `screen` holding `needle` ("" none).
+std::string line_with(const std::string &screen, const std::string &needle) {
+  std::size_t start = 0;
+  while (start < screen.size()) {
+    const std::size_t nl = screen.find('\n', start);
+    const std::string line =
+        screen.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+    if (line.find(needle) != std::string::npos)
+      return line;
+    if (nl == std::string::npos)
+      break;
+    start = nl + 1;
+  }
+  return std::string();
+}
+// Whether `needle`'s line, as a terminal would show it (escape-coded), is drawn inverted before it.
+bool inverted_at(Term &t, const std::string &needle) {
+  const std::string ansi = t.be.render_to_string(t.rt, t.width, t.height, true);
+  const std::string line = line_with(ansi, needle);
+  const std::size_t at = line.find(needle);
+  return at != std::string::npos && line.rfind("\x1b[7m", at) != std::string::npos;
+}
+// A left press and release at the first cell of `needle` (+dx) with Ctrl / Shift held.
+bool click_with(Term &t, const std::string &needle, bool ctrl, bool shift, int dx = 0) {
+  int x = 0, y = 0;
+  if (!find_cell(t.screen, needle, x, y))
+    return false;
+  for (TermEvent::Mouse m : {TermEvent::Mouse::Press, TermEvent::Mouse::Release}) {
+    TermEvent e = TermEvent::mouse_event(m, x + dx, y);
+    e.ctrl = ctrl;
+    e.shift = shift;
+    t.be.feed(t.rt, e);
+  }
+  t.draw();
+  return true;
+}
+// Whether the screen shows `text` after a tree mark, the block glyph's or the ASCII one.
+bool shows_marked(const Term &t, const char *mark_unicode, const char *mark_ascii,
+                  const std::string &text) {
+  return t.shows(std::string(mark_unicode) + " " + text) ||
+         t.shows(std::string(mark_ascii) + " " + text);
+}
+void seed_tree(cvc::app &app) {
+  auto &st = cvc::state::instance(app);
+  st("data.meshes.skull.verts").value(std::string("100"));
+  st("data.notes").value(std::string("hi"));
+  st("data.volumes.bunny.dims").value(std::string("64"));
+  st("data.volumes.head.dims").value(std::string("128"));
+}
+Widget files_tree() {
+  Widget tr = tree("browser", "data");
+  auto spec = std::make_shared<TreeSpec>(*tr.tree);
+  spec->select.on_activate = "(state-set \"opened\" (get-attr event \"path\"))";
+  tr.tree = std::move(spec);
+  return tr;
+}
+} // namespace
+
+// A click on a row's text selects it (tree.<id>.selected, then on_select:), and a selected row is
+// drawn inverted.
+TEST(AriadneFtxui, ARowClickSelectsItAndDrawsItInverted) {
+  REQUIRE_FTXUI();
+  Term t(group({window("W", {file_table(SelectMode::Single)})}));
+  EXPECT_FALSE(inverted_at(t, "file1")) << t.screen;
+  ASSERT_TRUE(t.click("file1")) << t.screen;
+  EXPECT_EQ(val(t.app, "tree.files.selected"), "1");
+  ASSERT_TRUE(drain_until(t, "sel_ran", "1"));
+  EXPECT_TRUE(inverted_at(t, "file1")) << t.screen;
+  EXPECT_FALSE(inverted_at(t, "file0")) << t.screen;
+  ASSERT_TRUE(t.click("20 kB")) << "any cell's text is the row's\n" << t.screen;
+  EXPECT_EQ(val(t.app, "tree.files.selected"), "2");
+}
+
+// Each row is a stop in Tab order, marked in its gutter while it has the focus: Space selects it,
+// Down / Up move the focus and the selection a row (Shift extends it in a multi table), Enter
+// activates the row with the focus.
+TEST(AriadneFtxui, RowsAreTabStopsTheArrowsMoveAndEnterActivates) {
+  REQUIRE_FTXUI();
+  Term t(group({window("W", {file_table(SelectMode::Multi)})}));
+  ASSERT_TRUE(t.key("Tab"));
+  t.draw();
+  int gx = 0, gy = 0;
+  const std::string marked = std::string("\xE2\x96\x8C") + "file0"; // U+258C, then the row
+  EXPECT_TRUE(find_cell(t.screen, marked, gx, gy) || find_cell(t.screen, ">file0", gx, gy))
+      << "the focused row's gutter mark\n"
+      << t.screen;
+  ASSERT_TRUE(t.type(" "));
+  EXPECT_EQ(val(t.app, "tree.files.selected"), "0");
+  ASSERT_TRUE(t.key("Down"));
+  EXPECT_EQ(val(t.app, "tree.files.selected"), "1");
+  ASSERT_TRUE(t.key("Down", /*shift=*/true));
+  EXPECT_EQ(val(t.app, "tree.files.selected"), "1\n2") << "Shift extends it";
+  ASSERT_TRUE(t.key("Up"));
+  EXPECT_EQ(val(t.app, "tree.files.selected"), "1");
+  ASSERT_TRUE(t.key("Return"));
+  ASSERT_TRUE(drain_until(t, "opened", "1"));
+  t.draw();
+  EXPECT_TRUE(inverted_at(t, "file1")) << t.screen;
+}
+
+// In a multi table Ctrl+click toggles a row and Shift+click takes the rows between.
+TEST(AriadneFtxui, CtrlClickTogglesAndShiftClickTakesTheRowsBetween) {
+  REQUIRE_FTXUI();
+  Term t(group({window("W", {file_table(SelectMode::Multi)})}));
+  ASSERT_TRUE(t.click("file0"));
+  ASSERT_TRUE(click_with(t, "file2", true, false));
+  EXPECT_EQ(val(t.app, "tree.files.selected"), "0\n2");
+  ASSERT_TRUE(click_with(t, "file0", true, false));
+  EXPECT_EQ(val(t.app, "tree.files.selected"), "2");
+  ASSERT_TRUE(click_with(t, "file1", false, true)); // another row: no double-click
+  EXPECT_EQ(val(t.app, "tree.files.selected"), "0\n1") << "from the row Ctrl last clicked";
+}
+
+// A double-click on a row activates it; a click on a button in a row is the button's.
+TEST(AriadneFtxui, ADoubleClickActivatesARowAndAButtonInItKeepsItsClick) {
+  REQUIRE_FTXUI();
+  Widget tb = file_table(SelectMode::Single);
+  tb.children[1] = button("Open", "(state-set \"button\" \"{i}\")");
+  Term t(group({window("W", {tb})}));
+  ASSERT_TRUE(t.click("file2"));
+  ASSERT_TRUE(t.click("file2"));
+  ASSERT_TRUE(drain_until(t, "opened", "2")) << "the second click, soon after: a double-click";
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "file0", x, y)) << t.screen;
+  t.mouse(TermEvent::Mouse::Press, x + 11, y); // its button, in the next column
+  t.mouse(TermEvent::Mouse::Release, x + 11, y);
+  ASSERT_TRUE(drain_until(t, "button", "0")) << t.screen;
+  EXPECT_EQ(val(t.app, "tree.files.selected"), "2") << "the button's click selects nothing";
+}
+
+// A right-click on a row opens the table's menu for it, selecting it first; Shift+F10 on the row
+// with the focus does too.
+TEST(AriadneFtxui, TheTablesMenuOpensOnTheRowItWasAskedFor) {
+  REQUIRE_FTXUI();
+  Widget tb = with_context_menu(file_table(SelectMode::Single),
+                                {menu_action("Remove", "(begin (state-set \"rm.on\" (get-attr "
+                                                       "event \"on\")) (state-set \"rm.row\" "
+                                                       "(get-attr event \"row\")) (state-set "
+                                                       "\"rm.via\" (get-attr event \"via\")))")});
+  Term t(group({window("W", {tb})}));
+  ASSERT_TRUE(t.rclick("file2")) << t.screen;
+  ASSERT_TRUE(t.shows("Remove")) << t.screen;
+  EXPECT_EQ(val(t.app, "tree.files.selected"), "2");
+  ASSERT_TRUE(t.click("Remove"));
+  ASSERT_TRUE(drain_until(t, "rm.on", "table"));
+  EXPECT_EQ(val(t.app, "rm.row"), "2");
+  EXPECT_EQ(val(t.app, "rm.via"), "pointer");
+  ASSERT_TRUE(t.key("Tab"));
+  t.draw();
+  ASSERT_TRUE(t.key("Down")); // row 1, selected
+  ASSERT_TRUE(t.key("F10", true));
+  t.draw();
+  ASSERT_TRUE(t.shows("Remove")) << t.screen;
+  ASSERT_TRUE(t.key("Return"));
+  ASSERT_TRUE(drain_until(t, "rm.via", "key"));
+  EXPECT_EQ(val(t.app, "rm.row"), "1");
+}
+
+// A tree: a line a node, a branch marked; Right opens the focused node (its children listed under
+// it, indented), the arrows move the focus and the selection, Left goes to the parent and closes
+// it, Enter activates; a click on a mark opens a branch, on the text selects, twice activates.
+TEST(AriadneFtxui, ATreeOpensMovesSelectsAndActivates) {
+  REQUIRE_FTXUI();
+  cvc::app *appp = nullptr;
+  Term t(group({window("W", {files_tree()})}));
+  appp = &t.app;
+  seed_tree(*appp);
+  t.draw();
+  ASSERT_TRUE(shows_marked(t, "\xE2\x96\xB8", "+", "meshes")) << t.screen;
+  EXPECT_TRUE(shows_marked(t, "\xE2\x96\xB8", "+", "volumes")) << t.screen;
+  EXPECT_TRUE(t.shows("  notes")) << t.screen;
+  ASSERT_TRUE(t.key("Tab")); // meshes
+  ASSERT_TRUE(t.key("Right"));
+  t.draw();
+  EXPECT_EQ(val(t.app, "tree.browser.expanded"), "meshes");
+  ASSERT_TRUE(shows_marked(t, "\xE2\x96\xBE", "-", "meshes")) << t.screen;
+  int mx = 0, my = 0, sx = 0, sy = 0;
+  ASSERT_TRUE(find_cell(t.screen, "meshes", mx, my)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "skull", sx, sy)) << t.screen;
+  EXPECT_EQ(sy, my + 1) << "its child under it\n" << t.screen;
+  EXPECT_EQ(sx, mx + 2) << "a level in\n" << t.screen;
+  ASSERT_TRUE(t.key("Down"));
+  EXPECT_EQ(val(t.app, "tree.browser.selected"), "meshes.skull");
+  ASSERT_TRUE(t.key("Left"));
+  EXPECT_EQ(val(t.app, "tree.browser.selected"), "meshes") << "Left: the parent";
+  ASSERT_TRUE(t.key("Left"));
+  EXPECT_EQ(val(t.app, "tree.browser.expanded"), "") << "Left on an open node closes it";
+  ASSERT_TRUE(t.key("Down"));
+  EXPECT_EQ(val(t.app, "tree.browser.selected"), "notes");
+  ASSERT_TRUE(t.key("Return"));
+  ASSERT_TRUE(drain_until(t, "opened", "data.notes"));
+  // The pointer: the mark opens volumes, a click on a child's text selects it, two activate it.
+  t.draw();
+  ASSERT_TRUE(find_cell(t.screen, "volumes", mx, my)) << t.screen;
+  t.mouse(TermEvent::Mouse::Press, mx - 2, my);
+  t.mouse(TermEvent::Mouse::Release, mx - 2, my);
+  t.draw();
+  EXPECT_EQ(val(t.app, "tree.browser.expanded"), "volumes") << t.screen;
+  ASSERT_TRUE(t.click("bunny")) << t.screen;
+  EXPECT_EQ(val(t.app, "tree.browser.selected"), "volumes.bunny");
+  ASSERT_TRUE(t.click("head"));
+  ASSERT_TRUE(t.click("head"));
+  ASSERT_TRUE(drain_until(t, "opened", "data.volumes.head"));
+  EXPECT_TRUE(inverted_at(t, "head")) << t.screen;
+}
+
+// A right-click on a node opens the tree's menu for it, selecting it first.
+TEST(AriadneFtxui, TheTreesMenuOpensOnTheNodeItWasAskedFor) {
+  REQUIRE_FTXUI();
+  Widget tr = with_context_menu(
+      files_tree(), {menu_action("Show", "(begin (state-set \"m.on\" (get-attr event \"on\")) "
+                                         "(state-set \"m.path\" (get-attr event \"path\")))")});
+  Term t(group({window("W", {tr})}));
+  seed_tree(t.app);
+  t.draw();
+  ASSERT_TRUE(t.rclick("notes")) << t.screen;
+  ASSERT_TRUE(t.shows("Show")) << t.screen;
+  EXPECT_EQ(val(t.app, "tree.browser.selected"), "notes");
+  ASSERT_TRUE(t.click("Show"));
+  ASSERT_TRUE(drain_until(t, "m.on", "tree"));
+  EXPECT_EQ(val(t.app, "m.path"), "data.notes");
+}
+
+// Hosted (tvision's body): the rows and the nodes take the window's keys as they do unhosted.
+TEST(AriadneFtxuiHosted, RowsAndNodesTakeTheWindowsKeys) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.hosted = true;
+  Widget w = window("Data", {file_table(SelectMode::Single), files_tree()});
+  w.id = "data";
+  Term t(group({w}), o);
+  seed_tree(t.app);
+  t.draw();
+  ASSERT_TRUE(t.be.feed_window(t.rt, "data", TermEvent::key_event("Tab")));
+  ASSERT_TRUE(t.be.feed_window(t.rt, "data", TermEvent::key_event("Down")));
+  EXPECT_EQ(val(t.app, "tree.files.selected"), "1");
+  for (int i = 0; i < 2; ++i) // rows 1 and 2: Down at the last row leaves the table
+    t.be.feed_window(t.rt, "data", TermEvent::key_event("Down"));
+  t.be.feed_window(t.rt, "data", TermEvent::key_event("Right"));
+  EXPECT_EQ(val(t.app, "tree.browser.expanded"), "meshes")
+      << "the focus went on to the tree's first node, and Right opened it";
+}

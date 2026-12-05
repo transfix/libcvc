@@ -386,6 +386,10 @@
         }
       ]
     },
+    "select_mode": {
+      "description": "How a table's rows or a tree's nodes are selected: none, single or multi (multiple: the same), or a flag (true: single, false: none).",
+      "anyOf": [{"enum": ["none", "single", "multi", "multiple"]}, {"$ref": "#/$defs/flag"}]
+    },
     "strings": {
       "anyOf": [{"$ref": "#/$defs/string"}, {"type": "array", "items": {"$ref": "#/$defs/string"}}],
       "description": "One string or a list of them."
@@ -1222,7 +1226,49 @@
           },
           "description": "One entry per column: its header (label:), its width (px, \"N%\" or auto) and the key a click on its header sorts by (sort:)."
         },
-        "cells": {"$ref": "#/$defs/widget_list", "description": "The row template: one widget per column, {i} the row."}
+        "cells": {"$ref": "#/$defs/widget_list", "description": "The row template: one widget per column, {i} the row."},
+        "select": {"$ref": "#/$defs/select_mode", "description": "How its rows are selected: none (the default), single or multi."},
+        "selection": {
+          "$ref": "#/$defs/string",
+          "description": "The state key the selection is kept at: the selected row's key, or with multi one key a line (\"\" none); default tree.<id>.selected. Given alone, select: is single."
+        },
+        "row_key": {
+          "$ref": "#/$defs/string",
+          "description": "What names row {i} in the selection: a state path or an expression, {i} the row, as a cell's bind is; default the row's index."
+        },
+        "on_select": {"$ref": "#/$defs/program", "description": "Run after the user changes the selection, the row in event (row, key)."},
+        "on_activate": {"$ref": "#/$defs/program", "description": "Run after a double-click (or Enter) on a row, the row in event (row, key)."},
+        "context_menu": {"$ref": "#/$defs/context_menu"}
+      },
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_tree": {
+      "type": "object",
+      "description": "A tree: the children of a state key as nodes, each opening onto its own children (read only while it is open), selected into a key, with a context menu and an activation.",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {
+        "tree": {"$ref": "#/$defs/label", "description": "The widget's label."},
+        "bind": {
+          "$ref": "#/$defs/string",
+          "description": "The root: the state key whose children are the top nodes (relative to the document's prefix; / is the app's root)."
+        },
+        "select": {"$ref": "#/$defs/select_mode", "description": "How its nodes are selected: single (the default), multi or none."},
+        "selection": {
+          "$ref": "#/$defs/string",
+          "description": "The state key the selection is kept at: the selected node's key (its path under the root, volumes.head), or with multi one key a line (\"\" none); default tree.<id>.selected."
+        },
+        "field": {"$ref": "#/$defs/string", "description": "The child whose value a node shows (that child is no node); default the node's name."},
+        "depth": {"type": "integer", "minimum": 0, "description": "How many levels show (0, the default: all)."},
+        "rows": {"type": "integer", "minimum": 0, "description": "How many lines tall it is where the backend scrolls (0, the default: as tall as it is)."},
+        "empty": {"$ref": "#/$defs/scalar", "description": "Shown while the root has no children."},
+        "on_expand": {"$ref": "#/$defs/program", "description": "Run when the user opens a node, before its children are read again, the node in event (key, path, name, depth)."},
+        "on_select": {"$ref": "#/$defs/program", "description": "Run after the user changes the selection, the node in event (key, path, name, depth)."},
+        "on_activate": {"$ref": "#/$defs/program", "description": "Run after a double-click (or Enter) on a node, the node in event."},
+        "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
         "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
@@ -2597,6 +2643,7 @@
           "then": {"$ref": "#/$defs/w_heatmap"}
         },
         {"if": {"properties": {"type": {"const": "table"}}}, "then": {"$ref": "#/$defs/w_table"}},
+        {"if": {"properties": {"type": {"const": "tree"}}}, "then": {"$ref": "#/$defs/w_tree"}},
         {
           "if": {"properties": {"type": {"const": "app_settings"}}},
           "then": {"$ref": "#/$defs/w_app_settings"}
@@ -2640,12 +2687,13 @@
       "if": {"required": ["list"]}, "then": {"$ref": "#/$defs/w_list"}, "else": {
       "if": {"required": ["heatmap"]}, "then": {"$ref": "#/$defs/w_heatmap"}, "else": {
       "if": {"required": ["table"]}, "then": {"$ref": "#/$defs/w_table"}, "else": {
+      "if": {"required": ["tree"]}, "then": {"$ref": "#/$defs/w_tree"}, "else": {
       "if": {"required": ["app_settings"]}, "then": {"$ref": "#/$defs/w_app_settings"}, "else": {
       "if": {"required": ["message_box"]}, "then": {"$ref": "#/$defs/w_message_box"}, "else": {
       "if": {"required": ["file_dialog"]}, "then": {"$ref": "#/$defs/w_file_dialog"}, "else": {
       "if": {"required": ["color"]}, "then": {"$ref": "#/$defs/w_color"}, "else": {
       "if": {"required": ["type"]}, "then": {"$ref": "#/$defs/custom_widget"}, "else": {"$ref": "#/$defs/w_group"}
-    }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
+    }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
     "widget_map": {
       "if": {"required": ["include"]},
       "then": {"$ref": "#/$defs/include_site"},
@@ -2696,6 +2744,7 @@
                   "list",
                   "heatmap",
                   "table",
+                  "tree",
                   "app_settings",
                   "message_box",
                   "file_dialog",

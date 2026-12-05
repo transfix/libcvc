@@ -17489,6 +17489,636 @@ TEST(AriadneIsolatedDocs, PA14_AProxiedCallInsideACallersBodyRunsInline) {
   EXPECT_EQ(on_caller, 1) << "the frame's caller never pumped the action group";
 }
 
+// ---- Kind::Table's selection, Kind::Tree (SDK-7) ------------------------------------------------
+
+namespace {
+// A backend for selectable rows and trees, whose menus open as MenuBackend's do. Each
+// begin_table_row is logged "row:<i>" (":sel" when drawn selected) and end_table_row "row_end";
+// `row_events` holds what the user does to a row on the next walk that draws it (taken once).
+// tree() logs "tree:<id>", keeps the view it was handed, and returns `tree_event` once.
+struct SelectBackend : MenuBackend {
+  std::map<int, TableRowEvent> row_events;
+  std::map<int, TableRowOptions> row_opts; // what each row was drawn with, last walk
+  TableRowEvent begin_table_row(const char *, int row, const TableRowOptions &o) override {
+    rec("row:" + std::to_string(row) + (o.selected ? ":sel" : ""));
+    row_opts[row] = o;
+    const auto it = row_events.find(row);
+    if (it == row_events.end())
+      return {};
+    const TableRowEvent e = it->second;
+    row_events.erase(it);
+    return e;
+  }
+  void end_table_row() override { rec("row_end"); }
+  TreeView view;
+  std::optional<TreeEvent> tree_event;
+  TreeEvent tree(const char *, const char *id, const TreeView &v) override {
+    rec(std::string("tree:") + id);
+    view = v;
+    const TreeEvent e = tree_event.value_or(TreeEvent{});
+    tree_event.reset();
+    return e;
+  }
+  // The nodes shown, each "<depth>:<id>", then "+" a closed branch, "-" an open one, "*" selected.
+  std::vector<std::string> nodes() const {
+    std::vector<std::string> out;
+    for (const TreeNodeView &n : view.nodes)
+      out.push_back(std::to_string(n.depth) + ":" + n.id + (n.branch ? (n.open ? "-" : "+") : "") +
+                    (n.selected ? "*" : ""));
+    return out;
+  }
+  int index_of(const std::string &id) const {
+    for (std::size_t i = 0; i < view.nodes.size(); ++i)
+      if (view.nodes[i].id == id)
+        return static_cast<int>(i);
+    return -1;
+  }
+};
+
+// sample_table's columns over `rows` rows, its rows selected as `mode`.
+Widget select_table(SelectMode mode, std::string rows = "3", std::string row_key = std::string()) {
+  Widget t = sample_table(std::move(rows));
+  auto spec = std::make_shared<TableSpec>(*t.table);
+  spec->select.mode = mode;
+  spec->row_key = std::move(row_key);
+  t.table = std::move(spec);
+  return t;
+}
+RowSelect &select_of(Widget &t) { return const_cast<TableSpec &>(*t.table).select; }
+TableRowEvent row_click(bool ctrl = false, bool shift = false) {
+  TableRowEvent e;
+  e.clicked = true;
+  e.ctrl = ctrl;
+  e.shift = shift;
+  return e;
+}
+void put(cvc::app &app, const std::string &path, const std::string &v) {
+  cvc::state::instance(app)(path).value(v);
+}
+// A program that keeps the event's `row` and `key` (a table's) at <tag>.row and <tag>.key.
+std::string keep_row(const std::string &tag) {
+  return "(begin (state-set \"" + tag + ".row\" (get-attr event \"row\")) (state-set \"" + tag +
+         ".key\" (get-attr event \"key\")))";
+}
+// ... and a tree node's `key`, `path`, `name` and `depth`.
+std::string keep_node(const std::string &tag) {
+  std::string p = "(begin";
+  for (const char *f : {"key", "path", "name", "depth"})
+    p += std::string(" (state-set \"") + tag + "." + f + "\" (get-attr event \"" + f + "\"))";
+  return p + ")";
+}
+
+// data: two branches and a leaf at the top; volumes holds two volumes, each with a child.
+void seed_tree_data(cvc::app &app) {
+  put(app, "ui.data.meshes.skull.verts", "100");
+  put(app, "ui.data.notes", "hi");
+  put(app, "ui.data.volumes.bunny.dims", "64");
+  put(app, "ui.data.volumes.head.dims", "128");
+}
+Widget data_tree(SelectMode mode = SelectMode::Single) { return tree("tr", "data", mode); }
+TreeSpec &tree_of(Widget &w) { return const_cast<TreeSpec &>(*w.tree); }
+} // namespace
+
+// A table without select:, on_activate: or a menu draws its rows as before: no row brackets.
+TEST(AriadneTableSelect, RowsThatDoNotSelectDrawAsBefore) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  rt.set_root(group({sample_table()}));
+  rt.render();
+  EXPECT_FALSE(be.saw_prefix("row:"));
+  EXPECT_FALSE(be.saw("row_end"));
+}
+
+// begin_table_row comes in the row's first cell, before its widgets; end_table_row after its last
+// cell's, before the next row's first cell.
+TEST(AriadneTableSelect, EachRowIsBracketedInsideItsCells) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  rt.set_root(group({select_table(SelectMode::Single, "2")}));
+  rt.render();
+  EXPECT_EQ(be.times("row_end"), 2) << ::testing::PrintToString(be.log);
+  const std::ptrdiff_t r0 = log_at(be, "row:0"), open0 = log_at(be, "text_line:open0"),
+                       size0 = log_at(be, "text_line:size0"), r1 = log_at(be, "row:1"),
+                       open1 = log_at(be, "text_line:open1");
+  ASSERT_GE(r0, 1);
+  EXPECT_EQ(be.log[static_cast<std::size_t>(r0 - 1)], "next_cell") << "in the row's first cell";
+  EXPECT_LT(r0, open0);
+  EXPECT_LT(size0, r1);
+  EXPECT_LT(r1, open1);
+  const auto end0 = std::find(be.log.begin() + size0, be.log.end(), "row_end") - be.log.begin();
+  EXPECT_LT(end0, r1) << "the row ends before the next one begins";
+  EXPECT_FALSE(be.row_opts[0].selected);
+  EXPECT_TRUE(be.row_opts[0].select);
+  EXPECT_FALSE(be.row_opts[0].multi);
+  EXPECT_EQ(be.row_opts[0].rows, 2);
+}
+
+// A click selects the row (its index without row_key:), writes tree.<id>.selected, then runs
+// on_select: with the row; never on load. The next walk draws it selected.
+TEST(AriadneTableSelect, AClickSelectsTheRowAndRunsOnSelect) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  Widget t = select_table(SelectMode::Single);
+  select_of(t).on_select = keep_row("got");
+  rt.set_root(group({t}));
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.got.row"), "") << "not on load";
+  be.row_events[1] = row_click();
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "1");
+  EXPECT_EQ(state_value(app, "ui.got.row"), "1");
+  EXPECT_EQ(state_value(app, "ui.got.key"), "1");
+  be.log.clear();
+  rt.render();
+  EXPECT_TRUE(be.saw("row:1:sel")) << ::testing::PrintToString(be.log);
+  EXPECT_TRUE(be.saw("row:0"));
+  EXPECT_TRUE(be.saw("row:2"));
+}
+
+// row_key: names the rows in the selection (a cell's bind, {i} the row), and selection: is where it
+// is kept; a write there from anywhere is what the rows show, and runs no on_select:.
+TEST(AriadneTableSelect, RowKeyNamesTheRowsAndSelectionKeepsThem) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  put(app, "ui.items.0.name", "head");
+  put(app, "ui.items.1.name", "bunny");
+  put(app, "ui.items.2.name", "skull");
+  Widget t = select_table(SelectMode::Single, "3", "items.{i}.name");
+  select_of(t).selection = "app.current";
+  select_of(t).on_select = keep_row("got");
+  rt.set_root(group({t}));
+  be.row_events[2] = row_click();
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.app.current"), "skull");
+  EXPECT_EQ(state_value(app, "ui.got.key"), "skull");
+  EXPECT_EQ(state_value(app, "ui.got.row"), "2");
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "") << "selection: replaces tree.<id>.selected";
+  put(app, "ui.got.key", "");
+  put(app, "ui.app.current", "head");
+  be.log.clear();
+  rt.render();
+  rt.drain();
+  EXPECT_TRUE(be.saw("row:0:sel"));
+  EXPECT_TRUE(be.saw("row:2"));
+  EXPECT_EQ(state_value(app, "ui.got.key"), "") << "a write from elsewhere runs no on_select:";
+}
+
+// multi: a click takes the row alone, Ctrl toggles one, Shift takes the rows from the last row
+// clicked, Ctrl+Shift adds them; the selection is the keys, one a line.
+TEST(AriadneTableSelect, MultiCtrlTogglesAndShiftTakesARange) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  rt.set_root(group({select_table(SelectMode::Multi, "4")}));
+  const auto click = [&](int row, bool ctrl, bool shift) {
+    be.row_events[row] = row_click(ctrl, shift);
+    rt.render();
+    return state_value(app, "ui.tree.t.selected");
+  };
+  EXPECT_EQ(click(1, false, false), "1");
+  EXPECT_EQ(click(3, false, true), "1\n2\n3") << "shift: from the last row clicked";
+  EXPECT_EQ(click(2, true, false), "1\n3") << "ctrl: toggles one";
+  EXPECT_EQ(click(0, true, true), "1\n3\n0\n2") << "ctrl+shift: the range added";
+  EXPECT_EQ(click(2, false, false), "2") << "a plain click: the row alone";
+  be.log.clear();
+  put(app, "ui.tree.t.selected", "0\n3");
+  rt.render();
+  EXPECT_TRUE(be.saw("row:0:sel"));
+  EXPECT_TRUE(be.saw("row:1"));
+  EXPECT_TRUE(be.saw("row:3:sel"));
+  EXPECT_TRUE(be.row_opts[0].multi);
+}
+
+// single: a click takes the row; Ctrl on the selected row clears the selection.
+TEST(AriadneTableSelect, SingleCtrlOnTheSelectedRowClearsIt) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  rt.set_root(group({select_table(SelectMode::Single)}));
+  be.row_events[0] = row_click();
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "0");
+  be.row_events[2] = row_click(true, true);
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "2") << "single: one row, whatever is held";
+  be.row_events[2] = row_click(true, false);
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "");
+}
+
+// The arrow keys' step selects the row the focus moved to, and stops at the ends.
+TEST(AriadneTableSelect, AStepSelectsTheNextRow) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  Widget t = select_table(SelectMode::Single);
+  select_of(t).on_select = keep_row("got");
+  rt.set_root(group({t}));
+  TableRowEvent down;
+  down.step = 1;
+  be.row_events[0] = down;
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "1");
+  EXPECT_EQ(state_value(app, "ui.got.row"), "1") << "on_select: gets the row it went to";
+  be.row_events[2] = down;
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "2") << "past the last row: the last";
+}
+
+// A double-click (or Enter) runs on_activate: with its row; with select: none the rows are still
+// bracketed, drawn as not selecting, and a click selects nothing.
+TEST(AriadneTableSelect, ADoubleClickRunsOnActivate) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  Widget t = select_table(SelectMode::Off);
+  select_of(t).on_activate = keep_row("act");
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_TRUE(be.saw("row:0"));
+  EXPECT_FALSE(be.row_opts[0].select);
+  be.row_events[1] = row_click();
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "") << "select: none: a click selects nothing";
+  TableRowEvent dbl;
+  dbl.activated = true;
+  be.row_events[2] = dbl;
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.act.row"), "2");
+  EXPECT_EQ(state_value(app, "ui.act.key"), "2");
+}
+
+// A table's context_menu: is over the whole table (its area around the grid); asked for on a row,
+// it selects that row first, and its items get the row in `event` (on: table).
+TEST(AriadneTableSelect, ARowsMenuActsOnItsRowAndSelectsIt) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  put(app, "ui.items.0.name", "head");
+  put(app, "ui.items.1.name", "bunny");
+  put(app, "ui.items.2.name", "skull");
+  Widget t = select_table(SelectMode::Multi, "3", "items.{i}.name");
+  t = with_context_menu(t,
+                        {menu_action("Close", "(begin (state-set \"on\" (get-attr event \"on\"))"
+                                              " (state-set \"row\" (get-attr event \"row\"))"
+                                              " (state-set \"key\" (get-attr event \"key\")))")});
+  rt.set_root(group({window("W", {t})}));
+  rt.render();
+  EXPECT_EQ(be.areas, 0) << "its area is balanced";
+  EXPECT_TRUE(be.saw("ctx_area:ctx:t:item"));
+  EXPECT_LT(log_at(be, "ctx_area:ctx:t:item"), log_at(be, "begin_grid:cols=3"));
+  EXPECT_LT(log_at(be, "end_grid"), log_at(be, "ctx_area_end"));
+  put(app, "ui.tree.t.selected", "head");
+  be.open_over = "item";
+  TableRowEvent menu;
+  menu.context = true;
+  be.row_events[1] = menu;
+  rt.render();
+  EXPECT_TRUE(be.saw("menu_action:Close"));
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "bunny") << "the row, alone";
+  be.click = "Close";
+  ASSERT_TRUE(pump_until(rt, [&] { return ctx_val(app, "ui.on") == "table"; }));
+  EXPECT_EQ(ctx_val(app, "ui.row"), "1");
+  EXPECT_EQ(ctx_val(app, "ui.key"), "bunny");
+  // Asked for on a row already selected, the selection stays; opened by a key with no row, the
+  // menu's row is the first selected one.
+  put(app, "ui.tree.t.selected", "skull\nhead");
+  put(app, "ui.on", "");
+  be.open_over = "item";
+  rt.render();
+  be.click = "Close";
+  ASSERT_TRUE(pump_until(rt, [&] { return ctx_val(app, "ui.on") == "table"; }));
+  EXPECT_EQ(ctx_val(app, "ui.row"), "0") << "the first selected row shown";
+  EXPECT_EQ(ctx_val(app, "ui.key"), "head");
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "skull\nhead");
+}
+
+// A repeated table: the outer {i} reaches its selection: and handlers, and row_key:'s {i} stays
+// the row.
+TEST(AriadneTableSelect, ARepeatedTablesKeysTakeTheOuterIndexItsRowKeyTheRow) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  put(app, "ui.items.0.name", "a");
+  put(app, "ui.items.1.name", "b");
+  Widget t = select_table(SelectMode::Single, "2", "items.{i}.name");
+  t.id = "t{i}";
+  t.repeat = "2";
+  select_of(t).selection = "sel.{i}";
+  select_of(t).on_select = "(state-set \"last\" \"{i}\")";
+  rt.set_root(group({t}));
+  rt.render();
+  be.row_events[1] = row_click(); // the first table's row 1 (the second table's comes after)
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.sel.0"), "b");
+  EXPECT_EQ(state_value(app, "ui.sel.1"), "");
+  EXPECT_EQ(state_value(app, "ui.last"), "0");
+}
+
+// The default row (a backend without one of its own): a checkbox, its click the row's, a toggle
+// when many may be selected; a row that does not select draws none.
+TEST(AriadneTableSelect, TheDefaultRowIsACheckbox) {
+  MockBackend mb;
+  mb.checkbox_by_label["##row"] = BoolEdit{true, true, true};
+  TableRowOptions o;
+  TableRowEvent e = mb.Backend::begin_table_row("r", 0, o);
+  EXPECT_TRUE(mb.saw("checkbox:##row"));
+  EXPECT_TRUE(e.clicked);
+  EXPECT_FALSE(e.ctrl);
+  o.multi = true;
+  e = mb.Backend::begin_table_row("r", 0, o);
+  EXPECT_TRUE(e.ctrl) << "multi: a toggle";
+  mb.log.clear();
+  o.select = false;
+  e = mb.Backend::begin_table_row("r", 0, o);
+  EXPECT_FALSE(mb.saw("checkbox:##row"));
+  EXPECT_FALSE(e.clicked);
+}
+
+// The root's children are the top nodes, in name order; a closed node lists no children, only
+// whether it has any.
+TEST(AriadneTree, TheRootsChildrenAreItsNodesInNameOrder) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  rt.set_root(group({data_tree()}));
+  rt.render();
+  EXPECT_TRUE(be.saw("tree:tr"));
+  EXPECT_EQ(be.nodes(), (std::vector<std::string>{"0:meshes+", "0:notes", "0:volumes+"}));
+  EXPECT_EQ(be.view.nodes[0].label, "meshes");
+  EXPECT_TRUE(be.view.select);
+  EXPECT_FALSE(be.view.multi);
+}
+
+// Opening a node writes tree.<id>.expanded and runs on_expand: with it; the next walk lists its
+// children after it, a level deeper. Closing it takes them away again.
+TEST(AriadneTree, OpeningANodeListsItsChildrenAndRunsOnExpand) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  Widget tr = data_tree();
+  tree_of(tr).on_expand = keep_node("opened");
+  rt.set_root(group({tr}));
+  rt.render();
+  TreeEvent open;
+  open.toggled = be.index_of("volumes");
+  be.tree_event = open;
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.tree.tr.expanded"), "volumes");
+  EXPECT_EQ(state_value(app, "ui.opened.key"), "volumes");
+  EXPECT_EQ(state_value(app, "ui.opened.path"), "data.volumes");
+  EXPECT_EQ(state_value(app, "ui.opened.name"), "volumes");
+  EXPECT_EQ(state_value(app, "ui.opened.depth"), "0");
+  rt.render();
+  EXPECT_EQ(be.nodes(), (std::vector<std::string>{"0:meshes+", "0:notes", "0:volumes-",
+                                                  "1:volumes.bunny+", "1:volumes.head+"}));
+  open.toggled = be.index_of("volumes.head");
+  be.tree_event = open;
+  rt.render();
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.tr.expanded"), "volumes\nvolumes.head");
+  EXPECT_EQ(be.nodes().back(), "2:volumes.head.dims");
+  TreeEvent close;
+  close.toggled = be.index_of("volumes");
+  be.tree_event = close;
+  rt.render();
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.tr.expanded"), "volumes.head");
+  EXPECT_EQ(be.nodes(), (std::vector<std::string>{"0:meshes+", "0:notes", "0:volumes+"}))
+      << "a closed node's children go, though one of them stays open";
+}
+
+// A child a document adds in on_expand: shows on the next walk: a node waiting to be filled holds a
+// placeholder child, so it can be opened.
+TEST(AriadneTree, OnExpandCanFillTheNodeIn) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  put(app, "ui.files.docs.loading", "1");
+  Widget tr = tree("files_tree", "files");
+  tree_of(tr).on_expand = "(begin (state-set \"files.docs.a\" \"1\") (state-set \"files.docs.b\" "
+                          "\"2\") (state-delete \"files.docs.loading\"))";
+  rt.set_root(group({tr}));
+  rt.render();
+  ASSERT_EQ(be.nodes(), (std::vector<std::string>{"0:docs+"}));
+  TreeEvent open;
+  open.toggled = 0;
+  be.tree_event = open;
+  rt.render();
+  ASSERT_TRUE(pump_until(rt, [&] { return be.nodes().size() == 3; }))
+      << ::testing::PrintToString(be.nodes());
+  EXPECT_EQ(be.nodes(), (std::vector<std::string>{"0:docs-", "1:docs.a", "1:docs.b"}));
+}
+
+// A click on a node selects it into tree.<id>.selected (its key, the path under the root) and
+// runs on_select: with the node: key, path (as the document names it), name and depth.
+TEST(AriadneTree, AClickSelectsANodeAndRunsOnSelect) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  put(app, "ui.tree.tr.expanded", "volumes");
+  Widget tr = data_tree();
+  tree_of(tr).select.on_select = keep_node("got");
+  rt.set_root(group({tr}));
+  rt.render();
+  TreeEvent click;
+  click.clicked = be.index_of("volumes.head");
+  be.tree_event = click;
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.tree.tr.selected"), "volumes.head");
+  EXPECT_EQ(state_value(app, "ui.got.key"), "volumes.head");
+  EXPECT_EQ(state_value(app, "ui.got.path"), "data.volumes.head");
+  EXPECT_EQ(state_value(app, "ui.got.name"), "head");
+  EXPECT_EQ(state_value(app, "ui.got.depth"), "1");
+  rt.render();
+  EXPECT_TRUE(be.view.nodes[static_cast<std::size_t>(be.index_of("volumes.head"))].selected);
+  // A selection: key holds it instead, and a write there is what the tree shows.
+  Widget tr2 = data_tree();
+  tree_of(tr2).select.selection = "app.current";
+  rt.set_root(group({tr2}));
+  put(app, "ui.app.current", "notes");
+  rt.render();
+  EXPECT_TRUE(be.view.nodes[static_cast<std::size_t>(be.index_of("notes"))].selected);
+}
+
+// multi: Shift takes the nodes shown between the last one clicked and this one; Ctrl toggles.
+TEST(AriadneTree, MultiShiftTakesTheNodesShownBetween) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  put(app, "ui.tree.tr.expanded", "volumes");
+  rt.set_root(group({data_tree(SelectMode::Multi)}));
+  rt.render();
+  const auto click = [&](const std::string &id, bool ctrl, bool shift) {
+    TreeEvent e;
+    e.clicked = be.index_of(id);
+    e.ctrl = ctrl;
+    e.shift = shift;
+    be.tree_event = e;
+    rt.render();
+    return state_value(app, "ui.tree.tr.selected");
+  };
+  EXPECT_EQ(click("notes", false, false), "notes");
+  EXPECT_EQ(click("volumes.bunny", false, true), "notes\nvolumes\nvolumes.bunny");
+  EXPECT_EQ(click("volumes", true, false), "notes\nvolumes.bunny");
+  EXPECT_TRUE(be.view.multi);
+}
+
+// field: is what a node shows, and that child is no node: a node whose only child it is has none.
+TEST(AriadneTree, FieldIsTheLabelAndNoNode) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  put(app, "ui.ds.a.name", "Head volume");
+  put(app, "ui.ds.b.name", "Bunny");
+  put(app, "ui.ds.b.parts.ears.name", "Ears");
+  Widget tr = tree("ds_tree", "ds");
+  tree_of(tr).field = "name";
+  put(app, "ui.tree.ds_tree.expanded", "b\nb.parts");
+  rt.set_root(group({tr}));
+  rt.render();
+  EXPECT_EQ(be.nodes(), (std::vector<std::string>{"0:a", "0:b-", "1:b.parts-", "2:b.parts.ears"}));
+  EXPECT_EQ(be.view.nodes[0].label, "Head volume");
+  EXPECT_EQ(be.view.nodes[2].label, "parts") << "no field: its name";
+  EXPECT_EQ(be.view.nodes[3].label, "Ears");
+}
+
+// depth: limits the levels: a node at the last level is a leaf, whatever it holds.
+TEST(AriadneTree, DepthLimitsTheLevels) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  put(app, "ui.tree.tr.expanded", "volumes\nvolumes.head");
+  Widget tr = data_tree();
+  tree_of(tr).depth = 2;
+  rt.set_root(group({tr}));
+  rt.render();
+  EXPECT_EQ(be.nodes(), (std::vector<std::string>{"0:meshes+", "0:notes", "0:volumes-",
+                                                  "1:volumes.bunny", "1:volumes.head"}));
+}
+
+// A double-click (or Enter) runs on_activate: with the node.
+TEST(AriadneTree, ADoubleClickRunsOnActivate) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  Widget tr = data_tree();
+  tree_of(tr).select.on_activate = keep_node("act");
+  rt.set_root(group({tr}));
+  rt.render();
+  TreeEvent dbl;
+  dbl.activated = be.index_of("notes");
+  be.tree_event = dbl;
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.act.path"), "data.notes");
+  EXPECT_EQ(state_value(app, "ui.act.depth"), "0");
+}
+
+// A tree's context_menu: is over the whole tree; asked for on a node, it selects that node first
+// and its items get the node (on: tree).
+TEST(AriadneTree, ATreesMenuActsOnItsNode) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  put(app, "ui.tree.tr.expanded", "meshes");
+  Widget tr = with_context_menu(
+      data_tree(), {menu_action("Show", "(begin (state-set \"on\" (get-attr event \"on\"))"
+                                        " (state-set \"path\" (get-attr event \"path\"))"
+                                        " (state-set \"depth\" (get-attr event \"depth\")))")});
+  rt.set_root(group({window("W", {tr})}));
+  rt.render();
+  EXPECT_EQ(be.areas, 0);
+  EXPECT_LT(log_at(be, "ctx_area:ctx:tr:item"), log_at(be, "tree:tr"));
+  be.open_over = "item";
+  TreeEvent menu;
+  menu.context = be.index_of("meshes.skull");
+  be.tree_event = menu;
+  rt.render();
+  EXPECT_TRUE(be.saw("menu_action:Show"));
+  EXPECT_EQ(state_value(app, "ui.tree.tr.selected"), "meshes.skull");
+  be.click = "Show";
+  ASSERT_TRUE(pump_until(rt, [&] { return ctx_val(app, "ui.on") == "tree"; }));
+  EXPECT_EQ(ctx_val(app, "ui.path"), "data.meshes.skull");
+  EXPECT_EQ(ctx_val(app, "ui.depth"), "1");
+}
+
+// A tree with no bind: has no root and draws nothing; a root with no children shows `empty`.
+TEST(AriadneTree, NoRootDrawsNothingAndAnEmptyRootSaysSo) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  Widget none = tree("t0", "");
+  Widget empty = tree("t1", "nothing.here");
+  tree_of(empty).empty = "No data";
+  rt.set_root(group({none, empty}));
+  rt.render();
+  EXPECT_FALSE(be.saw("tree:t0"));
+  EXPECT_TRUE(be.saw("tree:t1"));
+  EXPECT_TRUE(be.view.nodes.empty());
+  EXPECT_EQ(be.view.empty, "No data");
+}
+
+// The default tree (a backend without one): a button a node, its marks and text, chosen while
+// selected; a click selects it, and on a selected branch opens or closes it.
+TEST(AriadneTree, TheDefaultTreeIsAButtonANode) {
+  MockBackend mb;
+  TreeView v;
+  v.nodes = {{"a", "a", 0, true, false, false},
+             {"a.x", "x", 1, false, false, true},
+             {"b", "b", 0, true, true, true}};
+  mb.click_button = "[-] b";
+  TreeEvent e = mb.Backend::tree("Data", "t", v);
+  EXPECT_TRUE(mb.saw("text_line:Data"));
+  EXPECT_TRUE(mb.saw("button:[+] a"));
+  EXPECT_TRUE(mb.saw("button:      x")) << ::testing::PrintToString(mb.log);
+  EXPECT_EQ(e.toggled, 2) << "a selected branch: opened or closed";
+  EXPECT_EQ(e.clicked, -1);
+  mb.click_button = "[+] a";
+  e = mb.Backend::tree("", "t", v);
+  EXPECT_EQ(e.clicked, 0) << "a branch not selected: selected";
+  EXPECT_EQ(e.toggled, -1);
+}
+
 // --- S3b (A) ---
 //
 // Threaded Stage 3, S3b.6: a document's spawn set (ariadne.exec.spawn_groups, S3-Q12). An isolated

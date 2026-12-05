@@ -107,6 +107,19 @@ public:
   // Kind::Table: ImGui's own header cell (TableHeader: its background, lit under the pointer) in
   // the table's header row (begin_grid's Layout::header_row); the text, a click on it.
   bool table_header(const std::string &label, int dir, bool sortable) override;
+  // Kind::Table's selectable rows: a Selectable spanning every column under the row's cells (its
+  // highlight the row's background), as tall as the row was last frame, so a click on any text in
+  // the row is the row's and a cell's button keeps its own; a double-click or Enter activates it,
+  // a right-click asks for its menu. end_table_row keeps the row's height for the next frame.
+  cvc::ariadne::TableRowEvent begin_table_row(const char *id, int row,
+                                              const cvc::ariadne::TableRowOptions &o) override;
+  void end_table_row() override;
+  // Kind::Tree: ImGui tree nodes, each node a line (its depth an indent, a branch's arrow opening
+  // it, the selected ones lit), in a scrolling box `rows` lines tall when it has rows; a click on
+  // the text selects, a double-click or Enter activates, a right-click asks for its menu, and the
+  // arrow keys move and open as ImGui's keyboard navigation does.
+  cvc::ariadne::TreeEvent tree(const char *label, const char *id,
+                               const cvc::ariadne::TreeView &view) override;
   // Kind::Settings (settings_imgui.cpp): a collapsing header for each branch under the root and a
   // tree node for each deeper one, a reset on a header whose keys can be reset; each key a row of
   // its name, its editor (a checkbox, a slider by ratio over a wide range, a field, a combo, or a
@@ -483,6 +496,13 @@ private:
   // the areas' ids, are ContextMenus'.
   std::vector<bool> m_contextAreas;
   float m_contextRect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  // Kind::Table rows open (begin_table_row .. end_table_row), innermost last: the ImGui-storage key
+  // its height is kept under (an ImGuiID) and the screen y its Selectable starts at.
+  struct TableRowFrame {
+    unsigned int height_key = 0;
+    float top = 0.0f;
+  };
+  std::vector<TableRowFrame> m_tableRows;
   std::function<bool(bool)> m_setFullscreen; // set_fullscreen_handler
   MenuItemProbe m_menuItemProbe;             // set_menu_item_probe
   void probe_menu_item(const char *label);   // the last item, to m_menuItemProbe
