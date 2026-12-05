@@ -23,7 +23,9 @@
 #include <cvc/core/app.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex, sha256_hasher
 #include <cvc/world/building_archetypes.h>
+#include <cvc/world/model_assets.h> // a theme's catalog assets as inputs
 #include <cvc/world/world_spec.h>
+#include <cvc/world/world_theme.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -723,7 +725,22 @@ std::map<std::string, std::string> world_input_paths(cvc::app &app, const world_
     bad("generated_world version " + std::to_string(s.version) + "; this build makes version " +
         std::to_string(generated_world_version));
   std::map<std::string, std::string> out;
+  // The theme's assets: the spec's, by what the generator reads of each, and no other (F8).
+  const std::map<std::string, world_input> themed = theme_asset_inputs(app, s.params.theme);
+  for (const auto &[name, in] : themed)
+    if (!s.inputs.count(name))
+      bad("input '" + name +
+          "' is in this host's catalog, and the spec's world was made without it");
   for (const auto &[name, in] : s.inputs) {
+    if (name.rfind(world_input_theme_asset, 0) == 0) {
+      const auto here = themed.find(name);
+      if (here == themed.end())
+        bad("input '" + name + "' (" + in.sha256.substr(0, 12) + ") is not in this host's catalog");
+      if (here->second.sha256 != in.sha256)
+        bad("input '" + name + "' in this host's catalog is " + here->second.sha256.substr(0, 12) +
+            ", not the spec's " + in.sha256.substr(0, 12));
+      continue;
+    }
     if (name != world_input_building_library && name != world_input_terrain_file)
       bad("input '" + name + "' is not one generated_world reads");
     const std::string path = resolve ? resolve(name, in) : in.uri;
@@ -761,6 +778,40 @@ generated_world generate_world(cvc::app &app, const world_spec &s,
     slot.r.add(s);
   }
   return generate_world(app, p, library ? library.get() : nullptr);
+}
+
+std::string theme_asset_bytes(const model_asset &a) {
+  return jobj({{"base_z", decimal(to_millionths(a.base_z, "base_z"))},
+               {"centre_x", decimal(to_millionths(a.centre_x, "centre_x"))},
+               {"centre_y", decimal(to_millionths(a.centre_y, "centre_y"))},
+               {"half_x", decimal(to_millionths(a.half_x, "half_x"))},
+               {"half_y", decimal(to_millionths(a.half_y, "half_y"))},
+               {"height", decimal(to_millionths(a.height, "height"))},
+               {"kind", jstr(model_kind_name(a.kind))},
+               {"name", jstr(a.name)}});
+}
+
+std::map<std::string, world_input> theme_asset_inputs(cvc::app &app, const std::string &theme) {
+  std::map<std::string, world_input> out;
+  world_theme t;
+  if (theme.empty() || !find_world_theme(app, theme, t))
+    return out;
+  const model_catalog &catalog = model_catalog_of(app);
+  const auto add = [&](const std::string &asset) {
+    model_asset a;
+    if (!catalog.find(asset, a))
+      return;
+    const std::string bytes = theme_asset_bytes(a);
+    world_input in;
+    in.sha256 = sha256_hex(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size());
+    in.uri = !a.dir.empty() ? a.dir : a.data_node;
+    out[std::string(world_input_theme_asset) + asset] = in;
+  };
+  for (const building_archetype_rule &r : t.buildings)
+    add(r.asset);
+  for (const tree_archetype_rule &r : t.trees)
+    add(r.asset);
+  return out;
 }
 
 std::uint64_t next_world_seed(std::uint64_t seed) {

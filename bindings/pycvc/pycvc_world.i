@@ -639,6 +639,7 @@ cvc::geometry data_geometry(const std::shared_ptr<cvc::app> &app, const std::str
 %newobject pycvc::generate_world;
 %newobject pycvc::generate_world_from_spec;
 %feature("kwargs") pycvc::world_spec;
+%feature("compactdefaultargs") pycvc::world_spec;
 %feature("kwargs") pycvc::generate_world_from_spec;
 %feature("compactdefaultargs") pycvc::generate_world_from_spec;
 
@@ -873,8 +874,10 @@ generated_world *generate_world(PyObject *params = nullptr,
       inputs[cvc::world::world_input_building_library] = L.input;
   }
   const std::shared_ptr<cvc::app> gen = app ? app : std::make_shared<cvc::app>();
-  // The params as a spec has them (reals at millionths, half_m clamped), its terrain_file by
-  // content: the same world the node makes of the same fields.
+  // The params as a spec has them (reals at millionths, half_m clamped), its terrain_file and its
+  // theme's catalog assets by content: the same world the node makes of the same fields.
+  for (auto &[name, in] : cvc::world::theme_asset_inputs(*gen, p.theme))
+    inputs[name] = std::move(in);
   const cvc::world::world_spec spec = cvc::world::world_spec_of(p, inputs);
   cvc::world::generated_world_params made = cvc::world::world_params_of(spec);
   made.terrain_file = p.terrain_file;
@@ -907,8 +910,10 @@ std::string find_building_library(std::shared_ptr<cvc::app> app, const std::stri
 
 // The spec (cvc.world_spec/1 JSON, with each input's path as its hint) of the world `params` (a
 // dict as generate_world takes) makes; `inputs` maps an input's name (building_library,
-// terrain_file) to its file, hashed here.
-std::string world_spec(PyObject *params = nullptr, PyObject *inputs = nullptr) {
+// terrain_file) to its file, hashed here. With `app`, a theme's assets in its catalog are inputs
+// too, as generate_world(params, app=app) makes them.
+std::string world_spec(PyObject *params = nullptr, PyObject *inputs = nullptr,
+                       std::shared_ptr<cvc::app> app = nullptr) {
   std::map<std::string, cvc::world::world_input> in;
   if (inputs && inputs != Py_None) {
     if (!PyDict_Check(inputs))
@@ -921,7 +926,11 @@ std::string world_spec(PyObject *params = nullptr, PyObject *inputs = nullptr) {
       in[PyUnicode_AsUTF8(key)] = cvc::world::file_input(PyUnicode_AsUTF8(value));
     }
   }
-  return cvc::world::world_spec_json(cvc::world::world_spec_of(params_from_dict(params), in));
+  const cvc::world::generated_world_params p = params_from_dict(params);
+  if (app)
+    for (auto &[name, input] : cvc::world::theme_asset_inputs(*app, p.theme))
+      in[name] = std::move(input);
+  return cvc::world::world_spec_json(cvc::world::world_spec_of(p, in));
 }
 
 // A spec's id (the SHA-256 of its canonical bytes) and its canonical bytes.

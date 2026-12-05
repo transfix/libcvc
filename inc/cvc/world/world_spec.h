@@ -32,6 +32,7 @@
 // input named by its SHA-256; a path or URI is only a hint where to find it, not part of the id.
 
 #include <cstdint>
+#include <cvc/world/city_bundle.h> // city_bundle_files: a world's bundle by its identity
 #include <cvc/world/generated_world.h>
 #include <functional>
 #include <map>
@@ -58,6 +59,8 @@ struct world_input {
 // The inputs a generated_world spec may name.
 constexpr const char *world_input_building_library = "building_library"; // the archetypes' glb
 constexpr const char *world_input_terrain_file = "terrain_file";         // a DEM's .npy
+// A world theme's catalog asset (theme_asset_inputs): this prefix, then the asset's name.
+constexpr const char *world_input_theme_asset = "theme_asset:";
 
 struct world_spec {
   std::string generator = "generated_world";
@@ -202,12 +205,34 @@ building_library_file find_building_library(cvc::app &app, const std::string &gi
 // same (a big building library is read once). Throws std::runtime_error when it cannot be read.
 world_input file_input(cvc::app &app, const std::string &path);
 
-// Where each of a spec's inputs is on this host: found through `resolve` (default: the input's
-// URI as a path) and checked against its SHA-256. Throws std::invalid_argument naming an input the
-// generator does not read, one that is not here, or one whose bytes differ, and for another
-// generator or version: a spec never makes a different world quietly.
+// Where each of a spec's file inputs is on this host: found through `resolve` (default: the
+// input's URI as a path) and checked against its SHA-256. A theme asset input is checked against
+// the app's catalog instead (theme_asset_inputs), and the catalog may have no asset of the spec's
+// theme that the spec does not name. Throws std::invalid_argument naming an input the generator
+// does not read, one that is not here, or one whose bytes differ, a theme asset installed here
+// that the spec's world was made without, and another generator or version: a spec never makes a
+// different world quietly.
 std::map<std::string, std::string> world_input_paths(cvc::app &app, const world_spec &s,
                                                      const world_input_resolver &resolve = {});
+
+// A world theme's catalog assets as inputs (WORLD_IDENTITY.md F8): one for each asset theme
+// `theme` (find_world_theme) names that the app's catalog (model_catalog_of) has, named
+// world_input_theme_asset + its name. The generator places a theme's models from their catalog
+// entries, so an asset is named by what it reads of one (theme_asset_bytes: its name, kind and
+// extents, not its meshes, which only a renderer reads); the URI hint is where its sidecar is.
+// Empty without a theme, or for a theme the app does not know.
+std::map<std::string, world_input> theme_asset_inputs(cvc::app &app, const std::string &theme);
+// What the generator reads of a catalog asset, as canonical text: its name, kind and extents (half
+// widths, height, base and footprint centre) at millionths, as a spec's reals are.
+std::string theme_asset_bytes(const model_asset &a);
+
+// A generated world's bundle (generated_world_bundle) whose manifest names it by its identity
+// (WORLD_IDENTITY.md section 6): its generator block has `version`, the generator's output version
+// (generated_world_version, an integer), and the spec, its id and the world's digest. The content
+// hash is the same as generated_world_bundle's: world.json is outside it.
+city_bundle_files generated_world_bundle(cvc::app &ctx, const generated_world &w,
+                                         const world_spec &spec, const world_digest_result &digest,
+                                         const world_ground *ground = nullptr);
 
 } // namespace world
 } // namespace cvc

@@ -47,6 +47,7 @@
 #include <cvc/core/world_clock.h>
 #include <cvc/geometry/geometry_file_io.h> // write_geometry: a node source on disk
 #include <cvc/geometry/height_field.h>
+#include <cvc/model/model_file_io.h> // can_write_model_to_memory: a bundle test
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/coef_train.h> // training_scene: the trainer's vehicle
 #include <cvc/nav/policy_library.h>
@@ -13827,4 +13828,28 @@ TEST(AriadneOneWorld, AJoinedLabChecksItsWorldAgainstTheRelays) {
   conference::room_call_client::install(app, nullptr);
   lab->sync(&warnings);
   EXPECT_EQ(val(app, "world.verify"), "") << "no longer joined";
+}
+
+// The node's dataset is its world's bundle, whose manifest names the world by its identity.
+TEST(AriadneWorldIdentity, TheNodesBundleNamesItsWorld) {
+  REQUIRE_YAML();
+  if (!cvc::can_write_model_to_memory(".glb"))
+    GTEST_SKIP() << "no glb writer in this build: the dataset is the world as made";
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  // The dataset's generator, through its link (<prefix>.data.world) to the store.
+  const auto gen = [&](const std::string &leaf) {
+    cvc::state *s = cvc::state::instance(app).findThroughLinks(
+        resolve_bind("", std::string(kDataRoot) + ".world.generator." + leaf));
+    return s ? s->value() : std::string();
+  };
+  EXPECT_EQ(gen("version"), std::to_string(cvc::world::generated_world_version));
+  EXPECT_EQ(gen("id"), w->world_id("world"));
+  EXPECT_EQ(gen("digest"), val(app, "world.digest"));
+  EXPECT_EQ(cvc::world::world_id(cvc::world::world_spec_from_json(gen("spec"))),
+            w->world_id("world"));
 }

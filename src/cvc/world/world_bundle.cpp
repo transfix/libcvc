@@ -32,6 +32,7 @@
 #include <cvc/world/city_bundle.h>
 #include <cvc/world/generated_world.h>
 #include <cvc/world/surface.h>
+#include <cvc/world/world_spec.h> // a generated world's bundle by its identity
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -428,13 +429,27 @@ city_bundle_files city_bundle_bytes(app &ctx, const world_geometry &world,
                                  {"max_y", jnum(info.region->max_y)}},
                                 "  ")});
   if (!info.generator.name.empty()) {
-    const std::string params = info.generator.params.empty() ? "{}" : info.generator.params;
+    const city_bundle_generator &gen = info.generator;
+    const std::string params = gen.params.empty() ? "{}" : gen.params;
     parse_json(params, "city_bundle_bytes: the generator's params"); // it must be JSON
-    m.push_back({"generator", jobj({{"name", jstr(info.generator.name)},
-                                    {"version", jstr(info.generator.version)},
-                                    {"seed", juint(info.generator.seed)},
-                                    {"params", params}},
-                                   "  ")});
+    // An output version is an integer (WORLD_IDENTITY.md section 5); an older one is text.
+    const bool whole = !gen.version.empty() && gen.version.size() < 10 &&
+                       gen.version.find_first_not_of("0123456789") == std::string::npos;
+    std::vector<std::pair<std::string, std::string>> g = {
+        {"name", jstr(gen.name)},
+        {"version", whole ? gen.version : jstr(gen.version)},
+        {"seed", juint(gen.seed)},
+        {"params", params}};
+    // The world by its identity: the spec as an object, its id and digest.
+    if (!gen.spec.empty()) {
+      parse_json(gen.spec, "city_bundle_bytes: the generator's spec");
+      g.push_back({"spec", gen.spec});
+    }
+    if (!gen.id.empty())
+      g.push_back({"id", jstr(gen.id)});
+    if (!gen.digest.empty())
+      g.push_back({"digest", jstr(gen.digest)});
+    m.push_back({"generator", jobj(g, "  ")});
   }
   m.push_back({"extra", jarr(extra)});
   m.push_back({"hash", jstr(city_bundle_hash(files))});
@@ -629,6 +644,16 @@ city_bundle load_city_bundle_v2(app &ctx, const city_bundle_reader &read, const 
         boost::property_tree::write_json(o, *p, false);
         out.generator.params = o.str();
       }
+      // Its identity, when it has one (world::world_spec_from_json reads the spec back).
+      if (const auto s = g->get_child_optional("spec")) {
+        std::ostringstream o;
+        boost::property_tree::write_json(o, *s, false);
+        out.generator.spec = o.str();
+        while (!out.generator.spec.empty() && out.generator.spec.back() == '\n')
+          out.generator.spec.pop_back();
+      }
+      out.generator.id = g->get<std::string>("id", "");
+      out.generator.digest = g->get<std::string>("digest", "");
     }
 
     // The terrain.
@@ -1104,9 +1129,12 @@ int world_ground_size_for(const generated_world &w) {
   return size;
 }
 
-city_bundle_files generated_world_bundle(app &ctx, const generated_world &w,
-                                         const std::string &generator_version,
-                                         const world_ground *ground) {
+namespace {
+
+// A generated world as bundle files, its manifest's generator `gen` (its params and seed the
+// world's).
+city_bundle_files bundle_of(app &ctx, const generated_world &w, city_bundle_generator gen,
+                            const world_ground *ground) {
   world_geometry g = w.geometry();
   auto add_render = [&g](const char *name, const cvc::geometry &m) {
     if (m.const_points().empty())
@@ -1121,8 +1149,8 @@ city_bundle_files generated_world_bundle(app &ctx, const generated_world &w,
   add_render("props_r1", w.props_r1);
   add_render("props_r2", w.props_r2);
   city_bundle_write info;
+  info.generator = std::move(gen);
   info.generator.name = "generated_world";
-  info.generator.version = generator_version;
   info.generator.seed = w.params.seed;
   info.generator.params = generated_world_params_json(w.params);
   info.water_level = w.params.water_level_m;
@@ -1140,6 +1168,27 @@ city_bundle_files generated_world_bundle(app &ctx, const generated_world &w,
   if (ground && !ground->empty())
     info.extra["ground.png"] = bytes_of(ground_png(*ground));
   return city_bundle_bytes(ctx, g, info);
+}
+
+} // namespace
+
+city_bundle_files generated_world_bundle(app &ctx, const generated_world &w,
+                                         const std::string &generator_version,
+                                         const world_ground *ground) {
+  city_bundle_generator gen;
+  gen.version = generator_version;
+  return bundle_of(ctx, w, std::move(gen), ground);
+}
+
+city_bundle_files generated_world_bundle(app &ctx, const generated_world &w, const world_spec &spec,
+                                         const world_digest_result &digest,
+                                         const world_ground *ground) {
+  city_bundle_generator gen;
+  gen.version = std::to_string(spec.version);
+  gen.spec = world_spec_json(spec);
+  gen.id = world_id(spec);
+  gen.digest = digest.digest;
+  return bundle_of(ctx, w, std::move(gen), ground);
 }
 
 bundle_world world_from_bundle(app &ctx, const city_bundle &b, const city_bundle_reader &read) {
