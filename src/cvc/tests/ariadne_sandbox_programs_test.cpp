@@ -528,14 +528,16 @@ root:
   EXPECT_TRUE(found);
 }
 
-// 4.3 init:'s windows wait as starting while it runs in its process, then show.
+// 4.3 init:'s windows wait as starting while it runs in its process, then show. Its init: is long
+// enough for frames to see it starting, and well inside the 5 s an init: may run in a debug build
+// too (where 400000 turns went past it and init: was stopped before its write).
 TEST_F(Programs, InitsWindowsAreHeldThenShown) {
   Shell s(dir, true);
   s.load();
   const fs::path p = write_doc(dir, "apps/boxed.ari", R"(meta: { name: Slow, min_libcvc: "0.0.0" }
 init: |
   (set i 0)
-  (while (< i 400000) (set i (+ i 1)))
+  (while (< i 10000) (set i (+ i 1)))
   (state-set "ran" 1)
 root:
   - window: Slow window
