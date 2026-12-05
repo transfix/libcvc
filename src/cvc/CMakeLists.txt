@@ -316,6 +316,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/world/water_bodies.h
   ../../inc/cvc/algo/distance_transform.h
   ../../inc/cvc/algo/det_math.h
+  ../../inc/cvc/algo/rounded.h
   ../../inc/cvc/algo/wind_field.h
   ../../inc/cvc/ocean/spectrum.h
   ../../inc/cvc/ocean/h0.h
