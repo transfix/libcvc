@@ -498,6 +498,10 @@ struct WidgetNode {
   // Window `modal:` (§5.32): while it is open, every other window and the menu bar take no input,
   // and it comes to the front.
   bool modal = false;
+  // Window `drag_anywhere:` (§5.9, default false): the window moves when dragged from anywhere in
+  // it, not only by its title bar. A drag over its body is then the window's, so its texts don't
+  // select by a drag (§5.28).
+  bool drag_anywhere = false;
   // Kind::MessageDialog, Kind::FileDialog (§5.32): what the dialog shows beside label and options.
   DialogSpec dialog;
 

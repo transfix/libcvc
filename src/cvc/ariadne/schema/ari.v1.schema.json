@@ -811,6 +811,10 @@
           "$ref": "#/$defs/flag",
           "description": "While it is open, every other window and the menu bar take no input, and it comes to the front (§5.32)."
         },
+        "drag_anywhere": {
+          "$ref": "#/$defs/flag",
+          "description": "The window moves when dragged from anywhere in it, not only by its title bar; its texts then don't select by a drag (§5.9). Default false."
+        },
         "background": {"$ref": "#/$defs/background"},
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
@@ -842,6 +846,10 @@
         "modal": {
           "$ref": "#/$defs/flag",
           "description": "While it is open, every other window and the menu bar take no input, and it comes to the front (§5.32)."
+        },
+        "drag_anywhere": {
+          "$ref": "#/$defs/flag",
+          "description": "The window moves when dragged from anywhere in it, not only by its title bar; its texts then don't select by a drag (§5.9). Default false."
         },
         "background": {"$ref": "#/$defs/background"},
         "context_menu": {"$ref": "#/$defs/context_menu"}
@@ -2250,6 +2258,10 @@
         "modal": {
           "$ref": "#/$defs/flag",
           "description": "While it is open, every other window and the menu bar take no input, and it comes to the front (§5.32)."
+        },
+        "drag_anywhere": {
+          "$ref": "#/$defs/flag",
+          "description": "The window moves when dragged from anywhere in it, not only by its title bar; its texts then don't select by a drag (§5.9). Default false."
         },
         "background": {"$ref": "#/$defs/background"},
         "color": {"$ref": "#/$defs/color"}

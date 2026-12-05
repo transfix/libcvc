@@ -4994,6 +4994,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
     if (raise)
       b.focus_next_window();
     b.next_window_resizable(w.resizable);
+    b.next_window_drag_anywhere(w.drag_anywhere); // §5.9
     // The backend's identity for it: a mounted document's window is its own, apart from the same
     // id in the document or in another mount of the same document (§5.25: one loaded twice).
     const std::string backend_id = scope_stack.empty() ? id : id + "@" + current_prefix();

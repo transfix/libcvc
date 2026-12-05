@@ -1383,6 +1383,39 @@ windows:
   EXPECT_FALSE(panel->resizable) << "set at the include site";
 }
 
+// §5.9 `drag_anywhere:` (default false): the window moves when dragged from anywhere in it. An
+// include site may set it for that use of the unit.
+TEST(AriadneLoader, DragAnywhereWindow) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+units:
+  badge:
+    window: Badge
+    children: [ { text: hi } ]
+windows:
+  - window: Titled
+    children: [ { text: hi } ]
+  - window: Loose
+    drag_anywhere: true
+    children: [ { text: hi } ]
+  - include: badge
+    drag_anywhere: true
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.warnings.empty()) << "the schema has the key, at a window and an include site: "
+                                  << (r.warnings.empty() ? "" : r.warnings.front());
+  const Widget *titled = find(r.root, Kind::Window, "Titled");
+  const Widget *loose = find(r.root, Kind::Window, "Loose");
+  const Widget *badge = find(r.root, Kind::Window, "Badge");
+  ASSERT_NE(titled, nullptr);
+  ASSERT_NE(loose, nullptr);
+  ASSERT_NE(badge, nullptr);
+  EXPECT_FALSE(titled->drag_anywhere) << "by its title bar, unless it says";
+  EXPECT_TRUE(loose->drag_anywhere);
+  EXPECT_TRUE(badge->drag_anywhere) << "set at the include site";
+}
+
 // An include with no geometry keys leaves the unit's own geometry untouched (no accidental
 // zeroing).
 TEST(AriadneLoader, IncludeWithoutGeometryKeepsUnitGeometry) {
