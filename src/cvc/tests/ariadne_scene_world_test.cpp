@@ -10131,6 +10131,158 @@ TEST(AriadneWorldWorker, StepsTheWorldAsTheHostsFollowWould) {
   }
 }
 
+// OW7h (ARIADNE_WORLDS.md §18.11): a headless runtime's own world in a local holon of its own
+// (AppRuntime::set_world_holon, as pycvc's AriApp asks), stepped in drain() where follow() was, or
+// on a thread of its own between drains. The same 28 vehicles through a restart as the plain
+// follow, bit for bit, and the same keys, with the runtime's own calls: step_world, a drain,
+// restart_world (which holds the world itself). A holon anchors a restarted world at once, so the
+// plain run follows it right after its restart, as StepsTheWorldAsTheHostsFollowWould's does.
+TEST(AriadneWorldWorker, AHeadlessRuntimeStepsItsWorldInAHolonOfItsOwn) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "a holon's world needs Jolt";
+  std::string doc = fleet_bench_doc("");
+  const std::string arch = "      humvee: { vehicle: humvee, controllers: [nav@1, none] }\n";
+  doc.insert(
+      doc.find(arch) + arch.size(),
+      "    start:\n"
+      "      - { fleet: kin, archetype: humvee, plant: kinematic, count: 24, spawn: opposed, "
+      "seed: 3, rally: { count: 4 }, policy: builtin, keys: all }\n"
+      "      - { fleet: rig, archetype: humvee, plant: jolt, count: 4, seed: 5, "
+      "policy: builtin, keys: summary }\n");
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  const fs::path path = write_doc("headless_holon", doc);
+  using wh = AppRuntime::world_holon;
+  struct result {
+    std::vector<entity_info> ents;
+    std::string stats, x0, x1;
+    std::uint64_t steps = 0, tick = 0;
+  };
+  const auto go = [&](wh m) {
+    result r;
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.set_world_holon(m);
+    EXPECT_EQ(art.world_holon_mode(), m);
+    art.load(path.string());
+    art.drain(); // the holon is made here, or the world anchored
+    SceneWorld *w = art.scene_world();
+    if (!w || !w->vehicles()) {
+      ADD_FAILURE() << "no world";
+      return r;
+    }
+    world_worker *ww = art.running_worker();
+    EXPECT_EQ(ww != nullptr, m != wh::none);
+    if (ww) {
+      EXPECT_EQ(ww->threaded(), m == wh::thread);
+      EXPECT_TRUE(w->deferred());
+    }
+    const std::string key = "entities." + std::to_string(w->vehicles()->entities().at(0).id);
+    const auto tick = [&] {
+      art.step_world(cvc::kSimTickQuanta); // the paused clock's quanta, run by the next drain
+      art.drain();
+      if (ww && ww->threaded())
+        EXPECT_TRUE(ww->wait_caught_up(60.0)) << ww->error();
+    };
+    for (int i = 0; i < 20; ++i)
+      tick();
+    art.drain(); // what a holon's thread ran is published by the next drain
+    r.x0 = read_or<std::string>(app, key + ".x", "");
+    EXPECT_TRUE(art.restart_world());
+    if (!ww)
+      w->follow(app.world_clock()); // anchored at once, as its holon anchors it
+    for (int i = 0; i < 20; ++i)
+      tick();
+    art.drain();
+    r.x1 = read_or<std::string>(app, key + ".x", "");
+    {
+      const world_worker::frame_lock held = art.lock_world();
+      r.ents = w->vehicles()->entities();
+      if (ww) {
+        EXPECT_EQ(ww->error(), "");
+        r.steps = ww->steps();
+        r.tick = ww->local_holon().tick();
+        EXPECT_EQ(r.tick, app.world_clock().tick());
+      }
+    }
+    r.stats = read_or<std::string>(app, "physics.stats.vehicles", "");
+    if (ww) {
+      art.set_world_holon(wh::none); // the holon goes; the world back on the drain
+      EXPECT_EQ(art.running_worker(), nullptr);
+      EXPECT_FALSE(w->deferred());
+    }
+    return r;
+  };
+  const result plain = go(wh::none);
+  ASSERT_EQ(plain.ents.size(), 28u);
+  EXPECT_NE(plain.x0, "");
+  EXPECT_NE(plain.x1, "");
+  std::vector<std::pair<const char *, wh>> holons = {{"frame", wh::frame}};
+  if (world_worker::available())
+    holons.push_back({"thread", wh::thread});
+  for (const auto &[name, m] : holons) {
+    const result got = go(m);
+    ASSERT_EQ(got.ents.size(), plain.ents.size()) << name;
+    for (std::size_t i = 0; i < plain.ents.size(); ++i) {
+      const entity_info &a = plain.ents[i], &b = got.ents[i];
+      EXPECT_EQ(a.id, b.id) << name;
+      EXPECT_EQ(a.x, b.x) << name << " " << a.id; // bit for bit
+      EXPECT_EQ(a.y, b.y) << name << " " << a.id;
+      EXPECT_EQ(a.yaw, b.yaw) << name << " " << a.id;
+      EXPECT_EQ(a.speed, b.speed) << name << " " << a.id;
+    }
+    EXPECT_EQ(got.x0, plain.x0) << name;
+    EXPECT_EQ(got.x1, plain.x1) << name;
+    EXPECT_EQ(got.stats, plain.stats) << name;
+    EXPECT_EQ(got.steps, 40u * cvc::kSimTickQuanta) << name;
+  }
+}
+
+// OW7h: a host thread that holds the world may take it again (a Python call inside a frame that
+// holds it) and holds it until its last lock goes; the worker steps none of it meanwhile, and
+// another thread waits for it.
+TEST(AriadneWorldWorker, AHostThreadMayHoldTheWorldTwice) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "a holon's world needs Jolt";
+  if (!world_worker::available())
+    GTEST_SKIP() << "no threads in this build";
+  std::string doc = fleet_bench_doc("");
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.set_world_holon(AppRuntime::world_holon::thread);
+  art.load(write_doc("hold_twice", doc).string());
+  art.drain();
+  world_worker *ww = art.running_worker();
+  ASSERT_NE(ww, nullptr);
+  ASSERT_TRUE(ww->threaded());
+  const std::uint64_t before = ww->steps();
+  std::atomic<bool> other{false};
+  std::thread t;
+  {
+    world_worker::frame_lock outer = art.lock_world();
+    {
+      world_worker::frame_lock inner = art.lock_world(); // at once: this thread holds it
+      app.world_clock().advance_ticks(cvc::kSimTickQuanta);
+      t = std::thread([&] {
+        world_worker::frame_lock theirs = art.lock_world();
+        other = true;
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      EXPECT_EQ(ww->steps(), before) << "held: the worker steps none";
+      EXPECT_FALSE(other.load()) << "held: another thread waits";
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    EXPECT_EQ(ww->steps(), before) << "the outer lock still holds it";
+    EXPECT_FALSE(other.load());
+  }
+  t.join();
+  EXPECT_TRUE(other.load());
+  EXPECT_TRUE(ww->wait_caught_up(60.0)) << ww->error();
+  EXPECT_EQ(ww->steps(), before + cvc::kSimTickQuanta);
+}
+
 // OW7e (ARIADNE_WORLDS.md §18.11): the host's local holon has participants. One joins a local room
 // (no relay: the room tree on the host's own app) and proposes a walk; server_pump with advance
 // false takes it into the holon and writes its pose back each frame, while the worker alone steps
