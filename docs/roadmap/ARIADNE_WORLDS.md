@@ -1714,6 +1714,16 @@ server status. Still open in GB5: the dataset's hash and revision in `world_on`,
 checks the world it made against the relay's, and fetches the bytes by content address when they
 differ or it has no generator; a regenerated world going in at a tick (`SceneColliders.from_tick`).
 
+Done (GB5, part 2: the check, through WORLD_IDENTITY.md's WI3): `world_on` carries each generated
+world's spec, id and the relay's digest, layer by layer (`g<i>.spec`, `.id`, `.digest`, `.layers`;
+the params' leaves stay for older clients). A client's replica (`world_replica`) and a joined lab
+(`GeneratedWorldRelay`) make the spec's world exactly, compare its digest with the relay's and say
+so in `world.verify`: `same`, `differs: <layers>`, `pending`, or `unchecked` for a relay that sends
+no digest. A client that cannot make the spec exactly (an input not here, or not its bytes) makes
+the world of its params with its own inputs and keeps running, and `world.verify` names the layers
+and the input (the owner's default for WORLD_IDENTITY.md Q5). `server.regenerate` answers with the
+new world's id. Still open: the bytes by content address, and a world going in at a tick.
+
 | Phase | What | Size |
 |---|---|---|
 | GB1 | **The bundle, version 2:** the manifest, glb export through assimp, `write_city_bundle` from a `world_geometry` and a generated world's extras, `load_city_bundle` reading version 2 (items, cell surfaces, water level, region, edge walls, hash). Tests: a world written and read back has the same terrain, cell surfaces, items and face surfaces, and writes the same bytes again; two loads simulate to the same state hash. | M |
