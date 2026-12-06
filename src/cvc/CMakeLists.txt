@@ -193,6 +193,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/mol/groups.h
   ../../inc/cvc/mol/molecule.h
   ../../inc/cvc/mol/molecule_intrinsics.h
+  ../../inc/cvc/mol/surface.h
   ../../inc/cvc/mol/torsions.h
   ../../inc/cvc/mol/view.h
   ../../inc/cvc/volume/point_classes.h
@@ -317,6 +318,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/world/water_bodies.h
   ../../inc/cvc/algo/distance_transform.h
   ../../inc/cvc/algo/det_math.h
+  ../../inc/cvc/algo/rounded.h
   ../../inc/cvc/algo/wind_field.h
   ../../inc/cvc/ocean/spectrum.h
   ../../inc/cvc/ocean/h0.h
@@ -396,6 +398,7 @@ set(SOURCE_FILES
   mol/molecule.cpp
   mol/molecule_intrinsics.cpp
   mol/ses.cpp
+  mol/surface.cpp
   mol/torsions.cpp
   mol/view.cpp
   volume/point_classes.cpp
