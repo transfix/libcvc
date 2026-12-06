@@ -1255,6 +1255,11 @@ the loader only *captures*. The host wires them:
   capture, Tab and Return included. A group with an `id`, like each of those rows, scopes its
   children's identities as a window does, so every row's Change is its own.
 
+  *Designed, not built (SH19c, ARIADNE_SHELL.md 4.7):* a menu item's `key:` names one of its
+  document's `keys:` actions; the item shows that binding's key, and in a mounted application the
+  key is live only while it has the focus. The shell's reserved keys (Ctrl+Q) and the backend's
+  win, with a warning.
+
   Documents a host loads in turn share its prefix, so a new document's `keys:` defaults replace
   what an earlier document left at the same `keys.<id>`; a reload of the same file keeps the
   keys the user chose. A new document also starts its layout afresh
@@ -4550,6 +4555,12 @@ host's menu bar all show it, and its items write the same state the close button
 state lives in the document's state tree like the geometry (§11.4): it holds for the run and
 across a reload, but not across runs.
 
+*Designed, not built (SH19, ARIADNE_SHELL.md 4.9):* the applications' windows (§5.25) are grouped
+per application, after the document's own, each group under a dimmed header with the
+application's name, a nested one's or an instance's by its path (`nicotina › tx.wtf`) in place of
+today's "tx.wtf: Sign in" prefix. *Applications* is left out when `app_menus:` hosts the
+applications in a menu (§5.25).
+
 ### 5.10 Forms: `autofocus:` and `password:`
 
 ```yaml
@@ -6385,13 +6396,27 @@ root:
 ```
 
 gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as submenus, then
-*Restart FE Lab* and *Quit FE Lab*.
+under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit FE Lab*.
 
 - **Its name** is the loaded document's `meta.name`, else its mount id (`as:`, or the one the
   loader derives). Two mounts of one document are told apart by their mount ids: "Counter
   (counter)", "Counter (counter_2)". Its notifications are named the same way (§5.24).
 - **Where it goes:** after the outer document's menus, before the Windows menu (§5.9), in tree
-  order, nested mounts included. The menus fold into `≡` with the rest (§5.23).
+  order. The menus fold into `≡` with the rest (§5.23).
+- **Nested applications** (SH19a, ARIADNE_SHELL.md 4.9): an application inside another (a mount
+  in a mounted document, a repeated mount's instances) is drawn inside its parent's menu, after
+  the parent's own entries and before its commands, never as a title of the bar. Quitting the
+  parent takes them with it. `ariadne.apps.<key>.parent` names the parent's key (`""` at the top),
+  and *Windows > Applications* names a nested one by its path (`Lab › Tools`).
+- **Its own menu, `role: app`** (SH19a): a menu of its bar marked `role: app` has its items
+  straight in the application's menu, first, so nicotina's `- menu: nicotina` with `role: app`
+  gives `nicotina ▸ Sign in to another site` rather than `nicotina ▸ nicotina ▸ ...`. A menu titled
+  like its application without the role is an ordinary submenu. Alone, the document draws it as an
+  ordinary menu of its bar.
+- **Quit from inside** (SH19a): a mounted document's `on: quit` and `(quit)` quit its application,
+  the innermost one around the action, as its *Quit* does; the outer document goes on. (Before,
+  they reached the host's quit handler and ended the outer document, the shell included.) A
+  `load:` with no bar is no application, so its `quit` is still the outer document's.
 - **What it holds:** the loaded bar's entries, drawn in the mount's scope and with its functions,
   so its items bind and run as they would in its own bar. A `windows_menu`, `clock` or `bell` entry
   in a loaded bar is ignored: those are the outer document's.
@@ -6421,7 +6446,8 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   worked out each frame in the loader's scope: a state key, or an expression on the read lane
   (`'(string.join (list "Lab" (state-get "lab.n")) " ")'`), with `{i}` the instance under
   `repeat:`. An empty value leaves the name above. A name two applications both come to is told
-  apart by a number: "tx.wtf", "tx.wtf 2". Its notifications go by it too. nicotina's main.ari
+  apart by a number among its siblings: "tx.wtf", "tx.wtf 2"; under different parents both keep
+  "tx.wtf" (SH19a). Its notifications go by it too. nicotina's main.ari
   opens a copy of its client per site and names each by its site:
 
   ```yaml
@@ -6473,10 +6499,17 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   `components/dev/processes.ari` lists them by application (§6.5). With its chroot recorded, an
   action's async calls post their progress under its chroot, as
   [STATE_EXEC_EXCEPTIONS.md](STATE_EXEC_EXCEPTIONS.md) 3.10 says they do.
+- **Designed, not built (SH19b, SH19c, ARIADNE_SHELL.md 4.9):**
+  - `app_menus:` (top level: `bar`, the default and today's, `false`, or a menu title) hosts the
+    applications as submenus of one menu, placed by `- app_menus` and `app_menu: { app: <id> }`;
+  - a `load:`'s `menu:` (`submenu`, `inline`, `none`) shapes its instances' menus;
+  - `ariadne.mounted` reads `1` in a mounted document.
 - `ariadne_runtime_test`'s `ALoadedDocumentsMenubarIsOneMenuOfTheOuterBar`,
   `QuitKeepsALoadedDocumentsStateAndRestartResetsIt`, `TwoMountsOfOneDocumentAreToldApart`,
   `ADocumentWithoutAMenubarShowsItsLoadedDocumentsMenus`,
-  `TheApplicationsAreMirroredUnderTheDocumentsPrefix`, `ProcessRowsSayWhoseTheyAre` and
+  `TheApplicationsAreMirroredUnderTheDocumentsPrefix`, SH19a's `SH19_ANestedApplicationIsDrawnInItsParentsMenu`,
+  `SH19_ApplicationNamesAreUniqueAmongSiblings`, `SH19_ARoleAppMenuIsSplicedIntoItsApplicationsMenu`,
+  `SH19_AMountedApplicationsQuitQuitsItAlone` and `SH19_BringToFrontRaisesItsWindows`, `ProcessRowsSayWhoseTheyAre` and
   `ProcessesListsByApplicationAndKillsARow`, the loader's `ALoadedDocumentIsNamedByItsMeta`, and
   `ari test src/ari/tests/processes_component.ari` (ctest `ari_processes_component`) check it. `examples/ariadne/documents/apps_demo.ari` loads
   `tray_demo.ari` and `apps/counter.ari` twice.

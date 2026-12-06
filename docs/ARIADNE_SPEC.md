@@ -892,6 +892,10 @@ and `children:` or a `root:` for a settings editor), drawn where that document p
 each runs in the contributing document's scope. A document running alone lists its own pages in
 its own `app_settings:` and adds its items to its own menus. **Guide:** §5.31, §6.3, §5.30.
 
+*Designed, not built (SH19c):* a lower-case key under `menus:` names a menu's `id:` (the shell's
+`help` and `settings`); items found by id are grouped per application and sorted by `group:` then
+`order:` (ARIADNE_SHELL.md 4.7).
+
 #### `shares:`
 
 **Schema:** `$defs/shares`. **When:** load step 7; its holes planted as each mount is drawn.
@@ -2297,6 +2301,13 @@ clock where they are not placed.
 - The clock and the bell are the document's first bar's only.
 - A menu bar inside a mounted document is not drawn as a bar: it is that application's menu in the
   outer document's bar (guide §5.25).
+- A nested application's menu is drawn in its parent's application menu, not in the bar (guide
+  §5.25).
+- *Designed, not built (SH19b, SH19c):* the top-level `app_menus:` places the applications' menus
+  (`bar`, `false` or a menu title), with `app_menu:` and `- app_menus` entries; a `load:`'s
+  `menu:`, a menu item's `key:`, and
+  `group:` and `order:` on contributed items. Each enters this spec and the schema with the phase
+  that builds it (ARIADNE_SHELL.md 4.7, 4.9).
 
 **Guide:** §5.22, §5.23, §5.25.
 
@@ -2312,6 +2323,9 @@ menu, or any widget.
   menu's items after its own, under a rule, in place of a second menu of that title.
 - A menu straight in a bar also takes the items the documents it loads add to its title
   (`contributes: menus:`, §8.4), after its own.
+- `role: app` marks the application's own menu: in a mounted document's bar its items go straight
+  into the application's menu, first, with no submenu of their own (guide §5.25). Alone it is an
+  ordinary menu. Another role warns and is ignored.
 
 **Guide:** §5.9, §5.30.
 
