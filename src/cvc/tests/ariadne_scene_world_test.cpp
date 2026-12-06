@@ -5,6 +5,8 @@
 // taken from its dataset when it is ready, and swapped when it changes. The same worlds drawn by
 // cvcGL are cvcgl_ariadne_physics's test_same_world_headless_and_drawn.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -80,6 +82,8 @@
 #include <vector>
 
 using namespace cvc::ariadne;
+using cvc_test::TempFiles;
+using cvc_test::TempPath;
 namespace fs = std::filesystem;
 
 namespace {
@@ -136,7 +140,7 @@ std::string val(cvc::app &app, const std::string &path) {
 }
 
 fs::path write_doc(const std::string &name, const std::string &text) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_scene_world_test";
+  const fs::path dir = cvc_test::process_temp_path("ariadne_scene_world_test");
   fs::create_directories(dir);
   const fs::path p = dir / (name + ".ari");
   std::ofstream(p) << text;
@@ -293,7 +297,7 @@ TEST(AriadneSceneWorld, AGeometryNodesRelativeSourceIsTheDocuments) {
   namespace fs = std::filesystem;
   cvc::app app;
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "ariadne_scene_relative_source";
+  const TempPath dir("ariadne_scene_relative_source");
   fs::create_directories(dir, ec);
   cvc::geometry tri;
   tri.points() = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
@@ -1471,7 +1475,7 @@ struct EnvFor {
 TEST(AriadneWorldVehicles, LooksAreFoundWhereTheyAre) {
   cvc::app app;
   // A prefix with the vehicle-humvee package's model where cvcpkg puts it.
-  const fs::path prefix = fs::temp_directory_path() / "ariadne_world_vehicles_prefix";
+  const TempPath prefix("ariadne_world_vehicles_prefix");
   fs::create_directories(prefix / "share" / "cvc-scenes" / "shared");
   std::ofstream(prefix / "share" / "cvc-scenes" / "shared" / "Humvee.glb") << "glb";
   EnvFor bundle("CVC_NAV_BUNDLE", "");
@@ -1540,7 +1544,7 @@ TEST(AriadneWorldVehicles, LooksAreFoundWhereTheyAre) {
 // to a parted file look of the three, keeping the one-piece model's file; a placed model, a file
 // named, and an install without all three keep the one piece.
 TEST(AriadneWorldVehicles, TheHumveeIsInPartsWhereTheyAreInstalled) {
-  const fs::path prefix = fs::temp_directory_path() / "ariadne_world_vehicles_humvee_parts";
+  const TempPath prefix("ariadne_world_vehicles_humvee_parts");
   const fs::path shared = prefix / "share" / "cvc-scenes" / "shared";
   std::error_code ec;
   fs::remove_all(prefix, ec);
@@ -1703,7 +1707,7 @@ scene:
   EXPECT_NE(parse_world_block(*find_world_block(bad), br).find("data: needs file:"),
             std::string::npos);
   // A document on disk: its relative data sources are made absolute against its directory.
-  const fs::path dir = fs::temp_directory_path() / "ariadne_data_looks";
+  const TempPath dir("ariadne_data_looks");
   fs::create_directories(dir);
   const fs::path doc = dir / "doc.ari";
   std::ofstream(doc) << "data:\n  local: { uri: models/pkg }\nscene:\n  nodes: []\n";
@@ -1780,7 +1784,7 @@ scene:
   EXPECT_TRUE(packed.rig.hubs.empty()) << "read by the view, from the package";
 
   // Resolved: files beside the document; a data look's package copied in.
-  const fs::path dir = fs::temp_directory_path() / "ariadne_parted_look";
+  const TempPath dir("ariadne_parted_look");
   fs::create_directories(dir / "rover");
   std::ofstream(dir / "rover" / "chassis.glb") << "x";
   std::vector<std::string> warnings;
@@ -7137,7 +7141,8 @@ TEST(AriadneWorldGym, TheEpisodeEndsTheRewardIsYoursAndTheLogKeepsIt) {
   EXPECT_EQ(log.step.front(), 0u);
   EXPECT_TRUE(std::isnan(log.steer_cmd.front()));
   EXPECT_DOUBLE_EQ(log.steer_cmd.back(), 0.25);
-  const fs::path csv = fs::temp_directory_path() / "ariadne_world_gym_log.csv";
+  TempFiles tmp;
+  const fs::path csv = tmp.add("ariadne_world_gym_log.csv");
   ASSERT_TRUE(gym.save_log(csv.string()));
   {
     std::ifstream in(csv);
@@ -10817,7 +10822,7 @@ TEST(AriadneOneWorld, AClientBuildsTheWorldFromTheRelaysDocument) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5c_world_replica";
+  const TempPath dir("cvc_ow5c_world_replica");
   fs::create_directories(dir);
   const fs::path doc = dir / "dome.ari";
   {
@@ -10861,7 +10866,7 @@ TEST(AriadneOneWorld, AClientFindsTheRelaysDocumentInAWorldPack) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5k_world_pack";
+  const TempPath dir("cvc_ow5k_world_pack");
   std::error_code ec;
   fs::remove_all(dir, ec);
   const fs::path pack = dir / "pack";
@@ -10980,7 +10985,7 @@ TEST(AriadneOneWorld, AClientStandsOnTheRelaysGeneratedWorld) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5c_generated";
+  const TempPath dir("cvc_ow5c_generated");
   fs::create_directories(dir);
   const fs::path doc = dir / "land.ari";
   {
@@ -11048,7 +11053,7 @@ TEST(AriadneOneWorld, AClientsStaticsHaveTheRelaysSurfaces) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5h_materials";
+  const TempPath dir("cvc_ow5h_materials");
   fs::create_directories(dir);
   const fs::path doc = dir / "rink.ari";
   {
@@ -11148,7 +11153,7 @@ TEST(AriadneOneWorld, AClientFollowsTheRelaysWorldSwitch) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5f_switch";
+  const TempPath dir("cvc_ow5f_switch");
   fs::create_directories(dir);
   const fs::path doc = dir / "two.ari";
   {
@@ -11330,7 +11335,7 @@ TEST(AriadneOneWorld, AWorldSwitchRespawnsEveryoneOnItsGround) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_sc1_switch_respawn";
+  const TempPath dir("cvc_sc1_switch_respawn");
   fs::create_directories(dir);
   const fs::path doc = dir / "two.ari";
   {
@@ -11779,7 +11784,7 @@ TEST(AriadneOneWorld, AClientFollowsTheRelaysRegeneratedWorld) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5f_regenerate";
+  const TempPath dir("cvc_ow5f_regenerate");
   fs::create_directories(dir);
   const fs::path doc = dir / "land.ari";
   {
@@ -13119,7 +13124,7 @@ TEST(AriadneOneWorld, AClientsReplicaHasTheRelaysWater) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5j_water";
+  const TempPath dir("cvc_ow5j_water");
   fs::create_directories(dir);
   const fs::path doc = dir / "lake.ari";
   {
@@ -13199,7 +13204,7 @@ TEST(AriadneOneWorld, AClientsReplicaFollowsTheRelaysSea) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5q_sea";
+  const TempPath dir("cvc_ow5q_sea");
   fs::create_directories(dir);
   const fs::path doc = dir / "sea.ari";
   {

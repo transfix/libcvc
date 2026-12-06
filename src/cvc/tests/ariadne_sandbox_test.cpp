@@ -3,6 +3,8 @@
 // holds. A program "runs as" a principal when its scope has one recorded (principal.h), as the
 // shell's Runtime records one for each mounts: entry; the mount tests open real entries.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <atomic>
 #include <boost/make_shared.hpp> // an image reader, as image_handlers() holds one
@@ -40,6 +42,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+using cvc_test::TempPath;
 
 namespace {
 
@@ -153,7 +157,7 @@ struct Loaded {
   AppRuntime art;
   NullBackend be;
   Loaded(cvc::app &app, const std::string &prefix, const std::string &tag)
-      : dir(fs::temp_directory_path() / ("ariadne_sandbox_doc_" + tag)), art(app, prefix) {
+      : dir(cvc_test::own_temp_path("ariadne_sandbox_doc_" + tag)), art(app, prefix) {
     fs::create_directories(dir);
     const fs::path doc = dir / "doc.ari";
     std::ofstream(doc, std::ios::binary) << R"(meta: { name: Doc, min_libcvc: "0.0.0" }
@@ -281,8 +285,7 @@ TEST(AriadneSandbox, TheNetworkVerbsAsyncFormsGoAsTheirPlainForms) {
 }
 
 TEST(AriadneSandbox, ADocumentReadsItsOwnFilesAndNothingElse) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_files";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_sandbox_files");
   write_file(dir, "app/main.ari", "x");
   write_file(dir, "app/data/m.glb", "x");
   write_file(dir, "secret.ari", "x");
@@ -497,9 +500,9 @@ struct MountFixture : ::testing::Test {
   std::unique_ptr<AppRuntime> art;
   NullBackend be;
   void SetUp() override {
-    dir = fs::temp_directory_path() /
-          ("ariadne_sandbox_" +
-           std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
+    dir = cvc_test::own_temp_path(
+        "ariadne_sandbox_" +
+        std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
     fs::remove_all(dir);
     const fs::path shell = write_file(dir, "shell.ari", kShellDoc);
     art = std::make_unique<AppRuntime>(app, "ui.shell");
@@ -774,8 +777,7 @@ root:
 // ---- pictures and video ---------------------------------------------------------------------
 
 TEST(AriadneSandbox, PicturesAreItsOwnAndOnTheList) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_media";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_sandbox_media");
   const std::string png("\x89PNG\r\n\x1a\n0000", 12);
   write_file(dir, "app/a.png", png);
   write_file(dir, "app/b.gif", "GIF89a0000");
@@ -1159,8 +1161,7 @@ const cvc::material *drawn_with(const cvc::model &m) {
 // A .glb read from memory (a dataset's bytes) resolves no external texture: there is no directory
 // it may read beside it, and an absolute path would read any picture on the disk.
 TEST(AriadneSandbox, AModelReadFromMemoryReadsNoTextureFile) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_texture";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_sandbox_texture");
   const fs::path pic = write_file(dir, "private/x.png", png_1x1());
   cvc::app app;
   const std::string bytes = glb(R"({"uri":")" + pic.generic_string() + R"("})");
@@ -1335,8 +1336,7 @@ TEST(AriadneSandbox, AnAvifOrHeicPictureIsNotAnMp4) {
     EXPECT_EQ(sandbox_media_bytes_refusal(bytes), "") << brand;
   }
   // As a picture with no extension: refused before a decoder sees it.
-  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_avif";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_sandbox_avif");
   write_file(dir, "app/avatar",
              std::string("\0\0\0\x1c"
                          "ftypavif\0\0\0\0mif1miaf",
@@ -1356,8 +1356,7 @@ TEST(AriadneSandbox, AnAvifOrHeicPictureIsNotAnMp4) {
 // fetch does: its place, its format, and its local bytes' signature. Off the browser, each check
 // still answers; what passes them fails only as "not a browser".
 TEST(AriadneSandbox, TheBrowsersVideoPlayerChecksASandboxedSource) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_video";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_sandbox_video");
   write_file(dir, "app/ok.mp4",
              std::string("\0\0\0\x18"
                          "ftypisom\0\0\0\0isom",
@@ -1465,8 +1464,7 @@ root:
 // build with sandbox processes takes the same path with SandboxOptions::available off. Its slot
 // left at in process (the setting off), no badge.
 TEST(AriadneSandbox, WithoutSandboxProcessesItRunsHereBadgedNotIsolated) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_not_isolated";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_sandbox_not_isolated");
   const fs::path shell = write_file(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
 root:
   - mounts: apps
