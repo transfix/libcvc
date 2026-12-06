@@ -1535,9 +1535,10 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
     ASSERT_TRUE(sp) << mv_result(*w.a, p.pid);
     ASSERT_EQ(sp->status, se::process_status::ready);
     ASSERT_EQ(w.a->sched().get_process_info(p.pid)->locks_held, 1u);
-    EXPECT_EQ(refusal(w, p.pid), "holder"); // until S3c.3 (lock_home::moves_holders())
-    EXPECT_EQ(se::to_string(w.a->sched().check_locks(*sp)), "holder");
-    ad6_refused(w, p.pid);
+    // S3c.3: holders move (lock_home::moves_holders(); protocol 4.16 and 9), their records
+    // rekeyed in the post; only a lock waiter is refused
+    EXPECT_EQ(refusal(w, p.pid), "none");
+    EXPECT_EQ(se::to_string(w.a->sched().check_locks(*sp)), "none");
   }();
   [&] {
     SCOPED_TRACE("not movable");
