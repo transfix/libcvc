@@ -142,7 +142,9 @@ bool AppRuntime::restart_world() {
 
 AppRuntime::~AppRuntime() {
   drainLock_ = {};
+  mountLocks_.clear();
   stop_world_holon();          // its thread stops before anything else goes
+  stop_mount_holons();         // and the mounted worlds' (OW7g)
   rt_.set_mount_hook(nullptr); // #1683 the hooks are ours, and go before rt_ closes its mounts
   if (kept_) { // ARIADNE_SHELL.md 4.13 what changed since the last write, while rt_ is whole
     try {
@@ -1920,6 +1922,9 @@ void AppRuntime::drain_begin() {
   // OW7h: the drain's hold on the world until drain_end() is done: a holon's thread
   // (set_world_holon) steps it between drains.
   drainLock_ = lock_world();
+  for (auto &[sub, rm] : mountScenes_) // OW7g: the mounted worlds' holons too
+    if (rm.worker)
+      mountLocks_.push_back(rm.worker->lock());
   rt_.drain_begin();
 }
 
@@ -1930,8 +1935,10 @@ void AppRuntime::set_world_external(bool external) {
 }
 
 void AppRuntime::set_world_holon(world_holon h) {
-  if (h != worldHolon_)
+  if (h != worldHolon_) {
     stop_world_holon(); // made again in the new mode at the next drain
+    stop_mount_holons();
+  }
   worldHolon_ = h;
 }
 
@@ -2033,6 +2040,7 @@ void AppRuntime::drain_end() {
   }
   keep_settings(false); // ARIADNE_SHELL.md 4.13 what changed, at most four times a second
   drainLock_ = {};      // the world's holon may step it now, until the next drain
+  mountLocks_.clear();  // and the mounted worlds' theirs
 }
 
 // ── settings kept across runs (docs/roadmap/ARIADNE_SHELL.md 4.13, SH16) ─────────────────────────
@@ -2352,6 +2360,8 @@ Scene AppRuntime::mount_world_scene(const MountScene &ms, std::vector<std::strin
 }
 
 void AppRuntime::stop_mount_world(const std::string &sub, RealizedMount &rm) {
+  rm.worker.reset(); // its holon before its world (a lock it handed out only lets go now)
+  rm.workerTried = false;
   rm.world.reset(); // it steps on the clock: before the clock
   rm.clock.reset();
   if (rm.clocked)
@@ -2360,19 +2370,38 @@ void AppRuntime::stop_mount_world(const std::string &sub, RealizedMount &rm) {
 }
 
 // Each drain, the worlds of the mounted scenes no adapter draws: drawn nowhere, as every scene is
-// on such a host, so one whose application holds in the background stops stepping (4.4).
+// on such a host, so one whose application holds in the background stops stepping (4.4). OW7g:
+// each in a holon of its own in the runtime's mode (set_world_holon), as the document's own is:
+// stepped here where follow() was, or on its thread between drains, which holds its clock when it
+// falls behind.
 void AppRuntime::drive_mount_worlds() {
+  const bool threaded = worldHolon_ == world_holon::thread && world_worker::available();
   for (auto &[sub, rm] : mountScenes_) {
     if (!rm.clock)
       continue;
-    if (rm.hold)
+    if (rm.hold || (rm.worker && rm.worker->threaded() && rm.worker->behind()))
       rm.clock->hold();
     else
       rm.clock->drive(-1.0);
     if (!rm.world)
       continue;
     try {
-      rm.world->follow(cvc::scene_clock(app_, sub));
+      if (rm.worker) {
+        if (!rm.worker->threaded())
+          rm.worker->catch_up();
+        if (const std::string failed = rm.worker->error(); !failed.empty())
+          throw std::runtime_error(failed);
+        rm.world->publish_due();
+      } else {
+        rm.world->follow(cvc::scene_clock(app_, sub));
+      }
+      // Its holon, made (or made again in another mode) once its world has been followed here:
+      // anchored on its clock, so the holon takes the steps follow() would from its first.
+      if (!rm.worker || rm.worker->threaded() != threaded) {
+        start_mount_holon(sub, rm);
+        if (rm.worker)
+          mountLocks_.push_back(rm.worker->lock()); // held to the drain's end
+      }
       for (std::string &w : rm.world->take_warnings()) {
         post_warning(w);
         pendingWarnings_.push_back(std::move(w));
@@ -2380,9 +2409,52 @@ void AppRuntime::drive_mount_worlds() {
     } catch (const std::exception &e) {
       pendingWarnings_.push_back("ari: physics stopped at '" + sub + "': " + e.what());
       post_warning(pendingWarnings_.back());
+      rm.worker.reset();
       rm.world.reset();
     }
   }
+}
+
+void AppRuntime::start_mount_holon(const std::string &sub, RealizedMount &rm) {
+  if (rm.worker && !rm.worker->error().empty())
+    return; // drive_mount_worlds stops the world with the step's error
+  const bool threaded = worldHolon_ == world_holon::thread && world_worker::available();
+  if (rm.worker && rm.worker->threaded() != threaded) {
+    rm.worker.reset();
+    rm.workerTried = false;
+  }
+  if (rm.worker || rm.workerTried || worldHolon_ == world_holon::none || !rm.world)
+    return;
+  rm.workerTried = true;
+  world_worker::options o;
+  o.threaded = threaded;
+  if (rm.realized && rm.realized->clock.max_lag > 0.0) // its scene's clock: { max_lag }
+    o.max_lag = rm.realized->clock.max_lag;
+  try {
+    rm.worker = std::make_unique<world_worker>(*rm.world, cvc::scene_clock(app_, sub), o);
+    app_.log(2, "ari: the world mounted at '" + sub +
+                    (threaded ? "' steps on a thread of its own, in a local holon\n"
+                              : "' steps in a local holon, on the drain's thread\n"));
+  } catch (const std::exception &e) {
+    app_.log(2, "ari: the world mounted at '" + sub + "' steps in no holon: " + e.what() + "\n");
+  }
+}
+
+void AppRuntime::stop_mount_holons() {
+  for (auto &[sub, rm] : mountScenes_) {
+    rm.worker.reset(); // made again in the new mode at the next drain
+    rm.workerTried = false;
+  }
+}
+
+SceneWorld *AppRuntime::mount_world(const std::string &sub) const {
+  const auto it = mountScenes_.find(sub);
+  return it == mountScenes_.end() ? nullptr : it->second.world.get();
+}
+
+world_worker *AppRuntime::mount_worker(const std::string &sub) const {
+  const auto it = mountScenes_.find(sub);
+  return it == mountScenes_.end() ? nullptr : it->second.worker.get();
 }
 
 void AppRuntime::forget_mount_scenes() {

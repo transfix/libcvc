@@ -2139,7 +2139,7 @@ the rest.
 |---|---|---|---|
 | OW7e | **Built** (2026-12-03). **The host's world is a local holon.** The runtime's main world in a server-role holon whether or not a worker steps it; participants and the document's spawns in it; a server pump that publishes intents and poses without advancing (the holon's owner advances it). Test: the same poses as today's frame-thread follow, bit for bit, through a restart; a participant walks. | M | |
 | OW7f | **Built** (2026-12-04). **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
-| OW7g | **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
+| OW7g | **Built** (2026-12-05). **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
 | OW7h | **Built** (2026-12-04). **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
 | OW7i | **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
 | OW7j | **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
@@ -2248,6 +2248,36 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
 
   Not yet: participants for Python (people walking in an `AriApp`'s world, as `WorldGym(people=)`
   has); the mounted documents' worlds (OW7g's).
+
+- **As built (OW7g, `scenes:` and mounted worlds in holons of their own; 2026-12-05).**
+  - **Drawn.** Every world the drawn host draws is in a local holon of its own, made as the main
+    scene's is (OW7e) at a frame's start, in the same mode, on the clock it follows: the main
+    scene's, each `scenes:` entry's, and each mounted document's scene's and its `scenes:`', each
+    on its mount's own clock (`RealizedScene::scene_world_clock`). With `set_world_thread`, each
+    world has a thread of its own. `frame()` holds every world from its start to its end (the main
+    scene's first), so each worker steps while the frame renders. A worker whose step threw goes
+    and its scene's physics stops, the others go on. `AriRuntime::scene_worker(mount, id)` is the
+    holon of a world other than the main scene's.
+  - **Headless.** The worlds of the mounted scenes a headless runtime runs itself (no adapter draws
+    them) are in holons of their own in its `set_world_holon` mode, each on its mount's clock, made
+    after a drain that followed it, stepped in `drain()` or on its own thread between drains, and
+    held by `drain()` as its own world is. `AppRuntime::mount_world(sub)` and `mount_worker(sub)`.
+  - **Restart per scene.** `sim.restart` rebuilds the main scene's world and the document's
+    `scenes:` worlds, which run on the clock it sends back to tick 0, each in its own holon under
+    its own lock. A mount's worlds run on the mount's own clock and go on (restarting the
+    application rebuilds them).
+  - **Tests.** `AriadneMounts.AHeadlessRuntimeStepsAMountedWorldInAHolonOfItsOwn`: 15 vehicles
+    (12 kinematic, 3 Jolt) in a mounted document's world, followed, in a holon each drain and on
+    its thread: the same poses bit for bit, the same keys at its sub-prefix, 20 frames of quanta.
+    `cvcgl_scene_holons`: a crate falling in the main scene, a `scenes:` entry and a mounted
+    document, three holons on the frame's thread and on threads of their own; the document's two
+    fall alike bit for bit, through a restart, while the mount's falls on at its own clock's tick.
+
+  Found: a document's `scenes:` entry with physics or animations drives the document's clock as
+  the main scene does, so with both the clock runs twice a frame (120 ticks in 15 frames at 30
+  fps where it should run 60). A mounted scene's `scenes:` don't (they leave their mount's scene
+  to drive it); a `scenes:` entry that shares a clock would need to follow it instead, so its
+  animations still step. Not changed here.
 
 **Open:**
 

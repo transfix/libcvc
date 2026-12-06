@@ -17,7 +17,11 @@
 // order where the order matters, so the result is theirs voxel for voxel (volume_filter_test checks
 // it on every voxel type it runs). This file and those are built without FMA contraction
 // (src/cvc/CMakeLists.txt), so no compiler fuses one side's multiply-adds differently from the
-// other's.
+// other's. The one step they share from elsewhere, voxels::map in voxels.cpp (built with the
+// compiler's default, which contracts on arm64), the contrast engine takes from voxels.cpp itself
+// (voxel_map.h).
+
+#include "voxel_map.h"
 
 #include <algorithm>
 #include <cmath>
@@ -220,7 +224,7 @@ struct contrast_engine final : filter_engine {
   }
 
   // The mapping's value for v (voxels::map(0, 255)).
-  double mapped(double v) const { return 0.0 + (v - origmin) * scale; }
+  double mapped(double v) const { return voxel_map::mapped(v, origmin, 0.0, scale); }
 
   void map_row(std::int64_t j, std::int64_t kk) {
     for (std::int64_t i = 0; i < nx; ++i) {
@@ -400,8 +404,8 @@ struct contrast_engine final : filter_engine {
 
   void restore_row(std::int64_t j, std::int64_t kk) {
     for (std::int64_t i = 0; i < nx; i++) {
-      const double nv =
-          flat_back ? (origmin + origmax) / 2.0 : origmin + ((*imgavg)(i, j, kk) - lo) * back;
+      const double nv = flat_back ? (origmin + origmax) / 2.0
+                                  : voxel_map::mapped((*imgavg)(i, j, kk), lo, origmin, back);
       (*img)(i, j, kk, nv);
     }
   }
