@@ -107,13 +107,13 @@ struct block_table {
 };
 // The top-level keys the loader reads itself (builtin_ari_blocks).
 constexpr const char *kBuiltinBlocks[] = {
-    "meta",         "menubar", "windows",      "overlays",      "root",          "children",
-    "scene",        "customs", "init",         "on_tick",       "on_key",        "on_pointer",
-    "on_signal",    "units",   "import",       "channels",      "lint",          "args",
-    "requires",     "keys",    "windows_menu", "tests",         "functions",     "data",
-    "assets",       "scenes",  "clock",        "menu_collapse", "notifications", "prototypes",
-    "context_menu", "state",   "main_window",  "front",         "contributes",   "shares",
-    "saved"};
+    "meta",         "menubar",  "windows",      "overlays",      "root",          "children",
+    "scene",        "customs",  "init",         "on_tick",       "on_key",        "on_pointer",
+    "on_signal",    "units",    "import",       "channels",      "lint",          "args",
+    "requires",     "keys",     "windows_menu", "tests",         "functions",     "data",
+    "assets",       "scenes",   "clock",        "menu_collapse", "notifications", "prototypes",
+    "context_menu", "state",    "main_window",  "front",         "contributes",   "shares",
+    "saved",        "app_menus"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -408,7 +408,7 @@ constexpr const char *kBuiltinWidgetTypes[] = {
     "input_text",   "input_int",   "tf_editor",    "image",     "button",    "separator",
     "windows_menu", "spinner",     "video",        "audio",     "text_view", "message_input",
     "tray_icon",    "tabs",        "list",         "heatmap",   "table",     "tree",
-    "app_settings", "message_box", "file_dialog",  "color"};
+    "app_settings", "message_box", "file_dialog",  "color",     "app_menus", "app_menu"};
 } // namespace
 
 bool is_builtin_widget_type(const std::string &type) {
@@ -1399,6 +1399,18 @@ std::string widget_type(const YAML::Node &n, std::string &label) {
   return std::string();
 }
 
+// ARIADNE_SHELL.md 4.9 (SH19) an `app_menus:` value: false / no / off turns the applications' menus
+// off, bar / true / empty keeps them in the bar, any other text names the menu that holds them.
+Widget app_menus_setting(const std::string &v) {
+  std::string l = v;
+  std::transform(l.begin(), l.end(), l.begin(), [](unsigned char c) { return std::tolower(c); });
+  if (l == "false" || l == "no" || l == "off")
+    return app_menus(std::string(), false);
+  if (l.empty() || l == "true" || l == "yes" || l == "on" || l == "bar")
+    return app_menus();
+  return app_menus(v);
+}
+
 // A `windows_menu:` value (§5.9): false / no / off turns the menu off, true / empty keeps the
 // default title, anything else is the title.
 Widget windows_menu_setting(const std::string &v) {
@@ -2346,6 +2358,8 @@ CVC_ARI_NOINLINE void parse_scalar_widget(const YAML::Node &n, Widget &w) {
     w = separator();
   else if (s == "windows_menu")
     w = windows_menu();
+  else if (s == "app_menus") // ARIADNE_SHELL.md 4.9 (SH19) the applications' menus, here
+    w = app_menus();
   else if (s == "clock") // §5.22: the tray's clock, placed here among a menubar's tray icons
     w = tray_clock();
   else if (s == "bell") // §5.24: the tray's bell, placed here among a menubar's tray icons
@@ -2418,7 +2432,15 @@ CVC_ARI_NOINLINE bool parse_leaf(Ctx &ctx, const YAML::Node &n, const std::strin
     w = separator();
   else if (type == "windows_menu") // §5.9: `windows_menu: View` puts the built-in Windows menu here
     w = windows_menu_setting(label);
-  else if (type == "menu_item")
+  else if (type == "app_menus") // ARIADNE_SHELL.md 4.9 (SH19) the applications' menus, here
+    w = app_menus();
+  else if (type == "app_menu") { // ... one application's, by its mount id
+    parse_menu_item(ctx, n, label, w);
+    w.kind = Kind::AppMenu;
+    w.bind = str(n, "app");
+    if (w.bind.empty())
+      ctx.warn("ari: app_menu '" + label + "' has no app: — it is a plain item");
+  } else if (type == "menu_item")
     parse_menu_item(ctx, n, label, w);
   else if (type == "text")
     parse_text(ctx, n, label, w);
@@ -2487,6 +2509,11 @@ CVC_ARI_NOINLINE void parse_menu(Ctx &ctx, const YAML::Node &n, const std::strin
                                  Widget &w) {
   w.kind = Kind::Menu;
   w.label = label;
+  // ARIADNE_SHELL.md 4.9 (SH19) the application's own menu, spliced into its menu when mounted
+  if (const std::string role = str(n, "role"); role == "app")
+    w.app_role = true;
+  else if (!role.empty())
+    ctx.warn("ari: menu '" + label + "': role: '" + role + "' is not a role (app); ignored");
   parse_seq(ctx, has(n, "items") ? n["items"] : n["children"], w.children);
 }
 
@@ -4156,6 +4183,17 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
   // expression; `{i}` its instance under repeat:), which names it when not empty.
   if (has(n, "name"))
     w.app_name_bind = str(n, "name");
+  // ARIADNE_SHELL.md 4.9 (SH19) how its application's menu shows in its parent's
+  if (has(n, "menu")) {
+    w.mount_menu = str(n, "menu");
+    if (w.mount_menu == "submenu")
+      w.mount_menu.clear();
+    else if (w.mount_menu != "inline" && w.mount_menu != "none") {
+      ctx.warn("ari: load '" + uri + "': menu: '" + w.mount_menu +
+               "' is submenu, inline or none; submenu is used");
+      w.mount_menu.clear();
+    }
+  }
   w.functions = make_function_scope(std::move(sub.functions)); // only these, even if none
   // §12: carry the fragment's own init: so the Runtime can run it once at the sub-prefix (the
   // loader is state-free; it captures the script, the Runtime executes it). A non-scalar init: is
@@ -4612,6 +4650,10 @@ void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w, LoadOutcome *outcome)
 // A document's settings that are widgets in its group, after its own widgets: the Windows menu's,
 // the tray clock's and the tray bell's.
 CVC_ARI_NOINLINE void document_settings(const YAML::Node &doc, std::vector<Widget> &roots) {
+  // ARIADNE_SHELL.md 4.9 (SH19) `app_menus:` where the applications' menus go: the bar, none, or
+  // a menu of that title.
+  if (const YAML::Node am = doc["app_menus"]; am.IsDefined() && am.IsScalar())
+    roots.push_back(app_menus_setting(am.Scalar()));
   // §5.9: `windows_menu: false` turns the built-in Windows menu off; a string renames it.
   const YAML::Node wm = doc["windows_menu"];
   if (wm.IsDefined() && wm.IsScalar())

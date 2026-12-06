@@ -1,8 +1,8 @@
 # counter.ari — a small application, loaded by apps_demo.ari (docs/ARIADNE.md §5.25).
 #
 # It has its own menubar, so when another document loads it, the menubar becomes one menu of that
-# document's bar, under this document's name ("Counter"), with Restart Counter and Quit Counter
-# under its own items. Its tray icon joins that bar's tray. On its own it is an ordinary document:
+# document's bar (or of its Apps menu, under app_menus: Apps), under this document's name
+# ("Counter"), with its commands (Restart Counter, Quit Counter, ...) under its own items. Its tray icon joins that bar's tray. On its own it is an ordinary document:
 #
 #   arigl run examples/ariadne/documents/apps/counter.ari
 
@@ -23,6 +23,7 @@ init: |
 
 menubar:
   - menu: Counter
+    role: app                      # mounted, its items go straight into the Counter menu (SH19)
     items:
       - menu_item: Add one
         on: (state-set "count" (str (+ 1 (int (state-get "count")))))

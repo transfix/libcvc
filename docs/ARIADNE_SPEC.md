@@ -840,6 +840,18 @@ each tree swap.
 
 The built-in Windows menu: `false` turns it off, and a string renames it. **Guide:** §5.9.
 
+#### `app_menus:`
+
+**Schema:** `$defs/document/properties/app_menus`. **When:** load step 7; planned again at each
+tree swap.
+
+Where the running applications' menus go (guide §5.25). `bar`, `true` or no value: each top-level
+application is a menu of the bar, after the document's menus (the default). `false`: none (their
+commands stay in *Windows > Applications*). Any other text: the title of the bar's menu that holds
+them, each a submenu, where its `app_menus` entry stands, else after its items; a bar without that
+menu gets one, after its menus. *Windows > Applications* is then left out. Only the outermost
+document's counts. **Guide:** §5.25.
+
 #### `clock:`
 
 **Schema:** `$defs/flag`. **When:** load step 7.
@@ -891,6 +903,10 @@ and `children:` or a `root:` for a settings editor), drawn where that document p
 `context_menus:` items by the id of the right-click menu they join, with `extend.context_menu`;
 each runs in the contributing document's scope. A document running alone lists its own pages in
 its own `app_settings:` and adds its items to its own menus. **Guide:** §5.31, §6.3, §5.30.
+
+*Designed, not built (SH19c):* a lower-case key under `menus:` names a menu's `id:` (the shell's
+`help` and `settings`); items found by id are grouped per application and sorted by `group:` then
+`order:` (ARIADNE_SHELL.md 4.7).
 
 #### `shares:`
 
@@ -2297,6 +2313,13 @@ clock where they are not placed.
 - The clock and the bell are the document's first bar's only.
 - A menu bar inside a mounted document is not drawn as a bar: it is that application's menu in the
   outer document's bar (guide §5.25).
+- A nested application's menu is drawn in its parent's application menu, not in the bar (guide
+  §5.25).
+- The top-level `app_menus:` (§8.4) places the applications' menus: the bar (the default), none,
+  or a menu of the bar, with `app_menu:` and `app_menus` entries in it.
+- *Designed, not built (SH19c):* a menu item's `key:`, and
+  `group:` and `order:` on contributed items. Each enters this spec and the schema with the phase
+  that builds it (ARIADNE_SHELL.md 4.7, 4.9).
 
 **Guide:** §5.22, §5.23, §5.25.
 
@@ -2312,6 +2335,9 @@ menu, or any widget.
   menu's items after its own, under a rule, in place of a second menu of that title.
 - A menu straight in a bar also takes the items the documents it loads add to its title
   (`contributes: menus:`, §8.4), after its own.
+- `role: app` marks the application's own menu: in a mounted document's bar its items go straight
+  into the application's menu, first, with no submenu of their own (guide §5.25). Alone it is an
+  ordinary menu. Another role warns and is ignored.
 
 **Guide:** §5.9, §5.30.
 
@@ -2712,6 +2738,23 @@ A button: a click queues `on:`.
 A rule between the widgets before and after it, in a body or in a menu. Its value means nothing.
 
 **Guide:** §5.3.
+
+#### `app_menus:`
+
+**Schema:** `$defs/w_app_menus`.
+
+In the menu that holds the applications (`app_menus:` a title, §8.4): their menus here, each a
+submenu, except those an `app_menu:` above it has placed. Elsewhere it draws nothing. **Guide:**
+§5.25.
+
+#### `app_menu:`
+
+**Schema:** `$defs/w_app_menu`.
+
+One application in the menu that holds the applications: `app:` its mount id (a state key or an
+expression). While it runs it is that application's menu, titled by the label; otherwise it is an
+item, as a `menu_item:` action is, with its `icon:` and `on:` (the shell opens it). An `app_menus`
+entry after it leaves that application out. **Guide:** §5.25.
 
 #### `windows_menu:`
 
