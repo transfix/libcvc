@@ -551,6 +551,13 @@ public:
   void before_step(std::uint64_t clock_tick);
   // After it, too: the step's contacts, counted on the vehicles they touch.
   void after_step();
+  // The navigators' ticks run so far and the wall time they took (seconds; and the longest one):
+  // what a relay's step costs is made of (ARIADNE_WORLDS.md section 18.7, relay_world_bench).
+  struct navigator_timing {
+    std::uint64_t ticks = 0;
+    double seconds = 0.0, longest_s = 0.0;
+  };
+  navigator_timing navigator_time() const;
   // The entities' keys and the selection's, now.
   void publish();
   // The same, but what changes every step (each entity's pose, speed, books and command, the
