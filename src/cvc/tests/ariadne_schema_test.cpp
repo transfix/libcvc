@@ -3,6 +3,8 @@
 // find (with where), what they accept, and the shipped documents, which must all be valid. Also
 // that the spec (docs/ARIADNE_SPEC.md) gives each top-level block of the schema its entry.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/uri.h>
@@ -22,6 +24,7 @@
 #endif
 
 using namespace cvc::ariadne;
+using cvc_test::TempPath;
 namespace fs = std::filesystem;
 
 namespace {
@@ -591,8 +594,7 @@ TEST(AriSchema, ASchemaVersionThisBuildLacksIsRefused) {
     EXPECT_EQ(i.pointer, "/meta/schema");
     EXPECT_EQ(i.message, "'2' is not one of the values this key takes");
   }
-  const fs::path dir = fs::temp_directory_path() / "ari_schema_test_version";
-  fs::remove_all(dir);
+  const TempPath dir("ari_schema_test_version");
   fs::create_directories(dir);
   std::ofstream(dir / "frag.ari") << "meta: {min_libcvc: 0.0.0, schema: 2}\n"
                                      "windows:\n  - window: F\n";
@@ -850,8 +852,7 @@ units:
 // and a load: fragment (in their own files).
 TEST(AriSchema, ALoadChecksExpansionsLibrariesAndFragments) {
   SKIP_WITHOUT_VALIDATOR();
-  const fs::path dir = fs::temp_directory_path() / "ari_schema_test_load";
-  fs::remove_all(dir);
+  const TempPath dir("ari_schema_test_load");
   fs::create_directories(dir);
   {
     std::ofstream(dir / "lib.ari")
