@@ -26,6 +26,7 @@
 // %include'd from pycvc.i after pycvc_exec.h. NOTE: a SWIG interface file — do NOT run clang-format.
 %{
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/holon.h> // world_tick: the local holon (OW7h)
 #include <cvc/ariadne/world_vehicles.h>
 #include <cvc/nav/world_grid.h>
 #include <cvc/world/world_geometry.h>
@@ -93,6 +94,8 @@ host_function make_host_function(const std::string &name, PyObject *fn, bool is_
 // the running world again on each call, so it follows a reload. list(), spawn() and despawn() run
 // on the thread that drains the runtime (a frame hook, a host function); set_intent(), intent(),
 // clear_intent(), set_pose(), set_poses() and pose() from any thread while the document is loaded.
+// Each call holds the world (AppRuntime::lock_world) while it reaches it, so a holon's thread
+// (set_world_thread) steps it between calls, never during one (OW7h).
 // Without a world with vehicles, list() is empty and the rest return False / 0 / None.
 class WorldEntities {
 public:
@@ -101,7 +104,10 @@ public:
     if (!app_ || !rt_)
       throw std::invalid_argument("pycvc.WorldEntities: no app or no runtime");
   }
-  bool available() const { return vehicles() != nullptr; }
+  bool available() const {
+    const auto held = hold();
+    return vehicles() != nullptr;
+  }
 
   // One dict per entity: id, name, archetype, team, controller, plant, placed, x, y, z, yaw, speed,
   // power_kw, energy_wh, distance, gear, the command its plant took (steer, accel) and its intent;
@@ -110,6 +116,7 @@ public:
   // wheelbase (m), max_steer (rad), max_accel, max_decel (m/s^2), max_speed (m/s), and its wading
   // (pycvc.wading_desc.as_dict's form: enabled, fording_depth (m), ...).
   PyObject *list() const {
+    const auto held = hold();
     PyObject *out = PyList_New(0);
     if (!out)
       return nullptr;
@@ -181,6 +188,7 @@ public:
   unsigned long long spawn(const std::string &archetype, const std::string &name = "",
                            const std::string &controller = "", int team = 0,
                            PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0) {
+    const auto held = hold();
     why_.clear();
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v) {
@@ -219,6 +227,7 @@ public:
   }
   std::string why() const { return why_; }
   bool despawn(unsigned long long id) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     return v && v->despawn(id);
   }
@@ -228,6 +237,7 @@ public:
   bool set_intent(unsigned long long id, PyObject *steer = nullptr, PyObject *accel = nullptr,
                   const std::string &mode = "", double weight = 0.5, PyObject *force = nullptr,
                   bool force_steers = true) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v)
       return false;
@@ -262,10 +272,12 @@ public:
     return v->set_intent(id, in);
   }
   PyObject *intent(unsigned long long id) const {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     return intent_dict(v ? v->intent(id) : cvc::ariadne::entity_intent{});
   }
   bool clear_intent(unsigned long long id) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     return v && v->clear_intent(id);
   }
@@ -278,6 +290,7 @@ public:
   bool set_pose(unsigned long long id, double x, double y, PyObject *z = nullptr,
                 double heading = 0.0, double pitch = 0.0, double roll = 0.0, double speed = 0.0,
                 double steer = 0.0, PyObject *t = nullptr, bool rear_axle = false) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v)
       return false;
@@ -303,6 +316,7 @@ public:
   // leaves the rest at set_pose's defaults), a numpy array or nested sequences. How many it took
   // (a row for an id that is not a `pose` entity, or with a number that is not finite, is left).
   unsigned long long set_poses(PyObject *ids, PyObject *poses, bool rear_axle = false) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v)
       return 0;
@@ -345,6 +359,7 @@ public:
   }
   // The pose last given to entity `id` (a dict as set_pose's arguments), or None.
   PyObject *pose(unsigned long long id) const {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     cvc::ariadne::entity_pose p;
     if (!v || !v->pose(id, p))
@@ -353,6 +368,7 @@ public:
   }
   // How far (m) a pose may be from the last for the entity to move there (farther: at once).
   bool set_pose_jump(double metres) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v)
       return false;
@@ -361,11 +377,13 @@ public:
   }
   // Entity `id`'s goal (world metres), which nav@1 drives to; False for an id that is not one.
   bool set_goal(unsigned long long id, double x, double y) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     return v && v->set_goal(id, x, y);
   }
   // Whether nav@1 draws another goal at each one it reaches (True by default); False holds them.
   bool set_wander(bool wander) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v)
       return false;
@@ -376,6 +394,7 @@ public:
   // uint8 (1 blocked, row 0 at min_y), height (rows, cols) float32, bounds (min_x, min_y, max_x,
   // max_y). None without a world with vehicles, or before it has a grid.
   PyObject *grid() const {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     std::shared_ptr<const cvc::nav::world_grid> g = v ? v->grid() : nullptr;
     if (!g)
@@ -397,6 +416,14 @@ public:
   }
 
 private:
+  // The world held while a call reaches it (OW7h): its holon's thread steps it otherwise. The GIL
+  // goes while it waits, so a frame that holds the world and calls into Python goes on.
+  cvc::ariadne::world_worker::frame_lock hold() const {
+    if (!rt_->running_worker())
+      return {};
+    pycvc::gil_release nogil;
+    return rt_->lock_world();
+  }
   cvc::ariadne::WorldVehicles *vehicles() const {
     cvc::ariadne::SceneWorld *w = rt_->running_world();
     return w ? w->vehicles() : nullptr;
@@ -468,6 +495,9 @@ public:
     app_->exec_async_host();
     owned_ = std::make_unique<cvc::ariadne::AppRuntime>(*app_, prefix_);
     rt_ = owned_.get();
+    // OW7h: its world in a local holon, as a drawn host's is (on this thread until
+    // set_world_thread).
+    rt_->set_world_holon(cvc::ariadne::AppRuntime::world_holon::frame);
   }
   // Over a runtime someone else owns (ari_app_attach): `rt` outlives this AriApp.
   AriApp(std::shared_ptr<cvc::app> app, cvc::ariadne::AppRuntime *rt)
@@ -547,6 +577,37 @@ public:
     std::shared_ptr<const cvc::world::world_geometry> g = w->world_geometry(node);
     return g ? new cvc::world::world_geometry(*g) : nullptr;
   }
+  // OW7h (ARIADNE_WORLDS.md §18.11): the world in its local holon on a thread of its own, stepped
+  // between frames, or (False, the default) on this one in each frame where it was followed.
+  // From the next frame; a build without threads keeps it on this one.
+  void set_world_thread(bool on) {
+    rt_->set_world_holon(on ? cvc::ariadne::AppRuntime::world_holon::thread
+                            : cvc::ariadne::AppRuntime::world_holon::frame);
+  }
+  // Where the world steps: "thread", "frame" (in its holon, on the frame's thread), or "" (in no
+  // holon: no world, none stepped yet, or one no holon takes, followed as before).
+  std::string world_holon() const {
+    cvc::ariadne::world_worker *w = rt_->running_worker();
+    return !w ? std::string() : w->threaded() ? "thread" : "frame";
+  }
+  // The holon's tick (the world's quanta since its start), or -1 with none.
+  long long world_tick() {
+    if (!rt_->running_worker())
+      return -1;
+    cvc::ariadne::world_worker::frame_lock held;
+    {
+      pycvc::gil_release nogil;
+      held = rt_->lock_world();
+    }
+    cvc::ariadne::world_worker *w = rt_->running_worker();
+    return w ? static_cast<long long>(w->local_holon().tick()) : -1;
+  }
+  // Block until the world has run to the host's tick (a holon's thread steps it after each
+  // frame), or `timeout` seconds pass; True when it got there, and at once on the frame's thread.
+  bool wait_world(double timeout = 10.0) {
+    cvc::ariadne::world_worker *w = rt_->running_worker();
+    return !w || !w->threaded() || w->wait_caught_up(timeout);
+  }
   std::string prefix() const { return prefix_; }
   // The running world's entities (pycvc.WorldEntities), over this runtime.
   WorldEntities *entities() { return new WorldEntities(app_, rt_); }
@@ -613,6 +674,7 @@ PYCVC_ARIADNE_NOGIL(pycvc::AriApp::frame)
 PYCVC_ARIADNE_NOGIL(pycvc::AriApp::step)
 PYCVC_ARIADNE_NOGIL(pycvc::AriApp::load)
 PYCVC_ARIADNE_NOGIL(pycvc::AriApp::wait_idle)
+PYCVC_ARIADNE_NOGIL(pycvc::AriApp::wait_world)
 PYCVC_ARIADNE_NOGIL(pycvc::AriApp::~AriApp)
 
 %feature("kwargs") pycvc::make_host_function;
@@ -696,6 +758,10 @@ public:
   bool reload_if_changed();
   void step_world(unsigned long long n = 1);
   bool restart_world();
+  void set_world_thread(bool on);
+  std::string world_holon() const;
+  long long world_tick();
+  bool wait_world(double timeout = 10.0);
   world_grid *grid(const std::string &node, double cell, double half = 0.0);
   cvc::world::world_geometry *world_geometry(const std::string &node);
   std::string prefix() const;

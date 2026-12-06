@@ -561,6 +561,7 @@ public:
   ari::SceneWorld *scene_world() const override {
     return haveScene_ ? realized_.world.get() : nullptr;
   }
+  ari::world_worker *scene_worker() const override { return world_worker_.get(); }
 
   void tick() override {
     if (haveScene_) // declarative stream / volren / volslice service, and the scene clock

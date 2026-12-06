@@ -1,7 +1,8 @@
 #!/bin/bash
 # Shared by the fumpe-patNNN data recipes (recipes/fumpe-pat*/build.sh): fetch one FUMPE case and
-# the ground truth from figshare, check their sha256s, open the RARs with libarchive's bsdtar,
-# convert them with `cvc import`, and stage share/fumpe-patNNN/ (ct.rawiv, mask.rawiv, ct.json,
+# the ground truth from figshare, check their sha256s, open the RARs with `cmake -E tar` (CMake's
+# bundled libarchive reads RAR; cmake comes from cvcpkg, as cvc-cli does), convert them with
+# `cvc import`, and stage share/fumpe-patNNN/ (ct.rawiv, mask.rawiv, ct.json,
 # PROVENANCE.md). A build.sh sets CASE, FILE_ID, SHA256 and SLICES, then sources this.
 #
 # Research use only, not for clinical use: PROVENANCE.md says so, with the citation and CC BY 4.0.
@@ -25,8 +26,8 @@ fetch() { # fetch URL FILE SHA256
 fetch "https://ndownloader.figshare.com/files/$FILE_ID" "$work/PAT$CASE.rar" "$SHA256"
 fetch "https://ndownloader.figshare.com/files/$GT_ID" "$work/GroundTruth.rar" "$GT_SHA256"
 
-command -v bsdtar >/dev/null || { echo "$name: needs libarchive's bsdtar (RAR), not found" >&2; exit 1; }
-(cd "$work" && bsdtar -xf "PAT$CASE.rar" && bsdtar -xf GroundTruth.rar "label-edited/PAT$CASE.mat")
+command -v cmake >/dev/null || { echo "$name: needs cmake (its libarchive opens RAR), not found" >&2; exit 1; }
+(cd "$work" && cmake -E tar xf "PAT$CASE.rar" && cmake -E tar xf GroundTruth.rar "label-edited/PAT$CASE.mat")
 
 cvc import "$work/PAT$CASE" -o "$dst/ct.rawiv" --voxels stored
 cvc import "$work/label-edited/PAT$CASE.mat" --variable Mask --like "$work/PAT$CASE" -o "$dst/mask.rawiv"

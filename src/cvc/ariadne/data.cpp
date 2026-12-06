@@ -1621,13 +1621,22 @@ struct PickedRead : std::enable_shared_from_this<PickedRead> {
 };
 #endif
 
-// An app's one store, made on first use and held by the app: it goes with the app's slots (once
-// the app's pools have stopped), and stops writing as soon as the app's state tree goes, so its
-// loads can never write into an app that has died.
+// An app's one store, made on first use and held by the app. It stops first thing in ~app
+// (app_stop), before any of the app goes, and in any case as soon as the app's state tree goes, so
+// its loads never read or write an app that is coming apart.
 struct store_slot {
   static constexpr const char *app_slot = "cvc.ariadne.data-store";
   std::mutex m;
   std::shared_ptr<DataStore> store;
+  void app_stop() {
+    std::shared_ptr<DataStore> s;
+    {
+      std::lock_guard<std::mutex> lock(m);
+      s = store;
+    }
+    if (s)
+      s->shutdown();
+  }
 };
 
 } // namespace
