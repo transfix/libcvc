@@ -115,7 +115,8 @@
  * - **The directory** is written by the scheduler that issues a pid, at execute, fork and restore
  *   (Stage 3: a move moves it; a spawn entry's poster, which drew the pid, writes it), and at reap;
  * a pid is in it from its creation until its reap, so a process made since its group's last publish
- * is found.
+ * is found (Stage M, MC.8: a pid whose family moved away stays, marked, until the host forgets
+ * it).
  * - **Published info** (S2-Q9): each scheduler with a router publishes at the end of every run
  *   loop, whichever driver ran it; the rows are rebuilt when the process table's generation moved
  *   (create, reap, status, priority, floor) or a process's lock holds differ from its row's
@@ -328,15 +329,25 @@ struct route_entry {
 };
 } // namespace detail
 
-/// One pid's directory entry: its group and owner (td 4.5).
+/// Stage M (MC.8): where a process that left the app went: the host's name for the place (SH17f's
+/// sandbox process) and its pid there.
+struct moved_away_to {
+  std::string place;
+  int pid = -1;
+};
+
+/// One pid's directory entry: its group and owner (td 4.5). Stage M (MC.8): or, for a process
+/// whose family moved to another host, where it went (`moved`, with no group).
 struct directory_entry {
   int pid = -1;
   group_ref group;
   std::string owner;
+  std::optional<moved_away_to> moved;
 };
 
 /// The pid directory (td 4.5, S2-Q8): the group each process of the app is in, from its creation
-/// until its reap, with its owner. 64 shards, each a mutex and a map. Any thread.
+/// until its reap, with its owner; Stage M (MC.8): or where a process that left the app went, until
+/// the host forgets it. 64 shards, each a mutex and a map. Any thread.
 class exec_directory {
 public:
   exec_directory();
@@ -347,12 +358,23 @@ public:
   /// The scheduler that issued `pid` (execute, fork, restore; Stage 3: move). Replaces an entry
   /// for the same pid (a debug build asserts there is none).
   void add(int pid, const group_ref &group, const std::string &owner);
-  /// At reap. Nothing for an unknown pid.
+  /// At reap. Nothing for an unknown pid, nor for one that moved away (forget_moved_away).
   void remove(int pid) noexcept;
   /// Stage 3 (S3-Q7): a moved process's entry now names `to`, its owner kept. Called inside the
   /// target's post_process (under its ingress mutex); the entry must exist and name the source (a
   /// debug build asserts it exists).
   void move(int pid, const group_ref &to);
+  /// Stage M (MC.8): `pid`'s process left the app with its family for `place`, where it is
+  /// `new_pid` (td 4.20: "moved to <place>, pid <n>"). Its entry keeps its owner, names no group
+  /// from now on, and stays, its reap here included, until forget_moved_away. False (nothing done)
+  /// when the directory has no entry for `pid`: call it before the copy here is reaped.
+  bool move_away(int pid, const std::string &place, int new_pid);
+  /// Stage M (MC.8): drop a moved-away entry, once the host knows its family ended there. Nothing
+  /// for an entry that did not move away.
+  void forget_moved_away(int pid) noexcept;
+  /// Stage M (MC.8): drop every entry that moved away to `place` (its family ended there, or the
+  /// place itself did: a sandbox process that crashed). Returns how many.
+  std::size_t forget_moved_away_to(const std::string &place) noexcept;
   std::optional<directory_entry> find(int pid) const;
   /// The groups with a process of `owner` (each once, by group id): pool.kill_owner's targets.
   std::vector<group_ref> groups_of(const std::string &owner) const;
@@ -416,6 +438,25 @@ public:
   /// any exists.
   void note_remote_waiters(int delta) noexcept;
 
+  /// Stage M (MC.8): what a control for a moved-away pid (exec_directory::move_away) is handed to:
+  /// the host's way to the place it went (SH17 4.4: the shell's pipe to the sandbox process). It
+  /// returns whether it took the command. Called on the thread that applies the control (a
+  /// program's (kill pid) through control_as, a posted command, exec_router::post_control), with no
+  /// lock held, on several threads at once, and possibly once more on another thread after
+  /// set_moved_away_forwarder(nullptr) returns there; it must not block for long, post to the
+  /// calling scheduler, or call the command's done (its caller does). Only a kill, pause, resume,
+  /// signal or set_priority reaches it: a query (its function runs here), a move or a kill_owner
+  /// for a moved-away pid is refused. Unset: refused.
+  using moved_away_forwarder = std::function<bool(const directory_entry &, const control_cmd &)>;
+  void set_moved_away_forwarder(moved_away_forwarder f);
+  /// The forwarder's answer for `entry` (which moved away), or false with none set or for a kind
+  /// it doesn't take (a query, a move, a kill_owner).
+  bool forward_moved_away(const directory_entry &entry, const control_cmd &cmd) const;
+  /// Stage M (MC.8): where `pid`'s process went, if its family moved away
+  /// (exec_directory::move_away): the place and its pid there, for a host's (ps) and (inspect)
+  /// rows. nullopt for any other pid.
+  std::optional<moved_away_to> moved_away(int pid) const;
+
   exec_directory &directory() noexcept { return directory_; }
   const exec_directory &directory() const noexcept { return directory_; }
   cvc::app *app() const noexcept { return app_; }
@@ -426,7 +467,9 @@ public:
   /// group 0's post_message while the router is off. False when the home refused it (its cap).
   bool post_message(const std::string &key, const value_t &value);
   /// Post `cmd` to the group the directory has `pid` in: true when it took it (its done is then
-  /// called once, there); false for a pid not in the directory or a closed group (done not called).
+  /// called once, there; for a pid that moved away, by the forwarder's taking it, here on the
+  /// calling thread, before this returns); false for a pid not in the directory, a closed group or
+  /// a moved-away pid the forwarder didn't take (done not called).
   bool post_control(int pid, control_cmd cmd);
   /// `pid`'s row as its group last published it; nullopt for a pid not in the directory or not
   /// published since its creation.
@@ -457,6 +500,8 @@ private:
   // Stage 3 (exec_control.cpp): owner gates (weak, pruned as they expire) and spawn sets by owner,
   // under stage3_mu_, a leaf.
   mutable std::mutex stage3_mu_;
+  // Stage M (MC.8): set_moved_away_forwarder's, under stage3_mu_ (copied out before it is called).
+  std::shared_ptr<const moved_away_forwarder> moved_away_;
   std::unordered_map<std::string, std::weak_ptr<detail::owner_gate>> gates_;
   std::unordered_map<std::string, std::shared_ptr<detail::spawn_targets>> spawn_targets_;
 };

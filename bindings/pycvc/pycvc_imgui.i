@@ -69,6 +69,7 @@
 // precede the %include.
 %rename(imgui_begin) cvc::gl::ui::Begin;
 %rename(imgui_end) cvc::gl::ui::End;
+%rename(imgui_drag_window_anywhere) cvc::gl::ui::DragWindowAnywhere;
 %rename(imgui_same_line) cvc::gl::ui::SameLine;
 %rename(imgui_separator) cvc::gl::ui::Separator;
 %rename(imgui_spacing) cvc::gl::ui::Spacing;

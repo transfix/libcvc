@@ -507,6 +507,12 @@ void ScenePanel(SceneGraph &sg, bool *open, bool ownWindow) {
 bool Begin(const char *name) { return ImGui::Begin(name); }
 bool Begin(const char *name, bool *p_open) { return ImGui::Begin(name, p_open); }
 void End() { ImGui::End(); }
+void DragWindowAnywhere() {
+  // ImGui keeps this per window (internal, 1.92.9): Begin resets it from
+  // io.ConfigWindowsMoveFromTitleBarOnly each frame, and a child window takes its parent's.
+  if (ImGuiWindow *w = ImGui::GetCurrentWindowRead())
+    w->BgClickFlags |= ImGuiWindowBgClickFlags_Move;
+}
 void SameLine(double offsetX, double spacing) {
   ImGui::SameLine(static_cast<float>(offsetX), static_cast<float>(spacing));
 }
@@ -593,6 +599,7 @@ void CameraMenuItems(CameraController &, double, double) {}
 bool Begin(const char *) { return false; }
 bool Begin(const char *, bool *) { return false; }
 void End() {}
+void DragWindowAnywhere() {}
 void SameLine(double, double) {}
 void Separator() {}
 void Spacing() {}

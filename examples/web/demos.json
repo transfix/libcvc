@@ -19,6 +19,7 @@
     "skeleton_lab_ari",
     "molecule_view_ari",
     "tight_cocone_lab_ari",
+    "protein_features_lab_ari",
     "contour_tiler_ari",
     "fem_gallery_ari",
     "viewer_grid_ari",
@@ -296,6 +297,15 @@
       "blurb":
           "VolumeRover's Tight Cocone, ported to libcvc, as a component over data the app holds: the app makes a point set (the embedded Stanford bunny's 8,000 vertices), and the tight_cocone window runs Dey and Goswami's Tight Cocone on it a slice at a time on the page's scheduler, so the page keeps drawing while it works. The exact Delaunay triangulation of the points is peeled from outside in, and the facets between the inside and the outside become a closed surface, which goes back into the dataset beside the points and is drawn. Change the cocone and flatness angles and run it again; Robust Cocone first leaves out the points off a smooth surface, for a noisy scan. View > Input shows the mesh the points came from.",
       "thumb": "img/tight_cocone_lab_ari.jpg"
+    },
+    "protein_features_lab_ari": {
+      "app": "arigl",
+      "doc": "protein_features_lab",
+      "title": "protein features lab",
+      "desc": "a protein's tunnels, pockets, helices and sheets, found from its surface",
+      "blurb":
+          "VolumeRover's and TexMol's PocketTunnel and SecondaryStructures, ported to libcvc, as two components over data the app holds: the app makes the surface of PDB entry 1GRL, a GroEL subunit, by blurring its atoms into a low-resolution map and taking its isosurface, and both windows run on it a slice at a time on the page's scheduler. PocketTunnel triangulates the surface's points and follows the distance function's flow outside it: a tunnel (yellow, its mouths red) runs through the protein, a pocket (green, its mouth purple) is open on one side. SecondaryStructures takes the surface's medial axis: rods a helix's width get axes, the magenta cylinders, and plates a sheet's thickness are the sheets; most of the axes run along helices the PDB file lists. Change the counts and widths, then Run again, or Select to choose again from the skeleton already found. The View menu shows or hides each part.",
+      "thumb": "img/protein_features_lab_ari.jpg"
     },
     "contour_tiler_ari": {
       "app": "arigl",

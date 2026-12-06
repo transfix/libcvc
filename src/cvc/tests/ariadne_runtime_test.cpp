@@ -20,23 +20,28 @@
 #include <cvc/ariadne/app_runtime.h> // AppRuntime: host menus, the scene between documents
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/bind.h>              // OW7g: read_or, write
 #include <cvc/ariadne/data.h>              // data_status: the shell's catalog
+#include <cvc/ariadne/holon.h>             // OW7g: a mounted world's holon's tick
 #include <cvc/ariadne/loader.h>            // §12 end-to-end load: mount through the real Runtime
 #include <cvc/ariadne/net_host.h>          // enable_net: the host's allowlist and credentials
 #include <cvc/ariadne/net_intrinsics.h>    // §13.8 async (http-get-async) intrinsic test
 #include <cvc/ariadne/principal.h>         // ARIADNE_SHELL.md SH11: what a mount runs as
 #include <cvc/ariadne/rich_text.h>         // §5.20 layout_rich_text
+#include <cvc/ariadne/scene_world.h>       // OW7g: a mounted world's vehicles, in its holon
 #include <cvc/ariadne/stream/stream.h>     // AR-3b: a producer thread's post on a document's stream
 #include <cvc/ariadne/stream_intrinsics.h> // Phase-2 PR6 (stream-open/stream-info/stream-close)
 #include <cvc/ariadne/uri.h>               // §13.8 (fetch uri): register a custom scheme handler
 #include <cvc/ariadne/uri_http_cache.h>    // the app's HTTP cache: the http_cache window's Clear
 #include <cvc/ariadne/widget.h>
+#include <cvc/ariadne/world_vehicles.h> // OW7g: entity_info
 #include <cvc/core/app.h>
 #include <cvc/core/async_task.h>    // launch_pool_task generalization test
 #include <cvc/core/exec_pool.h>     // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
 #include <cvc/core/notify.h>        // §5.24 the notification feed and the tray's bell
 #include <cvc/core/scene_clocks.h>  // SH3: a mounted scene's own clock
 #include <cvc/core/server_clock.h>  // §5.22 the relay's time in the clock's tooltip
+#include <cvc/core/sim_tick.h>      // OW7g: kSimTickQuanta, a tick's quanta
 #include <cvc/core/thread_pool.h>   // item 2: full type for app.computePool().parallel_for
 #include <cvc/image/image.h>        // SH10: the icons a menu item draws
 #include <cvc/image/image_encode.h> // ... written as PNG files
@@ -130,6 +135,10 @@ struct MockBackend : Backend {
   void next_window_resizable(bool r) override {
     if (!r)
       rec("not_resizable"); // only when off: the default leaves the log as it was
+  }
+  void next_window_drag_anywhere(bool a) override {
+    if (a)
+      rec("drag_anywhere"); // only when on: the default leaves the log as it was
   }
   std::vector<std::string> grid_ids; // the id the core gave each begin_grid, in walk order
   bool begin_grid(const Layout &L, const char *id) override {
@@ -7689,6 +7698,24 @@ TEST(AriadneRuntime, ANonResizableWindowTellsTheBackend) {
   EXPECT_EQ(std::count(mb.log.begin(), mb.log.end(), "not_resizable"), 1) << "Free is resizable";
 }
 
+// §5.9 `drag_anywhere: true` reaches the backend right before that window's begin_window, and only
+// that window's: the others move by their title bar.
+TEST(AriadneRuntime, ADragAnywhereWindowTellsTheBackend) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  Widget loose = window_with_id("Loose", "l", false);
+  loose.drag_anywhere = true;
+  rt.set_root(group({window_with_id("Titled", "t", false), loose}));
+  rt.render();
+  const std::ptrdiff_t at = log_index(mb, "begin_window:Loose");
+  ASSERT_GE(at, 1);
+  EXPECT_EQ(mb.log[static_cast<std::size_t>(at - 1)], "drag_anywhere");
+  EXPECT_EQ(std::count(mb.log.begin(), mb.log.end(), "drag_anywhere"), 1)
+      << "Titled moves by its title bar";
+}
+
 // §5.9: a window that becomes maximized, by its button or by a document writing its
 // tree.<id>.maximized, comes to the front the frame it is first drawn maximized, and only then.
 TEST(AriadneRuntime, AWindowComesToTheFrontWhenItIsMaximized) {
@@ -8701,6 +8728,42 @@ TEST(AriadneRuntime, ARepeatedLoadedDocumentIsAnApplicationPerInstance) {
   EXPECT_FALSE(mb.saw("begin_menu:Camera 2")) << mb.dump();
   EXPECT_EQ(mb.times("begin_window:FE(closable)"), 1) << "instance 2's window went";
   EXPECT_FALSE(mb.toggle_shown["Camera 2"]);
+}
+
+// §5.25, transfix/libcvc#1683's comment: a repeated mount's windows are in the Windows menu, each
+// after its instance's application name, so one behind a maximized window can be brought back
+// (nicotina's client per site, mounted by sublevels' hub). Picking one opens it and raises it in
+// its instance's scope; a quit instance's windows are not listed.
+TEST(AriadneRuntime, WindowsMenuListsARepeatedMountsWindowsPerInstance) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  Widget m = fe_lab_mount();
+  m.repeat = "(int 2)";
+  m.scope = "includes.cam";
+  m.app_name = "Camera";
+  rt.set_root(group({menubar({menu("File", {})}), m}));
+  rt.render();
+  ASSERT_TRUE(mb.saw("toggle:Camera 1: FE")) << mb.dump();
+  ASSERT_TRUE(mb.saw("toggle:Camera 2: FE")) << mb.dump();
+  cvc::state &st = cvc::state::instance(app);
+  st("ui.demo.includes.cam.1.tree.fe.open").value(std::string("0"));
+  mb.click_toggle = "Camera 2: FE";
+  mb.log.clear();
+  rt.render();
+  mb.click_toggle.clear();
+  EXPECT_EQ(sval(app, "ui.demo.includes.cam.1.tree.fe.open"), "1");
+  EXPECT_EQ(sval(app, "ui.demo.includes.cam.0.tree.fe.raise"), "") << "only the one picked";
+  mb.pick = "Quit Camera 2";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("toggle:Camera 1: FE")) << mb.dump();
+  EXPECT_FALSE(mb.saw("toggle:Camera 2: FE")) << "a quit instance's windows go with it\n"
+                                              << mb.dump();
 }
 
 // §5.25 a mount's name: names its application, worked out each frame in the loader's scope: one
@@ -15437,6 +15500,130 @@ root:
   fs::remove_all(dir);
 }
 
+// OW7g (ARIADNE_WORLDS.md §18.11): a mounted document's world that a headless runtime runs (no
+// adapter draws it) goes in a local holon of its own in the runtime's mode (set_world_holon), on
+// its own clock at its sub-prefix: stepped in drain() where follow() was, or on a thread of its own
+// between drains. The same vehicles as the plain follow, bit for bit, and the same keys at its
+// sub-prefix, stepped through its clock's own step key; the host's document has no world of its
+// own.
+TEST(AriadneMounts, AHeadlessRuntimeStepsAMountedWorldInAHolonOfItsOwn) {
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  if (kUnderTsan)
+    GTEST_SKIP() << "Jolt's job threads are not instrumented for TSan (see kUnderTsan)";
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_world_holon";
+  fs::remove_all(dir);
+  write_doc(dir, "fleet.ari", R"(meta: { name: Fleet, min_libcvc: "0.0.0" }
+world:
+  vehicles:
+    archetypes:
+      humvee: { vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { fleet: kin, archetype: humvee, plant: kinematic, count: 12, spawn: opposed, seed: 3,
+          rally: { count: 4 }, policy: builtin, keys: all }
+      - { fleet: rig, archetype: humvee, plant: jolt, count: 3, seed: 5, policy: builtin,
+          keys: summary }
+scene:
+  clock: { paused: true }
+  physics: {}
+  world: { source: square, cell: 4 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [400, 400, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)");
+  write_doc(dir, "host.ari", R"(meta: { name: Host, min_libcvc: "0.0.0" }
+root:
+  - window: Main
+  - load: fleet.ari
+    as: fleet
+)");
+  const std::string sub = "ui.includes.fleet";
+  using wh = AppRuntime::world_holon;
+  struct result {
+    std::vector<entity_info> ents;
+    std::string x;
+    std::uint64_t steps = 0;
+  };
+  const auto go = [&](wh m) {
+    result r;
+    cvc::app app;
+    AppRuntime art(app, "ui"); // no scene adapter: its world runs undrawn
+    TrayBackend be;
+    art.set_backend(be);
+    art.set_world_holon(m);
+    art.load((dir / "host.ari").string());
+    SceneWorld *w = nullptr;
+    for (int i = 0; i < 100 && !(w = art.mount_world(sub)); ++i) {
+      art.runtime().render();
+      art.drain(); // the mount opens, its world anchors on its clock and its holon is made
+    }
+    if (!w || !w->vehicles()) {
+      ADD_FAILURE() << "no mounted world";
+      return r;
+    }
+    EXPECT_EQ(art.scene_world(), nullptr) << "the host's document has none of its own";
+    EXPECT_EQ(art.running_worker(), nullptr);
+    world_worker *ww = art.mount_worker(sub);
+    EXPECT_EQ(ww != nullptr, m != wh::none);
+    if (ww) {
+      EXPECT_EQ(ww->threaded(), m == wh::thread && world_worker::available());
+      EXPECT_TRUE(w->deferred());
+    }
+    const std::string key =
+        sub + ".entities." + std::to_string(w->vehicles()->entities().at(0).id) + ".x";
+    for (int i = 0; i < 20; ++i) {
+      write<long long>(app, sub + ".sim.step",
+                       read_or<long long>(app, sub + ".sim.step", 0) +
+                           static_cast<long long>(cvc::kSimTickQuanta));
+      art.runtime().render();
+      art.drain();
+      if (ww && ww->threaded())
+        EXPECT_TRUE(ww->wait_caught_up(60.0)) << ww->error();
+    }
+    art.drain(); // what a holon's thread ran is published by the next drain
+    r.x = read_or<std::string>(app, key, "");
+    {
+      const world_worker::frame_lock held = ww ? ww->lock() : world_worker::frame_lock{};
+      r.ents = w->vehicles()->entities();
+      if (ww) {
+        EXPECT_EQ(ww->error(), "");
+        r.steps = ww->steps();
+        EXPECT_EQ(ww->local_holon().tick(), cvc::scene_clock(app, sub).tick());
+      }
+    }
+    if (ww) {
+      art.set_world_holon(wh::none); // its holon goes; its world back on the drain
+      EXPECT_EQ(art.mount_worker(sub), nullptr);
+      EXPECT_FALSE(w->deferred());
+    }
+    return r;
+  };
+  const result plain = go(wh::none);
+  ASSERT_EQ(plain.ents.size(), 15u);
+  EXPECT_NE(plain.x, "");
+  std::vector<std::pair<const char *, wh>> holons = {{"frame", wh::frame}};
+  if (world_worker::available())
+    holons.push_back({"thread", wh::thread});
+  for (const auto &[name, m] : holons) {
+    const result got = go(m);
+    ASSERT_EQ(got.ents.size(), plain.ents.size()) << name;
+    for (std::size_t i = 0; i < plain.ents.size(); ++i) {
+      const entity_info &a = plain.ents[i], &b = got.ents[i];
+      EXPECT_EQ(a.id, b.id) << name;
+      EXPECT_EQ(a.x, b.x) << name << " " << a.id; // bit for bit
+      EXPECT_EQ(a.y, b.y) << name << " " << a.id;
+      EXPECT_EQ(a.yaw, b.yaw) << name << " " << a.id;
+      EXPECT_EQ(a.speed, b.speed) << name << " " << a.id;
+    }
+    EXPECT_EQ(got.x, plain.x) << name;
+    EXPECT_EQ(got.steps, 20u * cvc::kSimTickQuanta) << name;
+  }
+  fs::remove_all(dir);
+}
+
 // A load: under repeat: (ARIADNE_SHELL.md 4.3): each instance's scene is a mount of its own at its
 // instance's scope, realized as the instance appears and taken down as it goes; its scene window,
 // in that instance's tree, shows once its scene is drawn.
@@ -16324,14 +16511,17 @@ root:
 )";
 
 // The S3d shell at `prefix`, with a local entry `loc` (its catalog flag) and a sandboxed one `sbx`
-// (a file of the test's directory: file:<dir>) open.
+// (a file of the test's directory: file:<dir>) open. Its directory is named for the case and for
+// this run: the threads_auto CTest entry runs the binary beside each case's own entry.
 struct S3dShell {
   fs::path dir;
   cvc::app &app;
   MockBackend be;
   AppRuntime art;
   S3dShell(cvc::app &a, const std::string &prefix, const std::string &name)
-      : dir(fs::temp_directory_path() / ("ariadne_s3d_" + name)), app(a), art(a, prefix) {
+      : dir(fs::temp_directory_path() /
+            ("ariadne_s3d_" + name + "_" + cvc::net::oidc::random_token(6))),
+        app(a), art(a, prefix) {
     fs::remove_all(dir);
     const fs::path shell = write_doc(dir, "shell.ari", kS3dShell);
     const fs::path quiet = write_doc(dir, "quiet.ari", kS3dQuiet);
@@ -17426,4 +17616,1442 @@ TEST(AriadneIsolatedDocs, PA14_AProxiedCallInsideACallersBodyRunsInline) {
     on_caller += where->all_on(frame_thread) ? 1 : 0;
   }
   EXPECT_EQ(on_caller, 1) << "the frame's caller never pumped the action group";
+}
+
+// ---- Kind::Table's selection, Kind::Tree (SDK-7) ------------------------------------------------
+
+namespace {
+// A backend for selectable rows and trees, whose menus open as MenuBackend's do. Each
+// begin_table_row is logged "row:<i>" (":sel" when drawn selected) and end_table_row "row_end";
+// `row_events` holds what the user does to a row on the next walk that draws it (taken once).
+// tree() logs "tree:<id>", keeps the view it was handed, and returns `tree_event` once.
+struct SelectBackend : MenuBackend {
+  std::map<int, TableRowEvent> row_events;
+  std::map<int, TableRowOptions> row_opts; // what each row was drawn with, last walk
+  TableRowEvent begin_table_row(const char *, int row, const TableRowOptions &o) override {
+    rec("row:" + std::to_string(row) + (o.selected ? ":sel" : ""));
+    row_opts[row] = o;
+    const auto it = row_events.find(row);
+    if (it == row_events.end())
+      return {};
+    const TableRowEvent e = it->second;
+    row_events.erase(it);
+    return e;
+  }
+  void end_table_row() override { rec("row_end"); }
+  TreeView view;
+  std::optional<TreeEvent> tree_event;
+  TreeEvent tree(const char *, const char *id, const TreeView &v) override {
+    rec(std::string("tree:") + id);
+    view = v;
+    const TreeEvent e = tree_event.value_or(TreeEvent{});
+    tree_event.reset();
+    return e;
+  }
+  // The nodes shown, each "<depth>:<id>", then "+" a closed branch, "-" an open one, "*" selected.
+  std::vector<std::string> nodes() const {
+    std::vector<std::string> out;
+    for (const TreeNodeView &n : view.nodes)
+      out.push_back(std::to_string(n.depth) + ":" + n.id + (n.branch ? (n.open ? "-" : "+") : "") +
+                    (n.selected ? "*" : ""));
+    return out;
+  }
+  int index_of(const std::string &id) const {
+    for (std::size_t i = 0; i < view.nodes.size(); ++i)
+      if (view.nodes[i].id == id)
+        return static_cast<int>(i);
+    return -1;
+  }
+};
+
+// sample_table's columns over `rows` rows, its rows selected as `mode`.
+Widget select_table(SelectMode mode, std::string rows = "3", std::string row_key = std::string()) {
+  Widget t = sample_table(std::move(rows));
+  auto spec = std::make_shared<TableSpec>(*t.table);
+  spec->select.mode = mode;
+  spec->row_key = std::move(row_key);
+  t.table = std::move(spec);
+  return t;
+}
+RowSelect &select_of(Widget &t) { return const_cast<TableSpec &>(*t.table).select; }
+TableRowEvent row_click(bool ctrl = false, bool shift = false) {
+  TableRowEvent e;
+  e.clicked = true;
+  e.ctrl = ctrl;
+  e.shift = shift;
+  return e;
+}
+void put(cvc::app &app, const std::string &path, const std::string &v) {
+  cvc::state::instance(app)(path).value(v);
+}
+// A program that keeps the event's `row` and `key` (a table's) at <tag>.row and <tag>.key.
+std::string keep_row(const std::string &tag) {
+  return "(begin (state-set \"" + tag + ".row\" (get-attr event \"row\")) (state-set \"" + tag +
+         ".key\" (get-attr event \"key\")))";
+}
+// ... and a tree node's `key`, `path`, `name` and `depth`.
+std::string keep_node(const std::string &tag) {
+  std::string p = "(begin";
+  for (const char *f : {"key", "path", "name", "depth"})
+    p += std::string(" (state-set \"") + tag + "." + f + "\" (get-attr event \"" + f + "\"))";
+  return p + ")";
+}
+
+// data: two branches and a leaf at the top; volumes holds two volumes, each with a child.
+void seed_tree_data(cvc::app &app) {
+  put(app, "ui.data.meshes.skull.verts", "100");
+  put(app, "ui.data.notes", "hi");
+  put(app, "ui.data.volumes.bunny.dims", "64");
+  put(app, "ui.data.volumes.head.dims", "128");
+}
+Widget data_tree(SelectMode mode = SelectMode::Single) { return tree("tr", "data", mode); }
+TreeSpec &tree_of(Widget &w) { return const_cast<TreeSpec &>(*w.tree); }
+} // namespace
+
+// A table without select:, on_activate: or a menu draws its rows as before: no row brackets.
+TEST(AriadneTableSelect, RowsThatDoNotSelectDrawAsBefore) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  rt.set_root(group({sample_table()}));
+  rt.render();
+  EXPECT_FALSE(be.saw_prefix("row:"));
+  EXPECT_FALSE(be.saw("row_end"));
+}
+
+// begin_table_row comes in the row's first cell, before its widgets; end_table_row after its last
+// cell's, before the next row's first cell.
+TEST(AriadneTableSelect, EachRowIsBracketedInsideItsCells) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  rt.set_root(group({select_table(SelectMode::Single, "2")}));
+  rt.render();
+  EXPECT_EQ(be.times("row_end"), 2) << ::testing::PrintToString(be.log);
+  const std::ptrdiff_t r0 = log_at(be, "row:0"), open0 = log_at(be, "text_line:open0"),
+                       size0 = log_at(be, "text_line:size0"), r1 = log_at(be, "row:1"),
+                       open1 = log_at(be, "text_line:open1");
+  ASSERT_GE(r0, 1);
+  EXPECT_EQ(be.log[static_cast<std::size_t>(r0 - 1)], "next_cell") << "in the row's first cell";
+  EXPECT_LT(r0, open0);
+  EXPECT_LT(size0, r1);
+  EXPECT_LT(r1, open1);
+  const auto end0 = std::find(be.log.begin() + size0, be.log.end(), "row_end") - be.log.begin();
+  EXPECT_LT(end0, r1) << "the row ends before the next one begins";
+  EXPECT_FALSE(be.row_opts[0].selected);
+  EXPECT_TRUE(be.row_opts[0].select);
+  EXPECT_FALSE(be.row_opts[0].multi);
+  EXPECT_EQ(be.row_opts[0].rows, 2);
+}
+
+// A click selects the row (its index without row_key:), writes tree.<id>.selected, then runs
+// on_select: with the row; never on load. The next walk draws it selected.
+TEST(AriadneTableSelect, AClickSelectsTheRowAndRunsOnSelect) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  Widget t = select_table(SelectMode::Single);
+  select_of(t).on_select = keep_row("got");
+  rt.set_root(group({t}));
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.got.row"), "") << "not on load";
+  be.row_events[1] = row_click();
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "1");
+  EXPECT_EQ(state_value(app, "ui.got.row"), "1");
+  EXPECT_EQ(state_value(app, "ui.got.key"), "1");
+  be.log.clear();
+  rt.render();
+  EXPECT_TRUE(be.saw("row:1:sel")) << ::testing::PrintToString(be.log);
+  EXPECT_TRUE(be.saw("row:0"));
+  EXPECT_TRUE(be.saw("row:2"));
+}
+
+// row_key: names the rows in the selection (a cell's bind, {i} the row), and selection: is where it
+// is kept; a write there from anywhere is what the rows show, and runs no on_select:.
+TEST(AriadneTableSelect, RowKeyNamesTheRowsAndSelectionKeepsThem) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  put(app, "ui.items.0.name", "head");
+  put(app, "ui.items.1.name", "bunny");
+  put(app, "ui.items.2.name", "skull");
+  Widget t = select_table(SelectMode::Single, "3", "items.{i}.name");
+  select_of(t).selection = "app.current";
+  select_of(t).on_select = keep_row("got");
+  rt.set_root(group({t}));
+  be.row_events[2] = row_click();
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.app.current"), "skull");
+  EXPECT_EQ(state_value(app, "ui.got.key"), "skull");
+  EXPECT_EQ(state_value(app, "ui.got.row"), "2");
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "") << "selection: replaces tree.<id>.selected";
+  put(app, "ui.got.key", "");
+  put(app, "ui.app.current", "head");
+  be.log.clear();
+  rt.render();
+  rt.drain();
+  EXPECT_TRUE(be.saw("row:0:sel"));
+  EXPECT_TRUE(be.saw("row:2"));
+  EXPECT_EQ(state_value(app, "ui.got.key"), "") << "a write from elsewhere runs no on_select:";
+}
+
+// multi: a click takes the row alone, Ctrl toggles one, Shift takes the rows from the last row
+// clicked, Ctrl+Shift adds them; the selection is the keys, one a line.
+TEST(AriadneTableSelect, MultiCtrlTogglesAndShiftTakesARange) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  rt.set_root(group({select_table(SelectMode::Multi, "4")}));
+  const auto click = [&](int row, bool ctrl, bool shift) {
+    be.row_events[row] = row_click(ctrl, shift);
+    rt.render();
+    return state_value(app, "ui.tree.t.selected");
+  };
+  EXPECT_EQ(click(1, false, false), "1");
+  EXPECT_EQ(click(3, false, true), "1\n2\n3") << "shift: from the last row clicked";
+  EXPECT_EQ(click(2, true, false), "1\n3") << "ctrl: toggles one";
+  EXPECT_EQ(click(0, true, true), "1\n3\n0\n2") << "ctrl+shift: the range added";
+  EXPECT_EQ(click(2, false, false), "2") << "a plain click: the row alone";
+  be.log.clear();
+  put(app, "ui.tree.t.selected", "0\n3");
+  rt.render();
+  EXPECT_TRUE(be.saw("row:0:sel"));
+  EXPECT_TRUE(be.saw("row:1"));
+  EXPECT_TRUE(be.saw("row:3:sel"));
+  EXPECT_TRUE(be.row_opts[0].multi);
+}
+
+// single: a click takes the row; Ctrl on the selected row clears the selection.
+TEST(AriadneTableSelect, SingleCtrlOnTheSelectedRowClearsIt) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  rt.set_root(group({select_table(SelectMode::Single)}));
+  be.row_events[0] = row_click();
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "0");
+  be.row_events[2] = row_click(true, true);
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "2") << "single: one row, whatever is held";
+  be.row_events[2] = row_click(true, false);
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "");
+}
+
+// The arrow keys' step selects the row the focus moved to, and stops at the ends.
+TEST(AriadneTableSelect, AStepSelectsTheNextRow) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  Widget t = select_table(SelectMode::Single);
+  select_of(t).on_select = keep_row("got");
+  rt.set_root(group({t}));
+  TableRowEvent down;
+  down.step = 1;
+  be.row_events[0] = down;
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "1");
+  EXPECT_EQ(state_value(app, "ui.got.row"), "1") << "on_select: gets the row it went to";
+  be.row_events[2] = down;
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "2") << "past the last row: the last";
+}
+
+// A double-click (or Enter) runs on_activate: with its row; with select: none the rows are still
+// bracketed, drawn as not selecting, and a click selects nothing.
+TEST(AriadneTableSelect, ADoubleClickRunsOnActivate) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  Widget t = select_table(SelectMode::Off);
+  select_of(t).on_activate = keep_row("act");
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_TRUE(be.saw("row:0"));
+  EXPECT_FALSE(be.row_opts[0].select);
+  be.row_events[1] = row_click();
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "") << "select: none: a click selects nothing";
+  TableRowEvent dbl;
+  dbl.activated = true;
+  be.row_events[2] = dbl;
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.act.row"), "2");
+  EXPECT_EQ(state_value(app, "ui.act.key"), "2");
+}
+
+// A table's context_menu: is over the whole table (its area around the grid); asked for on a row,
+// it selects that row first, and its items get the row in `event` (on: table).
+TEST(AriadneTableSelect, ARowsMenuActsOnItsRowAndSelectsIt) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  put(app, "ui.items.0.name", "head");
+  put(app, "ui.items.1.name", "bunny");
+  put(app, "ui.items.2.name", "skull");
+  Widget t = select_table(SelectMode::Multi, "3", "items.{i}.name");
+  t = with_context_menu(t,
+                        {menu_action("Close", "(begin (state-set \"on\" (get-attr event \"on\"))"
+                                              " (state-set \"row\" (get-attr event \"row\"))"
+                                              " (state-set \"key\" (get-attr event \"key\")))")});
+  rt.set_root(group({window("W", {t})}));
+  rt.render();
+  EXPECT_EQ(be.areas, 0) << "its area is balanced";
+  EXPECT_TRUE(be.saw("ctx_area:ctx:t:item"));
+  EXPECT_LT(log_at(be, "ctx_area:ctx:t:item"), log_at(be, "begin_grid:cols=3"));
+  EXPECT_LT(log_at(be, "end_grid"), log_at(be, "ctx_area_end"));
+  put(app, "ui.tree.t.selected", "head");
+  be.open_over = "item";
+  TableRowEvent menu;
+  menu.context = true;
+  be.row_events[1] = menu;
+  rt.render();
+  EXPECT_TRUE(be.saw("menu_action:Close"));
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "bunny") << "the row, alone";
+  be.click = "Close";
+  ASSERT_TRUE(pump_until(rt, [&] { return ctx_val(app, "ui.on") == "table"; }));
+  EXPECT_EQ(ctx_val(app, "ui.row"), "1");
+  EXPECT_EQ(ctx_val(app, "ui.key"), "bunny");
+  // Asked for on a row already selected, the selection stays; opened by a key with no row, the
+  // menu's row is the first selected one.
+  put(app, "ui.tree.t.selected", "skull\nhead");
+  put(app, "ui.on", "");
+  be.open_over = "item";
+  rt.render();
+  be.click = "Close";
+  ASSERT_TRUE(pump_until(rt, [&] { return ctx_val(app, "ui.on") == "table"; }));
+  EXPECT_EQ(ctx_val(app, "ui.row"), "0") << "the first selected row shown";
+  EXPECT_EQ(ctx_val(app, "ui.key"), "head");
+  EXPECT_EQ(state_value(app, "ui.tree.t.selected"), "skull\nhead");
+}
+
+// A repeated table: the outer {i} reaches its selection: and handlers, and row_key:'s {i} stays
+// the row.
+TEST(AriadneTableSelect, ARepeatedTablesKeysTakeTheOuterIndexItsRowKeyTheRow) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  put(app, "ui.items.0.name", "a");
+  put(app, "ui.items.1.name", "b");
+  Widget t = select_table(SelectMode::Single, "2", "items.{i}.name");
+  t.id = "t{i}";
+  t.repeat = "2";
+  select_of(t).selection = "sel.{i}";
+  select_of(t).on_select = "(state-set \"last\" \"{i}\")";
+  rt.set_root(group({t}));
+  rt.render();
+  be.row_events[1] = row_click(); // the first table's row 1 (the second table's comes after)
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.sel.0"), "b");
+  EXPECT_EQ(state_value(app, "ui.sel.1"), "");
+  EXPECT_EQ(state_value(app, "ui.last"), "0");
+}
+
+// The default row (a backend without one of its own): a checkbox, its click the row's, a toggle
+// when many may be selected; a row that does not select draws none.
+TEST(AriadneTableSelect, TheDefaultRowIsACheckbox) {
+  MockBackend mb;
+  mb.checkbox_by_label["##row"] = BoolEdit{true, true, true};
+  TableRowOptions o;
+  TableRowEvent e = mb.Backend::begin_table_row("r", 0, o);
+  EXPECT_TRUE(mb.saw("checkbox:##row"));
+  EXPECT_TRUE(e.clicked);
+  EXPECT_FALSE(e.ctrl);
+  o.multi = true;
+  e = mb.Backend::begin_table_row("r", 0, o);
+  EXPECT_TRUE(e.ctrl) << "multi: a toggle";
+  mb.log.clear();
+  o.select = false;
+  e = mb.Backend::begin_table_row("r", 0, o);
+  EXPECT_FALSE(mb.saw("checkbox:##row"));
+  EXPECT_FALSE(e.clicked);
+}
+
+// The root's children are the top nodes, in name order; a closed node lists no children, only
+// whether it has any.
+TEST(AriadneTree, TheRootsChildrenAreItsNodesInNameOrder) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  rt.set_root(group({data_tree()}));
+  rt.render();
+  EXPECT_TRUE(be.saw("tree:tr"));
+  EXPECT_EQ(be.nodes(), (std::vector<std::string>{"0:meshes+", "0:notes", "0:volumes+"}));
+  EXPECT_EQ(be.view.nodes[0].label, "meshes");
+  EXPECT_TRUE(be.view.select);
+  EXPECT_FALSE(be.view.multi);
+}
+
+// Opening a node writes tree.<id>.expanded and runs on_expand: with it; the next walk lists its
+// children after it, a level deeper. Closing it takes them away again.
+TEST(AriadneTree, OpeningANodeListsItsChildrenAndRunsOnExpand) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  Widget tr = data_tree();
+  tree_of(tr).on_expand = keep_node("opened");
+  rt.set_root(group({tr}));
+  rt.render();
+  TreeEvent open;
+  open.toggled = be.index_of("volumes");
+  be.tree_event = open;
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.tree.tr.expanded"), "volumes");
+  EXPECT_EQ(state_value(app, "ui.opened.key"), "volumes");
+  EXPECT_EQ(state_value(app, "ui.opened.path"), "data.volumes");
+  EXPECT_EQ(state_value(app, "ui.opened.name"), "volumes");
+  EXPECT_EQ(state_value(app, "ui.opened.depth"), "0");
+  rt.render();
+  EXPECT_EQ(be.nodes(), (std::vector<std::string>{"0:meshes+", "0:notes", "0:volumes-",
+                                                  "1:volumes.bunny+", "1:volumes.head+"}));
+  open.toggled = be.index_of("volumes.head");
+  be.tree_event = open;
+  rt.render();
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.tr.expanded"), "volumes\nvolumes.head");
+  EXPECT_EQ(be.nodes().back(), "2:volumes.head.dims");
+  TreeEvent close;
+  close.toggled = be.index_of("volumes");
+  be.tree_event = close;
+  rt.render();
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.tr.expanded"), "volumes.head");
+  EXPECT_EQ(be.nodes(), (std::vector<std::string>{"0:meshes+", "0:notes", "0:volumes+"}))
+      << "a closed node's children go, though one of them stays open";
+}
+
+// A child a document adds in on_expand: shows on the next walk: a node waiting to be filled holds a
+// placeholder child, so it can be opened.
+TEST(AriadneTree, OnExpandCanFillTheNodeIn) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  put(app, "ui.files.docs.loading", "1");
+  Widget tr = tree("files_tree", "files");
+  tree_of(tr).on_expand = "(begin (state-set \"files.docs.a\" \"1\") (state-set \"files.docs.b\" "
+                          "\"2\") (state-delete \"files.docs.loading\"))";
+  rt.set_root(group({tr}));
+  rt.render();
+  ASSERT_EQ(be.nodes(), (std::vector<std::string>{"0:docs+"}));
+  TreeEvent open;
+  open.toggled = 0;
+  be.tree_event = open;
+  rt.render();
+  ASSERT_TRUE(pump_until(rt, [&] { return be.nodes().size() == 3; }))
+      << ::testing::PrintToString(be.nodes());
+  EXPECT_EQ(be.nodes(), (std::vector<std::string>{"0:docs-", "1:docs.a", "1:docs.b"}));
+}
+
+// A click on a node selects it into tree.<id>.selected (its key, the path under the root) and
+// runs on_select: with the node: key, path (as the document names it), name and depth.
+TEST(AriadneTree, AClickSelectsANodeAndRunsOnSelect) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  put(app, "ui.tree.tr.expanded", "volumes");
+  Widget tr = data_tree();
+  tree_of(tr).select.on_select = keep_node("got");
+  rt.set_root(group({tr}));
+  rt.render();
+  TreeEvent click;
+  click.clicked = be.index_of("volumes.head");
+  be.tree_event = click;
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.tree.tr.selected"), "volumes.head");
+  EXPECT_EQ(state_value(app, "ui.got.key"), "volumes.head");
+  EXPECT_EQ(state_value(app, "ui.got.path"), "data.volumes.head");
+  EXPECT_EQ(state_value(app, "ui.got.name"), "head");
+  EXPECT_EQ(state_value(app, "ui.got.depth"), "1");
+  rt.render();
+  EXPECT_TRUE(be.view.nodes[static_cast<std::size_t>(be.index_of("volumes.head"))].selected);
+  // A selection: key holds it instead, and a write there is what the tree shows.
+  Widget tr2 = data_tree();
+  tree_of(tr2).select.selection = "app.current";
+  rt.set_root(group({tr2}));
+  put(app, "ui.app.current", "notes");
+  rt.render();
+  EXPECT_TRUE(be.view.nodes[static_cast<std::size_t>(be.index_of("notes"))].selected);
+}
+
+// multi: Shift takes the nodes shown between the last one clicked and this one; Ctrl toggles.
+TEST(AriadneTree, MultiShiftTakesTheNodesShownBetween) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  put(app, "ui.tree.tr.expanded", "volumes");
+  rt.set_root(group({data_tree(SelectMode::Multi)}));
+  rt.render();
+  const auto click = [&](const std::string &id, bool ctrl, bool shift) {
+    TreeEvent e;
+    e.clicked = be.index_of(id);
+    e.ctrl = ctrl;
+    e.shift = shift;
+    be.tree_event = e;
+    rt.render();
+    return state_value(app, "ui.tree.tr.selected");
+  };
+  EXPECT_EQ(click("notes", false, false), "notes");
+  EXPECT_EQ(click("volumes.bunny", false, true), "notes\nvolumes\nvolumes.bunny");
+  EXPECT_EQ(click("volumes", true, false), "notes\nvolumes.bunny");
+  EXPECT_TRUE(be.view.multi);
+}
+
+// field: is what a node shows, and that child is no node: a node whose only child it is has none.
+TEST(AriadneTree, FieldIsTheLabelAndNoNode) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  put(app, "ui.ds.a.name", "Head volume");
+  put(app, "ui.ds.b.name", "Bunny");
+  put(app, "ui.ds.b.parts.ears.name", "Ears");
+  Widget tr = tree("ds_tree", "ds");
+  tree_of(tr).field = "name";
+  put(app, "ui.tree.ds_tree.expanded", "b\nb.parts");
+  rt.set_root(group({tr}));
+  rt.render();
+  EXPECT_EQ(be.nodes(), (std::vector<std::string>{"0:a", "0:b-", "1:b.parts-", "2:b.parts.ears"}));
+  EXPECT_EQ(be.view.nodes[0].label, "Head volume");
+  EXPECT_EQ(be.view.nodes[2].label, "parts") << "no field: its name";
+  EXPECT_EQ(be.view.nodes[3].label, "Ears");
+}
+
+// depth: limits the levels: a node at the last level is a leaf, whatever it holds.
+TEST(AriadneTree, DepthLimitsTheLevels) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  put(app, "ui.tree.tr.expanded", "volumes\nvolumes.head");
+  Widget tr = data_tree();
+  tree_of(tr).depth = 2;
+  rt.set_root(group({tr}));
+  rt.render();
+  EXPECT_EQ(be.nodes(), (std::vector<std::string>{"0:meshes+", "0:notes", "0:volumes-",
+                                                  "1:volumes.bunny", "1:volumes.head"}));
+}
+
+// A double-click (or Enter) runs on_activate: with the node.
+TEST(AriadneTree, ADoubleClickRunsOnActivate) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  Widget tr = data_tree();
+  tree_of(tr).select.on_activate = keep_node("act");
+  rt.set_root(group({tr}));
+  rt.render();
+  TreeEvent dbl;
+  dbl.activated = be.index_of("notes");
+  be.tree_event = dbl;
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.act.path"), "data.notes");
+  EXPECT_EQ(state_value(app, "ui.act.depth"), "0");
+}
+
+// A tree's context_menu: is over the whole tree; asked for on a node, it selects that node first
+// and its items get the node (on: tree).
+TEST(AriadneTree, ATreesMenuActsOnItsNode) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_tree_data(app);
+  put(app, "ui.tree.tr.expanded", "meshes");
+  Widget tr = with_context_menu(
+      data_tree(), {menu_action("Show", "(begin (state-set \"on\" (get-attr event \"on\"))"
+                                        " (state-set \"path\" (get-attr event \"path\"))"
+                                        " (state-set \"depth\" (get-attr event \"depth\")))")});
+  rt.set_root(group({window("W", {tr})}));
+  rt.render();
+  EXPECT_EQ(be.areas, 0);
+  EXPECT_LT(log_at(be, "ctx_area:ctx:tr:item"), log_at(be, "tree:tr"));
+  be.open_over = "item";
+  TreeEvent menu;
+  menu.context = be.index_of("meshes.skull");
+  be.tree_event = menu;
+  rt.render();
+  EXPECT_TRUE(be.saw("menu_action:Show"));
+  EXPECT_EQ(state_value(app, "ui.tree.tr.selected"), "meshes.skull");
+  be.click = "Show";
+  ASSERT_TRUE(pump_until(rt, [&] { return ctx_val(app, "ui.on") == "tree"; }));
+  EXPECT_EQ(ctx_val(app, "ui.path"), "data.meshes.skull");
+  EXPECT_EQ(ctx_val(app, "ui.depth"), "1");
+}
+
+// A tree with no bind: has no root and draws nothing; a root with no children shows `empty`.
+TEST(AriadneTree, NoRootDrawsNothingAndAnEmptyRootSaysSo) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  Widget none = tree("t0", "");
+  Widget empty = tree("t1", "nothing.here");
+  tree_of(empty).empty = "No data";
+  rt.set_root(group({none, empty}));
+  rt.render();
+  EXPECT_FALSE(be.saw("tree:t0"));
+  EXPECT_TRUE(be.saw("tree:t1"));
+  EXPECT_TRUE(be.view.nodes.empty());
+  EXPECT_EQ(be.view.empty, "No data");
+}
+
+// The default tree (a backend without one): a button a node, its marks and text, chosen while
+// selected; a click selects it, and on a selected branch opens or closes it.
+TEST(AriadneTree, TheDefaultTreeIsAButtonANode) {
+  MockBackend mb;
+  TreeView v;
+  v.nodes = {{"a", "a", 0, true, false, false},
+             {"a.x", "x", 1, false, false, true},
+             {"b", "b", 0, true, true, true}};
+  mb.click_button = "[-] b";
+  TreeEvent e = mb.Backend::tree("Data", "t", v);
+  EXPECT_TRUE(mb.saw("text_line:Data"));
+  EXPECT_TRUE(mb.saw("button:[+] a"));
+  EXPECT_TRUE(mb.saw("button:      x")) << ::testing::PrintToString(mb.log);
+  EXPECT_EQ(e.toggled, 2) << "a selected branch: opened or closed";
+  EXPECT_EQ(e.clicked, -1);
+  mb.click_button = "[+] a";
+  e = mb.Backend::tree("", "t", v);
+  EXPECT_EQ(e.clicked, 0) << "a branch not selected: selected";
+  EXPECT_EQ(e.toggled, -1);
+}
+
+// --- S3b (A) ---
+//
+// Threaded Stage 3, S3b.6: a document's spawn set (ariadne.exec.spawn_groups, S3-Q12). An isolated
+// `any` document gets a spawn set of k groups beside its own (and its action groups), where its
+// spawn-isolated children run; a group-0 or `host` document gets none, and its children run in the
+// caller's group (the intrinsic's fallback). Oracles are outcomes and counts; nothing asserts time.
+
+namespace {
+
+// An app whose isolated documents get `spawns` spawn groups and `actions` action groups each, as
+// parallel_actions (above) sets it up.
+unsigned spawn_groups(cvc::app &app, unsigned threads, const std::string &spawns,
+                      const std::string &actions = "0") {
+  const unsigned got = parallel_actions(app, threads, actions);
+  cvc::state::instance(app)("ariadne.exec.spawn_groups").value(spawns);
+  return got;
+}
+
+// `text` as a DSL string literal.
+std::string dsl_str(const std::string &text) {
+  std::string out = "\"";
+  for (const char c : text) {
+    if (c == '"' || c == '\\')
+      out += '\\';
+    out += c;
+  }
+  return out + "\"";
+}
+
+// The spawn group (by index) whose scheduler has `pid`, or -1.
+int spawn_group_of(Runtime &rt, int pid) {
+  const std::vector<cvc::state_exec::exec_group *> groups = rt.spawn_groups();
+  for (std::size_t i = 0; i < groups.size(); ++i)
+    if (groups[i]->sched().get_process_info(pid))
+      return static_cast<int>(i);
+  return -1;
+}
+
+// The processes, live or not yet reaped, in the document's spawn groups.
+std::size_t in_spawn_groups(Runtime &rt) {
+  std::size_t n = 0;
+  for (cvc::state_exec::exec_group *g : rt.spawn_groups())
+    n += g->sched().list_processes().size();
+  return n;
+}
+
+// A program that writes the pid of a spawn-isolated child of `child` at `key`, then waits on
+// `channel` (strict policies declare it) for good.
+std::string spawn_and_park(const std::string &child, const std::string &key,
+                           const std::string &channel) {
+  return "(begin (state-set " + dsl_str(key) + " (spawn-isolated " + dsl_str(child) +
+         ")) (msg-recv " + dsl_str(channel) + "))";
+}
+
+} // namespace
+
+// spawn_groups unset, 0 or not a whole number: an isolated document has no spawn set (none is
+// registered for its owner), and an action's spawn-isolated child runs in the caller's group, the
+// document's (the intrinsic's fallback, S3-Q4).
+TEST(AriadneIsolatedDocs, S3bA_NoSpawnSetRunsTheChildInTheDocumentsGroup) {
+  namespace se = cvc::state_exec;
+  for (const char *setting : {"", "0", "two"}) {
+    SCOPED_TRACE(std::string("spawn_groups: ") + setting);
+    cvc::app app;
+    if (*setting)
+      spawn_groups(app, 0, setting);
+    else
+      isolate_documents(app, 0);
+    Runtime rt(app, "docs.sa1");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({"sa1.never"}, {}, true, true);
+    rt.set_root(group({text("sa1")}));
+    se::exec_group *g = rt.isolated_group();
+    ASSERT_NE(g, nullptr) << rt.isolation_reason();
+    EXPECT_TRUE(rt.spawn_groups().empty());
+    EXPECT_EQ(se::detail::live_groups(app), 1u);
+    EXPECT_TRUE(app.exec_router().spawn_targets_of(g->opts().owner) == nullptr)
+        << "a spawn set is registered";
+    rt.run_program(spawn_and_park("(begin (msg-recv \"sa1.never\"))", "cpid", "sa1.never"),
+                   [](const std::string &) {});
+    for (int f = 0; f < 50 && isolated_value(app, "docs.sa1.cpid").empty(); ++f)
+      isolated_frame(app, rt);
+    ASSERT_FALSE(isolated_value(app, "docs.sa1.cpid").empty()) << "the action never spawned";
+    const int cpid = std::stoi(isolated_value(app, "docs.sa1.cpid"));
+    const std::optional<se::process_info> info = g->sched().get_process_info(cpid);
+    ASSERT_TRUE(info.has_value()) << "the child did not run in the document's group";
+    EXPECT_FALSE(se::is_finished(info->status)) << se::to_string(info->status);
+  }
+}
+
+// spawn_groups 2 on an isolated `any` document: two spawn groups of its owner (`any`, no prefix,
+// not islands, in the document's host family). Two actions each spawn-isolate a child, one after
+// the other: each child runs in a spawn group, the second in the one the first left empty (the
+// fewest live), and reports to its parent by message on a document channel; let go, each ends and
+// the sweep reaps it from its group. A child's fork and plain spawn run in its spawn group too, and
+// are reaped there (that group's own record). Driven by drain() alone: pump_frame's fallback pumps
+// the spawn groups. CVC_EXEC_FORCE_MOVE pumps each group on another thread than last time (TSan).
+TEST(AriadneIsolatedDocs, S3bA_ASpawnSetRunsTheChildrenAndTheSweepReapsThem) {
+  namespace se = cvc::state_exec;
+  isolated_env_var force("CVC_EXEC_FORCE_MOVE", "1"); // read when the pool is built, below
+  cvc::app app;
+  spawn_groups(app, 2, "2");
+  Runtime rt(app, "docs.sa2");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({"sa2.up", "sa2.go0", "sa2.go1"}, {}, true, true);
+  rt.set_root(group({text("sa2")}));
+  se::exec_group *g = rt.isolated_group();
+  ASSERT_NE(g, nullptr) << rt.isolation_reason();
+  EXPECT_TRUE(rt.action_groups().empty());
+  const std::vector<se::exec_group *> spawns = rt.spawn_groups();
+  ASSERT_EQ(spawns.size(), 2u);
+  for (se::exec_group *s : spawns) {
+    EXPECT_STREQ(affinity_name(s->opts().affinity), "any");
+    EXPECT_FALSE(s->opts().island) << s->opts().name;
+    EXPECT_TRUE(s->opts().channel_prefixes.empty()) << s->opts().name;
+    EXPECT_EQ(s->opts().owner, g->opts().owner);
+    EXPECT_TRUE(s->opts().host_family != nullptr && s->opts().host_family == g->opts().host_family)
+        << s->opts().name << " is not in the document's host family";
+  }
+  EXPECT_EQ(se::detail::live_groups(app), 3u);
+  constexpr int kBudgetMs = 30000; // a hang guard only
+  int at[2] = {-1, -1};
+  int cpid[2] = {-1, -1};
+  for (int k = 0; k < 2; ++k) {
+    const std::string n = std::to_string(k);
+    const std::string child = "(begin (msg-send \"sa2.up\" \"hello " + n +
+                              "\") (msg-recv \"sa2.go" + n + "\") (state-set \"end" + n + "\" 1))";
+    std::string how = "pending";
+    rt.run_program("(begin (state-set \"c" + n + "\" (spawn-isolated " + dsl_str(child) +
+                       ")) (state-set \"got" + n +
+                       "\" (get-attr (msg-recv \"sa2.up\") \"payload\")))",
+                   [&how](const std::string &h) { how = h; });
+    ASSERT_TRUE(pump_until(rt, [&] { return how != "pending"; }, kBudgetMs)) << "child " << n;
+    EXPECT_EQ(how, "") << "child " << n;
+    EXPECT_EQ(isolated_value(app, "docs.sa2.got" + n), "hello " + n);
+    cpid[k] = std::stoi(isolated_value(app, "docs.sa2.c" + n));
+    at[k] = spawn_group_of(rt, cpid[k]);
+    EXPECT_GE(at[k], 0) << "child " << n << " did not run in a spawn group";
+    EXPECT_FALSE(g->sched().get_process_info(cpid[k]).has_value())
+        << "child " << n << " ran in the document's group";
+  }
+  EXPECT_NE(at[0], at[1]) << "the second child was not placed in the group with the fewest live";
+  std::string how = "pending";
+  rt.run_program("(begin (msg-send \"sa2.go0\" \"x\") (msg-send \"sa2.go1\" \"x\"))",
+                 [&how](const std::string &h) { how = h; });
+  const auto reaped = [&] {
+    for (int k = 0; k < 2; ++k)
+      if (at[k] >= 0 && spawns[static_cast<std::size_t>(at[k])]->sched().get_process_info(cpid[k]))
+        return false;
+    return true;
+  };
+  EXPECT_TRUE(pump_until(
+      rt,
+      [&] {
+        return isolated_value(app, "docs.sa2.end0") == "1" &&
+               isolated_value(app, "docs.sa2.end1") == "1" && reaped();
+      },
+      kBudgetMs))
+      << "a child did not end, or the sweep did not reap it from its spawn group";
+  EXPECT_EQ(how, "");
+
+  // A child that spawns and forks: all three in spawn groups, all reaped there once they end.
+  const std::string child = "(begin (spawn \"(state-set \\\"g\\\" 1)\") (set c (fork)) "
+                            "(state-set (if (= c 0) \"f\" \"c\") 1))";
+  how = "pending";
+  rt.run_program("(spawn-isolated " + dsl_str(child) + ")",
+                 [&how](const std::string &h) { how = h; });
+  EXPECT_TRUE(pump_until(
+      rt,
+      [&] {
+        return isolated_value(app, "docs.sa2.g") == "1" &&
+               isolated_value(app, "docs.sa2.f") == "1" &&
+               isolated_value(app, "docs.sa2.c") == "1" && in_spawn_groups(rt) == 0;
+      },
+      kBudgetMs))
+      << in_spawn_groups(rt) << " process(es) left in the spawn groups";
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(g->sched().list_processes().size(), 0u);
+}
+
+// A group-0 document and a `host` one get no spawn set at any setting: their spawn-isolated child
+// runs in their own group (S3-Q12).
+TEST(AriadneIsolatedDocs, S3bA_AGroupZeroOrHostDocumentHasNoSpawnSet) {
+  namespace se = cvc::state_exec;
+  { // a host-affinity document
+    cvc::app app;
+    spawn_groups(app, 0, "2");
+    Runtime rt(app, "scene.sa3");
+    rt.declare_thread_affine_prefix("scene");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({"sa3.never"}, {}, true, true);
+    rt.set_root(group({text("host")}));
+    se::exec_group *g = rt.isolated_group();
+    ASSERT_NE(g, nullptr) << rt.isolation_reason();
+    EXPECT_EQ(g->opts().affinity, se::group_affinity::host);
+    EXPECT_TRUE(rt.spawn_groups().empty());
+    EXPECT_EQ(se::detail::live_groups(app), 1u);
+    EXPECT_TRUE(g->opts().host_family == nullptr)
+        << "a host family with no group beside the document's";
+    rt.run_program(spawn_and_park("(begin (msg-recv \"sa3.never\"))", "cpid", "sa3.never"),
+                   [](const std::string &) {});
+    for (int f = 0; f < 50 && isolated_value(app, "scene.sa3.cpid").empty(); ++f)
+      isolated_frame(app, rt);
+    ASSERT_FALSE(isolated_value(app, "scene.sa3.cpid").empty()) << "the action never spawned";
+    EXPECT_TRUE(g->sched().get_process_info(std::stoi(isolated_value(app, "scene.sa3.cpid"))))
+        << "the child did not run in the document's group";
+  }
+  { // group 0 (isolation off)
+    cvc::app app;
+    spawn_groups(app, 0, "2");
+    cvc::state::instance(app)("ariadne.exec.isolate_documents").value(std::string("false"));
+    Runtime rt(app, "docs.sa3z");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({"sa3.never"}, {}, true, true);
+    rt.set_root(group({text("zero")}));
+    EXPECT_EQ(rt.isolated_group(), nullptr);
+    EXPECT_TRUE(rt.spawn_groups().empty());
+    EXPECT_EQ(se::detail::live_groups(app), 0u);
+    rt.run_program(spawn_and_park("(begin (msg-recv \"sa3.never\"))", "cpid", "sa3.never"),
+                   [](const std::string &) {});
+    for (int f = 0; f < 50 && isolated_value(app, "docs.sa3z.cpid").empty(); ++f)
+      isolated_frame(app, rt);
+    ASSERT_FALSE(isolated_value(app, "docs.sa3z.cpid").empty()) << "the action never spawned";
+    EXPECT_TRUE(
+        app.exec_scheduler().get_process_info(std::stoi(isolated_value(app, "docs.sa3z.cpid"))))
+        << "the child did not run in group 0";
+    EXPECT_EQ(se::detail::live_groups(app), 0u);
+  }
+}
+
+// A placement change retires the spawn set with the document's group (S3-Q12): its child is
+// killed (the pool's kill_owner) and gone from the directory, its parked parent is told it did not
+// complete, a new set is made at once with the groups the setting now asks for (no "has a spawn
+// set already"), and the retired groups go at the next drain. The new set takes the next child. A
+// document that turns ineligible moves to group 0 with no set: none is registered, its groups have
+// left the router, and its spawn-isolated runs in group 0.
+TEST(AriadneIsolatedDocs, S3bA_AMoveRetiresTheSpawnSetAndMakesANewOne) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  spawn_groups(app, 0, "2");
+  {
+    Runtime rt(app, "docs.sa4");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({"sa4.never"}, {}, true, true);
+    rt.set_root(group({text("first")}));
+    ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+    const std::string owner = rt.isolated_group()->opts().owner;
+    ASSERT_EQ(rt.spawn_groups().size(), 2u);
+    EXPECT_EQ(se::detail::live_groups(app), 3u);
+    const std::string parked =
+        spawn_and_park("(begin (msg-recv \"sa4.never\"))", "cpid", "sa4.never");
+    // Frames until the action wrote its child's pid and the child is in a spawn group (made at
+    // that group's next drain): the pid, or -1.
+    const auto spawned_child = [&] {
+      for (int f = 0; f < 50; ++f) {
+        const std::string v = isolated_value(app, "docs.sa4.cpid");
+        if (!v.empty() && spawn_group_of(rt, std::stoi(v)) >= 0)
+          return std::stoi(v);
+        isolated_frame(app, rt);
+      }
+      return -1;
+    };
+    std::string how = "pending";
+    rt.run_program(parked, [&](const std::string &h) { how = h; });
+    int cpid = spawned_child();
+    ASSERT_GE(cpid, 0) << "the child did not run in a spawn group";
+    ASSERT_TRUE(app.exec_router().directory().find(cpid).has_value());
+
+    // Read again at the next placement: three spawn groups, in a new set.
+    cvc::state &tree = cvc::state::instance(app);
+    tree("ariadne.exec.spawn_groups").value(std::string("3"));
+    rt.set_root(group({text("second")}));
+    rt.render();
+    ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+    EXPECT_EQ(rt.isolation_reason(), "");
+    EXPECT_EQ(rt.spawn_groups().size(), 3u);
+    EXPECT_TRUE(app.exec_router().spawn_targets_of(owner) != nullptr)
+        << "the new set is not registered";
+    EXPECT_EQ(how, "did not complete: the document moved to another group");
+    EXPECT_FALSE(app.exec_router().directory().find(cpid).has_value()) << "the child was left";
+    EXPECT_EQ(se::detail::live_groups(app), 7u)
+        << "the new groups, and the retired ones until a drain";
+    isolated_frame(app, rt);
+    EXPECT_EQ(se::detail::live_groups(app), 4u) << "the retired groups did not go";
+
+    // The new set takes the next child.
+    tree("docs.sa4.cpid").value(std::string(""));
+    how = "pending";
+    rt.run_program(parked, [&](const std::string &h) { how = h; });
+    cpid = spawned_child();
+    ASSERT_GE(cpid, 0) << "the child did not run in the new set";
+
+    // Ineligible: a writable link: hole out of the prefix.
+    tree("outside.v").value(std::string("seed"));
+    Widget mount = group({text("module")});
+    mount.scope = "mod";
+    mount.links = {LinkHole{"out", "/outside.v", true}};
+    rt.set_root(group({mount}));
+    rt.render();
+    EXPECT_EQ(rt.isolated_group(), nullptr);
+    EXPECT_TRUE(rt.spawn_groups().empty());
+    EXPECT_EQ(how, "did not complete: the document moved to another group");
+    EXPECT_TRUE(app.exec_router().spawn_targets_of(owner) == nullptr)
+        << "the retired set is registered";
+    EXPECT_FALSE(app.exec_router().directory().find(cpid).has_value()) << "the child was left";
+    EXPECT_FALSE(app.exec_router().active()) << "a retired group is still registered";
+    isolated_frame(app, rt);
+    EXPECT_EQ(se::detail::live_groups(app), 0u) << "a retired group did not go";
+    // In group 0, its spawn-isolated child runs there.
+    tree("docs.sa4.cpid").value(std::string(""));
+    rt.run_program(parked, [](const std::string &) {});
+    for (int f = 0; f < 50 && isolated_value(app, "docs.sa4.cpid").empty(); ++f)
+      isolated_frame(app, rt);
+    ASSERT_FALSE(isolated_value(app, "docs.sa4.cpid").empty()) << "the action never spawned";
+    EXPECT_TRUE(
+        app.exec_scheduler().get_process_info(std::stoi(isolated_value(app, "docs.sa4.cpid"))))
+        << "the child did not run in group 0";
+  }
+  EXPECT_EQ(se::detail::live_groups(app), 0u);
+}
+
+// A Runtime torn down with children alive in its spawn groups, each with a fork and a plain spawn
+// of its own there, beside its actions parked in its action groups (S3-Q12's ~Impl): the pool's
+// kill_owner, the set's teardown and each group's kills end every one before the contexts go
+// (ASan), the directory names none after, and no group of the document is left. CVC_EXEC_FORCE_MOVE
+// puts the groups on the workers, so the spawns (spawn_child on the parent's thread, the records on
+// the spawn groups' threads) run on several threads at once (TSan).
+TEST(AriadneIsolatedDocs, S3bA_TeardownWithChildrenInTheSpawnGroups) {
+  namespace se = cvc::state_exec;
+  isolated_env_var force("CVC_EXEC_FORCE_MOVE", "1"); // read when the pool is built, below
+  cvc::app app;
+  spawn_groups(app, 2, "2", "2");
+  std::vector<int> pids;
+  {
+    Runtime rt(app, "docs.sa5");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({"sa5.never"}, {}, true, true);
+    rt.set_root(group({text("sa5")}));
+    ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+    ASSERT_EQ(rt.action_groups().size(), 2u);
+    ASSERT_EQ(rt.spawn_groups().size(), 2u);
+    EXPECT_EQ(se::detail::live_groups(app), 5u);
+    // Each action's child, its fork and its own child mark their key, then park: 16 keys.
+    for (int i = 0; i < 4; ++i) {
+      const std::string n = std::to_string(i);
+      const std::string grand = "(begin (state-set \"g" + n + "\" 1) (msg-recv \"sa5.never\"))";
+      const std::string child = "(begin (spawn " + dsl_str(grand) +
+                                ") (set c (fork)) (state-set (if (= c 0) \"f" + n + "\" \"c" + n +
+                                "\") 1) (msg-recv \"sa5.never\"))";
+      rt.run_program("(begin (spawn-isolated " + dsl_str(child) + ") (state-set \"a" + n +
+                         "\" 1) (msg-recv \"sa5.never\"))",
+                     [](const std::string &) {});
+    }
+    const auto parked = [&] {
+      for (int i = 0; i < 4; ++i)
+        for (const char *k : {"a", "c", "f", "g"})
+          if (isolated_value(app, "docs.sa5." + std::string(k) + std::to_string(i)) != "1")
+            return false;
+      return true;
+    };
+    for (int f = 0; f < 200 && !parked(); ++f)
+      isolated_frame(app, rt);
+    ASSERT_TRUE(parked()) << "not every action, child, fork and grandchild parked";
+    EXPECT_EQ(in_spawn_groups(rt), 12u);
+    for (se::exec_group *g : rt.spawn_groups())
+      for (const se::process_info &p : g->sched().list_processes())
+        pids.push_back(p.pid);
+    std::size_t actions = 0;
+    for (se::exec_group *g : rt.action_groups())
+      actions += g->sched().list_processes().size();
+    EXPECT_EQ(actions, 4u);
+    EXPECT_EQ(rt.isolated_group()->sched().list_processes().size(), 0u);
+  }
+  EXPECT_EQ(se::detail::live_groups(app), 0u);
+  ASSERT_EQ(pids.size(), 12u);
+  for (const int pid : pids)
+    EXPECT_FALSE(app.exec_router().directory().find(pid).has_value())
+        << "pid " << pid << " is still in the directory";
+  app.exec_pump_frame(); // its groups are no frame groups any more
+}
+
+// A sandboxed principal's spawn-isolated still raises PermissionError with a spawn set (S3d's
+// refusal, unchanged), and has? does not see it; a local mount's and the document's own children
+// run (in the spawn groups) and write their scopes.
+TEST(AriadneIsolatedDocs, S3bA_ASandboxStillRefusesSpawnIsolated) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  spawn_groups(app, 0, "2", "2");
+  S3dShell shell(app, "docs.sa6", "sa6");
+  Runtime &rt = shell.rt();
+  ASSERT_TRUE(shell.opened());
+  ASSERT_EQ(rt.spawn_groups().size(), 2u);
+  std::string sbx = "pending", loc = "pending", doc = "pending";
+  const std::string program = "(begin (state-set \"has\" (if (has? \"spawn-isolated\") \"yes\" "
+                              "\"no\")) (spawn-isolated \"(state-set \\\"ran\\\" 1)\"))";
+  ASSERT_TRUE(rt.run_program_in_mount("sbx", program, [&](const std::string &h) { sbx = h; }));
+  ASSERT_TRUE(rt.run_program_in_mount("loc", program, [&](const std::string &h) { loc = h; }));
+  rt.run_program(program, [&](const std::string &h) { doc = h; });
+  ASSERT_TRUE(pump_until(rt, [&] {
+    return sbx != "pending" && loc != "pending" && doc != "pending" &&
+           peek(app, "docs.sa6.ran") == "1" && peek(app, "docs.sa6.includes.loc.ran") == "1";
+  }));
+  EXPECT_NE(sbx.find("PermissionError"), std::string::npos) << sbx;
+  EXPECT_NE(sbx.find("not allowed in a sandbox"), std::string::npos) << sbx;
+  EXPECT_EQ(peek(app, "docs.sa6.includes.sbx.has"), "no");
+  EXPECT_TRUE(peek(app, "docs.sa6.includes.sbx.ran").empty());
+  EXPECT_EQ(loc, "");
+  EXPECT_EQ(doc, "");
+  EXPECT_EQ(peek(app, "docs.sa6.includes.loc.has"), "yes");
+}
+
+// A spawn-isolated child opens no stream (S3-Q4's view: the Runtime's document scope is not shared
+// across threads, so the child's context has none), so the spawn groups own no stream that a move
+// would have to re-point; the document's own action opens one, as before.
+TEST(AriadneIsolatedDocs, S3bA_ASpawnChildHasNoDocumentScope) {
+  cvc::app app;
+  spawn_groups(app, 0, "1");
+  register_stream_intrinsics(app);
+  Runtime rt(app, "docs.sa7");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, true, true);
+  rt.set_root(group({text("sa7")}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.spawn_groups().size(), 1u);
+  EXPECT_FALSE(rt.document_scope().shared_across_threads());
+  const std::string open =
+      "(stream-open (dict \"id\" \"sa7cam\" \"w\" 4 \"h\" 2 \"heartbeat_hz\" 0))";
+  rt.run_program("(spawn-isolated " +
+                     dsl_str("(state-set \"err\" (get-attr " + open + " \"error\"))") + ")",
+                 [](const std::string &) {});
+  for (int f = 0; f < 50 && found_value(app, "docs.sa7.err").empty(); ++f)
+    isolated_frame(app, rt);
+  EXPECT_NE(found_value(app, "docs.sa7.err").find("no document scope"), std::string::npos)
+      << found_value(app, "docs.sa7.err");
+  std::string how = "pending";
+  rt.run_program("(state-set \"tok\" (get-attr " + open + " \"token\"))",
+                 [&](const std::string &h) { how = h; });
+  for (int f = 0; f < 50 && how == "pending"; ++f)
+    isolated_frame(app, rt);
+  EXPECT_EQ(how, "");
+  EXPECT_FALSE(found_value(app, "docs.sa7.tok").empty());
+}
+
+// AppRuntime::idle() counts the spawn groups (S3-Q12): a child's message on a document channel
+// still in the document group's ingress (at threads 0 the groups are pumped in creation order, the
+// spawn group after the document's), then a child still running between frames in its spawn group.
+TEST(AriadneIsolatedDocs, S3bA_IdleCountsTheSpawnGroups) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  spawn_groups(app, 0, "1");
+  TempDocs paths;
+  const std::string path = paths.write(
+      "sa8", std::string(kS1bMeta) + "channels:\n"
+                                     "  - box\n"
+                                     "on_tick: |\n"
+                                     "  (state-set \"got\" (get-attr (msg-recv \"box\") "
+                                     "\"payload\"))\n"
+                                     "root:\n"
+                                     "  - text: sa8\n");
+  MockBackend mb;
+  AppRuntime art(app, "docs.sa8");
+  art.set_backend(mb);
+  art.load(path);
+  ASSERT_NE(art.runtime().isolated_group(), nullptr) << art.runtime().isolation_reason();
+  ASSERT_TRUE(art.runtime().action_groups().empty());
+  ASSERT_EQ(art.runtime().spawn_groups().size(), 1u);
+  for (int f = 0; f < 3; ++f)
+    s3d_frame(app, art); // the resident starts and waits on box
+  std::string sent = "pending";
+  art.run_program("(spawn-isolated \"(msg-send \\\"box\\\" \\\"x\\\")\")",
+                  [&](const std::string &h) { sent = h; });
+  s3d_frame(app, art);
+  ASSERT_EQ(sent, "");
+  ASSERT_TRUE(found_value(app, "docs.sa8.got").empty())
+      << "delivered in the frame it was sent: the groups were not pumped in creation order";
+  EXPECT_FALSE(art.idle()) << "idle() missed the child's message in the document group's ingress";
+  EXPECT_TRUE(frames_until([&] { s3d_frame(app, art); },
+                           [&] { return found_value(app, "docs.sa8.got") == "x"; }));
+  // A child that never ends on its own: between frames it is runnable in its spawn group.
+  art.run_program("(spawn-isolated \"(begin (set i 0) (while t (set i (+ i 1))))\")",
+                  [](const std::string &) {});
+  for (int f = 0; f < 2; ++f)
+    s3d_frame(app, art);
+  EXPECT_EQ(art.runtime().spawn_groups()[0]->sched().process_count(), 1);
+  EXPECT_FALSE(art.idle()) << "idle() missed a running child in a spawn group";
+  art.wait_idle(); // no kernel in flight: returns at once
+}
+
+// Quit of a load:ed document's application stops the child its action spawn-isolated into a spawn
+// group: quit_app kills every process under its scope there too, as PA-07b's in an action group.
+TEST(AriadneIsolatedDocs, S3bA_QuitStopsAChildInASpawnGroup) {
+  cvc::app app;
+  spawn_groups(app, 0, "2");
+  Runtime rt(app, "ui.sa9");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, /*strict=*/true, /*quiet=*/true);
+  Widget frag = group({menubar({menu("Mesh", {menu_action("Spawn", R"S((begin
+                                    (spawn-isolated "(while t (sleep 0.01))")
+                                    (state-set "spawned" "1")))S")})}),
+                       window_with_id("FE", "fe", true)});
+  Widget m = group({frag});
+  m.scope = "includes.fe_lab";
+  m.app_name = "FE Lab";
+  rt.set_root(group({menubar({menu("File", {})}), m}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.spawn_groups().size(), 2u);
+  const auto until = [&](auto pred) {
+    for (int frame = 0; frame < 200 && !pred(); ++frame) {
+      rt.render();
+      isolated_frame(app, rt);
+    }
+    return pred();
+  };
+  const auto live = [&] {
+    std::size_t n = 0;
+    for (cvc::state_exec::exec_group *g : rt.spawn_groups())
+      n += live_in(*g, "includes.fe_lab");
+    return n;
+  };
+  mb.pick = "Spawn";
+  rt.render();
+  isolated_frame(app, rt);
+  mb.pick.clear();
+  ASSERT_TRUE(until([&] { return isolated_value(app, "ui.sa9.includes.fe_lab.spawned") == "1"; }));
+  ASSERT_TRUE(until([&] { return live() == 1; })) << "the child does not run in a spawn group";
+  mb.pick = "Quit FE Lab";
+  rt.render();
+  isolated_frame(app, rt);
+  mb.pick.clear();
+  EXPECT_TRUE(until([&] { return live() == 0; }))
+      << "Quit left the spawn-isolated child running in its spawn group";
+}
+
+// Closing a local mount stops the child its program spawn-isolated into a spawn group (close_mount
+// quits its scope, quit_app above).
+TEST(AriadneIsolatedDocs, S3bA_ClosingAMountStopsItsChildInASpawnGroup) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  spawn_groups(app, 0, "2");
+  S3dShell shell(app, "docs.sa10", "sa10");
+  Runtime &rt = shell.rt();
+  ASSERT_TRUE(shell.opened());
+  ASSERT_EQ(rt.spawn_groups().size(), 2u);
+  const auto live = [&] {
+    std::size_t n = 0;
+    for (cvc::state_exec::exec_group *g : rt.spawn_groups())
+      n += live_in(*g, "includes.loc");
+    return n;
+  };
+  std::string how = "pending";
+  ASSERT_TRUE(rt.run_program_in_mount("loc", "(spawn-isolated \"(while t (sleep 0.01))\")",
+                                      [&](const std::string &h) { how = h; }));
+  ASSERT_TRUE(pump_until(rt, [&] { return how != "pending" && live() == 1; }))
+      << how << "; " << live() << " child(ren) in the spawn groups";
+  EXPECT_EQ(how, "");
+  cvc::state::instance(app)("docs.sa10.apps").removeChild("loc");
+  EXPECT_TRUE(pump_until(rt, [&] {
+    const std::vector<Runtime::MountState> all = rt.mounts();
+    return mount_named(all, "loc") == nullptr && live() == 0;
+  })) << "closing the mount left its spawn-isolated child running in a spawn group";
+}
+
+namespace {
+
+// A program that spawn-isolates A and C, and C spawn-isolates G, which writes `g` and runs on: at
+// threads 0 a frame pumps the document's group (A to spawn group 0, a tie; C to group 1, one live
+// counted at its post), then group 0 (A made), then group 1 (C made, which posts G: one live in
+// each group, a tie, so group 0, pumped already). So after that frame G's spawn entry waits in
+// spawn group 0's ingress, to be made at the next frame's pump (R3b F1).
+std::string spawn_a_queued_grandchild() {
+  const std::string g = "(begin (state-set \"g\" \"1\") (while t (sleep 0.01)))";
+  const std::string c = "(begin (spawn-isolated " + dsl_str(g) + ") (while t (sleep 0.01)))";
+  return "(begin (spawn-isolated \"(while t (sleep 0.01))\") (spawn-isolated " + dsl_str(c) +
+         ") (state-set \"spawned\" \"1\"))";
+}
+
+} // namespace
+
+// Quit while a spawn entry of the quit application's scope still waits in a spawn group's ingress
+// (R3b F1): quit_app applies the spawn groups' queued entries before it kills by scope, so the
+// grandchild G is made and killed with A and C, and never runs (nor writes the app's state, which
+// a Restart would have reset).
+TEST(AriadneIsolatedDocs, S3bA_QuitKillsAChildStillQueuedAtItsSpawnGroup) {
+  cvc::app app;
+  spawn_groups(app, 0, "2");
+  Runtime rt(app, "ui.sa11");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, /*strict=*/true, /*quiet=*/true);
+  Widget frag = group({menubar({menu("Mesh", {menu_action("Spawn", spawn_a_queued_grandchild())})}),
+                       window_with_id("FE", "fe", true)});
+  Widget m = group({frag});
+  m.scope = "includes.fe_lab";
+  m.app_name = "FE Lab";
+  rt.set_root(group({menubar({menu("File", {})}), m}));
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.spawn_groups().size(), 2u);
+  const auto live = [&] {
+    std::size_t n = 0;
+    for (cvc::state_exec::exec_group *sg : rt.spawn_groups())
+      n += live_in(*sg, "includes.fe_lab");
+    return n;
+  };
+  mb.pick = "Spawn";
+  rt.render();
+  isolated_frame(app, rt);
+  mb.pick.clear();
+  // The window: A and C live, G's entry queued at spawn group 0, G not made yet.
+  ASSERT_EQ(isolated_value(app, "ui.sa11.includes.fe_lab.spawned"), "1");
+  ASSERT_EQ(live(), 2u);
+  ASSERT_TRUE(rt.spawn_groups()[0]->sched().has_pending_ingress())
+      << "G's entry was applied in the frame it was posted (no window)";
+  mb.pick = "Quit FE Lab";
+  rt.render();
+  isolated_frame(app, rt);
+  mb.pick.clear();
+  for (int f = 0; f < 20; ++f) {
+    rt.render();
+    isolated_frame(app, rt);
+  }
+  EXPECT_EQ(live(), 0u) << "Quit left a spawn-isolated child (G) running in the quit app's scope";
+  EXPECT_TRUE(isolated_value(app, "ui.sa11.includes.fe_lab.g").empty())
+      << "G ran after Quit and wrote the quit app's state";
+}
+
+// Closing a local mount while its program's grandchild still waits in a spawn group's ingress:
+// close_mount quits the scope (quit_app above), so G is made and killed, and never runs.
+TEST(AriadneIsolatedDocs, S3bA_ClosingAMountKillsAChildStillQueuedAtItsSpawnGroup) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  spawn_groups(app, 0, "2");
+  S3dShell shell(app, "docs.sa12", "sa12");
+  Runtime &rt = shell.rt();
+  ASSERT_TRUE(shell.opened());
+  ASSERT_EQ(rt.spawn_groups().size(), 2u);
+  const auto live = [&] {
+    std::size_t n = 0;
+    for (cvc::state_exec::exec_group *g : rt.spawn_groups())
+      n += live_in(*g, "includes.loc");
+    return n;
+  };
+  for (int f = 0; f < 3; ++f) { // nothing of the shell left to settle in the spawn groups
+    rt.render();
+    isolated_frame(app, rt);
+  }
+  ASSERT_EQ(in_spawn_groups(rt), 0u);
+  std::string how = "pending";
+  ASSERT_TRUE(rt.run_program_in_mount("loc", spawn_a_queued_grandchild(),
+                                      [&](const std::string &h) { how = h; }));
+  rt.render();
+  isolated_frame(app, rt);
+  ASSERT_EQ(how, "");
+  ASSERT_EQ(live(), 2u);
+  ASSERT_TRUE(rt.spawn_groups()[0]->sched().has_pending_ingress())
+      << "G's entry was applied in the frame it was posted (no window)";
+  cvc::state::instance(app)("docs.sa12.apps").removeChild("loc");
+  rt.render(); // reconcile_mounts closes it
+  for (int f = 0; f < 20; ++f) {
+    rt.render();
+    isolated_frame(app, rt);
+  }
+  const std::vector<Runtime::MountState> all = rt.mounts();
+  EXPECT_EQ(mount_named(all, "loc"), nullptr);
+  EXPECT_EQ(live(), 0u) << "closing the mount left a spawn-isolated child (G) running";
+}
+
+// --- S3b: isolated spawns (S3.md 4) ---
+//
+// K's second round (S3b.7: IS-10), against S3b.6's document spawn set (ariadne.exec.spawn_groups,
+// S3-Q12) and S3b.4's kill_owner gate (S3-Q10). Oracles are outcomes and counts; nothing asserts
+// time.
+
+namespace {
+
+// IS-10's view of its children's async calls: each child parks in (is10-park), whose kernel runs
+// until its call is cancelled (its process killed), and the cancel hook records, on the thread that
+// kills, whether the document's spawn set was still registered under its owner then.
+struct is10_watch {
+  cvc::app *app = nullptr;
+  std::string owner; // set before any child is spawned, read only after
+  std::thread::id host;
+  std::atomic<int> started{0}, cancelled{0}, while_registered{0}, on_host{0}, ended{0};
+};
+
+} // namespace
+
+// IS-10 (td 8.5; S3-Q12's ~Impl, S3-Q10): a Runtime torn down with eight children parked in the
+// four spawn groups of its isolated `any` document (ariadne.exec.spawn_groups 4, no action group),
+// each child in an async call whose kernel runs until the call is cancelled, at least one child in
+// every spawn group (Runtime::spawn_groups). The oracle for "pool.kill_owner acknowledged": every
+// child's call is cancelled (so the child killed) while the document's spawn set is still
+// registered in the router, and on the host thread: so by the pool's kill_owner, which ~Impl calls
+// before the set's teardown (which unregisters the set before it destroys its groups) and which
+// drains each spawn group inline (nothing pumps them during ~Impl) and returns only when every
+// group has applied it. The children are gone before the contexts are freed (ASan in CI): every
+// kernel ended, no group is left, no child's pid is in the directory, no set is registered.
+TEST(SpawnContext, IS10_TeardownWithChildrenInFourSpawnGroups) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  spawn_groups(app, 2, "4");
+  app.setThreadPoolSize(16); // each child's io kernel holds a background thread until cancelled
+  auto w = std::make_shared<is10_watch>();
+  w->app = &app;
+  w->host = std::this_thread::get_id();
+  se::async_options io;
+  io.io = true;
+  register_action_intrinsics(
+      app,
+      [w, io](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
+        if (!ictx.host)
+          return;
+        se::register_async_fn(
+            env, *ictx.host, "is10-park",
+            [w](std::span<const se::value_t>) -> se::async_kernel {
+              return [w](se::async_call &call) -> se::value_t {
+                struct gate {
+                  std::mutex m;
+                  std::condition_variable cv;
+                  bool cancelled = false;
+                };
+                auto g = std::make_shared<gate>();
+                call.on_cancel([w, g] {
+                  if (w->app->exec_router().spawn_targets_of(w->owner) != nullptr)
+                    ++w->while_registered;
+                  if (std::this_thread::get_id() == w->host)
+                    ++w->on_host;
+                  ++w->cancelled;
+                  std::lock_guard<std::mutex> lock(g->m);
+                  g->cancelled = true;
+                  g->cv.notify_all();
+                });
+                ++w->started;
+                {
+                  std::unique_lock<std::mutex> lock(g->m);
+                  g->cv.wait_for(lock, std::chrono::seconds(60), [&] { return g->cancelled; });
+                }
+                ++w->ended;
+                return se::value_t(int64_t(0));
+              };
+            },
+            io);
+      },
+      se::provider_affinity::any);
+  std::vector<int> pids;
+  {
+    Runtime rt(app, "docs.is10");
+    MockBackend mb;
+    rt.set_backend(&mb);
+    rt.set_channel_policy({}, {}, true, true);
+    rt.set_root(group({text("is10")}));
+    se::exec_group *const g = rt.isolated_group();
+    ASSERT_NE(g, nullptr) << rt.isolation_reason();
+    EXPECT_TRUE(rt.action_groups().empty());
+    const std::vector<se::exec_group *> spawns = rt.spawn_groups();
+    ASSERT_EQ(spawns.size(), 4u);
+    EXPECT_EQ(se::detail::live_groups(app), 5u);
+    w->owner = g->opts().owner;
+    ASSERT_TRUE(app.exec_router().spawn_targets_of(w->owner) != nullptr);
+    std::string how = "pending";
+    rt.run_program("(for i (range 8) (spawn-isolated " + dsl_str("(begin (is10-park) \"never\")") +
+                       "))",
+                   [&how](const std::string &h) { how = h; });
+    const auto t0 = std::chrono::steady_clock::now();
+    while ((w->started.load() < 8 || how == "pending") &&
+           std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60)) // a hang guard only
+      isolated_frame(app, rt);
+    ASSERT_EQ(w->started.load(), 8) << "not every child parked in its call";
+    EXPECT_EQ(how, "");
+    std::vector<int> per_group(spawns.size(), 0);
+    for (std::size_t k = 0; k < spawns.size(); ++k)
+      for (const se::process_info &p : spawns[k]->sched().list_processes())
+        if (!se::is_finished(p.status)) {
+          ++per_group[k];
+          pids.push_back(p.pid);
+        }
+    std::printf("IS-10: children per spawn group: %d %d %d %d\n", per_group[0], per_group[1],
+                per_group[2], per_group[3]);
+    for (std::size_t k = 0; k < spawns.size(); ++k)
+      EXPECT_GE(per_group[k], 1) << "spawn group " << k << " holds no live child";
+    EXPECT_EQ(pids.size(), 8u);
+    EXPECT_EQ(w->cancelled.load(), 0);
+  } // ~Runtime: pool.kill_owner, then the set's teardown, then the document's
+  EXPECT_EQ(w->cancelled.load(), 8) << "a child's call was not cancelled: the child was not killed";
+  EXPECT_EQ(w->while_registered.load(), 8)
+      << "a child was killed once its set's teardown had begun: not by the pool's kill_owner";
+  EXPECT_EQ(w->on_host.load(), 8) << "a child was killed off the host thread";
+  EXPECT_EQ(w->ended.load(), 8) << "a kernel outlived its group";
+  EXPECT_EQ(se::detail::live_groups(app), 0u) << "a group of the document was left";
+  EXPECT_TRUE(app.exec_router().spawn_targets_of(w->owner) == nullptr);
+  ASSERT_EQ(pids.size(), 8u);
+  for (const int pid : pids)
+    EXPECT_FALSE(app.exec_router().directory().find(pid).has_value())
+        << "pid " << pid << " is still in the directory";
+  clear_action_intrinsics(app);
 }

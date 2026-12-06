@@ -372,6 +372,7 @@ class Host:
         background: Sequence[float] | None = (0.09, 0.10, 0.12),
         strict: bool = False,
         limits: Mapping[str, float] | None = None,
+        world_thread: bool = False,
     ):
         """Open a host. ``document`` (optional) is loaded at once; otherwise register what it calls
         first, then ``load()`` it (a document's ``requires:`` is checked at load).
@@ -387,6 +388,11 @@ class Host:
         reproducible frames). ``streaming`` registers the stream verbs and widgets before the
         document loads (``open_stream`` does too). ``limits`` sets the app's per-action caps,
         ``ariadne.limits.<name>`` (default ``DEFAULT_LIMITS``: a Python function may take its time).
+        ``world_thread``: the document's world steps in its local holon on a thread of its own,
+        between frames, instead of in each frame (a drawn host's live clock only: with the fixed
+        clock its frames stay synchronous). Either way the world is a holon's
+        (``world_holon``); calls that reach it (``entities``) hold it while they do. Not in the
+        embedded mode, whose host decides.
         """
         if mode is None:
             mode = "embedded" if _arihost() is not None else "window"
@@ -443,6 +449,8 @@ class Host:
             if fixed_clock is None:
                 fixed_clock = mode == "offscreen"
             self.runtime.set_fixed_clock(bool(fixed_clock))
+        if world_thread:
+            self.runtime.set_world_thread(True)
         self.prefix = self.runtime.prefix()
         self.runtime.register_quit()  # on: quit and (quit [code]) close the host
         for d in component_paths:
@@ -649,6 +657,28 @@ class Host:
                 self._entities = self._pycvc.world_entities(self.app,
                                                             self.runtime.app_runtime_capsule())
         return self._entities
+
+    @property
+    def world_holon(self) -> str | None:
+        """Where the document's world steps (OW7h, ARIADNE_WORLDS.md §18.11): ``"thread"`` (its
+        local holon, on a thread of its own), ``"frame"`` (its holon, in each frame), or None (no
+        world, none made yet: it is made at the first frame after load, or one no holon takes, which
+        each frame follows as before)."""
+        self._check_open()
+        return self.runtime.world_holon() or None
+
+    @property
+    def world_tick(self) -> int | None:
+        """The world's holon's tick (quanta since the world started), or None with no holon."""
+        self._check_open()
+        t = self.runtime.world_tick()
+        return None if t < 0 else int(t)
+
+    def wait_world(self, timeout: float = 10.0) -> bool:
+        """Wait until the world has run to the host's tick: a holon's thread steps it after each
+        frame (``world_thread``). True when it got there; at once when the frame steps it."""
+        self._check_open()
+        return bool(self.runtime.wait_world(float(timeout)))
 
     def has_function(self, name: str) -> bool:
         """Whether the document's programs can call ``name`` here."""

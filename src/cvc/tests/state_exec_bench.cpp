@@ -74,6 +74,7 @@
 #include <cvc/core/async_lane.h>
 #include <cvc/core/cpu_placement.h>
 #include <cvc/core/exec_pool.h>
+#include <cvc/core/spawn_set.h>
 #include <cvc/core/thread_pool.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>
@@ -5095,6 +5096,171 @@ int64_t run_cg(cvc::exec_pool &pool, cg_world &w, const std::vector<cg_prog> &pr
   return wall;
 }
 
+// The threads mt.isolated_spawn's children ran on: (bench-tid) notes the calling thread, from
+// inside a child, on whichever thread pumps its group.
+struct is_threads {
+  std::mutex mu;
+  std::set<std::thread::id> ids; // guarded by mu
+  void note() {
+    std::lock_guard<std::mutex> lk(mu);
+    ids.insert(std::this_thread::get_id());
+  }
+  int64_t count() {
+    std::lock_guard<std::mutex> lk(mu);
+    return int64_t(ids.size());
+  }
+  void clear() {
+    std::lock_guard<std::mutex> lk(mu);
+    ids.clear();
+  }
+};
+
+// mt.isolated_spawn's parent group, named `name` and the home of the keys under it (a channel
+// prefix), so a child's msg-send reaches it from any group. Its programs see the intrinsics over
+// the app's frozen builtins (cg_world's), and their children get make_spawn_context over a frozen
+// base of the default builtins and (bench-tid), with the host's promise that they are movable
+// (spawn_flags, S3-Q5: the native captures no scheduler, host or group). A spawn set places a
+// spawn-isolated child with that context on a view of this one (S3-Q4); a plain spawn runs it here.
+struct is_world {
+  const std::shared_ptr<is_threads> seen = std::make_shared<is_threads>();
+  se::intrinsics_context ctx;
+  se::environment_ptr env;
+  std::unique_ptr<se::exec_group> group; // after what its programs use: goes first
+  is_world(cvc::app &app, const std::string &name) {
+    se::environment_ptr base = se::builtins::make_default_environment();
+    se::builtins::register_fn(base, "bench-tid",
+                              [s = seen](std::span<const se::value_t>) -> se::value_t {
+                                s->note();
+                                return se::value_t(int64_t(0));
+                              });
+    base->frozen = true;
+    se::spawn_flags flags;
+    flags.movable = true;
+    ctx.root = &cvc::state::instance(app);
+    ctx.proc = se::make_process();
+    ctx.proc->pid = 0;
+    ctx.pid = 0;
+    ctx.uid = "bench";
+    ctx.cluster_id = "local";
+    ctx.node_id = "local";
+    ctx.spawn_context = se::make_spawn_context(base, {}, flags);
+    env = se::environment::extend(se::frozen_builtins(app));
+    se::register_intrinsics(env, &ctx);
+    se::exec_group::options o;
+    o.name = name;
+    o.app = &app;
+    o.base = env;
+    o.channel_prefixes = {name};
+    group = std::make_unique<se::exec_group>(std::move(o));
+    ctx.sched = &group->sched();
+  }
+  is_world(const is_world &) = delete;
+  is_world &operator=(const is_world &) = delete;
+};
+
+// mt.isolated_spawn's run: `parent` submitted to w's group under `owner` (the spawn set's, so its
+// spawn-isolated finds the set), then pool.pump_all rounds of `round` (w's group first, then the
+// set's groups when there is one; kGroupSlice) until the parent has ended, which the meter, when
+// given, brackets. Then rounds until no group of `round` has a live process or a spawn entry not
+// yet applied (async_scheduler::live_processes), so out.steps holds every child's last steps (a
+// child's last steps can follow its msg-send). The parent's result is checked against `expect`.
+// Then each group's processes are counted, the parent left out (children[g]), and reaped; after a
+// failure, what is still live is killed first, round by round, so no spawn entry is left in
+// flight for the set's teardown. Returns the time from the submit to the parent's end.
+int64_t run_isolated(cvc::exec_pool &pool, is_world &w, const std::vector<se::exec_group *> &round,
+                     const se::value_t &parent, const std::string &owner, const std::string &expect,
+                     double timeout, meter *m, groups_out &out, std::vector<int64_t> &children) {
+  std::vector<uint64_t> steps0;
+  for (se::exec_group *g : round)
+    steps0.push_back(g->sched().get_stats().total_steps);
+  const auto deadline = clk::now() + std::chrono::duration<double>(timeout);
+  const auto pump = [&] {
+    for (se::exec_group *g :
+         pool.pump_all(round, kGroupSlice, std::chrono::steady_clock::time_point::max()))
+      if (out.error.empty())
+        out.error = g->opts().name + " failed: a C++ exception escaped its pump";
+    ++out.rounds;
+  };
+  const auto live = [&] {
+    std::size_t n = 0;
+    for (se::exec_group *g : round)
+      n += g->sched().live_processes();
+    return int64_t(n);
+  };
+  se::async_scheduler &ps = w.group->sched();
+  int pid = -1;
+  // Why a child ended without reporting, for a timeout's message: the first that failed.
+  const auto failed_child = [&]() -> std::string {
+    for (se::exec_group *g : round)
+      for (const se::process_info &p : g->sched().list_processes())
+        if (p.pid != pid && se::is_finished(p.status) && p.status != se::process_status::terminated)
+          return std::string(" (a child ") + se::to_string(p.status) + ": " +
+                 p.exit_error.value_or("") + ")";
+    return "";
+  };
+  se::execute_options opts;
+  opts.owner = owner;
+  if (m)
+    m->begin();
+  const int64_t t0 = now_ns();
+  pid = w.group->execute(parent, opts);
+  for (;;) {
+    pump();
+    const std::optional<se::process_info> info = ps.get_process_info(pid);
+    if (!out.error.empty() || !info || se::is_finished(info->status))
+      break;
+    if (clk::now() > deadline) {
+      out.error = "timeout: the parent is still running" + failed_child();
+      break;
+    }
+  }
+  const int64_t wall = now_ns() - t0;
+  if (m)
+    m->end();
+  if (out.error.empty()) {
+    const std::optional<se::process_info> info = ps.get_process_info(pid);
+    if (!info)
+      out.error = "the parent, pid " + std::to_string(pid) + ", vanished";
+    else if (info->status != se::process_status::terminated)
+      out.error = std::string("the parent: ") + se::to_string(info->status) + ": " +
+                  info->exit_error.value_or("");
+    else if (const std::optional<se::value_t> r = ps.get_result(pid);
+             !r || se::to_string(*r) != expect)
+      out.error = "the parent returned " + (r ? se::to_string(*r) : std::string("nothing")) +
+                  ", expected " + expect;
+  }
+  while (out.error.empty() && live() > 0) {
+    if (clk::now() > deadline) {
+      out.error = "timeout: " + istr(live()) + " children still live after the parent ended";
+      break;
+    }
+    pump();
+  }
+  for (std::size_t g = 0; g < round.size(); ++g)
+    out.steps += round[g]->sched().get_stats().total_steps - steps0[g];
+  // A failed run: kill what is live and pump, which applies any spawn entry still posted (its
+  // child then killed in the next turn), until nothing is live.
+  for (int turn = 0; turn < 100 && live() > 0; ++turn) {
+    for (se::exec_group *g : round)
+      for (const se::process_info &p : g->sched().list_processes())
+        if (!se::is_finished(p.status))
+          g->sched().kill(p.pid);
+    pump();
+  }
+  children.assign(round.size(), 0);
+  for (std::size_t g = 0; g < round.size(); ++g) {
+    se::async_scheduler &s = round[g]->sched();
+    for (const se::process_info &p : s.list_processes()) {
+      if (p.pid != pid)
+        ++children[g];
+      if (!se::is_finished(p.status))
+        s.kill(p.pid);
+      s.reap(p.pid);
+    }
+  }
+  return wall;
+}
+
 // An .ari document written for a point (AppRuntime loads files only), removed when it ends.
 struct temp_ari {
   std::filesystem::path path;
@@ -7702,6 +7868,155 @@ std::vector<scenario> make_scenarios() {
     all.push_back(std::move(sc));
   }
 
+  // mt.isolated_spawn: one parent's spawn-isolated children in a spawn set's groups, against an
+  // mt.groups-shaped baseline doing their work in the same rep (td 6.3, threaded Stage 3's S3b;
+  // S3.md section 6).
+  {
+    scenario sc;
+    sc.name = "mt.isolated_spawn";
+    sc.what =
+        "one parent in a group of its own spawning k children, each running fib `fib` (18: over "
+        "1 ms of CPU) and sending the result to a key homed at the parent's group, whose "
+        "msg-recvs take all k: spawn=isolated spawns them with spawn-isolated into a spawn set of "
+        "t groups (cvc::spawn_set, drive listed), pumped with the parent's group by pump_all "
+        "rounds on the app's exec_pool (t - 1 workers and the caller), each child placed in the "
+        "group with the fewest live processes; spawn=plain runs the same parent with spawn, its "
+        "children in its own group, so their steps_total must be equal (the CTest pin, at threads "
+        "0). Each rep also runs the children's work as k plain processes in one group (the "
+        "one-thread run) and spread over t groups (an mt.groups-shaped baseline): extra.speedup "
+        "and extra.baseline_speedup over the one-thread run, and extra.of_groups, the first over "
+        "the second (S3b's gate: at least 0.8 at t=8, judged where extra.threads_seen, the "
+        "distinct threads the children ran on, is at least 2), extra.children_per_group (and its "
+        "min and max), extra.child_ns (a child's work on one thread) and the pool's counters. "
+        "With no pool threads (t=1, or a build without threads) every group is pumped on the "
+        "caller: no parallelism, and the point says so (td 6.3; the sanitizer jobs)";
+    sc.executors = {"async"};
+    sc.sizes = {
+        {"t", {"1", "2", "4", "8"}}, {"k", {"32"}}, {"fib", {"18"}}, {"spawn", {"isolated"}}};
+    sc.smoke = {{"t", {"1", "2"}}, {"k", {"4"}}, {"fib", {"10"}}, {"spawn", {"isolated"}}};
+    sc.spawns_threads = true;
+    sc.accept = [](const std::string &exec, const point_ctx &pc) {
+      const std::string spawn = pc.s("spawn", "isolated");
+      if (spawn == "isolated" || spawn == "plain")
+        return true;
+      std::printf("  %-28s %-9s %-34s skipped: spawn=%s is not isolated or plain\n",
+                  pc.sc.name.c_str(), exec.c_str(), params_text(pc.params).c_str(), spawn.c_str());
+      return false;
+    };
+    sc.run = [](point_ctx &pc) {
+      const int64_t nt = std::max<int64_t>(1, pc.i("t")), k = std::max<int64_t>(1, pc.i("k"));
+      const int64_t n = std::max<int64_t>(0, pc.i("fib"));
+      const bool isolated = pc.s("spawn", "isolated") == "isolated";
+      const std::string owner = "bench.is", key = "bench.is.p.done";
+      const std::string fib_def = "(defun fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))";
+      // A child: its work, sent as text to the parent's key, its thread noted before and after.
+      const std::string child = "(begin " + fib_def + " (bench-tid) (msg-send " + dsl_string(key) +
+                                " (str (fib " + istr(n) + "))) (bench-tid))";
+      // The parent: k children, then k receipts' payloads, summed. Only the verb differs between
+      // the modes.
+      const std::string verb = isolated ? "spawn-isolated" : "spawn";
+      const se::value_t parent = se::parse(loop_src(
+          k, "", "(" + verb + " " + dsl_string(child) + ")",
+          loop_src(k, "(set s 0)",
+                   "(set s (+ s (int (get-attr (msg-recv " + dsl_string(key) + ") \"payload\"))))",
+                   "s")));
+      const std::string expect = istr(k * fib(n));
+      // The children's work alone, as plain processes: the one-thread run's and the baseline's.
+      const std::vector<se::value_t> work{
+          se::parse("(begin " + fib_def + " (fib " + istr(n) + "))")};
+      const std::vector<std::string> work_expect{istr(fib(n))};
+      auto app = make_app();
+      // It counts the threads its children ran on: the shared manager, as mt.groups.move sets it
+      // (S3.md section 4), at every t.
+      cvc::state::instance (*app)("state_exec.locks.threading").value(std::string("shared"));
+      pool_point pp(*app, pool_workers_for(nt, false), pc);
+      const group_set refs(*app, nt); // the baseline's; the first alone is the one-thread run
+      is_world w(*app, "bench.is.p");
+      std::optional<cvc::spawn_set> set; // after the parent's group: goes first
+      std::vector<se::exec_group *> round{w.group.get()};
+      if (isolated) {
+        cvc::spawn_set::options so;
+        so.groups = static_cast<int>(nt);
+        so.how = cvc::spawn_set::drive::listed;
+        set.emplace(*app, owner, std::move(so));
+        for (se::exec_group *g : set->groups())
+          round.push_back(g);
+      }
+      const std::vector<se::exec_group *> one_g(refs.gs.begin(), refs.gs.begin() + 1);
+      // The baseline: group j runs the work k / t times, once more for j < k % t; with fewer
+      // children than groups, the first k groups once each.
+      const std::vector<se::exec_group *> base_gs(refs.gs.begin(),
+                                                  refs.gs.begin() + std::min(nt, k));
+      std::vector<int64_t> base_runs;
+      for (int64_t j = 0; j < int64_t(base_gs.size()); ++j)
+        base_runs.push_back(k / nt + (j < k % nt ? 1 : 0));
+      if (pp.pool.threads() == 0)
+        std::printf("  %-28s %-9s %-34s note: no pool threads (t=1, or a build without "
+                    "threads): every group is pumped on the caller, so no parallelism\n",
+                    pc.sc.name.c_str(), pc.executor.c_str(), params_text(pc.params).c_str());
+      pc.reps([&](meter &m, rep_out &o) {
+        m.widen = false; // the workers keep their CPUs (Linux)
+        // The one-thread run and the baseline, from this rep. Then the parent and its children,
+        // measured.
+        groups_out ref, base, out;
+        const int64_t one =
+            run_groups(pp.pool, one_g, work, work_expect, {k}, pc.cfg.timeout, nullptr, ref);
+        if (!ref.error.empty())
+          o.fail("the one-thread run: " + ref.error);
+        const int64_t base_wall = run_groups(pp.pool, base_gs, work, work_expect, base_runs,
+                                             pc.cfg.timeout, nullptr, base);
+        if (!base.error.empty())
+          o.fail("the baseline: " + base.error);
+        w.seen->clear();
+        std::vector<int64_t> children;
+        const cvc::pool_stats s0 = pp.pool.stats();
+        run_isolated(pp.pool, w, round, parent, owner, expect, pc.cfg.timeout, &m, out, children);
+        const cvc::pool_stats s1 = pp.pool.stats();
+        if (!out.error.empty())
+          o.fail(out.error);
+        // The groups the children ran in: the set's (isolated), the parent's (plain).
+        const std::vector<int64_t> per(children.begin() + (isolated ? 1 : 0),
+                                       isolated ? children.end() : children.begin() + 1);
+        int64_t ran = 0;
+        for (const int64_t c : per)
+          ran += c;
+        if (o.ok && isolated && children[0] > 0)
+          o.fail("spawn-isolated ran " + istr(children[0]) +
+                 " children in the parent's group (its fallback: no spawn set for the owner)");
+        else if (o.ok && ran != k)
+          o.fail(istr(ran) + " children ran, not " + istr(k));
+        o.iterations = k * (2 * fib(n + 1) - 1); // fib's calls
+        o.programs = k + 1;
+        o.steps_total = out.steps;
+        const double wall = double(m.wall());
+        const double speedup = wall > 0 ? double(one) / wall : 0.0;
+        const double base_speedup = base_wall > 0 ? double(one) / double(base_wall) : 0.0;
+        o.extra.d("speedup", speedup)
+            .d("baseline_speedup", base_speedup)
+            .d("of_groups", base_speedup > 0 ? speedup / base_speedup : 0.0)
+            .i("threads_seen", w.seen->count())
+            .raw("children_per_group", json_ints(per))
+            .i("children_min", per.empty() ? 0 : *std::min_element(per.begin(), per.end()))
+            .i("children_max", per.empty() ? 0 : *std::max_element(per.begin(), per.end()))
+            .d("child_ns", double(one) / double(k))
+            .i("one_thread_ns", one)
+            .i("baseline_ns", base_wall)
+            .i("set_groups", isolated ? nt : 0)
+            .i("pool_threads", int64_t(pp.pool.threads()))
+            .i("pumps", int64_t(s1.pumps - s0.pumps))
+            .i("worker_pumps", int64_t(s1.worker_pumps - s0.worker_pumps))
+            .i("helper_wakes", int64_t(s1.helper_wakes - s0.helper_wakes))
+            .i("effective_threads", s1.effective_threads)
+            .i("rounds", int64_t(out.rounds))
+            .i("router_active", app->exec_router().active() ? 1 : 0)
+            .i("caller_cpu", pp.caller_cpu);
+        if (isolated)
+          o.extra.i("children_with_parent", children[0]);
+      });
+    };
+    all.push_back(std::move(sc));
+  }
+
   // mt.groups.flood: tiny programs through reused and through fresh groups (td 6.3).
   {
     scenario sc;
@@ -7884,7 +8199,12 @@ std::vector<scenario> make_scenarios() {
               "frame over the three calls (no backend, no render), extra.helper_wakes, "
               "extra.worker_pumps, extra.isolated and extra.any_groups (the documents in a group "
               "of their own, and in an `any` one) and extra.wakeable, the most helpers a frame "
-              "could wake (S1b's gate: small frames wake no helper; td 6.3)";
+              "could wake (S1b's gate: small frames wake no helper; td 6.3). "
+              "CVC_BENCH_PARALLEL_ACTIONS and CVC_BENCH_SPAWN_GROUPS, when set, give every "
+              "isolated `any` document that many action groups (ariadne.exec.parallel_actions, "
+              "S3d) or spawn groups (ariadne.exec.spawn_groups, S3b), idle and pumped every frame "
+              "beside its own: extra.action_groups and extra.spawn_groups count them across the "
+              "documents (recorded, never gated; S3.md section 6)";
     sc.executors = {"async"};
     sc.sizes = {{"t", {"0", "1", "2", "4", "8"}},
                 {"docs", {"1", "2", "4", "8"}},
@@ -7927,6 +8247,12 @@ std::vector<scenario> make_scenarios() {
       // size would change (S3.md section 6: recorded, not gated). Unset: not written, as before.
       if (const char *k = std::getenv("CVC_BENCH_PARALLEL_ACTIONS"); k && *k)
         root("ariadne.exec.parallel_actions").value(std::string(k));
+      // Threaded Stage 3, S3b: ariadne.exec.spawn_groups from CVC_BENCH_SPAWN_GROUPS, the same way:
+      // each isolated `any` document gets a spawn set of that many groups, pumped every frame and
+      // idle here (the documents spawn nothing), so a run records what idle spawn groups cost a
+      // frame (S3.md sections 6 and 8: recorded, not gated). Unset: not written, as before.
+      if (const char *k = std::getenv("CVC_BENCH_SPAWN_GROUPS"); k && *k)
+        root("ariadne.exec.spawn_groups").value(std::string(k));
       // Eligible (S1-Q6): a prefix of its own, a channels: block (strict lint is the default), no
       // global channel, no oidc, no link: hole. Each tick counts itself under the prefix.
       // A Debug build's heavy loop is 50 rounds, still far over inline_below there. 500 took about
@@ -8065,8 +8391,11 @@ std::vector<scenario> make_scenarios() {
           host_in_call = true;
         const auto any_groups = static_cast<int64_t>(any.size());
         int64_t action_groups = 0; // S3d: frame groups beside the documents' own, pumped idle
-        for (const auto &d : docs)
+        int64_t spawn_groups = 0;  // S3b: the documents' spawn sets' groups, pumped idle too
+        for (const auto &d : docs) {
           action_groups += static_cast<int64_t>(d->runtime().action_groups().size());
+          spawn_groups += static_cast<int64_t>(d->runtime().spawn_groups().size());
+        }
         const int64_t workers_now = int64_t(s1.effective_threads);
         const int64_t wakeable =
             any_groups == 0 ? 0 : std::min(any_groups - (host_in_call ? 0 : 1), workers_now);
@@ -8087,6 +8416,7 @@ std::vector<scenario> make_scenarios() {
             .i("isolated", static_cast<int64_t>(own.size()))
             .i("any_groups", any_groups)
             .i("action_groups", action_groups)
+            .i("spawn_groups", spawn_groups)
             .i("wakeable", std::max<int64_t>(0, wakeable))
             .i("pumps", int64_t(s1.pumps - s0.pumps))
             .i("skipped", int64_t(s1.skipped - s0.skipped))

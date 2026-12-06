@@ -913,6 +913,13 @@ struct FtxuiBackend::Impl {
     int bar_cols = 0;
     int tray_from = -1;
     int tray_cols = 0; // the columns its tray took
+    // Grid (a table): each selectable row's gutter mark, by the index of its first cell, and how
+    // its row is drawn (1 selected: inverted); the last row's item, and whether the next row takes
+    // the focus (Down on the row before).
+    std::map<std::size_t, fx::Element> row_marks;
+    std::map<std::size_t, int> row_styles;
+    std::string last_row;
+    bool focus_next_row = false;
     void add(fx::Element e) {
       if (type == Type::Grid) {
         if (cells.empty())
@@ -1051,6 +1058,8 @@ struct FtxuiBackend::Impl {
     bool told = false;
     std::vector<FtxuiBackend::HostedMenuItem> rows, rows_next;
     std::string pick;
+    // The item it was asked for on and the item groups around it (a table's row), innermost first.
+    std::vector<std::string> from;
   } ctx;
   long ctx_serial = 0;      // one more for each menu opened (hosted_context_menu)
   bool ctx_collect = false; // the core is emitting the open menu's document items
@@ -1251,6 +1260,21 @@ struct FtxuiBackend::Impl {
   // left button went down on, when that one takes no clicks of its own (text, a picture), whose
   // press is theirs.
   std::set<std::string> hover_groups, press_groups;
+  // Kind::Table rows open in the walk (begin_table_row .. end_table_row), innermost last, by item
+  // id; and the last press on a row or a tree node and when, for a double-click.
+  std::vector<std::string> table_rows;
+  std::string dbl_item;
+  std::chrono::steady_clock::time_point dbl_at;
+  // A press on `id` now: true when it is the second on the same item within half a second (a
+  // double-click, which then starts afresh).
+  bool double_press(const std::string &id) {
+    const auto now = std::chrono::steady_clock::now();
+    const bool dbl =
+        !dbl_item.empty() && dbl_item == id && now - dbl_at < std::chrono::milliseconds(500);
+    dbl_item = dbl ? std::string() : id;
+    dbl_at = now;
+    return dbl;
+  }
   std::string open_menu;
   std::string focus_before_menu;
   std::string open_combo;
@@ -1856,10 +1880,10 @@ struct FtxuiBackend::Impl {
   }
 
   // Open the context menu at cell (x, y) of window `win`: leaf's own entries (none without one),
-  // then area's items (none for ""), asked for `via` the pointer or a key; (px, py) is where, as
-  // the core hears it.
+  // then area's items (none for ""), asked for `via` the pointer or a key on item `at` (the leaf
+  // under the pointer or with the focus; null none); (px, py) is where, as the core hears it.
   void open_menu_of(const Item *leaf, const std::string &area, const std::string &win, int x, int y,
-                    const char *via, float px, float py) {
+                    const char *via, float px, float py, const Item *at) {
     if (leaf) {
       open_context(*leaf, x, y);
     } else {
@@ -1872,7 +1896,18 @@ struct FtxuiBackend::Impl {
     ctx.via = via;
     ctx.px = px;
     ctx.py = py;
+    ctx.from.clear();
+    if (at) {
+      ctx.from.push_back(at->id);
+      for (const Item *g : groups_around(at))
+        ctx.from.push_back(g->id);
+    }
     ++ctx_serial;
+  }
+  // Whether the menu just opened (the core not told yet) was asked for on item `id` or inside it.
+  bool menu_asked_on(const std::string &id) const {
+    return context_open() && !ctx.told &&
+           std::find(ctx.from.begin(), ctx.from.end(), id) != ctx.from.end();
   }
 
   // A document item of the open menu, as the core emits it in the walk (collecting: between
@@ -2086,7 +2121,7 @@ struct FtxuiBackend::Impl {
         y = b->second.y_min + 1;
       }
     }
-    open_menu_of(leaf, area, win, x, y, "key", 0.0f, 0.0f);
+    open_menu_of(leaf, area, win, x, y, "key", 0.0f, 0.0f, focus);
     return true;
   }
 
@@ -2385,7 +2420,7 @@ struct FtxuiBackend::Impl {
           }
         open_menu_of(leaf, area, leaf ? leaf->win : win, e.x, e.y, "pointer",
                      static_cast<float>((e.x - ox) * opt.cell_px_w),
-                     static_cast<float>((e.y - oy) * opt.cell_px_h));
+                     static_cast<float>((e.y - oy) * opt.cell_px_h), under);
         consumed = true;
         return;
       }
@@ -3655,8 +3690,18 @@ void FtxuiBackend::end_grid() {
   const std::string &gid = f.id;
   const std::string win = m.wins.empty() ? std::string() : m.wins.back();
   std::vector<fx::Element> cells;
-  for (fx::Elements &c : f.cells)
-    cells.push_back(c.empty() ? fx::emptyElement() : fx::vbox(std::move(c)));
+  // A table whose rows are marked in a gutter column: every row's first cell has one (the header's
+  // blank), so the columns stay in line.
+  const std::size_t gutter_cols = std::max<std::size_t>(1, L.col_widths.size());
+  for (std::size_t i = 0; i < f.cells.size(); ++i) {
+    fx::Elements &c = f.cells[i];
+    fx::Element cell = c.empty() ? fx::emptyElement() : fx::vbox(std::move(c));
+    if (const auto mk = f.row_marks.find(i); mk != f.row_marks.end()) // a selectable row's gutter
+      cell = fx::hbox({mk->second, cell | fx::xflex});
+    else if (!f.row_marks.empty() && i % gutter_cols == 0)
+      cell = fx::hbox({fx::text(" "), cell | fx::xflex});
+    cells.push_back(std::move(cell));
+  }
   // An authored border colour tints the frames and seams, never the cell content.
   const fx::Decorator tint =
       L.has_border_color ? fx::color(rgb_color(L.border_color)) : fx::Decorator(fx::nothing);
@@ -3778,9 +3823,13 @@ void FtxuiBackend::end_grid() {
       lines.push_back(std::move(rule));
     }
     fx::Elements line;
+    const auto style = f.row_styles.find(static_cast<std::size_t>(r * cols));
+    const bool lit = style != f.row_styles.end() && style->second == 1; // a selected row
     for (int c = 0; c < cols; ++c) {
       const int i = r * cols + c;
       fx::Element cell = i < n ? cells[static_cast<std::size_t>(i)] : fx::emptyElement();
+      if (lit)
+        cell = cell | fx::inverted;
       if (cs && cs->fixed[static_cast<std::size_t>(c)]) {
         cell = cell | fx::size(fx::WIDTH, fx::EQUAL, cs->size[static_cast<std::size_t>(c)]);
       } else if (c < static_cast<int>(L.col_widths.size())) {
@@ -4185,6 +4234,188 @@ bool FtxuiBackend::table_header(const std::string &label, int dir, bool sortable
     el = el | fx::inverted;
   m.leaf(id, sortable, el);
   return hit;
+}
+
+// A selectable row: an item of its own (a stop in Tab order), its mark a gutter column ahead of its
+// first cell (end_grid puts it there), and the item group of what its cells draw, so a press on
+// their text is the row's while a button keeps its own. end_grid draws a selected row inverted.
+TableRowEvent FtxuiBackend::begin_table_row(const char *id, int row, const TableRowOptions &o) {
+  Impl &m = *m_;
+  TableRowEvent e;
+  if (m.stack.empty() || m.top().type != Impl::Frame::Type::Grid || m.top().cells.empty()) {
+    m.table_rows.emplace_back(); // no row drawn; end_table_row still pairs with this
+    return e;
+  }
+  Impl::Frame &g = m.top();
+  const std::string rid = m.uid(std::string("tr|") + (id ? id : ""));
+  const bool focusable = !m.is_disabled();
+  if (focusable && g.focus_next_row) // Down on the row before
+    m.set_focus(rid);
+  g.focus_next_row = false;
+  Impl::Item it;
+  it.id = rid;
+  it.win = m.wins.empty() ? std::string() : m.wins.back();
+  it.menu = m.cur_menu;
+  it.group = m.item_groups.empty() ? std::string() : m.item_groups.back();
+  it.area = m.area_now();
+  it.focusable = focusable;
+  if (focusable) {
+    if (m.focus_next && m.cur_menu.empty()) {
+      m.focus_next = false;
+      m.set_focus(rid);
+    }
+    m.walk.focus_order.push_back(rid);
+  }
+  m.walk.items.push_back(std::move(it));
+  const bool focused = m.has_focus(rid);
+  if (m.pressed(rid)) {
+    if (m.double_press(rid)) {
+      e.activated = true;
+    } else if (o.select) {
+      e.clicked = true;
+      e.ctrl = m.ev.ctrl;
+      e.shift = m.ev.shift;
+    }
+  }
+  if (focused) {
+    if (o.select && m.key(rid, "Space")) {
+      e.clicked = true;
+      e.ctrl = m.ev.ctrl;
+      e.shift = m.ev.shift;
+    } else if (m.key(rid, "Return")) {
+      e.activated = true;
+    } else if (o.select && row + 1 < o.rows && m.key(rid, "Down")) {
+      e.step = 1;
+      e.shift = m.ev.shift;
+      g.focus_next_row = true;
+    } else if (o.select && row > 0 && !g.last_row.empty() && m.key(rid, "Up")) {
+      e.step = -1;
+      e.shift = m.ev.shift;
+      m.set_focus(g.last_row);
+    }
+  }
+  e.context = m.menu_asked_on(rid);
+  const bool blocks = unicode_glyphs();
+  fx::Element mark = fx::text(focused ? (blocks ? "\xE2\x96\x8C" : ">") : " "); // U+258C
+  if (focused)
+    mark = mark | fx::bold | fx::focus; // a scrolled window keeps the focused row in view
+  const std::size_t cell = g.cells.size() - 1;
+  g.row_marks[cell] = mark | fx::reflect(m.boxes[rid]);
+  if (o.select && o.selected)
+    g.row_styles[cell] = 1;
+  g.last_row = rid;
+  m.item_groups.push_back(rid); // its cells' text presses are the row's (groups_around)
+  m.table_rows.push_back(rid);
+  m.last_item = rid;
+  return e;
+}
+
+void FtxuiBackend::end_table_row() {
+  Impl &m = *m_;
+  if (m.table_rows.empty())
+    return;
+  const std::string rid = m.table_rows.back();
+  m.table_rows.pop_back();
+  if (!rid.empty() && !m.item_groups.empty() && m.item_groups.back() == rid)
+    m.item_groups.pop_back();
+}
+
+// A tree: a line a node (the focus gutter, the indent, the open / closed mark, the text), each an
+// item; the selected ones inverted. A press on the mark opens or closes it, on the text selects
+// it; the keys move, open, close, select and activate while a node has the focus.
+TreeEvent FtxuiBackend::tree(const char *label, const char *id, const TreeView &view) {
+  Impl &m = *m_;
+  TreeEvent e;
+  if (label && *label && !m.ctx_collect)
+    m.add(fx::text(label));
+  const std::string base = m.uid(std::string("tree|") + (id ? id : ""));
+  const int n = static_cast<int>(view.nodes.size());
+  std::vector<std::string> ids(view.nodes.size());
+  for (int i = 0; i < n; ++i)
+    ids[static_cast<std::size_t>(i)] = base + "/" + view.nodes[static_cast<std::size_t>(i)].id;
+  const bool blocks = unicode_glyphs();
+  Impl::Frame box; // the nodes, in a scrolling box when the tree has rows
+  m.stack.push_back(std::move(box));
+  const auto pick = [&](int to) {
+    m.set_focus(ids[static_cast<std::size_t>(to)]);
+    e.clicked = to;
+    e.shift = m.ev.shift;
+  };
+  for (int i = 0; i < n; ++i) {
+    const TreeNodeView &node = view.nodes[static_cast<std::size_t>(i)];
+    const std::string &nid = ids[static_cast<std::size_t>(i)];
+    const int depth = std::max(0, node.depth);
+    if (m.has_focus(nid)) {
+      if (i + 1 < n && m.key(nid, "Down")) {
+        if (view.select)
+          pick(i + 1);
+        else
+          m.set_focus(ids[static_cast<std::size_t>(i + 1)]);
+      } else if (i > 0 && m.key(nid, "Up")) {
+        if (view.select)
+          pick(i - 1);
+        else
+          m.set_focus(ids[static_cast<std::size_t>(i - 1)]);
+      } else if (node.branch && !node.open && m.key(nid, "Right")) {
+        e.toggled = i;
+      } else if (node.branch && node.open && i + 1 < n && m.key(nid, "Right")) {
+        if (view.select)
+          pick(i + 1);
+      } else if (node.branch && node.open && m.key(nid, "Left")) {
+        e.toggled = i;
+      } else if (depth > 0 && m.key(nid, "Left")) {
+        int up = i - 1; // its parent: the nearest node above it one level up
+        while (up >= 0 && view.nodes[static_cast<std::size_t>(up)].depth >= depth)
+          --up;
+        if (up >= 0 && view.select)
+          pick(up);
+      } else if (view.select && m.key(nid, "Space")) {
+        e.clicked = i;
+        e.ctrl = m.ev.ctrl;
+        e.shift = m.ev.shift;
+      } else if (m.key(nid, "Return")) {
+        e.activated = i;
+      }
+    }
+    if (m.pressed(nid)) {
+      // Where the press landed, by the box the node was drawn in last: on its mark (two columns
+      // after the gutter and the indent) it opens or closes a branch.
+      const fx::Box &b = m.boxes[nid];
+      const int mark_x = b.x_min + 1 + 2 * depth;
+      if (node.branch && m.press_x >= mark_x && m.press_x <= mark_x + 1) {
+        e.toggled = i;
+      } else if (m.double_press(nid)) {
+        e.activated = i;
+      } else if (view.select) {
+        e.clicked = i;
+        e.ctrl = m.ev.ctrl;
+        e.shift = m.ev.shift;
+      }
+    }
+    if (m.menu_asked_on(nid))
+      e.context = i;
+    const bool focused = m.has_focus(nid);
+    const char *gutter = focused ? (blocks ? "\xE2\x96\x8C" : ">") : " "; // U+258C
+    const char *mk = !node.branch ? "  "
+                     : node.open  ? (blocks ? "\xE2\x96\xBE " : "- ") // U+25BE
+                                  : (blocks ? "\xE2\x96\xB8 " : "+ "); // U+25B8
+    fx::Element text = fx::text(node.label.empty() ? std::string("(unnamed)") : node.label);
+    if (node.selected && view.select)
+      text = text | fx::inverted;
+    fx::Element line = fx::hbox({fx::text(gutter) | (focused ? fx::bold : fx::nothing),
+                                 fx::text(std::string(static_cast<std::size_t>(depth) * 2, ' ')),
+                                 fx::text(mk), text});
+    m.leaf(nid, true, line);
+  }
+  if (n == 0 && !view.empty.empty())
+    m.add(fx::text(view.empty) | fx::dim);
+  Impl::Frame f = m.pop();
+  fx::Element body = f.items.empty() ? fx::emptyElement() : fx::vbox(std::move(f.items));
+  if (view.rows > 0)
+    body = body | fx::vscroll_indicator | fx::yframe |
+           fx::size(fx::HEIGHT, fx::EQUAL, std::max(1, view.rows));
+  m.add(body);
+  return e;
 }
 
 // §5.27 a chosen button is [>label<] in bold, as wide as [ label ], so choosing one moves nothing.
@@ -5926,6 +6157,11 @@ void FtxuiBackend::begin_text_color(const float[3]) {}
 void FtxuiBackend::end_text_color() {}
 HeatmapEvent FtxuiBackend::heatmap(const char *, const HeatmapSpec &) { return {}; }
 bool FtxuiBackend::table_header(const std::string &, int, bool) { return false; }
+TableRowEvent FtxuiBackend::begin_table_row(const char *, int, const TableRowOptions &) {
+  return {};
+}
+void FtxuiBackend::end_table_row() {}
+TreeEvent FtxuiBackend::tree(const char *, const char *, const TreeView &) { return {}; }
 RichTextEvent FtxuiBackend::rich_text(const std::vector<TextRun> &, const RichTextOptions &) {
   return {};
 }

@@ -3744,8 +3744,15 @@ TEST(GroupZeroDriver, AFrameSkipsGroupZeroWhileAnotherThreadHoldsIt) {
 // S2b R2a C-M2 (the review's probe): two kill_owners at once with group 0 undriven. The first holds
 // group 0's token and has taken its ingress (it is applying its command) when the second posts; the
 // second's try of the token fails, but nothing else will drain group 0: the first drains until the
-// ingress is empty, and the second tries again on a backoff, so both return.
+// ingress is empty, so it applies the second's command too, and the second tries again on a
+// backoff, so both return. The overlap is made, not waited for: b's on_end runs on tb's thread
+// inside that drain (group 0's token held, its ingress taken) and holds tb there until the second
+// command is queued. Watching for the window from this thread instead missed it on loaded macOS
+// runners, where the first drain could end before this thread looked.
 TEST(PoolKillOwner, TwoAtOnceBothReturn) {
+  // What the hooks touch, made before the app, so an on_end still due when it goes finds it.
+  std::atomic<bool> armed{true}, in_drain{false}, posted{false}, b_back{false}, a_back{false};
+  std::atomic<std::thread::id> a_killer{};
   cvc::app app;
   quiet_rates(app);
   app.root()("state_exec.locks.threading").value(std::string("shared"));
@@ -3753,31 +3760,45 @@ TEST(PoolKillOwner, TwoAtOnceBothReturn) {
   po.threads = 1;
   cvc::exec_pool &pool = app.exec_pool(po);
   group0_world zero(app); // nothing drives group 0 but kill_owner
-  constexpr int kMany = 20000;
-  for (int i = 0; i < kMany; ++i)
-    zero.submit("(+ 1 2)", "b");
-  const int a = zero.submit("(+ 1 2)", "a");
   se::async_scheduler &g0 = zero.sched();
-  std::atomic<bool> b_back{false}, a_back{false};
+  // b's kill (tb's command, applied by tb's drain) holds tb inside the drain until the second
+  // command is queued. The 30 s is a hang guard only.
+  se::execute_options ob = zero.opts("b");
+  ob.on_end = [&](const se::process &) {
+    if (!armed.load())
+      return;
+    in_drain = true;
+    const auto t0 = clock_type::now();
+    while (!g0.has_pending_ingress() && clock_type::now() - t0 < std::chrono::seconds(30))
+      std::this_thread::yield();
+    posted = g0.has_pending_ingress();
+  };
+  g0.execute(std::string("(+ 1 2)"), ob);
+  se::execute_options oa = zero.opts("a");
+  oa.on_end = [&](const se::process &) { a_killer = std::this_thread::get_id(); };
+  const int a = g0.execute(std::string("(+ 1 2)"), oa);
   std::thread tb([&] {
     pool.kill_owner("b");
     b_back = true;
   });
-  // tb holds group 0's token and has swapped its ingress out (its command is being applied).
-  while (!(g0.pumped_elsewhere() && !g0.has_pending_ingress()) && !b_back.load())
+  const std::thread::id tb_id = tb.get_id();
+  // tb holds group 0's token, has taken its ingress, and waits at b's on_end.
+  while (!in_drain.load() && !b_back.load())
     std::this_thread::yield();
-  const bool overlapped = !b_back.load();
+  const bool overlapped = in_drain.load() && !b_back.load();
   std::thread ta([&] {
     pool.kill_owner("a");
     a_back = true;
   });
   tb.join();
+  armed = false;
   // A hang guard only (30 s): the wait is for a_back.
   const auto t0 = clock_type::now();
   while (!a_back.load() && clock_type::now() - t0 < std::chrono::seconds(30))
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   const bool returned = a_back.load();
-  EXPECT_TRUE(overlapped) << "the case missed its window (raise kMany)";
+  EXPECT_TRUE(overlapped) << "b's kill did not hold tb inside its drain of group 0";
+  EXPECT_TRUE(posted) << "kill_owner(\"a\")'s command was not queued while tb held group 0";
   EXPECT_TRUE(returned) << "kill_owner(\"a\") hung: its command sits in group 0's ingress";
   if (!returned) { // unblock it: drain group 0 here
     se::async_scheduler::pump_owner_scope token(g0);
@@ -3785,6 +3806,7 @@ TEST(PoolKillOwner, TwoAtOnceBothReturn) {
   }
   ta.join();
   EXPECT_EQ(status_of(g0, a), se::process_status::killed);
+  EXPECT_EQ(a_killer.load(), tb_id) << "the first drain left the command queued during it";
 }
 
 // S2b R2a C-m5 (the review's probe): kill_owner from inside a group's own pump is refused before it
@@ -5212,3 +5234,645 @@ TEST(MovesT, AMoveRacingTheTargetsTeardownLosesNothing) {
   EXPECT_EQ(refused + posted, 40);
   std::printf("a move racing its target's teardown: %d refused, %d posted\n", refused, posted);
 }
+
+// --- S3b: isolated spawns (S3.md 4) ---
+//
+// K's cases (S3b.7: RT-2, KO-4), written against S3b.0's declarations (spawn_set.h's rules) before
+// S3b.1-S3b.4. The parents are rt_nodes (group 0, or groups attached to the pool); their owner's
+// spawn set places their spawn-isolated children.
+
+#include <cvc/core/spawn_set.h>
+
+namespace {
+
+std::unique_ptr<cvc::spawn_set> s3b_make_set(cvc::app &app, const std::string &owner,
+                                             cvc::spawn_set::options opts) {
+  try {
+    return std::make_unique<cvc::spawn_set>(app, owner, std::move(opts));
+  } catch (const std::exception &e) {
+    ADD_FAILURE() << "spawn_set(\"" << owner << "\") threw: " << e.what();
+    return nullptr;
+  }
+}
+
+// `s` as a DSL string literal.
+std::string s3b_lit(const std::string &s) {
+  std::string out = "\"";
+  for (const char c : s) {
+    if (c == '\\' || c == '"')
+      out += '\\';
+    out += c;
+  }
+  return out + "\"";
+}
+
+// What (note-child pid) and (note-refused) recorded, from any thread.
+struct s3b_noted {
+  std::mutex m;
+  std::vector<int> pids;
+  int refused = 0;
+
+  void bind(const environment_ptr &env) {
+    builtins::register_fn(env, "note-child", [this](std::span<const value_t> a) -> value_t {
+      if (a.size() != 1)
+        return nil_value();
+      if (const auto *pid = std::get_if<int64_t>(&a[0].v)) {
+        std::lock_guard<std::mutex> lock(m);
+        pids.push_back(static_cast<int>(*pid));
+      }
+      return a[0];
+    });
+    builtins::register_fn(env, "note-refused", [this](std::span<const value_t>) -> value_t {
+      std::lock_guard<std::mutex> lock(m);
+      ++refused;
+      return nil_value();
+    });
+  }
+  std::vector<int> get() {
+    std::lock_guard<std::mutex> lock(m);
+    return pids;
+  }
+  int refused_count() {
+    std::lock_guard<std::mutex> lock(m);
+    return refused;
+  }
+};
+
+} // namespace
+
+// RT-2 (td 4.15 step 5; S3-Q4's messaging): a parent in group 0, which registers no prefix, and its
+// child in a spawn group (a frame set: app::exec_pump_frame pumps group 0 and the set's groups)
+// exchange messages both ways: the child's send reaches the parent (a key no prefix covers is
+// homed at group 0, the spawn groups being no islands), the parent's answer reaches the child's
+// wait there, and the child's report on that answer reaches the parent. The router is on while
+// the set lives, and off once it has gone.
+TEST(Router, RT02_AGroupZeroParentMeetsItsChild) {
+  rt_app a(rt_pool(2));
+  rt_node g0(a.app);
+  s3b_noted noted; // before the set, whose teardown kills what calls into it
+  noted.bind(g0.env());
+  {
+    std::unique_ptr<cvc::spawn_set> set =
+        s3b_make_set(a.app, "rt02", {.groups = 2, .how = cvc::spawn_set::drive::frame});
+    ASSERT_TRUE(set);
+    EXPECT_TRUE(a.router().active()) << "a spawn set left the router off";
+    const std::string child = R"((begin (msg-send "rt2.up" "hello")
+        (set m (get-attr (msg-recv "rt2.down") "payload"))
+        (msg-send "rt2.back" (str-concat "child got " m)) "child done"))";
+    const int pid = g0.submit("(begin (note-child (spawn-isolated " + s3b_lit(child) +
+                                  ")) (set up (get-attr (msg-recv \"rt2.up\") \"payload\")) "
+                                  "(msg-send \"rt2.down\" (str-concat up \" back\")) (str-concat "
+                                  "up \"|\" (get-attr (msg-recv \"rt2.back\") \"payload\")))",
+                              "", "rt02");
+    const auto t0 = rt_clock::now();
+    while (!g0.finished(pid) && rt_since(t0) < kRtCeiling)
+      a.app.exec_pump_frame();
+    ASSERT_TRUE(g0.finished(pid)) << "the parent never ended: " << g0.outcome(pid);
+    EXPECT_EQ(g0.outcome(pid), "hello|child got hello back");
+    const std::vector<int> kids = noted.get();
+    ASSERT_EQ(kids.size(), 1u);
+    EXPECT_FALSE(g0.sched().get_process_info(kids[0])) << "the child ran in group 0";
+    const auto t1 = rt_clock::now();
+    while (!set->ended(kids[0]) && rt_since(t1) < kRtCeiling)
+      a.app.exec_pump_frame();
+    const std::optional<published_process> row = set->ended(kids[0]);
+    ASSERT_TRUE(row) << "the child's row never reached the set's ring";
+    EXPECT_EQ(row->status, process_status::terminated);
+    EXPECT_EQ(row->owner, "rt02");
+    EXPECT_EQ(row->parent_pid, pid);
+  }
+  EXPECT_FALSE(a.router().active()) << "the router stayed on after the set went";
+}
+
+// KO-4 (S3-Q10): pool.kill_owner on the host thread during a spawn burst (two parents in groups
+// attached to the pool, a set of four attached groups, the children busy and movable) and during
+// moves (S3a's move control posted by hand from another thread, between the set's groups): the
+// call returns; when it does, no process of the owner is live in any group and no spawn entry
+// waits (the gate's in-flight count is 0); every child the parents were given a pid for is killed
+// or was never created (refused at the gate); none is created after; every move posted was done.
+TEST(Router, KO04_KillOwnerDuringSpawnsAndMoves) {
+  if (!threads_compiled_in)
+    GTEST_SKIP() << "no threads in this build";
+  cvc::pool_options po = rt_pool(4);
+  po.pump_steps = 64;
+  po.pump_seconds = kRtInf;
+  rt_app a(po);
+  if (a.pool().threads() == 0)
+    GTEST_SKIP() << "the pool has no worker";
+  cvc::exec_pool &pool = a.pool();
+  s3b_noted noted;
+  rt_node pa(a.app, "ko04a", {}, "ko04"), pb(a.app, "ko04b", {}, "ko04");
+  noted.bind(pa.env());
+  noted.bind(pb.env());
+  std::unique_ptr<cvc::spawn_set> set =
+      s3b_make_set(a.app, "ko04", {.groups = 4, .how = cvc::spawn_set::drive::attached});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 4u);
+  const std::string burst =
+      "(begin (for i (range 400) (begin (for j (range 10) nil) (try (note-child (spawn-isolated "
+      "\"(while #t nil)\")) (catch (RuntimeError e) (note-refused))))) \"burst done\")";
+  const int p1 = pa.submit(burst, "", "ko04"), p2 = pb.submit(burst, "", "ko04");
+  pool.attach(*pa.group());
+  pool.attach(*pb.group());
+  const auto service = [&] {
+    set->service();
+    pool.wait_for_work(0.0005);
+  };
+  const auto serve_until = [&](const std::function<bool()> &done) {
+    const auto t0 = rt_clock::now();
+    while (!done() && rt_since(t0) < kRtCeiling)
+      service();
+    return done();
+  };
+  ASSERT_TRUE(serve_until([&] { return noted.get().size() >= 24; })) << "the burst never began";
+
+  // The mover: one move at a time, each of a child (round robin) to the next of the set's groups.
+  struct move_counts {
+    std::atomic<int> posted{0}, done{0}, adopted{0}, killed{0};
+  };
+  auto mc = std::make_shared<move_counts>();
+  std::atomic<bool> stop_moves{false}, ko_returned{false};
+  std::thread mover([&] {
+    for (std::size_t next = 0; !stop_moves.load();) {
+      if (mc->done.load() < mc->posted.load()) {
+        std::this_thread::yield(); // the last move's done first
+        continue;
+      }
+      const std::vector<int> pids = noted.get();
+      const int pid = pids[next++ % pids.size()];
+      const std::optional<directory_entry> e = a.router().directory().find(pid);
+      int k = -1;
+      for (std::size_t i = 0; e && i < gs.size(); ++i)
+        if (e->group == gs[i]->route())
+          k = static_cast<int>(i);
+      if (k < 0)
+        continue;
+      exec_group *const to = gs[(k + 1) % gs.size()];
+      control_cmd mv;
+      mv.what = control_cmd::kind::move;
+      mv.move = std::make_shared<move_order>();
+      mv.move->to = to;
+      mv.move->to_handle = to->route();
+      mv.move->on_adopt = [mc](int, bool ok) { ++(ok ? mc->adopted : mc->killed); };
+      mv.done = [mc](bool) { ++mc->done; };
+      ++mc->posted;
+      if (!e->group.post_control(pid, std::move(mv)))
+        --mc->posted;
+    }
+  });
+  std::thread watchdog([&] {
+    if (!rt_wait_for([&] { return ko_returned.load() || stop_moves.load(); }, 2 * kRtCeiling)) {
+      std::fprintf(stderr, "KO-4: pool.kill_owner never returned (hung)\n");
+      std::abort();
+    }
+  });
+  struct joiner {
+    std::atomic<bool> &stop;
+    std::thread &a, &b;
+    ~joiner() {
+      stop.store(true);
+      if (a.joinable())
+        a.join();
+      if (b.joinable())
+        b.join();
+    }
+  } join_both{stop_moves, mover, watchdog};
+  const bool moving = serve_until([&] { return mc->posted.load() >= 8; });
+  EXPECT_TRUE(moving) << "the mover posted no move";
+
+  std::size_t placed_at_kill = noted.get().size();
+  bool returned = false;
+  try {
+    pool.kill_owner("ko04");
+    returned = true;
+  } catch (const std::exception &e) {
+    ADD_FAILURE() << "kill_owner threw: " << e.what();
+  }
+  ko_returned.store(true);
+  ASSERT_TRUE(returned);
+  // At its return: nothing of the owner live, no spawn entry waiting, nothing in flight.
+  std::size_t live = pa.sched().live_processes() + pb.sched().live_processes();
+  std::uint64_t spawned = 0;
+  for (exec_group *g : gs) {
+    live += g->sched().live_processes();
+    spawned += g->sched().move_counters().spawned;
+  }
+  EXPECT_EQ(live, 0u) << "a process of the owner was live, or a spawn entry waited";
+  EXPECT_EQ(a.router().owner_gate("ko04")->in_flight(), 0u);
+  stop_moves.store(true);
+  mover.join();
+  watchdog.join();
+
+  // Later: still none live, none created since; each child killed or never created.
+  EXPECT_TRUE(serve_until([&] { return mc->done.load() >= mc->posted.load(); }))
+      << "a move's done never came: " << mc->done.load() << " of " << mc->posted.load();
+  std::uint64_t spawned_after = 0;
+  std::size_t live_after = 0;
+  for (exec_group *g : gs) {
+    live_after += g->sched().live_processes();
+    spawned_after += g->sched().move_counters().spawned;
+  }
+  EXPECT_EQ(live_after, 0u);
+  EXPECT_EQ(spawned_after, spawned) << "a child was created after kill_owner returned";
+  const std::vector<int> kids = noted.get();
+  int killed = 0, never = 0;
+  for (const int c : kids) {
+    std::optional<process_status> status;
+    for (exec_group *g : gs)
+      pool.with_group(*g, [&] {
+        if (const std::optional<process_info> i = g->sched().get_process_info(c))
+          status = i->status;
+      });
+    if (!status)
+      ++never;
+    else if (*status == process_status::killed)
+      ++killed;
+    else
+      ADD_FAILURE() << "child " << c << " is " << to_string(*status) << " after kill_owner";
+  }
+  pool.with_group(*pa.group(), [&] { EXPECT_TRUE(rt_finished(pa.sched(), p1)); });
+  pool.with_group(*pb.group(), [&] { EXPECT_TRUE(rt_finished(pb.sched(), p2)); });
+  std::printf("KO-4: %zu children when kill_owner began, %zu in all (%d killed, %d never created, "
+              "%d refused); moves: %d posted, %d adopted, %d killed at their target\n",
+              placed_at_kill, kids.size(), killed, never, noted.refused_count(), mc->posted.load(),
+              mc->adopted.load(), mc->killed.load());
+  set.reset();
+  EXPECT_EQ(mc->done.load(), mc->posted.load()) << "a move was dropped";
+}
+
+// --- S3b (P) ---
+//
+// pool.kill_owner closes the owner's gate (S3.md S3b.4, S3-Q10): the gate closed before the
+// directory is read and reopened on every way out, the wait after the rounds for what is in flight
+// (its targets read again each round), and that wait's bound. Spawn entries are posted by hand as
+// spawn-isolated's set posts them: the pid drawn from the app's source, the gate entered, the
+// directory written, the post. A token held by one of the test's threads stands in for a target
+// this thread may not drain, and its group's pending command says kill_owner has read the
+// directory (it posts after the read).
+
+namespace {
+
+using p_clock = std::chrono::steady_clock;
+
+// Polls `done` until it holds or `seconds` pass: a hang guard only (rule 7). Whether it held.
+bool p_until(const std::function<bool()> &done, double seconds = 30.0) {
+  const p_clock::time_point give_up =
+      p_clock::now() +
+      std::chrono::duration_cast<p_clock::duration>(std::chrono::duration<double>(seconds));
+  while (!done()) {
+    if (p_clock::now() > give_up)
+      return false;
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+// An app with a pool, and groups of its fork-join side: nothing pumps them but kill_owner's
+// drains and the test's own threads.
+struct p_world {
+  cvc::app app;
+  std::vector<std::unique_ptr<se::exec_group>> groups;
+  explicit p_world(unsigned threads = 1) {
+    c_tests::quiet_rates(app);
+    app.root()("state_exec.locks.threading").value(std::string("shared"));
+    cvc::pool_options po;
+    po.threads = threads;
+    app.exec_pool(po);
+  }
+  ~p_world() { groups.clear(); }
+  se::exec_group &make(const char *name,
+                       const std::function<void(se::exec_group::options &)> &tweak = {}) {
+    se::exec_group::options o;
+    o.name = name;
+    o.app = &app;
+    if (tweak)
+      tweak(o);
+    groups.push_back(std::make_unique<se::exec_group>(std::move(o)));
+    return *groups.back();
+  }
+  cvc::exec_pool &pool() { return app.exec_pool(); }
+  se::exec_directory &dir() { return app.exec_router().directory(); }
+  std::shared_ptr<se::detail::owner_gate> gate(const std::string &owner) {
+    return app.exec_router().owner_gate(owner);
+  }
+  // A process of `owner` in `g`, made and listed, never stepped.
+  int process_of(se::exec_group &g, const std::string &owner) {
+    se::execute_options o;
+    o.owner = owner;
+    const int pid = g.execute(std::string("(+ 1 2)"), o);
+    EXPECT_TRUE(dir().find(pid));
+    return pid;
+  }
+};
+
+// One of `owner`'s spawn entries, as spawn-isolated's set makes it: its pid drawn and the gate
+// entered at construction; post() writes the directory entry and posts it to `to`. What placed and
+// the end hook hear lands in `log`.
+struct p_spawn {
+  int pid;
+  std::string owner;
+  std::shared_ptr<se::detail::owner_gate> gate;
+  bool entered;
+  t3_log log;
+  p_spawn(p_world &w, std::string who)
+      : pid(w.app.exec_pid_source()->fetch_add(1)), owner(std::move(who)), gate(w.gate(owner)),
+        entered(gate->enter()) {}
+  bool post(p_world &w, se::exec_group &to) {
+    w.dir().add(pid, to.route(), owner);
+    se::execute_options o;
+    o.owner = owner;
+    o.on_end = log.on_end();
+    auto pp = t3_spawn(pid, "(+ 1 2)", std::move(o));
+    pp->gate = gate;
+    pp->placed = log.on_placed();
+    return to.sched().post_process(std::move(pp));
+  }
+};
+
+using p_placed = std::vector<std::pair<int, bool>>;
+
+// A spawn entry posted before kill_owner to a group nothing else pumps: kill_owner drains it there
+// under the closed gate, so the child is refused (placed false, its end hook told owner_reaped, its
+// directory entry erased), never made; the owner's process elsewhere is killed; the call returns,
+// nothing in flight, the gate open again. Before the gate, the child was made and then killed.
+TEST(PoolKillOwnerGate, ASpawnEntryQueuedAtAnUndrivenGroupIsRefused) {
+  for (const unsigned threads : {0u, 1u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    p_world w(threads);
+    se::exec_group &a = w.make("a");
+    se::exec_group &b = w.make("b");
+    const int older = w.process_of(a, "X");
+    p_spawn s(w, "X");
+    ASSERT_TRUE(s.entered);
+    ASSERT_TRUE(s.post(w, b));
+    w.pool().kill_owner("X");
+    EXPECT_EQ(s.log.placed, (p_placed{{s.pid, false}}));
+    ASSERT_EQ(s.log.ended.size(), 1u);
+    EXPECT_EQ(std::get<2>(s.log.ended[0]), "owner_reaped");
+    EXPECT_FALSE(b.sched().get_process_info(s.pid));
+    EXPECT_FALSE(w.dir().find(s.pid));
+    EXPECT_EQ(b.sched().move_counters().spawn_refused, 1u);
+    EXPECT_EQ(b.sched().move_counters().spawned, 0u);
+    EXPECT_EQ(c_tests::status_of(a.sched(), older), se::process_status::killed);
+    EXPECT_EQ(s.gate->in_flight(), 0u);
+    EXPECT_FALSE(s.gate->closing());
+  }
+}
+
+// A spawn entry whose directory entry is written after kill_owner read the directory: its gate
+// entered before kill_owner closes it, its post held by another thread until kill_owner's command
+// is in a's ingress (a's token held there meanwhile). The rounds never list b; the wait for the
+// gate reads the directory again, finds b and drains it here, so the child is refused, never made,
+// and the call returns. Without that wait it returned with the entry queued, and b's next drain
+// made the child.
+TEST(PoolKillOwnerGate, ASpawnEntryListedAfterTheReadIsRefused) {
+  p_world w;
+  se::exec_group &a = w.make("a");
+  se::exec_group &b = w.make("b");
+  const int older = w.process_of(a, "X");
+  p_spawn s(w, "X");
+  ASSERT_TRUE(s.entered);
+  std::atomic<bool> held{false}, back{false};
+  bool read_first = false, taken = false;
+  std::thread holder([&] {
+    se::async_scheduler::pump_owner_scope token(a.sched());
+    held = true;
+    read_first = p_until([&] { return a.sched().has_pending_control(); });
+    taken = s.post(w, b);      // listed now, after kill_owner's read
+    a.sched().drain_ingress(); // kill_owner's command applied, and the token let go
+  });
+  ASSERT_TRUE(p_until([&] { return held.load(); }));
+  std::thread killer([&] {
+    w.pool().kill_owner("X");
+    back = true;
+  });
+  holder.join();
+  const bool returned = r_wait_for(back, 30.0); // a hang guard only
+  killer.join();
+  EXPECT_TRUE(read_first) << "kill_owner's command never reached a";
+  EXPECT_TRUE(returned);
+  ASSERT_TRUE(taken);
+  EXPECT_EQ(s.log.placed, (p_placed{{s.pid, false}}));
+  EXPECT_FALSE(b.sched().get_process_info(s.pid));
+  EXPECT_FALSE(w.dir().find(s.pid));
+  EXPECT_EQ(s.gate->in_flight(), 0u);
+  EXPECT_FALSE(s.gate->closing());
+  EXPECT_EQ(c_tests::status_of(a.sched(), older), se::process_status::killed);
+  t3_world::pump(b); // nothing left there to make the child later
+  EXPECT_EQ(s.log.placed.size(), 1u);
+  EXPECT_FALSE(b.sched().get_process_info(s.pid));
+}
+
+// A throw reopens the gate (its RAII guard): an inline drain that throws (a query ahead of a spawn
+// entry and kill_owner's command), which kill_owner rethrows once the rest is applied (the child
+// refused, the process killed); and a refusal after the close (from inside the pump of a group the
+// owner has a process in, std::logic_error).
+TEST(PoolKillOwnerGate, AThrowReopensTheGate) {
+  {
+    SCOPED_TRACE("an inline drain that throws");
+    p_world w;
+    se::exec_group &b = w.make("b");
+    const int older = w.process_of(b, "X");
+    ASSERT_TRUE(b.sched().post_control(
+        -1, query([](se::scheduler_base &) { throw std::runtime_error("the query threw"); })));
+    p_spawn s(w, "X");
+    ASSERT_TRUE(s.entered);
+    ASSERT_TRUE(s.post(w, b));
+    EXPECT_THROW(w.pool().kill_owner("X"), std::runtime_error);
+    EXPECT_FALSE(s.gate->closing());
+    EXPECT_EQ(s.gate->in_flight(), 0u);
+    EXPECT_EQ(s.log.placed, (p_placed{{s.pid, false}}));
+    EXPECT_EQ(c_tests::status_of(b.sched(), older), se::process_status::killed);
+  }
+  {
+    SCOPED_TRACE("refused inside a pump, after the close");
+    p_world w;
+    const std::shared_ptr<se::detail::owner_gate> gate = w.gate("x");
+    bool refused = false, closed_after = true;
+    se::exec_group &g = w.make("g", [&](se::exec_group::options &o) {
+      o.pump_hook_for_test = [&](se::exec_group &) {
+        try {
+          w.pool().kill_owner("x");
+        } catch (const std::logic_error &) {
+          refused = true;
+        }
+        closed_after = gate->closing();
+      };
+    });
+    const int own = w.process_of(g, "x");
+    g.pump(se::pump_budget{10, kT3Inf});
+    EXPECT_TRUE(refused);
+    EXPECT_FALSE(closed_after);
+    EXPECT_FALSE(gate->closing());
+    EXPECT_NE(c_tests::status_of(g.sched(), own), se::process_status::killed);
+  }
+}
+
+// Two kill_owners of one owner nest (the gate counts its closers): the first returns while the
+// second still waits on a group only it listed (c, given its process after the first read the
+// directory, its token held by another thread), and the gate is still closed then; it opens once
+// the second returns.
+TEST(PoolKillOwnerGate, TwoKillOwnersOfOneOwnerNest) {
+  p_world w;
+  se::exec_group &a = w.make("a");
+  se::exec_group &c = w.make("c");
+  const int in_a = w.process_of(a, "X");
+  const std::shared_ptr<se::detail::owner_gate> gate = w.gate("X");
+  std::atomic<bool> a_held{false}, c_held{false}, free_a{false}, free_c{false};
+  std::atomic<bool> back1{false}, back2{false};
+  // Holds `s`'s token until `go`, then drains it and lets go.
+  const auto hold = [](se::async_scheduler &s, std::atomic<bool> &held, std::atomic<bool> &go) {
+    se::async_scheduler::pump_owner_scope token(s);
+    held = true;
+    p_until([&] { return go.load(); }, 120.0);
+    s.drain_ingress();
+  };
+  std::thread ha([&] { hold(a.sched(), a_held, free_a); });
+  ASSERT_TRUE(p_until([&] { return a_held.load(); }));
+  std::thread k1([&] {
+    w.pool().kill_owner("X");
+    back1 = true;
+  });
+  // k1 has read the directory (its command is in a's ingress); c's process comes after.
+  const bool k1_read = p_until([&] { return a.sched().has_pending_control(); });
+  const bool closed_by_k1 = gate->closing();
+  const int in_c = w.process_of(c, "X");
+  std::thread hc([&] { hold(c.sched(), c_held, free_c); });
+  const bool c_was_held = p_until([&] { return c_held.load(); });
+  std::thread k2([&] {
+    w.pool().kill_owner("X");
+    back2 = true;
+  });
+  const bool k2_read = p_until([&] { return c.sched().has_pending_control(); });
+  free_a = true;
+  ha.join();
+  const bool k1_back = r_wait_for(back1, 30.0); // hang guards only
+  const bool k2_still_waiting = !back2.load();
+  const bool closed_by_k2 = gate->closing();
+  free_c = true;
+  hc.join();
+  const bool k2_back = r_wait_for(back2, 30.0);
+  k1.join();
+  k2.join();
+  EXPECT_TRUE(k1_read);
+  EXPECT_TRUE(closed_by_k1);
+  EXPECT_TRUE(c_was_held);
+  EXPECT_TRUE(k2_read);
+  EXPECT_TRUE(k1_back);
+  EXPECT_TRUE(k2_still_waiting) << "the second returned before c was drained";
+  EXPECT_TRUE(closed_by_k2) << "the first kill_owner's reopen opened the gate the second closed";
+  EXPECT_TRUE(k2_back);
+  EXPECT_FALSE(gate->closing());
+  EXPECT_EQ(gate->in_flight(), 0u);
+  EXPECT_EQ(c_tests::status_of(a.sched(), in_a), se::process_status::killed);
+  EXPECT_EQ(c_tests::status_of(c.sched(), in_c), se::process_status::killed);
+}
+
+// The wait's bound (S3-Q10: the call returns): a spawn entry listed after the read at a group
+// whose token another thread holds throughout (a target no thread drives, and this one may not):
+// once the gate's count has not fallen for 10 s, kill_owner logs it and returns, the gate open
+// again. The entry is still queued, and its target, drained later, makes the child: the one case
+// in which a child comes after kill_owner returns. (This case takes the bound's 10 s.)
+TEST(PoolKillOwnerGate, AnUndrivenTargetEndsTheWaitAtItsBound) {
+  p_world w;
+  se::exec_group &a = w.make("a");
+  se::exec_group &b = w.make("b");
+  const int older = w.process_of(a, "X");
+  p_spawn s(w, "X");
+  ASSERT_TRUE(s.entered);
+  std::atomic<bool> held{false}, back{false}, free_b{false};
+  bool read_first = false, taken = false;
+  std::thread holder([&] {
+    std::optional<se::async_scheduler::pump_owner_scope> ta(std::in_place, a.sched());
+    se::async_scheduler::pump_owner_scope tb(b.sched());
+    held = true;
+    read_first = p_until([&] { return a.sched().has_pending_control(); });
+    taken = s.post(w, b); // listed after kill_owner's read, at b, held here
+    a.sched().drain_ingress();
+    ta.reset(); // a is done; b stays held
+    p_until([&] { return free_b.load(); }, 120.0);
+    b.sched().drain_ingress();
+  });
+  ASSERT_TRUE(p_until([&] { return held.load(); }));
+  std::thread killer([&] {
+    w.pool().kill_owner("X");
+    back = true;
+  });
+  const bool returned = r_wait_for(back, 60.0); // a hang guard only: the bound is 10 s
+  const bool open_after = !s.gate->closing();
+  const std::uint64_t left = s.gate->in_flight();
+  const bool none_placed = s.log.placed.empty();
+  free_b = true;
+  holder.join();
+  killer.join();
+  EXPECT_TRUE(read_first);
+  ASSERT_TRUE(taken);
+  EXPECT_TRUE(returned) << "kill_owner waited past its bound";
+  EXPECT_TRUE(open_after);
+  EXPECT_EQ(left, 1u);
+  EXPECT_TRUE(none_placed);
+  EXPECT_EQ(s.log.placed, (p_placed{{s.pid, true}})); // b drained with the gate open
+  EXPECT_EQ(s.gate->in_flight(), 0u);
+  EXPECT_EQ(c_tests::status_of(a.sched(), older), se::process_status::killed);
+  // The child b made is still there: its group's teardown kills it, and its end hook writes s.log,
+  // so the groups go now, before s (declared after w) does.
+  w.groups.clear();
+}
+
+// A kill_owner refused from inside a target's pump (C-m5) leaves the owner's gate alone: it is
+// refused on a directory read taken before the close, so a spawn or move of the owner entering
+// the gate meanwhile is never refused because of it. Another thread enters and leaves the gate
+// without pause across the refused call; every enter succeeds, and the gate is open after. (The
+// directory holds 100000 entries of another owner, so the read that came after the close, and
+// before the refusal, used to keep the gate closed long enough for that thread to see it.)
+TEST(PoolKillOwnerGate, ARefusedCallNeverClosesTheGate) {
+  p_world w;
+  const std::shared_ptr<se::detail::owner_gate> gate = w.gate("x");
+  se::exec_group &f = w.make("f");
+  constexpr int kFiller = 100000;
+  const int first = w.app.exec_pid_source()->fetch_add(kFiller);
+  for (int i = 0; i < kFiller; ++i)
+    w.dir().add(first + i, f.route(), "y");
+  std::atomic<bool> entering{false}, stop{false};
+  std::atomic<std::uint64_t> enters{0}, refused_enters{0};
+  std::thread enterer([&] {
+    while (!stop.load()) {
+      if (gate->enter())
+        gate->leave();
+      else
+        refused_enters.fetch_add(1);
+      enters.fetch_add(1);
+      entering = true;
+    }
+  });
+  bool refused = false;
+  std::uint64_t enters_during = 0;
+  se::exec_group &g = w.make("g", [&](se::exec_group::options &o) {
+    o.pump_hook_for_test = [&](se::exec_group &) {
+      const std::uint64_t before = enters.load();
+      try {
+        w.pool().kill_owner("x");
+      } catch (const std::logic_error &) {
+        refused = true;
+      }
+      enters_during = enters.load() - before;
+    };
+  });
+  const int own = w.process_of(g, "x");
+  const bool started = p_until([&] { return entering.load(); });
+  g.pump(se::pump_budget{10, kT3Inf});
+  stop = true;
+  enterer.join();
+  for (int i = 0; i < kFiller; ++i)
+    w.dir().remove(first + i);
+  EXPECT_TRUE(started);
+  EXPECT_TRUE(refused);
+  EXPECT_EQ(refused_enters.load(), 0u)
+      << "the refused call closed the gate (" << enters_during << " enters during it)";
+  EXPECT_FALSE(gate->closing());
+  EXPECT_EQ(gate->in_flight(), 0u);
+  EXPECT_NE(c_tests::status_of(g.sched(), own), se::process_status::killed);
+}
+
+} // namespace

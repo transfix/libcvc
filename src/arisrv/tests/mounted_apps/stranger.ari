@@ -1,0 +1,8 @@
+# Not in tests/mounted_apps.ari's catalog, so it runs sandboxed, as file:<its directory>
+# (ARIADNE_SHELL.md 4.12). A sandboxed application never gets a secret from the host's environment:
+# its env: token refuses the mount (transfix/libcvc#1683).
+meta: { name: Stranger, min_libcvc: 4.0.12 }
+relay:
+  url: grpc://127.0.0.1:1
+  token: env:MOUNTED_BETA_TOKEN
+  subscribe: [svc]

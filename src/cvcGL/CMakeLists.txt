@@ -1153,6 +1153,12 @@ add_executable(cvcgl_local_user test/cvcgl_local_user.cpp)
 target_link_libraries(cvcgl_local_user PRIVATE cvcGL)
 add_test(NAME cvcgl_local_user COMMAND cvcgl_local_user)
 
+# OW7g: every world a drawn host draws in a local holon of its own -- the main scene's, a scenes:
+# entry's, a mounted document's -- on the frame's thread and on threads of their own.
+add_executable(cvcgl_scene_holons test/cvcgl_scene_holons.cpp)
+target_link_libraries(cvcgl_scene_holons PRIVATE cvcGL)
+add_test(NAME cvcgl_scene_holons COMMAND cvcgl_scene_holons)
+
 # AriRuntime switching documents (arigl's gallery): each load clears the last one's scene.
 add_executable(cvcgl_ari_switch test/cvcgl_ari_switch.cpp)
 target_link_libraries(cvcgl_ari_switch PRIVATE cvcGL)
@@ -1198,6 +1204,12 @@ add_test(NAME cvcgl_imgui_tabs_list COMMAND cvcgl_imgui_tabs_list)
 add_executable(cvcgl_imgui_table test/cvcgl_imgui_table.cpp)
 target_link_libraries(cvcgl_imgui_table PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_table COMMAND cvcgl_imgui_table)
+# SDK-7: a table's selectable rows (a click, Ctrl, a double-click, a row's button keeping its
+# click, a row's menu) and the tree (its arrow, a click, a double-click, a node's menu), through
+# ImGui's own mouse input on a bare context (no GL).
+add_executable(cvcgl_imgui_tree_table test/cvcgl_imgui_tree_table.cpp)
+target_link_libraries(cvcgl_imgui_tree_table PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_tree_table COMMAND cvcgl_imgui_tree_table)
 add_executable(cvcgl_imgui_radio test/cvcgl_imgui_radio.cpp)
 target_link_libraries(cvcgl_imgui_radio PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_radio COMMAND cvcgl_imgui_radio)
@@ -1286,6 +1298,12 @@ add_test(NAME cvcgl_imgui_chat_widgets COMMAND cvcgl_imgui_chat_widgets)
 add_executable(cvcgl_imgui_context_menu test/cvcgl_imgui_context_menu.cpp)
 target_link_libraries(cvcgl_imgui_context_menu PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_context_menu COMMAND cvcgl_imgui_context_menu)
+# Windows move by their title bar (ImGuiOverlay, cvc::gl::ui::DragWindowAnywhere, `drag_anywhere:`),
+# and a drag over an Ariadne text, rich text or text view selects a part of it for Ctrl+C and the
+# context menu's Copy (docs/ARIADNE.md §5.9, §5.28).
+add_executable(cvcgl_imgui_text_select test/cvcgl_imgui_text_select.cpp)
+target_link_libraries(cvcgl_imgui_text_select PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_text_select COMMAND cvcgl_imgui_text_select)
 # The keys ImGuiOverlay hands ImGui under both of VTK's names for them: X11's (its own windows)
 # and a browser's (KeyboardEvent.key: Enter, Backspace, ArrowLeft). No window, no GL.
 add_executable(cvcgl_imgui_key_names test/cvcgl_imgui_key_names.cpp)
@@ -2066,7 +2084,7 @@ endif()
 # (CMake/CvcHostStack.cmake). Names not built here are skipped.
 include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden cvcgl_ariadne_views
-                        cvcgl_local_user
+                        cvcgl_local_user cvcgl_scene_holons
                         cvcgl_shell_remote_golden
                         cvcgl_ariadne_volume_restyle
                         cvcgl_ariadne_view_stacking cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench

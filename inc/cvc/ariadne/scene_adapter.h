@@ -23,6 +23,7 @@ namespace ariadne {
 struct Scene;      // the parsed scene (scene.h)
 struct LoadResult; // the loaded document (loader.h)
 class SceneWorld;  // the scene's world (scene_world.h)
+class world_worker; // the holon that steps it (world_worker.h)
 
 class SceneAdapter {
 public:
@@ -146,6 +147,9 @@ public:
   // that reaches into it (AppRuntime::running_world). Null when there is none, which is the
   // default.
   virtual SceneWorld *scene_world() const { return nullptr; }
+  // The local holon scene_world() runs in (OW7e), for a host that takes its lock to reach into the
+  // world between frames (AppRuntime::lock_world). Null when none steps it, which is the default.
+  virtual world_worker *scene_worker() const { return nullptr; }
 
   // Per-frame scene service (volume-render/slice tickers, …). Called once per
   // AppRuntime::drain(), after sync_visibility(). A no-op until something has been

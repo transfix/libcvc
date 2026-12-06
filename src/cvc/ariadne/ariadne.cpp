@@ -13,6 +13,7 @@
 #include "settings_emit.h"  // Kind::Settings (the key walk, its write watch, the edits)
 #include "table_emit.h"     // Kind::Table (the sort format, the header row)
 #include "tf_editor_emit.h" // Kind::TfEditor (model / overlay / view state edges)
+#include "tree_emit.h"      // Kind::Tree (the visible nodes, the open set, the selection)
 
 #include <algorithm>
 #include <atomic>
@@ -54,6 +55,7 @@
 #include <cvc/core/exec_pool.h>    // an isolated document's pump; in_pump_all (host-thread calls)
 #include <cvc/core/notify.h>       // §5.24 the feed the tray's bell shows
 #include <cvc/core/server_clock.h> // §5.22 the relay's time, in the clock's tooltip
+#include <cvc/core/spawn_set.h>    // a document's spawn set (S3-Q12)
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>      // ictx.host: each lane's async host (S1.9)
 #include <cvc/state/state_exec/async_scheduler.h> // §4.7 app-wide action scheduler (exec_scheduler)
@@ -82,6 +84,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility> // exchange
 #include <vector>
 
@@ -385,7 +388,10 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
     const auto has_tok = [](const std::string &s) {
       return s.find(kIndexToken) != std::string::npos || s.find(kKeyToken) != std::string::npos;
     };
-    bool any = has_tok(out.table->rows);
+    // Its selection's key and handlers too; row_key: is a row's template, its {i} the row.
+    const RowSelect &s = out.table->select;
+    bool any = has_tok(out.table->rows) || has_tok(s.selection) || has_tok(s.on_select) ||
+               has_tok(s.on_activate);
     for (const TableColumn &c : out.table->columns)
       any = any || has_tok(c.label);
     if (any) {
@@ -393,7 +399,29 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
       sub(tbl->rows);
       for (TableColumn &c : tbl->columns)
         sub(c.label);
+      sub(tbl->select.selection);
+      sub(tbl->select.on_select);
+      sub(tbl->select.on_activate);
       out.table = std::move(tbl);
+    }
+  }
+  // A tree's selection key, label field and handlers (rows.{i}.files).
+  if (out.tree) {
+    const auto has_tok = [](const std::string &s) {
+      return s.find(kIndexToken) != std::string::npos || s.find(kKeyToken) != std::string::npos;
+    };
+    const TreeSpec &t0 = *out.tree;
+    if (has_tok(t0.select.selection) || has_tok(t0.select.on_select) ||
+        has_tok(t0.select.on_activate) || has_tok(t0.on_expand) || has_tok(t0.field) ||
+        has_tok(t0.empty)) {
+      auto tr = std::make_shared<TreeSpec>(t0);
+      sub(tr->select.selection);
+      sub(tr->select.on_select);
+      sub(tr->select.on_activate);
+      sub(tr->on_expand);
+      sub(tr->field);
+      sub(tr->empty);
+      out.tree = std::move(tr);
     }
   }
   // §12: and its parent-scope holes are {i}-substituted too, so an instance can grant a
@@ -1694,12 +1722,10 @@ bool isolate_documents_on(cvc::state &root) {
   return v == "1" || v == "true";
 }
 
-// ariadne.exec.parallel_actions (S3d, S3-Q11): the action groups an isolated `any` document gets
-// beside its own group, read as isolate_documents is. 0 (the default), unset, or not a whole number
-// of at least 1: none. At most kMaxActionGroups.
-constexpr int kMaxActionGroups = 64;
-int parallel_actions_on(cvc::state &root) {
-  cvc::state *node = root.findDescendant("ariadne.exec.parallel_actions");
+// A count of groups in the app tree at `path`, read as isolate_documents is: 0 when unset, or not a
+// whole number of at least 1; at most `most`, which a whole number past any limit counts as.
+int group_count_on(cvc::state &root, const char *path, int most) {
+  cvc::state *node = root.findDescendant(path);
   if (!node)
     return 0;
   const std::string v = node->value();
@@ -1708,10 +1734,25 @@ int parallel_actions_on(cvc::state &root) {
   unsigned long long k = 0;
   const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), k);
   if (ec == std::errc::result_out_of_range)
-    return kMaxActionGroups; // a whole number past any limit counts as the most
+    return most; // a whole number past any limit counts as the most
   if (ec != std::errc() || end != v.data() + v.size() || k < 1)
     return 0;
-  return static_cast<int>(std::min<unsigned long long>(k, kMaxActionGroups));
+  return static_cast<int>(std::min<unsigned long long>(k, static_cast<unsigned long long>(most)));
+}
+
+// ariadne.exec.parallel_actions (S3d, S3-Q11): the action groups an isolated `any` document gets
+// beside its own group. 0 (the default): none. At most kMaxActionGroups.
+constexpr int kMaxActionGroups = 64;
+int parallel_actions_on(cvc::state &root) {
+  return group_count_on(root, "ariadne.exec.parallel_actions", kMaxActionGroups);
+}
+
+// ariadne.exec.spawn_groups (S3b, S3-Q12): the groups of the spawn set an isolated `any` document
+// gets, where its spawn-isolated children run. 0 (the default): none, and they run in the caller's
+// group. At most kMaxSpawnGroups, as parallel_actions.
+constexpr int kMaxSpawnGroups = 64;
+int spawn_groups_on(cvc::state &root) {
+  return group_count_on(root, "ariadne.exec.spawn_groups", kMaxSpawnGroups);
 }
 
 // The channels a program names statically: the string-literal first argument of each (msg-send
@@ -2479,7 +2520,21 @@ struct Runtime::Impl {
     cvc::frame_group_handle frame_handle; // its registration; goes before the group
   };
   std::vector<std::unique_ptr<ActionGroup>> action_groups_; // go before group_
-  bool document_set_ = false;                               // set_root has given it a document
+  // ---- a document's spawn set (threaded Stage 3, S3b, S3-Q12) ----
+  // ariadne.exec.spawn_groups: k groups of a spawn set (spawn_set.h) beside an isolated `any`
+  // document's group_, made with it (ensure_placement) and retired with it, driven as frame groups,
+  // in the document's host family: its spawn-isolated children run there (a group-0 or `host`
+  // document has none, and its children run in the caller's group, the intrinsic's fallback). The
+  // set calls spawn_child on a view of the parent's context, so children_in gives each of its
+  // groups its own record: the set calls the child's spawned(pid) on that group's thread, and that
+  // group's steps record their forks and spawns there too, so one thread writes each list.
+  struct SpawnGroup {
+    std::vector<int> children; // the children spawned in it, reaped by the sweep; outlives it
+    cvc::state_exec::exec_group *group = nullptr; // the set's
+  };
+  std::vector<std::unique_ptr<SpawnGroup>> spawn_groups_; // outlive the set's groups
+  std::unique_ptr<cvc::spawn_set> spawn_set_; // goes before the records, the action groups, group_
+  bool document_set_ = false;                 // set_root has given it a document
   bool placement_decided_ = false;       // for the document set_root last gave
   std::string isolation_reason_ = "no document has been set yet";
   std::string logged_reason_; // the last reason decided with a document set (the log's)
@@ -2503,6 +2558,10 @@ struct Runtime::Impl {
     std::vector<std::shared_ptr<ActionContext>> contexts; // go after the group
     // Its action groups (S3d), retired with it and destroyed with it, before the contexts.
     std::vector<std::unique_ptr<ActionGroup>> action_groups;
+    // Its spawn set (S3b), retired with it (spawn_set::retire) and destroyed first: the set's
+    // groups go before their records.
+    std::vector<std::unique_ptr<SpawnGroup>> spawn_groups;
+    std::unique_ptr<cvc::spawn_set> spawn_set;
   };
   std::vector<RetiredGroup> retired_groups_;
   std::vector<std::shared_ptr<ActionContext>> retired_contexts_;
@@ -2540,12 +2599,12 @@ struct Runtime::Impl {
                                           cvc::state_exec::intrinsics_context &)> &fill) const;
   // The scheduler the document's processes run on now: its group's, or group 0's.
   cvc::state_exec::async_scheduler &current_sched();
-  // S3d: the document's group or the action group whose scheduler is `sched`; null for group 0 or
-  // a scheduler that is none of them (spawn_child's; S3b adds the spawn groups). Any thread, while
-  // the groups are not being made or retired (the host thread does that outside a pump).
+  // S3d: the document's group, the action group or (S3b) the spawn group whose scheduler is
+  // `sched`; null for group 0 or a scheduler that is none of them (spawn_child's). Any thread,
+  // while the groups are not being made or retired (the host thread does that outside a pump).
   cvc::state_exec::exec_group *group_for(const cvc::state_exec::scheduler_base *sched) const;
-  // S3d: where the children spawned in `group` (group_for's answer) are recorded: an action
-  // group's own list, else spawned_children_ (group_'s or group 0's).
+  // S3d: where the children spawned in `group` (group_for's answer) are recorded: an action or
+  // (S3b) a spawn group's own list, else spawned_children_ (group_'s or group 0's).
   std::vector<int> &children_in(cvc::state_exec::exec_group *group);
   // S3d (S3-Q11): the action group a fire-once action at `scope` runs in, the one with the fewest
   // live actions (the first of them on a tie); null for the document's group: there are no action
@@ -2553,7 +2612,10 @@ struct Runtime::Impl {
   // store, and every scheduler resets the accounts it knows each frame), or it runs as a sandboxed
   // principal (the spawn cap, ps and the process verbs count its own scheduler). So a mount's
   // processes, its children included, are all in the document's group, where quit_app, close_mount
-  // and measure_mounts look for them. Host thread, after ensure_placement.
+  // and measure_mounts look for them. Its spawn-isolated children (S3b) are the exception: they run
+  // in the spawn groups, where quit_app (and close_mount, through it) kills them, and
+  // measure_mounts does not count them, since a mount's budget does not extend to isolated
+  // children (S3-Q4). Host thread, after ensure_placement.
   cvc::state_exec::exec_group *place_action(const std::string &scope);
   // has? in an `any` group, which a worker may pump: the facts and names drain_begin snapshotted
   // on the host thread (S1-Q7), read under names_mutex.
@@ -2637,8 +2699,21 @@ struct Runtime::Impl {
   // persists to a later frame), and the residents and children.
   void sweep_actions(cvc::state_exec::async_scheduler &sched);
   // sweep_actions where the document's processes run: its group's scheduler, else group 0's once
-  // it has used it (nothing to sweep before).
+  // it has used it (nothing to sweep before); and (S3b) the children in its spawn groups.
   void sweep_document();
+  // Reap the finished children of `children` on `on`, reporting a killed or failed one as
+  // sweep_actions does a spawned program, and keep the rest (S3b: a spawn group's).
+  void reap_spawned(cvc::state_exec::async_scheduler &on, std::vector<int> &children);
+  // S3b (R3b F1): quit_app's first step for the spawn groups. A child is made when its spawn group
+  // applies its entry, at that group's next drain, and frame groups are pumped once a frame, so an
+  // entry posted after its group's pump waits for the next frame; a Quit between frames would miss
+  // the child, and the owner gate cannot help (every mount shares the Runtime's owner). So each
+  // spawn group's ingress is applied here, on the host thread under the group's token, and the
+  // queued children exist when quit_app kills by scope. Between frames nothing pumps the frame
+  // groups, and a drain steps no process: it applies what the group's next pump would apply
+  // first, in the order posted. A group a pump holds is left to that pump (logged: a child queued
+  // there is made there and runs on). Host thread, outside a pump; `scope` names the app.
+  void apply_queued_spawns(const std::string &scope) noexcept;
 
   // §7.1 resident on:tick handler. tick_script_ is the author's per-frame body (empty = none).
   // ensure_tick_resident() submits ONE long-lived process (idempotent) that loops
@@ -2919,10 +2994,48 @@ struct Runtime::Impl {
   const MenuEvent *menu_event = nullptr;
   std::uint64_t walk_no = 0;
   Runtime::ContextPick main_view_pick;
+  // `extra`: fields of the menu's own after the standard ones (a table's row, a tree's node).
   MenuEvent context_event(const Widget &w, ContextMenuOver over, const ContextMenuOpen &o,
-                          const Runtime::ContextPick &pick) const;
-  void emit_context_menu(const Widget &w, ContextMenuOver over, const Runtime::ContextPick &pick);
+                          const Runtime::ContextPick &pick, const EventValues &extra = {}) const;
+  void emit_context_menu(const Widget &w, ContextMenuOver over, const Runtime::ContextPick &pick,
+                         const EventValues &extra = {});
   std::string context_id(const Widget &w) const { return "ctx:" + item_id(w); }
+  // Enqueue a handler whose program gets an `event` dict of these values (a table's row, a tree's
+  // node).
+  void enqueue_values(const std::string &event, EventValues values) {
+    if (!event.empty()) {
+      queued_events.push_back({event, current_prefix()});
+      queued_events.back().functions = current_functions();
+      queued_events.back().event_values = std::move(values);
+    }
+  }
+  // Kind::Table / Kind::Tree: where each instance's Shift range starts (selection_click's anchor),
+  // by its instance key.
+  std::unordered_map<std::string, std::string> select_anchors;
+  // A table's rows this frame, when they select, activate or have a menu (begin_table): each row's
+  // key, the selection, and the row a menu was asked for on (-1 none).
+  struct TableRowsLive {
+    std::vector<std::string> keys;
+    std::vector<std::string> selected;
+    std::unordered_set<std::string> selected_set;
+    std::string selection_path;
+    std::string anchor_key; // select_anchors' key
+    bool menu = false;      // the table has a context menu (an area around its grid)
+    int menu_row = -1;
+  };
+  // One row of such a table (Op::TableRows): begin_table_row, and what the user did to it.
+  void table_row(TableRowsLive &live, const Widget &w, int row);
+  // A table row's `event` fields: `row` (its index, -1 none) and `key` (what names it).
+  static EventValues table_row_fields(const TableRowsLive &live, int row) {
+    namespace se = cvc::state_exec;
+    const bool ok = row >= 0 && row < static_cast<int>(live.keys.size());
+    EventValues f;
+    f.emplace_back("row", se::value_t(static_cast<int64_t>(ok ? row : -1)));
+    f.emplace_back("key", se::value_t(ok ? live.keys[static_cast<std::size_t>(row)] : ""));
+    return f;
+  }
+  // Kind::Tree: drawn (emit_tree), and its context menu after it.
+  bool emit_tree_widget(const Widget &w, bool dis); // true: its menu is on the walk
   // §4.6: enqueue a widget POINTER handler carrying its event data (a program gets an `event`
   // dict).
   void enqueue_event(const std::string &event, float x, float y, float dx, float dy, int button) {
@@ -3020,6 +3133,9 @@ struct Runtime::Impl {
     // Children: these in place of w's children (what a contributes: adds, ARIADNE_SHELL.md 4.7)
     const std::vector<Widget> *list = nullptr;
     std::function<void()> then;
+    // TableRows, and Node(Table): its rows' selection this frame (null when they do not select,
+    // activate or have a menu).
+    std::shared_ptr<TableRowsLive> rows;
   };
   std::vector<WalkFrame> walk_;
   void push_then(std::function<void()> then);
@@ -3078,6 +3194,15 @@ struct Runtime::Impl {
     // `root` and the scope it resolves in. How many there are changes, so each frame's menu lists
     // that frame's instances, each under its own title.
     std::vector<std::pair<const Widget *, std::string>> repeated;
+    // The windows in a repeated mount (`repeat:` on a load:, nicotina's client per site; #1683's
+    // comment): the mount's template, the scope it sits in, and its windows, each with the scope
+    // inside an instance it resolves in ("" the instance's own, includes.<as> a static load:'s).
+    struct MountWindows {
+      const Widget *mount = nullptr;
+      std::string scope;
+      std::vector<std::pair<const Widget *, std::string>> windows;
+    };
+    std::vector<MountWindows> repeated_mounts;
     std::set<std::string> toggled; // the open-state paths a menu item of the document toggles
     // §5.22 the tray's clock: the document's `clock:` (-1 none, 0 off, 1 on), and whether a
     // `- clock` entry in a menubar places it (else it goes last, at the bar's right end).
@@ -3192,6 +3317,7 @@ struct Runtime::Impl {
   Runtime::MountLoader mount_loader_;
   // ARIADNE_SHELL.md 4.13 (SH16) told as each entry opens, so what it kept goes back first.
   std::function<void(const Runtime::KeptApp &)> app_opening_;
+  std::function<void(const Runtime::MountEvent &)> mount_hook_; // #1683 the host's relay pool
   // One child of a mounts: slot's key, by its sub-prefix (<the slot's scope>.includes.<as>).
   struct MountSlot {
     std::string slot_key;     // the slot's state key, resolved: the entry is <slot_key>.<as>
@@ -4200,6 +4326,8 @@ void Runtime::Impl::step_walk() {
     }
     if (f.open_item && (f.next % cols == 0 || f.next >= total)) { // the row before is done
       f.open_item = false;
+      if (f.rows)
+        backend->end_table_row();
       instance_path.pop_back();
       backend->pop_id();
     }
@@ -4209,7 +4337,8 @@ void Runtime::Impl::step_walk() {
     }
     const std::size_t k = f.next % cols;
     // The row: its index is its key too, as a counted repeat's instance's is.
-    const std::string row = std::to_string(f.next / cols);
+    const int row_index = static_cast<int>(f.next / cols);
+    const std::string row = std::to_string(row_index);
     ++f.next;
     if (k == 0) {
       backend->push_id(row.c_str());
@@ -4218,6 +4347,8 @@ void Runtime::Impl::step_walk() {
     }
     emit_path.push_back(k);
     backend->grid_next_cell();
+    if (k == 0 && f.rows) // a row that selects: drawn so, before its first cell's widgets
+      table_row(*f.rows, *f.w, row_index);
     if (k >= f.w->children.size())
       return; // fewer cells than columns: this one is empty
     ++frame_instances;
@@ -4507,8 +4638,13 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   if (!w.table || w.table->columns.empty())
     return false;
   Backend &b = *backend;
+  const TableSpec &spec = *w.table;
   const std::string id = grid_id(w);
   b.push_id(id.c_str());
+  // §5.30 its context menu is over the whole table (a row's is the table's, the row in `event`).
+  const bool menu = context_menu_shown(w, ContextMenuOver::Item);
+  if (menu)
+    b.begin_context_area(context_id(w).c_str(), ContextMenuOver::Item);
   std::string columns_path;
   if (w.layout.resizable) {
     columns_path = resolve("tree." + id + ".columns");
@@ -4517,6 +4653,8 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
       b.seed_grid_columns(seed);
   }
   if (!b.begin_grid(w.layout, id.c_str())) {
+    if (menu)
+      b.end_context_area();
     b.pop_id();
     return false;
   }
@@ -4525,10 +4663,35 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
                             [this](const std::string &event) { enqueue(event); }};
   if (emit_table_header(header, w)) // a header's click is the table's, not a card's around it
     ++clicks_fired;
-  WalkFrame leave; // last: pop_id and the table's tail (leave_node)
+  const int count = spec.rows.empty() ? 0 : eval_count(spec.rows);
+  // Rows that select, activate or have a menu: each row's key (row_key: with {i} the row, else
+  // its index) and the selection, for the rows' begin_table_row.
+  std::shared_ptr<TableRowsLive> live;
+  if (spec.select.mode != SelectMode::Off || !spec.select.on_activate.empty() || menu) {
+    live = std::make_shared<TableRowsLive>();
+    live->menu = menu;
+    live->keys.reserve(static_cast<std::size_t>(std::max(0, count)));
+    for (int r = 0; r < count; ++r) {
+      const std::string idx = std::to_string(r);
+      if (spec.row_key.empty()) {
+        live->keys.push_back(idx);
+        continue;
+      }
+      const std::string k =
+          replace_all(replace_all(spec.row_key, kIndexToken, idx), kKeyToken, idx);
+      live->keys.push_back(is_expr(k) ? eval_text(k) : read_string(app, resolve(k)));
+    }
+    live->selection_path = resolve(!spec.select.selection.empty() ? spec.select.selection
+                                                                  : "tree." + id + ".selected");
+    live->selected = selection_keys(read_string(app, live->selection_path));
+    live->selected_set.insert(live->selected.begin(), live->selected.end());
+    live->anchor_key = instance_key();
+  }
+  WalkFrame leave; // last: its menu, pop_id and the table's tail (leave_node)
   leave.op = WalkFrame::Op::Node;
   leave.w = &w;
   leave.dis = dis;
+  leave.rows = live;
   walk_.push_back(std::move(leave));
   WalkFrame after; // then end_grid and the widths written back
   after.op = WalkFrame::Op::Container;
@@ -4539,8 +4702,97 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   WalkFrame rows; // first: the rows
   rows.op = WalkFrame::Op::TableRows;
   rows.w = &w;
-  rows.count = w.table->rows.empty() ? 0 : eval_count(w.table->rows);
+  rows.count = count;
+  rows.rows = std::move(live);
   walk_.push_back(std::move(rows));
+  return true;
+}
+
+// A table row that selects, activates or has a menu: the backend draws it (selected or not) and
+// says what the user did. A click selects it as selection_click says (writing the key, then
+// queueing on_select: with the row); a step of the arrow keys selects the row it went to; a menu
+// asked for on a row not selected selects it alone first; a double-click queues on_activate:.
+void Runtime::Impl::table_row(TableRowsLive &live, const Widget &w, int row) {
+  const RowSelect &sel = w.table->select;
+  const int count = static_cast<int>(live.keys.size());
+  if (row < 0 || row >= count)
+    return;
+  TableRowOptions o;
+  o.selected = live.selected_set.count(live.keys[static_cast<std::size_t>(row)]) != 0;
+  o.select = sel.mode != SelectMode::Off;
+  o.multi = sel.mode == SelectMode::Multi;
+  o.rows = count;
+  const std::string rid = "##row" + std::to_string(row);
+  const TableRowEvent e = backend->begin_table_row(rid.c_str(), row, o);
+  std::string &anchor = select_anchors[live.anchor_key];
+  int acted = -1;
+  bool changed = false;
+  if (e.clicked) {
+    changed = selection_click(sel.mode, live.keys, row, e.ctrl, e.shift, live.selected, anchor);
+    acted = row;
+  } else if (e.step != 0) {
+    const int to = std::clamp(row + e.step, 0, count - 1);
+    changed = selection_click(sel.mode, live.keys, to, false, e.shift, live.selected, anchor);
+    acted = to;
+  }
+  if (e.context) {
+    if (!o.selected && !changed) {
+      changed = selection_click(sel.mode, live.keys, row, false, false, live.selected, anchor);
+      acted = row;
+    }
+    live.menu_row = row;
+  }
+  if (changed) {
+    live.selected_set.clear();
+    live.selected_set.insert(live.selected.begin(), live.selected.end());
+    write<std::string>(app, live.selection_path, selection_text(live.selected));
+    enqueue_values(sel.on_select, table_row_fields(live, acted));
+    ++clicks_fired; // a row's click is the table's, not a card's around it
+  }
+  if (e.activated) {
+    enqueue_values(sel.on_activate, table_row_fields(live, row));
+    ++clicks_fired;
+  }
+}
+
+// Kind::Tree: its nodes (emit_tree: the open set at tree.<id>.expanded, the selection at its key,
+// else tree.<id>.selected), and with a context_menu: one area around it whose menu gets the node
+// it was asked for on (else the first selected) in `event`, after it on the walk. The root is the
+// widget's bind; "/" is the app's root.
+bool Runtime::Impl::emit_tree_widget(const Widget &w, bool dis) {
+  if (!w.tree || w.bind.empty()) // no root: nothing to show (the loader warns)
+    return false;
+  Backend &b = *backend;
+  const TreeSpec &spec = *w.tree;
+  const std::string id = grid_id(w);
+  const bool menu = context_menu_shown(w, ContextMenuOver::Item);
+  if (menu)
+    b.begin_context_area(context_id(w).c_str(), ContextMenuOver::Item);
+  std::string &anchor = select_anchors[instance_key()];
+  TreeContext ctx{
+      app,
+      b,
+      resolve(w.bind), // "/": "", the app's root
+      w.bind,
+      resolve(!spec.select.selection.empty() ? spec.select.selection : "tree." + id + ".selected"),
+      resolve("tree." + id + ".expanded"),
+      id,
+      anchor,
+      [this](const std::string &event, EventValues values) {
+        enqueue_values(event, std::move(values));
+      },
+      [this](const std::string &msg) { warn_once(msg); },
+      {}};
+  emit_tree(ctx, w);
+  if (!menu)
+    return false;
+  b.end_context_area();
+  WalkFrame after; // the rest of the widget after its menu (leave_node)
+  after.op = WalkFrame::Op::Node;
+  after.w = &w;
+  after.dis = dis;
+  walk_.push_back(std::move(after));
+  emit_context_menu(w, ContextMenuOver::Item, {}, ctx.menu_node);
   return true;
 }
 
@@ -4637,14 +4889,16 @@ void Runtime::Impl::begin_emit(const Widget &w) {
 }
 
 // §5.30 a right-click menu's `event`: what it was opened over (`on`: group, viewport, window or
-// main; a custom widget other than a viewport by its type) and that widget's `id`, the menu's
-// `id`, how (`via`) and where (`px`, `py`) it was opened, and the pick at that point over a scene
-// view. The pick's fields are always there, empty (hit "0") over a widget that is no scene view, so
-// a visible_when: can read them anywhere; they are strings, as a viewport's pick: key holds them,
-// but `tags` is a list.
+// main, table or tree; a custom widget other than a viewport by its type) and that widget's `id`,
+// the menu's `id`, how (`via`) and where (`px`, `py`) it was opened, and the pick at that point
+// over a scene view. The pick's fields are always there, empty (hit "0") over a widget that is no
+// scene view, so a visible_when: can read them anywhere; they are strings, as a viewport's pick:
+// key holds them, but `tags` is a list. Then `extra`: a table's row (`row`, `key`), a tree's node
+// (`key`, `path`, `name`, `depth`).
 Runtime::Impl::MenuEvent Runtime::Impl::context_event(const Widget &w, ContextMenuOver over,
                                                       const ContextMenuOpen &o,
-                                                      const Runtime::ContextPick &pick) const {
+                                                      const Runtime::ContextPick &pick,
+                                                      const EventValues &extra) const {
   namespace se = cvc::state_exec;
   MenuEvent e;
   auto &f = e.fields;
@@ -4655,6 +4909,10 @@ Runtime::Impl::MenuEvent Runtime::Impl::context_event(const Widget &w, ContextMe
     on = "window";
   else if (w.kind == Kind::Custom)
     on = w.custom_type;
+  else if (w.kind == Kind::Table)
+    on = "table";
+  else if (w.kind == Kind::Tree)
+    on = "tree";
   f.emplace_back("on", se::value_t(on));
   f.emplace_back("id", se::value_t(over == ContextMenuOver::Main                     ? std::string()
                                    : over == ContextMenuOver::Window && w.id.empty() ? w.label
@@ -4682,12 +4940,13 @@ Runtime::Impl::MenuEvent Runtime::Impl::context_event(const Widget &w, ContextMe
       tags.emplace_back(t);
   }
   f.emplace_back("tags", se::make_list(std::move(tags)));
+  f.insert(f.end(), extra.begin(), extra.end());
   e.dict = se::make_dict(f);
   return e;
 }
 
 void Runtime::Impl::emit_context_menu(const Widget &w, ContextMenuOver over,
-                                      const Runtime::ContextPick &pick) {
+                                      const Runtime::ContextPick &pick, const EventValues &extra) {
   // Its instance (a repeated group's menus are apart), and the id the backend keys the popup on.
   const std::string key = instance_key() + (over == ContextMenuOver::Main ? "|main" : "|menu");
   const std::string id = over == ContextMenuOver::Main ? std::string("ctx:main") : context_id(w);
@@ -4698,7 +4957,7 @@ void Runtime::Impl::emit_context_menu(const Widget &w, ContextMenuOver over,
   }
   auto it = menu_events.find(key);
   if (opened.now || it == menu_events.end())
-    it = menu_events.insert_or_assign(key, context_event(w, over, opened, pick)).first;
+    it = menu_events.insert_or_assign(key, context_event(w, over, opened, pick, extra)).first;
   it->second.walk = walk_no;
   // After its items: the menu event it took the place of back, and end_context_menu
   // (step_walk, Op::ContextMenu).
@@ -4936,6 +5195,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
     if (raise)
       b.focus_next_window();
     b.next_window_resizable(w.resizable);
+    b.next_window_drag_anywhere(w.drag_anywhere); // §5.9
     // The backend's identity for it: a mounted document's window is its own, apart from the same
     // id in the document or in another mount of the same document (§5.25: one loaded twice).
     const std::string backend_id = scope_stack.empty() ? id : id + "@" + current_prefix();
@@ -5135,6 +5395,11 @@ void Runtime::Impl::emit_node(const Widget &w) {
 
   case Kind::Table: // the header row, then its rows on the walk; its end is leave_node's
     if (begin_table(w, dis))
+      return;
+    break;
+
+  case Kind::Tree: // with a menu, its end is leave_node's
+    if (emit_tree_widget(w, dis))
       return;
     break;
 
@@ -5754,9 +6019,27 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
     if (!w.id.empty())
       b.pop_id();
     break;
-  case Kind::Tabs:
-  case Kind::Table: // its rows and its grid are done
+  case Kind::Table: // its rows and its grid are done; then its menu, its row in `event`
+    if (f.stage == 0 && f.rows && f.rows->menu) {
+      b.end_context_area();
+      const TableRowsLive &live = *f.rows;
+      // The row it was asked for on, else the first selected row shown, else none.
+      int row = live.menu_row;
+      for (std::size_t r = 0; row < 0 && r < live.keys.size(); ++r)
+        if (live.selected_set.count(live.keys[r]))
+          row = static_cast<int>(r);
+      const EventValues extra = table_row_fields(live, row);
+      f.stage = 1;
+      walk_.push_back(std::move(f));
+      emit_context_menu(w, ContextMenuOver::Item, {}, extra);
+      return;
+    }
     b.pop_id();
+    break;
+  case Kind::Tabs:
+    b.pop_id();
+    break;
+  case Kind::Tree: // after its menu
     break;
   default: // Kind::Custom, after its menu
     break;
@@ -7039,6 +7322,28 @@ void Runtime::Impl::plan_windows_menu() {
             a.name_bind = w.app_name_bind;
             p.apps.push_back(std::move(a));
           }
+          // ... and its windows, listed per instance (repeated_windows): the walk does not go into
+          // a repeated widget, whose instances are made as it is drawn.
+          WindowsMenuPlan::MountWindows mw{&w, scope, {}};
+          std::vector<std::pair<const Widget *, std::string>> in;
+          for (auto c = w.children.rbegin(); c != w.children.rend(); ++c)
+            in.emplace_back(&*c, std::string());
+          while (!in.empty()) {
+            auto [c, at] = in.back();
+            in.pop_back();
+            if (!c->repeat.empty())
+              continue; // a repeat within an instance: drawn, not listed
+            if (c->kind == Kind::Window && (c->id.empty() ? c->label : c->id) != kSceneWindowId) {
+              mw.windows.emplace_back(c, at);
+              p.any_closable = p.any_closable || c->closable;
+            }
+            const std::string inner =
+                c->scope.empty() ? at : (at.empty() ? c->scope : at + "." + c->scope);
+            for (auto g = c->children.rbegin(); g != c->children.rend(); ++g)
+              in.emplace_back(&*g, inner);
+          }
+          if (!mw.windows.empty())
+            p.repeated_mounts.push_back(std::move(mw));
         }
         continue;
       }
@@ -7220,6 +7525,44 @@ std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
       out.push_back(std::move(r));
     }
   }
+  // #1683's comment: the windows of each instance of a repeated mount, after its application's
+  // name ("tx.wtf: Sign in"), so a window behind a maximized one can be brought back.
+  for (const WindowsMenuPlan::MountWindows &m : windows_menu.repeated_mounts) {
+    RepeatInstances live;
+    {
+      const ScopedTo in(*this, m.scope, nullptr);
+      live = eval_repeat(*m.mount);
+    }
+    for (int i = 0; i < live.count; ++i) {
+      const InstanceTokens tok = live.tokens(i);
+      const auto fill = [&tok](std::string s) {
+        replace_in(s, kIndexToken, tok.idx);
+        replace_in(s, kKeyToken, tok.key);
+        return s;
+      };
+      const std::string inst = resolve_bind(m.scope, instance_scope(m.mount->scope, tok));
+      if (!quit_apps.empty() && !app_running(inst))
+        continue; // a quit application's windows come back with it
+      std::string app_name;
+      for (const WindowsMenuPlan::App &a : frame_apps)
+        if (a.scope == inst)
+          app_name = a.name;
+      for (const auto &[w, at] : m.windows) {
+        RepeatedWindow r;
+        const std::string id = fill(w->id.empty() ? w->label : w->id);
+        const std::string scope = at.empty() ? inst : resolve_bind(inst, fill(at));
+        r.id = scope + "/" + id;
+        r.open_path = resolve_bind(scope, "tree." + id + ".open");
+        r.raise_path = resolve_bind(scope, "tree." + id + ".raise");
+        if (windows_menu.toggled.count(r.open_path))
+          continue;
+        r.title = fill(w->label.empty() ? id : w->label);
+        if (!app_name.empty())
+          r.title = app_name + ": " + r.title;
+        out.push_back(std::move(r));
+      }
+    }
+  }
   return out;
 }
 
@@ -7230,7 +7573,9 @@ bool Runtime::Impl::windows_menu_listed(const WindowsMenuPlan::Item &it) {
 bool Runtime::Impl::windows_menu_has_items() {
   return std::any_of(windows_menu.items.begin(), windows_menu.items.end(),
                      [&](const WindowsMenuPlan::Item &it) { return windows_menu_listed(it); }) ||
-         !frame_apps.empty() || (!windows_menu.repeated.empty() && !repeated_windows().empty());
+         !frame_apps.empty() ||
+         ((!windows_menu.repeated.empty() || !windows_menu.repeated_mounts.empty()) &&
+          !repeated_windows().empty());
 }
 
 void Runtime::Impl::emit_windows_menu(const std::string &title) {
@@ -7681,12 +8026,16 @@ void Runtime::Impl::quit_app(const std::string &scope) {
           for (const int child : ac->children)
             where.kill(child);
         }
-      // Every process under it, in the document's group and in its action groups (S3d), where an
-      // action placed there spawned its children.
+      // Every process under it, in the document's group, its action groups (S3d), where an action
+      // placed there spawned its children, and its spawn groups (S3b), where a spawn-isolated child
+      // keeps its parent's scope: the children still queued there made first (R3b F1).
+      apply_queued_spawns(scope);
       const std::string rel = cvc::state_exec::process_scope(scope, prefix);
       std::vector<cvc::state_exec::async_scheduler *> scheds{&sched};
       for (const auto &ag : action_groups_)
         scheds.push_back(&ag->group->sched());
+      for (const auto &sg : spawn_groups_)
+        scheds.push_back(&sg->group->sched());
       for (cvc::state_exec::async_scheduler *s : scheds)
         for (const cvc::state_exec::process_info &p : s->list_processes())
           if (p.owner == owner_ && !cvc::state_exec::is_finished(p.status) &&
@@ -8280,6 +8629,18 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
       return refuse_mount(slot, why);
     slot.principal = scope_principal(app, sub).principal; // as the store keys it
   }
+  // transfix/libcvc#1683 the host joins its relay: block for it, or shares a connection, as its
+  // principal allows (recorded above), before its init: runs, as a document's is joined before
+  // its own. A block it cannot join (a wrong key, a sandboxed one's env: token) refuses it.
+  if (mount_hook_) {
+    try {
+      mount_hook_({true, sub, r.wrapper.app_name.empty() ? slot.name : r.wrapper.app_name,
+                   slot.canonical, r.wrapper.relay});
+    } catch (const std::exception &e) {
+      clear_scope_principal(app, sub);
+      return refuse_mount(slot, e.what());
+    }
+  }
   slot.wrapper = std::make_unique<Widget>(std::move(r.wrapper));
   if (!slot.wrapper->app_name.empty())
     slot.name = slot.wrapper->app_name;
@@ -8338,6 +8699,13 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
   const auto it = mount_slots_.find(sub);
   if (it == mount_slots_.end())
     return;
+  if (mount_hook_ && it->second.wrapper) { // #1683 its relay goes with it (or its share of one)
+    try {
+      mount_hook_({false, sub, it->second.name, it->second.canonical, it->second.wrapper->relay});
+    } catch (const std::exception &e) {
+      warn_once(std::string("ari: closing '") + it->second.as + "': " + e.what());
+    }
+  }
   quit_app(sub); // its tick, its actions and every process under it, their children too
   // 4.12: its programs and their children are gone (cleared only now, so none is built in between
   // as the scope's parent); the next open records it again.
@@ -11723,6 +12091,8 @@ Runtime::Impl::~Impl() {
   refuse_if_held(app, group_.get(), "tearing down the document at '" + prefix + "'");
   for (const auto &ag : action_groups_) // S3d: its action groups too
     refuse_if_held(app, ag->group.get(), "tearing down the document at '" + prefix + "'");
+  for (const auto &sg : spawn_groups_) // S3b: and its spawn groups
+    refuse_if_held(app, sg->group, "tearing down the document at '" + prefix + "'");
   // Teardown (S1.10, S1-Q8), each step catching and logging what it throws. First close anything
   // the document left open (a (stream-open) with no (stream-close)), while the app, its state tree
   // and the document's scheduler are still alive: each owned resource's destructor runs here
@@ -11750,10 +12120,11 @@ Runtime::Impl::~Impl() {
   } catch (const std::exception &e) {
     teardown_note("tearing down", "finding its scheduler", e.what());
   }
-  // With action groups (S3d), the pool's kill_owner first, once (td 4.5): every process of the
-  // owner in every group, each group's kill acknowledged before the contexts go. Refused inside a
-  // pump (std::logic_error): each group's own kill below does it then.
-  if (!action_groups_.empty()) {
+  // With action groups (S3d) or a spawn set (S3b), the pool's kill_owner first, once (td 4.5):
+  // every process of the owner in every group, each group's kill acknowledged before the contexts
+  // go, and (S3-Q10) no spawn entry of the owner left in flight. Refused inside a pump
+  // (std::logic_error): each group's own kill below does it then.
+  if (!action_groups_.empty() || spawn_set_) {
     try {
       if (cvc::exec_pool *pool = app.exec_pool_probe())
         pool->kill_owner(owner_);
@@ -11761,6 +12132,12 @@ Runtime::Impl::~Impl() {
       teardown_note("tearing down", "killing its processes in every group", e.what());
     }
   }
+  // Then the spawn set (S3-Q12), which owns its groups: closed (a spawn raises), its spawns in
+  // flight waited for, unregistered, its groups no longer pumped and destroyed, each one's teardown
+  // killing and reaping what is left in it, so its children are gone before their contexts' parts
+  // (channel_policy_, the records) are. Then its records.
+  spawn_set_.reset();
+  spawn_groups_.clear();
   if (sched)
     kill_and_reap(*sched, "tearing down");
   for (const auto &ag : action_groups_)
@@ -11827,6 +12204,8 @@ std::vector<int> Runtime::Impl::own_pids() const {
   pids.insert(pids.end(), spawned_children_.begin(), spawned_children_.end());
   for (const auto &ag : action_groups_)
     pids.insert(pids.end(), ag->children.begin(), ag->children.end());
+  for (const auto &sg : spawn_groups_) // S3b
+    pids.insert(pids.end(), sg->children.begin(), sg->children.end());
   for (const Resident *r : {&tick_resident_, &key_resident_, &pointer_resident_, &signal_resident_})
     if (r->pid >= 0)
       pids.push_back(r->pid);
@@ -11849,6 +12228,9 @@ Runtime::Impl::group_for(const cvc::state_exec::scheduler_base *sched) const {
   for (const auto &ag : action_groups_)
     if (sched == &ag->group->sched())
       return ag->group.get();
+  for (const auto &sg : spawn_groups_) // S3b: a spawn-isolated child's view names its spawn group
+    if (sched == &sg->group->sched())
+      return sg->group;
   return nullptr;
 }
 
@@ -11856,6 +12238,9 @@ std::vector<int> &Runtime::Impl::children_in(cvc::state_exec::exec_group *group)
   for (const auto &ag : action_groups_)
     if (group && group == ag->group.get())
       return ag->children;
+  for (const auto &sg : spawn_groups_)
+    if (group && group == sg->group)
+      return sg->children;
   return spawned_children_;
 }
 
@@ -11885,6 +12270,9 @@ bool Runtime::Impl::nothing_running() const {
     return false;
   for (const auto &ag : action_groups_)
     if (!ag->children.empty())
+      return false;
+  for (const auto &sg : spawn_groups_) // S3b: a child in a spawn group runs too
+    if (!sg->children.empty())
       return false;
   for (const Resident *r : {&tick_resident_, &key_resident_, &pointer_resident_, &signal_resident_})
     if (r->pid >= 0)
@@ -11933,8 +12321,14 @@ void Runtime::Impl::ensure_placement(bool submitting) {
       reason.empty() && affinity == se::group_affinity::any
           ? static_cast<std::size_t>(parallel_actions_on(cvc::state::instance(app)))
           : 0;
+  // S3b (S3-Q12): so does a spawn set of the groups the setting asks for.
+  const std::size_t spawns_wanted =
+      reason.empty() && affinity == se::group_affinity::any
+          ? static_cast<std::size_t>(spawn_groups_on(cvc::state::instance(app)))
+          : 0;
   const bool stays = reason.empty() ? group_ && group_->opts().affinity == affinity &&
-                                          action_groups_.size() == actions_wanted
+                                          action_groups_.size() == actions_wanted &&
+                                          spawn_groups_.size() == spawns_wanted
                                     : !group_;
   if (!stays) {
     // Where its programs and streams were (null: nothing ran yet).
@@ -11946,14 +12340,23 @@ void Runtime::Impl::ensure_placement(bool submitting) {
     refuse_if_held(app, group_.get(), "moving the document at '" + prefix + "'");
     for (const auto &ag : action_groups_)
       refuse_if_held(app, ag->group.get(), "moving the document at '" + prefix + "'");
+    for (const auto &sg : spawn_groups_)
+      refuse_if_held(app, sg->group, "moving the document at '" + prefix + "'");
     // What an earlier document runs, killed and reaped where it runs.
     std::vector<std::shared_ptr<ActionContext>> taken = move_out();
     std::unique_ptr<se::exec_group> old_group = std::move(group_);
     std::vector<std::unique_ptr<ActionGroup>> old_actions = std::move(action_groups_);
     action_groups_.clear();
+    std::vector<std::unique_ptr<SpawnGroup>> old_spawns = std::move(spawn_groups_);
+    spawn_groups_.clear();
+    std::unique_ptr<cvc::spawn_set> old_set = std::move(spawn_set_);
     frame_handle_.reset(); // the app's frames stop pumping the old groups now
     for (const auto &ag : old_actions)
       ag->frame_handle.reset();
+    // The old spawn set (S3b) retired now: unregistered, so the new placement can make its own at
+    // once, and no longer pumped; its groups go with the old group's (spawn_set::retire).
+    if (old_set)
+      old_set->retire();
     if (!old_group) // group 0's contexts stay with the Runtime (m5)
       retired_contexts_.insert(retired_contexts_.end(), std::make_move_iterator(taken.begin()),
                                std::make_move_iterator(taken.end()));
@@ -11968,11 +12371,12 @@ void Runtime::Impl::ensure_placement(bool submitting) {
         // row 23): the constructor registers it with the app's router, so a message sent on one
         // from another group comes here.
         o.channel_prefixes = {prefix};
-        // With action groups (S3d), one host family: their programs step at once and write one
-        // subtree, so a host_proxied body of any of them (a raw tree walk, a raw pointer into
-        // the document scope) runs only while none of them steps (td 4.9; exec_pool.h).
+        // With action groups (S3d) or a spawn set (S3b), one host family: their programs step at
+        // once and write one subtree, so a host_proxied body of any of them (a raw tree walk, a
+        // raw pointer into the document scope) runs only while none of them steps (td 4.9;
+        // exec_pool.h).
         const std::shared_ptr<const void> family =
-            actions_wanted > 0 ? std::make_shared<const int>(0) : nullptr;
+            actions_wanted > 0 || spawns_wanted > 0 ? std::make_shared<const int>(0) : nullptr;
         o.host_family = family;
         group_ = std::make_unique<se::exec_group>(std::move(o));
         frame_handle_ = app.register_frame_group(*group_);
@@ -11991,7 +12395,27 @@ void Runtime::Impl::ensure_placement(bool submitting) {
           ag->frame_handle = app.register_frame_group(*ag->group);
           action_groups_.push_back(std::move(ag));
         }
+        // Its spawn set (S3b, S3-Q12): `any` groups of the owner with no prefix that are not
+        // islands (spawn_set.h), so a child's channel keys reach group_ (the document's) or group
+        // 0 (a `/` key); frame groups of the app; in the host family, since its children write
+        // the document's subtree too. The child's context is the parent's spawn_context on a view
+        // (spawn_child): the set is given none. Its records are made before any child can be.
+        if (spawns_wanted > 0) {
+          cvc::spawn_set::options s;
+          s.groups = static_cast<int>(spawns_wanted);
+          s.how = cvc::spawn_set::drive::frame;
+          s.host_family = family;
+          auto set = std::make_unique<cvc::spawn_set>(app, owner_, std::move(s));
+          for (se::exec_group *g : set->groups()) {
+            auto sg = std::make_unique<SpawnGroup>();
+            sg->group = g;
+            spawn_groups_.push_back(std::move(sg));
+          }
+          spawn_set_ = std::move(set);
+        }
       } catch (const std::exception &e) {
+        spawn_set_.reset();
+        spawn_groups_.clear();
         for (const auto &ag : action_groups_)
           ag->frame_handle.reset();
         action_groups_.clear();
@@ -12019,16 +12443,23 @@ void Runtime::Impl::ensure_placement(bool submitting) {
         }
       }
     }
-    // The old group is retired, with the contexts taken from it and its action groups, until their
-    // kernels end (m1). Each leaves the router now, after the new group registered the prefix
-    // (S2b): nothing pumps them, so the messages and waits the old group is the home of go to the
-    // new home, and what an action group holds goes to its keys' homes.
-    if (old_group) {
-      retire_from_router(*old_group);
+    // The spawn groups (S3b) own no stream: a spawn-isolated child's context has no document scope
+    // (the set's view keeps the parent's only when it is shared across threads, and the Runtime's
+    // is not), so its (stream-open) and (raster-open) are refused there.
+    // The old group is retired, with the contexts taken from it, its action groups and its spawn
+    // set, until their kernels end (m1). Each leaves the router now, after the new group registered
+    // the prefix (S2b): nothing pumps them, so the messages and waits the old group is the home of
+    // go to the new home, and what an action or spawn group holds goes to its keys' homes.
+    if (old_group || old_set) {
+      if (old_group)
+        retire_from_router(*old_group);
       for (const auto &ag : old_actions)
         retire_from_router(*ag->group);
-      retired_groups_.push_back(
-          RetiredGroup{std::move(old_group), std::move(taken), std::move(old_actions)});
+      for (const auto &sg : old_spawns)
+        retire_from_router(*sg->group);
+      retired_groups_.push_back(RetiredGroup{std::move(old_group), std::move(taken),
+                                             std::move(old_actions), std::move(old_spawns),
+                                             std::move(old_set)});
     }
   }
   // Why a document stays in group 0 is logged when the reason changes (a new document's, or a
@@ -12056,9 +12487,22 @@ std::vector<std::shared_ptr<Runtime::Impl::ActionContext>> Runtime::Impl::move_o
                                                               : nullptr;
   if (!sched)
     return taken; // nothing ran yet
+  // With a spawn set (S3b, S3-Q12), the pool's kill_owner first: the children in its groups, and
+  // (S3-Q10) no spawn entry of the owner left in flight, before the set is retired. Refused inside
+  // a pump (std::logic_error): each group's own kill below does it then.
+  if (spawn_set_) {
+    try {
+      if (cvc::exec_pool *pool = app.exec_pool_probe())
+        pool->kill_owner(owner_);
+    } catch (const std::exception &e) {
+      teardown_note("moving", "killing its processes in every group", e.what());
+    }
+  }
   kill_and_reap(*sched, "moving");
   for (const auto &ag : action_groups_) // S3d: and in its action groups
     kill_and_reap(ag->group->sched(), "moving");
+  for (const auto &sg : spawn_groups_) // S3b: and in its spawn groups, so no child is left there
+    kill_and_reap(sg->group->sched(), "moving");
   // Its records go; their contexts go with the place they ran in (the caller keeps them), for a
   // process a failed kill left there.
   for (auto &[pid, ac] : live_actions_) {
@@ -12070,6 +12514,8 @@ std::vector<std::shared_ptr<Runtime::Impl::ActionContext>> Runtime::Impl::move_o
   spawned_children_.clear();
   for (const auto &ag : action_groups_)
     ag->children.clear();
+  for (const auto &sg : spawn_groups_) // S3b: dead and reaped
+    sg->children.clear();
   for (Resident *r : {&tick_resident_, &key_resident_, &pointer_resident_, &signal_resident_}) {
     if (r->ctx)
       taken.push_back(r->ctx);
@@ -12090,6 +12536,9 @@ void Runtime::Impl::destroy_idle_retired_groups() {
       return false;
     for (const auto &ag : r.action_groups) // S3d: its action groups' kernels too
       if (ag->group && ag->group->host().in_flight() != 0)
+        return false;
+    for (const auto &sg : r.spawn_groups) // S3b: and its spawn groups'
+      if (sg->group->host().in_flight() != 0)
         return false;
     return true; // its kernels have ended: it goes now
   });
@@ -13644,6 +14093,70 @@ void Runtime::Impl::sweep_document() {
                                                 : used_scheduler_ ? &app.exec_scheduler()
                                                                   : nullptr)
     sweep_actions(*sched);
+  // S3b (S3-Q12): the children in the spawn groups, each on its group's scheduler, as an action
+  // group's are: host thread, between frames, so no pump runs them now.
+  for (const auto &sg : spawn_groups_)
+    reap_spawned(sg->group->sched(), sg->children);
+}
+
+void Runtime::Impl::reap_spawned(cvc::state_exec::async_scheduler &on, std::vector<int> &children) {
+  namespace se = cvc::state_exec;
+  std::erase_if(children, [&](int pid) {
+    const auto info = on.get_process_info(pid);
+    if (info && !se::is_finished(info->status))
+      return false; // still in flight
+    if (info && info->status == se::process_status::killed)
+      warn_once(std::string("ari: on: spawned program did not complete: ") +
+                on.get_exit_error(pid).value_or("killed"));
+    else if (info && info->status == se::process_status::failed)
+      warn_once(std::string("ari: on: spawned program failed: ") +
+                failure_report(info->exit_exception, info->exit_error));
+    on.reap(pid);
+    return true;
+  });
+}
+
+void Runtime::Impl::apply_queued_spawns(const std::string &scope) noexcept {
+  namespace se = cvc::state_exec;
+  // The log line from its pieces, put together inside the try: nothing here may throw.
+  const auto note = [&](std::initializer_list<std::string_view> parts) noexcept {
+    try {
+      std::string text = "ari: quitting the application at '" + scope + "': ";
+      for (const std::string_view part : parts)
+        text += part;
+      app.log(1, text);
+    } catch (...) {
+    }
+  };
+  const char *const left = "a child still queued there is made there and runs on";
+  for (const auto &sg : spawn_groups_) {
+    se::exec_group &g = *sg->group;
+    se::async_scheduler &s = g.sched();
+    if (!s.has_pending_ingress())
+      continue;
+    // Held by a pump (a pump_all's claim, or this thread's own): its entries are that pump's.
+    if (g.pumping_here() || g.pool_link().call.load(std::memory_order_acquire) != nullptr) {
+      note({"its spawn group '", g.opts().name, "' is being pumped: ", left});
+      continue;
+    }
+    try {
+      se::async_scheduler::pump_owner_scope token(s); // throws while another thread pumps it
+      // A drain that throws drops the entry that threw and puts the rest back (exec_router.h's
+      // throw rule), so the next round gets further; what posts meanwhile may need a round more.
+      constexpr int kRounds = 4;
+      for (int round = 0; round < kRounds && s.has_pending_ingress(); ++round) {
+        try {
+          s.drain_ingress();
+        } catch (const std::exception &e) {
+          note({"applying its spawn group's queued entries: ", e.what()});
+        }
+      }
+    } catch (const std::exception &e) { // kPumpedElsewhereError
+      note({"its spawn group '", g.opts().name, "' is pumped elsewhere (", e.what(), "): ", left});
+    } catch (...) {
+      note({"its spawn group '", g.opts().name, "': an unknown exception"});
+    }
+  }
 }
 
 bool Runtime::Impl::starts_frame() {
@@ -13693,11 +14206,13 @@ void Runtime::Impl::pump_frame() {
   // An isolated document's group, one pump through the app's pool, as exec_pump_frame() would
   // pump it: a host with one Runtime that opts in may keep calling drain() (td 4.12). Its pump
   // drains, wakes the frame-waiters and runs a slice of the same budget. Its action groups (S3d)
-  // in the same call, as exec_pump_frame lists them.
+  // and spawn groups (S3b) in the same call, as exec_pump_frame lists them.
   if (group_) {
     std::vector<se::exec_group *> groups{group_.get()};
     for (const auto &ag : action_groups_)
       groups.push_back(ag->group.get());
+    for (const auto &sg : spawn_groups_)
+      groups.push_back(sg->group);
     app.exec_pool().pump_all(groups, se::pump_budget{kPumpMaxSteps, kPumpMaxSeconds},
                              std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
   }
@@ -14656,6 +15171,13 @@ std::vector<cvc::state_exec::exec_group *> Runtime::action_groups() const {
   return out;
 }
 
+std::vector<cvc::state_exec::exec_group *> Runtime::spawn_groups() const {
+  std::vector<cvc::state_exec::exec_group *> out;
+  for (const auto &sg : m_->spawn_groups_)
+    out.push_back(sg->group);
+  return out;
+}
+
 std::size_t Runtime::retired_calls_in_flight() const {
   std::size_t n = 0;
   for (const Impl::RetiredGroup &r : m_->retired_groups_) {
@@ -14663,6 +15185,8 @@ std::size_t Runtime::retired_calls_in_flight() const {
       n += r.group->host().in_flight();
     for (const auto &ag : r.action_groups) // S3d: its action groups'
       n += ag->group->host().in_flight();
+    for (const auto &sg : r.spawn_groups) // S3b: its spawn groups'
+      n += sg->group->host().in_flight();
   }
   return n;
 }
@@ -14673,6 +15197,8 @@ void Runtime::wait_retired_calls() {
       r.group->host().wait_idle();
     for (const auto &ag : r.action_groups) // S3d: its action groups'
       ag->group->host().wait_idle();
+    for (const auto &sg : r.spawn_groups) // S3b: its spawn groups'
+      sg->group->host().wait_idle();
   }
 }
 
@@ -14712,6 +15238,10 @@ std::vector<Runtime::KeptApp> Runtime::kept_apps() const {
 
 void Runtime::set_app_opening(std::function<void(const KeptApp &)> fn) {
   m_->app_opening_ = std::move(fn);
+}
+
+void Runtime::set_mount_hook(std::function<void(const MountEvent &)> fn) {
+  m_->mount_hook_ = std::move(fn);
 }
 
 void Runtime::set_sandbox_options(const SandboxOptions &options) { m_->sandbox_options_ = options; }

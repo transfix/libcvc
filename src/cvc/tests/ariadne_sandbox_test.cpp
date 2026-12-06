@@ -507,6 +507,12 @@ struct MountFixture : ::testing::Test {
     art->load(shell.string());
   }
   void TearDown() override {
+    // A dataset one of its documents loads may still be loading, its worker reading the file:
+    // it lands before the files go, as Windows refuses to remove a file being read.
+    const std::shared_ptr<DataStore> store = DataStore::of(app);
+    for (int i = 0; i < 5000 && store->loading(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    EXPECT_FALSE(store->loading()) << "a dataset still loading after 10 s";
     art.reset();
     fs::remove_all(dir);
   }
@@ -606,6 +612,10 @@ root:
   - text: hi
 )");
   EXPECT_EQ(open("ok", ok), "open") << error("ok");
+  EXPECT_TRUE(DataStore::of(app)->wait("ui.shell.includes.ok.data.t", 10))
+      << "the one on the list loads: "
+      << val(app, "ui.shell.includes.ok.data.t.status") + " " +
+             val(app, "ui.shell.includes.ok.data.t.error");
 }
 
 TEST_F(MountFixture, SceneFilesOffTheListAreRefused) {
@@ -803,6 +813,10 @@ TEST(AriadneSandbox, PicturesAreItsOwnAndOnTheList) {
 
 // A busy sandboxed mount keeps to its principal's budget (20000 steps and 5 ms a frame, 64 MB),
 // and the shell's frame holds: its own ticks run every frame, and a frame takes about the budget.
+// Its time is the scheduler's reading of the clock across its runs, which a loaded machine
+// stretches by however long it takes the thread away in the middle of one (0.1 s and more), so
+// the budget is checked by what it does, every frame (spent, the mount waits for the next one),
+// and by a typical frame's time.
 TEST_F(MountFixture, ABusySandboxedMountKeepsToItsBudgetAndTheShellsFrameHolds) {
   const Runtime::MountBudget budget = Runtime::default_mount_budget("file:x");
   EXPECT_EQ(budget.steps, 20000u);
@@ -826,11 +840,13 @@ root:
   ticker.scope = "ui.shell";
   rt().start_process(std::move(ticker));
   double clock = 100.0;
-  std::uint64_t most_steps = 0;
-  double most_time = 0.0;
-  std::vector<double> frames;
+  std::uint64_t most_steps = 0, holds0 = 0, holds = 0;
+  std::vector<double> times, frames;
   pump_until(rt(), [&] { return !rt().mounts().empty() && rt().mounts()[0].steps > 0; });
   const int frames0 = std::atoi(val(app, "ui.shell.frames").c_str());
+  for (const Runtime::MountState &m : rt().mounts())
+    if (m.as == "busy")
+      holds0 = m.holds;
   for (int i = 0; i < 30; ++i) {
     clock += 0.1;
     rt().set_frame_clock(clock);
@@ -841,13 +857,19 @@ root:
     for (const Runtime::MountState &m : rt().mounts())
       if (m.as == "busy") {
         most_steps = std::max(most_steps, m.steps);
-        most_time = std::max(most_time, m.time);
+        times.push_back(m.time);
+        holds = m.holds;
         EXPECT_EQ(m.principal.rfind("file:", 0), 0u) << m.principal;
       }
   }
   EXPECT_LE(most_steps, budget.steps + 64u) << "a frame's steps are its budget's";
   EXPECT_GT(most_steps, 0u);
-  EXPECT_LE(most_time, budget.time + 0.010) << "and its time, give or take a step";
+  EXPECT_GE(holds, holds0 + 25) << "spent, it waits for the next frame, every frame";
+  ASSERT_EQ(times.size(), 30u);
+  std::sort(times.begin(), times.end());
+  EXPECT_LE(times[times.size() / 2], budget.time + 0.010)
+      << "a frame's time is its budget's, give or take a step (the longest: " << times.back()
+      << " s)";
   EXPECT_GE(std::atoi(val(app, "ui.shell.frames").c_str()), frames0 + 25)
       << "the shell's own program runs every frame";
   std::sort(frames.begin(), frames.end());
