@@ -2,7 +2,10 @@
 
 Rev 6: 'moves', 'moves3' and 'moves_mut', protocol 9's moves between homes. A move's source part
 is an external event; the target's adopt, like a post, costs nothing. The result has 'coverage',
-the summed STATS counters.
+the summed STATS counters. A state expanded at the bound and later found at a lower cost (and
+expanded again there) has its transitions counted once, as the C++ explorer counts them. Of the
+configurations before revision 6 only 'gdestroy' has such states (its bound 3: 8,425 transitions,
+not 8,433); the others' counts are unchanged.
 
 Rev 5b: 'gdestroy', the 'destroy' configuration with a group's teardown (5.7, L4): the close,
 then a kill per process, then the detach, other homes acting and posting in between.
@@ -167,6 +170,9 @@ CONFIGS = {
 }
 
 
+ZERO_COST = ('hstep', 'post', 'cachecap', 'adopt')     # the actions that are no external event
+
+
 def make(name):
     c = dict(CONFIGS[name])
     return Config(c.pop('homes'), c.pop('procs'), c.pop('requests'), **c)
@@ -194,6 +200,9 @@ def explore(name, bound, max_states=10 ** 8, drain_at_bound=True, log=None):
     transitions = 0
     t0 = time.time()
     deep = []           # rev 5: states at the bound, expanded depth-first at once
+    # rev 6: the states in `deep` not yet expanded, so that a state expanded at the bound and later
+    # found at a lower cost (and expanded again there) has its transitions counted once
+    deep_pending = collections.Counter()
 
     def note(table, name, detail, trace, cost):
         old = table.get(name)
@@ -212,11 +221,16 @@ def explore(name, bound, max_states=10 ** 8, drain_at_bound=True, log=None):
         return acts
 
     while dq or deep:
+        from_deep = bool(deep)
         w, cost = deep.pop() if deep else dq.popleft()
         states += 1
         if states > max_states:
             break
         hk = state_id(w.key())
+        if from_deep:
+            deep_pending[hk] -= 1
+            if not deep_pending[hk]:
+                del deep_pending[hk]
         if parent[hk][2] < cost:
             continue
         acts = w.enabled()
@@ -227,7 +241,7 @@ def explore(name, bound, max_states=10 ** 8, drain_at_bound=True, log=None):
             except Violation as v:
                 note(viol, v.name + '(drain)', str(v), trace_of(hk) + [('<drain>',)], cost)
         for a in acts:
-            ext = a[0] not in ('hstep', 'post', 'cachecap', 'adopt')
+            ext = a[0] not in ZERO_COST
             nc = cost + (1 if ext else 0)
             if nc > bound:
                 continue
@@ -248,9 +262,15 @@ def explore(name, bound, max_states=10 ** 8, drain_at_bound=True, log=None):
             prev = parent.get(h2)
             if prev is not None and prev[2] <= nc:
                 continue
+            if prev is not None and prev[2] == bound and not deep_pending.get(h2):
+                # rev 6: expanded at the bound already, where it took its zero-cost actions only;
+                # its expansion at the lower cost counts them again (the C++ explorer, which
+                # expands each state once at its lowest cost, counts them once)
+                transitions -= sum(1 for b in w2.enabled() if b[0] in ZERO_COST)
             parent[h2] = (hk, a, nc)
             if nc == bound:
                 deep.append((w2, nc))
+                deep_pending[h2] += 1
             elif ext:
                 dq.append((w2, nc))
             else:

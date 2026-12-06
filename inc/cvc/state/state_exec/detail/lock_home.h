@@ -328,12 +328,17 @@ public:
   void apply_post(const lock_post &post);
 
   // -- Stage 3 (S3-Q8; protocol 9): a holder's move between homes ------------------------------
-  /// Whether a holder may move between homes: false until the protocol's move is specified and
-  /// model-checked (S3c), so a move refuses a holder (move_refusal::holder).
+  /// Whether a holder may move between homes: true since S3c.3, the protocol's move specified and
+  /// model-checked (protocol 4.16 and 9; tools/locks_model's revision 6), so check_locks refuses
+  /// waiters only.
   bool moves_holders() const noexcept;
-  /// Inside the target's post_process (under its ingress mutex): rekey `p`'s record from this home
-  /// to `to` (lock_table::move). False when `to` is no longer attached: the post is then refused
-  /// and the process goes back to the source. Until S3c a stub: `p` holds nothing (asserted), true.
+  /// A source home action (protocol 9.1), run by the source's thread inside post_adopt's critical
+  /// section (both ingress mutexes held): rekey `p`'s record and holds from this home to `to`
+  /// (lock_table::move) and deliver the move's hint to `to`'s port. It reads `to`'s id only and
+  /// runs none of `to`'s actions. False, changing nothing, when `to` is no longer attached: the
+  /// post is then refused and the process goes back to the source. True for a process that holds
+  /// nothing (no record to rekey). The hint's delivery never throws out of it, so the post never
+  /// puts back a process whose record has moved.
   bool rekey_for_move(process &p, lock_home &to);
 
   // -- the scheduler's per-step calls (protocol 5.9, design 8.4) --------------------------------

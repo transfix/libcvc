@@ -291,6 +291,13 @@ public:
   /// A priority change (protocol 4.12): the record's base, then every inherited priority it
   /// reaches is recomputed (relevels in `out`).
   void set_base(lock_pid p, int base, lock_notes &out);
+  /// A holder moves to home `to` (protocol 4.16, S3c): p's record and every hold of it are
+  /// rekeyed to (to, p.pid), its coalescing flag with them; every inherited priority is
+  /// recomputed (nothing but the record's own can change); and when `to` applies priorities, one
+  /// relevel note to `to` (a hint: the adopt re-reads, protocol 9.2), coalesced as relevel_all's
+  /// are. False, changing nothing, when `to` is not attached. Requires p's home attached and not
+  /// `to`, a record of p with no ticket, and none of (to, p.pid).
+  bool move(lock_pid p, home_id to, lock_notes &out);
 
   // -- 4.13 -----------------------------------------------------------------------------------
   /// The record's inherited priority, lock_inf without one; clears the record's coalesced-relevel

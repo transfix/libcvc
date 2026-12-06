@@ -2330,6 +2330,55 @@ void lock_table::set_base(lock_pid p, int base, lock_notes &out) {
   m.end_op();
 }
 
+bool lock_table::move(lock_pid p, home_id to, lock_notes &out) {
+  impl &m = *impl_;
+  impl::guard g(m);
+  // Protocol 4.16: refused, changing nothing, when the target is no longer attached.
+  const impl::home_entry *te = m.find_home(to);
+  if (!te || !te->attached)
+    return false;
+  const impl::home_entry *fe = m.find_home(p.home);
+  if (!fe || !fe->attached || to == p.home)
+    violation("4.16", "move: " + pid_text(p) + "'s home is not attached, or is the target");
+  impl::rec *r = m.rec_of(p);
+  if (!r || r->ticket)
+    violation("4.16", "move: " + pid_text(p) + " has no record, or has a ticket");
+  const lock_pid p2{to, p.pid};
+  if (m.rec_of(p2))
+    violation("4.16", "move: " + pid_text(p2) + " has a record"); // pids are pool-wide (td B32)
+  const lock_pid seeds[] = {p, p2};
+  m.begin_op(&out, seeds);
+  const int inh_before = r->inh;
+  const std::size_t notes_before = out.size();
+  // The record and every hold of it rekeyed (its coalescing flag with it): the trie lists holds,
+  // not pids, so no count changes. The insert first: it may allocate, the erase does not.
+  m.recs.insert(p2.packed(), r);
+  m.recs.erase(p.packed());
+  r->pid = p2;
+  for (std::uint64_t id : r->holds)
+    m.hold_of(id)->pid = p2;
+  m.relevel_all(seeds, {});
+  // 4.16's claims: p has no edge out, so it is in no process's anc8 and nothing else is
+  // re-levelled, and the graph is only renamed, so the record keeps its inherited priority.
+  if (opts_.self_check && (out.size() != notes_before || r->inh != inh_before))
+    violation("4.16", "move of " + pid_text(p) + ": relevel_all posted " +
+                          std::to_string(out.size() - notes_before) + " notes, inh " +
+                          std::to_string(r->inh) + " was " + std::to_string(inh_before));
+  if (m.applies(p2)) {
+    // A hint to the target (the adopt re-reads, protocol 9.2), coalesced as relevel_all's are.
+    if (opts_.coalesce_relevels && r->relevel_pending) {
+      ++m.n_coalesced;
+    } else {
+      if (opts_.coalesce_relevels)
+        r->relevel_pending = true;
+      out.push_back(lock_note{to, m.port_of(to), lock_post{lock_post::kind::relevel, p.pid, 0}});
+      ++m.n_relevels;
+    }
+  }
+  m.end_op();
+  return true;
+}
+
 int lock_table::read_inh(lock_pid p) {
   impl &m = *impl_;
   impl::guard g(m);

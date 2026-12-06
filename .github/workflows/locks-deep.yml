@@ -50,13 +50,15 @@ jobs:
             targets: state_exec_locks_model_test
             marker: ''
           # L3.4's two- and three-home configurations (LocksModelStress.Homes*) at bound 4: about
-          # an hour, HomesWide 41 minutes of it.
+          # an hour, HomesWide 41 minutes of it; S3c.3 added gdestroy, moves and moves3 (2.5
+          # minutes).
           - lane: homes-bound-4
             timeout: 240
             run: 190
             targets: state_exec_locks_model_test
             marker: LT5_HOMES_CASES
-          # Bound 5 for core (36 minutes), destroy (2), handlers (30-40, estimated) and attach (1).
+          # Bound 5 for core (36 minutes), destroy (2), handlers (30-40, estimated), attach (1) and,
+          # from S3c.3, moves (6 minutes).
           - lane: homes-bound-5
             timeout: 330
             run: 280
@@ -183,7 +185,7 @@ jobs:
               ;;
             homes-bound-5)
               run "two homes, bound 5" env CVC_LOCKS_MODEL_BOUND=5 \
-                "$model" --gtest_filter='LocksModelStress.HomesCore:LocksModelStress.HomesDestroy:LocksModelStress.HomesHandlers:LocksModelStress.HomesAttach'
+                "$model" --gtest_filter='LocksModelStress.HomesCore:LocksModelStress.HomesDestroy:LocksModelStress.HomesHandlers:LocksModelStress.HomesAttach:LocksModelStress.HomesMoves'
               ;;
             homes-bound-5-cache)
               run "two homes, cache, bound 5" env CVC_LOCKS_MODEL_BOUND=5 \
@@ -281,8 +283,8 @@ jobs:
   # every state of `moves` at bound 5 (977,000 states, 29 minutes and 790 MB on the locks work's
   # Windows box, under load), of `moves3` at bound 4 (287,000 states, 12 minutes), and of
   # `moves_mut` at bound 4 (3 minutes), which must find its two counterexamples, I3 and I10. The
-  # C++ port gets `move` in S3c.3, which adds its moves case (LocksModelStress.HomesMoves) at bounds
-  # 4 and 5 to the homes lanes above. A ref without the moves configurations stops at once.
+  # C++ port's moves cases (S3c.3: LocksModelStress.HomesMoves and HomesMoves3) run in the homes
+  # lanes above, HomesMoves at bounds 4 and 5. A ref without the moves configurations stops at once.
   locks-model-moves:
     name: locks deep / lock model, moves
     runs-on: ubuntu-24.04

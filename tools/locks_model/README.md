@@ -267,7 +267,18 @@ oracle together, as `explore.py` sets it (G-39); `CVC_LOCKS_MODEL_COALESCE=1` tu
 implementation note with seeds that leave out the processes granted ('no-granted-seeds', the
 oracle's check alone). `LocksModel.RandomHomes` runs `random_runs.py`'s episodes over one to three
 homes (a home attached late in 30% of the worlds of several, coalescing per seed; L4's group
-teardown, and with it `gdestroy`, is left out).
+teardown and S3c's moves are left out).
+
+Threaded execution's S3c.3 adds L4's group teardown and revision 6's moves to the port: the world
+has `world.py`'s `group_teardown` (the close, a kill per process, the detach) and `moves` (the
+source's `move`, the target's `adopt`, the route-out after a group's close, the refusal of the
+adopts still queued after its detach, and I3's clause for a process in flight), the oracle has
+`Manager.move` with its '4.16' check, and the lockstep runs `lock_table::move` beside it. Its
+configurations `gdestroy`, `moves` and `moves3` are `explore.py`'s (`LocksModel.Homes<Name>` and
+`LocksModelStress.Homes<Name>`, as above). `LocksModel.HomesMovesMut` explores `moves_mut` at
+bound 3 and must find exactly `I3` and `I10` (with their drains); `HomesMovesAdoptNoReread` and
+`HomesMovesAdoptKeepsInh` must find `I8`; and `scenarios.py`'s move scenarios and their four
+mutations run as `LocksModel.Moves*`.
 
 `scenarios.py`'s scenarios also run as written, on two `priority_rr` homes (`TwoHomes*`): the L1
 and L2 ones above, with posts between the homes, and `CacheDetach`, `CacheClear`,
@@ -312,6 +323,9 @@ counts, both copied and replayed:
 | `two2` | 29, 28 | 747, 888 | 13,959, 20,516 |
 | `grantseeds` | 25, 24 | 663, 833 | 15,920, 25,129 |
 | `three` | 28, 27 | 784, 945 | 18,382, 29,205 |
+| `gdestroy` | 23, 22 | 393, 496 | 5,640, 8,425 |
+| `moves` | 31, 30 | 597, 847 | 9,163, 15,514 |
+| `moves3` | 40, 39 | 951, 1,483 | 18,221, 35,484 |
 
 **`explore.py` used to under-count `l2`.** It deduplicated states on `hash(World.key())`, and in
 CPython `hash(-1) == hash(-2)`, so two states that differed only in a priority of -1 against -2
@@ -449,6 +463,12 @@ fewer than `explore.py`'s FIFO counts above):
 | `three` | 784, 0.23 s | 18,279, 13 s / 6.1 s | 314,250, 121 s, 54 MB | |
 
 Peak memory is under 35 MB where none is shown. Every run reported no violation.
+
+**S3c.3, the group teardown and moves.** Taken on 2026-12-06 on the same machine, at 100% CPU from
+other sessions, over the real table in Release: `gdestroy` 5,640 states in 1.3 s at bound 3 and
+62,376 in 22 s at bound 4; `moves` 9,163 in 1.6 s, 108,384 in 37 s and, at bound 5, 976,878 in
+334 s (99 MB); `moves3` 18,221 in 4.2 s and 287,122 in 109 s (40 MB). Every run reported no
+violation, and the states equal `explore.py`'s at each bound.
 
 Without optimization (`/Od`, asserts on, the test file alone against the Release library, as
 above), bound 3 took 1.4 to 2.3 times the first Release column (`core` 12.7 s, `cache` 24 s, `three`
@@ -1249,11 +1269,15 @@ process's peak working set:
 
 | Configuration | Bound 3 | Bound 4 | Bound 5 |
 |---|---|---|---|
-| `moves` | 9,163 states, 15,536 transitions, 18 s | 108,384, 206,732, 276 s, 83 MB | 976,878, 2,016,747, 1,730 s, 789 MB |
-| `moves3` | 18,221, 35,505, 24 s | 287,122, 651,220, 736 s, 153 MB | |
-| `moves_mut` | 8,663, 14,470, 14 s: `I3`, `I10` | 99,074, 185,840, 203 s: `I3`, `I10` | |
+| `moves` | 9,163 states, 15,514 transitions, 18 s | 108,384, 206,395, 276 s, 83 MB | 976,878, 2,011,725, 1,730 s, 789 MB |
+| `moves3` | 18,221, 35,484, 24 s | 287,122, 650,903, 736 s, 153 MB | |
+| `moves_mut` | 8,663, 14,448, 14 s: `I3`, `I10` | 99,074, 185,507, 203 s: `I3`, `I10` | |
 
-Peak memory is under 25 MB where none is shown. `moves` and `moves3` reported no violation, and
+Each state's transitions are counted once, at the lowest cost it is found at, as the C++ explorer
+counts them: until S3c.3 `explore.py` counted again those of a state expanded at the bound and
+found later at a lower cost (only `gdestroy` and the moves configurations have such states;
+`gdestroy` had 8,433 transitions at bound 3, now 8,425). Peak memory is under 25 MB where none is
+shown. `moves` and `moves3` reported no violation, and
 every moves counter above was reached in them but `move_refused_detached`, which the destructor's
 order never reaches (protocol 9.3). Two variants of `moves` at bound 4 were clean too: two moves per
 process (112,974 states) and relevel coalescing on (107,282). `moves` at bound 6 (about 9 million
@@ -1264,6 +1288,6 @@ million states, 3 hours and 4 GB) were not run.
 H2`, `destroy H1` (its route-out, its kill of p3, its detach, which ends p1's record while p1 is
 in flight holding `a`: I3); and `destroy H1` (the close), `req p2 X{a}`, `move p2 from H2 to H1`
 (H1 is still open until its route-out), then H1's route-out, kills and detach, which leaves
-`(H2, 2)`'s record, and the refusal kills p2 holding it (I10). The C++ port has no `move` yet:
-S3c.3 adds it, with a `kPythonCountsHomes` row for `moves` (31 states and 30 transitions at bound
-1, 597 and 847 at 2, 9,163 and 15,536 at 3; `moves3` 40 and 39, 951 and 1,483, 18,221 and 35,505).
+`(H2, 2)`'s record, and the refusal kills p2 holding it (I10). S3c.3 ported the moves and the
+group teardown to the C++ model check, whose counts of `gdestroy`, `moves` and `moves3` equal these
+("The C++ model check", above).
