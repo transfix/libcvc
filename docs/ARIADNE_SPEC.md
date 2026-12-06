@@ -577,10 +577,10 @@ scope, at `argv` and `args.<name>`, before the fragment's `init:` runs; with no 
 each argument takes its default. A malformed block, an `argv` it does not accept (one missing a
 required argument included) or `--help` refuses the mount, with the fragment's usage: a `load:`
 warns and is an empty group, and a `mounts:` entry is refused. A fragment with no `args:` block
-that is passed an `argv` gets it at `argv`, unchecked. A fragment that has a command line of its
-own gets no `link:` hole named `args` or `argv`: such a hole warns and is skipped. None of this is
-the mount's own `args:` key, whose values are substituted into the fragment's text before it is
-parsed (§4.4). **Guide:** §5.6.
+that is passed an `argv` gets it at `argv`, unchecked. A fragment that has an `args:` block, or is
+passed an `argv`, gets no `link:` hole at `args` or `argv` or under either: such a hole warns and
+is skipped. None of this is the mount's own `args:` key, whose values are substituted into the
+fragment's text before it is parsed (§4.4). **Guide:** §5.6.
 
 #### `lint:`
 
@@ -659,10 +659,11 @@ Rebindable key actions: `id: {label, key, on}`. The keys bound to each action ar
 that matches queues the action's `on:` for the next drain (§6).
 
 A fragment's `keys:` are read only when its mount holds `delegate.keys` (§11.9). They are then its
-own: at `keys.<id>` in its mount's scope, written there only where unset, and queued in that scope
-for a key-down its application gets: one made while the application has the focus, when no text
-field outside it has the keyboard and no binding of the document, or of a mount around it, has
-the key. Without the token they warn and are ignored. **Guide:** §5.3, §6.3.
+own: its bindings' keys are at `keys.<id>` in its mount's scope, written there only where unset,
+and a key-down that matches queues the action's `on:` in that scope. A key-down reaches a fragment
+only while its application has the focus, no text field outside it has the keyboard, and no
+binding of the document, or of a mount around it, has the key. Without the token they warn and
+are ignored. **Guide:** §5.3, §6.3.
 
 #### `state:`
 
