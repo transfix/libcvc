@@ -164,6 +164,11 @@ public:
   // The mounted documents' realized scenes (docs/roadmap/ARIADNE_SHELL.md 4.3): each mount's and
   // each of its scenes:, for a host or a test that waits on their work as on realized()'s.
   std::vector<const RealizedScene *> mounted_scenes() const;
+  // OW7g (ARIADNE_WORLDS.md §18.11): the local holon a world other than the main scene's steps in,
+  // each world in one of its own: the document's scenes: entry `id`, or with `mount` that mount's
+  // own scene (`id` "") or one of its scenes:. Null when none steps it (no world there, none made
+  // yet, or one no holon takes). The main scene's is app_runtime().running_worker().
+  cvc::ariadne::world_worker *scene_worker(const std::string &mount, const std::string &id) const;
   // The scene that has the focus (docs/roadmap/ARIADNE_SHELL.md 4.4): the mounted application's the
   // Runtime names at <prefix>.ariadne.scene_focus (the one in the main view, or the one whose scene
   // window took the focus), else the document's own. What a host's scene settings act on

@@ -1388,6 +1388,12 @@ target (`CVC_SANDBOX_PROCESSES_ENABLED`). Why this gate:
   entry's `badge` *not isolated* (SH17-Q9's fallback). `SandboxOptions::available` is that
   build's answer; a test sets it off to take the same path
   (`AriadneSandbox.WithoutSandboxProcessesItRunsHereBadgedNotIsolated`).
+- The release SDKs ship protobuf and abseil from 4.0.13 on (`.github/scripts/sdk-bundle-deps.sh`).
+  v4.0.12's left them out as gRPC's alone, so its shared libcvc did not load on Linux or macOS,
+  where cvcpkg builds them shared (the Release run's closure check). On Windows they are static
+  libraries inside `cvc.dll`. A static libcvc's `cvcConfig.cmake` looks for protobuf's own package
+  config first, whose target brings abseil; CMake's FindProtobuf module would leave abseil off the
+  consumer's link line.
 
 **The wire.** SH17a's framing (a 4-byte little-endian length, at most 4 MiB) with a protobuf
 `Frame` in it.

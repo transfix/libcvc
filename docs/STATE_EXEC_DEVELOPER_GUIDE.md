@@ -3482,11 +3482,11 @@ Since MC.3-MC.5 (`docs/roadmap/ARIADNE_SHELL_SH17.md` section 6), a snapshot als
   interrupted, so the restored process finishes the handler and goes on with that program.
 - **Watches and pending signals.** Each watch's handler, path and last value seen, the next watch
   id, the watch events and the signals waiting. The restoring scheduler pins each watch at the
-  process's root (a chrooted process's node at its `root_path`, under the watch root the host sets
-  before it restores: a chrooted process restored with none is refused, `std::invalid_argument`;
-  else the watch root), and a change made since the snapshot is delivered after the restore.
-  Until MC.7's restore environments, the restoring context's `state-unwatch` does not know a
-  restored watch.
+  process's root (a chrooted process's node at its `root_path`, under the restore context's root
+  or else the watch root the host sets before it restores: with neither, the restore is refused,
+  `std::invalid_argument`; else the context's root or the watch root), and a change made since the
+  snapshot is delivered after the restore. Restored with a context (`restore_with`,
+  `restore_family`), the context's `state-unwatch` knows a restored watch.
 - **User classes.** A class's methods are closures in its dict. Its constructor and an `init` or
   `finalize` it inherits hold only class dicts, and are written as those dicts and made again, so
   `(Name ...)` constructs and an instance's methods work after a restore.
@@ -3512,6 +3512,73 @@ sched.thaw(pid);     // it runs from its next pick, with what came while it was 
 - `pause` and `resume` keep their meaning: a frozen paused process is still paused once thawed.
 - A move refuses a frozen process (not ready), and the codec writes it as its status says (ready,
   paused or parked), not as frozen.
+
+### Families: snapshot, restore and moved-away pids (MC.6-MC.8)
+
+A running application's processes (SH17f) move together, so what they share stays shared:
+
+```cpp
+family_options opts;
+opts.key_roots = {mount_root + ".channels"}; // the messages waiting there travel with the family
+for (int pid : pids)
+  sched.freeze(pid);
+family_check check = sched.snapshot_family(pids, node, opts); // node: empty
+if (!check.ok())
+  log(check.message); // "snapshot: pid 12 shares a list with pid 7 (global_env.acc[3])"
+
+// In the process it moves to: one environment per context group, built by the host, pids kept.
+family_restored back = target.restore_family(
+    node, [&](const process &p) { return restore_env{env_for(p), keep_for(p), context_for(p)}; },
+    family_pids::keep);
+for (int pid : back.pids)
+  target.thaw(pid); // restored frozen
+
+// Back in the source: the forwarder first, then the entries marked, then the copies killed.
+app.exec_router().set_moved_away_forwarder([&](const directory_entry &e, const control_cmd &c) {
+  return pipe.try_post(e.moved->place, e.moved->pid, c); // any thread, quick, never c.done
+});
+sched.moved_away(pids, "sandbox:3", back.pid_map); // before the copies' reap
+for (int pid : pids)
+  sched.kill(pid);
+// What was sent on the family's keys since the snapshot goes on after it.
+for (family_messages &m : sched.take_pending_messages(opts.key_roots, check.carried))
+  pipe.forward(m);
+```
+
+The host holds or forwards sends under the family's keys from the snapshot until it switches their
+route: a frozen copy here still takes a delivery, which `take_pending_messages` can't return. Nothing
+else may take from those keys meanwhile, since the take counts the carried messages from the front.
+A snapshot taken mid-step is refused (`current`), and a value the codec can't write (a closure
+generator) is refused as `unwritable`.
+
+**`can_snapshot`**
+- It refuses an unknown member, one being stepped, deep-data work, an async call in flight, and a
+  lock wait or hold.
+- It also refuses anything the isolation walk finds reached by a process outside the family, or by
+  a message waiting on another key.
+- A refusal names the member, the object's path and the outsider. Nothing is written.
+
+**`restore_family`**
+- `family_pids::keep` is refused, with nothing restored, if a pid is taken; otherwise the pid
+  source draws past the kept pids. `remap` returns the map; parent links inside the family follow,
+  and one outside it becomes -1.
+- The family's messages wait on their keys again before the members come back.
+- `env_for` is called once per context group: members that shared a keep_alive, a fork family, or
+  a global scope. The group's members share what it returns. A spawned child is not its parent's
+  fork family: it gets its own environment.
+- Each member's natives are bound in its own global scope. Every scope the walk made is
+  reconnected to its first member's natives; a scope several members' natives reach gets only the
+  names all of them bind.
+- With a context, watches pin at its root and are recorded in its registry.
+
+**Moved-away entries**
+- `moved_away` writes only entries of the scheduler's own group, before the copies' reap (a live
+  copy still takes its own controls, so it can come before the kills).
+- A moved-away directory entry stays until `exec_directory::forget_moved_away` (one pid) or
+  `forget_moved_away_to(place)`, the copy's reap included.
+- A program's `(kill pid)`, `(pause pid)` or `(resume pid)` for that pid from the same owner, and a
+  posted kill, pause, resume, signal or set_priority, go to the forwarder: `#t` if it took the
+  control, `#f` with none set. A posted control's `done` hears `true` only when it was taken.
 
 ---
 

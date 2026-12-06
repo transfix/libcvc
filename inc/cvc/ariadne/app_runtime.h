@@ -374,6 +374,8 @@ public:
   // runs at) is followed as before, and `thread` in a build without threads is `frame`. One
   // difference from following: a restart anchors the world in its holon at once, so the restart's
   // first frame runs its quanta, where a followed world spends that frame anchoring.
+  // OW7g: the worlds of the mounted scenes it runs (no adapter draws them) each go in a holon of
+  // their own in the same mode, on their own clocks, held by drain() as its own is.
   enum class world_holon { none, frame, thread };
   void set_world_holon(world_holon h);
   world_holon world_holon_mode() const { return worldHolon_; }
@@ -389,6 +391,10 @@ public:
     world_worker *w = running_worker();
     return w ? w->lock() : world_worker::frame_lock{};
   }
+  // OW7g: the world of the mounted scene at sub-prefix `sub` that this runtime runs (no adapter
+  // draws it), and the holon it steps in (set_world_holon). Null when it runs none there.
+  SceneWorld *mount_world(const std::string &sub) const;
+  world_worker *mount_worker(const std::string &sub) const;
   // The rules the last load()'s avatars move under, when its world: block has avatars: (a world
   // made for walking in, as arisrv's are): world_rules_from over its scene and that block, as a
   // relay serving it would publish them. Null for a document with none, or whose rules do not
@@ -490,6 +496,9 @@ private:
     // (cvc::scene_clock), driven each drain unless it holds. `clocked`: that clock is ours.
     std::unique_ptr<SceneClockDriver> clock;
     std::unique_ptr<SceneWorld> world;
+    // OW7g: its world's own holon (set_world_holon), after the world: it goes first.
+    std::unique_ptr<world_worker> worker;
+    bool workerTried = false;
     bool clocked = false;
   };
   std::map<std::string, RealizedMount> mountScenes_;
@@ -500,6 +509,11 @@ private:
   Scene mount_world_scene(const MountScene &ms, std::vector<std::string> *warns) const;
   void stop_mount_world(const std::string &sub, RealizedMount &rm); // its world, then its clock
   void drive_mount_worlds();  // each drain, after the document's own
+  // OW7g: its world's holon, once its world has been followed once (drive_mount_worlds), and
+  // every mounted world's holon going (set_world_holon); drain()'s holds on them.
+  void start_mount_holon(const std::string &sub, RealizedMount &rm);
+  void stop_mount_holons();
+  std::vector<world_worker::frame_lock> mountLocks_;
   void forget_mount_scenes(); // every one's <sub>.ariadne.scene back to 0 (a new document)
   // docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): the front application (Runtime::front_scope) whose
   // scene the adapter draws in the main view (SceneAdapter::show_front), "" none. Its
