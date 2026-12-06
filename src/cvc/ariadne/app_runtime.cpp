@@ -1811,6 +1811,7 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
       lr.scene.vehicle_intents = rules.vehicle_intents;
       lr.scene.vehicle_poses = rules.vehicle_poses;
       lr.scene.vehicle_starts = rules.vehicle_starts;
+      lr.scene.person_starts = rules.person_starts;
     }
     for (std::string &w : warns)
       lr.warnings.push_back("ari: " + w);
@@ -2353,6 +2354,7 @@ Scene AppRuntime::mount_world_scene(const MountScene &ms, std::vector<std::strin
     sc.vehicle_intents = rules.vehicle_intents;
     sc.vehicle_poses = rules.vehicle_poses;
     sc.vehicle_starts = rules.vehicle_starts;
+    sc.person_starts = rules.person_starts;
   }
   for (std::string &x : w)
     warns->push_back("ari: " + x);

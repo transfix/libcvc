@@ -20,6 +20,7 @@
 #include <cvc/ariadne/avatar_physics.h> // avatar_static
 #include <cvc/ariadne/avatar_sim.h>
 #include <cvc/ariadne/conference/room_entities.h> // room_entity
+#include <cvc/ariadne/conference/room_people.h>   // room_person
 #include <cvc/ariadne/conference/room_scene.h>    // room_world_on
 #include <cvc/ariadne/holon.h>                    // holon_config
 #include <cvc/ariadne/pose_stream.h>              // pose_stream_decoder
@@ -238,6 +239,10 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
 // statics from the room scene whenever its revision changes, and both take each of the room's rules
 // sections (room_rules.h) whenever its stamp moves (holon::set_physics and the rest).
 //
+// With ENTITIES, the room's people (room_people.h, OW3) are peers too: each one the people section
+// lists is registered under its pid (world_person_pid), pose-less until its first sample, and one
+// it no longer lists is dropped. They are no participants (holon::people()).
+//
 // With ENTITIES (the room's entities, pumped this frame first) and physics, every entity it shows
 // that SELF_PID neither drives nor is (section 18.5, OW5) is held in the holon's world as a
 // kinematic box where it is shown (holon::hold_entity), so the avatar we predict bumps into the
@@ -291,6 +296,11 @@ public:
 
   // The entities the section lists as present, by id; and the one with `id` (null for none).
   const std::vector<conference::room_entity> &entities() const { return _entities; }
+  // The room's people (room_people.h; section 18.4, OW3), as its people section lists them, read
+  // again when its revision moves; and whether the section has been written (until then a client
+  // keeps whatever people it has).
+  const std::vector<conference::room_person> &people() const { return _people; }
+  bool people_known() const { return _people_stamp.written(); }
   const conference::room_entity *find(std::uint64_t id) const;
   // The ids being played out (a sample has arrived), in id order.
   std::vector<std::uint64_t> shown() const;
@@ -311,6 +321,8 @@ private:
   std::unique_ptr<holon> _holon;
   section_stamp _stamp;
   std::vector<conference::room_entity> _entities;
+  section_stamp _people_stamp;
+  std::vector<conference::room_person> _people;
   std::uint64_t _rev = 0;
   std::uint64_t _predicted = 0; // show_predicted's entity (0: none), and where
   cvc::physics::pose _predicted_at;

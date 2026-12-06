@@ -36,6 +36,7 @@
 #include <cvc/ariadne/vehicle_dynamics.h>
 #include <cvc/ariadne/world_gym.h>
 #include <cvc/ariadne/world_pack.h>
+#include <cvc/ariadne/world_people.h>
 #include <cvc/ariadne/world_rules.h>
 #include <cvc/ariadne/world_spawns.h>
 #include <cvc/ariadne/world_vehicles.h>
@@ -13589,4 +13590,363 @@ TEST(AriadneOneWorld, AClientJoinsAFourWheelVehicleMidTurn) {
   const cvc::ariadne::dynamic_vehicle fresh = model.at(s, 0);
   EXPECT_EQ(body_of(fresh).delta, 0.0) << "none known: straight";
   EXPECT_EQ(body_of(fresh).r, 0.0);
+}
+
+// ----------------
+// The world's people (ARIADNE_WORLDS.md section 18.4, OW3): a person the server owns, whose driver
+// is a navigator.
+// ----------------
+namespace {
+
+// A 60 m square, walled at its edge, with a wall 2 m thick from (0, -12) to (0, 12) across the way
+// from x -10 to x 10.
+std::shared_ptr<const cvc::nav::world_grid> people_grid(bool wall = true) {
+  auto g =
+      std::make_shared<cvc::nav::world_grid>(cvc::nav::flat_grid(-30.0, -30.0, 30.0, 30.0, 1.0));
+  const double cell = g->cell();
+  if (wall)
+    for (int r = 0; r < g->rows; ++r)
+      for (int c = 0; c < g->cols; ++c) {
+        const double x = g->min_x + c * cell, y = g->min_y + r * cell;
+        if (std::fabs(x) <= 1.0 && std::fabs(y) <= 12.0) {
+          const std::size_t i = static_cast<std::size_t>(r) * g->cols + c;
+          g->occupancy[i] = 1;
+          if (!g->solid.empty())
+            g->solid[i] = 1;
+        }
+      }
+  return g;
+}
+
+// People walked by their intents alone, their feet integrated as a body that does what it is asked
+// would move: each one's path, its fastest pace, the closest two came, and whether any stood in a
+// blocked sample.
+struct people_walk {
+  std::vector<std::vector<std::array<double, 2>>> paths;
+  double max_pace = 0.0;
+  double closest = 1e9;
+  bool blocked = false;
+};
+people_walk walk_people(WorldPeople &wp, const cvc::nav::world_grid &g, int steps) {
+  const double dt = 1.0 / 120.0;
+  const std::vector<person_info> ppl = wp.people();
+  std::vector<cvc::physics::body_state> feet(ppl.size());
+  people_walk out;
+  out.paths.resize(ppl.size());
+  for (std::size_t k = 0; k < ppl.size(); ++k)
+    feet[k].position = {ppl[k].x, ppl[k].y, 0.0};
+  for (int s = 0; s < steps; ++s) {
+    wp.before_step();
+    for (std::size_t k = 0; k < ppl.size(); ++k) {
+      avatar_intent in;
+      EXPECT_TRUE(wp.intent(ppl[k].id, in));
+      feet[k].position.x += in.move.x * dt;
+      feet[k].position.y += in.move.y * dt;
+      out.max_pace = std::max(out.max_pace, std::hypot(in.move.x, in.move.y));
+      out.blocked = out.blocked || g.occupied(feet[k].position.x, feet[k].position.y);
+      wp.set_feet(ppl[k].id, feet[k]);
+      if (s % 12 == 0)
+        out.paths[k].push_back({feet[k].position.x, feet[k].position.y});
+    }
+    for (std::size_t a = 0; a < ppl.size(); ++a)
+      for (std::size_t b = a + 1; b < ppl.size(); ++b)
+        out.closest = std::min(out.closest, std::hypot(feet[a].position.x - feet[b].position.x,
+                                                       feet[a].position.y - feet[b].position.y));
+  }
+  for (std::size_t k = 0; k < ppl.size(); ++k)
+    out.paths[k].push_back({feet[k].position.x, feet[k].position.y});
+  return out;
+}
+
+person_start walker_from(double x, double y, double gx, double gy) {
+  person_start s;
+  s.placed = true;
+  s.x = x;
+  s.y = y;
+  s.has_goal = true;
+  s.gx = gx;
+  s.gy = gy;
+  return s;
+}
+
+LoadResult load_world_doc(const char *text) {
+  cvc::app app;
+  register_world_block(app);
+  LoadResult r = load_string(app, text);
+  if (r.ok)
+    if (const Value *world = find_world_block(r)) {
+      world_rules rules = default_world_rules();
+      EXPECT_EQ(parse_world_block(*world, rules), "");
+      r.scene.vehicles = rules.vehicles;
+      r.scene.vehicle_starts = rules.vehicle_starts;
+      r.scene.person_starts = rules.person_starts;
+    }
+  return r;
+}
+
+// A person who walks from (-20, 0) to (20, 0), with a wall in the way (2 m thick, 24 m long,
+// across x = 0) or none; the document's other entries after it.
+std::string person_doc(bool wall, const std::string &more_people = "",
+                       const std::string &vehicles = "") {
+  std::string doc = "world:\n";
+  if (!vehicles.empty())
+    doc += "  vehicles:\n" + vehicles;
+  doc += "  avatars:\n    start:\n"
+         "      - { name: walker, at: [-20, 0], heading: 0, goal: [20, 0], speed: 1.4 }\n" +
+         more_people;
+  doc += R"(scene:
+  physics: {}
+  world: { source: square, cell: 1 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [80, 80, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)";
+  if (wall)
+    doc += R"(    - node: wall
+      world: square
+      source: { box: { size: [2, 24, 3] } }
+      transform: { position: [0, 0, 1.5] }
+      body: static
+)";
+  return doc;
+}
+
+} // namespace
+
+// A person on nav@1 walks to its goal round a wall, never into it, at no more than its pace. The
+// same start, ground and goals walk the same way bit for bit.
+TEST(AriadneWorldPeople, APersonWalksRoundAWallToItsGoal) {
+  const auto g = people_grid();
+  const auto run = [&g](people_walk &out) {
+    WorldPeople wp(1.0 / 120.0);
+    std::string why;
+    const std::uint64_t id = wp.spawn(walker_from(-10.0, 0.0, 10.0, 0.0), &why);
+    EXPECT_NE(id, 0u) << why;
+    EXPECT_FALSE(wp.people().front().placed) << "no ground yet";
+    avatar_intent in;
+    EXPECT_FALSE(wp.intent(id, in));
+    wp.set_ground(g);
+    EXPECT_TRUE(wp.people().front().placed);
+    EXPECT_EQ(wp.steps_per_tick(), 7) << "the navigator's tick at 120 Hz";
+    out = walk_people(wp, *g, 120 * 60);
+    return wp.people().front();
+  };
+  people_walk a, b;
+  const person_info end = run(a);
+  run(b);
+  const std::array<double, 2> last = a.paths[0].back();
+  std::printf("  round the wall: ends at (%.2f, %.2f), %zu samples, fastest %.2f m/s, %s\n",
+              last[0], last[1], a.paths[0].size(), a.max_pace, end.arrived ? "arrived" : "walking");
+  EXPECT_LT(std::hypot(last[0] - 10.0, last[1]), 1.5) << "at its goal";
+  EXPECT_TRUE(end.arrived);
+  EXPECT_FALSE(a.blocked) << "never in the wall";
+  EXPECT_LE(a.max_pace, 1.4 + 1e-9) << "at its pace";
+  double far_side = 0.0;
+  for (const std::array<double, 2> &p : a.paths[0])
+    far_side = std::max(far_side, std::fabs(p[1]));
+  EXPECT_GT(far_side, 12.0) << "round the wall's end";
+  ASSERT_EQ(a.paths[0].size(), b.paths[0].size());
+  for (std::size_t i = 0; i < a.paths[0].size(); ++i) {
+    EXPECT_EQ(a.paths[0][i][0], b.paths[0][i][0]) << "bit for bit at sample " << i;
+    EXPECT_EQ(a.paths[0][i][1], b.paths[0][i][1]) << "bit for bit at sample " << i;
+  }
+}
+
+// Two people walking at each other along one line pass, keeping apart; a person whose driver is
+// none stands where it starts; one with a route walks it round and round.
+TEST(AriadneWorldPeople, PeoplePassEachOtherAndKeepToTheirWays) {
+  const auto g = people_grid(false);
+  WorldPeople wp(1.0 / 120.0);
+  const std::uint64_t east = wp.spawn(walker_from(-12.0, 0.0, 12.0, 0.0));
+  const std::uint64_t west = wp.spawn(walker_from(12.0, 0.2, -12.0, 0.2));
+  person_start still;
+  still.placed = true;
+  still.x = 0.0;
+  still.y = 20.0;
+  still.driver = "none";
+  const std::uint64_t stands = wp.spawn(still);
+  person_start loop;
+  loop.placed = true;
+  loop.x = -20.0;
+  loop.y = -20.0;
+  loop.route = {{-20.0, -20.0}, {-10.0, -20.0}};
+  loop.loop = true;
+  const std::uint64_t loops = wp.spawn(loop);
+  ASSERT_NE(east * west * stands * loops, 0u);
+  wp.set_ground(g);
+  const people_walk w = walk_people(wp, *g, 120 * 40);
+  const std::vector<person_info> ppl = wp.people();
+  std::printf("  head on: closest %.2f m; east ends at (%.2f, %.2f), west at (%.2f, %.2f)\n",
+              w.closest, w.paths[0].back()[0], w.paths[0].back()[1], w.paths[1].back()[0],
+              w.paths[1].back()[1]);
+  EXPECT_GT(w.closest, 0.6) << "they passed each other";
+  EXPECT_LT(std::hypot(w.paths[0].back()[0] - 12.0, w.paths[0].back()[1]), 1.5);
+  EXPECT_LT(std::hypot(w.paths[1].back()[0] + 12.0, w.paths[1].back()[1] - 0.2), 1.5);
+  EXPECT_EQ(w.paths[2].back()[0], 0.0) << "driver none stands";
+  EXPECT_EQ(w.paths[2].back()[1], 20.0);
+  EXPECT_TRUE(ppl[2].arrived);
+  int turns = 0;
+  for (std::size_t i = 1; i < w.paths[3].size(); ++i)
+    turns += (w.paths[3][i][0] > -11.5) != (w.paths[3][i - 1][0] > -11.5);
+  EXPECT_GE(turns, 3) << "it walks its route round and round";
+  EXPECT_FALSE(ppl[3].arrived);
+
+  // A program's goal for one (people.<name or n<id>>.goal, "x, y"): it walks there and stays.
+  cvc::app app;
+  wp.set_keys(&app, "people");
+  cvc::state::instance(app)("people.n1.goal").value("12, 8");
+  wp.poll();
+  EXPECT_EQ(wp.people()[0].gx, 12.0);
+  EXPECT_EQ(wp.people()[0].gy, 8.0);
+  EXPECT_FALSE(wp.people()[0].arrived);
+  wp.poll();
+  wp.set_goal(east, 0.0, 0.0);
+  wp.poll();
+  EXPECT_EQ(wp.people()[0].gx, 0.0) << "a key read once is not read again until it changes";
+
+  EXPECT_TRUE(wp.despawn(stands));
+  EXPECT_FALSE(wp.despawn(stands));
+  EXPECT_EQ(wp.size(), 3u);
+  EXPECT_TRUE(wp.set_goal(loops, 0.0, -20.0));
+  EXPECT_FALSE(wp.set_route(loops, {}, false));
+}
+
+// The document's people (world: avatars: start:) are bodies in the server holon's world: each
+// walks to its goal round a wall as a Jolt body, at its pace; it is no participant, and the entity
+// table names it the world's, driven by nav@1. A restart puts it back at its start.
+TEST(AriadneOneWorld, AWorldsPersonWalksRoundAWallAsABody) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const std::string doc = person_doc(true);
+  LoadResult r = load_world_doc(doc.c_str());
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.scene.person_starts.size(), 1u);
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+  ASSERT_TRUE(w);
+  ASSERT_NE(w->people(), nullptr);
+  holon h(holon_role::server, one_world_holon());
+  std::string why;
+  ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
+  cvc::physics::body_state watcher;
+  watcher.position = {-25.0, 20.0, 0.05};
+  h.add_participant("watcher", false, watcher);
+  const std::string pid = world_person_pid(1);
+  std::uint64_t parsed = 0;
+  EXPECT_TRUE(world_person_id(pid, parsed));
+  EXPECT_EQ(parsed, 1u);
+  EXPECT_FALSE(world_person_id("~e1", parsed));
+  double max_pace = 0.0, far_side = 0.0;
+  bool in_wall = false;
+  for (int i = 0; i < 60 * 60; ++i) {
+    h.advance(1.0 / 60.0);
+    if (!h.has_body(pid))
+      continue;
+    const cvc::physics::body_state s = h.state(pid);
+    max_pace = std::max(max_pace, std::hypot(s.linear_velocity.x, s.linear_velocity.y));
+    far_side = std::max(far_side, std::fabs(s.position.y));
+    in_wall = in_wall || (std::fabs(s.position.x) < 1.0 && std::fabs(s.position.y) < 12.0);
+  }
+  ASSERT_TRUE(h.has_body(pid));
+  EXPECT_EQ(h.participants(), std::vector<std::string>{"watcher"}) << "it is no participant";
+  EXPECT_EQ(h.people(), std::vector<std::string>{pid});
+  const cvc::physics::body_state end = h.state(pid);
+  std::printf("  a world's person: ends at (%.2f, %.2f, %.2f), fastest %.2f m/s, %.1f m out from "
+              "the line\n",
+              end.position.x, end.position.y, end.position.z, max_pace, far_side);
+  EXPECT_LT(std::hypot(end.position.x - 20.0, end.position.y), 1.5) << "at its goal";
+  EXPECT_NEAR(end.position.z, 0.0, 0.2) << "standing on the square";
+  EXPECT_FALSE(in_wall);
+  EXPECT_GT(far_side, 12.0) << "round the wall's end";
+  EXPECT_LE(max_pace, 1.4 + 0.1) << "at its pace";
+  bool found = false;
+  for (const holon::entity &e : h.entities())
+    if (e.id == "n1") {
+      found = true;
+      EXPECT_EQ(e.kind, "person");
+      EXPECT_EQ(e.controller, "walker@2");
+      EXPECT_EQ(e.driver, "nav@1");
+      EXPECT_EQ(e.owner, "server");
+      EXPECT_TRUE(e.in_world);
+    }
+  EXPECT_TRUE(found) << "the entity table has it";
+
+  // Detached, the world's people leave the holon with it; a restart (the world made again, as a
+  // host makes it with the holon detached: world_gym) puts it back at its start when attached
+  // again.
+  ASSERT_TRUE(h.attach_world(nullptr, &why)) << why;
+  EXPECT_TRUE(h.people().empty());
+  EXPECT_EQ(h.participants(), std::vector<std::string>{"watcher"});
+  w->restart(&warnings);
+  ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
+  for (int i = 0; i < 6; ++i)
+    h.advance(1.0 / 60.0);
+  ASSERT_TRUE(h.has_body(pid));
+  const cvc::physics::body_state back = h.state(pid);
+  EXPECT_LT(std::hypot(back.position.x + 20.0, back.position.y), 0.5) << "back at its start";
+}
+
+// A world's person steps round a participant standing in its way and round a parked car, and
+// pushes neither.
+TEST(AriadneOneWorld, AWorldsPersonStepsRoundAParticipantAndAParkedCar) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const std::string doc = person_doc(
+      false, "      - { name: other, at: [-20, -8], heading: 0, goal: [20, -8], speed: 1.4 }\n",
+      "    archetypes:\n"
+      "      car: { plant: kinematic, vehicle: { preset: humvee }, controllers: [none] }\n"
+      "    start:\n"
+      "      - { archetype: car, controller: none, at: [-2.4, -8], heading: 90 }\n");
+  LoadResult r = load_world_doc(doc.c_str());
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+  ASSERT_TRUE(w);
+  holon h(holon_role::server, one_world_holon());
+  std::string why;
+  ASSERT_TRUE(h.attach_world(w.get(), &why)) << why;
+  cvc::physics::body_state stand;
+  stand.position = {0.0, 0.0, 0.05};
+  h.add_participant("stander", false, stand);
+  double closest = 1e9;
+  bool touched = false, car_placed = false;
+  entity_info car0;
+  for (int i = 0; i < 60 * 45; ++i) {
+    h.advance(1.0 / 60.0);
+    for (const entity_info &e : w->vehicles()->entities()) {
+      touched = touched || e.person_contact;
+      if (e.placed && !car_placed) {
+        car0 = e;
+        car_placed = true;
+      }
+    }
+    if (h.has_body(world_person_pid(1))) {
+      const cvc::physics::body_state s = h.state(world_person_pid(1));
+      const cvc::physics::body_state p = h.state("stander");
+      closest =
+          std::min(closest, std::hypot(s.position.x - p.position.x, s.position.y - p.position.y));
+    }
+  }
+  const cvc::physics::body_state a = h.state(world_person_pid(1));
+  const cvc::physics::body_state b = h.state(world_person_pid(2));
+  const cvc::physics::body_state p = h.state("stander");
+  const entity_info car = w->vehicles()->entities().front();
+  std::printf("  past a participant: closest %.2f m, it moved %.2f m; past a car: the person "
+              "ends at (%.2f, %.2f), the car at (%.2f, %.2f)\n",
+              closest, std::hypot(p.position.x, p.position.y), b.position.x, b.position.y, car.x,
+              car.y);
+  EXPECT_LT(std::hypot(a.position.x - 20.0, a.position.y), 1.5) << "it got past";
+  EXPECT_GT(closest, 0.5) << "with room";
+  EXPECT_LT(std::hypot(p.position.x, p.position.y), 0.1) << "and never pushed them";
+  EXPECT_LT(std::hypot(b.position.x - 20.0, b.position.y + 8.0), 1.5) << "it got round the car";
+  ASSERT_TRUE(car_placed);
+  EXPECT_FALSE(touched) << "no one walked into the car";
+  EXPECT_LT(std::hypot(car.x - car0.x, car.y - car0.y), 0.1) << "and never pushed it";
 }

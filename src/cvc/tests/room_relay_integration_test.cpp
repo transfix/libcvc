@@ -44,6 +44,7 @@
 #include <cvc/ariadne/conference/room_entities.h>   // the server document's vehicles, sent
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_join, room_leave, room_participant_path
 #include <cvc/ariadne/conference/room_net.h>        // room_device_tag, the device leaf
+#include <cvc/ariadne/conference/room_people.h>     // and its people (OW3)
 #include <cvc/ariadne/conference/room_pose_relay.h> // the pose stream (with the entities)
 #include <cvc/ariadne/conference/room_scene.h>      // seed_default_scene, seed_large_demo_scene
 #include <cvc/ariadne/conference/room_write_gate.h> // bound writes
@@ -253,6 +254,9 @@ struct relay_options {
   // arisrv's pose stream (room_pose_relay) on both planes, with the room's entities: the vehicles
   // the server document's world runs (room_entity_relay), each step as arisrv steps them.
   bool pose_stream = false;
+  // One world (ARIADNE_WORLDS.md section 18.2), as arisrv runs a document's world: the server
+  // holon runs it (attach_world), so its people are bodies there (room_people_relay, OW3).
+  bool one_world = false;
 };
 
 // The relay, as arisrv builds it, stepped by the test.
@@ -363,6 +367,14 @@ public:
         doc.reset();
       }
     }
+    if (doc && opt.one_world)
+      if (cvc::ariadne::SceneWorld *w = doc->runtime().scene_world()) {
+        std::string why;
+        if (server.attach_world(w, &why))
+          doc->runtime().set_world_external(true);
+        else
+          ADD_FAILURE() << "one world: " << why;
+      }
   }
 
   ~test_relay() {
@@ -438,6 +450,14 @@ public:
     if (poses) {
       const cvc::ariadne::SceneWorld *w = doc ? doc->runtime().scene_world() : nullptr;
       entities = &entity_relay.step(app, kRoom, w ? w->vehicles() : nullptr);
+      // And the world's people beside them (OW3), as arisrv sends them.
+      const std::vector<cvc::ariadne::pose_subject> &people =
+          people_relay.step(app, kRoom, w ? w->people() : nullptr, server);
+      if (!people.empty()) {
+        _subjects = *entities;
+        _subjects.insert(_subjects.end(), people.begin(), people.end());
+        entities = &_subjects;
+      }
     }
     ra::relay_room_step(*shard, planes, aoi.get(), server, now_s(), opt.trim);
     if (poses) {
@@ -629,6 +649,8 @@ public:
   std::unique_ptr<ra::room_aoi_relay> aoi;
   std::unique_ptr<ra::room_pose_relay> poses; // opt.pose_stream
   ra::room_entity_relay entity_relay;
+  ra::room_people_relay people_relay;
+  std::vector<cvc::ariadne::pose_subject> _subjects; // the vehicles' and the people's, this step
   std::vector<cvc::state_transport *> planes;
   std::map<std::string, std::pair<double, double>> place_on_join;
   std::map<std::string, double> joined_at; // when the server holon (and so the AOI) first had it
@@ -748,7 +770,7 @@ public:
         cvc::ariadne::apply_pose_snapshot(h, _decoder, snap, &entities);
       entities.pump(app, kRoom);
     }
-    cvc::ariadne::client_pump(h, app, kRoom, pid);
+    cvc::ariadne::client_pump(h, app, kRoom, pid, -1.0, pump_entities ? &entities : nullptr);
     if (echo)
       write_echo();
     if (tp)
@@ -800,6 +822,8 @@ public:
   // Apply the relay's pose snapshots each frame, with the room's entities played out (as arigl
   // does). Set before connect().
   bool stream = false;
+  // client_pump given the room's entities and people (entities), as a drawn client gives them.
+  bool pump_entities = false;
   cvc::ariadne::entity_playout entities;
   std::string token;  // the room token its connection presents ("" = none)
   std::string device; // the device id its Hello carries ("" = none)
@@ -1596,6 +1620,69 @@ scene:
     ASSERT_TRUE(A.entities.pose(e.id, p));
     EXPECT_LT(std::hypot(p.position.x - e.x, p.position.y - e.y), 3.0) << "entity " << e.id;
   }
+}
+
+// The world's people (ARIADNE_WORLDS.md section 18.4, OW3): a person the relay's world runs, its
+// driver nav@1, is a body in the relay's holon; a client learns of it from the room's people
+// section and shows it from the pose stream as a peer, walking where the relay has it. It is no
+// participant on either side.
+TEST(RoomRelayLoopbackTest, AClientSeesTheServerWorldsPeopleWalk) {
+  if (!cvc::ariadne::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  relay_options o;
+  o.pose_stream = true;
+  o.one_world = true;
+  o.doc = R"(meta: { name: plaza, min_libcvc: 3.7.5 }
+requires: [relay, scene.physics]
+world:
+  avatars:
+    start:
+      - { name: walker, at: [-30, 4], heading: 0, goal: [30, 4] }
+scene:
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [120, 120, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)";
+  test_relay r(o);
+  ASSERT_FALSE(HasFailure());
+  ASSERT_NE(r.doc, nullptr);
+  const std::vector<link_kind> kinds = link_kinds();
+  client_list own;
+  own.push_back(std::make_unique<test_client>("A", kinds[0]));
+  own[0]->stream = true;
+  own[0]->pump_entities = true;
+  const std::vector<test_client *> cs = ptrs(own);
+  test_client &A = *cs[0];
+  ASSERT_NO_FATAL_FAILURE(bring_up(r, cs));
+
+  const std::string pid = cvc::ariadne::world_person_pid(1);
+  const auto shown = [&] { return A.h.has_participant(pid) && A.h.pose_known(pid); };
+  ASSERT_TRUE(run_room(r, cs, 8.0, {}, shown)) << "A has " << A.h.people().size() << " people, "
+                                               << A.entities.people().size() << " in the section";
+  EXPECT_EQ(r.server.people(), std::vector<std::string>{pid});
+  EXPECT_EQ(r.server.participants(), std::vector<std::string>{"A"});
+  EXPECT_EQ(A.h.people(), std::vector<std::string>{pid});
+  ASSERT_EQ(A.entities.people().size(), 1u);
+  EXPECT_EQ(A.entities.people().front().name, "walker");
+  EXPECT_EQ(A.entities.people().front().driver, "nav@1");
+  const cvc::physics::pose start = A.h.display_pose(pid);
+  run_room(r, cs, 3.0);
+  const cvc::physics::pose now = A.h.display_pose(pid);
+  const cvc::physics::body_state relay = r.server.state(pid);
+  std::printf("  a world's person: A shows it at (%.2f, %.2f), %.2f m on; the relay has it at "
+              "(%.2f, %.2f)\n",
+              now.position.x, now.position.y, now.position.x - start.position.x, relay.position.x,
+              relay.position.y);
+  EXPECT_GT(now.position.x - start.position.x, 2.0) << "the relay's nav@1 walks it, and A sees it";
+  EXPECT_LT(std::hypot(now.position.x - relay.position.x, now.position.y - relay.position.y), 1.5)
+      << "where the relay has it, but for the playout's delay";
 }
 
 // A server document simulates two vehicles of its own and publishes their poses as a table

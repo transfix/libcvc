@@ -660,6 +660,8 @@ struct Scene {
   std::string vehicle_poses;   // and of their poses (world: vehicles: poses:)
   // And the ones it starts with (world: vehicles: start:).
   std::vector<vehicle_start> vehicle_starts;
+  // And the people it starts with (world: avatars: start:), whom the world runs (WorldPeople).
+  std::vector<person_start> person_starts;
   bool has_shadows = false;
   bool shadows_enabled = false;
   bool has_shadow_resolution = false; // shadows: { resolution: <px> } — bigger = crisper map

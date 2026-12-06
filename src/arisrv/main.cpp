@@ -53,6 +53,7 @@
 #include <cvc/ariadne/conference/room_lane.h>       // the pose lane + lane signaling
 #include <cvc/ariadne/conference/room_media_intrinsics.h> // room_relay_tick
 #include <cvc/ariadne/conference/room_net.h>        // per-participant + room link-quality stats
+#include <cvc/ariadne/conference/room_people.h>     // room_people_relay (the document's people)
 #include <cvc/ariadne/conference/room_pose_relay.h> // room_pose_relay (avatar pose snapshots)
 #include <cvc/ariadne/conference/room_rules.h>      // the world's rules (write_room_rules)
 #include <cvc/ariadne/conference/room_rungs.h>      // each viewer's video rung, adapted to its link
@@ -68,6 +69,7 @@
 #include <cvc/ariadne/stream/stream_relay.h>
 #include <cvc/ariadne/stream_intrinsics.h> // a server document's streams and rasters
 #include <cvc/ariadne/uri.h>               // cvc://worlds/... (register_cvc_uri_handler)
+#include <cvc/ariadne/world_people.h>      // WorldPeople: their count at the start
 #include <cvc/ariadne/world_rules.h>       // the world: block (world_rules_from)
 #include <cvc/ariadne/world_vehicles.h>    // ... and how many it runs
 #include <cvc/core/app.h>
@@ -1611,6 +1613,9 @@ int main(int argc, char **argv) {
   // into the room tree when they change, before this step's drain publishes it, and their poses
   // ride the viewers' pose snapshots.
   cvc::ariadne::conference::room_entity_relay entity_relay;
+  // And its people (OW3: world: avatars: start:), bodies in the server holon: who they are in the
+  // room's people section, their poses beside the vehicles'.
+  cvc::ariadne::conference::room_people_relay people_relay;
   const auto room_step = [&] {
     const double now_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - room_start).count();
@@ -1624,8 +1629,17 @@ int main(int argc, char **argv) {
     chat->step(now_s);
     const cvc::ariadne::SceneWorld *docWorld =
         serverDoc ? serverDoc->runtime().scene_world() : nullptr;
-    const std::vector<cvc::ariadne::pose_subject> &entities =
+    const std::vector<cvc::ariadne::pose_subject> &vehicles =
         entity_relay.step(app, room, docWorld ? docWorld->vehicles() : nullptr);
+    const std::vector<cvc::ariadne::pose_subject> &people =
+        people_relay.step(app, room, docWorld ? docWorld->people() : nullptr, server_holon);
+    std::vector<cvc::ariadne::pose_subject> both;
+    if (!people.empty()) {
+      both.reserve(vehicles.size() + people.size());
+      both = vehicles;
+      both.insert(both.end(), people.begin(), people.end());
+    }
+    const std::vector<cvc::ariadne::pose_subject> &entities = people.empty() ? vehicles : both;
     // What the document's world has on (its world, its generated worlds' params), for clients
     // that build the same document (ARIADNE_WORLDS.md section 18.5, OW5f).
     if (docWorld)
@@ -1838,6 +1852,11 @@ int main(int argc, char **argv) {
           std::printf("[arisrv] server document's world: %zu vehicles of %zu archetypes running, "
                       "sent to every client as the room's entities\n",
                       v->size(), v->archetypes().size());
+      if (const cvc::ariadne::SceneWorld *w = serverDoc->runtime().scene_world())
+        if (const cvc::ariadne::WorldPeople *p = w->people())
+          std::printf("[arisrv] server document's world: %zu people of its own walking (their "
+                      "driver nav@1), sent to every client as the room's people\n",
+                      p->size());
       // One world (ARIADNE_WORLDS.md section 18.2): the holon runs the document's world on its
       // clock, and the avatars are bodies in it beside the vehicles, so they meet.
       if (cvc::ariadne::SceneWorld *w = serverDoc->runtime().scene_world()) {
