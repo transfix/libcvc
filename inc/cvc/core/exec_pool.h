@@ -364,7 +364,7 @@ public:
   // or with false from the source's destructor or on the posting thread (async_scheduler::
   // post_control's moved-to forwarding). False, `done` never called, for what move() refuses
   // before posting. It never blocks, and may be called from any thread, inside pool work too
-  // (the forced-move trigger posts the same control from the pool's release).
+  // (the forced-move trigger posts the same control right after a pump).
   bool post_move(int pid, state_exec::exec_group &to, std::function<void(bool)> done = {});
 
   // The options the pool was built with, before its clamps (threads() is what they came to).
