@@ -9,8 +9,12 @@
 //      run on the clock it sends back to tick 0), each in its own holon; the mount's world runs on
 //      its own clock and goes on falling;
 //   3. on the holons' threads (a live clock), each world on its own thread, the document's two
-//      at its clock's tick fall alike.
+//      at its clock's tick fall alike;
+//   4. one scene drives the document's clock (the main scene, else the first scenes: entry on it)
+//      and the others follow it: the clock runs once a frame, and a scenes: entry's animation at
+//      its rate.
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/holon.h>
@@ -25,6 +29,7 @@
 #include <cvc/gl/ariadne/AriRuntime.h>
 #include <cvc/physics/backend.h>
 #include <cvc/physics/world.h>
+#include <cvc/state/state.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -53,6 +58,17 @@ static const char *kFall = R"(  physics: {}
       body: { mass: 10 }
 )";
 
+// A scene's lines, indented under a scenes: entry.
+static std::string entry_body(const std::string &s) {
+  std::string out;
+  for (std::size_t i = 0; i < s.size();) {
+    const std::size_t e = s.find('\n', i);
+    out += "  " + s.substr(i, e - i + 1);
+    i = e + 1;
+  }
+  return out;
+}
+
 static fs::path write_docs() {
   const fs::path dir = fs::temp_directory_path() / "cvcgl_scene_holons";
   fs::create_directories(dir);
@@ -67,16 +83,7 @@ static fs::path write_docs() {
          "    as: fall\n"
          "scene:\n"
       << kFall << "scenes:\n  - scene: side\n"
-      << [] {
-           std::string s = kFall; // indented under the entry
-           std::string out;
-           for (std::size_t i = 0; i < s.size();) {
-             const std::size_t e = s.find('\n', i);
-             out += "  " + s.substr(i, e - i + 1);
-             i = e + 1;
-           }
-           return out;
-         }();
+      << entry_body(kFall);
   return dir / "host.ari";
 }
 
@@ -132,10 +139,15 @@ static void test_frame_holons(const std::string &doc) {
   chk(main != side && side != mount && main != mount, "three holons");
   chk(!main->threaded() && !side->threaded() && !mount->threaded(), "on the frame's thread");
   chk(&main->world() != &side->world() && &side->world() != &mount->world(), "three worlds");
+  const std::uint64_t tick0 = h.app.world_clock().tick();
   h.frames(15);
-  // Each world's frame takes it to the clock's tick as its scene ticks; a scene ticked after
-  // another drove the clock leaves the earlier one behind until the next frame, so both are
-  // taken there here before they are compared.
+  // The main scene drives the document's clock and scenes: side follows it, so it runs once a
+  // frame: 15 frames of 1/30 s are 0.5 s, 60 quanta of 1/120 s (not 120, the clock driven twice).
+  chk(h.app.world_clock().tick() - tick0 == 60,
+      "15 frames run the document's clock 60 ticks, got " +
+          std::to_string(h.app.world_clock().tick() - tick0));
+  // Each world's frame takes it to the clock's tick as its scene ticks; both are taken there here
+  // before they are compared.
   main->catch_up();
   side->catch_up();
   const fall a = crate_in(main), b = crate_in(side), c = crate_in(mount);
@@ -202,6 +214,56 @@ static void test_thread_holons(const std::string &doc) {
   chk(main->error().empty() && side->error().empty() && mount->error().empty(), "no errors");
 }
 
+// A scenes: entry's animation on the document's clock: `spin` plays a long loop on a state key.
+static const char *kSpin = R"(  - scene: spin
+    nodes:
+      - { node: wheel, source: { box: 0.5 } }
+    animations:
+      - animation: spin
+        loop: true
+        tracks:
+          - { state: spin.level, keys: [[0, 0], [100, 100]] }
+)";
+
+// 4. One scene drives the document's clock and the others follow it: with the main scene's physics
+// (a document with a scene) or the first scenes: entry's (a scenes:-only one) driving, 15 frames of
+// 1/30 s run the clock 60 quanta of 1/120 s, and a scenes: entry's animation 0.5 s with it.
+static void test_scenes_follow_clock(const std::string &doc, const std::string &what) {
+  std::printf("test_scenes_follow_clock: %s\n", what.c_str());
+  host h;
+  h.rt.set_fixed_clock(true);
+  h.rt.load(doc);
+  h.frames(2); // the holons made, and the clock running
+  const auto anim_time = [&h] {
+    try {
+      return std::stod(cvc::state::instance(h.app)("h.animations.spin.time").value());
+    } catch (...) {
+      return -1.0;
+    }
+  };
+  const std::uint64_t tick0 = h.app.world_clock().tick();
+  const double time0 = anim_time();
+  chk(time0 >= 0.0, "spin's time is published");
+  h.frames(15);
+  const std::uint64_t ticks = h.app.world_clock().tick() - tick0;
+  const double ran = anim_time() - time0;
+  std::printf("    clock %llu ticks, spin %.6f s\n", static_cast<unsigned long long>(ticks), ran);
+  chk(ticks == 60, "the clock runs once a frame: 60 ticks");
+  chk(std::fabs(ran - 0.5) < 1e-6, "spin plays at the clock's rate: 0.5 s");
+}
+
+static std::string write_follow_doc(const std::string &name, bool with_scene) {
+  const fs::path dir = fs::temp_directory_path() / "cvcgl_scene_holons";
+  fs::create_directories(dir);
+  std::ofstream out(dir / name, std::ios::binary);
+  out << "meta: { name: Follow, min_libcvc: \"0.0.0\" }\nroot:\n  - window: Main\n";
+  if (with_scene)
+    out << "scene:\n" << kFall << "scenes:\n" << kSpin;
+  else // the first entry's physics drives the clock, spin follows
+    out << "scenes:\n  - scene: side\n" << entry_body(kFall) << kSpin;
+  return (dir / name).string();
+}
+
 int main() {
   if (!gla::AriRuntime::have_yaml()) {
     std::printf("SKIP: no YAML\n");
@@ -214,6 +276,8 @@ int main() {
   const std::string doc = write_docs().string();
   test_frame_holons(doc);
   test_thread_holons(doc);
+  test_scenes_follow_clock(write_follow_doc("follow_scene.ari", true), "the main scene drives");
+  test_scenes_follow_clock(write_follow_doc("follow_scenes.ari", false), "scenes: side drives");
   std::printf("%s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
   return fails ? 1 : 0;
 }
