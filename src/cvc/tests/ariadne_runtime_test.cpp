@@ -20,23 +20,28 @@
 #include <cvc/ariadne/app_runtime.h> // AppRuntime: host menus, the scene between documents
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/bind.h>              // OW7g: read_or, write
 #include <cvc/ariadne/data.h>              // data_status: the shell's catalog
+#include <cvc/ariadne/holon.h>             // OW7g: a mounted world's holon's tick
 #include <cvc/ariadne/loader.h>            // §12 end-to-end load: mount through the real Runtime
 #include <cvc/ariadne/net_host.h>          // enable_net: the host's allowlist and credentials
 #include <cvc/ariadne/net_intrinsics.h>    // §13.8 async (http-get-async) intrinsic test
 #include <cvc/ariadne/principal.h>         // ARIADNE_SHELL.md SH11: what a mount runs as
 #include <cvc/ariadne/rich_text.h>         // §5.20 layout_rich_text
+#include <cvc/ariadne/scene_world.h>       // OW7g: a mounted world's vehicles, in its holon
 #include <cvc/ariadne/stream/stream.h>     // AR-3b: a producer thread's post on a document's stream
 #include <cvc/ariadne/stream_intrinsics.h> // Phase-2 PR6 (stream-open/stream-info/stream-close)
 #include <cvc/ariadne/uri.h>               // §13.8 (fetch uri): register a custom scheme handler
 #include <cvc/ariadne/uri_http_cache.h>    // the app's HTTP cache: the http_cache window's Clear
 #include <cvc/ariadne/widget.h>
+#include <cvc/ariadne/world_vehicles.h> // OW7g: entity_info
 #include <cvc/core/app.h>
 #include <cvc/core/async_task.h>    // launch_pool_task generalization test
 #include <cvc/core/exec_pool.h>     // Stage 1b: the app's pool, its workers' pumps (AR-1, AR-3)
 #include <cvc/core/notify.h>        // §5.24 the notification feed and the tray's bell
 #include <cvc/core/scene_clocks.h>  // SH3: a mounted scene's own clock
 #include <cvc/core/server_clock.h>  // §5.22 the relay's time in the clock's tooltip
+#include <cvc/core/sim_tick.h>      // OW7g: kSimTickQuanta, a tick's quanta
 #include <cvc/core/thread_pool.h>   // item 2: full type for app.computePool().parallel_for
 #include <cvc/image/image.h>        // SH10: the icons a menu item draws
 #include <cvc/image/image_encode.h> // ... written as PNG files
@@ -15470,6 +15475,130 @@ root:
       << "its start: vehicles, at its sub-prefix; archetypes: "
       << sval(app, "ui.includes.cars.vehicles.archetypes.count");
   EXPECT_EQ(sval(app, "ui.entities.count"), "") << "not the document's own";
+  fs::remove_all(dir);
+}
+
+// OW7g (ARIADNE_WORLDS.md §18.11): a mounted document's world that a headless runtime runs (no
+// adapter draws it) goes in a local holon of its own in the runtime's mode (set_world_holon), on
+// its own clock at its sub-prefix: stepped in drain() where follow() was, or on a thread of its own
+// between drains. The same vehicles as the plain follow, bit for bit, and the same keys at its
+// sub-prefix, stepped through its clock's own step key; the host's document has no world of its
+// own.
+TEST(AriadneMounts, AHeadlessRuntimeStepsAMountedWorldInAHolonOfItsOwn) {
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  if (kUnderTsan)
+    GTEST_SKIP() << "Jolt's job threads are not instrumented for TSan (see kUnderTsan)";
+  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_world_holon";
+  fs::remove_all(dir);
+  write_doc(dir, "fleet.ari", R"(meta: { name: Fleet, min_libcvc: "0.0.0" }
+world:
+  vehicles:
+    archetypes:
+      humvee: { vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { fleet: kin, archetype: humvee, plant: kinematic, count: 12, spawn: opposed, seed: 3,
+          rally: { count: 4 }, policy: builtin, keys: all }
+      - { fleet: rig, archetype: humvee, plant: jolt, count: 3, seed: 5, policy: builtin,
+          keys: summary }
+scene:
+  clock: { paused: true }
+  physics: {}
+  world: { source: square, cell: 4 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [400, 400, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)");
+  write_doc(dir, "host.ari", R"(meta: { name: Host, min_libcvc: "0.0.0" }
+root:
+  - window: Main
+  - load: fleet.ari
+    as: fleet
+)");
+  const std::string sub = "ui.includes.fleet";
+  using wh = AppRuntime::world_holon;
+  struct result {
+    std::vector<entity_info> ents;
+    std::string x;
+    std::uint64_t steps = 0;
+  };
+  const auto go = [&](wh m) {
+    result r;
+    cvc::app app;
+    AppRuntime art(app, "ui"); // no scene adapter: its world runs undrawn
+    TrayBackend be;
+    art.set_backend(be);
+    art.set_world_holon(m);
+    art.load((dir / "host.ari").string());
+    SceneWorld *w = nullptr;
+    for (int i = 0; i < 100 && !(w = art.mount_world(sub)); ++i) {
+      art.runtime().render();
+      art.drain(); // the mount opens, its world anchors on its clock and its holon is made
+    }
+    if (!w || !w->vehicles()) {
+      ADD_FAILURE() << "no mounted world";
+      return r;
+    }
+    EXPECT_EQ(art.scene_world(), nullptr) << "the host's document has none of its own";
+    EXPECT_EQ(art.running_worker(), nullptr);
+    world_worker *ww = art.mount_worker(sub);
+    EXPECT_EQ(ww != nullptr, m != wh::none);
+    if (ww) {
+      EXPECT_EQ(ww->threaded(), m == wh::thread && world_worker::available());
+      EXPECT_TRUE(w->deferred());
+    }
+    const std::string key =
+        sub + ".entities." + std::to_string(w->vehicles()->entities().at(0).id) + ".x";
+    for (int i = 0; i < 20; ++i) {
+      write<long long>(app, sub + ".sim.step",
+                       read_or<long long>(app, sub + ".sim.step", 0) +
+                           static_cast<long long>(cvc::kSimTickQuanta));
+      art.runtime().render();
+      art.drain();
+      if (ww && ww->threaded())
+        EXPECT_TRUE(ww->wait_caught_up(60.0)) << ww->error();
+    }
+    art.drain(); // what a holon's thread ran is published by the next drain
+    r.x = read_or<std::string>(app, key, "");
+    {
+      const world_worker::frame_lock held = ww ? ww->lock() : world_worker::frame_lock{};
+      r.ents = w->vehicles()->entities();
+      if (ww) {
+        EXPECT_EQ(ww->error(), "");
+        r.steps = ww->steps();
+        EXPECT_EQ(ww->local_holon().tick(), cvc::scene_clock(app, sub).tick());
+      }
+    }
+    if (ww) {
+      art.set_world_holon(wh::none); // its holon goes; its world back on the drain
+      EXPECT_EQ(art.mount_worker(sub), nullptr);
+      EXPECT_FALSE(w->deferred());
+    }
+    return r;
+  };
+  const result plain = go(wh::none);
+  ASSERT_EQ(plain.ents.size(), 15u);
+  EXPECT_NE(plain.x, "");
+  std::vector<std::pair<const char *, wh>> holons = {{"frame", wh::frame}};
+  if (world_worker::available())
+    holons.push_back({"thread", wh::thread});
+  for (const auto &[name, m] : holons) {
+    const result got = go(m);
+    ASSERT_EQ(got.ents.size(), plain.ents.size()) << name;
+    for (std::size_t i = 0; i < plain.ents.size(); ++i) {
+      const entity_info &a = plain.ents[i], &b = got.ents[i];
+      EXPECT_EQ(a.id, b.id) << name;
+      EXPECT_EQ(a.x, b.x) << name << " " << a.id; // bit for bit
+      EXPECT_EQ(a.y, b.y) << name << " " << a.id;
+      EXPECT_EQ(a.yaw, b.yaw) << name << " " << a.id;
+      EXPECT_EQ(a.speed, b.speed) << name << " " << a.id;
+    }
+    EXPECT_EQ(got.x, plain.x) << name;
+    EXPECT_EQ(got.steps, 20u * cvc::kSimTickQuanta) << name;
+  }
   fs::remove_all(dir);
 }
 
