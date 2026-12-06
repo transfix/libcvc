@@ -19,6 +19,7 @@
 #include <cvc/ariadne/conference/room_entities.h>
 #include <cvc/ariadne/conference/room_intrinsics.h>
 #include <cvc/ariadne/conference/room_scene.h> // room_world_source
+#include <cvc/ariadne/conference/room_wakes.h> // C6: the relay's wake record
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/holon_sync.h>
 #include <cvc/ariadne/loader.h>
@@ -57,6 +58,7 @@
 #include <cvc/physics/dyn_boat_plant.h> // StepBench: the tactical hull
 #include <cvc/physics/nav_plant.h>      // nav_plant_options
 #include <cvc/physics/ocean_surface.h>  // StepBench: the water node's sea
+#include <cvc/physics/wake_replica.h>   // C6: the wake mirror
 #include <cvc/physics/world.h>
 #include <cvc/physics/world_geometry.h> // wet_friction
 #include <cvc/state/state.h>
@@ -13181,6 +13183,257 @@ TEST(AriadneOneWorld, AClientsReplicaHasTheRelaysWater) {
   k.vmax = d.max_speed;
   k.tick_steps = 12;
   EXPECT_TRUE(client.predict_vehicle("ann", k)) << "a boat's model, on that water";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// ----------------
+// The relay's wake on its clients (ARIADNE_WORLDS.md section 18.10, C6): the relay publishes a
+// record of each wake (conference::room_wakes), and a client regenerates the waves from the same
+// bodies' poses (cvc::physics::wake_replica), never making a wake of its own.
+// ----------------
+namespace {
+
+// kBoatDrivable's lake with its wake on.
+std::string boat_wake_doc() {
+  std::string doc = kBoatDrivable;
+  const std::string at = "      wave_amp: 0\n";
+  doc.insert(doc.find(at) + at.size(), "      wake_push: 1\n");
+  return doc;
+}
+
+// The lake's world as a relay runs it: two launches, one running east at full throttle past the
+// other, moored, 6 m off its line; a server holon running the world on its clock.
+struct wake_relay_run {
+  cvc::app app;
+  LoadResult r;
+  std::unique_ptr<SceneWorld> w;
+  std::unique_ptr<holon> h;
+  std::uint64_t runner = 0, moored = 0;
+  cvc::physics::field_id water;
+  bool ok = false;
+  explicit wake_relay_run(const std::string &doc) {
+    r = load_vehicles(doc.c_str());
+    if (!r.ok)
+      return;
+    std::vector<std::string> warnings;
+    w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+    if (!w)
+      return;
+    w->sync(&warnings);
+    WorldVehicles &v = *w->vehicles();
+    runner = spawn_kind(v, "launch", -25.0, 0.0);
+    moored = spawn_kind(v, "launch", -5.0, 6.0);
+    entity_intent go;
+    go.command = entity_intent::mode::replace;
+    go.steer = 0.0;
+    go.accel = 3.0;
+    v.set_intent(runner, go);
+    h = std::make_unique<holon>(holon_role::server, one_world_holon());
+    std::string why;
+    if (!h->attach_world(w.get(), &why))
+      return;
+    for (const auto &[node, id] : w->node_fields())
+      if (node == "water")
+        water = id;
+    ok = water.valid();
+  }
+};
+
+} // namespace
+
+// The relay's record (room_wake_relay): its water's wake with the window where the boats are, the
+// phase on the room's clock and the two launches by their entity pids. A mirror given the record
+// and the relay's own poses of the launches at its wave ticks has the relay's waves to the bit:
+// the record's phase, window and body ids, and a boat's hull from its preset at its streamed
+// origin, are what the relay's wake heard.
+TEST(AriadneOneWorld, TheRelaysWakeRecordMirrorsItsWavesToTheBit) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  wake_relay_run run(boat_wake_doc());
+  ASSERT_TRUE(run.ok);
+  conference::room_wake_relay relay;
+  const std::string room = "lake";
+  const double dt = run.h->clock().fixed_dt();
+  const vehicle_archetype &launch = run.r.scene.vehicles[0];
+  std::unique_ptr<cvc::physics::wake_replica> mirror;
+  conference::room_wake pinned;
+  pinned.cells = -1;
+  std::map<std::uint32_t, cvc::physics::body_state> prev; // the launches at the step before
+  std::vector<std::array<double, 2>> probes;
+  for (double x = -30.0; x <= 20.0; x += 5.0)
+    for (double y = -10.0; y <= 15.0; y += 5.0)
+      probes.push_back({x, y});
+  double worst = 0.0, peak = 0.0;
+  int compared = 0;
+  for (int i = 0; i < 120 * 8; ++i) {
+    run.h->advance(dt);
+    relay.step(run.app, room, run.w.get(), *run.h);
+    const std::uint64_t tick = run.h->tick();
+    ASSERT_EQ(relay.wakes().size(), 1u);
+    const conference::room_wake &rec = relay.wakes()[0];
+    if (!mirror) {
+      const cvc::physics::field f = run.w->world().get_field(run.water);
+      mirror = std::make_unique<cvc::physics::wake_replica>(rec.params(f.wake.shore), dt);
+      mirror->set_phase(rec.phase);
+    }
+    if (!(rec == pinned)) { // the record's window, as a client takes it when the record moves
+      mirror->pin(rec.placed, rec.ci, rec.cj, rec.moved_at);
+      pinned = rec;
+    }
+    // The wave tick the relay's last step stepped at (its poses those at the tick before).
+    if (tick >= 1 &&
+        (tick - 1 + rec.period_steps - rec.phase % rec.period_steps) % rec.period_steps == 0 &&
+        !prev.empty()) {
+      std::vector<cvc::physics::wake_source> sources;
+      for (const conference::room_wake_source &s : rec.sources) {
+        const auto it = prev.find(s.body);
+        if (it == prev.end())
+          continue;
+        cvc::physics::wake_source src;
+        src.id = s.body;
+        src.shape = cvc::physics::wake_shape::of(boat_desc_of(launch).boat.hull);
+        src.position = it->second.position;
+        src.rotation = it->second.rotation;
+        sources.push_back(src);
+      }
+      mirror->step(tick - 1, static_cast<double>(tick - 1) * dt, sources,
+                   run.w->world().get_field(run.water));
+      for (const std::array<double, 2> &p : probes) {
+        const double relay_h = run.w->world().field_wake_height(run.water, p[0], p[1]);
+        peak = std::max(peak, std::fabs(relay_h));
+        worst = std::max(worst, std::fabs(mirror->height(p[0], p[1]) - relay_h));
+      }
+      ++compared;
+    }
+    // The launches' hull bodies now, by body id (the record's).
+    prev.clear();
+    for (const entity_info &e : run.w->vehicles()->entities())
+      if (e.placed)
+        prev[e.chassis.value] = run.w->world().state(e.chassis);
+  }
+  const conference::room_wake &rec = relay.wakes()[0];
+  std::printf("[wake record] %s window at (%lld, %lld), phase %llu of %llu, %zu sources (%s %s); "
+              "%d wave steps compared, the mirror off the relay by %.3g m (waves up to %.4f m); "
+              "%llu record writes\n",
+              rec.placed ? "placed" : "no", static_cast<long long>(rec.ci),
+              static_cast<long long>(rec.cj), static_cast<unsigned long long>(rec.phase),
+              static_cast<unsigned long long>(rec.period_steps), rec.sources.size(),
+              rec.sources.empty() ? "" : rec.sources[0].pid.c_str(),
+              rec.sources.size() < 2 ? "" : rec.sources[1].pid.c_str(), compared, worst, peak,
+              static_cast<unsigned long long>(relay.writes()));
+  EXPECT_EQ(rec.node, "water");
+  EXPECT_TRUE(rec.placed);
+  ASSERT_EQ(rec.sources.size(), 2u) << "both launches make waves";
+  EXPECT_EQ(rec.sources[0].pid, conference::entity_pid(run.runner));
+  EXPECT_EQ(rec.sources[1].pid, conference::entity_pid(run.moored));
+  EXPECT_GT(compared, 100);
+  EXPECT_GT(peak, 0.01) << "the runner made waves";
+  EXPECT_EQ(worst, 0.0) << "the mirror is the relay's wake to the bit";
+  EXPECT_LT(relay.writes(), 20u) << "written when it changes, not every step";
+
+  // The section round-trips.
+  const std::vector<conference::room_wake> back = conference::read_room_wakes(run.app, room);
+  ASSERT_EQ(back.size(), 1u);
+  EXPECT_TRUE(back[0] == rec);
+  // A world the holon does not run publishes none.
+  conference::room_wake_relay other;
+  holon lone(holon_role::server, one_world_holon());
+  other.step(run.app, "elsewhere", run.w.get(), lone);
+  EXPECT_TRUE(other.wakes().empty());
+}
+
+// A client's replica of the relay's document follows the relay's wake: its water has no wake of
+// its own and reads the mirror (field::followed_wake), which steps on the relay's wave ticks from
+// the launches as the client's playout shows them, near the relay's waves.
+TEST(AriadneOneWorld, AClientsWaterFollowsTheRelaysWake) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "cvc_c6_wake";
+  fs::create_directories(dir);
+  const fs::path doc = dir / "lake.ari";
+  {
+    std::ofstream out(doc, std::ios::binary);
+    out << "meta: { name: lake, min_libcvc: \"0.0.0\" }" << boat_wake_doc();
+  }
+  wake_relay_run run(boat_wake_doc());
+  ASSERT_TRUE(run.ok);
+  cvc::app &app = run.app;
+  register_world_block(app);
+  const std::string room = "lake";
+  conference::write_room_world_source(app, room,
+                                      {doc.string(), conference::file_sha256(doc.string())});
+  world_replica world;
+  for (int i = 0; i < 5 && !world.ready(); ++i)
+    world.pump(app, room);
+  ASSERT_TRUE(world.ready()) << world.status();
+  ASSERT_EQ(world.water().size(), 1u);
+  EXPECT_FALSE(world.water()[0].wake.on()) << "no wake of the client's own";
+  EXPECT_FALSE(world.water()[0].followed_wake) << "none to follow yet";
+
+  conference::room_wake_relay relay;
+  conference::room_entity_relay entities; // the launches' identities, as the relay sends them
+  entity_playout playout;
+  holon client(holon_role::client, room_holon_config());
+  conference::room_join(app, room, "ann");
+  cvc::physics::body_state feet;
+  feet.position = {60.0, 0.0, 1.0};
+  write_pose(app, room, "ann", feet, 1);
+  const double dt = run.h->clock().fixed_dt();
+  std::map<std::uint64_t, std::vector<double>> relay_heights; // by tick, at the probes
+  std::vector<std::array<double, 2>> probes;
+  for (double x = -30.0; x <= 20.0; x += 5.0)
+    for (double y = -10.0; y <= 15.0; y += 5.0)
+      probes.push_back({x, y});
+  for (int i = 0; i < 120 * 8; ++i) {
+    run.h->advance(dt);
+    relay.step(app, room, run.w.get(), *run.h);
+    entities.step(app, room, run.w->vehicles());
+    const std::uint64_t tick = run.h->tick();
+    // The relay's waves at the tick its last wave step heard, and the launches' poses as the stream
+    // sends them.
+    std::vector<double> hs;
+    for (const std::array<double, 2> &p : probes)
+      hs.push_back(run.w->world().field_wake_height(run.water, p[0], p[1]));
+    relay_heights[tick] = hs;
+    for (const entity_info &e : run.w->vehicles()->entities())
+      if (e.placed)
+        playout.apply(conference::entity_pid(e.id), entity_ride(e, &run.w->world()), tick);
+    if (i % 2 == 1) { // the client's frames at 60 Hz
+      playout.pump(app, room, 2.0 * dt);
+      client_pump(client, app, room, "ann", 2.0 * dt, &playout, &world);
+    }
+  }
+  ASSERT_EQ(world.water().size(), 1u);
+  EXPECT_FALSE(world.water()[0].wake.on());
+  EXPECT_TRUE(world.water()[0].followed_wake) << "the relay's wake, mirrored";
+  const cvc::physics::wake_replica *mirror = world.wake_mirror("water");
+  ASSERT_NE(mirror, nullptr);
+  EXPECT_GT(world.wake_steps(), 100u);
+  ASSERT_TRUE(mirror->stepped());
+  // The mirror at its last wave step against the relay's waves after that step.
+  const std::uint64_t at = mirror->last_step() + 1;
+  ASSERT_TRUE(relay_heights.count(at));
+  double worst = 0.0, peak = 0.0;
+  for (std::size_t k = 0; k < probes.size(); ++k) {
+    const double relay_h = relay_heights[at][k];
+    peak = std::max(peak, std::fabs(relay_h));
+    worst = std::max(worst, std::fabs(mirror->height(probes[k][0], probes[k][1]) - relay_h));
+  }
+  std::printf("[wake follow] the client's mirror at tick %llu (the relay at %llu): off the relay's "
+              "waves by %.4f m at most, the waves up to %.4f m; %llu wave steps\n",
+              static_cast<unsigned long long>(mirror->last_step()),
+              static_cast<unsigned long long>(run.h->tick()), worst, peak,
+              static_cast<unsigned long long>(world.wake_steps()));
+  EXPECT_GT(peak, 0.01);
+  // Measured on x86_64 MSVC (2026-12-06): 3.3 mm off waves up to 8.8 cm; pinned at twice that
+  // share.
+  EXPECT_LT(worst, 0.075 * peak) << "the relay's waves, from the launches as the client shows them";
+  // And the holon's water is that water.
+  EXPECT_EQ(client.water_revision(), world.water_revision());
   std::error_code ec;
   fs::remove_all(dir, ec);
 }

@@ -1935,9 +1935,31 @@ beside walk, car and boat (OW6a); its hints are in the Controls window.
     steps it predicted in the old water), then the client floats where the server does, 0.5 m
     higher.
 
-  Not yet: the relay's wake (C6) is in its world's water and not the client's copy, so a boat's
-  wake rocks a swimmer on the relay alone; a sea's waves are read at the same tick on both but
-  their drift across platforms is not measured; not run live.
+  Not yet (then): the relay's wake (C6) in the client's water, built since (below); a sea's waves
+  are read at the same tick on both but their drift across platforms is not measured; not run
+  live.
+- **Built (2026-12-06): the relay's wake in its clients' water (C6).** A wake is the bodies that
+  made it (OCEAN-AND-WEATHER-ROADMAP.md R2), so a client regenerates the relay's waves from the
+  same bodies' poses rather than receiving them. The relay publishes a small record of each wake
+  (conference/room_wakes.h, `conf.rooms.<room>.wakes.w<i>`: its parameters and shore digest, its
+  window, the wave tick it moved at, its phase on the room's clock, and its wave-makers by relay
+  body id with the pid each rides the pose stream as), written only when it changes (3 writes in
+  8 s of a launch passing a moored one). A client's `world_replica` keeps a mirror of each
+  (`cvc::physics::wake_replica`: the relay's `fluid_wake` with the window pinned and the phase
+  given) and steps it to the tick the room's peers are shown at, hearing each source where the
+  client shows it: a boat of the room's entities by its preset's hull at its streamed origin, a
+  peer's avatar by its box. The client's water then has no wake of its own (which would come from
+  bodies it only holds where it shows them) and reads the mirror through `field::followed_wake`,
+  an input that is no world state (never saved or hashed, so a restore never refuses over it),
+  less its own body's waves, frames past the mirror's last stepped on with no sources: its
+  avatar world and a boat's model alike. Given the relay's own poses, the mirror is the relay's
+  wake to the bit over 240 wave steps; from a client's playout it is 3.3 mm off waves up to
+  8.8 cm, 3 ticks behind (`AriadneOneWorld`, `PhysicsWakeReplica`; quantized as the stream sends
+  poses, 0.78 mm at worst). Not yet: the world's people as wave-makers by pid (with OW3's
+  merge); a body only the relay knows (a scene's boat node, a crate) is missing from a client's
+  mirror; the last 0.1-0.25 s of other bodies' waves, which the playout has not shown yet; a
+  late joiner's mirror starts empty (the relay's older waves are missing until they leave through
+  the sponge); not run live.
 - **As built (OW9b, people float like people; 2026-11-26).** `avatar_body::density` (985 kg/m^3,
   the rules' `body: { density: }`, published with the archetypes) sets the share of an avatar's box
   that displaces water: `avatar_displacement`, mass over density over the box's volume, 0.167 for
@@ -2069,7 +2091,7 @@ beside walk, car and boat (OW6a); its hints are in the Controls window.
     gave 5 and 7 there, so the drawing's frame cost is not yet measured apart from the load.
 
   Not yet: a stroke animation and a splash; a swimmer's own wake; the relay's wake (C6) in the
-  drawn sea.
+  drawn sea (the client's water has it since 2026-12-06; the drawn sea does not draw it).
 
 **Open:**
 
