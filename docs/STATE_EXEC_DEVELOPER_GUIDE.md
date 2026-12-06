@@ -1429,7 +1429,9 @@ sends not yet drained (65536 by default, 0 for none). A program's `msg-send` ref
 app's pid directory has every pid from its creation to its reap), true once that group took it.
 `pool.kill_owner(owner)` kills an owner's processes in every group and returns once each group has
 done it (never from inside a pump of the pool). `pool.info(pid)` reads the row the process's group
-last published at the end of a run loop. From programs, the owner rule applies (section 4,
+last published at the end of a run loop. `pool.move(pid, group)` and `pool.post_move` move a
+process to another group of its spawn set ([Moving a process between
+groups](#moving-a-process-between-groups)). From programs, the owner rule applies (section 4,
 "Process Lifecycle"): a process with an owner reaches only its owner's processes, locally and in
 other groups, and owner `""` reaches nothing in another group.
 
@@ -1449,11 +1451,42 @@ messages and waits left in group 0 for a key that a new group then homes stay th
 
 Threaded execution's S3a (STATE_EXEC_THREADED.md 4.3, 4.7, 4.15; the rules are in the comment
 above `class async_scheduler` in `<cvc/state/state_exec/async_scheduler.h>`) moves a live process
-from one group's scheduler to another's, with its pid, its state and everything it holds. Nothing
-in the tree moves a process yet: S3b's `spawn-isolated` makes movable processes (a spawn set's
-children whose spawn context says so, [Isolated spawns](#isolated-spawns-spawn-isolated)), and S3c
-adds `pool.move(pid, group)` and forced moves. Until then a C++ host posts the move itself, of such
-a child or of a process it made movable itself:
+from one group's scheduler to another's, with its pid, its state and everything it holds. S3b's
+`spawn-isolated` makes movable processes (a spawn set's children whose spawn context says so,
+[Isolated spawns](#isolated-spawns-spawn-isolated)), and S3c moves them through the pool
+(`<cvc/core/exec_pool.h>`; STATE_EXEC_THREADED.md 4.15):
+
+```cpp
+cvc::exec_pool &pool = app.exec_pool();
+// kids is the owner's cvc::spawn_set; pid one of its children, now in kids.groups()[0].
+bool moved = pool.move(pid, *kids.groups()[1]);   // waits; true once the adopt is posted
+pool.post_move(pid, *kids.groups()[0],            // no wait, any thread
+               [](bool moved) { /* the source's thread, at its next drain */ });
+```
+
+- **`pool.move(pid, to)`** posts the move control below to the group the app's directory has
+  `pid` in and waits for its verdict, getting that group pumped as `kill_owner` does (drained on
+  this thread when it may be, else waited for while this thread services its host queue), so it
+  returns for every drive of a set and at threads 0. True means the adopt was posted to `to`.
+  False, with nothing posted, for a pid in no group or in group 0, a pool with no app, and a `to`
+  outside the process's spawn set or equal to its group (the target rule: the owner, its key homes
+  and its teardown stay the set's); false after the post when the source refused the move
+  (`can_move`, the walk, a closed target; counted in its `move_counters().moves_refused`) or was
+  torn down. It throws `std::logic_error` from inside a pump, a host body or a callback of the
+  pool, or the source's own pump, before posting anything. A source attached to a thread that
+  never pumps it again keeps it waiting, as `kill_owner`.
+- **`pool.post_move(pid, to, done)`** posts the same control and returns at once: true when the
+  source took it, then `done` is called once with the verdict; false, `done` never called, for
+  what `move` refuses before posting. Any thread, inside pool work too.
+- **Forced moves** (`pool_options::force_move` or `CVC_EXEC_FORCE_MOVE=1`, a test aid): every 10th
+  pump of a spawn group whose set has two or more groups moves its movable ready processes to the
+  next group of the set, round robin, counted in `pool_stats::forced_moves`. Results and step
+  counts do not change.
+- **Lock holders move** (since S3c): their lock records go with them, rekeyed to the target's lock
+  home inside the post (STATE_EXEC_LOCKS.md 9.3). A process waiting for a lock does not move.
+
+A C++ host can also post the move control itself, as the move core's tests do, of such a child or
+of a process it made movable itself (between groups the pool's target rule does not check):
 
 ```cpp
 // The process, made movable. Its context (ictx, the intrinsics_context its natives were registered
@@ -1506,11 +1539,11 @@ made and refused, and commands sent on.
 **What refuses a move.** `sched.can_move(pid)` (the scheduler's thread) says why a process can't
 move now, as a `move_refusal` that `to_string` names: `unknown`, `reap_marked`, `current`,
 `not_ready` (parked, paused, running or ended), `data_work` (a heap measurement included),
-`reading`, `async_call`, `watches`, `fork_family`, `lock_wait`, `holder` (until S3c moves lock
-holders), `on_complete`, `not_movable`, `shared_account` or `owner_closing`. Each is a public
-single check too (`check_status`, `check_locks`, ...). The move itself adds `other_manager`,
-`shared` (the walk refused) and `target_closed`. A refused move leaves the process where it was;
-its `done` gets false when nothing moved.
+`reading`, `async_call`, `watches`, `fork_family`, `lock_wait`, `holder` (only before S3c, which
+moves lock holders), `on_complete`, `not_movable`, `shared_account` or `owner_closing`. Each is a
+public single check too (`check_status`, `check_locks`, ...). The move itself adds
+`other_manager`, `shared` (the walk refused) and `target_closed`. A refused move leaves the process
+where it was; its `done` gets false when nothing moved.
 
 **The isolation walk** (`check_isolated(members, options, &census)`, `heap.h`) takes processes of
 one scheduler, on the thread holding its token, between steps. In `counts` mode (a move's) it
@@ -1588,8 +1621,8 @@ cvc::spawn_set kids(app, "sim", std::move(so)); // owner "sim": its programs' ch
   `make_spawn_context()` over its own base with no `after_register`, or a host's
   `make_spawn_context(base, hook, spawn_flags{true})`, its promise that its bindings capture no
   scheduler, host or group. Their scheduler is a forwarder that follows them
-  (`group_scheduler_ref`), and the move control above can move them. Ariadne's and pycvc's
-  children are never movable in Stage 3.
+  (`group_scheduler_ref`), and `pool.move`, forced moves and the move control above move them.
+  Ariadne's and pycvc's children are never movable in Stage 3.
 - **`inspect`** of a live child gives the row its group published; of an ended one, the set's row
   (status only) from its last 1024.
 - **Teardown**: `~spawn_set` closes the set (a spawn then raises `RuntimeError`), waits for spawns
