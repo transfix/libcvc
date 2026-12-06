@@ -660,8 +660,9 @@ add_test(NAME cvcgl_ocean_band COMMAND cvcgl_ocean_band)
 
 # The GPU eWave window (OCEAN-AND-WEATHER-ROADMAP.md C1/C3, O8b): EWave against the CPU window
 # cvc::ocean::ewave in the same scenario (a drop beside a wall, a beach, the sponge, a field
-# source), the ring's reflection on the GPU, and the passes and GPU time per step at 256^2. Also
-# times one OceanFFT cascade beside it. SKIPs (rc 0) without float render targets.
+# source), a still window's steps rendering nothing, the ring's reflection on the GPU, and the
+# passes and GPU time per step at 256^2. Also times one OceanFFT cascade beside it. SKIPs (rc 0)
+# without float render targets.
 add_executable(cvcgl_ewave test/cvcgl_ewave.cpp)
 target_include_directories(cvcgl_ewave PRIVATE ocean)
 target_link_libraries(cvcgl_ewave PRIVATE cvcGL)
