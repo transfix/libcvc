@@ -402,8 +402,8 @@ drain left. There are three exceptions, all writes the walk makes itself:
 
 - a widget's committed edit writes its `bind:`;
 - a widget's `def:` seeds its `bind:` when the key is unset;
-- a `load:` module's holes, `state:` and `init:` are planted, written and run when the module is
-  first drawn (§5.2).
+- when a `load:` module is first drawn (§5.2), its holes are planted, its command line published
+  (`args:`), its datasets linked (`data:`), its `state:` written and its `init:` run.
 
 **In the drain:**
 
