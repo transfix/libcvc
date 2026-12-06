@@ -3968,6 +3968,21 @@ set_tests_properties(state_exec_async_test_slice256 PROPERTIES ENVIRONMENT "CVC_
 add_test(NAME ariadne_runtime_test_slice256 COMMAND ariadne_runtime_test)
 set_tests_properties(ariadne_runtime_test_slice256 PROPERTIES ENVIRONMENT "CVC_EXEC_SLICE_STEPS=256"
                                                               RUN_SERIAL TRUE)
+# Threaded Stage 3's S3c (S3.md section 5; td 4.13, 7): the groups, router and Ariadne runtime
+# suites again, whole, with CVC_EXEC_FORCE_MOVE=1 (read as a pool is made): every 10 pumps of a
+# spawn group of a set of two or more, each movable ready process moves on to the next group of its
+# set, and the pool gives each group's pump to a thread other than its last. Results and step
+# counts must not change (S3c's exit). GR-9 is left out: it asserts that small frames wake no
+# helper, which the group half overrides by design. Ariadne's RUN_SERIAL as its slice-256 leg's:
+# its time caps count the wall clock. Plain CTest legs: the sanitizer jobs run each binary once.
+add_test(NAME state_exec_groups_test_force_move
+         COMMAND state_exec_groups_test --gtest_filter=-Groups.GR09_SmallFramesWakeNoHelper)
+add_test(NAME state_exec_router_test_force_move COMMAND state_exec_router_test)
+add_test(NAME ariadne_runtime_test_force_move COMMAND ariadne_runtime_test)
+set_tests_properties(state_exec_groups_test_force_move state_exec_router_test_force_move
+                     ariadne_runtime_test_force_move
+                     PROPERTIES ENVIRONMENT "CVC_EXEC_FORCE_MOVE=1" TIMEOUT 1800)
+set_tests_properties(ariadne_runtime_test_force_move PROPERTIES RUN_SERIAL TRUE)
 cvc_discover_tests(async_lane_test)
 cvc_discover_tests(state_exec_scheduler_test)
 cvc_discover_tests(state_exec_locks_test)

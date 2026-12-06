@@ -2764,6 +2764,19 @@ jobs:
   # workers and the caller, reporting to it by message through the router. Its cases and
   # mt.isolated_spawn's point are required in all three legs: SAN_REQUIRED_S3B, appended as
   # SAN_REQUIRED_S1A is.
+  # Threaded execution's Stage 3, S3c (moves between groups: pool.move and post_move, the forced
+  # process moves of pool_options::force_move and CVC_EXEC_FORCE_MOVE, then lock holders' moves
+  # once the protocol's move is specified and model-checked; S3.md section 5) adds no binary: its
+  # cases are in state_exec_moves_test (forced moves on a set of four groups against an unmoved
+  # run, pool.move's refusals through the pool for each drive and at threads 0, forced moves that
+  # stay in their set: IS-6, IS-7, MV-2), state_exec_locks_test (holders moved under forced moves,
+  # a waiter's move refused, a source or a target destroyed with a holder's adopt queued: LG-3)
+  # and state_exec_stress_test (ST-4's short form: Ariadne-shaped frames over isolated documents,
+  # document churn, isolated children and forced moves; its one-hour run and its 10-minute TSan
+  # form are nightly, state-exec-stress.yml), which every leg runs already. The forced-move CTest
+  # legs (the groups, router and Ariadne runtime suites with CVC_EXEC_FORCE_MOVE=1) run in the
+  # build jobs' ctest, not here: run.sh runs each binary once. Its cases are required in all three
+  # legs: SAN_REQUIRED_S3C, appended as SAN_REQUIRED_S1A is.
   sanitizers:
     name: sanitizers / ${{ matrix.name }}
     runs-on: ubuntu-24.04
@@ -2779,8 +2792,8 @@ jobs:
           # both gcc legs, follow the locks phases'; "(" after a name keeps it from matching a
           # longer one. Stage 1a's are SAN_REQUIRED_S1A's, Stage 1b's SAN_REQUIRED_S1B's,
           # Stage 2a's SAN_REQUIRED_S2A's, Stage 2b's SAN_REQUIRED_S2B's, Stage 3a's
-          # SAN_REQUIRED_S3A's, Stage 3d's SAN_REQUIRED_S3D's and Stage 3b's
-          # SAN_REQUIRED_S3B's, in every leg. A leg
+          # SAN_REQUIRED_S3A's, Stage 3d's SAN_REQUIRED_S3D's, Stage 3b's
+          # SAN_REQUIRED_S3B's and Stage 3c's SAN_REQUIRED_S3C's, in every leg. A leg
           # may also name its own C and C++ compilers (cc, cxx; the runner's gcc otherwise), C++
           # tests (cxx_tests, for SAN_CXX_TESTS), bench runs (bench, for SAN_BENCH) and how some
           # of its C++ tests run (cxx_runs, run.sh's SAN_CXX_RUNS, with SAN_CXX_RUNS_S2B's lines
@@ -2971,7 +2984,7 @@ jobs:
             bench: |
               mt.groups --size t=8 --size groups=8 --size runs=1 --size pump=fork_join,continuous --size shape=even
               mt.cross_group_msg --size t=4 --size k=4 --size m=20 --size pump=fork_join,continuous
-              mt.isolated_spawn --size t=4 --size k=8 --size fib=14
+              mt.isolated_spawn --size t=4 --size k=8 --size fib=14 --size shape=even --size force_move=off
     concurrency:
       group: ci-${{ github.ref }}-sanitizers-${{ matrix.name }}
       cancel-in-progress: true
@@ -3015,7 +3028,7 @@ jobs:
         mt.multi_exec --size t=8 --size runs=1
         mt.groups --size t=8 --size groups=8 --size runs=1 --size pump=fork_join,continuous --size shape=even
         mt.cross_group_msg --size t=4 --size k=4 --size m=20 --size pump=fork_join,continuous
-        mt.isolated_spawn --size t=4 --size k=8 --size fib=14
+        mt.isolated_spawn --size t=4 --size k=8 --size fib=14 --size shape=even --size force_move=off
       # Stage 2b's lines for run.sh's SAN_CXX_RUNS, after each leg's own cxx_runs: the stress
       # binary's default form is the one for these jobs (ST-1's and ST-2's short forms), so it runs
       # whole, its Stress suites included, whatever they are called.
@@ -3526,6 +3539,18 @@ jobs:
         test_pycvc_exec_pool.py: ok: test_ar06_isolated_children
         mt.isolated_spawn: t=4 k=8 fib=14 spawn=isolated
       # ^ SAN_REQUIRED_S3B ends here (no comment line inside it).
+      # Stage 3's S3c required lines (the matrix's `required` format), the same in every leg:
+      # forced process moves against an unmoved run, pool.move's refusals through the pool and
+      # forced moves that stay in their set (IS-6, IS-7, MV-2), lock holders' moves (LG-3) and
+      # ST-4's short form (S3.md section 4; IS-9 is WK-3, in SAN_REQUIRED_S3A). A case added to
+      # them adds its line.
+      SAN_REQUIRED_S3C: |
+        state_exec_moves_test: OK ] Moves.IS06_ForcedMoves
+        state_exec_moves_test: OK ] Moves.IS07_RefusedMovesThroughThePool
+        state_exec_moves_test: OK ] Moves.MV02_ForcedMovesStayInTheSet
+        state_exec_locks_test: OK ] LocksGroups.LG03_MovesOfHolders
+        state_exec_stress_test: OK ] RandomPrograms.ST04_
+      # ^ SAN_REQUIRED_S3C ends here (no comment line inside it).
       # The connection engine's (cvc/net/net_engine.h, ARIADNE_NET_ENGINE.md N1, N3) required
       # lines, in every leg: its I/O threads take commands from the test's thread and post events
       # back, so its ordering, group, backpressure, stop and fan-out cases (300 receivers under
@@ -3657,6 +3682,7 @@ jobs:
             ${{ env.SAN_REQUIRED_S3A }}
             ${{ env.SAN_REQUIRED_S3D }}
             ${{ env.SAN_REQUIRED_S3B }}
+            ${{ env.SAN_REQUIRED_S3C }}
             ${{ env.SAN_REQUIRED_NET }}
         run: bash .github/sanitizers/run.sh "${{ matrix.name }}"
 
