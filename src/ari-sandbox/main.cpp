@@ -24,7 +24,13 @@
 // SH17b: at open {root} it holds a replica of the mount's state, rooted at the same path as the
 // shell's subtree, in a cvc::app of its own: the shell's snapshot, then the shell's writes there,
 // come in on the pipe, and its own writes there go back (the shell's mount_write_gate judges each).
-// Nothing of a document runs here yet (SH17c), and it is not confined yet (SH17e).
+//
+// SH17c: the application's programs run here, over the replica (cvc/ariadne/sandbox_programs.h):
+// the shell sends each program it would start as a start, with its scope's description and its
+// functions first, and each frame a tick; every host verb is a call to the shell. A reader thread
+// reads the pipe; the main thread feeds what it read to the transport, runs the programs a slice
+// at a time, and sleeps until input arrives or its scheduler's next timer is due. It is not
+// confined yet (SH17e).
 //
 // Built with CVC_SANDBOX_TEST_HOOKS (ari-sandbox-test), it also takes the tests' hooks:
 //   --test-crash-at-start          crash before Hello
@@ -47,21 +53,25 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <cvc/ariadne/sandbox_build.h>
 #include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/sandbox_programs.h>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <cvc/state/state_transport_pipe.h>
+#include <deque>
 #include <iostream>
 #include <locale>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -174,10 +184,12 @@ std::string text_of(const se::value_t &v) {
   return std::string();
 }
 
-// The mount's replica (SH17b): the shell's subtree, at the same path, in an app of its own.
+// The mount's replica (SH17b): the shell's subtree, at the same path, in an app of its own; and
+// its programs (SH17c), which go before the app.
 struct Replica {
   cvc::app app;
   std::unique_ptr<cvc::state_cluster_shard> shard;
+  std::unique_ptr<ca::SandboxPrograms> programs;
   std::string root;
 #if defined(CVC_SANDBOX_TEST_HOOKS)
   struct Reaction {
@@ -289,6 +301,22 @@ int main(int argc, char **argv) {
     return false;
   });
   std::unique_ptr<Replica> replica;
+  // SH17c: its programs' pids, from its range past the warm-up's, one source for every open.
+  const auto pids = std::make_shared<std::atomic<int>>(static_cast<int>(warm_pid + 1));
+  // What the reader thread read, and whether the programs' scheduler has work: the main thread
+  // sleeps until either, or its next timer.
+  std::mutex inbox_m;
+  std::condition_variable inbox_cv, room_cv;
+  std::deque<std::string> inbox;
+  std::size_t inbox_bytes = 0; // what waits unread by the main thread
+  bool eof = false, woken = false;
+  const auto wake = [&] {
+    {
+      std::lock_guard<std::mutex> l(inbox_m);
+      woken = true;
+    }
+    inbox_cv.notify_one();
+  };
   const auto reply = [&](se::value_t id, std::vector<std::pair<std::string, se::value_t>> fields) {
     fields.emplace_back("k", se::value_t("reply"));
     fields.emplace_back("id", std::move(id));
@@ -321,7 +349,24 @@ int main(int argc, char **argv) {
       replica->shard->set_transport(&transport);
       replica->shard->attach();
       transport.register_shard(replica->shard.get());
+      // SH17c its programs, over the replica.
+      replica->programs = std::make_unique<ca::SandboxPrograms>(
+          replica->app,
+          [&transport](const se::value_t &out) {
+            return transport.send_control(ca::sandbox_kind(out), ca::encode_sandbox_control(out));
+          },
+          pids);
+      replica->programs->set_waker(wake);
+      replica->programs->set_flush(
+          [&transport, shard = replica->shard.get()] { transport.pump_shard(*shard); });
       return true;
+    }
+    if (ca::sandbox_program_kind(kind)) { // SH17c the shell's programs, ticks and answers
+      if (!replica) {
+        why = "a " + kind + " before open";
+        return false;
+      }
+      return replica->programs->on_control(kind, msg, why);
     }
 #if defined(CVC_SANDBOX_TEST_HOOKS)
     if (kind == "test.crash")
@@ -409,14 +454,59 @@ int main(int argc, char **argv) {
   hello.warm_pid = warm_pid;
   if (!transport.send_hello(hello))
     return 1;
-  std::vector<char> tmp(64 * 1024);
+  // The reader: what it reads waits in the inbox for the main thread. Its end of file is the
+  // shell's: the main thread then ends. It stops reading while a frame's worth (4 MiB) waits
+  // unread, so a main thread that stops taking input stops reading the pipe, and the shell, its
+  // send queue full, kills it (4.8), rather than this process holding all the shell sends.
+  std::thread reader([&] {
+    std::vector<char> tmp(64 * 1024);
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> l(inbox_m);
+        room_cv.wait(l, [&] { return inbox_bytes < ca::kSandboxFrameMax; });
+      }
+      const long n = pipe.read(tmp.data(), tmp.size());
+      {
+        std::lock_guard<std::mutex> l(inbox_m);
+        if (n <= 0) {
+          eof = true;
+        } else {
+          inbox.emplace_back(tmp.data(), static_cast<std::size_t>(n));
+          inbox_bytes += static_cast<std::size_t>(n);
+        }
+      }
+      inbox_cv.notify_one();
+      if (n <= 0)
+        return;
+    }
+  });
+  reader.detach(); // it blocks in a read until the pipe ends, which may outlive this loop
+  auto next = std::chrono::steady_clock::time_point::max();
   while (!done) {
-    const long n = pipe.read(tmp.data(), tmp.size());
-    if (n <= 0)
-      return 0; // the shell is gone
-    transport.feed(tmp.data(), static_cast<std::size_t>(n));
+    std::deque<std::string> got;
+    bool ended = false;
+    {
+      std::unique_lock<std::mutex> l(inbox_m);
+      const auto ready = [&] { return !inbox.empty() || eof || woken; };
+      if (next == std::chrono::steady_clock::time_point::max())
+        inbox_cv.wait(l, ready);
+      else
+        inbox_cv.wait_until(l, next, ready);
+      got.swap(inbox);
+      inbox_bytes = 0;
+      ended = eof && got.empty();
+      woken = false;
+    }
+    room_cv.notify_one();
+    for (const std::string &chunk : got) {
+      transport.feed(chunk.data(), chunk.size());
+      if (done)
+        break;
+    }
     if (done)
       break;
+    if (ended)
+      std::_Exit(0); // the shell is gone; its pipe's end is ours (the reader is still blocked)
 #if defined(CVC_SANDBOX_TEST_HOOKS)
     // The tests' reactions: each new value of a key the shell wrote, written back elsewhere, as
     // an application's action would.
@@ -428,9 +518,15 @@ int main(int argc, char **argv) {
           cvc::state::instance(replica->app)(r.to).value(from->value());
         }
 #endif
-    // Its own writes since, to the shell.
+    // SH17c its programs, a slice; then its own writes since, to the shell.
+    next = replica && replica->programs ? replica->programs->run()
+                                        : std::chrono::steady_clock::time_point::max();
     if (replica)
       transport.pump_shard(*replica->shard);
   }
-  return exit_code;
+  // Its programs go before the transport they send on.
+  replica.reset();
+  std::fflush(stdout);
+  std::fflush(stderr);
+  std::_Exit(exit_code);
 }

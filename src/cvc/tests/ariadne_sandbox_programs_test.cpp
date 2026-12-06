@@ -1,0 +1,822 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// docs/roadmap/ARIADNE_SHELL_SH17.md SH17c: a sandboxed application's programs run in its own
+// process (sandbox_programs.h), its host verbs come back as calls through the shell's call gate
+// (sandbox_calls.h). Against a real ari-sandbox-test, through the shell (an AppRuntime whose slot
+// runs sandboxed documents in their own process):
+//   - its init: and on_tick: run there, and nothing of it runs in the shell's process;
+//   - every SH12 refusal holds out of process with the same text as in process;
+//   - a granted verb works, and a withdrawn one refuses at its next call; has? follows at once;
+//   - each quantity of the call gate refuses its excess;
+//   - (ps) is confined in it, and merged into the shell's; the shell's (kill) stops its process;
+//   - a busy loop leaves the shell's frame time unchanged and posts the notice;
+//   - init:'s windows are held as starting, then shown;
+//   - 4.3's differences: a call where its program cannot park says it needs the shell; Quit kills
+//     its spawned children with it.
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/ariadne.h>
+#include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/files.h> // picked_files: a picked file's handle
+#include <cvc/ariadne/principal.h>
+#include <cvc/ariadne/sandbox.h>
+#include <cvc/ariadne/sandbox_calls.h>
+#include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/sandbox_programs.h>
+#include <cvc/core/app.h>
+#include <cvc/core/notify.h>
+#include <cvc/core/process.h>
+#include <cvc/state/state.h>
+#include <cvc/state/state_exec/async_scheduler.h>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <map>
+#include <optional>
+#include <regex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace ca = cvc::ariadne;
+namespace se = cvc::state_exec;
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+namespace {
+
+fs::path test_binary() {
+  fs::path p = cvc::process::self_path().parent_path() / "ari-sandbox-test";
+#if defined(_WIN32)
+  p += ".exe";
+#endif
+  return p;
+}
+
+bool contains(const std::string &s, const std::string &part) {
+  return s.find(part) != std::string::npos;
+}
+
+std::string val(cvc::app &app, const std::string &path) {
+  cvc::state *n = cvc::state::instance(app).findDescendant(path);
+  return n ? n->value() : std::string();
+}
+
+// Whether a JSON list of pids has `pid`.
+bool has_pid(const std::string &json, const std::string &pid) {
+  const std::regex number("[0-9]+");
+  for (auto it = std::sregex_iterator(json.begin(), json.end(), number);
+       it != std::sregex_iterator(); ++it)
+    if (it->str() == pid)
+      return true;
+  return false;
+}
+
+bool posted(cvc::app &app, const std::string &part) {
+  for (const cvc::notification_entry &e : cvc::notifications(app))
+    if (contains(e.text, part))
+      return true;
+  return false;
+}
+
+fs::path write_doc(const fs::path &dir, const std::string &name, const std::string &text) {
+  fs::create_directories((dir / name).parent_path());
+  std::ofstream(dir / name, std::ios::binary) << text;
+  return dir / name;
+}
+
+// A backend that draws nothing, and notes the windows it was asked to draw.
+struct NoteBackend : ca::Backend {
+  std::set<std::string> windows;
+  std::string pick; // the menu item picked this frame
+  ca::Capabilities capabilities() const override {
+    ca::Capabilities c;
+    c.windows = true;
+    c.menubar = true;
+    return c;
+  }
+  bool begin_main_menu_bar() override { return true; }
+  void end_main_menu_bar() override {}
+  bool begin_menu(const char *) override { return true; }
+  void end_menu() override {}
+  bool begin_window(const char *title, const char *, const ca::Size &, float, bool *) override {
+    windows.insert(title ? title : "");
+    return false;
+  }
+  void end_window() override {}
+  void push_id(const char *) override {}
+  void pop_id() override {}
+  bool begin_grid(const ca::Layout &, const char *) override { return false; }
+  void grid_next_cell() override {}
+  void end_grid() override {}
+  void text_line(const char *) override {}
+  void text_value(const char *, const std::string &) override {}
+  void separator() override {}
+  bool button(const char *) override { return false; }
+  bool menu_item_action(const char *label) override { return pick == label; }
+  ca::BoolEdit menu_item_toggle(const char *, bool current) override {
+    return {false, false, current};
+  }
+  ca::BoolEdit checkbox(const char *, bool current) override { return {false, false, current}; }
+  ca::IntEdit slider_int(const char *, const char *, int current, int, int) override {
+    return {false, false, current};
+  }
+  ca::DoubleEdit slider_double(const char *, const char *, double current, double, double,
+                               const char *) override {
+    return {false, false, current};
+  }
+  ca::IndexEdit combo(const char *, int current, const std::vector<std::string> &) override {
+    return {false, false, current};
+  }
+  ca::StringEdit input_text(const char *, const char *, const std::string &current, bool) override {
+    ca::StringEdit e;
+    e.value = current;
+    return e;
+  }
+};
+
+const char *const kShell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+menubar:
+  - menu: File
+    items:
+      - menu_item: Nothing
+        on: (+ 1 1)
+root:
+  - mounts: apps
+    processes: { bind: settings.processes }
+)";
+
+const char *const kBoxed = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+state: { ticks: 0 }
+init: |
+  (state-set "ran" 1)
+on_tick: |
+  (state-set "ticks" (+ (int (state-get "ticks")) 1))
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "boxed"
+)";
+
+// A shell whose apps: slot runs sandboxed documents in their own process (`own`) or in its own
+// process (SH12's sandbox, for the texts to compare with).
+struct Shell {
+  fs::path dir;
+  cvc::app app;
+  NoteBackend be;
+  std::unique_ptr<ca::AppRuntime> art;
+  const std::string sub = "ui.shell.includes.boxed";
+  Shell(const fs::path &d, bool own, const std::vector<std::string> &verbs = {}) : dir(d) {
+    art = std::make_unique<ca::AppRuntime>(app, "ui.shell");
+    art->set_backend(be);
+    ca::SandboxOptions o;
+    o.binary = test_binary();
+    art->runtime().set_sandbox_options(o);
+    cvc::state &t = cvc::state::instance(app);
+    t("ui.shell.settings.processes.own").value(own ? "1" : "0");
+    // Enough time for a program that spawns 64 children (ariadne_sandbox_test explains).
+    t("ariadne.limits.action_max_time").value(30.0);
+    std::string joined;
+    for (const std::string &v : verbs)
+      joined += (joined.empty() ? "" : ",") + v;
+    if (!joined.empty())
+      t("ui.shell.apps.boxed.verbs").value(joined);
+  }
+  ~Shell() { art.reset(); }
+  ca::Runtime &rt() { return art->runtime(); }
+  void load(const std::string &shell = kShell) {
+    art->load(write_doc(dir, "shell.ari", shell).string());
+  }
+  void frame() {
+    rt().render();
+    art->drain();
+  }
+  template <class Pred> bool pump_until(Pred pred, int ms = 60000) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      frame();
+      if (pred())
+        return true;
+      std::this_thread::sleep_for(2ms);
+    }
+    return pred();
+  }
+  void click_menu(const std::string &label) {
+    be.pick = label;
+    frame();
+    be.pick.clear();
+  }
+  std::string status() { return val(app, "ui.shell.apps.boxed.status"); }
+  std::string error() { return val(app, "ui.shell.apps.boxed.error"); }
+  std::shared_ptr<ca::SandboxProcess> process() { return rt().sandbox_process(sub); }
+  bool open(const std::string &doc = kBoxed) {
+    const fs::path p = write_doc(dir, "apps/boxed.ari", doc);
+    cvc::state::instance(app)("ui.shell.apps.boxed.uri").value(p.generic_string());
+    return pump_until([&] { return status() == "open"; });
+  }
+  // Runs `program` in the application, as a host's program, to its end: "" or how it failed.
+  std::string run(const std::string &program, int ms = 60000) {
+    bool ended = false;
+    std::string how = "unset";
+    if (!rt().run_program_in_mount("boxed", program, [&](const std::string &h) {
+          ended = true;
+          how = h;
+        }))
+      return "not running";
+    if (!pump_until([&] { return ended; }, ms))
+      return "timed out";
+    return how;
+  }
+  // The shell's own processes under the application's scope.
+  std::size_t shell_processes_in_app() {
+    std::size_t n = 0;
+    for (const se::process_info &p : app.exec_scheduler().list_processes())
+      n += !se::is_finished(p.status) && contains(p.scope, "includes.boxed") ? 1 : 0;
+    return n;
+  }
+};
+
+struct Programs : ::testing::Test {
+  fs::path dir;
+  void SetUp() override {
+    dir = fs::temp_directory_path() /
+          ("ari_sandbox_programs_" +
+           std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+  }
+  void TearDown() override {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+};
+
+} // namespace
+
+// Its init: and on_tick: run in its process: their writes reach the shell's copy, and the shell's
+// scheduler runs nothing of it.
+TEST_F(Programs, ItsProgramsRunInItsProcess) {
+  Shell s(dir, true);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  ASSERT_TRUE(s.process());
+  ASSERT_TRUE(s.pump_until([&] {
+    return val(s.app, s.sub + ".ran") == "1" && std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3;
+  })) << "ran="
+      << val(s.app, s.sub + ".ran") << " ticks=" << val(s.app, s.sub + ".ticks");
+  EXPECT_EQ(s.shell_processes_in_app(), 0u) << "nothing of it runs in the shell's process";
+  // A program the shell starts in it runs there too, and its writes come back.
+  EXPECT_EQ(s.run("(state-set \"hello\" (+ 40 2))"), "");
+  EXPECT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".hello") == "42"; }));
+  EXPECT_EQ(s.run("(state-set \"self\" (self-pid))"), "");
+  ASSERT_TRUE(s.pump_until([&] { return !val(s.app, s.sub + ".self").empty(); }));
+  const long long pid = std::atoll(val(s.app, s.sub + ".self").c_str());
+  EXPECT_EQ(pid >> ca::kSandboxPidShift, s.process()->slot()) << "a pid from its own range";
+  // A failure is reported as in process.
+  EXPECT_TRUE(contains(s.run("(raise (ValueError \"no\"))"), "failed: ValueError: no"));
+}
+
+// Every SH12 refusal holds out of process, with the same text (rule 1). Each program runs in the
+// same document, in process and out, and the two runs' outcomes are compared, a pid in the text
+// aside.
+TEST_F(Programs, EverySH12RefusalHoldsWithTheSameText) {
+  const std::vector<std::string> programs = {
+      "(data-load \"d\" \"x.json\")",
+      "(file-pick)",
+      "(notify-list)",
+      "(notify-read-all)",
+      "(data-save \"x\" \"y\")",
+      "(save-url \"https://x.org/a.png\")",
+      "(fullscreen)",
+      "(spawn-isolated \"1\")",
+      "(msg-recv \"oidc#txwtf\")",
+      "(msg-send \"/everyone\" \"x\")",
+      "(await (dict \"__future__\" \"ari#1:shell#key\"))",
+      "(msg-recv (dict \"__future__\" \"ui.shell.channels.secret\"))",
+      "(with-lock \"/shell.lock\" (state-set \"held\" 1))",
+      "(raise (ValueError (json-encode (list (has? \"data-load\") (has? \"notify\")"
+      " (has? \"spawn-isolated\")))))",
+      "(begin (set i 0) (while (< i 100) (spawn \"(while t (await #f))\") (set i (+ i 1))))",
+  };
+  const auto outcomes = [&](bool own) {
+    Shell s(dir, own);
+    s.load();
+    EXPECT_TRUE(s.open()) << s.status() << ": " << s.error();
+    EXPECT_EQ(bool(s.process()), own);
+    // The shell's own long-running program: a pid the application may not stop.
+    ca::LaneProcess loop;
+    loop.program = "(begin (state-set \"pid\" (self-pid)) (while t (await #f)))";
+    loop.name = "shell-loop";
+    loop.scope = "ui.shell";
+    s.rt().start_process(std::move(loop));
+    EXPECT_TRUE(s.pump_until([&] { return !val(s.app, "ui.shell.pid").empty(); }));
+    const std::string theirs = val(s.app, "ui.shell.pid");
+    std::vector<std::string> out;
+    for (const std::string &p : programs)
+      out.push_back(s.run(p));
+    for (const char *verb : {"kill", "pause", "resume"})
+      out.push_back(std::regex_replace(s.run("(" + std::string(verb) + " " + theirs + ")"),
+                                       std::regex("\\b" + theirs + "\\b"),
+                                       "<pid>")); // the shell's pid aside
+    return out;
+  };
+  const std::vector<std::string> in = outcomes(false), out = outcomes(true);
+  ASSERT_EQ(in.size(), out.size());
+  for (std::size_t i = 0; i < in.size(); ++i) {
+    EXPECT_EQ(in[i], out[i]) << (i < programs.size() ? programs[i] : "a process verb");
+    EXPECT_TRUE(contains(in[i], "PermissionError") || contains(in[i], "[false,true,false]"))
+        << "a refusal: " << in[i];
+  }
+}
+
+// A granted verb works; a grant withdrawn while a program runs refuses at its next call, with
+// SH12's text; has? follows the grant at once (4.3).
+TEST_F(Programs, AGrantedVerbWorksAndAWithdrawnOneRefusesAtItsNextCall) {
+  Shell s(dir, true, {"notify-list"});
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  EXPECT_EQ(s.run("(begin (notify \"from the box\") (state-set \"seen\" (length (notify-list)))"
+                  " (state-set \"has\" (has? \"notify-list\")))"),
+            "");
+  EXPECT_TRUE(s.pump_until([&] { return !val(s.app, s.sub + ".seen").empty(); }));
+  EXPECT_EQ(val(s.app, s.sub + ".has"), "true");
+  EXPECT_TRUE(posted(s.app, "from the box")) << "notify is a call, posted by the shell";
+  // A program that waits, then calls it again; meanwhile the grant is withdrawn.
+  bool ended = false;
+  std::string how;
+  ASSERT_TRUE(s.rt().run_program_in_mount(
+      "boxed",
+      "(begin (state-set \"waiting\" 1) (while (= (state-get \"go\") nil) (await #f))"
+      " (state-set \"has_after\" (has? \"notify-list\")) (notify-list))",
+      [&](const std::string &h) {
+        ended = true;
+        how = h;
+      }));
+  ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".waiting") == "1"; }));
+  ca::ScopePrincipal who = ca::scope_principal(s.app, s.sub);
+  who.host_verbs.clear();
+  ASSERT_EQ(ca::set_scope_principal(s.app, s.sub, who), "");
+  for (int i = 0; i < 5; ++i) // the new description reaches its process
+    s.frame();
+  cvc::state::instance(s.app)(s.sub + ".go").value("1");
+  ASSERT_TRUE(s.pump_until([&] { return ended; }));
+  EXPECT_TRUE(contains(how, "PermissionError: notify-list: a sandboxed document (" + who.principal))
+      << how;
+  EXPECT_EQ(val(s.app, s.sub + ".has_after"), "false") << "has? followed the withdrawal";
+}
+
+// 4.5 the call gate's checks, each refusing its excess.
+TEST(SandboxCallGate, EachQuantityRefusesItsExcess) {
+  ca::ScopePrincipal who;
+  who.principal = "file:/tmp/apps";
+  who.host_verbs = {"ws-open", "ws-close"};
+  ca::SandboxCallGate gate;
+  const auto t0 = std::chrono::steady_clock::now();
+  // A verb it may not call, with SH12's text.
+  auto no = gate.admit(who, "notify-list", 10, t0);
+  ASSERT_TRUE(no);
+  EXPECT_EQ(no->cls, "PermissionError");
+  EXPECT_EQ(no->message, ca::sandbox_verb_refusal(who.principal, "notify-list"));
+  // Arguments past 64 KiB.
+  no = gate.admit(who, "notify", ca::kSandboxCallArgsMax + 1, t0);
+  ASSERT_TRUE(no);
+  EXPECT_TRUE(contains(no->message, "more than 64 KiB")) << no->message;
+  EXPECT_EQ(gate.admit(who, "notify", ca::kSandboxCallArgsMax, t0), std::nullopt);
+  gate.answered("notify", true);
+  // 32 in flight.
+  for (int i = 0; i < 32; ++i)
+    ASSERT_EQ(gate.admit(who, "notify", 10, t0 + 2s), std::nullopt) << i;
+  no = gate.admit(who, "notify", 10, t0 + 2s);
+  ASSERT_TRUE(no);
+  EXPECT_TRUE(contains(no->message, "resource_exhausted: 32 calls in flight")) << no->message;
+  for (int i = 0; i < 32; ++i)
+    gate.answered("notify", true);
+  // 100 a second: the 101st within the second is refused; a second later it is admitted.
+  for (int i = 0; i < 68; ++i) {
+    ASSERT_EQ(gate.admit(who, "notify", 10, t0 + 2s), std::nullopt) << i;
+    gate.answered("notify", true);
+  }
+  no = gate.admit(who, "notify", 10, t0 + 2s);
+  ASSERT_TRUE(no);
+  EXPECT_TRUE(contains(no->message, "resource_exhausted: 100 calls in a second")) << no->message;
+  EXPECT_EQ(gate.admit(who, "notify", 10, t0 + 3s), std::nullopt);
+  gate.answered("notify", true);
+  // 8 WebSockets open: a 9th ws-open is refused until one closes.
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_EQ(gate.admit(who, "ws-open", 10, t0 + 5s), std::nullopt) << i;
+    gate.answered("ws-open", true);
+  }
+  no = gate.admit(who, "ws-open", 10, t0 + 5s);
+  ASSERT_TRUE(no);
+  EXPECT_TRUE(contains(no->message, "resource_exhausted: 8 WebSockets open")) << no->message;
+  ASSERT_EQ(gate.admit(who, "ws-close", 10, t0 + 5s), std::nullopt);
+  gate.answered("ws-close", true);
+  EXPECT_EQ(gate.admit(who, "ws-open", 10, t0 + 5s), std::nullopt);
+}
+
+// ... and through the shell: past 32 calls in flight, the rest are refused, named.
+TEST_F(Programs, CallsPastThe32InFlightAreRefused) {
+  Shell s(dir, true, {"slow-echo", "slow-echo-async"});
+  s.art->register_async_verb("slow-echo", [] {
+    std::this_thread::sleep_for(300ms); // in flight across frames
+    return std::string("echoed");
+  });
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  EXPECT_EQ(s.run("(begin (set fs (list)) (set i 0)"
+                  " (while (< i 40) (set fs (append fs (slow-echo-async))) (set i (+ i 1)))"
+                  " (state-set \"ok\" 0) (state-set \"refused\" 0)"
+                  " (for f fs (try (begin (await f) (state-incr \"ok\" 1))"
+                  "   (catch (Exception e) (state-incr \"refused\" 1)"
+                  "     (state-set \"why\" (get-attr e \"message\")))))"
+                  " (state-set \"done\" 1))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".done") == "1"; }));
+  EXPECT_EQ(val(s.app, s.sub + ".ok"), "32");
+  EXPECT_EQ(val(s.app, s.sub + ".refused"), "8");
+  EXPECT_TRUE(contains(val(s.app, s.sub + ".why"), "resource_exhausted: 32 calls in flight"))
+      << val(s.app, s.sub + ".why");
+}
+
+// 4.4 (ps) in it lists its own processes alone; the shell's (ps) has them too, and the shell's
+// (kill) stops one.
+TEST_F(Programs, PsIsConfinedAndMergedAndTheShellsKillStopsOne) {
+  Shell s(dir, true);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  ca::LaneProcess loop;
+  loop.program = "(begin (state-set \"pid\" (self-pid)) (while t (await #f)))";
+  loop.name = "shell-loop";
+  loop.scope = "ui.shell";
+  s.rt().start_process(std::move(loop));
+  ASSERT_TRUE(s.pump_until([&] { return !val(s.app, "ui.shell.pid").empty(); }));
+  const std::string theirs = val(s.app, "ui.shell.pid");
+  EXPECT_EQ(s.run("(begin (state-set \"child\" (spawn \"(while t (await #f))\"))"
+                  " (state-set \"pids\" (json-encode (collections.map (ps) (lambda (r)"
+                  " (get-attr r \"pid\"))))))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return !val(s.app, s.sub + ".pids").empty(); }));
+  const std::string child = val(s.app, s.sub + ".child");
+  EXPECT_FALSE(has_pid(val(s.app, s.sub + ".pids"), theirs)) << "not the shell's";
+  EXPECT_TRUE(has_pid(val(s.app, s.sub + ".pids"), child)) << val(s.app, s.sub + ".pids");
+  // The shell's (ps) merges the rows its process pushed (at most twice a second).
+  const auto shell_ps = [&] {
+    bool ended = false;
+    s.rt().run_program("(state-set \"all\" (json-encode (collections.map (ps) (lambda (r)"
+                       " (get-attr r \"pid\")))))",
+                       [&](const std::string &) { ended = true; });
+    s.pump_until([&] { return ended; });
+    return val(s.app, "ui.shell.all");
+  };
+  ASSERT_TRUE(s.pump_until([&] { return has_pid(shell_ps(), child); }, 20000)) << shell_ps();
+  EXPECT_TRUE(has_pid(shell_ps(), theirs));
+  // processes.ari's Kill: the shell's (kill PID) on its process.
+  bool ended = false;
+  s.rt().run_program("(state-set \"killed\" (kill " + child + "))",
+                     [&](const std::string &) { ended = true; });
+  ASSERT_TRUE(s.pump_until([&] { return ended; }));
+  EXPECT_EQ(val(s.app, "ui.shell.killed"), "true");
+  EXPECT_TRUE(s.pump_until([&] { return !has_pid(shell_ps(), child); }, 20000)) << shell_ps();
+}
+
+// A busy loop in it leaves the shell's frame time as it was, and its budget's notice is posted.
+TEST_F(Programs, ABusyLoopLeavesTheShellsFrameAndPostsTheNotice) {
+  Shell s(dir, true);
+  s.load();
+  ASSERT_TRUE(s.open(R"(meta: { name: Busy, min_libcvc: "0.0.0" }
+on_tick: |
+  (set n 0)
+  (while t (set n (+ n 1)))
+root:
+  - text: busy
+)")) << s.status()
+     << ": " << s.error();
+  std::vector<double> frames;
+  double clock = 100.0;
+  bool noticed = false;
+  for (int i = 0; i < 400 && !noticed; ++i) {
+    clock += 0.05;
+    s.rt().set_frame_clock(clock);
+    const auto t0 = std::chrono::steady_clock::now();
+    s.frame();
+    frames.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    noticed = posted(s.app, "is using all the time it is allowed");
+    std::this_thread::sleep_for(5ms);
+  }
+  EXPECT_TRUE(noticed) << "its budget's notice";
+  std::sort(frames.begin(), frames.end());
+  EXPECT_LT(frames[frames.size() / 2], 0.02) << "the shell's frame holds";
+  bool found = false;
+  for (const ca::Runtime::MountState &m : s.rt().mounts())
+    if (m.as == "boxed") {
+      found = true;
+      EXPECT_GT(m.steps, 0u) << "its process's readings";
+    }
+  EXPECT_TRUE(found);
+}
+
+// 4.3 init:'s windows wait as starting while it runs in its process, then show. Its init: is long
+// enough for frames to see it starting, and well inside the 5 s an init: may run in a debug build
+// too (where 400000 turns went past it and init: was stopped before its write).
+TEST_F(Programs, InitsWindowsAreHeldThenShown) {
+  Shell s(dir, true);
+  s.load();
+  const fs::path p = write_doc(dir, "apps/boxed.ari", R"(meta: { name: Slow, min_libcvc: "0.0.0" }
+init: |
+  (set i 0)
+  (while (< i 10000) (set i (+ i 1)))
+  (state-set "ran" 1)
+root:
+  - window: Slow window
+    id: main
+    children:
+      - text: slow
+)");
+  cvc::state::instance(s.app)("ui.shell.apps.boxed.uri").value(p.generic_string());
+  bool held = false;
+  ASSERT_TRUE(s.pump_until([&] {
+    if (s.process() && s.status() == "starting" && !val(s.app, s.sub + ".ran").size()) {
+      held = held || !s.be.windows.count("Slow window");
+      s.be.windows.clear();
+    }
+    return val(s.app, s.sub + ".ran") == "1" && s.status() == "open";
+  })) << s.status()
+      << ": " << s.error();
+  EXPECT_TRUE(held) << "its window waited while its init: ran";
+  s.be.windows.clear();
+  ASSERT_TRUE(s.pump_until([&] { return s.be.windows.count("Slow window") != 0; }));
+}
+
+// 4.3: where its program cannot park (a generator's body), a host verb says it needs the shell.
+TEST_F(Programs, ACallWhereItCannotParkSaysItNeedsTheShell) {
+  Shell s(dir, true);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  EXPECT_TRUE(contains(s.run("(next (generator (lambda () (yield (notify \"x\")))))"),
+                       "RuntimeError: notify: it needs the shell, and the program cannot wait for "
+                       "it here"));
+}
+
+// 4.3: Quit kills its spawned children with it (in process they lived until Close).
+TEST_F(Programs, QuitKillsItsSpawnedChildren) {
+  Shell s(dir, true);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  EXPECT_EQ(s.run("(state-set \"child\" (spawn \"(while t (begin (state-incr \\\"beats\\\" 1)"
+                  " (await #f)))\"))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return std::atoi(val(s.app, s.sub + ".beats").c_str()) > 2; }));
+  const auto p = s.process();
+  ASSERT_TRUE(p);
+  s.click_menu("Quit Boxed"); // the shell's Apps menu
+  ASSERT_TRUE(s.pump_until([&] { return p->state() == ca::SandboxState::stopped; }, 30000))
+      << s.status();
+  const std::string beats = val(s.app, s.sub + ".beats");
+  for (int i = 0; i < 20; ++i)
+    s.frame();
+  EXPECT_EQ(val(s.app, s.sub + ".beats"), beats) << "its child went with its process";
+}
+
+// Restart (the shell's Apps menu): its state goes, another process starts, and its init: and
+// on_tick: run again there. While its process is starting again, nothing of it runs in the shell's
+// process, on any frame (its programs wait for the new one).
+TEST_F(Programs, ARestartRunsItAgainInANewProcessAndNeverHere) {
+  Shell s(dir, true);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  ASSERT_TRUE(s.pump_until([&] { return std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3; }));
+  const auto first = s.process();
+  ASSERT_TRUE(first);
+  cvc::state::instance(s.app)(s.sub + ".note").value("before");
+  s.click_menu("Restart Boxed");
+  std::size_t here = 0;
+  ASSERT_TRUE(s.pump_until([&] {
+    here = std::max(here, s.shell_processes_in_app());
+    return s.process() && s.process() != first && val(s.app, s.sub + ".ran") == "1" &&
+           std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3;
+  })) << s.status()
+      << ": " << s.error();
+  EXPECT_EQ(here, 0u) << "nothing of it ran in the shell's process";
+  EXPECT_EQ(first->state(), ca::SandboxState::stopped);
+  EXPECT_EQ(val(s.app, s.sub + ".note"), "") << "its state went with the restart";
+}
+
+// ── SH17c-3: files, SH14's one-second rule, signals and shutdown, hot reload ──────────────────
+
+// 4.5 a name an application gives a file the user saves is made safe for any file system.
+TEST(SandboxCallGate, ANameForASavedFileIsCleaned) {
+  EXPECT_EQ(ca::sandbox_clean_file_name("photo.png"), "photo.png");
+  EXPECT_EQ(ca::sandbox_clean_file_name("../../etc/passwd"), "_.._etc_passwd");
+  EXPECT_EQ(ca::sandbox_clean_file_name("C:\\Windows\\x.dll"), "C__Windows_x.dll");
+  EXPECT_EQ(ca::sandbox_clean_file_name("a\x01"
+                                        "b"),
+            "a_b");
+  EXPECT_EQ(ca::sandbox_clean_file_name("con"), "_con");
+  EXPECT_EQ(ca::sandbox_clean_file_name("NUL.txt"), "_NUL.txt");
+  EXPECT_EQ(ca::sandbox_clean_file_name("com7.log"), "_com7.log");
+  EXPECT_EQ(ca::sandbox_clean_file_name("console.txt"), "console.txt");
+  EXPECT_EQ(ca::sandbox_clean_file_name(" .hidden. "), "hidden");
+  const std::string longer = std::string(300, 'a');
+  EXPECT_EQ(ca::sandbox_clean_file_name(longer).size(), 255u);
+  std::string accents;
+  for (int i = 0; i < 200; ++i)
+    accents += "\xC3\xA9"; // é, two bytes each
+  const std::string cut = ca::sandbox_clean_file_name(accents);
+  EXPECT_LE(cut.size(), 255u);
+  EXPECT_EQ(cut.size() % 2, 0u) << "cut at a whole character";
+  EXPECT_TRUE(ca::sandbox_file_handle("file:12"));
+  EXPECT_FALSE(ca::sandbox_file_handle("file:"));
+  EXPECT_FALSE(ca::sandbox_file_handle("file:1x"));
+}
+
+// 4.5 a picked file is a capability: its calls may name only the files the shell gave it, and
+// they are let go when its process stops.
+TEST_F(Programs, APickedFileIsACapability) {
+  Shell s(dir, true, {"give-file", "file-info"});
+  std::string given;
+  s.art->register_function("give-file", [&](se::call_args) -> se::value_t {
+    given = ca::picked_files(s.app).add(ca::memory_file_source("notes.txt", "hello"));
+    return se::value_t(given);
+  });
+  const std::string other = ca::picked_files(s.app).add(ca::memory_file_source("x.txt", "secret"));
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  EXPECT_TRUE(contains(s.run("(file-info \"" + other + "\")"),
+                       "PermissionError: file-info: the file '" + other +
+                           "' is not one this application was given"));
+  EXPECT_EQ(s.run("(begin (set h (give-file)) (state-set \"name\" (get-attr (file-info h) "
+                  "\"name\")))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return !val(s.app, s.sub + ".name").empty(); }));
+  EXPECT_EQ(val(s.app, s.sub + ".name"), "notes.txt");
+  ASSERT_TRUE(ca::picked_files(s.app).find(given));
+  const auto p = s.process();
+  s.click_menu("Quit Boxed");
+  ASSERT_TRUE(s.pump_until([&] { return p->state() == ca::SandboxState::stopped; }));
+  EXPECT_TRUE(s.pump_until([&] { return !ca::picked_files(s.app).find(given); }))
+      << "let go with its process";
+  EXPECT_TRUE(ca::picked_files(s.app).find(other)) << "another's stays";
+}
+
+// SH14's one-second rule is the shell's: a request.open with no input of the user's before it is
+// dropped, out of process as in process.
+TEST_F(Programs, ARequestOpenWithNoInputBeforeItIsDropped) {
+  const char *const shell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+menubar:
+  - menu: File
+    items:
+      - menu_item: Nothing
+        on: (+ 1 1)
+root:
+  - mounts: apps
+    grants:
+      grant: [request.open]
+    processes: { bind: settings.processes }
+)";
+  const char *const doc = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires: [{name: request.open, optional: true}]
+root:
+  - text: boxed
+)";
+  write_doc(dir, "apps/other.ari", "meta: { name: Other, min_libcvc: \"0.0.0\" }\nroot: []\n");
+  std::string why[2];
+  for (const bool own : {false, true}) {
+    Shell s(dir, own);
+    s.load(shell);
+    ASSERT_TRUE(s.open(doc)) << s.status() << ": " << s.error();
+    EXPECT_EQ(bool(s.process()), own);
+    EXPECT_EQ(s.run("(begin (set r (app-open \"other.ari\")) (state-set \"why\" (get-attr r "
+                    "\"error\")))"),
+              "");
+    ASSERT_TRUE(s.pump_until([&] { return !val(s.app, s.sub + ".why").empty(); }));
+    why[own] = val(s.app, s.sub + ".why");
+  }
+  EXPECT_TRUE(contains(why[1], "dropped: the shell takes a request to open a document only within "
+                               "a second of the requester's own input"))
+      << why[1];
+  EXPECT_EQ(why[0], why[1]);
+}
+
+const char *const kSignalShell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    grants:
+      grant: [delegate.signals]
+    processes: { bind: settings.processes }
+)";
+
+// 4.8 a SIGTERM to the shell reaches a granted application's handler in its process, which the
+// shell waits for (up to 2 s), then its process goes.
+TEST_F(Programs, ASigtermReachesItsHandlerThenItsProcessGoes) {
+  Shell s(dir, true);
+  s.load(kSignalShell);
+  ASSERT_TRUE(s.open(R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires: [delegate.signals]
+on_signal: |
+  (set i 0)
+  (while (< i 50) (set i (+ i 1)))
+  (state-set "saved" (get-attr event "signal"))
+root:
+  - text: boxed
+)")) << s.status()
+     << ": " << s.error();
+  const auto p = s.process();
+  ASSERT_TRUE(p);
+  EXPECT_FALSE(s.rt().post_signal("SIGTERM", "os")) << "the host's default still ends the shell";
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_TRUE(s.rt().finish_signals(2.0)) << "its handler ended in time";
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 2s);
+  EXPECT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".saved") == "SIGTERM"; }, 5000))
+      << "what it saved reached the shell's copy";
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 10.0));
+  EXPECT_TRUE(contains(p->reason(), "closed")) << p->reason();
+}
+
+// ... and one whose handler does not end within the 2 s is killed.
+TEST_F(Programs, AHandlerThatRunsPastTwoSecondsIsKilled) {
+  Shell s(dir, true);
+  // Its handler waits a frame at a time and never ends on its own: no step cap. The default 5000
+  // steps are about 1000 turns, which finish_signals' 2 ms ticks reach in 1.5 s on Linux, where the
+  // cap, not the 2 s, would end it.
+  cvc::state::instance(s.app)("ariadne.limits.action_max_steps").value(std::string("0"));
+  s.load(kSignalShell);
+  ASSERT_TRUE(s.open(R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires: [delegate.signals]
+on_signal: |
+  (while t (await #f))
+root:
+  - text: boxed
+)")) << s.status()
+     << ": " << s.error();
+  const auto p = s.process();
+  ASSERT_TRUE(p);
+  s.rt().post_signal("SIGTERM", "os");
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_FALSE(s.rt().finish_signals(2.0));
+  const double waited =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_GE(waited, 1.9);
+  EXPECT_LT(waited, 4.0);
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 10.0));
+  EXPECT_TRUE(contains(p->reason(), "ran past 2")) << p->reason();
+}
+
+// Hot reload: its document changed on disk is parsed again (the host's watch). A change that leaves
+// its on_tick: and functions: as they were keeps its resident running, the same process; a changed
+// functions: reaches its process as a new define (and restarts the resident, as in process: it is
+// keyed by its functions and its body).
+TEST_F(Programs, HotReloadSendsANewDefineAndKeepsAnUnchangedResident) {
+  const auto doc = [](int answer, const std::string &label) {
+    return std::string(R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+functions: |
+  (defun answer () )") +
+           std::to_string(answer) + R"()
+on_tick: |
+  (state-set "rpid" (self-pid))
+  (state-incr "ticks" 1)
+root:
+  - text: )" +
+           label + "\n";
+  };
+  Shell s(dir, true);
+  s.load();
+  ASSERT_TRUE(s.open(doc(1, "one"))) << s.status() << ": " << s.error();
+  ASSERT_TRUE(s.pump_until([&] { return !val(s.app, s.sub + ".rpid").empty(); }));
+  const std::string rpid = val(s.app, s.sub + ".rpid");
+  const auto p = s.process();
+  const fs::path file = dir / "apps" / "boxed.ari";
+  const auto rewrite = [&](const std::string &text) {
+    const auto was = fs::last_write_time(file);
+    std::ofstream(file, std::ios::binary) << text;
+    fs::last_write_time(file, was + 5s); // seen as changed
+    return s.rt().reload_mounts_if_changed();
+  };
+  // Its widgets changed, its programs did not: its resident runs on.
+  ASSERT_TRUE(rewrite(doc(1, "two"))) << "the host's watch saw it change";
+  int ticks = std::atoi(val(s.app, s.sub + ".ticks").c_str());
+  ASSERT_TRUE(
+      s.pump_until([&] { return std::atoi(val(s.app, s.sub + ".ticks").c_str()) > ticks + 3; }));
+  EXPECT_EQ(val(s.app, s.sub + ".rpid"), rpid) << "its resident runs on";
+  // Its functions: changed: the new one reaches its process.
+  EXPECT_EQ(s.run("(state-set \"a\" (answer))"), "");
+  ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".a") == "1"; }));
+  ASSERT_TRUE(rewrite(doc(2, "two")));
+  ASSERT_TRUE(s.pump_until([&] {
+    s.run("(state-set \"a\" (answer))", 5000);
+    return val(s.app, s.sub + ".a") == "2";
+  })) << "the new functions: reached its process";
+  EXPECT_EQ(s.process(), p) << "in the same process";
+}
