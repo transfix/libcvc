@@ -6,8 +6,9 @@ mode, inheritance): section 4 in `src/cvc/state/state_exec/lock_manager.cpp`
 the port of 2.3 in `lock_home.cpp`, the lock form in `stackless_evaluator.cpp` and the natives in
 `lock_intrinsics.cpp`; the clause-to-code maps are the locks plan's L1, L2 and L3 sections 2. L4's
 moves between homes (4.16 and section 9) were specified and model-checked on 2026-12-06 (threaded
-execution's S3c.2, its S3-Q8), before they are built. It is the exact protocol behind
-[`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) (the design), section 8.6. `td` is
+execution's S3c.2, its S3-Q8), before they were built: `lock_table::move` and
+`lock_home::rekey_for_move`, called from the source's `post_adopt` (S3c.3). It is the exact
+protocol behind [`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) (the design), section 8.6. `td` is
 [`docs/STATE_EXEC_THREADED.md`](STATE_EXEC_THREADED.md); `Qn` are its decisions (td 9.2). A model
 checker implements it literally (test LT-5), and `lock_manager::check()` asserts the invariants
 section 6 lists for it after every operation in test builds.
@@ -1275,6 +1276,29 @@ any key; an S grant's `gen` is the last X generation at its grant.
   torn down with the adopt queued (I10); an adopt that does not re-read leaves a moved holder's
   boost unseen (I8); and one that keeps the old copy carries a boost to a round-robin home (I8's
   second half).
+- **The moves configurations** (the model's revision 6, threaded execution's S3c.2; ported to the
+  C++ check in S3c.3). `moves`: two homes, one under `priority_rr` and one under `round_robin`,
+  three processes, one move each. `moves3`: three homes of one process each, two under
+  `priority_rr`, with relevel coalescing on. `moves_mut`: `moves` with the record rekeyed in the
+  adopt (9.6). Every exploration ran to completion:
+
+  | Configuration | Bound 3 | Bound 4 | Bound 5 |
+  |---|---|---|---|
+  | `moves` | 9,163 states, 15,514 transitions | 108,384, 206,395 | 976,878, 2,011,725 |
+  | `moves3` | 18,221, 35,484 | 287,122, 650,903 | not run (about 3.5 million states) |
+  | `moves_mut` | 8,663, 14,448: I3, I10 | 99,074, 185,507: I3, I10 | |
+
+  `moves` and `moves3` report no violation, and every moves path is reached in them but `move`'s
+  own refusal of a detached `H2`, which the destructor's order never reaches (9.3). `moves_mut`
+  reports exactly I3 and I10 (with their fair drains' copies), each in three events: a holder
+  moves out of `H1` and `H1` is torn down, whose `detach_home(H1)` ends the record of the holder in
+  flight (I3: its locks lost); and `H1` is closed but still open, a holder moves into it, and
+  `H1`'s route-out, kills and detach leave the moved record, which the refused process dies
+  holding (I10). The mutations `adopt-no-reread` and `adopt-keeps-inh` give I8 at bound 3. The C++
+  port (`LocksModel.HomesMoves`, `HomesMoves3`, `HomesMovesMut`; `LocksModelStress.HomesMoves` at
+  bounds 4 and 5) has the same states at every bound run, and its mutation cases the same
+  violations. `locks-deep.yml` runs `moves` at bound 5 and `moves3` and `moves_mut` at bound 4 in
+  the Python model (`locks-model-moves`), and the C++ port's moves cases in its homes lanes.
 - **The design-time model.** Until the C++ test exists, a Python model checks this specification:
   [`tools/locks_model/`](../tools/locks_model/). It implements section 4's operations literally, as
   methods over the state of section 2 whose `check()` asserts section 6 after every operation, and
@@ -1313,7 +1337,8 @@ any key; an S grant's `gen` is the last X generation at its grant.
   `splitpost` pair has one on each), with nesting depth 2 in most and one fixed cache size each (0,
   1, 2 or 3); `two2` has two processes on each home but one request each, so no nesting, and `three`
   has three homes of one process. `moves` has two homes and three processes, one move each,
-  and `moves3` three homes of one process with relevel coalescing on. `set-priority` ranges over
+  `moves3` three homes of one process with relevel coalescing on, and `moves_mut` is `moves` with
+  the rekey in the adopt (above). `set-priority` ranges over
   `-2..2` in `priority` and `l2`, and over `(-2, 0, 2)` in `coalesce`, `noinh` and `grantseeds`. Liveness is checked by a fair drain at
   the bound (every body finishes, every post is applied, and no process may stay parked), not as
   weak fairness over cycles of the state graph.
