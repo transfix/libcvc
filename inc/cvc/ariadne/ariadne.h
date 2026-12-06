@@ -642,6 +642,18 @@ public:
   // seeds and before its init: (`seeded`). AppRuntime writes what it kept for the application back
   // here. None by default.
   void set_app_opening(std::function<void(const KeptApp &)> fn);
+  // transfix/libcvc#1683: told on the host thread as each mounts: entry opens (a reopen and a
+  // reparse too), once its principal is recorded and before its state: seeds and init:, and as it
+  // closes. `relay` is its document's relay: block (null for none), which the host's relay pool
+  // joins for it (relay_session.h). None by default; AppRuntime passes it to its mount hooks.
+  struct MountEvent {
+    bool opened = true; // false: it is closing
+    std::string scope;  // its sub-prefix (<slot's scope>.includes.<as>)
+    std::string name;   // its application's name
+    std::string path;   // its document (a file's path), which its relay: block's paths are beside
+    std::shared_ptr<const Value> relay;
+  };
+  void set_mount_hook(std::function<void(const MountEvent &)> fn);
   // docs/roadmap/ARIADNE_SHELL_SH17.md 4.2 (SH17a): how this shell starts sandbox processes (its
   // launcher is made at the first, with these: another binary, its timings), and the one an
   // application runs in (null when it runs in this process, or none is running). Host thread.

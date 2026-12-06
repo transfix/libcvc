@@ -2140,7 +2140,7 @@ the rest.
 | OW7e | **Built** (2026-12-03). **The host's world is a local holon.** The runtime's main world in a server-role holon whether or not a worker steps it; participants and the document's spawns in it; a server pump that publishes intents and poses without advancing (the holon's owner advances it). Test: the same poses as today's frame-thread follow, bit for bit, through a restart; a participant walks. | M | |
 | OW7f | **Built** (2026-12-04). **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
 | OW7g | **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
-| OW7h | **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
+| OW7h | **Built** (2026-12-04). **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
 | OW7i | **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
 | OW7j | **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
 | OW7k | **cars.py's own world retired.** CoPH over entities; `Cars`, `World`'s physics role, the world builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`, `_rasterize`) and its own drawing deleted. `CarsState`, `CarsLog`, the rasters and the panels stay. | M | OW7i, OW7j |
@@ -2210,6 +2210,44 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
   user's name over them; a worker made again (`set_world_thread` switched, rare) starts the user
   at a spawn again. Two AriRuntimes framing in turn in one process crash, with or without a world
   (seen while testing this; not from it).
+
+- **As built (OW7h, Python on the local holon; 2026-12-04).**
+  - **A headless runtime's world in a holon.** `AppRuntime::set_world_holon(none | frame | thread)`:
+    the world it runs itself (no adapter) in a `world_worker` of its own, made at the end of a
+    drain that followed it (so it is anchored on the clock), stepped in `drain()` where `follow()`
+    was (`frame`) or on its own thread between drains (`thread`; `drain()` holds the world from
+    `drain_begin()` to the end of `drain_end()`, and a thread fallen behind holds the clock).
+    `none`, the default, keeps the C++ hosts as they were: the gym and arisrv's server document have
+    holons of their own, and the terminal hosts follow. pycvc's `AriApp` asks for `frame`.
+    One difference from following, as the drawn host's holon already had: a restart anchors the
+    world at once, so the restart's first frame runs its quanta.
+  - **The world lock, for hosts.** `AppRuntime::running_worker()` (its own holon, else its
+    adapter's, `SceneAdapter::scene_worker`) and `AppRuntime::lock_world()`. A thread that holds
+    the world may take it again (`world_worker::frame_lock` counts its holds), so a host function
+    inside a frame that holds the world reaches it. `restart_world()` holds it.
+  - **Python.** `AriApp.set_world_thread`, and on it and on the drawn `pycvc_gl.AriRuntime` (whose
+    `set_world_thread` was already bound): `world_holon()` ("thread", "frame" or ""),
+    `world_tick()`, `wait_world(timeout)`. `pycvc.ari.Host(world_thread=)`, `Host.world_holon`,
+    `Host.world_tick`, `Host.wait_world()`. Every `WorldEntities` call holds the world while it
+    reaches it, and lets the GIL go while it waits, so a frame that holds the world and calls into
+    Python goes on.
+  - **`HostCars`** waits for the world to reach the host's tick before each read and each command,
+    so a command lands at the tick the host has reached and a state is one tick's, whichever
+    thread steps the world.
+  - **Telemetry where a world stopped.** A deferred world (in a holon, drawn or headless) now writes
+    the telemetry of where it stopped once when its host's clock holds, as `follow()` does
+    (`SceneWorld::publish_due`), after the steps a holon's thread ran since the last call.
+  - **Tests.** `AriadneWorldWorker.AHeadlessRuntimeStepsItsWorldInAHolonOfItsOwn`: 28 vehicles
+    (24 kinematic, 4 Jolt) through a restart, followed, in the runtime's holon each drain and on
+    its thread, with only the runtime's own calls: the same poses bit for bit, the same keys and
+    stats, 40 frames of quanta stepped. `AHostThreadMayHoldTheWorldTwice`: a nested hold goes on at
+    once, and the worker and another thread wait for the outer one. `test_pycvc_gl_host_cars`: the
+    host's world in its holon each frame, the frames' quanta on its tick, and the same cars, run
+    each frame and on the holon's thread, bit for bit (positions, headings, speeds, steering,
+    goals).
+
+  Not yet: participants for Python (people walking in an `AriApp`'s world, as `WorldGym(people=)`
+  has); the mounted documents' worlds (OW7g's).
 
 **Open:**
 

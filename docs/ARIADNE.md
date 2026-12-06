@@ -1447,6 +1447,98 @@ row, and a drag resizes one of them.
   Any other backend draws each header as a line of text (`Backend::table_header`'s default).
   (`ariadne_runtime_test` `AriadneTable.*`, `ariadne_ftxui_test` `*Table*`.)
 
+**Selecting rows.** A table's rows select when it has a `select:`, and take a double-click and a
+menu of their own (the data browser's datasets, a process table's processes):
+
+```yaml
+      - type: table
+        id: datasets
+        rows: (state-get "app.data.count")
+        select: multi                     # none (the default), single or multi
+        selection: app.current            # where it is kept; default tree.<id>.selected
+        row_key: app.data.{i}.name        # what names row {i} there; default its index
+        on_select: (show-dataset (get-attr event "key"))
+        on_activate: (open-dataset (get-attr event "key"))   # a double-click, or Enter
+        context_menu:
+          - { menu_item: Close, on: (close-dataset (get-attr event "key")) }
+        columns: [name, kind]
+        cells:
+          - text: ""
+            bind: app.data.{i}.name
+          - text: ""
+            bind: app.data.{i}.kind
+```
+
+- **The selection** is text at `selection:`: the selected row's key, or with `multi` each
+  selected row's key on a line of its own (`""` for none), so `(state-get "app.current")` is the
+  dataset's name with one row selected, and `(string.split (state-get "app.current") "\n")` the
+  list. A row's key is its `row_key:`, read as a cell's `bind:` is with `{i}` the row; give one,
+  or a re-sort leaves the selection on the row that moved into the old index. A `selection:`
+  alone makes the table `single`. A write to the key from anywhere is what the rows show, and
+  runs no `on_select:`.
+- **A click** on a row, anywhere a cell's widget does not take the click itself (its text, its
+  empty space, not a button), selects that row alone. With `multi`, Ctrl+click toggles one row and
+  Shift+click takes the rows from the last one clicked (Ctrl+Shift adds them); with `single`,
+  Ctrl+click on the selected row clears the selection. A change writes the key, then queues
+  `on_select:`. A double-click, or Enter on the row with the focus, queues `on_activate:`, which a
+  table may have with `select: none` too.
+- **Its menu**, a `context_menu:` (§5.30), is over the whole table. Asked for on a row that is not
+  selected, it selects that row alone first, so its items act on what is selected.
+- **`event`**: `on_select:`, `on_activate:` and the menu's items get the row: `row` (its index;
+  `-1` for none) and `key`. The menu's row is the one it was asked for on, else the first
+  selected one shown.
+- **Backends.** ImGui draws a selected row lit across every column (one `Selectable` spanning the
+  columns, under the row's cells, as tall as its tallest cell). FTXUI and tvision draw it
+  inverted; each row is a stop in Tab order, marked in a gutter column while it has the focus, and
+  Up and Down move the focus and the selection a row (Shift extends it), Space selects, and a
+  second click within half a second is a double-click. Any other backend draws a checkbox ahead of
+  each row's first cell (`Backend::begin_table_row`'s default). (`ariadne_runtime_test`
+  `AriadneTableSelect.*`, `ariadne_ftxui_test` `*Row*`, `cvcgl_imgui_tree_table`.)
+
+**Trees.** A `type: tree` shows the children of a state key as nodes, each opening onto its own
+children: the data browser's datasets and their items, the dev tools' state inspector.
+
+```yaml
+      - type: tree
+        id: browser
+        bind: app.data                    # the root: its children are the top nodes
+        field: name                       # what a node shows: its child `name`, else its name
+        depth: 2                          # datasets and their items, no deeper (0: all)
+        rows: 12                          # a scrolling box 12 lines tall (0: as tall as it is)
+        empty: No datasets
+        selection: app.current            # default tree.<id>.selected; select: single by default
+        on_select: (show-dataset (get-attr event "path"))
+        on_activate: (open-dataset (get-attr event "path"))
+        on_expand: (list-items (get-attr event "path"))   # a node opened: fill it in
+        context_menu:
+          - { menu_item: Close, on: (close-dataset (get-attr event "path")) }
+```
+
+- **Nodes.** The root's children, and each node's, in name order, as `repeat: {children: key}`
+  enumerates them. A node's key is its path under the root (`volumes.head`); `field:`'s child is
+  no node of the tree. `bind: /` is the app's root, the whole state.
+- **Lazy.** Only an open node's children are listed; a closed node's are counted, to know whether
+  it opens, and never read. The open nodes' keys are at `tree.<id>.expanded`, one a line (a
+  document may seed it to open some). Opening a node writes it there and then runs
+  `on_expand:`, before the next frame lists the node's children, so a document can fill a node in
+  when it opens (a directory's listing): give the node a placeholder child (`loading: 1`) so that
+  it shows as one that opens, and replace it.
+- **Selection** is a table's: `select:` (`single` by default, `multi`, `none`), the keys one a
+  line at `selection:`, else `tree.<id>.selected`; Shift's range is the nodes shown between. A
+  click on a branch's mark opens or closes it, a click on its text selects it.
+- **`event`**: `on_expand:`, `on_select:`, `on_activate:` and the menu's items get the node:
+  `key`, `path` (its state path as the document names it, the bind and the key: `state-get`
+  takes it), `name` and `depth` (0 for a child of the root; `-1` for none).
+- **Backends.** ImGui draws its tree nodes (an arrow opening a branch, the selected nodes lit, its
+  keyboard navigation moving the selection). FTXUI and tvision draw a line a node, a branch marked
+  ▸ or ▾ (`+` / `-` without the glyphs), the selected nodes inverted: Up and Down move the focus
+  and the selection, Right opens a node or goes to its first child, Left closes it or goes to its
+  parent, Space selects (Ctrl toggles), Enter activates. Any other backend draws a button a node
+  (`Backend::tree`'s default): a click selects it, and on a branch already selected opens or
+  closes it. At most 10000 nodes show. (`ariadne_runtime_test` `AriadneTree.*`,
+  `ariadne_ftxui_test` `*Tree*`, `cvcgl_imgui_tree_table`;
+  [`examples/ariadne/documents/data_browser.ari`](../examples/ariadne/documents/data_browser.ari).)
+
 ### 5.4 `scene:` sources and custom node types
 
 A `scene:` node's `type:` is a built-in (`geometry`, `volume`, `volren`, `volslice`,
@@ -4330,10 +4422,34 @@ is the layout's (a split's panes, a table's columns, §5.8). An `include:` may s
 that use of the unit. `modal: true` (default `false`) makes the window a dialog: while it is
 open, the other windows and the menu bar take no input (§5.32).
 
+**Moving** (libcvc 4.0.13). The user moves a window by dragging its title bar, in every host, with
+a mouse, a pen or a finger. A drag over the window's body belongs to what is under it: over a text
+it selects (§5.28), over a slider it slides, and over nothing it does nothing.
+- `drag_anywhere: true` (default `false`) lets a window that wants it move from anywhere in it,
+  as a small floating badge or palette might. A drag over its texts then moves it too, so they
+  can't be selected by a drag; their context menu (Copy, Select text...) still works. An
+  `include:` may set it for that use of the unit.
+
+  ```yaml
+  windows:
+    - window: Clock
+      drag_anywhere: true # dragged from anywhere in it, not only its title bar
+      children: [ { text: "12:00" } ]
+  ```
+- ImGui (`arigl`, the arigl-web page, a phone, cvcGL apps): title bar only, as ImGui's
+  `io.ConfigWindowsMoveFromTitleBarOnly`, which `ImGuiOverlay` sets. Before 4.0.13 a desktop's
+  windows moved from anywhere and only touch mode kept them to the title bar. A cvcGL app's own
+  ImGui window opts in with `cvc::gl::ui::DragWindowAnywhere()` right after `Begin` (pycvc:
+  `imgui_drag_window_anywhere()`). A window with no title bar, which only an app's own can be,
+  still moves from anywhere, as ImGui has it.
+- FTXUI: its title bar row; tvision: its frame. Neither has `drag_anywhere:`, which they ignore.
+- `cvcgl_imgui_text_select` drags each, in the overlay and through the ImGui backend.
+
 **Resizing.**
 - A window with a `size:` resizes by its edges and corners, and the size the user leaves it at is
   the one persisted (§11.4). `resizable: false` keeps it at its `size:` (or a persisted size):
-  - ImGui: no edge or corner drags it; a drag there moves the window, as a drag in its body does.
+  - ImGui: no edge or corner drags it; a drag there does nothing (moves the window, in a
+    `drag_anywhere:` window).
   - tvision: its frame has no resize corner, and Ctrl-F5 only moves it.
   - FTXUI (libcvc 4.0.10): a press on a window's left, right or bottom edge, or a bottom corner,
     and a drag resize it; the title bar moves it. The other edges stay put, and the window keeps
@@ -4353,8 +4469,8 @@ open, the other windows and the menu bar take no input (§5.32).
   button).
 - **Moving or resizing it by hand** ends the maximize, and the button is the plain maximize button
   again:
-  - Dragged by its title bar, the window comes back to the size it had, under the pointer, held
-    where along the title bar it was grabbed.
+  - Dragged by its title bar (or, in a `drag_anywhere:` window, by its body), the window comes
+    back to the size it had, under the pointer, held where along the title bar it was grabbed.
   - Resized by an edge or a corner (ImGui, FTXUI), it keeps the size it was given, where it was
     drawn. That size is now the window's own, so a later maximize goes back to it.
 - **The state** is `tree.<id>.maximized`, `1` or `0`. A document may write it to maximize a window
@@ -4848,8 +4964,8 @@ this for every one.
   reaches (the CSS variable `--cvcgl-toggle-clear`). A window collapses to its title bar with the arrow at the title's left (or a double
   tap on the title, which on a phone collapses rather than maximizes), closes with its X unless
   it is `closable: false`, and comes back from the View or
-  Windows menu (§5.9). On a touch screen a window moves by its title bar only, so a finger that
-  slips off a widget does not carry its window away.
+  Windows menu (§5.9). A window moves by its title bar only (on a desktop too, since 4.0.13), so
+  a finger that slips off a widget does not carry its window away.
 - **A list of windows.** A document laid out for a wider screen would have its windows moved
   into the phone's view all onto the same spot, one over another. So on a phone (a view under
   500 CSS pixels on its short side, either way up) a window whose `pos:` or `size:` does not fit
@@ -6297,7 +6413,9 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   state keys (`tree.<id>.*`) are the mount's own, as before.
 - **A repeated mount** (`repeat:`) is an application per instance, named "<name> 1", "<name> 2"
   and so on, each in its instance's scope (`includes.<as>.<i>`). Each can be quit and restarted on
-  its own. How many there are is worked out each frame, as the repeat's count is. An instance is
+  its own. Its instances' windows are listed in the Windows menu too, each after its
+  instance's name ("tx.wtf: Sign in"), so one behind a maximized window can be brought back
+  (libcvc 4.0.13; before, only a non-repeated mount's windows were). How many there are is worked out each frame, as the repeat's count is. An instance is
   made once from its template, not copied each frame: it is a whole loaded document.
 - **A name of the loader's** (`name:` on the `load:`, libcvc 4.0.7) names the application instead,
   worked out each frame in the loader's scope: a state key, or an expression on the read lane
@@ -6524,7 +6642,7 @@ pointer:
 |---|---|
 | A field: `input_text:`, `message_input:` | Cut, Copy, Paste, Select all |
 | A text: `text:`, a bound value, a rich text (§5.20) | Copy, Select text... |
-| A `text_view:` (a chat log, a console) | Copy line, Copy all, Select text... |
+| A `text_view:` (a chat log, a console) | Copy (with a part selected), Copy line, Copy all, Select text... |
 | A notification: the bell's entry, a Notifications window line (§5.24) | Copy |
 | A picture by URL or file (`image:`), a `video:` | Save image..., Save video... (§5.29) |
 
@@ -6536,26 +6654,46 @@ anything without entries of its own they are the menu.
   field has neither.
 - **Paste** puts the clipboard's text at the cursor, over the selection. A one-line field drops
   the text's line breaks. A multi-line `message_input:` keeps them, as LF.
+- **Copy on a text with a part selected in it** (below) copies that part, and shows Ctrl+C beside
+  it. A text view's menu then starts with that Copy.
 - **Copy on a value** (a bound `text:` with a label) copies the value, not "label: value".
 - **Copy line** copies the line under the pointer: in a chat log, the message it is on.
 - **Copy on a notification** copies the whole message, every line of it, not the one line its
   entry shows.
 - **Select text...** shows the text in a read-only field in a window of its own. Select a part
   of it there (drag, Shift with the arrows, Ctrl+A or its Select all), then copy it with its
-  Copy, its context menu or Ctrl+C. This is how to copy part of a long message.
+  Copy, its context menu or Ctrl+C. On a touch screen, and in a terminal, this is how to copy
+  part of a long message.
 
 On a touch screen the menu opens under the finger. It takes no tap until the finger has lifted,
 so the lift that ends the long press picks nothing.
+
+**Selecting in place** (ImGui, libcvc 4.0.13: `arigl`, the arigl-web page, cvcGL apps). With a
+mouse or a pen, a part of a text is selected where it is drawn, as on a web page:
+- A drag over a `text:`, a bound value, a rich text or a `text_view:` selects from where it was
+  pressed to the pointer, highlighted under the text (ImGui's `TextSelectedBg`). In a text view
+  the selection runs across lines, and a drag past its top or bottom scrolls it.
+- A double click selects a word, a triple click all of the text, and Shift with a click moves the
+  selection's end. Ctrl+A after a click in a text selects all of it.
+- Ctrl+C copies the selection (Cmd+C on a Mac, and on the arigl-web page on a Mac), as does Copy
+  in the text's menu. A press anywhere else clears it. One text has a selection at a time.
+- A press that something else takes is not a selection: a link in a rich text, a button, a
+  clickable group (`on_click:`) around the text, a field. A text in a `drag_anywhere:` window
+  (§5.9) moves the window instead.
+- A finger doesn't select: its drag scrolls (§5.14) and its long press opens the menu, whose
+  Select text... copies a part.
+- The text draws as before: a frame with nothing selected draws what it always drew.
 
 How each host does it:
 
 - **ImGui, natively** (`arigl`, cvcGL apps): the system clipboard. That is SDL's under cvcGL's
   window, Wayland included. Under VTK's own window it is the platform's: Win32 through ImGui,
   NSPasteboard, or an X11 selection. Ctrl+X, Ctrl+C, Ctrl+V and Ctrl+A work in a field as they
-  always did (Cmd on a Mac). The menu edits through the field's own callback, so ImGui's undo
-  (Ctrl+Z) takes back a Cut or a Paste.
+  always did (Cmd on a Mac), and Ctrl+C and Ctrl+A on a text selected in place. The menu edits
+  through the field's own callback, so ImGui's undo (Ctrl+Z) takes back a Cut or a Paste.
 - **The arigl-web page**: the browser's own menu stays off the canvas.
-  - Copy is `navigator.clipboard.writeText`.
+  - Copy is `navigator.clipboard.writeText`, from the menu and from Ctrl+C on a field or on a text
+    selected in place.
   - Ctrl+V is the browser's own paste: its `paste` event carries the text, which the field takes.
     SDL cancels the keydown of every Ctrl chord, and a cancelled Ctrl+V pastes nothing, so the
     page keeps SDL from cancelling Ctrl+V's (`src/cvcGL/Clipboard.cpp`).
@@ -6599,6 +6737,8 @@ a test.
 The tests:
 
 - `cvcgl_imgui_context_menu`: ImGui on a bare context, driven by the mouse and the keys.
+- `cvcgl_imgui_text_select`: selecting in place, its Ctrl+C and Copy, in a text, a rich text and
+  a text view, and the windows that move by their title bar.
 - `ariadne_ftxui_test`'s `ARightClickOnATextOffersCopy`, `AFieldsMenuCutsCopiesAndPastes`,
   `ATextViewsMenuCopiesALineOrAll`, `ANotificationsEntryCopiesItsWholeMessage` and
   `APasteWithNoTerminalToAskSaysHowToPaste`.
@@ -6776,9 +6916,10 @@ windows:
 ```
 
 - **Where it goes:** on a `window:` (and an `overlay:`), a `group:` (and a `panel:`), a
-  `viewport` (any custom widget is one item; a viewport adds its pick), or the document's top
-  level, where it is the main view's. Elsewhere the loader warns and ignores it. A loaded
-  document's top-level one is ignored with a warning (the main view is the outermost
+  `viewport` (any custom widget is one item; a viewport adds its pick), a `table` or a `tree`
+  (over all of it; its `event` adds the row or the node it was asked for on, §5.3), or the
+  document's top level, where it is the main view's. Elsewhere the loader warns and ignores it. A
+  loaded document's top-level one is ignored with a warning (the main view is the outermost
   document's); its windows and groups keep theirs.
 - **One menu.** A request to open a context menu (a right-click, a long press, the Menu key or
   Shift+F10) opens one menu. Over a widget that has entries of its own (a field's Cut, Copy,
@@ -6805,7 +6946,9 @@ windows:
 
   | Field | Value |
   |---|---|
-  | `on` | what the `context_menu:` is on: `group`, `window`, `main`, or a custom widget's type (`viewport`) |
+  | `on` | what the `context_menu:` is on: `group`, `window`, `main`, `table`, `tree`, or a custom widget's type (`viewport`) |
+  | `row`, `key` | over a `table`, the row it was asked for on (else the first selected; `-1` and `""` for none), its index and its key (§5.3) |
+  | `key`, `path`, `name`, `depth` | over a `tree`, the node it was asked for on (else the first selected; `depth` `-1` for none, §5.3) |
   | `id` | that widget's `id:` (a window without one: its title; `""` over the main view) |
   | `menu` | the menu's `id:` (`""` without one) |
   | `via` | `pointer` (a right-click), `touch` (a long press) or `key` |
@@ -7217,8 +7360,8 @@ Any widget may carry an `id:` (not only windows): it names the instance a backen
 per-instance state on and that the core persists view state under (`tree.<id>.*`). An include
 site may override the unit's `id:`, so two instances of one unit stay distinct. When the unit is a
 window, the include site may also give it its own `pos:`, `size:`, `layout:`, `frame:`,
-`closable:`, `maximizable:` and `resizable:` (§5.8, §5.9). Each replaces the unit's only where it
-is given, so a document arranges shared panels without forking them.
+`closable:`, `maximizable:`, `resizable:` and `drag_anywhere:` (§5.8, §5.9). Each replaces the
+unit's only where it is given, so a document arranges shared panels without forking them.
 
 Args are strings. A unit takes whole widget lists through **slots**: a `- slot: NAME` item in
 any of its widget lists marks where they go. The include site's `slots: {NAME: [...]}` puts its
@@ -9786,6 +9929,33 @@ relay:
   reconnect, …) under the document's root, for a status line or a test to wait on.
 - A subscribed namespace lands at its own path and is linked read-only under the document's root,
   so `cyprov.projects.acme` binds as any of the document's state.
+- **Mounted applications** (a `mounts:` entry, a shell's catalog; libcvc 4.0.13,
+  transfix/libcvc#1683). An application's own `relay:` block is joined as it opens, before its
+  `state:` and `init:`, and left as it closes. Where the connection comes from follows its
+  principal (ARIADNE_SHELL.md 4.12, SH11: credentials are per principal):
+  - A `local` application (the shell's catalog) reads its block as the document does, the host's
+    `--relay` flags over it. It **shares** a connection whose relay, room, CA and token or
+    credential are the same and whose principal's network is the same (no `net_policy` or
+    `credential_store` of its own): the document's, or another application's. So a shell's
+    catalog applications signed in with one credential (`txwtf.<host>`) are one participant.
+    Otherwise it gets a connection of its own, with a participant id of its own.
+  - A sandboxed one (`file:`, `remote:`) always gets its own. It never takes the host's flags or
+    a secret from the host: its token is a credential of its own principal's (`credential:NAME`,
+    `oidc:NAME`) or none, and `env:`, `file:` or `password:` refuses the mount, as does a relay
+    whose origin its principal's network does not reach (a `net.origin` grant names it).
+  - Its subscriptions are linked read-only under its scope (`includes.<as>.svc`), and no other
+    application's are; its `relay.status` and `relay.joins` are at `includes.<as>.relay` (`not
+    joined` once it closes); its programs' `room-call` goes through its connection, with progress
+    in its own `calls.<fn>`, and answers `unavailable` while that is not joined, never through the
+    host's. An application with no `relay:` block calls through the document's relay, as before.
+  - A shared connection that is joined and does not mirror a namespace an application asks for
+    dials again (once), since the relay's snapshot comes as a link opens: calls in flight on it
+    then end `unavailable`.
+  - With more than one connection in an app, each sends only its own participant's subtree (what
+    a relay's bound writes accept anyway). Two relays with a room of the same name meet at
+    `conf.rooms.<room>` in the app's tree.
+  - A `load:` module's `relay:` block is not joined (it is part of its document, which holds the
+    relay): the load warns.
 - **TLS for native clients.** `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over
   TLS, and clients dial `grpcs://`. The WebSocket listener stays plain: a reverse proxy terminates
   TLS for browsers, and the native client has no `wss://` yet.
@@ -11096,9 +11266,13 @@ Measured in CI (2026-10-20):
 - molecule (M0b's scene nodes on 1GRL) and molecule_view (4HVP, 2026-12-01) had 7,849 and 1,090
   pixels beyond 40, the release and debug jobs the same to the byte: the cartoon ribbons' and the
   impostor spheres' edges.
+- protein_features (T5b on 1GRL, 2026-12-04) had 4,969 pixels beyond 40, the release-grpc and
+  release-grpc-static jobs the same to the byte. Not only edges: on the arm64 runner the blurred
+  surface has 7,192 triangles to llvmpipe's 7,188, so PocketTunnel finds 30 pockets to 29 and the
+  largest tunnel 14 mouths to 13 (the 20 helices and 2 sheets are the same).
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
-  `molecule` and `molecule_view` have `<name>.macos.png` goldens, and macOS compares them against
-  its own renderer.
+  `molecule`, `molecule_view` and `protein_features` have `<name>.macos.png` goldens, and macOS
+  compares them against its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.

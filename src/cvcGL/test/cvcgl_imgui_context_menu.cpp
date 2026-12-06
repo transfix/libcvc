@@ -134,12 +134,22 @@ struct Session {
   cvc::app app;
   ari::Runtime rt{app, ""};
   RecordingBackend be;
+  std::string clipboard; // the context's clipboard, in memory (Platform_ClipboardUserData)
   explicit Session(ari::Widget root) {
     ImGui::SetCurrentContext(ctx);
     cvc::gl::ImGuiBackend::setImGuiContext(ctx);
     ImGuiIO &io = ImGui::GetIO();
     io.DisplaySize = ImVec2(900.0f, 700.0f);
     io.IniFilename = nullptr;
+    // ImGui's default on Windows is the system clipboard, which another program may hold.
+    ImGuiPlatformIO &pio = ImGui::GetPlatformIO();
+    pio.Platform_ClipboardUserData = &clipboard;
+    pio.Platform_SetClipboardTextFn = [](ImGuiContext *, const char *t) {
+      *static_cast<std::string *>(ImGui::GetPlatformIO().Platform_ClipboardUserData) = t ? t : "";
+    };
+    pio.Platform_GetClipboardTextFn = [](ImGuiContext *) -> const char * {
+      return static_cast<std::string *>(ImGui::GetPlatformIO().Platform_ClipboardUserData)->c_str();
+    };
     unsigned char *px = nullptr;
     int w = 0, h = 0;
     io.Fonts->GetTexDataAsRGBA32(&px, &w, &h); // builds the font atlas; no renderer needed

@@ -205,9 +205,10 @@ public:
   // pointer is moved off-screen. Without that the last touched widget stays
   // hovered forever, ImGui keeps reporting that it wants the mouse, and the
   // camera never receives another event — one tap locks it out permanently.
-  // It also widens every widget's hit area, raises the drag threshold, and moves
-  // windows by their title bar only (a finger that slips off a widget must not
-  // carry its window away).
+  // It also widens every widget's hit area and raises the drag threshold.
+  // Windows move by their title bar only in either mode (a finger that slips off
+  // a widget must not carry its window away, and a mouse's drag over a text
+  // selects it, docs/ARIADNE.md §5.9 and §5.28).
   void setTouchMode(bool on);
   bool touchMode() const;
 

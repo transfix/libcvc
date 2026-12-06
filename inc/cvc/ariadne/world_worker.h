@@ -84,7 +84,9 @@ public:
   world_worker &operator=(const world_worker &) = delete;
 
   // The host's hold on the world, released when it goes. It may outlive the worker (a frame that
-  // drops its world, or a failed one, while it holds it): it then only lets go.
+  // drops its world, or a failed one, while it holds it): it then only lets go. A thread that holds
+  // one may take another (a host function inside a frame that holds the world): it holds the world
+  // until its last one goes.
   class frame_lock {
   public:
     frame_lock() = default;

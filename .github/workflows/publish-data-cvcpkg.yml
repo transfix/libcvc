@@ -1,0 +1,126 @@
+name: publish-data-cvcpkg
+
+# Build and publish libcvc's `kind: data` cvcpkg recipes (today the FUMPE CT cases,
+# cvcpkg/recipes/fumpe-pat*) to the public `cvc` org on cvcpkg.org.
+#
+# Dispatch only, never on a tag or a push: a data package does not change with a libcvc release,
+# each build downloads its source data (the FUMPE recipes fetch figshare's archives, pinned by
+# sha256), and publishing one needs the owner's OK. dry_run=true (the default) builds and packs
+# without publishing. The archives are not uploaded as a run artifact: the FUMPE ones are patient
+# scans, which stay off GitHub; they reach cvcpkg.org only by the publish step.
+#
+# A data recipe builds once, as any/noarch. Its tools come from cvcpkg, not apt: cvc-cli (`cvc
+# import`) from org cvc and cmake (`cmake -E tar` opens figshare's RAR archives) are installed with
+# their runtime closure into one prefix, which `cvcpkg pack` puts on PATH for the recipe's build.sh.
+# So cvc-cli must already be published at the recipes' floor (cvc-cli >= 4.0.12: publish-cvcpkg.yml
+# publishes it from a v* tag).
+#
+# An existing variant is skipped at publish, not overwritten: to republish a data package, bump its
+# recipe's cvc_revision.
+on:
+  workflow_dispatch:
+    inputs:
+      recipes:
+        description: 'Data recipes under cvcpkg/recipes to build (space-separated).'
+        required: false
+        default: 'fumpe-pat001 fumpe-pat002 fumpe-pat005 fumpe-pat021 fumpe-pat024'
+      dry_run:
+        description: 'Build and pack only; skip the publish.'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+concurrency:
+  group: publish-data-cvcpkg-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CVCPKG_SERVER: https://cvcpkg.org
+  CVCPKG_ORG: cvc
+
+jobs:
+  publish:
+    name: data packages → cvc
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RECIPES: ${{ github.event.inputs.recipes }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install cvcpkg (from cy-pca/cvcpkg master)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          # [publish] brings httpx, which install, pack and publish need to reach the server.
+          pip install 'cvcpkg[publish] @ git+https://github.com/cy-pca/cvcpkg@master'
+          cvcpkg --version
+
+      - name: Check the recipes asked for
+        # Names only, each a `kind: data` recipe in this tree: the input reaches a shell loop below.
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "${RECIPES// /}" ] || { echo "::error::no recipes given"; exit 1; }
+          for r in $RECIPES; do
+            [[ "$r" =~ ^[a-z0-9][a-z0-9.-]*$ ]] || { echo "::error::not a recipe name: $r"; exit 1; }
+            f="cvcpkg/recipes/$r/recipe.yaml"
+            [ -f "$f" ] || { echo "::error::no $f"; exit 1; }
+            grep -qE '^  kind: data$' "$f" || { echo "::error::$r is not a kind: data recipe"; exit 1; }
+          done
+
+      - name: Install the build tools from cvcpkg (cvc-cli, cmake)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/data-tools"
+          # cvc-cli is in org cvc; cmake is public. An --org flag would apply to every unqualified
+          # name, so only cvc-cli is qualified.
+          cvcpkg install cvc/cvc-cli cmake --prefix "$TOOLS"
+          echo "TOOLS=$TOOLS" >> "$GITHUB_ENV"
+          # The cvc that builds the data must have `cvc import` and its --voxels choice, and cmake's
+          # `-E tar` must be there to open the archives.
+          LD_LIBRARY_PATH="$TOOLS/lib" "$TOOLS/bin/cvc" import --help | tee cvc-import-help.txt
+          grep -qF -- "--voxels" cvc-import-help.txt
+          "$TOOLS/bin/cmake" --version
+
+      - name: Build and pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for r in $RECIPES; do
+            echo "::group::$r"
+            # --local: build from this tree's recipe (and its _common/), not the server's copy.
+            cvcpkg pack "cvcpkg/recipes/$r" --prefix "$TOOLS" --local --output-dir dist
+            echo "::endgroup::"
+          done
+          ls -l dist
+          for r in $RECIPES; do
+            n=$(find dist -maxdepth 1 -name "$r-*-any-noarch-*" | wc -l)
+            [ "$n" -eq 1 ] || { echo "::error::expected one any/noarch archive for $r in dist/, found $n"; exit 1; }
+          done
+
+      - name: Publish
+        if: github.event.inputs.dry_run == 'false'
+        shell: bash
+        env:
+          CVCPKG_TOKEN: ${{ secrets.CVCPKG_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "${CVCPKG_TOKEN:-}" ] || { echo "::error::CVCPKG_TOKEN secret is required to publish"; exit 1; }
+          for r in $RECIPES; do
+            cvcpkg publish "$r" --output-dir dist \
+              --server "$CVCPKG_SERVER" --org "$CVCPKG_ORG" --token "$CVCPKG_TOKEN"
+          done

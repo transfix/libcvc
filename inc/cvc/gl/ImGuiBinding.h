@@ -142,6 +142,10 @@ bool Begin(const char *name);
 // Overload with a close button: when p_open != null, ImGui draws an X and clears *p_open on close.
 bool Begin(const char *name, bool *p_open);
 void End();
+// Right after Begin: the window just begun moves when dragged from anywhere in it, not only by its
+// title bar (the default, docs/ARIADNE.md §5.9). A drag over its body is then always the window's,
+// so the body's own drags (an Ariadne text's selection) give way to it. Call it every frame.
+void DragWindowAnywhere();
 void SameLine(double offsetX = 0.0, double spacing = -1.0);
 void Separator();
 void Spacing();
