@@ -18,8 +18,10 @@ posted processes, the `move` control and the owner gate), is on master (transfix
 naming functions; S3d, Ariadne's parallel actions, is on master (#1671); S3b, isolated spawns
 (spawn sets, `spawn-isolated`, movable processes, `pool.kill_owner`'s owner gate, Ariadne's and
 pycvc's spawn sets), is built in `perf/threaded-s3b`, and 4.2's spawn-group row, 4.5's
-`kill_owner`, 4.12's spawn sets and 4.15's `spawn-isolated` describe it as built; S3c (the pool's
-moves and lock holders' moves) is not, nor are Stages 4 and M.
+`kill_owner`, 4.12's spawn sets and 4.15's `spawn-isolated` describe it as built; S3c, moves
+between groups (`pool.move`, `post_move`, forced process moves and lock holders' moves), is built
+in `perf/threaded-s3c`, and 4.12's `exec_pool::move`, 4.13's `CVC_EXEC_FORCE_MOVE`, 4.15's moves
+and 4.19's Stage 3 describe it as built. Stages 4 and M are not.
 Tracked in the
 `state-exec-perf` workstream, as its third track. The first two are the benchmark suite
 (transfix/libcvc#834) and the single-thread optimizations (branches `perf/sched`, `perf/async` and
@@ -2565,9 +2567,10 @@ class exec_pool {
   bool post_control(int pid, control_cmd cmd); // to its group; false: no such pid, a closed group
   void kill_owner(const std::string &owner); // returns once every group applied it
   std::optional<published_process> info(int pid); // its group's last published row
-  // Stage 3 (S3c, not built; S3b closes kill_owner's owner gate, 4.5). This text's
+  // Stage 3 (S3c, built; S3b closes kill_owner's owner gate, 4.5). This text's
   // spawn_isolated is spawn_set::spawn (S3-Q3, below): the pool still owns no group.
-  bool move(int pid, exec_group &to);       // false when the process is not movable
+  bool move(int pid, exec_group &to);       // waits for the verdict; refused inside pool work
+  bool post_move(int pid, exec_group &to, std::function<void(bool)> done = {}); // no wait
 };
 // (A pool's worker pumps are its stats().worker_pumps; no process-wide total is kept.)
 ```
@@ -2584,8 +2587,8 @@ a single manager's homes on two threads (S1-Q1); attached, it is pumped by its a
 only.
 
 **Messaging and control across groups** (built in S2b; 4.5, 4.6; S2-Q8..S2-Q10). `app::exec_pool()`
-builds its pool with the app (`exec_pool(opts, app)`), and the four calls below use that app's
-router and directory; a pool built with no app finds nothing (false, `nullopt`, no kills). Any
+builds its pool with the app (`exec_pool(opts, app)`), and the calls below use that app's router
+and directory; a pool built with no app finds nothing (false, `nullopt`, no kills, no moves). Any
 thread, unless said:
 - `post_message(channel, value)`: `value` on `channel`, a resolved key (no chroot is applied), to
   the key's home, as a host's `async_scheduler::post_message` (it counts against the home's
@@ -2601,6 +2604,11 @@ thread, unless said:
   host body or a callback of the pool (`std::logic_error`). Since S3b it closes the owner's gate
   for its length and waits until no spawn entry or adopt of the owner is in flight, at most 10 s
   without progress (4.5).
+- `move(pid, to)` and `post_move(pid, to, done)` (built in S3c, S3c.1 `core: pool.move and forced
+  process moves`; S3-Q9): `pid` moved to `to`, a group of its spawn set, through S3a's `move`
+  control posted to the group the directory has it in (4.15, "Moving a process between groups").
+  `move` waits for the verdict, getting the source pumped as `kill_owner` does, and is refused
+  inside pool work; `post_move` never waits, from any thread.
 - `info(pid)`: the row its group last published (`published_process`, S2-Q9; td said
   `std::optional<process_info>`, which carries a `value_t`), `nullopt` for a pid not in the
   directory or not published since its creation (its group publishes at its next run loop's end).
@@ -2636,10 +2644,11 @@ class spawn_set {                           // namespace cvc
 - **Made when the host opts in,** with all its groups at once (S3-Q3: a group can't be made inside
   a step, and lazy growth would pack a burst of spawns onto the first group): `groups` `exec_group`s
   named `<owner>.spawn.<i>`, with the owner's tag, `any` affinity, no channel prefix, `island`
-  false (4.6) and `options::spawn_peers`, every group's handle, immutable once all are made (for
-  S3c's forced moves). The set registers under its owner in the app's router
-  (`exec_router::register_spawn_targets`, as a `detail::spawn_targets`, so `exec_router.h` names no
-  core class), which is how the intrinsic finds it. A second set for one owner throws
+  false (4.6) and `options::spawn_peers`, every group's handle, immutable once all are made (the
+  target rule of `pool.move` and the peers of S3c's forced moves, 4.15). The set registers under
+  its owner in the app's router (`exec_router::register_spawn_targets`, as a
+  `detail::spawn_targets`, so `exec_router.h` names no core class), which is how the intrinsic
+  finds it. A second set for one owner throws
   `std::logic_error`, and owner `""` `std::invalid_argument`. The set keeps its owner's gate (4.5).
   The hosts: Ariadne's `ariadne.exec.spawn_groups: k` (below), pycvc's `ExecPool(spawn_groups=k)`
   (below), and a C++ embedder that constructs one ([`docs/APP_API.md`](APP_API.md)).
@@ -3483,10 +3492,29 @@ never placed on a spawn group automatically (D's `auto_spawn` is not taken; Q4).
   lock mode's `auto` alike, so a whole suite runs threaded unchanged (AR-1). Read once per
   process. It does not override a host's `pool_options` (`ExecPool(threads=0)` stays 0).
 - `CVC_EXEC_DETERMINISTIC=1`: deterministic mode (4.4). Read when a pool is built.
-- `CVC_EXEC_FORCE_MOVE=1`: every group is pumped by a different thread on each pump (4.4), a lone
-  isolated Ariadne document's included, fork-join or continuous (`pool_options::force_move` does
-  the same for one pool); in Stage 3, every movable process moves every K pumps. Read when a pool
-  is built, so a test sets it for the pool it builds.
+- `CVC_EXEC_FORCE_MOVE=1` (or `pool_options::force_move`, for one pool; either turns it on). Read
+  when a pool is built, so a test sets it for the pool it builds. It has two halves:
+  - Stage 2's group moves: every group is pumped by a different thread on each pump (4.4), a lone
+    isolated Ariadne document's included, fork-join or continuous (`pool_stats::moves`);
+  - Stage 3's process moves (built in S3c, S3c.1; S3-Q9): every 10th pump of a spawn group whose
+    set has two or more groups (`exec_group::options::spawn_peers`), on any thread and in every
+    mode, threads 0 and deterministic mode included, the thread that pumped it posts the group,
+    right after that pump, a `move` control for pid -1 to its next peer, round robin over its
+    peers in creation order, itself skipped, with the walk's cap at 1 << 16 nodes
+    (`move_order::max_nodes`). At the group's next drain each ready process with a `rebind` is
+    tried, in pid order (`apply_move`, 4.15): it moves on, or a check refuses it and it stays,
+    counted in `moves_refused`. Each control the group took counts in
+    `pool_stats::forced_moves` (`force_process_move` in `exec_pool.cpp`, from `pump_entry` and
+    `pump_attached`); the processes moved and refused count in each group's `move_counters()`. A
+    set of one group, and a group of no set, make none (MV-2), so the half does nothing without a
+    spawn set. A post the group refuses (it is being torn down) or that throws is dropped: losing a
+    forced move changes no result.
+
+  Forced moves leave every suite's results and step counts unchanged (S3c's exit, 7): a move adds
+  no step to the moved process and applies at the source's drain, between steps. The CTest legs
+  `*_force_move` run the groups, router and Ariadne runtime suites under it, the groups suite less
+  `Groups.GR09_SmallFramesWakeNoHelper`, which fails under the group half alone
+  ([`docs/TESTING.md`](TESTING.md)).
 - `CVC_EXEC_VERIFY=1`: in Stage 1, the pump owner's check in the schedulers' public mutators in a
   release build (4.1; debug builds always check). Read as each scheduler is made. In Stage 3 the
   isolation walk of a movable child at its creation (S3a) and the verify pump hook's walks (S3b),
@@ -3658,7 +3686,7 @@ arguments raise, and `script`, `name` and `priority` are read as `spawn`'s.
   resolution"). The library default's children over its own base are movable. Ariadne's and
   pycvc's spawn contexts never set it in Stage 3 (S3-Q5): their providers and natives capture a
   host, a group or the `Exec`, so their children run isolated in spawn groups but are not movable
-  there. Nothing in the tree moves a process yet (the pool's moves are S3c's).
+  there. `pool.move`, `post_move` and forced moves move them (below, built in S3c).
 - **Messaging.** Spawn groups register no prefix and are not islands (4.6), so a child's key that
   no prefix covers goes to group 0. A child resolves its channels under its parent's chroot, and
   **its keys reach its parent only when the parent's group homes the parent's chroot** (a prefix
@@ -3690,23 +3718,58 @@ arguments raise, and `script`, `name` and `priority` are read as `spawn`'s.
   walks each movable child every 1000th pump of its group (4.3).
 
 **Moving a process between groups** (Stage 3; the move core is built in S3a, transfix/libcvc#1679,
-S3-Q6, S3-Q7, S3-Q10; its rules are the comment above `class async_scheduler` in
-`async_scheduler.h`). The source detaches a live process and posts it to the target, which adopts
-it with its pid. Nothing in the tree posts a move yet:
-- `exec_pool::move(pid, group)`, its `post_move` and forced process moves (`CVC_EXEC_FORCE_MOVE`)
-  come in S3c, with the target in the process's spawn set (S3-Q9).
+S3-Q6, S3-Q7, S3-Q10, its rules the comment above `class async_scheduler` in `async_scheduler.h`;
+the pool's moves and holders' moves are built in S3c, S3-Q8, S3-Q9). The source detaches a live
+process and posts it to the target, which adopts it with its pid. What moves one:
+- **`exec_pool::move(pid, to)`** (S3c.1 `core: pool.move and forced process moves`; `exec_pool.h`
+  has the contract). It posts S3a's `move` control for `pid` (below: `to`, its handle, the walk's
+  default cap) to the group the app's directory has `pid` in, through that group's handle, and
+  waits for the control's `done`. It returns true once the adopt is posted to `to` (`to` may have
+  applied it already, or killed it there: its owner's gate closing), false when nothing moved:
+  - false, nothing posted: the pool has no app; the directory has no group for `pid`, or has it in
+    group 0 (`move_source`); or **the target rule** refuses (`target_rule`, S3-Q9): `to` must be a
+    group of the source's spawn set, its handle among the source's
+    `exec_group::options::spawn_peers` (read under the source's handle), other than the source, so
+    the process's owner, its key homes and its teardown stay the set's;
+  - false after the post: the source refused the move (`can_move`'s refusals, the walk, the target
+    closed; counted in the source's `move_counters().moves_refused`, the process left as it was),
+    or the source was torn down first (its destructor's `done(false)`);
+  - `std::logic_error`, refused before anything is posted, from inside a pump, a host body or a
+    callback of the pool (`in_pool_work`, as `kill_owner` is refused, 4.5), or from inside the
+    source's own pump (`inside_its_pump`: it would wait for the pump it is in).
+
+  While it waits it gets the source pumped as `kill_owner` does (`drain_here`, which the two
+  share): an unattached source (a fork-join or frame group no `pump_all` holds) is drained here when
+  its token is free, one attached to this thread (or held by it) under `with_group`, and one
+  attached to another thread is waited for, this thread servicing its host queue. Each try also
+  drains the group the directory names for `pid` then, since the control of a pid that moved on
+  meanwhile is forwarded there. So it returns for every drive of a spawn set (frame, listed,
+  attached) and at threads 0 (IS-7; `PoolMove.AMoveReturnsForEachDrive`). The wait is
+  `kill_owner`'s for its commands, with no stall timeout: a source attached to a thread that never
+  pumps or services it again keeps it waiting.
+- **`exec_pool::post_move(pid, to, done)`**: the same control, posted without waiting, from any
+  thread, inside pool work too. True when the source took it; `done` (if set) is then called once
+  with the verdict, on the thread that applies it (the source's drain), or with false from the
+  source's destructor or on the posting thread (`post_control`'s moved-to forwarding to a closed
+  target). False, `done` never called, for what `move` refuses before posting.
+- **Forced moves** (`CVC_EXEC_FORCE_MOVE`, `pool_options::force_move`; 4.13): every 10th pump of a
+  spawn group of a set of two or more, a `move` control for pid -1 to its next peer, round robin,
+  with the walk's cap at 2^16 nodes, counted in `pool_stats::forced_moves`. They never leave a
+  process's set, and a set of one makes none (MV-2).
 - No rebalancer is built, though this section named one (S3-Q9): spawn placement balances at birth,
-  and a rebalancer waits for evidence (`mt.isolated_spawn` with uneven children, recorded).
+  and a rebalancer waits for evidence (`mt.isolated_spawn` with `shape=uneven`, forced moves off
+  and on, recorded: [`docs/STATE_EXEC_BENCH.md`](STATE_EXEC_BENCH.md)).
 - S3b's `spawn-isolated` makes movable processes (the children of a spawn set whose spawn context
   says `spawn_setup::movable`, above); a host that sets `execute_options::rebind` itself makes one
-  too, as the tests do. The tests move them with S3a's `move` control (IS-8, MV-1, SI-5).
-- Lock holders move in S3c (below).
+  too, as the tests do. The move core's tests post S3a's `move` control by hand (AD-1..AD-9, IS-8,
+  MV-1, SI-5); S3c's go through the pool (IS-6, IS-7, MV-2, KO-4, below).
+- Lock holders move too (S3c.3, below); a lock waiter never does.
 
 - **The trigger: the `move` control** (`control_cmd::kind::move`, S3-Q7). Its `move` field, a
   `move_order`, holds the target group `to`, its handle `to_handle` (the post goes through it, so a
   target torn down meanwhile refuses it), `on_adopt(pid, adopted)` (called on the target's thread
   once per moved process: true once adopted, false when the target killed it) and the walk's cap
-  `max_nodes` (2^20; forced moves will pass 2^16). It is posted to the source (`post_control`) and
+  `max_nodes` (2^20; forced moves pass 2^16). It is posted to the source (`post_control`) and
   applied in the source's drain (`apply_move`), where no process is current, no run is open and
   the source's token is held.
   - Pid -1 moves each movable ready process, in pid order.
@@ -3735,8 +3798,9 @@ it with its pid. Nothing in the tree posts a move yet:
   - `fork_family`: another live process here shares its context (`keep_alive`), or, neither having
     one, it forked that process or was forked from it: they share frames (a `spawn` child has a
     context of its own, so it is no family);
-  - `lock_wait`: a lock waiter, a ticket, or a lock expiry pending; `holder`: it holds a lock,
-    while `lock_home::moves_holders()` is false (until S3c);
+  - `lock_wait`: a lock waiter, a ticket, or a lock expiry pending; `holder`: it holds a lock
+    while `lock_home::moves_holders()` is false, as it was until S3c.3. It is true now, so a holder
+    moves (below) and only `lock_wait` refuses a process for its locks;
   - `on_complete`: an `on_complete` callback, which may capture its group;
   - `not_movable`: `process::rebind` is null;
   - `shared_account`: another live process here charges its frame account (a plain `spawn` copies
@@ -3766,7 +3830,8 @@ it with its pid. Nothing in the tree posts a move yet:
      ingress mutexes together (`std::scoped_lock`, since two groups may move processes to each
      other at once: the only place two ingress mutexes nest), then the target's `pub_mu_` and a
      directory shard's mutex, leaves. The lock order is the target's handle lock, the two ingress
-     mutexes, then those leaves (and in S3c the lock manager's); nothing takes them the other way.
+     mutexes, then those leaves (and, since S3c.3, the lock manager's for a holder's rekey); nothing
+     takes them the other way.
      In order:
      - refused unless the target is open, neither routed out (`leave_router`'s step 2d) nor being
        destroyed;
@@ -3774,8 +3839,8 @@ it with its pid. Nothing in the tree posts a move yet:
        commands for the pid, the pid's moved-to entry (below), and the process's row among the
        target's arriving rows, which `published_info` and so `exec_router::info` return until the
        target publishes its own;
-     - a holder's lock record rekeyed to the target's home (S3c; a refusal undoes the two entries
-       above and refuses the post);
+     - a holder's lock record rekeyed to the target's home (S3c.3, `lock_home::rekey_for_move`;
+       below; a refusal undoes the two entries above and refuses the post);
      - then nothing can fail: the target drops the pid from its own moved-to map (a process coming
        back), the source drops its own arriving row for it (a process moving on before the source
        published it), the entry's `under_lock` moves the pid's directory entry to the target
@@ -3801,8 +3866,8 @@ it with its pid. Nothing in the tree posts a move yet:
      `on_end` called), and reaped by the host like any killed process; its directory entry, which
      names the target since the post, goes then. `on_adopt(pid, false)`; `adopt_killed`.
   4. Otherwise `rebind(target group)`, so its context follows it (below); a holder in a priority
-     home re-reads its inherited priority (a `relevel`, dead until S3c); `on_adopt(pid, true)`;
-     `adopted`.
+     home re-reads its inherited priority (a `relevel` applied at once, live since S3c.3);
+     `on_adopt(pid, true)`; `adopted`.
   5. The counter first, then `on_adopt`, then the gate is left, so a closer that sees nothing in
      flight has every outcome reported.
 
@@ -3839,7 +3904,7 @@ it with its pid. Nothing in the tree posts a move yet:
   A spawn refused anywhere has its directory entry erased, its `on_end` given a stand-in ended
   `killed` with the reason, `placed(pid, false)` and `spawn_refused`. An adopt killed out of the
   table has its tracking retracked into the target's registry (whose deleter collects it), its lock
-  mirror cleared (a record rekeyed to the target ended in its `detach_home`, S3c), its status
+  mirror cleared (a record rekeyed to the target ended in its `detach_home`, S3c.3), its status
   `killed` with the reason, its directory entry erased, its `on_end` called, an exit noted,
   `placed(pid, false)` and `adopt_killed`. Each leaves the owner's gate. `post_process` itself (any
   thread) returns false for a target that is not open, and the entry then stays with its poster,
@@ -3922,16 +3987,37 @@ it with its pid. Nothing in the tree posts a move yet:
   copies `parent.sched` unresolved and `group_for` compares scheduler pointers: right while
   Ariadne's children are not movable, and a later stage that makes them movable must copy
   `parent.sched->resolved()` there.
-- **Lock holders** (S3c; S3-Q8). Holders move last, once the protocol's `move` is specified and
-  model-checked ([`docs/STATE_EXEC_LOCKS_PROTOCOL.md`](STATE_EXEC_LOCKS_PROTOCOL.md) 9): the
-  holder's record is rekeyed from the source's lock home to the target's inside the detach's post
-  (`post_adopt`), under both ingress mutexes and then the manager's mutex, while the target is
-  open, so the record is either adopted or ended by the target's `detach_home`; a rekey refused
-  (the target's home no longer attached) refuses the post. A moved process has no waiting
+- **Lock holders** (built in S3c: S3c.2 `locks: the protocol's move, specified and
+  model-checked`, S3c.3 `locks: holders move`; S3-Q8). Holders move last, now that the protocol's
+  `move` is specified and model-checked
+  ([`docs/STATE_EXEC_LOCKS_PROTOCOL.md`](STATE_EXEC_LOCKS_PROTOCOL.md) 4.16 and 9; LT-5's moves
+  configurations, `tools/locks_model` revision 6 and its C++ port), and
+  `lock_home::moves_holders()` is true. The holder's record and holds are rekeyed from the source's
+  lock home to the target's inside the detach's post (`post_adopt`), under both ingress mutexes
+  and then the manager's mutex, while the target is open, so the record is either adopted or ended
+  by the target's `detach_home`, and the source's teardown never sees it (protocol 9.3). The call
+  is `lock_home::rekey_for_move`, a source home action on the source's thread, which runs
+  `lock_table::move` and delivers its hint through the source home's port delivery; a rekey
+  refused (the target's home no longer attached) refuses the post, and the process goes back to the
+  source with its record the source's. That refusal is unreachable while every target is a spawn
+  group, which routes out before its home is detached (4.19). A moved process has no waiting
   request, so a wake or relevel posted to the source for its pid finds nothing to do, and `adopt`
-  re-reads its inherited priority when its group uses a priority policy. S3a writes both calls
-  (`lock_home::rekey_for_move`, a stub, from `post_adopt`, and the relevel in `adopt`), dead while
-  `lock_home::moves_holders()` is false: until S3c, `can_move` refuses a holder.
+  re-reads its inherited priority when its group uses a priority policy. Only a lock waiter (a
+  ticket, or a lock expiry pending) is refused, `lock_wait`. LG-3 (8.11) moves holders under
+  forced moves.
+- **Tests** (S3c.4, S3.md section 4): IS-6 (`Moves.IS06_ForcedMoves`: forced moves on a set of 4;
+  each child's result, steps, pid, inbox order, signal handlers and budgets equal an unmoved run's,
+  each child moved at least once; at threads 4, 0 and deterministic mode, the last two twice,
+  identical), IS-7 (`Moves.IS07_RefusedMovesThroughThePool`: `pool.move` of a parked process, one
+  with a call in flight, one with a watch, one sharing an env, and one to a group outside its set
+  returns false, each unaffected; per drive and at threads 0, under a watchdog), MV-2
+  (`Moves.MV02_ForcedMovesStayInTheSet`) and KO-4's forced half
+  (`Router.KO04_KillOwnerDuringForcedMoves`: `pool.kill_owner` during forced moves returns, and no
+  child is live or made after it). ST-4 (8.8) adds forced moves to its soak. The implementers' own
+  are `PoolMove.*` (`exec_pool_test`: the move and its counters, each refusal, the drives, the
+  done of `post_move`, the round robin) and the `LockTable.S3cMove*` and
+  `LockHomes.S3cRekeyForMoveMovesAHoldersRecord` cases (`state_exec_locks_model_test`). Their cases
+  are required in every sanitizer leg (`SAN_REQUIRED_S3C`).
 
 ### 4.16 Stage 4 in reserve: several threads inside one group
 
@@ -4103,8 +4189,30 @@ section says how they meet the groups.
   group's token, before it kills its processes (4.2), so no post reaches a dying group (4.6).
   `pool.kill_owner`'s acknowledgement covers locks. Cross-group `set-priority` goes through
   `post_control` (Q5). The ready queue weights groups by `best_runnable` (4.4).
-- **Stage 3 (moves).** Holders may move; waiters never do (4.15). The lock manager's `move`
-  operation, which renames a holder's record, is specified and model-checked before it lands.
+- **Stage 3 (moves; built in S3c, S3c.2 and S3c.3; S3-Q8).** Holders move across groups; waiters
+  never do (`check_locks` refuses a waiter, a ticket or a lock expiry pending, `lock_wait`; 4.15).
+  The lock manager's `move` (protocol 4.16, `lock_table::move`), which rekeys a holder's record
+  and every hold of it from `(H1, pid)` to `(H2, pid)`, was specified and model-checked first
+  (protocol 7 and 9: the `moves`, `moves3` and `moves_mut` configurations).
+  - **The rekey is in the post,** not the adopt (protocol 9.6). Inside `post_adopt`, holding the
+    source's and the target's ingress mutexes, the source's home calls `move` under the manager's
+    mutex (`lock_home::rekey_for_move`, on the source's thread; it reads the target home's id and
+    runs none of its actions). The target is open then, neither routed out nor destroying, and a
+    group leaves the router before its scheduler resets its home, so a rekeyed record is ended
+    once, by the target: adopted and ended there, or ended by the target's `detach_home` when the
+    adopt is refused. The source's teardown never sees it (protocol 9.3). `move` refuses a target
+    whose home is no longer attached, and the post is then refused; in that order the open test
+    refuses first, so the manager's refusal is defensive while every target is a spawn group.
+  - **The lock order's new edge:** an ingress mutex, then the manager's mutex. Nothing takes them
+    the other way: no manager operation takes another lock, and notes are delivered outside the
+    manager's mutex (protocol 9.4).
+  - **The priority hint.** `move` recomputes inheritance (only the moved record's own value, which
+    it keeps), and when the target applies priorities it returns one `relevel` note to the target,
+    coalesced on the record's flag, which travels with the record. The source delivers it to the
+    target's port. It is a hint: applied before the adopt it finds no process, after it it reads
+    the current value. A boost is never carried: `adopt` resets the arriving process's
+    `inherited_priority` and, in a priority home, re-reads it from the manager at once (protocol
+    9.2), so a holder moved to a round-robin home shows no stale boost.
 - **Deterministic mode.** Conflicting requests are granted in arrival order; cross-group wakes are
   posts applied in post order; the deadlock victim is the requester that closes the cycle, found
   when it blocks.
@@ -4785,11 +4893,11 @@ or refute it.
 | `mt.cross_group_msg` | 2 | pingpong within one group and across two; fan-out from one dispatcher to k groups; broadcast to waiters in k groups | ns per message, wake latency percentiles |
 | `mt.state_tree` | 1a | `state-get`/`state-set` loops from G (1, 2, 4, 8) groups, a pumping thread each, on disjoint and on shared subtrees, chrooted and not, at depths 1 and 4 | ns per op against G (`extra.ns_per_op`, `extra.group_ns_per_op`) |
 | `mt.groups.async` | 2a | G (8) groups, each one program of `calls` (200) async calls in turn, the kernel spinning 20 us (`kernel=spin`, `background_cpu` once split) or blocking 1 ms (`kernel=sleep`, an I/O call); `pump=fork_join` (`pump_all` rounds and a batch wait, as `ExecPool.run_all`'s) or `continuous` (`pump_host` and `wait_for_work`); as built | `extra.lat_p50_ns` and `lat_p99_ns` (a kernel's end to its process running on), `extra.calls_per_s`, the pool's counters |
-| `mt.groups.move` | 2a, 3 | G (16) groups attached in turn to two pools of `t` workers that differ only in `pool_options::force_move`, in pumps of `steps` (2000) steps, both pools in each rep, twice each, ABBA; as built. Stage 3 adds process moves | `extra.ns_per_move` (the time `force_move` added over the moves it added, `pool_stats::moves`), `extra.moves`, each pool's time, moves and pumps |
+| `mt.groups.move` | 2a, 3 | G (16) groups attached in turn to two pools of `t` workers that differ only in `pool_options::force_move`, in pumps of `steps` (2000) steps, both pools in each rep, twice each, ABBA; as built. S3c added process moves: `heap` (100, 10^4, 10^5) above 0 moves one process of that many heap nodes back and forth between two groups of a spawn set with `pool.move` | `extra.ns_per_move` (the time `force_move` added over the moves it added, `pool_stats::moves`), `extra.moves`, each pool's time, moves and pumps; for process moves `extra.ns_per_process_move`, recorded |
 | `mt.isolated_spawn` | 3 | one parent in a group of its own spawning k (32) `spawn-isolated` fib children into a spawn set of t groups (drive `listed`), each reporting by message to a key the parent's group homes; `spawn=plain` runs the same parent with `spawn`, for the CTest pin; each rep also runs the children's work in one group and over t groups (an `mt.groups`-shaped baseline); as built in S3b | `extra.of_groups` (the speedup over the one-thread run, divided by the baseline's), `extra.threads_seen`, `extra.child_ns`, the children per group, the pool's counters |
 | `sched.single.*` `slice_steps` (built for `sched.slice`) | S | the `sched.single` workloads at `slice_steps` 1, 16, 64, 256, 1024, paired in one binary | ns/step; fairness in the bench's Stage S points |
 | `mt.groups.locks` | 2 | G groups (one per document or `ExecPool` `Exec`) whose processes take `with-lock` on keys under their own prefix, then on one shared `/` key; the same workload without `with-lock` alternated in the same rep | throughput, cross-group handoff latency |
-| `mt.groups.locks.isolated` | 3 | `spawn-isolated` children locking their parent document's keys; disjoint keys, then one hot key | throughput, handoff latency |
+| `mt.groups.locks.isolated` | 3 | `spawn-isolated` children locking their parent document's keys; disjoint keys, then one hot key; as built in S3c | throughput, handoff latency |
 | `prio.groups_weighted` | 2 | 2 busy groups at best priorities 0 and 10 at threads 1; 4 busy groups at 0, 0, 10, 10 on 2 workers | `extra.share_ratio` against the CFS ratio expected for the configuration |
 | `mt.migrate` | M | a program moved between two hosts on loopback, with and without held leases | move latency, rebind round trips |
 
@@ -5246,7 +5354,8 @@ S2b.0-S2b.9, with S2b.0a's amendments).
   write order within a frame nondeterministic (opt-in only).
 
 It ships in four PRs (S3-Q1): S3a, the move core (#1679), and S3d, Ariadne's parallel actions
-(#1671), are on master; S3b follows; S3c, the pool's moves and lock holders' moves, is not built.
+(#1671), are on master; S3b follows; S3c, the pool's moves and lock holders' moves, is built in
+`perf/threaded-s3c`.
 
 **S3b: isolated spawns** (built in `perf/threaded-s3b`; S3.md section 2's S3b.0-S3b.9, with the
 lead's S3b.0a-S3b.0e).
@@ -5515,8 +5624,8 @@ its quick suite in CTest (`state_exec_router_model_test`) and its deep one in `l
 | IS-3 | `(spawn-isolated "fib" ... (list 1 2))` from a parent whose owner has an attached spawn set (S3b: `Groups.IS03_SpawnIsolated`) | runs in a spawn group on another thread than the test's (thread ids); `args` is a copy (the parent's later append and `set-nth` unseen); it reports by message; its ring row says terminated, with its name, owner and parent |
 | IS-4 | `spawn-isolated` with an argument holding a closure, nested in a list and in a dict (`Groups.IS04_AClosureInArgs`) | `RuntimeError` naming the closure and where it is nested; no child; no pid drawn; no directory entry; the set's groups spawned and refused nothing |
 | IS-5 | 32 isolated children of one owner, threads 8, a set of 8, all alive until the last is placed (`Groups.IS05_ThirtyTwoChildren`) | all 8 groups used; at most 4 children per group (counts); every child in a set group |
-| IS-6 | moving a ready isolated process every 10 pumps (`CVC_EXEC_FORCE_MOVE`) | its results, step count, pid, inbox, signal handlers and budgets equal an unmoved run |
-| IS-7 | a move of a parked process, one with a call in flight, one with a watch, one sharing an env | refused (`move` returns false); the process is unaffected |
+| IS-6 | moving a ready isolated process every 10 pumps (`CVC_EXEC_FORCE_MOVE`; S3c: `Moves.IS06_ForcedMoves`, a set of 4 at threads 4, 0 and deterministic mode) | its results, step count, pid, inbox, signal handlers and budgets equal an unmoved run |
+| IS-7 | a move of a parked process, one with a call in flight, one with a watch, one sharing an env (S3c: `Moves.IS07_RefusedMovesThroughThePool`, through `pool.move`, per drive and at threads 0; also one to a group outside its set) | refused (`move` returns false); the process is unaffected |
 | IS-8 | a movable `spawn-isolated` child (`spawn_flags{movable}`) moved between two set groups, each pumped by a thread of its own, through S3a's `move` control (`Moves.IS08_MovedCallsAreServedByTheTarget`, S3b) | its intrinsic calls, an async call (the per-call host form), `await` of a future made after the move, `with-lock`, `set-priority` and `get-priority` are served by the target group only (thread ids, the resolved scheduler, the kernel calls' owner; TSan) |
 | IS-9 | the isolation walk on a process holding a list another process also holds | refused |
 | IS-10 | the owner's document is torn down with children in 4 spawn groups (`SpawnContext.IS10_TeardownWithChildrenInFourSpawnGroups`, S3b) | `pool.kill_owner` acknowledged; the children gone before the contexts are freed (ASan) |
