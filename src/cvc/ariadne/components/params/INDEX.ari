@@ -350,6 +350,20 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::mol::ses_params's widgets with no window: include it in a window"
     args: { keys: "mol_ses" }
+  - component: mol_surface_panel
+    file: mol_surface_panel.ari
+    unit: mol_surface_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::surface_params as a window"
+    args: { keys: "mol_surface", title: "Molecular surface", id: mol_surface_panel }
+  - component: mol_surface_params
+    file: mol_surface_panel.ari
+    unit: mol_surface_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::surface_params's widgets with no window: include it in a window"
+    args: { keys: "mol_surface" }
   - component: mol_f2d_panel
     file: mol_f2d_panel.ari
     unit: mol_f2d_panel

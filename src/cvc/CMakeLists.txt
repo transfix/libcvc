@@ -193,6 +193,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/mol/groups.h
   ../../inc/cvc/mol/molecule.h
   ../../inc/cvc/mol/molecule_intrinsics.h
+  ../../inc/cvc/mol/surface.h
   ../../inc/cvc/mol/torsions.h
   ../../inc/cvc/mol/view.h
   ../../inc/cvc/volume/point_classes.h
@@ -396,6 +397,7 @@ set(SOURCE_FILES
   mol/molecule.cpp
   mol/molecule_intrinsics.cpp
   mol/ses.cpp
+  mol/surface.cpp
   mol/torsions.cpp
   mol/view.cpp
   volume/point_classes.cpp
