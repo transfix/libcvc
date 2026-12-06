@@ -1,5 +1,9 @@
 """Bounded exhaustive exploration (0-1 BFS: external events cost 1, home steps and posts cost 0).
 
+Rev 6: 'moves', 'moves3' and 'moves_mut', protocol 9's moves between homes. A move's source part
+is an external event; the target's adopt, like a post, costs nothing. The result has 'coverage',
+the summed STATS counters.
+
 Rev 5b: 'gdestroy', the 'destroy' configuration with a group's teardown (5.7, L4): the close,
 then a kill per process, then the detach, other homes acting and posting in between.
 
@@ -28,7 +32,7 @@ import json
 import sys
 import time
 
-from lockmodel import K, S, X, Violation
+from lockmodel import K, S, X, Violation, STATS
 from world import Config, World
 
 
@@ -133,6 +137,29 @@ CONFIGS = {
                        requests=[((A,), X), ((AB,), X), ((AC,), S), ((B,), X), ((AB, B), X)],
                        kinds=('wait_dl',), kills=(True,), prio_values=(-2, 0, 2), prio_changes=1,
                        req_per_proc=2, mutation={'no-granted-seeds'}),
+    # rev 6 (protocol 9, S3-Q8; LT-5 with moves): one move per process to the other home, the
+    # source's part (the detach, and the post that rekeys a holder's record) and the target's (the
+    # adopt) as two actions; a waiter's move refused; a group teardown with an adopt queued to it
+    # or a move from it in flight; a priority and a round-robin home, so the adopt's reset and
+    # re-read matter
+    'moves': dict(homes=[(1, True), (2, False)], procs=[(1, 1, 'o1', 0), (2, 2, 'o1', 1), (1, 3, 'o2', -2)],
+                  requests=[((A,), X), ((AB,), S), ((AC,), X), ((B,), X)],
+                  kinds=('wait_dl',), kills=(True,), destroy=True, req_per_proc=2, group_teardown=True,
+                  moves=1),
+    # rev 6: 'moves' over three homes of one process each (two priority homes and a round-robin
+    # one), so a holder also moves between two priority homes and every lock meets another home,
+    # with relevel coalescing on (4.3: the flag travels with the rekeyed record)
+    'moves3': dict(homes=[(1, True), (2, False), (3, True)], procs=[(1, 1, 'o1', 0), (2, 2, 'o1', 1), (3, 3, 'o2', -2)],
+                   requests=[((A,), X), ((AB,), S), ((AC,), X), ((B,), X)],
+                   kinds=('wait_dl',), kills=(True,), destroy=True, req_per_proc=2, group_teardown=True,
+                   moves=1, coalesce=True),
+    # 'moves' with the record rekeyed in the adopt (protocol 9's earlier sketch): must report I3
+    # (a source torn down with the move in flight ends the record: the moved holder's locks lost)
+    # and I10 (a target torn down with the adopt queued leaves the record: its locks leaked)
+    'moves_mut': dict(homes=[(1, True), (2, False)], procs=[(1, 1, 'o1', 0), (2, 2, 'o1', 1), (1, 3, 'o2', -2)],
+                      requests=[((A,), X), ((AB,), S), ((AC,), X), ((B,), X)],
+                      kinds=('wait_dl',), kills=(True,), destroy=True, req_per_proc=2, group_teardown=True,
+                      moves=1, mutation={'rekey-at-adopt'}),
     # three homes, one process each
     'three': dict(homes=[(1, True), (2, True), (3, False)], procs=[(1, 1, 'o1', 0), (2, 2, 'o1', 1), (3, 3, 'o2', -2)],
                   requests=[((A,), X), ((AB,), S), ((AB,), X), ((AC,), X), ((B,), X), ((AB, B), X)],
@@ -200,7 +227,7 @@ def explore(name, bound, max_states=10 ** 8, drain_at_bound=True, log=None):
             except Violation as v:
                 note(viol, v.name + '(drain)', str(v), trace_of(hk) + [('<drain>',)], cost)
         for a in acts:
-            ext = a[0] not in ('hstep', 'post', 'cachecap')
+            ext = a[0] not in ('hstep', 'post', 'cachecap', 'adopt')
             nc = cost + (1 if ext else 0)
             if nc > bound:
                 continue
@@ -232,7 +259,8 @@ def explore(name, bound, max_states=10 ** 8, drain_at_bound=True, log=None):
             log('%s: %d states, %d transitions, %.0fs' % (name, states, transitions, time.time() - t0))
     res = {'config': name, 'bound': bound, 'states': len(parent), 'expanded': states,
            'transitions': transitions, 'seconds': round(time.time() - t0, 1),
-           'complete': not dq and not deep, 'violations': {}, 'soft': {}}
+           'complete': not dq and not deep, 'violations': {}, 'soft': {},
+           'coverage': dict(sorted(STATS.items()))}     # rev 6: the summed STATS counters
     for n, (d, tr, _) in viol.items():
         res['violations'][n] = {'detail': d, 'trace': render(cfg, tr)}
     for n, (d, tr, _) in soft.items():

@@ -6,9 +6,10 @@ name: state_exec locks (deep)
 #   - the `LocksModelStress` and `LocksStress` suites, which ci.yml's STRESS_REGEX keeps off PRs;
 #   - the Linux record of the `lock.cross_thread` bench scenario (information only, no gate);
 #   - the deep suite of the continuous pool's state-word model (threaded execution's S2a, PL-1);
-#   - the deep suite of the router protocol's model (threaded execution's S2b).
-# It uses a Release Linux build of the lock test targets (and state_exec_bench) only; the model,
-# Python's standard library only, needs no build.
+#   - the deep suite of the router protocol's model (threaded execution's S2b);
+#   - the lock model's moves between homes (protocol 9; threaded execution's S3c.2).
+# It uses a Release Linux build of the lock test targets (and state_exec_bench) only; the models,
+# Python's standard library only, need no build.
 #
 # The runs are split into lanes, one job each, so that no job comes near the hosted runner's
 # 6 hours. The times below were measured serially on the locks work's Windows build box; a hosted
@@ -274,3 +275,69 @@ jobs:
         run: |
           [ -f tools/locks_model/router.py ] || { echo "no router model on this ref"; exit 0; }
           python3 -I tools/locks_model/router.py --suite deep
+
+  # Protocol 9's moves between homes (threaded execution's S3-Q8, S3c.2) in the Python lock model
+  # (tools/locks_model, revision 6), which needs no build: the scenarios and every mutation, then
+  # every state of `moves` at bound 5 (977,000 states, 29 minutes and 790 MB on the locks work's
+  # Windows box, under load), of `moves3` at bound 4 (287,000 states, 12 minutes), and of
+  # `moves_mut` at bound 4 (3 minutes), which must find its two counterexamples, I3 and I10. The
+  # C++ port gets `move` in S3c.3, which adds its moves case (LocksModelStress.HomesMoves) at bounds
+  # 4 and 5 to the homes lanes above. A ref without the moves configurations stops at once.
+  locks-model-moves:
+    name: locks deep / lock model, moves
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The lock model's moves
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd tools/locks_model
+          grep -qF "'moves3'" explore.py 2>/dev/null || { echo "no moves in the lock model on this ref"; exit 0; }
+          failed=0
+          run() { # title command...
+            local title=$1 t0=$SECONDS
+            shift
+            echo "::group::$title"
+            "$@"
+            local st=$?
+            echo "::endgroup::"
+            echo "$title: exit $st, $((SECONDS - t0)) s"
+            echo "| $title | $st | $((SECONDS - t0)) |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$st" -ne 0 ]; then failed=1; echo "::error::$title failed (exit $st)"; fi
+          }
+          # explore CONFIG BOUND [VIOLATION...]: complete, with exactly the violations named (a
+          # mutation's), or none and every moves path the configuration claims reached
+          explore() {
+            local c=$1 b=$2
+            shift 2
+            python3 -I explore.py "$c" "$b" > "$c-$b.json" || return 1
+            python3 -I - "$c-$b.json" "$@" <<'EOF'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          want, got = sorted(sys.argv[2:]), sorted(d['violations'])
+          print('%s, bound %d: %d states, %d transitions, %s s, complete %s, violations %s'
+                % (d['config'], d['bound'], d['states'], d['transitions'], d['seconds'], d['complete'], got))
+          for name, v in sorted(d['violations'].items()):
+              print('  %s: %s' % (name, v['detail']))
+              for line in v['trace']:
+                  print('      ' + line)
+          bad = not d['complete'] or got != want
+          if not want:
+              for k in ('moved_holder', 'move_refused_waiter', 'adopt_reread_boost',
+                        'destroy_with_adopt_queued', 'destroy_with_move_from_it', 'adopt_refused_holder'):
+                  if not d['coverage'].get(k):
+                      print('coverage: %s never happened' % k)
+                      bad = True
+          sys.exit(1 if bad else 0)
+          EOF
+          }
+          echo "| run | exit | seconds |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          run "scenarios and mutations" python3 -I scenarios.py
+          run "moves, bound 5" explore moves 5
+          run "moves3, bound 4" explore moves3 4
+          run "moves_mut, bound 4 (I3 and I10 expected)" explore moves_mut 4 I3 'I3(drain)' I10 'I10(drain)'
+          exit "$failed"
