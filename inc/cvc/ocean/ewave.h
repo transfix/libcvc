@@ -185,12 +185,13 @@
 // under no_flux walls, pending()). A window
 // may be read from several threads while nothing writes to it.
 //
-// Standard library only, like the rest of cvc::ocean.
+// Standard library and cvc::algo only, like the rest of cvc::ocean.
 
 #ifndef CVC_OCEAN_EWAVE_H
 #define CVC_OCEAN_EWAVE_H
 
 #include <cstdint>
+#include <cvc/algo/rounded.h>
 #include <cvc/ocean/fft.h>
 #include <vector>
 
@@ -335,9 +336,9 @@ public:
   const std::vector<double> &phi() const noexcept { return _phi; }
   // The height at (x, y) in world coordinates, bilinear between the cells; 0 outside the window.
   double at(double x, double y) const;
-  // Cell (i, j)'s position.
-  double x_of(int i) const noexcept { return _p.origin_x + double(i) * _p.dx; }
-  double y_of(int j) const noexcept { return _p.origin_y + double(j) * _p.dx; }
+  // Cell (i, j)'s position, with the same bits in every translation unit (below).
+  double x_of(int i) const noexcept;
+  double y_of(int j) const noexcept;
   // The time stepped so far (s).
   double time() const noexcept { return _time; }
 
@@ -389,6 +390,24 @@ private:
   std::vector<double> _acc, _acc2;      // per cell: folds
   double _time = 0.0;
 };
+
+// Never fused into an FMA, whatever the caller's -ffp-contract or /fp: every caller gets the bits
+// ewave.cpp, built without contraction, gets (cvc/algo/rounded.h).
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma float_control(push)
+#pragma fp_contract(off)
+#endif
+
+inline double ewave::x_of(int i) const noexcept {
+  return _p.origin_x + algo::rounded(double(i) * _p.dx);
+}
+inline double ewave::y_of(int j) const noexcept {
+  return _p.origin_y + algo::rounded(double(j) * _p.dx);
+}
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma float_control(pop)
+#endif
 
 } // namespace ocean
 } // namespace cvc

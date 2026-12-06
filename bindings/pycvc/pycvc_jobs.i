@@ -412,7 +412,7 @@ def tile_grid_contours_job(contours, params=None, **keywords):
 // The molecule jobs (cvc/mol/; pycvc_mol.i wraps the results and their parameters):
 // pycvc.build_view_job(app, m, style="cartoon"), blur_job(app, m, resolution=2.0),
 // blur_with_colors_job(app, m, color_by="chain"), ses_job(app, m, dims=[64, 64, 64]),
-// torsions_job(m) and group_tree_job(m). Each copies the molecule; build_view_job and blur_job keep
+// surface_job(field, isovalue=1.4), torsions_job(m) and group_tree_job(m). Each copies the molecule; build_view_job and blur_job keep
 // the app alive for as long as the job lives.
 %{
 namespace pycvc {
@@ -457,6 +457,16 @@ PYCVC_RESULT_JOB(result_job_molecule_view, cvc::mol::molecule_view)
 PYCVC_RESULT_JOB(result_job_colored_density, cvc::mol::colored_density)
 PYCVC_RESULT_JOB(result_job_residue_torsions, std::vector<cvc::mol::residue_torsions>)
 PYCVC_RESULT_JOB(result_job_group_tree, cvc::mol::group_tree)
+PYCVC_RESULT_JOB(result_job_molecular_surface, cvc::mol::molecular_surface)
+%exception _surface_job {
+  try {
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
 %exception _build_view_job {
   try {
     $action
@@ -526,6 +536,11 @@ std::unique_ptr<cvc::result_job<cvc::volume>> _ses_job(std::shared_ptr<cvc::app>
   return cvc::make_result_job(
       std::make_unique<pycvc::app_stepper<cvc::mol::ses_stepper>>(std::move(app), m, p));
 }
+// pycvc.surface_job(field): cvc::mol::surface as a resumable job (it holds the field's voxels).
+std::unique_ptr<cvc::result_job<cvc::mol::molecular_surface>>
+_surface_job(const cvc::volume &field, const cvc::mol::surface_params &p) {
+  return cvc::mol::surface_job(field, p);
+}
 // pycvc.torsions_job(m): cvc::mol::torsions as a resumable job.
 std::unique_ptr<cvc::result_job<std::vector<cvc::mol::residue_torsions>>>
 torsions_job(const cvc::mol::molecule &m) {
@@ -551,6 +566,11 @@ def blur_job(app, molecule, params=None, **keywords):
 def ses_job(app, molecule, params=None, **keywords):
     """ses as a resumable job: step(budget), progress(), phase(), cancel(), result()."""
     return _ses_job(app, molecule, _params_from(ses_params, params, keywords, "ses_job"))
+
+
+def surface_job(field, params=None, **keywords):
+    """surface as a resumable job: step(budget), progress(), phase(), cancel(), result()."""
+    return _surface_job(field, _params_from(surface_params, params, keywords, "surface_job"))
 
 
 def blur_with_colors_job(app, molecule, params=None, colors=None, **keywords):

@@ -1,0 +1,53 @@
+# mol_surface_panel.ari — GENERATED from cvc::param_table<cvc::mol::surface_params> (inc/cvc/mol/surface.h)
+# by cvc::param_panel_ari (inc/cvc/core/param_panel.h). Do not edit: src/cvc/tests/param_panel_test.cpp
+# fails when it is not current, and writes it again when run with CVC_WRITE_PARAM_PANELS=1.
+#
+# One widget per field, in table order, bound to <keys>.<field>: the keys the table's
+# params_to_state and params_from_state read and seed (docs/PORT_PARAMETERS.md).
+#
+# Units:
+#   mol_surface_panel   a window: args keys, title, id; slots before and after the widgets
+#   mol_surface_params  the widgets alone, to include in a window of your own: args keys
+#
+# Args (every one has a default, so a bare include works):
+#   keys   the key root the fields sit under (default mol_surface)
+#   title  the window's title (default Molecular surface)
+#   id     the instance id: the window's geometry persists under tree.<id> (default mol_surface_panel)
+#
+# Use it:
+#     import: cvc://components/params/mol_surface_panel.ari
+#     windows:
+#       - include: mol_surface_panel
+#         args: { keys: mol_surface }
+#         slots:
+#           after:
+#             - button: Run
+#               on: ...
+
+units:
+  mol_surface_params:
+    args: { keys: "mol_surface" }
+    type: group
+    children:
+      - slider_float: "Isovalue"
+        bind: "{keys}.isovalue"
+        lo: -14
+        hi: 14
+        range: key
+        fmt: "%g"
+        def: 1.4
+        tooltip: "isovalue: the field's value on the surface: an SES field's probe radius (1.4 Å for water), a blur's 1; the table sets no range, so the slider's is a guess"
+      - checkbox: "Mesh"
+        bind: "{keys}.mesh"
+        def: true
+        tooltip: "mesh: extract the isosurface's triangles (a build with isosurfacing); off, only its area and enclosed volume"
+
+  mol_surface_panel:
+    args: { keys: "mol_surface", title: "Molecular surface", id: mol_surface_panel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - slot: before
+      - include: mol_surface_params
+        args: { keys: "{keys}" }
+      - slot: after

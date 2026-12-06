@@ -14214,6 +14214,11 @@ TEST(AriadneRouter, S2b6_AMovedDocumentKeepsReceivingOnItsChannels) {
     SCOPED_TRACE("threads " + std::to_string(threads));
     cvc::app app;
     isolate_documents(app, threads);
+    // The held call waits at the gate until the move, charged to the action as it waits: no caps
+    // to run out meanwhile (under the default 0.1 s, a loaded machine ran it out before the move).
+    cvc::state &root = cvc::state::instance(app);
+    root("ariadne.limits.action_max_steps").value(std::string("0"));
+    root("ariadne.limits.action_max_time").value(std::string("0"));
     const auto gate = std::make_shared<Gate>();
     register_action_intrinsics(
         app,

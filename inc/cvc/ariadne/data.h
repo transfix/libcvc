@@ -245,6 +245,14 @@ public:
   // which is loaded now unless spec.lazy. Returns the store path.
   std::string bind(const std::string &prefix, const DataSpec &spec);
 
+  // §12 a mounted document's directory, which a relative URI its programs load (data-load,
+  // data-generate) resolves against, as its data: block's do: `dir` for the programs whose scope
+  // is `scope` (the mount's absolute sub-prefix) or under it. The Runtime records a mount's as it
+  // opens; "" forgets it. base_of: the directory recorded for `scope` or the innermost scope over
+  // it, "" when none is (the document's own programs: its directory is its host's to say).
+  void set_base(const std::string &scope, std::string dir);
+  std::string base_of(const std::string &scope) const;
+
   // A dataset its owner has already made (a generated_world node's world, as its bundle's files):
   // `also` first (outputs of the owner's own, such as the made world), then `files` decoded as a
   // load of `spec` would decode them, now and on this thread; then <prefix>.data.<spec.name>

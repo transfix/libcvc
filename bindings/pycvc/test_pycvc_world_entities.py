@@ -5,6 +5,8 @@ controller may drive. From Python:
   * spawn() places an external entity and list() shows it, holding still with no intent;
   * set_intent(accel=) drives it ahead, set_intent(steer=) turns it, mode="off" stops it;
   * a force on a nav@1 entity's drive moves it off the path it takes without one;
+  * its policy (policy(), set_policy()'s refusals), its drive while it is kept
+    (set_drive_telemetry, drive_telemetry()) and its rays on the world's grid (rays()), OW7i;
   * set_intent() from another thread, while frames run, is safe, and the last one holds;
   * the refusals: no such entity, a bad mode or weight, a bad force;
   * a dynamic4w entity (every plant runs in a scene world) is listed with its plant and driven.
@@ -17,6 +19,7 @@ import sys
 import tempfile
 import threading
 
+import numpy as np
 import pycvc
 
 if not hasattr(pycvc, "WorldEntities"):
@@ -141,6 +144,33 @@ p, q = by_id(plain, b_plain), by_id(pushed, b)
 check(q["x"] < p["x"] - 0.5,
       f"the force moved it west of the plain run ({p['x']:.1f},{p['y']:.1f} vs "
       f"{q['x']:.1f},{q['y']:.1f})")
+
+# OW7i: a nav@1 entity's policy, its drive and its rays (the C++ test loads a .cvcnav).
+pol = pushed.policy(b)
+check(pol == {"policy": "", "key": ""}, f"the built-in net ({pol})")
+check(pushed.policy(99) is None, "no such entity: None")
+missing = os.path.join(tmp, "no_such_policy.cvcnav")
+check(not pushed.set_policy(b, missing) and pushed.why(), "a policy that is not there: refused")
+check(pushed.policy(b)["policy"] == "", "it keeps the one it had")
+check(not pushed.set_policy(99, "") and "99" in pushed.why(), "no such entity: refused")
+check(pushed.set_policy(b, policy=""), "its fleet's again")
+check(pushed.drive_telemetry() is None, "no drive telemetry until it is kept")
+check(pushed.set_drive_telemetry(True), "kept")
+frames(rt3, 30)
+tel = pushed.drive_telemetry()
+check(tel is not None and list(tel["id"]) == [b], f"one entity's drive ({tel and list(tel['id'])})")
+check(all(k in tel for k in ("alpha", "beta", "gamma", "clearance", "u_goal", "binding")),
+      f"named as nav_sim_world_drive_telemetry's: {sorted(tel)}")
+check(tel["alpha"].shape == (1,) and np.isfinite(tel["clearance"][0]), "(N,) arrays")
+r = pushed.rays()
+check(list(r["id"]) == [b] and r["ranges"].shape == (1, 16) and r["angles"].shape == (16,),
+      f"16 rays by default ({r['ranges'].shape})")
+check(r["range"] == 60.0 and abs(r["angles"][0] + np.pi) < 1e-12, "60 m, from -pi")
+check(bool(np.all((r["ranges"] > 0.0) & (r["ranges"] <= 60.0))), "within the range")
+n = pushed.rays(count=3, range=20.0, fov=np.pi / 2, ids=[b])
+check(n["ranges"].shape == (1, 3) and abs(n["angles"][2] - np.pi / 4) < 1e-12, "a narrow fan")
+check(pushed.rays(ids=[])["ranges"].shape == (0, 16), "none asked for: none")
+raises(lambda: pushed.rays(range=0.0), "a range that is not > 0")
 del plain, pushed, rt2, rt3
 
 # set_intent from another thread while frames run.
