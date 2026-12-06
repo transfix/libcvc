@@ -557,6 +557,16 @@ group_ref async_scheduler::cached_home(const std::string &key) const {
   return home;
 }
 
+// Stage M (MC.6): a family's waiting message restored on a key homed in another group goes there as
+// a send of a copy: in the family's walk it may share lists with a member.
+void async_scheduler::send_routed_copy(group_ref home, const std::string &key, const value_t &msg) {
+  detail::route_entry e;
+  e.what = detail::route_entry::kind::send;
+  e.key = key;
+  e.value = copy_envelope(msg);
+  post_routed(std::move(home), std::move(e));
+}
+
 bool async_scheduler::homed_elsewhere_slow(const std::string &key, group_ref *home) const {
   // The router is on (homed_elsewhere's inline test, RT-1); a '#' key is never routed.
   if (never_routed(key))

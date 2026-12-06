@@ -11,6 +11,7 @@
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/detail/priority.h>
 #include <cvc/state/state_exec/exceptions.h>
+#include <cvc/state/state_exec/intrinsics.h>        // intrinsics_context (MC.7)
 #include <cvc/state/state_exec/scheduler.h>         // max_alloc_bytes_from_state
 #include <cvc/state/state_exec/state_value_codec.h> // snapshot / restore
 #include <cvc/state/state_exec/stdlib.h>
@@ -20,6 +21,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 
 namespace cvc::state_exec {
 
@@ -2052,13 +2054,12 @@ void async_scheduler::set_watch_root(cvc::state *root, boost::shared_ptr<cvc::st
   watch_root_pin_.swap(pin);
 }
 
-int async_scheduler::restore(process_ptr proc) {
-  verify_pump_owner(*this, "async_scheduler::restore");
-  // A stack that holds a lock (a lock_body with its hold, or a lock_enter woken with a grant)
-  // can't be restored: no snapshot makes one, and its hold is no restored process's (protocol
-  // 5.11; LW-12).
-  // The program a running handler interrupted (saved_stack, MC.3) is checked too.
-  for (const std::vector<eval_frame> *stack : {&proc->state.stack, &proc->saved_stack})
+namespace {
+// A stack that holds a lock (a lock_body with its hold, or a lock_enter woken with a grant) can't
+// be restored: no snapshot makes one, and its hold is no restored process's (protocol 5.11; LW-12).
+// The program a running handler interrupted (saved_stack, MC.3) is checked too.
+void refuse_held_locks(const process &proc) {
+  for (const std::vector<eval_frame> *stack : {&proc.state.stack, &proc.saved_stack})
     for (const eval_frame &f : *stack) {
       const bool body = f.phase == eval_phase::lock_body;
       const bool enter = f.phase == eval_phase::lock_enter;
@@ -2068,7 +2069,17 @@ int async_scheduler::restore(process_ptr proc) {
       if (std::holds_alternative<int64_t>(f.extra_vals[slot].v))
         throw std::invalid_argument("restore: the process's stack holds a lock");
     }
-  const int pid = draw_pid(pid_source_, next_pid_);
+}
+} // namespace
+
+int async_scheduler::restore(process_ptr proc) {
+  verify_pump_owner(*this, "async_scheduler::restore");
+  refuse_held_locks(*proc);
+  return restore_at(std::move(proc), draw_pid(pid_source_, next_pid_), false, nullptr).pid;
+}
+
+process &async_scheduler::restore_at(process_ptr proc, int pid, bool ordered,
+                                     intrinsics_context *ctx) {
   proc->pid = pid;
   // Parked again in the wait it was snapshotted in (MC.3), else ready. A receiver's wait gets a
   // count from this scheduler, as every park does: a delivery from another group names its wait by
@@ -2091,34 +2102,41 @@ int async_scheduler::restore(process_ptr proc) {
   // Its watches (MC.4) before it goes in the table: what may throw (the tree's lookups) comes
   // before anything is changed here.
   if (!proc->watch_handlers.empty() && !is_finished(proc->status))
-    pin_restored_watches(*proc);
+    pin_restored_watches(*proc, ctx);
   if (!is_finished(proc->status))
     live_count_.fetch_add(1, std::memory_order_relaxed); // live_processes()
-  const process_ptr &added = procs_.insert(std::move(proc));
+  // A kept pid (restore_family) may be below a live one: it goes in at its place.
+  const process_ptr &added =
+      ordered ? procs_.insert_ordered(std::move(proc), &rr_index_) : procs_.insert(std::move(proc));
   if (router_) // the app's directory, from its creation until its reap (exec_router.h)
     router_->directory().add(pid, route_self_, added->owner);
   if (!added->watch_handlers.empty())
     watch_roots_.invalidate();
   if (parked && added->recv_path)
     park_restored_receiver(*added);
-  return pid;
+  return *added;
 }
 
-void async_scheduler::pin_restored_watches(process &p) {
-  // A watch resolves under its context's root (td 4.8): a chrooted process's root is the node at
-  // its root_path under the tree, made if it is missing and pinned, as the context's chroot does
-  // (one create-or-get: a concurrent delete can't leave it unpinned); an unchrooted one's is the
-  // watch root itself (null: resolved there; with no watch root yet, under the one set later).
+void async_scheduler::pin_restored_watches(process &p, intrinsics_context *ctx) {
+  // A watch resolves under its context's root (td 4.8). Given the context the host built for the
+  // process (MC.7), that root, as state-watch pins it, and the watch is recorded in the context's
+  // registry, so that state-unwatch finds it. Else a chrooted process's root is the node at its
+  // root_path under the tree, made if it is missing and pinned, as the context's chroot does (one
+  // create-or-get: a concurrent delete can't leave it unpinned); an unchrooted one's is the watch
+  // root itself (null: resolved there; with no watch root yet, under the one set later).
   boost::shared_ptr<cvc::state> pin;
   const boost::shared_ptr<cvc::state> under = host_held(watch_root_);
-  // A chrooted process's watches with no tree to find its root in would resolve under whatever
-  // root is set later, outside its chroot: refused, before anything here changes.
-  if (!p.root_path.empty() && !under)
-    throw std::invalid_argument("restore: process " + std::to_string(p.pid) +
-                                " watches under its root " + p.root_path +
-                                ", and this scheduler has no watch root (set_watch_root)");
-  if (!p.root_path.empty())
+  if (ctx && !ctx->root_pins.empty()) {
+    pin = ctx->root_pins.back();
+  } else if (!p.root_path.empty()) {
+    // A chrooted process's watches with no tree to find its root in would resolve under whatever
+    // root is set later, outside its chroot: refused, before anything here changes.
+    if (!under)
+      throw std::invalid_argument("restore: process " + std::to_string(p.pid) +
+                                  " watches under its root " + p.root_path +
+                                  ", and this scheduler has no watch root (set_watch_root)");
     pin = under->sharedChild(under, p.root_path);
+  }
   for (auto &[id, entry] : p.watch_handlers) {
     entry.root = pin;
     // A change made since the snapshot is delivered: the poll reads a watch only after a write
@@ -2132,6 +2150,9 @@ void async_scheduler::pin_restored_watches(process &p) {
         p.pending_watch_events.push_back({id});
       }
   }
+  if (ctx)
+    for (const auto &[id, entry] : p.watch_handlers)
+      ctx->watches[id] = {entry.path, entry.handler, [] {}};
 }
 
 void async_scheduler::park_restored_receiver(process &p) {
@@ -2584,11 +2605,311 @@ bool async_scheduler::snapshot(int pid, cvc::state &node) const {
 }
 
 int async_scheduler::restore(cvc::state &node, environment_ptr natives) {
+  return restore_with(
+      node, [&natives](const process &) { return restore_env{natives, nullptr, nullptr}; });
+}
+
+int async_scheduler::restore_with(cvc::state &node, const restore_env_fn &env_for) {
   verify_pump_owner(*this, "async_scheduler::restore");
   // The decode tracks class scopes in its evaluation context's registry.
-  process_ptr proc = decode_process(node, &evaluator_.context());
-  rebind_natives(*proc, natives);
-  return restore(std::move(proc));
+  std::vector<decoded_scope> scopes;
+  process_ptr proc = decode_process(node, &evaluator_.context(), &scopes);
+  refuse_held_locks(*proc);
+  proc->pid = draw_pid(pid_source_, next_pid_); // what env_for sees is the process as it will be
+  restore_env env = env_for ? env_for(*proc) : restore_env{};
+  rebind_natives(std::span<const process_ptr>(&proc, 1),
+                 std::span<const environment_ptr>(&env.env, 1), scopes);
+  if (env.keep_alive)
+    proc->keep_alive = std::move(env.keep_alive);
+  const int pid = proc->pid;
+  return restore_at(std::move(proc), pid, false, env.context).pid;
+}
+
+namespace {
+// Whether `key` is `root` or under it (the root, a '.', then more): a family's channel key.
+bool key_under(const std::string &key, const std::string &root) {
+  return key.size() >= root.size() && key.compare(0, root.size(), root) == 0 &&
+         (key.size() == root.size() || key[root.size()] == '.');
+}
+bool key_under_any(const std::string &key, std::span<const std::string> roots) {
+  return std::any_of(roots.begin(), roots.end(),
+                     [&](const std::string &root) { return key_under(key, root); });
+}
+} // namespace
+
+family_check async_scheduler::can_snapshot(std::span<const int> pids,
+                                           const family_options &opts) const {
+  family_check out;
+  const auto refuse = [&out](move_refusal why, int pid, const std::string &what) {
+    out.what = why;
+    out.pid = pid;
+    out.message = "snapshot: pid " + std::to_string(pid) + " " + what;
+    return out;
+  };
+  // Between steps only: the walk reads use counts, and a stepping process's temporaries are C++
+  // locals it can't see (heap.h).
+  verify_pump_owner(*this, "async_scheduler::can_snapshot");
+  if (current_pid_ >= 0 || procs_.runner())
+    return refuse(move_refusal::current, current_pid_ >= 0 ? current_pid_ : procs_.runner()->pid,
+                  "is being stepped (a snapshot is taken between steps)");
+  // S3a's single checks, composed for a snapshot (S3-Q7): a copy of the family, between steps.
+  std::vector<const process *> members;
+  std::unordered_set<int> in_family;
+  for (const int pid : pids) {
+    if (!in_family.insert(pid).second)
+      continue; // named twice: one member
+    const process *const p = procs_.find(pid);
+    if (!p)
+      return refuse(move_refusal::unknown, pid, "is not here");
+    if (const move_refusal r = check_not_current(*p); r != move_refusal::none)
+      return refuse(r, pid, r == move_refusal::current ? "is being stepped" : "is to be reaped");
+    if (check_data_work(*p) == move_refusal::data_work) // a script being read is written
+      return refuse(move_refusal::data_work, pid, "has deep-data work in flight");
+    if (check_async_calls(*p) != move_refusal::none)
+      return refuse(move_refusal::async_call, pid, "has an async call in flight");
+    if (check_locks(*p) == move_refusal::lock_wait)
+      return refuse(move_refusal::lock_wait, pid, "waits for a lock");
+    if (detail::lock_home::holds_locks(*p)) // never carried, whatever a move does with one
+      return refuse(move_refusal::holder, pid,
+                    "holds locks: " + detail::lock_home::describe_holds(*p));
+    members.push_back(p);
+  }
+  // The isolation walk, in reach mode (S3-Q2): nothing a member holds may be reached by a process
+  // outside the family. The messages waiting on the family's keys travel with it, so they count
+  // as its own; those on other keys, and the tracked broadcasts' copies, are outsiders' values.
+  std::vector<value_t> own, others;
+  for (const auto &[key, queue] : pending_messages_) {
+    std::vector<value_t> &into = key_under_any(key, opts.key_roots) ? own : others;
+    into.insert(into.end(), queue.begin(), queue.end());
+  }
+  for (const auto &[id, broadcast] : tracked_)
+    others.push_back(broadcast.value);
+  std::vector<const process *> outsiders;
+  outsiders.reserve(procs_.size());
+  for (const auto &[pid, pp] : procs_.all())
+    if (!in_family.count(pid))
+      outsiders.push_back(pp.get());
+  isolation_options walk;
+  walk.how = isolation_options::mode::reach;
+  walk.max_nodes = opts.max_nodes;
+  walk.extra_roots = own;
+  walk.outsiders = outsiders;
+  walk.outsider_values = others;
+  const isolation_report r = check_isolated(members, walk);
+  if (r)
+    return out;
+  out.what = move_refusal::shared;
+  out.pid = r.pid;
+  out.outsider = r.outsider;
+  std::string m = r.message(); // "move: pid 12 shares a list with pid 7 (global_env.acc[3])"
+  if (m.rfind("move: ", 0) == 0)
+    m.replace(0, 4, "snapshot");
+  if (r.what == isolation_report::verdict::shared && r.outsider < 0)
+    m += ", which a message waiting on another key, or a tracked broadcast, holds";
+  out.message = std::move(m);
+  return out;
+}
+
+family_check async_scheduler::snapshot_family(std::span<const int> pids, cvc::state &node,
+                                              const family_options &opts) const {
+  const family_check check = can_snapshot(pids, opts);
+  if (!check.ok())
+    return check;
+  std::vector<const process *> members;
+  std::unordered_set<int> in_family;
+  for (const int pid : pids)
+    if (in_family.insert(pid).second)
+      members.push_back(procs_.find(pid));
+  // Which members shared one context (their natives are bound to it): those with one keep_alive;
+  // a fork family, which keeps its parent's keep_alive (null for a host's) and has its natives in
+  // its global scope's copy; and those that ran with one environment (one global scope, so one set
+  // of natives). Both a fork and a spawn set parent_pid, and a spawn with no spawn context leaves
+  // keep_alive null: a fork child is the one that shares its parent's program (fork copies
+  // root_expr's list; a spawn parses its script), so a spawned child gets its own environment,
+  // not its parent's natives. Each group is named by its first member's index, so a restore
+  // builds its context once, for all of them.
+  const auto same_program = [](const process &a, const process &b) {
+    const auto *x = std::get_if<list_ptr>(&a.state.root_expr.v);
+    const auto *y = std::get_if<list_ptr>(&b.state.root_expr.v);
+    return x && y && *x && *x == *y;
+  };
+  std::vector<std::size_t> contexts(members.size());
+  for (std::size_t i = 0; i < members.size(); ++i)
+    contexts[i] = i;
+  const auto group_of = [&](std::size_t i) {
+    while (contexts[i] != i)
+      i = contexts[i];
+    return i;
+  };
+  for (std::size_t i = 0; i < members.size(); ++i) {
+    for (std::size_t j = 0; j < i; ++j) {
+      const process &a = *members[i], &b = *members[j];
+      const bool forked = (a.parent_pid == b.pid || b.parent_pid == a.pid) && same_program(a, b);
+      const bool shared = (a.keep_alive == b.keep_alive && (a.keep_alive || forked)) ||
+                          (a.state.global_env && a.state.global_env == b.state.global_env);
+      if (!shared)
+        continue;
+      const std::size_t x = group_of(i), y = group_of(j);
+      contexts[std::max(x, y)] = std::min(x, y); // the group keeps its first member's index
+    }
+  }
+  for (std::size_t i = 0; i < members.size(); ++i)
+    contexts[i] = group_of(i);
+  // The family's keys, sorted (a map's order is unspecified: a snapshot of one state is always
+  // written alike), each with its messages oldest first.
+  std::vector<family_messages> pending;
+  for (const auto &[key, queue] : pending_messages_)
+    if (!queue.empty() && key_under_any(key, opts.key_roots))
+      pending.push_back({key, std::vector<value_t>(queue.begin(), queue.end())});
+  std::sort(pending.begin(), pending.end(),
+            [](const family_messages &a, const family_messages &b) { return a.key < b.key; });
+  family_check out = check;
+  try {
+    encode_family(node, members, pending, contexts);
+  } catch (const std::runtime_error &e) { // a value the codec refuses (a closure generator)
+    out.what = move_refusal::unwritable;
+    out.message = e.what();
+    return out;
+  }
+  for (const family_messages &m : pending)
+    out.carried[m.key] = m.messages.size();
+  return out;
+}
+
+family_restored async_scheduler::restore_family(cvc::state &node, const restore_env_fn &env_for,
+                                                family_pids pids) {
+  verify_pump_owner(*this, "async_scheduler::restore_family");
+  family_restored out;
+  const auto refuse = [&out](std::string why) {
+    out.refused = "restore_family: " + std::move(why);
+    out.pid_map.clear(); // nothing restored: no map
+    out.pids.clear();
+    return out;
+  };
+  decoded_family family = decode_family(node, &evaluator_.context());
+  const std::size_t n = family.members.size();
+  // Everything that can refuse comes first, before anything here changes (the pid source moving
+  // past kept pids aside, which is harmless), so a refusal restores nothing.
+  for (const process_ptr &p : family.members)
+    refuse_held_locks(*p);
+  std::vector<int> at(n, -1);
+  if (pids == family_pids::keep) {
+    int top = 0;
+    for (const process_ptr &p : family.members) {
+      if (p->pid <= 0 || p->pid == std::numeric_limits<int>::max())
+        return refuse("pid " + std::to_string(p->pid) + " can't be kept");
+      top = std::max(top, p->pid);
+    }
+    // The pid source draws past the kept pids first (process_table::insert's rule), so no other
+    // group draws one of them from now on; then each is checked against what was drawn before.
+    if (pid_source_) {
+      int cur = pid_source_->load(std::memory_order_relaxed);
+      while (cur <= top &&
+             !pid_source_->compare_exchange_weak(cur, top + 1, std::memory_order_relaxed))
+        ;
+    } else {
+      next_pid_ = std::max(next_pid_, top + 1);
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      const int pid = family.members[i]->pid;
+      if (procs_.find(pid) || std::find(at.begin(), at.end(), pid) != at.end() ||
+          (router_ && router_->directory().find(pid)))
+        return refuse("pid " + std::to_string(pid) + " is taken");
+      at[i] = pid;
+    }
+  }
+  // Each group of members that shared a context gets one environment, built by its host for the
+  // group's first member, which holds the decoded process with its pid here.
+  std::vector<restore_env> envs(n);
+  std::vector<environment_ptr> natives(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    process &p = *family.members[i];
+    const std::size_t g = family.contexts[i] <= i ? family.contexts[i] : i;
+    if (pids == family_pids::remap)
+      at[i] = draw_pid(pid_source_, next_pid_);
+    out.pid_map[p.pid] = at[i];
+    p.pid = at[i];
+    envs[i] = g == i ? (env_for ? env_for(p) : restore_env{}) : envs[g];
+    natives[i] = envs[i].env;
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    // A chrooted member's watches need a tree to find its root in: refused here, not part-way.
+    const process &p = *family.members[i];
+    const intrinsics_context *ctx = envs[i].context;
+    if (!p.watch_handlers.empty() && !is_finished(p.status) && !p.root_path.empty() &&
+        !(ctx && !ctx->root_pins.empty()) && !watch_root_)
+      return refuse("pid " + std::to_string(p.pid) + " watches under its root " + p.root_path +
+                    ", and this scheduler has no watch root (set_watch_root)");
+  }
+  rebind_natives(family.members, natives, family.scopes);
+  // The messages that waited on the family's keys wait here again, before the members come, so a
+  // restored receiver takes the first; a receiver already here takes them as a send would. One
+  // homed in another group goes there as a copy: in the walk it may share lists with a member.
+  for (family_messages &m : family.pending)
+    for (value_t &msg : m.messages) {
+      if (group_ref home; routing_on() && homed_elsewhere_slow(m.key, &home))
+        send_routed_copy(std::move(home), m.key, msg);
+      else
+        deliver_home(m.key, msg, /*uncapped=*/true);
+    }
+  std::unordered_map<int, int> by_old; // the snapshot's pid -> here, for the parent links
+  for (const auto &[from, to] : out.pid_map)
+    by_old.emplace(from, to);
+  for (std::size_t i = 0; i < n; ++i) {
+    process_ptr &p = family.members[i];
+    if (const auto parent = by_old.find(p->parent_pid); parent != by_old.end())
+      p->parent_pid = parent->second; // a link inside the family follows the remap
+    else if (pids == family_pids::remap)
+      p->parent_pid = -1; // one outside it would name whoever has that pid here
+    if (envs[i].keep_alive)
+      p->keep_alive = envs[i].keep_alive; // a group's members share it, as they did
+    process &added = restore_at(std::move(p), at[i], /*ordered=*/true, envs[i].context);
+    if (!is_finished(added.status))
+      procs_.set_frozen(added, true); // restored frozen: the host thaws the family
+    out.pids.push_back(at[i]);
+  }
+  return out;
+}
+
+std::vector<family_messages> async_scheduler::take_pending_messages(
+    std::span<const std::string> key_roots,
+    const std::unordered_map<std::string, std::size_t> &carried) {
+  verify_pump_owner(*this, "async_scheduler::take_pending_messages");
+  std::vector<family_messages> since;
+  for (auto it = pending_messages_.begin(); it != pending_messages_.end();) {
+    if (!key_under_any(it->first, key_roots)) {
+      ++it;
+      continue;
+    }
+    std::deque<value_t> &q = it->second;
+    const auto c = carried.find(it->first);
+    const std::size_t drop = std::min(q.size(), c == carried.end() ? std::size_t{0} : c->second);
+    if (drop < q.size())
+      since.push_back({it->first, std::vector<value_t>(
+                                      q.begin() + static_cast<std::ptrdiff_t>(drop), q.end())});
+    it = pending_messages_.erase(it);
+  }
+  std::sort(since.begin(), since.end(),
+            [](const family_messages &a, const family_messages &b) { return a.key < b.key; });
+  return since;
+}
+
+std::size_t async_scheduler::moved_away(std::span<const int> pids, const std::string &place,
+                                        const std::unordered_map<int, int> &pid_map) {
+  if (!router_)
+    return 0;
+  std::size_t written = 0;
+  for (const int pid : pids) {
+    // Only a pid of this scheduler's (its copy, killed, not yet reaped): another group's entry is
+    // that group's.
+    const std::optional<directory_entry> e = router_->directory().find(pid);
+    if (!e || e->moved || e->group != route_self_)
+      continue;
+    const auto to = pid_map.find(pid);
+    if (router_->directory().move_away(pid, place, to == pid_map.end() ? pid : to->second))
+      ++written;
+  }
+  return written;
 }
 
 int async_scheduler::fork(int pid) {
@@ -2815,6 +3136,15 @@ void async_scheduler::apply_control(int pid, control_cmd &cmd, bool &counted_out
       return;
     }
   }
+  // Stage M (MC.8): a pid whose family moved to another host is the router's forwarder's (the
+  // host's way there), and its done hears what the forwarder answered.
+  // The copy left here (killed, not yet reaped) is not the process either.
+  if (const process *here = router_ && follows_pid(cmd.what) ? procs_.find(pid) : nullptr;
+      router_ && follows_pid(cmd.what) && (!here || is_finished(here->status)))
+    if (const std::optional<directory_entry> e = router_->directory().find(pid); e && e->moved) {
+      settle(router_->forward_moved_away(*e, cmd)); // one that throws: refused by the batch
+      return;
+    }
   bool applied = false;
   try {
     switch (cmd.what) {
@@ -3276,6 +3606,8 @@ std::string to_string(move_refusal r) {
     return "shared";
   case move_refusal::target_closed:
     return "target closed";
+  case move_refusal::unwritable:
+    return "unwritable";
   }
   return "unknown refusal";
 }

@@ -1153,6 +1153,12 @@ add_executable(cvcgl_local_user test/cvcgl_local_user.cpp)
 target_link_libraries(cvcgl_local_user PRIVATE cvcGL)
 add_test(NAME cvcgl_local_user COMMAND cvcgl_local_user)
 
+# OW7g: every world a drawn host draws in a local holon of its own -- the main scene's, a scenes:
+# entry's, a mounted document's -- on the frame's thread and on threads of their own.
+add_executable(cvcgl_scene_holons test/cvcgl_scene_holons.cpp)
+target_link_libraries(cvcgl_scene_holons PRIVATE cvcGL)
+add_test(NAME cvcgl_scene_holons COMMAND cvcgl_scene_holons)
+
 # AriRuntime switching documents (arigl's gallery): each load clears the last one's scene.
 add_executable(cvcgl_ari_switch test/cvcgl_ari_switch.cpp)
 target_link_libraries(cvcgl_ari_switch PRIVATE cvcGL)
@@ -2078,7 +2084,7 @@ endif()
 # (CMake/CvcHostStack.cmake). Names not built here are skipped.
 include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden cvcgl_ariadne_views
-                        cvcgl_local_user
+                        cvcgl_local_user cvcgl_scene_holons
                         cvcgl_shell_remote_golden
                         cvcgl_ariadne_volume_restyle
                         cvcgl_ariadne_view_stacking cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench
