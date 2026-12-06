@@ -2141,7 +2141,7 @@ the rest.
 | OW7f | **Built** (2026-12-04). **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
 | OW7g | **Built** (2026-12-05). **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
 | OW7h | **Built** (2026-12-04). **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
-| OW7i | **In progress** (2026-12-06, in three parts: (a) an entity's policy, drive and rays; (b) collision groups, built; (c) the archetypes' settings). **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
+| OW7i | **In progress** (2026-12-06, in three parts: (a) an entity's policy, drive and rays; (b) collision groups, built; (c) an archetype's navigator settings, built). **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
 | OW7j | **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
 | OW7k | **cars.py's own world retired.** CoPH over entities; `Cars`, `World`'s physics role, the world builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`, `_rasterize`) and its own drawing deleted. `CarsState`, `CarsLog`, the rasters and the panels stay. | M | OW7i, OW7j |
 | ports | **The demos on it** (outside libcvc). GRL-SNAM: vehicle archetypes in live, fleet and scrub; `HostCars` for `Cars`; the torch squad as pose entities; `SimPacer` and the frame-locked ticks gone; traces on the world's. grl-snam-dbg: the convoy in `arisrvx`'s own holon through `WorldEntities`, its comm force as a force. | L | OW7k |
@@ -2304,6 +2304,25 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
 
   Not yet: a document's `start:` entries in groups (the hosts spawn arms; a fleet's own
   `collide:` keeps a fleet's vehicles apart), and changing an entity's group after its spawn.
+
+- **As built (OW7i (c), an archetype's navigator settings; 2026-12-06).** The demos keep one set
+  of navigator settings per vehicle type (coph_cars sets a RoboRacer's arrival radius; the squad
+  asks for sensors per agent, which the native world refuses). The plant and the body were an
+  archetype's already (`plant:`, `vehicle:` and its overrides, each entity's own envelope in its
+  navigator's columns); now its navigator's settings are too.
+  - **`nav:` on an archetype** (`vehicle_nav`): `goal_radius` (m), `rays`, `range` (m), `fov`
+    (degrees) and `sense_every`, each the world's when not given. Its vehicles have navigators of
+    their own (the archetype is a part of the navigator's key, `<plant>[/<fleet>]@<archetype>`,
+    before a collision group's `~<group>`), made with them: the arrival radius, and the sense
+    rays, range, field of view and rate under fog. An entity has arrived (`reached`, its `reach`)
+    by its archetype's radius.
+  - **Tests.** `AriadneWorldVehicles.AnArchetypeHasNavigatorSettingsOfItsOwn`: the block parsed,
+    and refused when wrong; a scout's navigator its own beside the Humvee's on the world's; the
+    scout arrives 12 m from its goal, farther out than the Humvee may.
+
+  Not yet: the settings per entity (a spawn's own, as `Cars`' per-agent overrides would be:
+  each one a navigator of its own), and the drive's other knobs (separation, min_gap) per
+  archetype.
 
 **Open:**
 
