@@ -1061,6 +1061,17 @@ hosted. Without `app_menus:` a document's bar is today's, except that nested app
 Title-matched `contributes: menus:` keeps working. sublevels and nicotina need no change; they
 can bump `min_libcvc` to take `role: app`, `menu:`, `key:` and `ariadne.mounted`.
 
+**As built in SH19a** (ARIADNE.md §5.25): `WindowsMenuPlan::App::parent`, worked out each frame
+by `plan_frame_apps` (the innermost other application whose scope holds its scope), names made
+unique among siblings there; `emit_app_menus` pushes the top-level applications, and `app_menu`
+draws one: `emit_app_bar` (the `role: app` menu's items spliced first, `Widget::app_role`, then the
+bar's other entries), its contributed menus, `push_app_menus` for its children, then under a
+separator `app_commands`, which starts with *Bring to front* (the `front:` event: its open windows
+raised, and the focus when it takes input). A mounted document's bare `quit` event is turned into
+its innermost application's quit in `drain_begin`, and its `(quit)` into `Runtime::quit_mounted`,
+taken in `take_app_requests`. `ariadne.apps.<key>.parent` is mirrored. The rest of this section is
+SH19b and SH19c.
+
 **Later (SH19d, optional).** `app_menus: { in: Apps, front: bar }` adds the front application's
 submenu as one more bar title, marked, and the application with the focus is listed first and
 marked in Apps (4.9's first list).
