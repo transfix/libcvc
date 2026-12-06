@@ -108,10 +108,15 @@ The same file shape serves three uses, and each reads a different part of it.
 - **Run as the document.** Every block in §8 applies.
 - **Imported as a library** (`import:`, §8). Only its `import:`, `units:` and `functions:` are
   read; a reader MUST ignore its other blocks.
-- **Mounted as a fragment** (`load:` or a `mounts:` entry, §4.4). Its widgets and its `init:`,
-  `state:`, `on_tick:`, `requires:`, `needs:`, `import:`, `units:`, `functions:` and `meta:` are
-  read. A reader warns about its `on_key:`, `on_pointer:`, `on_signal:`, `context_menu:` and
-  `args:` and ignores them. Its other blocks are ignored.
+- **Mounted as a fragment** (`load:` or a `mounts:` entry, §4.4). Its widgets and its `meta:`,
+  `requires:`, `needs:`, `import:`, `units:`, `functions:`, `args:`, `data:`, `state:`, `init:`,
+  `on_tick:`, `contributes:` and `shares:` are read, and so are its `prototypes:`, `scene:`,
+  `scenes:` and `assets:` (§8.5) and its `world:` (§8.6). Its `keys:`, `on_key:`, `on_pointer:`
+  and `on_signal:` are read when its mount holds the grant token for them (§8.3); a reader warns
+  about one it does not hold the token for and ignores it. A reader warns about its
+  `context_menu:`, `main_window:`, `front:` and `saved:`, and about a `load:` module's `relay:`
+  (§8.6), and ignores them. A `python:` in a sandboxed mount refuses the mount (§8.6). Its other
+  blocks are ignored.
 
 ### 2.4 Extension keys
 
@@ -263,6 +268,45 @@ is loaded when it opens, as a `load:` fragment is, with its own version gate (§
 `requires:` check (§5.1). An entry that is refused is not mounted; the document goes on. A
 document has at most 256 mounts open, nested at most 32 deep.
 
+A slot's `opening:` says how an entry opens whose document runs as a `file:` or `remote:`
+principal, a sandboxed document (§11.1). It does not apply to an entry that runs as `local` (a
+`cvc://` or `state:` URI, or one of the slot's `catalog:`). In a slot without `opening:`, every
+entry opens as above.
+
+- `open:` is `any` (the default) or `catalog`. `ask:` and `refuse_unsigned:` are flags, off by
+  default. With `bind:`, a state key, the reader reads `open`, `ask` and `refuse_unsigned` under
+  that key each time an entry opens, and uses the block's own fields for the ones the key does not
+  hold. It also reads there the publishers the user trusts: `trusted.<i>.publisher`, `.key` and
+  `.asks`, from 0 up to the first that has neither a publisher nor a key. An `opening:` that is not
+  a map warns and has the defaults; a field with a value of the wrong form, or an unknown field,
+  warns and is ignored.
+- `open: catalog` refuses the entry before any of its document is read.
+- `refuse_unsigned:` refuses the entry, once its document is read and before any of its programs
+  runs, unless its signature is verified, retired or unbound. A signature the reader cannot check
+  refuses it too.
+- **The sheet.** Before any of its programs runs, its `init:` included, the entry is held, with the
+  status `asking`, while it asks for more than the sandbox gives and the user has not answered: a
+  grant token its slot puts to the user (`grants: {ask: […]}`), or a host function its
+  `requires:` names that a sandboxed document may not call and its entry does not grant. With
+  `ask:` on, it is also held until the user has let its URI open, even when it asks for nothing
+  more. While it is held, the reader shows a sheet, in place of the slot's ask: the document's
+  name and description, where it comes from, who signed it and what it asks for, with *Allow*,
+  *Cancel* and, when everything it asks for is optional, *Open without them*. *Allow* allows what
+  it asks for and *Open without them* denies it; either lets its URI open, and the entry opens
+  with those answers. *Cancel* removes the entry; nothing of it has run. A signed document
+  (verified, retired or unbound) in a slot whose `opening:` has `bind:` is also offered *Always
+  trust this publisher*, which answers as *Allow* does and adds a trusted entry: its signing key,
+  its publisher when the signature is verified, and what it was allowed.
+- A document whose verified publisher, or whose verified or unbound signing key, is a trusted
+  entry's, and that asks for nothing beyond that entry's `asks`, opens without the sheet, with what
+  it asks for allowed.
+- **The badge.** While an entry that `opening:` applies to is open, it has a badge: where it comes
+  from, how it is signed, and which application asked to open it, if one did. The reader writes
+  it at the entry's `badge`, and shows it after each of its windows' titles and in its
+  application menu.
+- The answers are kept for the mount id with the URI they let open. A different URI opened at the
+  same id does not get them: they are cleared before it opens.
+
 **URIs.** A reference with `://` names its scheme; anything else is a file path. A relative path
 resolves against the referring file's directory (or, for a document read from a string, the
 working directory). `file` reads regular files only, up to 16 MiB. `cvc://` searches
@@ -284,8 +328,8 @@ stack each level costs.
 A host MAY register a parser for a top-level key the loader does not read itself
 (`register_ari_block`). A registered parser runs at the end of the document's load, on the
 block's value, and may add data and warnings to the load. Registering one of the loader's own
-blocks does nothing. Host blocks are read from the document only, never from a library or a
-fragment.
+blocks does nothing. A registered parser runs on the document's block only, never on a library's
+or a fragment's; a fragment's `relay:`, `world:` and `python:` mean what §8.6 says.
 
 A top-level key that is neither the loader's nor registered is ignored. The schema check warns
 about it, unless the document declares it in `customs:` as a block. A reader SHOULD also warn
@@ -524,8 +568,17 @@ step 2.
 
 The document's command line: `name: type`, or `{type, default, help, required, positional}`. The
 arguments are read-only state: the list at `argv`, each at `args.<name>`. A malformed block
-refuses the load. A fragment's `args:` warns and is ignored; a mount passes values to a fragment
-with its own `args:` key instead (§4.4). **Guide:** §5.6.
+refuses the load.
+
+A fragment's `args:` reads its mount's command line, the mount's `argv` (a `load:`'s `argv:` key,
+a `mounts:` entry's `argv`), as the document's reads the host's. When the fragment has `args:` or
+its mount passes an `argv`, the list and the arguments are published read-only at `argv` and
+`args.<name>` in the mount's scope before the fragment's `init:` runs, and a `link:` hole at
+`argv` or `args`, or under either, is skipped with a warning. A malformed block, or an `argv`
+that does not match it or asks for `--help`, refuses the mount: a `load:` is an empty group, with
+a warning that gives its usage, and a `mounts:` entry is refused. This is not the mount's own
+`args:` key, whose values replace `{name}` tokens in the fragment before it is parsed (§4.4).
+**Guide:** §5.6.
 
 #### `lint:`
 
@@ -586,7 +639,15 @@ MAY grant its functions to the module it mounts; grants carry down through neste
 Datasets in the state tree: `name: URI`, or `{uri | generate, path, as, params, load}`. Each is
 linked at `<prefix>.data.<name>` from a store the host shares between documents. A `uri:` MAY be
 `{arg: <name>}`, taken from the document's arguments. A lazy entry loads when it is first asked
-for. A fragment's `data:` is ignored. **Guide:** §5.17.
+for.
+
+A fragment's `data:` is its own. Its URIs resolve against the fragment's directory, and each entry
+is linked at `data.<name>` in its mount's scope before the fragment's `state:` is written and its
+`init:` runs: a `load:` module's when the mount is first drawn, and again after each reload of the
+document; a `mounts:` entry's as it opens, and again when the entry is reloaded (§5.2). A
+fragment's entry whose `uri:` is `{arg: <name>}` warns and is not loaded, even when the fragment
+has a command line of its own (§8.1, `args:`): only the outermost document's arguments name
+datasets. **Guide:** §5.17.
 
 #### `keys:`
 
@@ -594,8 +655,12 @@ for. A fragment's `data:` is ignored. **Guide:** §5.17.
 
 Rebindable key actions: `id: {label, key, on}`. The keys bound to each action are state, at
 `keys.<id>`, so the user may rebind them; the host adds a Controls window for that. A key-down
-that matches queues the action's `on:` for the next drain (§6). A fragment's `keys:` is ignored.
-**Guide:** §5.3.
+that matches queues the action's `on:` for the next drain (§6).
+
+A fragment's `keys:` is read when its mount holds `delegate.keys` (§11.9); otherwise it warns and
+is ignored. Its keys are at `keys.<id>` in the mount's scope, written before the fragment's
+`init:` runs where they are unset. A key-down that reaches the mount (`on_key:`) and matches queues
+the action's `on:`, which runs in the mount's scope. **Guide:** §5.3.
 
 #### `state:`
 
@@ -653,20 +718,40 @@ drawn; it keeps running across a reload when its scope and program are unchanged
 
 **Schema:** `$defs/program`. **When:** started in start step 7; each key event (§6).
 
-The key resident (§7.5). A fragment's warns and is ignored. **Guide:** §2.3.
+The key resident (§7.5).
+
+A fragment's `on_key:` is read when its mount holds `delegate.keys` (§11.9); otherwise it warns
+and is ignored. It is not a resident: each key event that reaches the mount queues it as an action
+in the mount's scope, with the event as `event`. A key-down reaches the application that has the
+keyboard focus, when no text field outside it has the keyboard and no key binding of the document,
+or of a mount around the application, has the key; its key-up reaches the application it went down
+to. **Guide:** §2.3.
 
 #### `on_pointer:`
 
 **Schema:** `$defs/program`. **When:** started in start step 7; each pointer event (§6).
 
-The pointer resident (§7.5). A fragment's warns and is ignored. **Guide:** §2.3.
+The pointer resident (§7.5).
+
+A fragment's `on_pointer:` is read when its mount holds `delegate.pointer` (§11.9); otherwise it
+warns and is ignored. It is not a resident: each pointer event that reaches the mount queues it as
+an action in the mount's scope, with the event as `event`. An event reaches the application whose
+window the pointer is over, or, over the main view, the application in front (§8.4, `front:`); a
+button's moves and its release reach the application it went down over. **Guide:** §2.3.
 
 #### `on_signal:`
 
 **Schema:** `$defs/program`. **When:** started in start step 7; each signal the host receives.
 
-The signal resident (§7.5). Its presence means the document handles signals itself. A fragment's
-warns and is ignored. **Guide:** §2.3.
+The signal resident (§7.5). Its presence means the document handles signals itself.
+
+A fragment's `on_signal:` is read when its mount holds `delegate.signals` (§11.9); otherwise it
+warns and is ignored. It is not a resident: a signal that reaches the mount queues it as an action
+in the mount's scope, with `event` as §7.5 gives it. A signal reaches mounts only when the document
+has no `on_signal:` of its own (which passes signals on with `app-signal`, §11.7), and only those
+whose token covers it. An interrupt (`SIGINT`, `SIGQUIT`) reaches the application that has the
+keyboard focus alone, and then the host does not apply its default; any other signal reaches every
+open application, and the host still applies its default. **Guide:** §2.3.
 
 #### `tests:`
 
@@ -885,7 +970,10 @@ old path of a component that moved into a collection. A reader ignores it. **Gui
 **Schema:** `$defs/document/properties/python`. **When:** load step 12, by a scripting host.
 
 Python for a scripting host (`arix`, `ariglx`): the code as a string, or a map. A reader with no
-Python host warns that the document runs without it. **Guide:** §9.6.
+Python host warns that the document runs without it. A fragment with `python:` mounted in a
+sandbox (a `file:` or `remote:` principal, §11.1), or mounted by a sandboxed document, refuses the
+mount on every host, before the rest of it is read: a `load:` is an empty group, with a warning,
+and a `mounts:` entry is refused. **Guide:** §9.6.
 
 #### `wasm:`
 
@@ -916,7 +1004,8 @@ is not joined, and the reader warns. **Guide:** §9.8.3.
 **Schema:** `$defs/document/properties/world`. **When:** load step 12, by the world runtime.
 
 The world's rules (vehicles, spawns, …), read by the world runtime; a bare `world:` sets none.
-**Guide:** §9.7.
+A fragment's `world:` is kept, on a host that reads `world:`, as the rules of the fragment's own
+scene (§8.5). **Guide:** §9.7.
 
 ## 9. The scene
 
