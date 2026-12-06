@@ -248,6 +248,22 @@ def test_the_ses():
     assert g.XDim() == 24
 
 
+def test_the_surface():
+    f = pycvc.ses(app, grl, dims=[33, 33, 33])
+    s = pycvc.surface(f, mesh=False)  # TexMol's molecular surface, measured
+    assert s.isovalue == 1.4 and s.area > 1e4 and s.volume > 3e4
+    assert s.mesh.num_triangles() == 0
+    raises(ValueError, pycvc.surface, f, isovalue=float("nan"))
+    job = pycvc.surface_job(f, mesh=False)
+    assert job.run(budget=4096).area == s.area
+    if pycvc.surface_meshing_available():
+        meshed = pycvc.surface(f)
+        assert meshed.mesh.num_triangles() > 1000
+        assert meshed.area == s.area and meshed.volume == s.volume
+    else:
+        raises(RuntimeError, pycvc.surface, f)
+
+
 def test_make_f2d():
     # The goldens' points and TexMol's own files (tools/texmol-goldens), through the app's handlers.
     pqr = pycvc.read_molecule(app, os.path.join(REPO, "examples", "data", "molecules",
