@@ -129,6 +129,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio> // TMP
 #include <cmath>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/scene.h>
@@ -2037,28 +2038,42 @@ void tick_water(cvc::app &app, WaterRT &rt, vtkRenderer *ren) {
     auto *ow = ren ? vtkOpenGLRenderWindow::SafeDownCast(ren->GetRenderWindow()) : nullptr;
     if (!ow || !ow->GetInitialized())
       return;
+    auto TMP_T = std::chrono::steady_clock::now();
+    auto TMP_LAP = [&TMP_T](const char *w) {
+      auto n = std::chrono::steady_clock::now();
+      std::fprintf(stderr, "TMP water ready %s %.3f s\n", w,
+                   std::chrono::duration<double>(n - TMP_T).count());
+      TMP_T = n;
+    };
     refresh_bed(rt);
+    TMP_LAP("bed");
     follow_shore(app, rt);
+    TMP_LAP("shore");
     follow_sea(app, rt); // the sea's first keyframe: its h0 is the cascades'
+    TMP_LAP("sea");
     if (!start_ocean(app, rt, ow)) {
       rt.failed = true; // no float render targets: the far grid's flat blue stays, alone
       rt.cascades.clear();
       rt.fft.reset();
       return;
     }
+    TMP_LAP("ocean");
     // The bodies' waves, with body: (the window needs float targets too).
     if (rt.physics) {
       const ari::WaterQuality q = quality_of(app, rt);
       start_wake(rt, ow, std::max(q.wake_cells, 128), q.wake_substep);
     }
+    TMP_LAP("wake");
     // The persistent foam: the long and middle cascades' turbulence, in one atlas.
     if (rt.cascades.size() >= 2) {
       rt.foam = std::make_unique<OceanFoam>(kFftN, 2);
       if (!rt.foam->init(ow))
         rt.foam.reset();
     }
+    TMP_LAP("foam");
     style_ocean(*near, rt);
     style_ocean(*far, rt);
+    TMP_LAP("style");
     if (!upload_shore(rt, ow, *near, *far)) {
       rt.failed = true;
       rt.cascades.clear();
@@ -2067,7 +2082,9 @@ void tick_water(cvc::app &app, WaterRT &rt, vtkRenderer *ren) {
       rt.wakeSrc.reset();
       return;
     }
+    TMP_LAP("upload_shore");
     sync_sea(rt, ow, *near, *far, sea_time(app, rt)); // its fetch maps and h0 on the GPU
+    TMP_LAP("sync_sea");
     far->setShaderUniform3f("uCenter", 0.0f, 0.0f, 0.0f);
     far->setShaderUniformf("uWaves", 0.0f); // flat: its cells are metres across
     near->setShaderUniformf("uWaves", 1.0f);
@@ -2084,6 +2101,7 @@ void tick_water(cvc::app &app, WaterRT &rt, vtkRenderer *ren) {
       rt.foamBias = find_foam_bias(app, rt);
     }
     rt.foamSig = rt.foamPending = foam_signature(app, rt);
+    TMP_LAP("foam_bias");
     rt.ready = true;
   }
   if (!rt.ready)
@@ -2396,10 +2414,13 @@ std::shared_ptr<GraphicsNode> realize_water(SceneGraph &sg, const ari::SceneNode
   // `body:`: the water's field in the scene's physics world, over the same ground (whose shared
   // height field a regenerated world overwrites in place: the runtime sees its new heights).
   if (n.body.present) {
+    auto TMP_T = std::chrono::steady_clock::now();
     std::shared_ptr<const cvc::height_field> ground = rt->ground;
     rt->physics =
         std::make_unique<cvc::ariadne::WaterRuntime>(app, n, pref, [ground]() { return ground; });
     out.colliders[n.id] = rt->physics->colliders();
+    std::fprintf(stderr, "TMP water runtime %.3f s\n",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - TMP_T).count());
   }
 
   cvc::app *ap = &app;

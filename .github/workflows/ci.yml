@@ -3927,6 +3927,17 @@ jobs:
                run && /^(  \((OpenGL renderer|section [0-9])|  U [0-9.]+ m\/s: the row maxima|Test time|Test (Passed|Failed))/
                /^"cvcgl_wake" end time:/ { run = 0 }' "$log"
 
+      # DIAG (ci/full only): cvcgl_local_user's sections' and the lake's frames' times.
+      - name: cvcgl_local_user timings
+        if: always() && matrix.kind == 'libcvc'
+        shell: bash
+        run: |
+          log=build/Testing/Temporary/LastTest.log
+          [ -f "$log" ] || { echo "no $log"; exit 0; }
+          awk '/^"cvcgl_local_user" start time:/ { run = 1; print "-- attempt " ++n }
+               run && /(^==|^  \(|DIAG|TMP|walked|swam|FAIL|Test time|Test (Passed|Failed))/
+               /^"cvcgl_local_user" end time:/ { run = 0 }' "$log"
+
       # cvcgl_volume_half_float prints the formats VTK asks GL for and the
       # formats GL keeps. Apple's software renderer reports a texture asked for
       # as 16F in the 32F format, and the test skips that one check there: print

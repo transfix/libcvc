@@ -11,7 +11,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <algorithm> // DIAG
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/bind.h> // DIAG
 #include <cvc/ariadne/avatar_sim.h>
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/holon_sync.h> // read_pose
@@ -104,6 +106,37 @@ struct host {
     for (int i = 0; i < n; ++i)
       rt.step(1.0 / 30.0);
   }
+  // DIAG: n frames, timing frame() and render() apart.
+  void split(int n, const char *what) {
+    double f = 0.0, r = 0.0, worst = 0.0;
+    for (int i = 0; i < n; ++i) {
+      auto t = std::chrono::steady_clock::now();
+      rt.frame(1.0 / 30.0);
+      const double a = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+      t = std::chrono::steady_clock::now();
+      rt.render();
+      const double b = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+      f += a;
+      r += b;
+      worst = std::max(worst, a + b);
+    }
+    std::printf("  DIAG %s: %d frames, frame() %.2f s, render() %.2f s, worst %.2f s\n", what, n,
+                f, r, worst);
+  }
+  void stats() {
+    const char *names[] = {"physics_follow", "coast",    "cascades",     "foam",
+                           "swash",          "thresholds", "uniforms",   "spray",
+                           "wake_place",     "wake_sources", "wake_finish", "wake_upload",
+                           "wake_step"};
+    std::printf("  DIAG water.stats (ms):");
+    for (const char *n : names)
+      std::printf(" %s %.1f", n,
+                  ari::read_or<double>(app,
+                                       ari::resolve_bind(rt.prefix(),
+                                                         std::string("water.stats.") + n + "_ms"),
+                                       -1.0));
+    std::printf("\n");
+  }
 };
 
 // The user's feet, as the holon has them.
@@ -190,19 +223,23 @@ static void test_swims(const std::string &doc) {
   host h;
   h.rt.load(doc);
   std::printf("  (loaded: %.2f s)\n", secs_since(t));
+  ari::write<double>(h.app, ari::resolve_bind(h.rt.prefix(), "water.profile"), 2.0); // DIAG
   for (int i = 1; i <= 3; ++i) { // the first frames realize the scene, its water and its user
     t = wall_clock::now();
-    h.frames(1);
+    h.split(1, "first"); // DIAG (was h.frames(1))
     std::printf("  (frame %d: %.2f s)\n", i, secs_since(t));
   }
+  h.split(5, "next five"); // DIAG
+  h.stats();               // DIAG
   const gla::local_user *u = h.rt.local_walker();
   chk(u != nullptr, "the lake's world has a user");
   if (!u)
     return;
   ari::world_worker &w = const_cast<ari::world_worker &>(u->worker());
   t = wall_clock::now();
-  h.frames(30);
+  h.split(25, "settling"); // DIAG (was h.frames(30), five of them above)
   std::printf("  (30 frames: %.2f s)\n", secs_since(t));
+  h.stats(); // DIAG
   ari::avatar_motion m = ari::avatar_motion::walking;
   chk(w.local_holon().motion(u->pid(), m) && m == ari::avatar_motion::swimming,
       "spawned in the hollow under the water: swimming");
