@@ -127,6 +127,7 @@ public:
         put(d, "name", PyUnicode_FromString(e.spec.name.c_str()));
         put(d, "archetype", PyUnicode_FromString(e.spec.archetype.c_str()));
         put(d, "team", PyLong_FromLong(e.spec.team));
+        put(d, "collision_group", PyLong_FromUnsignedLong(e.spec.collision_group));
         put(d, "controller", PyUnicode_FromString(e.spec.controller.c_str()));
         put(d, "plant", PyUnicode_FromString(e.plant.c_str()));
         put(d, "placed", PyBool_FromLong(e.placed ? 1 : 0));
@@ -185,9 +186,12 @@ public:
   }
   // A spawn (entity_spec): its id, or 0 when it was refused (why() says why). `at` is None (a
   // spawn point, else a free point) or (x, y) / (x, y, yaw_degrees) in world metres.
+  // `collision_group` (OW7i): 0 none; entities in two different groups neither touch nor steer
+  // around each other (training arms in one world), and all meet the world and those in none.
   unsigned long long spawn(const std::string &archetype, const std::string &name = "",
                            const std::string &controller = "", int team = 0,
-                           PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0) {
+                           PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0,
+                           unsigned long collision_group = 0) {
     const auto held = hold();
     why_.clear();
     cvc::ariadne::WorldVehicles *v = vehicles();
@@ -202,6 +206,10 @@ public:
     s.team = team;
     s.mass = mass;
     s.max_speed = max_speed;
+    if (collision_group > 0xFFFFFFFEul)
+      throw std::invalid_argument("pycvc.WorldEntities.spawn: collision_group must be below "
+                                  "4294967295");
+    s.collision_group = static_cast<std::uint32_t>(collision_group);
     if (at && at != Py_None) {
       PyObject *seq = PySequence_Fast(at, "pycvc.WorldEntities.spawn: at must be (x, y[, yaw])");
       if (!seq)
@@ -715,7 +723,8 @@ public:
   PyObject *list() const;
   unsigned long long spawn(const std::string &archetype, const std::string &name = "",
                            const std::string &controller = "", int team = 0,
-                           PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0);
+                           PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0,
+                           unsigned long collision_group = 0);
   std::string why() const;
   bool despawn(unsigned long long id);
   bool set_intent(unsigned long long id, PyObject *steer = nullptr, PyObject *accel = nullptr,
