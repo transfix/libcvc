@@ -1073,9 +1073,9 @@ TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
   EXPECT_TRUE(key("boxed", "ran").empty());
   ASSERT_TRUE(process("boxed"));
   ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
-  // Its init: runs in its process, and its process does not yet send a program's writes before its
-  // end (SH17c-3): what it wrote may reach the shell's copy a frame or more after it opens.
-  EXPECT_TRUE(pump_until([&] { return key("boxed", "ran") == "1"; }, 10000));
+  // Its init: ran in its process, which sends a program's writes before its end, and the shell
+  // applies them before it takes the end that opens it: what init: wrote is here when it opens.
+  EXPECT_EQ(key("boxed", "ran"), "1");
   const auto p = process("boxed");
   ASSERT_TRUE(p);
   EXPECT_EQ(p->state(), ca::SandboxState::running);
