@@ -1255,6 +1255,26 @@ the loader only *captures*. The host wires them:
   capture, Tab and Return included. A group with an `id`, like each of those rows, scopes its
   children's identities as a window does, so every row's Change is its own.
 
+  **A menu item's key** (SH19c, ARIADNE_SHELL.md 4.7): `key: <id>` on an action item names one of
+  its document's `keys:` bindings. The item shows the binding's key as it is now (after a change in
+  Controls too) and, with no `on:` of its own, runs the binding's `on:` when picked. In a mounted
+  application the key itself is live as a module's `keys:` are (§6.3): while that application has
+  the focus and holds `delegate.keys`. A key the document that loads it binds (the shell's Ctrl+Q)
+  or a backend keeps (F10, Shift+F10, Menu, Escape) never reaches it: the item shows it dimmed, in
+  parentheses, and opening the application warns once ("its key 'Ctrl+Q' for 'stop' is the
+  document's that loads it; it never reaches it"). Without `delegate.keys` every key of its shows
+  that way.
+
+  ```yaml
+  keys:
+    new_post: { label: New post, key: Ctrl+N, on: (state-set "ui.cmd" "compose") }
+  menubar:
+    - menu: Posts
+      items:
+        - menu_item: New post
+          key: new_post            # shows Ctrl+N; picking it runs the binding's on:
+  ```
+
   Documents a host loads in turn share its prefix, so a new document's `keys:` defaults replace
   what an earlier document left at the same `keys.<id>`; a reload of the same file keeps the
   keys the user chose. A new document also starts its layout afresh
@@ -4550,6 +4570,12 @@ host's menu bar all show it, and its items write the same state the close button
 state lives in the document's state tree like the geometry (§11.4): it holds for the run and
 across a reload, but not across runs.
 
+**Grouped per application** (SH19b, ARIADNE_SHELL.md 4.9): the document's own windows come first,
+then each application's (§5.25) under its name, dimmed, a nested one's after its parent's and by
+its path (`nicotina › tx.wtf`). A repeated mount's instance's windows go under the instance's name
+(they were "tx.wtf: Sign in" before). *Applications* follows, the applications ticked while they
+run, except when `app_menus:` hosts them in a menu (§5.25), which holds the same.
+
 ### 5.10 Forms: `autofocus:` and `password:`
 
 ```yaml
@@ -6385,13 +6411,27 @@ root:
 ```
 
 gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as submenus, then
-*Restart FE Lab* and *Quit FE Lab*.
+under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit FE Lab*.
 
 - **Its name** is the loaded document's `meta.name`, else its mount id (`as:`, or the one the
   loader derives). Two mounts of one document are told apart by their mount ids: "Counter
   (counter)", "Counter (counter_2)". Its notifications are named the same way (§5.24).
 - **Where it goes:** after the outer document's menus, before the Windows menu (§5.9), in tree
-  order, nested mounts included. The menus fold into `≡` with the rest (§5.23).
+  order. The menus fold into `≡` with the rest (§5.23).
+- **Nested applications** (SH19a, ARIADNE_SHELL.md 4.9): an application inside another (a mount
+  in a mounted document, a repeated mount's instances) is drawn inside its parent's menu, after
+  the parent's own entries and before its commands, never as a title of the bar. Quitting the
+  parent takes them with it. `ariadne.apps.<key>.parent` names the parent's key (`""` at the top),
+  and *Windows > Applications* names a nested one by its path (`Lab › Tools`).
+- **Its own menu, `role: app`** (SH19a): a menu of its bar marked `role: app` has its items
+  straight in the application's menu, first, so nicotina's `- menu: nicotina` with `role: app`
+  gives `nicotina ▸ Sign in to another site` rather than `nicotina ▸ nicotina ▸ ...`. A menu titled
+  like its application without the role is an ordinary submenu. Alone, the document draws it as an
+  ordinary menu of its bar.
+- **Quit from inside** (SH19a): a mounted document's `on: quit` and `(quit)` quit its application,
+  the innermost one around the action, as its *Quit* does; the outer document goes on. (Before,
+  they reached the host's quit handler and ended the outer document, the shell included.) A
+  `load:` with no bar is no application, so its `quit` is still the outer document's.
 - **What it holds:** the loaded bar's entries, drawn in the mount's scope and with its functions,
   so its items bind and run as they would in its own bar. A `windows_menu`, `clock` or `bell` entry
   in a loaded bar is ignored: those are the outer document's.
@@ -6421,7 +6461,8 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   worked out each frame in the loader's scope: a state key, or an expression on the read lane
   (`'(string.join (list "Lab" (state-get "lab.n")) " ")'`), with `{i}` the instance under
   `repeat:`. An empty value leaves the name above. A name two applications both come to is told
-  apart by a number: "tx.wtf", "tx.wtf 2". Its notifications go by it too. nicotina's main.ari
+  apart by a number among its siblings: "tx.wtf", "tx.wtf 2"; under different parents both keep
+  "tx.wtf" (SH19a). Its notifications go by it too. nicotina's main.ari
   opens a copy of its client per site and names each by its site:
 
   ```yaml
@@ -6473,10 +6514,58 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   `components/dev/processes.ari` lists them by application (§6.5). With its chroot recorded, an
   action's async calls post their progress under its chroot, as
   [STATE_EXEC_EXCEPTIONS.md](STATE_EXEC_EXCEPTIONS.md) 3.10 says they do.
+- **Where the menus go, `app_menus:`** (SH19b, ARIADNE_SHELL.md 4.9), a top-level key of the
+  outermost document: `bar` (the default, as above), `false` (none; *Windows > Applications* still
+  lists them), or a menu title. With a title the top-level applications are submenus of that menu
+  of the bar, where its `- app_menus` entry stands, else after its items; a bar without that menu
+  gets one after its menus. *Windows > Applications* is then left out. `components/shell.ari` sets
+  `app_menus: Apps`, so its bar reads `Apps  Settings  Help  Windows` (Help is SH19c's):
+
+  ```yaml
+  app_menus: Apps
+  menubar:
+    - menu: Apps
+      items:
+        - menu_item: Launcher...
+          on: ...
+        - app_menu: '(state-get "shell.catalog.{i}.title")'   # its menu while it runs,
+          app: shell.catalog.{i}.id                            # by its mount id;
+          icon: { bind: shell.catalog.{i}.icons }              # otherwise this item
+          repeat: (int (state-get "shell.catalog"))
+          on: (shell-open {i})
+        - app_menus                                            # the rest
+  ```
+
+  An `app_menu:` row places one application by its mount id (`app:`, a key or an expression): while
+  it runs it is that application's menu, titled by the row and drawn with its icon (where the
+  backend draws menu icons: `Backend::begin_menu_with`); otherwise it is an item running its `on:`.
+  `- app_menus` lists the top-level applications no row above it placed.
+- **A `load:`'s `menu:`** (SH19b) shapes its application's menu in its parent's: `submenu` (the
+  default), `inline` (its entries straight in its parent's menu, without its title or commands:
+  for a mount with one instance) or `none` (no menu; its windows are still in the Windows menu).
+- **Terminals** (SH19b): FTXUI draws a submenu of a dropdown as a row, "Title ▸", that opens a
+  popup beside it (Right, Return or a click), its items then the keys' list; Left or Escape closes
+  it. tvision cascades natively (`TSubMenu`).
+- **A menu's title from state** (SH19c): a `menu:` whose title starts with `(` is an expression,
+  computed each frame in its scope, as a menu item's label is; under `repeat:` its `{i}` is filled
+  in first. nicotina's submenu per site:
+  `- menu: '(state-get "slots.{i}.ui.name")'` with `repeat: (int (state-get "slots.n"))`.
+- **`ariadne.mounted`** (SH19c): `1` at a mounted document's own `ariadne.mounted`, written as it
+  opens, before its `init:` runs; `0` at the outermost document's. A document hides what the shell
+  already gives it with it: nicotina's own *Quit*, `visible_when: (= (state-get "ariadne.mounted")
+  "0")`.
 - `ariadne_runtime_test`'s `ALoadedDocumentsMenubarIsOneMenuOfTheOuterBar`,
   `QuitKeepsALoadedDocumentsStateAndRestartResetsIt`, `TwoMountsOfOneDocumentAreToldApart`,
   `ADocumentWithoutAMenubarShowsItsLoadedDocumentsMenus`,
-  `TheApplicationsAreMirroredUnderTheDocumentsPrefix`, `ProcessRowsSayWhoseTheyAre` and
+  `TheApplicationsAreMirroredUnderTheDocumentsPrefix`, SH19a's `SH19_ANestedApplicationIsDrawnInItsParentsMenu`,
+  `SH19_ApplicationNamesAreUniqueAmongSiblings`, `SH19_ARoleAppMenuIsSplicedIntoItsApplicationsMenu`,
+  `SH19_AMountedApplicationsQuitQuitsItAlone` and `SH19_BringToFrontRaisesItsWindows`, SH19b's
+  `SH19_AppMenusInAMenuHostsTheApplications`, `SH19_AnAppMenuRowPlacesItsApplication`,
+  `SH19_AppMenusMakesItsMenuOrTurnsThemOff`, `SH19_ALoadsMenuShapesItsApplicationsMenu` and
+  `SH19_TheWindowsMenuIsGroupedPerApplication`, `ariadne_ftxui_test`'s
+  `SH19_ASubmenuCascadesBesideItsRow`, ctest `ari_snapshot_shell_bar_{ftxui,tvision}` and
+  `ari_snapshot_apps_demo_bar_{ftxui,tvision}` (the bar lines) and `ari_run_shell_{ftxui,tvision}`
+  (Apps › Counter › Add one in tmux), `ProcessRowsSayWhoseTheyAre` and
   `ProcessesListsByApplicationAndKillsARow`, the loader's `ALoadedDocumentIsNamedByItsMeta`, and
   `ari test src/ari/tests/processes_component.ari` (ctest `ari_processes_component`) check it. `examples/ariadne/documents/apps_demo.ari` loads
   `tray_demo.ari` and `apps/counter.ari` twice.
@@ -7513,6 +7602,20 @@ contributes:
   runs, so a module cannot pass an item off as the parent's. An item runs in the module's scope
   with its functions, never in the parent's. A title the parent has not got, and every title
   without `extend.menubar`, goes in the module's own application menu.
+- **... or by id** (SH19c, ARIADNE_SHELL.md 4.7): a lower-case key (`help`, `settings`: a letter,
+  then letters, digits and `_`) also matches a menu of the parent's bar whose `id:` it is, whatever
+  its title. `components/shell.ari`'s Help and Settings menus have the ids `help` and `settings`.
+  With no home, such a menu goes in the module's own menu titled by the key, capitalised (*Help*).
+  Within a module's part, items sort by `section:` (as text; none first), then `order:` (a
+  number, 0 by default), then as written:
+
+  ```yaml
+  contributes:
+    menus:
+      help:
+        - { menu_item: About FE Lab, on: ..., section: a }
+        - { menu_item: Lab notes, on: ..., section: b, order: 1 }
+  ```
 - **Right-click menus** are matched by id (`context_menu: { id: ... }`, §5.30), with
   `extend.context_menu`, the same way; their items get the menu's `event`.
 - **Alone**, a document adds the same items to its own menus (with no name: they are its own),

@@ -80,6 +80,11 @@ enum class Kind {
   FileDialog,     // §5.32 a file dialog the Runtime shows, modal, while `dialog.show` is true: a
                   // listing within the document's file access (`options` what it takes); the
                   // picked file's handle goes to `bind`, then `on` runs
+  AppMenus,       // ARIADNE_SHELL.md 4.9 (SH19) the applications' menus: placed here in a menu, or,
+                  // outside a menubar, the document's `app_menus:` setting (label its menu's title,
+                  // "" for bar; bdef false: none)
+  AppMenu,        // ... one application by its mount id (`bind`, a key or an expression): while it
+                  // runs its menu, titled by the label; otherwise an item running `on`
 };
 
 // §5.32 what a Kind::MessageDialog or Kind::FileDialog shows, beside its label (a message box's
@@ -445,6 +450,16 @@ struct WidgetNode {
   // bell_always (`notifications: always`) shows it with an empty feed too.
   bool tray_bell = false;
   bool bell_always = false;
+  // Kind::Menu: `role: app` (ARIADNE_SHELL.md 4.9, SH19). In a mounted application's bar, its
+  // items go straight into the application's menu rather than under a submenu of its own; alone
+  // it is an ordinary menu.
+  bool app_role = false;
+  // Kind::MenuItemAction (ARIADNE_SHELL.md 4.7, SH19c): `key:`, the id of one of its document's
+  // keys: bindings, whose key it shows (and whose on: it runs when it has none of its own); and in
+  // a contributed menu `section:` and `order:`, which sort it among its application's items.
+  std::string key_action;
+  std::string menu_group;
+  double menu_order = 0.0;
   // Kind::Menubar: when its menus fold into one ≡ menu (§5.23): "auto" (or empty) when they and
   // the tray do not fit across the bar, "never", or "always".
   std::string collapse;
@@ -707,6 +722,10 @@ struct WidgetNode {
   // key, or an expression on the read lane, with `{i}` the instance under `repeat:`. Its value,
   // when not empty, names the application instead (one site's menu by the site's name).
   std::string app_name_bind;
+  // ... and its `menu:` (ARIADNE_SHELL.md 4.9, SH19): how its application's menu shows in its
+  // parent's, "submenu" (the default, ""), "inline" (its entries straight in the parent's menu) or
+  // "none".
+  std::string mount_menu;
 
   // §12 module mount (load:): when non-empty, this widget is a MOUNT POINT — a relative
   // state-path segment (e.g. "includes.stats") appended to the enclosing scope, so its whole
@@ -1014,6 +1033,16 @@ inline Widget menu_action(std::string label, std::string on) {
 // The built-in Windows menu (ARIADNE.md §5.9). In a menubar (or a menu), it is drawn there under
 // `title` ("" = "Windows") instead of at the end of the bar. Anywhere else it only sets the menu
 // up: `on` false turns it off for the whole document, and a `title` renames it.
+// ARIADNE_SHELL.md 4.9 (SH19) `- app_menus` in a menu places the applications' menus there; the
+// document's top-level `app_menus:` is the setting (`title` "" for bar, `on` false for none).
+inline Widget app_menus(std::string title = std::string(), bool on = true) {
+  Widget w;
+  w.kind = Kind::AppMenus;
+  w.label = std::move(title);
+  w.bdef = on;
+  return w;
+}
+
 inline Widget windows_menu(std::string title = std::string(), bool on = true) {
   Widget w;
   w.kind = Kind::WindowsMenu;

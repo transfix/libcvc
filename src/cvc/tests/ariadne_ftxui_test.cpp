@@ -897,9 +897,90 @@ TEST(AriadneFtxui, ANarrowBarFoldsItsMenusIntoOne) {
   EXPECT_TRUE(t.shows("View")) << t.screen;
   int quit = 0;
   t.rt.on("quit", [&] { ++quit; });
-  ASSERT_TRUE(t.click("Quit")) << t.screen;
+  ASSERT_FALSE(t.shows("Quit")) << "a menu in it is a submenu, closed\n" << t.screen;
+  ASSERT_TRUE(t.click("File")) << t.screen;
+  ASSERT_TRUE(t.click("Quit")) << "beside it (ARIADNE_SHELL.md 4.9, SH19)\n" << t.screen;
   t.rt.drain();
   EXPECT_EQ(quit, 1);
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) a submenu of a dropdown is a row of its own; it opens beside the row
+// (Right, Return or a click), its items then the keys' list, and Left or Escape closes it.
+TEST(AriadneFtxui, SH19_ASubmenuCascadesBesideItsRow) {
+  REQUIRE_FTXUI();
+  Term t(group(
+      {menubar({menu("Apps", {menu_action("Launcher", "launch"),
+                              menu("Lab", {menu_action("Remesh", "remesh"),
+                                           menu("Deep", {menu_action("Inner", "inner")})})})})}));
+  int inner = 0;
+  t.rt.on("inner", [&] { ++inner; });
+  t.key("F10");
+  t.draw();
+  ASSERT_TRUE(t.shows("Lab \xE2\x96\xB8")) << t.screen;
+  EXPECT_FALSE(t.shows("Remesh")) << "closed until opened\n" << t.screen;
+  t.key("Down"); // Launcher -> Lab
+  t.draw();
+  t.key("Right");
+  t.draw();
+  int lx = 0, ly = 0, rx = 0, ry = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Lab", lx, ly)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "Remesh", rx, ry)) << t.screen;
+  EXPECT_GT(rx, lx + 3) << "beside its row\n" << t.screen;
+  EXPECT_LE(std::abs(ry - ly), 1) << t.screen;
+  t.key("Down"); // Remesh -> Deep
+  t.draw();
+  t.key("Right");
+  t.draw();
+  ASSERT_TRUE(t.shows("Inner")) << t.screen;
+  t.key("Left");
+  t.draw();
+  EXPECT_FALSE(t.shows("Inner")) << "Left closed it\n" << t.screen;
+  EXPECT_TRUE(t.shows("Remesh")) << t.screen;
+  t.key("Return"); // on Deep: opens it again
+  t.draw();
+  ASSERT_TRUE(t.shows("Inner")) << t.screen;
+  t.key("Return"); // Inner runs, and the menu closes
+  t.draw();
+  t.rt.drain();
+  EXPECT_EQ(inner, 1);
+  EXPECT_FALSE(t.shows("Remesh")) << t.screen;
+  // Escape closes the innermost first, then the menu.
+  t.key("F10");
+  t.draw();
+  ASSERT_TRUE(t.click("Lab")) << t.screen;
+  ASSERT_TRUE(t.shows("Remesh")) << t.screen;
+  t.key("Escape");
+  t.draw();
+  EXPECT_FALSE(t.shows("Remesh")) << t.screen;
+  EXPECT_TRUE(t.shows("Launcher")) << t.screen;
+  t.key("Escape");
+  t.draw();
+  EXPECT_FALSE(t.shows("Launcher")) << t.screen;
+}
+
+// ARIADNE_SHELL.md 4.7 (SH19c) a menu item's key: shows its binding's key after its label, and
+// picking an item with no on: of its own runs the binding's.
+TEST(AriadneFtxui, SH19_AMenuItemShowsItsKey) {
+  REQUIRE_FTXUI();
+  Widget go = menu_action("Go", "");
+  go.key_action = "go";
+  Term t(group({menubar({menu("Run", {go})})}));
+  KeyBinding b;
+  b.id = "go";
+  b.keys = {"Ctrl+G"};
+  b.on = "went";
+  t.rt.set_key_bindings({b});
+  int went = 0;
+  t.rt.on("went", [&] { ++went; });
+  ASSERT_TRUE(t.click("Run")) << t.screen;
+  int gx = 0, gy = 0, kx = 0, ky = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Go", gx, gy)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "Ctrl+G", kx, ky)) << t.screen;
+  EXPECT_EQ(ky, gy) << "on its line\n" << t.screen;
+  EXPECT_GT(kx, gx) << t.screen;
+  ASSERT_TRUE(t.click("Go")) << t.screen;
+  t.rt.drain();
+  EXPECT_EQ(went, 1);
 }
 
 // A document's second bar continues the first on the one row: its menus after the first one's,

@@ -547,6 +547,11 @@ struct ButtonLook {
 struct MenuItemLook {
   std::string icon;
   std::string letter;
+  // ARIADNE_SHELL.md 4.7 (SH19c) its shortcut, as its key: binding has it now ("Ctrl+N"; "" none),
+  // drawn after the label; shadowed: a key the shell or the backend keeps, which never reaches it
+  // (drawn dimmed, or in parentheses).
+  std::string shortcut;
+  bool shortcut_shadowed = false;
 };
 
 // The fullscreen view's area (Backend::begin_fullscreen_view): `shown` false where the backend has
@@ -970,6 +975,12 @@ public:
   virtual bool menu_item_with(const char *label, const MenuItemLook &look) {
     (void)look;
     return menu_item_action(label);
+  }
+  // ARIADNE_SHELL.md 4.9 (SH19) a submenu with an icon, as menu_item_with draws an item's (a
+  // running application's row in the Apps menu); returns open. Default: the label alone.
+  virtual bool begin_menu_with(const char *label, const MenuItemLook &look) {
+    (void)look;
+    return begin_menu(label);
   }
   // How tall, in device pixels, menu_item_with draws an icon: a menu line at the display's scale,
   // the size the runtime picks an application's icon for (choose_icon). 0: it draws none.

@@ -224,6 +224,7 @@ functions: |
           (state-set (str-concat "shell.apps." slug ".e2ee_store") keys)
           (app-open uri slug))))
     (state-set (str-concat "shell.apps." id ".catalog") "1")
+    (state-set (str-concat row "id") id) ; its app_menu: row is its menu from now
     id)
   (defun shell-close (i)
     (set id (shell-find (state-get (str-concat "shell.catalog." (str i) ".uri"))))
@@ -298,6 +299,7 @@ functions: |
         (for i (range 0 (int (shell-num "shell.catalog" 0)))
           (set id (shell-find (state-get (str-concat "shell.catalog." (str i) ".uri"))))
           (set st (if (= id "") "" (shell-text (state-get (str-concat "shell.apps." id ".status")))))
+          (state-set (str-concat "shell.catalog." (str i) ".id") id) ; its app_menu: row's
           (state-set (str-concat "shell.catalog." (str i) ".state")
                      (if (or (= st "refused") (= st "stopped"))
                        (str-concat st ": " (shell-text (state-get (str-concat "shell.apps." id ".error"))))
@@ -314,6 +316,11 @@ on_tick: |
   (shell-status)
   (processes-step "processes")
 
+# ARIADNE_SHELL.md 4.9 (SH19) the applications' menus are submenus of Apps, each with what its
+# document's bar holds, its nested applications, and its commands; the bar keeps Apps, Settings and
+# Windows (a host's own Settings, arigl's, joins the shell's by its title).
+app_menus: Apps
+
 menubar:
   - menu: Apps
     items:
@@ -321,24 +328,46 @@ menubar:
         on: (begin (state-set "tree.launcher.open" 1) (state-set "tree.launcher.raise" "1"))
       - menu_item: Processes...
         on: (begin (state-set "tree.processes.open" 1) (state-set "tree.processes.raise" "1"))
-      - menu_item: Settings...
-        on: (begin (state-set "tree.settings.open" 1) (state-set "tree.settings.raise" "1"))
       - separator
-      # One item per catalog entry, by its icon and its title: picking it opens it (or brings it to
-      # the front when it is open). A backend that draws no pictures in a menu shows the title.
-      - menu_item: '(state-get "shell.catalog.{i}.title")'
+      # One row per catalog entry, by its icon and its title: while it runs, its menu; otherwise
+      # picking it opens it. A backend that draws no pictures in a menu shows the title.
+      - app_menu: '(state-get "shell.catalog.{i}.title")'
+        app: shell.catalog.{i}.id
         icon:
           bind: shell.catalog.{i}.icons
         repeat: (if (is-null (state-get "shell.catalog")) 0 (int (state-get "shell.catalog")))
         on: (shell-open {i})
-      # The applications opened from elsewhere, while they run (ARIADNE_SHELL.md 4.9).
+      # The applications opened from elsewhere, while they run (ARIADNE_SHELL.md 4.9), then any
+      # other this has not placed yet (one opened in the last half second).
       - separator: ""
         visible_when: (> (if (is-null (state-get "shell.others")) 0 (int (state-get "shell.others"))) 0)
-      - menu_item: '(state-get "shell.others.{i}.title")'
+      - app_menu: '(state-get "shell.others.{i}.title")'
+        app: shell.others.{i}.id
         icon:
           bind: shell.others.{i}.icons
         repeat: (if (is-null (state-get "shell.others")) 0 (int (state-get "shell.others")))
         on: (shell-front (state-get "shell.others.{i}.id"))
+      - app_menus
+  - menu: Settings
+    id: settings
+    items:
+      - menu_item: Shell settings...
+        on: (begin (state-set "tree.settings.open" 1) (state-set "tree.settings.raise" "1"))
+  # ARIADNE_SHELL.md 4.7 (SH19c) the applications add to it by its id (contributes: menus: help:),
+  # each under its name.
+  - menu: Help
+    id: help
+    items:
+      - menu_item: Keys...
+        on: (begin (state-set "tree.ariadne_keys.open" 1) (state-set "tree.ariadne_keys.raise" "1"))
+
+# The shell's own keys win over every application's (ARIADNE_SHELL.md 4.7): Ctrl+Q quits the shell
+# from any of them.
+keys:
+  quit:
+    label: Quit the shell
+    key: Ctrl+Q
+    on: quit
 
 windows:
   - window: Launcher
