@@ -979,7 +979,10 @@ old path of a component that moved into a collection. A reader ignores it. **Gui
 **Schema:** `$defs/document/properties/python`. **When:** load step 12, by a scripting host.
 
 Python for a scripting host (`arix`, `ariglx`): the code as a string, or a map. A reader with no
-Python host warns that the document runs without it. **Guide:** §9.6.
+Python host warns that the document runs without it. A fragment that has `python:` and is mounted
+sandboxed, as a `file:` or `remote:` principal or by a sandboxed document (§4.4), refuses the
+mount on every host, right after its version gate (§3) and before the rest of it is read: a
+`load:` warns and is an empty group, and a `mounts:` entry is refused. **Guide:** §9.6.
 
 #### `wasm:`
 
