@@ -1153,6 +1153,14 @@ add_test(NAME cvcgl_room_view COMMAND cvcgl_room_view)
 add_executable(cvcgl_local_user test/cvcgl_local_user.cpp)
 target_link_libraries(cvcgl_local_user PRIVATE cvcGL)
 add_test(NAME cvcgl_local_user COMMAND cvcgl_local_user)
+# The lake section runs a water node for 93 frames: three FFT cascades a frame (19 passes over
+# 1536x256 atlases) and its draw. On macOS CI the renderer is Apple's software one, on the CPU,
+# where that is 1.4-4.5 s a frame: the test took 284 s in Debug, 244 s of it the lake and 27 s of
+# that its first frame (CI run of 2026-12-06), against about 22 s on Linux. Its wake, which nothing
+# enters, renders nothing (EWave's still window); before that the test took 488 s in Release and
+# timed out in Debug. A Debug or PR ctest gives a test 300 s (ci.yml), so like cvcgl_ewave it gets
+# its own budget with headroom, and only a real hang fails.
+set_tests_properties(cvcgl_local_user PROPERTIES TIMEOUT 900)
 
 # OW7g: every world a drawn host draws in a local holon of its own -- the main scene's, a scenes:
 # entry's, a mounted document's -- on the frame's thread and on threads of their own.
