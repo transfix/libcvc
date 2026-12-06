@@ -98,11 +98,14 @@
 #include <cvc/volume/volume_file_io.h>
 #include <cvc/volume/volume_filter.h>
 #include <cvc/volume/volume_ops.h>
+#include <cvc/world/world_spec.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -3448,6 +3451,109 @@ static int cmd_trace(cvc::app &app, int argc, char **argv) {
   return r.matched ? 0 : 1;
 }
 
+// ── terrain: a generated world's identity (docs/roadmap/WORLD_IDENTITY.md) ──
+
+static int cmd_terrain(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc terrain - a generated world's identity: its spec, its id and its digest\n"
+      "(docs/roadmap/WORLD_IDENTITY.md)\n\n"
+      "Operations:\n"
+      "  hash <spec.json>     the spec's id (the SHA-256 of its canonical bytes); --params reads "
+      "a\n"
+      "                       generated_world params JSON (a bundle's generator params) instead\n"
+      "  resolve <id>         the spec of an id or an id prefix (at least 8 characters), from the\n"
+      "                       --registry files\n"
+      "  verify <id|spec>     make the world and print its digest and each layer's; exit 1 when\n"
+      "                       --digest is given and differs\n\n"
+      "  cvc terrain hash world.json\n"
+      "  cvc terrain hash --params params.json --input building_library=buildings.glb\n"
+      "  cvc terrain resolve ad2ab8577294 --registry worlds.jsonl\n"
+      "  cvc terrain verify ad2ab8577294 --registry worlds.jsonl --digest <64 hex>\n");
+  std::string op, what, expect;
+  std::vector<std::string> registries, inputs;
+  bool params = false, canonical = false;
+  desc.add_options()("help,h", "show help")("op", po::value<std::string>(&op)->required(),
+                                            "hash, resolve or verify")(
+      "what", po::value<std::string>(&what)->required(), "a spec file, an id or an id prefix")(
+      "params", po::bool_switch(&params), "hash/verify: the file is generated_world params JSON")(
+      "input", po::value<std::vector<std::string>>(&inputs)->composing(),
+      "NAME=PATH: an input file (building_library, terrain_file); repeatable")(
+      "registry", po::value<std::vector<std::string>>(&registries)->composing(),
+      "a JSON-lines file of specs (repeatable)")("digest", po::value<std::string>(&expect),
+                                                 "verify: the digest the world must have")(
+      "canonical", po::bool_switch(&canonical), "hash: also print the canonical bytes");
+  po::positional_options_description pos;
+  pos.add("op", 1).add("what", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+
+  namespace w = cvc::world;
+  std::map<std::string, std::string> paths; // name -> path
+  for (const std::string &i : inputs) {
+    const std::size_t eq = i.find('=');
+    if (eq == std::string::npos || eq == 0 || eq + 1 == i.size())
+      throw std::invalid_argument("--input is NAME=PATH, not " + i);
+    paths[i.substr(0, eq)] = i.substr(eq + 1);
+  }
+  w::world_registry &reg = w::world_registry_of(app);
+  for (const std::string &r : registries)
+    reg.load_jsonl(r);
+
+  // A spec from a file (a spec, or params plus --input files), else an id from the registry.
+  const auto spec_of_file = [&](const std::string &file) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f)
+      throw std::runtime_error("cannot read " + file);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (!params)
+      return w::world_spec_from_json(text);
+    std::map<std::string, w::world_input> in;
+    for (const auto &[name, path] : paths)
+      in[name] = w::file_input(path);
+    return w::world_spec_of(w::generated_world_params_from_json(text), in);
+  };
+  const auto looks_like_id = [](const std::string &s) {
+    return s.size() >= 8 && s.size() <= 64 &&
+           s.find_first_not_of("0123456789abcdef") == std::string::npos;
+  };
+
+  if (op == "hash") {
+    const w::world_spec s = spec_of_file(what);
+    std::cout << w::world_id(s) << "\n";
+    if (canonical)
+      std::cout << w::world_spec_canonical(s) << "\n";
+    return 0;
+  }
+  if (op == "resolve") {
+    std::cout << w::world_spec_json(w::resolve_world(app, what)) << "\n";
+    return 0;
+  }
+  if (op != "verify")
+    throw std::runtime_error("Unknown terrain operation: " + op + " (use hash, resolve or verify)");
+  const w::world_spec s = looks_like_id(what) && !std::ifstream(what) ? w::resolve_world(app, what)
+                                                                      : spec_of_file(what);
+  const w::world_input_resolver here = [&](const std::string &name, const w::world_input &in) {
+    const auto it = paths.find(name);
+    return it != paths.end() ? it->second : in.uri;
+  };
+  const w::world_digest_result d = w::world_digest(w::generate_world(app, s, here));
+  std::cout << "id      " << w::world_id(s) << "\n";
+  std::cout << "digest  " << d.digest << "\n";
+  for (const auto &[name, digest] : d.layers)
+    std::cout << "  " << name << std::string(name.size() < 10 ? 10 - name.size() : 1, ' ') << digest
+              << "\n";
+  if (!expect.empty() && expect != d.digest) {
+    std::cout << "differs from " << expect << "\n";
+    return 1;
+  }
+  return 0;
+}
+
 // ── mujoco: a MuJoCo robot (cvc::physics::mujoco_robot) on libcvc terrain ──
 
 static int cmd_mujoco(cvc::app &, int argc, char **argv) {
@@ -4623,6 +4729,9 @@ static const command_entry commands[] = {
   // ── Replay ──
   {"trace",          "Replay",          "an input trace: info, or verify by replaying it", cmd_trace},
   {"nav",            "Replay",          "cvc::nav's lab: a run log's Stats, or scrub a training run's checkpoints", cmd_nav},
+
+  // ── Worlds ──
+  {"terrain",        "Worlds",          "a generated world's identity: hash a spec, resolve an id, verify a digest", cmd_terrain},
 
   // ── Network (legacy XMLRPC) ──
 #ifdef USING_XMLRPC

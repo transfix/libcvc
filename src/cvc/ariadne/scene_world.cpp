@@ -427,6 +427,7 @@ struct SceneWorld::impl {
   std::uint64_t telemetry_period = std::numeric_limits<std::uint64_t>::max();
   std::uint64_t telemetry_tick = std::numeric_limits<std::uint64_t>::max();
   double followed_at = std::numeric_limits<double>::quiet_NaN();
+  double published_at = std::numeric_limits<double>::quiet_NaN(); // publish_due's host clock
   // Whether this frame's steps crossed into a new period of the telemetry rate (kSceneTelemetryHz
   // while the key is unset or not a number >= 0; 0: every frame): a period is
   // round(1 / (rate x fixed_dt)) steps, counted from tick 0, so the lines are written at the same
@@ -2221,8 +2222,20 @@ std::uint64_t SceneWorld::publish_due(std::vector<std::string> *warnings) {
   sync(warnings ? warnings : &d.warnings);
   const std::uint64_t n = d.unpublished;
   d.unpublished = 0;
+  // A world whose host's clock held where it was shows the telemetry of where it stopped, written
+  // once, as follow() writes it for a world it steps itself (OW7h): after the steps a holon's
+  // thread ran since the last call, which come to the host's thread a call late.
+  const cvc::world_clock *host = d.clock ? d.clock : d.app ? &d.app->world_clock() : nullptr;
+  const bool held = host && host->t() == d.published_at;
+  d.published_at = host ? host->t() : d.published_at;
   if (n > 0)
     publish_steps();
+  if (held && d.telemetry_tick != d.world->tick()) {
+    if (d.vehicles)
+      d.vehicles->publish(true);
+    d.publish_stats(true);
+    d.telemetry_tick = d.world->tick();
+  }
   return n;
 }
 

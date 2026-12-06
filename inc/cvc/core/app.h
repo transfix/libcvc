@@ -657,9 +657,11 @@ public:
   // the app. Two apps never share one (VOLROVER-LIBRARY-PORTS-ROADMAP.md 1.3). T names its slot
   // with `static constexpr const char *app_slot`, a string unique to it: a string, not a
   // type_info, so it matches across shared libraries. T is default-constructible and does its own
-  // locking. Safe to call from any thread.
+  // locking. Safe to call from any thread. A T whose threads use the app (a data store's loads)
+  // gives itself `void app_stop()`: ~app calls it first, while all of the app is whole, and it ends
+  // that work or has it let go of the app, since the slots are destroyed one by one.
   template <class T> T &slot() {
-    return *static_cast<T *>(slot_or_make(T::app_slot, &make_slot<T>).get());
+    return *static_cast<T *>(slot_or_make(T::app_slot, &make_slot<T>, slot_stop<T>()).get());
   }
 
   // This application's single, app-wide state_exec scheduler — the one long-lived
@@ -1166,13 +1168,27 @@ protected:
   struct file_io_state;
   std::unique_ptr<file_io_state> _fileIO;
 
-  // slot<T>()'s objects, by their app_slot key. Made outside the lock (a constructor may ask for
-  // another slot); the first one stored wins. Destroyed with the app's members, after ~app has
-  // joined its threads.
+  // slot<T>()'s objects, by their app_slot key, each with T::app_stop when T has one. Made outside
+  // the lock (a constructor may ask for another slot); the first one stored wins. Stopped first
+  // thing in ~app (stopSlots), and destroyed with the app's members, after ~app has joined its
+  // threads.
+  using slot_stop_fn = void (*)(void *);
   template <class T> static std::shared_ptr<void> make_slot() { return std::make_shared<T>(); }
-  std::shared_ptr<void> slot_or_make(const char *key, std::shared_ptr<void> (*make)());
+  template <class T> static slot_stop_fn slot_stop() {
+    if constexpr (requires(T &t) { t.app_stop(); })
+      return [](void *p) { static_cast<T *>(p)->app_stop(); };
+    else
+      return nullptr;
+  }
+  struct slot_entry {
+    std::shared_ptr<void> object;
+    slot_stop_fn stop = nullptr;
+  };
+  std::shared_ptr<void> slot_or_make(const char *key, std::shared_ptr<void> (*make)(),
+                                     slot_stop_fn stop);
+  void stopSlots();
   std::mutex _slotsMutex;
-  std::map<std::string, std::shared_ptr<void>> _slots;
+  std::map<std::string, slot_entry> _slots;
 
   // Interrupt and join this app's tracked threads (two-phase, per-thread
   // timeout). Call it (or wait()) from main() before exit if you spawned work;

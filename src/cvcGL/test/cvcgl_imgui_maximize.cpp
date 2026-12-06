@@ -257,8 +257,9 @@ int main() {
   s.tap(s.close_button("Pinned###pinned"));
   s.frames(2);
   chk(p && p->Active && s.val("tree.pinned.open") != "0", "closable: false has no close button");
-  // `resizable: false`: a drag at its corner moves it (as a drag anywhere in a window does), at
-  // its size. A window with nothing said resizes by its corner.
+  // `resizable: false`: a drag at its corner doesn't resize it (here, with ImGui's default, it
+  // moves it; ImGuiOverlay's windows move by their title bar only). A window with nothing said
+  // resizes by its corner.
   const ImVec2 psize = p ? p->SizeFull : ImVec2(0.0f, 0.0f);
   if (p)
     s.drag(p->Pos + p->SizeFull - ImVec2(3.0f, 3.0f), p->Pos + p->SizeFull + ImVec2(60.0f, 40.0f));

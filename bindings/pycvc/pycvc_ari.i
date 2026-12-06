@@ -6,6 +6,7 @@
 // and register_verb()). NOTE: this is a SWIG interface file — do NOT run clang-format on it.
 %{
 #include <cvc/ariadne/net_host.h> // NetHostConfig (enable_net_allow)
+#include <cvc/ariadne/holon.h> // world_tick: the local holon (OW7h)
 #include <cvc/gl/ariadne/AriRuntime.h>
 #include <stdexcept>
 
@@ -139,6 +140,7 @@ PYCVC_ARI_NOGIL(cvc::gl::ariadne::AriRuntime::run)
 PYCVC_ARI_NOGIL(cvc::gl::ariadne::AriRuntime::load)
 PYCVC_ARI_NOGIL(cvc::gl::ariadne::AriRuntime::reload_if_changed)
 PYCVC_ARI_NOGIL(cvc::gl::ariadne::AriRuntime::wait_idle)
+PYCVC_ARI_NOGIL(cvc::gl::ariadne::AriRuntime::wait_world)
 PYCVC_ARI_NOGIL(cvc::gl::ariadne::AriRuntime::~AriRuntime)
 
 // ── host functions with arguments and a value ────────────────────────────────────────────────────
@@ -224,6 +226,38 @@ PYCVC_ARI_NOGIL(cvc::gl::ariadne::AriRuntime::~AriRuntime)
     }
     Py_DECREF(seq);
     return $self->enable_net(config);
+  }
+}
+
+// OW7h (ARIADNE_WORLDS.md §18.11): the scene's world in its local holon, as pycvc.AriApp has it
+// (set_world_thread is AriRuntime's own). world_holon(): "thread", "frame" (on the frame's
+// thread), or "" (no world, none made yet, or one no holon takes). world_tick(): the holon's tick,
+// or -1. wait_world(timeout=10): until the world has run to the host's tick (a holon's thread steps
+// it after the frame); True at once on the frame's thread.
+%extend cvc::gl::ariadne::AriRuntime {
+  std::string world_holon() {
+    cvc::ariadne::world_worker *w = $self->app_runtime().running_worker();
+    return !w ? std::string() : w->threaded() ? "thread" : "frame";
+  }
+  long long world_tick() {
+    cvc::ariadne::AppRuntime &rt = $self->app_runtime();
+    if (!rt.running_worker())
+      return -1;
+    cvc::ariadne::world_worker::frame_lock held;
+    PyThreadState *save = PyEval_SaveThread(); // a frame holding the world may call into Python
+    try {
+      held = rt.lock_world();
+    } catch (...) {
+      PyEval_RestoreThread(save);
+      throw;
+    }
+    PyEval_RestoreThread(save);
+    cvc::ariadne::world_worker *w = rt.running_worker();
+    return w ? static_cast<long long>(w->local_holon().tick()) : -1;
+  }
+  bool wait_world(double timeout = 10.0) {
+    cvc::ariadne::world_worker *w = $self->app_runtime().running_worker();
+    return !w || !w->threaded() || w->wait_caught_up(timeout);
   }
 }
 

@@ -309,7 +309,8 @@ public:
                     std::function<void()> restarted = nullptr);
   bool deferred() const;
   // While deferred, on the host's thread: sync(), then the telemetry follow() leaves out when any
-  // step ran since the last call. Returns how many ran.
+  // step ran since the last call, or, when none did and the host's clock held where it was, the
+  // telemetry of where the world stopped, once (as follow() writes it). Returns how many ran.
   std::uint64_t publish_due(std::vector<std::string> *warnings = nullptr);
 
   // Rebuild the world as build() made it: the same object, a fresh physics world with the same
