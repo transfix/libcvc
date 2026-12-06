@@ -59,6 +59,7 @@
 
 #include <boost/shared_ptr.hpp>
 #include <cstdint>
+#include <cvc/algo/rounded.h>
 #include <cvc/geometry/geometry.h>
 #include <vector>
 
@@ -98,8 +99,9 @@ public:
   double y0() const { return _y0; }
   double dx() const { return _dx; }
   double dy() const { return _dy; }
-  double max_x() const { return _x0 + _dx * cell_cols(); }
-  double max_y() const { return _y0 + _dy * cell_rows(); }
+  // The far edges, with the same bits in every translation unit (below).
+  double max_x() const;
+  double max_y() const;
 
   // Row-major heights, row 0 first; NaN marks a hole.
   const std::vector<float> &heights() const { return *_heights; }
@@ -155,6 +157,20 @@ private:
   boost::shared_ptr<std::vector<std::uint32_t>> _first_face;
   bool _writing = false; // the height field itself is writing its mesh
 };
+
+// Never fused into an FMA, whatever the caller's -ffp-contract or /fp: every caller gets the
+// -ffp-contract=off bits, on aarch64 as on x86-64 (cvc/algo/rounded.h).
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma float_control(push)
+#pragma fp_contract(off)
+#endif
+
+inline double height_field::max_x() const { return _x0 + algo::rounded(_dx * cell_cols()); }
+inline double height_field::max_y() const { return _y0 + algo::rounded(_dy * cell_rows()); }
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma float_control(pop)
+#endif
 
 } // namespace cvc
 

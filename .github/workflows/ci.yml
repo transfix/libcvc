@@ -1588,6 +1588,7 @@ jobs:
             --platform wasm --arch wasm32 --config release --link static --no-fallback-to-source
           # Noarch, so not resolvable from the recipe's (static) wasm deps: the recipe says why.
           cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl xterm-js-addon-image \
+            xterm-js-addon-unicode11 \
             --prefix "$WASM_DEPS" --platform any --config release --link shared --no-fallback-to-source
 
       - name: Build arigl-web (wasm, single-threaded) with the recipe's script
@@ -1603,6 +1604,9 @@ jobs:
           grep -qF "ari: xterm.js's image addon for the browser page from $WASM_DEPS/share/xterm.js" \
             build-arigl-web/configure.log \
             || { echo "::error::ari's page did not take the image addon from the prefix's xterm-js-addon-image"; exit 1; }
+          grep -qF "ari: xterm.js's Unicode 11 addon for the browser page from $WASM_DEPS/share/xterm.js" \
+            build-arigl-web/configure.log \
+            || { echo "::error::ari's page did not take the Unicode 11 addon from the prefix's xterm-js-addon-unicode11"; exit 1; }
 
       # A relay for the page's mounted applications' case (transfix/libcvc#1683): the published
       # arisrv (a stock relay; any libcvc 4.x speaks the page's protocol), not built here.

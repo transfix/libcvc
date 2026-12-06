@@ -169,6 +169,7 @@ jobs:
           # xterm.js and its addons for the ari pages, served beside them (src/ari/CMakeLists.txt);
           # without them the configure downloads the same pinned npm packages.
           cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl xterm-js-addon-image \
+            xterm-js-addon-unicode11 \
             --prefix "$CVC_WASM_DEPS" \
             --platform any --config release --link shared \
             --no-fallback-to-source || echo "  (xterm-js packages absent — the configure downloads xterm.js)"

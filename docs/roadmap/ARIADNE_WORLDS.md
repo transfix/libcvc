@@ -2141,7 +2141,7 @@ the rest.
 | OW7f | **Built** (2026-12-04). **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
 | OW7g | **Built** (2026-12-05). **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
 | OW7h | **Built** (2026-12-04). **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
-| OW7i | **In progress** (2026-12-06, in three parts: (a) an entity's policy, drive and rays; (b) collision groups, built; (c) an archetype's navigator settings, built). **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
+| OW7i | **In progress** (2026-12-06, in three parts: (a) built; (b) collision groups, built; (c) an archetype's navigator settings, built). **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
 | OW7j | **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
 | OW7k | **cars.py's own world retired.** CoPH over entities; `Cars`, `World`'s physics role, the world builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`, `_rasterize`) and its own drawing deleted. `CarsState`, `CarsLog`, the rasters and the panels stay. | M | OW7i, OW7j |
 | ports | **The demos on it** (outside libcvc). GRL-SNAM: vehicle archetypes in live, fleet and scrub; `HostCars` for `Cars`; the torch squad as pose entities; `SimPacer` and the frame-locked ticks gone; traces on the world's. grl-snam-dbg: the convoy in `arisrvx`'s own holon through `WorldEntities`, its comm force as a force. | L | OW7k |
@@ -2278,6 +2278,39 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
   fps where it should run 60). A mounted scene's `scenes:` don't (they leave their mount's scene
   to drive it); a `scenes:` entry that shares a clock would need to follow it instead, so its
   animations still step. Not changed here.
+
+- **As built (OW7i (a), an entity's policy, drive and rays; 2026-12-06).** What the demo ports
+  read and set per vehicle on today's `nav_sim_world` (a survey of GRL-SNAM's live, scrub, fleet
+  and coph_cars and grl-snam-dbg's convoy, on their `origin/main` of 2026-12-05), on an entity.
+  - **A policy of its own after its spawn.** `WorldVehicles::set_policy(id, policy, sha256)`: a
+    `.cvcnav` (checked against its sha256 when one is given, loaded once per hash and shared)
+    from the entity's next tick, as `nav_sim_world_set_policy` gives one to a vehicle; "" its
+    fleet's again, else the built-in net. Refused, saying why, for an id that is no nav@1 entity
+    or a policy that cannot be loaded or run; the entity keeps the one it had. `policy_of(id)`:
+    the one it was given and the key its navigator drives it with (`nav_sim_world_policy_of`). A
+    spawn's (`entity_spec::policy`, which the world already took) from Python too.
+  - **Its navigator's drive.** `WorldVehicles::drive_telemetry(id)`: the whole
+    `cvc::nav::drive_telemetry` of its last tick (the coefficients, the barrier's clearance, the
+    U_nav terms and the tick's work against them) while the navigators keep it
+    (`set_drive_telemetry`), as `nav_sim_world_drive_telemetry` gives a vehicle's.
+  - **Rays on the world's grid.** `WorldVehicles::rays(count, range, fov, ids)`: each placed
+    entity's ranges to the first blocked sample of the grid, as `Cars`'s and the gym's
+    observation cast them (`grid_ray_range`, which the gym now calls too: its ranges are the
+    same bits).
+  - **Python.** `WorldEntities.spawn(policy=, sha256=)`, `set_policy`, `policy`,
+    `set_drive_telemetry`, `drive_telemetry()` (a dict of (N,) arrays named as
+    `nav_sim_world_drive_telemetry`'s, with the entities' `id`) and `rays(count=16, range=60,
+    fov=2 pi, ids=None)` (`id`, `angles`, `ranges` (N, count), `range`).
+  - **Tests.** `AriadneWorldVehicles.AnEntityTakesAPolicyAndReportsItsDriveAndRays`: a `.cvcnav`
+    given after the spawn and at it, a sha256 it isn't refused, back to the fleet's; the drive
+    as `plants()` reports it; rays equal to `grid_ray_range`'s from the gym's angles, and a
+    narrow fan. `test_pycvc_world_entities`: the Python calls and their refusals.
+
+  Not yet (OW7i (b), (c)): collision groups (the live and scrub arms are worlds of their own
+  today, drawn as ghosts; in one world they must neither touch nor steer around each other); an
+  archetype's own navigator settings (reach, sense rays) and plant settings. Not asked for by the
+  ports and left: the belief planes per entity (`nav_sim_world_belief_occ`, fleet's panels),
+  `nav_stats`' per-vehicle books, `override` and `retarget` beyond `set_intent` and `set_goal`.
 
 - **As built (OW7i (b), collision groups; 2026-12-06).** Training arms share one world (settled
   2026-12-03): the live and scrub arms, worlds of their own today drawn as each other's ghosts, are
