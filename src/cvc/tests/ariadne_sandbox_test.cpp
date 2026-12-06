@@ -696,10 +696,12 @@ root:
 
 // A bare-name action (§7.5) from a sandboxed mount reaches a host handler (Runtime::on) only as the
 // verb of that name would: granted by name (the entry's verbs:). The Runtime's own events (its
-// windows' and the bell's) are not a mount's to name at all. The shell's own reach both.
+// windows' and the bell's) are not a mount's to name at all. The shell's own reach both. `quit`
+// from a mount never reaches the host's: it quits that application (ARIADNE_SHELL.md 4.9, SH19).
 TEST_F(MountFixture, ABareNameReachesAHostHandlerOnlyWhenGranted) {
-  int quits = 0;
+  int quits = 0, saves = 0;
   art->on("quit", [&] { ++quits; });
+  art->on("save_all", [&] { ++saves; });
   const fs::path doc = write_file(dir, "apps/bare.ari", R"(meta: { name: Bare, min_libcvc: "0.0.0" }
 root:
   - text: hi
@@ -733,21 +735,35 @@ root:
   rt().run_program(std::string(1, '\x1F') + "notify.read_all", {});
   frames(3);
   EXPECT_TRUE(is_read());
-  // `quit` from the mount, not granted: refused, named on the feed.
+  // A host handler from the mount, not granted: refused, named on the feed.
+  ASSERT_TRUE(rt().run_program_in_mount("bare", "save_all", {}));
+  frames(3);
+  EXPECT_EQ(saves, 0);
+  EXPECT_TRUE(posted(app, "save_all: a sandboxed document"));
+  // From the shell's own scope it runs.
+  rt().run_program("save_all", {});
+  frames(3);
+  EXPECT_EQ(saves, 1);
+  // Granted by name (the entry's verbs:), a mount's reaches it too.
+  cvc::state::instance(app)("ui.shell.apps.granted.verbs").value("save_all");
+  ASSERT_EQ(open("granted", doc), "open") << error("granted");
+  ASSERT_TRUE(rt().run_program_in_mount("granted", "save_all", {}));
+  frames(3);
+  EXPECT_EQ(saves, 2);
+  // `quit` from a mount quits that application, granted or not; the shell goes on.
+  const auto peek = [](cvc::app &a, const std::string &path) {
+    cvc::state *n = cvc::state::instance(a).findDescendant(path);
+    return n ? n->value() : std::string();
+  };
   ASSERT_TRUE(rt().run_program_in_mount("bare", "quit", {}));
   frames(3);
-  EXPECT_EQ(quits, 0);
-  EXPECT_TRUE(posted(app, "quit: a sandboxed document"));
-  // From the shell's own scope it runs.
+  EXPECT_EQ(quits, 0) << "never the host's quit";
+  EXPECT_EQ(peek(app, "ui.shell.ariadne.apps.bare.running"), "0");
+  EXPECT_EQ(peek(app, "ui.shell.ariadne.apps.granted.running"), "1");
+  // From the shell's own scope it is the host's.
   rt().run_program("quit", {});
   frames(3);
   EXPECT_EQ(quits, 1);
-  // Granted by name (the entry's verbs:), a mount's reaches it too.
-  cvc::state::instance(app)("ui.shell.apps.granted.verbs").value("quit");
-  ASSERT_EQ(open("granted", doc), "open") << error("granted");
-  ASSERT_TRUE(rt().run_program_in_mount("granted", "quit", {}));
-  frames(3);
-  EXPECT_EQ(quits, 2);
 }
 
 TEST_F(MountFixture, AMountInsideASandboxedOneReadsOnlyWhatItMay) {
