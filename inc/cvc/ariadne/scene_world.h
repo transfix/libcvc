@@ -244,6 +244,9 @@ public:
   physics::body_id body(const std::string &id) const;
   // The bodies node `id` has now.
   std::vector<physics::body_id> bodies_of(const std::string &id) const;
+  // The fields the scene's nodes have in the world now (a water node's water), each with its node,
+  // in the order they went in.
+  std::vector<std::pair<std::string, physics::field_id>> node_fields() const;
 
   // The world a generated_world node made: the one this world runs (from_scene), else the one its
   // dataset holds (a renderer's node, or a data node on a made dataset: its `generated`). Null for

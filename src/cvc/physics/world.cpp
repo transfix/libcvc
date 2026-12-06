@@ -370,7 +370,9 @@ struct world::impl {
       trailer.append(kBoatMagic, sizeof(kBoatMagic));
       boats.save(trailer);
     }
-    // Then, when a fluid has a wake (field::wake), its window and its bodies' waves.
+    // Then, when a fluid has a wake (field::wake), its window and its bodies' waves. A wake a fluid
+    // follows (field::followed_wake) is an input, not state: nothing of it is saved, so it is in
+    // no state_hash() and a restore never refuses a state over it.
     if (fields.has_wakes()) {
       trailer.append(kWakeMagic, sizeof(kWakeMagic));
       fields.save_wakes(trailer);
@@ -851,7 +853,7 @@ rut_map world::field_ruts(field_id id) const {
 
 wake_info world::field_wake_info(field_id id) const {
   std::lock_guard<std::mutex> lock(_impl->mutex);
-  return guarded([&] { return _impl->fields.wake(id); });
+  return guarded([&] { return _impl->fields.wake(id, _impl->cfg.fixed_dt); });
 }
 
 double world::field_wake_height(field_id id, double x, double y) const {

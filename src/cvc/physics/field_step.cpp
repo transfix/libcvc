@@ -118,6 +118,9 @@ compiled_field compile(const field &f, const compiled_field *old = nullptr) {
   need(f.wake.cells >= 0, "wake.cells must be 0 (no wake) or a power of two in 8 .. 256");
   need(!f.wake.on() || (f.kind == field_kind::fluid && f.surface),
        "only a fluid with a free surface has a wake");
+  need(!f.followed_wake || (f.kind == field_kind::fluid && f.surface),
+       "only a fluid with a free surface follows a wake");
+  need(!(f.followed_wake && f.wake.on()), "a fluid has a wake of its own or follows one, not both");
   const int components =
       (f.velocity[0] ? 1 : 0) + (f.velocity[1] ? 1 : 0) + (f.velocity[2] ? 1 : 0);
   need(components == 0 || components == 3, "give all three velocity components or none");
@@ -161,14 +164,31 @@ compiled_field compile(const field &f, const compiled_field *old = nullptr) {
   return c;
 }
 
-// A body's view of a fluid's wake: the others' waves (fluid_wake::sample less its own state).
+// A body's view of a fluid's wake: the others' waves (fluid_wake::sample less its own state), or a
+// followed wake's frame (field::followed_wake), which already leaves out the waves of the body
+// it is for.
 struct wake_view {
   const fluid_wake *wake = nullptr;
   int own = -1;
+  const wake_frame *frame = nullptr; // a followed wake's, in place of a wake
+  bool on() const { return wake != nullptr || frame != nullptr; }
   // Their height at (x, y), and their motion `depth` metres below the top there.
-  double height(double x, double y) const { return wake->height(own, x, y); }
+  double height(double x, double y) const {
+    return frame ? frame->height(x, y) : wake->height(own, x, y);
+  }
   void motion(double x, double y, double depth, wake_sample &out) const {
-    wake->motion(own, x, y, depth, out);
+    if (!frame) {
+      wake->motion(own, x, y, depth, out);
+      return;
+    }
+    wake_reading r;
+    frame->motion(x, y, depth, r);
+    out = wake_sample{};
+    out.u = r.u;
+    out.v = r.v;
+    out.w = r.w;
+    out.gx = r.gx;
+    out.gy = r.gy;
   }
 };
 
@@ -263,15 +283,9 @@ cell_read read_cell(const vec3 &local, const body_state &s, const mat3 &r, const
   return out;
 }
 
-// The world box of a body's cells, from its state.
+// The world box of a body's cells, from its state (cells_box).
 void body_box(const field_body &fb, const body_state &s, double lo[3], double hi[3]) {
-  const mat3 r = rotation(s.rotation);
-  const vec3 mid = s.position + r * ((fb.lo + fb.hi) * 0.5);
-  const vec3 half = r.abs_times((fb.hi - fb.lo) * 0.5 + fb.cell * 0.5);
-  for (int k = 0; k < 3; ++k) {
-    lo[k] = component(mid, k) - component(half, k);
-    hi[k] = component(mid, k) + component(half, k);
-  }
+  cells_box(fb.lo, fb.hi, fb.cell, s.position, s.rotation, lo, hi);
 }
 
 bool overlaps(const double lo[3], const double hi[3], const field_grid &g) {
@@ -605,6 +619,66 @@ void push_hull(const field_body &fb, const body_state &s, const mat3 &r, const v
 
 } // namespace
 
+void cells_box(const vec3 &cells_lo, const vec3 &cells_hi, const vec3 &cell, const vec3 &position,
+               const quat &q, double lo[3], double hi[3]) {
+  const mat3 r = rotation(q);
+  const vec3 mid = position + r * ((cells_lo + cells_hi) * 0.5);
+  const vec3 half = r.abs_times((cells_hi - cells_lo) * 0.5 + cell * 0.5);
+  for (int k = 0; k < 3; ++k) {
+    lo[k] = component(mid, k) - component(half, k);
+    hi[k] = component(mid, k) + component(half, k);
+  }
+}
+
+bool cells_extent(const body_desc &d, const std::function<bool(const vec3 &)> &inside, vec3 &lo,
+                  vec3 &hi, vec3 &cell) {
+  // As body_added lays them out: the same grids, the same cells kept, the same bounds.
+  if (d.motion != motion_type::dynamic)
+    return false;
+  field_body fb;
+  if (const sphere *s = std::get_if<sphere>(&d.shape)) {
+    const double r = s->radius;
+    std::vector<vec3> grid;
+    lay_cells({-r, -r, -r}, {r, r, r}, grid, fb.cell);
+    for (const vec3 &c : grid)
+      if (dot(c, c) <= r * r)
+        fb.cells.push_back(c);
+    fb.volume = 4.0 / 3.0 * kPi * r * r * r;
+  } else if (const box *b = std::get_if<box>(&d.shape)) {
+    const vec3 h = b->half_extents;
+    lay_cells(h * -1.0, h, fb.cells, fb.cell);
+    fb.volume = 8.0 * h.x * h.y * h.z;
+  } else if (const convex_hull *ch = std::get_if<convex_hull>(&d.shape)) {
+    if (ch->points.empty())
+      return false;
+    vec3 plo = ch->points.front(), phi = plo;
+    for (const vec3 &p : ch->points) {
+      plo = {std::min(plo.x, p.x), std::min(plo.y, p.y), std::min(plo.z, p.z)};
+      phi = {std::max(phi.x, p.x), std::max(phi.y, p.y), std::max(phi.z, p.z)};
+    }
+    std::vector<vec3> grid;
+    lay_cells(plo, phi, grid, fb.cell);
+    for (const vec3 &c : grid)
+      if (inside && inside(c))
+        fb.cells.push_back(c);
+    fb.volume = fb.cells.empty() ? 0.0 : 1.0; // the backend's; any cell inside has some
+  } else {
+    return false; // meshes and terrain are static
+  }
+  if (fb.cells.empty() || !(fb.volume > 0.0))
+    return false;
+  bounds_of(fb);
+  if (d.hull) // the box reaches the hull's vertices too
+    for (const vec3 &p : d.hull->vertices) {
+      fb.lo = {std::min(fb.lo.x, p.x), std::min(fb.lo.y, p.y), std::min(fb.lo.z, p.z)};
+      fb.hi = {std::max(fb.hi.x, p.x), std::max(fb.hi.y, p.y), std::max(fb.hi.z, p.z)};
+    }
+  lo = fb.lo;
+  hi = fb.hi;
+  cell = fb.cell;
+  return true;
+}
+
 bool field_grid::contains(const double p[3]) const {
   for (int k = 0; k < 3; ++k)
     if (!(p[k] >= lo[k] && p[k] <= hi[k]))
@@ -665,6 +739,7 @@ void field_set::set(world_backend &be, field_id id, const field &f) {
   wake_in(be, c.scalar);
   it->second = std::move(c);
   _held.clear(); // what it held may be the old surface's (held_at)
+  _frames.clear(); // or the old follow's frame (frame_at)
 }
 
 field field_set::get(field_id id) const {
@@ -691,6 +766,7 @@ void field_set::snapshot(std::vector<field_snapshot> &out) const {
 void field_set::remove(field_id id) {
   need(_fields.erase(id.value) == 1, "unknown or removed field id " + std::to_string(id.value));
   _held.clear(); // held_at keys on the field's address, which a later add may reuse
+  _frames.clear(); // as frame_at does
 }
 
 void field_set::body_added(const world_backend &be, body_id id, const body_desc &d) {
@@ -841,6 +917,38 @@ const fluid_surface *field_set::held_at(const compiled_field &cf, double t) cons
   return slot->at ? slot->at.get() : own;
 }
 
+const wake_frame *field_set::frame_at(const compiled_field &cf, double t) const {
+  const wake_follow *follow = cf.desc.followed_wake.get();
+  if (!follow)
+    return nullptr;
+  held_frame_at *slot = nullptr;
+  for (held_frame_at &h : _frames)
+    if (h.field == &cf) {
+      // The time to the bit, as held_at keys it, and the follow it was asked of.
+      if (h.follow == follow && std::memcmp(&h.t, &t, sizeof t) == 0)
+        return h.frame.get();
+      slot = &h;
+      break;
+    }
+  held_frame_at h{&cf, follow, t, follow->at(t)};
+  if (slot)
+    *slot = std::move(h); // the old time's let go
+  else {
+    _frames.push_back(std::move(h));
+    slot = &_frames.back();
+  }
+  return slot->frame.get();
+}
+
+const wake_frame *field_set::held_frame(const compiled_field &cf, double t) const {
+  for (const held_frame_at &h : _frames)
+    if (h.field == &cf)
+      return h.follow == cf.desc.followed_wake.get() && std::memcmp(&h.t, &t, sizeof t) == 0
+                 ? h.frame.get()
+                 : nullptr;
+  return nullptr;
+}
+
 bool field_set::water_at(const vec3 &p, double t, water_sample &out, const wake_read &wake) const {
   out = water_sample{};
   for (const auto &fe : _fields) {
@@ -856,12 +964,16 @@ bool field_set::water_at(const vec3 &p, double t, water_sample &out, const wake_
     // for no body), their motion at the point's depth below that.
     const fluid_wake *fw = wake.on && surface ? cf.wake.get() : nullptr;
     const int own = fw && wake.body.valid() ? fw->own(wake.body.value) : -1;
+    // Or a followed wake's frame at t (field::followed_wake), held as the step holds it.
+    const wake_frame *ff = wake.on && surface && !fw ? frame_at(cf, t) : nullptr;
     double top = g.hi[2];
     surface_memo memo; // the height and the velocity at p share the surface's work (its source)
     if (surface) {
       double sh = surface->height_with(p.x, p.y, t, memo);
       if (fw)
         sh += fw->height(own, p.x, p.y);
+      else if (ff)
+        sh += ff->height(p.x, p.y);
       top = std::min(top, sh);
     }
     out.depth = top - p.z;
@@ -875,6 +987,10 @@ bool field_set::water_at(const vec3 &p, double t, water_sample &out, const wake_
         fw->ready_depths(); // its callers read one at a time (a boat's pre-step, the world's lock)
         fw->motion(own, p.x, p.y, out.depth, ws);
         out.velocity = out.velocity + vec3{ws.u, ws.v, ws.w};
+      } else if (ff) {
+        wake_reading r;
+        ff->motion(p.x, p.y, out.depth, r);
+        out.velocity = out.velocity + vec3{r.u, r.v, r.w};
       }
     } else if (cf.moving)
       out.velocity = {cf.velocity[0].contains(q) ? cf.velocity[0].at(q) : 0.0,
@@ -1125,10 +1241,10 @@ void field_set::restore_wakes(const std::string &in, std::size_t &pos, int versi
     r.first->commit(*r.second);
 }
 
-wake_info field_set::wake(field_id id) const {
+wake_info field_set::wake(field_id id, double fixed_dt) const {
   const auto it = _fields.find(id.value);
   need(it != _fields.end(), "unknown or removed field id " + std::to_string(id.value));
-  return it->second.wake ? it->second.wake->info() : wake_info{};
+  return it->second.wake ? it->second.wake->info(fixed_dt) : wake_info{};
 }
 
 double field_set::wake_height(field_id id, double x, double y) const {
@@ -1461,12 +1577,24 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
           fe.second.wake->ready_depths();
           break;
         }
-  // What body `id` reads of field `cf`'s wake: the others' waves (none without a wake).
-  const auto view_of = [](const compiled_field &cf, body_id id) {
+  // A followed wake's frame at t (field::followed_wake): asked for here, before the field workers
+  // read it, for a field an awake body is in (so the steps while every body sleeps ask for none).
+  for (const auto &fe : _fields)
+    if (fe.second.desc.followed_wake)
+      for (const placed &pb : awake)
+        if (overlaps(pb.blo, pb.bhi, fe.second.scalar)) {
+          frame_at(fe.second, t);
+          break;
+        }
+  // What body `id` reads of field `cf`'s wake: the others' waves, or the frame of the wake it
+  // follows (none without either). Read only, so the field workers may call it.
+  const auto view_of = [this, t](const compiled_field &cf, body_id id) {
     wake_view v;
     if (cf.wake) {
       v.wake = cf.wake.get();
       v.own = cf.wake->own(id.value);
+    } else if (cf.desc.followed_wake) {
+      v.frame = held_frame(cf, t);
     }
     return v;
   };
@@ -1479,7 +1607,7 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
     const compiled_field *cf;
     std::size_t first;       // its first cell's slot in reads
     const fluid_surface *at; // the surface at t, held (fluid_surface::at), or the field's own
-    wake_view wake;          // the others' waves, with a wake
+    wake_view wake;          // the others' waves, with a wake (or a followed one)
   };
   std::vector<surface_cells> runs;
   std::vector<cell_read> reads;
@@ -1511,7 +1639,7 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
         const surface_cells &sc = runs[ri];
         const placed &pb = awake[sc.body];
         reads[i] = read_cell(pb.fb->cells[i - sc.first], pb.s, pb.r, pb.ext, *sc.cf, sc.at, t,
-                             nullptr, sc.wake.wake ? &sc.wake : nullptr);
+                             nullptr, sc.wake.on() ? &sc.wake : nullptr);
       }
     });
   }
@@ -1564,7 +1692,7 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
           continue;
         const wake_view view = view_of(cf, pb.id);
         push_hull(fb, pb.s, pb.r, com, cf, surface_of(cf), gn, cfg.fixed_dt, t, hp.world_v,
-                  hp.depth, hp.wet, hp.sums, view.wake ? &view : nullptr);
+                  hp.depth, hp.wet, hp.sums, view.on() ? &view : nullptr);
       }
     });
   }
@@ -1602,7 +1730,7 @@ void field_set::apply(world_backend &be, const world_config &cfg, double t) {
       if (hull && cf.desc.kind == field_kind::fluid)
         continue; // pushed on its triangles (its slot's sums)
       const wake_view view = view_of(cf, id);
-      const wake_view *wv = view.wake ? &view : nullptr;
+      const wake_view *wv = view.on() ? &view : nullptr;
       // A flow's wind, once per body (body_wind, flow_velocity.h).
       const flow_velocity *wind = cf.desc.wind.get();
       body_wind bw;

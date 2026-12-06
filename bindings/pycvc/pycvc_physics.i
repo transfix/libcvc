@@ -692,6 +692,10 @@ PyObject *wake_info_dict(const ph::wake_info &i) {
     PyList_SET_ITEM(s, static_cast<Py_ssize_t>(k), PyLong_FromUnsignedLong(i.sources[k].value));
   put(d, "sources", s);
   put(d, "outside", PyLong_FromLong(i.outside));
+  put(d, "ci", PyLong_FromLongLong(i.ci));
+  put(d, "cj", PyLong_FromLongLong(i.cj));
+  put(d, "count", PyLong_FromUnsignedLongLong(i.count));
+  put(d, "period_steps", PyLong_FromUnsignedLongLong(i.period_steps));
   return d;
 }
 
@@ -1283,6 +1287,17 @@ public:
 //
 // `shore` masks the window from a coast (a pycvc.shore_grid_mask; None: open water): its waves
 // reflect off steep shores, soak into beaches and never run over land.
+
+// A followed wake (field::followed_wake: wake_follow, wake_frame, wake_reading) and the mirror that
+// makes one (wake_replica.h: wake_replica, wake_shape, wake_source) are C++ only: a client's worlds
+// read them, and add_field leaves followed_wake null.
+%ignore cvc::physics::field::followed_wake;
+%ignore cvc::physics::wake_follow;
+%ignore cvc::physics::wake_frame;
+%ignore cvc::physics::wake_reading;
+%ignore cvc::physics::wake_replica;
+%ignore cvc::physics::wake_shape;
+%ignore cvc::physics::wake_source;
 
 %shared_ptr(cvc::physics::wake_shore)
 %shared_ptr(cvc::physics::shore_grid_mask)
@@ -1976,7 +1991,9 @@ public:
   }
   // A fluid's wake now, as a dict: placed (the window is down), x0, y0 (its cell (0, 0), m),
   // cell (m), cells, windows (the bodies' wave states, those fading out included), sources (the
-  // body ids making waves now) and outside (bodies in the water outside the window).
+  // body ids making waves now), outside (bodies in the water outside the window), ci and cj (its
+  // cell (0, 0) on the world's grid of cells), count (the physics steps it has seen) and
+  // period_steps (the physics steps between two of its waves' steps).
   PyObject *field_wake_info(long id) const {
     return pycvc_physics::wake_info_dict($self->field_wake_info(pycvc_physics::field_id_of(id)));
   }

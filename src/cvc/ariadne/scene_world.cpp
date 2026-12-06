@@ -1360,6 +1360,13 @@ std::unique_ptr<SceneWorld> SceneWorld::from_scene(cvc::app &app, const Scene &s
   return out;
 }
 
+std::vector<std::pair<std::string, ph::field_id>> SceneWorld::node_fields() const {
+  std::vector<std::pair<std::string, ph::field_id>> out;
+  for (const impl::node_field &f : _impl->node_fields)
+    out.emplace_back(f.node, f.id);
+  return out;
+}
+
 std::vector<ph::body_id> SceneWorld::bodies_of(const std::string &id) const {
   std::vector<ph::body_id> out;
   for (const SceneWorldBody &b : _impl->bodies)
