@@ -256,6 +256,14 @@ int main(int argc, char **argv) {
   //                              runs its holon at it. Poses still go out at 60, 30 or 20 Hz by
   //                              round trip and the room steps at 60 Hz: a lower rate saves the
   //                              relay's CPU more than bandwidth
+  //   --entity-aoi-m M           each viewer's area of interest for the world's entities
+  //                              (ARIADNE_WORLDS.md section 18.7): only the entities within M
+  //                              metres of it (in plan) are on its pose stream, and one goes off it
+  //                              once past M + max(10, M/10) for the area of interest's downgrade
+  //                              dwell. The ones any participant drives or is are always on every
+  //                              stream. 0 sends every entity to every viewer. Default: the server
+  //                              document's server: entity_aoi_m:, else 250. Needs the area of
+  //                              interest (--aoi off sends them all)
   // Debugging (repeatable, in order):
   //   --set KEY=VALUE            write VALUE to the state key KEY (from the app's root, e.g.
   //                              conf.rooms.main.topic) once the room's world and policies are
@@ -416,6 +424,7 @@ int main(int argc, char **argv) {
   std::string laneListen, laneAdvertise, laneMediaArg = "off";
   std::string avatarEnergyArg, avatarEmptyArg; // "": the world's
   std::string simHzArg;                        // --sim-hz ("": the world's)
+  std::string entityAoiArg;                    // --entity-aoi-m ("": the document's, else 250)
   bool sceneFlag = false; // --scene was given (a --doc with a scene: is the world instead)
   bool leaveGraceFlag = false; // --leave-grace-s was given (it overrides the document's)
   std::string docPath;
@@ -523,6 +532,8 @@ int main(int argc, char **argv) {
       avatarEmptyArg = next("rest");
     else if (!std::strcmp(a, "--sim-hz"))
       simHzArg = next("");
+    else if (!std::strcmp(a, "--entity-aoi-m"))
+      entityAoiArg = next("");
     else if (!std::strcmp(a, "--doc")) {
       docFlag = true;
       docPath = next("");
@@ -613,6 +624,16 @@ int main(int argc, char **argv) {
   if (clientsMax < 1 || clientLogMax < 1) {
     std::fprintf(stderr, "arisrv: --clients-max and --client-log-max must be at least 1\n");
     return 2;
+  }
+  double entityAoiM = -1.0; // < 0: the document's, else the default
+  if (!entityAoiArg.empty()) {
+    char *end = nullptr;
+    entityAoiM = std::strtod(entityAoiArg.c_str(), &end);
+    if (end == entityAoiArg.c_str() || *end != '\0' || !(entityAoiM >= 0.0) ||
+        !std::isfinite(entityAoiM)) {
+      std::fprintf(stderr, "arisrv: --entity-aoi-m must be a number of metres, 0 or more\n");
+      return 2;
+    }
   }
   long simHzN = 0; // 0: the world's rate
   if (!simHzArg.empty() && (!check_count("--sim-hz", simHzArg, simHzN) ||
@@ -1547,6 +1568,24 @@ int main(int argc, char **argv) {
   if (aoi_relay) {
     pose_cfg.entity_near_m = aoiParams.inner_enter_m;
     pose_cfg.entity_far_m = aoiParams.middle_enter_m;
+    // Each viewer's area of interest for the entities (section 18.7): --entity-aoi-m, else the
+    // document's server: entity_aoi_m:, else 250 m. Out past the radius plus a margin for the
+    // area of interest's downgrade dwell, so one at the edge does not flicker.
+    constexpr double kEntityAoiDefaultM = 250.0;
+    const double r = entityAoiM >= 0.0 ? entityAoiM
+                     : serverDoc && serverDoc->block().entity_aoi_m >= 0.0
+                         ? serverDoc->block().entity_aoi_m
+                         : kEntityAoiDefaultM;
+    if (r > 0.0) {
+      pose_cfg.entity_enter_m = r;
+      pose_cfg.entity_exit_m = r + std::max(10.0, 0.1 * r);
+      pose_cfg.entity_dwell_ticks = static_cast<std::uint64_t>(std::llround(
+          std::max(0.0, aoiParams.downgrade_dwell_s) / server_holon.clock().fixed_dt()));
+      std::printf("[arisrv] entities: area of interest %.0f m (out past %.0f m)\n", r,
+                  pose_cfg.entity_exit_m);
+    } else {
+      std::printf("[arisrv] entities: every one to every viewer (--entity-aoi-m 0)\n");
+    }
   }
   cvc::ariadne::conference::room_pose_relay pose_relay(pose_cfg);
   pose_relay.add_transport(&state_tp);
@@ -2807,10 +2846,11 @@ int main(int argc, char **argv) {
       const auto ps = pose_relay.take_stats();
       std::printf(
           "[arisrv] poses: %llu snapshot(s) (%llu on pose lanes, %llu acks), %llu entries, "
-          "%llu unsent |",
+          "%llu unsent, entities %llu in / %llu out of interest |",
           static_cast<unsigned long long>(ps.snapshots), static_cast<unsigned long long>(ps.lane),
           static_cast<unsigned long long>(ps.acks), static_cast<unsigned long long>(ps.entries),
-          static_cast<unsigned long long>(ps.unsent));
+          static_cast<unsigned long long>(ps.unsent), static_cast<unsigned long long>(ps.entity_in),
+          static_cast<unsigned long long>(ps.entity_out));
       for (const auto &p : cvc::ariadne::conference::room_roster(app, room))
         std::printf(" %s %u Hz", p.pid.c_str(),
                     60u / std::max(1u, pose_relay.interval_steps(p.pid)));

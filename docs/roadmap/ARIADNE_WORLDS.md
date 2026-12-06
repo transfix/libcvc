@@ -1597,7 +1597,24 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   says how much.
 - The cost of 120 Hz with many vehicles, measured on the relay before the stock worlds grow. A
   world that does not need 120 Hz can run at 60 or less (§18.9).
-- An area of interest for entities: today every client gets every one.
+- **Built (2026-12-04): an area of interest for entities.** Each viewer is sent only the entities
+  near it (`room_pose_relay::config::entity_enter_m`, `step_entity_interest`): one comes in at once
+  within the radius, measured in plan from where the viewer is (its vehicle while it drives one),
+  and goes out once it has been past the radius plus a margin (`entity_exit_m`) for the area of
+  interest's downgrade dwell. Going out, it is in the viewer's next snapshot's `gone`; the decoder
+  reports it (`pose_sample::gone`), and the client's playout lets it go: not drawn, not held as a
+  kinematic box, not driven toward. Coming back, it is named again where it is. The entity a
+  viewer drives or is, and every one any participant drives or is, are always in. The entities
+  section stays room-wide, so a client still knows every entity's identity. A sample that comes
+  late by another path cannot leave a stale copy: the playout lets go of an entity with no sample
+  for 3 s of server ticks (`entity_playout::kStaleS`). arisrv: `--entity-aoi-m M`, else the server
+  document's `server: entity_aoi_m:`, else 250 m; 0 sends every entity to every viewer, and so does
+  `--aoi off`. Tests: `RoomEntities.EntityInterestEntersAtOnceAndLeavesAfterItsDwell`,
+  `RoomEntities.AViewerGetsOnlyTheEntitiesInItsInterest`, `RoomEntities.AGoneSampleLeavesAParticipantBe`,
+  `PoseStream.TheDecoderReportsWhatTheStreamNoLongerCarries`,
+  `RoomRelayLoopbackTest.AClientGetsOnlyTheVehiclesNearIt`, `ServerBlockTest.EntityAoiTakesMetres`.
+  Not yet: a client-declared interest (a camera following a far vehicle), and a spatial index for
+  many viewers times many entities (the relay checks each pair, at each viewer's snapshot rate).
 
 ### 18.8 World contents: a generated world is a bundle
 
