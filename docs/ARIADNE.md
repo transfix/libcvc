@@ -2744,12 +2744,21 @@ scene:
           plant: dynamic4w:humvee                            # the four-wheel model, a Humvee
         boat:
           plant: dynamicboat:launch                          # a boat: launch or jonboat
+        scout:
+          plant: kinematic
+          nav: { goal_radius: 12, rays: 40, range: 30, fov: 180, sense_every: 2 } # its navigator's
   ```
 
   - **Archetypes.** Each names its plant, its body (a preset, with `mass`, `max_speed`,
     `max_accel`, `max_decel` or `max_steer` over it), its look, the ranges a spawn's settings are
     held to, and its controllers: `nav@1`, the navigator, `none`, `external` (its intent
     alone drives it), or `pose` (an outside simulation places it; below).
+  - **An archetype's navigator.** `nav:` gives its vehicles navigators of their own, set as the
+    world's but for what it names: `goal_radius`, how near its goal (m) nav@1 has arrived (the
+    world's 3 m; an entity's `reach` is it plus half its length); and what the navigator senses
+    under fog: `rays` rays out to `range` m over `fov` degrees, every `sense_every` navigator
+    ticks (the world's 120 rays out to 60 m a Humvee's length, all round, every 4). One per vehicle
+    type, as the demos keep them.
   - **Plants.** Every plant runs in the scene's world, on its clock, and meets its bodies (the
     buildings, the props, the other vehicles):
 
