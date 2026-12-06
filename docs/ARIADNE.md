@@ -3912,15 +3912,20 @@ scene:
   `charge`; `box`); `(mol.colored-blur m params)` the density with `red`, `green` and `blue`
   volumes, each point the colour of the atom giving it the most (`color_by`: a colour scheme);
   `(mol.ses m [params])` the solvent-excluded surface's distance field, a volume whose isosurface
-  at `probe_radius` is the SES (TexMol's SkinRegion2); `(mol.f2d m points [params])` F2Dock's
+  at `probe_radius` is the SES (TexMol's SkinRegion2); `(mol.surface field [params])` a field's
+  surface ([`surface.h`](../inc/cvc/mol/surface.h)): a dict of `mesh` (its triangles, facing out),
+  `triangles`, `area` (Å²), `volume` (Å³, where the field is at least the isovalue) and
+  `isovalue`, the field `mol.ses`'s or `mol.blur`'s, a data object or a state path (`isovalue`,
+  default 1.4, the SES's probe; a blur's surface is at 1; `mesh` 0 measures only, which is
+  all a build without isosurfacing can do); `(mol.f2d m points [params])` F2Dock's
   input for the molecule and its points, in memory: a dict of `f2d` (the records and their kinds,
   which `data-save` writes as `.f2d`), `molecule` (the records, which it writes as a PQR) and the
   counts `records`, `interior`, `exterior` and `skin`. The points are a data object (a `data:`
   entry `as: f2d_points`, TexMol's `.xyz`) or a list of `("I" x y z)` and `("E" x y z)`
   (`role`: `receptor` or `ligand`; `skin_radius`); `(mol.view m [params])` the view's meshes
-  (`spheres`, `sticks`, `cartoon`) and its counts. The last five are jobs with the `-async` and
-  `-start` forms. `m` is a data object or the
-  state path of one: `data.grl.molecule`, or a molecule node's `molecule`.
+  (`spheres`, `sticks`, `cartoon`) and its counts. All but `mol.info` and `mol.f2d` are jobs with
+  the `-async` and `-start` forms. `m` is a data object or the state path of one:
+  `data.grl.molecule`, or a molecule node's `molecule`.
 
 The `molecule` golden draws 1GRL's cartoon in the main view and its ball-and-stick in a viewport,
 from one copy of the molecule.
