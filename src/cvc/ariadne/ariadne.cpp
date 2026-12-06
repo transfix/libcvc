@@ -5196,7 +5196,12 @@ void Runtime::Impl::emit_node(const Widget &w) {
     // ARIADNE_SHELL.md 4.7 one of a bar's menus (the document's, or an application's in its menu)
     // takes what the granted documents it loads add to its title, after its own items.
     const bool top = menubar_depth > 0 && menu_depth == 0;
-    if (b.begin_menu(label)) {
+    // ARIADNE_SHELL.md 4.9 (SH19c) a title from state: text that starts with '(' is an expression,
+    // computed each frame in the menu's scope, as a menu item's label is (one that fails is shown
+    // as written). Under repeat: its {i} is filled in first: a submenu per site, titled by its
+    // site.
+    const std::string shown = is_expr(w.label) ? eval_text_or_literal(w.label) : w.label;
+    if (b.begin_menu(shown.c_str())) {
       ++menu_depth;
       WalkFrame after; // its items, then the Windows menu's when it merges, end_menu (leave_node)
       after.op = WalkFrame::Op::Node;

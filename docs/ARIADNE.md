@@ -6546,6 +6546,10 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
 - **Terminals** (SH19b): FTXUI draws a submenu of a dropdown as a row, "Title ▸", that opens a
   popup beside it (Right, Return or a click), its items then the keys' list; Left or Escape closes
   it. tvision cascades natively (`TSubMenu`).
+- **A menu's title from state** (SH19c): a `menu:` whose title starts with `(` is an expression,
+  computed each frame in its scope, as a menu item's label is; under `repeat:` its `{i}` is filled
+  in first. nicotina's submenu per site:
+  `- menu: '(state-get "slots.{i}.ui.name")'` with `repeat: (int (state-get "slots.n"))`.
 - **`ariadne.mounted`** (SH19c): `1` at a mounted document's own `ariadne.mounted`, written as it
   opens, before its `init:` runs; `0` at the outermost document's. A document hides what the shell
   already gives it with it: nicotina's own *Quit*, `visible_when: (= (state-get "ariadne.mounted")

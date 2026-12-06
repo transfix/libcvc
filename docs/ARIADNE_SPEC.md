@@ -2333,6 +2333,8 @@ menu, or any widget.
   menu's items after its own, under a rule, in place of a second menu of that title.
 - A menu straight in a bar also takes the items the documents it loads add to its title
   (`contributes: menus:`, §8.4), after its own.
+- Its title may be an expression (text that starts with `(`), computed each frame in its scope as
+  a menu item's label is, with `{i}` filled in under `repeat:`; one that fails is shown as written.
 - `role: app` marks the application's own menu: in a mounted document's bar its items go straight
   into the application's menu, first, with no submenu of their own (guide §5.25). Alone it is an
   ordinary menu. Another role warns and is ignored.
