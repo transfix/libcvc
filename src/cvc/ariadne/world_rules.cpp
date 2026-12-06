@@ -523,6 +523,104 @@ std::string parse_vehicle_starts(const Value &v, std::vector<vehicle_start> &out
   return std::string();
 }
 
+// world: avatars: start: into `out`: "" or what is wrong. The archetypes, the speeds and the
+// drivers are checked once the whole block is read (check_world_rules).
+std::string parse_person_starts(const Value &v, std::vector<person_start> &out,
+                                std::vector<std::string> *warnings) {
+  const std::string where = "world: avatars: start:";
+  if (!v.is_seq())
+    return where + " expects a list ({archetype:, count:, name:, team:, color:, driver:, policy:, "
+                   "speed:, at:, heading:, goal:, route:, loop:, reach:, seed:})";
+  out.clear();
+  std::string why;
+  const auto point = [&](const Value &x, const std::string &at, std::array<double, 2> &p) {
+    return x.is_seq() && x.items.size() >= 2 && number(x.items[0], at, p[0], why) &&
+           number(x.items[1], at, p[1], why);
+  };
+  for (const Value &item : v.items) {
+    const std::string at = where + " [" + std::to_string(out.size()) + "]";
+    if (!item.is_map())
+      return at + " expects a map (archetype:, count:, name:, team:, color:, driver:, policy:, "
+                  "speed:, at:, heading:, goal:, route:, loop:, reach:, seed:)";
+    person_start s;
+    for (const auto &[k, x] : item.entries) {
+      if (k == "archetype" || k == "name" || k == "driver" || k == "policy") {
+        (k == "archetype" ? s.archetype
+         : k == "name"    ? s.name
+         : k == "driver"  ? s.driver
+                          : s.policy) = x.as_string();
+      } else if (k == "count" || k == "team" || k == "seed") {
+        double n = 0.0;
+        if (!number(x, at + " " + k + ":", n, why))
+          return why;
+        if (k == "team") {
+          if (n != std::floor(n) || std::fabs(n) > 1.0e6)
+            return at + " team: expects a whole number";
+          s.team = static_cast<int>(n);
+        } else if (k == "seed") {
+          if (n < 0.0 || n > 9007199254740992.0 || n != std::floor(n))
+            return at + " seed: expects a whole number from 0";
+          s.seed = static_cast<unsigned long long>(n);
+        } else {
+          if (n < 1.0 || n > kMaxPersonStartCount || n != std::floor(n))
+            return at + " count: expects a whole number from 1 to " +
+                   std::to_string(kMaxPersonStartCount);
+          s.count = static_cast<int>(n);
+        }
+      } else if (k == "speed" || k == "reach") {
+        if (!number(x, at + " " + k + ":", k == "speed" ? s.speed : s.reach, why))
+          return why;
+      } else if (k == "color") {
+        if (!x.is_seq() || x.items.size() != 3)
+          return at + " color: expects [r, g, b], each from 0 to 1";
+        for (std::size_t i = 0; i < 3; ++i)
+          if (!number(x.items[i], at + " color:", s.color[i], why) || !(s.color[i] >= 0.0) ||
+              !(s.color[i] <= 1.0))
+            return at + " color: expects [r, g, b], each from 0 to 1";
+        s.has_color = true;
+      } else if (k == "at") {
+        std::array<double, 2> p{};
+        if (!point(x, at + " at:", p))
+          return at + " at: expects [x, y]";
+        s.x = p[0];
+        s.y = p[1];
+        s.placed = true;
+      } else if (k == "heading") {
+        if (!number(x, at + " heading:", s.heading, why))
+          return why;
+        s.has_heading = true;
+      } else if (k == "goal") {
+        std::array<double, 2> p{};
+        if (!point(x, at + " goal:", p))
+          return at + " goal: expects [x, y]";
+        s.gx = p[0];
+        s.gy = p[1];
+        s.has_goal = true;
+      } else if (k == "route") {
+        if (!x.is_seq() || x.items.empty())
+          return at + " route: expects a list of points ([[x, y], ...])";
+        for (const Value &p : x.items) {
+          std::array<double, 2> q{};
+          if (!point(p, at + " route:", q))
+            return at + " route: expects a list of points ([[x, y], ...])";
+          s.route.push_back(q);
+        }
+      } else if (k == "loop") {
+        if (!boolean(x, at + " loop:", s.loop, why))
+          return why;
+      } else {
+        warn(warnings, at + " unknown key '" + k + "', ignored");
+      }
+    }
+    if (s.has_goal && !s.route.empty())
+      return at + " names a goal: and a route:; it walks to one or along the other";
+    if (s.loop && s.route.empty())
+      warn(warnings, at + " loop: without a route: is ignored");
+    out.push_back(std::move(s));
+  }
+  return std::string();
+}
+
 std::string parse_vehicles(const Value &v, std::vector<vehicle_archetype> &out,
                            std::string &intents, std::string &poses,
                            std::vector<vehicle_start> &starts, std::vector<std::string> *warnings) {
@@ -1139,6 +1237,35 @@ std::string check_world_rules(const world_rules &r) {
       return std::string("policy: energy: ") + name + " must be zero or more";
   if (!(e.recover_fraction >= 0.0 && e.recover_fraction <= 1.0))
     return "policy: energy: recover_fraction must be from 0 to 1";
+
+  for (std::size_t i = 0; i < r.person_starts.size(); ++i) {
+    const person_start &s = r.person_starts[i];
+    const std::string at = "avatars: start: [" + std::to_string(i) + "]";
+    if (!s.archetype.empty()) {
+      const avatar_archetype *a = r.find_avatar(s.archetype);
+      if (!a)
+        return at + " names archetype '" + s.archetype + "', which archetypes: does not define";
+      if (!a->vehicle.empty())
+        return at + " names archetype '" + s.archetype + "', which is a vehicle; a person walks";
+    }
+    if (s.driver != "nav@1" && s.driver != "none")
+      return at + " driver: '" + s.driver + "' is not one (nav@1, none)";
+    if (s.count < 1 || s.count > kMaxPersonStartCount)
+      return at + " count: must be from 1 to " + std::to_string(kMaxPersonStartCount);
+    if (!finite_positive(s.speed) || s.speed > p.max_speed)
+      return at + " speed: must be above 0 and at most the policy's max_speed (" +
+             num_text(p.max_speed) + " m/s)";
+    if (!finite_positive(s.reach))
+      return at + " reach: must be positive";
+    if (!std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.heading) ||
+        !std::isfinite(s.gx) || !std::isfinite(s.gy))
+      return at + " at:, heading: and goal: must be finite";
+    for (const std::array<double, 2> &q : s.route)
+      if (!std::isfinite(q[0]) || !std::isfinite(q[1]))
+        return at + " route: its points must be finite";
+    if (s.has_goal && !s.route.empty())
+      return at + " names a goal: and a route:";
+  }
   return std::string();
 }
 
@@ -1172,10 +1299,13 @@ std::string parse_world_block(const Value &content, world_rules &rules,
       continue;
     }
     if (!v.is_map())
-      return "world: avatars: expects a map (archetypes:, policy:)";
+      return "world: avatars: expects a map (archetypes:, policy:, start:)";
     for (const auto &[akey, av] : v.entries) {
       if (akey == "archetypes") {
         if (std::string e = parse_archetypes(av, rules.archetypes, warnings); !e.empty())
+          return e;
+      } else if (akey == "start") {
+        if (std::string e = parse_person_starts(av, rules.person_starts, warnings); !e.empty())
           return e;
       } else if (akey == "policy") {
         if (std::string e = parse_policy(av, rules.policy, warnings); !e.empty())

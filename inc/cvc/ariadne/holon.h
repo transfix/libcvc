@@ -205,8 +205,19 @@ public:
   // it is applied again; 0 otherwise. The pose subtree a departed peer leaves behind in the room
   // tree carries a tick no newer, so the host (client_pump) can tell it from a pose for its rejoin.
   std::uint64_t left_tick(const std::string &pid) const;
-  // Every registered pid, in pid order.
+  // Every registered pid, in pid order: the participants, not the world's people (people()).
   std::vector<std::string> participants() const;
+  // SERVER with a world attached: the world's people (WorldPeople, ARIADNE_WORLDS.md section 18.4,
+  // OW3), each a body in the world under pid world_person_pid(id), in pid order. The holon runs
+  // them as it runs its participants (their drives, the energy books, a respawn when one falls off
+  // the world, the cars' braking and contacts), with the intents their navigator gives: their
+  // bodies come and go with the world's people (SceneWorld::people), at their starts, on the
+  // ground there, and go back to them when their navigator puts them back (a new ground, a
+  // restart). They are no one's: a pid's own functions (state, energy, display_pose, ...) answer
+  // for them, and set_intent is overruled by their navigator at the next step.
+  std::vector<std::string> people() const;
+  // (On a client, the people a host registered under their pids, as client_pump registers the
+  // room's people: peers it plays out, never predicts.)
 
   // Whether `pid`'s pose is real: it was added with pose_known, or a sample has arrived since.
   // False for an unknown pid.
@@ -301,11 +312,14 @@ public:
   // GENERIC ENTITIES (ARIADNE_WORLDS.md section 18.4). Every thing that moves in the holon's world,
   // one table: each participant's person, and the attached world's entities (its vehicles, boats).
   struct entity {
-    std::string id;         // "p:<pid>" for a participant's person, "e<id>" for a world entity
-    std::string kind;       // "person", or the entity's archetype
-    std::string controller; // what turns an intent into forces: "walker@1", or its plant
+    // "p:<pid>" for a participant's person, "n<id>" for one of the world's people (people()),
+    // "e<id>" for a world entity
+    std::string id;
+    std::string kind;       // "person" (a world person's: its archetype), or the entity's archetype
+    std::string controller; // what turns an intent into forces: its walker, or its plant
     // Who supplies the intent: "participant:<pid>", or the entity's own controller as its spec
-    // names it (nav@1, external, none); a person no one drives is its participant's.
+    // names it (nav@1, external, none); a person no one drives is its participant's; a world
+    // person's is its driver (nav@1, none).
     std::string driver;
     std::string owner;    // "server", or the participant's pid
     std::string policy;   // nav@1's policy (a .cvcnav), "" the default
@@ -596,6 +610,10 @@ public:
 private:
   struct participant {
     bool local = false;
+    // SERVER: one of the attached world's people (WorldPeople's id; 0: a participant), and the
+    // epoch of its start it was last put at.
+    std::uint64_t person = 0;
+    std::uint64_t person_epoch = 0;
     // SERVER with a world attached: the world entity it drives (0: none), its person's feet and
     // reserve while it is out of the world, and the vehicle's state as of the last step.
     std::uint64_t drives = 0;
@@ -822,6 +840,11 @@ private:
   std::uint64_t _scene_ground = 0;          // ... its ground_rev when everyone last spawned
   const void *_scene_world = nullptr;       // ... its physics world when the avatars went in
   void scene_step();                        // SERVER with a world attached: the due steps
+  // ... the world's people's bodies, as its people are now (people()), and the WorldPeople
+  // revision they were made from.
+  void sync_people();
+  std::uint64_t _people_rev = ~std::uint64_t{0};
+  void drop_people();                       // ... all of them gone (another world, none)
   void update_rides();                      // ... each driver's ride, from its vehicle
   void get_out(const std::string &pid, participant &p); // ... its person back beside it
 
@@ -845,6 +868,12 @@ private:
   std::size_t _spawn_cursor = 0; // ... round_robin's next point
   std::uint64_t _spawned = 0;    // ... the ring's next step
 };
+
+// The pid of the world's person ID (holon::people(), WorldPeople's id): "~n<id>". A participant's
+// pid never starts with '~'.
+std::string world_person_pid(std::uint64_t id);
+// Whether PID is one of the world's people's, and its id (ID untouched otherwise).
+bool world_person_id(const std::string &pid, std::uint64_t &id);
 
 } // namespace ariadne
 } // namespace cvc

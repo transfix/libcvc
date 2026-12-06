@@ -116,12 +116,14 @@ struct ScenePhysics;
 struct SceneWorldSpec;
 struct SceneColliders;
 struct vehicle_archetype;
+struct person_start;
 struct spawn_rules;
 
 // The world's telemetry rate by default (`<stats>.telemetry_hz`): how many times a second of world
 // time its lines and its vehicles' keys are written (SceneWorld::follow).
 inline constexpr double kSceneTelemetryHz = 10.0;
 class WorldVehicles;
+class WorldPeople;
 class BoatRuntime;
 class WaterRuntime;
 struct SceneWaterKeyframe;
@@ -374,6 +376,18 @@ public:
   // The vehicles (null before bind_vehicles, or without archetypes).
   WorldVehicles *vehicles();
   const WorldVehicles *vehicles() const;
+
+  // Take on the people the world starts with (Scene::person_starts, the document's world: avatars:
+  // start:; ARIADNE_WORLDS.md section 18.4, OW3): a WorldPeople, their navigator, walking on the
+  // world on's grid as the vehicles drive on it (water deeper than `swim_depth` m blocked), round
+  // its vehicles, its navigator's tick before each step. Their bodies are a holon's
+  // (holon::attach_world), which runs them as it runs its participants. from_scene does this
+  // itself; a renderer that build()s the world calls it. No starts: nothing (null).
+  void bind_people(const std::vector<person_start> &starts, double swim_depth = 1.2,
+                   std::vector<std::string> *warnings = nullptr);
+  // The people (null before bind_people, or without starts).
+  WorldPeople *people();
+  const WorldPeople *people() const;
 
   // Take on the scene's boat nodes (type: boat, at any depth; scene_boat.h): a BoatRuntime each,
   // its keys under `bind_prefix`. Each boat goes in at a sync() once its water's grid (the water

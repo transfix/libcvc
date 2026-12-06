@@ -23,6 +23,7 @@
 #include <cvc/ariadne/conference/room_avatar.h>
 #include <cvc/ariadne/conference/room_entities.h>
 #include <cvc/ariadne/conference/room_intrinsics.h>
+#include <cvc/ariadne/conference/room_people.h>
 #include <cvc/ariadne/conference/room_rules.h>
 #include <cvc/ariadne/conference/room_scene.h>
 #include <cvc/ariadne/controls.h>
@@ -1618,6 +1619,63 @@ TEST(HolonSyncTest, TheClientPumpHoldsTheVehiclesWeShow) {
   playout.pump(app, room, 1.0 / 60.0);
   cvc::ariadne::client_pump(client, app, room, "ann", 1.0 / 60.0, &playout);
   EXPECT_TRUE(client.held_entities().empty()) << "gone from the room, let go";
+}
+
+// The room's people (OW3): a person the people section lists is a peer the client registers under
+// its pid, played out from its samples; it is no participant, so neither roster loop drops it,
+// and it goes when the section drops it.
+TEST(HolonSyncTest, TheClientPumpShowsTheRoomsPeople) {
+  namespace conf = cvc::ariadne::conference;
+  cvc::app app;
+  const std::string room = "plaza";
+  conf::seed_default_scene(app, room);
+  conf::room_join(app, room, "ann");
+  body_state feet;
+  feet.position = vec3{-6.0, 5.0, 0.0};
+  cvc::ariadne::write_pose(app, room, "ann", feet, 100);
+  conf::room_person walker;
+  walker.id = 4;
+  walker.name = "walker";
+  walker.driver = "nav@1";
+  walker.color = {1.0f, 0.5f, 0.25f};
+  conf::write_room_people(app, room, {walker});
+  const std::vector<conf::room_person> back = conf::read_room_people(app, room);
+  ASSERT_EQ(back.size(), 1u);
+  EXPECT_TRUE(back.front() == walker) << "the section round-trips";
+
+  cvc::ariadne::entity_playout playout;
+  holon client(holon_role::client, cvc::ariadne::room_holon_config());
+  playout.pump(app, room, 1.0 / 60.0);
+  ASSERT_TRUE(playout.people_known());
+  cvc::ariadne::client_pump(client, app, room, "ann", 1.0 / 60.0, &playout);
+  const std::string pid = cvc::ariadne::world_person_pid(4);
+  EXPECT_EQ(pid, "~n4");
+  ASSERT_TRUE(client.has_participant(pid));
+  EXPECT_FALSE(client.pose_known(pid)) << "no sample yet: nowhere to show it";
+  EXPECT_EQ(client.participants(), std::vector<std::string>{"ann"}) << "no participant";
+  EXPECT_EQ(client.people(), std::vector<std::string>{pid});
+
+  // Its sample places it, as a peer's does.
+  body_state at;
+  at.position = vec3{3.0, 1.0, 0.0};
+  at.linear_velocity = vec3{1.2, 0.0, 0.0};
+  cvc::ariadne::pose_sample s;
+  s.pid = pid;
+  s.state = at;
+  EXPECT_EQ(cvc::ariadne::apply_pose_samples(client, {s}, 120, &playout), 1u);
+  EXPECT_TRUE(client.pose_known(pid));
+  EXPECT_FALSE(client.is_local(pid)) << "never predicted";
+  for (int i = 0; i < 3; ++i)
+    cvc::ariadne::client_pump(client, app, room, "ann", 1.0 / 60.0, &playout);
+  EXPECT_TRUE(client.has_participant(pid)) << "the roster loop leaves it be";
+
+  // Dropped from the section: gone.
+  conf::write_room_people(app, room, {});
+  playout.pump(app, room, 1.0 / 60.0);
+  cvc::ariadne::client_pump(client, app, room, "ann", 1.0 / 60.0, &playout);
+  EXPECT_FALSE(client.has_participant(pid));
+  EXPECT_TRUE(client.people().empty());
+  EXPECT_TRUE(client.has_participant("ann"));
 }
 
 // The room's avatars for the car we drive (OW5p): client_pump marks a peer aboard when a vehicle
