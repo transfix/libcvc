@@ -1193,6 +1193,21 @@ The pool's calls (`app.exec_pool()`, which is built with the app; any thread):
   steps, run seconds and memory, the last three up to 100 ms old), or `nullopt` for a pid the app
   does not know or one not published since it was made. A group publishes at the end of each run
   loop.
+- `pool.move(pid, to)` (threaded execution's S3c): move a movable process to `to`, another group
+  of its spawn set ([below](#spawn-sets)), with its pid, state, inbox and lock holds, adding no
+  step ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.15). It posts a move to the group the
+  process is in and waits for the verdict, draining that group here when this thread may (as
+  `kill_owner` does) and else waiting for it while servicing this thread's host queue. True once
+  the process is on its way to `to` (which kills it on arrival if its owner is being torn down).
+  False, posting nothing, for a pid the app does not know or in
+  group 0, or a `to` that is not another group of the process's spawn set; false after the post
+  when the process can't move now (parked, a call in flight, a watch, shared values, a lock wait,
+  not movable, ...; counted in its group's `move_counters().moves_refused`) or its group is torn
+  down first. Not from inside a pump, a host body or a callback of the pool, or the process's own
+  group's pump (`std::logic_error`, before anything is posted).
+- `pool.post_move(pid, to, done)`: the same move, posted without waiting, from any thread. True
+  when the process's group took it, and `done` (if set) is then called once with the verdict;
+  false, `done` never called, for what `move` refuses before posting.
 
 `async_scheduler::post_message` returns `bool` too: false, posting nothing, past the cap (or while
 the scheduler is destroyed). With the router on it forwards a key homed in another group there,
@@ -1257,6 +1272,11 @@ same results, and the first such spawn of each scheduler is logged.
   its last 1024 ended children (`inspect` reads it too). `owner()`, `closed()`.
 - The set reaps nothing: an ended child stays in its group's table, with its env, until the host
   reaps it between pumps (Ariadne's sweep and pycvc's batch do) or the set goes.
+- Moves (S3c): `pool.move(pid, g)` and `pool.post_move` move a movable child to another group `g`
+  of its set, never outside it. With `pool_options::force_move` (or `CVC_EXEC_FORCE_MOVE=1`, a test
+  aid) the pool moves them itself: every 10th pump of a group of a set of two or more groups, its
+  movable ready children go on to the next group of the set, round robin
+  (`pool_stats::forced_moves`). Results and step counts do not change.
 - `~spawn_set()`, on the host thread, outside a pump of its groups: closes the set (a spawn then
   raises `RuntimeError`), waits for the placements in flight, unregisters it, stops driving its
   groups, and destroys them, each killing and reaping its children. It kills nothing of the owner
