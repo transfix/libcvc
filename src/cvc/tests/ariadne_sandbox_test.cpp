@@ -19,6 +19,7 @@
 #include <cvc/ariadne/mount_scene.h>  // a mount's scene, as the realizer reads it
 #include <cvc/ariadne/net_host.h> // enable_net: the network verbs, sandboxed
 #include <cvc/ariadne/principal.h>
+#include <cvc/ariadne/program_host.h> // SH17c: a program's context with no Runtime
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_process.h> // SH17-Q9: no sandbox process, "not isolated"
 #include <cvc/ariadne/scene_geometry.h> // read_scene_node_geometry: a scene's model, read
@@ -31,6 +32,8 @@
 #include <cvc/net/http_client.h>     // have_http_backend; a redirect, from a fake transport
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h> // list_processes: a box's live processes
+#include <cvc/state/state_exec/builtins.h>        // register_fn: a host's verbs, as a hook binds
+#include <cvc/state/state_exec/exceptions.h>      // exception_summary: how a program failed
 #include <cvc/utility/archive.h>                  // pack_zip: an archive named as a model
 #include <filesystem>
 #include <fstream>
@@ -482,6 +485,85 @@ TEST(AriadneSandbox, EachAppHasItsOwnSandbox) {
   EXPECT_TRUE(contains(run_in(rb, box, "(notify-list)"), "PermissionError: notify-list"));
   EXPECT_EQ(run_in(ra, "shell.includes.other", "(state-set \"q\" (has? \"data-load\"))"), "");
   EXPECT_EQ(val(a, "shell.includes.other.q"), "true") << "an unrecorded scope is local";
+}
+
+// ARIADNE_SHELL_SH17.md 4.3 (SH17c): the program host builds a program's context and its sandbox
+// with no Runtime, loader, widgets or backend, as ari-sandbox runs one: an app, a scheduler, the
+// principals and what its owner binds.
+TEST(AriadneSandbox, AProgramHostConfinesAProgramWithoutARuntime) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  ASSERT_EQ(set_scope_principal(app, "doc.includes.box", as("file:/tmp/apps", {"granted-verb"})),
+            "");
+  se::channel_policy channels;
+  se::document_scope document;
+  int bound = 0;
+  ProgramHost::Hooks hooks;
+  hooks.fill = [&bound](ProgramContext &pc, se::exec_group *) {
+    ++bound;
+    for (const char *verb : {"host-verb", "granted-verb", "notify"})
+      se::builtins::register_fn(pc.env, verb, [verb](se::call_args) -> se::value_t {
+        return se::value_t(std::string(verb) + " ran");
+      });
+  };
+  hooks.has = [](const ProgramContext &, se::exec_group *) {
+    return ProgramHost::HasFn([](const std::string &) { return true; });
+  };
+  ProgramHost host(app, "doc", "owner#1", &channels, &document, std::move(hooks));
+  se::async_scheduler &sched = app.exec_scheduler();
+  const auto context = [&](const std::string &scope) {
+    return host.make_context(scope, sched, app.exec_async_host(), std::nullopt,
+                             std::make_shared<const NotifyScope>(), nullptr, nullptr, nullptr);
+  };
+  // Runs `program` in `env` at `scope` to its end: "" or how it failed.
+  const auto run_env = [&](const se::environment_ptr &env, const std::string &scope,
+                           const std::string &program) {
+    se::execute_options opts;
+    opts.env = env;
+    opts.owner = host.owner();
+    opts.owner_root = host.root();
+    opts.root_path = scope;
+    const int pid = sched.execute(program, opts);
+    sched.sync_run(100000, 5.0);
+    const std::optional<se::process_info> info = sched.get_process_info(pid);
+    std::string how;
+    if (info && info->status == se::process_status::failed)
+      how = se::exception_summary(sched.get_exit_exception(pid).value_or(se::value_t()));
+    else if (!info || info->status != se::process_status::terminated)
+      how = "did not end: " + sched.get_exit_error(pid).value_or("?");
+    sched.reap(pid);
+    return how;
+  };
+  const auto run = [&](const std::string &scope, const std::string &program) {
+    return run_env(context(scope)->env, scope, program);
+  };
+  const std::string box = "doc.includes.box";
+  EXPECT_TRUE(contains(run(box, "(host-verb)"),
+                       "PermissionError: host-verb: a sandboxed document (file:/tmp/apps)"));
+  EXPECT_EQ(run(box, "(begin (state-set \"granted\" (granted-verb)) (state-set \"notify\" (notify))"
+                     " (state-set \"has\" (has? \"host-verb\")) (state-set \"has_granted\""
+                     " (has? \"granted-verb\")))"),
+            "");
+  EXPECT_EQ(val(app, box + ".granted"), "granted-verb ran");
+  EXPECT_EQ(val(app, box + ".notify"), "notify ran") << "on the safe list";
+  EXPECT_EQ(val(app, box + ".has"), "false");
+  EXPECT_EQ(val(app, box + ".has_granted"), "true");
+  EXPECT_TRUE(contains(run(box, "(spawn-isolated \"1\")"),
+                       "PermissionError: spawn-isolated: not allowed in a sandbox"));
+  EXPECT_TRUE(contains(run(box, "(msg-send \"/everyone\" \"x\")"),
+                       "PermissionError: msg-send: the channel '/everyone'"));
+  // A spawned child gets the same sandbox, in a context of its own (the host's spawn_child).
+  std::vector<int> children;
+  {
+    const std::shared_ptr<ProgramContext> pc = context(box);
+    const se::spawn_setup child =
+        host.spawn_child(pc->ictx, pc->notify, pc->held, nullptr, &children);
+    EXPECT_TRUE(contains(run_env(child.env, box, "(host-verb)"), "PermissionError: host-verb"));
+  }
+  // A local scope keeps what its host binds.
+  EXPECT_EQ(run("doc", "(state-set \"local\" (host-verb))"), "");
+  EXPECT_EQ(val(app, "doc.local"), "host-verb ran");
+  EXPECT_GE(bound, 7) << "each context, the child's included, is filled by the host";
 }
 
 // ---- mounts: documents, imports, python:, datasets, scenes, requires: -----------------------

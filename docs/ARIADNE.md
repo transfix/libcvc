@@ -8176,10 +8176,22 @@ processes.max    the most such processes at once (16); past it, a document is re
 - **Without sandbox processes.** A libcvc built without protobuf has no `ari-sandbox`
   (`CVC_SANDBOX_PROCESSES`): its shell runs such a document in its own process, under the sandbox
   above, and the entry's `badge` says *not isolated*.
-- In this phase the process is not yet confined by the OS (SH17e), and the document's programs
-  still run in the shell's process (SH17c moves them). What it gives today is the process's life
-  (start, Hello, ping, close, crash and hang detection, the limit) and the application's state
-  across its pipe.
+- **Its programs** (SH17c). Every program the shell starts for the application runs in its
+  process: its `init:`, its `on_tick:`, each handler (a widget's, a menu's, a delegated key, pointer
+  event or signal, a notification's click), and what those spawn and fork. Its pids come from a
+  range of its own. Its host verbs (`notify`, the network verbs, the mount verbs and the rest) are
+  calls to the shell, which checks each one before it runs: the verb against the sandbox and the
+  application's grants as they are now, its arguments at most 64 KiB, and at most 32 calls in
+  flight, 100 a second and 8 open WebSockets. A refused call raises in the program, with the same
+  text as in process. `(has? NAME)` follows a grant at once. The shell's own `(ps)` lists its
+  processes too, and the shell's `(kill PID)` stops one. What changes for a document:
+  - its windows wait as *starting* while its `init:` runs, at most 5 s;
+  - a host verb called where its program cannot wait (a generator's body) raises a
+    `RuntimeError` saying it needs the shell;
+  - a grant withdrawn while a program runs refuses at its next call, not only in programs started
+    after it;
+  - Quit ends its spawned children too, with its process.
+- In this phase the process is not yet confined by the OS (SH17e).
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one
