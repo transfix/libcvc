@@ -81,6 +81,10 @@ public:
   room_pose_relay(const room_pose_relay &) = delete;
   room_pose_relay &operator=(const room_pose_relay &) = delete;
 
+  // A new config (the world's rate changed: its cadences in the new ticks), and every viewer's
+  // stream restarted: its next snapshot is a keyframe, everyone it sees named and absolute.
+  void restart(config c);
+
   // A transport whose connections carry the snapshots. Null or a repeat: ignored.
   void add_transport(cvc::state_transport *tp);
 

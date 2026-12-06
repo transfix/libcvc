@@ -1260,6 +1260,13 @@ bool holon::energy(const std::string &pid, avatar_energy &out) const {
   return true;
 }
 
+bool holon::set_reserve(const std::string &pid, double joules) {
+  if (_role != holon_role::server || !_world || !_world->has_avatar(pid))
+    return false;
+  _world->set_reserve(pid, joules);
+  return true;
+}
+
 bool holon::intent(const std::string &pid, avatar_intent &out) const {
   const auto it = _participants.find(pid);
   if (it == _participants.end())

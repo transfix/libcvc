@@ -334,6 +334,45 @@ TEST(PoseStream, TheRelaySendsEachViewerItsStreamAtItsRate) {
 
 // A client applies its snapshots through apply_pose_snapshot: its own avatar's sample and its
 // peers' reach the holon; a participant it has not registered yet is skipped.
+// A rate change (server.sim-hz, ARIADNE_WORLDS.md section 18.9) restarts every viewer's stream:
+// each one's next snapshot is a keyframe, at the new cadence.
+TEST(PoseStream, TheRelayRestartsEveryViewersStream) {
+  using cvc::ariadne::holon;
+  using cvc::ariadne::holon_role;
+  holon server(holon_role::server);
+  server.add_participant("a", false, walking(0, 0, 0, 0));
+  server.add_participant("b", false, walking(2, 0, 0, 0));
+  server.set_intent("a", cvc::ariadne::avatar_intent{vec3{1.0, 0.0, 0.0}}); // so each step sends
+  server.set_intent("b", cvc::ariadne::avatar_intent{vec3{0.0, 1.0, 0.0}});
+  capture_transport tp;
+  tp.connected = {"a", "b"};
+  cvc::ariadne::conference::room_pose_relay relay;
+  relay.add_transport(&tp);
+  relay.set_rtt("a", 20.0);
+  relay.set_rtt("b", 20.0);
+  const double dt = server.clock().fixed_dt();
+  std::uint64_t step = 0;
+  for (int i = 0; i < 10; ++i, ++step) {
+    server.advance(2 * dt);
+    tp.sent.clear();
+    relay.step(server, step, nullptr);
+  }
+  ASSERT_FALSE(tp.sent.empty());
+  for (const auto &[viewer, snap] : tp.sent)
+    EXPECT_NE(snap.base_seq, 0u) << viewer << ": past its first keyframe";
+  cvc::ariadne::conference::room_pose_relay::config c;
+  c.heartbeat_ticks = 60;
+  relay.restart(c);
+  server.advance(2 * dt);
+  tp.sent.clear();
+  relay.step(server, step++, nullptr);
+  ASSERT_EQ(tp.sent.size(), 2u);
+  for (const auto &[viewer, snap] : tp.sent) {
+    EXPECT_EQ(snap.base_seq, 0u) << viewer << ": a keyframe";
+    EXPECT_EQ(snap.entries.size(), 2u) << viewer << ": everyone, named";
+  }
+}
+
 TEST(PoseStream, AClientAppliesItsSnapshotsToItsHolon) {
   using cvc::ariadne::holon;
   using cvc::ariadne::holon_role;

@@ -2014,3 +2014,39 @@ TEST(HolonSyncTest, TheClientPumpPredictsTheBoatWeDriveOnTheWater) {
   EXPECT_TRUE(client.predicts_vehicle("ann"));
   EXPECT_NEAR(client.state("ann").position.z, 0.0, 0.5) << "afloat at the water's top";
 }
+
+// A rate change (server.sim-hz, ARIADNE_WORLDS.md section 18.9) builds the relay's holon again: its
+// participants carried on where they stand, at rest, with their reserves; the clock carrying on
+// from the old tick.
+TEST(HolonSyncTest, AServerHolonsParticipantsCarryIntoOneAtAnotherRate) {
+  using cvc::ariadne::holon;
+  using cvc::ariadne::holon_role;
+  holon old(holon_role::server, cvc::ariadne::room_holon_config(120.0));
+  cvc::physics::body_state a, b;
+  a.position = {1.0, 2.0, 0.0};
+  b.position = {-3.0, 4.0, 0.0};
+  old.add_participant("A", false, a);
+  old.add_participant("B", false, b);
+  old.advance(0.5);
+  const bool energy = old.set_reserve("A", 1234.0);
+  const std::vector<cvc::ariadne::carried_participant> carried =
+      cvc::ariadne::carry_participants(old);
+  ASSERT_EQ(carried.size(), 2u);
+  const std::uint64_t tick = old.tick();
+  holon h(holon_role::server, cvc::ariadne::room_holon_config(60.0));
+  EXPECT_DOUBLE_EQ(h.clock().fixed_dt(), 1.0 / 60.0);
+  h.clock().seek_tick(tick + 1);
+  cvc::ariadne::restore_participants(h, carried);
+  EXPECT_TRUE(h.has_participant("A"));
+  EXPECT_TRUE(h.has_participant("B"));
+  EXPECT_NEAR(h.state("A").position.x, old.state("A").position.x, 1e-6);
+  EXPECT_NEAR(h.state("B").position.y, old.state("B").position.y, 1e-6);
+  EXPECT_EQ(h.tick(), tick + 1) << "ticks carry on";
+  if (energy) {
+    cvc::ariadne::avatar_energy e;
+    ASSERT_TRUE(h.energy("A", e));
+    EXPECT_NEAR(e.reserve, 1234.0, 1e-6);
+  }
+  h.advance(0.5);
+  EXPECT_GT(h.tick(), tick + 1);
+}
