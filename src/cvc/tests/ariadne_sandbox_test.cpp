@@ -1261,13 +1261,15 @@ root:
 // path beside the document, so a sandboxed one's never does.
 TEST_F(MountFixture, ASandboxedSceneFileIsNeverTheWorkingDirectorys) {
   rt().set_scene_capable(true);
-  const fs::path cwd_file = fs::current_path() / "ariadne_sandbox_cwd_only.off";
+  // The working directory is every copy of the binary's: the file's name is this process's.
+  const std::string cwd_name = "ariadne_sandbox_cwd_only_" + cvc_test::process_id() + ".off";
+  const fs::path cwd_file = fs::current_path() / cwd_name;
   std::ofstream(cwd_file, std::ios::binary) << "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
   const fs::path doc = write_file(dir, "apps/cwd.ari", R"(meta: { name: Cwd, min_libcvc: "0.0.0" }
 scene:
   nodes:
     - id: model
-      source: { file: ariadne_sandbox_cwd_only.off }
+      source: { file: )" + cwd_name + R"( }
 root:
   - text: hi
 )");

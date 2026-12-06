@@ -315,8 +315,9 @@ TEST(AriadneSceneWorld, AGeometryNodesRelativeSourceIsTheDocuments) {
   EXPECT_TRUE(read_scene_node_geometry(app, n, g, field, &warnings))
       << (warnings.empty() ? std::string() : warnings.front());
   EXPECT_EQ(g.const_points().size(), 3u);
-  // The working directory's, when the document's directory has none.
-  const std::string cwd_name = "ari_rel_cwd_only.off";
+  // The working directory's, when the document's directory has none. Every copy of the binary
+  // works there, so the file's name is this process's.
+  const std::string cwd_name = "ari_rel_cwd_only_" + cvc_test::process_id() + ".off";
   cvc::write_geometry(app, tri, cwd_name);
   const ResolvedFile here = resolve_node_file(app, cwd_name, dir.string());
   EXPECT_TRUE(here.ok && fs::equivalent(here.path, fs::current_path(ec) / cwd_name, ec))
@@ -2854,8 +2855,8 @@ TEST(AriadneWorldVehicles, AFleetHasANavigatorAndAPolicyOfItsOwn) {
   REQUIRE_YAML();
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
-  const std::string weights =
-      (fs::path(::testing::TempDir()) / "fleet_policy.cvcnav").generic_string();
+  TempFiles tmp;
+  const std::string weights = tmp.add("fleet_policy.cvcnav").generic_string();
   cvc::nav::coef_mlp::default_biased().save(weights, "a fleet test's weights");
   const std::string key = cvc::nav::policy_library().get({weights, ""}).key; // sha256:<hex>
   std::string doc = kFleetDoc;

@@ -35,7 +35,9 @@
 
 namespace cvc_test {
 
-inline std::string temp_pid() {
+// This process's id, as text: the tag that makes a name this process's. A file a test must put in
+// the working directory, which every copy of the binary shares too, is named with it.
+inline std::string process_id() {
 #ifdef _WIN32
   return std::to_string(static_cast<long long>(::_getpid()));
 #else
@@ -57,14 +59,14 @@ inline std::filesystem::path tagged_temp_path(const std::string &name, const std
 inline std::filesystem::path own_temp_path(const std::string &name) {
   const long long count =
       static_cast<long long>(std::chrono::steady_clock::now().time_since_epoch().count());
-  return tagged_temp_path(name, "_" + temp_pid() + "_" + std::to_string(count));
+  return tagged_temp_path(name, "_" + process_id() + "_" + std::to_string(count));
 }
 
 // `name` under the temp directory, tagged with this process's id alone, so it is the same on every
 // call: the folder of a helper that many cases write through. They share it one after another, as
 // they shared the fixed folder, and no other process does. Left in place, as the fixed folder was.
 inline std::filesystem::path process_temp_path(const std::string &name) {
-  return tagged_temp_path(name, "_" + temp_pid());
+  return tagged_temp_path(name, "_" + process_id());
 }
 
 // The folder own_temp_path(name), removed with whatever is in it when this goes out of scope. It is
