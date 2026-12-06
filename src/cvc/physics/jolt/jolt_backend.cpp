@@ -29,6 +29,7 @@
 // clang-format on
 
 #include "../backend_impl.h"
+#include "jolt_groups.h"
 #include "jolt_material.h"
 #include "jolt_vehicle_controller.h"
 
@@ -45,7 +46,6 @@
 #include <Jolt/Physics/Collision/CollidePointResult.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
-#include <Jolt/Physics/Collision/GroupFilter.h>
 #include <Jolt/Physics/Collision/PhysicsMaterial.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
@@ -196,19 +196,6 @@ class object_vs_broad_phase_filter final : public JPH::ObjectVsBroadPhaseLayerFi
 public:
   bool ShouldCollide(JPH::ObjectLayer layer, JPH::BroadPhaseLayer bp) const override {
     return layer == layers::moving || bp == JPH::BroadPhaseLayer(layers::moving);
-  }
-};
-
-// The collision groups (world::set_collision_group, OW7i): two bodies in different groups,
-// neither none, never meet; a body in a group meets those in none and in its own. Only a body in a
-// group carries this filter, so a pair with one in none passes it (CollisionGroup::CanCollide asks
-// whichever has a filter).
-class collision_groups final : public JPH::GroupFilter {
-public:
-  bool CanCollide(const JPH::CollisionGroup &a, const JPH::CollisionGroup &b) const override {
-    const JPH::CollisionGroup::GroupID ga = a.GetGroupID(), gb = b.GetGroupID();
-    return ga == JPH::CollisionGroup::cInvalidGroup || gb == JPH::CollisionGroup::cInvalidGroup ||
-           ga == gb;
   }
 };
 
