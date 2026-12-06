@@ -4552,6 +4552,110 @@ bool WorldVehicles::set_goal(std::uint64_t id, double x, double y) {
   return false;
 }
 
+bool WorldVehicles::set_policy(std::uint64_t id, const std::string &policy,
+                               const std::string &sha256, std::string *why) {
+  impl &d = *_impl;
+  const auto fail = [&](std::string w) {
+    if (why)
+      *why = std::move(w);
+    return false;
+  };
+  impl::entity *e = d.entity_by_id(id);
+  if (!e)
+    return fail("no entity " + std::to_string(id));
+  if (e->spec.controller != "nav@1")
+    return fail("entity " + std::to_string(id) + " drives on " + e->spec.controller +
+                ", not nav@1");
+  try {
+    std::shared_ptr<const cvc::nav::coef_mlp> model;
+    std::string key;
+    if (!policy.empty()) {
+      const cvc::nav::policy_library::entry p =
+          d.policies.get(cvc::nav::policy_ref{policy, sha256});
+      model = p.model;
+      key = p.key;
+    } else if (e->group >= 0) { // its fleet's
+      const impl::fleet_group &g = d.groups[static_cast<std::size_t>(e->group)];
+      model = g.model.model;
+      key = model ? g.model.key : std::string();
+    }
+    impl::fleet *f = d.fleet_of(*e);
+    if (const int i = d.index(*e); f && i >= 0) {
+      if (model)
+        f->sim->set_policy(i, model, key);
+      else
+        f->sim->reset_policy(i);
+    }
+  } catch (const std::exception &ex) {
+    return fail(ex.what());
+  }
+  e->spec.policy = policy;
+  e->spec.policy_sha256 = policy.empty() ? std::string() : sha256;
+  return true;
+}
+
+bool WorldVehicles::policy_of(std::uint64_t id, std::string &policy, std::string &key) const {
+  const impl &d = *_impl;
+  for (const impl::entity &e : d.ents)
+    if (e.id == id) {
+      policy = e.spec.policy;
+      key.clear();
+      const impl::fleet *f = d.fleet_of(e);
+      if (const int i = d.index(e); f && i >= 0)
+        key = f->sim->policy_key(f->sim->policy_of(i));
+      return true;
+    }
+  return false;
+}
+
+bool WorldVehicles::drive_telemetry(std::uint64_t id, cvc::nav::drive_telemetry &out) const {
+  const impl &d = *_impl;
+  for (const impl::entity &e : d.ents)
+    if (e.id == id) {
+      const impl::fleet *f = d.fleet_of(e);
+      const int i = d.index(e);
+      if (!f || i < 0)
+        return false;
+      const cvc::nav::drive_telemetry *tel = f->sim->drive_telemetry_data();
+      if (!tel)
+        return false;
+      out = tel[i];
+      return true;
+    }
+  return false;
+}
+
+float grid_ray_range(const nav::world_grid &g, double x, double y, double angle, double range) {
+  const double step = std::max(0.05, 0.5 * g.cell());
+  const double dx = std::cos(angle), dy = std::sin(angle);
+  for (double s = step; s < range; s += step)
+    if (g.occupied(x + s * dx, y + s * dy))
+      return static_cast<float>(s);
+  return static_cast<float>(range);
+}
+
+WorldVehicles::entity_rays WorldVehicles::rays(int count, double range, double fov,
+                                               const std::vector<std::uint64_t> &ids) const {
+  entity_rays out;
+  out.range = range;
+  const std::shared_ptr<const nav::world_grid> g = grid();
+  if (!g || count <= 0)
+    return out;
+  constexpr double kTurn = 6.283185307179586;
+  for (int k = 0; k < count; ++k)
+    out.angles.push_back(fov >= kTurn ? -0.5 * kTurn + kTurn * k / count
+                         : count == 1 ? 0.0
+                                      : -0.5 * fov + fov * k / (count - 1));
+  for (const entity_info &e : entities()) {
+    if (!e.placed || (!ids.empty() && std::find(ids.begin(), ids.end(), e.id) == ids.end()))
+      continue;
+    out.id.push_back(e.id);
+    for (const double a : out.angles)
+      out.ranges.push_back(grid_ray_range(*g, e.x, e.y, e.yaw + a, range));
+  }
+  return out;
+}
+
 double WorldVehicles::tick_seconds() const {
   return _impl->ready ? _impl->every * _impl->world->config().fixed_dt : 0.0;
 }

@@ -5393,6 +5393,8 @@ or host can write as well.
   nodes bound to `NAME` keep drawing the old dataset until the new one is ready.
 - `(data-generate NAME GENERATOR [PARAMS])` points `data.NAME` at a made dataset, PARAMS a JSON
   object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`.
+- Both resolve a relative path against the directory of the calling program's document: a mounted
+  document's programs use its own, as its `data:` block does.
 - `(data-open NAME FILE [AS])` points `data.NAME` at a file the user picked and starts reading it.
   FILE is a handle that `file-dialog` or `file-pick` returned (§5.32, §10.8), or the dict they
   return. The file goes through the same decoders as a fetched one (AS, else by its name: a
