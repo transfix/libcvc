@@ -74,6 +74,7 @@ print("B2. curated raw imgui_* subset present + collision-free with ui_*")
 imgui_fns = (
     "imgui_begin",
     "imgui_end",
+    "imgui_drag_window_anywhere",
     "imgui_same_line",
     "imgui_separator",
     "imgui_spacing",

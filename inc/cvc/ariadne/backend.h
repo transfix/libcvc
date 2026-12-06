@@ -282,6 +282,58 @@ bool heatmap_color(const std::vector<HeatmapStop> &ramp, double v, float rgb[3])
 // A table's header text (Backend::table_header): `label`, and for the column the table is sorted
 // by (`dir` 1 ascending, -1 descending; 0 none) " ▲" or " ▼", or " ^" / " v" without `unicode`.
 std::string table_header_text(const std::string &label, int dir, bool unicode = true);
+// A table's row, as the core hands it to begin_table_row: whether it is selected, whether the
+// table's rows select (`select`, false: they only take a double-click or a menu) and whether many
+// may be (`multi`).
+struct TableRowOptions {
+  bool selected = false;
+  bool select = true;
+  bool multi = false;
+  int rows = 0; // how many rows the table has (a terminal's arrow keys stop at its ends)
+};
+// What the user did to a row this frame (begin_table_row). `clicked`: it was clicked somewhere
+// that takes no click of its own (not a button in a cell), or Space while it has the focus, with
+// Ctrl (`ctrl`: toggle it) or Shift (`shift`: the range to it) held. `activated`: double-clicked,
+// or Enter while it has the focus. `context`: a context menu was asked for on it (a right-click on
+// it, the Menu key or Shift+F10 while it has the focus). `step`: the focus moved off it to the row
+// above (-1) or below (+1) with the arrow keys, the selection going with it (Shift held: extended).
+struct TableRowEvent {
+  bool clicked = false;
+  bool ctrl = false, shift = false;
+  bool activated = false;
+  bool context = false;
+  int step = 0;
+};
+// A tree's visible node (Kind::Tree, Backend::tree): its key under the root (`id`, stable), its
+// text, how deep it is (0: a child of the root), whether it has children to open onto (`branch`),
+// whether it is open and whether it is selected. A node's children follow it, one deeper.
+struct TreeNodeView {
+  std::string id;
+  std::string label;
+  int depth = 0;
+  bool branch = false;
+  bool open = false;
+  bool selected = false;
+};
+struct TreeView {
+  std::vector<TreeNodeView> nodes; // the visible nodes, in order: an open node's children follow it
+  bool select = true;              // a click selects (false: select: none)
+  bool multi = false;              // several may be selected
+  int rows = 0;                    // lines tall where the backend scrolls (0: as tall as it is)
+  std::string empty;               // shown when there are no nodes ("" nothing)
+};
+// What the user did to a tree this frame, each an index into TreeView::nodes (-1: nothing).
+// `toggled`: open or close it (its arrow clicked; Right / Left in a terminal). `clicked`: selected
+// by a click on its text, or Space, with `ctrl` / `shift` held (toggle / range), or reached by the
+// arrow keys (the focus and the selection move together). `activated`: double-clicked, or Enter.
+// `context`: a context menu was asked for on it.
+struct TreeEvent {
+  int toggled = -1;
+  int clicked = -1;
+  bool ctrl = false, shift = false;
+  int activated = -1;
+  int context = -1;
+};
 // What the core hands a backend to draw a settings editor (Kind::Settings): the keys under its
 // root and the branches that hold them, in the order drawn, each key's editor chosen from its
 // metadata (settings_kind). A node's children follow it, one `depth` deeper.
@@ -632,6 +684,11 @@ public:
   // its edges or corners (a maximize still fills it). Called before every begin_window. Default:
   // ignored (a backend whose windows the user can't resize).
   virtual void next_window_resizable(bool resizable) { (void)resizable; }
+  // §5.9 `drag_anywhere:`, for the NEXT begin_window: true, and the window moves when dragged from
+  // anywhere in it, not only by its title bar (the default), and a drag over its body is the
+  // window's rather than a text selection's (§5.28). Called before every begin_window. Default:
+  // ignored (a backend whose windows move by their title bar or frame only: FTXUI, tvision).
+  virtual void next_window_drag_anywhere(bool anywhere) { (void)anywhere; }
   // §5.32 the NEXT begin_window is a modal window (a `modal:` window, a message box, a file
   // dialog): while it is open the core draws every other window and the menu bar disabled, so they
   // take no input, and raises it when it opens. A backend may also centre it when it first appears
@@ -855,6 +912,22 @@ public:
   // (its arrow ASCII where unicode_glyphs() is false) and item_clicked(), so every backend has one.
   // Defined in table_emit.cpp.
   virtual bool table_header(const std::string &label, int dir, bool sortable);
+  // A table row that selects, activates or has a menu (Kind::Table with select:, on_activate: or
+  // context_menu:): begin_table_row right after grid_next_cell opened the row's first cell, before
+  // its widgets, and end_table_row after its last cell's, before the next row's first cell. `id`
+  // is the row's identity (under its push_id). The backend draws the row selected or not and
+  // reports what the user did to it (TableRowEvent); a widget in a cell that takes clicks (a
+  // button) keeps them. By default a checkbox ahead of the first cell's widgets, its click a
+  // row's (a toggle when `multi`), so every backend selects; no activation or menu. Defined in
+  // table_emit.cpp.
+  virtual TableRowEvent begin_table_row(const char *id, int row, const TableRowOptions &o);
+  virtual void end_table_row() {}
+  // A tree (Kind::Tree) titled `label` ("" none), `id` its identity: TreeView's visible nodes,
+  // each indented by its depth, a branch with its open / closed mark. Returns what the user did
+  // (TreeEvent). By default each node is a button of its marks and text, drawn chosen when it is
+  // selected: a click on it selects it, and on a branch already selected opens or closes it, so
+  // every backend has one. Defined in tree_emit.cpp.
+  virtual TreeEvent tree(const char *label, const char *id, const TreeView &view);
   // A settings editor (Kind::Settings) titled `label` ("" none), `id` its identity; see
   // SettingsSpec. By default a flat list from this backend's own widgets, so every backend has
   // one: the search box, then each group as a "[title]" line (and a reset when it has keys to

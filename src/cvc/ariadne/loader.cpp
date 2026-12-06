@@ -399,16 +399,16 @@ namespace {
 // ORDER MATTERS: the short-form dispatch (widget_type) takes the FIRST of these present as a key,
 // so color comes last — a tf_editor's own config may carry a `color:` node list, and a text, radio,
 // button or menu item a `color:` of its own (§5.26) — and progress and plot precede overlay, their
-// caption. A chart's keys name no widget type, nor do a heatmap's, a settings editor's or a
-// table's.
+// caption. A chart's keys name no widget type, nor do a heatmap's, a settings editor's, a
+// table's or a tree's.
 constexpr const char *kBuiltinWidgetTypes[] = {
     "group",        "menubar",     "menu",         "menu_item", "window",    "progress",
     "plot",         "chart",       "settings",     "overlay",   "panel",     "text",
     "checkbox",     "slider_int",  "slider_float", "combo",     "radio",     "radio_row",
     "input_text",   "input_int",   "tf_editor",    "image",     "button",    "separator",
     "windows_menu", "spinner",     "video",        "audio",     "text_view", "message_input",
-    "tray_icon",    "tabs",        "list",         "heatmap",   "table",     "app_settings",
-    "message_box",  "file_dialog", "color"};
+    "tray_icon",    "tabs",        "list",         "heatmap",   "table",     "tree",
+    "app_settings", "message_box", "file_dialog",  "color"};
 } // namespace
 
 bool is_builtin_widget_type(const std::string &type) {
@@ -527,6 +527,9 @@ struct Ctx {
   // grants:/deny: and argv: keys. Read for the top site alone; a sub-Ctx never has them.
   const GrantSet *site_grants = nullptr;
   const std::vector<std::string> *site_argv = nullptr;
+  // load_mount's: the fragment opens as a mounts: entry, an application, so its relay: block is
+  // carried for the host to join (transfix/libcvc#1683). Read for the top site alone.
+  bool site_is_app = false;
   // ARIADNE_SHELL.md 4.12 (SH12) who a mounts: entry's document runs as, when that is sandboxed:
   // every document, import and colour table it reads must be one sandbox_uri_refusal allows, and
   // a python: block in any of its fragments refuses it. Null: trusted, as before. A sub-Ctx keeps
@@ -2522,6 +2525,7 @@ CVC_ARI_NOINLINE void window_keys(Ctx &ctx, const YAML::Node &n, const std::stri
   w.start_maximized = start_maximized(ctx, n, label); // §5.9 maximized: true | phone
   w.resizable = flag(n, "resizable", true);           // §5.9 the user resizes it by an edge
   w.modal = flag(n, "modal", false);                  // §5.32 the others take no input meanwhile
+  w.drag_anywhere = flag(n, "drag_anywhere", false);  // §5.9 its body moves it too
 }
 
 // A window or an overlay: its title (the label) and its children.
@@ -2597,9 +2601,35 @@ CVC_ARI_NOINLINE void parse_tabs(Ctx &ctx, const YAML::Node &n, const std::strin
   }
 }
 
+// A table's rows' or a tree's nodes' selection: `select:` (none, single or multi; a flag is single
+// or none; `dflt` without one, or single when a selection: key is given), the `selection:` key it
+// is kept at, and the `on_select:` and `on_activate:` handlers.
+CVC_ARI_NOINLINE void parse_row_select(Ctx &ctx, const YAML::Node &n, const std::string &name,
+                                       SelectMode dflt, RowSelect &out) {
+  out.selection = str(n, "selection");
+  out.on_select = str(n, "on_select");
+  out.on_activate = str(n, "on_activate");
+  out.mode = !out.selection.empty() && dflt == SelectMode::Off ? SelectMode::Single : dflt;
+  if (const YAML::Node s = n["select"]; s) {
+    const std::string v = s.IsScalar() ? s.Scalar() : std::string();
+    if (v == "none")
+      out.mode = SelectMode::Off;
+    else if (v == "single")
+      out.mode = SelectMode::Single;
+    else if (v == "multi" || v == "multiple")
+      out.mode = SelectMode::Multi;
+    else if (s.IsScalar() && (flag_scalar(s, false) || !flag_scalar(s, true)))
+      out.mode = flag_scalar(s, false) ? SelectMode::Single : SelectMode::Off;
+    else
+      ctx.warn(name + ": select: '" + v + "' is not none, single or multi — ignored");
+  }
+  if (out.mode == SelectMode::Off && !out.on_select.empty())
+    ctx.warn(name + ": on_select: with select: none never runs");
+}
+
 // A table's keys besides its cells: the sort's bind and on:, its columns (each a label, a width as
 // a col_widths entry takes it, and a sort key), rows:, and the grid they make (resizable: by
-// default, borders:, the header row).
+// default, borders:, the header row); and its rows' selection (parse_row_select) with row_key:.
 CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::string &label,
                                  Widget &w) {
   const std::string name = "ari: table '" + (has(n, "id") ? str(n, "id") : label) + "'";
@@ -2629,6 +2659,42 @@ CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::strin
   parse_borders(n["borders"], w.layout);
   if (!has(n, "rows"))
     ctx.warn(name + " has no rows: — it draws its header alone");
+  if (has(n, "select") || has(n, "selection") || has(n, "on_select") || has(n, "on_activate") ||
+      has(n, "row_key")) {
+    auto spec = std::make_shared<TableSpec>(*w.table);
+    parse_row_select(ctx, n, name, SelectMode::Off, spec->select);
+    spec->row_key = str(n, "row_key");
+    if (!spec->row_key.empty() && spec->select.mode == SelectMode::Off)
+      ctx.warn(name + ": row_key: names rows for a selection, and it has no select: — unused");
+    w.table = std::move(spec);
+  }
+}
+
+// A tree over the children of its bind: (each node opening onto its own), selected into a key,
+// with its label field, how deep it goes, its height and its handlers.
+CVC_ARI_NOINLINE void parse_tree(Ctx &ctx, const YAML::Node &n, const std::string &label,
+                                 Widget &w) {
+  const std::string name = "ari: tree '" + (has(n, "id") ? str(n, "id") : label) + "'";
+  w = tree(std::string(), str(n, "bind"));
+  w.label = label;
+  auto spec = std::make_shared<TreeSpec>();
+  parse_row_select(ctx, n, name, SelectMode::Single, spec->select);
+  spec->field = str(n, "field");
+  spec->on_expand = str(n, "on_expand");
+  spec->empty = str(n, "empty");
+  for (auto [key, out] : {std::pair<const char *, int *>{"depth", &spec->depth},
+                          std::pair<const char *, int *>{"rows", &spec->rows}}) {
+    if (!has(n, key))
+      continue;
+    const double v = num(n, key, -1.0);
+    if (v < 0.0)
+      ctx.warn(name + ": " + key + ": is a count, 0 or more — ignored");
+    else
+      *out = static_cast<int>(std::min(v, 1e6));
+  }
+  w.tree = std::move(spec);
+  if (w.bind.empty())
+    ctx.warn(name + " has no bind: — it has no root, and shows nothing");
 }
 
 // A table: its keys, then its cells (the row template, one per column), as many as it has columns.
@@ -2760,6 +2826,8 @@ void parse_widget_impl(Ctx &ctx, const YAML::Node &n, Widget &w) {
     parse_window(ctx, n, label, w);
   else if (type == "tabs")
     parse_tabs(ctx, n, label, w);
+  else if (type == "tree")
+    parse_tree(ctx, n, label, w);
   else if (type == "table")
     parse_table(ctx, n, label, w);
   else if (parse_leaf(ctx, n, type, label, w))
@@ -3009,15 +3077,16 @@ CVC_ARI_NOINLINE void common_keys(Ctx &ctx, const YAML::Node &n, Widget &w) {
   }
 }
 
-// §5.30 a right-click menu over a window, a group or a viewport (a scene view: any custom
-// widget is one item, and a viewport adds its pick to the menu's event).
+// §5.30 a right-click menu over a window, a group, a table, a tree or a viewport (a scene view: any
+// custom widget is one item, and a viewport adds its pick to the menu's event).
 CVC_ARI_NOINLINE void widget_context_menu(Ctx &ctx, const YAML::Node &n, Widget &w) {
-  if (w.kind == Kind::Window || w.kind == Kind::Group || w.kind == Kind::Custom)
+  if (w.kind == Kind::Window || w.kind == Kind::Group || w.kind == Kind::Custom ||
+      w.kind == Kind::Table || w.kind == Kind::Tree)
     parse_context_menu(ctx, n["context_menu"], w, "'" + (w.id.empty() ? w.label : w.id) + "': ");
   else
     ctx.warn("ari: '" + (w.id.empty() ? w.label : w.id) +
-             "': context_menu: goes on a window, a group, a viewport or the document — "
-             "ignored here");
+             "': context_menu: goes on a window, a group, a viewport, a table, a tree or the "
+             "document — ignored here");
 }
 
 // Nested repeat is single-level: only one `{i}` token exists, so an inner repeat cannot
@@ -3709,6 +3778,8 @@ CVC_ARI_NOINLINE void include_site_keys(Ctx &ctx, const YAML::Node &n, Widget &w
       w.resizable = flag(n, "resizable", true);
     if (n["modal"]) // §5.32 a component's window opened as a dialog
       w.modal = flag(n, "modal", false);
+    if (n["drag_anywhere"]) // §5.9
+      w.drag_anywhere = flag(n, "drag_anywhere", false);
   }
 }
 
@@ -4108,6 +4179,17 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
     else
       ctx.warn("ari: load '" + uri +
                "': the fragment's on_tick: must be a scalar state_exec script string — ignored");
+  }
+  // ARIADNE.md §9.8.3 its relay: block (transfix/libcvc#1683): a mounts: entry's is carried for the
+  // host, which joins it as the application opens (relay_session.h's pool). A load: module is part
+  // of its document, which holds the relay: block.
+  if (frag.IsMap() && frag["relay"]) {
+    if (ctx.site_is_app)
+      w.relay = std::make_shared<const Value>(to_value(frag["relay"]));
+    else
+      ctx.warn("ari: load '" + uri +
+               "': the fragment's relay: block is joined only when it opens as an application (a "
+               "mounts: entry); as a load: module it is ignored");
   }
   // §7.6 and its requires: (parsed as it opened, open_mount), which AppRuntime checks against the
   // host like the document's, its grant tokens against what it was granted.
@@ -7184,6 +7266,7 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     ctx.held = req.held_by;
     ctx.site_grants = req.grants.get(); // null: the site has no grants:, so the defaults
     ctx.site_argv = req.has_argv ? &req.argv : nullptr;
+    ctx.site_is_app = true;
     // ARIADNE_SHELL.md 4.12 who it runs as: a sandboxed one reads only what the sandbox lets it.
     if (!req.principal.empty() && sandboxed_principal(req.principal)) {
       auto who = std::make_shared<ScopePrincipal>();

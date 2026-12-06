@@ -7,7 +7,9 @@
 # on_tick starts both components' runs as their Run buttons do, and their steps put the features,
 # helices and sheets in the dataset, which the scene draws inside the see-through surface. The
 # document keeps golden.wait at 1 until both are in, so the harness (cvcgl_ari_golden.cpp) steps on
-# until they are shown. Local runs find 20 helices, 2 sheets, 2 tunnels and 29 pockets.
+# until they are shown. Local runs find 20 helices, 2 sheets, 2 tunnels and 29 pockets. macOS CI's
+# arm64 runner blurs a surface with 4 more triangles and finds 30 pockets, so it compares with its
+# own frame, protein_features.macos.png.
 
 meta:
   name: golden protein features

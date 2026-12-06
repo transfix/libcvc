@@ -19,6 +19,7 @@
 #include <cvc/ariadne/widget.h>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace cvc {
 class app;
@@ -44,6 +45,22 @@ struct TableHeaderContext {
 // inside the grid the caller opened. A click on a sortable header writes the next sort to
 // ctx.sort_path (and ctx.sort), then enqueues `w.on`. True when a click changed the sort.
 bool emit_table_header(TableHeaderContext &ctx, const Widget &w);
+
+// ---- selection (a table's rows, a tree's nodes) ------------------------------------------------
+
+// The keys a selection's text holds: one a line, blank lines dropped ("" : none).
+std::vector<std::string> selection_keys(const std::string &text);
+// The text that holds `keys`: one a line.
+std::string selection_text(const std::vector<std::string> &keys);
+
+// A click on item `at` of `order` (every item's key, in the order shown) with Ctrl / Shift held,
+// applied to the selected `keys` as `mode` selects. `anchor` is where a Shift range starts: a
+// plain or a Ctrl click moves it to the item, a Shift click keeps it (an anchor not shown is the
+// item). Single: the item alone (Ctrl on the selected item: none). Multi: the item alone; Ctrl
+// toggles it; Shift takes the range from the anchor to it, and Ctrl+Shift adds the range. True
+// when the selection changed.
+bool selection_click(SelectMode mode, const std::vector<std::string> &order, int at, bool ctrl,
+                     bool shift, std::vector<std::string> &keys, std::string &anchor);
 
 } // namespace ariadne
 } // namespace cvc

@@ -122,6 +122,9 @@ public:
     std::string id, anchor;
     std::unique_ptr<SceneGraph> sg;
     RealizedScene realized;
+    // OW7g: its world in a local holon of its own (start_world_thread), after it: it goes first.
+    std::unique_ptr<ari::world_worker> worker;
+    bool worker_tried = false;
   };
   const OtherScene *other_scene(const std::string &id) const {
     for (const auto &s : scenes_)
@@ -140,6 +143,9 @@ public:
     std::string id, anchor;
     std::unique_ptr<SceneGraph> sg;
     RealizedScene realized; // after sg: it goes first (a rig's lights leave the graph)
+    // OW7g: its world in a local holon of its own, on its clock (start_world_thread).
+    std::unique_ptr<ari::world_worker> worker;
+    bool worker_tried = false;
     std::vector<std::unique_ptr<OtherScene>> scenes;
     SceneAssetCache assets;
     bool hold = false; // its world holds while no view draws it (hold_mount)
@@ -456,58 +462,105 @@ public:
       stop_world_thread();
     world_thread_ = on;
   }
-  // At a frame's start, before its lock: a worker whose step threw goes (tick_scene stopped the
+  // At a frame's start, before its locks: a worker whose step threw goes (tick_scene stopped the
   // physics when it saw it), and a scene with a world gets one, once (OW7e: the host's world is
   // always a local holon's): on a thread of its own when asked and `live` (no fixed clock), else on
-  // the frame's thread, stepped where follow() would be (tick_scene).
+  // the frame's thread, stepped where follow() would be (tick_scene). OW7g: every world the
+  // adapter draws, each in a holon of its own on its own clock: the main scene's, the document's
+  // scenes: entries', and each mounted scene's and its scenes:'.
   void start_world_thread(bool live) {
-    if (world_worker_ && !world_worker_->error().empty()) {
-      local_user_.reset(); // before its worker
-      realized_.world_worker = nullptr;
-      world_worker_.reset();
-    }
-    // A thread asked for (the host's --world-thread, or the scene's world: { thread: true }); in a
-    // build without threads (single-thread wasm), the frame's thread.
-    const bool asked = world_thread_ || realized_.world_thread;
-    const bool threaded = asked && live && ari::world_worker::available();
-    if (world_worker_ && world_worker_->threaded() != threaded) {
-      stop_world_thread(); // the clock went fixed (or live): the other mode, from this frame
-    }
-    if (world_thread_tried_ || !haveScene_ || !realized_.world || !realized_.physics_binding ||
-        !realized_.app)
-      return;
-    world_thread_tried_ = true;
-    RealizedScene *r = &realized_; // the adapter's: it doesn't move while the worker runs
-    ari::world_worker::options o;
-    o.threaded = threaded;
-    if (realized_.clock.max_lag > 0.0) // the scene's clock: { max_lag }, else kSimCatchup
-      o.max_lag = realized_.clock.max_lag;
-    o.capture = [r] { // on the worker, under the lock: the binding may be a restart's new one
-      if (r->physics_binding)
-        r->physics_binding->tracker().capture();
+    // A thread asked for: the host's --world-thread for every world, or a scene's own world: {
+    // thread: true } for its world. In a build without threads (single-thread wasm), and on a
+    // fixed clock, the frame's thread.
+    const bool can = live && ari::world_worker::available();
+    const auto threaded_for = [&](const RealizedScene &r) {
+      return can && (world_thread_ || r.world_thread);
     };
-    try {
-      world_worker_ =
-          std::make_unique<ari::world_worker>(*realized_.world, realized_.app->world_clock(), o);
-      realized_.world_worker = world_worker_.get();
-      realized_.app->log(threaded ? 1 : 2,
-                         threaded ? "ari: the scene's world steps on a thread of its own, in a "
-                                    "local holon\n"
-                                  : "ari: the scene's world steps in a local holon, on the "
-                                    "frame's thread\n");
-    } catch (const std::exception &e) {
-      // No holon for it (no Jolt, a quantum no holon runs at): the frame follows the world itself.
-      realized_.app->log(threaded ? 1 : 2,
-                         std::string("ari: the scene's world steps on the frame's thread, in no "
-                                     "holon: ") +
-                             e.what() + "\n");
+    const bool threaded = threaded_for(realized_);
+    if (world_worker_ && (!world_worker_->error().empty() || world_worker_->threaded() != threaded))
+      stop_local_user(); // before its worker
+    drop_holon(realized_, world_worker_, world_thread_tried_, threaded);
+    if (haveScene_)
+      start_holon(realized_, world_worker_, world_thread_tried_, threaded, "the scene's world");
+    for (auto &s : scenes_) {
+      const bool t = threaded_for(s->realized);
+      drop_holon(s->realized, s->worker, s->worker_tried, t);
+      start_holon(s->realized, s->worker, s->worker_tried, t,
+                  "the world of scenes: '" + s->id + "'");
+    }
+    for (auto &[id, m] : mounts_) {
+      const bool tm = threaded_for(m->realized);
+      drop_holon(m->realized, m->worker, m->worker_tried, tm);
+      start_holon(m->realized, m->worker, m->worker_tried, tm, "the world mounted at '" + id + "'");
+      for (auto &s : m->scenes) {
+        const bool ts = threaded_for(s->realized);
+        drop_holon(s->realized, s->worker, s->worker_tried, ts);
+        start_holon(s->realized, s->worker, s->worker_tried, ts,
+                    "the world of scenes: '" + s->id + "' mounted at '" + id + "'");
+      }
     }
   }
+  // A scene's holon that goes at a frame's start: one whose step threw (not made again: its
+  // physics stopped), or one in the other mode (made again in this one, from this frame).
+  static void drop_holon(RealizedScene &r, std::unique_ptr<ari::world_worker> &w, bool &tried,
+                         bool threaded) {
+    if (!w)
+      return;
+    const bool failed = !w->error().empty();
+    if (!failed && w->threaded() == threaded)
+      return;
+    r.world_worker = nullptr;
+    w.reset();
+    if (!failed)
+      tried = false;
+  }
+  // A scene's world in a holon of its own (`w`, beside `r`), once: on the clock it follows, which
+  // is a mount's own or the app's (RealizedScene::scene_world_clock).
+  static void start_holon(RealizedScene &r, std::unique_ptr<ari::world_worker> &w, bool &tried,
+                          bool threaded, const std::string &what) {
+    if (w || tried || !r.world || !r.physics_binding || !r.app)
+      return;
+    tried = true;
+    RealizedScene *rs = &r; // the adapter's: it doesn't move while the worker runs
+    ari::world_worker::options o;
+    o.threaded = threaded;
+    if (r.clock.max_lag > 0.0) // the scene's clock: { max_lag }, else kSimCatchup
+      o.max_lag = r.clock.max_lag;
+    o.capture = [rs] { // on the worker, under the lock: the binding may be a restart's new one
+      if (rs->physics_binding)
+        rs->physics_binding->tracker().capture();
+    };
+    try {
+      w = std::make_unique<ari::world_worker>(*r.world, r.scene_world_clock(), o);
+      r.world_worker = w.get();
+      r.app->log(threaded ? 1 : 2,
+                 "ari: " + what +
+                     (threaded ? " steps on a thread of its own, in a local holon\n"
+                               : " steps in a local holon, on the frame's thread\n"));
+    } catch (const std::exception &e) {
+      // No holon for it (no Jolt, a quantum no holon runs at): the frame follows the world itself.
+      r.app->log(threaded ? 1 : 2,
+                 "ari: " + what + " steps on the frame's thread, in no holon: " + e.what() + "\n");
+    }
+  }
+  // Every scene's holon goes (a new scene, the other mode): made again at the next frame.
   void stop_world_thread() {
     stop_local_user(); // before its worker
     realized_.world_worker = nullptr;
     world_worker_.reset();
     world_thread_tried_ = false;
+    const auto stop = [](RealizedScene &r, std::unique_ptr<ari::world_worker> &w, bool &tried) {
+      r.world_worker = nullptr;
+      w.reset();
+      tried = false;
+    };
+    for (auto &s : scenes_)
+      stop(s->realized, s->worker, s->worker_tried);
+    for (auto &[id, m] : mounts_) {
+      stop(m->realized, m->worker, m->worker_tried);
+      for (auto &s : m->scenes)
+        stop(s->realized, s->worker, s->worker_tried);
+    }
   }
   // OW7f: the user walking in the world's holon (local_user.h), made once the worker is there and
   // RULES say how they move (null: no user). Under the frame's lock, after start_world_thread.
@@ -543,6 +596,40 @@ public:
   ari::world_worker::frame_lock lock_world() {
     return world_worker_ ? world_worker_->lock() : ari::world_worker::frame_lock{};
   }
+  // OW7g: the frame's hold on every world the adapter draws, the main scene's first.
+  std::vector<ari::world_worker::frame_lock> lock_worlds() {
+    std::vector<ari::world_worker::frame_lock> held;
+    const auto hold = [&held](const std::unique_ptr<ari::world_worker> &w) {
+      if (w)
+        held.push_back(w->lock());
+    };
+    hold(world_worker_);
+    for (auto &s : scenes_)
+      hold(s->worker);
+    for (auto &[id, m] : mounts_) {
+      hold(m->worker);
+      for (auto &s : m->scenes)
+        hold(s->worker);
+    }
+    return held;
+  }
+  // OW7g: the holon a scene's world steps in: the document's scenes: entry `id`, or with `mount`
+  // that mount's own scene ("" id) or one of its scenes:. Null when none steps it.
+  ari::world_worker *other_worker(const std::string &mount, const std::string &id) const {
+    if (mount.empty()) {
+      const OtherScene *s = other_scene(id);
+      return s ? s->worker.get() : nullptr;
+    }
+    const MountedScene *m = mounted(mount);
+    if (!m)
+      return nullptr;
+    if (id.empty())
+      return m->worker.get();
+    for (const auto &s : m->scenes)
+      if (s->id == id)
+        return s->worker.get();
+    return nullptr;
+  }
 
   void sync_visibility(cvc::app &app) override {
     if (haveScene_)
@@ -556,13 +643,23 @@ public:
     }
   }
 
+  // sim.restart (AppRuntime::restart_world, which holds the main world): the main scene's world,
+  // and (OW7g) the document's scenes: worlds, which run on the clock the restart sends back to
+  // tick 0: each in its own holon, under its lock. A mount's worlds run on its own clock.
   bool restart(std::vector<std::string> *warns) override {
-    return haveScene_ && restart_scene_world(realized_, warns);
+    bool rebuilt = haveScene_ && restart_scene_world(realized_, warns);
+    for (auto &s : scenes_) {
+      const ari::world_worker::frame_lock held =
+          s->worker ? s->worker->lock() : ari::world_worker::frame_lock{};
+      rebuilt = restart_scene_world(s->realized, warns) || rebuilt;
+    }
+    return rebuilt;
   }
 
   ari::SceneWorld *scene_world() const override {
     return haveScene_ ? realized_.world.get() : nullptr;
   }
+  ari::world_worker *scene_worker() const override { return world_worker_.get(); }
 
   void tick() override {
     if (haveScene_) // declarative stream / volren / volslice service, and the scene clock
@@ -1010,7 +1107,7 @@ void AriRuntime::frame(double dt_seconds) {
   // the input, the pump and the scene's tick reach it, and the worker steps while it renders.
   auto *adapter = static_cast<GlSceneAdapter *>(scene_.get());
   adapter->start_world_thread(!fixedClock_);
-  const ari::world_worker::frame_lock world = adapter->lock_world();
+  const std::vector<ari::world_worker::frame_lock> worlds = adapter->lock_worlds(); // OW7g: all
   adapter->start_local_user(walk_rules());
   const bool timed = !fixedClock_ && lastFrameAt_ >= 0.0; // a wall time since the last frame
   const double moveDt = frameDt(dt_seconds); // the camera's and the views' time step
@@ -1120,6 +1217,10 @@ const RealizedScene *AriRuntime::realized() const {
 
 std::vector<const RealizedScene *> AriRuntime::mounted_scenes() const {
   return static_cast<const GlSceneAdapter *>(scene_.get())->mounted_scenes();
+}
+
+ari::world_worker *AriRuntime::scene_worker(const std::string &mount, const std::string &id) const {
+  return static_cast<const GlSceneAdapter *>(scene_.get())->other_worker(mount, id);
 }
 
 cvc::gl::SceneGraph *AriRuntime::focused_scene() {

@@ -1,0 +1,132 @@
+# data_browser.ari — a data browser on the tree and the table's row selection (docs/ARIADNE.md
+# §5.3, Selecting rows and Trees), the widgets arirov's data browser and the dev tools build on.
+#
+# The Library window is a tree over the children of `library`: a click on a node selects it into
+# app.current, a click on a branch's mark (or Right / Left in a terminal) opens or closes it, a
+# double-click (or Enter) opens it, and its right-click menu acts on the node it was asked for on.
+# Opening Recent fills it in (on_expand:), as a directory listing would. The Files window is a table
+# whose rows select into files.selected (Ctrl toggles a row, Shift takes a range), keyed by name;
+# its right-click menu acts on the row. The State window is a tree of the whole state (bind: /),
+# the dev tools' inspector in small.
+#
+#   ari run examples/ariadne/documents/data_browser.ari
+#   arigl run examples/ariadne/documents/data_browser.ari
+#   arigl run --terminal --backend tvision examples/ariadne/documents/data_browser.ari
+
+meta:
+  name: data browser
+  min_libcvc: 4.0.12
+
+requires:
+  - tree                           # the Library and State windows
+  - table                          # the Files window
+  - {name: ui.context_menu, optional: true}   # the menus; without them, the rest still works
+
+state:
+  library:
+    volumes:
+      name: Volumes
+      head: { name: Head CT }
+      bunny: { name: Bunny }
+    meshes:
+      name: Meshes
+      skull: { name: Skull surface }
+      grl: { name: 1GRL surface }
+    recent:
+      name: Recent
+      loading: { name: "(loading)" }
+  files:
+    count: 4
+    selected: ""
+    "0": { name: head.rawiv, kind: volume, size: 16 MB }
+    "1": { name: bunny.rawiv, kind: volume, size: 8 MB }
+    "2": { name: skull.off, kind: mesh, size: 2 MB }
+    "3": { name: 1grl.pdb, kind: molecule, size: 1 MB }
+  status: Click a node or a row; double-click one to open it.
+  app: { current: "" }
+
+windows:
+  - window: Library
+    id: library_win
+    pos: [20, 40]
+    size: [260, 300]
+    children:
+      - type: tree
+        id: library
+        bind: library
+        field: name
+        selection: app.current
+        empty: No datasets
+        on_select: (state-set "status" (str-concat "Selected " (get-attr event "path")))
+        on_activate: (state-set "status" (str-concat "Opened " (get-attr event "path")))
+        on_expand: |
+          (if (= (get-attr event "key") "recent")
+              (begin (state-set "library.recent.today.name" "Today")
+                     (state-set "library.recent.week.name" "This week")
+                     (state-delete "library.recent.loading"))
+              #f)
+        context_menu:
+          - menu_item: Open
+            on: (state-set "status" (str-concat "Opened " (get-attr event "path")))
+          - menu_item: Rename...
+            visible_when: (> (get-attr event "depth") 0)
+            on: (state-set "status" (str-concat "Rename " (get-attr event "name")))
+
+  - window: Files
+    id: files_win
+    pos: [300, 40]
+    size: [420, 200]
+    children:
+      - type: table
+        id: files
+        rows: files.count
+        select: multi
+        selection: files.selected
+        row_key: files.{i}.name
+        on_activate: (state-set "status" (str-concat "Opened " (get-attr event "key")))
+        borders: { show: inner }
+        columns:
+          - { label: name, width: 160 }
+          - { label: kind, width: 100 }
+          - { label: size, width: 80 }
+        cells:
+          - text: ""
+            bind: files.{i}.name
+          - text: ""
+            bind: files.{i}.kind
+          - text: ""
+            bind: files.{i}.size
+        context_menu:
+          - menu_item: Open
+            on: (state-set "status" (str-concat "Opened " (get-attr event "key")))
+          - menu_item: Show in Library
+            visible_when: (= (get-attr event "row") 0)
+            on: (state-set "app.current" "volumes.head")
+
+  - window: Selection
+    id: selection_win
+    pos: [300, 260]
+    size: [420, 120]
+    children:
+      - text: "Library"
+        bind: app.current
+      - text: "Files"
+        bind: (string.join (string.split (state-get "files.selected") "\n") ", ")
+      - text: ""
+        bind: status
+
+  - window: State
+    id: state_win
+    pos: [20, 360]
+    size: [260, 240]
+    children:
+      - type: tree
+        id: inspector
+        bind: /
+        rows: 10
+        select: none
+
+tests:
+  seeded: |
+    (assert (= (state-get "library.volumes.name") "Volumes") "the library is seeded")
+    (assert (= (state-get "files.count") "4") "and the files")

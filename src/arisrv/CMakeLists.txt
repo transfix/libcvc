@@ -384,6 +384,32 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       list(APPEND _call_tests arisrvx_room_call_grpc arisrvx_room_call_grpcs
            arisrvx_room_call_tls_needs_its_ca arisrv_room_call_unavailable
            arisrv_room_call_program)
+      # Mounted applications' relays (transfix/libcvc#1683, ARIADNE.md §9.8.3): two catalog
+      # applications in tests/mounted_apps.ari, one sharing the host's connection and one with its
+      # own (a token of its own), each mirroring its own namespace from
+      # tests/mounted_apps_server.ari under its own scope and calling through its own connection; a
+      # sandboxed one's env: token is refused. Over gRPC and the WebSocket.
+      set(_mounted_relay --relay-arg=--python "--relay-arg=${_srv_tests}/call_service.py"
+                         --relay-arg=--doc "--relay-arg=${_srv_tests}/mounted_apps_server.ari"
+                         --relay-arg=--room --relay-arg=ctest --relay-arg=--state-listen
+                         --relay-arg=127.0.0.1:0 --relay-arg=--media-listen
+                         --relay-arg=127.0.0.1:0 --relay-arg=--ws-listen --relay-arg=127.0.0.1:0)
+      foreach(_a IN LISTS CVC_ARIADNE_PYTHON_TEST_PATH)
+        list(APPEND _mounted_relay "--relay-arg=${_a}")
+      endforeach()
+      set(_mounted_schemes grpc)
+      if(CVC_ENABLE_WS)
+        list(APPEND _mounted_schemes ws)
+      endif()
+      foreach(_scheme IN LISTS _mounted_schemes)
+        add_test(NAME arisrvx_mounted_apps_relay_${_scheme}
+                 COMMAND ${_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:ari>
+                         --scheme ${_scheme} ${_mounted_relay} --client-only
+                         --client-env=MOUNTED_BETA_TOKEN=beta-token-0123456789
+                         --client-arg=--relay-room --client-arg=ctest
+                         "--client-arg=${_srv_tests}/mounted_apps.ari")
+        list(APPEND _call_tests arisrvx_mounted_apps_relay_${_scheme})
+      endforeach()
       # Clients' WebAssembly guests (G4, roadmap §6.3 and §8.6): arisrvx built with wasmtime, whose
       # --doc opts in with client_guests:, runs a client's (room-run module ...) as its program,
       # chrooted to its participant, and refuses what that may not do.

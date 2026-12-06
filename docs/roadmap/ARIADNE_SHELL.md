@@ -1089,6 +1089,19 @@ shell hosts nicotina beside any other application, remote or not.
   mount (`set_principal_check`). `shell.ari` takes them from a catalog entry's `net_policy`,
   `credential_store` and `e2ee_store` (paths relative to the catalog), and opens such an entry
   under its slug with them and its catalog flag written first, so it opens as `local`.
+- **A relay per principal** (transfix/libcvc#1683, libcvc 4.0.13; ARIADNE.md §9.8.3). A mounted
+  application's `relay:` block is joined as it opens (`Runtime::set_mount_hook`, AppRuntime's
+  `add_mount_hook`; `attach_relay`'s pool in
+  [`relay_session.h`](../../inc/cvc/ariadne/conference/relay_session.h)). The choice between one
+  connection and one per mount follows the credentials: a connection is shared by the
+  applications whose principal, principal's network (`net_policy`, `credential_store`), relay,
+  room, CA and token or credential are the same. So `local` catalog applications share the
+  document's connection, or each other's, and are one participant to the relay (sublevels' hub
+  and nicotina under one `txwtf.<host>` sign-in); a local application with a store of its own, or
+  another token, has its own; a sandboxed one always has its own, with its principal's
+  credentials and allowlist, never the host's flags or `env:`/`file:` secrets. Each
+  application's mirrors are linked under its own scope, its `relay.status` is its own, and
+  `room-call` finds its connection by the caller's scope (`room_call_client::for_scope`).
 - **Left for later**: `data:` entries still read over the launcher's allowlist into the one shared
   store (with SH12/SH13's fetching). Keeping a sandboxed program off the other global `#` channels
   is SH12's.

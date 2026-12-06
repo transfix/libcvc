@@ -985,6 +985,45 @@ void register_async_fn(environment_ptr env, async_host &host, const std::string 
   register_async_natives(env, name, std::move(call), opts.future_variant);
 }
 
+namespace {
+
+// Stage 3 (S3-Q5): the context's host now, as the call is made: a movable child's rebind repoints
+// it at the group holding the child.
+async_host &host_now(const intrinsics_context *ctx, const std::string &name) {
+  if (!ctx->host)
+    throw dsl_error("RuntimeError", name + ": no async host to run it", "async",
+                    {{"function", value_t(name)}});
+  return *ctx->host;
+}
+
+} // namespace
+
+void register_async_fn(environment_ptr env, intrinsics_context *ctx, std::string name,
+                       async_marshal marshal, async_options opts) {
+  const bool future_variant = opts.future_variant;
+  auto call = std::make_shared<const make_call_fn>(
+      [ctx, name, marshal = std::move(marshal), opts](call_args args, bool future) -> value_t {
+        async_host &host = host_now(ctx, name);
+        async_kernel kernel = marshal(args);
+        if (!kernel)
+          throw dsl_error("TypeError", name + ": its marshal step returned no kernel", "async",
+                          {{"function", value_t(name)}});
+        return host.call(args.context(), name, std::move(kernel), opts, future);
+      });
+  register_async_natives(env, name, std::move(call), future_variant);
+}
+
+void register_async_fn(environment_ptr env, intrinsics_context *ctx, std::string name,
+                       async_work_marshal marshal, async_options opts) {
+  const bool future_variant = opts.future_variant;
+  auto call = std::make_shared<const make_call_fn>(
+      [ctx, name, marshal = std::move(marshal), opts](call_args args, bool future) -> value_t {
+        async_host &host = host_now(ctx, name);
+        return host.call(args.context(), name, marshal(args), opts, future);
+      });
+  register_async_natives(env, name, std::move(call), future_variant);
+}
+
 value_t make_async_future(const std::shared_ptr<async_call> &call) {
   return make_dict(
       {{kFutureKey, value_t(call->channel())}, {kCallKey, detail::make_awaitable_handle(call)}});
