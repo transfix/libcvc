@@ -4555,11 +4555,11 @@ host's menu bar all show it, and its items write the same state the close button
 state lives in the document's state tree like the geometry (§11.4): it holds for the run and
 across a reload, but not across runs.
 
-*Designed, not built (SH19, ARIADNE_SHELL.md 4.9):* the applications' windows (§5.25) are grouped
-per application, after the document's own, each group under a dimmed header with the
-application's name, a nested one's or an instance's by its path (`nicotina › tx.wtf`) in place of
-today's "tx.wtf: Sign in" prefix. *Applications* is left out when `app_menus:` hosts the
-applications in a menu (§5.25).
+**Grouped per application** (SH19b, ARIADNE_SHELL.md 4.9): the document's own windows come first,
+then each application's (§5.25) under its name, dimmed, a nested one's after its parent's and by
+its path (`nicotina › tx.wtf`). A repeated mount's instance's windows go under the instance's name
+(they were "tx.wtf: Sign in" before). *Applications* follows, the applications ticked while they
+run, except when `app_menus:` hosts them in a menu (§5.25), which holds the same.
 
 ### 5.10 Forms: `autofocus:` and `password:`
 
@@ -6499,17 +6499,52 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
   `components/dev/processes.ari` lists them by application (§6.5). With its chroot recorded, an
   action's async calls post their progress under its chroot, as
   [STATE_EXEC_EXCEPTIONS.md](STATE_EXEC_EXCEPTIONS.md) 3.10 says they do.
-- **Designed, not built (SH19b, SH19c, ARIADNE_SHELL.md 4.9):**
-  - `app_menus:` (top level: `bar`, the default and today's, `false`, or a menu title) hosts the
-    applications as submenus of one menu, placed by `- app_menus` and `app_menu: { app: <id> }`;
-  - a `load:`'s `menu:` (`submenu`, `inline`, `none`) shapes its instances' menus;
-  - `ariadne.mounted` reads `1` in a mounted document.
+- **Where the menus go, `app_menus:`** (SH19b, ARIADNE_SHELL.md 4.9), a top-level key of the
+  outermost document: `bar` (the default, as above), `false` (none; *Windows > Applications* still
+  lists them), or a menu title. With a title the top-level applications are submenus of that menu
+  of the bar, where its `- app_menus` entry stands, else after its items; a bar without that menu
+  gets one after its menus. *Windows > Applications* is then left out. `components/shell.ari` sets
+  `app_menus: Apps`, so its bar reads `Apps  Settings  Windows`:
+
+  ```yaml
+  app_menus: Apps
+  menubar:
+    - menu: Apps
+      items:
+        - menu_item: Launcher...
+          on: ...
+        - app_menu: '(state-get "shell.catalog.{i}.title")'   # its menu while it runs,
+          app: shell.catalog.{i}.id                            # by its mount id;
+          icon: { bind: shell.catalog.{i}.icons }              # otherwise this item
+          repeat: (int (state-get "shell.catalog"))
+          on: (shell-open {i})
+        - app_menus                                            # the rest
+  ```
+
+  An `app_menu:` row places one application by its mount id (`app:`, a key or an expression): while
+  it runs it is that application's menu, titled by the row and drawn with its icon (where the
+  backend draws menu icons: `Backend::begin_menu_with`); otherwise it is an item running its `on:`.
+  `- app_menus` lists the top-level applications no row above it placed.
+- **A `load:`'s `menu:`** (SH19b) shapes its application's menu in its parent's: `submenu` (the
+  default), `inline` (its entries straight in its parent's menu, without its title or commands:
+  for a mount with one instance) or `none` (no menu; its windows are still in the Windows menu).
+- **Terminals** (SH19b): FTXUI draws a submenu of a dropdown as a row, "Title ▸", that opens a
+  popup beside it (Right, Return or a click), its items then the keys' list; Left or Escape closes
+  it. tvision cascades natively (`TSubMenu`).
+- **Designed, not built (SH19c, ARIADNE_SHELL.md 4.9):** `ariadne.mounted` reads `1` in a mounted
+  document.
 - `ariadne_runtime_test`'s `ALoadedDocumentsMenubarIsOneMenuOfTheOuterBar`,
   `QuitKeepsALoadedDocumentsStateAndRestartResetsIt`, `TwoMountsOfOneDocumentAreToldApart`,
   `ADocumentWithoutAMenubarShowsItsLoadedDocumentsMenus`,
   `TheApplicationsAreMirroredUnderTheDocumentsPrefix`, SH19a's `SH19_ANestedApplicationIsDrawnInItsParentsMenu`,
   `SH19_ApplicationNamesAreUniqueAmongSiblings`, `SH19_ARoleAppMenuIsSplicedIntoItsApplicationsMenu`,
-  `SH19_AMountedApplicationsQuitQuitsItAlone` and `SH19_BringToFrontRaisesItsWindows`, `ProcessRowsSayWhoseTheyAre` and
+  `SH19_AMountedApplicationsQuitQuitsItAlone` and `SH19_BringToFrontRaisesItsWindows`, SH19b's
+  `SH19_AppMenusInAMenuHostsTheApplications`, `SH19_AnAppMenuRowPlacesItsApplication`,
+  `SH19_AppMenusMakesItsMenuOrTurnsThemOff`, `SH19_ALoadsMenuShapesItsApplicationsMenu` and
+  `SH19_TheWindowsMenuIsGroupedPerApplication`, `ariadne_ftxui_test`'s
+  `SH19_ASubmenuCascadesBesideItsRow`, ctest `ari_snapshot_shell_bar_{ftxui,tvision}` and
+  `ari_snapshot_apps_demo_bar_{ftxui,tvision}` (the bar lines) and `ari_run_shell_{ftxui,tvision}`
+  (Apps › Counter › Add one in tmux), `ProcessRowsSayWhoseTheyAre` and
   `ProcessesListsByApplicationAndKillsARow`, the loader's `ALoadedDocumentIsNamedByItsMeta`, and
   `ari test src/ari/tests/processes_component.ari` (ctest `ari_processes_component`) check it. `examples/ariadne/documents/apps_demo.ari` loads
   `tray_demo.ari` and `apps/counter.ari` twice.
