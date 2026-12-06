@@ -3550,6 +3550,16 @@ jobs:
         state_exec_moves_test: OK ] Moves.MV02_ForcedMovesStayInTheSet
         state_exec_locks_test: OK ] LocksGroups.LG03_MovesOfHolders
         state_exec_stress_test: OK ] RandomPrograms.ST04_
+        state_exec_router_test: OK ] Router.KO04_KillOwnerDuringForcedMoves
+        exec_pool_test: OK ] PoolMove.AMoveToAPeerKeepsItsResultAndSteps
+        exec_pool_test: OK ] PoolMove.RefusalsBeforeThePostPostNothing
+        exec_pool_test: OK ] PoolMove.RefusalsAtTheSourceAreCounted
+        exec_pool_test: OK ] PoolMove.RefusedInsidePoolWork
+        exec_pool_test: OK ] PoolMove.AMoveReturnsForEachDrive
+        exec_pool_test: OK ] PoolMove.PostMoveCallsItsDoneOnceWithTheVerdict
+        exec_pool_test: OK ] PoolMove.ForcedMovesGoRoundRobinOverTheSet
+        exec_pool_test: OK ] PoolMove.ForcedMovesLeaveResultsAndSteps
+        exec_pool_test: OK ] PoolMove.NoForcedMovesInASetOfOneOrWithoutForceMove
       # ^ SAN_REQUIRED_S3C ends here (no comment line inside it).
       # The connection engine's (cvc/net/net_engine.h, ARIADNE_NET_ENGINE.md N1, N3) required
       # lines, in every leg: its I/O threads take commands from the test's thread and post events
