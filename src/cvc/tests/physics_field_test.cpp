@@ -34,6 +34,7 @@
 #include <cvc/physics/dyn_boat_plant.h> // the tactical hull
 #include <cvc/physics/ocean_surface.h>
 #include <cvc/physics/shore_mask.h>
+#include <cvc/physics/wake_replica.h>
 #include <cvc/physics/world.h>
 #include <cvc/volume/volume.h>
 #include <functional>
@@ -2373,4 +2374,398 @@ TEST(PhysicsFieldWakeShore, CrossPlatformGoldenHash) {
               w.field_wake_info(water).sources.size(), static_cast<unsigned long long>(h));
   EXPECT_EQ(w.field_wake_info(water).sources.size(), 3u);
   EXPECT_EQ(h, 0x89789ba92fbd1853ull) << std::hex << "wake world state hash 0x" << h;
+}
+
+// --- a relay's wake mirrored on a client (wake_replica.h; One World C6) -------------------------
+
+namespace {
+
+// A pose as the pose stream sends it (pose_stream.cpp): its position to the millimetre, its
+// rotation's components (w >= 0) to 1/32767, made a unit quaternion again.
+void as_streamed(vec3 &p, quat &q) {
+  p = {std::round(p.x * 1000.0) / 1000.0, std::round(p.y * 1000.0) / 1000.0,
+       std::round(p.z * 1000.0) / 1000.0};
+  const double sign = q.w < 0.0 ? -1.0 : 1.0;
+  const double w = std::round(sign * q.w * 32767.0) / 32767.0,
+               x = std::round(sign * q.x * 32767.0) / 32767.0,
+               y = std::round(sign * q.y * 32767.0) / 32767.0,
+               z = std::round(sign * q.z * 32767.0) / 32767.0;
+  const double n = std::sqrt(w * w + x * x + y * y + z * z);
+  q = n > 1e-9 ? quat{w / n, x / n, y / n, z / n} : quat{};
+}
+
+// A relay world on wake_water with a wake, and a mirror of its wake: the relay's bodies as the
+// mirror hears them (each one's shape made from what it was added as), and after each of the
+// relay's steps its record (the phase from its count, its window from that step on).
+struct relay_mirror {
+  world relay{jolt_config()};
+  field water = wake_water(true);
+  field_id id;
+  std::vector<std::pair<body_id, std::shared_ptr<const wake_shape>>> heard;
+  wake_replica mirror{water.wake, relay.config().fixed_dt};
+
+  relay_mirror() { id = relay.add_field(water); }
+  body_id add(const body_desc &d) {
+    const body_id b = relay.add_body(d);
+    heard.emplace_back(b, wake_shape::of(d));
+    return b;
+  }
+  // The relay's bodies where they are now, as the mirror hears them (as the stream sends them,
+  // with `streamed`).
+  std::vector<wake_source> sources(bool streamed) const {
+    std::vector<wake_source> out;
+    for (const auto &h : heard) {
+      const body_state s = relay.state(h.first);
+      wake_source src;
+      src.id = h.first.value;
+      src.shape = h.second;
+      src.position = s.position;
+      src.rotation = s.rotation;
+      src.active = s.active;
+      if (streamed)
+        as_streamed(src.position, src.rotation);
+      out.push_back(src);
+    }
+    return out;
+  }
+  // One step of the relay, then the mirror's to the same tick: the bodies where the relay's step
+  // heard them (before it), at its field time then. The mirror's wave steps taken.
+  int step(bool streamed = false) {
+    const std::uint64_t tick = relay.tick();
+    const double t = relay.field_time();
+    const std::vector<wake_source> now = sources(streamed);
+    relay.step();
+    const wake_info info = relay.field_wake_info(id);
+    mirror.set_phase(relay.tick() - info.count);
+    if (info.placed)
+      mirror.pin(true, info.ci, info.cj, tick);
+    return mirror.step(tick, t, now, water);
+  }
+};
+
+// Points round the bodies, off the cells' grid: 11 x 11 from (-14.6, -12.6), 2.9 m apart, and as
+// many again 20 m on along x.
+std::vector<std::pair<double, double>> mirror_probes() {
+  std::vector<std::pair<double, double>> out;
+  for (int k = 0; k < 2; ++k)
+    for (int j = 0; j < 11; ++j)
+      for (int i = 0; i < 11; ++i)
+        out.emplace_back(-14.6 + 20.0 * k + 2.9 * i, -12.6 + 2.9 * j);
+  return out;
+}
+
+// The relay's bodies in the mirror cases: a crate dropped from 1.2 m at the origin, one afloat
+// 5 m off along x, and a launch 9.1 m off along y (clear of its cells' sub-columns) driven along x
+// hard enough to take the window with it.
+struct mirror_scene {
+  body_id dropped, moored, boat;
+};
+mirror_scene add_mirror_scene(relay_mirror &rm) {
+  mirror_scene s;
+  s.dropped = rm.add(crate_at(0.0, 0.0, 1.2));
+  s.moored = rm.add(crate_at(5.0, 0.0, 0.0));
+  s.boat = rm.add(boat_at(0.0, 9.1));
+  return s;
+}
+
+} // namespace
+
+// The mirror steps at the relay's wave ticks only, phase + j period_steps (every third tick at the
+// default period of 1/30 s and steps of 0.01 s): none before the record gives it a phase, the
+// latest at or before the tick the first time, and each after its last when called late. Its
+// window is where the record pins it, from the record's tick on.
+TEST(PhysicsWakeReplica, ItStepsAtTheRelaysWaveTicks) {
+  const field water = wake_water(true);
+  wake_replica mirror(water.wake, 0.01);
+  EXPECT_EQ(mirror.period_steps(), 3u);
+  EXPECT_EQ(mirror.step(5, 0.05, {}, water), 0) << "no phase yet";
+  EXPECT_FALSE(mirror.stepped());
+  mirror.set_phase(7); // wave ticks 1, 4, 7, 10, 13, ...
+  EXPECT_EQ(mirror.step(0, 0.0, {}, water), 0) << "before the first wave tick";
+  EXPECT_EQ(mirror.step(2, 0.02, {}, water), 1);
+  EXPECT_EQ(mirror.last_step(), 1u);
+  EXPECT_EQ(mirror.step(3, 0.03, {}, water), 0);
+  EXPECT_EQ(mirror.step(4, 0.04, {}, water), 1);
+  EXPECT_EQ(mirror.last_step(), 4u);
+  EXPECT_EQ(mirror.step(11, 0.11, {}, water), 2) << "7 and 10";
+  EXPECT_EQ(mirror.last_step(), 10u);
+  // A crate afloat makes it step its window in; the record's pin places it, from tick 13 on.
+  wake_source crate;
+  crate.id = 3;
+  crate.shape = wake_shape::of(crate_at(0.0, 0.0, 0.0));
+  ASSERT_NE(crate.shape, nullptr);
+  ASSERT_NE(crate.shape->outline, nullptr);
+  mirror.pin(true, -32, -30, 13);
+  EXPECT_EQ(mirror.step(12, 0.12, {crate}, water), 0);
+  EXPECT_FALSE(mirror.info().placed);
+  EXPECT_EQ(mirror.step(13, 0.13, {crate}, water), 1);
+  const wake_info info = mirror.info();
+  EXPECT_TRUE(info.placed);
+  EXPECT_EQ(info.ci, -32);
+  EXPECT_EQ(info.cj, -30);
+  EXPECT_DOUBLE_EQ(info.x0, -32.0);
+  ASSERT_EQ(info.sources.size(), 1u);
+  EXPECT_EQ(info.sources[0].value, 3u);
+  // A body given twice, a mirror of no wake and a step of no time are refused.
+  EXPECT_THROW(mirror.step(16, 0.16, {crate, crate}, water), cvc::physics_error);
+  EXPECT_THROW(wake_replica(field_wake{}, 0.01), cvc::physics_error);
+  EXPECT_THROW(wake_replica(water.wake, 0.0), cvc::physics_error);
+  // A body no fluid pushes has no shape to hear.
+  body_desc ground = crate_at(0.0, 0.0, 0.0);
+  ground.motion = motion_type::static_;
+  EXPECT_EQ(wake_shape::of(ground), nullptr);
+}
+
+// With the relay's poses to the bit (and its record: its window and its phase), the mirror's
+// waves are the relay's to the bit: a crate dropped beside one afloat and a launch under way, the
+// heights at points round them the same bits after every step, while the window moves with the
+// launch; and at the end its window and its sources are the relay's, and the frame a world reads
+// of it gives the same bits again.
+TEST(PhysicsWakeReplica, WithTheRelaysPosesItsWavesAreTheRelaysToTheBit) {
+  REQUIRE_JOLT();
+  relay_mirror rm;
+  const mirror_scene scene = add_mirror_scene(rm);
+  const std::vector<std::pair<double, double>> probes = mirror_probes();
+  int wave_steps = 0, moves = 0;
+  std::size_t differ = 0;
+  double peak = 0.0;
+  bool placed = false;
+  std::int64_t ci = 0, cj = 0;
+  for (int i = 0; i < 900; ++i) {
+    rm.relay.add_force(scene.boat, {6000.0, 0.0, 0.0});
+    wave_steps += rm.step();
+    const wake_info info = rm.relay.field_wake_info(rm.id);
+    moves += placed && (info.ci != ci || info.cj != cj) ? 1 : 0;
+    placed = info.placed;
+    ci = info.ci;
+    cj = info.cj;
+    for (const auto &p : probes) {
+      const double a = rm.relay.field_wake_height(rm.id, p.first, p.second);
+      const double b = rm.mirror.height(p.first, p.second);
+      peak = std::max(peak, std::fabs(a));
+      if (std::memcmp(&a, &b, sizeof a) != 0 && differ++ == 0)
+        ADD_FAILURE() << "step " << i << ": at (" << p.first << ", " << p.second
+                      << ") the relay's wake is " << a << " m, the mirror's " << b << " m";
+    }
+  }
+  const wake_info theirs = rm.relay.field_wake_info(rm.id), mine = rm.mirror.info();
+  std::printf("[wake mirror] exact poses, 9 s: %d wave steps, the window moved %d time(s), the "
+              "waves up to %.4f m at %zu points; %zu heights differ\n",
+              wave_steps, moves, peak, probes.size(), differ);
+  EXPECT_EQ(differ, 0u);
+  EXPECT_EQ(wave_steps, 300);
+  EXPECT_GT(peak, 0.01);
+  EXPECT_GE(moves, 1) << "the window moved with the launch (a pin that moves)";
+  EXPECT_EQ(mine.placed, theirs.placed);
+  EXPECT_EQ(mine.ci, theirs.ci);
+  EXPECT_EQ(mine.cj, theirs.cj);
+  EXPECT_EQ(mine.windows, theirs.windows);
+  EXPECT_EQ(mine.sources, theirs.sources);
+  EXPECT_EQ(mine.period_steps, theirs.period_steps);
+  const std::shared_ptr<const wake_frame> frame = rm.mirror.ahead(wake_replica::kNobody, 0);
+  ASSERT_NE(frame, nullptr);
+  for (const auto &p : probes)
+    ASSERT_EQ(frame->height(p.first, p.second),
+              rm.relay.field_wake_height(rm.id, p.first, p.second));
+}
+
+// With the poses as the pose stream sends them (positions to the millimetre, rotations to 1/32767)
+// the mirror's waves are near the relay's: the same run, its worst and its RMS gap at the points
+// round the bodies, printed against the relay's waves there. (The bounds are loose: pin them
+// closer to the printed numbers once measured on the CI lanes.)
+TEST(PhysicsWakeReplica, WithStreamedPosesItsWavesAreNearTheRelays) {
+  REQUIRE_JOLT();
+  relay_mirror rm;
+  const mirror_scene scene = add_mirror_scene(rm);
+  const std::vector<std::pair<double, double>> probes = mirror_probes();
+  double worst = 0.0, gaps = 0.0, waves = 0.0, peak = 0.0;
+  std::size_t count = 0;
+  for (int i = 0; i < 900; ++i) {
+    rm.relay.add_force(scene.boat, {6000.0, 0.0, 0.0});
+    rm.step(true);
+    for (const auto &p : probes) {
+      const double a = rm.relay.field_wake_height(rm.id, p.first, p.second);
+      const double b = rm.mirror.height(p.first, p.second);
+      worst = std::max(worst, std::fabs(a - b));
+      gaps += (a - b) * (a - b);
+      waves += a * a;
+      peak = std::max(peak, std::fabs(a));
+      ++count;
+    }
+  }
+  const double rms = std::sqrt(gaps / double(count)), rms_waves = std::sqrt(waves / double(count));
+  std::printf("[wake mirror] poses as streamed (mm, 1/32767), 9 s: the mirror's height off the "
+              "relay's by at most %.6f m, rms %.7f m, at %zu points a step; the relay's waves "
+              "there up to %.4f m, rms %.5f m\n",
+              worst, rms, probes.size(), peak, rms_waves);
+  EXPECT_GT(peak, 0.01);
+  EXPECT_LT(worst, 0.5 * peak);
+  EXPECT_LT(rms, 0.2 * rms_waves);
+}
+
+// A followed wake moves a body as its own wake would: a crate afloat 5 m from one dropped in, in a
+// client's world that runs no wake but follows the relay's (its mirror fed the relay's poses),
+// heaves, drifts and tilts as the relay's does (to the bit, as far as the engine steps one lone
+// body alike in two worlds); in a world that follows none it stays still.
+TEST(PhysicsWakeReplica, AFollowedWakeMovesABodyAsItsOwnWakeWould) {
+  REQUIRE_JOLT();
+  relay_mirror rm;
+  rm.add(crate_at(0.0, 0.0, 1.2));
+  body_desc d = crate_at(5.0, 0.0, 0.0);
+  d.allow_sleeping = false; // the relay's waves wake it there; nothing would in the client's world
+  const body_id moored = rm.add(d);
+  world client(jolt_config()), alone(jolt_config());
+  field f = wake_water(false);
+  f.followed_wake = rm.mirror.follow(moored.value); // its own waves left out, as the relay's are
+  client.add_field(f);
+  alone.add_field(wake_water(false));
+  const body_id mine = client.add_body(d), still = alone.add_body(d);
+  const vec3 p0 = client.state(mine).position;
+  double worst = 0.0, heave = 0.0, drift = 0.0, rolled = 0.0, quiet = 0.0;
+  for (int i = 0; i < 900; ++i) {
+    rm.step();
+    client.step();
+    alone.step();
+    const body_state a = rm.relay.state(moored), b = client.state(mine), c = alone.state(still);
+    const double gaps[7] = {a.position.x - b.position.x, a.position.y - b.position.y,
+                            a.position.z - b.position.z, a.rotation.w - b.rotation.w,
+                            a.rotation.x - b.rotation.x, a.rotation.y - b.rotation.y,
+                            a.rotation.z - b.rotation.z};
+    for (const double g : gaps)
+      worst = std::max(worst, std::fabs(g));
+    heave = std::max(heave, std::fabs(b.position.z - p0.z));
+    drift = std::max(drift, std::hypot(b.position.x - p0.x, b.position.y - p0.y));
+    rolled = std::max(rolled, tilt(b.rotation));
+    quiet = std::max(quiet, std::sqrt((c.position.x - p0.x) * (c.position.x - p0.x) +
+                                      (c.position.y - p0.y) * (c.position.y - p0.y) +
+                                      (c.position.z - p0.z) * (c.position.z - p0.z)));
+  }
+  std::printf("[wake mirror] a crate following the relay's wake, 9 s: heave %.4f m, drift %.4f m, "
+              "tilt %.4f rad; off the relay's crate by at most %.3g; one following none moved "
+              "%.6f m\n",
+              heave, drift, rolled, worst, quiet);
+  EXPECT_LT(worst, 1e-9) << "it moves as the relay's crate does";
+  EXPECT_GT(heave, 5e-3) << "the ring lifts it";
+  EXPECT_LT(quiet, 1e-3) << "without the follow nothing moves it";
+}
+
+// A followed wake is an input, never world state: two worlds alike but for one (or another) save
+// the same bytes and hash alike, and their states restore into each other. A fluid either has a
+// wake or follows one, and only a fluid with a free surface follows one.
+TEST(PhysicsWakeReplica, AFollowedWakeIsNoneOfTheWorldsState) {
+  REQUIRE_JOLT();
+  relay_mirror rm;
+  rm.add(crate_at(0.0, 0.0, 1.2));
+  for (int i = 0; i < 150; ++i)
+    rm.step();
+  ASSERT_NE(rm.mirror.ahead(wake_replica::kNobody, 0), nullptr) << "the mirror has waves";
+  const auto make = [](std::shared_ptr<const wake_follow> follow, world &w) {
+    field f = wake_water(false);
+    f.followed_wake = std::move(follow);
+    const field_id id = w.add_field(f);
+    body_desc d = crate_at(3.0, 0.0, 0.0);
+    d.allow_sleeping = false;
+    w.add_body(d);
+    return id;
+  };
+  world followed(jolt_config()), plain(jolt_config());
+  const field_id water = make(rm.mirror.follow(wake_replica::kNobody), followed);
+  make(nullptr, plain);
+  EXPECT_EQ(followed.state_hash(), plain.state_hash());
+  EXPECT_TRUE(followed.save() == plain.save());
+  field f = followed.get_field(water);
+  f.followed_wake = rm.mirror.follow(12345); // another follow (of every body's waves: no such body)
+  followed.set_field(water, f);
+  EXPECT_TRUE(followed.save() == plain.save()) << "another follow";
+  // Stepped, the followed crate rides the waves (the mirror's last: its ticks are behind them), the
+  // other does not; their states restore into each other all the same.
+  followed.step(100);
+  plain.step(100);
+  EXPECT_NE(followed.state_hash(), plain.state_hash());
+  const std::vector<std::uint8_t> moved = followed.save();
+  EXPECT_NO_THROW(plain.restore(moved));
+  EXPECT_EQ(plain.state_hash(), followed.state_hash());
+  plain.step(10);
+  EXPECT_NO_THROW(followed.restore(plain.save()));
+  EXPECT_EQ(followed.state_hash(), plain.state_hash());
+  // Never a wake of its own beside the one it follows, and never on a fluid without a surface.
+  field both = wake_water(true);
+  both.followed_wake = rm.mirror.follow(0);
+  EXPECT_THROW(plain.add_field(both), cvc::physics_error);
+  field flat = wake_water(false);
+  flat.surface = nullptr;
+  flat.followed_wake = rm.mirror.follow(0);
+  EXPECT_THROW(plain.add_field(flat), cvc::physics_error);
+}
+
+// The waves ahead of the mirror are its waves stepped on with no sources: the frames 1 to 8 wave
+// steps on from its last (all the bodies' waves, summed and stepped as one) are, to rounding, its
+// waves after it takes those steps with nobody in the water (each state stepped on its own),
+// height and motion; at 0 steps on its waves to the bit. A follow asked for those ticks gives the
+// same frames to the bit, made a step at a time. (Both crates are dropped, so neither state's waves
+// are below the micrometre at which the wake lets a state go, which the sum would keep.)
+TEST(PhysicsWakeReplica, AheadIsItsWavesSteppedWithNoSources) {
+  REQUIRE_JOLT();
+  relay_mirror rm;
+  rm.add(crate_at(0.0, 0.0, 1.2));
+  rm.add(crate_at(4.0, 1.0, 1.0));
+  for (int i = 0; i < 150; ++i)
+    rm.step();
+  wake_replica &mirror = rm.mirror;
+  const std::vector<std::pair<double, double>> probes = mirror_probes();
+  const double dt = rm.relay.config().fixed_dt;
+  const std::uint64_t k = mirror.period_steps(), last = mirror.last_step();
+  EXPECT_EQ(last, 147u);
+  std::vector<std::shared_ptr<const wake_frame>> ahead;
+  for (int m = 0; m <= 8; ++m) {
+    ahead.push_back(mirror.ahead(wake_replica::kNobody, m));
+    ASSERT_NE(ahead.back(), nullptr) << m << " steps on";
+  }
+  for (const auto &p : probes)
+    ASSERT_EQ(ahead[0]->height(p.first, p.second), mirror.height(p.first, p.second));
+  // A follow's frames for the ticks ahead: the same bits, its cursor stepped once a wave step.
+  const std::shared_ptr<const wake_follow> follow = mirror.follow(wake_replica::kNobody);
+  for (int m = 0; m <= 8; ++m) {
+    const std::shared_ptr<const wake_frame> f =
+        follow->at(static_cast<double>(last + std::uint64_t(m) * k) * dt);
+    ASSERT_NE(f, nullptr) << m << " steps on";
+    for (const auto &p : probes) {
+      ASSERT_EQ(f->height(p.first, p.second), ahead[m]->height(p.first, p.second)) << m;
+      wake_reading a, b;
+      f->motion(p.first, p.second, 0.7, a);
+      ahead[m]->motion(p.first, p.second, 0.7, b);
+      ASSERT_EQ(a.u, b.u) << m;
+      ASSERT_EQ(a.w, b.w) << m;
+      ASSERT_EQ(a.gy, b.gy) << m;
+    }
+  }
+  // Now the mirror steps with nobody in the water.
+  double worst = 0.0, scale = 0.0, worst_motion = 0.0, motion_scale = 0.0;
+  std::uint64_t tick = last;
+  for (int m = 1; m <= 8; ++m) {
+    tick += k;
+    ASSERT_EQ(mirror.step(tick, static_cast<double>(tick) * dt, {}, rm.water), 1);
+    const std::shared_ptr<const wake_frame> now = mirror.ahead(wake_replica::kNobody, 0);
+    ASSERT_NE(now, nullptr);
+    for (const auto &p : probes) {
+      const double h = mirror.height(p.first, p.second);
+      worst = std::max(worst, std::fabs(ahead[m]->height(p.first, p.second) - h));
+      scale = std::max(scale, std::fabs(h));
+      wake_reading a, b;
+      ahead[m]->motion(p.first, p.second, 0.0, a);
+      now->motion(p.first, p.second, 0.0, b);
+      const double da[5] = {a.u - b.u, a.v - b.v, a.w - b.w, a.gx - b.gx, a.gy - b.gy};
+      const double db[5] = {b.u, b.v, b.w, b.gx, b.gy};
+      for (int q = 0; q < 5; ++q) {
+        worst_motion = std::max(worst_motion, std::fabs(da[q]));
+        motion_scale = std::max(motion_scale, std::fabs(db[q]));
+      }
+    }
+  }
+  std::printf("[wake mirror] 8 wave steps ahead: the summed waves off the states stepped apart by "
+              "at most %.3g m (waves up to %.4f m), their motion by %.3g (up to %.4f)\n",
+              worst, scale, worst_motion, motion_scale);
+  EXPECT_GT(scale, 1e-3);
+  EXPECT_LT(worst, 1e-9 * scale + 1e-12);
+  EXPECT_LT(worst_motion, 1e-9 * motion_scale + 1e-12);
 }
