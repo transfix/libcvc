@@ -1,6 +1,8 @@
 // The e2ee-* verbs (cvc/ariadne/e2ee_intrinsics.h): a document seals and opens TX.WTF DMs by
 // handle, and nothing it can reach (its variables, the state tree, an error) ever holds a key.
 
+#include "temp_path.h"
+
 #include <chrono>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/e2ee_intrinsics.h>
@@ -14,6 +16,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+using cvc_test::TempPath;
 
 namespace {
 
@@ -182,8 +186,7 @@ TEST(AriadneE2ee, BackupAndRestoreThroughTheVerbs) {
 TEST(AriadneE2ee, AStoreInUseLeavesTheVerbsOutAndSaysWhy) {
   if (!cvc::net::e2ee_available())
     GTEST_SKIP() << "libcvc built without libsodium";
-  const fs::path dir = fs::temp_directory_path() / "ariadne_e2ee_test_lock";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_e2ee_test_lock");
   const std::string spec = (dir / "store").string();
   cvc::app one, two;
   EXPECT_EQ(cvc::ariadne::enable_e2ee(one, spec), "");
