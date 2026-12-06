@@ -454,6 +454,12 @@ struct WidgetNode {
   // items go straight into the application's menu rather than under a submenu of its own; alone
   // it is an ordinary menu.
   bool app_role = false;
+  // Kind::MenuItemAction (ARIADNE_SHELL.md 4.7, SH19c): `key:`, the id of one of its document's
+  // keys: bindings, whose key it shows (and whose on: it runs when it has none of its own); and in
+  // a contributed menu `section:` and `order:`, which sort it among its application's items.
+  std::string key_action;
+  std::string menu_group;
+  double menu_order = 0.0;
   // Kind::Menubar: when its menus fold into one ≡ menu (§5.23): "auto" (or empty) when they and
   // the tray do not fit across the bar, "never", or "always".
   std::string collapse;

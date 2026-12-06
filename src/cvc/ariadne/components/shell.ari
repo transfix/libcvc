@@ -353,6 +353,21 @@ menubar:
     items:
       - menu_item: Shell settings...
         on: (begin (state-set "tree.settings.open" 1) (state-set "tree.settings.raise" "1"))
+  # ARIADNE_SHELL.md 4.7 (SH19c) the applications add to it by its id (contributes: menus: help:),
+  # each under its name.
+  - menu: Help
+    id: help
+    items:
+      - menu_item: Keys...
+        on: (begin (state-set "tree.ariadne_keys.open" 1) (state-set "tree.ariadne_keys.raise" "1"))
+
+# The shell's own keys win over every application's (ARIADNE_SHELL.md 4.7): Ctrl+Q quits the shell
+# from any of them.
+keys:
+  quit:
+    label: Quit the shell
+    key: Ctrl+Q
+    on: quit
 
 windows:
   - window: Launcher

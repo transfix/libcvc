@@ -547,6 +547,11 @@ struct ButtonLook {
 struct MenuItemLook {
   std::string icon;
   std::string letter;
+  // ARIADNE_SHELL.md 4.7 (SH19c) its shortcut, as its key: binding has it now ("Ctrl+N"; "" none),
+  // drawn after the label; shadowed: a key the shell or the backend keeps, which never reaches it
+  // (drawn dimmed, or in parentheses).
+  std::string shortcut;
+  bool shortcut_shadowed = false;
 };
 
 // The fullscreen view's area (Backend::begin_fullscreen_view): `shown` false where the backend has
