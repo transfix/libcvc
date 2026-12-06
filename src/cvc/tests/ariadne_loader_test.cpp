@@ -2213,6 +2213,153 @@ scene:
   EXPECT_TRUE(n.visible_bind.empty());
 }
 
+// ARIADNE_SPEC.md 4.3: a value of the wrong type only warns. The schema check says where, the
+// loader leaves the key at its default, and the load goes on. A word in a scene node's position
+// was a "YAML parse error ... bad conversion" that refused the whole document.
+TEST(AriadneScene, AWordInAPositionWarnsAndKeepsTheDefault) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(meta: { name: pos bad, min_libcvc: 4.0.0 }
+scene:
+  nodes:
+    - node: a
+      type: geometry
+      source: { file: stanford.bunny }
+      transform: { position: [1, 2, high], rotation: [0, 90, 0] }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.scene.nodes.size(), 1u);
+  const SceneNode &n = r.scene.nodes[0];
+  EXPECT_EQ(n.source_file, "stanford.bunny");
+  ASSERT_TRUE(n.has_transform);
+  for (int i = 0; i < 3; ++i) // none of the list, not its first two
+    EXPECT_FLOAT_EQ(n.position[i], 0.0f) << i;
+  EXPECT_FLOAT_EQ(n.rotation[1], 90.0f); // the keys beside it are read
+  if (have_jsonschema()) {
+    const auto at =
+        std::find_if(r.schema_issues.begin(), r.schema_issues.end(), [](const SchemaIssue &i) {
+          return i.pointer == "/scene/nodes/0/transform/position/2";
+        });
+    ASSERT_NE(at, r.schema_issues.end()) << ::testing::PrintToString(r.warnings);
+    EXPECT_EQ(at->line, 7);
+    EXPECT_EQ(at->column, 37);
+    EXPECT_EQ(at->message, "'high' is the wrong type here");
+  }
+}
+
+// ... and so for every number the loader reads from a list or a scalar in the scene, a window and
+// a mounts: slot (whose keys must be words): each one wrong here, the document loads and each key
+// keeps its default.
+TEST(AriadneScene, EveryValueOfTheWrongTypeKeepsTheDefault) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(meta: { min_libcvc: 4.0.0 }
+windows:
+  - window: W
+    pos: [10, x]
+    layout: { kind: grid, borders: { show: all, color: [1, x, 0] } }
+    children: [ { text: hi } ]
+root:
+  - mounts: apps
+    opening: { [a, b]: 1 }
+    processes: { [a]: 1 }
+scene:
+  background: { top: [0, 0, x], bottom: [x, 0, 0] }
+  lights:
+    - { light: key, pos: [1, 2, x], color: [1, x, 1], stage: { center: [x, 0, 0] } }
+  shadows: { enabled: true, focus: { center: [x, 0, 0] } }
+  nodes:
+    - node: a
+      type: geometry
+      source: { box: { size: [2, x, 2] } }
+      material: { color: [x, 0, 0], uv: { scale: [2, x], offset: x } }
+      transform: { rotation: [0, x, 0], scale: [2, x, 2] }
+    - { node: b, type: geometry, source: { plane: x }, transform: { scale: x } }
+    - { node: c, type: geometry, source: { sphere: x } }
+    - { node: d, type: geometry, source: { box: x } }
+    - node: e
+      type: geometry
+      source:
+        heightfield:
+          layers: [ { direction: [x, 1] } ]
+          colors: [ { max_height: 1, color: [x, 0, 0] } ]
+    - node: f
+      type: volren
+      source: { file: v.rawiv }
+      volren:
+        transfer_function: { window: [0, x], points: [ { value: 0, color: [x, 0, 0, 1] } ] }
+        isosurfaces: [ { value: 1, color: [x, 0, 0] } ]
+        lights: [ { color: [x, 1, 1], direction: [0, x, 0] } ]
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const auto same = [](const float *got, const float *want, int n, const char *what) {
+    for (int i = 0; i < n; ++i)
+      EXPECT_FLOAT_EQ(got[i], want[i]) << what << "[" << i << "]";
+  };
+  // The window: no pos, no border colour.
+  const Widget *w = find(r.root, Kind::Window, "W");
+  ASSERT_NE(w, nullptr);
+  EXPECT_FALSE(w->has_pos);
+  EXPECT_EQ(w->layout.borders, BorderShow::All);
+  EXPECT_FALSE(w->layout.has_border_color);
+  // The slot: a key that is not a word is no key it knows.
+  EXPECT_TRUE(has_warning(r, "opening: '' is not one of")) << ::testing::PrintToString(r.warnings);
+  EXPECT_TRUE(has_warning(r, "processes: '' is not one of"));
+  // The scene's own keys.
+  const Scene ds;
+  same(r.scene.background_top, ds.background_top, 3, "background.top");
+  same(r.scene.background_bottom, ds.background_bottom, 3, "background.bottom");
+  ASSERT_EQ(r.scene.lights.size(), 1u);
+  const SceneLight dl;
+  same(r.scene.lights[0].pos, dl.pos, 3, "light.pos");
+  same(r.scene.lights[0].color, dl.color, 3, "light.color");
+  same(r.scene.lights[0].stage_center, dl.stage_center, 3, "light.stage.center");
+  for (int i = 0; i < 3; ++i)
+    EXPECT_DOUBLE_EQ(r.scene.shadow_focus.center[i], SceneShadowFocus{}.center[i]);
+  // Its nodes'.
+  const SceneNode dn;
+  const SceneNode *a = find_scene_node(r.scene.nodes, "a");
+  ASSERT_NE(a, nullptr);
+  same(a->box_size, dn.box_size, 3, "a.box.size");
+  same(a->color, dn.color, 3, "a.material.color");
+  same(a->uv_scale, dn.uv_scale, 2, "a.uv.scale");
+  same(a->uv_offset, dn.uv_offset, 2, "a.uv.offset");
+  same(a->rotation, dn.rotation, 3, "a.rotation");
+  same(a->scale, dn.scale, 3, "a.scale");
+  const SceneNode *b = find_scene_node(r.scene.nodes, "b");
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(b->source_primitive, "plane");
+  EXPECT_FLOAT_EQ(b->plane_size, dn.plane_size);
+  same(b->scale, dn.scale, 3, "b.scale");
+  const SceneNode *c = find_scene_node(r.scene.nodes, "c");
+  ASSERT_NE(c, nullptr);
+  EXPECT_FLOAT_EQ(c->sphere_radius, dn.sphere_radius);
+  const SceneNode *d = find_scene_node(r.scene.nodes, "d");
+  ASSERT_NE(d, nullptr);
+  same(d->box_size, dn.box_size, 3, "d.box");
+  const SceneNode *e = find_scene_node(r.scene.nodes, "e");
+  ASSERT_NE(e, nullptr);
+  ASSERT_EQ(e->heightfield.layers.size(), 1u);
+  same(e->heightfield.layers[0].direction, SceneHeightLayer{}.direction, 2, "e.layer.direction");
+  ASSERT_EQ(e->heightfield.colors.size(), 1u);
+  same(e->heightfield.colors[0].color, SceneHeightColorBand{}.color, 3, "e.colors.color");
+  const SceneNode *f = find_scene_node(r.scene.nodes, "f");
+  ASSERT_NE(f, nullptr);
+  EXPECT_FALSE(f->volren.tf.has_window);
+  EXPECT_TRUE(f->volren.tf.auto_domain);
+  ASSERT_EQ(f->volren.tf.points.size(), 1u);
+  same(f->volren.tf.points[0].color, SceneTFPoint{}.color, 4, "f.tf.points.color");
+  ASSERT_EQ(f->volren.isosurfaces.size(), 1u);
+  same(f->volren.isosurfaces[0].color, SceneIsosurface{}.color, 3, "f.isosurfaces.color");
+  ASSERT_EQ(f->volren.lights.size(), 1u);
+  same(f->volren.lights[0].color, SceneVolRenLight{}.color, 3, "f.lights.color");
+  same(f->volren.lights[0].direction, SceneVolRenLight{}.direction, 3, "f.lights.direction");
+  // A solid background's word, too.
+  const LoadResult solid = fresh_load("meta: { min_libcvc: 4.0.0 }\n"
+                                      "scene: { background: [0.5, x, 0.5] }\n");
+  ASSERT_TRUE(solid.ok) << solid.error;
+  same(solid.scene.background_top, ds.background_top, 3, "background");
+  same(solid.scene.background_bottom, ds.background_bottom, 3, "background");
+}
+
 // §9 enrichments: a procedural plane primitive, specular/single_color material, and a `fit:` block.
 TEST(AriadneScene, PlanePrimitiveSpecularAndFit) {
   SKIP_WITHOUT_YAML();
