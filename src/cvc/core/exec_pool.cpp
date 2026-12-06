@@ -327,6 +327,7 @@ struct pumped {
   // whole frame, is never skipped, and would otherwise get only that sliver every frame.
   bool short_changed = false;
   std::exception_ptr error;
+  bool forced_move = false; // it posted a forced process move (S3c.1)
 };
 
 double seconds_left(const call_state &c, clock_type::time_point now) {
@@ -363,6 +364,52 @@ void give_long_step_default(se::exec_group &g) {
   g.sched().set_long_step_default(1e-3);
 }
 
+// Stage 3 (S3c.1; S3-Q9, td 4.13): the forced-move trigger (pool_options::force_move). Every 10th
+// pump of a spawn group of a set of two or more groups, in either mode and on any thread, the
+// thread that pumped it posts the group a move control for pid -1 to its next peer, round robin
+// over its peers in creation order, itself skipped, the walk capped at 1 << 16 nodes; the control
+// applies at the group's next drain, between steps. Called right after the pump with no lock held:
+// the counter and the next peer are the pumping thread's alone then (the pool's mutex, which
+// finish_group or release takes next, orders them before the next pump's), and the post (the
+// group's ingress mutex, then its wake notifier, which takes the pool's mutex) never runs under the
+// pool's mutex or a membership. A post refused (the group being torn down) or thrown (no memory)
+// is dropped: a forced move is a test aid, and losing one changes no result. True when the group
+// took it (pool_stats::forced_moves).
+bool force_process_move(const pool_state &p, se::exec_group &g) noexcept {
+  if (!p.force_move)
+    return false;
+  const std::shared_ptr<const std::vector<se::group_ref>> &peers = g.opts().spawn_peers;
+  if (!peers || peers->size() < 2)
+    return false; // not a spawn group, or a set of one (MV-2)
+  se::detail::group_pool_link &link = g.pool_link();
+  if (++link.forced_pumps % 10 != 0)
+    return false;
+  const se::group_ref &self = g.route();
+  const int n = static_cast<int>(peers->size());
+  if (link.forced_next < 0 || link.forced_next >= n) { // the first: the peer after it
+    const auto at = std::find(peers->begin(), peers->end(), self);
+    link.forced_next = at == peers->end() ? 0 : static_cast<int>((at - peers->begin() + 1) % n);
+  }
+  int to = link.forced_next;
+  if ((*peers)[static_cast<std::size_t>(to)] == self)
+    to = (to + 1) % n;
+  link.forced_next = (to + 1) % n;
+  const se::group_ref &target = (*peers)[static_cast<std::size_t>(to)];
+  if (!target || target == self)
+    return false;
+  try {
+    se::control_cmd cmd;
+    cmd.what = se::control_cmd::kind::move;
+    cmd.move = std::make_shared<se::move_order>();
+    cmd.move->to = target.group();
+    cmd.move->to_handle = target;
+    cmd.move->max_nodes = std::size_t{1} << 16; // S3-Q9
+    return self.post_control(-1, std::move(cmd));
+  } catch (...) {
+    return false;
+  }
+}
+
 pumped pump_entry(call_state &c, entry &e) noexcept {
   pumped out;
   e.pumper.v.store(std::this_thread::get_id(), std::memory_order_relaxed);
@@ -388,6 +435,8 @@ pumped pump_entry(call_state &c, entry &e) noexcept {
   out.seconds = std::chrono::duration<double>(clock_type::now() - start).count();
   if (out.failed)
     kill_failed_group(*e.group);
+  else
+    out.forced_move = force_process_move(*c.pool, *e.group);
   return out;
 }
 
@@ -446,6 +495,8 @@ void finish_group(pool_state &p, call_state &c, entry &e, int thread, const pump
     ++p.stats.short_changed;
   }
   ++p.stats.pumps;
+  if (r.forced_move)
+    ++p.stats.forced_moves;
   if (on_worker)
     ++p.stats.worker_pumps;
   e.finished = ++c.finish_seq;
@@ -948,6 +999,7 @@ struct pump_outcome {
   se::pump_result r;
   double seconds = 0.0;
   std::exception_ptr error; // a host exception out of the pump (an inline on_complete's)
+  bool forced_move = false; // it posted a forced process move (S3c.1)
 };
 
 // Pump `a` once on the calling thread, which claimed it (no lock held; exec_group.h's pump):
@@ -973,6 +1025,8 @@ pump_outcome pump_attached(pool_state &p, attachment &a) noexcept {
   out.seconds = std::chrono::duration<double>(clock_type::now() - start).count();
   if (out.r.failed)
     kill_failed_group(g);
+  else
+    out.forced_move = force_process_move(p, g);
   return out;
 }
 
@@ -991,6 +1045,8 @@ void release(pool_state &p, attachment &a, const pump_outcome &out, worker_rec *
     w->current = nullptr;
   se::detail::group_pool_link &link = *a.link;
   ++p.stats.pumps;
+  if (out.forced_move)
+    ++p.stats.forced_moves;
   ++(w ? p.stats.worker_pumps : p.stats.host_pumps);
   if (link.last_thread >= 0 && link.last_thread != thread)
     ++p.stats.moves;
@@ -3043,6 +3099,43 @@ bool wait_for_gate(pool_state &p, const se::detail::owner_gate &gate, std::excep
   return true;
 }
 
+// Where a group is for this thread's drains (kill_owner's and move's waits).
+enum class drain_at { unattached, failed, here, elsewhere };
+
+// Drain `g` on this thread where it may (kill_owner's rule, exec_pool.h): group 0 when its token is
+// free, a group of the fork-join side nothing holds, and a group attached to (or held by) this
+// thread, under with_group. One attached to another thread is left to it, and a failed attached
+// group's processes are killed already.
+drain_at drain_here(exec_pool &pool, pool_state &p, cvc::app &app, const se::group_ref &g,
+                    std::exception_ptr &err) {
+  if (g.is_group0()) {
+    drain_group0(app, err);
+    return drain_at::unattached;
+  }
+  const std::thread::id me = std::this_thread::get_id();
+  drain_at at = drain_at::unattached;
+  {
+    // The record's group is compared, never followed: one attached to (or held by) this thread
+    // is alive, since only that thread detaches or destroys it.
+    std::lock_guard<std::mutex> lock(p.m);
+    for (const auto &[key, a] : p.attachments)
+      if (a->group == g.group()) {
+        if (a->failed)
+          at = drain_at::failed;
+        else if (a->host->id == me || (a->host_held && a->holder == me))
+          at = drain_at::here;
+        else
+          at = drain_at::elsewhere;
+        break;
+      }
+  }
+  if (at == drain_at::here)
+    pool.with_group(*g.group(), [&] { drain_all(g.group()->sched(), err); });
+  else if (at == drain_at::unattached)
+    drain_unattached(g, err);
+  return at;
+}
+
 } // namespace
 
 void exec_pool::kill_owner(const std::string &owner) {
@@ -3082,39 +3175,12 @@ void exec_pool::kill_owner(const std::string &owner) {
   for (const se::group_ref &g : groups)
     if (inside_its_pump(*p.app, g))
       refuse();
-  // Each group this thread may pump drained here: group 0 when its token is free, a group of the
-  // fork-join side that nothing holds, and a group attached to this thread (or held by it), under
-  // with_group. A failed attached group's processes are killed already; the rest are left to their
-  // threads.
+  // Each group this thread may pump drained here (drain_here): group 0 when its token is free, a
+  // group of the fork-join side that nothing holds, and a group attached to this thread (or held
+  // by it), under with_group. A failed attached group's processes are killed already; the rest are
+  // left to their threads.
   std::exception_ptr err;
-  enum class where { unattached, failed, here, elsewhere };
-  const auto drain_here = [&](const se::group_ref &g) {
-    if (g.is_group0()) {
-      drain_group0(*p.app, err);
-      return where::unattached;
-    }
-    where at = where::unattached;
-    {
-      // The record's group is compared, never followed: one attached to (or held by) this thread
-      // is alive, since only that thread detaches or destroys it.
-      std::lock_guard<std::mutex> lock(p.m);
-      for (const auto &[key, a] : p.attachments)
-        if (a->group == g.group()) {
-          if (a->failed)
-            at = where::failed;
-          else if (a->host->id == me || (a->host_held && a->holder == me))
-            at = where::here;
-          else
-            at = where::elsewhere;
-          break;
-        }
-    }
-    if (at == where::here)
-      with_group(*g.group(), [&] { drain_all(g.group()->sched(), err); });
-    else if (at == where::unattached)
-      drain_unattached(g, err);
-    return at;
-  };
+  const auto drain = [&](const se::group_ref &g) { return drain_here(*this, p, *p.app, g, err); };
   if (!groups.empty()) {
     // The commands first, one a group, each acknowledged by its done.
     auto w = std::make_shared<owner_kill>();
@@ -3131,7 +3197,7 @@ void exec_pool::kill_owner(const std::string &owner) {
     // Then the drains; the groups left are waited for, and one whose try failed is tried again
     // while its command is not done (wait_for_dones).
     const auto attempt = [&](std::size_t i) {
-      if (drain_here(groups[i]) == where::failed)
+      if (drain(groups[i]) == drain_at::failed)
         w->finish(i);
     };
     for (std::size_t i = 0; i < groups.size(); ++i)
@@ -3146,7 +3212,7 @@ void exec_pool::kill_owner(const std::string &owner) {
   const bool settled = wait_for_gate(p, *gate, err, [&] {
     for (const se::group_ref &g : router.directory().groups_of(owner))
       if (!inside_its_pump(*p.app, g))
-        drain_here(g);
+        drain(g);
   });
   if (!settled) {
     try {
@@ -3173,12 +3239,112 @@ std::optional<se::published_process> exec_pool::info(int pid) {
 
 // --- Stage 3: pool.move and forced process moves (S3c.1; S3-Q9; exec_pool.h has the contract) ---
 
-// S3c.0 stubs: nothing moves until S3c.1.
-bool exec_pool::move(int /*pid*/, se::exec_group & /*to*/) { return false; }
+namespace {
 
-bool exec_pool::post_move(int /*pid*/, se::exec_group & /*to*/,
-                          std::function<void(bool)> /*done*/) {
-  return false;
+// pool.move's and post_move's source: the group the app's directory has `pid` in; empty for a pid
+// in no group (or one that left the app, Stage M) and for one in group 0.
+se::group_ref move_source(cvc::app &app, int pid) {
+  const std::optional<se::directory_entry> e = app.exec_router().directory().find(pid);
+  if (!e || !e->group || e->group.is_group0())
+    return {};
+  return e->group;
+}
+
+// The target rule (S3-Q9): `to` is a group of the source's spawn set (its handle among the source's
+// spawn_peers) other than the source, so the process's owner, key homes and teardown stay the
+// set's. Handles are compared; the peers are read under the source's handle, which keeps its group
+// alive while it is open (a source torn down meanwhile refuses).
+bool target_rule(const se::group_ref &source, const se::exec_group &to) {
+  const se::group_ref &target = to.route();
+  if (!target || target == source)
+    return false;
+  bool in_set = false;
+  source.visit([&](se::async_scheduler &) {
+    const auto &peers = source.group()->opts().spawn_peers;
+    in_set = peers && std::find(peers->begin(), peers->end(), target) != peers->end();
+  });
+  return in_set;
+}
+
+// The move control pool.move and post_move post: to `to`, through its handle, the walk's default
+// cap (move_order::max_nodes).
+se::control_cmd move_control(se::exec_group &to, std::function<void(bool)> done) {
+  se::control_cmd cmd;
+  cmd.what = se::control_cmd::kind::move;
+  cmd.move = std::make_shared<se::move_order>();
+  cmd.move->to = &to;
+  cmd.move->to_handle = to.route();
+  cmd.done = std::move(done);
+  return cmd;
+}
+
+// What pool.move waits for: its control's done, called once (at the source's drain; with false by
+// the source's destructor), as kill_owner's commands' are. Shared with the done, which an early
+// return (an exception) leaves to come later.
+struct move_wait {
+  owner_kill w; // one command
+  std::atomic<bool> verdict{false};
+};
+
+} // namespace
+
+bool exec_pool::move(int pid, se::exec_group &to) {
+  impl &p = *impl_;
+  const auto refuse = [] {
+    throw std::logic_error("exec_pool::move: from inside a pump, a host body or a callback of the "
+                           "pool, or the source's pump (it would wait for the pump it is in)");
+  };
+  {
+    std::lock_guard<std::mutex> lock(p.m);
+    if (in_pool_work(p, std::this_thread::get_id()))
+      refuse();
+  }
+  if (!p.app)
+    return false;
+  const se::group_ref source = move_source(*p.app, pid);
+  if (!source)
+    return false;
+  if (inside_its_pump(*p.app, source)) // refused before anything is posted (C-m5's rule)
+    refuse();
+  if (!target_rule(source, to))
+    return false;
+  auto st = std::make_shared<move_wait>();
+  st->w.done.assign(1, 0);
+  st->w.left = 1;
+  if (!source.post_control(pid, move_control(to, [st](bool ok) {
+                             st->verdict.store(ok);
+                             st->w.finish(0);
+                           })))
+    return false; // torn down (its handle closed): its done is never called
+  // The wait is kill_owner's (S3-Q9): the source drained here where this thread may (unattached
+  // with its token free, or attached to or held by this thread), else waited for, this thread
+  // servicing its host queue, and tried again on wait_for_dones' backoff. The group the directory
+  // names now is drained too: the control of a pid that moved on meanwhile is forwarded there.
+  std::exception_ptr err;
+  const auto attempt = [&](std::size_t) {
+    drain_here(*this, p, *p.app, source, err);
+    const se::group_ref now = move_source(*p.app, pid);
+    if (now && now != source && !inside_its_pump(*p.app, now))
+      drain_here(*this, p, *p.app, now, err);
+  };
+  if (!st->w.is_done(0))
+    attempt(0);
+  wait_for_dones(p, st->w, err, attempt);
+  if (err)
+    std::rethrow_exception(err);
+  return st->verdict.load();
+}
+
+bool exec_pool::post_move(int pid, se::exec_group &to, std::function<void(bool)> done) {
+  impl &p = *impl_;
+  if (!p.app)
+    return false;
+  const se::group_ref source = move_source(*p.app, pid);
+  if (!source || !target_rule(source, to))
+    return false;
+  // Through the source's handle: one torn down meanwhile refuses it (false, `done` never called),
+  // and the control of a pid that moved on is forwarded to where it went (post_control).
+  return source.post_control(pid, move_control(to, std::move(done)));
 }
 
 bool exec_pool::deterministic() const { return impl_->deterministic; }

@@ -5000,3 +5000,587 @@ TEST(SpawnSet, ThePostLeavesTheChildTheOnlyOwnerOfItsArgs) {
   EXPECT_TRUE(ends.status_of(second) == process_status::terminated);
   EXPECT_EQ(result_of(*gs[1], second), "2");
 }
+
+// --- S3c (P) ---
+//
+// S3c.1's pool.move, post_move and forced process moves (S3.md S3-Q9; exec_pool.h's contract):
+// moves through the pool between a spawn set's groups, the refusals before the post and at the
+// source, the refusal inside pool work, each drive at threads 0 and 2, post_move's done, and the
+// forced-move trigger (every 10 pumps, round robin over the set). The children are a set's, placed
+// as spawn-isolated places them and movable by the library default spawn context (no hook). K's
+// IS-6, IS-7, MV-2 and KO-4 test the same through the suites. Counts and outcomes; times are hang
+// guards.
+
+// clang-format off
+#include <condition_variable>
+// clang-format on
+
+namespace {
+
+// A child that counts long enough to span many 50-step pumps.
+constexpr const char *kPmCount = "(begin (set i 0) (while (< i 2000) (set i (+ i 1))) i)";
+constexpr pump_budget kPmPump{50, std::numeric_limits<double>::infinity()};
+
+// CVC_EXEC_FORCE_MOVE=1 (the suites' forced-move legs) turns forced moves on in every pool.
+bool pm_knob() {
+  const char *v = std::getenv("CVC_EXEC_FORCE_MOVE");
+  return v && std::string(v) == "1";
+}
+
+// The app's pool: `threads` workers, forced moves as `force` says (or the knob), deterministic
+// mode as `deterministic` says, continuous pumps of 50 steps; a shared lock manager.
+void pm_pool(cvc::app &app, unsigned threads, bool force = false, bool deterministic = false) {
+  share_locks(app);
+  cvc::pool_options po;
+  po.threads = threads;
+  po.force_move = force;
+  po.deterministic = deterministic;
+  po.pump_steps = kPmPump.steps;
+  app.exec_pool(po);
+}
+
+// The host's loop once: listed on 50-step pumps, the other drives as ss_drive_once.
+void pm_drive_once(cvc::app &app, cvc::spawn_set &set, ss_drive how) {
+  if (how == ss_drive::listed) {
+    const std::vector<exec_group *> gs = set.groups();
+    app.exec_pool().pump_all(gs, kPmPump, far_deadline());
+  } else {
+    ss_drive_once(app, set, how);
+  }
+}
+
+// Which of `gs` the directory has `pid` in: its index, or -1.
+int pm_index(cvc::app &app, const std::vector<exec_group *> &gs, int pid) {
+  const auto it = std::find(gs.begin(), gs.end(), ss_group_of(app, pid));
+  return it == gs.end() ? -1 : static_cast<int>(it - gs.begin());
+}
+
+// Pump `gs` (listed, 50-step pumps) until `ready()` holds, at most 8 times: at slice steps above 1
+// (CVC_EXEC_SLICE_STEPS) a pick may take a whole pump for one process, so a child placed beside a
+// busy process may not have stepped yet (its script still being read: can_move refuses it).
+void pm_pump_until(cvc::exec_pool &pool, const std::vector<exec_group *> &gs,
+                   const std::function<bool()> &ready) {
+  for (int n = 0; n < 8 && !ready(); ++n)
+    pool.pump_all(gs, kPmPump, far_deadline());
+}
+
+// Whether `pid` in `g` has evaluated (its script read), and is in status `s`.
+bool pm_is(exec_group &g, int pid, process_status s) {
+  const auto info = g.sched().get_process_info(pid);
+  return info && info->eval_steps > 0 && info->status == s;
+}
+
+// "logic_error" when `fn` throws std::logic_error, "none" when it returns.
+std::string pm_raises(const std::function<void()> &fn) {
+  try {
+    fn();
+  } catch (const std::logic_error &) {
+    return "logic_error";
+  } catch (const std::exception &e) {
+    return std::string("C++: ") + e.what();
+  }
+  return "none";
+}
+
+// A hang guard of 60 s (never a time assertion): if still armed then, it names `what` and aborts
+// the binary, so a call that never returns fails the run instead of hanging it.
+class pm_watchdog {
+public:
+  explicit pm_watchdog(std::string what)
+      : t_([this, what = std::move(what)] {
+          std::unique_lock<std::mutex> lk(m_);
+          if (!cv_.wait_for(lk, std::chrono::seconds(60), [&] { return done_; })) {
+            std::fprintf(stderr, "hang guard: %s did not return within 60 s\n", what.c_str());
+            std::abort();
+          }
+        }) {}
+  ~pm_watchdog() {
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      done_ = true;
+    }
+    cv_.notify_all();
+    t_.join();
+  }
+  pm_watchdog(const pm_watchdog &) = delete;
+  pm_watchdog &operator=(const pm_watchdog &) = delete;
+
+private:
+  std::mutex m_;
+  std::condition_variable cv_;
+  bool done_ = false;
+  std::thread t_;
+};
+
+// What a counting child came to.
+struct pm_end {
+  std::string result;
+  std::uint64_t steps = 0;
+};
+
+// `pid`'s result and steps, read in the group the directory has it in, under its token.
+pm_end pm_end_of(cvc::app &app, int pid) {
+  pm_end out;
+  exec_group *g = ss_group_of(app, pid);
+  if (!g)
+    return out;
+  app.exec_pool().with_group(*g, [&] {
+    out.result = result_of(*g, pid);
+    if (const auto info = g->sched().get_process_info(pid))
+      out.steps = info->step_count;
+  });
+  return out;
+}
+
+// A kPmCount child in a listed set of two at threads 0, run to its end on 50-step pumps; with
+// `moved`, pool.move takes it to the second group after its first pump, and the move's effects are
+// checked on the way.
+pm_end pm_run_count(bool moved) {
+  cvc::app app;
+  pm_pool(app, 0);
+  cvc::exec_pool &pool = app.exec_pool();
+  ss_parent parent(app);
+  ss_ends ends;
+  cvc::spawn_set set(app, "doc", ss_opts(2, ss_drive::listed));
+  const std::vector<exec_group *> gs = set.groups();
+  const int pid = app.exec_router().spawn_targets_of("doc")->place(
+      ss_request(kPmCount, &parent.ictx, ends.hook()));
+  EXPECT_EQ(ss_group_of(app, pid), gs[0]);
+  pool.pump_all(gs, kPmPump, far_deadline());
+  const auto first = gs[0]->sched().get_process_info(pid);
+  EXPECT_TRUE(first && first->status == process_status::ready && first->step_count > 0);
+  if (moved) {
+    EXPECT_TRUE(pool.move(pid, *gs[1]));
+    EXPECT_EQ(ss_group_of(app, pid), gs[1]) << "the directory names the target from the post";
+    EXPECT_FALSE(gs[0]->sched().get_process_info(pid)) << "out of the source's table";
+    const std::vector<exec_group *> target{gs[1]};
+    pool.pump_all(target, pump_budget{0, kInf}, far_deadline()); // its drain adopts it
+    const auto there = gs[1]->sched().get_process_info(pid);
+    EXPECT_TRUE(there && there->status == process_status::ready);
+    if (there && first)
+      EXPECT_EQ(there->step_count, first->step_count) << "the move charged a step";
+    EXPECT_EQ(gs[0]->sched().move_counters().moves, 1u);
+    EXPECT_EQ(gs[1]->sched().move_counters().adopted, 1u);
+  }
+  const auto t0 = clock_type::now();
+  while (ends.count() < 1 && clock_type::now() - t0 < std::chrono::seconds(30))
+    pool.pump_all(gs, kPmPump, far_deadline());
+  EXPECT_EQ(ends.count(), 1u) << "the hang guard (30 s) passed";
+  return pm_end_of(app, pid);
+}
+
+} // namespace
+
+// pool.move of a ready movable child to a peer: true; the directory names the peer at once, the
+// source's table no longer has it, the peer's has it once its drain adopted it (ready, its steps
+// as they were); the source counts a move and the peer an adopt; the child ends with the result
+// and step count of a run that was not moved.
+TEST(PoolMove, AMoveToAPeerKeepsItsResultAndSteps) {
+  const pm_end still = pm_run_count(false);
+  const pm_end moved = pm_run_count(true);
+  EXPECT_EQ(still.result, "2000");
+  EXPECT_GT(still.steps, 0u);
+  EXPECT_EQ(moved.result, still.result);
+  EXPECT_EQ(moved.steps, still.steps);
+  std::printf("PoolMove: kPmCount takes %llu steps\n",
+              static_cast<unsigned long long>(still.steps));
+}
+
+// The refusals before the post (exec_pool.h): a pid in no group, a pid in group 0, a target outside
+// the source's set (a plain group of the app, a group of another set), the source itself, a pool
+// with no app: false, and nothing posted (the source's move counters unchanged once it drained,
+// the child where it was); post_move refuses the same, its done never called. Then a move the
+// target rule allows goes through.
+TEST(PoolMove, RefusalsBeforeThePostPostNothing) {
+  cvc::app app;
+  pm_pool(app, 0);
+  cvc::exec_pool &pool = app.exec_pool();
+  ss_parent parent(app);
+  ss_ends ends;
+  exec_group outside(opts_for(app, "outside"));
+  cvc::spawn_set set(app, "doc", ss_opts(2, ss_drive::listed));
+  cvc::spawn_set other(app, "other", ss_opts(1, ss_drive::listed));
+  const std::vector<exec_group *> gs = set.groups();
+  const int pid = app.exec_router().spawn_targets_of("doc")->place(
+      ss_request(kSsLoop, &parent.ictx, ends.hook()));
+  pool.pump_all(gs, kPmPump, far_deadline());
+  ASSERT_EQ(ss_group_of(app, pid), gs[0]);
+  const int zero = app.exec_scheduler().execute(std::string(kSsLoop));
+  const auto ze = app.exec_router().directory().find(zero);
+  ASSERT_TRUE(ze && ze->group.is_group0());
+  const auto counts = [&] {
+    const auto m = gs[0]->sched().move_counters();
+    return std::pair<std::uint64_t, std::uint64_t>{m.moves, m.moves_refused};
+  };
+  const auto before = counts();
+  int dones = 0;
+  const auto done = [&dones](bool) { ++dones; };
+  cvc::exec_pool bare{cvc::pool_options{}};
+  EXPECT_FALSE(pool.move(999999, *gs[1]));
+  EXPECT_FALSE(pool.move(zero, *gs[1]));
+  EXPECT_FALSE(pool.move(pid, outside));
+  EXPECT_FALSE(pool.move(pid, *other.groups()[0]));
+  EXPECT_FALSE(pool.move(pid, *gs[0]));
+  EXPECT_FALSE(bare.move(pid, *gs[1]));
+  EXPECT_FALSE(pool.post_move(999999, *gs[1], done));
+  EXPECT_FALSE(pool.post_move(zero, *gs[1], done));
+  EXPECT_FALSE(pool.post_move(pid, outside, done));
+  EXPECT_FALSE(pool.post_move(pid, *other.groups()[0], done));
+  EXPECT_FALSE(pool.post_move(pid, *gs[0], done));
+  EXPECT_FALSE(bare.post_move(pid, *gs[1], done));
+  pool.pump_all(gs, kPmPump, far_deadline());
+  EXPECT_EQ(counts(), before) << "a refused move posted something";
+  EXPECT_EQ(dones, 0);
+  EXPECT_EQ(ss_group_of(app, pid), gs[0]);
+  EXPECT_TRUE(gs[0]->sched().get_process_info(pid));
+  EXPECT_TRUE(pool.move(pid, *gs[1])) << "a peer: the rule allows it";
+  EXPECT_EQ(ss_group_of(app, pid), gs[1]);
+}
+
+// Refusals at the source (async_scheduler::can_move): a parked child (waiting for a message) and a
+// process not created movable (submitted to the group by the host): false, each counted in the
+// source's moves_refused and left where it was, as it was. A ready movable child moves.
+TEST(PoolMove, RefusalsAtTheSourceAreCounted) {
+  cvc::app app;
+  pm_pool(app, 0);
+  cvc::exec_pool &pool = app.exec_pool();
+  ss_parent parent(app);
+  ss_ends ends;
+  cvc::spawn_set set(app, "doc", ss_opts(2, ss_drive::listed));
+  const std::vector<exec_group *> gs = set.groups();
+  const auto targets = app.exec_router().spawn_targets_of("doc");
+  const int parked =
+      targets->place(ss_request("(begin (msg-recv \"pm.nothing\") 1)", &parent.ictx, ends.hook()));
+  const int ready = targets->place(ss_request(kSsLoop, &parent.ictx, ends.hook()));
+  const int plain = gs[0]->execute(std::string(kSsLoop));
+  ASSERT_EQ(ss_group_of(app, parked), gs[0]);
+  ASSERT_EQ(ss_group_of(app, ready), gs[1]);
+  pm_pump_until(pool, gs, [&] {
+    return pm_is(*gs[0], parked, process_status::waiting) &&
+           pm_is(*gs[1], ready, process_status::ready);
+  });
+  const auto pinfo = gs[0]->sched().get_process_info(parked);
+  ASSERT_TRUE(pinfo && pinfo->status == process_status::waiting)
+      << (pinfo ? std::string(to_string(pinfo->status)) + " " + pinfo->exit_error.value_or("")
+                : "none");
+  EXPECT_FALSE(pool.move(parked, *gs[1]));
+  EXPECT_FALSE(pool.move(plain, *gs[1]));
+  EXPECT_EQ(gs[0]->sched().move_counters().moves_refused, 2u);
+  EXPECT_EQ(gs[0]->sched().move_counters().moves, 0u);
+  EXPECT_TRUE(gs[0]->sched().get_process_info(parked)->status == process_status::waiting);
+  EXPECT_TRUE(gs[0]->sched().get_process_info(plain)->status == process_status::ready);
+  EXPECT_EQ(ss_group_of(app, parked), gs[0]);
+  EXPECT_EQ(ss_group_of(app, plain), gs[0]);
+  EXPECT_TRUE(pool.move(ready, *gs[0]));
+  EXPECT_EQ(gs[1]->sched().move_counters().moves, 1u);
+}
+
+// pool.move from inside pool work is refused (std::logic_error) before anything is posted: from a
+// native of a child stepping in the source's own pump, which the host drives directly (no pool
+// call: the source's pump); from a pump_all's host_first (its caller); from the pump hook of a
+// group the pool pumps (its caller or a worker, threads 2). Nothing was posted: the source's move
+// counters are unchanged once it drained, and the child is where it was. Then, outside, it moves.
+TEST(PoolMove, RefusedInsidePoolWork) {
+  cvc::app app;
+  pm_pool(app, 2);
+  cvc::exec_pool &pool = app.exec_pool();
+  ss_parent parent(app);
+  ss_ends ends;
+  std::atomic<int> self{-1};
+  exec_group *peer = nullptr;
+  std::string in_native = "not called", in_first = "not called", in_hook = "not called";
+  cvc::spawn_set::options so = ss_opts(2, ss_drive::listed);
+  // The hook binds pm-move; the host promises its children movable (spawn_flags), so the last
+  // move goes through.
+  so.context = make_spawn_context(
+      nullptr,
+      [&](const environment_ptr &env, intrinsics_context &) {
+        builtins::register_fn(env, "pm-move", [&](std::span<const value_t>) -> value_t {
+          in_native = pm_raises([&] { pool.move(self.load(), *peer); });
+          return nil_value();
+        });
+      },
+      spawn_flags{true});
+  cvc::spawn_set set(app, "doc", so);
+  const std::vector<exec_group *> gs = set.groups();
+  peer = gs[1];
+  const int pid = app.exec_router().spawn_targets_of("doc")->place(
+      ss_request("(begin (pm-move) (while #t nil))", &parent.ictx, ends.hook()));
+  self = pid;
+  ASSERT_EQ(ss_group_of(app, pid), gs[0]);
+  gs[0]->pump(kPmPump); // the source's own pump, driven by the host
+  EXPECT_EQ(in_native, "logic_error");
+  pool.pump_all(gs, kPmPump, far_deadline(),
+                [&] { in_first = pm_raises([&] { pool.move(pid, *gs[1]); }); });
+  EXPECT_EQ(in_first, "logic_error");
+  exec_group::options ho = opts_for(app, "hook");
+  ho.pump_hook_for_test = [&](exec_group &) {
+    in_hook = pm_raises([&] { pool.move(pid, *gs[1]); });
+  };
+  exec_group hook(ho);
+  const std::vector<exec_group *> hooked{&hook};
+  pool.pump_all(hooked, kPmPump, far_deadline());
+  EXPECT_EQ(in_hook, "logic_error");
+  pool.pump_all(gs, kPmPump, far_deadline());
+  EXPECT_EQ(gs[0]->sched().move_counters().moves, 0u);
+  EXPECT_EQ(gs[0]->sched().move_counters().moves_refused, 0u);
+  EXPECT_EQ(ss_group_of(app, pid), gs[0]);
+  EXPECT_TRUE(pool.move(pid, *gs[1])) << "outside pool work it moves";
+}
+
+// pool.move returns for every drive of a set (frame, listed, attached), at threads 0 and 2, under a
+// 60 s hang guard: the source drained on this thread (frame and listed between frames; attached
+// under with_group) or by the thread pumping it. Attached, a move from another thread waits while
+// the host drives (at threads 0 the host's pump_host is the source's only pump). Each is true, and
+// the directory names its target (unless CVC_EXEC_FORCE_MOVE's moves raced it: then only returns).
+TEST(PoolMove, AMoveReturnsForEachDrive) {
+  for (const unsigned threads : {0u, 2u}) {
+    for (const ss_drive how : {ss_drive::frame, ss_drive::listed, ss_drive::attached}) {
+      if (threads && !threads_compiled_in)
+        continue;
+      const std::string name =
+          std::string("threads ") + std::to_string(threads) + ", " + ss_name(how);
+      SCOPED_TRACE(name);
+      cvc::app app;
+      pm_pool(app, threads);
+      cvc::exec_pool &pool = app.exec_pool();
+      ss_spawned spawned;
+      ss_ends ends;
+      ss_parent parent(app);
+      cvc::spawn_set::options so = ss_opts(2, how);
+      so.context = spawned.context();
+      cvc::spawn_set set(app, "doc", so);
+      const std::vector<exec_group *> gs = set.groups();
+      const int pid = app.exec_router().spawn_targets_of("doc")->place(
+          ss_request(kSsLoop, &parent.ictx, ends.hook()));
+      ASSERT_TRUE(ss_drive_until(app, set, how, [&] { return spawned.has(pid); }));
+      pm_drive_once(app, set, how);
+      const bool exact = !pm_knob();
+      exec_group *from = ss_group_of(app, pid);
+      exec_group *to = from == gs[0] ? gs[1] : gs[0];
+      bool moved = false;
+      {
+        const pm_watchdog guard("pool.move, " + name);
+        moved = pool.move(pid, *to);
+      }
+      if (exact) {
+        EXPECT_TRUE(moved);
+        EXPECT_EQ(ss_group_of(app, pid), to);
+      }
+      if (how != ss_drive::attached)
+        continue;
+      from = ss_group_of(app, pid);
+      to = from == gs[0] ? gs[1] : gs[0];
+      std::atomic<int> back{-1};
+      {
+        const pm_watchdog guard("pool.move from another thread, " + name);
+        std::thread mover([&] { back = pool.move(pid, *to) ? 1 : 0; });
+        ss_drive_until(app, set, how, [&] { return back.load() >= 0; });
+        mover.join();
+      }
+      if (exact) {
+        EXPECT_EQ(back.load(), 1);
+        EXPECT_EQ(ss_group_of(app, pid), to);
+      }
+    }
+  }
+}
+
+// post_move posts the move control without waiting: true when the source took it, and its done is
+// called once, at the source's drain, with the verdict (true for a ready movable child, false for
+// a process not created movable); false and no done for what move() refuses before posting.
+// Inside pool work (a pump_all's host_first) it is allowed, and its done comes in that call. With
+// no done it moves all the same.
+TEST(PoolMove, PostMoveCallsItsDoneOnceWithTheVerdict) {
+  cvc::app app;
+  pm_pool(app, 0);
+  cvc::exec_pool &pool = app.exec_pool();
+  ss_parent parent(app);
+  ss_ends ends;
+  cvc::spawn_set set(app, "doc", ss_opts(2, ss_drive::listed));
+  const std::vector<exec_group *> gs = set.groups();
+  const int child = app.exec_router().spawn_targets_of("doc")->place(
+      ss_request(kSsLoop, &parent.ictx, ends.hook()));
+  const int plain = gs[0]->execute(std::string(kSsLoop));
+  pm_pump_until(pool, gs, [&] { return pm_is(*gs[0], child, process_status::ready); });
+  ASSERT_TRUE(pm_is(*gs[0], child, process_status::ready));
+  struct done_log {
+    int calls = 0;
+    bool last = false;
+  };
+  done_log a, b, c, d;
+  const auto record = [](done_log &l) {
+    return [&l](bool v) {
+      ++l.calls;
+      l.last = v;
+    };
+  };
+  EXPECT_TRUE(pool.post_move(child, *gs[1], record(a)));
+  EXPECT_TRUE(pool.post_move(plain, *gs[1], record(b)));
+  EXPECT_FALSE(pool.post_move(child, *gs[0], record(c))) << "the source itself";
+  EXPECT_EQ(a.calls + b.calls, 0) << "applied at the source's next drain";
+  pool.pump_all(gs, kPmPump, far_deadline());
+  EXPECT_EQ(a.calls, 1);
+  EXPECT_TRUE(a.last);
+  EXPECT_EQ(b.calls, 1);
+  EXPECT_FALSE(b.last);
+  EXPECT_EQ(c.calls, 0);
+  EXPECT_EQ(ss_group_of(app, child), gs[1]);
+  EXPECT_EQ(ss_group_of(app, plain), gs[0]);
+  bool posted = false;
+  pool.pump_all(gs, kPmPump, far_deadline(),
+                [&] { posted = pool.post_move(child, *gs[0], record(d)); });
+  EXPECT_TRUE(posted) << "allowed inside pool work";
+  EXPECT_EQ(d.calls, 1);
+  EXPECT_TRUE(d.last);
+  for (int i = 0; i < 3; ++i)
+    pool.pump_all(gs, kPmPump, far_deadline());
+  EXPECT_EQ(a.calls, 1);
+  EXPECT_EQ(b.calls, 1);
+  EXPECT_EQ(d.calls, 1);
+  EXPECT_EQ(ss_group_of(app, child), gs[0]);
+  EXPECT_TRUE(pool.post_move(child, *gs[1])) << "no done";
+  pool.pump_all(gs, kPmPump, far_deadline());
+  EXPECT_EQ(ss_group_of(app, child), gs[1]);
+}
+
+namespace {
+
+// A forced-move run (pool_options::force_move): `kids` children of kPmCount, or looping ones,
+// placed in a set of three, driven `how` until they end (or for `rounds` drives when set). What
+// it gave: each child's end (placement order), its trace (the group indices the directory named
+// after each drive, a run of one kept once), the pool's forced_moves and the moves its groups made.
+struct pm_forced {
+  std::vector<pm_end> ends;
+  std::vector<std::vector<int>> traces;
+  std::uint64_t forced = 0, moves = 0;
+};
+
+pm_forced pm_run_forced(unsigned threads, ss_drive how, bool force, bool deterministic,
+                        int groups = 3, int kids = 6, int rounds = 0) {
+  pm_forced out;
+  cvc::app app;
+  pm_pool(app, threads, force, deterministic);
+  cvc::exec_pool &pool = app.exec_pool();
+  ss_parent parent(app);
+  ss_ends ends;
+  cvc::spawn_set set(app, "doc", ss_opts(groups, how));
+  const std::vector<exec_group *> gs = set.groups();
+  const auto targets = app.exec_router().spawn_targets_of("doc");
+  std::vector<int> pids;
+  for (int i = 0; i < kids; ++i)
+    pids.push_back(
+        targets->place(ss_request(rounds ? kSsLoop : kPmCount, &parent.ictx, ends.hook())));
+  out.traces.assign(pids.size(), {});
+  const auto t0 = clock_type::now();
+  for (int round = 1; rounds ? round <= rounds : ends.count() < pids.size(); ++round) {
+    if (clock_type::now() - t0 > std::chrono::seconds(60)) {
+      ADD_FAILURE() << "the hang guard (60 s) passed";
+      break;
+    }
+    pm_drive_once(app, set, how);
+    for (std::size_t i = 0; i < pids.size(); ++i) {
+      const int g = pm_index(app, gs, pids[i]);
+      EXPECT_GE(g, 0) << "child " << i << " left its set";
+      if (g >= 0 && (out.traces[i].empty() || out.traces[i].back() != g))
+        out.traces[i].push_back(g);
+    }
+  }
+  if (!rounds)
+    for (const int pid : pids)
+      out.ends.push_back(pm_end_of(app, pid));
+  out.forced = pool.stats().forced_moves;
+  for (exec_group *g : gs)
+    pool.with_group(*g, [&] { out.moves += g->sched().move_counters().moves; });
+  return out;
+}
+
+void pm_expect_same_ends(const pm_forced &got, const pm_forced &want) {
+  ASSERT_EQ(got.ends.size(), want.ends.size());
+  for (std::size_t i = 0; i < got.ends.size(); ++i) {
+    EXPECT_EQ(got.ends[i].result, want.ends[i].result) << "child " << i;
+    EXPECT_EQ(got.ends[i].steps, want.ends[i].steps) << "child " << i;
+  }
+}
+
+} // namespace
+
+// The trigger's round robin: a set of three, listed at threads 0, with force_move, one looping
+// child placed in each group, pumped 30 times. Every 10th pump of a group posts it a move of pid
+// -1 to its next peer in creation order, itself skipped: group i's first goes to i+1 and its
+// second to i+2 (mod 3), so after the 10th pumps each child goes one group on, and after the 20th
+// it comes back. 9 posted (forced_moves: the 30th pumps' are posted, not yet applied), 6 moves,
+// no child out of the set; two runs give the same traces (the trigger counts pumps).
+TEST(PoolMove, ForcedMovesGoRoundRobinOverTheSet) {
+  const pm_forced first = pm_run_forced(0, ss_drive::listed, true, false, 3, 3, 30);
+  const pm_forced second = pm_run_forced(0, ss_drive::listed, true, false, 3, 3, 30);
+  const std::vector<std::vector<int>> expected{{0, 1, 0}, {1, 2, 1}, {2, 0, 2}};
+  EXPECT_EQ(first.traces, expected);
+  EXPECT_EQ(first.forced, 9u);
+  EXPECT_EQ(first.moves, 6u);
+  EXPECT_EQ(second.traces, first.traces);
+  EXPECT_EQ(second.forced, first.forced);
+}
+
+// Forced moves leave results and step counts as they were (S3c's exit): six kPmCount children of a
+// set of three, run to their ends with force_move on 50-step pumps, end as an unforced run's do:
+// listed at threads 0 (each child moved, by its trace), listed at threads 2 (fork-join with
+// workers), attached at threads 2 (continuous, the trigger on the workers' pumps), and attached
+// in deterministic mode (the host's passes), twice, with the same traces. Each forced run posted
+// forced moves and moved processes.
+TEST(PoolMove, ForcedMovesLeaveResultsAndSteps) {
+  const pm_forced still = pm_run_forced(0, ss_drive::listed, false, false);
+  ASSERT_EQ(still.ends.size(), 6u);
+  for (const pm_end &e : still.ends)
+    EXPECT_EQ(e.result, "2000");
+  if (!pm_knob()) {
+    EXPECT_EQ(still.forced, 0u);
+    EXPECT_EQ(still.moves, 0u);
+  }
+  {
+    SCOPED_TRACE("listed, threads 0");
+    const pm_forced forced = pm_run_forced(0, ss_drive::listed, true, false);
+    pm_expect_same_ends(forced, still);
+    EXPECT_GT(forced.forced, 0u);
+    for (std::size_t i = 0; i < forced.traces.size(); ++i)
+      EXPECT_GE(forced.traces[i].size(), 2u) << "child " << i << " never moved";
+  }
+  if (threads_compiled_in) {
+    for (const ss_drive how : {ss_drive::listed, ss_drive::attached}) {
+      SCOPED_TRACE(std::string(ss_name(how)) + ", threads 2");
+      const pm_forced forced = pm_run_forced(2, how, true, false);
+      pm_expect_same_ends(forced, still);
+      EXPECT_GT(forced.forced, 0u);
+      EXPECT_GT(forced.moves, 0u);
+    }
+  }
+  {
+    SCOPED_TRACE("attached, deterministic");
+    const pm_forced a = pm_run_forced(2, ss_drive::attached, true, true);
+    const pm_forced b = pm_run_forced(2, ss_drive::attached, true, true);
+    pm_expect_same_ends(a, still);
+    pm_expect_same_ends(b, still);
+    EXPECT_GT(a.forced, 0u);
+    EXPECT_GT(a.moves, 0u);
+    EXPECT_EQ(a.traces, b.traces);
+    EXPECT_EQ(a.forced, b.forced);
+    EXPECT_EQ(a.moves, b.moves);
+  }
+}
+
+// No forced move in a set of one group (MV-2's rule at the pool), nor in a set of three without
+// force_move (unless CVC_EXEC_FORCE_MOVE turns it on): two looping children a group, 30 pumps,
+// forced_moves 0 and no process moved; the set of three with force_move posted 9.
+TEST(PoolMove, NoForcedMovesInASetOfOneOrWithoutForceMove) {
+  const pm_forced one = pm_run_forced(0, ss_drive::listed, true, false, 1, 2, 30);
+  EXPECT_EQ(one.forced, 0u);
+  EXPECT_EQ(one.moves, 0u);
+  if (!pm_knob()) {
+    const pm_forced off = pm_run_forced(0, ss_drive::listed, false, false, 3, 6, 30);
+    EXPECT_EQ(off.forced, 0u);
+    EXPECT_EQ(off.moves, 0u);
+  }
+  const pm_forced on = pm_run_forced(0, ss_drive::listed, true, false, 3, 6, 30);
+  EXPECT_EQ(on.forced, 9u);
+  EXPECT_GT(on.moves, 0u);
+}

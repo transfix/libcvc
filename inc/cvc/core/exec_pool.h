@@ -79,10 +79,11 @@ struct pool_options {
   // compares the two in one rep.
   // Stage 3 (S3c; S3-Q9, td 4.13): forced process moves too. Every 10 pumps of a spawn group of a
   // set of two or more groups (exec_group::options::spawn_peers), on any thread and in every mode
-  // (deterministic mode and threads 0 included), the pool posts the group a move control for pid
-  // -1 to its next peer, round robin over its peers in creation order, itself skipped, with the
-  // walk's cap at 1 << 16 nodes (move_order::max_nodes): each movable ready process moves on (td
-  // 4.15). A set of one group makes none.
+  // (deterministic mode and threads 0 included), the thread that pumped it posts the group, right
+  // after that pump, a move control for pid -1 to its next peer, round robin over its peers in
+  // creation order, itself skipped, with the walk's cap at 1 << 16 nodes (move_order::max_nodes):
+  // at the group's next drain each movable ready process moves on (td 4.15). A set of one group
+  // makes none.
   bool force_move = false;
 };
 
@@ -349,10 +350,14 @@ public:
   // While it waits it gets the source pumped, as kill_owner does: an unattached source (a
   // fork-join or frame group no pump_all holds) is drained here when its token is free, one
   // attached to this thread (or held by it) under with_group, and one attached elsewhere or pumped
-  // by another thread is waited for, this thread servicing its host queue. So it returns for every
-  // drive of a spawn set (frame, listed, attached) and at threads 0. On the thread that drives the
-  // fork-join groups (their host thread), as kill_owner is. Not from inside a pump, a host body or
-  // a callback of this pool (std::logic_error, refused before anything is posted).
+  // by another thread is waited for, this thread servicing its host queue; the group the directory
+  // names for `pid` at each try is drained too (a control for a pid that moved on meanwhile is
+  // forwarded there). So it returns for every drive of a spawn set (frame, listed, attached) and
+  // at threads 0. The wait is kill_owner's for its commands: it ends when that drain applies the
+  // control or the source is torn down, so a source attached to a thread that never pumps or
+  // services it again keeps it waiting. On the thread that drives the fork-join groups (their host
+  // thread), as kill_owner is. Not from inside a pump, a host body or a callback of this pool
+  // (std::logic_error, refused before anything is posted).
   bool move(int pid, state_exec::exec_group &to);
   // The same move control, posted without waiting: true when the source took it, and then `done`
   // (if set) is called once with the verdict, on the thread that applies it (the source's drain),
