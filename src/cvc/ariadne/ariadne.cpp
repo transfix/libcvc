@@ -3438,6 +3438,11 @@ struct Runtime::Impl {
   std::set<std::string> data_bound_;
   // A mount's data: at its sub-prefix (<sub>.data.<name>), each started as a document's is.
   void bind_mount_data(const std::string &sub, const MountScene &ms);
+  // §12 each mount's directory (Widget::base_dir) by sub-prefix, as this runtime last gave it to
+  // the app's data store (DataStore::set_base), where its programs' data-load and data-generate
+  // find it. note_mount_base gives it a mount's (or forgets it: ""), before its init: runs.
+  std::map<std::string, std::string> mount_bases_;
+  void note_mount_base(const std::string &sub, const std::string &dir);
   // The slots in the tree, each with the scope it sits in, as plan_windows_menu last walked it
   // (into the open mounts too, for theirs).
   std::vector<std::pair<const Widget *, std::string>> mounts_widgets_;
@@ -4524,6 +4529,7 @@ void Runtime::Impl::emit_container(const Widget &w) {
     if ((w.command_line || w.grants) && !is_mounts_app(sub_prefix) &&
         prepared_mounts_.insert(sub_prefix).second)
       publish_command_line(sub_prefix, w);
+    note_mount_base(sub_prefix, w.base_dir); // §12 where its programs' relative URIs resolve
     // ARIADNE_SHELL.md 4.3 its datasets at its sub-prefix, before its init: (which may read their
     // status), as a document's are bound before its own.
     if (w.mount_scene && !w.mount_scene->data.empty() && data_bound_.insert(sub_prefix).second)
@@ -8670,6 +8676,7 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   const Widget &wrapper = *slot.wrapper;
   publish_command_line(sub, wrapper); // 4.6 its argv and args, before its init: reads them
   sync_settings_holes(slot.parent_scope, sub); // 4.8 ... and the settings shared with it
+  note_mount_base(sub, wrapper.base_dir);      // §12 where its programs' relative URIs resolve
   if (wrapper.mount_scene && !wrapper.mount_scene->data.empty()) // before its init: (4.3)
     bind_mount_data(sub, *wrapper.mount_scene);
   if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty()) &&
@@ -8710,6 +8717,14 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
   // 4.12: its programs and their children are gone (cleared only now, so none is built in between
   // as the scope's parent); the next open records it again.
   clear_scope_principal(app, sub);
+  for (auto e = mount_bases_.begin(); e != mount_bases_.end();) { // §12 and its directory
+    if (!path_under(e->first, sub)) {
+      ++e;
+      continue;
+    }
+    DataStore::of(app)->set_base(e->first, std::string());
+    e = mount_bases_.erase(e);
+  }
   clear_settings_holes(sub); // 4.8 what it reached of the shared settings
   for (auto e = badges_.begin(); e != badges_.end();) // 4.12 (SH14) its badge
     e = path_under(e->first, sub) ? badges_.erase(e) : std::next(e);
@@ -9160,6 +9175,7 @@ bool Runtime::Impl::reconcile_mounts_once() {
       s.tests = std::move(r.tests);
       publish_mount_status(s);
       publish_command_line(x.sub, *s.wrapper);
+      note_mount_base(x.sub, s.wrapper->base_dir);
       if (s.wrapper->mount_scene && !s.wrapper->mount_scene->data.empty())
         bind_mount_data(x.sub, *s.wrapper->mount_scene); // its data: as it is now
       mount_instances_.clear();
@@ -12159,6 +12175,13 @@ Runtime::Impl::~Impl() {
       clear_scope_principal(app, sub);
   } catch (const std::exception &e) {
     teardown_note("tearing down", "clearing its mounts' principals", e.what());
+  }
+  // §12 ... and their directories, which the app's data store keeps by scope.
+  try {
+    for (const auto &[sub, dir] : mount_bases_)
+      DataStore::of(app)->set_base(sub, std::string());
+  } catch (const std::exception &e) {
+    teardown_note("tearing down", "clearing its mounts' directories", e.what());
   }
 }
 
@@ -15323,6 +15346,17 @@ void Runtime::Impl::bind_mount_data(const std::string &sub, const MountScene &ms
       warn_once("ari: mount '" + sub + "': data." + d.name + ": " + e.what());
     }
   }
+}
+
+void Runtime::Impl::note_mount_base(const std::string &sub, const std::string &dir) {
+  const auto at = mount_bases_.find(sub);
+  if (at == mount_bases_.end() ? dir.empty() : at->second == dir)
+    return; // as the store has it (each frame draws every mount)
+  if (dir.empty())
+    mount_bases_.erase(at);
+  else
+    mount_bases_[sub] = dir;
+  DataStore::of(app)->set_base(sub, dir);
 }
 
 bool Runtime::scene_mounts(std::vector<SceneMount> &out) const {

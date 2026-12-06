@@ -4928,6 +4928,50 @@ TEST(AriadneReactive, RepeatOfAStateKeyReadsTheKey) {
   EXPECT_TRUE(w.empty()) << w.front();
 }
 
+// The molecule_view component (components/mol) drawn before its node has a molecule. The molecule
+// realizer writes graphics.root.children.<node>.chains once the data: entry's molecule is there,
+// and where there are threads that entry loads on a worker, so the first frames find the key
+// unwritten. Those frames draw no chain rows and warn about nothing (arigl-web's wasm-mt smoke
+// failed on such a warning); once the count is written, they draw a row per chain.
+TEST(AriadneReactive, TheMoleculeViewsChainRowsWaitForTheMolecule) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  namespace fs = std::filesystem;
+  const fs::path ariadne_dir = fs::path(__FILE__).parent_path().parent_path() / "ariadne";
+  if (!fs::is_regular_file(ariadne_dir / "components" / "mol" / "molecule_view.ari"))
+    GTEST_SKIP() << "component sources not found at " << ariadne_dir.string();
+  cvc::app app;
+  register_cvc_uri_handler(app, {ariadne_dir.string()});
+  LoadResult lr = load_string(app, "meta: { min_libcvc: \"0.0.0\" }\n"
+                                   "import: cvc://components/mol/molecule_view.ari\n"
+                                   "windows:\n"
+                                   "  - include: molecule_view\n"
+                                   "    args: { node: protein }\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_root(lr.root);
+  const auto rows = [&mb] {
+    return std::count(mb.log.begin(), mb.log.end(), std::string("checkbox:##show"));
+  };
+  for (int frame = 0; frame < 3; ++frame) // the molecule still loading: no chains key
+    rt.render();
+  EXPECT_EQ(rows(), 0);
+  std::vector<std::string> w = rt.take_reactive_warnings();
+  EXPECT_TRUE(w.empty()) << w.front();
+  // The molecule is there: the realizer writes each chain's keys, then the count.
+  auto &st = cvc::state::instance(app);
+  st("graphics.root.children.protein.chains.0.label").value(std::string("A"));
+  st("graphics.root.children.protein.chains.1.label").value(std::string("B"));
+  st("graphics.root.children.protein.chains").value(std::string("2"));
+  mb.log.clear();
+  rt.render();
+  EXPECT_EQ(rows(), 2);
+  w = rt.take_reactive_warnings();
+  EXPECT_TRUE(w.empty()) << w.front();
+}
+
 TEST(AriadneReactive, RepeatBrokenCountEmitsNothing) {
   cvc::app app;
   Runtime rt(app, "");
@@ -14170,6 +14214,11 @@ TEST(AriadneRouter, S2b6_AMovedDocumentKeepsReceivingOnItsChannels) {
     SCOPED_TRACE("threads " + std::to_string(threads));
     cvc::app app;
     isolate_documents(app, threads);
+    // The held call waits at the gate until the move, charged to the action as it waits: no caps
+    // to run out meanwhile (under the default 0.1 s, a loaded machine ran it out before the move).
+    cvc::state &root = cvc::state::instance(app);
+    root("ariadne.limits.action_max_steps").value(std::string("0"));
+    root("ariadne.limits.action_max_time").value(std::string("0"));
     const auto gate = std::make_shared<Gate>();
     register_action_intrinsics(
         app,

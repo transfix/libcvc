@@ -108,10 +108,18 @@ The same file shape serves three uses, and each reads a different part of it.
 - **Run as the document.** Every block in §8 applies.
 - **Imported as a library** (`import:`, §8). Only its `import:`, `units:` and `functions:` are
   read; a reader MUST ignore its other blocks.
-- **Mounted as a fragment** (`load:` or a `mounts:` entry, §4.4). Its widgets and its `init:`,
-  `state:`, `on_tick:`, `requires:`, `needs:`, `import:`, `units:`, `functions:` and `meta:` are
-  read. A reader warns about its `on_key:`, `on_pointer:`, `on_signal:`, `context_menu:` and
-  `args:` and ignores them. Its other blocks are ignored.
+- **Mounted as a fragment** (`load:` or a `mounts:` entry, §4.4). Its widgets (`menubar:`,
+  `menu_collapse:`, `windows:`, `overlays:`, `root:` or `children:`, `windows_menu:`, `clock:`
+  and `notifications:`) and its `meta:`, `requires:`, `args:`, `import:`, `units:`,
+  `functions:`, `data:`, `state:`, `init:`, `on_tick:`, `contributes:`, `shares:`, `needs:`,
+  `prototypes:`, `scene:`, `scenes:` and `assets:` are read, as §8 says. Its `keys:`,
+  `on_key:`, `on_pointer:` and `on_signal:` are read only when the mount holds the grant token
+  for them (§11.9); otherwise a reader warns about them and ignores them. A reader warns about its
+  `main_window:`, `front:`, `saved:` and `context_menu:` and ignores them. A `mounts:` entry's
+  `relay:` is joined and a `load:` fragment's warns and is ignored (§8.6); a `mounts:` entry's
+  `tests:` are kept for `ari test --mounted` (§8.3); and a host that reads `world:` reads a
+  fragment's for its scene (§8.6). A sandboxed fragment's `python:` refuses the mount (§8.6). Its
+  other blocks are ignored.
 
 ### 2.4 Extension keys
 
@@ -263,6 +271,51 @@ is loaded when it opens, as a `load:` fragment is, with its own version gate (§
 `requires:` check (§5.1). An entry that is refused is not mounted; the document goes on. A
 document has at most 256 mounts open, nested at most 32 deep.
 
+A slot's `opening:` decides how an entry opens whose document runs sandboxed, as a `file:` or
+`remote:` principal (§11.1). It does nothing for an entry that runs as `local`, and a slot without
+it opens every entry as above. An entry runs as `local` when its URI is a `cvc://` or `state://`
+one, or a local file that the slot's `catalog:` lists (a listed path that ends in `/` lists every
+file under it) or that the entry's own `catalog` marks; but in a slot whose document is itself
+sandboxed, such an entry runs as that document's principal. A link (`http://`, `https://`) is
+always `remote:`, and any other local file is `file:`.
+
+- **Its settings** are `open:`, `any` (the default) or `catalog`, and the flags `ask:` and
+  `refuse_unsigned:`, off by default. With `bind:`, a state key resolved in the slot's scope, each
+  is read from that key's leaf of the same name each time an entry opens, and the written field is
+  only the default for a leaf that holds no such value. The key's `trusted.<i>` rows
+  (`publisher`, `key` and `asks`, numbered from 0 up to the first row with neither a publisher nor
+  a key) are the publishers the user trusts. A malformed `opening:` warns; the slot still has one,
+  and each field that cannot be read keeps its default.
+- **`open: catalog`** refuses the entry before any of its document is read. Otherwise, answers
+  kept at the entry's mount id for a different URI are dropped.
+- **`refuse_unsigned:`** refuses the entry, once its document is read and before any of its
+  programs runs, unless its signature is verified, retired or unbound: valid, and by a key its
+  publisher lists, lists as retired, or does not list. An unsigned document is refused, and so is
+  one whose signature this host cannot check. (A signature that is not valid refuses the document
+  whether or not `refuse_unsigned:` is on.)
+- **The sheet.** The entry is held, its `status` `asking`, before any of its programs runs, its
+  `init:` included, when its document asks for more than the sandbox gives: a token the slot puts
+  to the user (`grants: {ask: [...]}`), or a host verb its `requires:` lists that the host has,
+  that is not sandbox-safe (§11.7) and that the entry's `verbs:` does not grant, which the user
+  has not yet answered. It is held too when `ask:` is on and the user has not yet let this URI open
+  at this mount id. A reader then shows a sheet: the document's name and description, where it
+  comes from, its signature, who asked to open it, each thing it asks for (the origins of a
+  `net.origin` with it) and its size. Its answers are *Allow*; *Cancel*; *Open without them*, only
+  when nothing it asks for is required; and *Always trust this publisher*, only when the document
+  is signed and the slot has `bind:`. *Cancel* removes the entry, and nothing of it has run. The
+  other answers are kept with the mount's answers and the entry opens with them: *Allow* grants
+  what it asks for, *Open without them* none of it, and *Always trust this publisher* grants it
+  and adds a `trusted.<i>` row holding what was allowed. An entry that asks for nothing more, and
+  needs no consent, opens at once.
+- **A trusted publisher.** A document whose verified publisher is a row's `publisher`, or whose
+  signing key is a row's `key` (unless its publisher lists that key as retired), opens without
+  the sheet when what it asks for is all in that row's `asks`.
+- **The badge.** An entry opened by `opening:` carries a badge: where its document comes from (a
+  link's host, or a file's directory), its signature, and who asked to open it (the entry's
+  `requested_by`). A reader shows it after the title of each of the entry's windows and, as an
+  item that runs nothing, among the commands at the end of its application menu, and writes it to
+  the entry's `badge`.
+
 **URIs.** A reference with `://` names its scheme; anything else is a file path. A relative path
 resolves against the referring file's directory (or, for a document read from a string, the
 working directory). `file` reads regular files only, up to 16 MiB. `cvc://` searches
@@ -284,8 +337,9 @@ stack each level costs.
 A host MAY register a parser for a top-level key the loader does not read itself
 (`register_ari_block`). A registered parser runs at the end of the document's load, on the
 block's value, and may add data and warnings to the load. Registering one of the loader's own
-blocks does nothing. Host blocks are read from the document only, never from a library or a
-fragment.
+blocks does nothing. A registered parser runs on the document's block only, never on a library's
+or a fragment's. The loader itself carries a fragment's `relay:` and `world:` to the host, and
+refuses a sandboxed fragment that has `python:` (§8.6).
 
 A top-level key that is neither the loader's nor registered is ignored. The schema check warns
 about it, unless the document declares it in `customs:` as a block. A reader SHOULD also warn
@@ -357,8 +411,8 @@ drain left. There are three exceptions, all writes the walk makes itself:
 
 - a widget's committed edit writes its `bind:`;
 - a widget's `def:` seeds its `bind:` when the key is unset;
-- a `load:` module's holes, `state:` and `init:` are planted, written and run when the module is
-  first drawn (§5.2).
+- when a `load:` module is first drawn (§5.2), its holes are planted, its command line published
+  (`args:`), its datasets linked (`data:`), its `state:` written and its `init:` run.
 
 **In the drain:**
 
@@ -524,8 +578,18 @@ step 2.
 
 The document's command line: `name: type`, or `{type, default, help, required, positional}`. The
 arguments are read-only state: the list at `argv`, each at `args.<name>`. A malformed block
-refuses the load. A fragment's `args:` warns and is ignored; a mount passes values to a fragment
-with its own `args:` key instead (§4.4). **Guide:** §5.6.
+refuses the load.
+
+A fragment's `args:` is its own command line, which its mount passes: a `load:` site's `argv:`,
+or a `mounts:` entry's `argv`. It is parsed as the document's is, and published in the mount's
+scope, at `argv` and `args.<name>`, before the fragment's `init:` runs; with no `argv` passed,
+each argument takes its default. A malformed block, an `argv` it does not accept (one missing a
+required argument included) or `--help` refuses the mount, with the fragment's usage: a `load:`
+warns and is an empty group, and a `mounts:` entry is refused. A fragment with no `args:` block
+that is passed an `argv` gets it at `argv`, unchecked. A fragment that has an `args:` block, or is
+passed an `argv`, gets no `link:` hole at `args` or `argv` or under either: such a hole warns and
+is skipped. None of this is the mount's own `args:` key, whose values are substituted into the
+fragment's text before it is parsed (§4.4). **Guide:** §5.6.
 
 #### `lint:`
 
@@ -586,7 +650,14 @@ MAY grant its functions to the module it mounts; grants carry down through neste
 Datasets in the state tree: `name: URI`, or `{uri | generate, path, as, params, load}`. Each is
 linked at `<prefix>.data.<name>` from a store the host shares between documents. A `uri:` MAY be
 `{arg: <name>}`, taken from the document's arguments. A lazy entry loads when it is first asked
-for. A fragment's `data:` is ignored. **Guide:** §5.17.
+for.
+
+A fragment's `data:` is its own. Its URIs resolve against the fragment's directory, and each entry
+is linked at `data.<name>` in its mount's scope, from the same shared store, before the fragment's
+`state:` and `init:`: a `load:` module's when its mount is first drawn (§5.2), and again after a
+reload of the document; a `mounts:` entry's as it opens, and again when the entry is reloaded. An
+entry whose `uri:` is `{arg: <name>}` warns and is not loaded, even when the fragment has a
+command line of its own (`args:`). **Guide:** §5.17.
 
 #### `keys:`
 
@@ -594,8 +665,14 @@ for. A fragment's `data:` is ignored. **Guide:** §5.17.
 
 Rebindable key actions: `id: {label, key, on}`. The keys bound to each action are state, at
 `keys.<id>`, so the user may rebind them; the host adds a Controls window for that. A key-down
-that matches queues the action's `on:` for the next drain (§6). A fragment's `keys:` is ignored.
-**Guide:** §5.3.
+that matches queues the action's `on:` for the next drain (§6).
+
+A fragment's `keys:` are read only when its mount holds `delegate.keys` (§11.9). They are then its
+own: its bindings' keys are at `keys.<id>` in its mount's scope, written there only where unset,
+and a key-down that matches queues the action's `on:` in that scope. A key-down reaches a fragment
+only while its application has the focus, no text field outside it has the keyboard, and no
+binding of the document, or of a mount around it, has the key. Without the token they warn and
+are ignored. **Guide:** §5.3, §6.3.
 
 #### `state:`
 
@@ -653,20 +730,32 @@ drawn; it keeps running across a reload when its scope and program are unchanged
 
 **Schema:** `$defs/program`. **When:** started in start step 7; each key event (§6).
 
-The key resident (§7.5). A fragment's warns and is ignored. **Guide:** §2.3.
+The key resident (§7.5). A fragment's is read only when its mount holds `delegate.keys`. It then
+runs in its mount's scope, as an action rather than a resident, once for each key event its
+application gets (`keys:` says which key-downs; a key-up goes where its key-down went). Without
+the token it warns and is ignored. **Guide:** §2.3, §6.3.
 
 #### `on_pointer:`
 
 **Schema:** `$defs/program`. **When:** started in start step 7; each pointer event (§6).
 
-The pointer resident (§7.5). A fragment's warns and is ignored. **Guide:** §2.3.
+The pointer resident (§7.5). A fragment's is read only when its mount holds `delegate.pointer`. It
+then runs in its mount's scope, as an action rather than a resident, once for each pointer event
+over one of its application's windows, or over the main view while its application is in front
+there; a button's moves and its release go to the application it went down over. Without the
+token it warns and is ignored. **Guide:** §2.3, §6.3.
 
 #### `on_signal:`
 
 **Schema:** `$defs/program`. **When:** started in start step 7; each signal the host receives.
 
 The signal resident (§7.5). Its presence means the document handles signals itself. A fragment's
-warns and is ignored. **Guide:** §2.3.
+is read only when its mount holds `delegate.signals`, which `{delegate.signals: [...]}` limits
+to the signals it lists. It then runs in its mount's scope, as an action rather than a resident,
+for each such signal passed on to it. A document with no `on_signal:` of its own passes on each
+signal the host receives: an interrupt (`SIGINT`, `SIGQUIT`) to the application that has the
+focus, any other signal to every application. A document with one passes signals on itself, with
+`app-signal` (§11.7). Without the token it warns and is ignored. **Guide:** §2.3, §6.3.
 
 #### `tests:`
 
@@ -677,7 +766,9 @@ channels and host functions they use. Under `ari test`, after the first frame, e
 an action, one after another. `(quit [code])` ends the run with a code from 0 to 255, and the
 first code stands; `(assert …)` fails the test. A document fails its test run on a load warning
 or error, on any warning in a frame, on a failed test, on a non-zero quit or a quit before every
-test has ended, or on a timeout (30 s unless the host says otherwise). **Guide:** §13.
+test has ended, or on a timeout (30 s unless the host says otherwise). A `mounts:` entry's
+`tests:` are kept, and `ari test --mounted` runs the document as the one entry of a shell made
+for the run, its tests in its mount's scope; a `load:` fragment's are ignored. **Guide:** §13.
 
 ### 8.4 The user interface
 
@@ -837,7 +928,8 @@ MAY have `scenes:` and no `scene:`; its main view is then empty. **Guide:** §5.
 **Schema:** `$defs/document/properties/assets`. **When:** load step 9.
 
 Meshes loaded once and shared by every scene: `id: {source, fit, …}`, used by a node's
-`source: {asset: id}`. Paths resolve against the document's directory. **Guide:** §5.18.
+`source: {asset: id}`. Paths resolve against the document's directory. A fragment's `assets:` are
+its own scenes', and its paths resolve against its own directory. **Guide:** §5.18.
 
 #### `prototypes:`
 
@@ -845,7 +937,9 @@ Meshes loaded once and shared by every scene: `id: {source, fit, …}`, used by 
 
 Node trees, by name, that a node's `use:` stands for, with `{name}` args. Each `use:` is a level
 toward the scene's nesting limit (§4.5). The schema checks a prototype's `args:` only; its body is
-checked where it is used. **Guide:** §5.18.
+checked where it is used. A fragment's `prototypes:` are its own: its nodes' `use:` finds its
+prototypes and not the document's, and the document's nodes never find a fragment's.
+**Guide:** §5.18.
 
 ### 8.6 Host blocks
 
@@ -885,7 +979,10 @@ old path of a component that moved into a collection. A reader ignores it. **Gui
 **Schema:** `$defs/document/properties/python`. **When:** load step 12, by a scripting host.
 
 Python for a scripting host (`arix`, `ariglx`): the code as a string, or a map. A reader with no
-Python host warns that the document runs without it. **Guide:** §9.6.
+Python host warns that the document runs without it. A fragment that has `python:` and is mounted
+sandboxed, as a `file:` or `remote:` principal or by a sandboxed document (§4.4), refuses the
+mount on every host, right after its version gate (§3) and before the rest of it is read: a
+`load:` warns and is an empty group, and a `mounts:` entry is refused. **Guide:** §9.6.
 
 #### `wasm:`
 
@@ -915,8 +1012,9 @@ is not joined, and the reader warns. **Guide:** §9.8.3.
 
 **Schema:** `$defs/document/properties/world`. **When:** load step 12, by the world runtime.
 
-The world's rules (vehicles, spawns, …), read by the world runtime; a bare `world:` sets none.
-**Guide:** §9.7.
+The world's rules (vehicles, spawns, …), read by the world runtime; a bare `world:` sets none. On
+a host that reads `world:`, a fragment's is kept with its scene and applied to it, as the
+document's is to its own. **Guide:** §9.7.
 
 ## 9. The scene
 
@@ -4009,6 +4107,8 @@ has stopped a call is a `RuntimeError`.
 | `data-files` | name | a list of the dataset's file paths |
 | `data-file` | name path | one file's contents as bytes, or nil |
 
+- `data-load` and `data-generate` resolve a relative path against the directory of the calling
+  program's document (§4.4): for a mounted document's programs, its own.
 - `data-put`'s `item` is one word and not one of the store's own keys; otherwise a `ValueError`.
 - `data-save-files` from a document that is not local is a `RuntimeError`.
 
