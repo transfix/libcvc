@@ -32,6 +32,7 @@
 //
 // Skips (rc 0) without Jolt, or where nothing rasterises unless CVC_REQUIRE_RENDER=1.
 
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <cmath>
@@ -502,7 +503,7 @@ void test_parted() {
   std::printf("parted\n");
   namespace fs = std::filesystem;
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ariadne_entities_parted";
+  const cvc_test::TempPath dir("cvcgl_ariadne_entities_parted");
   fs::create_directories(dir, ec);
   // In the rig's frame (x forward, y left, z up, the ground at z 0); the wheel filed away from the
   // origin (the look takes it about its middle).
@@ -859,7 +860,7 @@ void test_boats() {
   // A one-piece model: a box filed 4 m long, on z 0 (fit_vehicle_geometry stands it so).
   namespace fs = std::filesystem;
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ariadne_entities_boats";
+  const cvc_test::TempPath dir("cvcgl_ariadne_entities_boats");
   fs::create_directories(dir, ec);
   box_obj(dir / "boat.obj", {-2.0, -0.6, 0.0}, {2.0, 0.6, 0.8});
   const std::string file = (dir / "boat.obj").generic_string();

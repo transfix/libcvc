@@ -13,6 +13,7 @@
 //   - back to `scene`, the main view draws again;
 //   - a window still draws over the main window.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <cstdio>
@@ -157,7 +158,7 @@ int main() {
   std::printf("SKIP: no ImGui\n");
   return require ? 1 : 0;
 #else
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_main_window";
+  const cvc_test::TempPath dir("cvcgl_ariadne_main_window");
   fs::create_directories(dir);
   const fs::path doc = dir / "desk.ari";
   std::ofstream(doc) << kDoc;

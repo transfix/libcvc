@@ -13607,8 +13607,8 @@ TEST(AriadneWorldVehicles, AnEntityTakesAPolicyAndReportsItsDriveAndRays) {
   REQUIRE_YAML();
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
-  const std::string weights =
-      (fs::path(::testing::TempDir()) / "entity_policy.cvcnav").generic_string();
+  TempFiles tmp;
+  const std::string weights = tmp.add("entity_policy.cvcnav").generic_string();
   cvc::nav::coef_mlp::default_biased().save(weights, "an entity test's weights");
   const std::string key = cvc::nav::policy_library().get({weights, ""}).key; // sha256:<hex>
   const std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles +

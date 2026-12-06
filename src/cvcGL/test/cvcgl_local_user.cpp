@@ -8,6 +8,8 @@
 //      the holon's tick, room_view draws their marker there, and the camera's orbit centre follows;
 //   3. in a lake (a water node over a hollow), the user spawned out of their depth swims, and W
 //      swims them across, slower than they walk.
+#include "../../cvc/tests/temp_path.h"
+
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -46,7 +48,7 @@ static double secs_since(wall_clock::time_point t0) {
 }
 
 static std::string write_doc(const std::string &name, const std::string &text) {
-  const std::filesystem::path p = std::filesystem::temp_directory_path() / name;
+  const std::filesystem::path p = cvc_test::process_temp_path(name);
   std::ofstream(p, std::ios::binary) << text;
   return p.string();
 }

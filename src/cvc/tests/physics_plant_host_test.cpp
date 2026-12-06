@@ -12,6 +12,8 @@
 // code and in the state tree; and cvc::physics::scrub_plant (scrub_plant.h), the checkpoint
 // scrubber's hook onto it, which walls a deployed world's buildings in.
 
+#include "temp_path.h"
+
 #include <cmath>
 #include <cstdint>
 #include <cvc/core/app.h>
@@ -234,8 +236,8 @@ TEST(ScrubPlant, WallsTheBuildingsInAndTheHumveeStaysOutOfThem) {
     bare_sim.set_plant(nullptr);
   }
   // deployed on the Humvee: no tick ends with a centre inside a building, and the log says so
-  const std::string blob =
-      (std::filesystem::path(::testing::TempDir()) / "scrub_plant_default.cvcnav").string();
+  cvc_test::TempFiles files;
+  const std::string blob = files.add("scrub_plant_default.cvcnav").string();
   cvc::nav::coef_mlp::default_biased().save(blob);
   s.plant = "humvee";
   const cvc::nav::run_log l = cvc::nav::deploy_checkpoint(s, blob, "default", lib, "{}", hook);
@@ -287,8 +289,8 @@ TEST(ScrubPlant, OnAWorldsGeometryTheHumveeDrivesItsGroundAndMissesItsBuildings)
   }
   REQUIRE_JOLT();
   // deployed on the Humvee on the town's own colliders: no tick ends with a centre in the building
-  const std::string blob =
-      (std::filesystem::path(::testing::TempDir()) / "scrub_plant_town.cvcnav").string();
+  cvc_test::TempFiles files;
+  const std::string blob = files.add("scrub_plant_town.cvcnav").string();
   cvc::nav::coef_mlp::default_biased().save(blob);
   s.plant = "humvee";
   const cvc::nav::run_log l =

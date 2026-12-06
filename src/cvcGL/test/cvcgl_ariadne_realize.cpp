@@ -7,6 +7,8 @@
 //   * directional -> non-positional (az/el) vs spot -> positional (pos/target),
 //   * a StageLighting rig actually adds lights,
 //   * a nested node's transform is LOCAL (world = parent ∘ local).
+#include "../../cvc/tests/temp_path.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono> // mesh_lab test: bounded waits on the node's worker lane
@@ -204,7 +206,7 @@ static void test_lab_sandboxed_source(cvc::app &app) {
   namespace fs = std::filesystem;
   printf("== mesh_lab: a sandboxed document's source.file ==\n");
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ari_lab_sandbox";
+  const cvc_test::TempPath dir("cvcgl_ari_lab_sandbox");
   fs::remove_all(dir, ec);
   fs::create_directories(dir / "app", ec);
   {
@@ -279,7 +281,7 @@ static void test_lab_sources(cvc::app &app) {
   using cvc::gl::GeometryNode;
   printf("== mesh_lab / fe_lab: sources, modes, intervals, elements ==\n");
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ari_lab_sources";
+  const cvc_test::TempPath dir("cvcgl_ari_lab_sources");
   fs::create_directories(dir, ec);
   // An ellipsoid twice as tall along y as it is wide (a lat-long mesh), and a density ball.
   {
@@ -1165,7 +1167,7 @@ int main() {
     namespace fs = std::filesystem;
     printf("== relative paths resolve against the document's directory ==\n");
     std::error_code ec;
-    const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ari_relative_paths";
+    const cvc_test::TempPath dir("cvcgl_ari_relative_paths");
     fs::create_directories(dir, ec);
     {
       cvc::geometry tet; // a closed tetrahedron, so its SDF has an inside
