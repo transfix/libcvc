@@ -4,8 +4,9 @@ Status: specification, 2026-10-27. Phases L1-L3 are built (several homes, single
 mode, inheritance): section 4 in `src/cvc/state/state_exec/lock_manager.cpp`
 (`detail::lock_table`, one member per operation, each under `M.mu` in shared mode), section 5 and
 the port of 2.3 in `lock_home.cpp`, the lock form in `stackless_evaluator.cpp` and the natives in
-`lock_intrinsics.cpp`; the clause-to-code maps are the locks plan's L1, L2 and L3 sections 2. It is
-the exact protocol behind
+`lock_intrinsics.cpp`; the clause-to-code maps are the locks plan's L1, L2 and L3 sections 2. L4's
+moves between homes (4.16 and section 9) were specified and model-checked on 2026-12-06 (threaded
+execution's S3c.2, its S3-Q8), before they are built. It is the exact protocol behind
 [`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) (the design), section 8.6. `td` is
 [`docs/STATE_EXEC_THREADED.md`](STATE_EXEC_THREADED.md); `Qn` are its decisions (td 9.2). A model
 checker implements it literally (test LT-5), and `lock_manager::check()` asserts the invariants
@@ -395,7 +396,8 @@ implementation computes `A`, the processes reachable within 8 edges from the ope
 in the graph before the change, plus the same in the graph after it, plus the seeds themselves,
 and recomputes only `A`, each by a reverse breadth-first search of depth 8. The seeds are the
 process whose request, holds or base changed, and the processes granted; for `end` and
-`detach_home` they are the ended processes (plus the processes granted). These seeds are not
+`detach_home` they are the ended processes (plus the processes granted); for `move` (4.16), `P`
+and `P2`. These seeds are not
 `finish`'s `seeds` argument (which is `{}` for `end` and `detach_home`); that argument is used only
 for `maybe_drop_rec`. A process of `A` with no rec any more has no `inh` to set and is otherwise
 treated as in the reference loop (`new = INF`, same `skip` and `applies` test).
@@ -640,6 +642,9 @@ detach_home(H):                              # precondition: the caller, ~lock_h
   detach then ends that waiter and releases the grant.
 - **Cache references go with the home.** `detach_home` drops every reference in
   `M.cache_refs[H]`, so a detached home keeps no node alive (I9).
+- **Moved records.** From L4's moves, `H`'s recs include those a move rekeyed to `H` (4.16) whose
+  process is still in flight, its adopt queued in `H`'s scheduler (9.3). `detach_home` ends them
+  as it ends the rest, with abandon; the scheduler's destructor then kills those processes.
 
 ### 4.12 `set_base(P, base)`: a priority change
 
@@ -739,6 +744,48 @@ unref_nodes(H, keys): with M: for k in keys: unref(H, k); return []
   (design 8.4), so its probe pins the entries of the request it builds, and `refs.drop` never names
   a key of `R`. The implementation's behaviours are therefore a subset of this specification's,
   which the model explores in full (section 7).
+
+### 4.16 `move(P, H2)`: a holder moves to another home (L4, section 9)
+
+```
+move(P, H2) -> ok | refused:                # P's home calls it, on its own thread, in its drain,
+                                            # inside the post of P's process to H2 (9.1): C is
+                                            # P's home, not H2
+    with M:
+        if H2 not in M.homes: return refused, []           # the target is detached
+        require P.home in M.homes and H2 != P.home
+        require P in M.recs and M.recs[P].ticket == none   # a holder; a waiter never moves
+        P2 = (H2, P.pid)
+        require P2 not in M.recs                           # pids are pool-wide (td B32)
+        rekey M.recs[P] to P2, and every hold h with h.pid == P to h.pid = P2
+        relevel_all({ P, P2 })
+        if applies(P2): N += relevel(P2.pid) to H2         # a hint (below), coalesced as 4.3's
+        return ok, N
+```
+
+- **Only the key changes.** The rec keeps its owner, base, holds, `inh` and coalescing flag (4.3),
+  and no ticket; each hold keeps its keys, mode, generation, `body_started` and `taken`. The trie
+  (2.4) lists holds by id, so no count changes, and no key-cache reference is taken or dropped: the
+  source's cache keeps its entries, and a hold keeps its nodes alive through their counts.
+- **No grant and no new edge.** For a waiter `Q`, `blk_hold(Q, T)` reads `h.pid != Q`, and `P2` is
+  no waiter (it had no rec); `exempt(Q, U)` reads `Q`'s holds; the queue is as it was. So no queued
+  ticket becomes grantable, and nothing is re-examined. The graph is renamed: each edge `Q -> P`
+  becomes `Q -> P2`, and `P` has no edge out (no ticket).
+- **No inherited priority changes but `P2`'s.** `P` has no edge out, so it is in no process's
+  `anc8`, and no `inh_formula` reads `lends(P)`; the graph is renamed, so `inh_formula(P2)` after
+  equals `inh_formula(P)` before. `relevel_all` sets `M.recs[P2].inh` to that value, and with both
+  in `skip` it posts nothing (the model asserts both).
+- **The relevel to `H2` is a hint.** The source delivers it, to `H2`'s port (4.14). Applied before
+  the adopt, it finds no process (5.9); applied after, it reads the current value. The adopt
+  re-reads in either case (9.2), which is what makes the moved process's copy exact. Under
+  coalescing it is posted only when the rec's flag is clear. The flag travels with the rec, and a
+  relevel for `P` left in the source's port never clears it (it finds no process there), so it
+  stays set until the adopt's re-read clears it; until then a change of `P2`'s value posts
+  nothing, and the re-read reads it.
+- **Refused** when `H2` is no longer attached, changing nothing (I13): the post is then refused,
+  and the process goes back to its source with its record the source's. In the destructor's order
+  (9.3) a group leaves the router before its home is detached, so the post's open test refuses
+  first; this test is the manager's own, under `M.mu`.
 
 ## 5. Home actions
 
@@ -956,7 +1003,8 @@ so with no pump running, and before it kills the group's processes, each by `end
 (5.6), as separate steps between which other homes act and post. A grant made after the close for a
 waiter of the group has its wake dropped, and the waiter's kill releases it, as the detach would.
 `~lock_home`'s close is then a no-op, and its `detach_home` finds no rec of the home left (the model
-asserts it). The model checks this order (configuration `gdestroy`, section 7).
+asserts it), but, from L4's moves, the records of processes in flight to it, which it ends (9.3).
+The model checks this order (configurations `gdestroy` and `moves`, section 7).
 
 ### 5.8 `set-priority`
 
@@ -1005,6 +1053,9 @@ collect(p, frame, tid) -> bool:
 - `p.in_handler` when the hold joins the mirror is the value it had when the request was made: a
   parked process runs nothing in between.
 - A `relevel` reads the current value, so a late or duplicated one is harmless (PI-7).
+- A process in flight between homes, or gone to another home, is not a process of this home (it is
+  in no table, or in another's): a `wake` or `relevel` posted for it finds none and is ignored
+  (9.2).
 - A scheduler drains its port (`port.drain()`, 2.3) between steps whenever `pending` is set: the
   sync scheduler in `step_once`, `async_scheduler` in `drain`. `wait_for_work` tests `pending`
   before it blocks, `idle_wait` before each slice of its wait, and both return from the wait when
@@ -1044,12 +1095,13 @@ I6's first half (no queued ticket is grantable), I7, I8's manager clause (`inh =
 I9's key-cache clause (an entry exactly for each attached home), I11 and I15. The home-side
 clauses read a home's private state: those of I2, I3 and I4, I6's second half, and I8's base and
 quiescent clauses, of which I6's second half and I8's quiescent clause also need every home
-drained. The tests assert them at quiescent points, where every home has delivered its `N` and
-drained its port, with `lock_home::check_quiescent()` (test builds, design 13): LK-18 after every
-step (one home delivers every notification at once and receives no post), and LT-4 and LT-10
-whenever their drivers stop with every port drained during the run, and at its end, where the
-manager must also be empty (I9). I10 and I12-I14 constrain transitions rather than states; the
-model checker checks them, and the tests that name them exercise them.
+drained (from L4's moves, every adopt queued at it applied too, 9.2). The tests assert them at
+quiescent points, where every home has delivered its `N` and drained its port, with
+`lock_home::check_quiescent()` (test builds, design 13): LK-18 after every step (one home
+delivers every notification at once and receives no post), and LT-4 and LT-10 whenever their
+drivers stop with every port drained during the run, and at its end, where the manager must also
+be empty (I9). I10 and I12-I14 constrain transitions rather than states; the model checker checks
+them, and the tests that name them exercise them.
 
 **I1. Safety.** No two holds of different processes conflict:
 `forall h1, h2 in M.holds: h1.pid != h2.pid => not conflicts(h1, h2)`.
@@ -1075,6 +1127,9 @@ mutex (4.5, 4.6, 4.2); covered requests make no hold (5.1).
 `M.recs[P].holds == { id : M.holds[id].pid == P }`. Home side:
 `P in M.recs <=> (p.locks != [] or p.lock_ticket != none)`, and
 `{ h.id : h in p.locks } == M.recs[P].holds - { M.tickets[p.lock_ticket].hold if granted }`.
+A process in flight between homes (9) is in no home's table and has no ticket; while its target
+`H2` is attached, with `P = (H2, p.pid)`: `P in M.recs <=> p.locks != []`, and
+`{ h.id : h in p.locks } == M.recs[P].holds`.
 
 **I4. Counts.** Every trie count, list, flag and `refs` equals its definition in 2.4 over
 `M.holds`, `M.queue`, `M.abandoned` and `M.cache_refs`; no node is kept with all of them empty or
@@ -1106,12 +1161,15 @@ and `park_lock` no post is applied (5.2).
 `forall P in M.recs: M.recs[P].inh == inh_formula(P)`. Base clause, when `P`'s home is between
 actions: `M.recs[P].base == p.priority`. Quiescent clause, when every home has delivered and
 drained: every process `p` on a home with `applies` has `p.inherited_priority == read_inh(P)`,
-and so `eff(p)` is exact.
+and so `eff(p)` is exact; and every process on a home without `applies` has
+`p.inherited_priority == INF` (the second half, from L4's moves, 9.2).
 *Why:* `relevel_all` after every operation that changes an edge or a base; every change of `inh` for
 an `applies` process emits a `relevel`, delivered directly or posted (a port is closed only while
 its home is destroyed, with no pump running, and its processes are then ended, by the detach or by a
 group's teardown, 5.7), and the apply reads the current value. `try_acquire` and `resume` change no
-edge (Lemma A, 4.7).
+edge (Lemma A, 4.7). No `relevel` goes to a home without `applies`, so a process there keeps `INF`;
+a moved process's copy is reset on arrival and re-read when its new home applies priorities
+(9.2).
 
 **I9. Empty when every process has ended.** If `end` has been called for every process that had
 a rec, or every home has been detached: `M.recs`, `M.holds`, `M.tickets` and `M.queue` are empty,
@@ -1178,7 +1236,9 @@ any key; an S grant's `gen` is the last X generation at its grant.
   entries per home (FIFO eviction), so `M.cache_refs` changes with requests and detaches. These
   are L3's. The phases before it, whose manager accepts one home (4.4), run the same keys and
   requests on one home of three processes: L1 with `prio` false and no `set-priority` action, L2
-  under `priority_rr` with `set-priority` (design 12).
+  under `priority_rr` with `set-priority` (design 12). L4's moves (section 9) add two homes, one
+  under `priority_rr` and one under `round_robin`, with three processes, each of which may move
+  once to the other home, and either home torn down as a group in the destructor's order (9.3).
 - **Atomic actions.** Each manager operation is one atomic action, together with the calling
   home's private updates around it up to its `deliver`. Each `post` is one action, so another
   home may act between an operation and its delivery; in the `splitpost` configurations the
@@ -1188,21 +1248,33 @@ any key; an S grant's `gen` is the last X generation at its grant.
   `lock_enter` step (5.3) once readied; finish a body (5.4); raise inside a body or a handler at
   `lock_enter` (5.4); a deadline firing on a waiter (5.5); a kill (5.6) at any point;
   `set-priority` with any value in `-2..2` (5.8). Per home: destruction (5.7), as two actions,
-  `port.close()` and then `detach_home`, between which other homes act and post.
+  `port.close()` and then `detach_home`, between which other homes act and post. A move is two
+  actions (9.1, 9.2): the source's part, one action as the post's critical section under both
+  ingress mutexes makes it (a refusal, or `move` and the adopt's push), whose notes the source
+  then delivers as its posts; and the target's adopt, an action of the target between its steps,
+  enabled whatever its port holds. With moves, a group's teardown is the close, the route-out, the
+  kills, the detach and the refusal of the adopts still queued, as separate actions (9.3).
 - **Properties.** I1-I15 after every action; at every state where every `N` is delivered and
   every port drained, I6's second half and I8's quiescent clause. Liveness under weak fairness of
   every enabled action, with every holder eventually finishing its body: every queued ticket is
   eventually granted or cancelled, and every granted ticket's process resumes or ends. No post
-  appends to a closed port or reaches a destroyed scheduler (`port-race`).
+  appends to a closed port or reaches a destroyed scheduler (`port-race`). With moves, I3's
+  clause for a process in flight at every action, and quiescence needs every queued adopt
+  applied.
 - **Expected passes.** The `splitpost` configurations (2.3 and 5.7 as written: a post in flight
-  across the close and the detach) report no violation.
+  across the close and the detach) and the `moves` configuration (section 9 as written) report no
+  violation.
 - **Expected counterexamples** when the spec is mutated, as a check on the checker: removing the
   exemption makes LK-27's nested request raise `DeadlockError`; re-examining only the dropped
   holds' keys, not a cancelled ticket's, leaves LK-25's reader queued while grantable (I6);
   skipping `relevel_all` in `cancel` leaves PI-3's boost (I8); letting `wake` carry an outcome
   lets a stale wake resume a newer request (LX-11); testing `closed` outside `port.mu` (a reading
-  2.3 rules out) lets a post land after the close (`port-race`); and keeping a detached home's
-  cache references leaves its nodes (I9).
+  2.3 rules out) lets a post land after the close (`port-race`); keeping a detached home's
+  cache references leaves its nodes (I9); rekeying a moved holder's record in the adopt (9.6)
+  loses its locks when its source is torn down meanwhile (I3) and leaks them when its target is
+  torn down with the adopt queued (I10); an adopt that does not re-read leaves a moved holder's
+  boost unseen (I8); and one that keeps the old copy carries a boost to a round-robin home (I8's
+  second half).
 - **The design-time model.** Until the C++ test exists, a Python model checks this specification:
   [`tools/locks_model/`](../tools/locks_model/). It implements section 4's operations literally, as
   methods over the state of section 2 whose `check()` asserts section 6 after every operation, and
@@ -1223,20 +1295,26 @@ any key; an S grant's `gen` is the last X generation at its grant.
     implementation rules out (4.15), so the model has more interleavings, not fewer;
   - not modelled: 5.1's generator, no-process and cannot-wait-here refusals and the lock-enter token
     (`lock_wait_allowed` false shares a request kind with `:timeout 0`); 5.2's restored waits;
-    5.10's reads other than `query` and `blocking_sinks`; 5.11 (fork, snapshots, restores); 2.4's
-    free lists; and section 9.
+    5.10's reads other than `query` and `blocking_sinks`; 5.11 (fork, snapshots, restores); and
+    2.4's free lists;
+  - section 9's moves are modelled at the lock protocol's grain: the move's other checks, the
+    isolation walk, the directory, the owner gate and the moved-to forwarding are not, and a
+    process may move whenever it could step and has moves left; only the explorer's `moves`
+    configuration moves processes (the scripted and random runs do not).
 
-  It also models L4's group teardown (5.7: the close, then the kills, then the detach). It explores
-  bounded, smaller versions of this section's configuration: every configuration exhaustively up to
-  4 external events (5 for seven of them; home steps and posts cost nothing), every interleaving of
+  It also models L4's group teardown (5.7: the close, then the kills, then the detach) and, from
+  its revision 6, section 9's moves. It explores bounded, smaller versions of this section's
+  configuration: every configuration exhaustively up to 4 external events (5 for eight of them,
+  `moves` among them; home steps, posts and adopts cost nothing), every interleaving of
   three scripted processes (one or two nested requests each) with one or two faults, and random runs
   of 3-14 processes over 1-3 homes with caches of 0-3 entries. Its one-home configurations, `l1` and
   `l2`, have three processes, the requests `X a`, `S a.b`, `X a.c` and `X {a.b, b}`, nesting depth 2
   and caches of 0-3 entries. Its two-home configurations have three processes, two on one home (the
   `splitpost` pair has one on each), with nesting depth 2 in most and one fixed cache size each (0,
   1, 2 or 3); `two2` has two processes on each home but one request each, so no nesting, and `three`
-  has three homes of one process. `set-priority` ranges over `-2..2` in `priority` and `l2`, and
-  over `(-2, 0, 2)` in `coalesce`, `noinh` and `grantseeds`. Liveness is checked by a fair drain at
+  has three homes of one process. `moves` has two homes and three processes, one move each,
+  and `moves3` three homes of one process with relevel coalescing on. `set-priority` ranges over
+  `-2..2` in `priority` and `l2`, and over `(-2, 0, 2)` in `coalesce`, `noinh` and `grantseeds`. Liveness is checked by a fair drain at
   the bound (every body finishes, every post is applied, and no process may stay parked), not as
   weak fairness over cycles of the state graph.
 
@@ -1244,8 +1322,9 @@ any key; an S grant's `gen` is the last X generation at its grant.
   fourth argument and its empty `cache_refs` entry; 4.11's `detach_home`, which reads no port (the
   closed assertion sits in the destroy action, outside the operation); 4.13's `(Pid, time)` sinks
   and its mode and generation check; 4.15's `unref`, which keeps the home's entry; I9's entry
-  exactly for each attached home; and the group teardown (`gdestroy`, half of the random worlds
-  with two or three homes, and half of the scripted destroy pairs).
+  exactly for each attached home; the group teardown (`gdestroy`, half of the random worlds
+  with two or three homes, and half of the scripted destroy pairs); and 4.16's `move`, section
+  9's two actions, its teardown order and I3's and I8's clauses for moves (`moves`).
   [`tools/locks_model/README.md`](../tools/locks_model/README.md) records the model's revisions,
   the runs the design's review made, and the changes since.
 
@@ -1261,50 +1340,168 @@ the local deadlock walk, the lazy cross-home check, `graph_mutex_`, `lock_check_
 What replaces them is sections 1-6: one table, one mutex, all-or-nothing grants, two kinds of
 hint post, and a ticket that holds the outcome.
 
-## 9. Outside this specification: moves (L4)
+## 9. Moves between homes (L4, Stage 3)
 
-Stage 3's `adopt` (design 9.3, td 4.15) moves a holder to another home. Every `Hold.pid` and
-`M.recs` key is a `(HomeId, int)`, and `applies` and `lends` read the home, so a move changes
-state this specification covers. It is not specified or model-checked here, and phase L4 does not
-merge until it is. The operation L4 is to add, model-check (with moves as actions in section 7)
-and prove against I1-I15 is `move`, with `adopt_locks`, the new home's part of `adopt` that calls
-it:
+Stage 3 (td 4.15; threaded execution's S3-Q7 and S3-Q8, approved 2026-12-01) moves a ready process
+from one group's scheduler to another's. The process keeps its pid (td B32) and its lock mirror,
+and a holder's record and holds are rekeyed from `(H1, pid)` to `(H2, pid)` by `move` (4.16). The
+rekey happens in the source's post of the process, not in the target's adopt (9.6). A lock waiter,
+or a process with a ticket or a lock timeout pending, never moves: the move's checks refuse it
+(`check_locks`), so no ticket is rekeyed. They also refuse a target with another lock manager, so
+both homes are one manager's. `H1` is the source's home and `H2` the target's.
+
+### 9.1 The source's part: the detach and the post
+
+In the source's drain, on its thread, with its token held and no process current (S3-Q7's
+`move` control). `rekey_for_move` is the home's call that the scheduler makes inside the post; it
+also renames to `H2` whatever of the process's mirror names its home:
 
 ```
-move(P, H2) -> P2:                          # the new home H2 calls it, on its own thread,
-                                            # inside adopt (td 4.15, step 4): C is H2
-    with M:
-        require P in M.recs and M.recs[P].ticket == none
-        require H2 in M.homes and H2 != P.home
-        P2 = (H2, P.pid)                    # pids are pool-wide from Stage 1 (td B32)
-        rekey M.recs[P] to P2, and every hold h with h.pid == P to h.pid = P2
-        relevel_all({ P, P2 })              # P has no rec now; P2 is re-read below
-        if applies(P2): N += relevel(P2.pid) to H2      # to C: applied at once (4.14)
-        return P2, N
-
-adopt_locks(p, H1):                         # H2's part of adopt, for every arriving process p
-                                            # from home H1, as it inserts p into its table
-    p.inherited_priority = INF              # a boost is never carried
-    if p.locks != []:                       # a holder; a waiter is never moved
-        (P2, N) = M.move((H1, p.pid), H2); deliver(N)   # re-reads it when applies(P2)
+move_process(p, H2):
+    if p.lock_waiting or p.lock_ticket != none: refuse    # a waiter never moves (check_locks)
+    ... the move's other checks, the isolation walk, the tracking taken (S3-Q7)
+    detach p from H1's table
+    post(p, H2):                          # one critical section, under H1's and H2's ingress
+                                          # mutexes (taken together, deadlock-free)
+        if H2's scheduler is not open: refused     # open: neither routed out nor being destroyed
+        if p.locks != []:                          # rekey_for_move(p, H2):
+            (r, N) = M.move((H1, p.pid), H2)       #   4.16, under M.mu inside the section
+            if r is refused: refused
+            deliver(N)                             #   4.14 with C = H1, after M.mu is released
+        the directory names H2; push adopt(p) into H2's ingress
+    if refused: put p back in H1's table, untouched, its record H1's; the move is refused
 ```
 
-`relevel_all` reads each process's values by its key (4.3): `P2`, which had no rec at the start,
-has an old value of `INF`, and `P`, which has none at the end, a new value of `INF`. Both are
-skipped: no `relevel` goes to the old home, and the moved process is re-read once, by the one
-`relevel` to `H2`, whatever its value. That re-read is needed even when the manager's value did
-not change, since `adopt_locks` has just reset the process's copy. Other processes are
-re-levelled as usual: `lends` of the moved process may change with its home's policy.
+A refusal at any point leaves the manager as it was (I13): the open test and `move`'s refusal come
+before any change, and the process returns with its mirror and record as they were. The notes `N`
+are at most `move`'s relevel to `H2` (4.16), which goes to `H2`'s port.
 
-The reset keeps every process's copy exact on arrival. On a home without `applies`, where no
-`relevel` is ever sent, a moved holder keeps `INF`, so `effective_priority()`, which does not
-know the policy, and `inspect` never show a boost its old home applied. A process with no rec
-arrives with `INF`, which is `read_inh` for it, so a `relevel` lost on the old home leaves
-nothing stale. When L4 model-checks moves, I8's quiescent clause gains a second half: every
-process on a home without `applies` has `p.inherited_priority == INF`.
+### 9.2 The target's part: the adopt
 
-A waiter is never moved (it is parked), so no ticket is rekeyed. Posts already sent to the old
-home for `P` are hints that find no process there (5.9). L4 must also settle a move in flight
-when its source home is destroyed: between the source's removal of the process and `adopt`,
-`detach_home` of the source would end `P`'s rec (it ends every rec of the home), so either a
-group is not destroyed with a move in flight, or `move` handles a rec already ended.
+In `H2`'s drain, between its steps:
+
+```
+adopt(p):
+    p.inherited_priority = INF            # before the insert: a boost is never carried
+    insert p into H2's table at its pid
+    ... its account, its tracking, its context (S3-Q7); a closing owner gate kills it here,
+        which ends its record on H2 (5.6)
+    if p.locks != [] and H2's scheduler applies priorities:
+        apply(relevel{p.pid})             # 5.9, at once: p.inherited_priority = read_inh((H2, pid))
+```
+
+- **The reset and the re-read** keep every moved process's copy exact on arrival. On a home
+  without `applies`, where no `relevel` is ever sent, a moved holder keeps `INF`, so
+  `effective_priority()`, which does not know the policy, and `inspect` never show a boost its old
+  home applied (I8's quiescent clause, second half). A process with no rec arrives with `INF`,
+  which is `read_inh` for it. On a home with `applies` the re-read gives the manager's value
+  whatever happened to the relevels meanwhile.
+- **Posts for the moved process** are hints that find nothing (5.9): a `wake` or `relevel` posted
+  to `H1` for it before or after the move finds no process there, and `move`'s relevel to `H2`,
+  applied before the adopt, finds none in `H2`'s table yet. The scheduler drains its port before
+  its ingress, but a post can land between the two, so that relevel may also be applied after
+  the adopt, where it reads the current value. The re-read makes the copy exact either way. A
+  holder has no ticket, so a stale `wake` for it is stale by its ticket too.
+
+### 9.3 A group torn down with a move in flight
+
+The post is refused unless `H2`'s scheduler is open: not routed out (`leave_router` sets it under
+the ingress mutex) and not being destroyed (`~async_scheduler` sets it under the same mutex). A
+group's teardown runs in this order (5.7, td 4.2):
+
+1. it takes the group's token and closes the lock port;
+2. it leaves the router: routed out, so no post is accepted from here on;
+3. it kills every process in its table (each `end` with abandon and its delivery, 5.6), shuts its
+   host down and reaps;
+4. `~async_scheduler` resets the home: `~lock_home` closes the port (already closed) and calls
+   `detach_home(H2)` (4.11);
+5. it refuses what its ingress still holds: a queued adopt's process is killed in no table
+   (`end_untabled`): its mirror cleared, `inherited_priority = INF`, its directory entry erased,
+   its end hook run.
+
+Two claims follow.
+
+- **A record rekeyed to `H2` is ended once, and by `H2`.** The rekey happens only inside a post
+  that `H2`'s scheduler accepted while open, and the same critical section pushes the adopt.
+  Either `H2` applies the adopt while open, and the process then ends on `H2` like any of its
+  processes; or `H2` is routed out first, and then a drain of the routed-out scheduler refuses the
+  adopt with the home still attached, killing the process in no table with
+  `end((H2, pid), abandon)`, or step 5 refuses it after step 4's `detach_home(H2)` ended the
+  record with abandon. Step 2 precedes step 4, so no post rekeys a record to `H2` after its detach:
+  `move`'s own refusal (4.16) is defensive, and the model never reaches it in this order. A rekey
+  between steps 1 and 2 (the port closed, the scheduler still open) is ended at step 4, and its
+  relevel is dropped at the closed port (2.3). The order holds for every target: the target rule
+  makes each one a group of the source's spawn set, and a group's teardown leaves the router
+  (step 2, under the ingress mutex the post holds) before its scheduler's destructor runs. A
+  scheduler destroyed without leaving the router first, such as group 0's, is no target.
+- **The source's teardown never sees the record.** The source runs its part in its own drain,
+  holding its token, so its teardown, which takes the token first (step 1), cannot run between the
+  detach and the post. After the post the record is `H2`'s: `H1`'s kills miss the process, which
+  is in no table of `H1`'s, and `detach_home(H1)` does not end its record. A refused post puts the
+  process back in `H1`'s table, its record `H1`'s, before the drain ends.
+
+So a move "in flight" begins at the post, when the record already belongs to the target. The
+question this section left open before S3-Q8, a source destroyed with a move in flight, is
+settled: the source may be destroyed then, and `move` never meets a record already ended. A
+`move` control still queued at the source when it is destroyed is refused (`done(false)`) with
+nothing moved.
+
+### 9.4 Lock order
+
+`move` adds one edge to the lock order: an ingress mutex, then `M.mu`. Nothing takes them the
+other way: no manager operation takes another lock or calls out (section 0), and notes are
+delivered outside `M.mu` (4.14). In single mode there is no `M.mu`, and every home is pumped on
+one thread (4.4), so the edge does not arise.
+
+`move`'s notes are delivered inside the post's critical section, after `M.mu` is released. A
+relevel to `H2`'s port takes `port.mu` and, inside it, the wakeup's notifier lock and the pool's
+`wake(g)` (2.3), which takes the pool's queue mutex and, after it, signals one worker. The post's
+own `notify_work()`, under both ingress mutexes, already takes that notifier and queue mutex.
+`port.mu` is held only by `post`, which takes the wakeup, and by `drain` and `close`, which take
+nothing, so no path holds it and then takes an ingress mutex or `M.mu`. A note to the source's own
+home, which `move` never returns (4.16), would be applied at once and take `M.mu` again
+(`read_inh`): the same edge. The order stays acyclic: ingress mutexes, then `M.mu`; ingress
+mutexes, then `port.mu`, the notifier and the pool's queue.
+
+### 9.5 Proof obligations
+
+`move` against section 6, as the other operations are argued:
+
+- **I1.** No hold's keys or mode change, and `P2` is the same process as `P` (it had no rec, and
+  pids are pool-wide), so the pairs of holds of different processes are the same pairs.
+- **I2, I14.** No ticket is created, changed or deleted, and `P` has none (required). A moving
+  process does not step, so it gets none in flight.
+- **I3.** The rec and its holds are rekeyed together, so the manager's clauses hold. The home side:
+  from the post to the adopt the process is in no table, its mirror the holds of `(H2, pid)`'s rec
+  (I3's clause for a process in flight); from the adopt on it is `H2`'s process. Once
+  `detach_home(H2)` has ended its record, step 5 clears its mirror, as 5.7 clears a destroyed
+  home's processes.
+- **I4.** The trie lists holds by id, and no key-cache reference changes (4.16).
+- **I5, I15.** `move` grants nothing.
+- **I6.** No queued ticket becomes grantable (4.16), and none needs a wake. A moving process is not
+  `lock_waiting`; an adopt still queued is a home not yet drained.
+- **I7.** The graph is renamed, and `P` has no edge out.
+- **I8.** The manager clause by `relevel_all` (4.16). The base clause: the move changes neither
+  `p.priority` nor the rec's base. The quiescent clause: the adopt's reset and re-read (9.2), and
+  its second half, since no relevel reaches a home without `applies`.
+- **I9.** Nothing is added; `detach_home(H2)` ends the rekeyed records of adopts still queued, so a
+  manager whose homes are all detached is still empty.
+- **I10.** The rekeyed record is ended once, by release or `end` on `H2`, or by `detach_home(H2)`
+  (9.3). No hold outlives its process's rec: a refused process is killed after its record ended.
+- **I11.** No flag or `taken` set changes. An X hold whose body started, ended by `H2`'s
+  `detach_home` with abandon, sets its flags, as a kill inside the body does.
+- **I12.** After the adopt the process's frames call `release`, `start_body` and `resume` as
+  `(H2, pid)`, whose holds they are; a frame of the source never runs for it again.
+- **I13.** Each refusal (a waiter, a target not open, a target detached) leaves the manager as it
+  was.
+
+### 9.6 Why not rekey in the adopt
+
+This section's earlier sketch had `H2` call `move` inside the adopt. The record then stays
+`(H1, pid)`'s while the process is in flight, and neither teardown handles it: a source torn down
+meanwhile ends it in `detach_home(H1)` while the process goes on to run on `H2` believing it holds
+the lock (the lock is lost: another process can be granted it); a target torn down with the adopt
+queued never ends it, and the refused process dies holding it (the lock leaks). The model's
+mutation `rekey-at-adopt` finds both, as I3 and I10 (section 7). Keeping the sketch would need a
+"moving" mark that `H1`'s detach skips and an `end` of a record whose home is gone (S3-Q8's
+alternative (b)); rekeying in the post needs neither.
