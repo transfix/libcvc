@@ -2598,9 +2598,12 @@ TEST(PhysicsWakeReplica, WithStreamedPosesItsWavesAreNearTheRelays) {
               "relay's by at most %.6f m, rms %.7f m, at %zu points a step; the relay's waves "
               "there up to %.4f m, rms %.5f m\n",
               worst, rms, probes.size(), peak, rms_waves);
+  // Measured on x86_64 MSVC (2026-12-06): at most 0.78 mm and 0.027 mm rms off waves up to 15 cm
+  // (0.024 m rms); pinned at about twice that.
   EXPECT_GT(peak, 0.01);
-  EXPECT_LT(worst, 0.5 * peak);
-  EXPECT_LT(rms, 0.2 * rms_waves);
+  EXPECT_LT(worst, 0.002) << "a few mm at worst";
+  EXPECT_LT(rms, 1e-4);
+  EXPECT_LT(rms, 0.01 * rms_waves);
 }
 
 // A followed wake moves a body as its own wake would: a crate afloat 5 m from one dropped in, in a
