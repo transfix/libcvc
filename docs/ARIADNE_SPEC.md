@@ -118,7 +118,8 @@ The same file shape serves three uses, and each reads a different part of it.
   `main_window:`, `front:`, `saved:` and `context_menu:` and ignores them. A `mounts:` entry's
   `relay:` is joined and a `load:` fragment's warns and is ignored (§8.6); a `mounts:` entry's
   `tests:` are kept for `ari test --mounted` (§8.3); and a host that reads `world:` reads a
-  fragment's for its scene (§8.6). Its other blocks are ignored.
+  fragment's for its scene (§8.6). A sandboxed fragment's `python:` refuses the mount (§8.6). Its
+  other blocks are ignored.
 
 ### 2.4 Extension keys
 
@@ -272,7 +273,11 @@ document has at most 256 mounts open, nested at most 32 deep.
 
 A slot's `opening:` decides how an entry opens whose document runs sandboxed, as a `file:` or
 `remote:` principal (§11.1). It does nothing for an entry that runs as `local`, and a slot without
-it opens every entry as above.
+it opens every entry as above. An entry runs as `local` when its URI is a `cvc://` or `state://`
+one, or a local file that the slot's `catalog:` lists (a listed path that ends in `/` lists every
+file under it) or that the entry's own `catalog` marks; but in a slot whose document is itself
+sandboxed, such an entry runs as that document's principal. A link (`http://`, `https://`) is
+always `remote:`, and any other local file is `file:`.
 
 - **Its settings** are `open:`, `any` (the default) or `catalog`, and the flags `ask:` and
   `refuse_unsigned:`, off by default. With `bind:`, a state key resolved in the slot's scope, each
@@ -283,8 +288,11 @@ it opens every entry as above.
   and each field that cannot be read keeps its default.
 - **`open: catalog`** refuses the entry before any of its document is read. Otherwise, answers
   kept at the entry's mount id for a different URI are dropped.
-- **`refuse_unsigned:`** refuses an entry whose document is unsigned, or whose signature this host
-  cannot check.
+- **`refuse_unsigned:`** refuses the entry, once its document is read and before any of its
+  programs runs, unless its signature is verified, retired or unbound: valid, and by a key its
+  publisher lists, lists as retired, or does not list. An unsigned document is refused, and so is
+  one whose signature this host cannot check. (A signature that is not valid refuses the document
+  whether or not `refuse_unsigned:` is on.)
 - **The sheet.** The entry is held, its `status` `asking`, before any of its programs runs, its
   `init:` included, when its document asks for more than the sandbox gives: a token the slot puts
   to the user (`grants: {ask: [...]}`), or a host verb its `requires:` lists that the host has,
@@ -330,7 +338,8 @@ A host MAY register a parser for a top-level key the loader does not read itself
 (`register_ari_block`). A registered parser runs at the end of the document's load, on the
 block's value, and may add data and warnings to the load. Registering one of the loader's own
 blocks does nothing. A registered parser runs on the document's block only, never on a library's
-or a fragment's; the loader itself carries a fragment's `relay:` and `world:` to the host (§8.6).
+or a fragment's. The loader itself carries a fragment's `relay:` and `world:` to the host, and
+refuses a sandboxed fragment that has `python:` (§8.6).
 
 A top-level key that is neither the loader's nor registered is ignored. The schema check warns
 about it, unless the document declares it in `customs:` as a block. A reader SHOULD also warn
