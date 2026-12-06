@@ -251,6 +251,7 @@ struct RealizedScene {
   // never copied; these members reset on a scene reload (one dt≈0 frame — app.world_clock() itself
   // persists across reloads).
   cvc::ariadne::SceneClock clock; // resolved clock declaration; clock.present gates the drive
+  bool world_thread = false;      // the scene's world: { thread: true } (AriRuntime's worker)
   cvc::app *app = nullptr;        // owning app (world_clock() + state) — set by realize_scene
   std::unique_ptr<cvc::ariadne::SceneClockDriver> clock_driver; // made by the first tick_scene
   // The clock the scene runs on: a mounted document's own (cvc::scene_clock at its bind prefix,
