@@ -3171,6 +3171,16 @@ std::optional<se::published_process> exec_pool::info(int pid) {
   return impl_->app->exec_router().info(pid);
 }
 
+// --- Stage 3: pool.move and forced process moves (S3c.1; S3-Q9; exec_pool.h has the contract) ---
+
+// S3c.0 stubs: nothing moves until S3c.1.
+bool exec_pool::move(int /*pid*/, se::exec_group & /*to*/) { return false; }
+
+bool exec_pool::post_move(int /*pid*/, se::exec_group & /*to*/,
+                          std::function<void(bool)> /*done*/) {
+  return false;
+}
+
 bool exec_pool::deterministic() const { return impl_->deterministic; }
 
 std::vector<std::string> exec_pool::take_notes() {
