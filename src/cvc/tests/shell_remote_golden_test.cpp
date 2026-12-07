@@ -369,11 +369,13 @@ public:
     frames(3);
     return true;
   }
-  // Close application `id` from its menu, as the user does: Close <name>.
+  // Close application `id` from its menu, as the user does: Close <name>. On a terminal its menu is
+  // a submenu of the shell's Apps (ARIADNE_SHELL.md 4.9, SH19): Apps, its row ("<name> ▸", not its
+  // window's title), then Close.
   bool close(const std::string &name) {
     if (!terminal_)
       return click("Close " + name);
-    if (!click(name)) // its menu in the shell's bar
+    if (!click("Apps") || !click(name + " \xE2\x96\xB8"))
       return false;
     return click("Close " + name);
   }
