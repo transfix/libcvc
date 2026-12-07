@@ -4,6 +4,8 @@
 // Parsing tests are skipped when the build has no yaml-cpp (the loader is then a
 // stub); the version/schema surface is tested unconditionally.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <boost/asio.hpp> // a localhost server for the http handler test
 #include <cctype>
@@ -32,6 +34,8 @@
 #include <thread>
 
 using namespace cvc::ariadne;
+using cvc_test::TempFiles;
+using cvc_test::TempPath;
 
 namespace {
 // A document checked against a fresh app's registries: the built-in widget types, blocks and
@@ -106,7 +110,7 @@ const Widget *find_scope(const Widget &w, const std::string &scope) {
 // Write a temp .ari file (under a shared test dir) and return its path — for §12 import tests.
 std::string write_temp_ari(const std::string &name, const std::string &content) {
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_import_test";
+  const fs::path dir = cvc_test::process_temp_path("ariadne_import_test");
   fs::create_directories(dir);
   const fs::path p = dir / name;
   std::ofstream(p) << content;
@@ -5460,7 +5464,8 @@ windows:
     EXPECT_EQ(w.find("could not be resolved"), std::string::npos) << w;
   EXPECT_NE(find(missing.root, Kind::Text, "mine"), nullptr);
 
-  const std::filesystem::path lib = std::filesystem::temp_directory_path() / "ari_fallback_lib.ari";
+  TempFiles tmp;
+  const std::filesystem::path lib = tmp.add("ari_fallback_lib.ari");
   std::ofstream(lib) << "units:\n  card: {text: theirs}\n";
   LoadResult present = fresh_load("import: [{uri: " + lib.string() +
                                   ", optional: true}]\n"
@@ -5661,7 +5666,7 @@ TEST(AriadneUri, FileExceedingCapIsRejectedByBoundedRead) {
   // The cap is enforced during the read, not by a pre-read stat, so a file larger than the cap
   // is rejected regardless of what stat reports. A sparse file makes this cheap to construct.
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_import_test";
+  const fs::path dir = cvc_test::process_temp_path("ariadne_import_test");
   fs::create_directories(dir);
   const fs::path big = dir / "toobig.bin";
   {
@@ -5683,7 +5688,7 @@ TEST(AriadneUri, FileExceedingCapIsRejectedByBoundedRead) {
 TEST(AriadneUri, CvcSchemeResolvesFromSearchPath) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path root = fs::temp_directory_path() / "ariadne_cvc_test";
+  const TempPath root("ariadne_cvc_test");
   const fs::path comps = root / "components";
   fs::create_directories(comps);
   {
@@ -5710,7 +5715,7 @@ TEST(AriadneModularity, ImportComponentViaCvcScheme) {
   SKIP_WITHOUT_YAML();
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path root = fs::temp_directory_path() / "ariadne_cvc_import";
+  const TempPath root("ariadne_cvc_import");
   const fs::path comps = root / "components";
   fs::create_directories(comps);
   {
@@ -5866,7 +5871,7 @@ TEST(AriadneComponents, ShippedComponentsLoadClean) {
 
   // A dev shell pointing CVC_ARIADNE_PATH at another component library (an installed
   // share/libcvc/ariadne): its copy of every shipped file is broken.
-  const fs::path decoy = fs::temp_directory_path() / "ariadne_shipped_components_decoy";
+  const TempPath decoy("ariadne_shipped_components_decoy");
   for (const fs::directory_entry &e : fs::recursive_directory_iterator(comps)) {
     if (!e.is_regular_file())
       continue;
@@ -6064,7 +6069,7 @@ TEST(AriadneComponents, MovedComponentsForwardToTheirCollections) {
 TEST(AriadneModularity, CvcSchemeStaysInsideTheSearchPath) {
   SKIP_WITHOUT_YAML();
   namespace fs = std::filesystem;
-  const fs::path root = fs::temp_directory_path() / "ariadne_cvc_contained";
+  const TempPath root("ariadne_cvc_contained");
   std::error_code ec;
   fs::remove_all(root, ec);
   const auto write = [](const fs::path &p, const std::string &text) {
@@ -6656,7 +6661,7 @@ TEST(AriadneUri, ResolveToFileHonorsRegisteredFileOverride) {
 TEST(AriadneUri, StoreFileWritesAndResolvesBack) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_store_test";
+  const TempPath dir("ariadne_store_test");
   fs::create_directories(dir);
   const std::string path = (dir / "out.json").string();
   EXPECT_TRUE(has_uri_store_handler(app, "file"));
@@ -6673,7 +6678,7 @@ TEST(AriadneUri, StoreFileWritesAndResolvesBack) {
 TEST(AriadneUri, StoreFileAtomicallyOverwrites) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_store_test";
+  const TempPath dir("ariadne_store_test");
   fs::create_directories(dir);
   const std::string path = (dir / "ow.json").string();
   ASSERT_TRUE(store(app, path, "first").ok);
@@ -6688,7 +6693,7 @@ TEST(AriadneUri, StoreFileAtomicallyOverwrites) {
 TEST(AriadneUri, StoreToDirectoryErrors) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_store_test";
+  const TempPath dir("ariadne_store_test");
   fs::create_directories(dir);
   const StoreResult s = store(app, dir.string(), "x");
   EXPECT_FALSE(s.ok);
@@ -6706,7 +6711,7 @@ TEST(AriadneUri, StoreUnknownSchemeErrors) {
 TEST(AriadneUri, StoreFileRejectsOversize) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_store_test";
+  const TempPath dir("ariadne_store_test");
   fs::create_directories(dir);
   const std::string path = (dir / "big.bin").string();
   const std::string big(17u * 1024u * 1024u, 'x'); // > the 16 MiB cap
@@ -6719,7 +6724,7 @@ TEST(AriadneUri, StoreFileRejectsOversize) {
 TEST(AriadneUri, ConfigurableStoreCap) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_store_test";
+  const TempPath dir("ariadne_store_test");
   fs::create_directories(dir);
   const std::string path = (dir / "cap.bin").string();
   set_store_file_byte_cap(app, 8);
@@ -6735,7 +6740,7 @@ TEST(AriadneUri, ConfigurableStoreCap) {
 TEST(AriadneUri, ConfigurableResolveCap) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_store_test";
+  const TempPath dir("ariadne_store_test");
   fs::create_directories(dir);
   const std::string path = (dir / "rcap.bin").string();
   set_store_file_byte_cap(app, 0); // unlimited store so the write itself is not what fails
@@ -6918,7 +6923,8 @@ TEST(AriadneStateIo, SaveRestoreRoundTripsViaFile) {
   cvc::state &root = cvc::state::instance(app);
   root("doc.title").value(std::string("Hello"));
   root("doc.n").value(std::string("42"));
-  const std::string path = (fs::temp_directory_path() / "ariadne_state_io.json").string();
+  TempFiles tmp;
+  const std::string path = tmp.add("ariadne_state_io.json").string();
   std::string err;
   ASSERT_TRUE(save_state(app, root("doc"), path, &err)) << err; // serializes keys "title"/"n"
   // Restore into the same node of a FRESH app — the relative paths reconstruct there (nested
@@ -9858,8 +9864,7 @@ windows:
 TEST(AriadneAppIcons, MetaIconsAreReadWithoutRunningTheDocument) {
   SKIP_WITHOUT_YAML();
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_app_icons_meta";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_app_icons_meta");
   fs::create_directories(dir / "sub");
   std::ofstream(dir / "sub" / "app.ari", std::ios::binary) << R"(meta:
   name: Icon App
@@ -9936,8 +9941,7 @@ TEST(AriadneAppIcons, TheLetterAndTheIconsUri) {
 TEST(AriadneAppIcons, AMenuItemTakesAPictureASetOrABoundSet) {
   SKIP_WITHOUT_YAML();
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_app_icons_menu";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_app_icons_menu");
   fs::create_directories(dir);
   std::ofstream(dir / "menu.ari", std::ios::binary) << R"(meta: { name: Menu, min_libcvc: "0.0.0" }
 menubar:

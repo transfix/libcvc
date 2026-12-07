@@ -12,6 +12,8 @@
 //   q = pycvc.blur(app, m, function="charge")               # or the hydrophobicities; box=[...]
 //   d, r, g, b = pycvc.blur_with_colors(app, m, color_by="chain")  # or colors=[(r, g, b), ...]
 //   f = pycvc.ses(app, m, probe_radius=1.4, dims=[96, 96, 96])     # the SES at f = probe_radius
+//   s = pycvc.surface(f)                    # its surface: s.mesh, s.area (A^2), s.volume (A^3)
+//   s = pycvc.surface(d, isovalue=1.0, mesh=False)        # a blur's, measured only
 //   pts = pycvc.read_f2d_points(app, "r.xyz")                      # TexMol's points
 //   f = pycvc.make_f2d(m, pts, role="ligand")       # F2Dock's input: f.atoms, f.kinds; or points
 //   pycvc.write_f2d(app, f, "r.f2d"); pycvc.write_molecule(app, f.atoms, "r_f2d.pqr") # as a list
@@ -30,6 +32,7 @@
 #include <sstream>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/ses.h>
+#include <cvc/mol/surface.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 
@@ -111,6 +114,9 @@ namespace std {
 %ignore cvc::mol::ses_job;
 %ignore cvc::mol::sphere_patch_distance;
 %ignore cvc::mol::ses_region;
+%ignore cvc::mol::surface_stepper;
+%ignore cvc::mol::surface;
+%ignore cvc::mol::surface_job;
 %ignore cvc::mol::blur_colors;
 %ignore cvc::mol::colored_density::density;
 %ignore cvc::mol::colored_density::colors;
@@ -170,12 +176,14 @@ namespace std {
 %include "cvc/mol/blur.h"
 %include "cvc/mol/view.h"
 %include "cvc/mol/ses.h"
+%include "cvc/mol/surface.h"
 %include "cvc/mol/f2d.h"
 %include "cvc/mol/groups.h"
 %include "cvc/mol/torsions.h"
 PYCVC_PARAM_TABLE(molecule_read_params, cvc::mol::molecule_read_params)
 PYCVC_PARAM_TABLE(blur_params, cvc::mol::blur_params)
 PYCVC_PARAM_TABLE(ses_params, cvc::mol::ses_params)
+PYCVC_PARAM_TABLE(surface_params, cvc::mol::surface_params)
 PYCVC_PARAM_TABLE(f2d_params, cvc::mol::f2d_params)
 PYCVC_PARAM_TABLE(molecule_view_params, cvc::mol::view_params)
 
@@ -346,6 +354,7 @@ PYCVC_MOL_LONG(_build_view)
 PYCVC_MOL_LONG(_blur)
 PYCVC_MOL_LONG(_blur_with_colors)
 PYCVC_MOL_LONG(_ses)
+PYCVC_MOL_LONG(_surface)
 PYCVC_MOL_FILE(_make_f2d)
 PYCVC_MOL_FILE(_f2d_points)
 PYCVC_MOL_FILE(read_f2d)
@@ -403,6 +412,10 @@ cvc::volume _ses(std::shared_ptr<cvc::app> app, const cvc::mol::molecule &m,
   if (!app)
     throw std::invalid_argument("ses: app is None");
   return cvc::mol::ses(*app, m, p);
+}
+cvc::mol::molecular_surface _surface(const cvc::volume &field,
+                                     const cvc::mol::surface_params &p) {
+  return cvc::mol::surface(field, p);
 }
 cvc::mol::f2d_molecule _make_f2d(const cvc::mol::molecule &m, const cvc::mol::f2d_points &pts,
                                  const cvc::mol::f2d_params &p) {
@@ -495,6 +508,15 @@ def ses(app, molecule, params=None, **keywords):
     SkinRegion2): its isosurface at probe_radius is the SES. ses(app, m, probe_radius=1.4,
     dims=[96, 96, 96]) or with a ses_params."""
     return _ses(app, molecule, _params_from(ses_params, params, keywords, "ses"))
+
+
+def surface(field, params=None, **keywords):
+    """A field's surface (cvc::mol::surface): a molecular_surface, its mesh (a geometry, its
+    triangles facing out; empty with mesh=False), isovalue, area (A^2) and volume (A^3, where the
+    field is at least the isovalue). surface(ses(app, m)) is TexMol's molecular surface, at the
+    default isovalue 1.4 (the probe's); a blur's is at isovalue=1.0. mesh=True needs a build with
+    isosurfacing (surface_meshing_available())."""
+    return _surface(field, _params_from(surface_params, params, keywords, "surface"))
 
 
 def make_f2d(molecule, points, params=None, **keywords):

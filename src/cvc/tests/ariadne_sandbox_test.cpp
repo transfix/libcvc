@@ -3,6 +3,8 @@
 // holds. A program "runs as" a principal when its scope has one recorded (principal.h), as the
 // shell's Runtime records one for each mounts: entry; the mount tests open real entries.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <atomic>
 #include <boost/make_shared.hpp> // an image reader, as image_handlers() holds one
@@ -19,6 +21,7 @@
 #include <cvc/ariadne/mount_scene.h>  // a mount's scene, as the realizer reads it
 #include <cvc/ariadne/net_host.h> // enable_net: the network verbs, sandboxed
 #include <cvc/ariadne/principal.h>
+#include <cvc/ariadne/program_host.h> // SH17c: a program's context with no Runtime
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_process.h> // SH17-Q9: no sandbox process, "not isolated"
 #include <cvc/ariadne/scene_geometry.h> // read_scene_node_geometry: a scene's model, read
@@ -31,6 +34,8 @@
 #include <cvc/net/http_client.h>     // have_http_backend; a redirect, from a fake transport
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h> // list_processes: a box's live processes
+#include <cvc/state/state_exec/builtins.h>        // register_fn: a host's verbs, as a hook binds
+#include <cvc/state/state_exec/exceptions.h>      // exception_summary: how a program failed
 #include <cvc/utility/archive.h>                  // pack_zip: an archive named as a model
 #include <filesystem>
 #include <fstream>
@@ -40,6 +45,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+using cvc_test::TempPath;
 
 namespace {
 
@@ -153,7 +160,7 @@ struct Loaded {
   AppRuntime art;
   NullBackend be;
   Loaded(cvc::app &app, const std::string &prefix, const std::string &tag)
-      : dir(fs::temp_directory_path() / ("ariadne_sandbox_doc_" + tag)), art(app, prefix) {
+      : dir(cvc_test::own_temp_path("ariadne_sandbox_doc_" + tag)), art(app, prefix) {
     fs::create_directories(dir);
     const fs::path doc = dir / "doc.ari";
     std::ofstream(doc, std::ios::binary) << R"(meta: { name: Doc, min_libcvc: "0.0.0" }
@@ -281,8 +288,7 @@ TEST(AriadneSandbox, TheNetworkVerbsAsyncFormsGoAsTheirPlainForms) {
 }
 
 TEST(AriadneSandbox, ADocumentReadsItsOwnFilesAndNothingElse) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_files";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_sandbox_files");
   write_file(dir, "app/main.ari", "x");
   write_file(dir, "app/data/m.glb", "x");
   write_file(dir, "secret.ari", "x");
@@ -484,6 +490,85 @@ TEST(AriadneSandbox, EachAppHasItsOwnSandbox) {
   EXPECT_EQ(val(a, "shell.includes.other.q"), "true") << "an unrecorded scope is local";
 }
 
+// ARIADNE_SHELL_SH17.md 4.3 (SH17c): the program host builds a program's context and its sandbox
+// with no Runtime, loader, widgets or backend, as ari-sandbox runs one: an app, a scheduler, the
+// principals and what its owner binds.
+TEST(AriadneSandbox, AProgramHostConfinesAProgramWithoutARuntime) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  ASSERT_EQ(set_scope_principal(app, "doc.includes.box", as("file:/tmp/apps", {"granted-verb"})),
+            "");
+  se::channel_policy channels;
+  se::document_scope document;
+  int bound = 0;
+  ProgramHost::Hooks hooks;
+  hooks.fill = [&bound](ProgramContext &pc, se::exec_group *) {
+    ++bound;
+    for (const char *verb : {"host-verb", "granted-verb", "notify"})
+      se::builtins::register_fn(pc.env, verb, [verb](se::call_args) -> se::value_t {
+        return se::value_t(std::string(verb) + " ran");
+      });
+  };
+  hooks.has = [](se::exec_group *, std::shared_ptr<const std::set<std::string>>) {
+    return ProgramHost::HasFn([](const std::string &) { return true; });
+  };
+  ProgramHost host(app, "doc", "owner#1", &channels, &document, std::move(hooks));
+  se::async_scheduler &sched = app.exec_scheduler();
+  const auto context = [&](const std::string &scope) {
+    return host.make_context(scope, sched, app.exec_async_host(), std::nullopt,
+                             std::make_shared<const NotifyScope>(), nullptr, nullptr, nullptr);
+  };
+  // Runs `program` in `env` at `scope` to its end: "" or how it failed.
+  const auto run_env = [&](const se::environment_ptr &env, const std::string &scope,
+                           const std::string &program) {
+    se::execute_options opts;
+    opts.env = env;
+    opts.owner = host.owner();
+    opts.owner_root = host.root();
+    opts.root_path = scope;
+    const int pid = sched.execute(program, opts);
+    sched.sync_run(100000, 5.0);
+    const std::optional<se::process_info> info = sched.get_process_info(pid);
+    std::string how;
+    if (info && info->status == se::process_status::failed)
+      how = se::exception_summary(sched.get_exit_exception(pid).value_or(se::value_t()));
+    else if (!info || info->status != se::process_status::terminated)
+      how = "did not end: " + sched.get_exit_error(pid).value_or("?");
+    sched.reap(pid);
+    return how;
+  };
+  const auto run = [&](const std::string &scope, const std::string &program) {
+    return run_env(context(scope)->env, scope, program);
+  };
+  const std::string box = "doc.includes.box";
+  EXPECT_TRUE(contains(run(box, "(host-verb)"),
+                       "PermissionError: host-verb: a sandboxed document (file:/tmp/apps)"));
+  EXPECT_EQ(run(box, "(begin (state-set \"granted\" (granted-verb)) (state-set \"notify\" (notify))"
+                     " (state-set \"has\" (has? \"host-verb\")) (state-set \"has_granted\""
+                     " (has? \"granted-verb\")))"),
+            "");
+  EXPECT_EQ(val(app, box + ".granted"), "granted-verb ran");
+  EXPECT_EQ(val(app, box + ".notify"), "notify ran") << "on the safe list";
+  EXPECT_EQ(val(app, box + ".has"), "false");
+  EXPECT_EQ(val(app, box + ".has_granted"), "true");
+  EXPECT_TRUE(contains(run(box, "(spawn-isolated \"1\")"),
+                       "PermissionError: spawn-isolated: not allowed in a sandbox"));
+  EXPECT_TRUE(contains(run(box, "(msg-send \"/everyone\" \"x\")"),
+                       "PermissionError: msg-send: the channel '/everyone'"));
+  // A spawned child gets the same sandbox, in a context of its own (the host's spawn_child).
+  std::vector<int> children;
+  {
+    const std::shared_ptr<ProgramContext> pc = context(box);
+    const se::spawn_setup child =
+        host.spawn_child(pc->ictx, pc->notify, pc->held, nullptr, &children);
+    EXPECT_TRUE(contains(run_env(child.env, box, "(host-verb)"), "PermissionError: host-verb"));
+  }
+  // A local scope keeps what its host binds.
+  EXPECT_EQ(run("doc", "(state-set \"local\" (host-verb))"), "");
+  EXPECT_EQ(val(app, "doc.local"), "host-verb ran");
+  EXPECT_GE(bound, 7) << "each context, the child's included, is filled by the host";
+}
+
 // ---- mounts: documents, imports, python:, datasets, scenes, requires: -----------------------
 
 const char *const kShellDoc = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
@@ -497,9 +582,9 @@ struct MountFixture : ::testing::Test {
   std::unique_ptr<AppRuntime> art;
   NullBackend be;
   void SetUp() override {
-    dir = fs::temp_directory_path() /
-          ("ariadne_sandbox_" +
-           std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
+    dir = cvc_test::own_temp_path(
+        "ariadne_sandbox_" +
+        std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
     fs::remove_all(dir);
     const fs::path shell = write_file(dir, "shell.ari", kShellDoc);
     art = std::make_unique<AppRuntime>(app, "ui.shell");
@@ -819,8 +904,7 @@ root:
 // ---- pictures and video ---------------------------------------------------------------------
 
 TEST(AriadneSandbox, PicturesAreItsOwnAndOnTheList) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_media";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_sandbox_media");
   const std::string png("\x89PNG\r\n\x1a\n0000", 12);
   write_file(dir, "app/a.png", png);
   write_file(dir, "app/b.gif", "GIF89a0000");
@@ -1204,8 +1288,7 @@ const cvc::material *drawn_with(const cvc::model &m) {
 // A .glb read from memory (a dataset's bytes) resolves no external texture: there is no directory
 // it may read beside it, and an absolute path would read any picture on the disk.
 TEST(AriadneSandbox, AModelReadFromMemoryReadsNoTextureFile) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_texture";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_sandbox_texture");
   const fs::path pic = write_file(dir, "private/x.png", png_1x1());
   cvc::app app;
   const std::string bytes = glb(R"({"uri":")" + pic.generic_string() + R"("})");
@@ -1305,13 +1388,15 @@ root:
 // path beside the document, so a sandboxed one's never does.
 TEST_F(MountFixture, ASandboxedSceneFileIsNeverTheWorkingDirectorys) {
   rt().set_scene_capable(true);
-  const fs::path cwd_file = fs::current_path() / "ariadne_sandbox_cwd_only.off";
+  // The working directory is every copy of the binary's: the file's name is this process's.
+  const std::string cwd_name = "ariadne_sandbox_cwd_only_" + cvc_test::process_id() + ".off";
+  const fs::path cwd_file = fs::current_path() / cwd_name;
   std::ofstream(cwd_file, std::ios::binary) << "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
   const fs::path doc = write_file(dir, "apps/cwd.ari", R"(meta: { name: Cwd, min_libcvc: "0.0.0" }
 scene:
   nodes:
     - id: model
-      source: { file: ariadne_sandbox_cwd_only.off }
+      source: { file: )" + cwd_name + R"( }
 root:
   - text: hi
 )");
@@ -1380,8 +1465,7 @@ TEST(AriadneSandbox, AnAvifOrHeicPictureIsNotAnMp4) {
     EXPECT_EQ(sandbox_media_bytes_refusal(bytes), "") << brand;
   }
   // As a picture with no extension: refused before a decoder sees it.
-  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_avif";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_sandbox_avif");
   write_file(dir, "app/avatar",
              std::string("\0\0\0\x1c"
                          "ftypavif\0\0\0\0mif1miaf",
@@ -1401,8 +1485,7 @@ TEST(AriadneSandbox, AnAvifOrHeicPictureIsNotAnMp4) {
 // fetch does: its place, its format, and its local bytes' signature. Off the browser, each check
 // still answers; what passes them fails only as "not a browser".
 TEST(AriadneSandbox, TheBrowsersVideoPlayerChecksASandboxedSource) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_video";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_sandbox_video");
   write_file(dir, "app/ok.mp4",
              std::string("\0\0\0\x18"
                          "ftypisom\0\0\0\0isom",
@@ -1510,8 +1593,7 @@ root:
 // build with sandbox processes takes the same path with SandboxOptions::available off. Its slot
 // left at in process (the setting off), no badge.
 TEST(AriadneSandbox, WithoutSandboxProcessesItRunsHereBadgedNotIsolated) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_sandbox_not_isolated";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_sandbox_not_isolated");
   const fs::path shell = write_file(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
 root:
   - mounts: apps

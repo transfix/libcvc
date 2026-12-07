@@ -1,0 +1,120 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// cvc::physics::g1_walker: the Unitree G1 humanoid walking on velocity commands in MuJoCo, on the
+// libcvc terrain (docs/MUJOCO.md, "Walking"). A mujoco_robot of the Menagerie's G1 with the servos
+// its policy was trained with, driven by a g1_walk_controller (walk_policy.h) every 20 ms.
+//
+//   cvc::physics::g1_walker_options o;
+//   o.model = menagerie + "/unitree_g1/scene.xml";
+//   o.terrain = field;                    // in place of the scene's floor, as for mujoco_robot
+//   cvc::physics::g1_walker g1(o);        // standing at rest at (o.x, o.y), facing o.yaw
+//   g1.set_command(0.6, 0.0, 0.2);        // forward m/s, left m/s, yaw rate rad/s (heading frame)
+//   for (...) g1.step();                  // 20 ms: the policy, then 10 MuJoCo steps of 2 ms
+//   g1.joint_angles();                    // the 29 joints, for drawing
+//
+// The waist and the arms are held at the stand pose; the policy walks on flat ground and does not
+// get up after a fall (fallen() says when it has). What it tracks and survives on flat ground is in
+// docs/MUJOCO.md.
+//
+// Build: needs CVC_WITH_MUJOCO (available()); otherwise the constructor throws
+// cvc::unsupported_exception. Determinism: as mujoco_robot's, the same bits in one build.
+
+#ifndef __CVC_PHYSICS_G1_WALKER_H__
+#define __CVC_PHYSICS_G1_WALKER_H__
+
+#include <array>
+#include <cvc/physics/mujoco_robot.h>
+#include <cvc/physics/walk_policy.h>
+#include <memory>
+#include <string>
+
+namespace cvc {
+class height_field;
+namespace physics {
+
+struct g1_walker_options {
+  // The MJCF: the Menagerie's unitree_g1/scene.xml, or any scene with its G1 (joints and actuators
+  // named as there, the pelvis on a free joint).
+  std::string model;
+  // The ground, as mujoco_robot_options::terrain (null keeps the model's floor), and the floor geom
+  // it replaces.
+  std::shared_ptr<const cvc::height_field> terrain;
+  std::string floor = "floor";
+  // Where it starts: standing at rest at (x, y) on the ground, facing yaw (rad, from +x).
+  double x = 0.0, y = 0.0, yaw = 0.0;
+  // MuJoCo's energies (mujoco_robot's books), off by default: a walker rarely needs them.
+  bool energy = false;
+  walk_limits limits;
+  walk_correction correction;
+};
+
+class g1_walker {
+public:
+  // Whether this build can walk a G1 (MuJoCo and the policy's weights).
+  static bool available();
+
+  // Builds the robot (mujoco_robot's errors), with the policy's servos on every joint, its 2 ms
+  // step, and the stand pose, resting on the ground. Throws cvc::physics_error when the model has
+  // no G1 joint or actuator of that name, or no free joint at its pelvis.
+  explicit g1_walker(const g1_walker_options &options);
+
+  // Stand at rest at (x, y) facing yaw, the controller restarted (a respawn).
+  void reset(double x, double y, double yaw);
+  // The command to track (vx, vy, wz in the heading frame), clipped to the policy's range; returns
+  // what was kept. It is reached by a ramp (walk_limits).
+  vec3 set_command(double vx, double vy, double wz);
+  // One control period (20 ms): the controller's targets, then 10 MuJoCo steps.
+  void step();
+  void step(int periods);
+
+  // What the controller reads: the pelvis and the 29 joints now.
+  walk_observation observe() const;
+  // The pelvis's heading (rad) and velocity in its heading frame (forward, left m/s; yaw rate).
+  double heading() const;
+  vec3 velocity() const;
+  // The pelvis below 0.5 m over the ground under it, or the torso tilted past 60 degrees.
+  bool fallen() const;
+  // The 29 joint angles (rad, g1 order), and the pelvis's pose: what a client needs to draw it.
+  g1_joints joint_angles() const;
+  vec3 pelvis_position() const;
+  quat pelvis_rotation() const;
+  // Seconds since the start (MuJoCo's clock).
+  double time() const;
+
+  const g1_walk_controller &controller() const { return _ctl; }
+  mujoco_robot &robot() { return _robot; }
+  const mujoco_robot &robot() const { return _robot; }
+
+  // The whole state: the robot's and the controller's. Restoring replays the run to the bit.
+  struct snapshot {
+    mujoco_snapshot robot;
+    g1_walk_controller controller;
+  };
+  snapshot save() const;
+  void restore(const snapshot &s);
+  // A 64-bit digest of that state: MuJoCo's integration state (time, qpos, qvel, controls, applied
+  // forces, the solver's warm start), the servos' modes and gains, and the controller's. Equal
+  // states give equal digests; a world's snapshot can hash a walker through it.
+  std::uint64_t digest() const;
+
+private:
+  mujoco_robot _robot;
+  g1_walk_controller _ctl;
+  std::shared_ptr<const cvc::height_field> _terrain;
+  std::array<int, g1_joint_count> _act{}; // the robot's actuator for each G1 joint
+  std::array<int, g1_joint_count> _qpos{}, _qvel{};
+  int _pelvis = -1, _torso = -1;
+};
+
+} // namespace physics
+} // namespace cvc
+
+#endif // __CVC_PHYSICS_G1_WALKER_H__
