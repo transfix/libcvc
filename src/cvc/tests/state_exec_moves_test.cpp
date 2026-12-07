@@ -4279,9 +4279,16 @@ is7_run run_is7(cvc::spawn_set::drive how, unsigned threads, bool moves) {
       {"shared env", true, "(begin " + is7_loop("\"shared done\")")},
       {"its sharer", true, "(begin " + is7_loop("\"sharer done\")")},
       {"outside", false, "(begin " + is7_loop("\"outside done\")")}};
+  // A verifying scheduler (a Debug build, or CVC_EXEC_VERIFY=1) checks each movable child's
+  // isolation as its spawn entry makes it, and aborts on a broken promise (S3-Q15), which the
+  // shared children are on purpose. So the walk's `shared` refusal is reached only where the
+  // scheduler doesn't verify, and these two are spawned only there.
+  const bool verifies = gs[0]->sched().verifies_pump_owner();
   for (const is7_case &c : cases) {
     if (c.name == "async" && !se::threads_compiled_in)
       continue; // kernels run inline: no call stays in flight
+    if (c.shared_env && verifies)
+      continue; // the spawn entry would abort (above)
     *shared_mode = c.shared_env;
     se::execute_options o;
     o.name = c.name;
@@ -4442,7 +4449,8 @@ const char *is7_drive_name(cvc::spawn_set::drive how) {
 // group's counters move); and each process unaffected: it runs on to the result and steps of a run
 // with no move. Per drive (frame, listed, attached) at threads 2 and at threads 0: move never
 // hangs (a hang guard of 120 s, never a time assertion). (S3a's AD-6 names each refusal at the
-// scheduler.)
+// scheduler.) A verifying build (Debug, CVC_EXEC_VERIFY=1) leaves the shared-env children out:
+// its spawn entry aborts on them (S3-Q15).
 TEST(Moves, IS07_RefusedMovesThroughThePool) {
   for (const cvc::spawn_set::drive how :
        {cvc::spawn_set::drive::frame, cvc::spawn_set::drive::listed,
