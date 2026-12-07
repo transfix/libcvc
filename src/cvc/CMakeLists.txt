@@ -2745,8 +2745,8 @@ if(CVC_WITH_JOLT)
     set(_cvc_jolt_kind OBJECT)
   endif()
   add_library(cvc_physics_jolt ${_cvc_jolt_kind} physics/jolt/jolt_backend.cpp
-    physics/jolt/jolt_material.cpp physics/jolt/jolt_vehicle_controller.cpp
-    physics/jolt/jolt_vehicle_energy.cpp)
+    physics/jolt/jolt_groups.cpp physics/jolt/jolt_material.cpp
+    physics/jolt/jolt_vehicle_controller.cpp physics/jolt/jolt_vehicle_energy.cpp)
   set_target_properties(cvc_physics_jolt PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
@@ -2755,12 +2755,13 @@ if(CVC_WITH_JOLT)
   target_compile_definitions(cvc_physics_jolt PRIVATE CVC_WITH_JOLT)
   target_compile_features(cvc_physics_jolt PRIVATE cxx_std_17)
   target_link_libraries(cvc_physics_jolt PRIVATE Jolt::Jolt)
-  # Jolt is built without RTTI, and the key functions of JPH::PhysicsMaterial and
-  # JPH::WheeledVehicleController(Settings) are in libJolt, so their typeinfo exists
-  # nowhere. cvc_material and the Ackermann controller subclass them; their vtables
-  # are emitted in jolt_material.cpp and jolt_vehicle_controller.cpp, the files built
-  # with -fno-rtti, so nothing references the missing typeinfo ("undefined reference
-  # to typeinfo for JPH::PhysicsMaterial" otherwise). Only those, and only the vtable owners
+  # Jolt is built without RTTI, and the key functions of JPH::PhysicsMaterial,
+  # JPH::GroupFilter and JPH::WheeledVehicleController(Settings) are in libJolt, so their
+  # typeinfo exists nowhere. cvc_material, collision_groups and the Ackermann controller
+  # subclass them; their vtables are emitted in jolt_material.cpp, jolt_groups.cpp and
+  # jolt_vehicle_controller.cpp, the files built with -fno-rtti, so nothing references
+  # the missing typeinfo ("undefined reference to typeinfo for JPH::PhysicsMaterial"
+  # otherwise). Only those, and only the vtable owners
   # in them (the controller's other members are in jolt_vehicle_energy.cpp, with RTTI): a
   # no-RTTI file that throws std exceptions, or calls anything inline that can, emits weak
   # copies of their typeinfo, which on macOS bind every reference in libcvc.dylib and break
@@ -2771,7 +2772,7 @@ if(CVC_WITH_JOLT)
     target_compile_options(cvc_physics_jolt PRIVATE /fp:precise)
   else()
     target_compile_options(cvc_physics_jolt PRIVATE -ffp-contract=off)
-    set_source_files_properties(physics/jolt/jolt_material.cpp
+    set_source_files_properties(physics/jolt/jolt_groups.cpp physics/jolt/jolt_material.cpp
       physics/jolt/jolt_vehicle_controller.cpp PROPERTIES COMPILE_OPTIONS -fno-rtti)
   endif()
   if(_cvc_jolt_kind STREQUAL "STATIC")

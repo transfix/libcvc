@@ -13726,3 +13726,124 @@ TEST(AriadneWorldVehicles, AnEntityTakesAPolicyAndReportsItsDriveAndRays) {
   EXPECT_DOUBLE_EQ(one.angles[2], pi / 4.0);
   EXPECT_EQ(one.ranges.size(), 3u);
 }
+
+// OW7i (ARIADNE_WORLDS.md §18.11): training arms share one world as entities in collision groups
+// of their own. Two entities in different groups neither touch nor steer around each other; in
+// one group (or in none) they do, as before. Jolt vehicles side by side, overlapping: in two
+// groups each stays where it was put, on the ground; in one, they push apart. Kinematic boxes
+// overlapping: in two groups no contact. nav@1 vehicles meeting head on: in two groups each drives
+// straight through the other; in one they steer around each other.
+TEST(AriadneWorldVehicles, EntitiesInOtherCollisionGroupsNeitherTouchNorSteerAround) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  const fs::path path = write_doc("collision_groups", doc);
+  struct run {
+    cvc::app app;
+    AppRuntime art{app, ""};
+    WorldVehicles *v = nullptr;
+    explicit run(const fs::path &p) {
+      art.load(p.string());
+      if (art.scene_world())
+        v = art.scene_world()->vehicles();
+      art.drain();
+    }
+    void tick(int n = 1) {
+      for (int i = 0; i < n; ++i) {
+        art.step_world(cvc::kSimTickQuanta);
+        art.drain();
+      }
+    }
+    entity_info of(std::uint64_t id) const {
+      for (const entity_info &e : v->entities())
+        if (e.id == id)
+          return e;
+      return {};
+    }
+    std::uint64_t spawn(const std::string &plant, const std::string &controller, double x, double y,
+                        double yaw, std::uint32_t group) {
+      entity_spec s;
+      s.archetype = "humvee";
+      s.plant = plant;
+      s.controller = controller;
+      s.placed = true;
+      s.x = x;
+      s.y = y;
+      s.yaw = yaw;
+      s.collision_group = group;
+      std::string why;
+      const std::uint64_t id = v->spawn(s, &why);
+      EXPECT_NE(id, 0u) << why;
+      return id;
+    }
+  };
+
+  // Jolt vehicles overlapping side by side (a Humvee is 2.2 m wide), holding still.
+  const auto jolt_pair = [&](std::uint32_t ga, std::uint32_t gb, entity_info &a, entity_info &b) {
+    run r(path);
+    if (!r.v) {
+      ADD_FAILURE() << "no world";
+      return;
+    }
+    const std::uint64_t ia = r.spawn("jolt", "none", 0.0, 0.0, 0.0, ga);
+    const std::uint64_t ib = r.spawn("jolt", "none", 0.0, 1.0, 0.0, gb);
+    r.tick(30); // about 1.75 s
+    a = r.of(ia);
+    b = r.of(ib);
+  };
+  entity_info a, b;
+  jolt_pair(1, 2, a, b);
+  ASSERT_TRUE(a.placed && b.placed);
+  EXPECT_LT(std::abs(b.y - a.y - 1.0), 0.2) << "in two groups: where they were put";
+  EXPECT_LT(std::abs(a.z - b.z), 0.1) << "both on the ground, not one on the other";
+  EXPECT_FALSE(a.vehicle_contact || b.vehicle_contact);
+  jolt_pair(1, 1, a, b);
+  ASSERT_TRUE(a.placed && b.placed);
+  EXPECT_TRUE(std::abs(b.y - a.y) > 1.5 || std::abs(a.z - b.z) > 0.3 || a.vehicle_contact ||
+              b.vehicle_contact)
+      << "in one group they meet: " << a.y << " " << b.y << " z " << a.z << " " << b.z;
+
+  // Kinematic boxes overlapping.
+  {
+    run r(path);
+    ASSERT_NE(r.v, nullptr);
+    const std::uint64_t i1 = r.spawn("kinematic", "none", -20.0, 0.0, 0.0, 1);
+    const std::uint64_t i2 = r.spawn("kinematic", "none", -20.0, 1.0, 0.0, 2);
+    const std::uint64_t i3 = r.spawn("kinematic", "none", 20.0, 0.0, 0.0, 3);
+    const std::uint64_t i4 = r.spawn("kinematic", "none", 20.0, 1.0, 0.0, 0);
+    r.tick(5);
+    EXPECT_FALSE(r.of(i1).vehicle_contact || r.of(i2).vehicle_contact) << "two groups";
+    EXPECT_TRUE(r.of(i3).vehicle_contact && r.of(i4).vehicle_contact) << "a group and none meet";
+    for (const entity_info &e : r.v->entities())
+      EXPECT_EQ(e.spec.collision_group, e.id == i1 ? 1u : e.id == i2 ? 2u : e.id == i3 ? 3u : 0u);
+  }
+
+  // nav@1 head on: from x -20 and +20 toward each other's start along y = 0.
+  const auto head_on = [&](std::uint32_t ga, std::uint32_t gb, double &swerve, double &passed) {
+    run r(path);
+    if (!r.v) {
+      ADD_FAILURE() << "no world";
+      return;
+    }
+    r.v->set_wander(false);
+    const double pi = 3.14159265358979323846;
+    const std::uint64_t ia = r.spawn("kinematic", "nav@1", -20.0, 0.0, 0.0, ga);
+    const std::uint64_t ib = r.spawn("kinematic", "nav@1", 20.0, 0.0, pi, gb);
+    r.tick(2);
+    EXPECT_TRUE(r.v->set_goal(ia, 25.0, 0.0));
+    EXPECT_TRUE(r.v->set_goal(ib, -25.0, 0.0));
+    swerve = 0.0;
+    for (int i = 0; i < 160; ++i) {
+      r.tick();
+      swerve = std::max({swerve, std::abs(r.of(ia).y), std::abs(r.of(ib).y)});
+    }
+    passed = r.of(ia).x - r.of(ib).x; // > 0 once each is past the other
+  };
+  double swerve = 0.0, passed = 0.0;
+  head_on(1, 2, swerve, passed);
+  EXPECT_LT(swerve, 0.1) << "in two groups each drives straight through the other";
+  EXPECT_GT(passed, 10.0) << "and past it";
+  head_on(1, 1, swerve, passed);
+  EXPECT_GT(swerve, 0.3) << "in one group they steer around each other";
+}
