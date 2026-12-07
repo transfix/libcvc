@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/ariadne.h>
@@ -292,6 +293,31 @@ TEST(MediaFit, APictureDownscaledByTheFitScaleFitsToTheSameRaster) {
   EXPECT_EQ(media::fit_scale(100, 80, 400, 0, media::Fit::Contain), 1.0);
   // Width only: the raster is twice the box's width.
   EXPECT_DOUBLE_EQ(media::fit_scale(2048, 1536, 120, 0, media::Fit::Contain), 240.0 / 2048);
+}
+
+// On a 1x screen the raster is the box: twice it was four times the pixels the screen shows. The
+// scale a backend reports is used in quarter steps, rounded up, within [1, 3].
+TEST(MediaFit, AtScaleOneTheRasterIsTheBox) {
+  const cvc::image big = checker(400, 200);
+  const cvc::image a = media::fit_image(big, 100, 0, media::Fit::Contain, media::Shape::Rect, 1);
+  EXPECT_EQ(a.width(), 100);
+  EXPECT_EQ(a.height(), 50);
+  const cvc::image b = media::fit_image(big, 60, 60, media::Fit::Cover, media::Shape::Rect, 1);
+  EXPECT_EQ(b.width(), 60);
+  EXPECT_EQ(b.height(), 60);
+  const cvc::image c = media::fit_image(big, 40, 30, media::Fit::Contain, media::Shape::Rect, 1.5);
+  EXPECT_EQ(c.width(), 60);
+  EXPECT_EQ(c.height(), 45);
+  EXPECT_EQ(media::raster_scale(1.0), 1.0);
+  EXPECT_EQ(media::raster_scale(0.5), 1.0); // never under the box
+  EXPECT_EQ(media::raster_scale(0.0), 1.0);
+  EXPECT_EQ(media::raster_scale(std::nan("")), 1.0);
+  EXPECT_EQ(media::raster_scale(1.2500001),
+            1.25);                                // a float product a hair over a step is that step
+  EXPECT_EQ(media::raster_scale(1.1), 1.25);      // rounded up: never softer than the screen
+  EXPECT_EQ(media::raster_scale(4.0 / 3.0), 1.5); // a browser at 133%
+  EXPECT_EQ(media::raster_scale(2.0), 2.0);
+  EXPECT_EQ(media::raster_scale(3.5), 3.0);
 }
 
 TEST(MediaFit, PlaceholderHasTheBoxAspect) {
@@ -695,6 +721,46 @@ TEST(MediaCache, ABoxAskedForBrieflyShowsAnotherAndCostsNothing) {
   EXPECT_EQ(fetches.load(), 4);
 }
 
+// A box at another scale (a window moved to a screen of another density) is another raster of
+// the same decoded picture: fitted again, never fetched or decoded again, the raster it had
+// standing in until the new one is ready.
+TEST(MediaCache, AnotherScaleIsFittedAgainFromTheSameDecode) {
+  cvc::app app;
+  media::ImageCache cache(app);
+  media::ImageCache::Limits lim;
+  lim.settle_seconds = 0.05;
+  cache.set_limits(lim);
+  const std::string png = encode(checker(200, 100), "png");
+  std::atomic<int> fetches{0};
+  cache.set_fetcher([&](const std::string &, const std::string &, media::FetchDone done) {
+    ++fetches;
+    done({true, png, ""});
+  });
+  media::ImageRequest one{"https://m.test/a.png", "", 40, 20, media::Fit::Cover,
+                          media::Shape::Rect};
+  one.scale = 1.0;
+  media::ImageView v1;
+  ASSERT_TRUE(
+      settle([&] { v1 = cache.image(one); }, [&] { return v1.status == media::Status::Ready; }));
+  EXPECT_EQ(v1.image.width(), 40);
+  EXPECT_EQ(v1.image.height(), 20);
+  media::ImageRequest two = one;
+  two.scale = 2.0;
+  const media::ImageView first = cache.image(two);
+  EXPECT_EQ(first.status, media::Status::Ready); // the 1x raster stands in, not the placeholder
+  EXPECT_TRUE(first.stand_in);
+  EXPECT_EQ(first.name, v1.name);
+  media::ImageView v2;
+  ASSERT_TRUE(settle([&] { v2 = cache.image(two); },
+                     [&] { return v2.status == media::Status::Ready && !v2.stand_in; }));
+  EXPECT_NE(v2.name, v1.name);
+  EXPECT_EQ(v2.image.width(), 80);
+  EXPECT_EQ(v2.image.height(), 40);
+  EXPECT_EQ(fetches.load(), 1);
+  EXPECT_EQ(cache.stats().decodes, 1);
+  EXPECT_EQ(cache.stats().fits, 2);
+}
+
 TEST(MediaCache, TheNameHoldsNoCredentialOrUrl) {
   cvc::app app;
   media::ImageCache cache(app);
@@ -814,6 +880,8 @@ struct ImageBackend : Backend {
     dropped.push_back(name);
     published.erase(name);
   }
+  double scale = 1.0; // display_scale: the display's pixels per px
+  double display_scale() const override { return scale; }
   std::vector<float> drawn_w; // the width each picture was drawn at, this frame
   bool draw_image(const char *name, float width) override {
     drawn.push_back(name);
@@ -1184,6 +1252,60 @@ TEST(MediaWidget, FileUrisResolveAgainstTheDocumentsDirectory) {
   ASSERT_TRUE(settle([&] { rt.render(); }, [&] { return read_state(app, "s") != "loading"; }));
   EXPECT_EQ(read_state(app, "s"), "ready") << read_state(app, "s.error");
   std::filesystem::remove_all(dir);
+}
+
+// The core fits a picture at the scale its backend draws a px at (Backend::display_scale), and
+// again when that changes (a window moved to another screen), showing the raster it had meanwhile.
+TEST(MediaWidget, APictureIsFittedAtTheDisplaysScaleAndAgainWhenItChanges) {
+  const TempPath dir("ariadne_media_test_scale");
+  std::filesystem::create_directories(dir);
+  {
+    const std::string png = encode(checker(400, 200), "png");
+    std::ofstream(dir / "a.png", std::ios::binary) << png;
+  }
+  cvc::app app;
+  LoadResult lr = load_string(app, "windows:\n"
+                                   "  - window: W\n"
+                                   "    children:\n"
+                                   "      - image: pic\n"
+                                   "        src: file://a.png\n"
+                                   "        size: [40, 20]\n"
+                                   "        fit: cover\n"
+                                   "        status: s\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  Runtime rt(app);
+  rt.set_media_base(dir.string());
+  ImageBackend b; // display_scale 1, the default's
+  rt.set_backend(&b);
+  rt.set_root(std::move(lr.root));
+  // The raster the widget drew this frame ("" for a placeholder).
+  const auto drawn = [&]() -> std::string {
+    for (const std::string &n : b.drawn)
+      if (n.rfind("media:", 0) == 0 && n.rfind("media:placeholder:", 0) != 0)
+        return n;
+    return std::string();
+  };
+  ASSERT_TRUE(settle([&] { rt.render(); }, [&] { return read_state(app, "s") == "ready"; }));
+  rt.render();
+  const std::string at1 = drawn();
+  ASSERT_FALSE(at1.empty());
+  EXPECT_EQ(b.published[at1].width(), 40); // the box, on a 1x screen
+  EXPECT_EQ(b.published[at1].height(), 20);
+  for (const auto &[scale, w] : std::vector<std::pair<double, int>>{{2.0, 80}, {7.0, 120}}) {
+    b.scale = scale; // the window moves to a denser screen
+    bool placeholder = false;
+    std::string now;
+    ASSERT_TRUE(settle(
+        [&] {
+          rt.render();
+          now = drawn();
+          placeholder = placeholder || now.empty();
+        },
+        [&] { return b.published.count(now) && b.published[now].width() == w; }))
+        << scale;
+    EXPECT_FALSE(placeholder) << scale;                   // the raster it had stood in
+    EXPECT_EQ(b.published[now].height(), w / 2) << scale; // 7 is held to 3
+  }
 }
 
 TEST(MediaWidget, LoaderWarnsOnBadFitAndShape) {

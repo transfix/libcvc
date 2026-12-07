@@ -1180,6 +1180,11 @@ public:
     return false;
   }
 
+  // §5.11 how many of the display's pixels a document px covers where draw_image draws a picture:
+  // the core fits a picture by URI at this scale (media::raster_scale), so its raster is as sharp
+  // as the screen shows it and no larger. The default, 1, is a px on a pixel.
+  virtual double display_scale() const { return 1.0; }
+
   // Draw image `name` inside a BOX_W x BOX_H px box, its aspect ratio kept ("contain"): scaled to
   // touch the box on one axis and centred, the spare width or height left as bars. The box keeps
   // its size whatever shape the image is, so a portrait phone camera in a landscape tile shows

@@ -4127,6 +4127,19 @@ bool ImGuiBackend::draw_image(const char *name, float width) {
 #endif
 }
 
+double ImGuiBackend::display_scale() const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext() == nullptr)
+    return 1.0;
+  // draw_image's width is ui_px of the document's, and ImGui's units are DisplayFramebufferScale
+  // pixels (2 on a Retina Mac, whose window is in points).
+  const float fb = ImGui::GetIO().DisplayFramebufferScale.y;
+  return static_cast<double>(ui_px(1.0f)) * (fb > 0.0f ? fb : 1.0f);
+#else
+  return 1.0;
+#endif
+}
+
 #ifdef CVC_ENABLE_IMGUI
 struct ImGuiBackend::BackdropFrame {
   cvc::ariadne::Backdrop bd;

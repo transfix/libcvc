@@ -280,6 +280,13 @@ double fit_scale(int sw, int sh, int box_w, int box_h, Fit fit, double scale) {
   return std::min(1.0, k);
 }
 
+double raster_scale(double display_scale) {
+  if (!(display_scale > 1.0))
+    return 1.0;
+  // A hair under a step is that step (1.25 computed as 1.2500001 is still 1.25).
+  return std::min(3.0, std::ceil(display_scale * 4.0 - 1e-3) / 4.0);
+}
+
 cvc::image placeholder_image(int box_w, int box_h, Shape shape, bool failed) {
   box_w = std::max(1, box_w);
   const int h_px = placeholder_height(box_w, box_h, shape);
@@ -656,7 +663,7 @@ struct ImageCache::Impl {
   static std::string variant_key(const ImageRequest &r, const std::string &owner) {
     return base_key(r, owner) + '\n' + std::to_string(r.w) + 'x' + std::to_string(r.h) + '/' +
            std::to_string(static_cast<int>(r.fit)) + '/' +
-           std::to_string(static_cast<int>(r.shape));
+           std::to_string(static_cast<int>(r.shape)) + '@' + std::to_string(r.scale);
   }
 
   // Run `job` off the frame: on the app's background pool, or as a later step without threads.
@@ -714,13 +721,14 @@ struct ImageCache::Impl {
   static void fit_into(const std::shared_ptr<Shared> &s, const std::shared_ptr<Variant> &v,
                        const cvc::image &decoded, const std::vector<cvc::image> &frames = {},
                        const std::vector<int> &delays = {}) {
-    cvc::image out = fit_image(decoded, v->req.w, v->req.h, v->req.fit, v->req.shape);
+    cvc::image out = fit_image(decoded, v->req.w, v->req.h, v->req.fit, v->req.shape, v->req.scale);
     std::shared_ptr<Animation> anim;
     if (frames.size() > 1 && !out.empty()) { // every frame fitted to the same box
       anim = std::make_shared<Animation>();
       anim->frames.reserve(frames.size());
       for (const cvc::image &f : frames)
-        anim->frames.push_back(fit_image(f, v->req.w, v->req.h, v->req.fit, v->req.shape));
+        anim->frames.push_back(
+            fit_image(f, v->req.w, v->req.h, v->req.fit, v->req.shape, v->req.scale));
       anim->delays_ms = delays;
       for (int d : delays)
         anim->total_ms += d;
