@@ -22,6 +22,8 @@
 //   - 4.3's differences: a call where its program cannot park says it needs the shell; Quit kills
 //     its spawned children with it.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -249,9 +251,9 @@ struct Shell {
 struct Programs : ::testing::Test {
   fs::path dir;
   void SetUp() override {
-    dir = fs::temp_directory_path() /
-          ("ari_sandbox_programs_" +
-           std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
+    dir = cvc_test::own_temp_path(
+        "ari_sandbox_programs_" +
+        std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
     fs::remove_all(dir);
     fs::create_directories(dir);
   }
