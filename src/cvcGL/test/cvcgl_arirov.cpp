@@ -54,7 +54,7 @@ constexpr double kDt = 1.0 / 30.0;
 constexpr double kPi = 3.14159265358979323846;
 
 std::string val(cvc::app &app, const std::string &path) {
-  const cvc::state *s = cvc::state::instance(app).findThroughLinks(path);
+  cvc::state *s = cvc::state::instance(app).findThroughLinks(path);
   return s ? s->value() : std::string();
 }
 
@@ -139,7 +139,7 @@ struct Fixtures {
   }
 };
 
-std::string quoted(const std::string &s) { return "\"" + s + "\""; }
+std::string dsl_string(const std::string &s) { return "\"" + s + "\""; }
 
 } // namespace
 
@@ -219,9 +219,9 @@ int main() {
 
   // ---- opening ------------------------------------------------------------------------------
   Fixtures fx(app);
-  run("(arirov-load " + quoted(fx.volume) + ")");
-  run("(arirov-load " + quoted(fx.surface) + ")");
-  run("(arirov-load " + quoted(fx.contours) + ")");
+  run("(arirov-load " + dsl_string(fx.volume) + ")");
+  run("(arirov-load " + dsl_string(fx.surface) + ")");
+  run("(arirov-load " + dsl_string(fx.contours) + ")");
   check(rows() == 3, "three datasets listed", key("app.sets.count"));
   step_until([&] { return row(0, "kind") != "" && row(1, "kind") != "" && row(2, "kind") != ""; },
              120);
@@ -259,10 +259,10 @@ int main() {
   run("(state-set \"app.sets.1.shown\" \"0\")");
   check(key("app.slot.1.shown") == "0", "the main view's node follows the row's Show");
   run("(state-set \"app.sets.1.shown\" \"1\")");
-  run("(arirov-save \"d1\" " + quoted((fx.dir / "saved.off").generic_string()) + ")");
+  run("(arirov-save \"d1\" " + dsl_string((fx.dir / "saved.off").generic_string()) + ")");
   check(fs::exists(fx.dir / "saved.off"), "Save writes the surface through the mesh encoder",
         key("app.ui.alert_text"));
-  run("(arirov-save \"d0\" " + quoted((fx.dir / "saved.rawiv").generic_string()) + ")");
+  run("(arirov-save \"d0\" " + dsl_string((fx.dir / "saved.rawiv").generic_string()) + ")");
   check(fs::exists(fx.dir / "saved.rawiv"), "and the volume", key("app.ui.alert_text"));
 
   // ---- the data tools -----------------------------------------------------------------------
@@ -310,7 +310,7 @@ int main() {
 
   // ---- the node tools -----------------------------------------------------------------------
   const std::string grid = "graphics.root.children.grid.grid.";
-  run("(begin (data-load \"seeds\" " + quoted(fx.seeds) + " \"point_classes\") (state-set \"" +
+  run("(begin (data-load \"seeds\" " + dsl_string(fx.seeds) + " \"point_classes\") (state-set \"" +
       grid + "source.points\" \"data.seeds.classes\"))");
   step_until([&] { return key("data.seeds.status") == "ready"; }, 60);
   run("(state-set \"" + grid + "request\" \"segment\")");
@@ -332,8 +332,8 @@ int main() {
 
   if (sg.getGraphics("mesh")) {
     const std::string mesh = "graphics.root.children.mesh.mesh_ops.";
-    run("(begin (state-set \"" + mesh + "source.file\" " + quoted(fx.surface) + ") (state-set \"" +
-        mesh + "request\" \"load\"))");
+    run("(begin (state-set \"" + mesh + "source.file\" " + dsl_string(fx.surface) +
+        ") (state-set \"" + mesh + "request\" \"load\"))");
     step_until([&] { return std::atoi(key(mesh + "stats.faces").c_str()) > 0; }, 120);
     run("(state-set \"" + mesh + "request\" \"skeleton\")");
     const bool skeleton = step_until(
@@ -348,7 +348,7 @@ int main() {
   if (sg.getGraphics("domain")) {
     const std::string fe = "graphics.root.children.domain.fe.";
     run("(begin (state-set \"" + fe + "source.type\" \"volume\") (state-set \"" + fe +
-        "source.file\" " + quoted(fx.volume) + ") (state-set \"" + fe + "request\" \"load\"))");
+        "source.file\" " + dsl_string(fx.volume) + ") (state-set \"" + fe + "request\" \"load\"))");
     step_until([&] { return key(fe + "busy") == "0" && key(fe + "status") != ""; }, 120);
     run("(state-set \"" + fe + "request\" \"mesh\")");
     const bool meshed = step_until(
@@ -364,7 +364,7 @@ int main() {
   const int count = rows();
   const std::string current = key("app.current.volume");
   const std::string made = store->resolve(p + "data." + current);
-  run("(arirov-close " + quoted(current) + ")");
+  run("(arirov-close " + dsl_string(current) + ")");
   check(rows() == count - 1, "Close takes the row away");
   check(store->resolve(p + "data." + current).empty(), "and the dataset");
   check(!cvc::state::instance(app).findDescendantShared(made), "and its memory: a result's node");
