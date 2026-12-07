@@ -2279,6 +2279,14 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
   to drive it); a `scenes:` entry that shares a clock would need to follow it instead, so its
   animations still step. Not changed here.
 
+  Fixed after OW7g: one scene drives a clock and the others on it follow it
+  (`RealizedScene::follow_clock`). The document's main scene drives its clock when it runs on it,
+  else the first `scenes:` entry that does (a `scenes:`-only document); a mounted scene drives its
+  mount's clock for its `scenes:`. A follower's step is the quanta the clock ran since its last
+  frame and the clock's banked fraction, so its physics and animations step once a tick.
+  `cvcgl_scene_holons` checks 60 ticks in 15 frames, and a `scenes:` entry's animation at the
+  clock's rate with the main scene or another entry driving.
+
 - **As built (OW7i (a), an entity's policy, drive and rays; 2026-12-06).** What the demo ports
   read and set per vehicle on today's `nav_sim_world` (a survey of GRL-SNAM's live, scrub, fleet
   and coph_cars and grl-snam-dbg's convoy, on their `origin/main` of 2026-12-05), on an entity.

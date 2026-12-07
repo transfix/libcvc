@@ -6,6 +6,8 @@
 // functions and their narrowing, awaits, errors, stop and teardown), and the hooks (an on: event,
 // every frame, a value that changes).
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cvc/ariadne/app_runtime.h>
@@ -57,7 +59,7 @@ std::string val(cvc::app &app, const std::string &path) {
 }
 
 fs::path write_doc(const std::string &name, const std::string &text) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_script_engine_test";
+  const fs::path dir = cvc_test::process_temp_path("ariadne_script_engine_test");
   fs::create_directories(dir);
   const fs::path p = dir / (name + ".ari");
   std::ofstream(p) << text;
