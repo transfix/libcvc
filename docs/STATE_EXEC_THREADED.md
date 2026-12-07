@@ -3514,15 +3514,33 @@ never placed on a spawn group automatically (D's `auto_spawn` is not taken; Q4).
     `pump_entry` and `pump_attached`); the processes moved and refused count in each group's
     `move_counters()`. A set of one group, and a group of no set, make none (MV-2), so the knob does
     nothing without a spawn set. A post the group refuses (it is being torn down) or that throws is
-    dropped: losing a forced move changes no result.
+    dropped: a lost forced move leaves the processes where they were.
 
-  Forced process moves leave every suite's results and step counts unchanged (S3c's exit, 7): a
-  move adds no step to the moved process and applies at the source's drain, between steps. The
-  CTest legs `*_force_process_move` run the groups, router and Ariadne runtime suites whole under
-  the process knob alone, since the group knob defeats `inline_below`'s small-frame rule (4.4),
-  which GR-9 asserts ([`docs/TESTING.md`](TESTING.md)). S3c's own tests turn on both (IS-6, MV-2,
-  KO-4's forced half, ST-4, LG-3) or the process knob alone (`PoolMove.*`), and their oracles'
-  pools unset both variables.
+  Forced process moves leave every suite's results and step counts unchanged (S3c's exit, 7),
+  because no suite asserts anything that depends on the schedule. What a move keeps: it adds no
+  step to the moved process and applies at the source's drain, between steps, so the process
+  arrives as it left (its pid, inbox, signal handlers, budgets and steps: IS-6); and the moves are
+  deterministic, so two forced runs in deterministic mode or at threads 0 agree with each other.
+  What a forced run can change, against an unforced one, at threads 0 and in deterministic mode
+  too:
+  - `math.random`'s draws. A call draws from the stream of the group whose scheduler runs it
+    (4.10), and in deterministic mode each group's stream is seeded from the group's name. A moved
+    process then draws from its new group's stream, and every process sharing either group's
+    stream draws other numbers, since the order of the draws changed;
+  - what depends on the schedule. A move changes which group a process runs in, and so its share
+    of that group's pump budget and when it next runs (a target already pumped in a `pump_all`
+    round runs it in the next one). So what can differ between pool sizes can differ here: the
+    arrival order across senders, a lock wait's steps (a section that waits takes 2 more steps
+    than one granted at once) and where in a program's steps a host-timed signal lands;
+  - the cycle collector's statistics: on a walk that finds `shared`, a move collects the source's
+    registry once when anything was tracked since its last collection (4.15), which only
+    `cycle_stats` and `tracked_objects()` show.
+
+  The CTest legs `*_force_process_move` run the groups, router and Ariadne runtime suites whole
+  under the process knob alone, since the group knob defeats `inline_below`'s small-frame rule
+  (4.4), which GR-9 asserts ([`docs/TESTING.md`](TESTING.md)). S3c's own tests turn on both (IS-6,
+  MV-2, KO-4's forced half, ST-4, LG-3) or the process knob alone (`PoolMove.*`), and their
+  oracles' pools unset both variables.
 - `CVC_EXEC_VERIFY=1`: in Stage 1, the pump owner's check in the schedulers' public mutators in a
   release build (4.1; debug builds always check). Read as each scheduler is made. In Stage 3 the
   isolation walk of a movable child at its creation (S3a) and the verify pump hook's walks (S3b),
@@ -5357,7 +5375,7 @@ S2b.0-S2b.9, with S2b.0a's amendments).
   - `ariadne.cpp`: `parallel_actions`.
 - **Tests:** IS-3 to IS-10, AR-5, AR-6, ST-4.
 - **Exit:** the Stage 3 gate; forced moves (`CVC_EXEC_FORCE_PROCESS_MOVE`) leave every suite's
-  results unchanged.
+  results unchanged (no suite asserts what depends on the schedule, which a move can change: 4.13).
 - **Risk:** medium. The isolation walk must refuse whenever it is unsure. Parallel actions make
   write order within a frame nondeterministic (opt-in only).
 

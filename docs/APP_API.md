@@ -1276,9 +1276,15 @@ same results, and the first such spawn of each scheduler is logged.
   of its set, never outside it. With `pool_options::force_process_move` (or
   `CVC_EXEC_FORCE_PROCESS_MOVE=1`, a test aid) the pool moves them itself: every 10th pump of a
   group of a set of two or more groups, its movable ready children go on to the next group of the
-  set, round robin (`pool_stats::forced_moves`). Results and step counts do not change.
-  `pool_options::force_move` (`CVC_EXEC_FORCE_MOVE=1`) is apart: it gives each pump to another
-  thread and moves no process.
+  set, round robin (`pool_stats::forced_moves`). A move adds no step to the moved child and leaves
+  it as it was, and two forced runs in deterministic mode or at threads 0 agree with each other.
+  A forced run can differ from an unforced one wherever a result depends on the schedule:
+  `math.random` draws from the stream of the group that runs the call (seeded from the group's
+  name in deterministic mode), so a moved child, and every process sharing either group's stream,
+  draws other numbers; and a move changes the schedule, so what can differ between pool sizes can
+  differ here: the arrival order across senders, a lock wait's steps (a section that waits takes 2
+  more) and where a host-timed signal lands. `pool_options::force_move` (`CVC_EXEC_FORCE_MOVE=1`)
+  is apart: it gives each pump to another thread and moves no process.
 - `~spawn_set()`, on the host thread, outside a pump of its groups: closes the set (a spawn then
   raises `RuntimeError`), waits for the placements in flight, unregisters it, stops driving its
   groups, and destroys them, each killing and reaping its children. It kills nothing of the owner

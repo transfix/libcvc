@@ -1481,8 +1481,18 @@ pool.post_move(pid, *kids.groups()[0],            // no wait, any thread
 - **Forced moves** (`pool_options::force_process_move` or `CVC_EXEC_FORCE_PROCESS_MOVE=1`, a test
   aid): every 10th pump of a spawn group whose set has two or more groups moves its movable ready
   processes to the next group of the set, round robin, counted in `pool_stats::forced_moves`.
-  Results and step counts do not change. It is apart from `force_move` (`CVC_EXEC_FORCE_MOVE=1`),
-  which gives each pump to another thread and moves no process; either runs without the other.
+  It is apart from `force_move` (`CVC_EXEC_FORCE_MOVE=1`), which gives each pump to another thread
+  and moves no process; either runs without the other. A move adds no step to the moved process
+  and leaves it as it was, and two forced runs in deterministic mode or at threads 0 agree with
+  each other. No test suite asserts anything that depends on the schedule, so each passes under
+  it with the same results. But a forced run can differ from an unforced one wherever a result
+  does depend on the schedule:
+  - `math.random` draws from the stream of the group that runs the call, seeded from the group's
+    name in deterministic mode, so a moved process, and every process sharing either group's
+    stream, draws other numbers;
+  - a move changes the schedule, so what can differ between pool sizes can differ here: the
+    arrival order across senders, a lock wait's steps (a section that waits takes 2 more steps)
+    and where a host-timed signal lands.
 - **Lock holders move** (since S3c): their lock records go with them, rekeyed to the target's lock
   home inside the post (STATE_EXEC_LOCKS.md 9.3). A process waiting for a lock does not move.
 
