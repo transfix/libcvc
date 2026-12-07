@@ -375,7 +375,13 @@ public:
   bool close(const std::string &name) {
     if (!terminal_)
       return click("Close " + name);
-    if (!click("Apps") || !click(name + " \xE2\x96\xB8"))
+    // Each step waits for what it clicks to be drawn: the row's title comes to the application's
+    // name on the shell's half-second status tick.
+    const auto drawn_now = [&](const std::string &s) {
+      return until([&] { return contains(screen_, s); }, 3000);
+    };
+    const std::string row = name + " \xE2\x96\xB8";
+    if (!click("Apps") || !drawn_now(row) || !click(row) || !drawn_now("Close " + name))
       return false;
     return click("Close " + name);
   }
