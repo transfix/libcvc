@@ -903,7 +903,7 @@ bool lock_home::rekey_for_move(process &p, lock_home &to) {
   // leaves the router, under the ingress mutex this post holds, before its scheduler's destructor
   // resets its home, so the post's open test refuses first; group 0, destroyed without leaving
   // the router first, is never a target. The manager's own refusal stays.
-  if (!table_.move(pid_of(p), to.id_, notes))
+  if (!table_.move(pid_of(p), to.id_, notes, mgr_->test_hooks()))
     return false;
   // The mirror names no home (hold ids and their nodes): from here the process's key is (to, pid),
   // which `to`'s pid_of gives it once adopted. The note is the hint to `to`'s port (4.14, this home

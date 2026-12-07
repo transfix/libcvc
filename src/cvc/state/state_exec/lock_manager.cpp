@@ -2330,7 +2330,7 @@ void lock_table::set_base(lock_pid p, int base, lock_notes &out) {
   m.end_op();
 }
 
-bool lock_table::move(lock_pid p, home_id to, lock_notes &out) {
+bool lock_table::move(lock_pid p, home_id to, lock_notes &out, const lock_test_hooks *hooks) {
   impl &m = *impl_;
   impl::guard g(m);
   // Protocol 4.16: refused, changing nothing, when the target is no longer attached.
@@ -2352,6 +2352,8 @@ bool lock_table::move(lock_pid p, home_id to, lock_notes &out) {
   const std::size_t notes_before = out.size();
   // The record and every hold of it rekeyed (its coalescing flag with it): the trie lists holds,
   // not pids, so no count changes. The insert first: it may allocate, the erase does not.
+  if (hooks && hooks->in_table_move)
+    hooks->in_table_move(p.pid, false);
   m.recs.insert(p2.packed(), r);
   m.recs.erase(p.packed());
   r->pid = p2;
@@ -2375,6 +2377,8 @@ bool lock_table::move(lock_pid p, home_id to, lock_notes &out) {
       ++m.n_relevels;
     }
   }
+  if (hooks && hooks->in_table_move)
+    hooks->in_table_move(p.pid, true);
   m.end_op();
   return true;
 }

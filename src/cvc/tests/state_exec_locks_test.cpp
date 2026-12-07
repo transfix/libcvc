@@ -6300,6 +6300,149 @@ void lg3_destroyed(bool target) {
   EXPECT_TRUE(w.mgr().table().empty()) << w.mgr().table().canonical();
 }
 
+// --- LG-3's fourth part: a holder's move whose rekey throws (R3a F3) ---
+
+// A thread that aborts the binary (with `what` on stderr) unless disarmed within `ceiling` seconds:
+// a hang guard for a call that must return (rule 7: never a time assertion). None in a build
+// without threads. Disarmed and joined on every path.
+class lg3_watchdog {
+public:
+  lg3_watchdog(std::string what, double ceiling) {
+    if (!threads_compiled_in)
+      return;
+    t_ = std::thread([this, what = std::move(what), ceiling] {
+      std::unique_lock<std::mutex> lock(m_);
+      if (!cv_.wait_for(lock, std::chrono::duration<double>(ceiling), [this] { return done_; })) {
+        std::fprintf(stderr, "%s: hung past the %.0f s hang guard\n", what.c_str(), ceiling);
+        std::abort();
+      }
+    });
+  }
+  ~lg3_watchdog() {
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      done_ = true;
+    }
+    cv_.notify_all();
+    if (t_.joinable())
+      t_.join();
+  }
+  lg3_watchdog(const lg3_watchdog &) = delete;
+  lg3_watchdog &operator=(const lg3_watchdog &) = delete;
+
+private:
+  std::mutex m_;
+  std::condition_variable cv_;
+  bool done_ = false;
+  std::thread t_;
+};
+
+// lock_test_hooks::in_table_move (a plain function, hence a global): it throws once at the armed
+// point, 0 before the table's rekey and 1 after it (-1: none).
+std::atomic<int> g_lg3_move_throw_at{-1};
+void lg3_throw_in_table_move(int pid, bool rekeyed) {
+  int armed = rekeyed ? 1 : 0;
+  if (g_lg3_move_throw_at.compare_exchange_strong(armed, -1))
+    throw std::runtime_error("injected into lock_table::move of pid " + std::to_string(pid));
+}
+
+// A set of 2 groups at threads 0: H holds "lg3.t" (a section that lasts until the test lets it
+// end) and pool.move takes it from its group A to B, so A's moved-to map sends the pid to B. Then
+// pool.move(H, A) with the table's move throwing, before its rekey or after it (`after`). The
+// rekey refuses the move, so its post undoes the moved-to entry and the arriving row, and the
+// detach puts H back: pool.move returns false (no throw), refused at B; H, its record and its hold
+// are B's, A has no row of it, check() and check_quiescent() hold. A stale entry in B's map would
+// send the pid back to A, whose map sends it to B: so the next pool.move of H must return (under
+// a hang guard), applied at B (B forwarded nothing) and taken; H ends its section at A, and the
+// table ends empty.
+void lg3_rekey_throws(bool after) {
+  lg3_app w(0, false, false);
+  w.tree("lg3.t.go").value(std::string("0"));
+  std::unique_ptr<cvc::spawn_set> set = lg3_set(w.app, after ? "lg03ta" : "lg03tb", 2);
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  const auto until = [&](const std::function<bool()> &done) {
+    const auto t0 = steady::now();
+    while (!done() && seconds_since(t0) < kLg3Ceiling)
+      w.pool.pump_all(gs, pump_budget{20, kLgInf}, steady::time_point::max());
+    return done();
+  };
+  execute_options o;
+  o.max_time = 300.0;
+  const int h = set->spawn("(begin (with-lock \"lg3.t\" (while (!= (state-get \"lg3.t.go\") "
+                           "\"1\") nil)) \"h done\")",
+                           o, nil_value());
+  const auto held_in = [&](int at) {
+    const auto i = gs[at]->sched().get_process_info(h);
+    return i && i->locks_held == 1;
+  };
+  ASSERT_TRUE(until([&] {
+    const int at = lg3_where(w, gs, h);
+    return at >= 0 && held_in(at);
+  })) << "H never held the key";
+  const int a = lg3_where(w, gs, h), b = 1 - a;
+  exec_group &ga = *gs[a], &gb = *gs[b];
+  const detail::home_id ha = ga.sched().locks()->id(), hb = gb.sched().locks()->id();
+  const auto first = w.mgr().table().rec_of({ha, h});
+  ASSERT_TRUE(first && first->holds.size() == 1u) << "H's record is not one hold at A's home";
+  const std::uint64_t hold = first->holds[0];
+  ASSERT_TRUE(w.pool.move(h, gb)) << "the first move was refused";
+  ASSERT_TRUE(until([&] { return held_in(b) && !ga.sched().published_info(h); }))
+      << "B never adopted H, or A kept its row";
+  ASSERT_TRUE(w.mgr().table().rec_of({hb, h}));
+
+  const detail::lock_test_hooks hooks{.in_table_move = lg3_throw_in_table_move};
+  test_hooks_scope scope(w.mgr(), hooks);
+  const std::uint64_t refused = gb.sched().move_counters().moves_refused;
+  g_lg3_move_throw_at = after ? 1 : 0;
+  std::optional<bool> moved;
+  std::string threw;
+  try {
+    moved = w.pool.move(h, ga);
+  } catch (const std::exception &e) {
+    threw = e.what();
+  }
+  EXPECT_EQ(g_lg3_move_throw_at.exchange(-1), -1) << "the injection point was not reached";
+  EXPECT_EQ(threw, "") << "pool.move threw";
+  EXPECT_EQ(moved, std::optional<bool>(false));
+  EXPECT_EQ(gb.sched().move_counters().moves_refused, refused + 1);
+  // Nothing of the move is left: H, its record and its hold at B, its source.
+  EXPECT_EQ(lg3_where(w, gs, h), b);
+  EXPECT_TRUE(held_in(b)) << "H is not in B's table holding the key";
+  const auto r = w.mgr().table().rec_of({hb, h});
+  EXPECT_TRUE(r) << "the record left the source";
+  if (r)
+    EXPECT_EQ(r->holds, std::vector<std::uint64_t>{hold});
+  EXPECT_FALSE(w.mgr().table().rec_of({ha, h})) << "the record is at the target";
+  const auto hv = w.mgr().table().hold_of(hold);
+  EXPECT_TRUE(hv);
+  if (hv)
+    EXPECT_TRUE(hv->pid == (detail::lock_pid{hb, h})) << "the hold names home " << hv->pid.home;
+  EXPECT_FALSE(ga.sched().published_info(h)) << "the target kept an arriving row of H";
+  EXPECT_EQ(lg3_checks(w, gs), "");
+
+  const std::uint64_t forwarded = gb.sched().move_counters().forwarded;
+  {
+    lg3_watchdog guard("LG-3 (R3a F3): the move after the refused one", kLg3Ceiling);
+    EXPECT_TRUE(w.pool.move(h, ga)) << "the next move was refused";
+  }
+  EXPECT_EQ(gb.sched().move_counters().forwarded, forwarded)
+      << "B's moved-to map still sent the pid on";
+  EXPECT_EQ(lg3_where(w, gs, h), a);
+  ASSERT_TRUE(until([&] { return held_in(a); })) << "A never adopted H";
+  EXPECT_TRUE(w.mgr().table().rec_of({ha, h}));
+  w.tree("lg3.t.go").value(std::string("1"));
+  ASSERT_TRUE(until([&] {
+    const auto i = ga.sched().get_process_info(h);
+    return i && is_finished(i->status);
+  })) << "H never ended";
+  EXPECT_EQ(lg3_outcome(ga.sched(), h), "h done");
+  EXPECT_EQ(lg3_checks(w, gs), "");
+  EXPECT_EQ(w.mgr().stats().holds, 0u);
+  EXPECT_EQ(w.mgr().stats().queued, 0u);
+  EXPECT_TRUE(w.mgr().table().empty()) << w.mgr().table().canonical();
+}
+
 } // namespace
 
 // LG-3 (td 8.11; S3.md 4; S3-Q8): moves of lock holders.
@@ -6369,3 +6512,10 @@ TEST(LocksGroups, LG03_MovesOfHolders) {
     lg3_destroyed(true);
   }
 }
+
+// LG-3, R3a F3: a holder's move whose rekey throws (lock_test_hooks::in_table_move) is refused,
+// and nothing of it is left: the source's moved-to entry and the target's arriving row undone, the
+// process, its record and its hold at the source, the oracle's checks clean, and the next move of
+// it returns (a hang guard) and is taken. The throw before the table's rekey, then after it.
+TEST(LocksGroups, LG03_ARekeyThatThrowsBeforeTheRekeyRefusesTheMove) { lg3_rekey_throws(false); }
+TEST(LocksGroups, LG03_ARekeyThatThrowsAfterTheRekeyRefusesTheMove) { lg3_rekey_throws(true); }

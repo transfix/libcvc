@@ -2945,6 +2945,74 @@ TEST(LockTable, S3cMoveCarriesTheCoalescingFlag) {
 
 namespace {
 
+/// lock_test_hooks::in_table_move (a plain function, hence a global): it throws once at the armed
+/// point, 0 before the rekey and 1 after it (-1: none).
+int g_table_move_throw_at = -1;
+void throw_in_table_move(int pid, bool rekeyed) {
+  if (g_table_move_throw_at != (rekeyed ? 1 : 0))
+    return;
+  g_table_move_throw_at = -1;
+  throw std::runtime_error("injected into lock_table::move of pid " + std::to_string(pid));
+}
+
+} // namespace
+
+TEST(LockTable, S3cAMoveThatThrowsChangesNothing) {
+  // R3a F3: lock_table::move gives the strong guarantee. A throw before the rekey (begin_op's
+  // allocations or the insert's) or after it, its hint made (relevel_all's allocations, 4.16's
+  // self check, end_op's check()), leaves the record and its holds at (H0, 7), the caller's notes,
+  // the counters and the coalescing flag as they were, so the post can refuse the move (protocol
+  // 9.1). The move then goes through as if nothing had happened: one hint to the priority target.
+  for (const bool coalesce : {false, true})
+    for (const int at : {0, 1}) {
+      SCOPED_TRACE(std::string(coalesce ? "coalescing, " : "") +
+                   (at == 0 ? "before the rekey" : "after the rekey"));
+      homes_table w({false, true}, coalesce);
+      const detail::lock_pid p = w.pid(0, 7), p2 = w.pid(1, 7), q = w.pid(1, 8);
+      const std::uint64_t ha = w.acquire(p, X, {"a"});
+      const std::uint64_t hb = w.acquire(p, S, {"b"});
+      detail::lock_notes n;
+      w.wait(q, X, {"a"}, -3, n); // a waiter on the priority home: (H0, 7) inherits -3
+      ASSERT_EQ(w.t.rec_of(p)->inh, -3);
+      const std::string before = w.t.canonical();
+      const lock_stats st0 = w.t.stats();
+      detail::lock_test_hooks hooks;
+      hooks.in_table_move = throw_in_table_move;
+      n.clear();
+      n.push_back(detail::lock_note{w.ids[0], nullptr, {detail::lock_post::kind::wake, 99, 1}});
+      g_table_move_throw_at = at;
+      EXPECT_THROW(w.t.move(p, w.ids[1], n, &hooks), std::runtime_error);
+      EXPECT_EQ(g_table_move_throw_at, -1) << "the injection point was not reached";
+      g_table_move_throw_at = -1;
+      EXPECT_EQ(w.t.canonical(), before);
+      ASSERT_EQ(n.size(), 1u) << "the move's notes were left in the caller's";
+      EXPECT_EQ(n[0].post.pid, 99);
+      const lock_stats st1 = w.t.stats();
+      EXPECT_EQ(st1.relevels, st0.relevels);
+      EXPECT_EQ(st1.relevels_coalesced, st0.relevels_coalesced);
+      EXPECT_TRUE(w.t.rec_of(p).has_value());
+      EXPECT_FALSE(w.t.rec_of(p2).has_value());
+      EXPECT_EQ(w.t.hold_of(ha)->pid, p);
+      EXPECT_EQ(w.t.hold_of(hb)->pid, p);
+      EXPECT_NO_THROW(w.t.check());
+      n.clear();
+      ASSERT_TRUE(w.t.move(p, w.ids[1], n, &hooks)); // nothing armed
+      EXPECT_EQ(relevels_of(n), (std::vector<std::pair<detail::home_id, int>>{{w.ids[1], 7}}))
+          << "the hint was coalesced: the failed move left the record's flag set";
+      EXPECT_EQ(w.t.stats().relevels, st0.relevels + 1);
+      const auto rec = w.t.rec_of(p2);
+      ASSERT_TRUE(rec.has_value());
+      EXPECT_EQ(rec->holds, (std::vector<std::uint64_t>{ha, hb}));
+      EXPECT_EQ(rec->inh, -3);
+      w.t.check();
+      w.t.end(q, false, n);
+      w.t.end(p2, false, n);
+      EXPECT_TRUE(w.t.empty());
+    }
+}
+
+namespace {
+
 /// A scheduler side of a given policy (sched_side's are round-robin).
 struct policy_side {
   fake_ops ops;
