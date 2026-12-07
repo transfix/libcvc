@@ -86,11 +86,13 @@ public:
 };
 
 // The Robust Cocone and Tight Cocone fields have tight_cocone_params' names and defaults (the
-// legacy Parameters' and constants); the segmentation fields' defaults are VolumeRover2's
-// dialog's (1.2 and 10), since the legacy Parameters' merge ratio of 0.3 * 0.3, squared again,
-// merged no segments. Angles are in radians. A param_table (cvc/geometry/super_secondary_params.h)
-// gives the state keys, the `cvc supersecondary` flags, the DSL dict super-secondary.compute takes
-// and pycvc's keywords.
+// legacy Parameters' and constants). The segmentation fields' defaults, a merge ratio of 1.2 and
+// 10 segments, are VolumeRover2's SuperSecondary Structures dialog's
+// (src/VolumeRover2/SuperSecondaryStructuresDialog.cpp:55-56), by Joe's decision of 2026-12-07:
+// the legacy Parameters' merge ratio of 0.3 * 0.3, squared again, merged no segments, so the
+// library's own defaults are not used. Angles are in radians. A param_table
+// (cvc/geometry/super_secondary_params.h) gives the state keys, the `cvc supersecondary` flags,
+// the DSL dict super-secondary.compute takes and pycvc's keywords.
 struct super_secondary_params {
   // Robust Cocone, the pre-filter for noisy samples.
   bool robust = false;
