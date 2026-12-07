@@ -45,8 +45,10 @@ class app;
 namespace world {
 
 // generate_world's output version: it changes exactly when some spec's world changes
-// (WORLD_IDENTITY.md section 5, and section 11's changelog). A build makes one version.
-constexpr int generated_world_version = 1;
+// (WORLD_IDENTITY.md section 5, and section 11's changelog). A build makes one version. Version 2
+// (WI2) is the first that is the same bits on every platform: world_identity_golden_test holds a
+// list of specs' digests, and every CI lane checks them.
+constexpr int generated_world_version = 2;
 
 // A file the generator reads, by its content.
 struct world_input {

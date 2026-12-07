@@ -9,8 +9,13 @@
 // change. The lookup is a binary search over sorted, non-overlapping ranges.
 
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cvc/core/text.h>
+#include <locale>
+#include <sstream>
+#include <system_error>
 
 namespace cvc {
 namespace text {
@@ -249,6 +254,59 @@ std::string pad_to_width(std::string_view s, std::size_t cols, char fill) {
   if (w < cols)
     out.append(cols - w, fill);
   return out;
+}
+
+std::size_t read_number(std::string_view s, double &out) {
+  // The grammar is scanned here, so every platform accepts the same text; the digits are then
+  // converted by a correctly rounded reader that ignores the locale.
+  std::size_t i = 0;
+  const bool neg = i < s.size() && s[i] == '-';
+  if (i < s.size() && (s[i] == '-' || s[i] == '+'))
+    ++i;
+  const std::size_t first = i;
+  const auto digit = [&](std::size_t k) { return k < s.size() && s[k] >= '0' && s[k] <= '9'; };
+  std::size_t mantissa = 0;
+  while (digit(i))
+    ++i, ++mantissa;
+  if (i < s.size() && s[i] == '.') {
+    ++i;
+    while (digit(i))
+      ++i, ++mantissa;
+  }
+  if (mantissa == 0)
+    return 0;
+  if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+    std::size_t k = i + 1;
+    if (k < s.size() && (s[k] == '-' || s[k] == '+'))
+      ++k;
+    if (digit(k)) {
+      while (digit(k))
+        ++k;
+      i = k;
+    }
+  }
+  const std::string_view body = s.substr(first, i - first);
+  double v = 0.0;
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+  const std::from_chars_result r = std::from_chars(body.data(), body.data() + body.size(), v);
+  if (r.ec != std::errc() || r.ptr != body.data() + body.size())
+    return 0;
+#else
+  std::istringstream in{std::string(body)};
+  in.imbue(std::locale::classic());
+  if (!(in >> v) || in.peek() != std::char_traits<char>::eof() || !std::isfinite(v))
+    return 0;
+#endif
+  out = neg ? -v : v;
+  return i;
+}
+
+bool parse_number(std::string_view s, double &out) {
+  double v = 0.0;
+  if (s.empty() || read_number(s, v) != s.size())
+    return false;
+  out = v;
+  return true;
 }
 
 } // namespace text

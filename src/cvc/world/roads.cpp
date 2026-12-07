@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cvc/algo/det_math.h>
 #include <cvc/lsys/rng.h>
 #include <cvc/world/roads.h>
 #include <queue>
@@ -39,6 +40,8 @@
 
 namespace cvc {
 namespace world {
+
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
@@ -82,7 +85,7 @@ bool seg_seg(V2 p1, V2 p2, V2 p3, V2 p4, V2 &out, double &ta, double &tb) {
 // (perpendicular to the height gradient), weighted by local slope.
 V2 field_major(const road_params &p, const road_height_fn &h, double x, double y) {
   const double ga = p.grid_angle_deg * kPi / 180.0;
-  const V2 g{std::cos(ga), std::sin(ga)};
+  const V2 g{det::cos(ga), det::sin(ga)};
   V2 t = g;
   double w = 0.0;
   if (h) {
@@ -92,7 +95,7 @@ V2 field_major(const road_params &p, const road_height_fn &h, double x, double y
     const double gmag = std::sqrt(hx * hx + hy * hy);
     if (gmag > 1e-6) {
       t = V2{-hy / gmag, hx / gmag}; // contour = perpendicular to the gradient
-      const double slope_deg = std::atan(gmag) * 180.0 / kPi;
+      const double slope_deg = det::atan(gmag) * 180.0 / kPi;
       w = p.terrain_weight * std::min(1.0, slope_deg / std::max(1e-3, p.terrain_slope_ref_deg));
     }
   }
@@ -105,7 +108,7 @@ V2 field_major(const road_params &p, const road_height_fn &h, double x, double y
 V2 perp(V2 d) { return {-d.y, d.x}; }
 
 V2 rotate(V2 d, double rad) {
-  const double c = std::cos(rad), s = std::sin(rad);
+  const double c = det::cos(rad), s = det::sin(rad);
   return {d.x * c - d.y * s, d.x * s + d.y * c};
 }
 
@@ -116,10 +119,17 @@ struct Cand {
   V2 dir{1, 0};  // unit growth direction
   double length = 0;
   road_class kind = road_class::local;
-  double run = 0; // how far the road has run since it last branched
+  double run = 0;        // how far the road has run since it last branched
+  std::uint64_t seq = 0; // the order it was pushed in: breaks a tie in t
 };
+// A min-heap on t, then on the push order. Ties in t come on every run (a centre's four arms at
+// t = 0, a node's two branches), and a heap pops ties in an order its standard library chooses
+// (libstdc++ and MSVC one way, libc++ another), so without the total order the network depended on
+// the platform (WORLD_IDENTITY.md section 4.2).
 struct CandCmp {
-  bool operator()(const Cand &a, const Cand &b) const { return a.t > b.t; } // min-heap on t
+  bool operator()(const Cand &a, const Cand &b) const {
+    return a.t > b.t || (a.t == b.t && a.seq > b.seq);
+  }
 };
 
 // A uniform-grid spatial index of item ids (segment or node indices) over the square
@@ -533,6 +543,11 @@ road_network generate_roads(const road_params &p, const road_height_fn &height,
   };
 
   std::priority_queue<Cand, std::vector<Cand>, CandCmp> Q;
+  std::uint64_t pushed = 0;
+  auto push = [&](Cand c) {
+    c.seq = pushed++;
+    Q.push(c);
+  };
   // Seed the two principal arterials through each centre (major + minor), each way. A centre on
   // the mask seeds nothing.
   for (const road_centre &rc : centres) {
@@ -542,7 +557,7 @@ road_network generate_roads(const road_params &p, const road_height_fn &height,
     const V2 mj = field_major(p, height, rc.x, rc.y);
     const V2 mn = perp(mj);
     for (V2 d : {mj, mj * -1.0, mn, mn * -1.0})
-      Q.push(Cand{0.0, center, d, p.segment_len, road_class::arterial});
+      push(Cand{0.0, center, d, p.segment_len, road_class::arterial});
   }
   const road_class branch_kind =
       p.collector_width > 0.0 ? road_class::collector : road_class::local;
@@ -602,14 +617,14 @@ road_network generate_roads(const road_params &p, const road_height_fn &height,
         }
         if (near)
           continue; // keep blocks from collapsing together
-        Q.push(Cand{c.t + 2.0 + core_t, b, d, p.segment_len, child});
+        push(Cand{c.t + 2.0 + core_t, b, d, p.segment_len, child});
         branched = true;
       }
     }
     // Continue straight, the field re-sampled so the road follows the terrain. A local street
     // stops where the district fades out (local_min_urbanity).
     if (c.kind != road_class::local || u >= p.local_min_urbanity)
-      Q.push(Cand{c.t + 1.0 + core_t, b, along, p.segment_len, c.kind, branched ? 0.0 : run});
+      push(Cand{c.t + 1.0 + core_t, b, along, p.segment_len, c.kind, branched ? 0.0 : run});
   }
   return net;
 }
@@ -633,7 +648,7 @@ std::size_t prune_roads(road_network &net, double min_stub) {
   };
   auto seg_len = [&](int i) {
     const road_segment &s = net.segments[i];
-    return std::hypot(net.nodes[s.b].x - net.nodes[s.a].x, net.nodes[s.b].y - net.nodes[s.a].y);
+    return det::hypot(net.nodes[s.b].x - net.nodes[s.a].x, net.nodes[s.b].y - net.nodes[s.a].y);
   };
   std::size_t removed = 0;
   bool changed = min_stub > 0.0;
