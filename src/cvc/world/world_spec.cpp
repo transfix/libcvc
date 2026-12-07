@@ -759,8 +759,7 @@ generated_world generate_world(cvc::app &app, const world_spec &s,
     // A library this build cannot read (no model loader, or no buildings in it) would make the
     // procedural city instead: another world under the same spec.
     if (library->empty())
-      bad("input 'building_library' at '" + it->second +
-          "' has no buildings this build can read");
+      bad("input 'building_library' at '" + it->second + "' has no buildings this build can read");
   }
   {
     registry_slot &slot = app.slot<registry_slot>();
