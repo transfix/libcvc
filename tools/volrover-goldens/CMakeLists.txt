@@ -562,8 +562,9 @@ endif()
 #   - supersecondary_structures.cpp calls supersecondary_driver_report() (supersecondary_driver.cpp)
 #     after compute_smax(), so the driver can read the triangulation surfaceReconstruction() keeps
 #     in a local. The hook only reads.
-# The legacy build's -DHUGE=1000000 is left out, as for PocketTunnel: it breaks MSVC's own HUGE,
-# and it bounds only searches over squared radii and volumes, all far below it on these inputs.
+# The legacy build's -DHUGE=1000000 breaks MSVC's own HUGE, and glibc 2.27 and later define none,
+# so shim/secondary_huge.h sets it to 1000000 after math.h, as for SecondaryStructures. It starts
+# only searches over squared radii and volumes, all far below it on these inputs.
 # shim/cvcraw_geometry/cvcgeom.h stands in for the legacy cvcgeom_t, and shim/VolMagick/VolMagick.h
 # declares the Volume the header names.
 if(EXISTS "${VOLROVER_DIR}/src/SuperSecondaryStructures/supersecondary_structures.cpp")
@@ -615,6 +616,11 @@ if(EXISTS "${VOLROVER_DIR}/src/SuperSecondaryStructures/supersecondary_structure
     target_include_directories(supersecondary_legacy PRIVATE ${Boost_INCLUDE_DIRS})
     set_target_properties(supersecondary_legacy PROPERTIES CXX_STANDARD 17)
     target_compile_definitions(supersecondary_legacy PRIVATE _USE_MATH_DEFINES)
+    if(MSVC)
+      target_compile_options(supersecondary_legacy PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/shim/secondary_huge.h")
+    else()
+      target_compile_options(supersecondary_legacy PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/shim/secondary_huge.h")
+    endif()
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       target_compile_options(supersecondary_legacy PRIVATE -frounding-math)
     endif()
