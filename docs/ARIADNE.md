@@ -8154,13 +8154,14 @@ opening.trusted.<i>.publisher, .key, .asks, .name   the publishers the user alwa
   when `ask` is on and the user has not let this URI open yet. The Runtime draws the sheet over
   every window: the document's own words, where it comes from, who published it, who asked to
   open it, what it asks for in words, its size; *Allow*, *Open without them* (everything optional),
-  *Cancel* (the entry goes, nothing of it ran) and, signed, *Always trust this publisher*. The
-  answers are kept with SH9's (`ariadne.grants.<id>.allowed`, `denied`, `consent`), and the entry
-  opens with them. A trusted publisher's document asking no more than it was trusted with opens
-  without the sheet.
+  *Cancel* (the entry goes, nothing of it ran) and, when it is signed and `opening:` has a `bind:`
+  to keep the trusted rows in, *Always trust this publisher*. The answers are kept with SH9's
+  (`ariadne.grants.<id>.allowed`, `denied`, `consent`), and the entry opens with them. A trusted
+  publisher's document asking no more than it was trusted with opens without the sheet.
 - **The badge**: where it comes from and how far it is trusted (`127.0.0.1, pinned, signed by
-  alice, opened from Feed`), in the entry's `badge`, after each of its windows' titles and as the
-  first line of its application menu.
+  alice, opened from Feed`), in the entry's `badge`, after each of its windows' titles, and in its
+  application menu as an item that runs nothing, among the commands at the end: before
+  *Permissions...*, after *Show in the main view* or *Show in a window* when that is offered.
 - A catalog (`local`) document never shows a sheet or a badge, and a slot without `opening:` opens
   every document at once, as before.
 

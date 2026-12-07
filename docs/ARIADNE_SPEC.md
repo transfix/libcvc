@@ -260,6 +260,51 @@ text. The guide's §6 explains each with examples.
 - The mount's own keys (`as`, `name`, `args`, `functions`, `link`, `channels`) are evaluated in
   the scope it stands in. Its `args:` are substituted into the fragment before it is parsed, as an
   `include:`'s are.
+- `name:`, a state key or a read-lane expression worked out each frame, names the module as an
+  application (the guide's §5.25) when it gives text that is not empty. Otherwise the fragment's
+  `meta.name` names it, or else its mount id.
+- `argv:` is the module's command line, which the fragment's own `args:` block parses (§8.1,
+  `args:`).
+- `repeat:` mounts the fragment once per instance, each in a scope of its own (§7.2, and §10.2's
+  `repeat:`).
+- `grants:` and `deny:` say what the module is granted (*Grants*, below).
+- `view:` says where the module's scene (§9) is drawn: `window`, its own scene window (the
+  default), or `main`, the main view. With `main`, the first frame the module is drawn makes it
+  the document's front application (§8.4, `front:`). That needs the document's `front:` key, and a
+  scene of the module's that this host draws; without either, the reader warns and the scene stays
+  in its window. A `load:` under `repeat:`, or inside another mount, is never put in the main
+  view. Any other value warns and means `window`.
+- `in_background:` says whether the module's world keeps stepping while its scene is drawn
+  nowhere: `run` (the default) or `hold`. Held, the module's scene clock (§9.10), and with it its
+  world, holds while no view drew its scene in the last frame (its scene window closed or
+  collapsed, and the module not in the main view), and runs again once a view draws it. Its
+  programs run either way. Any other value warns and means `run`.
+
+**Grants.** A `load:` site's `grants:` and `deny:` say what its module may reach beyond its scope,
+of what the module's `requires:` asks for (§11.9). A `mounts:` slot's are the most any of its
+entries may get (below).
+
+- Without `grants:`, the defaults are granted: `extend.tray` and `extend.settings`. `grants: []`,
+  or `grants:` with no value, grants nothing. Otherwise `grants:` is a list of grant tokens. An
+  item `{delegate.signals: [...]}`, `{net.origin: [...]}`, `{access.settings: [...]}` or
+  `{access.settings.read: [...]}` grants that token for only the signals, origins or shared
+  settings it lists, unless the list also holds the token bare.
+- `deny:`, a token or a list of them, takes those tokens away from what `grants:` grants, or from
+  the defaults.
+- An item that is not a grant token, a list on any other token, an origin that cannot be read, or
+  a `deny:` entry that is not a grant token warns and is ignored. A `grants:` that is neither a
+  list nor a map warns, and the defaults are granted.
+- What a document grants is bounded by what it holds itself: a module grants its own mounts only
+  the tokens it holds, only the signals it takes and only the origins it holds by `net.origin`, so
+  a grant never widens down the tree. The outermost document is not bounded. It grants `access.*`
+  and `request.*` tokens though it holds none of them itself, since it is the one that answers
+  them.
+- A mount holds a granted token only when its `requires:` asks for it, except the defaults, which
+  it holds whenever they are granted. `access.settings` grants `access.settings.read` too. A
+  `net.origin` entry that lists origins holds those of them that the grant covers.
+- A required grant token, or a required origin, that is not granted refuses as a missing required
+  entry does (§5.1): a `load:` module's refuses the document, and a `mounts:` entry's refuses that
+  entry. An optional one warns.
 
 **`functions:`** are `(defun …)` forms every program of the document can call. Imported
 functions come first, then the document's own. A document's own function replaces an imported
@@ -271,13 +316,68 @@ is loaded when it opens, as a `load:` fragment is, with its own version gate (§
 `requires:` check (§5.1). An entry that is refused is not mounted; the document goes on. A
 document has at most 256 mounts open, nested at most 32 deep.
 
+Each child of the slot's state key is an entry, which the document's programs write: its `uri`,
+the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `grants`, `catalog`,
+`background` and `view` (the guide's §6.8 lists them all). A key that a slot's field names with
+`bind:` is resolved in the slot's scope.
+
+- **`allow:`** is the URI prefixes that may be mounted: one, a list, or `{ bind: <key> }`, the
+  key's children's values, or else its own value, read each time an entry opens. Absent or empty,
+  any URI may be mounted. Otherwise an entry whose URI starts with none of them is refused before
+  any of its document is read. A local path, the entry's and each prefix's, is compared made
+  absolute against the directory of the slot's document and canonical, and a prefix that ends in
+  `/` matches only under that directory. Any other URI is compared as written.
+- **`catalog:`**, in the same three forms, lists the local files that are the document's
+  catalog, which run as `local` (*Principals*, below).
+- **`grants:`** and **`deny:`** are the most any entry is granted, as a `load:`'s are what its
+  module is granted (*Grants*, above). An entry's own `grants` (a child per token, or one value
+  split at spaces and commas) picks from them: of the tokens it names, only those the slot grants
+  are granted, and only those the slot asks for are asked. An entry whose `grants` change is closed
+  and opened again with them, its state kept and its `init:` not run again.
+- **`grants: { grant: [...], ask: [...] }`** grants its `grant:` list (the defaults when it is
+  absent) and puts the tokens in `ask:` to the user when an entry's `requires:` asks for them. A
+  reader asks the user and keeps the answers for the run, with the mount's. An entry that requires
+  an asked token is held, its `status` `asking`, before any of its programs runs, until the user
+  answers: allowed, it opens holding the token; denied, it is refused, naming it. An entry that
+  asks for one as optional opens without it, and is opened again holding it, its state kept, if
+  the user allows it later. A token both granted and asked is granted. Any key but `grant` and
+  `ask` warns. A slot with `opening:` asks on its sheet instead, for the entries it opens (below).
+  A `load:` site asks no one: there `ask:` warns, and its tokens are not granted.
+- **`in_background:`** says for each entry what a `load:`'s `in_background:` says for its module,
+  unless the entry's own `background` is `run` or `hold`: `run` (the default), `hold`, or
+  `{ bind: <key> }`, read each frame, where a key holding `hold`, `1` or `true` means `hold` and
+  anything else `run`. Any other value warns and means `run`.
+- **`processes:`** says whether an entry runs with an operating-system process of its own. `own:`,
+  a flag, is off by default; `max:`, 0 to 127 (16 by default), is the most such processes at once.
+  With `bind:`, each is read from that key's leaf of the same name each time an entry opens, and
+  the written field is only the default for a leaf that holds no such value. It applies to an
+  entry that runs sandboxed in a slot whose own document runs as `local`: what a sandboxed document
+  mounts runs where that document does.
+  - With `own` on, such an entry is held, its `status` `starting`, until its process has started
+    and answered. Nothing of its document runs before then, its `init:` included. Past `max`, the
+    entry is refused, naming the limit.
+  - A process that fails to start, or stops, stops the entry: its `status` is `stopped` and its
+    `error` the reason. An open entry's programs, windows and menus go, as at Quit, and its state
+    stays. The entry is never opened in the reader's own process instead. Nothing restarts it;
+    opening it again starts another process.
+  - A reader that cannot start such processes opens the entry in its own process, sandboxed as
+    any `file:` or `remote:` entry is, and adds *not isolated* to its badge.
+  - A malformed `processes:` warns. One that is not a map runs every entry in the reader's own
+    process; a field that cannot be read keeps its default.
+
+**Principals.** Each entry runs as a principal, from where its document came. It runs as `local`
+when its URI is a `cvc://` or `state://` one, or a local file that the slot's `catalog:` lists (a
+listed path that ends in `/` lists every file under it) or that the entry's own `catalog` marks;
+but in a slot whose document is itself sandboxed, such an entry runs as that document's principal.
+A link (`http://`, `https://`) always runs as `remote:`, and any other local file as `file:`. A
+`file:` or `remote:` entry runs sandboxed (§11.1). In a slot whose document is sandboxed, an entry
+whose URI that document may not read itself is refused before any of its document is read. An
+entry whose `catalog` changes while it is open is opened again, its state kept, when that changes
+its principal.
+
 A slot's `opening:` decides how an entry opens whose document runs sandboxed, as a `file:` or
-`remote:` principal (§11.1). It does nothing for an entry that runs as `local`, and a slot without
-it opens every entry as above. An entry runs as `local` when its URI is a `cvc://` or `state://`
-one, or a local file that the slot's `catalog:` lists (a listed path that ends in `/` lists every
-file under it) or that the entry's own `catalog` marks; but in a slot whose document is itself
-sandboxed, such an entry runs as that document's principal. A link (`http://`, `https://`) is
-always `remote:`, and any other local file is `file:`.
+`remote:` principal. It does nothing for an entry that runs as `local`, and a slot without it opens
+every entry as above.
 
 - **Its settings** are `open:`, `any` (the default) or `catalog`, and the flags `ask:` and
   `refuse_unsigned:`, off by default. With `bind:`, a state key resolved in the slot's scope, each
@@ -4012,17 +4112,20 @@ Anything else is a `TypeError`. Sandbox-safe. **Guide:** §5.7.
 
 #### Applications
 
-**Registered:** `bind_mount_verbs` (`ariadne.cpp`); every runtime. **Lanes:** action, not
+**Registered:** `bind_mount_verbs` (`ariadne.cpp`); every runtime. A mounted document's
+`app-open` and `app-info` are `bind_open_verbs`' (`ariadne.cpp`) instead. **Lanes:** action, not
 `init:`.
 
-These act on the document's `mounts:` slots (§4.4) and its `front:` (§8.4). Called from a mounted
-document's program, every one but `app-request-view` is a `PermissionError`.
+These act on the document's `mounts:` slots (§4.4) and its `front:` (§8.4). The document's own
+programs have each verb as the first table says. A mounted document's programs have
+`app-request-view` as that table says, and `app-open` and `app-info` as the second table says;
+from them `app-close`, `app-view`, `app-focus` and `app-signal` are a `PermissionError`.
 
 | Verb | Arguments | Result | Errors | Needs |
 |---|---|---|---|---|
 | `app-open` | uri [as [args]] | the mount id | no `mounts:` slot (`RuntimeError`); `as` not an id (`ValueError`); `args` not a dict | sandbox-safe |
 | `app-close` | as | true when the entry existed | no slot | sandbox-safe |
-| `app-info` | uri | `{ok uri name description icons}`, `icons` a list of `{src size}`; `{ok: false, error}` when it cannot be read | | |
+| `app-info` | uri | `{ok uri name description icons}`, `icons` a list of `{src size}`; `{ok: false, error}` when it cannot be read | | sandbox-safe |
 | `app-request-view` | `"main"` or `"window"` | `"granted"`, `"asked"` or `"refused"` | | `request.main_view` for `"main"`, from a mount; sandbox-safe |
 | `app-view` | as, `"main"` or `"window"` | true | no `front:` key; `"main"` for an application with no scene, or on a host without `gl.scene` (`RuntimeError`) | sandbox-safe |
 | `app-focus` | as, `""` for none | true; the focus moves at the next drain | `as` not an id | |
@@ -4031,6 +4134,32 @@ document's program, every one but `app-request-view` is a `PermissionError`.
 - `app-request-view` from the document's own program is `"granted"` and does nothing; `"window"`
   is always `"granted"`.
 - `app-info` of an `http(s)` URI gives `ok: false`.
+
+From a mounted document's program, `app-open` and `app-info` ask the shell: the nearest document
+around the mount that has a `mounts:` slot. Both are async (§11.1) and need `request.open`, which
+a mount holds only while there is such a document (§11.9); without it each is a
+`PermissionError`.
+
+| Verb | Arguments | Result | Needs |
+|---|---|---|---|
+| `app-open` (async) | uri [opts] | `{opened kind error}` | `request.open`; sandbox-safe |
+| `app-info` (async) | uri | `{ok kind name description icons origin pinned publisher signature size error}` | `request.open`; sandbox-safe |
+
+- `kind` is `ari`, `aria` or `other`: a link's media type, then its extension; a local document's
+  extension.
+- `app-open` writes an entry in the first `mounts:` slot of that document, with `requested_by`,
+  the requesting application's name, and `from`, the text of `opts`'s `"from"`. When the slot
+  already has an entry for the same URI, it writes none, and `opened` is still true. The entry
+  then opens through that slot's `allow:`, `opening:` and sheet (§4.4). Nothing opens for `other`,
+  or on an error.
+- `app-open` is taken only within a second of the requesting application's own input (a click, a
+  key, or a link in its window), counted to the call. Otherwise its result has `opened` false and
+  an `error` saying it was dropped.
+- `app-info` reads the document's `meta:` without running any of it; a link's is read once it is
+  fetched.
+- A URI that is not a link must be one the requesting application may read itself, and a
+  relative one resolves against its own document. Any other, and any failure, is reported in
+  `error`, not raised.
 
 **Guide:** §6.8, §5.31.
 
@@ -4421,8 +4550,9 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   `delegate.pointer`, `delegate.signals`, `extend.menubar`, `extend.context_menu`,
   `extend.settings`, `extend.tray`, `access.settings`, `access.settings.read`,
   `request.main_view`, `request.open`, `net.origin`. A mount holds a token when it asked for it
-  and its slot granted it. The outermost document holds every `delegate.*` and `extend.*` token
-  and `net.origin`, and no `access.*` or `request.*` token.
+  and its slot granted it (§4.4, *Grants*); `request.open` holds only while a document around the
+  mount has a `mounts:` slot to open a document in. The outermost document holds every
+  `delegate.*` and `extend.*` token and `net.origin`, and no `access.*` or `request.*` token.
 - **A capability token**, a fact about the host: `gl.scene`, `gl.scene.shaders`, `scene.physics`,
   `gl.ui.shaders`, `gl.shaders`, `gl.view`, `ui.windows`, `ui.menubar`, `ui.color`,
   `ui.group_click`, `ui.fullscreen`, `ui.maximize`, `ui.context_menu`, `input.mouse`,
@@ -4462,3 +4592,6 @@ These are normative only through the schema, for now; the guide describes them.
 - The direction a directional light's azimuth measures from (the guide's §5.4 and the code
   disagree on it).
 - How a `kinematic` body moves between the poses it is given.
+- Where the programs of a `mounts:` entry with a process of its own (§4.4, `processes:`) run, and
+  what confines that process. libcvc 4.0.12 starts the process, watches it, and keeps a copy of the
+  entry's state in it (the guide's §6.8).
