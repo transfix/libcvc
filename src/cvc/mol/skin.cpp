@@ -47,13 +47,21 @@ std::string join(const std::vector<std::string> &v, const char *sep) {
   return out;
 }
 
+// A coordinate as TexMol's float held it, widened back to the point's double. Through a volatile:
+// GCC 11.4 at -O3 (the Linux Release lane) dropped a plain static_cast<float> round trip on a
+// point's x and y but kept it on z, so the points weren't TexMol's.
+double as_float(double v) {
+  const volatile float f = static_cast<float>(v);
+  return f;
+}
+
 // An atom's centre as TexMol held it, in floats: its I point.
 f2d_point centre_of(const atom &a) {
   f2d_point p;
   p.interior = true;
-  p.x = static_cast<float>(a.x);
-  p.y = static_cast<float>(a.y);
-  p.z = static_cast<float>(a.z);
+  p.x = as_float(a.x);
+  p.y = as_float(a.y);
+  p.z = as_float(a.z);
   return p;
 }
 
@@ -629,9 +637,9 @@ struct populate_stepper::impl {
       if (!clash) {
         f2d_point s;
         s.interior = false;
-        s.x = static_cast<float>(mn[0] + (x + 0.5) * span[0]);
-        s.y = static_cast<float>(mn[1] + (y + 0.5) * span[1]);
-        s.z = static_cast<float>(mn[2] + (z + 0.5) * span[2]);
+        s.x = as_float(mn[0] + (x + 0.5) * span[0]);
+        s.y = as_float(mn[1] + (y + 0.5) * span[1]);
+        s.z = as_float(mn[2] + (z + 0.5) * span[2]);
         out.points.push_back(s);
         present[cell] = 1;
         skin.push_back(cell);
