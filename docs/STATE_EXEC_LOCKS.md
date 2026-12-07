@@ -1788,7 +1788,7 @@ Each case runs with the process queued, and granted but not yet resumed.
 |---|---|---|
 | LG-1 | the td GR-1 oracle with locks inside each group | each group equal to its solo run |
 | LG-2 | a cross-group grant under kill and timeout races, fork-join and continuous; a lock post racing the target group's destruction, 10^4 times (ASan, TSan); a grant to a waiter of a group in teardown, between its port's close and its kills | one outcome each; nothing lost; no use after free, no race: each post's `wake(g)` completes before the close or the post is dropped; that waiter's kill releases the grant, and the next waiter is granted |
-| LG-3 | `CVC_EXEC_FORCE_MOVE` on holders; a waiter's move | results unchanged; the move refused |
+| LG-3 | forced process moves (`force_process_move`, with `force_move` too) on holders; a waiter's move | results unchanged; the move refused |
 | LG-4 | a cross-group `set-priority`, same owner and other owner | applied at the next step boundary; `#f` |
 | LG-5 | group weights: 2 busy groups at 0 and 10 at threads 1; 4 at 0, 0, 10, 10 on 2 workers | `extra.share_ratio` within 20% of the CFS ratio |
 | LG-6 | deterministic mode, threads 4 | identical grant order across runs |

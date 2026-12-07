@@ -185,7 +185,7 @@ A scenario whose gate could pass without judging anything has an entry in the ru
   recorded, not gated)`. `mt.groups`' speedup gates (`extra.of_ceiling`, `extra.speedup`) judge
   `shape=even` only: an uneven point's speedup is bounded by its heavy group (S2a). S3c's
   recorded points are n/a the same way: `mt.groups.move`'s process moves (`heap` above 0) and
-  `mt.isolated_spawn`'s uneven or forced points (`shape=uneven`, `force_move=on`).
+  `mt.isolated_spawn`'s uneven or forced points (`shape=uneven`, `force_process_move=on`).
 
 Each key of an entry is optional, and a `vacuous` bound may be a number instead of a param:
 `mt.groups.move`'s `extra.ns_per_move` needs `extra.moves` at least 1, else the point fails as
@@ -194,8 +194,8 @@ both pools). `mt.cross_group_msg`'s `extra.wake_p50_ns` judges `pattern=pingpong
 only (other points are n/a: one group, fan-out, broadcast, and several pairs, which at t=1 queue
 behind each other) and needs `extra.receipts` at least 1, else the point fails as vacuous.
 `mt.isolated_spawn`'s `extra.of_groups` judges `spawn=isolated` with `shape=even` and
-`force_move=off` only (`spawn=plain`, the CTest pin's twin, and S3c's uneven and forced points are
-n/a: recorded, not gated) and needs two bounds, else the point fails as vacuous:
+`force_process_move=off` only (`spawn=plain`, the CTest pin's twin, and S3c's uneven and forced
+points are n/a: recorded, not gated) and needs two bounds, else the point fails as vacuous:
 `extra.threads_seen` at least 2 (its children ran on fewer than two threads: no pool threads, or
 every child in one group, so there was no parallelism to compare) and `extra.child_ns` at least
 10^6 (its children did under 1 ms of work each on one thread, where the gate is stated for
@@ -259,9 +259,9 @@ as `state_exec_bench_gates` (`src/cvc/tests/state_exec_bench_gates.cmake`, a `cm
   threads 0 (t=1, every group pumped on the caller) and with a worker (t=2, the children on two
   threads), point by point (threaded execution's Stage 3b: a spawn entry adds no step to a child).
   An isolated point that failed its checks (a set that refused, or a child that fell back to the
-  parent's group) fails it. Since S3c the smoke sweep also takes `shape` and `force_move` (16
-  points), and each pair is matched within them, so with forced moves on isolated children must
-  still take plain spawn's steps (S3c's exit).
+  parent's group) fails it. Since S3c the smoke sweep also takes `shape` and `force_process_move`
+  (16 points), and each pair is matched within them, so with forced process moves on isolated
+  children must still take plain spawn's steps (S3c's exit).
 
 Every command must exit 0. The test is registered where the tool test is (a working Python 3),
 and only for Release and RelWithDebInfo: MSVC's Debug STL allocates for its iterator debugging,
@@ -1271,7 +1271,7 @@ the parent returns `k` times fib(`fib`), all `k` children ran in the groups the 
 every group's steps over the parent's run and its children's last steps. With no pool threads
 (`t=1`, or a build without threads) every group is pumped on the caller: no parallelism, and the
 point prints a `note:` line. The sanitizer jobs run its point at `t=4 k=8 fib=14 shape=even
-force_move=off`.
+force_process_move=off`.
 
 **Uneven children and forced moves** (threaded execution's Stage 3, S3c; S3-Q9's evidence for a
 rebalancer, recorded). Two keys, after `spawn`, both swept at full and smoke sizes:
@@ -1282,9 +1282,10 @@ rebalancer, recorded). Two keys, after `spawn`, both swept at full and smoke siz
   so `extra.of_groups` is the set against an even spread of the same work. Placement is by fewest
   live processes, so at `k=32`, `t=8` the heavy children land on two groups: the imbalance a
   rebalancer would fix;
-- `force_move` (implicit default `off`): `on` builds the app's pool with
-  `pool_options::force_move`, whose forced process moves (td 4.13) move ready children between the
-  set's groups, and whose group moves touch the one-thread run and the baseline too.
+- `force_process_move` (implicit default `off`): `on` builds the app's pool with
+  `pool_options::force_process_move` only, whose forced process moves (td 4.13) move ready
+  children between the set's groups. It makes no group move (`force_move` stays off), so the
+  one-thread run and the baseline are untouched.
 
 Either adds `forced_moves` (the pool's `pool_stats::forced_moves`), `process_moves` and
 `process_moves_refused` (the set's groups' `move_counters()`), `group_moves` (`pool_stats::moves`),
@@ -1690,13 +1691,13 @@ Stage 2a's.
   python3 $B gate s3c_move.jsonl --scenario mt.groups.move --where heap=0 \
       --metric extra.ns_per_move --max 5000
   python3 $B run --scenario mt.groups.locks.isolated --reps 5 --out s3c_locks.jsonl
-  python3 $B run --scenario mt.isolated_spawn --size shape=uneven --size force_move=off,on \
+  python3 $B run --scenario mt.isolated_spawn --size shape=uneven --size force_process_move=off,on \
       --reps 5 --out s3c_uneven.jsonl
   ```
 
 - **In CTest and CI**: `state_exec_bench_gates`' `mt.isolated_spawn` pin now pairs plain and
-  isolated with forced moves on too ("Gates in CTest"); the sanitizer legs keep
-  `mt.isolated_spawn`'s one point, pinned to `shape=even` and `force_move=off`.
+  isolated with forced process moves on too ("Gates in CTest"); the sanitizer legs keep
+  `mt.isolated_spawn`'s one point, pinned to `shape=even` and `force_process_move=off`.
 
 ### mt.pycvc_threads (pycvc)
 

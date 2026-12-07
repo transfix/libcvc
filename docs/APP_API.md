@@ -1273,10 +1273,12 @@ same results, and the first such spawn of each scheduler is logged.
 - The set reaps nothing: an ended child stays in its group's table, with its env, until the host
   reaps it between pumps (Ariadne's sweep and pycvc's batch do) or the set goes.
 - Moves (S3c): `pool.move(pid, g)` and `pool.post_move` move a movable child to another group `g`
-  of its set, never outside it. With `pool_options::force_move` (or `CVC_EXEC_FORCE_MOVE=1`, a test
-  aid) the pool moves them itself: every 10th pump of a group of a set of two or more groups, its
-  movable ready children go on to the next group of the set, round robin
-  (`pool_stats::forced_moves`). Results and step counts do not change.
+  of its set, never outside it. With `pool_options::force_process_move` (or
+  `CVC_EXEC_FORCE_PROCESS_MOVE=1`, a test aid) the pool moves them itself: every 10th pump of a
+  group of a set of two or more groups, its movable ready children go on to the next group of the
+  set, round robin (`pool_stats::forced_moves`). Results and step counts do not change.
+  `pool_options::force_move` (`CVC_EXEC_FORCE_MOVE=1`) is apart: it gives each pump to another
+  thread and moves no process.
 - `~spawn_set()`, on the host thread, outside a pump of its groups: closes the set (a spawn then
   raises `RuntimeError`), waits for the placements in flight, unregisters it, stops driving its
   groups, and destroys them, each killing and reaping its children. It kills nothing of the owner

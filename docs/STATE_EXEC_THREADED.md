@@ -20,8 +20,8 @@ naming functions; S3d, Ariadne's parallel actions, is on master (#1671); S3b, is
 pycvc's spawn sets), is built in `perf/threaded-s3b`, and 4.2's spawn-group row, 4.5's
 `kill_owner`, 4.12's spawn sets and 4.15's `spawn-isolated` describe it as built; S3c, moves
 between groups (`pool.move`, `post_move`, forced process moves and lock holders' moves), is built
-in `perf/threaded-s3c`, and 4.12's `exec_pool::move`, 4.13's `CVC_EXEC_FORCE_MOVE`, 4.15's moves
-and 4.19's Stage 3 describe it as built. Stages 4 and M are not.
+in `perf/threaded-s3c`, and 4.12's `exec_pool::move`, 4.13's `CVC_EXEC_FORCE_PROCESS_MOVE`,
+4.15's moves and 4.19's Stage 3 describe it as built. Stages 4 and M are not.
 Tracked in the
 `state-exec-perf` workstream, as its third track. The first two are the benchmark suite
 (transfix/libcvc#834) and the single-thread optimizations (branches `perf/sched`, `perf/async` and
@@ -2526,6 +2526,8 @@ struct pool_options {
   double pump_seconds = 2e-3;
   bool priority_weights = false;            // declared off; S2c builds the weights
   bool force_move = false;                  // as CVC_EXEC_FORCE_MOVE=1, for this pool, both modes
+  // Stage 3 (S3c): forced process moves, as CVC_EXEC_FORCE_PROCESS_MOVE=1 (4.13)
+  bool force_process_move = false;
 };
 struct pool_stats { std::uint64_t pumps, helper_wakes, skipped, worker_pumps;
                     unsigned effective_threads; std::uint64_t short_changed;
@@ -2578,8 +2580,9 @@ class exec_pool {
 Stage 2's `pool_options` add `pump_steps` and `pump_seconds` (20000 steps, 2 ms: one continuous
 pump's budget), `priority_weights` (false; 4.4) and `force_move`; this text first called the
 budget `slice_steps` and `slice_seconds`, which name Stage S's runs now (S2.md section 0, row 4;
-S2-Q17). The pool owns no group: a group's owner destroys it before the pool goes (4.17). A group
-whose lock home attached to a single-mode manager is marked caller-only
+S2-Q17). S3c adds `force_process_move`, the forced process moves, apart from `force_move`'s group
+moves (4.13). The pool owns no group: a group's owner destroys it before the pool goes (4.17). A
+group whose lock home attached to a single-mode manager is marked caller-only
 (`group_pool_link::caller_only`), and every pool pumps it on the caller of `pump_all` only, as a
 host-affinity group, logging it once per pool (a debug build asserts when a pool with workers is
 given one), so a pool built directly, or one app's pool pumping another app's groups, never steps
@@ -3492,29 +3495,34 @@ never placed on a spawn group automatically (D's `auto_spawn` is not taken; Q4).
   lock mode's `auto` alike, so a whole suite runs threaded unchanged (AR-1). Read once per
   process. It does not override a host's `pool_options` (`ExecPool(threads=0)` stays 0).
 - `CVC_EXEC_DETERMINISTIC=1`: deterministic mode (4.4). Read when a pool is built.
-- `CVC_EXEC_FORCE_MOVE=1` (or `pool_options::force_move`, for one pool; either turns it on). Read
-  when a pool is built, so a test sets it for the pool it builds. It has two halves:
-  - Stage 2's group moves: every group is pumped by a different thread on each pump (4.4), a lone
-    isolated Ariadne document's included, fork-join or continuous (`pool_stats::moves`);
-  - Stage 3's process moves (built in S3c, S3c.1; S3-Q9): every 10th pump of a spawn group whose
-    set has two or more groups (`exec_group::options::spawn_peers`), on any thread and in every
-    mode, threads 0 and deterministic mode included, the thread that pumped it posts the group,
-    right after that pump, a `move` control for pid -1 to its next peer, round robin over its
-    peers in creation order, itself skipped, with the walk's cap at 1 << 16 nodes
-    (`move_order::max_nodes`). At the group's next drain each ready process with a `rebind` is
-    tried, in pid order (`apply_move`, 4.15): it moves on, or a check refuses it and it stays,
-    counted in `moves_refused`. Each control the group took counts in
-    `pool_stats::forced_moves` (`force_process_move` in `exec_pool.cpp`, from `pump_entry` and
-    `pump_attached`); the processes moved and refused count in each group's `move_counters()`. A
-    set of one group, and a group of no set, make none (MV-2), so the half does nothing without a
-    spawn set. A post the group refuses (it is being torn down) or that throws is dropped: losing a
-    forced move changes no result.
+- The forced moves, two knobs, each read when a pool is built (so a test sets it for the pool it
+  builds), and either runs without the other (Joe's decision of 2026-12-06, in place of S3-Q9's one
+  knob):
+  - `CVC_EXEC_FORCE_MOVE=1` (or `pool_options::force_move`, for one pool; either turns it on),
+    Stage 2's group moves: every group is pumped by a different thread on each pump (4.4), a lone
+    isolated Ariadne document's included, fork-join or continuous (`pool_stats::moves`). Processes
+    stay in their groups;
+  - `CVC_EXEC_FORCE_PROCESS_MOVE=1` (or `pool_options::force_process_move`), Stage 3's process
+    moves (built in S3c, S3c.1; S3-Q9): every 10th pump of a spawn group whose set has two or more
+    groups (`exec_group::options::spawn_peers`), on any thread and in every mode, threads 0 and
+    deterministic mode included, the thread that pumped it posts the group, right after that pump,
+    a `move` control for pid -1 to its next peer, round robin over its peers in creation order,
+    itself skipped, with the walk's cap at 1 << 16 nodes (`move_order::max_nodes`). At the group's
+    next drain each ready process with a `rebind` is tried, in pid order (`apply_move`, 4.15): it
+    moves on, or a check refuses it and it stays, counted in `moves_refused`. Each control the
+    group took counts in `pool_stats::forced_moves` (`force_process_move` in `exec_pool.cpp`, from
+    `pump_entry` and `pump_attached`); the processes moved and refused count in each group's
+    `move_counters()`. A set of one group, and a group of no set, make none (MV-2), so the knob does
+    nothing without a spawn set. A post the group refuses (it is being torn down) or that throws is
+    dropped: losing a forced move changes no result.
 
-  Forced moves leave every suite's results and step counts unchanged (S3c's exit, 7): a move adds
-  no step to the moved process and applies at the source's drain, between steps. The CTest legs
-  `*_force_move` run the groups, router and Ariadne runtime suites under it, the groups suite less
-  `Groups.GR09_SmallFramesWakeNoHelper`, which fails under the group half alone
-  ([`docs/TESTING.md`](TESTING.md)).
+  Forced process moves leave every suite's results and step counts unchanged (S3c's exit, 7): a
+  move adds no step to the moved process and applies at the source's drain, between steps. The
+  CTest legs `*_force_process_move` run the groups, router and Ariadne runtime suites whole under
+  the process knob alone, since the group knob defeats `inline_below`'s small-frame rule (4.4),
+  which GR-9 asserts ([`docs/TESTING.md`](TESTING.md)). S3c's own tests turn on both (IS-6, MV-2,
+  KO-4's forced half, ST-4, LG-3) or the process knob alone (`PoolMove.*`), and their oracles'
+  pools unset both variables.
 - `CVC_EXEC_VERIFY=1`: in Stage 1, the pump owner's check in the schedulers' public mutators in a
   release build (4.1; debug builds always check). Read as each scheduler is made. In Stage 3 the
   isolation walk of a movable child at its creation (S3a) and the verify pump hook's walks (S3b),
@@ -3752,10 +3760,10 @@ process and posts it to the target, which adopts it with its pid. What moves one
   with the verdict, on the thread that applies it (the source's drain), or with false from the
   source's destructor or on the posting thread (`post_control`'s moved-to forwarding to a closed
   target). False, `done` never called, for what `move` refuses before posting.
-- **Forced moves** (`CVC_EXEC_FORCE_MOVE`, `pool_options::force_move`; 4.13): every 10th pump of a
-  spawn group of a set of two or more, a `move` control for pid -1 to its next peer, round robin,
-  with the walk's cap at 2^16 nodes, counted in `pool_stats::forced_moves`. They never leave a
-  process's set, and a set of one makes none (MV-2).
+- **Forced moves** (`CVC_EXEC_FORCE_PROCESS_MOVE`, `pool_options::force_process_move`; 4.13): every
+  10th pump of a spawn group of a set of two or more, a `move` control for pid -1 to its next peer,
+  round robin, with the walk's cap at 2^16 nodes, counted in `pool_stats::forced_moves`. They never
+  leave a process's set, and a set of one makes none (MV-2).
 - No rebalancer is built, though this section named one (S3-Q9): spawn placement balances at birth,
   and a rebalancer waits for evidence (`mt.isolated_spawn` with `shape=uneven`, forced moves off
   and on, recorded: [`docs/STATE_EXEC_BENCH.md`](STATE_EXEC_BENCH.md)).
@@ -5348,8 +5356,8 @@ S2b.0-S2b.9, with S2b.0a's amendments).
   - `heap.cpp`: the isolation walk and re-tracking;
   - `ariadne.cpp`: `parallel_actions`.
 - **Tests:** IS-3 to IS-10, AR-5, AR-6, ST-4.
-- **Exit:** the Stage 3 gate; forced moves (`CVC_EXEC_FORCE_MOVE`) leave every suite's results
-  unchanged.
+- **Exit:** the Stage 3 gate; forced moves (`CVC_EXEC_FORCE_PROCESS_MOVE`) leave every suite's
+  results unchanged.
 - **Risk:** medium. The isolation walk must refuse whenever it is unsure. Parallel actions make
   write order within a frame nondeterministic (opt-in only).
 
@@ -5624,7 +5632,7 @@ its quick suite in CTest (`state_exec_router_model_test`) and its deep one in `l
 | IS-3 | `(spawn-isolated "fib" ... (list 1 2))` from a parent whose owner has an attached spawn set (S3b: `Groups.IS03_SpawnIsolated`) | runs in a spawn group on another thread than the test's (thread ids); `args` is a copy (the parent's later append and `set-nth` unseen); it reports by message; its ring row says terminated, with its name, owner and parent |
 | IS-4 | `spawn-isolated` with an argument holding a closure, nested in a list and in a dict (`Groups.IS04_AClosureInArgs`) | `RuntimeError` naming the closure and where it is nested; no child; no pid drawn; no directory entry; the set's groups spawned and refused nothing |
 | IS-5 | 32 isolated children of one owner, threads 8, a set of 8, all alive until the last is placed (`Groups.IS05_ThirtyTwoChildren`) | all 8 groups used; at most 4 children per group (counts); every child in a set group |
-| IS-6 | moving a ready isolated process every 10 pumps (`CVC_EXEC_FORCE_MOVE`; S3c: `Moves.IS06_ForcedMoves`, a set of 4 at threads 4, 0 and deterministic mode) | its results, step count, pid, inbox, signal handlers and budgets equal an unmoved run |
+| IS-6 | moving a ready isolated process every 10 pumps (`CVC_EXEC_FORCE_PROCESS_MOVE`; S3c: `Moves.IS06_ForcedMoves`, a set of 4 at threads 4, 0 and deterministic mode, with `force_process_move` and `force_move` both on) | its results, step count, pid, inbox, signal handlers and budgets equal an unmoved run |
 | IS-7 | a move of a parked process, one with a call in flight, one with a watch, one sharing an env (S3c: `Moves.IS07_RefusedMovesThroughThePool`, through `pool.move`, per drive and at threads 0; also one to a group outside its set) | refused (`move` returns false); the process is unaffected |
 | IS-8 | a movable `spawn-isolated` child (`spawn_flags{movable}`) moved between two set groups, each pumped by a thread of its own, through S3a's `move` control (`Moves.IS08_MovedCallsAreServedByTheTarget`, S3b) | its intrinsic calls, an async call (the per-call host form), `await` of a future made after the move, `with-lock`, `set-priority` and `get-priority` are served by the target group only (thread ids, the resolved scheduler, the kernel calls' owner; TSan) |
 | IS-9 | the isolation walk on a process holding a list another process also holds | refused |
@@ -5835,7 +5843,7 @@ GL-2 (8.2), the lock attach and the teardown's order; the LG cases stay L4's.
 |---|---|---|
 | LG-1 | the GR-1 oracle with `with-lock` sections inside each group | every group equal to its solo run |
 | LG-2 | a cross-group grant racing a kill and a timeout, fork-join and continuous (`CVC_EXEC_FUZZ`); a lock post racing the target group's destruction, 10^4 times (ASan, TSan); a grant to a waiter of a group in teardown, between its port's close and its kills | one outcome each (released by the kill, or adopted by the timeout); nothing lost or doubled; no use after free, no race: each post's `wake(g)` completes before the close or the post is dropped; that waiter's kill releases the grant, and the next waiter is granted |
-| LG-3 | `CVC_EXEC_FORCE_MOVE` on lock holders; a move of a lock waiter | results unchanged; the waiter's move refused |
+| LG-3 | forced process moves (`force_process_move`, with `force_move` too) on lock holders; a move of a lock waiter | results unchanged; the waiter's move refused |
 | LG-4 | `set-priority` on a pid in another group, same owner and another owner | posted and applied at the next step boundary; `#f` |
 | LG-5 | group weights under a priority policy: 2 busy groups at best priorities 0 and 10 at threads 1; 4 at 0, 0, 10, 10 on 2 workers | `extra.share_ratio` within 20% of the CFS ratio for each configuration (about 9.3 between a 0 and a 10 group) |
 | LG-6 | deterministic mode, threads 4, LG-1's programs twice | identical grant order |

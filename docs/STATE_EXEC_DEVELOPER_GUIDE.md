@@ -1478,10 +1478,11 @@ pool.post_move(pid, *kids.groups()[0],            // no wait, any thread
 - **`pool.post_move(pid, to, done)`** posts the same control and returns at once: true when the
   source took it, then `done` is called once with the verdict; false, `done` never called, for
   what `move` refuses before posting. Any thread, inside pool work too.
-- **Forced moves** (`pool_options::force_move` or `CVC_EXEC_FORCE_MOVE=1`, a test aid): every 10th
-  pump of a spawn group whose set has two or more groups moves its movable ready processes to the
-  next group of the set, round robin, counted in `pool_stats::forced_moves`. Results and step
-  counts do not change.
+- **Forced moves** (`pool_options::force_process_move` or `CVC_EXEC_FORCE_PROCESS_MOVE=1`, a test
+  aid): every 10th pump of a spawn group whose set has two or more groups moves its movable ready
+  processes to the next group of the set, round robin, counted in `pool_stats::forced_moves`.
+  Results and step counts do not change. It is apart from `force_move` (`CVC_EXEC_FORCE_MOVE=1`),
+  which gives each pump to another thread and moves no process; either runs without the other.
 - **Lock holders move** (since S3c): their lock records go with them, rekeyed to the target's lock
   home inside the post (STATE_EXEC_LOCKS.md 9.3). A process waiting for a lock does not move.
 
