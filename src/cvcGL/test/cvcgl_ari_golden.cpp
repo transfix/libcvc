@@ -1,7 +1,8 @@
 // Golden-image tests for the Ariadne ImGui/VTK backend (CVCGL-UI-DSL-ROADMAP.md §16.6, phase 1):
 // each .ari document in the golden directory is run through AriRuntime + ImGuiBackend exactly as a
 // host runs it, rendered offscreen with the overlay visible, and its frame is compared with the
-// PNG of the same name.
+// PNG of the same name. So is each shipped document kShipped names (the applications), from its
+// source, under the name given there.
 //
 //   cvcgl_ari_golden <golden dir> <output dir> [document name ...]
 //
@@ -134,6 +135,16 @@ const GoldenCase *findCase(const std::string &name) {
   return nullptr;
 }
 
+// The shipped documents with a golden of their own (the applications, src/cvc/ariadne/apps): each
+// is run from its source, under this name, and compared with <golden dir>/<name>.png as the golden
+// directory's documents are. arirov opens on its main window: the menus, the data browser and an
+// empty main view (VOLROVER-TEXMOL-APPS-ROADMAP.md §5.3).
+struct ShippedDocument {
+  const char *name;
+  const char *path; // under src/cvc/ariadne
+};
+const ShippedDocument kShipped[] = {{"arirov", "apps/arirov/main.ari"}};
+
 std::string glRenderer(cvc::gl::SceneRenderer &view) {
   auto *win = vtkOpenGLRenderWindow::SafeDownCast(view.renderWindow());
   if (!win)
@@ -265,8 +276,8 @@ void injectPointer(cvc::gl::ImGuiOverlay &ui, const GoldenCase *gc, int frame) {
 
 // False when the overlay cannot draw on this GL context at all (the caller stops: a skip).
 bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path &outDir,
-                 const fs::path &font, bool update) {
-  const std::string name = doc.stem().string();
+                 const fs::path &font, bool update, const std::string &as = std::string()) {
+  const std::string name = as.empty() ? doc.stem().string() : as;
   std::printf("== %s\n", name.c_str());
   const GoldenCase *gc = findCase(name);
   int frames = kMinFrames;
@@ -536,6 +547,20 @@ int main(int argc, char **argv) {
     if (!only.empty() && std::find(only.begin(), only.end(), doc.stem().string()) == only.end())
       continue;
     if (!runDocument(doc, goldenDir, outDir, font, update))
+      return skip("the ImGui overlay could not initialise its OpenGL backend on this context "
+                  "(e.g. VTK's EGL fallback with no X display)");
+  }
+  const fs::path ariadne =
+      fs::path(__FILE__).parent_path().parent_path().parent_path() / "cvc" / "ariadne";
+  for (const ShippedDocument &s : kShipped) {
+    if (!only.empty() && std::find(only.begin(), only.end(), s.name) == only.end())
+      continue;
+    check(!fs::exists(goldenDir / (std::string(s.name) + ".ari")),
+          std::string(s.name) + ": one document of that name, the shipped one");
+    if (!check(fs::exists(ariadne / s.path), std::string(s.name) + ": its document is there",
+               (ariadne / s.path).string()))
+      continue;
+    if (!runDocument(ariadne / s.path, goldenDir, outDir, font, update, s.name))
       return skip("the ImGui overlay could not initialise its OpenGL backend on this context "
                   "(e.g. VTK's EGL fallback with no X display)");
   }

@@ -861,7 +861,9 @@ void AppRuntime::ensure_intrinsics() {
         // [PATH]]) points the document's data.NAME at a request and starts it (the scene's nodes
         // bound to NAME follow when it is ready), (data-generate NAME GENERATOR [PARAMS]) points
         // it at a made dataset (PARAMS a JSON object; data.h), (data-reload NAME), (data-put NAME
-        // ITEM VALUE) (a data object as the dataset's output ITEM, its rev up), (data-status NAME),
+        // ITEM VALUE) (a data object as the dataset's output ITEM, its rev up), (data-new NAME) (a
+        // new, empty dataset in memory, for data-put to fill), (data-close NAME) (no longer the
+        // program's; its own dropped from the store), (data-status NAME),
         // (data-files NAME), (data-file NAME PATH) (its bytes, or nil), (data-save PATH FILE
         // [AS]) (what a state key's data channel holds, written beside the document or, in a
         // browser, downloaded: data_save) and (data-save-files NAME TARGET [EXPORTS]) (the whole
@@ -1035,6 +1037,26 @@ void AppRuntime::ensure_intrinsics() {
               } catch (const std::invalid_argument &e) {
                 throw se::dsl_error("ValueError", e.what());
               }
+            });
+        // (data-new NAME): data.NAME becomes a new, empty dataset held in memory, ready at once
+        // (DataStore::make), for a program to put outputs in (data-put): a tool's result as a
+        // dataset of its own. Returns the store path.
+        se::builtins::register_fn(
+            env, "data-new", [live, name, prefix](std::span<const se::value_t> a) -> se::value_t {
+              if (a.size() != 1)
+                throw se::dsl_error("TypeError", "data-new: expected NAME, got " +
+                                                     std::to_string(a.size()) + " args");
+              return se::value_t(live("data-new")->make(prefix, name(a, "data-new")));
+            });
+        // (data-close NAME): data.NAME is no longer one of the program's datasets; one it made
+        // (data-new) or a file the user picked (data-open) goes from the store too, with its
+        // outputs, when nothing else links it (DataStore::close). #f: NAME named none.
+        se::builtins::register_fn(
+            env, "data-close", [live, name, prefix](std::span<const se::value_t> a) -> se::value_t {
+              if (a.size() != 1)
+                throw se::dsl_error("TypeError", "data-close: expected NAME, got " +
+                                                     std::to_string(a.size()) + " args");
+              return se::value_t(live("data-close")->close(prefix, name(a, "data-close")));
             });
         se::builtins::register_fn(
             env, "data-save",

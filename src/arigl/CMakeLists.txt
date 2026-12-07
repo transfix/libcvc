@@ -379,6 +379,10 @@ if(EMSCRIPTEN)
   endif()
   set(_arigl_components "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components")
   file(GLOB_RECURSE _arigl_component_files CONFIGURE_DEPENDS "${_arigl_components}/*.ari")
+  # The applications beside them (cvc://apps/<app>/main.ari: arirov), with their icons.
+  set(_arigl_apps "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/apps")
+  file(GLOB_RECURSE _arigl_app_files CONFIGURE_DEPENDS "${_arigl_apps}/*.ari"
+       "${_arigl_apps}/*.png")
 
   # In the examples' browser gallery (examples/web), arigl is the gallery's Ariadne app: every
   # .ari demo there is arigl opened on its document (<gallery>/arigl/?doc=<name>), and its Demos
@@ -395,13 +399,15 @@ if(EMSCRIPTEN)
       # --preload-file with --embed-file, and the datasets are too big to embed in the module.
       "--preload-file=${_arigl_examples}/ariadne/documents@/ariadne/documents"
       "--preload-file=${_arigl_components}@/components"
+      "--preload-file=${_arigl_apps}@/apps"
       ${_arigl_wasm_link})
     if(EXISTS "${_arigl_examples}/data") # the FEM gallery's datasets
       target_link_options(arigl PRIVATE "--preload-file=${_arigl_examples}/data@/data")
     endif()
-    # Re-embed when a document or component changes.
+    # Re-embed when a document, a component or an application changes.
     file(GLOB_RECURSE _arigl_embedded CONFIGURE_DEPENDS
          "${_arigl_examples}/ariadne/documents/*.ari" "${_arigl_components}/*.ari")
+    list(APPEND _arigl_embedded ${_arigl_app_files})
     set_property(TARGET arigl APPEND PROPERTY LINK_DEPENDS ${_arigl_embedded})
     if(COMMAND cvcgl_wasm_app)
       cvcgl_wasm_app(arigl)
@@ -427,6 +433,7 @@ if(EMSCRIPTEN)
         "--preload-file=${_arigl_examples}/ariadne/documents@/ariadne/documents"
         "--preload-file=${_arigl_examples}/ariadne/terminal@/ariadne/terminal"
         "--preload-file=${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components@/components"
+        "--preload-file=${_arigl_apps}@/apps"
         -sJSPI
         -sALLOW_MEMORY_GROWTH=1
         -sMAXIMUM_MEMORY=4GB
@@ -446,15 +453,17 @@ if(EMSCRIPTEN)
     # arigl-web: the stock browser host (cvcpkg/recipes/arigl-web). It carries no documents of its
     # own: its page, web/arigl-web.{html,js,css} (the html shipped as index.html), runs the one
     # ?src= names, which arigl fetches with the files it imports into MEMFS at their URL paths
-    # (cvc/ariadne/web_document.h). Only the component library is built in, embedded where an
-    # install keeps it (<prefix>/share/libcvc/ariadne), so cvc://components/... resolves with no
-    # download.
+    # (cvc/ariadne/web_document.h). Only the component library and the applications built from it
+    # are built in, embedded where an install keeps them (<prefix>/share/libcvc/ariadne), so
+    # cvc://components/... and cvc://apps/... resolve with no download.
     target_link_options(arigl PRIVATE
       "--embed-file=${_arigl_components}@/usr/share/libcvc/ariadne/components"
+      "--embed-file=${_arigl_apps}@/usr/share/libcvc/ariadne/apps"
       ${_arigl_font_embed} ${_arigl_wasm_link})
     target_compile_definitions(arigl PRIVATE
                                CVC_ARIGL_COMPONENT_DIR="/usr/share/libcvc/ariadne")
-    set_property(TARGET arigl APPEND PROPERTY LINK_DEPENDS ${_arigl_component_files})
+    set_property(TARGET arigl APPEND PROPERTY LINK_DEPENDS ${_arigl_component_files}
+                                                         ${_arigl_app_files})
     if(COMMAND cvcgl_wasm_app)
       cvcgl_wasm_app(arigl)
     endif()
@@ -507,10 +516,12 @@ if(EMSCRIPTEN)
       endif()
       target_link_options(ariglx PRIVATE
         "--embed-file=${_arigl_components}@/usr/share/libcvc/ariadne/components"
+        "--embed-file=${_arigl_apps}@/usr/share/libcvc/ariadne/apps"
         ${_arigl_font_embed} ${_ariglx_wasm_link} -sINITIAL_MEMORY=67108864)
       target_compile_definitions(ariglx PRIVATE
                                  CVC_ARIGL_COMPONENT_DIR="/usr/share/libcvc/ariadne")
-      set_property(TARGET ariglx APPEND PROPERTY LINK_DEPENDS ${_arigl_component_files})
+      set_property(TARGET ariglx APPEND PROPERTY LINK_DEPENDS ${_arigl_component_files}
+                                                            ${_arigl_app_files})
       if(COMMAND cvcgl_wasm_app)
         cvcgl_wasm_app(ariglx)
       endif()

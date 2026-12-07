@@ -4101,6 +4101,8 @@ has stopped a call is a `RuntimeError`.
 | `data-open` | name file [as] | the dataset's path; `file` is a `file-dialog` or `file-pick` handle, or the dict they return; it is read in the background, its `uri` `picked:N/<name>`. A handle the app does not hold is a `ValueError`; a format off the sandbox's list, for a sandboxed caller, a `PermissionError` |
 | `data-reload` | name | the dataset's path, or `""` when `name` names none |
 | `data-put` | name item value | the dataset's path; `value` is a data object stored as `item` |
+| `data-new` | name | the dataset's path: a new, empty dataset held in memory, `ready` at once with `rev` 1, which nothing reloads |
+| `data-close` | name | `#t`, with `data.<name>` gone (and the store's node, for one `data-new` made or a picked file no other entry names); `#f` when `name` named none |
 | `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError` |
 | `data-save-files` | name target [exports] | where it wrote |
 | `data-status` | name | the dataset's status text, `""` when unknown |

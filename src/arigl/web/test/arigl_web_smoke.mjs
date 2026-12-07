@@ -1075,6 +1075,18 @@ console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(
     check: v => v.state === 'running' && v.warnings.length === 0 &&
                 v.out.some(l => /tight_cocone: [1-9]\d* triangles over [1-9]\d* points \(done: /.test(l)),
   });
+  // arirov (VOLROVER-TEXMOL-APPS-ROADMAP.md §5, AR1), the application built in: the page runs
+  // cvc://apps/arirov/main.ari from the module's own files (embedded where an install keeps them),
+  // with nothing fetched, and it must open with its menus, its data browser and its tool windows'
+  // components, its nodes realized, its optional python: block skipped, and no warning.
+  cases.push({
+    name: 'arirov, the application built in, runs from cvc://apps/ (AR1)',
+    url: `${ORIGIN}/apps/app/?src=cvc://apps/arirov/main.ari`,
+    check: v => v.state === 'running' && v.warnings.length === 0 && !v.warning,
+    report: v => [...v.warnings.map(w => 'warning: ' + w),
+                  ...(v.warning ? ['page warning: ' + v.warning] : []),
+                  ...(v.log || []).slice(-12).map(l => 'log: ' + l)],
+  });
   // The pocket_tunnel and secondary_structures components (T5b): the app makes PDB entry 1GRL's
   // surface (cvcGL's mesh generator on the PDB file /apps/mol/ preloads); both components run on it
   // a slice at a time on the single-threaded page and put their results back in the dataset, where

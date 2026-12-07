@@ -724,6 +724,55 @@ TEST(AriadneDataOpen, AReloadReadsTheFileAgainAndOneThatChangedSizeFails) {
       << sval(d.app, "ui.doc.data.v.error");
 }
 
+// (data-close NAME), arirov's File > Close: data.NAME goes. A picked file's dataset goes from the
+// store, its volume with it, once no other name links it (two names on one handle: the first
+// close keeps it for the second); one (data-new) made goes at once; one loaded from a URI stays in
+// the store, for whoever else shares it by its path.
+TEST(AriadneDataOpen, ClosingADatasetFreesWhatTheProgramOwns) {
+  DataDoc d("close");
+  if (!d.start())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const std::shared_ptr<DataStore> store = DataStore::of(d.app);
+  cvc::state &root = cvc::state::instance(d.app);
+  const auto closes = [&](const std::string &name) {
+    EXPECT_EQ(d.run("(state-set \"closed\" (if (data-close " + lit(name) + ") \"yes\" \"no\"))"),
+              "");
+    return sval(d.app, "ui.doc.closed");
+  };
+  const std::string path = d.volume_file("head.rawiv", 4, 3, 2);
+  const std::string h = picked_files(d.app).add(local_file_source(path));
+  EXPECT_EQ(d.run("(data-open \"vol\" " + lit(h) + ")"), "");
+  EXPECT_EQ(d.run("(data-open \"again\" " + lit(h) + ")"), "");
+  ASSERT_TRUE(store->wait("ui.doc.data.vol", 30.0));
+  const std::string picked = store->resolve("ui.doc.data.vol");
+  ASSERT_FALSE(picked.empty());
+  EXPECT_EQ(closes("vol"), "yes");
+  EXPECT_EQ(store->resolve("ui.doc.data.vol"), "");
+  EXPECT_TRUE(root.findDescendantShared(picked)) << "\"again\" still names it";
+  EXPECT_TRUE(volume_at(d.app, "ui.doc.data.again.volume"));
+  EXPECT_EQ(closes("again"), "yes");
+  EXPECT_FALSE(root.findDescendantShared(picked)) << "nothing names it: its volume goes";
+  EXPECT_EQ(closes("again"), "no");
+
+  EXPECT_EQ(d.run("(state-set \"made\" (data-new \"made\"))"), "");
+  const std::string made = sval(d.app, "ui.doc.made");
+  ASSERT_TRUE(root.findDescendantShared(made));
+  EXPECT_EQ(closes("made"), "yes");
+  EXPECT_FALSE(root.findDescendantShared(made));
+  EXPECT_NE(d.run("(data-put \"made\" \"volume\" (state-data-get \"x\"))"), "");
+
+  EXPECT_EQ(d.run("(data-load \"loaded\" " + lit(path) + ")"), "");
+  ASSERT_TRUE(store->wait("ui.doc.data.loaded", 30.0));
+  const std::string loaded = store->resolve("ui.doc.data.loaded");
+  EXPECT_EQ(closes("loaded"), "yes");
+  EXPECT_EQ(store->resolve("ui.doc.data.loaded"), "");
+  EXPECT_TRUE(root.findDescendantShared(loaded)) << "a URI's dataset stays in the store";
+  EXPECT_EQ(sval(d.app, loaded + ".status"), "ready");
+
+  EXPECT_NE(d.run("(data-close \"a.b\")"), "");
+  EXPECT_NE(d.run("(data-close)"), "");
+}
+
 TEST(AriadneDataOpen, MisuseIsAnErrorAndASandboxedCallerOpensOnlyListedFormats) {
   DataDoc d("misuse");
   if (!d.start())

@@ -2178,6 +2178,13 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ariadne/worlds
         DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/ariadne
         COMPONENT libcvc
         FILES_MATCHING PATTERN "*.ari")
+# The applications built from the components (cvc://apps/<app>/main.ari: arirov,
+# docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §5), each a directory with its documents and the
+# icons its meta.icons names.
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ariadne/apps
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/ariadne
+        COMPONENT libcvc
+        FILES_MATCHING PATTERN "*.ari" PATTERN "*.png")
 target_compile_definitions(
   cvc PRIVATE CVC_ARIADNE_DATA_DIR="${CMAKE_INSTALL_FULL_DATADIR}/libcvc/ariadne")
 # The .ari schema (docs/ARIADNE.md §14): compiled into the library (ari_schema_json(), what the

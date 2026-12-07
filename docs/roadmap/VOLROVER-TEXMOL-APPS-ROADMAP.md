@@ -1,11 +1,13 @@
 # VolumeRover and TexMol as Ariadne Applications — Roadmap (sketch)
 
-**Status:** 2026-12-02. Joe accepted every §9 recommendation, then moved PEDetection from "left
+**Status:** 2026-12-06. Joe accepted every §9 recommendation, then moved PEDetection from "left
 behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions, and all five
 have merged: PP1 (#1620), V1 (#1625), M0b (#1622), V0 (#1621) and CC1 (#1619). CC1 (§4.2, ARIADNE.md
 §6.5) came with §7.6's fixes, and lists PP1's `params/` as a collection, V1's `tight_cocone` in
 `mesh/` and V0's `volume_filters` in `volume/`. V11a has started, and Joe added per-case FUMPE data
-packages to it (§2.4).
+packages to it (§2.4). V11b, T5b, SDK-4 and SDK-7 have merged too. **AR1 part 1 is built**
+(§5.3): `cvc://apps/arirov/main.ari`, its data browser and every tool window master has; part 2
+gives mesh_lab and fe_lab a dataset source.
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -542,11 +544,11 @@ serves them later; moving them is not part of this plan.
 
 | VolumeRover2 | arirov | Status |
 |---|---|---|
-| File › Open, Save, Close | The data browser and `file_dialog` (§7.2), reading through the app's file handlers onto the state tree (§7.4) | Needs SDK-4 and §7.4 |
+| File › Open, Save, Close | The data browser and `file_dialog` (§7.2), reading through the app's file handlers onto the state tree (§7.4) | Built (AR1); Save asks for a name, not a place |
 | File › Save / Load Property Map | Save and load the app's settings subtree | New, small |
 | File › Save Image | "Save image..." in a view's right-click menu (#1533) | Built |
 | File › Options | `viewer_settings`; the shell's Settings once built | Built in part |
-| View › Select Current Volume | The data browser's current volume | Needs SDK-7 |
+| View › Select Current Volume | The data browser's current volume | Built (AR1) |
 | View › Show Volume Grid Rover | `volume/volume_grid` with its Probe, Segmentation and Contours tabs | Built (P8–P10) |
 | View › background colours, geometry view options, wire cube, clip to bounding box | `viewer_settings` (grid, axis, scene bounds), `mesh_tools` | Grid, axis and bounds built; the background colour, wire cube and clipping to the box are small additions |
 | Tools › the four filters | `volume/volume_filters` | Built (V0) |
@@ -566,7 +568,7 @@ serves them later; moving them is not part of this plan.
 | GenSeg (VolumeGridRover's segmentation) | `volume_grid`'s Segmentation tab, with paper mode | Built (P5, P6, P9) |
 | ET Reconstruction | — | Left behind (§2.3) |
 | Ray Traced Image, Sync Multi-Tile Server | — | Left behind (§2.3) |
-| Help › About | A window from the app's `meta:` | Small |
+| Help › About | A window from the app's `meta:` | Built (AR1) |
 
 **From volrover3** (cyconv's Appendix B): the grid, axis and bounding box; camera settings and
 rigs (`camera_controls`); SDF and isosurface (the `sdf` data generator, `mesh_tools`); procedural
@@ -583,6 +585,46 @@ settings as a state subtree.
   - the data browser, File › Open and the dev tools;
   - standalone in `arigl`, `ariglx` and arigl-web, with a golden of its main window and a scripted
     run of each tool.
+  *AR1 part 1, built* (ARIADNE.md §6.5, *Applications*):
+  - **Where.** `src/cvc/ariadne/apps/arirov/main.ari`, reached as `cvc://apps/arirov/main.ari`
+    (§9 item 2), with its icons (`meta.icons`) and `apps/INDEX.ari`; installed beside the
+    components and embedded in arigl-web and ariglx-web (`?src=cvc://apps/arirov/main.ari`).
+  - **The document.** The File, View, Tools, Segmentation and Meshing menus, and Help through
+    `contributes: menus:` (alone it is the app's own Help; mounted, it joins the shell's, SH9 and
+    SH19). The main view starts empty: it shows the current volume, raycast, and each shown
+    geometry (a node per dataset, `repeat:`), with the lab nodes.
+  - **The data.** Datasets are `data.d<k>` under the app's prefix. File > Open is `file_dialog:`
+    and `data-open`; Save asks for a name in a `message_box:` and writes through the app's encoders
+    (`data-save`); Close is the new `(data-close NAME)`, which frees a picked file's or a made
+    dataset's memory. A tool's result becomes a dataset of its own through the new
+    `(data-new NAME)` and `data-put`. A `mesh` encoder (a geometry by its file's extension) came
+    with it, so surfaces save.
+  - **The data browser.** A `table` (Show, name, kind, status, current) with single selection, a
+    row menu (Make current, Rename, Save, Close) and double-click to make current; combos for the
+    current volume, geometry and contours (#1443's pattern); the selected dataset's outputs in a
+    `tree`.
+  - **The current volume** is `data.volume`, a dataset of the app's own holding the chosen volume's
+    pointer, which the raycast, `volume_grid` (and GenSeg on its Segmentation tab),
+    `volume_filters` and the new `volume/material_classes` component take. `data.geometry` does the
+    same for `tight_cocone`, `pocket_tunnel` and `secondary_structures`, and `data.contours` for the
+    contour tiler's node (`source: { state }`).
+  - **The tools.** Every window is `include:`d from the collections, PP1's skeleton, tiler and
+    GenSeg panels among them. Each data tool's component puts its results in an output dataset of
+    its own (`data.<tool>_out`), and the app takes each into a new dataset named for the tool and
+    its input; a filtered volume is made current in place of its input. A Jobs window lists every
+    tool's progress with Stop; View > Dev tools has `processes` and `py_console` (a
+    `python: { optional: true }` block, new: hosts without Python skip it quietly). DT1's state
+    inspector and exec console go in the same submenu.
+  - **Tests.** `AriadneApps.ShippedAppsLoadClean`; `cvcgl_arirov` opens a volume, a surface and
+    contours through the app and runs each tool on them (the filters, the material classes, Tight
+    Cocone, pockets and tunnels, secondary structures, GenSeg, the contour tiler, the skeleton and
+    LBIE); `cvcgl_ari_golden`'s `arirov` (its main window); the arigl-web smoke runs it from
+    `cvc://apps/`; host tests for `data-new`, `data-close` and the mesh encoder.
+  - **Left for part 2.** mesh_lab and fe_lab read a file of their own (their window's File field),
+    so the skeleton and LBIE do not take the current geometry or volume, and their results are not
+    datasets yet: they need a `source: { data }` (a state key, as contour_lab has). Save asks for a
+    name, not a place (SDK-4 has no save dialog). File > Save / Load Property Map (the app's
+    settings subtree, `saved:`) and Help > About's version line.
 - **AR2 arirov v2 (rolling):** each V port adds its window when it lands. The parity table above is
   a test: a scripted run opens each tool on a fixture and checks its result against the core's own
   test.
@@ -802,7 +844,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | M0b | L | M0 part 2 with the molecular scene nodes | — |
 | T1b | M–L | T1 part 2 | — |
 | T2–T4, T6, J0, R, F, C | | As the TexMol plan's §8, each ending in its `mol/` component | As there |
-| AR1 arirov v1 | M | §5.3 | CC1, PP1, SDK-7, SDK-4 + open, DT1, V0, T5b |
+| AR1 arirov v1 | M | §5.3; part 1 built (`cvc://apps/arirov/main.ari`), part 2 the lab nodes' dataset source | CC1, PP1, SDK-7, SDK-4 + open, DT1, V0, T5b |
 | AR2 arirov v2 | rolling | §5.3, a window per V phase | AR1 and each V phase |
 | AR3 arirov in the shell, retirement | M | §5.3 | AR2's parity, SH3, SH6, SH7, SH10 |
 | AM1 arimol v1 | M–L | §6.3 | CC1, M0b, T1b, V4, T5b, AR1's data browser |
