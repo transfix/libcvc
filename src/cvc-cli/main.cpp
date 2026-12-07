@@ -62,6 +62,7 @@
 #include <cvc/mol/groups.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/ses.h>
+#include <cvc/mol/surface.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 #include <cvc/nav/coef_mlp.h>
@@ -106,6 +107,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1535,6 +1537,77 @@ static int cmd_mol_ses(cvc::app &app, int argc, char **argv) {
   std::cout << "Wrote a " << field.XDim() << "x" << field.YDim() << "x" << field.ZDim()
             << " SES field of " << m.atoms.size() << " atoms (probe " << ps.value.probe_radius
             << " A) to " << out << "\n";
+  return 0;
+}
+
+static int cmd_mol_surface(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-surface - a molecule's surface, its area and the volume it encloses "
+      "(cvc::mol::surface)\n\n"
+      "A molecule is surfaced as TexMol did: its SES field (cvc mol-ses's flags) contoured at the "
+      "probe radius. Any other input is a field to contour at --isovalue (a cvc mol-blur density's "
+      "surface is at 1), its inside where it is at least that. Prints the area (A^2) and the "
+      "enclosed volume (A^3), and writes the triangles to the output, if one is given; --mesh "
+      "false only measures (a build without isosurfacing can do no more).\n\n"
+      "Examples:\n"
+      "  cvc mol-surface 1grl.pdb 1grl_ses.rawn --dims 65,65,65\n"
+      "  cvc mol-surface 1grl_blur.rawiv 1grl_blur.raw --isovalue 1\n"
+      "  cvc mol-surface 1grl.pdb --mesh false\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule, or a field (a volume)")(
+      "output,o", po::value<std::string>(), "output geometry (optional)");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::ses_params>(desc);
+  cvc::add_param_options<cvc::mol::surface_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::ses_params> ps =
+      cvc::params_from_options<cvc::mol::ses_params>(vm);
+  if (!ps.ok())
+    throw std::runtime_error("cvc mol-surface: " + ps.message());
+  cvc::param_result<cvc::mol::surface_params> pu =
+      cvc::params_from_options<cvc::mol::surface_params>(vm);
+  if (!pu.ok())
+    throw std::runtime_error("cvc mol-surface: " + pu.message());
+  const std::string in = vm["input"].as<std::string>();
+  const bool isovalue_given = vm.count("isovalue") && !vm["isovalue"].defaulted();
+  std::string ext = std::filesystem::path(in).extension().string();
+  for (char &c : ext)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const std::vector<std::string> mol_exts = cvc::mol::molecule_read_extensions(app);
+  const bool is_molecule = std::find(mol_exts.begin(), mol_exts.end(), ext) != mol_exts.end();
+  std::string what;
+  std::optional<cvc::volume> field;
+  if (is_molecule) {
+    const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-surface");
+    field.emplace(cvc::mol::ses(app, m, ps.value));
+    if (!isovalue_given)
+      pu.value.isovalue = ps.value.probe_radius;
+    what = std::to_string(m.atoms.size()) + " atoms' SES";
+  } else {
+    field.emplace(app, in);
+    what = "the field";
+  }
+  const cvc::mol::molecular_surface s = cvc::mol::surface(*field, pu.value);
+  std::cout << "Surface of " << what << " at isovalue " << s.isovalue << ": area " << s.area
+            << " A^2, enclosed volume " << s.volume << " A^3";
+  if (pu.value.mesh)
+    std::cout << ", " << s.mesh.num_tris() << " triangles";
+  std::cout << "\n";
+  if (vm.count("output")) {
+    if (!pu.value.mesh)
+      throw std::runtime_error("cvc mol-surface: --mesh false makes no triangles to write");
+    const std::string out = vm["output"].as<std::string>();
+    cvc::write_geometry(app, s.mesh, out);
+    std::cout << "Wrote " << s.mesh.num_tris() << " triangles to " << out << "\n";
+  }
   return 0;
 }
 
@@ -4664,6 +4737,7 @@ static const command_entry commands[] = {
   {"mol-view",       "Molecules",       "a molecule as a mesh: spheres, sticks, cartoon", cmd_mol_view},
   {"mol-blur",       "Molecules",       "a molecule's density as a volume",                cmd_mol_blur},
   {"mol-ses",        "Molecules",       "a molecule's solvent-excluded surface field",     cmd_mol_ses},
+  {"mol-surface",    "Molecules",       "a molecule's surface, its area and volume",        cmd_mol_surface},
   {"mol-f2d",        "Molecules",       "F2Dock's input file from a molecule and its points", cmd_mol_f2d},
 
   // ── Volume arithmetic ──

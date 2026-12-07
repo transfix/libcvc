@@ -6,6 +6,7 @@
 #include "local_http_server.h" // localhost origins for the net host tests
 #include "local_ws_server.h"   // a localhost WebSocket server for the ws-* verb tests
 #include "stub_oidc_provider.h" // a stub OpenID Provider for the sign-in tests
+#include "temp_path.h"
 
 #include <algorithm>
 #include <atomic> // item 2: the nav-step worker's arrived-count accumulator
@@ -81,6 +82,8 @@
 #include <vector>
 
 using namespace cvc::ariadne;
+using cvc_test::TempFiles;
+using cvc_test::TempPath;
 
 namespace {
 
@@ -1408,8 +1411,8 @@ TEST(AriadneIsolatedDocs, ARuntimesOwnProvidersInstallByKind) {
 TEST(AriadneIsolatedDocs, IdleAndWaitIdleCountTheDocumentsGroup) {
   if (!have_yaml())
     GTEST_SKIP() << "built without yaml-cpp";
-  const std::filesystem::path doc =
-      std::filesystem::temp_directory_path() / "ariadne_isolated_idle.ari";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_isolated_idle.ari");
   std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\n"
                         "channels: []\n"
                         "root:\n  - text: hi\n";
@@ -1730,8 +1733,8 @@ TEST(AriadneIsolatedDocs, SaveUrlAsksForAPathOnTheFramesThread) {
 TEST(AriadneIsolatedDocs, IdleAndWaitIdleCountARetiredGroupsCalls) {
   if (!have_yaml())
     GTEST_SKIP() << "built without yaml-cpp";
-  const std::filesystem::path doc =
-      std::filesystem::temp_directory_path() / "ariadne_isolated_idle_retired.ari";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_isolated_idle_retired.ari");
   std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\n"
                         "channels: []\n"
                         "root:\n  - text: hi\n";
@@ -1778,8 +1781,9 @@ TEST(AriadneIsolatedDocs, IdleAndWaitIdleCountARetiredGroupsCalls) {
 TEST(AriadneIsolatedDocs, AnInitThatUsesOidcKeepsTheDocumentInGroupZero) {
   if (!have_yaml())
     GTEST_SKIP() << "built without yaml-cpp";
-  const auto write_doc = [](const char *name, const std::string &init) {
-    const std::filesystem::path p = std::filesystem::temp_directory_path() / name;
+  TempFiles docs;
+  const auto write_doc = [&docs](const char *name, const std::string &init) {
+    const std::filesystem::path p = docs.add(name);
     std::ofstream(p) << "meta: {min_libcvc: 3.4.0}\n"
                         "channels: []\n"
                         "root:\n  - text: hi\n"
@@ -2026,8 +2030,8 @@ TEST(AriadneIsolatedDocs, AnEligibilityThatFlipsKeepsOneGroupAtMost) {
 TEST(AriadneIsolatedDocs, AHostVerbRegisteredBeforeTheFirstFrameIsBound) {
   if (!have_yaml())
     GTEST_SKIP() << "built without yaml-cpp";
-  const std::filesystem::path doc =
-      std::filesystem::temp_directory_path() / "ariadne_isolated_late_verb.ari";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_isolated_late_verb.ari");
   std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\nchannels: []\nroot:\n  - text: late\n";
   cvc::app app;
   isolate_documents(app, 0);
@@ -2054,8 +2058,8 @@ TEST(AriadneIsolatedDocs, AHostVerbRegisteredBeforeTheFirstFrameIsBound) {
 TEST(AriadneIsolatedDocs, IdleAndWaitIdleDecideNothing) {
   if (!have_yaml())
     GTEST_SKIP() << "built without yaml-cpp";
-  const std::filesystem::path doc =
-      std::filesystem::temp_directory_path() / "ariadne_isolated_idle_decides.ari";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_isolated_idle_decides.ari");
   std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\nchannels: []\nroot:\n  - text: hi\n";
   namespace se = cvc::state_exec;
   cvc::app app;
@@ -2256,8 +2260,8 @@ TEST(AriadneIsolatedDocs, AHostVerbRegisteredWhileItRunsBindsAtTheNextLoad) {
   namespace se = cvc::state_exec;
   if (!have_yaml())
     GTEST_SKIP() << "built without yaml-cpp";
-  const std::filesystem::path doc =
-      std::filesystem::temp_directory_path() / "ariadne_isolated_running_verb.ari";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_isolated_running_verb.ari");
   std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\nchannels:\n  - wake\nroot:\n  - text: p4\n"
                         "on_tick: (state-set \"t\" 1)\n";
   cvc::app app;
@@ -3605,7 +3609,7 @@ TEST(AriadneMountScope, LinkHoleReadsAndWritesParentScope) {
   if (!have_yaml())
     GTEST_SKIP() << "libcvc built without yaml-cpp";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_link_e2e";
+  const TempPath dir("ariadne_link_e2e");
   fs::create_directories(dir);
   const fs::path frag = dir / "panel.ari";
   std::ofstream(frag) << "root:\n  - slider_int: Level\n    bind: lvl\n    lo: 0\n    hi: 100\n";
@@ -3633,7 +3637,7 @@ TEST(AriadneMountScope, ReadOnlyLinkHoleDoesNotWriteParent) {
   if (!have_yaml())
     GTEST_SKIP() << "libcvc built without yaml-cpp";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_link_ro_e2e";
+  const TempPath dir("ariadne_link_ro_e2e");
   fs::create_directories(dir);
   const fs::path frag = dir / "panel.ari";
   std::ofstream(frag) << "root:\n  - slider_int: Level\n    bind: lvl\n    lo: 0\n    hi: 100\n";
@@ -3660,7 +3664,7 @@ TEST(AriadneMountScope, ReconcileTearsDownStaleHoles) {
   if (!have_yaml())
     GTEST_SKIP() << "libcvc built without yaml-cpp";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_stale_hole";
+  const TempPath dir("ariadne_stale_hole");
   fs::create_directories(dir);
   const fs::path frag = dir / "panel.ari";
   std::ofstream(frag) << "root:\n  - slider_int: Level\n    bind: lvl\n    lo: 0\n    hi: 100\n";
@@ -3818,7 +3822,7 @@ TEST(AriadneMountScope, MountInitSeedsAtSubPrefix) {
   if (!have_yaml())
     GTEST_SKIP() << "needs yaml";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mount_init";
+  const TempPath dir("ariadne_mount_init");
   fs::create_directories(dir);
   const fs::path frag = dir / "panel.ari";
   std::ofstream(frag) << "init: (state-set \"lvl\" \"7\")\n"
@@ -3842,7 +3846,7 @@ TEST(AriadneMountScope, MountInitRunsOnceNotPerFrame) {
   if (!have_yaml())
     GTEST_SKIP() << "needs yaml";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mount_init_once";
+  const TempPath dir("ariadne_mount_init_once");
   fs::create_directories(dir);
   const fs::path frag = dir / "panel.ari";
   std::ofstream(frag) << "init: (state-set \"n\" \"1\")\nroot: [ { text: hi } ]\n";
@@ -3867,7 +3871,7 @@ TEST(AriadneMountScope, EndToEndLoadCommitsAtSubPrefix) {
   if (!have_yaml())
     GTEST_SKIP() << "libcvc built without yaml-cpp";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mount_e2e";
+  const TempPath dir("ariadne_mount_e2e");
   fs::create_directories(dir);
   const fs::path frag = dir / "panel.ari";
   std::ofstream(frag) << "root:\n  - checkbox: Flag\n    bind: on\n";
@@ -6469,8 +6473,8 @@ TEST(AriadneNetHost, CapabilityTokensAndRequiresFollowTheHost) {
 
   if (!AppRuntime::have_yaml())
     return;
-  const std::filesystem::path doc =
-      std::filesystem::temp_directory_path() / "ariadne_net_requires.ari";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_net_requires.ari");
   std::ofstream(doc) << "requires: [net, net.auth]\n"
                         "windows:\n"
                         "  - window: W\n"
@@ -6502,8 +6506,8 @@ TEST(AriadneNetHost, EnableNetRefusesABadConfigAndTurnsNothingOn) {
   missing.enabled = true;
   missing.policy_files = {"/nonexistent/net.policy"};
   EXPECT_NE(enable_net(app, missing).find("--net-policy"), std::string::npos);
-  const std::filesystem::path policy =
-      std::filesystem::temp_directory_path() / "ariadne_net_unallowed.policy";
+  TempFiles tmp;
+  const std::filesystem::path policy = tmp.add("ariadne_net_unallowed.policy");
   std::ofstream(policy) << "allow https://tx.wtf\ncredential txwtf https://api.tx.wtf\n";
   NetHostConfig unallowed;
   unallowed.enabled = true;
@@ -9359,7 +9363,7 @@ TEST(AriadneMountScope, AMountRepeatedOverAKeysChildrenKeepsEachChildsInstance) 
   if (!have_yaml())
     GTEST_SKIP() << "libcvc built without yaml-cpp";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_keyed_mount";
+  const TempPath dir("ariadne_keyed_mount");
   fs::create_directories(dir);
   const fs::path frag = dir / "site.ari";
   std::ofstream(frag) << "meta: { min_libcvc: \"4.0.10\" }\n"
@@ -9975,7 +9979,7 @@ int tf_count(const std::vector<std::string> &warns, const std::string &needle) {
 // A fragment file for the load: mount tests (a fresh path per test).
 std::filesystem::path tf_fragment(const std::string &dir, const std::string &content) {
   namespace fs = std::filesystem;
-  const fs::path d = fs::temp_directory_path() / dir;
+  const fs::path d = cvc_test::process_temp_path(dir);
   fs::create_directories(d);
   const fs::path frag = d / "tf_panel.ari";
   std::ofstream(frag) << content;
@@ -10880,8 +10884,11 @@ struct LogSceneAdapter : SceneAdapter {
   void tick() override {}
 };
 
+// `text` as the document `name`, in this process's own folder for them.
 std::string write_doc(const std::string &name, const std::string &text) {
-  const std::filesystem::path p = std::filesystem::temp_directory_path() / name;
+  const std::filesystem::path dir = cvc_test::process_temp_path("ariadne_runtime_docs");
+  std::filesystem::create_directories(dir);
+  const std::filesystem::path p = dir / name;
   std::ofstream(p) << text;
   return p.string();
 }
@@ -14635,6 +14642,11 @@ TEST(AriadneRouter, S2b6_AMovedDocumentKeepsReceivingOnItsChannels) {
     SCOPED_TRACE("threads " + std::to_string(threads));
     cvc::app app;
     isolate_documents(app, threads);
+    // The held call waits at the gate until the move, charged to the action as it waits: no caps
+    // to run out meanwhile (under the default 0.1 s, a loaded machine ran it out before the move).
+    cvc::state &root = cvc::state::instance(app);
+    root("ariadne.limits.action_max_steps").value(std::string("0"));
+    root("ariadne.limits.action_max_time").value(std::string("0"));
     const auto gate = std::make_shared<Gate>();
     register_action_intrinsics(
         app,
@@ -15105,8 +15117,7 @@ root:
 // Open, close (its programs stopped, its widgets, budget and slot freed), and open again: it
 // resumes with its state, its init: not run again.
 TEST(AriadneMounts, OpenCloseAndReopenKeepItsState) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_open";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_open");
   const fs::path worker = write_doc(dir, "worker.ari", kWorkerDoc);
   const fs::path shell = write_doc(dir, "shell.ari", kShellDoc);
   cvc::app app;
@@ -15167,8 +15178,7 @@ TEST(AriadneMounts, OpenCloseAndReopenKeepItsState) {
 // its init: not run again; when catalog: lists it as well, its principal is the same, and it runs
 // on untouched.
 TEST(AriadneMounts, TheCatalogFlagOrCatalogMakesALocalFileLocal) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_catalog";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_catalog");
   const fs::path worker = write_doc(dir, "worker.ari", kWorkerDoc);
   const fs::path listed = write_doc(dir, "listed/worker.ari", kWorkerDoc);
   const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
@@ -15284,8 +15294,7 @@ TEST(AriadneMounts, TheCatalogFlagLeavesARemoteDocumentRemote) {
 // before its init: (which reads it), as a load: module's is. Reopened, it resumes with its state as
 // it was; Restart drops that state and writes the seeds again.
 TEST(AriadneMounts, AMountsStateBlockIsWrittenAsItOpens) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_state";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_state");
   const fs::path seeded =
       write_doc(dir, "seeded.ari", R"(meta: { name: Seeded, min_libcvc: "0.0.0" }
 state:
@@ -15345,8 +15354,7 @@ root:
 // already open returns it; ARGS that is not a dict is a TypeError that leaves the entry as it was;
 // (app-close AS) removes it. A mounted document's programs may not.
 TEST(AriadneMounts, AppOpenAndAppCloseActOnTheCallingDocument) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_verbs";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_verbs");
   const fs::path worker = write_doc(dir, "worker.ari", kWorkerDoc);
   const fs::path meddler =
       write_doc(dir, "meddler.ari", R"(meta: { name: Meddler, min_libcvc: "0.0.0" }
@@ -15412,8 +15420,7 @@ root:
 
 // allow: narrows what may be mounted; a refused URI is posted to the feed and its entry says why.
 TEST(AriadneMounts, ARefusedUriIsPostedToTheFeed) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_allow";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_allow");
   const fs::path ok = write_doc(dir, "allowed/worker.ari", kWorkerDoc);
   const fs::path no = write_doc(dir, "other/worker.ari", kWorkerDoc);
   const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
@@ -15455,8 +15462,7 @@ root:
 // The requires: check at mount time: what a static load would fail or warn on refuses the mount,
 // named; an optional entry the host lacks does not.
 TEST(AriadneMounts, AnUnmetRequiresRefusesTheMount) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_requires";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_requires");
   write_doc(dir, "needs_scene.ari",
             "meta: { name: S, min_libcvc: \"0.0.0\" }\nrequires: [gl.scene]\n");
   write_doc(dir, "calls.ari",
@@ -15498,8 +15504,7 @@ TEST(AriadneMounts, AnUnmetRequiresRefusesTheMount) {
 // Hot reload: a mount's file that changed is parsed again; its on_tick: resident stays when its
 // program did not change, and starts again when it did.
 TEST(AriadneMounts, HotReloadKeepsTheResidentWhenItsProgramIsTheSame) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_reload";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_reload");
   const fs::path worker = write_doc(dir, "worker.ari", kWorkerDoc);
   const fs::path shell = write_doc(dir, "shell.ari", kShellDoc);
   cvc::app app;
@@ -15554,8 +15559,7 @@ TEST(AriadneMounts, HotReloadKeepsTheResidentWhenItsProgramIsTheSame) {
 // several times over.
 TEST(AriadneMounts, ABusyMountIsHeldToItsBudgetWhileTheOthersRun) {
   constexpr std::uint64_t kSteps = 250;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_budget";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_budget");
   const fs::path worker = write_doc(dir, "worker.ari", kWorkerDoc);
   const fs::path busy = write_doc(dir, "busy.ari", R"(meta: { name: Busy, min_libcvc: "0.0.0" }
 on_tick: |
@@ -15658,8 +15662,7 @@ on_tick: |
 // A mount's memory: its processes' heap shares, measured as they run and summed by the Runtime,
 // past its budget.memory holds it (it is not killed), and the notice names its memory.
 TEST(AriadneMounts, AMountPastItsMemoryIsHeld) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_memory";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_memory");
   const fs::path hoard = write_doc(dir, "hoard.ari", R"(meta: { name: Hoard, min_libcvc: "0.0.0" }
 on_tick: |
   (set big (collections.range 0 20000))
@@ -15723,8 +15726,7 @@ on_tick: |
 // and taken down as it closes; its data: is bound at its sub-prefix before its init: reads it; its
 // world holds in the background as its entry, its slot or its load: says.
 TEST(AriadneMounts, AMountsSceneIsRealizedAtItsSubPrefix) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_scenes";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_scenes");
   write_doc(dir, "table.json", "{\"rows\": 3}");
   const char *const scene_doc = R"(meta: { name: "{who}", min_libcvc: "0.0.0" }
 data:
@@ -15855,8 +15857,7 @@ TEST(AriadneMounts, AHostThatDrawsNoSceneRunsAMountedScenesWorld) {
     GTEST_SKIP() << "no Jolt in this build";
   if (kUnderTsan)
     GTEST_SKIP() << "Jolt's job threads are not instrumented for TSan (see kUnderTsan)";
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_headless_world";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_headless_world");
   write_doc(dir, "fall.ari", R"(meta: { name: Fall, min_libcvc: "0.0.0" }
 scene:
   physics: {}
@@ -15920,8 +15921,7 @@ TEST(AriadneMounts, AMountedDocumentsWorldBlockSpawnsItsVehicles) {
     GTEST_SKIP() << "no Jolt in this build";
   if (kUnderTsan)
     GTEST_SKIP() << "Jolt's job threads are not instrumented for TSan (see kUnderTsan)";
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_world_block";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_world_block");
   write_doc(dir, "cars.ari", R"(meta: { name: Cars, min_libcvc: "0.0.0" }
 world:
   vehicles:
@@ -15976,8 +15976,7 @@ TEST(AriadneMounts, AHeadlessRuntimeStepsAMountedWorldInAHolonOfItsOwn) {
     GTEST_SKIP() << "no Jolt in this build";
   if (kUnderTsan)
     GTEST_SKIP() << "Jolt's job threads are not instrumented for TSan (see kUnderTsan)";
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_world_holon";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_world_holon");
   write_doc(dir, "fleet.ari", R"(meta: { name: Fleet, min_libcvc: "0.0.0" }
 world:
   vehicles:
@@ -16093,8 +16092,7 @@ root:
 // instance's scope, realized as the instance appears and taken down as it goes; its scene window,
 // in that instance's tree, shows once its scene is drawn.
 TEST(AriadneMounts, ARepeatedLoadsInstancesEachHaveAScene) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_repeated_scene";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_repeated_scene");
   write_doc(dir, "spin.ari", R"(meta: { name: Spinner, min_libcvc: "0.0.0" }
 scene:
   nodes:
@@ -16148,8 +16146,7 @@ root:
 // with a warning, its scene window stays hidden, and the Windows menu does not offer it. Where
 // the scene is drawn, the menu lists it under the application's name.
 TEST(AriadneMounts, AHostThatDrawsNoSceneListsNoSceneWindow) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_no_scene";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_no_scene");
   write_doc(dir, "spin.ari", R"(meta: { name: Spinner, min_libcvc: "0.0.0" }
 scene:
   nodes:
@@ -16213,8 +16210,7 @@ root:
 // gl.scene as optional) opens on a host that draws no scene (ari), without its scene; one that
 // does not say so is refused there, naming gl.scene, as before.
 TEST(AriadneMounts, AnOptionalSceneOpensWithoutItWhereNoSceneIsDrawn) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_optional_scene";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_optional_scene");
   const char *const scene = "scene:\n  nodes:\n    - { node: box, source: { primitive: cube } }\n";
   write_doc(dir, "needs.ari",
             std::string("meta: { name: Needs, min_libcvc: \"0.0.0\" }\n") +
@@ -16309,8 +16305,7 @@ TEST(AriadneMounts, TheShippedExamplesKeepWithinTheLocalBudget) {
         examples.push_back(e.path());
   std::sort(examples.begin(), examples.end());
   ASSERT_GE(examples.size(), 20u);
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_examples";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_examples");
   std::string catalog;
   for (const fs::path &p : examples)
     catalog += "      - \"" + p.generic_string() + "\"\n";
@@ -16552,8 +16547,7 @@ std::string file_uri(const fs::path &p) {
 // first letter; a published picture by its name. A set written by a program at the bound key is
 // drawn once it is there. Without menu.icon, every item is its label alone.
 TEST(AriadneMenuIcons, TheIconThatFitsTheLineIsDrawnElseTheLetter) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_menu_icons";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_menu_icons");
   write_square_png(dir / "icons" / "small-16.png", 16, 0, 200, 0);  // green
   write_square_png(dir / "icons" / "medium-32.png", 32, 0, 0, 200); // blue
   write_square_png(dir / "icons" / "large-64.png", 64, 200, 0, 0);  // red
@@ -16639,8 +16633,7 @@ TEST(AriadneComponents, TheShellsAppsMenuShowsIconsAndAppsFromElsewhere) {
   const fs::path catalog = root / "examples" / "ariadne" / "documents" / "shell_apps.json";
   if (!fs::exists(shell) || !fs::exists(catalog))
     GTEST_SKIP() << "sources not found at " << shell.string();
-  const fs::path dir = fs::temp_directory_path() / "ariadne_shell_elsewhere";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_shell_elsewhere");
   const fs::path notes = write_doc(dir, "notes.ari",
                                    "meta: { name: Notes, min_libcvc: \"0.0.0\" }\n"
                                    "windows:\n  - window: Notes\n    id: notes\n    children:\n"
@@ -16782,8 +16775,7 @@ TEST(AriadneMountsNet, AMountReachesTheNetworkAsItsPrincipal) {
   if (!cvc::net::have_http_backend())
     GTEST_SKIP() << "libcvc built without an HTTP backend";
   LocalHttpServer api(txwtf);
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_net";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_net");
   const fs::path feed = write_doc(dir / "catalog", "feed.ari", kPlainDoc);
   const fs::path stranger = write_doc(dir / "downloads", "stranger.ari", kPlainDoc);
   const fs::path shell = write_doc(
@@ -16847,8 +16839,7 @@ TEST(AriadneMountsNet, AnEntryGivesALocalApplicationItsOwnNetwork) {
   if (!cvc::net::have_http_backend())
     GTEST_SKIP() << "libcvc built without an HTTP backend";
   LocalHttpServer api(txwtf);
-  const fs::path dir = fs::temp_directory_path() / "ariadne_mounts_own_net";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_mounts_own_net");
   const fs::path feed = write_doc(dir / "catalog", "nicotina.ari", kPlainDoc);
   const fs::path stranger = write_doc(dir / "downloads", "stranger.ari", kPlainDoc);
   const fs::path policy = write_doc(
@@ -16909,8 +16900,7 @@ TEST(AriadneComponents, ShellGivesACatalogEntryItsOwnNetwork) {
   const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
   if (!fs::exists(shell))
     GTEST_SKIP() << "sources not found at " << shell.string();
-  const fs::path dir = fs::temp_directory_path() / "ariadne_shell_own_net";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_shell_own_net");
   write_doc(dir, "nicotina.ari", kPlainDoc);
   write_doc(dir, "fleet.policy", "allow https://tx.wtf\ncredential txwtf https://tx.wtf\n");
   const fs::path catalog =

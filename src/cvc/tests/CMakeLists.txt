@@ -333,6 +333,11 @@ if(CVC_WITH_MUJOCO)
 endif()
 target_compile_definitions(physics_mujoco_robot_test
   PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# The G1's walking policy and walker (walk_policy.h, g1_walker.h) on the Menagerie's G1: the parity
+# check against mjchar's numpy walker (data/g1_rlgym_walk_trace.json) and the walk tests. Built in
+# every lane; without CVC_WITH_MUJOCO the constructors refuse and the rest skips.
+add_executable(physics_g1_walk_test physics_g1_walk_test.cpp)
+target_compile_definitions(physics_g1_walk_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 # ph_mech_test checks the Go2 legs' chains against MuJoCo's Go2 when it has it (skipped without).
 target_compile_definitions(ph_mech_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 add_executable(geometry_height_field_test geometry_height_field_test.cpp)
@@ -657,6 +662,7 @@ set(TEST_TARGETS
   physics_dyn_4w_plant_test
   physics_dyn_boat_plant_test
   physics_mujoco_robot_test
+  physics_g1_walk_test
   geometry_height_field_test
   world_geometry_test
   nav_world_planes_test
@@ -3010,6 +3016,12 @@ target_link_libraries(physics_mujoco_robot_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(physics_g1_walk_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(physics_pose_tracker_test
   PRIVATE
@@ -3404,6 +3416,7 @@ target_compile_features(physics_dyn_bike_plant_test PRIVATE cxx_std_17)
 target_compile_features(physics_dyn_4w_plant_test PRIVATE cxx_std_17)
 target_compile_features(physics_dyn_boat_plant_test PRIVATE cxx_std_17)
 target_compile_features(physics_mujoco_robot_test PRIVATE cxx_std_17)
+target_compile_features(physics_g1_walk_test PRIVATE cxx_std_20)
 target_compile_features(geometry_height_field_test PRIVATE cxx_std_17)
 target_compile_features(world_geometry_test PRIVATE cxx_std_17)
 target_compile_features(nav_world_planes_test PRIVATE cxx_std_17)
@@ -3513,16 +3526,21 @@ if(APPLE)
   macro(gtest_discover_tests)
     _gtest_discover_tests(${ARGV} DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 120)
   endmacro()
-elseif(WIN32)
-  # Same 5 s-timeout failure mode as macOS, but here under nvcc CPU contention
-  # from the CUDA nav translation units (drive.cu / coef_train.cu): POST_BUILD
-  # discovery runs each freshly-built test exe at build time to list its cases,
-  # and on a saturated runner the exe finishes printing its --gtest_list_tests
-  # output but is killed before it *exits* within the 5 s default (observed on
-  # state_write_policy_test / state_brick_manifest_test — a timeout, not a real
-  # per-test hang; those exes exit promptly on an unloaded runner). Keep
-  # POST_BUILD (Windows relies on its build-time DLL-PATH setup for discovery)
-  # and just give it the same generous timeout.
+else()
+  # Windows and Linux: the same 5 s-timeout failure mode as macOS, from CPU
+  # contention on a saturated runner. POST_BUILD discovery runs each
+  # freshly-built test exe at build time to list its cases, and the exe
+  # finishes printing its --gtest_list_tests output but is killed before it
+  # *exits* within the 5 s default — a timeout, not a real per-test hang; those
+  # exes exit promptly on an unloaded runner. Observed:
+  #  - Windows, under nvcc contention from the CUDA nav translation units
+  #    (drive.cu / coef_train.cu): state_write_policy_test and
+  #    state_brick_manifest_test.
+  #  - Linux, sanitizers / asan-ubsan on transfix/libcvc#1712 (2026-12-07, run
+  #    47733368026): thread_pool_test at build step 702/780 while the runner
+  #    linked many ASan binaries ("Process terminated due to timeout").
+  # Keep POST_BUILD (Windows relies on its build-time DLL-PATH setup for
+  # discovery) and just give it the same generous timeout.
   macro(gtest_discover_tests)
     _gtest_discover_tests(${ARGV} DISCOVERY_TIMEOUT 120)
   endmacro()
@@ -4079,6 +4097,7 @@ cvc_discover_tests(physics_dyn_bike_plant_test)
 cvc_discover_tests(physics_dyn_4w_plant_test)
 cvc_discover_tests(physics_dyn_boat_plant_test)
 cvc_discover_tests(physics_mujoco_robot_test)
+cvc_discover_tests(physics_g1_walk_test)
 cvc_discover_tests(geometry_height_field_test)
 cvc_discover_tests(world_geometry_test)
 cvc_discover_tests(nav_world_planes_test)
