@@ -62,6 +62,7 @@ bool env_flag(const char *name) {
 
 // The knobs (td 4.13): read when a pool is built, so a test sets one for the pool it builds.
 bool force_move_knob() { return env_flag("CVC_EXEC_FORCE_MOVE"); }
+bool force_process_move_knob() { return env_flag("CVC_EXEC_FORCE_PROCESS_MOVE"); }
 bool deterministic_knob() { return env_flag("CVC_EXEC_DETERMINISTIC"); }
 
 // A stable hash of a group's name, its random stream's seed in deterministic mode (FNV-1a).
@@ -221,7 +222,8 @@ struct pool_state {
   pool_options opts;
   unsigned threads = 0; // workers started
   bool deterministic = false;
-  bool force_move = false;
+  bool force_move = false;         // groups: each pump on another thread (CVC_EXEC_FORCE_MOVE)
+  bool force_process_move = false; // processes: the trigger (CVC_EXEC_FORCE_PROCESS_MOVE)
 
   std::mutex m;
   std::condition_variable work_cv;  // workers: a call wants a helper, or stop
@@ -364,7 +366,8 @@ void give_long_step_default(se::exec_group &g) {
   g.sched().set_long_step_default(1e-3);
 }
 
-// Stage 3 (S3c.1; S3-Q9, td 4.13): the forced-move trigger (pool_options::force_move). Every 10th
+// Stage 3 (S3c.1; S3-Q9, td 4.13): the forced-move trigger (pool_options::force_process_move,
+// CVC_EXEC_FORCE_PROCESS_MOVE; apart from force_move's group half). Every 10th
 // pump of a spawn group of a set of two or more groups, in either mode and on any thread, the
 // thread that pumped it posts the group a move control for pid -1 to its next peer, round robin
 // over its peers in creation order, itself skipped, the walk capped at 1 << 16 nodes; the control
@@ -376,7 +379,7 @@ void give_long_step_default(se::exec_group &g) {
 // is dropped: a forced move is a test aid, and losing one changes no result. True when the group
 // took it (pool_stats::forced_moves).
 bool force_process_move(const pool_state &p, se::exec_group &g) noexcept {
-  if (!p.force_move)
+  if (!p.force_process_move)
     return false;
   const std::shared_ptr<const std::vector<se::group_ref>> &peers = g.opts().spawn_peers;
   if (!peers || peers->size() < 2)
@@ -1923,6 +1926,7 @@ exec_pool::exec_pool(const pool_options &opts) : impl_(std::make_unique<impl>())
   p.opts = opts;
   p.deterministic = opts.deterministic || deterministic_knob();
   p.force_move = opts.force_move || force_move_knob();
+  p.force_process_move = opts.force_process_move || force_process_move_knob();
   // CVC_EXEC_FUZZ, read once now (S2-Q15): the pool's protocol points yield as its seed says.
   p.fuzz.seed.store(se::detail::lock_fuzz_seed_from_environment(), std::memory_order_relaxed);
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());

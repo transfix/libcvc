@@ -2765,7 +2765,8 @@ jobs:
   # mt.isolated_spawn's point are required in all three legs: SAN_REQUIRED_S3B, appended as
   # SAN_REQUIRED_S1A is.
   # Threaded execution's Stage 3, S3c (moves between groups: pool.move and post_move, the forced
-  # process moves of pool_options::force_move and CVC_EXEC_FORCE_MOVE, then lock holders' moves
+  # process moves of pool_options::force_process_move and CVC_EXEC_FORCE_PROCESS_MOVE, then lock
+  # holders' moves
   # once the protocol's move is specified and model-checked; S3.md section 5) adds no binary: its
   # cases are in state_exec_moves_test (forced moves on a set of four groups against an unmoved
   # run, pool.move's refusals through the pool for each drive and at threads 0, forced moves that
@@ -2774,7 +2775,7 @@ jobs:
   # and state_exec_stress_test (ST-4's short form: Ariadne-shaped frames over isolated documents,
   # document churn, isolated children and forced moves; its one-hour run and its 10-minute TSan
   # form are nightly, state-exec-stress.yml), which every leg runs already. The forced-move CTest
-  # legs (the groups, router and Ariadne runtime suites with CVC_EXEC_FORCE_MOVE=1) run in the
+  # legs (the groups, router and Ariadne runtime suites with CVC_EXEC_FORCE_PROCESS_MOVE=1) run in the
   # build jobs' ctest, not here: run.sh runs each binary once. Its cases are required in all three
   # legs: SAN_REQUIRED_S3C, appended as SAN_REQUIRED_S1A is.
   sanitizers:
@@ -2984,7 +2985,7 @@ jobs:
             bench: |
               mt.groups --size t=8 --size groups=8 --size runs=1 --size pump=fork_join,continuous --size shape=even
               mt.cross_group_msg --size t=4 --size k=4 --size m=20 --size pump=fork_join,continuous
-              mt.isolated_spawn --size t=4 --size k=8 --size fib=14 --size shape=even --size force_move=off
+              mt.isolated_spawn --size t=4 --size k=8 --size fib=14 --size shape=even --size force_process_move=off
     concurrency:
       group: ci-${{ github.ref }}-sanitizers-${{ matrix.name }}
       cancel-in-progress: true
@@ -3028,7 +3029,7 @@ jobs:
         mt.multi_exec --size t=8 --size runs=1
         mt.groups --size t=8 --size groups=8 --size runs=1 --size pump=fork_join,continuous --size shape=even
         mt.cross_group_msg --size t=4 --size k=4 --size m=20 --size pump=fork_join,continuous
-        mt.isolated_spawn --size t=4 --size k=8 --size fib=14 --size shape=even --size force_move=off
+        mt.isolated_spawn --size t=4 --size k=8 --size fib=14 --size shape=even --size force_process_move=off
       # Stage 2b's lines for run.sh's SAN_CXX_RUNS, after each leg's own cxx_runs: the stress
       # binary's default form is the one for these jobs (ST-1's and ST-2's short forms), so it runs
       # whole, its Stress suites included, whatever they are called.

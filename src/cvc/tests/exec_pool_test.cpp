@@ -5021,9 +5021,9 @@ namespace {
 constexpr const char *kPmCount = "(begin (set i 0) (while (< i 2000) (set i (+ i 1))) i)";
 constexpr pump_budget kPmPump{50, std::numeric_limits<double>::infinity()};
 
-// CVC_EXEC_FORCE_MOVE=1 (the suites' forced-move legs) turns forced moves on in every pool.
+// CVC_EXEC_FORCE_PROCESS_MOVE=1 (the suites' forced-move legs) turns forced moves on in every pool.
 bool pm_knob() {
-  const char *v = std::getenv("CVC_EXEC_FORCE_MOVE");
+  const char *v = std::getenv("CVC_EXEC_FORCE_PROCESS_MOVE");
   return v && std::string(v) == "1";
 }
 
@@ -5033,7 +5033,7 @@ void pm_pool(cvc::app &app, unsigned threads, bool force = false, bool determini
   share_locks(app);
   cvc::pool_options po;
   po.threads = threads;
-  po.force_move = force;
+  po.force_process_move = force;
   po.deterministic = deterministic;
   po.pump_steps = kPmPump.steps;
   app.exec_pool(po);
@@ -5332,7 +5332,7 @@ TEST(PoolMove, RefusedInsidePoolWork) {
 // 60 s hang guard: the source drained on this thread (frame and listed between frames; attached
 // under with_group) or by the thread pumping it. Attached, a move from another thread waits while
 // the host drives (at threads 0 the host's pump_host is the source's only pump). Each is true, and
-// the directory names its target (unless CVC_EXEC_FORCE_MOVE's moves raced it: then only returns).
+// the directory names its target (unless the knob's forced moves raced it: then only returns).
 TEST(PoolMove, AMoveReturnsForEachDrive) {
   for (const unsigned threads : {0u, 2u}) {
     for (const ss_drive how : {ss_drive::frame, ss_drive::listed, ss_drive::attached}) {
@@ -5446,7 +5446,7 @@ TEST(PoolMove, PostMoveCallsItsDoneOnceWithTheVerdict) {
 
 namespace {
 
-// A forced-move run (pool_options::force_move): `kids` children of kPmCount, or looping ones,
+// A forced-move run (force_process_move): `kids` children of kPmCount, or looping ones,
 // placed in a set of three, driven `how` until they end (or for `rounds` drives when set). What
 // it gave: each child's end (placement order), its trace (the group indices the directory named
 // after each drive, a run of one kept once), the pool's forced_moves and the moves its groups made.
@@ -5505,7 +5505,7 @@ void pm_expect_same_ends(const pm_forced &got, const pm_forced &want) {
 
 } // namespace
 
-// The trigger's round robin: a set of three, listed at threads 0, with force_move, one looping
+// The trigger's round robin: a set of three, listed at threads 0, with forced moves, one looping
 // child placed in each group, pumped 30 times. Every 10th pump of a group posts it a move of pid
 // -1 to its next peer in creation order, itself skipped: group i's first goes to i+1 and its
 // second to i+2 (mod 3), so after the 10th pumps each child goes one group on, and after the 20th
@@ -5523,7 +5523,7 @@ TEST(PoolMove, ForcedMovesGoRoundRobinOverTheSet) {
 }
 
 // Forced moves leave results and step counts as they were (S3c's exit): six kPmCount children of a
-// set of three, run to their ends with force_move on 50-step pumps, end as an unforced run's do:
+// set of three, run to their ends with forced moves on 50-step pumps, end as an unforced run's do:
 // listed at threads 0 (each child moved, by its trace), listed at threads 2 (fork-join with
 // workers), attached at threads 2 (continuous, the trigger on the workers' pumps), and attached
 // in deterministic mode (the host's passes), twice, with the same traces. Each forced run posted
@@ -5569,8 +5569,8 @@ TEST(PoolMove, ForcedMovesLeaveResultsAndSteps) {
 }
 
 // No forced move in a set of one group (MV-2's rule at the pool), nor in a set of three without
-// force_move (unless CVC_EXEC_FORCE_MOVE turns it on): two looping children a group, 30 pumps,
-// forced_moves 0 and no process moved; the set of three with force_move posted 9.
+// force_process_move (unless CVC_EXEC_FORCE_PROCESS_MOVE turns it on): two looping children a
+// group, 30 pumps, forced_moves 0 and no process moved; the set of three with it posted 9.
 TEST(PoolMove, NoForcedMovesInASetOfOneOrWithoutForceMove) {
   const pm_forced one = pm_run_forced(0, ss_drive::listed, true, false, 1, 2, 30);
   EXPECT_EQ(one.forced, 0u);

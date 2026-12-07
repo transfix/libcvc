@@ -3741,13 +3741,15 @@ TEST(Moves, IS08_MovedCallsAreServedByTheTarget) {
 // --- S3c: moves (S3.md 4) ---
 //
 // K's cases (S3c.4: IS-6, IS-7, MV-2), written against S3c.0's declarations (exec_pool.h's move,
-// post_move and force_move's process half; pool_stats::forced_moves) before S3c.1. A host's spawn
-// set places movable children in its groups (make_spawn_context's default, no hook, unless a case
-// says otherwise), spawned from the host (spawn_set::spawn); the pool moves them: pool.move, or
-// forced moves (pool_options::force_move: every 10 pumps of a spawn group, a move of each movable
-// ready process to the group's next peer). A process moved keeps its pid: the app's directory says
-// where it is. IS-9 is WK-3 (S3.md 4: "as WK-3"). Oracles are steps-only (pump budgets on steps,
-// pump_seconds infinite), async calls charged no CPU time; nothing asserts time.
+// post_move and force_process_move; pool_stats::forced_moves) before S3c.1. A host's spawn set
+// places movable children in its groups (make_spawn_context's default, no hook, unless a case says
+// otherwise), spawned from the host (spawn_set::spawn); the pool moves them: pool.move, or forced
+// moves (pool_options::force_process_move: every 10 pumps of a spawn group, a move of each movable
+// ready process to the group's next peer; the cases turn force_move's group half on with it, so a
+// moved process is also pumped on another thread each pump). A process moved keeps its pid: the
+// app's directory says where it is. IS-9 is WK-3 (S3.md 4: "as WK-3"). Oracles are steps-only
+// (pump budgets on steps, pump_seconds infinite), async calls charged no CPU time; nothing asserts
+// time.
 
 #include <condition_variable>
 #include <cstdlib>
@@ -3790,13 +3792,15 @@ cvc::pool_options s3c_pool(unsigned threads, bool deterministic, bool force) {
   po.deterministic = deterministic;
   po.pump_steps = 64;
   po.pump_seconds = kMvInf;
-  po.force_move = force;
+  po.force_process_move = force; // the trigger's process moves
+  po.force_move = force;         // and each pump on another thread than the group's last
   return po;
 }
 
-// An app whose pool is built first with `po`, with CVC_EXEC_FORCE_MOVE unset while it is built (the
-// pool reads it then), so only po.force_move turns forced moves on: an oracle's run is unmoved
-// under the forced-move legs too. Async calls are charged no CPU time; the lock manager is shared.
+// An app whose pool is built first with `po`, with CVC_EXEC_FORCE_PROCESS_MOVE and
+// CVC_EXEC_FORCE_MOVE unset while it is built (the pool reads them then), so only `po` turns
+// forced moves on: an oracle's run is unmoved under the forced-move legs too. Async calls are
+// charged no CPU time; the lock manager is shared.
 struct s3c_app {
   cvc::app app;
   cvc::exec_pool &pool;
@@ -3805,7 +3809,8 @@ struct s3c_app {
   static cvc::exec_pool &build(cvc::app &a, const cvc::pool_options &po) {
     a.root()("state_exec.defaults.limits.async_steps_per_cpu_ms").value(std::string("0"));
     a.root()("state_exec.locks.threading").value(std::string("shared"));
-    const s3c_env_var off("CVC_EXEC_FORCE_MOVE", std::nullopt);
+    const s3c_env_var off("CVC_EXEC_FORCE_PROCESS_MOVE", std::nullopt);
+    const s3c_env_var groups_off("CVC_EXEC_FORCE_MOVE", std::nullopt);
     return a.exec_pool(po);
   }
 };
@@ -4103,7 +4108,7 @@ void is6_same(const is6_run &a, const is6_run &b, const char *what) {
 // default spawn context, no hook; nothing in them refuses a move: no async call, watch, fork, lock
 // or on_complete) move each child at least once (the directory's answer for its pid changes; the
 // groups adopted at least one move per child; the pool counted forced moves), and leave every
-// child as an unmoved run (the same programs, force_move off) leaves it: its pid, result (its sum,
+// child as an unmoved run (the same programs, unforced) leaves it: its pid, result (its sum,
 // the signals its handler took, installed before any move and run after them, and every message
 // sent to it before and after its moves, in order per sender), steps and budgets. The same at
 // threads 0 and in deterministic mode, where two forced runs are identical too (and in
@@ -4122,7 +4127,7 @@ TEST(Moves, IS06_ForcedMoves) {
     EXPECT_EQ(still.forced, 0u);
     EXPECT_EQ(still.counts.adopted, 0u);
     for (int k = 0; k < kIs6Children; ++k) {
-      EXPECT_EQ(still.moves[k], 0) << "child " << k << " moved without force_move";
+      EXPECT_EQ(still.moves[k], 0) << "child " << k << " moved without forced moves";
       // The oracle itself: three signals handled; every message, each sender's in order.
       std::istringstream in(still.results[k]);
       std::string acc, hits, got;

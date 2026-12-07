@@ -5882,8 +5882,8 @@ TEST(PoolKillOwnerGate, ARefusedCallNeverClosesTheGate) {
 // K's case (S3c.4: KO-4's forced-moves half), written against S3c.0's declarations before S3c.1.
 // S3b's KO04_KillOwnerDuringSpawnsAndMoves covers pool.kill_owner during a spawn burst and during
 // moves a thread of the case's posts by hand (S3a's move control); this one covers it during forced
-// moves (pool_options::force_move: the pool's own move controls, posted from its pumps every 10
-// pumps of each spawn group).
+// moves (pool_options::force_process_move: the pool's own move controls, posted from its pumps
+// every 10 pumps of each spawn group; force_move's group half on with it).
 
 namespace {
 
@@ -5895,7 +5895,8 @@ void ko4f_cell(bool attached, unsigned threads) {
   cvc::pool_options po = rt_pool(threads);
   po.pump_steps = 64;
   po.pump_seconds = kRtInf;
-  po.force_move = true;
+  po.force_process_move = true; // the trigger's process moves
+  po.force_move = true;         // and each pump on another thread than the group's last
   rt_app a(po);
   if (attached && a.pool().threads() == 0) {
     std::printf("KO-4 (forced moves, attached): the pool has no worker; skipped\n");

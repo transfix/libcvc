@@ -132,11 +132,11 @@ def load(path):
 # Stage 2a added mt.groups' pump (fork_join, Stage 1's pump_all rounds; continuous, attached groups)
 # and shape (even, every group alike; uneven, S2-Q6's evidence point). Stage 3's S3c added
 # mt.groups.move's heap (0, its group moves; above 0, a process's moves at that heap size) and
-# mt.isolated_spawn's shape (even; uneven, one child in four doing 8 times the work) and force_move
-# (off; on, pool_options::force_move's forced moves).
+# mt.isolated_spawn's shape (even; uneven, one child in four doing 8 times the work) and
+# force_process_move (off; on, pool_options::force_process_move's forced process moves).
 IMPLICIT_DEFAULTS = {"policy": "rr", "locks": "none", "chroot": "0", "writes": "none",
                      "base": "own", "slice_steps": "1", "pump": "fork_join", "shape": "even",
-                     "heap": "0", "force_move": "off"}
+                     "heap": "0", "force_process_move": "off"}
 
 
 def param(r, name):
@@ -445,8 +445,8 @@ def parse_pair(text):
 # threads, or every child in one group) showed no parallelism to compare, and fails as vacuous; so
 # does one whose children did under 1 ms of work each on one thread (extra.child_ns below 10^6 ns:
 # the gate is stated for children of at least 1 ms, whose spawn costs little beside their work).
-# S3c's uneven children and forced moves (shape=uneven, force_move=on: S3-Q9's evidence for a
-# rebalancer) are recorded, not gated: they are n/a.
+# S3c's uneven children and forced moves (shape=uneven, force_process_move=on: S3-Q9's evidence
+# for a rebalancer) are recorded, not gated: they are n/a.
 GATE_GUARDS = {
     "mt.ariadne_docs": {
         "metrics": ("extra.helper_wakes", "extra.wakes_per_frame", "extra.worker_pumps"),
@@ -470,7 +470,7 @@ GATE_GUARDS = {
     },
     "mt.isolated_spawn": {
         "metrics": ("extra.of_groups",),
-        "applies": {"spawn": "isolated", "shape": "even", "force_move": "off"},
+        "applies": {"spawn": "isolated", "shape": "even", "force_process_move": "off"},
         "vacuous": (("extra.threads_seen", 2), ("extra.child_ns", 1000000)),
     },
 }

@@ -4422,9 +4422,10 @@ struct pool_point {
   int caller_cpu = -1; // where the caller pumps for the point, or -1: floating
   int home = -1;       // where the driver was pinned before it
   bool moved = false;
-  // force_move: pool_options::force_move (mt.isolated_spawn's force_move=on).
-  pool_point(cvc::app &app, unsigned workers, point_ctx &pc, bool force_move = false)
-      : pool_point(build(app, workers, force_move), pc) {}
+  // force_process_move: pool_options::force_process_move (mt.isolated_spawn's
+  // force_process_move=on).
+  pool_point(cvc::app &app, unsigned workers, point_ctx &pc, bool force_process_move = false)
+      : pool_point(build(app, workers, force_process_move), pc) {}
   pool_point(cvc::exec_pool &built, point_ctx &pc) : pool(built) {
     home = caller_cpu = pc.pin_cpu;
     const std::vector<cvc::logical_cpu> cpus = cvc::placement_cpus(cvc::cpu_set::performance);
@@ -4441,11 +4442,11 @@ struct pool_point {
   }
   pool_point(const pool_point &) = delete;
   pool_point &operator=(const pool_point &) = delete;
-  static cvc::exec_pool &build(cvc::app &app, unsigned workers, bool force_move = false) {
+  static cvc::exec_pool &build(cvc::app &app, unsigned workers, bool force_process_move = false) {
     unpinned_scope u;
     cvc::pool_options o;
     o.threads = workers;
-    o.force_move = force_move;
+    o.force_process_move = force_process_move;
     return app.exec_pool(o);
   }
 };
@@ -8067,9 +8068,10 @@ std::vector<scenario> make_scenarios() {
         "S3c, recorded (S3-Q9's evidence for a rebalancer): shape=uneven makes one child in four "
         "(i % 4 = 0) do 8 times the work (fib `fib` 8 times; the one-thread run and the baseline "
         "run the same total work, so extra.of_groups is the set against an even spread of it), "
-        "and force_move=on builds the pool with pool_options::force_move (its forced process "
-        "moves in the set's groups, and its group moves, which touch the one-thread run and the "
-        "baseline too); either adds extra.forced_moves (the pool's), extra.process_moves (the "
+        "and force_process_move=on builds the pool with pool_options::force_process_move (its "
+        "forced process moves in the set's groups only; no group moves, so the one-thread run and "
+        "the baseline are untouched); either adds extra.forced_moves (the pool's), "
+        "extra.process_moves (the "
         "set's groups' move_counters()) and extra.work_units (fib runs, all told)";
     sc.executors = {"async"};
     sc.sizes = {{"t", {"1", "2", "4", "8"}},
@@ -8077,24 +8079,24 @@ std::vector<scenario> make_scenarios() {
                 {"fib", {"18"}},
                 {"spawn", {"isolated"}},
                 {"shape", {"even", "uneven"}},
-                {"force_move", {"off", "on"}}};
+                {"force_process_move", {"off", "on"}}};
     sc.smoke = {{"t", {"1", "2"}},
                 {"k", {"4"}},
                 {"fib", {"10"}},
                 {"spawn", {"isolated"}},
                 {"shape", {"even", "uneven"}},
-                {"force_move", {"off", "on"}}};
+                {"force_process_move", {"off", "on"}}};
     sc.spawns_threads = true;
     sc.accept = [](const std::string &exec, const point_ctx &pc) {
       const std::string spawn = pc.s("spawn", "isolated"), shape = pc.s("shape", "even");
-      const std::string force = pc.s("force_move", "off");
+      const std::string force = pc.s("force_process_move", "off");
       std::string why;
       if (spawn != "isolated" && spawn != "plain")
         why = "spawn=" + spawn + " is not isolated or plain";
       else if (shape != "even" && shape != "uneven")
         why = "shape=" + shape + " is not even or uneven";
       else if (force != "off" && force != "on")
-        why = "force_move=" + force + " is not off or on";
+        why = "force_process_move=" + force + " is not off or on";
       if (why.empty())
         return true;
       std::printf("  %-28s %-9s %-34s skipped: %s\n", pc.sc.name.c_str(), exec.c_str(),
@@ -8105,9 +8107,10 @@ std::vector<scenario> make_scenarios() {
       const int64_t nt = std::max<int64_t>(1, pc.i("t")), k = std::max<int64_t>(1, pc.i("k"));
       const int64_t n = std::max<int64_t>(0, pc.i("fib"));
       const bool isolated = pc.s("spawn", "isolated") == "isolated";
-      // S3c: shape=uneven, one child in four doing kUnevenWork times the work; force_move=on.
+      // S3c: shape=uneven, one child in four doing kUnevenWork times the work;
+      // force_process_move=on.
       const bool uneven = pc.s("shape", "even") == "uneven";
-      const bool forced = pc.s("force_move", "off") == "on";
+      const bool forced = pc.s("force_process_move", "off") == "on";
       constexpr int64_t kUnevenWork = 8;
       const int64_t heavy = uneven ? (k + 3) / 4 : 0;      // children i with i % 4 == 0
       const int64_t units = k + (kUnevenWork - 1) * heavy; // fib runs, all told

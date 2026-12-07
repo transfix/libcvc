@@ -150,10 +150,10 @@ class KeyOf(unittest.TestCase):
         self.assertIn("shape=uneven", seb.key_of(uneven)[2])
         self.assertNotEqual(seb.key_of(cont), seb.key_of(old))
 
-    def test_s3c_heap_shape_and_force_move_match_records_without_them(self):
+    def test_s3c_heap_shape_and_force_process_move_match_records_without_them(self):
         # Stage 3's S3c gave mt.groups.move a heap key (0 by default: its group moves) and
-        # mt.isolated_spawn shape and force_move keys (even and off by default): a base binary's
-        # points match the candidate's at those values.
+        # mt.isolated_spawn shape and force_process_move keys (even and off by default): a base
+        # binary's points match the candidate's at those values.
         old = rec("mt.groups.move", {"t": 2, "groups": 16, "prog": "fib", "runs": 5,
                                      "steps": 2000})
         new = rec("mt.groups.move", dict(old["params"], heap=0))
@@ -162,10 +162,10 @@ class KeyOf(unittest.TestCase):
         moved = rec("mt.groups.move", dict(old["params"], heap=10000))
         self.assertIn("heap=10000", seb.key_of(moved)[2])
         old = rec("mt.isolated_spawn", {"t": 8, "k": 32, "fib": 18, "spawn": "isolated"})
-        new = rec("mt.isolated_spawn", dict(old["params"], shape="even", force_move="off"))
+        new = rec("mt.isolated_spawn", dict(old["params"], shape="even", force_process_move="off"))
         self.assertEqual(seb.key_of(old), seb.key_of(new))
-        self.assertEqual(seb.param(old, "force_move"), "off")
-        for extra in [{"shape": "uneven"}, {"force_move": "on"}]:
+        self.assertEqual(seb.param(old, "force_process_move"), "off")
+        for extra in [{"shape": "uneven"}, {"force_process_move": "on"}]:
             other = rec("mt.isolated_spawn", dict(new["params"], **extra))
             self.assertNotEqual(seb.key_of(other), seb.key_of(old), extra)
 
@@ -838,14 +838,15 @@ class Gate(unittest.TestCase):
         # whatever their ratio. The even, unforced points (the keys at their defaults, or left
         # out by a base binary) are judged as before.
         p = self.isolated_point
-        run = p([0.95, 0.97, 0.96]) + p([0.94, 0.95, 0.96], shape="even", force_move="off")
-        modes = (p([0.3, 0.3, 0.3], shape="uneven") + p([0.5, 0.5, 0.5], force_move="on") +
-                 p([0.2, 0.2, 0.2], shape="uneven", force_move="on"))
+        run = p([0.95, 0.97, 0.96]) + p([0.94, 0.95, 0.96], shape="even",
+                                             force_process_move="off")
+        modes = (p([0.3, 0.3, 0.3], shape="uneven") + p([0.5, 0.5, 0.5], force_process_move="on") +
+                 p([0.2, 0.2, 0.2], shape="uneven", force_process_move="on"))
         code, out = self.gate(run + modes, *self.ISOLATED_GATE)
         self.assertEqual(code, 0, out)
         self.assertEqual(out.count("PASS"), 1, out)
         self.assertIn("n/a (shape=uneven: recorded, not gated)", out)
-        self.assertIn("n/a (force_move=on: recorded, not gated)", out)
+        self.assertIn("n/a (force_process_move=on: recorded, not gated)", out)
         code, out = self.gate(modes, *self.ISOLATED_GATE)
         self.assertEqual(code, 1, out)
         self.assertIn("every point is n/a", out)

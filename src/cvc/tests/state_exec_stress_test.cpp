@@ -898,7 +898,8 @@ TEST(RandomPrograms, ST02_TheSameUnderFuzzSeeds) {
 // channel prefix registered as a frame group (an isolated document's group), its programs chrooted
 // at its prefix, and its owner's spawn set (drive frame), whose movable children
 // (make_spawn_context's default) compute and report to the document by message; forced moves on
-// (pool_options::force_move). A frame is one pump_all of every document and spawn group: every
+// (pool_options::force_process_move, and force_move's group half with it). A frame is one
+// pump_all of every document and spawn group: every
 // 20th app::exec_pump_frame() (Ariadne's own, at its budget), the rest the host's own pump_all of
 // the same groups on a steps-only budget small enough that a child lives across many pumps and is
 // moved. Document churn: every few dozen frames a document goes, gracefully (its children left to
@@ -989,7 +990,8 @@ public:
     po.deterministic = deterministic;
     po.pump_steps = kSt4Pump;
     po.pump_seconds = kStInf;
-    po.force_move = true;
+    po.force_process_move = true; // the trigger's process moves
+    po.force_move = true;         // and each pump on another thread than the group's last
     app_.exec_pool(po);
   }
   st4_run(const st4_run &) = delete;

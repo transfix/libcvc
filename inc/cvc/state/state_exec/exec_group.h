@@ -63,9 +63,9 @@ struct group_pool_link {
   /// one thread; a single manager also needs one thread to drive the whole app (every pump_all of
   /// its groups, group 0's drivers, direct pumps), which the host keeps.
   bool caller_only = false;
-  /// Stage 3 (S3c.1, S3-Q9): the forced-move trigger's (pool_options::force_move) on a spawn
-  /// group: its pumps counted, and the index in its spawn_peers of the peer its next forced move
-  /// goes to (-1: none yet, so the one after it). The thread that just pumped it writes them,
+  /// Stage 3 (S3c.1, S3-Q9): the forced-move trigger's (pool_options::force_process_move) on a
+  /// spawn group: its pumps counted, and the index in its spawn_peers of the peer its next forced
+  /// move goes to (-1: none yet, so the one after it). The thread that just pumped it writes them,
   /// before it takes the pool's mutex for the pump's release, which orders them before the
   /// next pump's.
   std::uint64_t forced_pumps = 0;

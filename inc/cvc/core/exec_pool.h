@@ -76,15 +76,17 @@ struct pool_options {
   bool priority_weights = false;
   // Give each pump to a thread other than the one that pumped the group last, as
   // CVC_EXEC_FORCE_MOVE=1 does (either turns it on), in both modes: the bench's mt.groups.move
-  // compares the two in one rep.
-  // Stage 3 (S3c; S3-Q9, td 4.13): forced process moves too. Every 10 pumps of a spawn group of a
-  // set of two or more groups (exec_group::options::spawn_peers), on any thread and in every mode
-  // (deterministic mode and threads 0 included), the thread that pumped it posts the group, right
-  // after that pump, a move control for pid -1 to its next peer, round robin over its peers in
-  // creation order, itself skipped, with the walk's cap at 1 << 16 nodes (move_order::max_nodes):
-  // at the group's next drain each movable ready process moves on (td 4.15). A set of one group
-  // makes none.
+  // compares the two in one rep. Groups only: processes stay in their groups.
   bool force_move = false;
+  // Stage 3 (S3c; S3-Q9, td 4.13): forced process moves, as CVC_EXEC_FORCE_PROCESS_MOVE=1 does
+  // (either turns them on). Apart from force_move: either half runs without the other. Every 10
+  // pumps of a spawn group of a set of two or more groups (exec_group::options::spawn_peers), on
+  // any thread and in every mode (deterministic mode and threads 0 included), the thread that
+  // pumped it posts the group, right after that pump, a move control for pid -1 to its next peer,
+  // round robin over its peers in creation order, itself skipped, with the walk's cap at 1 << 16
+  // nodes (move_order::max_nodes): at the group's next drain each movable ready process moves on
+  // (td 4.15). A set of one group makes none.
+  bool force_process_move = false;
 };
 
 // A pool's counters since it was built.
@@ -107,8 +109,8 @@ struct pool_stats {
   unsigned attached = 0;             // groups attached now
   unsigned active_workers = 0; // workers pumping now, less those blocked over 10 ms on a host body
   std::uint64_t fuzz_points = 0; // CVC_EXEC_FUZZ's pool points reached with a seed (S2-Q15)
-  // Stage 3 (S3c, S3-Q9): move controls the forced-move trigger posted (force_move). Each group's
-  // async_scheduler::move_counters() counts the processes they moved and refused.
+  // Stage 3 (S3c, S3-Q9): move controls the forced-move trigger posted (force_process_move). Each
+  // group's async_scheduler::move_counters() counts the processes they moved and refused.
   std::uint64_t forced_moves = 0;
 };
 
