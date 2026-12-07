@@ -13847,6 +13847,8 @@ TEST(AriadneWorldVehicles, EntitiesInOtherCollisionGroupsNeitherTouchNorSteerAro
   EXPECT_GT(passed, 10.0) << "and past it";
   head_on(1, 1, swerve, passed);
   EXPECT_GT(swerve, 0.3) << "in one group they steer around each other";
+}
+
 // ── A generated world's identity on its hosts (WORLD_IDENTITY.md section 6, WI3) ────────────────
 
 namespace {
