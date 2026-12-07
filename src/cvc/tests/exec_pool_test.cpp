@@ -5375,8 +5375,16 @@ TEST(PoolMove, AMoveReturnsForEachDrive) {
       {
         const pm_watchdog guard("pool.move from another thread, " + name);
         std::thread mover([&] { back = pool.move(pid, *to) ? 1 : 0; });
+        // Joined on every way out: a drive that throws fails the test (the guard names a move
+        // that never returns) instead of ending the binary with a joinable thread.
+        struct joiner {
+          std::thread &t;
+          ~joiner() {
+            if (t.joinable())
+              t.join();
+          }
+        } join_mover{mover};
         ss_drive_until(app, set, how, [&] { return back.load() >= 0; });
-        mover.join();
       }
       if (exact) {
         EXPECT_EQ(back.load(), 1);
@@ -5583,4 +5591,146 @@ TEST(PoolMove, NoForcedMovesInASetOfOneOrWithoutForceMove) {
   const pm_forced on = pm_run_forced(0, ss_drive::listed, true, false, 3, 6, 30);
   EXPECT_EQ(on.forced, 9u);
   EXPECT_GT(on.moves, 0u);
+}
+
+// pool.move on the attaching thread of a failed attached source (its pump threw, GR-12), before
+// that thread calls take_failed: false, and it returns (a 60 s hang guard, never a time
+// assertion). A failed group drains nothing and is never woken, so the wait ends at once, as
+// kill_owner's does for its command; take_failed then destroys it (R3a F1).
+TEST(PoolMove, AFailedAttachedSourceEndsTheWait) {
+  cvc::app app;
+  pm_pool(app, 0);
+  cvc::exec_pool &pool = app.exec_pool();
+  auto peers = std::make_shared<std::vector<cvc::state_exec::group_ref>>();
+  std::atomic<bool> arm{false};
+  exec_group::options oa = opts_for(app, "pmf.a");
+  oa.island = false;
+  oa.spawn_peers = peers;
+  oa.pump_hook_for_test = [&](exec_group &) {
+    if (arm.load())
+      throw std::runtime_error("pmf: an exception out of a pump");
+  };
+  exec_group::options ob = opts_for(app, "pmf.b");
+  ob.island = false;
+  ob.spawn_peers = peers;
+  exec_group a(std::move(oa)), b(std::move(ob));
+  peers->push_back(a.route());
+  peers->push_back(b.route());
+  const int pid = a.execute(std::string(kSsLoop));
+  pool.attach(a);
+  pool.attach(b);
+  for (int i = 0; i < 5; ++i)
+    pool.pump_host(0.0);
+  arm = true;
+  for (int i = 0; i < 1000 && !a.failed(); ++i) {
+    pool.pump_host(0.0);
+    pool.wait_for_work(0.001);
+  }
+  ASSERT_TRUE(a.failed()) << "the source never failed";
+  const auto e = app.exec_router().directory().find(pid);
+  ASSERT_TRUE(e && e->group == a.route()) << "the pid is not in the failed source";
+  bool verdict = true;
+  {
+    const pm_watchdog guard("pool.move from the host of a failed attached source");
+    verdict = pool.move(pid, b);
+  }
+  EXPECT_FALSE(verdict);
+  EXPECT_EQ(pool.take_failed().size(), 1u);
+}
+
+// A done (or on_end) that pool.move's or kill_owner's wait runs in its drain of an unattached
+// group cannot wait on a group: this thread holds that group's membership and token, so the wait
+// would be for the drain it is in. Each is refused (std::logic_error) before anything is posted,
+// and the outer move returns with its own verdict (R3a F2).
+TEST(PoolMove, ADoneInAWaitsDrainCannotWait) {
+  cvc::app app;
+  pm_pool(app, 0);
+  cvc::exec_pool &pool = app.exec_pool();
+  cvc::spawn_set set(app, "pmd", ss_opts(2, ss_drive::listed));
+  const std::vector<exec_group *> gs = set.groups();
+  const int p1 = gs[0]->execute(std::string(kSsLoop)); // plain: refused at the source
+  const int p2 = gs[0]->execute(std::string(kSsLoop));
+  pool.pump_all(gs, kPmPump, far_deadline());
+  std::string nested_move = "not called", nested_kill = "not called";
+  ASSERT_TRUE(pool.post_move(p2, *gs[1], [&](bool) {
+    nested_move = pm_raises([&] { pool.move(p2, *gs[1]); });
+    nested_kill = pm_raises([&] { pool.kill_owner("pmd.nobody"); });
+  }));
+  bool verdict = true;
+  {
+    const pm_watchdog guard("pool.move whose drain runs a done that waits on a group");
+    verdict = pool.move(p1, *gs[1]);
+  }
+  EXPECT_FALSE(verdict) << "p1 is plain: refused at the source";
+  EXPECT_EQ(nested_move, "logic_error");
+  EXPECT_EQ(nested_kill, "logic_error");
+  // Outside a drain, the same calls work.
+  EXPECT_FALSE(pool.move(p2, *gs[1])) << "p2 is plain too";
+  EXPECT_NO_THROW(pool.kill_owner("pmd.nobody"));
+}
+
+// pool.move of a pid whose earlier post_move (to a third group) is still queued: the source's
+// drain applies that one first and the new control follows the pid there (the moved-to map), so
+// the wait drains the group the directory names now as well. True, the pid in the move's target,
+// and each done called once (R3b F3). A listed set at threads 0: nothing else drains the groups.
+TEST(PoolMove, AMoveFollowsAPidThatMovedOnMeanwhile) {
+  cvc::app app;
+  pm_pool(app, 0);
+  cvc::exec_pool &pool = app.exec_pool();
+  ss_parent parent(app);
+  ss_ends ends;
+  cvc::spawn_set set(app, "doc", ss_opts(3, ss_drive::listed));
+  const std::vector<exec_group *> gs = set.groups();
+  const int pid = app.exec_router().spawn_targets_of("doc")->place(
+      ss_request(kSsLoop, &parent.ictx, ends.hook()));
+  ASSERT_EQ(ss_group_of(app, pid), gs[0]);
+  pm_pump_until(pool, gs, [&] { return pm_is(*gs[0], pid, process_status::ready); });
+  ASSERT_TRUE(pm_is(*gs[0], pid, process_status::ready));
+  int first_calls = 0;
+  bool first = false;
+  ASSERT_TRUE(pool.post_move(pid, *gs[2], [&](bool v) {
+    ++first_calls;
+    first = v;
+  }));
+  bool verdict = false;
+  {
+    const pm_watchdog guard("pool.move behind a queued post_move");
+    verdict = pool.move(pid, *gs[1]);
+  }
+  EXPECT_EQ(first_calls, 1);
+  EXPECT_TRUE(first) << "the queued move to the third group";
+  EXPECT_TRUE(verdict) << "then on to the second";
+  EXPECT_EQ(ss_group_of(app, pid), gs[1]);
+  EXPECT_EQ(gs[0]->sched().move_counters().moves, 1u);
+  EXPECT_EQ(gs[2]->sched().move_counters().adopted, 1u);
+  EXPECT_EQ(gs[2]->sched().move_counters().moves, 1u);
+}
+
+// post_move's false means its done is never called, for a post refused on the way too: the
+// directory names the source, the source's moved-to map sends the pid on to a group torn down
+// since (its handle closed), and the handle's forward walk refuses the post (group_ref::
+// post_control). Set up by hand: the stale directory entry is what a post_move that read the
+// directory just before the source's drain moved the pid would see (R3b F4).
+TEST(PoolMove, APostRefusedOnTheWayNeverCallsItsDone) {
+  cvc::app app;
+  pm_pool(app, 0);
+  cvc::exec_pool &pool = app.exec_pool();
+  ss_parent parent(app);
+  ss_ends ends;
+  cvc::spawn_set set(app, "doc", ss_opts(3, ss_drive::listed));
+  const std::vector<exec_group *> gs = set.groups();
+  const int pid = app.exec_router().spawn_targets_of("doc")->place(
+      ss_request(kSsLoop, &parent.ictx, ends.hook()));
+  ASSERT_EQ(ss_group_of(app, pid), gs[0]);
+  pm_pump_until(pool, gs, [&] { return pm_is(*gs[0], pid, process_status::ready); });
+  ASSERT_TRUE(pool.move(pid, *gs[1]));
+  const std::vector<exec_group *> target{gs[1]};
+  pool.pump_all(target, pump_budget{0, kInf}, far_deadline()); // its drain adopts it
+  app.exec_router().directory().move(pid, gs[0]->route());     // stale: names the source
+  gs[1]->route().close();                                      // the pid's group: torn down
+  int calls = 0;
+  EXPECT_FALSE(pool.post_move(pid, *gs[2], [&](bool) { ++calls; }));
+  const std::vector<exec_group *> open{gs[0], gs[2]};
+  pool.pump_all(open, kPmPump, far_deadline());
+  EXPECT_EQ(calls, 0) << "a post_move that returned false called its done";
 }
