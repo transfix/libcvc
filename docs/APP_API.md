@@ -1206,10 +1206,11 @@ The pool's calls (`app.exec_pool()`, which is built with the app; any thread):
   not movable, ...; counted in its group's `move_counters().moves_refused`) or its group is torn
   down first. While it waits it follows the pid: the group the app's directory names for it (its
   group, or the one it went on to meanwhile) is drained or waited for in turn, and the wait ends
-  with false when that group is a failed attached group (its pump threw) or the directory names
-  none. Not from inside a pump, a host body or a callback of the pool, the process's own group's
-  pump, or a `done` or `on_end` that the wait of a `kill_owner` or `move` runs in its drain of an
-  unattached group (`std::logic_error`, before anything is posted).
+  with false when that group is a failed attached group (its pump threw), or when the source
+  has failed and the directory names none. Not from inside a pump, a host body or a callback of
+  the pool, the process's own group's pump, or a `done` or `on_end` that the wait of a
+  `kill_owner` or `move` runs in its drain of an unattached group (`std::logic_error`, before
+  anything is posted).
 - `pool.post_move(pid, to, done)`: the same move, posted without waiting, from any thread. True
   when the process's group took it, and `done` (if set) is then called once with the verdict, by
   the group that applies or refuses the move (the process's group, or the group the move is

@@ -2617,7 +2617,8 @@ thread, unless said:
   control posted to the group the directory has it in (4.15, "Moving a process between groups").
   `move` waits for the verdict, getting the source pumped as `kill_owner` does (and the group the
   pid went on to, if it moved meanwhile), and is refused where `kill_owner` is; its wait ends with
-  false when that group is a failed attached group or the directory names none. `post_move` never
+  false when that group is a failed attached group, or the source has failed and the directory
+  names none. `post_move` never
   waits, from any thread; its `done` is called by the group that applies or refuses the control,
   or with false by a destructor, and never for a post refused on the way.
 - `info(pid)`: the row its group last published (`published_process`, S2-Q9; td said
@@ -3777,8 +3778,8 @@ process and posts it to the target, which adopts it with its pid. What moves one
     or the source was torn down first (its destructor's `done(false)`);
   - false from the wait: the group the directory names for `pid` (the source, or the group the pid
     went on to) is a failed attached group (its pump threw; `drain_here` drains nothing there and
-    nothing wakes it until its attaching thread's `take_failed` destroys it), or the directory names
-    no group for it;
+    nothing wakes it until its attaching thread's `take_failed` destroys it), or the source has
+    failed and the directory names no group for it;
   - `std::logic_error`, refused before anything is posted, from inside a pump, a host body or a
     callback of the pool, or from a `done` or `on_end` that the wait of a `kill_owner` or `move`
     runs in its drain of an unattached group (`in_pool_work`, with `wait_drainers`, as

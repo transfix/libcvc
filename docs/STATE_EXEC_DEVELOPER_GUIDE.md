@@ -1476,11 +1476,11 @@ pool.post_move(pid, *kids.groups()[0],            // no wait, any thread
   torn down. Each try of the wait reads the directory again: while the pid has gone on to a live
   group the wait goes on there (the control is forwarded to it), and it ends with false when the
   group the directory names (the source, or where the pid went on to) is a failed attached group
-  (its pump threw; `take_failed`) or the directory names none. It throws `std::logic_error` from
-  inside a pump, a host body or a callback of the pool, the source's own pump, or a `done` or
-  `on_end` that the wait of a `kill_owner` or `move` runs in its drain of an unattached group,
-  before posting anything. A source attached to a thread that never pumps it again keeps it
-  waiting, as `kill_owner`.
+  (its pump threw; `take_failed`), or the source has failed and the directory names none. It
+  throws `std::logic_error` from inside a pump, a host body or a callback of the pool, the
+  source's own pump, or a `done` or `on_end` that the wait of a `kill_owner` or `move` runs in
+  its drain of an unattached group, before posting anything. A source attached to a thread that
+  never pumps it again keeps it waiting, as `kill_owner`.
 - **`pool.post_move(pid, to, done)`** posts the same control and returns at once: true when the
   source took it, then `done` is called once with the verdict, by the group that applies or
   refuses the control (the source, or the group its moved-to map forwards it to), or with false
