@@ -13849,6 +13849,115 @@ TEST(AriadneWorldVehicles, EntitiesInOtherCollisionGroupsNeitherTouchNorSteerAro
   EXPECT_GT(swerve, 0.3) << "in one group they steer around each other";
 }
 
+// OW7i (ARIADNE_WORLDS.md §18.11): an archetype's own navigator settings (`nav:`, vehicle_nav), as
+// the demos keep one per vehicle type: how near its goal nav@1 has arrived, and what its navigator
+// senses. Its vehicles have navigators of their own, made with them; the others keep the world's.
+TEST(AriadneWorldVehicles, AnArchetypeHasNavigatorSettingsOfItsOwn) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  // What is wrong is said.
+  const auto error = [](const std::string &archetype) {
+    cvc::app app;
+    register_world_block(app);
+    LoadResult bad =
+        load_string(app, "world:\n  vehicles:\n    archetypes:\n      v: " + archetype +
+                             "\nscene:\n  nodes: []\n");
+    world_rules x = default_world_rules();
+    const Value *block = find_world_block(bad);
+    return block ? parse_world_block(*block, x) : std::string("no world: block");
+  };
+  EXPECT_EQ(error("{ nav: { goal_radius: 9, rays: 40, range: 30, fov: 180, sense_every: 2 } }"),
+            "");
+  EXPECT_NE(error("{ nav: { rays: 0 } }").find("nav: rays: expects a whole number"),
+            std::string::npos);
+  EXPECT_NE(error("{ nav: { sense_every: 1.5 } }").find("whole number"), std::string::npos);
+  EXPECT_NE(error("{ nav: { fov: 400 } }").find("nav: fov:"), std::string::npos);
+  EXPECT_NE(error("{ nav: { goal_radius: -1 } }").find("nav: goal_radius:"), std::string::npos);
+  EXPECT_NE(error("{ nav: 3 }").find("nav: expects a map"), std::string::npos);
+
+  const std::string doc =
+      std::string("requires: [scene.physics]\n") +
+      "world:\n"
+      "  vehicles:\n"
+      "    archetypes:\n"
+      "      humvee: { plant: kinematic, vehicle: humvee, controllers: [nav@1] }\n"
+      "      scout: { plant: kinematic, vehicle: humvee, controllers: [nav@1],\n"
+      "               nav: { goal_radius: 12, rays: 40, range: 30, fov: 180,\n"
+      "                      sense_every: 2 } }\n" +
+      kGymSquare;
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("archetype_nav", doc).string());
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  bool parsed = false;
+  for (const vehicle_archetype &a : v->archetypes())
+    if (a.id == "scout") {
+      parsed = true;
+      EXPECT_EQ(a.nav.goal_radius, 12.0);
+      EXPECT_EQ(a.nav.rays, 40);
+      EXPECT_EQ(a.nav.range, 30.0);
+      EXPECT_DOUBLE_EQ(a.nav.fov, 3.14159265358979323846);
+      EXPECT_EQ(a.nav.sense_every, 2);
+    } else {
+      EXPECT_FALSE(a.nav.any()) << a.id;
+    }
+  ASSERT_TRUE(parsed);
+  v->set_wander(false);
+  const auto spawn = [&](const std::string &arch, double y) {
+    entity_spec s;
+    s.archetype = arch;
+    s.placed = true;
+    s.x = -30.0;
+    s.y = y;
+    s.yaw = 0.0;
+    std::string why;
+    const std::uint64_t id = v->spawn(s, &why);
+    EXPECT_NE(id, 0u) << why;
+    return id;
+  };
+  const std::uint64_t h = spawn("humvee", -20.0), s = spawn("scout", 20.0);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  tick();
+  tick();
+  const auto info = [&](std::uint64_t id) {
+    for (const entity_info &e : v->entities())
+      if (e.id == id)
+        return e;
+    return entity_info{};
+  };
+  const entity_info hi = info(h), si = info(s);
+  ASSERT_TRUE(hi.placed && si.placed);
+  EXPECT_NEAR(si.reach - hi.reach, 12.0 - 3.0, 1e-9) << "its goal radius, not the world's 3 m";
+  std::vector<std::uint8_t> occ;
+  int rows = 0, cols = 0;
+  EXPECT_TRUE(v->belief("kinematic@scout", occ, rows, cols)) << "a navigator of its own";
+  EXPECT_TRUE(v->belief("kinematic", occ, rows, cols)) << "the others' is the world's";
+
+  // Arriving: each drives at a goal 40 m ahead; the scout is there 12 m out, the Humvee 3 m out.
+  ASSERT_TRUE(v->set_goal(h, 10.0, -20.0));
+  ASSERT_TRUE(v->set_goal(s, 10.0, 20.0));
+  double h_at = -1.0, s_at = -1.0; // how far from its goal each was when it first arrived
+  for (int i = 0; i < 400 && (h_at < 0.0 || s_at < 0.0); ++i) {
+    tick();
+    const entity_info a = info(h), b = info(s);
+    if (h_at < 0.0 && a.reached)
+      h_at = std::hypot(a.goal_x - a.x, a.goal_y - a.y);
+    if (s_at < 0.0 && b.reached)
+      s_at = std::hypot(b.goal_x - b.x, b.goal_y - b.y);
+  }
+  ASSERT_GE(h_at, 0.0) << "the Humvee arrived";
+  ASSERT_GE(s_at, 0.0) << "the scout arrived";
+  EXPECT_LE(h_at, hi.reach + 1e-9);
+  EXPECT_LE(s_at, si.reach + 1e-9);
+  EXPECT_GT(s_at, hi.reach) << "the scout arrived farther out than a Humvee may: " << s_at;
+}
+
 // OW7j (ARIADNE_WORLDS.md §18.11): a document's world recorded as an input trace and replayed,
 // in place of sim_world's nav_trace_*. A run whose host spawns entities (a Jolt Humvee among
 // them when the build has Jolt), sends them to goals, pushes one and sets another's pose

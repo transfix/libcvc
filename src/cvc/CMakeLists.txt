@@ -109,6 +109,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/physics/plant_log_scene.h
   ../../inc/cvc/physics/jolt_rollout.h
   ../../inc/cvc/physics/mujoco_robot.h
+  ../../inc/cvc/physics/walk_policy.h
+  ../../inc/cvc/physics/g1_walker.h
   ../../inc/cvc/state/state_hash_partition.h
   ../../inc/cvc/state/distributed_state_session.h
   ../../inc/cvc/state/state_transport.h
@@ -506,6 +508,11 @@ set(SOURCE_FILES
   physics/plant_log_scene.cpp
   physics/jolt_rollout.cpp
   physics/mujoco_robot.cpp
+  # The G1's walking policy (docs/MUJOCO.md, "Walking"): its weights (unitree_rl_gym, BSD-3-Clause,
+  # the notice in the file) compile to nothing without CVC_WITH_MUJOCO.
+  physics/walk_policy.cpp
+  physics/g1_rlgym_weights.cpp
+  physics/g1_walker.cpp
   state/state_change_journal.cpp
   state/state_subscription_router.cpp
   state/state_sync_adapter.cpp
