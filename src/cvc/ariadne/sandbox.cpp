@@ -64,6 +64,16 @@ constexpr std::string_view kSafeVerbs[] = {
     "ws-send",
 };
 
+// The host verbs a sandboxed program never gets, granted or not, and why: what each runs is
+// native code the sandbox cannot confine, as its data: block may not name it either.
+struct UngrantedVerb {
+  std::string_view name, why;
+};
+constexpr UngrantedVerb kUngranted[] = {
+    // A generator (data.h) reads what its parameters name, any file, and its work has no bound.
+    {"data-generate", "a dataset made by a generator runs native code over its parameters"},
+};
+
 constexpr std::string_view kConfined[] = {"inspect", "kill", "pause", "ps", "resume"};
 
 // The major brands of an MP4 video's ftyp box (ISO/IEC 14496-12 and -14, DASH, Apple's M4V).
@@ -166,20 +176,37 @@ std::string_view plain_form(std::string_view name) {
     return name.substr(0, name.size() - kAsync.size());
   return name;
 }
+
+const UngrantedVerb *ungranted(std::string_view name) {
+  const std::string_view plain = plain_form(name);
+  for (const UngrantedVerb &u : kUngranted)
+    if (u.name == plain)
+      return &u;
+  return nullptr;
+}
 } // namespace
 
 bool sandbox_safe_verb(std::string_view name) {
   return std::binary_search(std::begin(kSafeVerbs), std::end(kSafeVerbs), plain_form(name));
 }
 
+bool sandbox_ungranted_verb(std::string_view name) { return ungranted(name) != nullptr; }
+
 bool sandbox_verb_allowed(const ScopePrincipal &who, std::string_view name) {
-  if (who.local() || sandbox_safe_verb(name))
+  if (who.local())
+    return true;
+  if (sandbox_ungranted_verb(name))
+    return false;
+  if (sandbox_safe_verb(name))
     return true;
   const std::string_view plain = plain_form(name);
   return std::find(who.host_verbs.begin(), who.host_verbs.end(), plain) != who.host_verbs.end();
 }
 
 std::string sandbox_verb_refusal(const std::string &principal, std::string_view name) {
+  if (const UngrantedVerb *u = ungranted(name))
+    return std::string(name) + ": a sandboxed document (" + principal +
+           ") may not call it, granted or not: " + std::string(u->why) + " (ARIADNE_SHELL.md 4.12)";
   return std::string(name) + ": a sandboxed document (" + principal +
          ") may not call it without a grant (ARIADNE_SHELL.md 4.12; the shell entry's verbs: "
          "list grants one by name)";

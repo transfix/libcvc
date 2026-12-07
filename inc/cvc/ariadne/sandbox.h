@@ -10,9 +10,10 @@
 //   - Host verbs and functions. A sandboxed program keeps the DSL's own builtins and intrinsics
 //     and the host verbs below (sandbox_safe_verbs); every other host verb or function is bound to
 //     one that raises a PermissionError naming it and the principal, unless the principal was
-//     granted it by name (ScopePrincipal::host_verbs). (has? NAME) is false for those, and a
-//     required one in its requires: refuses the mount. The Runtime applies it as it builds each
-//     program's environment (finish_context, the init lane, a spawned child).
+//     granted it by name (ScopePrincipal::host_verbs); a few it never gets, granted or not
+//     (sandbox_ungranted_verb: data-generate). (has? NAME) is false for those, and a required one
+//     in its requires: refuses the mount. The Runtime applies it as it builds each program's
+//     environment (finish_context, the init lane, a spawned child).
 //   - Processes. (ps), (inspect), (kill), (pause) and (resume) see and touch only the processes
 //     under its own scope, and it may have at most kSandboxMaxProcesses of them live at once.
 //   - Channels. It names no '/'-global, and of the runtime's '#' channels only its own tick and
@@ -63,10 +64,16 @@ bool sandboxed_principal(const std::string &principal);
 // document anyway), and the network verbs SH11 binds to its principal's own origin. Sorted.
 std::span<const std::string_view> sandbox_safe_verbs();
 bool sandbox_safe_verb(std::string_view name);
+// The host verbs a sandboxed program never gets, granted or not, as what each runs is native code
+// the sandbox cannot confine: (data-generate), since a generator reads whatever file its
+// parameters name and its work has no bound, so a sandboxed document's data: block may not name
+// one either.
+bool sandbox_ungranted_verb(std::string_view name);
 // Whether a program running as `who` may call host verb `name`: a local one any, a sandboxed one
-// a safe one or one it was granted by name.
+// a safe one or one it was granted by name, never an ungranted one.
 bool sandbox_verb_allowed(const ScopePrincipal &who, std::string_view name);
-// The PermissionError's text for host verb `name` refused to `principal`.
+// The PermissionError's text for host verb `name` refused to `principal`: without a grant, or,
+// for an ungranted one, granted or not.
 std::string sandbox_verb_refusal(const std::string &principal, std::string_view name);
 
 // The DSL intrinsics a sandboxed program keeps, confined to the processes under its own scope.

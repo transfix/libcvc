@@ -16,9 +16,9 @@
 #include <cvc/ariadne/loader.h>   // load_file / LoadResult / ChannelDecl / sources_changed
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene, realized here
 #include <cvc/ariadne/oidc_host.h>
-#include <cvc/ariadne/principal.h> // (data-open, data-load): a sandboxed caller's principal
+#include <cvc/ariadne/principal.h> // (data-*): a sandboxed caller's principal
 #include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
-#include <cvc/ariadne/sandbox.h>  // (data-open, data-load): what a sandboxed caller may read
+#include <cvc/ariadne/sandbox.h>  // (data-*): what a sandboxed caller may read or call
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
@@ -1010,9 +1010,15 @@ void AppRuntime::ensure_intrinsics() {
               }
               return se::value_t(live("data-open")->bind(prefix, spec));
             });
+        // A sandboxed caller never gets it, granted or not (sandbox_ungranted_verb), as its data:
+        // block may not name a generator: the sandbox binds it to a refusal first, and this one
+        // holds wherever that did not.
         se::builtins::register_fn(
             env, "data-generate",
-            [live, text, name, prefix, base](std::span<const se::value_t> a) -> se::value_t {
+            [app, live, text, name, prefix, base](std::span<const se::value_t> a) -> se::value_t {
+              if (const ScopePrincipal who = scope_principal(*app, prefix); !who.local())
+                throw se::dsl_error("PermissionError",
+                                    sandbox_verb_refusal(who.principal, "data-generate"));
               if (a.size() < 2 || a.size() > 3)
                 throw se::dsl_error("TypeError",
                                     "data-generate: expected NAME GENERATOR [PARAMS], got " +

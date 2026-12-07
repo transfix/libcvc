@@ -5411,7 +5411,10 @@ or host can write as well.
   on the sandbox's list, and what arrives is checked again (ARIADNE_SHELL.md 4.12). Anything else
   is a `PermissionError` at the call.
 - `(data-generate NAME GENERATOR [PARAMS])` points `data.NAME` at a made dataset, PARAMS a JSON
-  object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`.
+  object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`. A sandboxed document
+  never has it, even when the shell grants it: a generator runs native code over its parameters,
+  which may name any file, so the call is a `PermissionError` and `(has? "data-generate")` is
+  false, as its `data:` block may not name a generator (ARIADNE_SHELL.md 4.12).
 - Both resolve a relative path against the directory of the calling program's document: a mounted
   document's programs use its own, as its `data:` block does.
 - `(data-open NAME FILE [AS])` points `data.NAME` at a file the user picked and starts reading it.

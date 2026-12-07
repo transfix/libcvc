@@ -228,6 +228,14 @@ init: (state-set "inits" "1")
 root:
   - text: lister
 )";
+// ... one that would like a generator, which no grant gives a sandboxed document, beside a verb
+// the sheet may grant.
+const char *const kGen = R"(meta: { name: Gen, min_libcvc: "0.0.0" }
+requires: [{name: data-generate, optional: true}, notify-list]
+init: (state-set "inits" "1")
+root:
+  - text: gen
+)";
 
 // The shell: a slot whose opening: settings are at settings.opening, which grants request.open
 // and puts keys and network origins to the user.
@@ -278,6 +286,7 @@ struct Opening {
     write_doc(dir.path, "keys.ari", kKeys);
     write_doc(dir.path, "maybe.ari", kMaybe);
     write_doc(dir.path, "lister.ari", kVerb);
+    write_doc(dir.path, "gen.ari", kGen);
     write_doc(dir.path, "feed.ari", kFeed);
     write_doc(dir.path, "notes.txt", "not a document\n");
     if (net) {
@@ -426,6 +435,21 @@ TEST(AriadneOpening, AHostVerbItAsksForIsOnTheSheetAndAllowedByIt) {
       << s.entry("lister", "error");
   EXPECT_EQ(run_in(s.rt(), "ui.shell.includes.lister", "(notify-list)"), "")
       << "the sheet granted it by name";
+}
+
+// A verb no grant gives a sandboxed document (data-generate) is not put to the user, as allowing it
+// would give nothing: the sheet asks only for what it may grant, and the call is refused after.
+TEST(AriadneOpening, AnUngrantedVerbIsNotOnTheSheet) {
+  Opening s("sh14_ungranted");
+  ASSERT_EQ(s.open("gen", s.uri("gen.ari")), "asking") << s.entry("gen", "error");
+  EXPECT_EQ(s.entry("gen", "asking"), "verb:notify-list");
+  ASSERT_TRUE(s.sheet_up());
+  EXPECT_FALSE(contains(s.be.all(), "data-generate")) << s.be.all();
+  s.click("Allow");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.entry("gen", "status") == "open"; }))
+      << s.entry("gen", "error");
+  const std::string how = run_in(s.rt(), "ui.shell.includes.gen", "(data-generate \"w\" \"x\")");
+  EXPECT_TRUE(contains(how, "data-generate: ") && contains(how, "granted or not")) << how;
 }
 
 TEST(AriadneOpening, CancelRunsNothing) {

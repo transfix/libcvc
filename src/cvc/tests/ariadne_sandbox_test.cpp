@@ -364,6 +364,36 @@ TEST(AriadneSandbox, HostVerbsAreRefusedByNameUnlessGranted) {
   EXPECT_EQ(val(app, "shell.quit"), "true");
 }
 
+// No grant gives a sandboxed document (data-generate): a generator runs native code over its
+// parameters, which may name any file, so it is refused granted or not, as a data: block's
+// generator is, and (has?) says so. A grant beside it still holds; a local program keeps it.
+TEST(AriadneSandbox, DataGenerateIsNeverGranted) {
+  cvc::app app;
+  Loaded doc(app, "shell", "ungranted");
+  AppRuntime &art = doc.art;
+  const std::string box = "shell.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("file:/tmp/apps", {"data-generate", "data-load"})),
+            "");
+  EXPECT_TRUE(sandbox_ungranted_verb("data-generate"));
+  EXPECT_FALSE(sandbox_ungranted_verb("data-load"));
+  EXPECT_FALSE(sandbox_verb_allowed(scope_principal(app, box), "data-generate"));
+  EXPECT_TRUE(sandbox_verb_allowed(scope_principal(app, box), "data-load"));
+  EXPECT_TRUE(sandbox_verb_allowed(as("local"), "data-generate"));
+  const std::string how = run_in(art, box, "(data-generate \"w\" \"generated_world\" \"{}\")");
+  EXPECT_TRUE(contains(how, "PermissionError: data-generate: a sandboxed document "
+                            "(file:/tmp/apps) may not call it, granted or not"))
+      << how;
+  EXPECT_TRUE(DataStore::of(app)->resolve(box + ".data.w").empty()) << "nothing was bound";
+  ASSERT_EQ(run_in(art, box,
+                   "(begin (state-set \"gen\" (has? \"data-generate\"))"
+                   " (state-set \"load\" (has? \"data-load\")))"),
+            "");
+  EXPECT_EQ(val(app, box + ".gen"), "false");
+  EXPECT_EQ(val(app, box + ".load"), "true");
+  ASSERT_EQ(run_in(art, "shell", "(state-set \"gen\" (has? \"data-generate\"))"), "");
+  EXPECT_EQ(val(app, "shell.gen"), "true");
+}
+
 TEST(AriadneSandbox, ItSeesAndStopsOnlyItsOwnProcesses) {
   cvc::app app;
   Loaded doc(app, "shell", "processes");
@@ -746,6 +776,51 @@ root:
   EXPECT_TRUE(DataStore::of(app)->wait(at + "data.t", 10))
       << "the one on the list loads: "
       << val(app, at + "data.t.status") + " " + val(app, at + "data.t.error");
+}
+
+// A mount granted (data-generate) runs no generator, as its data: block may not name one: the call
+// is refused, the generator never runs and nothing is bound, while the data-load granted beside it
+// works. A mount that requires the verb is refused, named, granted or not.
+TEST_F(MountFixture, AGrantedDataGenerateRunsNoGenerator) {
+  const auto ran = std::make_shared<std::atomic<int>>(0);
+  register_data_generator(app, "sh12_reads", [ran](DataDecode &) {
+    ++*ran; // a generator reads what its params name: here, a file outside the mount
+    return std::vector<cvc::archive::file>{};
+  });
+  write_file(dir, "secret.obj", "v 0 0 0\n");
+  write_file(dir, "apps/t.json", "{\"a\": 1}");
+  const fs::path doc = write_file(dir, "apps/dg.ari", R"(meta: { name: Dg, min_libcvc: "0.0.0" }
+init: |
+  (state-set "gen" (try (begin (data-generate "w" "sh12_reads" "{\"mesh\": \"../secret.obj\"}")
+                               "called")
+                        (catch (e) (get-attr e "message"))))
+  (state-set "has" (has? "data-generate"))
+  (state-set "t" (begin (data-load "t" "t.json") "called"))
+root:
+  - text: hi
+)");
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.dg.verbs").value("data-generate, data-load");
+  ASSERT_EQ(open("dg", doc), "open") << error("dg");
+  const std::string at = "ui.shell.includes.dg.";
+  ASSERT_TRUE(pump_until(rt(), [&] { return !val(app, at + "t").empty(); })) << "its init ran";
+  EXPECT_TRUE(contains(val(app, at + "gen"), "data-generate: ")) << val(app, at + "gen");
+  EXPECT_TRUE(contains(val(app, at + "gen"), "granted or not")) << val(app, at + "gen");
+  EXPECT_EQ(val(app, at + "has"), "false");
+  EXPECT_TRUE(DataStore::of(app)->resolve(at + "data.w").empty()) << "nothing was bound";
+  EXPECT_EQ(val(app, at + "t"), "called");
+  EXPECT_TRUE(DataStore::of(app)->wait(at + "data.t", 10))
+      << val(app, at + "data.t.status") + " " + val(app, at + "data.t.error");
+  EXPECT_EQ(ran->load(), 0) << "the generator never ran";
+  const fs::path req = write_file(dir, "apps/req.ari", R"(meta: { name: Req, min_libcvc: "0.0.0" }
+requires: [data-generate]
+root:
+  - text: hi
+)");
+  tree("ui.shell.apps.req.verbs").value("data-generate");
+  EXPECT_EQ(open("req", req), "refused");
+  EXPECT_TRUE(contains(error("req"), "may not call, granted or not: data-generate"))
+      << error("req");
 }
 
 TEST_F(MountFixture, SceneFilesOffTheListAreRefused) {

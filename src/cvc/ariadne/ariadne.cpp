@@ -9797,9 +9797,12 @@ bool Runtime::Impl::open_by_opening(MountSlot &slot, const MountsSpec &spec, con
   for (const HostRequirement &q : r.wrapper.requirements) {
     if (q.name == "net.origin" && asks_origins)
       origins.insert(origins.end(), q.origins.begin(), q.origins.end());
+    // An ungranted verb is not put to the user: allowing it would give nothing (a required one
+    // refuses the mount, sandbox_mount_refusal).
     if (is_capability_token(q.name) || is_grant_token(q.name) || core_names().count(q.name) ||
-        !has_function(q.name) || sandbox_safe_verb(q.name) || entry_verbs.count(q.name) ||
-        ans.allowed.count(kVerbAsk + q.name) || ans.denied.count(kVerbAsk + q.name) ||
+        !has_function(q.name) || sandbox_safe_verb(q.name) || sandbox_ungranted_verb(q.name) ||
+        entry_verbs.count(q.name) || ans.allowed.count(kVerbAsk + q.name) ||
+        ans.denied.count(kVerbAsk + q.name) ||
         std::find(verbs.begin(), verbs.end(), q.name) != verbs.end())
       continue;
     verbs.push_back(q.name);
@@ -12775,11 +12778,16 @@ std::string Runtime::Impl::sandbox_mount_refusal(const Widget &wrapper, const Sc
       who = up;
   if (who.local())
     return std::string();
-  std::string denied;
+  std::string denied, ungranted; // ... and those no grant gives a sandbox (data-generate)
   for (const HostRequirement &q : wrapper.requirements)
     if (!q.optional && !is_capability_token(q.name) && !is_grant_token(q.name) &&
-        !core_names().count(q.name) && !sandbox_verb_allowed(who, q.name) && has_function(q.name))
-      denied += (denied.empty() ? "" : ", ") + q.name;
+        !core_names().count(q.name) && !sandbox_verb_allowed(who, q.name) && has_function(q.name)) {
+      std::string &list = sandbox_ungranted_verb(q.name) ? ungranted : denied;
+      list += (list.empty() ? "" : ", ") + q.name;
+    }
+  if (!ungranted.empty())
+    return "it requires what a sandboxed document (" + who.principal +
+           ") may not call, granted or not: " + ungranted + " (ARIADNE_SHELL.md 4.12)";
   if (!denied.empty())
     return "it requires what a sandboxed document (" + who.principal +
            ") may not call without a grant: " + denied +

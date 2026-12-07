@@ -1291,9 +1291,13 @@ mounts or loads in turn):
   async verb's `-async` form is safe, or granted, as its plain form is.
   `(has? NAME)` is false for a denied one. **The list per principal** is `ScopePrincipal::host_verbs`, from the
   entry's `shell.apps.<as>.verbs`, which only the shell's document writes; a required `requires:`
-  entry naming a denied verb refuses the mount, an optional one does not. A mount inside a
-  sandboxed document gets no verb that document lacks (it writes its own `mounts:` entries). A
-  call the static scan sees to a denied verb is not refused at mount: it raises when it runs.
+  entry naming a denied verb refuses the mount, an optional one does not. `data-generate` is
+  never granted (`sandbox_ungranted_verb`): a generator runs native code over its parameters,
+  which may name any file, as a `data:` entry's generator does, so the verb raises, `(has?)` is
+  false and a required one refuses the mount, whatever the entry's `verbs:` or the opening sheet
+  say; the sheet does not ask for it. A mount inside a sandboxed document gets no verb that
+  document lacks (it writes its own `mounts:` entries). A call the static scan sees to a denied
+  verb is not refused at mount: it raises when it runs.
 - **Processes.** `(ps)` and `(inspect)` are confined to the processes under its scope (every mount
   shares the Runtime's owner, so the owner rule alone did not); `(kill)`, `(pause)` and `(resume)`
   of another's raise; at most `kSandboxMaxProcesses` (64) live at once.
