@@ -5201,23 +5201,25 @@ struct is_world {
 
 // mt.isolated_spawn's run: `parent` submitted to w's group under `owner` (the spawn set's, so its
 // spawn-isolated finds the set), then pool.pump_all rounds of `round` (w's group first, then the
-// set's groups when there is one; kGroupSlice) until the parent has ended, which the meter, when
-// given, brackets. Then rounds until no group of `round` has a live process or a spawn entry not
-// yet applied (async_scheduler::live_processes), so out.steps holds every child's last steps (a
-// child's last steps can follow its msg-send). The parent's result is checked against `expect`.
+// set's groups when there is one; each pump `budget`, kGroupSlice unless mt.isolated_spawn's
+// pump_steps says otherwise) until the parent has ended, which the meter, when given, brackets.
+// Then rounds until no group of `round` has a live process or a spawn entry not yet applied
+// (async_scheduler::live_processes), so out.steps holds every child's last steps (a child's last
+// steps can follow its msg-send). The parent's result is checked against `expect`.
 // Then each group's processes are counted, the parent left out (children[g]), and reaped; after a
 // failure, what is still live is killed first, round by round, so no spawn entry is left in
 // flight for the set's teardown. Returns the time from the submit to the parent's end.
 int64_t run_isolated(cvc::exec_pool &pool, is_world &w, const std::vector<se::exec_group *> &round,
                      const se::value_t &parent, const std::string &owner, const std::string &expect,
-                     double timeout, meter *m, groups_out &out, std::vector<int64_t> &children) {
+                     double timeout, meter *m, groups_out &out, std::vector<int64_t> &children,
+                     se::pump_budget budget = kGroupSlice) {
   std::vector<uint64_t> steps0;
   for (se::exec_group *g : round)
     steps0.push_back(g->sched().get_stats().total_steps);
   const auto deadline = clk::now() + std::chrono::duration<double>(timeout);
   const auto pump = [&] {
     for (se::exec_group *g :
-         pool.pump_all(round, kGroupSlice, std::chrono::steady_clock::time_point::max()))
+         pool.pump_all(round, budget, std::chrono::steady_clock::time_point::max()))
       if (out.error.empty())
         out.error = g->opts().name + " failed: a C++ exception escaped its pump";
     ++out.rounds;
@@ -8070,26 +8072,35 @@ std::vector<scenario> make_scenarios() {
         "run the same total work, so extra.of_groups is the set against an even spread of it), "
         "and force_process_move=on builds the pool with pool_options::force_process_move (its "
         "forced process moves in the set's groups only; no group moves, so the one-thread run and "
-        "the baseline are untouched); either adds extra.forced_moves (the pool's), "
-        "extra.process_moves (the "
-        "set's groups' move_counters()) and extra.work_units (fib runs, all told)";
+        "the baseline are untouched). The trigger moves a group's children on its every 10th "
+        "pump, and at the slice the children end within a pump or two: pump_steps=N pumps every "
+        "group N steps at a time (the default, slice, is kGroupSlice), so the children live "
+        "dozens of pumps and move. A forced point takes pump_steps=N (one at the slice, or at "
+        "t=1, a set of one group, would move nothing, and is skipped), and fails when spawn="
+        "isolated and no child moved; pump_steps=N with force_process_move=off is its unforced "
+        "twin. shape=uneven, force_process_move=on or pump_steps=N adds extra.forced_moves (the "
+        "pool's), extra.process_moves (the set's groups' move_counters()) and extra.work_units "
+        "(fib runs, all told)";
     sc.executors = {"async"};
     sc.sizes = {{"t", {"1", "2", "4", "8"}},
                 {"k", {"32"}},
                 {"fib", {"18"}},
                 {"spawn", {"isolated"}},
                 {"shape", {"even", "uneven"}},
-                {"force_process_move", {"off", "on"}}};
+                {"force_process_move", {"off", "on"}},
+                {"pump_steps", {"slice", "20000"}}};
     sc.smoke = {{"t", {"1", "2"}},
                 {"k", {"4"}},
                 {"fib", {"10"}},
                 {"spawn", {"isolated"}},
                 {"shape", {"even", "uneven"}},
-                {"force_process_move", {"off", "on"}}};
+                {"force_process_move", {"off", "on"}},
+                {"pump_steps", {"slice", "256"}}};
     sc.spawns_threads = true;
     sc.accept = [](const std::string &exec, const point_ctx &pc) {
       const std::string spawn = pc.s("spawn", "isolated"), shape = pc.s("shape", "even");
       const std::string force = pc.s("force_process_move", "off");
+      const std::string pump = pc.s("pump_steps", "slice");
       std::string why;
       if (spawn != "isolated" && spawn != "plain")
         why = "spawn=" + spawn + " is not isolated or plain";
@@ -8097,6 +8108,14 @@ std::vector<scenario> make_scenarios() {
         why = "shape=" + shape + " is not even or uneven";
       else if (force != "off" && force != "on")
         why = "force_process_move=" + force + " is not off or on";
+      else if (pump != "slice" && pc.i("pump_steps") < 1)
+        why = "pump_steps=" + pump + " is not slice or a step count";
+      else if (force == "on" && pump == "slice")
+        why = "force_process_move=on needs pump_steps=N: at the slice the children end before "
+              "their groups' 10th pumps, so nothing would move";
+      else if (force == "on" && pc.i("t") < 2)
+        why = "force_process_move=on needs t of 2 or more: a set of one group makes no forced "
+              "move";
       if (why.empty())
         return true;
       std::printf("  %-28s %-9s %-34s skipped: %s\n", pc.sc.name.c_str(), exec.c_str(),
@@ -8108,9 +8127,15 @@ std::vector<scenario> make_scenarios() {
       const int64_t n = std::max<int64_t>(0, pc.i("fib"));
       const bool isolated = pc.s("spawn", "isolated") == "isolated";
       // S3c: shape=uneven, one child in four doing kUnevenWork times the work;
-      // force_process_move=on.
+      // force_process_move=on; pump_steps=N, pumps of N steps (accept took a positive N), the
+      // forced points' and their unforced twins'.
       const bool uneven = pc.s("shape", "even") == "uneven";
       const bool forced = pc.s("force_process_move", "off") == "on";
+      const bool narrow = pc.s("pump_steps", "slice") != "slice";
+      const se::pump_budget budget =
+          narrow
+              ? se::pump_budget{static_cast<std::uint64_t>(pc.i("pump_steps")), kGroupSlice.seconds}
+              : kGroupSlice;
       constexpr int64_t kUnevenWork = 8;
       const int64_t heavy = uneven ? (k + 3) / 4 : 0;      // children i with i % 4 == 0
       const int64_t units = k + (kUnevenWork - 1) * heavy; // fib runs, all told
@@ -8198,11 +8223,20 @@ std::vector<scenario> make_scenarios() {
         };
         const std::pair<uint64_t, uint64_t> moves0 = set_moves();
         const cvc::pool_stats s0 = pp.pool.stats();
-        run_isolated(pp.pool, w, round, parent, owner, expect, pc.cfg.timeout, &m, out, children);
+        run_isolated(pp.pool, w, round, parent, owner, expect, pc.cfg.timeout, &m, out, children,
+                     budget);
         const cvc::pool_stats s1 = pp.pool.stats();
         const std::pair<uint64_t, uint64_t> moves1 = set_moves();
         if (!out.error.empty())
           o.fail(out.error);
+        // A forced point whose children moved nothing measured no move (accept left only t of 2
+        // or more and pump_steps=N to it). The counter of a group's pumps carries across reps, so
+        // a rep's moves may differ from the next one's by a trigger a group.
+        if (o.ok && forced && isolated && moves1.first == moves0.first)
+          o.fail("force_process_move=on: no child moved (" +
+                 istr(int64_t(s1.forced_moves - s0.forced_moves)) + " forced moves posted, " +
+                 istr(int64_t(out.rounds)) + " rounds of " + istr(int64_t(budget.steps)) +
+                 " steps)");
         // The groups the children ran in: the set's (isolated), the parent's (plain).
         const std::vector<int64_t> per(children.begin() + (isolated ? 1 : 0),
                                        isolated ? children.end() : children.begin() + 1);
@@ -8243,7 +8277,7 @@ std::vector<scenario> make_scenarios() {
           o.extra.i("children_with_parent", children[0]);
         // S3c's modes: the moves the pool forced, and those the set's groups made
         // (children_per_group counts each child in the group it ended in).
-        if (uneven || forced)
+        if (uneven || forced || narrow)
           o.extra.i("forced_moves", int64_t(s1.forced_moves - s0.forced_moves))
               .i("process_moves", int64_t(moves1.first - moves0.first))
               .i("process_moves_refused", int64_t(moves1.second - moves0.second))

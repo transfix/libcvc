@@ -2985,7 +2985,7 @@ jobs:
             bench: |
               mt.groups --size t=8 --size groups=8 --size runs=1 --size pump=fork_join,continuous --size shape=even
               mt.cross_group_msg --size t=4 --size k=4 --size m=20 --size pump=fork_join,continuous
-              mt.isolated_spawn --size t=4 --size k=8 --size fib=14 --size shape=even --size force_process_move=off
+              mt.isolated_spawn --size t=4 --size k=8 --size fib=14 --size shape=even --size force_process_move=off --size pump_steps=slice
     concurrency:
       group: ci-${{ github.ref }}-sanitizers-${{ matrix.name }}
       cancel-in-progress: true
@@ -3029,7 +3029,7 @@ jobs:
         mt.multi_exec --size t=8 --size runs=1
         mt.groups --size t=8 --size groups=8 --size runs=1 --size pump=fork_join,continuous --size shape=even
         mt.cross_group_msg --size t=4 --size k=4 --size m=20 --size pump=fork_join,continuous
-        mt.isolated_spawn --size t=4 --size k=8 --size fib=14 --size shape=even --size force_process_move=off
+        mt.isolated_spawn --size t=4 --size k=8 --size fib=14 --size shape=even --size force_process_move=off --size pump_steps=slice
       # Stage 2b's lines for run.sh's SAN_CXX_RUNS, after each leg's own cxx_runs: the stress
       # binary's default form is the one for these jobs (ST-1's and ST-2's short forms), so it runs
       # whole, its Stress suites included, whatever they are called.
