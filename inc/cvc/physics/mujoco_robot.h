@@ -210,6 +210,9 @@ public:
   // Actuator i's force range (N m), from the model's forcerange, else a motor's ctrlrange.
   double force_min(int i) const;
   double force_max(int i) const;
+  // Actuator i's joint's range (rad, or m on a slide); -inf and +inf for a joint without limits.
+  double joint_min(int i) const;
+  double joint_max(int i) const;
   double mass() const;     // kg, every body
   double timestep() const; // s
   double time() const;     // s since the start

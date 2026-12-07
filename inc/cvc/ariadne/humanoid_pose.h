@@ -1,0 +1,58 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+#ifndef __CVC_ARIADNE_HUMANOID_POSE_H__
+#define __CVC_ARIADNE_HUMANOID_POSE_H__
+
+#include <cstdint>
+#include <cvc/physics/types.h>
+#include <string>
+#include <vector>
+
+namespace cvc {
+namespace ariadne {
+
+// ----------------
+// A humanoid avatar's joint block (humanoid@1, ARIADNE_WORLDS.md section 18.12)
+// ----------------
+// What a client needs, beside the avatar's root in the pose stream (its feet: the box's), to draw
+// a humanoid's body: its pelvis's pose and its joints' angles, tagged with the skeleton they are
+// of. Clients do the forward kinematics. The relay publishes it at about 30 Hz
+// (conference::write_avatar_joints).
+//
+// On the wire it is one string, "<skeleton> <tick> <base64>", the base64 of little-endian int16s:
+// the pelvis's offset from the feet in millimetres (x, y, z, world axes), its rotation's
+// components times 32767 (w, x, y, z), then each joint's angle over its range, -32767 at its low
+// end and 32767 at its high one (about 9e-5 rad a step for the G1's widest joint). 72 bytes of
+// numbers for the G1, 96 characters of base64.
+
+struct humanoid_pose {
+  std::string skeleton = "g1"; // "g1": the Menagerie's G1, 29 joints in g1_joint_name's order
+  std::uint64_t tick = 0;      // the holon's tick it was taken at
+  cvc::physics::vec3 pelvis;   // the pelvis's position less the feet's, world axes (m)
+  cvc::physics::quat pelvis_rotation; // world
+  std::vector<double> joints;         // rad
+};
+
+// The skeletons this build knows: "g1". Its joint count, and joint i's range (rad); 0 joints for
+// an unknown skeleton.
+int humanoid_joint_count(const std::string &skeleton);
+bool humanoid_joint_range(const std::string &skeleton, int i, double &lo, double &hi);
+
+// The wire form. Encoding clamps an angle to its joint's range and an offset to +-32.767 m; it
+// throws std::invalid_argument for an unknown skeleton or the wrong number of joints.
+std::string encode_humanoid_pose(const humanoid_pose &pose);
+// False (OUT untouched) for anything that is not a block of a skeleton this build knows.
+bool decode_humanoid_pose(const std::string &text, humanoid_pose &out);
+
+} // namespace ariadne
+} // namespace cvc
+
+#endif // __CVC_ARIADNE_HUMANOID_POSE_H__

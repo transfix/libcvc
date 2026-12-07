@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cvc/ariadne/avatar_physics.h>
 #include <cvc/ariadne/avatar_sim.h>
+#include <cvc/ariadne/humanoid_pose.h>
 #include <cvc/ariadne/section.h> // section_stamp
 #include <cvc/ariadne/vehicle_dynamics.h>
 #include <cvc/ariadne/vehicle_kinematics.h>
@@ -143,6 +144,17 @@ struct holon_config {
   // every controller spends under (§5k), gravity. A room's holons take the room's from its tree
   // (holon_sync), the relay's and each client's alike.
   world_rules rules;
+  // HUMANOID@1 (ARIADNE_WORLDS.md section 18.12): where the robot's model is, the MuJoCo
+  // Menagerie (its unitree_g1/scene.xml); empty, the CVC_MUJOCO_MENAGERIE environment variable's.
+  // A holon that finds neither, or a build without MuJoCo, walks humanoid@1's avatars as walker@1's
+  // boxes, and says so on stderr.
+  std::string mujoco_menagerie;
+  // CLIENT: predict the local avatar with its full model (the robot in MuJoCo, as the server runs
+  // it), corrected to the server's poses, rather than with the walker's box (the default). The
+  // owner's choice (2026-12-04): possible for better prediction, not the default. MuJoCo is
+  // deterministic only within one build, so a client's robot drifts from the server's and is
+  // corrected like any prediction. A server and a host's local holon always run the full model.
+  bool humanoid_prediction = false;
   // SERVER with physics: an avatar with no ground beneath it (ground_at) respawns (spawn_for)
   // once it is below this z, or `respawn_depth` metres below where it last stood, whichever
   // comes first. An avatar over ground never respawns, however low that ground is (a valley, a
@@ -423,6 +435,12 @@ public:
   // With physics: PID's motion as of its last drive (walker@2: walking, wading or swimming; always
   // walking under walker@1). False without physics or for a pid with no body.
   bool motion(const std::string &pid, avatar_motion &out) const;
+  // HUMANOID@1: PID's robot (null when it has none: another controller, no physics, no model);
+  // its save(), restore() and digest() are what a snapshot of the world takes. And its joint block
+  // now (humanoid_pose.h: the pelvis less the feet, the 29 angles, at the holon's tick); false for
+  // an avatar without a robot.
+  const cvc::physics::g1_walker *walker(const std::string &pid) const;
+  bool humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &out) const;
   // CLIENT: the server's reserve for the local avatar PID as of SERVER_TICK. The prediction is
   // corrected by how far it was off at that tick (its log of what it predicted then), and the
   // inputs replayed since keep their spending on top; with no log entry for that tick it takes

@@ -17,9 +17,11 @@
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/bind.h>
-#include <cvc/ariadne/conference/room_calls.h> // GB5: a joined lab's room_call_client
+#include <cvc/ariadne/conference/room_avatar.h> // read_avatar_joints
+#include <cvc/ariadne/conference/room_calls.h>  // GB5: a joined lab's room_call_client
 #include <cvc/ariadne/conference/room_entities.h>
 #include <cvc/ariadne/conference/room_intrinsics.h>
+#include <cvc/ariadne/conference/room_rules.h> // write_room_rules
 #include <cvc/ariadne/conference/room_scene.h> // room_world_source
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/holon_sync.h>
@@ -58,8 +60,9 @@
 #include <cvc/ocean/shore.h>
 #include <cvc/physics/backend.h>
 #include <cvc/physics/dyn_boat_plant.h> // StepBench: the tactical hull
-#include <cvc/physics/nav_plant.h>      // nav_plant_options
-#include <cvc/physics/ocean_surface.h>  // StepBench: the water node's sea
+#include <cvc/physics/g1_walker.h>
+#include <cvc/physics/nav_plant.h>     // nav_plant_options
+#include <cvc/physics/ocean_surface.h> // StepBench: the water node's sea
 #include <cvc/physics/world.h>
 #include <cvc/physics/world_geometry.h> // wet_friction
 #include <cvc/state/state.h>
@@ -10354,6 +10357,103 @@ TEST(AriadneWorldWorker, AParticipantWalksInTheHostsLocalHolon) {
     EXPECT_NEAR(tree.position.x, now.position.x, 1e-6);
     EXPECT_EQ(ww.error(), "");
   }
+}
+
+// humanoid@1 in the host's local holon (OW7e/OW7f, ARIADNE_WORLDS.md section 18.12): with no
+// relay, a world whose rules make the person a G1 walks its user as the robot, in MuJoCo, on the
+// worker's holon, driven through server_pump as a local user is; the room tree has the robot's
+// joint block. The scene's ground is a plane at z = 0, as the robot's own floor is.
+TEST(AriadneWorldWorker, AG1WalksInTheHostsLocalHolon) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "a holon's world needs Jolt";
+  if (!cvc::physics::g1_walker::available() || std::string(CVC_MUJOCO_MENAGERIE_DIR).empty())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  // The local holon's config is the worker's own; the robot's model is found through the
+  // environment, as a host without a setting finds it. Put back as it was once the worker (made
+  // after this, so gone before it) has handed its world back.
+  struct menagerie_env {
+    std::string was;
+    bool had = false;
+    menagerie_env() {
+      if (const char *e = std::getenv("CVC_MUJOCO_MENAGERIE")) {
+        was = e;
+        had = true;
+      }
+      set(CVC_MUJOCO_MENAGERIE_DIR);
+    }
+    ~menagerie_env() { set(had ? was.c_str() : nullptr); }
+    static void set(const char *v) {
+#ifdef _WIN32
+      _putenv_s("CVC_MUJOCO_MENAGERIE", v ? v : "");
+#else
+      if (v)
+        setenv("CVC_MUJOCO_MENAGERIE", v, 1);
+      else
+        unsetenv("CVC_MUJOCO_MENAGERIE");
+#endif
+    }
+  } menagerie;
+  LoadResult loaded = fresh_load(R"(
+scene:
+  physics: {}
+  nodes:
+    - node: ground
+      source: { plane: { size: 60 } }
+      body: static
+)");
+  ASSERT_TRUE(loaded.ok) << loaded.error;
+  cvc::app app;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, loaded.scene, "", "physics", nullptr);
+  ASSERT_NE(w, nullptr);
+  cvc::world_clock &wc = app.world_clock();
+  world_worker::options o;
+  o.threaded = false;
+  world_worker ww(*w, wc, o);
+  holon &h = ww.local_holon();
+  const std::string room = "local";
+  world_rules rules = default_world_rules();
+  rules.controllers.push_back(
+      avatar_controller{"humanoid@1", "humanoid", 1, {{"max_vx", 1.0}, {"walk_speed", 0.8}}});
+  rules.archetypes[0].controllers = {"humanoid@1"};
+  rules.archetypes[0].body = avatar_body{35.0, 0.45, 1.32};
+  conference::write_room_rules(app, room, rules);
+  conference::room_join(app, room, "me");
+  avatar_intent walk;
+  walk.move = cvc::physics::vec3{0.6, 0.0, 0.0};
+  write_intent(app, room, "me", walk);
+  cvc::physics::vec3 first{};
+  bool placed = false;
+  const int frames = 90; // 5.25 s, a navigator's tick a frame
+  for (int frame = 0; frame < frames; ++frame) {
+    wc.advance_ticks(cvc::kSimTickQuanta);
+    world_worker::frame_lock held = ww.lock();
+    ww.catch_up();
+    server_pump(h, app, room, -1.0, true, 1.0, /*advance=*/false);
+    w->publish_due();
+    if (!placed && h.has_participant("me")) {
+      first = h.state("me").position;
+      placed = true;
+    }
+  }
+  ASSERT_TRUE(placed);
+  world_worker::frame_lock held = ww.lock();
+  const cvc::physics::g1_walker *g = h.walker("me");
+  ASSERT_NE(g, nullptr) << "the user is a robot";
+  const cvc::physics::body_state now = h.state("me");
+  const double walked = now.position.x - first.x;
+  const double seconds = (frames - 1) * cvc::kSimTickQuanta * wc.fixed_dt();
+  std::printf("humanoid in a local holon: %.3f m in %.2f s at 0.6 m/s asked, %.3f m across, the "
+              "robot at %.3f s\n",
+              walked, seconds, now.position.y - first.y, g->time());
+  EXPECT_GT(walked, 0.75 * 0.6 * seconds);
+  EXPECT_LT(walked, 1.15 * 0.6 * seconds);
+  EXPECT_LT(std::fabs(now.position.y - first.y), 0.3);
+  EXPECT_FALSE(g->fallen());
+  humanoid_pose joints;
+  ASSERT_TRUE(conference::read_avatar_joints(app, room, "me", joints));
+  EXPECT_LT(h.tick() - joints.tick, 4u);
+  EXPECT_EQ(ww.error(), "");
 }
 
 // OW7e's cost: a fleet's world followed by its host, against the same world in a holon on the

@@ -91,17 +91,25 @@ g1_walker::g1_walker(const g1_walker_options &o)
 void g1_walker::reset(double x, double y, double yaw) {
   _robot.reset(x, y, yaw);
   _ctl.reset();
+  _steps = 0;
 }
 
 vec3 g1_walker::set_command(double vx, double vy, double wz) {
   return _ctl.set_command(vx, vy, wz);
 }
 
-void g1_walker::step() {
-  const g1_joints targets = _ctl.control(observe());
-  for (int i = 0; i < g1_joint_count; ++i)
-    _robot.command(_act[i], targets[i]);
-  _robot.step(kSubsteps);
+void g1_walker::step() { advance(kSubsteps - static_cast<int>(_steps % kSubsteps)); }
+
+void g1_walker::advance(int steps) {
+  for (int i = 0; i < steps; ++i) {
+    if (_steps % kSubsteps == 0) {
+      const g1_joints targets = _ctl.control(observe());
+      for (int j = 0; j < g1_joint_count; ++j)
+        _robot.command(_act[j], targets[j]);
+    }
+    _robot.step();
+    ++_steps;
+  }
 }
 
 void g1_walker::step(int periods) {
@@ -150,7 +158,7 @@ vec3 g1_walker::pelvis_position() const { return _robot.base_position(); }
 quat g1_walker::pelvis_rotation() const { return _robot.base_rotation(); }
 double g1_walker::time() const { return _robot.time(); }
 
-g1_walker::snapshot g1_walker::save() const { return {_robot.save(), _ctl}; }
+g1_walker::snapshot g1_walker::save() const { return {_robot.save(), _ctl, _steps}; }
 
 std::uint64_t g1_walker::digest() const {
   const mujoco_snapshot s = _robot.save();
@@ -166,12 +174,14 @@ std::uint64_t g1_walker::digest() const {
   mix(s.modes.data(), s.modes.size());
   mix(s.kp.data(), s.kp.size() * sizeof(double));
   mix(s.kd.data(), s.kd.size() * sizeof(double));
+  mix(&_steps, sizeof _steps);
   return _ctl.digest(h);
 }
 
 void g1_walker::restore(const snapshot &s) {
   _robot.restore(s.robot);
   _ctl = s.controller;
+  _steps = s.steps;
 }
 
 } // namespace physics

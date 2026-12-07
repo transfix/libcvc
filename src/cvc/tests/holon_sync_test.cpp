@@ -35,6 +35,7 @@
 #include <cvc/core/app.h>
 #include <cvc/physics/backend.h>
 #include <cvc/physics/body.h>
+#include <cvc/physics/g1_walker.h>
 #include <cvc/physics/types.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
@@ -2013,4 +2014,46 @@ TEST(HolonSyncTest, TheClientPumpPredictsTheBoatWeDriveOnTheWater) {
     cvc::ariadne::client_pump(client, app, room, "ann", 1.0 / 60.0, &playout);
   EXPECT_TRUE(client.predicts_vehicle("ann"));
   EXPECT_NEAR(client.state("ann").position.z, 0.0, 0.5) << "afloat at the water's top";
+}
+
+// humanoid@1 (ARIADNE_WORLDS.md section 18.12): the relay publishes a G1's joint block about 30
+// times a second beside its pose (participants.<pid>.joints), and it reads back as the robot was.
+TEST(HolonSyncTest, TheRelayPublishesAHumanoidsJoints) {
+  if (!cvc::physics::g1_walker::available() || std::string(CVC_MUJOCO_MENAGERIE_DIR).empty())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  namespace rc = cvc::ariadne::conference;
+  cvc::app server_app;
+  const std::string room = "r";
+  cvc::ariadne::holon_config cfg;
+  cfg.physics = true;
+  cfg.mujoco_menagerie = CVC_MUJOCO_MENAGERIE_DIR;
+  holon server(holon_role::server, cfg);
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  rc::seed_default_scene(server_app, room);
+  cvc::ariadne::world_rules rules = cvc::ariadne::default_world_rules();
+  rules.controllers.push_back(cvc::ariadne::avatar_controller{
+      "humanoid@1", "humanoid", 1, {{"max_vx", 1.0}, {"walk_speed", 0.8}}});
+  rules.archetypes[0].controllers = {"humanoid@1"};
+  rules.archetypes[0].body = cvc::ariadne::avatar_body{35.0, 0.45, 1.32};
+  rc::write_room_rules(server_app, room, rules);
+  rc::room_join(server_app, room, "A");
+  cvc::ariadne::write_intent(server_app, room, "A", avatar_intent{vec3{0.5, 0.0, 0.0}});
+  const double dt = server.clock().fixed_dt();
+  std::set<std::uint64_t> published;
+  for (int step = 0; step < 240; ++step) { // 2 s
+    cvc::ariadne::server_pump(server, server_app, room, dt);
+    cvc::ariadne::humanoid_pose p;
+    if (rc::read_avatar_joints(server_app, room, "A", p))
+      published.insert(p.tick);
+  }
+  ASSERT_NE(server.walker("A"), nullptr) << "the room's rules made A a robot";
+  cvc::ariadne::humanoid_pose last, now;
+  ASSERT_TRUE(rc::read_avatar_joints(server_app, room, "A", last));
+  ASSERT_TRUE(server.humanoid_pose("A", now));
+  EXPECT_LT(now.tick - last.tick, 4u);
+  ASSERT_EQ(last.joints.size(), 29u);
+  std::printf("humanoid joints: %zu blocks in 2 s\n", published.size());
+  EXPECT_GE(published.size(), 58u); // 30 a second
+  EXPECT_LE(published.size(), 61u);
 }

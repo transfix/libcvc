@@ -306,6 +306,8 @@ public:
   int actuator_qvel(int i) const override { return at(i).qvel; }
   double force_min(int i) const override { return at(i).fmin; }
   double force_max(int i) const override { return at(i).fmax; }
+  double joint_min(int i) const override { return at(i).joint_limited ? at(i).jmin : -kInf; }
+  double joint_max(int i) const override { return at(i).joint_limited ? at(i).jmax : kInf; }
   double mass() const override { return mj_getTotalmass(_m.get()); }
   double timestep() const override { return _m->opt.timestep; }
   double time() const override { return _d->time; }

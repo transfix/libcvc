@@ -80,7 +80,9 @@ struct avatar_controller {
   // The kernel's knobs. The walker's walk_speed (m/s) is what a client's walk keys ask for; the
   // run a client may add is capped by the policy's max_speed. walker@2's swimming knobs
   // (avatar_swim, avatar_physics.h; ARIADNE_WORLDS.md section 18.10.2) are walker@1's walker in
-  // the water; walker@1 has only walk_speed (and jump_speed, 4 when left out).
+  // the water; walker@1 has only walk_speed (and jump_speed, 4 when left out). humanoid@1's
+  // (avatar_humanoid, avatar_physics.h; section 18.12): max_vx, max_vy, max_wz, k_yaw, and the
+  // walk_speed a client's walk keys ask for (within max_vx).
   std::map<std::string, double> params{
       {"walk_speed", 2.0},   {"wade_depth", 0.3},  {"swim_depth", 1.2},   {"wade_slow", 0.6},
       {"swim_speed", 1.0},   {"swim_sprint", 1.8}, {"swim_force", 300.0}, {"dive_speed", 0.8},
@@ -404,9 +406,11 @@ struct world_rules {
 
 world_rules default_world_rules();
 
-// Whether this build runs KERNEL@VERSION: walker@1 and walker@2 so far (WD4 brings a catalog). A
-// client never checks: an older build predicts walker@2 as walker@1 (the same on land) and is
-// corrected in water.
+// Whether this build runs KERNEL@VERSION: walker@1, walker@2 and humanoid@1 so far (WD4 brings a
+// catalog). A client never checks: an older build predicts walker@2 as walker@1 (the same on land)
+// and is corrected in water. humanoid@1 is known in every build: one without MuJoCo, or a holon
+// that cannot find the robot's model, walks its avatars as walker@1's boxes (holon.h), and a client
+// predicts a humanoid with the walker unless it asks for the full model.
 bool controller_kernel_known(const std::string &kernel, int version);
 
 // "" or what is wrong with RULES: an archetype's body that is not finite and positive, an id

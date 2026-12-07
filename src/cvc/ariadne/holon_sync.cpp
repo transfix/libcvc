@@ -590,12 +590,18 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
     for (const conference::room_participant &p : roster)
       write_pose(app, room, p.pid, h.state(p.pid), h.tick(), pose_heartbeat);
   // And each one's reserve, every step: no snapshot carries it, and write_reserve thins it by its
-  // own rule, not the poses'. And its motion (walker@2), when it changes.
+  // own rule, not the poses'. And its motion (walker@2), when it changes. And a humanoid's joint
+  // block (humanoid@1), about 30 times a second.
+  const auto joints_every = std::max<std::uint64_t>(
+      1, static_cast<std::uint64_t>(std::llround(1.0 / (30.0 * h.clock().fixed_dt()))));
   for (const conference::room_participant &p : roster) {
     write_reserve(h, app, room, p.pid, 5 * heartbeat);
     avatar_motion m;
     if (h.motion(p.pid, m))
       conference::write_avatar_motion(app, room, p.pid, m);
+    humanoid_pose joints;
+    if (h.humanoid_pose(p.pid, joints))
+      conference::write_avatar_joints(app, room, p.pid, joints, joints_every);
   }
 }
 

@@ -17,12 +17,14 @@
 // interpolated through the holon's frame alpha, never overshooting.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cvc/ariadne/avatar_sim.h>
 #include <cvc/ariadne/holon.h>
+#include <cvc/ariadne/humanoid_pose.h>
 #include <cvc/ariadne/section.h> // section_stamp: the rules tests
 #include <cvc/ariadne/vehicle_dynamics.h>
 #include <cvc/ariadne/vehicle_kinematics.h>
@@ -31,6 +33,7 @@
 #include <cvc/core/app.h>
 #include <cvc/physics/backend.h>
 #include <cvc/physics/body.h>
+#include <cvc/physics/g1_walker.h>
 #include <cvc/physics/types.h>
 #include <cvc/volume/volume.h> // a lake for the boat
 #include <gtest/gtest.h>
@@ -2780,4 +2783,231 @@ TEST(HolonVehicleTest, TheBoatWeDriveIsPredictedAndReconciled) {
     EXPECT_THROW(m.step(wheeled, 1), std::invalid_argument) << "and the other way";
   }
   predicted_and_reconciled(k, &world, 0.0, 8.0); // a launch: 10 m in the 5 s
+}
+
+// ── humanoid@1: a G1 in MuJoCo as the avatar (ARIADNE_WORLDS.md section 18.12) ──
+
+namespace {
+// The room's rules with humanoid@1 as the person's controller: the G1's box (about its 1.32 m and
+// 35 kg), a walk key's 0.8 m/s, and the Menagerie the build's tests read.
+holon_config humanoid_config() {
+  holon_config cfg = physics_config();
+  cfg.mujoco_menagerie = CVC_MUJOCO_MENAGERIE_DIR;
+  cvc::ariadne::world_rules &r = cfg.rules;
+  r.controllers.push_back(cvc::ariadne::avatar_controller{
+      "humanoid@1", "humanoid", 1, {{"max_vx", 1.0}, {"walk_speed", 0.8}}});
+  r.archetypes.front().controllers = {"humanoid@1"};
+  r.archetypes.front().body = cvc::ariadne::avatar_body{35.0, 0.45, 1.32};
+  return cfg;
+}
+bool humanoid_runs() {
+  return cvc::physics::g1_walker::available() && std::string(CVC_MUJOCO_MENAGERIE_DIR) != "";
+}
+double heading_of(const cvc::physics::quat &q) {
+  return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+}
+} // namespace
+
+TEST(HolonHumanoidTest, TheRulesTakeHumanoid1WithinThePolicysRange) {
+  holon_config cfg = humanoid_config();
+  EXPECT_EQ(cvc::ariadne::check_world_rules(cfg.rules), "");
+  EXPECT_TRUE(cvc::ariadne::controller_kernel_known("humanoid", 1));
+  EXPECT_FALSE(cvc::ariadne::controller_kernel_known("humanoid", 2));
+  cfg.rules.controllers.back().params["max_vx"] = 1.5;
+  EXPECT_NE(cfg.rules.controllers.back().param("max_vx", 0.0), 1.0);
+  EXPECT_NE(cvc::ariadne::check_world_rules(cfg.rules).find("max_vx"), std::string::npos);
+  cfg.rules.controllers.back().params["max_vx"] = 0.8;
+  cfg.rules.controllers.back().params["k_yaw"] = 0.0;
+  EXPECT_NE(cvc::ariadne::check_world_rules(cfg.rules).find("k_yaw"), std::string::npos);
+}
+
+// mjchar's from_intent: the world's move turned into the robot's heading frame and cut to its
+// limits; the turn twice the wrapped error to the intent's facing, cut to max_wz.
+TEST(HolonHumanoidTest, AnIntentIsTheWalkersCommand) {
+  cvc::ariadne::avatar_humanoid h;
+  h.max_vx = 1.0;
+  h.max_vy = 0.5;
+  avatar_intent in;
+  in.move = vec3{0.0, 0.6, 0.0}; // north, for a robot facing north: straight ahead
+  in.yaw = 1.5707963267948966;
+  vec3 c = cvc::ariadne::humanoid_command(in, 1.5707963267948966, h);
+  EXPECT_NEAR(c.x, 0.6, 1e-12);
+  EXPECT_NEAR(c.y, 0.0, 1e-12);
+  EXPECT_NEAR(c.z, 0.0, 1e-12);
+  c = cvc::ariadne::humanoid_command(in, 0.0, h); // facing east: the move is to its left
+  EXPECT_NEAR(c.x, 0.0, 1e-12);
+  EXPECT_NEAR(c.y, 0.5, 1e-12); // cut to max_vy
+  EXPECT_NEAR(c.z, 1.0, 1e-12); // 2 x 1.57, cut to max_wz
+  in.yaw = 3.0;
+  c = cvc::ariadne::humanoid_command(in, -3.0, h); // 6 rad apart, 0.28 the short way round
+  EXPECT_NEAR(c.z, 2.0 * (6.0 - 2.0 * 3.14159265358979323846), 1e-12);
+}
+
+TEST(HolonHumanoidTest, AG1WalksWhereItsIntentSays) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  holon server(holon_role::server, humanoid_config());
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  server.set_statics(room_statics(), 1);
+  const auto t0 = std::chrono::steady_clock::now();
+  server.add_participant("A", false, at(4.0, 0.0));
+  const double join_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  const cvc::physics::g1_walker *g = server.walker("A");
+  ASSERT_NE(g, nullptr) << "humanoid@1's avatar is a robot";
+  std::printf("humanoid: the robot joined in %.0f ms (its MJCF parsed and compiled)\n", join_ms);
+  run(server, 120); // a second standing
+  const body_state s0 = server.state("A");
+  EXPECT_NEAR(s0.position.x, 4.0, 0.15);
+  EXPECT_NEAR(s0.position.z, 0.0, 1e-5) << "its feet on the robot's floor (Jolt's floats)";
+  EXPECT_NEAR(g->time(), 1.0, 0.002) << "the robot's time is the holon's, in 2 ms steps";
+
+  avatar_intent walk;
+  walk.move = vec3{0.6, 0.0, 0.0};
+  walk.yaw = 0.0;
+  server.set_intent("A", walk);
+  run(server, 600); // 5 s east
+  const body_state s1 = server.state("A");
+  const vec3 pelvis = g->pelvis_position();
+  std::printf("humanoid: 5 s at 0.6 m/s east: %.3f m east, %.3f m across; box %.4f m from the "
+              "pelvis\n",
+              s1.position.x - s0.position.x, s1.position.y - s0.position.y,
+              std::hypot(s1.position.x - pelvis.x, s1.position.y - pelvis.y));
+  EXPECT_GT(s1.position.x - s0.position.x, 2.3); // 3 m less the ramp and the first steps
+  EXPECT_LT(s1.position.x - s0.position.x, 3.3);
+  EXPECT_LT(std::abs(s1.position.y - s0.position.y), 0.3);
+  EXPECT_LT(std::hypot(s1.position.x - pelvis.x, s1.position.y - pelvis.y), 0.05)
+      << "the box follows the pelvis";
+
+  walk.move = vec3{0.0, 0.5, 0.0}; // north, facing north
+  walk.yaw = 1.5707963267948966;
+  server.set_intent("A", walk);
+  run(server, 600);
+  const body_state s2 = server.state("A");
+  std::printf("humanoid: then 5 s at 0.5 m/s north: %.3f m north, heading %.3f rad\n",
+              s2.position.y - s1.position.y, g->heading());
+  EXPECT_NEAR(g->heading(), 1.5707963267948966, 0.15);
+  EXPECT_NEAR(heading_of(s2.rotation), g->heading(), 1e-5) << "the box faces as the robot";
+  EXPECT_GT(s2.position.y - s1.position.y, 1.5);
+  EXPECT_FALSE(g->fallen());
+
+  // Its joint block: the pelvis over the feet, 29 angles, at the holon's tick; and on the wire.
+  cvc::ariadne::humanoid_pose p;
+  ASSERT_TRUE(server.humanoid_pose("A", p));
+  EXPECT_EQ(p.skeleton, "g1");
+  EXPECT_EQ(p.tick, server.tick());
+  ASSERT_EQ(p.joints.size(), 29u);
+  EXPECT_GT(p.pelvis.z, 0.6);
+  EXPECT_LT(p.pelvis.z, 0.85);
+  cvc::ariadne::humanoid_pose back;
+  const std::string wire = cvc::ariadne::encode_humanoid_pose(p);
+  ASSERT_TRUE(cvc::ariadne::decode_humanoid_pose(wire, back));
+  EXPECT_EQ(back.tick, p.tick);
+  for (int i = 0; i < 29; ++i)
+    EXPECT_NEAR(back.joints[i], p.joints[i], 1e-4) << cvc::physics::g1_joint_name(i);
+  EXPECT_NEAR(back.pelvis.z, p.pelvis.z, 6e-4);
+  std::printf("humanoid: joint block %zu characters\n", wire.size());
+}
+
+// The same inputs, the same bits: two server holons walking a G1 the same way end on the same
+// robot state (its digest) and the same box.
+TEST(HolonHumanoidTest, TwoServersWalkTheSameG1ToTheBit) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  const auto walk = [](holon &h) {
+    h.set_statics(room_statics(), 1);
+    h.add_participant("A", false, at(4.0, 1.0));
+    run(h, 30);
+    avatar_intent in;
+    in.move = vec3{0.4, 0.3, 0.0};
+    in.yaw = 0.6;
+    h.set_intent("A", in);
+    run(h, 333); // not a whole number of the robot's control periods
+  };
+  holon a(holon_role::server, humanoid_config()), b(holon_role::server, humanoid_config());
+  if (!a.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  walk(a);
+  walk(b);
+  ASSERT_NE(a.walker("A"), nullptr);
+  EXPECT_EQ(a.walker("A")->digest(), b.walker("A")->digest());
+  const body_state sa = a.state("A"), sb = b.state("A");
+  EXPECT_EQ(std::memcmp(&sa.position, &sb.position, sizeof sa.position), 0);
+}
+
+// A client predicts its humanoid with the walker's box unless it asks for the full model.
+TEST(HolonHumanoidTest, AClientPredictsWithTheWalkerUnlessAsked) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  holon_config cfg = humanoid_config();
+  holon client(holon_role::client, cfg);
+  if (!client.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  client.set_statics(room_statics(), 1);
+  client.add_participant("A", true, at(4.0, 0.0));
+  EXPECT_EQ(client.walker("A"), nullptr);
+  cfg.humanoid_prediction = true;
+  holon full(holon_role::client, cfg);
+  full.set_statics(room_statics(), 1);
+  full.add_participant("A", true, at(4.0, 0.0));
+  EXPECT_NE(full.walker("A"), nullptr);
+}
+
+// Without the robot's model the avatar walks as walker@1's box, and nothing throws.
+TEST(HolonHumanoidTest, WithoutItsModelAHumanoidWalksAsABox) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  holon_config cfg = humanoid_config();
+  cfg.mujoco_menagerie = "no-such-menagerie";
+  holon server(holon_role::server, cfg);
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  server.set_statics(room_statics(), 1);
+  EXPECT_NO_THROW(server.add_participant("A", false, at(4.0, 0.0)));
+  EXPECT_EQ(server.walker("A"), nullptr);
+  avatar_intent walk;
+  walk.move = vec3{0.8, 0.0, 0.0};
+  server.set_intent("A", walk);
+  run(server, 240);
+  EXPECT_GT(server.state("A").position.x, 5.0) << "the box walks";
+}
+
+TEST(HumanoidPoseTest, TheWireFormKeepsThePoseToItsSteps) {
+  cvc::ariadne::humanoid_pose p;
+  p.tick = 123456789;
+  p.pelvis = vec3{0.012, -0.034, 0.781};
+  const double s = std::sqrt(0.5);
+  p.pelvis_rotation = cvc::physics::quat{s, 0.0, 0.0, s};
+  for (int i = 0; i < 29; ++i) {
+    double lo = 0.0, hi = 0.0;
+    ASSERT_TRUE(cvc::ariadne::humanoid_joint_range("g1", i, lo, hi));
+    p.joints.push_back(lo + (hi - lo) * (0.1 + 0.8 * i / 28.0));
+  }
+  p.joints[3] = 10.0; // past the knee's range: sent as its end
+  const std::string w = cvc::ariadne::encode_humanoid_pose(p);
+  EXPECT_EQ(w.rfind("g1 123456789 ", 0), 0u);
+  cvc::ariadne::humanoid_pose q;
+  ASSERT_TRUE(cvc::ariadne::decode_humanoid_pose(w, q));
+  EXPECT_EQ(q.tick, p.tick);
+  EXPECT_NEAR(q.pelvis.x, 0.012, 5e-4);
+  EXPECT_NEAR(q.pelvis.z, 0.781, 5e-4);
+  EXPECT_NEAR(q.pelvis_rotation.w, s, 1e-4);
+  EXPECT_NEAR(q.pelvis_rotation.z, s, 1e-4);
+  for (int i = 0; i < 29; ++i) {
+    double lo = 0.0, hi = 0.0;
+    cvc::ariadne::humanoid_joint_range("g1", i, lo, hi);
+    const double want = i == 3 ? hi : p.joints[i];
+    EXPECT_NEAR(q.joints[i], want, 0.5 * (hi - lo) / 65534.0 + 1e-12) << i;
+  }
+  cvc::ariadne::humanoid_pose untouched = q;
+  EXPECT_FALSE(cvc::ariadne::decode_humanoid_pose("g1 12", untouched));
+  EXPECT_FALSE(cvc::ariadne::decode_humanoid_pose("h2 12 AAAA", untouched));
+  EXPECT_FALSE(cvc::ariadne::decode_humanoid_pose("g1 x " + w.substr(13), untouched));
+  EXPECT_FALSE(cvc::ariadne::decode_humanoid_pose(w.substr(0, w.size() - 8), untouched));
+  EXPECT_EQ(untouched.tick, q.tick);
+  p.joints.pop_back();
+  EXPECT_THROW(cvc::ariadne::encode_humanoid_pose(p), std::invalid_argument);
+  p.skeleton = "h2";
+  EXPECT_THROW(cvc::ariadne::encode_humanoid_pose(p), std::invalid_argument);
 }

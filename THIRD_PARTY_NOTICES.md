@@ -47,6 +47,10 @@ repository, nor is the Unitree G1 the walking tests load from the same bundle.
 Compiled into libcvc when built with `CVC_WITH_MUJOCO` (`cvc::physics::g1_walk_policy`,
 `cvc/physics/walk_policy.h`; docs/MUJOCO.md, "Walking"): the weights of
 [unitree_rl_gym's pretrained G1 walking policy](#unitree_rl_gyms-g1-walking-policy) (BSD-3-Clause).
+Compiled into every libcvc: the G1's 29 joint ranges from the Menagerie's `unitree_g1/g1.xml`
+(BSD-3-Clause, Unitree Robotics), which the humanoid joint block is quantized over
+(`cvc::physics::g1_joint_range`; its notice is beside the numbers in
+`src/cvc/physics/walk_policy.cpp`, and is the same licence and holder as unitree_rl_gym's below).
 
 Compiled into libcvc (its wave spectrum, `cvc/ocean/spectrum.h`, the wind's gusts and the currents,
 `cvc/algo/wind_field.h` and `cvc/ocean/current.h`, and the cumulonimbus maps of

@@ -460,6 +460,22 @@ bool read_avatar_motion(cvc::app &app, const std::string &room_id, const std::st
   return avatar_motion_of(get_s(app, sub(room_participant_path(room_id, pid), {"motion"})), out);
 }
 
+void write_avatar_joints(cvc::app &app, const std::string &room_id, const std::string &pid,
+                         const humanoid_pose &pose, std::uint64_t every_ticks) {
+  const std::string path = sub(room_participant_path(room_id, pid), {"joints"});
+  humanoid_pose last;
+  if (decode_humanoid_pose(get_s(app, path), last) && pose.tick >= last.tick &&
+      pose.tick - last.tick < every_ticks)
+    return;
+  set_changed(app, path, encode_humanoid_pose(pose));
+}
+
+bool read_avatar_joints(cvc::app &app, const std::string &room_id, const std::string &pid,
+                        humanoid_pose &out) {
+  return decode_humanoid_pose(get_s(app, sub(room_participant_path(room_id, pid), {"joints"})),
+                              out);
+}
+
 bool avatar_part_fits(const avatar_part &part) {
   float half[3];
   if (part.shape == "sphere") {

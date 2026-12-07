@@ -607,3 +607,38 @@ TEST(G1Walker, SnapshotsAndResetsReplayToTheBit) {
   EXPECT_GT(along, 0.8); // about 1.2 m in 3 s once the ramp is up
   EXPECT_FALSE(g1.fallen());
 }
+
+// advance(): a host on another clock takes the MuJoCo steps its time reaches, in pieces that need
+// not be whole control periods (a holon's 1/120 s is 4 or 5 of them). The controller still runs
+// at each period's start, so the pieces replay whole periods' steps to the bit.
+TEST(G1Walker, AdvanceInPiecesIsStepToTheBit) {
+  NEED_WALKER();
+  g1_walker a(g1_on(nullptr)), b(g1_on(nullptr));
+  a.set_command(0.5, 0.0, 0.3);
+  b.set_command(0.5, 0.0, 0.3);
+  a.step(60);
+  int taken = 0; // a 120 Hz holon's steps, 25 every 6 ticks, then the rest of the 1.2 s at once
+  for (const int n : {4, 4, 4, 4, 4, 5, 4, 4, 4, 4, 4, 5, 4, 4, 4, 4, 4, 5, 3}) {
+    b.advance(n);
+    taken += n;
+  }
+  b.advance(600 - taken);
+  EXPECT_EQ(a.steps(), 600);
+  EXPECT_EQ(b.steps(), 600);
+  EXPECT_EQ(a.digest(), b.digest());
+  EXPECT_EQ(a.controller().periods(), 60);
+  EXPECT_EQ(b.controller().periods(), 60);
+  b.advance(3); // into a period: step() finishes it
+  b.step();
+  EXPECT_EQ(b.steps(), 610);
+  a.step();
+  EXPECT_EQ(a.digest(), b.digest());
+  // A snapshot keeps the phase too.
+  const g1_walker::snapshot s = b.save();
+  b.advance(7);
+  const std::uint64_t d = b.digest();
+  b.restore(s);
+  EXPECT_EQ(b.steps(), 610);
+  b.advance(7);
+  EXPECT_EQ(b.digest(), d);
+}

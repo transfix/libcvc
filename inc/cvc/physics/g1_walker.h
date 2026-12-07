@@ -31,6 +31,7 @@
 #define __CVC_PHYSICS_G1_WALKER_H__
 
 #include <array>
+#include <cstdint>
 #include <cvc/physics/mujoco_robot.h>
 #include <cvc/physics/walk_policy.h>
 #include <memory>
@@ -74,6 +75,12 @@ public:
   // One control period (20 ms): the controller's targets, then 10 MuJoCo steps.
   void step();
   void step(int periods);
+  // N MuJoCo steps of 2 ms, the controller run at the start of each control period they enter: a
+  // host on another clock (a holon's 1/120 s) takes the steps its time has reached, so the policy
+  // keeps its 2 ms and 20 ms. step() is advance() to the end of the current period.
+  void advance(int steps);
+  // MuJoCo steps since the start (or the last reset).
+  std::int64_t steps() const { return _steps; }
 
   // What the controller reads: the pelvis and the 29 joints now.
   walk_observation observe() const;
@@ -97,6 +104,7 @@ public:
   struct snapshot {
     mujoco_snapshot robot;
     g1_walk_controller controller;
+    std::int64_t steps = 0;
   };
   snapshot save() const;
   void restore(const snapshot &s);
@@ -112,6 +120,7 @@ private:
   std::array<int, g1_joint_count> _act{}; // the robot's actuator for each G1 joint
   std::array<int, g1_joint_count> _qpos{}, _qvel{};
   int _pelvis = -1, _torso = -1;
+  std::int64_t _steps = 0; // MuJoCo steps since the start: the control periods' phase
 };
 
 } // namespace physics

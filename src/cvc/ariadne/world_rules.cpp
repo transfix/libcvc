@@ -996,7 +996,8 @@ bool fleet_metric_known(const std::string &metric) {
 world_rules default_world_rules() { return world_rules{}; }
 
 bool controller_kernel_known(const std::string &kernel, int version) {
-  return kernel == "walker" && (version == 1 || version == 2);
+  return (kernel == "walker" && (version == 1 || version == 2)) ||
+         (kernel == "humanoid" && version == 1);
 }
 
 std::string check_world_rules(const world_rules &r) {
@@ -1019,7 +1020,7 @@ std::string check_world_rules(const world_rules &r) {
       return at + " is defined twice";
     if (!controller_kernel_known(c.kernel, c.version))
       return at + ": this build has no kernel " + c.kernel + "@" + std::to_string(c.version) +
-             " (it runs walker@1 and walker@2)";
+             " (it runs walker@1, walker@2 and humanoid@1)";
     for (const auto &[name, v] : c.params) {
       if (!cvc::state::isValidStateName(name))
         return at + ": param '" + name + "' is not a name";
@@ -1037,6 +1038,19 @@ std::string check_world_rules(const world_rules &r) {
         return at + ": walker@2's wade_slow must be at most 1";
       if (!(w.wade_depth < w.swim_depth))
         return at + ": walker@2's wade_depth must be below its swim_depth";
+    }
+    if (c.kernel == "humanoid" && c.version == 1) {
+      // Within what the G1's policy tracks (cvc::physics::g1_walk_policy: vx -0.8 to 1, vy +-0.5,
+      // wz +-1).
+      const avatar_humanoid h = avatar_humanoid_of(c.params);
+      if (!(h.max_vx > 0.0 && h.max_vx <= 1.0))
+        return at + ": humanoid@1's max_vx must be above 0 and at most 1 m/s";
+      if (!(h.max_vy >= 0.0 && h.max_vy <= 0.5))
+        return at + ": humanoid@1's max_vy must be from 0 to 0.5 m/s";
+      if (!(h.max_wz >= 0.0 && h.max_wz <= 1.0))
+        return at + ": humanoid@1's max_wz must be from 0 to 1 rad/s";
+      if (!(h.k_yaw > 0.0))
+        return at + ": humanoid@1's k_yaw must be above 0";
     }
   }
 

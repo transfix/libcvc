@@ -36,6 +36,45 @@ constexpr const char *kJointNames[g1_joint_count] = {
     "right_shoulder_yaw_joint",  "right_elbow_joint",          "right_wrist_roll_joint",
     "right_wrist_pitch_joint",   "right_wrist_yaw_joint"};
 
+// The joints' ranges (rad), from mujoco_menagerie's unitree_g1/g1.xml, which carries this notice:
+//
+//   Copyright (c) 2016-2023 HangZhou YuShu TECHNOLOGY CO.,LTD. ("Unitree Robotics")
+//   All rights reserved.
+//
+//   Redistribution and use in source and binary forms, with or without
+//   modification, are permitted provided that the following conditions are met:
+//
+//   * Redistributions of source code must retain the above copyright notice, this
+//     list of conditions and the following disclaimer.
+//
+//   * Redistributions in binary form must reproduce the above copyright notice,
+//     this list of conditions and the following disclaimer in the documentation
+//     and/or other materials provided with the distribution.
+//
+//   * Neither the name of the copyright holder nor the names of its
+//     contributors may be used to endorse or promote products derived from
+//     this software without specific prior written permission.
+//
+//   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+//   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+//   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+//   DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+//   FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+//   DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+//   SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+//   CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+//   OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+//   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+constexpr joint_range kJointRanges[g1_joint_count] = {
+    {-2.5307, 2.8798},   {-0.5236, 2.9671},   {-2.7576, 2.7576},   {-0.087267, 2.8798},
+    {-0.87267, 0.5236},  {-0.2618, 0.2618},   {-2.5307, 2.8798},   {-2.9671, 0.5236},
+    {-2.7576, 2.7576},   {-0.087267, 2.8798}, {-0.87267, 0.5236},  {-0.2618, 0.2618},
+    {-2.618, 2.618},     {-0.52, 0.52},       {-0.52, 0.52},       {-3.0892, 2.6704},
+    {-1.5882, 2.2515},   {-2.618, 2.618},     {-1.0472, 2.0944},   {-1.97222, 1.97222},
+    {-1.61443, 1.61443}, {-1.61443, 1.61443}, {-3.0892, 2.6704},   {-2.2515, 1.5882},
+    {-2.618, 2.618},     {-1.0472, 2.0944},   {-1.97222, 1.97222}, {-1.61443, 1.61443},
+    {-1.61443, 1.61443}};
+
 // unitree_rl_gym's G1: the legs' stand pose and gains, per leg.
 constexpr double kLegPose[6] = {-0.1, 0.0, 0.0, 0.3, -0.2, 0.0};
 constexpr double kLegKp[6] = {100.0, 100.0, 100.0, 150.0, 40.0, 40.0};
@@ -92,6 +131,10 @@ void require_weights() {
 } // namespace
 
 const char *g1_joint_name(int i) { return i >= 0 && i < g1_joint_count ? kJointNames[i] : nullptr; }
+
+joint_range g1_joint_range(int i) {
+  return i >= 0 && i < g1_joint_count ? kJointRanges[i] : joint_range{};
+}
 
 double walk_heading(const walk_observation &o) {
   const auto &R = o.pelvis_rotation;

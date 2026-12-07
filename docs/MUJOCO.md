@@ -226,6 +226,11 @@ g1.joint_angles();                    // the 29 joints (Menagerie order), for dr
   world's snapshot. `reset(x, y, yaw)` stands it somewhere else (a respawn).
 - **Limits.** Flat ground only, no getting up after a fall (`fallen()` says when it has), arms
   held.
+- **As an avatar** (`humanoid@1`, ARIADNE_WORLDS.md section 18.12): a holon whose rules give the
+  person that controller makes each avatar a `g1_walker`. Its box in the Jolt world follows the
+  pelvis as a kinematic body. The robot steps `advance(n)`, n being the 2 ms steps the holon's time
+  has reached, so the policy keeps its rates on a 120 Hz holon. The relay publishes a joint block
+  for drawing (`cvc/ariadne/humanoid_pose.h`).
 
 The `mujoco_robot` options this needed are general:
 

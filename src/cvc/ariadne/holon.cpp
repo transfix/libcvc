@@ -17,12 +17,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/scene_world.h>
 #include <cvc/ariadne/world_spawns.h> // open_ground_spawn_points
 #include <cvc/ariadne/world_vehicles.h>
 #include <cvc/core/sim_tick.h> // holon_config_at: a world's rate
 #include <cvc/nav/world_grid.h>
+#include <cvc/physics/g1_walker.h>
 #include <cvc/physics/world.h>
 #include <exception>
 #include <iterator>
@@ -87,6 +89,49 @@ avatar_swim swim_of(const world_rules &r) {
   return c.kernel == "walker" && c.version == 2 ? avatar_swim_of(c.params) : avatar_swim{};
 }
 bool swims_under(const world_rules &r) { return swim_of(r).on; }
+
+// humanoid@1 under R (section 18.12): the robot's knobs and model; off for any other controller,
+// for a client that predicts with the walker, and where the model cannot be found or run (WHY
+// says which, for the last two).
+avatar_humanoid humanoid_of(const world_rules &r, const holon_config &cfg, holon_role role,
+                            std::string &why) {
+  const avatar_controller &c = r.controller();
+  if (!(c.kernel == "humanoid" && c.version == 1))
+    return {};
+  if (role == holon_role::client && !cfg.humanoid_prediction)
+    return {};
+  if (!cvc::physics::g1_walker::available()) {
+    why = "this build has no MuJoCo";
+    return {};
+  }
+  std::string dir = cfg.mujoco_menagerie;
+  if (dir.empty())
+    if (const char *e = std::getenv("CVC_MUJOCO_MENAGERIE"))
+      dir = e;
+  if (dir.empty()) {
+    why = "no MuJoCo Menagerie: holon_config::mujoco_menagerie or CVC_MUJOCO_MENAGERIE";
+    return {};
+  }
+  avatar_humanoid h = avatar_humanoid_of(c.params);
+  h.model = dir + "/unitree_g1/scene.xml";
+  return h;
+}
+
+// W's avatars as R says: robots under humanoid@1, or walker@1's boxes when they cannot be (said on
+// stderr).
+void apply_humanoid(avatar_world &w, const world_rules &r, const holon_config &cfg,
+                    holon_role role) {
+  std::string why;
+  const avatar_humanoid h = humanoid_of(r, cfg, role, why);
+  if (!why.empty())
+    std::fprintf(stderr, "holon: humanoid@1's avatars walk as boxes (%s)\n", why.c_str());
+  try {
+    w.set_humanoid(h);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "holon: humanoid@1's avatars walk as boxes (%s)\n", e.what());
+    w.set_humanoid(avatar_humanoid{});
+  }
+}
 } // namespace
 
 holon_config holon_config_at(holon_config cfg, double hz) {
@@ -125,6 +170,7 @@ holon::holon(holon_role role, holon_config cfg)
       _world->set_gravity(_cfg.rules.physics.gravity);
       _world->set_jump_speed(jump_speed_of(_cfg.rules));
       _world->set_swim(swim_of(_cfg.rules));
+      apply_humanoid(*_world, _cfg.rules, _cfg, _role);
       const world_physics &wp = _cfg.rules.physics; // the room's wind (O14)
       _world->set_wind(
           {wp.wind_speed, wp.wind_dir * 3.14159265358979323846 / 180.0, wp.wind_gustiness},
@@ -882,12 +928,14 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
                                           _applied.policy.energy);
     next->set_jump_speed(jump_speed_of(_applied));
     next->set_swim(swim_of(_applied));
+    apply_humanoid(*next, _applied, _cfg, _role);
   } else {
     next = std::make_unique<avatar_world>(_clock.fixed_dt(), _applied.avatar().body,
                                           _applied.policy.energy);
     next->set_gravity(_applied.physics.gravity);
     next->set_jump_speed(jump_speed_of(_applied));
     next->set_swim(swim_of(_applied));
+    apply_humanoid(*next, _applied, _cfg, _role);
     const world_physics &wp = _applied.physics; // the room's wind (O14)
     next->set_wind({wp.wind_speed, wp.wind_dir * 3.14159265358979323846 / 180.0, wp.wind_gustiness},
                    wp.wind_base);
@@ -1241,6 +1289,7 @@ void holon::apply_world_rules(const world_rules &r) {
     _world->set_energy_policy(r.policy.energy);
   _world->set_jump_speed(jump_speed_of(r));
   _world->set_swim(swim_of(r));
+  apply_humanoid(*_world, r, _cfg, _role);
   _applied = r;
 }
 
@@ -1265,6 +1314,24 @@ bool holon::intent(const std::string &pid, avatar_intent &out) const {
   if (it == _participants.end())
     return false;
   out = it->second.intent;
+  return true;
+}
+
+const cvc::physics::g1_walker *holon::walker(const std::string &pid) const {
+  return _world ? _world->walker_of(pid) : nullptr;
+}
+
+bool holon::humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &out) const {
+  const cvc::physics::g1_walker *g = walker(pid);
+  if (!g)
+    return false;
+  const cvc::physics::body_state feet = _world->state(pid);
+  out.skeleton = "g1";
+  out.tick = tick();
+  out.pelvis = g->pelvis_position() - feet.position;
+  out.pelvis_rotation = g->pelvis_rotation();
+  const cvc::physics::g1_joints a = g->joint_angles();
+  out.joints.assign(a.begin(), a.end());
   return true;
 }
 

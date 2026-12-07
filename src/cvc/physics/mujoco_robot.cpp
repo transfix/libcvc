@@ -193,6 +193,14 @@ double mujoco_robot::force_max(int i) const {
   check_index(i, actuators(), "actuator");
   return _e->force_max(i);
 }
+double mujoco_robot::joint_min(int i) const {
+  check_index(i, actuators(), "actuator");
+  return _e->joint_min(i);
+}
+double mujoco_robot::joint_max(int i) const {
+  check_index(i, actuators(), "actuator");
+  return _e->joint_max(i);
+}
 double mujoco_robot::mass() const { return _e->mass(); }
 double mujoco_robot::timestep() const { return _e->timestep(); }
 double mujoco_robot::time() const { return _e->time(); }

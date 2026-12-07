@@ -56,6 +56,12 @@ using g1_legs = std::array<double, g1_leg_joint_count>;
 // Joint i's name in the Menagerie's G1 ("left_hip_pitch_joint", ...); its actuator has the same
 // name. Null for i out of range.
 const char *g1_joint_name(int i);
+// Joint i's range (rad), as the Menagerie's g1.xml limits it: what a pose's angles are quantized
+// over (cvc/ariadne/humanoid_pose.h). {0, 0} for i out of range.
+struct joint_range {
+  double lo = 0.0, hi = 0.0;
+};
+joint_range g1_joint_range(int i);
 
 // What a walking controller reads from the robot at the start of a control period.
 struct walk_observation {
