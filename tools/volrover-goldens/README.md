@@ -545,10 +545,12 @@ on 2026-11-28 that those are LGPL-2.1 like the rest of the UT CVC code.
     `compute_smax()`; it keeps its triangulation in a local and its clusters in a global, and the
     hook reads them and changes nothing.
 
-  The legacy build's `-DHUGE=1000000` is left out, as for PocketTunnel: it breaks MSVC's own `HUGE`,
-  and it only bounds searches over squared radii and volumes far below it on these inputs.
 - **What is shimmed:** `shim/cvcraw_geometry/cvcgeom.h`, and `shim/VolMagick/VolMagick.h` for the
-  `Volume` the header names.
+  `Volume` the header names. `shim/supersecondary_huge.h`, force-included, makes the legacy's
+  `HUGE` `HUGE_VAL` (+infinity) after `math.h` on every platform: the legacy build's
+  `-DHUGE=1000000` breaks MSVC's own `HUGE` (the C runtime's +infinity), and glibc 2.27 and later
+  define none. The legacy never ran with 1000000: older glibc redefined it as `FLT_MAX`. Every
+  use starts a search for a largest volume or radius or a least squared circumradius.
 - **Inputs:** `inputs/supersecondary/<case>.json` names an input of another library and the legacy
   `Parameters` (`merge_ratio`, which `surfaceReconstruction` squares; `seg_number`; `robust`,
   `bb_ratio`, `theta_if`, `theta_ff`; the Parameters' own defaults where left out: merge ratio 0.09,
