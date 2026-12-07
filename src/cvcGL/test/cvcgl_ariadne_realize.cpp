@@ -923,7 +923,8 @@ int main() {
 
     // The realizer loads volumes from source.file, so write a small density ball to
     // a temp rawiv (the app ctor registered the rawiv handler). n=32 keeps it fast.
-    const std::string volPath = "ari_realize_ball.rawiv";
+    cvc_test::TempFiles files;
+    const std::string volPath = files.add("ari_realize_ball.rawiv").string();
     {
       const unsigned n = 32;
       cvc::volume vol(app, cvc::dimension(n, n, n), cvc::Float,
@@ -1106,7 +1107,9 @@ int main() {
   {
     SceneGraph sg(app, "tex");
     SceneRenderer view(sg, 64, 64, /*offscreen=*/true, "main");
-    const std::string imgPath = "ari_realize_tex.png"; // a tiny RGBA image the realizer reads back
+    cvc_test::TempFiles files;
+    // a tiny RGBA image the realizer reads back
+    const std::string imgPath = files.add("ari_realize_tex.png").string();
     {
       cvc::image img(4, 4); // 4x4 RGBA u8 (ctor defaults)
       cvc::write_image(app, img, imgPath);
@@ -3374,7 +3377,8 @@ int main() {
   // ── two top-level volren nodes share an id -> last wins, no leaked orphan ────
   {
     SceneGraph sg(app, "dup");
-    const std::string p = "ari_realize_dup.rawiv";
+    cvc_test::TempFiles files;
+    const std::string p = files.add("ari_realize_dup.rawiv").string();
     {
       const unsigned n = 16;
       cvc::volume vol(app, cvc::dimension(n, n, n), cvc::Float,
@@ -3966,7 +3970,8 @@ int main() {
       cvc::gl::ariadne::RealizeOptions opts;
       opts.lod = &cache;
       // A mesh file under lod_min_tris: a 12-triangle cube.
-      const std::string smallPath = "ari_realize_lod_small.off";
+      cvc_test::TempFiles files;
+      const std::string smallPath = files.add("ari_realize_lod_small.off").string();
       {
         cvc::geometry cube(app);
         for (int i = 0; i < 8; ++i) {
@@ -3980,7 +3985,7 @@ int main() {
         cvc::write_geometry(app, cube, smallPath);
       }
       // (The texture makes the node ineligible whether or not the image is readable.)
-      const std::string texPath = "ari_realize_lod_tex.png";
+      const std::string texPath = files.add("ari_realize_lod_tex.png").string();
       try {
         cvc::write_image(app, cvc::image(4, 4), texPath);
       } catch (const std::exception &) {
