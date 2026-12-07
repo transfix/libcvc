@@ -703,6 +703,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {
         "menu": {"$ref": "#/$defs/label", "description": "The widget's label."},
+        "role": {"enum": ["app"], "description": "app: in a mounted application's bar, its items go straight into the application's menu (ARIADNE_SHELL.md 4.9)."},
         "items": {"$ref": "#/$defs/widget_list"},
         "children": {"$ref": "#/$defs/widget_list"}
       },

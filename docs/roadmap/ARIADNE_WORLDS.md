@@ -911,6 +911,8 @@ world sections in mind:
 - [`ARIADNE_SCRIPTING_HOSTS.md`](ARIADNE_SCRIPTING_HOSTS.md): §6 (`arisrvx`, S0–S7), §6.5.3
   (server-published subtrees), §8 (wasm guests, G1–G5).
 - [`GENERATED-WORLD-ROADMAP.md`](GENERATED-WORLD-ROADMAP.md): G5 (the conference's world).
+- [`WORLD_IDENTITY.md`](WORLD_IDENTITY.md): a world's spec, id and digest, the same world on every client
+  and platform (WI1–WI7).
 - [`WORLD-GEOMETRY-ROADMAP.md`](WORLD-GEOMETRY-ROADMAP.md): one world representation for rendering,
   physics and navigation.
 - [`NAV-VEHICLE-PHYSICS-ROADMAP.md`](NAV-VEHICLE-PHYSICS-ROADMAP.md): the vehicle a second kernel
@@ -1720,7 +1722,7 @@ differ or it has no generator; a regenerated world going in at a tick (`SceneCol
 | GB2 | **One path in:** `data-generate`; a generated world as a dataset; `SceneWorld` reads only data nodes; `generated_world` as shorthand; the region and the water level on the data node. | L |
 | GB3 | **One renderer** for any world dataset. Part 1: everything the renderer draws is in the bundle (the props' rungs and cells, `streets.json`, `ground.png`), and `world_from_bundle` makes the drawn world from any bundle, version 1 included, rebuilding the terrain chunks and the water. Part 2: a data node whose dataset is a world (Austin, a saved or made world) draws with the generated-world renderer: the terrain's LOD chunks on the bundle's ground (a non-square aerial image included), the props' cells, the buildings, roads and water, made in a sliced job and put in a piece at a time. | L |
 | GB4 | **Save in the terrain lab:** a directory or zip natively, a zip download in the browser, the terrain mesh and height map for other software. Done: `world.request: save`, `data_save_files`, `archive::pack_zip`, `city_bundle_exports` (`export/`, outside the hash), 16-bit grey `encode_png`. | M |
-| GB5 | **Clients:** a world's bytes by content address, cached; a seed and a hash compare as the shortcut. After OW2 and with WD5, AD1. Part 1 done: a joined lab follows the relay's world, and an rcon admin's Regenerate makes it (`server.regenerate`, `GeneratedWorldRelay`). | M |
+| GB5 | **Clients:** a world's bytes by content address, cached; a seed and a hash compare as the shortcut. After OW2 and with WD5, AD1. Part 1 done: a joined lab follows the relay's world, and an rcon admin's Regenerate makes it (`server.regenerate`, `GeneratedWorldRelay`). Part 2's hash and check are [`WORLD_IDENTITY.md`](WORLD_IDENTITY.md)'s WI3: the spec, its id and the relay's digest in `world_on`, compared by every client. | M |
 
 ### 18.9 A world's rate: the server chooses, the clients follow
 
@@ -2141,7 +2143,7 @@ the rest.
 | OW7f | **Built** (2026-12-04). **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
 | OW7g | **Built** (2026-12-05). **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
 | OW7h | **Built** (2026-12-04). **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
-| OW7i | **In progress** (2026-12-06, in three parts: (a) built; (b) collision groups and (c) the archetypes' settings to come). **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
+| OW7i | **In progress** (2026-12-06, in three parts: (a) built; (b) collision groups, built; (c) an archetype's navigator settings, built). **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
 | OW7j | **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
 | OW7k | **cars.py's own world retired.** CoPH over entities; `Cars`, `World`'s physics role, the world builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`, `_rasterize`) and its own drawing deleted. `CarsState`, `CarsLog`, the rasters and the panels stay. | M | OW7i, OW7j |
 | ports | **The demos on it** (outside libcvc). GRL-SNAM: vehicle archetypes in live, fleet and scrub; `HostCars` for `Cars`; the torch squad as pose entities; `SimPacer` and the frame-locked ticks gone; traces on the world's. grl-snam-dbg: the convoy in `arisrvx`'s own holon through `WorldEntities`, its comm force as a force. | L | OW7k |
@@ -2319,6 +2321,51 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
   archetype's own navigator settings (reach, sense rays) and plant settings. Not asked for by the
   ports and left: the belief planes per entity (`nav_sim_world_belief_occ`, fleet's panels),
   `nav_stats`' per-vehicle books, `override` and `retarget` beyond `set_intent` and `set_goal`.
+
+- **As built (OW7i (b), collision groups; 2026-12-06).** Training arms share one world (settled
+  2026-12-03): the live and scrub arms, worlds of their own today drawn as each other's ghosts, are
+  entities in collision groups of their own.
+  - **Physics.** `physics::world::set_collision_group(body, group)` (0 none) and
+    `collision_group(body)`: two bodies in different groups, neither none, make no contact; a body
+    in a group meets those in none (the ground, the scene's bodies) and its own. The Jolt backend
+    filters with a `JPH::GroupFilter` on the grouped bodies, and a vehicle's wheel tester finds
+    no ground on a body its chassis's group doesn't meet, so two arms' Humvees started in the
+    same place each stand on the ground, not on the other. Like `set_body`'s settings, not part of
+    `save()`.
+  - **Entities.** `entity_spec::collision_group`, at the spawn: the entity's chassis goes in its
+    group as it is placed (and again after a restart); each group has navigators of its own (its
+    group is a part of the navigator's key, `<plant>[/<fleet>]~<group>`), and an entity in
+    another group is none of a navigator's foreign agents, so they don't steer around each other;
+    kinematic boxes in two groups don't touch. The world's bodies, the people and the entities in
+    no group meet every entity.
+  - **Python.** `WorldEntities.spawn(collision_group=)`; `list()` gives each entity's.
+  - **Tests.** `AriadneWorldVehicles.EntitiesInOtherCollisionGroupsNeitherTouchNorSteerAround`:
+    Jolt Humvees overlapping side by side stay where they were put, both on the ground, in two
+    groups, and push apart in one; kinematic boxes overlapping touch only in one group (or with
+    one in none); nav@1 vehicles head on drive straight through each other in two groups (under
+    0.1 m off their line) and steer around each other in one.
+
+  Not yet: a document's `start:` entries in groups (the hosts spawn arms; a fleet's own
+  `collide:` keeps a fleet's vehicles apart), and changing an entity's group after its spawn.
+
+- **As built (OW7i (c), an archetype's navigator settings; 2026-12-06).** The demos keep one set
+  of navigator settings per vehicle type (coph_cars sets a RoboRacer's arrival radius; the squad
+  asks for sensors per agent, which the native world refuses). The plant and the body were an
+  archetype's already (`plant:`, `vehicle:` and its overrides, each entity's own envelope in its
+  navigator's columns); now its navigator's settings are too.
+  - **`nav:` on an archetype** (`vehicle_nav`): `goal_radius` (m), `rays`, `range` (m), `fov`
+    (degrees) and `sense_every`, each the world's when not given. Its vehicles have navigators of
+    their own (the archetype is a part of the navigator's key, `<plant>[/<fleet>]@<archetype>`,
+    before a collision group's `~<group>`), made with them: the arrival radius, and the sense
+    rays, range, field of view and rate under fog. An entity has arrived (`reached`, its `reach`)
+    by its archetype's radius.
+  - **Tests.** `AriadneWorldVehicles.AnArchetypeHasNavigatorSettingsOfItsOwn`: the block parsed,
+    and refused when wrong; a scout's navigator its own beside the Humvee's on the world's; the
+    scout arrives 12 m from its goal, farther out than the Humvee may.
+
+  Not yet: the settings per entity (a spawn's own, as `Cars`' per-agent overrides would be:
+  each one a navigator of its own), and the drive's other knobs (separation, min_gap) per
+  archetype.
 
 **Open:**
 

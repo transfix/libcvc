@@ -13726,3 +13726,233 @@ TEST(AriadneWorldVehicles, AnEntityTakesAPolicyAndReportsItsDriveAndRays) {
   EXPECT_DOUBLE_EQ(one.angles[2], pi / 4.0);
   EXPECT_EQ(one.ranges.size(), 3u);
 }
+
+// OW7i (ARIADNE_WORLDS.md §18.11): training arms share one world as entities in collision groups
+// of their own. Two entities in different groups neither touch nor steer around each other; in
+// one group (or in none) they do, as before. Jolt vehicles side by side, overlapping: in two
+// groups each stays where it was put, on the ground; in one, they push apart. Kinematic boxes
+// overlapping: in two groups no contact. nav@1 vehicles meeting head on: in two groups each drives
+// straight through the other; in one they steer around each other.
+TEST(AriadneWorldVehicles, EntitiesInOtherCollisionGroupsNeitherTouchNorSteerAround) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  const fs::path path = write_doc("collision_groups", doc);
+  struct run {
+    cvc::app app;
+    AppRuntime art{app, ""};
+    WorldVehicles *v = nullptr;
+    explicit run(const fs::path &p) {
+      art.load(p.string());
+      if (art.scene_world())
+        v = art.scene_world()->vehicles();
+      art.drain();
+    }
+    void tick(int n = 1) {
+      for (int i = 0; i < n; ++i) {
+        art.step_world(cvc::kSimTickQuanta);
+        art.drain();
+      }
+    }
+    entity_info of(std::uint64_t id) const {
+      for (const entity_info &e : v->entities())
+        if (e.id == id)
+          return e;
+      return {};
+    }
+    std::uint64_t spawn(const std::string &plant, const std::string &controller, double x, double y,
+                        double yaw, std::uint32_t group) {
+      entity_spec s;
+      s.archetype = "humvee";
+      s.plant = plant;
+      s.controller = controller;
+      s.placed = true;
+      s.x = x;
+      s.y = y;
+      s.yaw = yaw;
+      s.collision_group = group;
+      std::string why;
+      const std::uint64_t id = v->spawn(s, &why);
+      EXPECT_NE(id, 0u) << why;
+      return id;
+    }
+  };
+
+  // Jolt vehicles overlapping side by side (a Humvee is 2.2 m wide), holding still.
+  const auto jolt_pair = [&](std::uint32_t ga, std::uint32_t gb, entity_info &a, entity_info &b) {
+    run r(path);
+    if (!r.v) {
+      ADD_FAILURE() << "no world";
+      return;
+    }
+    const std::uint64_t ia = r.spawn("jolt", "none", 0.0, 0.0, 0.0, ga);
+    const std::uint64_t ib = r.spawn("jolt", "none", 0.0, 1.0, 0.0, gb);
+    r.tick(30); // about 1.75 s
+    a = r.of(ia);
+    b = r.of(ib);
+  };
+  entity_info a, b;
+  jolt_pair(1, 2, a, b);
+  ASSERT_TRUE(a.placed && b.placed);
+  EXPECT_LT(std::abs(b.y - a.y - 1.0), 0.2) << "in two groups: where they were put";
+  EXPECT_LT(std::abs(a.z - b.z), 0.1) << "both on the ground, not one on the other";
+  EXPECT_FALSE(a.vehicle_contact || b.vehicle_contact);
+  jolt_pair(1, 1, a, b);
+  ASSERT_TRUE(a.placed && b.placed);
+  EXPECT_TRUE(std::abs(b.y - a.y) > 1.5 || std::abs(a.z - b.z) > 0.3 || a.vehicle_contact ||
+              b.vehicle_contact)
+      << "in one group they meet: " << a.y << " " << b.y << " z " << a.z << " " << b.z;
+
+  // Kinematic boxes overlapping.
+  {
+    run r(path);
+    ASSERT_NE(r.v, nullptr);
+    const std::uint64_t i1 = r.spawn("kinematic", "none", -20.0, 0.0, 0.0, 1);
+    const std::uint64_t i2 = r.spawn("kinematic", "none", -20.0, 1.0, 0.0, 2);
+    const std::uint64_t i3 = r.spawn("kinematic", "none", 20.0, 0.0, 0.0, 3);
+    const std::uint64_t i4 = r.spawn("kinematic", "none", 20.0, 1.0, 0.0, 0);
+    r.tick(5);
+    EXPECT_FALSE(r.of(i1).vehicle_contact || r.of(i2).vehicle_contact) << "two groups";
+    EXPECT_TRUE(r.of(i3).vehicle_contact && r.of(i4).vehicle_contact) << "a group and none meet";
+    for (const entity_info &e : r.v->entities())
+      EXPECT_EQ(e.spec.collision_group, e.id == i1 ? 1u : e.id == i2 ? 2u : e.id == i3 ? 3u : 0u);
+  }
+
+  // nav@1 head on: from x -20 and +20 toward each other's start along y = 0.
+  const auto head_on = [&](std::uint32_t ga, std::uint32_t gb, double &swerve, double &passed) {
+    run r(path);
+    if (!r.v) {
+      ADD_FAILURE() << "no world";
+      return;
+    }
+    r.v->set_wander(false);
+    const double pi = 3.14159265358979323846;
+    const std::uint64_t ia = r.spawn("kinematic", "nav@1", -20.0, 0.0, 0.0, ga);
+    const std::uint64_t ib = r.spawn("kinematic", "nav@1", 20.0, 0.0, pi, gb);
+    r.tick(2);
+    EXPECT_TRUE(r.v->set_goal(ia, 25.0, 0.0));
+    EXPECT_TRUE(r.v->set_goal(ib, -25.0, 0.0));
+    swerve = 0.0;
+    for (int i = 0; i < 160; ++i) {
+      r.tick();
+      swerve = std::max({swerve, std::abs(r.of(ia).y), std::abs(r.of(ib).y)});
+    }
+    passed = r.of(ia).x - r.of(ib).x; // > 0 once each is past the other
+  };
+  double swerve = 0.0, passed = 0.0;
+  head_on(1, 2, swerve, passed);
+  EXPECT_LT(swerve, 0.1) << "in two groups each drives straight through the other";
+  EXPECT_GT(passed, 10.0) << "and past it";
+  head_on(1, 1, swerve, passed);
+  EXPECT_GT(swerve, 0.3) << "in one group they steer around each other";
+}
+
+// OW7i (ARIADNE_WORLDS.md §18.11): an archetype's own navigator settings (`nav:`, vehicle_nav), as
+// the demos keep one per vehicle type: how near its goal nav@1 has arrived, and what its navigator
+// senses. Its vehicles have navigators of their own, made with them; the others keep the world's.
+TEST(AriadneWorldVehicles, AnArchetypeHasNavigatorSettingsOfItsOwn) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  // What is wrong is said.
+  const auto error = [](const std::string &archetype) {
+    cvc::app app;
+    register_world_block(app);
+    LoadResult bad =
+        load_string(app, "world:\n  vehicles:\n    archetypes:\n      v: " + archetype +
+                             "\nscene:\n  nodes: []\n");
+    world_rules x = default_world_rules();
+    const Value *block = find_world_block(bad);
+    return block ? parse_world_block(*block, x) : std::string("no world: block");
+  };
+  EXPECT_EQ(error("{ nav: { goal_radius: 9, rays: 40, range: 30, fov: 180, sense_every: 2 } }"),
+            "");
+  EXPECT_NE(error("{ nav: { rays: 0 } }").find("nav: rays: expects a whole number"),
+            std::string::npos);
+  EXPECT_NE(error("{ nav: { sense_every: 1.5 } }").find("whole number"), std::string::npos);
+  EXPECT_NE(error("{ nav: { fov: 400 } }").find("nav: fov:"), std::string::npos);
+  EXPECT_NE(error("{ nav: { goal_radius: -1 } }").find("nav: goal_radius:"), std::string::npos);
+  EXPECT_NE(error("{ nav: 3 }").find("nav: expects a map"), std::string::npos);
+
+  const std::string doc =
+      std::string("requires: [scene.physics]\n") +
+      "world:\n"
+      "  vehicles:\n"
+      "    archetypes:\n"
+      "      humvee: { plant: kinematic, vehicle: humvee, controllers: [nav@1] }\n"
+      "      scout: { plant: kinematic, vehicle: humvee, controllers: [nav@1],\n"
+      "               nav: { goal_radius: 12, rays: 40, range: 30, fov: 180,\n"
+      "                      sense_every: 2 } }\n" +
+      kGymSquare;
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("archetype_nav", doc).string());
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  bool parsed = false;
+  for (const vehicle_archetype &a : v->archetypes())
+    if (a.id == "scout") {
+      parsed = true;
+      EXPECT_EQ(a.nav.goal_radius, 12.0);
+      EXPECT_EQ(a.nav.rays, 40);
+      EXPECT_EQ(a.nav.range, 30.0);
+      EXPECT_DOUBLE_EQ(a.nav.fov, 3.14159265358979323846);
+      EXPECT_EQ(a.nav.sense_every, 2);
+    } else {
+      EXPECT_FALSE(a.nav.any()) << a.id;
+    }
+  ASSERT_TRUE(parsed);
+  v->set_wander(false);
+  const auto spawn = [&](const std::string &arch, double y) {
+    entity_spec s;
+    s.archetype = arch;
+    s.placed = true;
+    s.x = -30.0;
+    s.y = y;
+    s.yaw = 0.0;
+    std::string why;
+    const std::uint64_t id = v->spawn(s, &why);
+    EXPECT_NE(id, 0u) << why;
+    return id;
+  };
+  const std::uint64_t h = spawn("humvee", -20.0), s = spawn("scout", 20.0);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  tick();
+  tick();
+  const auto info = [&](std::uint64_t id) {
+    for (const entity_info &e : v->entities())
+      if (e.id == id)
+        return e;
+    return entity_info{};
+  };
+  const entity_info hi = info(h), si = info(s);
+  ASSERT_TRUE(hi.placed && si.placed);
+  EXPECT_NEAR(si.reach - hi.reach, 12.0 - 3.0, 1e-9) << "its goal radius, not the world's 3 m";
+  std::vector<std::uint8_t> occ;
+  int rows = 0, cols = 0;
+  EXPECT_TRUE(v->belief("kinematic@scout", occ, rows, cols)) << "a navigator of its own";
+  EXPECT_TRUE(v->belief("kinematic", occ, rows, cols)) << "the others' is the world's";
+
+  // Arriving: each drives at a goal 40 m ahead; the scout is there 12 m out, the Humvee 3 m out.
+  ASSERT_TRUE(v->set_goal(h, 10.0, -20.0));
+  ASSERT_TRUE(v->set_goal(s, 10.0, 20.0));
+  double h_at = -1.0, s_at = -1.0; // how far from its goal each was when it first arrived
+  for (int i = 0; i < 400 && (h_at < 0.0 || s_at < 0.0); ++i) {
+    tick();
+    const entity_info a = info(h), b = info(s);
+    if (h_at < 0.0 && a.reached)
+      h_at = std::hypot(a.goal_x - a.x, a.goal_y - a.y);
+    if (s_at < 0.0 && b.reached)
+      s_at = std::hypot(b.goal_x - b.x, b.goal_y - b.y);
+  }
+  ASSERT_GE(h_at, 0.0) << "the Humvee arrived";
+  ASSERT_GE(s_at, 0.0) << "the scout arrived";
+  EXPECT_LE(h_at, hi.reach + 1e-9);
+  EXPECT_LE(s_at, si.reach + 1e-9);
+  EXPECT_GT(s_at, hi.reach) << "the scout arrived farther out than a Humvee may: " << s_at;
+}

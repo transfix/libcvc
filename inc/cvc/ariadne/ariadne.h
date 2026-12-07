@@ -158,6 +158,10 @@ public:
   // Register a host handler for an action event name (a Button / MenuItemAction
   // `on:`). The handler runs on the host thread inside drain(), never in the walk.
   void on(std::string event, std::function<void()> handler);
+  // ARIADNE_SHELL.md 4.9 (SH19) a program's (quit) at `scope` (its context's chroot): in a mount,
+  // queued to quit the application around it at the next drain (true); the document's own, false,
+  // and the caller quits as before. Any thread.
+  bool quit_mounted(const std::string &scope);
 
   // §5.30 a scene view's pick at the pointer, for a right-click menu's `event`: the fields an
   // `input: pick` viewport writes (x, y, z, hit, node, i, j, k, value, axis, view, mods) and the
