@@ -46,6 +46,7 @@
 
 #include <cstdint>
 #include <cvc/physics/types.h>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -62,7 +63,25 @@ class mujoco_engine; // src/cvc/physics/mujoco_engine.h
 enum class actuator_mode : std::uint8_t {
   torque,   // the actuator's force (N m on a hinge), clamped to its force range
   position, // a joint target (rad): MuJoCo's servo, kp (target - q) - kd qdot, its force clamped to
-            // the same range and the target to the joint's range
+            // the same range and the target to the joint's range (unless clamp_targets is off)
+};
+
+// One joint's settings, applied as the robot is built; the joint is named as in the MJCF. A NaN
+// keeps the model's value. The joint must be a hinge or a slide, and kp and kd need an actuator on
+// it. A walking policy's servos and joint parameters (g1_walker.h) are given this way.
+//   angle         its start angle (rad), over the keyframe's
+//   armature      rotor inertia added to the joint's (kg m^2)
+//   damping       viscous damping (N m s / rad)
+//   frictionloss  dry friction (N m)
+//   kp, kd        its actuator's servo gains, over the options' kp and kd
+struct mujoco_joint_setting {
+  std::string joint;
+  double angle = std::numeric_limits<double>::quiet_NaN();
+  double armature = std::numeric_limits<double>::quiet_NaN();
+  double damping = std::numeric_limits<double>::quiet_NaN();
+  double frictionloss = std::numeric_limits<double>::quiet_NaN();
+  double kp = std::numeric_limits<double>::quiet_NaN();
+  double kd = std::numeric_limits<double>::quiet_NaN();
 };
 
 struct mujoco_robot_options {
@@ -86,10 +105,20 @@ struct mujoco_robot_options {
   std::string keyframe = "home";
   double x = 0.0, y = 0.0, yaw = 0.0;
   bool align_to_terrain = true;
+  // Also lower a robot that starts clear of the terrain until its nearest geom is just clear of it
+  // (within 0.1 mm), so it starts standing rather than dropping. Off, a robot starts at the
+  // keyframe's height when nothing reaches into the terrain there.
+  bool rest_on_terrain = false;
   // Every actuator starts in `mode`: in position mode its target is its joint's start angle, in
   // torque mode its force is 0. The servos' gains, N m / rad and N m s / rad.
   actuator_mode mode = actuator_mode::position;
   double kp = 60.0, kd = 2.0;
+  // Whether a servo's target is held to its joint's range. Off, the servo may aim past it, as a
+  // policy trained without the limit expects; the joint's own limit and the force range still hold.
+  bool clamp_targets = true;
+  // Per-joint settings (start angles, joint parameters, servo gains), by name. An unknown joint, or
+  // gains for a joint no actuator drives, is refused.
+  std::vector<mujoco_joint_setting> joints;
 };
 
 // One contact over the last step.
@@ -271,9 +300,14 @@ public:
   void restore(const mujoco_snapshot &s);
   // Back to how the robot was built: the start's state, modes, gains and books (a gym's reset).
   void reset();
+  // The same, but stood at (x, y) heading yaw: placed on the terrain there as the constructor
+  // places its start (the options' align_to_terrain and rest_on_terrain), its books begun again.
+  // Throws cvc::physics_error for a start off the terrain or not finite.
+  void reset(double x, double y, double yaw);
 
 private:
   std::unique_ptr<detail::mujoco_engine> _e;
+  std::shared_ptr<const cvc::height_field> _terrain; // for reset(x, y, yaw)
 };
 
 // A standing trial, as the tests and `cvc mujoco stand` run it: a robot on a plane that rises
