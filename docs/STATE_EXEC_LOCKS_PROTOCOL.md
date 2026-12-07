@@ -1343,10 +1343,10 @@ any key; an S grant's `gen` is the last X generation at its grant.
   1, 2 or 3); `two2` has two processes on each home but one request each, so no nesting, and `three`
   has three homes of one process. `moves` has two homes and three processes, one move each,
   `moves3` three homes of one process with relevel coalescing on, and `moves_mut` is `moves` with
-  the rekey in the adopt (above). `set-priority` ranges over
-  `-2..2` in `priority` and `l2`, and over `(-2, 0, 2)` in `coalesce`, `noinh` and `grantseeds`. Liveness is checked by a fair drain at
-  the bound (every body finishes, every post is applied, and no process may stay parked), not as
-  weak fairness over cycles of the state graph.
+  the rekey in the adopt (above). `set-priority` ranges over `-2..2` in `priority` and `l2`, and
+  over `(-2, 0, 2)` in `coalesce`, `noinh` and `grantseeds`. Liveness is checked by a fair drain
+  at the bound (every body finishes, every post is applied, and no process may stay parked), not
+  as weak fairness over cycles of the state graph.
 
   The model follows this text, including 2.1's `progress` cell; 4.4's `attach_home` with its
   fourth argument and its empty `cache_refs` entry; 4.11's `detach_home`, which reads no port (the

@@ -196,7 +196,8 @@ only (other points are n/a: one group, fan-out, broadcast, and several pairs, wh
 behind each other) and needs `extra.receipts` at least 1, else the point fails as vacuous.
 `mt.isolated_spawn`'s `extra.of_groups` judges `spawn=isolated` with `shape=even`,
 `force_process_move=off` and `pump_steps=slice` only (`spawn=plain`, the CTest pin's twin, and
-S3c's uneven and forced points and their pumps of N steps are n/a: recorded, not gated) and needs two bounds, else the point fails as vacuous:
+S3c's uneven and forced points and their pumps of N steps are n/a: recorded, not gated) and
+needs two bounds, else the point fails as vacuous:
 `extra.threads_seen` at least 2 (its children ran on fewer than two threads: no pool threads, or
 every child in one group, so there was no parallelism to compare) and `extra.child_ns` at least
 10^6 (its children did under 1 ms of work each on one thread, where the gate is stated for
