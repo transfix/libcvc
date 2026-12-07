@@ -24,6 +24,8 @@ set(CVC_PORT_TESTS
   secondary_structures_intrinsics_test
   tight_cocone_test
   tight_cocone_intrinsics_test
+  surface_curation_test
+  surface_curation_intrinsics_test
   contour_stack_test
   point_classes_test
   molecule_test
@@ -104,6 +106,14 @@ target_compile_definitions(secondary_structures_intrinsics_test PRIVATE
 target_compile_definitions(tight_cocone_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 target_compile_definitions(tight_cocone_intrinsics_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+
+# surface_curation_test compares the Curation port with the legacy library's goldens the same way,
+# and surface_curation_intrinsics_test reads PocketTunnel's inputs and loads the curation component
+# from the source tree.
+target_compile_definitions(surface_curation_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(surface_curation_intrinsics_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 
 # segmentation_test compares the GenSeg port with the legacy library's goldens the same way, and
