@@ -15,6 +15,7 @@
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/molecule_intrinsics.h>
 #include <cvc/mol/ses.h>
+#include <cvc/mol/surface.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 #include <cvc/state/state_exec/builtins.h>
@@ -216,6 +217,25 @@ job_op molecule_ses_op(sliced_threading threading) {
   return op;
 }
 
+job_op molecule_surface_op(sliced_threading threading) {
+  job_op op = make_job_op<mol::surface_params, mol::molecular_surface>(
+      "mol.surface", 1,
+      [](const job_call &c, const mol::surface_params &p) {
+        return mol::surface_job(*c.input_as<volume>(0), p);
+      },
+      [](mol::molecular_surface &&s) {
+        const auto triangles = static_cast<std::int64_t>(s.mesh.num_tris());
+        return se::make_dict({{"mesh", object(std::move(s.mesh), "cvc::geometry")},
+                              {"triangles", se::value_t(triangles)},
+                              {"area", se::value_t(s.area)},
+                              {"volume", se::value_t(s.volume)},
+                              {"isovalue", se::value_t(s.isovalue)}});
+      },
+      [](const job_call &c, const mol::surface_params &) { return subject_of(c, "a field"); });
+  op.threading = threading;
+  return op;
+}
+
 job_op molecule_view_op(sliced_threading threading) {
   job_op op = make_job_op<mol::view_params, mol::molecule_view>(
       "mol.view", 1,
@@ -241,6 +261,7 @@ void register_molecule_intrinsics(se::environment_ptr env, se::intrinsics_contex
   register_job_op(env, ictx, app, molecule_blur_op());
   register_job_op(env, ictx, app, molecule_colored_blur_op());
   register_job_op(env, ictx, app, molecule_ses_op());
+  register_job_op(env, ictx, app, molecule_surface_op());
   register_job_op(env, ictx, app, molecule_view_op());
   register_job_intrinsics(env, app);
   cvc::app *const a = &app;

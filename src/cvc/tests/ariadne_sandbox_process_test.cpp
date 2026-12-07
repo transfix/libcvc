@@ -21,6 +21,8 @@
 // from a thread that then ends, pings it, prints its own pid and the child's, and waits to be
 // killed.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -899,9 +901,9 @@ struct OwnProcessShell : ::testing::Test {
   ShellBackend be;
   std::unique_ptr<ca::AppRuntime> art;
   void SetUp() override {
-    dir = fs::temp_directory_path() /
-          ("ari_sandbox_shell_" +
-           std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
+    dir = cvc_test::own_temp_path(
+        "ari_sandbox_shell_" +
+        std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
     fs::remove_all(dir);
     fs::create_directories(dir);
   }

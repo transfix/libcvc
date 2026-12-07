@@ -2,6 +2,7 @@
 // image cache, and an image: widget loading by URL through the host's network and credentials.
 
 #include "local_http_server.h"
+#include "temp_path.h"
 
 #include <algorithm>
 #include <array>
@@ -47,6 +48,7 @@
 #endif
 
 using namespace cvc::ariadne;
+using cvc_test::TempPath;
 namespace media = cvc::ariadne::media;
 using cvc_test::LocalHttpServer;
 
@@ -900,8 +902,7 @@ TEST(MediaWidget, WithTheNetworkOffAnHttpImageSaysSo) {
 }
 
 TEST(MediaWidget, FileUrisResolveAgainstTheDocumentsDirectory) {
-  const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() / "ariadne_media_test_doc";
+  const TempPath dir("ariadne_media_test_doc");
   std::filesystem::create_directories(dir / "img");
   {
     const std::string png = encode(checker(8, 8), "png");
@@ -949,9 +950,8 @@ namespace {
 // separate processes at the same time, and each removes its directory when it is done.
 std::filesystem::path picture_dir() {
   const ::testing::TestInfo *test = ::testing::UnitTest::GetInstance()->current_test_info();
-  const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("ariadne_media_test_backdrop_" + std::string(test ? test->name() : "none"));
+  const std::filesystem::path dir = cvc_test::process_temp_path(
+      "ariadne_media_test_backdrop_" + std::string(test ? test->name() : "none"));
   std::filesystem::create_directories(dir);
   const cvc::image img = make_image(32, 16, [](int x, int) -> std::array<unsigned char, 4> {
     return x < 16 ? std::array<unsigned char, 4>{230, 120, 40, 255}
@@ -2108,8 +2108,7 @@ TEST(MediaFill, APictureFillsItsShareOfTheLineOrIsItsOwnWidth) {
 }
 
 TEST(MediaFill, AFillingPictureStaysWithinItsMaxHeight) {
-  const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() / "ariadne_media_test_fill_maxh";
+  const TempPath dir("ariadne_media_test_fill_maxh");
   std::filesystem::create_directories(dir);
   {
     const std::string png = encode(checker(20, 40), "png"); // portrait, 1:2

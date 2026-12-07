@@ -5,6 +5,8 @@
 // menus, window placement / drag / close and its §11.4 persistence, disabled scopes, images.
 // Skipped when libcvc is built without FTXUI.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cvc/ariadne/app_runtime.h>
@@ -31,6 +33,7 @@
 #include <vector>
 
 using namespace cvc::ariadne;
+using cvc_test::TempPath;
 
 namespace {
 
@@ -3594,7 +3597,7 @@ TEST(AriadneFtxui, AMountRepeatedOverAKeysChildrenDrawsARowPerChild) {
   if (!AppRuntime::have_yaml())
     GTEST_SKIP() << "libcvc built without yaml-cpp";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_ftxui_keyed_mount";
+  const TempPath dir("ariadne_ftxui_keyed_mount");
   fs::create_directories(dir);
   std::ofstream(dir / "site.ari") << R"(meta: { name: Site, min_libcvc: "4.0.10" }
 needs: session
@@ -4370,7 +4373,7 @@ struct TypistShell {
   AppRuntime art{app, "ui.shell"};
   std::string screen;
   TypistShell(const std::string &name, FtxuiBackend::Options opts) : be(opts) {
-    dir = std::filesystem::temp_directory_path() / name;
+    dir = cvc_test::own_temp_path(name);
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     const auto write = [&](const char *file, const std::string &text) {

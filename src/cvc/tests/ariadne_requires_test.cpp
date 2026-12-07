@@ -3,6 +3,8 @@
 // inside programs, and AppRuntime::load's preflight (a missing requirement fails the load, an
 // optional one warns, an unprovided call warns).
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
@@ -40,7 +42,7 @@ std::string val(cvc::app &app, const std::string &path) {
 }
 
 fs::path write_doc(const std::string &name, const std::string &text) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_requires_test";
+  const fs::path dir = cvc_test::process_temp_path("ariadne_requires_test");
   fs::create_directories(dir);
   const fs::path p = dir / (name + ".ari");
   std::ofstream(p) << text;

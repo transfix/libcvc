@@ -5,6 +5,8 @@
 // taken from its dataset when it is ready, and swapped when it changes. The same worlds drawn by
 // cvcGL are cvcgl_ariadne_physics's test_same_world_headless_and_drawn.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -49,6 +51,7 @@
 #include <cvc/geometry/height_field.h>
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/coef_train.h> // training_scene: the trainer's vehicle
+#include <cvc/nav/drive.h>      // OW7i: an entity's drive_telemetry
 #include <cvc/nav/policy_library.h>
 #include <cvc/nav/world_grid.h>
 #include <cvc/ocean/sea_surface.h>
@@ -80,6 +83,8 @@
 #include <vector>
 
 using namespace cvc::ariadne;
+using cvc_test::TempFiles;
+using cvc_test::TempPath;
 namespace fs = std::filesystem;
 
 namespace {
@@ -136,7 +141,7 @@ std::string val(cvc::app &app, const std::string &path) {
 }
 
 fs::path write_doc(const std::string &name, const std::string &text) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_scene_world_test";
+  const fs::path dir = cvc_test::process_temp_path("ariadne_scene_world_test");
   fs::create_directories(dir);
   const fs::path p = dir / (name + ".ari");
   std::ofstream(p) << text;
@@ -293,7 +298,7 @@ TEST(AriadneSceneWorld, AGeometryNodesRelativeSourceIsTheDocuments) {
   namespace fs = std::filesystem;
   cvc::app app;
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "ariadne_scene_relative_source";
+  const TempPath dir("ariadne_scene_relative_source");
   fs::create_directories(dir, ec);
   cvc::geometry tri;
   tri.points() = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
@@ -311,8 +316,9 @@ TEST(AriadneSceneWorld, AGeometryNodesRelativeSourceIsTheDocuments) {
   EXPECT_TRUE(read_scene_node_geometry(app, n, g, field, &warnings))
       << (warnings.empty() ? std::string() : warnings.front());
   EXPECT_EQ(g.const_points().size(), 3u);
-  // The working directory's, when the document's directory has none.
-  const std::string cwd_name = "ari_rel_cwd_only.off";
+  // The working directory's, when the document's directory has none. Every copy of the binary
+  // works there, so the file's name is this process's.
+  const std::string cwd_name = "ari_rel_cwd_only_" + cvc_test::process_id() + ".off";
   cvc::write_geometry(app, tri, cwd_name);
   const ResolvedFile here = resolve_node_file(app, cwd_name, dir.string());
   EXPECT_TRUE(here.ok && fs::equivalent(here.path, fs::current_path(ec) / cwd_name, ec))
@@ -1471,7 +1477,7 @@ struct EnvFor {
 TEST(AriadneWorldVehicles, LooksAreFoundWhereTheyAre) {
   cvc::app app;
   // A prefix with the vehicle-humvee package's model where cvcpkg puts it.
-  const fs::path prefix = fs::temp_directory_path() / "ariadne_world_vehicles_prefix";
+  const TempPath prefix("ariadne_world_vehicles_prefix");
   fs::create_directories(prefix / "share" / "cvc-scenes" / "shared");
   std::ofstream(prefix / "share" / "cvc-scenes" / "shared" / "Humvee.glb") << "glb";
   EnvFor bundle("CVC_NAV_BUNDLE", "");
@@ -1540,7 +1546,7 @@ TEST(AriadneWorldVehicles, LooksAreFoundWhereTheyAre) {
 // to a parted file look of the three, keeping the one-piece model's file; a placed model, a file
 // named, and an install without all three keep the one piece.
 TEST(AriadneWorldVehicles, TheHumveeIsInPartsWhereTheyAreInstalled) {
-  const fs::path prefix = fs::temp_directory_path() / "ariadne_world_vehicles_humvee_parts";
+  const TempPath prefix("ariadne_world_vehicles_humvee_parts");
   const fs::path shared = prefix / "share" / "cvc-scenes" / "shared";
   std::error_code ec;
   fs::remove_all(prefix, ec);
@@ -1703,7 +1709,7 @@ scene:
   EXPECT_NE(parse_world_block(*find_world_block(bad), br).find("data: needs file:"),
             std::string::npos);
   // A document on disk: its relative data sources are made absolute against its directory.
-  const fs::path dir = fs::temp_directory_path() / "ariadne_data_looks";
+  const TempPath dir("ariadne_data_looks");
   fs::create_directories(dir);
   const fs::path doc = dir / "doc.ari";
   std::ofstream(doc) << "data:\n  local: { uri: models/pkg }\nscene:\n  nodes: []\n";
@@ -1780,7 +1786,7 @@ scene:
   EXPECT_TRUE(packed.rig.hubs.empty()) << "read by the view, from the package";
 
   // Resolved: files beside the document; a data look's package copied in.
-  const fs::path dir = fs::temp_directory_path() / "ariadne_parted_look";
+  const TempPath dir("ariadne_parted_look");
   fs::create_directories(dir / "rover");
   std::ofstream(dir / "rover" / "chassis.glb") << "x";
   std::vector<std::string> warnings;
@@ -2850,8 +2856,8 @@ TEST(AriadneWorldVehicles, AFleetHasANavigatorAndAPolicyOfItsOwn) {
   REQUIRE_YAML();
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
-  const std::string weights =
-      (fs::path(::testing::TempDir()) / "fleet_policy.cvcnav").generic_string();
+  TempFiles tmp;
+  const std::string weights = tmp.add("fleet_policy.cvcnav").generic_string();
   cvc::nav::coef_mlp::default_biased().save(weights, "a fleet test's weights");
   const std::string key = cvc::nav::policy_library().get({weights, ""}).key; // sha256:<hex>
   std::string doc = kFleetDoc;
@@ -7137,7 +7143,8 @@ TEST(AriadneWorldGym, TheEpisodeEndsTheRewardIsYoursAndTheLogKeepsIt) {
   EXPECT_EQ(log.step.front(), 0u);
   EXPECT_TRUE(std::isnan(log.steer_cmd.front()));
   EXPECT_DOUBLE_EQ(log.steer_cmd.back(), 0.25);
-  const fs::path csv = fs::temp_directory_path() / "ariadne_world_gym_log.csv";
+  TempFiles tmp;
+  const fs::path csv = tmp.add("ariadne_world_gym_log.csv");
   ASSERT_TRUE(gym.save_log(csv.string()));
   {
     std::ifstream in(csv);
@@ -10817,7 +10824,7 @@ TEST(AriadneOneWorld, AClientBuildsTheWorldFromTheRelaysDocument) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5c_world_replica";
+  const TempPath dir("cvc_ow5c_world_replica");
   fs::create_directories(dir);
   const fs::path doc = dir / "dome.ari";
   {
@@ -10861,7 +10868,7 @@ TEST(AriadneOneWorld, AClientFindsTheRelaysDocumentInAWorldPack) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5k_world_pack";
+  const TempPath dir("cvc_ow5k_world_pack");
   std::error_code ec;
   fs::remove_all(dir, ec);
   const fs::path pack = dir / "pack";
@@ -10980,7 +10987,7 @@ TEST(AriadneOneWorld, AClientStandsOnTheRelaysGeneratedWorld) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5c_generated";
+  const TempPath dir("cvc_ow5c_generated");
   fs::create_directories(dir);
   const fs::path doc = dir / "land.ari";
   {
@@ -11048,7 +11055,7 @@ TEST(AriadneOneWorld, AClientsStaticsHaveTheRelaysSurfaces) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5h_materials";
+  const TempPath dir("cvc_ow5h_materials");
   fs::create_directories(dir);
   const fs::path doc = dir / "rink.ari";
   {
@@ -11148,7 +11155,7 @@ TEST(AriadneOneWorld, AClientFollowsTheRelaysWorldSwitch) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5f_switch";
+  const TempPath dir("cvc_ow5f_switch");
   fs::create_directories(dir);
   const fs::path doc = dir / "two.ari";
   {
@@ -11330,7 +11337,7 @@ TEST(AriadneOneWorld, AWorldSwitchRespawnsEveryoneOnItsGround) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_sc1_switch_respawn";
+  const TempPath dir("cvc_sc1_switch_respawn");
   fs::create_directories(dir);
   const fs::path doc = dir / "two.ari";
   {
@@ -11779,7 +11786,7 @@ TEST(AriadneOneWorld, AClientFollowsTheRelaysRegeneratedWorld) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5f_regenerate";
+  const TempPath dir("cvc_ow5f_regenerate");
   fs::create_directories(dir);
   const fs::path doc = dir / "land.ari";
   {
@@ -13119,7 +13126,7 @@ TEST(AriadneOneWorld, AClientsReplicaHasTheRelaysWater) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5j_water";
+  const TempPath dir("cvc_ow5j_water");
   fs::create_directories(dir);
   const fs::path doc = dir / "lake.ari";
   {
@@ -13199,7 +13206,7 @@ TEST(AriadneOneWorld, AClientsReplicaFollowsTheRelaysSea) {
   if (!jolt())
     GTEST_SKIP() << "no Jolt in this build";
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_ow5q_sea";
+  const TempPath dir("cvc_ow5q_sea");
   fs::create_directories(dir);
   const fs::path doc = dir / "sea.ari";
   {
@@ -13589,4 +13596,133 @@ TEST(AriadneOneWorld, AClientJoinsAFourWheelVehicleMidTurn) {
   const cvc::ariadne::dynamic_vehicle fresh = model.at(s, 0);
   EXPECT_EQ(body_of(fresh).delta, 0.0) << "none known: straight";
   EXPECT_EQ(body_of(fresh).r, 0.0);
+}
+
+// OW7i (ARIADNE_WORLDS.md §18.11): what the demo ports need from an entity. A nav@1 policy of its
+// own after its spawn (set_policy, a .cvcnav checked against its sha256; "" its fleet's again)
+// or at its spawn (entity_spec::policy); its navigator's drive on the last tick while the
+// navigators keep it (drive_telemetry, as plants() reports it); and rays on the world's grid, as
+// WorldGym's observation casts them.
+TEST(AriadneWorldVehicles, AnEntityTakesAPolicyAndReportsItsDriveAndRays) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const std::string weights =
+      (fs::path(::testing::TempDir()) / "entity_policy.cvcnav").generic_string();
+  cvc::nav::coef_mlp::default_biased().save(weights, "an entity test's weights");
+  const std::string key = cvc::nav::policy_library().get({weights, ""}).key; // sha256:<hex>
+  const std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles +
+                          "    start:\n"
+                          "      - { fleet: f, archetype: humvee, plant: kinematic, count: 4, "
+                          "seed: 3, policy: builtin }\n" +
+                          kGymSquare;
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("entity_policy", doc).string());
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  const auto placed = [&] {
+    int n = 0;
+    for (const entity_info &e : v->entities())
+      n += e.placed ? 1 : 0;
+    return n;
+  };
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  for (int i = 0; i < 50 && placed() < 4; ++i)
+    tick();
+  ASSERT_EQ(placed(), 4);
+  const std::uint64_t id = v->entities().at(0).id;
+
+  // A policy of its own, and back.
+  std::string policy, got_key, why;
+  ASSERT_TRUE(v->policy_of(id, policy, got_key));
+  EXPECT_EQ(policy, "");
+  EXPECT_EQ(got_key, "") << "the built-in net";
+  EXPECT_TRUE(v->set_policy(id, weights, key.substr(7), &why)) << why;
+  ASSERT_TRUE(v->policy_of(id, policy, got_key));
+  EXPECT_EQ(policy, weights);
+  EXPECT_EQ(got_key, key);
+  why.clear();
+  EXPECT_FALSE(v->set_policy(id, weights, std::string(64, '0'), &why)) << "a sha256 it isn't";
+  EXPECT_FALSE(why.empty());
+  ASSERT_TRUE(v->policy_of(id, policy, got_key));
+  EXPECT_EQ(got_key, key) << "it keeps the one it had";
+  EXPECT_FALSE(v->set_policy(999999, weights, "", &why)) << "no such entity";
+  EXPECT_TRUE(v->set_policy(id, "", "", &why)) << why;
+  ASSERT_TRUE(v->policy_of(id, policy, got_key));
+  EXPECT_EQ(policy, "");
+  EXPECT_EQ(got_key, "") << "its fleet's: the built-in net";
+  EXPECT_FALSE(v->policy_of(999999, policy, got_key));
+
+  // At its spawn.
+  entity_spec s;
+  s.archetype = "humvee";
+  s.controller = "nav@1";
+  s.plant = "kinematic";
+  s.policy = weights;
+  s.policy_sha256 = key.substr(7);
+  const std::uint64_t spawned = v->spawn(s, &why);
+  ASSERT_NE(spawned, 0u) << why;
+  for (int i = 0; i < 50 && placed() < 5; ++i)
+    tick();
+  ASSERT_TRUE(v->policy_of(spawned, policy, got_key));
+  EXPECT_EQ(policy, weights);
+  EXPECT_EQ(got_key, key);
+
+  // Its drive, while the navigators keep it.
+  cvc::nav::drive_telemetry t;
+  EXPECT_FALSE(v->drive_telemetry(id, t)) << "not kept by default";
+  v->set_drive_telemetry(true);
+  tick();
+  tick();
+  const std::vector<entity_plant> plants = v->plants();
+  const std::vector<entity_info> ents = v->entities();
+  int driven = 0;
+  for (std::size_t k = 0; k < ents.size(); ++k) {
+    if (!v->drive_telemetry(ents[k].id, t))
+      continue;
+    ++driven;
+    ASSERT_TRUE(plants[k].drive.known) << k;
+    EXPECT_EQ(static_cast<double>(t.alpha), plants[k].drive.alpha) << k;
+    EXPECT_EQ(static_cast<double>(t.beta), plants[k].drive.beta) << k;
+    EXPECT_TRUE(std::isfinite(t.clearance) && std::isfinite(t.potential)) << k;
+  }
+  EXPECT_EQ(driven, 5);
+  v->set_drive_telemetry(false);
+  EXPECT_FALSE(v->drive_telemetry(id, t));
+
+  // Rays, as WorldGym's observation casts them.
+  const std::shared_ptr<const cvc::nav::world_grid> g = v->grid();
+  ASSERT_NE(g, nullptr);
+  const WorldVehicles::entity_rays r = v->rays(16, 60.0);
+  ASSERT_EQ(r.id.size(), 5u);
+  ASSERT_EQ(r.angles.size(), 16u);
+  ASSERT_EQ(r.ranges.size(), 5u * 16u);
+  EXPECT_EQ(r.range, 60.0);
+  const double pi = 3.14159265358979323846;
+  for (int k = 0; k < 16; ++k)
+    EXPECT_EQ(r.angles[k], -pi + 2.0 * pi * k / 16) << k; // the gym's
+  bool short_of = false;
+  for (std::size_t i = 0; i < r.id.size(); ++i) {
+    const entity_info &e = ents[i];
+    ASSERT_EQ(r.id[i], e.id);
+    for (int k = 0; k < 16; ++k) {
+      const float d = r.ranges[i * 16 + k];
+      EXPECT_EQ(d, grid_ray_range(*g, e.x, e.y, e.yaw + r.angles[k], 60.0));
+      EXPECT_TRUE(d > 0.0f && d <= 60.0f) << d;
+      short_of = short_of || d < 60.0f;
+    }
+  }
+  EXPECT_TRUE(short_of) << "the square's edge is within 60 m of some";
+  const WorldVehicles::entity_rays one = v->rays(3, 30.0, pi / 2.0, {id});
+  ASSERT_EQ(one.id, (std::vector<std::uint64_t>{id}));
+  ASSERT_EQ(one.angles.size(), 3u);
+  EXPECT_DOUBLE_EQ(one.angles[0], -pi / 4.0);
+  EXPECT_DOUBLE_EQ(one.angles[1], 0.0);
+  EXPECT_DOUBLE_EQ(one.angles[2], pi / 4.0);
+  EXPECT_EQ(one.ranges.size(), 3u);
 }
