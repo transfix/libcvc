@@ -286,6 +286,16 @@ public:
   // and for a vehicle's chassis (set_vehicle tunes a vehicle), changing nothing. Like
   // materials, the settings are not part of save().
   void set_body(body_id id, const body_settings &s);
+  // A body's collision group (OW7i, ARIADNE_WORLDS.md §18.11), from the next step: 0, the
+  // default, none. Two bodies in different groups, neither 0, make no contact and pass through
+  // each other; a body in a group meets those in none (the ground, the scene's bodies) and in its
+  // own as before. A vehicle's chassis takes its wheels with it: they find no ground on a body in
+  // another group. Like set_body's settings, not part of save(). The Jolt backend filters; one
+  // without the filter leaves every pair meeting. Throws cvc::physics_error for an unknown body
+  // and for group 4294967295 (reserved).
+  void set_collision_group(body_id id, std::uint32_t group);
+  // 0 for none, and for an unknown body.
+  std::uint32_t collision_group(body_id id) const;
 
   // --- fields (field.h) -----------------------------------------------------
 

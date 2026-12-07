@@ -1255,6 +1255,11 @@ the loader only *captures*. The host wires them:
   capture, Tab and Return included. A group with an `id`, like each of those rows, scopes its
   children's identities as a window does, so every row's Change is its own.
 
+  *Designed, not built (SH19c, ARIADNE_SHELL.md 4.7):* a menu item's `key:` names one of its
+  document's `keys:` actions; the item shows that binding's key, and in a mounted application the
+  key is live only while it has the focus. The shell's reserved keys (Ctrl+Q) and the backend's
+  win, with a warning.
+
   Documents a host loads in turn share its prefix, so a new document's `keys:` defaults replace
   what an earlier document left at the same `keys.<id>`; a reload of the same file keeps the
   keys the user chose. A new document also starts its layout afresh
@@ -3949,15 +3954,20 @@ scene:
   `charge`; `box`); `(mol.colored-blur m params)` the density with `red`, `green` and `blue`
   volumes, each point the colour of the atom giving it the most (`color_by`: a colour scheme);
   `(mol.ses m [params])` the solvent-excluded surface's distance field, a volume whose isosurface
-  at `probe_radius` is the SES (TexMol's SkinRegion2); `(mol.f2d m points [params])` F2Dock's
+  at `probe_radius` is the SES (TexMol's SkinRegion2); `(mol.surface field [params])` a field's
+  surface ([`surface.h`](../inc/cvc/mol/surface.h)): a dict of `mesh` (its triangles, facing out),
+  `triangles`, `area` (Å²), `volume` (Å³, where the field is at least the isovalue) and
+  `isovalue`, the field `mol.ses`'s or `mol.blur`'s, a data object or a state path (`isovalue`,
+  default 1.4, the SES's probe; a blur's surface is at 1; `mesh` 0 measures only, which is
+  all a build without isosurfacing can do); `(mol.f2d m points [params])` F2Dock's
   input for the molecule and its points, in memory: a dict of `f2d` (the records and their kinds,
   which `data-save` writes as `.f2d`), `molecule` (the records, which it writes as a PQR) and the
   counts `records`, `interior`, `exterior` and `skin`. The points are a data object (a `data:`
   entry `as: f2d_points`, TexMol's `.xyz`) or a list of `("I" x y z)` and `("E" x y z)`
   (`role`: `receptor` or `ligand`; `skin_radius`); `(mol.view m [params])` the view's meshes
-  (`spheres`, `sticks`, `cartoon`) and its counts. The last five are jobs with the `-async` and
-  `-start` forms. `m` is a data object or the
-  state path of one: `data.grl.molecule`, or a molecule node's `molecule`.
+  (`spheres`, `sticks`, `cartoon`) and its counts. All but `mol.info` and `mol.f2d` are jobs with
+  the `-async` and `-start` forms. `m` is a data object or the state path of one:
+  `data.grl.molecule`, or a molecule node's `molecule`.
 
 The `molecule` golden draws 1GRL's cartoon in the main view and its ball-and-stick in a viewport,
 from one copy of the molecule.
@@ -4586,6 +4596,12 @@ the backend's ordinary menu functions), so the ImGui menu bar, the FTXUI menu ba
 host's menu bar all show it, and its items write the same state the close buttons do. The open
 state lives in the document's state tree like the geometry (§11.4): it holds for the run and
 across a reload, but not across runs.
+
+*Designed, not built (SH19, ARIADNE_SHELL.md 4.9):* the applications' windows (§5.25) are grouped
+per application, after the document's own, each group under a dimmed header with the
+application's name, a nested one's or an instance's by its path (`nicotina › tx.wtf`) in place of
+today's "tx.wtf: Sign in" prefix. *Applications* is left out when `app_menus:` hosts the
+applications in a menu (§5.25).
 
 ### 5.10 Forms: `autofocus:` and `password:`
 
@@ -5430,6 +5446,8 @@ or host can write as well.
   nodes bound to `NAME` keep drawing the old dataset until the new one is ready.
 - `(data-generate NAME GENERATOR [PARAMS])` points `data.NAME` at a made dataset, PARAMS a JSON
   object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`.
+- Both resolve a relative path against the directory of the calling program's document: a mounted
+  document's programs use its own, as its `data:` block does.
 - `(data-open NAME FILE [AS])` points `data.NAME` at a file the user picked and starts reading it.
   FILE is a handle that `file-dialog` or `file-pick` returned (§5.32, §10.8), or the dict they
   return. The file goes through the same decoders as a fetched one (AS, else by its name: a
@@ -6510,6 +6528,17 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   `components/dev/processes.ari` lists them by application (§6.5). With its chroot recorded, an
   action's async calls post their progress under its chroot, as
   [STATE_EXEC_EXCEPTIONS.md](STATE_EXEC_EXCEPTIONS.md) 3.10 says they do.
+- **Designed, not built (SH19, ARIADNE_SHELL.md 4.9):**
+  - a nested application, and a repeated mount's instances, are drawn inside their parent's menu,
+    not as titles of their own; names are unique among siblings only;
+  - `app_menus:` (top level: `bar`, the default and today's, `false`, or a menu title) hosts the
+    applications as submenus of one menu, placed by `- app_menus` and `app_menu: { app: <id> }`;
+  - an application's menu marked `role: app` is spliced into its submenu, then its other menus,
+    its contributed ones, its nested applications, and its commands under a separator;
+  - a `load:`'s `menu:` (`submenu`, `inline`, `none`) shapes its instances' menus;
+  - a mounted document's `on: quit` and `(quit)` quit that application, not the outer document
+    (today they reach the host's quit handler);
+  - `ariadne.mounted` reads `1` in a mounted document.
 - `ariadne_runtime_test`'s `ALoadedDocumentsMenubarIsOneMenuOfTheOuterBar`,
   `QuitKeepsALoadedDocumentsStateAndRestartResetsIt`, `TwoMountsOfOneDocumentAreToldApart`,
   `ADocumentWithoutAMenubarShowsItsLoadedDocumentsMenus`,
@@ -11283,13 +11312,18 @@ Measured in CI (2026-10-20):
 - molecule (M0b's scene nodes on 1GRL) and molecule_view (4HVP, 2026-12-01) had 7,849 and 1,090
   pixels beyond 40, the release and debug jobs the same to the byte: the cartoon ribbons' and the
   impostor spheres' edges.
+- material_classes (V11b, 2026-11-30) and volume_filters (V0, 2026-12-01) had 185 and 245 pixels
+  beyond 40: the axial slice's texel edges, and the edges where the three slice planes cross.
+  They merged without macOS goldens, so master's package-macos jobs failed on them until
+  2026-12-04. Their goldens are the release jobs' frame. The debug job's material_classes is 19
+  pixels apart, none beyond 23.
 - protein_features (T5b on 1GRL, 2026-12-04) had 4,969 pixels beyond 40, the release-grpc and
   release-grpc-static jobs the same to the byte. Not only edges: on the arm64 runner the blurred
   surface has 7,192 triangles to llvmpipe's 7,188, so PocketTunnel finds 30 pockets to 29 and the
   largest tunnel 14 mouths to 13 (the 20 helices and 2 sheets are the same).
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
-  `molecule`, `molecule_view` and `protein_features` have `<name>.macos.png` goldens, and macOS
-  compares them against its own renderer.
+  `molecule`, `molecule_view`, `material_classes`, `volume_filters` and `protein_features` have
+  `<name>.macos.png` goldens, and macOS compares them against its own renderer.
 
 To make or refresh a macOS golden, take `<name>.actual.png` from the failing macOS job's
 `ari-golden-macOS-<lane>` artifact, look at it, and commit it as `<name>.macos.png`.

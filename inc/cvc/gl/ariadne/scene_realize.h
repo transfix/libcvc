@@ -262,6 +262,16 @@ struct RealizedScene {
   // nowhere whose world the user holds in the background): its clock runs no time, so its world,
   // its animations and its bodies stand still.
   bool held = false;
+  // Set by the host for the next tick_scene: another scene drives this scene's clock (the
+  // document's main scene or an earlier scenes: entry; a mounted document's scene, for its
+  // scenes:). The scene follows the clock rather than driving it a second time: its step is the
+  // quanta the clock ran since its last frame (first_tick, steps) and the clock's banked fraction
+  // (alpha), so its physics and animations step once per tick. Off, a scene whose clock is present
+  // drives it.
+  bool follow_clock = false;
+  // The clock's tick as of this scene's last frame (or its realize): where a follower's next step
+  // starts.
+  std::uint64_t followed_tick = 0;
 
   // shadows: { focus: camera | { follow: camera, ... } }: tick_scene re-aims the shadow maps at
   // what the renderer's camera looks at, every frame, on `sg` (set by realize_scene; the host keeps

@@ -51,17 +51,6 @@ std::string first_lines(const std::vector<std::string> &lines) {
   return out.empty() ? out : " (" + out + ")";
 }
 
-// The distance from (x, y) along `angle` to the first blocked sample of the grid (off the grid
-// counts as blocked), marched at half a cell, up to `range`.
-float ray_range(const nav::world_grid &g, double x, double y, double angle, double range) {
-  const double step = std::max(0.05, 0.5 * g.cell());
-  const double dx = std::cos(angle), dy = std::sin(angle);
-  for (double s = step; s < range; s += step)
-    if (g.occupied(x + s * dx, y + s * dy))
-      return static_cast<float>(s);
-  return static_cast<float>(range);
-}
-
 std::string num(double v) {
   if (!std::isfinite(v))
     return "nan";
@@ -239,9 +228,9 @@ struct WorldGym::impl {
                         e.y > grid->max_y || e.z < e.ground_z - kFallen);
       o.out.push_back(off ? 1 : 0);
       for (int k = 0; k < rays; ++k)
-        o.ranges.push_back(grid && e.placed
-                               ? ray_range(*grid, e.x, e.y, e.yaw + o.ray_angles[k], opts.range_m)
-                               : 0.0f);
+        o.ranges.push_back(grid && e.placed ? grid_ray_range(*grid, e.x, e.y,
+                                                             e.yaw + o.ray_angles[k], opts.range_m)
+                                            : 0.0f);
       const body b = i < bodies.size() ? bodies[i] : body{};
       o.length.push_back(b.length);
       o.width.push_back(b.width);

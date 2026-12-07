@@ -274,7 +274,7 @@ public:
       o.count = [this](const std::string &expr) { return count(expr); };
       o.physics_key = "scenes." + sc.id + ".physics";
       s->realized = realize_scene(*s->sg, sc, sub_prefix, warns, o);
-      s->realized.clock.present = false; // the mount's scene drives the clock they share
+      s->realized.follow_clock = true; // the mount's scene drives the clock they share
       m->scenes.push_back(std::move(s));
     }
     mounts_[id] = std::move(m);
@@ -665,10 +665,16 @@ public:
     if (haveScene_) // declarative stream / volren / volslice service, and the scene clock
       tick_scene(realized_, view_->renderer(), tick_dt_);
     if (!scenes_.empty() && !view_->isClosed()) {
+      // One scene drives the document's clock: its main scene when that runs on the clock, else
+      // the first scenes: entry that does. The others follow it, so it runs once a frame.
+      bool driven = haveScene_ && realized_.clock.present;
       ViewportManager &vm = view_->viewportManager();
       for (auto &s : scenes_)
-        if (vm.hasViewport(s->anchor))
+        if (vm.hasViewport(s->anchor)) {
+          s->realized.follow_clock = driven;
           tick_scene(s->realized, vm.viewport(s->anchor).renderer(), tick_dt_);
+          driven = driven || s->realized.clock.present;
+        }
     }
     // ARIADNE_SHELL.md 4.4 each mount's world steps on its own clock, in the background too,
     // unless it holds while no view drew its scene last frame.

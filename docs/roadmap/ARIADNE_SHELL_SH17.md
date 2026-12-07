@@ -1,7 +1,8 @@
 # Ariadne shell SH17: sandboxed applications in processes of their own
 
 *Design and plan, 2026-11-30, at master b02b33470. Joe approved its decisions (section 7) on
-2026-11-30, as recommended. SH17a and SH17b are built (5.1, 5.2); the rest is not. It is the
+2026-11-30, as recommended. SH17a and SH17b are built (5.1, 5.2). SH17c is under way: its first PR
+of three, the program host, is built (5.3). The rest is not. It is the
 "design of its own" that phase SH17 of [ARIADNE_SHELL.md](ARIADNE_SHELL.md) asks for ("the shell
 doc" below). Other short names: td = [STATE_EXEC_THREADED.md](../STATE_EXEC_THREADED.md), the
 guide = [STATE_EXEC_DEVELOPER_GUIDE.md](../STATE_EXEC_DEVELOPER_GUIDE.md), locks =
@@ -1515,6 +1516,47 @@ test prints and records which. 4.5's numbers stay as proposed: 2000 writes a fra
   programs read through them, reproduces them in the child.
 - The `Frame` codec is now in three files (gRPC, WS, the pipe), byte for byte. Extracting it is
   the WS plan's step 1.
+
+### 5.3 As built in SH17c
+
+SH17c is three PRs, each reviewable alone and each leaving the shell working:
+
+1. **SH17c-1, the program host.** No behaviour changes. 4.3's program host is factored out of
+   `Runtime::Impl`, so that ari-sandbox can build programs the way the Runtime does.
+2. **SH17c-2, programs in the sandbox process.** `define` and `start` (init with the windows held
+   as *starting*, the resident, actions and every other started program, by 4.3's rule), ticks
+   and the accounts, host verbs as calls through the call gate with its quantities, the `has?`
+   table, notifications, pushed `ps` rows and `kill`.
+3. **SH17c-3, the rest of the row.** Handles and file capabilities (SDK-4's file dialogs and
+   `data-open` among them), SH14's one-second rule, signals and shutdown, Quit killing spawned
+   children, hot reload and Restart, the tmux runs on FTXUI and tvision, and SH17b's leftover:
+   links inside the mount reproduced in the child.
+
+**SH17c-1: the program host.**
+
+- It is `cvc::ariadne::ProgramHost` (`inc/cvc/ariadne/program_host.h`,
+  `src/cvc/ariadne/program_host.cpp`). It needs an app, the prefix its owner's programs run at, the
+  owner tag, a channel policy and a resource scope (`document_scope`), and two hooks:
+  - `fill` binds what the host gives a program after the intrinsics. The Runtime binds its
+    providers, the document's own intrinsics and its host verbs; ari-sandbox will bind its calls
+    to the shell;
+  - `has` answers `has?`.
+- What moved into it, unchanged:
+  - `make_context`, from `make_action_context`'s body: the context, its chroot, channel policy,
+    resource scope, lock default, notify scope, frame account and grant tokens;
+  - `finish`, from `finish_context`: the intrinsics, the hook, the sandbox, `has?`;
+  - `confine`, from `sandbox_env`: SH12's whole sandbox (verbs, process verbs, the spawn cap, no
+    `spawn-isolated`, the channel policy), with `core_names`;
+  - `spawn_child`'s body: a child's context made from its parent's;
+  - `ProgramContext` (the Runtime's `ActionContext`), `NotifyScope` and `bind_has`.
+- `Runtime::Impl` keeps its four functions with the same signatures, as wrappers. They still
+  choose the group and record children where they always did (`ensure_placement`, `group_for`,
+  `children_in`). So the threaded Stage 3 work on those functions (S3b) is not touched.
+- **Tested** by `AriadneSandbox.AProgramHostConfinesAProgramWithoutARuntime`: a `ProgramHost` on
+  a bare `cvc::app`, with no Runtime, loader, widgets or backend. A host verb is refused with SH12's
+  text and a granted one runs. `has?` says false for the refused verb. `spawn-isolated` and a `/`
+  channel are refused, a spawned child gets the same sandbox, and a local scope keeps every verb.
+  Every existing suite runs unchanged on the wrappers.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 
