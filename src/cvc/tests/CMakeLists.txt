@@ -3526,16 +3526,21 @@ if(APPLE)
   macro(gtest_discover_tests)
     _gtest_discover_tests(${ARGV} DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 120)
   endmacro()
-elseif(WIN32)
-  # Same 5 s-timeout failure mode as macOS, but here under nvcc CPU contention
-  # from the CUDA nav translation units (drive.cu / coef_train.cu): POST_BUILD
-  # discovery runs each freshly-built test exe at build time to list its cases,
-  # and on a saturated runner the exe finishes printing its --gtest_list_tests
-  # output but is killed before it *exits* within the 5 s default (observed on
-  # state_write_policy_test / state_brick_manifest_test — a timeout, not a real
-  # per-test hang; those exes exit promptly on an unloaded runner). Keep
-  # POST_BUILD (Windows relies on its build-time DLL-PATH setup for discovery)
-  # and just give it the same generous timeout.
+else()
+  # Windows and Linux: the same 5 s-timeout failure mode as macOS, from CPU
+  # contention on a saturated runner. POST_BUILD discovery runs each
+  # freshly-built test exe at build time to list its cases, and the exe
+  # finishes printing its --gtest_list_tests output but is killed before it
+  # *exits* within the 5 s default — a timeout, not a real per-test hang; those
+  # exes exit promptly on an unloaded runner. Observed:
+  #  - Windows, under nvcc contention from the CUDA nav translation units
+  #    (drive.cu / coef_train.cu): state_write_policy_test and
+  #    state_brick_manifest_test.
+  #  - Linux, sanitizers / asan-ubsan on transfix/libcvc#1712 (2026-12-07, run
+  #    47733368026): thread_pool_test at build step 702/780 while the runner
+  #    linked many ASan binaries ("Process terminated due to timeout").
+  # Keep POST_BUILD (Windows relies on its build-time DLL-PATH setup for
+  # discovery) and just give it the same generous timeout.
   macro(gtest_discover_tests)
     _gtest_discover_tests(${ARGV} DISCOVERY_TIMEOUT 120)
   endmacro()
