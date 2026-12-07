@@ -31,7 +31,7 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
-#include <cvc/ariadne/data.h> // DataStore: what a granted data-load bound
+#include <cvc/ariadne/data.h>  // DataStore: what a granted data-load bound
 #include <cvc/ariadne/files.h> // picked_files: a picked file's handle
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
