@@ -380,8 +380,8 @@ void give_long_step_default(se::exec_group &g) {
 // finish_group or release takes next, orders them before the next pump's), and the post (the
 // group's ingress mutex, then its wake notifier, which takes the pool's mutex) never runs under the
 // pool's mutex or a membership. A post refused (the group being torn down) or thrown (no memory)
-// is dropped: a forced move is a test aid, and losing one changes no result. True when the group
-// took it (pool_stats::forced_moves).
+// is dropped: a forced move is a test aid, and a lost one leaves the processes where they were.
+// True when the group took it (pool_stats::forced_moves).
 bool force_process_move(const pool_state &p, se::exec_group &g) noexcept {
   if (!p.force_process_move)
     return false;

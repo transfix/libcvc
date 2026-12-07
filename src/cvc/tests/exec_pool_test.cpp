@@ -5544,6 +5544,10 @@ TEST(PoolMove, ForcedMovesLeaveResultsAndSteps) {
   if (!pm_knob()) {
     EXPECT_EQ(still.forced, 0u);
     EXPECT_EQ(still.moves, 0u);
+  } else {
+    // The exec_pool_test_force_process_move leg: the knob alone turned the trigger on.
+    EXPECT_GT(still.forced, 0u) << "CVC_EXEC_FORCE_PROCESS_MOVE=1 and no forced move";
+    EXPECT_GT(still.moves, 0u) << "CVC_EXEC_FORCE_PROCESS_MOVE=1 and nothing moved";
   }
   {
     SCOPED_TRACE("listed, threads 0");
