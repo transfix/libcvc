@@ -1,0 +1,73 @@
+{
+  "format": "cvc.world_identity_golden/1",
+  "about": "world_identity_golden_test's specs and the digests every platform must make from them (docs/roadmap/WORLD_IDENTITY.md section 4.4). Re-record with world_identity_golden_test --record, in the PR that bumps generated_world_version.",
+  "generator": "generated_world",
+  "version": 2,
+  "inputs": {"world_identity_buildings.glb": "845ab72acfea1f64fbe01845ebe31fc0ca05e157cbb184ef3c23c5b4943f08db", "world_identity_dem.npy": "d009cfc7c7e2afbc72bdd676fb7e0b9bf70e559d5b73a0e0131ac2aa43ce1760"},
+  "cases": [
+    {
+      "name": "standard_wall",
+      "spec": "{\"format\":\"cvc.world_spec/1\",\"generator\":{\"name\":\"generated_world\",\"version\":2},\"inputs\":{},\"params\":{\"amp_m\":25,\"buildings\":30,\"cell_m\":5,\"city\":\"districts\",\"edge\":\"wall\",\"half_m\":200,\"max_terrain_n\":2049,\"ontology\":\"merged_default\",\"preset\":\"standard\",\"raster_n\":161,\"rocks\":16,\"terrain\":\"fbm\",\"theme\":\"\",\"tree_gen\":4,\"trees\":60,\"water_level_m\":-2,\"waterline_sliver_m\":0.5},\"seed\":7}",
+      "id": "ead1d0bf4a6e5d94799966c80507f19816cf28664e829e16934ac4cb09313a33",
+      "made": {"districts": 1, "streets": 153, "buildings": 20, "archetypes": false, "models": 0, "props_points": 69668, "waterline_slivers": 2},
+      "digest": "09587c79ca4d70dad0aa80c64832827fa5be36aceb49a06b1be883f806e58e31",
+      "layers": {"terrain": "5c67f4227086df5d9db6c85cede356456f0307131d3c7405ac9c2e79df92acbd", "raster": "04d2e89c0e8de04de5290106fdd60eb362fc9f60025dc955ff6070fce134ff14", "streets": "ecb9d511bbac2c4ec7e7bdbd12cb21fe5fb1b9c0344741b0b1500936dcfb85c7", "buildings": "2ffe77e6ee09276066fb9134587d564bbc4ba30e091de538a7d8f2048f2f8282", "roads": "d22c9565ae2899383883ad6776c958cfaf737e9a818d98f04cbbee1c7723a054", "props": "a4d0e4e27bed212cba78a5e88961a8f65bd68d4e7b58dcdb72f1d1c249807f8e", "models": "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb", "water": "616353f7bc185afcb17a1df2cb51ac2614daaff21ad716386f1071b8c5d63b90"}
+    },
+    {
+      "name": "standard_wall_library",
+      "spec": "{\"format\":\"cvc.world_spec/1\",\"generator\":{\"name\":\"generated_world\",\"version\":2},\"inputs\":{\"building_library\":{\"sha256\":\"845ab72acfea1f64fbe01845ebe31fc0ca05e157cbb184ef3c23c5b4943f08db\"}},\"params\":{\"amp_m\":25,\"buildings\":30,\"cell_m\":5,\"city\":\"districts\",\"edge\":\"wall\",\"half_m\":200,\"max_terrain_n\":2049,\"ontology\":\"merged_default\",\"preset\":\"standard\",\"raster_n\":161,\"rocks\":16,\"terrain\":\"fbm\",\"theme\":\"\",\"tree_gen\":4,\"trees\":60,\"water_level_m\":-2,\"waterline_sliver_m\":0.5},\"seed\":7}",
+      "id": "cdb6615984265c97ca2fd0f3c2a726b751969d89e5f8e121c490830622af5f41",
+      "made": {"districts": 1, "streets": 153, "buildings": 20, "archetypes": true, "models": 0, "props_points": 71466, "waterline_slivers": 2},
+      "digest": "f0d9e88888462c6e1356c0fc3c76173d29283d1a7cdd489c8af364089e9ae6bb",
+      "layers": {"terrain": "5c67f4227086df5d9db6c85cede356456f0307131d3c7405ac9c2e79df92acbd", "raster": "398ec6220fd38ad0151c763c14fd79a8ed1a94b9f85985d4eacef20223fe7a42", "streets": "ecb9d511bbac2c4ec7e7bdbd12cb21fe5fb1b9c0344741b0b1500936dcfb85c7", "buildings": "1649ae0e4b04a1bcf7bc246bfa36e333827489d8b95357ba941805a1303ab0ef", "roads": "d22c9565ae2899383883ad6776c958cfaf737e9a818d98f04cbbee1c7723a054", "props": "6e01765048d376fd2a8c5569b6e9d92475db194604bfed46cc359dabf390139a", "models": "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb", "water": "616353f7bc185afcb17a1df2cb51ac2614daaff21ad716386f1071b8c5d63b90"}
+    },
+    {
+      "name": "forest_no_city_no_edge",
+      "spec": "{\"format\":\"cvc.world_spec/1\",\"generator\":{\"name\":\"generated_world\",\"version\":2},\"inputs\":{},\"params\":{\"amp_m\":25,\"buildings\":30,\"cell_m\":5,\"city\":\"none\",\"edge\":\"none\",\"half_m\":160,\"max_terrain_n\":2049,\"ontology\":\"soft_vegetation\",\"preset\":\"forest\",\"raster_n\":161,\"rocks\":40,\"terrain\":\"fbm\",\"theme\":\"\",\"tree_gen\":4,\"trees\":140,\"water_level_m\":-2,\"waterline_sliver_m\":0.5},\"seed\":11}",
+      "id": "f892d2174d3d260714d9251ae046274c71a590c2267fc5926dde740274fa7da2",
+      "made": {"districts": 0, "streets": 0, "buildings": 0, "archetypes": false, "models": 0, "props_points": 228954, "waterline_slivers": 1},
+      "digest": "4a5d150781e2e5306bb97bd439c362afa37512437da6978ab844d397a547d21d",
+      "layers": {"terrain": "013139ddbf4970338661d51be8ac15645fa1dac7f97ad9c18ed2509b8eabfb16", "raster": "f3e83dab875b4d5664dcd6492862382fcf550b0ee8d10592b73f6e976db96f8c", "streets": "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb", "buildings": "7f9c9e31ac8256ca2f258583df262dbc7d6f68f2a03043d5c99a4ae5a7396ce9", "roads": "9d908ecfb6b256def8b49a7c504e6c889c4b0e41fe6ce3e01863dd7b61a20aa0", "props": "9f1314c29f5772498e6d42f6fda04fd9e84ceb0f02620e9bc61f1bc4b1f6d15e", "models": "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb", "water": "edcd3b0f71240240bad4b832b8a4fe18e253be269ada9437d1d6316fc30da7a4"}
+    },
+    {
+      "name": "urban_shore",
+      "spec": "{\"format\":\"cvc.world_spec/1\",\"generator\":{\"name\":\"generated_world\",\"version\":2},\"inputs\":{},\"params\":{\"amp_m\":10,\"buildings\":70,\"cell_m\":5,\"city\":\"districts\",\"edge\":\"shore\",\"half_m\":300,\"max_terrain_n\":2049,\"ontology\":\"merged_default\",\"preset\":\"urban\",\"raster_n\":385,\"rocks\":16,\"terrain\":\"fbm\",\"theme\":\"\",\"tree_gen\":4,\"trees\":60,\"water_level_m\":0,\"waterline_sliver_m\":0.5},\"seed\":23}",
+      "id": "6e1a3f36f1062ea4bd067448f2fa2c7f5766864bb211d7458e8415bbb9356861",
+      "made": {"districts": 1, "streets": 214, "buildings": 19, "archetypes": false, "models": 0, "props_points": 33878, "waterline_slivers": 17},
+      "digest": "80fbafca9225e156530aed440fd93c6d3bd4575d238c0805440e5a035c05f39d",
+      "layers": {"terrain": "f127274618f0bf8196a28b761859e4c0e68e66023fb32d0b85bfcc4c7989b0d6", "raster": "17ef37a1051e8f2d5cb3654ffea6a2d24a9dd3e6fd52c7370a862c59fe6b91fe", "streets": "47acdab68495d846ec140209c73e205d022007d2cac50f4fbbd2b2330730ecb4", "buildings": "9b601ca0d9efcbfa864ed0ecb52669acad7d0fbf8eaf6b9aa4799d4e4c0ed638", "roads": "a2d2048e46afb61294941d3ca510d4858dbc8db815410fabea04b02d1427d302", "props": "65bdcf5216088af1c5015718fe0a237204569de07aebb12c6f6ae17fa6defecb", "models": "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb", "water": "b67e7bac26ed151ad2f154b508b1e991dfe9f033c8af37b3354dbdef02878545"}
+    },
+    {
+      "name": "sparse_wall_strict",
+      "spec": "{\"format\":\"cvc.world_spec/1\",\"generator\":{\"name\":\"generated_world\",\"version\":2},\"inputs\":{},\"params\":{\"amp_m\":22,\"buildings\":30,\"cell_m\":4,\"city\":\"districts\",\"edge\":\"wall\",\"half_m\":240,\"max_terrain_n\":2049,\"ontology\":\"strict_water_mud\",\"preset\":\"sparse\",\"raster_n\":161,\"rocks\":16,\"terrain\":\"fbm\",\"theme\":\"\",\"tree_gen\":4,\"trees\":60,\"water_level_m\":-2,\"waterline_sliver_m\":0},\"seed\":31}",
+      "id": "a6df84f82981b8ffa4d8f820a3f196a296dbd35ce97fde147192d9335a4992d4",
+      "made": {"districts": 1, "streets": 328, "buildings": 30, "archetypes": false, "models": 0, "props_points": 90006, "waterline_slivers": 0},
+      "digest": "ebc0e530cbff652277902cbecf92f98b12bede63bf3bac8b3f07ce1581370dbb",
+      "layers": {"terrain": "a10f3dc7a1dde2462893bbdff3b5ba8913b7c92d6f5dfcf9c271173eda3978c5", "raster": "0b579eeec3ac16aee34502f8e5187e3c23085ca824dfe93035f38efe8749b6ca", "streets": "483213f6bbc399616337ac8c6434edd909f9c69017ac22feff81654fa0473d65", "buildings": "70c5c930a87711ea0689a678d60b8ece360764763d1609a3ef67a7485847e69a", "roads": "eeeef8793d7c9ab445d10447f1cba621eeb60d3efd66db45ca4c6751e540ea2a", "props": "78c95c786e8c0be293016ad717e85d4289de4d529bd851b0ff581d10c474fc00", "models": "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb", "water": "27173d2793459d9753662a46d6bde8410964208c25ae03c2ce8b6ef370e7d9e0"}
+    },
+    {
+      "name": "island_shore",
+      "spec": "{\"format\":\"cvc.world_spec/1\",\"generator\":{\"name\":\"generated_world\",\"version\":2},\"inputs\":{},\"params\":{\"amp_m\":20,\"buildings\":30,\"cell_m\":5,\"city\":\"districts\",\"edge\":\"shore\",\"half_m\":300,\"max_terrain_n\":2049,\"ontology\":\"merged_default\",\"preset\":\"island\",\"raster_n\":161,\"rocks\":16,\"terrain\":\"fbm\",\"theme\":\"\",\"tree_gen\":4,\"trees\":60,\"water_level_m\":0,\"waterline_sliver_m\":0.5},\"seed\":43}",
+      "id": "75248b381f4b70761ece6d8c64e2d907f0d2a529e85700a3bc78bc782e795c26",
+      "made": {"districts": 1, "streets": 222, "buildings": 16, "archetypes": false, "models": 0, "props_points": 10174, "waterline_slivers": 0},
+      "digest": "5e4d774bb60c91847a990e8b9aaae31444b0b9533e0bab64dc6adf76ed913063",
+      "layers": {"terrain": "a32cf38131bfe410aaaaa873d66011c548639300068db7ff35be569ee415c5cb", "raster": "163367f4b85431b720b70b72f760f3804276ed8f690094de0837b2ed40a93f95", "streets": "f437e218710b348b49f48089c9b045f4b68ff79cc1c7ffaa7468253bf97c4ab3", "buildings": "065a05dd4b9761fc64b3e946af5209ab02683c0aec58e996913204c0fb66272f", "roads": "54989c191591511e4e0a3871168456d3cf6af53792e8819987ce95ea2828e538", "props": "8cdc1624f7a0c5183fbd7caf707eb766ce2e9864f5846446a71b52f6685c1137", "models": "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb", "water": "22ec3adf8741e3b438a79a23bd35e3d60161a2ef842e11bebbca7fce98487491"}
+    },
+    {
+      "name": "dem_no_edge_library",
+      "spec": "{\"format\":\"cvc.world_spec/1\",\"generator\":{\"name\":\"generated_world\",\"version\":2},\"inputs\":{\"building_library\":{\"sha256\":\"845ab72acfea1f64fbe01845ebe31fc0ca05e157cbb184ef3c23c5b4943f08db\"},\"terrain_file\":{\"sha256\":\"d009cfc7c7e2afbc72bdd676fb7e0b9bf70e559d5b73a0e0131ac2aa43ce1760\"}},\"params\":{\"amp_m\":30,\"buildings\":30,\"cell_m\":5,\"city\":\"districts\",\"edge\":\"none\",\"half_m\":200,\"max_terrain_n\":2049,\"ontology\":\"merged_default\",\"preset\":\"standard\",\"raster_n\":161,\"rocks\":16,\"terrain\":\"dem\",\"theme\":\"\",\"tree_gen\":4,\"trees\":60,\"water_level_m\":-2,\"waterline_sliver_m\":0.5},\"seed\":5}",
+      "id": "6e41038eff1114a81c31fc280e572fbe81044117a6f54c4814c738ff0f27bb0a",
+      "made": {"districts": 1, "streets": 330, "buildings": 30, "archetypes": true, "models": 0, "props_points": 76158, "waterline_slivers": 0},
+      "digest": "e75f3586566ce96df43d140e39a8d608e528d9c648d6a44f8bc8f30834037309",
+      "layers": {"terrain": "28e807dc50a5ef4625d81114913398ef4f74ed7677f6501148c204006d60a347", "raster": "90fb84b0b5c399146ce516ae5d43bb1af4e2c0eda3ccdd0d606645970bc1d8b2", "streets": "1a5ebf8dba9c8233c90d6aac61125a31518a6895172b90bebb2cfb6e8c19ca58", "buildings": "1919d538395a9c92c8764a7ae74bb68f8809ad5a1eacaa01ed8ff9693c5c1ced", "roads": "d1a82480c219502bd5cc5f91512c1f436c1a4692397e1322a7de6081fa8bbaf9", "props": "ad7fd4f6872bf4a9a3d3a14d1fd79e5fabf19a6d11fb0200aef71b05bbd2de7d", "models": "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb", "water": "cccab65507b0c44067e0a73288706a9733ea9f984ae26b19248be5f8be29520a"}
+    },
+    {
+      "name": "themed_port_shore",
+      "spec": "{\"format\":\"cvc.world_spec/1\",\"generator\":{\"name\":\"generated_world\",\"version\":2},\"inputs\":{},\"params\":{\"amp_m\":30,\"buildings\":50,\"cell_m\":5,\"city\":\"districts\",\"edge\":\"shore\",\"half_m\":300,\"max_terrain_n\":2049,\"ontology\":\"merged_default\",\"preset\":\"urban\",\"raster_n\":161,\"rocks\":16,\"terrain\":\"fbm\",\"theme\":\"port_town\",\"tree_gen\":4,\"trees\":120,\"water_level_m\":0,\"waterline_sliver_m\":0.5},\"seed\":13}",
+      "id": "bf78bd424a600fa21c5e4dfdb736c6be524085b46133e082cdf373b90c9452f9",
+      "made": {"districts": 1, "streets": 325, "buildings": 40, "archetypes": false, "models": 247, "props_points": 48818, "waterline_slivers": 15},
+      "digest": "427e387f491b6ccfae5eca159130c7033700904f6a72bb90c42c3831753418af",
+      "layers": {"terrain": "c0e677895e61a45205d846556592aa2c23673e88140a1e44ca6381ecac2a87e4", "raster": "efbd1f8c35c9256b1b9119fbe594d184fd7fcd38f0b943ccaca0f1f8aaad1865", "streets": "6498f036196a54cd2b658523fe228d3c09de5facca9fb138b1f63132a20c0ed4", "buildings": "e0911f5a73e03121d0d9a6721f230cad1c615f31b2fa6c093a3494ba23be9e92", "roads": "dbcb5fc4e54d0ba8d659aae07125ea59ab43b2d30d3b36a44ccb29b940bf869e", "props": "10b72251556e9e1c21a52f984854c2c2d1eaf550a12f46c6ff12ce4df900333c", "models": "603071fc821f89ff58f21e45feee568da245579d79930de4cc90b3452305c1fa", "water": "94d43ddcfc6cdbef5cc2ff6b148f37eb7d838e349945c5de4c071d74dc81bb7f"}
+    }
+  ]
+}

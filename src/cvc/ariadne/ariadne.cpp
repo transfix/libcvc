@@ -48,7 +48,9 @@
 #include <cvc/ariadne/requires.h>     // free_heads: the isolation rules' oidc check
 #include <cvc/ariadne/rich_text.h>    // §5.20 parse_text_style
 #include <cvc/ariadne/sandbox.h>      // SH12: a document from a file or the network, default deny
+#include <cvc/ariadne/sandbox_calls.h>     // SH17c: the call gate for its host verbs
 #include <cvc/ariadne/sandbox_process.h>   // SH17a: ... in a process of its own
+#include <cvc/ariadne/sandbox_programs.h>  // SH17c: ... and its programs there
 #include <cvc/ariadne/sandbox_replica.h>   // SH17b: ... its state across the pipe
 #include <cvc/ariadne/stream_intrinsics.h> // retarget_document_streams: a move takes its streams
 #include <cvc/ariadne/uri.h>               // parse_uri: a mount's principal (ARIADNE_SHELL.md 4.12)
@@ -70,6 +72,7 @@
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stackless_evaluator.h> // §4 read-lane predicate evaluator
+#include <cvc/state/state_exec/value_cbor.h> // SH17c: a call's arguments and result, as CBOR
 #include <deque>
 #include <exception>
 #include <functional>
@@ -514,6 +517,19 @@ bool has_widget_type(cvc::app &app, const std::string &type) {
   std::lock_guard<std::mutex> lock(t.m);
   return t.emitters.find(type) != t.emitters.end() || t.known.find(type) != t.known.end();
 }
+
+namespace {
+// Every custom widget type `app` has (has_widget_type's), for an out-of-process application's
+// has? table (ARIADNE_SHELL_SH17.md 4.3).
+std::vector<std::string> widget_type_names(cvc::app &app) {
+  widget_table &t = app.slot<widget_table>();
+  std::lock_guard<std::mutex> lock(t.m);
+  std::vector<std::string> out(t.known.begin(), t.known.end());
+  for (const auto &[name, fn] : t.emitters)
+    out.push_back(name);
+  return out;
+}
+} // namespace
 
 // --- the init: block runner (state_exec) --------------------------------------
 
@@ -2717,6 +2733,7 @@ struct Runtime::Impl {
     int quick_stops = 0;        // stops soon after starting, in a row
     std::uint64_t retry_at = 0; // not restarted before this drain
     bool given_up = false;
+    bool remote = false; // SH17c started in its application's own process, which restarts it
   };
   static constexpr std::uint64_t kQuickStop = 100;
   static constexpr int kMaxQuickStops = 8;
@@ -3332,6 +3349,46 @@ struct Runtime::Impl {
   std::function<void(const Runtime::KeptApp &)> app_opening_;
   std::function<void(const Runtime::MountEvent &)> mount_hook_; // #1683 the host's relay pool
   // One child of a mounts: slot's key, by its sub-prefix (<the slot's scope>.includes.<as>).
+  // ARIADNE_SHELL_SH17.md 4.3, 4.5 (SH17c) an out-of-process application's programs: what the
+  // shell has told its process (sandbox_programs.h) and waits for from it. Made as the application
+  // opens in its process, gone with the process or the application. Until the process holds the
+  // mount's replica (`open`), what it would send waits in `queued`, so the subtree's snapshot
+  // comes first.
+  struct ProgramLink {
+    std::shared_ptr<SandboxProcess> process;
+    bool open = false;
+    std::vector<cvc::state_exec::value_t> queued;
+    // Each scope's description as last sent (its CBOR, to send it again only when it changes),
+    // the host verbs offered there (an action's and init:'s), and its functions: (version, text).
+    std::map<std::string, std::string> described;
+    std::map<std::string, std::set<std::string>> offered;
+    // What a description depends on that changes (its principal, its verbs, what its mount holds,
+    // the names bound), as last worked out, and when: worked out again when that changes, and at
+    // least once a second for the rest (the host's capabilities).
+    std::map<std::string, std::pair<std::string, std::chrono::steady_clock::time_point>> signs;
+    std::map<std::string, std::pair<std::int64_t, std::string>> defined;
+    std::int64_t versions = 0, starts = 0;
+    // The programs started there, by start id, until it says each ended.
+    struct Pending {
+      std::string kind, scope, script;
+      std::function<void(const std::string &)> done;
+    };
+    std::map<std::int64_t, Pending> pending;
+    // Its init:'s start, until it ends or 5 s pass: its windows wait as starting (4.3).
+    std::int64_t init_id = 0;
+    std::chrono::steady_clock::time_point init_since{};
+    // The calls its programs made, each run here as a process of the shell's, by that pid.
+    SandboxCallGate gate;
+    struct Call {
+      std::int64_t id = 0;
+      std::string verb;
+      std::shared_ptr<ProgramContext> ctx;
+    };
+    std::map<int, Call> calls;
+    std::int64_t frame = 0;
+    std::map<std::string, Runtime::MountBudget> budgets; // as last sent, by mount scope
+    std::map<std::string, std::uint64_t> bytes; // its processes' memory, by mount, its last ack's
+  };
   struct MountSlot {
     std::string slot_key;     // the slot's state key, resolved: the entry is <slot_key>.<as>
     std::string parent_scope; // the scope the slot sits in
@@ -3411,6 +3468,8 @@ struct Runtime::Impl {
     bool holding = false;
     bool responding = true;
     std::uint64_t hang_notice = 0;
+    // SH17c its programs, which run in that process (ProgramLink).
+    std::unique_ptr<ProgramLink> link;
   };
   std::map<std::string, MountSlot> mount_slots_;
   // ARIADNE_SHELL_SH17.md 4.2 (SH17a) the sandbox processes' launcher, made at the first one with
@@ -3434,6 +3493,41 @@ struct Runtime::Impl {
   void feed_replica(const std::string &sub, MountSlot &slot);
   void apply_sandboxes();
   void pump_sandboxes();
+  // ARIADNE_SHELL_SH17.md 4.3-4.5 (SH17c) an out-of-process application's programs. Each program
+  // the shell would start under it goes to its process as a start (start_remote), after its scope's
+  // description and its functions; each frame a tick, and its budget when it changes; what its
+  // programs send comes back each frame (take_programs): its calls go through the call gate and
+  // run here (run_call), answered once they end (answer_calls); its ends, acks and ps rows.
+  // The link of the out-of-process application `scope` is under, and its scope (`sub`). Null
+  // with `held` set when `scope` is under one whose process is not running now (starting again,
+  // closing, quit): its programs wait or are dropped, and never run in this process.
+  ProgramLink *link_for(const std::string &scope, std::string *sub = nullptr, bool *held = nullptr);
+  void link_send(ProgramLink &l, cvc::state_exec::value_t msg);
+  void sync_link(const std::string &sub, MountSlot &slot);
+  void describe_scope(ProgramLink &l, const std::string &scope);
+  std::int64_t start_remote(ProgramLink &l, const std::string &kind, const std::string &scope,
+                            const std::string &functions, const std::string &source,
+                            std::vector<std::pair<std::string, cvc::state_exec::value_t>> fields,
+                            std::function<void(const std::string &)> done = {});
+  // The budgets of the mounts under `scope`'s application (its own and its nested ones'), each
+  // sent when it changed (ARIADNE_SHELL.md 4.11).
+  void send_budgets(ProgramLink &l, const std::string &scope);
+  void take_programs();
+  void run_call(const std::string &sub, MountSlot &slot, const cvc::state_exec::value_t &msg);
+  void answer_calls(MountSlot &slot);
+  void pump_programs();
+  // 4.4 its processes as its process last pushed them (ps rows), for the shell's own (ps),
+  // (inspect) and (kill): shared with the programs, which may outlive the Runtime.
+  struct RemoteProcesses {
+    std::mutex m;
+    struct App {
+      std::vector<cvc::state_exec::value_t> rows;
+      std::weak_ptr<SandboxProcess> process;
+    };
+    std::map<std::string, App> apps; // by the application's scope
+  };
+  std::shared_ptr<RemoteProcesses> remote_ = std::make_shared<RemoteProcesses>();
+  void bind_remote_processes(const cvc::state_exec::environment_ptr &env) const;
   // ARIADNE_SHELL.md 4.3 (SH3): the mounts that carry a scene or datasets, as
   // plan_windows_menu last walked the tree: each load: and each open mounts: entry, with what its
   // world does in the background (Runtime::scene_mounts).
@@ -4139,7 +4233,8 @@ CVC_ARI_NOINLINE void Runtime::Impl::emit_mounts(const Widget &w) {
   const std::string key = resolve(w.bind);
   std::vector<std::pair<std::string, const Widget *>> open;
   for (const auto &[sub, slot] : mount_slots_)
-    if (slot.slot_key == key && slot.parent_scope == current_prefix() && slot.wrapper)
+    if (slot.slot_key == key && slot.parent_scope == current_prefix() && slot.wrapper &&
+        !(slot.link && slot.link->init_id != 0)) // SH17c held as starting while its init: runs
       open.emplace_back(sub, slot.wrapper.get());
   for (std::size_t k = open.size(); k-- > 0;) // the last first: the first is on top
     push_then([this, k, sub = std::move(open[k].first), wrapper = open[k].second] {
@@ -4535,6 +4630,37 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
         deepest = sub.size();
         max_bytes = slot.budget.memory;
       }
+  }
+  // ARIADNE_SHELL_SH17.md 4.3 (SH17c) an out-of-process application's init: runs in its process,
+  // with the same caps; its windows wait as starting until it ends, or 5 s.
+  std::string sub;
+  bool waits = false;
+  ProgramLink *const l = link_for(sub_prefix, &sub, &waits);
+  if (waits) { // its process is not running now: it runs there once one is, never here
+    ran_inits.erase(sub_prefix);
+    return;
+  }
+  if (l) {
+    const std::int64_t id = start_remote(
+        *l, "init", sub_prefix, std::string(), script,
+        {{"max_memory", cvc::state_exec::value_t(static_cast<std::int64_t>(max_bytes))}},
+        [this, sub_prefix](const std::string &how) {
+          if (how.empty())
+            return;
+          // As run_init words it: a failure's report, else its limit.
+          const std::string e = how.rfind("failed: ", 0) == 0
+                                    ? how
+                                    : std::string("did not complete normally (a resource limit, or "
+                                                  "it blocked/looped past the budget)");
+          warn_once("ari: mount init at '" + sub_prefix + "': ari: init: script " + e);
+        });
+    if (sub == sub_prefix) { // the application's own: its windows wait (a nested mount's do not)
+      l->init_id = id;
+      l->init_since = std::chrono::steady_clock::now();
+      if (const auto it = mount_slots_.find(sub); it != mount_slots_.end())
+        publish_mount_status(it->second);
+    }
+    return;
   }
   run_init(
       app, sub_prefix, script, &errs,
@@ -8315,6 +8441,14 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
 // that has ended leaves its children running). Its state stays, so opening it again (Windows >
 // Applications) resumes it.
 void Runtime::Impl::quit_app(const std::string &scope) {
+  // ARIADNE_SHELL_SH17.md 4.3 (SH17c) a mount inside an out-of-process application: its processes
+  // there are killed by scope (the application's own Quit ends the whole process, below).
+  {
+    std::string sub;
+    if (ProgramLink *l = link_for(scope, &sub); l && sub != scope)
+      link_send(*l, cvc::state_exec::make_dict({{"k", cvc::state_exec::value_t("kill")},
+                                                {"scope", cvc::state_exec::value_t(scope)}}));
+  }
   // ARIADNE_SHELL_SH17.md 4.2 (SH17a) Quit ends its sandbox process: close, then a kill 500 ms on.
   for (auto &[sub, slot] : mount_slots_)
     if (slot.process && path_under(sub, scope)) {
@@ -8638,7 +8772,8 @@ void Runtime::Impl::publish_mount_status(const MountSlot &slot) {
     // stopped (with the reason, in error) once it stopped on its own.
     const bool starting =
         slot.process &&
-        (slot.holding || (!slot.wrapper && slot.process->state() == SandboxState::starting));
+        (slot.holding || (!slot.wrapper && slot.process->state() == SandboxState::starting) ||
+         (slot.link && slot.link->init_id != 0)); // SH17c its init: runs in its process (4.3)
     write<std::string>(app, at + "status",
                        !slot.stopped.empty()                              ? "stopped"
                        : starting                                         ? "starting"
@@ -9082,8 +9217,8 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
 // ── sandbox processes (docs/roadmap/ARIADNE_SHELL_SH17.md 4.1, 4.2, 4.8; SH17a) ──────────────────
 // A top-level application from a file or the network, in a slot whose processes: setting says so,
 // runs with a process of its own: it opens only once that process has started and answered, and
-// it runs only while the process does. SH17a builds the process and its life; the application's
-// programs still run in this one until SH17c moves them.
+// it runs only while the process does. SH17a builds the process and its life; SH17c runs the
+// application's programs there (below).
 
 Runtime::Impl::Processes Runtime::Impl::processes_of(const ProcessesSpec &spec,
                                                      const std::string &scope) const {
@@ -9148,6 +9283,11 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
     if (st == SandboxState::stopped)
       return stop_sandboxed(sub, slot,
                             slot.process ? slot.process->reason() : std::string("it stopped"));
+  }
+  // SH17c its programs go to its process (sync_link opens the link once its replica is open).
+  if (slot.own_process && slot.process && !slot.link) {
+    slot.link = std::make_unique<ProgramLink>();
+    slot.link->process = slot.process;
   }
   open_mount(slot, w);
   // Refused after all (not fetching, not asking): no application, so no process.
@@ -9249,23 +9389,24 @@ void Runtime::Impl::watch_sandboxes() {
 
 // ── an out-of-process application's state (docs/roadmap/ARIADNE_SHELL_SH17.md 4.5; SH17b) ────────
 // The shell's tree stays the tree of record for its subtree; its process holds a replica at the
-// same path (sandbox_replica.h). Its programs still run here until SH17c, so in SH17b the shell's
-// own writes (and theirs) cross to the replica, and the replica's (ari-sandbox-test's hooks) cross
-// back through the write gate.
+// same path (sandbox_replica.h). The shell's own writes cross to the replica, and the replica's
+// (its programs', SH17c) cross back through the write gate.
 
 void Runtime::Impl::sync_replica(const std::string &sub, MountSlot &slot) {
   const bool want = slot.own_process && slot.process && slot.wrapper && !slot.holding &&
                     slot.process->state() == SandboxState::running && app_running(sub);
   if (!want) {
     slot.replica.reset();
+    sync_link(sub, slot); // SH17c its programs' link goes with it
     return;
   }
-  if (slot.replica && slot.replica->process() == slot.process)
-    return;
-  slot.replica = std::make_unique<SandboxReplica>(app, slot.process, sub);
-  feed_replica(sub, slot); // its holes before its snapshot
-  if (!slot.replica->open())
-    slot.replica.reset(); // its process went meanwhile: watch_sandboxes says why next frame
+  if (!(slot.replica && slot.replica->process() == slot.process)) {
+    slot.replica = std::make_unique<SandboxReplica>(app, slot.process, sub);
+    feed_replica(sub, slot); // its holes before its snapshot
+    if (!slot.replica->open())
+      slot.replica.reset(); // its process went meanwhile: watch_sandboxes says why next frame
+  }
+  sync_link(sub, slot); // SH17c ... and its programs follow the snapshot
 }
 
 void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
@@ -9284,6 +9425,7 @@ void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
 // tree's other writes are applied (this thread), so a write that came before the frame is drawn
 // in it. The first refusal is posted once.
 void Runtime::Impl::apply_sandboxes() {
+  take_programs(); // SH17c what their programs sent: calls, ends, acks, rows
   for (auto &[sub, slot] : mount_slots_) {
     if (!slot.replica)
       continue;
@@ -9308,6 +9450,542 @@ void Runtime::Impl::pump_sandboxes() {
     feed_replica(sub, slot);
     slot.replica->pump();
   }
+  pump_programs(); // SH17c answers, budgets, descriptions and the frame's tick, after the state
+}
+
+// ── an out-of-process application's programs (docs/roadmap/ARIADNE_SHELL_SH17.md 4.3-4.5; SH17c)
+// ── The shell decides, its process runs (SH17-Q3): each program the shell would start under the
+// application goes to its process as a start (sandbox_programs.h), and its host verbs come back as
+// calls, which the call gate (sandbox_calls.h) admits and the shell runs bound to its principal.
+
+namespace {
+cvc::state_exec::value_t msg_field(const cvc::state_exec::value_t &msg, const char *key) {
+  return sandbox_field(msg, key);
+}
+std::string msg_text(const cvc::state_exec::value_t &msg, const char *key) {
+  const cvc::state_exec::value_t v = sandbox_field(msg, key);
+  const auto *s = std::get_if<std::string>(&v.v);
+  return s ? *s : std::string();
+}
+std::int64_t msg_int(const cvc::state_exec::value_t &msg, const char *key) {
+  const cvc::state_exec::value_t v = sandbox_field(msg, key);
+  if (const auto *i = std::get_if<std::int64_t>(&v.v))
+    return *i;
+  if (const auto *d = std::get_if<double>(&v.v))
+    return static_cast<std::int64_t>(*d);
+  return 0;
+}
+double msg_number(const cvc::state_exec::value_t &msg, const char *key) {
+  const cvc::state_exec::value_t v = sandbox_field(msg, key);
+  if (const auto *d = std::get_if<double>(&v.v))
+    return *d;
+  if (const auto *i = std::get_if<std::int64_t>(&v.v))
+    return static_cast<double>(*i);
+  return 0.0;
+}
+cvc::state_exec::value_t string_list(const std::vector<std::string> &v) {
+  std::vector<cvc::state_exec::value_t> out;
+  out.reserve(v.size());
+  for (const std::string &s : v)
+    out.emplace_back(s);
+  return cvc::state_exec::make_list(std::move(out));
+}
+cvc::state_exec::cbor_options cbor_symbols() {
+  cvc::state_exec::cbor_options o;
+  o.symbols = true;
+  return o;
+}
+} // namespace
+
+Runtime::Impl::ProgramLink *Runtime::Impl::link_for(const std::string &scope, std::string *sub,
+                                                    bool *held) {
+  // SH17-Q2 one process per top-level application: what it mounts runs in its process too.
+  for (auto &[s, slot] : mount_slots_)
+    if (slot.own_process && path_under(scope, s)) {
+      ProgramLink *l = slot.link.get();
+      const bool usable =
+          l && l->process && l->process->state() == SandboxState::running && slot.wrapper;
+      if (sub)
+        *sub = s;
+      if (held)
+        *held = !usable;
+      return usable ? l : nullptr;
+    }
+  if (sub)
+    sub->clear();
+  if (held)
+    *held = false;
+  return nullptr;
+}
+
+void Runtime::Impl::link_send(ProgramLink &l, cvc::state_exec::value_t msg) {
+  if (!l.open)
+    l.queued.push_back(std::move(msg)); // after the replica's open and snapshot
+  else if (l.process)
+    l.process->send(msg);
+}
+
+// Made as the application opens in its process (open_or_start), opened once the process holds the
+// mount's replica (what waited is sent then), and gone with either: its programs' callers are told
+// they did not complete, and its rows leave the shell's (ps).
+void Runtime::Impl::sync_link(const std::string &sub, MountSlot &slot) {
+  const bool keep = slot.own_process && slot.process && slot.wrapper && slot.replica &&
+                    slot.replica->process() == slot.process;
+  if (slot.link && (!keep || slot.link->process != slot.process)) {
+    std::unique_ptr<ProgramLink> gone = std::move(slot.link);
+    for (auto &[pid, call] : gone->calls) // the calls it made stop with it
+      try {
+        current_sched().kill(pid);
+        current_sched().reap(pid);
+      } catch (const std::exception &) {
+      }
+    for (auto &[id, p] : gone->pending) {
+      if (p.kind == "init") // it never finished there: it runs again in the next process
+        ran_inits.erase(p.scope);
+      if (p.done)
+        p.done("did not complete: its application's process stopped");
+    }
+    for (auto &[s, t] : mount_ticks_) // its residents start again in the next process
+      if (path_under(s, sub) && t.resident.remote)
+        t.resident = Resident{};
+    std::lock_guard<std::mutex> lock(remote_->m);
+    remote_->apps.erase(sub);
+  }
+  if (!keep)
+    return;
+  if (!slot.link) {
+    slot.link = std::make_unique<ProgramLink>();
+    slot.link->process = slot.process;
+  }
+  if (!slot.link->open) {
+    slot.link->open = true;
+    std::vector<cvc::state_exec::value_t> queued;
+    queued.swap(slot.link->queued);
+    for (cvc::state_exec::value_t &m : queued)
+      slot.process->send(m);
+    std::lock_guard<std::mutex> lock(remote_->m);
+    remote_->apps[sub].process = slot.process;
+  }
+}
+
+// Who `scope` runs as and the host verbs a program there may name, and what has? says true for,
+// as a program there (and init:) would have it here: sent when it changes, so has? follows a
+// grant at once (4.3). An action's verbs are the names bound in an action's env that are not the
+// intrinsics'; init:'s, those bound before the host verbs. In the process, the sandbox (confine)
+// binds the ones it may not call to SH12's refusal, as here.
+void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
+  namespace se = cvc::state_exec;
+  const ScopePrincipal who = scope_principal(app, scope);
+  const std::shared_ptr<const std::set<std::string>> held = held_at(scope);
+  {
+    std::string sign = who.principal + '\n' + who.files_root + '\n' +
+                       std::to_string(action_intrinsics_generation(app)) + '\n';
+    for (const std::string &v : who.host_verbs)
+      sign += v + ',';
+    sign += '\n';
+    if (held)
+      for (const std::string &t : *held)
+        sign += t + ',';
+    const auto now = std::chrono::steady_clock::now();
+    auto &[was, at] = l.signs[scope];
+    if (l.described.count(scope) && was == sign && now - at < std::chrono::seconds(1))
+      return;
+    was = std::move(sign);
+    at = now;
+  }
+  std::set<std::string> action_names, init_only;
+  {
+    std::lock_guard<std::mutex> lock(names_mutex);
+    load_names();
+    action_names = names;
+    init_only = init_names;
+  }
+  const std::set<std::string> &core = core_names(), &dsl = programs_.dsl_names();
+  std::vector<std::string> verbs, init_verbs; // what the host binds beyond the DSL's own
+  for (const std::string &n : action_names)
+    if (!dsl.count(n) && n != "has?")
+      verbs.push_back(n);
+  for (const std::string &n : init_only)
+    if (!dsl.count(n) && n != "has?")
+      init_verbs.push_back(n);
+  const std::set<std::string> verb_set(verbs.begin(), verbs.end());
+  std::set<std::string> universe = action_names;
+  universe.insert(init_only.begin(), init_only.end());
+  for (const CapabilityToken &t : capability_tokens())
+    universe.insert(t.name);
+  for (const GrantToken &t : grant_tokens())
+    universe.insert(t.name);
+  for (const std::string &t : builtin_widget_types())
+    universe.insert(t);
+  for (const std::string &t : widget_type_names(app))
+    universe.insert(t);
+  const std::function<bool(const std::string &)> has = program_has(nullptr, held);
+  const bool sandboxed = !who.local();
+  std::vector<std::string> yes, init_yes;
+  for (const std::string &n : universe) {
+    // An action's has?: the program's, less what the sandbox refuses (ProgramHost::finish).
+    const bool denied = sandboxed && ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) ||
+                                      n == "spawn-isolated");
+    if (!denied && has(n))
+      yes.push_back(n);
+    // init:'s, as run_mount_init answers it.
+    bool in_init = false;
+    if (is_grant_token(n))
+      in_init = held ? held->count(n) != 0 : held_alone(n);
+    else if (sandboxed && !core.count(n) && !sandbox_verb_allowed(who, n) && has_function(n))
+      in_init = false;
+    else if (sandboxed && n == "spawn-isolated")
+      in_init = false;
+    else
+      in_init = has_in_init(n);
+    if (in_init)
+      init_yes.push_back(n);
+  }
+  se::value_t msg = se::make_dict({{"k", se::value_t("scope")},
+                                   {"scope", se::value_t(scope)},
+                                   {"owner", se::value_t(owner_)},
+                                   {"root", se::value_t(prefix)},
+                                   {"principal", se::value_t(who.principal)},
+                                   {"verbs", string_list(who.host_verbs)},
+                                   {"files_root", se::value_t(who.files_root)},
+                                   {"names", string_list(verbs)},
+                                   {"init_names", string_list(init_verbs)},
+                                   {"has", string_list(yes)},
+                                   {"init_has", string_list(init_yes)}});
+  std::string key;
+  try {
+    key = se::encode_cbor(msg);
+  } catch (const std::exception &) {
+  }
+  std::string &was = l.described[scope];
+  if (!key.empty() && was == key)
+    return;
+  was = std::move(key);
+  std::set<std::string> &offered = l.offered[scope];
+  offered = verb_set;
+  offered.insert(init_verbs.begin(), init_verbs.end());
+  link_send(l, std::move(msg));
+}
+
+std::int64_t
+Runtime::Impl::start_remote(ProgramLink &l, const std::string &kind, const std::string &scope,
+                            const std::string &functions, const std::string &source,
+                            std::vector<std::pair<std::string, cvc::state_exec::value_t>> fields,
+                            std::function<void(const std::string &)> done) {
+  namespace se = cvc::state_exec;
+  send_budgets(l, scope); // its budget before its first program, which takes it as it starts
+  describe_scope(l, scope);
+  std::pair<std::int64_t, std::string> &d = l.defined[scope];
+  if (d.first == 0 || d.second != functions) { // its functions:, once per version (4.3)
+    d = {++l.versions, functions};
+    link_send(l, se::make_dict({{"k", se::value_t("define")},
+                                {"scope", se::value_t(scope)},
+                                {"version", se::value_t(d.first)},
+                                {"prelude", se::value_t(functions)}}));
+  }
+  const std::int64_t id = ++l.starts;
+  fields.emplace_back("k", se::value_t("start"));
+  fields.emplace_back("id", se::value_t(id));
+  fields.emplace_back("kind", se::value_t(kind));
+  fields.emplace_back("scope", se::value_t(scope));
+  fields.emplace_back("version", se::value_t(d.first));
+  fields.emplace_back("source", se::value_t(source));
+  link_send(l, se::make_dict(std::move(fields)));
+  if (kind != "tick") // a resident never ends on its own; its process restarts it
+    l.pending[id] = ProgramLink::Pending{kind, scope, source, std::move(done)};
+  return id;
+}
+
+void Runtime::Impl::send_budgets(ProgramLink &l, const std::string &scope) {
+  namespace se = cvc::state_exec;
+  std::string sub;
+  if (link_for(scope, &sub) != &l)
+    return;
+  for (const auto &[s, other] : mount_slots_)
+    if (other.account && path_under(s, sub)) {
+      const Runtime::MountBudget &b = other.budget;
+      const auto was = l.budgets.find(s);
+      if (was != l.budgets.end() && was->second.steps == b.steps && was->second.time == b.time &&
+          was->second.memory == b.memory)
+        continue;
+      l.budgets[s] = b;
+      link_send(l, se::make_dict({{"k", se::value_t("budget")},
+                                  {"scope", se::value_t(s)},
+                                  {"steps", se::value_t(static_cast<std::int64_t>(b.steps))},
+                                  {"time", se::value_t(b.time)},
+                                  {"memory", se::value_t(static_cast<std::int64_t>(b.memory))}}));
+    }
+}
+
+// At the drain's start: what each application's programs sent since. A call is admitted or refused
+// now, so an admitted one runs in this frame's pump.
+void Runtime::Impl::take_programs() {
+  namespace se = cvc::state_exec;
+  for (auto &[sub, slot] : mount_slots_) {
+    if (!slot.link || !slot.process)
+      continue;
+    for (const se::value_t &msg : slot.process->take_messages()) {
+      if (!slot.link)
+        break;
+      ProgramLink &l = *slot.link;
+      const std::string kind = sandbox_kind(msg);
+      if (kind == "call") {
+        run_call(sub, slot, msg);
+      } else if (kind == "ended") {
+        const std::int64_t id = msg_int(msg, "id");
+        const auto it = l.pending.find(id);
+        if (it == l.pending.end())
+          continue;
+        ProgramLink::Pending p = std::move(it->second);
+        l.pending.erase(it);
+        const std::string how = msg_text(msg, "how");
+        if (p.kind == "init" && l.init_id == id) {
+          l.init_id = 0; // 4.3 its windows are shown now
+          publish_mount_status(slot);
+        }
+        if (p.done)
+          p.done(how);
+        else if (!how.empty())
+          warn_once(std::string("ari: on: action program ") + how + program_tag(p.script));
+      } else if (kind == "ack") {
+        // 4.8 its accounts' readings, where measure_mounts and the Budgets window read them.
+        const se::value_t accounts = msg_field(msg, "accounts");
+        if (const auto *rows = std::get_if<se::list_ptr>(&accounts.v); rows && *rows)
+          for (const se::value_t &r : **rows) {
+            const std::string scope = msg_text(r, "scope");
+            const auto s = mount_slots_.find(scope);
+            if (s == mount_slots_.end() || !s->second.account || !path_under(scope, sub))
+              continue;
+            cvc::state_exec::frame_account &a = *s->second.account;
+            a.last_steps.store(
+                static_cast<std::uint64_t>(std::max<std::int64_t>(0, msg_int(r, "last_steps"))));
+            a.last_seconds.store(msg_number(r, "last_seconds"));
+            a.last_held.store(msg_field(r, "last_held").is_truthy());
+            a.held.store(msg_field(r, "held").is_truthy());
+            a.holds.store(
+                static_cast<std::uint64_t>(std::max<std::int64_t>(0, msg_int(r, "holds"))));
+            l.bytes[scope] =
+                static_cast<std::uint64_t>(std::max<std::int64_t>(0, msg_int(r, "memory")));
+          }
+      } else if (kind == "ps") {
+        std::vector<se::value_t> rows;
+        const se::value_t pushed = msg_field(msg, "rows");
+        if (const auto *list = std::get_if<se::list_ptr>(&pushed.v); list && *list)
+          for (const se::value_t &r : **list)
+            if (std::holds_alternative<se::dict_ptr>(r.v) && rows.size() < 4 * kSandboxMaxProcesses)
+              rows.push_back(r);
+        std::lock_guard<std::mutex> lock(remote_->m);
+        remote_->apps[sub].rows = std::move(rows);
+      } else if (kind == "warn") {
+        std::string text = msg_text(msg, "text");
+        if (text.size() > 512)
+          text = text.substr(0, 509) + "...";
+        warn_once(text);
+      }
+    }
+  }
+}
+
+// 4.5 a call from its programs: the call gate's checks, then the verb run here, as a program of
+// the shell's at the caller's scope (so bound to its principal, as in process), answered once it
+// ends (answer_calls).
+void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
+                             const cvc::state_exec::value_t &msg) {
+  namespace se = cvc::state_exec;
+  ProgramLink &l = *slot.link;
+  const std::int64_t id = msg_int(msg, "id");
+  const std::string verb = msg_text(msg, "verb"), scope = msg_text(msg, "scope");
+  const auto refuse = [&](const std::string &cls, const std::string &message) {
+    slot.process->send(se::make_dict(
+        {{"k", se::value_t("answer")},
+         {"id", se::value_t(id)},
+         {"error",
+          se::make_dict({{"class", se::value_t(cls)}, {"message", se::value_t(message)}})}}));
+  };
+  if (!path_under(scope, sub))
+    return refuse("PermissionError", verb + ": the scope '" + scope +
+                                         "' is not this application's (ARIADNE_SHELL_SH17.md 4.5)");
+  const auto offered = l.offered.find(scope);
+  if (offered == l.offered.end() || !offered->second.count(verb))
+    return refuse("PermissionError", verb + ": not a host verb this application was offered "
+                                            "(ARIADNE_SHELL_SH17.md 4.5)");
+  const se::value_t raw = msg_field(msg, "args");
+  const auto *args = std::get_if<se::bytes_value>(&raw.v);
+  if (!args)
+    return refuse("TypeError", verb + ": its arguments did not come as CBOR");
+  // The top-level mount's grants as they are now, for every call from its process (4.3).
+  if (const std::optional<SandboxCallGate::Refusal> no =
+          l.gate.admit(scope_principal(app, sub), verb, args->data.size()))
+    return refuse(no->cls, no->message);
+  std::vector<se::value_t> values;
+  try {
+    const se::value_t list = se::decode_cbor(args->data, cbor_symbols());
+    const auto *items = std::get_if<se::list_ptr>(&list.v);
+    if (!items || !*items)
+      throw std::invalid_argument("not a list");
+    values = **items;
+  } catch (const std::exception &e) {
+    l.gate.answered(verb, false);
+    return refuse("TypeError", verb + ": its arguments are not CBOR it can read: " + e.what());
+  }
+  try {
+    cvc::state &root = cvc::state::instance(app);
+    std::shared_ptr<ActionContext> ac = make_action_context(scope, action_lock_timeout(root));
+    const se::environment_ptr env = se::environment::extend(ac->env);
+    std::string program = "(" + verb;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      const std::string name = "__sh17_arg" + std::to_string(i);
+      env->set(name, values[i]);
+      program += " " + name;
+    }
+    program += ")";
+    se::execute_options opts;
+    opts.name = "call " + verb;
+    opts.env = env;
+    opts.owner = owner_;
+    own_scope(opts, *ac);
+    opts.account = nullptr; // the shell's work on its behalf: the gate's quantities bound it
+    opts.max_steps = action_max_steps(root);
+    opts.max_time = action_max_time(root);
+    opts.max_memory = action_max_memory(root);
+    const int pid = current_sched().execute(program, opts);
+    l.calls[pid] = ProgramLink::Call{id, verb, std::move(ac)};
+  } catch (const std::exception &e) {
+    l.gate.answered(verb, false);
+    refuse("RuntimeError", verb + ": " + e.what());
+  }
+}
+
+// At the drain's end: each call whose program ended, answered with its value, or its exception's
+// class and message.
+void Runtime::Impl::answer_calls(MountSlot &slot) {
+  namespace se = cvc::state_exec;
+  ProgramLink &l = *slot.link;
+  if (l.calls.empty())
+    return;
+  se::async_scheduler &sched = current_sched();
+  for (auto it = l.calls.begin(); it != l.calls.end();) {
+    const int pid = it->first;
+    const std::optional<se::process_info> info = sched.get_process_info(pid);
+    if (info && !se::is_finished(info->status)) {
+      ++it;
+      continue;
+    }
+    const ProgramLink::Call call = std::move(it->second);
+    it = l.calls.erase(it);
+    std::vector<std::pair<std::string, se::value_t>> answer{{"k", se::value_t("answer")},
+                                                            {"id", se::value_t(call.id)}};
+    const auto error = [&](const std::string &cls, const std::string &message) {
+      answer.emplace_back(
+          "error", se::make_dict({{"class", se::value_t(cls)}, {"message", se::value_t(message)}}));
+    };
+    bool ok = false;
+    if (info && info->status == se::process_status::terminated) {
+      try {
+        answer.emplace_back("value",
+                            se::value_t(se::bytes_value{se::encode_cbor(
+                                sched.get_result(pid).value_or(se::value_t()), cbor_symbols())}));
+        ok = true;
+      } catch (const std::invalid_argument &e) {
+        error("TypeError", call.verb + ": its result does not cross to the application: " +
+                               e.what() + " (ARIADNE_SHELL_SH17.md 4.5)");
+      }
+    } else if (info && info->status == se::process_status::failed) {
+      const se::value_t exc = sched.get_exit_exception(pid).value_or(se::value_t());
+      const se::dict_ptr cls = se::class_of_instance(exc);
+      error(cls ? se::class_name(cls) : std::string("RuntimeError"),
+            cls ? se::exception_message(exc) : sched.get_exit_error(pid).value_or("failed"));
+    } else {
+      error("RuntimeError", call.verb + ": " +
+                                (info ? sched.get_exit_error(pid).value_or("it was stopped")
+                                      : std::string("it was stopped")));
+    }
+    if (info)
+      sched.reap(pid);
+    l.gate.answered(call.verb, ok);
+    slot.process->send(se::make_dict(std::move(answer)));
+  }
+}
+
+// At the drain's end, after the frame's pump: each application's answers, its budgets when they
+// changed, its scopes' descriptions again when a grant changed, and the frame's tick (4.8).
+void Runtime::Impl::pump_programs() {
+  namespace se = cvc::state_exec;
+  for (auto &[sub, slot] : mount_slots_) {
+    if (!slot.link || !slot.link->open || !slot.process)
+      continue;
+    ProgramLink &l = *slot.link;
+    answer_calls(slot);
+    // 4.3 init:'s windows wait at most 5 s, whatever its process says.
+    if (l.init_id != 0 &&
+        std::chrono::steady_clock::now() - l.init_since >= std::chrono::seconds(5)) {
+      l.init_id = 0;
+      publish_mount_status(slot);
+    }
+    send_budgets(l, sub);
+    std::vector<std::string> scopes;
+    for (const auto &[s, key] : l.described)
+      scopes.push_back(s);
+    for (const std::string &s : scopes)
+      describe_scope(l, s); // sent only when it changed
+    link_send(l, se::make_dict({{"k", se::value_t("tick")}, {"frame", se::value_t(++l.frame)}}));
+  }
+}
+
+// The shell's own (ps), (inspect) and (kill) see and stop the out-of-process applications'
+// processes too, from the rows their processes last pushed (4.4). A sandboxed program's env is
+// closed again over the intrinsics (confine), so only the shell's own programs get these.
+void Runtime::Impl::bind_remote_processes(const cvc::state_exec::environment_ptr &env) const {
+  namespace se = cvc::state_exec;
+  const std::shared_ptr<RemoteProcesses> remote = remote_;
+  const auto core_fn = [&env](const char *name) {
+    const se::value_t *v = env->lookup(name);
+    return v && std::holds_alternative<se::native_fn>(v->v) ? std::get<se::native_fn>(v->v)
+                                                            : se::native_fn();
+  };
+  // The row of `pid` among the applications', and the process it is in.
+  const auto find = [remote](std::int64_t pid, std::shared_ptr<SandboxProcess> *process) {
+    std::lock_guard<std::mutex> lock(remote->m);
+    for (const auto &[sub, a] : remote->apps)
+      for (const se::value_t &row : a.rows) {
+        const se::value_t p = sandbox_field(row, "pid");
+        if (const auto *n = std::get_if<std::int64_t>(&p.v); n && *n == pid) {
+          if (process)
+            *process = a.process.lock();
+          return std::optional<se::value_t>(row);
+        }
+      }
+    return std::optional<se::value_t>();
+  };
+  if (se::native_fn ps = core_fn("ps"))
+    se::builtins::register_fn(env, "ps", [ps, remote](se::call_args args) {
+      se::value_t all = ps(args);
+      const se::list_ptr *rows = std::get_if<se::list_ptr>(&all.v);
+      if (!rows || !*rows)
+        return all;
+      std::vector<se::value_t> out = **rows;
+      std::lock_guard<std::mutex> lock(remote->m);
+      for (const auto &[sub, a] : remote->apps)
+        out.insert(out.end(), a.rows.begin(), a.rows.end());
+      return se::make_list(std::move(out));
+    });
+  if (se::native_fn inspect = core_fn("inspect"))
+    se::builtins::register_fn(env, "inspect", [inspect, find](se::call_args args) {
+      const std::int64_t *n = args.size() == 1 ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
+      if (n && (*n >> kSandboxPidShift) > 0)
+        if (std::optional<se::value_t> row = find(*n, nullptr))
+          return *row;
+      return inspect(args);
+    });
+  if (se::native_fn kill = core_fn("kill"))
+    se::builtins::register_fn(env, "kill", [kill, find](se::call_args args) {
+      const std::int64_t *n = args.size() == 1 ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
+      std::shared_ptr<SandboxProcess> process;
+      if (n && (*n >> kSandboxPidShift) > 0 && find(*n, &process))
+        return se::value_t(process && process->send(se::make_dict(
+                                          {{"k", se::value_t("kill")}, {"pid", se::value_t(*n)}})));
+      return kill(args);
+    });
 }
 
 // One pass: read every slot's entries, close what went or changed (and return), else open what is
@@ -10988,6 +11666,10 @@ void Runtime::Impl::measure_mounts() {
         if (slot.account && sandboxed_principal(slot.principal))
           mount_state_bytes_[sub] = sandbox_state_bytes(app, sub, slot.budget.memory);
     }
+    for (const auto &[sub, slot] : mount_slots_) // SH17c what their processes' programs hold
+      if (slot.link)
+        for (const auto &[s, n] : slot.link->bytes)
+          bytes[s] += n;
     for (auto &[sub, slot] : mount_slots_)
       if (slot.account) {
         const auto weighed = mount_state_bytes_.find(sub);
@@ -13145,10 +13827,10 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
     install_providers(app, ac.env, ac.ictx, group);
     bind_own_intrinsics(ac.env, ac.ictx, group);
     install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
+    bind_remote_processes(ac.env); // SH17c the out-of-process applications' processes too
   };
-  hooks.has = [this](cvc::state_exec::exec_group *group,
-                     std::shared_ptr<const std::set<std::string>> held) {
-    return program_has(group, std::move(held));
+  hooks.has = [this](const ProgramContext &ac, cvc::state_exec::exec_group *group) {
+    return program_has(group, ac.held);
   };
   return hooks;
 }
@@ -14199,6 +14881,42 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   namespace se = cvc::state_exec;
   const std::string &action_prefix = action.prefix;
   const std::string &script = action.event;
+  // ARIADNE_SHELL_SH17.md 4.3 (SH17c) under an out-of-process application, every program the shell
+  // starts goes to its process: a widget's or a menu's handler, a delegated key, pointer event or
+  // signal, a notification's click, a host's run_program_in_mount.
+  bool held = false;
+  ProgramLink *const l = link_for(action_prefix, nullptr, &held);
+  if (held) { // its process is not running now (starting again, closing): never here
+    if (action.done)
+      action.done("did not complete: its application's process is not running");
+    return;
+  }
+  if (l) {
+    cvc::state &root = cvc::state::instance(app);
+    std::vector<std::pair<std::string, se::value_t>> fields{
+        {"max_steps", se::value_t(static_cast<std::int64_t>(action_max_steps(root)))},
+        {"max_time", se::value_t(action_max_time(root))},
+        {"max_memory", se::value_t(static_cast<std::int64_t>(action_max_memory(root)))},
+        {"lock_timeout", se::value_t(action_lock_timeout(root))}};
+    std::vector<std::pair<std::string, se::value_t>> event;
+    if (action.has_event) {
+      event.emplace_back("x", se::value_t(static_cast<double>(action.ex)));
+      event.emplace_back("y", se::value_t(static_cast<double>(action.ey)));
+      event.emplace_back("dx", se::value_t(static_cast<double>(action.edx)));
+      event.emplace_back("dy", se::value_t(static_cast<double>(action.edy)));
+      event.emplace_back("button", se::value_t(static_cast<int64_t>(action.ebutton)));
+    } else {
+      for (const auto &kv : action.event_fields)
+        event.emplace_back(kv.first, se::value_t(kv.second));
+      for (const auto &kv : action.event_values)
+        event.push_back(kv);
+    }
+    if (!event.empty())
+      fields.emplace_back("event", se::make_dict(std::move(event)));
+    start_remote(*l, "action", action_prefix, action.functions, script, std::move(fields),
+                 action.done);
+    return;
+  }
   // §7.4 per-activation caps, tree settings read on every submission (action_max_steps,
   // action_max_time, action_max_memory): the STEP cap is the deterministic guard on an action's
   // real work, its async calls' included; time (a se::time_budget, which time the thread spends
@@ -14526,9 +15244,24 @@ void Runtime::Impl::ensure_resident(const std::string &channel, const std::strin
 void Runtime::Impl::ensure_resident(const std::string &channel, const std::string &body,
                                     Resident &r, const std::string &chroot,
                                     const std::string &functions) {
-  if (body.empty() || r.pid >= 0 || r.given_up || drains_ < r.retry_at)
+  if (body.empty() || r.pid >= 0 || r.given_up || drains_ < r.retry_at || r.remote)
     return; // nothing to run, already running (residents submit ONCE), or not restarted yet
   namespace se = cvc::state_exec;
+  // ARIADNE_SHELL_SH17.md 4.3 (SH17c) under an out-of-process application: its process runs it
+  // (and restarts it as this would), woken by the frame's tick.
+  bool held = false;
+  ProgramLink *const l = link_for(chroot, nullptr, &held);
+  if (held)
+    return; // its process is not running now: started there once one is, never here
+  if (l) {
+    start_remote(
+        *l, "tick", chroot, functions, body,
+        {{"channel", se::value_t(channel)},
+         {"max_step_time", se::value_t(resident_max_step_time(cvc::state::instance(app)))}});
+    r.remote = true;
+    r.started = drains_;
+    return;
+  }
   try {
     // Resident writes confined to its document or mount. A resident has no with-lock default
     // (docs/STATE_EXEC_LOCKS.md 14.2 Q1): a request with no :timeout waits as long as it takes.
@@ -15175,6 +15908,46 @@ int Runtime::start_process(LaneProcess p) {
   const auto lower = [](auto lane, auto own) {
     return lane == 0 ? own : own == 0 ? lane : std::min(lane, own);
   };
+  // ARIADNE_SHELL_SH17.md 4.3 (SH17c) under an out-of-process application it runs in that
+  // application's process, with its lane's caps; its done is told how it ended. It has no pid of
+  // the shell's: -1.
+  bool held = false;
+  Impl::ProgramLink *const l = m_->link_for(p.scope.empty() ? m_->prefix : p.scope, nullptr, &held);
+  if (held) { // its process is not running now: never here
+    if (p.done)
+      p.done("did not complete: its application's process is not running");
+    return -1;
+  }
+  if (l) {
+    if (p.extend || !p.allow.empty())
+      throw std::runtime_error("Runtime::start_process: '" + p.name +
+                               "' runs in its "
+                               "application's own process (ARIADNE_SHELL_SH17.md 4.3), which "
+                               "natives of its own and an allow: list do not reach");
+    std::vector<std::pair<std::string, se::value_t>> fields{{"name", se::value_t(p.name)}};
+    const auto cap = [&fields](const char *key, auto v) {
+      fields.emplace_back(key, se::value_t(v));
+    };
+    if (p.lane == ProgramLane::init) {
+      cap("max_steps", static_cast<std::int64_t>(lower(uint64_t{10'000'000}, p.max_steps)));
+      cap("max_time", lower(5.0, p.max_time));
+      cap("max_memory", static_cast<std::int64_t>(p.max_memory));
+    } else if (action) {
+      cap("max_steps", static_cast<std::int64_t>(lower(action_max_steps(root), p.max_steps)));
+      cap("max_time", lower(action_max_time(root), p.max_time));
+      cap("max_memory", static_cast<std::int64_t>(lower(action_max_memory(root), p.max_memory)));
+    } else {
+      cap("max_steps", static_cast<std::int64_t>(p.max_steps));
+      cap("max_time", p.max_time);
+      cap("max_memory", static_cast<std::int64_t>(p.max_memory));
+      cap("max_step_time", resident_max_step_time(root));
+    }
+    if (action)
+      cap("lock_timeout", action_lock_timeout(root));
+    m_->start_remote(*l, "process", p.scope, std::string(), p.program, std::move(fields),
+                     std::move(p.done));
+    return -1;
+  }
   std::shared_ptr<Impl::ActionContext> ac = m_->make_action_context(
       p.scope.empty() ? m_->prefix : p.scope,
       action ? std::optional<double>(action_lock_timeout(root)) : std::nullopt);

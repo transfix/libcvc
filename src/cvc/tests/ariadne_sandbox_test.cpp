@@ -509,7 +509,7 @@ TEST(AriadneSandbox, AProgramHostConfinesAProgramWithoutARuntime) {
         return se::value_t(std::string(verb) + " ran");
       });
   };
-  hooks.has = [](se::exec_group *, std::shared_ptr<const std::set<std::string>>) {
+  hooks.has = [](const ProgramContext &, se::exec_group *) {
     return ProgramHost::HasFn([](const std::string &) { return true; });
   };
   ProgramHost host(app, "doc", "owner#1", &channels, &document, std::move(hooks));
@@ -701,6 +701,51 @@ root:
       << "the one on the list loads: "
       << val(app, "ui.shell.includes.ok.data.t.status") + " " +
              val(app, "ui.shell.includes.ok.data.t.error");
+}
+
+// A mount granted (data-load) loads what its data: block may: a URI outside its directory or a
+// format off the list is refused at the call, and what it fetches is checked as a stranger's (an
+// archive named as a model is not unpacked). An empty URI, which closes a dataset, is not refused.
+TEST_F(MountFixture, AGrantedDataLoadLoadsOnlyWhatItsDataBlockMay) {
+  write_file(dir, "secret.json", "{}");
+  write_file(dir, "apps/m.vtk", "# vtk DataFile Version 3.0\n");
+  write_file(dir, "apps/m.glb",
+             cvc::archive::pack_zip({{"x.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"}}));
+  write_file(dir, "apps/t.json", "{\"a\": 1}");
+  const fs::path doc = write_file(dir, "apps/dl.ari", R"(meta: { name: Dl, min_libcvc: "0.0.0" }
+init: |
+  (defun try-load (n uri)
+    (state-set n (try (begin (data-load n uri) "called") (catch (e) (get-attr e "message")))))
+  (try-load "out" "../secret.json")
+  (try-load "vtk" "m.vtk")
+  (try-load "zip" "m.glb")
+  (try-load "none" "")
+  (try-load "t" "t.json")
+root:
+  - text: hi
+)");
+  cvc::state::instance(app)("ui.shell.apps.dl.verbs").value("data-load");
+  ASSERT_EQ(open("dl", doc), "open") << error("dl");
+  const std::string at = "ui.shell.includes.dl.";
+  ASSERT_TRUE(pump_until(rt(), [&] { return !val(app, at + "t").empty(); })) << "its init ran";
+  EXPECT_TRUE(contains(val(app, at + "out"), "data-load: ")) << val(app, at + "out");
+  EXPECT_TRUE(contains(val(app, at + "out"), "outside its own directory")) << val(app, at + "out");
+  EXPECT_TRUE(DataStore::of(app)->resolve(at + "data.out").empty()) << "nothing was bound";
+  EXPECT_TRUE(contains(val(app, at + "vtk"), "'m.vtk' is a .vtk file")) << val(app, at + "vtk");
+  EXPECT_TRUE(DataStore::of(app)->resolve(at + "data.vtk").empty());
+  ASSERT_EQ(val(app, at + "zip"), "called");
+  ASSERT_TRUE(pump_until(rt(), [&] {
+    const std::string s = data_status(app, at + "data.zip");
+    return s == "ready" || s == "error";
+  }));
+  EXPECT_EQ(data_status(app, at + "data.zip"), "error") << "an OBJ inside a .glb is not read";
+  const std::string why = val(app, DataStore::of(app)->resolve(at + "data.zip") + ".error");
+  EXPECT_TRUE(contains(why, "m.glb") && contains(why, "ARIADNE_SHELL.md 4.12")) << why;
+  EXPECT_EQ(val(app, at + "none"), "called");
+  ASSERT_EQ(val(app, at + "t"), "called");
+  EXPECT_TRUE(DataStore::of(app)->wait(at + "data.t", 10))
+      << "the one on the list loads: "
+      << val(app, at + "data.t.status") + " " + val(app, at + "data.t.error");
 }
 
 TEST_F(MountFixture, SceneFilesOffTheListAreRefused) {

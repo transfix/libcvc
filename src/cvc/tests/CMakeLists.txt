@@ -90,6 +90,8 @@ if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_executable(ariadne_sandbox_process_test ariadne_sandbox_process_test.cpp)
   add_executable(ariadne_sandbox_replica_test ariadne_sandbox_replica_test.cpp)
   add_executable(state_transport_pipe_test state_transport_pipe_test.cpp)
+  # SH17c: its programs in its process (define/start, ticks, the call gate, has?, ps and kill).
+  add_executable(ariadne_sandbox_programs_test ariadne_sandbox_programs_test.cpp)
 endif()
 add_executable(uri_http_cache_test uri_http_cache_test.cpp)
 add_executable(state_test state_test.cpp)
@@ -294,6 +296,8 @@ add_executable(nav_sim_world_agents_test nav_sim_world_agents_test.cpp)
 add_executable(physics_parity_test physics_parity_test.cpp)
 add_executable(physics_replay_test physics_replay.cpp) # plain main(); see ../CMakeLists.txt
 cvc_setup_physics_replay(physics_replay_test)
+add_executable(world_identity_golden_test world_identity_golden_test.cpp) # plain main()
+cvc_setup_world_golden(world_identity_golden_test)
 add_executable(permissive_libs_test permissive_libs_test.cpp) # plain main(); see ../CMakeLists.txt
 cvc_setup_permissive_libs_test(permissive_libs_test)
 add_executable(physics_pose_tracker_test physics_pose_tracker_test.cpp)
@@ -655,6 +659,7 @@ set(TEST_TARGETS
   nav_sim_world_agents_test
   physics_parity_test
   physics_replay_test
+  world_identity_golden_test
   permissive_libs_test
   physics_pose_tracker_test
   physics_plant_host_test
@@ -847,7 +852,7 @@ if(TARGET net_engine_test)
 endif()
 if(TARGET ariadne_sandbox_process_test)
   list(APPEND TEST_TARGETS ariadne_sandbox_process_test ariadne_sandbox_replica_test
-       state_transport_pipe_test)
+       state_transport_pipe_test ariadne_sandbox_programs_test)
 endif()
 if(TARGET state_exec_bench)
   list(APPEND TEST_TARGETS state_exec_bench)
@@ -1248,6 +1253,9 @@ if(TARGET ariadne_sandbox_process_test)
   target_link_libraries(ariadne_sandbox_replica_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_replica_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_replica_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(ariadne_sandbox_programs_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_programs_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_programs_test ari-sandbox ari-sandbox-test)
   target_link_libraries(state_transport_pipe_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(state_transport_pipe_test PRIVATE cxx_std_20)
 endif()
@@ -3630,6 +3638,7 @@ if(TARGET ariadne_sandbox_process_test)
   # 16 processes at once in The17thIsRefusedNamingTheLimit, each loading libcvc.
   cvc_discover_tests(ariadne_sandbox_process_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_replica_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(ariadne_sandbox_programs_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(state_transport_pipe_test)
 endif()
 if(TARGET net_engine_test)
@@ -4147,6 +4156,12 @@ set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS procedural_geometry_
 add_test(NAME physics_replay_test COMMAND physics_replay_test ${CVC_PHYSICS_REPLAY_TRACE})
 set_tests_properties(physics_replay_test PROPERTIES SKIP_RETURN_CODE 77)
 set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS physics_replay_test)
+# world_identity_golden_test (plain main()): every spec in data/world_identity_golden.json makes
+# its recorded id and digests (docs/roadmap/WORLD_IDENTITY.md section 4.4).
+add_test(NAME world_identity_golden_test COMMAND world_identity_golden_test
+         ${CVC_WORLD_IDENTITY_GOLDEN})
+set_tests_properties(world_identity_golden_test PROPERTIES TIMEOUT 900)
+set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS world_identity_golden_test)
 # permissive_libs_test (plain main()): Qhull, Clipper2, CDT and Shewchuk's predicates on known
 # answers, against each other, and on two threads at once.
 add_test(NAME permissive_libs_test COMMAND permissive_libs_test)

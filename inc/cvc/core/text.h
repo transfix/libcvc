@@ -63,6 +63,17 @@ std::string truncate_to_width(std::string_view s, std::size_t max_cols,
 // display columns. A no-op when display_width(s) >= cols.
 std::string pad_to_width(std::string_view s, std::size_t cols, char fill = ' ');
 
+// A decimal number in the C form, whatever the process's locale: an optional sign, digits with
+// an optional '.', and an optional exponent (e or E, an optional sign, digits). strtod, stod and
+// a stream's >> read the decimal point of the locale the process (or a GUI toolkit) set, so
+// "1.5" reads as 1 where the point is a comma; these never do. The value is the correctly
+// rounded double, so every platform reads the same bits. No space, hex, "inf" or "nan".
+// read_number: the longest prefix of `s` that is a number, into `out`; returns its length in
+// bytes, 0 when `s` does not start with one (or it is past a double's range).
+std::size_t read_number(std::string_view s, double &out);
+// parse_number: all of `s` as a number; false (and `out` unchanged) when it is not one.
+bool parse_number(std::string_view s, double &out);
+
 } // namespace text
 } // namespace cvc
 

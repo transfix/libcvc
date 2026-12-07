@@ -235,7 +235,7 @@ cvc::geometry::color_t water_colour(double depth_m) {
   const double path = 2.6 * std::max(0.0, depth_m);
   cvc::geometry::color_t c;
   for (int k = 0; k < 3; ++k) {
-    const double t = std::exp(-sigma[k] * path);
+    const double t = std::exp(-sigma[k] * path); // libm: render only (a colour)
     c[std::size_t(k)] = bed[k] * t + deep[k] * (1.0 - t);
   }
   return c;

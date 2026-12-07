@@ -47,13 +47,13 @@ generated_world_params small_params() {
 }
 
 const char *const kSmallCanonical =
-    "{\"format\":\"cvc.world_spec/1\",\"generator\":{\"name\":\"generated_world\",\"version\":1},"
+    "{\"format\":\"cvc.world_spec/1\",\"generator\":{\"name\":\"generated_world\",\"version\":2},"
     "\"inputs\":{},\"params\":{\"amp_m\":25,\"buildings\":24,\"cell_m\":5,\"city\":\"districts\","
     "\"edge\":\"wall\",\"half_m\":160,\"max_terrain_n\":2049,\"ontology\":\"merged_default\","
     "\"preset\":\"standard\",\"raster_n\":385,\"rocks\":12,\"terrain\":\"fbm\",\"theme\":\"\","
     "\"tree_gen\":5,\"trees\":40,\"water_level_m\":-4,\"waterline_sliver_m\":0.5},\"seed\":7}";
 // sha256 of kSmallCanonical, computed outside libcvc.
-const char *const kSmallId = "ad2ab8577294d7ffb4bf31ea1db66e53f724e2965f91dfd9ecc44f5d64e2e0fa";
+const char *const kSmallId = "5af27285e3dce1c251a367e059e5633914edfbcc42e6e82d22c462299400f175";
 
 fs::path temp_file(const std::string &name, const std::string &bytes) {
   const fs::path p = fs::temp_directory_path() / ("world_spec_test_" + name);
@@ -255,6 +255,12 @@ TEST(WorldSpec, AnInputThatIsMissingOrOtherIsRefused) {
                    app, s, [](const std::string &, const world_input &) { return std::string(); }),
                std::invalid_argument)
       << "not on this host";
+  try { // the spec's own bytes, but no buildings in them: never the procedural city instead
+    generate_world(app, s, at(lib));
+    ADD_FAILURE() << "a library with no buildings made a world";
+  } catch (const std::invalid_argument &e) {
+    EXPECT_NE(std::string(e.what()).find("no buildings"), std::string::npos) << e.what();
+  }
   world_spec u = s;
   u.inputs["weather"] = file_input(lib.string());
   EXPECT_THROW(generate_world(app, u, at(lib)), std::invalid_argument) << "not an input it reads";

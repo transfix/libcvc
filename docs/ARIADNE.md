@@ -2764,12 +2764,21 @@ scene:
           plant: dynamic4w:humvee                            # the four-wheel model, a Humvee
         boat:
           plant: dynamicboat:launch                          # a boat: launch or jonboat
+        scout:
+          plant: kinematic
+          nav: { goal_radius: 12, rays: 40, range: 30, fov: 180, sense_every: 2 } # its navigator's
   ```
 
   - **Archetypes.** Each names its plant, its body (a preset, with `mass`, `max_speed`,
     `max_accel`, `max_decel` or `max_steer` over it), its look, the ranges a spawn's settings are
     held to, and its controllers: `nav@1`, the navigator, `none`, `external` (its intent
     alone drives it), or `pose` (an outside simulation places it; below).
+  - **An archetype's navigator.** `nav:` gives its vehicles navigators of their own, set as the
+    world's but for what it names: `goal_radius`, how near its goal (m) nav@1 has arrived (the
+    world's 3 m; an entity's `reach` is it plus half its length); and what the navigator senses
+    under fog: `rays` rays out to `range` m over `fov` degrees, every `sense_every` navigator
+    ticks (the world's 120 rays out to 60 m a Humvee's length, all round, every 4). One per vehicle
+    type, as the demos keep them.
   - **Plants.** Every plant runs in the scene's world, on its clock, and meets its bodies (the
     buildings, the props, the other vehicles):
 
@@ -4648,11 +4657,17 @@ windows:
 - **Off the frame.** The first frame that draws the widget starts the load, and the widget shows a
   neutral placeholder of the same box until the picture arrives, so nothing moves. The fetch, the
   decode and the fit run on the app's background pool. A failure shows a darker placeholder, says
-  why in its tooltip, and is tried again after 30 s. Pictures are kept in memory per runtime, up to
-  64 MiB, and dropped once 30 s of drawing has passed without a frame that drew them. That is
-  drawing time, not the wall's: a page that draws nothing for a while (a hidden browser tab, a
-  phone put away) ages nothing, so its pictures are all still there when it draws again, never
-  fetched a second time. Two widgets that show the same URL
+  why in its tooltip, and is tried again after 30 s. Fitted pictures are kept in memory per
+  runtime, up to 64 MiB, the least recently drawn dropped beyond it, but never one drawn in the
+  last 2 s: what the screen shows stays, over the cap if it must. A picture is also dropped once
+  5 minutes of drawing have passed without a frame that drew it, so a view another covers for a
+  while (a feed under the picture viewer) has its pictures back at once. That is drawing time,
+  not the wall's: a page that draws nothing for a while (a hidden browser tab, a phone put away)
+  ages nothing, so its pictures are all still there when it draws again, never fetched a second
+  time. The decoded pictures they are fitted from (up to 2048 px) are kept to fit another box (a
+  window resized) within 64 MiB of their own, the most recently fitted from first. In a browser
+  build without threads the decodes run one a frame, between frames. Two widgets that show the
+  same URL
   share one fetch. The encoded bytes of an http(s) picture without `auth:` are also kept in the
   app's HTTP cache (§10.3), so a picture dropped here and drawn again later is decoded from the
   cache, with no request while it is fresh. `ari snapshot` and `arigl snapshot` wait for the
@@ -5421,7 +5436,10 @@ or host can write as well.
 
 **Document logic.**
 - `(data-load NAME URI [AS [PATH]])` points `data.NAME` at a new request and starts it. The
-  nodes bound to `NAME` keep drawing the old dataset until the new one is ready.
+  nodes bound to `NAME` keep drawing the old dataset until the new one is ready. A sandboxed
+  document granted the verb loads only what its `data:` block may: a URI it may read, in a format
+  on the sandbox's list, and what arrives is checked again (ARIADNE_SHELL.md 4.12). Anything else
+  is a `PermissionError` at the call.
 - `(data-generate NAME GENERATOR [PARAMS])` points `data.NAME` at a made dataset, PARAMS a JSON
   object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`.
 - Both resolve a relative path against the directory of the calling program's document: a mounted
@@ -8235,13 +8253,14 @@ opening.trusted.<i>.publisher, .key, .asks, .name   the publishers the user alwa
   when `ask` is on and the user has not let this URI open yet. The Runtime draws the sheet over
   every window: the document's own words, where it comes from, who published it, who asked to
   open it, what it asks for in words, its size; *Allow*, *Open without them* (everything optional),
-  *Cancel* (the entry goes, nothing of it ran) and, signed, *Always trust this publisher*. The
-  answers are kept with SH9's (`ariadne.grants.<id>.allowed`, `denied`, `consent`), and the entry
-  opens with them. A trusted publisher's document asking no more than it was trusted with opens
-  without the sheet.
+  *Cancel* (the entry goes, nothing of it ran) and, when it is signed and `opening:` has a `bind:`
+  to keep the trusted rows in, *Always trust this publisher*. The answers are kept with SH9's
+  (`ariadne.grants.<id>.allowed`, `denied`, `consent`), and the entry opens with them. A trusted
+  publisher's document asking no more than it was trusted with opens without the sheet.
 - **The badge**: where it comes from and how far it is trusted (`127.0.0.1, pinned, signed by
-  alice, opened from Feed`), in the entry's `badge`, after each of its windows' titles and as the
-  first line of its application menu.
+  alice, opened from Feed`), in the entry's `badge`, after each of its windows' titles, and in its
+  application menu as an item that runs nothing, among the commands at the end: before
+  *Permissions...*, after *Show in the main view* or *Show in a window* when that is offered.
 - A catalog (`local`) document never shows a sheet or a badge, and a slot without `opening:` opens
   every document at once, as before.
 
@@ -8286,10 +8305,22 @@ processes.max    the most such processes at once (16); past it, a document is re
 - **Without sandbox processes.** A libcvc built without protobuf has no `ari-sandbox`
   (`CVC_SANDBOX_PROCESSES`): its shell runs such a document in its own process, under the sandbox
   above, and the entry's `badge` says *not isolated*.
-- In this phase the process is not yet confined by the OS (SH17e), and the document's programs
-  still run in the shell's process (SH17c moves them). What it gives today is the process's life
-  (start, Hello, ping, close, crash and hang detection, the limit) and the application's state
-  across its pipe.
+- **Its programs** (SH17c). Every program the shell starts for the application runs in its
+  process: its `init:`, its `on_tick:`, each handler (a widget's, a menu's, a delegated key, pointer
+  event or signal, a notification's click), and what those spawn and fork. Its pids come from a
+  range of its own. Its host verbs (`notify`, the network verbs, the mount verbs and the rest) are
+  calls to the shell, which checks each one before it runs: the verb against the sandbox and the
+  application's grants as they are now, its arguments at most 64 KiB, and at most 32 calls in
+  flight, 100 a second and 8 open WebSockets. A refused call raises in the program, with the same
+  text as in process. `(has? NAME)` follows a grant at once. The shell's own `(ps)` lists its
+  processes too, and the shell's `(kill PID)` stops one. What changes for a document:
+  - its windows wait as *starting* while its `init:` runs, at most 5 s;
+  - a host verb called where its program cannot wait (a generator's body) raises a
+    `RuntimeError` saying it needs the shell;
+  - a grant withdrawn while a program runs refuses at its next call, not only in programs started
+    after it;
+  - Quit ends its spawned children too, with its process.
+- In this phase the process is not yet confined by the OS (SH17e).
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one
