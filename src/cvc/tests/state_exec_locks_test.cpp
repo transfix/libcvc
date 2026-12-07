@@ -5843,7 +5843,8 @@ namespace {
 constexpr double kLg3Ceiling = 60.0; // a hang guard only (rule 7)
 
 // An app as lg_app makes one (a shared lock manager, steps-only pumps, async calls charged no CPU
-// time), with forced moves when `force`; CVC_EXEC_FORCE_MOVE is unset while the pool is built, so
+// time), with forced moves when `force` (force_process_move, and force_move's group half with
+// it); CVC_EXEC_FORCE_PROCESS_MOVE and CVC_EXEC_FORCE_MOVE are unset while the pool is built, so
 // an unforced run stays unforced under the forced-move legs.
 struct lg3_app {
   cvc::app app;
@@ -5861,8 +5862,10 @@ struct lg3_app {
     o.pump_steps = 64;
     o.pump_seconds = kLgInf;
     o.deterministic = deterministic;
-    o.force_move = force;
-    const lg_env_var off("CVC_EXEC_FORCE_MOVE", nullptr);
+    o.force_process_move = force; // the trigger's process moves
+    o.force_move = force;         // and each pump on another thread than the group's last
+    const lg_env_var off("CVC_EXEC_FORCE_PROCESS_MOVE", nullptr);
+    const lg_env_var groups_off("CVC_EXEC_FORCE_MOVE", nullptr);
     return a.exec_pool(o);
   }
   lock_manager &mgr() { return *app.lock_manager(); }
@@ -6300,8 +6303,9 @@ void lg3_destroyed(bool target) {
 } // namespace
 
 // LG-3 (td 8.11; S3.md 4; S3-Q8): moves of lock holders.
-// - Forced moves (pool_options::force_move) on a set of 4 groups whose movable children hold locks
-//   across pumps: each child's result, and the shared counter its sections increment (every
+// - Forced moves (force_process_move, with force_move) on a set of 4 groups whose movable
+//   children hold locks across pumps: each child's result, and the shared counter its sections
+//   increment (every
 //   increment kept: no lock lost or doubled), equal the unforced run's, and so do its steps at
 //   threads 0 and in deterministic mode (at threads 4 the children's sections on the shared key
 //   meet across threads, and a section that waits takes 2 steps more than one granted at once, so
