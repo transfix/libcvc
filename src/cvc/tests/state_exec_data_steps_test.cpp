@@ -595,14 +595,15 @@ TEST(DataJob, ARestoredUserClassNamedLikeABuiltinStaysAUserClass) {
 TEST(DataStepsStateDataSet, ARestoredProcessStoresItsCaughtException) {
   // A process holding a caught ValueError is snapshotted on one scheduler and restored on another
   // (a migration's path). It still catches it by class, and state-data-set stores it. A user class
-  // named ValueError comes back as that user class, and its instance is still refused.
+  // named ValueError comes back as that user class (mutable), and its instance is stored by its
+  // chain of names (DI-3).
   const struct {
     const char *define;
     const char *expected;
   } programs[] = {
       {"", R"(("caught" "ValueError" "read-only" "stored"))"},
       {R"((defclass ValueError Exception (init (self m) (set-attr self "message" m) self)))",
-       R"(("caught" "ValueError" "changed" "state-data-set: cannot store an object instance"))"},
+       R"(("caught" "ValueError" "changed" "stored"))"},
   };
   for (const auto &p : programs) {
     SCOPED_TRACE(p.define);
@@ -666,6 +667,237 @@ TEST(DataStepsStateDataSet, AJsonDictWithAClassKeyIsStored) {
   ASSERT_TRUE(w.step_until([&] { return w.finished(pid); }));
   EXPECT_EQ(w.outcome(pid),
             R"(({"__class__": {"a": 1}} {"x": 1, "__class__": {"__name__": "Box"}}))");
+}
+
+// ---- object instances on the data channel (DI-1..DI-7) -----------------------------------
+//
+// state-data-set stores an instance as its fields and its class's chain of names; state-data-get
+// rebuilds it with the reader's own class of that name, found where the reader calls, or gives a
+// plain dict when the reader has none (docs/roadmap/STATE_EXEC_ROADMAP.md, decisions DI-1..DI-7).
+// Two programs on one tree, each with its own environment: one writes, the other reads.
+
+namespace {
+
+// `script` run to its end on `w`: its outcome.
+std::string run_on(intrinsics_world &w, const std::string &script) {
+  const int pid = w.submit(script);
+  if (!w.step_until([&] { return w.finished(pid); }))
+    return "<not finished>";
+  return w.outcome(pid);
+}
+
+// The writer's Point: an init, a method the readers' Points have too, and one they don't.
+const std::string kWriterPoint =
+    R"((defclass Point (init (self x y) (set-attr self "x" x) (set-attr self "y" y) self)
+                       (describe (self) (list "writer" (get-attr self "x")))
+                       (secret (self) "the writer's")))";
+
+// The writer's program: its Point, then `body`.
+std::string writer_program(const std::string &body) {
+  return "(begin " + kWriterPoint + " " + body + ")";
+}
+
+} // namespace
+
+TEST(DataInstances, AReaderRebuildsAnInstanceWithItsOwnClass) {
+  // The reader's Point is the one that runs: its method, not the writer's; the writer's other
+  // method is not there; isinstance holds; the reader's change is its own copy's. Whole and a
+  // node per step (the lookup then runs in a later slice).
+  for (std::size_t slice : {0u, 1u}) {
+    SCOPED_TRACE(slice);
+    cvc::app app;
+    cvc::state &root = cvc::state::instance(app);
+    intrinsics_world writer(root, slice), reader(root, slice);
+    ASSERT_EQ(run_on(writer, writer_program(R"((state-data-set "p" (Point 1 2)) (list "stored"))")),
+              R"(("stored"))");
+    EXPECT_EQ(run_on(reader, R"((begin
+        (defclass Point (describe (self) (list "reader" (get-attr self "x"))))
+        (set p (state-data-get "p"))
+        (set-attr p "x" 9)
+        (list (send p "describe") (get-attr p "y") (isinstance p Point)
+              (try (send p "secret") (catch (KeyError e) "no secret"))
+              (get-attr (state-data-get "p") "x"))))"),
+              R"((("reader" 9) 2 #t "no secret" 1))");
+  }
+}
+
+TEST(DataInstances, AReaderWithoutTheClassGetsAPlainDict) {
+  // DI-4: the fields in their order, "__class__" the chain of names as a list. It is plain data:
+  // stored again it is a dict, even to a reader that has the class.
+  cvc::app app;
+  cvc::state &root = cvc::state::instance(app);
+  intrinsics_world writer(root), reader(root);
+  ASSERT_EQ(run_on(writer, R"((begin (defclass Base) (defclass Derived Base)
+                                 (set d (Derived)) (set-attr d "n" 1)
+                                 (state-data-set "d" d) (list "stored")))"),
+            R"(("stored"))");
+  ASSERT_EQ(run_on(writer, writer_program(R"((state-data-set "p" (Point 1 2)) (list "stored"))")),
+            R"(("stored"))");
+  EXPECT_EQ(run_on(reader, R"((list (state-data-get "d") (state-data-get "p")))"),
+            R"(({"__class__": ("Derived" "Base"), "n": 1} {"__class__": ("Point"), "x": 1, "y": 2}))");
+  EXPECT_EQ(run_on(reader, R"((begin (set p (state-data-get "p")) (state-data-set "p2" p)
+                                (list (get-attr p "x") (try (send p "describe") (catch (e) "no object")))))"),
+            R"((1 "no object"))");
+  EXPECT_EQ(run_on(reader, R"((begin (defclass Point)
+                                (set p2 (state-data-get "p2"))
+                                (list (get-attr p2 "__class__") (isinstance p2 Point))))"),
+            R"((("Point") #f))");
+}
+
+TEST(DataInstances, AClassMatchesByItsWholeChainOfNames) {
+  // DI-2: the reader's class of that name is used only when its chain of names is the stored one;
+  // otherwise the reader has no class of that name for it, and gets the plain dict.
+  cvc::app app;
+  cvc::state &root = cvc::state::instance(app);
+  intrinsics_world writer(root), reader(root);
+  ASSERT_EQ(run_on(writer, R"((begin (defclass Base) (defclass Point Base (describe (self) "writer"))
+                                 (state-data-set "p" (Point)) (list "stored")))"),
+            R"(("stored"))");
+  const std::string read =
+      R"( (set p (state-data-get "p"))
+          (if (= (type-of (get-attr p "__class__")) "list") (get-attr p "__class__")
+              (send p "describe")))";
+  const std::pair<const char *, const char *> readers[] = {
+      {R"((defclass Point (describe (self) "flat")))", R"(("Point" "Base"))"},
+      {R"((defclass Shape) (defclass Point Shape (describe (self) "shape")))", R"(("Point" "Base"))"},
+      {R"((defclass Root) (defclass Base Root) (defclass Point Base (describe (self) "deeper")))",
+       R"(("Point" "Base"))"},
+      {R"((set Point.__cls_dict__ 5))", R"(("Point" "Base"))"},
+      {R"((set Point.__cls_dict__ (dict "__name__" "Point")))", R"(("Point" "Base"))"},
+      {R"((defclass Base) (defclass Point Base (describe (self) "match")))", R"("match")"},
+  };
+  for (const auto &[define, expected] : readers) {
+    SCOPED_TRACE(define);
+    EXPECT_EQ(run_on(reader, std::string("(begin ") + define + read + ")"), expected);
+  }
+}
+
+TEST(DataInstances, TheClassIsTheOneTheNameMeansWhereTheReaderCalls) {
+  // DI-1: the name is looked up from the frame that calls state-data-get, through its scopes: a
+  // class defined inside a function shadows the program's own there, and is found nowhere else.
+  // Also when state-data-get is the function a job calls (collections.map's), in later slices.
+  for (std::size_t slice : {0u, 1u}) {
+    SCOPED_TRACE(slice);
+    cvc::app app;
+    cvc::state &root = cvc::state::instance(app);
+    intrinsics_world writer(root, slice), reader(root, slice);
+    ASSERT_EQ(run_on(writer, writer_program(R"((state-data-set "p" (Point 1 2)) (list "stored"))")),
+              R"(("stored"))");
+    EXPECT_EQ(run_on(reader, R"((begin
+        (defclass Point (describe (self) "global"))
+        (defun local-read ()
+          (begin (defclass Point (describe (self) "local")) (send (state-data-get "p") "describe")))
+        (defun plain-read () (send (state-data-get "p") "describe"))
+        (list (local-read) (plain-read) (send (state-data-get "p") "describe"))))"),
+              R"(("local" "global" "global"))");
+    EXPECT_EQ(run_on(reader, R"((begin
+        (defun inner-read ()
+          (begin (defclass Point (describe (self) "inner"))
+                 (list (send (state-data-get "p") "describe")
+                       (collections.map (collections.map (list "p" "p" "p") state-data-get)
+                                        (lambda (q) (send q "describe"))))))
+        (list (inner-read) (get-attr (state-data-get "p") "__class__"))))"),
+              R"((("inner" ("inner" "inner" "inner")) ("Point")))");
+  }
+}
+
+TEST(DataInstances, NestedInstancesAreRebuiltAndKeepTheirSharing) {
+  cvc::app app;
+  cvc::state &root = cvc::state::instance(app);
+  intrinsics_world writer(root), reader(root);
+  ASSERT_EQ(run_on(writer, R"((begin
+      (defclass Point (init (self x) (set-attr self "x" x) self))
+      (defclass Line (init (self a b) (set-attr self "a" a) (set-attr self "b" b) self))
+      (set q (Point 3))
+      (state-data-set "v" (list (Line q q) (Point 4)))
+      (list "stored")))"),
+            R"(("stored"))");
+  // Both classes: both rebuilt, and the Point reached twice is one Point.
+  EXPECT_EQ(run_on(reader, R"((begin (defclass Point) (defclass Line)
+      (set v (state-data-get "v")) (set l (nth v 0))
+      (set-attr (get-attr l "a") "x" 30)
+      (list (isinstance l Line) (isinstance (get-attr l "a") Point) (get-attr (get-attr l "b") "x")
+            (isinstance (nth v 1) Point) (get-attr (nth v 1) "x"))))"),
+            R"((#t #t 30 #t 4))");
+  // Point only: the Line is a plain dict, the Points in it are Points.
+  EXPECT_EQ(run_on(reader, R"((begin (defclass Point)
+      (set l (nth (state-data-get "v") 0))
+      (list (get-attr l "__class__") (isinstance (get-attr l "a") Point))))"),
+            R"((("Line") #t))");
+}
+
+TEST(DataInstances, RebuildingRunsNoInit) {
+  // DI-5: the reader's init is not called: the fields are the stored ones, and nothing it does
+  // happens.
+  cvc::app app;
+  cvc::state &root = cvc::state::instance(app);
+  intrinsics_world writer(root), reader(root);
+  ASSERT_EQ(run_on(writer, writer_program(R"((state-data-set "p" (Point 1 2)) (list "stored"))")),
+            R"(("stored"))");
+  EXPECT_EQ(run_on(reader, R"((begin
+      (defclass Point (init (self x y) (state-set "init.ran" "1") (set-attr self "x" 100) self))
+      (set p (state-data-get "p"))
+      (list (get-attr p "x") (isinstance p Point) (state-exists "init.ran"))))"),
+            R"((1 #t #f))");
+}
+
+TEST(DataInstances, UserExceptionsAreStoredAndRebuilt) {
+  // DI-7: a user exception class's instance is stored, and so is a built-in exception whose cause
+  // is one (both refused before). The reader with the class raises and catches it by its built-in
+  // ancestor; the reader without it gets the plain dict.
+  cvc::app app;
+  cvc::state &root = cvc::state::instance(app);
+  intrinsics_world writer(root), reader(root);
+  ASSERT_EQ(run_on(writer, R"((begin (defclass MyErr ValueError)
+      (state-data-set "e" (try (raise (MyErr "m")) (catch (x) x)))
+      (state-data-set "c" (try (try (raise (MyErr "inner")) (catch (x) (raise (KeyError "outer"))))
+                               (catch (y) y)))
+      (list "stored")))"),
+            R"(("stored"))");
+  EXPECT_EQ(run_on(reader, R"((begin (defclass MyErr ValueError)
+      (set e (state-data-get "e")) (set c (state-data-get "c"))
+      (list (try (raise e) (catch (ValueError z) (get-attr z "message"))) (isinstance e MyErr)
+            (get-attr c "message") (isinstance (get-attr c "cause") MyErr)
+            (get-attr (get-attr c "cause") "message"))))"),
+            R"(("m" #t "outer" #t "inner"))");
+  EXPECT_EQ(run_on(reader, R"((begin (set e (state-data-get "e"))
+      (list (get-attr e "__class__") (get-attr e "message")
+            (isinstance (state-data-get "c") KeyError))))"),
+            R"((("MyErr" "ValueError" "Exception") "m" #t))");
+}
+
+TEST(DataInstances, DataOfAnInstancesShapeIsStoredAsOne) {
+  // DI-3: parsed JSON of exactly an instance's shape (refused before) is stored as an instance of
+  // P, and read back as the reader's P.
+  cvc::app app;
+  cvc::state &root = cvc::state::instance(app);
+  intrinsics_world writer(root), reader(root);
+  // Kept out of the macro's arguments: MSVC's preprocessor misreads a \" in a raw string there.
+  const char *store_json = R"((begin
+      (state-data-set "j" (json-parse "{\"__class__\": {\"__name__\": \"P\"}, \"v\": 1}"))
+      (list "stored")))";
+  ASSERT_EQ(run_on(writer, store_json), R"(("stored"))");
+  EXPECT_EQ(run_on(reader, R"((begin (defclass P (get-v (self) (get-attr self "v")))
+      (set j (state-data-get "j")) (list (send j "get-v") (isinstance j P))))"),
+            R"((1 #t))");
+}
+
+TEST(DataInstances, AnInstanceAHostParkedIsRebuiltToo) {
+  // DI-6: an instance with its real class, put on a node by a host without state-data-set's copy,
+  // still reaches a reader with the reader's class, never with the writer's methods.
+  cvc::app app;
+  cvc::state &root = cvc::state::instance(app);
+  intrinsics_world writer(root), reader(root);
+  const int pid = writer.submit(writer_program("(Point 5 6)"));
+  ASSERT_TRUE(writer.step_until([&] { return writer.finished(pid); }));
+  const std::optional<value_t> made = writer.sched.get_result(pid);
+  ASSERT_TRUE(made && class_of_instance(*made)) << writer.outcome(pid);
+  root("h").data(boost::any(*made));
+  EXPECT_EQ(run_on(reader, R"((begin (defclass Point (describe (self) (list "reader" (get-attr self "x"))))
+      (set h (state-data-get "h"))
+      (list (send h "describe") (try (send h "secret") (catch (KeyError e) "no secret")))))"),
+            R"((("reader" 5) "no secret"))");
+  EXPECT_EQ(run_on(reader, R"((state-data-get "h"))"), R"({"__class__": ("Point"), "x": 5, "y": 6})");
 }
 
 // ---- the evaluator ------------------------------------------------------------
