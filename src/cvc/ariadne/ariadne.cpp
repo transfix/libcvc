@@ -8121,7 +8121,8 @@ void Runtime::Impl::quit_app(const std::string &scope) {
 }
 
 // §5.25 Restart: Quit, then a full reset. Its state is dropped, its notifications too, and it
-// starts again as when it was first loaded: its holes planted, its state: written (§5.3), its init:
+// starts again as when it was first loaded: its holes planted, its command line and keys' defaults
+// published (ARIADNE_SHELL.md 4.6), its data: linked (4.3), its state: written (§5.3), its init:
 // run, its on_tick: started.
 void Runtime::Impl::restart_app(const std::string &scope) {
   quit_app(scope);
@@ -8133,9 +8134,15 @@ void Runtime::Impl::restart_app(const std::string &scope) {
       cvc::state::instance(app)(scope.substr(0, dot)).removeChild(scope.substr(dot + 1));
   } catch (const std::exception &) {
   }
-  for (std::set<std::string> *done : {&wired_mounts, &ran_inits})
+  // What the walk writes under a mount once, before its init: (emit_container), it writes again
+  // now that its subtree went: for it and every load: inside it.
+  for (std::set<std::string> *done : {&wired_mounts, &ran_inits, &prepared_mounts_, &data_bound_})
     for (auto it = done->begin(); it != done->end();)
       it = path_under(*it, scope) ? done->erase(it) : std::next(it);
+  // A mounts: entry's command line is published as it opens (open_mount), not by the walk: again
+  // here, before the walk runs its init: again.
+  if (const auto s = mount_slots_.find(scope); s != mount_slots_.end() && s->second.wrapper)
+    publish_command_line(scope, *s->second.wrapper);
   clear_settings_holes(scope); // ARIADNE_SHELL.md 4.8 its subtree went: planted again as it draws
   cvc::notify_clear_under(app, scope);
   quit_apps.erase(scope);

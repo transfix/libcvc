@@ -4457,6 +4457,8 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
     } else {
       for (const auto &kv : op) {
         const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+        if (key.rfind("x-", 0) == 0)
+          continue; // an extension key: the schema allows it
         const YAML::Node v = kv.second;
         const auto flag = [&](bool &out) {
           if (!v.IsScalar() || (v.Scalar() != "true" && v.Scalar() != "false" &&
@@ -4493,6 +4495,8 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
     } else {
       for (const auto &kv : pr) {
         const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+        if (key.rfind("x-", 0) == 0)
+          continue; // an extension key: the schema allows it
         const YAML::Node v = kv.second;
         if (key == "bind" && v.IsScalar() && !v.Scalar().empty() && v.Scalar().front() != '(') {
           p->bind = v.Scalar();
