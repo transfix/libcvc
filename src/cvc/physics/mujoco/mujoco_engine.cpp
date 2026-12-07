@@ -46,8 +46,16 @@ constexpr const char *kTerrain = "cvc_terrain";
 constexpr double kInf = std::numeric_limits<double>::infinity();
 // The depth of the terrain's solid below its lowest point (MuJoCo's hfield size[3]), m.
 constexpr double kTerrainBase = 1.0;
+// A flat field's elevation range (MuJoCo's hfield size[2], which must be > 0). Its surface is at
+// the lowest height whatever this is, but the field's bounding box reaches this far above it, and
+// every geom inside that box is tested against the field's cells: 1 mm keeps that to the geoms at
+// the ground (a 1 m range had the G1's whole legs tested, 3.6 times slower).
+constexpr double kFlatRange = 1e-3;
 // How far above the terrain the start is lifted once nothing reaches into it, m.
 constexpr double kStartClearance = 1e-4;
+// rest_on_terrain: how far down, and in what steps, a start clear of the terrain looks for it (m).
+constexpr double kRestReach = 1.0;
+constexpr double kRestStep = 0.02;
 
 struct spec_free {
   void operator()(mjSpec *s) const { mj_deleteSpec(s); }
@@ -110,7 +118,7 @@ void add_terrain(mjSpec *s, const std::string &floor, const mujoco_grid &g) {
   hf->ncol = g.cols;
   hf->size[0] = 0.5 * g.dx * (g.cols - 1);
   hf->size[1] = 0.5 * g.dy * (g.rows - 1);
-  hf->size[2] = hi > lo ? hi - lo : 1.0; // a flat field normalizes to 0 whatever this is
+  hf->size[2] = hi > lo ? hi - lo : kFlatRange; // a flat field normalizes to 0 whatever this is
   hf->size[3] = kTerrainBase;
   mjs_setFloat(hf->userdata, g.heights.data(), static_cast<int>(g.heights.size()));
 
@@ -204,6 +212,43 @@ public:
       a.kp = o.kp;
       a.kd = o.kd;
     }
+    _clamp_targets = o.clamp_targets;
+    _align = o.align_to_terrain;
+    _rest = o.rest_on_terrain;
+    // The per-joint settings: joint parameters in the model now (as a policy's trainer set them on
+    // its compiled model), start angles once the keyframe is in, gains on the joint's actuator.
+    std::vector<std::pair<int, double>> angles;
+    for (const mujoco_joint_setting &s : o.joints) {
+      const int j = mj_name2id(m, mjOBJ_JOINT, s.joint.c_str());
+      if (j < 0)
+        throw std::runtime_error(o.model + ": no joint named '" + s.joint + "'");
+      if (m->jnt_type[j] != mjJNT_HINGE && m->jnt_type[j] != mjJNT_SLIDE)
+        throw std::runtime_error(o.model + ": joint '" + s.joint +
+                                 "' has more than one degree of freedom");
+      const int dof = m->jnt_dofadr[j];
+      if (!std::isnan(s.armature))
+        m->dof_armature[dof] = s.armature;
+      if (!std::isnan(s.damping))
+        m->dof_damping[dof] = s.damping;
+      if (!std::isnan(s.frictionloss))
+        m->dof_frictionloss[dof] = s.frictionloss;
+      if (!std::isnan(s.angle))
+        angles.emplace_back(m->jnt_qposadr[j], s.angle);
+      if (!std::isnan(s.kp) || !std::isnan(s.kd)) {
+        bool found = false;
+        for (actuator_info &a : _act)
+          if (a.joint == j) {
+            found = true;
+            if (!std::isnan(s.kp))
+              a.kp = s.kp;
+            if (!std::isnan(s.kd))
+              a.kd = s.kd;
+          }
+        if (!found)
+          throw std::runtime_error(o.model + ": servo gains for joint '" + s.joint +
+                                   "', which no actuator drives");
+      }
+    }
     for (int j = 0; j < m->njnt; ++j)
       if (m->jnt_type[j] == mjJNT_FREE) {
         _free = j;
@@ -220,7 +265,14 @@ public:
     } else {
       mj_resetData(m, d);
     }
-    place(o, ground);
+    for (const auto &qa : angles)
+      d->qpos[qa.first] = qa.second;
+    if (_free >= 0) { // the keyframe's base, which every placing starts from
+      const mjtNum *q = d->qpos + m->jnt_qposadr[_free];
+      _key_height = q[2];
+      _key_rotation = {q[3], q[4], q[5], q[6]};
+    }
+    place(ground, o.yaw);
     for (int i = 0; i < m->nu; ++i)
       set_mode(i, o.mode);
     mj_forward(m, d);
@@ -423,6 +475,15 @@ public:
     _fresh = false;
   }
   void reset() override { restore(_start); }
+  void reset_at(const mujoco_ground &ground, double yaw) override {
+    restore(_start);
+    place(ground, yaw);
+    mj_forward(_m.get(), _d.get());
+    _fresh = true;
+    _books = mujoco_books{};
+    if (energy_on())
+      _books.energy_start = _d->energy[0] + _d->energy[1];
+  }
 
 private:
   actuator_info &at(int i) { return _act.at(static_cast<std::size_t>(i)); }
@@ -446,7 +507,7 @@ private:
       m->actuator_biastype[i] = mjBIAS_AFFINE;
       bias[1] = -a.kp;
       bias[2] = -a.kd;
-      m->actuator_ctrllimited[i] = a.joint_limited;
+      m->actuator_ctrllimited[i] = a.joint_limited && _clamp_targets;
       const double c0 = a.gear * a.jmin, c1 = a.gear * a.jmax;
       m->actuator_ctrlrange[2 * i] = std::min(c0, c1);
       m->actuator_ctrlrange[2 * i + 1] = std::max(c0, c1);
@@ -459,37 +520,70 @@ private:
     }
   }
 
-  // The keyframe's base over `ground`, then raised until no geom reaches into the world's geoms.
-  void place(const mujoco_robot_options &o, const mujoco_ground &g) {
+  // The keyframe's base over `g` heading `yaw`, then raised until no geom reaches into the world's
+  // geoms (and with rest_on_terrain, lowered until one is just clear of them).
+  void place(const mujoco_ground &g, double yaw_angle) {
     if (_free < 0)
       return;
     mjModel *m = _m.get();
     mjData *d = _d.get();
     mjtNum *q = d->qpos + m->jnt_qposadr[_free];
-    const double h0 = q[2];
-    const quat key{q[3], q[4], q[5], q[6]};
-    const quat yaw{std::cos(0.5 * o.yaw), 0.0, 0.0, std::sin(0.5 * o.yaw)};
-    const vec3 up = o.align_to_terrain ? g.normal : vec3{0.0, 0.0, 1.0};
-    const quat r = normalized(mul(o.align_to_terrain ? tilt_to(g.normal) : quat{}, mul(yaw, key)));
+    const double h0 = _key_height;
+    const quat yaw{std::cos(0.5 * yaw_angle), 0.0, 0.0, std::sin(0.5 * yaw_angle)};
+    const vec3 up = _align ? g.normal : vec3{0.0, 0.0, 1.0};
+    const quat r = normalized(mul(_align ? tilt_to(g.normal) : quat{}, mul(yaw, _key_rotation)));
     q[0] = g.point.x + up.x * h0;
     q[1] = g.point.y + up.y * h0;
     q[2] = g.point.z + up.z * h0;
     q[3] = r.w, q[4] = r.x, q[5] = r.y, q[6] = r.z;
     for (int it = 0; it < 64; ++it) {
-      mj_forward(m, d);
-      double deepest = 0.0;
-      for (int c = 0; c < d->ncon; ++c) {
-        const mjContact &k = d->contact[c];
-        if (k.geom[0] < 0 || k.geom[1] < 0)
-          continue;
-        const bool w0 = m->geom_bodyid[k.geom[0]] == 0, w1 = m->geom_bodyid[k.geom[1]] == 0;
-        if (w0 != w1)
-          deepest = std::min(deepest, k.dist);
-      }
+      const double deepest = deepest_into_world();
       if (deepest >= 0.0)
         break;
       q[2] += kStartClearance - deepest;
     }
+    if (!_rest)
+      return;
+    // Down in steps until something reaches in, then halve the step between the last clear height
+    // and the first that is not; a robot with nothing under it within reach stays where it is.
+    const double start = q[2];
+    double clear = start, touching = start;
+    bool found = false;
+    const int steps = static_cast<int>(std::lround(kRestReach / kRestStep));
+    for (int n = 0; n < steps; ++n) {
+      q[2] = clear - kRestStep;
+      if (deepest_into_world() < 0.0) {
+        touching = q[2];
+        found = true;
+        break;
+      }
+      clear = q[2];
+    }
+    if (found)
+      for (int it = 0; it < 40 && clear - touching > 1e-6; ++it) {
+        q[2] = 0.5 * (clear + touching);
+        (deepest_into_world() < 0.0 ? touching : clear) = q[2];
+      }
+    q[2] = found ? clear + kStartClearance : start;
+    mj_forward(m, d);
+  }
+
+  // How far the robot's geoms reach into the world's (body 0's) now, as a negative distance (m); 0
+  // when nothing does. Runs mj_forward.
+  double deepest_into_world() {
+    const mjModel *m = _m.get();
+    mjData *d = _d.get();
+    mj_forward(m, d);
+    double deepest = 0.0;
+    for (int c = 0; c < d->ncon; ++c) {
+      const mjContact &k = d->contact[c];
+      if (k.geom[0] < 0 || k.geom[1] < 0)
+        continue;
+      const bool w0 = m->geom_bodyid[k.geom[0]] == 0, w1 = m->geom_bodyid[k.geom[1]] == 0;
+      if (w0 != w1)
+        deepest = std::min(deepest, k.dist);
+    }
+    return deepest;
   }
 
   int bad_count() const {
@@ -660,6 +754,9 @@ private:
   std::vector<actuator_info> _act;
   int _free = -1, _terrain = -1;
   bool _fresh = false;
+  bool _clamp_targets = true, _align = true, _rest = false;
+  double _key_height = 0.0; // the keyframe's free base: height over z = 0 and rotation
+  quat _key_rotation;
   mujoco_books _books;
   mujoco_snapshot _start; // as built, for reset()
   std::vector<double> _forces;

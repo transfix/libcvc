@@ -214,6 +214,7 @@ struct world::impl {
     std::uint64_t user_data = 0;
     body_settings settings;
     body_state fixed;
+    std::uint32_t group = 0; // set_collision_group (OW7i)
   };
   std::map<std::uint32_t, body_info> bodies;
   // Bumped whenever a static body is added, removed, moved or given a material, so
@@ -715,6 +716,26 @@ void world::set_state(body_id id, const body_state &s) {
       ++_impl->static_version;
     }
   });
+}
+
+void world::set_collision_group(body_id id, std::uint32_t group) {
+  if (group == 0xFFFFFFFFu)
+    throw cvc::physics_error("set_collision_group: group 4294967295 is reserved");
+  std::lock_guard<std::mutex> lock(_impl->mutex);
+  const auto it = _impl->bodies.find(id.value);
+  if (it == _impl->bodies.end())
+    throw cvc::physics_error("set_collision_group: unknown or removed body id " +
+                             std::to_string(id.value));
+  if (it->second.group == group)
+    return;
+  guarded([&] { _impl->be->set_collision_group(id, group); });
+  it->second.group = group;
+}
+
+std::uint32_t world::collision_group(body_id id) const {
+  std::lock_guard<std::mutex> lock(_impl->mutex);
+  const auto it = _impl->bodies.find(id.value);
+  return it == _impl->bodies.end() ? 0u : it->second.group;
 }
 
 body_settings world::get_body(body_id id) const {

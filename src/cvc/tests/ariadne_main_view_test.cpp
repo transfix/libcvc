@@ -8,6 +8,8 @@
 // a load: and on a mounts: entry; a press on the main view gives the front application the focus
 // and the Settings' scene. The cvcGL side (its own viewport into the frame, the camera and the
 // world kept) is cvcgl_ariadne_main_view.
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cvc/ariadne/app_runtime.h>
@@ -204,7 +206,7 @@ struct Shell {
   // only the document's own scene (arigl --terminal).
   Shell(const std::string &name, bool gl = true, const std::string &doc = kShellDoc,
         bool own_only = false)
-      : dir(fs::temp_directory_path() / name) {
+      : dir(cvc_test::own_temp_path(name)) {
     fs::remove_all(dir);
     scene.own_only = own_only;
     scene_uri = write_doc(dir, "scene.ari", kSceneApp).generic_string();
