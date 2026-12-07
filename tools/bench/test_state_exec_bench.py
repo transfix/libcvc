@@ -169,6 +169,21 @@ class KeyOf(unittest.TestCase):
             other = rec("mt.isolated_spawn", dict(new["params"], **extra))
             self.assertNotEqual(seb.key_of(other), seb.key_of(old), extra)
 
+    def test_s3c_pump_steps_matches_records_without_it(self):
+        # mt.isolated_spawn's pump_steps key (slice by default: kGroupSlice, the pumps every point
+        # took before it; a number N: pumps of N steps, which forced points need to move anything)
+        # leaves a base binary's points matching the candidate's slice points.
+        old = rec("mt.isolated_spawn", {"t": 8, "k": 32, "fib": 18, "spawn": "isolated",
+                                        "shape": "even", "force_process_move": "off"})
+        new = rec("mt.isolated_spawn", dict(old["params"], pump_steps="slice"))
+        self.assertEqual(seb.key_of(old), seb.key_of(new))
+        self.assertEqual(seb.param(old, "pump_steps"), "slice")
+        narrow = rec("mt.isolated_spawn", dict(old["params"], pump_steps="20000"))
+        self.assertIn("pump_steps=20000", seb.key_of(narrow)[2])
+        self.assertNotEqual(seb.key_of(narrow), seb.key_of(old))
+        forced = rec("mt.isolated_spawn", dict(narrow["params"], force_process_move="on"))
+        self.assertNotEqual(seb.key_of(forced), seb.key_of(narrow))
+
 
 class ParsePair(unittest.TestCase):
     def test_parses(self):
@@ -848,6 +863,22 @@ class Gate(unittest.TestCase):
         self.assertIn("n/a (shape=uneven: recorded, not gated)", out)
         self.assertIn("n/a (force_process_move=on: recorded, not gated)", out)
         code, out = self.gate(modes, *self.ISOLATED_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("every point is n/a", out)
+
+    def test_isolated_spawn_gate_leaves_narrow_pumps_ungated(self):
+        # pump_steps=N (pumps of N steps, the forced points' and their unforced twins') is
+        # recorded, not gated: its many pump_all rounds are not the slice the gate is stated for.
+        # pump_steps=slice, or left out by a base binary, is judged as before.
+        p = self.isolated_point
+        run = p([0.95, 0.97, 0.96]) + p([0.94, 0.95, 0.96], pump_steps="slice")
+        narrow = (p([0.4, 0.4, 0.4], pump_steps="20000") +
+                  p([0.3, 0.3, 0.3], pump_steps="20000", force_process_move="on"))
+        code, out = self.gate(run + narrow, *self.ISOLATED_GATE)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("PASS"), 1, out)
+        self.assertIn("n/a (pump_steps=20000: recorded, not gated)", out)
+        code, out = self.gate(narrow, *self.ISOLATED_GATE)
         self.assertEqual(code, 1, out)
         self.assertIn("every point is n/a", out)
 
