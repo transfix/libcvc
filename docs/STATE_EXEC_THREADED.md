@@ -1382,8 +1382,12 @@ the exit error (the pool's "internal error", 4.17). S2b built the pool's half,
   every group has applied its command.
 - **Refused** (`std::logic_error`) where its wait could wait for the pump it is in: on a worker, on
   an attaching thread that is pumping or running a host entry or callback, on a `pump_all`'s caller
-  (its group-0 frame, bodies and callbacks run there), inside a step of group 0, and inside the
-  pump of a group it would drain.
+  (its group-0 frame, bodies and callbacks run there), inside a step of group 0, inside the pump of
+  a group it would drain, and in a `done` or `on_end` that the wait of a `kill_owner` or `move`
+  runs in its drain of an unattached group (that thread holds the group's membership and token
+  while it drains, `pool_state::wait_drainers`, so a second wait would wait for a drain only it
+  could make; a group attached to the thread nests in `with_group` instead). `pool.move` is
+  refused in the same places (4.15).
 - It had no in-tree caller before Stage 3 (S2.md section 0, row 29). Ariadne calls it before
   freeing the action contexts that intrinsics point at (`ictx.document`, `ictx.channels`, which
   `Runtime::Impl::make_action_context` points at the Runtime's document scope and channel policy),
@@ -2601,17 +2605,21 @@ thread, unless said:
   `set_priority`, unchecked) to the group the directory has `pid` in. True when that group took
   it, its `done` then called once, on the thread that applies it; false, `done` never called, for a
   pid not in the directory or a group being torn down. Never blocks.
-- `kill_owner(owner)`: every process of `owner` in every group of the app, group 0 included,
-  killed, returning once each group has applied it: the groups this thread may pump drained inline,
-  the rest waited for while this thread services its host queue (4.5). Not from inside a pump, a
-  host body or a callback of the pool (`std::logic_error`). Since S3b it closes the owner's gate
-  for its length and waits until no spawn entry or adopt of the owner is in flight, at most 10 s
-  without progress (4.5).
+- `kill_owner(owner)`: every process of `owner` in every group of the app, group 0 included, killed,
+  returning once each group has applied it: the groups this thread may pump drained inline, the rest
+  waited for while this thread services its host queue (4.5). Not from inside a pump, a host body or
+  a callback of the pool, nor from a `done` or `on_end` that the wait of a `kill_owner` or `move`
+  runs in its drain of an unattached group (`std::logic_error`). Since S3b it closes the owner's
+  gate for its length and waits until no spawn entry or adopt of the owner is in flight, at most 10
+  s without progress (4.5).
 - `move(pid, to)` and `post_move(pid, to, done)` (built in S3c, S3c.1 `core: pool.move and forced
   process moves`; S3-Q9): `pid` moved to `to`, a group of its spawn set, through S3a's `move`
   control posted to the group the directory has it in (4.15, "Moving a process between groups").
-  `move` waits for the verdict, getting the source pumped as `kill_owner` does, and is refused
-  inside pool work; `post_move` never waits, from any thread.
+  `move` waits for the verdict, getting the source pumped as `kill_owner` does (and the group the
+  pid went on to, if it moved meanwhile), and is refused where `kill_owner` is; its wait ends with
+  false when that group is a failed attached group or the directory names none. `post_move` never
+  waits, from any thread; its `done` is called by the group that applies or refuses the control,
+  or with false by a destructor, and never for a post refused on the way.
 - `info(pid)`: the row its group last published (`published_process`, S2-Q9; td said
   `std::optional<process_info>`, which carries a `value_t`), `nullopt` for a pid not in the
   directory or not published since its creation (its group publishes at its next run loop's end).
@@ -3520,7 +3528,9 @@ never placed on a spawn group automatically (D's `auto_spawn` is not taken; Q4).
   because no suite asserts anything that depends on the schedule. What a move keeps: it adds no
   step to the moved process and applies at the source's drain, between steps, so the process
   arrives as it left (its pid, inbox, signal handlers, budgets and steps: IS-6); and the moves are
-  deterministic, so two forced runs in deterministic mode or at threads 0 agree with each other.
+  deterministic, so two forced runs in deterministic mode agree with each other, and two at
+  threads 0 outside it agree but for `math.random`'s draws (each group's stream is then seeded
+  from `std::random_device` unless the group has a seed, 4.10, forced or not).
   What a forced run can change, against an unforced one, at threads 0 and in deterministic mode
   too:
   - `math.random`'s draws. A call draws from the stream of the group whose scheduler runs it
@@ -3765,24 +3775,32 @@ process and posts it to the target, which adopts it with its pid. What moves one
   - false after the post: the source refused the move (`can_move`'s refusals, the walk, the target
     closed; counted in the source's `move_counters().moves_refused`, the process left as it was),
     or the source was torn down first (its destructor's `done(false)`);
+  - false from the wait: the group the directory names for `pid` (the source, or the group the pid
+    went on to) is a failed attached group (its pump threw; `drain_here` drains nothing there and
+    nothing wakes it until its attaching thread's `take_failed` destroys it), or the directory names
+    no group for it;
   - `std::logic_error`, refused before anything is posted, from inside a pump, a host body or a
-    callback of the pool (`in_pool_work`, as `kill_owner` is refused, 4.5), or from inside the
-    source's own pump (`inside_its_pump`: it would wait for the pump it is in).
+    callback of the pool, or from a `done` or `on_end` that the wait of a `kill_owner` or `move`
+    runs in its drain of an unattached group (`in_pool_work`, with `wait_drainers`, as
+    `kill_owner` is refused, 4.5), or from inside the source's own pump (`inside_its_pump`: it
+    would wait for the pump it is in).
 
-  While it waits it gets the source pumped as `kill_owner` does (`drain_here`, which the two
-  share): an unattached source (a fork-join or frame group no `pump_all` holds) is drained here when
-  its token is free, one attached to this thread (or held by it) under `with_group`, and one
-  attached to another thread is waited for, this thread servicing its host queue. Each try also
-  drains the group the directory names for `pid` then, since the control of a pid that moved on
-  meanwhile is forwarded there. So it returns for every drive of a spawn set (frame, listed,
-  attached) and at threads 0 (IS-7; `PoolMove.AMoveReturnsForEachDrive`). The wait is
-  `kill_owner`'s for its commands, with no stall timeout: a source attached to a thread that never
-  pumps or services it again keeps it waiting.
+  While it waits it gets the source pumped as `kill_owner` does (`drain_here`, which the two share):
+  an unattached source (a fork-join or frame group no `pump_all` holds) is drained here when its
+  token is free, one attached to this thread (or held by it) under `with_group`, and one attached to
+  another thread is waited for, this thread servicing its host queue. Each try also drains the group
+  the directory names for `pid` then, since the control of a pid that moved on meanwhile is
+  forwarded there: while the pid has gone on to a live group, the wait goes on there. So it returns
+  for every drive of a spawn set (frame, listed, attached) and at threads 0 (IS-7;
+  `PoolMove.AMoveReturnsForEachDrive`). The wait is `kill_owner`'s for its commands, with no stall
+  timeout: a source attached to a thread that never pumps or services it again keeps it waiting.
 - **`exec_pool::post_move(pid, to, done)`**: the same control, posted without waiting, from any
   thread, inside pool work too. True when the source took it; `done` (if set) is then called once
-  with the verdict, on the thread that applies it (the source's drain), or with false from the
-  source's destructor or on the posting thread (`post_control`'s moved-to forwarding to a closed
-  target). False, `done` never called, for what `move` refuses before posting.
+  with the verdict, by the group that applies or refuses the control (the source's drain, or the
+  drain of the group its moved-to map forwards it to), or with false by a destructor. False,
+  `done` never called, for what `move` refuses before posting, and for a post refused on the way
+  (the source, or a group the pid went on to, torn down: the handle's forward walk,
+  `group_ref::post_control`).
 - **Forced moves** (`CVC_EXEC_FORCE_PROCESS_MOVE`, `pool_options::force_process_move`; 4.13): every
   10th pump of a spawn group of a set of two or more, a `move` control for pid -1 to its next peer,
   round robin, with the walk's cap at 2^16 nodes, counted in `pool_stats::forced_moves`. They never

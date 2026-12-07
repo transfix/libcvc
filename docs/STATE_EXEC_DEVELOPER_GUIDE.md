@@ -1428,9 +1428,10 @@ sends not yet drained (65536 by default, 0 for none). A program's `msg-send` ref
 **Control.** `pool.post_control(pid, cmd)` posts a host's command to the group `pid` is in (the
 app's pid directory has every pid from its creation to its reap), true once that group took it.
 `pool.kill_owner(owner)` kills an owner's processes in every group and returns once each group has
-done it (never from inside a pump of the pool). `pool.info(pid)` reads the row the process's group
-last published at the end of a run loop. `pool.move(pid, group)` and `pool.post_move` move a
-process to another group of its spawn set ([Moving a process between
+done it (never from inside a pump of the pool, nor from a `done` or `on_end` that a `kill_owner`'s
+or `move`'s wait runs in its drain of an unattached group). `pool.info(pid)` reads the row the
+process's group last published at the end of a run loop. `pool.move(pid, group)` and
+`pool.post_move` move a process to another group of its spawn set ([Moving a process between
 groups](#moving-a-process-between-groups)). From programs, the owner rule applies (section 4,
 "Process Lifecycle"): a process with an owner reaches only its owner's processes, locally and in
 other groups, and owner `""` reaches nothing in another group.
@@ -1461,7 +1462,7 @@ cvc::exec_pool &pool = app.exec_pool();
 // kids is the owner's cvc::spawn_set; pid one of its children, now in kids.groups()[0].
 bool moved = pool.move(pid, *kids.groups()[1]);   // waits; true once the adopt is posted
 pool.post_move(pid, *kids.groups()[0],            // no wait, any thread
-               [](bool moved) { /* the source's thread, at its next drain */ });
+               [](bool moved) { /* the drain that applies or refuses it */ });
 ```
 
 - **`pool.move(pid, to)`** posts the move control below to the group the app's directory has
@@ -1472,21 +1473,30 @@ pool.post_move(pid, *kids.groups()[0],            // no wait, any thread
   outside the process's spawn set or equal to its group (the target rule: the owner, its key homes
   and its teardown stay the set's); false after the post when the source refused the move
   (`can_move`, the walk, a closed target; counted in its `move_counters().moves_refused`) or was
-  torn down. It throws `std::logic_error` from inside a pump, a host body or a callback of the
-  pool, or the source's own pump, before posting anything. A source attached to a thread that
-  never pumps it again keeps it waiting, as `kill_owner`.
+  torn down. Each try of the wait reads the directory again: while the pid has gone on to a live
+  group the wait goes on there (the control is forwarded to it), and it ends with false when the
+  group the directory names (the source, or where the pid went on to) is a failed attached group
+  (its pump threw; `take_failed`) or the directory names none. It throws `std::logic_error` from
+  inside a pump, a host body or a callback of the pool, the source's own pump, or a `done` or
+  `on_end` that the wait of a `kill_owner` or `move` runs in its drain of an unattached group,
+  before posting anything. A source attached to a thread that never pumps it again keeps it
+  waiting, as `kill_owner`.
 - **`pool.post_move(pid, to, done)`** posts the same control and returns at once: true when the
-  source took it, then `done` is called once with the verdict; false, `done` never called, for
-  what `move` refuses before posting. Any thread, inside pool work too.
+  source took it, then `done` is called once with the verdict, by the group that applies or
+  refuses the control (the source, or the group its moved-to map forwards it to), or with false
+  by a destructor. False, `done` never called, for what `move` refuses before posting, and for a
+  post refused on the way (the handle's forward walk, `group_ref::post_control`: the source, or a
+  group the pid went on to, torn down). Any thread, inside pool work too.
 - **Forced moves** (`pool_options::force_process_move` or `CVC_EXEC_FORCE_PROCESS_MOVE=1`, a test
   aid): every 10th pump of a spawn group whose set has two or more groups moves its movable ready
-  processes to the next group of the set, round robin, counted in `pool_stats::forced_moves`.
-  It is apart from `force_move` (`CVC_EXEC_FORCE_MOVE=1`), which gives each pump to another thread
-  and moves no process; either runs without the other. A move adds no step to the moved process
-  and leaves it as it was, and two forced runs in deterministic mode or at threads 0 agree with
-  each other. No test suite asserts anything that depends on the schedule, so each passes under
-  it with the same results. But a forced run can differ from an unforced one wherever a result
-  does depend on the schedule:
+  processes to the next group of the set, round robin, counted in `pool_stats::forced_moves`. It is
+  apart from `force_move` (`CVC_EXEC_FORCE_MOVE=1`), which gives each pump to another thread and
+  moves no process; either runs without the other. A move adds no step to the moved process and
+  leaves it as it was. Two forced runs in deterministic mode agree with each other; at threads 0
+  outside it they agree but for `math.random`'s draws, whose streams are then seeded from
+  `std::random_device` (unless a group is given a seed), forced or not. No test suite asserts
+  anything that depends on the schedule, so each passes under it with the same results. But a forced
+  run can differ from an unforced one wherever a result does depend on the schedule:
   - `math.random` draws from the stream of the group that runs the call, seeded from the group's
     name in deterministic mode, so a moved process, and every process sharing either group's
     stream, draws other numbers;
