@@ -2282,6 +2282,12 @@ CVC_ARI_NOINLINE void parse_image(Ctx &ctx, const YAML::Node &n, const std::stri
   w.img_h = h_px;
   w.img_fill = fill;
   w.img_max_h = num(n, "max_height", 0.0);
+  w.img_max_aspect = num(n, "max_aspect", 0.0);
+  if (w.img_max_aspect != 0.0 && w.img_max_aspect < 1.0) {
+    ctx.warn("ari: image '" + label + "': max_aspect: " + str(n, "max_aspect") +
+             " is under 1 (a box's long side over its short one) — ignored");
+    w.img_max_aspect = 0.0;
+  }
   w.bind = str(n, "bind"); // optional: the image name or URI comes from this key instead of src
   w.media_auth = str(n, "auth");
   w.media_status = str(n, "status");
@@ -2797,6 +2803,7 @@ CVC_ARI_NOINLINE void warn_unknown_widget_key(Ctx &ctx, const YAML::Node &n) {
 CVC_ARI_NOINLINE void group_keys(const YAML::Node &n, Widget &w) {
   w.layout = parse_layout(n["layout"]);
   w.size = parse_size(n["size"]);
+  w.max_width = std::max(0.0, num(n, "max_width", 0.0));
 }
 
 // A group or a panel, or a map with no widget type, `type` empty: a bare `{ children: [...] }` is a

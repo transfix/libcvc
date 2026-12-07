@@ -144,6 +144,8 @@ public:
   // §5.11 size: "N%": GetContentRegionAvail().x in the document's px; in a window that fits its
   // content, at least `at_least`.
   float available_width(float at_least) const override;
+  void begin_max_width(float px) override;
+  void end_max_width() override;
   bool item_dragged() override; // §4.6 widget on_drag: IsItemActive() && IsMouseDragging() on it
   bool item_drag_started() override; // §4.6 on_drag_start: ImGui::IsItemActivated() (gesture begin)
   bool item_drag_ended() override;   // §4.6 on_drag_end: ImGui::IsItemDeactivated() (gesture end)
@@ -489,6 +491,15 @@ private:
   // ImGuiID) and whether it was clicked.
   struct ItemGroupFrame;
   std::vector<std::shared_ptr<ItemGroupFrame>> m_itemGroups;
+  // §3.0.2 groups with max_width: open, innermost last: the window's work and content right edges
+  // before (restored at the end), the indent that centres the column, and its right edge.
+  struct MaxWidthFrame {
+    float work_max_x = 0.0f;
+    float content_max_x = 0.0f;
+    float indent = 0.0f;
+    float right = 0.0f;
+  };
+  std::vector<MaxWidthFrame> m_maxWidths;
   unsigned int m_groupHitId = 0;
   bool m_groupHit = false;
   // §5.30 the document's context areas open, innermost last (true: an item's, an ImGui group); the

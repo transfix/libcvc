@@ -2400,9 +2400,50 @@ float ImGuiBackend::line_room() const {
              style.WindowPadding.x - style.ScrollbarSize;
     }
   }
+  // §3.0.2 inside a group with max_width:, no further than its column's right edge.
+  if (!m_maxWidths.empty())
+    room = std::min(room, m_maxWidths.back().right - ImGui::GetCursorScreenPos().x);
   return room;
 #else
   return 0.0f;
+#endif
+}
+
+// §3.0.2 the column a group with max_width: draws its children in: the line's room, at most `px`
+// (the document's), centred by an indent. GetContentRegionAvail reads the window's content region
+// and wrapping its work rect, so both end at the column's right edge until end_max_width puts them
+// back.
+void ImGuiBackend::begin_max_width(float px) {
+#ifdef CVC_ENABLE_IMGUI
+  ImGuiWindow *win = ImGui::GetCurrentWindow();
+  MaxWidthFrame f;
+  f.work_max_x = win->WorkRect.Max.x;
+  f.content_max_x = win->ContentRegionRect.Max.x;
+  const float cap = ui_px(px);
+  const float room = line_room();
+  f.indent = room > cap ? std::floor((room - cap) * 0.5f) : 0.0f;
+  if (f.indent > 0.0f)
+    ImGui::Indent(f.indent);
+  f.right = ImGui::GetCursorScreenPos().x + std::max(1.0f, std::min(room, cap));
+  win->WorkRect.Max.x = std::min(win->WorkRect.Max.x, f.right);
+  win->ContentRegionRect.Max.x = std::min(win->ContentRegionRect.Max.x, f.right);
+  m_maxWidths.push_back(f);
+#else
+  (void)px;
+#endif
+}
+
+void ImGuiBackend::end_max_width() {
+#ifdef CVC_ENABLE_IMGUI
+  if (m_maxWidths.empty())
+    return;
+  const MaxWidthFrame f = m_maxWidths.back();
+  m_maxWidths.pop_back();
+  ImGuiWindow *win = ImGui::GetCurrentWindow();
+  win->WorkRect.Max.x = f.work_max_x;
+  win->ContentRegionRect.Max.x = f.content_max_x;
+  if (f.indent > 0.0f)
+    ImGui::Unindent(f.indent);
 #endif
 }
 

@@ -4372,6 +4372,23 @@ How each backend does it:
   that cannot shrink into it scroll there behind arrows, and the ones scrolled out are not the
   line's width, so a side panel with many tabs stays beside its views. So a phone's window, a
   little over 400 px wide, has no horizontal scroll bar for a document laid out for 600.
+- **A column at most so wide (`max_width:`, ImGui).** A group's `max_width: N` (px, the document's)
+  makes its children's line at most N wide, centred where the group has more room: text wraps
+  there, and a picture or a player that fills the width (`size: "N%"`), a card's frame and a grid
+  stop at the column's edge. In a narrower room the line is the room, as without it. A feed's
+  cards stay a readable width in a maximized window instead of stretching its pictures across
+  the screen:
+
+  ```yaml
+  - type: group
+    max_width: 680
+    children:
+      - include: card_list
+  ```
+
+  The terminal backends lay a window out after its widgets are drawn, so the line is the
+  window's there. The capability token `group.max_width` (§5.7) says a host understands the key;
+  an older host warns that it is unknown and draws the group at the room it has.
 - **The terminal backends** lay a window with no size out at its content's size every frame,
   and cascade new windows instead of flowing them. That size is the content's natural one: content
   that stretches to the line's end (a clickable group's card, a message field) takes the window's
@@ -4656,6 +4673,11 @@ windows:
   A small picture is scaled up to the width; a large one keeps its pixels up to the cache's 2048.
   `max_height: h` keeps a picture whose height follows its shape (a phone's portrait video, say)
   no taller than `h`: it is drawn narrower instead. `video:` takes both too (§5.13).
+  `max_aspect: r` (at least 1) keeps such a picture's box within `r` times as tall as it is wide,
+  and `r` times as wide as it is tall: a long screenshot or a banner a few pixels tall is drawn in
+  the box that limit allows, fitted by `fit:` (`contain` letterboxes it, `cover` shows its
+  middle), and its placeholder is that box's while the box is fitted. A picture inside the limit
+  keeps its own shape. The capability token `image.max_aspect` (§5.7) says a host understands it.
   - ImGui measures the line where the picture is drawn. A window with no `size:` is as wide as its
     other content makes it, and at least the widget's own width (256 px for `image:`, 480 for
     `video:`), so a window holding only the picture still has room for it. While a window is
@@ -4911,7 +4933,8 @@ has loaded, or when it failed, nothing is drawn behind the content.
 - **Capability tokens** (§5.7): `media` means the media plays here, and `media.player` means
   the host has a player at all. `video.decorative` means `controls: false` and video URLs in
   `image:` and `background:` are understood, `image.animated` means GIF and WebP animate,
-  `image.fill` means `size: "N%"` and `max_height:` are understood, `image.fullscreen` means
+  `image.fill` means `size: "N%"` and `max_height:` are understood, `image.max_aspect` means
+  `max_aspect:` is, `image.fullscreen` means
   `fullscreen: true` is (below), and `image.badge` means `badge:` is (§5.11). A video's
   `badge:` is drawn over its frames, above the controls.
 - A player whose widget a frame did not draw (its window closed, its item scrolled out of a

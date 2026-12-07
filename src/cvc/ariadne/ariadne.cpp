@@ -4516,6 +4516,12 @@ void Runtime::Impl::emit_container(const Widget &w) {
   // §6.6 the root's and a mount's functions are the ones programs started in its subtree get.
   if (w.functions)
     fn_stack.push_back(w.functions.get());
+  // §3.0.2 `max_width:` the children's line at most that wide, the column centred in a wider room
+  // (a feed's cards in a maximized window). Pushed first, so it ends after the group's own frame.
+  if (w.max_width > 0.0) {
+    b.begin_max_width(static_cast<float>(w.max_width));
+    push_then([this] { backend->end_max_width(); });
+  }
   // After the children (WalkFrame::Op::Container): the grid ended, then these popped. A plain
   // stack that pushed nothing needs no frame.
   WalkFrame after;
@@ -6121,10 +6127,23 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   rq.fit = w.img_fit;
   rq.shape = w.img_shape;
   media::ImageView v;
-  const std::string name = media_picture(rq, v);
+  std::string name = media_picture(rq, v);
+  // §5.11 max_aspect: a picture whose shape is past it (a long screenshot, a banner a few px tall)
+  // is drawn in the box it allows, fitted by fit:, its placeholder that box's while it loads.
+  if (rq.h <= 0 && w.img_max_aspect >= 1.0 && v.status == media::Status::Ready &&
+      v.image.width() > 0 && v.image.height() > 0) {
+    const double a = static_cast<double>(v.image.height()) / v.image.width();
+    const double lo = 1.0 / w.img_max_aspect, hi = w.img_max_aspect;
+    if (a < lo || a > hi) {
+      rq.h = std::max(1, static_cast<int>(std::lround(rq.w * std::clamp(a, lo, hi))));
+      name = media_picture(rq, v);
+    }
+  }
   // Its height follows its shape (16:9 until it is known), within max_height:.
   float aspect = 0.0f;
-  if (rq.h <= 0)
+  if (rq.h > 0 && w.img_h <= 0)
+    aspect = static_cast<float>(rq.h) / static_cast<float>(rq.w); // max_aspect's box
+  else if (rq.h <= 0)
     aspect = v.status == media::Status::Ready && v.image.width() > 0
                  ? static_cast<float>(v.image.height()) / static_cast<float>(v.image.width())
                  : static_cast<float>(media::placeholder_height(rq.w, 0, rq.shape)) /
