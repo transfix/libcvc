@@ -613,7 +613,7 @@ environment variable chooses it.
 | Ariadne `init:` | a private `scheduler`, run to completion on the loading thread (at most 10 million steps and 5 s), with an inline async host of its own (`ictx.host`), which runs async calls in the step and charges them to the script's process | `round_robin` | the app's manager, same thread; never waits for a lock |
 | Ariadne's read lane (`visible_when`, computed `bind:`, ...) | none: a long-lived `stackless_evaluator` (`ReactiveEngine`), during the render walk | - | - |
 | pycvc `Exec(app)` | a private `async_scheduler` per `Exec`, stepped by whichever Python thread calls `run()` | its `policy` argument, else `state_exec.policy` | the app's manager, `threaded_host_attach()` |
-| pycvc `ExecPool(app)`'s pooled `Exec`s | an `exec_group` each, pumped by the app's `exec_pool` on its workers and the thread calling `run_all` | `state_exec.policy` | the app's manager, in the manager's own mode |
+| pycvc `ExecPool(app)`'s pooled `Exec`s | an `exec_group` each, pumped by the app's `exec_pool` on its workers and the thread calling `run_all` (fork-join); with `mode="continuous"`, attached for each batch and pumped by the workers whenever it has work (at `threads=0` by the `run_all` thread's `pump_host`) | `state_exec.policy` | the app's manager, in the manager's own mode |
 | A program's `spawn-isolated` children, when its owner has a spawn set (an Ariadne document at `ariadne.exec.spawn_groups`, a pooled `Exec` at `ExecPool(spawn_groups=)`, a C++ host's `cvc::spawn_set`) | the set's `exec_group`s, driven as the host drives its own groups (frame groups, the host's `pump_all` list, or attached); without a set, the caller's own scheduler ([Isolated spawns](#isolated-spawns-spawn-isolated)) | `state_exec.policy` | the app's manager, in the manager's own mode |
 | A host's `exec_group` | the group's own `async_scheduler`, pumped by `app.exec_pool().pump_all` (or `app.exec_pump_frame()` for a registered frame group) on the pool's workers and the calling thread, or by `exec_group::pump` on the host's thread; attached (`exec_pool::attach`), by the pool's workers whenever it has work, or by its attaching thread's `pump_host` ([Continuous mode](#continuous-mode)) | `state_exec.policy` | the app's manager, in the manager's own mode |
 | `pycvc.scheduler(policy)`, `pycvc.async_scheduler(policy)`, or one built in C++ | the one built | the one passed (`round_robin` by default in C++) | private, unless given one with `set_lock_manager` |
@@ -1284,7 +1284,9 @@ thread's host queue instead ([Continuous mode](#continuous-mode)).
 whenever they have work (a server, a headless simulation) attaches them instead (threaded
 execution's S2a; STATE_EXEC_THREADED.md 4.4, 4.9, 4.12; APP_API.md, "Continuous mode", has the
 loop): `pool.attach(group)`, on the thread that will drive them, the group's **attaching thread**.
-Ariadne and pycvc's `ExecPool` stay fork-join.
+Ariadne stays fork-join, and so does pycvc's `ExecPool` by default;
+`ExecPool(..., mode="continuous")` attaches its pooled groups for each batch, its `run_all` thread
+their attaching thread ([`ExecPool` or several `Exec`s](#execpool-or-several-execs)).
 
 **What runs where.**
 - The group's processes run on the pool's workers, a pump at a time on the pool's budget
@@ -1616,7 +1618,14 @@ From Python there are two ways to run programs at once (`bindings/pycvc/README.m
   app's pool, the GIL released once for the whole batch, on the pool's workers instead of Python
   threads. Its pooled `Exec`s are chrooted at `<prefix>.<i>` and reused, so their top-level
   definitions persist from program to program unless `fresh_env=True`, and they are not exposed.
-  Use it for many short programs, as a `concurrent.futures` executor would be used.
+  Use it for many short programs, as a `concurrent.futures` executor would be used. Its batches run
+  in fork-join rounds by default; with `mode="continuous"` there are no rounds: the batch attaches
+  the pooled groups to the app's pool, the workers pump each whenever it has work, and a pooled
+  `Exec` whose program ends starts its next at once, which suits batches of uneven programs (S2a's
+  A/B: 10.3% ahead on uneven groups). The results, errors and `close()` rules are the same; the
+  idle rule is read at the batch's looks, at least every `idle_timeout / 4`, and keys outside the
+  chroots (group 0) are drained at most 50 ms apart (`bindings/pycvc/README.md` has the
+  differences).
 
 Either way a registered Python function takes the GIL for its call, so programs that call Python
 serialize on it, and pure-DSL programs run in parallel.

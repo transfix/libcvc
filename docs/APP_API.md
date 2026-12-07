@@ -1158,6 +1158,16 @@ while (!done) {
 pool.detach(sim);                          // before this thread exits
 ```
 
+An `on_complete` runs only when a process terminates normally; one that fails or is killed calls
+none. A host that must hear of every end gives the process an `execute_options::on_end` (called on
+every end, on the thread that ends it: a worker inside the group's pump, or this thread for its own
+kill) that calls `pool.run_on_host(group, fn)`: from a worker pumping the group it queues `fn` for
+the attaching thread, which wakes its `wait_for_work`; anywhere else `fn` runs at once. pycvc's
+`ExecPool(..., mode="continuous")` is a host of this kind: its `run_all` thread attaches the pooled
+groups for each batch, marks each program's end this way, and wakes from another thread's `close()`
+through a `query` control posted to each group, whose pump queues an entry the same way
+([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.12, "Continuous `ExecPool`").
+
 ### Messaging and control across groups
 
 Since threaded execution's S2b ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.5, 4.6) the
