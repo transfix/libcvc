@@ -318,8 +318,9 @@ public:
   // (Ariadne's, in Stage 3). On the thread that drives the fork-join groups and group 0 (their host
   // thread, as pump_all's caller), as the other host calls on those groups are: their host touches
   // them between pumps without their token, so a drain from another thread would race it (S2b R2a
-  // C-M1). Not from inside a pump, a host body or a callback of this pool (std::logic_error,
-  // refused before anything is posted).
+  // C-M1). Not from inside a pump, a host body or a callback of this pool, nor from a done or
+  // on_end that the wait of a kill_owner or move runs in its drain of an unattached group
+  // (std::logic_error, refused before anything is posted).
   // Stage 3 (S3-Q10): the call closes `owner`'s gate (exec_router::owner_gate) before it reads the
   // directory and reopens it on every way out, a throw included (two calls for one owner nest).
   // After the commands it waits until nothing the gate counts is in flight, even with no group
@@ -358,15 +359,19 @@ public:
   // at threads 0. The wait is kill_owner's for its commands: it ends when that drain applies the
   // control or the source is torn down, so a source attached to a thread that never pumps or
   // services it again keeps it waiting. On the thread that drives the fork-join groups (their host
-  // thread), as kill_owner is. Not from inside a pump, a host body or a callback of this pool
-  // (std::logic_error, refused before anything is posted).
+  // thread), as kill_owner is. Not from inside a pump, a host body or a callback of this pool, nor
+  // from a done or on_end that the wait of a kill_owner or move runs in its drain of an
+  // unattached group (std::logic_error, refused before anything is posted). A source, or the
+  // group the pid went on to, that is a failed attached group (its pump threw;
+  // exec_pool::take_failed) ends the wait with false.
   bool move(int pid, state_exec::exec_group &to);
   // The same move control, posted without waiting: true when the source took it, and then `done`
-  // (if set) is called once with the verdict, on the thread that applies it (the source's drain),
-  // or with false from the source's destructor or on the posting thread (async_scheduler::
-  // post_control's moved-to forwarding). False, `done` never called, for what move() refuses
-  // before posting. It never blocks, and may be called from any thread, inside pool work too
-  // (the forced-move trigger posts the same control right after a pump).
+  // (if set) is called once with the verdict, on the thread that applies or refuses it: the
+  // source's drain, or the drain of the group its moved-to map forwards it to; or with false from
+  // a destructor. False, `done` never called, for what move() refuses before posting, and for a
+  // post refused on the way (the source, or a group the pid went on to, torn down: the handle's
+  // forward walk, group_ref::post_control). It never blocks, and may be called from any thread,
+  // inside pool work too (the forced-move trigger posts the same control right after a pump).
   bool post_move(int pid, state_exec::exec_group &to, std::function<void(bool)> done = {});
 
   // The options the pool was built with, before its clamps (threads() is what they came to).

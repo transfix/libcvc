@@ -233,6 +233,10 @@ struct pool_state {
   // The threads in a pump_all of this pool now, as its caller, threaded or not (in_pump_all),
   // each with its call (K-2 asks whether the caller pumps one of its groups itself now).
   std::vector<std::pair<std::thread::id, const call_state *>> callers;
+  // The threads draining an unattached group for kill_owner's or move's wait (drain_here), its
+  // membership and token held: a done or on_end run in that drain that waited on a group would
+  // wait for the drain it is in, so in_pool_work counts them (R3a F2).
+  std::vector<std::thread::id> wait_drainers;
   std::size_t next_call = 0;        // where workers start looking among the calls (round robin)
   bool stopping = false;
   pool_stats stats;
@@ -2919,12 +2923,15 @@ struct owner_kill {
 
 // Under Q: whether the calling thread is inside a pump, a host body or a callback of `p`, where
 // kill_owner's wait could wait for the pump it is in: a worker, an attaching thread pumping a
-// group of its own or running one of its host entries, or a pump_all's caller (its group-0 frame,
-// bodies and callbacks run there).
+// group of its own or running one of its host entries, a pump_all's caller (its group-0 frame,
+// bodies and callbacks run there), or a thread draining an unattached group for such a wait (a
+// done or on_end run there: wait_drainers).
 bool in_pool_work(pool_state &p, std::thread::id me) {
   if (worker_of(p, me))
     return true;
   if (const host_thread *h = host_of(p, me); h && (h->pumping || h->in_callback))
+    return true;
+  if (std::find(p.wait_drainers.begin(), p.wait_drainers.end(), me) != p.wait_drainers.end())
     return true;
   return std::any_of(p.callers.begin(), p.callers.end(),
                      [&](const auto &c) { return c.first == me; });
@@ -3133,10 +3140,29 @@ drain_at drain_here(exec_pool &pool, pool_state &p, cvc::app &app, const se::gro
         break;
       }
   }
-  if (at == drain_at::here)
+  if (at == drain_at::here) {
     pool.with_group(*g.group(), [&] { drain_all(g.group()->sched(), err); });
-  else if (at == drain_at::unattached)
+  } else if (at == drain_at::unattached) {
+    // Marked for in_pool_work while it holds the group's membership and token: a done or on_end
+    // run in this drain that calls move or kill_owner is refused (std::logic_error) instead of
+    // waiting for a drain only this thread could make (R3a F2). One attached here nests in
+    // with_group instead, so it needs no mark.
+    struct drainer_mark {
+      pool_state &p;
+      std::thread::id me;
+      drainer_mark(pool_state &p_, std::thread::id me_) : p(p_), me(me_) {
+        std::lock_guard<std::mutex> lock(p.m);
+        p.wait_drainers.push_back(me);
+      }
+      ~drainer_mark() {
+        std::lock_guard<std::mutex> lock(p.m);
+        const auto it = std::find(p.wait_drainers.begin(), p.wait_drainers.end(), me);
+        if (it != p.wait_drainers.end())
+          p.wait_drainers.erase(it);
+      }
+    } mark(p, me);
     drain_unattached(g, err);
+  }
   return at;
 }
 
@@ -3324,12 +3350,17 @@ bool exec_pool::move(int pid, se::exec_group &to) {
   // with its token free, or attached to or held by this thread), else waited for, this thread
   // servicing its host queue, and tried again on wait_for_dones' backoff. The group the directory
   // names now is drained too: the control of a pid that moved on meanwhile is forwarded there.
+  // A failed attached group (its pump threw) drains nothing and is never woken; its attaching
+  // thread's take_failed destroys it, and its destructor refuses the control. So the wait ends
+  // there with false, as kill_owner's does for its command (R3a F1).
   std::exception_ptr err;
   const auto attempt = [&](std::size_t) {
-    drain_here(*this, p, *p.app, source, err);
+    if (drain_here(*this, p, *p.app, source, err) == drain_at::failed)
+      st->w.finish(0);
     const se::group_ref now = move_source(*p.app, pid);
-    if (now && now != source && !inside_its_pump(*p.app, now))
-      drain_here(*this, p, *p.app, now, err);
+    if (now && now != source && !inside_its_pump(*p.app, now) &&
+        drain_here(*this, p, *p.app, now, err) == drain_at::failed)
+      st->w.finish(0);
   };
   if (!st->w.is_done(0))
     attempt(0);
