@@ -298,7 +298,8 @@ public:
   /// rekeyed to (to, p.pid), its coalescing flag with them; every inherited priority is
   /// recomputed (nothing but the record's own can change); and when `to` applies priorities, one
   /// relevel note to `to` (a hint: the adopt re-reads, protocol 9.2), coalesced as relevel_all's
-  /// are. False, changing nothing, when `to` is not attached. Requires p's home attached and not
+  /// are. False, changing nothing, when `to` is not attached; a throw changes nothing either (the
+  /// strong guarantee: the post then refuses the move). Requires p's home attached and not
   /// `to`, a record of p with no ticket, and none of (to, p.pid). `hooks`: the caller's manager's
   /// injection points (lock_test_hooks::in_table_move), null in production.
   bool move(lock_pid p, home_id to, lock_notes &out, const lock_test_hooks *hooks = nullptr);

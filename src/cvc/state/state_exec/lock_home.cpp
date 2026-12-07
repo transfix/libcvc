@@ -903,8 +903,16 @@ bool lock_home::rekey_for_move(process &p, lock_home &to) {
   // leaves the router, under the ingress mutex this post holds, before its scheduler's destructor
   // resets its home, so the post's open test refuses first; group 0, destroyed without leaving
   // the router first, is never a target. The manager's own refusal stays.
-  if (!table_.move(pid_of(p), to.id_, notes, mgr_->test_hooks()))
+  // A throw from the table's move (an allocation, or a lock_violation: a requirement broken, or
+  // one self_check found) changed nothing (its strong guarantee), and is a refusal too (R3a F3):
+  // the post's refusal then undoes its moved-to entry and the target's arriving row, which a
+  // throw out of here would leave behind.
+  try {
+    if (!table_.move(pid_of(p), to.id_, notes, mgr_->test_hooks()))
+      return false;
+  } catch (...) {
     return false;
+  }
   // The mirror names no home (hold ids and their nodes): from here the process's key is (to, pid),
   // which `to`'s pid_of gives it once adopted. The note is the hint to `to`'s port (4.14, this home
   // the caller); a failed post loses only a hint (the adopt re-reads, 9.2), and no throw may leave

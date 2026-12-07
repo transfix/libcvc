@@ -335,9 +335,10 @@ public:
   /// A source home action (protocol 9.1), run by the source's thread inside post_adopt's critical
   /// section (both ingress mutexes held): rekey `p`'s record and holds from this home to `to`
   /// (lock_table::move) and deliver the move's hint to `to`'s port. It reads `to`'s id only and
-  /// runs none of `to`'s actions. False, changing nothing, when `to` is no longer attached: the
-  /// post is then refused and the process goes back to the source. True for a process that holds
-  /// nothing (no record to rekey). The hint's delivery never throws out of it, so the post never
+  /// runs none of `to`'s actions. False, changing nothing, when `to` is no longer attached or the
+  /// table's move throws (it then changes nothing either): the post is then refused and the
+  /// process goes back to the source. True for a process that holds nothing (no record to rekey).
+  /// Nothing throws out of it, so the post never keeps a moved-to entry for a refused move, nor
   /// puts back a process whose record has moved.
   bool rekey_for_move(process &p, lock_home &to);
 
