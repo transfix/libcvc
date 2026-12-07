@@ -880,7 +880,7 @@ TEST_F(BuiltinsTest, RandomTokenRejectsBadArguments) {
 // ─── parse: DSL text as code (SDK-9, the exec console's "evaluate this string") ──
 
 TEST(ParseBuiltin, TextIsCodeThatEvalRuns) {
-  stackless_evaluator ev;
+  stackless_evaluator ev(builtins::make_default_environment());
   const auto run = [&](const std::string &program) { return ev.evaluate_script(program); };
   EXPECT_EQ(std::get<int64_t>(run("(eval (parse \"(+ 1 2)\"))").v), 3);
   // One form as it is: a list, or an atom.
@@ -898,7 +898,7 @@ TEST(ParseBuiltin, TextIsCodeThatEvalRuns) {
 }
 
 TEST(ParseBuiltin, ASyntaxErrorIsAParseErrorWithWhereItIs) {
-  stackless_evaluator ev;
+  stackless_evaluator ev(builtins::make_default_environment());
   const value_t got = ev.evaluate_script(
       "(try (parse \"(+ 1\n  (* 2\") (catch (e) (list (get-attr (get-attr e \"__class__\") "
       "\"__name__\") (get-attr e \"line\") (get-attr e \"col\"))))");
