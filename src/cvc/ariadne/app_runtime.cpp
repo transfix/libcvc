@@ -1689,8 +1689,19 @@ bool AppRuntime::has_args_block() const { return hasArgsBlock_; }
 
 const std::vector<std::pair<std::string, std::string>> &AppRuntime::tests() const { return tests_; }
 
-std::vector<std::string> AppRuntime::load(const std::string &path) {
+std::vector<std::string> AppRuntime::load(const std::string &requested) {
   register_cvc_uri_handler(app_, componentPaths_); // BEFORE load (cvc:// import resolver)
+  // A shipped document named by its cvc:// URI (`arigl run cvc://apps/arirov/main.ari`, the
+  // browser page's ?src=cvc://...): the file the component search list finds, loaded as itself.
+  std::string path = requested;
+  if (requested.rfind("cvc://", 0) == 0) {
+    const UriResult found = resolve(app_, requested);
+    std::error_code ec;
+    if (!found.ok || !std::filesystem::is_regular_file(found.canonical, ec))
+      throw std::runtime_error("AppRuntime.load: " + requested + ": " +
+                               (found.error.empty() ? "no such document" : found.error));
+    path = found.canonical;
+  }
   LoadResult lr = load_file(app_, path);
   if (!lr.ok)
     throw std::runtime_error(lr.error.empty() ? ("AppRuntime.load: failed to load " + path)

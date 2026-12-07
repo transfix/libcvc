@@ -7822,8 +7822,11 @@ root, where the component path resolves:
 applications built from the library, each a directory reached as `cvc://apps/<app>/main.ari`
 with the icons its `meta.icons` names, installed beside the components
 (`share/libcvc/ariadne/apps`) and embedded in arigl-web and ariglx-web the same way.
-[`apps/INDEX.ari`](../src/cvc/ariadne/apps/INDEX.ari) lists them. An application is a document and
-nothing else: every node type, job and verb it uses is libcvc's
+[`apps/INDEX.ari`](../src/cvc/ariadne/apps/INDEX.ari) lists them. A host runs one by its URI
+(`arigl run cvc://apps/arirov/main.ari`, the arigl-web page's `?src=cvc://apps/arirov/main.ari`):
+`AppRuntime::load` takes a `cvc://` document and loads the file the component search list finds,
+as if named by its path. An application is a document and nothing else: every node type, job and
+verb it uses is libcvc's
 ([VOLROVER-TEXMOL-APPS-ROADMAP.md](roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md) §1, rule 3).
 
 - **arirov** (`arigl run cvc://apps/arirov/main.ari`; that roadmap's §5) is VolumeRover: its

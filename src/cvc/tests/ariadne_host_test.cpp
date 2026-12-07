@@ -1042,6 +1042,28 @@ TEST(AriadneHostVerbs, DataPutPutsADataObjectAsADatasetsOutput) {
   EXPECT_EQ(val(app, node + ".rev"), std::to_string(rev + 1));
 }
 
+// A shipped document named by its cvc:// URI (`arigl run cvc://apps/arirov/main.ari`): the file the
+// component search list finds loads as itself, its relative imports and data beside it; one the
+// list does not have fails the load, naming it.
+TEST(AriadneHostVerbs, ADocumentLoadsByItsCvcUri) {
+  REQUIRE_YAML();
+  const fs::path dir = test_dir("cvc_uri_doc");
+  fs::create_directories(dir / "apps" / "demo");
+  write(dir / "apps" / "demo", "part.ari", "units:\n  hello: { text: Hello }\n");
+  write(dir / "apps" / "demo", "main.ari",
+        "meta: {min_libcvc: 3.4.0}\nimport: part.ari\ninit: (state-set \"ran\" \"1\")\n"
+        "root:\n  - include: hello\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.cu");
+  art.set_backend(be);
+  art.add_component_path(dir.string());
+  for (const std::string &w : art.load("cvc://apps/demo/main.ari"))
+    ADD_FAILURE() << w;
+  EXPECT_TRUE(drain_until(art, [&] { return val(app, "ui.docs.cu.ran") == "1"; }));
+  EXPECT_THROW(art.load("cvc://apps/none/main.ari"), std::runtime_error);
+}
+
 // (data-new NAME): data.NAME becomes a new, empty dataset held in memory, ready with rev 1 and no
 // source. data-put fills it, a reload does nothing, a second (data-new NAME) makes another and
 // leaves the first as it was, and a bad name raises. Two apps each keep their own.
