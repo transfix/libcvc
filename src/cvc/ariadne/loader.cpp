@@ -2514,6 +2514,11 @@ CVC_ARI_NOINLINE void parse_menu(Ctx &ctx, const YAML::Node &n, const std::strin
                                  Widget &w) {
   w.kind = Kind::Menu;
   w.label = label;
+  // ARIADNE_SHELL.md 4.9 (SH19) the application's own menu, spliced into its menu when mounted
+  if (const std::string role = str(n, "role"); role == "app")
+    w.app_role = true;
+  else if (!role.empty())
+    ctx.warn("ari: menu '" + label + "': role: '" + role + "' is not a role (app); ignored");
   parse_seq(ctx, has(n, "items") ? n["items"] : n["children"], w.children);
 }
 
