@@ -2421,7 +2421,13 @@ void ImGuiBackend::begin_max_width(float px) {
   f.content_max_x = win->ContentRegionRect.Max.x;
   const float cap = ui_px(px);
   const float room = line_room();
-  f.indent = room > cap ? std::floor((room - cap) * 0.5f) : 0.0f;
+  // Centred in a window with a width of its own (a maximized one). A window that fits its content
+  // is as wide as the column makes it: there the room is the widest it could be, and an indent
+  // would only widen it.
+  const bool fitting =
+      ((win->Flags & ImGuiWindowFlags_AlwaysAutoResize) != 0 || win->AutoFitFramesX > 0) &&
+      !ImGui::GetCurrentTable();
+  f.indent = !fitting && room > cap ? std::floor((room - cap) * 0.5f) : 0.0f;
   if (f.indent > 0.0f)
     ImGui::Indent(f.indent);
   f.right = ImGui::GetCursorScreenPos().x + std::max(1.0f, std::min(room, cap));
