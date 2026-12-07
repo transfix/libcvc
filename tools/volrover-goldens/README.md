@@ -524,8 +524,8 @@ It needs CGAL, as PocketTunnel does (`--libs curation` builds it alone); volrove
   hundred cells keeps its kind, mouths and kept flag, its cells and volume within 5%, and the curated
   surfaces enclose the same volume within 2%.
 
-**Platforms:** the goldens were first made on Windows with MSVC 2022 and CGAL 6.0.1; the committed
-ones are CI's check's on ubuntu-24.04 with GCC, as for the other CGAL libraries.
+**Platforms:** the goldens were made on Windows with MSVC 2022 and CGAL 6.0.1. CI's check on
+ubuntu-24.04 with GCC makes the same files (transfix/libcvc#1757's run).
 
 ## SuperSecondaryStructures
 
